@@ -10,6 +10,11 @@
 --- 4. Unsupported RowComparisonExpressions
 --- 5. Non-equality SAOP conditions, which are filters rather than index
 ---    conditions.
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set filename :abs_srcdir '/yb_commands/parameterized_query.sql'
+\i :filename
+\set _echo_parameterized_query :ECHO
+\set ECHO none
 \set explain_analyze 'EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF)'
 SET enable_seqscan = off;
 --- - ---
@@ -252,6 +257,27 @@ DROP TABLE t_incomplete_binds;
 --- - ---
 --- 3 --- Cross type index comparisons
 --- - ---
+-- A domain is stored like its base type, so each case in this section runs on
+-- a table of plain types and on a twin (suffix _dom) whose columns are domains
+-- over those types.  The two must agree on what is an index condition and on
+-- whether it is rechecked.  Two differences are expected: a domain column
+-- shows a ::type relabel in its conditions, and a condition that is not an
+-- index condition is a Storage Filter on a plain column but a Filter on a
+-- domain column.
+-- (#26306): expression pushdown does not support domain types.
+-- Cases that only a domain can have are in yb.orig.index_recheck_domain.
+CREATE DOMAIN dom_i2 AS int2;
+CREATE DOMAIN dom_i4 AS int4;
+CREATE DOMAIN dom_i8 AS int8;
+CREATE DOMAIN dom_f4 AS float4;
+CREATE DOMAIN dom_f8 AS float8;
+CREATE DOMAIN dom_num AS numeric;
+CREATE DOMAIN dom_name AS name;
+CREATE DOMAIN dom_txt AS text;
+CREATE DOMAIN dom_vc AS varchar(8);
+CREATE DOMAIN dom_bc AS char(8);
+\set Q1
+\set Q2 '_dom'
 ----- integer comparisons ----
 CREATE TABLE t_int(i2 int2, i4 int4, i8 int8, f4 float4, f8 float8,
                    s serial PRIMARY KEY);
@@ -262,8 +288,38 @@ INSERT INTO t_int VALUES (     1,           1,                    1);
 INSERT INTO t_int VALUES (     2,           2,                    3);
 INSERT INTO t_int VALUES (-32768, -2147483648, -9223372036854775808);
 INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
--- these are each within range, so no recheck is required
-:explain_analyze SELECT * FROM t_int WHERE i2 = 1;
+CREATE TABLE t_int_dom(i2 dom_i2, i4 dom_i4, i8 dom_i8, f4 dom_f4, f8 dom_f8,
+                       s dom_i4 PRIMARY KEY);
+CREATE INDEX t_int_i2_dom ON t_int_dom(i2 ASC);
+CREATE INDEX t_int_i4_dom ON t_int_dom(i4 ASC);
+CREATE INDEX t_int_i8_dom ON t_int_dom(i8 ASC);
+INSERT INTO t_int_dom SELECT * FROM t_int;
+-- these are each within range, so no recheck is required, for each pair of
+-- column type and value type
+\set P1 'i2'
+\set P2 'i4'
+\set P3 'i8'
+\set R1 'int2'
+\set R2 'int4'
+\set R3 'int8'
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE :P = 1:::R;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 = 1::int2;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=1.00 loops=1)
+   Index Cond: (i2 = '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 = 1::int4;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i2 on t_int (actual rows=1.00 loops=1)
@@ -276,24 +332,11 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Index Rows Scanned: 1
 (8 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE i2 > 1;
-                          QUERY PLAN                           
----------------------------------------------------------------
- Index Scan using t_int_i2 on t_int (actual rows=2.00 loops=1)
-   Index Cond: (i2 > 1)
-   Storage Table Read Requests: 1
-   Storage Table Read Ops: 2
-   Storage Table Rows Scanned: 2
-   Storage Index Read Requests: 1
-   Storage Index Read Ops: 1
-   Storage Index Rows Scanned: 2
-(8 rows)
-
-:explain_analyze SELECT * FROM t_int WHERE i2 < 1;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 = 1::int8;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i2 on t_int (actual rows=1.00 loops=1)
-   Index Cond: (i2 < 1)
+   Index Cond: (i2 = '1'::bigint)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
    Storage Table Rows Scanned: 1
@@ -302,7 +345,59 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Index Rows Scanned: 1
 (8 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE i4 = 1;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 = 1::int2;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i2)::smallint = '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 = 1::int4;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i2)::smallint = 1)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 = 1::int8;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i2)::smallint = '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 = 1::int2;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=1.00 loops=1)
+   Index Cond: (i4 = '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 = 1::int4;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i4 on t_int (actual rows=1.00 loops=1)
@@ -315,24 +410,11 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Index Rows Scanned: 1
 (8 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE i4 > 1;
-                          QUERY PLAN                           
----------------------------------------------------------------
- Index Scan using t_int_i4 on t_int (actual rows=2.00 loops=1)
-   Index Cond: (i4 > 1)
-   Storage Table Read Requests: 1
-   Storage Table Read Ops: 2
-   Storage Table Rows Scanned: 2
-   Storage Index Read Requests: 1
-   Storage Index Read Ops: 1
-   Storage Index Rows Scanned: 2
-(8 rows)
-
-:explain_analyze SELECT * FROM t_int WHERE i4 < 1;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 = 1::int8;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i4 on t_int (actual rows=1.00 loops=1)
-   Index Cond: (i4 < 1)
+   Index Cond: (i4 = '1'::bigint)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
    Storage Table Rows Scanned: 1
@@ -341,7 +423,59 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Index Rows Scanned: 1
 (8 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE i8 = 1;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 = 1::int2;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i4)::integer = '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 = 1::int4;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i4)::integer = 1)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 = 1::int8;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i4)::integer = '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 = 1::int2;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i8 on t_int (actual rows=1.00 loops=1)
+   Index Cond: (i8 = '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 = 1::int4;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i8 on t_int (actual rows=1.00 loops=1)
@@ -354,7 +488,232 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Index Rows Scanned: 1
 (8 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE i8 > 1;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 = 1::int8;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i8 on t_int (actual rows=1.00 loops=1)
+   Index Cond: (i8 = '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 = 1::int2;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i8_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i8)::bigint = '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 = 1::int4;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i8_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i8)::bigint = 1)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 = 1::int8;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i8_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i8)::bigint = '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE :P > 1:::R;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 > 1::int2;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i2 > '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 > 1::int4;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i2 > 1)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 > 1::int8;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i2 > '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 > 1::int2;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i2)::smallint > '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 > 1::int4;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i2)::smallint > 1)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 > 1::int8;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i2)::smallint > '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 > 1::int2;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i4 > '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 > 1::int4;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i4 > 1)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 > 1::int8;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i4 > '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 > 1::int2;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i4)::integer > '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 > 1::int4;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i4)::integer > 1)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 > 1::int8;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i4)::integer > '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 > 1::int2;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i8 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i8 > '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 > 1::int4;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i8 on t_int (actual rows=2.00 loops=1)
@@ -367,7 +726,232 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Index Rows Scanned: 2
 (8 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE i8 < 1;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 > 1::int8;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i8 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i8 > '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 > 1::int2;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i8_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i8)::bigint > '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 > 1::int4;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i8_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i8)::bigint > 1)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 > 1::int8;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i8_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i8)::bigint > '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE :P < 1:::R;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 < 1::int2;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=1.00 loops=1)
+   Index Cond: (i2 < '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 < 1::int4;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=1.00 loops=1)
+   Index Cond: (i2 < 1)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 < 1::int8;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=1.00 loops=1)
+   Index Cond: (i2 < '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 < 1::int2;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i2)::smallint < '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 < 1::int4;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i2)::smallint < 1)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 < 1::int8;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i2)::smallint < '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 < 1::int2;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=1.00 loops=1)
+   Index Cond: (i4 < '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 < 1::int4;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=1.00 loops=1)
+   Index Cond: (i4 < 1)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 < 1::int8;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=1.00 loops=1)
+   Index Cond: (i4 < '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 < 1::int2;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i4)::integer < '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 < 1::int4;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i4)::integer < 1)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 < 1::int8;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i4)::integer < '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 < 1::int2;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i8 on t_int (actual rows=1.00 loops=1)
+   Index Cond: (i8 < '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 < 1::int4;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i8 on t_int (actual rows=1.00 loops=1)
@@ -380,7 +964,301 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Index Rows Scanned: 1
 (8 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE s = 1;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 < 1::int8;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i8 on t_int (actual rows=1.00 loops=1)
+   Index Cond: (i8 < '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 < 1::int2;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i8_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i8)::bigint < '1'::smallint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 < 1::int4;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i8_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i8)::bigint < 1)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 < 1::int8;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i8_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i8)::bigint < '1'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE :P = ANY(ARRAY[1, 2, 3]:::R[]);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 = ANY(ARRAY[1, 2, 3]::int2[]);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i2 = ANY ('{1,2,3}'::smallint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 = ANY(ARRAY[1, 2, 3]::int4[]);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i2 = ANY ('{1,2,3}'::integer[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 = ANY(ARRAY[1, 2, 3]::int8[]);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i2 = ANY ('{1,2,3}'::bigint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 = ANY(ARRAY[1, 2, 3]::int2[]);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i2)::smallint = ANY ('{1,2,3}'::smallint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 = ANY(ARRAY[1, 2, 3]::int4[]);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i2)::smallint = ANY ('{1,2,3}'::integer[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 = ANY(ARRAY[1, 2, 3]::int8[]);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i2)::smallint = ANY ('{1,2,3}'::bigint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 = ANY(ARRAY[1, 2, 3]::int2[]);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i4 = ANY ('{1,2,3}'::smallint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 = ANY(ARRAY[1, 2, 3]::int4[]);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i4 = ANY ('{1,2,3}'::integer[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 = ANY(ARRAY[1, 2, 3]::int8[]);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i4 = ANY ('{1,2,3}'::bigint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 = ANY(ARRAY[1, 2, 3]::int2[]);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i4)::integer = ANY ('{1,2,3}'::smallint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 = ANY(ARRAY[1, 2, 3]::int4[]);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i4)::integer = ANY ('{1,2,3}'::integer[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 = ANY(ARRAY[1, 2, 3]::int8[]);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i4)::integer = ANY ('{1,2,3}'::bigint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 = ANY(ARRAY[1, 2, 3]::int2[]);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i8 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i8 = ANY ('{1,2,3}'::smallint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 = ANY(ARRAY[1, 2, 3]::int4[]);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i8 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i8 = ANY ('{1,2,3}'::integer[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 = ANY(ARRAY[1, 2, 3]::int8[]);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i8 on t_int (actual rows=2.00 loops=1)
+   Index Cond: (i8 = ANY ('{1,2,3}'::bigint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 = ANY(ARRAY[1, 2, 3]::int2[]);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i8_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i8)::bigint = ANY ('{1,2,3}'::smallint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 = ANY(ARRAY[1, 2, 3]::int4[]);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i8_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i8)::bigint = ANY ('{1,2,3}'::integer[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 = ANY(ARRAY[1, 2, 3]::int8[]);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i8_dom on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((i8)::bigint = ANY ('{1,2,3}'::bigint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE s = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE s = 1;
                            QUERY PLAN                            
 -----------------------------------------------------------------
  Index Scan using t_int_pkey on t_int (actual rows=1.00 loops=1)
@@ -390,38 +1268,114 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Table Rows Scanned: 1
 (5 rows)
 
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE s = 1;
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Scan using t_int_dom_pkey on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((s)::integer = 1)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+(5 rows)
+
 -- these equalities are out of range, so no row can match and nothing is read
-:explain_analyze SELECT * FROM t_int WHERE i2 = 32768;
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i2 = 32768;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 = 32768;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i2 on t_int (actual rows=0.00 loops=1)
    Index Cond: (i2 = 32768)
 (2 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE i2 = -32769;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 = 32768;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=0.00 loops=1)
+   Index Cond: ((i2)::smallint = 32768)
+(2 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i2 = -32769;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 = -32769;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i2 on t_int (actual rows=0.00 loops=1)
    Index Cond: (i2 = '-32769'::integer)
 (2 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE i4 = 2147483648;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 = -32769;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=0.00 loops=1)
+   Index Cond: ((i2)::smallint = '-32769'::integer)
+(2 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i2 = 4294967297;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 = 4294967297;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=0.00 loops=1)
+   Index Cond: (i2 = '4294967297'::bigint)
+(2 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 = 4294967297;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=0.00 loops=1)
+   Index Cond: ((i2)::smallint = '4294967297'::bigint)
+(2 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i4 = 2147483648;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 = 2147483648;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i4 on t_int (actual rows=0.00 loops=1)
    Index Cond: (i4 = '2147483648'::bigint)
 (2 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE s = 2147483648;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 = 2147483648;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=0.00 loops=1)
+   Index Cond: ((i4)::integer = '2147483648'::bigint)
+(2 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE s = 2147483648;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE s = 2147483648;
                            QUERY PLAN                            
 -----------------------------------------------------------------
  Index Scan using t_int_pkey on t_int (actual rows=0.00 loops=1)
    Index Cond: (s = '2147483648'::bigint)
 (2 rows)
 
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE s = 2147483648;
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Scan using t_int_dom_pkey on t_int_dom (actual rows=0.00 loops=1)
+   Index Cond: ((s)::integer = '2147483648'::bigint)
+(2 rows)
+
 -- i8 <op> numeric casts the column, so the conditions are filters on a
 -- sequential scan
-:explain_analyze SELECT * FROM t_int WHERE i8 = 9223372036854775809;
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i8 = 9223372036854775809;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 = 9223372036854775809;
                              QUERY PLAN                             
 --------------------------------------------------------------------
  Seq Scan on t_int (actual rows=0.00 loops=1)
@@ -432,9 +1386,25 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Table Rows Scanned: 4
 (6 rows)
 
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 = 9223372036854775809;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Seq Scan on t_int_dom (actual rows=0.00 loops=1)
+   Disabled: true
+   Filter: ((i8)::numeric = '9223372036854775809'::numeric)
+   Rows Removed by Filter: 4
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 4
+(7 rows)
+
 -- these inequalities are out of range, so their key is not bound and recheck is
 -- required
-:explain_analyze SELECT * FROM t_int WHERE i2 < 32768;
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i2 < 32768;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 < 32768;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i2 on t_int (actual rows=4.00 loops=1)
@@ -447,7 +1417,24 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Index Rows Scanned: 4
 (8 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE i2 > 32768;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 < 32768;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=4.00 loops=1)
+   Index Cond: ((i2)::smallint < 32768)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 4
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 4
+(8 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i2 > 32768;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 > 32768;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i2 on t_int (actual rows=0.00 loops=1)
@@ -461,7 +1448,57 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Index Rows Scanned: 4
 (9 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE i4 > 2147483648;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 > 32768;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=0.00 loops=1)
+   Index Cond: ((i2)::smallint > 32768)
+   Rows Removed by Index Recheck: 4
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 4
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 4
+(9 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i2 > 4294967297;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 > 4294967297;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=0.00 loops=1)
+   Index Cond: (i2 > '4294967297'::bigint)
+   Rows Removed by Index Recheck: 4
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 4
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 4
+(9 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 > 4294967297;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=0.00 loops=1)
+   Index Cond: ((i2)::smallint > '4294967297'::bigint)
+   Rows Removed by Index Recheck: 4
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 4
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 4
+(9 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i4 > 2147483648;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 > 2147483648;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i4 on t_int (actual rows=0.00 loops=1)
@@ -475,7 +1512,25 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Index Rows Scanned: 4
 (9 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE i4 < 2147483648;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 > 2147483648;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=0.00 loops=1)
+   Index Cond: ((i4)::integer > '2147483648'::bigint)
+   Rows Removed by Index Recheck: 4
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 4
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 4
+(9 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i4 < 2147483648;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 < 2147483648;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i4 on t_int (actual rows=4.00 loops=1)
@@ -488,9 +1543,26 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Index Rows Scanned: 4
 (8 rows)
 
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 < 2147483648;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=4.00 loops=1)
+   Index Cond: ((i4)::integer < '2147483648'::bigint)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 4
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 4
+(8 rows)
+
 -- i8 <op> numeric casts the column, so the conditions are filters on a
 -- sequential scan
-:explain_analyze SELECT * FROM t_int WHERE i8 > 9223372036854775809;
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i8 > 9223372036854775809;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 > 9223372036854775809;
                              QUERY PLAN                             
 --------------------------------------------------------------------
  Seq Scan on t_int (actual rows=0.00 loops=1)
@@ -501,7 +1573,23 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Table Rows Scanned: 4
 (6 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE i8 < 9223372036854775809;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 > 9223372036854775809;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Seq Scan on t_int_dom (actual rows=0.00 loops=1)
+   Disabled: true
+   Filter: ((i8)::numeric > '9223372036854775809'::numeric)
+   Rows Removed by Filter: 4
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 4
+(7 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i8 < 9223372036854775809;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 < 9223372036854775809;
                              QUERY PLAN                             
 --------------------------------------------------------------------
  Seq Scan on t_int (actual rows=4.00 loops=1)
@@ -512,9 +1600,24 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Table Rows Scanned: 4
 (6 rows)
 
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 < 9223372036854775809;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Seq Scan on t_int_dom (actual rows=4.00 loops=1)
+   Disabled: true
+   Filter: ((i8)::numeric < '9223372036854775809'::numeric)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 4
+(6 rows)
+
 -- the out-of-range element is dropped from the IN list, so no recheck is
 -- required
-:explain_analyze SELECT * FROM t_int WHERE i2 IN (1, 2, 32767, 32768);
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i2 IN (1, 2, 32767, 32768);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 IN (1, 2, 32767, 32768);
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i2 on t_int (actual rows=3.00 loops=1)
@@ -527,7 +1630,54 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Index Rows Scanned: 3
 (8 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE i4 IN (1, 2, 2147483647, 2147483648);
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 IN (1, 2, 32767, 32768);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=3.00 loops=1)
+   Index Cond: ((i2)::smallint = ANY ('{1,2,32767,32768}'::integer[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i2 IN (1, 2, 32767, 4294967297);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i2 IN (1, 2, 32767, 4294967297);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=3.00 loops=1)
+   Index Cond: (i2 = ANY ('{1,2,32767,4294967297}'::bigint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i2 IN (1, 2, 32767, 4294967297);
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=3.00 loops=1)
+   Index Cond: ((i2)::smallint = ANY ('{1,2,32767,4294967297}'::bigint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i4 IN (1, 2, 2147483647, 2147483648);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i4 IN (1, 2, 2147483647, 2147483648);
                              QUERY PLAN                             
 --------------------------------------------------------------------
  Index Scan using t_int_i4 on t_int (actual rows=3.00 loops=1)
@@ -540,7 +1690,24 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Index Rows Scanned: 3
 (8 rows)
 
-:explain_analyze SELECT * FROM t_int WHERE s IN (1, 2, 2147483647, 2147483648);
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i4 IN (1, 2, 2147483647, 2147483648);
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Index Scan using t_int_i4_dom on t_int_dom (actual rows=3.00 loops=1)
+   Index Cond: ((i4)::integer = ANY ('{1,2,2147483647,2147483648}'::bigint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE s IN (1, 2, 2147483647, 2147483648);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE s IN (1, 2, 2147483647, 2147483648);
                             QUERY PLAN                             
 -------------------------------------------------------------------
  Index Scan using t_int_pkey on t_int (actual rows=2.00 loops=1)
@@ -550,9 +1717,23 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Table Rows Scanned: 2
 (5 rows)
 
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE s IN (1, 2, 2147483647, 2147483648);
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Index Scan using t_int_dom_pkey on t_int_dom (actual rows=2.00 loops=1)
+   Index Cond: ((s)::integer = ANY ('{1,2,2147483647,2147483648}'::bigint[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 2
+(5 rows)
+
 -- i8 <op> numeric casts the column, so the conditions are filters on a
 -- sequential scan
-:explain_analyze SELECT * FROM t_int WHERE i8 IN (1, 2, 9223372036854775807, 9223372036854775808);
+\set query ':explain_analyze SELECT * FROM t_int:Q WHERE i8 IN (1, 2, 9223372036854775807, 9223372036854775808);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int WHERE i8 IN (1, 2, 9223372036854775807, 9223372036854775808);
                                               QUERY PLAN                                              
 ------------------------------------------------------------------------------------------------------
  Seq Scan on t_int (actual rows=2.00 loops=1)
@@ -563,10 +1744,31 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
    Storage Table Rows Scanned: 4
 (6 rows)
 
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_int_dom WHERE i8 IN (1, 2, 9223372036854775807, 9223372036854775808);
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ Seq Scan on t_int_dom (actual rows=2.00 loops=1)
+   Disabled: true
+   Filter: ((i8)::numeric = ANY ('{1,2,9223372036854775807,9223372036854775808}'::numeric[]))
+   Rows Removed by Filter: 2
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 4
+(7 rows)
+
 -- in-range and out-of-range equality as a parameter of a generic plan
 SET plan_cache_mode = force_generic_plan;
+\set query 'PREPARE t_int_i2_eq:Q(int4) AS SELECT * FROM t_int:Q WHERE i2 = $1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 PREPARE t_int_i2_eq(int4) AS SELECT * FROM t_int WHERE i2 = $1;
-:explain_analyze EXECUTE t_int_i2_eq(1);
+PREPARE t_int_i2_eq_dom(int4) AS SELECT * FROM t_int_dom WHERE i2 = $1;
+\set query ':explain_analyze EXECUTE t_int_i2_eq:Q(1);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) EXECUTE t_int_i2_eq(1);
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i2 on t_int (actual rows=1.00 loops=1)
@@ -579,22 +1781,69 @@ PREPARE t_int_i2_eq(int4) AS SELECT * FROM t_int WHERE i2 = $1;
    Storage Index Rows Scanned: 1
 (8 rows)
 
-:explain_analyze EXECUTE t_int_i2_eq(32768);
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) EXECUTE t_int_i2_eq_dom(1);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=1.00 loops=1)
+   Index Cond: ((i2)::smallint = $1)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+\set query ':explain_analyze EXECUTE t_int_i2_eq:Q(32768);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) EXECUTE t_int_i2_eq(32768);
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_int_i2 on t_int (actual rows=0.00 loops=1)
    Index Cond: (i2 = $1)
 (2 rows)
 
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) EXECUTE t_int_i2_eq_dom(32768);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_int_i2_dom on t_int_dom (actual rows=0.00 loops=1)
+   Index Cond: ((i2)::smallint = $1)
+(2 rows)
+
+\set query 'DEALLOCATE t_int_i2_eq:Q;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 DEALLOCATE t_int_i2_eq;
+DEALLOCATE t_int_i2_eq_dom;
 RESET plan_cache_mode;
 -- aggregate pushdown, which a constant out-of-range equality allows since the
 -- scan reads nothing
-:explain_analyze SELECT count(*) FROM t_int WHERE i4 = 2147483648;
+\unset P3
+\set P1 ':explain_analyze'
+\set P2
+\set hint '/*+ IndexScan(t_int t_int_i4) IndexScan(t_int_dom t_int_i4_dom) */'
+\set query ':P SELECT count(*) FROM t_int:Q WHERE i4 = 2147483648;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT count(*) FROM t_int WHERE i4 = 2147483648;
                                 QUERY PLAN                                
 --------------------------------------------------------------------------
  Finalize Aggregate (actual rows=1.00 loops=1)
    ->  Index Only Scan using t_int_i4 on t_int (actual rows=0.00 loops=1)
+         Index Cond: (i4 = '2147483648'::bigint)
+         Heap Fetches: 0
+         Partial Aggregate: true
+(5 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT count(*) FROM t_int_dom WHERE i4 = 2147483648;
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Index Only Scan using t_int_i4_dom on t_int_dom (actual rows=0.00 loops=1)
          Index Cond: (i4 = '2147483648'::bigint)
          Heap Fetches: 0
          Partial Aggregate: true
@@ -606,7 +1855,13 @@ SELECT count(*) FROM t_int WHERE i4 = 2147483648;
      0
 (1 row)
 
-:explain_analyze /*+ IndexScan(t_int t_int_i4) */ SELECT count(*) FROM t_int WHERE i4 = 2147483648;
+SELECT count(*) FROM t_int_dom WHERE i4 = 2147483648;
+(output identical to previous)
+\set query ':P :hint SELECT count(*) FROM t_int:Q WHERE i4 = 2147483648;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) /*+ IndexScan(t_int t_int_i4) IndexScan(t_int_dom t_int_i4_dom) */ SELECT count(*) FROM t_int WHERE i4 = 2147483648;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
  Finalize Aggregate (actual rows=1.00 loops=1)
@@ -615,18 +1870,42 @@ SELECT count(*) FROM t_int WHERE i4 = 2147483648;
          Partial Aggregate: true
 (4 rows)
 
-/*+ IndexScan(t_int t_int_i4) */ SELECT count(*) FROM t_int WHERE i4 = 2147483648;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) /*+ IndexScan(t_int t_int_i4) IndexScan(t_int_dom t_int_i4_dom) */ SELECT count(*) FROM t_int_dom WHERE i4 = 2147483648;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Index Scan using t_int_i4_dom on t_int_dom (actual rows=0.00 loops=1)
+         Index Cond: ((i4)::integer = '2147483648'::bigint)
+         Partial Aggregate: true
+(4 rows)
+
+/*+ IndexScan(t_int t_int_i4) IndexScan(t_int_dom t_int_i4_dom) */ SELECT count(*) FROM t_int WHERE i4 = 2147483648;
  count 
 -------
      0
 (1 row)
 
-:explain_analyze SELECT count(*) FROM t_int WHERE s = 2147483648;
+/*+ IndexScan(t_int t_int_i4) IndexScan(t_int_dom t_int_i4_dom) */ SELECT count(*) FROM t_int_dom WHERE i4 = 2147483648;
+(output identical to previous)
+\set query ':P SELECT count(*) FROM t_int:Q WHERE s = 2147483648;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT count(*) FROM t_int WHERE s = 2147483648;
                               QUERY PLAN                               
 -----------------------------------------------------------------------
  Finalize Aggregate (actual rows=1.00 loops=1)
    ->  Index Scan using t_int_pkey on t_int (actual rows=0.00 loops=1)
          Index Cond: (s = '2147483648'::bigint)
+         Partial Aggregate: true
+(4 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT count(*) FROM t_int_dom WHERE s = 2147483648;
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Index Scan using t_int_dom_pkey on t_int_dom (actual rows=0.00 loops=1)
+         Index Cond: ((s)::integer = '2147483648'::bigint)
          Partial Aggregate: true
 (4 rows)
 
@@ -636,9 +1915,15 @@ SELECT count(*) FROM t_int WHERE s = 2147483648;
      0
 (1 row)
 
+SELECT count(*) FROM t_int_dom WHERE s = 2147483648;
+(output identical to previous)
 -- aggregate pushdown with a subquery value, which is not yet known when the
 -- executor decides whether to push the aggregate down
-:explain_analyze SELECT count(*) FROM t_int WHERE i4 = (SELECT 2147483648::int8);
+\set query ':P SELECT count(*) FROM t_int:Q WHERE i4 = (SELECT 2147483648::int8);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT count(*) FROM t_int WHERE i4 = (SELECT 2147483648::int8);
                                 QUERY PLAN                                
 --------------------------------------------------------------------------
  Finalize Aggregate (actual rows=1.00 loops=1)
@@ -650,13 +1935,31 @@ SELECT count(*) FROM t_int WHERE s = 2147483648;
          Partial Aggregate: true
 (7 rows)
 
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT count(*) FROM t_int_dom WHERE i4 = (SELECT 2147483648::int8);
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   InitPlan expr_1
+     ->  Result *RESULT* (actual rows=1.00 loops=1)
+   ->  Index Only Scan using t_int_i4_dom on t_int_dom (actual rows=0.00 loops=1)
+         Index Cond: (i4 = (InitPlan expr_1).col1)
+         Heap Fetches: 0
+         Partial Aggregate: true
+(7 rows)
+
 SELECT count(*) FROM t_int WHERE i4 = (SELECT 2147483648::int8);
  count 
 -------
      0
 (1 row)
 
-:explain_analyze /*+ IndexScan(t_int t_int_i4) */ SELECT count(*) FROM t_int WHERE i4 = (SELECT 2147483648::int8);
+SELECT count(*) FROM t_int_dom WHERE i4 = (SELECT 2147483648::int8);
+(output identical to previous)
+\set query ':P :hint SELECT count(*) FROM t_int:Q WHERE i4 = (SELECT 2147483648::int8);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) /*+ IndexScan(t_int t_int_i4) IndexScan(t_int_dom t_int_i4_dom) */ SELECT count(*) FROM t_int WHERE i4 = (SELECT 2147483648::int8);
                              QUERY PLAN                              
 ---------------------------------------------------------------------
  Finalize Aggregate (actual rows=1.00 loops=1)
@@ -667,13 +1970,30 @@ SELECT count(*) FROM t_int WHERE i4 = (SELECT 2147483648::int8);
          Partial Aggregate: true
 (6 rows)
 
-/*+ IndexScan(t_int t_int_i4) */ SELECT count(*) FROM t_int WHERE i4 = (SELECT 2147483648::int8);
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) /*+ IndexScan(t_int t_int_i4) IndexScan(t_int_dom t_int_i4_dom) */ SELECT count(*) FROM t_int_dom WHERE i4 = (SELECT 2147483648::int8);
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   InitPlan expr_1
+     ->  Result *RESULT* (actual rows=1.00 loops=1)
+   ->  Index Scan using t_int_i4_dom on t_int_dom (actual rows=0.00 loops=1)
+         Index Cond: ((i4)::integer = (InitPlan expr_1).col1)
+         Partial Aggregate: true
+(6 rows)
+
+/*+ IndexScan(t_int t_int_i4) IndexScan(t_int_dom t_int_i4_dom) */ SELECT count(*) FROM t_int WHERE i4 = (SELECT 2147483648::int8);
  count 
 -------
      0
 (1 row)
 
-:explain_analyze SELECT count(*) FROM t_int WHERE s = (SELECT 2147483648::int8);
+/*+ IndexScan(t_int t_int_i4) IndexScan(t_int_dom t_int_i4_dom) */ SELECT count(*) FROM t_int_dom WHERE i4 = (SELECT 2147483648::int8);
+(output identical to previous)
+\set query ':P SELECT count(*) FROM t_int:Q WHERE s = (SELECT 2147483648::int8);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT count(*) FROM t_int WHERE s = (SELECT 2147483648::int8);
                               QUERY PLAN                               
 -----------------------------------------------------------------------
  Finalize Aggregate (actual rows=1.00 loops=1)
@@ -684,13 +2004,408 @@ SELECT count(*) FROM t_int WHERE i4 = (SELECT 2147483648::int8);
          Partial Aggregate: true
 (6 rows)
 
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT count(*) FROM t_int_dom WHERE s = (SELECT 2147483648::int8);
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   InitPlan expr_1
+     ->  Result *RESULT* (actual rows=1.00 loops=1)
+   ->  Index Scan using t_int_dom_pkey on t_int_dom (actual rows=0.00 loops=1)
+         Index Cond: ((s)::integer = (InitPlan expr_1).col1)
+         Partial Aggregate: true
+(6 rows)
+
 SELECT count(*) FROM t_int WHERE s = (SELECT 2147483648::int8);
  count 
 -------
      0
 (1 row)
 
-DROP TABLE t_int;
+SELECT count(*) FROM t_int_dom WHERE s = (SELECT 2147483648::int8);
+(output identical to previous)
+DROP TABLE t_int, t_int_dom;
+-- a hash key is bound only when each of its columns has a condition
+CREATE TABLE t_hash(h1 int2, h2 int2, v int, PRIMARY KEY((h1, h2) HASH));
+CREATE TABLE t_hash_dom(h1 dom_i2, h2 dom_i2, v int, PRIMARY KEY((h1, h2) HASH));
+INSERT INTO t_hash SELECT i, i, i FROM generate_series(1, 10) i;
+INSERT INTO t_hash_dom SELECT * FROM t_hash;
+\set query ':explain_analyze SELECT * FROM t_hash:Q WHERE h1 = 5:::R AND h2 = 5:::R;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_hash WHERE h1 = 5::int2 AND h2 = 5::int2;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Index Scan using t_hash_pkey on t_hash (actual rows=1.00 loops=1)
+   Index Cond: ((h1 = '5'::smallint) AND (h2 = '5'::smallint))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+(5 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_hash WHERE h1 = 5::int4 AND h2 = 5::int4;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Index Scan using t_hash_pkey on t_hash (actual rows=1.00 loops=1)
+   Index Cond: ((h1 = 5) AND (h2 = 5))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+(5 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_hash WHERE h1 = 5::int8 AND h2 = 5::int8;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Index Scan using t_hash_pkey on t_hash (actual rows=1.00 loops=1)
+   Index Cond: ((h1 = '5'::bigint) AND (h2 = '5'::bigint))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+(5 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_hash_dom WHERE h1 = 5::int2 AND h2 = 5::int2;
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Index Scan using t_hash_dom_pkey on t_hash_dom (actual rows=1.00 loops=1)
+   Index Cond: (((h1)::smallint = '5'::smallint) AND ((h2)::smallint = '5'::smallint))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+(5 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_hash_dom WHERE h1 = 5::int4 AND h2 = 5::int4;
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Index Scan using t_hash_dom_pkey on t_hash_dom (actual rows=1.00 loops=1)
+   Index Cond: (((h1)::smallint = 5) AND ((h2)::smallint = 5))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+(5 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_hash_dom WHERE h1 = 5::int8 AND h2 = 5::int8;
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Index Scan using t_hash_dom_pkey on t_hash_dom (actual rows=1.00 loops=1)
+   Index Cond: (((h1)::smallint = '5'::bigint) AND ((h2)::smallint = '5'::bigint))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+(5 rows)
+
+-- yb_hash_code, IS NULL and IS NOT NULL carry no value to compare types with
+\set query ':explain_analyze SELECT * FROM t_hash:Q WHERE yb_hash_code(h1, h2) <= 32767;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_hash WHERE yb_hash_code(h1, h2) <= 32767;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Index Scan using t_hash_pkey on t_hash (actual rows=5.00 loops=1)
+   Index Cond: (yb_hash_code(h1, h2) <= 32767)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 5
+(5 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_hash_dom WHERE yb_hash_code(h1, h2) <= 32767;
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Index Scan using t_hash_dom_pkey on t_hash_dom (actual rows=5.00 loops=1)
+   Index Cond: (yb_hash_code(h1, h2) <= 32767)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 5
+(5 rows)
+
+CREATE TABLE t_null(pad int, k int4, s serial PRIMARY KEY);
+CREATE TABLE t_null_dom(pad int, k dom_i4, s serial PRIMARY KEY);
+CREATE INDEX t_null_k ON t_null(k ASC);
+CREATE INDEX t_null_k_dom ON t_null_dom(k ASC);
+INSERT INTO t_null
+  SELECT i, CASE WHEN i % 2 = 0 THEN NULL ELSE i END FROM generate_series(1, 10) i;
+INSERT INTO t_null_dom SELECT * FROM t_null;
+\set query ':explain_analyze SELECT * FROM t_null:Q WHERE k IS NULL;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_null WHERE k IS NULL;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Index Scan using t_null_k on t_null (actual rows=5.00 loops=1)
+   Index Cond: (k IS NULL)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 5
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 5
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_null_dom WHERE k IS NULL;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Index Scan using t_null_k_dom on t_null_dom (actual rows=5.00 loops=1)
+   Index Cond: (k IS NULL)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 5
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 5
+(8 rows)
+
+\set query ':explain_analyze SELECT * FROM t_null:Q WHERE k IS NOT NULL;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_null WHERE k IS NOT NULL;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Index Scan using t_null_k on t_null (actual rows=5.00 loops=1)
+   Index Cond: (k IS NOT NULL)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 5
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 5
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_null_dom WHERE k IS NOT NULL;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Index Scan using t_null_k_dom on t_null_dom (actual rows=5.00 loops=1)
+   Index Cond: (k IS NOT NULL)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 5
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 5
+(8 rows)
+
+DROP TABLE t_hash, t_hash_dom, t_null, t_null_dom;
+----- row comparisons and row IN ----
+CREATE TABLE t_row(a int4, b int4, v int, PRIMARY KEY(a ASC, b ASC));
+CREATE TABLE t_row_dom(a dom_i4, b dom_i4, v int, PRIMARY KEY(a ASC, b ASC));
+CREATE TABLE t_row_i2(a int2, b int2, v int, PRIMARY KEY(a ASC, b ASC));
+CREATE TABLE t_row_i2_dom(a dom_i2, b dom_i2, v int, PRIMARY KEY(a ASC, b ASC));
+INSERT INTO t_row SELECT i, i, i FROM generate_series(1, 10) i;
+INSERT INTO t_row_dom SELECT * FROM t_row;
+INSERT INTO t_row_i2 SELECT * FROM t_row;
+INSERT INTO t_row_i2_dom SELECT * FROM t_row;
+-- these are each within range, so the row bound needs no recheck
+\set query ':explain_analyze SELECT * FROM t_row:Q WHERE (a, b) <= (3:::R, 3:::R);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_row WHERE (a, b) <= (3::int2, 3::int2);
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Index Scan using t_row_pkey on t_row (actual rows=3.00 loops=1)
+   Index Cond: (ROW(a, b) <= ROW('3'::smallint, '3'::smallint))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 3
+(5 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_row WHERE (a, b) <= (3::int4, 3::int4);
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Index Scan using t_row_pkey on t_row (actual rows=3.00 loops=1)
+   Index Cond: (ROW(a, b) <= ROW(3, 3))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 3
+(5 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_row WHERE (a, b) <= (3::int8, 3::int8);
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Index Scan using t_row_pkey on t_row (actual rows=3.00 loops=1)
+   Index Cond: (ROW(a, b) <= ROW('3'::bigint, '3'::bigint))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 3
+(5 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_row_dom WHERE (a, b) <= (3::int2, 3::int2);
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ Index Scan using t_row_dom_pkey on t_row_dom (actual rows=3.00 loops=1)
+   Index Cond: (ROW((a)::integer, (b)::integer) <= ROW('3'::smallint, '3'::smallint))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 3
+(5 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_row_dom WHERE (a, b) <= (3::int4, 3::int4);
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Scan using t_row_dom_pkey on t_row_dom (actual rows=3.00 loops=1)
+   Index Cond: (ROW((a)::integer, (b)::integer) <= ROW(3, 3))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 3
+(5 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_row_dom WHERE (a, b) <= (3::int8, 3::int8);
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Index Scan using t_row_dom_pkey on t_row_dom (actual rows=3.00 loops=1)
+   Index Cond: (ROW((a)::integer, (b)::integer) <= ROW('3'::bigint, '3'::bigint))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 3
+(5 rows)
+
+-- a row comparison stops binding at the first value that is out of range
+\set query ':explain_analyze SELECT * FROM t_row:Q WHERE (a, b) >= (4294967299, 1);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_row WHERE (a, b) >= (4294967299, 1);
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Index Scan using t_row_pkey on t_row (actual rows=0.00 loops=1)
+   Index Cond: (ROW(a, b) >= ROW('4294967299'::bigint, 1))
+   Rows Removed by Index Recheck: 10
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 10
+(6 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_row_dom WHERE (a, b) >= (4294967299, 1);
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Index Scan using t_row_dom_pkey on t_row_dom (actual rows=0.00 loops=1)
+   Index Cond: (ROW((a)::integer, (b)::integer) >= ROW('4294967299'::bigint, 1))
+   Rows Removed by Index Recheck: 10
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 10
+(6 rows)
+
+\set query ':explain_analyze SELECT * FROM t_row:Q WHERE (a, b) <= (4294967299, 1);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_row WHERE (a, b) <= (4294967299, 1);
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Index Scan using t_row_pkey on t_row (actual rows=10.00 loops=1)
+   Index Cond: (ROW(a, b) <= ROW('4294967299'::bigint, 1))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 10
+(5 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_row_dom WHERE (a, b) <= (4294967299, 1);
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Index Scan using t_row_dom_pkey on t_row_dom (actual rows=10.00 loops=1)
+   Index Cond: (ROW((a)::integer, (b)::integer) <= ROW('4294967299'::bigint, 1))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 10
+(5 rows)
+
+-- row IN, which a batched nested loop join produces
+CREATE TABLE t_outer(x int, y int);
+CREATE TABLE t_outer_wide(x int, y int);
+INSERT INTO t_outer VALUES (1, 1), (2, 2), (3, 3);
+INSERT INTO t_outer_wide VALUES (3, 3), (65541, 65541);
+SET yb_prefer_bnl = on;
+SET yb_bnl_batch_size = 3;
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET enable_nestloop = off;
+-- key columns as wide as the outer values, so each tuple is looked up
+\set query ':explain_analyze SELECT i.* FROM t_outer o JOIN t_row:Q i ON i.a = o.x AND i.b = o.y;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT i.* FROM t_outer o JOIN t_row i ON i.a = o.x AND i.b = o.y;
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ YB Batched Nested Loop Join (actual rows=3.00 loops=1)
+   Join Filter: ((o.x = i.a) AND (o.y = i.b))
+   ->  Seq Scan on t_outer o (actual rows=3.00 loops=1)
+         Disabled: true
+         Storage Table Read Requests: 1
+         Storage Table Read Ops: 3
+         Storage Table Rows Scanned: 3
+   ->  Index Scan using t_row_pkey on t_row i (actual rows=3.00 loops=1)
+         Index Cond: (ROW(a, b) = ANY (ARRAY[ROW(o.x, o.y), ROW($1, $4), ROW($2, $5)]))
+         Storage Table Read Requests: 1
+         Storage Table Read Ops: 1
+         Storage Table Rows Scanned: 3
+(12 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT i.* FROM t_outer o JOIN t_row_dom i ON i.a = o.x AND i.b = o.y;
+                                                  QUERY PLAN                                                  
+--------------------------------------------------------------------------------------------------------------
+ YB Batched Nested Loop Join (actual rows=3.00 loops=1)
+   Join Filter: ((o.x = (i.a)::integer) AND (o.y = (i.b)::integer))
+   ->  Seq Scan on t_outer o (actual rows=3.00 loops=1)
+         Disabled: true
+         Storage Table Read Requests: 1
+         Storage Table Read Ops: 3
+         Storage Table Rows Scanned: 3
+   ->  Index Scan using t_row_dom_pkey on t_row_dom i (actual rows=3.00 loops=1)
+         Index Cond: (ROW((a)::integer, (b)::integer) = ANY (ARRAY[ROW(o.x, o.y), ROW($1, $4), ROW($2, $5)]))
+         Storage Table Read Requests: 1
+         Storage Table Read Ops: 1
+         Storage Table Rows Scanned: 3
+(12 rows)
+
+-- key columns narrower than the outer values: (65541, 65541) is out of range,
+-- so it is dropped from the batch and only (3, 3) is looked up
+\set query ':explain_analyze SELECT i.* FROM t_outer_wide o JOIN t_row_i2:Q i ON i.a = o.x AND i.b = o.y;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT i.* FROM t_outer_wide o JOIN t_row_i2 i ON i.a = o.x AND i.b = o.y;
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ YB Batched Nested Loop Join (actual rows=1.00 loops=1)
+   Join Filter: ((o.x = i.a) AND (o.y = i.b))
+   ->  Seq Scan on t_outer_wide o (actual rows=2.00 loops=1)
+         Disabled: true
+         Storage Table Read Requests: 1
+         Storage Table Read Ops: 3
+         Storage Table Rows Scanned: 2
+   ->  Index Scan using t_row_i2_pkey on t_row_i2 i (actual rows=1.00 loops=1)
+         Index Cond: (ROW(a, b) = ANY (ARRAY[ROW(o.x, o.y), ROW($1, $4), ROW($2, $5)]))
+         Storage Table Read Requests: 1
+         Storage Table Read Ops: 1
+         Storage Table Rows Scanned: 1
+(12 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT i.* FROM t_outer_wide o JOIN t_row_i2_dom i ON i.a = o.x AND i.b = o.y;
+                                                   QUERY PLAN                                                   
+----------------------------------------------------------------------------------------------------------------
+ YB Batched Nested Loop Join (actual rows=1.00 loops=1)
+   Join Filter: ((o.x = (i.a)::smallint) AND (o.y = (i.b)::smallint))
+   ->  Seq Scan on t_outer_wide o (actual rows=2.00 loops=1)
+         Disabled: true
+         Storage Table Read Requests: 1
+         Storage Table Read Ops: 3
+         Storage Table Rows Scanned: 2
+   ->  Index Scan using t_row_i2_dom_pkey on t_row_i2_dom i (actual rows=1.00 loops=1)
+         Index Cond: (ROW((a)::smallint, (b)::smallint) = ANY (ARRAY[ROW(o.x, o.y), ROW($1, $4), ROW($2, $5)]))
+         Storage Table Read Requests: 1
+         Storage Table Read Ops: 1
+         Storage Table Rows Scanned: 1
+(12 rows)
+
+RESET yb_prefer_bnl;
+RESET yb_bnl_batch_size;
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+RESET enable_nestloop;
+DROP TABLE t_row, t_row_dom, t_row_i2, t_row_i2_dom, t_outer, t_outer_wide;
 ----- float comparisons ----
 CREATE TABLE t_float(f4 float4, f8 float8, s serial PRIMARY KEY);
 CREATE INDEX t_float_f4 ON t_float(f4 ASC);
@@ -711,7 +2426,15 @@ INSERT INTO t_float VALUES (1.23456789012345,     1.23456789012345);
 INSERT INTO t_float VALUES (1.234567890123456,    1.234567890123456);
 INSERT INTO t_float VALUES (1.2345678901234567,   1.2345678901234567);
 INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
-:explain_analyze SELECT * FROM t_float WHERE f4 = 1.23456789;
+CREATE TABLE t_float_dom(f4 dom_f4, f8 dom_f8, s serial PRIMARY KEY);
+CREATE INDEX t_float_f4_dom ON t_float_dom(f4 ASC);
+CREATE INDEX t_float_f8_dom ON t_float_dom(f8 ASC);
+INSERT INTO t_float_dom SELECT * FROM t_float;
+\set query ':explain_analyze SELECT * FROM t_float:Q WHERE f4 = 1.23456789;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float WHERE f4 = 1.23456789;
                             QUERY PLAN                             
 -------------------------------------------------------------------
  Index Scan using t_float_f4 on t_float (actual rows=0.00 loops=1)
@@ -725,7 +2448,25 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
    Storage Index Rows Scanned: 16
 (9 rows)
 
-:explain_analyze SELECT * FROM t_float WHERE f4 < 1.23456789;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float_dom WHERE f4 = 1.23456789;
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Index Scan using t_float_f4_dom on t_float_dom (actual rows=0.00 loops=1)
+   Index Cond: ((f4)::real = '1.23456789'::double precision)
+   Rows Removed by Index Recheck: 16
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 16
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 16
+(9 rows)
+
+\set query ':explain_analyze SELECT * FROM t_float:Q WHERE f4 < 1.23456789;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float WHERE f4 < 1.23456789;
                              QUERY PLAN                             
 --------------------------------------------------------------------
  Index Scan using t_float_f4 on t_float (actual rows=16.00 loops=1)
@@ -738,7 +2479,24 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
    Storage Index Rows Scanned: 16
 (8 rows)
 
-:explain_analyze SELECT * FROM t_float WHERE f4 > 1.23456789;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float_dom WHERE f4 < 1.23456789;
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Index Scan using t_float_f4_dom on t_float_dom (actual rows=16.00 loops=1)
+   Index Cond: ((f4)::real < '1.23456789'::double precision)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 16
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 16
+(8 rows)
+
+\set query ':explain_analyze SELECT * FROM t_float:Q WHERE f4 > 1.23456789;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float WHERE f4 > 1.23456789;
                             QUERY PLAN                             
 -------------------------------------------------------------------
  Index Scan using t_float_f4 on t_float (actual rows=0.00 loops=1)
@@ -752,7 +2510,25 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
    Storage Index Rows Scanned: 16
 (9 rows)
 
-:explain_analyze SELECT * FROM t_float WHERE f4 = 1.2345678901234567;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float_dom WHERE f4 > 1.23456789;
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Index Scan using t_float_f4_dom on t_float_dom (actual rows=0.00 loops=1)
+   Index Cond: ((f4)::real > '1.23456789'::double precision)
+   Rows Removed by Index Recheck: 16
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 16
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 16
+(9 rows)
+
+\set query ':explain_analyze SELECT * FROM t_float:Q WHERE f4 = 1.2345678901234567;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float WHERE f4 = 1.2345678901234567;
                             QUERY PLAN                             
 -------------------------------------------------------------------
  Index Scan using t_float_f4 on t_float (actual rows=0.00 loops=1)
@@ -766,7 +2542,25 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
    Storage Index Rows Scanned: 16
 (9 rows)
 
-:explain_analyze SELECT * FROM t_float WHERE f4 < 1.2345678901234567;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float_dom WHERE f4 = 1.2345678901234567;
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Index Scan using t_float_f4_dom on t_float_dom (actual rows=0.00 loops=1)
+   Index Cond: ((f4)::real = '1.2345678901234567'::double precision)
+   Rows Removed by Index Recheck: 16
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 16
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 16
+(9 rows)
+
+\set query ':explain_analyze SELECT * FROM t_float:Q WHERE f4 < 1.2345678901234567;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float WHERE f4 < 1.2345678901234567;
                              QUERY PLAN                             
 --------------------------------------------------------------------
  Index Scan using t_float_f4 on t_float (actual rows=16.00 loops=1)
@@ -779,7 +2573,24 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
    Storage Index Rows Scanned: 16
 (8 rows)
 
-:explain_analyze SELECT * FROM t_float WHERE f4 > 1.2345678901234566;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float_dom WHERE f4 < 1.2345678901234567;
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Index Scan using t_float_f4_dom on t_float_dom (actual rows=16.00 loops=1)
+   Index Cond: ((f4)::real < '1.2345678901234567'::double precision)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 16
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 16
+(8 rows)
+
+\set query ':explain_analyze SELECT * FROM t_float:Q WHERE f4 > 1.2345678901234566;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float WHERE f4 > 1.2345678901234566;
                             QUERY PLAN                             
 -------------------------------------------------------------------
  Index Scan using t_float_f4 on t_float (actual rows=0.00 loops=1)
@@ -793,7 +2604,25 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
    Storage Index Rows Scanned: 16
 (9 rows)
 
-:explain_analyze SELECT * FROM t_float WHERE f8 = 1.2345678901234567;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float_dom WHERE f4 > 1.2345678901234566;
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Index Scan using t_float_f4_dom on t_float_dom (actual rows=0.00 loops=1)
+   Index Cond: ((f4)::real > '1.2345678901234567'::double precision)
+   Rows Removed by Index Recheck: 16
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 16
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 16
+(9 rows)
+
+\set query ':explain_analyze SELECT * FROM t_float:Q WHERE f8 = 1.2345678901234567;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float WHERE f8 = 1.2345678901234567;
                             QUERY PLAN                             
 -------------------------------------------------------------------
  Index Scan using t_float_f8 on t_float (actual rows=2.00 loops=1)
@@ -806,7 +2635,24 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
    Storage Index Rows Scanned: 2
 (8 rows)
 
-:explain_analyze SELECT * FROM t_float WHERE f8 < 1.2345678901234567;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float_dom WHERE f8 = 1.2345678901234567;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Index Scan using t_float_f8_dom on t_float_dom (actual rows=2.00 loops=1)
+   Index Cond: ((f8)::double precision = '1.2345678901234567'::double precision)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 2
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 2
+(8 rows)
+
+\set query ':explain_analyze SELECT * FROM t_float:Q WHERE f8 < 1.2345678901234567;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float WHERE f8 < 1.2345678901234567;
                              QUERY PLAN                             
 --------------------------------------------------------------------
  Index Scan using t_float_f8 on t_float (actual rows=14.00 loops=1)
@@ -819,7 +2665,24 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
    Storage Index Rows Scanned: 14
 (8 rows)
 
-:explain_analyze SELECT * FROM t_float WHERE f8 > 1.2345678901234566;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float_dom WHERE f8 < 1.2345678901234567;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Index Scan using t_float_f8_dom on t_float_dom (actual rows=14.00 loops=1)
+   Index Cond: ((f8)::double precision < '1.2345678901234567'::double precision)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 14
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 14
+(8 rows)
+
+\set query ':explain_analyze SELECT * FROM t_float:Q WHERE f8 > 1.2345678901234566;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float WHERE f8 > 1.2345678901234566;
                             QUERY PLAN                             
 -------------------------------------------------------------------
  Index Scan using t_float_f8 on t_float (actual rows=0.00 loops=1)
@@ -828,7 +2691,16 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
    Storage Index Read Ops: 1
 (4 rows)
 
-DROP TABLE t_float;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_float_dom WHERE f8 > 1.2345678901234566;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Index Scan using t_float_f8_dom on t_float_dom (actual rows=0.00 loops=1)
+   Index Cond: ((f8)::double precision > '1.2345678901234567'::double precision)
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+(4 rows)
+
+DROP TABLE t_float, t_float_dom;
 -- TODO: add tests for casting between dates and timestamp
 ----- text comparisons ---- (#24384)
 CREATE TABLE t_name(v name);
@@ -837,7 +2709,17 @@ CREATE INDEX t_name_range ON t_name(v ASC);
 CREATE INDEX t_text_range ON t_text(v ASC);
 INSERT INTO t_name VALUES ('aa'), ('ab'), ('ac'), ('ad'), ('ba'), ('bb'), ('bc'), ('bd');
 INSERT INTO t_text VALUES ('aa'), ('ab'), ('ac'), ('ad'), ('ba'), ('bb'), ('bc'), ('bd');
-:explain_analyze SELECT * FROM t_name WHERE v >= 'b'::name;
+CREATE TABLE t_name_dom(v dom_name);
+CREATE TABLE t_text_dom(v dom_txt);
+CREATE INDEX t_name_range_dom ON t_name_dom(v ASC);
+CREATE INDEX t_text_range_dom ON t_text_dom(v ASC);
+INSERT INTO t_name_dom SELECT * FROM t_name;
+INSERT INTO t_text_dom SELECT * FROM t_text;
+\set query ':explain_analyze SELECT * FROM t_name:Q WHERE v >= ''b''::name;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_name WHERE v >= 'b'::name;
                                QUERY PLAN                                
 -------------------------------------------------------------------------
  Index Only Scan using t_name_range on t_name (actual rows=4.00 loops=1)
@@ -848,7 +2730,22 @@ INSERT INTO t_text VALUES ('aa'), ('ab'), ('ac'), ('ad'), ('ba'), ('bb'), ('bc')
    Storage Index Rows Scanned: 4
 (6 rows)
 
-:explain_analyze SELECT * FROM t_name WHERE v >= 'b'::text;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_name_dom WHERE v >= 'b'::name;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Index Only Scan using t_name_range_dom on t_name_dom (actual rows=4.00 loops=1)
+   Index Cond: (v >= 'b'::name)
+   Heap Fetches: 0
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 4
+(6 rows)
+
+\set query ':explain_analyze SELECT * FROM t_name:Q WHERE v >= ''b''::text;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_name WHERE v >= 'b'::text;
                                QUERY PLAN                                
 -------------------------------------------------------------------------
  Index Only Scan using t_name_range on t_name (actual rows=4.00 loops=1)
@@ -860,7 +2757,23 @@ INSERT INTO t_text VALUES ('aa'), ('ab'), ('ac'), ('ad'), ('ba'), ('bb'), ('bc')
    Storage Index Rows Scanned: 8
 (7 rows)
 
-:explain_analyze SELECT * FROM t_name WHERE v LIKE 'a%';
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_name_dom WHERE v >= 'b'::text;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Index Only Scan using t_name_range_dom on t_name_dom (actual rows=4.00 loops=1)
+   Index Cond: (v >= 'b'::text)
+   Rows Removed by Index Recheck: 4
+   Heap Fetches: 0
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 8
+(7 rows)
+
+\set query ':explain_analyze SELECT * FROM t_name:Q WHERE v LIKE ''a%'';'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_name WHERE v LIKE 'a%';
                                QUERY PLAN                                
 -------------------------------------------------------------------------
  Index Only Scan using t_name_range on t_name (actual rows=4.00 loops=1)
@@ -872,7 +2785,24 @@ INSERT INTO t_text VALUES ('aa'), ('ab'), ('ac'), ('ad'), ('ba'), ('bb'), ('bc')
    Storage Index Rows Scanned: 8
 (7 rows)
 
-:explain_analyze SELECT * FROM t_text WHERE v >= 'b'::name;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_name_dom WHERE v LIKE 'a%';
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Index Only Scan using t_name_range_dom on t_name_dom (actual rows=4.00 loops=1)
+   Index Cond: ((v >= 'a'::text) AND (v < 'b'::text))
+   Rows Removed by Index Recheck: 4
+   Filter: ((v)::name ~~ 'a%'::text)
+   Heap Fetches: 0
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 8
+(8 rows)
+
+\set query ':explain_analyze SELECT * FROM t_text:Q WHERE v >= ''b''::name;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_text WHERE v >= 'b'::name;
                                QUERY PLAN                                
 -------------------------------------------------------------------------
  Index Only Scan using t_text_range on t_text (actual rows=4.00 loops=1)
@@ -883,7 +2813,23 @@ INSERT INTO t_text VALUES ('aa'), ('ab'), ('ac'), ('ad'), ('ba'), ('bb'), ('bc')
    Storage Index Rows Scanned: 8
 (6 rows)
 
-:explain_analyze SELECT * FROM t_text WHERE v >= 'b'::text;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_text_dom WHERE v >= 'b'::name;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Index Only Scan using t_text_range_dom on t_text_dom (actual rows=4.00 loops=1)
+   Filter: ((v)::text >= 'b'::name)
+   Rows Removed by Filter: 4
+   Heap Fetches: 0
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 8
+(7 rows)
+
+\set query ':explain_analyze SELECT * FROM t_text:Q WHERE v >= ''b''::text;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_text WHERE v >= 'b'::text;
                                QUERY PLAN                                
 -------------------------------------------------------------------------
  Index Only Scan using t_text_range on t_text (actual rows=4.00 loops=1)
@@ -894,7 +2840,22 @@ INSERT INTO t_text VALUES ('aa'), ('ab'), ('ac'), ('ad'), ('ba'), ('bb'), ('bc')
    Storage Index Rows Scanned: 4
 (6 rows)
 
-:explain_analyze SELECT * FROM t_text WHERE v LIKE 'a%';
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_text_dom WHERE v >= 'b'::text;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Index Only Scan using t_text_range_dom on t_text_dom (actual rows=4.00 loops=1)
+   Index Cond: (v >= 'b'::text)
+   Heap Fetches: 0
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 4
+(6 rows)
+
+\set query ':explain_analyze SELECT * FROM t_text:Q WHERE v LIKE ''a%'';'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_text WHERE v LIKE 'a%';
                                QUERY PLAN                                
 -------------------------------------------------------------------------
  Index Only Scan using t_text_range on t_text (actual rows=4.00 loops=1)
@@ -906,46 +2867,555 @@ INSERT INTO t_text VALUES ('aa'), ('ab'), ('ac'), ('ad'), ('ba'), ('bb'), ('bc')
    Storage Index Rows Scanned: 4
 (7 rows)
 
-DROP TABLE t_name, t_text;
------ domain comparisons ---- (#26726)
-CREATE DOMAIN positive_int AS INT CHECK (VALUE > 0);
-CREATE DOMAIN non_empty_text AS TEXT CHECK (VALUE <> '');
-CREATE TABLE t_domain_int(placeholder int, i positive_int, s serial PRIMARY KEY);
-CREATE TABLE t_domain_text(placeholder int, t non_empty_text, s serial PRIMARY KEY);
-CREATE INDEX ON t_domain_int(i ASC);
-CREATE INDEX ON t_domain_text(t ASC);
-INSERT INTO t_domain_int SELECT i, i FROM generate_series(1, 10) i;
-INSERT INTO t_domain_text SELECT i, i::text FROM generate_series(1, 10) i;
-:explain_analyze SELECT * FROM t_domain_int WHERE i = 1;
-                                   QUERY PLAN                                   
---------------------------------------------------------------------------------
- Index Scan using t_domain_int_i_idx on t_domain_int (actual rows=1.00 loops=1)
-   Index Cond: ((i)::integer = 1)
-   Rows Removed by Index Recheck: 9
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_text_dom WHERE v LIKE 'a%';
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Index Only Scan using t_text_range_dom on t_text_dom (actual rows=4.00 loops=1)
+   Index Cond: ((v >= 'a'::text) AND (v < 'b'::text))
+   Filter: ((v)::text ~~ 'a%'::text)
+   Heap Fetches: 0
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 4
+(7 rows)
+
+DROP TABLE t_name, t_text, t_name_dom, t_text_dom;
+-- Each pair of text, varchar and char as column type and value type.  A
+-- varchar column against a bpchar value and a char column against a text value
+-- have no operator, so the column is cast and the condition is a filter on a
+-- sequential scan.
+CREATE TABLE t_str(tx text, vc varchar(8), bc char(8), s serial PRIMARY KEY);
+CREATE INDEX t_str_tx ON t_str(tx ASC);
+CREATE INDEX t_str_vc ON t_str(vc ASC);
+CREATE INDEX t_str_bc ON t_str(bc ASC);
+INSERT INTO t_str
+  SELECT v, v, v FROM (SELECT lpad(i::text, 2, '0') FROM generate_series(1, 10) i) AS g(v);
+CREATE TABLE t_str_dom(tx dom_txt, vc dom_vc, bc dom_bc, s serial PRIMARY KEY);
+CREATE INDEX t_str_tx_dom ON t_str_dom(tx ASC);
+CREATE INDEX t_str_vc_dom ON t_str_dom(vc ASC);
+CREATE INDEX t_str_bc_dom ON t_str_dom(bc ASC);
+INSERT INTO t_str_dom SELECT * FROM t_str;
+\set P1 'tx'
+\set P2 'vc'
+\set P3 'bc'
+\set R1 'text'
+\set R2 'varchar'
+\set R3 'bpchar'
+\set query ':explain_analyze SELECT * FROM t_str:Q WHERE :P = ''05'':::R;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE tx = '05'::text;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_str_tx on t_str (actual rows=1.00 loops=1)
+   Index Cond: (tx = '05'::text)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE tx = '05'::varchar;
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE tx = '05'::bpchar;
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE tx = '05'::text;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_str_tx_dom on t_str_dom (actual rows=1.00 loops=1)
+   Index Cond: ((tx)::text = '05'::text)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE tx = '05'::varchar;
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE tx = '05'::bpchar;
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE vc = '05'::text;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_str_vc on t_str (actual rows=1.00 loops=1)
+   Index Cond: ((vc)::text = '05'::text)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE vc = '05'::varchar;
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE vc = '05'::bpchar;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Seq Scan on t_str (actual rows=1.00 loops=1)
+   Disabled: true
+   Storage Filter: ((vc)::bpchar = '05'::bpchar)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
    Storage Table Rows Scanned: 10
+(6 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE vc = '05'::text;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_str_vc_dom on t_str_dom (actual rows=1.00 loops=1)
+   Index Cond: ((vc)::text = '05'::text)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
    Storage Index Read Requests: 1
    Storage Index Read Ops: 1
-   Storage Index Rows Scanned: 10
-(9 rows)
+   Storage Index Rows Scanned: 1
+(8 rows)
 
-:explain_analyze SELECT * FROM t_domain_text WHERE t = '1';
-                                    QUERY PLAN                                    
-----------------------------------------------------------------------------------
- Index Scan using t_domain_text_t_idx on t_domain_text (actual rows=1.00 loops=1)
-   Index Cond: ((t)::text = '1'::text)
-   Rows Removed by Index Recheck: 9
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE vc = '05'::varchar;
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE vc = '05'::bpchar;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Seq Scan on t_str_dom (actual rows=1.00 loops=1)
+   Disabled: true
+   Filter: ((vc)::bpchar = '05'::bpchar)
+   Rows Removed by Filter: 9
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
    Storage Table Rows Scanned: 10
+(7 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE bc = '05'::text;
+                  QUERY PLAN                  
+----------------------------------------------
+ Seq Scan on t_str (actual rows=1.00 loops=1)
+   Disabled: true
+   Storage Filter: ((bc)::text = '05'::text)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 10
+(6 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE bc = '05'::varchar;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_str_bc on t_str (actual rows=1.00 loops=1)
+   Index Cond: (bc = '05'::bpchar)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
    Storage Index Read Requests: 1
    Storage Index Read Ops: 1
-   Storage Index Rows Scanned: 10
-(9 rows)
+   Storage Index Rows Scanned: 1
+(8 rows)
 
-DROP TABLE t_domain_int, t_domain_text;
-DROP DOMAIN positive_int, non_empty_text;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE bc = '05'::bpchar;
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE bc = '05'::text;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Seq Scan on t_str_dom (actual rows=1.00 loops=1)
+   Disabled: true
+   Filter: ((bc)::text = '05'::text)
+   Rows Removed by Filter: 9
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 10
+(7 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE bc = '05'::varchar;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_str_bc_dom on t_str_dom (actual rows=1.00 loops=1)
+   Index Cond: ((bc)::bpchar = '05'::bpchar)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE bc = '05'::bpchar;
+(output identical to previous)
+\set query ':explain_analyze SELECT * FROM t_str:Q WHERE :P >= ''08'':::R;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE tx >= '08'::text;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_str_tx on t_str (actual rows=3.00 loops=1)
+   Index Cond: (tx >= '08'::text)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE tx >= '08'::varchar;
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE tx >= '08'::bpchar;
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE tx >= '08'::text;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_str_tx_dom on t_str_dom (actual rows=3.00 loops=1)
+   Index Cond: ((tx)::text >= '08'::text)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE tx >= '08'::varchar;
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE tx >= '08'::bpchar;
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE vc >= '08'::text;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_str_vc on t_str (actual rows=3.00 loops=1)
+   Index Cond: ((vc)::text >= '08'::text)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE vc >= '08'::varchar;
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE vc >= '08'::bpchar;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Seq Scan on t_str (actual rows=3.00 loops=1)
+   Disabled: true
+   Storage Filter: ((vc)::bpchar >= '08'::bpchar)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 10
+(6 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE vc >= '08'::text;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_str_vc_dom on t_str_dom (actual rows=3.00 loops=1)
+   Index Cond: ((vc)::text >= '08'::text)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE vc >= '08'::varchar;
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE vc >= '08'::bpchar;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Seq Scan on t_str_dom (actual rows=3.00 loops=1)
+   Disabled: true
+   Filter: ((vc)::bpchar >= '08'::bpchar)
+   Rows Removed by Filter: 7
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 10
+(7 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE bc >= '08'::text;
+                  QUERY PLAN                  
+----------------------------------------------
+ Seq Scan on t_str (actual rows=3.00 loops=1)
+   Disabled: true
+   Storage Filter: ((bc)::text >= '08'::text)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 10
+(6 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE bc >= '08'::varchar;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_str_bc on t_str (actual rows=3.00 loops=1)
+   Index Cond: (bc >= '08'::bpchar)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE bc >= '08'::bpchar;
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE bc >= '08'::text;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Seq Scan on t_str_dom (actual rows=3.00 loops=1)
+   Disabled: true
+   Filter: ((bc)::text >= '08'::text)
+   Rows Removed by Filter: 7
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 10
+(7 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE bc >= '08'::varchar;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_str_bc_dom on t_str_dom (actual rows=3.00 loops=1)
+   Index Cond: ((bc)::bpchar >= '08'::bpchar)
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 2
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE bc >= '08'::bpchar;
+(output identical to previous)
+\set query ':explain_analyze SELECT * FROM t_str:Q WHERE :P = ANY(ARRAY[''02'', ''05'', ''09'']:::R[]);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE tx = ANY(ARRAY['02', '05', '09']::text[]);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_str_tx on t_str (actual rows=3.00 loops=1)
+   Index Cond: (tx = ANY ('{02,05,09}'::text[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE tx = ANY(ARRAY['02', '05', '09']::varchar[]);
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE tx = ANY(ARRAY['02', '05', '09']::bpchar[]);
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE tx = ANY(ARRAY['02', '05', '09']::text[]);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_str_tx_dom on t_str_dom (actual rows=3.00 loops=1)
+   Index Cond: ((tx)::text = ANY ('{02,05,09}'::text[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE tx = ANY(ARRAY['02', '05', '09']::varchar[]);
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE tx = ANY(ARRAY['02', '05', '09']::bpchar[]);
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE vc = ANY(ARRAY['02', '05', '09']::text[]);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_str_vc on t_str (actual rows=3.00 loops=1)
+   Index Cond: ((vc)::text = ANY ('{02,05,09}'::text[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE vc = ANY(ARRAY['02', '05', '09']::varchar[]);
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE vc = ANY(ARRAY['02', '05', '09']::bpchar[]);
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Seq Scan on t_str (actual rows=3.00 loops=1)
+   Disabled: true
+   Storage Filter: ((vc)::bpchar = ANY ('{02,05,09}'::bpchar[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 10
+(6 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE vc = ANY(ARRAY['02', '05', '09']::text[]);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_str_vc_dom on t_str_dom (actual rows=3.00 loops=1)
+   Index Cond: ((vc)::text = ANY ('{02,05,09}'::text[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE vc = ANY(ARRAY['02', '05', '09']::varchar[]);
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE vc = ANY(ARRAY['02', '05', '09']::bpchar[]);
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Seq Scan on t_str_dom (actual rows=3.00 loops=1)
+   Disabled: true
+   Filter: ((vc)::bpchar = ANY ('{02,05,09}'::bpchar[]))
+   Rows Removed by Filter: 7
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 10
+(7 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE bc = ANY(ARRAY['02', '05', '09']::text[]);
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Seq Scan on t_str (actual rows=3.00 loops=1)
+   Disabled: true
+   Storage Filter: ((bc)::text = ANY ('{02,05,09}'::text[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 10
+(6 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE bc = ANY(ARRAY['02', '05', '09']::varchar[]);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_str_bc on t_str (actual rows=3.00 loops=1)
+   Index Cond: (bc = ANY ('{02,05,09}'::bpchar[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE bc = ANY(ARRAY['02', '05', '09']::bpchar[]);
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE bc = ANY(ARRAY['02', '05', '09']::text[]);
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Seq Scan on t_str_dom (actual rows=3.00 loops=1)
+   Disabled: true
+   Filter: ((bc)::text = ANY ('{02,05,09}'::text[]))
+   Rows Removed by Filter: 7
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 10
+(7 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE bc = ANY(ARRAY['02', '05', '09']::varchar[]);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_str_bc_dom on t_str_dom (actual rows=3.00 loops=1)
+   Index Cond: ((bc)::bpchar = ANY ('{02,05,09}'::bpchar[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 3
+   Storage Table Rows Scanned: 3
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 3
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE bc = ANY(ARRAY['02', '05', '09']::bpchar[]);
+(output identical to previous)
+-- a value longer than a varchar or char column allows is a key that no row can
+-- hold, so it is pushed down as it is and matches nothing
+\set query ':explain_analyze SELECT * FROM t_str:Q WHERE vc = ''0123456789''::text;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE vc = '0123456789'::text;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_str_vc on t_str (actual rows=0.00 loops=1)
+   Index Cond: ((vc)::text = '0123456789'::text)
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+(4 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE vc = '0123456789'::text;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_str_vc_dom on t_str_dom (actual rows=0.00 loops=1)
+   Index Cond: ((vc)::text = '0123456789'::text)
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+(4 rows)
+
+\set query ':explain_analyze SELECT * FROM t_str:Q WHERE vc = ANY(ARRAY[''05'', ''0123456789'']::text[]);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE vc = ANY(ARRAY['05', '0123456789']::text[]);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_str_vc on t_str (actual rows=1.00 loops=1)
+   Index Cond: ((vc)::text = ANY ('{05,0123456789}'::text[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE vc = ANY(ARRAY['05', '0123456789']::text[]);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_str_vc_dom on t_str_dom (actual rows=1.00 loops=1)
+   Index Cond: ((vc)::text = ANY ('{05,0123456789}'::text[]))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+   Storage Index Rows Scanned: 1
+(8 rows)
+
+\set query ':explain_analyze SELECT * FROM t_str:Q WHERE bc = ''0123456789''::bpchar;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str WHERE bc = '0123456789'::bpchar;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_str_bc on t_str (actual rows=0.00 loops=1)
+   Index Cond: (bc = '0123456789'::bpchar)
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+(4 rows)
+
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_str_dom WHERE bc = '0123456789'::bpchar;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using t_str_bc_dom on t_str_dom (actual rows=0.00 loops=1)
+   Index Cond: ((bc)::bpchar = '0123456789'::bpchar)
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 1
+(4 rows)
+
+DROP TABLE t_str, t_str_dom;
+\unset P1
+\unset P2
+\unset P3
+\unset R1
+\unset R2
+\unset R3
 ---
 --- test a query that has multiple recheck types.
 ---
@@ -986,8 +3456,26 @@ INSERT INTO t_f4  SELECT i, i FROM generate_series(1, 20) i;
 INSERT INTO t_f8  SELECT i, i FROM generate_series(1, 20) i;
 INSERT INTO t_num SELECT i, i FROM generate_series(1, 20) i;
 INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
+CREATE TABLE t_i2_dom(k dom_i2, v int, PRIMARY KEY(k ASC));
+CREATE TABLE t_i4_dom(k dom_i4, v int, PRIMARY KEY(k ASC));
+CREATE TABLE t_i8_dom(k dom_i8, v int, PRIMARY KEY(k ASC));
+CREATE TABLE t_f4_dom(k dom_f4, v int, PRIMARY KEY(k ASC));
+CREATE TABLE t_f8_dom(k dom_f8, v int, PRIMARY KEY(k ASC));
+CREATE TABLE t_num_dom(k dom_num, v int, PRIMARY KEY(k ASC));
+CREATE TABLE t_txt_dom(k dom_txt, v int, PRIMARY KEY(k ASC));
+INSERT INTO t_i2_dom  SELECT * FROM t_i2;
+INSERT INTO t_i4_dom  SELECT * FROM t_i4;
+INSERT INTO t_i8_dom  SELECT * FROM t_i8;
+INSERT INTO t_f4_dom  SELECT * FROM t_f4;
+INSERT INTO t_f8_dom  SELECT * FROM t_f8;
+INSERT INTO t_num_dom SELECT * FROM t_num;
+INSERT INTO t_txt_dom SELECT * FROM t_txt;
 --- Test SAOP + SAOP different types
-:explain_analyze SELECT * FROM t_i2 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::bigint[]);
+\set query ':explain_analyze SELECT * FROM t_i2:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::bigint[]);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i2 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::bigint[]);
                                                        QUERY PLAN                                                       
 ------------------------------------------------------------------------------------------------------------------------
  Index Scan using t_i2_pkey on t_i2 (actual rows=6.00 loops=1)
@@ -998,7 +3486,22 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 10
 (6 rows)
 
-:explain_analyze SELECT * FROM t_i2 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::smallint[]);
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i2_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::bigint[]);
+                                                                   QUERY PLAN                                                                   
+------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using t_i2_dom_pkey on t_i2_dom (actual rows=6.00 loops=1)
+   Index Cond: (((k)::smallint = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND ((k)::smallint = ANY ('{5,6,7,8,9,10,11,12,13,14}'::bigint[])))
+   Rows Removed by Index Recheck: 4
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 10
+(6 rows)
+
+\set query ':explain_analyze SELECT * FROM t_i2:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::smallint[]);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i2 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::smallint[]);
                                                         QUERY PLAN                                                        
 --------------------------------------------------------------------------------------------------------------------------
  Index Scan using t_i2_pkey on t_i2 (actual rows=6.00 loops=1)
@@ -1009,7 +3512,22 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 10
 (6 rows)
 
-:explain_analyze SELECT * FROM t_i4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::bigint[]);
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i2_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::smallint[]);
+                                                                    QUERY PLAN                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using t_i2_dom_pkey on t_i2_dom (actual rows=6.00 loops=1)
+   Index Cond: (((k)::smallint = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND ((k)::smallint = ANY ('{5,6,7,8,9,10,11,12,13,14}'::smallint[])))
+   Rows Removed by Index Recheck: 4
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 10
+(6 rows)
+
+\set query ':explain_analyze SELECT * FROM t_i4:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::bigint[]);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::bigint[]);
                                                        QUERY PLAN                                                       
 ------------------------------------------------------------------------------------------------------------------------
  Index Scan using t_i4_pkey on t_i4 (actual rows=6.00 loops=1)
@@ -1020,7 +3538,22 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 10
 (6 rows)
 
-:explain_analyze SELECT * FROM t_i4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::smallint[]);
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i4_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::bigint[]);
+                                                                  QUERY PLAN                                                                  
+----------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using t_i4_dom_pkey on t_i4_dom (actual rows=6.00 loops=1)
+   Index Cond: (((k)::integer = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND ((k)::integer = ANY ('{5,6,7,8,9,10,11,12,13,14}'::bigint[])))
+   Rows Removed by Index Recheck: 4
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 10
+(6 rows)
+
+\set query ':explain_analyze SELECT * FROM t_i4:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::smallint[]);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::smallint[]);
                                                         QUERY PLAN                                                        
 --------------------------------------------------------------------------------------------------------------------------
  Index Scan using t_i4_pkey on t_i4 (actual rows=6.00 loops=1)
@@ -1031,7 +3564,22 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 10
 (6 rows)
 
-:explain_analyze SELECT * FROM t_i8 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::bigint[]);
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i4_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::smallint[]);
+                                                                   QUERY PLAN                                                                   
+------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using t_i4_dom_pkey on t_i4_dom (actual rows=6.00 loops=1)
+   Index Cond: (((k)::integer = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND ((k)::integer = ANY ('{5,6,7,8,9,10,11,12,13,14}'::smallint[])))
+   Rows Removed by Index Recheck: 4
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 10
+(6 rows)
+
+\set query ':explain_analyze SELECT * FROM t_i8:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::bigint[]);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i8 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::bigint[]);
                                                       QUERY PLAN                                                       
 -----------------------------------------------------------------------------------------------------------------------
  Index Scan using t_i8_pkey on t_i8 (actual rows=6.00 loops=1)
@@ -1041,7 +3589,21 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 6
 (5 rows)
 
-:explain_analyze SELECT * FROM t_f4 WHERE k IN (1,2,3,4,5) AND k = ANY(ARRAY[3,4,5,6,7]::real[]);
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i8_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::bigint[]);
+                                                                QUERY PLAN                                                                 
+-------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using t_i8_dom_pkey on t_i8_dom (actual rows=6.00 loops=1)
+   Index Cond: (((k)::bigint = ANY ('{1,2,3,4,5,6,7,8,9,10}'::bigint[])) AND ((k)::bigint = ANY ('{5,6,7,8,9,10,11,12,13,14}'::bigint[])))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 6
+(5 rows)
+
+\set query ':explain_analyze SELECT * FROM t_f4:Q WHERE k IN (1,2,3,4,5) AND k = ANY(ARRAY[3,4,5,6,7]::real[]);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_f4 WHERE k IN (1,2,3,4,5) AND k = ANY(ARRAY[3,4,5,6,7]::real[]);
                                        QUERY PLAN                                        
 -----------------------------------------------------------------------------------------
  Index Scan using t_f4_pkey on t_f4 (actual rows=3.00 loops=1)
@@ -1051,7 +3613,21 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 3
 (5 rows)
 
-:explain_analyze SELECT * FROM t_f8 WHERE k IN (1,2,3,4,5) AND k = ANY(ARRAY[3,4,5,6,7]::real[]);
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_f4_dom WHERE k IN (1,2,3,4,5) AND k = ANY(ARRAY[3,4,5,6,7]::real[]);
+                                               QUERY PLAN                                                
+---------------------------------------------------------------------------------------------------------
+ Index Scan using t_f4_dom_pkey on t_f4_dom (actual rows=3.00 loops=1)
+   Index Cond: (((k)::real = ANY ('{1,2,3,4,5}'::real[])) AND ((k)::real = ANY ('{3,4,5,6,7}'::real[])))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 3
+(5 rows)
+
+\set query ':explain_analyze SELECT * FROM t_f8:Q WHERE k IN (1,2,3,4,5) AND k = ANY(ARRAY[3,4,5,6,7]::real[]);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_f8 WHERE k IN (1,2,3,4,5) AND k = ANY(ARRAY[3,4,5,6,7]::real[]);
                                              QUERY PLAN                                              
 -----------------------------------------------------------------------------------------------------
  Index Scan using t_f8_pkey on t_f8 (actual rows=3.00 loops=1)
@@ -1062,7 +3638,22 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 5
 (6 rows)
 
-:explain_analyze SELECT * FROM t_num WHERE k IN (1,2,3,4,5) AND k = ANY(ARRAY[3,4,5,6,7]::int[]);
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_f8_dom WHERE k IN (1,2,3,4,5) AND k = ANY(ARRAY[3,4,5,6,7]::real[]);
+                                                                 QUERY PLAN                                                                  
+---------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using t_f8_dom_pkey on t_f8_dom (actual rows=3.00 loops=1)
+   Index Cond: (((k)::double precision = ANY ('{1,2,3,4,5}'::double precision[])) AND ((k)::double precision = ANY ('{3,4,5,6,7}'::real[])))
+   Rows Removed by Index Recheck: 2
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 5
+(6 rows)
+
+\set query ':explain_analyze SELECT * FROM t_num:Q WHERE k IN (1,2,3,4,5) AND k = ANY(ARRAY[3,4,5,6,7]::int[]);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_num WHERE k IN (1,2,3,4,5) AND k = ANY(ARRAY[3,4,5,6,7]::int[]);
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
  Index Scan using t_num_pkey on t_num (actual rows=3.00 loops=1)
@@ -1072,8 +3663,22 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 3
 (5 rows)
 
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_num_dom WHERE k IN (1,2,3,4,5) AND k = ANY(ARRAY[3,4,5,6,7]::int[]);
+                                                     QUERY PLAN                                                      
+---------------------------------------------------------------------------------------------------------------------
+ Index Scan using t_num_dom_pkey on t_num_dom (actual rows=3.00 loops=1)
+   Index Cond: (((k)::numeric = ANY ('{1,2,3,4,5}'::numeric[])) AND ((k)::numeric = ANY ('{3,4,5,6,7}'::numeric[])))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 3
+(5 rows)
+
 -- Test Inequality + SAOP different types
-:explain_analyze SELECT * FROM t_i2 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
+\set query ':explain_analyze SELECT * FROM t_i2:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i2 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
  Index Scan using t_i2_pkey on t_i2 (actual rows=4.00 loops=1)
@@ -1083,7 +3688,21 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 4
 (5 rows)
 
-:explain_analyze SELECT * FROM t_i4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i2_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
+                                              QUERY PLAN                                              
+------------------------------------------------------------------------------------------------------
+ Index Scan using t_i2_dom_pkey on t_i2_dom (actual rows=4.00 loops=1)
+   Index Cond: (((k)::smallint = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND ((k)::smallint >= 7))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 4
+(5 rows)
+
+\set query ':explain_analyze SELECT * FROM t_i4:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
  Index Scan using t_i4_pkey on t_i4 (actual rows=4.00 loops=1)
@@ -1093,7 +3712,21 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 4
 (5 rows)
 
-:explain_analyze SELECT * FROM t_i8 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i4_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Index Scan using t_i4_dom_pkey on t_i4_dom (actual rows=4.00 loops=1)
+   Index Cond: (((k)::integer = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND ((k)::integer >= 7))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 4
+(5 rows)
+
+\set query ':explain_analyze SELECT * FROM t_i8:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i8 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
                                  QUERY PLAN                                  
 -----------------------------------------------------------------------------
  Index Scan using t_i8_pkey on t_i8 (actual rows=4.00 loops=1)
@@ -1103,7 +3736,21 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 4
 (5 rows)
 
-:explain_analyze SELECT * FROM t_f4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i8_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
+ Index Scan using t_i8_dom_pkey on t_i8_dom (actual rows=4.00 loops=1)
+   Index Cond: (((k)::bigint = ANY ('{1,2,3,4,5,6,7,8,9,10}'::bigint[])) AND ((k)::bigint >= 7))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 4
+(5 rows)
+
+\set query ':explain_analyze SELECT * FROM t_f4:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_f4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
  Index Scan using t_f4_pkey on t_f4 (actual rows=4.00 loops=1)
@@ -1114,7 +3761,22 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 10
 (6 rows)
 
-:explain_analyze SELECT * FROM t_f8 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_f4_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
+ Index Scan using t_f4_dom_pkey on t_f4_dom (actual rows=4.00 loops=1)
+   Index Cond: (((k)::real = ANY ('{1,2,3,4,5,6,7,8,9,10}'::real[])) AND ((k)::real >= '7'::double precision))
+   Rows Removed by Index Recheck: 6
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 10
+(6 rows)
+
+\set query ':explain_analyze SELECT * FROM t_f8:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_f8 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
                                                 QUERY PLAN                                                 
 -----------------------------------------------------------------------------------------------------------
  Index Scan using t_f8_pkey on t_f8 (actual rows=4.00 loops=1)
@@ -1124,7 +3786,21 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 4
 (5 rows)
 
-:explain_analyze SELECT * FROM t_num WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_f8_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
+                                                                    QUERY PLAN                                                                     
+---------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using t_f8_dom_pkey on t_f8_dom (actual rows=4.00 loops=1)
+   Index Cond: (((k)::double precision = ANY ('{1,2,3,4,5,6,7,8,9,10}'::double precision[])) AND ((k)::double precision >= '7'::double precision))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 4
+(5 rows)
+
+\set query ':explain_analyze SELECT * FROM t_num:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_num WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
                                        QUERY PLAN                                        
 -----------------------------------------------------------------------------------------
  Index Scan using t_num_pkey on t_num (actual rows=4.00 loops=1)
@@ -1134,7 +3810,21 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 4
 (5 rows)
 
-:explain_analyze SELECT * FROM t_txt WHERE k IN ('05','06','07','08','09','10','11') AND k >= '08';
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_num_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
+ Index Scan using t_num_dom_pkey on t_num_dom (actual rows=4.00 loops=1)
+   Index Cond: (((k)::numeric = ANY ('{1,2,3,4,5,6,7,8,9,10}'::numeric[])) AND ((k)::numeric >= '7'::numeric))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 4
+(5 rows)
+
+\set query ':explain_analyze SELECT * FROM t_txt:Q WHERE k IN (''05'',''06'',''07'',''08'',''09'',''10'',''11'') AND k >= ''08'';'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_txt WHERE k IN ('05','06','07','08','09','10','11') AND k >= '08';
                                      QUERY PLAN                                     
 ------------------------------------------------------------------------------------
  Index Scan using t_txt_pkey on t_txt (actual rows=4.00 loops=1)
@@ -1144,7 +3834,21 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 4
 (5 rows)
 
-:explain_analyze SELECT * FROM t_i2 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7::bigint;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_txt_dom WHERE k IN ('05','06','07','08','09','10','11') AND k >= '08';
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Index Scan using t_txt_dom_pkey on t_txt_dom (actual rows=4.00 loops=1)
+   Index Cond: (((k)::text = ANY ('{05,06,07,08,09,10,11}'::text[])) AND ((k)::text >= '08'::text))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 4
+(5 rows)
+
+\set query ':explain_analyze SELECT * FROM t_i2:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7::bigint;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i2 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7::bigint;
                                        QUERY PLAN                                       
 ----------------------------------------------------------------------------------------
  Index Scan using t_i2_pkey on t_i2 (actual rows=4.00 loops=1)
@@ -1154,7 +3858,21 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 4
 (5 rows)
 
-:explain_analyze SELECT * FROM t_i2 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7.0::real;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i2_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7::bigint;
+                                                   QUERY PLAN                                                   
+----------------------------------------------------------------------------------------------------------------
+ Index Scan using t_i2_dom_pkey on t_i2_dom (actual rows=4.00 loops=1)
+   Index Cond: (((k)::smallint = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND ((k)::smallint >= '7'::bigint))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 4
+(5 rows)
+
+\set query ':explain_analyze SELECT * FROM t_i2:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7.0::real;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i2 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7.0::real;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Index Scan using t_i2_pkey on t_i2 (actual rows=4.00 loops=1)
@@ -1165,7 +3883,23 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 10
 (6 rows)
 
-:explain_analyze SELECT * FROM t_i4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7::bigint;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i2_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7.0::real;
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Index Scan using t_i2_dom_pkey on t_i2_dom (actual rows=4.00 loops=1)
+   Index Cond: ((k)::smallint = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[]))
+   Filter: ((k)::double precision >= '7'::real)
+   Rows Removed by Filter: 6
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 10
+(7 rows)
+
+\set query ':explain_analyze SELECT * FROM t_i4:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7::bigint;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7::bigint;
                                        QUERY PLAN                                       
 ----------------------------------------------------------------------------------------
  Index Scan using t_i4_pkey on t_i4 (actual rows=4.00 loops=1)
@@ -1175,7 +3909,21 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 4
 (5 rows)
 
-:explain_analyze SELECT * FROM t_f4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7.0::double precision;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_i4_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7::bigint;
+                                                  QUERY PLAN                                                  
+--------------------------------------------------------------------------------------------------------------
+ Index Scan using t_i4_dom_pkey on t_i4_dom (actual rows=4.00 loops=1)
+   Index Cond: (((k)::integer = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND ((k)::integer >= '7'::bigint))
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 4
+(5 rows)
+
+\set query ':explain_analyze SELECT * FROM t_f4:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7.0::double precision;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_f4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7.0::double precision;
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
  Index Scan using t_f4_pkey on t_f4 (actual rows=4.00 loops=1)
@@ -1186,7 +3934,22 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 10
 (6 rows)
 
-:explain_analyze SELECT * FROM t_f4 WHERE k = ANY(ARRAY[1,2,3,4,5,6,7,8,9,10]::real[]) AND k >= 7.0::double precision;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_f4_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7.0::double precision;
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
+ Index Scan using t_f4_dom_pkey on t_f4_dom (actual rows=4.00 loops=1)
+   Index Cond: (((k)::real = ANY ('{1,2,3,4,5,6,7,8,9,10}'::real[])) AND ((k)::real >= '7'::double precision))
+   Rows Removed by Index Recheck: 6
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 10
+(6 rows)
+
+\set query ':explain_analyze SELECT * FROM t_f4:Q WHERE k = ANY(ARRAY[1,2,3,4,5,6,7,8,9,10]::real[]) AND k >= 7.0::double precision;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_f4 WHERE k = ANY(ARRAY[1,2,3,4,5,6,7,8,9,10]::real[]) AND k >= 7.0::double precision;
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
  Index Scan using t_f4_pkey on t_f4 (actual rows=4.00 loops=1)
@@ -1197,7 +3960,22 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 10
 (6 rows)
 
-:explain_analyze SELECT * FROM t_f8 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7.0::real;
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_f4_dom WHERE k = ANY(ARRAY[1,2,3,4,5,6,7,8,9,10]::real[]) AND k >= 7.0::double precision;
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
+ Index Scan using t_f4_dom_pkey on t_f4_dom (actual rows=4.00 loops=1)
+   Index Cond: (((k)::real = ANY ('{1,2,3,4,5,6,7,8,9,10}'::real[])) AND ((k)::real >= '7'::double precision))
+   Rows Removed by Index Recheck: 6
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 10
+(6 rows)
+
+\set query ':explain_analyze SELECT * FROM t_f8:Q WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7.0::real;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_f8 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7.0::real;
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
  Index Scan using t_f8_pkey on t_f8 (actual rows=4.00 loops=1)
@@ -1208,7 +3986,22 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
    Storage Table Rows Scanned: 10
 (6 rows)
 
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_f8_dom WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7.0::real;
+                                                              QUERY PLAN                                                               
+---------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using t_f8_dom_pkey on t_f8_dom (actual rows=4.00 loops=1)
+   Index Cond: (((k)::double precision = ANY ('{1,2,3,4,5,6,7,8,9,10}'::double precision[])) AND ((k)::double precision >= '7'::real))
+   Rows Removed by Index Recheck: 6
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 10
+(6 rows)
+
 DROP TABLE t_i2, t_i4, t_i8, t_f4, t_f8, t_num, t_txt;
+DROP TABLE t_i2_dom, t_i4_dom, t_i8_dom, t_f4_dom, t_f8_dom, t_num_dom, t_txt_dom;
+DROP DOMAIN dom_i2, dom_i4, dom_i8, dom_f4, dom_f8, dom_num, dom_name, dom_txt, dom_vc, dom_bc;
+\unset Q1
+\unset Q2
 --- - ---
 --- 5 --- Non-equality SAOP (#35030)
 --- - ---

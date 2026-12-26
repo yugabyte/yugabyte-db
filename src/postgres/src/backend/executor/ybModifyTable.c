@@ -239,11 +239,11 @@ YBCComputeYBTupleIdFromSlot(Relation rel, TupleTableSlot *slot)
 			 * type can still get here, such as through an expression index.
 			 */
 			if (type_id != col_type_id &&
-				YbIsScanCompatible(getBaseType(col_type_id), type_id,
+				YbIsScanCompatible(col_type_id, type_id,
 								   false /* is_value_scalar */ , (Datum) 0))
 			{
 				if (!next_attr->is_null &&
-					YbIsValueOutOfRange(getBaseType(col_type_id), type_id,
+					YbIsValueOutOfRange(col_type_id, type_id,
 										next_attr->datum))
 				{
 					pfree(descr);
