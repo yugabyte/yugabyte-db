@@ -95,6 +95,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.commons.lang3.ArrayUtils;
@@ -696,18 +697,7 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
                 clusterUuid, awsBundle.getUuid(), defaultProvider.getUuid()),
             new VMImageUpgradeParams.ImageBundleUpgradeInfo(
                 clusterUuid, ociBundle.getUuid(), ociBundle.getProvider().getUuid()));
-    for (AvailabilityZone az : Arrays.asList(az1, az2, az3)) {
-      when(mockNodeManager.nodeCommand(
-              eq(NodeCommandType.Create_Root_Volumes),
-              argThat(new CreateRootVolumesMatcher(az.getUuid()))))
-          .thenReturn(
-              ShellResponse.create(
-                  0,
-                  String.format(
-                      "{\"boot_disks_per_zone\":[\"root-volume-%s\"], "
-                          + "\"root_device_name\":\"/dev/sda1\"}",
-                      az.getCode())));
-    }
+    stubAwsRootVolumeCreation();
 
     TaskInfo taskInfo = submitTask(taskParams, defaultUniverse.getVersion());
     if (taskInfo.getTaskState() == TaskInfo.State.Failure) {
@@ -761,6 +751,223 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
     for (String nodeName : Arrays.asList("host-n4", "host-n5")) {
       assertEquals("oci-target-image", replaced.get(nodeName).replacementDisk);
       assertFalse(replaced.get(nodeName).forceReplacement);
+    }
+  }
+
+  @Test
+  public void testVMImageUpgradeMulticloudRetryRecordsBundleOfFinishedProvider() {
+    checkBundleOfFinishedProviderRecorded(false /* rerun */);
+  }
+
+  @Test
+  public void testVMImageUpgradeMulticloudRerunRecordsBundleOfFinishedProvider() {
+    checkBundleOfFinishedProviderRecorded(true /* rerun */);
+  }
+
+  /** Fails the upgrade once one provider has finished, then retries or reruns it. */
+  private void checkBundleOfFinishedProviderRecorded(boolean rerun) {
+    ImageBundle awsBundle =
+        ImageBundle.create(defaultProvider, "ib-1", getImageBundleDetails(1), true);
+    ImageBundle ociBundle = addOciNodes();
+    Supplier<TaskInfo> submit =
+        () -> {
+          defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+          UUID clusterUuid = defaultUniverse.getUniverseDetails().getPrimaryCluster().uuid;
+          VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
+          taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+          taskParams.machineImages = null;
+          taskParams.imageBundles =
+              Arrays.asList(
+                  new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                      clusterUuid, awsBundle.getUuid(), defaultProvider.getUuid()),
+                  new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                      clusterUuid, ociBundle.getUuid(), ociBundle.getProvider().getUuid()));
+          return submitTask(taskParams, defaultUniverse.getVersion());
+        };
+    stubAwsRootVolumeCreation();
+    Set<String> awsNodes = ImmutableSet.of("host-n1", "host-n2", "host-n3");
+    Set<String> ociNodes = ImmutableSet.of("host-n4", "host-n5");
+    // Fails one replacement, the first that comes after every node of the other provider was
+    // replaced, so that provider finishes before the failure whichever order the nodes go in.
+    Set<String> replacedNodes = ConcurrentHashMap.newKeySet();
+    AtomicReference<String> failedNode = new AtomicReference<>();
+    doAnswer(
+            inv -> {
+              String nodeName = ((ReplaceRootVolume.Params) inv.getArgument(1)).nodeName;
+              Set<String> otherProviderNodes = awsNodes.contains(nodeName) ? ociNodes : awsNodes;
+              if (replacedNodes.containsAll(otherProviderNodes)
+                  && failedNode.compareAndSet(null, nodeName)) {
+                return ShellResponse.create(1, "Failed to update the boot volume");
+              }
+              replacedNodes.add(nodeName);
+              return new ShellResponse();
+            })
+        .when(mockNodeManager)
+        .nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any());
+
+    TaskInfo failedTask = submit.get();
+    assertEquals(TaskInfo.State.Failure, failedTask.getTaskState());
+    assertNotNull(failedNode.get());
+    boolean awsFinished = ociNodes.contains(failedNode.get());
+    String finishedImage = awsFinished ? "region-1-yb-image" : "oci-target-image";
+    Universe failedUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    // The finished provider's nodes have the target image saved, so a rerun skips them.
+    for (String nodeName : awsFinished ? awsNodes : ociNodes) {
+      assertEquals(nodeName, finishedImage, failedUniverse.getNode(nodeName).machineImage);
+    }
+    assertSucceeded(rerun ? submit.get() : retryUpgrade(failedTask));
+
+    UserIntent intent =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent;
+    assertEquals(
+        awsBundle.getUuid(), intent.getImageBundleUUIDForProvider(defaultProvider.getUuid()));
+    assertEquals(
+        ociBundle.getUuid(),
+        intent.getImageBundleUUIDForProvider(ociBundle.getProvider().getUuid()));
+  }
+
+  @Test
+  public void testVMImageUpgradeLeavesBundleOfClusterNotInParams() {
+    ImageBundle oldBundle =
+        ImageBundle.create(defaultProvider, "ib-old", getImageBundleDetails(1), true);
+    ImageBundle newBundle =
+        ImageBundle.create(defaultProvider, "ib-new", getImageBundleDetails(1), false);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              UserIntent primaryIntent = details.getPrimaryCluster().userIntent;
+              DeviceInfo deviceInfo = new DeviceInfo();
+              deviceInfo.storageType = StorageType.Persistent;
+              deviceInfo.numVolumes = 1;
+              TestUtils.existingProviderInitializer(primaryIntent)
+                  .setProviderType(CloudType.aws)
+                  .setDeviceInfo(deviceInfo);
+              for (NodeDetails node : details.nodeDetailsSet) {
+                node.cloudInfo.region = "region-1";
+                node.cloudInfo.cloud = CloudType.aws.toString();
+              }
+              UserIntent rrIntent = primaryIntent.clone();
+              rrIntent.numNodes = 1;
+              rrIntent.replicationFactor = 1;
+              rrIntent.setProviderImageBundleUUID(defaultProvider.getUuid(), oldBundle.getUuid());
+              Cluster rr = new Cluster(UniverseDefinitionTaskParams.ClusterType.ASYNC, rrIntent);
+              rr.placementInfo = new PlacementInfo();
+              PlacementInfoUtil.addPlacementZone(az1.getUuid(), rr.placementInfo, 1, 1, false);
+              details.clusters.add(rr);
+              NodeDetails node = new NodeDetails();
+              node.nodeIdx = 4;
+              node.placementUuid = rr.uuid;
+              node.nodeName = "host-n4";
+              node.nodeUuid = UUID.randomUUID();
+              node.isTserver = true;
+              node.cloudInfo = new CloudSpecificInfo();
+              node.cloudInfo.private_ip = "10.0.0.4";
+              node.cloudInfo.az = az1.getCode();
+              node.cloudInfo.region = "region-1";
+              node.cloudInfo.cloud = CloudType.aws.toString();
+              node.azUuid = az1.getUuid();
+              node.state = NodeDetails.NodeState.Live;
+              details.nodeDetailsSet.add(node);
+            });
+    UniverseDefinitionTaskParams details = defaultUniverse.getUniverseDetails();
+    Cluster primary = details.getPrimaryCluster();
+    Cluster rr = details.getReadOnlyClusters().get(0);
+
+    VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
+    taskParams.clusters = Collections.singletonList(primary);
+    taskParams.machineImages = null;
+    taskParams.imageBundles =
+        Arrays.asList(
+            new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                primary.uuid, newBundle.getUuid(), defaultProvider.getUuid()),
+            new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                rr.uuid, newBundle.getUuid(), defaultProvider.getUuid()));
+    stubAwsRootVolumeCreation();
+
+    assertSucceeded(submitTask(taskParams, defaultUniverse.getVersion()));
+
+    assertEquals(
+        ImmutableSet.of("host-n1", "host-n2", "host-n3"), getReplaceRootVolumeParams().keySet());
+    details = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getUniverseDetails();
+    assertEquals(
+        newBundle.getUuid(),
+        details
+            .getPrimaryCluster()
+            .userIntent
+            .getImageBundleUUIDForProvider(defaultProvider.getUuid()));
+    assertEquals(
+        oldBundle.getUuid(),
+        details
+            .getClusterByUuid(rr.uuid)
+            .userIntent
+            .getImageBundleUUIDForProvider(defaultProvider.getUuid()));
+  }
+
+  @Test
+  public void testVMImageUpgradeRecordsOnlyBundleNodesUsedForSingleProviderCluster() {
+    ImageBundle bundle =
+        ImageBundle.create(defaultProvider, "ib-1", getImageBundleDetails(1), true);
+    // Nodes of a single-provider cluster take the first entry for it, so the second is never
+    // used or validated, even with a bundle of a provider outside the cluster.
+    ImageBundle otherProviderBundle =
+        ImageBundle.create(
+            ModelFactory.ociProvider(defaultCustomer), "ib-oci", getImageBundleDetails(1), true);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              DeviceInfo deviceInfo = new DeviceInfo();
+              deviceInfo.storageType = StorageType.Persistent;
+              deviceInfo.numVolumes = 1;
+              TestUtils.existingProviderInitializer(details.getPrimaryCluster().userIntent)
+                  .setProviderType(CloudType.aws)
+                  .setDeviceInfo(deviceInfo);
+              for (NodeDetails node : details.nodeDetailsSet) {
+                node.cloudInfo.region = "region-1";
+                node.cloudInfo.cloud = CloudType.aws.toString();
+              }
+            });
+    UUID clusterUuid = defaultUniverse.getUniverseDetails().getPrimaryCluster().uuid;
+
+    VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
+    taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+    taskParams.machineImages = null;
+    taskParams.imageBundles =
+        Arrays.asList(
+            new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                clusterUuid, bundle.getUuid(), defaultProvider.getUuid()),
+            new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                clusterUuid, otherProviderBundle.getUuid(), null));
+    stubAwsRootVolumeCreation();
+
+    assertSucceeded(submitTask(taskParams, defaultUniverse.getVersion()));
+
+    UserIntent intent =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent;
+    assertEquals(bundle.getUuid(), intent.getImageBundleUUIDForProvider(defaultProvider.getUuid()));
+  }
+
+  private void stubAwsRootVolumeCreation() {
+    for (AvailabilityZone az : Arrays.asList(az1, az2, az3)) {
+      when(mockNodeManager.nodeCommand(
+              eq(NodeCommandType.Create_Root_Volumes),
+              argThat(new CreateRootVolumesMatcher(az.getUuid()))))
+          .thenReturn(
+              ShellResponse.create(
+                  0,
+                  String.format(
+                      "{\"boot_disks_per_zone\":[\"root-volume-%s\"], "
+                          + "\"root_device_name\":\"/dev/sda1\"}",
+                      az.getCode())));
     }
   }
 
