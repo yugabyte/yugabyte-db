@@ -285,6 +285,30 @@ cc_or_cxx=${0##*/}
 stderr_path=/tmp/yb-$cc_or_cxx.$RANDOM-$RANDOM-$RANDOM.$$.stderr
 
 compiler_args=( "$@" )
+
+# Meson passes long command lines, such as the PostgreSQL backend links, in response files (@file).
+# Expand them so that the checks below and the remote compilation decision see the real arguments.
+if [[ " $* " == *\ @* ]]; then
+  expanded_compiler_args=()
+  for arg in "${compiler_args[@]}"; do
+    if [[ $arg == @* && -f ${arg#@} ]]; then
+      response_file_args=()
+      # Not mapfile -d: that needs bash 4.4, and macOS has bash 3.2.
+      while IFS= read -r -d '' response_file_arg; do
+        response_file_args+=( "$response_file_arg" )
+      done < <( "$YB_SCRIPT_PATH_READ_RESPONSE_FILE" "${arg#@}" )
+      if [[ ${#response_file_args[@]} -eq 0 ]]; then
+        fatal "Failed to read the compiler response file ${arg#@}"
+      fi
+      expanded_compiler_args+=( "${response_file_args[@]}" )
+    else
+      expanded_compiler_args+=( "$arg" )
+    fi
+  done
+  compiler_args=( "${expanded_compiler_args[@]}" )
+  set -- "${compiler_args[@]}"
+fi
+
 set +u
 # The same as one string. We allow undefined variables for this line because an empty array is
 # treated as such. When performing checks against compiler_args_str, note that that compiler_args
@@ -390,7 +414,9 @@ if [[ $linking == "true" && $use_lld == "true" ]]; then
   lld_linking=true
 fi
 
-if [[ $YB_COMPILER_TYPE == clang* && $output_file == "jsonpath_gram.o" ]]; then
+# The second pattern is the object name in the Meson build of PostgreSQL.
+if [[ $YB_COMPILER_TYPE == clang* &&
+      ( $output_file == "jsonpath_gram.o" || $output_file == *_jsonpath_gram.c.o ) ]]; then
   # To avoid this error:
   # https://gist.github.com/mbautin/b943fb426bfead7388dde17ddb1b0fa7
   compiler_args+=( -Wno-error=implicit-fallthrough )
@@ -413,6 +439,10 @@ for arg in "$@"; do
     local_build_only=true
   fi
 done
+# Meson runs its compiler checks in temporary directories under meson-private.
+if [[ $PWD == */meson-private/* ]]; then
+  local_build_only=true
+fi
 
 is_build_worker=false
 if [[ $HOSTNAME == build-worker* ]]; then
@@ -615,17 +645,27 @@ run_compiler_and_save_stderr() {
 # Local build
 # -------------------------------------------------------------------------------------------------
 
-if [[ $output_file == libyb_pgbackend* || $output_file == postgres ]]; then
+output_file_name=${output_file##*/}
+if [[ $output_file_name == libyb_pgbackend* || $output_file_name == postgres ]]; then
   # We record the linker command used for the libyb_pgbackend library so we can use it when
-  # producing the LTO build for yb-tserver.
-  echo "${compiler_args[*]}" >"link_cmd_${output_file}.txt"
+  # producing the LTO build for yb-tserver.  The Meson build of PostgreSQL links from the top of
+  # its build directory, so the file goes next to the output file.
+  output_dir=.
+  if [[ $output_file == */* ]]; then
+    output_dir=${output_file%/*}
+  fi
+  echo "${compiler_args[*]}" >"${output_dir}/link_cmd_${output_file_name}.txt"
 fi
 
-if [[ ${build_type:-} =~ ^asan &&
-      $PWD == */postgres_build/src/backend/utils/adt &&
-      # Turn off UBSAN instrumentation in a number of PostgreSQL source files determined by the
-      # $NO_UBSAN_RE regular expression. See the definition of NO_UBSAN_RE for details.
-      $compiler_args_str =~ .*\ -c\ -o\ ${NO_UBSAN_RE}[.]o\ ${NO_UBSAN_RE}[.]c\ .* ]]; then
+# Turn off UBSAN instrumentation in a number of PostgreSQL source files determined by the
+# $NO_UBSAN_RE regular expression. See the definition of NO_UBSAN_RE for details.  The second
+# pattern matches the Meson build of PostgreSQL, which compiles from the top of its build
+# directory.
+if [[ ${build_type:-} =~ ^asan ]] &&
+   [[ ( $PWD == */postgres_build/src/backend/utils/adt &&
+        $compiler_args_str =~ .*\ -c\ -o\ ${NO_UBSAN_RE}[.]o\ ${NO_UBSAN_RE}[.]c\ .* ) ||
+      ( $PWD == */postgres_meson_build &&
+        $compiler_args_str =~ \ -c\ [^\ ]*/src/backend/utils/adt/${NO_UBSAN_RE}[.]c($|\ ) ) ]]; then
   rewritten_args=()
   for arg in "${compiler_args[@]}"; do
     case $arg in

@@ -54,7 +54,8 @@ if host_system == 'windows'
     '--FILEDESC', 'psql - the PostgreSQL interactive terminal',])
 endif
 
-psql = executable('psql',
+# YB: installed as ysqlsh
+psql = executable('ysqlsh',
   psql_sources,
   c_pch: pch_postgres_fe_h,
   include_directories: include_directories('.'),

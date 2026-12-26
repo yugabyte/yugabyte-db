@@ -12,13 +12,21 @@ endif
 
 dummy_seclabel = shared_module('dummy_seclabel',
   dummy_seclabel_sources,
-  kwargs: pg_test_mod_args,
+  # YB: installed, as YB's build_postgres.py installs it for YB's tests.
+  kwargs: pg_mod_args,
 )
 test_install_libs += dummy_seclabel
 
 test_install_data += files(
   'dummy_seclabel.control',
   'dummy_seclabel--1.0.sql',
+)
+
+# YB
+install_data(
+  'dummy_seclabel.control',
+  'dummy_seclabel--1.0.sql',
+  install_dir: dir_data_extension,
 )
 
 tests += {

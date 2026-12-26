@@ -134,14 +134,18 @@ def get_obj_paths_from_static_library(
     """
     Retrieve the list of object file paths contained in the given static library.
     """
-    ar_output = subprocess.check_output(['ar', '-t', static_lib_path]).decode('utf-8')
+    dir_path = os.path.dirname(static_lib_path)
+    # For a thin archive, ar prints member paths relative to the current directory, so run it in
+    # the library's directory.  Exclusions match the base name.
+    ar_output = subprocess.check_output(
+        ['ar', '-t', static_lib_path], cwd=dir_path).decode('utf-8')
     excluded_file_names = set(excluded_file_names)
     file_names = [line.strip() for line in ar_output.split('\n')]
     file_names = sorted([file_name for file_name in file_names if file_name])
     if excluded_file_names:
         file_names_after_exclusion = sorted([
             file_name for file_name in file_names
-            if file_name not in excluded_file_names])
+            if os.path.basename(file_name) not in excluded_file_names])
         if file_names == file_names_after_exclusion and must_exclude:
             raise ValueError(
                 f"Object file names contained in library {static_lib_path} "
@@ -150,7 +154,6 @@ def get_obj_paths_from_static_library(
             )
 
         file_names = file_names_after_exclusion
-    dir_path = os.path.dirname(static_lib_path)
     return [os.path.join(dir_path, file_name) for file_name in file_names]
 
 
@@ -524,33 +527,46 @@ class LinkHelper:
                     self.build_root)
                 for arg in yb_pgbackend_link_cmd:
                     if arg.endswith('.o'):
-                        if os.path.basename(arg) == 'main_cpp_wrapper.cc.o':
+                        # The second name is the object's name in the Meson build of Postgres.
+                        if os.path.basename(arg) in ('main_cpp_wrapper.cc.o',
+                                                     'main_main_cpp_wrapper.cc.o'):
                             # TOOD: why is this file even linked into libyb_pgbackend?
                             continue
                         self.new_args.append(os.path.join(pg_backend_build_dir, arg))
                         continue
-                    if (arg.startswith('-l') and
-                            not self.new_args.contains(arg) and
-                            not arg.startswith('-lyb_')):
+                    # The Meson build of Postgres passes third-party libraries as paths, not -l.
+                    if ((arg.startswith('-l') and not arg.startswith('-lyb_') or
+                            os.path.isabs(arg) and is_shared_lib(arg)) and
+                            not self.new_args.contains(arg)):
                         self.process_arg(arg)
 
     def add_pgcommon_srv_library(self) -> None:
         common_dir = os.path.join(self.build_root, 'postgres_build', 'src', 'common')
+        srv_lib_path = os.path.join(common_dir, 'libpgcommon_srv.a')
+        # The Meson build of Postgres (YB_PG_USE_MESON=1) symlinks its libraries into
+        # postgres_build.  Its object files are next to the real library, and its object names
+        # differ from make's.
+        is_meson_build = os.path.islink(srv_lib_path)
 
         # Instead of libpgcommon.a, use libpgcommon_srv.a in the server.
         obj_paths = get_obj_paths_from_static_library(
-            os.path.join(common_dir, 'libpgcommon_srv.a'),
+            os.path.realpath(srv_lib_path),
             # Exclude this file that has pg_link_canary_is_frontend returning false. Instead, allow
             # the version of this function from libpq (returning true) to be used.
             # See #22105 for more details.
-            excluded_file_names=['link-canary_srv.o'],
+            excluded_file_names=['link-canary.c.o' if is_meson_build else 'link-canary_srv.o'],
             must_exclude=True)
 
         self.new_args.extend(obj_paths)
 
         # We still need to provide the Postgres frontend version of link-canary.o that has
         # the pg_link_canary_is_frontend function returning true.
-        self.new_args.append(os.path.join(common_dir, 'link-canary.o'))
+        if is_meson_build:
+            self.new_args.append(os.path.join(
+                os.path.dirname(os.path.realpath(os.path.join(common_dir, 'libpgcommon.a'))),
+                'libpgcommon.a.p', 'link-canary.c.o'))
+        else:
+            self.new_args.append(os.path.join(common_dir, 'link-canary.o'))
 
     def add_final_args(self, lto_type: str) -> None:
         assert lto_type in ['full', 'thin']
@@ -589,7 +605,10 @@ class LinkHelper:
                 # -Wl,--allow-multiple-definition across the whole link.
                 '-Wl,--defsym=pg_encoding_to_char=pg_encoding_to_char_private',
                 '-Wl,--defsym=pg_char_to_encoding=pg_char_to_encoding_private',
-                '-L%s' % os.path.join(self.build_root, 'postgres_build', 'src', 'port'),
+                # The real directory: the Meson build symlinks a thin archive here, whose members
+                # the linker looks up relative to the directory it finds the archive in.
+                '-L%s' % os.path.dirname(os.path.realpath(os.path.join(
+                    self.build_root, 'postgres_build', 'src', 'port', 'libpgport_srv.a'))),
                 '-l:libpgport_srv.a',
             ])
 

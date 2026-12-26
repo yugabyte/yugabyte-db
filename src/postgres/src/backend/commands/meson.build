@@ -57,3 +57,11 @@ backend_sources += files(
   'view.c',
   'wait.c',
 )
+
+# YB
+backend_sources += files(
+  'yb_builtin.c',
+  'yb_cmds.c',
+  'yb_profile.c',
+  'yb_tablegroup.c',
+)

@@ -48,6 +48,13 @@ else
   var_cxxflags = ''
 endif
 var_cppflags = ' '.join(cppflags)
+# YB: werror=true makes the build use -Werror without putting it into the
+# compiler checks; extensions built with PGXS get it from CFLAGS, as they do
+# on the configure path.
+if get_option('werror')
+  var_cflags += ' -Werror'
+  var_cxxflags += ' -Werror'
+endif
 var_cflags_sl = ' '.join(cc.get_supported_arguments('-fPIC'))
 # explicitly add -Wl,--as-needed, normally added by meson, but we want it for
 # PGXS compatibility
@@ -58,11 +65,44 @@ var_ldflags = ' '.join(
 )
 var_ldflags_sl = ''.join(ldflags_sl)
 var_ldflags_ex = '' # FIXME
+
+# YB: as configure sets it.
+var_ldflags_ex = ' '.join(yb_exe_ldflags_ex)
+
+# YB: configure appends the --with-libraries directories (extra_lib_dirs) and
+# the -L directories of libxml2, lz4 and zstd to LDFLAGS, so PGXS links search
+# them for the libraries in LIBS.  Do the same.
+yb_ldflags_lib_dirs = get_option('extra_lib_dirs')
+foreach dep : [libxml, lz4, zstd]
+  if dep.found() and dep.type_name() == 'pkgconfig'
+    yb_ldflags_lib_dirs += dep.get_variable(pkgconfig: 'libdir')
+  endif
+endforeach
+foreach dir : yb_ldflags_lib_dirs
+  var_ldflags += ' -L' + dir
+endforeach
+
 # FIXME - some extensions might directly use symbols from one of libs. If
 # that symbol isn't used by postgres, and statically linked, it'll cause an
 # undefined symbol at runtime. And obviously it'll cause problems for
 # executables, although those are probably less common.
 var_libs = ''
+
+# YB: what configure puts in LIBS, in configure's order: PGXS links programs
+# with $(LIBS), and pg_config --libs reports it.  A dependency can't be turned
+# into flags in meson.build, so this names the libraries configure's checks
+# find.
+yb_libs = []
+yb_libs += lz4.found() ? ['-llz4'] : []
+yb_libs += libxml.found() ? ['-lxml2'] : []
+yb_libs += ssl_library == 'openssl' ? ['-lssl', '-lcrypto'] : []
+yb_libs += gssapi.found() ? ['-lgssapi_krb5'] : []
+yb_libs += zlib.found() ? ['-lz'] : []
+if readline.found()
+  yb_libs += readline.name() in ['libedit', 'edit'] ? '-ledit' : '-lreadline'
+endif
+yb_libs += cc.find_library('m', required: false).found() ? ['-lm'] : []
+var_libs = ' '.join(yb_libs)
 
 
 pg_config_paths = configure_file(
@@ -118,6 +158,23 @@ install_headers(
   install_dir: dir_include_server,
 )
 
+# YB: the make install copies every top-level header into the server include
+# dir; these are the YB ones.
+install_headers(
+  'pg_yb_utils.h',
+  'yb_ash.h',
+  'yb_dist_trace.h',
+  'yb_file_utils.h',
+  'yb_internal_conn.h',
+  'yb_qpm.h',
+  'yb_query_diagnostics.h',
+  'yb_tcmalloc_utils.h',
+  'yb_terminated_queries.h',
+  'yb_ysql_conn_mgr_helper.h',
+  'ybctid.h',
+  install_dir: dir_include_server,
+)
+
 subdir('catalog')
 subdir('nodes')
 subdir('pch')
@@ -157,6 +214,11 @@ header_subdirs = [
   'portability',
 ]
 
+# YB
+header_subdirs += [
+  'ybgate',
+]
+
 # XXX: installing headers this way has the danger of installing editor files
 # etc, unfortunately install_subdir() doesn't allow including / excluding by
 # pattern currently.
@@ -180,6 +242,29 @@ install_subdir('catalog',
     'renumber_oids.pl',
     'unused_oids',
   ] + bki_data,
+)
+
+# YB: install the YugabyteDB headers that the YB-modified server headers include
+# (e.g. utils/elog.h includes yb/yql/pggate/util/ybc_util.h), so that
+# extensions build against an installed tree.  Keep in sync with
+# YB_PGGATE_HEADERS in Makefile.
+yb_pggate_srcdir = yb_src_root / 'src/yb/yql/pggate'
+install_data(
+  yb_pggate_srcdir / 'pg_metrics_list.h',
+  yb_pggate_srcdir / 'ybc_dist_trace.h',
+  yb_pggate_srcdir / 'ybc_gflags.h',
+  yb_pggate_srcdir / 'ybc_pg_typedefs.h',
+  yb_pggate_srcdir / 'ybc_pggate.h',
+  install_dir: dir_include_server / 'yb/yql/pggate',
+)
+install_data(
+  yb_pggate_srcdir / 'util/ybc_guc.h',
+  yb_pggate_srcdir / 'util/ybc_util.h',
+  install_dir: dir_include_server / 'yb/yql/pggate/util',
+)
+install_data(
+  yb_pggate_srcdir / 'webserver/ybc_pg_webserver_wrapper.h',
+  install_dir: dir_include_server / 'yb/yql/pggate/webserver',
 )
 
 # autoconf generates the file there, ensure we get a conflict
