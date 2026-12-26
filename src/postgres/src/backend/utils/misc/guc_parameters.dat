@@ -4378,6 +4378,13 @@
   boot_val => 'false',
 },
 
+{ name => 'yb_enable_legacy_transaction_restart', type => 'bool', context => 'PGC_SUSET', group => 'COMPAT_OPTIONS_PREVIOUS',
+  short_desc => 'Retry a whole transaction with the legacy in-place restart.',
+  long_desc => 'A query layer retry that restarts the whole transaction normally aborts the failed attempt and replays BEGIN. When enabled, the retry instead replaces the DocDB transaction without aborting the PG transaction, which lets PG state from the failed attempt survive into the retry. Use only to go back to the old behavior.',
+  variable => 'yb_enable_legacy_transaction_restart',
+  boot_val => 'false',
+},
+
 { name => 'yb_enable_listen_notify', type => 'bool', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
   short_desc => 'Enables LISTEN/NOTIFY.',
   flags => 'GUC_NOT_IN_SAMPLE',

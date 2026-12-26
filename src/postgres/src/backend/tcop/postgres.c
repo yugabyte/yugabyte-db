@@ -2105,7 +2105,8 @@ exec_parse_message(const char *query_string,	/* string to execute */
  *
  * Process a "Bind" message to create a portal from a prepared statement
  */
-static void
+/* YB: not static, so a query-layer retry can run a Bind again */
+void
 exec_bind_message(StringInfo input_message)
 {
 	const char *portal_name;
