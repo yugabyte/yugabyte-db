@@ -26,6 +26,12 @@
 #
 # The whole-program link needs ~13 GiB of free RAM (same gate as yb_release's server link).
 #
+# On macOS, where no full-LTO third-party archive is published, the shim is a dynamic build:
+# lib/ holds libyb_thin_client.dylib and every non-system dylib it loads, all loading each other
+# through @loader_path (python/yugabyte/thin_client_mac_bundle.py). It builds in the external
+# build root (<src>__build), so --no-tcmalloc does not reconfigure the in-tree build of the same
+# build type.
+#
 # usage: src/yb/thin_client/yb_release [build_type]     (build_type defaults to "release")
 #        --destination <dir>   also copy the tarball into <dir> (like yb_release --destination)
 
@@ -51,8 +57,63 @@ validate_build_type "$build_type"
 activate_virtualenv
 set_pythonpath
 
-readonly lib_name="libyb_thin_client.so"
 readonly cmake_target="yb_thin_client"
+build_descriptor=$( mktemp )
+
+# The build root of the last yb_build.sh run, which was given --write-build-descriptor.
+descriptor_build_root() {
+  local root
+  root=$( sed -n 's/^build_root: "\(.*\)"$/\1/p' "$build_descriptor" )
+  [[ -d $root ]] || fatal "No build root recorded in $build_descriptor"
+  echo "$root"
+}
+
+# Packages the given files as lib/, with the header and version file, into $YB_SRC_ROOT/build.
+package_release() {
+  local version commit arch system pkg_name stage pkg_dir release_dir tarball
+  version=$( tr -d '[:space:]' < "$yb_src_root/version.txt" 2>/dev/null || echo "0.0.0.0" )
+  commit=$( cd "$yb_src_root" && git rev-parse --short HEAD 2>/dev/null || echo unknown )
+  arch=$( uname -m )
+  system=$( uname -s | tr '[:upper:]' '[:lower:]' )
+  pkg_name="yb_thin_client-${version}-${commit}-${build_type}-${system}-${arch}"
+
+  stage=$( mktemp -d )
+  pkg_dir="$stage/$pkg_name"
+  mkdir -p "$pkg_dir/lib" "$pkg_dir/include"
+  cp -R "$@" "$pkg_dir/lib/"
+  cp "$script_dir/yb_thin_client.h" "$pkg_dir/include/yb_thin_client.h"
+  cp "$yb_src_root/version.txt" "$pkg_dir/version.txt"
+
+  release_dir="$yb_src_root/build"
+  mkdir -p "$release_dir"
+  tarball="$release_dir/${pkg_name}.tar.gz"
+  tar -czf "$tarball" -C "$stage" "$pkg_name"
+  rm -rf "$stage"
+  log "Packaged: $tarball ($( du -h "$tarball" | cut -f1 ))"
+
+  if [[ -n "$destination" ]]; then
+    [[ -d "$destination" ]] || fatal "Destination $destination is not a directory"
+    cp "$tarball" "$destination/"
+    log "Copied to $destination/${pkg_name}.tar.gz"
+  fi
+}
+
+if is_mac; then
+  export YB_USE_EXTERNAL_BUILD_ROOT=1
+  mkdir -p "$YB_BUILD_EXTERNAL_PARENT_DIR"
+  log "Building $cmake_target (dynamic, no tcmalloc, $build_type)"
+  YB_BUILD_TESTS=false "$yb_src_root/yb_build.sh" "$build_type" --no-tcmalloc --skip-java \
+    --target "$cmake_target" --write-build-descriptor "$build_descriptor"
+  build_root=$( descriptor_build_root )
+
+  bundle_dir=$( mktemp -d )
+  python3 -m yugabyte.thin_client_mac_bundle --build-root "$build_root" --output-dir "$bundle_dir"
+  package_release "$bundle_dir"/*
+  rm -rf "$bundle_dir" "$build_descriptor"
+  exit 0
+fi
+
+readonly lib_name="libyb_thin_client.so"
 
 # Configure only; the closure is compiled below. Building the yb_thin_client .so *target* would drag
 # in ~14000 files never linked into the client, because in ninja it carries order-only edges onto
@@ -62,12 +123,10 @@ readonly cmake_target="yb_thin_client"
 # a process that owns its own; the code is #ifdef-guarded to fall back to libc malloc/free.
 # --force-run-cmake so --no-tcmalloc is (re)applied to an already-configured tree.
 log "Configuring the full-LTO tree (no tcmalloc, $build_type)"
-build_log=$( mktemp )
 YB_LINKING_TYPE=full-lto YB_BUILD_TESTS=false \
   "$yb_src_root/yb_build.sh" "$build_type" --no-tcmalloc --force-run-cmake --cmake-only \
-  --skip-java 2>&1 | tee "$build_log"
-build_root=$( grep -E '^Build directory' "$build_log" | tail -1 | sed -E 's/^[^:]*:[[:space:]]*//' )
-[[ -d "$build_root" ]] || fatal "Could not determine the full-LTO build root from the build output"
+  --skip-java --write-build-descriptor "$build_descriptor"
+build_root=$( descriptor_build_root )
 log "Full-LTO build root: $build_root"
 
 lto_out="$build_root/lib/$lib_name"
@@ -173,28 +232,5 @@ if [[ -n $unexpected_needed ]]; then
     "${unexpected_needed//$'\n'/ }"
 fi
 
-version=$( tr -d '[:space:]' < "$yb_src_root/version.txt" 2>/dev/null || echo "0.0.0.0" )
-commit=$( cd "$yb_src_root" && git rev-parse --short HEAD 2>/dev/null || echo unknown )
-arch=$( uname -m )
-system=$( uname -s | tr '[:upper:]' '[:lower:]' )
-pkg_name="yb_thin_client-${version}-${commit}-${build_type}-${system}-${arch}"
-
-stage=$( mktemp -d )
-pkg_dir="$stage/$pkg_name"
-mkdir -p "$pkg_dir/lib" "$pkg_dir/include"
-cp "$lto_out" "$pkg_dir/lib/$lib_name"
-cp "$script_dir/yb_thin_client.h" "$pkg_dir/include/yb_thin_client.h"
-cp "$yb_src_root/version.txt" "$pkg_dir/version.txt"
-
-release_dir="$yb_src_root/build"
-mkdir -p "$release_dir"
-tarball="$release_dir/${pkg_name}.tar.gz"
-tar -czf "$tarball" -C "$stage" "$pkg_name"
-rm -rf "$stage"
-log "Packaged: $tarball ($( du -h "$tarball" | cut -f1 ))"
-
-if [[ -n "$destination" ]]; then
-  [[ -d "$destination" ]] || fatal "Destination $destination is not a directory"
-  cp "$tarball" "$destination/"
-  log "Copied to $destination/${pkg_name}.tar.gz"
-fi
+package_release "$lto_out"
+rm -f "$build_descriptor"
