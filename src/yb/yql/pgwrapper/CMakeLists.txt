@@ -161,6 +161,8 @@ ADD_YB_TEST(pg_cbo_dependent_flags-test)
 if (NOT APPLE)
   # We disable this test when running on Apple platform as it does not support cgroups.
   ADD_YB_TEST(pg_cgroups-test)
+  # Sends signals to individual threads and reads their state from /proc.
+  ADD_YB_TEST(pg_signal-test)
 endif()
 ADD_YB_TEST(pg_analyze_mem-test)
 ADD_YB_TEST(pg_clock_skew-test)
