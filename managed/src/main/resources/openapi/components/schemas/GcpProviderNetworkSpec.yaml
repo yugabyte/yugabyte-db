@@ -1,0 +1,39 @@
+title: GcpProviderNetworkSpec
+description: |
+  GcpProviderNetworkSpec
+
+  The VPC network, firewall tags and subnets of a GCP provider. Part of ProviderNetworkSpec.
+type: object
+required:
+  - cloud
+  - project
+  - network
+  - regions
+properties:
+  cloud:
+    $ref: "./ProviderNetworkCloud.yaml"
+  project:
+    description: GCP project of the nodes
+    type: string
+    minLength: 1
+  shared_vpc_project:
+    description: 'Host project of the network, when the network is a shared VPC of another project'
+    type: string
+  network:
+    description: 'Name of the VPC network. A GCP network is global, so all regions use it.'
+    type: string
+    minLength: 1
+  firewall_tags:
+    description: 'Network tags that YBA puts on the nodes, which the firewall rules target'
+    type: array
+    items:
+      type: string
+      minLength: 1
+  regions:
+    description: 'Regions of the provider, each with its subnet'
+    type: array
+    items:
+      $ref: "./GcpProviderNetworkRegion.yaml"
+    minItems: 1
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview
