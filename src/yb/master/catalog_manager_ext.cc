@@ -226,8 +226,8 @@ void TableWithTabletsEntries::AddToBackupEntries(
   table_entry.AppendToString(&output);
   *table_backup_entry->mutable_entry() =
       TableWithTabletsEntries::ToSysRowEntry(table_id, SysRowEntryType::TABLE, std::move(output));
-  if (!table_entry.schema().deprecated_pgschema_name().empty()) {
-    table_backup_entry->set_pg_schema_name(table_entry.schema().deprecated_pgschema_name());
+  if (!pg_schema_name.empty()) {
+    table_backup_entry->set_pg_schema_name(pg_schema_name);
   }
   for (const auto& [tablet_id, tablet_entry] : tablets_entries) {
     std::string output;
@@ -1698,6 +1698,25 @@ Result<CatalogManager::BackupEntriesAndTabletLimitInfo> CatalogManager::GetBacku
     replication_info_and_num_tablets.push_back({
         GetTableReplicationInfoWithDefault(table_ptr),
         table_with_tablets.tablets_entries.size()});
+    if (!table_ptr->ShouldLookupPgSchemaName()) {
+      continue;
+    }
+    // The import pairs this table with a table that the schema dump created, by table name and PG
+    // schema name. ALTER SCHEMA RENAME leaves the schema name stored with the DocDB table stale
+    // (#26196), so use the PG catalog as of read_time, which is what the dump reads.
+    auto pg_schema_name = GetYsqlManager().GetPgSchemaName(
+        VERIFY_RESULT(table_ptr->GetPgTableAllOids()), ReadHybridTime::SingleTime(read_time));
+    if (pg_schema_name.ok()) {
+      table_with_tablets.pg_schema_name = std::move(*pg_schema_name);
+    } else if (pg_schema_name.status().IsNotFound() &&
+               MasterError(pg_schema_name.status()) == MasterErrorPB::DOCDB_TABLE_NOT_COMMITTED) {
+      // The dump does not create this table. Keep the stored name: with an empty one the import
+      // would pair it with a table of the same name in any schema.
+      table_with_tablets.pg_schema_name =
+          table_with_tablets.table_entry.schema().deprecated_pgschema_name();
+    } else {
+      return pg_schema_name.status();
+    }
   }
   // Populate the backup_entries with SysTablesEntry and SysTabletsEntry.
   // Start with all colocated parent tables that have children.

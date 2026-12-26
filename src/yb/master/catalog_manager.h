@@ -246,6 +246,8 @@ struct TableWithTabletsEntries {
 
   SysTablesEntryPB table_entry;
   SysTabletsEntriesWithIds tablets_entries;
+  // Goes into the table's backup entry. Empty for a table that has no PG schema.
+  std::string pg_schema_name;
 };
 
 // What the master keeps of a split parent once its TabletInfo is dropped.
