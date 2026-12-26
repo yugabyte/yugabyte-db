@@ -758,6 +758,18 @@ begin_replication_step(void)
 
 	PushActiveSnapshot(GetTransactionSnapshot());
 
+	/*
+	 * YB: left to the tablet, a transaction's read time is the tablet's safe
+	 * time, which an operation still in flight there can hold below this
+	 * worker's previous commit; a write to a row that commit wrote then fails
+	 * as a serialization conflict.  Take it from this node's clock instead,
+	 * which is past that commit.  After the snapshot, because under READ
+	 * COMMITTED taking one resets the read point.  SERIALIZABLE always lets
+	 * the tablet pick it.
+	 */
+	if (IsYugaByteEnabled() && !IsolationIsSerializable())
+		HandleYBStatus(YBCPgEnsureReadPoint());
+
 	MemoryContextSwitchTo(ApplyMessageContext);
 }
 
@@ -2860,6 +2872,9 @@ apply_handle_update(StringInfo s)
 	MemoryContext oldctx;
 	bool		run_as_owner;
 
+	/* YB declarations */
+	AttrNumber	yb_minattr;
+
 	/*
 	 * Quick return if we are skipping data modification changes or handling
 	 * streamed transactions.
@@ -2914,6 +2929,14 @@ apply_handle_update(StringInfo s)
 	 * on the subscriber, since we are not touching those.
 	 */
 	target_perminfo = list_nth(estate->es_rteperminfos, 0);
+
+	/*
+	 * YB: YB relations index updatedCols from YBFirstLowInvalidAttributeNumber,
+	 * not FirstLowInvalidHeapAttributeNumber (see analyze.c), so use the
+	 * relation's own base.
+	 */
+	yb_minattr = YBGetFirstLowInvalidAttributeNumber(rel->localrel);
+
 	for (int i = 0; i < remoteslot->tts_tupleDescriptor->natts; i++)
 	{
 		CompactAttribute *att = TupleDescCompactAttr(remoteslot->tts_tupleDescriptor, i);
@@ -2932,7 +2955,7 @@ apply_handle_update(StringInfo s)
 			if (newtup.colstatus[remoteattnum] != LOGICALREP_COLUMN_UNCHANGED)
 				target_perminfo->updatedCols =
 					bms_add_member(target_perminfo->updatedCols,
-								   i + 1 - FirstLowInvalidHeapAttributeNumber);
+								   i + 1 - yb_minattr);
 		}
 	}
 
@@ -3826,6 +3849,15 @@ apply_handle_truncate(StringInfo s)
 	}
 
 	/*
+	 * YB: TRUNCATE is a DDL here.  It runs in the surrounding transaction, so
+	 * it applies atomically with the transaction's DML, and an error aborts
+	 * both.  That needs transactional DDL, which CREATE SUBSCRIPTION and
+	 * yb_acquire_subscription_lock check.
+	 */
+	if (IsYugaByteEnabled())
+		YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
+
+	/*
 	 * Even if we used CASCADE on the upstream primary we explicitly default
 	 * to replaying changes without further cascading. This might be later
 	 * changeable with a user specified option.
@@ -3842,6 +3874,10 @@ apply_handle_truncate(StringInfo s)
 						restart_seqs,
 						!MySubscription->runasowner,
 						false /* yb_is_top_level */ );
+
+	if (IsYugaByteEnabled())
+		YBMergeDdlTxnState();
+
 	foreach(lc, remote_rels)
 	{
 		LogicalRepRelMapEntry *rel = lfirst(lc);
@@ -5795,6 +5831,10 @@ run_apply_worker(void)
 	originid = replorigin_by_name(originname, true);
 	if (!OidIsValid(originid))
 		originid = replorigin_create(originname);
+
+	if (IsYugaByteEnabled())
+		yb_reset_origin_progress(originid);
+
 	replorigin_session_setup(originid, 0);
 	replorigin_xact_state.origin = originid;
 	origin_startpos = replorigin_session_get_progress(false);
@@ -6076,6 +6116,13 @@ SetupApplyOrSyncWorker(int worker_slot)
 	logicalrep_worker_attach(worker_slot);
 
 	Assert(am_tablesync_worker() || am_sequencesync_worker() || am_leader_apply_worker());
+
+	/*
+	 * YB: the context names the failing change and carries the finish LSN that
+	 * ALTER SUBSCRIPTION ... SKIP needs.  Without it a conflict raised by
+	 * storage, such as a duplicate key, could not be skipped.
+	 */
+	yb_keep_docdb_error_context = true;
 
 	/* Setup signal handling */
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
@@ -6614,7 +6661,8 @@ yb_acquire_subscription_lock(void)
 	 * invalidation messages applied by AcceptInvalidationMessages, which
 	 * needs cluster-wide object locking and invalidation messages.  Without
 	 * them a cross-node DISABLE or DROP would go unnoticed.  The worker's
-	 * catalog writes need transactional DDL.  CREATE SUBSCRIPTION checks the
+	 * catalog writes, and a replicated TRUNCATE, which joins the apply
+	 * transaction, need transactional DDL.  CREATE SUBSCRIPTION checks the
 	 * same, but the settings can change after it.  The launcher starts the
 	 * worker again every wal_retrieve_retry_interval, so it starts once they
 	 * are on.
@@ -6683,4 +6731,17 @@ yb_acquire_subscription_lock(void)
 	LWLockAcquire(LogicalRepWorkerLock, LW_EXCLUSIVE);
 	MyLogicalRepWorker->yb_owns_subscription = true;
 	LWLockRelease(LogicalRepWorkerLock);
+}
+
+/*
+ * Discard an origin's in-memory progress before a worker resumes from it.
+ * A drop clears it only on the node that ran the drop, and origin IDs are
+ * reused, so another node may hold a dropped origin's stale progress.  With no
+ * durable progress yet, the worker starts from the slot's confirmed position.
+ */
+void
+yb_reset_origin_progress(ReplOriginId originid)
+{
+	replorigin_advance(originid, InvalidXLogRecPtr, InvalidXLogRecPtr,
+					   true /* go backward */ , false /* WAL log */ );
 }
