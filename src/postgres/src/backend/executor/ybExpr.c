@@ -37,6 +37,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
 #include "parser/parse_type.h"
 #include "pg_yb_utils.h"
 #include "utils/builtins.h"
@@ -195,6 +196,23 @@ yb_expr_instantiate_exprs_mutator(Node *node, EState *estate)
 									  isnull,
 									  get_typbyval(func->funcresulttype));
 		}
+	}
+	else if (IsA(node, ScalarArrayOpExpr) &&
+			 !OidIsValid(((ScalarArrayOpExpr *) node)->hashfuncid) &&
+			 !IsA(lsecond(((ScalarArrayOpExpr *) node)->args), Const))
+	{
+		Node	   *result = expression_tree_mutator(node,
+													 yb_expr_instantiate_exprs_mutator,
+													 (void *) estate);
+
+		/*
+		 * The planner hashes only arrays that are constant at plan time.  An
+		 * array that was a Param is constant from here on, so give DocDB the
+		 * same chance to use a hash table (it falls back to a linear search
+		 * if it can't).
+		 */
+		convert_saop_to_hashed_saop(result);
+		return result;
 	}
 	else if (IsA(node, SQLValueFunction))
 	{
