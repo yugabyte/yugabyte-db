@@ -61,6 +61,13 @@ public abstract class BasePgSubscriptionRandomWorkloadTest
   private static final List<String> CONFLICT_STATES =
       Arrays.asList("40001", "40P01", "23505", "23503");
 
+  /**
+   * COMMIT's error when the transaction needed a read restart that no statement reported.  The
+   * transaction is aborted.  Matched by message, so that other internal errors fail the test.
+   */
+  private static final String COMMIT_NEEDS_RESTART =
+      "Commit of transaction that requires restart is not allowed";
+
   private static final long ROUND_TIMEOUT_MS = BuildTypeUtil.adjustTimeout(600000);
 
   protected BasePgSubscriptionRandomWorkloadTest(String replicaIdentity) {
@@ -262,11 +269,13 @@ public abstract class BasePgSubscriptionRandomWorkloadTest
         seq++;
         committed.incrementAndGet();
       } catch (SQLException e) {
-        // Another session got there first: a write conflict, a deadlock, or a unique or foreign
-        // key the other session's commit made us violate.  The transaction is lost.  Anything
-        // else is a bug in the workload or the server, and fails the test.
+        // Another session got there first: a write conflict, a deadlock, a unique or foreign key
+        // the other session's commit made us violate, or a read restart found only at COMMIT.  The
+        // transaction is lost.  Anything else is a bug in the workload or the server, and fails
+        // the test.
         conn.rollback();
-        if (!CONFLICT_STATES.contains(e.getSQLState())) {
+        if (!CONFLICT_STATES.contains(e.getSQLState())
+            && !e.getMessage().contains(COMMIT_NEEDS_RESTART)) {
           throw e;
         }
         conflicts.incrementAndGet();
