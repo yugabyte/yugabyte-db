@@ -47,7 +47,6 @@
 #include "access/htup_details.h"
 #include "access/yb_scan_plan.h"
 #include "access/yb_target.h"
-#include "catalog/partition.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_operator.h"
@@ -138,7 +137,6 @@ static SetOp *create_setop_plan(PlannerInfo *root, SetOpPath *best_path,
 static RecursiveUnion *create_recursiveunion_plan(PlannerInfo *root, RecursiveUnionPath *best_path);
 static LockRows *create_lockrows_plan(PlannerInfo *root, LockRowsPath *best_path,
 									  int flags);
-static bool yb_update_modifies_partition_key(Relation leaf_rel, Bitmapset *update_attrs);
 static bool yb_single_row_update_or_delete_path(PlannerInfo *root,
 												ModifyTablePath *path,
 												List **modify_tlist,
@@ -146,7 +144,8 @@ static bool yb_single_row_update_or_delete_path(PlannerInfo *root,
 												List **result_tlist,
 												List **returning_cols,
 												bool *no_row_trigger,
-												List **no_update_index_list);
+												List **no_update_index_list,
+												YbRowChecks **row_checks);
 static ModifyTable *create_modifytable_plan(PlannerInfo *root, ModifyTablePath *best_path);
 static Limit *create_limit_plan(PlannerInfo *root, LimitPath *best_path,
 								int flags);
@@ -3309,46 +3308,6 @@ yb_target_has_transition_tables(Oid relid, CmdType operation)
 }
 
 /*
- * yb_leaf_update_modifies_partition_key
- *
- * Returns true if any column in the input bitmapset is a partition key column
- * of any ancestor partitioned table.
- * Note that ancestor partitioned tables may have non-overlapping partition keys
- * as well as different column orderings. An update that modifies the partition
- * key at any level counts as a cross-partition update and must be handled as a
- * distributed transaction.
- * For example:
- * Root table: (k1 INT, k2 INT, v INT) PARTITION BY RANGE (k1)
- * Mid-level table: (k2 INT, k1 INT, v INT) PARTITION BY RANGE (k2)
- * Leaf table: (v INT, k1 INT, k2 INT)
- * UPDATE leaf SET k1 = 10 WHERE k2 = 1;
- */
-static bool
-yb_update_modifies_partition_key(Relation leaf_rel, Bitmapset *update_attrs)
-{
-	List	   *ancestors = get_partition_ancestors(RelationGetRelid(leaf_rel));
-	ListCell   *lc;
-	bool		result = false;
-
-	foreach(lc, ancestors)
-	{
-		Oid			ancestor_relid = lfirst_oid(lc);
-		Relation	ancestor_rel = RelationIdGetRelation(ancestor_relid);
-
-		result = yb_has_ancestor_partition_attrs(leaf_rel, ancestor_rel,
-												 update_attrs);
-
-		RelationClose(ancestor_rel);
-
-		if (result)
-			break;
-	}
-
-	list_free(ancestors);
-	return result;
-}
-
-/*
  * yb_fetch_subpaths
  *
  * Helper function for yb_single_row_update_or_delete_path to fetch the
@@ -3518,7 +3477,8 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 									List **result_tlist,
 									List **returning_cols,
 									bool *no_row_trigger,
-									List **no_update_index_list)
+									List **no_update_index_list,
+									YbRowChecks **row_checks)
 {
 	RelOptInfo *relInfo = NULL;
 	Oid			relid;
@@ -3540,6 +3500,8 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 	Bitmapset  *pushdown_update_attrs = NULL;
 	Bitmapset  *affected_generated_attrs = NULL;
 	Bitmapset  *generated_cols_source_attrs = NULL;
+	YbRowChecks *update_row_checks = NULL;
+	bool		needs_stored_row = false;
 
 	/* Delay bailout because of not pushable expressions to analyze indexes. */
 	bool		has_unpushable_exprs = false;
@@ -3820,23 +3782,31 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 	}
 
 	/*
-	 * In most cases, the primary key of a leaf partition is a superset of the
-	 * partition key. However, it is possible that the two are non-overlapping
-	 * and in such cases, the primary key functions purely as a clustering key.
-	 * An example of this is when the root partition has no primary key while
-	 * leaf partition declare a partition level primary key:
-	 * CREATE TABLE root (part_key INT, cluster_key INT, v INT) PARTITION BY RANGE (part_key);
-	 * CREATE TABLE leaf PARTITION OF root (PRIMARY KEY (cluster_key)) FOR VALUES ...;
-	 *
-	 * In such cases, an update that modifies a partitioning key column could
-	 * result in the row being moved to a different partition. Disallow single
-	 * shard updates in such scenarios.
+	 * Row checks (NOT NULL, CHECK, partition, RLS and view checks) are
+	 * performed on the new row, which this path builds without reading the
+	 * stored row. If one of them needs the stored row, do not bail out until
+	 * after we analyse indexes, for the same reason as with unpushable
+	 * expressions. Those need the stored row anyway, so there is nothing to
+	 * decide for them. Neither is there without a primary key, which is what
+	 * identifies the row to write.
 	 */
-	if (path->operation == CMD_UPDATE && relation->rd_rel->relispartition &&
-		yb_update_modifies_partition_key(relation, update_attrs))
+	if (path->operation == CMD_UPDATE && !has_unpushable_exprs)
 	{
-		RelationClose(relation);
-		return false;
+		if (relation->rd_rel->relkind != RELKIND_RELATION ||
+			bms_is_empty(YBGetTablePrimaryKeyBms(relation)))
+			needs_stored_row = true;
+		else
+		{
+			List	   *wcoLists = path->withCheckOptionLists;
+
+			update_row_checks = YbClassifyRowChecks(relation, path->operation,
+													ONCONFLICT_NONE,
+													update_attrs,
+													pushdown_update_attrs,
+													(wcoLists ? linitial(wcoLists) : NIL),
+													linitial_int(path->resultRelations));
+			needs_stored_row = update_row_checks->needs_stored_row;
+		}
 	}
 
 	/*
@@ -3869,23 +3839,12 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 	}
 
 	/*
-	 * Now it is OK to bail out because of unpushable expressions.
+	 * Now it is OK to bail out because of unpushable expressions or row checks
+	 * that need the stored row.
 	 * We have made a list, and can skip unaffected indexes even though
 	 * the update is not single row.
 	 */
-	if (has_unpushable_exprs)
-	{
-		RelationClose(relation);
-		return false;
-	}
-
-	/*
-	 * Cannot allow check constraints for single-row update as we will need
-	 * to ensure we read all columns they reference to check them correctly.
-	 */
-	if (path->operation == CMD_UPDATE &&
-		tupDesc->constr &&
-		tupDesc->constr->num_check > 0)
+	if (has_unpushable_exprs || needs_stored_row)
 	{
 		RelationClose(relation);
 		return false;
@@ -4173,6 +4132,9 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 	/* Return column references collected before */
 	*column_refs = colrefs;
 
+	/* Only a plan that doesn't read the stored row has row checks. */
+	*row_checks = update_row_checks;
+
 	RelationClose(relation);
 	return true;
 }
@@ -4197,6 +4159,7 @@ create_modifytable_plan(PlannerInfo *root, ModifyTablePath *best_path)
 	List	   *returning_cols = NIL;
 	List	   *column_refs = NIL;
 	bool		yb_is_single_row_update_or_delete;
+	YbRowChecks *row_checks = NULL;
 
 	/*
 	 * If we are a single row UPDATE/DELETE in a YB relation, add Result subplan
@@ -4210,7 +4173,8 @@ create_modifytable_plan(PlannerInfo *root, ModifyTablePath *best_path)
 											&returning_cols, &no_row_trigger,
 											(best_path->operation == CMD_UPDATE ?
 											 &no_update_index_list :
-											 NULL));
+											 NULL),
+											&row_checks);
 	if (yb_is_single_row_update_or_delete)
 	{
 		subplan = (Plan *) make_one_row_result(result_tlist, NULL,
@@ -4253,6 +4217,7 @@ create_modifytable_plan(PlannerInfo *root, ModifyTablePath *best_path)
 	plan->ybColumnRefs = column_refs;
 	plan->no_row_trigger = no_row_trigger;
 	plan->yb_skip_entities = YbInitSkippableEntities(no_update_index_list);
+	plan->ybRowChecks = row_checks;
 	plan->ybInsertOnConflictPushdownPossible = YbIocPushdownPossible(root, plan);
 
 	copy_generic_path_info(&plan->plan, &best_path->path);

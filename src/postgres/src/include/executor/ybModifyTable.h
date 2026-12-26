@@ -287,6 +287,8 @@ extern bool YBCIsSingleRowTxnCapableRel(ResultRelInfo *resultRelInfo);
  * modify transaction.
  */
 extern bool YbIsSingleRowModifyTxnPlanned(PlannedStmt *pstmt, EState *estate);
+extern bool YbViewCheckCanPrecedeWrite(OnConflictAction action);
+extern const YbRowChecks *YbGetRowChecks(ResultRelInfo *resultRelInfo);
 
 extern Datum YBCGetYBTupleIdFromSlot(TupleTableSlot *slot);
 

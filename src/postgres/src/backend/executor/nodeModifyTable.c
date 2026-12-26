@@ -94,6 +94,7 @@
 
 /* YB includes */
 #include "access/sysattr.h"
+#include "access/yb_special_scans.h"
 #include "catalog/index.h"
 #include "catalog/pg_database.h"
 #include "executor/ybModifyTable.h"
@@ -276,6 +277,10 @@ static void YbDropInsertOnConflictReadSlots(YbInsertOnConflictBatchState *state)
 
 static bool ybCanSkipFetchingTargetTuple(ModifyTable *modifyTable,
 										 Relation targetRel);
+static TupleTableSlot *YbFetchUpdatedRow(ResultRelInfo *resultRelInfo,
+										 TupleTableSlot *slot);
+static Bitmapset *YbRemoveUnknownGeneratedCols(ResultRelInfo *resultRelInfo,
+											   Bitmapset *cols);
 
 /*
  * Verify that the tuples to be produced by INSERT match the
@@ -1140,6 +1145,7 @@ YbExecInsertAct(ModifyTableContext *context,
 	MemoryContext oldContext;
 
 	TupleTableSlot *ybConflictSlot = NULL;
+	bool		yb_view_checked = false;
 
 	/* INSTEAD OF ROW INSERT Triggers */
 	if (resultRelInfo->ri_TrigDesc &&
@@ -1296,7 +1302,7 @@ YbExecInsertAct(ModifyTableContext *context,
 		 * Check the constraints of the tuple.
 		 */
 		if (resultRelationDesc->rd_att->constr)
-			ExecConstraints(resultRelInfo, slot, estate, mtstate);
+			ExecConstraints(resultRelInfo, slot, estate, NULL /* yb_row_checks */ );
 
 		/*
 		 * Also check the tuple against the partition constraint, if there is
@@ -1308,6 +1314,22 @@ YbExecInsertAct(ModifyTableContext *context,
 			 (resultRelInfo->ri_TrigDesc &&
 			  resultRelInfo->ri_TrigDesc->trig_insert_before_row)))
 			ExecPartitionCheck(resultRelInfo, slot, estate, true);
+
+		/*
+		 * YB: A single-shard INSERT commits when it is written, so an error
+		 * raised after the write can't undo it. Run the views' checks before
+		 * the write.  A row that also hits a duplicate key then reports the
+		 * view's error, which is a real violation too.  Where a conflicting
+		 * row skips the write, YbIsSingleRowModifyTxnPlanned keeps the INSERT
+		 * off the single-shard path instead.
+		 */
+		if (estate->yb_es_is_single_row_modify_txn &&
+			YbViewCheckCanPrecedeWrite(onconflict) &&
+			resultRelInfo->ri_WithCheckOptions != NIL)
+		{
+			ExecWithCheckOptions(WCO_VIEW_CHECK, resultRelInfo, slot, estate);
+			yb_view_checked = true;
+		}
 
 		if (YbOnConflictClauseIsExplicitlySpecified(onconflict) &&
 			resultRelInfo->ri_NumIndices > 0)
@@ -1606,7 +1628,7 @@ YbExecInsertAct(ModifyTableContext *context,
 	 * ExecWithCheckOptions() will skip any WCOs which are not of the kind we
 	 * are looking for at this point.
 	 */
-	if (resultRelInfo->ri_WithCheckOptions != NIL)
+	if (resultRelInfo->ri_WithCheckOptions != NIL && !yb_view_checked)
 		ExecWithCheckOptions(WCO_VIEW_CHECK, resultRelInfo, slot, estate);
 
 	/* Process RETURNING if present */
@@ -2574,6 +2596,11 @@ ExecUpdateAct(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 	bool		partition_constraint_failed;
 	TM_Result	result;
 
+	/* YB: set only for a single-row UPDATE, which doesn't read the stored row */
+	const YbRowChecks *yb_row_checks =
+		context->mtstate->yb_skip_fetch_target_tuple ?
+		YbGetRowChecks(resultRelInfo) : NULL;
+
 	updateCxt->crossPartUpdate = false;
 
 	/*
@@ -2613,9 +2640,9 @@ lreplace:
 	 *    partition and primary keys do not overlap, a single-shard update may
 	 *    not have enough information about the partition key, as it skips
 	 *    reading the row from storage.
-	 * The presence of a scan node in the plan is used as a proxy for whether
-	 * the partition constraint check should be performed. The check is skipped
-	 * in two situations:
+	 * The planner decides whether the partition constraint check should be
+	 * performed (see YbClassifyRowChecks). The check is skipped in two
+	 * situations:
 	 *  - Single shard updates
 	 *  - Single row updates in distributed transactions where the planner
 	 *    determines that it is unnecessary to read the row from storage as
@@ -2623,7 +2650,7 @@ lreplace:
 	 *    (b) the WHERE clause of the query uniquely identifies the row
 	 */
 	partition_constraint_failed =
-		!context->mtstate->yb_skip_fetch_target_tuple &&
+		!(yb_row_checks && yb_row_checks->skip_partition_check) &&
 		resultRelationDesc->rd_rel->relispartition &&
 		!ExecPartitionCheck(resultRelInfo, slot, estate, false);
 
@@ -2672,6 +2699,12 @@ lreplace:
 		TupleTableSlot *inserted_tuple,
 				   *retry_slot;
 		ResultRelInfo *insert_destrel = NULL;
+
+		/*
+		 * YB: A row that moves must update every index.  An earlier row of this
+		 * statement may have left its skip list behind.
+		 */
+		YbClearSkippableEntities(&estate->yb_skip_entities);
 
 		/*
 		 * ExecCrossPartitionUpdate will first DELETE the row from the
@@ -2744,7 +2777,34 @@ lreplace:
 	 * have it validate all remaining checks.
 	 */
 	if (resultRelationDesc->rd_att->constr)
-		ExecConstraints(resultRelInfo, slot, estate, context->mtstate);
+	{
+		/*
+		 * YB: a single-row UPDATE builds the new row without reading the
+		 * stored one, so it skips the checks the planner proved to hold.
+		 */
+		if (yb_row_checks)
+		{
+			if (!ExecConstraints(resultRelInfo, slot, estate, yb_row_checks))
+			{
+				/*
+				 * PostgreSQL raises the error only for a row it found.  The
+				 * write would tell whether the row exists, but it must not be
+				 * sent, so read the row.  Then check the whole new row, which
+				 * raises the error with all of its values in the detail.
+				 */
+				TupleTableSlot *updated_row = YbFetchUpdatedRow(resultRelInfo,
+																slot);
+
+				if (updated_row == NULL)
+					return TM_Invisible;
+				ExecConstraints(resultRelInfo, updated_row, estate,
+								NULL /* yb_row_checks */ );
+				ExecDropSingleTupleTableSlot(updated_row);
+			}
+		}
+		else
+			ExecConstraints(resultRelInfo, slot, estate, NULL /* yb_row_checks */ );
+	}
 
 	if (IsYBRelation(resultRelationDesc))
 	{
@@ -2774,6 +2834,17 @@ lreplace:
 		ModifyTable *plan = (ModifyTable *) context->mtstate->ps.plan;
 
 		YbCopySkippableEntities(&estate->yb_skip_entities, plan->yb_skip_entities);
+
+		/*
+		 * SET g = DEFAULT marks a generated column for update even if no column
+		 * it reads is SET.  Then its value doesn't change, and without the
+		 * stored row the slot has only a NULL placeholder for it, so don't
+		 * write it.
+		 */
+		if (context->mtstate->yb_skip_fetch_target_tuple)
+			*yb_cols_marked_for_update =
+				YbRemoveUnknownGeneratedCols(resultRelInfo,
+											 *yb_cols_marked_for_update);
 
 		/*
 		 * If an update is a "single row transaction", then we have already
@@ -2939,8 +3010,14 @@ ExecUpdateEpilogue(ModifyTableContext *context, UpdateContext *updateCxt,
 	 *
 	 * ExecWithCheckOptions() will skip any WCOs which are not of the kind we
 	 * are looking for at this point.
+	 *
+	 * YB: YbClassifyRowChecks lets a single-row UPDATE skip the views' checks if
+	 * their filters read only primary key columns.  The WHERE clause already
+	 * matched them on the stored row, and the key can't change.
 	 */
-	if (resultRelInfo->ri_WithCheckOptions != NIL)
+	if (resultRelInfo->ri_WithCheckOptions != NIL &&
+		!(resultRelInfo->ri_ybRowChecks &&
+		  resultRelInfo->ri_ybRowChecks->skip_view_checks))
 		ExecWithCheckOptions(WCO_VIEW_CHECK, resultRelInfo,
 							 slot, context->estate);
 }
@@ -5936,6 +6013,16 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 	}
 
 	/*
+	 * YB: ri_ybRowChecks holds details about row checks that a single shard
+	 * UPDATE may skip.
+	 */
+	if (node->ybRowChecks)
+	{
+		Assert(list_length(resultRelations) == 1);
+		mtstate->resultRelInfo->ri_ybRowChecks = node->ybRowChecks;
+	}
+
+	/*
 	 * Now we may initialize the subplan.
 	 */
 	outerPlanState(mtstate) = ExecInitNode(subplan, estate, eflags);
@@ -7007,4 +7094,71 @@ ybCanSkipFetchingTargetTuple(ModifyTable *modifyTable, Relation targetRel)
 		return false;
 
 	return true;
+}
+
+/*
+ * YbFetchUpdatedRow
+ *
+ * Build the whole new row of a single-row UPDATE that didn't read the stored
+ * one: read it now, and lay the values PG computed, which 'slot' holds, over
+ * it.  Returns NULL if the row doesn't exist.  The caller must drop the slot.
+ *
+ * Columns DocDB computes keep their stored values: the planner keeps this path
+ * only when no constraint reads them.
+ */
+static TupleTableSlot *
+YbFetchUpdatedRow(ResultRelInfo *resultRelInfo, TupleTableSlot *slot)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	Bitmapset  *new_value_attrs = resultRelInfo->ri_ybRowChecks->new_value_attrs;
+	Datum		ybctid = YBCComputeYBTupleIdFromSlot(rel, slot);
+	HeapTuple	tuple;
+	TupleTableSlot *result;
+	int			i = -1;
+
+	if (ybctid == 0 || !YbFetchHeapTuple(rel, ybctid, &tuple))
+		return NULL;
+
+	result = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
+	heap_deform_tuple(tuple, tupdesc, result->tts_values, result->tts_isnull);
+	slot_getallattrs(slot);
+	while ((i = bms_next_member(new_value_attrs, i)) >= 0)
+	{
+		AttrNumber	attnum = i + YBGetFirstLowInvalidAttributeNumber(rel);
+
+		result->tts_values[attnum - 1] = slot->tts_values[attnum - 1];
+		result->tts_isnull[attnum - 1] = slot->tts_isnull[attnum - 1];
+	}
+	ExecStoreVirtualTuple(result);
+	result->tts_tableOid = RelationGetRelid(rel);
+
+	/* The values still point into the tuple. */
+	ExecMaterializeSlot(result);
+	heap_freetuple(tuple);
+	return result;
+}
+
+/*
+ * YbRemoveUnknownGeneratedCols
+ *
+ * Remove from 'cols' the generated columns that PG didn't compute a new value
+ * for, in a single-row UPDATE that didn't read the stored row.
+ */
+static Bitmapset *
+YbRemoveUnknownGeneratedCols(ResultRelInfo *resultRelInfo, Bitmapset *cols)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+	const YbRowChecks *checks = YbGetRowChecks(resultRelInfo);
+	int			i = -1;
+
+	while ((i = bms_next_member(cols, i)) >= 0)
+	{
+		AttrNumber	attnum = i + YBGetFirstLowInvalidAttributeNumber(rel);
+
+		if (TupleDescAttr(RelationGetDescr(rel), attnum - 1)->attgenerated &&
+			!bms_is_member(i, checks->new_value_attrs))
+			cols = bms_del_member(cols, i);
+	}
+	return cols;
 }

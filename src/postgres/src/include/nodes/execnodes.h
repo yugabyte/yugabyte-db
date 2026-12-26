@@ -677,6 +677,13 @@ typedef struct ResultRelInfo
 
 	bool		ri_ybUpsertModeChecked; /* YbCanUseUpsertMode() has run */
 	bool		ri_ybUpsertModeAllowed; /* YbCanUseUpsertMode() result */
+
+	/*
+	 * YB: the row checks a write that doesn't read the stored row may skip.
+	 * Set from the plan for a single-row UPDATE.  NULL for a write that has
+	 * the whole row, which skips none.
+	 */
+	YbRowChecks *ri_ybRowChecks;
 } ResultRelInfo;
 
 /* ----------------

@@ -403,6 +403,53 @@ typedef struct YbSkippableEntities
 } YbSkippableEntities;
 
 /*
+ * YbRowChecks says which row checks (NOT NULL, CHECK and partition constraints,
+ * and view checks) a write that doesn't read the stored row may skip, because YbClassifyRowChecks
+ * proved that they still hold.  Every check that isn't listed runs, so a check
+ * the classifier misses is never skipped.
+ *
+ * Everything here is in terms of the relation written, a leaf if it is
+ * partitioned: another partition has its own constraints, and may number its
+ * columns differently.  Column sets are offset by
+ * YBGetFirstLowInvalidAttributeNumber.
+ */
+typedef struct YbRowChecks
+{
+	NodeTag		type;
+
+	/* The relation written.  YbGetRowChecks rejects others. */
+	Oid			relid;
+
+	/* Some check needs the stored row, so the write must read it first. */
+	bool		needs_stored_row;
+
+	/*
+	 * Columns whose NOT NULL to skip.  The relcache doesn't keep the OIDs of
+	 * these constraints.
+	 */
+	Bitmapset  *skip_notnull_attrs;
+
+	/* pg_constraint OIDs of the CHECKs to skip */
+	List	   *skip_check_oids;
+
+	/*
+	 * No partition key column of any ancestor changes, so the row stays in this
+	 * leaf.  Skip the partition constraint, whose columns the write may not
+	 * know.
+	 */
+	bool		skip_partition_check;
+
+	/* Skip the checks of all views the write goes through. */
+	bool		skip_view_checks;
+
+	/*
+	 * Columns of the new row whose value PG computes.  The others keep their
+	 * stored value when the stored row is checked after a check fails.
+	 */
+	Bitmapset  *new_value_attrs;
+} YbRowChecks;
+
+/*
  * YbUpdateAffectedEntities holds planning time computation of entities (index,
  * constraints, etc) that maybe affected by a ModifyTable query (currently used
  * by only UPDATE or an INSERT ON CONFLICT DO UPDATE queries).
@@ -562,6 +609,11 @@ typedef struct ModifyTable
 	 * yb_update_affected_entities.
 	 */
 	YbSkippableEntities *yb_skip_entities;
+	/*
+	 * YB: for a single-row UPDATE that doesn't read the row, the row checks
+	 * of its one result relation.  NULL otherwise.
+	 */
+	YbRowChecks *ybRowChecks;
 } ModifyTable;
 
 struct PartitionPruneInfo;		/* forward reference to struct below */

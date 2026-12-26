@@ -1138,6 +1138,7 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_YbDropProfileStmt:
 		case T_YbTIDBitmap:
 		case T_YbSkippableEntities:
+		case T_YbRowChecks:
 		case T_YbUpdateAffectedEntities:
 		case T_YbMergeScanInfo:
 		case T_YbMergeScanStreamColInfo:
