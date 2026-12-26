@@ -17,12 +17,10 @@ import static org.yb.AssertionWrappers.assertTrue;
 
 import java.math.BigInteger;
 import java.sql.Connection;
-import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 
-import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.slf4j.Logger;
@@ -48,20 +46,6 @@ public class TestPgSubscriptionHybridTime extends BasePgSubscriptionApplyTest {
   private static final String PROGRESS_TABLE = "pg_yb_replication_origin_progress";
   // A hybrid time is far above 2^40; a SEQUENCE slot's counter is not.
   private static final BigInteger MIN_HYBRID_TIME_LSN = BigInteger.ONE.shiftLeft(40);
-
-  // The master creates the progress table in the background, and until it exists a worker's
-  // commits fail and it retries.  Wait for it so the tests don't run through those retries.
-  @Before
-  public void waitForProgressTable() throws Exception {
-    TestUtils.waitFor(() -> {
-      try (Connection conn = ybSystemConn()) {
-        scalar(conn, "SELECT count(*) FROM " + PROGRESS_TABLE);
-        return true;
-      } catch (SQLException e) {
-        return false;
-      }
-    }, TIMEOUT_MS, POLL_INTERVAL_MS);
-  }
 
   // ---------------------------------------------------------------------------
   //  Helpers

@@ -20,7 +20,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
-import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBParameterizedTestRunner;
@@ -67,20 +66,6 @@ public class TestPgSubscriptionApplyProgress extends BasePgSubscriptionApplyTest
       rs.next();
       return rs.getLong(1);
     }
-  }
-
-  // The master creates the table in the background, and until it exists a worker's commits fail
-  // and it retries.  Wait for it so those apply errors don't reach the tests' error counts.
-  @Before
-  public void waitForProgressTable() throws Exception {
-    TestUtils.waitFor(() -> {
-      try {
-        progressRows();
-        return true;
-      } catch (Exception e) {
-        return false;
-      }
-    }, TIMEOUT_MS, POLL_INTERVAL_MS);
   }
 
   private void restartApplyWorker() throws Exception {

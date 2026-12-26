@@ -24,7 +24,6 @@ import java.util.List;
 import java.util.Map;
 
 import org.junit.After;
-import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
@@ -71,20 +70,6 @@ public class TestPgSubscriptionOriginProgressMixedNodes extends BasePgSubscripti
       rs.next();
       return rs.getString(1);
     }
-  }
-
-  @Before
-  public void waitForProgressTable() throws Exception {
-    TestUtils.waitFor(() -> {
-      try (Connection conn = getConnectionBuilder().withTServer(ENABLED_NODE)
-                                 .withDatabase("yb_system").connect();
-           Statement stmt = conn.createStatement()) {
-        scalar(stmt, "SELECT count(*) FROM pg_yb_replication_origin_progress");
-        return true;
-      } catch (SQLException e) {
-        return false;
-      }
-    }, TIMEOUT_MS, POLL_INTERVAL_MS);
   }
 
   /** Origins are cluster-wide, so one a failed test leaves behind would change the next's IDs. */
