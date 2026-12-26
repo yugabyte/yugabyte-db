@@ -179,9 +179,8 @@ class FilterPolicy {
   virtual const KeyTransformer* GetKeyTransformer() const { return nullptr; }
 
   // Returns a mask with the bit of this policy's group. A read chooses which groups to check, see
-  // BloomFilterAwareFileFilter. Can have more bits that are not groups, for the user of
-  // ReadOptions::filter_groups_mask. Should always return the same value, because we store it when
-  // an SST file is opened.
+  // BloomFilterAwareFileFilter. Should always return the same value, because we store it when an
+  // SST file is opened.
   virtual FilterGroupsMask GroupMask() const = 0;
 
   // For policies without a group of their own. Only reads that check all groups check them. Uses

@@ -72,10 +72,6 @@ class BoundedRocksDbIterator final : public rocksdb::Iterator {
 
   void UseFastNext(bool value) override;
 
-  // rocksdb::ReadOptions::filter_groups_mask. Only collected for an iterator that checks all bloom
-  // filters in variable mode, else 0.
-  rocksdb::FilterGroupsMask filter_groups_mask() const { return filter_groups_mask_; }
-
   const rocksdb::FilterPolicies& filter_policies() const override {
     return iterator_->filter_policies();
   }
@@ -98,12 +94,6 @@ class BoundedRocksDbIterator final : public rocksdb::Iterator {
   const rocksdb::KeyValueEntry& FilterEntry(const rocksdb::KeyValueEntry& entry) const;
   Slice ClampToLowerKeyBound(Slice key) const;
 
-  static std::unique_ptr<rocksdb::Iterator> NewIterator(
-      rocksdb::DB* rocksdb, const rocksdb::ReadOptions& read_opts,
-      rocksdb::FilterGroupsMask* filter_groups_mask);
-
-  // Should be before iterator_, which is created with a pointer to it.
-  rocksdb::FilterGroupsMask filter_groups_mask_ = 0;
   std::unique_ptr<rocksdb::Iterator> iterator_;
   const KeyBounds* key_bounds_ = nullptr;
   bool checks_all_filters_ = false;

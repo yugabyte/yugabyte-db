@@ -149,8 +149,6 @@ class BlockBasedTable : public TableReader {
 
   bool IsSplitSst() const override { return true; }
 
-  FilterGroupsMask FilterGroupMask() const override;
-
   const FilterPolicy* filter_policy() const override;
 
   void SetDataFileReader(std::unique_ptr<RandomAccessFileReader>&& data_file) override;

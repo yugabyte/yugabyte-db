@@ -400,14 +400,12 @@ TEST_F(DocDBFilterPolicyTest, PrefixFilterPolicyRecognized) {
   size_t num_prefix = 0;
   for (const auto& [name, policy] : *options.supported_filter_policies) {
     const bool is_prefix = name.starts_with("DocKeyPrefixFilter.");
-    ASSERT_EQ(policy->GroupMask() & (up_to_v3 | prefix_columns),
-              is_prefix ? prefix_columns : up_to_v3) << name;
-    // The number of key columns can be told from the mask.
-    if (is_prefix) {
-      const auto num_columns = ASSERT_RESULT(CheckedStoull(name.substr(name.find('.') + 1)));
-      ASSERT_EQ(MaxKeyColumnsForFilters(policy->GroupMask(), 100, 1), num_columns) << name;
-      ASSERT_EQ(MaxKeyColumnsForFilters(policy->GroupMask(), num_columns - 1, 1), 0) << name;
-    }
+    ASSERT_EQ(policy->GroupMask(), is_prefix ? prefix_columns : up_to_v3) << name;
+    // The table has 2 hash columns.
+    const auto num_columns =
+        is_prefix ? ASSERT_RESULT(CheckedStoull(name.substr(name.find('.') + 1))) : 2;
+    ASSERT_EQ(MaxKeyColumnsForFilters({policy.get()}, 100, 2), num_columns) << name;
+    ASSERT_EQ(MaxKeyColumnsForFilters({policy.get()}, num_columns - 1, 2), 0) << name;
     num_prefix += is_prefix;
   }
   ASSERT_EQ(num_prefix, 32);
@@ -415,19 +413,24 @@ TEST_F(DocDBFilterPolicyTest, PrefixFilterPolicyRecognized) {
 
 // SST files with several kinds of bloom filters.
 TEST_F(DocDBFilterPolicyTest, MaxKeyColumnsForFilters) {
-  auto mask = [](size_t num_key_columns) {
-    return DocDbAwarePrefixFilterPolicy(
-        num_key_columns, rocksdb::FilterPolicy::kDefaultFixedSizeFilterBits, nullptr).GroupMask();
-  };
-  const auto up_to_v3 = BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr();
-  ASSERT_EQ(MaxKeyColumnsForFilters(0, 5, 1), 0);
-  ASSERT_EQ(MaxKeyColumnsForFilters(up_to_v3, 5, 2), 2);
-  ASSERT_EQ(MaxKeyColumnsForFilters(up_to_v3, 1, 2), 0);
-  ASSERT_EQ(MaxKeyColumnsForFilters(up_to_v3 | mask(3), 5, 1), 3);
+  const DocDbAwareHashedComponentsFilterPolicy hashed_components(kFilterBits, nullptr);
+  const DocDbAwareV2FilterPolicy v2(kFilterBits, nullptr);
+  const DocDbAwareV3FilterPolicy v3(kFilterBits, nullptr);
+  const DocDbAwarePrefixFilterPolicy p2(2, kFilterBits, nullptr);
+  const DocDbAwarePrefixFilterPolicy p3(3, kFilterBits, nullptr);
+  const DocDbAwarePrefixFilterPolicy p4(4, kFilterBits, nullptr);
+  const DocDbAwarePrefixFilterPolicy p7(7, kFilterBits, nullptr);
+  ASSERT_EQ(MaxKeyColumnsForFilters({}, 5, 0), 0);
+  // Without hash columns DocKeyV3Filter covers one range column, and older bloom filters none.
+  ASSERT_EQ(MaxKeyColumnsForFilters({&v3}, 5, 0), 1);
+  ASSERT_EQ(MaxKeyColumnsForFilters({&v2, &hashed_components}, 5, 0), 0);
+  ASSERT_EQ(MaxKeyColumnsForFilters({&v3}, 5, 2), 2);
+  ASSERT_EQ(MaxKeyColumnsForFilters({&v3}, 1, 2), 0);
+  ASSERT_EQ(MaxKeyColumnsForFilters({&v3, &p3}, 5, 0), 3);
   // A scan that fixes 2 columns can't use the bloom filter over 3.
-  ASSERT_EQ(MaxKeyColumnsForFilters(up_to_v3 | mask(3), 2, 1), 1);
-  ASSERT_EQ(MaxKeyColumnsForFilters(mask(3), 2, 1), 0);
-  ASSERT_EQ(MaxKeyColumnsForFilters(mask(2) | mask(4) | mask(7), 5, 1), 4);
+  ASSERT_EQ(MaxKeyColumnsForFilters({&v3, &p3}, 2, 0), 1);
+  ASSERT_EQ(MaxKeyColumnsForFilters({&p3}, 2, 0), 0);
+  ASSERT_EQ(MaxKeyColumnsForFilters({&p2, &p4, &p7}, 5, 0), 4);
 }
 
 TEST_F(DocDBFilterPolicyTest, UpToV3KeepsPrefixFilterFiles) {

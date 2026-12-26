@@ -13,12 +13,17 @@
 
 #include "yb/docdb/docdb_filter_policy.h"
 
+#include <algorithm>
 #include <array>
+
+#include <boost/container/small_vector.hpp>
 
 #include "yb/dockv/doc_key.h"
 #include "yb/dockv/value_type.h"
 
 #include "yb/common/schema.h"
+
+#include "yb/gutil/casts.h"
 
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
@@ -175,17 +180,14 @@ DocDbAwarePrefixFilterPolicy::GetKeyTransformer() const {
 }
 
 size_t MaxKeyColumnsForFilters(
-    rocksdb::FilterGroupsMask filter_groups_mask, size_t max_key_columns,
-    size_t up_to_v3_key_columns) {
+    const rocksdb::FilterPolicies& filter_policies, size_t max_key_columns,
+    size_t num_hash_key_columns) {
   size_t result = 0;
-  if ((filter_groups_mask & BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr()) &&
-      up_to_v3_key_columns <= max_key_columns) {
-    result = up_to_v3_key_columns;
-  }
-  for (size_t k = std::min(max_key_columns, kMaxDocKeyPrefixFilterColumns); k > result; --k) {
-    if (filter_groups_mask & (rocksdb::FilterGroupsMask{1} <<
-                              (DocDbAwarePrefixFilterPolicy::kKeyColumnsShift + k))) {
-      return k;
+  for (const auto* policy : filter_policies) {
+    const auto num_key_columns =
+        down_cast<const DocDbAwareFilterPolicyBase*>(policy)->NumKeyColumns(num_hash_key_columns);
+    if (num_key_columns <= max_key_columns) {
+      result = std::max(result, num_key_columns);
     }
   }
   return result;

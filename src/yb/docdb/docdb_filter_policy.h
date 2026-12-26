@@ -133,13 +133,9 @@ class DocDbAwarePrefixFilterPolicy : public DocDbAwareFilterPolicyBase {
 
   const KeyTransformer* GetKeyTransformer() const override;
 
-  // Also has a bit for the number of key columns, see MaxKeyColumnsForFilters().
   rocksdb::FilterGroupsMask GroupMask() const override {
-    return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kPrefixColumns).ToUIntPtr() |
-           (rocksdb::FilterGroupsMask{1} << (kKeyColumnsShift + num_key_columns_));
+    return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kPrefixColumns).ToUIntPtr();
   }
-
-  static constexpr size_t kKeyColumnsShift = 8;
 
   size_t NumKeyColumns(size_t num_hash_key_columns) const override { return num_key_columns_; }
 
@@ -149,9 +145,10 @@ class DocDbAwarePrefixFilterPolicy : public DocDbAwareFilterPolicyBase {
 };
 
 // Returns the most key columns, up to max_key_columns, that one of the bloom filters covers, or 0.
+// filter_policies should be from a regular DB, so all of them are DocDbAwareFilterPolicyBase.
 size_t MaxKeyColumnsForFilters(
-    rocksdb::FilterGroupsMask filter_groups_mask, size_t max_key_columns,
-    size_t up_to_v3_key_columns);
+    const rocksdb::FilterPolicies& filter_policies, size_t max_key_columns,
+    size_t num_hash_key_columns);
 
 // Returns the number of leading key columns that DocKeyPrefixFilter.<k> of new SST files should
 // cover. Returns nullopt if the table should use the default bloom filter, also when its value is
