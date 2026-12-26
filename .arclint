@@ -223,6 +223,7 @@
       "type": "script-and-regex",
       "include": [
         "(^src/postgres/.+/(specs|sql|expected)/[^/]+$)",
+        "(^src/postgres/src/test/subscription/t/yb\\.[^/]+\\.pl$)",
         "(^src/postgres/third-party-extensions/pg_partman/test/(.+/)*[^/]*$)"
       ],
       "exclude": [

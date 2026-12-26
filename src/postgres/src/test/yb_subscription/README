@@ -1,0 +1,122 @@
+src/test/yb_subscription/README
+
+Running the subscription TAP tests against YugabyteDB
+=====================================================
+
+The logical replication TAP tests in src/test/subscription/t run here against
+external clusters: a YugabyteDB subscriber, and a publisher that is either
+another YugabyteDB cluster or PostgreSQL.
+
+The harness is loaded with -MYbSubscriptionCommon before the test body runs.
+It patches PostgreSQL::Test::Cluster->new() to return a YbExternalNode, so a
+test that says
+
+    my $node = PostgreSQL::Test::Cluster->new('subscriber');
+
+gets a handle to the existing cluster instead of one built by initdb.  Each
+test gets its databases, subscriptions, slots and origins reset first.
+
+The tests
+---------
+
+They live with upstream's, in src/test/subscription/t, named as in the regress
+suite (see src/test/regress/README):
+
+    NAME.pl          upstream's, run unchanged
+    yb.port.NAME.pl  run in place of NAME.pl; every difference is marked "YB"
+    yb.orig.NAME.pl  YugabyteDB's own
+
+src/lint/yb_ported_tap_test.pl checks that each differing hunk of a port has a
+"YB" line, and that no multi-line string was re-indented.  upstream's own
+prove_check skips yb.*.pl (see ../subscription/Makefile).
+
+Tests a YugabyteDB publisher or subscriber cannot run skip themselves, with the
+reason: %YB_UNSUPPORTED and %YB_PUBLISHER_UNSUPPORTED in YbSubscriptionCommon.pm.
+
+Running under JUnit
+-------------------
+
+TestPgSubscriptionTapChange, TestPgSubscriptionTapDefault and
+TestPgSubscriptionTapFull each run every file, one JUnit test per file, between
+two MiniClusters, with the publisher's tables defaulting to that replica
+identity:
+
+    ./yb_build.sh release --java-test \
+      'org.yb.pgsql.TestPgSubscriptionTapDefault#testTap[001_rep_changes]'
+
+A new .pl file is picked up without a Java change.  Perl needs IPC::Run
+(dnf install perl-IPC-Run); YB_TAP_PERL picks the interpreter.  A few files
+are skipped whole, each with its reason (KNOWN_FAILURES in
+BasePgSubscriptionTapTest); YB_TAP_RUN_KNOWN_FAILURES=1 runs them.  A class
+takes well over surefire's per-class limit, so run it per test.
+
+The clusters get BasePgSubscriptionLifecycleTest's flags, which the Java
+subscription tests use, plus the few in BasePgSubscriptionTapTest.
+
+Running by hand
+---------------
+
+    ./start_yb_clusters.sh [CHANGE|DEFAULT|FULL]    # publisher's identity
+    ./run_subscription_tap.sh                       # every test
+    ./run_subscription_tap.sh 001_rep_changes.pl    # one test
+
+start_yb_clusters.sh starts a publisher on 127.0.0.1 and a subscriber on
+127.0.0.2 with yugabyted, using the JUnit flags; SUB_JOIN_ADDRS adds subscriber
+nodes, which yb.orig.206 needs.  run_subscription_tap.sh needs
+PG_PUBLISHER_CONNSTR, PG_PUBLISHER_PSQL_PATH, YB_SUBSCRIBER_CONNSTR and
+YB_YSQLSH_PATH.  One file without the runner:
+
+    perl -I../perl -I. -MYbSubscriptionCommon ../subscription/t/yb.port.001_rep_changes.pl
+
+For a PostgreSQL publisher, point PG_PUBLISHER_CONNSTR at it.  It needs
+wal_level=logical and max_logical_replication_workers >= 6.
+
+Flags that matter
+-----------------
+
+Missing, most of these show up as a hang rather than an error; the last is a
+debug-build crash.
+
+The publisher's replica identity is set by the tserver gflag
+ysql_yb_default_replica_identity as well as the GUC yb_default_replica_identity.
+pg_class.relreplident follows the GUC, while the DocDB table property follows
+the gflag, and the master builds a stream's replica identities from DocDB (see
+TODO(#22409) in pg_create_table.cc).  With only the GUC set, pg_class says one
+thing and the stream another; do not use pg_class to confirm the setting.
+
+ysql_pg_conf_csv must be written with braces, ysql_pg_conf_csv={...}, when
+passed to yugabyted.  Without them yugabyted appends a second ysql_pg_conf_csv
+of its own, gflags keeps the last one, and the cluster starts without the
+settings.
+
+max_logical_replication_workers must be at least 6: 010_truncate asks for that
+with append_conf, which cannot raise a PGC_POSTMASTER setting on a running
+server.
+
+cdcsdk_update_restart_time_interval_secs=1: wait_for_catchup on a YugabyteDB
+publisher waits for the subscription slot's restart time to pass a hybrid time
+read when the wait starts.  A HYBRID_TIME slot's restart time passes a commit
+only after the subscriber applied it and acknowledged it, and it moves once per
+this interval (60s by default).
+
+cdc_enable_intra_transactional_before_image: 015 and 016 update rows their own
+transaction inserted, whose before image the publisher cannot build otherwise.
+
+ysql_enable_auto_analyze=false: the tests drop and recreate databases, and
+DROP DATABASE waits on a ProcSignalBarrier that an auto-analyze backend
+connecting to that database never absorbs.
+
+TEST_dcheck_for_missing_schema_packing=false, on masters and tservers: a debug
+build CHECK fires when a table is created while a slot is being read (#32851).
+
+Topologies
+----------
+
+030_origin and 100_bugs build their own topologies, out of nodes that both
+publish and subscribe.  YbSubscriptionCommon.pm gives each node its own
+database on one of the two clusters (%NODES), which is why both clusters get
+the same flags.  Their nodes alternate between the clusters, so A <-> B in 030
+is a two-way replication between the two clusters, while 100's 'twoways' is one
+cluster subscribing to itself.  stop, start and restart do nothing on an
+external node, so the parts of a test that depend on a restart taking effect
+cannot pass.
