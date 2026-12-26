@@ -558,22 +558,34 @@ _readExtensibleNode(void)
 	READ_DONE();
 }
 
-/* YB: custom read for ScalarArrayOpExpr to conditionally skip hashfuncid/negfuncid */
-static ScalarArrayOpExpr *
-_readScalarArrayOpExpr(void)
+/*
+ * YB: custom read for Var.  At expression version 15 a PG15 yb-tserver wrote
+ * it, without varnullingrels (PG16) and varreturningtype (PG18); they keep
+ * their defaults, NULL and VAR_RETURNING_DEFAULT.
+ */
+static Var *
+_readVar(void)
 {
-	READ_LOCALS(ScalarArrayOpExpr);
+	bool		yb_pg15_format = (GetYbExpressionVersion() == 15);
 
-	READ_OID_FIELD(opno);
-	READ_OID_FIELD(opfuncid);
-	if (GetYbExpressionVersion() != 11)
+	READ_LOCALS(Var);
+
+	READ_INT_FIELD(varno);
+	READ_INT_FIELD(varattno);
+	READ_OID_FIELD(vartype);
+	READ_INT_FIELD(vartypmod);
+	READ_OID_FIELD(varcollid);
+	if (!yb_pg15_format)
 	{
-		READ_OID_FIELD(hashfuncid);
-		READ_OID_FIELD(negfuncid);
+		READ_BITMAPSET_FIELD(varnullingrels);
 	}
-	READ_BOOL_FIELD(useOr);
-	READ_OID_FIELD(inputcollid);
-	READ_NODE_FIELD(args);
+	READ_UINT_FIELD(varlevelsup);
+	if (!yb_pg15_format)
+	{
+		READ_ENUM_FIELD(varreturningtype, VarReturningType);
+	}
+	READ_UINT_FIELD(varnosyn);
+	READ_INT_FIELD(varattnosyn);
 	READ_LOCATION_FIELD(location);
 
 	READ_DONE();

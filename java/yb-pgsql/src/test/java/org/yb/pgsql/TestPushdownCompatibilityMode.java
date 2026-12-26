@@ -169,10 +169,6 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
       this(expr, behaviour, null);
     }
 
-    boolean isSaopExpression() {
-      return expr.contains("ANY") || expr.contains("ALL");
-    }
-
     String getExpectedError() {
       if (behaviour == Behaviour.kOperatorError) {
         return "No operator matches the given name and argument types";
@@ -196,18 +192,8 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
     }
   }
 
-  private void SetMixedModeSaopPushdown(String value) throws Exception {
-    Set<HostAndPort> tServers = miniCluster.getTabletServers().keySet();
-    for (HostAndPort tServer : tServers) {
-      LOG.info(String.format("Setting saop pushdown to %s for %s", value, tServer));
-      setServerFlag(tServer, "ysql_yb_mixed_mode_saop_pushdown", value);
-    }
-  }
-
   private void TestPushdowns(String prefix, List<Expression> expressions) throws Exception {
-    SetMixedModeSaopPushdown("true");
     CheckExprs(prefix, expressions, "0");
-    CheckExprs(prefix, expressions, "11");
     CheckExprs(prefix, expressions, "15");
     // PG19 as the source of the next major upgrade.
     CheckExprs(prefix, expressions, "19");
@@ -260,25 +246,14 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
         else
           CheckFilters(prefix, kStorageFilter, expr);
       } else if (expr.behaviour == Behaviour.kMMPushable) {
-        // Only 11 has a mixed mode safe list; any later major upgrade pushes nothing down.
-        if (!compatibility.equals("0") && !compatibility.equals("11"))
+        // Only 15 has a mixed mode safe list; any later major upgrade pushes nothing down.
+        if (!compatibility.equals("0") && !compatibility.equals("15"))
           CheckFilters(prefix, kLocalFilter, expr);
         else
           CheckFilters(prefix, kStorageFilter, expr);
       } else {
         CheckFailure(prefix, expr);
       }
-    }
-
-    if (compatibility.equals("11")) {
-      /* Retry any SAOP expressions with SAOP pushdown disabled */
-      SetMixedModeSaopPushdown("false");
-      for (Expression expr : exprs) {
-        if (expr.isSaopExpression()) {
-          CheckFilters(prefix, kLocalFilter, expr);
-        }
-      }
-      SetMixedModeSaopPushdown("true");
     }
   }
 
@@ -559,11 +534,17 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
 
     for (String expr : Arrays.asList(
       String.format("((%s <-> '(1,1)'::point) < '1'::double precision)", kPointColumn),
-      String.format("CASE WHEN (%s = 1) THEN true ELSE false END", kInt4Column),
       String.format("(%s = '1'::name)", kNameColumn)
     )) {
       exprs.add(new Expression(expr, Behaviour.kPushable));
     }
+    // CaseExpr is the same in PG15 and PG19.
+    exprs.add(new Expression(
+      String.format("CASE WHEN (%s = 1) THEN true ELSE false END", kInt4Column),
+      Behaviour.kMMPushable));
+    // A name column is the same in PG15 and PG19. Its = operator is not on the list.
+    exprs.add(new Expression(String.format("(%s IS NOT NULL)", kNameColumn),
+                             Behaviour.kMMPushable));
 
     TestPushdowns(
       String.format("EXPLAIN %s SELECT * FROM %s WHERE", kExplainArgs, kTableName),
@@ -643,12 +624,13 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
 
     List<Expression> exprs = CreateExpressions();
 
-    for (String condition : Arrays.asList(
+    exprs.add(new Expression(
       String.format("((%s <-> '(1,1)'::point) < '1'::double precision)", kPointColumn),
-      String.format("CASE WHEN (%s = 1) THEN true ELSE false END", kInt4Column)
-    )) {
-      exprs.add(new Expression(condition, Behaviour.kPushable));
-    }
+      Behaviour.kPushable));
+    // CaseExpr is the same in PG15 and PG19.
+    exprs.add(new Expression(
+      String.format("CASE WHEN (%s = 1) THEN true ELSE false END", kInt4Column),
+      Behaviour.kMMPushable));
 
     TestPushdowns(prefix, exprs);
   }
@@ -665,7 +647,9 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
       Arrays.asList(
         new Expression("(relname = 'pg_proc'::name)", Behaviour.kPushable),
         new Expression("(relowner = '10'::oid)", Behaviour.kPushable),
-        new Expression("(relkind = 'r'::\"char\")", Behaviour.kPushable)
+        new Expression("(relkind = 'r'::\"char\")", Behaviour.kPushable),
+        // System tables are the same in PG15 and PG19. int4gt is on the list.
+        new Expression("(relpages > 0)", Behaviour.kMMPushable)
       )
     );
   }
@@ -843,5 +827,22 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
 
     TestPushdowns(String.format("EXPLAIN %s SELECT * FROM %s WHERE", kExplainArgs, kTimeTable),
                           exprs);
+  }
+  // A pushed-down SET expression is a write, which DocDB must read in the format it was written
+  // in: at 15, PG15's, also when the tablet is on a PG19 yb-tserver.
+  @Test
+  public void TestUpdateSetExpression() throws Exception {
+    final String table = "update_set_table";
+    try (Statement statement = connection.createStatement()) {
+      statement.execute(String.format("CREATE TABLE %s (k INT PRIMARY KEY, v INT)", table));
+      statement.execute(String.format("INSERT INTO %s VALUES (1, 0)", table));
+      int expected = 0;
+      for (String compatibility : Arrays.asList("0", "15", "19")) {
+        SetCompatibilityMode(compatibility);
+        statement.execute(String.format("UPDATE %s SET v = v + 1 WHERE k = 1", table));
+        expected++;
+        assertOneRow(statement, String.format("SELECT v FROM %s WHERE k = 1", table), expected);
+      }
+    }
   }
 }

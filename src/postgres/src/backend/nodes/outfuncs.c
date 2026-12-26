@@ -728,22 +728,34 @@ _outA_Const(StringInfo str, const A_Const *node)
 }
 
 
-/* YB: custom write for ScalarArrayOpExpr to conditionally skip hashfuncid/negfuncid */
+/*
+ * YB: custom write for Var to skip varnullingrels (PG16) and varreturningtype
+ * (PG18) at expression version 15, which a PG15 yb-tserver can read.  The
+ * pushdown walker pushes down only Vars that have their defaults then.
+ */
 static void
-_outScalarArrayOpExpr(StringInfo str, const ScalarArrayOpExpr *node)
+_outVar(StringInfo str, const Var *node)
 {
-	WRITE_NODE_TYPE("SCALARARRAYOPEXPR");
+	bool		yb_pg15_format = (yb_serialize_expression_version == 15);
 
-	WRITE_OID_FIELD(opno);
-	WRITE_OID_FIELD(opfuncid);
-	if (yb_serialize_expression_version != 11)
-	{
-		WRITE_OID_FIELD(hashfuncid);
-		WRITE_OID_FIELD(negfuncid);
-	}
-	WRITE_BOOL_FIELD(useOr);
-	WRITE_OID_FIELD(inputcollid);
-	WRITE_NODE_FIELD(args);
+	WRITE_NODE_TYPE("VAR");
+
+	WRITE_INT_FIELD(varno);
+	WRITE_INT_FIELD(varattno);
+	WRITE_OID_FIELD(vartype);
+	WRITE_INT_FIELD(vartypmod);
+	WRITE_OID_FIELD(varcollid);
+	if (yb_pg15_format)
+		Assert(bms_is_empty(node->varnullingrels));
+	else
+		WRITE_BITMAPSET_FIELD(varnullingrels);
+	WRITE_UINT_FIELD(varlevelsup);
+	if (yb_pg15_format)
+		Assert(node->varreturningtype == VAR_RETURNING_DEFAULT);
+	else
+		WRITE_ENUM_FIELD(varreturningtype, VarReturningType);
+	WRITE_UINT_FIELD(varnosyn);
+	WRITE_INT_FIELD(varattnosyn);
 	WRITE_LOCATION_FIELD(location);
 }
 

@@ -50,6 +50,9 @@ class PgDmlWrite : public PgDml {
 
   Status SetWriteTime(const HybridTime& write_time);
 
+  // SET clause with a serialized Postgres expression, written in format serialization_version.
+  Status AssignColumnExpr(int attr_num, PgExpr* expr, uint32_t serialization_version);
+
   Status BindRow(uint64_t ybctid, YbcBindColumn* columns, int count);
 
   [[nodiscard]] bool packed() const { return packed_; }

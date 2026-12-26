@@ -1587,6 +1587,12 @@ Status PgApiImpl::DmlAssignColumn(PgStatement* handle, int attr_num, PgExpr* att
   return VERIFY_RESULT_REF(GetStatementAs<PgDml>(handle)).AssignColumn(attr_num, attr_value);
 }
 
+Status PgApiImpl::DmlAssignColumnExpr(
+    PgStatement* handle, int attr_num, PgExpr* expr, uint32_t serialization_version) {
+  return VERIFY_RESULT_REF(GetStatementAs<PgDmlWrite>(handle)).AssignColumnExpr(
+      attr_num, expr, serialization_version);
+}
+
 Status PgApiImpl::DmlFetch(
     PgStatement* handle, int32_t natts, uint64_t* values, bool* isnulls, YbcPgSysColumns* syscols,
     bool* has_data) {
