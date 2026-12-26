@@ -24,13 +24,13 @@ import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.typesafe.config.Config;
+import com.typesafe.config.ConfigFactory;
 import com.yugabyte.yw.commissioner.tasks.params.SupportBundleTaskParams;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.ShellProcessHandler;
 import com.yugabyte.yw.common.ShellResponse;
-import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.forms.SupportBundleFormData;
 import com.yugabyte.yw.models.Customer;
@@ -99,10 +99,16 @@ public class YBAComponentTest extends FakeDBApplication {
     Files.writeString(scriptPath, "#!/bin/bash\necho stub\n");
     when(mockConfig.getString("yb.devops.home")).thenReturn(devopsHome.toString());
     when(mockConfig.getString("log.override.path")).thenReturn(fakeBundleBasePath + "logs");
-    when(mockConfGetter.getGlobalConf(GlobalConfKeys.supportBundleApplicationLogsRegexPattern))
-        .thenReturn(testRegexPattern);
-    when(mockConfGetter.getGlobalConf(GlobalConfKeys.supportBundleApplicationLogsSdfPattern))
-        .thenReturn(testSdfPattern);
+    when(mockConfGetter.getGlobalConf())
+        .thenReturn(
+            ConfigFactory.parseMap(
+                Map.of(
+                    "yb.logging.fileNamePrefix",
+                    "",
+                    "yb.support_bundle.application_logs_regex_pattern",
+                    testRegexPattern,
+                    "yb.support_bundle.application_logs_sdf_pattern",
+                    testSdfPattern)));
   }
 
   @After
@@ -240,6 +246,24 @@ public class YBAComponentTest extends FakeDBApplication {
             assertEquals(argv.toString(), value, argv.get(argv.indexOf(flag) + 1));
           });
     }
+  }
+
+  @Test
+  public void testApplicationLogsFlagsFollowTheFileNamePrefix() throws Exception {
+    when(mockConfGetter.getGlobalConf())
+        .thenReturn(ConfigFactory.parseMap(Map.of("yb.logging.fileNamePrefix", "yb-platform-")));
+
+    List<String> argv =
+        argvPassedToScript(
+            List.of("create_application_logs_bundle", "--remote_tar_path", fakeTarPath));
+
+    assertEquals("yb-platform-application.log", argv.get(argv.indexOf("--live_log_name") + 1));
+    assertEquals(
+        "'yb-platform-application-log-'yyyy-MM-dd",
+        argv.get(argv.indexOf("--application_logs_sdf") + 1));
+    String regex = argv.get(argv.indexOf("--application_logs_regex") + 1);
+    assertTrue(regex, "yb-platform-application-log-2022-03-05.0.gz".matches(regex));
+    assertFalse(regex, "application-log-2022-03-05.0.gz".matches(regex));
   }
 
   /** Runs ApplicationLogs with these spec params and returns the argv handed to the script. */
