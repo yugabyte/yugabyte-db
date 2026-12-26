@@ -75,6 +75,16 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
 
+  public static final ConfKeyInfo<Duration> ysqlUnavailableNodeStatusWindow =
+      new ConfKeyInfo<>(
+          "yb.health.ysql_unavailable_node_status_window",
+          ScopeType.UNIVERSE,
+          "YSQL Unavailable Node Status Window",
+          "A node is shown as YSQL Unavailable when every ysqlsh connectivity health check in this"
+              + " window failed. Set to 0 to turn off.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+
   public static final ConfKeyInfo<Boolean> ybUpgradeBlacklistLeaders =
       new ConfKeyInfo<>(
           "yb.upgrade.blacklist_leaders",

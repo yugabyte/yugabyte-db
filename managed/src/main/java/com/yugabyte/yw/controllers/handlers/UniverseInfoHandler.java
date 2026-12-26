@@ -32,7 +32,9 @@ import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.UniverseInterruptionResult;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.RuntimeConfigFactory;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.services.YBClientService;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.metrics.MetricQueryHelper;
@@ -48,9 +50,11 @@ import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.queries.QueryHelper;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -72,9 +76,14 @@ import play.libs.Json;
 @Singleton
 public class UniverseInfoHandler {
 
+  // Written by the node health check (node_health.py).
+  private static final String YSQL_CONNECT_METRIC = "yb_node_ysql_connect";
+  private static final String INTERNAL_YSQL_CONNECT_METRIC = "yb_node_internal_ysql_connect";
+
   @Inject private MetricQueryHelper metricQueryHelper;
   @Inject private QueryHelper queryHelper;
   @Inject private RuntimeConfigFactory runtimeConfigFactory;
+  @Inject private RuntimeConfGetter confGetter;
   @Inject private YBClientService ybService;
   @Inject private NodeUniverseManager nodeUniverseManager;
   @Inject private HealthChecker healthChecker;
@@ -375,16 +384,64 @@ public class UniverseInfoHandler {
     // convert prom query results to Map<hostname -> Map<port -> liveness>>
     Map<String, Map<Integer, Boolean>> nodePortStatus = processNodeUpMetricValues(values);
 
-    // build JSON result node for master/tserver/node liveness
-    JsonNode result = convertToNodeStatus(universe, queryError, nodePortStatus);
+    Set<String> ysqlUnavailableNodes =
+        queryError ? Collections.emptySet() : getYsqlUnavailableNodes(universe, metricQueryHelper);
 
+    // build JSON result node for master/tserver/node liveness
+    JsonNode result =
+        convertToNodeStatus(universe, queryError, nodePortStatus, ysqlUnavailableNodes);
+
+    return result;
+  }
+
+  // The postmaster can hang while the tserver and the YSQL metrics endpoint stay up, so YSQL
+  // liveness comes from the health check's ysqlsh results rather than from the 'up' metric.
+  // A node counts as unavailable only if every result in the window failed.
+  private Set<String> getYsqlUnavailableNodes(
+      Universe universe, MetricQueryHelper metricQueryHelper) {
+    Duration window =
+        confGetter.getConfForScope(universe, UniverseConfKeys.ysqlUnavailableNodeStatusWindow);
+    if (window.isZero() || window.isNegative()) {
+      return Collections.emptySet();
+    }
+    String query =
+        String.format(
+            "min by (node_name) (max_over_time({__name__=~\"%s|%s\", universe_uuid=\"%s\"}[%ds]))",
+            YSQL_CONNECT_METRIC,
+            INTERNAL_YSQL_CONNECT_METRIC,
+            universe.getUniverseUUID(),
+            window.getSeconds());
+    List<MetricQueryResponse.Entry> values;
+    try {
+      values = metricQueryHelper.queryDirect(query);
+    } catch (RuntimeException re) {
+      log.debug(
+          "Error fetching YSQL connectivity from prometheus for universe {}",
+          universe.getUniverseUUID(),
+          re);
+      return Collections.emptySet();
+    }
+    Set<String> result = new HashSet<>();
+    for (MetricQueryResponse.Entry entry : values) {
+      if (entry.labels == null
+          || !entry.labels.containsKey("node_name")
+          || CollectionUtils.isEmpty(entry.values)) {
+        continue;
+      }
+      if (Util.doubleEquals(entry.values.get(0).getRight(), 0)) {
+        result.add(entry.labels.get("node_name"));
+      }
+    }
     return result;
   }
 
   // Convert map { ip -> port -> boolean alive} to a JSON object that contains
   // node, master, tserver liveness
   private static JsonNode convertToNodeStatus(
-      Universe universe, boolean queryError, Map<String, Map<Integer, Boolean>> nodePortStatus) {
+      Universe universe,
+      boolean queryError,
+      Map<String, Map<Integer, Boolean>> nodePortStatus,
+      Set<String> ysqlUnavailableNodes) {
 
     ObjectNode result = Json.newObject();
     result.put("universe_uuid", universe.getUniverseUUID().toString());
@@ -411,6 +468,8 @@ public class UniverseInfoHandler {
           Json.newObject()
               .put("tserver_alive", tserverStatus)
               .put("master_alive", masterStatus)
+              // true when the health check has no failing ysqlsh results for the node
+              .put("ysql_alive", !ysqlUnavailableNodes.contains(nodeDetails.nodeName))
               .put("node_status", nodeDetails.state.toString());
       result.set(nodeDetails.nodeName, nodeJson);
     }
