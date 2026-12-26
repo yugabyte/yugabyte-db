@@ -20,7 +20,12 @@ struct od_stat_state {
 
 struct od_stat {
 	bool enable_quantiles;
-	uint8_t current_tdigest;
+	/*
+	 * YB: _Atomic because the cron thread advances this in
+	 * od_route_pool_stat while workers read it in od_stat_query_end without
+	 * the route lock.
+	 */
+	_Atomic uint8_t current_tdigest;
 
 	od_atomic_u64_t count_query;
 	/*
