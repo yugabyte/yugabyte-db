@@ -42,6 +42,7 @@
 
 using namespace std::chrono_literals;
 
+DECLARE_bool(enable_heartbeat_pg_catalog_versions_cache);
 DECLARE_uint64(master_ysql_operation_lease_ttl_ms);
 DECLARE_uint32(master_ts_ysql_catalog_lease_ms);
 
@@ -191,6 +192,11 @@ Status YsqlBackendsManager::WaitForYsqlBackendsCatalogVersion(
           "Requested catalog version is too high: req version $0, master version $1",
           version,
           master_version));
+  }
+
+  // So that the heartbeats that lagging tservers trigger on this request get the new version.
+  if (FLAGS_enable_heartbeat_pg_catalog_versions_cache) {
+    (void)master_->catalog_manager_impl()->RefreshPgCatalogVersionCache();
   }
 
   if (PREDICT_FALSE(FLAGS_TEST_block_wait_for_ysql_backends_catalog_version)) {
