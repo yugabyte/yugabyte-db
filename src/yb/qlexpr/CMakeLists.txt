@@ -44,4 +44,5 @@ ADD_YB_LIBRARY(yb_ql_expr
   )
 
 set(YB_TEST_LINK_LIBS yb_ql_expr ${YB_MIN_TEST_LIBS})
+ADD_YB_TEST(ql_serialization-test)
 ADD_YB_TEST(ql_table_row-test)

@@ -16,6 +16,8 @@
 #include "yb/common/common_fwd.h"
 #include "yb/common/common_types.pb.h"
 
+#include "yb/util/status_fwd.h"
+
 namespace yb {
 
 class WriteBuffer;
@@ -24,11 +26,11 @@ class WriteBuffer;
 
 namespace yb::qlexpr {
 
-void SerializeValue(
+Status SerializeValue(
     const std::shared_ptr<QLType>& ql_type, QLClient client, const QLValuePB& pb,
     WriteBuffer* buffer);
 
-void SerializeValue(
+Status SerializeValue(
     const std::shared_ptr<QLType>& ql_type, QLClient client, const LWQLValuePB& pb,
     WriteBuffer* buffer);
 

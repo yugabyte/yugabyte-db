@@ -71,7 +71,7 @@ struct CQLQueryParameters : public CQLMessage::QueryParameters {
 
   void PushBack(const string& name, const QLValue& qv, const shared_ptr<QLType>& type) {
     WriteBuffer buffer(1024);
-    qlexpr::SerializeValue(type, YQL_CLIENT_CQL, qv.value(), &buffer);
+    CHECK_OK(qlexpr::SerializeValue(type, YQL_CLIENT_CQL, qv.value(), &buffer));
 
     CQLMessage::Value msg_value;
     msg_value.name = name;

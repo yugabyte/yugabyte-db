@@ -53,7 +53,7 @@ using util::SetColumnArrayValue;
 Status PgFunctionParams::AddParam(
     const std::string& name, const YbcPgTypeEntity* type_entity, uint64_t datum, bool is_null) {
   auto value = std::make_shared<QLValuePB>();
-  RETURN_NOT_OK(PgValueToPB(type_entity, datum, is_null, value.get()));
+  RETURN_NOT_OK(PgValueToPB(type_entity, datum, is_null, value.get(), &DatumToYbInBackend));
   params_by_name_.emplace(name, std::make_pair(value, type_entity));
   return Status::OK();
 }

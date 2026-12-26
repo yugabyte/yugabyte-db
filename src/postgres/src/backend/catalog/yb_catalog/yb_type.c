@@ -84,6 +84,8 @@
 #include "utils/uuid.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
+bool		(*yb_decimal_infinity_nan_enabled_hook) (void) = NULL;
+
 static const YbcPgTypeEntity YBCFixedLenByValTypeEntity;
 static const YbcPgTypeEntity YBCNullTermByRefTypeEntity;
 static const YbcPgTypeEntity YBCVarLenByRefTypeEntity;
@@ -662,17 +664,27 @@ void
 YbDatumToDecimalText(Datum datum, char *plaintext[], int64 *bytes)
 {
 	Numeric		num = DatumGetNumeric(datum);
+	bool		specials_enabled;
 
 	*plaintext = numeric_normalize(num);
-	/* NaN and infinity support is tracked under GH issue #23075 */
-	if (strncmp(*plaintext, "NaN", 3) == 0)
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("DECIMAL does not support NaN yet")));
-	else if (strcmp(*plaintext, "Infinity") == 0 ||
-			 strcmp(*plaintext, "-Infinity") == 0)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("DECIMAL does not support Infinity yet")));
+	/*
+	 * NaN and Infinity are written as new DocDB key entry types, and as new
+	 * payload bytes under the existing DECIMAL value type, that older versions
+	 * cannot read. Gated by AutoFlag yb_enable_decimal_infinity_nan (GH #23075).
+	 */
+	specials_enabled = yb_decimal_infinity_nan_enabled_hook ?
+		yb_decimal_infinity_nan_enabled_hook() : yb_enable_decimal_infinity_nan;
+	if (!specials_enabled)
+	{
+		if (strncmp(*plaintext, "NaN", 3) == 0)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("DECIMAL does not support NaN yet")));
+		else if (strcmp(*plaintext, "Infinity") == 0 ||
+				 strcmp(*plaintext, "-Infinity") == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("DECIMAL does not support Infinity yet")));
+	}
 }
 
 Datum

@@ -238,6 +238,8 @@ CREATE TABLE tbl_numeric_nan (
   a NUMERIC,
   PRIMARY KEY(a DESC)
 ) SPLIT AT VALUES (('NaN'), (200), (100));
+SELECT yb_get_range_split_clause('tbl_numeric_nan'::regclass);
+DROP TABLE tbl_numeric_nan;
 
 -- Test Enumerated type
 CREATE TYPE enum_type AS ENUM('one', 'two', 'three', 'four', 'five', 'six', 'seven');

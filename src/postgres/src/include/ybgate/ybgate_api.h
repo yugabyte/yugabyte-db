@@ -77,6 +77,13 @@ extern YbgStatus YbgDeleteMemoryContext();
 
 extern YbgStatus YbgInit(const char *postgres_executable_path);
 
+/*
+ * Make DECIMAL NaN/Infinity conversion follow 'hook', this process's
+ * yb_enable_decimal_infinity_nan AutoFlag, instead of the GUC, which is never
+ * initialized outside a backend. Call once, before any expression is evaluated.
+ */
+extern void YbgSetDecimalInfinityNanEnabledHook(bool (*hook) (void));
+
 /*-----------------------------------------------------------------------------
  * Types
  *-----------------------------------------------------------------------------
@@ -177,6 +184,14 @@ extern YbgStatus YbgExprCollation(const YbgPreparedExpr expr, int32_t *collid);
  */
 extern YbgStatus YbgEvalExpr(YbgPreparedExpr expr, YbgExprContext expr_ctx, uint64_t *datum,
 							 bool *is_null);
+
+/*
+ * Convert a datum to its DocDB form with type_entity->datum_to_yb, with error
+ * reporting set up, so that a Postgres error it raises is returned rather than
+ * crashing the process.
+ */
+extern YbgStatus YbgDatumToData(const YbcPgTypeEntity *type_entity, uint64_t datum,
+								void *ybdata, int64_t *bytes);
 
 /*
  * Given a 'datum' of array type, split datum into individual elements of type 'type' and store

@@ -65,4 +65,11 @@ int64_t		YbUnixEpochToPostgresEpoch(int64_t unix_t);
 bool		YbTypeDetails(Oid elmtype, int16_t *elmlen, bool *elmbyval, char *elmalign);
 void		YbConstructArrayDatum(Oid arraytypoid, const char **items,
 								  const int nelems, char **datum, size_t *len);
+
+/*
+ * Outside a backend (DocDB evaluating a pushed-down expression), GUCs are never
+ * initialized, so ybgate sets this to return that process's own
+ * yb_enable_decimal_infinity_nan AutoFlag. NULL in a backend, which reads the GUC.
+ */
+extern bool (*yb_decimal_infinity_nan_enabled_hook) (void);
 #endif

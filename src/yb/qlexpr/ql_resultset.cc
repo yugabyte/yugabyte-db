@@ -48,17 +48,19 @@ void QLResultSet::AllocateRow() {
   ++rsrow_count_;
 }
 
-void QLResultSet::AppendColumn(const size_t index, const QLValue& value) {
-  SerializeValue(
+Status QLResultSet::AppendColumn(const size_t index, const QLValue& value) {
+  return SerializeValue(
       rsrow_desc_->rscol_descs()[index].ql_type(), YQL_CLIENT_CQL, value.value(), rows_data_);
 }
 
-void QLResultSet::AppendColumn(const size_t index, const QLValuePB& value) {
-  SerializeValue(rsrow_desc_->rscol_descs()[index].ql_type(), YQL_CLIENT_CQL, value, rows_data_);
+Status QLResultSet::AppendColumn(const size_t index, const QLValuePB& value) {
+  return SerializeValue(
+      rsrow_desc_->rscol_descs()[index].ql_type(), YQL_CLIENT_CQL, value, rows_data_);
 }
 
-void QLResultSet::AppendColumn(const size_t index, const LWQLValuePB& value) {
-  SerializeValue(rsrow_desc_->rscol_descs()[index].ql_type(), YQL_CLIENT_CQL, value, rows_data_);
+Status QLResultSet::AppendColumn(const size_t index, const LWQLValuePB& value) {
+  return SerializeValue(
+      rsrow_desc_->rscol_descs()[index].ql_type(), YQL_CLIENT_CQL, value, rows_data_);
 }
 
 void QLResultSet::Complete() {
