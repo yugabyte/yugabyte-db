@@ -172,7 +172,7 @@ commit. Feedback is sent after every batch close at idle. A keepalive may advanc
 `last_received` while a batch is open; nothing confirms it, and
 `ProcessSyncingRelations(last_received)` runs only once the batch has closed.
 
-`yb_send_drain_feedback()`, which confirms between transactions during a drain so that the
+`yb_send_drain_feedback()`, which confirms between messages during a drain so that the
 publisher's `wal_sender_timeout` does not end it, goes through `send_feedback()` too, so it reports
 the last batch commit while a batch is open.
 
