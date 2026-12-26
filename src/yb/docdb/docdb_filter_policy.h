@@ -49,6 +49,9 @@ class DocDbAwareFilterPolicyBase : public rocksdb::FilterPolicy {
 
   FilterType GetFilterType() const override;
 
+  // The number of leading key columns that the bloom filter covers.
+  virtual size_t NumKeyColumns(size_t num_hash_key_columns) const = 0;
+
  private:
   std::unique_ptr<const rocksdb::FilterPolicy> builtin_policy_;
 };
@@ -66,6 +69,8 @@ class DocDbAwareHashedComponentsFilterPolicy : public DocDbAwareFilterPolicyBase
   rocksdb::FilterGroupsMask GroupMask() const override {
     return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr();
   }
+
+  size_t NumKeyColumns(size_t num_hash_key_columns) const override { return num_hash_key_columns; }
 };
 
 // Together with the fix for BlockBasedTableBuild::Add
@@ -84,6 +89,8 @@ class DocDbAwareV2FilterPolicy : public DocDbAwareFilterPolicyBase {
   rocksdb::FilterGroupsMask GroupMask() const override {
     return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr();
   }
+
+  size_t NumKeyColumns(size_t num_hash_key_columns) const override { return num_hash_key_columns; }
 };
 
 // This filter policy takes into account following parts of keys for filtering:
@@ -102,6 +109,10 @@ class DocDbAwareV3FilterPolicy : public DocDbAwareFilterPolicyBase {
 
   rocksdb::FilterGroupsMask GroupMask() const override {
     return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr();
+  }
+
+  size_t NumKeyColumns(size_t num_hash_key_columns) const override {
+    return MaxKeyColumnsForUpToV3Filters(num_hash_key_columns);
   }
 };
 
@@ -130,7 +141,7 @@ class DocDbAwarePrefixFilterPolicy : public DocDbAwareFilterPolicyBase {
 
   static constexpr size_t kKeyColumnsShift = 8;
 
-  size_t num_key_columns() const { return num_key_columns_; }
+  size_t NumKeyColumns(size_t num_hash_key_columns) const override { return num_key_columns_; }
 
  private:
   const size_t num_key_columns_;
