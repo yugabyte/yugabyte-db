@@ -30,7 +30,9 @@
 // under the License.
 //
 
+#include <array>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -963,6 +965,10 @@ class TsTabletManagerTieredDriveTest : public TsTabletManagerTest {
     return JoinPathSegments(test_data_root_, Format("tiered-drive-$0", index));
   }
 
+  // Tier of each drive at the next CreateMiniTabletServer(). A test changes an entry before
+  // Reload() to restart the server with that drive relabelled.
+  std::array<std::string, kTieredDrivesNum> drive_tiers_{"ssd", "ssd", "hdd", "hdd"};
+
   // Overrides the parent's disk layout with 2 ssd + 2 hdd drives instead of the plain
   // kDrivesNum drives. The rest of TsTabletManagerTest::SetUp() is reused.
   void CreateMiniTabletServer() override {
@@ -986,7 +992,7 @@ class TsTabletManagerTieredDriveTest : public TsTabletManagerTest {
       const auto dir = GetTieredDrivePath(i);
       ASSERT_OK(env_->CreateDirs(dir));
       data_paths.push_back(dir);
-      tier_by_path[dir] = (i < kSsdDrives) ? "ssd" : "hdd";
+      tier_by_path[dir] = drive_tiers_[i];
       // WAL dirs must not carry storage-tier annotations, so only use the
       // ssd drives for WAL.
       if (i < kSsdDrives) {
@@ -1039,6 +1045,54 @@ TEST_F(TsTabletManagerTieredDriveTest, SelectPathIdForTierPicksCorrectTier) {
   auto error = TabletServerError::FromStatus(bad.status());
   ASSERT_TRUE(error) << bad.status();
   ASSERT_EQ(error->value(), TabletServerErrorPB::STORAGE_TIER_NOT_AVAILABLE);
+}
+
+// A drive relabelled in --fs_data_dirs has its new tier in every tablet after the restart, so
+// tier info and the disk picker agree with the flag.
+TEST_F(TsTabletManagerTieredDriveTest, RestartWithRelabelledDriveRefreshesTierPaths) {
+  std::shared_ptr<tablet::TabletPeer> peer;
+  ASSERT_OK(CreateNewTablet(kTableId, kTabletId, schema_, &peer));
+  const auto original = peer->tablet_metadata()->tier_paths();
+  ASSERT_EQ(original.size(), static_cast<size_t>(kTieredDrivesNum));
+  peer.reset();
+
+  // The last drive goes from hdd to ssd, which leaves one hdd drive.
+  const auto relabelled_drive = Format("tiered-drive-$0", kTieredDrivesNum - 1);
+  drive_tiers_[kTieredDrivesNum - 1] = "ssd";
+  ASSERT_NO_FATAL_FAILURE(Reload());
+
+  peer = ASSERT_RESULT(tablet_manager_->GetTablet(kTabletId));
+  auto meta = peer->tablet_metadata();
+  const auto& tier_paths = meta->tier_paths();
+  ASSERT_EQ(tier_paths.size(), original.size());
+  std::optional<uint32_t> relabelled_pid;
+  std::optional<uint32_t> hdd_pid;
+  for (size_t i = 0; i < tier_paths.size(); ++i) {
+    ASSERT_EQ(tier_paths[i].path_id, original[i].path_id);
+    ASSERT_EQ(tier_paths[i].path, original[i].path);
+    if (tier_paths[i].path.find(relabelled_drive) != std::string::npos) {
+      ASSERT_EQ(original[i].tier, "hdd");
+      ASSERT_EQ(tier_paths[i].tier, "ssd");
+      relabelled_pid = tier_paths[i].path_id;
+      continue;
+    }
+    ASSERT_EQ(tier_paths[i].tier, original[i].tier) << tier_paths[i].path;
+    if (tier_paths[i].tier == "hdd") {
+      hdd_pid = tier_paths[i].path_id;
+    }
+  }
+  ASSERT_TRUE(relabelled_pid.has_value());
+  ASSERT_TRUE(hdd_pid.has_value());
+
+  ASSERT_EQ(ASSERT_RESULT(tablet_manager_->SelectPathIdForTier(*meta, kTableId, "hdd")), *hdd_pid);
+  auto tablet = ASSERT_RESULT(peer->shared_tablet());
+  auto info = ASSERT_RESULT(tablet->GetTierInfo());
+  ASSERT_EQ(info.tier_paths.size(), tier_paths.size());
+  for (const auto& stats : info.tier_paths) {
+    if (stats.path_id == *relabelled_pid) {
+      ASSERT_EQ(stats.tier, "ssd");
+    }
+  }
 }
 
 // Confirm that SelectPathIdForTier balances across disks within a tier: loading
@@ -1159,7 +1213,7 @@ TEST_F(TsTabletManagerTieredDriveTest, ResolveTargetTierPathIdKeepsStaleIdWhenTi
   ASSERT_TRUE(tablet_manager_->IsTargetTierPathIdValid(*meta));
 
   // A tier_paths entry for a tier this node has no drive for, as left behind by a drive that was
-  // dropped from --fs_data_dirs or relabeled: tier_paths is persisted and not re-synced on load.
+  // dropped from --fs_data_dirs: tier_paths is persisted and such an entry keeps its tier.
   auto tier_paths = meta->tier_paths();
   uint32_t nvme_pid = 0;
   for (const auto& tp : tier_paths) {
