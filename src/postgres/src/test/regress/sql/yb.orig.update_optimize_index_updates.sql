@@ -440,3 +440,38 @@ UPDATE t_partial_unique_expr_update SET k = 1, active = true WHERE h = 5 AND r =
 SELECT yb_index_check('t_partial_unique_expr_update_uq'::regclass);
 SELECT * FROM t_partial_unique_expr_update ORDER BY h, r, k;
 DROP TABLE t_partial_unique_expr_update;
+
+--
+-- Indexes whose expression or predicate references the whole row (#36052).
+-- A whole-row reference reads every column, so an UPDATE of any column has to
+-- maintain them.
+--
+CREATE TABLE t_wholerow (k INT PRIMARY KEY, a INT, b INT);
+CREATE FUNCTION t_wholerow_sum(t_wholerow) RETURNS INT IMMUTABLE LANGUAGE plpgsql
+  AS $$ BEGIN RETURN $1.a + $1.b; END $$;
+CREATE UNIQUE INDEX NONCONCURRENTLY t_wholerow_sum_uq ON t_wholerow (t_wholerow_sum(t_wholerow));
+CREATE INDEX NONCONCURRENTLY t_wholerow_part ON t_wholerow (k) WHERE t_wholerow IS NOT NULL;
+INSERT INTO t_wholerow VALUES (1, 1, 1), (2, 2, 2), (3, 3, NULL), (4, 4, NULL);
+-- The indexes need maintenance, so the update can't take the single-row path.
+EXPLAIN (COSTS OFF) UPDATE t_wholerow SET b = 3 WHERE k = 1;
+-- The new sum duplicates row 2's.
+UPDATE t_wholerow SET b = 3 WHERE k = 1;
+-- Row 3 starts to satisfy the predicate.
+UPDATE t_wholerow SET b = 0 WHERE k = 3;
+-- Row 2 stops satisfying it, in a multi-row update.
+UPDATE t_wholerow SET a = NULL WHERE a = 2;
+-- Row 4 starts to satisfy it through INSERT ... ON CONFLICT DO UPDATE.
+INSERT INTO t_wholerow VALUES (4, 0, 0) ON CONFLICT (k) DO UPDATE SET b = 10;
+SELECT yb_index_check('t_wholerow_sum_uq'::regclass);
+SELECT yb_index_check('t_wholerow_part'::regclass);
+/*+ IndexScan(t_wholerow t_wholerow_part) */
+SELECT k FROM t_wholerow WHERE t_wholerow IS NOT NULL ORDER BY k;
+SELECT * FROM t_wholerow ORDER BY k;
+-- Control: an expression index that reads only a doesn't make an update of b
+-- maintain it.
+CREATE TABLE t_wholerow_ctl (k INT PRIMARY KEY, a INT, b INT);
+CREATE INDEX NONCONCURRENTLY t_wholerow_ctl_a ON t_wholerow_ctl ((a * 2));
+EXPLAIN (COSTS OFF) UPDATE t_wholerow_ctl SET b = 3 WHERE k = 1;
+DROP INDEX t_wholerow_sum_uq;
+DROP FUNCTION t_wholerow_sum;
+DROP TABLE t_wholerow, t_wholerow_ctl;
