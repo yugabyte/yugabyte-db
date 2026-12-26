@@ -147,12 +147,14 @@ bool CatalogManager::CreateOrUpdateDdlTxnVerificationState(
 
   LOG(INFO) << "Enqueuing table " << table->ToString()
             << " for schema comparison for transaction " << txn;
+  auto deferred = ysql_ddl_txns_release_all_deferred_.extract(txn.transaction_id);
   ysql_ddl_txn_verfication_state_map_.emplace(txn.transaction_id,
       YsqlDdlTransactionState{TxnState::kUnknown,
                               txn.status_tablet,
                               YsqlDdlVerificationState::kDdlInProgress,
                               {table}, {} /* processed_tables */, {} /* nochange_tables */,
-                              ysql_ddl_txns_release_all_deferred_.erase(txn.transaction_id) > 0});
+                              !deferred.empty(),
+                              deferred.empty() ? HybridTime::kInvalid : deferred.mapped()});
   return true;
 }
 
@@ -202,7 +204,7 @@ Status CatalogManager::YsqlTableSchemaChecker(TableInfoPtr table,
 }
 
 bool CatalogManager::DeferObjectLockReleaseToDdlVerifier(
-    const TransactionId& txn, bool release_all) {
+    TransactionId txn, bool release_all, HybridTime max_acquire_deadline_ht) {
   LockGuard lock(ddl_txn_verifier_mutex_);
   auto verifier_state = FindOrNull(ysql_ddl_txn_verfication_state_map_, txn);
   if (!verifier_state) {
@@ -210,6 +212,8 @@ bool CatalogManager::DeferObjectLockReleaseToDdlVerifier(
   }
   if (release_all) {
     verifier_state->release_all_deferred = true;
+    verifier_state->release_all_max_acquire_deadline_ht.MakeAtLeast(max_acquire_deadline_ht);
+    DEBUG_ONLY_TEST_SYNC_POINT("CatalogManager::DeferObjectLockReleaseToDdlVerifier:ReleaseAll");
   }
   return true;
 }
@@ -223,6 +227,7 @@ Status CatalogManager::YsqlDdlTxnCompleteCallback(TableInfoPtr table,
       Format("YsqlDdlTxnCompleteCallback called without transaction id: $0", debug_caller_info));
   SleepFor(MonoDelta::FromMicroseconds(RandomUniformInt<int>(0,
     FLAGS_TEST_ysql_max_random_delay_before_ddl_verification_usecs)));
+  DEBUG_ONLY_TEST_SYNC_POINT("CatalogManager::YsqlDdlTxnCompleteCallback:Start");
 
   auto txn = VERIFY_RESULT(FullyDecodeTransactionId(pb_txn_id));
   LOG(INFO) << "YsqlDdlTxnCompleteCallback for transaction "
@@ -952,6 +957,7 @@ void CatalogManager::RemoveDdlTransactionStateUnlocked(
       // release-all from it was already dropped because this entry existed.
       const bool release_locks =
           iter->second.txn_state != TxnState::kUnknown || iter->second.release_all_deferred;
+      const auto max_acquire_deadline_ht = iter->second.release_all_max_acquire_deadline_ht;
       LOG(INFO) << "Erasing DDL Verification state for " << txn_id << ", "
                 << (release_locks ? "releasing its object locks"
                                   : "txn is still running, deferring its object lock release");
@@ -962,7 +968,7 @@ void CatalogManager::RemoveDdlTransactionStateUnlocked(
       // 2. or when the above times out, this branch is involed by the multi step
       //    TableSchemaVerificationTask's callback post the schema changes have been applied.
       if (release_locks) {
-        ScheduleReleaseObjectLocks(txn_id);
+        ScheduleReleaseObjectLocks(txn_id, max_acquire_deadline_ht);
       }
     } else {
       VLOG(1) << "DDL Verification state for " << txn_id << " has "
@@ -1186,23 +1192,27 @@ void CatalogManager::ScheduleTriggerDdlVerificationIfNeeded(
   }, std::chrono::milliseconds(delay_ms));
 }
 
-void CatalogManager::DoReleaseObjectLocksIfNecessary(const TransactionId& txn_id) {
-  DEBUG_ONLY_TEST_SYNC_POINT("DoReleaseObjectLocksIfNecessary");
-  object_lock_info_manager_->ReleaseLocksForTxn(txn_id);
+void CatalogManager::DoReleaseObjectLocksIfNecessary(
+    TransactionId txn_id, HybridTime max_acquire_deadline_ht) {
+  DEBUG_ONLY_TEST_SYNC_POINT_CALLBACK("DoReleaseObjectLocksIfNecessary", &max_acquire_deadline_ht);
+  object_lock_info_manager_->ReleaseLocksForTxn(txn_id, max_acquire_deadline_ht);
 }
 
-void CatalogManager::ScheduleReleaseObjectLocks(const TransactionId& txn_id) {
+void CatalogManager::ScheduleReleaseObjectLocks(
+    TransactionId txn_id, HybridTime max_acquire_deadline_ht) {
   if (FLAGS_TEST_disable_release_object_locks_on_ddl_verification) {
     return;
   }
   WARN_NOT_OK(
       background_tasks_thread_pool_->SubmitFunc(
-          [this, txn_id]() { DoReleaseObjectLocksIfNecessary(txn_id); }),
+          [this, txn_id, max_acquire_deadline_ht] {
+            DoReleaseObjectLocksIfNecessary(txn_id, max_acquire_deadline_ht);
+          }),
       Format("Failed to submit task for releasing object locks of txn $0", txn_id));
 }
 
 void CatalogManager::ReleaseObjectLocksOfDeferredTxnsPostLoad() {
-  std::unordered_set<TransactionId> txns;
+  std::unordered_map<TransactionId, HybridTime> txns;
   {
     LockGuard lock(ddl_txn_verifier_mutex_);
     txns.swap(ysql_ddl_txns_release_all_deferred_);
@@ -1210,10 +1220,10 @@ void CatalogManager::ReleaseObjectLocksOfDeferredTxnsPostLoad() {
   if (FLAGS_TEST_disable_release_object_locks_on_ddl_verification) {
     return;
   }
-  for (const auto& txn_id : txns) {
+  for (const auto& [txn_id, max_acquire_deadline_ht] : txns) {
     LOG(INFO) << "No DDL verification state for " << txn_id
               << " after sys catalog reload, releasing its deferred object locks";
-    DoReleaseObjectLocksIfNecessary(txn_id);
+    DoReleaseObjectLocksIfNecessary(txn_id, max_acquire_deadline_ht);
   }
 }
 

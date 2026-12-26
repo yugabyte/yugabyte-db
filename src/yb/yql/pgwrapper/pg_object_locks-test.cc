@@ -11,6 +11,7 @@
 // under the License.
 //
 
+#include "yb/client/client.h"
 #include "yb/client/transaction.h"
 #include "yb/client/transaction_pool.h"
 #include "yb/common/common_flags.h"
@@ -24,6 +25,7 @@
 #include "yb/tserver/tserver_shared_mem.h"
 
 #include "yb/master/catalog_manager.h"
+#include "yb/master/master_ddl.pb.h"
 #include "yb/master/master.h"
 #include "yb/master/mini_master.h"
 #include "yb/master/object_lock_info_manager.h"
@@ -103,6 +105,20 @@ namespace yb::pgwrapper {
 constexpr uint64_t kDefaultMasterYSQLLeaseTTLMilli = 5 * 1000;
 constexpr uint64_t kDefaultYSQLLeaseRefreshIntervalMilli = 500;
 constexpr uint64_t kDefaultLockManagerPollIntervalMs = 100;
+
+namespace {
+
+std::string_view PgIsolationName(IsolationLevel isolation) {
+  switch (isolation) {
+    case IsolationLevel::READ_COMMITTED: return "read committed";
+    case IsolationLevel::SNAPSHOT_ISOLATION: return "repeatable read";
+    case IsolationLevel::SERIALIZABLE_ISOLATION: return "serializable";
+    default: break;
+  }
+  LOG(FATAL) << "Unexpected isolation level " << isolation;
+}
+
+} // namespace
 
 class PgObjectLocksTestRF1 : public PgMiniTestBase {
  protected:
@@ -1073,6 +1089,110 @@ TEST_F(PgObjectLocksTestRF1SessionExpiry, CleanupReadOnlyLocksOnExpiredSessions)
   ASSERT_OK(WaitToReleaseAllLocks(kSessionTimeout * 2));
 }
 
+#ifndef NDEBUG
+// A release of all of a txn's locks is applied at the tservers before the master's own lock
+// manager. An acquire of the same txn that is queued at the master can be granted there in that
+// window and fanned out; the tservers must reject it, or the lock stays there until the acquire's
+// deadline (#38442). An acquire for the txn that reaches the master after the release must be
+// rejected too.
+TEST_F(PgObjectLocksTestRF1SessionExpiry, QueuedAcquireOfReleasedTxnDoesNotLeakLocks) {
+  auto conn_a = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn_a.Execute("CREATE TABLE other_table (id INT PRIMARY KEY)"));
+  ASSERT_OK(conn_a.Execute("BEGIN"));
+  ASSERT_OK(conn_a.Execute("LOCK TABLE test_table IN ACCESS EXCLUSIVE MODE"));
+
+  auto conn_b = ASSERT_RESULT(Connect());
+  auto pid_b = ASSERT_RESULT(conn_b.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+  ASSERT_OK(conn_b.Execute("BEGIN"));
+  ASSERT_OK(conn_b.Execute("LOCK TABLE other_table IN ACCESS EXCLUSIVE MODE"));
+  auto txn_b = ASSERT_RESULT(TransactionId::FromString(
+      ASSERT_RESULT(conn_b.FetchRow<std::string>("SELECT yb_get_current_transaction()::text"))));
+  LOG(INFO) << "Txn of the session to terminate: " << txn_b;
+
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&conn_b] {
+    // Queued at the master behind conn_a's lock. Fails once the backend is terminated.
+    ASSERT_NOK(conn_b.Execute("LOCK TABLE test_table IN ACCESS EXCLUSIVE MODE"));
+  });
+  ASSERT_OK(WaitFor(
+      [this] { return NumWaitingLocksOnMaster() > 0; }, 10s * kTimeMultiplier,
+      "Wait for the acquire to be queued at the master"));
+
+  // Pause txn_b's release after the tservers apply it, before the master releases locally.
+  std::atomic<bool> release_paused{false};
+  std::atomic<bool> resume_release{false};
+  std::atomic<bool> conn_a_committed{false};
+  auto* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack(
+      "UpdateAllTServers<ReleaseObjectLockRequestPB>::AfterRpcs:BeforeLocalRelease",
+      [&](void* arg) {
+        if (*static_cast<TransactionId*>(arg) != txn_b || conn_a_committed) {
+          return;
+        }
+        release_paused = true;
+        while (!resume_release) {
+          SleepFor(10ms);
+        }
+      });
+  sync_point->EnableProcessing();
+  auto se = ScopeExit([sync_point, &resume_release] {
+    resume_release = true;
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
+
+  ExpireSessionWithPid(pid_b);
+  ASSERT_OK(WaitFor(
+      [&] { return release_paused.load(); }, kSessionTimeout * 2,
+      "Wait for the release of the terminated session's txn"));
+  thread_holder.JoinAll();
+
+  // Logged by the tserver when it rejects the fanned out acquire.
+  auto acquire_rejected = RegexWaiterLogSink(
+      Format(".*Locks of .*$0.* were already released.*", txn_b));
+  // Frees the lock that txn_b's queued acquire waits for at the master.
+  conn_a_committed = true;
+  ASSERT_OK(conn_a.Execute("COMMIT"));
+  ASSERT_OK(acquire_rejected.WaitFor(10s * kTimeMultiplier));
+  resume_release = true;
+
+  ASSERT_OK(WaitToReleaseAllLocks(30s * kTimeMultiplier));
+  ASSERT_TRUE(ts_lock_manager_->TEST_GetLockStateMapForTxn(txn_b).empty());
+
+  // An acquire for txn_b that reaches the master after the release is rejected.
+  auto* tserver = cluster_->mini_tablet_server(0)->server();
+  auto lease_info = ASSERT_RESULT(tserver->GetYSQLLeaseInfo());
+  auto client = ASSERT_RESULT(cluster_->CreateClient());
+  auto table_oid = ASSERT_RESULT(conn_a.FetchRow<pgwrapper::PGOid>(
+      "SELECT 'test_table'::regclass::oid"));
+  auto db_oid = ASSERT_RESULT(conn_a.FetchRow<pgwrapper::PGOid>(
+      "SELECT oid FROM pg_database WHERE datname = current_database()"));
+  master::AcquireObjectLocksGlobalRequestPB req;
+  req.set_txn_id(txn_b.data(), txn_b.size());
+  req.set_subtxn_id(1);
+  req.set_session_host_uuid(tserver->permanent_uuid());
+  req.set_lease_epoch(lease_info.lease_epoch);
+  req.set_status_tablet("fake_status_tablet");
+  const auto deadline = CoarseMonoClock::Now() + 10s * kTimeMultiplier;
+  req.set_ignore_after_hybrid_time(
+      tserver->clock()->Now().AddDelta(10s * kTimeMultiplier).ToPB());
+  auto* lock = req.add_object_locks();
+  lock->set_database_oid(db_oid);
+  lock->set_relation_oid(table_oid);
+  lock->set_object_oid(0);
+  lock->set_object_sub_oid(0);
+  lock->set_lock_type(TableLockType::ACCESS_EXCLUSIVE);
+  Synchronizer sync;
+  client->AcquireObjectLocksGlobalAsync(
+      req, sync.AsStdStatusCallback(), deadline, [] { return Status::OK(); });
+  auto status = sync.Wait();
+  LOG(INFO) << "Late acquire status: " << status;
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "were already released");
+  ASSERT_EQ(NumGrantedLocksOnMaster(), 0);
+}
+#endif
+
 class PgObjectLocksTestRF1SessionExpiryWithDdl
     : public PgObjectLocksTestRF1SessionExpiry,
       public ::testing::WithParamInterface<bool> {
@@ -1161,6 +1281,39 @@ TEST_F(PgObjectLocksTestRF1, ExclusiveLocksRemovedAfterDocDBSchemaChange) {
   }, 5s * kTimeMultiplier, "Timed out waiting for num waiting locks == 1"));
   DEBUG_ONLY_TEST_SYNC_POINT("ExclusiveLocksRemovedAfterDocDBSchemaChange");
   ASSERT_OK(status_future.get());
+}
+
+TEST_F(PgObjectLocksTestRF1, DeferredReleaseKeepsMaxAcquireDeadline) {
+  CreateTestTable();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_report_ysql_ddl_txn_status_to_master) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_transaction_wait_for_ddl_verification) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_allow_wait_for_alter_table_to_finish) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_make_global_lock_release_async) = true;
+
+  std::atomic<bool> released_with_deadline{false};
+  auto* sync_point = SyncPoint::GetInstance();
+  // Ensure the verifier finishes only after the release is deferred.
+  sync_point->LoadDependency({
+      {"CatalogManager::DeferObjectLockReleaseToDdlVerifier:ReleaseAll",
+       "CatalogManager::YsqlDdlTxnCompleteCallback:Start"}});
+  sync_point->SetCallBack("DoReleaseObjectLocksIfNecessary", [&](void* arg) {
+    if (*static_cast<HybridTime*>(arg)) {
+      released_with_deadline = true;
+    }
+  });
+  sync_point->ClearTrace();
+  sync_point->EnableProcessing();
+  auto se = ScopeExit([sync_point] {
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+    sync_point->LoadDependency({});
+  });
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("ALTER TABLE test ADD COLUMN v1 INT"));
+  ASSERT_OK(WaitFor(
+      [&] { return released_with_deadline.load(); }, 30s * kTimeMultiplier,
+      "Wait for the verifier to release the locks with the deadline"));
 }
 #endif
 
@@ -4080,8 +4233,6 @@ class PgObjecLocksTestOutOfOrderMessageHandling
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
     PgObjectLocksTest::UpdateMiniClusterOptions(opts);
     opts->num_masters = (ShouldDoMasterFailover() ? 3 : 1);
-    opts->extra_master_flags.emplace_back(
-        yb::Format("--pg_client_extra_timeout_ms=$0", kPgClientExtraTimeoutMs));
     opts->extra_tserver_flags.emplace_back(
         yb::Format("--vmodule=ts_local_lock_manager=2,$0", FLAGS_vmodule));
   }
@@ -4093,8 +4244,6 @@ class PgObjecLocksTestOutOfOrderMessageHandling
   UseExplicitLocksInsteadOfDdl ShouldUseExplicitLocksInsteadOfDdl() const {
     return std::get<1>(GetParam());
   }
-
-  static constexpr auto kPgClientExtraTimeoutMs = 2000;
 };
 
 TEST_P(PgObjecLocksTestOutOfOrderMessageHandling, TestOutOfOrderMessageHandling) {
@@ -4136,7 +4285,6 @@ TEST_P(PgObjecLocksTestOutOfOrderMessageHandling, TestOutOfOrderMessageHandling)
   }
 
   ASSERT_OK(conn.Execute("BEGIN TRANSACTION;"));
-  auto lock_request_start = CoarseMonoClock::Now();
   auto status_future = std::async(std::launch::async, [&]() -> Status {
     if (ShouldUseExplicitLocksInsteadOfDdl()) {
       LOG(INFO) << "Acquiring EXCLUSIVE lock on test_table using explicit locks";
@@ -4174,35 +4322,17 @@ TEST_P(PgObjecLocksTestOutOfOrderMessageHandling, TestOutOfOrderMessageHandling)
   LOG(INFO) << "Acquired and Released shared lock. So the exclusive lock release was processed by "
                "the TServer.";
 
-  LogWaiter log_waiter2(ts2, "Unblocking acquire request.");
+  // The txn already released its locks on ts2, so its late acquire is rejected.
+  LogWaiter log_waiter2(ts2, "were already released, rejecting acquire");
   LOG(INFO) << "Allowing blocked acquire request to now proceed.";
   ASSERT_OK(
       cluster_->SetFlag(ts2, "TEST_release_blocked_acquires_to_simulate_out_of_order", "true"));
   ASSERT_OK(log_waiter2.WaitFor(kTimeout));
-
-  auto get_locks_count_on_tserver = [&ts2, this]() -> Result<int64_t> {
-    return VERIFY_RESULT(cluster_->GetObjectLockStatus(*ts2)).object_lock_infos_size();
-  };
-
-  auto kGracePeriod = MonoDelta::FromMilliseconds(500);
-  ASSERT_LE(CoarseMonoClock::Now() + kGracePeriod, lock_request_start + kStatementTimeoutSec * 1s);
   ASSERT_OK(LoggedWaitFor(
       [&]() -> Result<bool> {
-        auto locks_count = VERIFY_RESULT(get_locks_count_on_tserver());
-        LOG(INFO) << "Number of locks on test_table: " << locks_count;
-        return locks_count > 0;
+        return VERIFY_RESULT(cluster_->GetObjectLockStatus(*ts2)).object_lock_infos_size() == 0;
       },
-      kGracePeriod, "Wait for unblocked acquire request to complete"));
-
-  auto expected_cleanup_time = lock_request_start + MonoDelta::FromSeconds(kStatementTimeoutSec) +
-                               kPgClientExtraTimeoutMs * 1ms;
-  ASSERT_OK(LoggedWait(
-      [&]() -> Result<bool> {
-        auto locks_count = VERIFY_RESULT(get_locks_count_on_tserver());
-        LOG(INFO) << "Number of locks on test_table: " << locks_count;
-        return locks_count == 0;
-      },
-      expected_cleanup_time + kGracePeriod, "Wait for the out-of-order acquire to get cleaned up"));
+      kTimeout, "Wait for the rejected acquire to be untracked"));
 
   LOG(INFO) << "Re-Acquiring an exclusive lock on test table";
   ASSERT_OK(conn.Execute("BEGIN TRANSACTION;"));
@@ -4228,6 +4358,60 @@ INSTANTIATE_TEST_SUITE_P(
           (std::get<0>(info.param) ? "WithMasterFailover" : "NoMasterFailover"),
           (std::get<1>(info.param) ? "UseExplicitLocks" : "UseDdlForLocks"));
     });
+
+TEST_F(PgObjectLocksTest, DelayedAcquireOfRolledBackSubtxnIsRejectedAfterCommit) {
+  auto* ts1 = cluster_->tablet_server(1);
+  auto* ts2 = cluster_->tablet_server(2);
+
+  ASSERT_OK(WaitForListenNotifyBootstrap());
+
+  auto conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+  ASSERT_OK(conn.Execute("CREATE TABLE test_table (id INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("SET statement_timeout = '8s'"));
+
+  // The master times out its acquire at ts2 and retries it, which leaves the first attempt blocked.
+  ASSERT_OK(cluster_->SetFlagOnMasters("refresh_waiter_timeout_ms", "800"));
+  ASSERT_OK(cluster_->SetFlagOnMasters("master_ts_rpc_timeout_ms", "800"));
+  ASSERT_OK(cluster_->SetFlag(ts2, "vmodule", "ts_local_lock_manager=1"));
+
+  const auto kTimeout = 3s * kTimeMultiplier;
+  for (const auto isolation : {IsolationLevel::READ_COMMITTED,
+                               IsolationLevel::SNAPSHOT_ISOLATION}) {
+    SCOPED_TRACE(PgIsolationName(isolation));
+    ASSERT_OK(cluster_->SetFlag(
+        ts2, "TEST_release_blocked_acquires_to_simulate_out_of_order", "false"));
+    ASSERT_OK(cluster_->SetFlag(ts2, "TEST_block_acquires_to_simulate_out_of_order", "true"));
+
+    ASSERT_OK(conn.StartTransaction(isolation));
+    ASSERT_OK(conn.Execute("SAVEPOINT save"));
+    {
+      LogWaiter blocked_waiter(ts2, "Blocking acquire request to simulate out-of-order requests");
+      auto lock_future = std::async(std::launch::async, [&conn] {
+        return conn.Execute("LOCK TABLE test_table IN ACCESS EXCLUSIVE MODE");
+      });
+      ASSERT_OK(blocked_waiter.WaitFor(kTimeout));
+      ASSERT_OK(cluster_->SetFlag(ts2, "TEST_block_acquires_to_simulate_out_of_order", "false"));
+      ASSERT_OK(lock_future.get());
+    }
+    ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT save"));
+    // Waits for the release to be applied at the tservers.
+    ASSERT_OK(conn.Execute("COMMIT"));
+
+    LogWaiter rejected_waiter(ts2, "were already released, rejecting acquire");
+    ASSERT_OK(cluster_->SetFlag(
+        ts2, "TEST_release_blocked_acquires_to_simulate_out_of_order", "true"));
+    ASSERT_OK(rejected_waiter.WaitFor(kTimeout));
+    ASSERT_OK(LoggedWaitFor(
+        [&]() -> Result<bool> {
+          return VERIFY_RESULT(cluster_->GetObjectLockStatus(*ts2)).object_lock_infos_size() == 0;
+        },
+        kTimeout, "Wait for the rejected acquire to be untracked"));
+
+    ASSERT_OK(conn.Execute("BEGIN"));
+    ASSERT_OK(conn.Execute("LOCK TABLE test_table IN ACCESS EXCLUSIVE MODE"));
+    ASSERT_OK(conn.Execute("COMMIT"));
+  }
+}
 
 // This test relies on the OLM poller to run frequently and timedout waiters, in order to
 // check for deadlocks/transaction aborts and retry from pg_client_session if necessary.
@@ -4863,17 +5047,6 @@ class PgObjectLocksRetryTest : public PgObjectLocksTestRF1,
       ASSERT_OK(writer.CommitTransaction());
     }
     ASSERT_OK(writer.Execute("DELETE FROM t2"));
-  }
-
-  static std::string_view PgIsolationName(IsolationLevel isolation) {
-    switch (isolation) {
-      case IsolationLevel::READ_COMMITTED: return "read committed";
-      case IsolationLevel::SNAPSHOT_ISOLATION: return "repeatable read";
-      case IsolationLevel::SERIALIZABLE_ISOLATION: return "serializable";
-      default: break;
-    }
-    LOG(FATAL) << "Unexpected isolation level " << isolation;
-    return {};
   }
 };
 

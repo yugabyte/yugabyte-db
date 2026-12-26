@@ -16,6 +16,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "yb/common/hybrid_time.h"
+
 #include "yb/docdb/docdb_fwd.h"
 #include "yb/docdb/lock_util.h"
 #include "yb/docdb/object_lock_shared_fwd.h"
@@ -38,6 +40,7 @@ struct LockData {
   TabletId status_tablet;
   MonoTime start_time;
   TransactionId background_transaction_id = TransactionId::Nil();
+  HybridTime ignore_after = HybridTime::kMax;
   // Callers may treat the request as finished once this is invoked, e.g. TSLocalLockManager leaves
   // its in-progress scope, after which Shutdown() can proceed. So after invoking it, including
   // inline from Lock(), nothing in the lock manager may be accessed other than state that
@@ -47,7 +50,7 @@ struct LockData {
   std::string ToString() const {
     return YB_STRUCT_TO_STRING(
         key_to_lock, deadline, object_lock_owner, status_tablet, start_time,
-        background_transaction_id);
+        background_transaction_id, ignore_after);
   }
 };
 
@@ -75,8 +78,12 @@ class ObjectLockManagerImpl;
 // server maintains an instance of the ObjectLockManager.
 class ObjectLockManager {
  public:
+  // Status for acquires that are past their deadlines.
+  static const Status kAcquirePastDeadlineStatus;
+
   ObjectLockManager(
-      ThreadPool* thread_pool, server::RpcServerBase& server, const MetricEntityPtr& metric_entity,
+      ThreadPool* thread_pool, server::RpcServerBase& server, const server::ClockPtr& clock,
+      const MetricEntityPtr& metric_entity,
       ObjectLockSharedStateManager* shared_manager = nullptr);
   ~ObjectLockManager();
 
@@ -84,8 +91,8 @@ class ObjectLockManager {
   // callback is executed with failure if the locks aren't able to be acquired within the deadline.
   void Lock(LockData&& data);
 
-  // Release all locks held against the given object_lock_owner.
-  TxnBlockedTableLockRequests Unlock(const ObjectLockOwner& object_lock_owner);
+  TxnBlockedTableLockRequests Unlock(
+      const ObjectLockOwner& object_lock_owner, HybridTime max_acquire_deadline);
 
   // Unlock specific objects for the given owner, used for session object locks.
   void UnlockObjectsForSession(
@@ -125,6 +132,7 @@ class ObjectLockManager {
 
   size_t TEST_GrantedLocksSize();
   size_t TEST_WaitingLocksSize();
+  size_t TEST_ReleasedTxnsSize();
   std::unordered_map<ObjectLockPrefix, LockState> TEST_GetLockStateMapForTxn(
       TransactionId txn) const;
   TabletId TEST_GetStatusTabletForTxn(TransactionId txn) const;

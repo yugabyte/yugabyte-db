@@ -99,7 +99,8 @@ class TSLocalLockManager {
 
   void TrackDeadlineForGlobalAcquire(
       const TransactionId& txn_id, const SubTransactionId& subtxn_id,
-      CoarseTimePoint apply_after_ht);
+      CoarseTimePoint apply_after_ht, HybridTime ignore_after_ht);
+  std::optional<HybridTime> MaxAcquireDeadlineTime(TransactionId txn_id);
   void ScheduleReleaseForLostMessages(
       yb::client::YBClient& client, std::weak_ptr<TSLocalLockManager> lock_manager_weak,
       const TransactionId& txn_id, std::optional<SubTransactionId> subtxn_id,
@@ -126,6 +127,7 @@ class TSLocalLockManager {
 
   size_t TEST_GrantedLocksSize();
   size_t TEST_WaitingLocksSize();
+  size_t TEST_ReleasedTxnsSize();
   void TEST_MarkBootstrapped();
   std::unordered_map<docdb::ObjectLockPrefix, docdb::LockState>
       TEST_GetLockStateMapForTxn(TransactionId txn) const;
@@ -154,6 +156,8 @@ void AcquireObjectLockLocallyWithRetries(
     std::weak_ptr<TSLocalLockManager> lock_manager, AcquireObjectLockRequestPB&& req,
     CoarseTimePoint deadline, StdStatusCallback&& lock_cb,
     std::function<Status(CoarseTimePoint)> check_txn_running);
+
+HybridTime ObjectLockAcquireDeadlineToHybridTime(HybridTime now, CoarseTimePoint deadline);
 
 }  // namespace tserver
 }  // namespace yb

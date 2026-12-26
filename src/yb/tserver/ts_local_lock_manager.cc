@@ -241,7 +241,7 @@ class TSLocalLockManager::Impl {
       const MetricEntityPtr& metric_entity, std::shared_ptr<ObjectLockTracker> lock_tracker,
       docdb::ObjectLockSharedStateManager* shared_manager)
       : clock_(clock), server_(tablet_server), messenger_base_(messenger_server),
-        object_lock_manager_(thread_pool, messenger_server, metric_entity, shared_manager),
+        object_lock_manager_(thread_pool, messenger_server, clock, metric_entity, shared_manager),
         poller_("TSLocalLockManager", std::bind(&Impl::Poll, this)) {
     if (lock_tracker) {
       lock_tracker_ = std::move(lock_tracker);
@@ -254,10 +254,26 @@ class TSLocalLockManager::Impl {
 
   void TrackDeadlineForGlobalAcquire(
       const TransactionId& txn_id, const SubTransactionId& subtxn_id,
-      CoarseTimePoint apply_after_ht) {
+      CoarseTimePoint apply_after_ht, HybridTime ignore_after_ht) {
     std::lock_guard l(mutex_);
-    max_deadline_across_acquires_[txn_id][subtxn_id] =
-        std::max(apply_after_ht, max_deadline_across_acquires_[txn_id][subtxn_id]);
+    auto& deadlines = max_deadline_across_acquires_[txn_id];
+    auto& subtxn_deadline = deadlines.per_subtxn[subtxn_id];
+    subtxn_deadline = std::max(subtxn_deadline, apply_after_ht);
+    deadlines.max = std::max(deadlines.max, apply_after_ht);
+    deadlines.max_ignore_after.MakeAtLeast(ignore_after_ht);
+  }
+
+  std::optional<HybridTime> MaxAcquireDeadlineTime(const TransactionId& txn_id) {
+    std::lock_guard l(mutex_);
+    auto it = max_deadline_across_acquires_.find(txn_id);
+    if (it == max_deadline_across_acquires_.end()) {
+      return std::nullopt;
+    }
+    auto result = it->second.max_ignore_after;
+    if (!result || result == HybridTime::kMax) {
+      return std::nullopt;
+    }
+    return result;
   }
 
   std::optional<CoarseTimePoint> MaxDeadlineForTxn(
@@ -269,27 +285,15 @@ class TSLocalLockManager::Impl {
     }
     if (subtxn_id.has_value()) {
       // If subtxn_id is provided, we release only that specific subtransaction.
-      auto sub_it = it->second.find(*subtxn_id);
-      if (sub_it == it->second.end()) {
+      auto sub_it = it->second.per_subtxn.find(*subtxn_id);
+      if (sub_it == it->second.per_subtxn.end()) {
         return std::nullopt;
       }
       return sub_it->second;
     }
     // If subtxn_id is not provided, we release all subtransactions for this txn.
     // This is useful when we want to release all locks for a txn that has lost messages.
-    auto& max_deadline_map = it->second;
-    // There should be at least one subtransaction, as we expect CleanupMaxDeadlineForTxn to
-    // delete the entry if there are no subtransactions left.
-    DCHECK(!max_deadline_map.empty())
-        << "No subtransactions found for txn_id: " << txn_id.ToString();
-    // Get the max max_deadline for all subtxns.
-    auto max_deadline = max_deadline_map.begin()->second;
-    for (auto& [_, subtxn_max_deadline] : max_deadline_map) {
-      if (subtxn_max_deadline > max_deadline) {
-        max_deadline = subtxn_max_deadline;
-      }
-    }
-    return max_deadline;
+    return it->second.max;
   }
 
   void CleanupMaxDeadlineForTxn(
@@ -306,12 +310,7 @@ class TSLocalLockManager::Impl {
       max_deadline_across_acquires_.erase(it);
       return;
     }
-
-    auto& subtxn_map = it->second;
-    subtxn_map.erase(*subtxn_id);
-    if (subtxn_map.empty()) {
-      max_deadline_across_acquires_.erase(it);
-    }
+    it->second.per_subtxn.erase(*subtxn_id);
   }
 
   void ScheduleReleaseForLostMessages(
@@ -342,7 +341,7 @@ class TSLocalLockManager::Impl {
     if (req.has_ignore_after_hybrid_time() && req.ignore_after_hybrid_time() <= now_ht.ToUint64()) {
       VLOG(2) << "Ignoring request which is past its deadline: " << req.DebugString() << " now_ht "
               << now_ht << " now_ht.ToUint64() " << now_ht.ToUint64();
-      return STATUS_FORMAT(IllegalState, "Ignoring request which is past its deadline.");
+      return docdb::ObjectLockManager::kAcquirePastDeadlineStatus;
     }
     return Status::OK();
   }
@@ -489,6 +488,8 @@ class TSLocalLockManager::Impl {
           .status_tablet = req.status_tablet(),
           .start_time = MonoTime::FromUint64(req.propagated_hybrid_time()),
           .background_transaction_id = background_transaction_id,
+          .ignore_after = req.has_ignore_after_hybrid_time()
+              ? HybridTime::FromPB(req.ignore_after_hybrid_time()) : HybridTime::kMax,
           .callback = [this, lock_contexts = std::move(lock_contexts), cb = std::move(callback),
                        weak_in_progress = std::weak_ptr(add_to_in_progress)](Status status) {
             if (status.ok()) {
@@ -597,7 +598,8 @@ class TSLocalLockManager::Impl {
       return docdb::TxnBlockedTableLockRequests(false);
     }
     docdb::ObjectLockOwner object_lock_owner(txn, req.subtxn_id());
-    auto was_a_blocker = object_lock_manager_.Unlock(object_lock_owner);
+    auto was_a_blocker = object_lock_manager_.Unlock(
+        object_lock_owner, HybridTime::FromPB(req.max_acquire_deadline_ht()));
     lock_tracker_->UntrackAllLocks(txn, req.subtxn_id());
     return was_a_blocker;
   }
@@ -741,6 +743,10 @@ class TSLocalLockManager::Impl {
     return object_lock_manager_.TEST_WaitingLocksSize();
   }
 
+  size_t TEST_ReleasedTxnsSize() {
+    return object_lock_manager_.TEST_ReleasedTxnsSize();
+  }
+
   std::unordered_map<docdb::ObjectLockPrefix, docdb::LockState>
       TEST_GetLockStateMapForTxn(TransactionId txn) const {
     return object_lock_manager_.TEST_GetLockStateMapForTxn(txn);
@@ -835,11 +841,16 @@ class TSLocalLockManager::Impl {
   std::unordered_map<std::string, uint64> max_seen_lease_epoch_
       GUARDED_BY(max_seen_lease_epoch_mutex_);
   std::unordered_set<std::string> txns_in_progress_ GUARDED_BY(mutex_);
+  struct GlobalAcquireDeadlines {
+    std::unordered_map<SubTransactionId, CoarseTimePoint> per_subtxn;
+    CoarseTimePoint max;
+    HybridTime max_ignore_after;
+  };
   // This map tracks acquire requests by transaction/subtxn_id their
   // corresponding (max) deadline, so that we can launch a clean up task to
   // release any potential out-of-order locks past the deadline.
-  std::unordered_map<TransactionId, std::unordered_map<SubTransactionId, CoarseTimePoint>>
-      max_deadline_across_acquires_ GUARDED_BY(mutex_);
+  std::unordered_map<TransactionId, GlobalAcquireDeadlines> max_deadline_across_acquires_
+      GUARDED_BY(mutex_);
   std::condition_variable cv_;
   using LockType = std::mutex;
   LockType mutex_;
@@ -939,6 +950,10 @@ size_t TSLocalLockManager::TEST_WaitingLocksSize() {
   return impl_->TEST_WaitingLocksSize();
 }
 
+size_t TSLocalLockManager::TEST_ReleasedTxnsSize() {
+  return impl_->TEST_ReleasedTxnsSize();
+}
+
 Status TSLocalLockManager::BootstrapDdlObjectLocks(const tserver::DdlLockEntriesPB& entries) {
   return impl_->BootstrapDdlObjectLocks(entries);
 }
@@ -963,8 +978,19 @@ std::optional<CoarseTimePoint> TSLocalLockManager::TEST_MaxDeadlineForTxn(
 
 void TSLocalLockManager::TrackDeadlineForGlobalAcquire(
     const TransactionId& txn_id, const SubTransactionId& subtxn_id,
-    CoarseTimePoint apply_after_ht) {
-  impl_->TrackDeadlineForGlobalAcquire(txn_id, subtxn_id, apply_after_ht);
+    CoarseTimePoint apply_after_ht, HybridTime ignore_after_ht) {
+  impl_->TrackDeadlineForGlobalAcquire(txn_id, subtxn_id, apply_after_ht, ignore_after_ht);
+}
+
+HybridTime ObjectLockAcquireDeadlineToHybridTime(HybridTime now, CoarseTimePoint deadline) {
+  if (deadline == CoarseTimePoint::max()) {
+    return HybridTime::kMax;
+  }
+  return now.AddMicroseconds(ToMicroseconds(deadline - ToCoarse(MonoTime::Now())));
+}
+
+std::optional<HybridTime> TSLocalLockManager::MaxAcquireDeadlineTime(TransactionId txn_id) {
+  return impl_->MaxAcquireDeadlineTime(txn_id);
 }
 
 void TSLocalLockManager::ScheduleReleaseForLostMessages(
@@ -991,6 +1017,11 @@ void ReleaseWithRetriesGlobal(
     return;
   }
 
+  if (!subtxn_id && release_req->object_locks().empty()) {
+    if (auto max_deadline_ht = ptr->MaxAcquireDeadlineTime(txn_id)) {
+      release_req->set_max_acquire_deadline_ht(max_deadline_ht->ToPB());
+    }
+  }
   ptr->ScheduleReleaseForLostMessages(client, lock_manager_weak, txn_id, subtxn_id, release_req);
 
   std::optional<StdStatusCallback> opt_cb;
