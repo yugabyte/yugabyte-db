@@ -116,6 +116,18 @@ export const isNonRestartSmartResize = (options: ResizeUpdateOption[] | undefine
   !!options?.includes(ResizeUpdateOption.SMART_RESIZE_NON_RESTART) &&
   !options?.includes(ResizeUpdateOption.SMART_RESIZE);
 
+// The server reports a disk-resize cool-down only as text ("... retry in 10 minute(s)"), so the
+// end time is derived from it. shortcut: string match, replace once the API returns a timestamp.
+export const getCooldownEndTime = (
+  restrictions: string[] | undefined,
+  now: Date = new Date()
+): Date | undefined => {
+  const minutes = restrictions
+    ?.map((r) => /cooldown.*retry in (\d+) minute/i.exec(r)?.[1])
+    .find(Boolean);
+  return minutes ? new Date(now.getTime() + Number(minutes) * 60_000) : undefined;
+};
+
 export const pickDefaultStrategy = (options: ResizeUpdateOption[] | undefined): UpdateStrategy =>
   canUseRollingResize(options) ? 'rolling' : 'migrate';
 
@@ -125,6 +137,8 @@ interface ReviewHardwareChangesModalProps {
   sections: HardwareReviewSection[];
   initialDelaySeconds?: number;
   resizeOptions?: ResizeUpdateOption[];
+  /** `resize_restrictions` from check-resize-options; used to show when a cool-down ends. */
+  resizeRestrictions?: string[];
   isLoadingOptions?: boolean;
   replicationFactor?: number;
   isK8s?: boolean;
@@ -341,6 +355,7 @@ export const ReviewHardwareChangesModal = ({
   sections,
   initialDelaySeconds = 240,
   resizeOptions,
+  resizeRestrictions,
   isLoadingOptions = false,
   replicationFactor,
   isK8s = false,
@@ -362,18 +377,19 @@ export const ReviewHardwareChangesModal = ({
   // Hide strategy UI until check-resize-capabilities finishes so we don't flash
   // disabled radios / wrong alerts before options are known.
   const onlyFullMove = !isLoadingOptions && canMigrate && !canRolling;
-  const onlyNonRestart = !isLoadingOptions && nonRestart && !canMigrate;
-  const showUpdateOptions = !isLoadingOptions && !onlyFullMove && !onlyNonRestart;
 
   const [strategy, setStrategy] = useState<UpdateStrategy>(() =>
     pickDefaultStrategy(resizeOptions)
   );
   const [delaySecondsInput, setDelaySecondsInput] = useState(String(initialDelaySeconds));
+  // Full move is a guarded option: hidden until the user asks, unless it is the only choice.
+  const [showOtherOption, setShowOtherOption] = useState(false);
 
   useEffect(() => {
     if (!visible) return;
     setStrategy(pickDefaultStrategy(resizeOptions));
     setDelaySecondsInput(String(initialDelaySeconds));
+    setShowOtherOption(false);
   }, [visible, initialDelaySeconds, resizeOptions]);
 
   useEffect(() => {
@@ -391,6 +407,16 @@ export const ReviewHardwareChangesModal = ({
   const hasValidStrategy =
     (strategy === 'rolling' && canRolling) || (strategy === 'migrate' && canMigrate);
   const isConfirmDisabled = isSubmitting || isLoadingOptions || !hasValidStrategy || !isDelayValid;
+
+  const submitLabelKey =
+    strategy === 'migrate'
+      ? 'migrateNodesCta'
+      : nonRestart
+        ? 'resizeNodes'
+        : isRf1
+          ? 'restartNodesCta'
+          : 'rollingRestartCta';
+  const cooldownEnd = useMemo(() => getCooldownEndTime(resizeRestrictions), [resizeRestrictions]);
 
   const sectionBlocks = useMemo(() => {
     return sections.map((section, sectionIdx) => {
@@ -418,7 +444,7 @@ export const ReviewHardwareChangesModal = ({
           strategy
         })
       }
-      submitLabel={t('confirmAndApply')}
+      submitLabel={t(submitLabelKey)}
       buttonProps={{
         primary: {
           dataTestId: 'edit-hardware-confirm-and-apply',
@@ -535,109 +561,150 @@ export const ReviewHardwareChangesModal = ({
             <YBLoadingCircleIcon size="small" />
           </Box>
         ) : null}
-        {onlyFullMove ? (
-          <YBAlert
-            open
-            variant={AlertVariant.Info}
-            text={<Trans t={t} i18nKey="fullMoveInfo" components={{ strong: <strong /> }} />}
-          />
-        ) : null}
-        {onlyNonRestart ? (
-          <YBAlert
-            open
-            variant={AlertVariant.Info}
-            text={<Trans t={t} i18nKey="nonRestartInfo" components={{ strong: <strong /> }} />}
-          />
-        ) : null}
-        {showUpdateOptions ? (
+        {!isLoadingOptions ? (
           <OptionsContainer>
             <Typography variant="body1" fontWeight={600} sx={{ minWidth: '130px' }}>
-              {t('universeUpdateOptions')}
+              {t('updateMethod')}
             </Typography>
             <Divider />
             <Box flex={1} display="flex" flexDirection="column" gap={2.5}>
-              <Box>
+              {nonRestart ? (
+                <Box data-testid="hardware-non-restart-resize">
+                  <OptionLabel>{t('resizeNodes')}</OptionLabel>
+                  <Typography variant="subtitle1" color="textSecondary">
+                    {t('nonRestartDescription')}
+                  </Typography>
+                </Box>
+              ) : null}
+              {canRolling && !nonRestart ? (
+                <Box>
+                  <Box display="flex" alignItems="center" gap={1}>
+                    <YBRadio
+                      dataTestId="hardware-rolling-restart"
+                      checked={strategy === 'rolling'}
+                      onChange={() => setStrategy('rolling')}
+                      value="rolling"
+                      size="small"
+                      label={
+                        <OptionLabel>{t(isRf1 ? 'restartNodes' : 'rollingRestart')}</OptionLabel>
+                      }
+                    />
+                    {!isRf1 ? (
+                      <YBTag size="small" variant="light">
+                        {t('fasterAndRecommended')}
+                      </YBTag>
+                    ) : null}
+                  </Box>
+                  {strategy === 'rolling' ? (
+                    isRf1 ? (
+                      <Box pl={4} pt={1}>
+                        <YBAlert
+                          open
+                          variant={AlertVariant.Error}
+                          text={
+                            <Trans
+                              t={t}
+                              i18nKey="rollingRestartRf1Warning"
+                              components={{ strong: <strong /> }}
+                            />
+                          }
+                        />
+                      </Box>
+                    ) : (
+                      <Typography
+                        variant="subtitle1"
+                        color="textSecondary"
+                        sx={{ marginLeft: '30px' }}
+                      >
+                        {t('rollingRestartDescription')}
+                      </Typography>
+                    )
+                  ) : null}
+                  {strategy === 'rolling' ? (
+                    <Box display="flex" alignItems="center" gap={1} pl={3.75} pt={1}>
+                      <Typography variant="body2">{t('delayBetweenNodes')}</Typography>
+                      <YBInput
+                        size="small"
+                        dataTestId="hardware-delay-seconds-input"
+                        value={delaySecondsInput}
+                        onChange={(event) => setDelaySecondsInput(event.target.value)}
+                        sx={{ width: '96px', height: '32px' }}
+                        error={!isDelayValid}
+                        inputProps={{ 'data-testid': 'hardware-delay-seconds-input' }}
+                      />
+                      <Typography variant="body2">{t('seconds')}</Typography>
+                    </Box>
+                  ) : null}
+                </Box>
+              ) : null}
+              {canRolling && canMigrate ? (
+                <Box>
+                  <Typography
+                    component="button"
+                    type="button"
+                    data-testid="hardware-toggle-other-option"
+                    variant="body2"
+                    color="primary"
+                    onClick={() => {
+                      // Hiding the option must not leave full move selected and invisible.
+                      if (showOtherOption && strategy === 'migrate') setStrategy('rolling');
+                      setShowOtherOption(!showOtherOption);
+                    }}
+                    sx={{
+                      background: 'none',
+                      border: 0,
+                      padding: 0,
+                      cursor: 'pointer',
+                      fontWeight: 500
+                    }}
+                  >
+                    {t(showOtherOption ? 'hideOtherOption' : 'showOtherOption')}
+                  </Typography>
+                </Box>
+              ) : null}
+              {canMigrate && (onlyFullMove || showOtherOption) ? (
+                <Box>
+                  <Box display="flex" alignItems="center" gap={1}>
+                    <YBRadio
+                      dataTestId="hardware-migrate-nodes"
+                      checked={strategy === 'migrate'}
+                      onChange={() => setStrategy('migrate')}
+                      value="migrate"
+                      size="small"
+                      label={<OptionLabel>{t('migrateNodes')}</OptionLabel>}
+                    />
+                    <YBTag size="small" variant="light">
+                      {t('takesSeveralHours')}
+                    </YBTag>
+                  </Box>
+                  <Typography variant="subtitle1" color="textSecondary" sx={{ marginLeft: '30px' }}>
+                    {t('migrateNodesDescription')}
+                  </Typography>
+                </Box>
+              ) : null}
+              {onlyFullMove ? (
                 <Box display="flex" alignItems="center" gap={1}>
                   <YBRadio
-                    dataTestId="hardware-rolling-restart"
-                    checked={strategy === 'rolling'}
-                    onChange={() => setStrategy('rolling')}
-                    value="rolling"
+                    dataTestId="hardware-resize-nodes-disabled"
+                    checked={false}
+                    onChange={() => {}}
+                    value="resize"
                     size="small"
-                    disabled={!canRolling || isLoadingOptions}
-                    label={
-                      <>
-                        <OptionLabel>{t(isRf1 ? 'restartNodes' : 'rollingRestart')}</OptionLabel>
-                      </>
-                    }
+                    disabled
+                    label={<OptionLabel>{t('resizeNodes')}</OptionLabel>}
                   />
-                  {canRolling && !isRf1 ? (
+                  {cooldownEnd ? (
                     <YBTag size="small" variant="light">
-                      {t('fasterAndRecommended')}
+                      {t('availableAt', {
+                        time: cooldownEnd.toLocaleTimeString([], {
+                          hour: 'numeric',
+                          minute: '2-digit'
+                        })
+                      })}
                     </YBTag>
                   ) : null}
                 </Box>
-                {strategy === 'rolling' && canRolling ? (
-                  isRf1 ? (
-                    <Box pl={4} pt={1}>
-                      <YBAlert
-                        open
-                        variant={AlertVariant.Error}
-                        text={
-                          <Trans
-                            t={t}
-                            i18nKey="rollingRestartRf1Warning"
-                            components={{ strong: <strong /> }}
-                          />
-                        }
-                      />
-                    </Box>
-                  ) : (
-                    <Typography
-                      variant="subtitle1"
-                      color="textSecondary"
-                      sx={{ marginLeft: '30px' }}
-                    >
-                      {t('rollingRestartDescription')}
-                    </Typography>
-                  )
-                ) : null}
-                {strategy === 'rolling' && canRolling && needsDelay ? (
-                  <Box display="flex" alignItems="center" gap={1} pl={3.75} pt={1}>
-                    <Typography variant="body2">{t('delayBetweenNodes')}</Typography>
-                    <YBInput
-                      size="small"
-                      dataTestId="hardware-delay-seconds-input"
-                      value={delaySecondsInput}
-                      onChange={(event) => setDelaySecondsInput(event.target.value)}
-                      sx={{ width: '96px', height: '32px' }}
-                      error={!isDelayValid}
-                      inputProps={{ 'data-testid': 'hardware-delay-seconds-input' }}
-                    />
-                    <Typography variant="body2">{t('seconds')}</Typography>
-                  </Box>
-                ) : null}
-              </Box>
-              <Box>
-                <Box display="flex" alignItems="center" gap={1}>
-                  <YBRadio
-                    dataTestId="hardware-migrate-nodes"
-                    checked={strategy === 'migrate'}
-                    onChange={() => setStrategy('migrate')}
-                    value="migrate"
-                    size="small"
-                    disabled={!canMigrate || isLoadingOptions}
-                    label={
-                      <>
-                        <OptionLabel>{t('migrateNodes')}</OptionLabel>
-                      </>
-                    }
-                  />
-                </Box>
-                <Typography variant="subtitle1" color="textSecondary" sx={{ marginLeft: '30px' }}>
-                  {t('migrateNodesDescription')}
-                </Typography>
-              </Box>
+              ) : null}
             </Box>
           </OptionsContainer>
         ) : null}

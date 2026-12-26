@@ -175,6 +175,7 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
     useState<InstanceSettingProps | null>(null);
   const [reviewModalOpen, setReviewModalOpen] = useState(false);
   const [resizeOptions, setResizeOptions] = useState<ResizeUpdateOption[] | undefined>(undefined);
+  const [resizeRestrictions, setResizeRestrictions] = useState<string[] | undefined>(undefined);
   const [isLoadingResizeOptions, setIsLoadingResizeOptions] = useState(false);
   const [inheritPrimary, setInheritPrimary] = useState(false);
   const hasPendingChangesRef = useRef(false);
@@ -705,6 +706,7 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
     lastSavedInstanceSettingsRef.current = null;
     setReviewModalOpen(false);
     setResizeOptions(undefined);
+    setResizeRestrictions(undefined);
     setIsLoadingResizeOptions(false);
     setInheritPrimary(false);
     onHide();
@@ -760,6 +762,7 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
     let cancelled = false;
     setIsLoadingResizeOptions(true);
     setResizeOptions(undefined);
+    setResizeRestrictions(undefined);
 
     checkResizeOptions.mutate(
       {
@@ -774,6 +777,7 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
           if (cancelled) return;
           const options = response?.options ?? [];
           setResizeOptions(options.length ? options : [ResizeUpdateOption.FULL_MOVE]);
+          setResizeRestrictions(response?.resize_restrictions);
           setIsLoadingResizeOptions(false);
         },
         onError: (error: unknown) => {
@@ -1129,6 +1133,7 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
         sections={reviewSections}
         isSubmitting={resizeNodes.isLoading || editUniverse.isLoading}
         resizeOptions={effectiveResizeOptions}
+        resizeRestrictions={resizeRestrictions}
         isLoadingOptions={isLoadingResizeOptions}
         replicationFactor={targetCluster.replication_factor}
         isK8s={isK8s}
