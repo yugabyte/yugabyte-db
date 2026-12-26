@@ -35,6 +35,15 @@ public abstract class BasePgSubscriptionLifecycleTest extends BasePgSQLTest {
     return 600;
   }
 
+  /**
+   * Whether the clusters run with yb_enable_read_committed_isolation.  It is off by default, but
+   * yugabyted and YugabyteDB Anywhere turn it on.  With it off, the apply worker's READ COMMITTED
+   * transactions run at REPEATABLE READ; a few classes override this to keep that covered.
+   */
+  protected boolean enableReadCommitted() {
+    return true;
+  }
+
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
@@ -57,6 +66,7 @@ public abstract class BasePgSubscriptionLifecycleTest extends BasePgSQLTest {
     flagMap.put("allowed_preview_flags_csv",
                 "ysql_yb_enable_replication_slot_exclusive_lock");
     flagMap.put("ysql_yb_enable_replication_slot_exclusive_lock", "true");
+    flagMap.put("yb_enable_read_committed_isolation", Boolean.toString(enableReadCommitted()));
     return flagMap;
   }
 
@@ -66,6 +76,7 @@ public abstract class BasePgSubscriptionLifecycleTest extends BasePgSQLTest {
     toggleDDLMode(flagMap, false /* useLegacy */);
     flagMap.put("TEST_dcheck_for_missing_schema_packing", "false");
     flagMap.put("ysql_yb_enable_advisory_locks", "true");
+    flagMap.put("yb_enable_read_committed_isolation", Boolean.toString(enableReadCommitted()));
     return flagMap;
   }
 
