@@ -15,3 +15,4 @@ test: yb.orig.select_parallel
 test: yb.orig.parallel_append
 test: yb.orig.parallel_snapshot_switching
 test: yb.orig.parallel_buffered_writes
+test: yb.orig.parallel_force_guc

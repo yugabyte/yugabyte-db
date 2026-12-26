@@ -36,8 +36,9 @@ public class TestPgRegressParallel extends BasePgRegressTest {
     flags.put("ysql_enable_auto_analyze", "false");
     flags.put("yb_enable_read_committed_isolation", "true");
     // TODO(#33505): yb.orig.select_parallel creates a function and a temp table inside a
-    // transaction block and then runs a parallel plan over them. With concurrent DDL those
-    // catalog entries are still uncommitted, and the parallel worker does not see them:
+    // transaction block and then runs a parallel plan over them, and yb.orig.parallel_force_guc
+    // does the same with a function. With concurrent DDL those catalog entries are still
+    // uncommitted, and the parallel worker does not see them:
     //   ERROR: cache lookup failed for function <oid>   CONTEXT: parallel worker
     //   ERROR: relation with OID <oid> does not exist   CONTEXT: parallel worker
     // Run in the legacy mode until parallel workers pick up the leader's uncommitted DDL.

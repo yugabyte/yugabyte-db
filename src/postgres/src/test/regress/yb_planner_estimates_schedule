@@ -35,3 +35,8 @@ test: yb.orig.append_rescan_estimate
 test: yb.orig.join_cost_skip_rows_setup
 
 test: yb.orig.join_cost_skip_rows
+
+# The planner's choice between a serial and a parallel plan, checked against
+# the work of both plans.  It covers what the estimate tests above cannot
+# isolate to a single path, so it runs with them.
+test: yb.orig.parallel_cost_parity
