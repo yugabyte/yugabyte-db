@@ -155,4 +155,10 @@ public class TestPgSubscriptionApplyProgress extends BasePgSubscriptionApplyTest
     }
     assertEquals(0L, progressRows());
   }
+
+  // Covers the flag's default (off).
+  @Override
+  protected boolean enableReadCommitted() {
+    return false;
+  }
 }
