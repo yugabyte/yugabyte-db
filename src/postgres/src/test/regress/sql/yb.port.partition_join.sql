@@ -51,7 +51,8 @@ SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.a AND t1.a =
 COMMIT;
 
 -- left outer join, 3-way
-/*+ SeqScan(t1) SeqScan(t2) SeqScan(t3) */ EXPLAIN (COSTS OFF) -- YB: Seq Scan to get the same plan as PG
+-- YB: Index Only Scans where upstream uses Seq Scans
+EXPLAIN (COSTS OFF)
 SELECT COUNT(*) FROM prt1 t1
   LEFT JOIN prt1 t2 ON t1.a = t2.a
   LEFT JOIN prt1 t3 ON t2.a = t3.a;
@@ -150,7 +151,8 @@ SET enable_partitionwise_aggregate to false;
 RESET enable_hashjoin;
 
 -- bug in freeing the SpecialJoinInfo of a child-join
-/*+ SeqScan(t3) */ EXPLAIN (COSTS OFF) -- YB: Seq Scan of t3 to get the same plan as PG
+-- YB: Index Only Scans of t3 where upstream uses Seq Scans
+EXPLAIN (COSTS OFF)
 SELECT * FROM prt1 t1 JOIN prt1 t2 ON t1.a = t2.a WHERE t1.a IN (SELECT a FROM prt1 t3);
 
 --
