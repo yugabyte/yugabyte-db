@@ -3578,7 +3578,12 @@ void PgObjectLocksTest::TestStaleOpRejectedUnderConflictingLock(StaleOpKind kind
           Format("leader_stepdown $0 $1", status_tablet, locker_ts->uuid())));
       ASSERT_OK(WaitFor(
           [&]() -> Result<bool> {
-            return VERIFY_RESULT(cluster_->GetTabletLeaderIndex(status_tablet)) != origin_idx;
+            auto status_leader_idx = cluster_->GetTabletLeaderIndex(status_tablet);
+            // No leader is reported while the new one is being elected.
+            if (!status_leader_idx.ok() && status_leader_idx.status().IsNotFound()) {
+              return false;
+            }
+            return VERIFY_RESULT(std::move(status_leader_idx)) != origin_idx;
           },
           MonoDelta::FromSeconds(30 * kTimeMultiplier),
           Format("Leader of status tablet $0 to move off the origin", status_tablet)));
