@@ -1250,7 +1250,7 @@ did_test_succeed() {
     return 1
   fi
 
-  if grep -q 'Running 0 tests from 0 test cases' "$log_path" && \
+  if grep -Eq 'Running 0 tests from 0 test (cases|suites)' "$log_path" && \
      ! grep -Eq 'YOU HAVE [[:digit:]]+ DISABLED TEST' "$log_path"; then
     log 'Test failure reason: No tests were run, and no disabled tests found, invalid test filter?'
     return 1
