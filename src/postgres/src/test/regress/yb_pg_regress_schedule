@@ -1,0 +1,23 @@
+# src/test/regress/yb_pg_regress_schedule
+#
+####################################################################################################
+# This suite runs upstream PostgreSQL regress tests that no other yb_*_schedule runs.  Tests with
+# upstream names pass unchanged; the yb.port. ones need YB changes.  yb.port.enum and
+# yb.port.type_sanity depend on yb.port.test_setup and must run in this order.  Same relative order
+# as parallel_schedule.
+####################################################################################################
+test: yb.port.test_setup
+test: yb.port.enum
+test: yb.port.type_sanity
+test: encoding
+test: euc_kr
+test: copyencoding
+test: infinite_recurse
+test: select_implicit
+test: select_having
+test: nls
+test: collate.utf8
+test: collate.windows.win1252
+test: yb.port.bitmapops
+test: json_encoding
+test: numa
