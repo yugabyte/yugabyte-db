@@ -27,10 +27,7 @@
 #include "yb/cdc/cdc_service.proxy.h"
 #include "yb/cdc/cdc_state_table.h"
 
-#include "yb/client/table_handle.h"
-
 #include "yb/common/ddl_mode-test-util.h"
-#include "yb/common/xcluster_util.h"
 
 #include "yb/gutil/dynamic_annotations.h"
 
@@ -59,7 +56,6 @@ DECLARE_bool(TEST_cdc_table_poller_retain_sys_catalog_at_slot_restart);
 DECLARE_bool(TEST_enable_sync_points);
 DECLARE_bool(TEST_xcluster_block_first_poll);
 DECLARE_int32(tserver_unresponsive_timeout_ms);
-DECLARE_bool(xcluster_safe_time_table_include_stream_id);
 
 namespace yb::cdc {
 
@@ -240,13 +236,10 @@ TEST_F(CDCSDKCdcTableScopeTest, SafeTimeHeldUntilAddedTableIsPolled) {
       10);
 }
 
-// Every database with a slot has an internal stream that polls the sys catalog tablet. With
-// xcluster_safe_time_table_include_stream_id off, as on a cluster upgraded from a release without
-// it until its AutoFlags are promoted, the streams of two databases still keep a row each for that
-// tablet in the safe time table, and the CDC safe time of each database waits for its own sys
-// catalog poller, not for the one of the other database.
-TEST_F(CDCSDKCdcTableScopeTest, SysCatalogSafeTimePerDatabaseWithoutStreamIdFlag) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_safe_time_table_include_stream_id) = false;
+// Every database with a slot has an internal stream that polls the sys catalog tablet. The tservers
+// report the safe times of their pollers by stream, so the CDC safe time of each database waits
+// for its own sys catalog poller, not for the one of the other database.
+TEST_F(CDCSDKCdcTableScopeTest, SysCatalogSafeTimePerDatabase) {
   ASSERT_OK(SetUpCluster());
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   // Before any slot exists: creating a database writes its whole catalog to the sys catalog
@@ -264,37 +257,26 @@ TEST_F(CDCSDKCdcTableScopeTest, SysCatalogSafeTimePerDatabaseWithoutStreamIdFlag
   ASSERT_NE(stream2_id, stream_id_);
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database2_oid));
 
-  // The streams of the rows of the sys catalog tablet in the safe time table.
-  const auto sys_catalog_row_streams = [this]() -> Result<std::set<xrepl::StreamId>> {
-    client::TableHandle table;
-    RETURN_NOT_OK(table.Open(
-        client::YBTableName(
-            YQL_DATABASE_CQL, master::kSystemNamespaceName, master::kXClusterSafeTimeTableName),
-        test_client()));
-    Status scan_status;
-    client::TableIteratorOptions options;
-    options.error_handler = [&scan_status](const Status& status) { scan_status = status; };
+  // The streams whose sys catalog tablet the reports to the master leader cover.
+  const auto sys_catalog_covered_streams = [this]() -> Result<std::set<xrepl::StreamId>> {
     std::set<xrepl::StreamId> result;
-    for (const auto& row : client::TableRange(table, options)) {
-      const auto key = VERIFY_RESULT(xcluster::SafeTimeTablePK::FromSafeTimeTableRow(
-          xcluster::ReplicationGroupId(row.column(master::kXCReplicationGroupIdIdx).string_value()),
-          row.column(master::kXCProducerTabletIdIdx).string_value()));
-      if (key.replication_group_id() == xcluster::kCdcTableReplicationGroupId &&
-          key.tablet_id() == master::kSysCatalogTabletId) {
-        result.insert(key.stream_id());
+    const auto covered =
+        VERIFY_RESULT(LeaderCatalogManager())->GetCdcsdkManagerImpl().TEST_CdcTableCoveredTablets();
+    for (const auto& [stream_id, tablet_ids] : covered) {
+      if (std::ranges::find(tablet_ids, master::kSysCatalogTabletId) != tablet_ids.end()) {
+        result.insert(stream_id);
       }
     }
-    RETURN_NOT_OK(scan_status);
     return result;
   };
   const std::set<xrepl::StreamId> both_streams{stream_id_, stream2_id};
-  std::set<xrepl::StreamId> row_streams;
+  std::set<xrepl::StreamId> covered_streams;
   ASSERT_OK(LoggedWaitFor(
       [&]() -> Result<bool> {
-        row_streams = VERIFY_RESULT(sys_catalog_row_streams());
-        return row_streams == both_streams;
+        covered_streams = VERIFY_RESULT(sys_catalog_covered_streams());
+        return covered_streams == both_streams;
       },
-      kTimeout, "Wait for a sys catalog safe time row per stream"));
+      kTimeout, "Wait for a sys catalog safe time report per stream"));
 
   // The safe time of the sys catalog poller of the stream, wherever it runs.
   const auto sys_catalog_poller_safe_time =
@@ -314,9 +296,8 @@ TEST_F(CDCSDKCdcTableScopeTest, SysCatalogSafeTimePerDatabaseWithoutStreamIdFlag
     return STATUS_FORMAT(NotFound, "No sys catalog poller of stream $0", stream_id);
   };
 
-  // The rows above are what keeps the CDC safe time of each database below its own sys catalog
-  // poller; this checks it while both pollers move on, which a shared row could only break while
-  // the two are apart.
+  // This checks that the CDC safe time of each database stays below its own sys catalog poller
+  // while both pollers move on, which a shared report could only break while the two are apart.
   const std::vector<std::pair<PgOid, xrepl::StreamId>> databases{
       {database_oid, stream_id_}, {database2_oid, stream2_id}};
   for (int i = 0; i < 20; ++i) {
@@ -333,15 +314,15 @@ TEST_F(CDCSDKCdcTableScopeTest, SysCatalogSafeTimePerDatabaseWithoutStreamIdFlag
   }
   ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
   ASSERT_RESULT(WaitForCdcSafeTime(0, database2_oid, Now()));
-  ASSERT_EQ(ASSERT_RESULT(sys_catalog_row_streams()), both_streams);
+  ASSERT_EQ(ASSERT_RESULT(sys_catalog_covered_streams()), both_streams);
 }
 
-// A table leaves the publication and comes back after its pollers have stopped, while the row of
-// its tablet in the safe time table from the poller before may still be there. The tablet's new
-// poller does nothing for a while, and the CDC safe time must not get past the changes it has to
-// write. The row from before is below the time the table came back: a poller that could still
-// move it on would be on a tserver whose heartbeats do not get through, and the master sends the
-// catalog safe times past a registry only with that registry.
+// A table leaves the publication and comes back after its pollers have stopped, while a report of
+// its tablet from the poller before may still be with the master. The tablet's new poller does
+// nothing for a while, and the CDC safe time must not get past the changes it has to write. The
+// report from before is below the time the table came back: a poller that could still move it on
+// would be on a tserver whose heartbeats do not get through, and the master sends the catalog
+// safe times past a registry only with that registry.
 TEST_F(CDCSDKCdcTableScopeTest, SafeTimeOfTableThatComesBackIntoPublication) {
   ASSERT_OK(SetUpCluster());
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));

@@ -163,7 +163,7 @@ void XClusterTargetManager::DumpState(std::ostream& out, bool on_disk_dump) cons
   }
 
   auto l = safe_time_info_.LockForRead();
-  if (l->pb.safe_time_map().empty() && l->pb.cdc_safe_time_map().empty()) {
+  if (l->pb.safe_time_map().empty()) {
     return;
   }
   out << "XCluster Safe Time: " << l->pb.ShortDebugString() << "\n";
@@ -279,34 +279,14 @@ Result<HybridTime> XClusterTargetManager::GetXClusterSafeTime(
   return HybridTime(l->pb.safe_time_map().at(namespace_id));
 }
 
-namespace {
-
-using SafeTimeMapPB = google::protobuf::Map<std::string, google::protobuf::uint64>;
-
-XClusterNamespaceToSafeTimeMap SafeTimeMapFromPB(const SafeTimeMapPB& safe_time_map_pb) {
+XClusterNamespaceToSafeTimeMap XClusterTargetManager::GetXClusterNamespaceToSafeTimeMap() const {
   XClusterNamespaceToSafeTimeMap result;
-  for (const auto& [namespace_id, hybrid_time] : safe_time_map_pb) {
+  auto l = safe_time_info_.LockForRead();
+
+  for (auto& [namespace_id, hybrid_time] : l->pb.safe_time_map()) {
     result[namespace_id] = HybridTime(hybrid_time);
   }
   return result;
-}
-
-void SafeTimeMapToPB(
-    const XClusterNamespaceToSafeTimeMap& safe_time_map, SafeTimeMapPB* safe_time_map_pb) {
-  safe_time_map_pb->clear();
-  for (const auto& [namespace_id, hybrid_time] : safe_time_map) {
-    (*safe_time_map_pb)[namespace_id] = hybrid_time.ToUint64();
-  }
-}
-
-}  // namespace
-
-XClusterNamespaceToSafeTimeMap XClusterTargetManager::GetXClusterNamespaceToSafeTimeMap() const {
-  return SafeTimeMapFromPB(safe_time_info_.LockForRead()->pb.safe_time_map());
-}
-
-XClusterNamespaceToSafeTimeMap XClusterTargetManager::GetCdcNamespaceToSafeTimeMap() const {
-  return SafeTimeMapFromPB(safe_time_info_.LockForRead()->pb.cdc_safe_time_map());
 }
 
 Status XClusterTargetManager::GetXClusterSafeTimeForNamespace(
@@ -331,13 +311,14 @@ Status XClusterTargetManager::RefreshXClusterSafeTimeMap(const LeaderEpoch& epoc
   return Status::OK();
 }
 
-Status XClusterTargetManager::SetNamespaceToSafeTimeMaps(
-    const int64_t leader_term, const XClusterNamespaceToSafeTimeMap& xcluster_safe_time_map,
-    const XClusterNamespaceToSafeTimeMap& cdc_safe_time_map) {
+Status XClusterTargetManager::SetXClusterNamespaceToSafeTimeMap(
+    const int64_t leader_term, const XClusterNamespaceToSafeTimeMap& safe_time_map) {
   auto l = safe_time_info_.LockForWrite();
-  auto& pb = l.mutable_data()->pb;
-  SafeTimeMapToPB(xcluster_safe_time_map, pb.mutable_safe_time_map());
-  SafeTimeMapToPB(cdc_safe_time_map, pb.mutable_cdc_safe_time_map());
+  auto& safe_time_map_pb = *l.mutable_data()->pb.mutable_safe_time_map();
+  safe_time_map_pb.clear();
+  for (auto& [namespace_id, hybrid_time] : safe_time_map) {
+    safe_time_map_pb[namespace_id] = hybrid_time.ToUint64();
+  }
 
   RETURN_NOT_OK_PREPEND(
       sys_catalog_.Upsert(leader_term, &safe_time_info_),
@@ -353,11 +334,6 @@ Status XClusterTargetManager::FillHeartbeatResponse(
   auto l = safe_time_info_.LockForRead();
   if (!l->pb.safe_time_map().empty()) {
     *resp->mutable_xcluster_namespace_to_safe_time() = l->pb.safe_time_map();
-  }
-  // In a field of their own: a tserver makes the databases of xcluster_namespace_to_safe_time
-  // read only, and reads them at their safe time.
-  if (!l->pb.cdc_safe_time_map().empty()) {
-    *resp->mutable_cdc_namespace_to_safe_time() = l->pb.cdc_safe_time_map();
   }
 
   return Status::OK();

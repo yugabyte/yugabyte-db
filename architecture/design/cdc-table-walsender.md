@@ -77,7 +77,7 @@ flowchart LR
         CSM["CdcsdkManager<br/>internal streams, polled tables,<br/>registry, catalog safe time"]
         MCDC["master CDC service<br/>ProcessSysCatalogChanges hook"]
         SC[("sys catalog tablet")]
-        STS["XClusterSafeTimeService<br/>CDC safe time per database"]
+        STS["CdcTableSafeTimeTracker<br/>CDC safe time per database"]
     end
     subgraph TS["Each tserver"]
         XC["XClusterConsumer"]
@@ -91,7 +91,6 @@ flowchart LR
         UT[("user tablets")]
         CT[("pg_yb_cdc_changes")]
         CS[("system.cdc_state")]
-        XST[("system.xcluster_safe_time")]
     end
     subgraph PG["Walsender backend"]
         VW["virtual WAL client"]
@@ -112,9 +111,7 @@ flowchart LR
     P --> OC
     SP --> OC
     OC -- "UPSERT" --> CT
-    P -- "applied safe time" --> XST
-    SP -- "applied safe time" --> XST
-    XST --> STS
+    XC -- "heartbeat: pollers' safe times, tablets on change" --> STS
     CSM --> CS
     CDC --> CS
     VW --> TR
@@ -133,7 +130,7 @@ flowchart LR
 | Pollers | `tserver/cdc_table_poller.{h,cc}` on `XClusterPoller`; `XClusterConsumer::StartCdcTablePoller` | One per (internal stream, polled tablet), on the tablet's leader. The sys catalog poller runs on the named tserver, with a constant leader term. |
 | Output client | `tserver/cdc_table_output_client.cc` | Writes I/U/D rows as non-transactional `PGSQL_UPSERT`s. Keeps a transaction's aborted subtransactions from its BEGIN. Writes the table's OID, looked up once per DocDB table, a hidden one included (`CdcTableOutputClient::TableOid`). |
 | Catalog hook | `CdcsdkManager::ProcessSysCatalogChanges`, from `CDCServiceImpl::GetChanges` on the sys catalog tablet | Applies publication, table and replica identity changes before the sys catalog poller gets the response. |
-| CDC safe time | `XClusterSafeTimeService::AddCdcTableTabletsToNamespaceMap` | The minimum of the pollers' applied safe times per database. |
+| CDC safe time | `XClusterConsumer::FillCdcTableSafeTimeReport`, `CdcTableSafeTimeTracker`, `CdcsdkManager::ComputeCdcSafeTimes` | Each tserver reports the minimum of its pollers' applied safe times per database with every heartbeat; the master takes, for each polled tablet, the highest time that covers it, and the minimum of those once every tablet is covered. |
 | Table reader | reader, client | SPI queries of the CDC table, a catalog pin, and catalog refreshes. |
 | Garbage collection | `CdcsdkManager::SendCdcTableGcBounds`, `AsyncSetCdcTableGcBound`, `RaftGroupMetadata`, the compaction file filter and feed | The master sends each CDC table tablet's leader the database's GC bound, which it writes to its Raft log with a ChangeMetadata op; every replica keeps it in its tablet metadata, and compaction drops the rows below it. |
 
@@ -156,8 +153,8 @@ sequenceDiagram
     S-->>P: records up to max_commit_time, safe_hybrid_time
     P->>C: CdcTableOutputClient UPSERT per I, U or D record
     P->>P: ChangesApplied: next checkpoint, applied safe time
-    P->>M: applied safe time row in system.xcluster_safe_time
-    M->>M: CDC safe time = min over the database's polled tablets and the sys catalog
+    P->>M: heartbeat: min applied safe time of the tserver's pollers, with their tablets when they change
+    M->>M: CDC safe time = min over the tservers, once they cover every polled tablet and the sys catalog
     M-->>W: heartbeat to the walsender's tserver, read with GetCdcSafeTime
     W->>C: SELECT a commit-time window below the CDC safe time, all 256 buckets
     W->>D: BEGIN, changes, COMMIT per commit time, LSN = commit time
@@ -289,8 +286,8 @@ be published, unpublished and published again between two polls.
 
 | Time | Where | Meaning |
 |---|---|---|
-| Applied safe time of a tablet | `CdcTablePoller::ChangesApplied` → `system.xcluster_safe_time` | Every change of the tablet that commits at or below it is in the CDC table. It never goes down (`XClusterPoller::UpdateSafeTime`). |
-| **CDC safe time** of a database | `XClusterSafeTimeService`, heartbeat `cdc_namespace_to_safe_time`, `YBCPgGetCdcSafeTime` | The minimum of the applied safe times over the registry's tablets and the sys catalog. A tablet without a row holds it back. 0 while unknown. It never goes back (`MakeAtLeastPrevious`). |
+| Applied safe time of a tablet | `CdcTablePoller::ChangesApplied` → heartbeat `cdc_table_safe_time_report` | Every change of the tablet that commits at or below it is in the CDC table. It never goes down (`XClusterPoller::UpdateSafeTime`). |
+| **CDC safe time** of a database | `CdcsdkManager::ComputeCdcSafeTimes`, heartbeat `cdc_namespace_to_safe_time`, `YBCPgGetCdcSafeTime` | The minimum over the registry's tablets and the sys catalog of the highest reported safe time that covers each, once all are covered. A tablet in no report holds it back. 0 while unknown. It never goes back on a tserver (`TserverXClusterContext::UpdateCdcSafeTimeMap`), see [Computing the CDC safe time](#computing-the-cdc-safe-time). |
 | **Catalog safe time** of an internal stream | `ProcessSysCatalogChanges` (`cdc_table_catalog_safe_times_`, `CdcsdkManager::CatalogSafeTime`), heartbeat `cdc_table_catalog_safe_times` | The master has applied every catalog change up to it. Pollers send it as `max_commit_time`, and the producer returns nothing that commits after it. It only moves up. |
 | `start_time` / `stop_time` of a polled table | `CdcTablePolledTablePB` | The table is polled from `start_time + 1`, and until the CDC safe time reaches `stop_time`. |
 | Slot `restart_lsn`, `confirmed_flush` | the slot entry in cdc_state | A `HYBRID_TIME` LSN is a commit time. `restart_lsn` is the commit time of the last transaction the client flushed, plus 1. |
@@ -314,6 +311,46 @@ flowchart LR
   reads `commit_time < $2` (reader `YbReadBatch`).
 - **CDC safe time ≤ catalog safe time [inferred].** The producer caps each user tablet's response safe time
   at `max_commit_time`, and the sys catalog poller publishes only safe times the master has processed.
+
+### Computing the CDC safe time
+
+Each tserver reports its pollers' safe times to the master with every heartbeat
+(`CdcTableSafeTimeReportPB`, built by `XClusterConsumer::FillCdcTableSafeTimeReport`):
+- **What is reported.** Per internal stream, the minimum applied safe time of the tserver's pollers, and the
+  tablets of those pollers. A poller without a valid safe time (not yet applied, or stopped) is left out. Each
+  safe time is read once, so a tablet is reported only with a time that is in the minimum.
+- **Tablets only on change.** The set of tablets has a `cover_seqno` that moves whenever the set changes. The
+  tserver sends the tablets until a heartbeat response acks that number
+  (`cdc_table_safe_time_acked_cover_seqno`); after that only the minimums. An empty set is reported too, so the
+  master drops what the tserver covered before.
+- **The master** (`CdcTableSafeTimeTracker`) keeps the latest report of each tserver, keyed by its UUID and
+  instance. A report with a `cover_seqno` the master has no tablets for, after a master leader change or a
+  tserver restart, is not acked, holds back every database, and makes the tserver send its tablets next time.
+- **The computation** (`UpdateCdcSafeTimesUnlocked`): a tablet is in the CDC table up to the highest safe time
+  of the reports that cover it. A stream's CDC safe time is the minimum of these over its tablets in the
+  registry, and the sys catalog tablet if it is polled, once every one of them is covered. Otherwise the
+  stream keeps its last value. Reports and registry are read under one mutex, so the registry is at least as
+  new as the reports (Invariant 1.3). The value only moves up in a leader term. The heartbeats run it at most
+  every 500 ms, and the CDC background pass (`ComputeCdcSafeTimes`, 1 s) runs it after dropping the reports of
+  tservers that are no longer live. Both run it because a background pass can be held up for long, by sys
+  catalog writes or RPCs to tablets, and the CDC safe time must keep moving meanwhile.
+- **A report covers its tablets after they move.** Every change of a tablet that commits at or below the safe
+  time its poller had is in the CDC table, so an old report is still a lower bound. A tablet reported by two
+  tservers, the old and the new leader, counts with the higher time, so a tserver that stops, and is not yet
+  taken for dead, holds back only the tablets that no other tserver covers.
+- **Persistence.** The master keeps the CDC safe times in memory, and every
+  `cdc_table_safe_time_persist_interval_secs` (30 s) writes each that moved into its internal stream's sys
+  catalog entry (`cdc_table_safe_time`). A new master leader starts from those once it has computed the
+  registry, so its values can be up to that interval behind the ones handed out before.
+- **Never going back on a tserver.** Each report also carries the CDC safe times the tserver hands out
+  (`namespace_safe_times`). A new master leader sends `cdc_namespace_to_safe_time` only once every live
+  tserver has reported in its term, and raises its values to the highest of those first
+  (`cdc_namespace_to_safe_time_complete` marks a response that has them). A tserver keeps the higher of the time
+  it has and the one it gets. So a tserver hands out no lower time than before, and one that restarted gets no
+  lower time than it handed out, as long as a tserver that did not restart has it. If the master and every
+  tserver restart together, the times can go back by up to the persist interval. The master sends 0 for a
+  database in the registry without a CDC safe time yet: the tserver keeps what it has, and drops only a database
+  that the master no longer sends.
 
 ### Writing: the pollers
 
@@ -553,7 +590,7 @@ sequenceDiagram
     M->>CSM: ProcessSysCatalogChanges before the response: pg_publication_rel row at T
     CSM->>CSM: scope as of T has t2: start_time = T - 1, persist, refresh the registry
     M-->>SP: response with safe_hybrid_time past T
-    Note over SP,P2: t2's tablets are in the registry without a safe time row, so the CDC safe time stays below T
+    Note over SP,P2: t2's tablets are in the registry and in no report, so the CDC safe time stays below T
     M-->>P2: heartbeat: registry with tablet_starts, safe time T - 1
     P2->>P2: poll from own cdc_state row, skip commits at or below T - 1
     W->>W: stop before group T, refresh: pin at T, p has t2
@@ -732,19 +769,18 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     participant NM as New master leader
-    participant SS as XClusterSafeTimeService
     participant TS as Tservers
-    SS->>NM: GetCdcTableRegistry
-    NM-->>SS: TryAgain until this term has built the registry
-    NM-->>TS: heartbeats without a registry, pollers keep running
-    NM->>NM: DoRefreshCdcTableRegistry: rebuild from the persisted polled tables and current tablets
+    TS->>NM: safe time reports, not acked: the tservers send their tablets next time
+    NM-->>TS: heartbeats without a registry or CDC safe times, pollers keep running, tservers keep their times
+    NM->>NM: DoRefreshCdcTableRegistry: rebuild from the persisted polled tables and current tablets, load the persisted CDC safe times
     NM-->>TS: new registry version, reported split positions lost
     TS->>TS: replaced pollers start from their own and ancestors' rows: re-read, never skip
-    SS->>SS: CDC safe time over the new registry
+    NM->>NM: ComputeCdcSafeTimes over the new registry and this term's reports
+    NM-->>TS: CDC safe times, once every live tserver has reported, raised to the highest any tserver handed out
 ```
 
 A new master leader sends no registry and computes no CDC safe time until it has rebuilt the registry from the
-persisted polled tables; computing over an empty registry would drop the persisted safe time. A table leaves
+persisted polled tables: with no registry it can't tell which tablets the reports must cover. A table leaves
 the stream once the CDC safe time reaches its `stop_time`, with or without a walsender reading, and the CDC
 table is its only copy from then on.
 
@@ -949,9 +985,10 @@ lost, but nothing new comes out. Durations marked **[inferred]** add up the defa
 | Node add, remove, blacklist | Holds: moves are leader changes | Losing the sys catalog poller's node pauses every database for about 5 s | Mass re-reads |
 
 **Freshness.** A change is readable only once every polled tablet of its database has applied past it. The
-path adds the pollers' safe-time publication (`xcluster_safe_time_update_interval_secs`, 1 s), the master's
-computation, the heartbeat to the walsender's tserver (`heartbeat_interval_ms`, 1 s), and for user tablets the
-catalog safe time's own trip, so the lag is a few seconds even when no tablet is slow **[inferred]**.
+path adds the heartbeat that reports the pollers' safe times (`heartbeat_interval_ms`, 1 s), the master's
+computation on its CDC background pass (`catalog_manager_cdc_bg_task_wait_ms`, 1 s), the heartbeat to the
+walsender's tserver (1 s), and for user tablets the catalog safe time's own trip, so the lag is a few seconds
+even when no tablet is slow **[inferred]**.
 
 **Nodes.** Adding, draining or removing a node moves its leaders; blacklisting moves all of them at once, and
 the database's safe time waits for the slowest new poller. The CDC table's own tablets move like any others,
@@ -978,12 +1015,15 @@ hybrid times order transactions.
 
 ### G1. Every change below the CDC safe time is in the table
 
-**Invariant 1.1: a tablet's applied safe time covers only what is written.** `ChangesApplied` publishes a
-safe time only after the output client's write succeeded, and a tablet's applied safe time never goes down.
+**Invariant 1.1: a tablet's applied safe time covers only what is written.** `ChangesApplied` moves the safe
+time only after the output client's write succeeded, and a tablet's applied safe time never goes down.
 
 **Invariant 1.2: the CDC safe time is a minimum over every tablet that can still add a change.** It is the
-minimum over the registry's tablets and the sys catalog; a tablet with no row yet holds it back, and it never
-goes back (`MakeAtLeastPrevious`).
+minimum over the tablets of the registry and the sys catalog, taken only when reports cover each of them. A
+tablet in a report comes with a safe time that is in that report's minimum, so it is a lower bound for the
+tablet, and of two reports of a tablet the higher bound is used. A report that doesn't say which tablets it
+covers holds every database back. A computed value never replaces a higher one (`UpdateCdcSafeTimesUnlocked`),
+and a tserver keeps the higher of what it has and what it gets.
 
 **Invariant 1.3: a table entering a scope as of T is in the registry before the CDC safe time passes T - 1.**
 At slot creation the scope's tablets get barriers and registry entries before the slot gets its
@@ -996,8 +1036,9 @@ or rewritten table's tablets are deleted only after that.** `RemoveStoppedTables
 
 **Invariant 1.5: a split and a master failover skip nothing.** A parent's frozen safe time holds the CDC safe
 time below its unread changes; a child starts at the maximum of the reported position and its own and its
-ancestors' rows. A new master leader computes no CDC safe time until it has rebuilt the registry, and replaced
-pollers start from their rows: they re-read, never skip.
+ancestors' rows. A new master leader computes no CDC safe time until it has rebuilt the registry, starts from
+CDC safe times that were handed out before, and replaced pollers start from their rows: they re-read, never
+skip.
 
 **Invariant 1.6: writing a change again is harmless.** The key is computed from the change alone, so a
 re-read change lands on the same row with the same contents.
@@ -1071,9 +1112,9 @@ copy skipped. Both pollers upsert the same CDC table rows under the same keys.
 `cdc_table_catalog_safe_times_`, and a response's
 safe time exists only after its records were processed.
 
-**Invariant 4.3: the database's CDC safe time doesn't go back.** Both pollers write the sys catalog's safe-time
-row, last writer wins, so the old poller can lower it; `ComputeSafeTime` applies `MakeAtLeastPrevious`, so the
-CDC safe time stalls instead.
+**Invariant 4.3: the database's CDC safe time doesn't go back.** Both pollers report the sys catalog tablet,
+and the master takes the higher of the two, each being a lower bound for it; a computed value never replaces a
+higher one, so a lower report stalls the CDC safe time instead of moving it back.
 
 **Invariant 4.4: the sys catalog's cdc_state checkpoint never goes back.** A last-writer-wins write would let
 the old poller move it back onto WAL that retention may already have collected, and a poller starting from it
@@ -1150,7 +1191,7 @@ internal stream fails to refresh, because the registry the CDC safe times are co
 database's tablets. So one database's missing table, after a master failover, stops the registry everywhere:
 - the tservers keep the old registry;
 - slot creation fails in every database, since it runs the same pass;
-- xCluster's safe time stops too ([xCluster isolation](#xcluster-isolation)).
+- after a master leader change, no CDC safe time is computed, since there is no registry of the new term.
 
 The only signal is the WARNING "Failed to refresh the CDC table poller registry".
 
@@ -1256,26 +1297,13 @@ test flag off nothing in xCluster changes. The stack doesn't meet it yet.
 |---|---|---|
 | `XClusterPoller` | 9 protected virtual hooks; `data_mutex_` protected; `DoPoll`'s lock rewritten (`ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN` replaced by a `UniqueLock`, `RETURN_WHEN_OFFLINE` and a term check, so a send can run after the unlock); the output client behind `XClusterOutputClientIf`; `DCHECK(source_client_ \|\| is_stream_paused_)` moved from the constructor to `Init` | Review by the xCluster owners, or a CDC poller that doesn't derive from `XClusterPoller`, sharing an xCluster-neutral base |
 | `XClusterConsumer` | Always creates `cdc_state_table_` and registers the four `cdc_table_poller_*` metrics; always calls `AddCdcTableTablets` (a no-op); logs "Given empty xCluster consumer registry" only when the old map wasn't empty | Create and call them only with a registry |
-| `XClusterSafeTimeService::ProcessTaskPeriodically` | Logs a TryAgain at INFO every 30 s instead of WARNING | Only for the CDC registry's TryAgain |
 | Inbound group setup | Refuses the group id `cdc_table`, also as `.ALTER`, so an existing group of that name can't be altered | Only with the flag on |
-| Interfaces and protos | `XClusterManagerIf::SetNamespaceToSafeTimeMaps` (renamed), `TserverXClusterContextIf::GetCdcSafeTime`; heartbeat fields; `XClusterSafeTimePB.cdc_safe_time_map`; the RPC layer's `force_local_calls_in_curr_thread` (off by default) | Inert; listed for review |
+| Interfaces and protos | `TserverXClusterContextIf::GetCdcSafeTime`; heartbeat fields; `XClusterSafeTimePB` field 2, reserved; the RPC layer's `force_local_calls_in_curr_thread` (off by default) | Inert; listed for review |
 
 **Shared at run time with the flag on:**
-- **The master's safe-time service.** The registry's tablets join xCluster's `producer_tablet_namespace_map_`
-  and `ComputeSafeTime`.
-  - `RefreshProducerTabletToNamespaceMap` fails while the CDC registry returns TryAgain: until a new master
-    leader computes it, and whenever a registry pass fails (guardrail 5). That stops xCluster's safe time for
-    every replication group. `GetXClusterSafeTime` and the failover data-loss estimate fail, and the
-    automatic-mode DDL queue and index backfill, which wait on `safe_time_map_without_ddl_queue_`, stall.
-  - In a database that is an xCluster target and also has a slot, the CDC tablets join that database's
-    xCluster minimum. A stuck poller then holds back xCluster reads and DDL replication, and the combined value
-    goes into the xCluster map, not the CDC map.
-  - `UpdateMetrics` runs over the combined map, so a CDC-only database gets xCluster's
-    `consumer_safe_time_lag` and `consumer_safe_time_skew`, and xCluster's lag warnings name it. Alerts on
-    those metrics would fire for the CDC table **[inferred]**.
-- **The tserver's safe-time publishing.** Pollers write their safe times into `system.xcluster_safe_time`, in
-  the same session and flush as xCluster's, under group `cdc_table`. A slow or failing CDC row fails xCluster's
-  publish. A registry starts an `XClusterConsumer`, with its thread and `xcluster_consumer_*` metrics, on a
+- **The CDC safe time** shares nothing with xCluster's at run time: the pollers' safe times go to the master
+  in the heartbeat, the master computes it in `CdcsdkManager`, and the tserver keeps it in a map of its own.
+  A registry still starts an `XClusterConsumer`, with its thread and `xcluster_consumer_*` metrics, on a
   universe without xCluster.
 - **The tserver's consumer.** The same maps (`pollers_map_`, `producer_consumer_tablet_map_from_master_`),
   mutexes and `rpc::Rpcs`, and the same stuck-poller detection. `GetPollerStats` leaves the CDC pollers out of
@@ -1286,9 +1314,7 @@ test flag off nothing in xCluster changes. The stack doesn't meet it yet.
   - `replication_failure_delay_exponent`;
   - `cdc_read_rpc_timeout_ms`;
   - `enable_xcluster_stat_collection`;
-  - `xcluster_poller_task_delay_considered_stuck_secs`;
-  - `xcluster_safe_time_update_interval_secs`, `xcluster_safe_time_log_outliers_interval_secs`,
-    `xcluster_safe_time_slow_tablet_delta_secs`, `xcluster_safe_time_table_num_tablets`.
+  - `xcluster_poller_task_delay_considered_stuck_secs`.
 
   CDC pollers ignore `cdc_consumer_use_proxy_forwarding` and always forward through a proxy.
 - **The source side.** Local and remote GetChanges share `get_changes_rpc_sem_`; when it's full, both get
@@ -1298,7 +1324,6 @@ test flag off nothing in xCluster changes. The stack doesn't meet it yet.
   **[inferred]**.
 - **Eligibility.** `IsTableEligibleForXClusterReplication` leaves the CDC table out only while the flag is on.
   With the flag off, an existing CDC table becomes eligible.
-- **Admin.** `get_xcluster_safe_time` fails while the CDC registry returns TryAgain.
 
 **Topologies.**
 - **Slot on an xCluster source:** supported. The two share the source tablets and the GetChanges semaphore.
@@ -1309,14 +1334,14 @@ test flag off nothing in xCluster changes. The stack doesn't meet it yet.
   it: `IF NOT EXISTS` does nothing, and the column check passes. Slots and internal streams aren't replicated,
   so consumers create their slots again and copy their data again.
 - **Switchover [inferred, untested]:** the old source keeps its slots and pollers as it becomes a target. That
-  is the `Corruption` case, and its CDC tablets hold back the new target's xCluster safe time and DDL queue.
+  is the `Corruption` case.
   Refuse a switchover while the source has slots, or drop them first.
 
 **Steps to zero impact, all to fix before release:**
 1. Give the CDC table its own consumer, poller base and thread on the tserver, or have the xCluster owners
    accept the hooks in `XClusterPoller`.
-2. Give the CDC table its own safe-time service on the master, with its own namespace map, system table, and
-   metric entity and prefix. Never fail or hold xCluster's `ComputeSafeTime` on the CDC registry.
+2. Done in layer 15: the CDC safe time is computed by `CdcsdkManager` from heartbeat reports, apart from
+   xCluster's safe time service and table.
 3. Create the CDC objects only with the flag on: `cdc_state_table_`, the metrics, the reserved group check.
 4. Done in layer 13: the call's deadline bounds the GetChanges checkpoint write only for a CDC table poller.
 5. Give the pollers their own gflags, with the xCluster flags' defaults, and their own ASH wait code.
@@ -1330,8 +1355,14 @@ test flag off nothing in xCluster changes. The stack doesn't meet it yet.
 tablet. The CDC table costs a second write of every change; in exchange, tablets release storage at their own
 pace and slots share one copy.
 
-**A CDC safe time in xCluster's safe time map.** The CDC safe time reuses xCluster's table and service but has
-its own heartbeat field, because xCluster's map makes a database read-only.
+**How the master learns the pollers' safe times.**
+
+| Option | Why not |
+|---|---|
+| A row per poller in `system.xcluster_safe_time`, computed by xCluster's safe time service (layer 2 before layer 15) | Every poller writes a row every second into a one-tablet system table, and the master reads the whole table every second, so the CDC safe time depends on that tablet. It shares xCluster's service: a CDC failure stopped xCluster's safe time, and a CDC-only universe got the xCluster table. |
+| Each tserver reports a minimum and a hash of its tablets, the master compares the hashes with the registry | No extra state, but a hash match of two different sets is possible (2^-64 per mismatch with 64 bits), and then a tablet is silently left out. |
+| Derive which tablets each tserver leads from the heartbeat's tablet reports | The master records a tablet's leader from any replica's report, so it can believe a tserver leads a tablet before that tserver's poller, and its safe time, exist. |
+| Report the tablets with every heartbeat | Exact, but sends every leader's tablet ids every second. Layer 15 sends them only when they change, numbered, until acked. |
 
 **JSON images.** Converting each image to jsonb in the poller cost more than serialized protobuf, which costs
 the poller under 2% of tserver CPU with 8 writers. Protobuf images aren't readable from SQL.
@@ -1382,8 +1413,8 @@ writes nothing per row, and costs a new ChangeMetadata field and changes to shar
   ([xCluster isolation](#xcluster-isolation)). Its help text still
   says the walsender can't consume slots. The GUC `yb_use_table_based_cdc` errors without the flag.
 - **Upgrade.** No AutoFlag gates the feature. It adds fields to the heartbeat (among them
-  `cdc_table_catalog_safe_times`), the GetChanges request, the stream's sys catalog entry (`cdc_table_*`), the
-  sys catalog's `XClusterSafeTimePB.cdc_safe_time_map`, the table's metadata (`cdc_history_retention_required`,
+  `cdc_table_catalog_safe_times`, `cdc_table_safe_time_report`), the GetChanges request, the stream's sys
+  catalog entry (`cdc_table_*`, among them `cdc_table_safe_time`), the table's metadata (`cdc_history_retention_required`,
   `cdc_history_retention_decision_time`) and the change-metadata Raft operation. **[inferred]** In a
   mixed-version cluster, a follower on the old version drops the retention decision; if it becomes leader, the
   history before images need can be compacted away. `UpdateAndPersistLSN.table_based` goes to the walsender's
@@ -1429,6 +1460,7 @@ writes nothing per row, and costs a new ChangeMetadata field and changes to shar
 | `cdc_table_poller_local_get_changes` | true | tserver, runtime | 13 | In-process GetChanges in the poller's thread. Off: `GetChangesRpc`. |
 | `cdc_table_poller_skip_empty_apply` | true | tserver, runtime | 13 | Skip the output client for a response with nothing to write. |
 | GUC `yb_walsender_records_per_flush` | 1 | PGC_USERSET, 1–100000 | 14 | Records sent between flushes, for any walsender. |
+| `cdc_table_safe_time_persist_interval_secs` | 30 | master, runtime | 15 | How often the master leader persists the CDC safe times; a new leader starts up to this far behind. |
 
 Server counters: `cdc_table_poller_poll_failure_count` and `cdc_table_poller_apply_failure_count` (layer 1),
 `cdc_table_poller_local_get_changes` and `cdc_table_poller_skipped_applies` (layer 13).
@@ -1449,14 +1481,14 @@ Existing settings that shape behaviour: `yb_enable_replication_slot_transactiona
 walsender), `cdc_enable_consistent_records` (required by the pollers), `cdc_read_rpc_timeout_ms`,
 `cdc_write_rpc_timeout_ms`, `async_replication_polling_delay_ms`, `async_replication_idle_delay_ms`,
 `async_replication_max_idle_wait`, `replication_failure_delay_exponent`,
-`xcluster_safe_time_update_interval_secs`, `cdc_state_checkpoint_update_interval_ms`,
+`heartbeat_interval_ms`, `catalog_manager_cdc_bg_task_wait_ms`, `cdc_state_checkpoint_update_interval_ms`,
 `cdcsdk_table_processing_limit_per_run`, `cdc_intent_retention_ms`.
 
 ## Testing strategy
 
 The tests are C++ integration tests in `integration-tests/cdcsdk_cdc_table_*-test.cc`, one file per layer (see
 the [plan](#appendix-implementation-plan)), on a MiniCluster, plus `xcluster/xcluster_cdc_table-test.cc`,
-`master/xcluster/xcluster_safe_time_service-test.cc`, the RPC unit tests and
+`master/cdc_table_safe_time_tracker-test.cc`, the RPC unit tests and
 `tserver/cdc_table_poller-test.cc`. Walsender tests run `pg_recvlogical` with test_decoding or pgoutput and
 check the output against an exactly-once oracle: every row once, whole transactions, one transaction per
 commit time, commit order, and nothing at or below the `confirmed_flush` the connection started from. A chaos
@@ -1477,7 +1509,7 @@ The table names each file by its part after `cdcsdk_cdc_table_`, with its layer:
 | G3 catalog at commit | `scope` (3): `ReplicaIdentityChanges*`, `HistoryKeptForReplicaIdentity`. `reader` (7): `WalsenderStreamsMoreColumnTypes`, `WalsenderStreamsTransactionsWithSavepoints`, `ReplicaIdentityIsTheTables`, `CDCSDKCdcTableDdlModeMixTest.WalsenderRefusesMode`. `reader_publication` (8): `WalsenderStreamsNewTable`, `WalsenderStreamsDroppedTable`, `WalsenderPgoutput*`. `reader_ddl` (8): `CDCSDKCdcTableDdlInTransactionTest.*` (both plugins), `CDCSDKCdcTableReaderDdlWalsenderTest`, `CDCSDKCdcTableChangeBeforeTableReplacedTest.*`, `WalsenderStreamsTableRewrite`, `WalsenderStreamsTableDeletedBeforeRead`, `WalsenderStreamsAcrossOtherCatalogChanges`, `ReplicaIdentityKeptAcrossRewrite`, `SysCatalogRetainedForSlotOfEmptyPublication`. `system` (11): `CDCSDKCdcTableDdlInTransactionTest.ResendsUnconfirmedTransactionWithDdl` | Other catalog tables outside the watched set |
 | G4 catalog path | `scope` (3): `SysCatalogPollerLeavesBlacklistedTserver`, `SysCatalogPollerNotOnReadReplica`, `SysCatalogPollerLeavesTserverWithoutHeartbeats`, `OverlappingSysCatalogPollers`, `SysCatalogCheckpointDoesNotGoBack`. `system` (11): `SysCatalogPollerLeavesBlacklistedAndSilentTservers` | Adding or removing a node with a walsender streaming |
 | G5 garbage collection | `gc` (9), each run once: `GcKeepsRowsOfSlowestSlot`, `BoundTooHighDeletesRowsASlotNeeds` (the negative, with `TEST_cdc_table_gc_bound_offset_ms`), `UserTableOfTheSameNameKept` (a table of the same name in another schema), `GcAfterLastSlotDropped`, `FilesBelowBoundGoAtNextCompaction` (compaction trigger 2, history retention 0), `GcBoundSurvivesRestart`, `GcDisabled`. DocDB unit tests (9) in `compaction_file_filter-test` and `docdb-test` for both drop rules | `GcKeepsRowsAcrossWalsenderRestart`, `GcFollowsAcks`, `SlotCreatedDuringGc`, `GcAcrossMasterFailover`, `GcAcrossCdcTableLeaderChanges`, `GcBoundSurvivesRemoteBootstrap`, `RowsWrittenAgainBelowBoundGoAtCompaction`, `DroppedTableRowsCollectedAfterSlotPassesDrop`, `GcWithTransactionalDdl`, a check that each row's write hybrid time is at least its commit time less the maximum clock skew; invalidation: `SlotInvalidatedWhenBehind`, `IdleSlotNotInvalidated`, `StreamingSlotStopsBeforeGc`, `ReadsStopWithoutHeartbeats`, `InvalidationAcrossMasterFailover` |
-| Safety and isolation | none | DDL and DML on the CDC table refused; deleting an internal stream refused; one database's broken table doesn't stop another's registry or xCluster's safe time; a REPLICATION role that isn't a superuser streams; failover and switchover with slots; each [recovery workflow](#admin-recovery) |
+| Safety and isolation | none | DDL and DML on the CDC table refused; deleting an internal stream refused; one database's broken table doesn't stop another's registry; a REPLICATION role that isn't a superuser streams; failover and switchover with slots; each [recovery workflow](#admin-recovery) |
 | Flags and scale | `system` (11): `CDCSDKCdcTablePollerFlagTest` (the sys catalog poller's two flags), `ManySlotsStreamUnderLoad` (12 slots). `poller` (13): `CDCSDKCdcTablePollerTest`, `CDCSDKCdcTablePollerFlagOffTest`. `poller_system` (13): `CDCSDKCdcTablePollerPerformanceFlagTest`. `reader_performance` (14): `WalsenderStreamsWithUseTableBasedCdc`, `WalsenderStreamsWithoutObjectLocks`, `WalsenderBatchesOutput`. `scope` (3) and `system` (11): `*UnderLoad` | Throughput and lag over many tablets; CDC table size over time; a debug-build run |
 
 Disabled tests, each a known gap:
@@ -1648,9 +1680,8 @@ fixed, fails where its comment says: the target refuses the DDL that creates the
 16. **Nothing guards the table or the internal streams.** DDL, DML and stream admin can lose changes without
     an error, and one database's broken table stops every database. See [Guardrails](#guardrails) and
     [Admin recovery](#admin-recovery).
-17. **xCluster isn't isolated.** A CDC registry that isn't ready stops xCluster's safe time, CDC-only
-    databases show in xCluster's metrics, and several changes reach xCluster with the flag off. See
-    [xCluster isolation](#xcluster-isolation).
+17. **xCluster isn't isolated.** The pollers share xCluster's consumer and poller code, and several changes
+    reach xCluster with the flag off. See [xCluster isolation](#xcluster-isolation).
 
 ## Open questions
 
@@ -1722,6 +1753,7 @@ flowchart LR
   L11 --> L12["12 xCluster poller<br/>test hooks"]
   L12 --> L13["13 poller<br/>performance"]
   L13 --> L14["14 reader<br/>performance"]
+  L14 --> L15["15 CDC safe time<br/>from heartbeats"]
   L4 -. "used by" .-> L13
 ```
 
@@ -1742,6 +1774,7 @@ There are no layers 5 and 10.
 | 12 | xCluster poller test hooks: send with the lock released, skip applies | xCluster behaviour unchanged | none new; the xCluster tests | Let a subclass of the xCluster poller send GetChanges and skip applies. |
 | 13 | Poller performance: local in-thread GetChanges, empty applies skipped, `LEADER_NOT_READY` retried, a poller's cdc_state write bounded by the deadline | Rows and safe time are the same with each optimization on and off; a full GetChanges semaphore is no poll failure | `integration-tests/cdcsdk_cdc_table_poller-test.cc`, `cdcsdk_cdc_table_poller_system-test.cc` | Speed up the CDC table pollers. |
 | 14 | Reader performance: output batching, no object locks for the reader | Output is the same with `records_per_flush` > 1; a DDL isn't held back by a walsender reading the CDC table | `integration-tests/cdcsdk_cdc_table_reader_performance-test.cc` | Batch the walsender's output and skip object locks for the CDC table. |
+| 15 | CDC safe time from heartbeat reports, persisted every 30 s; layer 2's use of the xCluster safe time table and service removed | Layer 2's contract (G1), with every tablet covered by a report before a time is computed; a new master leader starts from the persisted time | `master/cdc_table_safe_time_tracker-test.cc`, layer 2's and 3's tests | Compute the CDC safe time from per-tserver reports in the heartbeat. |
 
 Rules for the restack:
 - **Tests per layer.** Each layer's tests go in a test file named for that layer, or into an existing test
@@ -1754,7 +1787,7 @@ Rules for the restack:
 - **One reader layer for catalog changes.** Publication filtering and DDL both read the catalog as of a
   commit and stop at each catalog change, so they are one layer: split, the publication half regressed column
   DDL that layer 7 handled.
-- **Performance last.** Performance is in layers 12–14, above the system tests in layer 11, so the
+- **Performance last.** Performance is in layers 12–15, above the system tests in layer 11, so the
   correctness layers land without waiting on them. Layer 4 lands on master on its own.
 - **Walsender-free lower layers.** Layers 1–4 and 6 assert on the table, master state and cdc_state.
   A lower-layer check that needs a walsender, such as the sys catalog poller placement tests, asserts
@@ -1773,20 +1806,19 @@ it changes, not in the current stack. Each row is placed by the layer that intro
 |---|---|
 | 0 | The `XClusterPoller` hooks and `XClusterOutputClientIf`: the xCluster owners accept them, or the CDC poller gets an xCluster-neutral base (isolation step 1). |
 | 1 | Check the table on every pass, with its mark, owner and columns (guardrail 1, with layer 3). Refuse DDL and DML on the table (guardrail 2). Leave the table out of xCluster by its mark (step 6). Refuse the `cdc_table` group id only with the flag on, and create `cdc_state_table_` and the poller metrics only with a registry (step 3). Report a stuck tablet (guardrail 7). |
-| 2 | A CDC safe-time service of its own, with its own namespace map, system table and metrics, which never fails or holds xCluster's `ComputeSafeTime`. The TryAgain log stays a WARNING for xCluster (step 2). |
+| 2 | Done by layer 15 (step 2). |
 | 3 | Find the table by its mark (guardrail 1). Fail one database at a time (guardrail 5). Re-create no internal stream silently (guardrail 6). Protect internal streams and leave them out of `ListCDCStreams` (guardrail 4, step 8). Create an internal stream only once a database has a slot, which also leaves `IsNamespacePartOfCDCSDK` false for databases without one. |
 | 9 | Check the tablet's table in `SetCdcTableGcBound` (guardrail 3). It blocks turning garbage collection on against real data, not review. |
 | 11 | Refuse a switchover from a source with slots; test failover and switchover with slots (step 7). |
 | 12 | The `DoPoll` lock rewrite and the send and skip-apply hooks: as for layer 0 (step 1). |
 | 13 | The pollers' own gflags and ASH wait code (step 5). |
-| 15, new | The recovery commands: `cdc_table_status`, `cdc_table_refresh`, `cdc_table_disable` and `cdc_table_enable`, `cdc_table_recreate`. |
+| 16, new | The recovery commands: `cdc_table_status`, `cdc_table_refresh`, `cdc_table_disable` and `cdc_table_enable`, `cdc_table_recreate`. |
 | new, not numbered yet | The AutoFlag that gates the garbage collection bound. It can't be rolled back once promoted ([Compatibility](#compatibility)). |
 
 The changes that reach xCluster with the flag off go in the descriptions of the layers that make them, as
 known items to fix in review:
 - layer 0: the `XClusterPoller` hooks and the `DCHECK` move;
 - layer 1: the always-registered metrics, `cdc_state_table_` and the reserved group id;
-- layer 2: the TryAgain log level;
 - layer 12: the `DoPoll` lock rewrite.
 
 The "to fix before release" markings above still hold.

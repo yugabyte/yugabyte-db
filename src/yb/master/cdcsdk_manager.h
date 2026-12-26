@@ -32,11 +32,13 @@
 
 #include "yb/gutil/ref_counted.h"
 
+#include "yb/master/cdc_table_safe_time_tracker.h"
 #include "yb/master/cdcsdk_manager_if.h"
 #include "yb/master/master_fwd.h"
 #include "yb/master/master_heartbeat.fwd.h"
 #include "yb/master/sys_catalog_types.h"
 
+#include "yb/util/monotime.h"
 #include "yb/util/status_fwd.h"
 
 namespace yb::cdc {
@@ -96,10 +98,16 @@ class CdcsdkManager : public CdcsdkManagerIf {
   void FillHeartbeatResponse(const TSHeartbeatRequestPB& req, TSHeartbeatResponsePB* resp)
       EXCLUDES(cdc_table_registry_mutex_);
 
-  // The registry, for the xCluster safe time service, which computes the CDC safe time of a
-  // database over the tablets in it. Fails until the registry has been computed in the current
-  // leader term: an older one, or none, must not pass for the tablets that are polled now.
+  // Fails until the registry has been computed in the current leader term: an older one, or none,
+  // must not pass for the tablets that are polled now.
   Result<cdc::CdcTablePollerRegistryPB> GetCdcTableRegistry() const
+      EXCLUDES(cdc_table_registry_mutex_);
+
+  // By database, the CDC safe times that the heartbeat responses carry.
+  std::unordered_map<NamespaceId, HybridTime> GetCdcSafeTimes() const
+      EXCLUDES(cdc_table_registry_mutex_);
+
+  std::unordered_map<xrepl::StreamId, std::vector<TabletId>> TEST_CdcTableCoveredTablets() const
       EXCLUDES(cdc_table_registry_mutex_);
 
   // Called by the CDC service of the master with the changes of the sys catalog tablet that it is
@@ -378,8 +386,22 @@ class CdcsdkManager : public CdcsdkManagerIf {
   HybridTime CatalogSafeTime(const xrepl::StreamId& stream_id, const LeaderEpoch& epoch) const
       EXCLUDES(cdc_table_registry_mutex_);
 
-  // The CDC safe time of the database, or nullopt while it has none that is a time.
-  std::optional<HybridTime> CdcSafeTime(const NamespaceId& namespace_id) const;
+  // The CDC safe time of the database of the internal stream, or nullopt while it has none in
+  // this leader term.
+  std::optional<HybridTime> CdcSafeTime(const xrepl::StreamId& stream_id) const
+      EXCLUDES(cdc_table_registry_mutex_);
+
+  // Drops the reports of the tservers that are no longer alive, computes the CDC safe times, and
+  // has them sent to the tservers once every live tserver has reported in this leader term.
+  void ComputeCdcSafeTimes(const LeaderEpoch& epoch) EXCLUDES(cdc_table_registry_mutex_);
+
+  // Computes the CDC safe times from the reports of the tservers, see CdcTableSafeTimeTracker.
+  // Also run by the heartbeats: a pass of the CDC bg task can take long, and the CDC safe time
+  // must keep moving meanwhile.
+  void UpdateCdcSafeTimesUnlocked(int64_t leader_term) REQUIRES(cdc_table_registry_mutex_);
+
+  // Every cdc_table_safe_time_persist_interval_secs.
+  void PersistCdcSafeTimes(const LeaderEpoch& epoch) EXCLUDES(cdc_table_registry_mutex_);
 
   // Removes the tables that are in no scope any more, once the CDC table has their changes up to
   // the time they left the last one. Returns whether polled_tables changed.
@@ -522,6 +544,21 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // ProcessSysCatalogChanges was called with. Not under cdc_table_mutex_: see there.
   std::unordered_map<xrepl::StreamId, HybridTime> cdc_table_catalog_safe_times_
       GUARDED_BY(cdc_table_registry_mutex_);
+  CdcTableSafeTimeTracker cdc_table_safe_time_tracker_ GUARDED_BY(cdc_table_registry_mutex_);
+  // The leader term of the heartbeats that cdc_table_safe_time_tracker_ has the reports of.
+  std::optional<int64_t> cdc_table_safe_time_tracker_leader_term_
+      GUARDED_BY(cdc_table_registry_mutex_);
+  // By internal stream in the registry, the CDC safe time of its database. Starts from the
+  // persisted times in each leader term, and only moves forward in it.
+  std::unordered_map<xrepl::StreamId, HybridTime> cdc_safe_times_
+      GUARDED_BY(cdc_table_registry_mutex_);
+  MonoTime cdc_safe_times_computed_at_ GUARDED_BY(cdc_table_registry_mutex_);
+  // The leader term in which the tservers get cdc_safe_times_. Not before every live tserver has
+  // reported the CDC safe times it hands out, which cdc_safe_times_ are then raised to: a tserver
+  // that restarted gets none lower than it handed out before, as long as another one has it.
+  std::optional<int64_t> cdc_safe_times_sent_leader_term_ GUARDED_BY(cdc_table_registry_mutex_);
+  // Only used by the CDC bg task.
+  MonoTime cdc_safe_times_persisted_at_;
 };
 
 }  // namespace yb::master
