@@ -304,6 +304,7 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "utils/builtins.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
 #define NAPTIME_PER_CYCLE 1000	/* max sleep time between cycles (1s) */
@@ -651,6 +652,7 @@ static void on_exit_clear_xact_state(int code, Datum arg);
 
 static void yb_apply_worker_onexit(int code, Datum arg);
 static void yb_acquire_subscription_lock(void);
+static void yb_check_slot_lsn_type(const char *slotname);
 static void yb_send_drain_feedback(XLogRecPtr last_received,
 								   TimestampTz last_recv_timestamp);
 
@@ -5882,6 +5884,9 @@ run_apply_worker(void)
 	 */
 	(void) walrcv_identify_system(LogRepWorkerWalRcvConn, &startpointTLI, NULL);
 
+	if (yb_walrcv_publisher_is_yb)
+		yb_check_slot_lsn_type(slotname);
+
 	/*
 	 * If retain_dead_tuples is enabled, verify that the publisher is
 	 * suitable, that is, it runs a version that supports the feature and is
@@ -6753,6 +6758,56 @@ yb_acquire_subscription_lock(void)
 	LWLockAcquire(LogicalRepWorkerLock, LW_EXCLUSIVE);
 	MyLogicalRepWorker->yb_owns_subscription = true;
 	LWLockRelease(LogicalRepWorkerLock);
+}
+
+/*
+ * YB: refuse a SEQUENCE slot, the default of a YugabyteDB publisher, which a
+ * user can attach with create_slot = false.  It numbers its own LSNs, so the
+ * origin's progress would mean nothing on another slot, and a table added
+ * later, whose sync ends at a hybrid time, would never become READY and would
+ * lose its changes without an error.
+ */
+static void
+yb_check_slot_lsn_type(const char *slotname)
+{
+	StringInfoData cmd;
+	Oid			slotRow[1] = {TEXTOID};
+	WalRcvExecResult *res;
+	TupleTableSlot *slot;
+
+	StartTransactionCommand();
+
+	initStringInfo(&cmd);
+	appendStringInfo(&cmd,
+					 "SELECT yb_lsn_type FROM pg_catalog.pg_replication_slots"
+					 " WHERE slot_name = %s",
+					 quote_literal_cstr(slotname));
+	res = walrcv_exec(LogRepWorkerWalRcvConn, cmd.data, 1, slotRow);
+	if (res->status != WALRCV_OK_TUPLES)
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 errmsg("could not read the LSN type of replication slot \"%s\" from the publisher: %s",
+						slotname, res->err)));
+
+	/* START_REPLICATION reports a missing slot. */
+	slot = MakeSingleTupleTableSlot(res->tupledesc, &TTSOpsMinimalTuple);
+	if (tuplestore_gettupleslot(res->tuplestore, true, false, slot))
+	{
+		bool		isnull;
+		Datum		lsn_type = slot_getattr(slot, 1, &isnull);
+
+		if (isnull ||
+			strcmp(TextDatumGetCString(lsn_type), LSN_TYPE_HYBRID_TIME) != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("replication slot \"%s\" is not a HYBRID_TIME slot",
+							slotname),
+					 errhint("Let CREATE SUBSCRIPTION create the slot, or create it with yb_lsn_type => 'HYBRID_TIME' in pg_create_logical_replication_slot().")));
+	}
+
+	ExecDropSingleTupleTableSlot(slot);
+	walrcv_clear_result(res);
+	CommitTransactionCommand();
 }
 
 /*

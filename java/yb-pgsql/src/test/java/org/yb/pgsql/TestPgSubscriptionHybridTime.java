@@ -181,6 +181,32 @@ public class TestPgSubscriptionHybridTime extends BasePgSubscriptionApplyTest {
   }
 
   /**
+   * A slot attached with create_slot = false must be HYBRID_TIME, which is not the publisher's
+   * default.  A missing slot still gets the walsender's error.
+   */
+  @Test
+  public void testSequenceSlotRefused() throws Exception {
+    List<String> refused = collectPgLogLines("slot \"seq_slot\" is not a HYBRID_TIME slot");
+    List<String> hints = collectPgLogLines("create it with yb_lsn_type => 'HYBRID_TIME'");
+    List<String> missing = collectPgLogLines("slot \"no_such_slot\" does not exist");
+    createKeylessSubscriberTable();
+    execOnPublisher("SELECT pg_create_logical_replication_slot('seq_slot', 'yboutput')");
+    assertEquals("the default type", "SEQUENCE", slotType("seq_slot"));
+    createPubSubWith("copy_data = false, create_slot = false, slot_name = 'seq_slot'", "t");
+    waitForLogLine(refused, "the refusal of the SEQUENCE slot");
+    waitForLogLine(hints, "the hint naming yb_lsn_type");
+
+    exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " SET (slot_name = 'no_such_slot')");
+    waitForLogLine(missing, "the missing slot error");
+
+    execOnPublisher("SELECT pg_create_logical_replication_slot('ht_slot', 'yboutput', "
+                    + "yb_lsn_type => 'HYBRID_TIME')");
+    exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " SET (slot_name = 'ht_slot')");
+    insertRows(1, 5);
+    waitForExactlyOnce(5);
+  }
+
+  /**
    * A restarted worker resumes from its progress row, not from what the publisher was told.
    * The worker withholds feedback, so before each restart the slot's confirmed position is behind
    * what was applied, and only the progress row keeps those rows from being applied twice.  The
