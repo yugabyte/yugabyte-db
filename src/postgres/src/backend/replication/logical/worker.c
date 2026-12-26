@@ -7103,9 +7103,7 @@ static bool
 yb_is_serialization_failure(int sqlerrcode)
 {
 	return sqlerrcode == ERRCODE_T_R_SERIALIZATION_FAILURE ||
-		sqlerrcode == ERRCODE_YB_TXN_ABORTED ||
-		sqlerrcode == ERRCODE_YB_RESTART_READ ||
-		sqlerrcode == ERRCODE_YB_TXN_CONFLICT;
+		yb_is_serialization_failure_errcode(sqlerrcode);
 }
 
 /*
