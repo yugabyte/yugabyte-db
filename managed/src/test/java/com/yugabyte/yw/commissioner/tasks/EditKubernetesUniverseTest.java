@@ -104,6 +104,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -2118,6 +2119,11 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
    * edit carries only the read replica cluster.
    */
   private TaskInfo failReadReplicaOnlyEdit() throws InterruptedException {
+    return failReadReplicaEdit(false /* includePrimary */);
+  }
+
+  /** The same, with the unchanged primary in the request too if includePrimary, like the UI. */
+  private TaskInfo failReadReplicaEdit(boolean includePrimary) throws InterruptedException {
     setupUniverseSingleAZ(/* Create Masters */ true);
     enableManualEditRollback();
     UniverseDefinitionTaskParams.UserIntent rrIntent =
@@ -2152,6 +2158,9 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     taskParams.expectedUniverseVersion = defaultUniverse.getVersion();
     taskParams.nodeDetailsSet = defaultUniverse.getUniverseDetails().nodeDetailsSet;
     taskParams.clusters = new ArrayList<>(Collections.singletonList(readReplica));
+    if (includePrimary) {
+      taskParams.clusters.add(0, defaultUniverse.getUniverseDetails().getPrimaryCluster());
+    }
     taskParams.nodePrefix = NODE_PREFIX;
 
     when(mockKubernetesManager.getPodInfos(any(), any(), any())).thenReturn(rollbackPods(3));
@@ -2206,6 +2215,17 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     assertEquals(
         UniverseDefinitionTaskParams.ClusterType.PRIMARY,
         details.getTargetUniverseDetails().clusters.get(0).clusterType);
+    assertTrue(commissioner.canTaskRollbackDetailed(failedEdit));
+
+    rollBackReadReplicaOnlyEdit(failedEdit);
+  }
+
+  @Test
+  public void testRollbackEditKubernetesUniverseOfReadReplicaEditWithUnchangedPrimary()
+      throws InterruptedException {
+    TaskInfo failedEdit = failReadReplicaEdit(true /* includePrimary */);
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertTrue(universe.getStateTransitionDetails().isRollbackSafe());
     assertTrue(commissioner.canTaskRollbackDetailed(failedEdit));
 
     rollBackReadReplicaOnlyEdit(failedEdit);
@@ -4577,7 +4597,8 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
   /**
    * Runs a zone replace of az-3 by az-4 against a fake master quorum, through the master move, up
    * to the helm upgrade of the new az-4 tserver. Records the config changes, the in-memory pushes
-   * and the helm upgrades in events. A push to one of downHosts fails.
+   * and the helm upgrades in events, which must be safe to stream while the parallel helm upgrades
+   * add to it. A push to one of downHosts fails.
    */
   private TaskInfo runZoneReplaceThroughMasterMove(
       PlacementInfo pi, List<String> events, Set<String> downHosts) throws Exception {
@@ -4784,7 +4805,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
                     .forEach(n -> n.cloudInfo.kubernetesPodName = n.nodeName.split("_")[0]));
     fakeK8sCluster();
     Map<String, Integer> voters =
-        fakeMasterQuorum(Collections.synchronizedList(new ArrayList<>()), Collections.emptySet());
+        fakeMasterQuorum(new CopyOnWriteArrayList<>(), Collections.emptySet());
     // No tablet is left on the removed tservers once their data moved.
     setDumpEntitiesMock(defaultUniverse, "", false);
     // The leader is a voter: the first one, or before any config change, the first master.
@@ -4895,7 +4916,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     setupMasterMoveUniverse(FULL_MOVE_VERSION);
     String leavingTserver = podHost("yb-tserver", "az-3");
     String masterC = podHost("yb-master", "az-3");
-    List<String> events = Collections.synchronizedList(new ArrayList<>());
+    List<String> events = new CopyOnWriteArrayList<>();
 
     TaskInfo taskInfo =
         runZoneReplaceThroughMasterMove(
@@ -4921,7 +4942,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
   public void testZoneReplaceWithRaftPrivateAddressDifferentFromYba() throws Exception {
     setupMasterMoveUniverse(FULL_MOVE_VERSION);
     raftPrivateDiffersFromYbaAddress = true;
-    List<String> events = Collections.synchronizedList(new ArrayList<>());
+    List<String> events = new CopyOnWriteArrayList<>();
 
     TaskInfo taskInfo =
         runZoneReplaceThroughMasterMove(zoneReplacePlacement(), events, Collections.emptySet());
@@ -4946,7 +4967,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
   public void testZoneReplaceWithStayingTserverDownFailsBeforeRemove() throws Exception {
     setupMasterMoveUniverse(FULL_MOVE_VERSION);
     String stayingTserver = podHost("yb-tserver", "az-1");
-    List<String> events = Collections.synchronizedList(new ArrayList<>());
+    List<String> events = new CopyOnWriteArrayList<>();
 
     TaskInfo taskInfo =
         runZoneReplaceThroughMasterMove(
@@ -4968,7 +4989,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     PlacementInfo pi = zoneReplacePlacement();
     String newMasters = expectedMasterAddresses(pi);
     UUID universeUUID = defaultUniverse.getUniverseUUID();
-    List<String> events = Collections.synchronizedList(new ArrayList<>());
+    List<String> events = new CopyOnWriteArrayList<>();
     TaskInfo taskInfo = runZoneReplaceThroughMasterMove(pi, events, Collections.emptySet());
     assertTrue(describeFailure(taskInfo), describeFailure(taskInfo).contains("stop after"));
 
@@ -5351,5 +5372,200 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
         "the edit is not a full move",
         edit.getSubTasks().stream().anyMatch(t -> t.getTaskParams().hasNonNull("fullMoveParams")));
     assertEquals(Collections.emptyMap(), volumeDeletes(edit));
+  }
+
+  /** An edit of the multi-AZ universe that adds a read replica pod and carries the primary. */
+  private UniverseDefinitionTaskParams readReplicaScaleOutParams() {
+    UniverseDefinitionTaskParams taskParams =
+        editParams(
+            defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo,
+            true /* includeReadReplica */);
+    Cluster readReplica = taskParams.getReadOnlyClusters().get(0);
+    readReplica.userIntent.numNodes = 2;
+    readReplica.placementInfo.azStream().forEach(az -> az.numNodesInAZ = 2);
+    return taskParams;
+  }
+
+  private void setupReadReplicaScaleOut() {
+    setupUniverseMultiAZ(/* Create Masters */ true, 3);
+    addReadReplicaToMultiAZUniverse();
+    enableManualEditRollback();
+    factory.globalRuntimeConf().setValue("yb.checks.leaderless_tablets.enabled", "false");
+  }
+
+  /** Position of the only subtask of this type. */
+  private static int onlyPosition(List<TaskInfo> plan, TaskType type) {
+    List<TaskInfo> tasks = subtasks(plan, type, p -> true);
+    assertEquals(type.toString(), 1, tasks.size());
+    return tasks.get(0).getPosition();
+  }
+
+  private static int newReadReplicaPodsPosition(List<TaskInfo> plan) {
+    return firstPosition(
+        helmUpgrades(plan).stream()
+            .filter(t -> t.getTaskParams().path("isReadOnlyCluster").asBoolean())
+            .collect(Collectors.toList()));
+  }
+
+  /** The checkpoint and the steps that need it wait for the read replica's new pods. */
+  private static void assertCheckpointAfterReadReplicaPods(List<TaskInfo> plan) {
+    int checkpoint = onlyPosition(plan, TaskType.MarkRollbackUnsafe);
+    assertTrue(checkpoint > newReadReplicaPodsPosition(plan));
+    assertTrue(onlyPosition(plan, TaskType.UpdatePlacementInfo) > checkpoint);
+    // It covers every cluster's services, so it could delete one the rollback needs.
+    assertTrue(onlyPosition(plan, TaskType.HandleKubernetesNamespacedServices) > checkpoint);
+  }
+
+  @Test
+  public void testReadReplicaScaleOutWithUnchangedPrimaryMarksRollbackUnsafeAfterNewPods()
+      throws InterruptedException {
+    setupReadReplicaScaleOut();
+    assertCheckpointAfterReadReplicaPods(plan(queueAndAbortEdit(readReplicaScaleOutParams())));
+  }
+
+  @Test
+  public void testRetryOfReadReplicaScaleOutWithUnchangedPrimaryStaysRollbackSafe()
+      throws InterruptedException {
+    setupReadReplicaScaleOut();
+    TaskInfo firstAttempt = queueAndAbortEdit(readReplicaScaleOutParams());
+    UniverseDefinitionTaskParams retryParams =
+        Json.fromJson(firstAttempt.getTaskParams(), UniverseDefinitionTaskParams.class);
+    retryParams.setPreviousTaskUUID(firstAttempt.getUuid());
+
+    assertCheckpointAfterReadReplicaPods(plan(queueAndAbortEdit(retryParams)));
+    assertTrue(
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getStateTransitionDetails()
+            .isRollbackSafe());
+  }
+
+  /** With nothing changed, the read replica still takes the checkpoint and the push, once. */
+  @Test
+  public void testEditChangingNoClusterMarksAndPushesOnce() throws InterruptedException {
+    setupReadReplicaScaleOut();
+    List<TaskInfo> plan =
+        plan(
+            queueAndAbortEdit(
+                editParams(
+                    defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo,
+                    true /* includeReadReplica */)));
+    int primarySaved = firstPosition(subtasks(plan, TaskType.UpdateUniverseIntent, p -> true));
+    int checkpoint = onlyPosition(plan, TaskType.MarkRollbackUnsafe);
+    assertTrue(checkpoint > primarySaved);
+    assertTrue(onlyPosition(plan, TaskType.UpdatePlacementInfo) > checkpoint);
+    assertTrue(onlyPosition(plan, TaskType.HandleKubernetesNamespacedServices) > checkpoint);
+  }
+
+  /**
+   * A primary change that rollback can't undo keeps the checkpoint, the placement push and the
+   * services step in the primary's step, before the read replica's new pods.
+   */
+  private void assertPrimaryChangeKeepsCheckpoint(
+      java.util.function.Consumer<Cluster> primaryChange) throws InterruptedException {
+    UniverseDefinitionTaskParams taskParams = readReplicaScaleOutParams();
+    Cluster primary = Json.fromJson(Json.toJson(taskParams.getPrimaryCluster()), Cluster.class);
+    primaryChange.accept(primary);
+    taskParams.clusters.set(taskParams.clusters.indexOf(primary), primary);
+    List<TaskInfo> plan = plan(queueAndAbortEdit(taskParams));
+
+    int newPods = newReadReplicaPodsPosition(plan);
+    int checkpoint = onlyPosition(plan, TaskType.MarkRollbackUnsafe);
+    assertTrue(checkpoint < newPods);
+    for (TaskType type :
+        List.of(TaskType.UpdatePlacementInfo, TaskType.HandleKubernetesNamespacedServices)) {
+      List<TaskInfo> tasks = subtasks(plan, type, p -> true);
+      assertEquals(type.toString(), 2, tasks.size());
+      assertTrue(type.toString(), firstPosition(tasks) > checkpoint);
+      assertTrue(type.toString(), firstPosition(tasks) < newPods);
+    }
+    List<TaskInfo> primaryHelmUpgrades =
+        helmUpgrades(plan).stream()
+            .filter(t -> !t.getTaskParams().path("isReadOnlyCluster").asBoolean())
+            .collect(Collectors.toList());
+    if (!primaryHelmUpgrades.isEmpty()) {
+      assertTrue(firstPosition(primaryHelmUpgrades) > checkpoint);
+    }
+  }
+
+  @Test
+  public void testPrimaryResourceChangeNextToReadReplicaKeepsCheckpoint()
+      throws InterruptedException {
+    setupReadReplicaScaleOut();
+    assertPrimaryChangeKeepsCheckpoint(
+        c -> {
+          c.userIntent.tserverK8SNodeResourceSpec = new K8SNodeResourceSpec();
+          c.userIntent.tserverK8SNodeResourceSpec.memoryGib += 1;
+        });
+  }
+
+  @Test
+  public void testPrimaryExposingServiceChangeNextToReadReplicaKeepsCheckpoint()
+      throws InterruptedException {
+    setupReadReplicaScaleOut();
+    assertPrimaryChangeKeepsCheckpoint(
+        c -> c.userIntent.enableExposingService = ExposingServiceState.EXPOSED);
+  }
+
+  @Test
+  public void testPrimaryLeaderZoneChangeNextToReadReplicaKeepsCheckpoint()
+      throws InterruptedException {
+    setupReadReplicaScaleOut();
+    assertPrimaryChangeKeepsCheckpoint(
+        c -> {
+          PlacementInfo.PlacementAZ az = c.placementInfo.azStream().findFirst().get();
+          az.isAffinitized = !az.isAffinitized;
+        });
+  }
+
+  @Test
+  public void testPrimaryServiceOverridesChangeNextToReadReplicaKeepsCheckpoint()
+      throws InterruptedException {
+    setupReadReplicaScaleOut();
+    assertPrimaryChangeKeepsCheckpoint(
+        c -> c.userIntent.universeOverrides = "serviceEndpoints: []");
+  }
+
+  @Test
+  public void testPrimaryServiceScopeChangeNextToReadReplicaKeepsCheckpoint()
+      throws InterruptedException {
+    setupReadReplicaScaleOut();
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u ->
+                u.getUniverseDetails().getPrimaryCluster().userIntent.defaultServiceScopeAZ =
+                    false);
+    assertPrimaryChangeKeepsCheckpoint(c -> c.userIntent.defaultServiceScopeAZ = true);
+  }
+
+  private static void addDefaultPartition(Cluster c) {
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName("default");
+    partition.setDefaultPartition(true);
+    partition.setTablespaceName("default_tablespace");
+    partition.setReplicationFactor(c.userIntent.replicationFactor);
+    partition.setPlacement(c.placementInfo);
+    c.setPartitions(new ArrayList<>(List.of(partition)));
+  }
+
+  @Test
+  public void testPrimaryNewPartitionNextToReadReplicaKeepsCheckpoint()
+      throws InterruptedException {
+    setupReadReplicaScaleOut();
+    assertPrimaryChangeKeepsCheckpoint(EditKubernetesUniverseTest::addDefaultPartition);
+  }
+
+  @Test
+  public void testReadReplicaScaleOutNextToUnchangedPartitionedPrimaryStaysRollbackSafe()
+      throws InterruptedException {
+    setupReadReplicaScaleOut();
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> addDefaultPartition(u.getUniverseDetails().getPrimaryCluster()));
+    UniverseDefinitionTaskParams taskParams = readReplicaScaleOutParams();
+    addDefaultPartition(taskParams.getPrimaryCluster());
+    assertCheckpointAfterReadReplicaPods(plan(queueAndAbortEdit(taskParams)));
   }
 }
