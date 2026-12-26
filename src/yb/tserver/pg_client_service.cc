@@ -1890,7 +1890,9 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
   Status GetUniverseUuid(
       const PgGetUniverseUuidRequestPB& req, PgGetUniverseUuidResponsePB* resp,
       rpc::RpcContext* context) {
-    resp->set_universe_uuid(VERIFY_RESULT(client().GetUniverseUuid()));
+    if (auto universe_uuid = VERIFY_RESULT(client().GetUniverseUuid())) {
+      resp->set_universe_uuid(universe_uuid->ToString());
+    }
     return Status::OK();
   }
 
