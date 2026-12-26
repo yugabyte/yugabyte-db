@@ -3500,15 +3500,13 @@ yb_contain_vars_returning_old_walker(Node *node, void *context)
  * extracted from the WHERE clause. Primary key values in the result_tlist are
  * defined in both UPDATE and DELETE cases.
  *
- * The returning_cols list contains YbExprColrefDesc nodes that represent
- * columns that need to be fetched from DocDB. The reason why we may need to
- * fetch some values is that the tuple produced by the Result node is generally
- * incomplete, it contains only the primary key values, and values from
- * evaluation of SET clause expression that are not pushed down. If any other
- * column value is needed for post-modify tasks like evaluate the RETURNING
- * clause expressions it should be fetched. That is not a big deal, the RPC
- * request that is sent anyway can carry data row, but we need make a list of
- * the columns to request.
+ * The returning_cols list contains YbExprColrefDesc nodes for the columns to
+ * fetch from DocDB: every column that the RETURNING clause and the WITH CHECK
+ * OPTION constraints of views read.  The values already known at planning
+ * time, such as the primary key values from the WHERE clause and the constant
+ * SET values, must not be used instead.  They are held in the Result node and
+ * are not normalized to the stored column before they populate the RETURNING
+ * clause, so their data type, typmod or size can differ from the column's.
  */
 static bool
 yb_single_row_update_or_delete_path(PlannerInfo *root,
@@ -4091,84 +4089,13 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 	}
 
 	/*
-	 * The tuple produced by the Result node may already have all the columns
-	 * needed to evaluate the returning expressions. It does, if referenced
-	 * columns are the primary key columns, their values are extracted from
-	 * the condition, or SET columns, if their values are evaluated by the
-	 * Result (contrary to pushing expressions down). If the returning
-	 * expressions refer any column updated with a result of pushed down
-	 * expression or neither updated nor a part of the primary key, we need to
-	 * fetch the values from DocDB.
-	 * If DocDB tuple is fetched, it is replaces one produced by the Result,
-	 * there is no merge. So we iterate over the referenced columns and add them
-	 * all to the fetch list, which is discared, if we learn that we already
-	 * have all of them.
+	 * Fetch the columns that RETURNING and the WITH CHECK OPTION constraints
+	 * of views read after the write.  The fetched row replaces the Result's
+	 * tuple.
 	 */
-	if (path->returningLists)
-	{
-		bool		retrieve = false;
-		List	   *references = NIL;
-
-		/*
-		 * Iterate over all variables referenced by the returning clause
-		 * expressions.
-		 */
-		List	   *vars = pull_vars_of_level((Node *) path->returningLists, 0);
-
-		foreach(lc, vars)
-		{
-			Var		   *var_expr = lfirst_node(Var, lc);
-			AttrNumber	attno = var_expr->varattno;
-			YbExprColrefDesc *reference;
-
-			/* DocDB does not store system attributes */
-			if (!AttrNumberIsForUserDefinedAttr(attno))
-			{
-				continue;
-			}
-
-			/*
-			 * If expression for the attribute is pushed down we will need to
-			 * fetch it. Also we need to fetch it if it is not provided by
-			 * constant SET clause expression nor by a WHERE condition.
-			 */
-			if (bms_is_member(attno - attr_offset, pushdown_update_attrs) ||
-				(!bms_is_member(attno - attr_offset, update_attrs) &&
-				 !bms_is_member(attno - attr_offset, primary_key_attrs)))
-			{
-				retrieve = true;
-			}
-
-			/*
-			 * Create column reference entry
-			 */
-			reference = makeNode(YbExprColrefDesc);
-			reference->attno = attno;
-			reference->typid = var_expr->vartype;
-			reference->typmod = var_expr->vartypmod;
-			reference->collid = var_expr->varcollid;
-			references = lappend(references, reference);
-		}
-
-		/* Cleanup */
-		list_free(vars);
-		if (retrieve)
-		{
-			/*
-			 * Found pushdown columns referenced from the returning clause,
-			 * return collected references.
-			 */
-			*returning_cols = references;
-		}
-		else
-		{
-			/*
-			 * No columns are referenced from the returning clause,
-			 * discard the list.
-			 */
-			list_free_deep(references);
-		}
-	}
+	*returning_cols = YbComputeReturningColumns(relation, rt_index,
+												path->returningLists,
+												path->withCheckOptionLists);
 
 	/* Return column references collected before */
 	*column_refs = colrefs;
