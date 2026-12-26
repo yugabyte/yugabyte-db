@@ -342,6 +342,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     UniverseDefinitionTaskParams v1DefnParams =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV1UniverseDefinitionTaskParamsFromCreateSpec(
             universeSpec);
+    verifyNumNodesSet(v1DefnParams);
     v1DefnParams.clusters.forEach(this::fillAndVerifyK8sResourceSpecs);
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
@@ -702,6 +703,14 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     boolean primaryUsesPartitions =
         usePartitionsPath(ClusterType.PRIMARY, dbUniverse.getUniverseDetails());
     log.info("Add cluster to Universe with v2 spec: {}", prettyPrint(clusterAddSpec));
+    // The new read replica starts as a copy of the primary, so an omitted num_nodes would silently
+    // take the primary's count. Same check as verifyNumNodesSet on create.
+    if ((clusterAddSpec.getNumNodes() == null || clusterAddSpec.getNumNodes() < 1)
+        && CollectionUtils.isEmpty(clusterAddSpec.getPartitionsSpec())
+        && !primaryUsesPartitions) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "num_nodes is required for a cluster without partitions");
+    }
 
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
@@ -1342,6 +1351,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV1UniverseDefinitionTaskParamsFromCreateSpec(
             universeSpec);
     log.debug("Get Universe resource details translated to v1 spec: {}", prettyPrint(v1DefnParams));
+    verifyNumNodesSet(v1DefnParams);
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
             v1DefnParams, request);
@@ -2012,6 +2022,18 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       partitionInfo.setReplicationFactor(cluster.userIntent.replicationFactor);
       partitionInfo.setName("Default");
       cluster.setPartitions(Collections.singletonList(partitionInfo));
+    }
+  }
+
+  // num_nodes is optional in v2 only for clusters on the partitions path, where it is derived from
+  // the partition placements.
+  private void verifyNumNodesSet(UniverseDefinitionTaskParams params) {
+    for (Cluster cluster : params.clusters) {
+      if (cluster.userIntent.numNodes < 1 && !usePartitionsPath(cluster.clusterType, params)) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            "num_nodes is required for " + cluster.clusterType + " cluster without partitions");
+      }
     }
   }
 

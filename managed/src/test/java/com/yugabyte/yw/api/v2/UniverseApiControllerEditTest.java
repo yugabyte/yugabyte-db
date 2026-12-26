@@ -11,6 +11,7 @@ import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
@@ -1944,6 +1945,60 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
         captor.getValue().getClusterByUuid(newClusterUuid).getPartitions();
     assertEquals(1, partitions.size());
     assertTrue(partitions.get(0).isDefaultPartition());
+  }
+
+  @Test
+  public void testAddClusterV2WithoutNumNodesToPlainUniverse() {
+    ClusterAddSpec clusterAddSpec = getReadReplicaClusterAddSpec().numNodes(null);
+    ApiException e =
+        assertThrows(
+            ApiException.class,
+            () -> new UniverseApi().addCluster(customer.getUuid(), universeUuid, clusterAddSpec));
+    assertEquals(400, e.getCode());
+    assertThat(e.getMessage(), containsString("num_nodes is required"));
+    verify(mockCommissioner, never())
+        .submit(eq(TaskType.ReadOnlyClusterCreate), any(UniverseConfigureTaskParams.class));
+  }
+
+  @Test
+  public void testAddClusterV2WithoutNumNodesToGeoPartitionedUniverse() throws ApiException {
+    when(mockRuntimeConfig.getBoolean(GlobalConfKeys.editUniverseV2UiEnabled.getKey()))
+        .thenReturn(true);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseConfigureTaskParams.class)))
+        .then(invocation -> FakeDBApplication.buildTaskInfo(null, TaskType.CreateUniverse));
+    UniverseApi api = new UniverseApi();
+    UniverseCreateSpec universeCreateSpecGeo = getUniverseCreateSpecV2Geo(false);
+    universeCreateSpecGeo.getSpec().name("geoUniverse");
+    UUID geoUniverseUUID =
+        api.createUniverse(customer.getUuid(), universeCreateSpecGeo).getResourceUuid();
+    int primaryNumNodes =
+        Universe.getOrBadRequest(geoUniverseUUID)
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent
+            .numNodes;
+
+    // The node count must come from the placement, not the primary's cloned num_nodes.
+    int rrNumNodes = 7;
+    assertNotEquals(primaryNumNodes, rrNumNodes);
+    ClusterAddSpec clusterAddSpec =
+        getReadReplicaClusterAddSpec()
+            .numNodes(null)
+            .placementSpec(
+                new ClusterPlacementSpec()
+                    .cloudList(List.of(placementFromProvider(rrNumNodes, 5))));
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseConfigureTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+    UUID newClusterUuid =
+        api.addCluster(customer.getUuid(), geoUniverseUUID, clusterAddSpec).getResourceUuid();
+
+    ArgumentCaptor<UniverseConfigureTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.ReadOnlyClusterCreate), captor.capture());
+    Cluster readReplica = captor.getValue().getClusterByUuid(newClusterUuid);
+    assertEquals(1, readReplica.getPartitions().size());
+    assertEquals(rrNumNodes, readReplica.userIntent.numNodes);
   }
 
   @Test

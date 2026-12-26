@@ -6,7 +6,6 @@ description: |
 type: object
 required:
   - cluster_type
-  - num_nodes
   - node_spec
   - provider_spec
 properties:
@@ -18,7 +17,7 @@ properties:
       - READ_REPLICA
       - ADDON
   num_nodes:
-    description: Set the number of nodes (tservers) to provision in this cluster
+    description: 'Set the number of nodes (tservers) to provision in this cluster. Required unless partitions are used (partitions_spec is set or the primary cluster has partitions). With partitions this is read-only: the value sent is ignored and the node count is the sum of num_nodes_in_az over all partition placements.'
     type: integer
     format: int32
     example: 3
