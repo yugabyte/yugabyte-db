@@ -56,6 +56,9 @@ class TableReader {
   // FilterPolicy::GroupMask() of the file's bloom filter, 0 if it has none that reads can check.
   virtual FilterGroupsMask FilterGroupMask() const { return 0; }
 
+  // The filter policy of the file's bloom filter, nullptr if it has none that reads can check.
+  virtual const FilterPolicy* filter_policy() const { return nullptr; }
+
   // Set data file reader for SST split into data and metadata files.
   virtual void SetDataFileReader(std::unique_ptr<RandomAccessFileReader>&& data_file) = 0;
 

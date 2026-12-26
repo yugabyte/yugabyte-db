@@ -76,6 +76,10 @@ class BoundedRocksDbIterator final : public rocksdb::Iterator {
   // filters in variable mode, else 0.
   rocksdb::FilterGroupsMask filter_groups_mask() const { return filter_groups_mask_; }
 
+  const rocksdb::FilterPolicies& filter_policies() const override {
+    return iterator_->filter_policies();
+  }
+
   // See rocksdb::Iterator::UpdateFilterKey().
   void UpdateFilterKey(const UserKeyForFilter& key_for_filter, Slice seek_key);
 

@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
+
 #include "yb/docdb/bounded_rocksdb_iterator.h"
 #include "yb/docdb/docdb_rocksdb_util.h"
 #include "yb/docdb/key_bounds.h"
@@ -23,6 +25,7 @@
 
 #include "yb/rocksdb/cache.h"
 #include "yb/rocksdb/db.h"
+#include "yb/rocksdb/filter_policy.h"
 #include "yb/rocksdb/options.h"
 #include "yb/rocksdb/statistics.h"
 
@@ -286,6 +289,33 @@ TEST_F(BoundedRocksDbIteratorFilterKeyTest, CommonUserKey) {
   ASSERT_FALSE(seek(iter, absent));
   ASSERT_TRUE(seek(iter, present));
   ASSERT_EQ(Checked() - checked, 3);
+}
+
+// Only collected in variable mode, for SST files that the iterator uses.
+TEST_F(BoundedRocksDbIteratorFilterKeyTest, FilterPolicies) {
+  const auto kAll = BloomFilterPolicyGroup::kUpToV3 | BloomFilterPolicyGroup::kPrefixColumns;
+  const auto names = [this](const BloomFilterOptions& options) {
+    std::vector<std::string> result;
+    auto iter = Iterator(options);
+    for (const auto* policy : iter.filter_policies()) {
+      result.push_back(policy->Name());
+    }
+    return result;
+  };
+  // Two SST files with the same filter policy.
+  ASSERT_OK(db_->Put(rocksdb::WriteOptions(), RowKey(1, 3).AsSlice(), "value"));
+  ASSERT_OK(db_->Flush(rocksdb::FlushOptions()));
+  const auto present = RowKey(1, 2);
+  const auto absent = RowKey(7, 8);
+  ASSERT_EQ(names(BloomFilterOptions::Variable(
+                kAll, UserKeyForFilter::WholeKey(present.AsSlice()))),
+            std::vector<std::string>{"DocKeyV3Filter"});
+  ASSERT_EQ(names(BloomFilterOptions::Variable(
+                kAll, UserKeyForFilter::WholeKey(absent.AsSlice()))),
+            std::vector<std::string>());
+  ASSERT_EQ(names(BloomFilterOptions::Fixed(
+                UserKeyForFilter::WholeKey(present.AsSlice()), kAll)),
+            std::vector<std::string>());
 }
 
 }  // namespace yb::docdb

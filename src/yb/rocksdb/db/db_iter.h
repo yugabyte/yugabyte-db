@@ -86,6 +86,8 @@ class ArenaWrappedDBIter final : public Iterator {
 
   void RevalidateAfterUpperBoundChange() override;
 
+  const FilterPolicies& filter_policies() const override;
+
  private:
   void UpdateFilterKey(Slice user_key_for_filter, Slice seek_key) override;
 

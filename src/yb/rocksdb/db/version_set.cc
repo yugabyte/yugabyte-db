@@ -861,6 +861,7 @@ void Version::AddLevel0Iterators(
     const CreateIteratorFunc& create_iterator_func) {
   FilterKeyCache filter_key_cache(read_options.common_user_key_for_filter);
   auto filter_options = QueryOptions::FromReadOptions(read_options);
+  FilterPolicies filter_policies;
   bool added_iterator = false;
   for (size_t i = 0; i < storage_info_.LevelFilesBrief(0).num_files; i++) {
     const auto& file = storage_info_.LevelFilesBrief(0).files[i];
@@ -880,6 +881,12 @@ void Version::AddLevel0Iterators(
           if (read_options.filter_groups_mask) {
             *read_options.filter_groups_mask |= trwh.table_reader->FilterGroupMask();
           }
+          if (read_options.defer_iterator_filter) {
+            const auto* policy = trwh.table_reader->filter_policy();
+            if (policy && !std::ranges::contains(filter_policies, policy)) {
+              filter_policies.push_back(policy);
+            }
+          }
           file_iter = create_iterator_func(&trwh, i);
         } else {
           file_iter = nullptr;
@@ -895,7 +902,8 @@ void Version::AddLevel0Iterators(
   }
 
   if (added_iterator && read_options.defer_iterator_filter) {
-    SetupIteratorFilter(merge_iter_builder, read_options.iterator_filter, filter_options);
+    SetupIteratorFilter(
+        merge_iter_builder, read_options.iterator_filter, filter_options, filter_policies);
   }
 }
 

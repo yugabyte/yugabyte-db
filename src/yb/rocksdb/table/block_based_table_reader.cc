@@ -578,6 +578,10 @@ FilterGroupsMask BlockBasedTable::FilterGroupMask() const {
   return rep_->filter_type == FilterType::kFixedSizeFilter ? rep_->filter_policy_group : 0;
 }
 
+const FilterPolicy* BlockBasedTable::filter_policy() const {
+  return rep_->filter_type == FilterType::kFixedSizeFilter ? rep_->filter_policy : nullptr;
+}
+
 bool BloomFilterAwareFileFilter::Filter(
     const QueryOptions& options, Slice user_key, FilterKeyCache* filter_key_cache,
     FilterBlockCache* filter_cache, TableReader* reader) const {

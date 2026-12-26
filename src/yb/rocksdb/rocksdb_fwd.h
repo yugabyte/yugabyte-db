@@ -17,6 +17,8 @@
 
 #include <memory>
 
+#include <boost/container/container_fwd.hpp>
+
 #include "yb/util/enums.h"
 #include "yb/util/strongly_typed_bool.h"
 
@@ -37,6 +39,7 @@ class DataBlockAwareIndexInternalIterator;
 class DB;
 class DirectWriteHandler;
 class Env;
+class FilterPolicy;
 class MemTable;
 class InternalIterator;
 class InternalKeyComparator;
@@ -75,6 +78,8 @@ using CompactionContextPtr = std::unique_ptr<CompactionContext>;
 
 // Bits of groups of filter policies, see FilterPolicy::GroupMask().
 using FilterGroupsMask = uint64_t;
+
+using FilterPolicies = boost::container::small_vector<const FilterPolicy*, 2>;
 
 class DirectWriteHandler;
 

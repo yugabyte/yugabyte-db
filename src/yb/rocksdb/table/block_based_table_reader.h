@@ -151,6 +151,8 @@ class BlockBasedTable : public TableReader {
 
   FilterGroupsMask FilterGroupMask() const override;
 
+  const FilterPolicy* filter_policy() const override;
+
   void SetDataFileReader(std::unique_ptr<RandomAccessFileReader>&& data_file) override;
 
   bool PrefixMayMatch(const ReadOptions& read_options, const Slice& internal_key);
