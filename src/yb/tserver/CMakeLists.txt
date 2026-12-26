@@ -271,6 +271,7 @@ set(TSERVER_SRCS
   pg_request_sequencer.cc
   pg_response_cache.cc
   pg_session_guard.cc
+  pg_session_worker.cc
   pg_sequence_cache.cc
   pg_shared_mem_pool.cc
   pg_table_cache.cc
@@ -484,4 +485,5 @@ ADD_YB_TEST(xcluster_consumer_auto_flags_info-test)
 ADD_YB_TEST(xcluster_ddl_queue_handler-test)
 
 ADD_YB_TEST(pg_request_sequencer-test)
+ADD_YB_TEST(pg_session_worker-test)
 ADD_YB_TEST(pg_sequence_cache-test)
