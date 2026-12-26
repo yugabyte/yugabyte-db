@@ -126,7 +126,6 @@ DECLARE_bool(ysql_allow_duplicating_repeatable_read_queries);
 DECLARE_bool(ysql_disable_index_backfill);
 DECLARE_bool(ysql_enable_packed_row);
 DECLARE_bool(ysql_yb_enable_ash);
-DECLARE_bool(ysql_yb_enable_listen_notify);
 DECLARE_bool(ysql_yb_enable_replica_identity);
 DECLARE_bool(ysql_enable_auto_analyze);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
@@ -4241,27 +4240,21 @@ TEST_F(PgMiniTest, TestAppliedTransactionsStateInFlight) {
   }
 }
 
-Status MockAbortFailure(
-    const yb::tserver::PgFinishTransactionRequestPB* req,
-    yb::tserver::PgFinishTransactionResponsePB* resp, tserver::PgClientMockCallContext* context) {
-  // ASH collector takes session id 1.
-  // If --ysql_enable_relcache_init_optimization=false, then the subsequent connections
-  // take 2 and 3.
-  // If --ysql_enable_relcache_init_optimization=true, we will have an additional
-  // internal relcache init connection as 2, so the subsequent connections take 3 and 4.
-  uint64_t intended_session_id = FLAGS_ysql_enable_relcache_init_optimization ? 4 : 3;
-  LOG(INFO) << "FinishTransaction called for session: " << req->session_id()
-            << ", intended_session_id: " << intended_session_id;
-  if (req->session_id() < intended_session_id) {
+// A FinishTransaction "before" mock that drops the connection of the given PG session, as a lost
+// tserver would. Other sessions proceed: internal backends, such as the LISTEN/NOTIFY bootstrap,
+// finish their own transactions while the mock is set.
+auto MockAbortFailure(uint64_t session_id) {
+  return [session_id](
+      const tserver::PgFinishTransactionRequestPB* req, tserver::PgFinishTransactionResponsePB*,
+      tserver::PgClientMockCallContext* context) -> Status {
+    if (req->session_id() != session_id) {
+      return Status::OK();
+    }
+    LOG(INFO) << "Closing the connection on FinishTransaction of session " << session_id;
     context->CloseConnection();
-    // The return status should not matter here.
-    return Status::OK();
-  }
-  if (req->session_id() == intended_session_id) {
+    // The connection is gone, so the status reaches nobody. It only stops the real call.
     return STATUS(NetworkError, "Mocking network failure on FinishTransaction");
-  }
-
-  LOG(FATAL) << "Unexpected session id: " << req->session_id();
+  };
 }
 
 Status MockRollbackToSubtransactionFailure(
@@ -4279,8 +4272,6 @@ class PgRecursiveAbortTest : public PgMiniTestSingleNode,
   void SetUp() override {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_pg_client_mock) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_relcache_init_optimization) = GetParam();
-    // MockAbortFailure hard-codes PG session ids, and the bootstrap's backend takes one.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_listen_notify) = false;
     PgMiniTest::SetUp();
   }
 
@@ -4288,10 +4279,12 @@ class PgRecursiveAbortTest : public PgMiniTestSingleNode,
     return ANNOTATE_UNPROTECTED_READ(FLAGS_ysql_yb_ddl_transaction_block_enabled);
   }
 
-  template <class F>
-  tserver::PgClientServiceMockImpl::Handle MockFinishTransaction(const F& mock) {
-    auto* client = cluster_->mini_tablet_server(0)->server()->TEST_GetPgClientServiceMock();
-    return client->MockFinishTransaction(mock);
+  Result<tserver::PgClientServiceMockImpl::Handle> MockAbortFailureFor(const PGConn& conn) {
+    auto* server = cluster_->mini_tablet_server(0)->server();
+    const auto session_id = server->TEST_GetPgClientService()->TEST_SessionId(conn.BackendPID());
+    SCHECK(session_id.has_value(), NotFound, "The connection's backend has no PG session");
+    return server->TEST_GetPgClientServiceMock()->MockFinishTransactionBefore(
+        MockAbortFailure(*session_id));
   }
 
   template <class F>
@@ -4313,7 +4306,7 @@ TEST_P(PgRecursiveAbortTest, AbortOnTserverFailure) {
   // Run a command to ensure that the transaction is created in the backend.
   ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1)"));
   {
-    auto handle = MockFinishTransaction(MockAbortFailure);
+    auto handle = ASSERT_RESULT(MockAbortFailureFor(conn));
     auto status = conn.Execute("CREATE TABLE t2 (k INT)");
     // With transactional DDL enabled, "CREATE TABLE t2" won't auto-commit. So we need to explicitly
     // commit to trigger our expected failure.
@@ -4339,7 +4332,7 @@ TEST_P(PgRecursiveAbortTest, MockAbortFailure) {
   ASSERT_OK(conn.StartTransaction(SNAPSHOT_ISOLATION));
   ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1)"));
   // Validate that aborting a transaction does not produce a PANIC.
-  auto handle = MockFinishTransaction(MockAbortFailure);
+  auto handle = ASSERT_RESULT(MockAbortFailureFor(conn));
   auto status = conn.Execute("ABORT");
   ASSERT_TRUE(status.IsNetworkError());
   ASSERT_EQ(conn.ConnStatus(), CONNECTION_BAD);
