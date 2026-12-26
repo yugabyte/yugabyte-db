@@ -145,6 +145,9 @@ public class StopNodeInUniverse extends UniverseDefinitionTaskBase {
       if (currentNode.isTserver) {
         clearLeaderBlacklistIfAvailable(SubTaskGroupType.StoppingNodeProcesses);
       }
+      if (currentNode.isMaster) {
+        clearMasterLeaderBlacklistIfAvailable(SubTaskGroupType.StoppingNodeProcesses);
+      }
 
       // Update Node State to Stopping
       createSetNodeStateTask(currentNode, NodeState.Stopping)

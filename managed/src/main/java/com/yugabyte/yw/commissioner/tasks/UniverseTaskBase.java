@@ -4344,12 +4344,26 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
    */
   public void createChangeConfigTasks(
       NodeDetails node, boolean isAdd, UserTaskDetails.SubTaskGroupType subTask) {
+    // Preferred-zone affinity re-elects a live master in a higher-priority zone within a few
+    // seconds, so a step-down during removal never sticks. Leader-blacklist the master (its RPC
+    // port, which is what sys-catalog affinity checks) before removing it, and clear that
+    // blacklist once the removal has committed or when the master is added back.
+    modifyMasterLeaderBlacklist(node, !isAdd /* addToBlacklist */, subTask);
     boolean followerLagCheckEnabled =
         confGetter.getConfForScope(getUniverse(), UniverseConfKeys.followerLagCheckEnabled);
     createChangeConfigTask(node, isAdd, subTask);
+    if (!isAdd) {
+      modifyMasterLeaderBlacklist(node, false /* addToBlacklist */, subTask);
+    }
     if (isAdd && followerLagCheckEnabled) {
       createCheckFollowerLagTask(node, ServerType.MASTER);
     }
+  }
+
+  private void modifyMasterLeaderBlacklist(
+      NodeDetails node, boolean addToBlacklist, UserTaskDetails.SubTaskGroupType subTask) {
+    modifyLeaderBlacklistIfAvailable(
+        Collections.singletonList(node), addToBlacklist, true /* blacklistMaster */, subTask);
   }
 
   private void createChangeConfigTask(
@@ -6213,7 +6227,8 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
    */
   public boolean addLeaderBlackListIfAvailable(
       Collection<NodeDetails> nodes, SubTaskGroupType subTaskGroupType) {
-    if (modifyLeaderBlacklistIfAvailable(nodes, true, subTaskGroupType)) {
+    if (modifyLeaderBlacklistIfAvailable(
+        nodes, true, false /* blacklistMaster */, subTaskGroupType)) {
       createWaitForLeaderBlacklistCompletionTask(
               getOrCreateExecutionContext().leaderBacklistWaitTimeMs)
           .setSubTaskGroupType(subTaskGroupType);
@@ -6246,11 +6261,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
    */
   public boolean removeFromLeaderBlackListIfAvailable(
       Collection<NodeDetails> nodes, SubTaskGroupType subTaskGroupType) {
-    return modifyLeaderBlacklistIfAvailable(nodes, false, subTaskGroupType);
+    return modifyLeaderBlacklistIfAvailable(
+        nodes, false, false /* blacklistMaster */, subTaskGroupType);
   }
 
   private boolean modifyLeaderBlacklistIfAvailable(
-      Collection<NodeDetails> nodes, boolean isAdd, SubTaskGroupType subTaskGroupType) {
+      Collection<NodeDetails> nodes,
+      boolean isAdd,
+      boolean blacklistMaster,
+      SubTaskGroupType subTaskGroupType) {
     if (isBlacklistLeaders()) {
       Collection<NodeDetails> availableToBlacklist =
           nodes.stream().filter(this::isLeaderBlacklistValidRF).collect(Collectors.toSet());
@@ -6258,12 +6277,19 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
         createModifyBlackListTask(
                 isAdd ? availableToBlacklist : null /* addNodes */,
                 isAdd ? null : availableToBlacklist /* removeNodes */,
-                true)
+                true /* isLeaderBlacklist */,
+                blacklistMaster)
             .setSubTaskGroupType(subTaskGroupType);
         return true;
       }
     }
     return false;
+  }
+
+  /** Clears master leader-blacklist entries an interrupted master removal may have left. */
+  protected void clearMasterLeaderBlacklistIfAvailable(SubTaskGroupType subTaskGroupType) {
+    modifyLeaderBlacklistIfAvailable(
+        getUniverse().getMasters(), false, true /* blacklistMaster */, subTaskGroupType);
   }
 
   protected void clearLeaderBlacklistIfAvailable(SubTaskGroupType subTaskGroupType) {
@@ -6329,12 +6355,21 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       Collection<NodeDetails> addNodes,
       Collection<NodeDetails> removeNodes,
       boolean isLeaderBlacklist) {
+    return createModifyBlackListTask(addNodes, removeNodes, isLeaderBlacklist, false);
+  }
+
+  public SubTaskGroup createModifyBlackListTask(
+      Collection<NodeDetails> addNodes,
+      Collection<NodeDetails> removeNodes,
+      boolean isLeaderBlacklist,
+      boolean blacklistMaster) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("ModifyBlackList");
     ModifyBlackList.Params params = new ModifyBlackList.Params();
     params.setUniverseUUID(taskParams().getUniverseUUID());
     params.addNodes = addNodes;
     params.removeNodes = removeNodes;
     params.isLeaderBlacklist = isLeaderBlacklist;
+    params.blacklistMaster = blacklistMaster;
     // Create the task.
     ModifyBlackList modifyBlackList = createTask(ModifyBlackList.class);
     modifyBlackList.initialize(params);
