@@ -29,4 +29,10 @@ public class TestPgSubscriptionTapDefault extends BasePgSubscriptionTapTest {
   protected String publisherReplicaIdentity() {
     return "DEFAULT";
   }
+
+  // Covers the flag's default (off).
+  @Override
+  protected boolean enableReadCommitted() {
+    return false;
+  }
 }
