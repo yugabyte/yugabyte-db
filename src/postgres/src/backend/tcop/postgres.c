@@ -6412,6 +6412,8 @@ yb_prepare_transaction_for_retry(int attempt, bool is_read_restart, YbRetryKind 
 {
 	Assert(retry_kind != YB_RETRY_NONE);
 
+	YbClearDdlStateBeforeRetry();
+
 	if (retry_kind == YB_RETRY_STATEMENT)
 	{
 		/*
