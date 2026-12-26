@@ -5510,7 +5510,9 @@ Result<HybridTime> Tablet::DoGetSafeTime(
     }
   } else if (min_allowed) {
     SCOPED_WAIT_STATUS(WaitForReadTime);
-    RETURN_NOT_OK(WaitUntil(clock_.get(), min_allowed, deadline));
+    ht_lease.time = VERIFY_RESULT(WaitUntil(clock_.get(), min_allowed, deadline));
+  } else {
+    ht_lease.time = clock_->Now();
   }
   if (min_allowed > ht_lease.lease) {
     return STATUS_FORMAT(

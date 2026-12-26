@@ -370,7 +370,7 @@ Result<FixedHybridTimeLease> TabletPeer::HybridTimeLease(
                         ->MajorityReplicatedHtLeaseExpiration(min_allowed_micros, deadline));
   if (lease_micros >= kMaxHybridTimePhysicalMicros) {
     // This could happen when leader leases are disabled.
-    return FixedHybridTimeLease();
+    return FixedHybridTimeLease { .time = time };
   }
   return FixedHybridTimeLease {
     .time = time,
