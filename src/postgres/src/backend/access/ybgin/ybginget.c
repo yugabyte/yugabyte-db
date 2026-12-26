@@ -252,11 +252,15 @@ text_to_const(Datum conval, Oid colloid)
 
 /*
  * Try to generate a string to serve as an exclusive upperbound for matching
- * strings with the given prefix.  If successful, return a palloc'd string in
- * the form of a Const node; else, return NULL.
+ * strings with the given prefix.  If successful, set *greaterstr to a palloc'd
+ * string in the form of a Const node; else, set it to NULL.
+ *
+ * ybgin cannot handle a prefix on every key type and collation.  For one that
+ * it cannot handle, raise an error, or return false when noerror is set.
  */
-static Const *
-get_greaterstr(Datum prefix, Oid datatype, Oid colloid)
+static bool
+get_greaterstr(Datum prefix, Oid datatype, Oid colloid, bool noerror,
+			   Const **greaterstr)
 {
 	Const	   *prefix_const;
 	FmgrInfo	ltproc;
@@ -275,10 +279,14 @@ get_greaterstr(Datum prefix, Oid datatype, Oid colloid)
 	 * with an internal error instead of this one.
 	 */
 	if (datatype != TEXTOID)
+	{
+		if (noerror)
+			return false;
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot handle ybgin scans with prefix on key type %u",
 						datatype)));
+	}
 
 	/*
 	 * yb_make_greater_string cannot accurately handle non-C collations.
@@ -287,10 +295,14 @@ get_greaterstr(Datum prefix, Oid datatype, Oid colloid)
 	 * collation encoding.
 	 */
 	if (!pg_newlocale_from_collation(colloid)->collate_is_c)
+	{
+		if (noerror)
+			return false;
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot handle ybgin scans with prefix on non-C collation %u",
 						colloid)));
+	}
 
 	opfamily = TEXT_LSM_FAM_OID;
 	oproid = get_opfamily_member(opfamily, datatype, datatype,
@@ -299,61 +311,45 @@ get_greaterstr(Datum prefix, Oid datatype, Oid colloid)
 		elog(ERROR, "no < operator for opfamily %u", opfamily);
 	fmgr_info(get_opcode(oproid), &ltproc);
 	prefix_const = text_to_const(prefix, colloid);
-	return yb_make_greater_string(prefix_const, &ltproc, colloid);
+	*greaterstr = yb_make_greater_string(prefix_const, &ltproc, colloid);
+	return true;
 }
 
-static void
-ybginSetupBindsForPrefix(TupleDesc tupdesc, YbginScanOpaque ybso,
-						 GinScanEntry entry)
+/*
+ * The position, among the entries that the opclass extracts from the query
+ * of a scan key, of the entry that a scan looks up.
+ *
+ * startScanKey() tries the entries as required entries in the order of their
+ * predictNumberResult.  startScanEntry() sets that to zero for every entry,
+ * which leaves the entries in the order of extraction, and a scan that ybgin
+ * can run has one required entry.  ybginSetupBinds() asserts that the entry
+ * it binds is at this position, and ybginGetQueryEntryRange() reads the
+ * entry at this position.  A scan that chooses its entry in another way
+ * fails the assertion, and ybginGetQueryEntryRange() then has to follow the
+ * new choice.
+ */
+#define YBGIN_LOOKUP_ENTRY_INDEX 0
+
+/*
+ * ybginGetEntryRange
+ *	  Sets *range to the entries whose index rows a scan reads when it looks
+ *	  up 'key': 'key' alone or, for a partial match, the entries from 'key' up
+ *	  to its greater string.
+ *
+ * ybgin cannot run every partial match.  For one that it cannot run, this
+ * raises an error, or returns false when 'noerror' is set.
+ */
+static bool
+ybginGetEntryRange(GinState *ginstate, Datum key, bool is_partial_match,
+				   bool noerror, YbginEntryRange *range)
 {
 	Const	   *greaterstr;
-	GinScanOpaque so = (GinScanOpaque) ybso;
-	Oid			colloid;
-	Oid			typoid;
-	YbcPgExpr	expr_start,
-				expr_end;
 
-	colloid = so->ginstate.supportCollation[0];
-	typoid = TupleDescAttr(tupdesc, 0)->atttypid;
-
-	expr_start = YBCNewConstant(ybso->handle,
-								typoid,
-								colloid,
-								entry->queryKey,
-								false /* is_null */ );
-
-	greaterstr = get_greaterstr((Datum) entry->queryKey,
-								typoid,
-								colloid);
-	if (greaterstr)
-	{
-		expr_end = YBCNewConstant(ybso->handle,
-								  typoid,
-								  colloid,
-								  greaterstr->constvalue,
-								  false /* is_null */ );
-		HandleYBStatus(YBCPgDmlBindColumnCondBetween(ybso->handle,
-													 1 /* attr_num */ ,
-													 expr_start,
-													 true,
-													 expr_end,
-													 false));
-		pfree(greaterstr);
-	}
-	else
-		HandleYBStatus(YBCPgDmlBindColumnCondBetween(ybso->handle,
-													 1 /* attr_num */ ,
-													 expr_start,
-													 true,
-													 NULL /* attr_value_end */ ,
-													 true));
-}
-
-static void
-ybginSetupBindsForPartialMatch(TupleDesc tupdesc, YbginScanOpaque ybso,
-							   GinScanEntry entry)
-{
-	GinScanOpaque so = (GinScanOpaque) ybso;
+	range->key = key;
+	range->is_partial_match = is_partial_match;
+	range->has_upper_bound = false;
+	if (!is_partial_match)
+		return true;
 
 	/*
 	 * For now, assume partial match always means prefix match.  In the
@@ -362,17 +358,86 @@ ybginSetupBindsForPartialMatch(TupleDesc tupdesc, YbginScanOpaque ybso,
 	 *
 	 * TODO(jason): don't assume one column when multicolumn is supported.
 	 */
-	if (so->ginstate.index->rd_opfamily[0] != TSVECTOR_GIN_FAM_OID)
+	if (ginstate->index->rd_opfamily[0] != TSVECTOR_GIN_FAM_OID)
+	{
+		if (noerror)
+			return false;
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("unsupported ybgin index scan"),
 				 errdetail("Partial match with ybgin index method"
 						   " currently only supports opfamily %u: got %u.",
 						   TSVECTOR_GIN_FAM_OID,
-						   so->ginstate.index->rd_opfamily[0]),
+						   ginstate->index->rd_opfamily[0]),
 				 errhint("Turn off index scan using"
 						 " \"SET enable_indexscan TO false\".")));
-	ybginSetupBindsForPrefix(tupdesc, ybso, entry);
+	}
+
+	if (!get_greaterstr(key,
+						TupleDescAttr(ginstate->origTupdesc, 0)->atttypid,
+						ginstate->supportCollation[0],
+						noerror, &greaterstr))
+		return false;
+
+	/* Without a greater string, the scan reads to the end of the index. */
+	if (greaterstr)
+	{
+		range->has_upper_bound = true;
+		range->upper_bound = greaterstr->constvalue;
+		pfree(greaterstr);
+	}
+	return true;
+}
+
+/*
+ * ybginGetQueryEntryRange
+ *	  Sets *range to the entries whose index rows a scan reads, for a scan
+ *	  whose one scan key has 'query' and 'strategy'.  Returns false where the
+ *	  query gives the scan no entry to look up, and where ybginSetupBinds()
+ *	  refuses the scan for its search mode, for a null entry or for its
+ *	  partial match.
+ *
+ * This is for plan time, when the query has no scan yet.  The range is the
+ * one that ybginSetupBinds() binds for the scan: ybginSetupBinds() asserts
+ * that the entry it binds is the one at YBGIN_LOOKUP_ENTRY_INDEX, and both
+ * get the range of the entry from ybginGetEntryRange().
+ *
+ * As in ginNewScanKey(), the entries come from the opclass's extractQuery
+ * function.  Unlike ginNewScanKey(), this needs no scan.
+ */
+bool
+ybginGetQueryEntryRange(GinState *ginstate, StrategyNumber strategy,
+						Datum query, YbginEntryRange *range)
+{
+	Datum	   *entries;
+	int32		nentries = 0;
+	bool	   *partial_matches = NULL;
+	Pointer    *extra_data = NULL;
+	bool	   *nullFlags = NULL;
+	int32		searchMode = GIN_SEARCH_MODE_DEFAULT;
+
+	entries = (Datum *)
+		DatumGetPointer(FunctionCall7Coll(&ginstate->extractQueryFn[0],
+										  ginstate->supportCollation[0],
+										  query,
+										  PointerGetDatum(&nentries),
+										  UInt16GetDatum(strategy),
+										  PointerGetDatum(&partial_matches),
+										  PointerGetDatum(&extra_data),
+										  PointerGetDatum(&nullFlags),
+										  PointerGetDatum(&searchMode)));
+
+	if (searchMode != GIN_SEARCH_MODE_DEFAULT ||
+		nentries <= YBGIN_LOOKUP_ENTRY_INDEX ||
+		(nullFlags && nullFlags[YBGIN_LOOKUP_ENTRY_INDEX]))
+		return false;
+
+	return ybginGetEntryRange(ginstate, entries[YBGIN_LOOKUP_ENTRY_INDEX],
+							  ginstate->canPartialMatch[0] &&
+							  partial_matches &&
+							  partial_matches[YBGIN_LOOKUP_ENTRY_INDEX],
+							  true /* noerror */ ,
+							  range);
 }
 
 /*
@@ -386,6 +451,10 @@ ybginSetupBinds(IndexScanDesc scan)
 	GinScanOpaque so = (GinScanOpaque) scan->opaque;
 	TupleDesc	tupdesc;
 	YbginScanOpaque ybso = (YbginScanOpaque) scan->opaque;
+	YbginEntryRange range;
+	Oid			typoid;
+	Oid			colloid;
+	YbcPgExpr	expr;
 
 	/*
 	 * For now, only handle single-key scans.  Multiple keys are possible even
@@ -425,7 +494,7 @@ ybginSetupBinds(IndexScanDesc scan)
 						   " more than one required scan entry: got %d.",
 						   key->nrequired)));
 	entry = key->requiredEntries[0];
-
+	Assert(entry == key->scanEntry[YBGIN_LOOKUP_ENTRY_INDEX]);
 
 	/* For now, don't handle null entries. */
 	if (entry->queryCategory != GIN_CAT_NORM_KEY)
@@ -438,24 +507,37 @@ ybginSetupBinds(IndexScanDesc scan)
 
 	/* Bind to the index because why else would we do an index scan? */
 	tupdesc = RelationGetDescr(scan->indexRelation);
+	typoid = TupleDescAttr(tupdesc, 0)->atttypid;
+	colloid = so->ginstate.supportCollation[0];
 
-	if (entry->isPartialMatch)
-	{
-		ybginSetupBindsForPartialMatch(tupdesc, ybso, entry);
-	}
-	else
-	{
-		YbcPgExpr	expr;
+	(void) ybginGetEntryRange(&so->ginstate, entry->queryKey,
+							  entry->isPartialMatch, false /* noerror */ ,
+							  &range);
+	expr = YBCNewConstant(ybso->handle, typoid, colloid, range.key,
+						  false /* is_null */ );
 
+	if (!range.is_partial_match)
+	{
 		/* Bind the one scan entry to the index column. */
-		expr = YBCNewConstant(ybso->handle,
-							  TupleDescAttr(tupdesc, 0)->atttypid,
-							  so->ginstate.supportCollation[0],
-							  entry->queryKey,
-							  false /* is_null */ );
 		HandleYBStatus(YBCPgDmlBindColumn(ybso->handle,
 										  1 /* attr_num */ ,
 										  expr));
+	}
+	else
+	{
+		YbcPgExpr	expr_end = NULL;
+
+		if (range.has_upper_bound)
+			expr_end = YBCNewConstant(ybso->handle, typoid, colloid,
+									  range.upper_bound,
+									  false /* is_null */ );
+		HandleYBStatus(YBCPgDmlBindColumnCondBetween(ybso->handle,
+													 1 /* attr_num */ ,
+													 expr,
+													 true /* start_inclusive */ ,
+													 expr_end,
+													 /* end_inclusive */
+													 !range.has_upper_bound));
 	}
 }
 
