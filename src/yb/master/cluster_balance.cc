@@ -261,6 +261,13 @@ std::vector<std::pair<TabletId, std::string>> GetLeadersOnTSToMove(
   return intersection;
 }
 
+bool HasPlacementUuid(const google::protobuf::RepeatedPtrField<PlacementInfoPB>& placements,
+                      const std::string& placement_uuid) {
+  return std::any_of(placements.begin(), placements.end(), [&](const auto& placement) {
+    return placement.placement_uuid() == placement_uuid;
+  });
+}
+
 } // namespace
 
 #define LOG_AND_COUNT_WARNING(vlog_level, type, warn_msg) \
@@ -292,10 +299,12 @@ Status ClusterLoadBalancer::PopulateReplicationInfo(
   if (state_->options_->type == ReplicaType::kLive) {
     state_->placement_.CopyFrom(replication_info.live_replicas());
   } else if (state_->options_->type == ReplicaType::kReadOnly) {
-    if (replication_info.read_replicas_size() == 0) {
-      // The table has no read replicas configured. Set num_replicas to 0 so that any existing
-      // read replicas are detected as over-replicated and removed. This handles the case where
-      // a table is moved to a tablespace without read replica placement.
+    if (replication_info.read_replicas_size() == 0 ||
+        TargetsOnlyOtherReadReplicaClusters(replication_info)) {
+      // The table has no read replicas configured in this run's read replica cluster. Set
+      // num_replicas to 0 so that any existing read replicas are detected as over-replicated and
+      // removed. This handles the case where a table is moved to a tablespace without read replica
+      // placement, or one that targets only other read replica clusters.
       has_read_replicas = false;
       state_->placement_.Clear();
       state_->placement_.set_num_replicas(0);
@@ -2412,6 +2421,24 @@ const PlacementInfoPB& ClusterLoadBalancer::GetReadOnlyPlacementFromUuid(
   CHECK(placement != nullptr) << "No read replica placement in "
                               << replication_info.ShortDebugString();
   return *placement;
+}
+
+bool ClusterLoadBalancer::TargetsOnlyOtherReadReplicaClusters(
+    const ReplicationInfoPB& replication_info) const {
+  const auto& table_rrs = replication_info.read_replicas();
+  if (HasPlacementUuid(table_rrs, state_->options_->placement_uuid)) {
+    return false;
+  }
+  // Stale placement_uuids (in no cluster) are ignored. If all are stale, the caller falls back to
+  // read_replicas(0) until the next tablespace refresh.
+  const auto cluster_info = GetClusterReplicationInfo();
+  return std::any_of(table_rrs.begin(), table_rrs.end(), [&](const auto& table_rr) {
+    return HasPlacementUuid(cluster_info.read_replicas(), table_rr.placement_uuid());
+  });
+}
+
+ReplicationInfoPB ClusterLoadBalancer::GetClusterReplicationInfo() const {
+  return catalog_manager_->ClusterConfig()->LockForRead()->pb.replication_info();
 }
 
 const PlacementInfoPB& ClusterLoadBalancer::GetLiveClusterPlacementInfo() const {
