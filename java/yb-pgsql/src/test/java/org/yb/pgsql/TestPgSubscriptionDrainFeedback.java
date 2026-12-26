@@ -24,10 +24,10 @@ import org.yb.YBTestRunner;
 import org.yb.client.TestUtils;
 
 /**
- * The apply worker confirms to the publisher between transactions while it drains a backlog.
- * The walsender sends the backlog and then asks for a reply, which the worker reaches only after
- * applying everything before it, so a drain longer than wal_sender_timeout would lose the
- * connection.
+ * The apply worker confirms to the publisher while it drains a backlog, between transactions and
+ * inside one.  The walsender sends the backlog and then asks for a reply, which the worker reaches
+ * only after applying everything before it, so a drain longer than wal_sender_timeout would lose
+ * the connection.
  */
 @RunWith(value = YBTestRunner.class)
 public class TestPgSubscriptionDrainFeedback extends BasePgSubscriptionApplyTest {
@@ -47,6 +47,15 @@ public class TestPgSubscriptionDrainFeedback extends BasePgSubscriptionApplyTest
 
   @Test
   public void testDrainKeepsTheConnection() throws Exception {
+    runDrain(false /* oneTransaction */);
+  }
+
+  @Test
+  public void testLongTransactionKeepsTheConnection() throws Exception {
+    runDrain(true /* oneTransaction */);
+  }
+
+  private void runDrain(boolean oneTransaction) throws Exception {
     for (Connection conn : new Connection[] {pubConn, subConn}) {
       exec(conn, "CREATE TABLE t (a INT PRIMARY KEY)");
     }
@@ -62,9 +71,12 @@ public class TestPgSubscriptionDrainFeedback extends BasePgSubscriptionApplyTest
                   + SENDER_TIMEOUT_S + "s'");
     createPubSubWith("copy_data = false, enabled = false", "t");
 
-    // One transaction per row; the worker confirms between transactions.
-    for (int i = 1; i <= ROWS; i++) {
-      execOnPublisher("INSERT INTO t VALUES (" + i + ")");
+    if (oneTransaction) {
+      execOnPublisher("INSERT INTO t SELECT generate_series(1, " + ROWS + ")");
+    } else {
+      for (int i = 1; i <= ROWS; i++) {
+        execOnPublisher("INSERT INTO t VALUES (" + i + ")");
+      }
     }
     exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " ENABLE");
 
