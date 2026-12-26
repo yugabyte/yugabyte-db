@@ -101,7 +101,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
       try (Statement stmt = pubConn.createStatement()) {
         stmt.execute(
             "SELECT pg_drop_replication_slot(slot_name) "
-            + "FROM pg_replication_slots WHERE plugin = 'pgoutput'");
+            + "FROM pg_replication_slots WHERE plugin IN ('pgoutput', 'yboutput')");
       } catch (Exception e) {
         LOG.warn("Failed to drop replication slots during cleanup", e);
       }
@@ -153,9 +153,9 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   }
 
   /**
-   * Creates identical tables on publisher and subscriber, sets REPLICA IDENTITY
-   * FULL, and creates a publication.  Does NOT create the subscription tests
-   * do that explicitly so they can control lifecycle timing.
+   * Creates identical tables on publisher and subscriber under YB's default
+   * replica identity, CHANGE.  Does NOT create the publication or the
+   * subscription: tests do that so they can control lifecycle timing.
    */
   private void createPublishedTable(String tableName,
                                     TableCreator creator) throws Exception {
@@ -163,8 +163,6 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
          Statement sub = subConn.createStatement()) {
       creator.create(pub);
       creator.create(sub);
-      pub.execute("ALTER TABLE " + tableName + " REPLICA IDENTITY FULL");
-      sub.execute("ALTER TABLE " + tableName + " REPLICA IDENTITY FULL");
     }
   }
 
@@ -198,7 +196,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
       try (Statement pub = pubConn.createStatement()) {
         pub.execute(
             "SELECT pg_drop_replication_slot(slot_name) "
-            + "FROM pg_replication_slots WHERE plugin = 'pgoutput'");
+            + "FROM pg_replication_slots WHERE plugin IN ('pgoutput', 'yboutput')");
       } catch (Exception e) {
         LOG.warn("Failed to drop replication slots", e);
       }
@@ -342,7 +340,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     try (Statement stmt = pubConn.createStatement();
          ResultSet rs = stmt.executeQuery(
              "SELECT count(*) FROM pg_replication_slots "
-             + "WHERE plugin = 'pgoutput'")) {
+             + "WHERE plugin IN ('pgoutput', 'yboutput')")) {
       assertTrue(rs.next());
       return rs.getInt(1);
     }
@@ -551,13 +549,11 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     waitForWorkerPid(SUB_NAME);
 
     /*
-     * The initial copy and the tablesync worker's state machine up to
-     * SYNCDONE are covered here.  The final SYNCDONE -> READY transition is
-     * performed by the apply worker based on the publisher's safe_time and
-     * is only reachable with the HT-based state machine (#41064), which
-     * extends this check to state 'r'.
+     * The apply worker moves the table from SYNCDONE to READY once its
+     * position passes the table's.  With the publisher idle, only the
+     * keepalives, which follow the virtual WAL's safe time, move it there.
      */
-    waitForTableState(SUB_NAME, "t", 's');
+    waitForTableState(SUB_NAME, "t", 'r');
 
     try (Statement stmt = subConn.createStatement();
          ResultSet rs = stmt.executeQuery("SELECT count(*) FROM t")) {
@@ -715,7 +711,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     try (Statement stmt = pubConn.createStatement();
          ResultSet rs = stmt.executeQuery(
              "SELECT slot_name FROM pg_replication_slots "
-             + "WHERE plugin = 'pgoutput'")) {
+             + "WHERE plugin IN ('pgoutput', 'yboutput')")) {
       assertTrue(rs.next());
       String slotName = rs.getString(1);
       LOG.info("Replication slot name: {}", slotName);

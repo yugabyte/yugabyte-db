@@ -107,6 +107,7 @@ int			max_active_replication_origins = 10;
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "replication/yb_origin_progress.h"
 
 /*
  * Replay progress of a single remote node.
@@ -208,6 +209,12 @@ static ReplicationState *session_replication_state = NULL;
 
 /* YB declarations */
 static void YbConnMgrLatchIfReplicationOriginExcluded(void);
+static void yb_replorigin_persist(ReplOriginId node, XLogRecPtr remote_commit,
+								  bool go_backward);
+static bool yb_replorigin_session_load(ReplOriginId node,
+									   XLogRecPtr *remote_lsn);
+static void yb_replorigin_session_set(XLogRecPtr remote_lsn);
+static void yb_replorigin_xact_callback(XactEvent event, void *arg);
 
 static void
 replorigin_check_prerequisites(bool check_origins, bool recoveryOK)
@@ -385,6 +392,12 @@ replorigin_create(const char *roname)
 					YBMergeDdlTxnState();
 				else
 					YBDecrementDdlNestingLevel();
+
+				/*
+				 * The roident may be a dropped origin's.  The new origin
+				 * starts with no persisted progress, whatever left a row.
+				 */
+				YbDeleteOriginProgress(roident);
 			}
 
 			CommandCounterIncrement();
@@ -547,6 +560,7 @@ replorigin_drop_by_name(const char *name, bool missing_ok, bool nowait)
 			YBMergeDdlTxnState();
 		else
 			YBDecrementDdlNestingLevel();
+		YbDeleteOriginProgress(roident);
 	}
 
 	ReleaseSysCache(tuple);
@@ -679,13 +693,14 @@ CheckPointReplicationOrigin(void)
 		return;
 
 	/*
-	 * YB: keep origin progress in memory only.  It is advanced without WAL
-	 * (see RecordTransactionCommit), and a persisted copy would outlive its
-	 * origin: a drop clears it only on the node that runs the drop, and origin
-	 * IDs are reused.  That holds for progress set with
-	 * pg_replication_origin_advance() too, so it does not survive a restart
-	 * either, with or without subscriptions: an origin is cluster-wide, but
-	 * its progress was only ever this node's.
+	 * YB: no checkpoint file.  An origin is cluster-wide, so its durable
+	 * progress is its yb_system row (see yb_origin_progress.c), which
+	 * replorigin_session_setup() reads back on any node.  That row is kept
+	 * only with yb_enable_pg_subscription on; without it, progress, including
+	 * what pg_replication_origin_advance() sets, does not survive a restart.
+	 * A file would hold only this node's progress, advanced without WAL (see
+	 * RecordTransactionCommit), and would outlive its origin: a drop clears
+	 * memory only on the node that runs the drop, and origin IDs are reused.
 	 */
 	if (YBIsEnabledInPostgresEnvVar())
 		return;
@@ -1021,6 +1036,13 @@ replorigin_advance(ReplOriginId node,
 		return;
 
 	/*
+	 * YB: the durable copy, before taking any LWLock.  The WAL record below
+	 * is still written but stays on this node.
+	 */
+	if (IsYugaByteEnabled() && wal_log)
+		yb_replorigin_persist(node, remote_commit, go_backward);
+
+	/*
 	 * XXX: For the case where this is called by WAL replay, it'd be more
 	 * efficient to restore into a backend local hashtable and only dump into
 	 * shmem after recovery is finished. Let's wait with implementing that
@@ -1240,6 +1262,9 @@ replorigin_session_setup(ReplOriginId node, int acquired_by)
 	int			i;
 	int			free_slot = -1;
 
+	bool		yb_loaded = false;
+	XLogRecPtr	yb_remote_lsn = InvalidXLogRecPtr;
+
 	if (!registered_cleanup)
 	{
 		on_shmem_exit(ReplicationOriginExitCleanup, 0);
@@ -1252,6 +1277,13 @@ replorigin_session_setup(ReplOriginId node, int acquired_by)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("cannot setup replication origin when one is already setup")));
+
+	/*
+	 * YB: read the persisted progress before the state below is published.
+	 * The read can ERROR, and nothing would then undo the published state.
+	 */
+	if (IsYugaByteEnabled() && acquired_by == 0)
+		yb_loaded = yb_replorigin_session_load(node, &yb_remote_lsn);
 
 	/* Lock exclusively, as we may have to create a new table entry. */
 	LWLockAcquire(ReplicationOriginLock, LW_EXCLUSIVE);
@@ -1370,6 +1402,9 @@ replorigin_session_setup(ReplOriginId node, int acquired_by)
 
 	/* probably this one is pointless */
 	ConditionVariableBroadcast(&session_replication_state->origin_cv);
+
+	if (yb_loaded)
+		yb_replorigin_session_set(yb_remote_lsn);
 }
 
 /*
@@ -1890,4 +1925,87 @@ YbConnMgrLatchIfReplicationOriginExcluded(void)
 
 	if (yb_conn_mgr_replication_origin_permanent_sticky)
 		yb_ysql_conn_mgr_sticky_replication_origin = true;
+}
+
+/*
+ * YB: persist an origin's progress set with replorigin_advance(), in the
+ * caller's transaction, as PG writes a WAL record for it.
+ */
+static void
+yb_replorigin_persist(ReplOriginId node, XLogRecPtr remote_commit,
+					  bool go_backward)
+{
+	Assert(IsTransactionState());
+
+	/*
+	 * Every caller that WAL-logs, pg_replication_origin_advance() and the
+	 * tablesync worker, moves the origin backward too, so the persisted value
+	 * is overwritten without being read.
+	 */
+	Assert(go_backward);
+	YbWriteOriginProgress(node, remote_commit);
+}
+
+/*
+ * YB: read the persisted progress of the origin a session is setting up, for
+ * yb_replorigin_session_set().  PG restores progress from the checkpoint and
+ * the commit records at startup; on YB this node's memory may instead hold
+ * nothing, or the progress of a dropped origin whose ID was reused (a drop
+ * clears it only on the node that runs the drop).  With nothing persisted,
+ * *remote_lsn is invalid, and a logical replication worker starts from its
+ * slot's confirmed position.  Returns false on a node that does not persist
+ * progress, which keeps what its memory holds, as in PG.
+ */
+static bool
+yb_replorigin_session_load(ReplOriginId node, XLogRecPtr *remote_lsn)
+{
+	static bool registered_callback = false;
+
+	Assert(IsTransactionState());
+
+	if (!registered_callback)
+	{
+		RegisterXactCallback(yb_replorigin_xact_callback, NULL);
+		registered_callback = true;
+	}
+
+	return YbReadOriginProgress(node, remote_lsn);
+}
+
+/* YB: set the session origin's progress to what was loaded. */
+static void
+yb_replorigin_session_set(XLogRecPtr remote_lsn)
+{
+	LWLockAcquire(&session_replication_state->lock, LW_EXCLUSIVE);
+	session_replication_state->remote_lsn = remote_lsn;
+	session_replication_state->local_lsn = InvalidXLogRecPtr;
+	LWLockRelease(&session_replication_state->lock);
+}
+
+/*
+ * YB: persist the session origin's progress in the committing transaction, as
+ * PG records it in the commit record.  RecordTransactionCommit() runs after
+ * DocDB has committed, so it is too late: this runs at pre-commit, after the
+ * transaction's last write and before YBCCommitTransaction(), so that the
+ * progress commits or aborts with the changes it describes.
+ *
+ * The write is unconditional: it is compared only with this node's memory,
+ * not with the persisted row.  Exclusivity across nodes comes from the
+ * subscription's advisory lock, which the apply worker takes before it loads
+ * the progress.  Two nodes applying for the same origin at once would apply
+ * some transactions twice, or move the persisted progress backwards.
+ */
+static void
+yb_replorigin_xact_callback(XactEvent event, void *arg)
+{
+	XLogRecPtr	origin_lsn = replorigin_xact_state.origin_lsn;
+
+	if (event != XACT_EVENT_PRE_COMMIT || session_replication_state == NULL ||
+		replorigin_xact_state.origin != session_replication_state->roident ||
+		!XLogRecPtrIsValid(origin_lsn))
+		return;
+
+	/* As replorigin_session_advance(), never move it backwards. */
+	if (origin_lsn > replorigin_session_get_progress(false))
+		YbWriteOriginProgress(session_replication_state->roident, origin_lsn);
 }

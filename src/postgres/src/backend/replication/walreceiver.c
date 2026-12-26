@@ -97,6 +97,13 @@ static WalReceiverConn *wrconn = NULL;
 WalReceiverFunctionsType *WalReceiverFunctions = NULL;
 
 /*
+ * YB: whether the publisher of this process's last logical connection is
+ * YugabyteDB, as libpqwalreceiver detected it on connect.  A logical
+ * replication worker has one connection, so for it this is its publisher.
+ */
+bool		yb_walrcv_publisher_is_yb = false;
+
+/*
  * These variables are used similarly to openLogFile/SegNo,
  * but for walreceiver to write the XLOG. recvFileTLI is the TimeLineID
  * corresponding the filename of recvFile.

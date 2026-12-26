@@ -11,7 +11,9 @@
 // under the License.
 
 #include <algorithm>
+#include <limits>
 #include <optional>
+#include <utility>
 
 #include "yb/cdc/cdc_service.h"
 #include "yb/cdc/cdc_service.pb.h"
@@ -234,6 +236,129 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestExplicitCheckpointForSingleSh
 
   CheckRecordsConsistencyFromVWAL(get_consistent_changes_resp.records);
   CheckRecordCount(get_consistent_changes_resp, expected_dml_records);
+}
+
+// Checks the safe time GetConsistentChanges carries: no record commits below the safe time of an
+// earlier response, and the safe time never goes back.
+class SafeTimeChecker {
+ public:
+  Status Check(const GetConsistentChangesResponsePB& resp) {
+    for (const auto& record : resp.cdc_sdk_proto_records()) {
+      const auto& row = record.row_message();
+      if (row.op() == RowMessage_Op_DDL) {
+        continue;
+      }
+      SCHECK_GE(row.commit_time(), safe_time_, IllegalState, record.ShortDebugString());
+      if (row.op() == RowMessage_Op_INSERT) {
+        ++inserts_;
+        min_insert_commit_time_ = std::min(min_insert_commit_time_, row.commit_time());
+      }
+      if (row.op() == RowMessage_Op_COMMIT) {
+        last_commit_time_ = row.commit_time();
+      }
+    }
+    SCHECK(resp.has_safe_time(), IllegalState, "no safe_time");
+    SCHECK_GE(resp.safe_time(), safe_time_, IllegalState, "safe_time went back");
+    safe_time_ = resp.safe_time();
+    return Status::OK();
+  }
+
+  uint64_t safe_time() const { return safe_time_; }
+  int inserts() const { return inserts_; }
+  uint64_t last_commit_time() const { return last_commit_time_; }
+
+  // The lowest commit time of an INSERT seen since the last call.
+  uint64_t TakeMinInsertCommitTime() {
+    return std::exchange(min_insert_commit_time_, std::numeric_limits<uint64_t>::max());
+  }
+
+ private:
+  uint64_t safe_time_ = 0;
+  int inserts_ = 0;
+  uint64_t last_commit_time_ = 0;
+  uint64_t min_insert_commit_time_ = std::numeric_limits<uint64_t>::max();
+};
+
+// GetConsistentChanges carries the virtual WAL's safe time.  While nothing is written it passes the
+// cluster's current hybrid time within seconds, with nothing acknowledged and the restart time
+// interval at its default.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestGetConsistentChangesIncludesSafeTime) {
+  ASSERT_OK(SetUpWithParams(
+      3 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName, 3));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  ASSERT_OK(InitVirtualWAL(stream_id, {table.table_id()}, kVWALSessionId1));
+  SafeTimeChecker checker;
+
+  auto resp = ASSERT_RESULT(GetConsistentChangesFromCDC(stream_id, kVWALSessionId1));
+  ASSERT_OK(checker.Check(resp));
+  auto slot_entry = ASSERT_RESULT(ReadSlotEntryFromStateTable(stream_id));
+  ASSERT_GE(checker.safe_time(), slot_entry->record_id_commit_time.ToUint64());
+
+  ASSERT_OK(WriteRows(0, 10, &test_cluster_));
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        RETURN_NOT_OK(checker.Check(
+            VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id, kVWALSessionId1))));
+        return checker.inserts() == 10 && checker.last_commit_time() > 0;
+      },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier), "the 10 inserts did not arrive"));
+
+  // Nothing is written from here on.
+  const uint64_t now = HybridTime::FromMicros(GetCurrentTimeMicros()).ToUint64();
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        resp = VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id, kVWALSessionId1));
+        SCHECK_EQ(resp.cdc_sdk_proto_records_size(), 0, IllegalState, "nothing was written");
+        RETURN_NOT_OK(checker.Check(resp));
+        return checker.safe_time() > now;
+      },
+      MonoDelta::FromSeconds(10 * kTimeMultiplier),
+      "the safe time did not pass the current hybrid time"));
+
+  // The next transaction commits at or above it.
+  ASSERT_OK(WriteRows(10, 11, &test_cluster_));
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        RETURN_NOT_OK(checker.Check(
+            VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id, kVWALSessionId1))));
+        return checker.inserts() == 11;
+      },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier), "the last insert did not arrive"));
+}
+
+// A response's safe time can be above rows it carries, which is why the walsender adopts it only
+// once those rows have been read, but never above a row the virtual WAL has yet to send.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestSafeTimeNotAheadOfUnsentRows) {
+  // A few transactions to a response, so most responses leave rows for later ones.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_vwal_getchanges_resp_max_size_bytes) = 1_KB;
+  ASSERT_OK(SetUpWithParams(
+      3 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName, 3));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  ASSERT_OK(InitVirtualWAL(stream_id, {table.table_id()}, kVWALSessionId1));
+
+  const int kNumRows = 30;
+  ASSERT_OK(WriteRows(0, kNumRows, &test_cluster_));
+  SafeTimeChecker checker;
+  int responses_with_inserts = 0;
+  bool safe_time_above_own_rows = false;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        const int before = checker.inserts();
+        RETURN_NOT_OK(checker.Check(
+            VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id, kVWALSessionId1))));
+        if (checker.inserts() > before) {
+          ++responses_with_inserts;
+          safe_time_above_own_rows |= checker.safe_time() > checker.TakeMinInsertCommitTime();
+        }
+        return checker.inserts() == kNumRows;
+      },
+      MonoDelta::FromSeconds(60 * kTimeMultiplier), "the inserts did not arrive"));
+  ASSERT_GT(responses_with_inserts, 1);
+  ASSERT_TRUE(safe_time_above_own_rows);
 }
 
 TEST_F(
@@ -8197,7 +8322,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestPauseColocatedSlotWithUnpubli
   });
   auto pause_status = WaitFor(
       [&] { return ExecuteYBAdminCommand("pause_replication_slot", {kSlotName, "1"}).ok(); },
-      MonoDelta::FromSeconds(30) * kTimeMultiplier, "Waiting for the slot to pause");
+      MonoDelta::FromSeconds(30 * kTimeMultiplier), "Waiting for the slot to pause");
   consumer.JoinAll();
   ASSERT_OK(pause_status);
 }

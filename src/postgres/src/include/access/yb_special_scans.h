@@ -103,7 +103,11 @@ extern int	ybFetchSample(YbSample ybSample, HeapTuple *rows);
  * heap_fetch() in heapam.c, keyed by ybctid in place of a heap TID, so
  * tableam's tuple_fetch_row_version() does not fit as it is.  #37232 tracks
  * adding a YB variant of that callback that takes a ybctid and routing the
- * callers through it.  Called from genam.c and indexing.c.
+ * callers through it.  Called from genam.c and indexing.c, and from
+ * yb_origin_progress.c, which reads one row by primary key from a table in the
+ * yb_system database.  That table has no relcache entry in the current
+ * database, so neither a table AM scan nor systable_beginscan() can open it;
+ * its Relation comes from YbBuildYbSystemRelation().
  */
 extern bool YbFetchHeapTuple(Relation relation, Datum ybctid,
 							 HeapTuple *tuple);

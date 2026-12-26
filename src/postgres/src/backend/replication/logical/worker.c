@@ -304,6 +304,7 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "utils/builtins.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
 #define NAPTIME_PER_CYCLE 1000	/* max sleep time between cycles (1s) */
@@ -651,6 +652,9 @@ static void on_exit_clear_xact_state(int code, Datum arg);
 
 static void yb_apply_worker_onexit(int code, Datum arg);
 static void yb_acquire_subscription_lock(void);
+static void yb_check_slot_lsn_type(const char *slotname);
+static void yb_send_drain_feedback(XLogRecPtr last_received,
+								   TimestampTz last_recv_timestamp);
 
 /*
  * Form the origin name for the subscription.
@@ -4220,6 +4224,10 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 						apply_dispatch(&s);
 
 						maybe_advance_nonremovable_xid(&rdt_data, false);
+
+						if (IsYugaByteEnabled())
+							yb_send_drain_feedback(last_received,
+												   last_recv_timestamp);
 					}
 					else if (c == PqReplMsg_Keepalive)
 					{
@@ -4441,6 +4449,10 @@ send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 	if (!force && wal_receiver_status_interval <= 0)
 		return;
 
+	/* YB: unlike the check above, this also withholds forced replies. */
+	if (yb_test_subscription_skip_feedback)
+		return;
+
 	/* It's legal to not pass a recvpos */
 	if (recvpos < last_recvpos)
 		recvpos = last_recvpos;
@@ -4448,11 +4460,27 @@ send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 	get_flush_position(&writepos, &flushpos, &have_pending_txes);
 
 	/*
-	 * No outstanding transactions to flush, we can report the latest received
-	 * position. This is important for synchronous replication.
+	 * YB: not from a YugabyteDB publisher.  Its records carry their
+	 * transaction's commit hybrid time as the LSN, so mid-transaction the
+	 * received position already names a commit not yet applied, and the
+	 * virtual WAL takes a confirmed flush of C as acknowledging every
+	 * transaction that commits at or before C.  Report only what committed
+	 * here.
+	 *
+	 * TODO: PG acknowledges only commits below the confirmed flush.  Once the
+	 * virtual WAL client does the same on HYBRID_TIME slots
+	 * (CalculateRestartLSN), the received position is safe to report and this
+	 * can go.
 	 */
-	if (!have_pending_txes)
-		flushpos = writepos = recvpos;
+	if (!yb_walrcv_publisher_is_yb)
+	{
+		/*
+		 * No outstanding transactions to flush, we can report the latest received
+		 * position. This is important for synchronous replication.
+		 */
+		if (!have_pending_txes)
+			flushpos = writepos = recvpos;
+	}							/* YB */
 
 	if (writepos < last_writepos)
 		writepos = last_writepos;
@@ -5831,10 +5859,6 @@ run_apply_worker(void)
 	originid = replorigin_by_name(originname, true);
 	if (!OidIsValid(originid))
 		originid = replorigin_create(originname);
-
-	if (IsYugaByteEnabled())
-		yb_reset_origin_progress(originid);
-
 	replorigin_session_setup(originid, 0);
 	replorigin_xact_state.origin = originid;
 	origin_startpos = replorigin_session_get_progress(false);
@@ -5859,6 +5883,9 @@ run_apply_worker(void)
 	 * some initializations on the upstream so let's still call it.
 	 */
 	(void) walrcv_identify_system(LogRepWorkerWalRcvConn, &startpointTLI, NULL);
+
+	if (yb_walrcv_publisher_is_yb)
+		yb_check_slot_lsn_type(slotname);
 
 	/*
 	 * If retain_dead_tuples is enabled, verify that the publisher is
@@ -6734,14 +6761,75 @@ yb_acquire_subscription_lock(void)
 }
 
 /*
- * Discard an origin's in-memory progress before a worker resumes from it.
- * A drop clears it only on the node that ran the drop, and origin IDs are
- * reused, so another node may hold a dropped origin's stale progress.  With no
- * durable progress yet, the worker starts from the slot's confirmed position.
+ * YB: refuse a SEQUENCE slot, the default of a YugabyteDB publisher, which a
+ * user can attach with create_slot = false.  It numbers its own LSNs, so the
+ * origin's progress would mean nothing on another slot, and a table added
+ * later, whose sync ends at a hybrid time, would never become READY and would
+ * lose its changes without an error.
  */
-void
-yb_reset_origin_progress(ReplOriginId originid)
+static void
+yb_check_slot_lsn_type(const char *slotname)
 {
-	replorigin_advance(originid, InvalidXLogRecPtr, InvalidXLogRecPtr,
-					   true /* go backward */ , false /* WAL log */ );
+	StringInfoData cmd;
+	Oid			slotRow[1] = {TEXTOID};
+	WalRcvExecResult *res;
+	TupleTableSlot *slot;
+
+	StartTransactionCommand();
+
+	initStringInfo(&cmd);
+	appendStringInfo(&cmd,
+					 "SELECT yb_lsn_type FROM pg_catalog.pg_replication_slots"
+					 " WHERE slot_name = %s",
+					 quote_literal_cstr(slotname));
+	res = walrcv_exec(LogRepWorkerWalRcvConn, cmd.data, 1, slotRow);
+	if (res->status != WALRCV_OK_TUPLES)
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 errmsg("could not read the LSN type of replication slot \"%s\" from the publisher: %s",
+						slotname, res->err)));
+
+	/* START_REPLICATION reports a missing slot. */
+	slot = MakeSingleTupleTableSlot(res->tupledesc, &TTSOpsMinimalTuple);
+	if (tuplestore_gettupleslot(res->tuplestore, true, false, slot))
+	{
+		bool		isnull;
+		Datum		lsn_type = slot_getattr(slot, 1, &isnull);
+
+		if (isnull ||
+			strcmp(TextDatumGetCString(lsn_type), LSN_TYPE_HYBRID_TIME) != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("replication slot \"%s\" is not a HYBRID_TIME slot",
+							slotname),
+					 errhint("Let CREATE SUBSCRIPTION create the slot, or create it with yb_lsn_type => 'HYBRID_TIME' in pg_create_logical_replication_slot().")));
+	}
+
+	ExecDropSingleTupleTableSlot(slot);
+	walrcv_clear_result(res);
+	CommitTransactionCommand();
+}
+
+/*
+ * YB: the confirmation at the end of LogicalRepApplyLoop's inner loop is not
+ * reached while data keeps arriving, and a keepalive is only answered once the
+ * worker gets to it in the stream.  Apply is much slower than decoding here,
+ * so a backlog or a single transaction that takes longer than the publisher's
+ * wal_sender_timeout to apply would lose its connection.  Confirm between
+ * messages as well, also inside a transaction: send_feedback reports no commit
+ * that has not happened here.
+ */
+static void
+yb_send_drain_feedback(XLogRecPtr last_received,
+					   TimestampTz last_recv_timestamp)
+{
+	static TimestampTz last_feedback = 0;
+
+	if (in_streamed_transaction ||
+		!TimestampDifferenceExceeds(last_feedback, last_recv_timestamp,
+									wal_receiver_status_interval * 1000))
+		return;
+
+	send_feedback(last_received, false, false);
+	last_feedback = last_recv_timestamp;
 }

@@ -68,8 +68,9 @@ public abstract class BasePgSubscriptionApplyTest extends BasePgSubscriptionLife
 
   @Parameterized.Parameters(name = "{0}")
   public static List<String> replicaIdentities() {
-    // Not CHANGE, YB's default: pgoutput refuses to stream it.
-    return Arrays.asList("DEFAULT", "FULL");
+    // CHANGE is YB's default, streamed through the yboutput slots the
+    // subscriber creates on a YB publisher; DEFAULT is PG's.
+    return Arrays.asList("CHANGE", "DEFAULT", "FULL");
   }
 
   @Override
