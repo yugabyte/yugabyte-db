@@ -3047,10 +3047,11 @@ TEST_F(PgTabletSplitTest, BootstrapStateLoadRaceFlush) {
   // In prod, log segment switch and RBS can trigger FlushBootstrapState. To make the test
   // deterministic, poison each child peer's bootstrap-state file directly by calling
   // FlushBootstrapState in the race state (transactions_loaded_=false, recently_applied={helper},
-  // target not yet in transactions_ or recently_applied). DoProcess computes threshold =
-  // min(recently_applied) = helper.first_write_ht. Since target writes first,
-  // target.first_write_ht < helper.first_write_ht, so the persisted threshold will cause target
-  // to be skip-loaded on next bootstrap.
+  // target not yet in transactions_ or recently_applied). Before the fix, DoProcess computed
+  // threshold = min(recently_applied) = helper.first_write_ht. Since target writes first,
+  // target.first_write_ht < helper.first_write_ht, so the persisted threshold caused target to be
+  // skip-loaded on next bootstrap. min_running_ht_, which is kMin during the race window, now also
+  // keeps the threshold below target.first_write_ht.
   // ListTableTabletPeers also returns the split-completed parent peer; drop it so counts refer
   // only to the two children that actually run helper.APPLY.
   auto user_peers = ListTableTabletPeers(cluster_.get(), table_id);
@@ -3064,9 +3065,8 @@ TEST_F(PgTabletSplitTest, BootstrapStateLoadRaceFlush) {
   // transactions_, but then blocks it before it can advance to target. ProcessApply(helper)
   // unblocks (last_loaded_ >= helper.id) and moves helper into recently_applied. Wait until
   // that has happened on EVERY child; otherwise a lagging child's flush would see
-  // recently_applied={} and compute threshold=kMax (min_running_ht_ is not set during the
-  // race window because TransactionsModifiedUnlocked early-returns when !transactions_loaded_),
-  // harmlessly skipping the poison. Note we do NOT commit target yet: with the fix, target.APPLY
+  // recently_applied={}, which has nothing to poison the threshold with.
+  // Note we do NOT commit target yet: with the fix, target.APPLY
   // would block at loader_.WaitLoaded(target) holding the replica-state lock, which would block
   // FlushBootstrapState's TakeSnapshotOfRetryableRequests for the entire pause and prevent the
   // race-window persist.

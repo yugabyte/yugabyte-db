@@ -53,6 +53,7 @@
 #include "yb/util/metrics.h"
 #include "yb/util/random_util.h"
 #include "yb/util/range.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 #include "yb/util/stol_utils.h"
 #include "yb/util/stopwatch.h"
@@ -2765,7 +2766,10 @@ TEST_F(PgSingleTServerTest, IntentsCleanupWhileLoadingTransactions) {
   tserver->Shutdown();
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_load_transaction_delay_ms) =
       narrow_cast<int32_t>(ToMilliseconds(60s * kTimeMultiplier));
-  google::SetVLOGLevel("tablet", 4);
+  const auto old_vlog_level = google::SetVLOGLevel("tablet", 4);
+  auto restore_vlog_level = ScopeExit([old_vlog_level] {
+    google::SetVLOGLevel("tablet", old_vlog_level);
+  });
   RegexWaiterLogSink log_sink(Format(
       ".*T $0 P [0-9a-f]+: DoCleanupIntentFiles: Cannot delete because of running.*", tablet_id));
   ASSERT_OK(tserver->Start());
@@ -2773,7 +2777,6 @@ TEST_F(PgSingleTServerTest, IntentsCleanupWhileLoadingTransactions) {
   ASSERT_OK(log_sink.WaitFor(10s * kTimeMultiplier));
   std::this_thread::sleep_for(1s);
   const auto num_attempts = log_sink.GetEventCount();
-  google::SetVLOGLevel("tablet", 0);
   peers = ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "test"));
   ASSERT_FALSE(ASSERT_RESULT(
       peers.front()->shared_tablet())->transaction_participant()->AllTransactionsLoaded());

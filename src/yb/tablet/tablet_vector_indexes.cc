@@ -1822,8 +1822,8 @@ bool TabletVectorIndexes::ShouldKeepTableTombstone(
   }
   // A transaction that is not applied yet started above the min running hybrid time, so it
   // commits, and so writes vectors, above it too. The compaction itself keeps the tombstones above
-  // the running transactions of the participant, but does not know about external intents or
-  // transactions which are not loaded yet, see MinRunningHybridTime.
+  // the running transactions of the participant, but does not know about external intents, see
+  // MinRunningHybridTime.
   return has_index && hybrid_time >= min_running;
 }
 
