@@ -103,7 +103,18 @@ sub _run_sql
 		IPC::Run::run([ $psql, '-XAtq', '-d', $conn, '-f', '-' ],
 			'<', \$sql, '>', \$out, '2>', \$err);
 	};
-	return defined($out) ? $out : '';
+	$out = '' unless defined $out;
+	$err = '' unless defined $err;
+	return wantarray ? ($out, $err) : $out;
+}
+
+sub _bail_out
+{
+	my ($msg) = @_;
+	# A psql error spans lines, and BAIL_OUT takes one.
+	$msg =~ s/\s+/ /g;
+	require Test::More;
+	Test::More->builder->BAIL_OUT($msg);
 }
 
 sub _existing_test_dbs
@@ -114,26 +125,40 @@ sub _existing_test_dbs
 	return grep { $_ ne '' } split /\n/, $out;
 }
 
-# Subscriptions must go before anything else: YugabyteDB refuses DROP DATABASE
-# while the database still has one, and the publisher's slot has to be released
+# Subscriptions must go before anything else.  A YugabyteDB DROP DATABASE skips
+# upstream's check for subscriptions, so one left in a dropped database stays in
+# the shared catalog, where no DROP SUBSCRIPTION can reach it, and its owner
+# can never be dropped.  The publisher's slot has to be released
 # (slot_name = NONE) because the subscription cannot drop a slot it can no
 # longer reach.
+#
+# The reset runs as a superuser, and takes the subscription over first.  With a
+# table not yet ready, DROP SUBSCRIPTION connects to the publisher to drop its
+# tablesync slots, and for a non-superuser owner that requires a password
+# (027_nosuperuser's regression_sub, once its owner loses superuser).
 sub _drop_subscriptions
 {
 	my ($role, $db) = @_;
 	# pg_subscription is a shared catalog, but DROP SUBSCRIPTION only reaches
 	# the current database, so an unscoped list would try to drop other
 	# databases' subscriptions and leave this one's behind.
-	my $out = _run_sql($role, $db,
-		'SELECT subname FROM pg_subscription
+	my $list_sql = 'SELECT subname FROM pg_subscription
 		 WHERE subdbid = (SELECT oid FROM pg_database
-		                  WHERE datname = current_database())');
+		                  WHERE datname = current_database())';
+	my $out = _run_sql($role, $db, $list_sql);
+	my %errs;
 	for my $sub (grep { $_ ne '' } split /\n/, $out)
 	{
+		_run_sql($role, $db, qq{ALTER SUBSCRIPTION "$sub" OWNER TO CURRENT_USER;});
 		_run_sql($role, $db, qq{ALTER SUBSCRIPTION "$sub" DISABLE;});
 		_run_sql($role, $db, qq{ALTER SUBSCRIPTION "$sub" SET (slot_name = NONE);});
-		_run_sql($role, $db, qq{DROP SUBSCRIPTION "$sub";});
+		(undef, $errs{$sub}) = _run_sql($role, $db, qq{DROP SUBSCRIPTION "$sub";});
 	}
+
+	my @left = grep { $_ ne '' } split /\n/, _run_sql($role, $db, $list_sql);
+	_bail_out("subscriptions still on $role/$db after reset: "
+		  . join('; ', map { "$_: " . ($errs{$_} // '') =~ s/\s+$//r } @left))
+	  if @left;
 	return;
 }
 
@@ -252,11 +277,7 @@ sub _drop_slots
 	my $left = _run_sql($role, $admin,
 		"SELECT string_agg(slot_name, ', ') FROM pg_replication_slots WHERE database = '$db'");
 	$left =~ s/\s+$//;
-	if ($left ne '')
-	{
-		require Test::More;
-		Test::More->builder->BAIL_OUT("slots still on $role/$db after reset: $left");
-	}
+	_bail_out("slots still on $role/$db after reset: $left") if $left ne '';
 	return;
 }
 
@@ -287,21 +308,28 @@ sub _reset_db
 # Roles live in the cluster, not in a database, so recreating the database
 # leaves them behind and the next run of a test that creates them fails with
 # "role already exists" (027_nosuperuser).  Drop them after the databases, once
-# the objects they owned are gone.
+# the objects they owned are gone.  A role left behind fails a later test for a
+# reason its output does not show, so stop here instead.
 sub _drop_test_roles
 {
 	my ($role) = @_;
-	my $out = _run_sql($role, _admin_db($role),
-		"SELECT rolname FROM pg_roles WHERE rolname LIKE 'regress\\_%'");
-	my @roles = grep { $_ ne '' } split /\n/, $out;
+	my $list_sql = "SELECT rolname FROM pg_roles WHERE rolname LIKE 'regress\\_%'";
+	my @roles = grep { $_ ne '' } split /\n/, _run_sql($role, _admin_db($role), $list_sql);
 	return unless @roles;
 
 	my @dbs = _existing_test_dbs($role);
+	my %errs;
 	for my $r (@roles)
 	{
 		_run_sql($role, $_, qq{DROP OWNED BY "$r" CASCADE;}) for @dbs;
-		_run_sql($role, _admin_db($role), qq{DROP ROLE IF EXISTS "$r";});
+		(undef, $errs{$r}) =
+		  _run_sql($role, _admin_db($role), qq{DROP ROLE IF EXISTS "$r";});
 	}
+
+	my @left = grep { $_ ne '' } split /\n/, _run_sql($role, _admin_db($role), $list_sql);
+	_bail_out("roles still on $role after reset: "
+		  . join('; ', map { "$_: " . ($errs{$_} // '') =~ s/\s+$//r } @left))
+	  if @left;
 	return;
 }
 
