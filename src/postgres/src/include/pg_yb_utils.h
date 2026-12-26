@@ -736,6 +736,14 @@ extern bool yb_enable_fkey_catcache;
 extern bool yb_enable_fkey_batched_docdb_lookup_when_types_mismatch;
 
 /*
+ * When a foreign key references a non-primary-key unique index and its check
+ * cannot use the batched DocDB lookup, lock the referenced unique index entry
+ * (as the batched lookup does) and not the referenced table row. An update of
+ * the referenced column does not conflict with a key share lock on the row.
+ */
+extern bool yb_fkey_check_lock_unique_index_entry;
+
+/*
  * Enable the nop alter role statement optimization.
  */
 extern bool yb_enable_nop_alter_role_optimization;

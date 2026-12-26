@@ -4713,6 +4713,14 @@
   max => 'INT_MAX',
 },
 
+{ name => 'yb_fkey_check_lock_unique_index_entry', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Lock the referenced unique index entry in foreign key checks that cannot use the batched DocDB lookup.',
+  long_desc => 'When disabled, such checks lock the referenced table row, which does not conflict with a concurrent update of the referenced unique column.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_fkey_check_lock_unique_index_entry',
+  boot_val => 'true',
+},
+
 { name => 'yb_follower_read_staleness_ms', type => 'int', context => 'PGC_USERSET', group => 'CLIENT_CONN_STATEMENT',
   short_desc => 'Sets the staleness (in ms) to be used for performing follower reads.',
   variable => 'yb_follower_read_staleness_ms',

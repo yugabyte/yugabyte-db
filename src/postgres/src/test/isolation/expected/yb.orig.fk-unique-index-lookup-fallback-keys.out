@@ -1,0 +1,87 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_rc s2_rc s1_ins2 s2_upd2 s1_commit s2_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s1_ins2: INSERT INTO c2 VALUES (1, 5, 50);
+step s2_upd2: UPDATE p2 SET b = 51 WHERE id = 500; <waiting ...>
+step s1_commit: COMMIT;
+step s2_upd2: <... completed>
+ERROR:  update or delete on table "p2" violates foreign key constraint "c2_a_b_fkey" on table "c2"
+step s2_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c_pk' AS tbl, count(*) FROM c_pk k WHERE NOT EXISTS (SELECT 1 FROM p_pk WHERE p_pk.id = k.pid)
+  UNION ALL
+  SELECT 'c2', count(*) FROM c2 WHERE NOT EXISTS (SELECT 1 FROM p2 WHERE p2.a = c2.a AND p2.b = c2.b)
+  ORDER BY 1;
+
+tbl |count
+----+-----
+c2  |    0
+c_pk|    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s2_upd2 s1_ins2 s2_commit s1_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_upd2: UPDATE p2 SET b = 51 WHERE id = 500;
+step s1_ins2: INSERT INTO c2 VALUES (1, 5, 50); <waiting ...>
+step s2_commit: COMMIT;
+step s1_ins2: <... completed>
+ERROR:  could not serialize access due to concurrent update (yb_max_query_layer_retries set to 0 are exhausted)
+step s1_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c_pk' AS tbl, count(*) FROM c_pk k WHERE NOT EXISTS (SELECT 1 FROM p_pk WHERE p_pk.id = k.pid)
+  UNION ALL
+  SELECT 'c2', count(*) FROM c2 WHERE NOT EXISTS (SELECT 1 FROM p2 WHERE p2.a = c2.a AND p2.b = c2.b)
+  ORDER BY 1;
+
+tbl |count
+----+-----
+c2  |    0
+c_pk|    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s1_ins_pk s2_upd_v_pk s1_commit s2_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s1_ins_pk: INSERT INTO c_pk VALUES (1, 500);
+step s2_upd_v_pk: UPDATE p_pk SET v = 1 WHERE id = 500;
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c_pk' AS tbl, count(*) FROM c_pk k WHERE NOT EXISTS (SELECT 1 FROM p_pk WHERE p_pk.id = k.pid)
+  UNION ALL
+  SELECT 'c2', count(*) FROM c2 WHERE NOT EXISTS (SELECT 1 FROM p2 WHERE p2.a = c2.a AND p2.b = c2.b)
+  ORDER BY 1;
+
+tbl |count
+----+-----
+c2  |    0
+c_pk|    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s1_ins_pk s2_del_pk s1_commit s2_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s1_ins_pk: INSERT INTO c_pk VALUES (1, 500);
+step s2_del_pk: DELETE FROM p_pk WHERE id = 500; <waiting ...>
+step s1_commit: COMMIT;
+step s2_del_pk: <... completed>
+ERROR:  update or delete on table "p_pk" violates foreign key constraint "c_pk_pid_fkey" on table "c_pk"
+step s2_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c_pk' AS tbl, count(*) FROM c_pk k WHERE NOT EXISTS (SELECT 1 FROM p_pk WHERE p_pk.id = k.pid)
+  UNION ALL
+  SELECT 'c2', count(*) FROM c2 WHERE NOT EXISTS (SELECT 1 FROM p2 WHERE p2.a = c2.a AND p2.b = c2.b)
+  ORDER BY 1;
+
+tbl |count
+----+-----
+c2  |    0
+c_pk|    0
+(2 rows)
+

@@ -1,0 +1,160 @@
+Parsed test spec with 2 sessions
+s1: NOTICE:  identifier "isolation/yb.orig.fk-unique-index-lookup-fallback-partitioned/s1" will be truncated to "isolation/yb.orig.fk-unique-index-lookup-fallback-partitioned/s"
+s2: NOTICE:  identifier "isolation/yb.orig.fk-unique-index-lookup-fallback-partitioned/s2" will be truncated to "isolation/yb.orig.fk-unique-index-lookup-fallback-partitioned/s"
+
+starting permutation: s1_rc s2_rc s1_insp s2_updp s1_commit s2_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s1_insp: INSERT INTO cp VALUES (1, 500);
+step s2_updp: UPDATE pp SET u = 600 WHERE id = 500; <waiting ...>
+step s1_commit: COMMIT;
+step s2_updp: <... completed>
+ERROR:  update or delete on table "pp_1" violates foreign key constraint "cp_pu_fkey_1" on table "cp"
+step s2_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'cp' AS tbl, count(*) FROM cp WHERE NOT EXISTS (SELECT 1 FROM pp WHERE pp.u = cp.pu)
+  UNION ALL
+  SELECT 'cs', count(*) FROM cs WHERE NOT EXISTS (SELECT 1 FROM ps WHERE ps.u = cs.pu)
+  ORDER BY 1;
+
+tbl|count
+---+-----
+cp |    0
+cs |    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s2_updp s1_insp s2_commit s1_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_updp: UPDATE pp SET u = 600 WHERE id = 500;
+step s1_insp: INSERT INTO cp VALUES (1, 500); <waiting ...>
+step s2_commit: COMMIT;
+step s1_insp: <... completed>
+ERROR:  could not serialize access due to concurrent update (yb_max_query_layer_retries set to 0 are exhausted)
+step s1_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'cp' AS tbl, count(*) FROM cp WHERE NOT EXISTS (SELECT 1 FROM pp WHERE pp.u = cp.pu)
+  UNION ALL
+  SELECT 'cs', count(*) FROM cs WHERE NOT EXISTS (SELECT 1 FROM ps WHERE ps.u = cs.pu)
+  ORDER BY 1;
+
+tbl|count
+---+-----
+cp |    0
+cs |    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s1_insp s2_movep s1_commit s2_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s1_insp: INSERT INTO cp VALUES (1, 500);
+step s2_movep: UPDATE pp SET u = 100500 WHERE id = 500; <waiting ...>
+step s1_commit: COMMIT;
+step s2_movep: <... completed>
+ERROR:  update or delete on table "pp" violates foreign key constraint "cp_pu_fkey" on table "cp"
+step s2_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'cp' AS tbl, count(*) FROM cp WHERE NOT EXISTS (SELECT 1 FROM pp WHERE pp.u = cp.pu)
+  UNION ALL
+  SELECT 'cs', count(*) FROM cs WHERE NOT EXISTS (SELECT 1 FROM ps WHERE ps.u = cs.pu)
+  ORDER BY 1;
+
+tbl|count
+---+-----
+cp |    0
+cs |    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s2_movep s1_insp s2_commit s1_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_movep: UPDATE pp SET u = 100500 WHERE id = 500;
+step s1_insp: INSERT INTO cp VALUES (1, 500); <waiting ...>
+step s2_commit: COMMIT;
+step s1_insp: <... completed>
+ERROR:  could not serialize access due to concurrent update (yb_max_query_layer_retries set to 0 are exhausted)
+step s1_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'cp' AS tbl, count(*) FROM cp WHERE NOT EXISTS (SELECT 1 FROM pp WHERE pp.u = cp.pu)
+  UNION ALL
+  SELECT 'cs', count(*) FROM cs WHERE NOT EXISTS (SELECT 1 FROM ps WHERE ps.u = cs.pu)
+  ORDER BY 1;
+
+tbl|count
+---+-----
+cp |    0
+cs |    0
+(2 rows)
+
+
+starting permutation: s1_rr s1_read s2_insp_new s1_insp_new s1_commit s1_orphans
+step s1_rr: BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+step s1_read: SELECT count(*) FROM cp;
+count
+-----
+    0
+(1 row)
+
+step s2_insp_new: INSERT INTO pp VALUES (700, 700);
+step s1_insp_new: INSERT INTO cp VALUES (1, 700);
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step s1_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'cp' AS tbl, count(*) FROM cp WHERE NOT EXISTS (SELECT 1 FROM pp WHERE pp.u = cp.pu)
+  UNION ALL
+  SELECT 'cs', count(*) FROM cs WHERE NOT EXISTS (SELECT 1 FROM ps WHERE ps.u = cs.pu)
+  ORDER BY 1;
+
+tbl|count
+---+-----
+cp |    0
+cs |    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s1_inss s2_upds s1_commit s2_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s1_inss: INSERT INTO cs VALUES (1, 500);
+step s2_upds: UPDATE ps SET u = 600 WHERE a = 5; <waiting ...>
+step s1_commit: COMMIT;
+step s2_upds: <... completed>
+ERROR:  update or delete on table "ps_1_1" violates foreign key constraint "cs_pu_fkey_1" on table "cs"
+step s2_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'cp' AS tbl, count(*) FROM cp WHERE NOT EXISTS (SELECT 1 FROM pp WHERE pp.u = cp.pu)
+  UNION ALL
+  SELECT 'cs', count(*) FROM cs WHERE NOT EXISTS (SELECT 1 FROM ps WHERE ps.u = cs.pu)
+  ORDER BY 1;
+
+tbl|count
+---+-----
+cp |    0
+cs |    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s2_upds s1_inss s2_commit s1_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_upds: UPDATE ps SET u = 600 WHERE a = 5;
+step s1_inss: INSERT INTO cs VALUES (1, 500); <waiting ...>
+step s2_commit: COMMIT;
+step s1_inss: <... completed>
+ERROR:  could not serialize access due to concurrent update (yb_max_query_layer_retries set to 0 are exhausted)
+step s1_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'cp' AS tbl, count(*) FROM cp WHERE NOT EXISTS (SELECT 1 FROM pp WHERE pp.u = cp.pu)
+  UNION ALL
+  SELECT 'cs', count(*) FROM cs WHERE NOT EXISTS (SELECT 1 FROM ps WHERE ps.u = cs.pu)
+  ORDER BY 1;
+
+tbl|count
+---+-----
+cp |    0
+cs |    0
+(2 rows)
+

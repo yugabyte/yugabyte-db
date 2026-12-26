@@ -15,4 +15,7 @@ test: yb.port.insert-conflict-do-nothing-2
 test: yb.orig.deadlock
 test: yb.orig.modify-transaction-characteristics
 test: yb.orig.fk_triggers_use_latest_snapshot
+test: yb.orig.fk-unique-index-lookup-fallback
+test: yb.orig.fk-unique-index-lookup-fallback-keys
+test: yb.orig.fk-unique-index-lookup-fallback-partitioned
 
