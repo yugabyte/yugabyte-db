@@ -1228,6 +1228,33 @@ Status PgsqlWriteOperation::Apply(const DocOperationApplyData& data) {
   return Status::OK();
 }
 
+bool PgsqlWriteOperation::CanSkipOnConflictWithoutLocks(const PgsqlWriteRequestMsg& request) {
+  return request.stmt_type() == PgsqlWriteRequestPB::PGSQL_INSERT &&
+         request.on_conflict_action() == PgsqlWriteRequestPB::PGSQL_ON_CONFLICT_NOTHING;
+}
+
+Result<bool> PgsqlWriteOperation::TrySkipOnConflictWithoutLocks(
+    const DocOperationApplyData& data) {
+  RETURN_NOT_OK(VerifyNoColsMarkedForDeletion(doc_read_context_->schema(), request_));
+  dockv::PgTableRow table_row(projection());
+  if (!VERIFY_RESULT(ReadRow(data, &table_row))) {
+    return false;
+  }
+
+  // The row has a newer version in the uncertainty window, so we cannot decide to skip at this
+  // read time. Continue with the existing locked path.
+  if (data.read_restart_data->is_valid()) {
+    return false;
+  }
+  SetOnConflictSkipped();
+  return true;
+}
+
+void PgsqlWriteOperation::SetOnConflictSkipped() {
+  response_->set_on_conflict_outcome(PgsqlResponsePB::PGSQL_ON_CONFLICT_OUTCOME_SKIPPED);
+  response_->set_skipped(true);
+}
+
 Status PgsqlWriteOperation::InsertColumn(
     const DocOperationApplyData& data, const PgsqlColumnValueMsg& column_value,
     RowPackContext* pack_context) {
@@ -1314,8 +1341,7 @@ Status PgsqlWriteOperation::ApplyInsert(const DocOperationApplyData& data, IsUps
             response_->ref_error_message("Duplicate key found in primary key or unique index");
             return Status::OK();
           case PgsqlWriteRequestPB::PGSQL_ON_CONFLICT_NOTHING:
-            response_->set_on_conflict_outcome(PgsqlResponsePB::PGSQL_ON_CONFLICT_OUTCOME_SKIPPED);
-            response_->set_skipped(true);
+            SetOnConflictSkipped();
             return Status::OK();
           case PgsqlWriteRequestPB::PGSQL_ON_CONFLICT_UPDATE:
             return STATUS(NotSupported,
