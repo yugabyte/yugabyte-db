@@ -3206,7 +3206,8 @@ YbcStatus YBCPgGetCDCConsistentChanges(
 
         auto col = &cols[tuple_idx++];
         col->column_name = use_attr_num ? nullptr : YBCPAllocStdString(column_name);
-        col->column_attr_num = column_attr_num;
+        // A tserver from before col_attr_num was added leaves it unset, which reads as 0.
+        col->column_attr_num = use_attr_num ? column_attr_num : datum_pb->col_attr_num();
         col->type_entity =
             column_type == kPgInvalidOid ? nullptr : pgapi->pg_types().Find(column_type);
         col->after_op_ql_value = new_datum_pb ? &new_datum_pb->pg_ql_value() : nullptr;
