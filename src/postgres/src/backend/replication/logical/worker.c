@@ -534,9 +534,11 @@ static bool yb_apply_buffering_on = false;
  * conflict fails with upstream's context, and its batches start at one remote
  * transaction and double up to the limit (yb_batch_cap).  The successor's
  * batch that holds the failing transaction is smaller than that transaction's
- * position from where the successor started, and the batches before it
- * commit, so each failed batch at least halves that position, until the
- * failing transaction is applied alone.
+ * position from where the successor started, if the batches before it were
+ * full, as they are while a backlog is queued; so each failed batch at least
+ * halves that position, until the failing transaction is applied alone.  A
+ * batch closed early doubles the limit too, so it can take more restarts than
+ * that, but each worker commits at least its first transaction.
  */
 static int	yb_batch_cap = 1;
 static bool yb_apply_first_xact_done = false;
@@ -7728,7 +7730,12 @@ yb_form_window(LogicalRepMsgType action, StringInfo s)
 	m = *s;
 	if (yb_window_scan_change(&scan, action, &m))
 	{
+		LogicalRepMsgType command = apply_error_callback_arg.command;
+
+		/* A broken stream is not the current transaction's error. */
+		apply_error_callback_arg.command = 0;
 		yb_apply_receive_ahead(LogRepWorkerWalRcvConn, YB_PREFETCH_BYTE_CAP);
+		apply_error_callback_arg.command = command;
 		nqueued = yb_apply_queue_length();
 		end = yb_apply_next_seq();
 		for (i = 0; i < nqueued; i++)
