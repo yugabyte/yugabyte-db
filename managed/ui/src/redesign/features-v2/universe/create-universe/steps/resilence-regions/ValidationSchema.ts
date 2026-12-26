@@ -32,7 +32,8 @@ export const ResilienceAndRegionsSchema = (
       then: Yup.array().notRequired(),
       otherwise: Yup.array().min(1, t('errMsg.regions'))
     }),
-    [REGIONS_BY_PROVIDER]: Yup.object()
+    // mixed, not object(): a field-less yup 0.30 object() drops its own test errors under abortEarly:false.
+    [REGIONS_BY_PROVIDER]: Yup.mixed<Record<string, Region[]>>()
       .nullable()
       .notRequired()
       .test('each-provider-has-region', t('errMsg.providerRegionRequired'), function (value) {

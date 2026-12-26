@@ -85,6 +85,28 @@ describe('findFirstOnPremNodeViolation', () => {
     });
   });
 
+  it('only checks zones of on-prem providers, whatever the provider order', () => {
+    const zones = {
+      'aws:us-west-2': [{ name: 'us-west-2a', uuid: 'aws-az', nodeCount: 1, preffered: 1 }],
+      'op:r0': [{ name: 'Z0', uuid: 'az-1', nodeCount: 1, preffered: 1 }]
+    };
+    expect(
+      findFirstOnPremNodeViolation(zones, { 'az-1': 3 }, { onPremProviderUuids: ['op'] })
+    ).toBeNull();
+    expect(
+      findFirstOnPremNodeViolation(zones, {}, { onPremProviderUuids: ['op'] })?.az_name
+    ).toBe('Z0');
+  });
+
+  it('counts the dedicated master placed on the zone', () => {
+    const zones = { r0: [{ name: 'Z0', uuid: 'az-1', nodeCount: 1, preffered: 1 }] };
+    expect(findFirstOnPremNodeViolation(zones, { 'az-1': 1 }, { masterCount: 1 })).toMatchObject({
+      requested_count: 2,
+      free_count: 1
+    });
+    expect(findFirstOnPremNodeViolation(zones, { 'az-1': 2 }, { masterCount: 1 })).toBeNull();
+  });
+
   it('skips zones without uuid or with zero nodeCount', () => {
     expect(
       findFirstOnPremNodeViolation(
@@ -168,5 +190,65 @@ describe('validateOnPremFreeNodesPerAz', () => {
         }
       })
     ).toEqual([]);
+  });
+
+  it('reports the by-provider field path for a multi-provider zone', () => {
+    const errors = validateOnPremFreeNodesPerAz({
+      availabilityZones: { 'op:r0': [{ name: 'Z0', uuid: 'az-1', nodeCount: 2, preffered: 1 }] },
+      path: 'lesserNodes',
+      createError: ({ path, message }: any) => ({ path, message } as any),
+      onPremContext: {
+        isOnPrem: true,
+        freeNodesByAzUuid: { 'az-1': 1 },
+        isOnPremNodesLoaded: true,
+        onPremProviderUuids: ['op']
+      }
+    });
+    expect(errors.map((e: any) => e.path)).toContain(
+      'availabilityZonesByProvider.op.r0.0.nodeCount'
+    );
+  });
+
+  it('reports a load failure instead of zero free nodes', () => {
+    const errors = validateOnPremFreeNodesPerAz({
+      availabilityZones: { r0: [{ name: 'Z0', uuid: 'az-1', nodeCount: 1, preffered: 1 }] },
+      path: 'lesserNodes',
+      createError: ({ path, message }: any) => ({ path, message } as any),
+      onPremContext: { isOnPrem: true, isOnPremNodesLoaded: true, isOnPremNodesError: true }
+    });
+    expect(errors.map((e: any) => e.message)).toEqual(['errMsg.onPremNodesLoadFailed']);
+  });
+
+  it('flags an on-prem provider with no AZ placed', () => {
+    const errors = validateOnPremFreeNodesPerAz({
+      availabilityZones: { 'aws:r0': [{ name: 'Z0', uuid: 'a', nodeCount: 1, preffered: 1 }] },
+      path: 'lesserNodes',
+      createError: ({ path, message }: any) => ({ path, message } as any),
+      onPremContext: {
+        isOnPrem: true,
+        freeNodesByAzUuid: {},
+        isOnPremNodesLoaded: true,
+        onPremProviderUuids: ['op']
+      }
+    });
+    expect(errors.map((e: any) => e.message)).toEqual(['errMsg.onPremNoNodes']);
+  });
+
+  it('gives each AZ one master and checks the rest against the remaining free nodes', () => {
+    // RF 3 masters over two AZs: AZ1 has 2 tservers/3 free, AZ2 has 1 tserver/5 free. The backend
+    // puts one master on AZ1 and two on AZ2, so this fits even though 2 masters on AZ1 would not.
+    const zones = {
+      r0: [
+        { name: 'Z1', uuid: 'az-1', nodeCount: 2, preffered: 1 },
+        { name: 'Z2', uuid: 'az-2', nodeCount: 1, preffered: 1 }
+      ]
+    };
+    expect(
+      findFirstOnPremNodeViolation(zones, { 'az-1': 3, 'az-2': 5 }, { masterCount: 3 })
+    ).toBeNull();
+    // Leftover master has nowhere to go: 3 + 2 free nodes cannot hold 3 tservers + 3 masters.
+    expect(
+      findFirstOnPremNodeViolation(zones, { 'az-1': 3, 'az-2': 2 }, { masterCount: 3 })
+    ).not.toBeNull();
   });
 });

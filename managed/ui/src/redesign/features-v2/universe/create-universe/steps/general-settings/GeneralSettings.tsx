@@ -14,7 +14,7 @@ import { FormProvider, useForm } from 'react-hook-form';
 import { useQuery } from 'react-query';
 import { useTranslation } from 'react-i18next';
 import { yupResolver } from '@hookform/resolvers/yup';
-import { CloudType } from '../../../../../features/universe/universe-form/utils/dto';
+import { AlertVariant, YBAlert } from '@yugabyte-ui-library/core';
 import {
   UniverseNameField,
   ProviderConfigurationField,
@@ -31,6 +31,7 @@ import {
   resetProviderDependentSettings,
   usePersistStepFormValues
 } from '../../helpers/persistStepFormValues';
+import { useKubernetesSpanGuard } from '../../helpers/useKubernetesSpanGuard';
 import { useGeneralSettingsDefaults } from '../../helpers/useGeneralSettingsDefaults';
 import {
   buildGeneralSettingsDefaults,
@@ -53,8 +54,7 @@ import { StyledPanel, StyledHeader, StyledContent } from '../../components/Defau
 import { Box } from '@material-ui/core';
 import {
   cloudCodes,
-  crossedProviderCountBoundary,
-  includesKubernetesCloud
+  crossedProviderCountBoundary
 } from '../../helpers/providerConfigurations';
 import { providerUuidSetKey } from '../../helpers/instanceByProvider';
 
@@ -127,6 +127,11 @@ export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
   const previousPrimaryUuidRef = useRef(primaryProviderUuid);
   const previousProviderCountRef = useRef(providerCount);
   const providerSetKey = providerUuidSetKey(providerConfigurations);
+  const cloudKey = selectedClouds.join(',');
+  // Resolvers only revalidate the changed field; adding a cloud must flag its empty config right away.
+  useEffect(() => {
+    if (multiUi) methods.trigger(PROVIDER_CONFIGURATIONS);
+  }, [cloudKey, multiUi, methods]);
   const previousProviderSetKeyRef = useRef(providerSetKey);
   useEffect(() => {
     const previousPrimaryUuid = previousPrimaryUuidRef.current;
@@ -168,14 +173,7 @@ export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
     if (methods.getValues(UNIVERSE_NAME)) methods.trigger(UNIVERSE_NAME);
   }, [providerSetKey, methods]);
 
-  // The library span toggle cannot be disabled. Kubernetes stays single-cloud.
-  useEffect(() => {
-    if (!Array.isArray(cloud) || !includesKubernetesCloud(cloud)) return;
-    const rest = cloud.filter((code) => code && code !== CloudType.kubernetes);
-    methods.setValue(CLOUD, rest.length ? rest : cloud.find(Boolean) ?? '', {
-      shouldValidate: true
-    });
-  }, [cloud, methods]);
+  const showK8sSpanWarning = useKubernetesSpanGuard(cloud, methods.setValue);
 
   return (
     <FormProvider {...methods}>
@@ -211,6 +209,17 @@ export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
               disableKubernetes={multiUi}
             />
           </Box>
+          {showK8sSpanWarning && (
+            <YBAlert
+              open
+              variant={AlertVariant.Warning}
+              text={
+                <>
+                  <b>{t('errMsg.kubernetesSpanNotSupported')}</b> {t('errMsg.kubernetesSpanHint')}
+                </>
+              }
+            />
+          )}
           {multiUi
             ? selectedClouds.map((code) => (
                 <ProviderConfigurationField<GeneralSettingsProps>

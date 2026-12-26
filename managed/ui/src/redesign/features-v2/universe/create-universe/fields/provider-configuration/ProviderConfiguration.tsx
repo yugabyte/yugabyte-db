@@ -125,9 +125,11 @@ export const ProviderConfigurationField = <T extends FieldValues>({
           : list[0];
         const value =
           filteredProviders.find((provider) => provider.uuid === selected?.uuid) ?? null;
+        // The array shares one error; in span mode only flag the field(s) that are still empty.
+        const hasError = !!fieldState.error && (!filterByProvider || !selected);
         return (
           <div>
-            <YBLabel error={!!fieldState.error}>
+            <YBLabel error={hasError}>
               {label}
               <YBTooltip title={t('providerTooltip')} placement="top-start">
                 <span style={{ marginTop: '6px' }}>
@@ -147,8 +149,8 @@ export const ProviderConfigurationField = <T extends FieldValues>({
                 filterSelectedOptions={false}
                 onChange={handleChange}
                 ybInputProps={{
-                  error: !!fieldState.error,
-                  helperText: fieldState.error?.message,
+                  error: hasError,
+                  helperText: hasError ? fieldState.error?.message : undefined,
                   placeholder: placeholder,
                   dataTestId: 'ProvidersField-AutoComplete'
                 }}

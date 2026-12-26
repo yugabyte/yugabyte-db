@@ -47,3 +47,39 @@ describe('universeName validation', () => {
     expect(await nameError('my-univ', code)).toBeNull();
   });
 });
+
+describe('provider selection validation (abortEarly: false, as the resolver runs it)', () => {
+  const errorsFor = (values: object) =>
+    schema
+      .validate({ universeName: 'ab', databaseVersion: 'v', ...values } as any, {
+        abortEarly: false
+      })
+      .then(
+        () => [] as string[],
+        (e: Error & { errors: string[] }) => e.errors
+      );
+
+  it('rejects an empty span cloud selection', async () => {
+    expect(await errorsFor({ cloud: [], providerConfigurations: [] })).toEqual(
+      expect.arrayContaining(['errMsg.cloudProviderRequired', 'errMsg.providerConfigurationRequired'])
+    );
+  });
+
+  it('rejects a selected cloud without a provider config', async () => {
+    expect(
+      await errorsFor({
+        cloud: ['aws', 'gcp'],
+        providerConfigurations: [{ code: 'aws' }]
+      })
+    ).toContain('errMsg.providerConfigurationRequired');
+  });
+
+  it('accepts a config for every selected cloud', async () => {
+    expect(
+      await errorsFor({
+        cloud: ['aws', 'gcp'],
+        providerConfigurations: [{ code: 'aws' }, { code: 'gcp' }]
+      })
+    ).toEqual([]);
+  });
+});

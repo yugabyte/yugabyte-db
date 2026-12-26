@@ -13,7 +13,7 @@ import { useSelector } from 'react-redux';
 import { useMethods } from 'react-use';
 import { useQuery } from 'react-query';
 import { useTranslation } from 'react-i18next';
-import { YBMultiLevelStepper, mui, yba } from '@yugabyte-ui-library/core';
+import { YBMultiLevelStepper, YBTooltip, mui, yba } from '@yugabyte-ui-library/core';
 import { YBLoadingCircleIcon } from '@app/components/common/indicators';
 import { CreateUniverseBreadCrumb } from './CreateUniverseBreadCrumb';
 import AuthenticatedArea from '@app/pages/AuthenticatedArea';
@@ -44,7 +44,9 @@ import Close from '../../../assets/close rounded.svg';
 import { CircularProgress } from '@material-ui/core';
 import {
   getPrimaryProvider,
-  isMultiProvider
+  isMultiProvider,
+  isSpanWithoutMultipleProviders,
+  isSpanWithMissingProviderConfig
 } from './helpers/providerConfigurations';
 import { areAllProvidersInstanceConfigured } from './helpers/instanceByProvider';
 
@@ -78,9 +80,7 @@ const CreateHeader = styled('div')(() => ({
   minWidth: '1200px'
 }));
 
-function buildInitialFormState(
-  settings?: Record<string, unknown> | null
-): createUniverseFormProps {
+function buildInitialFormState(settings?: Record<string, unknown> | null): createUniverseFormProps {
   const resilienceFormMode = resolveCreateUniverseFormMode(settings);
   return {
     ...initialCreateUniverseFormState,
@@ -100,13 +100,7 @@ export function CreateUniverse() {
   const [initialFormState] = useState(() => buildInitialFormState(userSettings));
   const restoreContextData = useMethods(createUniverseFormMethods, initialFormState);
   const [
-    {
-      activeStep,
-      resilienceType,
-      generalSettings,
-      instanceByProvider,
-      nodesAvailabilitySettings
-    }
+    { activeStep, resilienceType, generalSettings, instanceByProvider, nodesAvailabilitySettings }
   ] = restoreContextData;
   const isK8s =
     generalSettings?.cloud === CloudType.kubernetes ||
@@ -121,11 +115,15 @@ export function CreateUniverse() {
       instanceByProvider,
       !!nodesAvailabilitySettings?.useDedicatedNodes
     );
-  const steps = useMemo(() => getCreateUniverseSteps(t, resilienceType, isK8s, false), [
-    t,
-    resilienceType,
-    isK8s
-  ]);
+  const onGeneralWithSpan =
+    activeStep === CreateUniverseSteps.GENERAL_SETTINGS && enableMultiProviderUi;
+  const spanMissingConfig = onGeneralWithSpan && isSpanWithMissingProviderConfig(generalSettings);
+  const spanNeedsMoreProviders =
+    spanMissingConfig || (onGeneralWithSpan && isSpanWithoutMultipleProviders(generalSettings));
+  const steps = useMemo(
+    () => getCreateUniverseSteps(t, resilienceType, isK8s, false),
+    [t, resilienceType, isK8s]
+  );
   const totalSteps = steps.reduce((count, group) => count + group.subSteps.length, 0);
   const currentStepRef = useRef<StepsRef>(null);
   // Sync lock prevents double-click from advancing activeStep twice before React re-renders.
@@ -269,18 +267,38 @@ export function CreateUniverse() {
                         >
                           {t('back', { keyPrefix: 'common' })}
                         </YBButton>
-                        <YBButton
-                          onClick={() => {
-                            void runStepNavigation(() => currentStepRef.current?.onNext());
-                          }}
-                          disabled={isNavigating || multiHardwareIncomplete}
-                          endIcon={isNavigating ? <CircularProgress size={12} /> : undefined}
-                          variant="ybaPrimary"
-                          size="large"
-                          dataTestId="create-universe-next-button"
+                        <YBTooltip
+                          title={
+                            spanNeedsMoreProviders
+                              ? t(
+                                  spanMissingConfig
+                                    ? 'errMsg.providerConfigurationRequired'
+                                    : 'errMsg.spanNeedsMultipleProviders',
+                                  {
+                                    keyPrefix: 'createUniverseV2.generalSettings'
+                                  }
+                                )
+                              : ''
+                          }
                         >
-                          {getButtonLabel(activeStep)}
-                        </YBButton>
+                          {/* span lets the tooltip receive hover events from a disabled button */}
+                          <span>
+                            <YBButton
+                              onClick={() => {
+                                void runStepNavigation(() => currentStepRef.current?.onNext());
+                              }}
+                              disabled={
+                                isNavigating || multiHardwareIncomplete || spanNeedsMoreProviders
+                              }
+                              endIcon={isNavigating ? <CircularProgress size={12} /> : undefined}
+                              variant="ybaPrimary"
+                              size="large"
+                              dataTestId="create-universe-next-button"
+                            >
+                              {getButtonLabel(activeStep)}
+                            </YBButton>
+                          </span>
+                        </YBTooltip>
                       </Grid>
                     </Grid>
                   </Box>
