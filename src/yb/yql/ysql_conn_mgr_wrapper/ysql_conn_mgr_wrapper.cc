@@ -420,6 +420,10 @@ Status YsqlConnMgrWrapper::Start() {
   }
 #endif
 
+  // A flag change can call ReloadConfig() before Odyssey blocks SIGHUP itself, which would kill it.
+  // Started with SIGHUP blocked, it reloads once it is up.
+  proc_->BlockSignalInChild(SIGHUP);
+
   RETURN_NOT_OK(proc_->Start());
 
   LOG(INFO) << "Ysql Connection Manager process running as pid " << proc_->pid();

@@ -268,6 +268,21 @@ void Subprocess::InheritNonstandardFd(int fd) {
   ns_fds_inherited_.insert(fd);
 }
 
+void Subprocess::BlockSignalInChild(int signal) {
+  UniqueLock l(state_lock_);
+  CHECK_EQ(state_, SubprocessState::kNotStarted);
+  signals_blocked_in_child_.push_back(signal);
+}
+
+Result<sigset_t> Subprocess::GetChildSignalMask() {
+  sigset_t mask;
+  RETURN_ON_ERRNO_RV_FN_CALL(pthread_sigmask, SIG_BLOCK, /* set= */ nullptr, &mask);
+  for (int signal : signals_blocked_in_child_) {
+    SCHECK_EQ(sigaddset(&mask, signal), 0, InvalidArgument, Format("Invalid signal $0", signal));
+  }
+  return mask;
+}
+
 void Subprocess::DisableStderr() {
   UniqueLock l(state_lock_);
   CHECK_EQ(state_, SubprocessState::kNotStarted);
@@ -403,6 +418,7 @@ void CloseNonStandardFDs(DIR* fd_dir, const std::unordered_set<int>& excluding) 
 
 Status Subprocess::StartWithForkExec() {
   auto argv_ptrs = VERIFY_RESULT(GetArgvPtrs());
+  const auto child_signal_mask = VERIFY_RESULT(GetChildSignalMask());
   auto child_pipes = VERIFY_RESULT(CreateChildPipes());
 
   DIR* fd_dir = VERIFY_RESULT(OpenProcFdDir());
@@ -411,9 +427,18 @@ Status Subprocess::StartWithForkExec() {
     CloseProcFdDir(fd_dir);
   });
 
+  // Set the child's mask before fork() so that the child inherits it. If the child set it itself, a
+  // signal sent right after fork() could arrive first.
+  sigset_t parent_signal_mask;
+  RETURN_ON_ERRNO_RV_FN_CALL(
+      pthread_sigmask, SIG_SETMASK, &child_signal_mask, &parent_signal_mask);
   int ret = fork();
+  const int fork_errno = errno;
+  if (ret != 0) { // We are the parent, or fork() failed
+    CHECK_EQ(pthread_sigmask(SIG_SETMASK, &parent_signal_mask, nullptr), 0);
+  }
   if (ret == -1) {
-    return STATUS(RuntimeError, "Unable to fork", Errno(errno));
+    return STATUS(RuntimeError, "Unable to fork", Errno(fork_errno));
   }
   if (ret == 0) { // We are the child
     // Send the child a SIGTERM when the parent dies. This is done as early
@@ -468,6 +493,8 @@ Status Subprocess::StartWithPosixSpawn() {
 
   auto argv_ptrs = VERIFY_RESULT(GetArgvPtrs());
 
+  const auto child_signal_mask = VERIFY_RESULT(GetChildSignalMask());
+
   auto child_pipes = VERIFY_RESULT(CreateChildPipes());
 
   posix_spawn_file_actions_t file_actions;
@@ -494,6 +521,8 @@ Status Subprocess::StartWithPosixSpawn() {
         STATUS_FROM_ERRNO_RV_FN_CALL(posix_spawnattr_destroy, &attrs),
         "posix_spawnattr_destroy failed");
   });
+  RETURN_ON_ERRNO_RV_FN_CALL(posix_spawnattr_setsigmask, &attrs, &child_signal_mask);
+  RETURN_ON_ERRNO_RV_FN_CALL(posix_spawnattr_setflags, &attrs, POSIX_SPAWN_SETSIGMASK);
 
   child_pid_ = 0;
 

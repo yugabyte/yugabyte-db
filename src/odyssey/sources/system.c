@@ -873,12 +873,23 @@ static inline void od_system(void *arg)
 		if (rc == NOT_OK_RESPONSE)
 			return;
 	}
+
+	/*
+	 * YB: Resend a SIGHUP that the signal handler skipped during startup. The
+	 * handler sets yb_sighup_received before it reads yb_started, so at least
+	 * one side sees the other's write.
+	 */
+	atomic_store(&system->yb_started, true);
+	if (atomic_load(&system->yb_sighup_received))
+		kill(getpid(), SIGHUP);
 }
 
 void od_system_init(od_system_t *system)
 {
 	system->machine = -1;
 	system->global = NULL;
+	atomic_init(&system->yb_started, false);
+	atomic_init(&system->yb_sighup_received, false);
 }
 
 int od_system_start(od_system_t *system, od_global_t *global)
