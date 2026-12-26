@@ -599,5 +599,6 @@ extern void yb_errapply_yb_status(const YbStatusErrorData *status_data,
 extern sigjmp_buf *yb_get_exception_stack(void);
 extern void yb_set_exception_stack(sigjmp_buf *new_sigjmp_buf);
 extern void yb_reset_error_status(void);
+extern bool yb_is_serialization_failure_errcode(int sqlerrcode);
 
 #endif							/* ELOG_H */
