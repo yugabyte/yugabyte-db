@@ -12,6 +12,7 @@ import tarfile
 
 from ybops.utils import init_env, log_message, get_default_release_version, get_release_file
 from ybops.common.exceptions import YBOpsRuntimeError
+from thirdparty_bundle import select_files
 
 """This script packages the node agent binaries for all supported platforms.
 """
@@ -44,23 +45,6 @@ def get_release_version(source_dir):
         return get_default_release_version()
     version_format = "{}-b{}" if build_num.isdigit() else "{}-{}"
     return version_format.format(version, build_num)
-
-
-def is_amd64(filename):
-    return "x86_64" in filename or "amd64" in filename
-
-
-def is_arm64(filename):
-    return "aarch64" in filename or "arm64" in filename
-
-
-def find_target_os(filename):
-    if is_amd64(filename):
-        return "amd64"
-    if is_arm64(filename):
-        return "arm64"
-    # No specific target.
-    return None
 
 
 parser = argparse.ArgumentParser()
@@ -112,20 +96,11 @@ try:
                         repackaged_tarfile.addfile(member, tarfile.extractfile(member))
 
                 thirdparty_folder = "/opt/third-party/"
-                for file in os.listdir(thirdparty_folder):
-                    # Skip Packaging alertmanager with NodeAgent.
-                    # TODO: Make a list of packages that are actually needed.
-                    if "alertmanager" in file or "prometheus" in file:
-                        continue
-                    target_os = find_target_os(file)
-                    if target_os is not None and target_os != parts[1]:
-                        logging.info("Skipping non-matching file {} for target OS {}"
-                                     .format(file, parts[1]))
-                        continue
-                    filepath = os.path.join(thirdparty_folder, file)
-                    if os.path.isfile(filepath):
-                        repackaged_tarfile.add(filepath,
-                                               "{}/thirdparty/{}".format(version, file))
+                manifest = os.path.join(args.source_dir, "resources", "ynp", "manifest.yml")
+                for file in select_files(thirdparty_folder, manifest, "-".join(parts)):
+                    logging.info("Bundling {} for {}".format(file, platform))
+                    repackaged_tarfile.add(os.path.join(thirdparty_folder, file),
+                                           "{}/thirdparty/{}".format(version, file))
 
             shutil.move(repackaged_file, packaged_file)
 
@@ -138,6 +113,6 @@ try:
         if os.path.isdir(pex_path):
             shutil.rmtree(pex_path)
 
-except (OSError, shutil.SameFileError) as e:
+except (OSError, shutil.SameFileError, ValueError) as e:
     log_message(logging.ERROR, e)
     raise e
