@@ -633,3 +633,17 @@ EXPLAIN (costs off) /*+IndexScan(vectors)*/ SELECT v FROM vectors WHERE v @@ '''
 
 /*+IndexScan(vectors)*/ SELECT v FROM vectors WHERE v @@ '''c-'':*' ORDER BY i;
 ERROR:  cannot handle ybgin scans with prefix on non-C collation 100
+-- With yb_enable_cbo on and statistics, the planner also asks for the range of
+-- the prefix, to estimate the rows that the scan fetches.  Test that planning
+-- does not fail: only the scan raises the error.
+SET yb_enable_cbo = on;
+ANALYZE vectors;
+EXPLAIN (COSTS OFF) /*+IndexScan(vectors)*/ SELECT v FROM vectors WHERE v @@ '''c-'':*' ORDER BY i;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Sort
+   Sort Key: i
+   ->  Index Scan using vectors_v_idx on vectors
+         Index Cond: (v @@ '''c-'':*'::tsquery)
+(4 rows)
+

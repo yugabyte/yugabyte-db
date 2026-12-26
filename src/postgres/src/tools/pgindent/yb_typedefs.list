@@ -426,6 +426,10 @@ YbgStatus
 YbgStatusData
 YbgTypeDesc
 YbginBuildState
+YbginColumnEntries
+YbginEntryFrequency
+YbginEntryRange
+YbginSampleValue
 YbginScanOpaque
 YbginScanOpaqueData
 YbpgmCatalogCacheMetricsEntry

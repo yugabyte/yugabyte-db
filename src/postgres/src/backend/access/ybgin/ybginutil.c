@@ -30,19 +30,6 @@
 #include "commands/yb_cmds.h"
 #include "nodes/execnodes.h"
 #include "nodes/nodes.h"
-#include "utils/index_selfuncs.h"
-
-void
-ybgincostestimate(struct PlannerInfo *root, struct IndexPath *path,
-				  double loop_count, Cost *indexStartupCost,
-				  Cost *indexTotalCost, Selectivity *indexSelectivity,
-				  double *indexCorrelation, double *indexPages)
-{
-	Assert(!path->yb_index_path_info.merge_scan_info);
-
-	gincostestimate(root, path, loop_count, indexStartupCost, indexTotalCost,
-					indexSelectivity, indexCorrelation, indexPages);
-}
 
 bytea *
 ybginoptions(Datum reloptions, bool validate)
