@@ -7827,8 +7827,9 @@ check_yb_read_time(char **newval, void **extra, GucSource source)
 
 	/*
 	 * Disallow setting yb_read_time inside an explicit transaction block.
-	 * Setting it resets the backend's local catalog version, which is not
-	 * refreshed while a transaction is already open, and can surface as a
+	 * Setting it resets the backend's local catalog version (unless
+	 * yb_read_time_skip_catalog is on), which is not refreshed while a
+	 * transaction is already open, and can surface as a
 	 * confusing "Catalog Version Mismatch" error on a subsequent statement.
 	 * yb_read_time is meant to be set at the session level, before any
 	 * transaction is started.
@@ -8014,9 +8015,12 @@ assign_yb_read_time(const char *newval, void *extra)
 	parse_yb_read_time(newval, &value_ull, &is_ht_unit);
 
 	/*
-	 * Don't refresh the sys caches in case the read time value didn't change.
+	 * Don't refresh the sys caches in case the read time value didn't change,
+	 * or when yb_read_time_skip_catalog is on: the catalog is then read as of
+	 * now whatever the value.
 	 */
-	bool		needs_syscaches_refresh = (yb_read_time != value_ull);
+	bool		needs_syscaches_refresh = (yb_read_time != value_ull &&
+										   !yb_read_time_skip_catalog);
 
 	yb_read_time = value_ull;
 	yb_is_read_time_ht = is_ht_unit;

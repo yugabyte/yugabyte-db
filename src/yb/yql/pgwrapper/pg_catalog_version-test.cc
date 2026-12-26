@@ -2098,6 +2098,29 @@ TEST_F(PgCatalogVersionTest, InvalMessageCatCacheRefreshTest) {
   VerifyCatCacheRefreshMetricsHelper(0 /* num_full_refreshes */, 2 /* num_delta_refreshes */);
 }
 
+// With yb_read_time_skip_catalog set, the catalog is read as of now whatever yb_read_time is, so
+// changing yb_read_time must not reload it.  The xCluster DDL queue handler sets and resets
+// yb_read_time on every ddl_queue read.
+TEST_F(PgCatalogVersionTest, NoCatCacheRefreshOnYbReadTimeChangeWithSkipCatalog) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1)"));
+  const auto read_time = ASSERT_RESULT(conn.FetchRow<PGUint64>(
+      "SELECT ((EXTRACT (EPOCH FROM CURRENT_TIMESTAMP))*1000000)::bigint"));
+  ASSERT_OK(conn.Execute("SET yb_read_time_skip_catalog = 1"));
+  ASSERT_OK(conn.Fetch("SELECT * FROM t"));
+
+  const auto refreshes_before = GetMetricValue(GetJsonMetrics(), "CatCacheRefresh");
+  ASSERT_GE(refreshes_before, 0);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK(conn.ExecuteFormat("SET yb_read_time TO $0", read_time));
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), 1);
+    ASSERT_OK(conn.Execute("SET yb_read_time = 0"));
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), 1);
+  }
+  ASSERT_EQ(GetMetricValue(GetJsonMetrics(), "CatCacheRefresh"), refreshes_before);
+}
+
 TEST_F(PgCatalogVersionTest, InvalMessageQueueOverflowTest) {
   RestartClusterWithInvalMessageEnabled(
       {"--ysql_max_invalidation_message_queue_size=3"});

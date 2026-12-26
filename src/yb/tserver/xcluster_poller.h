@@ -167,6 +167,7 @@ class XClusterPoller : public XClusterAsyncExecutor {
       EXCLUDES(data_mutex_);
   void VerifyApplyChangesResponse(XClusterOutputClientResponse response);
   void HandleApplyChangesResponse(XClusterOutputClientResponse response) EXCLUDES(data_mutex_);
+  void RetryDdlQueueAt(MonoTime retry_time, XClusterOutputClientResponse response);
   void UpdateSafeTime(HybridTime new_time);
   void InvalidateSafeTime();
   void UpdateSchemaVersionsForApply() EXCLUDES(schema_version_lock_);
@@ -178,6 +179,7 @@ class XClusterPoller : public XClusterAsyncExecutor {
   Status InitializeWaitState(const std::string& ts_uuid);
 
   void IncrementPollFailures();
+  int64_t NextDdlQueueRetryDelayMs(const Status& ddl_queue_status);
 
   const xcluster::ProducerTabletInfo producer_tablet_info_;
   const xcluster::ConsumerTabletInfo consumer_tablet_info_;
@@ -226,6 +228,8 @@ class XClusterPoller : public XClusterAsyncExecutor {
   std::atomic<bool> is_stream_paused_;
   std::atomic<uint32> poll_failures_ = 0;
   std::atomic<uint32> apply_failures_ = 0;
+  // Consecutive non-TryAgain failures of ddl_queue_handler_->ProcessGetChangesResponse.
+  std::atomic<uint32> ddl_queue_failures_ = 0;
   std::atomic<uint32> idle_polls_ = 0;
 
   bool processed_change_metadata_op_in_last_poll_ = false;

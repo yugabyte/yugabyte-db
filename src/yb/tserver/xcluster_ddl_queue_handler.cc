@@ -584,6 +584,7 @@ Status XClusterDDLQueueHandler::ExecuteCommittedDDLs() {
   auto ddl_in_flight_clearer =
       ScopeExit([this] { ddl_in_flight_.store(false, std::memory_order_release); });
 
+  TEST_SYNC_POINT("XClusterDDLQueueHandler::ExecuteCommittedDDLs");
   SCHECK(
       !FLAGS_TEST_xcluster_ddl_queue_handler_fail_at_start, InternalError,
       "Failing due to xcluster_ddl_queue_handler_fail_at_start");
@@ -995,8 +996,8 @@ XClusterDDLQueueHandler::GetRowsToProcess(const HybridTime& commit_time) {
   // commit time fails when the commit time is from before the restore created ddl_queue on the
   // target.  That is safe because the extension tables keep their definition and storage.
   // yb_disable_catalog_version_check is needed to SET yb_read_time in a multi-statement query
-  // since that runs as a transaction block.  Skipping the check is fine because a new yb_read_time
-  // reloads the catalog anyway.
+  // since that runs as a transaction block.  Skipping the check is fine because ddl_queue and
+  // replicated_ddls keep their definition.
   RETURN_NOT_OK(pg_conn_->ExecuteFormat(
       "RESET search_path; SET ROLE NONE; SET yb_disable_catalog_version_check = 1; "
       "SET yb_read_time TO '$0 ht'",
