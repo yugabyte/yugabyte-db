@@ -2354,35 +2354,45 @@ Status CatalogManager::CheckLocalHostInMasterAddresses() {
 Status CatalogManager::InitSysCatalogAsync() {
   LockGuard lock(mutex_);
 
-  // Optimistically try to load data from disk.
   Status s = sys_catalog_->Load(master_->fs_manager());
-  if (s.ok() || !s.IsNotFound()) { return s; }
-  LOG(INFO) << "Did not find previous SysCatalogTable data on disk. " << s;
+  if (s.ok()) {
+    if (sys_catalog_->IsTombstoned()) {
+      // We found a tombstone. Either a previous remote bootstrap failed or this
+      // replica's WAL position is no longer available. In either case (re-)try the
+      // remote bootstrap.
+      // In shell mode every lookup of the sys catalog tablet returns "not found" before
+      // touching the peer, so the only code that can reach it is remote bootstrap,
+      // which explicitly accepts a never-started peer and replaces it.
+      master_->SetShellMode(true);
+      tablet_exists_ = true;
+      LOG(WARNING) << "Starting master in shell mode on a tombstoned sys catalog.";
+    }
+    return s;
+  } else if (s.IsNotFound()) {
+    LOG(INFO) << "Did not find previous SysCatalogTable data on disk. " << s;
+    if (FLAGS_master_join_existing_universe ||
+        !master_->opts().AreMasterAddressesProvided()) {
+      // We unconditionally enter shell mode if master_join_existing_universe is true.
+      // Otherwise we determine whether or not master_addresses is empty to decide to enter shell
+      // mode.
+      master_->SetShellMode(true);
+      LOG(INFO) << "Starting master in shell mode.";
+      return Status::OK();
+    } else {
+      // master_join_existing_universe is false and master_addresses is set. This is how operators
+      // tell a set of master processes with empty on-disk state to create a new universe.
+      RETURN_NOT_OK(CheckLocalHostInMasterAddresses());
+      RETURN_NOT_OK_PREPEND(
+          sys_catalog_->CreateNew(master_->fs_manager()),
+          Format(
+              "Encountered errors during system catalog initialization:"
+              "\n\tError on Load: $0\n\tError on CreateNew: ",
+              s.ToString()));
 
-  // Given loading the system catalog failed with NotFound we must decide
-  // whether to enter shell mode in order to join an existing universe or to create a fresh, empty
-  // system catalog for a new universe.
-  if (FLAGS_master_join_existing_universe ||
-      !master_->opts().AreMasterAddressesProvided()) {
-    // We unconditionally enter shell mode if master_join_existing_universe is true.
-    // Otherwise we determine whether or not master_addresses is empty to decide to enter shell
-    // mode.
-    master_->SetShellMode(true);
-    LOG(INFO) << "Starting master in shell mode.";
-    return Status::OK();
+      return Status::OK();
+    }
   } else {
-    // master_join_existing_universe is false and master_addresses is set. This is how operators
-    // tell a set of master processes with empty on-disk state to create a new universe.
-
-    RETURN_NOT_OK(CheckLocalHostInMasterAddresses());
-    RETURN_NOT_OK_PREPEND(
-        sys_catalog_->CreateNew(master_->fs_manager()),
-        Format(
-            "Encountered errors during system catalog initialization:"
-            "\n\tError on Load: $0\n\tError on CreateNew: ",
-            s.ToString()));
-
-    return Status::OK();
+    return s;
   }
 }
 
@@ -14391,6 +14401,42 @@ Status CatalogManager::GoIntoShellMode() {
   LOG(INFO) << "Done going into shell mode.";
 
   return Status::OK();
+}
+
+void CatalogManager::ScheduleSysCatalogTombstone() {
+  if (sys_catalog_tombstone_scheduled_.exchange(true)) {
+    return;
+  }
+  auto status = async_task_pool_->SubmitFunc([this] { TombstoneSysCatalogAndCrash(); });
+  if (!status.ok()) {
+    // We failed to write the tombstone. We will try again on the next UpdateConsensus.
+    LOG(WARNING) << "Failed to schedule the tombstone of the lagging sys catalog: " << status;
+    sys_catalog_tombstone_scheduled_ = false;
+  }
+}
+
+void CatalogManager::TombstoneSysCatalogAndCrash() {
+  auto peer = tablet_peer();
+  auto consensus = peer->GetConsensus();
+  if (consensus.ok()) {
+    LOG_IF(FATAL, (*consensus)->role() == PeerRole::LEADER)
+        << "We only tombstone the system catalog on a follower that cannot recover "
+        << "without a remote bootstrap. Could not possibly become the leader. "
+        << "Impending data loss if we proceed.";
+  }
+
+  // No orderly shutdown: whatever made this master fall behind may hang that too. The durable
+  // tombstone is the whole handoff. The restarted process finds it, deletes the data and the log,
+  // and waits in shell mode for the leader to remote bootstrap it.
+  auto status = peer->tablet_metadata()->MarkTombstoned(peer->GetLatestLogEntryOpId());
+  if (!status.ok()) {
+    LOG(ERROR) << "Failed to tombstone the lagging sys catalog, will retry: " << status;
+    sys_catalog_tombstone_scheduled_ = false;
+    return;
+  }
+  LOG(FATAL) << "The master leader has garbage collected the log entries this master needs. "
+             << "Tombstoned the sys catalog; exiting to be restored by remote bootstrap after "
+             << "restart.";
 }
 
 Result<SysClusterConfigEntryPB> CatalogManager::GetClusterConfig() {

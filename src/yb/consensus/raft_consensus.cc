@@ -146,6 +146,13 @@ DEFINE_UNKNOWN_bool(evict_failed_followers, true,
             "follower_unavailable_considered_failed_sec");
 TAG_FLAG(evict_failed_followers, advanced);
 
+DEFINE_RUNTIME_bool(master_restart_lagging_follower_for_remote_bootstrap, false,
+    "Whether a master recovers a follower whose needed log entries the leader has garbage "
+    "collected. When true the leader tells such a follower, and the follower tombstones its copy "
+    "of the sys catalog and exits. Once restarted it keeps its uuid and its place in the Raft "
+    "config and the leader restores it by remote bootstrap. Set it on all masters. When false "
+    "such a follower stays as it is.");
+
 DEFINE_RUNTIME_bool(raft_monotonic_last_received_current_leader, true,
     "Whether a replica advances the last received op id from the current leader monotonically on "
     "fully-deduplicated requests, rather than only setting it once per term. Kill switch; a "
@@ -2310,6 +2317,61 @@ Result<RaftConsensus::UpdateReplicaResult> RaftConsensus::UpdateReplica(
 
   RETURN_NOT_OK(CheckLeaderRequestUnlocked(request_ptr, response, &deduped_req));
 
+  // A leader that sets log_floor_index could not read from its log the entries it believes this
+  // replica needs next (PeerMessageQueue::RequestForPeer). That belief can be out of date, most
+  // simply right after this replica has been remote bootstrapped, so the replica confirms it
+  // against its own committed index: whatever follows that must come from the leader. Such a
+  // request fails the log matching check, so it is handled before the error return below.
+  // INVALID_TERM means the sender is not our leader.
+  if (request.has_log_floor_index() && needs_remote_bootstrap_clbk_ &&
+      FLAGS_master_restart_lagging_follower_for_remote_bootstrap &&
+      request.log_floor_index() > state_->GetCommittedOpIdUnlocked().index + 1 &&
+      (!response->status().has_error() ||
+       response->status().error().code() != ConsensusErrorPB::INVALID_TERM)) {
+    // The callback discards this replica's data, so only take the word of a voter in the config
+    // this replica has committed.
+    const auto& committed_config = state_->GetCommittedConfigUnlocked();
+    const RaftPeerPB* caller = nullptr;
+    for (const auto& peer : committed_config.peers()) {
+      if (request.caller_uuid() == Slice(peer.permanent_uuid())) {
+        caller = &peer;
+        break;
+      }
+    }
+    if (caller && caller->member_type() == PeerMemberType::VOTER) {
+      // This process is about to be abandoned, so record what it knows about why it fell behind.
+      // Everything here is read under the lock already held.
+      YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 60)
+          << "Leader " << request.caller_uuid().ToBuffer() << " has garbage collected the log "
+          << "entries this replica needs, so it can only recover by remote bootstrap. Leader: "
+          << "term " << request.caller_term() << ", committed "
+          << OpId::FromPB(request.committed_op_id()) << ", request preceding op "
+          << OpId::FromPB(request.preceding_id()) << ", log floor " << request.log_floor_index()
+          << ". Leader's request answered with: "
+          << (response->status().has_error() ? AsString(response->status().error())
+                                             : std::string("no error"));
+      YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 60)
+          << "Lagging replica: term " << state_->GetCurrentTermUnlocked() << ", believed leader "
+          << state_->GetLeaderUuidUnlocked() << ", last received "
+          << state_->GetLastReceivedOpIdUnlocked() << ", last received from current leader "
+          << state_->GetLastReceivedOpIdCurLeaderUnlocked() << ", committed "
+          << state_->GetCommittedOpIdUnlocked() << ", last applied "
+          << state_->GetLastAppliedOpIdUnlocked() << ", last pending operation "
+          << state_->GetLastPendingOperationOpIdUnlocked() << ", last append "
+          << (last_append_time_ ? Format("$0 ago", MonoTime::Now() - last_append_time_)
+                                : std::string("never since this process started"));
+      needs_remote_bootstrap_clbk_();
+    } else {
+      YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 60)
+          << "Not acting on the log floor from leader " << request.caller_uuid().ToBuffer()
+          << ": "
+          << (caller ? Format("it is a $0, not a VOTER,",
+                              PeerMemberType_Name(caller->member_type()))
+                     : std::string("it is not"))
+          << " in this replica's committed config: " << committed_config.ShortDebugString();
+    }
+  }
+
   if (response->status().has_error()) {
     LOG_WITH_PREFIX(INFO)
         << "Returning from UpdateConsensus because of error: " << AsString(response->status());
@@ -2360,6 +2422,9 @@ Result<RaftConsensus::UpdateReplicaResult> RaftConsensus::UpdateReplica(
   // 3 - Enqueue the writes.
   auto last_from_leader = EnqueueWritesUnlocked(
       deduped_req, WriteEmpty(prev_committed_op_id != deduped_req.committed_op_id));
+  if (!deduped_req.messages.empty()) {
+    last_append_time_ = MonoTime::Now();
+  }
 
   if (PREDICT_FALSE(!deduped_req.messages.empty() &&
                     FLAGS_TEST_delay_update_consensus_before_mark_committed_ms != 0 &&

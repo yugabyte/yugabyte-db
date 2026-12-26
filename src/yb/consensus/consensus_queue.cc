@@ -83,8 +83,10 @@ DECLARE_uint64(rpc_max_message_size);
 DECLARE_uint64(consensus_max_batch_size_bytes);
 DECLARE_bool(enable_quiescent_tablets);
 DECLARE_bool(enable_wal_sync_on_consensus_update);
+DECLARE_bool(evict_failed_followers);
 DECLARE_int32(raft_heartbeat_interval_ms);
 DECLARE_double(leader_failure_max_missed_heartbeat_periods);
+DECLARE_bool(master_restart_lagging_follower_for_remote_bootstrap);
 
 DEFINE_RUNTIME_int32(follower_unavailable_considered_failed_sec, 900,
              "Seconds that a leader is unable to successfully heartbeat to a "
@@ -680,6 +682,7 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
   *needs_remote_bootstrap = false;
 
   request->clear_propagated_safe_time();
+  request->clear_log_floor_index();
 
   // If we've never communicated with the peer, we don't know what messages to send, so we'll send a
   // status-only request. If the peer has not responded to the point that our to_index == next_index
@@ -695,59 +698,71 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
         previously_sent_index, to_index, max_batch_size, uuid, log::ObeyMemoryLimit::kFalse);
 
     if (PREDICT_FALSE(!result.ok())) {
-      if (PREDICT_TRUE(result.status().IsNotFound())) {
-        std::string msg = Format("The logs necessary to catch up peer $0 have been "
-                                 "garbage collected. The follower will never be able "
-                                 "to catch up ($1)", uuid, result.status());
-        NotifyObserversOfFailedFollower(uuid, current_term, msg);
+      if (!result.status().IsNotFound()) {
+        return result.status();
       }
-      return result.status();
-    }
-
-    preceding_id = result->preceding_op;
-    // We use AddAllocated rather than copy, because we pin the log cache at the "all replicated"
-    // point. At some point we may want to allow partially loading (and not pinning) earlier
-    // messages. At that point we'll need to do something smarter here, like copy or ref-count.
-    for (const auto& msg : result->messages) {
-      request->mutable_ops()->push_back_ref(msg.get());
-    }
-
-    {
-      LockGuard lock(queue_lock_);
-      auto peer = FindPtrOrNull(peers_map_, uuid);
-      if (PREDICT_FALSE(peer == nullptr)) {
-        return STATUS(NotFound, "Peer not tracked.");
+      std::string msg = Format("The logs necessary to catch up peer $0 have been "
+                               "garbage collected. The follower will never be able "
+                               "to catch up ($1)", uuid, result.status());
+      NotifyObserversOfFailedFollower(uuid, current_term, msg);
+      // A failed follower that is evicted gets replaced. One that is not (a master) stays in the
+      // config forever, so tell it to recover by itself: send a status-only request carrying
+      // log_floor_index, on every heartbeat, so that a peer that was unreachable hears it whenever
+      // it comes back. preceding_id stays at last_appended, as on the backoff path, so the peer
+      // answers PRECEDING_ENTRY_DIDNT_MATCH and commits nothing.
+      auto log_floor_index = log_cache_.earliest_op_index();
+      if (FLAGS_evict_failed_followers ||
+          !FLAGS_master_restart_lagging_follower_for_remote_bootstrap || !log_floor_index.ok()) {
+        return result.status();
+      }
+      request->set_log_floor_index(*log_floor_index);
+    } else {
+      preceding_id = result->preceding_op;
+      // We use AddAllocated rather than copy, because we pin the log cache at the "all replicated"
+      // point. At some point we may want to allow partially loading (and not pinning) earlier
+      // messages. At that point we'll need to do something smarter here, like copy or ref-count.
+      for (const auto& msg : result->messages) {
+        request->mutable_ops()->push_back_ref(msg.get());
       }
 
-      // The committed op id is capped below, see max_allowed_committed_op_id.
-      peer->last_sent_committed_idx = std::min(
-          peer->last_sent_committed_idx, LastOpIdAfterRequest(*request, preceding_id).index);
-      peer->last_num_messages_sent = result->messages.size();
-      if (batch_reaches_majority_replicated &&
-          queue_state_.majority_replicated_op_id.is_valid_not_empty()) {
-        const auto majority_index = queue_state_.majority_replicated_op_id.index;
-        int64_t index_after_batch;
-        if (!request->ops().empty()) {
-          index_after_batch = request->ops().rbegin()->id().index();
-        } else {
-          index_after_batch = peer->last_received.index;
+      {
+        LockGuard lock(queue_lock_);
+        auto peer = FindPtrOrNull(peers_map_, uuid);
+        if (PREDICT_FALSE(peer == nullptr)) {
+          return STATUS(NotFound, "Peer not tracked.");
         }
-        *batch_reaches_majority_replicated =
-            majority_index > 0 && index_after_batch >= majority_index;
+
+        // The committed op id is capped below, see max_allowed_committed_op_id.
+        peer->last_sent_committed_idx = std::min(
+            peer->last_sent_committed_idx, LastOpIdAfterRequest(*request, preceding_id).index);
+        peer->last_num_messages_sent = result->messages.size();
+        if (batch_reaches_majority_replicated &&
+            queue_state_.majority_replicated_op_id.is_valid_not_empty()) {
+          const auto majority_index = queue_state_.majority_replicated_op_id.index;
+          int64_t index_after_batch;
+          if (!request->ops().empty()) {
+            index_after_batch = request->ops().rbegin()->id().index();
+          } else {
+            index_after_batch = peer->last_received.index;
+          }
+          *batch_reaches_majority_replicated =
+              majority_index > 0 && index_after_batch >= majority_index;
+        }
       }
-    }
 
-    ScopedTrackedConsumption consumption;
-    if (result->read_from_disk_size) {
-      consumption = ScopedTrackedConsumption(operations_mem_tracker_, result->read_from_disk_size);
-    }
-    *msgs_holder = LWReplicateMsgsHolder(std::move(result->messages), std::move(consumption));
+      ScopedTrackedConsumption consumption;
+      if (result->read_from_disk_size) {
+        consumption =
+            ScopedTrackedConsumption(operations_mem_tracker_, result->read_from_disk_size);
+      }
+      *msgs_holder = LWReplicateMsgsHolder(std::move(result->messages), std::move(consumption));
 
-    if (propagated_safe_time &&
-        !result->have_more_messages &&
-        num_log_ops_to_send == kSendUnboundedLogOps) {
-      // Get the current local safe time on the leader and propagate it to the follower.
-      request->set_propagated_safe_time(propagated_safe_time.ToUint64());
+      if (propagated_safe_time &&
+          !result->have_more_messages &&
+          num_log_ops_to_send == kSendUnboundedLogOps) {
+        // Get the current local safe time on the leader and propagate it to the follower.
+        request->set_propagated_safe_time(propagated_safe_time.ToUint64());
+      }
     }
   }
 

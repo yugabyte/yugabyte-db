@@ -33,6 +33,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -147,6 +148,14 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   // Set the per-database cgroup on consensus tokens/strands for per-DB cgroup mode.
   void SetPerDbCgroup(Cgroup* cgroup);
+
+  // Sets a callback to run, while master_restart_lagging_follower_for_remote_bootstrap is set, on
+  // every request in which a voter tells this replica that the log entries it needs have been
+  // garbage collected. Must be set before Start(). The callback runs on the RPC thread with the
+  // ReplicaState lock held, so it must not block or call into consensus.
+  void SetNeedsRemoteBootstrapCallback(std::function<void()> callback) {
+    needs_remote_bootstrap_clbk_ = std::move(callback);
+  }
 
   virtual Status Start(const ConsensusBootstrapInfo& info) override;
 
@@ -854,6 +863,12 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   std::atomic<int> failed_elections_since_stable_leader_{0};
 
   const Callback<void(std::shared_ptr<StateChangeContext> context)> mark_dirty_clbk_;
+
+  std::function<void()> needs_remote_bootstrap_clbk_;
+
+  // Kept for the lagging-replica warning. Written and read only in UpdateReplica, under the
+  // ReplicaState lock.
+  MonoTime last_append_time_;
 
   // Lock ordering note: If both this lock and the ReplicaState lock are to be
   // taken, this lock must be taken first.

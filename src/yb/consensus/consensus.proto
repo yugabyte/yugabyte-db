@@ -369,6 +369,12 @@ message ConsensusRequestPB {
 
   // The leader and all peers it tracks fsynced this operation, with all operations before it.
   optional OpIdPB all_durable_op_id = 14;
+
+  // The lowest op index the leader can still read from its log. Set only by a leader that does not
+  // evict failed followers, when it could not read the entries it believes this follower needs
+  // next. A follower whose committed index is below log_floor_index - 1 can never catch up by
+  // replication and can only recover by remote bootstrap.
+  optional int64 log_floor_index = 15;
 }
 
 message ConsensusResponsePB {
