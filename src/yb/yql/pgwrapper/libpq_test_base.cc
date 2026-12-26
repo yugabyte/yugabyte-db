@@ -224,9 +224,8 @@ void LibPqTestBase::SerializableColoringHelper(int min_duration_seconds) {
 
         auto rows_res = connection.FetchRows<int32_t, int32_t>("SELECT * FROM t");
         if (!rows_res.ok()) {
-          // res will have failed status here for conflicting transactions as long as we are using
-          // fail-on-conflict concurrency control. Hence, this test runs with wait-on-conflict
-          // disabled.
+          // res will have failed status here for conflicting transactions if we are using
+          // fail-on-conflict concurrency control.
           ASSERT_TRUE(HasTransactionError(rows_res.status())) << rows_res.status();
           return;
         }

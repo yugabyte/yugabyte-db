@@ -13,7 +13,6 @@
 
 package org.yb.pgsql;
 
-import org.apache.commons.lang3.StringUtils;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.slf4j.Logger;
@@ -63,64 +62,12 @@ public class TestPgExplicitLocks extends BasePgSQLTest {
     return flagMap;
   }
 
-  @Test
-  public void testTxnPriorities() throws Exception {
-    // This test relies on FOR UPDATE being assigned the high txn priority band. That logic doesn't
-    // hold with concurrent DDL, because the priority is latched by the object lock/ catalog
-    // read RPCs that are sent before the row lock RPC, i.e. while the row mark is still absent.
-    // So, run just this test in the legacy mode.
-    Map<String, String> masterFlags = new HashMap<>();
-    toggleDDLMode(masterFlags, /* useLegacy */ true);
-    Map<String, String> tserverFlags = new HashMap<>();
-    toggleDDLMode(tserverFlags, /* useLegacy */ true);
-
-    // addCommonTServerFlags() overwrites the value set in getTServerFlags(), so repeat
-    // skip_prefix_locks here.
-    tserverFlags.put("allowed_preview_flags_csv", "skip_prefix_locks");
-    restartClusterWithFlags(masterFlags, tserverFlags);
-    // The following tests in this class should run with the default flags again.
-    markClusterNeedsRecreation();
-
-    setupSimpleTable("explicitlocks");
-    Connection c1 = getConnectionBuilder().connect();
-    Connection c2 = getConnectionBuilder().connect();
-
-    Statement s1 = c1.createStatement();
-    Statement s2 = c2.createStatement();
-
-    try {
-      String query = "begin transaction isolation level serializable";
-      s1.execute(query);
-      query = "select * from explicitlocks where h=0 and r=0 for update";
-      s1.execute(query);
-    } catch (PSQLException ex) {
-      LOG.error("Unexpected exception:", ex);
-      throw ex;
-    }
-
-    boolean conflict_occurred = false;
-    try {
-      String query = "update explicitlocks set vi=5 where h=0 and r=0";
-      s2.execute(query);
-    } catch (PSQLException ex) {
-      if (ex.getMessage().contains("could not serialize access due to concurrent update")) {
-        assertTrue(ex.getMessage().contains("conflicts with higher priority transaction"));
-        LOG.info("Conflict ERROR");
-        conflict_occurred = true;
-      }
-    }
-    assertEquals(conflict_occurred, true);
-    LOG.info("Done with the test");
-  }
-
   private class ParallelQueryRunner {
     private Statement stmts[];
 
     ParallelQueryRunner(Statement s1, Statement s2) throws SQLException {
       stmts = new Statement[]{s1, s2};
       runOnBoth("SET yb_max_query_layer_retries = 0");
-      stmts[0].execute("SET yb_transaction_priority_lower_bound = 0.5");
-      stmts[1].execute("SET yb_transaction_priority_upper_bound = 0.1");
     }
 
     Pair<Integer, Integer> runWithConflict(String query1, String query2) throws SQLException {
@@ -138,9 +85,8 @@ public class TestPgExplicitLocks extends BasePgSQLTest {
       int first = stmts[0].getUpdateCount();
       int second = 0;
       if (conflict_expected) {
-        runInvalidQuery(stmts[1], query2, true,
-          "could not serialize access due to concurrent update",
-          "conflicts with higher priority transaction");
+        runInvalidQuery(stmts[1], query2,
+          "could not serialize access due to concurrent update");
         stmts[0].execute("COMMIT");
         stmts[1].execute("ROLLBACK");
       } else {
@@ -468,92 +414,6 @@ public class TestPgExplicitLocks extends BasePgSQLTest {
     flagMap.put("ysql_enable_packed_row", "true");
     restartClusterWithFlags(Collections.emptyMap(), flagMap);
     testLocksIsolationLevel(IsolationLevel.REPEATABLE_READ, /*skip_prefix_locks=*/ true);
-  }
-
-  @Test
-  public void testNoWait() throws Exception {
-    ConnectionBuilder builder = getConnectionBuilder();
-    try (Connection conn1 = builder.connect();
-         Connection conn2 = builder.connect();
-         Statement stmt1 = conn1.createStatement();
-         Statement stmt2 = conn2.createStatement();
-         Connection extraConn = builder.connect();
-         Statement extraStmt = extraConn.createStatement()) {
-      extraStmt.execute("CREATE TABLE test (k INT PRIMARY KEY, v INT)");
-      extraStmt.execute("INSERT INTO test VALUES (1, 1)");
-
-      // The below SELECT is done so that catalog reads are done before the NOWAIT statement. This
-      // helps us accurately measure the number of read rpcs performed during the NOWAIT query for a
-      // later assertion.
-      //
-      // The sleep is added to ensure that the cache refresh is complete before we measure
-      // the number of read rpcs.
-      stmt2.execute("SELECT * FROM test");
-      Thread.sleep(2000);
-
-      // Case 1: for REPEATABLE READ (not fully supported yet as explained below).
-
-      // This test uses 2 txns which can be assigned random priorities. Txn1 does just a SELECT FOR
-      // UPDATE. Txn2 later does the same but with the NOWAIT clause. There are 2 possible outcomes
-      // based on whether txn2 is assigned higher or lower priority than txn1:
-      //   1. Txn2 has higher priority: txn1 is aborted.
-      //   2. Txn2 has lower priority: txn2 is aborted.
-      //
-      // TODO(Piyush): The semantics of NOWAIT require that txn2 is aborted always. The statement in
-      // with NOWAIT should not kill other txns. So, the semantics of case 1 above need to be fixed.
-      //
-      // Since only case (2) works as of now, we need to ensure that txn2 has lower priority.
-      stmt1.execute("SET yb_transaction_priority_lower_bound = 0.5");
-      stmt2.execute("SET yb_transaction_priority_upper_bound = 0.4");
-
-      stmt1.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-      stmt2.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-      stmt1.execute("SELECT * FROM test WHERE k=1 FOR UPDATE");
-
-      Long read_count_before = getTServerMetric(
-        "handler_latency_yb_tserver_TabletServerService_Read").count;
-      LOG.info("read_count_before=" + read_count_before);
-      try {
-        stmt2.execute("SELECT * FROM test WHERE k=1 FOR UPDATE NOWAIT");
-        assertTrue("Should not reach here since the statement is supposed to fail", false);
-      } catch (SQLException e) {
-        // If txn2 had a lower priority than txn1, instead of attempting retries for
-        // yb_max_query_layer_retries, it would fail immediately due to the NOWAIT clause with the
-        // appropriate message.
-        assertTrue(StringUtils.containsIgnoreCase(e.getMessage(),
-          "ERROR: could not obtain lock on row in relation \"test\""));
-
-        // Assert that we failed immediately without retrying at all. This is done by ensuring that
-        // we make only 2 read rpc call to tservers - one for reading the tuple and one for locking
-        // the row.
-        Long read_count_after = getTServerMetric(
-          "handler_latency_yb_tserver_TabletServerService_Read").count;
-        LOG.info("read_count_after=" + read_count_after);
-        assertTrue((read_count_after - read_count_before) == 2);
-        stmt1.execute("COMMIT");
-        stmt2.execute("ROLLBACK");
-      }
-
-      // Case 2: for READ COMMITTED isolation.
-      // All txns use the same priority in this isolation level.
-      stmt1.execute("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED");
-      stmt2.execute("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED");
-      stmt1.execute("SELECT * FROM test WHERE k=1 FOR UPDATE");
-
-      read_count_before = getTServerMetric(
-        "handler_latency_yb_tserver_TabletServerService_Read").count;
-      LOG.info("read_count_before=" + read_count_before);
-      runInvalidQuery(stmt2, "SELECT * FROM test WHERE k=1 FOR UPDATE NOWAIT",
-        "ERROR: could not obtain lock on row in relation \"test\"");
-
-      // Assert that we failed immediately without retrying at all.
-      Long read_count_after = getTServerMetric(
-          "handler_latency_yb_tserver_TabletServerService_Read").count;
-        LOG.info("read_count_after=" + read_count_after);
-      assertTrue((read_count_after - read_count_before) == 2);
-      stmt1.execute("COMMIT");
-      stmt2.execute("ROLLBACK");
-    }
   }
 
   private Row countRowLocks(Statement stmt, String tableName) throws Exception {

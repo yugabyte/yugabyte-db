@@ -497,19 +497,11 @@ message PartitionPB {
 // NOTE: WAIT_ERROR implies no-wait semantics in Postgres i.e., if a conflicting lock is held,
 // fail self's transaction. However, in YSQL, the WAIT_ERROR enum maps to the Fail-on-Conflict
 // conflict management policy (where we may fail other transactions depending on priority, as
-// described in conflict_resolution.h). It doesn't map to no-wait semantics because they aren't yet
-// supported by docdb.
+// described in conflict_resolution.h). docdb has no separate no-wait policy.
 //
-// But, note that NOWAIT clause is supported for READ COMMITTED isolation level when no other
-// isolation's transactions are active. YSQL acheives that without relying on no-wait semantics from
-// the tserver. This is done by leveraging the fact that the Fail-on-Conflict policy for read
-// committed transactions are effectively no-wait semantics because all read committed transactions
-// have the same kHighest priority.
-//
-// TODO(concurrency-control):
-//   When NOWAIT support is to be extended for REPEATABLE READ and SERIALIZABLE isolation level, we
-//   would require using WAIT_ERROR to rightly mean the no-wait policy and another enum to represent
-//   the Fail-on-Conflict policy.
+// YSQL still gets no-wait semantics for the NOWAIT clause out of Fail-on-Conflict because all YSQL
+// transactions have the same priority (see PgTxnManager::GetTxnPriorityRequirement), and the
+// incoming transaction fails on a priority tie.
 //
 // YSQL specifies WaitPolicy explicitly only for reads via PgsqlReadRequestPB that take explicit
 // row-level locks.
