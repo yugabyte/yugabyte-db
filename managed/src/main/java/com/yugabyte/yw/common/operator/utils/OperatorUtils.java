@@ -15,6 +15,7 @@ import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.KubernetesManagerFactory;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.ReleaseManager.ReleaseMetadata;
 import com.yugabyte.yw.common.Util;
@@ -54,6 +55,7 @@ import com.yugabyte.yw.forms.DrConfigReplaceReplicaForm;
 import com.yugabyte.yw.forms.DrConfigRestartForm;
 import com.yugabyte.yw.forms.DrConfigSetDatabasesForm;
 import com.yugabyte.yw.forms.DrConfigSwitchoverForm;
+import com.yugabyte.yw.forms.EnableNodeToNodeClientCertsParams;
 import com.yugabyte.yw.forms.EncryptionAtRestConfig;
 import com.yugabyte.yw.forms.KubernetesGFlagsUpgradeParams;
 import com.yugabyte.yw.forms.KubernetesOverridesUpgradeParams;
@@ -1237,6 +1239,11 @@ public class OperatorUtils {
     log.trace("certificate mismatch: {}", mismatch);
     mismatch = mismatch || shouldToggleTls(currentUserIntent, ybUniverse);
     log.trace("tls parameters mismatch: {}", mismatch);
+    mismatch =
+        mismatch
+            || (shouldEnableNodeToNodeClientCerts(currentUserIntent, ybUniverse)
+                && isEligibleForNodeToNodeClientCerts(u));
+    log.trace("node-to-node client certs mismatch: {}", mismatch);
     mismatch = mismatch || shouldUpdateEncryptionAtRest(u, ybUniverse);
     log.trace("encryption at rest mismatch: {}", mismatch);
     mismatch = mismatch || shouldUpdateTelemetry(u, ybUniverse);
@@ -1784,6 +1791,28 @@ public class OperatorUtils {
             != ybUniverse.getSpec().getEnableNodeToNodeEncrypt()
         || currentUserIntent.enableClientToNodeEncrypt
             != ybUniverse.getSpec().getEnableClientToNodeEncrypt();
+  }
+
+  // Only off to on: the CRD rejects turning it off.
+  public boolean shouldEnableNodeToNodeClientCerts(
+      UserIntent currentUserIntent, YBUniverse ybUniverse) {
+    return !currentUserIntent.useNodeToNodeClientCerts
+        && Boolean.TRUE.equals(ybUniverse.getSpec().getUseNodeToNodeClientCerts());
+  }
+
+  // An ineligible universe isn't a mismatch, so a CR edit doesn't queue an update that can't run.
+  // Each reconcile checks again, and the reconciler reports the reason when another change runs.
+  private boolean isEligibleForNodeToNodeClientCerts(Universe u) {
+    try {
+      EnableNodeToNodeClientCertsParams.validateEligible(u);
+      return true;
+    } catch (PlatformServiceException e) {
+      log.warn(
+          "Not enabling node-to-node client certificates on universe {}: {}",
+          u.getName(),
+          e.getMessage());
+      return false;
+    }
   }
 
   /*--- Backup and Scheduled backup helper methods ---*/
