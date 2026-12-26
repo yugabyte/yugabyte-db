@@ -513,10 +513,10 @@ are read one row at a time. A row a lookup doesn't find is reported as missing a
 skipped, as without batching; the absence is cached for the window, and the batch continues.
 
 The batch has one REPEATABLE READ read point, taken when its local transaction starts. An UPDATE
-or DELETE misses a row a local session committed after that point, but only if the batch had
-already read that tablet; otherwise the read raises "Restart read required", and the batch is
-retried and applies the change. Windows read at the same read point, so they don't widen the race
-(limitation 15).
+or DELETE misses a row a local session committed after that point. The one exception is a commit
+within `max_clock_skew_usec` (500 ms by default) of the read point, on a tablet the batch first
+reads after it: that read raises "Restart read required", and the batch is retried and applies the
+change. Windows read at the same read point, so they don't widen the race (limitation 15).
 
 A buffered failure is logged and the worker exits. Every worker applies its first transaction
 unbuffered, so a real conflict reports from its change, and its batches then grow 1, 2, 4, … up to
@@ -764,9 +764,8 @@ subscription, the table and the universe.
 origin advance, so 3.1 and 3.2 hold per batch and G3's argument is unchanged. While a batch is open
 its transactions are pending, so `flush` stays at the last closed batch, and a keepalive is taken
 only between batches. Grouping does change some apply semantics; the most serious is that an
-UPDATE or DELETE can miss a row that a local session committed after the batch's read point, if the
-batch had already read that tablet, which is then
-reported as missing and skipped, as an unbatched miss is. The full list is in
+UPDATE or DELETE can miss a row that a local session committed after the batch's read point, which
+is then reported as missing and skipped, as an unbatched miss is. The full list is in
 [apply-batching-semantics](yb-logical-replication-apply-batching-semantics.md).
 
 **Pull mode.** A peek always starts at the slot's confirmed position, so START_REPLICATION's
@@ -987,9 +986,9 @@ Known failing tests:
     `delete_missing` as upstream does ([Invariant 2.2](#g2-a-change-is-applied-as-upstream-would-apply-it)).
     A buffered transaction, and so a batch, has one read point, so the window grows from one
     change's lookup to the transaction's age, and with batching to the batch's: up to
-    `max_delay_ms` plus one remote transaction. This happens only when the batch had already read
-    that tablet; otherwise YB's read restart retries the batch. Lookup windows read at the same
-    read point and don't widen it. Locking missed keys at commit (`yb_lock_missed_row`) is kept for
+    `max_delay_ms` plus one remote transaction. YB's read restart retries the batch only for a
+    row committed within `max_clock_skew_usec` of the read point, on a tablet not read before
+    that. Lookup windows read at the same read point and don't widen it. Locking missed keys at commit (`yb_lock_missed_row`) is kept for
     a separate PR: branch `feature-stack/yb-logical-replication/09b-missed-row-lock` on the
     devserver, written on the old layer 6's lookup runs, to be redone on lookup windows.
 
