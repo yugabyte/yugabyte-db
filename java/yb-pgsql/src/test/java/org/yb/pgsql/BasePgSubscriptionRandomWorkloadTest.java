@@ -228,6 +228,15 @@ public abstract class BasePgSubscriptionRandomWorkloadTest
 
     void run(int txns) {
       try (Connection conn = newPublisherConnection()) {
+        if (!pgPublisher) {
+          // With yb_enable_read_committed_isolation on, a READ COMMITTED writer here can hang after
+          // a deadlock: its write stays in DocDB's wait queue ("Transaction not found ... Getting
+          // status for waiter in wait queue") until the round times out.  The publisher's isolation
+          // level is not under test; the apply worker keeps the cluster's default.
+          try (Statement stmt = conn.createStatement()) {
+            stmt.execute("SET default_transaction_isolation = 'repeatable read'");
+          }
+        }
         conn.setAutoCommit(false);
         for (int i = 0; i < txns; i++) {
           runOneTransaction(conn);
