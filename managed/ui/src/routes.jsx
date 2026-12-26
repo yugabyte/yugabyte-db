@@ -1,7 +1,7 @@
 // Copyright (c) YugabyteDB, Inc.
 
 import Cookies from 'js-cookie';
-import { Route, IndexRoute, browserHistory } from 'react-router';
+import { Route, IndexRoute, Redirect, browserHistory } from 'react-router';
 import _ from 'lodash';
 import axios from 'axios';
 
@@ -29,12 +29,11 @@ import { NodeAgent } from './pages/NodeAgent';
 import TableDetail from './pages/TableDetail';
 import Help from './pages/Help';
 import Profile from './pages/Profile';
-import YugawareLogs from './pages/YugawareLogs';
-import Releases from './pages/Releases';
 import { isDefinedNotNull, isNullOrEmpty, objToQueryParams } from './utils/ObjectUtils';
 import { Administration } from './pages/Administration';
 import ToggleFeaturesInTest from './pages/ToggleFeaturesInTest';
 import { testFeatureFlagsLocalStorageKey } from './reducers/feature';
+import { AdminRoute } from '@app/redesign/features/global-header/adminRoutes';
 import { resetTourProgress } from '@app/redesign/features-v2/onboarding/universe-revamp/tour-progress';
 import { Replication } from './pages/Replication';
 import UniverseNewView from './pages/UniverseNewView';
@@ -322,8 +321,8 @@ export default (store) => {
         <Route path="/help" component={Help} />
         <Route path="/profile" component={Profile} />
         <Route path="/profile/:tab" component={Profile} />
-        <Route path="/logs" component={YugawareLogs} />
-        <Route path="/releases" component={Releases} />
+        <Redirect from="/logs" to={AdminRoute.PLATFORM_LOGS} />
+        <Redirect from="/releases" to={AdminRoute.RELEASES} />
         <Route path="/admin" component={Administration}>
           <Route path="/admin/:tab" component={Administration} />
           <Route path="/admin/:tab/:section" component={Administration} />

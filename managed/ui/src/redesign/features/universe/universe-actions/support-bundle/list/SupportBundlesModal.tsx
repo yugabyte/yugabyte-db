@@ -2,15 +2,17 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { mui, yba, YBPagination } from '@yugabyte-ui-library/core';
 
-import { getSupportBundlePermissions } from '@app/redesign/features/rbac/ApiAndUserPermMapping';
 import { RbacValidator } from '@app/redesign/features/rbac/common/RbacApiPermValidator';
 import {
   PaginationSpecDirection,
   SupportBundle
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import IdeaIcon from '@app/redesign/assets/approved/idea.svg';
+import InfoIcon from '@app/redesign/assets/approved/info.svg';
 
 import { useSupportBundleList } from '../hooks/useSupportBundles';
+import { isSupportBundleRunning } from '../model/bundleDisplay';
+import { getSupportBundleAccess } from '../supportBundleAccess';
 import { SUPPORT_BUNDLE_PAGE_SIZE } from '../supportBundleApi';
 import { DeleteSupportBundleModal } from './DeleteSupportBundleModal';
 import { SupportBundlesEmptyState } from './SupportBundlesEmptyState';
@@ -20,24 +22,27 @@ const { Box, Typography, CircularProgress } = mui;
 const { YBModal, YBButton } = yba;
 
 const TRANSLATION_KEY_PREFIX = 'universeActions.supportBundleV2';
-const PERMISSIONS = getSupportBundlePermissions(true);
 
 interface SupportBundlesModalProps {
-  universeUuid: string;
+  /** Null for YBA platform log bundles. */
+  universeUuid: string | null;
   onClose: () => void;
   /** Opens the create flow; Create is disabled until a handler is given. */
   onCreateBundle?: () => void;
   onShareBundle: (bundle: SupportBundle) => void;
+  onBundleDeleted?: (bundleUuid: string) => void;
 }
 
 export const SupportBundlesModal = ({
   universeUuid,
   onClose,
   onCreateBundle,
-  onShareBundle
+  onShareBundle,
+  onBundleDeleted
 }: SupportBundlesModalProps) => {
   const { t } = useTranslation('translation', { keyPrefix: TRANSLATION_KEY_PREFIX });
   const { t: tCommon } = useTranslation('translation', { keyPrefix: 'common' });
+  const context = universeUuid ? undefined : 'platform';
   // Zero-based; YBPagination is one-based.
   const [page, setPage] = useState(0);
   const [direction, setDirection] = useState<PaginationSpecDirection>(PaginationSpecDirection.DESC);
@@ -67,7 +72,7 @@ export const SupportBundlesModal = ({
     if (listQuery.isError && !listQuery.data) {
       return (
         <Typography variant="body2" color="error" padding={3} textAlign="center">
-          {t('list.loadFailed')}
+          {t('list.loadFailed', { context })}
         </Typography>
       );
     }
@@ -89,7 +94,7 @@ export const SupportBundlesModal = ({
           </Typography>
           <RbacValidator
             isControl
-            accessRequiredOn={{ ...PERMISSIONS.create, onResource: { UNIVERSE: universeUuid } }}
+            accessRequiredOn={getSupportBundleAccess(universeUuid).create}
             popOverOverrides={{ zIndex: 100000 }}
           >
             <YBButton
@@ -142,13 +147,22 @@ export const SupportBundlesModal = ({
       <YBModal
         open
         onClose={onClose}
-        title={t('list.title')}
+        title={t('list.title', { context })}
         cancelLabel={tCommon('close')}
         cancelTestId="SupportBundlesModal-Close"
         size="xl"
         overrideWidth={944}
         overrideHeight="fit-content"
         titleSeparator
+        actionsInfo={
+          !universeUuid &&
+          bundles.some(isSupportBundleRunning) && (
+            <Box display="flex" alignItems="center" gap={0.5} color="grey.700">
+              <InfoIcon width={20} height={20} />
+              <Typography variant="body2">{t('list.runsInBackground')}</Typography>
+            </Box>
+          )
+        }
         dialogContentProps={{ sx: { padding: '0 !important' } }}
       >
         {renderBody()}
@@ -157,6 +171,7 @@ export const SupportBundlesModal = ({
         universeUuid={universeUuid}
         bundle={bundleToDelete}
         onClose={() => setBundleToDelete(null)}
+        onDeleted={onBundleDeleted}
       />
     </>
   );

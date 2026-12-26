@@ -136,9 +136,6 @@ const YugawareLogs = ({ currentCustomer, yugawareLogs, getLogs, logError, fetchU
 
   return (
     <div className="yugaware-logs">
-      <h2 className="content-title">
-        <b>Platform logs</b>
-      </h2>
       <Row>
         <Col lg={3}>
           <YBLabel label="Universe to filter">
