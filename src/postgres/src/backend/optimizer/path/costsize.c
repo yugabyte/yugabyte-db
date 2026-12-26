@@ -9088,6 +9088,10 @@ yb_get_non_pushable_attnums(IndexOptInfo *index)
  * and adds the derived stream clauses of a merge scan, so the two proofs can
  * differ for an OR clause whose proof needs one of those clauses.
  *
+ * yb_or_arm_is_in_clauses() is tried before the proof.  It returns true only
+ * where the proof would succeed, so trying it first does not change the
+ * result.
+ *
  * qual_clauses is a list of RestrictInfos and is modified in place.
  * indexclauses is a list of IndexClauses.
  */
@@ -9104,14 +9108,15 @@ yb_remove_or_quals_implied_by_indexclauses(List *qual_clauses,
 
 		/* predicate_implied_by() assumes its first input is immutable */
 		if (!restriction_is_or_clause(rinfo) ||
-			contain_mutable_functions((Node *) rinfo->clause))
+			yb_rinfo_contains_mutable_functions(rinfo))
 			continue;
 
 		if (indexquals == NIL)
 			indexquals =
 				get_actual_clauses(get_quals_from_indexclauses(indexclauses));
 
-		if (predicate_implied_by(list_make1(rinfo->clause), indexquals, false))
+		if (yb_or_arm_is_in_clauses(rinfo, indexquals) ||
+			predicate_implied_by(list_make1(rinfo->clause), indexquals, false))
 			qual_clauses = foreach_delete_current(qual_clauses, lc);
 	}
 
@@ -11802,8 +11807,19 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 			continue;			/* we may drop pseudoconstants here */
 		if (list_member(indexquals, clause))
 			continue;			/* simple duplicate */
-		if (!contain_mutable_functions(clause) &&
-			predicate_implied_by(list_make1(clause), indexquals, false))
+
+		/*
+		 * Try yb_or_arm_is_in_clauses() before the proof.  It finds an arm
+		 * when bitmapqual is an IndexPath or a BitmapAndPath that
+		 * choose_bitmap_and() costs for one arm of an OR clause and its index
+		 * conditions include every condition of that arm.  For a
+		 * BitmapOrPath, yb_get_bitmap_index_quals() returns one expression
+		 * that combines the conditions of all the inputs, so
+		 * yb_or_arm_is_in_clauses() finds no arm and the proof decides.
+		 */
+		if (!yb_rinfo_contains_mutable_functions(rinfo) &&
+			(yb_or_arm_is_in_clauses(rinfo, indexquals) ||
+			 predicate_implied_by(list_make1(clause), indexquals, false)))
 			continue;			/* provably implied by indexquals */
 		non_index_clauses = lappend(non_index_clauses, rinfo);
 	}

@@ -512,6 +512,17 @@ adjust_appendrel_attrs_mutator(Node *node,
 									context);
 
 		/*
+		 * YB: Reset yb_has_mutable, because a UNION ALL member's
+		 * expression for a parent column can contain a mutable function (see
+		 * AppendRelInfo.translated_vars).  Unlike yb_has_mutable,
+		 * has_volatile stays valid: the planner does not pull up a member
+		 * whose target list has a volatile function (see
+		 * is_simple_subquery()), so the translation never adds a volatile
+		 * function.
+		 */
+		newinfo->yb_has_mutable = YB_MUTABILITY_UNKNOWN;
+
+		/*
 		 * Reset cached derivative fields, since these might need to have
 		 * different values when considering the child relation.  Note we
 		 * don't reset left_ec/right_ec: each child variable is implicitly
