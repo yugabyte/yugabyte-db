@@ -8,6 +8,7 @@
 #
 # https://github.com/YugaByte/yugabyte-db/blob/master/licenses/POLYFORM-FREE-TRIAL-LICENSE-1.0.0.txt
 
+import base64
 import json
 import logging
 import socket
@@ -29,6 +30,10 @@ class AzureCloud(AbstractCloud):
     """
     BASE_INSTANCE_METADATA_API = "http://169.254.169.254/metadata/instance?api-version="
     API_VERSION = "2021-02-01"
+    # Without a client_id, IMDS answers for the VM's system-assigned identity or, if it has none,
+    # for its only user-assigned identity.
+    IDENTITY_TOKEN_API = ("http://169.254.169.254/metadata/identity/oauth2/token"
+                          "?api-version=2018-02-01&resource=https://management.azure.com/")
     METADATA_API_TIMEOUT_SECONDS = 3
 
     def __init__(self):
@@ -338,13 +343,54 @@ class AzureCloud(AbstractCloud):
             # If authentication fails return False
             return False
 
+    def _get_from_imds(self, url):
+        with requests.Session() as session:
+            # IMDS only answers the VM itself, so a proxy from the environment must not be used.
+            session.trust_env = False
+            return session.get(url, headers={"Metadata": "true"},
+                               timeout=self.METADATA_API_TIMEOUT_SECONDS)
+
     def get_instance_metadata(self):
-        imds_url = self.BASE_INSTANCE_METADATA_API + self.API_VERSION
-        headers = {"Metadata": "true"}
-        response = requests.get(imds_url, headers=headers,
-                                timeout=self.METADATA_API_TIMEOUT_SECONDS)
+        response = self._get_from_imds(self.BASE_INSTANCE_METADATA_API + self.API_VERSION)
         response.raise_for_status()  # Check for HTTP errors
         return response.json()
+
+    def get_host_identity(self):
+        """Returns the client and tenant IDs of the managed identity of the VM this runs on."""
+        try:
+            response = self._get_from_imds(self.IDENTITY_TOKEN_API)
+        except (requests.exceptions.RequestException, socket.timeout):
+            raise YBOpsRuntimeError("Unable to reach the Azure instance metadata service")
+        if response.status_code != 200:
+            # Among others: the VM has no identity, or several user-assigned ones.
+            raise YBOpsRuntimeError("Unable to get a managed identity token for the host: {}"
+                                    .format(self._imds_error(response)))
+        # The response is not logged or returned: it carries the access token.
+        token_response = response.json()
+        claims = self._jwt_claims(token_response.get("access_token"))
+        return {
+            "client_id": token_response.get("client_id") or claims.get("appid"),
+            "tenant_id": claims.get("tid")
+        }
+
+    @staticmethod
+    def _imds_error(response):
+        try:
+            body = response.json()
+            description = body.get("error_description") or body.get("error")
+        except (ValueError, AttributeError):
+            description = None
+        return "HTTP {}{}".format(response.status_code,
+                                  ", {}".format(description) if description else "")
+
+    @staticmethod
+    def _jwt_claims(token):
+        try:
+            payload = token.split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        except (AttributeError, IndexError, ValueError):
+            return {}
+        return claims if isinstance(claims, dict) else {}
 
     def get_current_host_info(self, args):
         """This method would fetch current host information by calling Azure metadata api

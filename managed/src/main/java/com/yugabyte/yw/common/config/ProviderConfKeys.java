@@ -454,6 +454,38 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
 
+  public static final ConfKeyInfo<String> awsNodeInstanceProfile =
+      new ConfKeyInfo<>(
+          "yb.aws.node_instance_profile",
+          ScopeType.PROVIDER,
+          "Default AWS node instance profile",
+          "ARN of the IAM instance profile to attach to universe nodes when the universe does not"
+              + " specify one.",
+          ConfDataType.StringType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+
+  public static final ConfKeyInfo<String> gcpNodeInstanceTemplate =
+      new ConfKeyInfo<>(
+          "yb.gcp.node_instance_template",
+          ScopeType.PROVIDER,
+          "Default GCP node instance template",
+          "Name of the instance template to create universe nodes from when the provider region"
+              + " does not specify one.",
+          ConfDataType.StringType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+
+  public static final ConfKeyInfo<Boolean> gcpUseOsLoginSshUser =
+      new ConfKeyInfo<>(
+          "yb.gcp.use_os_login_ssh_user",
+          ScopeType.PROVIDER,
+          "Use the OS Login user as the GCP SSH user",
+          "When a GCP provider that uses host credentials is created without an SSH user, or a"
+              + " Linux version is added to it without one, set the SSH user to the OS Login POSIX"
+              + " username of the YBA host's service account instead of the default SSH user. An"
+              + " SSH user given in the request is kept.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+
   public static final ConfKeyInfo<String> monitoredMountRoots =
       new ConfKeyInfo<>(
           "yb.provider.monitored_mount_roots",

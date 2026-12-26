@@ -21,7 +21,7 @@ from ybops.cloud.gcp.method import GcpCreateInstancesMethod, GcpProvisionInstanc
     GcpReplaceRootVolumeMethod, GcpChangeInstanceTypeMethod, GcpPauseInstancesMethod, \
     GcpResumeInstancesMethod, GcpUpdateMountedDisksMethod, GcpDeleteRootVolumesMethod, \
     GcpTagsMethod, GcpHardRebootInstancesMethod, GcpQueryDeviceNames, GcpUpdateDiskMethod, \
-    GcpUpdateMetadataSshKeysMethod
+    GcpUpdateMetadataSshKeysMethod, GcpQueryOsLoginUserMethod
 
 
 class GcpInstanceCommand(InstanceCommand):
@@ -69,6 +69,7 @@ class GcpQueryCommand(QueryCommand):
         self.add_method(GcpQueryPreemptibleInstanceMethod(self))
         self.add_method(GcpQueryVpcMethod(self))
         self.add_method(GcpQueryDeviceNames(self))
+        self.add_method(GcpQueryOsLoginUserMethod(self))
 
 
 class GcpAccessCommand(AccessCommand):

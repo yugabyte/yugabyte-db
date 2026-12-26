@@ -55,6 +55,9 @@
 | "Azure Network Interface Params blob" | "yb.azure.custom_params.network" | "PROVIDER" | "Custom JSON of Azure parameters to apply on top of network interface creation." | "String" |
 | "Ignore VM plan information" | "yb.azure.vm.ignore_plan" | "PROVIDER" | "Skip passing in any plan information when creating virtual machine, even if found." | "Boolean" |
 | "Show Premium V2 storage type" | "yb.azure.show_premiumv2_storage_type" | "PROVIDER" | "Show Premium V2 storage type during create/edit universe flow." | "Boolean" |
+| "Default AWS node instance profile" | "yb.aws.node_instance_profile" | "PROVIDER" | "ARN of the IAM instance profile to attach to universe nodes when the universe does not specify one." | "String" |
+| "Default GCP node instance template" | "yb.gcp.node_instance_template" | "PROVIDER" | "Name of the instance template to create universe nodes from when the provider region does not specify one." | "String" |
+| "Use the OS Login user as the GCP SSH user" | "yb.gcp.use_os_login_ssh_user" | "PROVIDER" | "When a GCP provider that uses host credentials is created without an SSH user, or a Linux version is added to it without one, set the SSH user to the OS Login POSIX username of the YBA host's service account instead of the default SSH user. An SSH user given in the request is kept." | "Boolean" |
 | "Monitored mount roots" | "yb.provider.monitored_mount_roots" | "PROVIDER" | "Mount roots, which we show on the merics dashboard and which we're alerting on." | "String" |
 | "Enable Geo-partitioning" | "yb.universe.geo_partitioning_enabled" | "PROVIDER" | "Enables geo-partitioning for universes created with this provider." | "Boolean" |
 | "Enable YBC" | "ybc.provider.enabled" | "PROVIDER" | "Enable YBC for universes created with this provider" | "Boolean" |

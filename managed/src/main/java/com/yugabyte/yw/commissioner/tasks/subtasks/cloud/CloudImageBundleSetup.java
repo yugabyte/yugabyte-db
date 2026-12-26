@@ -421,7 +421,8 @@ public class CloudImageBundleSetup extends CloudTaskBase {
         details.setSshPort(22);
       }
       if (StringUtils.isBlank(details.getSshUser())) {
-        details.setSshUser(cloudType.getSshUser());
+        details.setSshUser(
+            cloudQueryHelper.getOsLoginSshUser(provider).orElse(cloudType.getSshUser()));
       }
     }
     if (bundle.getUseAsDefault()) {

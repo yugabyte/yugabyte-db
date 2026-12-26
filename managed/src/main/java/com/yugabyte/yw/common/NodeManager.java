@@ -1883,6 +1883,13 @@ public class NodeManager extends DevopsBase {
             if (Common.CloudType.gcp == provider.getCloudCode()) {
               GCPRegionCloudInfo g = CloudInfoInterface.get(taskParam.getRegion());
               String instanceTemplate = g.getInstanceTemplate();
+              if (StringUtils.isBlank(instanceTemplate)) {
+                String defaultInstanceTemplate =
+                    confGetter.getConfForScope(provider, ProviderConfKeys.gcpNodeInstanceTemplate);
+                if (StringUtils.isNotBlank(defaultInstanceTemplate)) {
+                  instanceTemplate = defaultInstanceTemplate;
+                }
+              }
               if (instanceTemplate != null && !instanceTemplate.isEmpty()) {
                 commandArgs.add("--instance_template");
                 commandArgs.add(instanceTemplate);
@@ -1990,9 +1997,17 @@ public class NodeManager extends DevopsBase {
           }
           addInstanceTags(universe, userIntent, nodeTaskParam, provider, commandArgs);
           if (cloudType.equals(Common.CloudType.aws)) {
-            if (taskParam.ipArnString != null) {
+            String instanceProfileArn = taskParam.ipArnString;
+            if (StringUtils.isBlank(instanceProfileArn)) {
+              String defaultInstanceProfileArn =
+                  confGetter.getConfForScope(provider, ProviderConfKeys.awsNodeInstanceProfile);
+              if (StringUtils.isNotBlank(defaultInstanceProfileArn)) {
+                instanceProfileArn = defaultInstanceProfileArn;
+              }
+            }
+            if (instanceProfileArn != null) {
               commandArgs.add("--iam_profile_arn");
-              commandArgs.add(taskParam.ipArnString);
+              commandArgs.add(instanceProfileArn);
             }
           }
 
