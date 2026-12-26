@@ -255,7 +255,8 @@ class TransactionStatusManager {
 
   virtual Result<std::optional<TabletId>> FindStatusTablet(const TransactionId& id) = 0;
 
-  // Returns minimal running hybrid time of all running transactions.
+  // Returns minimal running hybrid time of all running transactions: kMax when there are none, kMin
+  // until the transactions are loaded.
   virtual HybridTime MinRunningHybridTime() const = 0;
 
   virtual Result<HybridTime> WaitForSafeTime(HybridTime safe_time, CoarseTimePoint deadline) = 0;
