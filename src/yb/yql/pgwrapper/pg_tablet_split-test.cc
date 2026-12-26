@@ -742,6 +742,7 @@ class PgWideRowIndexScanSplitTest : public PgTabletSplitTest {
 
   static constexpr int32_t kNumRows = 400;
   static constexpr int32_t kPayloadSize = 64 * 1024;
+  static constexpr auto kAscPrimaryKey = "k ASC";
   // Below kNumRows, so the index scan spans several pages. That gives the scan a continuation
   // request to be parked on, which is how the split is made to land mid-scan.
   static constexpr int32_t kFetchRowLimit = 100;
@@ -765,9 +766,10 @@ class PgWideRowIndexScanSplitTest : public PgTabletSplitTest {
   }
 
   Result<TableId> CreateWideRowTableWithIndex(
-      PGConn* conn, const std::string& primary_key = "k ASC") {
+      PGConn* conn, const std::string& primary_key) {
     RETURN_NOT_OK(conn->ExecuteFormat(
-        "CREATE TABLE t(k INT, i INT, payload TEXT, PRIMARY KEY ($0))", primary_key));
+        "CREATE TABLE t(k INT, i INT, payload TEXT, PRIMARY KEY ($0))",
+        primary_key));
     RETURN_NOT_OK(conn->Execute("CREATE INDEX t_i_idx ON t(i ASC)"));
     RETURN_NOT_OK(conn->ExecuteFormat(
         "INSERT INTO t SELECT i, i * 2 % 201, repeat('x', $0) FROM generate_series(0, $1) i",
@@ -853,7 +855,7 @@ TEST_F(PgWideRowIndexScanSplitTest, BatchAfterSplit) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_legacy_ybctid_batch_pagination) = false;
 
   auto conn = ASSERT_RESULT(Connect());
-  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn));
+  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn, kAscPrimaryKey));
 
   const auto rows = ASSERT_RESULT(IndexScanAcrossSplit(&conn, table_id));
   ASSERT_NO_FATALS(CheckAllRowsOnce(rows, kNumRows));
@@ -864,7 +866,7 @@ TEST_F(PgWideRowIndexScanSplitTest, LegacyBatchFailsAfterSplit) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_legacy_ybctid_batch_pagination) = true;
 
   auto conn = ASSERT_RESULT(Connect());
-  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn));
+  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn, kAscPrimaryKey));
 
   const auto result = IndexScanAcrossSplit(&conn, table_id);
   ASSERT_NOK(result);
@@ -879,7 +881,7 @@ TEST_F(PgWideRowIndexScanSplitTest, MidBatchSplitIndexed) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_legacy_ybctid_batch_pagination) = false;
 
   auto conn = ASSERT_RESULT(Connect());
-  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn));
+  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn, kAscPrimaryKey));
 
   const auto rows = ASSERT_RESULT(
       IndexScanAcrossSplit(&conn, table_id, kQuery, "t_i_idx", kNumRows));
@@ -891,7 +893,7 @@ TEST_F(PgWideRowIndexScanSplitTest, LegacyMidBatchSplitIndexed) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_legacy_ybctid_batch_pagination) = true;
 
   auto conn = ASSERT_RESULT(Connect());
-  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn));
+  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn, kAscPrimaryKey));
 
   const auto result = IndexScanAcrossSplit(&conn, table_id, kQuery, "t_i_idx", kNumRows);
   ASSERT_NOK(result);
@@ -905,8 +907,10 @@ TEST_F(PgWideRowIndexScanSplitTest, PartialKeyInListSplitBetweenPages) {
   const std::vector<std::string> queries = {
     Format("SELECT k, i, length(payload) FROM t WHERE k IN ($0) ORDER BY k", values),
     Format("SELECT k, i, length(payload) FROM t WHERE k IN ($0)", values),
-    Format("/*+ YbBatchedNL(v t) Leading((v t)) IndexScan(t t_pkey) */ "
-           "SELECT k, i, length(payload) FROM generate_series(-1, $0) v, t WHERE k = v", kNumRows),
+    Format(
+        "/*+ YbBatchedNL(v t) Leading((v t)) IndexScan(t t_pkey) */ "
+        "SELECT k, i, length(payload) FROM generate_series(-1, $0) v, t WHERE k = v",
+        kNumRows),
   };
   for (const auto& query : queries) {
     SCOPED_TRACE(query.substr(query.size() - 60));
@@ -934,7 +938,7 @@ INSTANTIATE_TEST_CASE_P(PgWideRowIndexScanSplit, PgWideRowIndexScanSplitTestP, :
 // forwarded to the next tablet without popping.
 TEST_P(PgWideRowIndexScanSplitTestP, BatchAfterSplitUnordered) {
   auto conn = ASSERT_RESULT(Connect());
-  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn));
+  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn, kAscPrimaryKey));
 
   const std::string query =
       "/*+ IndexScan(t t_i_idx) */ SELECT k, i, length(payload) FROM t WHERE i >= 0";
@@ -949,7 +953,7 @@ TEST_P(PgWideRowIndexScanSplitTestP, BatchAfterSplitUnordered) {
 // Due to low limit scan paginates early and continues with the lower child tablet.
 TEST_P(PgWideRowIndexScanSplitTestP, MidBatchLowerSplitIn) {
   auto conn = ASSERT_RESULT(Connect());
-  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn));
+  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn, kAscPrimaryKey));
 
   auto query = Format(
       "SELECT k, i, length(payload) FROM t WHERE k IN ($0)", MakeInValues(0, kNumRows - 1));
@@ -960,7 +964,7 @@ TEST_P(PgWideRowIndexScanSplitTestP, MidBatchLowerSplitIn) {
 // Higher limits make the scan to paginate when on the upper child tablet.
 TEST_P(PgWideRowIndexScanSplitTestP, MidBatchUpperSplitIn) {
   auto conn = ASSERT_RESULT(Connect());
-  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn));
+  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn, kAscPrimaryKey));
 
   auto query = Format(
       "SELECT k, i, length(payload) FROM t WHERE k IN ($0)", MakeInValues(0, kNumRows - 1));
@@ -973,7 +977,7 @@ TEST_P(PgWideRowIndexScanSplitTestP, MidBatchUpperSplitIn) {
 // Same as above, with missing keys in the IN clause.
 TEST_P(PgWideRowIndexScanSplitTestP, MidBatchLowerSplitInWithMissing) {
   auto conn = ASSERT_RESULT(Connect());
-  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn));
+  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn, kAscPrimaryKey));
 
   auto query = Format(
       "SELECT k, i, length(payload) FROM t WHERE k IN ($0)", MakeInValues(-1, kNumRows));
@@ -983,7 +987,7 @@ TEST_P(PgWideRowIndexScanSplitTestP, MidBatchLowerSplitInWithMissing) {
 
 TEST_P(PgWideRowIndexScanSplitTestP, MidBatchUpperSplitInWithMissing) {
   auto conn = ASSERT_RESULT(Connect());
-  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn));
+  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn, kAscPrimaryKey));
 
   auto query = Format(
       "SELECT k, i, length(payload) FROM t WHERE k IN ($0)", MakeInValues(-1, kNumRows));
@@ -1000,7 +1004,7 @@ TEST_F(PgWideRowIndexScanSplitTest, MidBatchLowerSplitOrderedBNL) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_legacy_ybctid_batch_pagination) = false;
 
   auto conn = ASSERT_RESULT(Connect());
-  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn));
+  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn, kAscPrimaryKey));
 
   const auto query = Format(
       "/*+ YbBatchedNL(t v) */ SELECT k, i, length(payload) "
@@ -1015,7 +1019,7 @@ TEST_F(PgWideRowIndexScanSplitTest, MidBatchUpperSplitOrderedBNL) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_legacy_ybctid_batch_pagination) = false;
 
   auto conn = ASSERT_RESULT(Connect());
-  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn));
+  const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn, kAscPrimaryKey));
 
   const auto query = Format(
       "/*+ YbBatchedNL(t v) */ SELECT k, i, length(payload) "
@@ -1273,7 +1277,8 @@ TEST_F_EX(PgTabletSplitTest, InListScanStopsAtTabletEnd, PgTabletSplitInListTest
       "CREATE TABLE t (k INT, r INT, PRIMARY KEY (k ASC, r ASC)) SPLIT AT VALUES ($0)",
       split_points));
   ASSERT_OK(conn.ExecuteFormat(
-      "INSERT INTO t SELECT i, i FROM generate_series(0, $0) i", kNumTablets * kRowsPerTablet - 1));
+      "INSERT INTO t SELECT i, i FROM generate_series(0, $0) i",
+      kNumTablets * kRowsPerTablet - 1));
   ASSERT_OK(WaitForIntentsAppliedAndFlush());
 
   auto in_list = [](int first, int last, int step) {
@@ -1283,9 +1288,10 @@ TEST_F_EX(PgTabletSplitTest, InListScanStopsAtTabletEnd, PgTabletSplitInListTest
     }
     return result;
   };
+  constexpr auto kUnorderedQuery = "SELECT k, r FROM t WHERE k IN ($0)";
   auto count_targets = [&conn](
-      const std::string& values, int64_t expected_rows,
-      const char* query_format = "SELECT k, r FROM t WHERE k IN ($0)") -> Result<int64_t> {
+      const char* query_format, const std::string& values,
+      int64_t expected_rows) -> Result<int64_t> {
     const auto query = Format(query_format, values);
     ScanTargetCounter counter;
     const auto rows = VERIFY_RESULT((conn.FetchRows<int32_t, int32_t>(query)));
@@ -1295,30 +1301,32 @@ TEST_F_EX(PgTabletSplitTest, InListScanStopsAtTabletEnd, PgTabletSplitInListTest
 
   // Each tablet has the same number of values. The scan of a tablet stops at its own values only.
   constexpr int kStep = kRowsPerTablet / kValuesPerTablet;
-  EXPECT_EQ(ASSERT_RESULT(count_targets(
-      in_list(kStep / 2, kNumTablets * kRowsPerTablet - 1, kStep), kNumValues)), kNumValues);
+  const auto all_values = in_list(kStep / 2, kNumTablets * kRowsPerTablet - 1, kStep);
+  EXPECT_EQ(
+      ASSERT_RESULT(count_targets(kUnorderedQuery, all_values, kNumValues)), kNumValues);
 
   // The tablets in the middle have no values, so their scans start past the end of the tablet.
   constexpr int kLastTabletStart = (kNumTablets - 1) * kRowsPerTablet;
   const auto first_tablet_values = in_list(1, 4, 1) + ", ";
   EXPECT_EQ(ASSERT_RESULT(count_targets(
+      kUnorderedQuery,
       first_tablet_values + in_list(kLastTabletStart + 1, kLastTabletStart + 4, 1), 8)), 8);
 
   // A split point can be inside a value, so the previous tablet has to try a value equal to it.
   EXPECT_EQ(ASSERT_RESULT(count_targets(
+      kUnorderedQuery,
       first_tablet_values + in_list(kLastTabletStart, kLastTabletStart + 3, 1), 8)), 9);
 
   // These requests don't have the ends of the tablets.
-  const auto all_values = in_list(kStep / 2, kNumTablets * kRowsPerTablet - 1, kStep);
   EXPECT_EQ(ASSERT_RESULT(count_targets(
-      all_values, kNumValues, "SELECT k, r FROM t WHERE k IN ($0) ORDER BY k")), kNumValues);
+      "SELECT k, r FROM t WHERE k IN ($0) ORDER BY k", all_values, kNumValues)), kNumValues);
   EXPECT_EQ(ASSERT_RESULT(count_targets(
-      all_values, kNumValues,
       "/*+ YbBatchedNL(j t) Leading((j t)) */ "
-      "SELECT t.k, t.r FROM unnest(ARRAY[$0]) AS j(x) JOIN t ON t.k = j.x")), kNumValues);
+      "SELECT t.k, t.r FROM unnest(ARRAY[$0]) AS j(x) JOIN t ON t.k = j.x",
+      all_values, kNumValues)), kNumValues);
 
   // All values are in one tablet, so no scan has values past the end of its tablet.
-  EXPECT_EQ(ASSERT_RESULT(count_targets(in_list(110, 119, 1), 10)), 10);
+  EXPECT_EQ(ASSERT_RESULT(count_targets(kUnorderedQuery, in_list(110, 119, 1), 10)), 10);
 }
 
 // The reference query reads a materialized CTE, so its IN list is not pushed down to DocDB.
@@ -1333,21 +1341,34 @@ TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTe
   constexpr auto kColumns = "a INT, b INT, c INT, v INT";
   const std::vector<std::pair<PGConn*, std::string>> tables = {
     // Some split points are inside a value of a, and some are between values.
-    {&conn, Format("asc_t ($0, PRIMARY KEY (a ASC, b ASC, c ASC)) SPLIT AT VALUES "
-                   "((3, 4), (3, 7, 2), (6, 1), (9), (12, 9, 3))", kColumns)},
-    {&conn, Format("desc_t ($0, PRIMARY KEY (a DESC, b DESC, c ASC)) SPLIT AT VALUES "
-                   "((12, 5), (9), (6, 7, 2), (6, 2), (3, 4, 1))", kColumns)},
-    {&conn, Format("mixed_t ($0, PRIMARY KEY (a ASC, b DESC, c ASC)) SPLIT AT VALUES "
-                   "((3, 7), (3, 4, 2), (6, 8), (9), (12, 3, 1))", kColumns)},
-    {&conn, Format("hash_t ($0, PRIMARY KEY ((a) HASH, b ASC, c ASC)) SPLIT INTO 5 TABLETS",
-                   kColumns)},
+    {&conn, Format(
+        "asc_t ($0, PRIMARY KEY (a ASC, b ASC, c ASC)) SPLIT AT VALUES "
+        "((3, 4), (3, 7, 2), (6, 1), (9), (12, 9, 3))",
+        kColumns)},
+    {&conn, Format(
+        "desc_t ($0, PRIMARY KEY (a DESC, b DESC, c ASC)) SPLIT AT VALUES "
+        "((12, 5), (9), (6, 7, 2), (6, 2), (3, 4, 1))",
+        kColumns)},
+    {&conn, Format(
+        "mixed_t ($0, PRIMARY KEY (a ASC, b DESC, c ASC)) SPLIT AT VALUES "
+        "((3, 7), (3, 4, 2), (6, 8), (9), (12, 3, 1))",
+        kColumns)},
+    {&conn, Format(
+        "hash_t ($0, PRIMARY KEY ((a) HASH, b ASC, c ASC)) SPLIT INTO 5 TABLETS",
+        kColumns)},
     // Colocation ids define the order of the tables in the tablet, and are random by default.
-    {&colocated_conn, Format("colo_before ($0, PRIMARY KEY (a ASC, b ASC, c ASC)) "
-                             "WITH (colocation_id = 20001)", kColumns)},
-    {&colocated_conn, Format("colo_t ($0, PRIMARY KEY (a ASC, b ASC, c ASC)) "
-                             "WITH (colocation_id = 20002)", kColumns)},
-    {&colocated_conn, Format("colo_after ($0, PRIMARY KEY (a ASC, b ASC, c ASC)) "
-                             "WITH (colocation_id = 20003)", kColumns)},
+    {&colocated_conn, Format(
+        "colo_before ($0, PRIMARY KEY (a ASC, b ASC, c ASC)) "
+        "WITH (colocation_id = 20001)",
+        kColumns)},
+    {&colocated_conn, Format(
+        "colo_t ($0, PRIMARY KEY (a ASC, b ASC, c ASC)) "
+        "WITH (colocation_id = 20002)",
+        kColumns)},
+    {&colocated_conn, Format(
+        "colo_after ($0, PRIMARY KEY (a ASC, b ASC, c ASC)) "
+        "WITH (colocation_id = 20003)",
+        kColumns)},
   };
 
   auto fetch = [](PGConn& c, const std::string& query) -> Result<std::vector<std::string>> {
@@ -1373,7 +1394,8 @@ TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTe
     ASSERT_OK(c->ExecuteFormat(
         "INSERT INTO $0 SELECT a, b, c, a * 100 + b * 10 + c "
         "FROM generate_series(1, 14) a, generate_series(1, 9) b, generate_series(1, 3) c "
-        "WHERE a <> 5 AND (a + b + c) % 4 <> 0", name));
+        "WHERE a <> 5 AND (a + b + c) % 4 <> 0",
+        name));
   }
   ASSERT_OK(WaitForIntentsAppliedAndFlush());
 
@@ -1431,8 +1453,8 @@ TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTe
         for (const auto& query : queries) {
           const auto pushed = Format(query, name, list_a, list_b, pairs, list_a_rows);
           const auto reference = Format(
-              "WITH s AS MATERIALIZED (SELECT * FROM $0) $1", name,
-              Format(query, "s", list_a, list_b, pairs, list_a_rows));
+              "WITH s AS MATERIALIZED (SELECT * FROM $0) $1",
+              name, Format(query, "s", list_a, list_b, pairs, list_a_rows));
           ASSERT_OK(c->Execute("RESET yb_fetch_row_limit"));
           const auto expected = ASSERT_RESULT(fetch(*c, reference));
           const auto ordered = query.find("ORDER BY") != std::string::npos;
@@ -1476,7 +1498,8 @@ TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTe
     const auto name = definition.substr(0, definition.find(' '));
     ASSERT_OK(c->ExecuteFormat("DELETE FROM $0 WHERE (a, b) IN ((3, 4), (6, 1), (8, 9))", name));
     ASSERT_OK(c->ExecuteFormat(
-        "INSERT INTO $0 VALUES (3, 4, 9, 0), (5, 5, 5, 0), (6, 1, 0, 0), (9, 0, 0, 0)", name));
+        "INSERT INTO $0 VALUES (3, 4, 9, 0), (5, 5, 5, 0), (6, 1, 0, 0), (9, 0, 0, 0)",
+        name));
     ASSERT_OK(c->ExecuteFormat("UPDATE $0 SET v = -v WHERE a IN (3, 9, 12)", name));
   }
   ASSERT_NO_FATALS(check("In a transaction", kNumLists));

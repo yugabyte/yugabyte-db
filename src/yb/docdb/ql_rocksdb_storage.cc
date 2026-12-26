@@ -300,8 +300,7 @@ Status QLRocksDBStorage::GetIterator(
       }
   }
 
-  // pggate adds the tablet range only to unordered scans, an ordered one is a single request that
-  // goes over all tablets. Backward scans skip options by found rows, so they don't need the range.
+  // pggate sends the tablet range only for unordered scans. Backward ones skip by found rows.
   if (request.is_forward_scan() && request.has_condition_expr() &&
       schema.num_hash_key_columns() == 0 && !schema.is_colocated()) {
     RETURN_NOT_OK(NarrowBoundsToTablet(
