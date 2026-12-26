@@ -522,7 +522,7 @@ void AddTransactionInfo(
   if (txn) {
     auto& entry = *out->add_entries();
     entry.set_session_id(src->id());
-    txn->id().AsSlice().CopyToBuffer(entry.mutable_txn_id());
+    txn->IdThreadSafe().AsSlice().CopyToBuffer(entry.mutable_txn_id());
   }
 }
 
