@@ -4378,6 +4378,16 @@
   boot_val => 'false',
 },
 
+# Gated by the yb_enable_ioc_do_update_pushdown preview flag in
+# pg_wrapper.cc. TODO: before enabling by default, add an infra
+# AutoFlag that pushdown also requires. During a rolling upgrade,
+# a tserver on the old version cannot handle the request.
+{ name => 'yb_enable_ioc_do_update_pushdown', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
+  short_desc => 'Push INSERT ... ON CONFLICT DO UPDATE conflict resolution down to DocDB.',
+  variable => 'yb_enable_ioc_do_update_pushdown',
+  boot_val => 'false',
+},
+
 { name => 'yb_enable_listen_notify', type => 'bool', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
   short_desc => 'Enables LISTEN/NOTIFY.',
   flags => 'GUC_NOT_IN_SAMPLE',
