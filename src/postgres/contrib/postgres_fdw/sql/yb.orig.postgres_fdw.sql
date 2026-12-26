@@ -216,6 +216,24 @@ RETURNING *;
 
 SELECT * FROM ft_simple ORDER BY k;
 
+-- GH-33920: DELETE ... RETURNING through a foreign-table parent with a YB child
+-- whose column layout differs.  The planner adds the parent's columns to the
+-- scan output only for a YB parent, so this is not supported yet, but it must
+-- error out cleanly rather than crash.
+CREATE TABLE t_wide (a INT, b TEXT, c TEXT, d TEXT, e TEXT, f TEXT, g TEXT, h TEXT);
+CREATE FOREIGN TABLE ft_wide (a INT, b TEXT, c TEXT, d TEXT, e TEXT, f TEXT, g TEXT, h TEXT)
+  SERVER s_yugabytedb OPTIONS (table_name 't_wide');
+CREATE TABLE ft_wide_child (x INT) INHERITS (ft_wide);
+INSERT INTO ft_wide_child VALUES (2, 'b2', 'c2', 'd2', 'e2', 'f2', 'g2', 'h2', 99);
+-- Check only the SQLSTATE: the internal error's message varies by PG version.
+\set VERBOSITY sqlstate
+DELETE FROM ft_wide RETURNING tableoid::regclass, *;
+\set VERBOSITY default
+SELECT * FROM ft_wide_child;
+DROP TABLE ft_wide_child;
+DROP FOREIGN TABLE ft_wide;
+DROP TABLE t_wide;
+
 CREATE SERVER IF NOT EXISTS gv_server FOREIGN DATA WRAPPER postgres_fdw OPTIONS (server_type 'federatedYugabyteDB');
 
 CREATE FOREIGN TABLE IF NOT EXISTS "gv$yb_active_session_history" (

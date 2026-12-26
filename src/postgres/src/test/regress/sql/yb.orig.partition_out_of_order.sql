@@ -256,3 +256,36 @@ SELECT * FROM t ORDER BY k;
 SELECT yb_index_check('idx_v'::regclass);
 DROP TABLE t;
 DROP FUNCTION gh36896_say;
+
+-- GH-33920: DELETE ... RETURNING through a parent must use each partition's
+-- own column order.
+CREATE TABLE t (id int, bal int) PARTITION BY LIST (id);
+CREATE TABLE t_reordered (bal int, id int);
+ALTER TABLE t ATTACH PARTITION t_reordered FOR VALUES IN (2);
+INSERT INTO t VALUES (2, 103);
+DELETE FROM t RETURNING id, bal;
+DROP TABLE t;
+-- Multiple partitions, RETURNING expressions and system columns.
+TRUNCATE base;
+INSERT INTO base VALUES (11, 'p1', TRUE), (21, 'p2', FALSE), (22, 'p2-single', TRUE),
+  (31, 'p3', FALSE), (61, 'p6a', TRUE), (62, 'p6a-mid', FALSE),
+  (66, 'p6b', TRUE), (67, 'p6b-mid', FALSE), (100, 'pmisc', TRUE);
+WITH d AS (DELETE FROM base WHERE a IN (11, 21, 31, 61, 66, 100)
+  RETURNING tableoid::regclass AS part, *, a + 1 AS a1, b || '!' AS b1, NOT c AS nc,
+    length(ybctid) > 0 AS has_ybctid)
+SELECT * FROM d ORDER BY a;
+-- Intermediate partitioned table as the target.
+WITH d AS (DELETE FROM part6 WHERE a IN (62, 67) RETURNING tableoid::regclass AS part, *)
+SELECT * FROM d ORDER BY a;
+-- Single-row DELETE already emits the partition's column order.
+EXPLAIN (COSTS OFF) DELETE FROM base WHERE a = 22 RETURNING *;
+DELETE FROM base WHERE a = 22 RETURNING tableoid::regclass AS part, *;
+-- Partition created after a column was dropped from the parent.
+CREATE TABLE dropcol (a INT, x INT, b TEXT) PARTITION BY LIST (a);
+CREATE TABLE dropcol_1 PARTITION OF dropcol FOR VALUES IN (1);
+ALTER TABLE dropcol DROP COLUMN x;
+CREATE TABLE dropcol_2 PARTITION OF dropcol FOR VALUES IN (2);
+INSERT INTO dropcol VALUES (1, 'one'), (2, 'two');
+WITH d AS (DELETE FROM dropcol RETURNING tableoid::regclass AS part, *)
+SELECT * FROM d ORDER BY a;
+DROP TABLE dropcol;

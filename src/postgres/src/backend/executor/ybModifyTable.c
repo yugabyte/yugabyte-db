@@ -27,6 +27,7 @@
 
 #include "access/htup_details.h"
 #include "access/sysattr.h"
+#include "access/tupconvert.h"
 #include "access/xact.h"
 #include "access/yb_scan_plan.h"
 #include "access/yb_target.h"
@@ -1237,6 +1238,104 @@ YBCExecuteDelete(Relation rel,
 	YBCPgDeleteStatement(delete_stmt);
 
 	return target_tuple_fetched || rows_affected_count > 0;
+}
+
+/*
+ * Convert rootSlot to the child relation's physical layout.
+ *
+ * execute_attr_map_slot() cannot use the available child-to-root map.
+ * Building a root-to-child map also fails when an inheritance child has
+ * additional columns, so use the existing map in reverse.
+ */
+static void
+YbConvertRootSlotToChildSlot(AttrMap *childToRootMap,
+							 TupleTableSlot *rootSlot,
+							 TupleTableSlot *childSlot)
+{
+	int			childNatts = childSlot->tts_tupleDescriptor->natts;
+
+	Assert(rootSlot->tts_tupleDescriptor->natts >= childToRootMap->maplen);
+
+	/* Deform all root attributes before reading the slot arrays directly. */
+	slot_getallattrs(rootSlot);
+	ExecClearTuple(childSlot);
+
+	/*
+	 * Initialize child-only and dropped attributes that are not populated by
+	 * the map to NULL.
+	 */
+	for (int i = 0; i < childNatts; i++)
+	{
+		childSlot->tts_values[i] = (Datum) 0;
+		childSlot->tts_isnull[i] = true;
+	}
+
+	for (int rootIndex = 0; rootIndex < childToRootMap->maplen; rootIndex++)
+	{
+		AttrNumber	childattno = childToRootMap->attnums[rootIndex];
+
+		/* A dropped root attribute has no matching child attribute. */
+		if (childattno == 0)
+			continue;
+
+		childSlot->tts_values[childattno - 1] =
+			rootSlot->tts_values[rootIndex];
+		childSlot->tts_isnull[childattno - 1] =
+			rootSlot->tts_isnull[rootIndex];
+	}
+
+	/*
+	 * The values were stored directly in the slot arrays, so mark the slot
+	 * as containing a valid virtual tuple before projecting RETURNING.
+	 */
+	ExecStoreVirtualTuple(childSlot);
+
+	/* ExecClearTuple() cleared the ybctid required by RETURNING. */
+	TABLETUPLE_YBCTID(childSlot) = TABLETUPLE_YBCTID(rootSlot);
+}
+
+TupleTableSlot *
+YbGetDeleteReturningSlot(ModifyTableState *mtstate,
+						 ResultRelInfo *resultRelInfo,
+						 TupleTableSlot *planSlot,
+						 EState *estate)
+{
+	TupleConversionMap *childToRootMap;
+	TupleTableSlot *returningSlot;
+
+	/*
+	 * The planner adds the root's columns to planSlot only for a DELETE
+	 * (expand_delete_targetlist()).  ExecDelete() also gets here for the
+	 * delete half of a cross-partition UPDATE whose RETURNING reads OLD
+	 * values, and then planSlot holds the UPDATE's columns.
+	 */
+	if (mtstate->operation != CMD_DELETE)
+		return planSlot;
+
+	/*
+	 * YBCExecuteDelete() fills planSlot using the result relation's layout
+	 * when no target tuple was fetched.  Do not convert that slot again.
+	 */
+	if (mtstate->yb_skip_fetch_target_tuple)
+		return planSlot;
+
+	childToRootMap = ExecGetChildToRootMap(resultRelInfo);
+	if (childToRootMap == NULL)
+		return planSlot;
+
+	/*
+	 * The planner also requires a YB root.  A non-YB root (a foreign table
+	 * with YB inheritance children) leaves only junk columns in planSlot.
+	 * The map is non-NULL only for a child result relation, so
+	 * ri_RootResultRelInfo is set here.
+	 */
+	if (!IsYBRelation(resultRelInfo->ri_RootResultRelInfo->ri_RelationDesc))
+		return planSlot;
+
+	returningSlot = ExecGetReturningSlot(estate, resultRelInfo);
+	YbConvertRootSlotToChildSlot(childToRootMap->attrMap, planSlot,
+								 returningSlot);
+	return returningSlot;
 }
 
 void
