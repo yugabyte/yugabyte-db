@@ -42,6 +42,9 @@ public class TestPgRegressIsolationObjectLockingFullInval
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
     flagMap.put("ysql_yb_max_num_invalidation_messages", "0");
+    // Let DDLs commit while isolationtester's lock-wait query is looking up its function.
+    flagMap.put("TEST_ysql_delay_catcache_list_scan_for_function",
+        "pg_isolation_test_session_is_blocked");
     return flagMap;
   }
 

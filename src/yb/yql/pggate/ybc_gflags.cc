@@ -200,6 +200,11 @@ DEFINE_test_flag(uint32, ysql_delay_before_relcache_init_phase3_ms, 0,
     "Delay a starting YSQL backend after it has checked that its database exists and before "
     "RelationCacheInitializePhase3.");
 
+// Read by postgres from its environment, see SearchCatCacheList.
+DEFINE_test_flag(string, ysql_delay_catcache_list_scan_for_function, "",
+    "Name of a function for which a YSQL backend waits 500 ms before scanning pg_proc, when the "
+    "function is not in its catalog cache. Empty means no delay.");
+
 DEFINE_test_flag(bool, enable_obj_tuple_locks, false,
     "Enable object tuple locks in the lock manager.");
 
