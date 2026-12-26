@@ -1224,7 +1224,7 @@ Default: `true`
 Enable DDL atomicity. When a DDL transaction that affects the DocDB system catalog fails, YB-Master will roll back the changes made to the DocDB system catalog.
 
 {{< note title="Important" >}}
-In YSQL, a DDL statement creates a separate DDL transaction to execute the DDL statement. A DDL transaction generally needs to read and write PostgreSQL metadata stored in catalog tables in the same way as a native PostgreSQL DDL statement. In addition, some DDL statements also involve updating DocDB system catalog table (for example, a DDL statement such as `alter table add/drop column`). When a DDL transaction fails, the corresponding DDL statement is aborted. This means that the PostgreSQL metadata will be rolled back atomically.
+In YSQL, when [transactional DDL](../../../architecture/transactions/transactional-ddl/) is disabled, a DDL statement creates a separate DDL transaction to execute the DDL statement. A DDL transaction generally needs to read and write PostgreSQL metadata stored in catalog tables in the same way as a native PostgreSQL DDL statement. In addition, some DDL statements also involve updating DocDB system catalog table (for example, a DDL statement such as `alter table add/drop column`). When a DDL transaction fails, the corresponding DDL statement is aborted. This means that the PostgreSQL metadata will be rolled back atomically.
 
 Before the introduction of the flag `--ysql_yb_ddl_rollback_enabled`, the DocDB system catalog changes were not automatically rolled back by YB-Master, possibly leading to metadata corruption that had to be manually fixed. Currently, with this flag being set to true, YB-Master can rollback the DocDB system catalog changes automatically to prevent metadata corruption.
 {{< /note >}}
@@ -2616,6 +2616,52 @@ Default: `false`
 
 Enable per table mutation (INSERT, UPDATE, DELETE) counting. The Auto Analyze service runs ANALYZE when the number of mutations of a table exceeds the threshold determined by the [ysql_auto_analyze_threshold](#ysql-auto-analyze-threshold) and [ysql_auto_analyze_scale_factor](#ysql-auto-analyze-scale-factor) settings.
 
+### Table-level lock and transactional DDL flags
+
+To learn about these features, see [Table-level locks](../../../architecture/transactions/concurrency-control/#table-level-locks) and [Transactional DDL](../../../architecture/transactions/transactional-ddl/). Set these flags to the same value on all YB-Master and YB-TServer nodes.
+
+##### --enable_object_locking_for_table_locks
+
+{{% tags/wrap %}}
+{{<tags/feature/restart-needed>}}
+Default: `true`
+{{% /tags/wrap %}}
+
+Enables table-level locks. Must have the same value as [ysql_yb_ddl_transaction_block_enabled](#ysql-yb-ddl-transaction-block-enabled).
+
+Don't turn off table-level locks on a running cluster without contacting {{% support-general %}}. Turning them off in a single step can leave an index with missing rows.
+
+In versions earlier than v2026.2, the default is `false`.
+
+##### --ysql_yb_ddl_transaction_block_enabled
+
+{{% tags/wrap %}}
+{{<tags/feature/restart-needed>}}
+Default: `true`
+{{% /tags/wrap %}}
+
+Enables transactional DDL: a DDL statement runs in the enclosing transaction block instead of committing on its own. Must have the same value as [enable_object_locking_for_table_locks](#enable-object-locking-for-table-locks).
+
+In versions earlier than v2026.2, the default is `false`.
+
+##### --ysql_yb_enable_ddl_savepoint_support
+
+{{% tags/wrap %}}
+{{<tags/feature/restart-needed>}}
+Default: `true`
+{{% /tags/wrap %}}
+
+Enables savepoints in transaction blocks that run DDL. Requires `ysql_yb_ddl_transaction_block_enabled`.
+
+##### --ysql_yb_pg_partman_use_native_txn_ddl_and_locks
+
+{{% tags/wrap %}}
+{{<tags/feature/restart-needed>}}
+Default: `true`
+{{% /tags/wrap %}}
+
+When true, and transactional DDL, table-level locks, and DDL savepoints are all enabled, pg_partman uses them along with advisory locks, so it can create default partitions and run `undo_partition()`. Before you set it to false, move rows out of default partitions and drop them. See [pg_partman](../../../additional-features/pg-extensions/extension-pgpartman/#transactional-ddl-and-locks).
+
 ### Explicit row locking flags
 
 To learn about explicit row locking, see [Row-level locks](../../../architecture/transactions/concurrency-control/#row-level-explicit-locking-clauses) and [Explicit row locking modes](../../../explore/transactions/explicit-locking/#explicit-row-locking-modes).
@@ -2680,7 +2726,7 @@ This value must match on all YB-Master and YB-TServer configurations of a Yugaby
 
 {{% tags/wrap %}}
 
-Default: `1`
+Default: `3`
 {{% /tags/wrap %}}
 
 Number of tablets used for the advisory locks table. It must be set before ysql_yb_enable_advisory_locks is set to true on the cluster.

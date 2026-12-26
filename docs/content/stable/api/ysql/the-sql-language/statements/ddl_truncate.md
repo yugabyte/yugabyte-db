@@ -28,19 +28,18 @@ Applying `TRUNCATE` to a set of tables produces the same ultimate outcome as doe
 `ONLY` and `*` in [table_expr](../../../syntax_resources/grammar_diagrams/#table-expr) apply when other tables inherit a listed table. See [Table inheritance](../../ddl-inherit/).
 {{< /note >}}
 
-{{< note title="Truncate is not transactional" >}}
+{{< note title="Transactional behavior" >}}
 
-`TRUNCATE` in the current implementation is not transactional.
+In v2026.2 and later, `TRUNCATE` is transactional by default. You can run it in a transaction block and roll it back, and it's safe to run while other sessions read and write the table, because those statements wait for it.
 
-You should avoid using TRUNCATE in the following circumstances:
+In versions before v2026.2, or if [transactional DDL](../../../../../architecture/transactions/transactional-ddl/) and [table-level locks](../../../../../architecture/transactions/concurrency-control/#table-level-locks) are disabled, `TRUNCATE` is not transactional. Avoid using it in the following circumstances:
 
 * inside of a multi-step transaction
 * concurrently with read and write operations in the same table
 
-If your use case is mostly for CI/CD on smaller datasets, you can use `DELETE FROM table;`.
-This is heavier weight (and also not recommended for very large data sets) but will be transactional.
+In those versions, if your use case is mostly for CI/CD on smaller datasets, you can use `DELETE FROM table;`. This is heavier weight (and also not recommended for very large data sets) but is transactional.
 
-Note that even in PostgreSQL truncate is not [MVCC-safe](https://www.postgresql.org/docs/15/sql-truncate.html).
+As in PostgreSQL, `TRUNCATE` is not [MVCC-safe](https://www.postgresql.org/docs/15/sql-truncate.html).
 
 {{< /note >}}
 
@@ -48,7 +47,7 @@ Note that even in PostgreSQL truncate is not [MVCC-safe](https://www.postgresql.
 
 Specify the name of the table to be truncated.
 
-- `TRUNCATE` acquires `ACCESS EXCLUSIVE` lock on the tables to be truncated. The `ACCESS EXCLUSIVE` locking option is not yet fully supported.
+- `TRUNCATE` acquires an `ACCESS EXCLUSIVE` lock on the tables to be truncated. Reads and writes on those tables wait until the transaction that runs the `TRUNCATE` ends. If table-level locks are disabled, which is the default in versions before v2026.2, the lock isn't enforced.
 - `TRUNCATE` is not supported for foreign tables.
 - `CASCADE` and `RESTRICT` affect what happens when the table that the `TRUNCATE` statement targets has dependent tables. A dependent table (and, in turn, its dependent tables) have that status because they have direct or transitive foreign key constrains to the target table. `CASCADE` causes the closure of dependent tables all to be truncated. And `RESTRICT` causes the `TRUNCATE` attempt to fail if the target table has any dependent tables. This error outcome is the same even when all of the tables are empty. If neither `CASCADE` nor `RESTRICT` is written, then the effect is as if `RESTRICT` had been written.
 

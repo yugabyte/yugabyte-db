@@ -1365,19 +1365,17 @@ Finally, advisory locks can be blocking or non-blocking:
 
 ## Table-level locks
 
-{{<tags/feature/ea idea="1114">}} Table-level locks for YSQL provide a mechanism to coordinate concurrent DML and DDL operations. The feature provides serializable semantics between DMLs and DDLs by introducing distributed locks on YSQL objects. PostgreSQL clients acquire locks to prevent DMLs and DDLs from running concurrently.
+Table-level locks for YSQL provide a mechanism to coordinate concurrent DML and DDL operations. The feature provides serializable semantics between DMLs and DDLs by introducing distributed locks on YSQL objects. PostgreSQL clients acquire locks to prevent DMLs and DDLs from running concurrently.
 
 ### Enable table-level locks
 
-Table-level locks are disabled by default. To enable the feature, set the [yb-tserver](../../../reference/configuration/yb-tserver/) flag `enable_object_locking_for_table_locks` to true.
+Table-level locks are enabled by default in v2026.2 and later, together with [transactional DDL](../transactional-ddl/). The two features are always enabled or disabled together, using the flags [enable_object_locking_for_table_locks](../../../reference/configuration/yb-tserver/#enable-object-locking-for-table-locks) and [ysql_yb_ddl_transaction_block_enabled](../../../reference/configuration/yb-tserver/#ysql-yb-ddl-transaction-block-enabled). Changing either flag requires a restart.
 
-As the table-level locks feature depends on Transactional DDL (currently not enabled by default), you need to enable the flag [ysql_yb_ddl_transaction_block_enabled](../../../architecture/transactions/transactional-ddl/#enable-transactional-ddl).
+Don't turn off table-level locks on a running cluster without contacting {{% support-general %}}. Turning them off in a single step can leave an index with missing rows.
 
-{{< warning title="Warning" >}}
+When you upgrade to v2026.2 from an earlier version, table-level locks take effect after the upgrade is finalized. Until then, DDL statements take no table-level locks.
 
-Do not enable Transactional DDL on a cluster that uses CDC. Transactional DDL currently doesn't support CDC in both [logical replication](../../../architecture/docdb-replication/cdc-logical-replication/) (PostgreSQL) and the [gRPC protocol](../../../architecture/docdb-replication/change-data-capture/). Because table-level locks depend on Transactional DDL, you also must not enable table-level locks if you are using CDC.
-
-{{< /warning >}}
+In versions before v2026.2, both features are disabled by default. To enable them, set both flags to true on every YB-Master and YB-TServer.
 
 ### Using table-level locks
 

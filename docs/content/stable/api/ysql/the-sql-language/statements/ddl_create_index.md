@@ -173,12 +173,12 @@ Repeat steps 1–9 for `child1`, `child2`, and any other partitions as needed.
 {{< note title="Note" >}}
 Step 4 and the surrounding `BEGIN`/`COMMIT` block rely on two features:
 
-- {{<tags/feature/ea idea="1114">}}[Object locking](../../../../../architecture/transactions/concurrency-control/#table-level-locks), for the `LOCK` itself: set the YB-TServer flag `enable_object_locking_for_table_locks=true`.
-- {{<tags/feature/ea idea="1677">}}[Transactional DDL](../../../../../architecture/transactions/transactional-ddl/), to run the `BEGIN`/`COMMIT` block: set the YB-TServer flag `ysql_yb_ddl_transaction_block_enabled=true`. Object locking depends on this flag as well.
+- [Table-level locks](../../../../../architecture/transactions/concurrency-control/#table-level-locks), for the `LOCK` itself.
+- [Transactional DDL](../../../../../architecture/transactions/transactional-ddl/), to run the `BEGIN`/`COMMIT` block.
 
-Do not enable these flags on a cluster that uses CDC. Transactional DDL currently doesn't support CDC. See [Limitations](../../../../../architecture/transactions/transactional-ddl/#limitations).
+Both are enabled by default in v2026.2 and later. In earlier versions, enable them as described in [Enable transactional DDL](../../../../../architecture/transactions/transactional-ddl/#enable-transactional-ddl).
 
-It only serves to hold a lock on the parent so that concurrent reads and writes don't miss the partition's data while it is detached.
+The `LOCK` in Step 4 serves only to hold a lock on the parent so that concurrent reads and writes don't miss the partition's data while it is detached.
 If there are no reads or writes against the parent table during the detach, omit Step 4 and run Steps 5 to 8 as individual statements instead.
 {{< /note >}}
 
