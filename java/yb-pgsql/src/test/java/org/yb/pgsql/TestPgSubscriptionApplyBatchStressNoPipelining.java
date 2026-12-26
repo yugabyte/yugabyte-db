@@ -28,4 +28,10 @@ public class TestPgSubscriptionApplyBatchStressNoPipelining
     flagMap.put("ysql_enable_write_pipelining", "false");
     return flagMap;
   }
+
+  // Covers the flag's default (off).
+  @Override
+  protected boolean enableReadCommitted() {
+    return false;
+  }
 }
