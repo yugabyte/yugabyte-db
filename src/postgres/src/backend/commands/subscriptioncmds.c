@@ -59,8 +59,12 @@
 #include "utils/syscache.h"
 
 /* YB includes */
+#include "access/genam.h"
+#include "catalog/pg_db_role_setting.h"
 #include "pg_yb_utils.h"
+#include "utils/array.h"
 #include "utils/catcache.h"
+#include "utils/fmgroids.h"
 
 /*
  * Options that can be specified by the user in CREATE/ALTER SUBSCRIPTION
@@ -145,6 +149,10 @@ static List *merge_publications(List *oldpublist, List *newpublist, bool addpub,
 static void ReportSlotConnectionError(List *rstates, Oid subid, char *slotname, char *err);
 static void CheckAlterSubOption(Subscription *sub, const char *option,
 								bool slot_needs_update, bool isTopLevel);
+
+/* YB declarations */
+static void yb_warn_of_partial_copy(Oid relid, char state, Oid subowner);
+static bool yb_sync_worker_fast_path(Oid subowner);
 
 
 /*
@@ -1023,6 +1031,12 @@ CreateSubscription(ParseState *pstate, CreateSubscriptionStmt *stmt,
 				CheckSubscriptionTargetRel(relid, pubrelinfo->relkind,
 										   rv->schemaname, rv->relname);
 				has_tables |= (relkind != RELKIND_SEQUENCE);
+
+				if (IsYugaByteEnabled() && yb_tablesync_fast_path &&
+					relkind != RELKIND_SEQUENCE)
+					yb_logicalrep_check_copy_target(relid, subid,
+													opts.copy_data);
+
 				AddSubscriptionRelState(subid, relid, relation_state,
 										InvalidXLogRecPtr, true);
 			}
@@ -1230,6 +1244,11 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 				!bsearch(&relid, subseq_local_oids,
 						 seq_count, sizeof(Oid), oid_cmp))
 			{
+				if (IsYugaByteEnabled() && yb_tablesync_fast_path &&
+					relkind != RELKIND_SEQUENCE)
+					yb_logicalrep_check_copy_target(relid, sub->oid,
+													copy_data);
+
 				AddSubscriptionRelState(sub->oid, relid,
 										copy_data ? SUBREL_STATE_INIT : SUBREL_STATE_READY,
 										InvalidXLogRecPtr, true);
@@ -1376,6 +1395,16 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 										get_rel_name(relid),
 										sub->name));
 			}
+		}
+
+		/*
+		 * YB: warn before the slot drops, which an error can't roll back.
+		 */
+		if (IsYugaByteEnabled())
+		{
+			foreach_ptr(SubRemoveRels, yb_rel, sub_remove_rels)
+				yb_warn_of_partial_copy(yb_rel->relid, yb_rel->state,
+										sub->owner);
 		}
 
 		/*
@@ -2764,6 +2793,9 @@ DropSubscription(DropSubscriptionStmt *stmt, bool isTopLevel)
 		if (!OidIsValid(relid))
 			continue;
 
+		if (IsYugaByteEnabled())
+			yb_warn_of_partial_copy(relid, rstate->state, subowner);
+
 		/*
 		 * Drop the tablesync's origin tracking if exists.
 		 *
@@ -3886,4 +3918,95 @@ defGetStreamingMode(DefElem *def)
 			 errmsg("%s requires a Boolean value or \"parallel\"",
 					def->defname)));
 	return LOGICALREP_STREAM_OFF;	/* keep compiler quiet */
+}
+
+/*
+ * YB: A table leaving its subscription in DATASYNC keeps the rows its
+ * fast-path copy had committed; only a retry of that copy would have removed
+ * them.  Rows committed after the command's snapshot, such as by a sync worker
+ * still copying on another node, get no warning.
+ */
+static void
+yb_warn_of_partial_copy(Oid relid, char state, Oid subowner)
+{
+	if (state == SUBREL_STATE_DATASYNC &&
+		yb_sync_worker_fast_path(subowner) &&
+		yb_logicalrep_table_has_rows(relid))
+		ereport(WARNING,
+				(errmsg("table \"%s.%s\" keeps the rows of an unfinished initial copy",
+						get_namespace_name(get_rel_namespace(relid)),
+						get_rel_name(relid)),
+				 errhint("Truncate the table before copying into it again.")));
+}
+
+/*
+ * YB: yb_tablesync_fast_path as the subscription's sync worker reads it: from
+ * the settings of this database and the subscription owner, in the order
+ * process_settings() applies them, else from this session's reset value.  That
+ * is this node's configuration, unless the session's own role or its startup
+ * options set another.  This session's current value can differ, through a SET,
+ * another role, or an ALTER ... SET made after it connected.  A worker on a
+ * node configured otherwise can still differ.
+ */
+static bool
+yb_sync_worker_fast_path(Oid subowner)
+{
+	const Oid	settings[][2] = {
+		{MyDatabaseId, subowner},
+		{InvalidOid, subowner},
+		{MyDatabaseId, InvalidOid},
+		{InvalidOid, InvalidOid},
+	};
+	Relation	relsetting;
+	bool		found = false;
+	bool		result = false;
+
+	relsetting = table_open(DbRoleSettingRelationId, AccessShareLock);
+	for (int i = 0; i < lengthof(settings) && !found; i++)
+	{
+		ScanKeyData keys[2];
+		SysScanDesc scan;
+		HeapTuple	tup;
+
+		ScanKeyInit(&keys[0], Anum_pg_db_role_setting_setdatabase,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(settings[i][0]));
+		ScanKeyInit(&keys[1], Anum_pg_db_role_setting_setrole,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(settings[i][1]));
+		scan = systable_beginscan(relsetting, DbRoleSettingDatidRolidIndexId,
+								  true, NULL, 2, keys);
+		while (!found && HeapTupleIsValid(tup = systable_getnext(scan)))
+		{
+			Datum		datum;
+			bool		isnull;
+			List	   *names;
+			List	   *values;
+			ListCell   *lc1;
+			ListCell   *lc2;
+
+			datum = heap_getattr(tup, Anum_pg_db_role_setting_setconfig,
+								 RelationGetDescr(relsetting), &isnull);
+			if (isnull)
+				continue;
+
+			TransformGUCArray(DatumGetArrayTypeP(datum), &names, &values);
+			forboth(lc1, names, lc2, values)
+			{
+				if (pg_strcasecmp(lfirst(lc1),
+								  "yb_tablesync_fast_path") == 0)
+				{
+					found = parse_bool(lfirst(lc2), &result);
+					break;
+				}
+			}
+		}
+		systable_endscan(scan);
+	}
+	table_close(relsetting, AccessShareLock);
+
+	if (!found)
+		(void) parse_bool(GetConfigOptionResetString("yb_tablesync_fast_path"),
+						  &result);
+	return result;
 }
