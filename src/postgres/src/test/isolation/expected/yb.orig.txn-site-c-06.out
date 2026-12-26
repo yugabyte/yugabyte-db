@@ -1,0 +1,48 @@
+Parsed test spec with 2 sessions
+
+starting permutation: b_node a_begin a_lt b_ins a_c b_t
+step b_node: SELECT host(inet_server_addr()) AS b_node;
+   b_node
+---------
+127.0.0.2
+(1 row)
+
+step a_begin: BEGIN;
+step a_lt: LOCK TABLE t IN ACCESS EXCLUSIVE MODE;
+step b_ins: INSERT INTO t VALUES (2, 2); <waiting ...>
+step a_c: COMMIT;
+step b_ins: <... completed>
+step b_t: SELECT * FROM t ORDER BY k;
+k|v
+-+-
+1|1
+2|2
+(2 rows)
+
+
+starting permutation: a_adv b_adv a_unall b_unall
+step a_adv: SELECT pg_advisory_lock(1);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step b_adv: SELECT pg_advisory_lock(1); <waiting ...>
+step a_unall: SELECT pg_advisory_unlock_all();
+pg_advisory_unlock_all
+----------------------
+                      
+(1 row)
+
+step b_adv: <... completed>
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step b_unall: SELECT pg_advisory_unlock_all();
+pg_advisory_unlock_all
+----------------------
+                      
+(1 row)
+

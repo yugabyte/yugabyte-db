@@ -1,0 +1,59 @@
+Parsed test spec with 6 sessions
+
+starting permutation: b_begin b_gate0 b_upd1 x_callsql b_c r_sel r_retries
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate0: SELECT pg_advisory_xact_lock(0);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+step x_callsql: CALL p_sql(); <waiting ...>
+step b_c: COMMIT;
+step x_callsql: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step r_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 0
+1|20
+2|20
+3|30
+(4 rows)
+
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: x_mk_e04 g_begin_e04 g_gate0_e04 g_upd1_e04 x_call_e04 g_c_e04 r_sel_e04
+step x_mk_e04: CREATE OR REPLACE PROCEDURE p_sqlc() LANGUAGE sql AS $$
+                   COPY (SELECT 1) TO '/dev/null';
+                   UPDATE t SET v = v + 1 WHERE k IN (0, 1) AND gate(k);
+                 $$;
+step g_begin_e04: BEGIN ISOLATION LEVEL READ COMMITTED;
+step g_gate0_e04: SELECT pg_advisory_xact_lock(0);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step g_upd1_e04: UPDATE t SET v = v + 10 WHERE k = 1;
+step x_call_e04: CALL p_sqlc(); <waiting ...>
+step g_c_e04: COMMIT;
+step x_call_e04: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step r_sel_e04: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 0
+1|20
+2|20
+3|30
+(4 rows)
+
