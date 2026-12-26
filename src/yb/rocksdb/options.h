@@ -1577,10 +1577,22 @@ struct ReadOptions {
   // files from being added to MergeIterator. By default doesn't filter files.
   const IteratorFilter* iterator_filter = nullptr;
 
-  Slice user_key_for_filter;
+  // User key for checking SST files when the iterator is created. SST files excluded at this point
+  // are not added to the iterator, so Iterator::UpdateFilterKey() doesn't check them again.
+  //
+  // All records the iterator needs should have the same bloom filter key (see
+  // FilterPolicy::KeyTransformer) as this user key, otherwise the iterator can miss them. Records
+  // with an empty bloom filter key are not added to bloom filters, so we can only find them with a
+  // user key that also has an empty bloom filter key. Such a user key doesn't exclude any SST
+  // files.
+  //
+  // The same applies to Iterator::UpdateFilterKey(), but only until its next call.
+  Slice common_user_key_for_filter;
 
   // Defer iterator filter checks to iteration phase. I.e. user could call UpdateFilterKey
   // before Seek/Next, to recheck file filter for all SST files.
+  // If common_user_key_for_filter is not empty, we also check SST files when the iterator is
+  // created.
   bool defer_iterator_filter = false;
 
   std::shared_ptr<ReadFileFilter> file_filter;

@@ -81,7 +81,8 @@ class EmptyScanChoices : public ScanChoices {
 Result<ScanChoicesPtr> ScanChoices::Create(
     const DocReadContext& doc_read_context, const qlexpr::YQLScanSpec& doc_spec,
     const qlexpr::ScanBounds& bounds, Slice table_key_prefix,
-    AllowVariableBloomFilter allow_variable_bloom_filter) {
+    AllowVariableBloomFilter allow_variable_bloom_filter,
+    BloomFilterPolicyGroups bloom_filter_policy_groups) {
   const auto& schema = doc_read_context.schema();
   auto prefixlen = doc_spec.prefix_length();
   auto num_hash_cols = schema.num_hash_key_columns();
@@ -112,12 +113,13 @@ Result<ScanChoicesPtr> ScanChoices::Create(
   if (doc_spec.options() || (doc_spec.range_bounds() && !bounds.trivial) || valid_prefixlen) {
     auto result = std::make_unique<HybridScanChoices>(
         schema, doc_spec, bounds.lower, bounds.upper, table_key_prefix);
-    RETURN_NOT_OK(result->Init(doc_read_context));
+    RETURN_NOT_OK(result->Init(doc_read_context, bloom_filter_policy_groups));
     return result;
   }
 
   return std::make_unique<EmptyScanChoices>(VERIFY_RESULT(BloomFilterOptions::Make(
-      doc_read_context, bounds.lower, bounds.upper, allow_variable_bloom_filter)));
+      doc_read_context, bounds.lower, bounds.upper, allow_variable_bloom_filter,
+      bloom_filter_policy_groups)));
 }
 
 ScanChoicesPtr ScanChoices::CreateEmpty() {

@@ -25,6 +25,8 @@
 
 #include <memory>
 
+#include <boost/container/small_vector.hpp>
+
 #include "yb/rocksdb/rocksdb_fwd.h"
 #include "yb/rocksdb/options.h"
 #include "yb/rocksdb/table/internal_iterator.h"
@@ -70,10 +72,13 @@ class MergeIteratorBuilderBase {
   // Return the result merging iterator.
   InternalIterator* Finish();
 
+  // filter_policies - see Iterator::filter_policies().
   void SetupIteratorFilter(
-      const IteratorFilter* filter, const QueryOptions& filter_options) {
+      const IteratorFilter* filter, const QueryOptions& filter_options,
+      const FilterPolicies& filter_policies) {
     filter_ = filter;
     filter_options_ = filter_options;
+    filter_policies_ = filter_policies;
   }
 
  private:
@@ -82,6 +87,7 @@ class MergeIteratorBuilderBase {
   boost::container::small_vector<InternalIterator*, kMergeIteratorNumReserved> iterators_;
   const IteratorFilter* filter_ = nullptr;
   QueryOptions filter_options_;
+  FilterPolicies filter_policies_;
 };
 
 template <typename IteratorType>

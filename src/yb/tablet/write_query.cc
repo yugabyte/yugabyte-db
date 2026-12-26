@@ -888,9 +888,11 @@ Status WriteQuery::DoExecute() {
   isolation_level_ = VERIFY_RESULT(tablet->GetIsolationLevelFromPB(write_batch));
   const RowMarkType row_mark_type = GetRowMarkTypeFromPB(write_batch);
   const auto& metadata = *tablet->metadata();
+  // We also use it for the conflict check, to avoid locking the metadata again.
+  const auto primary_table_info = metadata.primary_table_info();
 
-  const bool transactional_table = metadata.schema()->table_properties().is_transactional() ||
-                                   force_txn_path_;
+  const bool transactional_table =
+      primary_table_info->schema().table_properties().is_transactional() || force_txn_path_;
 
   if (!transactional_table && isolation_level_ != IsolationLevel::NON_TRANSACTIONAL) {
     YB_LOG_EVERY_N_SECS(DFATAL, 30)
@@ -1049,7 +1051,8 @@ Status WriteQuery::DoExecute() {
         TransactionalConflictsResolved();
         TRACE("TransactionalConflictsResolved");
       },
-      skip_prefix_locks);
+      skip_prefix_locks,
+      tablet->GetConflictCheckBloomFilterPolicyGroups(*primary_table_info));
 }
 
 void WriteQuery::NonTransactionalConflictsResolved(HybridTime now, HybridTime result) {

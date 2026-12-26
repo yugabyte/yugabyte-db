@@ -328,5 +328,45 @@ TEST(TestSchema, TestTableProperties) {
   ASSERT_FALSE(properties3.HasDefaultTimeToLive());
 }
 
+// Comparisons and alters leave yb_bloom_filter_prefix_columns out.
+TEST(TestSchema, TestBloomFilterPrefixColumnsNotCompared) {
+  TableProperties properties1;
+  properties1.SetBloomFilterPrefixColumns(3);
+  TableProperties properties2;
+  properties2.SetBloomFilterPrefixColumns(5);
+  TableProperties properties3;
+
+  ASSERT_EQ(properties1, properties2);
+  ASSERT_EQ(properties1, properties3);
+  ASSERT_TRUE(properties1.Equivalent(properties2));
+  ASSERT_TRUE(properties1.Equivalent(properties3));
+
+  auto make_schema = [](const TableProperties& properties) {
+    return Schema({ ColumnSchema("col1", DataType::INT32, ColumnKind::RANGE_ASC_NULL_FIRST),
+                    ColumnSchema("col2", DataType::INT32) },
+                  { ColumnId(10), ColumnId(11) }, properties);
+  };
+  auto schema1 = make_schema(properties1);
+  auto schema2 = make_schema(properties2);
+  auto schema3 = make_schema(properties3);
+  ASSERT_TRUE(schema1.Equals(schema2));
+  ASSERT_TRUE(schema1.Equals(schema3));
+  ASSERT_TRUE(schema1.EquivalentForDataCopy(schema2));
+  ASSERT_TRUE(schema1.EquivalentForDataCopy(schema3));
+
+  // An alter request never changes it: not with another value, not without one.
+  TablePropertiesPB alter_with_value;
+  alter_with_value.set_yb_bloom_filter_prefix_columns(7);
+  TablePropertiesPB alter_without_value;
+  for (const auto* alter : {&alter_with_value, &alter_without_value}) {
+    auto altered = properties1;
+    altered.AlterFromTablePropertiesPB(*alter);
+    ASSERT_EQ(std::optional<uint32_t>(3), altered.bloom_filter_prefix_columns());
+    TableProperties altered_unset;
+    altered_unset.AlterFromTablePropertiesPB(*alter);
+    ASSERT_FALSE(altered_unset.bloom_filter_prefix_columns().has_value());
+  }
+}
+
 } // namespace tablet
 } // namespace yb

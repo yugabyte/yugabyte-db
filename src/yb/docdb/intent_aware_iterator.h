@@ -156,10 +156,8 @@ class IntentAwareIterator final {
   Result<const FetchedEntry&> FetchNext();
 
   // Directly fetches the entry from the underlying iterator for the specified key. Returns null
-  // when the entry is not found. If `update_filter_key` is true, the key must remain alive until
-  // the next filter-key update is performed. The latter only makes sense if the iterator was
-  // created with a variable bloom filter.
-  Result<const FetchedEntry*> FetchEntry(Slice key, UpdateFilterKey update_filter_key);
+  // when the entry is not found.
+  Result<const FetchedEntry*> FetchEntry(Slice key);
 
   const ReadHybridTime& read_time() const {
     return read_time_;
@@ -208,7 +206,12 @@ class IntentAwareIterator final {
   // Returns DocHybridTime::kInvalid if no such record was found.
   Result<DocHybridTime> FindOldestRecord(Slice key_without_ht, HybridTime min_hybrid_time);
 
-  void UpdateFilterKey(Slice user_key_for_filter, Slice seek_key = Slice());
+  // See rocksdb::Iterator::UpdateFilterKey().
+  void UpdateFilterKey(const UserKeyForFilter& key_for_filter, Slice seek_key);
+  // See rocksdb::Iterator::filter_policies().
+  const rocksdb::FilterPolicies& filter_policies() { return iter_->filter_policies(); }
+  // See BoundedRocksDbIterator::UpdateFilterKey().
+  void UpdateFilterKey(const UserKeyForUpToV3Filter& key_for_filter, Slice seek_key);
 
   void DebugDump();
 

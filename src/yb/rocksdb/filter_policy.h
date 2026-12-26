@@ -37,6 +37,7 @@
 #include <memory>
 
 #include "yb/rocksdb/env.h"
+#include "yb/rocksdb/rocksdb_fwd.h"
 
 #include "yb/util/slice.h"
 
@@ -176,6 +177,15 @@ class FilterPolicy {
   // block-based filter prefix_extractor should also be applicable to user key, because
   // block filter containing required key prefix is retrieved from data index based on user key.
   virtual const KeyTransformer* GetKeyTransformer() const { return nullptr; }
+
+  // Returns a mask with the bit of this policy's group. A read chooses which groups to check, see
+  // BloomFilterAwareFileFilter. Should always return the same value, because we store it when an
+  // SST file is opened.
+  virtual FilterGroupsMask GroupMask() const = 0;
+
+  // For policies without a group of their own. Only reads that check all groups check them. Uses
+  // the last bit, so that it is different from groups that users of RocksDB define.
+  static constexpr FilterGroupsMask kDefaultGroupMask = FilterGroupsMask{1} << 63;
 
   static constexpr size_t kDefaultFixedSizeFilterBits = 65536;
   static constexpr double kDefaultFixedSizeFilterErrorRate = 0.01;

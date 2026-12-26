@@ -206,6 +206,9 @@ void TableProperties::ToTablePropertiesPB(TablePropertiesPB *pb) const {
   if (HasReplicaIdentity()) {
     pb->set_ysql_replica_identity(*ysql_replica_identity_);
   }
+  if (bloom_filter_prefix_columns_) {
+    pb->set_yb_bloom_filter_prefix_columns(*bloom_filter_prefix_columns_);
+  }
 }
 
 TableProperties TableProperties::FromTablePropertiesPB(const TablePropertiesPB& pb) {
@@ -236,6 +239,9 @@ TableProperties TableProperties::FromTablePropertiesPB(const TablePropertiesPB& 
   }
   if (pb.has_ysql_replica_identity()) {
     table_properties.SetReplicaIdentity(pb.ysql_replica_identity());
+  }
+  if (pb.has_yb_bloom_filter_prefix_columns()) {
+    table_properties.SetBloomFilterPrefixColumns(pb.yb_bloom_filter_prefix_columns());
   }
   table_properties.set_partitioning_version(
       pb.has_partitioning_version() ? pb.partitioning_version() : 0);
@@ -277,6 +283,9 @@ void TableProperties::AlterFromTablePropertiesPB(const TablePropertiesPB& pb) {
   // owns_vector_reverse_mapping and writes_vector_reverse_mapping are fixed at table creation
   // (master CreateTable) and restored from backup metadata. They are intentionally not merged here
   // so ALTER TABLE cannot change the values after table creation.
+
+  // Don't merge yb_bloom_filter_prefix_columns: it can't change after table creation, but REPLICA
+  // IDENTITY resends all cached properties.
 }
 
 void TableProperties::Reset() {
@@ -292,6 +301,7 @@ void TableProperties::Reset() {
       PREDICT_TRUE(FLAGS_TEST_partitioning_version < 0) ? kCurrentPartitioningVersion
                                                         : FLAGS_TEST_partitioning_version;
   ysql_replica_identity_ = std::nullopt;
+  bloom_filter_prefix_columns_ = std::nullopt;
   owns_vector_reverse_mapping_ = false;
   writes_vector_reverse_mapping_ = true;
 }
@@ -315,6 +325,10 @@ string TableProperties::ToString() const {
 
   if (HasReplicaIdentity()) {
     fields += Format("ysql_replica_identity: $0 ", *ysql_replica_identity_);
+  }
+
+  if (bloom_filter_prefix_columns_) {
+    fields += Format("bloom_filter_prefix_columns: $0 ", *bloom_filter_prefix_columns_);
   }
 
   return Format("{$0}", fields);

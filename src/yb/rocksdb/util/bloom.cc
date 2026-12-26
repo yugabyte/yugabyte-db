@@ -274,6 +274,8 @@ class BloomFilterPolicy : public FilterPolicy {
     return use_block_based_builder_ ? FilterType::kBlockBasedFilter : FilterType::kFullFilter;
   }
 
+  FilterGroupsMask GroupMask() const override { return kDefaultGroupMask; }
+
   const char* Name() const override {
     return "rocksdb.BuiltinBloomFilter";
   }
@@ -484,6 +486,8 @@ class FixedSizeFilterPolicy : public FilterPolicy {
   }
 
   virtual FilterType GetFilterType() const override { return FilterType::kFixedSizeFilter; }
+
+  FilterGroupsMask GroupMask() const override { return kDefaultGroupMask; }
 
   virtual const char* Name() const override {
     return "rocksdb.FixedSizeBloomFilter";

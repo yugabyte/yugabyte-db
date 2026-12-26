@@ -71,14 +71,32 @@ class BoundedRocksDbIterator final : public rocksdb::Iterator {
   }
 
   void UseFastNext(bool value) override;
-  void UpdateFilterKey(Slice user_key_for_filter, Slice seek_key) override;
+
+  const rocksdb::FilterPolicies& filter_policies() const override {
+    return iterator_->filter_policies();
+  }
+
+  // See rocksdb::Iterator::UpdateFilterKey().
+  void UpdateFilterKey(const UserKeyForFilter& key_for_filter, Slice seek_key);
+
+  // For scans that pass the same key as before DocKeyPrefixFilter.<k>: the whole scan target,
+  // without cutting it with UserKeyForFilter::Prefix(). Other code should use UserKeyForFilter.
+  //
+  // Should only be called if the iterator checks only bloom filters of
+  // BloomFilterPolicyGroup::kUpToV3. Otherwise logs DFATAL and uses an empty key, which doesn't
+  // exclude any SST files.
+  void UpdateFilterKey(const UserKeyForUpToV3Filter& key_for_filter, Slice seek_key);
 
  private:
+  // Private, so DocDB code can't pass a raw slice and has to use UserKeyForFilter.
+  void UpdateFilterKey(Slice user_key_for_filter, Slice seek_key) override;
+
   const rocksdb::KeyValueEntry& FilterEntry(const rocksdb::KeyValueEntry& entry) const;
   Slice ClampToLowerKeyBound(Slice key) const;
 
   std::unique_ptr<rocksdb::Iterator> iterator_;
   const KeyBounds* key_bounds_ = nullptr;
+  bool checks_all_filters_ = false;
 };
 
 } // namespace yb::docdb

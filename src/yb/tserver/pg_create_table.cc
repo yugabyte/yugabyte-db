@@ -117,6 +117,10 @@ Status PgCreateTable::Exec(
     table_properties.SetNumTablets(req_.num_tablets());
     set_table_properties = true;
   }
+  if (req_.has_yb_bloom_filter_prefix_columns()) {
+    table_properties.SetBloomFilterPrefixColumns(req_.yb_bloom_filter_prefix_columns());
+    set_table_properties = true;
+  }
   if (set_table_properties) {
     if (req_.schema_name() == "pg_catalog") {
       table_properties.SetReplicaIdentity(PgReplicaIdentity::NOTHING);

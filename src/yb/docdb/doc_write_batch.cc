@@ -98,7 +98,7 @@ struct DocWriteBatch::LazyIterator {
     if (!iterator) {
       iterator = CreateIntentAwareIterator(
           *doc_db,
-          BloomFilterOptions::Fixed(doc_path->encoded_doc_key().AsSlice()),
+          BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(doc_path->encoded_doc_key().AsSlice())),
           query_id,
           TransactionOperationContext(),
           *read_operation_data);
@@ -713,7 +713,7 @@ Status DocWriteBatch::ReplaceRedisInList(
 
   auto iter = CreateIntentAwareIterator(
       doc_db_,
-      BloomFilterOptions::Fixed(key_prefix_.AsSlice()),
+      BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(key_prefix_.AsSlice())),
       query_id,
       TransactionOperationContext(),
       read_operation_data);
@@ -813,7 +813,7 @@ Status DocWriteBatch::ReplaceCqlInList(
 
   auto iter = yb::docdb::CreateIntentAwareIterator(
       doc_db_,
-      BloomFilterOptions::Fixed(key_prefix_.AsSlice()),
+      BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(key_prefix_.AsSlice())),
       query_id,
       TransactionOperationContext(),
       read_operation_data);

@@ -859,8 +859,9 @@ void Version::AddLevel0Iterators(
     MergeIteratorBuilderType* merge_iter_builder,
     Arena* arena,
     const CreateIteratorFunc& create_iterator_func) {
-  FilterKeyCache filter_key_cache(read_options.user_key_for_filter);
+  FilterKeyCache filter_key_cache(read_options.common_user_key_for_filter);
   auto filter_options = QueryOptions::FromReadOptions(read_options);
+  FilterPolicies filter_policies;
   bool added_iterator = false;
   for (size_t i = 0; i < storage_info_.LevelFilesBrief(0).num_files; i++) {
     const auto& file = storage_info_.LevelFilesBrief(0).files[i];
@@ -869,10 +870,20 @@ void Version::AddLevel0Iterators(
       TableCache::TableReaderWithHandle trwh;
       Status s = GetLevel0TableReader(cfd_, read_options, soptions, file, &trwh);
       if (s.ok()) {
-        if (!read_options.iterator_filter || read_options.defer_iterator_filter ||
+        // In deferred mode, common_user_key_for_filter is either empty or valid for all later keys,
+        // so we can already skip SST files.
+        if (!read_options.iterator_filter ||
+            (read_options.defer_iterator_filter &&
+             read_options.common_user_key_for_filter.empty()) ||
             read_options.iterator_filter->Filter(
-                filter_options, read_options.user_key_for_filter, &filter_key_cache,
+                filter_options, read_options.common_user_key_for_filter, &filter_key_cache,
                 /* filter_cache = */ nullptr, trwh.table_reader)) {
+          if (read_options.defer_iterator_filter) {
+            const auto* policy = trwh.table_reader->filter_policy();
+            if (policy && !std::ranges::contains(filter_policies, policy)) {
+              filter_policies.push_back(policy);
+            }
+          }
           file_iter = create_iterator_func(&trwh, i);
         } else {
           file_iter = nullptr;
@@ -888,7 +899,8 @@ void Version::AddLevel0Iterators(
   }
 
   if (added_iterator && read_options.defer_iterator_filter) {
-    SetupIteratorFilter(merge_iter_builder, read_options.iterator_filter, filter_options);
+    SetupIteratorFilter(
+        merge_iter_builder, read_options.iterator_filter, filter_options, filter_policies);
   }
 }
 

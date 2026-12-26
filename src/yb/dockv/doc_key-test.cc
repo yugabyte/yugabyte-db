@@ -976,4 +976,133 @@ TEST_F(DocKeyTest, TestEnumerateIntents) {
   }
 }
 
+// The hash code is a separate DocKey component.
+TEST_F(DocKeyTest, KeyColumnsToDocKeyComponents) {
+  // Range-sharded: no hash code.
+  ASSERT_EQ(KeyColumnsToDocKeyComponents(1, 0), 1);
+  ASSERT_EQ(KeyColumnsToDocKeyComponents(3, 0), 3);
+  for (size_t num_hash : {1, 2, 3}) {
+    // The hash code is a component before the hash columns.
+    ASSERT_EQ(KeyColumnsToDocKeyComponents(num_hash, num_hash), num_hash + 1) << num_hash;
+    ASSERT_EQ(KeyColumnsToDocKeyComponents(num_hash + 2, num_hash), num_hash + 3) << num_hash;
+  }
+}
+
+TEST_F(DocKeyTest, TryGetEncodedPrefixSize) {
+  const auto size = [](const DocKey& key, size_t num_key_columns) {
+    return DocKey::TryGetEncodedPrefixSize(key.Encode().AsSlice(), num_key_columns);
+  };
+  // The encoding without the range group's end marker.
+  const auto open_size = [](const DocKey& key) {
+    return std::optional<size_t>(key.Encode().size() - 1);
+  };
+
+  const DocKey range(MakeKeyEntryValues("r1", "r2", "r3"));
+  ASSERT_EQ(size(range, 1), open_size(DocKey(MakeKeyEntryValues("r1"))));
+  ASSERT_EQ(size(range, 2), open_size(DocKey(MakeKeyEntryValues("r1", "r2"))));
+  ASSERT_EQ(size(range, 3), open_size(range));
+  ASSERT_EQ(size(range, 4), std::nullopt);
+
+  const DocKey hashed(0x1234, MakeKeyEntryValues("h1", "h2"), MakeKeyEntryValues("r1", "r2"));
+  // Only a part of the hash columns.
+  ASSERT_EQ(size(hashed, 1), std::nullopt);
+  // Includes the hash group's end marker.
+  ASSERT_EQ(size(hashed, 2), open_size(DocKey(0x1234, MakeKeyEntryValues("h1", "h2"), {})));
+  ASSERT_EQ(size(hashed, 3),
+            open_size(DocKey(0x1234, MakeKeyEntryValues("h1", "h2"), MakeKeyEntryValues("r1"))));
+  ASSERT_EQ(size(hashed, 4), open_size(hashed));
+  ASSERT_EQ(size(hashed, 5), std::nullopt);
+
+  // The prefix includes the colocation id.
+  DocKey colocated(MakeKeyEntryValues("r1", "r2"));
+  colocated.set_colocation_id(16385);
+  DocKey colocated_first(MakeKeyEntryValues("r1"));
+  colocated_first.set_colocation_id(16385);
+  ASSERT_EQ(size(colocated, 1), open_size(colocated_first));
+
+  // A special value isn't a column value, but NULL is.
+  const KeyEntryValue first("r1");
+  const DocKey special(KeyEntryValues{first, KeyEntryValue(KeyEntryType::kHighest)});
+  ASSERT_EQ(size(special, 1), open_size(DocKey(KeyEntryValues{first})));
+  ASSERT_EQ(size(special, 2), std::nullopt);
+  const DocKey with_null(KeyEntryValues{first, KeyEntryValue(KeyEntryType::kNullLow)});
+  ASSERT_EQ(size(with_null, 2), open_size(with_null));
+
+  // Inside the hash group we don't know the number of hash columns.
+  const auto hash_encoded = hashed.Encode();
+  const auto hash_part_size = *size(hashed, 2);
+  ASSERT_EQ(DocKey::TryGetEncodedPrefixSize(
+                hash_encoded.AsSlice().Prefix(hash_part_size), 2), hash_part_size);
+  ASSERT_EQ(DocKey::TryGetEncodedPrefixSize(
+                hash_encoded.AsSlice().Prefix(hash_part_size - 1), 2), std::nullopt);
+}
+
+TEST_F(DocKeyTest, NumSharedLeadingKeyColumns) {
+  auto range = [](std::initializer_list<KeyEntryValue> values) {
+    return DocKey(KeyEntryValues(values)).Encode();
+  };
+  auto i32 = [](int32_t v) { return KeyEntryValue::Int32(v); };
+  const auto highest = KeyEntryValue(KeyEntryType::kHighest);
+  const auto lowest = KeyEntryValue(KeyEntryType::kLowest);
+
+  auto shared = [](const KeyBytes& lower, const KeyBytes& upper) {
+    return CHECK_RESULT(DocKey::NumSharedLeadingKeyColumns(lower.AsSlice(), upper.AsSlice()));
+  };
+  ASSERT_EQ(shared(range({i32(1), i32(2), i32(3)}), range({i32(1), i32(2), i32(3)})), 3);
+  ASSERT_EQ(shared(range({i32(1), i32(2), i32(3)}), range({i32(1), i32(2), i32(4)})), 2);
+  ASSERT_EQ(shared(range({i32(1), i32(2), lowest}), range({i32(1), i32(2), highest})), 2);
+  ASSERT_EQ(shared(range({i32(1), lowest}), range({i32(1), i32(5), highest})), 1);
+  ASSERT_EQ(shared(range({i32(1)}), range({i32(2)})), 0);
+  ASSERT_EQ(shared(range({lowest}), range({highest})), 0);
+
+  auto hashed = [](uint16_t hash, std::initializer_list<KeyEntryValue> h,
+                   std::initializer_list<KeyEntryValue> r) {
+    return DocKey(hash, KeyEntryValues(h), KeyEntryValues(r)).Encode();
+  };
+  ASSERT_EQ(shared(hashed(7, {i32(1), i32(2)}, {i32(3), lowest}),
+                   hashed(7, {i32(1), i32(2)}, {i32(3), highest})), 3);
+  ASSERT_EQ(shared(hashed(7, {i32(1), i32(2)}, {lowest}),
+                   hashed(7, {i32(1), i32(2)}, {highest})), 2);
+  ASSERT_EQ(shared(hashed(7, {i32(1), i32(2)}, {i32(3)}),
+                   hashed(8, {i32(1), i32(2)}, {i32(3)})), 0);
+
+  ASSERT_EQ(shared(hashed(7, {i32(1)}, {i32(3), lowest}), hashed(7, {i32(1)}, {i32(3), highest})),
+            2);
+  ASSERT_EQ(shared(hashed(7, {i32(1)}, {lowest}), hashed(7, {i32(1)}, {highest})), 1);
+  ASSERT_EQ(shared(hashed(7, {i32(1), i32(2), i32(3)}, {i32(4), lowest}),
+                   hashed(7, {i32(1), i32(2), i32(3)}, {i32(4), highest})), 4);
+  ASSERT_EQ(shared(hashed(7, {i32(1), i32(2), i32(3)}, {lowest}),
+                   hashed(7, {i32(1), i32(2), i32(3)}, {highest})), 3);
+
+  // A colocation or cotable id in front of the key is not a key column.
+  for (const bool cotable : {false, true}) {
+    auto with_id = [cotable, &i32](const KeyEntryValue& last) {
+      DocKey key(KeyEntryValues({i32(1), i32(2), last}));
+      if (cotable) {
+        key.set_cotable_id(CHECK_RESULT(Uuid::FromHexString("0123456789abcdef0123456789abcdef")));
+      } else {
+        key.set_colocation_id(12345);
+      }
+      return key.Encode();
+    };
+    ASSERT_EQ(shared(with_id(i32(3)), with_id(i32(3))), 3) << "cotable: " << cotable;
+    ASSERT_EQ(shared(with_id(lowest), with_id(highest)), 2) << "cotable: " << cotable;
+  }
+
+  // This is fewer columns than DocKeyV3Filter covers.
+  ASSERT_EQ(shared(hashed(7, {i32(1), i32(2)}, {i32(3)}),
+                   hashed(7, {i32(1), i32(5)}, {i32(3)})), 1);
+
+  // Without a bound the scan doesn't have shared columns.
+  const auto range_key = DocKey(MakeKeyEntryValues("r1", "r2")).Encode();
+  const auto hash_key =
+      DocKey(0x1234, MakeKeyEntryValues("h1"), MakeKeyEntryValues("r1")).Encode();
+  for (const auto& key : {Slice(), range_key.AsSlice(), hash_key.AsSlice()}) {
+    ASSERT_EQ(ASSERT_RESULT(DocKey::NumSharedLeadingKeyColumns(Slice(), key)), 0)
+        << key.ToDebugHexString();
+    ASSERT_EQ(ASSERT_RESULT(DocKey::NumSharedLeadingKeyColumns(key, Slice())), 0)
+        << key.ToDebugHexString();
+  }
+}
+
 }  // namespace yb::dockv

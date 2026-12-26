@@ -648,7 +648,7 @@ Result<bool> QLWriteOperation::HasDuplicateUniqueIndexValueBackward(
   KeyBuffer upperbound_buffer(pk_doc_key_->Encode().AsSlice(), Slice(&highest, 1));
   auto iter = CreateIntentAwareIterator(
       data.doc_write_batch->doc_db(),
-      BloomFilterOptions::Fixed(pk_doc_key_->Encode().AsSlice()),
+      BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(pk_doc_key_->Encode().AsSlice())),
       request_.query_id(),
       txn_op_context_,
       // This should be done with kMaxReadTime so that we do not filter out any records.

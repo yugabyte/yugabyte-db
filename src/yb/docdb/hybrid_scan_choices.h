@@ -249,7 +249,10 @@ class HybridScanChoices : public ScanChoices {
       const dockv::KeyBytes& upper_doc_key,
       Slice table_key_prefix);
 
-  Status Init(const DocReadContext& doc_read_context);
+  // Chooses the bloom filter mode. With only kUpToV3, does it the same way as before
+  // DocKeyPrefixFilter.<k>, otherwise see InitBloomFilter().
+  Status Init(
+      const DocReadContext& doc_read_context, BloomFilterPolicyGroups bloom_filter_policy_groups);
 
   bool Finished() const override {
     return finished_;
@@ -268,6 +271,30 @@ class HybridScanChoices : public ScanChoices {
 
  private:
   friend class ScanChoicesTest;
+
+  // Values of the leading DocKey components of a scan bound, pointing into the bound.
+  using ComponentValues = boost::container::small_vector<Slice, 8>;
+
+  // The part of Init() for when bloom_filter_policy_groups is not only kUpToV3. Chooses variable
+  // mode if options fix more leading key columns than both bounds share, otherwise fixed if the
+  // bounds share enough of them. PrepareIterator() can still switch from variable to fixed.
+  Status InitBloomFilter(const Schema& schema, BloomFilterPolicyGroups bloom_filter_policy_groups);
+
+  // Returns 0 if fewer than min_key_columns leading key columns have only single-value options.
+  size_t NumKeyColumnsForVariableMode(size_t min_key_columns) const;
+
+  // If this allows longer bloom filter keys, replaces options of the first shared_components DocKey
+  // components, which have the same values in both scan bounds, with these values.
+  Status FixBoundColumns(size_t shared_components);
+
+  Result<ComponentValues> DecodeLowerBoundValues(size_t num_components) const;
+
+  // Whether each of the first values.size() DocKey components has only single-value options, or one
+  // option that we can replace with the value.
+  bool CanFixComponents(const ComponentValues& values) const;
+
+  // Should only be called if CanFixComponents(values).
+  void FixComponents(const ComponentValues& values);
 
   using OptionRangeIterator = std::vector<OptionRange>::const_iterator;
 
@@ -317,12 +344,21 @@ class HybridScanChoices : public ScanChoices {
   // mutation of scan_target_ that leaves it in a valid state.
   Status SyncIteratorToScanTarget(IntentAwareIterator* iterator);
 
+  // Updates the user key for bloom filter from the current scan target, for variable mode. Uses
+  // UserKeyForUpToV3Filter if we only check bloom filters of BloomFilterPolicyGroup::kUpToV3.
+  Status UpdateFilterKeyFromScanTarget(IntentAwareIterator& iter);
+
   const bool is_forward_scan_;
   ScanTarget scan_target_;
   bool finished_ = false;
   bool has_hash_columns_ = false;
   size_t num_hash_cols_;
-  size_t num_bloom_filter_cols_;
+  // Number of key columns in a variable mode user key for bloom filter, and of DocKey components
+  // for them.
+  size_t bloom_filter_key_columns_ = 0;
+  size_t num_bloom_filter_components_ = 0;
+  // The number of leading key columns that both scan bounds share.
+  size_t num_shared_key_columns_ = 0;
 
   // True if CurrentTargetMatchesKey should return true all the time as
   // the filter this ScanChoices iterates over is trivial.

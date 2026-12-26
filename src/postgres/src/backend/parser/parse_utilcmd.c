@@ -240,6 +240,10 @@ transformCreateStmt(CreateStmt *stmt, const char *queryString)
 		return NIL;
 	}
 
+	/* YB: IF NOT EXISTS doesn't skip the statement. */
+	if (IsYugaByteEnabled())
+		YbCheckBloomFilterPrefixColumnsAfterLookup((Node *) stmt);
+
 	/*
 	 * If the target relation name isn't schema-qualified, make it so.  This
 	 * prevents some corner cases in which added-on rewritten commands might
@@ -1729,6 +1733,7 @@ transformTableLikeClause(CreateStmtContext *cxt, TableLikeClause *table_like_cla
 				primary_key->contype = CONSTR_PRIMARY;
 				primary_key->conname = index_stmt->idxname;
 				primary_key->options = index_stmt->options;
+				primary_key->yb_cloned = index_stmt->yb_cloned;
 				primary_key->indexspace = NULL;
 				if (table_like_clause->yb_tablespaceOid != InvalidOid)
 					primary_key->indexspace =
@@ -2521,6 +2526,9 @@ generateClonedIndexStmt(RangeVar *heapRel, Relation source_idx,
 	/* Clean up */
 	ReleaseSysCache(ht_idxrel);
 	ReleaseSysCache(ht_am);
+
+	/* YB: a colocated or temporary copy drops the bloom filter option. */
+	index->yb_cloned = true;
 
 	return index;
 }

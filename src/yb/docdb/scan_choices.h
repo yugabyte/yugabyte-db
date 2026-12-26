@@ -65,7 +65,8 @@ class ScanChoices {
   static Result<ScanChoicesPtr> Create(
       const DocReadContext& doc_read_context, const qlexpr::YQLScanSpec& doc_spec,
       const qlexpr::ScanBounds& bounds, Slice table_key_prefix,
-      AllowVariableBloomFilter allow_variable_bloom_filter);
+      AllowVariableBloomFilter allow_variable_bloom_filter,
+      BloomFilterPolicyGroups bloom_filter_policy_groups);
 
   static ScanChoicesPtr CreateEmpty();
 };

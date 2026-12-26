@@ -2007,4 +2007,11 @@ extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
 #define YB_XCLUSTER_DDL_QUEUE_TABLE_NAME		"ddl_queue"
 #define YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME	"replicated_ddls"
 
+extern DefElem *YbFindBloomFilterPrefixColumns(List *options);
+extern void YbCheckBloomFilterPrefixColumnsInStmt(Node *parsetree,
+												  ProcessUtilityContext context);
+extern void YbCheckBloomFilterPrefixColumnsAfterLookup(Node *stmt);
+extern void YbCheckBloomFilterPrefixColumnsInAlterTable(Relation rel,
+														AlterTableCmd *cmd);
+
 #endif							/* PG_YB_UTILS_H */

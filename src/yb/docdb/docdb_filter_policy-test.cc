@@ -11,13 +11,39 @@
 // under the License.
 //
 
-#include "yb/dockv/doc_key.h"
-#include "yb/docdb/docdb_filter_policy.h"
+#include <limits>
+#include <string>
+#include <vector>
 
+#include "yb/common/schema.h"
+
+#include "yb/dockv/doc_key.h"
+#include "yb/dockv/value_type.h"
+
+#include "yb/docdb/docdb_filter_policy.h"
+#include "yb/docdb/docdb_rocksdb_util.h"
+
+#include "yb/rocksdb/cache.h"
+#include "yb/rocksdb/options.h"
+#include "yb/rocksdb/statistics.h"
+#include "yb/rocksdb/table.h"
+#include "yb/rocksdb/table/block_based_table_factory.h"
+#include "yb/rocksdb/table/block_based_table_reader.h"
+#include "yb/rocksdb/util/testutil.h"
+
+#include "yb/tablet/tablet_options.h"
+
+#include "yb/util/env.h"
+#include "yb/util/size_literals.h"
+#include "yb/util/stol_utils.h"
 #include "yb/util/test_util.h"
 
 using rocksdb::FilterBitsBuilder;
 using rocksdb::FilterBitsReader;
+
+DECLARE_int64(db_filter_block_size_bytes);
+
+using namespace yb::size_literals;
 
 namespace yb::docdb {
 
@@ -65,6 +91,378 @@ TEST_F(DocDBFilterPolicyTest, TestKeyMatching) {
     ASSERT_TRUE(may_match(EncodeSimpleSubDocKeyWithDifferentNonHashPart(key))) << "Key: " << key;
   }
   ASSERT_FALSE(may_match(EncodeSimpleSubDocKey(absent_key))) << "Key: " << absent_key;
+}
+
+namespace {
+
+constexpr auto kFilterBits = rocksdb::FilterPolicy::kDefaultFixedSizeFilterBits;
+constexpr DocKeyHash kHash = 0x1234;
+constexpr ColocationId kColocationId = 16385;
+
+dockv::KeyEntryValues Ints(std::initializer_list<int32_t> values) {
+  dockv::KeyEntryValues result;
+  for (auto v : values) {
+    result.push_back(dockv::KeyEntryValue::Int32(v));
+  }
+  return result;
+}
+
+dockv::KeyEntryValues Prefix(const dockv::KeyEntryValues& values, size_t n) {
+  return dockv::KeyEntryValues(values.begin(), values.begin() + std::min(n, values.size()));
+}
+
+struct KeyShape {
+  dockv::KeyEntryValues hashed;
+  dockv::KeyEntryValues range;
+  ColocationId colocation_id = kColocationIdNotSet;
+
+  dockv::DocKey DocKeyWith(size_t num_key_columns) const {
+    const auto num_hashed = std::min(num_key_columns, hashed.size());
+    const auto num_range = num_key_columns - num_hashed;
+    auto hashed_part = Prefix(hashed, num_hashed);
+    auto range_part = Prefix(range, num_range);
+    if (colocation_id != kColocationIdNotSet) {
+      if (hashed.empty()) {
+        dockv::DocKey result(colocation_id);
+        result.range_group() = std::move(range_part);
+        return result;
+      }
+      return dockv::DocKey(colocation_id, kHash, std::move(hashed_part), std::move(range_part));
+    }
+    return hashed.empty()
+        ? dockv::DocKey(std::move(range_part))
+        : dockv::DocKey(kHash, std::move(hashed_part), std::move(range_part));
+  }
+
+  dockv::DocKey WholeDocKey() const { return DocKeyWith(hashed.size() + range.size()); }
+
+  // A record key of the whole row: a column of the row at a hybrid time.
+  std::string RecordKey() const {
+    return dockv::SubDocKey(
+        WholeDocKey(), dockv::KeyEntryValue::MakeColumnId(ColumnId(10)),
+        HybridTime::FromMicros(1000)).Encode().ToStringBuffer();
+  }
+
+  // The bloom filter key can include the hash group's end marker, but never the range group's one.
+  std::string ExpectedFilterKey(size_t k) const {
+    auto encoded = DocKeyWith(k).Encode().ToStringBuffer();
+    CHECK_EQ(encoded.back(), dockv::KeyEntryTypeAsChar::kGroupEnd);
+    encoded.pop_back();
+    return encoded;
+  }
+};
+
+KeyShape RangeShape() { return KeyShape{.hashed = {}, .range = Ints({1, 2, 3})}; }
+KeyShape HashShape() { return KeyShape{.hashed = Ints({1, 2}), .range = Ints({3, 4})}; }
+KeyShape ColocatedRangeShape() {
+  return KeyShape{.hashed = {}, .range = Ints({1, 2, 3}), .colocation_id = kColocationId};
+}
+
+std::string Transform(size_t k, Slice key) {
+  DocDbAwarePrefixFilterPolicy policy(k, kFilterBits, nullptr);
+  return policy.GetKeyTransformer()->Transform(key).ToBuffer();
+}
+
+} // namespace
+
+// A regular DB metadata key gives an empty bloom filter key.
+TEST_F(DocDBFilterPolicyTest, PrefixFilterMetadataKey) {
+  for (auto type : {dockv::KeyEntryType::kTransactionApplyState,
+                    dockv::KeyEntryType::kVectorIndexMetadata}) {
+    ASSERT_TRUE(dockv::IsRegularDBMetaKeyType(type));
+    std::string key(1, static_cast<char>(type));
+    key += std::string(16, '\x5a');
+    for (size_t k : {1, 2, 32}) {
+      ASSERT_EQ(Transform(k, key), "") << type << " k=" << k;
+    }
+  }
+}
+
+// A key that doesn't decode as a DocKey or a leading part of one gives an empty bloom filter key.
+TEST_F(DocDBFilterPolicyTest, PrefixFilterNotADocKey) {
+  for (const auto& key : {std::string("\x01\x02\x03", 3), std::string("\xfe\xfe")}) {
+    ASSERT_FALSE(dockv::DocKey::TryGetEncodedSize(key, dockv::DocKeyPart::kWholeDocKey))
+        << Slice(key).ToDebugHexString();
+    for (size_t k : {1, 2}) {
+      ASSERT_EQ(Transform(k, key), "") << Slice(key).ToDebugHexString();
+    }
+  }
+}
+
+// A special value after the k-th key column should not change the bloom filter key.
+TEST_F(DocDBFilterPolicyTest, PrefixFilterSpecialValues) {
+  for (auto special : {dockv::KeyEntryValue(dockv::KeyEntryType::kLowest),
+                       dockv::KeyEntryValue(dockv::KeyEntryType::kHighest)}) {
+    for (size_t pos = 0; pos != 3; ++pos) {
+      auto range = Ints({1, 2, 3, 4});
+      range[pos] = special;
+      KeyShape range_shape{.hashed = {}, .range = range};
+      const auto key = range_shape.WholeDocKey().Encode().ToStringBuffer();
+      for (size_t k = pos + 1; k <= 4; ++k) {
+        ASSERT_EQ(Transform(k, key), "") << special << " at " << pos << " k=" << k;
+      }
+      if (pos > 0) {
+        ASSERT_EQ(Slice(Transform(pos, key)).ToDebugHexString(),
+                  Slice(range_shape.ExpectedFilterKey(pos)).ToDebugHexString())
+            << special << " at " << pos;
+      }
+      auto hashed = Ints({1, 2});
+      auto hash_range = Ints({3, 4});
+      if (pos < 2) {
+        hashed[pos] = special;
+      } else {
+        hash_range[0] = special;
+      }
+      KeyShape hash_shape{.hashed = hashed, .range = hash_range};
+      const auto hash_key = hash_shape.WholeDocKey().Encode().ToStringBuffer();
+      for (size_t k = std::max<size_t>(pos + 1, 2); k <= 4; ++k) {
+        ASSERT_EQ(Transform(k, hash_key), "") << special << " at " << pos << " k=" << k;
+      }
+    }
+  }
+}
+
+// A key whose hash group has more than k hash columns gives an empty bloom filter key.
+TEST_F(DocDBFilterPolicyTest, PrefixFilterHashGroupLongerThanK) {
+  auto shape = HashShape();
+  ASSERT_EQ(Transform(1, shape.RecordKey()), "");
+  ASSERT_EQ(Transform(1, shape.WholeDocKey().Encode().AsSlice()), "");
+}
+
+// A key with fewer than k key columns gives an empty bloom filter key.
+TEST_F(DocDBFilterPolicyTest, PrefixFilterFewerThanKColumns) {
+  for (const auto& shape : {RangeShape(), HashShape(), ColocatedRangeShape()}) {
+    const auto num_key_columns = shape.hashed.size() + shape.range.size();
+    ASSERT_EQ(Transform(num_key_columns + 1, shape.RecordKey()), "");
+    ASSERT_EQ(Transform(32, shape.RecordKey()), "");
+    // A key prefix that ends after fewer than k key columns, such as a table's root key.
+    for (size_t n = 0; n < num_key_columns; ++n) {
+      ASSERT_EQ(Transform(n + 1, shape.DocKeyWith(n).Encode().AsSlice()), "")
+          << "n=" << n << " " << shape.DocKeyWith(n);
+    }
+  }
+}
+
+TEST_F(DocDBFilterPolicyTest, PrefixFilterLeadingColumns) {
+  for (const auto& shape : {RangeShape(), HashShape(), ColocatedRangeShape()}) {
+    const auto num_key_columns = shape.hashed.size() + shape.range.size();
+    for (size_t k = std::max<size_t>(shape.hashed.size(), 1); k <= num_key_columns; ++k) {
+      const auto expected = shape.ExpectedFilterKey(k);
+      // A record key of the whole row.
+      ASSERT_EQ(Slice(Transform(k, shape.RecordKey())).ToDebugHexString(),
+                Slice(expected).ToDebugHexString()) << "k=" << k << " " << shape.WholeDocKey();
+      // The whole DocKey, as a point lookup gives it.
+      ASSERT_EQ(Slice(Transform(k, shape.WholeDocKey().Encode().AsSlice())).ToDebugHexString(),
+                Slice(expected).ToDebugHexString()) << "k=" << k;
+      // Scans use a prefix with k key columns, and its bloom filter key should be the same.
+      ASSERT_EQ(Slice(Transform(k, expected)).ToDebugHexString(),
+                Slice(expected).ToDebugHexString()) << "k=" << k;
+      // A DocKey of exactly k key columns, with its range group's end marker.
+      ASSERT_EQ(Slice(Transform(k, shape.DocKeyWith(k).Encode().AsSlice())).ToDebugHexString(),
+                Slice(expected).ToDebugHexString()) << "k=" << k;
+    }
+  }
+  // If k is the number of hash columns, the bloom filter key includes the hash group's end marker.
+  auto shape = HashShape();
+  const auto expected = shape.ExpectedFilterKey(2);
+  ASSERT_EQ(expected.back(), dockv::KeyEntryTypeAsChar::kGroupEnd);
+  ASSERT_EQ(Transform(2, shape.RecordKey()), expected);
+}
+
+namespace {
+
+struct ReadCounts {
+  Status open_status;
+  std::string filter_policy_name;
+  size_t present_kept = 0;
+  size_t absent_kept = 0;
+  uint64_t checked = 0;
+};
+
+// Checks the bloom filters of all policy groups.
+rocksdb::BloomFilterAwareFileFilter AllPolicyGroups() {
+  return rocksdb::BloomFilterAwareFileFilter(
+      /* policy_groups= */ std::numeric_limits<rocksdb::FilterGroupsMask>::max());
+}
+
+ReadCounts OpenAndCheck(
+    const std::string& contents, const std::vector<std::string>& present_filter_keys,
+    const std::vector<std::string>& absent_filter_keys,
+    const rocksdb::BloomFilterAwareFileFilter& file_filter) {
+  ReadCounts r;
+  tablet::TabletOptions tablet_options;
+  // Without a block cache the reader doesn't load fixed-size bloom filters.
+  tablet_options.block_cache = rocksdb::NewLRUCache(8_MB);
+  rocksdb::test::OpenedSst sst(
+      CreateRocksDBTableFactory(
+          tablet_options, StorageDbType::kRegular, /* info_log= */ nullptr,
+          rocksdb::BlockBasedTableOptions()),
+      contents);
+  r.open_status = sst.open_status;
+  if (!r.open_status.ok()) {
+    return r;
+  }
+  r.filter_policy_name = sst.reader->GetTableProperties()->filter_policy_name;
+  r.present_kept = sst.NumKeysKept(file_filter, present_filter_keys);
+  r.absent_kept = sst.NumKeysKept(file_filter, absent_filter_keys);
+  r.checked = sst.options.statistics->getTickerCount(rocksdb::BLOOM_FILTER_CHECKED);
+  return r;
+}
+
+} // namespace
+
+// Such keys are not added to the bloom filter, so they should never exclude the SST file.
+TEST_F(DocDBFilterPolicyTest, PrefixFilterSkipsEmptyFilterKeys) {
+  KeyShape row{.hashed = {}, .range = Ints({1, 2, 3})};
+  KeyShape short_row{.hashed = {}, .range = Ints({4, 5})};
+  KeyShape under_short_row{.hashed = {}, .range = Ints({4, 5, 6})};
+  std::string metadata_key(1, dockv::KeyEntryTypeAsChar::kTransactionApplyState);
+  metadata_key += std::string(16, '\x5a');
+  const std::vector<std::string> records = {
+      row.RecordKey(), short_row.RecordKey(), metadata_key};
+
+  const auto contents = rocksdb::test::WriteSst(
+      std::make_shared<const DocDbAwarePrefixFilterPolicy>(3, kFilterBits, nullptr), records);
+  auto r = OpenAndCheck(
+      contents, records, {under_short_row.RecordKey()}, AllPolicyGroups());
+  ASSERT_OK(r.open_status);
+  ASSERT_EQ(r.filter_policy_name, "DocKeyPrefixFilter.3");
+  ASSERT_EQ(r.present_kept, records.size());
+  ASSERT_EQ(r.absent_kept, 0);
+  ASSERT_EQ(r.checked, 2);
+}
+
+namespace {
+
+Schema MakeSchema(size_t num_hash, size_t num_range, std::optional<uint32_t> value) {
+  std::vector<ColumnSchema> columns;
+  for (size_t i = 0; i != num_hash; ++i) {
+    columns.emplace_back(Format("h$0", i), DataType::INT32, ColumnKind::HASH);
+  }
+  for (size_t i = 0; i != num_range; ++i) {
+    columns.emplace_back(Format("r$0", i), DataType::INT32, ColumnKind::RANGE_ASC_NULL_FIRST);
+  }
+  columns.emplace_back("v", DataType::INT32);
+  TableProperties properties;
+  if (value) {
+    properties.SetBloomFilterPrefixColumns(*value);
+  }
+  return Schema(columns, properties);
+}
+
+} // namespace
+
+TEST_F(DocDBFilterPolicyTest, PrefixFilterColumns) {
+  constexpr auto kYsql = TableType::PGSQL_TABLE_TYPE;
+  auto columns = [](size_t num_hash, size_t num_range, std::optional<uint32_t> value) {
+    return GetNumColumnsForPrefixBloomFilter(
+        kYsql, Colocated::kFalse, MakeSchema(num_hash, num_range, value));
+  };
+  // A range-sharded table with 4 key columns.
+  ASSERT_EQ(columns(0, 4, 3), 3);
+  ASSERT_EQ(columns(0, 4, 0), std::nullopt);
+  ASSERT_EQ(columns(0, 4, 1), 1);
+  ASSERT_EQ(columns(0, 4, 4), 4);
+  ASSERT_EQ(columns(0, 4, 5), std::nullopt);
+  ASSERT_EQ(columns(0, 4, std::nullopt), std::nullopt);
+  // A hash-sharded table with 2 hash and 2 range columns: at least the hash columns.
+  ASSERT_EQ(columns(2, 2, 1), std::nullopt);
+  ASSERT_EQ(columns(2, 2, 2), 2);
+  ASSERT_EQ(columns(2, 2, 4), 4);
+  ASSERT_EQ(columns(2, 2, 0), std::nullopt);
+  // At most 32, whatever the number of key columns.
+  ASSERT_EQ(columns(0, 40, 32), 32);
+  ASSERT_EQ(columns(0, 40, 33), std::nullopt);
+  // Not a YSQL table, colocated, or a cotable id: the default bloom filter, whatever the value.
+  const auto schema = MakeSchema(0, 4, 3);
+  auto with_cotable_id = schema;
+  with_cotable_id.set_cotable_id(Uuid::Generate());
+  ASSERT_EQ(GetNumColumnsForPrefixBloomFilter(kYsql, Colocated::kFalse, schema), 3);
+  ASSERT_EQ(GetNumColumnsForPrefixBloomFilter(
+                TableType::YQL_TABLE_TYPE, Colocated::kFalse, schema), std::nullopt);
+  ASSERT_EQ(GetNumColumnsForPrefixBloomFilter(kYsql, Colocated::kTrue, schema), std::nullopt);
+  ASSERT_EQ(GetNumColumnsForPrefixBloomFilter(
+                kYsql, Colocated::kFalse, with_cotable_id), std::nullopt);
+}
+
+// Only DocKeyPrefixFilter.<k> policies should be in the kPrefixColumns group.
+TEST_F(DocDBFilterPolicyTest, PrefixFilterPolicyRecognized) {
+  tablet::TabletOptions tablet_options;
+  auto factory = CreateRocksDBTableFactory(
+      tablet_options, StorageDbType::kRegular, /* info_log= */ nullptr,
+      rocksdb::BlockBasedTableOptions());
+  const auto& options =
+      *static_cast<const rocksdb::BlockBasedTableOptions*>(factory->GetOptions());
+  const auto up_to_v3 = BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr();
+  const auto prefix_columns =
+      BloomFilterPolicyGroups(BloomFilterPolicyGroup::kPrefixColumns).ToUIntPtr();
+  ASSERT_EQ(options.filter_policy->GroupMask(), up_to_v3);
+  size_t num_prefix = 0;
+  for (const auto& [name, policy] : *options.supported_filter_policies) {
+    const bool is_prefix = name.starts_with("DocKeyPrefixFilter.");
+    ASSERT_EQ(policy->GroupMask(), is_prefix ? prefix_columns : up_to_v3) << name;
+    // The table has 2 hash columns.
+    const auto num_columns =
+        is_prefix ? ASSERT_RESULT(CheckedStoull(name.substr(name.find('.') + 1))) : 2;
+    ASSERT_EQ(MaxKeyColumnsForFilters({policy.get()}, 100, 2), num_columns) << name;
+    ASSERT_EQ(MaxKeyColumnsForFilters({policy.get()}, num_columns - 1, 2), 0) << name;
+    num_prefix += is_prefix;
+  }
+  ASSERT_EQ(num_prefix, 32);
+}
+
+// SST files with several kinds of bloom filters.
+TEST_F(DocDBFilterPolicyTest, MaxKeyColumnsForFilters) {
+  const DocDbAwareHashedComponentsFilterPolicy hashed_components(kFilterBits, nullptr);
+  const DocDbAwareV2FilterPolicy v2(kFilterBits, nullptr);
+  const DocDbAwareV3FilterPolicy v3(kFilterBits, nullptr);
+  const DocDbAwarePrefixFilterPolicy p2(2, kFilterBits, nullptr);
+  const DocDbAwarePrefixFilterPolicy p3(3, kFilterBits, nullptr);
+  const DocDbAwarePrefixFilterPolicy p4(4, kFilterBits, nullptr);
+  const DocDbAwarePrefixFilterPolicy p7(7, kFilterBits, nullptr);
+  ASSERT_EQ(MaxKeyColumnsForFilters({}, 5, 0), 0);
+  // Without hash columns DocKeyV3Filter covers one range column, and older bloom filters none.
+  ASSERT_EQ(MaxKeyColumnsForFilters({&v3}, 5, 0), 1);
+  ASSERT_EQ(MaxKeyColumnsForFilters({&v2, &hashed_components}, 5, 0), 0);
+  ASSERT_EQ(MaxKeyColumnsForFilters({&v3}, 5, 2), 2);
+  ASSERT_EQ(MaxKeyColumnsForFilters({&v3}, 1, 2), 0);
+  ASSERT_EQ(MaxKeyColumnsForFilters({&v3, &p3}, 5, 0), 3);
+  // A scan that fixes 2 columns can't use the bloom filter over 3.
+  ASSERT_EQ(MaxKeyColumnsForFilters({&v3, &p3}, 2, 0), 1);
+  ASSERT_EQ(MaxKeyColumnsForFilters({&p3}, 2, 0), 0);
+  ASSERT_EQ(MaxKeyColumnsForFilters({&p2, &p4, &p7}, 5, 0), 4);
+}
+
+TEST_F(DocDBFilterPolicyTest, UpToV3KeepsPrefixFilterFiles) {
+  constexpr int kRows = 500;
+  std::vector<std::string> records, present, absent, present_v3, absent_v3;
+  for (int i = 0; i < kRows; ++i) {
+    KeyShape row{.hashed = {}, .range = Ints({i, 1, 7})};
+    records.push_back(row.RecordKey());
+    present.push_back(row.ExpectedFilterKey(3));
+    present_v3.push_back(row.ExpectedFilterKey(1));
+    KeyShape missing{.hashed = {}, .range = Ints({i, 1, 8})};
+    absent.push_back(missing.ExpectedFilterKey(3));
+    KeyShape missing_v3{.hashed = {}, .range = Ints({kRows + i, 1, 7})};
+    absent_v3.push_back(missing_v3.ExpectedFilterKey(1));
+  }
+  const rocksdb::BloomFilterAwareFileFilter up_to_v3_only(
+      BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr());
+  auto prefix_file = rocksdb::test::WriteSst(
+      std::make_shared<const DocDbAwarePrefixFilterPolicy>(3, kFilterBits, nullptr), records);
+  auto r = OpenAndCheck(prefix_file, present, absent, up_to_v3_only);
+  ASSERT_OK(r.open_status);
+  ASSERT_EQ(r.present_kept, kRows);
+  ASSERT_EQ(r.absent_kept, kRows);
+  ASSERT_EQ(r.checked, 0);
+
+  auto v3_file = rocksdb::test::WriteSst(
+      std::make_shared<const DocDbAwareV3FilterPolicy>(kFilterBits, nullptr), records);
+  r = OpenAndCheck(v3_file, present_v3, absent_v3, up_to_v3_only);
+  ASSERT_OK(r.open_status);
+  ASSERT_EQ(r.present_kept, kRows);
+  ASSERT_LT(r.absent_kept, kRows / 10);
+  ASSERT_GT(r.checked, 0);
 }
 
 }  // namespace yb::docdb

@@ -1574,7 +1574,7 @@ TXN REV 30303030-3030-3030-3030-303030303031 HT{ physical: 800 w: 2 } -> \
     auto doc_key = dockv::MakeDocKey(kStrKey1, kIntKey1);
     const KeyBytes doc_key_bytes = doc_key.Encode();
     auto iter = CreateIntentAwareIterator(
-        doc_db(), BloomFilterOptions::Fixed(doc_key_bytes.AsSlice()),
+        doc_db(), BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(doc_key_bytes.AsSlice())),
         rocksdb::kDefaultQueryId, kMockTransactionalOperationContext,
         ReadOperationData::FromSingleReadTime(kSafeTime));
 
@@ -1613,7 +1613,7 @@ TXN REV 30303030-3030-3030-3030-303030303031 HT{ physical: 800 w: 2 } -> \
     auto doc_key = dockv::MakeDocKey(kStrKey2, kIntKey2);
     const KeyBytes doc_key_bytes = doc_key.Encode();
     auto iter = CreateIntentAwareIterator(
-        doc_db(), BloomFilterOptions::Fixed(doc_key_bytes.AsSlice()),
+        doc_db(), BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(doc_key_bytes.AsSlice())),
         rocksdb::kDefaultQueryId, kMockTransactionalOperationContext,
         ReadOperationData::FromSingleReadTime(kSafeTime));
 

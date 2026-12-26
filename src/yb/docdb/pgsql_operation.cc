@@ -1051,7 +1051,10 @@ Result<bool> PgsqlWriteOperation::HasDuplicateUniqueIndexValueBackward(
   KeyBuffer upperbound_buffer(encoded_doc_key_.as_slice(), Slice(&highest, 1));
   auto iter = CreateIntentAwareIterator(
       data.doc_write_batch->doc_db(),
-      BloomFilterOptions::Fixed(encoded_doc_key_.as_slice()),
+      // The duplicate check reads one key, so the whole key is safe for all bloom filters.
+      BloomFilterOptions::Fixed(
+          UserKeyForFilter::WholeKey(encoded_doc_key_.as_slice()),
+          doc_read_context_->GetEnabledBloomFilterPolicyGroups()),
       rocksdb::kDefaultQueryId,
       txn_op_context_,
       data.read_operation_data.WithAlteredReadTime(ReadHybridTime::Max()));

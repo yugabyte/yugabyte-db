@@ -243,7 +243,8 @@ void ScanChoicesTest::InitializeScanChoicesInstance(
   current_schema_ = &schema;
   const auto& bounds = spec.bounds();
   choices_ = down_pointer_cast<HybridScanChoices>(CHECK_RESULT(ScanChoices::Create(
-      doc_read_context, spec, bounds, {}, AllowVariableBloomFilter::kFalse)));
+      doc_read_context, spec, bounds, {}, AllowVariableBloomFilter::kFalse,
+      BloomFilterPolicyGroup::kUpToV3)));
 }
 
 Result<bool> ScanChoicesTest::SkipTargetsUpToLowerBound() {

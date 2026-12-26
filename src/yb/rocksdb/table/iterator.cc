@@ -22,10 +22,22 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #include "yb/rocksdb/iterator.h"
+
+#include <boost/container/small_vector.hpp>
+
 #include "yb/rocksdb/table/internal_iterator.h"
 #include "yb/rocksdb/table/iterator_helpers_internal.h"
 
 namespace rocksdb {
+
+namespace {
+
+const FilterPolicies& EmptyFilterPolicies() {
+  static const FilterPolicies kEmpty;
+  return kEmpty;
+}
+
+} // namespace
 
 Cleanable::Cleanable() {
   cleanup_.function = nullptr;
@@ -68,6 +80,14 @@ Status Iterator::GetProperty(std::string prop_name, std::string* prop) {
     return Status::OK();
   }
   return STATUS(InvalidArgument, "Undentified property.");
+}
+
+const FilterPolicies& Iterator::filter_policies() const {
+  return EmptyFilterPolicies();
+}
+
+const FilterPolicies& InternalIterator::filter_policies() const {
+  return EmptyFilterPolicies();
 }
 
 class Iterator::Empty : public Iterator {

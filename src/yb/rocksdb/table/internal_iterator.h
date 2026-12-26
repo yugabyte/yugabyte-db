@@ -128,6 +128,9 @@ class InternalIterator : public Cleanable {
     return Entry();
   }
 
+  // See Iterator::filter_policies().
+  virtual const FilterPolicies& filter_policies() const;
+
   // Returns true if iterator matches file filter, meaning it may contain requested keys.
   // Returns false if iterator is guaranteed not to contain requested keys.
   virtual bool MatchFilter(

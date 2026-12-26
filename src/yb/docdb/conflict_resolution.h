@@ -108,7 +108,9 @@ Status ResolveTransactionConflicts(
     bool is_advisory_lock_request,
     CoarseTimePoint deadline,
     ResolutionCallback callback,
-    dockv::SkipPrefixLocks skip_prefix_locks);
+    dockv::SkipPrefixLocks skip_prefix_locks,
+    // Which bloom filters the conflict check of each intent against the regular DB checks.
+    BloomFilterPolicyGroups bloom_filter_policy_groups);
 
 // Resolves conflicts for doc operations.
 // Read all intents that could conflict with provided doc_ops.

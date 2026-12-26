@@ -86,13 +86,14 @@ YB_DEFINE_ENUM(BlockType, (kData)(kIndex));
 // can type their signatures against it.
 struct FilterBlockCache;
 
-// BloomFilterAwareFileFilter should only be used when scanning within the same hashed components of
-// the key and it should be used together with DocDbAwareFilterPolicy which only takes into account
-// hashed components of key for filtering.
-// BloomFilterAwareFileFilter ignores an SST file completely if there are no keys with the same
-// hashed components as the key specified in constructor.
+// See ReadOptions::common_user_key_for_filter for requirements for the user key.
 class BloomFilterAwareFileFilter : public IteratorFilter {
  public:
+  // policy_groups - which groups of filter policies to check, see FilterPolicy::GroupMask(). For
+  // not checked groups, we always look into SST files with their bloom filters for correctness.
+  explicit BloomFilterAwareFileFilter(FilterGroupsMask policy_groups)
+      : policy_groups_(policy_groups) {}
+
   bool Filter(
       const QueryOptions& options, Slice user_key, FilterKeyCache* filter_key_cache,
       FilterBlockCache* filter_cache, void* context) const override {
@@ -103,6 +104,9 @@ class BloomFilterAwareFileFilter : public IteratorFilter {
   bool Filter(
       const QueryOptions& options, Slice user_key, FilterKeyCache* filter_key_cache,
       FilterBlockCache* filter_cache, TableReader* reader) const;
+
+ private:
+  const FilterGroupsMask policy_groups_;
 };
 
 class BinarySearchIndexReader;
@@ -144,6 +148,8 @@ class BlockBasedTable : public TableReader {
       bool skip_filters = false);
 
   bool IsSplitSst() const override { return true; }
+
+  const FilterPolicy* filter_policy() const override;
 
   void SetDataFileReader(std::unique_ptr<RandomAccessFileReader>&& data_file) override;
 

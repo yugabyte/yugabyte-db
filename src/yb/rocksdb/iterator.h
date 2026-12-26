@@ -35,6 +35,7 @@
 #include <string>
 #include <boost/function.hpp>
 
+#include "yb/rocksdb/rocksdb_fwd.h"
 #include "yb/rocksdb/status.h"
 
 #include "yb/util/logging.h"
@@ -206,6 +207,8 @@ class Iterator : public Cleanable {
   // based on filter (for example, bloom filter). It does not change current entry, but applied
   // during subsequent calls to Seek/Next.
   //
+  // See ReadOptions::common_user_key_for_filter for which keys a caller may use.
+  //
   // When `seek_key` is not empty, child iterators that are matching the updated filter and not yet
   // positioned to some key will be positioned to seek_key.
   // It is necessary for correctness of "seek forward" optimized function which by design should
@@ -214,6 +217,11 @@ class Iterator : public Cleanable {
   // is not positioned to seek_key, SeekForward(seek_key) will incorrectly skip this key if other
   // child iterators are positioned after seek_key.
   virtual void UpdateFilterKey(Slice user_key_for_filter, Slice seek_key) = 0;
+
+  // Returns the filter policies of level 0 SST files that the iterator uses, each filter policy
+  // once. SST files of other levels are not covered, but DocDB only has level 0. Only collected if
+  // ReadOptions::defer_iterator_filter is set, otherwise empty.
+  virtual const FilterPolicies& filter_policies() const;
 };
 
 class DataBlockAwareIndexIterator : public Iterator {

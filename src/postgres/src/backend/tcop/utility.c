@@ -620,6 +620,10 @@ standard_ProcessUtility(PlannedStmt *pstmt,
 			PreventCommandDuringRecovery(GetCommandTagName(commandtag));
 	}
 
+	/* YB: should run before the statement is transformed. */
+	if (IsYugaByteEnabled())
+		YbCheckBloomFilterPrefixColumnsInStmt(parsetree, context);
+
 	pstate = make_parsestate(NULL);
 	pstate->p_sourcetext = queryString;
 	pstate->p_queryEnv = queryEnv;

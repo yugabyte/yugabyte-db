@@ -25,6 +25,7 @@
 
 #include <memory>
 
+#include "yb/rocksdb/rocksdb_fwd.h"
 #include "yb/rocksdb/status.h"
 
 #include "yb/util/result.h"
@@ -51,6 +52,9 @@ class TableReader {
 
   // Returns whether SST is split into data and metadata files.
   virtual bool IsSplitSst() const = 0;
+
+  // The filter policy of the file's bloom filter, nullptr if it has none that reads can check.
+  virtual const FilterPolicy* filter_policy() const { return nullptr; }
 
   // Set data file reader for SST split into data and metadata files.
   virtual void SetDataFileReader(std::unique_ptr<RandomAccessFileReader>&& data_file) = 0;

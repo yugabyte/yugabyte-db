@@ -11669,3 +11669,241 @@ YbGetFederatedForeignTableBackingRelid(Oid ft_relid)
 
 	return get_relname_relid(table_name, namespace_oid);
 }
+
+/* toast.yb_bloom_filter_prefix_columns is another option. */
+static bool
+YbIsBloomFilterPrefixColumnsOption(DefElem *def)
+{
+	return def->defnamespace == NULL &&
+		strcmp(def->defname, "yb_bloom_filter_prefix_columns") == 0;
+}
+
+DefElem *
+YbFindBloomFilterPrefixColumns(List *options)
+{
+	ListCell   *cell;
+
+	foreach(cell, options)
+	{
+		DefElem    *def = lfirst_node(DefElem, cell);
+
+		if (YbIsBloomFilterPrefixColumnsOption(def))
+			return def;
+	}
+	return NULL;
+}
+
+/*
+ * IF EXISTS and IF NOT EXISTS can skip a statement, and then it must not fail.
+ * Only PostgreSQL's lookup can tell that, so we check ALTER TABLE statements
+ * and the ones with IF NOT EXISTS after it.  CREATE INDEX is an exception,
+ * because PostgreSQL also checks its storage parameters before the lookup.
+ *
+ * We don't check statements that YSQL builds itself, so rewrites keep the value
+ * even if the feature is disabled.
+ *
+ * *reject is the reason why the parameter is not allowed, if any.
+ */
+static void
+YbFindBloomFilterPrefixColumnsInConstraint(Node *node, bool key_allowed,
+										   bool *found, const char **reject)
+{
+	Constraint *constraint;
+
+	if (node == NULL || !IsA(node, Constraint))
+		return;
+	constraint = (Constraint *) node;
+	if (YbFindBloomFilterPrefixColumns(constraint->options) == NULL)
+		return;
+	*found = true;
+	if (constraint->contype != CONSTR_PRIMARY)
+		*reject = "in this constraint's options";
+	else if (!key_allowed)
+		*reject = "in this primary key's options";
+}
+
+static void
+YbFindBloomFilterPrefixColumnsInColumn(Node *node, bool key_allowed,
+									   bool *found, const char **reject)
+{
+	ListCell   *lc;
+
+	if (node == NULL || !IsA(node, ColumnDef))
+		return;
+	foreach(lc, ((ColumnDef *) node)->constraints)
+		YbFindBloomFilterPrefixColumnsInConstraint(lfirst(lc), key_allowed,
+												   found, reject);
+}
+
+/* after_lookup: the relation of an IF NOT EXISTS statement doesn't exist. */
+static void
+YbFindBloomFilterPrefixColumnsInNode(Node *node, bool after_lookup, bool *found,
+									 const char **reject)
+{
+	ListCell   *lc;
+
+	if (node == NULL)
+		return;
+
+	switch (nodeTag(node))
+	{
+		case T_CreateStmt:
+			{
+				CreateStmt *stmt = (CreateStmt *) node;
+
+				/* A partitioned parent's key can't have it yet. */
+				bool		key_allowed = stmt->partspec == NULL;
+
+				if (stmt->if_not_exists != after_lookup)
+					break;
+				if (YbFindBloomFilterPrefixColumns(stmt->options) != NULL)
+				{
+					*found = true;
+					*reject = "in a table's own options; set it in the primary "
+						"key's options";
+				}
+				foreach(lc, stmt->tableElts)
+				{
+					YbFindBloomFilterPrefixColumnsInColumn(lfirst(lc), key_allowed,
+														   found, reject);
+					YbFindBloomFilterPrefixColumnsInConstraint(lfirst(lc),
+															   key_allowed,
+															   found, reject);
+				}
+				foreach(lc, stmt->constraints)
+					YbFindBloomFilterPrefixColumnsInConstraint(lfirst(lc),
+															   key_allowed,
+															   found, reject);
+				break;
+			}
+		case T_IndexStmt:
+			if (YbFindBloomFilterPrefixColumns(((IndexStmt *) node)->options) != NULL)
+			{
+				*found = true;
+				*reject = "on an index";
+			}
+			break;
+		case T_CreateTableAsStmt:
+			{
+				CreateTableAsStmt *stmt = (CreateTableAsStmt *) node;
+
+				if (stmt->if_not_exists != after_lookup)
+					break;
+				if (stmt->into &&
+					YbFindBloomFilterPrefixColumns(stmt->into->options) != NULL)
+				{
+					*found = true;
+					*reject = stmt->objtype == OBJECT_MATVIEW ?
+						"on a materialized view" :
+						"in CREATE TABLE AS";
+				}
+				break;
+			}
+		case T_CreateSchemaStmt:
+			foreach(lc, ((CreateSchemaStmt *) node)->schemaElts)
+				YbFindBloomFilterPrefixColumnsInNode(lfirst(lc), after_lookup,
+													 found, reject);
+			break;
+		case T_ExplainStmt:
+			YbFindBloomFilterPrefixColumnsInNode(((ExplainStmt *) node)->query,
+												 after_lookup, found, reject);
+			break;
+		case T_Query:
+			YbFindBloomFilterPrefixColumnsInNode(((Query *) node)->utilityStmt,
+												 after_lookup, found, reject);
+			break;
+		default:
+			/* PostgreSQL itself rejects it for foreign tables and views. */
+			break;
+	}
+}
+
+static void
+YbReportBloomFilterPrefixColumns(const char *reject)
+{
+	if (!yb_enable_prefix_columns_bloom_filter && !IsBinaryUpgrade)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("storage parameter yb_bloom_filter_prefix_columns is "
+						"not supported: the feature is disabled"),
+				 errdetail("Set the tserver flag "
+						   "ysql_yb_enable_prefix_columns_bloom_filter to true "
+						   "to enable it.")));
+	/* Don't mention the flag, because turning it on doesn't help. */
+	if (reject)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("storage parameter yb_bloom_filter_prefix_columns is "
+						"not supported %s", reject)));
+}
+
+/* Does nothing for PROCESS_UTILITY_SUBCOMMAND, YSQL builds these itself. */
+void
+YbCheckBloomFilterPrefixColumnsInStmt(Node *parsetree,
+									  ProcessUtilityContext context)
+{
+	bool		found = false;
+	const char *reject = NULL;
+
+	if (context == PROCESS_UTILITY_SUBCOMMAND)
+		return;
+	YbFindBloomFilterPrefixColumnsInNode(parsetree, false /* after_lookup */ ,
+										 &found, &reject);
+	if (found)
+		YbReportBloomFilterPrefixColumns(reject);
+}
+
+/*
+ * For statements with IF NOT EXISTS, after the lookup.  YSQL itself never
+ * builds such statements.
+ */
+void
+YbCheckBloomFilterPrefixColumnsAfterLookup(Node *stmt)
+{
+	bool		found = false;
+	const char *reject = NULL;
+
+	YbFindBloomFilterPrefixColumnsInNode(stmt, true /* after_lookup */ , &found,
+										 &reject);
+	if (found)
+		YbReportBloomFilterPrefixColumns(reject);
+}
+
+/* Call it after PostgreSQL's checks of the relation and of IF NOT EXISTS. */
+void
+YbCheckBloomFilterPrefixColumnsInAlterTable(Relation rel, AlterTableCmd *cmd)
+{
+	bool		found = false;
+	const char *reject = NULL;
+
+	/* PostgreSQL rejects these constraints itself, but later. */
+	if (rel->rd_rel->relkind == RELKIND_FOREIGN_TABLE)
+		return;
+
+	switch (cmd->subtype)
+	{
+		case AT_AddConstraint:
+			/* ALTER TABLE can't add a key with it yet. */
+			YbFindBloomFilterPrefixColumnsInConstraint(cmd->def, false, &found,
+													   &reject);
+			break;
+		case AT_AddColumn:
+			YbFindBloomFilterPrefixColumnsInColumn(cmd->def, false, &found,
+												   &reject);
+			break;
+		case AT_SetRelOptions:
+			/* PostgreSQL itself rejects SET for a view, but not RESET. */
+			if (rel->rd_rel->relkind == RELKIND_VIEW)
+				return;
+			yb_switch_fallthrough();
+		case AT_ResetRelOptions:
+			/* The value can't change after the key or index is created. */
+			found = YbFindBloomFilterPrefixColumns((List *) cmd->def) != NULL;
+			reject = "after the relation is created";
+			break;
+		default:
+			return;
+	}
+	if (found)
+		YbReportBloomFilterPrefixColumns(reject);
+}
