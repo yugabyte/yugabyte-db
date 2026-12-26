@@ -112,10 +112,21 @@ public class TestPgSubscriptionGlobalObjectLocks extends BasePgSubscriptionLifec
       // The launcher starts a worker every wal_retrieve_retry_interval (5s), and each exits at
       // once with the WARNING.
       TestUtils.waitFor(warned::get, 60_000, POLL_INTERVAL_MS);
-      int first = applyWorkerPid(conn, SUB_NAME);
-      Thread.sleep(3000);
-      int pid = applyWorkerPid(conn, SUB_NAME);
-      assertTrue("no apply worker may keep running; pid " + pid, pid == -1 || pid != first);
+      // An exiting worker can still show for a moment, so look for one that stays up, for longer
+      // than the launcher takes to start the next one.
+      int lastPid = -1;
+      long now = System.currentTimeMillis();
+      long lastPidSince = now;
+      for (long end = now + 15_000; now < end; now = System.currentTimeMillis()) {
+        int pid = applyWorkerPid(conn, SUB_NAME);
+        if (pid != lastPid) {
+          lastPid = pid;
+          lastPidSince = now;
+        }
+        assertTrue("apply worker " + pid + " keeps running",
+                   pid == -1 || now - lastPidSince < 5_000);
+        Thread.sleep(POLL_INTERVAL_MS);
+      }
       assertEquals(0, tablesyncWorkerCount(conn, SUB_NAME));
 
       // Each would remove one of rel_sub's pg_subscription_rel rows.
