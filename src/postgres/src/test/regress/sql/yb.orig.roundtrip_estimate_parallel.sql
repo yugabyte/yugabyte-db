@@ -300,13 +300,267 @@ where "Total Estimates" <> 'passed' or "Field Layout" <> 'passed'
 order by qid, nid;
 
 reset parallel_leader_participation;
-reset enable_seqscan;
-reset enable_sort;
+
+-- Block 4: the parallel fetch limits at their defaults.  Blocks 1 to 3 lift
+-- the row limit, so that every parallel range is answered in one response and
+-- their checks compare the numbers of ranges.  Under a row limit a range is
+-- answered in one response for each yb_parallel_fetch_row_limit rows that it
+-- returns, and a non-colocated Index Scan fetches the table rows of each index
+-- response as one batch (#39145).  At the default yb_parallel_range_size a
+-- scan has one or two ranges.
+reset yb_parallel_fetch_row_limit;
+
+update explain_query_options set with_analyze = false;
+
+(table baseline_scan_nodes
+ except all
+ select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
+        "Index Name", "Index Cond", "Storage Index Filter",
+        "Storage Filter", "Filter"
+ from queries q full join check_roundtrip_estimates x on x.qid = q.qid)
+union all
+(select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
+        "Index Name", "Index Cond", "Storage Index Filter",
+        "Storage Filter", "Filter"
+ from queries q full join check_roundtrip_estimates x on x.qid = q.qid
+ except all
+ table baseline_scan_nodes);
+
+update explain_query_options set with_analyze = true;
+
+-- should not return any row; columns surface per-field counts on failure.
+select qid, nid, "Node Type", "Index Name", scan_kind, is_colocated,
+       "Estimated Table Roundtrips" est_t, "Estimated Index Roundtrips" est_i,
+       "Storage Table Read Requests" act_t, "Storage Index Read Requests" act_i,
+       "Estimated Roundtrips" est, "Actual Roundtrips" act,
+       "Planned Loops" plan_loops, "Actual Loops" act_loops,
+       "Estimated Total Roundtrips" est_total, "Actual Total Roundtrips" act_total,
+       "Total Estimates", "Field Layout"
+from check_roundtrip_estimates
+where "Total Estimates" <> 'passed' or "Field Layout" <> 'passed'
+order by qid, nid;
+
+-- Block 4b: 1MB ranges, with which every executor scans at least one range,
+-- as in block 1b.
+set yb_parallel_range_size = 1048576;
+
+update explain_query_options set with_analyze = false;
+
+(table baseline_scan_nodes
+ except all
+ select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
+        "Index Name", "Index Cond", "Storage Index Filter",
+        "Storage Filter", "Filter"
+ from queries q full join check_roundtrip_estimates x on x.qid = q.qid)
+union all
+(select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
+        "Index Name", "Index Cond", "Storage Index Filter",
+        "Storage Filter", "Filter"
+ from queries q full join check_roundtrip_estimates x on x.qid = q.qid
+ except all
+ table baseline_scan_nodes);
+
+update explain_query_options set with_analyze = true;
+
+-- should not return any row; columns surface per-field counts on failure.
+select qid, nid, "Node Type", "Index Name", scan_kind, is_colocated,
+       "Estimated Table Roundtrips" est_t, "Estimated Index Roundtrips" est_i,
+       "Storage Table Read Requests" act_t, "Storage Index Read Requests" act_i,
+       "Estimated Roundtrips" est, "Actual Roundtrips" act,
+       "Planned Loops" plan_loops, "Actual Loops" act_loops,
+       "Estimated Total Roundtrips" est_total, "Actual Total Roundtrips" act_total,
+       "Total Estimates", "Field Layout"
+from check_roundtrip_estimates
+where "Total Estimates" <> 'passed' or "Field Layout" <> 'passed'
+order by qid, nid;
+
+-- Block 4c: a row limit of 128, with which every range of the 1MB ranges
+-- takes several responses.
+set yb_parallel_fetch_row_limit = 128;
+
+update explain_query_options set with_analyze = false;
+
+(table baseline_scan_nodes
+ except all
+ select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
+        "Index Name", "Index Cond", "Storage Index Filter",
+        "Storage Filter", "Filter"
+ from queries q full join check_roundtrip_estimates x on x.qid = q.qid)
+union all
+(select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
+        "Index Name", "Index Cond", "Storage Index Filter",
+        "Storage Filter", "Filter"
+ from queries q full join check_roundtrip_estimates x on x.qid = q.qid
+ except all
+ table baseline_scan_nodes);
+
+update explain_query_options set with_analyze = true;
+
+-- should not return any row; columns surface per-field counts on failure.
+select qid, nid, "Node Type", "Index Name", scan_kind, is_colocated,
+       "Estimated Table Roundtrips" est_t, "Estimated Index Roundtrips" est_i,
+       "Storage Table Read Requests" act_t, "Storage Index Read Requests" act_i,
+       "Estimated Roundtrips" est, "Actual Roundtrips" act,
+       "Planned Loops" plan_loops, "Actual Loops" act_loops,
+       "Estimated Total Roundtrips" est_total, "Actual Total Roundtrips" act_total,
+       "Total Estimates", "Field Layout"
+from check_roundtrip_estimates
+where "Total Estimates" <> 'passed' or "Field Layout" <> 'passed'
+order by qid, nid;
+
+reset yb_parallel_range_size;
 reset yb_parallel_fetch_row_limit;
 
 drop table baseline_scan_nodes;
 
--- Block 4: LIMIT over a Gather Merge or a Gather.  A worker's rows reach the
+-- Block 5: a size limit.  yb_parallel_fetch_size_limit ends a response before
+-- the row that would take it over the limit, as the RPC response size cap
+-- does without a limit.  The row limit is lifted, so that only the size limit
+-- ends a response.  A response of 64kB has about 48 rows of these tables.
+-- The queries do not select c, a char(10) column that holds three
+-- characters.  The estimated width of c counts the padding, which YB does
+-- not store or send, and at 64kB those bytes change the number of rows in a
+-- response.
+delete from queries;
+
+-- QID categories:
+--   1xxxx: Parallel Seq Scan, + storage filter on a column that follows the
+--          scan order (d), + storage filter on a column that does not (e)
+--   2xxxx: Parallel Index Only Scan, + storage filter
+--   3xxxx: Parallel Index Scan using PK index, + storage filter
+--   4xxxx: Parallel Index Scan using non-PK index, + storage index filter
+--          and storage table filter
+insert into queries (qid, query)
+with relations(rel, qidrel) as (
+    values ('ce.r',  0),
+           ('ce.rC', 1000)
+),
+scans(qid, target, predicate) as (
+    values (10001, 'v, vv', null),
+           (10002, 'v, vv', 'd between 1 and 11000'),
+           (10003, 'v, vv', 'e <= 600'),
+           (20001, 'b, vv', 'b between 1 and 10000'),
+           (20002, 'b, vv', 'b between 1 and 10000 and b % 100 <= 33'),
+           (30001, 'pk, v, vv', 'pk between 1 and 10000'),
+           (30002, 'pk, v, vv', 'pk between 1 and 10000 and pk % 100 <= 33'),
+           (40001, 'b, v', 'b between 1 and 3000'),
+           (40002, 'vv', 'b between 1 and 10000 and b % 100 <= 33 and e % 100 <= 33')
+)
+select
+    s.qid + r.qidrel as qid,
+    'select ' || s.target || ' from ' || r.rel
+    || coalesce(' where ' || s.predicate, '') as query
+from relations r, scans s;
+
+set yb_parallel_fetch_row_limit = 0;
+set yb_parallel_fetch_size_limit = '64kB';
+
+select * from queries order by qid;
+
+update explain_query_options set with_analyze = false;
+
+create temp table baseline_scan_nodes as
+select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
+       "Index Name", "Index Cond", "Storage Index Filter",
+       "Storage Filter", "Filter"
+from queries q full join check_roundtrip_estimates x on x.qid = q.qid;
+select * from baseline_scan_nodes order by qid, nid;
+
+update explain_query_options set with_analyze = true;
+
+-- should not return any row; columns surface per-field counts on failure.
+select qid, nid, "Node Type", "Index Name", scan_kind, is_colocated,
+       "Estimated Table Roundtrips" est_t, "Estimated Index Roundtrips" est_i,
+       "Storage Table Read Requests" act_t, "Storage Index Read Requests" act_i,
+       "Estimated Roundtrips" est, "Actual Roundtrips" act,
+       "Planned Loops" plan_loops, "Actual Loops" act_loops,
+       "Estimated Total Roundtrips" est_total, "Actual Total Roundtrips" act_total,
+       "Total Estimates", "Field Layout"
+from check_roundtrip_estimates
+where "Total Estimates" <> 'passed' or "Field Layout" <> 'passed'
+order by qid, nid;
+
+-- Block 5b: 4MB ranges, about one range for each executor.
+set yb_parallel_range_size = 4194304;
+
+update explain_query_options set with_analyze = false;
+
+(table baseline_scan_nodes
+ except all
+ select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
+        "Index Name", "Index Cond", "Storage Index Filter",
+        "Storage Filter", "Filter"
+ from queries q full join check_roundtrip_estimates x on x.qid = q.qid)
+union all
+(select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
+        "Index Name", "Index Cond", "Storage Index Filter",
+        "Storage Filter", "Filter"
+ from queries q full join check_roundtrip_estimates x on x.qid = q.qid
+ except all
+ table baseline_scan_nodes);
+
+update explain_query_options set with_analyze = true;
+
+-- should not return any row; columns surface per-field counts on failure.
+select qid, nid, "Node Type", "Index Name", scan_kind, is_colocated,
+       "Estimated Table Roundtrips" est_t, "Estimated Index Roundtrips" est_i,
+       "Storage Table Read Requests" act_t, "Storage Index Read Requests" act_i,
+       "Estimated Roundtrips" est, "Actual Roundtrips" act,
+       "Planned Loops" plan_loops, "Actual Loops" act_loops,
+       "Estimated Total Roundtrips" est_total, "Actual Total Roundtrips" act_total,
+       "Total Estimates", "Field Layout"
+from check_roundtrip_estimates
+where "Total Estimates" <> 'passed' or "Field Layout" <> 'passed'
+order by qid, nid;
+
+-- Block 5c: a row limit of 128 at 1MB ranges, without a size limit.  A range
+-- has the rows of several responses, so the requests of a Parallel Seq Scan
+-- depend on which ranges have its result rows: the rows of 10002 fill most
+-- of the ranges and leave the others without rows, and the rows of 10003 are
+-- spread over every range.
+reset yb_parallel_fetch_size_limit;
+set yb_parallel_fetch_row_limit = 128;
+set yb_parallel_range_size = 1048576;
+
+update explain_query_options set with_analyze = false;
+
+(table baseline_scan_nodes
+ except all
+ select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
+        "Index Name", "Index Cond", "Storage Index Filter",
+        "Storage Filter", "Filter"
+ from queries q full join check_roundtrip_estimates x on x.qid = q.qid)
+union all
+(select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
+        "Index Name", "Index Cond", "Storage Index Filter",
+        "Storage Filter", "Filter"
+ from queries q full join check_roundtrip_estimates x on x.qid = q.qid
+ except all
+ table baseline_scan_nodes);
+
+update explain_query_options set with_analyze = true;
+
+-- should not return any row; columns surface per-field counts on failure.
+select qid, nid, "Node Type", "Index Name", scan_kind, is_colocated,
+       "Estimated Table Roundtrips" est_t, "Estimated Index Roundtrips" est_i,
+       "Storage Table Read Requests" act_t, "Storage Index Read Requests" act_i,
+       "Estimated Roundtrips" est, "Actual Roundtrips" act,
+       "Planned Loops" plan_loops, "Actual Loops" act_loops,
+       "Estimated Total Roundtrips" est_total, "Actual Total Roundtrips" act_total,
+       "Total Estimates", "Field Layout"
+from check_roundtrip_estimates
+where "Total Estimates" <> 'passed' or "Field Layout" <> 'passed'
+order by qid, nid;
+
+reset yb_parallel_range_size;
+reset yb_parallel_fetch_row_limit;
+reset yb_parallel_fetch_size_limit;
+reset enable_seqscan;
+reset enable_sort;
+
+drop table baseline_scan_nodes;
+
+-- Block 6: LIMIT over a Gather Merge or a Gather.  A worker's rows reach the
 -- leader only when the worker has filled a quarter of its tuple queue or
 -- finishes.  The queries below keep one row in a hundred, so a worker's narrow
 -- rows fill far less than a quarter of the queue and take several parallel
