@@ -1237,7 +1237,14 @@ public class MiniYBCluster implements AutoCloseable {
       }
     }
 
+    // Free this cluster's bind IPs, as killing a single daemon does, so a later cluster in the same
+    // JVM can use them.  macOS has only the lo0 aliases to pick from, so without this the next
+    // cluster in the JVM finds no free IP.
+    List<String> ownBindIPs = new ArrayList<>();
+    masterProcesses.keySet().forEach(hp -> ownBindIPs.add(hp.getHost()));
+    tserverProcesses.keySet().forEach(hp -> ownBindIPs.add(hp.getHost()));
     shutdownAllDaemons();
+    usedBindIPs.removeAll(ownBindIPs);
     lockedBindIPs.forEach(ip -> org.apache.commons.io.IOUtils.closeQuietly(bindIpLocks.remove(ip)));
 
     String processInfoDir = getProcessInfoDir();

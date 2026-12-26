@@ -14,6 +14,7 @@ package org.yb.pgsql;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -62,11 +63,38 @@ public class BasePgRegressTest extends BasePgSQLTest {
   public void runPgRegressTest(
       File inputDir, String schedule, long maxRuntimeMillis, File executable,
       Boolean use_all_hosts) throws Exception {
+    runPgRegress(inputDir, schedule, null /* tests */, Collections.emptyList(), maxRuntimeMillis,
+                 executable, use_all_hosts);
+  }
+
+  /**
+   * Run test after setupTests, as a schedule named scheduleName that is generated in the output
+   * directory instead of read from inputDir.  Only test's output is checked: setupTests run for the
+   * objects they create, and their output differences are only logged.
+   */
+  public void runPgRegressTests(
+      File inputDir, String scheduleName, List<String> setupTests, String test, File executable)
+      throws Exception {
+    List<String> tests = new ArrayList<>(setupTests);
+    tests.add(test);
+    runPgRegress(inputDir, scheduleName, tests, setupTests, 0 /* maxRuntimeMillis */, executable,
+                 false /* use_all_hosts */);
+  }
+
+  private void runPgRegress(
+      File inputDir, String schedule, List<String> tests, List<String> testsWithUncheckedOutput,
+      long maxRuntimeMillis, File executable, boolean use_all_hosts) throws Exception {
     final int tserverIndex = 0;
-    PgRegressRunner pgRegress = new PgRegressRunner(inputDir, schedule, maxRuntimeMillis);
+    PgRegressRunner pgRegress = new PgRegressRunner(inputDir, schedule, maxRuntimeMillis)
+        .setTestsWithUncheckedOutput(testsWithUncheckedOutput);
     PgRegressBuilder pgRegressBuilder = new PgRegressBuilder(executable)
-        .setDirs(inputDir, pgRegress.outputDir())
-        .setSchedule(schedule)
+        .setDirs(inputDir, pgRegress.outputDir());
+    if (tests == null) {
+      pgRegressBuilder.setSchedule(schedule);
+    } else {
+      pgRegressBuilder.setTests(schedule, tests);
+    }
+    pgRegressBuilder
         .setUser(DEFAULT_PG_USER)
         .setDatabase("yugabyte")
         .setEnvVars(getPgRegressEnvVars());

@@ -1,0 +1,10 @@
+plpgsql_array
+plpgsql_call
+plpgsql_control
+plpgsql_copy
+plpgsql_domain
+plpgsql_misc
+plpgsql_simple
+plpgsql_trap
+plpgsql_trigger
+plpgsql_varprops

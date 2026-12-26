@@ -822,12 +822,15 @@ class PostgresBuilder(YbBuildToolBase):
         ]
         external_extension_dirs = [os.path.join(self.pg_build_root, d)
                                    for d in external_extension_subdirs]
+        test_module_dirs = [
+            os.path.join(self.pg_build_root, 'src/test/modules', module)
+            for module in sorted({'dummy_seclabel', 'test_aio', 'test_rls_hooks'} |
+                                 self.get_single_test_modules())
+        ]
         work_dirs = [
             self.pg_build_root,
             os.path.join(self.pg_build_root, 'contrib'),
-            os.path.join(self.pg_build_root, 'src/test/modules/dummy_seclabel'),
-            os.path.join(self.pg_build_root, 'src/test/modules/test_aio'),
-            os.path.join(self.pg_build_root, 'src/test/modules/test_rls_hooks'),
+        ] + test_module_dirs + [
             os.path.join(self.pg_build_root, 'src/tools/pg_bsd_indent'),
         ] + external_extension_dirs
 
@@ -875,6 +878,15 @@ class PostgresBuilder(YbBuildToolBase):
 
         if self.export_compile_commands:
             self.write_compile_commands_files(pg_compile_commands_paths)
+
+    def get_single_test_modules(self) -> Set[str]:
+        """
+        The src/test/modules modules with a yb_single_tests file, which the build must install for
+        org.yb.pgsql.TestPgSingle to run their tests.
+        """
+        modules_dir = os.path.join(self.postgres_src_dir, 'src/test/modules')
+        return {module for module in os.listdir(modules_dir)
+                if os.path.isfile(os.path.join(modules_dir, module, 'yb_single_tests'))}
 
     def run_make_with_retries(self, work_dir: str, complete_make_cmd_str: str) -> None:
         """
