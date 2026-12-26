@@ -6759,8 +6759,10 @@ yb_acquire_subscription_lock(void)
  * YB: the confirmation at the end of LogicalRepApplyLoop's inner loop is not
  * reached while data keeps arriving, and a keepalive is only answered once the
  * worker gets to it in the stream.  Apply is much slower than decoding here,
- * so a backlog longer than the publisher's wal_sender_timeout would lose its
- * connection.  Confirm between transactions as well.
+ * so a backlog or a single transaction that takes longer than the publisher's
+ * wal_sender_timeout to apply would lose its connection.  Confirm between
+ * messages as well, also inside a transaction: send_feedback reports no commit
+ * that has not happened here.
  */
 static void
 yb_send_drain_feedback(XLogRecPtr last_received,
@@ -6768,7 +6770,7 @@ yb_send_drain_feedback(XLogRecPtr last_received,
 {
 	static TimestampTz last_feedback = 0;
 
-	if (in_remote_transaction || in_streamed_transaction ||
+	if (in_streamed_transaction ||
 		!TimestampDifferenceExceeds(last_feedback, last_recv_timestamp,
 									wal_receiver_status_interval * 1000))
 		return;
