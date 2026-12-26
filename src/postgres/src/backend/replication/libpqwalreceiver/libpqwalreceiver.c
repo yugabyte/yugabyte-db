@@ -1070,6 +1070,8 @@ libpqrcv_create_slot(WalReceiverConn *conn, const char *slotname,
 		 * publisher, and on every node.  The subscriber's durable progress
 		 * relies on that, and so does a table sync: it catches up on its own
 		 * slot to a position the apply worker read from the subscription's.
+		 * yb_check_slot_lsn_type() refuses any other slot, such as one attached
+		 * with create_slot = false.
 		 *
 		 * TODO: the YB walsender creates SEQUENCE slots unless LSN_TYPE says
 		 * otherwise.  Once HYBRID_TIME is its default, and the two other
