@@ -185,6 +185,16 @@ Status TableLoader::Visit(const TableId& table_id, const SysTablesEntryPB& metad
 
     }
   }
+  if (!table->is_deleted()) {
+    for (const auto& pending_cleanup : metadata.ysql_ddl_txn_pending_cleanup()) {
+      // A bad entry must not stop every master leader from loading the catalog.
+      auto s = catalog_manager_->LoadPendingDdlCleanup(
+          table, pending_cleanup, metadata.state() == SysTablesEntryPB::ALTERING, state_);
+      LOG_IF(DFATAL, !s.ok()) << "Skipping pending DDL cleanup "
+                              << pending_cleanup.ShortDebugString() << " of table "
+                              << table->ToString() << ": " << s;
+    }
+  }
 
   LOG(INFO) << "Loaded metadata for table " << table->ToString() << ", state: "
             << SysTablesEntryPB::State_Name(metadata.state());

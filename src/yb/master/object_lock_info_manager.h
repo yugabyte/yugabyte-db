@@ -87,7 +87,12 @@ class ObjectLockInfoManager {
       WaitForLockersMultipleGlobalResponsePB& resp,
       rpc::RpcContext rpc);
 
+  // Launches a release of all of txn_id's locks, reusing one already persisted by
+  // PersistReleaseLocksForTxn.
   void ReleaseLocksForTxn(const TransactionId& txn_id);
+  // Persists a release of all of txn_id's locks without launching it. Once persisted, any master
+  // leader launches it, after txn_id's DDL verification entry, if any, is gone.
+  Status PersistReleaseLocksForTxn(const TransactionId& txn_id, const LeaderEpoch& epoch);
 
   Status RefreshYsqlLease(
       const RefreshYsqlLeaseRequestPB& req, RefreshYsqlLeaseResponsePB& resp, rpc::RpcContext& rpc,
