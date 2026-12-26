@@ -32,6 +32,7 @@
 
 #include "access/xact.h"
 #include "access/yb_xact_state.h"
+#include "yb/yql/pggate/util/ybc_guc.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
 static YbcPgTxnState xact_state = {
@@ -94,14 +95,18 @@ YbXactStateBegin(void)
 }
 
 /*
- * The whole transaction is retried.  The retry keeps the priority, which the
- * tserver remembers, so that it does not win over the transaction that it
- * conflicted with.
+ * The whole transaction is retried.  The retry keeps the priority, so that it
+ * does not win over the transaction that it conflicted with.  Without explicit
+ * session commands it is the tserver that remembers the priority.
  */
 void
 YbXactStateRetry(void)
 {
-	start_xact_state(true /* use_saved_priority */ );
+	bool		has_priority = xact_state.has_priority;
+
+	start_xact_state(!yb_explicit_session_commands /* use_saved_priority */ );
+	if (yb_explicit_session_commands)
+		xact_state.has_priority = has_priority;
 }
 
 static void

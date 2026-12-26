@@ -11,6 +11,8 @@
 // under the License.
 //
 
+#include <future>
+
 #include <gtest/gtest.h>
 
 #include <boost/algorithm/string/join.hpp>
@@ -39,6 +41,7 @@ using std::string;
 
 using namespace std::literals;
 
+DECLARE_string(ysql_pg_conf_csv);
 DECLARE_bool(docdb_keep_unmerged_column_tombstones_over_packed_row);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(enable_wait_queues);
@@ -1353,6 +1356,70 @@ TEST_F(PgTxnTest, ColumnTombstoneCollectedByPartialCompaction) {
   ASSERT_EQ(
       ASSERT_RESULT(conn.FetchAllAsString("SELECT key, value FROM test WHERE key = 1")),
       "1, NULL");
+}
+
+class PgExplicitSessionCommandsTest : public PgTxnTest {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_pg_conf_csv) = "yb_explicit_session_commands=on";
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_read_committed_isolation) = true;
+    PgTxnTest::SetUp();
+  }
+};
+
+// The transaction and the read point of each request come from the commands in it:
+// - a catalog read is the first request of a SERIALIZABLE transaction, so the read point is used by
+//   a distributed transaction that starts with the same request;
+// - a cursor keeps its read point while later statements use newer ones, and after the transaction;
+// - two SERIALIZABLE transactions must conflict, and a REPEATABLE READ snapshot must not move.
+TEST_F_EX(PgTxnTest, ExplicitSessionCommands, PgExplicitSessionCommandsTest) {
+  auto setup_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(setup_conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(setup_conn.Execute("INSERT INTO t SELECT i, 0 FROM generate_series(1, 10) i"));
+
+  auto conn1 = ASSERT_RESULT(Connect());
+  auto conn2 = ASSERT_RESULT(Connect());
+  ASSERT_EQ(ASSERT_RESULT(conn1.FetchRow<std::string>("SHOW yb_explicit_session_commands")), "on");
+
+  ASSERT_OK(conn1.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
+  ASSERT_OK(conn2.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
+  ASSERT_EQ(ASSERT_RESULT(conn1.FetchRow<int32_t>("SELECT v FROM t WHERE k = 1")), 0);
+  ASSERT_EQ(ASSERT_RESULT(conn2.FetchRow<int32_t>("SELECT v FROM t WHERE k = 2")), 0);
+  auto skew = [](PGConn& conn, int k) -> Status {
+    RETURN_NOT_OK(conn.ExecuteFormat("UPDATE t SET v = 1 WHERE k = $0", k));
+    return conn.CommitTransaction();
+  };
+  auto update1 = std::async(std::launch::async, [&] { return skew(conn1, 2); });
+  auto update2 = std::async(std::launch::async, [&] { return skew(conn2, 1); });
+  ASSERT_NE(update1.get().ok(), update2.get().ok());
+  ASSERT_OK(conn1.Execute("ROLLBACK"));
+  ASSERT_OK(conn2.Execute("ROLLBACK"));
+
+  ASSERT_OK(conn1.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  const auto sum = ASSERT_RESULT(conn1.FetchRow<int64_t>("SELECT SUM(v) FROM t"));
+  ASSERT_OK(conn2.Execute("UPDATE t SET v = v + 10"));
+  ASSERT_OK(conn1.Execute("UPDATE t SET v = 0 WHERE k = 100"));
+  ASSERT_EQ(ASSERT_RESULT(conn1.FetchRow<int64_t>("SELECT SUM(v) FROM t")), sum);
+  ASSERT_OK(conn1.CommitTransaction());
+
+  ASSERT_EQ(
+      ASSERT_RESULT(conn1.FetchRow<std::string>("SHOW yb_effective_transaction_isolation_level")),
+      "read committed");
+  ASSERT_OK(conn1.Execute("SET yb_fetch_row_limit = 2"));
+  ASSERT_OK(conn1.StartTransaction(IsolationLevel::READ_COMMITTED));
+  ASSERT_OK(conn1.Execute("DECLARE c CURSOR WITH HOLD FOR SELECT v FROM t"));
+  int64_t cursor_sum = ASSERT_RESULT(conn1.FetchRow<int32_t>("FETCH 1 FROM c"));
+  ASSERT_OK(conn2.Execute("UPDATE t SET v = v + 100"));
+  ASSERT_OK(conn1.Execute("SAVEPOINT a"));
+  ASSERT_NOK(conn1.Fetch("SELECT * FROM no_such_table"));
+  ASSERT_OK(conn1.Execute("ROLLBACK TO a"));
+  ASSERT_EQ(
+      ASSERT_RESULT(conn1.FetchRow<int64_t>("SELECT SUM(v) FROM t")), sum + 10 * (10 + 100));
+  ASSERT_OK(conn1.CommitTransaction());
+  for (auto v : ASSERT_RESULT(conn1.FetchRows<int32_t>("FETCH ALL FROM c"))) {
+    cursor_sum += v;
+  }
+  ASSERT_EQ(cursor_sum, sum + 10 * 10);
 }
 
 } // namespace yb::pgwrapper

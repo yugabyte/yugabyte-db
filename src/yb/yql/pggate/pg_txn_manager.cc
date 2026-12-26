@@ -600,6 +600,9 @@ Status PgTxnManager::ResetTransactionReadPoint(bool is_catalog_snapshot) {
   if (GetPgIsolationLevel() != PgIsolationLevel::READ_COMMITTED) {
     return Status::OK();
   }
+  if (PREDICT_FALSE(FLAGS_ysql_rc_force_pick_read_time_on_pg_client) && !is_catalog_snapshot) {
+    read_point_picked_now_ = serial_no_.read_time();
+  }
   read_time_manipulation_ = PREDICT_FALSE(FLAGS_ysql_rc_force_pick_read_time_on_pg_client)
       ? tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET
       : tserver::ReadTimeManipulation::NONE;
@@ -607,6 +610,7 @@ Status PgTxnManager::ResetTransactionReadPoint(bool is_catalog_snapshot) {
 }
 
 Status PgTxnManager::EnsureReadPoint() {
+  read_point_picked_now_ = serial_no_.read_time();
   read_time_manipulation_ = tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET;
   return Status::OK();
 }
@@ -1002,6 +1006,95 @@ Status PgTxnManager::SetupReadTimeOptions(
   return Status::OK();
 }
 
+// How the current read point gets its read time. The session ignores the answer once the read point
+// has one, except for the two sources that apply to each request.
+Result<tserver::ReadTimeSource> PgTxnManager::GetReadTimeSource(
+    std::optional<ReadTimeAction> read_time_action,
+    NonTransactionalWrites ops_has_non_transactional_writes, bool has_fixed_read_time,
+    IsCatalogSnapshot is_catalog_snapshot) const {
+  if (crosstxn_snapshot_read_time_is_used_ && !is_catalog_snapshot) {
+    RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime(
+        read_time_action, ops_has_non_transactional_writes, has_fixed_read_time));
+  }
+  if (ShouldResetReadTime(read_time_action)) {
+    return tserver::PICKED_AGAIN_BY_TABLET;
+  }
+  if (has_fixed_read_time) {
+    return tserver::FIXED_BY_POSTGRES;
+  }
+  if (ops_has_non_transactional_writes) {
+    return tserver::PICKED_BY_TABLET;
+  }
+  if (is_catalog_snapshot) {
+    // See ClampCatalogReadTime.
+    return tserver::PICKED_NOW_EXACT;
+  }
+  if (IsSerializableIsolation()) {
+    return tserver::PICKED_BY_TABLET;
+  }
+  if (UsesFollowerReads()) {
+    return tserver::PICKED_FOR_FOLLOWERS;
+  }
+  if (ShouldClamp()) {
+    return tserver::PICKED_NOW_EXACT;
+  }
+  if (ShouldDeferReadPoint()) {
+    return tserver::PICKED_NOW_DEFERRED;
+  }
+  // Requests that are sent without waiting for each other must not depend on a read time that
+  // comes back with a response.
+  const auto sent_concurrently =
+      (read_time_action && *read_time_action == ReadTimeAction::ENSURE_IS_SET) ||
+      read_point_picked_now_ == serial_no_.read_time() ||
+      (pg_callbacks_.IsInParallelMode() && !yb_skip_ensure_read_time_in_parallel_execution);
+  return sent_concurrently ? tserver::PICKED_NOW : tserver::PICKED_BY_TABLET;
+}
+
+Status PgTxnManager::AddSessionCommands(
+    tserver::PgPerformOptionsPB& options, NonTransactionalWrites ops_has_non_transactional_writes,
+    std::optional<ReadTimeAction> read_time_action, SkipReadTimeOptions skip_read_time_options,
+    IsCatalogSnapshot is_catalog_snapshot) const {
+  auto& begin = *options.add_commands()->mutable_begin_transaction();
+  begin.set_number(txn_state().txn_serial_no);
+  begin.set_oldest_read_point(serial_no_.min_read_time());
+
+  if (GetIsolationLevel() != IsolationLevel::NON_TRANSACTIONAL) {
+    auto& start = *options.add_commands()->mutable_start_distributed_transaction();
+    start.set_isolation(GetIsolationLevel());
+    start.set_priority(txn_state().priority);
+  }
+
+  if (!skip_read_time_options) {
+    ReadHybridTime fixed_read_time;
+    if (options.read_time_options().has_read_time()) {
+      fixed_read_time = ReadHybridTime::FromPB(options.read_time_options().read_time());
+    }
+    if (crosstxn_snapshot_read_time_is_used_ && !is_catalog_snapshot && !fixed_read_time) {
+      // The "USE SNAPSHOT" option of the CREATE REPLICATION SLOT command.
+      if (const auto it = crosstxn_explicit_snapshot_read_time_.find(serial_no_.read_time());
+          it != crosstxn_explicit_snapshot_read_time_.end()) {
+        fixed_read_time = ReadHybridTime::FromUint64(it->second);
+      }
+    }
+    auto& use = *options.add_commands()->mutable_use_read_point();
+    use.set_number(serial_no_.read_time());
+    use.set_read_time_source(VERIFY_RESULT(GetReadTimeSource(
+        read_time_action, ops_has_non_transactional_writes, static_cast<bool>(fixed_read_time),
+        is_catalog_snapshot)));
+    if (use.read_time_source() == tserver::FIXED_BY_POSTGRES) {
+      fixed_read_time.ToPB(use.mutable_fixed_read_time());
+    } else if (use.read_time_source() == tserver::PICKED_FOR_FOLLOWERS) {
+      use.set_follower_staleness_ms(static_cast<uint32_t>(*follower_read_staleness_ms_));
+    }
+    if (retry_global_limit_cap_ && !IsSerializableIsolation() &&
+        use.read_time_source() != tserver::PICKED_AGAIN_BY_TABLET) {
+      use.set_global_limit_cap_ht(retry_global_limit_cap_.ToUint64());
+      *use.mutable_local_limit_caps() = retry_local_limit_caps_;
+    }
+  }
+  return Status::OK();
+}
+
 Status PgTxnManager::SetupPerformOptions(
     SetupPerformOptionsAccessorTag, tserver::PgPerformOptionsPB& options,
     NonTransactionalWrites ops_has_non_transactional_writes,
@@ -1035,9 +1128,15 @@ Status PgTxnManager::SetupPerformOptions(
     options.set_priority(state.priority);
   }
 
-  RETURN_NOT_OK(SetupReadTimeOptions(
-      *options.mutable_read_time_options(), read_time_action, ops_has_non_transactional_writes,
-      skip_read_time_options, is_catalog_snapshot));
+  if (yb_explicit_session_commands && !IsDdlModeWithSeparateTransaction()) {
+    RETURN_NOT_OK(AddSessionCommands(
+        options, ops_has_non_transactional_writes, read_time_action, skip_read_time_options,
+        is_catalog_snapshot));
+  } else {
+    RETURN_NOT_OK(SetupReadTimeOptions(
+        *options.mutable_read_time_options(), read_time_action, ops_has_non_transactional_writes,
+        skip_read_time_options, is_catalog_snapshot));
+  }
 
   options.set_force_global_transaction(yb_force_global_transaction);
   options.set_force_tablespace_locality(yb_force_tablespace_locality);
@@ -1159,13 +1258,18 @@ Result<std::string> PgTxnManager::ExportSnapshot(
     read_time_action.reset();
   }
   auto& options = *req.mutable_options();
+  const auto set_explicit_read_time = [&options, &crosstxn_explicit_read_time_value] {
+    if (crosstxn_explicit_read_time_value) {
+      ReadHybridTime::FromUint64(*crosstxn_explicit_read_time_value).ToPB(
+          options.mutable_read_time_options()->mutable_read_time());
+    }
+  };
+  if (yb_explicit_session_commands) {
+    set_explicit_read_time();
+  }
   RETURN_NOT_OK(
       SetupPerformOptions(tag, options, NonTransactionalWrites::kFalse, read_time_action));
-
-  if (crosstxn_explicit_read_time_value) {
-    ReadHybridTime::FromUint64(*crosstxn_explicit_read_time_value).ToPB(
-        options.mutable_read_time_options()->mutable_read_time());
-  }
+  set_explicit_read_time();
   auto res = client_->ExportTxnSnapshot(&req);
   if (res.ok()) {
     has_exported_snapshots_ = true;

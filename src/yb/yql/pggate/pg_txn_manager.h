@@ -286,6 +286,16 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
 
   void StartReadTimeHistory();
 
+  Status AddSessionCommands(
+      tserver::PgPerformOptionsPB& options,
+      NonTransactionalWrites ops_has_non_transactional_writes,
+      std::optional<ReadTimeAction> read_time_action, SkipReadTimeOptions skip_read_time_options,
+      IsCatalogSnapshot is_catalog_snapshot) const;
+  Result<tserver::ReadTimeSource> GetReadTimeSource(
+      std::optional<ReadTimeAction> read_time_action,
+      NonTransactionalWrites ops_has_non_transactional_writes, bool has_fixed_read_time,
+      IsCatalogSnapshot is_catalog_snapshot) const;
+
   Status ExitSeparateDdlTxnMode(const std::optional<PgDdlCommitInfo>& commit_info);
 
   Status CheckConflictWithCrossTxnSnapshotTime(
@@ -305,6 +315,8 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   google::protobuf::Map<std::string, uint64_t> retry_local_limit_caps_;
   bool read_restart_retry_in_progress_ = false;
   tserver::ReadTimeManipulation read_time_manipulation_ = tserver::ReadTimeManipulation::NONE;
+  // The last read point that must get its read time before a request of it is sent to a tablet.
+  uint64_t read_point_picked_now_ = 0;
   bool in_txn_blk_ = false;
   bool read_only_stmt_ = false;
 

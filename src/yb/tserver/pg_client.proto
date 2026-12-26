@@ -884,6 +884,63 @@ enum ReadTimeManipulation {
   ENSURE_READ_TIME_IS_SET = 2;
 }
 
+// How a read point gets its read time. Except for the last two, a source is used only while the
+// read point has no read time.
+enum ReadTimeSource {
+  // The tablet that serves the first read picks it.
+  PICKED_BY_TABLET = 0;
+  // Now, with the usual uncertainty window.
+  PICKED_NOW = 1;
+  // Now, without an uncertainty window.
+  PICKED_NOW_EXACT = 2;
+  // Now, at the end of the uncertainty window, so that there are no read restarts.
+  PICKED_NOW_DEFERRED = 3;
+  // follower_staleness_ms before now.
+  PICKED_FOR_FOLLOWERS = 4;
+  // The tablet picks a new one for this request. For writes outside of a DocDB transaction.
+  PICKED_AGAIN_BY_TABLET = 5;
+  // fixed_read_time.
+  FIXED_BY_POSTGRES = 6;
+}
+
+// What Postgres says about the transaction and the read point of a request. The session executes
+// the commands in order, before the operations of the request.
+//
+// Every request repeats the commands that define what it uses, because an earlier request can fail
+// before the session gets it, and parallel workers can send theirs first. So executing a command
+// again has no effect. A number only names an object.
+message PgSessionCommandPB {
+  // Ends the transaction before it, if Postgres did not end that explicitly.
+  message BeginTransactionPB {
+    uint64 number = 1;
+    // Postgres does not use read points with lower numbers anymore.
+    uint64 oldest_read_point = 2;
+  }
+
+  message UseReadPointPB {
+    uint64 number = 1;
+    ReadTimeSource read_time_source = 2;
+    uint32 follower_staleness_ms = 3;
+    ReadHybridTimePB fixed_read_time = 4;
+    // See ReadTimeOptionsPB.
+    fixed64 global_limit_cap_ht = 5;
+    map<string, fixed64> local_limit_caps = 6;
+  }
+
+  // The operation writes, locks rows or needs SERIALIZABLE reads. Comes before UseReadPoint,
+  // because a distributed transaction has its own read point.
+  message StartDistributedTransactionPB {
+    uint32 isolation = 1;
+    fixed64 priority = 2;
+  }
+
+  oneof command {
+    BeginTransactionPB begin_transaction = 1;
+    UseReadPointPB use_read_point = 2;
+    StartDistributedTransactionPB start_distributed_transaction = 3;
+  }
+}
+
 message PgPerformOptionsPB {
   message CachingInfoPB {
     uint32 key_group = 1;
@@ -1042,6 +1099,10 @@ message PgPerformOptionsPB {
   // small prefetches elsewhere -- the pre-auth pair of tables, the few read after a relcache
   // preload -- do not carry it, so no version is recorded from them.
   bool completes_connection_prefetch = 44;
+
+  // When present, the session uses these and not txn_serial_no, isolation, priority,
+  // use_existing_priority and read_time_options. Only for the plain session.
+  repeated PgSessionCommandPB commands = 46;
 }
 
 message PgRequestSequenceNumPB {
