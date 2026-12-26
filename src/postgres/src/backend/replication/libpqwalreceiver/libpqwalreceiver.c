@@ -1062,8 +1062,8 @@ libpqrcv_create_slot(WalReceiverConn *conn, const char *slotname,
 		 * YB: a HYBRID_TIME slot numbers its LSNs by commit hybrid time, so a
 		 * position from one slot means the same on any other slot of the
 		 * publisher, and on every node.  The subscriber's durable progress
-		 * relies on that.  A slot attached with create_slot = false is
-		 * assumed to be one too.
+		 * relies on that.  The apply worker refuses any other slot, such as
+		 * one attached with create_slot = false.
 		 *
 		 * TODO: the YB walsender creates SEQUENCE slots unless LSN_TYPE says
 		 * otherwise.  Once HYBRID_TIME is its default, and the two other
