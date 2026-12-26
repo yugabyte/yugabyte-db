@@ -23,6 +23,7 @@
 #include "yb/gutil/casts.h"
 #include "yb/gutil/map-util.h"
 
+#include "yb/util/cgroups.h"
 #include "yb/util/env_util.h"
 #include "yb/util/format.h"
 #include "yb/util/path_util.h"
@@ -145,10 +146,11 @@ void WriteConfig(const std::string& output_path, const std::map<std::string, std
 }
 
 std::string get_num_workers(uint32_t value) {
-  // If value is 0, return "auto". Odyssey config reader sets the number of workers as
-  // (number of cpu cores / 2) if workers is set as "auto".
+  // If value is 0, use half of the CPUs that the tserver sizes itself for, rounded up. Odyssey's
+  // own "auto" setting counts the CPUs of the machine: it ignores --num_cpus and the cgroup CPU
+  // quota.
   if (!value)
-    return "\"auto\"";
+    value = (1 + NumEffectiveCPUs()) / 2;
 
   return std::to_string(value);
 }

@@ -51,7 +51,8 @@ DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_idle_time, 180,
 
 DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_num_workers, 0,
   "Number of worker threads used by Ysql Connection Manager. If set as 0 (default value), "
-  "the number of worker threads will be half of the number of CPU cores.");
+  "the number of worker threads will be half of the number of CPU cores available to the tserver "
+  "(see num_cpus and use_cgroups_cpu), rounded up.");
 
 DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_max_conns_per_db, 0,
     "Maximum number of concurrent database connections Ysql Connection Manager can create per "
