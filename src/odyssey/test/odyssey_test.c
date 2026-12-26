@@ -85,6 +85,10 @@ extern void odyssey_test_attribute(void);
 extern void odyssey_test_util(void);
 extern void odyssey_test_lock(void);
 extern void odyssey_test_hba(void);
+/* YB */
+extern void odyssey_test_yb_passthrough_login(void);
+extern void odyssey_test_yb_passthrough_notice_keeps_order(void);
+extern void odyssey_test_yb_passthrough_client_gone(void);
 
 int main(int argc, char *argv[])
 {
@@ -186,6 +190,12 @@ int main(int argc, char *argv[])
 	odyssey_test(odyssey_test_util);
 	odyssey_test(odyssey_test_lock);
 	odyssey_test(odyssey_test_hba);
+
+	/* YB */
+	yb_od_unit_suite("OdUnitYbAuthPassthrough");
+	odyssey_test(odyssey_test_yb_passthrough_login);
+	odyssey_test(odyssey_test_yb_passthrough_notice_keeps_order);
+	odyssey_test(odyssey_test_yb_passthrough_client_gone);
 
 	return yb_od_unit_finish(); /* YB */
 }
