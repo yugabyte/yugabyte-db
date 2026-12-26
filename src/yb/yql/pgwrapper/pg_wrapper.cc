@@ -112,6 +112,10 @@ DEFINE_test_flag(string, ysql_pg_upgrade_dump_pid_dir, "",
                  "If set, each ysql_dump that pg_upgrade runs creates a file named after its pid "
                  "in this directory, then waits for a signal instead of dumping.");
 
+DEFINE_test_flag(int32, postmaster_pdeathsig_delay_ms, 0,
+                 "If positive, the postmaster sets its parent death signal this many ms after "
+                 "writing postmaster.pid instead of at process start.");
+
 // Default to 5MB
 DEFINE_NON_RUNTIME_string(pg_mem_tracker_tcmalloc_gc_release_bytes, std::to_string(5 * 1024 * 1024),
     "Overriding the gflag mem_tracker_tcmalloc_gc_release_bytes "
@@ -1588,6 +1592,8 @@ void PgWrapper::SetCommonEnv(Subprocess* proc, bool yb_enabled) {
   proc->SetEnv("YB_PG_FALLBACK_SYSTEM_USER_NAME", "postgres");
   proc->SetEnv("YB_PG_ALLOW_RUNNING_AS_ANY_USER", "1");
   proc->SetEnv("YB_PG_ADDRESS_NEGOTIATOR_FD", Format("$0", address_negotiator_fd_));
+  // Lets the child detect that this process died before it set YB_PG_PDEATHSIG.
+  proc->SetEnv("YB_PG_PDEATHSIG_PARENT_PID", Format("$0", getpid()));
   proc->SetEnv("FLAGS_pggate_tserver_shared_memory_uuid", shared_mem_uuid_);
 #ifdef OS_MACOSX
   // Postmaster with NLS support fails to start on Mac unless LC_ALL is properly set

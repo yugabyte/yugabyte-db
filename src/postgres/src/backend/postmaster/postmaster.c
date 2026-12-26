@@ -555,8 +555,16 @@ PostmasterMain(int argc, char *argv[])
 	bool		listen_addr_saved = false;
 	char	   *output_config_variable = NULL;
 
-	/* This should be done as the first thing after process start. */
-	YBSetParentDeathSignal();
+	char	   *yb_delay_str = getenv("FLAGS_TEST_postmaster_pdeathsig_delay_ms");
+	int			yb_pdeathsig_delay_ms = yb_delay_str ? atoi(yb_delay_str) : 0;
+
+	/*
+	 * This should be done as the first thing after process start.  A positive
+	 * TEST_postmaster_pdeathsig_delay_ms postpones it until after
+	 * postmaster.pid is written.
+	 */
+	if (yb_pdeathsig_delay_ms <= 0)
+		YBSetParentDeathSignal();
 
 	InitProcessGlobals();
 
@@ -981,6 +989,18 @@ PostmasterMain(int argc, char *argv[])
 	 * lockfiles go away after CloseServerPorts runs.
 	 */
 	CreateDataDirLockFile(true);
+
+	/*
+	 * YB: see TEST_postmaster_pdeathsig_delay_ms.  With the handlers installed,
+	 * a dead parent's signal only requests a fast shutdown, as a PDEATHSIG
+	 * during startup would; ServerLoop acts on it before ConsistentState
+	 * background workers such as the ASH collector start.
+	 */
+	if (yb_pdeathsig_delay_ms > 0)
+	{
+		pg_usleep(yb_pdeathsig_delay_ms * 1000L);
+		YBSetParentDeathSignal();
+	}
 
 	/*
 	 * Read the control file (for error checking and config info).
