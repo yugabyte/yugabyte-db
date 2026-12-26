@@ -60,3 +60,7 @@ langchain-docling==1.0.0
 # child's memory watchdog. Both already come in through docling.
 pypdfium2
 psutil
+
+# doc_index/search_config.yaml. Already installed with langchain-core; named here because
+# doc_index imports it.
+PyYAML>=6.0

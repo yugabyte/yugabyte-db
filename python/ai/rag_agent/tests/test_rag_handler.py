@@ -367,3 +367,72 @@ class TestRagPipelineHandler:
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+class TestDocumentLevelIndexStep:
+    """KB_DOC_INDEX_ENABLED adds one step to the same task: the document-level index."""
+
+    def _ingest(self, handler, tenant_id="00000000-0000-0000-0000-0000000000aa"):
+        return handler._ingest_document(
+            pipeline_id=PIPELINE_ID,
+            source_id=123,
+            document_id="doc-1",
+            document_uri="s3://bucket/doc-1.json",
+            table_name="knowledge_bases",
+            embedding_model_params=DEFAULT_EMBEDDING_PARAMS,
+            tenant_id=tenant_id,
+            lease_check=None,
+        )
+
+    @patch('rag_pipeline.rag_handler.doc_indexer.DocIndexWriter')
+    @patch('rag_pipeline.rag_handler.EmbeddingsGenerator')
+    @patch('rag_pipeline.rag_handler.PipelineTracking')
+    @patch('rag_pipeline.rag_handler.YugabyteDBVectorStore')
+    def test_runs_after_the_chunks_are_stored(self, mock_vs_cls, mock_pt_cls, mock_embed_cls,
+                                              mock_writer_cls, monkeypatch):
+        monkeypatch.setenv("KB_DOC_INDEX_ENABLED", "true")
+        handler, mock_vs, _ = _create_handler(mock_vs_cls, mock_pt_cls)
+        order = []
+        mock_vs.insert_embeddings.side_effect = lambda **kw: order.append("chunks")
+        mock_writer_cls.return_value.index_document.side_effect = lambda **kw: order.append("doc index")
+
+        assert self._ingest(handler) is True
+        assert order == ["chunks", "doc index"]
+        mock_writer_cls.return_value.index_document.assert_called_once_with(
+            tenant_id="00000000-0000-0000-0000-0000000000aa",
+            document_id="doc-1",
+            document_uri="s3://bucket/doc-1.json",
+            lease_check=None,
+            metadata={},
+        )
+
+    @patch('rag_pipeline.rag_handler.doc_indexer.DocIndexWriter')
+    @patch('rag_pipeline.rag_handler.EmbeddingsGenerator')
+    @patch('rag_pipeline.rag_handler.PipelineTracking')
+    @patch('rag_pipeline.rag_handler.YugabyteDBVectorStore')
+    def test_off_by_default(self, mock_vs_cls, mock_pt_cls, mock_embed_cls, mock_writer_cls, monkeypatch):
+        monkeypatch.delenv("KB_DOC_INDEX_ENABLED", raising=False)
+        handler, _, _ = _create_handler(mock_vs_cls, mock_pt_cls)
+        assert self._ingest(handler) is True
+        mock_writer_cls.assert_not_called()
+
+    @patch('rag_pipeline.rag_handler.doc_indexer.DocIndexWriter')
+    @patch('rag_pipeline.rag_handler.EmbeddingsGenerator')
+    @patch('rag_pipeline.rag_handler.PipelineTracking')
+    @patch('rag_pipeline.rag_handler.YugabyteDBVectorStore')
+    def test_skipped_without_a_tenant(self, mock_vs_cls, mock_pt_cls, mock_embed_cls, mock_writer_cls, monkeypatch):
+        monkeypatch.setenv("KB_DOC_INDEX_ENABLED", "true")
+        handler, _, _ = _create_handler(mock_vs_cls, mock_pt_cls)
+        assert self._ingest(handler, tenant_id=None) is True
+        mock_writer_cls.assert_not_called()
+
+    @patch('rag_pipeline.rag_handler.doc_indexer.DocIndexWriter')
+    @patch('rag_pipeline.rag_handler.EmbeddingsGenerator')
+    @patch('rag_pipeline.rag_handler.PipelineTracking')
+    @patch('rag_pipeline.rag_handler.YugabyteDBVectorStore')
+    def test_a_failure_fails_the_task(self, mock_vs_cls, mock_pt_cls, mock_embed_cls, mock_writer_cls, monkeypatch):
+        monkeypatch.setenv("KB_DOC_INDEX_ENABLED", "true")
+        handler, _, _ = _create_handler(mock_vs_cls, mock_pt_cls)
+        mock_writer_cls.return_value.index_document.side_effect = RuntimeError("embedder down")
+        with pytest.raises(RuntimeError, match="embedder down"):
+            self._ingest(handler)
