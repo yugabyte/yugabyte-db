@@ -19,10 +19,13 @@ yba alert maintenance-window list
 ### Options
 
 ```
-  -n, --name string     [Optional] Name of the maintenance window.
-      --states string   [Optional] Comma separaed list of state of the maintenance window. Allowed values: active, pending, finished.
-      --uuids string    [Optional] Comma separated list of UUIDs of the maintenance window.
-  -h, --help            help for list
+  -n, --name string       [Optional] Name of the maintenance window.
+      --states string     [Optional] Comma separaed list of state of the maintenance window. Allowed values: active, pending, finished.
+      --uuids string      [Optional] Comma separated list of UUIDs of the maintenance window.
+      --offset int32      This is a preview flag (may change in future). [Optional] Number of maintenance windows to skip from the start of the list. For example, --offset 200 --limit 100 lists maintenance windows 201 to 300.
+      --limit int         This is a preview flag (may change in future). [Optional] Maximum number of maintenance windows to list. The default, 0, lists all maintenance windows.
+      --page-size int32   This is a preview flag (may change in future). [Optional] Number of maintenance windows in one request to YugabyteDB Anywhere, from 1 to 500. (default 100)
+  -h, --help              help for list
 ```
 
 ### Options inherited from parent commands

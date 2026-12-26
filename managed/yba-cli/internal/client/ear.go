@@ -7,6 +7,7 @@ package client
 import (
 	"github.com/sirupsen/logrus"
 	ybaclient "github.com/yugabyte/platform-go-client"
+	ybav2client "github.com/yugabyte/platform-go-client/v2"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
@@ -14,6 +15,13 @@ import (
 // ListKMSConfigs fetches list of kms configs associated with the customer
 func (a *AuthAPIClient) ListKMSConfigs() ybaclient.EncryptionAtRestAPIListKMSConfigsRequest {
 	return a.APIClient.EncryptionAtRestAPI.ListKMSConfigs(a.ctx, a.CustomerUUID)
+}
+
+// PageListKmsConfigs fetches one page of the kms configs with the v2 API
+func (a *AuthAPIClient) PageListKmsConfigs() (
+	req ybav2client.EncryptionAtRestAPIPageListKmsConfigsRequest,
+) {
+	return a.APIv2Client.EncryptionAtRestAPI.PageListKmsConfigs(a.ctx, a.CustomerUUID)
 }
 
 // DeleteKMSConfig deletes kms config

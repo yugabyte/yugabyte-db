@@ -28,4 +28,5 @@ var listGCSStorageConfigurationCmd = &cobra.Command{
 
 func init() {
 	listGCSStorageConfigurationCmd.Flags().SortFlags = false
+	storageconfigurationutil.AddListPagingFlags(listGCSStorageConfigurationCmd)
 }

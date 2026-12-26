@@ -100,10 +100,6 @@ func listTasksPaged(
 		return
 	}
 
-	o, err := util.GetPageOptions(cmd)
-	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
-	}
 	direction := strings.ToUpper(strings.TrimSpace(util.MaybeGetFlagString(cmd, "direction")))
 	if direction != "ASC" && direction != "DESC" {
 		logrus.Fatal(formatter.Colorize(
@@ -113,11 +109,8 @@ func listTasksPaged(
 	spec := ybav2client.TaskPagedQuerySpec{Filter: &filter}
 	spec.SetDirection(direction)
 
-	tasks, err := util.CollectPages(o, taskPages(spec, fetchTaskPage(authAPI)),
+	tasks := util.ListPages(cmd, "tasks", false, taskPages(spec, fetchTaskPage(authAPI)),
 		func(t ybaclient.CustomerTaskData) string { return t.GetId() })
-	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
-	}
 	if len(tasks) == 0 {
 		logNoTasks("No tasks found")
 		return
@@ -342,6 +335,7 @@ func addPagedTaskFlags(cmd *cobra.Command) {
 		return
 	}
 	util.PreviewFlag(cmd, newPagedTaskFlags(), pagedOnlyTaskFlags)
+	util.CheckPagingFlagsInPreRun(cmd)
 	for _, f := range pagedOnlyTaskFlags {
 		cmd.MarkFlagsMutuallyExclusive("uuid", f)
 	}

@@ -88,6 +88,11 @@ var listBackupCmd = &cobra.Command{
 			SortBy:    backupAPISort,
 		}
 
+		if util.IsFeatureFlagEnabled(util.PREVIEW) {
+			listBackupsPaged(cmd, authAPI, backupCtx, backupAPIQuery)
+			return
+		}
+
 		backupListRequest := authAPI.ListBackups().PageBackupsRequest(backupAPIQuery)
 		backups := make([]ybaclient.BackupResp, 0)
 		force := viper.GetBool("force")
@@ -100,11 +105,7 @@ var listBackupCmd = &cobra.Command{
 
 			// Check if backups found
 			if len(r.GetEntities()) < 1 {
-				if util.IsOutputType(formatter.TableFormatKey) {
-					logrus.Info("No backups found\n")
-				} else {
-					logrus.Info("[]\n")
-				}
+				util.LogEmptyList("No backups found\n")
 				return
 			}
 
@@ -151,4 +152,31 @@ func init() {
 		"[Optional] Comma separated list of universe names")
 	listBackupCmd.Flags().BoolP("force", "f", false,
 		"[Optional] Bypass the prompt for non-interactive usage.")
+	util.AddPreviewPagingFlags(listBackupCmd, "backups", "", true)
+}
+
+// listBackupsPaged lists the backups without a prompt, within the paging flags
+func listBackupsPaged(
+	cmd *cobra.Command,
+	authAPI *ybaAuthClient.AuthAPIClient,
+	backupCtx formatter.Context,
+	query ybaclient.BackupPagedApiQuery,
+) {
+	fetch := func(offset, limit int32) ([]ybaclient.BackupResp, bool, error) {
+		query.Offset, query.Limit = offset, limit
+		r, response, err := authAPI.ListBackups().PageBackupsRequest(query).Execute()
+		if err != nil {
+			return nil, false, util.ErrorFromHTTPResponse(response, err, "Backup", "List")
+		}
+		return r.GetEntities(), r.GetHasNext(), nil
+	}
+	backups := util.ListPages(cmd, "backups", false, fetch, func(b ybaclient.BackupResp) string {
+		info := b.GetCommonBackupInfo()
+		return info.GetBackupUUID()
+	})
+	if len(backups) < 1 {
+		util.LogEmptyList("No backups found\n")
+		return
+	}
+	backup.Write(backupCtx, backups)
 }

@@ -226,6 +226,12 @@ const (
 	YBAAllowPagedTaskListMinStableVersion  = "2026.2.0.0-b0"
 	YBAAllowPagedTaskListMinPreviewVersion = "2.31.0.7521-b0"
 
+	// YBAAllowPagedListMinStableVersion and YBAAllowPagedListMinPreviewVersion specify the
+	// minimum versions for the v2 paged PITR config, incremental backup and KMS config list
+	// APIs. They landed before the task list fix, so its minimums cover them.
+	YBAAllowPagedListMinStableVersion  = YBAAllowPagedTaskListMinStableVersion
+	YBAAllowPagedListMinPreviewVersion = YBAAllowPagedTaskListMinPreviewVersion
+
 	MinCLIStableVersion  = "2024.1.0.0-b4"
 	MinCLIPreviewVersion = "2.21.0.0-b545"
 
