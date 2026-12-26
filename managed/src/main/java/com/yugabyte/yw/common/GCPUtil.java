@@ -304,7 +304,7 @@ public class GCPUtil implements CloudUtil {
     return true;
   }
 
-  private void tryListObjects(Storage storage, String bucket, String prefix) throws Exception {
+  private void tryListObjects(Storage storage, String bucket, String prefix) {
     List<Storage.BlobListOption> options =
         new ArrayList<>(
             Arrays.asList(
@@ -818,13 +818,16 @@ public class GCPUtil implements CloudUtil {
     }
   }
 
-  /** Validates create permission on a Bucket, apart from read or list permissions if specified. */
+  /**
+   * Validates create and delete permissions on a bucket, apart from read or list permissions if
+   * specified. For immutable storage, only checks that the prefix can be listed.
+   */
   public void validateOnBucket(
       Storage storage,
       String bucketName,
       String prefix,
       List<ExtraPermissionToValidate> permissions,
-      boolean skipDelete) {
+      boolean immutableStorage) {
     Optional<ExtraPermissionToValidate> unsupportedPermission =
         permissions.stream()
             .filter(
@@ -841,6 +844,14 @@ public class GCPUtil implements CloudUtil {
               + " validation is not supported!");
     }
 
+    // An immutable bucket may be read-only to YBA, such as one shared only for restores, so only
+    // list it, as YBC does before a restore. Writes are left to the backups' own prechecks,
+    // such as YBC's write test on the DB nodes before a YBC backup.
+    if (immutableStorage) {
+      tryListObjects(storage, bucketName, prefix);
+      return;
+    }
+
     String fileName = getRandomUUID().toString() + ".txt";
     String completeFileName = BackupUtil.getPathWithPrefixSuffixJoin(prefix, fileName);
 
@@ -854,23 +865,18 @@ public class GCPUtil implements CloudUtil {
       validateListBlobs(storage, bucketName, completeFileName);
     }
 
-    if (!skipDelete) {
-      validateDelete(storage, bucketName, completeFileName);
-    }
+    validateDelete(storage, bucketName, completeFileName);
   }
 
-  /**
-   * Validates create permission on a GCP backup location, apart from read or list permissions if
-   * specified.
-   */
+  /** Validates a GCP backup location, as {@link #validateOnBucket} does. */
   private void validateOnLocation(
       Storage storage,
       String region,
       CustomerConfigData configData,
       List<ExtraPermissionToValidate> permissions,
-      boolean skipDelete) {
+      boolean immutableStorage) {
     CloudLocationInfo cLInfo = getCloudLocationInfo(region, configData, null);
-    validateOnBucket(storage, cLInfo.bucket, cLInfo.cloudPath, permissions, skipDelete);
+    validateOnBucket(storage, cLInfo.bucket, cLInfo.cloudPath, permissions, immutableStorage);
   }
 
   /**

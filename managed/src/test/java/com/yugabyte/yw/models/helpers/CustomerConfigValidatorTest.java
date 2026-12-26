@@ -39,6 +39,7 @@ import com.azure.storage.blob.BlobClient;
 import com.azure.storage.blob.BlobContainerClient;
 import com.azure.storage.blob.models.BlobItem;
 import com.azure.storage.blob.models.BlobStorageException;
+import com.azure.storage.blob.models.ListBlobsOptions;
 import com.azure.storage.blob.specialized.BlobInputStream;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -47,6 +48,7 @@ import com.google.api.gax.paging.Page;
 import com.google.cloud.storage.Blob;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.Storage;
+import com.google.cloud.storage.Storage.BlobListOption;
 import com.google.cloud.storage.StorageException;
 import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.common.*;
@@ -1420,9 +1422,8 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
   }
 
   @Test
-  public void
-      testValidateDataContent_Storage_S3PreflightCheckValidator_SkipDeleteForImmutableStorage()
-          throws IOException {
+  public void testValidateDataContent_Storage_S3PreflightCheckValidator_ImmutableStorageOnlyLists()
+      throws IOException {
     String bucketName = "test";
     ObjectNode data = Json.newObject();
     data.put(BACKUP_LOCATION_FIELDNAME, "s3://" + bucketName);
@@ -1432,7 +1433,6 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
     CustomerConfig config = createConfig(ConfigType.STORAGE, NAME_S3, data);
 
     S3Client client = ((StubbedCustomerConfigValidator) customerConfigValidator).s3Client;
-
     doCallRealMethod()
         .when(mockAWSUtil)
         .validateOnBucket(
@@ -1441,37 +1441,25 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
             "",
             ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
             true);
-
-    UUID myUUID = UUID.randomUUID();
-    String fileName = myUUID.toString() + ".txt";
-    when(mockAWSUtil.getRandomUUID()).thenReturn(myUUID);
-
-    S3Object objSummary = mock(S3Object.class);
-    when(objSummary.key()).thenReturn(fileName);
-    List<S3Object> objSummaryList = new ArrayList<>();
-    objSummaryList.add(objSummary);
-
-    ListObjectsV2Response mockObjectListing = mock(ListObjectsV2Response.class);
-    when(mockObjectListing.contents()).thenReturn(objSummaryList);
-    when(client.listObjectsV2(any(ListObjectsV2Request.class))).thenReturn(mockObjectListing);
-
-    ResponseBytes<GetObjectResponse> mockResponseBytes = mock(ResponseBytes.class);
-    when(mockResponseBytes.asUtf8String()).thenReturn("dummy-text");
-    when(client.getObjectAsBytes(any(GetObjectRequest.class))).thenReturn(mockResponseBytes);
+    // A read-only bucket.
+    doThrow(S3Exception.builder().message("Access Denied").build())
+        .when(client)
+        .putObject(any(PutObjectRequest.class), any(RequestBody.class));
 
     customerConfigValidator.validateConfig(config);
 
+    verify(client)
+        .listObjectsV2(
+            ListObjectsV2Request.builder().bucket(bucketName).prefix("").maxKeys(1).build());
+    verify(client, times(0)).putObject(any(PutObjectRequest.class), any(RequestBody.class));
+    verify(client, times(0)).getObjectAsBytes(any(GetObjectRequest.class));
     verify(client, times(0)).deleteObject(any(DeleteObjectRequest.class));
   }
 
   @Test
   public void
-      testValidateDataContent_Storage_GCSPreflightCheckValidator_SkipDeleteForImmutableStorage() {
-    UUID myUUID = UUID.randomUUID();
-    String fileName = myUUID.toString() + ".txt";
-    when(mockGCPUtil.getRandomUUID()).thenReturn(myUUID);
+      testValidateDataContent_Storage_GCSPreflightCheckValidator_ImmutableStorageOnlyLists() {
     String bucketName = "test";
-
     ObjectNode data = Json.newObject();
     data.put(BACKUP_LOCATION_FIELDNAME, "gs://" + bucketName);
     data.put(GCS_CREDENTIALS_JSON_FIELDNAME, "{}");
@@ -1479,8 +1467,6 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
     CustomerConfig config = createConfig(ConfigType.STORAGE, NAME_GCS, data);
 
     Storage storage = ((StubbedCustomerConfigValidator) customerConfigValidator).gcpStorage;
-
-    when(storage.readAllBytes(bucketName, fileName)).thenReturn(CloudUtil.DUMMY_DATA.getBytes());
     doCallRealMethod()
         .when(mockGCPUtil)
         .validateOnBucket(
@@ -1489,79 +1475,83 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
             "",
             ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
             true);
-
-    Page<Blob> mockBlobPage = mock(Page.class);
-    Iterable<Blob> mockIterable = mock(Iterable.class);
-    List<Blob> blobList = new ArrayList<Blob>();
-    when(mockIterable.spliterator()).thenAnswer(invocation -> blobList.spliterator());
-    when(mockBlobPage.iterateAll()).thenReturn(mockIterable);
-    when(storage.list(eq(bucketName), any())).thenReturn(mockBlobPage);
-
-    Blob mockBlob = mock(Blob.class);
-    when(mockBlob.getName()).thenReturn(fileName);
-    blobList.add(mockBlob);
+    // A read-only bucket.
+    doThrow(new StorageException(403, "no storage.objects.create access"))
+        .when(storage)
+        .create(any(), any(byte[].class));
 
     customerConfigValidator.validateConfig(config);
 
+    verify(storage).list(eq(bucketName), any(BlobListOption[].class));
+    verify(storage, times(0)).create(any(), any(byte[].class));
+    verify(storage, times(0)).readAllBytes(any(), any());
     verify(storage, times(0)).delete(any(BlobId.class));
   }
 
   @Test
   public void
-      testValidateDataContent_Storage_AZPreflightCheckValidator_SkipDeleteForImmutableStorage()
-          throws IOException {
-    UUID myUUID = UUID.randomUUID();
-    String fileName = myUUID.toString() + ".txt";
-    when(mockAZUtil.getRandomUUID()).thenReturn(myUUID);
+      testValidateDataContent_Storage_GCSPreflightCheckValidator_ImmutableStorageListFails() {
+    String bucketName = "test";
+    ObjectNode data = Json.newObject();
+    data.put(BACKUP_LOCATION_FIELDNAME, "gs://" + bucketName);
+    data.put(GCS_CREDENTIALS_JSON_FIELDNAME, "{}");
+    data.put("IMMUTABLE_STORAGE", true);
+    CustomerConfig config = createConfig(ConfigType.STORAGE, NAME_GCS, data);
 
+    Storage storage = ((StubbedCustomerConfigValidator) customerConfigValidator).gcpStorage;
+    doCallRealMethod().when(mockGCPUtil).validateOnBucket(any(), any(), any(), any(), anyBoolean());
+    String message = "The specified bucket does not exist.";
+    doThrow(new StorageException(404, message))
+        .when(storage)
+        .list(eq(bucketName), any(BlobListOption[].class));
+
+    assertThat(
+        () -> customerConfigValidator.validateConfig(config),
+        thrown(
+            PlatformServiceException.class,
+            "errorJson: {\""
+                + fieldFullName(BACKUP_LOCATION_FIELDNAME)
+                + "\":[\""
+                + message
+                + "\"]}"));
+  }
+
+  @Test
+  public void testValidateDataContent_Storage_AZPreflightCheckValidator_ImmutableStorageOnlyLists()
+      throws IOException {
     String containerUrl = "https://storagetestazure.windows.net/container";
     ObjectNode data = Json.newObject();
     data.put(BACKUP_LOCATION_FIELDNAME, containerUrl);
     data.put(AZUtil.AZURE_STORAGE_SAS_TOKEN_FIELDNAME, "fakeToken");
     data.put("IMMUTABLE_STORAGE", true);
+    ObjectNode regionData = Json.newObject();
+    regionData.put(REGION_FIELDNAME, "eastus");
+    regionData.put(REGION_LOCATION_FIELDNAME, "https://storagetestazure.windows.net/regional");
+    regionData.put(AZUtil.AZURE_STORAGE_SAS_TOKEN_FIELDNAME, "fakeRegionToken");
+    data.set(REGION_LOCATIONS_FIELDNAME, Json.newArray().add(regionData));
     CustomerConfig config = createConfig(ConfigType.STORAGE, NAME_AZURE, data);
 
     BlobContainerClient blobContainerClient =
         ((StubbedCustomerConfigValidator) customerConfigValidator).blobContainerClient;
-    BlobClient blobClient = mock(BlobClient.class);
-    BlobInputStream blobIs = mock(BlobInputStream.class);
-
-    when(blobContainerClient.getBlobClient(any())).thenReturn(blobClient);
     doCallRealMethod()
         .when(mockAZUtil)
-        .validateOnBlobContainerClient(
-            blobContainerClient,
-            "",
-            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
-            true);
-
-    when(blobClient.openInputStream()).thenReturn(blobIs);
-
-    doAnswer(
-            new Answer() {
-              @Override
-              public Object answer(InvocationOnMock invocation) {
-                Object[] args = invocation.getArguments();
-                byte[] data = (byte[]) args[0];
-                byte[] content = CloudUtil.DUMMY_DATA.getBytes();
-                System.arraycopy(content, 0, data, 0, content.length);
-                return null;
-              }
-            })
-        .when(blobIs)
-        .read(any());
-
+        .validateOnBlobContainerClient(any(), any(), any(), anyBoolean());
+    // Read-only containers.
+    BlobClient blobClient = mock(BlobClient.class);
+    doThrow(new BlobStorageException("This request is not authorized", null, null))
+        .when(blobClient)
+        .upload(any(BinaryData.class));
+    when(blobContainerClient.getBlobClient(any())).thenReturn(blobClient);
     PagedIterable<BlobItem> mockIterable = mock(PagedIterable.class);
-    when(blobContainerClient.listBlobs()).thenReturn(mockIterable);
-    ArrayList<BlobItem> listBlobItems = new ArrayList<BlobItem>();
-    BlobItem mockBlobItem = mock(BlobItem.class);
-    when(mockBlobItem.getName()).thenReturn(fileName);
-    when(mockIterable.spliterator()).thenAnswer(invocation -> listBlobItems.spliterator());
-    listBlobItems.add(mockBlobItem);
+    when(mockIterable.iterator()).thenReturn(new ArrayList<BlobItem>().iterator());
+    when(blobContainerClient.listBlobs(any(ListBlobsOptions.class), any()))
+        .thenReturn(mockIterable);
 
     customerConfigValidator.validateConfig(config);
 
-    verify(blobClient, times(0)).delete();
+    // The backup location and the region location.
+    verify(mockIterable, times(2)).iterator();
+    verify(blobContainerClient, times(0)).getBlobClient(any());
   }
 
   @Parameters(method = "testValidateAlertsPreferencesEmailsParams")
