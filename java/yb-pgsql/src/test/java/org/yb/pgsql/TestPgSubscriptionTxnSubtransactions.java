@@ -24,8 +24,10 @@ import org.yb.YBParameterizedTestRunner;
 /**
  * Subtransactions, and very large and very small transactions.
  *
- * logical_decoding_work_mem is at its minimum (64kB), so the publisher has to spill a transaction
- * of any size, or stream it in progress where the subscription asks for streaming.
+ * The publisher's reorder buffer limit is at its minimum (64kB), so it has to spill a transaction
+ * of any size, or stream it in progress where the subscription asks for streaming.  A PostgreSQL
+ * publisher reads it from logical_decoding_work_mem, a YugabyteDB one from
+ * yb_reorderbuffer_max_memory_kb.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionTxnSubtransactions extends BasePgSubscriptionTxnConsistencyTest {
@@ -40,7 +42,7 @@ public class TestPgSubscriptionTxnSubtransactions extends BasePgSubscriptionTxnC
 
   @Override
   protected List<String> extraPgConf() {
-    return Arrays.asList("logical_decoding_work_mem=64kB");
+    return Arrays.asList("logical_decoding_work_mem=64kB", "yb_reorderbuffer_max_memory_kb=64");
   }
 
   @Test
@@ -115,6 +117,7 @@ public class TestPgSubscriptionTxnSubtransactions extends BasePgSubscriptionTxnC
       exec(pubConn, "INSERT INTO sp VALUES (1007, 1, 'after the error')");
       pubConn.commit();
     } finally {
+      pubConn.rollback();
       pubConn.setAutoCommit(true);
     }
     // PL/pgSQL exception blocks are subtransactions too.
