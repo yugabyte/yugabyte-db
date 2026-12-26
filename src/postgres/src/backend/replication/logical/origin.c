@@ -1938,9 +1938,10 @@ yb_replorigin_persist(ReplOriginId node, XLogRecPtr remote_commit,
 	Assert(IsTransactionState());
 
 	/*
-	 * Every caller that WAL-logs, pg_replication_origin_advance() and the
-	 * tablesync worker, moves the origin backward too, so the persisted value
-	 * is overwritten without being read.
+	 * The row is written only for go_backward callers, which every caller
+	 * that WAL-logs is: pg_replication_origin_advance() and the tablesync
+	 * worker.  A caller that may only advance would first have to read the
+	 * persisted value, which this overwrites, and skip an older position.
 	 */
 	Assert(go_backward);
 	YbWriteOriginProgress(node, remote_commit);
