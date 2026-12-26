@@ -1111,14 +1111,16 @@ void HybridScanChoices::FixComponents(const ComponentValues& values) {
   }
 }
 
-Result<HybridScanChoices::ScanTargetKeyForFilter>
-HybridScanChoices::UserKeyForFilterFromScanTarget() const {
+Status HybridScanChoices::UpdateFilterKeyFromScanTarget(IntentAwareIterator& iter) {
+  const auto target = scan_target_.AsSlice();
   if (bloom_filter_options_.policy_groups() == BloomFilterPolicyGroup::kUpToV3) {
     // Same key as before DocKeyPrefixFilter.<k>, see Init().
-    return UserKeyForUpToV3Filter(scan_target_.AsSlice());
+    iter.UpdateFilterKey(UserKeyForUpToV3Filter(target), target);
+  } else {
+    iter.UpdateFilterKey(
+        VERIFY_RESULT(UserKeyForFilter::Prefix(target, bloom_filter_key_columns_)), target);
   }
-  return VERIFY_RESULT(
-      UserKeyForFilter::Prefix(scan_target_.AsSlice(), bloom_filter_key_columns_));
+  return Status::OK();
 }
 
 Status HybridScanChoices::SyncIteratorToScanTarget(IntentAwareIterator* iter) {
@@ -1157,9 +1159,7 @@ Status HybridScanChoices::SyncIteratorToScanTarget(IntentAwareIterator* iter) {
     return Status::OK();
   }
 
-  std::visit(
-      [this, iter](const auto& key) { iter->UpdateFilterKey(key, scan_target_.AsSlice()); },
-      VERIFY_RESULT(UserKeyForFilterFromScanTarget()));
+  RETURN_NOT_OK(UpdateFilterKeyFromScanTarget(*iter));
   bloom_filter_start_ = scan_target_.AsSlice().cdata();
   upper_bound_.Reset(bloom_filter_key);
   upper_bound_.AppendKeyEntryType(KeyEntryType::kHighest);

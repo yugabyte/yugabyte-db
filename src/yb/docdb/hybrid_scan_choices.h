@@ -13,8 +13,6 @@
 
 #pragma once
 
-#include <variant>
-
 #include "yb/common/doc_hybrid_time.h"
 
 #include "yb/docdb/docdb_rocksdb_util.h"
@@ -257,12 +255,6 @@ class HybridScanChoices : public ScanChoices {
   Status Init(
       const DocReadContext& doc_read_context, BloomFilterPolicyGroups bloom_filter_policy_groups);
 
-  // UserKeyForUpToV3Filter if we only check bloom filters of BloomFilterPolicyGroup::kUpToV3.
-  using ScanTargetKeyForFilter = std::variant<UserKeyForFilter, UserKeyForUpToV3Filter>;
-
-  // The user key for bloom filter from the current scan target, for variable mode.
-  Result<ScanTargetKeyForFilter> UserKeyForFilterFromScanTarget() const;
-
   bool Finished() const override {
     return finished_;
   }
@@ -350,6 +342,10 @@ class HybridScanChoices : public ScanChoices {
   // upper bound. No-op outside of variable bloom filter mode. Should be called after any
   // mutation of scan_target_ that leaves it in a valid state.
   Status SyncIteratorToScanTarget(IntentAwareIterator* iterator);
+
+  // Updates the user key for bloom filter from the current scan target, for variable mode. Uses
+  // UserKeyForUpToV3Filter if we only check bloom filters of BloomFilterPolicyGroup::kUpToV3.
+  Status UpdateFilterKeyFromScanTarget(IntentAwareIterator& iter);
 
   const bool is_forward_scan_;
   ScanTarget scan_target_;
