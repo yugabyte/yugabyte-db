@@ -37,6 +37,7 @@
 #include <memory>
 
 #include "yb/rocksdb/env.h"
+#include "yb/rocksdb/rocksdb_fwd.h"
 
 #include "yb/util/slice.h"
 
@@ -181,11 +182,11 @@ class FilterPolicy {
   // BloomFilterAwareFileFilter. Can have more bits that are not groups, for the user of
   // ReadOptions::filter_groups_mask. Should always return the same value, because we store it when
   // an SST file is opened.
-  virtual uint64_t GroupMask() const = 0;
+  virtual FilterGroupsMask GroupMask() const = 0;
 
   // For policies without a group of their own. Only reads that check all groups check them. Uses
   // the last bit, so that it is different from groups that users of RocksDB define.
-  static constexpr uint64_t kDefaultGroupMask = 1ULL << 63;
+  static constexpr FilterGroupsMask kDefaultGroupMask = FilterGroupsMask{1} << 63;
 
   static constexpr size_t kDefaultFixedSizeFilterBits = 65536;
   static constexpr double kDefaultFixedSizeFilterErrorRate = 0.01;

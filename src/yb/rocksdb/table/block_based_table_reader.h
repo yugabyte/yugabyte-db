@@ -91,7 +91,8 @@ class BloomFilterAwareFileFilter : public IteratorFilter {
  public:
   // policy_groups - which groups of filter policies to check, see FilterPolicy::GroupMask(). For
   // not checked groups, we always look into SST files with their bloom filters for correctness.
-  explicit BloomFilterAwareFileFilter(uint64_t policy_groups) : policy_groups_(policy_groups) {}
+  explicit BloomFilterAwareFileFilter(FilterGroupsMask policy_groups)
+      : policy_groups_(policy_groups) {}
 
   bool Filter(
       const QueryOptions& options, Slice user_key, FilterKeyCache* filter_key_cache,
@@ -105,7 +106,7 @@ class BloomFilterAwareFileFilter : public IteratorFilter {
       FilterBlockCache* filter_cache, TableReader* reader) const;
 
  private:
-  const uint64_t policy_groups_;
+  const FilterGroupsMask policy_groups_;
 };
 
 class BinarySearchIndexReader;
@@ -148,7 +149,7 @@ class BlockBasedTable : public TableReader {
 
   bool IsSplitSst() const override { return true; }
 
-  uint64_t FilterGroupMask() const override;
+  FilterGroupsMask FilterGroupMask() const override;
 
   void SetDataFileReader(std::unique_ptr<RandomAccessFileReader>&& data_file) override;
 

@@ -23,6 +23,7 @@
 #include "yb/docdb/docdb_fwd.h"
 
 #include "yb/rocksdb/filter_policy.h"
+#include "yb/rocksdb/rocksdb_fwd.h"
 
 namespace yb::docdb {
 
@@ -62,7 +63,7 @@ class DocDbAwareHashedComponentsFilterPolicy : public DocDbAwareFilterPolicyBase
 
   const KeyTransformer* GetKeyTransformer() const override;
 
-  uint64_t GroupMask() const override {
+  rocksdb::FilterGroupsMask GroupMask() const override {
     return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr();
   }
 };
@@ -80,7 +81,7 @@ class DocDbAwareV2FilterPolicy : public DocDbAwareFilterPolicyBase {
 
   const KeyTransformer* GetKeyTransformer() const override;
 
-  uint64_t GroupMask() const override {
+  rocksdb::FilterGroupsMask GroupMask() const override {
     return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr();
   }
 };
@@ -99,7 +100,7 @@ class DocDbAwareV3FilterPolicy : public DocDbAwareFilterPolicyBase {
 
   const KeyTransformer* GetKeyTransformer() const override;
 
-  uint64_t GroupMask() const override {
+  rocksdb::FilterGroupsMask GroupMask() const override {
     return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr();
   }
 };
@@ -122,9 +123,9 @@ class DocDbAwarePrefixFilterPolicy : public DocDbAwareFilterPolicyBase {
   const KeyTransformer* GetKeyTransformer() const override;
 
   // Also has a bit for the number of key columns, see MaxKeyColumnsForFilters().
-  uint64_t GroupMask() const override {
+  rocksdb::FilterGroupsMask GroupMask() const override {
     return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kPrefixColumns).ToUIntPtr() |
-           (1ULL << (kKeyColumnsShift + num_key_columns_));
+           (rocksdb::FilterGroupsMask{1} << (kKeyColumnsShift + num_key_columns_));
   }
 
   static constexpr size_t kKeyColumnsShift = 8;
@@ -138,7 +139,8 @@ class DocDbAwarePrefixFilterPolicy : public DocDbAwareFilterPolicyBase {
 
 // Returns the most key columns, up to max_key_columns, that one of the bloom filters covers, or 0.
 size_t MaxKeyColumnsForFilters(
-    uint64_t filter_groups_mask, size_t max_key_columns, size_t up_to_v3_key_columns);
+    rocksdb::FilterGroupsMask filter_groups_mask, size_t max_key_columns,
+    size_t up_to_v3_key_columns);
 
 // Returns the number of leading key columns in the bloom filter of new SST files. Returns nullopt
 // if the table should use the default bloom filter, also when its value is out of range.

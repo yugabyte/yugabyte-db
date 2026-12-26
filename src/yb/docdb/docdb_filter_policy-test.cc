@@ -282,7 +282,7 @@ struct ReadCounts {
 // Checks the bloom filters of all policy groups.
 rocksdb::BloomFilterAwareFileFilter AllPolicyGroups() {
   return rocksdb::BloomFilterAwareFileFilter(
-      /* policy_groups= */ std::numeric_limits<uint64_t>::max());
+      /* policy_groups= */ std::numeric_limits<rocksdb::FilterGroupsMask>::max());
 }
 
 ReadCounts OpenAndCheck(

@@ -62,7 +62,7 @@ class TestHashFilter : public FilterPolicy {
 
   virtual FilterType GetFilterType() const override { return kBlockBasedFilter; }
 
-  uint64_t GroupMask() const override { return kDefaultGroupMask; }
+  FilterGroupsMask GroupMask() const override { return kDefaultGroupMask; }
 };
 
 class FilterBlockTest : public RocksDBTest {

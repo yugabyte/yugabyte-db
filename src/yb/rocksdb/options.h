@@ -1598,7 +1598,7 @@ struct ReadOptions {
   // If set, NewIterator() adds FilterPolicy::GroupMask() of each level 0 SST file that the iterator
   // uses. SST files of other levels are not covered, but DocDB only has level 0.
   // Only used during that call, so it doesn't have to stay valid after it.
-  uint64_t* filter_groups_mask = nullptr;
+  FilterGroupsMask* filter_groups_mask = nullptr;
 
   std::shared_ptr<ReadFileFilter> file_filter;
 

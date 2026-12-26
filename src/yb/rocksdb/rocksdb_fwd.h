@@ -73,6 +73,9 @@ using MergeIteratorBuilder = MergeIteratorBuilderBase<IteratorWrapper>;
 
 using CompactionContextPtr = std::unique_ptr<CompactionContext>;
 
+// Bits of groups of filter policies, see FilterPolicy::GroupMask().
+using FilterGroupsMask = uint64_t;
+
 class DirectWriteHandler;
 
 YB_STRONGLY_TYPED_BOOL(AllowCompactionFailures);

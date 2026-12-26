@@ -598,7 +598,7 @@ class TestFilterPolicy : public FilterPolicy {
 
   FilterType GetFilterType() const override { return wrapped_policy_->GetFilterType(); }
 
-  uint64_t GroupMask() const override { return kDefaultGroupMask; }
+  FilterGroupsMask GroupMask() const override { return kDefaultGroupMask; }
 
   const char* Name() const override { return name_.c_str(); }
 
@@ -802,7 +802,7 @@ class WrappedBloom : public FilterPolicy {
 
   FilterType GetFilterType() const override { return filter_->GetFilterType(); }
 
-  uint64_t GroupMask() const override { return kDefaultGroupMask; }
+  FilterGroupsMask GroupMask() const override { return kDefaultGroupMask; }
 
  private:
   const FilterPolicy* filter_;

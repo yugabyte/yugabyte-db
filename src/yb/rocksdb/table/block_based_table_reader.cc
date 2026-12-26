@@ -291,7 +291,7 @@ struct BlockBasedTable::Rep {
 
   FilterType filter_type;
   // FilterPolicy::GroupMask(), stored to avoid a virtual call on each bloom filter check.
-  uint64_t filter_policy_group;
+  FilterGroupsMask filter_policy_group;
 
   // Handle of fixed-size bloom filter index block or simply filter block for filters of other
   // types.
@@ -574,7 +574,7 @@ BlockBasedTable::FileReaderWithCachePrefix* BlockBasedTable::GetBlockReader(
   FATAL_INVALID_ENUM_VALUE(BlockType, block_type);
 }
 
-uint64_t BlockBasedTable::FilterGroupMask() const {
+FilterGroupsMask BlockBasedTable::FilterGroupMask() const {
   return rep_->filter_type == FilterType::kFixedSizeFilter ? rep_->filter_policy_group : 0;
 }
 

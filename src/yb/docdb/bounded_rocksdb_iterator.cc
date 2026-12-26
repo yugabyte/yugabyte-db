@@ -32,7 +32,8 @@ BoundedRocksDbIterator::BoundedRocksDbIterator(
 }
 
 std::unique_ptr<rocksdb::Iterator> BoundedRocksDbIterator::NewIterator(
-    rocksdb::DB* rocksdb, const rocksdb::ReadOptions& read_opts, uint64_t* filter_groups_mask) {
+    rocksdb::DB* rocksdb, const rocksdb::ReadOptions& read_opts,
+    rocksdb::FilterGroupsMask* filter_groups_mask) {
   if (!read_opts.defer_iterator_filter || !ChecksAllFilters(read_opts)) {
     return std::unique_ptr<rocksdb::Iterator>(rocksdb->NewIterator(read_opts));
   }
