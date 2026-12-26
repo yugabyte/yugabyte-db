@@ -3,6 +3,7 @@ package com.yugabyte.yw.commissioner.tasks;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.DrConfigStates.SourceUniverseState;
 import com.yugabyte.yw.common.DrConfigStates.State;
@@ -19,12 +20,13 @@ import com.yugabyte.yw.models.XClusterConfig;
 import com.yugabyte.yw.models.XClusterConfig.ConfigType;
 import com.yugabyte.yw.models.XClusterConfig.XClusterConfigStatusType;
 import com.yugabyte.yw.models.XClusterTableConfig;
-import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.MapUtils;
@@ -132,27 +134,6 @@ public class FailoverDrConfig extends EditDrConfig {
                 .setSubTaskGroupType(SubTaskGroupType.DeleteXClusterReplication);
           } else {
             // PITR failover path.
-            // Get the latest safe time for each namespace.
-            if (MapUtils.isEmpty(namespaceIdSafetimeEpochUsMap)) {
-              List<NamespaceSafeTimePB> namespaceSafeTimeList =
-                  xClusterUniverseService.getNamespaceSafeTimeList(targetUniverse);
-              namespaceIdSafetimeEpochUsMap =
-                  namespaceSafeTimeList.stream()
-                      .collect(
-                          java.util.stream.Collectors.toMap(
-                              NamespaceSafeTimePB::getNamespaceId,
-                              namespaceSafeTime ->
-                                  NamespaceSafetime.computeSafetimeEpochUsFromSafeTimeHt(
-                                      namespaceSafeTime.getSafeTimeHt())));
-              log.debug(
-                  "Fetched the safetime for each namespace from the target universe: {}",
-                  namespaceIdSafetimeEpochUsMap);
-            } else {
-              log.warn(
-                  "Using the safetime from the task params; this behavior is deprecated and you"
-                      + " should not pass in namespaceIdSafetimeEpochUsMap in the api call");
-            }
-
             Set<NamespaceIdentifierPB> namespaces;
             if (failoverXClusterConfig.getType().equals(ConfigType.Db)) {
               namespaces = getNamespaces(this.ybService, targetUniverse, taskParams().getDbs());
@@ -160,7 +141,9 @@ public class FailoverDrConfig extends EditDrConfig {
               namespaces = getNamespaces(taskParams().getTableInfoList());
             }
 
-            // Use pitr to restore to the safetime for all DBs.
+            // Find the PITR config of each DB before any subtask runs, so that a failover that
+            // cannot be done fails before it pauses the replication.
+            Map<NamespaceIdentifierPB, PitrConfig> namespacePitrConfigMap = new LinkedHashMap<>();
             for (NamespaceIdentifierPB namespace : namespaces) {
               Optional<PitrConfig> pitrConfigOptional =
                   PitrConfig.maybeGet(
@@ -175,21 +158,50 @@ public class FailoverDrConfig extends EditDrConfig {
                         namespace.getName(),
                         targetUniverse.getUniverseUUID()));
               }
+              namespacePitrConfigMap.put(namespace, pitrConfigOptional.get());
+            }
 
-              Long namespaceSafetimeEpochUs =
-                  namespaceIdSafetimeEpochUsMap.get(namespace.getId().toStringUtf8());
-              if (Objects.isNull(namespaceSafetimeEpochUs)) {
-                throw new IllegalArgumentException(
-                    String.format(
-                        "No safetime for namespace %s is specified in the taskparams",
-                        namespace.getName()));
-              }
+            boolean fetchSafetime = MapUtils.isEmpty(namespaceIdSafetimeEpochUsMap);
+            if (fetchSafetime) {
+              // This read is only to fail before the replication is paused when a DB has no
+              // safetime; the safetime to restore to is read by a subtask after the pause.
+              verifySafetimeExistsForNamespaces(
+                  namespaces, fetchNamespaceIdSafetimeEpochUsMap(targetUniverse));
 
-              createRestoreSnapshotScheduleTask(
-                      targetUniverse,
-                      pitrConfigOptional.get(),
-                      TimeUnit.MICROSECONDS.toMillis(namespaceSafetimeEpochUs))
+              // The safetime advances while the replication is running, and the restore does not
+              // roll back the DDLs that an automatic mode target has already replayed. A safetime
+              // read here can thus be older than such a DDL, and restoring to it keeps the DDL
+              // but drops its data. So the safetime to restore to is read by a subtask that runs
+              // after the replication is paused. That subtask also waits for the pollers to stop,
+              // because a pause RPC that follows one that timed out returns before they do. The
+              // master recomputes the safetime on each read.
+              createFetchXClusterSafetimeTask(
+                      currentXClusterConfig,
+                      namespaces.stream()
+                          .map(namespace -> namespace.getId().toStringUtf8())
+                          .collect(Collectors.toSet()))
                   .setSubTaskGroupType(SubTaskGroupType.PITRRestore);
+            } else {
+              log.warn(
+                  "Using the safetime from the task params; this behavior is deprecated and you"
+                      + " should not pass in namespaceIdSafetimeEpochUsMap in the api call");
+              verifySafetimeExistsForNamespaces(namespaces, namespaceIdSafetimeEpochUsMap);
+            }
+
+            // Use pitr to restore to the safetime for all DBs.
+            for (Map.Entry<NamespaceIdentifierPB, PitrConfig> entry :
+                namespacePitrConfigMap.entrySet()) {
+              String namespaceId = entry.getKey().getId().toStringUtf8();
+              SubTaskGroup restoreSubTaskGroup =
+                  fetchSafetime
+                      ? createRestoreSnapshotScheduleToXClusterSafetimeTask(
+                          targetUniverse, entry.getValue(), namespaceId)
+                      : createRestoreSnapshotScheduleTask(
+                          targetUniverse,
+                          entry.getValue(),
+                          TimeUnit.MICROSECONDS.toMillis(
+                              namespaceIdSafetimeEpochUsMap.get(namespaceId)));
+              restoreSubTaskGroup.setSubTaskGroupType(SubTaskGroupType.PITRRestore);
             }
 
             // Delete the main replication config.
@@ -267,5 +279,25 @@ public class FailoverDrConfig extends EditDrConfig {
     }
 
     log.info("Completed {}", getName());
+  }
+
+  private Map<String, Long> fetchNamespaceIdSafetimeEpochUsMap(Universe targetUniverse) {
+    return xClusterUniverseService.getNamespaceSafeTimeList(targetUniverse).stream()
+        .collect(
+            Collectors.toMap(
+                NamespaceSafeTimePB::getNamespaceId,
+                namespaceSafeTime ->
+                    NamespaceSafetime.computeSafetimeEpochUsFromSafeTimeHt(
+                        namespaceSafeTime.getSafeTimeHt())));
+  }
+
+  private static void verifySafetimeExistsForNamespaces(
+      Set<NamespaceIdentifierPB> namespaces, Map<String, Long> namespaceIdSafetimeEpochUsMap) {
+    for (NamespaceIdentifierPB namespace : namespaces) {
+      if (Objects.isNull(namespaceIdSafetimeEpochUsMap.get(namespace.getId().toStringUtf8()))) {
+        throw new IllegalArgumentException(
+            String.format("No safetime for namespace %s is found", namespace.getName()));
+      }
+    }
   }
 }
