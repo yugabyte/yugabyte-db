@@ -382,6 +382,8 @@ static void YbPopulateFkToPkCoercionCache(RI_ConstraintInfo *riinfo,
 										  TupleDesc pkdesc, TupleDesc fkdesc);
 static bool YbGetPkDatumFromFkDatum(Datum fk_datum, bool fk_isnull, Oid pk_collation,
 									const FmgrInfo *cast_finfo, Datum *pk_datum, bool *pk_isnull);
+static void YbCheckFkLookupPermissions(const RI_ConstraintInfo *riinfo,
+									   Relation pk_rel);
 
 static bool
 YbFillPKFromFKSlot(const RI_ConstraintInfo *riinfo, TupleTableSlot *fkslot,
@@ -825,6 +827,7 @@ RI_FKey_check(TriggerData *trigdata)
 		{
 			bool		found = false;
 
+			YbCheckFkLookupPermissions(riinfo, pk_rel);
 			HandleYBStatus(YBCForeignKeyReferenceExists(descr, YbBuildTableLocalityInfo(fk_rel),
 														&found));
 			pfree(descr);
@@ -3693,7 +3696,7 @@ ri_CheckPermissions(const RI_ConstraintInfo *riinfo, Relation query_rel)
 	perminfo->requiredPerms = requiredPerms;
 	for (int i = 0; i < riinfo->nkeys; i++)
 	{
-		int			attno = riinfo->pk_attnums[i] - FirstLowInvalidHeapAttributeNumber;
+		int			attno = riinfo->pk_attnums[i] - YBGetFirstLowInvalidAttributeNumber(query_rel);
 
 		perminfo->selectedCols = bms_add_member(perminfo->selectedCols, attno);
 	}
@@ -4962,4 +4965,48 @@ HasNonRITrigger(const TriggerDesc *trigDesc)
 			return true;
 	}
 	return false;
+}
+
+/*
+ * YB: RI_FKey_check()'s batched DocDB lookup runs no query, so check the
+ * privileges that its SPI query would need, as the referenced table's owner:
+ * those that ri_CheckPermissions() checks, and EXECUTE on the equality
+ * operators' functions, as ri_CheckFunctionPermissions() does for the fast
+ * path.
+ *
+ * Restore the user id on error too: a YB statement retry does not always
+ * abort the PG transaction, which is what would otherwise restore it.
+ */
+static void
+YbCheckFkLookupPermissions(const RI_ConstraintInfo *riinfo, Relation pk_rel)
+{
+	Oid			save_userid;
+	int			save_sec_context;
+
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(RelationGetForm(pk_rel)->relowner,
+						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
+						   SECURITY_NOFORCE_RLS);
+	PG_TRY();
+	{
+		ri_CheckPermissions(riinfo, pk_rel);
+
+		for (int i = 0; i < riinfo->nkeys; i++)
+		{
+			Oid			funcid = get_opcode(riinfo->pf_eq_oprs[i]);
+			AclResult	aclresult;
+
+			aclresult = object_aclcheck(ProcedureRelationId, funcid,
+										GetUserId(), ACL_EXECUTE);
+			if (aclresult != ACLCHECK_OK)
+				aclcheck_error(aclresult, OBJECT_FUNCTION,
+							   get_func_name(funcid));
+			InvokeFunctionExecuteHook(funcid);
+		}
+	}
+	PG_FINALLY();
+	{
+		SetUserIdAndSecContext(save_userid, save_sec_context);
+	}
+	PG_END_TRY();
 }
