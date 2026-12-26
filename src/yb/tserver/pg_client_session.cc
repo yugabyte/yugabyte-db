@@ -79,6 +79,7 @@
 #include "yb/tserver/pg_response_cache.h"
 #include "yb/tserver/pg_sequence_cache.h"
 #include "yb/tserver/pg_session_guard.h"
+#include "yb/tserver/pg_session_worker.h"
 #include "yb/tserver/pg_shared_mem_pool.h"
 #include "yb/tserver/pg_shared_mem_trace.h"
 #include "yb/tserver/pg_table_cache.h"
@@ -1403,6 +1404,7 @@ class TransactionProvider {
           << "Consuming re-usable kPlain txn " << next_plain_->id()
           << ", next_plain_ transaction reset";
       next_plain_ = nullptr;
+      next_plain_prepared_ = false;
     }
     ResetObjectLockRegistration();
   }
@@ -1428,6 +1430,7 @@ class TransactionProvider {
       auto txn = Build(locality, deadline, {});
       // Don't execute txn->GetMetadata() here since the transaction is not iniatialized with
       // its full metadata yet, like isolation level.
+      LOG_IF(DFATAL, PgSessionWorker::Current()) << "Transaction should be prepared before";
       Synchronizer synchronizer;
       if (txn->batcher_if().Prepare(
           &ops_info, client::ForceConsistentRead::kFalse, deadline, client::Initial::kFalse,
@@ -1440,6 +1443,7 @@ class TransactionProvider {
     } else {
       VLOG_WITH_FUNC(1) << "trying to reuse existing transaction " << next_plain_->id();
     }
+    new_txn |= std::exchange(next_plain_prepared_, false);
     // next_plain_ would be ready at this point i.e status tablet picked.
     auto metadata = VERIFY_RESULT(next_plain_->metadata());
     next_plain_->SetStartTimeIfNecessary();
@@ -1493,6 +1497,19 @@ class TransactionProvider {
     return next_plain_ != nullptr;
   }
 
+  // NextTxnMetaForPlain in two steps, for a caller that must not block: when there is no next
+  // transaction build one here, wait until it is prepared, and pass it to SetPreparedNextPlain.
+  client::YBTransactionPtr BuildNextPlain(
+      TransactionFullLocality locality, CoarseTimePoint deadline) {
+    return Build(locality, deadline, {});
+  }
+
+  void SetPreparedNextPlain(client::YBTransactionPtr&& txn) {
+    DCHECK(!next_plain_);
+    next_plain_ = std::move(txn);
+    next_plain_prepared_ = true;
+  }
+
  private:
   struct BuildStrategy {
     bool is_ddl = false;
@@ -1523,6 +1540,7 @@ class TransactionProvider {
 
   client::YBTransactionPtr TakeForPlain(
       TransactionFullLocality locality, CoarseTimePoint deadline) {
+    next_plain_prepared_ = false;
     return next_plain_ ? std::exchange(next_plain_, {}) : Build(locality, deadline, {});
   }
 
@@ -1532,6 +1550,8 @@ class TransactionProvider {
   docdb::ObjectLockSharedState* object_lock_shared_state_;
   std::shared_ptr<ObjectLockRegistration> object_lock_registration_;
   client::YBTransactionPtr next_plain_;
+  // next_plain_ was set by SetPreparedNextPlain and NextTxnMetaForPlain did not see it yet.
+  bool next_plain_prepared_ = false;
 };
 
 YB_STRONGLY_TYPED_BOOL(IsTxnUsingTableLocks);
@@ -2797,6 +2817,78 @@ class PgClientSession::Impl {
     return invalidate_status;
   }
 
+  // The functions from here to RunFinishTransaction are used when the session belongs to a worker.
+  // Then they take the place of ProcessSharedRequest, Perform, AcquireObjectLock and
+  // FinishTransaction. See pg_session_worker.h for the rules.
+
+  void SetQueue(PgSessionQueue& queue) { queue_ = &queue; }
+
+  // Any thread.
+  void RunPerform(
+      PgPerformRequestMsg& req, PgPerformResponseMsg& resp, rpc::RpcContext&& context) {
+    auto query = RpcQuery<PerformQueryTraits>::MakeShared(
+        id_, pid_, req, resp, std::move(context), table_cache());
+    queue_->worker().Post([this, self = SharedSessionFromThis(), query,
+                           scope = MakeRpcScope(&query->context)] {
+      PerformCoroutine(
+          self, query, query->SharedData(), query->context.GetClientDeadline(), &query->context,
+          scope);
+    });
+  }
+
+  // Any thread.
+  void RunAcquireObjectLock(
+      const PgAcquireObjectLockRequestMsg& req, PgAcquireObjectLockResponseMsg* resp,
+      rpc::RpcContext&& context) {
+    auto query =
+        RpcQuery<ObjectLockQueryTraits>::MakeShared(id_, pid_, req, *resp, std::move(context));
+    queue_->worker().Post([this, self = SharedSessionFromThis(), query,
+                           scope = MakeRpcScope(&query->context)] {
+      AcquireObjectLockCoroutine(
+          self, query, query->SharedData(), query->context.GetClientDeadline(), scope);
+    });
+  }
+
+  // Any thread.
+  void RunFinishTransaction(
+      const PgFinishTransactionRequestPB& req, PgFinishTransactionResponsePB* resp,
+      rpc::RpcContext&& context) {
+    auto holder = MakeSharedFromMoveOnly(
+        MakeTypedPBRpcContextHolder(req, resp, std::move(context)));
+    queue_->worker().Post([this, self = SharedSessionFromThis(), holder,
+                           scope = MakeRpcScope(&holder->context())] {
+      FinishTransactionCoroutine(self, holder, scope);
+    });
+  }
+
+  // Worker thread only.
+  void RunSharedRequest(size_t size, SharedExchange* exchange) {
+    ReleaseAbandonedBigSharedMemSegment();
+    auto input = to_uchar_ptr(exchange->Obtain(size));
+    const auto req_type = static_cast<tserver::PgSharedExchangeReqType>(*input);
+    ++input;
+    --size;
+    switch (req_type) {
+      case tserver::PgSharedExchangeReqType::PERFORM:
+        return RunSharedQuery<PerformQueryTraits>(*exchange, input, size, table_cache());
+      case tserver::PgSharedExchangeReqType::ACQUIRE_OBJECT_LOCK:
+        return RunSharedQuery<ObjectLockQueryTraits>(*exchange, input, size);
+      case tserver::PgSharedExchangeReqType_INT_MIN_SENTINEL_DO_NOT_USE_: [[fallthrough]];
+      case tserver::PgSharedExchangeReqType_INT_MAX_SENTINEL_DO_NOT_USE_: break;
+    }
+    FATAL_INVALID_PB_ENUM_VALUE(tserver::PgSharedExchangeReqType, req_type);
+  }
+
+  // The caller should hold the turn. When a request in flight picks the read time that the next
+  // request of the same transaction needs, returns the event to wait for. Otherwise
+  // CheckPlainSessionPendingUsedReadTime would fail the next request.
+  std::optional<PgSessionEvent<bool>> PendingReadTime(uint64_t txn_serial_no) const {
+    // A request of another transaction does not need it. The request in flight can be one that
+    // Postgres does not wait for anymore.
+    return plain_session_used_read_time_.pending_update && txn_serial_no == txn_serial_no_
+        ? used_read_time_known_ : std::nullopt;
+  }
+
   size_t SaveData(const RefCntBuffer& buffer, WriteBuffer&& sidecars) {
     std::lock_guard lock(pending_data_mutex_);
     for (size_t i = 0; i != pending_data_.size(); ++i) {
@@ -3359,7 +3451,34 @@ class PgClientSession::Impl {
     return status;
   }
 
+  // The transaction that takes an object lock, and what is needed to wait for its metadata.
+  struct ObjectLockTxn {
+    PgClientSessionKind primary_session_kind;
+    SessionData* primary_session_data;
+    SessionData* background_session_data;
+    SubTransactionId active_subtxn_id;
+    TransactionFullLocality locality;
+  };
+
   Status DoAcquireObjectLock(const ObjectLockQueryDataPtr& data, CoarseTimePoint deadline) {
+    const auto txn = VERIFY_RESULT(SetupObjectLockTxn(data, deadline));
+
+    std::optional<TransactionMetadata> opt_bg_txn_meta = std::nullopt;
+    if (const auto& background_txn = txn.background_session_data->transaction; background_txn) {
+      auto background_txn_meta_res = background_txn->GetMetadata(deadline).get();
+      RETURN_NOT_OK(background_txn_meta_res);
+      opt_bg_txn_meta = std::move(*background_txn_meta_res);
+    }
+
+    auto txn_meta_res = txn.primary_session_data->transaction
+        ? txn.primary_session_data->transaction->GetMetadata(deadline).get()
+        : NextObjectLockingTxnMeta(txn.locality, deadline);
+    RETURN_NOT_OK(txn_meta_res);
+    return SendObjectLock(data, deadline, txn, opt_bg_txn_meta, txn_meta_res);
+  }
+
+  Result<ObjectLockTxn> SetupObjectLockTxn(
+      const ObjectLockQueryDataPtr& data, CoarseTimePoint deadline) {
     data->TEST_mock_service = context_.TEST_mock_service;
     const auto& options = data->req.options();
     const auto lock_type = static_cast<TableLockType>(data->req.lock_type());
@@ -3412,20 +3531,26 @@ class PgClientSession::Impl {
       active_subtxn_id = options.active_sub_transaction_id();
     }
 
-    std::optional<TransactionMetadata> opt_bg_txn_meta = std::nullopt;
-    if (const auto& background_txn = background_session_data->transaction; background_txn) {
-      auto background_txn_meta_res = background_txn->GetMetadata(deadline).get();
-      RETURN_NOT_OK(background_txn_meta_res);
-      opt_bg_txn_meta = std::move(*background_txn_meta_res);
-    }
     RSTATUS_DCHECK(
         primary_session_data->transaction || primary_session_kind == PgClientSessionKind::kPlain,
         IllegalState, Format("Expected valid transaction for $0", AsString(primary_session_kind)));
 
-    auto txn_meta_res = primary_session_data->transaction
-        ? primary_session_data->transaction->GetMetadata(deadline).get()
-        : NextObjectLockingTxnMeta(locality, deadline);
-    RETURN_NOT_OK(txn_meta_res);
+    return ObjectLockTxn{
+        .primary_session_kind = primary_session_kind,
+        .primary_session_data = primary_session_data,
+        .background_session_data = background_session_data,
+        .active_subtxn_id = active_subtxn_id,
+        .locality = locality,
+    };
+  }
+
+  Status SendObjectLock(
+      const ObjectLockQueryDataPtr& data, CoarseTimePoint deadline, const ObjectLockTxn& lock_txn,
+      const std::optional<TransactionMetadata>& opt_bg_txn_meta,
+      Result<TransactionMetadata>& txn_meta_res) {
+    const auto lock_type = static_cast<TableLockType>(data->req.lock_type());
+    const auto& [primary_session_kind, primary_session_data, background_session_data,
+                 active_subtxn_id, locality] = lock_txn;
     VLOG_WITH_PREFIX_AND_FUNC(4) << "txn_id " << txn_meta_res->transaction_id << " subtxn_id "
                                  << active_subtxn_id
                                  << " lock_type: " << AsString(lock_type)
@@ -3473,10 +3598,16 @@ class PgClientSession::Impl {
         deadline, txn_meta_res->status_tablet, opt_bg_txn_meta);
     AcquireObjectLockLocallyWithRetries(
         ts_lock_manager(), std::move(lock_req), deadline, std::move(callback),
-        [session_impl = this, txn = primary_session_data->transaction, locality]
+        [session_impl = this, txn = primary_session_data->transaction, locality = locality,
+         self = queue_ ? SharedSessionFromThis() : nullptr,
+         request = queue_ ? queue_->TrackRequest() : nullptr]
             (CoarseTimePoint deadline) -> Status {
           if (txn) {
             RETURN_NOT_OK(txn->metadata());
+          } else if (session_impl->queue_ && !PgSessionWorker::Current() &&
+                     !PgSessionQueue::CurrentBlocking()) {
+            // Only the worker may change the next transaction.
+            return session_impl->PrepareNextPlainFromOtherThread(locality, deadline);
           } else {
             RETURN_NOT_OK(session_impl->NextObjectLockingTxnMeta(locality, deadline));
           }
@@ -3710,6 +3841,439 @@ class PgClientSession::Impl {
   }
 
  private:
+  // What the threads that run parts of a request should adopt. These are thread local, so they
+  // are adopted for each part between two waits, not for the whole coroutine.
+  struct RequestScope {
+    ash::WaitStateInfoPtr wait_state;
+    opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> span;
+    std::shared_ptr<ash::ScopedWaitStateTracking> tracking;
+    TracePtr trace;
+    std::optional<opentelemetry::trace::SpanContext> parent_span_context;
+
+    template <class F>
+    auto Run(const F& f) const {
+      ADOPT_WAIT_STATE(wait_state);
+      SCOPED_WAIT_STATUS(OnCpu_Active);
+      ADOPT_TRACE(trace.get());
+      dist_trace::ScopedAdoptSpan parent_scope(parent_span_context);
+      dist_trace::ScopedAdoptSpan span_scope(span);
+      return f();
+    }
+  };
+
+  static RequestScope MakeRpcScope(rpc::RpcContext* context) {
+    // The worker can start the request before the thread of the RPC leaves its wait status.
+    ASH_ENABLE_CONCURRENT_UPDATES();
+    return RequestScope{
+        .wait_state = ash::WaitStateInfo::CurrentWaitState(),
+        .span = {},
+        .tracking = {},
+        .trace = TracePtr(context->trace()),
+        .parent_span_context = dist_trace::TraceParent().context(),
+    };
+  }
+
+  template <QueryTraitsType T, class... Args>
+  void RunSharedQuery(SharedExchange& exchange, uint8_t* input, size_t size, Args&&... args) {
+    auto query = SharedExchangeQuery<T>::MakeShared(
+        SharedSessionFromThis(), exchange, stats_exchange_response_size(),
+        shared_exchange_queries_);
+    auto parsed = query->ParseRequest(input, size, id(), std::forward<Args>(args)...);
+    if (!parsed.ok()) {
+      query->SendErrorResponse(parsed.status());
+      return;
+    }
+    auto& [data, deadline] = *parsed;
+    RequestScope scope;
+    scope.wait_state = ash::WaitStateInfo::CreateIfAshIsEnabled<ash::WaitStateInfo>();
+    scope.span = query->trace_span();
+    if (scope.wait_state) {
+      InitSharedMemoryPgWaitState(*scope.wait_state, query->ash_metadata(), T::kMethodName);
+      if constexpr (T::kTrackWaitStateUntilResponse) {
+        query->TrackWaitStateUntilResponse(scope.wait_state);
+      } else {
+        scope.tracking = std::make_shared<ash::ScopedWaitStateTracking>(
+            T::AshTracker(), scope.wait_state);
+      }
+    }
+    if (PREDICT_FALSE(context_.TEST_mock_service != nullptr)) {
+      auto handled = TEST_HandleSharedQueryMocks(context_.TEST_mock_service, *data, deadline);
+      if (!handled.ok()) {
+        query->SendErrorResponse(handled.status());
+        return;
+      }
+      if (*handled) {
+        return;
+      }
+    }
+    if constexpr (std::is_same_v<T, PerformQueryTraits>) {
+      PerformCoroutine(
+          SharedSessionFromThis(), std::move(query), std::move(data), deadline,
+          /* context= */ nullptr, std::move(scope));
+    } else {
+      AcquireObjectLockCoroutine(
+          SharedSessionFromThis(), std::move(query), std::move(data), deadline, std::move(scope));
+    }
+  }
+
+  // Runs one part of a request, in another thread when it could block.
+  template <class F>
+  PgSessionAwaitable<Status> RunPart(bool could_block, const RequestScope& scope, F f) {
+    Status result;
+    if (could_block) {
+      auto status = co_await queue_->RunBlocking([&result, &scope, &f] { result = scope.Run(f); });
+      co_return status.ok() ? result : status;
+    }
+    result = scope.Run(f);
+    co_return result;
+  }
+
+  // Each converted request has two coroutines. The outer one responds. The inner one does the work,
+  // holds the turn while it runs, and returns at the first failure.
+  //
+  // Parameters are destroyed in the reverse order, so self goes last. The response to a shared
+  // memory request is written when the last reference to the query goes away.
+  template <class QueryPtr>
+  PgSessionCoroutine PerformCoroutine(
+      std::shared_ptr<PgClientSession> self, QueryPtr query, PerformQueryDataPtr data,
+      CoarseTimePoint deadline, rpc::RpcContext* context, RequestScope scope) {
+    const auto request = queue_->TrackRequest();
+    const auto status = co_await StartPerform(data, deadline, context, scope);
+    if (!status.ok()) {
+      query->SendErrorResponse(status);
+    }
+  }
+
+  // Returns when the operations are sent. FlushDone responds when they are done.
+  PgSessionAwaitable<Status> StartPerform(
+      const PerformQueryDataPtr& data, CoarseTimePoint deadline, rpc::RpcContext* context,
+      const RequestScope& scope) {
+    const auto& options = data->req.options();
+    const auto& sequence_num = data->req.sequence_num();
+    CO_ASSIGN_OR_RETURN(const auto turn, co_await queue_->TurnAfter(
+        sequence_num.serial_no(),
+        sequence_num.has_predecessor_serial_no()
+            ? std::optional(sequence_num.predecessor_serial_no().value()) : std::nullopt,
+        deadline));
+    CO_RETURN_NOT_OK(co_await WaitPendingReadTime(options, deadline));
+    CO_ASSIGN_OR_RETURN(const auto tables, co_await GetTables(data->req, deadline));
+    const auto could_block = SetupCouldBlock(options);
+    if (!could_block && WritesNeedNextPlain(data->req)) {
+      CO_RETURN_NOT_OK(co_await PrepareNextPlain(
+          GetTargetTransactionLocality(data->req), deadline));
+    }
+    co_return co_await RunPart(could_block, scope, [&] {
+      return DoPerform(tables, data, deadline, context);
+    });
+  }
+
+  template <class QueryPtr>
+  PgSessionCoroutine AcquireObjectLockCoroutine(
+      std::shared_ptr<PgClientSession> self, QueryPtr query, ObjectLockQueryDataPtr data,
+      CoarseTimePoint deadline, RequestScope scope) {
+    const auto request = queue_->TrackRequest();
+    const auto status = co_await StartAcquireObjectLock(data, deadline, scope);
+    if (!status.ok()) {
+      query->SendErrorResponse(status);
+    }
+  }
+
+  // Returns when the lock is requested. The lock manager responds when it is granted.
+  PgSessionAwaitable<Status> StartAcquireObjectLock(
+      const ObjectLockQueryDataPtr& data, CoarseTimePoint deadline, const RequestScope& scope) {
+    const auto& options = data->req.options();
+    CO_ASSIGN_OR_RETURN(const auto turn, co_await queue_->Turn());
+    CO_RETURN_NOT_OK(co_await WaitPendingReadTime(options, deadline));
+    ObjectLockTxn lock_txn;
+    CO_RETURN_NOT_OK(co_await RunPart(SetupCouldBlock(options), scope, [&]() -> Status {
+      lock_txn = VERIFY_RESULT(SetupObjectLockTxn(data, deadline));
+      return Status::OK();
+    }));
+
+    std::optional<TransactionMetadata> background_metadata;
+    if (const auto& txn = lock_txn.background_session_data->transaction; txn) {
+      CO_ASSIGN_OR_RETURN(background_metadata, co_await GetTxnMetadata(txn, deadline));
+    }
+    const auto& txn = lock_txn.primary_session_data->transaction;
+    if (!txn) {
+      CO_RETURN_NOT_OK(co_await PrepareNextPlain(lock_txn.locality, deadline));
+    }
+    auto metadata = txn ? co_await GetTxnMetadata(txn, deadline)
+                        : NextObjectLockingTxnMeta(lock_txn.locality, deadline);
+    CO_RETURN_NOT_OK(ResultToStatus(metadata));
+    co_return scope.Run([&] {
+      return SendObjectLock(data, deadline, lock_txn, background_metadata, metadata);
+    });
+  }
+
+  template <class HolderPtr>
+  PgSessionCoroutine FinishTransactionCoroutine(
+      std::shared_ptr<PgClientSession> self, HolderPtr holder, RequestScope scope) {
+    const auto request = queue_->TrackRequest();
+    const auto status = co_await FinishTransactionInTurn(
+        holder->req(), holder->context().GetClientDeadline(), scope);
+    if (!status.ok()) {
+      StatusToPB(status, holder->resp().mutable_status());
+    }
+    holder->context().RespondSuccess();
+  }
+
+  // The same steps as DoFinishTransaction, HandleCommit and the callback between them. The request
+  // keeps the turn until it returns, so no state of the session changes at the waits below.
+  PgSessionAwaitable<Status> FinishTransactionInTurn(
+      const PgFinishTransactionRequestPB& req, CoarseTimePoint deadline,
+      const RequestScope& scope) {
+    CO_ASSIGN_OR_RETURN(const auto turn, co_await queue_->Turn());
+    const auto is_ddl = req.has_ddl_mode();
+    const auto kind = GetSessionKindBasedOnDDLOptions(
+        is_ddl, is_ddl && req.ddl_mode().use_regular_transaction_block());
+    auto& session_data = GetSessionData(kind);
+
+    saved_priority_.reset();
+    ClearReadTimePin();
+
+    if (!session_data.transaction) {
+      VLOG_WITH_PREFIX_AND_FUNC(2)
+          << FinishTxnLogPrefix(req) << (req.commit() ? "commit" : "abort");
+      if (req.commit() || is_ddl || !IsObjectLockingEnabled()) {
+        const auto released = ReleaseLocksInSharedMemory(kind);
+        co_return co_await RunPart(is_ddl || !released, scope, [&] {
+          return ReleaseObjectLocksIfNecessary(
+              session_data.transaction, kind, deadline, is_ddl,
+              GlobalObjectLocksReleaseMode::kSync);
+        });
+      }
+      // The transaction prepared for object locks is not used again after an abort.
+      if (!transaction_provider_.HasNextTxnForPlain()) {
+        co_return Status::OK();
+      }
+      session_data.transaction = transaction_provider_.Take<PgClientSessionKind::kPlain>(
+          TransactionFullLocality::RegionLocal(), deadline);
+      VLOG_WITH_PREFIX_AND_FUNC(1)
+          << "Consuming re-usable kPlain txn " << session_data.transaction->id();
+    }
+
+    // Checked while the transaction is still attached to the session, so that the abort Postgres
+    // sends after a refused commit cleans it up.
+    if (req.commit()) {
+      CO_RETURN_NOT_OK(CheckYsqlLease());
+    }
+
+    const auto txn = std::exchange(session_data.transaction, nullptr);
+    ClearTransaction(*session_data.session);
+    const auto ddl_metadata = is_ddl ? &ddl_txn_metadata_ : nullptr;
+    const auto has_schema_changes = is_ddl && req.ddl_mode().has_docdb_schema_changes();
+    const auto clear_ddl_metadata = ScopeExit(
+        [this, owns_metadata = ddl_txn_metadata_.transaction_id == txn->id()] {
+          if (owns_metadata) {
+            ddl_txn_metadata_ = {};
+          }
+        });
+    if (has_schema_changes && req.commit() && ddl_metadata->transaction_id.IsNil()) {
+      LOG_WITH_PREFIX(DFATAL) << "Valid ddl metadata is required for ddl commit";
+      co_return STATUS(IllegalState, "Valid ddl metadata is required for ddl commit");
+    }
+
+    Status commit_status;
+    PgResponseCache::Disabler disabler;
+    if (req.commit()) {
+      if (is_ddl && req.ddl_mode().has_silently_altered_db()) {
+        disabler = response_cache().Disable(req.ddl_mode().silently_altered_db().value());
+      }
+      // A commit covers all writes sent before it.
+      co_await queue_->WritesFinished();
+      VLOG_WITH_PREFIX_AND_FUNC(2) << FinishTxnLogPrefix(req, &*txn) << "committing";
+      // Only template1 and initdb backends, whose database is never recorded, commit unstamped.
+      LOG_IF_WITH_PREFIX(
+          DFATAL, database_oid_.load(std::memory_order_relaxed) != kInvalidOid &&
+                  !txn->GetOriginationInfo().IsSet())
+          << "Committing transaction " << txn->id() << " without origination stamp";
+      const PgSessionEvent<Status> committed(queue_->worker());
+      scope.Run([&txn, &committed] {
+        txn->Commit([committed](const Status& status) { committed.Set(status); });
+        return Status::OK();
+      });
+      commit_status = co_await committed;
+      VLOG_WITH_PREFIX_AND_FUNC(2)
+          << FinishTxnLogPrefix(req, &*txn) << "commit status: " << commit_status;
+      if (commit_status.ok() && pg_node_level_mutation_counter()) {
+        pg_node_level_mutation_counter()->IncreaseBatch(txn->GetTableMutationCounts());
+      }
+    } else {
+      VLOG_WITH_PREFIX_AND_FUNC(2) << FinishTxnLogPrefix(req, &*txn) << "abort";
+      txn->Abort();
+    }
+
+    // Unknown when the commit failed: the coordinator could have committed the transaction before
+    // the failure. The master finds out itself then.
+    const auto committed =
+        commit_status.ok() ? std::optional(req.commit()) : std::nullopt;
+    // Releases the locks that are left. For a DDL also waits for the master.
+    const auto released = ReleaseLocksInSharedMemory(kind);
+    auto status = co_await RunPart(is_ddl || !released, scope, [&] {
+      return DdlAtomicityFinishTransaction(
+          txn, kind, is_ddl, has_schema_changes, ddl_metadata, committed, deadline);
+    });
+    LOG_IF_WITH_PREFIX(DFATAL, !commit_status.ok() && !status.ok())
+        << "DdlAtomicityFinishTransaction failed: " << status;
+    co_return commit_status.ok()
+        ? status : MergeStatus(std::move(commit_status), std::move(status));
+  }
+
+  // Releases the object locks of a finished transaction when all of them are in shared memory, or
+  // when there are none. Otherwise returns false, and ReleaseObjectLocksIfNecessary has to wait for
+  // the lock manager or the master.
+  bool ReleaseLocksInSharedMemory(PgClientSessionKind kind) {
+    if (!IsObjectLockingEnabled() || kind == PgClientSessionKind::kAutonomousDdl) {
+      return true;
+    }
+    if (plain_session_has_exclusive_object_locks_.load() || !FLAGS_enable_object_lock_fastpath ||
+        !object_lock_shared_state_) {
+      return false;
+    }
+    ParentProcessGuard g;
+    return (*object_lock_shared_state_)->TServerUnlockAll();
+  }
+
+  template <class OptionsPB>
+  PgSessionAwaitable<Status> WaitPendingReadTime(
+      const OptionsPB& options, CoarseTimePoint deadline) {
+    if (options.use_historical_read_session() || options.use_legacy_catalog_session() ||
+        (options.ddl_mode() && !options.ddl_use_regular_transaction_block()) ||
+        ResetsReadTimeWithoutTransaction(
+            GetSessionData(PgClientSessionKind::kPlain), options)) {
+      co_return Status::OK();
+    }
+    const auto pending = PendingReadTime(options.txn_serial_no());
+    if (!pending || co_await pending->WaitUntil(deadline, [] { return false; })) {
+      co_return Status::OK();
+    }
+    co_return STATUS(TimedOut, "Timed out waiting for the read time of an earlier request");
+  }
+
+  // Whether SetupSession for these options could block.
+  template <class OptionsPB>
+  bool SetupCouldBlock(const OptionsPB& options) const {
+    // Waits until the xCluster safe time reaches the read time.
+    if (xcluster_context() && options.use_xcluster_database_consistency()) {
+      return true;
+    }
+    // Waits for the metadata of the new separate DDL transaction.
+    return options.ddl_mode() && !options.ddl_use_regular_transaction_block() &&
+           !options.use_historical_read_session() && !options.use_legacy_catalog_session() &&
+           !Transaction(PgClientSessionKind::kAutonomousDdl);
+  }
+
+  // Whether PrepareOperations needs the next plain transaction to own the locks of the writes.
+  bool WritesNeedNextPlain(const PgPerformRequestMsg& req) const {
+    const auto& options = req.options();
+    if (!options.using_table_locks_locally() ||
+        std::ranges::none_of(req.ops(), [](const auto& op) { return op.has_write(); })) {
+      return false;
+    }
+    if (options.use_legacy_catalog_session()) {
+      return true;
+    }
+    if (options.ddl_mode() && !options.ddl_use_regular_transaction_block()) {
+      return false;
+    }
+    return options.isolation() == IsolationLevel::NON_TRANSACTIONAL &&
+           !(Transaction(PgClientSessionKind::kPlain) &&
+             txn_serial_no_ == options.txn_serial_no());
+  }
+
+  PgSessionAwaitable<Result<PgTablesQueryResult>> GetTables(
+      const PgPerformRequestMsg& req, CoarseTimePoint deadline) {
+    using Event = PgSessionEvent<Result<PgTablesQueryResult>>;
+    class Listener : public PgTablesQueryListenerNonBlocking {
+     public:
+      explicit Listener(const Event& event) : event_(event) {}
+
+      void ReadyNonBlocking(PgTablesQueryResult&& result) override {
+        event_.Set(std::move(result));
+      }
+
+     private:
+      const Event event_;
+    };
+
+    const Event event(queue_->worker());
+    boost::container::small_vector<TableId, 4> table_ids;
+    PreparePgTablesQuery(req, table_ids);
+    table_cache().GetTables(table_ids, std::make_shared<Listener>(event));
+    co_return co_await event.WaitUntil(deadline, []() -> Result<PgTablesQueryResult> {
+      return STATUS(TimedOut, "Timed out waiting for table information");
+    });
+  }
+
+  PgSessionAwaitable<Status> WaitTxnReady(
+      const client::YBTransactionPtr& txn, CoarseTimePoint deadline) {
+    client::internal::InFlightOpsGroupsWithMetadata ops_info;
+    const PgSessionEvent<Status> event(queue_->worker());
+    if (txn->batcher_if().Prepare(
+            &ops_info, client::ForceConsistentRead::kFalse, deadline, client::Initial::kFalse,
+            [event](const Status& status) { event.Set(status); })) {
+      event.Set(Status::OK());
+    }
+    co_return co_await event.WaitUntil(deadline, [] {
+      return STATUS(TimedOut, "Timed out waiting for transaction status tablet");
+    });
+  }
+
+  PgSessionAwaitable<Result<TransactionMetadata>> GetTxnMetadata(
+      const client::YBTransactionPtr& txn, CoarseTimePoint deadline) {
+    auto future = txn->GetMetadata(deadline);
+    if (future.wait_for(0s) == std::future_status::ready) {
+      co_return future.get();
+    }
+    const auto status = co_await WaitTxnReady(txn, deadline);
+    if (!status.ok()) {
+      co_return status;
+    }
+    co_return txn->metadata();
+  }
+
+  // The caller should hold the turn.
+  PgSessionAwaitable<Status> PrepareNextPlain(
+      TransactionFullLocality locality, CoarseTimePoint deadline) {
+    if (transaction_provider_.HasNextTxnForPlain()) {
+      co_return Status::OK();
+    }
+    auto txn = transaction_provider_.BuildNextPlain(locality, deadline);
+    auto status = co_await WaitTxnReady(txn, deadline);
+    if (status.ok()) {
+      transaction_provider_.SetPreparedNextPlain(std::move(txn));
+    }
+    co_return status;
+  }
+
+  // Blocks the calling thread, which should not be the worker.
+  Status PrepareNextPlainFromOtherThread(
+      TransactionFullLocality locality, CoarseTimePoint deadline) {
+    auto promise = std::make_shared<std::promise<Status>>();
+    auto future = promise->get_future();
+    queue_->worker().Post([this, self = SharedSessionFromThis(), locality, deadline, promise] {
+      PrepareNextPlainCoroutine(self, locality, deadline, promise);
+    });
+    return future.wait_until(deadline) == std::future_status::ready
+        ? future.get() : STATUS(TimedOut, "Timed out waiting for object lock transaction");
+  }
+
+  PgSessionCoroutine PrepareNextPlainCoroutine(
+      std::shared_ptr<PgClientSession> self, TransactionFullLocality locality,
+      CoarseTimePoint deadline, std::shared_ptr<std::promise<Status>> promise) {
+    const auto request = queue_->TrackRequest();
+    auto turn = co_await queue_->Turn();
+    auto status = ResultToStatus(turn);
+    if (status.ok()) {
+      status = co_await PrepareNextPlain(locality, deadline);
+    }
+    if (status.ok()) {
+      status = ResultToStatus(NextObjectLockingTxnMeta(locality, deadline));
+    }
+    promise->set_value(status);
+  }
+
   const TserverXClusterContextIf* xcluster_context() const {
     return context_.xcluster_context;
   }
@@ -3982,7 +4546,8 @@ class PgClientSession::Impl {
     // exactly when it arrived through the shared memory exchange, which is the only path that
     // calls DoPerform without an RpcContext; Performs arriving over TCP (shared memory exchange
     // off, or not yet set up for this session) run on worker threads and must not move.
-    if (database_oid && !moved_to_database_cgroup_ && context == nullptr) {
+    // A session worker is shared as well.
+    if (database_oid && !moved_to_database_cgroup_ && context == nullptr && !queue_) {
       moved_to_database_cgroup_ = true;
       WARN_NOT_OK(MoveSessionToDatabaseCgroup(*database_oid), "Setting cgroup of PgClientSession");
     }
@@ -4183,10 +4748,23 @@ class PgClientSession::Impl {
 
     applier_se.Cancel();
     abort_se.Cancel();
-    session->FlushAsync([this, data, trace, trace_created_locally,
-                         start_time](client::FlushStatus* flush_status) {
+    const auto track_write = queue_ && std::ranges::any_of(
+        data->ops, [](const auto& op_data) { return !op_data.op->read_only(); });
+    if (track_write) {
+      queue_->WriteStarted();
+    }
+    // The response is built and sent by the thread that completes the operations, not by the worker
+    // of the session. It uses the data of the request only, and going through the worker would add
+    // a thread handoff.
+    session->FlushAsync([this, data, trace, trace_created_locally, track_write, start_time,
+                         self = queue_ ? SharedSessionFromThis() : nullptr,
+                         request = queue_ ? queue_->TrackRequest() : nullptr](
+                            client::FlushStatus* flush_status) {
       ADOPT_TRACE(trace.get());
       data->FlushDone(flush_status);
+      if (track_write) {
+        queue_->WriteFinished();
+      }
       const auto ops_count = data->ops.size();
       if (data->transaction) {
         VLOG_WITH_PREFIX(2)
@@ -4819,6 +5397,17 @@ class PgClientSession::Impl {
     return Status::OK();
   }
 
+  // Read time from previous operations is not required for non-transaction operation which will
+  // reset session's read time prior to the execution.
+  template <class OptionsPB>
+  bool ResetsReadTimeWithoutTransaction(
+      const SessionData& plain_session_data, const OptionsPB& options) const {
+    return options.read_time_options().read_time_serial_no() == read_time_serial_no_ &&
+           !plain_session_data.transaction &&
+           options.isolation() == IsolationLevel::NON_TRANSACTIONAL &&
+           IsReadPointResetRequested(options.read_time_options());
+  }
+
   template <class OptionsPB>
   Status CheckPlainSessionPendingUsedReadTime(
       const SessionData& plain_session_data, const OptionsPB& options) {
@@ -4836,12 +5425,7 @@ class PgClientSession::Impl {
           // request timeout.
           return Status::OK();
         }
-        if (options.read_time_options().read_time_serial_no() == read_time_serial_no_ &&
-            !plain_session_data.transaction &&
-            options.isolation() == IsolationLevel::NON_TRANSACTIONAL &&
-            IsReadPointResetRequested(options.read_time_options())) {
-          // Read time from previous operations is not required for non-transaction operation which
-          // will reset session's read time prior to the execution.
+        if (ResetsReadTimeWithoutTransaction(plain_session_data, options)) {
           return Status::OK();
         }
 
@@ -5176,8 +5760,16 @@ class PgClientSession::Impl {
 
     plain_session_used_read_time_.pending_update = true;
     auto& used_read_time = plain_session_used_read_time_.value;
-    return BuildUsedReadTimeApplier(
+    auto applier = BuildUsedReadTimeApplier(
         SharedField(SharedSessionFromThis(), &used_read_time), RenewSignature(used_read_time));
+    if (!queue_) {
+      return applier;
+    }
+    used_read_time_known_.emplace(queue_->worker());
+    return [applier = std::move(applier), known = *used_read_time_known_](auto&& read_time) {
+      applier(std::move(read_time));
+      known.Set(true);
+    };
   }
 
   // A transaction without global object locks takes local DML locks whatever the value of
@@ -5401,6 +5993,11 @@ class PgClientSession::Impl {
   TransactionMetadata ddl_txn_metadata_;
   PendingUsedReadTime plain_session_used_read_time_;
 
+  // Set when the session belongs to a worker, see pg_session_worker.h.
+  PgSessionQueue* queue_ = nullptr;
+  // Set when the last request that picks the read time of the plain session has it.
+  std::optional<PgSessionEvent<bool>> used_read_time_known_;
+
   simple_spinlock pending_data_mutex_;
   std::vector<WriteBuffer> pending_data_ GUARDED_BY(pending_data_mutex_);
 
@@ -5476,6 +6073,36 @@ void PgClientSession::ProcessSharedRequest(
     size_t size, SharedExchange* exchange,
     const RequestProcessingPreconditionWaiter& precondition_waiter) {
   impl_->ProcessSharedRequest(size, exchange, precondition_waiter);
+}
+
+void PgClientSession::SetQueue(PgSessionQueue& queue) {
+  impl_->SetQueue(queue);
+}
+
+void PgClientSession::RunPerform(
+    PgPerformRequestMsg& req, PgPerformResponseMsg& resp, rpc::RpcContext&& context) {
+  impl_->RunPerform(req, resp, std::move(context));
+}
+
+void PgClientSession::RunAcquireObjectLock(
+    const PgAcquireObjectLockRequestMsg& req, PgAcquireObjectLockResponseMsg* resp,
+    rpc::RpcContext&& context) {
+  impl_->RunAcquireObjectLock(req, resp, std::move(context));
+}
+
+void PgClientSession::RunFinishTransaction(
+    const PgFinishTransactionRequestPB& req, PgFinishTransactionResponsePB* resp,
+    rpc::RpcContext&& context) {
+  impl_->RunFinishTransaction(req, resp, std::move(context));
+}
+
+std::optional<PgSessionEvent<bool>> PgClientSession::PendingReadTime(
+    uint64_t txn_serial_no) const {
+  return impl_->PendingReadTime(txn_serial_no);
+}
+
+void PgClientSession::RunSharedRequest(size_t size, SharedExchange* exchange) {
+  impl_->RunSharedRequest(size, exchange);
 }
 
 size_t PgClientSession::SaveData(const RefCntBuffer& buffer, WriteBuffer&& sidecars) {
