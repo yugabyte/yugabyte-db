@@ -1123,6 +1123,12 @@ class TabletBootstrap {
   }
 
   Status PlayChangeAutoFlagsConfigRequest(consensus::LWReplicateMsg* replicate_msg) {
+    if (tablet_->local_catalog_copy()) {
+      // The copied log is master's. The tserver gets its AutoFlags config from heartbeats.
+      LOG_WITH_PREFIX(INFO) << "Skipping AutoFlags config op "
+                            << OpId::FromPB(replicate_msg->id()) << " of the copied log";
+      return Status::OK();
+    }
     if (!tablet_->is_sys_catalog()) {
       // This should never happen. We use WAL to propagate AutoFlags config only to other masters.
       // For tablet servers we use heartbeats.
