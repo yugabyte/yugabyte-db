@@ -3941,9 +3941,8 @@ apply_handle_truncate(StringInfo s)
 	/*
 	 * YB: TRUNCATE is a DDL here.  It runs in the surrounding transaction, so
 	 * it applies atomically with the transaction's DML, and an error aborts
-	 * both.  That needs transactional DDL: CREATE SUBSCRIPTION requires it,
-	 * but the worker does not check it again, and YBAddDdlTxnState only
-	 * asserts it.
+	 * both.  That needs transactional DDL, which CREATE SUBSCRIPTION and
+	 * yb_acquire_subscription_lock check.
 	 */
 	if (IsYugaByteEnabled())
 		YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
@@ -6753,7 +6752,8 @@ yb_acquire_subscription_lock(void)
 	 * invalidation messages applied by AcceptInvalidationMessages, which
 	 * needs cluster-wide object locking and invalidation messages.  Without
 	 * them a cross-node DISABLE or DROP would go unnoticed.  The worker's
-	 * catalog writes need transactional DDL.  CREATE SUBSCRIPTION checks the
+	 * catalog writes, and a replicated TRUNCATE, which joins the apply
+	 * transaction, need transactional DDL.  CREATE SUBSCRIPTION checks the
 	 * same, but the settings can change after it.  The launcher starts the
 	 * worker again every wal_retrieve_retry_interval, so it starts once they
 	 * are on.
