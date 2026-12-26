@@ -289,8 +289,9 @@ handler, so before the switch to the table owner, while the error context still 
 transaction being applied. A user-defined input function or domain CHECK would run there as the
 subscription owner, defeating `run_as_owner = false`, so key columns must be of built-in,
 non-domain types. A value that fails to convert would be reported with the wrong finish LSN, and
-SKIP would skip the wrong transaction, so text values go through soft-error input and a binary
-value is converted only if the publisher sent it as the local column's type. A key that does
+SKIP would skip the wrong transaction, so text values go through soft-error input. A binary value
+has no soft-error path, so it is converted only if the publisher sent it as the local column's
+type and that column has no type modifier, such as a length, to check it against. A key that does
 not convert ends the window, and its change raises the error when it is applied.
 
 **The read.** At the window's first lookup, one scan per table with the window's `ybctid`s
