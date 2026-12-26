@@ -5136,8 +5136,8 @@ YBTxnDdlProcessUtility(PlannedStmt *pstmt,
 	 * A statement run through SPI, e.g. by REFRESH MATERIALIZED VIEW
 	 * CONCURRENTLY or an event trigger, must hand back the enclosing
 	 * statement's value when it finishes. Clearing it would let the query
-	 * layer retry the enclosing DDL in READ COMMITTED, see postgres.c. It is
-	 * not restored on error: postgres.c reads it to decide whether the failed
+	 * layer retry the enclosing DDL in READ COMMITTED, see yb_retry.c. It is
+	 * not restored on error: yb_retry.c reads it to decide whether the failed
 	 * statement can be retried.
 	 */
 	const bool	prev_is_top_level_ddl_active =
