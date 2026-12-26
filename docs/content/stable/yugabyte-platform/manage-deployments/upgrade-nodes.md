@@ -1,8 +1,8 @@
 ---
-title: Apply operating system upgrades and patches to universe nodes
+title: Apply operating system upgrades and patches to on-premises universe nodes
 headerTitle: Patch and upgrade the Linux operating system
 linkTitle: Patch Linux OS
-description: Apply operating system upgrades and patches to universe nodes.
+description: Apply operating system upgrades and patches to on-premises universe nodes.
 headcontent: Apply operating system upgrades and patches to universe nodes
 menu:
   stable_yugabyte-platform:
