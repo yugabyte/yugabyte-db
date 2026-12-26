@@ -218,8 +218,8 @@ When the owner's node dies, the lock is freed when DocDB expires the dead sessio
 the expiry path is outside the subscriber code]**.
 
 **Catalog freshness.** Subscriptions require cluster-wide object locking and invalidation
-messages: CREATE SUBSCRIPTION refuses without them (together with transactional DDL), and an apply
-worker logs a WARNING and exits, to be retried by the launcher. Object locking counts only when it
+messages: without them or transactional DDL, CREATE SUBSCRIPTION refuses, and an apply worker logs
+a WARNING and exits, to be retried by the launcher. Object locking counts only when it
 is global for the transaction (`YBCUsingObjectLocksGloballyForCurrentTxn`), not just on for this
 node: before upgrade finalize, or with `disable_global_object_locks`, another node's DDL would not
 wait for this worker's locks. With them, every backend applies other nodes' DDL invalidations in
@@ -855,8 +855,14 @@ The batching, DDL and fast-copy docs each list their own rejected alternatives.
   (`ysql_yb_enable_invalidation_messages`), the release defaults. Debug builds default the first
   two to off, so the tests turn them on. Object locking must also be global: not before the
   `yb_enable_global_object_locking_infra` AutoFlag is promoted at upgrade finalize, and not with
-  `disable_global_object_locks`. CREATE SUBSCRIPTION refuses without all of them, and apply
-  workers start only once the last two hold (`TestPgSubscriptionGlobalObjectLocks`).
+  `disable_global_object_locks`; transactional DDL is off whenever object locking isn't global.
+  CREATE SUBSCRIPTION refuses without all of them, and apply workers start only once all of them
+  hold (`TestPgSubscriptionGlobalObjectLocks`).
+- **Turning transactional DDL off with subscriptions present.** Workers don't start, and DDL that
+  writes `pg_subscription_rel` fails with "logical replication subscriptions require transactional
+  DDL": dropping a subscribed table, DROP SUBSCRIPTION while it has tables, and a publication
+  refresh that adds or removes one. Turn it back on to run them. Other ALTER SUBSCRIPTION forms
+  still work, so a subscription can be disabled meanwhile.
 - **Output plugin.** New subscriptions on a YB publisher create `yboutput` slots; a PG publisher
   keeps `pgoutput`. Existing subscriptions keep their slots.
 - **Publisher requirements.**
