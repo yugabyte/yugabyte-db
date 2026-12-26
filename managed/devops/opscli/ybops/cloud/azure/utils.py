@@ -524,6 +524,9 @@ class AzureCloudAdmin():
             logging.info("[app] Successfully changed disk size for {}".format(disk.name))
 
     def clone_disk(self, vm_name, location, zone, source_disk, num_disks):
+        # DeleteRootVolumes finds the disks a failed swap left behind by their universe and node
+        # tags, so the copies are created with the source's: those of the first node in the zone.
+        tags = self.compute_client.disks.get(RESOURCE_GROUP, os.path.basename(source_disk)).tags
         snapshot = self.compute_client.snapshots.begin_create_or_update(
             RESOURCE_GROUP,
             "{}-Snapshot".format(vm_name),
@@ -546,8 +549,8 @@ class AzureCloudAdmin():
                         'create_option': 'Copy',
                         'source_resource_id': snapshot
                     },
-                    'zones': [zone]
-
+                    'zones': [zone],
+                    'tags': tags or {}
                 })
                 disk.wait()
                 res.append(disk.result().id)
@@ -576,15 +579,17 @@ class AzureCloudAdmin():
             vm["plan"] = disk.get("purchase_plan")
         else:
             vm.pop("plan", None)
+        # A failure must reach the caller, which otherwise records a swap that didn't happen. The
+        # disk is kept, as a swap that failed late may have attached it anyway, and a retry uses it
+        # again. Unattached replacement disks are deleted by tag later.
         try:
             res = self.compute_client.virtual_machines.begin_create_or_update(RESOURCE_GROUP,
                                                                               vm_name, vm)
             res.wait()
-            logging.info("[app] Successfully updated OS disk for {}.".format(vm_name))
         except Exception as e:
-            logging.error("Error updating {} to OS disk {}. Failed with error {}"
-                          .format(vm_name, os_disk, e))
-            self.delete_disk(os_disk)
+            raise YBOpsRuntimeError("Error updating {} to OS disk {}: {}"
+                                    .format(vm_name, os_disk, e)) from e
+        logging.info("[app] Successfully updated OS disk for {}.".format(vm_name))
 
     # Deletes a disk. Accepts both disk name and full resource id.
     def delete_disk(self, disk_name):
