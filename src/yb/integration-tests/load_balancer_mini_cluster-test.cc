@@ -24,6 +24,7 @@
 #include "yb/integration-tests/yb_table_test_base.h"
 
 #include "yb/consensus/consensus.h"
+#include "yb/consensus/raft_consensus.h"
 
 #include "yb/master/async_rpc_tasks.h"
 #include "yb/master/catalog_manager_if.h"
@@ -793,6 +794,18 @@ TEST_F(RemoveSteppedDownLeaderTest, AtNominatedLeader) {
     }
   }
   ASSERT_FALSE(nominee.empty());
+  // The leader refuses to step down to a nominee it has not seen catch up. Wait for the leader to
+  // be ready, so that its majority-replicated op no longer moves.
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    for (const auto& peer : VERIFY_RESULT(ListTabletPeers(mini_cluster(), tablet_->id()))) {
+      if (peer->permanent_uuid() == old_leader_) {
+        auto consensus = VERIFY_RESULT(peer->GetRaftConsensus());
+        return consensus->GetLeaderStatus() == consensus::LeaderStatus::LEADER_AND_READY &&
+               consensus->TEST_CanPeerBecomeLeader(nominee);
+      }
+    }
+    return false;
+  }, kDefaultTimeout * kTimeMultiplier, "Leader sees the nominee caught up"));
   ASSERT_OK(StepDownAndRemoveLeader(nominee));
   ASSERT_OK(WaitForOldLeaderRemoved());
   ASSERT_EQ(ASSERT_RESULT(tablet_->GetLeader())->id(), old_leader_);
