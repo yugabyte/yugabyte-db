@@ -3913,6 +3913,9 @@ TEST_F_EX(
 class PgOidCollisionTestBase : public PgLibPqTest {
  protected:
   void RestartClusterWithOidAllocator(bool per_database) {
+    // A LISTEN/NOTIFY bootstrap cut off by the shutdown runs its CREATE TABLE after the restart.
+    // With the global allocator, that shifts the exact OIDs the tests rely on.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
     cluster_->Shutdown();
     const string oid_allocator_gflag =
         Format("--ysql_enable_pg_per_database_oid_allocator=$0",
@@ -3930,13 +3933,6 @@ class PgOidCollisionTestBase : public PgLibPqTest {
       cluster_->tablet_server(i)->mutable_flags()->push_back(create_database_retry_gflag);
     }
     ASSERT_OK(cluster_->Restart());
-  }
-
-  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
-    PgLibPqTest::UpdateMiniClusterOptions(options);
-    // The tests assert exact OIDs from the global allocator. The bootstrap's CREATE TABLE draws
-    // from that allocator at runtime, and a wait cannot give those OIDs back.
-    options->extra_master_flags.emplace_back("--ysql_yb_enable_listen_notify=false");
   }
 
   bool ysql_enable_create_database_oid_collision_retry = true;
