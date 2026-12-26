@@ -30,12 +30,18 @@
 #include "yb/util/logging.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/tostring.h"
 
 namespace yb::tserver {
 namespace {
 
+YB_STRONGLY_TYPED_BOOL(IsRegularCheck);
+
 using SerialNo = PgRequestSequencer::SequenceNum::SerialNo;
+using Executor = PgRequestSequencer::Executor;
+using ExecutorWithGuard = PgRequestSequencer::ExecutorWithGuard;
+using SessionWithGuard = PgRequestSequencer::SessionWithGuard;
 
 Status MakeRequestRejectStatus(SerialNo serial_no) {
   return STATUS_FORMAT(
@@ -45,25 +51,46 @@ Status MakeRequestRejectStatus(SerialNo serial_no) {
 static const auto kShutdownStatus = STATUS(ShutdownInProgress, "Shutting down");
 
 class AsyncExecution {
- public:
-  AsyncExecution(PgRequestSequencer::Executor&& executor, CoarseTimePoint deadline)
-      : executor_(std::move(executor)), deadline_(deadline) {}
+  template <class S, class Self>
+  [[nodiscard]] auto* Get(this Self& self) {
+    return std::get_if<S>(&self.executor_);
+  }
 
-  void Execute(PgClientSession& session, CoarseTimePoint now, SerialNo serial_no) {
+ public:
+  AsyncExecution(Executor&& executor, CoarseTimePoint deadline)
+      : executor_{std::move(executor)}, deadline_{deadline} {}
+
+  AsyncExecution(ExecutorWithGuard&& executor, CoarseTimePoint deadline)
+      : executor_{std::move(executor)}, deadline_{deadline} {}
+
+  [[nodiscard]] bool TryExecute(
+      PgClientSession& session, CoarseTimePoint now, SerialNo serial_no,
+      ExecutorWithGuard* detached_executor) {
+    DCHECK(!detached_executor || !*detached_executor);
     if (deadline_ <= now) {
-      executor_(MakeRequestRejectStatus(serial_no));
-      return;
+      Execute(MakeRequestRejectStatus(serial_no));
+    } else if (auto* executor = Get<ExecutorWithGuard>(); executor) {
+      if (!detached_executor) {
+        return false;
+      }
+      *detached_executor = std::move(*executor);
+    } else {
+      (*DCHECK_NOTNULL(Get<Executor>()))(session);
     }
-    executor_(session);
+    return true;
   }
 
   void Execute(const Status& status) {
     DCHECK(!status.ok());
-    executor_(status);
+    if (const auto* executor = Get<ExecutorWithGuard>(); executor) {
+      (*executor)(status);
+    } else {
+      (*DCHECK_NOTNULL(Get<Executor>()))(status);
+    }
   }
 
  private:
-  PgRequestSequencer::Executor executor_;
+  std::variant<Executor, ExecutorWithGuard> executor_;
   CoarseTimePoint deadline_;
 };
 
@@ -79,6 +106,8 @@ struct RequestState {
   bool is_ready_to_process{false};
   std::optional<AsyncExecution> async;
 };
+
+YB_DEFINE_ENUM(RequestKind, (kAsync)(kSync));
 
 class PendingRequest {
   template <class S, class Self>
@@ -113,25 +142,26 @@ class PendingRequest {
   void ConvertRequestToFakeAsync(CoarseTimePoint deadline) {
     auto* state = Get<RequestState>();
     DCHECK(state && !state->async);
-    state->async.emplace([](const auto&) {}, deadline);
+    state->async.emplace(Executor{[](const auto&) {}}, deadline);
   }
 
-  [[nodiscard]] bool TryProcess(PgClientSession& session, CoarseTimePoint now, SerialNo serial_no) {
+  [[nodiscard]] bool TryProcess(
+      PgClientSession& session, CoarseTimePoint now, SerialNo serial_no,
+      ExecutorWithGuard* detached_executor = nullptr) {
+    DCHECK(!detached_executor || !*detached_executor);
     if (const auto* state = Get<PlaceholderState>(); state) {
       return state->deadline <= now;
     }
 
     auto& state = *DCHECK_NOTNULL(Get<RequestState>());
     if (state.is_ready_to_process && state.async) {
-      state.async->Execute(session, now, serial_no);
-      return true;
+      return state.async->TryExecute(session, now, serial_no, detached_executor);
     }
     return false;
   }
 
   [[nodiscard]] bool TryCompleteOnShutdown() {
-    auto* state = Get<RequestState>();
-    if (state) {
+    if (auto* state = Get<RequestState>(); state) {
       if (!state->is_ready_to_process) {
         state->is_ready_to_process = true;
       }
@@ -153,9 +183,12 @@ class PendingRequest {
     }
   }
 
-  [[nodiscard]] bool IsRequestReadyToProcess() const {
+  [[nodiscard]] std::optional<RequestKind> IsReadyToProcessRequest() const {
     const auto* state = Get<RequestState>();
-    return state && state->is_ready_to_process;
+    if (!(state && state->is_ready_to_process)) {
+      return std::nullopt;
+    }
+    return state->async ? RequestKind::kAsync : RequestKind::kSync;
   }
 
  private:
@@ -171,7 +204,7 @@ std::ostream& operator<<(std::ostream& str, PgRequestSequencer::SequenceNum sequ
   return str << "]";
 }
 
-YB_DEFINE_ENUM(PendingRequestsState, (kEmpty)(kNonEmpty)(kHasReadyToProcess));
+YB_DEFINE_ENUM(PendingRequestsState, (kEmpty)(kNonEmpty)(kHasReadyAsync));
 
 } // namespace
 
@@ -202,27 +235,35 @@ class PgRequestSequencer::Impl {
         &Impl::DoRegisterForProcessing, sequence_num, guard, deadline, ownership);
   }
 
-  Status Enqueue(SequenceNum sequence_num, Executor&& executor, CoarseTimePoint deadline) {
+  template <class E>
+  Status Enqueue(SequenceNum sequence_num, E&& executor, CoarseTimePoint deadline) {
     VLOG_WITH_PREFIX_AND_FUNC(3)
         << "sequence_num=" << sequence_num << " deadline=" << AsString(deadline);
-    return HandleNewRequest(&Impl::DoEnqueue, sequence_num, std::move(executor), deadline);
+    return HandleNewRequest(
+        &Impl::DoEnqueue, sequence_num, AsyncExecution{std::forward<E>(executor), deadline});
   }
 
   void ProcessPending(PgClientSession& session) {
-    VLOG_WITH_PREFIX_AND_FUNC(3) << "pending request count=" << pending_.size();
-    const auto now = CoarseMonoClock::Now();
-    for (auto it = pending_.begin(); it != pending_.end();) {
-      if (it->second.TryProcess(session, now, it->first)) {
-        VLOG_WITH_PREFIX(5) << "request with serial_no=" << it->first << " processed";
-        it = DropCompleted(it);
-        continue;
-      }
-      ++it;
-    }
-    UpdatePendingRequestsState();
+    VLOG_WITH_PREFIX_AND_FUNC(3);
+    DoProcessPending(session);
   }
 
-  [[nodiscard]] bool DoIsProcessingRequired(bool is_regular_check) const {
+  void ProcessPending(SessionWithGuard info) {
+    VLOG_WITH_PREFIX_AND_FUNC(3);
+    const auto& [session, guard] = info;
+    DCHECK(guard.OwnsLock());
+    do {
+      ExecutorWithGuard detached_executor;
+      DoProcessPending(session, &detached_executor);
+      if (!detached_executor) {
+        return;
+      }
+      detached_executor(info);
+    } while (guard.OwnsLock());
+  }
+
+  [[nodiscard]] bool IsProcessingRequired(
+      IsRegularCheck is_regular_check = IsRegularCheck::kFalse) const {
     const auto value = pending_requests_state_.load(std::memory_order_acquire);
     VLOG_WITH_PREFIX_AND_FUNC(3)
         << "pending_requests_state=" << AsString(value)
@@ -232,7 +273,7 @@ class PgRequestSequencer::Impl {
         return false;
       case PendingRequestsState::kNonEmpty:
         return is_regular_check;
-      case PendingRequestsState::kHasReadyToProcess:
+      case PendingRequestsState::kHasReadyAsync:
         return true;
     }
     FATAL_INVALID_ENUM_VALUE(PendingRequestsState, value);
@@ -241,7 +282,7 @@ class PgRequestSequencer::Impl {
   void Shutdown() {
     VLOG_WITH_PREFIX_AND_FUNC(3);
     is_active_ = false;
-    pending_requests_state_changed_ = true;
+    MarkPendingRequestsStateChanged();
     for (auto it = pending_.begin(); it != pending_.end();) {
       if (it->second.TryCompleteOnShutdown()) {
         it = DropCompleted(it);
@@ -265,13 +306,20 @@ class PgRequestSequencer::Impl {
     auto new_state = PendingRequestsState::kEmpty;
     if (!pending_.empty()) {
       new_state = PendingRequestsState::kNonEmpty;
+      auto any_request_ready = false;
       for (const auto& [_, req] : pending_) {
-        if (req.IsRequestReadyToProcess()) {
-          new_state = PendingRequestsState::kHasReadyToProcess;
-          sync_request_cond_.notify_all();
-          break;
+        if (auto ready_req_kind = req.IsReadyToProcessRequest(); ready_req_kind) {
+          any_request_ready = true;
+          if (ready_req_kind == RequestKind::kAsync) {
+            new_state = PendingRequestsState::kHasReadyAsync;
+            break;
+          }
         }
       }
+      if (any_request_ready) {
+        sync_request_cond_.notify_all();
+      }
+
       if (!is_active_) {
         new_state = PendingRequestsState::kEmpty;
       }
@@ -299,8 +347,13 @@ class PgRequestSequencer::Impl {
     const auto deadline = CoarseMonoClock::Now() + wait_duration_;
     auto it = pending_.end();
     if (!last_seen_ || *last_seen_ < serial_no) {
-      for (auto i : std::views::iota(last_seen_ ? (*last_seen_ + 1) : 0, serial_no + 1)) {
+      const auto new_placeholders =
+          std::views::iota(last_seen_ ? (*last_seen_ + 1) : 0, serial_no + 1);
+      for (auto i : new_placeholders) {
         it = AddRequestPlaceholder(i, deadline);
+      }
+      if (!min_placeholder_expiration_ && new_placeholders.size() > 1) {
+        min_placeholder_expiration_.emplace(deadline);
       }
       last_seen_ = serial_no;
     } else {
@@ -329,8 +382,8 @@ class PgRequestSequencer::Impl {
     return last_seen_ && serial_no <= *last_seen_ && !pending_.contains(serial_no);
   }
 
-  Status DoEnqueue(SequenceNum sequence_num, Executor&& executor, CoarseTimePoint deadline) {
-    return ResultToStatus(Register(sequence_num, AsyncExecution{std::move(executor), deadline}));
+  Status DoEnqueue(SequenceNum sequence_num, AsyncExecution&& execution) {
+    return ResultToStatus(Register(sequence_num, std::move(execution)));
   }
 
   Result<bool> DoTryRegisterForProcessing(SequenceNum sequence_num) {
@@ -355,7 +408,7 @@ class PgRequestSequencer::Impl {
     auto pred = [this, serial_no, &req] {
       DCHECK(pending_.contains(serial_no))
           << "serial_no " << serial_no << " unexpectedly gone";
-      return req.IsRequestReadyToProcess();
+      return req.IsReadyToProcessRequest().has_value();
     };
     UpdatePendingRequestsState();
     auto [result, lost_ownership] = guard.WaitUntil(sync_request_cond_, deadline, pred);
@@ -364,7 +417,7 @@ class PgRequestSequencer::Impl {
     }
     DCHECK(pending_.contains(serial_no));
     if (!result) {
-      DCHECK(!req.IsRequestReadyToProcess());
+      DCHECK(!req.IsReadyToProcessRequest());
       // The predecessor is not yet completed, current request should not be completed. Because this
       // will allow further (dependent) requests to be processed, and this will break execution
       // sequence.
@@ -383,25 +436,27 @@ class PgRequestSequencer::Impl {
     return Status::OK();
   }
 
-  void DropExpiredPlaceholders() {
+  bool DropExpiredPlaceholders(CoarseTimePoint now) {
     VLOG_WITH_PREFIX_AND_FUNC(5)
-        << "min_placeholder_expiration_=" << ToString(min_placeholder_expiration_);
-    const auto now = CoarseMonoClock::Now();
-    if (min_placeholder_expiration_ && *min_placeholder_expiration_ > now) {
-      return;
-    }
-    min_placeholder_expiration_.reset();
-    for (auto it = pending_.begin(); it != pending_.end(); ) {
-      if (const auto expiration = it->second.PlaceholderExpiration(); expiration) {
-        if (*expiration <= now) {
-          it = DropCompleted(it);
-          continue;
+        << "min_placeholder_expiration_=" << ToString(min_placeholder_expiration_)
+        << " now " << ToString(now);
+    auto dropped = false;
+    if (min_placeholder_expiration_ && *min_placeholder_expiration_ <= now) {
+      min_placeholder_expiration_.reset();
+      for (auto it = pending_.begin(); it != pending_.end(); ) {
+        if (const auto expiration = it->second.PlaceholderExpiration(); expiration) {
+          if (*expiration <= now) {
+            it = DropCompleted(it);
+            dropped = true;
+            continue;
+          }
+          min_placeholder_expiration_ = *expiration;
+          break;
         }
-        min_placeholder_expiration_ = *expiration;
-        break;
+        ++it;
       }
-      ++it;
     }
+    return dropped;
   }
 
   template<class Member, class... Args>
@@ -411,7 +466,7 @@ class PgRequestSequencer::Impl {
       return kShutdownStatus;
     }
     auto state_updater = ScopeExit([this] { UpdatePendingRequestsState(); });
-    DropExpiredPlaceholders();
+    DropExpiredPlaceholders(CoarseMonoClock::Now());
     const auto& [serial_no, predecessor] = sequence_num;
     SCHECK(!IsAlreadyProcessed(serial_no), Expired, "Too old request $0", serial_no);
     const auto* item = FindOrNull(pending_, serial_no);
@@ -429,6 +484,32 @@ class PgRequestSequencer::Impl {
           InvalidArgument, "Predecessor $0 is already in use", *predecessor);
     }
     return (*this.*member)(sequence_num, std::forward<Args>(args)...);
+  }
+
+  void DoProcessPending(PgClientSession& session, ExecutorWithGuard* detached_executor = nullptr) {
+    VLOG_WITH_PREFIX_AND_FUNC(5) << "pending request count=" << pending_.size();
+    DCHECK(!detached_executor || !*detached_executor);
+    const auto state_updater = ScopeExit{[this] { UpdatePendingRequestsState(); }};
+    auto has_ready_async = (pending_requests_state_.load(std::memory_order_acquire) ==
+        PendingRequestsState::kHasReadyAsync);
+    if (pending_requests_state_changed_) [[unlikely]] {
+      LOG(DFATAL) << "Pending requests state changes expected to be published before processing";
+      has_ready_async = true;
+    }
+    const auto now = CoarseMonoClock::Now();
+    if (has_ready_async || DropExpiredPlaceholders(now)) {
+      for (auto it = pending_.begin(); it != pending_.end();) {
+        if (it->second.TryProcess(session, now, it->first, detached_executor)) {
+          VLOG_WITH_PREFIX(5) << "request with serial_no=" << it->first << " processed";
+          it = DropCompleted(it);
+          if (detached_executor && *detached_executor) {
+            return;
+          }
+        } else {
+          ++it;
+        }
+      }
+    }
   }
 
   const PgRequestSequencer::LogPrefix log_prefix_;
@@ -451,8 +532,16 @@ void PgRequestSequencer::ProcessPending(PgClientSession& session) {
   impl_->ProcessPending(session);
 }
 
-bool PgRequestSequencer::DoIsProcessingRequired(bool is_regular_check) const {
-  return impl_->DoIsProcessingRequired(is_regular_check);
+void PgRequestSequencer::ProcessPending(SessionWithGuard info) {
+  impl_->ProcessPending(info);
+}
+
+bool PgRequestSequencer::IsProcessingRequiredRegularCheck() const {
+  return impl_->IsProcessingRequired(IsRegularCheck::kTrue);
+}
+
+bool PgRequestSequencer::IsProcessingRequired() const {
+  return impl_->IsProcessingRequired();
 }
 
 Result<bool> PgRequestSequencer::TryRegisterForProcessing(SequenceNum req) {
@@ -464,8 +553,14 @@ Status PgRequestSequencer::RegisterForProcessing(
   return impl_->RegisterForProcessing(req, guard, deadline);
 }
 
-Status PgRequestSequencer::Enqueue(SequenceNum req, Executor&& executor, CoarseTimePoint deadline) {
-  return impl_->Enqueue(req, std::move(executor), deadline);
+Status PgRequestSequencer::Enqueue(
+    SequenceNum seq_num, Executor&& executor, CoarseTimePoint deadline) {
+  return impl_->Enqueue(seq_num, std::move(executor), deadline);
+}
+
+Status PgRequestSequencer::Enqueue(
+    SequenceNum seq_num, ExecutorWithGuard&& executor, CoarseTimePoint deadline) {
+  return impl_->Enqueue(seq_num, std::move(executor), deadline);
 }
 
 void PgRequestSequencer::Shutdown() {

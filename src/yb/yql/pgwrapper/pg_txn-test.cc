@@ -11,22 +11,33 @@
 // under the License.
 //
 
+#include <algorithm>
+#include <atomic>
+#include <optional>
+#include <ranges>
+#include <string>
+#include <thread>
+#include <vector>
+
 #include <gtest/gtest.h>
 
 #include <boost/algorithm/string/join.hpp>
 
 #include "yb/integration-tests/cdcsdk_ysql_test_base.h"
+
 #include "yb/rocksdb/db.h"
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/transaction_participant.h"
 
 #include "yb/tserver/mini_tablet_server.h"
+#include "yb/tserver/pg_client_service.h"
 #include "yb/tserver/tablet_server.h"
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/metrics.h"
 #include "yb/util/scope_exit.h"
+#include "yb/util/std_util.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
@@ -35,19 +46,19 @@
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
 #include "yb/yql/pgwrapper/pg_test_utils.h"
 
-using std::string;
-
 using namespace std::literals;
 
 DECLARE_bool(docdb_keep_unmerged_column_tombstones_over_packed_row);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(enable_wait_queues);
 DECLARE_bool(pg_client_use_shared_memory);
+DECLARE_bool(TEST_enable_pg_client_mock);
 DECLARE_bool(TEST_fail_in_apply_if_no_metadata);
 DECLARE_bool(TEST_running_test);
 DECLARE_bool(yb_enable_read_committed_isolation);
 DECLARE_bool(ysql_enable_packed_row);
 DECLARE_double(TEST_transaction_ignore_applying_probability);
+DECLARE_int32(pg_client_extra_timeout_ms);
 DECLARE_int32(replication_factor);
 DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_int32(rocksdb_universal_compaction_min_merge_width);
@@ -55,6 +66,7 @@ DECLARE_int32(rocksdb_universal_compaction_size_ratio);
 DECLARE_int32(rpc_workers_limit);
 DECLARE_int32(timestamp_history_retention_interval_sec);
 DECLARE_int32(txn_max_apply_batch_records);
+DECLARE_int32(ysql_client_read_write_timeout_ms);
 DECLARE_int64(db_filter_block_size_bytes);
 DECLARE_int64(db_write_buffer_size);
 DECLARE_string(time_source);
@@ -127,7 +139,7 @@ Status WaitForNoRunningTransactions(MiniCluster* cluster, const std::string& tab
 
 class PgTxnTest : public PgMiniTestBase {
  protected:
-  void AssertEffectiveIsolationLevel(PGConn* conn, const string& expected) {
+  void AssertEffectiveIsolationLevel(PGConn* conn, const std::string& expected) {
     auto value_from_deprecated_guc = ASSERT_RESULT(
         conn->FetchRow<std::string>("SHOW yb_effective_transaction_isolation_level"));
     auto value_from_proc = ASSERT_RESULT(
@@ -1353,6 +1365,86 @@ TEST_F(PgTxnTest, ColumnTombstoneCollectedByPartialCompaction) {
   ASSERT_EQ(
       ASSERT_RESULT(conn.FetchAllAsString("SELECT key, value FROM test WHERE key = 1")),
       "1, NULL");
+}
+
+class PgTxnClientMockTest : public PgMiniTestBase {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_pg_client_mock) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_client_read_write_timeout_ms) = 7000 * kTimeMultiplier;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_extra_timeout_ms) = 100;
+    PgMiniTestBase::SetUp();
+  }
+
+  size_t NumTabletServers() override {
+    return 1;
+  }
+};
+
+// Checks that a txn started after a pggate-side commit timeout is not affected by the timed-out
+// commit, which may still be pending on the tserver.
+TEST_F_EX(PgTxnTest, NewTxnAfterCommitTimeout, PgTxnClientMockTest) {
+  constexpr auto kLockedKey = 1;
+  constexpr auto kLockPollAttemptsMin = 10U;
+  constexpr auto kInvalidSessionId = std::numeric_limits<uint64_t>::max();
+  const auto delayed_commit_sleep = FLAGS_ysql_client_read_write_timeout_ms / 2 * 1ms;
+  auto conn = ASSERT_RESULT(Connect());
+  auto aux_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE TABLE t (k INT PRIMARY KEY, v INT);"
+      "INSERT INTO t VALUES($0, $0)", kLockedKey));
+  std::atomic<bool> delay_next_commit{false};
+  std::atomic<uint64_t> delayed_commit_session{kInvalidSessionId};
+  CountDownLatch release_delayed_commit{1};
+  CountDownLatch mock_completion{1};
+  auto mock_waiter = ScopeExit([&mock_completion] { mock_completion.Wait(); });
+  auto mock_guard =
+      MakeSharedFromMoveOnly(ScopeExit([&mock_completion] { mock_completion.CountDown(); }));
+  auto& client_service_mock =
+      *cluster_->mini_tablet_servers().front()->server()->TEST_GetPgClientServiceMock();
+  const auto txn_finish_mock = client_service_mock.MockFinishTransactionBefore(
+      [&delay_next_commit, &delayed_commit_session, &release_delayed_commit, delayed_commit_sleep,
+       mock_guard](const auto* req, auto*, auto*) -> Status {
+        if (req->commit() && delay_next_commit.exchange(false, std::memory_order_acq_rel)) {
+          delayed_commit_session.store(req->session_id(), std::memory_order_release);
+          LOG(INFO) << "Delaying commit on " << req->session_id() << " session";
+          release_delayed_commit.Wait();
+          LOG(INFO) << "Delayed commit released";
+          SleepFor(delayed_commit_sleep);
+        }
+        return Status::OK();
+      });
+  const auto perform_mock = client_service_mock.MockPerformBefore(
+      [&delayed_commit_session, &release_delayed_commit,
+       mock_guard](const auto* req, auto*, auto*) -> Status {
+        auto expected = req->session_id();
+        if (delayed_commit_session.compare_exchange_strong(expected, kInvalidSessionId) &&
+            release_delayed_commit.CountDown()) {
+          LOG(INFO) << "Delayed commit released on " << expected << " session";
+        }
+        return Status::OK();
+      });
+
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (2, 2)"));
+  {
+    CountDownOnScopeExit delayed_commit_releaser(&release_delayed_commit);
+    delay_next_commit = true;
+    ASSERT_NOK_STR_CONTAINS(conn.CommitTransaction(), "timed out after");
+    ASSERT_FALSE(delay_next_commit);
+    ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  }
+  ASSERT_OK((conn.FetchRow<int32_t, int32_t>(Format(
+      "SELECT * FROM t WHERE k = $0 FOR UPDATE", kLockedKey))));
+  const auto lock_poll_deadline = MonoTime::Now() + delayed_commit_sleep * 2;
+  size_t attempts = 0;
+  do {
+    const auto rows = ASSERT_RESULT((aux_conn.FetchRows<int32_t, int32_t>(Format(
+        "SELECT * FROM t WHERE k = $0 FOR UPDATE SKIP LOCKED", kLockedKey))));
+    ASSERT_TRUE(rows.empty());
+    SleepFor(100ms);
+  } while (++attempts < kLockPollAttemptsMin || MonoTime::Now() < lock_poll_deadline);
+  ASSERT_OK(conn.CommitTransaction());
 }
 
 } // namespace yb::pgwrapper

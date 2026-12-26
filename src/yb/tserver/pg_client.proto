@@ -630,7 +630,7 @@ message PgFinishTransactionRequestPB {
   bool commit = 2;
   DdlModePB ddl_mode = 3;
 
-  reserved 4; // ASH metadata is now passed in RequestHeader PB
+  PgRequestSequenceNumPB sequence_num = 4;
 }
 
 message PgFinishTransactionResponsePB {

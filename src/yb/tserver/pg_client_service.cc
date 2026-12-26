@@ -185,6 +185,9 @@ DECLARE_bool(enable_object_locking_for_table_locks);
 namespace yb::tserver {
 namespace {
 
+template <class Req>
+concept ReqWithSequenceNum = requires(const Req& req) { req.sequence_num(); };
+
 class TxnAssignment {
  public:
   using Watcher = std::shared_ptr<client::YBTransactionPtr>;
@@ -224,8 +227,9 @@ class TxnAssignment {
 class LockablePgClientSession;
 using LockablePgClientSessionPtr = std::shared_ptr<LockablePgClientSession>;
 
-auto RequestSequenceNumFromPB(
-    const ::yb::tserver::LWPgRequestSequenceNumPB& pb) {
+template <class Req>
+requires(requires(const Req& pb) { pb.predecessor_serial_no(); })
+auto RequestSequenceNumFromPB(const Req& pb) {
   return PgRequestSequencer::SequenceNum{
       pb.serial_no(),
       pb.has_predecessor_serial_no()
@@ -247,7 +251,7 @@ class LockablePgClientSession {
       Args&&... args)
       : shared_this_{SharedField(shared_this_source, this)},
         messenger_(messenger),
-        guard_state_{mutex_, [this](auto arg) { OnBeforeReleasingSessionLock(arg); }},
+        guard_state_{mutex_, [this](auto arg) { return OnBeforeReleasingSessionLock(arg); }},
         session_(std::move(shared_this_source), messenger.scheduler(), std::forward<Args>(args)...),
         lifetime_(lifetime), expiration_(NewExpiration()),
         request_sequencer_{lifetime, PgRequestSequencer::LogPrefix{session_.id()}} {}
@@ -369,12 +373,14 @@ class LockablePgClientSession {
  private:
   friend class SessionAccessor;
 
-  void OnBeforeReleasingSessionLock(PgSessionGuardState::IsCrossThreadLock is_cross_thread) {
+  PgSessionGuardState::AfterReleaseLockFunctor OnBeforeReleasingSessionLock(
+      PgSessionGuardState::IsCrossThreadLock is_cross_thread) {
     if (!is_cross_thread) {
       ProcessPendingRequests();
-    } else if (request_sequencer_.IsProcessingRequired()) {
-      TriggerDeferredProcessPendingRequests();
     }
+    return request_sequencer_.IsProcessingRequired()
+        ? [this]{ TriggerDeferredProcessPendingRequests(); }
+        : PgSessionGuardState::AfterReleaseLockFunctor{};
   }
 
   void ProcessPendingRequests() {
@@ -382,32 +388,12 @@ class LockablePgClientSession {
   }
 
   void HandleDeferredProcessPendingRequests() {
-    // It is not critical to skip the call of ProcessPendingRequests() because of the following:
-    // - In case session is locked with the guard object, the ProcessPendingRequests() will be
-    //   called before from guard destructor
-    // - The case when session's mutex is locked only is rare and this kind of lock time is commonly
-    //   short
-    // - Deferred process pending requests is scheduled periodically
-    //
-    // Based on the above it is reasonable not to block current thread for too long and let it
-    // process other requests.
     DCHECK(process_pending_requests_scheduled_);
-    constexpr auto kMaxAttempts = 3;
-    constexpr auto kDelayBetweenAttempts = 50ms;
-    auto attempt = 0;
-    // TODO(dmitry): Consider using std::timed_mutex instead of std::mutex to avoid
-    //               waiting in a loop
-    while (true) {
-      if (auto guard = TryGuard(); guard.OwnsLock()) {
-        // Guard's destructor calls ProcessPendingRequests(), no need to call it explicitly.
-        break;
-      }
-      if (++attempt >= kMaxAttempts) {
-        break;
-      }
-      std::this_thread::sleep_for(kDelayBetweenAttempts);
-    }
+    // If the session is held by another guard, pending requests were processed when that guard was
+    // taken, and new ones will be processed when it is released.
+    // So a single TryGuard is enough to not miss pending request processing.
     process_pending_requests_scheduled_.store(false, std::memory_order_release);
+    auto guard = TryGuard();
   }
 
   void TriggerDeferredProcessPendingRequests() {
@@ -437,9 +423,17 @@ class LockablePgClientSession {
   }
 
   template<class... Args>
-  [[nodiscard]] PgSessionGuard DoGuard(Args&&... args) {
-    return PgSessionGuard{
-        SharedField(shared_this_.lock(), &guard_state_), std::forward<Args>(args)...};
+  [[nodiscard]] PgSessionGuard DoGuard(Args... args) {
+    for (;;) {
+      PgSessionGuard guard{SharedField(shared_this_.lock(), &guard_state_), args...};
+      if (!guard.OwnsLock()) {
+        return guard;
+      }
+      request_sequencer_.ProcessPending({session_, guard});
+      if (guard.OwnsLock()) {
+        return guard;
+      }
+    }
   }
 
   Status RegisterRequestForProcessing(
@@ -616,6 +610,8 @@ class PgClientSessionLocker {
 
   [[nodiscard]] PgClientSession* operator->() const { return session_.get(); }
 
+  [[nodiscard]] PgClientSession& operator*() const { return *session_.get(); }
+
   [[nodiscard]] PgSessionGuard& guard() { return guard_; }
 
  private:
@@ -646,21 +642,31 @@ class SessionAccessor {
         *request_serial_no_, std::move(executor), deadline);
   }
 
+  Status Enqueue(PgRequestSequencer::ExecutorWithGuard&& executor, CoarseTimePoint deadline) {
+    DEBUG_ONLY(DCHECK(DEBUG_IsValid()));
+    DCHECK(request_serial_no_.has_value());
+    return std::exchange(lockable_, {})->request_sequencer_.Enqueue(
+        *request_serial_no_, std::move(executor), deadline);
+  }
+
   static Result<SessionAccessor> Make(
       LockablePgClientSessionPtr&& lockable,
-      std::optional<PgRequestSequencer::SequenceNum> request_serial_no) {
+      const std::optional<PgRequestSequencer::SequenceNum>& request_serial_no) {
     auto guard = lockable->Guard();
+    auto registered_already = false;
     if (request_serial_no &&
         VERIFY_RESULT(lockable->request_sequencer_.TryRegisterForProcessing(*request_serial_no))) {
-      request_serial_no.reset();
+      registered_already = true;
     }
-    return SessionAccessor(std::move(lockable), std::move(guard), request_serial_no);
+    return SessionAccessor(
+        std::move(lockable), std::move(guard),
+        registered_already ? std::nullopt : request_serial_no);
   }
 
  private:
   explicit SessionAccessor(
       LockablePgClientSessionPtr&& lockable, PgSessionGuard&& guard,
-      std::optional<PgRequestSequencer::SequenceNum> request_serial_no)
+      const std::optional<PgRequestSequencer::SequenceNum>& request_serial_no)
       : lockable_(std::move(lockable)), guard_(std::move(guard)),
         request_serial_no_(request_serial_no) {
   }
@@ -684,7 +690,8 @@ class SessionProvider {
  public:
   virtual ~SessionProvider() = default;
   virtual Result<SessionAccessor> GetSessionAccessor(
-      uint64_t session_id, std::optional<PgRequestSequencer::SequenceNum> request_serial_no) = 0;
+      uint64_t session_id,
+      const std::optional<PgRequestSequencer::SequenceNum>& request_serial_no) = 0;
 };
 
 class PerformQuery : public std::enable_shared_from_this<PerformQuery>,
@@ -2942,12 +2949,44 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     return Status::OK();
   }
 
+  template<class Method, class Req, class Resp>
+  void Invoke(Method method, const Req& req, Resp* resp, rpc::RpcContext&& ctx) {
+    auto accessor_res = GetSessionAccessor(req);
+    if (!accessor_res.ok()) {
+      Respond(accessor_res.status(), resp, &ctx);
+      return;
+    }
+    auto& accessor = *accessor_res;
+    if (auto session = accessor.GetSessionNoWait(); session) {
+      std::invoke(method, **session, req, resp, std::move(ctx), session->guard());
+      return;
+    }
+    const auto deadline = ctx.GetClientDeadline();
+    auto ctx_holder =
+        MakeSharedFromMoveOnly(MakeTypedPBRpcContextHolder(req, resp, std::move(ctx)));
+    const auto status = accessor.Enqueue(
+        [method, ctx_holder](const Result<PgRequestSequencer::SessionWithGuard>& info) {
+          auto& req = ctx_holder->req();
+          auto& resp = ctx_holder->resp();
+          auto& ctx = ctx_holder->context();
+          if (!info.ok()) {
+            Respond(info.status(), &resp, &ctx);
+            return;
+          }
+          std::invoke(method, info->session, req, &resp, std::move(ctx), info->guard);
+        }, deadline);
+    if (!status.ok()) {
+      Respond(status, &ctx_holder->resp(), &ctx_holder->context());
+    }
+  }
+
   #define PG_CLIENT_SESSION_METHOD_FORWARD(r, data, method) \
   Status method( \
       const YB_PG_CLIENT_METHOD_ARG(data, method, Request)& req, \
       YB_PG_CLIENT_METHOD_ARG(data, method, Response)* resp, \
       rpc::RpcContext* context) { \
-    return VERIFY_RESULT(GetSession(req))->method(req, resp, context); \
+    return VERIFY_RESULT(GetSession(req, context->GetClientDeadline()))->method( \
+        req, resp, context); \
   }
 
   #define PG_CLIENT_SESSION_ASYNC_METHOD_FORWARD(r, data, method) \
@@ -2955,12 +2994,7 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       const YB_PG_CLIENT_METHOD_ARG(data, method, Request)& req, \
       YB_PG_CLIENT_METHOD_ARG(data, method, Response)* resp, \
       rpc::RpcContext context) { \
-    auto session = GetSession(req); \
-    if (!session.ok()) { \
-      Respond(session.status(), resp, &context); \
-      return; \
-    } \
-    (*session)->method(req, resp, std::move(context), session->guard()); \
+    return Invoke(&PgClientSession::method, req, resp, std::move(context)); \
   }
 
   BOOST_PP_SEQ_FOR_EACH(
@@ -3058,14 +3092,21 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
   }
 
   template <class Req>
-  Result<PgClientSessionLocker> GetSession(const Req& req) {
-    return GetSession(req.session_id());
+  Result<PgClientSessionLocker> GetSession(const Req& req, CoarseTimePoint deadline) {
+    auto accessor = VERIFY_RESULT(GetSessionAccessor(req));
+    if constexpr (ReqWithSequenceNum<Req>) {
+      return accessor.GetSession(deadline);
+    } else {
+      auto session = accessor.GetSessionNoWait();
+      DCHECK(session);
+      return std::move(*session);
+    }
   }
 
-  Result<PgClientSessionLocker> GetSession(uint64_t session_id) {
-    auto session = VERIFY_RESULT(GetSessionAccessor(session_id, std::nullopt)).GetSessionNoWait();
-    DCHECK(session);
-    return std::move(*session);
+  template <class Req>
+  requires(!ReqWithSequenceNum<Req>)
+  Result<PgClientSessionLocker> GetSession(const Req& req) {
+    return GetSession(req, {});
   }
 
   Result<SessionInfoPtr> GetSessionInfo(
@@ -3098,9 +3139,18 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     return SharedField(std::move(session_info), session);
   }
 
+  template <class Req>
+  Result<SessionAccessor> GetSessionAccessor(const Req& req) {
+    std::optional<PgRequestSequencer::SequenceNum> sequence_num;
+    if constexpr (ReqWithSequenceNum<Req>) {
+      sequence_num = RequestSequenceNumFromPB(req.sequence_num());
+    }
+    return GetSessionAccessor(req.session_id(), sequence_num);
+  }
+
   Result<SessionAccessor> GetSessionAccessor(
       uint64_t session_id,
-      std::optional<PgRequestSequencer::SequenceNum> request_serial_no) override {
+      const std::optional<PgRequestSequencer::SequenceNum>& request_serial_no) override {
     return SessionAccessor::Make(VERIFY_RESULT(DoGetSession(session_id)), request_serial_no);
   }
 
