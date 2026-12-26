@@ -171,7 +171,7 @@ TEST_F(PgBloomFilterPrefixReadTest, MixedFilesScan) {
 }
 
 // If bloom filters don't cover a column, the scan should jump over all its absent values at once.
-TEST_F(PgBloomFilterPrefixReadTest, StopsOnlyForColumnsThatBloomFiltersCover) {
+TEST_F(PgBloomFilterPrefixReadTest, ReadsSeparatelyOnlyForCoveredColumns) {
   constexpr int kValues = 200;
   ASSERT_OK(conn_->Execute("SET enable_seqscan = off"));
   std::string list;
@@ -192,7 +192,7 @@ TEST_F(PgBloomFilterPrefixReadTest, StopsOnlyForColumnsThatBloomFiltersCover) {
     }
     return Status::OK();
   };
-  const auto stops_and_rows = [this](const std::string& statement)
+  const auto separate_reads_and_rows = [this](const std::string& statement)
       -> Result<std::pair<int64_t, std::string>> {
     const auto old_level = google::SetVLOGLevel("hybrid_scan_choices", 4);
     auto restore_level = ScopeExit([old_level] {
@@ -208,9 +208,9 @@ TEST_F(PgBloomFilterPrefixReadTest, StopsOnlyForColumnsThatBloomFiltersCover) {
     const auto statement = Format(
         "SELECT * FROM $0 WHERE $1 ORDER BY k1, k2, k3, k4", table, Format(condition, list));
     SetFlag(false);
-    const auto flag_off = ASSERT_RESULT(stops_and_rows(statement));
+    const auto flag_off = ASSERT_RESULT(separate_reads_and_rows(statement));
     SetFlag(true);
-    const auto flag_on = ASSERT_RESULT(stops_and_rows(statement));
+    const auto flag_on = ASSERT_RESULT(separate_reads_and_rows(statement));
     EXPECT_EQ(flag_on.first, expected) << table << ": " << condition;
     EXPECT_FALSE(flag_on.second.empty()) << table << ": " << condition;
     EXPECT_EQ(flag_on.second, flag_off.second) << table << ": " << condition;

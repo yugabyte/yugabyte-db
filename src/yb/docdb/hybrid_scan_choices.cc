@@ -959,8 +959,8 @@ Result<bool> HybridScanChoices::PrepareIterator(IntentAwareIterator& iter, Slice
   if (bloom_filter_options_.mode() != BloomFilterMode::kVariable) {
     return false;
   }
-  // Stopping at each scan target only pays off for columns that some bloom filter covers. For
-  // columns that all rows share, SST files were already checked.
+  // Reading each scan target separately is only worth it for columns that the bloom filter of some
+  // SST file covers. For columns that all rows share, SST files were already checked.
   if (bloom_filter_options_.policy_groups() != BloomFilterPolicyGroup::kUpToV3) {
     const auto useful_key_columns = MaxKeyColumnsForFilters(
         iter.filter_policies(), bloom_filter_key_columns_, num_hash_cols_);
