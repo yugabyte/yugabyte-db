@@ -286,9 +286,4 @@ extern bool check_follower_read_staleness_ms(int32_t *newval, void **extra, GucS
 extern void assign_follower_read_staleness_ms(int32_t newval, void *extra);
 extern const char *yb_fetch_effective_transaction_isolation_level(void);
 
-/*
- * YB_TODO(#32343): defined in pggate (pg_txn_manager.cc) behind extern "C";
- * should be PG-side assign_* wrappers reaching pggate via the normal interface.
- */
-
 #endif							/* GUC_HOOKS_H */
