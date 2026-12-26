@@ -1172,10 +1172,14 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
     final String table = "pg_yb_notifications";
     try (Connection ybSystemConn = getConnectionBuilder().withDatabase("yb_system").connect();
          Statement stmt = ybSystemConn.createStatement()) {
+      // Write non-transactionally: intents are applied to the regular DB asynchronously, so the
+      // flush could leave it without the SST file that the split needs.
+      stmt.execute("SET yb_disable_transactional_writes = true");
       stmt.execute("INSERT INTO " + table
           + " (notif_uuid, sender_node_uuid, sender_pid, db_oid, is_listen, data)"
           + " SELECT gen_random_uuid(), gen_random_uuid(), 0, 0, false, '\\x00'"
           + " FROM generate_series(1, 1000)");
+      stmt.execute("RESET yb_disable_transactional_writes");
 
       runYbAdmin("flush_table", "ysql.yb_system", table);
       List<String> tablets = getTabletsForYsqlTable("yb_system", table);
