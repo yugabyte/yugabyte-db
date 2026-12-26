@@ -7286,4 +7286,151 @@ TEST_F_EX(PgLibPqTest, StaleRelcacheNegativeCacheBug, PgMinimalPrefetchStaleRelc
   ASSERT_EQ(PQntuples(res.get()), 0);
 }
 
+// Query layer retries of a statement inside a transaction block that is sent in an
+// extended-protocol pipeline. Each function raises a retriable error on its first call only.
+class PgLibPqTestRetryInBlock : public PgLibPqTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLibPqTest::UpdateMiniClusterOptions(options);
+    options->extra_master_flags.push_back("--yb_enable_read_committed_isolation=true");
+    options->extra_tserver_flags.push_back("--yb_enable_read_committed_isolation=true");
+  }
+
+  struct PipelineResult {
+    ExecStatusType status;
+    std::string text;  // first row's first column, or the error message
+  };
+
+  // Sends the statements in one pipeline with a single Sync, and returns one result per statement.
+  Result<std::vector<PipelineResult>> RunPipeline(const std::vector<std::string>& statements) {
+    const auto hostport = cluster_->ysql_hostport(0);
+    const auto conn_str = Format(
+        "host=$0 port=$1 dbname=yugabyte user=$2", hostport.host(), hostport.port(),
+        PGConnSettings::kDefaultUser);
+    PGConnPtr conn(PQconnectdb(conn_str.c_str()));
+    SCHECK_EQ(PQstatus(conn.get()), CONNECTION_OK, IllegalState, PQerrorMessage(conn.get()));
+    SCHECK_EQ(PQenterPipelineMode(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
+    for (const auto& statement : statements) {
+      SCHECK_EQ(
+          PQsendQueryParams(
+              conn.get(), statement.c_str(), 0, nullptr, nullptr, nullptr, nullptr, 0),
+          1, IllegalState, PQerrorMessage(conn.get()));
+    }
+    SCHECK_EQ(PQpipelineSync(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
+    SCHECK_EQ(PQflush(conn.get()), 0, IllegalState, PQerrorMessage(conn.get()));
+
+    std::vector<PipelineResult> results;
+    for (bool done = false; !done;) {
+      PGResultPtr res(PQgetResult(conn.get()));
+      if (!res) {
+        // A NULL result only delimits one command's results from the next.
+        SCHECK_NE(PQstatus(conn.get()), CONNECTION_BAD, IllegalState, PQerrorMessage(conn.get()));
+        continue;
+      }
+      const auto status = PQresultStatus(res.get());
+      switch (status) {
+        case PGRES_PIPELINE_SYNC:
+          done = true;
+          break;
+        case PGRES_TUPLES_OK:
+          results.push_back({status, PQntuples(res.get()) ? PQgetvalue(res.get(), 0, 0) : ""});
+          break;
+        case PGRES_COMMAND_OK:
+          results.push_back({status, PQcmdStatus(res.get())});
+          break;
+        default:
+          results.push_back({status, PQresultErrorMessage(res.get())});
+          break;
+      }
+    }
+    return results;
+  }
+};
+
+// An internal savepoint is pushed for every Execute of the batch, so the READ COMMITTED statement
+// retry of a non-first statement rolls back its own subtransaction rather than FATALing with
+// "RollbackAndReleaseCurrentSubTransaction: unexpected state INPROGRESS" when the first
+// statement's tag (SET) skipped the savepoint.
+TEST_F(PgLibPqTestRetryInBlock, ReadCommittedPipelineRetryAfterSet) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE SEQUENCE attempt"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 0)"));
+  // STABLE: a volatile function advances the command id, which the batch check refuses to retry.
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION f() RETURNS INT LANGUAGE plpgsql STABLE AS $$ BEGIN "
+      "IF nextval('attempt') = 1 THEN "
+      "RAISE EXCEPTION 'injected kConflict' USING ERRCODE = 'YB003'; END IF; "
+      "RETURN 1; END $$"));
+
+  const auto results = ASSERT_RESULT(RunPipeline({
+      "BEGIN ISOLATION LEVEL READ COMMITTED",
+      "SET work_mem = '7MB'",
+      "UPDATE t SET v = f() WHERE k = 1",
+      "SELECT v FROM t WHERE k = 1",
+      "COMMIT",
+  }));
+  ASSERT_EQ(results.size(), 5);
+  for (const auto& result : results) {
+    ASSERT_NE(result.status, PGRES_FATAL_ERROR) << result.text;
+  }
+  ASSERT_EQ(results[2].text, "UPDATE 1");
+  ASSERT_EQ(results[3].text, "1");
+}
+
+// A retry inside a REPEATABLE READ block keeps the state the batch set before the failed
+// statement: a user SAVEPOINT and a SET ROLE (#36679, #33921).
+TEST_F(PgLibPqTestRetryInBlock, RepeatableReadPipelineRetryKeepsSavepointAndRole) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE SEQUENCE attempt"));
+  ASSERT_OK(conn.Execute("CREATE ROLE alice"));
+  ASSERT_OK(conn.Execute("GRANT USAGE ON SEQUENCE attempt TO alice"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION f() RETURNS TEXT LANGUAGE plpgsql AS $$ BEGIN "
+      "IF nextval('attempt') = 1 THEN "
+      "RAISE EXCEPTION 'injected kConflict' USING ERRCODE = 'YB003'; END IF; "
+      "RETURN current_user; END $$"));
+  ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION f() TO alice"));
+
+  const auto results = ASSERT_RESULT(RunPipeline({
+      "BEGIN ISOLATION LEVEL REPEATABLE READ",
+      "SAVEPOINT s",
+      "SET ROLE alice",
+      "SELECT f()",
+      "RELEASE SAVEPOINT s",
+      "COMMIT",
+  }));
+  ASSERT_EQ(results.size(), 6);
+  for (const auto& result : results) {
+    ASSERT_NE(result.status, PGRES_FATAL_ERROR) << result.text;
+  }
+  ASSERT_EQ(results[3].text, "alice");
+}
+
+// A REPEATABLE READ retry takes a new transaction snapshot, so it must be refused once an earlier
+// statement of the batch used the old one: its rows, at the old read point, are already in the
+// reply even though nothing was flushed and no command id advanced.
+TEST_F(PgLibPqTestRetryInBlock, RepeatableReadPipelineRefusesRetryAfterRead) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE SEQUENCE attempt"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 0)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION f() RETURNS INT LANGUAGE plpgsql STABLE AS $$ BEGIN "
+      "IF nextval('attempt') = 1 THEN "
+      "RAISE EXCEPTION 'injected kConflict' USING ERRCODE = 'YB003'; END IF; "
+      "RETURN 1; END $$"));
+
+  const auto results = ASSERT_RESULT(RunPipeline({
+      "BEGIN ISOLATION LEVEL REPEATABLE READ",
+      "SELECT v FROM t WHERE k = 1",
+      "UPDATE t SET v = f() WHERE k = 1",
+      "COMMIT",
+  }));
+  ASSERT_GE(results.size(), 3);
+  ASSERT_EQ(results[1].text, "0");
+  ASSERT_EQ(results[2].status, PGRES_FATAL_ERROR);
+  ASSERT_STR_CONTAINS(results[2].text, "already used its snapshot");
+}
+
 } // namespace yb::pgwrapper

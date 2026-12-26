@@ -4,12 +4,15 @@ INSERT INTO t SELECT g, 0 FROM generate_series(1, 3) g;
 --
 -- Each function below raises a retryable error on its first call only, counted
 -- with a sequence, so the statement that calls it is retried exactly once.
+-- Inside a transaction block the retry rolls back to the statement's internal
+-- savepoint (kConflict here; kAborted is not retried inside a block, see
+-- yb.orig.query_layer_retry_block).
 --
 
 --
--- A transaction restart drops the portals the failed attempt opened. Here the
--- failed attempt leaves an open cursor with a fixed name, so the retry can
--- only open it again if the restart dropped it.
+-- The retry drops the portals the failed attempt opened. Here the failed
+-- attempt leaves an open cursor with a fixed name, so the retry can only open
+-- it again if the rollback dropped it.
 --
 CREATE SEQUENCE open_cursor_calls;
 CREATE FUNCTION open_cursor_fail_once() RETURNS int LANGUAGE plpgsql AS $$
@@ -18,7 +21,7 @@ DECLARE
 BEGIN
   OPEN c FOR SELECT k FROM t ORDER BY k;
   IF nextval('open_cursor_calls') = 1 THEN
-    RAISE EXCEPTION 'injected kAborted' USING ERRCODE = 'YB001';
+    RAISE EXCEPTION 'injected kConflict' USING ERRCODE = 'YB003';
   END IF;
   CLOSE c;
   RETURN 1;
@@ -30,14 +33,14 @@ COMMIT;
 SELECT currval('open_cursor_calls');
 
 --
--- A cursor held over from an earlier transaction does not block a transaction
--- restart, and the restart does not drop it.
+-- A cursor held over from an earlier transaction does not block the retry,
+-- and the retry does not drop it.
 --
 CREATE SEQUENCE held_cursor_calls;
 CREATE FUNCTION held_cursor_fail_once() RETURNS int LANGUAGE plpgsql AS $$
 BEGIN
   IF nextval('held_cursor_calls') = 1 THEN
-    RAISE EXCEPTION 'injected kAborted' USING ERRCODE = 'YB001';
+    RAISE EXCEPTION 'injected kConflict' USING ERRCODE = 'YB003';
   END IF;
   RETURN 1;
 END $$;
@@ -76,18 +79,16 @@ SELECT currval('rc_cursor_calls');
 
 --
 -- PL/pgSQL keeps state for simple expressions for the duration of the transaction:
--- a resource owner that the restart frees, and plan references marked with the transaction's lxid.
+-- plan references held by a resource owner the subtransaction rollback releases.
 -- The failed attempt changes search_path, which invalidates its expressions' cached plans,
--- so the retry has to re-plan them and take new references. DISCARD PLANS would also
--- invalidate them, but with transactional DDL it counts as a catalog change, so the
--- restart would be refused.
+-- so the retry has to re-plan them and take new references.
 --
 CREATE SEQUENCE plpgsql_calls;
 CREATE FUNCTION plpgsql_fail_once() RETURNS int LANGUAGE plpgsql AS $$
 BEGIN
   IF nextval('plpgsql_calls') = 1 THEN
     PERFORM set_config('search_path', 'public, pg_catalog', true);
-    RAISE EXCEPTION 'injected kAborted' USING ERRCODE = 'YB001';
+    RAISE EXCEPTION 'injected kConflict' USING ERRCODE = 'YB003';
   END IF;
   RETURN 1;
 END $$;
@@ -98,17 +99,16 @@ COMMIT;
 SELECT currval('plpgsql_calls');
 
 --
--- A cursor declared earlier in the same pipeline is still open when a later
--- statement needs a transaction restart. The restart would drop it, so the
--- retry is refused. The function is marked stable because a volatile one would
--- advance the command counter, and a later statement in the pipeline is then
--- not retried at all.
+-- A cursor declared earlier in the same pipeline took the transaction snapshot
+-- that a later statement's retry would replace, so the retry is refused. The
+-- function is marked stable because a volatile one would advance the command
+-- counter, and a later statement in the pipeline is then not retried at all.
 --
 CREATE SEQUENCE pipeline_calls;
 CREATE FUNCTION pipeline_fail_once() RETURNS int LANGUAGE plpgsql STABLE AS $$
 BEGIN
   IF nextval('pipeline_calls') = 1 THEN
-    RAISE EXCEPTION 'injected kAborted' USING ERRCODE = 'YB001';
+    RAISE EXCEPTION 'injected kConflict' USING ERRCODE = 'YB003';
   END IF;
   RETURN 1;
 END $$;
