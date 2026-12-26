@@ -504,73 +504,6 @@ static List *on_commit_wakeup_workers_subids = NIL;
 bool		in_remote_transaction = false;
 static XLogRecPtr remote_final_lsn = InvalidXLogRecPtr;
 
-/*
- * YB: buffered apply (yb_subscription_apply_buffer_writes).  The writes of a
- * remote transaction are buffered in pggate and sent together at its commit,
- * instead of one waited RPC each.  An error in them is raised by that flush,
- * at COMMIT, so it carries the transaction's error context; only the change
- * that caused it is not named.
- *
- * yb_apply_buffered is set for the whole remote transaction;
- * yb_apply_buffering_on while pggate buffering is on in its local transaction.
- */
-static bool yb_apply_buffered = false;
-static bool yb_apply_buffering_on = false;
-
-/*
- * YB: batches.  A batch is a run of buffered remote transactions applied in
- * one local transaction and committed once, with the last one's position.  It
- * only holds what had already been received: it is closed when nothing more is
- * queued, and at the other close points in yb_batch_takes_xact,
- * yb_batch_add_xact and yb_batch_before_message.  yb_batch_xacts counts the
- * remote transactions that have ended in the open local transaction; while it
- * is not zero a transaction is open although in_remote_transaction is false,
- * and none of those remote transactions may be confirmed to the publisher.
- *
- * An error in a batch cannot be reported against the remote transaction that
- * caused it, so the worker exits (yb_exit_for_unbuffered_retry) and its
- * successor applies the same transactions again.  That needs no stored state:
- * every worker applies its first transaction unbuffered, where a real
- * conflict fails with upstream's context, and its batches start at one remote
- * transaction and double up to the limit (yb_batch_cap).  The successor's
- * batch that holds the failing transaction is smaller than that transaction's
- * position from where the successor started, if the batches before it were
- * full, as they are while a backlog is queued; so each failed batch at least
- * halves that position, until the failing transaction is applied alone.  A
- * batch closed early doubles the limit too, so it can take more restarts than
- * that, but each worker commits at least its first transaction.
- */
-static int	yb_batch_cap = 1;
-static bool yb_apply_first_xact_done = false;
-static int	yb_batch_xacts = 0;
-static TimestampTz yb_batch_start = 0;
-static TimestampTz yb_batch_first_commit = 0;
-static uint64_t yb_batch_catalog_version = 0;
-static LogicalRepCommitData yb_batch_last_commit;
-
-/* YB: whether the open remote transaction has run a replication step. */
-static bool yb_remote_xact_stepped = false;
-
-/*
- * YB: batched lookups (yb_apply_prefetch.c).  yb_prefetch_live is set while a
- * message from the stream, not a spool file, is applied, since a window reads
- * the stream.  yb_prefetch_rel is the table of the change being applied.
- * yb_prefetch_safe_rels lists the tables this local transaction has applied
- * changes to that have no trigger firing in apply: a change to any other table
- * ends a window, since a trigger can write any row, and a window only decodes
- * changes of tables it holds the lock and a current map entry of.
- */
-typedef struct YbPrefetchRelInfo
-{
-	LogicalRepRelId remoteid;
-	Oid			localreloid;
-	bool		read;			/* its UPDATEs and DELETEs read the local row */
-} YbPrefetchRelInfo;
-
-static bool yb_prefetch_live = false;
-static LogicalRepRelMapEntry *yb_prefetch_rel = NULL;
-static List *yb_prefetch_safe_rels = NIL;
-
 /* fields valid only when processing streamed transaction */
 static bool in_streamed_transaction = false;
 
@@ -727,6 +660,73 @@ static void on_exit_clear_xact_state(int code, Datum arg);
 
 /* YB: how often yb_ask_publisher_position() asks. */
 #define YB_ASK_POSITION_INTERVAL_MS 200
+
+/*
+ * YB: buffered apply (yb_subscription_apply_buffer_writes).  The writes of a
+ * remote transaction are buffered in pggate and sent together at its commit,
+ * instead of one waited RPC each.  An error in them is raised by that flush,
+ * at COMMIT, so it carries the transaction's error context; only the change
+ * that caused it is not named.
+ *
+ * yb_apply_buffered is set for the whole remote transaction;
+ * yb_apply_buffering_on while pggate buffering is on in its local transaction.
+ */
+static bool yb_apply_buffered = false;
+static bool yb_apply_buffering_on = false;
+
+/*
+ * YB: batches.  A batch is a run of buffered remote transactions applied in
+ * one local transaction and committed once, with the last one's position.  It
+ * only holds what had already been received: it is closed when nothing more is
+ * queued, and at the other close points in yb_batch_takes_xact,
+ * yb_batch_add_xact and yb_batch_before_message.  yb_batch_xacts counts the
+ * remote transactions that have ended in the open local transaction; while it
+ * is not zero a transaction is open although in_remote_transaction is false,
+ * and none of those remote transactions may be confirmed to the publisher.
+ *
+ * An error in a batch cannot be reported against the remote transaction that
+ * caused it, so the worker exits (yb_exit_for_unbuffered_retry) and its
+ * successor applies the same transactions again.  That needs no stored state:
+ * every worker applies its first transaction unbuffered, where a real
+ * conflict fails with upstream's context, and its batches start at one remote
+ * transaction and double up to the limit (yb_batch_cap).  The successor's
+ * batch that holds the failing transaction is smaller than that transaction's
+ * position from where the successor started, if the batches before it were
+ * full, as they are while a backlog is queued; so each failed batch at least
+ * halves that position, until the failing transaction is applied alone.  A
+ * batch closed early doubles the limit too, so it can take more restarts than
+ * that, but each worker commits at least its first transaction.
+ */
+static int	yb_batch_cap = 1;
+static bool yb_apply_first_xact_done = false;
+static int	yb_batch_xacts = 0;
+static TimestampTz yb_batch_start = 0;
+static TimestampTz yb_batch_first_commit = 0;
+static uint64_t yb_batch_catalog_version = 0;
+static LogicalRepCommitData yb_batch_last_commit;
+
+/* YB: whether the open remote transaction has run a replication step. */
+static bool yb_remote_xact_stepped = false;
+
+/*
+ * YB: batched lookups (yb_apply_prefetch.c).  yb_prefetch_live is set while a
+ * message from the stream, not a spool file, is applied, since a window reads
+ * the stream.  yb_prefetch_rel is the table of the change being applied.
+ * yb_prefetch_safe_rels lists the tables this local transaction has applied
+ * changes to that have no trigger firing in apply: a change to any other table
+ * ends a window, since a trigger can write any row, and a window only decodes
+ * changes of tables it holds the lock and a current map entry of.
+ */
+typedef struct YbPrefetchRelInfo
+{
+	LogicalRepRelId remoteid;
+	Oid			localreloid;
+	bool		read;			/* its UPDATEs and DELETEs read the local row */
+} YbPrefetchRelInfo;
+
+static bool yb_prefetch_live = false;
+static LogicalRepRelMapEntry *yb_prefetch_rel = NULL;
+static List *yb_prefetch_safe_rels = NIL;
 
 static bool yb_can_buffer_xact(void);
 static void yb_start_buffered_xact(void);
