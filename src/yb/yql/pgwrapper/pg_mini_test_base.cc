@@ -47,6 +47,7 @@ DECLARE_int32(client_read_write_timeout_ms);
 DECLARE_int32(history_cutoff_propagation_interval_ms);
 DECLARE_string(pgsql_proxy_bind_address);
 DECLARE_int32(pgsql_proxy_webserver_port);
+DECLARE_int32(replication_factor);
 DECLARE_int32(timestamp_history_retention_interval_sec);
 DECLARE_int32(ysql_num_tablets);
 DECLARE_int32(ysql_num_shards_per_tserver);
@@ -95,6 +96,8 @@ void PgMiniTestBase::SetUp() {
   cluster_->SetPgTServerSelected(kPgTsIndex, host_port);
 
   ASSERT_OK(cluster_->Start(ExtraTServerOptions()));
+  // After the start, which sets it from the number of tservers.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_replication_factor) = ReplicationFactor();
 
   ASSERT_OK(SetupPGCallbacksAndStartPG(pg_port, kPgTsIndex));
   DontVerifyClusterBeforeNextTearDown();

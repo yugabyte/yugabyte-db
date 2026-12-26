@@ -303,7 +303,7 @@ Result<SafeTimeWithSource> MvccManager::WaitForSafeTime(
   }
 }
 
-std::vector<std::shared_ptr<Synchronizer>> MvccManager::ExtractReachedWaiters() {
+std::vector<std::shared_ptr<Synchronizer>> MvccManager::ExtractReachedWaiters() const {
   std::vector<std::shared_ptr<Synchronizer>> result;
   auto extract = [&result](SafeTimeWaiters& waiters, HybridTime safe_time) {
     while (!waiters.empty() && waiters.top().min_allowed <= safe_time) {
@@ -600,8 +600,65 @@ SafeTimeWithSource MvccManager::FollowerSafeTime() const {
   return { queue_.front().hybrid_time.Decremented(), SafeTimeSource::kNextInQueue };
 }
 
-// NO_THREAD_SAFETY_ANALYSIS because this analysis does not work with unique_lock.
+void MvccManager::SetLeaderLeaseProvider(LeaderLeaseProvider provider, MonoDelta pull_interval) {
+  leader_lease_provider_ = std::move(provider);
+  leader_lease_pull_interval_ = pull_interval;
+}
+
 Result<HybridTime> MvccManager::SafeTimeForFollower(
+    HybridTime min_allowed, CoarseTimePoint deadline) const {
+  if (!leader_lease_provider_) {
+    return DoSafeTimeForFollower(min_allowed, deadline);
+  }
+  for (;;) {
+    if (!MaybePullLeaderSafeTime(min_allowed)) {
+      return DoSafeTimeForFollower(min_allowed, deadline);
+    }
+    // Nothing wakes the waiters of a leader whose peers are dormant: pull again after an interval.
+    auto wait_deadline = std::min(deadline, CoarseMonoClock::now() + leader_lease_pull_interval_);
+    auto result = DoSafeTimeForFollower(min_allowed, wait_deadline);
+    if (result.ok() || wait_deadline >= deadline || !result.status().IsTimedOut()) {
+      return result;
+    }
+  }
+}
+
+// NO_THREAD_SAFETY_ANALYSIS because this analysis does not work with unique_lock.
+bool MvccManager::MaybePullLeaderSafeTime(HybridTime min_allowed) const NO_THREAD_SAFETY_ANALYSIS {
+  {
+    std::lock_guard lock(mutex_);
+    if (leader_only_mode_ || closing_) {
+      return false;
+    }
+    auto stale = clock_->Now().AddDelta(-leader_lease_pull_interval_);
+    if (FollowerSafeTime().safe_time >= std::max(min_allowed, stale)) {
+      return false;
+    }
+  }
+  // Outside mutex_: the provider reads Raft state, and Raft calls into MVCC under its locks.
+  auto ht_lease = leader_lease_provider_();
+  if (!ht_lease) {
+    return false;
+  }
+  std::vector<std::shared_ptr<Synchronizer>> waiters;
+  {
+    std::unique_lock lock(mutex_);
+    auto safe_time = DoGetSafeTime(HybridTime::kMin, CoarseTimePoint::max(), *ht_lease, &lock);
+    // Higher if Raft advanced it meanwhile, or if this replica stepped down after the provider
+    // answered and the new leader's safe time arrived. The lease still bounds the new leader's
+    // hybrid times, so taking the max is safe.
+    if (!safe_time.ok() || *safe_time <= propagated_safe_time_) {
+      return true;
+    }
+    propagated_safe_time_ = *safe_time;
+    waiters = ExtractReachedWaiters();
+  }
+  WakeWaiters(waiters);
+  return true;
+}
+
+// NO_THREAD_SAFETY_ANALYSIS because this analysis does not work with unique_lock.
+Result<HybridTime> MvccManager::DoSafeTimeForFollower(
     HybridTime min_allowed, CoarseTimePoint deadline) const NO_THREAD_SAFETY_ANALYSIS {
   std::unique_lock<std::mutex> lock(mutex_);
 

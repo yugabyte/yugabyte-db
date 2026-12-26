@@ -136,6 +136,27 @@ struct LeaseData {
   }
 };
 
+// The leases a leader grants itself by sending a request at now_micros.
+struct LeaderLeaseRequest {
+  int32_t duration_ms;
+  // The leader's copy of the coarse lease. Ends 2ms early: the coarse clock's precision is 1ms, and
+  // it must not outlive the follower's copy.
+  CoarseTimePoint expiration;
+  MicrosTime ht_expiration;
+};
+
+inline LeaderLeaseRequest NewLeaderLeaseRequest(MicrosTime now_micros) {
+  constexpr auto kCoarseClockPrecision = std::chrono::milliseconds(1);
+  auto duration_ms = FLAGS_leader_lease_duration_ms;
+  return LeaderLeaseRequest {
+    .duration_ms = duration_ms,
+    .expiration = CoarseMonoClock::Now() + std::chrono::milliseconds(duration_ms) -
+                  kCoarseClockPrecision * 2,
+    .ht_expiration =
+        now_micros + FLAGS_ht_lease_duration_ms * MonoTime::kMicrosecondsPerMillisecond,
+  };
+}
+
 using CoarseTimeLeaseUpdate = LeaseUpdate<CoarseTimePoint>;
 using CoarseTimeLease = LeaseData<CoarseTimePoint>;
 using PhysicalComponentLeaseUpdate = LeaseUpdate<MicrosTime>;
