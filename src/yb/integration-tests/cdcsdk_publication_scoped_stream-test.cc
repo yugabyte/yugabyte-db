@@ -376,11 +376,11 @@ TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableDuringMasterLeaderChange) {
     std::string evidence;
   };
   const std::vector<LeaderChangeCase> cases = {
-      {"AlterPublicationAddTables::BeforeAwaitingCommit", table2, false /* ddl_commits */,
+      {"AlterPublicationModifyTables::BeforeAwaitingCommit", table2, false /* ddl_commits */,
        true /* report_txn_status */, ""},
-      {"AlterPublicationAddTables::AfterAwaitingCommit", table3, true /* ddl_commits */,
+      {"AlterPublicationModifyTables::AfterAwaitingCommit", table3, true /* ddl_commits */,
        true /* report_txn_status */, ""},
-      {"AlterPublicationAddTables::BeforeAwaitingCommit", table4, false /* ddl_commits */,
+      {"AlterPublicationModifyTables::BeforeAwaitingCommit", table4, false /* ddl_commits */,
        false /* report_txn_status */, "aborted according to the catalog"}};
 
   std::unordered_set<TableId> expected_table_ids = {table1.table_id()};
