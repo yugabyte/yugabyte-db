@@ -122,7 +122,6 @@ DECLARE_bool(flush_rocksdb_on_shutdown);
 DECLARE_bool(pg_client_use_shared_memory);
 DECLARE_bool(rocksdb_disable_compactions);
 DECLARE_bool(use_bootstrap_intent_ht_filter);
-DECLARE_bool(ysql_allow_duplicating_repeatable_read_queries);
 DECLARE_bool(ysql_disable_index_backfill);
 DECLARE_bool(ysql_enable_packed_row);
 DECLARE_bool(ysql_yb_enable_ash);
@@ -1128,8 +1127,9 @@ TEST_F(PgMiniTest, TruncateColocatedBigTable) {
   ASSERT_OK(conn.Execute("insert into t1 values (1)"));
 }
 
-TEST_F_EX(PgMiniTest, BulkCopyWithRestart, PgMiniSmallWriteBufferTest) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_allow_duplicating_repeatable_read_queries) = true;
+TEST_F_EX(PgMiniTest, BulkCopyIntentsCleanup, PgMiniSmallWriteBufferTest) {
+  // Deleting whole intents SST files would hide leaked intents from the check below.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_delete_intents_sst_files) = false;
 
   const std::string kTableName = "key_value";
   auto conn = ASSERT_RESULT(Connect());
@@ -1137,58 +1137,50 @@ TEST_F_EX(PgMiniTest, BulkCopyWithRestart, PgMiniSmallWriteBufferTest) {
       "CREATE TABLE $0 (key INTEGER NOT NULL PRIMARY KEY, value VARCHAR)",
       kTableName));
 
-  TestThreadHolder thread_holder;
   constexpr int kTotalBatches = RegularBuildVsSanitizers(50, 5);
+  constexpr int kBatchesPerAbort = RegularBuildVsSanitizers(5, 1);
   constexpr int kBatchSize = 1000;
   constexpr int kValueSize = 128;
 
-  std::atomic<int> key(0);
+  int key = 0;
+  auto copy_batch = [&conn, &kTableName, &key] {
+    return conn.CopyFromStdin(
+        kTableName,
+        [&key](PGConn::RowMaker<int32_t, std::string_view>& row) {
+          for (int j = 0; j != kBatchSize; ++j) {
+            row(++key, RandomHumanReadableString(kValueSize));
+          }
+        });
+  };
 
-  thread_holder.AddThreadFunctor([this, &kTableName, &stop = thread_holder.stop_flag(), &key] {
-    SetFlagOnExit set_flag(&stop);
-    auto connection = ASSERT_RESULT(Connect());
-
-    auto se = ScopeExit([&key] {
-      LOG(INFO) << "Total keys: " << key;
-    });
-
-    while (!stop.load(std::memory_order_acquire) && key < kBatchSize * kTotalBatches) {
-      ASSERT_OK(connection.CopyFromStdin(
-          kTableName,
-          [&key](PGConn::RowMaker<int32_t, std::string_view>& row) {
-            for (int j = 0; j != kBatchSize; ++j) {
-              row(++key, RandomHumanReadableString(kValueSize));
-            }
-          }));
+  for (int batch = 1; batch <= kTotalBatches; ++batch) {
+    ASSERT_OK(copy_batch());
+    if (batch % kBatchesPerAbort != 0) {
+      continue;
     }
-  });
+    // Abort a batch whose intents are in SST files and no other transaction is running: its
+    // removal must still delete them.
+    ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    ASSERT_OK(copy_batch());
+    for (const auto& peer : ListTabletPeers(cluster_.get(), ListPeersFilter::kAll)) {
+      // An intents flush waits up to intents_flush_max_delay_ms for the regular DB, so flush both.
+      ASSERT_OK(ASSERT_RESULT(peer->shared_tablet())->Flush(
+          tablet::FlushMode::kSync, tablet::FlushFlags::kRegular | tablet::FlushFlags::kIntents,
+          rocksdb::FlushReason::kTestOnly));
+    }
+    ASSERT_OK(conn.RollbackTransaction());
+  }
 
-  thread_holder.AddThread(RestartsThread(cluster_.get(), 5s, &thread_holder.stop_flag()));
-
-  thread_holder.WaitAndStop(120s); // Actually will stop when enough batches were copied
-
-  ASSERT_EQ(key.load(std::memory_order_relaxed), kTotalBatches * kBatchSize);
-
-  LOG(INFO) << "Restarting cluster";
-  ASSERT_OK(RestartCluster());
-
-  ASSERT_OK(WaitFor([this, &key, &kTableName] {
+  ASSERT_OK(WaitFor([this, &conn, &key, &kTableName]() -> Result<bool> {
     auto intents_count = CountIntents(cluster_.get());
     LOG(INFO) << "Intents count: " << intents_count;
-
-    if (intents_count <= 5000) {
+    if (intents_count == 0) {
       return true;
     }
-
-    // We cleanup only transactions that were completely aborted/applied before last replication
-    // happens.
-    // So we could get into situation when intents of the last transactions are not cleaned.
-    // To avoid such scenario in this test we write one more row to allow cleanup.
-    // As the previous connection might have been dead (from the cluster restart), do the insert
-    // from a new connection.
-    auto new_conn = EXPECT_RESULT(Connect());
-    EXPECT_OK(new_conn.ExecuteFormat("INSERT INTO $0 VALUES ($1, '$2')",
-              kTableName, ++key, RandomHumanReadableString(kValueSize)));
+    // Intents of the last transactions are removed only after a later write.
+    RETURN_NOT_OK(conn.ExecuteFormat(
+        "INSERT INTO $0 VALUES ($1, '$2')", kTableName, ++key,
+        RandomHumanReadableString(kValueSize)));
     return false;
   }, 10s * kTimeMultiplier, "Intents cleanup", 200ms));
 }

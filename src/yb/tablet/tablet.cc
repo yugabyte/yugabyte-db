@@ -1668,7 +1668,7 @@ void Tablet::SetCleanupPool(ThreadPool* snapshot_cleanup_pool, rpc::Scheduler* s
 
 void Tablet::CleanupIntentFiles() {
   auto scoped_read_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
-  if (!scoped_read_operation.ok() || state_ != State::kOpen || !FLAGS_delete_intents_sst_files ||
+  if (!scoped_read_operation.ok() || state_ != State::kOpen || !CanDeleteIntentFiles() ||
       !cleanup_intent_files_token_) {
     VLOG_WITH_PREFIX_AND_FUNC(4) << "Skip";
     return;
@@ -1792,12 +1792,12 @@ void Tablet::FlushRegularDbForIntentsFlush() {
       << "Failed to flush the regular DB: " << status;
 }
 
-void Tablet::DoCleanupIntentFiles() {
-  if (metadata_->IsUnderXClusterReplication()) {
-    VLOG_WITH_PREFIX_AND_FUNC(4) << "Exit because of xCluster replication";
-    return;
-  }
+bool Tablet::CanDeleteIntentFiles() const {
+  return FLAGS_delete_intents_sst_files && FLAGS_cleanup_intents_sst_files &&
+         !metadata_->IsUnderXClusterReplication();
+}
 
+void Tablet::DoCleanupIntentFiles() {
   HybridTime best_file_max_ht = HybridTime::kMax;
   OpId best_file_op_id = OpId::Max();
   std::vector<rocksdb::LiveFileMetaData> files;
@@ -1807,7 +1807,7 @@ void Tablet::DoCleanupIntentFiles() {
   // transactions to have time larger than best_file_max_ht by calling
   // transaction_participant_->WaitMinRunningHybridTime outside of ScopedReadOperation.
   bool has_deletions_blocked_by_running_transations = false;
-  while (FLAGS_cleanup_intents_sst_files) {
+  while (CanDeleteIntentFiles()) {
     auto scoped_read_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
     if (!scoped_read_operation.ok()) {
       VLOG_WITH_PREFIX_AND_FUNC(4) << "Failed to acquire scoped read operation";
@@ -3143,13 +3143,17 @@ Status Tablet::RemoveIntentsImpl(
   RETURN_NOT_OK(scoped_read_operation);
 
   rocksdb::WriteBatch intents_write_batch;
-  HybridTime min_running_ht = CHECK_NOTNULL(transaction_participant_)->MinRunningHybridTime();
+  // Removed transactions are no longer running, so the filter skips files holding only their
+  // intents. That is safe only if those files get deleted. A flag or xCluster change between
+  // this removal and the file deletion still leaks the skipped intents.
+  HybridTime file_filter_ht = CanDeleteIntentFiles()
+      ? CHECK_NOTNULL(transaction_participant_)->MinRunningHybridTime() : HybridTime::kMin;
   for (const auto& id : ids) {
     std::optional<docdb::ApplyTransactionState> apply_state;
     for (;;) {
       docdb::RemoveIntentsContext context(id, static_cast<uint8_t>(reason));
       docdb::IntentsWriter writer(
-          apply_state ? apply_state->key : Slice(), min_running_ht, intents_db_.get(), &context);
+          apply_state ? apply_state->key : Slice(), file_filter_ht, intents_db_.get(), &context);
       intents_write_batch.SetDirectWriter(&writer);
       docdb::ConsensusFrontiers frontiers;
       InitFrontiers(data, frontiers);
