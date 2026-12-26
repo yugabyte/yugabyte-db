@@ -1,0 +1,150 @@
+// Copyright (c) YugabyteDB, Inc.
+
+package com.yugabyte.yw.common.rollback;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
+import com.yugabyte.yw.common.ApiUtils;
+import com.yugabyte.yw.common.DeltaEvaluator;
+import com.yugabyte.yw.common.FakeDBApplication;
+import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.NodeDetailsArrayComparator;
+import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.CustomerTask;
+import com.yugabyte.yw.models.TaskInfo;
+import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
+import com.yugabyte.yw.models.helpers.StateTransitionDetails;
+import com.yugabyte.yw.models.helpers.TaskType;
+import java.util.UUID;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.mockito.junit.MockitoJUnitRunner;
+import play.libs.Json;
+
+@RunWith(MockitoJUnitRunner.class)
+public class ReplaceNodeInUniverseRollbackComputerTest extends FakeDBApplication {
+
+  private ReplaceNodeInUniverseRollbackComputer computer;
+  private SettableRuntimeConfigFactory mutableConfigFactory;
+  private Customer customer;
+  private Universe universe;
+
+  @Before
+  public void setUp() {
+    computer = app.injector().instanceOf(ReplaceNodeInUniverseRollbackComputer.class);
+    mutableConfigFactory = app.injector().instanceOf(SettableRuntimeConfigFactory.class);
+    customer = ModelFactory.testCustomer();
+    universe =
+        Universe.saveDetails(
+            ModelFactory.createUniverse(customer.getId()).getUniverseUUID(),
+            ApiUtils.mockUniverseUpdater());
+  }
+
+  private void enableFlag() {
+    mutableConfigFactory
+        .globalRuntimeConf()
+        .setValue("yb.task.allow_replace_node_rollback", "true");
+  }
+
+  private String nodeName() {
+    return universe.getNodes().iterator().next().nodeName;
+  }
+
+  private void seedDelta(boolean rollbackSafe, boolean rollbackSupported) {
+    UniverseDefinitionTaskParams before = universe.getUniverseDetails();
+    UniverseDefinitionTaskParams target =
+        Json.fromJson(Json.toJson(before), UniverseDefinitionTaskParams.class);
+    target.nodeDetailsSet.stream()
+        .filter(n -> n.nodeName.equals(nodeName()))
+        .forEach(n -> n.state = NodeState.ToBeRemoved);
+    var delta = DeltaEvaluator.buildDeltaJsonTree(before, target, new NodeDetailsArrayComparator());
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u ->
+                u.setStateTransitionDetails(
+                    new StateTransitionDetails(rollbackSafe, delta, rollbackSupported)));
+  }
+
+  private RollbackContext contextForFailedReplace() {
+    NodeTaskParams params = new NodeTaskParams();
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.clusters.addAll(universe.getUniverseDetails().clusters);
+    params.nodeDetailsSet = universe.getUniverseDetails().nodeDetailsSet;
+    params.nodeName = nodeName();
+    TaskInfo taskInfo = new TaskInfo(TaskType.ReplaceNodeInUniverse, null);
+    taskInfo.setUuid(UUID.randomUUID());
+    taskInfo.setTaskParams(Json.toJson(params));
+    taskInfo.setOwner("");
+    taskInfo.setTaskState(TaskInfo.State.Failure);
+    taskInfo.save();
+    CustomerTask customerTask =
+        CustomerTask.create(
+            customer,
+            universe.getUniverseUUID(),
+            taskInfo.getUuid(),
+            CustomerTask.TargetType.Node,
+            CustomerTask.TaskType.Replace,
+            params.nodeName);
+    return new RollbackContext(customer, customerTask, taskInfo, Json.toJson(params));
+  }
+
+  private void assertRefused(String message) {
+    PlatformServiceException ex =
+        assertThrows(
+            PlatformServiceException.class, () -> computer.compute(contextForFailedReplace()));
+    assertTrue(ex.getMessage(), ex.getMessage().contains(message));
+  }
+
+  @Test
+  public void testDisabledByDefault() {
+    assertFalse(computer.isEnabled());
+    seedDelta(true, true);
+    assertRefused("not enabled");
+    enableFlag();
+    assertTrue(computer.isEnabled());
+  }
+
+  @Test
+  public void testComputeWhenEnabled() {
+    enableFlag();
+    seedDelta(true, true);
+    RollbackSubmission submission = computer.compute(contextForFailedReplace());
+    assertEquals(TaskType.RollbackReplaceNodeInUniverse, submission.getRollbackTaskType());
+    assertEquals(
+        CustomerTask.TaskType.RollbackReplaceNodeInUniverse, submission.getCustomerTaskType());
+    assertFalse(submission.isSetPreviousTaskUUID());
+    NodeTaskParams params = (NodeTaskParams) submission.getParams();
+    assertEquals(nodeName(), params.nodeName);
+    assertEquals(-1, (int) params.expectedUniverseVersion);
+  }
+
+  @Test
+  public void testRefuseWithoutDelta() {
+    enableFlag();
+    assertRefused("state_transition_details is missing");
+  }
+
+  @Test
+  public void testRefuseWhenUnsafe() {
+    enableFlag();
+    seedDelta(false, true);
+    assertRefused("rollbackSafe=false");
+  }
+
+  @Test
+  public void testRefuseWhenStartedWithoutRollbackSupport() {
+    enableFlag();
+    seedDelta(true, false);
+    assertRefused("started by a YBA version that can't roll it back");
+  }
+}

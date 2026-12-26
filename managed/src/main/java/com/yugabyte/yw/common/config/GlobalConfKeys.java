@@ -2199,6 +2199,15 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " is out of scope.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> allowReplaceNodeRollback =
+      new ConfKeyInfo<>(
+          "yb.task.allow_replace_node_rollback",
+          ScopeType.GLOBAL,
+          "Allow Rollback of Replace Node Tasks",
+          "Allow rolling back a failed replace node task via the task rollback API. Rollback is"
+              + " limited to the window before masters or data move to the new node.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> allowResizeNodeRollback =
       new ConfKeyInfo<>(
           "yb.task.allow_resize_node_rollback",

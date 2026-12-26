@@ -66,7 +66,7 @@ public class RollbackEditUniverse extends EditUniverseTaskBase {
   }
 
   private StateTransitionDetails stateTransitionDetails;
-  private UniverseDefinitionTaskParams before;
+  protected UniverseDefinitionTaskParams before;
   private UniverseDefinitionTaskParams target;
 
   @Inject
@@ -149,7 +149,8 @@ public class RollbackEditUniverse extends EditUniverseTaskBase {
       // Destroy ADDs before clearing blacklist so leftover ADD blacklist entries are not needed for
       // placement safety; survivors may still be blacklisted from the pre-checkpoint ADD blacklist.
       log.info(
-          "RollbackEditUniverse for {}: destroying {} added node(s)",
+          "{} for {}: destroying {} added node(s)",
+          getName(),
           universe.getUniverseUUID(),
           nodesToDestroy.size());
       if (!nodesToDestroy.isEmpty()) {

@@ -678,10 +678,10 @@ public class UniverseTaskBaseTest extends FakeDBApplication {
   @Test
   public void testNoPlacementTaskAllowedOnBrokenUniverse() {
     // PLAT-23213: an allowed placement task would take over the failed task's placement lock and
-    // rollback checkpoint. A failed ReplaceNodeInUniverse has no rerun or rollback of its own, so
-    // its allowed tasks are exactly the broken-universe list.
+    // rollback checkpoint. A failed ReleaseInstanceFromUniverse has no rerun or rollback of its
+    // own, so its allowed tasks are exactly the broken-universe list.
     Set<TaskType> allowedTaskTypes =
-        allowedTasksForFailedTask(TaskType.ReplaceNodeInUniverse).getTaskTypes();
+        allowedTasksForFailedTask(TaskType.ReleaseInstanceFromUniverse).getTaskTypes();
     assertFalse(allowedTaskTypes.isEmpty());
     for (TaskType taskType : allowedTaskTypes) {
       // A placement task's failure freezes the universe; any other task's does not.

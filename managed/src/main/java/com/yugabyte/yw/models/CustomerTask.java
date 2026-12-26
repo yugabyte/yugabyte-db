@@ -194,6 +194,9 @@ public class CustomerTask extends Model {
     @EnumValue("RollbackAddNodeToUniverse")
     RollbackAddNodeToUniverse,
 
+    @EnumValue("RollbackReplaceNodeInUniverse")
+    RollbackReplaceNodeInUniverse,
+
     @EnumValue("GFlagsUpgrade")
     GFlagsUpgrade,
 
@@ -532,6 +535,8 @@ public class CustomerTask extends Model {
           return completed ? "Rolled back edit universe" : "Rolling back edit universe";
         case RollbackAddNodeToUniverse:
           return completed ? "Rolled back add node" : "Rolling back add node";
+        case RollbackReplaceNodeInUniverse:
+          return completed ? "Rolled back replace node" : "Rolling back replace node";
         case SystemdUpgrade:
           return completed ? "Upgraded to Systemd" : "Upgrading to Systemd";
         case GFlagsUpgrade:
