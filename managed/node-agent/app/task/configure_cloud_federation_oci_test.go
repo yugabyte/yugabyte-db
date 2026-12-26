@@ -21,6 +21,7 @@ const (
 	testAudience = "//iam.googleapis.com/projects/1/locations/global/" +
 		"workloadIdentityPools/p/providers/a"
 	testDomain    = "https://idcs-abc123.identity.oraclecloud.com"
+	testRoleArn   = "arn:aws:iam::123456789012:role/r"
 	testHome      = "/home/yugabyte"
 	testBin       = testHome + "/node-agent/pkg/bin/node-agent"
 	testTokenFile = testHome + "/.yugabyte/federation/oci-identity-token.jwt"

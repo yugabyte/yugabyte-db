@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"node-agent/app/federation/ocitoken"
 	"node-agent/app/task/module"
 	pb "node-agent/generated/service"
@@ -95,12 +94,12 @@ func (h *ConfigureCloudFederation) ociRefresherComplete() bool {
 	return timer && service
 }
 
-// setupOciSource sets up an OCI node's identity for GCP and returns the credential file path. The
-// first token is fetched before anything is installed, so a bad identity domain fails the task.
-func (h *ConfigureCloudFederation) setupOciSource(
+// setupOciToken fetches an OCI node's first identity token, installs the refresher that keeps it
+// fresh, and returns the token file. The token is fetched before anything is installed, so a bad
+// identity domain fails the task.
+func (h *ConfigureCloudFederation) setupOciToken(
 	ctx context.Context,
 	fedDir string,
-	audience string,
 ) (string, error) {
 	cfg := h.param.GetOciSource()
 	if err := validateOciSourceInputs(cfg); err != nil {
@@ -136,21 +135,10 @@ func (h *ConfigureCloudFederation) setupOciSource(
 		return "", fmt.Errorf("could not obtain an OCI identity token for federation: %w", err)
 	}
 
-	credsFile := filepath.Join(fedDir, gcpFedCredsFileName)
-	if err := module.InstallFile(
-		ctx,
-		map[string]any{"audience": audience, "token_file": tokenFile},
-		filepath.Join(module.ServerTemplateSubpath, gcpFedCredsOciTemplate),
-		credsFile,
-		fs.FileMode(0600),
-		h.username,
-	); err != nil {
-		return "", err
-	}
 	if err := h.installOciRefresher(ctx, identityDomainURL, tokenFile, fipsEnabled); err != nil {
 		return "", err
 	}
-	return credsFile, nil
+	return tokenFile, nil
 }
 
 // installOciRefresher installs the refresh service and timer in YBC's systemd mode and restarts
