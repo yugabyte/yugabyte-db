@@ -758,6 +758,18 @@ begin_replication_step(void)
 
 	PushActiveSnapshot(GetTransactionSnapshot());
 
+	/*
+	 * YB: left to the tablet, a transaction's read time is the tablet's safe
+	 * time, which an operation still in flight there can hold below this
+	 * worker's previous commit; a write to a row that commit wrote then fails
+	 * as a serialization conflict.  Take it from this node's clock instead,
+	 * which is past that commit.  After the snapshot, because under READ
+	 * COMMITTED taking one resets the read point.  SERIALIZABLE always lets
+	 * the tablet pick it.
+	 */
+	if (IsYugaByteEnabled() && !IsolationIsSerializable())
+		HandleYBStatus(YBCPgEnsureReadPoint());
+
 	MemoryContextSwitchTo(ApplyMessageContext);
 }
 
