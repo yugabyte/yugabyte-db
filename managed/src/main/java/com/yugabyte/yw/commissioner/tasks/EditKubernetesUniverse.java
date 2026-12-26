@@ -20,6 +20,7 @@ import com.google.common.collect.Sets;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UserTaskDetails;
@@ -99,6 +100,7 @@ import play.libs.Json;
 @Abortable
 @Retryable
 @CanRollback
+@PrechecksOnly
 public class EditKubernetesUniverse extends KubernetesTaskBase {
 
   static final int DEFAULT_WAIT_TIME_MS = 10000;
@@ -234,9 +236,6 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
   @Override
   public void run() {
     Throwable th = null;
-    if (maybeRunOnlyPrechecks()) {
-      return;
-    }
     // Recorded before any planning: planning can fail, and a retry reads a missing stage as params
     // from a YBA build without masterMoveStage (see editCluster).
     Cluster paramsPrimaryCluster = taskParams().getPrimaryCluster();

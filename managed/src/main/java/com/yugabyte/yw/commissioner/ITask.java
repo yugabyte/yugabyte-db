@@ -37,6 +37,21 @@ public interface ITask extends Runnable {
     boolean enabled() default true;
   }
 
+  /**
+   * Annotation for a ITask class that can be submitted with params requesting only prechecks.
+   * TaskExecutor calls runOnlyPrechecks() instead of run() only for the top-level task; subtasks
+   * always run normally, even when their params were copied from a parent with the flag set.
+   * Submitting a task without it, with the flag set, is rejected.
+   *
+   * <p>Subclasses inherit it. A subclass whose run() bypasses the precheck path must be annotated
+   * with enabled = false.
+   */
+  @Retention(RetentionPolicy.RUNTIME)
+  @Target(ElementType.TYPE)
+  @interface PrechecksOnly {
+    boolean enabled() default true;
+  }
+
   /** Annotation for task version of a ITask class. */
   @Retention(RetentionPolicy.RUNTIME)
   @Target(ElementType.TYPE)
@@ -67,6 +82,11 @@ public interface ITask extends Runnable {
    */
   default boolean onFailure(TaskInfo taskInfo, Throwable cause) {
     return false;
+  }
+
+  /** Adds and runs the precheck subtasks. Must not lock or modify the target. */
+  default void runOnlyPrechecks() {
+    throw new UnsupportedOperationException(getName() + " doesn't support running only prechecks");
   }
 
   /** Clean up the initialization. */

@@ -54,6 +54,8 @@ X_YBA_API_STREAM_RESPONSE = "x-yba-api-stream-response"
 X_YBA_API_CONDITIONAL_GET = "x-yba-api-conditional-get"
 X_YBA_API_IDEMPOTENT = "x-yba-api-idempotent"
 X_YBA_API_IDEMPOTENCY_KEY = "x-yba-api-idempotency-key"
+X_YBA_API_ADDED_OPTIONAL_PARAM = "x-yba-api-added-optional-param"
+X_YBA_API_AUDIT_PARAM = "x-yba-api-audit-param"
 # The header parameter x-yba-api-idempotent expands to, and what it adds to the responses.
 IDEMPOTENCY_KEY_PARAM_PATH = ("../src/main/resources/openapi/components/parameters/"
                               "IdempotencyKey.yaml")
@@ -75,6 +77,8 @@ X_YBA_API_EXTENSIONS = frozenset([
     X_YBA_API_CONDITIONAL_GET,
     X_YBA_API_IDEMPOTENT,
     X_YBA_API_IDEMPOTENCY_KEY,
+    X_YBA_API_ADDED_OPTIONAL_PARAM,
+    X_YBA_API_AUDIT_PARAM,
 ])
 DEPRECATED_MSG_FMT = "<b style=\"color:#ff0000\">Deprecated since YBA version {}.</b></p>"
 PREVIEW_MSG_FMT = ("<b style=\"color:#FFA500\">WARNING: This is a preview API in YBA version {}"
@@ -269,8 +273,8 @@ def process_visibility_in_schemas_and_properties():
                 add_visibility_desc(schema, visibility)
 
             # process properties
-            if "properties" in schema:
-                for prop_name, prop in schema["properties"].items():
+            for props in schema_property_maps(schema):
+                for prop_name, prop in props.items():
                     if has_visibility(prop, visibility):
                         if X_YBA_API_SINCE not in prop:
                             props_with_errors.append((prop_name, schema_name))
@@ -456,6 +460,18 @@ def has_visibility(obj, visibility):
 # checks if this object has the x-yba-api-visibility defined
 def has_visibility_defined(obj):
     return X_YBA_API_VISIBILITY in obj
+
+
+# returns the property maps of a schema: its own, and those of its inline allOf members. A $ref
+# member is a schema of its own and is processed under its own name.
+def schema_property_maps(schema):
+    maps = []
+    if schema.get("properties"):
+        maps.append(schema["properties"])
+    for entry in schema.get("allOf") or []:
+        if isinstance(entry, dict) and entry.get("properties"):
+            maps.append(entry["properties"])
+    return maps
 
 
 # adds a deprecated or preview message to given obj's description

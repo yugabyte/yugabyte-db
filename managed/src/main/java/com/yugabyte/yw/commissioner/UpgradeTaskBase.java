@@ -328,9 +328,6 @@ public abstract class UpgradeTaskBase extends UniverseDefinitionTaskBase {
       Runnable upgradeLambda,
       @Nullable Consumer<Universe> firstRunTxnCallback,
       Runnable onFailureTask) {
-    if (maybeRunOnlyPrechecks()) {
-      return;
-    }
     // A first try that finds the placement lock already held is taking it over from a failed task
     // (a rerun), which may have changed nodes before this run reserves capacity.
     boolean tookOverFailedLock =

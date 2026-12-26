@@ -4,9 +4,9 @@
 {{^noAudit}}
 {{#additionalDetails}}
 JsonNode additionalDetails = null;
-    if (UniverseEditGFlags.class.isAssignableFrom({{#allParams}}{{#-last}}{{paramName}}{{/-last}}{{/allParams}}.getClass())) {
+    if (UniverseEditGFlags.class.isAssignableFrom({{#bodyParam}}{{paramName}}{{/bodyParam}}.getClass())) {
       additionalDetails =
-          gFlagsAuditHandler.constructGFlagAuditPayload({{auditTargetId}}, (UniverseEditGFlags) {{#allParams}}{{#-last}}{{paramName}}{{/-last}}{{/allParams}});
+          gFlagsAuditHandler.constructGFlagAuditPayload({{auditTargetId}}, (UniverseEditGFlags) {{#bodyParam}}{{paramName}}{{/bodyParam}});
     }
 {{/additionalDetails}}
 {{/noAudit}}
@@ -51,13 +51,19 @@ JsonNode additionalDetails = null;
 {{! Yugabyte modification: add audit logs }}
 {{#vendorExtensions.x-yba-api-audit}}
 {{^noAudit}}
+    JsonNode auditPayload = request.body().asJson();
+{{#allParams}}
+{{#vendorExtensions.x-yba-api-audit-param}}
+    auditPayload = ApiControllerUtils.withAuditParam(auditPayload, "{{baseName}}", {{paramName}});
+{{/vendorExtensions.x-yba-api-audit-param}}
+{{/allParams}}
     auditService()
         .createAuditEntryWithReqBody(
             request,
             Audit.TargetType.{{auditTargetType}},
             {{auditTargetId}},
             Audit.ActionType.{{auditActionType}},
-            request.body().asJson(){{#taskUuid}},
+            auditPayload{{#taskUuid}},
             {{taskUuid}}{{/taskUuid}}{{#additionalDetails}},
             additionalDetails{{/additionalDetails}});
 {{/noAudit}}

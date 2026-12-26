@@ -166,6 +166,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
@@ -196,6 +197,10 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
   // Collector config rewrites queued by queueOtelCollectorConfigRewrite, by node name.
   private final Map<String, NodeDetails> otelRewriteNodes = new LinkedHashMap<>();
   private final Map<String, Boolean> otelRewriteIgnoreErrors = new HashMap<>();
+
+  // Clusters whose on-prem nodes this task reserved. Reservations are keyed only by cluster, so
+  // releasing any other cluster could drop the reservation of a concurrent task.
+  private final Set<UUID> reservedClusterUuids = ConcurrentHashMap.newKeySet();
 
   @Inject
   protected UniverseDefinitionTaskBase(BaseTaskDependencies baseTaskDependencies) {
@@ -624,6 +629,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
                 Map<String, NodeInstance> nodeMap =
                     NodeInstance.reserveNodes(
                         cluster.uuid, onpremAzToNodes, instanceType, checkReserved.get());
+                reservedClusterUuids.add(cluster.uuid);
                 // To avoid subsequent fails if there are different instanceTypes and commit = false
                 checkReserved.set(false);
                 if (commitReservedNodes) {
@@ -641,13 +647,10 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
     }
   }
 
-  /** Release the reserved nodes (if any) from memory. */
+  /** Release the nodes reserved by this task (if any) from memory. */
   public void releaseReservedNodes() {
-    for (Cluster cluster : taskParams().clusters) {
-      if (cluster.userIntent.getAllCloudTypes().contains(CloudType.onprem)) {
-        NodeInstance.releaseReservedNodes(cluster.uuid);
-      }
-    }
+    reservedClusterUuids.forEach(NodeInstance::releaseReservedNodes);
+    reservedClusterUuids.clear();
   }
 
   /** Commit the reserved nodes in memory to database. */
@@ -667,9 +670,9 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
   }
 
   @Override
-  protected boolean maybeRunOnlyPrechecks() {
+  public void runOnlyPrechecks() {
     try {
-      return super.maybeRunOnlyPrechecks();
+      super.runOnlyPrechecks();
     } finally {
       releaseReservedNodes();
     }

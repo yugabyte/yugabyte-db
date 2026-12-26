@@ -7,6 +7,7 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.commissioner.Commissioner;
+import com.yugabyte.yw.common.CustomerTaskManager;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
@@ -190,15 +191,18 @@ public class YbcHandler {
     UUID taskUUID =
         commissioner.submit(
             isK8s ? TaskType.UpgradeKubernetesYbcGFlags : TaskType.UpgradeYbcGFlags, taskParams);
+    CustomerTask.TaskType customerTaskType =
+        isK8s
+            ? CustomerTask.TaskType.UpgradeKubernetesYbcGFlags
+            : CustomerTask.TaskType.UpgradeYbcGFlags;
     CustomerTask.create(
         customer,
         universeUUID,
         taskUUID,
         CustomerTask.TargetType.Universe,
-        isK8s
-            ? CustomerTask.TaskType.UpgradeKubernetesYbcGFlags
-            : CustomerTask.TaskType.UpgradeYbcGFlags,
-        universe.getName());
+        customerTaskType,
+        universe.getName(),
+        CustomerTaskManager.getCustomTaskName(customerTaskType, taskParams, null));
     return taskUUID;
   }
 
@@ -212,15 +216,18 @@ public class YbcHandler {
         commissioner.submit(
             isK8s ? TaskType.UpdateK8sYbcThrottleFlags : TaskType.UpdateYbcThrottleFlags,
             taskParams);
+    CustomerTask.TaskType customerTaskType =
+        isK8s
+            ? CustomerTask.TaskType.UpdateK8sYbcThrottleFlags
+            : CustomerTask.TaskType.UpdateYbcThrottleFlags;
     CustomerTask.create(
         customer,
         universeUUID,
         taskUUID,
         CustomerTask.TargetType.Universe,
-        isK8s
-            ? CustomerTask.TaskType.UpdateK8sYbcThrottleFlags
-            : CustomerTask.TaskType.UpdateYbcThrottleFlags,
-        universe.getName());
+        customerTaskType,
+        universe.getName(),
+        CustomerTaskManager.getCustomTaskName(customerTaskType, taskParams, null));
     return taskUUID;
   }
 }
