@@ -145,12 +145,11 @@ ERROR:  new row violates row-level security policy for table "rls_test_permissiv
 SET ROLE regress_s1;
 -- With both internal and hook policies, restrictive
 EXPLAIN (costs off) SELECT * FROM rls_test_restrictive;
-                QUERY PLAN                 
--------------------------------------------
+                            QUERY PLAN                            
+------------------------------------------------------------------
  Seq Scan on rls_test_restrictive
-   Storage Filter: ((data % 2) = 0)
-   Filter: ("current_user"() = supervisor)
-(3 rows)
+   Filter: (("current_user"() = supervisor) AND ((data % 2) = 0))
+(2 rows)
 
 SELECT * FROM rls_test_restrictive;
   username  | supervisor | data 

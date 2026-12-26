@@ -21,6 +21,8 @@
  */
 #include "postgres.h"
 
+#include <limits.h>
+
 #include "access/htup_details.h"
 #include "access/relation.h"
 #include "catalog/pg_am_d.h"
@@ -359,12 +361,25 @@ is_index_only_attribute_nums(List *colrefs, IndexOptInfo *indexinfo,
 }
 
 /*
+ * Where a scan clause is evaluated. Index filters run before table filters,
+ * which run before local filters.
+ */
+typedef enum YbFilterStage
+{
+	YB_FILTER_STAGE_INDEX,
+	YB_FILTER_STAGE_TABLE,
+	YB_FILTER_STAGE_LOCAL,
+	YB_NUM_FILTER_STAGES
+} YbFilterStage;
+
+/*
  * yb_extract_pushdown_quals
  *	  Distribute the clauses of a RestrictInfo list, as the actual clauses or
  *	  as the RestrictInfos ('actual_clauses'),
  * 	  between three groups:
- *	  - local_quals - conditions not eligible for pushdown. They are evaluated
- *	  on the Postgres side on the rows fetched from DocDB;
+ *	  - local_quals - conditions not eligible for pushdown, and pushable
+ *	  conditions held back by the security_level rule below. They are
+ *	  evaluated on the Postgres side on the rows fetched from DocDB;
  *	  - rel_remote_quals - conditions to pushdown with the request to the main
  *	  scanned relation. In the case of sequential scan or index only scan
  *	  the DocDB table or DocDB index respectively is the main (and only)
@@ -379,6 +394,15 @@ is_index_only_attribute_nums(List *colrefs, IndexOptInfo *indexinfo,
  *	  idx_colrefs may be NULL if the indexinfo is NULL.
  *    - relid is the OID of the relation being scanned.
  *
+ * A clause goes to the earliest stage that can evaluate it, except that a
+ * non-leakproof clause moves to the last later stage holding a clause of lower
+ * security_level, such as a row-level security policy qual that cannot be
+ * pushed down. So a pushable clause can land in local_quals, and a clause the
+ * index covers can land in rel_remote_quals.
+ *
+ * Callers that build plan quals must pass the list sorted by
+ * order_qual_clauses; only group membership is independent of the input order.
+ *
  * Note - If you are modifying this function, consider changing
  * function yb_extract_pushdown_clauses_from_index_predicate as well.
  */
@@ -391,19 +415,38 @@ yb_extract_pushdown_quals(List *restrictinfo_list,
 						  List **idx_colrefs, Oid relid,
 						  Bitmapset *non_pushable_attnums)
 {
+	int			nclauses = list_length(restrictinfo_list);
+	YbFilterStage *stages;
+	List	  **clause_colrefs;
+	Index		min_security[YB_NUM_FILTER_STAGES];
 	ListCell   *lc;
+	int			i;
 
+	if (nclauses == 0)
+		return;
+
+	stages = palloc(nclauses * sizeof(YbFilterStage));
+	clause_colrefs = palloc0(nclauses * sizeof(List *));
+	for (int g = 0; g < YB_NUM_FILTER_STAGES; g++)
+		min_security[g] = UINT_MAX;
+
+	/* Pass 1: assign each clause a stage by pushability. */
+	i = 0;
 	foreach(lc, restrictinfo_list)
 	{
 		RestrictInfo *ri = lfirst_node(RestrictInfo, lc);
-		Node	   *qual = actual_clauses ? (Node *) ri->clause : (Node *) ri;
 		List	   *colrefs = NIL;
+		bool		pushable;
+		YbFilterStage stage;
 
 		/* ignore pseudoconstants */
 		if (ri->pseudoconstant)
+		{
+			stages[i++] = YB_NUM_FILTER_STAGES;
 			continue;
+		}
 
-		bool		pushable = YbCanPushdownExpr(ri->clause, &colrefs, relid);
+		pushable = YbCanPushdownExpr(ri->clause, &colrefs, relid);
 
 		/*
 		 * If clause was found pushable before, that shouldn't change.
@@ -434,7 +477,7 @@ yb_extract_pushdown_quals(List *restrictinfo_list,
 		}
 
 		if (!pushable)
-			*local_quals = lappend(*local_quals, qual);
+			stage = YB_FILTER_STAGE_LOCAL;
 		/*
 		 * If there are both main and secondary (index) relations,
 		 * determine one to pushdown the condition. It is more efficient
@@ -443,16 +486,68 @@ yb_extract_pushdown_quals(List *restrictinfo_list,
 		 */
 		else if (indexinfo == NULL ||
 				 !is_index_only_attribute_nums(colrefs, indexinfo, bitmapindex))
-		{
-			*rel_colrefs = list_concat(*rel_colrefs, colrefs);
-			*rel_remote_quals = lappend(*rel_remote_quals, qual);
-		}
+			stage = YB_FILTER_STAGE_TABLE;
 		else
-		{
-			*idx_colrefs = list_concat(*idx_colrefs, colrefs);
-			*idx_remote_quals = lappend(*idx_remote_quals, qual);
-		}
+			stage = YB_FILTER_STAGE_INDEX;
+
+		stages[i] = stage;
+		clause_colrefs[i] = colrefs;
+		min_security[stage] = Min(min_security[stage], ri->security_level);
+		i++;
 	}
+
+	/*
+	 * Pass 2: a non-leakproof clause must not run before a clause of lower
+	 * security_level, such as a row-level security policy qual (see
+	 * order_qual_clauses). The stages run in order, so move such a clause to
+	 * the last later stage that holds a lower-level clause.
+	 */
+	i = 0;
+	foreach(lc, restrictinfo_list)
+	{
+		RestrictInfo *ri = lfirst_node(RestrictInfo, lc);
+		Node	   *qual = actual_clauses ? (Node *) ri->clause : (Node *) ri;
+		YbFilterStage stage = stages[i];
+
+		if (stage == YB_NUM_FILTER_STAGES)
+		{
+			i++;
+			continue;
+		}
+
+		if (!ri->leakproof)
+		{
+			for (int s = YB_NUM_FILTER_STAGES - 1; s > stage; s--)
+			{
+				if (min_security[s] < ri->security_level)
+				{
+					stage = s;
+					break;
+				}
+			}
+		}
+
+		switch (stage)
+		{
+			case YB_FILTER_STAGE_INDEX:
+				*idx_colrefs = list_concat(*idx_colrefs, clause_colrefs[i]);
+				*idx_remote_quals = lappend(*idx_remote_quals, qual);
+				break;
+			case YB_FILTER_STAGE_TABLE:
+				*rel_colrefs = list_concat(*rel_colrefs, clause_colrefs[i]);
+				*rel_remote_quals = lappend(*rel_remote_quals, qual);
+				break;
+			case YB_FILTER_STAGE_LOCAL:
+				*local_quals = lappend(*local_quals, qual);
+				break;
+			default:
+				pg_unreachable();
+		}
+		i++;
+	}
+
+	pfree(stages);
+	pfree(clause_colrefs);
 }
 
 /*
