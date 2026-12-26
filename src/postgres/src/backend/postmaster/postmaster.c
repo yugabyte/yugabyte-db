@@ -2822,7 +2822,7 @@ process_pm_child_exit(void)
  *   - Has no asynchronous I/O in progress.
  *
  * Returns true if the process was successfully cleaned up.
- * Returns false without modifying any shared state, if it cannot be cleaned up.
+ * Returns false if it cannot be cleaned up and restart is required.
  */
 static bool
 YbCleanupKilledProcess(PGPROC *proc)
@@ -2861,38 +2861,55 @@ YbCleanupKilledProcess(PGPROC *proc)
 		return false;
 	}
 
-	KilledProcToClean = proc;
+	MemoryContext oldcontext = CurrentMemoryContext;
+	bool result = true;
+	/*
+	 * The cleanup steps below aquire lightweight locks. Postmaster is allowed
+	 * to do that, but it isn't allowed to wait for a lock held by another
+	 * process. Attempt to wait on a lock would raise an error, which is
+	 * interpreted as an unsuccessful cleanup.
+	 */
+	PG_TRY();
+	{
+		/* From InitProcessPhase2 */
+		ProcArrayRemove(proc, InvalidTransactionId);
 
-	/* From InitProcessPhase2 */
-	ProcArrayRemove(proc, InvalidTransactionId);
+		/* From ProcSignalInit */
+		YbCleanupProcSignalStateForProc(proc);
 
-	/* From ProcSignalInit */
-	YbCleanupProcSignalStateForProc(proc);
+		/* From SharedInvalBackendInit */
+		YbCleanupInvalidationStateForProc(proc);
 
-	/* From SharedInvalBackendInit */
-	YbCleanupInvalidationStateForProc(proc);
+		/* From Exec_ListenPreCommit */
+		YbCleanupListenStateForProc(proc);
 
-	/* From Exec_ListenPreCommit */
-	YbCleanupListenStateForProc(proc);
+		/* From ProcKill */
+		ReplicationSlotCleanupForProc(proc, false);
+		SyncRepCleanupAtProcExit(proc);
+		YbWaitLSNCleanupForProc(GetNumberFromPGProc(proc));
+		YbConditionVariableCancelSleepForProc(proc);
 
-	/* From ProcKill */
-	ReplicationSlotCleanupForProc(proc, false);
-	SyncRepCleanupAtProcExit(proc);
-	YbWaitLSNCleanupForProc(GetNumberFromPGProc(proc));
-	YbConditionVariableCancelSleepForProc(proc);
+		DisownLatchOnBehalfOfPid(&proc->procLatch, proc->pid);
 
-	DisownLatchOnBehalfOfPid(&proc->procLatch, proc->pid);
+		/* From ProcKill: mark the proc no longer in use */
+		proc->pid = 0;
+		proc->vxid.procNumber = INVALID_PROC_NUMBER;
+		proc->vxid.lxid = InvalidTransactionId;
 
-	/* From ProcKill: mark the proc no longer in use */
-	proc->pid = 0;
-	proc->vxid.procNumber = INVALID_PROC_NUMBER;
-	proc->vxid.lxid = InvalidTransactionId;
+		YbReleaseProcToFreeList(proc, NULL, false,
+								proc->lockGroupLeader == NULL);
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(oldcontext);
+		EmitErrorReport();
+		FlushErrorState();
+		LWLockReleaseAll();
+		result = false;
+	}
+	PG_END_TRY();
 
-	YbReleaseProcToFreeList(proc, NULL, false,
-							proc->lockGroupLeader == NULL);
-
-	KilledProcToClean = NULL;
-	return true;
+	return result;
 }
 
 /*
