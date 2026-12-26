@@ -59,8 +59,12 @@
 #include "utils/syscache.h"
 
 /* YB includes */
+#include "access/genam.h"
+#include "catalog/pg_db_role_setting.h"
 #include "pg_yb_utils.h"
+#include "utils/array.h"
 #include "utils/catcache.h"
+#include "utils/fmgroids.h"
 
 /*
  * Options that can be specified by the user in CREATE/ALTER SUBSCRIPTION
@@ -147,7 +151,8 @@ static void CheckAlterSubOption(Subscription *sub, const char *option,
 								bool slot_needs_update, bool isTopLevel);
 
 /* YB declarations */
-static void yb_warn_of_partial_copy(Oid relid, char state);
+static void yb_warn_of_partial_copy(Oid relid, char state, Oid subowner);
+static bool yb_sync_worker_fast_path(Oid subowner);
 
 
 /*
@@ -1393,13 +1398,13 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 		}
 
 		/*
-		 * YB: warn once the removed tables' sync workers have stopped, so
-		 * that no batch commits after the check.
+		 * YB: warn before the slot drops, which an error can't roll back.
 		 */
 		if (IsYugaByteEnabled())
 		{
 			foreach_ptr(SubRemoveRels, yb_rel, sub_remove_rels)
-				yb_warn_of_partial_copy(yb_rel->relid, yb_rel->state);
+				yb_warn_of_partial_copy(yb_rel->relid, yb_rel->state,
+										sub->owner);
 		}
 
 		/*
@@ -2789,7 +2794,7 @@ DropSubscription(DropSubscriptionStmt *stmt, bool isTopLevel)
 			continue;
 
 		if (IsYugaByteEnabled())
-			yb_warn_of_partial_copy(relid, rstate->state);
+			yb_warn_of_partial_copy(relid, rstate->state, subowner);
 
 		/*
 		 * Drop the tablesync's origin tracking if exists.
@@ -3918,16 +3923,89 @@ defGetStreamingMode(DefElem *def)
 /*
  * YB: A table leaving its subscription in DATASYNC keeps the rows its
  * fast-path copy had committed; only a retry of that copy would have removed
- * them.
+ * them.  Rows committed after the command's snapshot, such as by a sync worker
+ * still copying on another node, get no warning.
  */
 static void
-yb_warn_of_partial_copy(Oid relid, char state)
+yb_warn_of_partial_copy(Oid relid, char state, Oid subowner)
 {
-	if (yb_tablesync_fast_path && state == SUBREL_STATE_DATASYNC &&
+	if (state == SUBREL_STATE_DATASYNC &&
+		yb_sync_worker_fast_path(subowner) &&
 		yb_logicalrep_table_has_rows(relid))
 		ereport(WARNING,
 				(errmsg("table \"%s.%s\" keeps the rows of an unfinished initial copy",
 						get_namespace_name(get_rel_namespace(relid)),
 						get_rel_name(relid)),
 				 errhint("Truncate the table before copying into it again.")));
+}
+
+/*
+ * YB: yb_tablesync_fast_path as the subscription's sync worker reads it: from
+ * the settings of this database and the subscription owner, in the order
+ * process_settings() applies them, else from this node's configuration.  This
+ * session's own value can differ, through a SET, another role, or an ALTER
+ * ... SET made after it connected.  A worker on a node configured otherwise
+ * can still differ.
+ */
+static bool
+yb_sync_worker_fast_path(Oid subowner)
+{
+	const Oid	settings[][2] = {
+		{MyDatabaseId, subowner},
+		{InvalidOid, subowner},
+		{MyDatabaseId, InvalidOid},
+		{InvalidOid, InvalidOid},
+	};
+	Relation	relsetting;
+	bool		found = false;
+	bool		result = false;
+
+	relsetting = table_open(DbRoleSettingRelationId, AccessShareLock);
+	for (int i = 0; i < lengthof(settings) && !found; i++)
+	{
+		ScanKeyData keys[2];
+		SysScanDesc scan;
+		HeapTuple	tup;
+
+		ScanKeyInit(&keys[0], Anum_pg_db_role_setting_setdatabase,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(settings[i][0]));
+		ScanKeyInit(&keys[1], Anum_pg_db_role_setting_setrole,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(settings[i][1]));
+		scan = systable_beginscan(relsetting, DbRoleSettingDatidRolidIndexId,
+								  true, NULL, 2, keys);
+		while (!found && HeapTupleIsValid(tup = systable_getnext(scan)))
+		{
+			Datum		datum;
+			bool		isnull;
+			List	   *names;
+			List	   *values;
+			ListCell   *lc1;
+			ListCell   *lc2;
+
+			datum = heap_getattr(tup, Anum_pg_db_role_setting_setconfig,
+								 RelationGetDescr(relsetting), &isnull);
+			if (isnull)
+				continue;
+
+			TransformGUCArray(DatumGetArrayTypeP(datum), &names, &values);
+			forboth(lc1, names, lc2, values)
+			{
+				if (pg_strcasecmp(lfirst(lc1),
+								  "yb_tablesync_fast_path") == 0)
+				{
+					found = parse_bool(lfirst(lc2), &result);
+					break;
+				}
+			}
+		}
+		systable_endscan(scan);
+	}
+	table_close(relsetting, AccessShareLock);
+
+	if (!found)
+		(void) parse_bool(GetConfigOptionResetString("yb_tablesync_fast_path"),
+						  &result);
+	return result;
 }

@@ -1025,7 +1025,8 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   /**
    * DROP SUBSCRIPTION and REFRESH PUBLICATION warn when a table leaves with
    * the rows of an unfinished copy.  A long wal_retrieve_retry_interval keeps
-   * the failed copy from being retried, so its rows stay.
+   * the failed copy from being retried, so its rows stay.  They warn by the
+   * sync worker's yb_tablesync_fast_path, not by the session's.
    */
   @Test
   public void testPartialCopyWarnings() throws Exception {
@@ -1043,6 +1044,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
 
     try (Statement pub = pubConn.createStatement();
          Statement sub = subConn.createStatement()) {
+      sub.execute("SET yb_tablesync_fast_path = off");
       pub.execute("ALTER PUBLICATION " + PUB_NAME + " DROP TABLE t");
       sub.execute("ALTER SUBSCRIPTION " + SUB_NAME + " REFRESH PUBLICATION");
       assertTrue("REFRESH must warn about t",
