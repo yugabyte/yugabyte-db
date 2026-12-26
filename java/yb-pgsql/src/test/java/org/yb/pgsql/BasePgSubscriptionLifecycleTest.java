@@ -38,7 +38,7 @@ public abstract class BasePgSubscriptionLifecycleTest extends BasePgSQLTest {
   /**
    * Whether the clusters run with yb_enable_read_committed_isolation.  It is off by default, but
    * yugabyted and YugabyteDB Anywhere turn it on.  With it off, the apply worker's READ COMMITTED
-   * transactions run at REPEATABLE READ; a few classes override this to keep that covered.
+   * transactions run at REPEATABLE READ; the classes that override this keep that covered.
    */
   protected boolean enableReadCommitted() {
     return true;

@@ -822,9 +822,6 @@ StartupReplicationOrigin(void)
 	already_started = true;
 #endif
 
-	if (max_active_replication_origins == 0)
-		return;
-
 	/*
 	 * YB: nothing to recover; see CheckPointReplicationOrigin.  Remove a file
 	 * an older binary wrote, so a rollback to it cannot load stale progress
@@ -838,6 +835,9 @@ StartupReplicationOrigin(void)
 					 errmsg("could not remove file \"%s\": %m", path)));
 		return;
 	}
+
+	if (max_active_replication_origins == 0)
+		return;
 
 	INIT_CRC32C(crc);
 
