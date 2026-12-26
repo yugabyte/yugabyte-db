@@ -233,7 +233,7 @@ TEST_F(EnableDisableTest, TestEnableDisableFirstOpSlowMode) {
   ASSERT_OK(conn.Execute("INSERT INTO test VALUES ('1', '3', 'a')"));
   ASSERT_OK(conn.Execute("INSERT INTO test VALUES ('2', '4', 'a')"));
 
-  // Start a snapshot txn with higher priority and update row2
+  // Start a snapshot txn and update row2
   auto conn1 = ASSERT_RESULT(cluster_->ConnectToDB());
   ASSERT_OK(conn1.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
   ASSERT_OK(conn1.Fetch("SELECT * FROM test WHERE h = '2' AND r = '4' FOR UPDATE"));

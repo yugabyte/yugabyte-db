@@ -266,14 +266,14 @@ class PgExplicitRowLockingTest : public PgMiscConflictsTest {
 
   // Helper function to check that error message in batched and non batched mode matches.
   Status CheckRowLockErrorMessage(
-      PGConn& conn, PGConn& low_pri_conn,
+      PGConn& conn, PGConn& aux_conn,
       std::string_view table_name, const std::string& lock_query) {
     static const auto kErrorPattern = "could not obtain lock on row in relation \"$0\""s;
 
     auto row_locker =
-        [&low_pri_conn, &lock_query](size_t batch_size) mutable -> Result<std::string> {
-          RETURN_NOT_OK(SetExplicitRowLockingBatchSize(low_pri_conn, batch_size));
-          return TryLockRowWithFailure(low_pri_conn, lock_query);
+        [&aux_conn, &lock_query](size_t batch_size) mutable -> Result<std::string> {
+          RETURN_NOT_OK(SetExplicitRowLockingBatchSize(aux_conn, batch_size));
+          return TryLockRowWithFailure(aux_conn, lock_query);
         };
     RETURN_NOT_OK(conn.StartTransaction(IsolationLevel::READ_COMMITTED));
     RETURN_NOT_OK(conn.Fetch(Format("SELECT * FROM $0 WHERE k = 1 FOR UPDATE", table_name)));
@@ -311,11 +311,11 @@ INSTANTIATE_TEST_SUITE_P(
 // row locking match and both contains expected table name.
 TEST_P(PgExplicitRowLockingTest, ExplicitRowLockingSingleTableErrorMessage) {
   auto conn = ASSERT_RESULT(Connect());
-  auto low_pri_conn = ASSERT_RESULT(Connect());
+  auto aux_conn = ASSERT_RESULT(Connect());
   ASSERT_OK(CreateKVTableWithValues(conn, kTableName_1));
 
   ASSERT_OK(CheckRowLockErrorMessage(
-      conn, low_pri_conn, kTableName_1,
+      conn, aux_conn, kTableName_1,
       Format("SELECT * FROM $0 WHERE k = 1 FOR SHARE NOWAIT", kTableName_1)));
 }
 
@@ -323,15 +323,15 @@ TEST_P(PgExplicitRowLockingTest, ExplicitRowLockingSingleTableErrorMessage) {
 // row locking match and both contains expected table name.
 TEST_P(PgExplicitRowLockingTest, ExplicitRowLockingMultipleTablesErrorMessage) {
   auto conn = ASSERT_RESULT(Connect());
-  auto low_pri_conn = ASSERT_RESULT(Connect());
+  auto aux_conn = ASSERT_RESULT(Connect());
   ASSERT_OK(CreateKVTableWithValues(conn, kTableName_1));
   ASSERT_OK(CreateKVTableWithValues(conn, kTableName_2));
 
   const auto lock_query = Format(
       "SELECT * FROM $0 INNER JOIN $1 ON $0.k = $1.k WHERE $0.k = 1 FOR SHARE NOWAIT",
       kTableName_1, kTableName_2);
-  ASSERT_OK(CheckRowLockErrorMessage(conn, low_pri_conn, kTableName_1, lock_query));
-  ASSERT_OK(CheckRowLockErrorMessage(conn, low_pri_conn, kTableName_2, lock_query));
+  ASSERT_OK(CheckRowLockErrorMessage(conn, aux_conn, kTableName_1, lock_query));
+  ASSERT_OK(CheckRowLockErrorMessage(conn, aux_conn, kTableName_2, lock_query));
 }
 
 } // namespace yb::pgwrapper
