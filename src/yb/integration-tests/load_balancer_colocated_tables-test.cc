@@ -30,6 +30,8 @@
 #include "yb/integration-tests/mini_cluster.h"
 #include "yb/integration-tests/yb_table_test_base.h"
 
+#include "yb/master/master_defaults.h"
+
 #include "yb/tools/yb-admin_client.h"
 
 #include "yb/util/backoff_waiter.h"
@@ -47,7 +49,10 @@ namespace yb {
 namespace integration_tests {
 
 const auto kDefaultTimeout = 30000ms;
-constexpr int kNumTables = 3;
+// Each test table and the LISTEN/NOTIFY notifications table has one tablet. kNumTables + 1 must be
+// divisible by three: otherwise a globally balanced zone can still have a tserver with no test
+// tablet.
+constexpr int kNumTables = 5;
 constexpr int kMovesPerTable = 1;
 constexpr int kNumSystemTablets = 6;
 
@@ -82,11 +87,17 @@ class LoadBalancerColocatedTablesTest : public YBTableTestBase {
     // System tablets such as those from the transactions table and advisory lock table.
     opts->extra_master_flags.push_back("--TEST_system_table_num_tablets="
                                        + std::to_string(kNumSystemTablets));
-    // Auto analyze and LISTEN/NOTIFY each add a single-tablet table outside
-    // TEST_system_table_num_tablets, so the zone's load is no longer divisible by three.
+    // Auto analyze adds a single-tablet table outside TEST_system_table_num_tablets, so the zone's
+    // load is no longer divisible by three.
     opts->extra_master_flags.push_back("--ysql_enable_auto_analyze_infra=false");
     opts->extra_tserver_flags.push_back("--ysql_enable_auto_analyze_infra=false");
-    opts->extra_master_flags.push_back("--ysql_yb_enable_listen_notify=false");
+  }
+
+  // The bootstrap runs asynchronously. Wait for it so that its DDLs do not overlap CreateTables(),
+  // and so that its tablet cannot change the zone's load after balancing completes.
+  void BeforeCreateTable() override {
+    ASSERT_OK(pgwrapper::WaitForListenNotifyBootstrap(
+        [this] { return ConnectToDB(master::kYbSystemDbName); }));
   }
 
   virtual void CreateTables() {
@@ -170,21 +181,21 @@ class LoadBalancerColocatedTablesTest : public YBTableTestBase {
     WaitForLoadBalanceCompletion(yb::IsTsan() ? base_timeout * 5 : base_timeout);
 
     // Assert that each table is balanced, and that we are globally balanced (Before global load
-    // balancing, colocated parent tablets would not move) - Each colocated database or tablegroup
-    // should have its tablet on a different TS in z0.
+    // balancing, colocated parent tablets would not move) - Each TS in z0 should have the tablet of
+    // at least one colocated database or tablegroup.
     const std::vector<uint32_t> z0_tserver_loads =
         ASSERT_RESULT(GetTserverLoads(/* ts_idxs */ {0, 3, 4}));
     ASSERT_TRUE(AreLoadsBalanced(z0_tserver_loads));
-    ASSERT_EQ(z0_tserver_loads[0], 1);
-    ASSERT_EQ(z0_tserver_loads[1], 1);
-    ASSERT_EQ(z0_tserver_loads[2], 1);
+    ASSERT_GE(z0_tserver_loads[0], 1);
+    ASSERT_GE(z0_tserver_loads[1], 1);
+    ASSERT_GE(z0_tserver_loads[2], 1);
   }
 };
 
 // See issue #4871 about the disable in TSAN.
 TEST_F(LoadBalancerColocatedTablesTest,
        YB_DISABLE_TEST_IN_TSAN(GlobalLoadBalancingWithColocatedTables)) {
-  // Start with 3 colocated databases with one table each, so 3 tablets in total.
+  // Start with 5 colocated databases with one table each, so 5 tablets in total.
   TestGlobalLoadBalancingWithColocatedTables();
 }
 
@@ -242,7 +253,7 @@ class LoadBalancerTablegroupsTest : public LoadBalancerColocatedTablesTest {
 };
 
 TEST_F(LoadBalancerTablegroupsTest, GlobalLoadBalancingWithTablegroups) {
-  // Start with 3 tables, 1 table per tablegroup.
+  // Start with 5 tables, 1 table per tablegroup.
   TestGlobalLoadBalancingWithColocatedTables();
 }
 
@@ -301,7 +312,7 @@ class LoadBalancerLegacyColocatedDBColocatedTablesTest : public LoadBalancerColo
 
 TEST_F(LoadBalancerLegacyColocatedDBColocatedTablesTest,
        GlobalLoadBalancingWithLegacyColocatedDBColocatedTables) {
-  // Start with 3 legacy colocated databases with one table each, so 3 tablets in total.
+  // Start with 5 legacy colocated databases with one table each, so 5 tablets in total.
   TestGlobalLoadBalancingWithColocatedTables();
 }
 
