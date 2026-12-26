@@ -2,8 +2,8 @@
 title: YugabyteDB Aeon REST API
 headerTitle: YugabyteDB Aeon REST API
 linkTitle: REST API
-description: REST API YugabyteDB Aeon.
-headcontent: Manage YugabyteDB Aeon accounts and deployments using the REST API
+description: Distributed Postgres REST API YugabyteDB Aeon.
+headcontent: Manage Distributed Postgres deployments using the REST API
 menu:
   stable_yugabyte-cloud:
     parent: managed-automation
@@ -12,7 +12,7 @@ menu:
 type: docs
 ---
 
-The YugabyteDB Aeon REST API allows you to deploy and manage your database clusters in YugabyteDB Aeon programmatically. Some examples of what you can accomplish using this API include:
+The YugabyteDB Aeon REST API allows you to deploy and manage your Distributed Postgres clusters in YugabyteDB Aeon programmatically. Some examples of what you can accomplish using this API include:
 
 - Deploy and manage clusters
 - Deploy and manage read replicas
@@ -21,7 +21,7 @@ The YugabyteDB Aeon REST API allows you to deploy and manage your database clust
 - Change backup and maintenance schedules
 - Configure monitoring and alerts
 
-## Use the Aeon API with an AI coding agent
+## Use the API with an AI coding agent
 
 If an AI coding agent (such as Claude Code, Cursor, or Codex) calls this API for you, install the official [aeon-api skill](https://github.com/yugabyte/yugabytedb-skills/tree/main/skills/aeon-api) first. The skill supplies cluster, network, and backup calls, so the agent makes fewer errors.
 
@@ -33,7 +33,11 @@ npx skills add yugabyte/yugabytedb-skills -s aeon-api
 
 For more information, see the [yugabytedb-skills](https://github.com/yugabyte/yugabytedb-skills) repository.
 
+{{< tip title="Serverles Postgres MCP server" >}}
+
 To manage Serverless Postgres clusters, branches, and endpoints without writing API calls, connect the [AMP MCP Server](../../serverless/mcp-server-amp/). The server calls the Serverless Postgres APIs for you.
+
+{{< /tip >}}
 
 {{< sections/2-boxes >}}
   {{< sections/bottom-image-box
