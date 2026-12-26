@@ -444,6 +444,21 @@ flagInhIndexes(Archive *fout, TableInfo tblinfo[], int numTables)
 			addObjectDependency(&attachinfo->dobj,
 								parentidx->indextable->dobj.dumpId);
 
+			/*
+			 * YB: also depend on every table above the parent.  The ATTACH
+			 * that completes the parent index marks it valid, and then goes
+			 * up the partition tree with an AccessExclusiveLock on each
+			 * table (validatePartitionedIndex).  A foreign key or trigger on
+			 * an upper table locks the tree downwards, so the two can
+			 * deadlock if a parallel restore runs them together.
+			 */
+			for (TableInfo *yb_tbl = parentidx->indextable;
+				 yb_tbl->ispartition && yb_tbl->numParents > 0;)
+			{
+				yb_tbl = yb_tbl->parents[0];
+				addObjectDependency(&attachinfo->dobj, yb_tbl->dobj.dumpId);
+			}
+
 			/* keep track of the list of partitions in the parent index */
 			simple_ptr_list_append(&parentidx->partattaches, &attachinfo->dobj);
 		}

@@ -30,6 +30,7 @@ static void AddAcl(PQExpBuffer aclbuf, const char *keyword,
 				   const char *subname);
 
 static void YBDropDuplicateStr(const char **str1, const char **str2);
+static void ybAppendIndent(PQExpBuffer buf, int depth);
 
 /*
  * Sanitize a string to be included in an SQL comment or TOC listing, by
@@ -104,7 +105,7 @@ buildACLCommands(PGconn *yb_conn,
 				 const char *name, const char *subname, const char *nspname,
 				 const char *type, const char *acls, const char *baseacls,
 				 const char *owner, const char *prefix, int remoteVersion,
-				 bool yb_dump_role_checks, const char *yb_restrict_key,
+				 bool yb_dump_role_checks, const char *yb_guard_cond,
 				 PQExpBuffer sql)
 {
 	bool		ok = true;
@@ -123,6 +124,13 @@ buildACLCommands(PGconn *yb_conn,
 				privswgo;
 	PQExpBuffer firstsql,
 				secondsql;
+
+	/*
+	 * YB: wrap each ACL item in its own DO block, so that a statement that
+	 * fails (for example, a grant to a role missing on the target) does not
+	 * take the other items with it when the restore continues past errors.
+	 */
+	bool		yb_wrap = yb_dump_role_checks || yb_guard_cond != NULL;
 
 	/*
 	 * If the acl was NULL (initial default state), we need do nothing.  Note
@@ -224,7 +232,7 @@ buildACLCommands(PGconn *yb_conn,
 
 		if (privs->len > 0)
 		{
-			PQExpBuffer yb_sql = yb_dump_role_checks ? createPQExpBuffer() : firstsql;
+			PQExpBuffer yb_sql = yb_wrap ? createPQExpBuffer() : firstsql;
 
 			appendPQExpBuffer(yb_sql, "%sREVOKE %s ON %s ",
 							  prefix, privs->data, type);
@@ -237,15 +245,17 @@ buildACLCommands(PGconn *yb_conn,
 				appendPQExpBuffer(yb_sql, "%s;\n",
 								  fmtId(grantee->data));
 
-			if (yb_dump_role_checks)
+			if (yb_wrap)
 			{
 				YBWwrapInRoleChecks(yb_conn, yb_sql, "revoke privilege",
 				/* if not PUBLIC role */
-									grantee->len > 0 ? grantee->data : NULL,	/* role1 */
+									(yb_dump_role_checks && grantee->len > 0) ?
+									grantee->data : NULL,	/* role1 */
 				/* if ALTER DEFAULT PRIVILEGES FOR ROLE case */
-									(*prefix != '\0' && owner) ? owner : NULL,	/* role2 */
+									(yb_dump_role_checks && *prefix != '\0' && owner) ?
+									owner : NULL,	/* role2 */
 									NULL,	/* role3 */
-									firstsql, yb_restrict_key);
+									firstsql, yb_guard_cond);
 				destroyPQExpBuffer(yb_sql);
 			}
 		}
@@ -300,7 +310,7 @@ buildACLCommands(PGconn *yb_conn,
 				else
 					thissql = secondsql;
 
-				PQExpBuffer yb_sql = yb_dump_role_checks ? createPQExpBuffer() : thissql;
+				PQExpBuffer yb_sql = yb_wrap ? createPQExpBuffer() : thissql;
 				const bool	yb_need_session_auth =
 					(grantor->len > 0 && (!owner || strcmp(owner, grantor->data) != 0));
 
@@ -337,16 +347,19 @@ buildACLCommands(PGconn *yb_conn,
 				if (yb_need_session_auth)
 					appendPQExpBufferStr(yb_sql, "RESET SESSION AUTHORIZATION;\n");
 
-				if (yb_dump_role_checks)
+				if (yb_wrap)
 				{
 					YBWwrapInRoleChecks(yb_conn, yb_sql, "grant privilege",
 					/* not PUBLIC role */
-										grantee->len > 0 ? grantee->data : NULL,	/* role1 */
+										(yb_dump_role_checks && grantee->len > 0) ?
+										grantee->data : NULL,	/* role1 */
 					/* Additional SET SESSION AUTHORIZATION statement */
-										yb_need_session_auth ? grantor->data : NULL,	/* role2 */
+										(yb_dump_role_checks && yb_need_session_auth) ?
+										grantor->data : NULL,	/* role2 */
 					/* ALTER DEFAULT PRIVILEGES FOR ROLE case */
-										(*prefix != '\0' && owner) ? owner : NULL,	/* role3 */
-										thissql, yb_restrict_key);
+										(yb_dump_role_checks && *prefix != '\0' && owner) ?
+										owner : NULL,	/* role3 */
+										thissql, yb_guard_cond);
 					destroyPQExpBuffer(yb_sql);
 				}
 			}
@@ -398,7 +411,7 @@ buildDefaultACLCommands(PGconn *yb_conn,
 						const char *type, const char *nspname,
 						const char *acls, const char *acldefault,
 						const char *owner, int remoteVersion,
-						bool yb_dump_role_checks, const char *yb_restrict_key,
+						bool yb_dump_role_checks, const char *yb_guard_cond,
 						PQExpBuffer sql)
 {
 	PQExpBuffer prefix;
@@ -423,7 +436,7 @@ buildDefaultACLCommands(PGconn *yb_conn,
 	if (!buildACLCommands(yb_conn, "", NULL, NULL, type,
 						  acls, acldefault, owner,
 						  prefix->data, remoteVersion, yb_dump_role_checks,
-						  yb_restrict_key, sql))
+						  yb_guard_cond, sql))
 	{
 		destroyPQExpBuffer(prefix);
 		return false;
@@ -441,12 +454,19 @@ YBDropDuplicateStr(const char **str1, const char **str2)
 		*str2 = NULL;
 }
 
+/*
+ * YB: append sql to result so that it runs only when the roles it names exist
+ * on the target, and otherwise reports that it was skipped.  If yb_guard_cond
+ * is not NULL, sql also runs only when that SQL condition is true.  The check
+ * runs on the server (see ybAppendGuardedSql), so the output works with
+ * pg_restore as well as with ysqlsh.
+ */
 void
 YBWwrapInRoleChecks(PGconn *conn,
 					PQExpBuffer sql, const char *op_name,
 					const char *role_name1, const char *role_name2,
 					const char *role_name3, PQExpBuffer result,
-					const char *yb_restrict_key)
+					const char *yb_guard_cond)
 {
 	/* Treat empty-string role names same as NULL. */
 	const char *role1 = (role_name1 && *role_name1 == '\0' ? NULL : role_name1);
@@ -474,47 +494,34 @@ YBWwrapInRoleChecks(PGconn *conn,
 
 	if (role1)
 	{
-		/* Expecting role1 is not NULL. */
-		ybAppendUnrestrict(result, yb_restrict_key);
-		appendPQExpBufferStr(result, "SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = ");
-		appendStringLiteralConn(result, role1, conn);
+		PQExpBuffer cond = createPQExpBuffer();
+		PQExpBuffer msg = createPQExpBuffer();
+		const char *roles[] = {role1, role2, role3};
 
-		if (role2)
+		appendPQExpBuffer(msg, "Skipping %s due to missing role: ", op_name);
+		for (int i = 0; i < lengthof(roles) && roles[i]; i++)
 		{
-			appendPQExpBufferStr(result, ") AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname = ");
-			appendStringLiteralConn(result, role2, conn);
+			if (i > 0)
+			{
+				appendPQExpBufferStr(cond, " AND ");
+				appendPQExpBufferStr(msg, " OR ");
+			}
+			appendPQExpBufferStr(cond,
+								 "EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ");
+			appendStringLiteralConn(cond, roles[i], conn);
+			appendPQExpBufferChar(cond, ')');
+			appendPQExpBufferStr(msg, roles[i]);
 		}
 
-		if (role3)
-		{
-			appendPQExpBufferStr(result, ") AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname = ");
-			appendStringLiteralConn(result, role3, conn);
-		}
-
-		appendPQExpBufferStr(result, ") AS role_exists \\gset\n"
-							 "\\if :role_exists\n");
-		ybAppendRestrict(result, yb_restrict_key);
-		appendPQExpBufferStr(result, sql->data);
-		ybAppendUnrestrict(result, yb_restrict_key);
-		appendPQExpBuffer(result, "\\else\n"
-						  "\\echo 'Skipping %s due to missing role:' ",
-						  op_name);
-		ybAppendPsqlMetaLiteral(result, role1);
-		if (role2)
-		{
-			appendPQExpBufferStr(result, " 'OR' ");
-			ybAppendPsqlMetaLiteral(result, role2);
-		}
-		if (role3)
-		{
-			appendPQExpBufferStr(result, " 'OR' ");
-			ybAppendPsqlMetaLiteral(result, role3);
-		}
-
-		appendPQExpBufferStr(result, "\n\\endif\n");
-		ybAppendRestrict(result, yb_restrict_key);
+		ybAppendGuardedSql(result, yb_guard_cond, cond->data, msg->data,
+						   sql->data);
+		/* Callers rely on the blank line that ends a role-checked block. */
 		appendPQExpBufferChar(result, '\n');
+		destroyPQExpBuffer(cond);
+		destroyPQExpBuffer(msg);
 	}
+	else if (yb_guard_cond)
+		ybAppendGuardedSql(result, yb_guard_cond, NULL, NULL, sql->data);
 	else						/* NO not empty roles - skip role checks. */
 		appendPQExpBuffer(result, "%s", sql->data);
 }
@@ -981,7 +988,7 @@ void
 makeAlterConfigCommand(PGconn *conn, const char *configitem,
 					   const char *type, const char *name,
 					   const char *type2, const char *name2,
-					   bool yb_dump_role_checks, const char *yb_restrict_key,
+					   bool yb_dump_role_checks, const char *yb_guard_cond,
 					   PQExpBuffer yb_outbuf)
 {
 	char	   *mine;
@@ -1042,13 +1049,14 @@ makeAlterConfigCommand(PGconn *conn, const char *configitem,
 
 	appendPQExpBufferStr(buf, ";\n");
 
-	if (yb_dump_role_checks && strcmp(type, "ROLE") == 0)
+	if ((yb_dump_role_checks && strcmp(type, "ROLE") == 0) || yb_guard_cond)
 	{
 		YBWwrapInRoleChecks(conn, buf, "alter role",
-							name,	/* role1 */
+							(yb_dump_role_checks && strcmp(type, "ROLE") == 0) ?
+							name : NULL,	/* role1 */
 							NULL,	/* role2 */
 							NULL,	/* role3 */
-							yb_outbuf, yb_restrict_key);
+							yb_outbuf, yb_guard_cond);
 	}
 	else
 		appendPQExpBuffer(yb_outbuf, "%s", buf->data);
@@ -1134,40 +1142,12 @@ ybCancelTrailingRestrict(PQExpBuffer buf, const char *restrict_key)
 }
 
 /*
- * YB: append a YB block that already carries its own brackets, cancelling the
- * pair at the seam.  Callers that build a bracketed block separately and splice
- * it in cannot get that from ybAppendUnrestrict, which only sees the brackets
- * it emits itself.
- */
-void
-ybAppendBracketedBlock(PQExpBuffer buf, const char *block,
-					   const char *restrict_key)
-{
-	if (restrict_key)
-	{
-		size_t		keylen = strlen(restrict_key);
-		/* Line length, as closelen in ybCancelTrailingRestrict. */
-		size_t		openlen = sizeof("\\unrestrict ") - 1 + keylen + 1;
-
-		if (strncmp(block, "\\unrestrict ", sizeof("\\unrestrict ") - 1) == 0 &&
-			strncmp(block + sizeof("\\unrestrict ") - 1, restrict_key, keylen) == 0 &&
-			block[openlen - 1] == '\n' &&
-			ybCancelTrailingRestrict(buf, restrict_key))
-		{
-			appendPQExpBufferStr(buf, block + openlen);
-			return;
-		}
-	}
-
-	appendPQExpBufferStr(buf, block);
-}
-
-/*
  * YB: upstream (CVE-2025-8714) wraps plain-text dumps in psql restricted mode
  * (\restrict), which rejects all backslash meta-commands. YB's own control-flow
  * meta-commands (\if/\else/\endif/\set/\gset/\echo) must run outside
  * restricted mode; bracket each such block with these. No-op when there is no
- * restrict key. Shared by pg_dump and pg_dumpall.
+ * restrict key.  Only pg_dumpall emits such blocks; ysql_dump uses
+ * ybAppendGuardedSql instead.
  *
  * Callers may bracket adjacent blocks without checking whether the previous one
  * just closed: ybAppendUnrestrict cancels the \restrict it would immediately
@@ -1259,4 +1239,86 @@ ybAppendPsqlMetaLiteral(PQExpBuffer buf, const char *str)
 	}
 
 	appendPQExpBufferChar(buf, '\'');
+}
+
+/*
+ * YB: append a DO block that runs sql when the SQL conditions guard_cond and
+ * check_cond are both true (a NULL condition counts as true).  When guard_cond
+ * holds but check_cond does not, the block raises skip_message as a WARNING.
+ * A NOTICE would not reach the user, because the dump sets
+ * client_min_messages = warning.
+ *
+ * --include-yb-metadata uses this instead of psql \if blocks.  The server
+ * evaluates the conditions, so pg_restore, which sends each TOC entry to the
+ * server and cannot run psql meta-commands, restores the same way as ysqlsh.
+ * The body may hold several statements and nested DO blocks:
+ * appendStringLiteralDQ picks dollar-quote tags that the quoted text does not
+ * contain.
+ */
+void
+ybAppendGuardedSql(PQExpBuffer buf, const char *guard_cond,
+				   const char *check_cond, const char *skip_message,
+				   const char *sql)
+{
+	PQExpBuffer body = createPQExpBuffer();
+	PQExpBuffer stmt = createPQExpBuffer();
+	size_t		len = strlen(sql);
+	int			depth = 1;
+
+	Assert(guard_cond || check_cond);
+
+	/* The closing quote reads better at the end of the last line. */
+	while (len > 0 && sql[len - 1] == '\n')
+		len--;
+	appendBinaryPQExpBuffer(stmt, sql, len);
+
+	appendPQExpBufferStr(body, "\nBEGIN\n");
+	if (guard_cond)
+	{
+		ybAppendIndent(body, depth++);
+		appendPQExpBuffer(body, "IF %s THEN\n", guard_cond);
+	}
+	if (check_cond)
+	{
+		ybAppendIndent(body, depth++);
+		appendPQExpBuffer(body, "IF %s THEN\n", check_cond);
+	}
+	ybAppendIndent(body, depth);
+	appendPQExpBufferStr(body, "EXECUTE ");
+	appendStringLiteralDQ(body, stmt->data, "yb");
+	appendPQExpBufferStr(body, ";\n");
+	if (check_cond)
+	{
+		if (skip_message)
+		{
+			ybAppendIndent(body, depth - 1);
+			appendPQExpBufferStr(body, "ELSE\n");
+			ybAppendIndent(body, depth);
+			appendPQExpBufferStr(body, "RAISE WARNING '%', ");
+			appendStringLiteralDQ(body, skip_message, "yb");
+			appendPQExpBufferStr(body, ";\n");
+		}
+		ybAppendIndent(body, --depth);
+		appendPQExpBufferStr(body, "END IF;\n");
+	}
+	if (guard_cond)
+	{
+		ybAppendIndent(body, --depth);
+		appendPQExpBufferStr(body, "END IF;\n");
+	}
+	appendPQExpBufferStr(body, "END\n");
+
+	appendPQExpBufferStr(buf, "DO ");
+	appendStringLiteralDQ(buf, body->data, "do");
+	appendPQExpBufferStr(buf, ";\n");
+
+	destroyPQExpBuffer(stmt);
+	destroyPQExpBuffer(body);
+}
+
+static void
+ybAppendIndent(PQExpBuffer buf, int depth)
+{
+	for (int i = 0; i < depth; i++)
+		appendPQExpBufferStr(buf, "  ");
 }

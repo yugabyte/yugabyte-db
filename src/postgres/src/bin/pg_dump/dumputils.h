@@ -37,20 +37,32 @@
 
 #define YB_SUPERUSER "yb_superuser"
 
+/*
+ * YB: conditions that --include-yb-metadata output tests at restore time.  The
+ * restore turns roles or tablespaces off by setting yb_restore.use_roles or
+ * yb_restore.use_tablespaces to false, for example with PGOPTIONS.  A plain
+ * script also copies the psql variables use_roles and use_tablespaces into
+ * these settings.  An unset setting reads as NULL, which means true.
+ */
+#define YB_USE_ROLES_COND \
+	"coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean"
+#define YB_USE_TABLESPACES_COND \
+	"coalesce(current_setting('yb_restore.use_tablespaces', true), 'true')::boolean"
+
 extern char *sanitize_line(const char *str, bool want_hyphen);
 extern bool buildACLCommands(PGconn *yb_conn,
 							 const char *name, const char *subname, const char *nspname,
 							 const char *type, const char *acls, const char *baseacls,
 							 const char *owner, const char *prefix, int remoteVersion,
 							 bool yb_dump_role_checks,
-							 const char *yb_restrict_key, PQExpBuffer sql);
+							 const char *yb_guard_cond, PQExpBuffer sql);
 extern bool buildDefaultACLCommands(PGconn *yb_conn,
 									const char *type, const char *nspname,
 									const char *acls, const char *acldefault,
 									const char *owner,
 									int remoteVersion,
 									bool yb_dump_role_checks,
-									const char *yb_restrict_key,
+									const char *yb_guard_cond,
 									PQExpBuffer sql);
 
 extern void quoteAclUserName(PQExpBuffer output, const char *input);
@@ -70,13 +82,13 @@ extern void makeAlterConfigCommand(PGconn *conn, const char *configitem,
 								   const char *type, const char *name,
 								   const char *type2, const char *name2,
 								   bool yb_dump_role_checks,
-								   const char *yb_restrict_key, PQExpBuffer buf);
+								   const char *yb_guard_cond, PQExpBuffer buf);
 
 extern void YBWwrapInRoleChecks(PGconn *conn,
 								PQExpBuffer sql, const char *op_name,
 								const char *role_name1, const char *role_name2,
 								const char *role_name3, PQExpBuffer result,
-								const char *yb_restrict_key);
+								const char *yb_guard_cond);
 
 extern char *generate_restrict_key(void);
 extern bool valid_restrict_key(const char *restrict_key);
@@ -84,8 +96,9 @@ extern bool valid_restrict_key(const char *restrict_key);
 /* YB declarations */
 extern void ybAppendUnrestrict(PQExpBuffer buf, const char *restrict_key);
 extern void ybAppendRestrict(PQExpBuffer buf, const char *restrict_key);
-extern void ybAppendBracketedBlock(PQExpBuffer buf, const char *block,
-								   const char *restrict_key);
+extern void ybAppendGuardedSql(PQExpBuffer buf, const char *guard_cond,
+							   const char *check_cond, const char *skip_message,
+							   const char *sql);
 extern void ybAppendPsqlMetaLiteral(PQExpBuffer buf, const char *str);
 
 #endif							/* DUMPUTILS_H */

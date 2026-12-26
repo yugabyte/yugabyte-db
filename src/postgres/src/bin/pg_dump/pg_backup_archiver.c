@@ -153,8 +153,31 @@ static void inhibit_data_for_failed_table(ArchiveHandle *AH, TocEntry *te);
 
 static void StrictNamesCheck(RestoreOptions *ropt);
 
+/* YB declarations */
+typedef struct YbPreDataOrder
+{
+	DumpId		last_barrier;	/* latest deferred item that runs alone */
+	DumpId	   *since_barrier;	/* parallel items deferred after it */
+	int			n_since_barrier;
+	int			alloc_since_barrier;
+} YbPreDataOrder;
+
+static void YbUseNonconcurrentIndexBuilds(ArchiveHandle *AH);
+static bool YbIsRelationPreDataItem(TocEntry *te);
+static bool YbIsParallelPreDataItem(TocEntry *te);
+static void YbDeferPreDataItem(ArchiveHandle *AH, TocEntry *te,
+							   YbPreDataOrder *order);
+static void YbAddRestoreDependency(ArchiveHandle *AH, TocEntry *te,
+								   DumpId depid);
+static void ybApplyRestoreOptions(ArchiveHandle *AH);
+static void YbPreserveRestoredReltuples(ArchiveHandle *AH);
+static void YbSetTableLockDeps(ArchiveHandle *AH, TocEntry *te);
+
 /* YB variables */
 static bool IsYugabyteEnabled = true;
+
+/* Deferred pre-data items that have not finished yet (parent process only) */
+static int	ybPendingPreDataCount = 0;
 
 /*
  * YB: when --rename-owner=NEW was supplied to ysql_dump, every "OWNER TO X"
@@ -435,6 +458,9 @@ RestoreArchive(Archive *AHX)
 
 	AH->stage = STAGE_INITIALIZING;
 
+	/* YB: before any entry is printed, and before workers are forked */
+	ybApplyRestoreOptions(AH);
+
 	/*
 	 * If we're going to do parallel restore, there are some restrictions.
 	 */
@@ -501,6 +527,10 @@ RestoreArchive(Archive *AHX)
 		 * obscure SQL when displaying errors
 		 */
 		AH->noTocComments = 1;
+
+		/* YB: build indexes without the online (concurrent) path */
+		if (IsYugabyteEnabled)
+			YbUseNonconcurrentIndexBuilds(AH);
 	}
 
 	/*
@@ -784,6 +814,7 @@ RestoreArchive(Archive *AHX)
 				case RESTORE_PASS_MAIN:
 					(void) restore_toc_entry(AH, te, false);
 					break;
+				case RESTORE_PASS_YB_SCHEMA_ACL:
 				case RESTORE_PASS_ACL:
 					haveACL = true;
 					break;
@@ -798,7 +829,9 @@ RestoreArchive(Archive *AHX)
 			for (te = AH->toc->next; te != AH->toc; te = te->next)
 			{
 				if ((te->reqs & (REQ_SCHEMA | REQ_DATA | REQ_STATS)) != 0 &&
-					_tocEntryRestorePass(AH, te) == RESTORE_PASS_ACL)
+					(_tocEntryRestorePass(AH, te) == RESTORE_PASS_ACL ||
+					 /* YB: the TOC order already puts schema ACLs first */
+					 _tocEntryRestorePass(AH, te) == RESTORE_PASS_YB_SCHEMA_ACL))
 					(void) restore_toc_entry(AH, te, false);
 			}
 		}
@@ -1015,6 +1048,16 @@ restore_toc_entry(ArchiveHandle *AH, TocEntry *te, bool is_parallel)
 					 */
 					use_truncate = is_parallel && te->created &&
 						!is_load_via_partition_root(te);
+
+					/*
+					 * YB: skip the TRUNCATE wrap.  YB has no WAL-logging to
+					 * avoid, the TRUNCATE is a DDL that increments the catalog
+					 * version, and a COPY inside a transaction block loads the
+					 * whole table in one transaction instead of in batches of
+					 * yb_default_copy_from_rows_per_transaction rows.
+					 */
+					if (IsYugabyteEnabled)
+						use_truncate = false;
 
 					if (use_truncate)
 					{
@@ -2992,7 +3035,8 @@ _tocEntryRequired(TocEntry *te, teSection curSection, ArchiveHandle *AH)
 	/* These items are treated specially */
 	if (strcmp(te->desc, "ENCODING") == 0 ||
 		strcmp(te->desc, "STDSTRINGS") == 0 ||
-		strcmp(te->desc, "SEARCHPATH") == 0)
+		strcmp(te->desc, "SEARCHPATH") == 0 ||
+		strcmp(te->desc, YB_RESTORE_OPTIONS_DESC) == 0)	/* YB */
 		return REQ_SPECIAL;
 
 	if (strcmp(te->desc, "STATISTICS DATA") == 0)
@@ -3279,6 +3323,16 @@ _tocEntryRequired(TocEntry *te, teSection curSection, ArchiveHandle *AH)
 static RestorePass
 _tocEntryRestorePass(ArchiveHandle *AH, TocEntry *te)
 {
+	/*
+	 * YB: a grant made by a non-owner runs as that role (SET SESSION
+	 * AUTHORIZATION), which needs USAGE on every schema that the grant names,
+	 * such as the schemas of a function's argument types.  ACL entries record
+	 * no dependency on schema ACLs, so restore all schema ACLs first.
+	 */
+	if (strcmp(te->desc, "ACL") == 0 &&
+		strncmp(te->tag, "SCHEMA ", 7) == 0)
+		return RESTORE_PASS_YB_SCHEMA_ACL;
+
 	/* "ACL LANGUAGE" was a crock emitted only in PG 7.4 */
 	if (strcmp(te->desc, "ACL") == 0 ||
 		strcmp(te->desc, "ACL LANGUAGE") == 0 ||
@@ -3331,45 +3385,6 @@ _tocEntryIsACL(TocEntry *te)
 		strcmp(te->desc, "DEFAULT ACL") == 0)
 		return true;
 	return false;
-}
-
-/*
- * YB: the restrict key for the CVE-2025-8714 brackets around YB control-flow
- * meta-commands, like the owner check in _printTocEntry.  Only YB-generated,
- * properly escaped content may appear inside those brackets.
- *
- * The key is always set here: every caller requires --include-yb-metadata,
- * which pg_dump accepts only for plain-text output, and plain-text output
- * always mints a key.  A NULL key would silently emit a bare \if inside a
- * restricted region and only fail at restore time on the user's machine, so
- * catch it here instead.
- */
-static const char *
-ybRestrictKey(ArchiveHandle *AH)
-{
-	RestoreOptions *ropt = AH->public.ropt;
-
-	Assert(ropt->restrict_key);
-	return ropt->restrict_key;
-}
-
-/*
- * YB: ahprintf counterparts of dumputils.c's ybAppendUnrestrict and
- * ybAppendRestrict, for callers with no adjacent bracket to cancel and so no
- * need of a buffer.  Callers that do have such a seam build into a PQExpBuffer
- * with the dumputils helpers and write it with a single ahprintf, as
- * _printTocEntry's owner block does.
- */
-static void
-ybAppendUnrestrictAH(ArchiveHandle *AH)
-{
-	ahprintf(AH, "\\unrestrict %s\n", ybRestrictKey(AH));
-}
-
-static void
-ybAppendRestrictAH(ArchiveHandle *AH)
-{
-	ahprintf(AH, "\\restrict %s\n", ybRestrictKey(AH));
 }
 
 /*
@@ -3428,27 +3443,40 @@ _doSetFixedOutputState(ArchiveHandle *AH)
 	else
 		ahprintf(AH, "SET row_security = off;\n");
 
+	/*
+	 * YB: the guarded statements of --include-yb-metadata (ybAppendGuardedSql)
+	 * read the settings yb_restore.use_roles and yb_restore.use_tablespaces.
+	 * Restores of plain scripts pass the psql variables use_roles and
+	 * use_tablespaces to ysqlsh, so the script copies them into the settings.
+	 * This is done for every connection, because a session that \connect
+	 * starts does not have the settings.  pg_restore cannot run these
+	 * meta-commands; its caller sets the settings, for example with PGOPTIONS.
+	 */
+	if (AH->public.dopt->include_yb_metadata && !RestoringToDB(AH))
+	{
+		/*
+		 * Script output always has a restrict key, and psql rejects
+		 * meta-commands inside the restricted region, so step out of it.
+		 */
+		Assert(ropt->restrict_key);
+		ahprintf(AH, "\n-- Copy psql variables use_roles and use_tablespaces, if set\n");
+		ahprintf(AH,
+				 "\\unrestrict %s\n"
+				 "\\if :{?use_roles}\n"
+				 "SET yb_restore.use_roles = :'use_roles';\n"
+				 "\\endif\n"
+				 "\\if :{?use_tablespaces}\n"
+				 "SET yb_restore.use_tablespaces = :'use_tablespaces';\n"
+				 "\\endif\n"
+				 "\\restrict %s\n",
+				 ropt->restrict_key, ropt->restrict_key);
+	}
+
 	static bool first_run = true;
 
 	if (AH->public.dopt->include_yb_metadata && first_run)
 	{
 		first_run = false;
-		ahprintf(AH, "\n-- Set variable use_tablespaces (if not already set)\n");
-		ybAppendUnrestrictAH(AH);
-		ahprintf(AH,
-				 "\\if :{?use_tablespaces}\n"
-				 "\\else\n"
-				 "\\set use_tablespaces true\n"
-				 "\\endif\n");
-		ybAppendRestrictAH(AH);
-		ahprintf(AH, "\n-- Set variable use_roles (if not already set)\n");
-		ybAppendUnrestrictAH(AH);
-		ahprintf(AH,
-				 "\\if :{?use_roles}\n"
-				 "\\else\n"
-				 "\\set use_roles true\n"
-				 "\\endif\n");
-		ybAppendRestrictAH(AH);
 
 		/*
 		 * If the --create option is specified, the target database will be
@@ -3467,6 +3495,25 @@ _doSetFixedOutputState(ArchiveHandle *AH)
 	}
 
 	ahprintf(AH, "\n");
+}
+
+/*
+ * YB: keep the reltuples that a statistics entry restores.  An index build
+ * would otherwise overwrite them with the row count it saw.  This is a session
+ * setting, so every connection that can build an index needs it: the one to
+ * the target database, and each parallel worker.
+ */
+static void
+YbPreserveRestoredReltuples(ArchiveHandle *AH)
+{
+	if (!AH->public.dopt->include_yb_metadata ||
+		!AH->public.ropt->dumpStatistics)
+		return;
+
+	ahprintf(AH,
+			 "\n-- YB: preserve restored reltuples during index creation\n");
+	YbBackwardCompatibleSetGuc(AH,
+		"yb_enable_update_reltuples_after_create_index", "false", false);
 }
 
 /*
@@ -3565,19 +3612,7 @@ _reconnectToDB(ArchiveHandle *AH, const char *dbname)
 
 	/* re-establish fixed state */
 	_doSetFixedOutputState(AH);
-
-	/*
-	 * YB: in createDB restore flows, we reconnect to the target database.
-	 * Re-apply this session-scoped setting after reconnect so CREATE INDEX
-	 * does not overwrite restored reltuples when statistics restore is enabled.
-	 */
-	if (AH->public.dopt->include_yb_metadata && AH->public.ropt->dumpStatistics)
-	{
-		ahprintf(AH,
-				 "\n-- YB: preserve restored reltuples during index creation\n");
-		YbBackwardCompatibleSetGuc(AH,
-			"yb_enable_update_reltuples_after_create_index", "false", false);
-	}
+	YbPreserveRestoredReltuples(AH);
 }
 
 /*
@@ -3712,6 +3747,22 @@ _selectTablespace(ArchiveHandle *AH, const char *tablespace)
 		appendPQExpBuffer(qry, "SET default_tablespace = %s", fmtId(want));
 	}
 
+	/*
+	 * YB: restore the tablespace only if the restore asks for tablespaces.
+	 * The guarded block sets default_tablespace for the session, as the bare
+	 * SET does.
+	 */
+	if (AH->public.dopt->include_yb_metadata)
+	{
+		PQExpBuffer yb_guarded = createPQExpBuffer();
+
+		appendPQExpBufferChar(qry, ';');
+		ybAppendGuardedSql(yb_guarded, YB_USE_TABLESPACES_COND, NULL, NULL,
+						   qry->data);
+		printfPQExpBuffer(qry, "%s", yb_guarded->data);
+		destroyPQExpBuffer(yb_guarded);
+	}
+
 	if (RestoringToDB(AH))
 	{
 		PGresult   *res;
@@ -3726,16 +3777,7 @@ _selectTablespace(ArchiveHandle *AH, const char *tablespace)
 		PQclear(res);
 	}
 	else if (AH->public.dopt->include_yb_metadata)
-	{
-		ybAppendUnrestrictAH(AH);
-		ahprintf(AH, "\\if :use_tablespaces\n");
-		ybAppendRestrictAH(AH);
-		ahprintf(AH, "    %s;\n", qry->data);
-		ybAppendUnrestrictAH(AH);
-		ahprintf(AH, "\\endif\n");
-		ybAppendRestrictAH(AH);
-		ahprintf(AH, "\n");
-	}
+		ahprintf(AH, "%s\n", qry->data);
 	else
 		ahprintf(AH, "%s;\n\n", qry->data);
 
@@ -4130,40 +4172,30 @@ _printTocEntry(ArchiveHandle *AH, TocEntry *te, const char *pfx)
 			if (AH->public.dopt->include_yb_metadata)
 			{
 				PQExpBufferData yb_buf;
-				const char *yb_key = ybRestrictKey(AH);
 
 				initPQExpBuffer(&yb_buf);
-				ybAppendUnrestrict(&yb_buf, yb_key);
-				appendPQExpBufferStr(&yb_buf, "\\if :use_roles\n");
-				ybAppendRestrict(&yb_buf, yb_key);
 				if (AH->public.dopt->yb_dump_role_checks)
 				{
-					PQExpBuffer role_buf = createPQExpBuffer();
+					PQExpBuffer cond = createPQExpBuffer();
+					PQExpBuffer msg = createPQExpBuffer();
 
-					appendStringLiteralAHX(role_buf, eff_owner, AH);
-					ybAppendUnrestrict(&yb_buf, yb_key);
-					appendPQExpBuffer(&yb_buf,
-									  "SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = %s"
-									  ") AS role_exists \\gset\n"
-									  "\\if :role_exists\n", role_buf->data);
-					ybAppendRestrict(&yb_buf, yb_key);
-					appendPQExpBuffer(&yb_buf, "%s\n", temp->data);
-					ybAppendUnrestrict(&yb_buf, yb_key);
-					appendPQExpBufferStr(&yb_buf, "\\else\n"
-										 "\\echo 'Skipping owner privilege due to missing role:' ");
-					ybAppendPsqlMetaLiteral(&yb_buf, eff_owner);
-					appendPQExpBufferStr(&yb_buf, "\n\\endif\n");
-					ybAppendRestrict(&yb_buf, yb_key);
-					destroyPQExpBuffer(role_buf);
+					appendPQExpBufferStr(cond,
+										 "EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ");
+					appendStringLiteralAHX(cond, eff_owner, AH);
+					appendPQExpBufferChar(cond, ')');
+					appendPQExpBuffer(msg,
+									  "Skipping owner privilege due to missing role: %s",
+									  eff_owner);
+					ybAppendGuardedSql(&yb_buf, YB_USE_ROLES_COND, cond->data,
+									   msg->data, temp->data);
+					destroyPQExpBuffer(cond);
+					destroyPQExpBuffer(msg);
 				}
 				else
-					appendPQExpBuffer(&yb_buf, "    %s\n", temp->data);
+					ybAppendGuardedSql(&yb_buf, YB_USE_ROLES_COND, NULL, NULL,
+									   temp->data);
 
-				ybAppendUnrestrict(&yb_buf, yb_key);
-				appendPQExpBufferStr(&yb_buf, "\\endif\n");
-				ybAppendRestrict(&yb_buf, yb_key);
-				appendPQExpBufferChar(&yb_buf, '\n');
-				ahprintf(AH, "%s", yb_buf.data);
+				ahprintf(AH, "%s\n", yb_buf.data);
 				termPQExpBuffer(&yb_buf);
 			}
 			else
@@ -4407,6 +4439,11 @@ restore_toc_entries_prefork(ArchiveHandle *AH, TocEntry *pending_list)
 	bool		skipped_some;
 	TocEntry   *next_work_item;
 
+	bool		yb_parallel_pre_data = IsYugabyteEnabled &&
+		AH->public.numWorkers > 1;
+	bool		yb_deferring = false;
+	YbPreDataOrder yb_order = {0};
+
 	pg_log_debug("entering restore_toc_entries_prefork");
 
 	/* Adjust dependency information */
@@ -4467,6 +4504,20 @@ restore_toc_entries_prefork(ArchiveHandle *AH, TocEntry *pending_list)
 		 */
 		if (_tocEntryRestorePass(AH, next_work_item) != RESTORE_PASS_MAIN)
 			do_now = false;
+
+		/*
+		 * YB: a YB DDL such as CREATE TABLE takes tenths of a second or more,
+		 * so run pre-data DDL in the workers.  From the first relation item
+		 * on, defer every pre-data item; YbDeferPreDataItem adds the ordering
+		 * that keeps the result equal to a serial restore.
+		 */
+		if (do_now && yb_parallel_pre_data &&
+			(yb_deferring || YbIsRelationPreDataItem(next_work_item)))
+		{
+			yb_deferring = true;
+			YbDeferPreDataItem(AH, next_work_item, &yb_order);
+			do_now = false;
+		}
 
 		if (do_now)
 		{
@@ -4651,6 +4702,7 @@ restore_toc_entries_postfork(ArchiveHandle *AH, TocEntry *pending_list)
 
 	/* re-establish fixed state */
 	_doSetFixedOutputState(AH);
+	YbPreserveRestoredReltuples(AH);
 
 	/*
 	 * Make sure there is no work left due to, say, circular dependencies, or
@@ -4877,6 +4929,15 @@ pop_next_work_item(ParallelReadyList *ready_list,
 		bool		conflicts = false;
 
 		/*
+		 * YB: until every deferred pre-data item is done, start no other
+		 * item.  This is the boundary that a serial restore gets from the
+		 * section order: data and post-data items can need pre-data objects
+		 * that they have no recorded dependency on.
+		 */
+		if (ybPendingPreDataCount > 0 && !te->yb_deferred_pre_data)
+			continue;
+
+		/*
 		 * Check to see if the item would need exclusive lock on something
 		 * that a currently running item also needs lock on, or vice versa. If
 		 * so, we don't want to schedule them together.
@@ -4902,6 +4963,16 @@ pop_next_work_item(ParallelReadyList *ready_list,
 		ready_list_remove(ready_list, i);
 		return te;
 	}
+
+	/*
+	 * YB: if no worker runs and no deferred pre-data item could start, the
+	 * remaining ones can never start: their dependencies are wrong, or a list
+	 * file reordered the TOC.  Crossing the boundary could restore a different
+	 * database without an error, so stop.
+	 */
+	if (ybPendingPreDataCount > 0 && IsEveryWorkerIdle(pstate))
+		pg_fatal("could not restore %d pre-data items in parallel because their dependencies cannot be satisfied",
+				 ybPendingPreDataCount);
 
 	pg_log_debug("no item ready");
 	return NULL;
@@ -5216,6 +5287,10 @@ reduce_dependencies(ArchiveHandle *AH, TocEntry *te,
 
 	pg_log_debug("reducing dependencies for %d", te->dumpId);
 
+	/* YB: count down the pre-data boundary */
+	if (te->yb_deferred_pre_data && ybPendingPreDataCount > 0)
+		ybPendingPreDataCount--;
+
 	for (i = 0; i < te->nRevDeps; i++)
 	{
 		TocEntry   *otherte = AH->tocsByDumpId[te->revDeps[i]];
@@ -5318,7 +5393,10 @@ CloneArchive(ArchiveHandle *AH)
 
 	/* re-establish fixed state */
 	if (AH->mode == archModeRead)
+	{
 		_doSetFixedOutputState(clone);
+		YbPreserveRestoredReltuples(clone);
+	}
 	/* in write case, setupDumpWorker will fix up connection state */
 
 	/* Let the format-specific code have a chance too */
@@ -5359,4 +5437,277 @@ DeCloneArchive(ArchiveHandle *AH)
 		free(AH->savedPassword);
 
 	free(AH);
+}
+
+/*
+ * Make every INDEX item a CREATE [UNIQUE] INDEX NONCONCURRENTLY when
+ * pg_restore runs its DDL in a database.
+ *
+ * A plain YB CREATE INDEX outside a transaction block takes the online path:
+ * it holds ShareUpdateExclusiveLock on the table at session level and, after
+ * the backfill, waits for every backend of the database to reach its new
+ * catalog version.  A restore worker that is blocked on that lock (another
+ * CREATE INDEX on the table, or the table's statistics restore) cannot reach
+ * that version, so the build waits until
+ * wait_for_ysql_backends_catalog_version_client_master_rpc_timeout_ms (20 s
+ * by default) expires.  Nothing else writes to the database during a
+ * restore, so the online path buys nothing.  NONCONCURRENTLY takes ShareLock
+ * and does not wait for other backends; ysql_dump already emits it with
+ * --include-yb-metadata and for unique constraints.
+ */
+static void
+YbUseNonconcurrentIndexBuilds(ArchiveHandle *AH)
+{
+	static const char *const prefixes[] = {
+		"CREATE INDEX ",
+		"CREATE UNIQUE INDEX ",
+	};
+
+	for (TocEntry *te = AH->toc->next; te != AH->toc; te = te->next)
+	{
+		if (strcmp(te->desc, "INDEX") != 0 || te->defn == NULL)
+			continue;
+
+		for (int i = 0; i < lengthof(prefixes); i++)
+		{
+			size_t		len = strlen(prefixes[i]);
+
+			if (strncmp(te->defn, prefixes[i], len) == 0 &&
+				strncmp(te->defn + len, "NONCONCURRENTLY ", 16) != 0)
+			{
+				char	   *defn = psprintf("%sNONCONCURRENTLY %s",
+											prefixes[i], te->defn + len);
+
+				free(te->defn);
+				te->defn = defn;
+				break;
+			}
+		}
+	}
+}
+
+/*
+ * Relation items: tables, views, matviews, sequences, foreign tables.
+ *
+ * pg_dump sorts all of them in one priority class, by schema and name.  A
+ * serial restore therefore orders two relations only by their recorded
+ * dependencies, and a missing one would already break serial restores for
+ * some object names.
+ */
+static bool
+YbIsRelationPreDataItem(TocEntry *te)
+{
+	static const char *const relation_descs[] = {
+		"TABLE",
+		"VIEW",
+		"MATERIALIZED VIEW",
+		"SEQUENCE",
+		"SEQUENCE OWNED BY",
+		"FOREIGN TABLE",
+	};
+
+	for (int i = 0; i < lengthof(relation_descs); i++)
+	{
+		if (strcmp(te->desc, relation_descs[i]) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Pre-data items that may run concurrently with each other in a parallel
+ * restore: relations, column defaults, comments and security labels.  Defaults
+ * record their table and the sequences they use as dependencies, and comments
+ * and labels record their object.  Every other pre-data item runs alone.
+ */
+static bool
+YbIsParallelPreDataItem(TocEntry *te)
+{
+	return YbIsRelationPreDataItem(te) ||
+		strcmp(te->desc, "DEFAULT") == 0 ||
+		strcmp(te->desc, "COMMENT") == 0 ||
+		strcmp(te->desc, "SECURITY LABEL") == 0;
+}
+
+/*
+ * Defer a pre-data item to the parallel workers, and add the dependencies
+ * that keep the restore equal to a serial restore in TOC order:
+ *
+ * - An item that YbIsParallelPreDataItem accepts waits for the latest item
+ *   that runs alone (the barrier) before it, plus its own dependencies.
+ * - Any other item is a barrier: it waits for every deferred item before it,
+ *   and every deferred item after it waits for it.
+ *
+ * So two items run concurrently only if both are parallel items, no barrier
+ * lies between them in the TOC, and neither depends on the other.
+ */
+static void
+YbDeferPreDataItem(ArchiveHandle *AH, TocEntry *te, YbPreDataOrder *order)
+{
+	te->yb_deferred_pre_data = true;
+	ybPendingPreDataCount++;
+
+	if (order->last_barrier != 0)
+		YbAddRestoreDependency(AH, te, order->last_barrier);
+
+	if (YbIsParallelPreDataItem(te))
+	{
+		if (strcmp(te->desc, "TABLE") == 0 ||
+			strcmp(te->desc, "DEFAULT") == 0)
+			YbSetTableLockDeps(AH, te);
+
+		if (order->n_since_barrier >= order->alloc_since_barrier)
+		{
+			order->alloc_since_barrier =
+				Max(64, order->alloc_since_barrier * 2);
+			order->since_barrier = (DumpId *)
+				pg_realloc(order->since_barrier,
+						   order->alloc_since_barrier * sizeof(DumpId));
+		}
+		order->since_barrier[order->n_since_barrier++] = te->dumpId;
+	}
+	else
+	{
+		for (int i = 0; i < order->n_since_barrier; i++)
+			YbAddRestoreDependency(AH, te, order->since_barrier[i]);
+		order->n_since_barrier = 0;
+		order->last_barrier = te->dumpId;
+	}
+}
+
+/*
+ * Make te depend on the deferred item depid, after fix_dependencies() has
+ * already built the depCount and revDeps state.
+ */
+static void
+YbAddRestoreDependency(ArchiveHandle *AH, TocEntry *te, DumpId depid)
+{
+	TocEntry   *dep = AH->tocsByDumpId[depid];
+
+	te->dependencies = (DumpId *)
+		pg_realloc(te->dependencies, (te->nDeps + 1) * sizeof(DumpId));
+	te->dependencies[te->nDeps++] = depid;
+	te->depCount++;
+
+	dep->revDeps = (DumpId *)
+		pg_realloc(dep->revDeps, (dep->nRevDeps + 1) * sizeof(DumpId));
+	dep->revDeps[dep->nRevDeps++] = te->dumpId;
+}
+
+/*
+ * Record the tables that te depends on as lock dependencies, so that
+ * has_lock_conflicts() does not run te together with another item that needs
+ * one of them.
+ *
+ * - TABLE: CREATE TABLE ... INHERITS takes a self-conflicting
+ *   ShareUpdateExclusiveLock on each parent, and CREATE TABLE ... PARTITION OF
+ *   takes AccessExclusiveLock on the parent, in the order the statement lists
+ *   them.  Two children of one parent would wait for each other, and could
+ *   deadlock if they list the parents in different orders.
+ * - DEFAULT: ALTER TABLE ... SET DEFAULT takes AccessExclusiveLock on its
+ *   table, view or foreign table.
+ */
+static void
+YbSetTableLockDeps(ArchiveHandle *AH, TocEntry *te)
+{
+	DumpId	   *lockids;
+	int			nlockids = 0;
+
+	if (te->nDeps == 0)
+		return;
+
+	lockids = (DumpId *) pg_malloc(te->nDeps * sizeof(DumpId));
+	for (int i = 0; i < te->nDeps; i++)
+	{
+		DumpId		depid = te->dependencies[i];
+
+		const char *desc;
+
+		if (depid > AH->maxDumpId || AH->tocsByDumpId[depid] == NULL)
+			continue;
+		desc = AH->tocsByDumpId[depid]->desc;
+		if (strcmp(desc, "TABLE") == 0 ||
+			(strcmp(te->desc, "DEFAULT") == 0 &&
+			 (strcmp(desc, "VIEW") == 0 || strcmp(desc, "FOREIGN TABLE") == 0)))
+			lockids[nlockids++] = depid;
+	}
+
+	if (nlockids == 0)
+	{
+		free(lockids);
+		return;
+	}
+	te->lockDeps = lockids;
+	te->nLockDeps = nlockids;
+}
+
+/* YB: decode a hex string written by ysql_dump's ybAppendHex. */
+static char *
+ybDecodeHex(const char *hex, size_t len)
+{
+	char	   *out = pg_malloc(len / 2 + 1);
+	size_t		i;
+
+	if (len % 2 != 0)
+		pg_fatal("invalid %s entry", YB_RESTORE_OPTIONS_DESC);
+	for (i = 0; i < len / 2; i++)
+	{
+		unsigned int c;
+
+		if (sscanf(hex + 2 * i, "%2x", &c) != 1)
+			pg_fatal("invalid %s entry", YB_RESTORE_OPTIONS_DESC);
+		out[i] = (char) c;
+	}
+	out[i] = '\0';
+	return out;
+}
+
+/*
+ * YB: apply the options recorded in the YB RESTORE OPTIONS entry of a
+ * custom/directory/tar archive.  _printTocEntry generates owner statements at
+ * print time, and with --include-yb-metadata it guards them, checks the owner
+ * role (--dump-role-checks) and renames the owner (--rename-owner), all from
+ * DumpOptions.  pg_restore builds its DumpOptions from its own command line,
+ * which has none of these, so they come from the archive.  ysql_dump's own
+ * plain output already has them set; applying them again changes nothing.
+ * Lines: "-- include_yb_metadata", "-- dump_role_checks",
+ * "-- rename_owner <hex new owner> <hex source db owner>".
+ */
+static void
+ybApplyRestoreOptions(ArchiveHandle *AH)
+{
+	DumpOptions *dopt = AH->public.dopt;
+	TocEntry   *te;
+
+	for (te = AH->toc->next; te != AH->toc; te = te->next)
+	{
+		const char *line;
+
+		if (strcmp(te->desc, YB_RESTORE_OPTIONS_DESC) != 0 || te->defn == NULL)
+			continue;
+		for (line = te->defn; *line; )
+		{
+			const char *eol = strchr(line, '\n');
+			size_t		len = eol ? (size_t) (eol - line) : strlen(line);
+
+			if (len == strlen("-- include_yb_metadata") &&
+				strncmp(line, "-- include_yb_metadata", len) == 0)
+				dopt->include_yb_metadata = 1;
+			else if (len == strlen("-- dump_role_checks") &&
+					 strncmp(line, "-- dump_role_checks", len) == 0)
+				dopt->yb_dump_role_checks = 1;
+			else if (strncmp(line, "-- rename_owner ", 16) == 0)
+			{
+				const char *arg = line + 16;
+				const char *sp = memchr(arg, ' ', len - 16);
+
+				if (sp == NULL)
+					pg_fatal("invalid %s entry", YB_RESTORE_OPTIONS_DESC);
+				dopt->yb_rename_owner = ybDecodeHex(arg, sp - arg);
+				dopt->yb_source_db_owner =
+					ybDecodeHex(sp + 1, line + len - (sp + 1));
+			}
+			line += len + (eol ? 1 : 0);
+		}
+	}
 }
