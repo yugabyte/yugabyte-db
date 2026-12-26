@@ -87,20 +87,21 @@ ANALYZE mod_min_tbl;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT a FROM mod_null_tbl ORDER BY a LIMIT 5;
-                               QUERY PLAN                               
-------------------------------------------------------------------------
+                                                 QUERY PLAN                                                 
+------------------------------------------------------------------------------------------------------------
  Limit (actual rows=3.00 loops=1)
    Output: a
    ->  Sort (actual rows=3.00 loops=1)
          Output: a
          Sort Key: mod_null_tbl.a
          Sort Method: quicksort
-         ->  Seq Scan on public.mod_null_tbl (actual rows=3.00 loops=1)
+         ->  Index Only Scan using mod_null_tbl_bkt_a_idx on public.mod_null_tbl (actual rows=3.00 loops=1)
                Output: a
-               Storage Table Read Requests: 1
-               Storage Table Read Ops: 1
-               Storage Table Rows Scanned: 3
-(11 rows)
+               Heap Fetches: 0
+               Storage Index Read Requests: 1
+               Storage Index Read Ops: 1
+               Storage Index Rows Scanned: 3
+(12 rows)
 
 EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexOnlyScan(mod_null_tbl mod_null_tbl_bkt_a_idx) Set(enable_sort off) Set(yb_max_merge_scan_streams 64)*/ SELECT a FROM mod_null_tbl ORDER BY a LIMIT 5;
                                                  QUERY PLAN                                                 
@@ -217,20 +218,21 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT a FROM mod_neg_tbl ORDER BY a LIMIT 5;
-                              QUERY PLAN                               
------------------------------------------------------------------------
+                                                QUERY PLAN                                                 
+-----------------------------------------------------------------------------------------------------------
  Limit (actual rows=3.00 loops=1)
    Output: a
    ->  Sort (actual rows=3.00 loops=1)
          Output: a
          Sort Key: mod_neg_tbl.a
          Sort Method: quicksort
-         ->  Seq Scan on public.mod_neg_tbl (actual rows=3.00 loops=1)
+         ->  Index Only Scan using mod_neg_tbl_expr_a_idx on public.mod_neg_tbl (actual rows=3.00 loops=1)
                Output: a
-               Storage Table Read Requests: 1
-               Storage Table Read Ops: 1
-               Storage Table Rows Scanned: 3
-(11 rows)
+               Heap Fetches: 0
+               Storage Index Read Requests: 1
+               Storage Index Read Ops: 1
+               Storage Index Rows Scanned: 3
+(12 rows)
 
 EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexOnlyScan(mod_neg_tbl mod_neg_tbl_bkt_a_idx) Set(enable_sort off) Set(yb_max_merge_scan_streams 64)*/ SELECT a FROM mod_neg_tbl ORDER BY a LIMIT 5;
                                                 QUERY PLAN                                                
@@ -285,20 +287,21 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT a FROM mod_min_tbl ORDER BY a LIMIT 5;
-                              QUERY PLAN                               
------------------------------------------------------------------------
+                                                QUERY PLAN                                                 
+-----------------------------------------------------------------------------------------------------------
  Limit (actual rows=3.00 loops=1)
    Output: a
    ->  Sort (actual rows=3.00 loops=1)
          Output: a
          Sort Key: mod_min_tbl.a
          Sort Method: quicksort
-         ->  Seq Scan on public.mod_min_tbl (actual rows=3.00 loops=1)
+         ->  Index Only Scan using mod_min_tbl_expr_a_idx on public.mod_min_tbl (actual rows=3.00 loops=1)
                Output: a
-               Storage Table Read Requests: 1
-               Storage Table Read Ops: 1
-               Storage Table Rows Scanned: 3
-(11 rows)
+               Heap Fetches: 0
+               Storage Index Read Requests: 1
+               Storage Index Read Ops: 1
+               Storage Index Rows Scanned: 3
+(12 rows)
 
 EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexOnlyScan(mod_min_tbl mod_min_tbl_bkt_a_idx) Set(enable_sort off) Set(yb_max_merge_scan_streams 64)*/ SELECT a FROM mod_min_tbl ORDER BY a LIMIT 5;
                                                 QUERY PLAN                                                

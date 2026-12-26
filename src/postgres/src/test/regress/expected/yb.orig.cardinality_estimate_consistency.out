@@ -226,11 +226,11 @@ order by
  (a <= 500)  |                    |                                     |       500 |         1 | Distinct Index Only Scan | i_r_a      |  25 |   1
  (a <= 500)  |                    |                                     |      5000 |         2 | Index Only Scan          | i_r_a      |  22 |   1
  (b <= 500)  | ((b % 100) <= 33)  | (non_pushable((b)::bigint) <= 500)  |        56 |         1 | Index Only Scan          | i_r_b      |   9 |   1
- (pk <= 500) | ((pk % 100) <= 33) | (non_pushable((pk)::bigint) <= 500) |        56 |         1 | Index Scan               | r_pkey     |   3 |   1
+ (pk <= 500) | ((pk % 100) <= 33) | (non_pushable((pk)::bigint) <= 500) |        56 |         2 | Index Scan               | r_pkey     |   3 |   1
  (b <= 500)  | ((b % 100) <= 33)  | (non_pushable((b)::bigint) <= 500)  |        56 |         3 | Index Scan               | i_r_b      |   6 |   1
  (pk <= 500) | ((pk % 100) <= 33) |                                     |       167 |         1 | Bitmap Index Scan        | r_pkey     |  11 |   1
  (b <= 500)  | ((b % 100) <= 33)  |                                     |       167 |         2 | Index Only Scan          | i_r_b      |   8 |   1
- (pk <= 500) | ((pk % 100) <= 33) |                                     |       167 |         2 | Index Scan               | r_pkey     |   2 |   1
+ (pk <= 500) | ((pk % 100) <= 33) |                                     |       167 |         3 | Index Scan               | r_pkey     |   2 |   1
  (pk <= 500) | ((pk % 100) <= 33) |                                     |       167 |         4 | Bitmap Index Scan        | r_pkey     |  14 |   1
  (pk <= 500) | ((pk % 100) <= 33) |                                     |       167 |         4 | Bitmap Index Scan        | r_pkey     |  15 |   1
  (b <= 500)  | ((b % 100) <= 33)  |                                     |       167 |         6 | Bitmap Index Scan        | i_r_b      |  17 |   1
@@ -242,11 +242,11 @@ order by
  (pk <= 500) | ((pk % 100) <= 33) |                                     |       167 |        12 | Bitmap Index Scan        | r_pkey     |  12 |   1
  (b <= 500)  | ((b % 100) <= 33)  |                                     |       167 |        13 | Index Scan               | i_r_b      |   5 |   1
  (b <= 500)  |                    |                                     |       500 |         1 | Index Only Scan          | i_r_b      |   7 |   1
- (pk <= 500) |                    |                                     |       500 |         2 | Index Scan               | r_pkey     |   1 |   1
- (b <= 500)  |                    |                                     |       500 |         3 | Bitmap Index Scan        | i_r_b      |  10 |   2
- (b <= 500)  |                    |                                     |       500 |         3 | Bitmap Index Scan        | i_r_b      |  16 |   1
- (b <= 500)  |                    |                                     |       500 |         3 | Bitmap Index Scan        | i_r_b      |  19 |   1
- (b <= 500)  |                    |                                     |       500 |         3 | Bitmap Index Scan        | i_r_b      |  31 |   1
+ (b <= 500)  |                    |                                     |       500 |         2 | Bitmap Index Scan        | i_r_b      |  10 |   2
+ (b <= 500)  |                    |                                     |       500 |         2 | Bitmap Index Scan        | i_r_b      |  16 |   1
+ (b <= 500)  |                    |                                     |       500 |         2 | Bitmap Index Scan        | i_r_b      |  19 |   1
+ (b <= 500)  |                    |                                     |       500 |         2 | Bitmap Index Scan        | i_r_b      |  31 |   1
+ (pk <= 500) |                    |                                     |       500 |         6 | Index Scan               | r_pkey     |   1 |   1
  (pk <= 500) |                    |                                     |       500 |         7 | Bitmap Index Scan        | r_pkey     |  10 |   1
  (pk <= 500) |                    |                                     |       500 |         7 | Bitmap Index Scan        | r_pkey     |  13 |   1
  (pk <= 500) |                    |                                     |       500 |         7 | Bitmap Index Scan        | r_pkey     |  30 |   1

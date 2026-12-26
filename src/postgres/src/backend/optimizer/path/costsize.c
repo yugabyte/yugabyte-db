@@ -8438,8 +8438,12 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 		first_batch_rows = fmin(first_fetch_limit, first_batch_rows);
 	first_batch_frac = fmin(first_batch_rows / remote_filtered_rows, 1.0);
 
-	/* Block fetch cost from disk */
-	startup_cost += yb_seq_block_cost;
+	/*
+	 * Block fetch cost from disk.  The first block is read after a seek and
+	 * continues no sequential read, so charge it as a random read and the
+	 * blocks after the first as sequential reads.
+	 */
+	startup_cost += yb_random_block_cost;
 	yb_charge_startup_cost_by_first_batch((num_blocks - 1) * yb_seq_block_cost,
 										  first_batch_frac,
 										  &startup_cost, &run_cost);
@@ -11394,19 +11398,22 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		}
 
 		/*
-		 * If this is a primary index scan, pages from the disk will likely be
-		 * fetched in sequential order as they are sorted by the primary key.
-		 * If this is a secondary index scan, we assume that the pages are
-		 * fetched in random order.
+		 * The first page is read after a seek, so it is a random read for a
+		 * primary and for a secondary index scan.  If this is a primary index
+		 * scan, the pages after the first will likely be fetched in
+		 * sequential order as they are sorted by the primary key.  If this is
+		 * a secondary index scan, we assume that they are fetched in random
+		 * order.
 		 */
 		Cost		per_block_cost = (is_primary_index ? yb_seq_block_cost :
 									  yb_random_block_cost);
 
-		table_sst_read_cost = num_docdb_blocks_fetched * per_block_cost;
+		table_sst_read_cost = yb_random_block_cost +
+			(num_docdb_blocks_fetched - 1) * per_block_cost;
 
-		startup_cost += per_block_cost;
+		startup_cost += yb_random_block_cost;
 		yb_charge_startup_cost_by_first_batch(table_sst_read_cost -
-											  per_block_cost,
+											  yb_random_block_cost,
 											  table_first_batch_frac,
 											  &startup_cost, &run_cost);
 	}

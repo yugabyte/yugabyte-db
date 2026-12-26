@@ -623,10 +623,10 @@ ANALYZE r5n;
 \unset Q3
 
 -- Merge secondary index scan VS merge PK scan
--- Third hint is to use the expression index as the second hint ends up using
--- the PK index.
+-- The second hint ends up using the expression index here and the PK index in
+-- yb.orig.merge_scan_range, so the third hint is to use the PK index.
 \set query ':P :Q SELECT r2, r3, r4, n, r1, (greatest(r2, r3, r4) - least(r2, r3, r4)) FROM r5n WHERE r1 IN (1, 2, 3, 4) AND (greatest(r2, r3, r4) - least(r2, r3, r4)) IN (1, 2, 3, 4) ORDER BY r2, r3, r4, n LIMIT 5;'
-\set Q3 '/*+IndexScan(r5n r5n_expr_r2_r3_r4_idx) Set(yb_max_merge_scan_streams 64)*/'
+\set Q3 '/*+IndexScan(r5n r5n_pkey) Set(yb_max_merge_scan_streams 64)*/'
 \i :run_query
 \unset Q3
 

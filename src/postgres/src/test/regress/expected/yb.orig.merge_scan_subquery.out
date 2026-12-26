@@ -204,14 +204,14 @@ EXPLAIN (VERBOSE, COSTS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT * FRO
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (VERBOSE, COSTS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT * FROM (SELECT v FROM sq_tbl ORDER BY v LIMIT 5) x;
-              QUERY PLAN               
----------------------------------------
+                             QUERY PLAN                              
+---------------------------------------------------------------------
  Limit
    Output: sq_tbl.v
    ->  Sort
          Output: sq_tbl.v
          Sort Key: sq_tbl.v
-         ->  Seq Scan on public.sq_tbl
+         ->  Index Only Scan using sq_tbl_bkt_v_idx on public.sq_tbl
                Output: sq_tbl.v
 (7 rows)
 

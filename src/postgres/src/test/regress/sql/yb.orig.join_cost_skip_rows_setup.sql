@@ -182,6 +182,8 @@ analyze nnl_o;
 --            the join key.  Every query aliases its outer `o` and its inner
 --            `i`, so one Leading() hint pins the sides for all of them.
 -- methods  : the two join methods that model the bound.
+-- group_method_hints : the hints that a group adds to a method's own, to pin
+--            a scan that the method's hint leaves to the planner.
 ------------------------------------------------------------------------------
 drop table if exists variants cascade;
 create table variants (
@@ -198,6 +200,21 @@ create table methods (mid int primary key, label text, hint text);
 insert into methods values
     (1, 'MJ',  'Leading((o i)) MergeJoin(o i)'),
     (2, 'BNL', 'Leading((o i)) YbBatchedNL(o i)');
+
+drop table if exists group_method_hints cascade;
+create table group_method_hints (gid int, method text, hint text not null,
+                                 primary key (gid, method));
+
+-- The hint that a group's variants run with under a method: the method's own
+-- hint, then the group's hint for that method, if any.
+drop function if exists method_hint cascade;
+create function method_hint(gid int, method text, hint text) returns text
+language sql stable as
+$$
+    select hint || coalesce(
+        (select ' ' || h.hint from group_method_hints h
+         where h.gid = method_hint.gid and h.method = method_hint.method), '');
+$$;
 
 -- Run one variant with the supplied hint comment under EXPLAIN (FORMAT JSON)
 -- and return the plan tree.  With exec (the default) the query is executed
@@ -292,7 +309,8 @@ select
 from
     variants v,
     methods m,
-    lateral explain_join_json(m.hint, v.query, false) plan,
+    lateral explain_join_json(method_hint(v.gid, m.label, m.hint), v.query,
+                              false) plan,
     lateral (
         select jsonb_path_query_first(
             plan, 'strict $.**{0 to last} ? (@."Node Type" like_regex "(Join|Nested Loop)")')
@@ -329,7 +347,8 @@ select
 from
     variants v,
     methods m,
-    lateral explain_join_json(m.hint, v.query) plan,
+    lateral explain_join_json(method_hint(v.gid, m.label, m.hint),
+                              v.query) plan,
     lateral (select plan->0)         s0(summary),
     lateral (select plan->0->'Plan') r0(root);
 
