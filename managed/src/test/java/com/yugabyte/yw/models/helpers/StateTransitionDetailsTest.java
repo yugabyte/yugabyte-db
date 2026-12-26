@@ -9,6 +9,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.NullNode;
 import com.yugabyte.yw.common.DeltaEvaluator;
 import com.yugabyte.yw.common.DeltaEvaluator.DeltaRetainLatest;
 import com.yugabyte.yw.common.PlatformServiceException;
@@ -61,6 +62,45 @@ public class StateTransitionDetailsTest {
             Json.toJson(new StateTransitionDetails(true, delta, true)),
             StateTransitionDetails.class);
     assertEquals(Boolean.TRUE, roundTrip.getRollbackSupported());
+  }
+
+  private static Set<UUID> certificateUuids(
+      UniverseDefinitionTaskParams before, UniverseDefinitionTaskParams target) {
+    return new StateTransitionDetails(
+            true, DeltaEvaluator.buildDeltaJsonTree(Json.toJson(before), Json.toJson(target)))
+        .getCertificateUuids();
+  }
+
+  @Test
+  public void certificateUuidsAreTheCasBeforeAndAfterTheTask() {
+    UUID oldRootCA = UUID.randomUUID();
+    UUID newRootCA = UUID.randomUUID();
+    UUID clientRootCA = UUID.randomUUID();
+    UniverseDefinitionTaskParams noTls = new UniverseDefinitionTaskParams();
+    UniverseDefinitionTaskParams before = new UniverseDefinitionTaskParams();
+    before.rootAndClientRootCASame = false;
+    before.rootCA = oldRootCA;
+    before.setClientRootCA(clientRootCA);
+    UniverseDefinitionTaskParams target = new UniverseDefinitionTaskParams();
+    target.rootAndClientRootCASame = false;
+    target.rootCA = newRootCA;
+    target.setClientRootCA(clientRootCA);
+
+    assertEquals(Set.of(oldRootCA, newRootCA, clientRootCA), certificateUuids(before, target));
+    assertEquals(Set.of(newRootCA, clientRootCA), certificateUuids(noTls, target));
+    assertEquals(Set.of(oldRootCA, clientRootCA), certificateUuids(before, noTls));
+    assertEquals(Set.of(), certificateUuids(noTls, noTls));
+  }
+
+  @Test
+  public void certificateUuidsIgnoreTheRestOfTheCheckpoint() {
+    UUID rootCA = UUID.randomUUID();
+    JsonNode delta =
+        Json.newObject().put("rootCA", rootCA.toString()).put("clusters", "from another build");
+    assertEquals(Set.of(rootCA), new StateTransitionDetails(true, delta).getCertificateUuids());
+    assertEquals(Set.of(), new StateTransitionDetails(true, null).getCertificateUuids());
+    assertEquals(
+        Set.of(), new StateTransitionDetails(true, NullNode.getInstance()).getCertificateUuids());
   }
 
   @Test

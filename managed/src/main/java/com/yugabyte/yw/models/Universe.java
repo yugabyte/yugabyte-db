@@ -74,6 +74,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import lombok.Builder;
 import lombok.Data;
@@ -1476,13 +1477,26 @@ public class Universe extends Model {
 
   public static Set<Universe> universeDetailsIfCertsExists(UUID certUUID, UUID customerUUID) {
     return Customer.get(customerUUID).getUniverses().stream()
-        .filter(
-            s ->
-                (s.getUniverseDetails().rootCA != null
-                        && s.getUniverseDetails().rootCA.equals(certUUID))
-                    || (s.getUniverseDetails().getClientRootCA() != null
-                        && s.getUniverseDetails().getClientRootCA().equals(certUUID)))
+        .filter(u -> u.getCertificateUuidsInUse().contains(certUUID))
         .collect(Collectors.toSet());
+  }
+
+  /**
+   * The CAs this universe needs: its current ones, and those of the task holding its checkpoint.
+   * During a root CA rotation the current one is a temporary cert, but a retry still needs the new
+   * CA, and the old CA's directory holds the temporary cert's file.
+   */
+  @JsonIgnore
+  public Set<UUID> getCertificateUuidsInUse() {
+    Set<UUID> certUuids = new HashSet<>();
+    if (stateTransitionDetails != null) {
+      certUuids.addAll(stateTransitionDetails.getCertificateUuids());
+    }
+    UniverseDefinitionTaskParams details = getUniverseDetails();
+    Stream.of(details.rootCA, details.getClientRootCA())
+        .filter(Objects::nonNull)
+        .forEach(certUuids::add);
+    return certUuids;
   }
 
   public static Set<Universe> universeDetailsIfReleaseExists(String ybSoftwareVersion) {
