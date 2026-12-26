@@ -300,11 +300,8 @@ YbReleaseStaleReplicationSlotEntries(const char *name)
 }
 
 /*
- * YB: Build the advisory-lock tag used to guard the named replication slot.
- *
- * objsubid = 2 picks the (int4, int4) advisory-lock key form, where the two
- * int4s are the classid (ADVISORY_LOCK_CLASSID_REPL_SLOT) and the 32-bit
- * hash of the slot name.
+ * YB: Build the advisory-lock tag used to guard the named replication slot,
+ * keyed by the 32-bit hash of the slot name.
  */
 static void
 YbBuildReplicationSlotLockTag(const char *slot_name, LOCKTAG *tag)
@@ -314,11 +311,8 @@ YbBuildReplicationSlotLockTag(const char *slot_name, LOCKTAG *tag)
 	name_hash = hash_bytes((const unsigned char *) slot_name,
 						   strlen(slot_name));
 
-	SET_LOCKTAG_ADVISORY(*tag,
-						 YB_INTERNAL_ADVISORY_LOCK_DB_OID,
-						 ADVISORY_LOCK_CLASSID_REPL_SLOT,
-						 name_hash,
-						 /* objsubid= */ 2);
+	YB_SET_INTERNAL_ADVISORY_LOCKTAG(*tag, ADVISORY_LOCK_CLASSID_REPL_SLOT,
+									 name_hash);
 }
 
 /* Number of consecutive RPC timeouts before escalating the log message to WARNING. */

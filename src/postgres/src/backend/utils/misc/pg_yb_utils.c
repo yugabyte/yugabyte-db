@@ -79,6 +79,7 @@
 #include "catalog/pg_statistic_d.h"
 #include "catalog/pg_statistic_ext_d.h"
 #include "catalog/pg_statistic_ext_data_d.h"
+#include "catalog/pg_subscription_d.h"
 #include "catalog/pg_tablespace.h"
 #include "catalog/pg_trigger.h"
 #include "catalog/pg_type.h"
@@ -2465,6 +2466,7 @@ bool		yb_disable_parallel_query_in_ddl = true;
 bool		yb_enable_advanced_index_cond_fold = true;
 bool		yb_enable_pg_subscription = false;
 int			yb_insert_on_conflict_read_batch_size = 1024;
+int			yb_subscription_takeover_probe_interval_ms = 60000; /* 60 s */
 bool		yb_enable_fkey_catcache = true;
 bool		yb_enable_fkey_batched_docdb_lookup_when_types_mismatch = true;
 bool		yb_enable_nop_alter_role_optimization = true;
@@ -4540,7 +4542,6 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 		case T_DropOwnedStmt:
 		case T_DropReplicationSlotCmd:
 		case T_DropRoleStmt:
-		case T_DropSubscriptionStmt:
 		case T_DropTableSpaceStmt:
 		case T_DropUserMappingStmt:
 			break;
@@ -4624,13 +4625,11 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 		case T_AlterObjectSchemaStmt:
 		case T_AlterOpFamilyStmt:
 		case T_AlterOperatorStmt:
-		case T_AlterOwnerStmt:
 		case T_AlterPolicyStmt:
 		case T_AlterPublicationStmt:
 		case T_AlterRoleSetStmt:
 		case T_AlterSeqStmt:
 		case T_AlterStatsStmt:
-		case T_AlterSubscriptionStmt:
 		case T_AlterSystemStmt:
 		case T_AlterTSConfigurationStmt:
 		case T_AlterTSDictionaryStmt:
@@ -4641,6 +4640,29 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 		case T_AlternativeSubPlan:
 		case T_ReassignOwnedStmt:
 		case T_AlterTypeStmt:
+			break;
+
+		case T_AlterOwnerStmt:
+			/* See T_AlterSubscriptionStmt. */
+			if (castNode(AlterOwnerStmt, parsetree)->objectType ==
+				OBJECT_SUBSCRIPTION)
+			{
+				is_breaking_change = false;
+				is_version_increment = true;
+			}
+			break;
+
+		case T_AlterSubscriptionStmt:
+		case T_DropSubscriptionStmt:
+			/*
+			 * Changes no user table metadata, so concurrent transactions
+			 * need not abort.  Apply workers on other nodes re-read
+			 * pg_subscription only once the catalog version changes, so the
+			 * bump must not depend on
+			 * yb_always_increment_catalog_version_on_ddl.
+			 */
+			is_breaking_change = false;
+			is_version_increment = true;
 			break;
 
 		case T_AlterRoleStmt:
@@ -4728,6 +4750,12 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 					is_version_increment = false;
 					is_altering_existing_data = true;
 					YBMarkTxnUsesTempRelAndSetTxnId();
+				}
+				/* See T_AlterSubscriptionStmt. */
+				if (stmt->renameType == OBJECT_SUBSCRIPTION)
+				{
+					is_breaking_change = false;
+					is_version_increment = true;
 				}
 				break;
 			}
@@ -11668,4 +11696,82 @@ YbGetFederatedForeignTableBackingRelid(Oid ft_relid)
 		return InvalidOid;
 
 	return get_relname_relid(table_name, namespace_oid);
+}
+
+/* Lock id guarding which node's apply worker runs subscription subid. */
+YbcAdvisoryLockId
+YbSubscriptionAdvisoryLockId(Oid subid)
+{
+	LOCKTAG		tag;
+
+	YB_SET_INTERNAL_ADVISORY_LOCKTAG(tag, ADVISORY_LOCK_CLASSID_SUBSCRIPTION,
+									 subid);
+	return GetYBAdvisoryLockId(tag);
+}
+
+/*
+ * Make the next catalog read see the latest committed state: drop the pinned
+ * catalog read time and the catalog snapshot's read point.  For catalog rows
+ * written without a catalog version bump, such as pg_subscription_rel.
+ */
+void
+YbResetCatalogReadState(void)
+{
+	YbInvalidateCatalogSnapshot();
+	YbResetTransactionReadPoint(true /* is_catalog_snapshot */ );
+}
+
+/*
+ * Take subscription subid's lock before reading its pg_subscription row for a
+ * read-modify-write outside subscription DDL.  YB writes back every column of
+ * an updated catalog row, and under object locking a catalog write gets no
+ * write-write conflict check; the object lock is what orders it after a
+ * concurrent ALTER SUBSCRIPTION.  A row read before the lock would undo an
+ * ALTER that commits while this waits.  Acquiring the lock also applies that
+ * ALTER's invalidations (LockSharedObject calls AcceptInvalidationMessages),
+ * so the read sees it.  ALTER SUBSCRIPTION and OWNER TO likewise re-read
+ * their row under the lock, so neither side writes back the other's old row.
+ */
+void
+YbLockSubscriptionForUpdate(Oid subid)
+{
+	LockSharedObject(SubscriptionRelationId, subid, 0, AccessShareLock);
+}
+
+/*
+ * Whether this node has what logical replication subscriptions need:
+ * transactional DDL, which their catalog writes join (YB_BEGIN_SYS_TABLE_WRITE),
+ * and cluster-wide object locking and invalidation messages, which carry
+ * subscription DDL run on another node to this node's workers.  Call it in a
+ * transaction: whether that takes global object locks is latched per
+ * transaction.
+ */
+bool
+YbSubscriptionsSupported(void)
+{
+	return YBIsDdlTransactionBlockEnabled() &&
+		YBCUsingObjectLocksGloballyForCurrentTxn() &&
+		YbIsInvalidationMessageEnabled();
+}
+
+/* errdetail for !YbSubscriptionsSupported() */
+int
+YbSubscriptionsUnsupportedDetail(void)
+{
+	return errdetail("Subscriptions require transactional DDL (ysql_yb_ddl_transaction_block_enabled), cluster-wide object locking and invalidation messages (ysql_yb_enable_invalidation_messages, in per-database catalog version mode). Cluster-wide object locking, and with it transactional DDL, is off while disable_global_object_locks is set, and until the upgrade that turns it on is finalized.");
+}
+
+/*
+ * See YB_BEGIN_SYS_TABLE_WRITE.  Without transactional DDL, DDL that writes a
+ * subscription's catalog rows fails here, such as DROP SUBSCRIPTION or a DROP
+ * TABLE of a subscribed table; the workers do not start then.
+ */
+void
+YbRequireSubscriptionDdlTxnBlock(void)
+{
+	if (!YBIsDdlTransactionBlockEnabled())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("logical replication subscriptions require transactional DDL"),
+				 errhint("Set ysql_yb_ddl_transaction_block_enabled. Transactional DDL is also off without cluster-wide object locking, such as while disable_global_object_locks is set.")));
 }

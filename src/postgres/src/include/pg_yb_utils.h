@@ -725,6 +725,16 @@ extern bool yb_disable_parallel_query_in_ddl;
 extern int	yb_insert_on_conflict_read_batch_size;
 
 /*
+ * How often a launcher re-probes the advisory lock of a subscription that
+ * another node's apply worker owns, so it can take over if that owner dies.
+ * Each probe is a no-wait lock acquire, a transactional write to the advisory
+ * lock table, and every non-owning node pays it for every subscription.  It
+ * adds to the time the owner's lock takes to be freed: at once when the apply
+ * worker exits, but only when its session expires when the whole node dies.
+ */
+extern int	yb_subscription_takeover_probe_interval_ms;
+
+/*
  * Enable preloading of foreign key information into the relation cache.
  */
 extern bool yb_enable_fkey_catcache;
@@ -1995,7 +2005,23 @@ extern void HandleExplicitRowLockStatus(YbcPgExplicitRowLockStatus status);
 /* YB: classid for replication slot advisory locks. */
 #define ADVISORY_LOCK_CLASSID_REPL_SLOT	2
 
+/* classid for logical replication subscription advisory locks. */
+#define ADVISORY_LOCK_CLASSID_SUBSCRIPTION	3
+
+/*
+ * Tag of an internal advisory lock.  objsubid 2 picks the (int4, int4) key
+ * form: the classid above and a 32-bit key.
+ */
+#define YB_SET_INTERNAL_ADVISORY_LOCKTAG(tag, classid, key) \
+	SET_LOCKTAG_ADVISORY(tag, YB_INTERNAL_ADVISORY_LOCK_DB_OID, classid, key, 2)
+
 extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);
+extern YbcAdvisoryLockId YbSubscriptionAdvisoryLockId(Oid subid);
+extern void YbResetCatalogReadState(void);
+extern void YbLockSubscriptionForUpdate(Oid subid);
+extern bool YbSubscriptionsSupported(void);
+extern int	YbSubscriptionsUnsupportedDetail(void);
+extern void YbRequireSubscriptionDdlTxnBlock(void);
 extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
 
 /*
@@ -2006,5 +2032,55 @@ extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
 #define YB_XCLUSTER_DDL_REPLICATION_NAME		"yb_xcluster_ddl_replication"
 #define YB_XCLUSTER_DDL_QUEUE_TABLE_NAME		"ddl_queue"
 #define YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME	"replicated_ddls"
+
+/*
+ * Defined in inval.c; in logical replication workers, asserts the
+ * current command queued no invalidation outside pg_subscription /
+ * pg_subscription_rel.
+ */
+#ifdef USE_ASSERT_CHECKING
+extern void YbAssertSubscriptionInvalsOnly(void);
+#else
+#define YbAssertSubscriptionInvalsOnly() ((void) 0)
+#endif
+
+/*
+ * Run a catalog write made outside a DDL statement, such as by a logical
+ * replication worker, as DDL of the given mode.  It joins the enclosing
+ * transaction, so it requires transactional DDL and fails without it
+ * (YbRequireSubscriptionDdlTxnBlock).
+ *
+ * YB_DDL_MODE_VERSION_INCREMENT: other nodes must refresh their cached rows.
+ * For the pg_subscription writes DisableSubscription, UpdateTwoPhaseState and
+ * clear_subscription_skip_lsn.
+ *
+ * YB_DDL_MODE_SILENT_ALTERING: for the pg_subscription_rel writes.  Made by a
+ * worker, their consumers are on its own node and reached by sinval, except
+ * ALTER SUBSCRIPTION ... REFRESH, which flushes its cache before reading
+ * table states.  Made by ALTER or DROP SUBSCRIPTION, they ride on its
+ * unconditional version bump.  CREATE SUBSCRIPTION bumps only with
+ * yb_always_increment_catalog_version_on_ddl, but its rows belong to a new
+ * subscription that no worker has read yet.
+ *
+ * Assert builds check that a worker's write queued no invalidation for any
+ * other catalog (YbAssertSubscriptionInvalsOnly).
+ */
+#define YB_BEGIN_SYS_TABLE_WRITE(mode) \
+	do { \
+		if (IsYugaByteEnabled()) \
+		{ \
+			YbRequireSubscriptionDdlTxnBlock(); \
+			YBAddDdlTxnState(mode); \
+		} \
+	} while (0)
+
+#define YB_END_SYS_TABLE_WRITE() \
+	do { \
+		if (IsYugaByteEnabled()) \
+		{ \
+			YbAssertSubscriptionInvalsOnly(); \
+			YBMergeDdlTxnState(); \
+		} \
+	} while (0)
 
 #endif							/* PG_YB_UTILS_H */
