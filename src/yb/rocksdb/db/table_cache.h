@@ -116,6 +116,10 @@ class TableCache {
              GetContext* get_context, HistogramImpl* file_read_hist = nullptr,
              bool skip_filters = false);
 
+  // Creates a cache to hold up to capacity open table readers, with the replacement policy
+  // --db_block_cache_type selects.
+  static std::shared_ptr<Cache> NewCache(size_t capacity, int num_shard_bits);
+
   // Evict any entry for the specified file number
   static void Evict(Cache* cache, uint64_t file_number);
 
