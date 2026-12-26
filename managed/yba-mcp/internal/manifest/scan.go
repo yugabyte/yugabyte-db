@@ -50,29 +50,103 @@ type Manifest struct {
 	Issues      []string  `json:"issues,omitempty"`
 }
 
-// keptEnv lists the parent variables the CLI gets. Every other variable is dropped, so cloud
-// credentials (AWS_*, GOOGLE_*, AZURE_*, OCI_*, VAULT_*) and YBA_* never reach the CLI.
-// GODEBUG passes so that GODEBUG=fips140=on turns on FIPS mode in the CLI.
-var keptEnv = []string{"HOME=", "USER=", "PATH=", "TMPDIR=", "TZ=", "LANG=", "LC_", "GODEBUG=",
-	"HTTP_PROXY=", "HTTPS_PROXY=", "NO_PROXY=", "http_proxy=", "https_proxy=", "no_proxy=",
-	"SSL_CERT_FILE=", "SSL_CERT_DIR="}
+// EnvAllowlist is every parent variable that reaches the CLI under its own name. The rest,
+// YBA_* and cloud credentials included, is dropped: YBA_HOST and YBA_APITOKEN would override
+// the target's config file.
+var EnvAllowlist = map[string]bool{
+	// Needed to run, reach YBA through a proxy, and trust its CA.
+	"PATH": true, "HOME": true, "TMPDIR": true, "LANG": true, "LC_ALL": true, "TZ": true,
+	"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true,
+	"http_proxy": true, "https_proxy": true, "no_proxy": true,
+	"SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+	// GODEBUG=fips140=on turns on FIPS mode in the CLI.
+	"GODEBUG": true,
+}
 
-// CleanEnv returns the kept parent variables plus extra vars.
-func CleanEnv(extra ...string) []string {
+// SecretEnvPrefix marks a parent variable as a secret the user gave to yba-mcp. The server
+// cannot tell the client's env block from the inherited shell env, so a plain AWS_* never
+// passes; only YBA_MCP_<NAME> does, renamed to <NAME>.
+const SecretEnvPrefix = "YBA_MCP_"
+
+// SecretEnvByCommand is the <NAME>s that each Phase 1 create reads when its flags are empty,
+// from managed/yba-cli/cmd. A write gets only its own; a create not listed gets none.
+var SecretEnvByCommand = map[string][]string{
+	"provider aws create":         {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"},
+	"provider gcp create":         {"GOOGLE_APPLICATION_CREDENTIALS"},
+	"provider azure create":       azureProviderEnv,
+	"storage-config s3 create":    {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"},
+	"storage-config gcs create":   {"GOOGLE_APPLICATION_CREDENTIALS"},
+	"storage-config azure create": {"AZURE_STORAGE_SAS_TOKEN"},
+	"ear aws create":              {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"},
+	"ear gcp create":              {"GOOGLE_APPLICATION_CREDENTIALS"},
+	"ear azure create":            {"AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_TENANT_ID"},
+	"ear hashicorp-vault create":  {"VAULT_ADDR", "VAULT_TOKEN"},
+	"ear oci create": {"OCI_FINGERPRINT", "OCI_PRIVATE_KEY_FILE", "OCI_REGION", "OCI_TENANCY",
+		"OCI_USER"},
+	"eit hashicorp-vault create": {"VAULT_ADDR", "VAULT_TOKEN"},
+}
+
+var azureProviderEnv = []string{"AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_RG",
+	"AZURE_SUBSCRIPTION_ID", "AZURE_TENANT_ID"}
+
+// SecretEnv is every <NAME> in SecretEnvByCommand.
+var SecretEnv = func() map[string]bool {
+	m := map[string]bool{}
+	for _, names := range SecretEnvByCommand {
+		for _, n := range names {
+			m[n] = true
+		}
+	}
+	return m
+}()
+
+// CommandSecrets returns the <NAME>s that the create in argv reads. The command path is the
+// args before the first flag.
+func CommandSecrets(args []string) []string {
+	var path []string
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			break
+		}
+		path = append(path, a)
+	}
+	return SecretEnvByCommand[Key(path)]
+}
+
+// SecretVars returns the sorted YBA_MCP_<NAME> parent variables that a write of argv gets.
+func SecretVars(args []string) []string {
+	var names []string
+	for _, n := range CommandSecrets(args) {
+		if _, ok := os.LookupEnv(SecretEnvPrefix + n); ok {
+			names = append(names, SecretEnvPrefix+n)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// CleanEnv returns the allowlisted parent vars, then YBA_MCP_<NAME> as <NAME> for each of
+// secrets, then extra vars. A later var wins over an earlier one of the same name, because
+// exec keeps the last value of a name. Only writes may pass secrets.
+func CleanEnv(secrets []string, extra ...string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
-		for _, k := range keptEnv {
-			if strings.HasPrefix(kv, k) {
-				env = append(env, kv)
-				break
-			}
+		name, _, _ := strings.Cut(kv, "=")
+		if EnvAllowlist[name] {
+			env = append(env, kv)
+		}
+	}
+	for _, n := range secrets {
+		if v, ok := os.LookupEnv(SecretEnvPrefix + n); ok && SecretEnv[n] {
+			env = append(env, n+"="+v)
 		}
 	}
 	return append(env, extra...)
 }
 
 // CLICommand builds a CLI call with the CleanEnv env. A non-empty home is the HOME of the call.
-func CLICommand(ctx context.Context, cli, home string, preview bool,
+// secrets names the YBA_MCP_ secrets to pass; only a write sets it.
+func CLICommand(ctx context.Context, cli, home string, preview bool, secrets []string,
 	args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, cli, args...)
 	var extra []string
@@ -82,7 +156,7 @@ func CLICommand(ctx context.Context, cli, home string, preview bool,
 	if preview {
 		extra = append(extra, "YBA_FF_PREVIEW=true")
 	}
-	cmd.Env = CleanEnv(extra...)
+	cmd.Env = CleanEnv(secrets, extra...)
 	return cmd
 }
 
@@ -117,7 +191,7 @@ func (s *scanner) run(args ...string) (string, error) {
 	defer func() { <-s.sem }()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := CLICommand(ctx, s.cli, s.home, s.preview, args...)
+	cmd := CLICommand(ctx, s.cli, s.home, s.preview, nil, args...)
 	cmd.Dir = s.home
 	out, err := cmd.Output()
 	var ee *exec.ExitError
@@ -512,7 +586,7 @@ func ScanBoth(cli string) (clean, prev *Manifest, err error) {
 func CLIVersion(cli string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, err := CLICommand(ctx, cli, "", false, "--version").Output()
+	out, err := CLICommand(ctx, cli, "", false, nil, "--version").Output()
 	if err != nil {
 		return "", fmt.Errorf("%s --version: %w", cli, err)
 	}

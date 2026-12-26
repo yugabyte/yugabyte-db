@@ -201,3 +201,32 @@ func TestParseHelpReportsScannerError(t *testing.T) {
 		t.Error("a help line over the buffer did not return an error")
 	}
 }
+
+func TestSecretVars(t *testing.T) {
+	t.Setenv("YBA_MCP_VAULT_TOKEN", "t")
+	t.Setenv("YBA_MCP_AWS_SECRET_ACCESS_KEY", "k")
+	t.Setenv("YBA_MCP_AWS_SESSION_TOKEN", "not-sent-by-the-cli")
+	t.Setenv("VAULT_TOKEN", "inherited")
+	vault := []string{"ear", "hashicorp-vault", "create", "--name=v"}
+	if got := strings.Join(SecretVars(vault), ","); got != "YBA_MCP_VAULT_TOKEN" {
+		t.Errorf("SecretVars(vault create) = %s; want YBA_MCP_VAULT_TOKEN", got)
+	}
+	// A create gets only the variables its CLI code reads; one that reads none gets none.
+	s3 := []string{"storage-config", "s3", "create"}
+	if got := strings.Join(SecretVars(s3), ","); got != "YBA_MCP_AWS_SECRET_ACCESS_KEY" {
+		t.Errorf("SecretVars(s3 create) = %s", got)
+	}
+	if got := SecretVars([]string{"universe", "create"}); len(got) != 0 {
+		t.Errorf("SecretVars(universe create) = %v; want none", got)
+	}
+	env := strings.Join(CleanEnv(CommandSecrets(s3)), "\n")
+	if strings.Contains(env, "VAULT_TOKEN") || !strings.Contains(env, "AWS_SECRET_ACCESS_KEY=k") {
+		t.Errorf("CleanEnv(s3 create) = %s", env)
+	}
+	// The scan and reads never get a secret.
+	for _, kv := range CleanEnv(nil) {
+		if strings.HasPrefix(kv, "VAULT_TOKEN=") {
+			t.Errorf("CleanEnv(nil) has %s", kv)
+		}
+	}
+}
