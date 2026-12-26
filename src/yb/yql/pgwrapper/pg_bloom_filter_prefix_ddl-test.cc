@@ -342,8 +342,7 @@ TEST_F(PgBloomFilterPrefixDdlTest, RoutesCarryKeyValue) {
   ASSERT_OK(conn_->Execute("ALTER TABLE ONLY p ADD PRIMARY KEY (k1 ASC, k2 ASC)"));
   ASSERT_OK(CheckValue("p1", 2));
   ASSERT_OK(CheckValue("p2", 1));
-  auto p3_key = conn_->Execute("ALTER TABLE p3 ADD PRIMARY KEY (k1 ASC, k2 ASC)");
-  LOG(INFO) << "Partition without a key after the parent's ONLY key: " << p3_key;
+  ASSERT_OK(conn_->Execute("ALTER TABLE p3 ADD PRIMARY KEY (k1 ASC, k2 ASC)"));
   ASSERT_OK(CheckValue("p3", std::nullopt));
 
   // The parent's key doesn't have a value, so its rebuild removes the value of the partition.

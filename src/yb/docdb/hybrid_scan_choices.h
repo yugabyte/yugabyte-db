@@ -249,9 +249,8 @@ class HybridScanChoices : public ScanChoices {
       const dockv::KeyBytes& upper_doc_key,
       Slice table_key_prefix);
 
-  // Chooses the bloom filter mode: variable if options fix more leading key columns than both
-  // bounds share, otherwise fixed if the bounds share enough of them. PrepareIterator() can still
-  // switch from variable to fixed.
+  // Chooses the bloom filter mode. With only kUpToV3, does it the same way as before
+  // DocKeyPrefixFilter.<k>, otherwise see InitBloomFilter().
   Status Init(
       const DocReadContext& doc_read_context, BloomFilterPolicyGroups bloom_filter_policy_groups);
 
@@ -276,7 +275,9 @@ class HybridScanChoices : public ScanChoices {
   // Values of the leading DocKey components of a scan bound, pointing into the bound.
   using ComponentValues = boost::container::small_vector<Slice, 8>;
 
-  // The part of Init() for when bloom_filter_policy_groups is not only kUpToV3.
+  // The part of Init() for when bloom_filter_policy_groups is not only kUpToV3. Chooses variable
+  // mode if options fix more leading key columns than both bounds share, otherwise fixed if the
+  // bounds share enough of them. PrepareIterator() can still switch from variable to fixed.
   Status InitBloomFilter(const Schema& schema, BloomFilterPolicyGroups bloom_filter_policy_groups);
 
   // Returns 0 if fewer than min_key_columns leading key columns have only single-value options.
