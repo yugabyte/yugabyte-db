@@ -40,10 +40,18 @@ extern void YbXactStateSetActiveSubTransaction(SubTransactionId id);
 extern void YbXactStateSetIsolationLevel(int pggate_isolation_level);
 extern void YbXactStateSetReadOnly(bool read_only);
 extern void YbXactStateSetDeferrable(bool deferrable);
+extern void YbXactStateSetFollowerReads(bool enabled, int32_t staleness_ms);
+extern void YbXactStateSetClampUncertaintyWindow(bool clamp);
+
+/* Read points */
+extern void YbXactStateEnsureReadPoint(void);
+extern void YbXactStateResetReadPoint(bool is_catalog_snapshot);
 
 /* Called by pggate through YbcPgCallbacks */
 extern void YbXactStateRecordOperation(const YbcPgTxnOpNeeds *needs);
 extern void YbXactStateNextSerialNo(void);
+extern YbcReadTimeSource YbXactStateGetReadTimeSource(bool is_catalog_snapshot,
+													  bool needed_before_response);
 
 /* Parallel workers */
 extern void YbXactStateDump(YbcPgSessionState *session_state);

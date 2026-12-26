@@ -416,7 +416,22 @@ typedef struct {
   // On a transaction conflict the transaction is recreated with the priority of the last one, or it
   // could get a higher priority and cancel the other transaction.
   bool use_saved_priority;
+  // Applies only while read_only is set.
+  bool follower_reads;
+  int32_t follower_read_staleness_ms;
+  // The current query got a strong object lock, which returns the latest hybrid time of all nodes.
+  // So its read points need no uncertainty window.
+  bool clamp_uncertainty_window;
 } YbcPgTxnState;
+
+// How a read point gets its read time, while it has none. See ReadTimeSource in pg_client.proto.
+typedef enum {
+  YB_READ_TIME_PICKED_BY_TABLET,
+  YB_READ_TIME_PICKED_NOW,
+  YB_READ_TIME_PICKED_NOW_EXACT,
+  YB_READ_TIME_PICKED_NOW_DEFERRED,
+  YB_READ_TIME_PICKED_FOR_FOLLOWERS,
+} YbcReadTimeSource;
 
 // What an operation needs of the current transaction beyond its state so far.
 typedef struct {
@@ -452,6 +467,7 @@ typedef struct {
   const YbcPgTxnState *txn_state;
   void (*RecordTxnOperation)(const YbcPgTxnOpNeeds *needs);
   void (*NextTxnSerialNo)();
+  YbcReadTimeSource (*GetReadTimeSource)(bool is_catalog_snapshot, bool needed_before_response);
 } YbcPgCallbacks;
 
 typedef struct {
@@ -1192,8 +1208,6 @@ typedef struct {
   bool start_transaction;
   int64_t xact_start_timestamp;
   bool enable_tracing;
-  bool read_from_followers_enabled;
-  int32_t follower_read_staleness_ms;
   // Unix microseconds; see yb_origination_time in pg_yb_utils.c.
   uint64_t origination_time;
 } YbcPgInitTransactionData;

@@ -219,6 +219,12 @@ extern bool yb_enable_ddl_savepoint_infra;
 extern bool yb_skip_ensure_read_time_in_parallel_execution;
 
 /*
+ * Tell the tserver which transaction and read point a request uses with explicit commands, instead
+ * of letting it work that out from serial numbers.
+ */
+extern bool yb_explicit_session_commands;
+
+/*
  * xcluster consistency level
  */
 #define XCLUSTER_CONSISTENCY_TABLET 0

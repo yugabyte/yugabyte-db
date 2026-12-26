@@ -66,8 +66,8 @@ struct TxnReadPoint {
 };
 
 // Reads the state of the current transaction, which Postgres owns (YbcPgTxnState), and sends what
-// it is told to. Still kept here: read points, follower reads, retry limits, DDL state, held object
-// locks and snapshots.
+// it is told to. Still kept here: read points, retry limits, DDL state, held object locks and
+// snapshots.
 class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
  public:
   PgTxnManager(
@@ -98,7 +98,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   Status AbortPlainTransaction();
   PgIsolationLevel GetPgIsolationLevel() const;
   Status SetEnableTracing(bool tracing);
-  void UpdateFollowerReadsConfig(bool enable_follower_reads, int32_t staleness);
   Status EnterSeparateDdlTxnMode();
   Status ExitSeparateDdlTxnModeWithAbort();
   Status ExitSeparateDdlTxnModeWithCommit(uint32_t db_oid, bool is_silent_altering);
@@ -198,8 +197,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   bool UsingObjectLocksGloballyForCurrentTxn() const;
   bool UsingObjectLocksLocally() const;
 
-  void SetClampUncertaintyWindow(bool clamp) { clamp_uncertainty_window_ = clamp; }
-
   void SetConnectedDatabaseOid(PgOid oid) { connected_database_oid_ = oid; }
   PgOid connected_database_oid() const { return connected_database_oid_; }
 
@@ -286,6 +283,12 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
 
   void StartReadTimeHistory();
 
+  Status AddSessionCommands(
+      tserver::PgPerformOptionsPB& options,
+      NonTransactionalWrites ops_has_non_transactional_writes,
+      std::optional<ReadTimeAction> read_time_action, SkipReadTimeOptions skip_read_time_options,
+      IsCatalogSnapshot is_catalog_snapshot) const;
+
   Status ExitSeparateDdlTxnMode(const std::optional<PgDdlCommitInfo>& commit_info);
 
   Status CheckConflictWithCrossTxnSnapshotTime(
@@ -309,7 +312,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   bool read_only_stmt_ = false;
 
   bool enable_tracing_ = false;
-  std::optional<uint64_t> follower_read_staleness_ms_;
 
   // DDL state is set either when entering a separate DDL transaction or when executing a DDL
   // statement within a regular transaction block with transactional DDL enabled i.e.,
@@ -334,7 +336,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   class HeldObjectLocks;
   const std::unique_ptr<HeldObjectLocks> held_object_locks_;
   bool is_read_time_history_cutoff_disabled_{false};
-  bool clamp_uncertainty_window_{false};
 
 #ifndef NDEBUG
  public:

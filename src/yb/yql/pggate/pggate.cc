@@ -2292,15 +2292,6 @@ Status PgApiImpl::SetEnableTracing(bool tracing) {
   return pg_txn_manager_->SetEnableTracing(tracing);
 }
 
-Status PgApiImpl::UpdateFollowerReadsConfig(bool enable_follower_reads, int32_t staleness_ms) {
-  pg_txn_manager_->UpdateFollowerReadsConfig(enable_follower_reads, staleness_ms);
-  return Status::OK();
-}
-
-void PgApiImpl::SetClampUncertaintyWindow(bool clamp) {
-  pg_txn_manager_->SetClampUncertaintyWindow(clamp);
-}
-
 Status PgApiImpl::SetInTxnBlock(bool in_txn_blk) {
   return pg_txn_manager_->SetInTxnBlock(in_txn_blk);
 }

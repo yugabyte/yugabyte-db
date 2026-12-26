@@ -394,6 +394,7 @@ YbcPostgresCallbacks
 YbcReadAfterCommitVisibilityEnum
 YbcReadHybridTime
 YbcReadPointHandle
+YbcReadTimeSource
 YbcRecordTempRelationDDL_hook_type
 YbcReplicationInfo
 YbcReplicationSlotDescriptor

@@ -27,6 +27,7 @@ typedef struct {
   const bool*     ysql_catalog_preload_additional_tables;
   const bool*     ysql_preload_pg_authid_for_auth;
   const bool*     ysql_disable_index_backfill;
+  const bool*     ysql_rc_force_pick_read_time_on_pg_client;
   const bool*     ysql_disable_server_file_access;
   const bool*     ysql_enable_reindex;
   const int32_t*  ysql_num_databases_reserved_in_db_catalog_version_mode;

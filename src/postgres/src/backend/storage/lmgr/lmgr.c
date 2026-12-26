@@ -27,6 +27,7 @@
 #include "utils/inval.h"
 
 /* YB includes */
+#include "access/yb_xact_state.h"
 #include "pg_yb_utils.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 #include "yb/yql/pggate/ybc_pggate.h"
@@ -148,7 +149,7 @@ LockRelationOid(Oid relid, LOCKMODE lockmode)
 	 */
 	if (res == LOCKACQUIRE_OK && lockmode >= ShareUpdateExclusiveLock
 		&& YBCUsingObjectLocksGloballyForCurrentTxn())
-		YBCPgSetClampUncertaintyWindow(true);
+		YbXactStateSetClampUncertaintyWindow(true);
 }
 
 /*
@@ -191,7 +192,7 @@ ConditionalLockRelationOid(Oid relid, LOCKMODE lockmode)
 	 */
 	if (res == LOCKACQUIRE_OK && lockmode >= ShareUpdateExclusiveLock
 		&& YBCUsingObjectLocksGloballyForCurrentTxn())
-		YBCPgSetClampUncertaintyWindow(true);
+		YbXactStateSetClampUncertaintyWindow(true);
 
 	return true;
 }
@@ -230,7 +231,7 @@ LockRelationId(LockRelId *relid, LOCKMODE lockmode)
 	 */
 	if (res == LOCKACQUIRE_OK && lockmode >= ShareUpdateExclusiveLock
 		&& YBCUsingObjectLocksGloballyForCurrentTxn())
-		YBCPgSetClampUncertaintyWindow(true);
+		YbXactStateSetClampUncertaintyWindow(true);
 }
 
 /*

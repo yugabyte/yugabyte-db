@@ -4654,6 +4654,13 @@
   check_hook => 'check_yb_explicit_row_locking_batch_size',
 },
 
+{ name => 'yb_explicit_session_commands', type => 'bool', context => 'PGC_BACKEND', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Tell the tserver which transaction and read point a request uses with explicit commands.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_explicit_session_commands',
+  boot_val => 'false',
+},
+
 { name => 'yb_extension_upgrade', type => 'bool', context => 'PGC_SUSET', group => 'CUSTOM_OPTIONS',
   short_desc => 'Set to true when upgrading extensions during a YSQL major version upgrade.',
   flags => 'GUC_NOT_IN_SAMPLE',
