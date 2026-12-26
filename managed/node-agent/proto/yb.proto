@@ -229,6 +229,8 @@ message ConfigureCloudFederationInput {
     CloudProvider sourceCloud = 1;
     // Cloud the backup storage lives in. Always differs from sourceCloud: same-cloud
     // access is native and needs no federation. Both are unset when enabled is false.
+    // targetCloud and config repeat targets when it has one entry, for a node-agent that
+    // does not read targets; they are unset when it has several.
     CloudProvider targetCloud = 8;
     string ybHomeDir = 2;
     // When false, federation artifacts on this node are torn down.
@@ -244,6 +246,17 @@ message ConfigureCloudFederationInput {
     }
     // Set only when sourceCloud is OCI.
     OciSourceConfig ociSource = 9;
+    // Every storage cloud the node federates to.
+    repeated FederationTarget targets = 10;
+}
+
+// One storage cloud a node federates to, with the settings for reaching it.
+message FederationTarget {
+    ConfigureCloudFederationInput.CloudProvider targetCloud = 1;
+    oneof config {
+        GcsConfig gcs = 2;
+        S3Config s3 = 3;
+    }
 }
 
 // GCP Workload Identity Federation audience for a node writing to GCS. The node

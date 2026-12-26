@@ -12,6 +12,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -19,8 +20,10 @@ import static org.mockito.Mockito.when;
 
 import com.typesafe.config.Config;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
+import com.yugabyte.yw.commissioner.tasks.subtasks.ManageCloudFederation;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ManageOtelCollector;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.FakeDBApplication;
@@ -49,6 +52,8 @@ import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationDirections;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TelemetryProviderService;
 import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
@@ -58,8 +63,10 @@ import com.yugabyte.yw.models.helpers.exporters.metrics.UniverseMetricsExporterC
 import com.yugabyte.yw.models.helpers.provider.OCICloudInfo;
 import com.yugabyte.yw.models.helpers.telemetry.DataDogConfig;
 import com.yugabyte.yw.models.helpers.telemetry.ProviderType;
+import com.yugabyte.yw.nodeagent.ConfigureCloudFederationInput;
 import com.yugabyte.yw.nodeagent.InstallOtelCollectorInput;
 import java.nio.file.Paths;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -68,6 +75,7 @@ import java.util.UUID;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.MockedStatic;
 
 public class NodeAgentRpcPayloadTest extends FakeDBApplication {
   private static final Map<String, String> SECRET_ENV =
@@ -313,6 +321,41 @@ public class NodeAgentRpcPayloadTest extends FakeDBApplication {
   @Test
   public void upgradedNodeAgentWithSecretEnvPasses() {
     NodeAgentRpcPayload.checkNodeAgentReadsSecretEnv(nodeAgent("2026.2.0.0-b10"), SECRET_ENV);
+  }
+
+  @Test
+  public void federationInputRepeatsTheTargetInTheOldFieldsOnlyWhenThereIsOne() {
+    String audience = "//iam.googleapis.com/projects/1/providers/a";
+    CrossCloudFederationTarget gcs = CrossCloudFederationTarget.of(CloudType.gcp, audience, null);
+    CrossCloudFederationTarget s3 =
+        CrossCloudFederationTarget.of(CloudType.aws, audience, "arn:aws:iam::123456789012:role/r");
+    // No cloud pair in the list gives one node two targets yet.
+    try (MockedStatic<CrossCloudFederationDirections> directions =
+        mockStatic(CrossCloudFederationDirections.class)) {
+      directions
+          .when(() -> CrossCloudFederationDirections.isSupported(eq(CloudType.gcp), any()))
+          .thenReturn(true);
+      ConfigureCloudFederationInput one = federationInput(s3);
+      assertEquals(ConfigureCloudFederationInput.CloudProvider.AWS, one.getTargetCloud());
+      assertEquals(one.getTargets(0).getS3(), one.getS3());
+      ConfigureCloudFederationInput two = federationInput(gcs, s3);
+      assertEquals(2, two.getTargetsCount());
+      assertEquals(audience, two.getTargets(0).getGcs().getAudience());
+      assertEquals(
+          ConfigureCloudFederationInput.CloudProvider.CLOUD_PROVIDER_UNSPECIFIED,
+          two.getTargetCloud());
+      assertEquals(ConfigureCloudFederationInput.ConfigCase.CONFIG_NOT_SET, two.getConfigCase());
+    }
+  }
+
+  private ConfigureCloudFederationInput federationInput(CrossCloudFederationTarget... targets) {
+    return payload.setupConfigureCloudFederationBits(
+        universe,
+        node,
+        new ManageCloudFederation.Params(),
+        CloudType.gcp,
+        Arrays.asList(targets),
+        nodeAgent);
   }
 
   @Test
