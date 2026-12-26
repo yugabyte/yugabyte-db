@@ -4788,7 +4788,7 @@
 },
 
 { name => 'yb_ignore_read_time_in_walsender', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
-  short_desc => 'When set, walsender will fetch the publication as of current time if it encounters any failures while reading the catalog tables as of yb_read_time',
+  short_desc => 'When set, walsender reads the tables to stream as of the current time instead of as of yb_read_time.',
   long_desc => 'This GUC should be set carefully and only till the time the process of upgrading logical replication streams is complete (i.e till the yb_restart_time of all the streams crosses the time of upgrade completion). Moreover this GUC should be set only after ensuring that no more DDLs (including ALTER PUBLICATION) will be encountered by the walsender',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'yb_ignore_read_time_in_walsender',

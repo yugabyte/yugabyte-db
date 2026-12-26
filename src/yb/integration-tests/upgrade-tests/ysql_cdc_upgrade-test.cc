@@ -13,15 +13,21 @@
 
 #include <regex>
 
+#include "yb/cdc/cdc_state_table.h"
 #include "yb/cdc/cdc_types.h"
 #include "yb/client/client.h"
+#include "yb/common/constants.h"
 #include "yb/common/entity_ids.h"
+#include "yb/common/hybrid_time.h"
+#include "yb/gutil/endian.h"
+#include "yb/integration-tests/cdc_test_util.h"
 #include "yb/integration-tests/upgrade-tests/upgrade_test_base.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/debug.h"
 #include "yb/util/string_util.h"
 #include "yb/util/strongly_typed_bool.h"
 #include "yb/util/subprocess.h"
+#include "yb/util/test_thread_holder.h"
 #include "yb/util/test_util.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
 #include "yb/yql/pgwrapper/logical_replication_test_utils.h"
@@ -30,6 +36,9 @@ namespace yb {
 
 YB_STRONGLY_TYPED_BOOL(IgnoreReadTime);
 YB_STRONGLY_TYPED_BOOL(WithNewCol);
+// The tables a slot streams: those of a FOR ALL TABLES publication, those of a publication of a
+// table list, or, for an output plugin that takes no publication such as wal2json, every table.
+enum class SlotTables { kPubForAllTables, kPubForTableList, kNoPublication };
 
 // In 2024.x without ysql_enable_pg_export_snapshot flag:
 //   - Must use USE_SNAPSHOT (not EXPORT_SNAPSHOT)
@@ -56,6 +65,9 @@ class CdcUpgradeTest : public UpgradeTestBase {
   static constexpr auto kTableName = "test_table";
   static constexpr auto kDbName = "yugabyte";
   static constexpr auto kPubName = "test_pub";
+  // The catalog upgrade restores tables, and then a publication's tables, in name order.
+  static constexpr auto kEarlyTable = "a_early";
+  static constexpr auto kLateTable = "z_late";
 
   // A snapshot ID is in the format: two 32-character hex strings separated by a dash.
   // Example: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
@@ -82,12 +94,13 @@ class CdcUpgradeTest : public UpgradeTestBase {
     return Status::OK();
   }
 
-  Result<std::string> CreateReplicationSlotWithUseSnapshot(const std::string& slot_name) {
+  Result<std::string> CreateReplicationSlotWithUseSnapshot(
+      const std::string& slot_name, const std::string& plugin = "pgoutput") {
     std::string snapshot_name_value;
     {
       auto repl_conn = VERIFY_RESULT(ConnectToDBWithReplication(kDbName));
       auto result = VERIFY_RESULT(repl_conn.FetchFormat(
-          "CREATE_REPLICATION_SLOT $0 LOGICAL pgoutput USE_SNAPSHOT", slot_name));
+          "CREATE_REPLICATION_SLOT $0 LOGICAL $1 USE_SNAPSHOT", slot_name, plugin));
       auto snapshot_name =
           VERIFY_RESULT(pgwrapper::GetValue<std::optional<std::string>>(result.get(), 0, 2));
       SCHECK(snapshot_name.has_value(), IllegalState, "Snapshot name is NULL");
@@ -181,6 +194,58 @@ class CdcUpgradeTest : public UpgradeTestBase {
     return Status::OK();
   }
 
+  void TestPubRefreshInsideCatalogRestore(SlotTables slot_tables);
+
+  // Each row's value names its table, so streamed rows can be told apart.
+  static Status InsertTaggedRows(
+      pgwrapper::PGConn& conn, const std::string& table, int first, int last) {
+    return conn.ExecuteFormat(
+        "INSERT INTO $0 SELECT i, '$0_' || i FROM generate_series($1, $2) i", table, first, last);
+  }
+
+  // Returns the first time in (after, before] as of which query returns a nonzero count. query must
+  // return 0 as of after, and nonzero as of before and every later time.
+  Result<HybridTime> FindFirstTimeCounted(
+      const std::string& query, HybridTime after, HybridTime before) {
+    auto counted_at = [this, &query](uint64_t read_time) -> Result<bool> {
+      // A session that read the catalog as of a time before the upgrade fails to read it again,
+      // even as of now, so each read time gets its own connection.
+      auto conn = VERIFY_RESULT(cluster_->ConnectToDB(kDbName));
+      RETURN_NOT_OK(conn.ExecuteFormat("SET yb_read_time TO '$0 ht'", read_time));
+      auto count = conn.FetchRow<int64_t>(query);
+      // Reads fail as of times before the catalog upgrade restored the database's catalog version.
+      return count.ok() && *count > 0;
+    };
+    auto lo = after.ToUint64();
+    auto hi = before.ToUint64();
+    SCHECK(!VERIFY_RESULT(counted_at(lo)), IllegalState, Format("$0 counted as of $1", query, lo));
+    SCHECK(
+        VERIFY_RESULT(counted_at(hi)), IllegalState, Format("$0 not counted as of $1", query, hi));
+    while (hi - lo > 1) {
+      const auto mid = lo + (hi - lo) / 2;
+      if (VERIFY_RESULT(counted_at(mid))) {
+        hi = mid;
+      } else {
+        lo = mid;
+      }
+    }
+    return HybridTime(hi);
+  }
+
+  Result<uint64_t> GetLastDecidedPubRefreshTime(const std::string& slot_name) {
+    const auto stream_id = VERIFY_RESULT(GetSlotStream(slot_name)).first;
+    auto client = VERIFY_RESULT(cluster_->CreateClient());
+    auto cdc_state_table = cdc::MakeCDCStateTable(client.get());
+    auto entry = VERIFY_RESULT(cdc_state_table.TryFetchEntry(
+        {kCDCSDKSlotEntryTabletId, stream_id}, cdc::CDCStateTableEntrySelector().IncludeData()));
+    SCHECK(
+        entry && entry->last_decided_pub_refresh_time, NotFound,
+        Format("Slot $0 has no last_decided_pub_refresh_time", slot_name));
+    // The time, then T or F for whether the refresh is applied.
+    const auto& value = *entry->last_decided_pub_refresh_time;
+    return std::stoull(value.substr(0, value.size() - 1));
+  }
+
   Status InsertRows(int first, int last) {
     auto conn = VERIFY_RESULT(cluster_->ConnectToDB(kDbName));
     return conn.ExecuteFormat(
@@ -225,6 +290,11 @@ class CdcUpgradeTest : public UpgradeTestBase {
   Status StreamAndAcknowledge(
       const std::string& slot_name, const std::string& needle, MonoDelta timeout,
       IgnoreReadTime ignore_read_time, std::vector<std::string>* inserted_rows) {
+    return pgwrapper::StreamSlotAndAcknowledge(
+        SlotConnStr(ignore_read_time), slot_name, kPubName, needle, timeout, inserted_rows);
+  }
+
+  std::string SlotConnStr(IgnoreReadTime ignore_read_time) {
     auto* ts = cluster_->tablet_server(0);
     auto conn_str = Format(
         "host=$0 port=$1 dbname=$2 user=postgres", ts->bind_host(), ts->ysql_port(), kDbName);
@@ -232,8 +302,62 @@ class CdcUpgradeTest : public UpgradeTestBase {
     if (ignore_read_time) {
       conn_str += " options='-c yb_ignore_read_time_in_walsender=true'";
     }
-    return pgwrapper::StreamSlotAndAcknowledge(
-        conn_str, slot_name, kPubName, needle, timeout, inserted_rows);
+    return conn_str;
+  }
+
+  // Streams the slot with wal2json until a transaction contains needle, then acknowledges that
+  // transaction. wal2json sends each transaction as one message, appended to transactions.
+  Status StreamWal2JsonAndAcknowledge(
+      const std::string& slot_name, const std::string& needle, MonoDelta timeout,
+      IgnoreReadTime ignore_read_time, std::vector<std::string>* transactions) {
+    const auto conn_str = SlotConnStr(ignore_read_time) + " replication=database";
+    pgwrapper::PGConnPtr conn(PQconnectdb(conn_str.c_str()));
+    SCHECK_EQ(PQstatus(conn.get()), CONNECTION_OK, IllegalState, PQerrorMessage(conn.get()));
+    pgwrapper::PGResultPtr result(PQexec(
+        conn.get(), Format("START_REPLICATION SLOT $0 LOGICAL 0/0", slot_name).c_str()));
+    SCHECK_EQ(
+        PQresultStatus(result.get()), PGRES_COPY_BOTH, IllegalState, PQerrorMessage(conn.get()));
+
+    // XLogData: 'w', start LSN, end LSN, send time, message. A message written at commit starts at
+    // the transaction's end LSN.
+    constexpr size_t kXLogDataHeaderSize = 25;
+    constexpr size_t kStartLsnOffset = 1;
+    std::optional<uint64_t> ack_lsn;
+    auto deadline = CoarseMonoClock::now() + timeout;
+    auto next_ack_time = CoarseMonoClock::now();
+    while (CoarseMonoClock::now() < deadline) {
+      char* buffer = nullptr;
+      auto length = PQgetCopyData(conn.get(), &buffer, /*async=*/1);
+      std::unique_ptr<char, decltype(&PQfreemem)> buffer_holder(buffer, &PQfreemem);
+      if (length > 0) {
+        std::string_view message(buffer, length);
+        if (message[0] == 'w' && message.size() > kXLogDataHeaderSize) {
+          auto payload = message.substr(kXLogDataHeaderSize);
+          transactions->emplace_back(payload);
+          if (!ack_lsn && payload.find(needle) != std::string_view::npos) {
+            ack_lsn = BigEndian::Load64(message.data() + kStartLsnOffset);
+            deadline = CoarseMonoClock::now() + 3s;
+          }
+        }
+      } else if (length == 0) {
+        SCHECK_GE(PQconsumeInput(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
+        SleepFor(10ms);
+      } else {
+        // Virtual WAL init errors arrive after COPY BOTH mode is entered.
+        if (length == -1) {
+          result.reset(PQgetResult(conn.get()));
+        }
+        return STATUS(IllegalState, PQerrorMessage(conn.get()));
+      }
+      if (ack_lsn && CoarseMonoClock::now() >= next_ack_time) {
+        RETURN_NOT_OK(pgwrapper::SendStandbyStatusUpdate(conn.get(), *ack_lsn));
+        next_ack_time = CoarseMonoClock::now() + 200ms;
+      }
+    }
+    SCHECK_FORMAT(
+        ack_lsn, TimedOut, "Slot $0 did not stream a transaction containing $1", slot_name,
+        needle);
+    return Status::OK();
   }
 
   // Creates a replication connection to the database.
@@ -342,6 +466,170 @@ TEST_F(CdcUpgradeTest, RollbackBeforeFinalize) {
       << "Expected hybrid time format after rollback, got: " << snapshot_name_after_rollback;
   ASSERT_FALSE(IsSnapshotIdFormat(snapshot_name_after_rollback))
       << "Should not be snapshot ID format after rollback";
+}
+
+// A pub-refresh slot reads the tables it streams as of refresh times it decides one interval
+// ahead. If a refresh time falls inside the catalog upgrade of a PG11 -> PG15 upgrade, the refresh
+// reads a catalog that the upgrade has restored only in part. Changes to the tables restored after
+// that time must still be streamed.
+void CdcUpgradeTest::TestPubRefreshInsideCatalogRestore(SlotTables slot_tables) {
+  constexpr auto kSlot = "test_slot";
+  constexpr auto kDoneMarker = "done_marker";
+  const bool pgoutput = slot_tables != SlotTables::kNoPublication;
+
+  // Streams until a change contains needle, and returns the table-tagged values streamed.
+  auto stream = [this, pgoutput, slot = std::string(kSlot)](
+                    const std::string& needle, MonoDelta timeout,
+                    IgnoreReadTime ignore_read_time) -> Result<std::unordered_set<std::string>> {
+    std::vector<std::string> messages;
+    RETURN_NOT_OK(
+        pgoutput
+            ? StreamAndAcknowledge(slot, needle, timeout, ignore_read_time, &messages)
+            : StreamWal2JsonAndAcknowledge(slot, needle, timeout, ignore_read_time, &messages));
+    const std::regex tagged_value(Format("($0|$1)_[0-9]+", kEarlyTable, kLateTable));
+    std::unordered_set<std::string> values;
+    for (const auto& message : messages) {
+      for (std::sregex_iterator it(message.begin(), message.end(), tagged_value), end; it != end;
+           ++it) {
+        values.insert(it->str());
+      }
+    }
+    return values;
+  };
+
+  ExternalMiniClusterOptions opts;
+  opts.num_masters = 3;
+  opts.num_tablet_servers = 3;
+  // The slot then decides its next refresh time about when it stops streaming, before the upgrade.
+  AddUnDefOkAndSetFlag(
+      opts.extra_tserver_flags, "cdcsdk_publication_list_refresh_interval_secs", "1");
+  // Transactional DDL decoding reads the catalog as of each change's commit time, which for a
+  // change committed before the catalog upgrade is before the catalog existed; wal2json then
+  // crashes the walsender. Keep it off, so that only the publication refresh reads a partial
+  // catalog.
+  for (auto* flags : {&opts.extra_master_flags, &opts.extra_tserver_flags}) {
+    AddUnDefOkAndSetFlag(*flags, "ysql_yb_enable_replication_slot_transactional_ddl", "false");
+  }
+  ASSERT_OK(StartClusterInOldVersion(opts));
+
+  auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+  for (const auto* table : {kEarlyTable, kLateTable}) {
+    ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (id INT PRIMARY KEY, value TEXT)", table));
+    if (pgoutput) {
+      // pgoutput doesn't support YB's default replica identity, CHANGE.
+      ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 REPLICA IDENTITY DEFAULT", table));
+    }
+  }
+  if (pgoutput) {
+    ASSERT_OK(conn.ExecuteFormat(
+        "CREATE PUBLICATION $0 FOR $1", kPubName,
+        slot_tables == SlotTables::kPubForAllTables
+            ? "ALL TABLES" : Format("TABLE $0, $1", kEarlyTable, kLateTable)));
+  }
+  ASSERT_OK(ResultToStatus(
+      CreateReplicationSlotWithUseSnapshot(kSlot, pgoutput ? "pgoutput" : "wal2json")));
+  ASSERT_OK(InsertTaggedRows(conn, kLateTable, 1, 10));
+  ASSERT_OK(InsertTaggedRows(conn, kEarlyTable, 1, 10));
+  ASSERT_OK(ResultToStatus(stream(Format("$0_10", kEarlyTable), 60s, IgnoreReadTime::kFalse)));
+
+  // As in the report, write to both tables throughout the upgrade.
+  std::vector<int> written_early;
+  std::vector<int> written_late;
+  TestThreadHolder writer;
+  writer.AddThreadFunctor([this, &stop = writer.stop_flag(), &written_early, &written_late] {
+    std::optional<pgwrapper::PGConn> writer_conn;
+    for (int id = 11; !stop.load(std::memory_order_acquire); ++id) {
+      if (!writer_conn) {
+        auto result = cluster_->ConnectToDB(kDbName);
+        if (!result.ok()) {
+          SleepFor(100ms);
+          continue;
+        }
+        writer_conn = std::move(*result);
+      }
+      bool ok = true;
+      for (auto [table, written] :
+           {std::pair{kEarlyTable, &written_early}, std::pair{kLateTable, &written_late}}) {
+        if (InsertTaggedRows(*writer_conn, table, id, id).ok()) {
+          written->push_back(id);
+        } else {
+          ok = false;
+        }
+      }
+      if (!ok) {
+        writer_conn.reset();
+      }
+      SleepFor(50ms);
+    }
+  });
+
+  const auto before_upgrade = HybridTime::FromMicros(GetCurrentTimeMicros());
+  ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes, /*auto_finalize=*/false));
+  const auto after_upgrade = HybridTime::FromMicros(GetCurrentTimeMicros());
+  ASSERT_OK(FinalizeUpgrade());
+  writer.Stop();
+  ASSERT_FALSE(written_late.empty());
+  conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (0, '$1')", kEarlyTable, kDoneMarker));
+
+  // A refresh time at which the catalog upgrade has restored what puts the early table in the
+  // slot's table list, but not what puts the late one in it.
+  const auto* restored_query = slot_tables == SlotTables::kPubForTableList
+      ? "SELECT count(*) FROM pg_publication_rel JOIN pg_class ON prrelid = pg_class.oid "
+        "WHERE relname = '$0'"
+      : "SELECT count(*) FROM pg_class WHERE relname = '$0'";
+  const auto early_restored = ASSERT_RESULT(FindFirstTimeCounted(
+      Format(restored_query, kEarlyTable), before_upgrade, after_upgrade));
+  const auto late_restored = ASSERT_RESULT(FindFirstTimeCounted(
+      Format(restored_query, kLateTable), before_upgrade, after_upgrade));
+  ASSERT_LT(early_restored, late_restored);
+  // Just before the late table's row: by then the upgrade has restored all of the early table.
+  // Inside the early table's own restore, the walsender would decode it from a partial catalog.
+  const auto refresh_time = late_restored.ToUint64() - 1;
+
+  // The slot's next refresh is at its last decided refresh time plus the interval.
+  const auto last_decided = ASSERT_RESULT(GetLastDecidedPubRefreshTime(kSlot));
+  LOG(INFO) << "Last decided pub refresh time: " << HybridTime(last_decided)
+            << ", restored " << kEarlyTable << ": " << early_restored << ", restored "
+            << kLateTable << ": " << late_restored << ", refresh time: "
+            << HybridTime(refresh_time);
+  ASSERT_LT(last_decided, refresh_time);
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+      "TEST_cdcsdk_publication_list_refresh_interval_ht_delta",
+      ToString(refresh_time - last_decided)));
+
+  const auto streamed = ASSERT_RESULT(stream(kDoneMarker, 300s, IgnoreReadTime::kTrue));
+  ASSERT_GE(ASSERT_RESULT(GetLastDecidedPubRefreshTime(kSlot)), refresh_time);
+
+  auto not_streamed = [&streamed](const std::string& table, const std::vector<int>& written) {
+    std::vector<int> result;
+    for (auto id : written) {
+      if (!streamed.contains(Format("$0_$1", table, id))) {
+        result.push_back(id);
+      }
+    }
+    return result;
+  };
+  const auto early_not_streamed = not_streamed(kEarlyTable, written_early);
+  const auto late_not_streamed = not_streamed(kLateTable, written_late);
+  ASSERT_TRUE(early_not_streamed.empty() && late_not_streamed.empty())
+      << kEarlyTable << ": " << early_not_streamed.size() << " of " << written_early.size()
+      << " written rows not streamed " << AsString(early_not_streamed) << "; " << kLateTable
+      << ": " << late_not_streamed.size() << " of " << written_late.size()
+      << " written rows not streamed " << AsString(late_not_streamed);
+}
+
+TEST_F(CdcUpgradeTest, PubRefreshInsideCatalogRestoreForAllTables) {
+  TestPubRefreshInsideCatalogRestore(SlotTables::kPubForAllTables);
+}
+
+TEST_F(CdcUpgradeTest, PubRefreshInsideCatalogRestoreForTableList) {
+  TestPubRefreshInsideCatalogRestore(SlotTables::kPubForTableList);
+}
+
+// As in the report: wal2json takes no publication, so the slot streams every table.
+TEST_F(CdcUpgradeTest, PubRefreshInsideCatalogRestoreWithoutPublication) {
+  TestPubRefreshInsideCatalogRestore(SlotTables::kNoPublication);
 }
 
 // An implicit slot's stream lists the PG catalog tables it polls by table ID, and a catalog table's
