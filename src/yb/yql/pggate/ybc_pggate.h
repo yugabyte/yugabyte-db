@@ -967,10 +967,6 @@ bool YBCHasProcessableAbortInterrupt();
 //--------------------------------------------------------------------------------------------------
 // Thread-Local variables.
 
-void* YBCPgGetThreadLocalCurrentMemoryContext();
-
-void* YBCPgSetThreadLocalCurrentMemoryContext(void *memctx);
-
 void YBCPgResetCurrentMemCtxThreadLocalVars();
 
 void* YBCPgGetThreadLocalStrTokPtr();
