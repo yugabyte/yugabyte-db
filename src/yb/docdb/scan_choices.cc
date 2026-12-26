@@ -102,8 +102,9 @@ Result<ScanChoicesPtr> ScanChoices::Create(
   }
 
   auto test_scan_trivial_expectation = ANNOTATE_UNPROTECTED_READ(TEST_scan_trivial_expectation);
-  if (test_scan_trivial_expectation >= 0 &&
-      schema.num_key_columns() == 3 && schema.num_columns() == 3) {
+  // Use num_key_cols, which excludes system key columns, so concurrent scans of 2-column
+  // non-unique indexes (e.g. catalog ones, keyed by ybidxbasectid too) do not match.
+  if (test_scan_trivial_expectation >= 0 && num_key_cols == 3 && schema.num_columns() == 3) {
     CHECK_EQ(bounds.trivial, test_scan_trivial_expectation != 0);
   }
 
