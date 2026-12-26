@@ -309,6 +309,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           TaskType.RollbackEditUniverse,
           TaskType.RollbackEditKubernetesUniverse,
           TaskType.RollbackAddNodeToUniverse,
+          TaskType.RollbackStartNodeInUniverse,
           TaskType.RollbackResizeNode,
           TaskType.RestartUniverse,
           TaskType.RebootNodeInUniverse,

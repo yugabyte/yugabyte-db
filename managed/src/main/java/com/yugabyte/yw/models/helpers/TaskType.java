@@ -304,6 +304,11 @@ public enum TaskType {
       CustomerTask.TaskType.RollbackAddNodeToUniverse,
       CustomerTask.TargetType.Node),
 
+  RollbackStartNodeInUniverse(
+      com.yugabyte.yw.commissioner.tasks.RollbackStartNodeInUniverse.class,
+      CustomerTask.TaskType.RollbackStartNodeInUniverse,
+      CustomerTask.TargetType.Node),
+
   RemoveNodeFromUniverse(
       com.yugabyte.yw.commissioner.tasks.RemoveNodeFromUniverse.class,
       CustomerTask.TaskType.Remove,
@@ -1529,6 +1534,7 @@ public enum TaskType {
           // Node operations (70-89):
           .put(AddNodeToUniverse, 70)
           .put(RollbackAddNodeToUniverse, 79)
+          .put(RollbackStartNodeInUniverse, 80)
           .put(DeleteNodeFromUniverse, 71)
           .put(RebootNodeInUniverse, 72)
           .put(ReleaseInstanceFromUniverse, 73)
