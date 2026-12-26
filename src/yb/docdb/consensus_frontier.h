@@ -62,6 +62,9 @@ const size_t kSizePerDbFilter = kSizeDbOid + HybridTime::SizeOfHybridTimeRepr;
 // important for transactions, because boundary values would have the commit time of a transaction,
 // but e.g. "apply intent" Raft log entries will have a later hybrid time, which would be reflected
 // here.
+// The smallest frontier's hybrid time is the exception: it is a lower bound on the hybrid times of
+// the records, so a transaction's commit time and the external hybrid time of an index backfill or
+// xCluster record lower it, see Tablet::CompactionHybridTimeConstraints.
 class ConsensusFrontier : public storage::UserFrontier {
  public:
   std::unique_ptr<UserFrontier> Clone() const override {

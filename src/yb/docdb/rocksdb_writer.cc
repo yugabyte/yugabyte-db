@@ -1349,6 +1349,7 @@ Result<bool> NonTransactionalBatchWriter::PrepareApplyExternalIntentsBatch(
     return can_delete_entire_batch;
   }
 
+  LowerSmallestFrontierTo(apply_data.commit_ht);
   for (;;) {
     auto key_size = VERIFY_RESULT(FastDecodeUnsignedVarInt(&input_value));
     if (key_size == 0) {
@@ -1568,6 +1569,7 @@ Status NonTransactionalBatchWriter::Apply(rocksdb::DirectWriteHandler& handler) 
     if (VERIFY_RESULT(AddEntryToWriteBatch(
             write_pair, apply_external_transactions, handler, write_id))) {
       const HybridTime pair_ht = RecordHybridTime(write_pair, write_hybrid_time_);
+      LowerSmallestFrontierTo(pair_ht);
       // A replay into vector indexes only does not decode the rows no index takes, e.g. of other
       // tables: their schema packings could be GCed already (GH#35466).
       const auto decode_row =
@@ -1610,6 +1612,7 @@ Status NonTransactionalBatchWriter::Apply(rocksdb::DirectWriteHandler& handler) 
   }
 
   if (put_batch_.has_delete_vector_ids()) {
+    LowerSmallestFrontierTo(write_hybrid_time_);
     if (apply_to_storages_.TestRegularDB()) {
       RETURN_NOT_OK(TombstoneVectorReverseMappingIds(
           schema_packing_provider(), handler, Slice(put_batch_.delete_vector_ids()),

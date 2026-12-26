@@ -532,6 +532,19 @@ class NonTransactionalBatchWriter : public rocksdb::DirectWriter,
       Slice original_input_value, ExternalTxnApplyStateData& apply_data,
       rocksdb::DirectWriteHandler& regular_write_handler);
 
+  // Lowers the smallest frontier's hybrid time to the time a record is written at. An index
+  // backfill writes at its read time and an xCluster target at the source's time, which are
+  // usually below the batch hybrid time the frontier starts from.
+  // Tablet::CompactionHybridTimeConstraints reads this frontier as the oldest time the file can
+  // hold, and a compaction drops delete markers below it. A compaction that took its constraints
+  // before the write does not see it. Tablet::OldestMutableMemtableWriteHybridTime reads the
+  // same value, so such a tablet looks older to the global memstore limit's flush picker.
+  void LowerSmallestFrontierTo(HybridTime record_ht) {
+    auto ht = frontiers_.Smallest().hybrid_time();
+    ht.MakeAtMost(record_ht);
+    frontiers_.Smallest().set_hybrid_time(ht);
+  }
+
   const LWKeyValueWriteBatchPB& put_batch_;
   HybridTime write_hybrid_time_;
   HybridTime batch_hybrid_time_;
