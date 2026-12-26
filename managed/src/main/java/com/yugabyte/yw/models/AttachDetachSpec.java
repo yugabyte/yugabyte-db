@@ -782,6 +782,7 @@ public class AttachDetachSpec {
     // Unlock universe and save.
     UniverseDefinitionTaskParams universeDetails = this.universe.getUniverseDetails();
     universeDetails.updateInProgress = false;
+    universeDetails.lockingTaskUUID = null;
     universeDetails.updateSucceeded = true;
     universeDetails.universeDetached = false;
     this.universe.setUniverseDetails(universeDetails);

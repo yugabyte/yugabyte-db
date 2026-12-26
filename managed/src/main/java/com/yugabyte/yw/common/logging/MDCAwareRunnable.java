@@ -7,8 +7,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import lombok.NonNull;
+import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
 
+@Slf4j
 public class MDCAwareRunnable implements Runnable {
 
   private final Map<String, String> context;
@@ -40,7 +42,13 @@ public class MDCAwareRunnable implements Runnable {
     Map<String, String> previous = getCopyOfContextMap();
     // Insert correlation-id into the MDC to trace the internal calls given the MDC
     // doesn't already have correlation-id. The old MDC context is later restored.
-    context.computeIfAbsent(LogUtil.CORRELATION_ID, k -> UUID.randomUUID().toString());
+    try {
+      context.computeIfAbsent(LogUtil.CORRELATION_ID, k -> UUID.randomUUID().toString());
+    } catch (RuntimeException e) {
+      // The random source can fail. Run without a correlation-id rather than drop the runnable,
+      // which may be a FutureTask that a caller is waiting on.
+      log.warn("Failed to generate a correlation-id", e);
+    }
     setMDC(context);
     try {
       runnable.run();
