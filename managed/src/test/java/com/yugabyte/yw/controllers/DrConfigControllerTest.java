@@ -29,6 +29,7 @@ import static play.inject.Bindings.bind;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.protobuf.ByteString;
 import com.yugabyte.yw.commissioner.Commissioner;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.XClusterScheduler;
 import com.yugabyte.yw.commissioner.tasks.XClusterConfigTaskBase;
 import com.yugabyte.yw.common.DrConfigStates.State;
@@ -1400,6 +1401,18 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
 
     // Precheck should succeed.
     drConfigController.pauseUniversesPrechecks(xClusterConfig, sourceUniverse, targetUniverse);
+
+    // Onprem has no pause command.
+    targetUniverse.getUniverseDetails().getPrimaryCluster().userIntent.providerType =
+        CloudType.onprem;
+    PlatformServiceException onprem =
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                drConfigController.pauseUniversesPrechecks(
+                    xClusterConfig, sourceUniverse, targetUniverse));
+    assertEquals(Http.Status.BAD_REQUEST, onprem.getHttpStatus());
+    targetUniverse.getUniverseDetails().getPrimaryCluster().userIntent.providerType = CloudType.aws;
 
     // One universe is paused already.
     sourceUniverse.getUniverseDetails().universePaused = true;
