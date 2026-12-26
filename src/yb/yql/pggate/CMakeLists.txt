@@ -55,6 +55,7 @@ set(PGGATE_SRCS
     pg_select.cc
     pg_select_index.cc
     pg_session.cc
+    pg_session_commands.cc
     pg_shared_mem.cc
     pg_sys_table_prefetcher.cc
     pg_table.cc

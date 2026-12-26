@@ -706,6 +706,9 @@ class PgApiImpl {
   Status RestartTransaction();
   Status ResetTransactionReadPoint(bool is_catalog_snapshot);
   Status EnsureReadPoint();
+  void QueueBeginTransaction(uint64_t transaction);
+  void QueueStartDistributedTransaction(uint32_t isolation, uint64_t priority);
+  Status ShareReadPoint();
   Status RestartReadPoint();
   void ResetRetryReadLimitCaps();
   bool IsReadRestartRetryInProgress() const;

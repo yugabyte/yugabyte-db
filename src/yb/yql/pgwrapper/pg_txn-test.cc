@@ -41,10 +41,10 @@ using std::string;
 
 using namespace std::literals;
 
-DECLARE_bool(pg_client_explicit_session_commands);
 DECLARE_bool(docdb_keep_unmerged_column_tombstones_over_packed_row);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(enable_wait_queues);
+DECLARE_bool(pg_client_session_use_workers);
 DECLARE_bool(pg_client_use_shared_memory);
 DECLARE_bool(TEST_fail_in_apply_if_no_metadata);
 DECLARE_bool(TEST_running_test);
@@ -1361,13 +1361,13 @@ TEST_F(PgTxnTest, ColumnTombstoneCollectedByPartialCompaction) {
 class PgExplicitSessionCommandsTest : public PgTxnTest {
  protected:
   void SetUp() override {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_explicit_session_commands) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_session_use_workers) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_read_committed_isolation) = true;
     PgTxnTest::SetUp();
   }
 };
 
-// The transaction and the read point of each request come from the commands in it:
+// The session gets the transaction and the read points from commands that Postgres sends once:
 // - a catalog read is the first request of a SERIALIZABLE transaction, so the read point is used by
 //   a distributed transaction that starts with the same request;
 // - a cursor keeps its read point while later statements use newer ones, and after the transaction;

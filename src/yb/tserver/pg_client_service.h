@@ -93,6 +93,7 @@ class TserverXClusterContextIf;
     (GetNewObjectId) \
     (RollbackToSubTransaction) \
     (RestartTransactionForRetry) \
+    (RunSessionCommands) \
     (ServersMetrics) \
     (TabletsMetadata) \
     (GetTabletForKey) \

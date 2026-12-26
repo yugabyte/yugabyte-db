@@ -342,6 +342,7 @@ YB_DEFINE_TYPED_ENUM(PggateRPC, uint16_t,
   (kRemotePgExec)
   (kIsDatabaseColocated)
   (kRestartTransactionForRetry)
+  (kRunSessionCommands)
 
   // CDCService RPCs
   (kInitVirtualWALForCDC)

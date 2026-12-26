@@ -298,9 +298,12 @@ DEFINE_NON_RUNTIME_bool(ysql_yb_pg_partman_use_native_txn_ddl_and_locks,
 DEFINE_RUNTIME_bool(pg_client_use_shared_memory, !yb::kIsMac,
                     "Use shared memory for executing read and write pg client queries");
 
-DEFINE_NON_RUNTIME_bool(pg_client_explicit_session_commands, false,
-    "Tell the PG client session with explicit commands which transaction and read point a request "
-    "uses, instead of letting it work that out from serial numbers. Prototype, off by default.");
+DEFINE_NON_RUNTIME_bool(pg_client_session_use_workers, false,
+    "Serve PG client sessions with a fixed number of threads (see "
+    "pg_client_session_num_workers) and a coroutine for each request, instead of a session lock "
+    "and a thread for each session that uses shared memory. Postgres then tells the session about "
+    "transactions and read points with commands that are sent once. The tserver and its Postgres "
+    "must use the same value. Prototype, off by default.");
 
 DEFINE_NON_RUNTIME_bool(enable_object_lock_fastpath, !yb::kIsMac,
     "Whether to use shared memory fastpath for shared object locks.");

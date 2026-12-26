@@ -1546,7 +1546,6 @@ YBCRecreateTransaction()
 	if (!IsYugaByteEnabled())
 		return;
 	YbXactStateRetry();
-	HandleYBStatus(YBCPgRecreateTransaction());
 }
 
 void
@@ -1554,7 +1553,7 @@ YBCRestartTransaction()
 {
 	if (!IsYugaByteEnabled())
 		return;
-	HandleYBStatus(YBCPgRestartTransaction());
+	YbXactStateRestart();
 }
 
 void
@@ -9876,7 +9875,7 @@ YbResetTransactionReadPoint(bool is_catalog_snapshot)
 	 * Flush all earlier operations so that they complete on the previous snapshot.
 	 */
 	YBFlushBufferedOperations(YBCMakeFlushDebugContextGetTxnSnapshot());
-	YbXactStateResetReadPoint(is_catalog_snapshot);
+	HandleYBStatus(YBCPgResetTransactionReadPoint(is_catalog_snapshot));
 
 	if (!YBCIsLegacyModeForCatalogOps() && is_catalog_snapshot)
 		return YbMakeReadPointHandle(YBCPgGetMaxReadPoint());

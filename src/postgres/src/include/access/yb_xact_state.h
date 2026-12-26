@@ -32,6 +32,7 @@ extern const YbcPgTxnState *YbGetXactState(void);
 /* Transitions */
 extern bool YbXactStateBegin(void);
 extern void YbXactStateRetry(void);
+extern void YbXactStateRestart(void);
 extern YbcStatus YbCommitPlainTransaction(const YbcPgDdlCommitInfo *ddl_commit_info);
 extern YbcStatus YbAbortPlainTransaction(void);
 extern void YbXactStateSetActiveSubTransaction(SubTransactionId id);
@@ -45,7 +46,6 @@ extern void YbXactStateSetClampUncertaintyWindow(bool clamp);
 
 /* Read points */
 extern void YbXactStateEnsureReadPoint(void);
-extern void YbXactStateResetReadPoint(bool is_catalog_snapshot);
 
 /* Called by pggate through YbcPgCallbacks */
 extern void YbXactStateRecordOperation(const YbcPgTxnOpNeeds *needs);

@@ -183,13 +183,18 @@ DECLARE_bool(ysql_enable_auto_analyze_infra);
 DECLARE_bool(ysql_yb_enable_advisory_locks);
 DECLARE_bool(enable_object_locking_for_table_locks);
 
-DEFINE_NON_RUNTIME_bool(pg_client_session_use_workers, false,
-    "Serve PG client sessions with a fixed number of threads (see "
-    "pg_client_session_num_workers) and a coroutine for each request, instead of a session lock "
-    "and a thread for each session that uses shared memory. Prototype, off by default.");
+DECLARE_bool(pg_client_session_use_workers);
 
 namespace yb::tserver {
+
 namespace {
+
+template <class Req>
+concept HasSessionStep = requires (const Req& req) { req.session_step(); };
+
+template <class Req>
+concept HasOptionsWithSessionStep = requires (const Req& req) { req.options().session_step(); };
+
 
 // Session methods that run in a thread that may block, while they hold the turn of the session.
 // The other session methods are coroutines.
@@ -2675,6 +2680,29 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     return Status::OK();
   }
 
+  // Requests without a session step do not use the regular transaction or its read points. They
+  // only have to keep out of the turn of others.
+  template <class Holder>
+  static PgSessionAwaitable<Result<PgSessionTurn>> StartRequest(
+      LockablePgClientSession& session, Holder& holder, ash::WaitStateInfoPtr wait_state) {
+    using Req = std::remove_cvref_t<decltype(holder.req())>;
+    if constexpr (std::is_same_v<Req, PgRollbackToSubTransactionRequestPB>) {
+      co_return co_await session.session().StartRollback(
+          holder.req().options(), holder.context().GetClientDeadline(), std::move(wait_state),
+          TracePtr(holder.context().trace()));
+    } else if constexpr (HasOptionsWithSessionStep<Req>) {
+      co_return co_await session.session().StartRequest(
+          holder.req().options(), holder.context().GetClientDeadline(), std::move(wait_state),
+          TracePtr(holder.context().trace()));
+    } else if constexpr (HasSessionStep<Req>) {
+      co_return co_await session.session().StartRequest(
+          holder.req().session_step(), holder.context().GetClientDeadline(), std::move(wait_state),
+          TracePtr(holder.context().trace()));
+    } else {
+      co_return co_await session.queue()->Turn();
+    }
+  }
+
   // Runs the method of a session that belongs to a worker. The functor is called in a thread that
   // may block and holds the turn of the session. It gets the holder of the context and should
   // respond.
@@ -2682,23 +2710,12 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
   PgSessionCoroutine RunInSessionTurn(
       LockablePgClientSessionPtr session, std::shared_ptr<Holder> holder,
       ash::WaitStateInfoPtr wait_state, dist_trace::TraceParent trace_parent,
-      bool wait_for_writes, F functor) {
+      F functor) {
     auto& queue = *session->queue();
     const auto request = queue.TrackRequest();
-    auto turn = co_await queue.Turn();
+    auto turn = co_await StartRequest(*session, *holder, wait_state);
     auto status = ResultToStatus(turn);
     if (status.ok()) {
-      if (wait_for_writes) {
-        co_await queue.WritesFinished();
-      }
-      if constexpr (requires { holder->req().options().txn_serial_no(); }) {
-        const auto pending =
-            session->session().PendingReadTime(holder->req().options().txn_serial_no());
-        if (pending) {
-          co_await pending->WaitUntil(
-              holder->context().GetClientDeadline(), [] { return false; });
-        }
-      }
       status = co_await queue.RunBlocking([&holder, &wait_state, &trace_parent, &functor] {
         ADOPT_WAIT_STATE(wait_state);
         SCOPED_WAIT_STATUS(OnCpu_Active);
@@ -2714,7 +2731,7 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
 
   template <class Req, class Resp, class F>
   void PostToSession(
-      const Req& req, Resp* resp, rpc::RpcContext&& context, bool wait_for_writes, F&& functor) {
+      const Req& req, Resp* resp, rpc::RpcContext&& context, F&& functor) {
     auto session = DoGetSession(req.session_id());
     if (!session.ok()) {
       Respond(session.status(), resp, &context);
@@ -2727,9 +2744,9 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     ASH_ENABLE_CONCURRENT_UPDATES();
     worker.Post([this, session = std::move(*session), holder,
                  wait_state = ash::WaitStateInfo::CurrentWaitState(),
-                 trace_parent = dist_trace::TraceParent(), wait_for_writes,
+                 trace_parent = dist_trace::TraceParent(),
                  functor = std::forward<F>(functor)] {
-      RunInSessionTurn(session, holder, wait_state, trace_parent, wait_for_writes, functor);
+      RunInSessionTurn(session, holder, wait_state, trace_parent, functor);
     });
   }
 
@@ -3176,7 +3193,7 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       }
     } else {
       PostToSession(
-          req, resp, std::move(context), /* wait_for_writes= */ false, [this](auto& holder) {
+          req, resp, std::move(context), [this](auto& holder) {
         auto session = this->GetSession(holder.req());
         if (!session.ok()) {
           Respond(session.status(), &holder.resp(), &holder.context());
@@ -3523,9 +3540,7 @@ void PgClientServiceImpl::method( \
     rpc::RpcContext context) { \
   if constexpr (RunsInBlockingThread(BOOST_PP_STRINGIZE(method))) { \
     if (impl_->use_session_workers()) { \
-      constexpr auto kWaitForWrites = \
-          std::string_view(BOOST_PP_STRINGIZE(method)) == "RollbackToSubTransaction"; \
-      impl_->PostToSession(*req, resp, std::move(context), kWaitForWrites, [this](auto& holder) { \
+      impl_->PostToSession(*req, resp, std::move(context), [this](auto& holder) { \
         Respond(impl_->method(holder.req(), &holder.resp(), &holder.context()), \
                 &holder.resp(), &holder.context()); \
       }); \

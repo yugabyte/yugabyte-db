@@ -219,7 +219,7 @@ DECLARE_bool(TEST_generate_ybrowid_sequentially);
 DECLARE_bool(TEST_ysql_log_perdb_allocated_new_objectid);
 
 DECLARE_bool(use_fast_backward_scan);
-DECLARE_bool(pg_client_explicit_session_commands);
+DECLARE_bool(pg_client_session_use_workers);
 DECLARE_bool(ysql_rc_force_pick_read_time_on_pg_client);
 DECLARE_uint32(ysql_max_invalidation_message_queue_size);
 DECLARE_uint32(max_replication_slots);
@@ -270,7 +270,7 @@ const YbcPgGFlagsAccessor* YBCGetGFlags() {
       .ysql_disable_index_backfill              = &FLAGS_ysql_disable_index_backfill,
       .ysql_rc_force_pick_read_time_on_pg_client =
           &FLAGS_ysql_rc_force_pick_read_time_on_pg_client,
-      .pg_client_explicit_session_commands      = &FLAGS_pg_client_explicit_session_commands,
+      .pg_client_session_use_workers            = &FLAGS_pg_client_session_use_workers,
       .ysql_disable_server_file_access          = &FLAGS_ysql_disable_server_file_access,
       .ysql_enable_reindex                      = &FLAGS_ysql_enable_reindex,
       .ysql_num_databases_reserved_in_db_catalog_version_mode =

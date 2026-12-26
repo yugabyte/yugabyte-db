@@ -60,6 +60,7 @@
 using namespace std::literals;
 
 DEPRECATE_FLAG(int32, ysql_wait_until_index_permissions_timeout_ms, "11_2022");
+DECLARE_bool(pg_client_session_use_workers);
 DECLARE_int32(TEST_user_ddl_operation_timeout_sec);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 
@@ -1428,10 +1429,15 @@ Status PgSession::AcquireAdvisoryLock(
   // Populate the options even in case session level lock requests, as it would set relevant
   // state on pg_client_session necessary for retries on statement rollback.
   auto& options = *req.mutable_options();
-  // If isolation level is READ_COMMITTED, set priority of the transaction to kHighestPriority.
-  RETURN_NOT_OK(pg_txn_manager_->CalculateIsolation(
-    false /* read_only */,
-    pg_txn_manager_->GetTxnPriorityRequirement(RowMarkType::ROW_MARK_ABSENT)));
+  // A session level lock does not need a transaction. Without session workers the tserver does not
+  // start one for it. With them it starts one as soon as it is told to, and the deadlock detector
+  // then takes that transaction for the one that waits.
+  if (!session || !FLAGS_pg_client_session_use_workers) {
+    // If isolation level is READ_COMMITTED, set priority of the transaction to kHighestPriority.
+    RETURN_NOT_OK(pg_txn_manager_->CalculateIsolation(
+      false /* read_only */,
+      pg_txn_manager_->GetTxnPriorityRequirement(RowMarkType::ROW_MARK_ABSENT)));
+  }
   RETURN_NOT_OK(SetupPerformOptions(options, NonTransactionalWrites::kFalse));
   // TODO(advisory-lock): Fully validate that the optimization of local txn will not be applied,
   // then it should be safe to skip set_force_global_transaction.

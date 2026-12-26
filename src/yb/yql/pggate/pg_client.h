@@ -180,6 +180,8 @@ using WaitEventWatcher =
 // the expiry itself must arm a timer that fires before this deadline does.
 MonoDelta DefaultRpcTimeout();
 
+class PgSessionCommands;
+
 class PgClient {
  public:
   struct ProxyInitInfo {
@@ -191,7 +193,7 @@ class PgClient {
   PgClient(
       const ProxyInitInfo& proxy_init_info,
       std::reference_wrapper<const WaitEventWatcher> wait_event_watcher,
-      std::atomic<uint64_t>& next_perform_op_serial_no);
+      std::atomic<uint64_t>& next_perform_op_serial_no, bool is_parallel_worker);
   ~PgClient();
 
   Status Start(rpc::Scheduler& scheduler, std::optional<uint64_t> session_id);
@@ -215,7 +217,13 @@ class PgClient {
 
   Result<client::VersionedTablePartitionList> GetTablePartitionList(const PgObjectId& table_id);
 
-  Status FinishTransaction(Commit commit, const std::optional<DdlMode>& ddl_mode = {});
+  // The transaction is the regular one that Postgres ends, or 0 for a separate DDL transaction.
+  Status FinishTransaction(
+      Commit commit, const std::optional<DdlMode>& ddl_mode, uint64_t transaction);
+
+  // Sends the commands when no other request is due, and returns when the session has run them.
+  Status RunSessionCommands(tserver::PgPerformOptionsPB* options);
+  PgSessionCommands& session_commands();
 
   Result<tserver::PgListClonesResponsePB> ListDatabaseClones();
 

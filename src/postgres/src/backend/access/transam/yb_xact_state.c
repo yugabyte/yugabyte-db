@@ -9,6 +9,9 @@
  * transaction, such as a DocDB transaction for its first write, pggate says
  * so with YbXactStateRecordOperation.
  *
+ * The tserver has to know when a transaction begins and when it needs a DocDB
+ * transaction.  It is told where that happens here (YBCPgQueue...).
+ *
  * YbXactStateGetReadTimeSource decides how the read point in use gets its read
  * time.
  *
@@ -33,6 +36,7 @@
  */
 #include "postgres.h"
 
+#include "access/parallel.h"
 #include "access/xact.h"
 #include "access/yb_xact_state.h"
 #include "pg_yb_utils.h"
@@ -44,9 +48,6 @@ static YbcPgTxnState xact_state = {
 	.pg_isolation_level = XACT_REPEATABLE_READ,
 	.active_sub_transaction_id = TopSubTransactionId,
 };
-
-/* The last read point that YbXactStateEnsureReadPoint was called for. */
-static YbcReadPointHandle ensured_read_point = YbcInvalidReadPointHandle;
 
 const YbcPgTxnState *
 YbGetXactState(void)
@@ -63,6 +64,7 @@ YbXactStateNextSerialNo(void)
 {
 	++xact_state.txn_serial_no;
 	xact_state.active_sub_transaction_id = TopSubTransactionId;
+	YBCPgQueueBeginTransaction(xact_state.txn_serial_no);
 }
 
 /*
@@ -106,18 +108,47 @@ YbXactStateBegin(void)
 
 /*
  * The whole transaction is retried.  The retry keeps the priority, so that it
- * does not win over the transaction that it conflicted with.  Without explicit
- * session commands it is the tserver that remembers the priority.
+ * does not win over the transaction that it conflicted with.
+ *
+ * With session workers the failed attempt has to end first, because the tserver
+ * knows the transactions by their numbers.  Without them the tserver remembers
+ * the priority, and ends the attempt when it sees the new number.
  */
 void
 YbXactStateRetry(void)
 {
-	bool		has_priority = xact_state.has_priority;
-	bool		explicit_commands = *YBCGetGFlags()->pg_client_explicit_session_commands;
+	if (*YBCGetGFlags()->pg_client_session_use_workers)
+	{
+		bool		has_priority = xact_state.has_priority;
 
-	start_xact_state(!explicit_commands /* use_saved_priority */ );
-	if (explicit_commands)
+		HandleYBStatus(YBCPgRecreateTransaction());
+		start_xact_state(false /* use_saved_priority */ );
 		xact_state.has_priority = has_priority;
+	}
+	else
+	{
+		start_xact_state(true /* use_saved_priority */ );
+		HandleYBStatus(YBCPgRecreateTransaction());
+	}
+}
+
+static void
+queue_start_docdb_transaction(void)
+{
+	YBCPgQueueStartDistributedTransaction(xact_state.docdb_isolation_level,
+										  xact_state.priority);
+}
+
+/*
+ * The DocDB transaction is replaced after a read restart, and the transaction
+ * goes on.
+ */
+void
+YbXactStateRestart(void)
+{
+	HandleYBStatus(YBCPgRestartTransaction());
+	if (xact_state.docdb_isolation_level != 0 /* NON_TRANSACTIONAL */ )
+		queue_start_docdb_transaction();
 }
 
 static void
@@ -198,36 +229,27 @@ YbXactStateSetClampUncertaintyWindow(bool clamp)
 }
 
 /*
- * Requests that use the read point in use now are about to be sent without
- * waiting for each other, so it cannot get its read time from the response to
- * the first one.
+ * Parallel workers are about to use the read point in use now, at the same time
+ * as this process, so it cannot get its read time from the response to the
+ * first read.
  */
 void
 YbXactStateEnsureReadPoint(void)
 {
-	ensured_read_point = YBCPgGetCurrentReadPoint();
-	HandleYBStatus(YBCPgEnsureReadPoint());
-}
-
-/* Continue with a new read point, for a new snapshot. */
-void
-YbXactStateResetReadPoint(bool is_catalog_snapshot)
-{
-	HandleYBStatus(YBCPgResetTransactionReadPoint(is_catalog_snapshot));
-	if (!is_catalog_snapshot &&
-		xact_state.pg_isolation_level == XACT_READ_COMMITTED &&
-		*YBCGetGFlags()->ysql_rc_force_pick_read_time_on_pg_client)
-		ensured_read_point = YBCPgGetCurrentReadPoint();
+	if (!*YBCGetGFlags()->pg_client_session_use_workers)
+		HandleYBStatus(YBCPgEnsureReadPoint());
+	else if (!IsParallelWorker())
+		HandleYBStatus(YBCPgShareReadPoint());
 }
 
 /*
- * How the read point in use gets its read time, if it has none yet.
+ * How the read point in use gets its read time.
  *
- * This is decided when a request needs it and not when the snapshot is taken.
- * A strong object lock changes the answer after that, but only until the end of
- * the query: a later query of the transaction must see what was committed on
- * other nodes before it.  Also, some read points have no snapshot (see
- * YbSkipPgSnapshotManagement).
+ * This is decided for the first request that uses the read point and not when
+ * the snapshot is taken.  A strong object lock changes the answer after that,
+ * but only until the end of the query: a later query of the transaction must see
+ * what was committed on other nodes before it.  Also, some read points have no
+ * snapshot (see YbSkipPgSnapshotManagement).
  *
  * needed_before_response is set for buffered operations, because pggate goes on
  * without waiting for the response to them.
@@ -257,7 +279,8 @@ YbXactStateGetReadTimeSource(bool is_catalog_snapshot,
 		return YB_READ_TIME_PICKED_NOW_DEFERRED;
 
 	if (needed_before_response ||
-		ensured_read_point == YBCPgGetCurrentReadPoint() ||
+		(xact_state.pg_isolation_level == XACT_READ_COMMITTED &&
+		 *YBCGetGFlags()->ysql_rc_force_pick_read_time_on_pg_client) ||
 		(IsInParallelMode() && !yb_skip_ensure_read_time_in_parallel_execution))
 		return YB_READ_TIME_PICKED_NOW;
 
@@ -278,6 +301,8 @@ YbXactStateRecordOperation(const YbcPgTxnOpNeeds *needs)
 		xact_state.has_priority = true;
 		xact_state.priority = needs->priority;
 	}
+	if (needs->set_docdb_isolation)
+		queue_start_docdb_transaction();
 }
 
 void

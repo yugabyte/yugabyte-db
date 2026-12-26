@@ -83,11 +83,12 @@ PgSessionCoroutine WaitInTurn(
 
 PgSessionCoroutine Record(
     PgSessionQueue& queue, uint64_t serial_no, std::optional<uint64_t> predecessor,
-    CoarseTimePoint deadline, std::vector<std::pair<uint64_t, Status>>& log,
-    CountDownLatch& done) {
+    std::vector<std::pair<uint64_t, Status>>& log, CountDownLatch& done) {
   const auto request = queue.TrackRequest();
-  const auto turn = co_await queue.TurnAfter(serial_no, predecessor, deadline);
-  log.emplace_back(serial_no, ResultToStatus(turn));
+  const auto turn = co_await queue.TurnAfter(serial_no, predecessor);
+  log.emplace_back(
+      serial_no,
+      turn.ok() && turn->predecessor_lost ? STATUS(NotFound, "Lost") : ResultToStatus(turn));
   done.CountDown();
 }
 
@@ -145,13 +146,12 @@ TEST_F(PgSessionWorkerTest, TurnsDoNotOverlap) {
 TEST_F(PgSessionWorkerTest, Predecessors) {
   std::vector<std::pair<uint64_t, Status>> log;
   CountDownLatch done(5);
-  const auto deadline = CoarseMonoClock::now() + 30s * kTimeMultiplier;
   worker().Post([&] {
-    Record(*queue_, 4, 3, deadline, log, done);
-    Record(*queue_, 3, 2, deadline, log, done);
-    Record(*queue_, 1, std::nullopt, deadline, log, done);
-    Record(*queue_, 2, 1, deadline, log, done);
-    Record(*queue_, 0, std::nullopt, deadline, log, done);
+    Record(*queue_, 4, 3, log, done);
+    Record(*queue_, 3, 2, log, done);
+    Record(*queue_, 1, std::nullopt, log, done);
+    Record(*queue_, 2, 1, log, done);
+    Record(*queue_, 0, std::nullopt, log, done);
   });
   ASSERT_TRUE(done.WaitFor(10s * kTimeMultiplier));
   std::vector<uint64_t> order;
@@ -162,26 +162,29 @@ TEST_F(PgSessionWorkerTest, Predecessors) {
   ASSERT_EQ(order, (std::vector<uint64_t>{1, 2, 0, 3, 4}));
 }
 
-// A request that fails while it waits does not let its successor overtake the predecessor.
-TEST_F(PgSessionWorkerTest, PredecessorTimeout) {
+// A request learns that its predecessor did not arrive, and the predecessor is refused if it
+// arrives after that. The requests after it go on as usual.
+TEST_F(PgSessionWorkerTest, PredecessorLost) {
+  constexpr auto kMaxReorderWait = 100ms;
+  const auto queue = NewQueue(2, kMaxReorderWait);
   std::vector<std::pair<uint64_t, Status>> log;
-  CountDownLatch failed(1);
   CountDownLatch done(2);
-  const auto far = CoarseMonoClock::now() + 60s * kTimeMultiplier;
   worker().Post([&] {
-    Record(*queue_, 1, 0, CoarseMonoClock::now() + 10ms, log, failed);
-    Record(*queue_, 2, 1, far, log, done);
+    Record(*queue, 1, 0, log, done);
+    Record(*queue, 2, 1, log, done);
   });
-  ASSERT_TRUE(failed.WaitFor(10s * kTimeMultiplier));
-  worker().Post([&] { Record(*queue_, 0, std::nullopt, far, log, done); });
   ASSERT_TRUE(done.WaitFor(10s * kTimeMultiplier));
+  CountDownLatch late(1);
+  worker().Post([&] { Record(*queue, 0, std::nullopt, log, late); });
+  ASSERT_TRUE(late.WaitFor(10s * kTimeMultiplier));
+  Close(*queue);
   ASSERT_EQ(log.size(), 3);
   ASSERT_EQ(log[0].first, 1);
-  ASSERT_TRUE(log[0].second.IsTimedOut()) << log[0].second;
-  ASSERT_EQ(log[1].first, 0);
+  ASSERT_TRUE(log[0].second.IsNotFound()) << log[0].second;
+  ASSERT_EQ(log[1].first, 2);
   ASSERT_OK(log[1].second);
-  ASSERT_EQ(log[2].first, 2);
-  ASSERT_OK(log[2].second);
+  ASSERT_EQ(log[2].first, 0);
+  ASSERT_TRUE(log[2].second.IsExpired()) << log[2].second;
 }
 
 // Requests that did not get a turn fail when the session is closed.
@@ -191,11 +194,10 @@ TEST_F(PgSessionWorkerTest, Close) {
   CountDownLatch done(2);
   std::vector<std::pair<uint64_t, Status>> log;
   const PgSessionEvent<bool> event(worker());
-  const auto deadline = CoarseMonoClock::now() + 60s * kTimeMultiplier;
   worker().Post([&] {
     WaitInTurn(*queue_, event, waiting, first_done);
-    Record(*queue_, 0, std::nullopt, deadline, log, done);  // Waits for the turn.
-    Record(*queue_, 2, 1, deadline, log, done);  // Waits for the predecessor.
+    Record(*queue_, 0, std::nullopt, log, done);  // Waits for the turn.
+    Record(*queue_, 2, 1, log, done);  // Waits for the predecessor.
   });
   ASSERT_OK(WaitFor([&waiting] { return waiting.load() == 1; }, 10s * kTimeMultiplier, "First"));
   std::atomic<bool> closed_in_turn{false};

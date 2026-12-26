@@ -90,6 +90,8 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   Status RestartTransaction(SetupPerformOptionsAccessorTag tag);
   Status ResetTransactionReadPoint(bool is_catalog_snapshot);
   Status EnsureReadPoint();
+  // Makes the read point usable for parallel workers, which start after this.
+  Status ShareReadPoint(SetupPerformOptionsAccessorTag tag);
   Status RestartReadPoint(SetupPerformOptionsAccessorTag tag);
   void ResetRetryReadLimitCaps();
   bool IsReadRestartRetryInProgress() const { return read_restart_retry_in_progress_; }
@@ -283,11 +285,12 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
 
   void StartReadTimeHistory();
 
-  Status AddSessionCommands(
+  Status SetupSessionStep(
       tserver::PgPerformOptionsPB& options,
       NonTransactionalWrites ops_has_non_transactional_writes,
       std::optional<ReadTimeAction> read_time_action, SkipReadTimeOptions skip_read_time_options,
-      IsCatalogSnapshot is_catalog_snapshot) const;
+      IsCatalogSnapshot is_catalog_snapshot);
+  void CreateReadPointIfNew(tserver::ReadTimeSource source);
 
   Status ExitSeparateDdlTxnMode(const std::optional<PgDdlCommitInfo>& commit_info);
 

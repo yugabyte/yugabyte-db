@@ -113,6 +113,7 @@ YbcPgTxnState txn_state;
 void NextTxnSerialNo() {
   ++txn_state.txn_serial_no;
   txn_state.active_sub_transaction_id = kMinSubTransactionId;
+  YBCPgQueueBeginTransaction(txn_state.txn_serial_no);
 }
 
 void SetTxnInProgress(bool in_progress) {
@@ -139,6 +140,9 @@ void RecordTxnOperation(const YbcPgTxnOpNeeds* needs) {
   if (needs->set_priority) {
     txn_state.has_priority = true;
     txn_state.priority = needs->priority;
+  }
+  if (needs->set_docdb_isolation) {
+    YBCPgQueueStartDistributedTransaction(txn_state.docdb_isolation_level, txn_state.priority);
   }
 }
 

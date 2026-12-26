@@ -23,6 +23,8 @@
 #include <boost/preprocessor/punctuation/remove_parens.hpp>
 #include <boost/preprocessor/seq/for_each.hpp>
 
+#include "yb/ash/wait_state.h"
+
 #include "yb/client/client_fwd.h"
 
 #include "yb/common/consistent_read_point.h"
@@ -45,6 +47,7 @@
 #include "yb/util/metrics.h"
 #include "yb/util/result.h"
 #include "yb/util/strongly_typed_bool.h"
+#include "yb/util/trace.h"
 
 namespace yb {
 
@@ -54,8 +57,9 @@ namespace tserver {
 
 class PgSessionGuard;
 class PgSessionQueue;
+class PgSessionTurn;
 template <class T>
-class PgSessionEvent;
+class PgSessionAwaitable;
 
 #define PG_CLIENT_SESSION_METHODS \
     (AlterDatabase) \
@@ -73,6 +77,7 @@ class PgSessionEvent;
     (FetchData) \
     (RollbackToSubTransaction) \
     (RestartTransactionForRetry) \
+    (RunSessionCommands) \
     (TruncateTable) \
     (WaitForBackendsCatalogVersion) \
     (AcquireAdvisoryLock) \
@@ -199,7 +204,19 @@ class PgClientSession final {
       const PgFinishTransactionRequestPB& req, PgFinishTransactionResponsePB* resp,
       rpc::RpcContext&& context);
   // The functions below should be called by the worker of the session.
-  std::optional<PgSessionEvent<bool>> PendingReadTime(uint64_t txn_serial_no) const;
+  // Gives a request that is not one of the above its turn, and does what its session step says.
+  PgSessionAwaitable<Result<PgSessionTurn>> StartRequest(
+      const PgPerformOptionsPB& options, CoarseTimePoint deadline, ash::WaitStateInfoPtr wait_state,
+      TracePtr trace);
+  PgSessionAwaitable<Result<PgSessionTurn>> StartRollback(
+      const PgPerformOptionsPB& options, CoarseTimePoint deadline, ash::WaitStateInfoPtr wait_state,
+      TracePtr trace);
+  PgSessionAwaitable<Result<PgSessionTurn>> StartRequest(
+      const PgSessionStepPB& step, CoarseTimePoint deadline, ash::WaitStateInfoPtr wait_state,
+      TracePtr trace);
+  PgSessionAwaitable<Result<PgSessionTurn>> StartRequest(
+      const LWPgPerformOptionsPB& options, CoarseTimePoint deadline,
+      ash::WaitStateInfoPtr wait_state, TracePtr trace);
   void RunSharedRequest(size_t size, SharedExchange* exchange);
 
   size_t SaveData(const RefCntBuffer& buffer, WriteBuffer&& sidecars);

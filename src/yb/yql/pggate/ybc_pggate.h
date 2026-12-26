@@ -805,6 +805,13 @@ YbcStatus YBCPgRecreateTransaction();
 YbcStatus YBCPgRestartTransaction();
 YbcStatus YBCPgResetTransactionReadPoint(bool is_catalog_snapshot);
 YbcStatus YBCPgEnsureReadPoint();
+// What happened to the regular transaction. The tserver learns it with the next request. These do
+// nothing when pg_client_session_use_workers is off.
+void YBCPgQueueBeginTransaction(uint64_t transaction);
+void YBCPgQueueStartDistributedTransaction(int isolation, uint64_t priority);
+// Gives the current read point its read time in the tserver, so that parallel workers can use it.
+// Only when pg_client_session_use_workers is on.
+YbcStatus YBCPgShareReadPoint();
 YbcStatus YBCPgRestartReadPoint();
 void YBCPgResetRetryReadLimitCaps();
 bool YBCPgIsReadRestartRetryInProgress();

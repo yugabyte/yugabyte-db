@@ -82,6 +82,7 @@
 #include "yb/yql/pggate/pg_select.h"
 #include "yb/yql/pggate/pg_select_index.h"
 #include "yb/yql/pggate/pg_session.h"
+#include "yb/yql/pggate/pg_session_commands.h"
 #include "yb/yql/pggate/pg_shared_mem.h"
 #include "yb/yql/pggate/pg_statement.h"
 #include "yb/yql/pggate/pg_tabledesc.h"
@@ -96,6 +97,7 @@
 
 using namespace std::literals;
 
+DECLARE_bool(pg_client_session_use_workers);
 DECLARE_bool(use_node_to_node_encryption);
 DECLARE_string(certs_dir);
 DECLARE_bool(node_to_node_encryption_use_client_certificates);
@@ -776,7 +778,7 @@ PgApiImpl::PgApiImpl(
       tserver_shared_object_(GetTServerSharedData()),
       pg_client_(
           MakeProxyInitInfo(*proxy_cache_, tserver_shared_object_), wait_event_watcher_,
-          pg_shared_data_->next_perform_op_serial_no),
+          pg_shared_data_->next_perform_op_serial_no, is_parallel_worker_),
       interrupter_(new Interrupter(*messenger_holder_.messenger, pg_client_)),
       clock_(new server::HybridClock()),
       // For parallel query, multiple PgTxnManager(s) make parallel requests to pg_client_session
@@ -1456,6 +1458,9 @@ Status PgApiImpl::BackfillIndex(const PgObjectId& table_id, bool use_regular_tra
   tserver::PgBackfillIndexRequestPB req;
   table_id.ToPB(req.mutable_table_id());
   req.set_use_regular_transaction_block(use_regular_transaction_block);
+  if (FLAGS_pg_client_session_use_workers && use_regular_transaction_block) {
+    req.mutable_session_step()->set_transaction(pg_txn_manager_->GetCurrentReadPointState().txn);
+  }
   req.set_origination_ht(pg_txn_manager_->GetOriginationHt());
   return pg_client_.BackfillIndex(
       &req, CoarseMonoClock::Now() + FLAGS_backfill_index_client_rpc_timeout_ms * 1ms);
@@ -2246,6 +2251,24 @@ Status PgApiImpl::ResetTransactionReadPoint(bool is_catalog_snapshot) {
 
 Status PgApiImpl::EnsureReadPoint() {
   return pg_txn_manager_->EnsureReadPoint();
+}
+
+void PgApiImpl::QueueBeginTransaction(uint64_t transaction) {
+  if (FLAGS_pg_client_session_use_workers) {
+    pg_client_.session_commands().BeginTransaction(transaction);
+  }
+}
+
+void PgApiImpl::QueueStartDistributedTransaction(uint32_t isolation, uint64_t priority) {
+  if (FLAGS_pg_client_session_use_workers) {
+    pg_client_.session_commands().StartDistributedTransaction(isolation, priority);
+  }
+}
+
+Status PgApiImpl::ShareReadPoint() {
+  return pg_txn_manager_->ShareReadPoint(
+      VERIFY_RESULT(FlushBufferedEntities(
+          PgFlushDebugContext::Make(PgFlushDebugContext::YbcParallelWorkers()))));
 }
 
 Status PgApiImpl::RestartReadPoint() {

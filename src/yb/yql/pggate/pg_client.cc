@@ -59,6 +59,7 @@
 #include "yb/util/status_format.h"
 
 #include "yb/yql/pggate/pg_op.h"
+#include "yb/yql/pggate/pg_session_commands.h"
 #include "yb/yql/pggate/pg_shared_mem.h"
 #include "yb/yql/pggate/pg_tabledesc.h"
 #include "yb/yql/pggate/pggate_flags.h"
@@ -66,6 +67,7 @@
 #include "yb/yql/pggate/ybc_pggate.h"
 
 DECLARE_bool(enable_object_lock_fastpath);
+DECLARE_bool(pg_client_session_use_workers);
 DECLARE_int32(yb_client_admin_operation_timeout_sec);
 DECLARE_uint32(ddl_verification_timeout_multiplier);
 
@@ -624,6 +626,25 @@ using pg_client::internal::ExchangeFuture;
 
 namespace {
 
+template <class Req>
+concept HasSessionStep = requires (Req& req) { req.mutable_session_step(); };
+
+template <class Req>
+concept HasOptionsWithSessionStep =
+    requires (Req& req) { req.mutable_options()->mutable_session_step(); };
+
+// Requests that do not use the regular transaction or its read points have none.
+template <class Req>
+tserver::PgSessionStepPB* MutableSessionStep(Req& req) {
+  if constexpr (HasOptionsWithSessionStep<Req>) {
+    return req.mutable_options()->mutable_session_step();
+  } else if constexpr (HasSessionStep<Req>) {
+    return req.mutable_session_step();
+  } else {
+    return nullptr;
+  }
+}
+
 Status DoProcessResponse(
     PerformData& data, PerformResult& result, const rpc::CallResponsePtr& response) {
   result.response = response;
@@ -720,7 +741,7 @@ class PgClient::Impl : public BigDataFetcher {
   Impl(
       const ProxyInitInfo& proxy_init_info,
       std::reference_wrapper<const WaitEventWatcher> wait_event_watcher,
-      std::atomic<uint64_t>& next_perform_op_serial_no)
+      std::atomic<uint64_t>& next_perform_op_serial_no, bool is_parallel_worker)
       : proxy_(
             &proxy_init_info.cache, proxy_init_info.host_port, nullptr /* protocol */,
             proxy_init_info.resolve_cache_timeout),
@@ -729,7 +750,8 @@ class PgClient::Impl : public BigDataFetcher {
             proxy_init_info.resolve_cache_timeout),
         heartbeat_poller_(std::bind(&Impl::Heartbeat, this, false)),
         wait_event_watcher_(wait_event_watcher),
-        request_sequence_num_(next_perform_op_serial_no) {
+        request_sequence_num_(next_perform_op_serial_no),
+        session_commands_(next_perform_op_serial_no, is_parallel_worker) {
     tablet_server_count_cache_.fill(0);
   }
 
@@ -757,6 +779,8 @@ class PgClient::Impl : public BigDataFetcher {
   }
 
   uint64_t SessionID() { return session_id_; }
+
+  PgSessionCommands& session_commands() { return session_commands_; }
 
   void PublishOldestReadPointSerialNo(uint64_t serial_no) {
     if (session_shared_mem_) {
@@ -911,9 +935,13 @@ class PgClient::Impl : public BigDataFetcher {
     return ResponseStatus(resp);
   }
 
-  Status FinishTransaction(Commit commit, const std::optional<DdlMode>& ddl_mode) {
+  Status FinishTransaction(
+      Commit commit, const std::optional<DdlMode>& ddl_mode, uint64_t transaction) {
     tserver::PgFinishTransactionRequestPB req;
     req.set_session_id(session_id_);
+    if (FLAGS_pg_client_session_use_workers) {
+      req.mutable_session_step()->set_transaction(transaction);
+    }
     req.set_commit(commit);
     bool has_docdb_schema_changes = false;
     if (ddl_mode) {
@@ -1015,6 +1043,17 @@ class PgClient::Impl : public BigDataFetcher {
         req, resp, PggateRPC::kRestartTransactionForRetry));
     RETURN_NOT_OK(ResponseStatus(resp));
     return resp;
+  }
+
+  Status RunSessionCommands(tserver::PgPerformOptionsPB* options) {
+    tserver::PgRunSessionCommandsRequestPB req;
+    req.set_session_id(session_id_);
+    options->Swap(req.mutable_options());
+
+    tserver::PgRunSessionCommandsResponsePB resp;
+    RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::RunSessionCommands,
+        req, resp, PggateRPC::kRunSessionCommands));
+    return ResponseStatus(resp);
   }
 
   Status InsertSequenceTuple(int64_t db_oid,
@@ -1223,16 +1262,25 @@ class PgClient::Impl : public BigDataFetcher {
     auto& arena = operations.front()->arena();
     tserver::LWPgPerformRequestPB req(&arena);
     req.set_session_id(session_id_);
-    *req.mutable_options() = std::move(*options);
-    request_sequence_num_.Register(req);
-    if (FLAGS_TEST_emulate_op_lost_on_write &&
-        !options->ddl_mode() &&
-        operations.size() == 1 &&
-        operations.front()->is_write()) [[unlikely]] {
-      const auto lost_serial_no = req.sequence_num().serial_no();
+    const auto lose_request =
+        FLAGS_TEST_emulate_op_lost_on_write && !options->ddl_mode() && operations.size() == 1 &&
+        operations.front()->is_write();
+    if (FLAGS_pg_client_session_use_workers) {
+      if (lose_request) [[unlikely]] {
+        tserver::PgSessionStepPB lost;
+        session_commands_.MoveTo(lost);
+        LOG(INFO) << "Emulating loss of the commands " << lost.ShortDebugString();
+      }
+      session_commands_.MoveTo(*options->mutable_session_step());
+    } else {
       request_sequence_num_.Register(req);
-      LOG(INFO) << "Emulating lost of operation with serial_no=" << lost_serial_no;
+      if (lose_request) [[unlikely]] {
+        const auto lost_serial_no = req.sequence_num().serial_no();
+        request_sequence_num_.Register(req);
+        LOG(INFO) << "Emulating lost of operation with serial_no=" << lost_serial_no;
+      }
     }
+    *req.mutable_options() = std::move(*options);
 
     PrepareOperations(&req, operations);
     auto method = [](auto* proxy, const auto& req, auto* resp, auto* controller, auto callback) {
@@ -1247,6 +1295,9 @@ class PgClient::Impl : public BigDataFetcher {
     object_locks_arena_.Reset(ResetMode::kKeepLast);
     tserver::LWPgAcquireObjectLockRequestPB req(&object_locks_arena_);
     req.set_session_id(session_id_);
+    if (FLAGS_pg_client_session_use_workers) {
+      session_commands_.MoveTo(*options->mutable_session_step());
+    }
     *req.mutable_options() = std::move(*options);
     auto& lock_oid = *req.mutable_lock_oid();
     lock_oid.set_database_oid(lock_id.db_oid);
@@ -2149,6 +2200,10 @@ class PgClient::Impl : public BigDataFetcher {
         yb_debug_log_docdb_requests &&
         std::ranges::any_of(kDebugLogRPCs, [rpc_enum](auto value) { return value == rpc_enum; });
 
+    if (auto* step = MutableSessionStep(req); step && FLAGS_pg_client_session_use_workers) {
+      session_commands_.MoveTo(*step);
+    }
+
     LOG_IF_WITH_FUNC(INFO, log_detail) << GetTypeName<Req>() << ":\n " << req.ShortDebugString();
 
     auto watcher = wait_event_watcher_(wait_event, rpc_enum, 0 /* aux */);
@@ -2239,6 +2294,7 @@ class PgClient::Impl : public BigDataFetcher {
   bool big_shared_memory_response_pending_ = false;
   ThreadSafeArena object_locks_arena_;
   RequestSequenceNum request_sequence_num_;
+  PgSessionCommands session_commands_;
   ClusterConfig cluster_config_;
 };
 
@@ -2258,8 +2314,8 @@ void DdlMode::ToPB(tserver::PgFinishTransactionRequestPB_DdlModePB* dest) const 
 PgClient::PgClient(
     const ProxyInitInfo& proxy_init_info,
     std::reference_wrapper<const WaitEventWatcher> wait_event_watcher,
-    std::atomic<uint64_t>& seq_number)
-    : impl_(new Impl(proxy_init_info, wait_event_watcher, seq_number)) {}
+    std::atomic<uint64_t>& seq_number, bool is_parallel_worker)
+    : impl_(new Impl(proxy_init_info, wait_event_watcher, seq_number, is_parallel_worker)) {}
 
 PgClient::~PgClient() = default;
 
@@ -2304,8 +2360,17 @@ Result<client::VersionedTablePartitionList> PgClient::GetTablePartitionList(
   return impl_->GetTablePartitionList(table_id);
 }
 
-Status PgClient::FinishTransaction(Commit commit, const std::optional<DdlMode>& ddl_mode) {
-  return impl_->FinishTransaction(commit, ddl_mode);
+Status PgClient::FinishTransaction(
+    Commit commit, const std::optional<DdlMode>& ddl_mode, uint64_t transaction) {
+  return impl_->FinishTransaction(commit, ddl_mode, transaction);
+}
+
+Status PgClient::RunSessionCommands(tserver::PgPerformOptionsPB* options) {
+  return impl_->RunSessionCommands(options);
+}
+
+PgSessionCommands& PgClient::session_commands() {
+  return impl_->session_commands();
 }
 
 Result<tserver::PgListClonesResponsePB> PgClient::ListDatabaseClones() {

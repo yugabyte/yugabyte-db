@@ -2049,6 +2049,21 @@ YbcStatus YBCPgEnsureReadPoint() {
   return ToYBCStatus(pgapi->EnsureReadPoint());
 }
 
+void YBCPgQueueBeginTransaction(uint64_t transaction) {
+  // Postgres ends its last transaction after pggate has shut down.
+  if (pgapi) {
+    pgapi->QueueBeginTransaction(transaction);
+  }
+}
+
+void YBCPgQueueStartDistributedTransaction(int isolation, uint64_t priority) {
+  pgapi->QueueStartDistributedTransaction(implicit_cast<uint32_t>(isolation), priority);
+}
+
+YbcStatus YBCPgShareReadPoint() {
+  return ToYBCStatus(pgapi->ShareReadPoint());
+}
+
 YbcStatus YBCPgRestartReadPoint() {
   return ToYBCStatus(pgapi->RestartReadPoint());
 }

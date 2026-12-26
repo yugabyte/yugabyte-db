@@ -304,7 +304,7 @@ Status PgSessionQueue::RegisterArrival(uint64_t serial_no, std::optional<uint64_
         Format("Bad request serial_no $0, predecessor $1", serial_no, *predecessor));
     auto it = not_started_.find(*predecessor);
     SCHECK(
-        it == not_started_.end() || !it->second.successor, InvalidArgument,
+        it == not_started_.end() || !it->second.successor_event, InvalidArgument,
         Format("Predecessor $0 is already in use", *predecessor));
   }
 
@@ -327,71 +327,61 @@ Status PgSessionQueue::RegisterArrival(uint64_t serial_no, std::optional<uint64_
 }
 
 void PgSessionQueue::Started(uint64_t serial_no) {
-  std::optional<uint64_t> next = serial_no;
-  while (next) {
-    auto node = not_started_.extract(*next);
-    next.reset();
-    if (node.empty() || !node.mapped().successor) {
-      return;
-    }
-    if (node.mapped().successor_event) {
-      node.mapped().successor_event->Set(Status::OK());
-    } else {
-      // The successor failed while it waited. It counts as started now, not earlier, so that the
-      // requests after it do not overtake its predecessor.
-      next = node.mapped().successor;
-    }
+  auto node = not_started_.extract(serial_no);
+  if (!node.empty() && node.mapped().successor_event) {
+    node.mapped().successor_event->Set(Status::OK());
   }
 }
 
-PgSessionAwaitable<Result<PgSessionTurn>> PgSessionQueue::TurnAfter(
-    uint64_t serial_no, std::optional<uint64_t> predecessor, CoarseTimePoint deadline) {
+PgSessionAwaitable<Result<PgSessionQueue::OrderedTurn>> PgSessionQueue::TurnAfter(
+    uint64_t serial_no, std::optional<uint64_t> predecessor) {
   // Nothing should suspend between the two waits. The first one lets the successor go, and it has
   // to queue behind this request.
-  CO_RETURN_NOT_OK(co_await WaitForPredecessor(serial_no, predecessor, deadline));
-  co_return co_await Turn();
+  CO_ASSIGN_OR_RETURN(
+      const auto predecessor_started, co_await WaitForPredecessor(serial_no, predecessor));
+  CO_ASSIGN_OR_RETURN(auto turn, co_await Turn());
+  co_return OrderedTurn{.turn = std::move(turn), .predecessor_lost = !predecessor_started};
 }
 
-PgSessionAwaitable<Status> PgSessionQueue::WaitForPredecessor(
-    uint64_t serial_no, std::optional<uint64_t> predecessor, CoarseTimePoint deadline) {
+PgSessionAwaitable<Result<bool>> PgSessionQueue::WaitForPredecessor(
+    uint64_t serial_no, std::optional<uint64_t> predecessor) {
   DCHECK(worker_.IsCurrent());
   if (closing_) {
     co_return kShutdownStatus;
   }
-  if (auto status = RegisterArrival(serial_no, predecessor); !status.ok()) {
-    co_return status;
-  }
+  CO_RETURN_NOT_OK(RegisterArrival(serial_no, predecessor));
+  auto predecessor_started = true;
   while (predecessor) {
     auto it = not_started_.find(*predecessor);
     if (it == not_started_.end()) {
       break;
     }
     const auto give_up_time = it->second.give_up_time;
-    PgSessionEvent<Status> started(worker_);
-    it->second.successor = serial_no;
+    const PgSessionEvent<Status> started(worker_);
     it->second.successor_event = started;
-    static const auto kTimedOut = STATUS(TimedOut, "Predecessor request was not applied in time");
+    static const auto kTimedOut = STATUS(TimedOut, "Predecessor request did not arrive in time");
     const auto status = co_await started.WaitUntil(
-        give_up_time ? std::min(*give_up_time, deadline) : deadline, [] { return kTimedOut; });
+        give_up_time.value_or(CoarseTimePoint::max()), [] { return kTimedOut; });
     if (status.ok()) {
       break;
     }
+    if (!status.IsTimedOut()) {
+      co_return status;
+    }
     it = not_started_.find(*predecessor);
-    if (it != not_started_.end()) {
-      it->second.successor_event.reset();
+    if (it == not_started_.end()) {
+      break;
     }
-    if (!status.IsTimedOut() || CoarseMonoClock::now() >= deadline || it == not_started_.end()) {
-      co_return status.CloneAndPrepend(Format("Request $0", serial_no));
-    }
-    if (it->second.give_up_time && *it->second.give_up_time <= CoarseMonoClock::now()) {
-      // The predecessor did not arrive. This request goes on without it.
-      it->second.successor.reset();
+    it->second.successor_event.reset();
+    if (it->second.give_up_time) {
       Started(*predecessor);
+      predecessor_started = false;
     }
+    // Otherwise it arrived in the meantime and waits for its own predecessor.
   }
   // The successor is resumed by the loop of the worker, after the caller has asked for its turn.
   Started(serial_no);
-  co_return Status::OK();
+  co_return predecessor_started;
 }
 
 void PgSessionQueue::WriteStarted() {

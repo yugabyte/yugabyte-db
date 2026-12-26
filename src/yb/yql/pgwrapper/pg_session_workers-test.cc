@@ -24,11 +24,19 @@
 #include "yb/yql/pgwrapper/libpq_utils.h"
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
 
+DECLARE_bool(TEST_emulate_op_lost_on_write);
+DECLARE_bool(TEST_fail_write_perform_early);
+DECLARE_bool(TEST_hold_write_perform_before_turn);
+DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(pg_client_session_use_workers);
 DECLARE_bool(pg_client_use_shared_memory);
 DECLARE_bool(yb_enable_read_committed_isolation);
+DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
+DECLARE_int32(pg_client_extra_timeout_ms);
 DECLARE_int32(rpc_workers_limit);
 DECLARE_uint32(pg_client_session_num_workers);
+DECLARE_uint64(pg_client_heartbeat_interval_ms);
+DECLARE_uint64(pg_client_session_expiration_ms);
 
 using namespace std::literals;
 
@@ -208,6 +216,157 @@ TEST_F(PgSessionWorkersTest, ParallelQuery) {
     ASSERT_EQ(
         ASSERT_RESULT(conn.FetchRow<int64_t>(kQuery)),
         static_cast<int64_t>(kNumRows) * (kNumRows + 1) / 2);
+  }
+}
+
+// The failed INSERT is the only request that says that the transaction needs a DocDB transaction.
+// If that was lost with it, the second INSERT would not be part of the transaction.
+TEST_F(PgSessionWorkersTest, CommandsOfRequestThatFailsEarly) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.Execute("SAVEPOINT s"));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_fail_write_perform_early) = true;
+  const auto status = conn.Execute("INSERT INTO t VALUES (1)");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_fail_write_perform_early) = false;
+  ASSERT_STR_CONTAINS(status.ToString(), "TEST_fail_write_perform_early");
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT s"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (2)"));
+  auto other = ASSERT_RESULT(Connect());
+  ASSERT_EQ(ASSERT_RESULT(other.FetchRow<int64_t>("SELECT COUNT(*) FROM t")), 0);
+  ASSERT_OK(conn.CommitTransaction());
+  ASSERT_EQ(ASSERT_RESULT(other.FetchRow<int32_t>("SELECT k FROM t")), 2);
+}
+
+// Postgres gives up on an INSERT that did not get its turn yet.
+class PgSessionWorkersTimeoutTest : public PgSessionWorkersTest {
+ protected:
+  static constexpr auto kStatementTimeout = 1000ms * kTimeMultiplier;
+
+  // The INSERT gets its turn after its deadline in the tserver.
+  static void InsertWithTimeout(PGConn& conn, int k) {
+    ASSERT_OK(conn.ExecuteFormat(
+        "SET statement_timeout TO '$0ms'", ToMilliseconds(kStatementTimeout)));
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_hold_write_perform_before_turn) = true;
+    // In another thread, because the abort of Postgres waits for the turn after the INSERT.
+    TestThreadHolder threads;
+    threads.AddThreadFunctor([] {
+      SleepFor(kStatementTimeout * 2 + FLAGS_pg_client_extra_timeout_ms * 1ms);
+      ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_hold_write_perform_before_turn) = false;
+    });
+    const auto status = conn.ExecuteFormat("INSERT INTO t VALUES ($0)", k);
+    threads.JoinAll();
+    ASSERT_STR_CONTAINS(status.ToString(), "statement timeout");
+  }
+};
+
+// The operations of the request do not run, because Postgres has reported an error for them.
+TEST_F_EX(PgSessionWorkersTest, OperationsAfterTimeout, PgSessionWorkersTimeoutTest) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  ASSERT_NO_FATALS(InsertWithTimeout(conn, 1));
+  // It gets its turn after the INSERT.
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (2)"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT k FROM t")), 2);
+}
+
+// The commands of the request run, because Postgres does not send them again.
+TEST_F_EX(PgSessionWorkersTest, CommandsAfterTimeout, PgSessionWorkersTimeoutTest) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.Execute("SAVEPOINT s"));
+  ASSERT_NO_FATALS(InsertWithTimeout(conn, 1));
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT s"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (2)"));
+  auto other = ASSERT_RESULT(Connect());
+  ASSERT_EQ(ASSERT_RESULT(other.FetchRow<int64_t>("SELECT COUNT(*) FROM t")), 0);
+  ASSERT_OK(conn.CommitTransaction());
+  ASSERT_EQ(ASSERT_RESULT(other.FetchRow<int32_t>("SELECT k FROM t")), 2);
+}
+
+// Each single INSERT comes after a request that never arrives, with what Postgres said until then.
+class PgSessionWorkersLostRequestTest : public PgSessionWorkersTest {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_emulate_op_lost_on_write) = true;
+    // How long the session waits for the lost request.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_session_expiration_ms) = 10000 * kTimeMultiplier;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_heartbeat_interval_ms) = 1500;
+    PgSessionWorkersTest::SetUp();
+  }
+};
+
+TEST_F_EX(PgSessionWorkersTest, LostRequest, PgSessionWorkersLostRequestTest) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.Execute("SAVEPOINT s"));
+  ASSERT_STR_CONTAINS(conn.Execute("INSERT INTO t VALUES (1)").ToString(), "was lost");
+  // The transaction has failed as a whole, but the connection goes on.
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT s"));
+  ASSERT_STR_CONTAINS(
+      ResultToStatus(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM t")).ToString(), "was lost");
+  ASSERT_OK(conn.RollbackTransaction());
+
+  // The next transaction is not affected.
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT i FROM generate_series(1, 10) i"));
+  ASSERT_OK(conn.CommitTransaction());
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM t")), 10);
+}
+
+// The leader and its workers read the table with the read point of the query, and the function
+// reads the catalog with other read points in all of them. The sum changes when a request reads
+// with a read point that it did not name.
+class PgSessionWorkersCatalogReadTest : public PgSessionWorkersTest {
+ protected:
+  void SetUp() override {
+    // Catalog reads use the snapshots of Postgres only with object locks.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_locking_for_table_locks) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_ddl_transaction_block_enabled) = true;
+    PgSessionWorkersTest::SetUp();
+  }
+};
+
+TEST_F_EX(PgSessionWorkersTest, ParallelQueryWithCatalogReads, PgSessionWorkersCatalogReadTest) {
+  constexpr int kNumRows = 4000;
+  constexpr int kNumQueries = RegularBuildVsSanitizers(10, 3);
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT, v INT, PRIMARY KEY (k ASC))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t SELECT i, 1 FROM generate_series(1, $0) i", kNumRows));
+  ASSERT_OK(conn.Execute("ANALYZE t"));
+  // Reads the catalog for some of the rows, so that the processes keep reading at the same time.
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION with_catalog_read(k INT, v INT) RETURNS INT AS $$"
+      "BEGIN "
+      "  IF k % 100 = 0 THEN PERFORM COUNT(*) FROM pg_class WHERE relname = 't' || k; END IF; "
+      "  RETURN v; "
+      "END $$ LANGUAGE plpgsql STABLE PARALLEL SAFE"));
+
+  TestThreadHolder threads;
+  threads.AddThreadFunctor([this, &stop = threads.stop_flag()] {
+    auto writer = ASSERT_RESULT(Connect());
+    while (!stop.load()) {
+      ASSERT_OK(writer.Execute("UPDATE t SET v = v + 1"));
+    }
+  });
+
+  ASSERT_OK(conn.Execute("SET yb_enable_parallel_scan_range_sharded = true"));
+  ASSERT_OK(conn.Execute("SET yb_test_force_parallel = force"));
+  ASSERT_OK(conn.Execute("SET yb_parallel_range_rows = 200"));
+  ASSERT_OK(conn.Execute("SET yb_fetch_row_limit = 50"));
+  constexpr auto kQuery =
+      "SELECT MIN(with_catalog_read(k, v)), MAX(with_catalog_read(k, v)), COUNT(*) FROM t";
+  const auto plan = AsString(ASSERT_RESULT(
+      conn.FetchRows<std::string>(Format("EXPLAIN (COSTS OFF) $0", kQuery))));
+  ASSERT_STR_CONTAINS(plan, "Parallel Seq Scan");
+  for (int i = 0; i != kNumQueries; ++i) {
+    const auto [min, max, count] =
+        ASSERT_RESULT((conn.FetchRow<int32_t, int32_t, int64_t>(kQuery)));
+    ASSERT_EQ(count, kNumRows);
+    ASSERT_EQ(min, max) << "Rows of two versions of the table";
   }
 }
 

@@ -53,6 +53,11 @@
 //   turn while it is suspended, so session state does not change under it at a co_await. When a
 //   request needs a result of an earlier one, it waits for it.
 //
+//   A request brings what happened in Postgres before it (PgSessionCommandPB), and that is sent
+//   only once. So a request gets its turn even after Postgres stopped waiting for it: its commands
+//   run, its own work does not. When a request never arrives, its commands are lost, and the
+//   session refuses requests until Postgres begins another transaction.
+//
 // Requests overlap only where Postgres goes on without the answer. These requests end their turn
 // once they have fixed the read point, transaction and subtransaction they use and have sent their
 // work, and wait for the result after it:
@@ -263,6 +268,12 @@ class PgSessionEvent {
     co_return result;
   }
 
+  // The value, if there is one. Does not take it.
+  std::optional<T> Peek() const {
+    std::lock_guard lock(state_->mutex);
+    return state_->value;
+  }
+
   bool await_ready() const { return IsSet(); }
   bool await_suspend(std::coroutine_handle<> handle) const {
     std::lock_guard lock(state_->mutex);
@@ -327,11 +338,17 @@ class PgSessionQueue {
   // Waits for the turn of the caller. Fails when the session is shutting down.
   auto Turn() { return TurnAwaiter{.queue = *this, .for_close = false}; }
 
+  struct OrderedTurn {
+    PgSessionTurn turn;
+    // The predecessor did not arrive in max_reorder_wait.
+    bool predecessor_lost;
+  };
+
   // Waits for the turn of a request that names its predecessor, and gives it after the turn of the
   // predecessor. Requests of one session arrive by two routes, shared memory and RPC, so the order
-  // of arrival is not enough. The same guarantee as PgRequestSequencer.
-  PgSessionAwaitable<Result<PgSessionTurn>> TurnAfter(
-      uint64_t serial_no, std::optional<uint64_t> predecessor, CoarseTimePoint deadline);
+  // of arrival is not enough. The deadline of the request does not end the wait, see above.
+  PgSessionAwaitable<Result<OrderedTurn>> TurnAfter(
+      uint64_t serial_no, std::optional<uint64_t> predecessor);
 
   // Runs the functor in a thread that may block. The caller should hold the turn.
   template <class F>
@@ -389,13 +406,13 @@ class PgSessionQueue {
   struct NotStarted {
     // When to stop waiting for a request that did not arrive. Unset when it arrived and waits.
     std::optional<CoarseTimePoint> give_up_time;
-    // The request that waits for this one.
-    std::optional<uint64_t> successor;
+    // Wakes the request that waits for this one.
     std::optional<PgSessionEvent<Status>> successor_event;
   };
 
-  PgSessionAwaitable<Status> WaitForPredecessor(
-      uint64_t serial_no, std::optional<uint64_t> predecessor, CoarseTimePoint deadline);
+  // Returns false when the predecessor is lost.
+  PgSessionAwaitable<Result<bool>> WaitForPredecessor(
+      uint64_t serial_no, std::optional<uint64_t> predecessor);
   PgSessionCoroutine DoClose(std::function<void()> functor);
   void EndTurn();
   void Started(uint64_t serial_no);

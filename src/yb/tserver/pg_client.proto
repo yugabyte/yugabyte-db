@@ -90,6 +90,8 @@ service PgClientService {
       returns (PgRollbackToSubTransactionResponsePB);
   rpc RestartTransactionForRetry(PgRestartTransactionForRetryRequestPB)
       returns (PgRestartTransactionForRetryResponsePB);
+  rpc RunSessionCommands(PgRunSessionCommandsRequestPB)
+      returns (PgRunSessionCommandsResponsePB);
 
   rpc TabletServerCount(PgTabletServerCountRequestPB) returns (PgTabletServerCountResponsePB);
   rpc TruncateTable(PgTruncateTableRequestPB) returns (PgTruncateTableResponsePB);
@@ -282,6 +284,8 @@ message PgBackfillIndexRequestPB {
   // starts the transaction it holds across the backfill right before issuing this RPC, so this is
   // what stamps that transaction's writes and commit.  0 means none.
   fixed64 origination_ht = 5;
+
+  PgSessionStepPB session_step = 6;
 }
 
 message PgBackfillIndexResponsePB {
@@ -631,6 +635,8 @@ message PgFinishTransactionRequestPB {
   DdlModePB ddl_mode = 3;
 
   reserved 4; // ASH metadata is now passed in RequestHeader PB
+
+  PgSessionStepPB session_step = 5;
 }
 
 message PgFinishTransactionResponsePB {
@@ -884,8 +890,7 @@ enum ReadTimeManipulation {
   ENSURE_READ_TIME_IS_SET = 2;
 }
 
-// How a read point gets its read time. Except for the last two, a source is used only while the
-// read point has no read time.
+// How a new read point gets its read time.
 enum ReadTimeSource {
   // The tablet that serves the first read picks it.
   PICKED_BY_TABLET = 0;
@@ -897,48 +902,63 @@ enum ReadTimeSource {
   PICKED_NOW_DEFERRED = 3;
   // follower_staleness_ms before now.
   PICKED_FOR_FOLLOWERS = 4;
-  // The tablet picks a new one for this request. For writes outside of a DocDB transaction.
-  PICKED_AGAIN_BY_TABLET = 5;
-  // fixed_read_time.
-  FIXED_BY_POSTGRES = 6;
 }
 
-// What Postgres says about the transaction and the read point of a request. The session executes
-// the commands in order, before the operations of the request.
-//
-// Every request repeats the commands that define what it uses, because an earlier request can fail
-// before the session gets it, and parallel workers can send theirs first. So executing a command
-// again has no effect. A number only names an object.
+// Something that happened in Postgres and that the session has to know. Postgres queues it when it
+// happens, and it is sent once, with the next request of the backend.
 message PgSessionCommandPB {
   // Ends the transaction before it, if Postgres did not end that explicitly.
   message BeginTransactionPB {
-    uint64 number = 1;
+    uint64 transaction = 1;
     // Postgres does not use read points with lower numbers anymore.
     uint64 oldest_read_point = 2;
   }
 
-  message UseReadPointPB {
-    uint64 number = 1;
-    ReadTimeSource read_time_source = 2;
-    uint32 follower_staleness_ms = 3;
-    ReadHybridTimePB fixed_read_time = 4;
-    // See ReadTimeOptionsPB.
-    fixed64 global_limit_cap_ht = 5;
-    map<string, fixed64> local_limit_caps = 6;
-  }
-
-  // The operation writes, locks rows or needs SERIALIZABLE reads. Comes before UseReadPoint,
-  // because a distributed transaction has its own read point.
+  // The first operation that writes, locks rows or needs SERIALIZABLE reads.
   message StartDistributedTransactionPB {
     uint32 isolation = 1;
     fixed64 priority = 2;
   }
 
+  // The first request that uses the read point.
+  message CreateReadPointPB {
+    uint64 read_point = 1;
+    ReadTimeSource read_time_source = 2;
+    uint32 follower_staleness_ms = 3;
+    // See ReadTimeOptionsPB.
+    fixed64 global_limit_cap_ht = 4;
+    map<string, fixed64> local_limit_caps = 5;
+  }
+
+  // The read point must have a read time before the session answers. Parallel workers cannot wait
+  // for the first read of another process.
+  message PickReadTimePB {
+    uint64 read_point = 1;
+  }
+
   oneof command {
     BeginTransactionPB begin_transaction = 1;
-    UseReadPointPB use_read_point = 2;
-    StartDistributedTransactionPB start_distributed_transaction = 3;
+    StartDistributedTransactionPB start_distributed_transaction = 2;
+    CreateReadPointPB create_read_point = 3;
+    PickReadTimePB pick_read_time = 4;
   }
+}
+
+// What a request tells the session before its own work: what happened since the previous request of
+// the same process, and which objects it uses.
+//
+// The objects are named in each request, because a parallel worker shares the session of its leader
+// and they send requests at the same time. A name is only looked up. An unknown one is an error.
+message PgSessionStepPB {
+  PgRequestSequenceNumPB sequence_num = 1;
+  repeated PgSessionCommandPB commands = 2;
+  // 0 when the request does not use the regular transaction of the backend.
+  uint64 transaction = 3;
+  // 0 when the request does not read, and for a write outside of a DocDB transaction: its tablet
+  // picks the read time.
+  uint64 read_point = 4;
+  // A read time that came with the operations, for example that of the previous page.
+  ReadHybridTimePB read_time = 5;
 }
 
 message PgPerformOptionsPB {
@@ -1100,9 +1120,10 @@ message PgPerformOptionsPB {
   // preload -- do not carry it, so no version is recorded from them.
   bool completes_connection_prefetch = 44;
 
-  // When present, the session uses these and not txn_serial_no, isolation, priority,
-  // use_existing_priority and read_time_options. Only for the plain session.
-  repeated PgSessionCommandPB commands = 46;
+  // Set when pg_client_session_use_workers is on. The regular transaction and its read points come
+  // from here, and not from txn_serial_no, isolation, priority, use_existing_priority and
+  // read_time_options.
+  PgSessionStepPB session_step = 46;
 }
 
 message PgRequestSequenceNumPB {
@@ -1154,6 +1175,8 @@ message PgRestartTransactionForRetryRequestPB {
   enum Kind {
     // Retries of errors other than read restarts (conflicts, deadlocks, aborts): set up the session
     // as the options dictate, where pggate's bumped txn_serial_no replaces the transaction.
+    // With a session step, end the failed attempt, whose transaction the step names. The new one
+    // begins with a command.
     DEFAULT = 0;
     // Replace the distributed transaction with a new one, keeping the txn_serial_no.
     REPLACE_DIST_TRANSACTION_ONLY = 1;
@@ -1171,6 +1194,16 @@ message PgRestartTransactionForRetryResponsePB {
   // Global and per-tablet local limits of the plain session's read point before the restart.
   fixed64 global_limit_ht = 2;
   map<string, fixed64> local_limits = 3;
+}
+
+// Has nothing but the session step of its options.
+message PgRunSessionCommandsRequestPB {
+  uint64 session_id = 1;
+  PgPerformOptionsPB options = 2;
+}
+
+message PgRunSessionCommandsResponsePB {
+  AppStatusPB status = 1;
 }
 
 message PgTabletServerCountRequestPB {
