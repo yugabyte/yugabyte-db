@@ -97,7 +97,7 @@ Refer to [Designing secondary indexes](/stable/develop/data-modeling/secondary-i
 
 The "hot shard" problem in distributed databases refers to a situation where a particular shard in the database receives more traffic compared to other shards, leading to increased latency and performance degradation.
 
-The hot shard problem arises when there is a skewed data distribution or when an specific value or data pattern becomes popular. You can solve this by choosing a different ordering of the primary key columns or distributing your data based on more columns.
+The hot shard problem arises when there is a skewed data distribution or when an specific value or data pattern becomes popular. You can solve this by choosing a different ordering of the primary key columns or distributing your data based on more columns. For keys that increase with each insert, such as timestamps or sequences, use a [bucket-based index](/stable/develop/data-modeling/bucket-based-index-ysql/), which spreads inserts across tablets and keeps ordered reads fast.
 
 {{<lead link="/stable/develop/data-modeling/hot-shards-ysql/">}}
 To understand different ways to address the hot shards, see [Avoiding hotspots](/stable/develop/data-modeling/hot-shards-ysql/).
