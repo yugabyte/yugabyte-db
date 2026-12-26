@@ -31,6 +31,11 @@ public class DnsManager extends DevopsBase {
     return YB_CLOUD_COMMAND_TYPE;
   }
 
+  /** The part of a universe's DNS record name before the hosted zone name. */
+  public static String getDomainNamePrefix(String universeName, String customerCode) {
+    return String.format("%s.%s", universeName, customerCode);
+  }
+
   public ShellResponse manipulateDnsRecord(
       DnsCommandType type,
       UUID providerUUID,

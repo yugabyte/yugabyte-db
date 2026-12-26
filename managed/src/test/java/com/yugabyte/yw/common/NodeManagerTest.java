@@ -27,9 +27,11 @@ import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.ManagedLoadBalancer;
 import com.yugabyte.yw.models.helpers.ManagedLoadBalancerState;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.provider.OCICloudInfo;
 import java.io.FileInputStream;
 import java.io.InputStream;
 import java.security.cert.CertificateFactory;
@@ -38,6 +40,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -50,6 +53,7 @@ public class NodeManagerTest extends FakeDBApplication {
 
   private NodeManager nodeManager;
   private Customer customer;
+  private UUID providerUuid;
   private Universe universe;
 
   @Before
@@ -62,6 +66,7 @@ public class NodeManagerTest extends FakeDBApplication {
 
     customer = ModelFactory.testCustomer();
     Provider provider = ModelFactory.ociProvider(customer);
+    providerUuid = provider.getUuid();
     UserIntent userIntent = ApiUtils.getDefaultUserIntentSingleAZ(provider);
     universe = ModelFactory.createUniverse(customer.getId());
     universe =
@@ -82,6 +87,97 @@ public class NodeManagerTest extends FakeDBApplication {
 
   @Test
   public void testClientCertThatYbaSignsAnswersForTheLoadBalancer() throws Exception {
+    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
+    Set<String> sans = new HashSet<>();
+    AnsibleConfigureServers.Params params = rotateClientCert(true, sans);
+
+    assertEquals(Set.of(node.cloudInfo.private_ip, "10.150.0.5", "*.db.example.com"), sans);
+    // AnsibleConfigureServers records them, so a later edit can tell whether they changed.
+    assertEquals(Set.of("10.150.0.5", "*.db.example.com"), params.signedLoadBalancerCertNames);
+  }
+
+  @Test
+  public void testClientCertAnswersForUniverseDnsNameWithoutLoadBalancer() throws Exception {
+    setHostedZone();
+    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
+    Set<String> sans = new HashSet<>();
+    AnsibleConfigureServers.Params params = rotateClientCert(false, sans);
+
+    assertEquals(Set.of(node.cloudInfo.private_ip, universeDnsName()), sans);
+    assertEquals(Set.of(), params.signedLoadBalancerCertNames);
+  }
+
+  @Test
+  public void testClientCertAnswersForUniverseDnsNameWithLoadBalancer() throws Exception {
+    setHostedZone();
+    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
+    Set<String> sans = new HashSet<>();
+    AnsibleConfigureServers.Params params = rotateClientCert(true, sans);
+
+    assertEquals(
+        Set.of(node.cloudInfo.private_ip, "10.150.0.5", "*.db.example.com", universeDnsName()),
+        sans);
+    // Not recorded as a load balancer name, so it never makes an edit reissue the certs.
+    assertEquals(Set.of("10.150.0.5", "*.db.example.com"), params.signedLoadBalancerCertNames);
+  }
+
+  // AddNodeToUniverse signs the cert of a node it adds back before it sets isTserver again.
+  @Test
+  public void testClientCertAnswersForUniverseDnsNameOnNodeBeingAddedBack() throws Exception {
+    setHostedZone();
+    NodeDetails node = updateNode(n -> n.isTserver = false);
+    Set<String> sans = new HashSet<>();
+    rotateClientCert(false, sans);
+
+    assertEquals(Set.of(node.cloudInfo.private_ip, universeDnsName()), sans);
+  }
+
+  @Test
+  public void testClientCertOfDedicatedMasterHasNoUniverseDnsName() throws Exception {
+    setHostedZone();
+    NodeDetails node = updateNode(n -> n.dedicatedTo = ServerType.MASTER);
+    Set<String> sans = new HashSet<>();
+    rotateClientCert(false, sans);
+
+    assertEquals(Set.of(node.cloudInfo.private_ip), sans);
+  }
+
+  @Test
+  public void testClientCertWithoutHostedZoneOrLoadBalancerHasOnlyNodeNames() throws Exception {
+    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
+    Set<String> sans = new HashSet<>();
+    rotateClientCert(false, sans);
+
+    assertEquals(Set.of(node.cloudInfo.private_ip), sans);
+  }
+
+  // Route53 gives the zone name with a trailing dot.
+  private void setHostedZone() {
+    Provider provider = Provider.getOrBadRequest(providerUuid);
+    OCICloudInfo cloudInfo = CloudInfoInterface.get(provider);
+    cloudInfo.setOciHostedZoneId("ocid1.dns-zone.test");
+    cloudInfo.setOciHostedZoneName("yb.example.com.");
+    provider.save();
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> u.getUniverseDetails().getPrimaryCluster().userIntent.universeName = "orders");
+  }
+
+  private NodeDetails updateNode(Consumer<NodeDetails> change) {
+    String nodeName = universe.getUniverseDetails().nodeDetailsSet.iterator().next().nodeName;
+    universe =
+        Universe.saveDetails(universe.getUniverseUUID(), u -> change.accept(u.getNode(nodeName)));
+    return universe.getNode(nodeName);
+  }
+
+  private String universeDnsName() {
+    return "orders." + customer.getCode() + ".yb.example.com";
+  }
+
+  /** Rotates the client-to-server cert of a tserver with a self-signed CA; adds its SANs. */
+  private AnsibleConfigureServers.Params rotateClientCert(
+      boolean withLoadBalancer, Set<String> sans) throws Exception {
     Config config = spy(app.config());
     doReturn(tmp.getRoot().getAbsolutePath()).when(config).getString("yb.storage.path");
     UUID ca =
@@ -97,6 +193,9 @@ public class NodeManagerTest extends FakeDBApplication {
               details.rootAndClientRootCASame = true;
               UserIntent userIntent = details.getPrimaryCluster().userIntent;
               userIntent.enableClientToNodeEncrypt = true;
+              if (!withLoadBalancer) {
+                return;
+              }
               ManagedLoadBalancerConfig lbConfig = new ManagedLoadBalancerConfig();
               lbConfig.setEnablePrivate(true);
               lbConfig.setDnsNames(List.of("*.db.example.com"));
@@ -113,7 +212,6 @@ public class NodeManagerTest extends FakeDBApplication {
               details.setManagedLoadBalancerState(state);
             });
     // Read the cert while the command runs: YBA deletes the temp copy after the copy.
-    Set<String> sans = new HashSet<>();
     when(mockShellProcessHandler.run(anyList(), any(ShellProcessContext.class)))
         .thenAnswer(
             invocation -> {
@@ -144,10 +242,7 @@ public class NodeManagerTest extends FakeDBApplication {
     params.rootCARotationType = CertRotationType.None;
     params.clientRootCARotationType = CertRotationType.ServerCert;
     nodeManager.nodeCommand(NodeManager.NodeCommandType.Configure, params);
-
-    assertEquals(Set.of(node.cloudInfo.private_ip, "10.150.0.5", "*.db.example.com"), sans);
-    // AnsibleConfigureServers records them, so a later edit can tell whether they changed.
-    assertEquals(Set.of("10.150.0.5", "*.db.example.com"), params.signedLoadBalancerCertNames);
+    return params;
   }
 
   private List<String> runOciReplaceRootVolume(boolean force) {
