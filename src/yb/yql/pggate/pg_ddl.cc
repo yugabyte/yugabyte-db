@@ -52,6 +52,20 @@ CoarseTimePoint DdlDeadline() {
 
 namespace {
 
+// identity_type is a pg_class.relreplident value.
+Result<tserver::PgReplicaIdentityPB> MakeReplicaIdentityPB(char identity_type) {
+  tserver::PgReplicaIdentityPB result;
+  switch (identity_type) {
+    case 'd': result.set_replica_identity(tserver::DEFAULT); break;
+    case 'n': result.set_replica_identity(tserver::NOTHING); break;
+    case 'f': result.set_replica_identity(tserver::FULL); break;
+    case 'c': result.set_replica_identity(tserver::CHANGE); break;
+    default:
+      return STATUS_FORMAT(InvalidArgument, "Invalid Replica Identity Type: $0", identity_type);
+  }
+  return result;
+}
+
 CoarseTimePoint CreateTableDeadline(
     const PgSessionPtr& pg_session, const tserver::PgCreateTableRequestPB& req) {
   // Check if this is an xCluster automatic target and use longer timeout if so.
@@ -257,6 +271,11 @@ Status PgCreateTableBase::SetNumTablets(int32_t num_tablets) {
   }
 
   req_.set_num_tablets(num_tablets);
+  return Status::OK();
+}
+
+Status PgCreateTableBase::SetReplicaIdentity(char identity_type) {
+  *req_.mutable_replica_identity() = VERIFY_RESULT(MakeReplicaIdentityPB(identity_type));
   return Status::OK();
 }
 
@@ -475,18 +494,7 @@ Status PgAlterTable::DropColumn(const char *name) {
 }
 
 Status PgAlterTable::SetReplicaIdentity(const char identity_type) {
-  auto replica_identity_pb = std::make_unique<tserver::PgReplicaIdentityPB>();
-  tserver::PgReplicaIdentityType replica_identity_type;
-  switch (identity_type) {
-    case 'd': replica_identity_type = tserver::DEFAULT; break;
-    case 'n': replica_identity_type = tserver::NOTHING; break;
-    case 'f': replica_identity_type = tserver::FULL; break;
-    case 'c': replica_identity_type = tserver::CHANGE; break;
-    default:
-      RSTATUS_DCHECK(false, InvalidArgument, "Invalid Replica Identity Type");
-  }
-  replica_identity_pb->set_replica_identity(replica_identity_type);
-  req_.set_allocated_replica_identity(replica_identity_pb.release());
+  *req_.mutable_replica_identity() = VERIFY_RESULT(MakeReplicaIdentityPB(identity_type));
   return Status::OK();
 }
 
