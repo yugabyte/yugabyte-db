@@ -404,7 +404,8 @@ static inline od_frontend_status_t od_relay_pipeline(od_relay_t *relay)
 			 * YB: on_packet just processed a Sync and asked us to
 			 * park. Mark the relay as paused so subsequent calls
 			 * short-circuit, and bubble OD_WAIT_SYNC up to
-			 * od_relay_step so it can stop the src read on epoll.
+			 * od_relay_step. The src read stays armed until the
+			 * readahead is full (see yb_od_relay_stop_read_if_stuck()).
 			 * Bytes after the Sync stay in src->readahead and will
 			 * be processed once yb_resume_client_relay() resumes us.
 			 */
@@ -467,6 +468,22 @@ static inline od_frontend_status_t od_relay_write(od_relay_t *relay)
 	return OD_OK;
 }
 
+/*
+ * YB: Stop reading the source once its readahead is full and cannot drain
+ * (the iov is stuck on a full destination, or the relay is paused after a
+ * Sync). The socket would stay readable under level-triggered epoll while
+ * od_relay_read() reads nothing, so the worker would spin. The read is
+ * restarted when the iov drains or by yb_resume_client_relay().
+ */
+static inline int yb_od_relay_stop_read_if_stuck(od_relay_t *relay)
+{
+	if (od_readahead_left(&relay->src->readahead) > 0)
+		return 0;
+	if (!relay->yb_paused && !machine_iov_pending(relay->iov))
+		return 0;
+	return od_io_read_stop(relay->src);
+}
+
 static inline od_frontend_status_t od_relay_step(od_relay_t *relay)
 {
 	/* on read event */
@@ -504,14 +521,15 @@ static inline od_frontend_status_t od_relay_step(od_relay_t *relay)
 		/*
 		 * YB: Signal dst->on_write here so the Sync queued in iov
 		 * gets flushed to the server (otherwise we'd never get the
-		 * matching ReadyForQuery and we'd deadlock). Then bubble
-		 * OD_WAIT_SYNC up to the frontend loop, which calls
-		 * od_io_read_stop on this relay's src to remove the client
-		 * FD from epoll until yb_resume_client_relay() resumes us.
+		 * matching ReadyForQuery and we'd deadlock). The pause only
+		 * stops processing: the client is still read until the
+		 * readahead is full.
 		 */
 		if (rc == OD_WAIT_SYNC) {
 			if (machine_iov_pending(relay->iov))
 				machine_cond_signal(relay->dst->on_write);
+			if (yb_od_relay_stop_read_if_stuck(relay) == -1)
+				return relay->error_read;
 			return rc;
 		}
 
@@ -556,15 +574,28 @@ static inline od_frontend_status_t od_relay_step(od_relay_t *relay)
 
 			od_readahead_reuse(&relay->src->readahead);
 
-			rc = od_io_read_start(relay->src);
-			if (rc == -1)
-				return relay->error_read;
+			/*
+			 * YB: A full readahead (paused after a Sync, with bytes
+			 * still unprocessed) leaves the read stopped until
+			 * yb_resume_client_relay().
+			 */
+			if (od_readahead_left(&relay->src->readahead) > 0) {
+				rc = od_io_read_start(relay->src);
+				if (rc == -1)
+					return relay->error_read;
+			} else if (!relay->yb_paused) {
+				machine_cond_signal(relay->src->on_read);
+			}
 		} else {
 			rc = od_io_write_start(relay->dst);
 			if (rc == -1)
 				return relay->error_write;
 		}
 	}
+
+	/* After the write attempt, so a relay that just drained is not stopped. */
+	if (yb_od_relay_stop_read_if_stuck(relay) == -1)
+		return relay->error_read;
 
 	return OD_OK;
 }
