@@ -56,7 +56,10 @@ a silent overwrite, and that a lookup misses a row a local session committed aft
 transaction's read point; see the
 [semantics write-up](yb-logical-replication-apply-batching-semantics.md). The worker retries a
 serialization failure as it does a failed batch ([Failure and restart](#failure-and-restart)),
-so it is not counted and `disable_on_error` does not act on it, as upstream raises none.
+so it is not counted and `disable_on_error` does not act on it, as upstream raises none. That is
+any error a client would see as 40001: DocDB raises a write conflict, a read restart or an
+aborted transaction with its own SQLSTATE (YB003, YB002, YB001), which `yb_is_serialization_failure`
+matches too.
 
 The isolation is set through `transaction_isolation` (as `SET TRANSACTION ISOLATION LEVEL`
 would) right after the local transaction starts, before `maybe_reread_subscription()` reads the

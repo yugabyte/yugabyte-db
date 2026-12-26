@@ -727,6 +727,7 @@ static bool yb_can_buffer_xact(void);
 static void yb_start_buffered_xact(void);
 static void yb_stop_apply_buffering(void);
 static void yb_exit_for_unbuffered_retry(void);
+static bool yb_is_serialization_failure(int sqlerrcode);
 static void yb_after_local_commit(bool skipped);
 static bool yb_batch_takes_xact(LogicalRepBeginData *begin_data);
 static bool yb_batch_add_xact(LogicalRepCommitData *commit_data);
@@ -5990,8 +5991,7 @@ start_apply(XLogRecPtr origin_startpos)
 		 * retried as a batch is, unbuffered first.
 		 */
 		if (yb_batch_xacts > 0 ||
-			(yb_apply_buffered &&
-			 geterrcode() == ERRCODE_T_R_SERIALIZATION_FAILURE))
+			(yb_apply_buffered && yb_is_serialization_failure(geterrcode())))
 			yb_exit_for_unbuffered_retry();
 
 		if (MySubscription->disableonerr)
@@ -7070,6 +7070,21 @@ yb_stop_apply_buffering(void)
 		yb_apply_buffering_on = false;
 		YBEndOperationsBuffering();
 	}
+}
+
+/*
+ * YB: whether an error is what a client sees as a serialization failure.  A
+ * DocDB conflict keeps its YB SQLSTATE in the error data, and becomes 40001
+ * only when sent to a client (yb_external_errcode in elog.c).  A deadlock,
+ * 40P01 to a client, is left out: upstream's apply can deadlock too.
+ */
+static bool
+yb_is_serialization_failure(int sqlerrcode)
+{
+	return sqlerrcode == ERRCODE_T_R_SERIALIZATION_FAILURE ||
+		sqlerrcode == ERRCODE_YB_TXN_ABORTED ||
+		sqlerrcode == ERRCODE_YB_RESTART_READ ||
+		sqlerrcode == ERRCODE_YB_TXN_CONFLICT;
 }
 
 /*
