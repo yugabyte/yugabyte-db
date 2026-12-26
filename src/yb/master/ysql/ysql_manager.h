@@ -192,13 +192,19 @@ class YsqlManager : public YsqlManagerIf {
   // pool to decide whether and when to reschedule itself.
   std::optional<std::chrono::milliseconds> RefreshPgCatalogVersionCacheOnce();
 
-  // Background task (and its helper functions) related to LISTEN/NOTIFY.
+  // Background task creating the LISTEN/NOTIFY objects.
   Status ListenNotifyBgTask();
-  Status CreateYbSystemDBIfNeeded();
-  Status CreateListenNotifyObjects();
 
   // Background task creating the table replication origin progress is persisted in.
   Status ReplicationOriginProgressBgTask();
+
+  // Helpers of the two tasks above. CreateYbSystemObjects runs ddls in the yb_system database, and
+  // creates that first if needed. Every step is asynchronous, so the tasks call it until *created
+  // is set. The objects string names what the ddls create, for log messages.
+  Status CreateYbSystemObjects(
+      const std::string& objects, const std::vector<std::string>& ddls,
+      std::atomic<bool>* creating, std::atomic<bool>* created);
+  Status CreateYbSystemDBIfNeeded();
 
   Master& master_;
   CatalogManager& catalog_manager_;
@@ -229,6 +235,7 @@ class YsqlManager : public YsqlManagerIf {
   std::atomic<bool> pg_catalog_versions_bg_task_running_ = {false};
   rpc::ScheduledTaskTracker refresh_ysql_pg_catalog_versions_task_;
 
+  std::atomic<bool> creating_yb_system_db_ = {false};
   std::atomic<bool> yb_system_db_created_ = {false};
   std::atomic<bool> creating_listen_notify_objects_ = {false};
   std::atomic<bool> created_listen_notify_objects_ = {false};
