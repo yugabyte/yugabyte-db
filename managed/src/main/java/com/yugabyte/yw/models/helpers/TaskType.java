@@ -683,6 +683,11 @@ public enum TaskType {
       CustomerTask.TaskType.Replace,
       CustomerTask.TargetType.Node),
 
+  RollbackReplaceNodeInUniverse(
+      com.yugabyte.yw.commissioner.tasks.RollbackReplaceNodeInUniverse.class,
+      CustomerTask.TaskType.RollbackReplaceNodeInUniverse,
+      CustomerTask.TargetType.Node),
+
   UpdateProxyConfig(
       com.yugabyte.yw.commissioner.tasks.upgrade.UpdateProxyConfig.class,
       CustomerTask.TaskType.UpdateProxyConfig,
@@ -1537,6 +1542,7 @@ public enum TaskType {
           .put(StartNodeInUniverse, 76)
           .put(StopNodeInUniverse, 77)
           .put(ReplaceNodeInUniverse, 78)
+          .put(RollbackReplaceNodeInUniverse, 82)
           // Backup/restore (90-109):
           .put(BackupUniverse, 90)
           .put(CreateBackup, 91)

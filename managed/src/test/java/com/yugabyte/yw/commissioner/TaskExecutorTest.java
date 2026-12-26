@@ -107,6 +107,7 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
           TaskType.EditUniverse,
           TaskType.RollbackEditUniverse,
           TaskType.ReplaceNodeInUniverse,
+          TaskType.RollbackReplaceNodeInUniverse,
           TaskType.EditKubernetesUniverse,
           TaskType.RollbackEditKubernetesUniverse,
           TaskType.ReadOnlyClusterCreate,
