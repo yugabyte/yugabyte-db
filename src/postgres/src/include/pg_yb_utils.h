@@ -171,6 +171,10 @@ extern bool IsYugaByteEnabled();
 extern bool yb_enable_docdb_tracing;
 extern bool yb_enable_pg_subscription;
 extern bool yb_test_subscription_skip_feedback;
+extern bool yb_subscription_apply_buffer_writes;
+extern int	yb_subscription_apply_batch_max_txns;
+extern int	yb_subscription_apply_batch_max_delay_ms;
+extern int	yb_subscription_apply_batch_max_commit_spread_ms;
 extern bool yb_enable_spi_dist_tracing;
 
 extern bool yb_read_from_followers;

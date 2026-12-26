@@ -32,12 +32,13 @@ public abstract class BasePgSubscriptionTxnConsistencyTest
 
   private int fenceId = 0;
 
-  protected BasePgSubscriptionTxnConsistencyTest(String replicaIdentity) {
-    super(replicaIdentity);
+  protected BasePgSubscriptionTxnConsistencyTest(String replicaIdentity, String applyMode) {
+    super(replicaIdentity, applyMode);
   }
 
-  protected BasePgSubscriptionTxnConsistencyTest(boolean pgPublisher, String replicaIdentity) {
-    super(pgPublisher, replicaIdentity);
+  protected BasePgSubscriptionTxnConsistencyTest(boolean pgPublisher, String replicaIdentity,
+                                                 String applyMode) {
+    super(pgPublisher, replicaIdentity, applyMode);
   }
 
   // ---------------------------------------------------------------------------

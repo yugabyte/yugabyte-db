@@ -303,8 +303,16 @@
 #include "utils/wait_event.h"
 
 /* YB includes */
+#include "access/transam.h"
+#include "catalog/pg_type.h"
+#include "executor/ybModifyTable.h"
+#include "nodes/miscnodes.h"
 #include "pg_yb_utils.h"
+#include "replication/yb_apply_prefetch.h"
 #include "utils/builtins.h"
+#include "utils/datum.h"
+#include "yb/yql/pggate/util/ybc_guc.h"
+#include "yb/yql/pggate/ybc_gflags.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
 #define NAPTIME_PER_CYCLE 1000	/* max sleep time between cycles (1s) */
@@ -496,6 +504,73 @@ static List *on_commit_wakeup_workers_subids = NIL;
 bool		in_remote_transaction = false;
 static XLogRecPtr remote_final_lsn = InvalidXLogRecPtr;
 
+/*
+ * YB: buffered apply (yb_subscription_apply_buffer_writes).  The writes of a
+ * remote transaction are buffered in pggate and sent together at its commit,
+ * instead of one waited RPC each.  An error in them is raised by that flush,
+ * at COMMIT, so it carries the transaction's error context; only the change
+ * that caused it is not named.
+ *
+ * yb_apply_buffered is set for the whole remote transaction;
+ * yb_apply_buffering_on while pggate buffering is on in its local transaction.
+ */
+static bool yb_apply_buffered = false;
+static bool yb_apply_buffering_on = false;
+
+/*
+ * YB: batches.  A batch is a run of buffered remote transactions applied in
+ * one local transaction and committed once, with the last one's position.  It
+ * only holds what had already been received: it is closed when nothing more is
+ * queued, and at the other close points in yb_batch_takes_xact,
+ * yb_batch_add_xact and yb_batch_before_message.  yb_batch_xacts counts the
+ * remote transactions that have ended in the open local transaction; while it
+ * is not zero a transaction is open although in_remote_transaction is false,
+ * and none of those remote transactions may be confirmed to the publisher.
+ *
+ * An error in a batch cannot be reported against the remote transaction that
+ * caused it, so the worker exits (yb_exit_for_unbuffered_retry) and its
+ * successor applies the same transactions again.  That needs no stored state:
+ * every worker applies its first transaction unbuffered, where a real
+ * conflict fails with upstream's context, and its batches start at one remote
+ * transaction and double up to the limit (yb_batch_cap).  The successor's
+ * batch that holds the failing transaction is smaller than that transaction's
+ * position from where the successor started, if the batches before it were
+ * full, as they are while a backlog is queued; so each failed batch at least
+ * halves that position, until the failing transaction is applied alone.  A
+ * batch closed early doubles the limit too, so it can take more restarts than
+ * that, but each worker commits at least its first transaction.
+ */
+static int	yb_batch_cap = 1;
+static bool yb_apply_first_xact_done = false;
+static int	yb_batch_xacts = 0;
+static TimestampTz yb_batch_start = 0;
+static TimestampTz yb_batch_first_commit = 0;
+static uint64_t yb_batch_catalog_version = 0;
+static LogicalRepCommitData yb_batch_last_commit;
+
+/* YB: whether the open remote transaction has run a replication step. */
+static bool yb_remote_xact_stepped = false;
+
+/*
+ * YB: batched lookups (yb_apply_prefetch.c).  yb_prefetch_live is set while a
+ * message from the stream, not a spool file, is applied, since a window reads
+ * the stream.  yb_prefetch_rel is the table of the change being applied.
+ * yb_prefetch_safe_rels lists the tables this local transaction has applied
+ * changes to that have no trigger firing in apply: a change to any other table
+ * ends a window, since a trigger can write any row, and a window only decodes
+ * changes of tables it holds the lock and a current map entry of.
+ */
+typedef struct YbPrefetchRelInfo
+{
+	LogicalRepRelId remoteid;
+	Oid			localreloid;
+	bool		read;			/* its UPDATEs and DELETEs read the local row */
+} YbPrefetchRelInfo;
+
+static bool yb_prefetch_live = false;
+static LogicalRepRelMapEntry *yb_prefetch_rel = NULL;
+static List *yb_prefetch_safe_rels = NIL;
+
 /* fields valid only when processing streamed transaction */
 static bool in_streamed_transaction = false;
 
@@ -650,6 +725,31 @@ static void on_exit_clear_xact_state(int code, Datum arg);
  */
 #define YB_SUBSCRIPTION_LOCK_ATTEMPTS 3
 
+static bool yb_can_buffer_xact(void);
+static void yb_start_buffered_xact(void);
+static void yb_stop_apply_buffering(void);
+static void yb_exit_for_unbuffered_retry(void);
+static bool yb_is_serialization_failure(int sqlerrcode);
+static void yb_after_local_commit(bool skipped);
+static bool yb_batch_takes_xact(LogicalRepBeginData *begin_data);
+static bool yb_batch_add_xact(LogicalRepCommitData *commit_data);
+static void yb_close_batch(void);
+static void yb_batch_before_message(LogicalRepMsgType action);
+static int	yb_walrcv_receive(char **buf, pgsocket *fd);
+static void yb_window_before_message(LogicalRepMsgType action, StringInfo s);
+
+typedef enum YbPrefetchResult
+{
+	YB_PREFETCH_FOUND,
+	YB_PREFETCH_ABSENT,
+	YB_PREFETCH_NOT_CACHED,
+} YbPrefetchResult;
+
+static YbPrefetchResult yb_prefetch_find(EState *estate, Relation localrel,
+										 TupleTableSlot *remoteslot,
+										 TupleTableSlot *localslot);
+static void yb_prefetch_note_rel(LogicalRepRelMapEntry *rel);
+static void yb_prefetch_note_partition(Relation partrel);
 static void yb_apply_worker_onexit(int code, Datum arg);
 static void yb_acquire_subscription_lock(void);
 static void yb_check_slot_lsn_type(const char *slotname);
@@ -757,8 +857,11 @@ begin_replication_step(void)
 	if (!IsTransactionState())
 	{
 		StartTransactionCommand();
+		if (yb_apply_buffered)	/* YB: before anything reads */
+			yb_start_buffered_xact();
 		maybe_reread_subscription();
 	}
+	yb_remote_xact_stepped = true;	/* YB */
 
 	PushActiveSnapshot(GetTransactionSnapshot());
 
@@ -1273,6 +1376,15 @@ apply_handle_begin(StringInfo s)
 	Assert(!TransactionIdIsValid(stream_xid));
 
 	logicalrep_read_begin(s, &begin_data);
+
+	/*
+	 * YB: before anything below is set for the new transaction.  A lookup
+	 * window that covers this BEGIN has decided already (yb_batch_may_take).
+	 */
+	if (yb_batch_xacts > 0 && !yb_window_covers_current() &&
+		!yb_batch_takes_xact(&begin_data))
+		yb_close_batch();
+
 	set_apply_error_context_xact(begin_data.xid, begin_data.final_lsn);
 
 	remote_final_lsn = begin_data.final_lsn;
@@ -1281,6 +1393,9 @@ apply_handle_begin(StringInfo s)
 		replorigin_xact_state.origin_timestamp = begin_data.committime;
 
 	maybe_start_skipping_changes(begin_data.final_lsn);
+
+	yb_apply_buffered = yb_can_buffer_xact();	/* YB */
+	yb_remote_xact_stepped = false; /* YB */
 
 	in_remote_transaction = true;
 
@@ -1312,7 +1427,8 @@ apply_handle_commit(StringInfo s)
 	 * Process any tables that are being synchronized in parallel, as well as
 	 * any newly added tables or sequences.
 	 */
-	ProcessSyncingRelations(commit_data.end_lsn);
+	if (yb_batch_xacts == 0)	/* YB: yb_close_batch does it for a batch */
+		ProcessSyncingRelations(commit_data.end_lsn);
 
 	pgstat_report_activity(STATE_IDLE, NULL);
 	reset_apply_error_context_info();
@@ -2337,6 +2453,9 @@ apply_spooled_messages(FileSet *stream_fileset, TransactionId xid,
 	if (!am_parallel_apply_worker())
 		maybe_start_skipping_changes(lsn);
 
+	/* YB: these changes come from a file, not the stream a window reads. */
+	yb_prefetch_live = false;
+
 	/* Make sure we have an open transaction */
 	begin_replication_step();
 
@@ -2578,6 +2697,8 @@ apply_handle_stream_commit(StringInfo s)
 static void
 apply_handle_commit_internal(LogicalRepCommitData *commit_data)
 {
+	bool		yb_skipped = is_skipping_changes();
+
 	if (is_skipping_changes())
 	{
 		stop_skipping_changes();
@@ -2588,6 +2709,15 @@ apply_handle_commit_internal(LogicalRepCommitData *commit_data)
 		 */
 		if (!IsTransactionState())
 			StartTransactionCommand();
+	}
+
+	/* YB: leave the local transaction open for the next remote one. */
+	if (IsTransactionState() && yb_apply_buffered &&
+		yb_batch_add_xact(commit_data))
+	{
+		yb_apply_buffered = false;
+		in_remote_transaction = false;
+		return;
 	}
 
 	if (IsTransactionState())
@@ -2605,6 +2735,9 @@ apply_handle_commit_internal(LogicalRepCommitData *commit_data)
 		replorigin_xact_state.origin_lsn = commit_data->end_lsn;
 		replorigin_xact_state.origin_timestamp = commit_data->committime;
 
+		/* YB: send the buffered writes; an error in them is raised here. */
+		yb_stop_apply_buffering();
+
 		CommitTransactionCommand();
 
 		if (IsTransactionBlock())
@@ -2612,6 +2745,9 @@ apply_handle_commit_internal(LogicalRepCommitData *commit_data)
 			EndTransactionBlock(false);
 			CommitTransactionCommand();
 		}
+
+		if (IsYugaByteEnabled())
+			yb_after_local_commit(yb_skipped);
 
 		pgstat_report_stat(false);
 
@@ -2624,6 +2760,7 @@ apply_handle_commit_internal(LogicalRepCommitData *commit_data)
 		maybe_reread_subscription();
 	}
 
+	yb_apply_buffered = false;	/* YB */
 	in_remote_transaction = false;
 }
 
@@ -2752,6 +2889,7 @@ apply_handle_insert(StringInfo s)
 
 	/* Set relation for error callback */
 	apply_error_callback_arg.rel = rel;
+	yb_prefetch_note_rel(rel);	/* YB */
 
 	/* Initialize the executor state. */
 	edata = create_edata_for_relation(rel);
@@ -2905,6 +3043,7 @@ apply_handle_update(StringInfo s)
 
 	/* Set relation for error callback */
 	apply_error_callback_arg.rel = rel;
+	yb_prefetch_note_rel(rel);	/* YB */
 
 	/* Check if we can do the update. */
 	check_relation_updatable(rel);
@@ -3138,6 +3277,7 @@ apply_handle_delete(StringInfo s)
 
 	/* Set relation for error callback */
 	apply_error_callback_arg.rel = rel;
+	yb_prefetch_note_rel(rel);	/* YB */
 
 	/* Check if we can do the delete. */
 	check_relation_updatable(rel);
@@ -3282,6 +3422,17 @@ FindReplTupleInLocalRel(ApplyExecutionData *edata, Relation localrel,
 	TargetPrivilegesCheck(localrel, ACL_SELECT);
 
 	*localslot = table_slot_create(localrel, &estate->es_tupleTable);
+
+	/* YB: batched lookup; see yb_prefetch_find. */
+	switch (yb_prefetch_find(estate, localrel, remoteslot, *localslot))
+	{
+		case YB_PREFETCH_FOUND:
+			return true;
+		case YB_PREFETCH_ABSENT:
+			return false;
+		case YB_PREFETCH_NOT_CACHED:
+			break;
+	}
 
 	Assert(OidIsValid(localidxoid) ||
 		   (relmapentry->remoterel.replident == REPLICA_IDENTITY_FULL));
@@ -3507,6 +3658,7 @@ apply_handle_tuple_routing(ApplyExecutionData *edata,
 									remoteslot, estate);
 	Assert(partrelinfo != NULL);
 	partrel = partrelinfo->ri_RelationDesc;
+	yb_prefetch_note_partition(partrel);	/* YB */
 
 	/*
 	 * Check for supported relkind.  We need this since partitions might be of
@@ -3704,6 +3856,7 @@ apply_handle_tuple_routing(ApplyExecutionData *edata,
 					MemoryContextSwitchTo(oldctx);
 					Assert(partrelinfo_new != partrelinfo);
 					partrel_new = partrelinfo_new->ri_RelationDesc;
+					yb_prefetch_note_partition(partrel_new);	/* YB */
 
 					/* Check that new partition also has supported relkind. */
 					CheckSubscriptionTargetRel(RelationGetRelid(partrel_new),
@@ -3783,6 +3936,9 @@ apply_handle_truncate(StringInfo s)
 		return;
 
 	begin_replication_step();
+
+	/* YB: the truncate is DDL; send the writes buffered before it first. */
+	yb_stop_apply_buffering();
 
 	remote_relids = logicalrep_read_truncate(s, &cascade, &restart_seqs);
 
@@ -3915,6 +4071,12 @@ apply_dispatch(StringInfo s)
 	 */
 	saved_command = apply_error_callback_arg.command;
 	apply_error_callback_arg.command = action;
+
+	if (IsYugaByteEnabled())
+	{
+		yb_batch_before_message(action);
+		yb_window_before_message(action, s);
+	}
 
 	switch (action)
 	{
@@ -4159,7 +4321,7 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 
 		MemoryContextSwitchTo(ApplyMessageContext);
 
-		len = walrcv_receive(LogRepWorkerWalRcvConn, &buf, &fd);
+		len = yb_walrcv_receive(&buf, &fd); /* YB */
 
 		if (len != 0)
 		{
@@ -4221,7 +4383,9 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 
 						UpdateWorkerStats(last_received, send_time, false);
 
+						yb_prefetch_live = IsYugaByteEnabled(); /* YB */
 						apply_dispatch(&s);
+						yb_prefetch_live = false;	/* YB */
 
 						maybe_advance_nonremovable_xid(&rdt_data, false);
 
@@ -4241,6 +4405,11 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 
 						if (last_received < end_lsn)
 							last_received = end_lsn;
+
+						/* YB: a reply confirms only what is committed. */
+						if (reply_requested && yb_batch_xacts > 0 &&
+							!in_remote_transaction)
+							yb_close_batch();
 
 						send_feedback(last_received, reply_requested, false);
 
@@ -4273,9 +4442,13 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 					MemoryContextReset(ApplyMessageContext);
 				}
 
-				len = walrcv_receive(LogRepWorkerWalRcvConn, &buf, &fd);
+				len = yb_walrcv_receive(&buf, &fd); /* YB */
 			}
 		}
+
+		/* YB: nothing more is queued, so nothing more can join the batch. */
+		if (yb_batch_xacts > 0 && !in_remote_transaction)
+			yb_close_batch();
 
 		/* confirm all writes so far */
 		send_feedback(last_received, false, false);
@@ -4465,7 +4638,8 @@ send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 	 * received position already names a commit not yet applied, and the
 	 * virtual WAL takes a confirmed flush of C as acknowledging every
 	 * transaction that commits at or before C.  Report only what committed
-	 * here.
+	 * here.  Nor while a batch is open: the remote transactions that ended in
+	 * it are not committed here either.
 	 *
 	 * TODO: PG acknowledges only commits below the confirmed flush.  Once the
 	 * virtual WAL client does the same on HYBRID_TIME slots
@@ -4477,8 +4651,11 @@ send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 		/*
 		 * No outstanding transactions to flush, we can report the latest received
 		 * position. This is important for synchronous replication.
+		 *
+		 * YB: nor while a batch is open: the remote transactions that ended
+		 * in it are not committed here.
 		 */
-		if (!have_pending_txes)
+		if (!have_pending_txes && yb_batch_xacts == 0)
 			flushpos = writepos = recvpos;
 	}							/* YB */
 
@@ -5802,6 +5979,23 @@ start_apply(XLogRecPtr origin_startpos)
 		 */
 		replorigin_xact_clear(true);
 
+		/* YB: drop the buffered writes before anything else writes. */
+		if (yb_apply_buffering_on)
+		{
+			yb_apply_buffering_on = false;
+			YBResetOperationsBuffering();
+		}
+
+		/*
+		 * YB: does not return.  A buffered transaction applied alone runs at
+		 * REPEATABLE READ as a batch does, so a local write to a row it writes
+		 * fails it where upstream's READ COMMITTED apply would not; it is
+		 * retried as a batch is, unbuffered first.
+		 */
+		if (yb_batch_xacts > 0 ||
+			(yb_apply_buffered && yb_is_serialization_failure(geterrcode())))
+			yb_exit_for_unbuffered_retry();
+
 		if (MySubscription->disableonerr)
 			DisableSubscriptionAndExit();
 		else
@@ -6832,4 +7026,838 @@ yb_send_drain_feedback(XLogRecPtr last_received,
 
 	send_feedback(last_received, false, false);
 	last_feedback = last_recv_timestamp;
+}
+
+/*
+ * YB: whether the remote transaction now beginning is applied with buffered
+ * writes: not the worker's first; see yb_batch_cap.
+ */
+static bool
+yb_can_buffer_xact(void)
+{
+	return IsYugaByteEnabled() && yb_subscription_apply_buffer_writes &&
+		yb_apply_first_xact_done;
+}
+
+/*
+ * YB: turn buffering on in the local transaction just started, before it reads
+ * anything.  Taking a new read point flushes the buffer and waits, and READ
+ * COMMITTED takes one per change, so a buffered transaction runs at REPEATABLE
+ * READ, set as SET TRANSACTION ISOLATION LEVEL would.  That has to happen
+ * before the transaction's first snapshot, so before maybe_reread_subscription.
+ */
+static void
+yb_start_buffered_xact(void)
+{
+	(void) set_config_option("transaction_isolation", "repeatable read",
+							 PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL,
+							 true, ERROR, false);
+	YBBeginOperationsBuffering();
+	yb_apply_buffering_on = true;
+
+	yb_batch_start = GetCurrentTimestamp();
+	/* Set from the remote BEGIN on YB. */
+	yb_batch_first_commit = replorigin_xact_state.origin_timestamp;
+	yb_batch_catalog_version = YbGetSharedCatalogVersion();
+	/* Their memory went with the previous local transaction. */
+	yb_prefetch_safe_rels = NIL;
+}
+
+/* YB: send what is buffered and apply the rest of the transaction unbuffered. */
+static void
+yb_stop_apply_buffering(void)
+{
+	if (yb_apply_buffering_on)
+	{
+		yb_apply_buffering_on = false;
+		YBEndOperationsBuffering();
+	}
+}
+
+/*
+ * YB: whether an error is what a client sees as a serialization failure.  A
+ * DocDB conflict keeps its YB SQLSTATE in the error data, and becomes 40001
+ * only when sent to a client (yb_external_errcode in elog.c).  A deadlock,
+ * 40P01 to a client, is left out: upstream's apply can deadlock too.
+ */
+static bool
+yb_is_serialization_failure(int sqlerrcode)
+{
+	return sqlerrcode == ERRCODE_T_R_SERIALIZATION_FAILURE ||
+		sqlerrcode == ERRCODE_YB_TXN_ABORTED ||
+		sqlerrcode == ERRCODE_YB_RESTART_READ ||
+		sqlerrcode == ERRCODE_YB_TXN_CONFLICT;
+}
+
+/*
+ * YB: an ERROR caught by start_apply in a batch, which neither the error
+ * context nor disable_on_error can go by, or a buffered transaction's
+ * serialization failure, which upstream would not raise.  Drop it and exit;
+ * see yb_batch_cap.
+ */
+static void
+yb_exit_for_unbuffered_retry(void)
+{
+	ErrorData  *edata;
+
+	HOLD_INTERRUPTS();
+	MemoryContextSwitchTo(ApplyContext);
+	edata = CopyErrorData();
+	FlushErrorState();
+	AbortOutOfAnyTransaction();
+	RESUME_INTERRUPTS();
+
+	ereport(LOG,
+			(errmsg("logical replication worker for subscription \"%s\" will apply the transactions after %X/%08X again, in batches from one transaction",
+					MySubscription->name,
+					LSN_FORMAT_ARGS(replorigin_session_get_progress(false))),
+			 errdetail("The buffered attempt failed: %s", edata->message)));
+
+	proc_exit(1);
+}
+
+/*
+ * YB: whether a remote transaction is within the batch's commit spread.  Each
+ * Perform is stamped with the commit time current when it is sent, and writes
+ * are not flushed at remote commits, so a write of one remote transaction can
+ * leave stamped with a later one's; the spread bounds by how much.
+ * yb_subscription_apply_batch_max_delay_ms does not: it is the batch's age on
+ * the subscriber, and in a backlog that can cover hours of source time.
+ */
+static bool
+yb_batch_commit_fits(LogicalRepBeginData *begin_data)
+{
+	return !TimestampDifferenceExceeds(yb_batch_first_commit,
+									   begin_data->committime,
+									   yb_subscription_apply_batch_max_commit_spread_ms);
+}
+
+/*
+ * YB: whether the remote transaction now beginning can join the open batch.
+ * Not one subskiplsn names, which is to be skipped on its own, and not after
+ * any catalog change: the batch's catalog caches are refreshed only when a
+ * local transaction starts.
+ */
+static bool
+yb_batch_takes_xact(LogicalRepBeginData *begin_data)
+{
+	return yb_subscription_apply_buffer_writes && MySubscriptionValid &&
+		begin_data->final_lsn != MySubscription->skiplsn &&
+		YbGetSharedCatalogVersion() == yb_batch_catalog_version &&
+		yb_batch_commit_fits(begin_data);
+}
+
+/* YB: the most remote transactions the open batch may hold. */
+static int
+yb_batch_max_txns(void)
+{
+	return Min(yb_batch_cap, yb_subscription_apply_batch_max_txns);
+}
+
+/*
+ * YB: a buffered remote transaction has ended with the local transaction still
+ * open.  Returns true if that transaction stays open for the next remote one,
+ * false if it is to be committed now, with this commit's position.
+ *
+ * A batch ends here at pending deferred trigger events, so they run at the
+ * commit of the remote transaction that queued them, as without batching.
+ * Nor is any batch formed while a table is being synchronized: a failed
+ * batch exits the worker (yb_exit_for_unbuffered_retry), and on exit the apply
+ * worker stops its tablesync workers (yb_apply_worker_onexit), which would
+ * empty and redo their copies.  The apply worker refreshes
+ * table_states_not_ready before it starts a tablesync worker, and none starts
+ * while a batch is open.
+ *
+ * Nothing is flushed here: the writes leave when pggate's buffer fills, at a
+ * second write to a buffered row (a waited flush, which keeps the order) or
+ * at the batch's commit.  A flush per remote transaction would stamp exact
+ * source times, but waited it costs a round trip per transaction, and an
+ * unwaited one overlapping the next transaction lost updates on a three-node
+ * subscriber, for a reason not yet found; do not add one without finding it.
+ */
+static bool
+yb_batch_add_xact(LogicalRepCommitData *commit_data)
+{
+	/*
+	 * Counted only once kept open, so that a failed commit of this one alone
+	 * is reported as an unbatched transaction.
+	 */
+	if (!yb_apply_buffering_on || am_tablesync_worker() ||
+		table_states_not_ready != NIL ||
+		YbAfterTriggerHasDeferredEvents() ||
+		yb_batch_xacts + 1 >= yb_batch_max_txns() ||
+		TimestampDifferenceExceeds(yb_batch_start, GetCurrentTimestamp(),
+								   yb_subscription_apply_batch_max_delay_ms))
+		return false;
+
+	yb_batch_last_commit = *commit_data;
+	yb_batch_xacts++;
+	return true;
+}
+
+/*
+ * YB: after a local commit of applied changes.  A skipped transaction proves
+ * nothing about conflicts, so it neither grows the batch limit nor counts as
+ * the worker's first, unbuffered, transaction.
+ */
+static void
+yb_after_local_commit(bool skipped)
+{
+	if (!skipped && yb_apply_first_xact_done)
+		yb_batch_cap = Min(Max(yb_batch_cap, 1) * 2,
+						   yb_subscription_apply_batch_max_txns);
+	if (!skipped)
+		yb_apply_first_xact_done = true;
+	yb_batch_xacts = 0;
+}
+
+/*
+ * YB: commit the open batch, as apply_handle_commit would have committed its
+ * last remote transaction.  Called between remote transactions, or in one that
+ * has not run a step yet, whose commit time is then put back.  The origin
+ * advances once, in this local commit (layer 3's pre-commit callback), so a
+ * crash leaves either the whole batch with its position or none of it.
+ */
+static void
+yb_close_batch(void)
+{
+	LogicalRepCommitData *commit_data = &yb_batch_last_commit;
+	TimestampTz saved_origin_timestamp = replorigin_xact_state.origin_timestamp;
+
+	Assert(IsTransactionState());
+
+	clear_subscription_skip_lsn(commit_data->commit_lsn);
+	replorigin_xact_state.origin_lsn = commit_data->end_lsn;
+	replorigin_xact_state.origin_timestamp = commit_data->committime;
+	yb_stop_apply_buffering();
+
+	CommitTransactionCommand();
+	yb_after_local_commit(false);
+	pgstat_report_stat(false);
+	store_flush_position(commit_data->end_lsn, XactLastCommitEnd);
+
+	/* The open remote transaction's own commit does the rest. */
+	if (in_remote_transaction)
+		replorigin_xact_state.origin_timestamp = saved_origin_timestamp;
+	else
+		ProcessSyncingRelations(commit_data->end_lsn);
+
+	/* The caller goes on handling a message. */
+	MemoryContextSwitchTo(ApplyMessageContext);
+}
+
+/*
+ * YB: before apply_dispatch handles a message.  Only plain transactions are
+ * grouped.  Any other message, ORIGIN included, runs after the batch has
+ * committed, unless the open remote transaction already has changes in it;
+ * then that transaction's commit closes the batch, since the message ends its
+ * buffering (TRUNCATE) or is not batched.
+ */
+static void
+yb_batch_before_message(LogicalRepMsgType action)
+{
+	if (yb_batch_xacts == 0 || (in_remote_transaction && yb_remote_xact_stepped))
+		return;
+
+	switch (action)
+	{
+		case LOGICAL_REP_MSG_BEGIN:
+		case LOGICAL_REP_MSG_COMMIT:
+		case LOGICAL_REP_MSG_INSERT:
+		case LOGICAL_REP_MSG_UPDATE:
+		case LOGICAL_REP_MSG_DELETE:
+		case LOGICAL_REP_MSG_RELATION:
+		case LOGICAL_REP_MSG_TYPE:
+		case LOGICAL_REP_MSG_MESSAGE:
+			break;
+		default:
+			yb_close_batch();
+			break;
+	}
+}
+
+/*
+ * YB: walrcv_receive through the lookahead queue, so that a lookup window can
+ * read ahead of the message being applied.
+ */
+static int
+yb_walrcv_receive(char **buf, pgsocket *fd)
+{
+	if (IsYugaByteEnabled())
+		return yb_apply_receive(LogRepWorkerWalRcvConn, buf, fd);
+	return walrcv_receive(LogRepWorkerWalRcvConn, buf, fd);
+}
+
+/* YB: whether a trigger on this table fires when apply writes it. */
+static bool
+yb_rel_has_apply_triggers(Relation rel)
+{
+	TriggerDesc *trigdesc = rel->trigdesc;
+	int			i;
+
+	if (trigdesc == NULL)
+		return false;
+	for (i = 0; i < trigdesc->numtriggers; i++)
+	{
+		char		enabled = trigdesc->triggers[i].tgenabled;
+
+		if (enabled == TRIGGER_FIRES_ALWAYS || enabled == TRIGGER_FIRES_ON_REPLICA)
+			return true;
+	}
+	return false;
+}
+
+static YbPrefetchRelInfo *
+yb_prefetch_safe_rel(LogicalRepRelId remoteid)
+{
+	ListCell   *lc;
+
+	foreach(lc, yb_prefetch_safe_rels)
+	{
+		YbPrefetchRelInfo *info = lfirst(lc);
+
+		if (info->remoteid == remoteid)
+			return info;
+	}
+	return NULL;
+}
+
+/*
+ * YB: whether every key column of a table has a built-in type that is not a
+ * domain.  A window decodes the keys of changes ahead of the one being applied
+ * (yb_prefetch_key), before a handler has switched to the table owner, so a
+ * user-defined input function or domain CHECK would run as the subscription
+ * owner.  Built-in input functions run no user code, and report a bad value as
+ * a soft error.
+ */
+static bool
+yb_prefetch_key_types_safe(Relation localrel)
+{
+	Bitmapset  *pkey = YBGetTableFullPrimaryKeyBms(localrel);
+	AttrNumber	minattr = YBSystemFirstLowInvalidAttributeNumber + 1;
+	int			col = -1;
+
+	while ((col = bms_next_member(pkey, col)) >= 0)
+	{
+		AttrNumber	attnum = col + minattr;
+		Oid			typid;
+
+		if (attnum <= 0)
+			continue;
+		typid = TupleDescAttr(RelationGetDescr(localrel), attnum - 1)->atttypid;
+		if (typid >= FirstNormalObjectId || get_typtype(typid) == TYPTYPE_DOMAIN)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * YB: whether this table's lookups can go through the batched read: a plain
+ * table looked up by a primary key that ybctids are derived from, not a
+ * partition, whose lookup goes through tuple routing with a different map
+ * entry, and whose key a window can decode ahead (yb_prefetch_key_types_safe).
+ */
+static bool
+yb_prefetch_table_eligible(Relation localrel)
+{
+	return IsYBRelation(localrel) &&
+		localrel->rd_rel->relkind == RELKIND_RELATION &&
+		!localrel->rd_rel->relispartition &&
+		!bms_is_empty(YBGetTablePrimaryKeyBms(localrel)) &&
+		GetRelationIdentityOrPK(localrel) ==
+		RelationGetPrimaryKeyIndex(localrel, false) &&
+		yb_prefetch_key_types_safe(localrel);
+}
+
+/*
+ * YB: a table the change being applied writes; see yb_prefetch_safe_rels.
+ * Tables a window cannot read by key are listed too, so that a window can pass
+ * over their changes, which look their rows up one at a time.
+ */
+static void
+yb_prefetch_note_rel(LogicalRepRelMapEntry *rel)
+{
+	Relation	localrel = rel->localrel;
+	MemoryContext oldcxt;
+	YbPrefetchRelInfo *info;
+
+	yb_prefetch_rel = rel;
+	if (!yb_apply_buffering_on || yb_rel_has_apply_triggers(localrel) ||
+		yb_prefetch_safe_rel(rel->remoterel.remoteid) != NULL)
+		return;
+
+	oldcxt = MemoryContextSwitchTo(TopTransactionContext);
+	info = palloc(sizeof(YbPrefetchRelInfo));
+	info->remoteid = rel->remoterel.remoteid;
+	info->localreloid = RelationGetRelid(localrel);
+	info->read = yb_prefetch_table_eligible(localrel);
+	yb_prefetch_safe_rels = lappend(yb_prefetch_safe_rels, info);
+	MemoryContextSwitchTo(oldcxt);
+}
+
+/*
+ * YB: a partition a change to a partitioned table is routed to.  A window
+ * passes over the partitioned table checking only its triggers
+ * (yb_prefetch_note_rel), but the partition's fire, and may write rows the
+ * window has read, so the window closes once one would fire.  No slot points
+ * into it then: partitions are not read through windows.
+ */
+static void
+yb_prefetch_note_partition(Relation partrel)
+{
+	if (yb_apply_buffering_on && yb_rel_has_apply_triggers(partrel))
+		yb_window_close();
+}
+
+/*
+ * YB: the ybctid of a replicated tuple of a table, or 0 if a key column is
+ * missing, NULL or does not decode, which ends the window.  slot has the local
+ * relation's descriptor; only its key columns are filled in.
+ *
+ * The change may belong to a later remote transaction than the one being
+ * applied, whose error context is still set, so a bad value must not raise
+ * here: ALTER SUBSCRIPTION ... SKIP would then skip the wrong transaction.
+ * Text values go through soft-error input; a binary one is decoded only if
+ * the publisher sent it as the local column's type.  The value raises its
+ * error when its own change is applied.
+ */
+static Datum
+yb_prefetch_key(LogicalRepRelMapEntry *entry, Relation localrel,
+				TupleTableSlot *slot, LogicalRepTupleData *tupdata)
+{
+	TupleDesc	desc = slot->tts_tupleDescriptor;
+	Bitmapset  *pkey = YBGetTableFullPrimaryKeyBms(localrel);
+	AttrNumber	minattr = YBSystemFirstLowInvalidAttributeNumber + 1;
+	int			col = -1;
+
+	ExecClearTuple(slot);
+	memset(slot->tts_isnull, true, desc->natts * sizeof(bool));
+	while ((col = bms_next_member(pkey, col)) >= 0)
+	{
+		AttrNumber	attnum = col + minattr;
+		Form_pg_attribute att;
+		int			remoteattnum;
+		StringInfo	colvalue;
+		Datum	   *value;
+
+		if (attnum <= 0)
+			continue;
+		att = TupleDescAttr(desc, attnum - 1);
+		remoteattnum = entry->attrmap->attnums[attnum - 1];
+		if (remoteattnum < 0 || remoteattnum >= tupdata->ncols)
+			return (Datum) 0;
+		colvalue = &tupdata->colvalues[remoteattnum];
+		value = &slot->tts_values[attnum - 1];
+
+		if (tupdata->colstatus[remoteattnum] == LOGICALREP_COLUMN_TEXT)
+		{
+			ErrorSaveContext escontext = {T_ErrorSaveContext};
+			FmgrInfo	flinfo;
+			Oid			typinput;
+			Oid			typioparam;
+
+			getTypeInputInfo(att->atttypid, &typinput, &typioparam);
+			fmgr_info(typinput, &flinfo);
+			if (!InputFunctionCallSafe(&flinfo, colvalue->data, typioparam,
+									   att->atttypmod, (Node *) &escontext,
+									   value))
+				return (Datum) 0;
+		}
+		else if (tupdata->colstatus[remoteattnum] == LOGICALREP_COLUMN_BINARY &&
+				 entry->remoterel.atttyps[remoteattnum] == att->atttypid &&
+				 att->atttypmod < 0)
+		{
+			Oid			typreceive;
+			Oid			typioparam;
+
+			/*
+			 * A receive function has no soft errors, and it would check the
+			 * value against a local typmod that may be the tighter one.
+			 */
+			colvalue->cursor = 0;
+			getTypeBinaryInputInfo(att->atttypid, &typreceive, &typioparam);
+			*value = OidReceiveFunctionCall(typreceive, colvalue, typioparam,
+											-1);
+			if (colvalue->cursor != colvalue->len)
+				return (Datum) 0;
+		}
+		else
+			return (Datum) 0;
+		slot->tts_isnull[attnum - 1] = false;
+	}
+	ExecStoreVirtualTuple(slot);
+	return YBCComputeYBTupleIdFromSlot(localrel, slot);
+}
+
+/*
+ * YB: whether the remote transaction a BEGIN in a window starts would join
+ * the open batch: the close points of yb_batch_takes_xact, and those of
+ * yb_batch_add_xact that the messages show.  commits_ahead COMMITs come
+ * before it in the window.  Close points the messages do not show (pending
+ * deferred checks, the batch's age) commit the batch at a COMMIT, and the
+ * window closes with the local transaction.
+ */
+static bool
+yb_batch_may_take(LogicalRepBeginData *begin_data, int commits_ahead)
+{
+	return !am_tablesync_worker() && table_states_not_ready == NIL &&
+		yb_batch_xacts + commits_ahead < yb_batch_max_txns() &&
+		yb_batch_takes_xact(begin_data);
+}
+
+/* YB: about the writes one pggate buffer sends: a window's size. */
+static int
+yb_window_max_ops(void)
+{
+	if (ysql_session_max_batch_size > 0)
+		return ysql_session_max_batch_size;
+	return (int) *YBCGetGFlags()->ysql_session_max_batch_size;
+}
+
+/* YB: the keys a window collects for one table. */
+typedef struct YbWindowTable
+{
+	LogicalRepRelId remoteid;
+	LogicalRepRelMapEntry *entry;
+	Relation	rel;
+	TupleTableSlot *slot;
+	Datum	   *keys;			/* in the window's context */
+	int			nkeys;
+	int			maxkeys;
+} YbWindowTable;
+
+#define YB_WINDOW_MAX_TABLES 16
+
+typedef struct YbWindowScan
+{
+	YbWindowTable tables[YB_WINDOW_MAX_TABLES];
+	int			ntables;
+	MemoryContext windowcxt;
+	HTAB	   *seen;			/* rows the window's changes read or write */
+	int			nkeys;
+	int			max_keys;
+	int			nops;
+	int			max_ops;
+	int			commits_ahead;
+} YbWindowScan;
+
+/*
+ * YB: the window's keys of a table it reads, set up at its first change; NULL
+ * if the change ends the window.  *pass is set for a table the window need not
+ * track: one it cannot read by key, whose rows it never caches.
+ */
+static YbWindowTable *
+yb_window_table_for(YbWindowScan *scan, LogicalRepRelId remoteid, bool *pass)
+{
+	YbPrefetchRelInfo *info;
+	LogicalRepRelMapEntry *entry;
+	YbWindowTable *t;
+	int			i;
+
+	*pass = false;
+	for (i = 0; i < scan->ntables; i++)
+		if (scan->tables[i].remoteid == remoteid)
+			return &scan->tables[i];
+
+	info = yb_prefetch_safe_rel(remoteid);
+	if (info == NULL)
+		return NULL;
+	if (!info->read)
+	{
+		*pass = true;
+		return NULL;
+	}
+	if (scan->ntables == YB_WINDOW_MAX_TABLES)
+		return NULL;
+
+	/*
+	 * This local transaction applied a change to it, so it holds its lock;
+	 * the map entry may since have been invalidated.
+	 */
+	entry = yb_logicalrep_rel_peek(remoteid);
+	if (entry == NULL || entry->localreloid != info->localreloid)
+		return NULL;
+
+	t = &scan->tables[scan->ntables++];
+	t->remoteid = remoteid;
+	t->entry = entry;
+	t->rel = table_open(info->localreloid, NoLock);
+	t->slot = MakeSingleTupleTableSlot(RelationGetDescr(t->rel),
+									   &TTSOpsVirtual);
+	t->maxkeys = 64;
+	t->keys = MemoryContextAlloc(scan->windowcxt, t->maxkeys * sizeof(Datum));
+	t->nkeys = 0;
+	return t;
+}
+
+/*
+ * YB: decode one message of a window, positioned after its type.  Returns
+ * whether it is in the window.
+ */
+static bool
+yb_window_scan_change(YbWindowScan *scan, LogicalRepMsgType action,
+					  StringInfo m)
+{
+	LogicalRepRelId relid;
+	LogicalRepTupleData oldtup;
+	LogicalRepTupleData newtup;
+	LogicalRepBeginData begin_data;
+	bool		has_oldtup = false;
+	bool		is_insert = false;
+	bool		pass;
+	YbWindowTable *t;
+	Datum		key = (Datum) 0;	/* the row to read */
+	Datum		newkey;			/* the row written */
+	Oid			localrelid;
+	MemoryContext oldcxt;
+
+	switch (action)
+	{
+		case LOGICAL_REP_MSG_BEGIN:
+			logicalrep_read_begin(m, &begin_data);
+			return yb_batch_may_take(&begin_data, scan->commits_ahead);
+		case LOGICAL_REP_MSG_COMMIT:
+			scan->commits_ahead++;
+			return true;
+		case LOGICAL_REP_MSG_INSERT:
+			relid = logicalrep_read_insert(m, &newtup);
+			is_insert = true;
+			break;
+		case LOGICAL_REP_MSG_UPDATE:
+			relid = logicalrep_read_update(m, &has_oldtup, &oldtup, &newtup);
+			break;
+		case LOGICAL_REP_MSG_DELETE:
+			relid = logicalrep_read_delete(m, &oldtup);
+			break;
+		default:
+			return false;
+	}
+
+	if (++scan->nops > scan->max_ops)
+		return false;
+	t = yb_window_table_for(scan, relid, &pass);
+	if (t == NULL)
+		return pass;
+
+	switch (action)
+	{
+		case LOGICAL_REP_MSG_INSERT:
+			newkey = yb_prefetch_key(t->entry, t->rel, t->slot, &newtup);
+			break;
+		case LOGICAL_REP_MSG_UPDATE:
+			key = yb_prefetch_key(t->entry, t->rel, t->slot,
+								  has_oldtup ? &oldtup : &newtup);
+			newkey = has_oldtup ?
+				yb_prefetch_key(t->entry, t->rel, t->slot, &newtup) : key;
+			break;
+		default:
+			key = newkey = yb_prefetch_key(t->entry, t->rel, t->slot, &oldtup);
+			break;
+	}
+
+	/*
+	 * A change to a key already in the window ends it, INSERT and the new key
+	 * of an UPDATE included: the row is written in between.
+	 */
+	localrelid = RelationGetRelid(t->rel);
+	if (newkey == (Datum) 0 || (!is_insert && key == (Datum) 0) ||
+		yb_prefetch_keyset_add(scan->seen, localrelid, newkey) ||
+		(!is_insert && !datumIsEqual(key, newkey, false, -1) &&
+		 yb_prefetch_keyset_add(scan->seen, localrelid, key)))
+		return false;
+	if (is_insert)
+		return true;
+
+	if (scan->nkeys >= scan->max_keys)
+		return false;
+	oldcxt = MemoryContextSwitchTo(scan->windowcxt);
+	if (t->nkeys == t->maxkeys)
+	{
+		t->maxkeys *= 2;
+		t->keys = repalloc(t->keys, t->maxkeys * sizeof(Datum));
+	}
+	t->keys[t->nkeys++] = datumCopy(key, false, -1);
+	MemoryContextSwitchTo(oldcxt);
+	scan->nkeys++;
+	return true;
+}
+
+/*
+ * YB: open a lookup window at the message about to be applied: it and the
+ * messages already received after it, without waiting, up to about one pggate
+ * buffer of writes (yb_window_max_ops) and as many keys as the byte cap holds
+ * (yb_window_max_keys).  It ends before:
+ *
+ * - a change to a key already in it, or whose key does not decode
+ *   (yb_prefetch_key);
+ * - a change to a table this local transaction has not applied a change to,
+ *   or with an apply trigger;
+ * - any message but BEGIN, COMMIT, INSERT, UPDATE, DELETE and a keepalive
+ *   that asks for no reply;
+ * - a BEGIN that would not join the open batch (yb_batch_may_take).
+ *
+ * The rows of its UPDATEs and DELETEs are read at its first lookup.  A
+ * window's changes write none of the rows it reads, so each is current when
+ * its change is applied; a local session's commit since the read is not seen,
+ * as at any read point.
+ */
+static void
+yb_form_window(LogicalRepMsgType action, StringInfo s)
+{
+	YbWindowScan scan;
+	MemoryContext scancxt;
+	MemoryContext oldcxt;
+	StringInfoData m;
+	YbPrefetchTable *reads;
+	int			nreads = 0;
+	int			nqueued = 0;
+	int			i = 0;
+	int			j;
+	uint64		end = yb_apply_current_seq();
+
+	scan.windowcxt = yb_window_context();
+	scancxt = AllocSetContextCreate(CurrentMemoryContext, "YB apply window",
+									ALLOCSET_DEFAULT_SIZES);
+	oldcxt = MemoryContextSwitchTo(scancxt);
+	scan.ntables = 0;
+	scan.seen = yb_prefetch_keyset_create();
+	scan.nkeys = 0;
+	scan.max_keys = yb_window_max_keys();
+	scan.nops = 0;
+	scan.max_ops = yb_window_max_ops();
+	scan.commits_ahead = 0;
+
+	m = *s;
+	if (yb_window_scan_change(&scan, action, &m))
+	{
+		LogicalRepMsgType command = apply_error_callback_arg.command;
+
+		/* A broken stream is not the current transaction's error. */
+		apply_error_callback_arg.command = 0;
+		yb_apply_receive_ahead(LogRepWorkerWalRcvConn, YB_PREFETCH_BYTE_CAP);
+		apply_error_callback_arg.command = command;
+		nqueued = yb_apply_queue_length();
+		end = yb_apply_next_seq();
+		for (i = 0; i < nqueued; i++)
+		{
+			char	   *data;
+			int			len;
+			uint64		seq;
+			bool		in = false;
+
+			yb_apply_queue_get(i, &data, &len, &seq);
+			m.data = data;
+			m.len = len;
+			m.cursor = 0;
+			m.maxlen = -1;
+			switch (pq_getmsgbyte(&m))
+			{
+				case PqReplMsg_WALData:
+					(void) pq_getmsgint64(&m);	/* start_lsn */
+					(void) pq_getmsgint64(&m);	/* end_lsn */
+					(void) pq_getmsgint64(&m);	/* send_time */
+					in = yb_window_scan_change(&scan,
+											   (LogicalRepMsgType) pq_getmsgbyte(&m),
+											   &m);
+					break;
+				case PqReplMsg_Keepalive:
+					/* One asking for a reply closes the batch. */
+					(void) pq_getmsgint64(&m);	/* end_lsn */
+					(void) pq_getmsgint64(&m);	/* timestamp */
+					in = !pq_getmsgbyte(&m);
+					break;
+				default:
+					break;
+			}
+			if (!in)
+			{
+				end = seq;
+				break;
+			}
+		}
+	}
+
+	reads = MemoryContextAlloc(scan.windowcxt,
+							   Max(scan.ntables, 1) * sizeof(YbPrefetchTable));
+	for (j = 0; j < scan.ntables; j++)
+	{
+		YbWindowTable *t = &scan.tables[j];
+
+		if (t->nkeys > 0)
+		{
+			reads[nreads].relid = RelationGetRelid(t->rel);
+			reads[nreads].ybctids = t->keys;
+			reads[nreads].count = t->nkeys;
+			nreads++;
+		}
+		ExecDropSingleTupleTableSlot(t->slot);
+		table_close(t->rel, NoLock);
+	}
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(scancxt);
+
+	elog(DEBUG2, "lookup window of %d rows of %d tables over %d of %d queued messages",
+		 scan.nkeys, nreads, i, nqueued);
+	if (end > yb_apply_current_seq())
+		yb_window_open(end, reads, nreads);
+	else
+		yb_window_close();
+}
+
+/*
+ * YB: before apply_dispatch handles a message, after the batch's close points:
+ * close the lookup window past its end, and open the next one.  Only in a
+ * buffered local transaction, as the rest of batching.
+ */
+static void
+yb_window_before_message(LogicalRepMsgType action, StringInfo s)
+{
+	if (yb_window_covers_current())
+		return;
+	yb_window_close();
+	if (yb_prefetch_live && yb_apply_buffering_on)
+		yb_form_window(action, s);
+}
+
+/*
+ * YB: whether this lookup can be served by the window: in a buffered
+ * transaction, for the table of the change being applied, not a partition it
+ * routes to.
+ */
+static bool
+yb_prefetch_applies(Relation localrel)
+{
+	YbPrefetchRelInfo *info;
+
+	if (!yb_prefetch_live || !yb_apply_buffering_on ||
+		yb_prefetch_rel == NULL || yb_prefetch_rel->localrel != localrel ||
+		!yb_window_covers_current())
+		return false;
+	info = yb_prefetch_safe_rel(yb_prefetch_rel->remoterel.remoteid);
+	return info != NULL && info->read;
+}
+
+/*
+ * YB: an UPDATE's or DELETE's local row from the lookup window.  NOT_CACHED
+ * leaves the lookup to FindReplTupleInLocalRel.
+ */
+static YbPrefetchResult
+yb_prefetch_find(EState *estate, Relation localrel, TupleTableSlot *remoteslot,
+				 TupleTableSlot *localslot)
+{
+	Datum		ybctid;
+	HeapTuple	tuple;
+
+	if (!yb_prefetch_applies(localrel))
+		return YB_PREFETCH_NOT_CACHED;
+	ybctid = YBCComputeYBTupleIdFromSlot(localrel, remoteslot);
+	if (ybctid == (Datum) 0 ||
+		!yb_window_take(estate, RelationGetRelid(localrel), ybctid, &tuple))
+		return YB_PREFETCH_NOT_CACHED;
+
+	if (tuple == NULL)
+		return YB_PREFETCH_ABSENT;
+	ExecForceStoreHeapTuple(tuple, localslot, false);
+	TABLETUPLE_YBCTID(localslot) = HEAPTUPLE_YBCTID(tuple);
+	return YB_PREFETCH_FOUND;
 }

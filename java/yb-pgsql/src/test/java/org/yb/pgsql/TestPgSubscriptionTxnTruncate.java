@@ -32,13 +32,13 @@ public class TestPgSubscriptionTxnTruncate extends BasePgSubscriptionTxnConsiste
   private static final String NOT_SENT =
       "#29674: a YugabyteDB publisher does not send TRUNCATE";
 
-  public TestPgSubscriptionTxnTruncate(String replicaIdentity) {
-    super(replicaIdentity);
+  public TestPgSubscriptionTxnTruncate(String replicaIdentity, String applyMode) {
+    super(replicaIdentity, applyMode);
   }
 
   protected TestPgSubscriptionTxnTruncate(
-      boolean pgPublisher, String replicaIdentity) {
-    super(pgPublisher, replicaIdentity);
+      boolean pgPublisher, String replicaIdentity, String applyMode) {
+    super(pgPublisher, replicaIdentity, applyMode);
   }
 
   @Test

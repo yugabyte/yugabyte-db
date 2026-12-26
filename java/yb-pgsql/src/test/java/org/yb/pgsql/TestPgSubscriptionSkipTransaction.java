@@ -55,11 +55,13 @@ public class TestPgSubscriptionSkipTransaction
   /**
    * The finish LSN of a failed transaction is only reported in the apply
    * worker's error CONTEXT, so the test has to read the server log - the same
-   * thing an operator does before choosing an LSN to skip.
+   * thing an operator does before choosing an LSN to skip.  With buffered
+   * writes (yb_subscription_apply_buffer_writes) the conflict is raised at the
+   * transaction's COMMIT, whose context names no relation.
    */
   private static final Pattern FINISH_LSN = Pattern.compile(
-      "for replication target relation \"public\\." + TABLE
-      + "\" in transaction \\d+, finished at ([0-9A-Fa-f]+/[0-9A-Fa-f]+)");
+      "(?:for replication target relation \"public\\." + TABLE + "\" )?"
+      + "in transaction \\d+, finished at ([0-9A-Fa-f]+/[0-9A-Fa-f]+)");
 
   /** The finish LSN in the most recent of the collected CONTEXT lines, or null. */
   private static String finishLsn(List<String> lines) {
