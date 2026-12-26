@@ -15,6 +15,7 @@
 #include <string>
 
 #include "yb/common/common.pb.h"
+#include "yb/common/pgsql_protocol.messages.h"
 #include "yb/common/pgsql_protocol.pb.h"
 #include "yb/common/ql_value.h"
 #include "yb/common/read_hybrid_time.h"
@@ -26,6 +27,8 @@
 #include "yb/docdb/docdb_rocksdb_util.h"
 #include "yb/docdb/docdb_test_base.h"
 #include "yb/docdb/docdb_test_util.h"
+#include "yb/docdb/key_bounds.h"
+#include "yb/docdb/ql_rocksdb_storage.h"
 
 #include "yb/dockv/doc_key.h"
 #include "yb/dockv/packed_row.h"
@@ -37,6 +40,7 @@
 
 #include "yb/server/hybrid_clock.h"
 
+#include "yb/util/memory/arena.h"
 #include "yb/util/random_util.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/test_macros.h"
@@ -3102,6 +3106,70 @@ TEST_F(DocRowwiseIteratorTest, ExhaustiveHtRollbackTest) {
   TestHtRollbackRecursive(ops);
 }
 
+class HtSeenByInListScanTest : public DocRowwiseIteratorTest {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_scan_choices_variable_bloom_filter) = true;
+    DocRowwiseIteratorTest::SetUp();
+  }
+
+  Status Write(const std::string& a, int64_t b, HybridTime ht) {
+    return SetPrimitive(
+        DocPath(dockv::MakeDocKey(a, b).Encode(), KeyEntryValue::MakeColumnId(30_ColId)),
+        QLValue::Primitive("v"), ht);
+  }
+
+  // Runs WHERE a IN (values) AND b = 5 in a tablet with the given bounds.
+  void CheckInListScan(
+      const std::vector<std::string>& values, const DocKey& tablet_start, const DocKey& tablet_end,
+      const std::string& expected_rows, HybridTime expected_max_seen_ht) {
+    PgsqlConditionPB cond;
+    cond.set_op(QL_OP_AND);
+    auto* in = cond.add_operands()->mutable_condition();
+    in->set_op(QL_OP_IN);
+    in->add_operands()->set_column_id(10_ColId);
+    auto* options = in->add_operands()->mutable_value()->mutable_list_value();
+    for (const auto& value : values) {
+      options->add_elems()->set_string_value(value);
+    }
+    auto* equal = cond.add_operands()->mutable_condition();
+    equal->set_op(QL_OP_EQUAL);
+    equal->add_operands()->set_column_id(20_ColId);
+    equal->add_operands()->mutable_value()->set_int64_value(5);
+
+    const KeyEntryValues empty_key_components;
+    const DocPgsqlScanSpec spec(
+        doc_read_context().schema(), rocksdb::kDefaultQueryId, /* arena= */ nullptr, {},
+        empty_key_components, PgsqlConditionPBPtr(&cond), /* hash_code= */ std::nullopt,
+        /* max_hash_code= */ std::nullopt, /* start_doc_key= */ DocKey(),
+        /* is_forward_scan= */ true, tablet_start, tablet_end);
+
+    Schema projection;
+    ASSERT_OK(doc_read_context().schema().TEST_CreateProjectionByNames(
+        {"a", "b", "c"}, &projection));
+    CreateIteratorAndValidate(
+        doc_read_context().schema(), ReadHybridTime::FromMicros(3000), spec, expected_rows,
+        expected_max_seen_ht, &projection);
+  }
+};
+
+// A row that doesn't match must not affect max_seen_ht when the scan finishes at this row.
+TEST_F_EX(DocRowwiseIteratorTest, NoHtSeenOnSkippedRowAtScanEnd, HtSeenByInListScanTest) {
+  ASSERT_OK(Write("a1", 5, 1000_usec_ht));
+  ASSERT_OK(Write("a2", 7, 2500_usec_ht));
+  CheckInListScan(
+      {"a1", "a2", "a5"}, /* tablet_start= */ DocKey(), /* tablet_end= */ dockv::MakeDocKey("a3"),
+      "{string:\"a1\",int64:5,string:\"v\",missing,missing}\n", 1000_usec_ht);
+}
+
+// The scan is finished from the start, so it must not see other rows of the tablet.
+TEST_F_EX(DocRowwiseIteratorTest, NoHtSeenInTabletWithoutListValues, HtSeenByInListScanTest) {
+  ASSERT_OK(Write("b1", 7, 2500_usec_ht));
+  CheckInListScan(
+      {"a1", "d1"}, /* tablet_start= */ dockv::MakeDocKey("b"),
+      /* tablet_end= */ dockv::MakeDocKey("c"), /* expected_rows= */ "", HybridTime::kMin);
+}
+
 TEST_F(DocRowwiseIteratorTest, HtRollbackUpdatedRow) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_scan_choices_variable_bloom_filter) = false;
 
@@ -3599,6 +3667,63 @@ TEST_F(DocRowwiseIteratorTest, InListScanOfSplitChildWithParentFiles) {
                 expected);
     }
   }
+}
+
+// After a split the files still have rows of the other child, so the scan must keep to its tablet.
+TEST_F(DocRowwiseIteratorTest, InListScanBoundsOfTablet) {
+  for (const auto* a : {"a", "b", "c", "d", "e", "f", "g"}) {
+    ASSERT_OK(SetPrimitive(
+        DocPath(dockv::MakeDocKey(a, 1).Encode(), KeyEntryValue::MakeColumnId(30_ColId)),
+        QLValue::Primitive("v"), 1000_usec_ht));
+  }
+  ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
+
+  ThreadSafeArena arena;
+  PgsqlReadRequestMsg request(&arena);
+  auto* condition = request.mutable_condition_expr()->mutable_condition();
+  condition->set_op(QL_OP_IN);
+  condition->add_operands()->set_column_id(10_ColId);
+  auto* options = condition->add_operands()->mutable_value()->mutable_list_value();
+  for (const auto* a : {"a", "b", "d", "e", "g"}) {
+    options->add_elems()->dup_string_value(a);
+  }
+
+  const auto encode = [](const std::string& a) {
+    return a.empty() ? KeyBuffer() : KeyBuffer(dockv::MakeDocKey(a).Encode().AsSlice());
+  };
+  const auto scan = [&](const std::string& tablet_start, const std::string& tablet_end,
+                        const DocKey& page_start) -> Result<std::string> {
+    const EncodedPartitionBounds tablet_bounds{
+        .start_key = encode(tablet_start), .end_key = encode(tablet_end)};
+    const QLRocksDBStorage storage("", doc_db(), tablet_bounds);
+    const dockv::ReaderProjection projection(doc_read_context().schema());
+    const auto pending_op = ScopedRWOperation::TEST_Create();
+    YQLRowwiseIteratorIf::UniPtr iter;
+    RETURN_NOT_OK(storage.GetIterator(
+        request, projection, doc_read_context(), kNonTransactionalOperationContext,
+        ReadOperationData::FromSingleReadTime(2000_usec_ht), page_start, pending_op,
+        SkipSeek::kFalse, &iter));
+    std::string result;
+    while (VERIFY_RESULT(iter->PgFetchNext(nullptr))) {
+      DocKey key;
+      RETURN_NOT_OK(key.FullyDecodeFrom(iter->GetRowKey()));
+      result += key.range_group().front().GetString();
+    }
+    return result;
+  };
+
+  EXPECT_EQ(ASSERT_RESULT(scan("", "", DocKey())), "abdeg");
+  EXPECT_EQ(ASSERT_RESULT(scan("c", "f", DocKey())), "de");
+  EXPECT_EQ(ASSERT_RESULT(scan("", "e", DocKey())), "abd");
+  EXPECT_EQ(ASSERT_RESULT(scan("e", "", DocKey())), "eg");
+  // The tablet has none of the values.
+  EXPECT_EQ(ASSERT_RESULT(scan("c", "d", DocKey())), "");
+  EXPECT_EQ(ASSERT_RESULT(scan("h", "", DocKey())), "");
+  // The page starts within the tablet, before it, at its end and after it.
+  EXPECT_EQ(ASSERT_RESULT(scan("c", "f", dockv::MakeDocKey("e", 1))), "e");
+  EXPECT_EQ(ASSERT_RESULT(scan("c", "f", dockv::MakeDocKey("b", 1))), "bdeg");
+  EXPECT_EQ(ASSERT_RESULT(scan("c", "e", dockv::MakeDocKey("e", 1))), "eg");
+  EXPECT_EQ(ASSERT_RESULT(scan("c", "f", dockv::MakeDocKey("g", 1))), "g");
 }
 
 }  // namespace docdb

@@ -315,6 +315,7 @@ class HybridScanChoices : public ScanChoices {
   // Publishes the current scan_target_ to the iterator by updating its bloom filter key and
   // upper bound. No-op outside of variable bloom filter mode. Should be called after any
   // mutation of scan_target_ that leaves it in a valid state.
+  // Sets finished_ instead if scan_target_ reached upper_doc_key_, so check it after the call.
   Status SyncIteratorToScanTarget(IntentAwareIterator* iterator);
 
   const bool is_forward_scan_;
