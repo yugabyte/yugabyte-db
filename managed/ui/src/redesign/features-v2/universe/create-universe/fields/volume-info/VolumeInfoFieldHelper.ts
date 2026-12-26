@@ -11,6 +11,7 @@ import {
 import {
   CloudType,
   DeviceInfo,
+  getBaselineDiskLimits,
   InstanceType,
   RunTimeConfigEntry,
   StorageType
@@ -264,6 +265,50 @@ export const getThroughputByStorageType = (storageType: StorageType) => {
     return HB_DEFAULT_DISK_THROUGHPUT;
   }
   return null;
+};
+
+export interface BaselineDiskLimitExceeded {
+  requested: number;
+  baseline: number;
+}
+
+export const getBaselineDiskLimitWarnings = (
+  instance: InstanceType,
+  deviceInfo: DeviceInfo | null
+) => {
+  const warnings: { throughput?: BaselineDiskLimitExceeded; iops?: BaselineDiskLimitExceeded } = {};
+  const storageType = deviceInfo?.storageType;
+  const numVolumes = deviceInfo?.numVolumes;
+  if (!storageType || !numVolumes) return warnings;
+
+  const limits = getBaselineDiskLimits(instance.instanceTypeDetails, storageType);
+  // On AWS the root volume has the same storage type and gets the same provisioned IOPS
+  // and throughput as the data volumes (ybops aws/utils.py create_instance), and the
+  // instance baseline covers every attached EBS volume, so it counts toward the totals.
+  // GCP and Azure boot disks are created without the provisioned values, so only data volumes
+  // count there.
+  const provisionedVolumes = instance.providerCode === CloudType.aws ? numVolumes + 1 : numVolumes;
+
+  // Baselines are stored in MB/s. AWS throughput is entered in MiB/s, so convert the
+  // baseline for AWS; GCP and Azure throughput is entered in MB/s and compared as is.
+  const baselineThroughput =
+    limits?.throughputMBps && instance.providerCode === CloudType.aws
+      ? (limits.throughputMBps * 1_000_000) / 1_048_576
+      : limits?.throughputMBps;
+  const totalThroughput = provisionedVolumes * (deviceInfo?.throughput ?? 0);
+  if (
+    getThroughputByStorageType(storageType) !== null &&
+    baselineThroughput &&
+    totalThroughput > baselineThroughput
+  ) {
+    warnings.throughput = { requested: totalThroughput, baseline: baselineThroughput };
+  }
+
+  const totalIops = provisionedVolumes * (deviceInfo?.diskIops ?? 0);
+  if (getIopsByStorageType(storageType) !== null && limits?.iops && totalIops > limits.iops) {
+    warnings.iops = { requested: totalIops, baseline: limits.iops };
+  }
+  return warnings;
 };
 
 const clampThroughputToIopsRatio = (

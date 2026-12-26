@@ -13,6 +13,8 @@ import {
 } from '@yugabyte-ui-library/core';
 import { IsOsPatchingEnabled } from '@app/components/configRedesign/providerRedesign/components/linuxVersionCatalog/LinuxVersionUtils';
 import {
+  BaselineDiskLimitExceeded,
+  getBaselineDiskLimitWarnings,
   getThroughputByStorageType,
   getStorageTypeOptions,
   getIopsByStorageType,
@@ -28,7 +30,9 @@ import {
   CPU_ARCHITECTURE_FIELD,
   DEVICE_INFO_FIELD,
   INSTANCE_TYPE_FIELD,
-  MASTER_DEVICE_INFO_FIELD
+  MASTER_DEVICE_INFO_FIELD,
+  MASTER_INSTANCE_TYPE_FIELD,
+  MASTER_TSERVER_SAME_FIELD
 } from '@app/redesign/features-v2/universe/create-universe/fields/FieldNames';
 import { parsePositiveIntegerInput } from '@app/redesign/features-v2/universe/create-universe/helpers/instanceNumericInput';
 
@@ -81,6 +85,8 @@ export const StorageTypeField: FC<StorageTypeFieldProps> = ({
   const fieldValue = watch(DEVICE_INFO_FIELD);
   const masterFieldValue = watch(MASTER_DEVICE_INFO_FIELD);
   const instanceType = watch(INSTANCE_TYPE_FIELD);
+  const masterInstanceType = watch(MASTER_INSTANCE_TYPE_FIELD);
+  const sameAsTserver = watch(MASTER_TSERVER_SAME_FIELD);
   const cpuArch = watch(CPU_ARCHITECTURE_FIELD);
   const { disableStorageType } = useVolumeControls();
   const deviceFieldErrors = errors.deviceInfo as
@@ -167,6 +173,16 @@ export const StorageTypeField: FC<StorageTypeFieldProps> = ({
 
   const instance = instanceTypes?.find((item) => item.instanceTypeCode === instanceType);
   if (!instance) return null;
+  const masterInstance = instanceTypes?.find(
+    (item) => item.instanceTypeCode === masterInstanceType
+  );
+
+  // Storage type, IOPS and throughput are shared, but master and TServer nodes can use
+  // different instance types and volume counts, so check each against its own baseline.
+  const tserverLimitWarnings = getBaselineDiskLimitWarnings(instance, fieldValue ?? null);
+  const masterLimitWarnings: ReturnType<typeof getBaselineDiskLimitWarnings> = masterInstance
+    ? getBaselineDiskLimitWarnings(masterInstance, masterFieldValue ?? null)
+    : {};
 
   const storageType = fieldValue?.storageType;
 
@@ -367,11 +383,48 @@ export const StorageTypeField: FC<StorageTypeFieldProps> = ({
               flexShrink: 0
             })}
           >
-            {t('createUniverseV2.instanceSettings.throughputUnit')}
+            {provider?.code === CloudType.aws
+              ? t('createUniverseV2.instanceSettings.throughputUnitAws')
+              : t('createUniverseV2.instanceSettings.throughputUnit')}
           </Box>
         </Box>
       </Box>
     );
+  };
+
+  const renderBaselineLimitWarnings = (metric: 'iops' | 'throughput', messageKey: string) => {
+    const tserverExceeded = tserverLimitWarnings[metric];
+    const masterExceeded = masterLimitWarnings[metric];
+    const formatMessage = (exceeded: BaselineDiskLimitExceeded) =>
+      t(messageKey, {
+        requested: exceeded.requested,
+        baseline: Math.floor(exceeded.baseline),
+        unit:
+          provider?.code === CloudType.aws
+            ? t('createUniverseV2.instanceSettings.throughputUnitAws')
+            : t('createUniverseV2.instanceSettings.throughputUnit')
+      });
+    const forServer = (server: string, exceeded: BaselineDiskLimitExceeded) =>
+      t('createUniverseV2.instanceSettings.baselineExceededForServer', {
+        server,
+        message: formatMessage(exceeded)
+      });
+
+    const messages: string[] = [];
+    // With master kept the same as TServer, both checks are identical: showing one warning.
+    // Otherwise each server shows its own warning.
+    const sharedExceeded = sameAsTserver ? (tserverExceeded ?? masterExceeded) : undefined;
+    if (sharedExceeded) {
+      messages.push(formatMessage(sharedExceeded));
+    } else if (!sameAsTserver) {
+      if (tserverExceeded) messages.push(forServer(t('universeForm.tserver'), tserverExceeded));
+      if (masterExceeded) messages.push(forServer(t('universeForm.master'), masterExceeded));
+    }
+    return messages.map((message) => (
+      <Box key={message} mt={1} sx={{ maxWidth: 480 }}>
+        <YBHelper variant={YBHelperVariants.WARNING}>{message}</YBHelper>
+      </Box>
+    ));
   };
 
   return (
@@ -380,7 +433,15 @@ export const StorageTypeField: FC<StorageTypeFieldProps> = ({
       {fieldValue?.storageType && (
         <Box>
           {renderDiskIops()}
+          {renderBaselineLimitWarnings(
+            'iops',
+            'createUniverseV2.instanceSettings.baselineIopsExceeded'
+          )}
           {renderThroughput()}
+          {renderBaselineLimitWarnings(
+            'throughput',
+            'createUniverseV2.instanceSettings.baselineThroughputExceeded'
+          )}
         </Box>
       )}
     </Box>
