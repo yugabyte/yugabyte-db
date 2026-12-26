@@ -47,6 +47,7 @@ my %NODES = (
 # Databases a test creates for itself under fixed names, so a run that died
 # before dropping them would make the next run's CREATE DATABASE fail.
 my %TEST_OWN_DBS = (
+	'011_generated.pl' => { sub => ['test_pgc_true'] },
 	'100_bugs.pl' => { pub => ['regress_db'], sub => [ 'd1', 'd2' ] });
 
 # Database the tests connect to, and therefore the one we reset.
@@ -447,8 +448,8 @@ no warnings 'redefine';
 		my ($role, $suffix) = @{ $NODES{$name} };
 		if (_base_connstr($role))
 		{
-			# The extra databases are only reset when a test actually asks for
-			# the node, so single-node tests do not pay for them.
+			# The extra databases are only recreated when a test actually asks
+			# for the node, so single-node tests do not pay for that.
 			_reset_db($role, $TEST_DB . $suffix) if $suffix ne '';
 			return YbExternalNode->new(
 				_base_connstr($role), $name,
