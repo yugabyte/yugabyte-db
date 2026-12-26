@@ -8433,21 +8433,45 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       @Nullable ShellProcessContext shellContext) {
     return doInPrecheckSubTaskGroup(
         "RunNodeCommand",
-        subTaskGroup -> {
-          nodes.stream()
-              .forEach(
-                  n -> {
-                    RunNodeCommand.Params params = new RunNodeCommand.Params();
-                    params.setUniverseUUID(taskParams().getUniverseUUID());
-                    params.nodeName = n.getNodeName();
-                    params.command = command;
-                    params.responseConsumer = response -> responseConsumer.accept(n, response);
-                    params.shellContext = shellContext;
-                    RunNodeCommand task = createTask(RunNodeCommand.class);
-                    task.initialize(params);
-                    subTaskGroup.addSubTask(task);
-                  });
-        });
+        subTaskGroup ->
+            addRunNodeCommandTasks(
+                subTaskGroup, nodes, n -> command, responseConsumer, shellContext));
+  }
+
+  /**
+   * Runs a command on each node in a subtask group of the given name and type, for a command that
+   * is a step of the task rather than a preflight check. The command may differ per node.
+   */
+  protected SubTaskGroup createRunNodeCommandTask(
+      String groupName,
+      SubTaskGroupType subTaskGroupType,
+      Collection<NodeDetails> nodes,
+      Function<NodeDetails, List<String>> command,
+      BiConsumer<NodeDetails, ShellResponse> responseConsumer,
+      @Nullable ShellProcessContext shellContext) {
+    SubTaskGroup subTaskGroup = createSubTaskGroup(groupName, subTaskGroupType);
+    addRunNodeCommandTasks(subTaskGroup, nodes, command, responseConsumer, shellContext);
+    getRunnableTask().addSubTaskGroup(subTaskGroup);
+    return subTaskGroup;
+  }
+
+  private void addRunNodeCommandTasks(
+      SubTaskGroup subTaskGroup,
+      Collection<NodeDetails> nodes,
+      Function<NodeDetails, List<String>> command,
+      BiConsumer<NodeDetails, ShellResponse> responseConsumer,
+      @Nullable ShellProcessContext shellContext) {
+    for (NodeDetails node : nodes) {
+      RunNodeCommand.Params params = new RunNodeCommand.Params();
+      params.setUniverseUUID(taskParams().getUniverseUUID());
+      params.nodeName = node.getNodeName();
+      params.command = command.apply(node);
+      params.responseConsumer = response -> responseConsumer.accept(node, response);
+      params.shellContext = shellContext;
+      RunNodeCommand task = createTask(RunNodeCommand.class);
+      task.initialize(params);
+      subTaskGroup.addSubTask(task);
+    }
   }
 
   // Start Schedule backup methods
