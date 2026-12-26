@@ -1810,8 +1810,12 @@ Status PgDocReadOp::ResetPgsqlOps() {
   result_stream_ = nullptr;
   // Request cleanup for recycling like in ResetInactivePgsqlOps isn't sufficient here
   pgsql_ops_.clear();
+  // The next range clones its ops again. Clones on the template op's arena would stay until the
+  // statement ends, one set per range, so every path clones onto pgsql_op_arena_ from here on.
   if (pgsql_op_arena_) {
     pgsql_op_arena_->Reset(ResetMode::kKeepLast);
+  } else {
+    pgsql_op_arena_ = SharedThreadSafeArena();
   }
   if (hash_permutations_) {
     hash_permutations_->Reset();
