@@ -4309,5 +4309,40 @@ TEST_F_EX(
   ASSERT_EQ(ASSERT_RESULT(restored_conn.FetchAllAsString(kServerQuery)), expected);
 }
 
+// A view over read_parquet() subscripts duckdb.row (r['col']). During the
+// ysql_dump --include-yb-metadata restore, binary_upgrade_create_empty_extension
+// inserts the pg_extension row before the extension's types exist; if planner_hook
+// fires in that window, pg_duckdb's metadata cache can be populated with
+// cache.unresolved_type_oid = InvalidOid, and the NAMESPACENAME callback does not
+// fire on later CREATE TYPE, leaving the cache stale. The restore then fails
+// parsing the CREATE VIEW with "cannot subscript type duckdb.\"row\" because it
+// does not support subscripting" (DB-27104). The read_parquet path never needs to
+// exist here: CREATE VIEW only parses the SELECT, it does not execute read_parquet.
+TEST_F_EX(
+    YBBackupTest, YB_DISABLE_TEST_IN_SANITIZERS(PgDuckdbViewOverLakeReadRestore),
+    YBBackupTestPgDuckdb) {
+  auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION pg_duckdb"));
+  ASSERT_OK(conn.Execute(
+      "CREATE VIEW v_probe AS "
+      "SELECT r['id']::int AS id "
+      "FROM read_parquet('/tmp/does-not-exist.parquet') r"));
+
+  const std::string kViewQuery =
+      "SELECT pg_get_viewdef('public.v_probe'::regclass, true)";
+  const auto expected = ASSERT_RESULT(conn.FetchAllAsString(kViewQuery));
+
+  const std::string backup_dir = GetTempDir("backup");
+  ASSERT_OK(RunBackupCommand(
+      {"--backup_location", backup_dir, "--keyspace", "ysql.yugabyte", "create"}));
+  const std::string restored_db_name{"restored_pgd_view_db"};
+  ASSERT_OK(RunBackupCommand(
+      {"--backup_location", backup_dir, "--keyspace", Format("ysql.$0", restored_db_name),
+       "restore"}));
+
+  auto restored_conn = ASSERT_RESULT(cluster_->ConnectToDB(restored_db_name));
+  ASSERT_EQ(ASSERT_RESULT(restored_conn.FetchAllAsString(kViewQuery)), expected);
+}
+
 }  // namespace tools
 }  // namespace yb
