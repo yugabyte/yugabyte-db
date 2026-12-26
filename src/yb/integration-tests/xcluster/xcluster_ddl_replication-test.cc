@@ -4827,6 +4827,44 @@ TEST_F(XClusterDDLReplicationTest, TruncateTable) {
   ASSERT_OK(verify_data());
 }
 
+// The target replays a TRUNCATE without firing its triggers: what they wrote on the source arrives
+// through replication.
+TEST_F(XClusterDDLReplicationTest, TruncateTableTriggers) {
+  ASSERT_OK(SetUpClustersAndReplication());
+
+  ASSERT_OK(producer_conn_->Execute("CREATE TABLE tbl1(id int PRIMARY KEY)"));
+  ASSERT_OK(producer_conn_->Execute("CREATE TABLE tbl2(id int PRIMARY KEY)"));
+  ASSERT_OK(producer_conn_->Execute(
+      "CREATE FUNCTION clear_tbl2() RETURNS trigger LANGUAGE plpgsql AS "
+      "$$ BEGIN DELETE FROM tbl2; RETURN NULL; END $$"));
+  ASSERT_OK(producer_conn_->Execute(
+      "CREATE TRIGGER before_truncate BEFORE TRUNCATE ON tbl1 "
+      "FOR EACH STATEMENT EXECUTE FUNCTION clear_tbl2()"));
+  ASSERT_OK(producer_conn_->Execute(
+      "CREATE TRIGGER after_truncate AFTER TRUNCATE ON tbl1 "
+      "FOR EACH STATEMENT EXECUTE FUNCTION clear_tbl2()"));
+  // Replication applies writes without firing triggers, so not even an ENABLE ALWAYS one fires.
+  ASSERT_OK(producer_conn_->Execute("ALTER TABLE tbl1 ENABLE ALWAYS TRIGGER after_truncate"));
+  ASSERT_OK(producer_conn_->Execute("INSERT INTO tbl1 VALUES (generate_series(1, 10))"));
+  ASSERT_OK(producer_conn_->Execute("INSERT INTO tbl2 VALUES (generate_series(1, 10))"));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  // Hold back the replay until the target has applied the rows written after the TRUNCATE, which a
+  // trigger fired by the replay would delete.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_at_start) = true;
+  ASSERT_OK(producer_conn_->Execute("TRUNCATE TABLE tbl1"));
+  ASSERT_OK(producer_conn_->Execute("INSERT INTO tbl2 VALUES (generate_series(11, 20))"));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNowWithoutDDLQueue());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_at_start) = false;
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  // On both sides tbl1 is empty, and tbl2 has only the 10 rows written after the TRUNCATE: the
+  // source's triggers deleted the first 10, and the replay deleted none.
+  const auto row_counts = "SELECT (SELECT count(*) FROM tbl1), (SELECT count(*) FROM tbl2)";
+  ASSERT_EQ(ASSERT_RESULT(producer_conn_->FetchRowAsString(row_counts)), "0, 10");
+  ASSERT_EQ(ASSERT_RESULT(consumer_conn_->FetchRowAsString(row_counts)), "0, 10");
+}
+
 // A rewrite of a colocated table writes tombstones for its old indexes. They replicate to the
 // target, which also replays the rewrite and writes its own.
 TEST_F(XClusterDDLReplicationTest, RewriteColocatedTableWithIndex) {
