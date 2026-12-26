@@ -9,6 +9,7 @@ import {
   CUSTOM_COLLECTION_FLAGS,
   CustomCollectionComponent,
   CustomCollectionFlags,
+  getAlwaysIncludedComponents,
   getAvailableCategories,
   getCategoryComponents,
   PG_AUDIT_LOGS,
@@ -47,7 +48,9 @@ export const getSelectedComponents = (
             : [])
         ]
       : values.customComponents;
-  return Array.from(new Set(selected)).filter((component) => available.has(component));
+  return Array.from(new Set([...selected, ...getAlwaysIncludedComponents(context)])).filter(
+    (component) => available.has(component)
+  );
 };
 
 const DEFAULT_SETTINGS = getDefaultFormValues([]);
