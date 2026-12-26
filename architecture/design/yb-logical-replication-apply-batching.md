@@ -326,7 +326,8 @@ in between.
 **Local writers.** A row the lookup found needs no lock step: under REPEATABLE READ a local
 write to it after the batch's read point fails the batch's write, and the batch is retried. A
 row the lookup did not find is never written, so a local insert committed after the read point
-goes unnoticed and the change is skipped as missing. Upstream at READ COMMITTED has the same
+goes unnoticed and the change is skipped as missing, except where YB's read restart catches an
+insert within `max_clock_skew_usec` of the read point. Upstream at READ COMMITTED has the same
 race, for a local insert committed just after its lookup; phases 1 and 2 widen it to the
 transaction's and the batch's age, and the window does not widen it further. See the
 [semantics write-up](yb-logical-replication-apply-batching-semantics.md#missed-rows-after-the-read-point).

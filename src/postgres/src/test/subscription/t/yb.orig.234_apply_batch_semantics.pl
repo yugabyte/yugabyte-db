@@ -422,59 +422,103 @@ sleep(1);
 
 # --- A local session inserts the rows a batch then updates and deletes, after
 # the batch's read point.  Upstream's lookup sees the latest committed row and
-# applies both.  The batch's lookups do not see them.  The outcome turns on
-# whether the batch has read from tab_ix before the local insert, as an earlier
-# change of the batch to the same table would (an UPDATE of row 9 in the gate's
-# transaction): YB raises "Restart read required" when a transaction first
-# reads a tablet after a newer write landed there, and the batch is applied
-# again in batches from one transaction, ending as upstream; but it serves its
-# old read point without error from a tablet it has already read, and both
-# changes are skipped as update_missing and delete_missing, as an unbatched
-# transaction at that read point would skip them.
+# applies both.  The batch's lookups do not see them.  If the batch first reads
+# tab_ix after the insert, and the insert committed within max_clock_skew_usec
+# (500 ms by default) after the read point, YB cannot tell whether the insert
+# came first and raises "Restart read required": the batch is applied again in
+# batches from one transaction, ending as upstream.  A later insert, or one
+# into a tablet the batch has already read, as an earlier change of the batch
+# to the same table would (an UPDATE of row 9 in the gate's transaction), is
+# not seen and raises nothing: both changes are skipped as update_missing and
+# delete_missing, as an unbatched transaction at that read point would skip
+# them.
 $node_publisher->safe_psql('postgres', 'INSERT INTO tab_ix VALUES (10, 0), (11, 0)');
 $node_publisher->wait_for_catchup($sub);
 sub_query('DELETE FROM tab_ix WHERE id IN (10, 11)');
-for my $case ([ 1, 0 ], [ 5, 1 ])
+
+# Apply an UPDATE of row $id and a DELETE of the next one in a batch, after a
+# local session inserted both rows $delay seconds after the batch reached the
+# gate.  The session waits for the gate inside the server, since polling with
+# a new psql takes longer than the clock skew window.  Returns what tab_ix then
+# holds, the log, whether the worker was restarted, and an upper bound for the
+# time from the batch's read point to the insert's commit.
+sub insert_during_batch
 {
-	my ($id, $touched) = @$case;
+	my ($id, $touched, $delay) = @_;
 	my $id2 = $id + 1;
-	$offset = -s $node_subscriber->logfile;
-	$pid = publish_backlog(qq{
+	my $offset = -s $node_subscriber->logfile;
+	my $session = $node_subscriber->background_psql('postgres');
+	$session->query_until(qr/armed/, qq{
+\\echo armed
+DO \$\$
+DECLARE started timestamptz;
+BEGIN
+	FOR i IN 1 .. 12000 LOOP
+		PERFORM pg_stat_clear_snapshot();
+		SELECT xact_start INTO started FROM pg_stat_get_activity(NULL)
+		  WHERE wait_event = 'PgSleep' AND pid <> pg_backend_pid() AND pid IN
+			(SELECT pid FROM pg_stat_get_subscription(NULL));
+		EXIT WHEN started IS NOT NULL;
+		PERFORM pg_sleep(0.005);
+	END LOOP;
+	PERFORM set_config('tap.batch_start', started::text, false);
+	PERFORM pg_sleep($delay);
+END \$\$;
+INSERT INTO tab_ix VALUES ($id, 5), ($id2, 5);
+SELECT set_config('tap.gap', extract(epoch FROM clock_timestamp() -
+	current_setting('tap.batch_start')::timestamptz)::text, false) \\g /dev/null
+});
+	my $worker = publish_backlog(qq{
 		UPDATE tab_ix SET v = 50 WHERE id = $id;
 		DELETE FROM tab_ix WHERE id = $id2;
 	}, 4, $touched ? "UPDATE tab_ix SET v = v + 1 WHERE id = 9;" : '');
-	wait_in_gate();
-	sub_query("INSERT INTO tab_ix VALUES ($id, 5), ($id2, 5)");
+	my $gap = $session->query("SELECT current_setting('tap.gap')");
+	$session->quit;
 	$node_publisher->wait_for_catchup($sub);
 	my $got = sub_query("SELECT coalesce(string_agg(id || ':' || v, ',' ORDER BY id), '') "
 		  . "FROM tab_ix WHERE id IN ($id, $id2)");
-	my $label = "tablet read first $touched";
 	my $log = $node_subscriber->log_content($offset);
-	if ($touched)
+	diag("tablet read first $touched, insert at most $gap s after the read point: tab_ix rows $got; "
+		  . 'batch fallback: '
+		  . ($log =~ /(will apply the transactions after \S+ again, in batches from one transaction)/ ? $1 : 'none'));
+	return ($got, $log, worker_pid() ne $worker, $gap);
+}
+
+SKIP:
+{
+	my ($id, $got, $log, $restarted, $gap);
+	# A busy machine can delay the insert past the window: try other rows.
+	for (1, 3, 7)
 	{
-		TODO:
-		{
-			local $TODO = 'batching: lookups read at the batch read point, missing local inserts';
-			is($got, "$id:50",
-				"$label: an UPDATE and a DELETE apply to rows a local session inserted first");
-		}
-		is($got, "$id:5,$id2:5", "$label: the UPDATE and the DELETE are skipped");
-		like($log, qr/conflict=update_missing/, "$label: the UPDATE is logged as update_missing");
-		like($log, qr/conflict=delete_missing/, "$label: the DELETE is logged as delete_missing");
-		is(worker_pid(), $pid, "$label: without a worker restart");
+		$id = $_;
+		($got, $log, $restarted, $gap) = insert_during_batch($id, 0, 0);
+		last if $gap < 0.5;
 	}
-	else
+	skip "the local insert came $gap s after the read point, past the clock skew window", 2
+	  if $gap >= 0.5;
+	is($got, "$id:50",
+		'early insert: an UPDATE and a DELETE apply to rows a local session inserted first');
+	TODO:
 	{
+		local $TODO = 'batching: lookups read at the batch read point, missing local inserts';
+		ok(!$restarted, 'early insert: without a worker restart');
+	}
+}
+for my $case ([ 'late insert', 10, 0, 1.5 ], [ 'tablet read first', 5, 1, 0 ])
+{
+	my ($label, $id, $touched, $delay) = @$case;
+	my $id2 = $id + 1;
+	my ($got, $log, $restarted) = insert_during_batch($id, $touched, $delay);
+	TODO:
+	{
+		local $TODO = 'batching: lookups read at the batch read point, missing local inserts';
 		is($got, "$id:50",
 			"$label: an UPDATE and a DELETE apply to rows a local session inserted first");
-		TODO:
-		{
-			local $TODO = 'batching: lookups read at the batch read point, missing local inserts';
-			is(worker_pid(), $pid, "$label: without a worker restart");
-		}
 	}
-	diag("$label: tab_ix rows $got; batch fallback: "
-		  . ($log =~ /(will apply the transactions after \S+ again, in batches from one transaction)/ ? $1 : 'none'));
+	is($got, "$id:5,$id2:5", "$label: the UPDATE and the DELETE are skipped");
+	like($log, qr/conflict=update_missing/, "$label: the UPDATE is logged as update_missing");
+	like($log, qr/conflict=delete_missing/, "$label: the DELETE is logged as delete_missing");
+	ok(!$restarted, "$label: without a worker restart");
 }
 
 # --- The same ten single-row transactions from a live publisher, each
