@@ -672,21 +672,38 @@ SetTransactionSnapshot(Snapshot sourcesnap, VirtualTransactionId *sourcevxid,
 
 	/*
 	 * Now copy appropriate fields from the source snapshot.
+	 *
+	 * YB: An xid is meaningful only on the node that assigned it, so a snapshot
+	 * imported from another node must not blindly copy over its xids. This
+	 * function is invoked in two contexts:
+	 *  - In parallel workers, where the worker runs on the same node as its
+	 *    leader. In this case, it is safe to copy the xids in the leader's
+	 *    snapshot. This case is identified by `sourceproc != NULL`.
+	 *  - When importing a transaction snapshot (SET TRANSACTION SNAPSHOT ...).
+	 *    We don't know which node the snapshot may have originated on, so keep
+	 *    the xids that GetSnapshotData just computed. This has the effect that
+	 *    the importing session's (this session) xids are used to determine
+	 *    tuple visibility in temp tables. Note that this differs from
+	 *    PostgreSQL's semantics where the exported snapshot determines tuple
+	 *    visibility.
 	 */
-	CurrentSnapshot->xmin = sourcesnap->xmin;
-	CurrentSnapshot->xmax = sourcesnap->xmax;
-	CurrentSnapshot->xcnt = sourcesnap->xcnt;
-	Assert(sourcesnap->xcnt <= GetMaxSnapshotXidCount());
-	if (sourcesnap->xcnt > 0)
-		memcpy(CurrentSnapshot->xip, sourcesnap->xip,
-			   sourcesnap->xcnt * sizeof(TransactionId));
-	CurrentSnapshot->subxcnt = sourcesnap->subxcnt;
-	Assert(sourcesnap->subxcnt <= GetMaxSnapshotSubxidCount());
-	if (sourcesnap->subxcnt > 0)
-		memcpy(CurrentSnapshot->subxip, sourcesnap->subxip,
-			   sourcesnap->subxcnt * sizeof(TransactionId));
-	CurrentSnapshot->suboverflowed = sourcesnap->suboverflowed;
-	CurrentSnapshot->takenDuringRecovery = sourcesnap->takenDuringRecovery;
+	if (!IsYugaByteEnabled() || sourceproc != NULL)
+	{
+		CurrentSnapshot->xmin = sourcesnap->xmin;
+		CurrentSnapshot->xmax = sourcesnap->xmax;
+		CurrentSnapshot->xcnt = sourcesnap->xcnt;
+		Assert(sourcesnap->xcnt <= GetMaxSnapshotXidCount());
+		if (sourcesnap->xcnt > 0)
+			memcpy(CurrentSnapshot->xip, sourcesnap->xip,
+				   sourcesnap->xcnt * sizeof(TransactionId));
+		CurrentSnapshot->subxcnt = sourcesnap->subxcnt;
+		Assert(sourcesnap->subxcnt <= GetMaxSnapshotSubxidCount());
+		if (sourcesnap->subxcnt > 0)
+			memcpy(CurrentSnapshot->subxip, sourcesnap->subxip,
+				   sourcesnap->subxcnt * sizeof(TransactionId));
+		CurrentSnapshot->suboverflowed = sourcesnap->suboverflowed;
+		CurrentSnapshot->takenDuringRecovery = sourcesnap->takenDuringRecovery;
+	}							/* !IsYugaByteEnabled() || sourceproc != NULL */
 	/* NB: curcid should NOT be copied, it's a local matter */
 
 	CurrentSnapshot->snapXactCompletionCount = 0;

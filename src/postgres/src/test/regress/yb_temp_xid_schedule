@@ -1,0 +1,8 @@
+# src/test/regress/yb_temp_xid_schedule
+#
+####################################################################################################
+# Tests for PG xids and temp tables.  TestPgRegressTempXid runs them with transactional DDL on and
+# TestPgRegressTempXidLegacyDdl with it off.
+####################################################################################################
+
+test: yb.orig.temp_xid

@@ -79,7 +79,6 @@
 #include "utils/syscache.h"
 
 /* YB includes */
-#include "access/xact.h"
 #include "optimizer/ybplan.h"
 #include "pg_yb_utils.h"
 
@@ -507,9 +506,6 @@ CompleteCachedPlan(CachedPlanSource *plansource,
 	plansource->parserSetupArg = parserSetupArg;
 	plansource->cursor_options = cursor_options;
 	plansource->fixed_result = fixed_result;
-
-	/* YB: If the planner txn uses a pg relation, so will the execution txn */
-	plansource->yb_plan_references_pg_rel = YbCurrentTxnUsesTempRel();
 
 	/*
 	 * Also save the result tuple descriptor.  PlanCacheComputeResultDesc may
@@ -1473,13 +1469,6 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 
 	/* Make sure the querytree list is valid and we have parse-time locks */
 	qlist = RevalidateCachedQuery(plansource, queryEnv);
-
-	/*
-	 * YB: If the planner found a pg relation in this plan, set the appropriate
-	 * flag for the execution txn.
-	 */
-	if (plansource->yb_plan_references_pg_rel)
-		YbSetTxnUsesTempRel();
 
 	/* Decide whether to use a custom plan */
 	customplan = choose_custom_plan(plansource, boundParams);

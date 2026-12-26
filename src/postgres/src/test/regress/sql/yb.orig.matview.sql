@@ -11,11 +11,11 @@ INSERT INTO t_simple (SELECT i FROM generate_series(1, 10) AS i);
 -- XIDs generated.
 CREATE MATERIALIZED VIEW mv_xid_test AS (SELECT * FROM t_simple);
 CREATE UNIQUE INDEX ON mv_xid_test (k);
-SELECT age('3'::xid);
+SELECT age('4'::xid);
 REFRESH MATERIALIZED VIEW CONCURRENTLY mv_xid_test;
-SELECT age('3'::xid);
+SELECT age('4'::xid);
 REFRESH MATERIALIZED VIEW mv_xid_test;
-SELECT age('3'::xid);
+SELECT age('4'::xid);
 -- A few variations of the above test.
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 REFRESH MATERIALIZED VIEW mv_xid_test;
@@ -23,7 +23,7 @@ INSERT INTO t_simple VALUES (11), (12);
 REFRESH MATERIALIZED VIEW CONCURRENTLY mv_xid_test;
 SELECT COUNT(*) FROM mv_xid_test;
 COMMIT;
-SELECT age('3'::xid);
+SELECT age('4'::xid);
 
 BEGIN ISOLATION LEVEL READ COMMITTED;
 REFRESH MATERIALIZED VIEW CONCURRENTLY mv_xid_test;
@@ -35,7 +35,7 @@ COMMIT;
 -- the matview is run as a sub-transaction. So, an additional XID is assigned to
 -- its parent. In release builds where Read Committed isolation is disabled, the
 -- XID should increase by 1.
-SELECT age('3'::xid);
+SELECT age('4'::xid);
 
 CREATE TABLE test_yb (col int);
 INSERT INTO test_yb VALUES (null);
