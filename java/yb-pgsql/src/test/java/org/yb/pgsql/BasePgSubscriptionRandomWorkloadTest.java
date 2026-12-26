@@ -159,9 +159,14 @@ public abstract class BasePgSubscriptionRandomWorkloadTest
       } finally {
         // Also on a timeout, so the side task does not run on into teardown.
         roundDone.set(true);
+        if (side != null) {
+          side.join(ROUND_TIMEOUT_MS);
+        }
       }
       if (side != null) {
-        side.join();
+        if (side.isAlive()) {
+          fail("round " + round + ": the side task did not finish");
+        }
         if (sideFailure.get() != null) {
           throw new RuntimeException("round " + round + ": the side task failed",
                                      sideFailure.get());
@@ -367,7 +372,9 @@ public abstract class BasePgSubscriptionRandomWorkloadTest
         if (!"23505".equals(state) && !"23503".equals(state)) {
           throw e;
         }
+        // ROLLBACK TO keeps the savepoint.
         stmt.execute("ROLLBACK TO SAVEPOINT g");
+        stmt.execute("RELEASE SAVEPOINT g");
       }
     }
   }
