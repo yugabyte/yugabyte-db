@@ -130,6 +130,7 @@
 #include "catalog/index.h"
 #include "catalog/partition.h"
 #include "catalog/pg_inherits.h"
+#include "commands/tablecmds.h"
 #include "commands/yb_cmds.h"
 #include "pg_yb_utils.h"
 #include "utils/fmgroids.h"
@@ -2088,23 +2089,7 @@ YbRemovePartialCopy(void)
 			continue;
 		}
 
-		if (YbUseUnsafeTruncate(rel) != YB_SAFE_TRUNCATE)
-			YbUnsafeTruncate(rel);
-		else
-		{
-			ReindexParams reindex_params = {0};
-
-			RelationSetNewRelfilenumber(rel, rel->rd_rel->relpersistence,
-										true /* yb_copy_split_options */ ,
-										NULL /* preserved_index_split_options */ );
-			reindex_relation(NULL, RelationGetRelid(rel),
-							 REINDEX_REL_PROCESS_TOAST,
-							 &reindex_params,
-							 true /* is_yb_table_rewrite */ ,
-							 true /* yb_copy_split_options */ ,
-							 NIL /* changedIndexNames */ ,
-							 NIL /* changedIndexSplitOpts */ );
-		}
+		YbTruncateRelation(rel, true /* copy_split_options */ );
 		pgstat_count_truncate(rel);
 		table_close(rel, NoLock);
 	}

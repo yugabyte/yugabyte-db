@@ -110,4 +110,7 @@ extern void RangeVarCallbackOwnsRelation(const RangeVar *relation,
 extern bool PartConstraintImpliedByRelConstraint(Relation scanrel,
 												 List *partConstraint);
 
+/* YB declarations */
+extern void YbTruncateRelation(Relation rel, bool copy_split_options);
+
 #endif							/* TABLECMDS_H */
