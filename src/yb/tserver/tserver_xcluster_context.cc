@@ -148,7 +148,25 @@ void TserverXClusterContext::UpdateSafeTimeMap(
 
 void TserverXClusterContext::UpdateCdcSafeTimeMap(
     const XClusterNamespaceToSafeTimePBMap& safe_time_map) {
-  cdc_safe_time_map_.Update(safe_time_map);
+  std::lock_guard l(cdc_safe_times_mutex_);
+  // A new master leader starts from the CDC safe times it persisted, which can be behind the ones
+  // handed out before. Those are still CDC safe times: what is in the CDC table stays there.
+  // 0 is a database the master has not computed a CDC safe time for yet.
+  XClusterNamespaceToSafeTimePBMap safe_times;
+  for (const auto& [namespace_id, safe_time] : safe_time_map) {
+    const auto it = cdc_safe_times_.find(namespace_id);
+    const auto value = it != cdc_safe_times_.end() ? std::max(safe_time, it->second) : safe_time;
+    if (value != 0) {
+      safe_times[namespace_id] = value;
+    }
+  }
+  cdc_safe_times_ = safe_times;
+  cdc_safe_time_map_.Update(safe_times);
+}
+
+XClusterNamespaceToSafeTimePBMap TserverXClusterContext::GetCdcSafeTimes() const {
+  std::lock_guard l(cdc_safe_times_mutex_);
+  return cdc_safe_times_;
 }
 
 void TserverXClusterContext::UpdateXClusterGuardedLease(MonoTime lease_expiration_time) {

@@ -19,7 +19,7 @@
 
 #include "yb/integration-tests/cdcsdk_cdc_table_test_base.h"
 
-#include "yb/master/xcluster/xcluster_manager.h"
+#include "yb/master/cdcsdk_manager.h"
 
 #include "yb/tserver/pg_client.proxy.h"
 
@@ -58,12 +58,10 @@ class CDCSDKCdcTableSafeTimeTest : public CDCSDKCdcTableTest {
     return resp.safe_time() ? HybridTime(resp.safe_time()) : HybridTime::kInvalid;
   }
 
-  // The CDC safe time of the database that the master leader has persisted. Invalid if it has
-  // none.
+  // The CDC safe time of the database that the master leader hands out. Invalid if it has none.
   Result<HybridTime> MasterCdcSafeTime(PgOid database_oid) {
-    const auto safe_times = VERIFY_RESULT(LeaderCatalogManager())
-                                ->GetXClusterManagerImpl()
-                                ->GetCdcNamespaceToSafeTimeMap();
+    const auto safe_times =
+        VERIFY_RESULT(LeaderCatalogManager())->GetCdcsdkManagerImpl().GetCdcSafeTimes();
     const auto it = safe_times.find(GetPgsqlNamespaceId(database_oid));
     return it == safe_times.end() ? HybridTime::kInvalid : it->second;
   }

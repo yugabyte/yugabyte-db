@@ -285,6 +285,7 @@ DEFINE_RUNTIME_uint32(ysql_stale_catalog_version_random_extra_seconds, 150,
 DECLARE_uint32(ysql_max_invalidation_message_queue_size);
 
 DECLARE_bool(enable_pg_cron);
+DECLARE_bool(TEST_cdcsdk_enable_cdc_table);
 
 DEFINE_test_flag(bool, enable_pg_client_mock, false, "Enable mocking of PgClient service in tests");
 
@@ -2800,7 +2801,9 @@ void TabletServer::ApplyXClusterGuardedInfoIfNewer(const XClusterGuardedInfoPB& 
 Status TabletServer::XClusterHandleMasterHeartbeatResponse(
     const master::TSHeartbeatResponsePB& resp, MonoTime lease_expiration_time) {
   xcluster_context_->UpdateSafeTimeMap(resp.xcluster_namespace_to_safe_time());
-  xcluster_context_->UpdateCdcSafeTimeMap(resp.cdc_namespace_to_safe_time());
+  if (resp.cdc_namespace_to_safe_time_complete()) {
+    xcluster_context_->UpdateCdcSafeTimeMap(resp.cdc_namespace_to_safe_time());
+  }
   // A master with auto flag skip_fields_moved_to_xcluster_guarded_info off sends both the
   // deprecated fields and xcluster_guarded_info; prefer the latter.  See TryHeartbeat.
   if (!resp.has_xcluster_guarded_info() && !FLAGS_skip_fields_moved_to_xcluster_guarded_info) {
@@ -2851,6 +2854,12 @@ Status TabletServer::XClusterHandleMasterHeartbeatResponse(
   }
   if (resp.has_cdc_table_catalog_safe_times() && xcluster_consumer) {
     xcluster_consumer->HandleCdcTableCatalogSafeTimes(resp.cdc_table_catalog_safe_times());
+  }
+  if (xcluster_consumer) {
+    xcluster_consumer->HandleCdcTableSafeTimeAck(
+        resp.has_cdc_table_safe_time_acked_cover_seqno()
+            ? std::make_optional(resp.cdc_table_safe_time_acked_cover_seqno())
+            : std::nullopt);
   }
 
   // Check whether the cluster is a producer of a CDC stream.
@@ -2923,6 +2932,22 @@ void TabletServer::FillCdcTableSplitReports(master::TSHeartbeatRequestPB* req) c
   if (auto* xcluster_consumer = GetXClusterConsumer()) {
     xcluster_consumer->FillCdcTableSplitReports(req->mutable_cdc_table_split_reports());
   }
+}
+
+void TabletServer::FillCdcTableSafeTimeReport(master::TSHeartbeatRequestPB* req) const {
+  req->clear_cdc_table_safe_time_report();
+  if (!FLAGS_TEST_cdcsdk_enable_cdc_table) {
+    return;
+  }
+  auto* report = req->mutable_cdc_table_safe_time_report();
+  // The consumer is created with the first registry: a tserver without one has no pollers, and
+  // reports that it covers no tablets.
+  if (auto* xcluster_consumer = GetXClusterConsumer()) {
+    xcluster_consumer->FillCdcTableSafeTimeReport(report);
+  } else {
+    report->set_has_tablets(true);
+  }
+  *report->mutable_namespace_safe_times() = xcluster_context_->GetCdcSafeTimes();
 }
 
 Result<uint32_t> TabletServer::XClusterConfigVersion() const {

@@ -447,8 +447,8 @@ void CdcTablePoller::ChangesApplied(const XClusterOutputClientResponse& response
   // The CDC service has returned every change of this tablet that commits up to this time, since
   // it skips the changes that commit up to the safe time of the next request. All of them are in
   // the CDC table now. A transaction that is returned in parts does not move the time past its
-  // commit time before its last part. The consumer publishes the time, see
-  // XClusterConsumer::PublishXClusterSafeTime.
+  // commit time before its last part. The consumer reports the time to the master, see
+  // XClusterConsumer::FillCdcTableSafeTimeReport.
   if (next_request_->safe_hybrid_time > 0) {
     UpdateSafeTime(HybridTime(static_cast<uint64_t>(next_request_->safe_hybrid_time)));
   }

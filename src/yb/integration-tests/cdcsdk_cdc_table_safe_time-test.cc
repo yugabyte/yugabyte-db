@@ -13,10 +13,16 @@
 // Layer 2 of the CDC table: the CDC safe time. Every change that commits at or below the CDC
 // safe time that a tserver hands out is in pg_yb_cdc_changes by then.
 
+#include "yb/client/yb_table_name.h"
+
 #include "yb/integration-tests/cdcsdk_cdc_table_safe_time_test_base.h"
+
+#include "yb/master/catalog_entity_info.h"
+#include "yb/master/catalog_manager.h"
 
 DECLARE_uint64(cdc_max_stream_intent_records);
 DECLARE_bool(TEST_cdcsdk_skip_cdc_table_registry_refresh);
+DECLARE_int32(cdc_table_safe_time_persist_interval_secs);
 
 namespace yb::cdc {
 
@@ -158,8 +164,9 @@ TEST_F(CDCSDKCdcTableSafeTimeTest, SafeTimeHeldByTransactionReturnedInParts) {
   ASSERT_GT(changes_up_to.size(), 2);
 }
 
-// The master persists the CDC safe time, and a new master leader must not compute it before it
-// knows which tablets are polled: it would find none, and drop the safe time.
+// A new master leader must not compute the CDC safe time before it knows which tablets are polled:
+// it would find them all covered by no report at all. Until then it hands out none, and the
+// tservers keep the ones they have.
 TEST_F(CDCSDKCdcTableSafeTimeTest, SafeTimeAcrossMasterRestart) {
   auto conn = ASSERT_RESULT(SetUpPublishedTable());
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
@@ -168,8 +175,8 @@ TEST_F(CDCSDKCdcTableSafeTimeTest, SafeTimeAcrossMasterRestart) {
   const auto safe_time_before = ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
   ASSERT_EQ(ASSERT_RESULT(CountChangesUpTo(conn, safe_time_before)), 10);
 
-  // The new leader runs the safe time service while it has not computed the tablets that are
-  // polled.
+  // The new leader takes the reports of the tservers while it has not computed the tablets that
+  // are polled.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_cdc_table_registry_refresh) = true;
   ASSERT_OK(test_cluster()->mini_master()->Restart());
   ASSERT_OK(test_cluster()->WaitForAllTabletServers());
@@ -179,15 +186,57 @@ TEST_F(CDCSDKCdcTableSafeTimeTest, SafeTimeAcrossMasterRestart) {
         if (tserver_index == 0) {
           ASSERT_GE(safe_time, safe_time_before);
         }
-        const auto master_safe_time = ASSERT_RESULT(MasterCdcSafeTime(database_oid));
-        ASSERT_TRUE(master_safe_time.is_valid());
-        ASSERT_GE(master_safe_time, safe_time_before);
+        ASSERT_FALSE(ASSERT_RESULT(MasterCdcSafeTime(database_oid)).is_valid());
       }));
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_cdc_table_registry_refresh) = false;
   ASSERT_OK(conn.Execute("INSERT INTO t1 SELECT i, 'b' FROM generate_series(11, 20) i"));
   const auto safe_time_after = ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
   ASSERT_EQ(ASSERT_RESULT(CountChangesUpTo(conn, safe_time_after)), 20);
+  ASSERT_GE(ASSERT_RESULT(MasterCdcSafeTime(database_oid)), safe_time_before);
+}
+
+// The master leader persists the CDC safe time of the database with the internal stream, and a new
+// leader starts from it. The pollers send their safe times in the heartbeat, so a universe without
+// xCluster has no xCluster safe time table.
+TEST_F(CDCSDKCdcTableSafeTimeTest, PersistedSafeTime) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_table_safe_time_persist_interval_secs) = 1;
+  auto conn = ASSERT_RESULT(SetUpPublishedTable());
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 SELECT i, 'a' FROM generate_series(1, 10) i"));
+  const auto safe_time = ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+
+  // Of the internal stream of the database. Every database has one.
+  const auto persisted_safe_time = [this, database_oid]() -> Result<HybridTime> {
+    auto& catalog_manager = *VERIFY_RESULT(LeaderCatalogManager());
+    for (const auto& stream_id : catalog_manager.GetAllXReplStreamIds()) {
+      const auto stream = VERIFY_RESULT(catalog_manager.GetXReplStreamInfo(stream_id));
+      auto l = stream->LockForRead();
+      if (l->pb.cdc_table_internal_stream() && !l->started_deleting() &&
+          l->namespace_id() == GetPgsqlNamespaceId(database_oid)) {
+        return HybridTime(l->pb.cdc_table_safe_time());
+      }
+    }
+    return STATUS(NotFound, "No internal stream");
+  };
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> { return VERIFY_RESULT(persisted_safe_time()) >= safe_time; },
+      kTimeout, "Wait for the CDC safe time to be persisted"));
+
+  // The persisted time is what the new leader starts from: it only computes a later one once it
+  // has the tablets of every tserver.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_table_safe_time_persist_interval_secs) = 3600;
+  ASSERT_OK(test_cluster()->mini_master()->Restart());
+  ASSERT_OK(test_cluster()->WaitForAllTabletServers());
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> {
+        return VERIFY_RESULT(MasterCdcSafeTime(database_oid)).is_valid();
+      },
+      kTimeout, "Wait for the new master leader to hand out a CDC safe time"));
+  ASSERT_GE(ASSERT_RESULT(MasterCdcSafeTime(database_oid)), safe_time);
+
+  ASSERT_FALSE(ASSERT_RESULT(test_client()->TableExists(client::YBTableName(
+      YQL_DATABASE_CQL, master::kSystemNamespaceName, master::kXClusterSafeTimeTableName))));
 }
 
 // A tserver that restarts has no CDC safe time until the master sends it one, and the pollers that

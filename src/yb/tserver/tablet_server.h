@@ -443,6 +443,8 @@ class TabletServer : public DbServerBase, public TabletServerIf {
 
   void FillCdcTableSplitReports(master::TSHeartbeatRequestPB* req) const;
 
+  void FillCdcTableSafeTimeReport(master::TSHeartbeatRequestPB* req) const;
+
   Result<uint32_t> XClusterConfigVersion() const;
 
   Status SetPausedXClusterProducerStreams(
