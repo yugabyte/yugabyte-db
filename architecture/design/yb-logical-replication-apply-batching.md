@@ -28,9 +28,9 @@ Raft replication of its provisional records, so each of these is a full round tr
 | one DELETE, table with n secondary indexes | 1 row read + 1 row write + n index writes, then origin progress + commit |
 
 Turning buffering on is not enough by itself. `begin_replication_step()` runs
-`GetTransactionSnapshot()` for every change. With READ COMMITTED enabled (the release default)
-that takes a new snapshot each time, and `YbResetTransactionReadPoint()` flushes the buffer and
-waits before it does.
+`GetTransactionSnapshot()` for every change. With `yb_enable_read_committed_isolation` on (off by
+default, but yugabyted and YugabyteDB Anywhere set it) that takes a new snapshot each time, and
+`YbResetTransactionReadPoint()` flushes the buffer and waits before it does.
 
 ## Design
 
