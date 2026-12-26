@@ -1899,9 +1899,9 @@ TEST_P(PgWaitQueueRF1Test, TestAbortSignalDeliveredOnTxnAbort) {
   // Wait for the blocked request to enter the wait-queue.
   TEST_SYNC_POINT("TestAbortSignalDeliveredOnTxnAbort");
   ASSERT_OK(blocker_conn.RollbackTransaction());
-  // With the flags above, the participant doesn't learn of the abort on its own. It does when the
-  // conflict resolution of the NOWAIT statement looks up the status of the blocker. Whether the
-  // statement itself gets the lock doesn't matter.
+  // With TEST_disable_proactive_txn_cleanup_on_abort set, the rollback doesn't tell the participant
+  // of the abort. The participant learns of it when the conflict resolution of the NOWAIT statement
+  // looks up the status of the blocker. Whether the statement itself gets the lock doesn't matter.
   auto probe_conn = ASSERT_RESULT(Connect());
   ASSERT_OK(probe_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
   WARN_NOT_OK(
