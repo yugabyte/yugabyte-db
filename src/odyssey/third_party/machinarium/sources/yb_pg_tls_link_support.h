@@ -2,8 +2,8 @@
  * YB: Postgres TLS link support for Connection Manager.
  *
  * be-secure-openssl.c is compiled into libmachinarium under YB_CONN_MGR and
- * expects Postgres symbols (GUC storage, AllocateFile, GetConfigOption, …).
- * Conn mgr cannot link the full backend, so those definitions live here.
+ * expects Postgres symbols.  Conn mgr cannot link the full backend, so the GUC
+ * storage is defined here and the functions in yb_pg_tls_functions.c.
  *
  * NOTE: this header contains external-linkage definitions, not just
  * declarations, so it must be included from exactly one translation unit
@@ -106,133 +106,6 @@ static void yb_mm_tls_bind_pg_ssl_globals(mm_tls_t *tls)
 		yb_mm_tls_protocol_to_pg_enum(tls->yb_max_protocol_version);
 }
 
-FILE *AllocateFile(const char *name, const char *mode)
-{
-	return fopen(name, mode);
-}
-
-int FreeFile(FILE *file)
-{
-	return fclose(file);
-}
-
-/*
- * Copy of PostgreSQL be-secure-common.c: run_ssl_passphrase_command().
- * Conn mgr cannot link the entire postgres codebase.
- */
-int run_ssl_passphrase_command(const char *prompt, bool is_server_start,
-			       char *buf, int size)
-{
-	char command[4096];
-	const char *src;
-	size_t n = 0;
-	FILE *fh;
-	size_t len;
-
-	(void)is_server_start;
-	if (size <= 0)
-		return 0;
-	buf[0] = '\0';
-	if (ssl_passphrase_command == NULL || ssl_passphrase_command[0] == '\0')
-		return 0;
-	if (prompt == NULL)
-		prompt = "";
-
-	for (src = ssl_passphrase_command; *src; src++) {
-		if (src[0] == '%' && src[1] == 'p') {
-			size_t plen = strlen(prompt);
-			if (n + plen + 1 > sizeof(command))
-				goto too_long;
-			memcpy(command + n, prompt, plen);
-			n += plen;
-			src++;
-		} else if (src[0] == '%' && src[1] == '%') {
-			if (n + 2 > sizeof(command))
-				goto too_long;
-			command[n++] = '%';
-			src++;
-		} else {
-			if (n + 2 > sizeof(command))
-				goto too_long;
-			command[n++] = *src;
-		}
-	}
-	command[n] = '\0';
-
-	fh = popen(command, "r");
-	if (fh == NULL) {
-		yb_pg_tls_report_error(
-			"could not execute ssl_passphrase_command");
-		return 0;
-	}
-	if (!fgets(buf, size, fh)) {
-		int read_error = ferror(fh);
-
-		memset(buf, 0, (size_t)size);
-		pclose(fh);
-		if (read_error)
-			yb_pg_tls_report_error(
-				"could not read from ssl_passphrase_command");
-		return 0;
-	}
-	if (pclose(fh) != 0) {
-		memset(buf, 0, (size_t)size);
-		yb_pg_tls_report_error("ssl_passphrase_command failed");
-		return 0;
-	}
-
-	len = strlen(buf);
-	while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
-		buf[--len] = '\0';
-	return (int)len;
-
-too_long:
-	yb_pg_tls_report_error("ssl_passphrase_command is too long");
-	return 0;
-}
-
-/*
- * Copy of PostgreSQL be-secure-common.c: check_ssl_key_file_permissions().
- * Conn mgr cannot link the entire postgres codebase.
- */
-bool check_ssl_key_file_permissions(const char *ssl_key_file,
-				    bool isServerStart)
-{
-	struct stat buf;
-
-	(void)isServerStart;
-	if (stat(ssl_key_file, &buf) != 0) {
-		yb_pg_tls_report_error(
-			"could not access private key file \"%s\": %s",
-			ssl_key_file, strerror(errno));
-		return false;
-	}
-	if (!S_ISREG(buf.st_mode)) {
-		yb_pg_tls_report_error(
-			"private key file \"%s\" is not a regular file",
-			ssl_key_file);
-		return false;
-	}
-#if !defined(WIN32) && !defined(__CYGWIN__)
-	if (buf.st_uid != geteuid() && buf.st_uid != 0) {
-		yb_pg_tls_report_error(
-			"private key file \"%s\" must be owned by the database user or root",
-			ssl_key_file);
-		return false;
-	}
-	if ((buf.st_uid == geteuid() && buf.st_mode & (S_IRWXG | S_IRWXO)) ||
-	    (buf.st_uid == 0 && buf.st_mode & (S_IWGRP | S_IXGRP | S_IRWXO))) {
-		yb_pg_tls_report_error(
-			"private key file \"%s\" has group or world access; "
-			"file must have permissions u=rw (0600) or less if owned by the "
-			"database user, or permissions u=rw,g=r (0640) or less if owned by root",
-			ssl_key_file);
-		return false;
-	}
-#endif
-	return true;
-}
-
 /*
  * be-secure-openssl.c cannot include machinarium types.  Bind the current
  * mm_io_t around be_tls_init() so ereport() can fill io->tls_error_msg.
@@ -248,7 +121,12 @@ void yb_pg_tls_report_error(const char *fmt, ...)
 {
 	va_list args;
 
-	if (yb_pg_tls_io == NULL)
+	/*
+	 * Keep the first error, where Postgres would have stopped: a failed
+	 * ssl_passphrase_command also makes loading the key fail, and that
+	 * later error would hide the cause.
+	 */
+	if (yb_pg_tls_io == NULL || yb_pg_tls_io->tls_error)
 		return;
 
 	va_start(args, fmt);
@@ -261,16 +139,14 @@ void yb_pg_tls_report_error(const char *fmt, ...)
 }
 
 /*
- * be_tls_init() calls this only to quote the offending value back in the
- * "not supported by this build" message for the two protocol-version GUCs.
+ * Backs GetConfigOption(), which be_tls_init() calls only to quote the
+ * offending value back in the "not supported by this build" message for the
+ * two protocol-version GUCs.
  * Anything else has no conn mgr equivalent; returning "" keeps such a message
  * well-formed rather than printing the option name as if it were a value.
  */
-const char *
-GetConfigOption(const char *name, bool missing_ok, bool restrict_privileged)
+const char *yb_pg_tls_config_option(const char *name)
 {
-	(void)missing_ok;
-	(void)restrict_privileged;
 	if (name == NULL || yb_pg_tls_io == NULL || yb_pg_tls_io->tls == NULL)
 		return ssl_empty_string;
 	if (strcmp(name, "ssl_min_protocol_version") == 0)
