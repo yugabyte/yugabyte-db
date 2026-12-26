@@ -34,6 +34,7 @@
 #include <stdint.h>
 
 #include <future>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -78,12 +79,15 @@
 #include "yb/util/status_fwd.h"
 #include "yb/util/status_callback.h"
 #include "yb/util/strongly_typed_bool.h"
+#include "yb/util/strongly_typed_uuid.h"
 
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
 
 template<class T> class scoped_refptr;
 
 namespace yb {
+
+YB_STRONGLY_TYPED_UUID_DECL(UniverseUuid);
 
 class CloudInfoPB;
 class JsonWriter;
@@ -845,8 +849,8 @@ class YBClient {
 
   Result<TabletServersInfo> ListLiveTabletServers(bool primary_only = false);
 
-  // The universe UUID in the master's cluster config, or empty if it has none yet.
-  Result<std::string> GetUniverseUuid();
+  // The universe UUID in the master's cluster config, or nullopt if it has none yet.
+  Result<std::optional<UniverseUuid>> GetUniverseUuid();
 
   // Sets local tserver and its proxy.
   void SetLocalTabletServer(
