@@ -17,9 +17,39 @@
 
 #include <boost/regex.hpp>
 
+#include "yb/util/status_format.h"
+
 namespace yb {
 
 namespace {
+
+class MetricNameRegex {
+ public:
+  static Result<MetricNameRegex> Compile(std::string_view param_name, std::string_view pattern) {
+    try {
+      return MetricNameRegex(param_name, boost::regex(pattern.begin(), pattern.end()));
+    } catch (const boost::regex_error& e) {
+      return STATUS_FORMAT(InvalidArgument, "Invalid regex in $0: $1", param_name, e.what());
+    }
+  }
+
+  Result<bool> Matches(std::string_view metric_name) const {
+    try {
+      return boost::regex_match(metric_name.begin(), metric_name.end(), regex_);
+    } catch (const std::runtime_error& e) {
+      return STATUS_FORMAT(
+          InvalidArgument, "Failed to match regex in $0 against $1: $2",
+          param_name_, metric_name, e.what());
+    }
+  }
+
+ private:
+  MetricNameRegex(std::string_view param_name, boost::regex regex)
+      : param_name_(param_name), regex_(std::move(regex)) {}
+
+  std::string_view param_name_;
+  boost::regex regex_;
+};
 
 // The active-table list applies only to YSQL tables. It is built from YSQL ASH activity, so
 // tables of other APIs cannot be ranked by it. TableType_Name(PGSQL_TABLE_TYPE).
@@ -74,9 +104,9 @@ namespace {
 
 class PrometheusMetricFilterV1 : public PrometheusMetricFilter {
  public:
-  explicit PrometheusMetricFilterV1(const MetricPrometheusOptions& opts);
+  PrometheusMetricFilterV1(const MetricPrometheusOptions& opts, MetricNameRegex priority_regex);
 
-  AggregationLevels GetAggregationLevels(
+  Result<AggregationLevels> GetAggregationLevels(
       const std::string& metric_name, AggregationLevels default_aggregation_levels) override;
 
   std::string Version() const override;
@@ -84,13 +114,14 @@ class PrometheusMetricFilterV1 : public PrometheusMetricFilter {
  private:
   bool ShouldCollectMetric(const std::string& metric_name) const;
 
-  const boost::regex priority_regex_;
+  const MetricNameRegex priority_regex_;
 
   const std::optional<std::vector<std::string>> general_metrics_allowlist_;
 };
 
-PrometheusMetricFilterV1::PrometheusMetricFilterV1(const MetricPrometheusOptions& opts)
-    : priority_regex_(opts.priority_regex_string),
+PrometheusMetricFilterV1::PrometheusMetricFilterV1(
+    const MetricPrometheusOptions& opts, MetricNameRegex priority_regex)
+    : priority_regex_(std::move(priority_regex)),
       general_metrics_allowlist_(opts.general_metrics_allowlist) {}
 
 bool PrometheusMetricFilterV1::ShouldCollectMetric(const std::string& metric_name) const {
@@ -109,7 +140,7 @@ bool PrometheusMetricFilterV1::ShouldCollectMetric(const std::string& metric_nam
   return false;
 }
 
-AggregationLevels PrometheusMetricFilterV1::GetAggregationLevels(
+Result<AggregationLevels> PrometheusMetricFilterV1::GetAggregationLevels(
     const std::string& metric_name, AggregationLevels default_aggregation_levels) {
   auto [levels_from_regex_it, inserted] = metric_filter_.try_emplace(metric_name, kNoLevel);
   auto& levels_from_regex = levels_from_regex_it->second;
@@ -117,7 +148,7 @@ AggregationLevels PrometheusMetricFilterV1::GetAggregationLevels(
   if (inserted && ShouldCollectMetric(metric_name)) {
     // No filter for stream and server level.
     levels_from_regex = kStreamLevel | kServerLevel;
-    if (boost::regex_match(metric_name, priority_regex_)) {
+    if (VERIFY_RESULT(priority_regex_.Matches(metric_name))) {
       levels_from_regex |= kTableLevel;
     }
   }
@@ -137,28 +168,32 @@ std::string PrometheusMetricFilterV1::Version() const {
 
 class PrometheusMetricFilterV2 : public PrometheusMetricFilter {
  public:
-  explicit PrometheusMetricFilterV2(const MetricPrometheusOptions& opts);
+  struct Regexes {
+    MetricNameRegex table_allowlist;
+    MetricNameRegex table_blocklist;
+    MetricNameRegex server_allowlist;
+    MetricNameRegex server_blocklist;
+    MetricNameRegex table_always_allowlist;
+  };
 
-  AggregationLevels GetAggregationLevels(
+  PrometheusMetricFilterV2(const MetricPrometheusOptions& opts, Regexes regexes);
+
+  Result<AggregationLevels> GetAggregationLevels(
       const std::string& metric_name, AggregationLevels default_aggregation_levels) override;
 
-  bool ShouldExportTableMetrics(
+  Result<bool> ShouldExportTableMetrics(
       const std::string& metric_name, const MetricEntity::AttributeMap& attributes,
       const std::string& metric_entity_type) override;
 
   std::string Version() const override;
 
  private:
-  bool IsAlwaysExported(const std::string& metric_name);
+  Result<bool> IsAlwaysExported(const std::string& metric_name);
 
-  const boost::regex table_allowlist_;
-  const boost::regex table_blocklist_;
-  const boost::regex server_allowlist_;
-  const boost::regex server_blocklist_;
+  const Regexes regexes_;
 
   const std::shared_ptr<const std::unordered_set<std::string>> active_table_ids_;
   const bool has_table_always_allowlist_;
-  const boost::regex table_always_allowlist_;
   // Result of matching table_always_allowlist_, by metric name, so that the regex runs once per
   // metric rather than once per table.
   std::unordered_map<std::string, bool> always_exported_by_metric_name_;
@@ -166,16 +201,13 @@ class PrometheusMetricFilterV2 : public PrometheusMetricFilter {
   std::unordered_map<std::string, bool> table_passes_list_by_table_id_;
 };
 
-PrometheusMetricFilterV2::PrometheusMetricFilterV2(const MetricPrometheusOptions& opts)
-    : table_allowlist_(opts.table_allowlist_string),
-      table_blocklist_(opts.table_blocklist_string),
-      server_allowlist_(opts.server_allowlist_string),
-      server_blocklist_(opts.server_blocklist_string),
+PrometheusMetricFilterV2::PrometheusMetricFilterV2(
+    const MetricPrometheusOptions& opts, Regexes regexes)
+    : regexes_(std::move(regexes)),
       active_table_ids_(opts.active_table_ids),
-      has_table_always_allowlist_(!opts.table_always_allowlist_string.empty()),
-      table_always_allowlist_(opts.table_always_allowlist_string) {}
+      has_table_always_allowlist_(!opts.table_always_allowlist_string.empty()) {}
 
-bool PrometheusMetricFilterV2::ShouldExportTableMetrics(
+Result<bool> PrometheusMetricFilterV2::ShouldExportTableMetrics(
     const std::string& metric_name, const MetricEntity::AttributeMap& attributes,
     const std::string& metric_entity_type) {
   if (!active_table_ids_) {
@@ -200,21 +232,21 @@ bool PrometheusMetricFilterV2::ShouldExportTableMetrics(
     it->second = GetActiveTableListExemption(attributes) != ActiveTableListExemption::kNone ||
                  active_table_ids_->contains(table_id->second);
   }
-  return it->second || IsAlwaysExported(metric_name);
+  return it->second || VERIFY_RESULT(IsAlwaysExported(metric_name));
 }
 
-bool PrometheusMetricFilterV2::IsAlwaysExported(const std::string& metric_name) {
+Result<bool> PrometheusMetricFilterV2::IsAlwaysExported(const std::string& metric_name) {
   if (!has_table_always_allowlist_) {
     return false;
   }
   auto [it, inserted] = always_exported_by_metric_name_.try_emplace(metric_name, false);
   if (inserted) {
-    it->second = boost::regex_match(metric_name, table_always_allowlist_);
+    it->second = VERIFY_RESULT(regexes_.table_always_allowlist.Matches(metric_name));
   }
   return it->second;
 }
 
-AggregationLevels PrometheusMetricFilterV2::GetAggregationLevels(
+Result<AggregationLevels> PrometheusMetricFilterV2::GetAggregationLevels(
     const std::string& metric_name, AggregationLevels default_aggregation_levels) {
   auto [levels_from_regex_it, inserted] = metric_filter_.try_emplace(metric_name, kNoLevel);
   auto& levels_from_regex = levels_from_regex_it->second;
@@ -222,12 +254,12 @@ AggregationLevels PrometheusMetricFilterV2::GetAggregationLevels(
   if (inserted) {
     // No filter for stream level.
     levels_from_regex = kStreamLevel;
-    if (!boost::regex_match(metric_name, table_blocklist_) &&
-        boost::regex_match(metric_name, table_allowlist_)) {
+    if (!VERIFY_RESULT(regexes_.table_blocklist.Matches(metric_name)) &&
+        VERIFY_RESULT(regexes_.table_allowlist.Matches(metric_name))) {
       levels_from_regex |= kTableLevel;
     }
-    if (!boost::regex_match(metric_name, server_blocklist_) &&
-        boost::regex_match(metric_name, server_allowlist_)) {
+    if (!VERIFY_RESULT(regexes_.server_blocklist.Matches(metric_name)) &&
+        VERIFY_RESULT(regexes_.server_allowlist.Matches(metric_name))) {
       levels_from_regex |= kServerLevel;
     }
   }
@@ -241,13 +273,25 @@ std::string PrometheusMetricFilterV2::Version() const {
 
 } // namespace
 
-std::unique_ptr<PrometheusMetricFilter> CreatePrometheusMetricFilter(
+Result<std::unique_ptr<PrometheusMetricFilter>> CreatePrometheusMetricFilter(
     const MetricPrometheusOptions& opts) {
   DCHECK(opts.version == kFilterVersionOne || opts.version == kFilterVersionTwo);
   if (opts.version == kFilterVersionTwo) {
-    return std::make_unique<PrometheusMetricFilterV2>(opts);
+    return std::make_unique<PrometheusMetricFilterV2>(opts, PrometheusMetricFilterV2::Regexes {
+        .table_allowlist = VERIFY_RESULT(
+            MetricNameRegex::Compile("table_allowlist", opts.table_allowlist_string)),
+        .table_blocklist = VERIFY_RESULT(
+            MetricNameRegex::Compile("table_blocklist", opts.table_blocklist_string)),
+        .server_allowlist = VERIFY_RESULT(
+            MetricNameRegex::Compile("server_allowlist", opts.server_allowlist_string)),
+        .server_blocklist = VERIFY_RESULT(
+            MetricNameRegex::Compile("server_blocklist", opts.server_blocklist_string)),
+        .table_always_allowlist = VERIFY_RESULT(
+            MetricNameRegex::Compile("table_always_allowlist", opts.table_always_allowlist_string)),
+    });
   }
-  return std::make_unique<PrometheusMetricFilterV1>(opts);
+  return std::make_unique<PrometheusMetricFilterV1>(
+      opts, VERIFY_RESULT(MetricNameRegex::Compile("priority_regex", opts.priority_regex_string)));
 }
 
 }  // namespace yb

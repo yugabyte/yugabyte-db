@@ -64,6 +64,10 @@ class PrometheusWriter {
   //    and this metric is exposed regardless of the value of remaining_allowed_entries_.
   Status Finish(const MetricsAggregator& metrics_aggregator);
 
+  const Status& filter_status() const {
+    return filter_status_;
+  }
+
   PrometheusMetricFilter* TEST_GetPrometheusMetricFilter() const {
     return prometheus_metric_filter_.get();
   }
@@ -97,6 +101,14 @@ class PrometheusWriter {
   };
 
   friend class MetricsTest;
+
+  template <class T>
+  Result<T> CheckFilterResult(Result<T> result) {
+    if (!result.ok() && filter_status_.ok()) {
+      filter_status_ = result.status();
+    }
+    return result;
+  }
 
   // Flush pre-aggregated values to the output stream.
   Status FlushPreAggregatedValues(const MetricsAggregator& metrics_aggregator);
@@ -142,6 +154,7 @@ class PrometheusWriter {
   ExportHelpAndType export_help_and_type_ = ExportHelpAndType::kFalse;
 
   std::unique_ptr<PrometheusMetricFilter> prometheus_metric_filter_;
+  Status filter_status_;
 
   uint32_t remaining_allowed_entries_;
 
