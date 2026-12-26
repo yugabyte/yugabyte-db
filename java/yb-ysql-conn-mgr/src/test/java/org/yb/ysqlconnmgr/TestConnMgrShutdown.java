@@ -14,10 +14,12 @@
 package org.yb.ysqlconnmgr;
 
 import static org.yb.AssertionWrappers.assertEquals;
+import static org.yb.AssertionWrappers.assertNotEquals;
 import static org.yb.AssertionWrappers.assertNotNull;
 import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.fail;
 
+import com.google.gson.JsonObject;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.sql.Connection;
@@ -29,6 +31,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
+import org.yb.client.TestUtils;
 import org.yb.minicluster.LogErrorListener;
 import org.yb.minicluster.MiniYBClusterBuilder;
 import org.yb.minicluster.MiniYBDaemon;
@@ -42,6 +45,8 @@ public class TestConnMgrShutdown extends BaseYsqlConnMgr {
   private static final long SHUTDOWN_DELAY_MS = BuildTypeUtil.adjustTimeout(10000);
   private static final int WORKER_EXIT_WAIT_MS = 3000;
   private static final long EXIT_WAIT_MS = SHUTDOWN_DELAY_MS + 30000;
+  private static final long STATS_WAIT_MS = 30000;
+  private static final String DB_AND_USER = "yugabyte";
 
   @Override
   protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
@@ -99,6 +104,16 @@ public class TestConnMgrShutdown extends BaseYsqlConnMgr {
     }
   }
 
+  private int numLogicalConnections() throws Exception {
+    JsonObject pool = getPool(DB_AND_USER, DB_AND_USER);
+    if (pool == null) {
+      return 0;
+    }
+    return pool.get("active_logical_connections").getAsInt()
+        + pool.get("queued_logical_connections").getAsInt()
+        + pool.get("waiting_logical_connections").getAsInt();
+  }
+
   private MiniYBDaemon getTServerDaemon(String host) {
     return miniCluster.getTabletServers().values().stream()
         .filter(daemon -> host.equals(daemon.getLocalhostIP())).findFirst()
@@ -107,6 +122,15 @@ public class TestConnMgrShutdown extends BaseYsqlConnMgr {
 
   @Test
   public void testConnectAfterShutdownSignal() throws Exception {
+    testShutdownSignal("INT");
+  }
+
+  @Test
+  public void testRestartAfterTermSignal() throws Exception {
+    testShutdownSignal("TERM");
+  }
+
+  private void testShutdownSignal(String signal) throws Exception {
     final String host = getPgHost(TSERVER_IDX);
     final int odysseyPid = getOdysseyPidForHost(host);
 
@@ -115,13 +139,12 @@ public class TestConnMgrShutdown extends BaseYsqlConnMgr {
     ConnMgrExitListener exitListener = new ConnMgrExitListener();
     getTServerDaemon(host).getLogPrinter().addErrorListener(exitListener);
 
-    Process kill = new ProcessBuilder("kill", "-INT", String.valueOf(odysseyPid)).start();
-    assertEquals(0, kill.waitFor());
+    // Leave a client in the stats of the process that is about to be shut down.
+    Connection clientOfOldConnMgr = connectToConnMgr();
+    TestUtils.waitFor(() -> numLogicalConnections() == 1, STATS_WAIT_MS);
 
-    // Due to #22345, ConnMgr is not able to restart on it's own so this cluster is
-    // not usable after the shutdown signal. Mark it as needing recreation so that
-    // other tests don't try to use it.
-    markClusterNeedsRecreation();
+    Process kill = new ProcessBuilder("kill", "-" + signal, String.valueOf(odysseyPid)).start();
+    assertEquals(0, kill.waitFor());
 
     Thread.sleep(WORKER_EXIT_WAIT_MS);
 
@@ -139,5 +162,24 @@ public class TestConnMgrShutdown extends BaseYsqlConnMgr {
     assertNotNull(exitLine);
     assertTrue("Conn mgr did not exit cleanly: " + exitLine,
         exitLine.contains("exited normally"));
+    try {
+      clientOfOldConnMgr.close();
+    } catch (Exception e) {
+      LOG.info("Closing the client of the stopped conn mgr failed, as expected", e);
+    }
+
+    // The tserver starts a new conn mgr, which has to find the stats segment still in place.
+    final int restartedPid = getOdysseyPidForHost(host);
+    assertNotEquals("Conn mgr was not restarted", odysseyPid, restartedPid);
+    assertEquals("Restarted conn mgr reports a client of the process it replaced",
+        0, numLogicalConnections());
+
+    try (Connection conn = connectToConnMgr();
+        Statement stmt = conn.createStatement()) {
+      stmt.execute("SELECT 1");
+      TestUtils.waitFor(() -> numLogicalConnections() == 1, STATS_WAIT_MS);
+    }
+    assertEquals("Conn mgr did not stay up after the restart",
+        restartedPid, getOdysseyPidForHost(host));
   }
 }
