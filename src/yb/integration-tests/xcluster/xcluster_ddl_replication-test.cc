@@ -65,8 +65,11 @@
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/debug.h"
+#include "yb/util/env.h"
+#include "yb/util/env_util.h"
 #include "yb/util/flags.h"
 #include "yb/util/logging_test_util.h"
+#include "yb/util/path_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
@@ -723,6 +726,103 @@ TEST_F(XClusterDDLReplicationTest, CreateExtensionWithPreexistingEndOfStatementT
       ASSERT_RESULT(producer_conn_->FetchAllAsString(
           "SELECT yb_data->>'query' FROM yb_xcluster_ddl_replication.ddl_queue")),
       "CREATE TABLE t (key int PRIMARY KEY)");
+}
+
+namespace {
+
+constexpr auto kExtensionEventTriggersQuery =
+    "SELECT e.evtname::text, e.evtenabled::text FROM pg_event_trigger e "
+    "JOIN pg_depend d ON d.classid = 'pg_event_trigger'::regclass AND d.objid = e.oid "
+    "AND d.deptype = 'e' "
+    "JOIN pg_extension x ON x.oid = d.refobjid "
+    "WHERE x.extname = 'yb_xcluster_ddl_replication' ORDER BY e.evtname";
+
+constexpr auto kExtensionVersionQuery =
+    "SELECT extversion::text FROM pg_extension WHERE extname = 'yb_xcluster_ddl_replication'";
+
+constexpr auto kExtensionUpdateMigration = "V117__37297__yb_xcluster_ddl_replication_1_1.sql";
+
+Status CheckExtensionEventTriggersEnabled(pgwrapper::PGConn& conn, const std::string& enabled) {
+  auto rows = VERIFY_RESULT((conn.FetchRows<std::string, std::string>(
+      kExtensionEventTriggersQuery)));
+  SCHECK_EQ(rows.size(), 6U, IllegalState, "Unexpected number of extension event triggers");
+  for (const auto& row : rows) {
+    SCHECK_EQ(std::get<1>(row), enabled, IllegalState, std::get<0>(row));
+  }
+  return Status::OK();
+}
+
+}  // namespace
+
+// The extension's event triggers fire even when session_replication_role is replica, so such a
+// session's DDLs are still replicated.
+TEST_F(XClusterDDLReplicationTest, ReplicaSessionDdlIsReplicated) {
+  ASSERT_OK(SetUpClustersAndReplication());
+  for (auto* conn : {producer_conn_.get(), consumer_conn_.get()}) {
+    ASSERT_EQ(ASSERT_RESULT(conn->FetchRow<std::string>(kExtensionVersionQuery)), "1.1");
+    ASSERT_OK(CheckExtensionEventTriggersEnabled(*conn, "A"));
+  }
+
+  ASSERT_OK(producer_conn_->Execute("SET session_replication_role = replica"));
+  ASSERT_OK(producer_conn_->Execute("CREATE TABLE replica_role_tbl (key int PRIMARY KEY)"));
+  ASSERT_OK(producer_conn_->Execute("RESET session_replication_role"));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_EQ(
+      ASSERT_RESULT(consumer_conn_->FetchRowAsString("SELECT count(*) FROM replica_role_tbl")),
+      "0");
+}
+
+// A database whose replication was set up with extension version 1.0 has event triggers at the
+// default setting. The V117 migration updates it to 1.1 on both the source and the target, without
+// being captured or blocked. This runs the migration's SQL on a regular connection;
+// TestYsqlUpgrade covers running it through upgrade_ysql.
+TEST_F(XClusterDDLReplicationTest, ExtensionUpdateMigration) {
+  ASSERT_OK(SetUpClusters());
+  // Replication setup runs CREATE EXTENSION IF NOT EXISTS, so it keeps version 1.0.
+  ASSERT_OK(RunOnBothClusters([&](Cluster* cluster) -> Status {
+    auto conn = VERIFY_RESULT(cluster->ConnectToDB(namespace_name));
+    return conn.Execute("CREATE EXTENSION yb_xcluster_ddl_replication VERSION '1.0'");
+  }));
+  ASSERT_OK(CheckpointReplicationGroup(kReplicationGroupId, /*require_no_bootstrap_needed=*/false));
+  ASSERT_OK(CreateReplicationFromCheckpoint());
+
+  const auto migrations_dir = JoinPathSegments("share", "ysql_migrations");
+  std::string migration;
+  ASSERT_OK(ReadFileToString(
+      Env::Default(),
+      JoinPathSegments(
+          ASSERT_RESULT(env_util::GetRootDirResult(migrations_dir)), migrations_dir,
+          kExtensionUpdateMigration),
+      &migration));
+
+  constexpr auto kDdlQueueCountQuery = "SELECT count(*) FROM yb_xcluster_ddl_replication.ddl_queue";
+  const auto ddl_queue_count = ASSERT_RESULT(producer_conn_->FetchRowAsString(kDdlQueueCountQuery));
+
+  ASSERT_OK(RunOnBothClusters([&](Cluster* cluster) -> Status {
+    auto conn = VERIFY_RESULT(cluster->ConnectToDB(namespace_name));
+    SCHECK_EQ(
+        VERIFY_RESULT(conn.FetchRow<std::string>(kExtensionVersionQuery)), "1.0", IllegalState,
+        "Unexpected extension version before the migration");
+    RETURN_NOT_OK(CheckExtensionEventTriggersEnabled(conn, "O"));
+    RETURN_NOT_OK(conn.Execute(migration));
+    // Running it again is a no-op.
+    RETURN_NOT_OK(conn.Execute(migration));
+    SCHECK_EQ(
+        VERIFY_RESULT(conn.FetchRow<std::string>(kExtensionVersionQuery)), "1.1", IllegalState,
+        "Unexpected extension version after the migration");
+    return CheckExtensionEventTriggersEnabled(conn, "A");
+  }));
+
+  // The extension update was not captured.
+  ASSERT_EQ(ASSERT_RESULT(producer_conn_->FetchRowAsString(kDdlQueueCountQuery)), ddl_queue_count);
+
+  auto conn = ASSERT_RESULT(producer_cluster_.ConnectToDB(namespace_name));
+  ASSERT_OK(conn.Execute("SET session_replication_role = replica"));
+  ASSERT_OK(conn.Execute("CREATE TABLE replica_role_tbl (key int PRIMARY KEY)"));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_EQ(
+      ASSERT_RESULT(consumer_conn_->FetchRowAsString("SELECT count(*) FROM replica_role_tbl")),
+      "0");
 }
 
 // TODO(Julien): As part of #24888, undisable this or make this a test that this correctly fails
@@ -5622,6 +5722,14 @@ TEST_F(XClusterTargetBlockingTest, DmlsOnTarget) {
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_target_manual_override) = true;
   ASSERT_OK(consumer_conn_->Execute(ddl));
+}
+
+// A session with session_replication_role set to replica cannot run DDLs on the target.
+TEST_F(XClusterTargetBlockingTest, ReplicaSessionDdlOnTarget) {
+  ASSERT_OK(consumer_conn_->Execute("SET session_replication_role = replica"));
+  ASSERT_NOK_STR_CONTAINS(
+      consumer_conn_->Execute("CREATE SCHEMA replica_role_schema"),
+      "forbidden on a database that is the target of automatic mode xCluster replication");
 }
 
 // Make sure we can run ANALYZE on both clusters.
