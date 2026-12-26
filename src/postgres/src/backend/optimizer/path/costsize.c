@@ -302,6 +302,9 @@ static int	yb_count_scan_relations(Path *path);
 static Cost yb_parallel_catalog_setup_cost(Path *subpath);
 static int	yb_count_bitmap_indexes(Path *bitmapqual);
 static Cardinality yb_plan_limit_bound(PlannerInfo *root, Path *path);
+static bool yb_plan_keeps_limit_bound(PlannerInfo *root, List *pathkeys,
+									  Path *uniqkeys_path);
+static Path *yb_path_rows_subpath(Path *path);
 static double yb_worker_rows_before_leader_reads(PlannerInfo *root,
 												 Path *gather_path,
 												 Path *subpath);
@@ -587,7 +590,7 @@ cost_gather(GatherPath *path, PlannerInfo *root,
 											   subpath->startup_cost,
 											   subpath_even_run_cost,
 											   subpath->rows, startup_rows,
-											   unread_rows);
+											   unread_rows, unread_rows);
 			startup_cost += unread_cost;
 			run_cost -= unread_cost;
 			path->path.yb_startup_rows = fmax(startup_rows, unread_rows);
@@ -703,7 +706,7 @@ cost_gather_merge(GatherMergePath *path, PlannerInfo *root,
 										   input_startup_cost,
 										   subpath_even_run_cost,
 										   subpath->rows, startup_rows,
-										   unread_rows);
+										   unread_rows, unread_rows);
 		path->path.yb_even_run_cost = run_cost;
 		startup_cost += unread_cost;
 		run_cost -= unread_cost;
@@ -3884,14 +3887,20 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 	 * way merge join charges its scan-start selectivities.  In BNL batch
 	 * units: the leading empty batches (from yb_outer_skip_rows), then the
 	 * first productive batch -- additive, not max, since the empty prefix is
-	 * processed before the first productive batch.  yb_outer_startup_frac is
-	 * the outer run cost's share (outer rows pulled before the first output
-	 * tuple); yb_inner_startup_run_cost is the inner probe work, which for
-	 * the first productive batch counts only when the BNL sorts its output
-	 * (see there).  Gated on modern BNL costing via yb_costing_bnl.
+	 * processed before the first productive batch.
+	 * yb_outer_startup_run_cost is the outer run cost of the outer rows
+	 * pulled before the first output tuple; yb_inner_startup_run_cost is the
+	 * inner probe work, which for the first productive batch counts only when
+	 * the BNL sorts its output (see there); yb_first_probe_saving is what a
+	 * first batch that the LIMIT trims takes off the inner path's startup
+	 * cost, and yb_first_probe_request_cost is the second request that the
+	 * probe of such a batch can take.  Gated on modern BNL costing via
+	 * yb_costing_bnl.
 	 */
-	double		yb_outer_startup_frac = 0.0;
+	Cost		yb_outer_startup_run_cost = 0.0;
 	Cost		yb_inner_startup_run_cost = 0.0;
+	Cost		yb_first_probe_saving = 0.0;
+	Cost		yb_first_probe_request_cost = 0.0;
 
 	if (yb_costing_bnl && outer_path_rows > 0)
 	{
@@ -3907,6 +3916,9 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 			inner_rescan_start_cost;
 		Cost		empty_probe_full;
 		Cost		empty_probe_first;
+		Cardinality inner_startup_rows;
+		Cardinality first_probe_rows;
+		double		first_response_frac;
 
 		if (skip_rows < 0.0)
 			skip_rows = 0.0;
@@ -4022,7 +4034,65 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 			yb_inner_startup_run_cost +=
 				first_batch_rows * rescan_run_cost / batch_keys;
 
-		yb_outer_startup_frac = startup_outer_rows / outer_path_rows;
+		/*
+		 * The outer path's startup cost already pays for the storage work of
+		 * its first rows (yb_path_startup_rows), so the outer rows pulled
+		 * before the first output tuple add only the run cost that the outer
+		 * path needs to produce them.  A share of the whole outer run cost
+		 * would charge the rows of the outer scan's first response twice.
+		 */
+		yb_outer_startup_run_cost =
+			fmin(yb_path_run_cost_for_rows(outer_path, startup_outer_rows),
+				 outer_path->total_cost - outer_path->startup_cost);
+		workspace->yb_startup_outer_rows = startup_outer_rows;
+
+		/*
+		 * The inner path is costed for probes of batch_keys keys, and its
+		 * startup cost holds the storage work for the rows of such a probe's
+		 * first response.  A first batch that the executor trims probes with
+		 * first_keys keys, so the response holds at most the rows of
+		 * first_keys of the batch_keys keys, and the storage work for the
+		 * other rows of the response is not part of the first probe
+		 * (yb_startup_rows_cost).  An inner path that does not record that
+		 * cost keeps its startup cost.
+		 */
+		inner_startup_rows = yb_path_startup_rows(inner_path);
+		/* The rows that the probe of the first productive batch returns. */
+		first_probe_rows = inner_path->rows * first_batch_rows / batch_keys;
+		if (workspace->yb_limit_bound_kept &&
+			!empty_first_batch && first_keys < batch_keys &&
+			first_probe_rows < inner_startup_rows)
+			yb_first_probe_saving = inner_path->yb_startup_rows_cost *
+				(1.0 - first_probe_rows / inner_startup_rows);
+
+		/*
+		 * The executor trims the first batch when first_size is below
+		 * yb_bnl_batch_size, and with it the first fetch of that batch's
+		 * probe, to as many rows as the batch holds (ExecYbBatchedNestLoop).
+		 * A probe that returns more rows than that takes a second request.
+		 * The request costs what the inner path's startup cost holds besides
+		 * the storage work for rows.  An inner path that does not record
+		 * that work is not charged.
+		 */
+		if (workspace->yb_limit_bound_kept &&
+			!empty_first_batch && first_size < yb_bnl_batch_size &&
+			inner_path->yb_startup_rows_cost > 0 &&
+			clamp_row_est(first_probe_rows) > first_size)
+			yb_first_probe_request_cost = inner_path->startup_cost -
+				inner_path->yb_startup_rows_cost;
+
+		/*
+		 * The share of the join's rows that the startup cost pays for: the
+		 * rows of the first productive batch when the BNL sorts its output,
+		 * and otherwise the rows that the first response of that batch's
+		 * probe gives.
+		 */
+		first_response_frac = 1.0;
+		if (!workspace->yb_sorted_batches)
+			first_response_frac = (first_probe_rows > 0) ?
+				fmin(inner_startup_rows / first_probe_rows, 1.0) : 0.0;
+		workspace->yb_startup_rows_frac = first_response_frac *
+			first_batch_rows / outer_path_rows;
 	}
 
 	/*
@@ -4033,10 +4103,14 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 	 */
 	startup_cost += outer_path->startup_cost + inner_path->startup_cost;
 	/* YB: outer rows a BNL pulls before its first output tuple are startup */
-	startup_cost += (outer_path->total_cost - outer_path->startup_cost) *
-		yb_outer_startup_frac;
-	run_cost += (outer_path->total_cost - outer_path->startup_cost) *
-		(1.0 - yb_outer_startup_frac);
+	startup_cost += yb_outer_startup_run_cost;
+	run_cost += (outer_path->total_cost - outer_path->startup_cost) -
+		yb_outer_startup_run_cost;
+	/* YB: later probes read the rows that a trimmed first probe leaves */
+	startup_cost -= yb_first_probe_saving;
+	run_cost += yb_first_probe_saving;
+	/* YB: the second request of a trimmed first probe */
+	startup_cost += yb_first_probe_request_cost;
 	if (outer_path_rows > yb_batch_size)
 		run_cost += (outer_path_rows - yb_batch_size) * inner_rescan_start_cost
 			/ yb_batch_size;
@@ -4315,6 +4389,22 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
 
 	path->jpath.path.startup_cost = startup_cost;
 	path->jpath.path.total_cost = startup_cost + run_cost;
+
+	/*
+	 * YB: the startup cost of a BNL pays for the storage work of the join
+	 * rows of its first batch (initial_cost_nestloop), so the storage work in
+	 * its run cost is for the join rows after those.  What the join does for
+	 * each row is spread over all rows.  A plan node that stops reading the
+	 * BNL early is charged by these two (yb_path_run_cost_for_rows).
+	 */
+	if (yb_batch_size > 1 && !yb_legacy_bnl_cost)
+	{
+		path->jpath.path.yb_startup_rows = workspace->yb_startup_rows_frac *
+			path->jpath.path.rows;
+		path->jpath.path.yb_even_run_cost = cpu_per_tuple * ntuples +
+			path->jpath.path.pathtarget->cost.per_tuple *
+			path->jpath.path.rows;
+	}
 }
 
 /*
@@ -4904,6 +4994,16 @@ final_cost_mergejoin(PlannerInfo *root, MergePath *path,
 
 	path->jpath.path.startup_cost = startup_cost;
 	path->jpath.path.total_cost = startup_cost + run_cost;
+
+	/*
+	 * YB: A Limit is charged, on top of its share of this path's run cost,
+	 * for what the nested loops of each side cost more for their first rows
+	 * (yb_first_rows_extra_cost), which needs the rows read of each side.
+	 */
+	path->yb_outer_rows = outer_rows;
+	path->yb_outer_skip_rows = outer_skip_rows;
+	path->yb_inner_rows = inner_rows;
+	path->yb_inner_skip_rows = inner_skip_rows;
 }
 
 /*
@@ -8238,8 +8338,11 @@ yb_parallel_partition_pages(Cardinality range_tuples, int32 row_width,
  * (the first seek and roundtrip, per-page seeks and roundtrips) are not
  * row-proportional: the callers charge them directly, since scaling a fixed
  * per-request cost by a row share would dilute it across the whole scan.
+ *
+ * Returns the share charged to startup_cost, for the callers that record
+ * the cost of the first response's rows (yb_startup_rows_cost).
  */
-static void
+static Cost
 yb_charge_startup_cost_by_first_batch(Cost cost, double first_batch_frac,
 									  Cost *startup_cost, Cost *run_cost)
 {
@@ -8247,9 +8350,15 @@ yb_charge_startup_cost_by_first_batch(Cost cost, double first_batch_frac,
 
 	*startup_cost += startup_share;
 	*run_cost += cost - startup_share;
+
+	return startup_share;
 }
 
-static void
+/*
+ * Returns the first response's share of the row-proportional cost, as
+ * yb_charge_startup_cost_by_first_batch does.
+ */
+static Cost
 yb_add_remote_filter_cost(PlannerInfo *root,
 						  List *filters,
 						  Cardinality num_tuples,
@@ -8266,9 +8375,10 @@ yb_add_remote_filter_cost(PlannerInfo *root,
 							cpu_operator_cost));
 
 	*startup_cost += qual_cost.startup;
-	yb_charge_startup_cost_by_first_batch(per_tuple_qual_cost * num_tuples,
-										  first_batch_frac,
-										  startup_cost, run_cost);
+	return yb_charge_startup_cost_by_first_batch(per_tuple_qual_cost *
+												 num_tuples,
+												 first_batch_frac,
+												 startup_cost, run_cost);
 }
 
 /*
@@ -9272,9 +9382,10 @@ yb_base_table_result_pages(Path *path,
  *	  Cost of looking up `tuples` base-table rows and shipping the
  *	  `result_tuples` that pass the storage filters in `result_pages`
  *	  responses (yb_base_table_result_pages); the row-proportional part is
- *	  split by first_batch_frac (yb_charge_startup_cost_by_first_batch).
+ *	  split by first_batch_frac (yb_charge_startup_cost_by_first_batch), and
+ *	  the first response's share of it is returned.
  */
-static void
+static Cost
 yb_add_base_table_fetch_cost(Cardinality tuples,
 							 Cardinality result_tuples,
 							 int32 docdb_result_width,
@@ -9290,6 +9401,7 @@ yb_add_base_table_fetch_cost(Cardinality tuples,
 {
 	Cost		per_roundtrip_cost;
 	Cost		per_mb_transfer_cost;
+	Cost		startup_share = 0;
 
 	/* Base table lookup cost */
 	*num_seeks += tuples;
@@ -9297,12 +9409,14 @@ yb_add_base_table_fetch_cost(Cardinality tuples,
 
 	/* Add cost of first seek to startup cost */
 	*startup_cost += per_seek_cost;
-	yb_charge_startup_cost_by_first_batch((tuples - 1) * per_seek_cost,
-										  first_batch_frac,
-										  startup_cost, run_cost);
-	yb_charge_startup_cost_by_first_batch(tuples * per_next_cost,
-										  first_batch_frac,
-										  startup_cost, run_cost);
+	startup_share +=
+		yb_charge_startup_cost_by_first_batch((tuples - 1) * per_seek_cost,
+											  first_batch_frac,
+											  startup_cost, run_cost);
+	startup_share +=
+		yb_charge_startup_cost_by_first_batch(tuples * per_next_cost,
+											  first_batch_frac,
+											  startup_cost, run_cost);
 
 	/* Result transfer cost */
 	yb_get_roundtrip_transfer_costs(tablespace_id,
@@ -9312,10 +9426,12 @@ yb_add_base_table_fetch_cost(Cardinality tuples,
 	/* Network roundtrip cost is added to startup cost */
 	*startup_cost += per_roundtrip_cost;
 	*run_cost += (result_pages - 1) * per_roundtrip_cost;
-	yb_charge_startup_cost_by_first_batch(result_tuples * docdb_result_width *
-										  per_mb_transfer_cost / MEGA,
-										  first_batch_frac,
-										  startup_cost, run_cost);
+	startup_share +=
+		yb_charge_startup_cost_by_first_batch(result_tuples *
+											  docdb_result_width *
+											  per_mb_transfer_cost / MEGA,
+											  first_batch_frac,
+											  startup_cost, run_cost);
 
 	/*
 	 * Seeks for pages beyond the first.  A fractional parallel per-executor
@@ -9327,6 +9443,8 @@ yb_add_base_table_fetch_cost(Cardinality tuples,
 
 	*num_seeks += extra_result_pages;
 	*run_cost += extra_result_pages * per_seek_cost;
+
+	return startup_share;
 }
 
 /*
@@ -10427,6 +10545,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
 	Cost		even_run_cost = 0;
+	Cost		startup_rows_cost = 0;
 	Selectivity index_conditions_selectivity;
 	Selectivity index_selectivity;
 	Selectivity all_conditions_and_remote_filters_selectivity;
@@ -11276,24 +11395,28 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 
 	/* Add cost of first seek to startup cost */
 	startup_cost += index_per_seek_cost;
-	yb_charge_startup_cost_by_first_batch((num_seeks - 1) *
-										  index_per_seek_cost,
-										  index_first_batch_frac,
-										  &startup_cost, &run_cost);
-	yb_charge_startup_cost_by_first_batch(num_nexts * per_next_cost,
-										  index_first_batch_frac,
-										  &startup_cost, &run_cost);
-	yb_charge_startup_cost_by_first_batch(num_prevs * per_prev_cost,
-										  index_first_batch_frac,
-										  &startup_cost, &run_cost);
+	startup_rows_cost +=
+		yb_charge_startup_cost_by_first_batch((num_seeks - 1) *
+											  index_per_seek_cost,
+											  index_first_batch_frac,
+											  &startup_cost, &run_cost);
+	startup_rows_cost +=
+		yb_charge_startup_cost_by_first_batch(num_nexts * per_next_cost,
+											  index_first_batch_frac,
+											  &startup_cost, &run_cost);
+	startup_rows_cost +=
+		yb_charge_startup_cost_by_first_batch(num_prevs * per_prev_cost,
+											  index_first_batch_frac,
+											  &startup_cost, &run_cost);
 
 	/* Estimate the cost of evaulating the remote index filters. */
 	if (list_length(index_pushed_down_filters) > 0)
 	{
-		yb_add_remote_filter_cost(root, index_pushed_down_filters,
-								  num_index_tuples_examined,
-								  index_first_batch_frac,
-								  &startup_cost, &run_cost);
+		startup_rows_cost +=
+			yb_add_remote_filter_cost(root, index_pushed_down_filters,
+									  num_index_tuples_examined,
+									  index_first_batch_frac,
+									  &startup_cost, &run_cost);
 	}
 
 	/*
@@ -11360,10 +11483,11 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		index_sst_read_cost += index_sequential_pages_fetched * yb_seq_block_cost;
 
 		startup_cost += yb_random_block_cost;
-		yb_charge_startup_cost_by_first_batch(index_sst_read_cost -
-											  yb_random_block_cost,
-											  index_first_batch_frac,
-											  &startup_cost, &run_cost);
+		startup_rows_cost +=
+			yb_charge_startup_cost_by_first_batch(index_sst_read_cost -
+												  yb_random_block_cost,
+												  index_first_batch_frac,
+												  &startup_cost, &run_cost);
 	}
 	if (!index_only || is_primary_index)
 	{
@@ -11405,10 +11529,11 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		table_sst_read_cost = num_docdb_blocks_fetched * per_block_cost;
 
 		startup_cost += per_block_cost;
-		yb_charge_startup_cost_by_first_batch(table_sst_read_cost -
-											  per_block_cost,
-											  table_first_batch_frac,
-											  &startup_cost, &run_cost);
+		startup_rows_cost +=
+			yb_charge_startup_cost_by_first_batch(table_sst_read_cost -
+												  per_block_cost,
+												  table_first_batch_frac,
+												  &startup_cost, &run_cost);
 	}
 
 	if (is_primary_index)
@@ -11426,11 +11551,12 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		/* Network roundtrip cost is added to startup cost */
 		startup_cost += index_roundtrip_cost;
 		run_cost += (index_result_num_pages - 1) * index_roundtrip_cost;
-		yb_charge_startup_cost_by_first_batch(index_result_transfer_cost -
-											  index_result_num_pages *
-											  index_roundtrip_cost,
-											  index_first_batch_frac,
-											  &startup_cost, &run_cost);
+		startup_rows_cost +=
+			yb_charge_startup_cost_by_first_batch(index_result_transfer_cost -
+												  index_result_num_pages *
+												  index_roundtrip_cost,
+												  index_first_batch_frac,
+												  &startup_cost, &run_cost);
 
 		/*
 		 * Seeks for pages beyond the first; clamp the surplus at zero so a
@@ -11466,15 +11592,16 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 
 		RelationClose(base_rel);
 
-		yb_add_base_table_fetch_cost(num_index_tuples_matched,
-									 num_baserel_result_rows,
-									 docdb_result_width,
-									 num_baserel_result_pages,
-									 baserel_per_seek_cost, per_next_cost,
-									 baserel_tablespace_id,
-									 table_first_batch_frac,
-									 &num_seeks, &num_nexts,
-									 &startup_cost, &run_cost);
+		startup_rows_cost +=
+			yb_add_base_table_fetch_cost(num_index_tuples_matched,
+										 num_baserel_result_rows,
+										 docdb_result_width,
+										 num_baserel_result_pages,
+										 baserel_per_seek_cost, per_next_cost,
+										 baserel_tablespace_id,
+										 table_first_batch_frac,
+										 &num_seeks, &num_nexts,
+										 &startup_cost, &run_cost);
 
 		/*
 		 * Estimate the cost of executing the base_table_pushed_down_filters on
@@ -11482,10 +11609,11 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		 */
 		if (list_length(base_table_pushed_down_filters) > 0)
 		{
-			yb_add_remote_filter_cost(root, base_table_pushed_down_filters,
-									  num_index_tuples_matched,
-									  table_first_batch_frac,
-									  &startup_cost, &run_cost);
+			startup_rows_cost +=
+				yb_add_remote_filter_cost(root, base_table_pushed_down_filters,
+										  num_index_tuples_matched,
+										  table_first_batch_frac,
+										  &startup_cost, &run_cost);
 		}
 	}
 
@@ -11502,6 +11630,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	path->yb_plan_info.estimated_num_bmscan_result_pages = ybctid_num_pages;
 	path->yb_plan_info.first_fetch_limit = first_fetch_limit;
 	path->path.yb_startup_rows = table_first_batch_frac * path->path.rows;
+	path->path.yb_startup_rows_cost = startup_rows_cost;
 
 	/* Local filter costs */
 	cost_qual_eval(&qual_cost, local_clauses, root);
@@ -12094,6 +12223,9 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
 	workspace->yb_first_batch_size = yb_bnl_batch_size;
 	workspace->yb_outer_skip_rows = 0.0;
 	workspace->yb_sorted_batches = false;
+	workspace->yb_limit_bound_kept = false;
+	workspace->yb_startup_rows_frac = 0.0;
+	workspace->yb_startup_outer_rows = 0.0;
 
 	if (!IsYugaByteEnabled())
 		return;
@@ -12117,6 +12249,18 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
 
 	/* createplan.c sorts each batch's output when the join has pathkeys. */
 	workspace->yb_sorted_batches = (pathkeys != NIL);
+
+	/*
+	 * The executor trims the first batch, and the first fetch of that
+	 * batch's probe, only while the LIMIT's row bound is in effect
+	 * (yb_plan_keeps_limit_bound).  The join path is not built yet, so no
+	 * path is passed for its uniqkeys.  Those count only for a query with a
+	 * DISTINCT, and no trimmed first batch is costed for such a query
+	 * (root->limit_tuples below).  An Incremental Sort keeps the bound, and
+	 * the first probe is then costed as that of a full batch all the same.
+	 */
+	workspace->yb_limit_bound_kept =
+		yb_plan_keeps_limit_bound(root, pathkeys, NULL);
 
 	/*
 	 * Decide the LIMIT-driven first-batch outer-row count.  When the
@@ -12217,6 +12361,42 @@ yb_first_fetch_limit(PlannerInfo *root, Path *path, bool has_local_quals)
 }
 
 /*
+ * yb_plan_keeps_limit_bound
+ *	  Whether the plan between the Limit and a path with the given pathkeys
+ *	  leaves the LIMIT's row bound in effect: the bound is known, the path
+ *	  needs no Sort, and the query has no grouping, aggregate, window
+ *	  function or set-returning function.  yb_first_fetch_limit has the
+ *	  reason for each rule.
+ *
+ * uniqkeys_path is the path whose uniqkeys can satisfy the query's DISTINCT,
+ * so that only the ORDER BY needs the pathkeys.  It is NULL for a path that
+ * is not built yet, and such a path is taken to have no such uniqkeys.
+ */
+static bool
+yb_plan_keeps_limit_bound(PlannerInfo *root, List *pathkeys,
+						  Path *uniqkeys_path)
+{
+	Query	   *parse = root->parse;
+
+	if (root->yb_limit_tuples <= 0)
+		return false;
+
+	if (!pathkeys_contained_in(root->query_pathkeys, pathkeys) &&
+		!(parse->distinctClause &&
+		  uniqkeys_path != NULL &&
+		  yb_has_sufficient_uniqkeys(root, uniqkeys_path) &&
+		  pathkeys_contained_in(root->sort_pathkeys, pathkeys)))
+		return false;
+
+	return !(parse->groupClause ||
+			 parse->groupingSets ||
+			 parse->hasAggs ||
+			 parse->hasWindowFuncs ||
+			 parse->hasTargetSRFs ||
+			 root->hasHavingQual);
+}
+
+/*
  * yb_plan_limit_bound
  *	  The row bound the LIMIT clause puts on a path with the given path's
  *	  ordering (LIMIT count + OFFSET), or 0 when the plan above the path
@@ -12228,21 +12408,7 @@ yb_plan_limit_bound(PlannerInfo *root, Path *path)
 {
 	Query	   *parse = root->parse;
 
-	if (root->yb_limit_tuples <= 0)
-		return 0.0;
-
-	if (!pathkeys_contained_in(root->query_pathkeys, path->pathkeys) &&
-		!(parse->distinctClause &&
-		  yb_has_sufficient_uniqkeys(root, path) &&
-		  pathkeys_contained_in(root->sort_pathkeys, path->pathkeys)))
-		return 0.0;
-
-	if (parse->groupClause ||
-		parse->groupingSets ||
-		parse->hasAggs ||
-		parse->hasWindowFuncs ||
-		parse->hasTargetSRFs ||
-		root->hasHavingQual)
+	if (!yb_plan_keeps_limit_bound(root, path->pathkeys, path))
 		return 0.0;
 
 	if (parse->distinctClause)
@@ -12709,78 +12875,70 @@ yb_worker_rows_before_leader_reads(PlannerInfo *root, Path *gather_path,
 }
 
 /*
- * yb_path_startup_rows
- *	  The number of the path's rows that the path's startup_cost pays for
- *	  (yb_startup_rows), looking through the path types that pass the number
- *	  of their subpath on without storing it.
+ * yb_path_rows_subpath
+ *	  The subpath that the path gets its rows from as it returns them, for a
+ *	  path that stores no yb_startup_rows and yb_even_run_cost of its own,
+ *	  or NULL for a path that stores them.
  *
- * A nested loop returns the join rows of an outer row before it reads the
- * next outer row, so it passes on the number of its outer side.  A batched
- * nested loop does not: it reads a batch of outer rows before it returns a
- * row.
+ * Such a path returns the rows of one subpath row before it reads the next
+ * one, so its first rows take a like share of the subpath's rows.  The
+ * subpath of a nested loop is its outer side: the loop returns the join rows
+ * of an outer row before it reads the next outer row.  A batched nested loop
+ * reads a batch of outer rows before it returns a row, and stores its own
+ * numbers (final_cost_nestloop).
  */
-Cardinality
-yb_path_startup_rows(Path *path)
+static Path *
+yb_path_rows_subpath(Path *path)
 {
 	switch (nodeTag(path))
 	{
 		case T_ProjectionPath:
-			return yb_path_startup_rows(((ProjectionPath *) path)->subpath);
+			return ((ProjectionPath *) path)->subpath;
 		case T_NestPath:
-			{
-				/* The join rows of the outer side's rows. */
-				Path	   *outer_path = ((NestPath *) path)->jpath.outerjoinpath;
-
-				if (yb_is_nestloop_batched((NestPath *) path) ||
-					outer_path->rows <= 0)
-					return 0.0;
-				return yb_path_startup_rows(outer_path) *
-					path->rows / outer_path->rows;
-			}
+			if (yb_is_nestloop_batched((NestPath *) path))
+				return NULL;
+			return ((NestPath *) path)->jpath.outerjoinpath;
 		case T_UniquePath:
-			{
-				/* The subpath's rows less their share of the duplicates. */
-				Path	   *subpath = ((UniquePath *) path)->subpath;
-
-				if (subpath->rows <= 0)
-					return 0.0;
-				return yb_path_startup_rows(subpath) *
-					path->rows / subpath->rows;
-			}
+			return ((UniquePath *) path)->subpath;
 		default:
-			return path->yb_startup_rows;
+			return NULL;
 	}
+}
+
+/*
+ * yb_path_startup_rows
+ *	  The number of the path's rows that the path's startup_cost pays for
+ *	  (yb_startup_rows).  A path that stores no number of its own passes on
+ *	  that of its subpath (yb_path_rows_subpath): the rows that it returns
+ *	  for those rows of the subpath.
+ */
+Cardinality
+yb_path_startup_rows(Path *path)
+{
+	Path	   *subpath = yb_path_rows_subpath(path);
+
+	if (subpath == NULL)
+		return path->yb_startup_rows;
+	if (subpath->rows <= 0)
+		return 0.0;
+	return yb_path_startup_rows(subpath) * path->rows / subpath->rows;
 }
 
 /*
  * yb_path_even_run_cost
  *	  The part of the path's run cost that is spread evenly over all of the
- *	  path's rows (yb_even_run_cost), looking through the same path types as
- *	  yb_path_startup_rows.  Those add their own work for each row to the
- *	  run cost of their subpath.  For a nested loop, that work includes the
- *	  scans of the inner side, and the subpath is the outer side.
+ *	  path's rows (yb_even_run_cost).  A path that stores no part of its
+ *	  own (yb_path_rows_subpath) adds its own work for each row to the part
+ *	  of its subpath.  For a nested loop, that work includes the scans of
+ *	  the inner side.
  */
 Cost
 yb_path_even_run_cost(Path *path)
 {
-	Path	   *subpath;
+	Path	   *subpath = yb_path_rows_subpath(path);
 
-	switch (nodeTag(path))
-	{
-		case T_ProjectionPath:
-			subpath = ((ProjectionPath *) path)->subpath;
-			break;
-		case T_NestPath:
-			if (yb_is_nestloop_batched((NestPath *) path))
-				return 0.0;
-			subpath = ((NestPath *) path)->jpath.outerjoinpath;
-			break;
-		case T_UniquePath:
-			subpath = ((UniquePath *) path)->subpath;
-			break;
-		default:
-			return path->yb_even_run_cost;
-	}
+	if (subpath == NULL)
+		return path->yb_even_run_cost;
 
 	return yb_path_even_run_cost(subpath) +
 		(path->total_cost - path->startup_cost) -
@@ -12797,11 +12955,13 @@ yb_path_even_run_cost(Path *path)
  * of the path's rows: what PostgreSQL does for each row, such as local
  * filters and the target list.  The rest of the run cost is the storage work
  * for the rows after the first startup_rows, so it is spread over those later
- * rows only.
+ * rows only.  storage_rows is the number of rows whose storage work the first
+ * 'rows' rows take: 'rows' itself, or more for a path that does the storage
+ * work of several rows at a time (yb_path_storage_rows).
  */
 Cost
 yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
-					 double startup_rows, double rows)
+					 double startup_rows, double rows, double storage_rows)
 {
 	double		later_rows = path_rows - startup_rows;
 	Cost		cost;
@@ -12811,11 +12971,341 @@ yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
 
 	even_run_cost = fmax(fmin(even_run_cost, run_cost), 0.0);
 	cost = even_run_cost * fmin(rows, path_rows) / path_rows;
-	if (rows > startup_rows && later_rows > 0)
+	if (storage_rows > startup_rows && later_rows > 0)
 		cost += (run_cost - even_run_cost) *
-			fmin(rows - startup_rows, later_rows) / later_rows;
+			fmin(storage_rows - startup_rows, later_rows) / later_rows;
 
 	return cost;
+}
+
+/*
+ * yb_path_storage_rows
+ *	  The number of the path's rows whose storage work is done when the path
+ *	  has returned its first 'rows' rows.  A path with a subpath that it
+ *	  gets its rows from (yb_path_rows_subpath) passes on the number of the
+ *	  subpath.
+ *
+ * A batched nested loop reads a batch of outer rows and probes the inner
+ * side with it before it returns the first join row of the batch.  The rows
+ * after those that its startup cost pays for come in batches of
+ * yb_bnl_batch_size outer rows, so the number runs to the end of the batch
+ * that holds the last of 'rows'.
+ */
+static double
+yb_path_storage_rows(Path *path, double rows)
+{
+	Path	   *subpath = yb_path_rows_subpath(path);
+
+	if (IsA(path, NestPath) && subpath == NULL)
+	{
+		Path	   *outer_path = ((NestPath *) path)->jpath.outerjoinpath;
+		double		batch_rows;
+		double		nbatches;
+
+		if (path->rows <= 0 || outer_path->rows <= 0)
+			return rows;
+
+		/*
+		 * A row that a rounding error puts past the end of a batch does not
+		 * count as a row of the next batch.
+		 */
+		batch_rows = path->rows * yb_bnl_batch_size / outer_path->rows;
+		nbatches = ceil((rows - path->yb_startup_rows) / batch_rows - 1.0e-6);
+		if (nbatches <= 0)
+			return rows;
+		return fmin(path->yb_startup_rows + nbatches * batch_rows,
+					path->rows);
+	}
+
+	/* The rows of the subpath's rows whose storage work is done. */
+	if (subpath == NULL || path->rows <= 0 || subpath->rows <= 0)
+		return rows;
+	return yb_path_storage_rows(subpath, rows * subpath->rows / path->rows) *
+		path->rows / subpath->rows;
+}
+
+/*
+ * yb_path_is_sorted_by_exprs
+ *	  Whether the path returns the rows that agree on all of exprs next to
+ *	  each other, because the path is sorted by them: every one of exprs is
+ *	  among the path's first list_length(exprs) sort keys.
+ */
+static bool
+yb_path_is_sorted_by_exprs(Path *path, List *exprs)
+{
+	ListCell   *lc;
+
+	foreach(lc, exprs)
+	{
+		Expr	   *expr = (Expr *) lfirst(lc);
+		bool		found = false;
+		ListCell   *lc2;
+
+		foreach(lc2, path->pathkeys)
+		{
+			PathKey    *pathkey = lfirst_node(PathKey, lc2);
+
+			if (foreach_current_index(lc2) >= list_length(exprs))
+				break;
+			if (find_ec_member_matching_expr(pathkey->pk_eclass, expr,
+											 path->parent->relids) != NULL)
+			{
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			return false;
+	}
+
+	return true;
+}
+
+/*
+ * yb_memoize_first_calls_cost
+ *	  What the first 'calls' calls of a Memoize node cost above their share
+ *	  of the cost of all of the node's calls.  outer_path is the outer side
+ *	  of the nested loop that calls the node.
+ *
+ * cost_memoize_rescan() costs every call by the hit ratio of all est_calls
+ * calls.  The first calls have a lower hit ratio, because a key misses the
+ * cache at its first call: with every key equally likely at each call, the
+ * first calls hold more distinct keys than their share of all the keys,
+ * which is what the hit ratio of all calls would take.  They do hold only
+ * that share when the outer path is sorted by the cache keys, because the
+ * calls of a key then follow each other.
+ *
+ * The hit ratio of the first calls is estimated as cost_memoize_rescan()
+ * estimates that of all calls, from the estimates it stored in the path.
+ * The calls that the lower ratio turns from hits into misses each cost a
+ * scan of the subpath.
+ */
+static Cost
+yb_memoize_first_calls_cost(MemoizePath *mpath, Path *outer_path,
+							double calls)
+{
+	Cardinality est_calls = mpath->est_calls;
+	Cardinality ndistinct = mpath->est_unique_keys;
+	Cardinality first_ndistinct;
+	double		first_hit_ratio;
+
+	if (calls <= 0 || calls >= est_calls || ndistinct <= 0)
+		return 0.0;
+
+	if (yb_path_is_sorted_by_exprs(outer_path, mpath->param_exprs))
+		first_ndistinct = fmax(ndistinct * calls / est_calls, 1.0);
+	else
+		first_ndistinct = ndistinct *
+			(1.0 - pow(1.0 - 1.0 / fmax(ndistinct, 1.0), calls));
+
+	/* Calls that are fewer than their distinct keys have no hit. */
+	first_hit_ratio = fmax((calls - first_ndistinct) / calls, 0.0) *
+		fmin(mpath->est_entries / first_ndistinct, 1.0);
+	if (first_hit_ratio >= mpath->est_hit_ratio)
+		return 0.0;
+
+	return calls * mpath->subpath->total_cost *
+		(mpath->est_hit_ratio - first_hit_ratio);
+}
+
+/*
+ * yb_inner_first_scan_cost
+ *	  What the first 'rows' rows of a nested loop cost above their share of
+ *	  the loop's run cost, because the loop's first scan of its inner side
+ *	  costs more than a rescan.  'calls' is the number of outer rows that
+ *	  the rows come from.
+ *
+ * An inner side that keeps its rows, such as a Materialize node, reads its
+ * input in the first scan only, so cost_rescan() gives a rescan a lower run
+ * cost than the first scan.  The loop's run cost holds the difference once,
+ * and the first rows' share of the run cost holds only their fraction of it
+ * (yb_path_even_run_cost).  The loop makes the first scan for its first
+ * outer row, though, so the first rows pay the whole difference, or the part
+ * of it that 'calls' gives when the rows come from less than one outer row.
+ * Without this cost, a LIMIT of a few rows is charged almost nothing for the
+ * read of the whole input, however many read requests the read takes.
+ *
+ * As in final_cost_nestloop(), a loop that leaves the inner scan at an outer
+ * row's first match (a semi or anti join, or a unique inner side) pays for
+ * the whole first scan.
+ */
+static Cost
+yb_inner_first_scan_cost(NestPath *nest, double calls, double rows)
+{
+	Path	   *path = &nest->jpath.path;
+	Path	   *inner_path = nest->jpath.innerjoinpath;
+	Cost		rescan_startup_cost;
+	Cost		rescan_total_cost;
+	Cost		first_scan_cost;
+	double		scan_frac;
+
+	/* cost_rescan() uses the root only for a Memoize node. */
+	Assert(!IsA(inner_path, MemoizePath));
+	cost_rescan(NULL, inner_path, &rescan_startup_cost, &rescan_total_cost);
+	first_scan_cost = (inner_path->total_cost - inner_path->startup_cost) -
+		(rescan_total_cost - rescan_startup_cost);
+	if (first_scan_cost <= 0)
+		return 0.0;
+
+	/*
+	 * The part of the first scan that the rows take, less the rows' share of
+	 * the loop's rows: their share of the run cost holds that much of the
+	 * difference already.
+	 */
+	scan_frac = fmin(calls, 1.0) - fmin(rows, path->rows) / path->rows;
+	if (scan_frac <= 0)
+		return 0.0;
+
+	return first_scan_cost * scan_frac;
+}
+
+/*
+ * yb_first_rows_extra_cost
+ *	  What the path's first 'rows' rows cost above their share of the path's
+ *	  run cost, because of the inner sides of the nested loops that produce
+ *	  the rows: the first calls of a Memoize node miss its cache more often
+ *	  than all of its calls (yb_memoize_first_calls_cost), and the first scan
+ *	  of an inner side of another kind can cost more than a rescan
+ *	  (yb_inner_first_scan_cost).
+ *
+ * The startup cost of a batched nested loop holds this cost of its outer
+ * side for yb_startup_outer_rows outer rows (initial_cost_nestloop), so only
+ * the outer rows after those count for it.
+ *
+ * A path that only passes on the rows of a subpath (yb_path_rows_subpath)
+ * has this cost for the subpath's rows that its first 'rows' rows come from.
+ *
+ * A hash join reads its outer side, and a merge join each side that it does
+ * not sort, only as far as the join's first 'rows' rows take, so the nested
+ * loops of such a side count for the side's rows up to there.  The inner
+ * side of a hash join and a side that a merge join sorts are read whole
+ * before the join's first row.  The nested loops of such a side produce all
+ * of their rows, which the path's cost holds, so the side adds nothing here.
+ *
+ * Like the rows that a path's startup cost pays for, this cost is part of
+ * the YB cost model, and is 0 without yb_enable_base_scans_cost_model.
+ */
+Cost
+yb_first_rows_extra_cost(Path *path, double rows)
+{
+	Path	   *subpath;
+
+	if (!yb_enable_base_scans_cost_model)
+		return 0.0;
+
+	switch (nodeTag(path))
+	{
+		case T_NestPath:
+			{
+				NestPath   *nest = (NestPath *) path;
+				Path	   *outer_path = nest->jpath.outerjoinpath;
+				Path	   *inner_path = nest->jpath.innerjoinpath;
+				double		calls;
+				Cost		cost;
+
+				if (path->rows <= 0)
+					return 0.0;
+
+				/* The outer rows that the join's rows come from. */
+				calls = fmin(rows, path->rows) * outer_path->rows / path->rows;
+				cost = yb_first_rows_extra_cost(outer_path, calls);
+
+				if (yb_is_nestloop_batched(nest))
+				{
+					double		startup_calls = nest->yb_startup_outer_rows;
+
+					if (calls <= startup_calls)
+						return 0.0;
+					return fmax(cost -
+								yb_first_rows_extra_cost(outer_path,
+														 startup_calls),
+								0.0);
+				}
+
+				if (IsA(inner_path, MemoizePath))
+					cost +=
+						yb_memoize_first_calls_cost((MemoizePath *) inner_path,
+													outer_path, calls);
+				else
+					cost += yb_inner_first_scan_cost(nest, calls, rows);
+				return cost;
+			}
+		case T_HashPath:
+			{
+				JoinPath   *join = &((HashPath *) path)->jpath;
+				Path	   *outer_path = join->outerjoinpath;
+				double		outer_rows;
+
+				if (path->rows <= 0)
+					return 0.0;
+
+				/* The outer rows that the join's rows come from. */
+				outer_rows = fmin(rows, path->rows) *
+					outer_path->rows / path->rows;
+				return yb_first_rows_extra_cost(outer_path, outer_rows);
+			}
+		case T_MergePath:
+			{
+				MergePath  *merge = (MergePath *) path;
+				Path	   *outer_path = merge->jpath.outerjoinpath;
+				Path	   *inner_path = merge->jpath.innerjoinpath;
+				double		outer_skip_rows = merge->yb_outer_skip_rows;
+				double		inner_skip_rows = merge->yb_inner_skip_rows;
+				double		rows_frac;
+				double		side_rows;
+				Cost		cost = 0.0;
+
+				if (path->rows <= 0)
+					return 0.0;
+
+				/*
+				 * Of a side, the rows that the join reads before its first
+				 * row, and the join's rows' share of the rest that the join
+				 * reads.
+				 */
+				rows_frac = fmin(rows, path->rows) / path->rows;
+				if (merge->outersortkeys == NIL)
+				{
+					side_rows = outer_skip_rows +
+						(merge->yb_outer_rows - outer_skip_rows) * rows_frac;
+					cost += yb_first_rows_extra_cost(outer_path, side_rows);
+				}
+				if (merge->innersortkeys == NIL)
+				{
+					side_rows = inner_skip_rows +
+						(merge->yb_inner_rows - inner_skip_rows) * rows_frac;
+					cost += yb_first_rows_extra_cost(inner_path, side_rows);
+				}
+				return cost;
+			}
+		default:
+			break;
+	}
+
+	/* The subpath's rows that the path's rows come from. */
+	subpath = yb_path_rows_subpath(path);
+	if (subpath == NULL || path->rows <= 0)
+		return 0.0;
+	return yb_first_rows_extra_cost(subpath,
+									fmin(rows, path->rows) *
+									subpath->rows / path->rows);
+}
+
+/*
+ * yb_path_run_cost_for_rows
+ *	  The part of the path's run cost that producing the path's first 'rows'
+ *	  rows takes: yb_run_cost_for_rows() with what the path stores, and what
+ *	  the path's nested loops cost more for those rows
+ *	  (yb_first_rows_extra_cost).
+ */
+Cost
+yb_path_run_cost_for_rows(Path *path, double rows)
+{
+	return yb_run_cost_for_rows(path->total_cost - path->startup_cost,
+								yb_path_even_run_cost(path), path->rows,
+								yb_path_startup_rows(path), rows,
+								yb_path_storage_rows(path, rows)) +
+		yb_first_rows_extra_cost(path, rows);
 }
 
 /*

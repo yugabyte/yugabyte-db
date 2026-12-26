@@ -367,7 +367,9 @@ extern Cardinality yb_path_startup_rows(Path *path);
 extern Cost yb_path_even_run_cost(Path *path);
 extern Cost yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost,
 								 double path_rows, double startup_rows,
-								 double rows);
+								 double rows, double storage_rows);
+extern Cost yb_first_rows_extra_cost(Path *path, double rows);
+extern Cost yb_path_run_cost_for_rows(Path *path, double rows);
 extern void yb_cost_append_for_one_partition(PlannerInfo *root,
 											 AppendPath *apath);
 

@@ -1381,14 +1381,12 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF
 (38 rows)
 
 EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(enable_parallel_append off) Set(yb_max_merge_scan_streams 64)*/ SELECT r5n.r2, r5n.r3, parent.r3, r5n.n, parent.n FROM parent JOIN r5n ON r5n.r3 = parent.r3 ORDER BY r5n.r2 LIMIT 5;
-                                             QUERY PLAN                                              
------------------------------------------------------------------------------------------------------
+                                                 QUERY PLAN                                                  
+-------------------------------------------------------------------------------------------------------------
  Limit (actual rows=5.00 loops=1)
    Output: r5n.r2, r5n.r3, parent.r3, r5n.n, parent.n
    ->  Nested Loop (actual rows=5.00 loops=1)
          Output: r5n.r2, r5n.r3, parent.r3, r5n.n, parent.n
-         Join Filter: (r5n.r3 = parent.r3)
-         Rows Removed by Join Filter: 37
          ->  Index Scan using r5n_expr_r2_r3_r4_idx on public.r5n (actual rows=1.00 loops=1)
                Output: r5n.r2, r5n.r3, r5n.n
                Index Cond: ((yb_hash_code(r5n.r2, r5n.r3, r5n.r4) % 3) = ANY ('{0,1,2}'::integer[]))
@@ -1402,21 +1400,27 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF
                Storage Index Read Requests: 1
                Storage Index Read Ops: 3
                Storage Index Rows Scanned: 15
-         ->  Materialize (actual rows=42.00 loops=1)
+         ->  Memoize (actual rows=5.00 loops=1)
                Output: parent.r3, parent.n
-               ->  Append (actual rows=42.00 loops=1)
-                     ->  Seq Scan on public.child1a parent_2 (actual rows=42.00 loops=1)
+               Cache Key: r5n.r3
+               Cache Mode: logical
+               ->  Append (actual rows=5.00 loops=1)
+                     ->  Index Scan using child1a_pkey on public.child1a parent_2 (actual rows=5.00 loops=1)
                            Output: parent_2.r3, parent_2.n
-                           Storage Table Read Requests: 4
-                           Storage Table Read Ops: 5
-                           Storage Table Rows Scanned: 53
-                     ->  Seq Scan on public.child1b parent_3 (never executed)
+                           Index Cond: (parent_2.r3 = r5n.r3)
+                           Storage Table Read Requests: 1
+                           Storage Table Read Ops: 1
+                           Storage Table Rows Scanned: 5
+                     ->  Index Scan using child1b_pkey on public.child1b parent_3 (never executed)
                            Output: parent_3.r3, parent_3.n
-                     ->  Seq Scan on public.child2 parent_4 (never executed)
+                           Index Cond: (parent_3.r3 = r5n.r3)
+                     ->  Index Scan using child2_pkey on public.child2 parent_4 (never executed)
                            Output: parent_4.r3, parent_4.n
-                     ->  Seq Scan on public.child3 parent_5 (never executed)
+                           Index Cond: (parent_4.r3 = r5n.r3)
+                     ->  Index Scan using child3_pkey on public.child3 parent_5 (never executed)
                            Output: parent_5.r3, parent_5.n
-(33 rows)
+                           Index Cond: (parent_5.r3 = r5n.r3)
+(37 rows)
 
 /*+Set(enable_parallel_append off) Set(yb_max_merge_scan_streams 0)*/ SELECT r5n.r2, r5n.r3, parent.r3, r5n.n, parent.n FROM parent JOIN r5n ON r5n.r3 = parent.r3 ORDER BY r5n.r2 LIMIT 5;
  r2 | r3 | r3 |   n   |   n   

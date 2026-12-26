@@ -3194,6 +3194,7 @@ create_nestloop_path(PlannerInfo *root,
 	pathnode->jpath.joinrestrictinfo = restrict_clauses;
 
 	pathnode->yb_first_batch_size = workspace->yb_first_batch_size;
+	pathnode->yb_startup_outer_rows = workspace->yb_startup_outer_rows;
 
 	if (IsYugaByteEnabled())
 	{
@@ -5987,18 +5988,23 @@ yb_get_partitioned_parampathinfo(PlannerInfo *root, RelOptInfo *rel,
 /*
  * yb_adjust_limit_costs_for_startup_rows
  *	  Redo the costs of adjust_limit_rows_costs() for an input whose startup
- *	  cost pays for some of its rows (yb_path_startup_rows).  The costs stay
- *	  as they are for an input whose startup cost pays for none of its rows,
- *	  or for all of them.
+ *	  cost pays for some of its rows (yb_path_startup_rows), and add what the
+ *	  input's nested loops cost more for the rows that the Limit reads.
  *
  * As in adjust_limit_rows_costs(), the Limit is charged the share of the
  * input's run cost that corresponds to the rows it reads.  Unlike
  * adjust_limit_rows_costs(), only the part of the run cost that is spread
  * evenly over all rows (yb_path_even_run_cost) is shared out in that way.
  * The rest is the cost of the rows after the ones the startup cost pays for,
- * so its share is taken of those later rows (yb_run_cost_for_rows).  A Limit
- * whose offset and count the startup cost's rows cover reads none of the
- * later rows and is charged none of that part.
+ * so its share is taken of those later rows (yb_path_run_cost_for_rows).  A
+ * Limit whose offset and count the startup cost's rows cover reads none of
+ * the later rows and is charged none of that part.  That share stays as
+ * adjust_limit_rows_costs() has it for an input whose startup cost pays for
+ * none of its rows, or for all of them.
+ *
+ * Neither share holds what the inner sides of the input's nested loops cost
+ * more for the loops' first rows than for all of their rows, so that cost is
+ * added for every input (yb_first_rows_extra_cost).
  */
 static void
 yb_adjust_limit_costs_for_startup_rows(Path *subpath,
@@ -6007,14 +6013,9 @@ yb_adjust_limit_costs_for_startup_rows(Path *subpath,
 									   Cost *startup_cost, Cost *total_cost)
 {
 	double		input_rows = subpath->rows;
-	Cost		input_run_cost = subpath->total_cost - subpath->startup_cost;
 	Cardinality startup_rows = yb_path_startup_rows(subpath);
-	Cost		even_run_cost = yb_path_even_run_cost(subpath);
 	double		offset_rows = 0;
 	double		count_rows;
-
-	if (startup_rows <= 0 || startup_rows >= input_rows)
-		return;
 
 	if (offset_est != 0)
 	{
@@ -6048,6 +6049,14 @@ yb_adjust_limit_costs_for_startup_rows(Path *subpath,
 		offset_rows + count_rows < input_rows)
 		count_rows += 1;
 
+	if (startup_rows <= 0 || startup_rows >= input_rows)
+	{
+		*startup_cost += yb_first_rows_extra_cost(subpath, offset_rows);
+		*total_cost += yb_first_rows_extra_cost(subpath,
+												offset_rows + count_rows);
+		return;
+	}
+
 	/*
 	 * As in adjust_limit_rows_costs(), the startup cost is charged for the
 	 * rows that the Limit skips and not for the first row that the Limit
@@ -6058,11 +6067,9 @@ yb_adjust_limit_costs_for_startup_rows(Path *subpath,
 	 * of an inner scan that the row does not need.
 	 */
 	*startup_cost = subpath->startup_cost +
-		yb_run_cost_for_rows(input_run_cost, even_run_cost, input_rows,
-							 startup_rows, offset_rows);
+		yb_path_run_cost_for_rows(subpath, offset_rows);
 	*total_cost = subpath->startup_cost +
-		yb_run_cost_for_rows(input_run_cost, even_run_cost, input_rows,
-							 startup_rows, offset_rows + count_rows);
+		yb_path_run_cost_for_rows(subpath, offset_rows + count_rows);
 }
 
 /*

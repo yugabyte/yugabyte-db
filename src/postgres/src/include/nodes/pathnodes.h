@@ -2266,6 +2266,10 @@ typedef struct YbIndexPathInfo
  * yb_startup_rows.  Read the two with yb_path_startup_rows() and
  * yb_path_even_run_cost(), which look through the path types that do not
  * store them.
+ * 'yb_startup_rows_cost' is the part of a scan's startup_cost that is the
+ * storage work for its yb_startup_rows.  The rest of the startup cost is
+ * what a request costs whatever the number of its rows.  It is 0 for a path
+ * that does not split its startup cost in that way.
  */
 typedef struct Path
 {
@@ -2324,6 +2328,7 @@ typedef struct Path
 	bool		ybHasHintedUid; /* force this path using UID? */
 	Cardinality yb_startup_rows;	/* rows that startup_cost pays for */
 	Cost		yb_even_run_cost;	/* run cost spread over all rows */
+	Cost		yb_startup_rows_cost;	/* startup cost of yb_startup_rows */
 	bool		ybHasProhibitedJoin;	/* uses a join the hints prohibit? */
 } Path;
 
@@ -2796,7 +2801,10 @@ typedef struct JoinPath
  *
  * YB: yb_first_batch_size is the number of outer rows the BNL pulls for
  * its first batch: yb_bnl_batch_size unless the LIMIT-driven first-batch
- * trimming shrinks it.
+ * trimming shrinks it.  yb_startup_outer_rows is the number of outer rows
+ * whose run cost the BNL's startup cost holds (initial_cost_nestloop).  A
+ * BNL also stores the yb_startup_rows and the yb_even_run_cost of its Path
+ * (final_cost_nestloop).
  */
 
 typedef struct NestPath
@@ -2805,6 +2813,7 @@ typedef struct NestPath
 
 	/* YB fields */
 	int			yb_first_batch_size;	/* BNL first-batch outer rows */
+	Cardinality yb_startup_outer_rows;	/* outer rows paid by startup */
 } NestPath;
 
 /*
@@ -2846,6 +2855,11 @@ typedef struct NestPath
  *
  * materialize_inner is true if a Material node should be placed atop the
  * inner input.  This may appear with or without an inner Sort step.
+ *
+ * YB: yb_outer_rows is the number of the outer path's rows that the merge
+ * join is expected to read, and yb_outer_skip_rows the number of those that
+ * it reads before its first join row.  yb_inner_rows and yb_inner_skip_rows
+ * are the same numbers for the inner path (final_cost_mergejoin).
  */
 
 typedef struct MergePath
@@ -2858,6 +2872,12 @@ typedef struct MergePath
 										 * outer path */
 	bool		skip_mark_restore;	/* can executor skip mark/restore? */
 	bool		materialize_inner;	/* add Materialize to inner? */
+
+	/* YB fields */
+	Cardinality yb_outer_rows;	/* outer rows that the join reads */
+	Cardinality yb_outer_skip_rows; /* outer rows before the first join row */
+	Cardinality yb_inner_rows;	/* inner rows that the join reads */
+	Cardinality yb_inner_skip_rows; /* inner rows before the first join row */
 } MergePath;
 
 /*
@@ -4157,7 +4177,12 @@ typedef struct
  * the NestPath (see there); yb_outer_skip_rows is the estimated count of
  * leading outer rows with no inner match, and yb_sorted_batches whether the
  * BNL sorts each batch's output, both consumed by initial_cost_nestloop's
- * startup adjustment.
+ * startup adjustment.  yb_limit_bound_kept is whether the LIMIT's row bound
+ * is still in effect when the BNL runs, which the executor's trimming of the
+ * first batch needs.  yb_startup_rows_frac is the share of the BNL's rows
+ * that its startup cost pays for, which initial_cost_nestloop passes to
+ * final_cost_nestloop.  yb_startup_outer_rows is copied onto the NestPath
+ * (see there).
  */
 typedef struct JoinCostWorkspace
 {
@@ -4188,6 +4213,9 @@ typedef struct JoinCostWorkspace
 	int			yb_first_batch_size; /* LIMIT-trimmed first-batch size */
 	double		yb_outer_skip_rows; /* leading outer rows with no match */
 	bool		yb_sorted_batches;	/* BNL sorts each batch's output */
+	bool		yb_limit_bound_kept;	/* no Sort clears the LIMIT's bound */
+	double		yb_startup_rows_frac;	/* share of rows paid by startup */
+	Cardinality yb_startup_outer_rows;	/* outer rows paid by startup */
 } JoinCostWorkspace;
 
 /*
