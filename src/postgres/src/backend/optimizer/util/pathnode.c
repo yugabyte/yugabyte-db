@@ -1682,17 +1682,7 @@ create_index_path(PlannerInfo *root,
 
 	pathnode->yb_index_path_info.merge_scan_info = yb_merge_scan_info;
 
-	if (IsYugaByteEnabled() &&
-		yb_enable_base_scans_cost_model &&
-		index->relam == LSM_AM_OID)
-	{
-		yb_cost_index(pathnode, root, loop_count, partial_path);
-	}
-	else
-	{
-		cost_index(pathnode, root, loop_count, partial_path);
-	}
-
+	cost_index(pathnode, root, loop_count, partial_path);
 
 	/*
 	 * cost_index will set disabled_nodes to 1 if this rel is not allowed to
@@ -5787,7 +5777,7 @@ yb_create_distinct_index_path(PlannerInfo *root,
 		yb_enable_base_scans_cost_model &&
 		index->relam == LSM_AM_OID)
 	{
-		yb_cost_index(pathnode, root, loop_count, false /* partial_path */ );
+		cost_index(pathnode, root, loop_count, false /* partial_path */ );
 		numDistinctRows = pathnode->path.rows;
 	}
 	else
