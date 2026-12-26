@@ -30,6 +30,17 @@ public class TestPgRegressPlannerEstimates extends BasePgRegressTest {
         flagMap.put("ysql_enable_auto_analyze", "false");
         // Encourage memstore flush for stabilizing the execution metrics.
         flagMap.put("memstore_size_mb", "1");
+        // The default block cache is 50% of the mini cluster's 1GB memory limit (which cannot be
+        // raised: MiniYBCluster appends memory_limit_hard_bytes after these flags), and scanning
+        // the 1.5GB t1m table of yb.orig.parallel_cost_parity fills it, leaving too little for
+        // everything else.
+        flagMap.put("db_block_cache_size_bytes", String.valueOf(128L * 1024 * 1024));
+        // Let log GC reclaim the t1m load's WAL while it is being written.  The 900s default
+        // outlives the test, so every segment is retained and the host free space can fall under
+        // reject_writes_min_disk_space_pct.  A low retention needs the xCluster staleness check
+        // disabled (0 bypasses it), or every tserver fails flag validation at startup.
+        flagMap.put("log_min_seconds_to_retain", "10");
+        flagMap.put("xcluster_checkpoint_max_staleness_secs", "0");
         return flagMap;
     }
 

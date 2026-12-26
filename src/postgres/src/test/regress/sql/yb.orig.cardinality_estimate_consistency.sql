@@ -270,6 +270,139 @@ drop table queries;
 
 
 --
+-- Row count estimates of the Sort and Aggregate nodes of a parallel plan.
+-- Every plan is a chain: each node has one input, and the last one is an
+-- index scan.
+--
+create table queries (qid serial, query text, primary key (qid ASC));
+
+insert into queries values
+    -- Sort whose input is the scan
+    (DEFAULT, $$select pk, d from r where b <= 5000 order by d$$),
+
+    -- Aggregate over a Sort, one group for each row
+    (DEFAULT, $$select d, count(*) from r where pk <= 5000 group by d order by d$$),
+
+    -- Sort over a hashed Aggregate, two groups
+    (DEFAULT, $$select bl, count(*), max(c) from r where pk <= 5000 group by bl order by bl$$),
+
+    -- Aggregate over a Sort, with a filter on the scan
+    (DEFAULT, $$select c, count(*) from r where b <= 5000 and b % 100 <= 33 group by c order by c$$),
+
+    -- Aggregate over a Sort, several rows for each group
+    (DEFAULT, $$/*+ Set(enable_hashagg off) */ select a, count(*) from r where b <= 5000 group by a order by a$$);
+
+select * from queries order by qid;
+
+create view plan_chain_estimates as
+with recursive chain as (
+    select
+        q.qid,
+        1 lvl,
+        js.explain_line::jsonb #> '{0,Plan}' node
+    from
+        queries q,
+        lateral explain_query_json(q.query) js
+    union all
+    select qid, lvl + 1, node #> '{Plans,0}'
+    from chain
+    where node ? 'Plans'
+)
+select
+    qid,
+    lvl,
+    case when node->>'Partial Mode' in ('Partial', 'Finalize')
+         then (node->>'Partial Mode') || ' ' else '' end ||
+    (node->>'Node Type') node_name,
+    (node->>'Plan Rows')::float8 plan_rows,
+    lead((node->>'Plan Rows')::float8) over w input_rows,
+    last_value((node->>'Plan Rows')::float8) over (
+        w rows between unbounded preceding and unbounded following) scan_rows
+from chain
+window w as (partition by qid order by lvl);
+
+-- Keep the baseline serial: yb_enable_cbo = on dynamically raises
+-- yb_parallel_range_rows.
+set yb_parallel_range_rows = 0;
+
+create table serial_chain_estimates as
+select * from plan_chain_estimates;
+
+-- Repeat with parallel plans forced.
+set yb_test_force_parallel = force;
+set max_parallel_workers_per_gather = 2;
+
+create table parallel_chain_estimates as
+select * from plan_chain_estimates;
+
+reset max_parallel_workers_per_gather;
+reset yb_test_force_parallel;
+reset yb_parallel_range_rows;
+
+-- Plan shapes; also guards the comparison below from passing vacuously.
+select
+    qid,
+    (select string_agg(node_name, ' / ' order by lvl)
+     from serial_chain_estimates s where s.qid = q.qid) serial_plan,
+    (select string_agg(node_name, ' / ' order by lvl)
+     from parallel_chain_estimates p where p.qid = q.qid) parallel_plan
+from queries q
+order by qid;
+
+-- The scan's rows of the parallel plan are the rows of one worker.  The
+-- relations below hold whatever the number that the planner divides the
+-- serial scan's rows by:
+--   1. A Sort has the rows of its input.
+--   2. A Gather Merge has the rows of its input times the serial scan's rows
+--      over the parallel scan's rows.
+--   3. The first node of the parallel plan has the rows of the first node of
+--      the serial plan.
+--   4. An Aggregate has no more rows than its input.
+--   5. A Partial Aggregate has no more rows than the serial plan's Aggregate.
+-- Relations 2 and 3 allow for the rounding of the parallel scan's rows:
+-- half a row for one worker is 1.2 rows for two workers and the leader.
+-- Expect no rows.
+with nodes as (
+    select 'serial' plan, * from serial_chain_estimates
+    union all
+    select 'parallel' plan, * from parallel_chain_estimates
+),
+serial as (
+    select
+        qid,
+        max(plan_rows) filter (where lvl = 1) first_rows,
+        max(scan_rows) scan_rows,
+        max(plan_rows) filter (where node_name = 'Aggregate') agg_rows
+    from serial_chain_estimates
+    group by qid
+)
+select v.relation, n.plan, n.qid, n.lvl, n.node_name
+from
+    nodes n
+    join serial s using (qid),
+    lateral (
+        values
+            (1, n.node_name = 'Sort' and n.plan_rows <> n.input_rows),
+            (2, n.plan = 'parallel' and n.node_name = 'Gather Merge' and
+                abs(n.plan_rows -
+                    n.input_rows * s.scan_rows / n.scan_rows) > 2),
+            (3, n.plan = 'parallel' and n.lvl = 1 and
+                abs(n.plan_rows - s.first_rows) > 1),
+            (4, n.node_name like '%Aggregate' and
+                n.plan_rows > n.input_rows),
+            (5, n.node_name = 'Partial Aggregate' and
+                n.plan_rows > s.agg_rows)
+    ) v(relation, violated)
+where v.violated
+order by v.relation, n.plan, n.qid, n.lvl;
+
+drop view plan_chain_estimates;
+drop table serial_chain_estimates;
+drop table parallel_chain_estimates;
+drop table queries;
+
+
+--
 -- parameterized filter condition in Bitmap Table Scan.
 -- the selectivity should be close to DEFAULT_INEQ_SEL (0.3333333333333333).
 --

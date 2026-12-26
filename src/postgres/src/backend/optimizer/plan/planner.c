@@ -9186,6 +9186,13 @@ create_unique_paths(PlannerInfo *root, RelOptInfo *rel, SpecialJoinInfo *sjinfo)
 	unique_rel->cheapest_parameterized_paths = NIL;
 
 	/*
+	 * YB: clear the path that yb_test_force_parallel recorded for rel as
+	 * well.  Left in the copy, set_cheapest() would make a path of rel the
+	 * cheapest path of unique_rel.
+	 */
+	unique_rel->yb_forced_gather_path = NULL;
+
+	/*
 	 * Build the target list for the unique rel.  We also build the pathkeys
 	 * that represent the ordering requirements for the sort-based
 	 * implementation, and the list of SortGroupClause nodes that represent
@@ -9558,6 +9565,13 @@ create_partial_unique_paths(PlannerInfo *root, RelOptInfo *input_rel,
 	partial_unique_rel->cheapest_startup_path = NULL;
 	partial_unique_rel->cheapest_total_path = NULL;
 	partial_unique_rel->cheapest_parameterized_paths = NIL;
+
+	/*
+	 * YB: clear the path that yb_test_force_parallel recorded for input_rel as
+	 * well.  Left in the copy, set_cheapest() would make a path of input_rel
+	 * the cheapest path of partial_unique_rel.
+	 */
+	partial_unique_rel->yb_forced_gather_path = NULL;
 
 	/* Estimate number of output rows */
 	partial_unique_rel->rows = estimate_num_groups(root,

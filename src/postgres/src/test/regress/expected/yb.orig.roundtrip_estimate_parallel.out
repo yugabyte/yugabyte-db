@@ -724,3 +724,325 @@ reset yb_parallel_range_size;
 reset yb_parallel_setup_cost_per_relation;
 drop view check_gather_limit_estimates;
 drop function one_row_parallel_restricted;
+-- Block 5: an index condition that selects about half of a secondary index.
+-- A scan is estimated to request the parallel ranges that hold the rows of
+-- its index condition.  The index conditions of blocks 1b and 2 select most
+-- of the index, and the rounding of the requests of five loops covers the
+-- ranges that they leave out.
+--   80001, 81001: Index Scan (ce.r, the colocated ce.rC)
+--   80002, 81002: Index Only Scan
+delete from queries;
+insert into queries (qid, query) values
+    (80001, 'select ybctid, vv from ce.r where b between 5001 and 10000'),
+    (80002, 'select b, vv from ce.r where b between 5001 and 10000'),
+    (81001, 'select ybctid, vv from ce.rC where b between 5001 and 10000'),
+    (81002, 'select b, vv from ce.rC where b between 5001 and 10000');
+select * from queries order by qid;
+  qid  |                            query                            
+-------+-------------------------------------------------------------
+ 80001 | select ybctid, vv from ce.r where b between 5001 and 10000
+ 80002 | select b, vv from ce.r where b between 5001 and 10000
+ 81001 | select ybctid, vv from ce.rC where b between 5001 and 10000
+ 81002 | select b, vv from ce.rC where b between 5001 and 10000
+(4 rows)
+
+set yb_test_force_parallel = force;
+set max_parallel_workers_per_gather = 2;
+set yb_parallel_range_size = 1048576;
+-- The planner estimates one request for each parallel range.  At the default
+-- yb_parallel_fetch_row_limit a range of more than 1024 rows takes more.
+set yb_parallel_fetch_row_limit to 0;
+-- Without this setting the planner takes a Parallel Seq Scan for 80001.
+set enable_seqscan = off;
+update explain_query_options set with_analyze = false;
+select qid, nid, "Node Type", "Index Name"
+from check_roundtrip_estimates
+order by qid, nid;
+  qid  | nid |        Node Type         | Index Name 
+-------+-----+--------------------------+------------
+ 80001 |   1 | Parallel Index Scan      | r_b_idx
+ 80002 |   1 | Parallel Index Only Scan | r_b_idx
+ 81001 |   1 | Parallel Index Scan      | rc_b_idx
+ 81002 |   1 | Parallel Index Only Scan | rc_b_idx
+(4 rows)
+
+update explain_query_options set with_analyze = true;
+-- should return only the row of 81001: its Index Scan makes a request for
+-- every parallel range of rc_b_idx, also for the ranges that hold no row of
+-- its index condition.  The other three scans request only the ranges that
+-- hold such rows.
+-- TODO(#41843): expect no row once a Parallel Index Scan by a secondary index
+-- of a colocated table requests only the parallel ranges that hold rows of
+-- its index condition.
+select qid, nid, "Node Type", "Index Name", scan_kind, is_colocated,
+       "Estimated Table Roundtrips" est_t, "Estimated Index Roundtrips" est_i,
+       "Storage Table Read Requests" act_t,
+       "Storage Index Read Requests" act_i,
+       "Estimated Roundtrips" est, "Actual Roundtrips" act,
+       "Planned Loops" plan_loops, "Actual Loops" act_loops,
+       "Estimated Total Roundtrips" est_total,
+       "Actual Total Roundtrips" act_total,
+       "Total Estimates", "Field Layout"
+from check_roundtrip_estimates
+where "Total Estimates" <> 'passed' or "Field Layout" <> 'passed'
+order by qid, nid;
+  qid  | nid |      Node Type      | Index Name | scan_kind | is_colocated | est_t | est_i | act_t | act_i | est | act | plan_loops | act_loops | est_total | act_total | Total Estimates | Field Layout 
+-------+-----+---------------------+------------+-----------+--------------+-------+-------+-------+-------+-----+-----+------------+-----------+-----------+-----------+-----------------+--------------
+ 81001 |   1 | Parallel Index Scan | rc_b_idx   | idx       | t            |     1 |     0 |     3 |     0 |   1 |   3 |          3 |         3 |         3 |         9 | failed          | passed
+(1 row)
+
+reset enable_seqscan;
+-- Block 6: Parallel Append.  The executors spread over the children, so a
+-- child can run in fewer loops than the Gather has executors.  The requests
+-- of all the loops of a child together do not depend on which executors run
+-- it, and "Total Estimates" compares those.
+--   82001: Index Scan by the primary key and Seq Scan (ce.r)
+--   82002: Index Scan by the primary key, Index Only Scan and a Function
+--          Scan, which is not partial and is run by one executor (ce.rC)
+delete from queries;
+insert into queries (qid, query) values
+    (82001, 'select pk, vv from ce.r where pk between 1 and 5000'
+            ' union all'
+            ' select pk, vv from ce.r where b between 5001 and 10000'),
+    (82002, 'select pk, vv from ce.rC where pk between 1 and 5000'
+            ' union all'
+            ' select b, vv from ce.rC where b between 5001 and 10000'
+            ' union all'
+            ' select 1, ''x'' from generate_series(1, 10)');
+select * from queries order by qid;
+  qid  |                                                                                   query                                                                                   
+-------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ 82001 | select pk, vv from ce.r where pk between 1 and 5000 union all select pk, vv from ce.r where b between 5001 and 10000
+ 82002 | select pk, vv from ce.rC where pk between 1 and 5000 union all select b, vv from ce.rC where b between 5001 and 10000 union all select 1, 'x' from generate_series(1, 10)
+(2 rows)
+
+update explain_query_options set with_analyze = false;
+-- Every scan is a child of the Parallel Append.
+with recursive chain as (
+    select
+        q.qid, 1 lvl,
+        js.explain_line::jsonb #> '{0,Plan}' node
+    from
+        queries q,
+        lateral explain_query_json(q.query, false) js
+    union all
+    select qid, lvl + 1, node #> '{Plans,0}' from chain where node ? 'Plans'
+)
+select qid,
+       string_agg(case when (node->>'Parallel Aware')::boolean
+                       then 'Parallel ' else '' end || (node->>'Node Type'),
+                  ' / ' order by lvl) shape,
+       (select count(*) from check_roundtrip_estimates x
+        where x.qid = chain.qid) scans
+from chain
+where lvl <= 2
+group by qid
+order by qid;
+  qid  |          shape           | scans 
+-------+--------------------------+-------
+ 82001 | Gather / Parallel Append |     2
+ 82002 | Gather / Parallel Append |     2
+(2 rows)
+
+select qid, nid, "Node Type", "Index Name"
+from check_roundtrip_estimates
+order by qid, nid;
+  qid  | nid |        Node Type         | Index Name 
+-------+-----+--------------------------+------------
+ 82001 |   1 | Parallel Index Scan      | r_pkey
+ 82001 |   2 | Parallel Seq Scan        | 
+ 82002 |   1 | Parallel Index Only Scan | rc_b_idx
+ 82002 |   2 | Parallel Index Scan      | rc_pkey
+(4 rows)
+
+update explain_query_options set with_analyze = true;
+-- should not return any row.
+select qid, nid, "Node Type", "Index Name", scan_kind, is_colocated,
+       "Estimated Total Roundtrips" est_total,
+       "Actual Total Roundtrips" act_total,
+       "Total Estimates", "Field Layout"
+from check_roundtrip_estimates
+where "Total Estimates" <> 'passed' or "Field Layout" <> 'passed'
+order by qid, nid;
+ qid | nid | Node Type | Index Name | scan_kind | is_colocated | est_total | act_total | Total Estimates | Field Layout 
+-----+-----+-----------+------------+-----------+--------------+-----------+-----------+-----------------+--------------
+(0 rows)
+
+-- Block 7: a batched nested loop whose join is the input of a Gather.  The
+-- outer scan is divided among the executors and the inner scan is not: an
+-- executor runs the inner scan once for each batch of its outer rows.
+-- check_gather_bnl_estimates compares the two factors of the inner scan's
+-- requests:
+--   "Batch Requests": the requests of one batch.  EXPLAIN prints the estimate
+--     and the average of the loops as whole numbers, so the comparison allows
+--     one request.
+--   "Batches": the batches of all the executors together.  The plan has the
+--     outer scan's rows for one worker, and the Gather's rows over the join's
+--     rows is the factor between the rows of one worker and the rows of all
+--     the executors.  The estimate is the outer scan's rows times that
+--     factor, over yb_bnl_batch_size.  The last batch of an executor is not
+--     full, so the comparison allows one batch for each executor.
+-- The batches are not compared for each executor: the leader and the workers
+-- do not take equal shares of the outer rows, and their shares differ from
+-- run to run.
+--   83001, 84001: inner scan by the primary key (ce.r, the colocated ce.rC)
+--   83002, 84002: inner scan by the unique secondary index on b
+--   83003, 84003: inner scan by the secondary index on a, 10 rows for each
+--                 outer row
+create view check_gather_bnl_estimates as
+with joins as (
+    select
+        q.qid,
+        g.gather,
+        jsonb_path_query_first(
+            g.gather,
+            'strict $.** ? (@."Node Type" == "YB Batched Nested Loop")') bnl
+    from
+        queries q,
+        explain_query_options opt,
+        lateral explain_query_json(q.query, opt.with_analyze) js,
+        lateral (select jsonb_path_query_first(
+                            js.explain_line::jsonb,
+                            'strict $.** ? (@."Node Type" == "Gather")')
+            ) g(gather)
+),
+counts as (
+    select
+        qid,
+        inner_scan->>'Node Type' node_type,
+        inner_scan->>'Index Name' index_name,
+        coalesce((inner_scan->>'Estimated Table Roundtrips')::float8, 0) +
+        coalesce((inner_scan->>'Estimated Index Roundtrips')::float8, 0)
+            est_batch_requests,
+        coalesce((inner_scan->>'Storage Table Read Requests')::float8, 0) +
+        coalesce((inner_scan->>'Storage Index Read Requests')::float8, 0)
+            act_batch_requests,
+        (bnl #>> '{Plans,0,Plan Rows}')::float8 *
+        (gather->>'Plan Rows')::float8 / (bnl->>'Plan Rows')::float8 /
+        current_setting('yb_bnl_batch_size')::float8 est_batches,
+        (inner_scan->>'Actual Loops')::float8 act_batches,
+        (gather->>'Workers Launched')::float8 +
+        case when current_setting('parallel_leader_participation') = 'on'
+             then 1 else 0 end executors
+    from
+        joins,
+        lateral (select bnl #> '{Plans,1}') i(inner_scan)
+)
+select
+    qid,
+    node_type "Node Type",
+    index_name "Index Name",
+    est_batch_requests "Estimated Batch Requests",
+    act_batch_requests "Actual Batch Requests",
+    est_batches "Estimated Batches",
+    act_batches "Actual Batches",
+    case when abs(est_batch_requests - act_batch_requests) >
+              0.05 * act_batch_requests
+              and abs(est_batch_requests - act_batch_requests) > 1.0
+         then 'failed' else 'passed' end "Batch Requests",
+    case when abs(est_batches - act_batches) > 0.05 * act_batches
+              and abs(est_batches - act_batches) > executors
+         then 'failed' else 'passed' end "Batches"
+from counts;
+delete from queries;
+insert into queries (qid, query)
+with relations(rel, qidrel) as (
+    values ('ce.r',  0),
+           ('ce.rC', 1000)
+),
+joins(qidoff, query) as (
+    values (1, 'select a.pk, b.vv from @R@ a join @R@ b on b.pk = a.b'
+               ' where a.pk between 1 and 10000'),
+           (2, 'select a.pk, b.d from @R@ a join @R@ b on b.b = a.pk'
+               ' where a.pk between 1 and 10000'),
+           (3, 'select a.pk, b.d from @R@ a join @R@ b on b.a = a.pk'
+               ' where a.pk between 1 and 1200')
+)
+select
+    83000 + r.qidrel + j.qidoff as qid,
+    '/*+ Leading((a b)) YbBatchedNL(a b) IndexScan(b) */ ' ||
+    replace(j.query, '@R@', r.rel) as query
+from relations r, joins j;
+select * from queries order by qid;
+  qid  |                                                                    query                                                                     
+-------+----------------------------------------------------------------------------------------------------------------------------------------------
+ 83001 | /*+ Leading((a b)) YbBatchedNL(a b) IndexScan(b) */ select a.pk, b.vv from ce.r a join ce.r b on b.pk = a.b where a.pk between 1 and 10000
+ 83002 | /*+ Leading((a b)) YbBatchedNL(a b) IndexScan(b) */ select a.pk, b.d from ce.r a join ce.r b on b.b = a.pk where a.pk between 1 and 10000
+ 83003 | /*+ Leading((a b)) YbBatchedNL(a b) IndexScan(b) */ select a.pk, b.d from ce.r a join ce.r b on b.a = a.pk where a.pk between 1 and 1200
+ 84001 | /*+ Leading((a b)) YbBatchedNL(a b) IndexScan(b) */ select a.pk, b.vv from ce.rC a join ce.rC b on b.pk = a.b where a.pk between 1 and 10000
+ 84002 | /*+ Leading((a b)) YbBatchedNL(a b) IndexScan(b) */ select a.pk, b.d from ce.rC a join ce.rC b on b.b = a.pk where a.pk between 1 and 10000
+ 84003 | /*+ Leading((a b)) YbBatchedNL(a b) IndexScan(b) */ select a.pk, b.d from ce.rC a join ce.rC b on b.a = a.pk where a.pk between 1 and 1200
+(6 rows)
+
+-- With batches of 64 outer rows the batches outnumber the executors, and
+-- the inner rows of a batch fit in one response.
+set yb_bnl_batch_size = 64;
+update explain_query_options set with_analyze = false;
+select qid, "Node Type", "Index Name"
+from check_gather_bnl_estimates
+order by qid;
+  qid  | Node Type  | Index Name 
+-------+------------+------------
+ 83001 | Index Scan | r_pkey
+ 83002 | Index Scan | r_b_idx
+ 83003 | Index Scan | r_a_idx
+ 84001 | Index Scan | rc_pkey
+ 84002 | Index Scan | rc_b_idx
+ 84003 | Index Scan | rc_a_idx
+(6 rows)
+
+update explain_query_options set with_analyze = true;
+-- should not return any row.
+select qid, "Node Type", "Index Name",
+       "Estimated Batch Requests", "Actual Batch Requests",
+       "Batch Requests", "Batches"
+from check_gather_bnl_estimates
+where "Batch Requests" <> 'passed' or "Batches" <> 'passed'
+order by qid;
+ qid | Node Type | Index Name | Estimated Batch Requests | Actual Batch Requests | Batch Requests | Batches 
+-----+-----------+------------+--------------------------+-----------------------+----------------+---------
+(0 rows)
+
+-- With batches of 256 outer rows the inner rows of a batch of 83003 and
+-- 84003 take three responses of yb_fetch_row_limit rows.
+set yb_bnl_batch_size = 256;
+-- should return only the rows of 83003 and 84003: the inner scan of 84003
+-- makes one request for each batch where three are estimated, and the inner
+-- scan of 83003 two (index and table) where six are.  The inner scan is not
+-- parallel, and it fetches under yb_parallel_fetch_row_limit, which is 0
+-- here, and not under yb_fetch_row_limit.
+-- TODO(#34903): expect no row once a scan that is not parallel fetches under
+-- yb_fetch_row_limit and yb_fetch_size_limit in a plan with a parallel scan.
+select qid, "Node Type", "Index Name",
+       "Estimated Batch Requests", "Actual Batch Requests",
+       "Batch Requests", "Batches"
+from check_gather_bnl_estimates
+where "Batch Requests" <> 'passed' or "Batches" <> 'passed'
+order by qid;
+  qid  | Node Type  | Index Name | Estimated Batch Requests | Actual Batch Requests | Batch Requests | Batches 
+-------+------------+------------+--------------------------+-----------------------+----------------+---------
+ 83003 | Index Scan | r_a_idx    |                        6 |                     2 | failed         | passed
+ 84003 | Index Scan | rc_a_idx   |                        3 |                     1 | failed         | passed
+(2 rows)
+
+-- should return only the inner scans of 83003 and 84003:
+-- check_roundtrip_estimates compares the same estimates with the requests of
+-- an average loop of each scan.
+-- TODO(#34903): expect no row, for the reason of the listing before this
+-- one.
+select qid, nid, "Node Type", "Index Name", "Total Estimates", "Field Layout"
+from check_roundtrip_estimates
+where "Total Estimates" <> 'passed' or "Field Layout" <> 'passed'
+order by qid, nid;
+  qid  | nid | Node Type  | Index Name | Total Estimates | Field Layout 
+-------+-----+------------+------------+-----------------+--------------
+ 83003 |   2 | Index Scan | r_a_idx    | failed          | passed
+ 84003 |   2 | Index Scan | rc_a_idx   | failed          | passed
+(2 rows)
+
+reset yb_bnl_batch_size;
+reset yb_test_force_parallel;
+reset max_parallel_workers_per_gather;
+reset yb_parallel_range_size;
+reset yb_parallel_fetch_row_limit;
+drop view check_gather_bnl_estimates;
