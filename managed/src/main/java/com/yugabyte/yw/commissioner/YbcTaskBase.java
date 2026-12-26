@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.commissioner;
 
+import com.google.common.base.Throwables;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil;
 import com.yugabyte.yw.common.services.YbcClientService;
@@ -10,6 +11,7 @@ import java.time.Duration;
 import java.util.concurrent.CancellationException;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.yb.client.YbcClient;
 import org.yb.ybc.BackupServiceTaskProgressRequest;
 import org.yb.ybc.BackupServiceTaskProgressResponse;
@@ -37,6 +39,32 @@ public abstract class YbcTaskBase extends AbstractTaskBase {
   @Override
   public UniverseTaskParams taskParams() {
     return (UniverseTaskParams) taskParams;
+  }
+
+  /**
+   * Whether this subtask stopped because it was aborted rather than because it failed: by a user,
+   * by YBA shutting down, or by its parent after a sibling subtask failed. The parent interrupts a
+   * subtask still running when its abort time is reached. YbcClient turns the cancelled RPC into a
+   * null response, so only the interrupt flag shows that.
+   */
+  protected static boolean isCancellation(Throwable t) {
+    return ExceptionUtils.hasCause(t, CancellationException.class)
+        || ExceptionUtils.hasCause(t, InterruptedException.class)
+        || Thread.currentThread().isInterrupted();
+  }
+
+  /**
+   * Rethrows t, as a CancellationException if the subtask was cancelled, so that the parent records
+   * it as aborted rather than failed.
+   */
+  protected static void rethrow(Throwable t, boolean cancelled) {
+    if (cancelled) {
+      CancellationException ce = new CancellationException(t.getMessage());
+      ce.initCause(t);
+      throw ce;
+    }
+    Throwables.throwIfUnchecked(t);
+    throw new RuntimeException(t);
   }
 
   public void pollTaskProgress(YbcClient ybcClient, String taskId, String nodeIp) {

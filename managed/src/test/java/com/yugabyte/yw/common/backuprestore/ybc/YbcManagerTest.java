@@ -3,6 +3,7 @@
 package com.yugabyte.yw.common.backuprestore.ybc;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -17,6 +18,7 @@ import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -43,6 +45,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
@@ -51,8 +56,10 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.client.YbcClient;
+import org.yb.ybc.BackupServiceTaskAbortResponse;
 import org.yb.ybc.BackupServiceTaskCreateRequest;
 import org.yb.ybc.BackupServiceTaskCreateResponse;
+import org.yb.ybc.BackupServiceTaskDeleteResponse;
 import org.yb.ybc.BackupServiceTaskResultResponse;
 import org.yb.ybc.BackupServiceValidateCloudConfigRequest;
 import org.yb.ybc.BackupServiceValidateCloudConfigResponse;
@@ -65,6 +72,7 @@ import org.yb.ybc.RpcControllerStatus;
 public class YbcManagerTest extends FakeDBApplication {
 
   private static final String DSM_TASK_ID = "backup-uuid_YQL_TABLE_TYPE_foo_success_marker";
+  private static final String YBC_TASK_ID = "backup-uuid_YQL_TABLE_TYPE_foo";
   private static final String SUCCESS_MARKER_JSON = "{\"snapshot_url\":\"s3://foo/bar\"}";
 
   private CustomerConfigService mockCustomerConfigService;
@@ -445,5 +453,139 @@ public class YbcManagerTest extends FakeDBApplication {
         assertThrows(CancellationException.class, () -> downloadSuccessMarker(mockYbcClient));
     assertTrue(ce.getMessage().contains(DSM_TASK_ID));
     verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
+  }
+
+  private YbcClient mockCleanupClient() {
+    when(mockConfGetter.getGlobalConf(GlobalConfKeys.ybcClientCleanupDeadlineMs)).thenReturn(60000);
+    YbcClient mockYbcClient = mock(YbcClient.class);
+    when(mockYbcClientService.getNewCleanupClient(eq("127.0.0.1"), anyInt(), any()))
+        .thenReturn(mockYbcClient);
+    doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
+    return mockYbcClient;
+  }
+
+  private void stopYbcTask(boolean abort) {
+    spyYbcManager.stopYbcTask(testUniverse.getUniverseUUID(), "127.0.0.1", YBC_TASK_ID, abort);
+  }
+
+  @Test
+  public void testStopYbcTaskFromInterruptedThread() {
+    YbcClient mockYbcClient = mockCleanupClient();
+    AtomicBoolean interruptedDuringAbort = new AtomicBoolean(true);
+    when(mockYbcClient.backupServiceTaskAbort(any()))
+        .thenAnswer(
+            invocation -> {
+              interruptedDuringAbort.set(Thread.currentThread().isInterrupted());
+              return BackupServiceTaskAbortResponse.newBuilder()
+                  .setStatus(RpcControllerStatus.newBuilder().setCode(ControllerStatus.OK))
+                  .build();
+            });
+    when(mockYbcClient.backupServiceTaskResult(any()))
+        .thenReturn(dsmResultResponse(ControllerStatus.ABORT, ""));
+
+    // The parent task interrupts a subtask still running at its abort time.
+    Thread.currentThread().interrupt();
+    boolean interruptedAfter;
+    try {
+      stopYbcTask(true);
+    } finally {
+      interruptedAfter = Thread.interrupted();
+    }
+
+    assertFalse(interruptedDuringAbort.get());
+    assertTrue(interruptedAfter);
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(YBC_TASK_ID), eq(mockYbcClient));
+    verify(mockYbcClientService, times(1)).closeClient(mockYbcClient);
+  }
+
+  @Test
+  public void testStopYbcTaskDeletesWhenAbortGetsNoResponse() {
+    YbcClient mockYbcClient = mockCleanupClient();
+    // YbcClient returns null when the RPC fails, e.g. on DEADLINE_EXCEEDED.
+    when(mockYbcClient.backupServiceTaskAbort(any())).thenReturn(null);
+
+    stopYbcTask(true);
+
+    verify(mockYbcClient, never()).backupServiceTaskResult(any());
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(YBC_TASK_ID), eq(mockYbcClient));
+  }
+
+  @Test
+  public void testStopYbcTaskWithoutAbortOnlyDeletes() {
+    YbcClient mockYbcClient = mockCleanupClient();
+
+    stopYbcTask(false);
+
+    verify(mockYbcClient, never()).backupServiceTaskAbort(any());
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(YBC_TASK_ID), eq(mockYbcClient));
+  }
+
+  @Test
+  public void testStopYbcTaskSurvivesInterruptDuringCleanup() throws Exception {
+    YbcClient mockYbcClient = mockCleanupClient();
+    CountDownLatch abortSent = new CountDownLatch(1);
+    CountDownLatch callerInterrupted = new CountDownLatch(1);
+    AtomicBoolean abortInterrupted = new AtomicBoolean(true);
+    when(mockYbcClient.backupServiceTaskAbort(any()))
+        .thenAnswer(
+            invocation -> {
+              abortSent.countDown();
+              callerInterrupted.await(10, TimeUnit.SECONDS);
+              abortInterrupted.set(Thread.currentThread().isInterrupted());
+              return BackupServiceTaskAbortResponse.newBuilder()
+                  .setStatus(RpcControllerStatus.newBuilder().setCode(ControllerStatus.OK))
+                  .build();
+            });
+    when(mockYbcClient.backupServiceTaskResult(any()))
+        .thenReturn(dsmResultResponse(ControllerStatus.ABORT, ""));
+    AtomicBoolean interruptedAfter = new AtomicBoolean();
+    Thread subtask =
+        new Thread(
+            () -> {
+              stopYbcTask(true);
+              interruptedAfter.set(Thread.currentThread().isInterrupted());
+            });
+
+    subtask.start();
+    assertTrue(abortSent.await(10, TimeUnit.SECONDS));
+    // The parent's interrupt at the abort time, while the abort RPC is in flight.
+    subtask.interrupt();
+    callerInterrupted.countDown();
+    subtask.join(10000);
+
+    assertFalse(subtask.isAlive());
+    assertFalse(abortInterrupted.get());
+    assertTrue(interruptedAfter.get());
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(YBC_TASK_ID), eq(mockYbcClient));
+  }
+
+  @Test
+  public void testStopYbcTaskIsCutAtDeadline() {
+    when(mockConfGetter.getGlobalConf(GlobalConfKeys.ybcClientCleanupDeadlineMs)).thenReturn(1000);
+    YbcClient mockYbcClient = mock(YbcClient.class);
+    when(mockYbcClientService.getNewCleanupClient(eq("127.0.0.1"), anyInt(), any()))
+        .thenReturn(mockYbcClient);
+    when(mockYbcClient.backupServiceTaskAbort(any()))
+        .thenReturn(
+            BackupServiceTaskAbortResponse.newBuilder()
+                .setStatus(RpcControllerStatus.newBuilder().setCode(ControllerStatus.OK))
+                .build());
+    when(mockYbcClient.backupServiceTaskResult(any()))
+        .thenReturn(dsmResultResponse(ControllerStatus.IN_PROGRESS, ""));
+    // The task never stops, so the delete would be retried every 5s for 50s.
+    when(mockYbcClient.backupServiceTaskDelete(any()))
+        .thenReturn(
+            BackupServiceTaskDeleteResponse.newBuilder()
+                .setStatus(RpcControllerStatus.newBuilder().setCode(ControllerStatus.IN_PROGRESS))
+                .build());
+
+    long startNanos = System.nanoTime();
+    ybcManager.stopYbcTask(testUniverse.getUniverseUUID(), "127.0.0.1", YBC_TASK_ID, true);
+    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+    // Returned at the deadline, before the first retry, and the cleanup stopped there too.
+    assertTrue("took " + elapsedMs + "ms", elapsedMs >= 1000 && elapsedMs < 5000);
+    verify(mockYbcClientService, timeout(5000)).closeClient(mockYbcClient);
+    verify(mockYbcClient, times(1)).backupServiceTaskDelete(any());
   }
 }
