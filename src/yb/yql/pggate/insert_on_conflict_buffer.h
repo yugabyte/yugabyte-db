@@ -13,6 +13,11 @@
 
 #pragma once
 
+#include <utility>
+#include <vector>
+
+#include "yb/common/transaction.h"
+
 #include "yb/util/status_fwd.h"
 
 #include "yb/yql/pggate/pg_tools.h"
@@ -33,8 +38,9 @@ class InsertOnConflictBuffer {
   int64_t GetNumIndexKeys() const;
 
   // Functions to manipulate the intents cache
-  void AddIndexKeyIntent(const LightweightTableYbctid& key);
-  void ClearIntents();
+  void AddIndexKeyIntent(const LightweightTableYbctid& key, SubTransactionId sub_txn_id);
+  // Drops the intents added by subtransactions with id >= min_sub_txn_id.
+  static void ClearIntentsSince(SubTransactionId min_sub_txn_id);
 
   // Functions to manipulate both the key cache and the intents cache
   void Clear(bool clear_intents);
@@ -51,8 +57,16 @@ class InsertOnConflictBuffer {
   // An iterator to the map holding the index scan slots. Used to drop the slots one by one.
   InsertOnConflictMap::iterator keys_iter_;
 
-  // Returns a set of tuple IDs representing modified tuples
-  static TableYbctidSet& IntentKeys();
+  struct Intents {
+    TableYbctidSet keys;  // tuple IDs representing modified tuples
+    // The same keys in insertion order, each with the subtransaction that added it. Subtransaction
+    // ids only grow, so the keys of a live subtransaction and its descendants form a suffix. A
+    // rollback drops that suffix without visiting the older keys.
+    std::vector<std::pair<SubTransactionId, const TableYbctid*>> log;
+  };
+
+  // Returns the intents shared by all buffers of the session.
+  static Intents& GetIntents();
 };
 
 }  // namespace yb::pggate

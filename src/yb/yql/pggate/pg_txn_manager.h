@@ -92,6 +92,7 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   void ResetRetryReadLimitCaps();
   bool IsReadRestartRetryInProgress() const { return read_restart_retry_in_progress_; }
   void SetActiveSubTransactionId(SubTransactionId id);
+  SubTransactionId GetActiveSubTransactionId() const { return active_sub_transaction_id_; }
   Status SetDdlStateInPlainTransaction();
   Status CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info);
   Status AbortPlainTransaction();
