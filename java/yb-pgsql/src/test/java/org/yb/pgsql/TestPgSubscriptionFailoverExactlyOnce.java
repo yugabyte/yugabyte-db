@@ -83,17 +83,6 @@ public class TestPgSubscriptionFailoverExactlyOnce extends BasePgSubscriptionLif
     }
     pubConn = nodeConn(0, PUB_DB);
     subConn = nodeConn(0, SUB_DB);
-    // The progress table is created by the master in the background; until it exists a worker's
-    // commits fail and it retries.
-    TestUtils.waitFor(() -> {
-      try (Connection conn = nodeConn(0, "yb_system");
-           Statement stmt = conn.createStatement()) {
-        stmt.executeQuery("SELECT count(*) FROM pg_yb_replication_origin_progress").close();
-        return true;
-      } catch (SQLException e) {
-        return false;
-      }
-    }, TIMEOUT_MS, POLL_INTERVAL_MS);
   }
 
   /** Best effort: node 0 may be the one killed, and the cluster is recreated anyway. */

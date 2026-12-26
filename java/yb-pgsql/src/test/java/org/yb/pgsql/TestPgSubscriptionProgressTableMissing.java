@@ -37,6 +37,10 @@ public class TestPgSubscriptionProgressTableMissing extends BasePgSubscriptionAp
     return flagMap;
   }
 
+  /** There is none here. */
+  @Override
+  public void waitForProgressTable() {}
+
   @Test
   public void testApplyRefusedWithoutProgressTable() throws Exception {
     List<String> errors = collectPgLogLines("cannot persist replication origin progress");
