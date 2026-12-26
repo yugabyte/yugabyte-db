@@ -2045,3 +2045,29 @@ SELECT o.n, o.lo, s.a
        LATERAL (SELECT ss1.a FROM rk1 ss1, rk2 ss2
                 WHERE ss1.a = ss2.a AND ss1.a > o.lo
                 ORDER BY ss1.a LIMIT o.n) s;
+
+-- #39021: with tuplestore batch matching, a batch that outgrows work_mem
+-- spills to disk.  The inner scan's by-reference params (varchar here) must
+-- stay valid until the inner scan reads them.  count(o.pad) keeps the wide pad
+-- column in the outer rows so that the batch spills.  The keys are distinct, so
+-- each param that is lost loses a row: every outer row matches one inner row,
+-- and the count must be 2000.
+CREATE TABLE bnl_spill_o (k int PRIMARY KEY, v varchar(10), pad text);
+CREATE TABLE bnl_spill_i (k int PRIMARY KEY, v varchar(10));
+CREATE INDEX bnl_spill_i_v ON bnl_spill_i (v);
+INSERT INTO bnl_spill_o
+  SELECT g, 'v' || g, repeat('x', 200) FROM generate_series(1, 2000) g;
+INSERT INTO bnl_spill_i
+  SELECT g, 'v' || g FROM generate_series(1, 2000) g;
+ANALYZE bnl_spill_o, bnl_spill_i;
+SET work_mem = 64;
+SET yb_bnl_enable_hashing = off;
+/*+ Leading((o i)) YbBatchedNL(o i) SeqScan(o) IndexScan(i bnl_spill_i_v)
+    Set(yb_bnl_batch_size 1024) */
+EXPLAIN (COSTS OFF)
+SELECT count(o.pad) FROM bnl_spill_o o JOIN bnl_spill_i i ON i.v = o.v;
+/*+ Leading((o i)) YbBatchedNL(o i) SeqScan(o) IndexScan(i bnl_spill_i_v)
+    Set(yb_bnl_batch_size 1024) */
+SELECT count(o.pad) FROM bnl_spill_o o JOIN bnl_spill_i i ON i.v = o.v;
+RESET yb_bnl_enable_hashing;
+RESET work_mem;

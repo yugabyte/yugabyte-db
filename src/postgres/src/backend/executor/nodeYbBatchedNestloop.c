@@ -42,6 +42,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "utils/datum.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/tuplesort.h"
@@ -823,6 +824,9 @@ InitTS(YbBatchedNestLoopState *bnlstate)
 {
 	bnlstate->bnl_tupleStoreState =
 		tuplestore_begin_heap(true, false, work_mem);
+	bnlstate->bnl_batchcxt = AllocSetContextCreate(CurrentMemoryContext,
+												   "BNL_TUPLESTORE_BATCH",
+												   ALLOCSET_DEFAULT_SIZES);
 }
 
 
@@ -834,7 +838,6 @@ AddTupleToOuterBatchTS(YbBatchedNestLoopState *bnlstate,
 							slot);
 	bnlstate->bnl_batchMatchedInfo =
 		lappend_int(bnlstate->bnl_batchMatchedInfo, 0);
-	tuplestore_gettupleslot(bnlstate->bnl_tupleStoreState, true, false, slot);
 }
 
 bool
@@ -927,6 +930,7 @@ FreeBatchTS(YbBatchedNestLoopState *bnlstate)
 	tuplestore_clear(bnlstate->bnl_tupleStoreState);
 	list_free(bnlstate->bnl_batchMatchedInfo);
 	bnlstate->bnl_batchMatchedInfo = NIL;
+	MemoryContextReset(bnlstate->bnl_batchcxt);
 }
 
 /*
@@ -938,6 +942,7 @@ EndTS(YbBatchedNestLoopState *bnlstate)
 	tuplestore_end(bnlstate->bnl_tupleStoreState);
 	list_free(bnlstate->bnl_batchMatchedInfo);
 	bnlstate->bnl_batchMatchedInfo = NIL;
+	MemoryContextDelete(bnlstate->bnl_batchcxt);
 }
 
 bool
@@ -1019,6 +1024,30 @@ CreateBatch(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
 				prm->value = slot_getattr(econtext->ecxt_outertuple,
 										  nlp->paramval->varattno,
 										  &(prm->isnull));
+
+				/*
+				 * The inner scan reads this param only after the whole batch
+				 * is collected, but the outer slot is overwritten by the next
+				 * row.  The hash strategy points the slot at its own copy of
+				 * the row; the tuplestore strategy does not, because the
+				 * tuplestore frees its in-memory rows once it spills to disk,
+				 * so copy the by-reference values for the batch.
+				 */
+				if (bnlstate->bnl_batchcxt && !prm->isnull)
+				{
+					Form_pg_attribute attr =
+						TupleDescAttr(econtext->ecxt_outertuple->tts_tupleDescriptor,
+									  nlp->paramval->varattno - 1);
+
+					if (!attr->attbyval)
+					{
+						MemoryContext oldcxt =
+							MemoryContextSwitchTo(bnlstate->bnl_batchcxt);
+
+						prm->value = datumCopy(prm->value, false, attr->attlen);
+						MemoryContextSwitchTo(oldcxt);
+					}
+				}
 			}
 			else
 			{
