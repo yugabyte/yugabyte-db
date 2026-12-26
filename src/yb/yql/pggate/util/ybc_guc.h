@@ -251,6 +251,11 @@ extern int yb_fetch_row_limit;
 extern int yb_fetch_size_limit;
 
 /*
+ * Scale the row limit of a parallel scan's short sends up to the batch row budget.
+ */
+extern bool yb_scale_fetch_row_limit;
+
+/*
  * GUC flag: Minimum transaction age, in ms, to report when using yb_lock_status().
  */
 extern int yb_locks_min_txn_age;

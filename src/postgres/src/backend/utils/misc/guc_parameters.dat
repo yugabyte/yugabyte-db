@@ -5325,6 +5325,13 @@
   options => 'yb_sampling_algorithm_options',
 },
 
+{ name => 'yb_scale_fetch_row_limit', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
+  short_desc => 'Raise the row limit of requests in a parallel scan that sends fewer requests than its parallelism.',
+  long_desc => 'Each such request may then fetch up to yb_fetch_row_limit times the select parallelism divided by the number of requests sent, so that the batch fetches as many rows as a full fan-out would. A LIMIT still caps it.',
+  variable => 'yb_scale_fetch_row_limit',
+  boot_val => 'false',
+},
+
 { name => 'yb_silence_advisory_locks_not_supported_error', type => 'bool', context => 'PGC_USERSET', group => 'LOCK_MANAGEMENT',
   short_desc => 'Deprecated. This is no-op.',
   flags => 'GUC_NOT_IN_SAMPLE',

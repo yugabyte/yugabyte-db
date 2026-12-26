@@ -84,6 +84,25 @@ EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT v FROM t_larg
 EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT v FROM t_medium WHERE v > '';
 EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT v FROM t_small WHERE v > '';
 
+-- #### yb_scale_fetch_row_limit ####
+-- A send of fewer requests than the select parallelism (6 on this 3-tserver cluster) raises their
+-- row limit, so the send fetches as many rows as a full fan-out would.
+RESET yb_fetch_row_limit;
+RESET yb_fetch_size_limit;
+SET yb_scale_fetch_row_limit = on;
+-- seq scan: 3 tablets, so 2x the row limit
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_small;
+-- index scan and index only scan: 1 index tablet, so 6x the row limit
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT * FROM t_small WHERE v > '';
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT v FROM t_small WHERE v > '';
+-- a LIMIT still caps the raised row limit
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT v FROM t_small WHERE v > '' LIMIT 1500;
+-- the size limit still applies
+SET yb_fetch_size_limit TO '64kB';
+EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT v FROM t_small WHERE v > '';
+RESET yb_fetch_size_limit;
+RESET yb_scale_fetch_row_limit;
+
 --
 -- #22648: Avoid duplicate rows for index-scans where the table request does not fit into 1 response
 --
