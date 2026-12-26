@@ -1026,6 +1026,117 @@ else
   pass "the dropped file is reported"
 fi
 
+# --- filter_pgaudit_logs and only_pgaudit_logs together -----------------------------------------
+# One log of each kind UniverseLogs collects, in both servers' directories. The filter covers the
+# tserver's postgres logs only, as v1's does.
+OPG_MOUNT="$TMP_ROOT/opg"
+OPG_HOME="$OPG_MOUNT/yb-data"
+OPG_PG_UPGRADE_LOG="pg_upgrade_data/pg_upgrade_output.d/20260115T120000.000/log/pg_upgrade.log"
+OPG_YNP_LOG="$TMP_ROOT/opg-ynp/app.log"
+mkdir -p "$OPG_HOME/master/logs" "$OPG_HOME/tserver/logs" "$(dirname "$OPG_YNP_LOG")" \
+  "$(dirname "$OPG_MOUNT/$OPG_PG_UPGRADE_LOG")"
+for role in master tserver; do
+  printf 'server log\n' > "$OPG_HOME/$role/logs/yb-$role.n1.yugabyte.log.INFO.20260115-120000.1"
+  printf 'conn mgr\n' > "$OPG_HOME/$role/logs/ysql-conn-mgr-2026-01-15_120000.log"
+  printf 'initdb\n' > "$OPG_HOME/$role/logs/initdb.log"
+  printf '%s\n%s\n' "$PLAIN_LINE" "$AUDIT_LINE" \
+    > "$OPG_HOME/$role/logs/postgresql-2026-01-15_120000.log"
+  printf 'after the window\n' > "$OPG_HOME/$role/logs/postgresql-2026-03-01_120000.log"
+done
+printf '%s\n' "$AUDIT_LINE" | gzip > "$OPG_HOME/tserver/logs/postgresql-2026-01-15_110000.json.gz"
+printf 'pg_upgrade\n' > "$OPG_MOUNT/$OPG_PG_UPGRADE_LOG"
+printf 'ynp\n' > "$OPG_YNP_LOG"
+
+run_pg_log_flags() {
+  local entrypoint=$1 home=$2 tserver_logs=$3 tar_path=$4
+  shift 4
+  YB_LOG_PARSE_SKIP=1 bash "$SB_UTILS" "$entrypoint" \
+    --node_home_dir "$home" \
+    --master_logs_path "$home/master/logs" \
+    --tserver_logs_path "$tserver_logs" \
+    --mount_path "$OPG_MOUNT" \
+    --ynp_log_path "$OPG_YNP_LOG" \
+    --start_date "2026-01-01" \
+    --end_date "2026-01-31" \
+    --remote_tar_path "$tar_path" \
+    --regex "$LOG_REGEX" "$@" 2>&1
+}
+
+# The files in a tar, each followed by "+audit" when it holds audit records.
+list_with_audit() {
+  local dir="$1.d" file
+  mkdir -p "$dir"
+  tar -xzf "$1" -C "$dir"
+  (cd "$dir" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) | while IFS= read -r file; do
+    if zcat -f "$dir/$file" | grep -q "AUDIT:"; then
+      echo "$file+audit"
+    else
+      echo "$file"
+    fi
+  done
+}
+
+OPG_MASTER_PG="master/logs/postgresql-2026-01-15_120000.log+audit"
+OPG_TSERVER_PG="tserver/logs/postgresql-2026-01-15_110000.json.gz+audit
+tserver/logs/postgresql-2026-01-15_120000.log+audit"
+OPG_TSERVER_PG_FILTERED="tserver/logs/filtered_postgresql-2026-01-15_110000.json.gz
+tserver/logs/filtered_postgresql-2026-01-15_120000.log"
+OPG_OTHER_LOGS="master/logs/initdb.log
+master/logs/yb-master.n1.yugabyte.log.INFO.20260115-120000.1
+master/logs/ysql-conn-mgr-2026-01-15_120000.log
+$OPG_PG_UPGRADE_LOG
+tserver/logs/initdb.log
+tserver/logs/yb-tserver.n1.yugabyte.log.INFO.20260115-120000.1
+tserver/logs/ysql-conn-mgr-2026-01-15_120000.log
+ynp/app.log"
+
+check_pg_log_flags() {
+  local name=$1 want=$2 tar_path output
+  shift 2
+  tar_path="$TMP_ROOT/opg-$checks_run.tar.gz"
+  output="$(run_pg_log_flags create_universe_logs_bundle "$OPG_HOME" "$OPG_HOME/tserver/logs" \
+    "$tar_path" "$@")"
+  check_contains "$name: reports OK" "$output" "BUNDLE_STATUS=OK"
+  check "$name" "$(list_with_audit "$tar_path")" "$(LC_ALL=C sort <<< "$want")"
+}
+
+check_pg_log_flags "filter=false only=true: only postgres logs, unfiltered" \
+  "$OPG_MASTER_PG
+$OPG_TSERVER_PG" --filter_pgaudit_logs false --only_pgaudit_logs true
+check_pg_log_flags "filter=false only=false: every log, unfiltered" \
+  "$OPG_OTHER_LOGS
+$OPG_MASTER_PG
+$OPG_TSERVER_PG" --filter_pgaudit_logs false --only_pgaudit_logs false
+check_pg_log_flags "filter=true only=false: every log, filtered" \
+  "$OPG_OTHER_LOGS
+$OPG_MASTER_PG
+$OPG_TSERVER_PG_FILTERED" --filter_pgaudit_logs true --only_pgaudit_logs false
+check_pg_log_flags "filter=true only=true: only postgres logs, filtered" \
+  "$OPG_MASTER_PG
+$OPG_TSERVER_PG_FILTERED" --filter_pgaudit_logs true --only_pgaudit_logs true
+check_pg_log_flags "no flags: every log, unfiltered" \
+  "$OPG_OTHER_LOGS
+$OPG_MASTER_PG
+$OPG_TSERVER_PG"
+
+# With one log_dir for both servers, the logs count as the tserver's, so the filter covers them.
+run_pg_log_flags create_universe_logs_bundle "$OPG_HOME" "$OPG_HOME/master/logs" \
+  "$TMP_ROOT/opg-shared.tar.gz" --filter_pgaudit_logs true --only_pgaudit_logs true > /dev/null
+check "only=true: a shared log_dir is collected once, filtered" \
+  "$(list_with_audit "$TMP_ROOT/opg-shared.tar.gz")" \
+  "tserver/logs/filtered_postgresql-2026-01-15_120000.log"
+
+opg_size="$(cat "$OPG_HOME/master/logs/postgresql-2026-01-15_120000.log" \
+  "$OPG_HOME"/tserver/logs/postgresql-2026-01-15_* | wc -c | tr -d ' ')"
+output="$(run_pg_log_flags estimate_universe_logs_size "$OPG_HOME" "$OPG_HOME/tserver/logs" \
+  "$TMP_ROOT/opg-est.tar.gz" --only_pgaudit_logs true)"
+check "only=true: the estimate sizes the postgres logs only" \
+  "$(estimate_size "$output")" "$opg_size"
+
+output="$(run_pg_log_flags create_universe_logs_bundle "$LOGPARSE_HOME" \
+  "$LOGPARSE_HOME/tserver/logs" "$TMP_ROOT/opg-empty.tar.gz" --only_pgaudit_logs true)"
+expect_bundle_status "only=true: no postgres logs is EMPTY, not a failure" EMPTY zero "$?" "$output"
+
 # ===============================================================================================
 # System logs window
 # ===============================================================================================

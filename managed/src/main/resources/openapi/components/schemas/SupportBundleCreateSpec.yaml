@@ -21,11 +21,11 @@ description: |
   arguments, timeout and tar path, whatever the request carries; the
   request still chooses the components, `db_name` and `keyspace`, and the
   yb-admin commands within the allowed set. Scalars the request does
-  send, such as `filter_pg_audit_logs`, `max_num_recent_cores`,
-  `max_core_file_size` and the `prom_*` fields, override what the manifest
-  carries. The fill applies to the universe create and estimate-size
-  endpoints; the YBA-only endpoints don't fill, but check their specs and
-  set the tar path the same way.
+  send, such as `filter_pg_audit_logs`, `only_pg_audit_logs`,
+  `max_num_recent_cores`, `max_core_file_size` and the `prom_*` fields,
+  override what the manifest carries. The fill applies to the universe
+  create and estimate-size endpoints; the YBA-only endpoints don't fill,
+  but check their specs and set the tar path the same way.
 type: object
 required:
   - components
@@ -124,6 +124,16 @@ properties:
     default: false
   filter_pg_audit_logs:
     description: Specifies if Postgres audit logs should be filtered out when collecting universe logs.
+    type: boolean
+  only_pg_audit_logs:
+    description: |
+      Limits UniverseLogs to the Postgres logs (postgresql-* files), leaving out every other
+      universe log. Whole Postgres logs are collected, not only their audit records.
+      filter_pg_audit_logs still applies to the tserver's Postgres logs; the master's are
+      collected unfiltered, unless both servers share a log_dir, where all of them are filtered.
+      Other components are not affected. When omitted, the support bundle manifest shipped with YBA
+      decides, which collects every universe log. Ignored when any `*_component_specs` list is set
+      and UniverseLogs is named in components instead of in files_component_specs.
     type: boolean
   max_core_file_size:
     description: Max size in bytes of the recent collected cores (if any).

@@ -931,6 +931,7 @@ create_bundle_tar_or_fail() {
 # - pg_upgrade logs
 # - YNP app.log as ynp/app.log
 # - optional pg audit filtering for postgresql-* logs in tserver/logs
+# With --only_pgaudit_logs true, only the postgresql-* logs under master/logs and tserver/logs.
 create_universe_logs_bundle() {
   mount_path=""
   node_home_dir=""
@@ -941,6 +942,7 @@ create_universe_logs_bundle() {
   ynp_log_path=""
   remote_tar_path=""
   filter_pgaudit_logs="false"
+  only_pgaudit_logs="false"
   regex_patterns=()
 
   while [ "$#" -gt 0 ]
@@ -980,6 +982,10 @@ create_universe_logs_bundle() {
         ;;
       --filter_pgaudit_logs)
         filter_pgaudit_logs=$2
+        shift 2
+        ;;
+      --only_pgaudit_logs)
+        only_pgaudit_logs=$2
         shift 2
         ;;
       --regex)
@@ -1350,10 +1356,17 @@ create_universe_logs_bundle() {
     apply_v1_overlap_date_filter_from_candidates "$tmp_candidates"
   }
 
-  collect_files_from_log_dir "$master_logs_path" "master" true
-  collect_files_from_log_dir "$tserver_logs_path" "tserver" true
-  collect_date_filtered_yugabyte_logs_in_dir "$master_logs_path" "master"
-  collect_date_filtered_yugabyte_logs_in_dir "$tserver_logs_path" "tserver"
+  if [ "$only_pgaudit_logs" = "true" ]
+  then
+    # Otherwise collect_files_from_log_dir picks up the master's postgresql-* logs.
+    collect_postgres_logs_in_dir "$master_logs_path" "master"
+  else
+    collect_files_from_log_dir "$master_logs_path" "master" true
+    collect_files_from_log_dir "$tserver_logs_path" "tserver" true
+    collect_date_filtered_yugabyte_logs_in_dir "$master_logs_path" "master"
+    collect_date_filtered_yugabyte_logs_in_dir "$tserver_logs_path" "tserver"
+  fi
+  # Last, so that logs in a log_dir both servers share are staged under tserver/logs and filtered.
   collect_postgres_logs_in_dir "$tserver_logs_path" "tserver"
 
   add_initdb_log_if_present() {
@@ -1371,27 +1384,30 @@ create_universe_logs_bundle() {
     return 1
   }
 
-  add_initdb_log_if_present "$master_logs_path" "$node_home_dir/master/logs" "master"
-  add_initdb_log_if_present "$tserver_logs_path" "$node_home_dir/tserver/logs" "tserver"
-
-  # The master writes pg_upgrade logs only directly under the first data dir, as v1 assumes; a glob
-  # keeps the scan out of yb-data's SST and WAL trees.
-  if [ -n "$mount_path" ] && [ -d "$mount_path" ]
+  if [ "$only_pgaudit_logs" != "true" ]
   then
-    for pg_upgrade_log_file in \
-      "$mount_path"/pg_upgrade_data*/pg_upgrade_output.d/*/log/*
-    do
-      if [ -f "$pg_upgrade_log_file" ] && [ ! -L "$pg_upgrade_log_file" ]
-      then
-        relative_path="${pg_upgrade_log_file#"$mount_path/"}"
-        select_universe_log_file "$pg_upgrade_log_file" "$relative_path"
-      fi
-    done
-  fi
+    add_initdb_log_if_present "$master_logs_path" "$node_home_dir/master/logs" "master"
+    add_initdb_log_if_present "$tserver_logs_path" "$node_home_dir/tserver/logs" "tserver"
 
-  if [ -n "$ynp_log_path" ] && { [ -f "$ynp_log_path" ] || [ -L "$ynp_log_path" ]; }
-  then
-    select_universe_log_file "$ynp_log_path" "ynp/app.log"
+    # The master writes pg_upgrade logs only directly under the first data dir, as v1 assumes; a
+    # glob keeps the scan out of yb-data's SST and WAL trees.
+    if [ -n "$mount_path" ] && [ -d "$mount_path" ]
+    then
+      for pg_upgrade_log_file in \
+        "$mount_path"/pg_upgrade_data*/pg_upgrade_output.d/*/log/*
+      do
+        if [ -f "$pg_upgrade_log_file" ] && [ ! -L "$pg_upgrade_log_file" ]
+        then
+          relative_path="${pg_upgrade_log_file#"$mount_path/"}"
+          select_universe_log_file "$pg_upgrade_log_file" "$relative_path"
+        fi
+      done
+    fi
+
+    if [ -n "$ynp_log_path" ] && { [ -f "$ynp_log_path" ] || [ -L "$ynp_log_path" ]; }
+    then
+      select_universe_log_file "$ynp_log_path" "ynp/app.log"
+    fi
   fi
 
   if [ "${SUPPORT_BUNDLE_ESTIMATE_ONLY:-}" = "1" ]
