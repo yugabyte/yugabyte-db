@@ -11314,14 +11314,14 @@ ybCmpRangeTblEntry(const ListCell *lc1, const ListCell *lc2)
 					{
 						char *relName = get_rel_name(rte1->relid);
 						if (relName != NULL)
-							rte1->ybScannedObjectName = pstrdup(relName);
+							rte1->ybScannedObjectName = YbCopyNameForNode(rte1, relName);
 					}
 
 					if (rte2->ybScannedObjectName == NULL && rte2->relid != InvalidOid)
 					{
 						char *relName = get_rel_name(rte2->relid);
 						if (relName != NULL)
-							rte2->ybScannedObjectName = pstrdup(relName);
+							rte2->ybScannedObjectName = YbCopyNameForNode(rte2, relName);
 					}
 
 					if (rte1->ybScannedObjectName != NULL &&
@@ -11337,7 +11337,7 @@ ybCmpRangeTblEntry(const ListCell *lc1, const ListCell *lc2)
 						if (schemaName1 == NULL)
 						{
 							Oid schemaOid1 = get_rel_namespace(rte1->relid);
-							schemaName1 = get_namespace_name(schemaOid1);
+							schemaName1 = YbCopyNameForNode(rte1, get_namespace_name(schemaOid1));
 							rte1->ybSchemaName = schemaName1;
 						}
 
@@ -11346,7 +11346,7 @@ ybCmpRangeTblEntry(const ListCell *lc1, const ListCell *lc2)
 						if (schemaName2 == NULL)
 						{
 							Oid schemaOid2 = get_rel_namespace(rte2->relid);
-							schemaName2 = get_namespace_name(schemaOid2);
+							schemaName2 = YbCopyNameForNode(rte2, get_namespace_name(schemaOid2));
 							rte2->ybSchemaName = schemaName2;
 						}
 
@@ -11560,7 +11560,7 @@ ybCalculatePlanId(PlannedStmt *plannedStmt)
 
 			if (relName == NULL)
 			{
-				relName = get_rel_name(rte->relid);
+				relName = YbCopyNameForNode(rte, get_rel_name(rte->relid));
 				rte->ybScannedObjectName = relName;
 			}
 
