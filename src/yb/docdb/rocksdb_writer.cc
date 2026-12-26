@@ -459,6 +459,8 @@ Status TransactionalWriter::Apply(rocksdb::DirectWriteHandler& handler) {
   for (auto& lock_pair : put_batch_.lock_pairs()) {
     if (lock_pair.is_lock()) {
       KeyBytes key(lock_pair.lock().key());
+      // An advisory lock is a lock the application asked for, not a read. So it keeps the
+      // subtransaction ID, and a rollback to savepoint releases it.
       RETURN_NOT_OK((*this)(dockv::GetIntentTypesForLock(lock_pair.mode()),
           dockv::AncestorDocKey::kFalse, dockv::FullDocKey::kFalse,
           lock_pair.lock().value(), &key, dockv::LastKey::kTrue,
@@ -485,7 +487,7 @@ Status TransactionalWriter::Apply(rocksdb::DirectWriteHandler& handler) {
                    !put_batch_.write_pairs().empty() /* read_is_for_write_op */)](
             auto ancestor_doc_key, auto full_doc_key, const auto& value, auto* key, auto last_key,
             auto is_row_lock, auto is_top_level_key, auto pk_is_known) {
-          return (*this)(
+          return AddReadIntents(
               dockv::GetIntentTypes(intent_types, is_row_lock), ancestor_doc_key, full_doc_key,
               value, key, last_key, is_row_lock, is_top_level_key, pk_is_known);
         },
@@ -496,18 +498,72 @@ Status TransactionalWriter::Apply(rocksdb::DirectWriteHandler& handler) {
   return Finish();
 }
 
+// A rollback to savepoint undoes the subtransaction's writes. It cannot undo its reads, because the
+// rows were already returned and later statements can act on them. So under SERIALIZABLE, the read
+// part of the intents of read_pairs (weak and strong read, on the row and on its parent keys) is
+// written with the top-level subtransaction ID. That ID is never in the aborted set, so the
+// rollback does not release them. PostgreSQL keeps its SSI predicate locks at the top-level xid for
+// the same reason (README-SSI).
+//
+// FOR SHARE and FOR KEY SHARE are read locks only, so all of their intents stay. FOR UPDATE and
+// FOR NO KEY UPDATE are split in two. The read part stays, and the write part keeps the
+// subtransaction ID, so the rollback releases it.
+Status TransactionalWriter::AddReadIntents(
+    dockv::IntentTypeSet intent_types, dockv::AncestorDocKey ancestor_doc_key,
+    dockv::FullDocKey full_doc_key, Slice value_slice, dockv::KeyBytes* key,
+    dockv::LastKey last_key, dockv::IsRowLock is_row_lock, dockv::IsTopLevelKey is_top_level_key,
+    boost::tribool pk_is_known) {
+  RSTATUS_DCHECK(intent_types.Any(), IllegalState, "Intent type set should not be empty");
+  if (!put_batch_.read_intents_in_top_level_subtransaction() ||
+      subtransaction_id_ == kMinSubTransactionId) {
+    return (*this)(
+        intent_types, ancestor_doc_key, full_doc_key, value_slice, key, last_key, is_row_lock,
+        is_top_level_key, pk_is_known);
+  }
+
+  // Writes one part of the intent. An empty part writes nothing.
+  auto add_part = [&](dockv::IntentTypeSet part,
+                      InTopLevelSubTransaction in_top_level_subtransaction,
+                      dockv::LastKey part_last_key) -> Status {
+    if (part.None()) {
+      return Status::OK();
+    }
+    return (*this)(
+        part, ancestor_doc_key, full_doc_key, value_slice, key, part_last_key, is_row_lock,
+        is_top_level_key, pk_is_known, in_top_level_subtransaction);
+  };
+
+  static const dockv::IntentTypeSet kReadIntents{
+      dockv::IntentType::kWeakRead, dockv::IntentType::kStrongRead};
+  const auto read_part = intent_types & kReadIntents;
+  const auto rest = intent_types & ~kReadIntents;
+
+  // The part written last gets last_key, which stores the replicated batches with its record. After
+  // a restart, TransactionLoader::FetchLastBatchData reads them back only from a record with a
+  // strong intent type. So a strong part goes last. For FOR NO KEY UPDATE the rest is only a weak
+  // write, so the strong read goes last.
+  if (read_part.None() || dockv::HasStrong(rest)) {
+    RETURN_NOT_OK(add_part(read_part, InTopLevelSubTransaction::kTrue, dockv::LastKey::kFalse));
+    return add_part(rest, InTopLevelSubTransaction::kFalse, last_key);
+  }
+  RETURN_NOT_OK(add_part(rest, InTopLevelSubTransaction::kFalse, dockv::LastKey::kFalse));
+  return add_part(read_part, InTopLevelSubTransaction::kTrue, last_key);
+}
+
 // Using operator() to pass this object conveniently to EnumerateIntents.
 Status TransactionalWriter::operator()(
     dockv::IntentTypeSet intent_types, dockv::AncestorDocKey ancestor_doc_key, dockv::FullDocKey,
     Slice intent_value, dockv::KeyBytes* key, dockv::LastKey last_key, dockv::IsRowLock is_row_lock,
-    dockv::IsTopLevelKey is_top_level_key, boost::tribool pk_is_known) {
+    dockv::IsTopLevelKey is_top_level_key, boost::tribool pk_is_known,
+    InTopLevelSubTransaction in_top_level_subtransaction) {
   RSTATUS_DCHECK(intent_types.Any(), IllegalState, "Intent type set should not be empty");
   if (ancestor_doc_key) {
     const bool take_weak_lock = VERIFY_RESULT(ShouldTakeWeakLockForPrefix(
         ancestor_doc_key, is_top_level_key, skip_prefix_locks_, isolation_level_,
         pk_is_known, key));
     if (take_weak_lock) {
-      weak_intents_[key->data()] |= take_weak_lock ? MakeWeak(intent_types) : intent_types;
+      auto& weak_intents = in_top_level_subtransaction ? top_level_weak_intents_ : weak_intents_;
+      weak_intents[key->data()] |= take_weak_lock ? MakeWeak(intent_types) : intent_types;
       return Status::OK();
     }
 
@@ -538,7 +594,8 @@ Status TransactionalWriter::operator()(
   const auto write_id_value_type = ValueEntryTypeAsChar::kWriteId;
   IntraTxnWriteId big_endian_write_id = BigEndian::FromHost32(intra_txn_write_id_);
 
-  auto subtransaction_id = EncodeSubTransactionId(subtransaction_id_);
+  auto subtransaction_id = EncodeSubTransactionId(
+      in_top_level_subtransaction ? kMinSubTransactionId : subtransaction_id_);
 
   if (is_top_level_key && intent_value.empty() &&
       intent_types.Test(dockv::IntentType::kStrongWrite)) {
@@ -582,11 +639,18 @@ Status TransactionalWriter::operator()(
 }
 
 Status TransactionalWriter::Finish() {
+  RETURN_NOT_OK(AddWeakIntents(weak_intents_, subtransaction_id_));
+  return AddWeakIntents(top_level_weak_intents_, kMinSubTransactionId);
+}
+
+Status TransactionalWriter::AddWeakIntents(
+    const std::unordered_map<KeyBuffer, dockv::IntentTypeSet, ByteBufferHash>& weak_intents,
+    SubTransactionId intent_subtransaction_id) {
   char transaction_id_value_type = ValueEntryTypeAsChar::kTransactionId;
 
   DocHybridTimeBuffer doc_ht_buffer;
 
-  auto subtransaction_id = EncodeSubTransactionId(subtransaction_id_);
+  auto subtransaction_id = EncodeSubTransactionId(intent_subtransaction_id);
   std::array<Slice, 3> value = {{
       Slice(&transaction_id_value_type, 1),
       transaction_id_.AsSlice(),
@@ -596,7 +660,7 @@ Status TransactionalWriter::Finish() {
   if (PREDICT_FALSE(FLAGS_TEST_docdb_sort_weak_intents)) {
     // This is done in tests when deterministic DocDB state is required.
     std::vector<std::pair<KeyBuffer, dockv::IntentTypeSet>> intents_and_types(
-        weak_intents_.begin(), weak_intents_.end());
+        weak_intents.begin(), weak_intents.end());
     sort(intents_and_types.begin(), intents_and_types.end());
     for (const auto& intent_and_types : intents_and_types) {
       RETURN_NOT_OK(AddWeakIntent(intent_and_types, value, &doc_ht_buffer));
@@ -604,7 +668,7 @@ Status TransactionalWriter::Finish() {
     return Status::OK();
   }
 
-  for (const auto& intent_and_types : weak_intents_) {
+  for (const auto& intent_and_types : weak_intents) {
     RETURN_NOT_OK(AddWeakIntent(intent_and_types, value, &doc_ht_buffer));
   }
 

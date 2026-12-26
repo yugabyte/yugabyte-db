@@ -63,6 +63,9 @@ DECLARE_uint64(refresh_waiter_timeout_ms);
 DECLARE_bool(ysql_skip_row_lock_for_update);
 DECLARE_bool(ysql_enable_packed_row);
 DECLARE_bool(yb_enable_read_committed_isolation);
+DECLARE_bool(enable_keep_serializable_read_locks_on_savepoint_rollback_infra);
+DECLARE_bool(ysql_keep_serializable_read_locks_on_savepoint_rollback);
+DECLARE_bool(skip_prefix_locks);
 DECLARE_bool(TEST_drop_participant_signal);
 DECLARE_bool(TEST_skip_waiter_resumption_on_blocking_subtxn_rollback);
 DECLARE_int32(send_wait_for_report_interval_ms);
@@ -643,6 +646,150 @@ TEST_F(PgWaitQueuesTest, YB_DISABLE_TEST_IN_TSAN(SavepointRollbackUnblock)) {
   });
 
   thread_holder.WaitAndStop(10s * kTimeMultiplier);
+}
+
+// A SERIALIZABLE read made in a subtransaction that is then rolled back must keep blocking writers
+// until the transaction ends. The value it returned can still decide what the transaction writes
+// (#37017).
+TEST_F(PgWaitQueuesTest, SerializableReadSurvivesSavepointRollback) {
+  auto setup_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(setup_conn.Execute("CREATE TABLE foo (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(setup_conn.Execute("INSERT INTO foo SELECT generate_series(1, 10), 0"));
+
+  const std::vector<std::string> reads_in_rolled_back_subtxn = {
+      "SAVEPOINT a; SELECT v FROM foo WHERE k = 1; ROLLBACK TO a",
+      "SAVEPOINT a; SELECT v FROM foo WHERE k = 1 FOR SHARE; ROLLBACK TO a",
+      "SAVEPOINT a; UPDATE foo SET v = v + 1 WHERE k = 1 RETURNING v; ROLLBACK TO a",
+      "DO $$ DECLARE x INT; BEGIN "
+      "  BEGIN SELECT v INTO x FROM foo WHERE k = 1; RAISE EXCEPTION 'undo'; "
+      "  EXCEPTION WHEN raise_exception THEN NULL; END; "
+      "END $$",
+  };
+  // Runs in_txn in a SERIALIZABLE transaction and checks that write, in another transaction, waits
+  // until the first one commits. If unblocked_read is set, also checks that it does not wait, in a
+  // third SERIALIZABLE transaction.
+  auto expect_write_waits = [this](
+      const std::string& in_txn, const std::string& write,
+      IsolationLevel writer_level = IsolationLevel::SERIALIZABLE_ISOLATION,
+      const std::string& unblocked_read = "") {
+    SCOPED_TRACE(in_txn);
+    auto holder = ASSERT_RESULT(Connect());
+    auto writer = ASSERT_RESULT(Connect());
+    ASSERT_OK(holder.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
+    ASSERT_OK(holder.Execute(in_txn));
+    if (!unblocked_read.empty()) {
+      auto reader = ASSERT_RESULT(Connect());
+      ASSERT_OK(reader.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
+      ASSERT_OK(reader.Fetch(unblocked_read));
+      ASSERT_OK(reader.CommitTransaction());
+    }
+    ASSERT_OK(writer.StartTransaction(writer_level));
+    auto status = ASSERT_RESULT(ExpectBlockedAsync(&writer, write));
+    ASSERT_EQ(status.wait_for(1s * kTimeMultiplier), std::future_status::timeout);
+    ASSERT_OK(holder.CommitTransaction());
+    ASSERT_OK(status.get());
+    ASSERT_OK(writer.CommitTransaction());
+  };
+
+  for (const auto& read : reads_in_rolled_back_subtxn) {
+    ASSERT_NO_FATALS(expect_write_waits(read, "UPDATE foo SET v = 5 WHERE k = 1"));
+  }
+
+  // FOR UPDATE takes a strong read and a strong write on the row. FOR NO KEY UPDATE takes a strong
+  // read and a weak write. Only the read part survives the rollback. So a writer still waits, but a
+  // serializable reader does not, although its strong read would conflict with either write part.
+  for (const auto& [row_lock, k] : {std::pair{"FOR UPDATE", 2}, {"FOR NO KEY UPDATE", 4}}) {
+    ASSERT_NO_FATALS(expect_write_waits(
+        Format("SAVEPOINT a; SELECT v FROM foo WHERE k = $0 $1; ROLLBACK TO a", k, row_lock),
+        Format("UPDATE foo SET v = 5 WHERE k = $0", k), IsolationLevel::SERIALIZABLE_ISOLATION,
+        Format("SELECT v FROM foo WHERE k = $0", k)));
+  }
+
+  // A range scan takes a strong read on what it scanned, so an insert into that range conflicts.
+  // With skip_prefix_locks on, the scan and the insert both lock the table key.
+  ASSERT_OK(setup_conn.Execute("CREATE TABLE rng (h INT, r INT, v INT, PRIMARY KEY (h, r ASC))"));
+  ASSERT_OK(setup_conn.Execute("INSERT INTO rng VALUES (1, 1, 0), (1, 2, 0)"));
+  ASSERT_NO_FATALS(expect_write_waits(
+      "SAVEPOINT a; SELECT count(*) FROM rng WHERE h = 1; ROLLBACK TO a",
+      "INSERT INTO rng VALUES (1, 3, 0)"));
+
+  // The weak read intents on the row's parent keys go to the top-level subtransaction with the
+  // strong read, so they stay after the rollback. With skip_prefix_locks on, a serializable read
+  // takes a strong lock on the table key and no weak intent, so the test turns it off.
+  {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_skip_prefix_locks) = false;
+    auto reader = ASSERT_RESULT(Connect());
+    auto checker = ASSERT_RESULT(Connect());
+    ASSERT_OK(checker.Execute("SET yb_locks_min_txn_age = 0"));
+    ASSERT_OK(reader.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
+    ASSERT_OK(reader.Execute("SAVEPOINT a; SELECT v FROM foo WHERE k = 5; ROLLBACK TO a"));
+    const auto query =
+        "SELECT DISTINCT ybdetails->>'subtransaction_id' FROM pg_locks "
+        "WHERE relation = 'foo'::regclass AND mode = '$0' "
+        "ORDER BY 1";
+    // pg_locks can take a few seconds to list a new transaction.
+    ASSERT_OK(WaitFor([&]() -> Result<bool> {
+      return !VERIFY_RESULT(checker.FetchRows<std::string>(Format(query, "WEAK_READ"))).empty();
+    }, 10s * kTimeMultiplier, "Wait for the reader's locks in pg_locks"));
+    ASSERT_EQ(ASSERT_RESULT(checker.FetchRows<std::string>(Format(query, "WEAK_READ"))),
+              std::vector<std::string>{"1"});
+    ASSERT_EQ(ASSERT_RESULT(checker.FetchRows<std::string>(Format(query, "STRONG_READ"))),
+              std::vector<std::string>{"1"});
+    ASSERT_OK(reader.CommitTransaction());
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_skip_prefix_locks) = true;
+  }
+
+  // The read lock that stays blocks writers at every isolation level. Here the writer is
+  // REPEATABLE READ.
+  ASSERT_NO_FATALS(expect_write_waits(
+      "SAVEPOINT a; SELECT v FROM foo WHERE k = 6; ROLLBACK TO a",
+      "UPDATE foo SET v = 5 WHERE k = 6", IsolationLevel::SNAPSHOT_ISOLATION));
+
+  // A foreign key check reads the parent row with FOR KEY SHARE, which is a read lock only, so
+  // after the child insert is rolled back the parent row still cannot be deleted.
+  ASSERT_OK(setup_conn.Execute("CREATE TABLE child (id INT PRIMARY KEY, pk INT REFERENCES foo)"));
+  ASSERT_NO_FATALS(expect_write_waits(
+      "SAVEPOINT a; INSERT INTO child VALUES (1, 8); ROLLBACK TO a",
+      "DELETE FROM foo WHERE k = 8"));
+
+  // A DDL's catalog writes are left out. After the rollback, another session can change the same
+  // table, and the first transaction still commits.
+  {
+    ASSERT_OK(setup_conn.Execute("CREATE TABLE ddl_target (k INT PRIMARY KEY)"));
+    auto ddl_in_subtxn = ASSERT_RESULT(Connect());
+    auto other_ddl = ASSERT_RESULT(Connect());
+    ASSERT_OK(ddl_in_subtxn.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
+    ASSERT_OK(ddl_in_subtxn.Execute(
+        "SAVEPOINT a; ALTER TABLE ddl_target ADD COLUMN c INT; ROLLBACK TO a"));
+    ASSERT_OK(other_ddl.Execute("ALTER TABLE ddl_target ADD COLUMN d INT"));
+    ASSERT_OK(ddl_in_subtxn.CommitTransaction());
+  }
+
+  // With either flag off, the read intents keep the subtransaction and the rollback releases
+  // them. The AutoFlag is off during an upgrade, until it is finalized.
+  for (auto* flag : {&FLAGS_ysql_keep_serializable_read_locks_on_savepoint_rollback,
+                     &FLAGS_enable_keep_serializable_read_locks_on_savepoint_rollback_infra}) {
+    ANNOTATE_UNPROTECTED_WRITE(*flag) = false;
+    auto reader = ASSERT_RESULT(Connect());
+    auto writer = ASSERT_RESULT(Connect());
+    ASSERT_OK(reader.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
+    ASSERT_OK(reader.Execute("SAVEPOINT a; SELECT v FROM foo WHERE k = 7; ROLLBACK TO a"));
+    ASSERT_OK(writer.Execute("UPDATE foo SET v = 5 WHERE k = 7"));
+    ASSERT_OK(reader.CommitTransaction());
+    ANNOTATE_UNPROTECTED_WRITE(*flag) = true;
+  }
+
+  // Outside SERIALIZABLE a plain read takes no lock, and a row lock taken after the savepoint is
+  // released by the rollback.
+  {
+    auto locker = ASSERT_RESULT(Connect());
+    auto writer = ASSERT_RESULT(Connect());
+    ASSERT_OK(locker.StartTransaction(IsolationLevel::READ_COMMITTED));
+    ASSERT_OK(locker.Execute(
+        "SAVEPOINT a; SELECT v FROM foo WHERE k = 3 FOR UPDATE; ROLLBACK TO a"));
+    ASSERT_OK(writer.Execute("UPDATE foo SET v = 5 WHERE k = 3"));
+    ASSERT_OK(locker.CommitTransaction());
+  }
 }
 
 // TODO(wait-queues): Add a stress test with many concurrent accesses to the same key to test not

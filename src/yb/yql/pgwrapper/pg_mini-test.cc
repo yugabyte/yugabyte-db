@@ -60,6 +60,7 @@
 #include "yb/tserver/pg_client.proxy.h"
 #include "yb/tserver/pg_client_service.h"
 #include "yb/tserver/tablet_server.h"
+#include "yb/tserver/ts_tablet_manager.h"
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
@@ -70,6 +71,7 @@
 
 #include "yb/util/atomic.h"
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/bitmap.h"
 #include "yb/util/cgroups.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/debug-util.h"
@@ -117,6 +119,7 @@ DECLARE_bool(enable_colocated_table_tombstone_cache);
 DECLARE_bool(enable_object_lock_fastpath);
 DECLARE_bool(enable_schema_packing_gc);
 DECLARE_bool(enable_tracing);
+DECLARE_bool(enable_transaction_sealing);
 DECLARE_bool(enable_wait_queues);
 DECLARE_bool(flush_rocksdb_on_shutdown);
 DECLARE_bool(pg_client_use_shared_memory);
@@ -3073,15 +3076,18 @@ TEST_F_EX(
 }
 
 void PgMiniTest::ValidateAbortedTxnMetric() {
-  auto tablet_peers = cluster_->GetTabletPeers(0);
-  for(size_t i = 0; i < tablet_peers.size(); ++i) {
-    auto tablet = ASSERT_RESULT(tablet_peers[i]->shared_tablet());
-    auto* gauge = GetMetricOpt<const AtomicGauge<uint64>>(
-        *tablet, METRIC_aborted_transactions_pending_cleanup);
-    if (gauge) {
-      EXPECT_EQ(0, gauge->value());
+  // The intents of a transaction aborted just before this call are cleaned up asynchronously.
+  ASSERT_OK(WaitFor([this]() -> Result<bool> {
+    for (const auto& peer : cluster_->GetTabletPeers(0)) {
+      auto tablet = VERIFY_RESULT(peer->shared_tablet());
+      auto* gauge = GetMetricOpt<const AtomicGauge<uint64>>(
+          *tablet, METRIC_aborted_transactions_pending_cleanup);
+      if (gauge && gauge->value() != 0) {
+        return false;
+      }
     }
-  }
+    return true;
+  }, 10s * kTimeMultiplier, "Wait for aborted transactions to be cleaned up"));
 }
 
 void PgMiniTest::RunManyConcurrentReadersTest() {
@@ -3258,10 +3264,9 @@ TEST_F(
   RunManyConcurrentReadersTest();
 }
 
-// TODO(savepoint): This test would start failing until issue #9587 is fixed. It worked earlier but
-// is expected to fail, as pointed out in https://phabricator.dev.yugabyte.com/D17177
-// Change macro to YB_DISABLE_TEST_IN_TSAN if re-enabling.
-TEST_F(PgMiniTest, YB_DISABLE_TEST(TestSerializableStrongReadLockNotAborted)) {
+// A serializable read in a rolled-back savepoint must still conflict with a concurrent write
+// (#9587, #37017). The test uses fail-on-conflict, because the update runs before conn1 commits.
+TEST_F_EX(PgMiniTest, TestSerializableStrongReadLockNotAborted, PgMiniTestFailOnConflict) {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE t (a int PRIMARY KEY, b int) SPLIT INTO 1 TABLETS"));
   for (int i = 0; i < 100; ++i) {
@@ -3286,6 +3291,63 @@ TEST_F(PgMiniTest, YB_DISABLE_TEST(TestSerializableStrongReadLockNotAborted)) {
       << "Commit status: " << commit_status << ".\n"
       << "Update status: " << update_status << ".\n";
   ValidateAbortedTxnMetric();
+}
+
+// A SERIALIZABLE FOR NO KEY UPDATE in a subtransaction writes the row lock as two records. The
+// strong read gets subtransaction 1, and the weak write gets the batch's subtransaction. With
+// transaction sealing, the batch's last record carries the set of replicated batches. After a
+// restart, TransactionLoader reads that set only from a record with a strong intent type.
+TEST_F(PgMiniTest, SplitRowLockIntentsKeepReplicatedBatchesOnRestart) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_transaction_sealing) = true;
+  // Only a tserver without PostgreSQL is restarted, so the transaction stays open. Stopping
+  // PostgreSQL would abort it, and its intents could be cleaned up before the restarted replica
+  // loads them.
+  constexpr size_t kRestartedTsIndex = 2;
+  static_assert(kRestartedTsIndex != kPgTsIndex);
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 0)"));
+  const auto table_id = ASSERT_RESULT(GetTableIDFromTableName("t"));
+
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
+  ASSERT_OK(conn.Execute("SAVEPOINT a"));
+  ASSERT_OK(conn.Fetch("SELECT v FROM t WHERE k = 1 FOR NO KEY UPDATE"));
+  const TransactionId txn_id(
+      ASSERT_RESULT(conn.FetchRow<Uuid>("SELECT yb_get_current_transaction()")));
+
+  // The replicated batches that the restarted tserver's replica of t's tablet knows for the
+  // transaction.
+  auto replicated_batches = [&]() -> Result<std::string> {
+    auto peers = cluster_->GetTabletManager(kRestartedTsIndex)->GetTabletPeersWithTableId(table_id);
+    SCHECK_EQ(peers.size(), 1, NotFound, Format("Replicas of $0 on the tserver", table_id));
+    auto tablet = VERIFY_RESULT(peers.front()->shared_tablet());
+    return tablet->transaction_participant()->TEST_TransactionReplicatedBatches(txn_id).ToString();
+  };
+  // A follower applies the batch asynchronously.
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    return VERIFY_RESULT(replicated_batches()) == "[0]";
+  }, 10s * kTimeMultiplier, "Wait for the replica to apply the batch"));
+
+  // Flush so that the restarted replica loads the transaction from its intents instead of
+  // replaying the write from the log.
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_OK(cluster_->mini_tablet_server(kRestartedTsIndex)->Restart(
+      tserver::WaitTabletsBootstrapped::kTrue));
+
+  std::string after;
+  auto status = WaitFor([&]() -> Result<bool> {
+    auto batches = replicated_batches();
+    if (!batches.ok()) {
+      return false;
+    }
+    after = *batches;
+    return after == "[0]";
+  }, 10s * kTimeMultiplier, "Wait for the loaded replicated batches");
+  EXPECT_EQ(after, "[0]") << status;
+
+  // The transaction was open throughout, so it was loaded rather than cleaned up.
+  ASSERT_OK(conn.CommitTransaction());
 }
 
 void PgMiniTest::VerifyFileSizeAfterCompaction(PGConn* conn, size_t num_tables) {

@@ -71,6 +71,10 @@ class DocHybridTimeBuffer {
   std::array<char, 1 + kMaxBytesPerEncodedHybridTime> buffer_;
 };
 
+// Whether an intent is written with the top-level subtransaction ID and not with the ID of the
+// batch's subtransaction. A rollback to savepoint does not release such an intent.
+YB_STRONGLY_TYPED_BOOL(InTopLevelSubTransaction);
+
 class TransactionalWriter : public rocksdb::DirectWriter {
  public:
   TransactionalWriter(
@@ -95,13 +99,26 @@ class TransactionalWriter : public rocksdb::DirectWriter {
   }
 
  private:
+  // Writes the given intents on one key.
   Status operator()(
+      dockv::IntentTypeSet intent_types, dockv::AncestorDocKey ancestor_doc_key,
+      dockv::FullDocKey full_doc_key, Slice value_slice, dockv::KeyBytes* key,
+      dockv::LastKey last_key, dockv::IsRowLock is_row_lock, dockv::IsTopLevelKey is_top_level_key,
+      boost::tribool pk_is_known,
+      InTopLevelSubTransaction in_top_level_subtransaction = InTopLevelSubTransaction::kFalse);
+
+  // Writes the intents of one key of read_pairs.
+  Status AddReadIntents(
       dockv::IntentTypeSet intent_types, dockv::AncestorDocKey ancestor_doc_key,
       dockv::FullDocKey full_doc_key, Slice value_slice, dockv::KeyBytes* key,
       dockv::LastKey last_key, dockv::IsRowLock is_row_lock, dockv::IsTopLevelKey is_top_level_key,
       boost::tribool pk_is_known);
 
   Status Finish();
+  // Writes one record per key of weak_intents, with the given subtransaction ID.
+  Status AddWeakIntents(
+      const std::unordered_map<KeyBuffer, dockv::IntentTypeSet, ByteBufferHash>& weak_intents,
+      SubTransactionId intent_subtransaction_id);
   Status AddWeakIntent(
       const std::pair<KeyBuffer, dockv::IntentTypeSet>& intent_and_types,
       const std::array<Slice, 3>& value,
@@ -125,7 +142,10 @@ class TransactionalWriter : public rocksdb::DirectWriter {
   rocksdb::DirectWriteHandler* handler_;
   RowMarkType row_mark_;
   SubTransactionId subtransaction_id_;
+  // Weak intents to write with subtransaction_id_.
   std::unordered_map<KeyBuffer, dockv::IntentTypeSet, ByteBufferHash> weak_intents_;
+  // Weak intents to write with kMinSubTransactionId. Used only inside a subtransaction.
+  std::unordered_map<KeyBuffer, dockv::IntentTypeSet, ByteBufferHash> top_level_weak_intents_;
 };
 
 class PostApplyMetadataWriter : public rocksdb::DirectWriter {

@@ -18,6 +18,31 @@ PostgreSQL performs some accounting for subtransaction and savepoint name states
 
 On all read and write requests to tablet servers, we forward both the active subtransaction ID and the set of aborted subtransaction IDs to the tablet server. Written intents are associated with the active subtransaction ID they were written in, and reads will mask any intents which were written during a subtransaction which is now aborted.
 
+Under `SERIALIZABLE`, a rollback to savepoint does not release every lock the subtransaction took. What happens depends on the kind of intent.
+
+- Read intents (weak and strong read) are written with subtransaction ID 1, so the rollback does not release them. This covers plain reads and the reads done by `INSERT`, `UPDATE` and `DELETE`.
+- Write intents keep the subtransaction ID, so the rollback releases them.
+- `FOR UPDATE` and `FOR NO KEY UPDATE` row locks are split in two. The read part is written with subtransaction ID 1 and stays. The write part keeps the subtransaction ID and is released.
+- `FOR SHARE` and `FOR KEY SHARE` are read locks only. All of their intents are read intents, so they stay until the transaction ends, like a plain read.
+
+Two kinds of intents are left out, and the rollback still releases them.
+
+- Advisory locks. A transaction-level advisory lock is also a strong read intent, but it is a lock the application asked for, not a read.
+- Intents on the catalog. A DDL that is rolled back must not keep blocking a later DDL on the same object.
+
+At other isolation levels, every intent keeps the subtransaction ID, and the rollback releases all of them.
+
+The reason is that the rows a rolled-back subtransaction read were already returned. The rest of the transaction can still act on them, so a concurrent writer of those rows must still conflict with it. PostgreSQL keeps its SSI predicate locks at the top-level transaction for the same reason (`README-SSI`).
+
+A foreign key check reads the parent row with `FOR KEY SHARE`, so it follows the same rule. For example, a transaction inserts a child row inside a savepoint and then rolls back to it. A delete of the parent row still waits until that transaction ends.
+
+This differs from PostgreSQL, which keeps two separate locks. It releases the row lock at the rollback, and it keeps the SSI predicate lock, which never blocks anyone. DocDB has one intent for both, and that intent blocks writers.
+
+The leader sets `read_intents_in_top_level_subtransaction` in the write batch, so all replicas write the same intents. It does so only when two tserver flags are true.
+
+- `ysql_keep_serializable_read_locks_on_savepoint_rollback` is a runtime flag, on by default. Setting it to false turns the behavior off without a restart.
+- `enable_keep_serializable_read_locks_on_savepoint_rollback_infra` is an AutoFlag that is promoted when the upgrade is finalized. Until then, every intent keeps its subtransaction ID as before.
+
 ### 2. Persistence-layer format
 
 Every provisional record (intent) now includes an optional subtransaction ID. The default case (no subtransaction ID) implies a subtransaction ID of 1 for backward compatibility.
