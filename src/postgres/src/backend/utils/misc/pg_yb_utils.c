@@ -11140,14 +11140,16 @@ YBHasSkippedIntentsWrite()
 /*
  * Whether the relation is new in this transaction:
  * 1. rd_createSubid: The logical table was created in this txn.
- * 2. rd_newRelfilelocatorSubid: The physical storage was swapped/created
- * in this txn (typical for ALTER TABLE / REINDEX).
+ * 2. rd_firstRelfilelocatorSubid: The physical storage was swapped/created
+ * in this txn (typical for ALTER TABLE / REINDEX). Do not use
+ * rd_newRelfilelocatorSubid: rolling back a later swap in a savepoint resets it
+ * even though the storage from the earlier swap is still in use.
  */
 static bool
 YbIsRelationNewInTxn(Relation rel)
 {
 	return rel->rd_createSubid != InvalidSubTransactionId ||
-		rel->rd_newRelfilelocatorSubid != InvalidSubTransactionId;
+		rel->rd_firstRelfilelocatorSubid != InvalidSubTransactionId;
 }
 
 static bool
