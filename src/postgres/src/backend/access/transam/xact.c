@@ -1469,7 +1469,8 @@ RecordTransactionCommit(void)
 		/*
 		 * YB: DocDB has already committed, so advance the session's origin
 		 * here, as PG does after writing the commit record.  In memory only:
-		 * origin.c persisted it at pre-commit, in the DocDB transaction.
+		 * with yb_enable_pg_subscription on, origin.c persisted it at
+		 * pre-commit, in the DocDB transaction.
 		 */
 		if (replorigin_xact_state.origin != InvalidReplOriginId &&
 			replorigin_xact_state.origin != DoNotReplicateId)
