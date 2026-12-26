@@ -50,6 +50,7 @@
 #include "yb/rpc/network_error.h"
 #include "yb/rpc/proxy.h"
 #include "yb/rpc/rpc_controller.h"
+#include "yb/rpc/rpc_metrics.h"
 #include "yb/rpc/secure_stream.h"
 #include "yb/rpc/serialization.h"
 #include "yb/rpc/tcp_stream.h"
@@ -80,15 +81,18 @@ METRIC_DECLARE_counter(rpcs_timed_out_early_in_queue);
 DEFINE_NON_RUNTIME_int32(rpc_test_connection_keepalive_num_iterations, 1,
   "Number of iterations in TestRpc.TestConnectionKeepalive");
 
+DECLARE_bool(TEST_drop_outbound_call_responses);
 DECLARE_bool(TEST_pause_calculator_echo_request);
 DECLARE_bool(binary_call_parser_reject_on_mem_tracker_hard_limit);
 DECLARE_bool(enable_rpc_keepalive);
+DECLARE_int32(TEST_max_outbound_call_id);
 DECLARE_int32(num_connections_to_server);
 DECLARE_int64(rpc_throttle_threshold_bytes);
 DECLARE_int32(stream_compression_algo);
 DECLARE_int64(memory_limit_hard_bytes);
 DECLARE_string(vmodule);
 DECLARE_uint64(rpc_connection_timeout_ms);
+DECLARE_uint32(rpc_timed_out_call_id_reservation_ms);
 DECLARE_uint64(rpc_read_buffer_size);
 DECLARE_uint64(rpc_max_message_size);
 
@@ -907,6 +911,78 @@ TEST_F(TestRpc, TestDisconnect) {
     LOG(INFO) << pair.first << ": " << pair.second;
   }
   ASSERT_EQ(kRequests, total);
+}
+
+namespace {
+
+Status EchoWithTimeout(Proxy* proxy, MonoDelta timeout) {
+  rpc_test::EchoRequestPB req;
+  req.set_data("ping");
+  rpc_test::EchoResponsePB resp;
+  RpcController controller;
+  controller.set_timeout(timeout);
+  return proxy->SyncRequest(
+      CalculatorServiceMethods::EchoMethod(), /* method_metrics= */ nullptr, req, &resp,
+      &controller);
+}
+
+// Loses the response to one call after it was sent, then makes enough calls to reuse every call
+// id, including the lost call's.
+void LoseResponseAndReuseCallIds(Proxy* proxy, int32_t max_call_id, MonoDelta timeout) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_drop_outbound_call_responses) = true;
+  auto status = EchoWithTimeout(proxy, 200ms);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_drop_outbound_call_responses) = false;
+  ASSERT_TRUE(status.IsTimedOut()) << status;
+
+  for (int32_t i = 0; i != 2 * max_call_id; ++i) {
+    // The reactor's stuck call tracker is also keyed by call id and forgets completed calls on its
+    // next timer tick. In production, ids wrap after hours; give it a tick between calls here.
+    SleepFor(300ms);
+    status = EchoWithTimeout(proxy, timeout);
+    ASSERT_TRUE(status.ok()) << "Call " << i << ": " << status;
+  }
+}
+
+}  // namespace
+
+// A call that times out after it was sent leaves its id reserved on the connection until a
+// response with that id arrives. If the response is lost while the connection stays up, a later
+// call that reuses the id after the process-wide call id wraps around must still complete.
+TEST_F(TestRpc, CallIdReuseAfterLostResponse) {
+  constexpr int32_t kMaxCallId = 8;
+  const auto kTimeout = 2s;
+
+  // With a single connection, the call that reuses an id goes to the connection that reserves it.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_num_connections_to_server) = 1;
+  HostPort server_addr;
+  StartTestServer(&server_addr);
+  auto client_messenger = CreateAutoShutdownMessengerHolder("Client");
+  Proxy proxy(client_messenger.get(), server_addr);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_max_outbound_call_id) = kMaxCallId;
+  ASSERT_OK(EchoWithTimeout(&proxy, kTimeout));
+
+  ASSERT_NO_FATALS(LoseResponseAndReuseCallIds(&proxy, kMaxCallId, kTimeout));
+  ASSERT_EQ(client_messenger->rpc_metrics()->outbound_call_id_collisions->value(), 1);
+}
+
+// The id of a call whose response was lost is released after
+// rpc_timed_out_call_id_reservation_ms, before any call reuses it.
+TEST_F(TestRpc, TimedOutCallIdReservationExpires) {
+  constexpr int32_t kMaxCallId = 8;
+  const auto kTimeout = 2s;
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_num_connections_to_server) = 1;
+  HostPort server_addr;
+  StartTestServer(&server_addr);
+  auto client_messenger = CreateAutoShutdownMessengerHolder("Client");
+  Proxy proxy(client_messenger.get(), server_addr);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_max_outbound_call_id) = kMaxCallId;
+  // Released after a couple of calls, long before the id comes around again.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rpc_timed_out_call_id_reservation_ms) = 500;
+  ASSERT_OK(EchoWithTimeout(&proxy, kTimeout));
+
+  ASSERT_NO_FATALS(LoseResponseAndReuseCallIds(&proxy, kMaxCallId, kTimeout));
+  ASSERT_EQ(client_messenger->rpc_metrics()->outbound_call_id_collisions->value(), 0);
 }
 
 // Check that we could perform DumpRunningRpcs while timed out calls are in queue.
