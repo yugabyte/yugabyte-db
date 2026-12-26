@@ -298,7 +298,7 @@ YbQueryDiagnosticsShmemRequest(void *arg)
 					 .ptr = &bundles_in_progress,
 					 .hash_info.keysize = sizeof(int64),
 					 .hash_info.entrysize = sizeof(YbQueryDiagnosticsEntry),
-					 .hash_flags = HASH_ELEM | HASH_BLOBS);
+					 .hash_flags = HASH_ELEM | HASH_BLOBS | HASH_FIXED_SIZE);
 
 	ShmemRequestStruct(.name = "YbQueryDiagnostics Status",
 					   .size = YbQueryDiagnosticsBundlesShmemSize(),
@@ -1335,8 +1335,10 @@ StartBgWorkerIfStopped()
  * InsertNewBundleInfo
  *		Adds the entry into bundles_in_progress hash table.
  *		Entry is inserted only if it is not already present,
- *		otherwise an error is raised. This function also starts
- *		yb_query_diagnostics bgworker if it is not already running.
+ *		otherwise an error is raised. An error is also raised if
+ *		max_bundles_in_progress bundles are already in progress.
+ *		This function also starts yb_query_diagnostics bgworker
+ *		if it is not already running.
  */
 static void
 InsertNewBundleInfo(YbQueryDiagnosticsMetadata *metadata)
@@ -1353,8 +1355,25 @@ InsertNewBundleInfo(YbQueryDiagnosticsMetadata *metadata)
 	 */
 	StartBgWorkerIfStopped();
 
+	/*
+	 * NULL means the table is full: it is HASH_FIXED_SIZE with room for
+	 * max_bundles_in_progress entries, a limit FlushAndCleanBundles relies on
+	 * to size its expired-entries array. HASH_ENTER_NULL looks up the key
+	 * first, so a duplicate query id is still reported as a duplicate.
+	 */
 	entry = (YbQueryDiagnosticsEntry *) hash_search(bundles_in_progress, &key,
-													HASH_ENTER, &found);
+													HASH_ENTER_NULL, &found);
+	if (entry == NULL)
+	{
+		LWLockRelease(bundles_in_progress_lock);
+		ereport(ERROR,
+				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+				 errmsg("too many query diagnostics bundles in progress"),
+				 errdetail("At most %d bundles can be in progress at the same time.",
+						   max_bundles_in_progress),
+				 errhint("Wait for a bundle to complete, or cancel one with "
+						 "yb_cancel_query_diagnostics().")));
+	}
 
 	if (!found)
 	{
@@ -1497,6 +1516,15 @@ FlushAndCleanBundles()
 
 		if (has_expired)
 		{
+			/*
+			 * expired_entries has room for max_bundles_in_progress entries.
+			 * bundles_in_progress is HASH_FIXED_SIZE, but do not depend on it
+			 * for memory safety: once the array is full, leave the remaining
+			 * expired entries in the table to be handled on the next run.
+			 */
+			if (expired_entries_index >= max_bundles_in_progress)
+				goto end_of_loop;
+
 			SpinLockAcquire(&entry->mutex);
 			/*
 			 * To avoid holding the lock while flushing to disk, we create a copy of the data
