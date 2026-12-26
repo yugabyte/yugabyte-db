@@ -57,6 +57,8 @@ YbBundleInfo
 YbCRSLsnType
 YbCRSOrderingMode
 YbCacheReplacementAlgorithmEnum
+YbCascadeBatchDecision
+YbCascadeColumnInfo
 YbCatCListIterator
 YbCatCacheInfo
 YbCatNamePfId
@@ -208,6 +210,8 @@ YbQueryDiagnosticsParams
 YbQueryDiagnosticsPgss
 YbQueryDiagnosticsStatusType
 YbQueryState
+YbRICascadeBatch
+YbRICascadeBatchState
 YbRange
 YbRegisterOuterMatchFn_t
 YbRelationAttrsProcessingState
