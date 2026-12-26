@@ -1334,7 +1334,9 @@ public class Util {
       }
       UniverseDefinitionTaskParams.PerProcessDetails masterPerProcess =
           perProcess.get(UniverseTaskBase.ServerType.MASTER);
-      if (masterPerProcess != null) {
+      // V1 ignores master overrides when non-dedicated, but ProviderSpecification.validate rejects
+      // them. The flat master fields are still converted: V1 rejects those too.
+      if (masterPerProcess != null && userIntent.dedicatedNodes) {
         if (masterSpec == null) {
           masterSpec = HierarchicalNodesSpec.NodeSpec.empty();
         }
@@ -1358,6 +1360,10 @@ public class Util {
             regionNodesSpec.getOrCreateDescendant(az.getCode());
         applyAzOverridesToNodesSpec(entry.getValue(), azNodesSpec);
       }
+    }
+    if (!userIntent.dedicatedNodes) {
+      // Ignored like the root per-process master override above.
+      rootNodesSpec.clearMasterOverrides();
     }
     rootNodesSpec.clean();
     rootNodesSpec.clearEmptyDescendants();
