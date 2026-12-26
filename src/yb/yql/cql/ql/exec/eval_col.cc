@@ -63,7 +63,7 @@ Status Executor::ColumnArgsToPB(const PTDmlStmt *tnode, QLWriteRequestMsg *req) 
     const PTExpr::SharedPtr& expr = col.expr();
     if (expr != nullptr && expr->expr_op() == ExprOperator::kBindVar) {
       const PTBindVar* bind_pt = static_cast<const PTBindVar*>(expr.get());
-      DCHECK_NOTNULL(bind_pt->name().get());
+      (void) DCHECK_NOTNULL(bind_pt->name().get());
       if(VERIFY_RESULT(exec_context_->params().IsBindVariableUnset(bind_pt->name()->c_str(),
                                                                    bind_pt->pos()))) {
         VLOG(3) << "Value unset for column: " << bind_pt->name()->c_str();

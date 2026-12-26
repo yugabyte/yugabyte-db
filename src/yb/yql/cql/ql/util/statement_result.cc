@@ -61,7 +61,7 @@ void GetBindVariableSchemasFromDmlStmt(const PTDmlStmt& stmt,
     }
 
     for (const PTBindVar *var : stmt.bind_variables()) {
-      DCHECK_NOTNULL(var->name().get());
+      (void) DCHECK_NOTNULL(var->name().get());
       schemas->emplace_back(var->name() ? string(var->name()->c_str()) : string(), var->ql_type());
       if (table_names != nullptr) {
         table_names->emplace_back(stmt.bind_table()->name());

@@ -540,7 +540,7 @@ RaftConsensus::RaftConsensus(
       split_parent_tablet_id_(
           cmeta->has_split_parent_tablet_id() ? cmeta->split_parent_tablet_id() : ""),
       clone_source_info_(cmeta->clone_source_info()) {
-  DCHECK_NOTNULL(log_.get());
+  (void) DCHECK_NOTNULL(log_.get());
 
   if (PREDICT_FALSE(FLAGS_TEST_follower_reject_update_consensus_requests_seconds > 0)) {
     withold_replica_updates_until_ = MonoTime::Now() +

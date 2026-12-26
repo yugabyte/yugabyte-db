@@ -791,7 +791,7 @@ Status PTRelationExpr::SetupSemStateForOp1(SemState *sem_state) {
 Status PTRelationExpr::SetupSemStateForOp2(SemState *sem_state) {
   // The state of operand2 is dependent on operand1.
   PTExpr::SharedPtr operand1 = op1();
-  DCHECK_NOTNULL(operand1.get());
+  (void) DCHECK_NOTNULL(operand1.get());
   sem_state->set_allowing_column_refs(false);
 
   switch (ql_op_) {
@@ -834,7 +834,7 @@ Status PTRelationExpr::SetupSemStateForOp2(SemState *sem_state) {
       switch (operand1->expr_op()) {
         case ExprOperator::kBcall: {
           PTBcall *bcall = static_cast<PTBcall *>(operand1.get());
-          DCHECK_NOTNULL(bcall->name().get());
+          (void) DCHECK_NOTNULL(bcall->name().get());
           if (strcmp(bcall->name()->c_str(), "token") == 0) {
             sem_state->set_bindvar_name(PTBindVar::token_bindvar_name());
           }
