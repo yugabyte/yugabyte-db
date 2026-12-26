@@ -2892,7 +2892,8 @@ Status PgApiImpl::AcquireObjectLock(
 }
 
 Status PgApiImpl::ReleaseSessionObjectLock(const YbcObjectLockId& lock_id, bool release_all) {
-  return pg_session_->ReleaseSessionObjectLock(lock_id, release_all);
+  // A backend that fails during startup aborts its transaction before the session exists.
+  return pg_session_ ? pg_session_->ReleaseSessionObjectLock(lock_id, release_all) : Status::OK();
 }
 
 Status PgApiImpl::WaitForLockersMultiple(

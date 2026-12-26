@@ -1485,6 +1485,9 @@ Status PgSession::AcquireObjectLock(
     return Status::OK();
   }
   VLOG(1) << "Lock acquisition via shared memory not available";
+  if (is_session_lock) {
+    may_hold_session_object_locks_ = true;
+  }
   return pg_txn_manager_->AcquireObjectLock(
       VERIFY_RESULT(FlushBufferedEntities(PgFlushDebugContext::AcquireLock(lock_id))),
       lock_id, mode, is_session_lock,
@@ -1492,9 +1495,10 @@ Status PgSession::AcquireObjectLock(
 }
 
 Status PgSession::ReleaseSessionObjectLock(const YbcObjectLockId& lock_id, bool release_all) {
-  // A transaction without global object locks sends no session locks, so PG sends no releases for
-  // them.
-  if (!pg_txn_manager_->UsingObjectLocksGloballyForCurrentTxn()) {
+  // A transaction without global object locks sends no session locks. The current transaction may
+  // not be the one that requested the locks, so don't decide by its state. A parallel worker, which
+  // shares the tserver session of its leader, must not release the leader's locks.
+  if (!may_hold_session_object_locks_) {
     return Status::OK();
   }
   tserver::PgReleaseSessionObjectLockRequestPB req;
@@ -1507,7 +1511,11 @@ Status PgSession::ReleaseSessionObjectLock(const YbcObjectLockId& lock_id, bool 
     lock_oid.set_object_oid(lock_id.object_oid);
     lock_oid.set_object_sub_oid(lock_id.object_sub_oid);
   }
-  return pg_client_.ReleaseSessionObjectLock(&req, CoarseTimePoint());
+  RETURN_NOT_OK(pg_client_.ReleaseSessionObjectLock(&req, CoarseTimePoint()));
+  if (release_all) {
+    may_hold_session_object_locks_ = false;
+  }
+  return Status::OK();
 }
 
 Status PgSession::WaitForLockersMultiple(

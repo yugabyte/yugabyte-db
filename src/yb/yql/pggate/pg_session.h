@@ -345,6 +345,11 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
   const WaitEventWatcher& wait_event_watcher_;
   TablespaceCache tablespace_cache_;
   ExplicitRowLockBuffer explicit_row_lock_buffer_;
+
+  // Set before a session object lock request is sent, and cleared once a release-all succeeds. The
+  // tserver may grant a lock whose request failed here, so PG's local lock table can't tell whether
+  // there is anything to release.
+  bool may_hold_session_object_locks_ = false;
 };
 
 template<class PB>

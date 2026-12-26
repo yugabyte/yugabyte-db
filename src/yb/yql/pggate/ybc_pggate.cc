@@ -3624,7 +3624,7 @@ YbcStatus YBCAcquireObjectLock(
 }
 
 YbcStatus YBCReleaseSessionObjectLock(YbcObjectLockId lock_id, bool release_all) {
-  return ToYBCStatus(pgapi->ReleaseSessionObjectLock(lock_id, release_all));
+  return pgapi ? ToYBCStatus(pgapi->ReleaseSessionObjectLock(lock_id, release_all)) : YBCStatusOK();
 }
 
 YbcStatus YBCWaitForLockersMultiple(
