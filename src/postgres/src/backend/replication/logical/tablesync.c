@@ -1243,6 +1243,7 @@ copy_table(Relation rel)
 		options = lappend(options,
 						  makeDefElem("rows_per_transaction",
 									  (Node *) makeInteger(0), -1));
+
 	cstate = BeginCopyFrom(pstate, rel, NULL, NULL, false, copy_read_data, attnamelist, options);
 
 	/* Do the copy */
