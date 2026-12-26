@@ -16,6 +16,7 @@ import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertTrue;
 
 import java.sql.Connection;
+import java.util.Arrays;
 import java.util.Collections;
 
 import org.junit.Test;
@@ -74,7 +75,8 @@ public class TestPgSubscriptionApplyBatchLookups extends BasePgSubscriptionApply
       assertEquals("yb_index_check(" + index + ") on the subscriber",
                    Collections.emptyList(),
                    fetchRows(subConn, "SELECT error_category, ybctid::text, ybbasectid::text "
-                                      + "FROM yb_index_check('" + index + "'::regclass, false, 10)"));
+                                      + "FROM yb_index_check('" + index
+                                      + "'::regclass, false, 10)"));
     }
   }
 
@@ -198,5 +200,35 @@ public class TestPgSubscriptionApplyBatchLookups extends BasePgSubscriptionApply
     waitForSubscriberValue("SELECT (SELECT string_agg(id || ':' || v, ',') FROM dv) || '/' "
                            + "|| (SELECT string_agg(id || ':' || v, ',') FROM dk)", "1:3/1:3");
     assertEquals("apply errors", 0L, applyErrorCount());
+  }
+
+  /**
+   * A binary key too long for the subscriber's column.  A receive function raises a hard error, so
+   * a window over the first transaction must not decode the second one's key: the error belongs to
+   * the second, and disable_on_error must not stop the subscription before the first is applied.
+   */
+  @Test
+  public void testTooLongBinaryKeyFailsItsOwnTransaction() throws Exception {
+    exec(pubConn, "CREATE TABLE vk (id VARCHAR(20) PRIMARY KEY, v INT)");
+    exec(subConn, "CREATE TABLE vk (id VARCHAR(10) PRIMARY KEY, v INT)");
+    for (Connection conn : new Connection[] {pubConn, subConn}) {
+      exec(conn, "ALTER TABLE vk REPLICA IDENTITY DEFAULT");
+    }
+    execOnPublisher("INSERT INTO vk VALUES ('longer than ten', 1)");
+    createGate();
+    createPubSubWith("copy_data = false, binary = true, disable_on_error = true", "vk", "gate");
+    warmUp(2);
+
+    try (Connection gate = holdGate(1)) {
+      waitForGateHeld();
+      execOnPublisher("BEGIN; INSERT INTO vk VALUES ('a', 1); INSERT INTO vk VALUES ('b', 1); "
+                      + "COMMIT");
+      execOnPublisher("UPDATE vk SET v = 2 WHERE id = 'longer than ten'");
+    }
+
+    waitForSubscriberValue(
+        "SELECT subenabled FROM pg_subscription WHERE subname = '" + SUB_NAME + "'", "f");
+    waitForRows("SELECT id, v FROM vk", Arrays.asList(row("a", "1"), row("b", "1")));
+    assertEquals("apply errors", 1L, applyErrorCount());
   }
 }
