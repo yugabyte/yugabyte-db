@@ -20,6 +20,7 @@
 #include "yb/consensus/raft_consensus.h"
 
 #include "yb/docdb/consensus_frontier.h"
+#include "yb/docdb/docdb_rocksdb_util.h"
 
 #include "yb/gutil/strings/escaping.h"
 #include "yb/gutil/strings/split.h"
@@ -70,6 +71,7 @@
 DEFINE_test_flag(int32, scan_tests_num_rows, 0,
                  "Number of rows to load for various scanning tests, or 0 for default.");
 
+DECLARE_bool(cleanup_intents_sst_files);
 DECLARE_bool(never_fsync);
 DECLARE_bool(rocksdb_use_logging_iterator);
 DECLARE_bool(TEST_disable_flush_on_shutdown);
@@ -84,13 +86,17 @@ DECLARE_bool(ysql_use_packed_row_v2);
 DECLARE_bool(ysql_use_packed_row_v2);
 DECLARE_bool(ysql_yb_enable_alter_table_rewrite);
 DECLARE_double(TEST_transaction_ignore_applying_probability);
+DECLARE_int32(history_cutoff_propagation_interval_ms);
 DECLARE_int32(master_max_concurrent_ysql_catalog_prefetches);
 DECLARE_int32(max_prevs_to_avoid_seek);
 DECLARE_bool(rocksdb_disable_compactions);
+DECLARE_int32(retryable_request_timeout_secs);
 DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_int32(rocksdb_max_write_buffer_number);
 DECLARE_int32(rpc_workers_limit);
+DECLARE_int32(TEST_inject_load_transaction_delay_ms);
 DECLARE_int32(TEST_pause_and_skip_apply_intents_task_loop_ms);
+DECLARE_int32(timestamp_history_retention_interval_sec);
 DECLARE_int32(txn_max_apply_batch_records);
 DECLARE_int64(db_block_cache_size_bytes);
 DECLARE_int64(db_block_size_bytes);
@@ -2673,6 +2679,106 @@ TEST_F(PgSingleTServerTest, ApplyLargeTransactionAfterRestartWithoutStoredApplyO
   ASSERT_EQ(count, kNumRows + 2);
   auto sum = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT SUM(value) FROM test"));
   ASSERT_EQ(sum, -(kNumRows + 2) * (kNumRows + 3) / 2);
+}
+
+// A compaction that runs before the transactions are loaded must keep the tombstone of a row that a
+// large transaction has not applied yet.
+TEST_F(PgSingleTServerTest, CompactDeletedRowWhileLoadingTransactions) {
+  constexpr int kApplyBatchRecords = 10;
+  constexpr int kNumRows = 50;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_txn_max_apply_batch_records) = kApplyBatchRecords;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cleanup_intents_sst_files) = false;
+  // Otherwise bootstrap reads the recent segments for the retryable requests.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_retryable_request_timeout_secs) = 0;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE test (key INT, value INT, PRIMARY KEY (key ASC))"));
+  auto peers = ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "test"));
+  ASSERT_EQ(peers.size(), 1);
+  auto tablet = ASSERT_RESULT(peers.front()->shared_tablet());
+
+  // Apply only the first batch, which does not reach the deleted row.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_and_skip_apply_intents_task_loop_ms) = 10;
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO test SELECT i, -i FROM generate_series(1, $0) AS i", kNumRows));
+  ASSERT_OK(conn.CommitTransaction());
+  ASSERT_OK(WaitFor([&tablet]() -> Result<bool> {
+    return VERIFY_RESULT(tablet->TEST_CountDBRecords(docdb::StorageDbType::kRegular)) >=
+           static_cast<size_t>(kApplyBatchRecords);
+  }, 10s * kTimeMultiplier, "First apply batch"));
+  ASSERT_OK(conn.ExecuteFormat("DELETE FROM test WHERE key = $0", kNumRows));
+
+  // Replay of a transactional operation waits for the loader, so flush all storages with a write
+  // from a new segment, for bootstrap to skip the previous one.
+  ASSERT_OK(peers.front()->log()->AllocateSegmentAndRollOver());
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO test VALUES ($0, $1)", kNumRows + 1, -(kNumRows + 1)));
+  auto open_txn_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(open_txn_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(open_txn_conn.ExecuteFormat("INSERT INTO test VALUES ($0, 0)", kNumRows + 2));
+  ASSERT_OK(cluster_->FlushTablets());
+  peers.clear();
+  tablet.reset();
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_history_cutoff_propagation_interval_ms) = 1;
+  auto* tserver = cluster_->mini_tablet_server(0);
+  tserver->Shutdown();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_load_transaction_delay_ms) =
+      narrow_cast<int32_t>(ToMilliseconds(60s * kTimeMultiplier));
+  ASSERT_OK(tserver->Start());
+  ASSERT_OK(tserver->WaitStarted());
+  peers = ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "test"));
+  tablet = ASSERT_RESULT(peers.front()->shared_tablet());
+  ASSERT_OK(docdb::ForceRocksDBCompact(
+      tablet->regular_db(),
+      { .skip_flush = true, .compaction_reason = rocksdb::CompactionReason::kManualCompaction }));
+  ASSERT_FALSE(tablet->transaction_participant()->AllTransactionsLoaded());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_load_transaction_delay_ms) = 0;
+
+  conn = ASSERT_RESULT(Connect());
+  const auto kDeletedRowQuery = Format("SELECT COUNT(*) FROM test WHERE key = $0", kNumRows);
+  EXPECT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(kDeletedRowQuery)), 0) << "Before the apply";
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_and_skip_apply_intents_task_loop_ms) = 0;
+  ASSERT_OK(WaitFor([&tablet] {
+    return tablet->transaction_participant()->GetNumRunningTransactions() <= 1;
+  }, 30s * kTimeMultiplier, "Only the open transaction is left"));
+  EXPECT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(kDeletedRowQuery)), 0) << "After the apply";
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM test")), kNumRows);
+}
+
+// The cleanup of intents SST files must wait for the transactions to load, not retry in a loop.
+TEST_F(PgSingleTServerTest, IntentsCleanupWhileLoadingTransactions) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE test (key INT PRIMARY KEY) SPLIT INTO 1 TABLETS"));
+  // Keep the intents of a committed transaction, for the loader to have a transaction to load.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_transaction_ignore_applying_probability) = 1.0;
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.Execute("INSERT INTO test VALUES (1)"));
+  ASSERT_OK(conn.CommitTransaction());
+  ASSERT_OK(cluster_->FlushTablets());
+  auto peers = ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "test"));
+  ASSERT_EQ(peers.size(), 1);
+  const auto tablet_id = peers.front()->tablet_id();
+  peers.clear();
+
+  auto* tserver = cluster_->mini_tablet_server(0);
+  tserver->Shutdown();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_load_transaction_delay_ms) =
+      narrow_cast<int32_t>(ToMilliseconds(60s * kTimeMultiplier));
+  google::SetVLOGLevel("tablet", 4);
+  RegexWaiterLogSink log_sink(Format(
+      ".*T $0 P [0-9a-f]+: DoCleanupIntentFiles: Cannot delete because of running.*", tablet_id));
+  ASSERT_OK(tserver->Start());
+  ASSERT_OK(tserver->WaitStarted());
+  ASSERT_OK(log_sink.WaitFor(10s * kTimeMultiplier));
+  std::this_thread::sleep_for(1s);
+  const auto num_attempts = log_sink.GetEventCount();
+  google::SetVLOGLevel("tablet", 0);
+  peers = ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "test"));
+  ASSERT_FALSE(ASSERT_RESULT(
+      peers.front()->shared_tablet())->transaction_participant()->AllTransactionsLoaded());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_load_transaction_delay_ms) = 0;
+  ASSERT_LE(num_attempts, 5);
 }
 
 class PgSmallRpcWorkersTest : public PgSingleTServerTest {

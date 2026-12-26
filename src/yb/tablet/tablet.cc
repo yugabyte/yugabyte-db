@@ -1683,7 +1683,7 @@ Result<HybridTime> Tablet::SafeTimeBelowRunningTransactions() {
   auto result = VERIFY_RESULT(SafeTime(RequireLease::kFalse));
   if (auto* participant = transaction_participant()) {
     auto min_running_ht = participant->MinRunningHybridTime();
-    SCHECK_NE(min_running_ht, HybridTime::kInvalid, TryAgain, "Transactions are not loaded yet");
+    SCHECK_NE(min_running_ht, HybridTime::kMin, TryAgain, "Transactions are not loaded yet");
     result.MakeAtMost(min_running_ht.Decremented());
   }
   return result;
@@ -1708,6 +1708,10 @@ HybridTime Tablet::GetMinStartHTRunningTxnsForCDCProducer() const {
     min_start_ht_running_txns = transaction_participant()->MinRunningHybridTime();
     VLOG_WITH_PREFIX(2) << "min_start_ht_running_txns from txn participant: "
                         << min_start_ht_running_txns;
+    // The transactions are not loaded yet.
+    if (min_start_ht_running_txns == HybridTime::kMin) {
+      return HybridTime::kInvalid;
+    }
   }
 
   return min_start_ht_running_txns;
@@ -1722,7 +1726,7 @@ HybridTime Tablet::GetMinStartHTRunningTxnsForCDCLogCallback() const {
   }
 
   // Indicates loading of transactions is not yet completed.
-  if (!min_start_ht_running_txns.is_valid()) {
+  if (min_start_ht_running_txns == HybridTime::kMin) {
     min_start_ht_running_txns = HybridTime::kInitial;
     VLOG_WITH_PREFIX(2) << "min_start_ht_running_txns after parsing: " << min_start_ht_running_txns;
     return min_start_ht_running_txns;
@@ -1839,7 +1843,7 @@ void Tablet::DoCleanupIntentFiles() {
     }
 
     auto min_running_start_ht = transaction_participant_->MinRunningHybridTime();
-    if (!min_running_start_ht.is_valid() || min_running_start_ht <= best_file_max_ht) {
+    if (min_running_start_ht <= best_file_max_ht) {
       has_deletions_blocked_by_running_transations = true;
       VLOG_WITH_PREFIX_AND_FUNC(4)
           << "Cannot delete because of running transactions: " << min_running_start_ht

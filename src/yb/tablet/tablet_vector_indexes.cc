@@ -1796,8 +1796,7 @@ HybridTime TabletVectorIndexes::MinRunningHybridTime() const {
     return HybridTime::kMin;
   }
 
-  // Invalid until the transactions are loaded, any of them could be applied later.
-  return participant->MinRunningHybridTime().GetValueOr(HybridTime::kMin);
+  return participant->MinRunningHybridTime();
 }
 
 bool TabletVectorIndexes::ShouldKeepTableTombstone(

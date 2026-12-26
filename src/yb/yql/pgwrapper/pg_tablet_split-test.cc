@@ -3064,7 +3064,7 @@ TEST_F(PgTabletSplitTest, BootstrapStateLoadRaceFlush) {
   // transactions_, but then blocks it before it can advance to target. ProcessApply(helper)
   // unblocks (last_loaded_ >= helper.id) and moves helper into recently_applied. Wait until
   // that has happened on EVERY child; otherwise a lagging child's flush would see
-  // recently_applied={} and compute threshold=kMax (min_running_ht_ stays kInvalid during the
+  // recently_applied={} and compute threshold=kMax (min_running_ht_ is not set during the
   // race window because TransactionsModifiedUnlocked early-returns when !transactions_loaded_),
   // harmlessly skipping the poison. Note we do NOT commit target yet: with the fix, target.APPLY
   // would block at loader_.WaitLoaded(target) holding the replica-state lock, which would block
