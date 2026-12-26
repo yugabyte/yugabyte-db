@@ -6667,10 +6667,19 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   }
 
   public SubTaskGroup createMasterLeaderStepdownTask() {
+    return createMasterLeaderStepdownTask(null);
+  }
+
+  /**
+   * Steps the master leader down. With a node name, it does so only if the master on that node is
+   * the leader when the subtask runs.
+   */
+  public SubTaskGroup createMasterLeaderStepdownTask(@Nullable String nodeName) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("MasterLeaderStepdown");
     MasterLeaderStepdown task = createTask(MasterLeaderStepdown.class);
     MasterLeaderStepdown.Params params = new MasterLeaderStepdown.Params();
     params.setUniverseUUID(taskParams().getUniverseUUID());
+    params.nodeName = nodeName;
     task.initialize(params);
     subTaskGroup.addSubTask(task);
     getRunnableTask().addSubTaskGroup(subTaskGroup);

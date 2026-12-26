@@ -3997,6 +3997,48 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     assertEquals(ImmutableList.of("restart", "restart", "restart"), steps);
   }
 
+  @Test
+  public void testMasterResourceChangeStepsDownMasterLeaderBeforeEachMaster() {
+    setupMasterMoveUniverse(FULL_MOVE_VERSION);
+    UniverseDefinitionTaskParams.UserIntent newIntent = currentIntent();
+    K8SNodeResourceSpec spec = new K8SNodeResourceSpec();
+    spec.cpuCoreCount = newIntent.masterK8SNodeResourceSpec.cpuCoreCount + 1;
+    spec.memoryGib = newIntent.masterK8SNodeResourceSpec.memoryGib;
+    newIntent.masterK8SNodeResourceSpec = spec;
+    List<TaskInfo> plan =
+        planEdit(newIntent, defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo);
+
+    // A master resource change restarts every pod, rolling the masters through the same roll as
+    // an upgrade, so each master pod is preceded by a stepdown of the leader if it is there.
+    assertEquals(
+        ImmutableSet.of("yb-master-0_az-1", "yb-master-0_az-2", "yb-master-0_az-3"),
+        subtasks(plan, TaskType.MasterLeaderStepdown, p -> true).stream()
+            .map(t -> t.getTaskParams().path("nodeName").asText())
+            .collect(Collectors.toSet()));
+  }
+
+  @Test
+  public void testMasterResourceChangeSkipsStepdownForOnlyMasterInPreferredZone() {
+    setupMasterMoveUniverse(FULL_MOVE_VERSION);
+    UniverseDefinitionTaskParams.UserIntent newIntent = currentIntent();
+    K8SNodeResourceSpec spec = new K8SNodeResourceSpec();
+    spec.cpuCoreCount = newIntent.masterK8SNodeResourceSpec.cpuCoreCount + 1;
+    spec.memoryGib = newIntent.masterK8SNodeResourceSpec.memoryGib;
+    newIntent.masterK8SNodeResourceSpec = spec;
+    PlacementInfo pi = currentPlacement();
+    UUID az1 = AvailabilityZone.getByCode(kubernetesProvider, "az-1").getUuid();
+    pi.azStream().forEach(az -> az.isAffinitized = az.uuid.equals(az1));
+    List<TaskInfo> plan = planEdit(newIntent, pi);
+
+    // The DB moves leadership straight back to the only master in the only preferred zone, so
+    // that master's pod restarts without a stepdown; the others still get one.
+    assertEquals(
+        ImmutableSet.of("yb-master-0_az-2", "yb-master-0_az-3"),
+        subtasks(plan, TaskType.MasterLeaderStepdown, p -> true).stream()
+            .map(t -> t.getTaskParams().path("nodeName").asText())
+            .collect(Collectors.toSet()));
+  }
+
   private UniverseDefinitionTaskParams.UserIntent tserverCpuChange() {
     UniverseDefinitionTaskParams.UserIntent newIntent = currentIntent();
     K8SNodeResourceSpec spec = new K8SNodeResourceSpec();
