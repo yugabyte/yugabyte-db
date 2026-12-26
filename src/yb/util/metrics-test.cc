@@ -54,6 +54,7 @@
 #include "yb/util/metrics_aggregator.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_macros.h"
+#include "yb/util/test_thread_holder.h"
 #include "yb/util/test_util.h"
 
 using std::string;
@@ -443,6 +444,44 @@ TEST_F(MetricsTest, AggregationTest) {
     CheckPreAggreatedAndScrapeTimeValues(writer3, kSumCounterName, "table_1_id", 31, std::nullopt);
     CheckPreStoredAndScrapeTimeAttributes(writer3, "table_1_id", attributes, attributes);
   }
+}
+
+// Tablets of one table update the same table-level holder concurrently; no increment may be lost.
+TEST_F(MetricsTest, ConcurrentTableLevelAggregation) {
+  constexpr int kTablets = 8;
+  constexpr int kThreadsPerTablet = 4;
+  constexpr int kIncrements = 20000;
+
+  std::vector<scoped_refptr<AtomicGauge<int32_t>>> gauges;
+  std::vector<scoped_refptr<Counter>> counters;
+  for (int i = 0; i < kTablets; ++i) {
+    MetricEntity::AttributeMap attrs;
+    attrs["tablet_id"] = Format("tablet_$0_id", i);
+    attrs["table_name"] = "table_1";
+    attrs["table_id"] = "table_1_id";
+    attrs["table_type"] = "PGSQL_TABLE_TYPE";
+    auto entity = METRIC_ENTITY_tablet.Instantiate(&registry_, Format("tablet_$0", i), attrs);
+    gauges.push_back(METRIC_test_sum_gauge.Instantiate(entity, 0 /* initial_value */));
+    counters.push_back(METRIC_test_sum_counter.Instantiate(entity));
+  }
+
+  TestThreadHolder threads;
+  for (int i = 0; i < kTablets * kThreadsPerTablet; ++i) {
+    threads.AddThreadFunctor([gauge = gauges[i % kTablets], counter = counters[i % kTablets]] {
+      for (int n = 0; n < kIncrements; ++n) {
+        gauge->Increment();
+        counter->Increment();
+      }
+    });
+  }
+  threads.JoinAll();
+
+  constexpr int64_t kExpected = int64_t{kTablets} * kThreadsPerTablet * kIncrements;
+  auto* aggregator = registry_.TEST_metrics_aggregator();
+  ASSERT_EQ(aggregator->TEST_GetMetricPreAggregatedValue(
+      METRIC_test_sum_gauge.name(), "table_1_id"), kExpected);
+  ASSERT_EQ(aggregator->TEST_GetMetricPreAggregatedValue(
+      METRIC_test_sum_counter.name(), "table_1_id"), kExpected);
 }
 
 TEST_F(MetricsTest, SimpleHistogramTest) {
