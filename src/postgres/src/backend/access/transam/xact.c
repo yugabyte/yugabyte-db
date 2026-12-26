@@ -2810,8 +2810,9 @@ CommitTransaction(void)
 		 * unless the transaction uses a temporary table.  Advance it here,
 		 * after DocDB has committed.  Advancing it twice does no harm.
 		 *
-		 * This is only the copy in memory.  origin.c saved the progress before
-		 * the commit, in the same DocDB transaction.
+		 * This is only the copy in memory.  With yb_enable_pg_subscription on,
+		 * origin.c saved the progress before the commit, in the same DocDB
+		 * transaction.
 		 */
 		if (IsYugaByteEnabled() &&
 			replorigin_xact_state.origin != InvalidReplOriginId &&

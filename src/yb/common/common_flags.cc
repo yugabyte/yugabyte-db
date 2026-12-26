@@ -462,7 +462,8 @@ DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_listen_notify, kLocalPersisted, fals
 // A gflag as well as the GUC so the master can see it: it creates the table replication origin
 // progress is persisted in (yb_system.pg_yb_replication_origin_progress).
 DEFINE_NON_RUNTIME_PG_FLAG(bool, yb_enable_pg_subscription, false,
-    "Enable CREATE/ALTER/DROP SUBSCRIPTION.");
+    "Enable CREATE/ALTER/DROP SUBSCRIPTION. Set it on the masters as well as the tservers: the "
+    "masters create the table in which apply workers persist their progress.");
 DEFINE_RUNTIME_PG_FLAG(int32, yb_test_notify_queue_max_pages, 0,
     "When positive, artificially limits the NOTIFY queue to this many pages for testing.");
 DEFINE_RUNTIME_AUTO_bool(ysql_enable_auto_analyze_infra, kLocalPersisted, false, true,
