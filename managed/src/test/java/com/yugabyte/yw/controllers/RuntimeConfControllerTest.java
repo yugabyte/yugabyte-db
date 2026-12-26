@@ -539,6 +539,16 @@ public class RuntimeConfControllerTest extends FakeDBApplication {
   }
 
   @Test
+  public void extraYbAdminCommandsSetThroughApiReadsBackAsList() {
+    String key = GlobalConfKeys.supportBundleExtraYbAdminCommands.getKey();
+    assertEquals(OK, setKey(key, "[\"ysql_catalog_version\"]", GLOBAL_SCOPE_UUID).status());
+    RuntimeConfGetter runtimeConfGetter = app.injector().instanceOf(RuntimeConfGetter.class);
+    assertEquals(
+        List.of("ysql_catalog_version"),
+        runtimeConfGetter.getGlobalConf(GlobalConfKeys.supportBundleExtraYbAdminCommands));
+  }
+
+  @Test
   public void dataValidationTest() {
     Result r = assertPlatformException(() -> setKey(GLOBAL_KEY, "Random", GLOBAL_SCOPE_UUID));
     assertEquals(BAD_REQUEST, r.status());
