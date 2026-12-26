@@ -458,9 +458,28 @@ YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(List **tables)
 		Oid table_oid = lfirst_oid(lc);
 		Relation rel = RelationIdGetRelation(table_oid);
 		bool has_pk = false;
+		YbcPgTableDesc ybc_tabledesc = NULL;
+		bool not_found = false;
 
 		Assert(RelationIsValid(rel));
-		has_pk = YBGetTablePrimaryKeyBms(rel) != NULL;
+
+		/*
+		 * The below YBGetTablePrimaryKeyBms call reads DocDB table schema via
+		 * YBCPgGetTableDesc. The DocDB table is not guaranteed to be here since
+		 * we are reading the publication tables in a historical context while
+		 * the DocDB schema is real-time. A later drop / rewrite could delete the
+		 * DocDB table.
+		 *
+		 * Note that the drop can only happen if the table wasn't added in the
+		 * stream metadata, it'll be hidden otherwise. So we can skip such
+		 * tables here safely.
+		 */
+		HandleYBStatusIgnoreNotFound(YBCPgGetTableDesc(YBCGetDatabaseOid(rel),
+													   YbGetRelfileNodeId(rel),
+													   &ybc_tabledesc),
+									 &not_found);
+		if (!not_found)
+			has_pk = YBGetTablePrimaryKeyBms(rel) != NULL;
 		RelationClose(rel);
 		if (!has_pk)
 			*tables = foreach_delete_current(*tables, lc);
