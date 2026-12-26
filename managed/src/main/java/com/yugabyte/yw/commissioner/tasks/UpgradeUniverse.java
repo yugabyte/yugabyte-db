@@ -351,6 +351,7 @@ public class UpgradeUniverse extends UniverseDefinitionTaskBase {
       // so we enable it again in case of errors.
       if (loadbalancerOff) {
         setTaskQueueAndRun(
+            t,
             () -> {
               createLoadBalancerStateChangeTask(true /*enable*/)
                   .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
