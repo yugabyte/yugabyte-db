@@ -738,3 +738,37 @@ class TestEmbedConcurrency:
         assert gen.embeds_concurrently is adaptive
         if adaptive:
             assert client_config.max_pool_connections >= 4
+
+
+@pytest.mark.unit
+class TestEmbedEach:
+    @patch('embeddings.embed.PipelineTracking')
+    @patch('embeddings.embed.PDFProcessor')
+    @patch('embeddings.embed.BedrockEmbeddings')
+    def test_titan_reports_each_text_separately(self, mock_bedrock_cls, mock_pdf, mock_pt):
+        error = RuntimeError("throttled")
+
+        def embed(texts):
+            if texts == ["b"]:
+                raise error
+            return [[ord(texts[0])]]
+
+        mock_bedrock_cls.return_value.embed_documents.side_effect = embed
+        mock_bedrock_cls.return_value.provider = "amazon"
+        mock_bedrock_cls.return_value._inferred_provider = "amazon"
+        generator = EmbeddingsGenerator(
+            embedding_model="amazon.titan-embed-text-v1",
+            ai_provider="AWS_BEDROCK", embed_concurrency=3)
+
+        assert generator.embed_each(["a", "b", "c"]) == [[97], error, [99]]
+
+    @patch('embeddings.embed.PipelineTracking')
+    @patch('embeddings.embed.PDFProcessor')
+    @patch('embeddings.embed.OpenAIEmbeddings')
+    def test_batched_provider_shares_one_outcome(self, mock_oai_cls, mock_pdf, mock_pt):
+        error = RuntimeError("rate limited")
+        mock_oai_cls.return_value.embed_documents.side_effect = error
+        generator = EmbeddingsGenerator(ai_provider="OPENAI", llm_api_key="test")
+
+        assert generator.embed_each(["a", "b"]) == [error, error]
+        mock_oai_cls.return_value.embed_documents.assert_called_once_with(["a", "b"])

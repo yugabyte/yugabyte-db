@@ -222,18 +222,18 @@ class TestFinalize:
             claimed_at=None,
         )
 
-        poller.finalize_success(claimed_row, embedding=[0.1, 0.2])
+        poller.finalize_success_batch([(claimed_row, [0.1, 0.2])])
 
-        update_sql, update_params = mock_cur.execute.call_args_list[0][0]
+        update_sql, update_params = mock_cur.executemany.call_args[0]
         assert "UPDATE" in update_sql.as_string(None)
         # Key compared in its own type (no ::text cast) with the tenant bound,
         # so the write is a PK point lookup rather than a table scan.
         assert "::text" not in update_sql.as_string(None)
         assert '"tenant_id" = %s' in update_sql.as_string(None)
-        assert update_params == [[0.1, 0.2], "tenant-a", "row-1"]
-        delete_sql, delete_params = mock_cur.execute.call_args_list[1][0]
+        assert update_params == [[[0.1, 0.2], "tenant-a", "row-1"]]
+        delete_sql, delete_params = mock_cur.execute.call_args[0]
         assert "DELETE FROM dist_rag.column_embedding_progress" in delete_sql
-        assert delete_params == (str(registration.id), "row-1")
+        assert delete_params == (str(registration.id), ["row-1"])
         mock_conn.commit.assert_called_once()
 
     @patch('work_queue.registration_poller.TargetConnectionPool')
@@ -283,9 +283,22 @@ class TestFinalize:
         poller, mock_pool, mock_conn, mock_cur = _create_poller(mock_pool_cls)
         registration = _registration()
         claimed_row = ClaimedRow(registration=registration, row={"id": "row-1"}, claimed_at=None)
-        mock_cur.execute.side_effect = Exception("write failed")
+        mock_cur.executemany.side_effect = Exception("write failed")
 
         with pytest.raises(Exception, match="write failed"):
-            poller.finalize_success(claimed_row, embedding=[0.1])
+            poller.finalize_success_batch([(claimed_row, [0.1])])
 
         mock_conn.rollback.assert_called_once()
+
+    @patch('work_queue.registration_poller.TargetConnectionPool')
+    def test_failed_rows_are_not_claimed_again(self, mock_pool_cls):
+        poller, mock_pool, mock_conn, mock_cur = _create_poller(mock_pool_cls)
+        mock_cur.fetchall.side_effect = [[("row-1", "row-1", "tenant-a")], [], []]
+
+        poller.claim_batch(_registration(), "worker-1")
+
+        statements = [c.args[0] for c in mock_cur.execute.call_args_list]
+        assert statements
+        for statement in statements:
+            text = statement if isinstance(statement, str) else statement.as_string(None)
+            assert "'FAILED'" not in text

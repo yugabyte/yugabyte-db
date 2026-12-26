@@ -88,9 +88,11 @@ def _key_predicate(
     return sql.SQL("{} = {}").format(pk, pk_expr), []
 
 
+# FAILED is not claimable: it means a permanent miss or exhausted retries.
+# Deleting the progress row makes the destination row claimable again.
 _PROGRESS_STATE_CLAIMABLE = sql.SQL(
     "(p.dest_row_pk_in_text IS NULL"
-    " OR (p.status IN ('QUEUED', 'FAILED')"
+    " OR (p.status = 'QUEUED'"
     "     AND (p.next_retry_at IS NULL OR p.next_retry_at <= NOW()))"
     " OR (p.status = 'IN_PROGRESS'"
     "     AND p.claimed_at < NOW() - INTERVAL '1 second' * %(stale_seconds)s))"
@@ -251,7 +253,7 @@ class RegistrationPoller:
             " FROM unnest(%(candidate_pks)s::text[]) AS x(dest_row_pk_in_text)"
             " ON CONFLICT (registration_id, dest_row_pk_in_text) DO UPDATE"
             "     SET status = 'IN_PROGRESS', claimed_by = %(worker_id)s, claimed_at = NOW()"
-            "     WHERE column_embedding_progress.status IN ('QUEUED', 'FAILED')"
+            "     WHERE column_embedding_progress.status = 'QUEUED'"
             "        OR (column_embedding_progress.status = 'IN_PROGRESS'"
             "            AND column_embedding_progress.claimed_at"
             "                < NOW() - INTERVAL '1 second' * %(stale_seconds)s)"
@@ -291,35 +293,41 @@ class RegistrationPoller:
             rows.extend(dict(zip(columns, row)) for row in cursor.fetchall())
         return rows
 
-    def finalize_success(self, claimed_row: ClaimedRow, embedding: List[float]) -> None:
-        """Write the embedding to the destination row and delete its
-        progress row -- deletion (not a 'DONE' status) is the completion
-        signal, since a non-NULL embedding column is itself sufficient for
-        discovery to never find this row again."""
-        registration = claimed_row.registration
-        row_pk = str(claimed_row.row[registration.destination_pk_column])
-        connection = None
-        try:
-            connection = self.connection_pool.get_connection()
-            cursor = connection.cursor()
-            tenant = (
-                claimed_row.row.get(registration.destination_tenant_column)
-                if registration.destination_tenant_column else None
-            )
+    def finalize_success_batch(
+        self, embedded: List[Tuple[ClaimedRow, List[float]]]
+    ) -> None:
+        """Write each embedding to its destination row and delete the progress
+        rows, in one transaction -- deletion (not a 'DONE' status) is the
+        completion signal, since a non-NULL embedding column is itself
+        sufficient for discovery to never find the row again. Every row must
+        belong to the same registration."""
+        registration = embedded[0][0].registration
+        pk = registration.destination_pk_column
+        tenant_col = registration.destination_tenant_column
+        # One UPDATE statement per key shape (with or without a tenant value).
+        updates: Dict[Any, Tuple[sql.Composable, List[list]]] = {}
+        for claimed_row, embedding in embedded:
+            tenant = claimed_row.row.get(tenant_col) if tenant_col else None
             where, lead = _key_predicate(registration, tenant, sql.SQL("%s"))
-            update_query = sql.SQL("UPDATE {dest} SET {embedding_col} = %s WHERE {where}").format(
+            query = sql.SQL("UPDATE {dest} SET {embedding_col} = %s WHERE {where}").format(
                 dest=_qualified_table(registration),
                 embedding_col=sql.Identifier(registration.destination_embedding_column),
                 where=where,
             )
-            cursor.execute(
-                update_query,
-                [embedding, *lead, claimed_row.row[registration.destination_pk_column]],
-            )
+            updates.setdefault(bool(lead), (query, []))[1].append(
+                [embedding, *lead, claimed_row.row[pk]])
+
+        row_pks = [str(claimed_row.row[pk]) for claimed_row, _ in embedded]
+        connection = None
+        try:
+            connection = self.connection_pool.get_connection()
+            cursor = connection.cursor()
+            for query, params in updates.values():
+                cursor.executemany(query, params)
             cursor.execute(
                 "DELETE FROM dist_rag.column_embedding_progress"
-                " WHERE registration_id = %s AND dest_row_pk_in_text = %s",
-                (str(registration.id), row_pk),
+                " WHERE registration_id = %s AND dest_row_pk_in_text = ANY(%s)",
+                (str(registration.id), row_pks),
             )
             connection.commit()
         except Exception as e:
@@ -329,8 +337,8 @@ class RegistrationPoller:
                 except Exception:
                     pass
             logger.error(
-                f"Error finalizing success for {registration.registration_name!r} "
-                f"row {row_pk}: {e}"
+                f"Error finalizing {len(embedded)} row(s) for "
+                f"{registration.registration_name!r}: {e}"
             )
             raise
         finally:
