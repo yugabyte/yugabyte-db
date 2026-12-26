@@ -709,12 +709,10 @@ class PgApiImpl {
   Status RestartReadPoint();
   void ResetRetryReadLimitCaps();
   bool IsReadRestartRetryInProgress() const;
-  Status CommitPlainTransaction(
-        const std::optional<PgDdlCommitInfo>& ddl_commit_info = std::nullopt);
+  void ClearForeignKeyReferenceCache();
+  Status PrepareToCommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info);
+  Status CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info);
   Status AbortPlainTransaction();
-  Status SetTransactionIsolationLevel(int isolation);
-  Status SetTransactionReadOnly(bool read_only);
-  Status SetTransactionDeferrable(bool deferrable);
   void SetClampUncertaintyWindow(bool clamp);
   Status SetInTxnBlock(bool in_txn_blk);
   Status SetReadOnlyStmt(bool read_only_stmt);
@@ -725,7 +723,7 @@ class PgApiImpl {
   bool HasWriteOperationsInDdlTxnMode() const;
   Status ExitSeparateDdlTxnMode(PgOid db_oid, bool is_silent_modification);
   Status ClearSeparateDdlTxnMode();
-  Status SetActiveSubTransaction(SubTransactionId id);
+  Status FlushBeforeSubTransactionChange(SubTransactionId id);
   Status RollbackToSubTransaction(SubTransactionId id);
   double GetTransactionPriority() const;
   YbcTxnPriorityRequirement GetTransactionPriorityType() const;
@@ -973,8 +971,8 @@ class PgApiImpl {
   Status WaitForLockersMultiple(
       const YbcObjectLockId* lock_ids, YbcObjectLockMode lock_mode, int num_locks);
 
-  auto TemporaryDisableReadTimeHistoryCutoff() {
-    return pg_txn_manager_->TemporaryDisableReadTimeHistoryCutoff();
+  void SetReadTimeHistoryCutoffDisabled(bool disabled) {
+    pg_txn_manager_->SetReadTimeHistoryCutoffDisabled(disabled);
   }
 
   Result<bool> IsRowSkipped(

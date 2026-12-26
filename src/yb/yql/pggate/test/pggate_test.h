@@ -86,11 +86,13 @@ class PggateTest : public YBTest {
 
   Result<pgwrapper::PGConn> PgConnect(const std::string& database_name);
 
+  static void BeginTransaction();
+  static void CommitTransaction();
+  static void AbortTransaction();
+
  protected:
   void BeginDDLTransaction();
   void CommitDDLTransaction();
-  void BeginTransaction();
-  void CommitTransaction();
   void ExecCreateTableTransaction(YbcPgStatement pg_stmt);
 
   //------------------------------------------------------------------------------------------------

@@ -76,6 +76,7 @@
 #include "utils/wait_event.h"
 
 /* YB includes */
+#include "access/yb_xact_state.h"
 #include "pg_yb_utils.h"
 #include "tcop/tcopprot.h"
 #include "yb/yql/pggate/ybc_dist_trace.h"
@@ -2293,37 +2294,51 @@ ToUnixEpochUs(TimestampTz pg_timestamp)
 		((POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * SECS_PER_DAY * USECS_PER_SEC);
 }
 
-static void
-YBRunWithInitTransactionData(YbcStatus (*Callback) (const YbcPgInitTransactionData *))
+static YbcStatus
+YbBeginPlainTransaction(void)
 {
-	if (YBTransactionsEnabled())
+	bool		start_transaction = YbXactStateBegin();
+	const YbcPgInitTransactionData data =
 	{
-		const YbcPgInitTransactionData data =
-		{
-			.xact_start_timestamp = ToUnixEpochUs(xactStartTimestamp),
-			.xact_read_only = XactReadOnly,
-			.xact_deferrable = XactDeferrable,
-			.enable_tracing = YBEnableTracing(),
-			.effective_pggate_isolation_level = YBGetEffectivePggateIsolationLevel(),
-			.read_from_followers_enabled = YBReadFromFollowersEnabled(),
-			.follower_read_staleness_ms = YBFollowerReadStalenessMs(),
-			.origination_time = yb_origination_time
-		};
+		.start_transaction = start_transaction,
+		.xact_start_timestamp = ToUnixEpochUs(xactStartTimestamp),
+		.enable_tracing = YBEnableTracing(),
+		.read_from_followers_enabled = YBReadFromFollowersEnabled(),
+		.follower_read_staleness_ms = YBFollowerReadStalenessMs(),
+		.origination_time = yb_origination_time
+	};
 
-		HandleYBStatus((*Callback) (&data));
-	}
+	YbXactStateSetIsolationLevel(YBGetEffectivePggateIsolationLevel());
+	YbXactStateSetReadOnly(XactReadOnly);
+	YbXactStateSetDeferrable(XactDeferrable);
+	return YBCInitTransaction(&data);
 }
 
 void
 YBInitializeTransaction(void)
 {
-	YBRunWithInitTransactionData(&YBCInitTransaction);
+	if (YBTransactionsEnabled())
+		HandleYBStatus(YbBeginPlainTransaction());
 }
 
 void
 YBCommitTransactionIntermediate(void)
 {
-	YBRunWithInitTransactionData(&YBCCommitTransactionIntermediate);
+	YbcStatus	status;
+
+	if (!YBTransactionsEnabled())
+		return;
+
+	/*
+	 * The snapshots of the Postgres transaction outlive this commit, so their
+	 * read points must stay valid.
+	 */
+	YBCPgSetReadTimeHistoryCutoffDisabled(true);
+	status = YbCommitPlainTransaction(NULL /* ddl_commit_info */ );
+	if (!status)
+		status = YbBeginPlainTransaction();
+	YBCPgSetReadTimeHistoryCutoffDisabled(false);
+	HandleYBStatus(status);
 }
 
 /*

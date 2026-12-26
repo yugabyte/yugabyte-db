@@ -49,6 +49,7 @@
 #include "access/table.h"
 #include "access/tupdesc.h"
 #include "access/xact.h"
+#include "access/yb_xact_state.h"
 #include "catalog/catalog.h"
 #include "catalog/index.h"
 #include "catalog/indexing.h"
@@ -1238,6 +1239,9 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 			.HasProcessableAbortInterrupt = &YBHasProcessableAbortInterrupt,
 			.IsInParallelMode = &IsInParallelMode,
 			.GetInnermostSavepointSubTransactionId = &YbGetInnermostSavepointSubTransactionId,
+			.txn_state = YbGetXactState(),
+			.RecordTxnOperation = &YbXactStateRecordOperation,
+			.NextTxnSerialNo = &YbXactStateNextSerialNo,
 		};
 
 		ash_config.metadata = &MyProc->yb_ash_metadata;
@@ -1540,6 +1544,7 @@ YBCRecreateTransaction()
 {
 	if (!IsYugaByteEnabled())
 		return;
+	YbXactStateRetry();
 	HandleYBStatus(YBCPgRecreateTransaction());
 }
 
@@ -1572,7 +1577,7 @@ YBCCommitTransaction()
 		return;
 	}
 
-	HandleYBStatus(YBCPgCommitPlainTransaction());
+	HandleYBStatus(YbCommitPlainTransaction(NULL /* ddl_commit_info */ ));
 }
 
 void
@@ -1632,7 +1637,7 @@ YBCAbortTransaction()
 		YBCFreeStatus(status);
 	}
 
-	status = YBCPgAbortPlainTransaction();
+	status = YbAbortPlainTransaction();
 	if (unlikely(status))
 	{
 		if (!proc_exit_inprogress)
@@ -1649,7 +1654,8 @@ YBCAbortTransaction()
 void
 YBCSetActiveSubTransaction(SubTransactionId id)
 {
-	HandleYBStatus(YBCPgSetActiveSubTransaction(id));
+	HandleYBStatus(YBCPgFlushBeforeSubTransactionChange(id));
+	YbXactStateSetActiveSubTransaction(id);
 }
 
 void
@@ -3865,7 +3871,11 @@ YBCommitTransactionContainingDDL()
 	if (use_regular_txn_block)
 	{
 		yb_maybe_test_fail_ddl(true /* before_commit_rpc */ );
-		HandleYBStatus(YBCPgCommitPlainTransactionContainingDDL(MyDatabaseId, is_silent_altering));
+		HandleYBStatus(YbCommitPlainTransaction(&(YbcPgDdlCommitInfo)
+												{
+													.db_oid = MyDatabaseId,
+													.is_silent_altering = is_silent_altering
+												}));
 		ddl_txn_block_commit_in_progress = false;
 		/*
 		 * Next reads from catalog tables have to see changes made by the plain
