@@ -33,12 +33,15 @@
 #include "yb/tablet/transaction_participant.h"
 #include "yb/tablet/write_query.h"
 
+#include "yb/tserver/tserver.messages.h"
+
 #include "yb/util/atomic.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/logging.h"
 #include "yb/util/random_util.h"
 #include "yb/util/status_log.h"
 #include "yb/util/stopwatch.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
 #include "yb/util/test_util.h"
 #include "yb/util/tsan_util.h"
@@ -122,6 +125,46 @@ TEST_F(CqlIndexTest, EmptyIndex) {
   CHECK_EQ(perm, IndexPermissions::INDEX_PERM_READ_WRITE_AND_DELETE);
   auto index = ASSERT_RESULT(client_->GetYBTableInfo(index_table_name));
   ASSERT_FALSE(index.schema.table_properties().retain_delete_markers());
+}
+
+// Backfill writes to the index must propagate the clock, so that their Raft hybrid times are not
+// below the hybrid times of the records they write.
+TEST_F(CqlIndexTest, YB_DEBUG_ONLY_TEST(BackfillPropagatesClock)) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_disable_index_backfill) = false;
+  constexpr int kNumRows = 20;
+  auto session = ASSERT_RESULT(EstablishSession(driver_.get()));
+  ASSERT_OK(session.ExecuteQuery(
+      "CREATE TABLE t (key INT PRIMARY KEY, value INT) WITH transactions = { 'enabled' : true }"));
+  for (int i = 0; i != kNumRows; ++i) {
+    ASSERT_OK(session.ExecuteQueryFormat("INSERT INTO t (key, value) VALUES ($0, $0)", i));
+  }
+
+  std::atomic<size_t> num_backfill_writes{0};
+  std::atomic<size_t> num_bad_writes{0};
+  SyncPointScope sync_point;
+  sync_point->SetCallBack("TabletServiceImpl::PerformWrite", [&](void* arg) {
+    const auto& req = *static_cast<tserver::WriteRequestMsg*>(arg);
+    if (!req.has_external_hybrid_time()) {
+      return;
+    }
+    ++num_backfill_writes;
+    if (req.propagated_hybrid_time() < req.external_hybrid_time()) {
+      ++num_bad_writes;
+      LOG(WARNING) << "Clock is not propagated: " << req.ShortDebugString();
+    }
+  });
+  sync_point->EnableProcessing();
+
+  ASSERT_OK(session.ExecuteQuery("CREATE INDEX idx ON t (value)"));
+  const client::YBTableName table_name(YQL_DATABASE_CQL, "test", "t");
+  const client::YBTableName index_table_name(YQL_DATABASE_CQL, "test", "idx");
+  ASSERT_EQ(
+      ASSERT_RESULT(client_->WaitUntilIndexPermissionsAtLeast(
+          table_name, index_table_name, IndexPermissions::INDEX_PERM_READ_WRITE_AND_DELETE)),
+      IndexPermissions::INDEX_PERM_READ_WRITE_AND_DELETE);
+
+  ASSERT_GT(num_backfill_writes.load(), 0);
+  ASSERT_EQ(num_bad_writes.load(), 0);
 }
 
 TEST_F(CqlIndexTest, EmptyIndexRecovery) {

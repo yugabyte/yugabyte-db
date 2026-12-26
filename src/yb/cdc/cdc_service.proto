@@ -664,6 +664,9 @@ message GetChangesResponsePB {
 
   // Maximum WAL op-index read while building the commit-time sort window for this response.
   optional int64 max_index_in_sort_window = 14 [default = 0];
+
+  // Source clock, not older than the hybrid times of the records.
+  optional fixed64 propagated_hybrid_time = 15;
 }
 
 message GetCheckpointRequestPB {
