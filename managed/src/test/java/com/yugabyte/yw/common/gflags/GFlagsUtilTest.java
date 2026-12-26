@@ -7,6 +7,7 @@ import static com.yugabyte.yw.common.gflags.GFlagsUtil.YSQL_HBA_CONF_CSV;
 import static com.yugabyte.yw.common.gflags.GFlagsUtil.mergeCSVs;
 import static org.hamcrest.Matchers.equalTo;
 import static org.junit.Assert.*;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static play.mvc.Http.Status.BAD_REQUEST;
@@ -2135,5 +2136,47 @@ public class GFlagsUtilTest extends FakeDBApplication {
       placementInfo.cloudList.add(cloud);
     }
     return placementInfo;
+  }
+
+  @Test
+  public void testRedactedWholeHbaIsRestoredFromStoredValue() {
+    try (var mockedRedactingService =
+        Mockito.mockStatic(RedactingService.class, Mockito.CALLS_REAL_METHODS)) {
+      mockedRedactingService
+          .when(() -> RedactingService.getSensitiveGflagsForRedaction(any(), any()))
+          .thenReturn(Set.of("ycql_ldap_bind_passwd", "ysql_hba_conf_csv"));
+      mockedRedactingService
+          .when(RedactingService::isGFlagsSensitiveDataApiRedactionEnabled)
+          .thenReturn(true);
+      String hba = "host all all 0.0.0.0/0 ldap ldapbindpasswd=dummy-hba-pw";
+      // API responses redact the whole value when the per-password redaction fails.
+      Map<String, String> merged =
+          GFlagsUtil.mergeSensitiveGFlags(
+              Map.of("ysql_hba_conf_csv", hba, "max_log_size", "256"),
+              new HashMap<>(
+                  Map.of(
+                      "ysql_hba_conf_csv", " " + SECRET_REPLACEMENT + " ", "max_log_size", "512")),
+              gFlagsValidation,
+              "2.18");
+      assertEquals(hba, merged.get("ysql_hba_conf_csv"));
+      assertEquals("512", merged.get("max_log_size"));
+      // Nothing stored, or a stored value that is already REDACTED, still has nothing to restore.
+      assertThrows(
+          PlatformServiceException.class,
+          () ->
+              GFlagsUtil.mergeSensitiveGFlags(
+                  Map.of("max_log_size", "256"),
+                  new HashMap<>(Map.of("ysql_hba_conf_csv", SECRET_REPLACEMENT)),
+                  gFlagsValidation,
+                  "2.18"));
+      assertThrows(
+          PlatformServiceException.class,
+          () ->
+              GFlagsUtil.mergeSensitiveGFlags(
+                  Map.of("ysql_hba_conf_csv", "host all all all ldap ldapbindpasswd=REDACTED"),
+                  new HashMap<>(Map.of("ysql_hba_conf_csv", SECRET_REPLACEMENT)),
+                  gFlagsValidation,
+                  "2.18"));
+    }
   }
 }
