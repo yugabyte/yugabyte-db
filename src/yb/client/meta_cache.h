@@ -148,6 +148,7 @@ class RemoteTabletServer {
   std::string ToString() const;
 
   bool HasHostFrom(const std::unordered_set<std::string>& hosts) const;
+  bool MatchesLeaderBlacklist(const LeaderBlacklist& blacklist) const;
 
   // Returns the remote server's uuid.
   const std::string& permanent_uuid() const;
@@ -647,6 +648,9 @@ class MetaCache : public RefCountedThreadSafe<MetaCache> {
   // leader-blacklisted tservers.
   void MarkTServersAsFollowers(const std::vector<std::string>& ts_uuids);
 
+  void SetLeaderBlacklist(LeaderBlacklist hosts);
+  std::shared_ptr<const LeaderBlacklist> GetLeaderBlacklist() const;
+
   // Acquire or release a permit to perform a (slow) master lookup.
   //
   // If acquisition fails, caller may still do the lookup, but is first
@@ -826,6 +830,10 @@ class MetaCache : public RefCountedThreadSafe<MetaCache> {
   // Prevents master lookup "storms" by delaying master lookups when all
   // permits have been acquired.
   Semaphore master_lookup_sem_;
+
+  // Separate from the tablet lookup lock: follower reads take an immutable snapshot.
+  mutable rw_spinlock leader_blacklist_mutex_;
+  std::shared_ptr<const LeaderBlacklist> leader_blacklist_ GUARDED_BY(leader_blacklist_mutex_);
 
   const std::string log_prefix_;
 

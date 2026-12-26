@@ -119,6 +119,7 @@ DECLARE_bool(enable_schema_packing_gc);
 DECLARE_bool(enable_tracing);
 DECLARE_bool(enable_wait_queues);
 DECLARE_bool(flush_rocksdb_on_shutdown);
+DECLARE_bool(follower_reads_avoid_leader_blacklisted_tservers);
 DECLARE_bool(pg_client_use_shared_memory);
 DECLARE_bool(rocksdb_disable_compactions);
 DECLARE_bool(use_bootstrap_intent_ht_filter);
@@ -183,6 +184,7 @@ DECLARE_bool(ysql_enable_relcache_init_optimization);
 METRIC_DECLARE_entity(tablet);
 METRIC_DECLARE_gauge_uint64(aborted_transactions_pending_cleanup);
 METRIC_DECLARE_histogram(handler_latency_outbound_transfer);
+METRIC_DECLARE_histogram(handler_latency_yb_tserver_TabletServerService_Read);
 METRIC_DECLARE_gauge_int64(rpc_busy_reactors);
 METRIC_DECLARE_gauge_uint64(wal_replayable_applied_transactions);
 
@@ -605,6 +607,93 @@ TEST_F(PgMiniTest, MultiColFollowerReads) {
   row = ASSERT_RESULT((conn.FetchRow<int32_t, std::string, std::string>(
       "SELECT * FROM t WHERE k = 1")));
   ASSERT_EQ(row, (decltype(row){1, "NEW", "NEW"}));
+}
+
+TEST_F(PgMiniTest, FollowerReadsAvoidLeaderBlacklistedTServers) {
+  auto& catalog_manager = ASSERT_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager_impl();
+  // Isolate blacklist routing from leader moves and the separate post-drain notification.
+  catalog_manager.SetLoadBalancerEnabled(false);
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+  constexpr uint64_t kNumRows = 100;
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t SELECT i, i FROM generate_series(1, $0) AS i", kNumRows));
+
+  // Follower reads happen at now - staleness, so wait that long for the rows to become visible.
+  constexpr int32_t kStalenessMs = 4000 * kTimeMultiplier;
+  ASSERT_OK(conn.ExecuteFormat("SET yb_follower_read_staleness_ms = $0", kStalenessMs));
+  ASSERT_OK(conn.Execute("SET yb_read_from_followers = true"));
+  ASSERT_OK(conn.Execute("SET default_transaction_read_only = true"));
+  SleepFor(MonoDelta::FromMilliseconds(kStalenessMs));
+
+  const auto num_tservers = cluster_->num_tablet_servers();
+  ASSERT_EQ(num_tservers, 3);
+  const auto remote_idx = (kPgTsIndex + 1) % num_tservers;
+  const auto remaining_idx = (kPgTsIndex + 2) % num_tservers;
+  auto* pg_ts = cluster_->mini_tablet_server(kPgTsIndex)->server();
+
+  // Count every Read RPC received, including refusals, to detect even one attempt at a drained
+  // server that would be masked by a successful retry elsewhere.
+  std::vector<scoped_refptr<Histogram>> read_rpcs;
+  for (size_t i = 0; i < num_tservers; ++i) {
+    read_rpcs.push_back(cluster_->mini_tablet_server(i)->metric_entity().FindOrCreateMetric<
+        Histogram>(&METRIC_handler_latency_yb_tserver_TabletServerService_Read));
+  }
+  auto count_reads = [&] {
+    std::vector<uint64_t> counts;
+    for (const auto& histogram : read_rpcs) {
+      counts.push_back(histogram->TotalCount());
+    }
+    return counts;
+  };
+
+  constexpr uint64_t kNumReads = 5;
+  auto run_reads = [&]() -> Result<std::vector<uint64_t>> {
+    auto before = count_reads();
+    for (uint64_t i = 0; i < kNumReads; ++i) {
+      SCHECK_EQ(
+          VERIFY_RESULT(conn.FetchRow<PGUint64>("SELECT COUNT(*) FROM t")), kNumRows, IllegalState,
+          "Unexpected row count");
+    }
+    auto delta = count_reads();
+    for (size_t i = 0; i < num_tservers; ++i) {
+      delta[i] -= before[i];
+    }
+    return delta;
+  };
+  auto wait_for_config = [&]() -> Status {
+    const auto version = VERIFY_RESULT(catalog_manager.GetClusterConfigVersion());
+    return WaitFor([&] { return pg_ts->cluster_config_version() >= version; },
+                   30s * kTimeMultiplier, Format("cluster config version $0", version));
+  };
+
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    return VERIFY_RESULT(run_reads())[kPgTsIndex] >= kNumReads;
+  }, 30s * kTimeMultiplier, "follower reads prefer the local replica"));
+
+  ASSERT_OK(cluster_->AddTServerToLeaderBlacklist(kPgTsIndex));
+  ASSERT_OK(cluster_->AddTServerToLeaderBlacklist(remote_idx));
+  ASSERT_OK(wait_for_config());
+  const auto avoided = ASSERT_RESULT(run_reads());
+  ASSERT_EQ(avoided[kPgTsIndex], 0);
+  ASSERT_EQ(avoided[remote_idx], 0);
+  ASSERT_GE(avoided[remaining_idx], kNumReads);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_follower_reads_avoid_leader_blacklisted_tservers) = false;
+  ASSERT_GE(ASSERT_RESULT(run_reads())[kPgTsIndex], kNumReads);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_follower_reads_avoid_leader_blacklisted_tservers) = true;
+
+  // An empty snapshot immediately readmits the local replica without a tablet lookup.
+  ASSERT_OK(cluster_->ClearBlacklist());
+  ASSERT_OK(wait_for_config());
+  ASSERT_GE(ASSERT_RESULT(run_reads())[kPgTsIndex], kNumReads);
+
+  for (size_t i = 0; i < num_tservers; ++i) {
+    ASSERT_OK(cluster_->AddTServerToLeaderBlacklist(i));
+  }
+  ASSERT_OK(wait_for_config());
+  ASSERT_GE(ASSERT_RESULT(run_reads())[kPgTsIndex], kNumReads);
 }
 
 TEST_F(PgMiniTest, Simple) {

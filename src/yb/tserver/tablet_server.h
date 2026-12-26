@@ -767,6 +767,8 @@ class TabletServer : public DbServerBase, public TabletServerIf {
     std::atomic<int32_t> version{kUnknownClusterConfigVersion};
     mutable std::mutex mutex;
     ReplicationInfoPB replication_info GUARDED_BY(mutex);
+    std::vector<HostPort> pending_leader_blacklist GUARDED_BY(mutex);
+    client::YBClient* client GUARDED_BY(mutex) = nullptr;
   };
 
   ClusterConfig cluster_config_;

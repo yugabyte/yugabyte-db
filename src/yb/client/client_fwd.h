@@ -27,6 +27,7 @@
 #include "yb/common/entity_ids_types.h"
 
 #include "yb/util/enums.h"
+#include "yb/util/net/net_fwd.h"
 #include "yb/util/status_fwd.h"
 #include "yb/util/strongly_typed_bool.h"
 
@@ -124,6 +125,8 @@ YB_STRONGLY_TYPED_BOOL(UseCache);
 YB_STRONGLY_TYPED_BOOL(ForceCreateTransaction);
 
 namespace internal {
+
+using LeaderBlacklist = std::vector<HostPort>;
 
 class AsyncRpc;
 class GetColocatedTabletSchemaRpc;

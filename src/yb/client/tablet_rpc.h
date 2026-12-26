@@ -179,11 +179,11 @@ class TabletInvoker {
   friend class TabletRpcTest;
   FRIEND_TEST(TabletRpcTest, TabletInvokerSelectTabletServerRace);
 
-  void SelectTabletServer();
+  void SelectTabletServer(const LeaderBlacklist* leader_blacklist = nullptr);
 
   // This is an implementation of ReadRpc with consistency level as CONSISTENT_PREFIX. As a result,
   // there is no requirement that the read needs to hit the leader.
-  void SelectTabletServerWithConsistentPrefix();
+  void SelectTabletServerWithConsistentPrefix(const LeaderBlacklist* leader_blacklist);
 
   // This is for Redis ops which always prefer to invoke the local tablet server. In case when it
   // is not the leader, a MOVED response will be returned.
