@@ -76,6 +76,7 @@
 #include "yb/tserver/pg_response_cache.h"
 #include "yb/tserver/pg_sequence_cache.h"
 #include "yb/tserver/pg_session_guard.h"
+#include "yb/tserver/pg_session_worker.h"
 #include "yb/tserver/pg_shared_mem_pool.h"
 #include "yb/tserver/pg_table_cache.h"
 #include "yb/tserver/pg_txn_snapshot_manager.h"
@@ -182,8 +183,26 @@ DECLARE_bool(ysql_enable_auto_analyze_infra);
 DECLARE_bool(ysql_yb_enable_advisory_locks);
 DECLARE_bool(enable_object_locking_for_table_locks);
 
+DEFINE_NON_RUNTIME_bool(pg_client_session_use_workers, false,
+    "Serve PG client sessions with a fixed number of threads (see "
+    "pg_client_session_num_workers) and a coroutine for each request, instead of a session lock "
+    "and a thread for each session that uses shared memory. Prototype, off by default.");
+
 namespace yb::tserver {
 namespace {
+
+// Session methods that run in a thread that may block, while they hold the turn of the session.
+// The other session methods are coroutines.
+constexpr bool RunsInBlockingThread(std::string_view name) {
+#define PG_CLIENT_SESSION_METHOD_CHECK(r, data, method) \
+  if (name == BOOST_PP_STRINGIZE(method)) { \
+    return true; \
+  }
+  BOOST_PP_SEQ_FOR_EACH(PG_CLIENT_SESSION_METHOD_CHECK, ~, PG_CLIENT_SESSION_METHODS)
+  BOOST_PP_SEQ_FOR_EACH(PG_CLIENT_SESSION_METHOD_CHECK, ~, PG_CLIENT_SESSION_LW_METHODS)
+#undef PG_CLIENT_SESSION_METHOD_CHECK
+  return name == "ExportTxnSnapshot" || name == "ImportTxnSnapshot";
+}
 
 class TxnAssignment {
  public:
@@ -252,6 +271,34 @@ class LockablePgClientSession {
         lifetime_(lifetime), expiration_(NewExpiration()),
         request_sequencer_{lifetime, PgRequestSequencer::LogPrefix{session_.id()}} {}
 
+  // Gives the session to a worker, see pg_session_worker.h. Should be called before the session is
+  // used. After it the lock and the request sequencer of this class are not used.
+  void AssignWorker(PgSessionWorkerPool& pool) {
+    queue_ = std::make_unique<PgSessionQueue>(
+        id(), pool.ForSession(id()), pool.blocking_pool(), lifetime_);
+    session_.SetQueue(*queue_);
+  }
+
+  [[nodiscard]] PgSessionQueue* queue() { return queue_.get(); }
+  [[nodiscard]] PgClientSession& session() { return session_; }
+
+  // Same as StartExchange, but the worker of the session listens to the exchange.
+  Status StartWorkerExchange(const std::string& instance_id) {
+    auto shared_mem_manager = VERIFY_RESULT(PgSessionSharedMemoryManager::Make(
+        instance_id, id(), Create::kTrue));
+    auto& worker = queue_->worker();
+    const auto slot = worker.AllocateSlot([this] { HandleSharedRequest(); });
+    SCHECK(slot, ServiceUnavailable, "Too many sessions for shared memory");
+    shared_mem_manager.UseDoorbell({.worker_index = worker.index(), .slot = *slot});
+    shared_mem_manager_ = std::move(shared_mem_manager);
+    session_.SetupSharedData({
+        .object_lock = shared_mem_manager_.object_locking_data(),
+        .oldest_read_point_serial_no = *shared_mem_manager_.OldestReadPointSerialNoPtr(),
+    });
+    doorbell_slot_ = slot;
+    return Status::OK();
+  }
+
   Status StartExchange(const std::string& instance_id, YBThreadPool& thread_pool) {
     shared_mem_manager_ = VERIFY_RESULT(PgSessionSharedMemoryManager::Make(
         instance_id, id(), Create::kTrue));
@@ -282,6 +329,10 @@ class LockablePgClientSession {
   }
 
   void StartShutdown(bool pg_service_shutting_down) {
+    if (queue_) {
+      StartWorkerShutdown(pg_service_shutting_down);
+      return;
+    }
     if (pg_service_shutting_down) {
       // Service is going down. Drain synchronously: the messenger thread pool
       // is about to shut down, so a deferred drain may never run, leaving
@@ -310,6 +361,9 @@ class LockablePgClientSession {
   }
 
   bool ReadyToShutdown() const {
+    if (queue_) {
+      return queue_->closed() && queue_->Idle() && session_.ReadyToShutdown();
+    }
     return (!exchange_runnable_ || exchange_runnable_->ReadyToShutdown()) &&
            session_.ReadyToShutdown();
   }
@@ -336,6 +390,17 @@ class LockablePgClientSession {
   // The perform RPC guarantees to refresh the pin from the PG serial number, so the pin will be
   // updated within a reasonable window as long as the transaction is active.
   PgClientSessionDbHistoryRetentionPin GetDbHistoryRetentionPin() {
+    if (queue_) {
+      // The pin returned now does not include this refresh, the next heartbeat will have it.
+      if (!session_.ClearNonPublishedOldestReadPointSerial()) {
+        queue_->worker().Post([shared_this = shared_this_] {
+          if (auto obj = shared_this.lock(); obj) {
+            RefreshPin(obj);
+          }
+        });
+      }
+      return session_.GetDbHistoryRetentionPin();
+    }
     if (!session_.ClearNonPublishedOldestReadPointSerial()) {
       std::unique_lock lock(mutex_, std::try_to_lock);
       if (lock.owns_lock()) {
@@ -361,13 +426,48 @@ class LockablePgClientSession {
   }
 
   void Heartbeat() {
-    if (request_sequencer_.IsProcessingRequiredRegularCheck()) {
+    if (!queue_ && request_sequencer_.IsProcessingRequiredRegularCheck()) {
       TriggerDeferredProcessPendingRequests();
     }
   }
 
  private:
   friend class SessionAccessor;
+
+  // Worker thread.
+  void HandleSharedRequest() {
+    auto& exchange = shared_mem_manager_.exchange();
+    const auto size = exchange.TryPoll();
+    if (!size.ok()) {
+      // The exchange was stopped after the backend rang.
+      VLOG(1) << "No request in exchange of session " << id() << ": " << size.status();
+      return;
+    }
+    Touch();
+    session_.RunSharedRequest(*size, &exchange);
+  }
+
+  static PgSessionCoroutine RefreshPin(LockablePgClientSessionPtr self) {
+    const auto request = self->queue_->TrackRequest();
+    auto turn = co_await self->queue_->Turn();
+    if (turn.ok()) {
+      self->session_.RefreshHistoryRetentionPinFromSharedMemory();
+    }
+  }
+
+  void StartWorkerShutdown(bool pg_service_shutting_down) {
+    if (doorbell_slot_) {
+      shared_mem_manager_.exchange().SignalStop();
+    }
+    // Not in a turn, for the same reason that StartShutdown does not take the lock: a request that
+    // blocks can hold the turn for a long time, maybe because of the locks that are released here.
+    session_.StartShutdown(pg_service_shutting_down);
+    queue_->Close([this] {
+      if (doorbell_slot_) {
+        queue_->worker().FreeSlot(*doorbell_slot_);
+      }
+    });
+  }
 
   void OnBeforeReleasingSessionLock(PgSessionGuardState::IsCrossThreadLock is_cross_thread) {
     if (!is_cross_thread) {
@@ -464,6 +564,9 @@ class LockablePgClientSession {
 
   PgRequestSequencer request_sequencer_;
   std::atomic<bool> process_pending_requests_scheduled_{false};
+
+  std::unique_ptr<PgSessionQueue> queue_;
+  std::optional<size_t> doorbell_slot_;
 };
 
 using TransactionBuilder = std::function<
@@ -649,6 +752,12 @@ class SessionAccessor {
   static Result<SessionAccessor> Make(
       LockablePgClientSessionPtr&& lockable,
       std::optional<PgRequestSequencer::SequenceNum> request_serial_no) {
+    if (auto* queue = lockable->queue(); queue) {
+      RSTATUS_DCHECK(
+          !request_serial_no && PgSessionQueue::CurrentBlocking() == queue, IllegalState,
+          "Session of a worker is used without its turn");
+      return SessionAccessor(std::move(lockable), PgSessionGuard(), std::nullopt);
+    }
     auto guard = lockable->Guard();
     if (request_serial_no &&
         VERIFY_RESULT(lockable->request_sequencer_.TryRegisterForProcessing(*request_serial_no))) {
@@ -835,6 +944,9 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       WARN_NOT_OK(PgSessionSharedMemoryManager::Cleanup(instance_id_),
                   "Cleanup shared memory failed");
     }
+    if (FLAGS_pg_client_session_use_workers) {
+      session_workers_ = CHECK_RESULT(PgSessionWorkerPool::Create(instance_id_));
+    }
     shared_mem_pool_.Start(messenger->scheduler());
   }
 
@@ -846,6 +958,9 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     check_object_id_allocators_.Shutdown();
     if (exchange_thread_pool_) {
       exchange_thread_pool_->Shutdown();
+    }
+    if (session_workers_) {
+      session_workers_->Shutdown();
     }
   }
 
@@ -884,7 +999,17 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       cluster_config_pb.set_version(v);
       *cluster_config_pb.mutable_replication_info() = tablet_server_.GetClusterReplicationInfo();
     }
-    if (FLAGS_pg_client_use_shared_memory) {
+    if (session_workers_) {
+      session_info->session().AssignWorker(*session_workers_);
+      if (FLAGS_pg_client_use_shared_memory) {
+        const auto status = session_info->session().StartWorkerExchange(instance_id_);
+        if (status.ok()) {
+          resp->set_instance_id(instance_id_);
+        } else {
+          LOG(WARNING) << "Failed to start exchange for " << session_id << ": " << status;
+        }
+      }
+    } else if (FLAGS_pg_client_use_shared_memory) {
       std::call_once(exchange_thread_pool_once_flag_, [this] {
         exchange_thread_pool_ = std::make_unique<YBThreadPool>(ThreadPoolOptions {
           .name = "shmem_exchange",
@@ -2550,7 +2675,76 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     return Status::OK();
   }
 
+  // Runs the method of a session that belongs to a worker. The functor is called in a thread that
+  // may block and holds the turn of the session. It gets the holder of the context and should
+  // respond.
+  template <class Holder, class F>
+  PgSessionCoroutine RunInSessionTurn(
+      LockablePgClientSessionPtr session, std::shared_ptr<Holder> holder,
+      ash::WaitStateInfoPtr wait_state, dist_trace::TraceParent trace_parent,
+      bool wait_for_writes, F functor) {
+    auto& queue = *session->queue();
+    const auto request = queue.TrackRequest();
+    auto turn = co_await queue.Turn();
+    auto status = ResultToStatus(turn);
+    if (status.ok()) {
+      if (wait_for_writes) {
+        co_await queue.WritesFinished();
+      }
+      if constexpr (requires { holder->req().options().txn_serial_no(); }) {
+        const auto pending =
+            session->session().PendingReadTime(holder->req().options().txn_serial_no());
+        if (pending) {
+          co_await pending->WaitUntil(
+              holder->context().GetClientDeadline(), [] { return false; });
+        }
+      }
+      status = co_await queue.RunBlocking([&holder, &wait_state, &trace_parent, &functor] {
+        ADOPT_WAIT_STATE(wait_state);
+        SCOPED_WAIT_STATUS(OnCpu_Active);
+        ADOPT_TRACE(holder->context().trace());
+        dist_trace::ScopedAdoptSpan trace_scope(trace_parent);
+        functor(*holder);
+      });
+    }
+    if (!status.ok()) {
+      Respond(status, &holder->resp(), &holder->context());
+    }
+  }
+
+  template <class Req, class Resp, class F>
+  void PostToSession(
+      const Req& req, Resp* resp, rpc::RpcContext&& context, bool wait_for_writes, F&& functor) {
+    auto session = DoGetSession(req.session_id());
+    if (!session.ok()) {
+      Respond(session.status(), resp, &context);
+      return;
+    }
+    auto holder = MakeSharedFromMoveOnly(
+        rpc::MakeTypedPBRpcContextHolder(req, resp, std::move(context)));
+    auto& worker = (**session).queue()->worker();
+    // The worker can start the request before the thread of the RPC leaves its wait status.
+    ASH_ENABLE_CONCURRENT_UPDATES();
+    worker.Post([this, session = std::move(*session), holder,
+                 wait_state = ash::WaitStateInfo::CurrentWaitState(),
+                 trace_parent = dist_trace::TraceParent(), wait_for_writes,
+                 functor = std::forward<F>(functor)] {
+      RunInSessionTurn(session, holder, wait_state, trace_parent, wait_for_writes, functor);
+    });
+  }
+
+  [[nodiscard]] bool use_session_workers() const { return session_workers_ != nullptr; }
+
   void Perform(PgPerformRequestMsg* req, PgPerformResponseMsg* resp, rpc::RpcContext* context) {
+    if (session_workers_) {
+      auto session = DoGetSession(req->session_id());
+      if (!session.ok()) {
+        Respond(session.status(), resp, context);
+        return;
+      }
+      (**session).session().RunPerform(*req, *resp, std::move(*context));
+      return;
+    }
     boost::container::small_vector<TableId, 4> table_ids;
     PreparePgTablesQuery(*req, table_ids);
     auto query = std::make_shared<PerformQuery>(
@@ -2950,11 +3144,62 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     return VERIFY_RESULT(GetSession(req))->method(req, resp, context); \
   }
 
+  #define PG_CLIENT_SESSION_ASYNC_METHOD_TAG(r, data, method) \
+  struct BOOST_PP_CAT(AsyncMethodTag, method) { \
+    static constexpr std::string_view kName = BOOST_PP_STRINGIZE(method); \
+    template <class Req, class Resp> \
+    static void Call( \
+        PgClientSession& session, const Req& req, Resp* resp, rpc::RpcContext&& context) { \
+      PgSessionGuard guard; \
+      session.method(req, resp, std::move(context), guard); \
+    } \
+  };
+
+  BOOST_PP_SEQ_FOR_EACH(
+      PG_CLIENT_SESSION_ASYNC_METHOD_TAG, ~, PG_CLIENT_SESSION_ASYNC_METHODS)
+  BOOST_PP_SEQ_FOR_EACH(
+      PG_CLIENT_SESSION_ASYNC_METHOD_TAG, ~, PG_CLIENT_SESSION_ASYNC_LW_METHODS)
+
+  template <class Tag, class Req, class Resp>
+  void RunAsyncMethodInSession(const Req& req, Resp* resp, rpc::RpcContext&& context) {
+    if constexpr (Tag::kName == "AcquireObjectLock" || Tag::kName == "FinishTransaction") {
+      auto session = DoGetSession(req.session_id());
+      if (!session.ok()) {
+        Respond(session.status(), resp, &context);
+        return;
+      }
+      auto& pg_session = (**session).session();
+      if constexpr (Tag::kName == "AcquireObjectLock") {
+        pg_session.RunAcquireObjectLock(req, resp, std::move(context));
+      } else {
+        pg_session.RunFinishTransaction(req, resp, std::move(context));
+      }
+    } else {
+      PostToSession(
+          req, resp, std::move(context), /* wait_for_writes= */ false, [this](auto& holder) {
+        auto session = this->GetSession(holder.req());
+        if (!session.ok()) {
+          Respond(session.status(), &holder.resp(), &holder.context());
+          return;
+        }
+        // The method responds, maybe after the turn.
+        const auto& req = holder.req();
+        auto* resp = &holder.resp();
+        Tag::Call(*(*session).operator->(), req, resp, std::move(holder.context()));
+      });
+    }
+  }
+
   #define PG_CLIENT_SESSION_ASYNC_METHOD_FORWARD(r, data, method) \
   void method( \
       const YB_PG_CLIENT_METHOD_ARG(data, method, Request)& req, \
       YB_PG_CLIENT_METHOD_ARG(data, method, Response)* resp, \
       rpc::RpcContext context) { \
+    if (session_workers_) { \
+      RunAsyncMethodInSession<BOOST_PP_CAT(AsyncMethodTag, method)>( \
+          req, resp, std::move(context)); \
+      return; \
+    } \
     auto session = GetSession(req); \
     if (!session.ok()) { \
       Respond(session.status(), resp, &context); \
@@ -3185,6 +3430,8 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
   PgSequenceCache sequence_cache_;
 
   const std::string instance_id_;
+  // Set when FLAGS_pg_client_session_use_workers. Should outlive the sessions.
+  std::unique_ptr<PgSessionWorkerPool> session_workers_;
   std::once_flag exchange_thread_pool_once_flag_;
   std::unique_ptr<YBThreadPool> exchange_thread_pool_;
 
@@ -3274,6 +3521,17 @@ void PgClientServiceImpl::method( \
     const YB_PG_CLIENT_METHOD_ARG(data, method, Request)* req, \
     YB_PG_CLIENT_METHOD_ARG(data, method, Response)* resp, \
     rpc::RpcContext context) { \
+  if constexpr (RunsInBlockingThread(BOOST_PP_STRINGIZE(method))) { \
+    if (impl_->use_session_workers()) { \
+      constexpr auto kWaitForWrites = \
+          std::string_view(BOOST_PP_STRINGIZE(method)) == "RollbackToSubTransaction"; \
+      impl_->PostToSession(*req, resp, std::move(context), kWaitForWrites, [this](auto& holder) { \
+        Respond(impl_->method(holder.req(), &holder.resp(), &holder.context()), \
+                &holder.resp(), &holder.context()); \
+      }); \
+      return; \
+    } \
+  } \
   Respond(impl_->method(*req, resp, &context), resp, &context); \
 }
 

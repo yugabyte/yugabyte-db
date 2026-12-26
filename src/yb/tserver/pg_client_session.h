@@ -53,6 +53,9 @@ class WriteBuffer;
 namespace tserver {
 
 class PgSessionGuard;
+class PgSessionQueue;
+template <class T>
+class PgSessionEvent;
 
 #define PG_CLIENT_SESSION_METHODS \
     (AlterDatabase) \
@@ -183,6 +186,21 @@ class PgClientSession final {
   void ProcessSharedRequest(
       size_t size, SharedExchange* exchange,
       const RequestProcessingPreconditionWaiter& precondition_waiter);
+
+  // Used instead of Perform, AcquireObjectLock, FinishTransaction and ProcessSharedRequest when the
+  // session belongs to a worker, see pg_session_worker.h. They do not block, and need no guard.
+  void SetQueue(PgSessionQueue& queue);
+  void RunPerform(
+      LWPgPerformRequestPB& req, LWPgPerformResponsePB& resp, rpc::RpcContext&& context);
+  void RunAcquireObjectLock(
+      const LWPgAcquireObjectLockRequestPB& req, LWPgAcquireObjectLockResponsePB* resp,
+      rpc::RpcContext&& context);
+  void RunFinishTransaction(
+      const PgFinishTransactionRequestPB& req, PgFinishTransactionResponsePB* resp,
+      rpc::RpcContext&& context);
+  // The functions below should be called by the worker of the session.
+  std::optional<PgSessionEvent<bool>> PendingReadTime(uint64_t txn_serial_no) const;
+  void RunSharedRequest(size_t size, SharedExchange* exchange);
 
   size_t SaveData(const RefCntBuffer& buffer, WriteBuffer&& sidecars);
 

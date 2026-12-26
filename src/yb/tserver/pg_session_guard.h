@@ -79,6 +79,9 @@ class PgSessionGuard {
     std::unique_lock<std::mutex> lock_;
   };
 
+  // Owns nothing. Used when the session belongs to a worker, see pg_session_worker.h.
+  PgSessionGuard() = default;
+
   explicit PgSessionGuard(PgSessionGuardStatePtr state);
   PgSessionGuard(PgSessionGuardStatePtr state, std::try_to_lock_t t);
 

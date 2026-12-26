@@ -13,7 +13,9 @@
 
 #include "yb/tserver/tserver_shared_mem.h"
 
+#include <array>
 #include <atomic>
+#include <bit>
 #include <mutex>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -132,7 +134,8 @@ class SharedExchangeHeader {
     busy_.store(false, std::memory_order_release);
   }
 
-  Status SendRequest(bool failed_previous_request, size_t size) {
+  // The caller wakes the tserver when it does not wait on the semaphore of the exchange.
+  Status SendRequest(bool failed_previous_request, size_t size, bool post_semaphore) {
     auto state = state_.load(std::memory_order_acquire);
     if (!ReadyToSend(state, failed_previous_request)) {
       return STATUS_FORMAT(IllegalState, "Send request in wrong state: $0", state);
@@ -142,7 +145,7 @@ class SharedExchangeHeader {
     }
     RETURN_NOT_OK(TransferState(state, SharedExchangeState::kRequestSent));
     data_size_ = size;
-    return request_semaphore_.Post();
+    return post_semaphore ? request_semaphore_.Post() : Status::OK();
   }
 
   Status TransferState(SharedExchangeState old_state, SharedExchangeState new_state) {
@@ -183,6 +186,10 @@ class SharedExchangeHeader {
     RETURN_NOT_OK(DoWait(
         SharedExchangeState::kRequestSent, std::chrono::system_clock::time_point::max(),
         &request_semaphore_));
+    return TryPoll();
+  }
+
+  Result<size_t> TryPoll() {
     RETURN_NOT_OK(TransferState(
         SharedExchangeState::kRequestSent, SharedExchangeState::kProcessingRequest));
     busy_.store(true, std::memory_order_release);
@@ -234,6 +241,11 @@ struct PgSessionSharedHeader {
   // Oldest live PG snapshot read-point serial published by the backend (0 = none).
   // Written by postgres via pggate; read by tserver when resolving history retention pins.
   std::atomic<uint64_t> oldest_read_point_serial_no{0};
+
+  // The doorbell that the backend should ring, see PgSessionDoorbellHolder. Written by the tserver
+  // before the backend opens the segment.
+  bool use_doorbell = false;
+  PgSessionDoorbellId doorbell_id = {};
 
   // This must be the last field, since it uses a zero length array.
   SharedExchangeHeader exchange_header;
@@ -434,10 +446,14 @@ std::byte* SharedExchange::Obtain(size_t required_size) {
 }
 
 Status SharedExchange::SendRequest() {
-  RETURN_NOT_OK(header_.SendRequest(failed_previous_request_, last_size_));
+  RETURN_NOT_OK(header_.SendRequest(failed_previous_request_, last_size_, !doorbell_));
   failed_previous_request_ = false;
-  return Status::OK();
+  return doorbell_ ? doorbell_->Ring(doorbell_slot_) : Status::OK();
+}
 
+void SharedExchange::SetDoorbell(PgSessionDoorbellHolder&& doorbell, size_t slot) {
+  doorbell_.emplace(std::move(doorbell));
+  doorbell_slot_ = slot;
 }
 
 bool SharedExchange::ResponseReady() {
@@ -475,6 +491,10 @@ void SharedExchange::Respond(size_t size) {
 
 Result<size_t> SharedExchange::Poll() {
   return header_.Poll();
+}
+
+Result<size_t> SharedExchange::TryPoll() {
+  return header_.TryPoll();
 }
 
 void SharedExchange::SignalStop() {
@@ -535,6 +555,99 @@ bool SharedExchangeRunnable::ReadyToShutdown() const {
          !exchange_.busy();
 }
 
+class PgSessionDoorbellHolder::Impl {
+  static constexpr size_t kBitsPerWord = 64;
+  static constexpr size_t kNumWords = kNumSlots / kBitsPerWord;
+  static_assert(kNumWords <= kBitsPerWord);
+
+  struct Data {
+    InterprocessSemaphore semaphore{0};
+    // Bit i is set when slots[i] has a set bit, so that a wake-up does not read all of them.
+    std::atomic<uint64_t> summary{0};
+    std::array<std::atomic<uint64_t>, kNumWords> slots{};
+  };
+
+ public:
+  explicit Impl(bool owner) : owner_(owner) {}
+
+  Status Init(const std::string& instance_id, size_t worker_index) {
+    const auto name = Format("$0worker_$1", MakeSharedMemoryPrefix(instance_id), worker_index);
+    object_ = VERIFY_RESULT(
+        owner_ ? InterprocessSharedMemoryObject::Create(name, sizeof(Data))
+               : InterprocessSharedMemoryObject::Open(name));
+    region_ = VERIFY_RESULT(object_.Map());
+    if (owner_) {
+      new (region_.get_address()) Data();
+    }
+    return Status::OK();
+  }
+
+  ~Impl() {
+    if (owner_ && region_.get_address()) {
+      object_.DestroyAndRemove();
+    }
+  }
+
+  Data& data() { return *static_cast<Data*>(region_.get_address()); }
+
+  Status Ring(size_t slot) {
+    DCHECK_LT(slot, kNumSlots);
+    const auto word = slot / kBitsPerWord;
+    // The post is not skipped when the bit is already set. A backend can be killed between the two
+    // steps, and other sessions depend on the same doorbell.
+    data().slots[word].fetch_or(1ULL << (slot % kBitsPerWord), std::memory_order_acq_rel);
+    data().summary.fetch_or(1ULL << word, std::memory_order_acq_rel);
+    return data().semaphore.Post();
+  }
+
+  bool TakeRung(const std::function<void(size_t)>& functor) {
+    auto summary = data().summary.exchange(0, std::memory_order_acq_rel);
+    if (!summary) {
+      return false;
+    }
+    for (; summary; summary &= summary - 1) {
+      const auto word = static_cast<size_t>(std::countr_zero(summary));
+      auto bits = data().slots[word].exchange(0, std::memory_order_acq_rel);
+      for (; bits; bits &= bits - 1) {
+        functor(word * kBitsPerWord + static_cast<size_t>(std::countr_zero(bits)));
+      }
+    }
+    return true;
+  }
+
+ private:
+  const bool owner_;
+  InterprocessSharedMemoryObject object_;
+  InterprocessMappedRegion region_;
+};
+
+PgSessionDoorbellHolder::PgSessionDoorbellHolder(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+PgSessionDoorbellHolder::PgSessionDoorbellHolder(PgSessionDoorbellHolder&&) = default;
+PgSessionDoorbellHolder& PgSessionDoorbellHolder::operator=(PgSessionDoorbellHolder&&) = default;
+PgSessionDoorbellHolder::~PgSessionDoorbellHolder() = default;
+
+Result<PgSessionDoorbellHolder> PgSessionDoorbellHolder::Make(
+    const std::string& instance_id, size_t worker_index, Create create) {
+  auto impl = std::make_unique<Impl>(create == Create::kTrue);
+  RETURN_NOT_OK(impl->Init(instance_id, worker_index));
+  return PgSessionDoorbellHolder(std::move(impl));
+}
+
+Status PgSessionDoorbellHolder::Ring(size_t slot) { return impl_->Ring(slot); }
+
+Status PgSessionDoorbellHolder::Wake() { return impl_->data().semaphore.Post(); }
+
+void PgSessionDoorbellHolder::Wait(CoarseTimePoint deadline) {
+  const auto status = impl_->data().semaphore.TimedWait(
+      deadline == CoarseTimePoint::max() ? SystemClock::time_point::max() : ToSystem(deadline));
+  LOG_IF(DFATAL, !status.ok() && !status.IsTimedOut()) << "Wait on doorbell failed: " << status;
+}
+
+bool PgSessionDoorbellHolder::TakeRung(const std::function<void(size_t)>& functor) {
+  return impl_->TakeRung(functor);
+}
+
 class PgSessionSharedMemoryManager::Impl {
  public:
   Impl(std::string_view instance_id, uint64_t session_id, Create create)
@@ -549,7 +662,19 @@ class PgSessionSharedMemoryManager::Impl {
     exchange_.emplace(
         header().exchange_header,
         mapped_region_.get_size() - offsetof(PgSessionSharedHeader, exchange_header));
+    if (!owner_ && header().use_doorbell) {
+      const auto& id = header().doorbell_id;
+      exchange_->SetDoorbell(
+          VERIFY_RESULT(PgSessionDoorbellHolder::Make(
+              instance_id_, id.worker_index, Create::kFalse)),
+          id.slot);
+    }
     return Status::OK();
+  }
+
+  void UseDoorbell(const PgSessionDoorbellId& id) {
+    header().doorbell_id = id;
+    header().use_doorbell = true;
   }
 
   ~Impl() {
@@ -678,6 +803,10 @@ Status PgSessionSharedMemoryManager::Cleanup(const std::string& instance_id) {
     }
   }
   return Status::OK();
+}
+
+void PgSessionSharedMemoryManager::UseDoorbell(const PgSessionDoorbellId& id) {
+  impl_->UseDoorbell(id);
 }
 
 SharedExchange& PgSessionSharedMemoryManager::exchange() {
