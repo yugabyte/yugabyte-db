@@ -58,6 +58,11 @@ void TCMallocReleaseMemoryToSystemWithLookbacks(
 // Google TCMalloc runs with per-CPU caches.
 void TCMallocDrainCpuCaches();
 
+// Returns the calling thread's cache to the central free lists if Google TCMalloc runs with
+// per-thread caches and the thread caches of the process hold more than threshold_bytes. Does
+// nothing otherwise. Only the owning thread can release its cache.
+void TCMallocTrimThreadCacheIfAbove(int64_t threshold_bytes);
+
 void SetTCMallocTotalThreadCacheSize(int64_t max_size);
 
 // Sets tcmalloc properties based on the flags, as well as default values of some tcmalloc-related
