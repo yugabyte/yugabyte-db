@@ -693,6 +693,14 @@ RenameEnumLabel(Oid enumTypeOid,
 				 errdetail("Labels must be %d bytes or less.",
 						   NAMEDATALEN - 1)));
 
+	/* YB: in a fixed order, so that two renames cannot deadlock */
+	YbLockName(EnumRelationId, enumTypeOid,
+			   strcmp(oldVal, newVal) < 0 ? oldVal : newVal,
+			   AccessExclusiveLock);
+	YbLockName(EnumRelationId, enumTypeOid,
+			   strcmp(oldVal, newVal) < 0 ? newVal : oldVal,
+			   AccessExclusiveLock);
+
 	/*
 	 * Acquire a lock on the enum type, which we won't release until commit.
 	 * This ensures that two backends aren't concurrently modifying the same

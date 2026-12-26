@@ -53,6 +53,7 @@
 #include "catalog/index.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
+#include "catalog/objectaddress.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_amop.h"
@@ -70,6 +71,7 @@
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_opclass.h"
 #include "catalog/pg_operator.h"
+#include "catalog/pg_opfamily.h"
 #include "catalog/pg_partitioned_table.h"
 #include "catalog/pg_policy.h"
 #include "catalog/pg_proc.h"
@@ -81,6 +83,10 @@
 #include "catalog/pg_statistic_ext_data_d.h"
 #include "catalog/pg_tablespace.h"
 #include "catalog/pg_trigger.h"
+#include "catalog/pg_ts_config.h"
+#include "catalog/pg_ts_dict.h"
+#include "catalog/pg_ts_parser.h"
+#include "catalog/pg_ts_template.h"
 #include "catalog/pg_type.h"
 #include "catalog/pg_yb_catalog_version.h"
 #include "catalog/pg_yb_invalidation_messages.h"
@@ -97,6 +103,7 @@
 #include "commands/trigger.h"
 #include "commands/yb_cmds.h"
 #include "commands/yb_tablegroup.h"
+#include "common/hashfn.h"
 #include "common/ip.h"
 #include "common/pg_yb_common.h"
 #include "common/pg_yb_conn_mgr_protocol.h"
@@ -591,8 +598,15 @@ YbIsTempRelation(Relation relation)
 bool
 YbIsRangeVarTempRelation(const RangeVar *relation)
 {
+	/*
+	 * With NoLock, RVR_NOWAIT only skips the name lock. The statement locks
+	 * the name itself, possibly exclusively, so a shared lock taken here
+	 * would have to be upgraded.
+	 */
 	Oid			relid = RangeVarGetRelidExtended(relation, NoLock,
-												 RVR_MISSING_OK, /* callback */ NULL, /* callback_arg */ NULL);
+												 RVR_MISSING_OK | RVR_NOWAIT,
+												 /* callback */ NULL,
+												 /* callback_arg */ NULL);
 
 	return OidIsValid(relid) && get_rel_persistence(relid) == RELPERSISTENCE_TEMP;
 }
@@ -2600,6 +2614,11 @@ bool		yb_use_hash_splitting_by_default = true;
 bool		yb_xcluster_automatic_mode_target_ddl = false;
 
 bool		yb_xcluster_invalid_index_ddl_check = true;
+
+bool		yb_enable_ddl_name_locks = false;
+
+/* Nesting depth of the DDL statements being run, see "Name locks" below. */
+int			yb_ddl_stmt_depth = 0;
 
 bool		yb_enable_extended_sql_codes = false;
 
@@ -5146,6 +5165,7 @@ YBTxnDdlProcessUtility(PlannedStmt *pstmt,
 		YbGetDdlMode(pstmt, context, &should_run_in_autonomous_transaction);
 
 	const bool	is_ddl = ddl_mode.has_value;
+	const int	saved_ddl_stmt_depth = yb_ddl_stmt_depth;
 
 	/*
 	 * Start a separate DDL transaction if
@@ -5253,6 +5273,13 @@ YBTxnDdlProcessUtility(PlannedStmt *pstmt,
 			}
 		}
 
+		/*
+		 * ANALYZE is a DDL here, but xCluster does not replay it, so it needs
+		 * no name locks. They would keep its SKIP_LOCKED option from working.
+		 */
+		if (is_ddl && !IsA(GetActualStmtNode(pstmt), VacuumStmt))
+			yb_ddl_stmt_depth++;
+
 		if (prev_ProcessUtility)
 			prev_ProcessUtility(pstmt, queryString, readOnlyTree,
 								context, params, queryEnv,
@@ -5261,6 +5288,8 @@ YBTxnDdlProcessUtility(PlannedStmt *pstmt,
 			standard_ProcessUtility(pstmt, queryString, readOnlyTree,
 									context, params, queryEnv,
 									dest, qc);
+
+		yb_ddl_stmt_depth = saved_ddl_stmt_depth;
 
 		if (is_ddl)
 		{
@@ -5280,6 +5309,8 @@ YBTxnDdlProcessUtility(PlannedStmt *pstmt,
 	}
 	PG_CATCH();
 	{
+		yb_ddl_stmt_depth = saved_ddl_stmt_depth;
+
 		if (use_separate_ddl_transaction)
 		{
 			/*
@@ -11668,4 +11699,510 @@ YbGetFederatedForeignTableBackingRelid(Oid ft_relid)
 		return InvalidOid;
 
 	return get_relname_relid(table_name, namespace_oid);
+}
+
+/*
+ * Name locks.
+ *
+ * In xCluster automatic mode the target replays the text of each DDL in source
+ * commit order. The outcome is the same as on the source only if every name
+ * in the text resolves on the target the way it did on the source. Object
+ * locks cannot guarantee that: a concurrent DDL can rename the object, or
+ * create another object that shadows it, without touching the object itself.
+ *
+ * A name lock is an object lock whose key is a name instead of an OID:
+ *   (database, YbNameLockClassId, hash of (name, scope), class).
+ * The class is the OID of the catalog of the named object, such as
+ * RelationRelationId; types use that of relations, as a relation and its row
+ * type have the same name. The scope is the OID of the object within which
+ * the name is unique: the schema for most classes, the table for constraints,
+ * the enum type for enum labels, nothing for schemas.
+ *
+ * - A DDL that resolves a name takes AccessShareLock on it before the lookup.
+ *   An unqualified name is locked in each schema of the search path, as a new
+ *   object in any of them can change what the name resolves to. Most lookups
+ *   stop at the first schema that has the name; a function can have a better
+ *   match in any later schema.
+ * - A DDL that creates, drops, renames or moves an object takes
+ *   AccessExclusiveLock on every (scope, name) it adds or removes. Not on a
+ *   new constraint or enum label, which cannot shadow another object.
+ *
+ * Both are held until the end of the transaction. Whoever locks a name first
+ * therefore also commits first, and the other DDL resolves the name only after
+ * that commit. So the commit order is a valid replay order for the name.
+ *
+ * Schema names are locked too. A statement that names a schema, or that uses
+ * the search path, takes AccessShareLock on every schema name involved, also
+ * on names that do not belong to any schema yet. CREATE, DROP and RENAME of a
+ * schema take AccessExclusiveLock. This also keeps the schema OIDs used as
+ * scopes meaningful.
+ *
+ * A DDL that waited for a lock reads the catalog as the DDL that it waited
+ * for left it. But what it read before the wait can be out of date, see below.
+ *
+ * As with object locks, a DDL that waited for a shared lock held on another
+ * tserver can get the lock before its own tserver learns the new catalog
+ * version, and then read the old catalog.
+ *
+ * Lock order: schema names, then the names of objects in them, then the
+ * objects themselves. A statement that drops, renames or moves an object that
+ * it finds by name therefore locks the name exclusively before the lookup,
+ * if it can guess the schema of an unqualified name (YbGuessNamespace), and
+ * else once it has found the object.
+ *
+ * Not locked, so a DDL that changes one of these and commits first can still
+ * change what a concurrent DDL resolves or reads on the target:
+ * - names unique in the database or the cluster, such as those of roles and
+ *   extensions, but not of schemas;
+ * - names qualified with pg_catalog, as the grammar writes many built-in
+ *   ones (pg_catalog.int4): only a superuser can change names there;
+ * - conversions and domain constraints, which YugabyteDB cannot change;
+ * - lookups by property, such as of a cast or of a default operator class;
+ * - the objects that GRANT ... ON ALL ... IN SCHEMA and ALTER ... ALL IN
+ *   TABLESPACE find by schema or tablespace: one that a DDL creates or moves
+ *   there and commits first is included on the target only;
+ * - the mappings that CREATE TEXT SEARCH CONFIGURATION ... (COPY = src)
+ *   copies: ALTER TEXT SEARCH CONFIGURATION src ... MAPPING only resolves
+ *   the name src;
+ * - operators: almost every expression resolves = or <, which extensions
+ *   create too, so DDLs would often wait for, and deadlock with, each other;
+ * - schema privileges, which decide which schemas of the search path a role
+ *   can use: GRANT, REVOKE and ALTER SCHEMA ... OWNER only resolve the name;
+ * - default privileges, which a DDL that creates an object reads;
+ * - the attributes of composite types, such as a in (c).a, which a DDL can
+ *   find in its type cache;
+ * - the column of a %TYPE, such as t.a in CREATE FUNCTION f(x t.a%TYPE) or in
+ *   PL/pgSQL, which a DDL reads without a lock on t;
+ * - the operator classes and collations of the indexes that a new or
+ *   attached partition copies from its parent, which it reads by OID and
+ *   then resolves again by name;
+ * - with yb_enable_alter_table_rewrite off, the same for the indexes that
+ *   ADD or DROP PRIMARY KEY and ALTER COLUMN TYPE copy to the new table, and
+ *   the names in the views on the table, which they deparse and parse again;
+ * - the names in the query of a CREATE TABLE AS that was analyzed in an
+ *   earlier transaction (prepared statement, PL/pgSQL function);
+ * - the names in an online CREATE INDEX, in ALTER TABLE ... DETACH
+ *   PARTITION ... CONCURRENTLY or, with ysql_suppress_unsupported_error, in
+ *   DROP INDEX CONCURRENTLY, which run in several transactions: they are
+ *   locked only until the first one commits, but xCluster records the
+ *   statement when the last one does;
+ * - the names that a DDL tries while it generates one: as t_a_idx is taken,
+ *   CREATE INDEX ON t (a) picks t_a_idx1, and if a DDL that frees t_a_idx
+ *   commits first, the target picks t_a_idx and fails. CREATE TABLE t locks t
+ *   first, which covers the names derived from t, such as t_id_seq, only when
+ *   a DROP, RENAME or SET SCHEMA of another t frees them;
+ * - with ysql_suppress_unsupported_error, the index that ALTER TABLE ...
+ *   CLUSTER ON or REPLICA IDENTITY USING INDEX finds under the table lock
+ *   only, which a rename of the index does not take;
+ * - the constraint that ALTER TABLE ... ALTER CONSTRAINT with no attributes,
+ *   a no-op, finds under the table lock only: renaming an index renames its
+ *   constraint without that lock;
+ * - the members of an extension, which ALTER EXTENSION ... SET SCHEMA reads
+ *   without locking the extension and, if they are relations, locks them
+ *   before their names. The target cannot replay ALTER EXTENSION yet.
+ *
+ * Read before a lock wait, or under a lock that the change does not conflict
+ * with, so the source can miss a change that the target replays first:
+ * - what a deletion (DROP ... CASCADE, ALTER TABLE ... DROP COLUMN, ...)
+ *   finds to delete, before it waits for a DDL that detaches an object from
+ *   what is deleted (CREATE OR REPLACE VIEW or TRIGGER, ALTER DOMAIN ... SET
+ *   DEFAULT): the source still deletes the object, and what depends on it;
+ * - what DROP OWNED finds to drop or revoke for its roles, before it waits
+ *   for a DDL that changes that (ALTER ... OWNER TO, GRANT, ALTER POLICY);
+ * - the identity sequence that ALTER COLUMN changes, found by name: if it is
+ *   renamed and its name reused in one transaction, the new one changes;
+ * - the sequences that ALTER TABLE ... OWNER TO and SET SCHEMA find the
+ *   table to own: one that ALTER SEQUENCE ... OWNED BY detaches meanwhile
+ *   changes too;
+ * - the names in what ALTER COLUMN TYPE deparses and parses again, such as of
+ *   a function or of a column of another table that a foreign key references,
+ *   which, if renamed meanwhile, make it fail or resolve to a new object;
+ * - the indexes and statistics objects that ALTER COLUMN TYPE creates again,
+ *   which it reads before it locks them: a rename, move or comment that
+ *   commits meanwhile is lost;
+ * - the foreign keys of other tables that ALTER COLUMN TYPE creates again,
+ *   which it reads before it locks those tables: a RENAME CONSTRAINT or
+ *   ALTER CONSTRAINT that commits meanwhile is lost;
+ * - what CREATE TABLE ... LIKE copies from the indexes, statistics, comments
+ *   and identity sequence of a table.
+ *
+ * Names with the same hash share a lock, and so do a type and an index or
+ * sequence of the same name, such as the array type _foo of a new table foo
+ * and an index _foo. That can cause needless waits and deadlocks. Deadlocks
+ * are left to the deadlock detector, which fails one of the DDLs. DDLs can
+ * lock the same names in opposite order, or both upgrade a shared lock, for
+ * example after a wrong guess. A DDL that holds a name while it waits for the
+ * object (DROP, RENAME, SET SCHEMA), or for the table or parent (DROP INDEX,
+ * REINDEX INDEX, DROP of a partition), deadlocks with a transaction that holds
+ * what it waits for and then locks the name, such as DML followed by a DDL, a
+ * DROP of the table or parent, which locks the names of its indexes and
+ * partitions after it, or a DETACH PARTITION, which locks the parent before it
+ * resolves the partition. Also, a DDL locks each object that it records a
+ * dependency on (dependencyLockAndCheckObject) while it holds the names that
+ * it resolved, and a DROP locks the names of what depends on the object after
+ * the object: if f returns t, CREATE VIEW v AS SELECT f() can deadlock with
+ * DROP TYPE t, even with RESTRICT. With ysql_enable_concurrent_ddl off, a
+ * CREATE TABLE AS locks the names in its query, as it does the relations,
+ * before it waits for the database DDL lock, so it deadlocks with the DDL that
+ * holds that lock if that DDL then locks one of them. CREATE COLLATION locks
+ * pg_collation after the name, so it deadlocks with a transaction that
+ * created or altered a collation and then resolves that name.
+ *
+ * As exclusive locks are taken at the master first, unlike in PG an upgrade
+ * also deadlocks with a transaction that already waits for the exclusive lock:
+ * a DDL that resolves t, then drops t, against DROP TABLE t.
+ */
+
+/* Only has to differ from the OID of every catalog relation. */
+#define YbNameLockClassId	((Oid) 8999)
+
+/*
+ * Only DDLs are replayed by name. yb_ddl_stmt_depth is used instead of
+ * YBIsCurrentStmtDdl(), which a utility statement nested in the DDL resets.
+ * The xCluster target replays the DDLs of a database one at a time, so there
+ * is nothing to order there, and replay must not wait for a name lock that a
+ * session on the target holds.
+ */
+bool
+YbNameLocksEnabled(void)
+{
+	return yb_enable_ddl_name_locks && yb_ddl_stmt_depth > 0 &&
+		!yb_xcluster_automatic_mode_target_ddl &&
+		YBGetObjectLockMode() == YB_OBJECT_LOCK_ENABLED;
+}
+
+/*
+ * Lock a name until the end of the transaction. On return the catalog caches
+ * reflect every transaction we waited for, so the caller must resolve the
+ * name after this call, not before.
+ *
+ * Users cannot create, drop or rename a schema with a reserved name (pg_...),
+ * so those need no lock.
+ */
+void
+YbLockName(Oid classId, Oid scope, const char *name, LOCKMODE lockmode)
+{
+	LOCKTAG		tag;
+	LOCALLOCK  *locallock;
+	uint32		hash;
+
+	if (!YbNameLocksEnabled() ||
+		(classId == NamespaceRelationId && IsReservedName(name)))
+		return;
+
+	hash = hash_bytes((const unsigned char *) name, strlen(name));
+	/* one lock for the name of a relation and of its row type */
+	if (classId == TypeRelationId)
+		classId = RelationRelationId;
+	/* catalog OIDs are below FirstGenbkiObjectId, so classId fits */
+	SET_LOCKTAG_OBJECT(tag, MyDatabaseId, YbNameLockClassId,
+					   hash_combine(hash, murmurhash32(scope)),
+					   (uint16) classId);
+	/* As in LockRelationOid: a lock we already had involved no wait. */
+	if (LockAcquireExtended(&tag, lockmode, false, false, true, &locallock,
+							false) != LOCKACQUIRE_ALREADY_CLEAR)
+	{
+		AcceptInvalidationMessages();
+		MarkLockClear(locallock);
+	}
+}
+
+/* Other sessions cannot see into a temp schema: its names need no lock. */
+static bool
+YbSchemaNeedsNameLocks(Oid namespaceId)
+{
+	return OidIsValid(namespaceId) && !isAnyTempNamespace(namespaceId);
+}
+
+/*
+ * Whether a schema has an object of the given class and name, as a lookup
+ * would find it. False if a lookup needs more than the name, as for operator
+ * classes and families, which need the access method too.
+ */
+static bool
+YbNameExists(Oid classId, Oid namespaceId, const char *name)
+{
+	CatCList   *list;
+	bool		found = false;
+	SysCacheIdentifier cacheId;
+
+	switch (classId)
+	{
+		case ProcedureRelationId:
+			list = SearchSysCacheList1(PROCNAMEARGSNSP, CStringGetDatum(name));
+			for (int i = 0; i < list->n_members && !found; i++)
+				found = ((Form_pg_proc)
+						 GETSTRUCT(&list->members[i]->tuple))->pronamespace ==
+					namespaceId;
+			ReleaseSysCacheList(list);
+			return found;
+		case CollationRelationId:
+			/* as in lookup_collation */
+			return SearchSysCacheExists3(COLLNAMEENCNSP, CStringGetDatum(name),
+										 Int32GetDatum(GetDatabaseEncoding()),
+										 ObjectIdGetDatum(namespaceId)) ||
+				SearchSysCacheExists3(COLLNAMEENCNSP, CStringGetDatum(name),
+									  Int32GetDatum(-1),
+									  ObjectIdGetDatum(namespaceId));
+		default:
+			cacheId = get_object_catcache_name(classId);
+			return cacheId != SYSCACHEID_INVALID &&
+				SearchSysCacheExists2(cacheId, CStringGetDatum(name),
+									  ObjectIdGetDatum(namespaceId));
+	}
+}
+
+/*
+ * Lock a name that is about to be resolved: in the given schema, or else in
+ * the schemas of the search path, as described above. Looking up the schemas
+ * locks their names first (see get_namespace_oid). The temp schema counts as
+ * part of the path for relations only: types can be found there too, but
+ * leaving it out only takes more locks than needed.
+ */
+void
+YbLockNameForLookup(Oid classId, const char *schemaname, const char *name)
+{
+	List	   *path;
+
+	/*
+	 * The grammar qualifies many built-in names, such as int4, with
+	 * pg_catalog. Users hardly ever change names in pg_catalog.
+	 */
+	if (!YbNameLocksEnabled() ||
+		(schemaname != NULL && strcmp(schemaname, "pg_catalog") == 0))
+		return;
+
+	path = schemaname != NULL ?
+		list_make1_oid(LookupNamespaceNoError(schemaname)) :
+		YbFetchSearchPath(classId == RelationRelationId);
+	foreach_oid(namespaceId, path)
+	{
+		if (YbSchemaNeedsNameLocks(namespaceId))
+			YbLockName(classId, namespaceId, name, AccessShareLock);
+		if (classId != ProcedureRelationId &&
+			YbNameExists(classId, namespaceId, name))
+			break;
+	}
+	list_free(path);
+}
+
+/* Lock a name that an object is about to get, or to lose, in a schema. */
+void
+YbLockNewName(Oid classId, Oid namespaceId, const char *name)
+{
+	if (YbNameLocksEnabled() &&
+		(classId == NamespaceRelationId ||
+		 YbSchemaNeedsNameLocks(namespaceId)))
+		YbLockName(classId, namespaceId, name, AccessExclusiveLock);
+}
+
+/*
+ * The attribute with the schema of objects of the given class, if their names
+ * are locked within a schema, else InvalidAttrNumber. A constraint has
+ * connamespace, but its name is unique only within its table or domain.
+ * Operators are not locked, see above.
+ */
+static AttrNumber
+YbNamespaceAttnum(Oid classId)
+{
+	if (classId == ConstraintRelationId || classId == OperatorRelationId ||
+		!is_objectclass_supported(classId))
+		return InvalidAttrNumber;
+	return get_object_attnum_namespace(classId);
+}
+
+/*
+ * Lock the name of a new object, given the catalog row that is about to be
+ * inserted for it: every class of objects named within a schema but operators
+ * (see YbNamespaceAttnum). Some creators lock the name earlier as well: those
+ * of relations, types and functions before they check whether it is taken,
+ * CollationCreate before it locks pg_collation, and DefineOpClass, for the
+ * operator family of the same name, before it looks the family up.
+ */
+void
+YbLockNameOfNewRow(Relation catalog, HeapTuple tuple)
+{
+	Oid			classId = RelationGetRelid(catalog);
+	AttrNumber	nspAttnum;
+	Datum		namespaceId;
+	Datum		name;
+	bool		isnull;
+
+	if (!YbNameLocksEnabled() ||
+		(nspAttnum = YbNamespaceAttnum(classId)) == InvalidAttrNumber)
+		return;
+	namespaceId = heap_getattr(tuple, nspAttnum, RelationGetDescr(catalog),
+							   &isnull);
+	name = heap_getattr(tuple, get_object_attnum_name(classId),
+						RelationGetDescr(catalog), &isnull);
+	YbLockNewName(classId, DatumGetObjectId(namespaceId),
+				  NameStr(*DatumGetName(name)));
+}
+
+/*
+ * Lock the name of an object that is about to be dropped, renamed or moved:
+ * an object named within a schema, or a schema. Only the OID is known, so the
+ * name is read before it is locked: if the object was renamed or moved while
+ * we waited, lock what it is called now too.
+ *
+ * Then lock what the object will be called: newName if not NULL, in
+ * newNamespaceId if valid.
+ */
+void
+YbLockNameOfObject(Oid classId, Oid objectId, Oid newNamespaceId,
+				   const char *newName)
+{
+	AttrNumber	nspAttnum = InvalidAttrNumber;
+	AttrNumber	nameAttnum;
+	SysCacheIdentifier cache;
+	char		name[NAMEDATALEN] = "";
+	Oid			namespaceId = InvalidOid;
+
+	if (!YbNameLocksEnabled())
+		return;
+	if (classId != NamespaceRelationId &&
+		(nspAttnum = YbNamespaceAttnum(classId)) == InvalidAttrNumber)
+		return;
+
+	cache = get_object_catcache_oid(classId);
+	nameAttnum = get_object_attnum_name(classId);
+	for (;;)
+	{
+		HeapTuple	tup = SearchSysCache1(cache, ObjectIdGetDatum(objectId));
+		char	   *curName;
+		Oid			curNamespaceId = InvalidOid;
+		bool		locked;
+
+		if (!HeapTupleIsValid(tup))
+			return;				/* the caller reports it */
+		curName = NameStr(*DatumGetName(SysCacheGetAttrNotNull(cache, tup,
+															   nameAttnum)));
+		if (nspAttnum != InvalidAttrNumber)
+			curNamespaceId =
+				DatumGetObjectId(SysCacheGetAttrNotNull(cache, tup,
+														nspAttnum));
+		locked = strcmp(curName, name) == 0 && curNamespaceId == namespaceId;
+		strlcpy(name, curName, NAMEDATALEN);
+		namespaceId = curNamespaceId;
+		ReleaseSysCache(tup);
+
+		if (locked)
+			break;
+		YbLockNewName(classId, namespaceId, name);
+	}
+
+	if (newName != NULL || OidIsValid(newNamespaceId))
+		YbLockNewName(classId, OidIsValid(newNamespaceId) ? newNamespaceId :
+					  namespaceId, newName != NULL ? newName : name);
+}
+
+/*
+ * Without locking anything but schema names, guess the schema of an
+ * unqualified name that a statement is about to drop, rename or move: the
+ * first schema of the search path that has the name.
+ *
+ * InvalidOid if none has it, or if a lookup needs more than the name: no
+ * exclusive lock up front. Otherwise DROP TABLE IF EXISTS of a temp table that
+ * is gone would lock the name in a persistent schema until commit, and all
+ * sessions that run it would wait for each other. The cost: the shared lock
+ * of the lookup stays. The statement upgrades it if it finds an object after
+ * all, and so does a later CREATE of the name in the same transaction, as in
+ * DROP TABLE IF EXISTS t; CREATE TABLE t. Either deadlocks with any other
+ * transaction that locks the name exclusively meanwhile, such as the same
+ * script in another session.
+ */
+static Oid
+YbGuessNamespace(Oid classId, const char *name)
+{
+	List	   *path = YbFetchSearchPath(classId == RelationRelationId);
+	Oid			result = InvalidOid;
+
+	foreach_oid(namespaceId, path)
+	{
+		if (YbNameExists(classId, namespaceId, name))
+		{
+			result = namespaceId;
+			break;
+		}
+	}
+	list_free(path);
+	return result;
+}
+
+/*
+ * Lock the name that a DROP, RENAME or SET SCHEMA statement is about to look
+ * up, and what the object will be called: newname in the same schema, or the
+ * same name in newschema. YbLockNameOfObject locks these again once the
+ * object is found, which costs nothing if the schema was guessed right.
+ */
+void
+YbLockNamesOfStmt(ObjectType objtype, RangeVar *relation, Node *object,
+				  const char *newname, const char *newschema)
+{
+	/* The catalog of each kind of object whose names are locked here. */
+	static const Oid classes[] = {
+		[OBJECT_TABLE] = RelationRelationId,
+		[OBJECT_SEQUENCE] = RelationRelationId,
+		[OBJECT_VIEW] = RelationRelationId,
+		[OBJECT_MATVIEW] = RelationRelationId,
+		[OBJECT_INDEX] = RelationRelationId,
+		[OBJECT_FOREIGN_TABLE] = RelationRelationId,
+		[OBJECT_TYPE] = TypeRelationId,
+		[OBJECT_DOMAIN] = TypeRelationId,
+		[OBJECT_FUNCTION] = ProcedureRelationId,
+		[OBJECT_PROCEDURE] = ProcedureRelationId,
+		[OBJECT_ROUTINE] = ProcedureRelationId,
+		[OBJECT_AGGREGATE] = ProcedureRelationId,
+		[OBJECT_OPCLASS] = OperatorClassRelationId,
+		[OBJECT_OPFAMILY] = OperatorFamilyRelationId,
+		[OBJECT_COLLATION] = CollationRelationId,
+		[OBJECT_STATISTIC_EXT] = StatisticExtRelationId,
+		[OBJECT_TSPARSER] = TSParserRelationId,
+		[OBJECT_TSDICTIONARY] = TSDictionaryRelationId,
+		[OBJECT_TSTEMPLATE] = TSTemplateRelationId,
+		[OBJECT_TSCONFIGURATION] = TSConfigRelationId,
+		[OBJECT_SCHEMA] = NamespaceRelationId,
+	};
+	Oid			classId = objtype < lengthof(classes) ? classes[objtype] :
+		InvalidOid;
+	List	   *names = (List *) object;
+	char	   *schemaname = NULL;
+	char	   *name = NULL;
+	Oid			namespaceId;
+	bool		new_first;
+
+	if (!YbNameLocksEnabled() || !OidIsValid(classId) ||
+		(classId == RelationRelationId ? relation == NULL : object == NULL))
+		return;
+
+	if (classId == RelationRelationId)
+	{
+		schemaname = relation->schemaname;
+		name = relation->relname;
+	}
+	else if (classId == NamespaceRelationId)
+	{
+		/* only DROP gets here with a name; RenameSchema locks its own */
+		YbLockNewName(NamespaceRelationId, InvalidOid, strVal(object));
+		return;
+	}
+	else if (IsA(object, TypeName))	/* DROP TYPE or DROP DOMAIN */
+		names = ((TypeName *) object)->names;
+	else if (IsA(object, ObjectWithArgs))
+		names = ((ObjectWithArgs *) object)->objname;
+	else if (objtype == OBJECT_OPCLASS || objtype == OBJECT_OPFAMILY)
+		names = list_copy_tail(names, 1);	/* skip the access method */
+
+	if (name == NULL)
+		DeconstructQualifiedName(names, &schemaname, &name);
+	namespaceId = schemaname != NULL ? LookupNamespaceNoError(schemaname) :
+		YbGuessNamespace(classId, name);
+	/* schema names first: looking up the new schema locks its name */
+	if (newschema != NULL)
+		YbLockNewName(classId, LookupNamespaceNoError(newschema), name);
+	/* in a fixed order, so that two renames cannot deadlock */
+	new_first = newname != NULL && strcmp(newname, name) < 0;
+	YbLockNewName(classId, namespaceId, new_first ? newname : name);
+	if (newname != NULL)
+		YbLockNewName(classId, namespaceId, new_first ? name : newname);
 }

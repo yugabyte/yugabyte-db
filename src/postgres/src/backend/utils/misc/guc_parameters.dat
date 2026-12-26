@@ -4238,6 +4238,13 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_enable_ddl_name_locks', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Make DDLs lock the names they resolve or change, until their transaction ends. Requires global object locking.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_enable_ddl_name_locks',
+  boot_val => 'false',
+},
+
 { name => 'yb_enable_ddl_savepoint_infra', type => 'bool', context => 'PGC_SIGHUP', group => 'LOCK_MANAGEMENT',
   short_desc => 'Allow enabling ddl savepoint support.',
   flags => 'GUC_NOT_IN_SAMPLE',

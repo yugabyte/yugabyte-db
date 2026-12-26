@@ -2567,6 +2567,8 @@ RenameFunction(RenameStmt *stmt, const char *newname)
 								 &relation,
 								 AccessExclusiveLock,
 								 false);
+	YbLockNameOfObject(ProcedureRelationId, address.objectId, InvalidOid,
+					   newname);
 	relation = table_open(ProcedureRelationId, RowExclusiveLock);
 
 	tup = SearchSysCacheCopy1(PROCOID, ObjectIdGetDatum(address.objectId));

@@ -27,6 +27,9 @@
 #include "utils/rel.h"
 #include "utils/syscache.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 
 /*
  * CollationCreate
@@ -113,6 +116,9 @@ CollationCreate(const char *collname, Oid collnamespace,
 					 : errmsg("collation \"%s\" for encoding \"%s\" already exists",
 							  collname, pg_encoding_to_char(collencoding))));
 	}
+
+	/* YB: before locking pg_collation, see "Name locks" in pg_yb_utils.c */
+	YbLockNewName(CollationRelationId, collnamespace, collname);
 
 	/* open pg_collation; see below about the lock level */
 	rel = table_open(CollationRelationId, ShareRowExclusiveLock);

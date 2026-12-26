@@ -181,6 +181,7 @@ AlterObjectRename_internal(Relation rel, Oid objectId, const char *new_name)
 	bool	   *replaces;
 	NameData	nameattrdata;
 
+	YbLockNameOfObject(classId, objectId, InvalidOid, new_name);
 	oldtup = SearchSysCache1(oidCacheId, ObjectIdGetDatum(objectId));
 	if (!HeapTupleIsValid(oldtup))
 		elog(ERROR, "cache lookup failed for object %u of catalog \"%s\"",
@@ -370,6 +371,9 @@ AlterObjectRename_internal(Relation rel, Oid objectId, const char *new_name)
 ObjectAddress
 ExecRenameStmt(RenameStmt *stmt)
 {
+	YbLockNamesOfStmt(stmt->renameType, stmt->relation, stmt->object,
+					  stmt->newname, NULL);
+
 	if (IsYugaByteEnabled() && stmt->relation &&
 		YbIsRangeVarTempRelation(stmt->relation))
 		YBCRecordTempRelationDDL();
@@ -544,6 +548,9 @@ ExecAlterObjectSchemaStmt(AlterObjectSchemaStmt *stmt,
 	ObjectAddress address;
 	Oid			oldNspOid;
 
+	YbLockNamesOfStmt(stmt->objectType, stmt->relation, stmt->object, NULL,
+					  stmt->newschema);
+
 	switch (stmt->objectType)
 	{
 		case OBJECT_EXTENSION:
@@ -714,6 +721,7 @@ AlterObjectNamespace_internal(Relation rel, Oid objid, Oid nspOid)
 	bool	   *nulls;
 	bool	   *replaces;
 
+	YbLockNameOfObject(classId, objid, nspOid, NULL);
 	tup = SearchSysCacheCopy1(oidCacheId, ObjectIdGetDatum(objid));
 	if (!HeapTupleIsValid(tup)) /* should not happen */
 		elog(ERROR, "cache lookup failed for object %u of catalog \"%s\"",
