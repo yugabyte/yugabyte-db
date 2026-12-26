@@ -36,23 +36,22 @@ var createAzureProviderCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		providerNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !(len(providerNameFlag) > 0) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No provider name found to create\n", formatter.RedColor))
+			util.Fatal("No provider name found to create")
 		}
 		regions, err := cmd.Flags().GetStringArray("region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		zones, err := cmd.Flags().GetStringArray("zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if err := providerutil.ValidateCreateZoneRegions(regions, zones); err != nil {
-			logrus.Fatalln(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -60,7 +59,7 @@ var createAzureProviderCmd = &cobra.Command{
 
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		providerCode := util.AzureProviderType
@@ -70,13 +69,13 @@ var createAzureProviderCmd = &cobra.Command{
 
 		azureCreds.ClientID, err = cmd.Flags().GetString("client-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(azureCreds.ClientID) == 0 {
 
 			azureCreds, err = util.AzureCredentialsFromEnv()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			azureCloudInfo.SetAzuClientId(azureCreds.ClientID)
 			azureCloudInfo.SetAzuClientSecret(azureCreds.ClientSecret)
@@ -88,31 +87,31 @@ var createAzureProviderCmd = &cobra.Command{
 
 			azureCreds.ClientSecret, err = cmd.Flags().GetString("client-secret")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			azureCloudInfo.SetAzuClientSecret(azureCreds.ClientSecret)
 
 			azureCreds.SubscriptionID, err = cmd.Flags().GetString("subscription-id")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			azureCloudInfo.SetAzuSubscriptionId(azureCreds.SubscriptionID)
 
 			azureCreds.TenantID, err = cmd.Flags().GetString("tenant-id")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			azureCloudInfo.SetAzuTenantId(azureCreds.TenantID)
 
 			azureCreds.ResourceGroup, err = cmd.Flags().GetString("rg")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			azureCloudInfo.SetAzuRG(azureCreds.ResourceGroup)
 		}
 		hostedZoneID, err := cmd.Flags().GetString("hosted-zone-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(hostedZoneID) > 0 {
 			azureCloudInfo.SetAzuHostedZoneId(hostedZoneID)
@@ -120,7 +119,7 @@ var createAzureProviderCmd = &cobra.Command{
 
 		networkSubscriptionID, err := cmd.Flags().GetString("network-subscription-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(networkSubscriptionID) > 0 {
 			azureCloudInfo.SetAzuNetworkSubscriptionId(networkSubscriptionID)
@@ -128,7 +127,7 @@ var createAzureProviderCmd = &cobra.Command{
 
 		networkRG, err := cmd.Flags().GetString("network-rg")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(networkRG) > 0 {
 			azureCloudInfo.SetAzuNetworkRG(networkRG)
@@ -136,46 +135,46 @@ var createAzureProviderCmd = &cobra.Command{
 
 		airgapInstall, err := cmd.Flags().GetBool("airgap-install")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		ntpServers, err := cmd.Flags().GetStringArray("ntp-servers")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		keyPairName, err := cmd.Flags().GetString("custom-ssh-keypair-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		filePath, err := cmd.Flags().GetString("custom-ssh-keypair-file-path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var sshFileContent string
 		if len(filePath) > 0 {
 			sshFileContentByte, err := os.ReadFile(filePath)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			sshFileContent = string(sshFileContentByte)
 		}
 
 		regions, err := cmd.Flags().GetStringArray("region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		zones, err := cmd.Flags().GetStringArray("zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		imageBundles, err := cmd.Flags().GetStringArray("image-bundle")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		requestBody := ybaclient.Provider{
@@ -305,16 +304,12 @@ func init() {
 
 func buildAzureRegions(regionStrings, zoneStrings []string) (res []ybaclient.Region) {
 	if len(regionStrings) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one region is required per provider.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one region is required per provider.")
 	}
 	for _, regionString := range regionStrings {
 		region := providerutil.BuildRegionMapFromString(regionString, "")
 		if _, ok := region["vnet"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize("Virtual Network not specified in region info.\n",
-					formatter.RedColor))
+			util.Fatal("Virtual Network not specified in region info.")
 
 		}
 
@@ -344,9 +339,7 @@ func buildAzureZones(zoneStrings []string, regionName string) (res []ybaclient.A
 		zone := providerutil.BuildZoneMapFromString(zoneString, "")
 
 		if _, ok := zone["subnet"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize("Subnet not specified in zone info.\n",
-					formatter.RedColor))
+			util.Fatal("Subnet not specified in zone info.")
 		}
 
 		if strings.Compare(zone["region-name"], regionName) == 0 {
@@ -360,9 +353,7 @@ func buildAzureZones(zoneStrings []string, regionName string) (res []ybaclient.A
 		}
 	}
 	if len(res) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one zone is required per region.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one zone is required per region.")
 	}
 	return res
 }
@@ -375,21 +366,16 @@ func buildAzureImageBundles(imageBundles []string) []ybaclient.ImageBundle {
 		bundle = providerutil.DefaultImageBundleValues(bundle)
 
 		if _, ok := bundle["ssh-user"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"SSH User not specified in image bundle.\n",
-					formatter.RedColor))
+			util.Fatal("SSH User not specified in image bundle.")
 		}
 
 		if _, ok := bundle["machine-image"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize("Machine Image not specified in image bundle.\n",
-					formatter.RedColor))
+			util.Fatal("Machine Image not specified in image bundle.")
 		}
 
 		sshPort, err := providerutil.ImageBundleSSHPort(bundle)
 		if err != nil {
-			logrus.Fatalln(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		defaultBundle, err := strconv.ParseBool(bundle["default"])

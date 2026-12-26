@@ -29,25 +29,19 @@ var deleteRoleBindingCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		email, err := cmd.Flags().GetString("email")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(email) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No user email found to delete role binding\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No user email found to delete role binding")
 		}
 		roleBindingUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(roleBindingUUID) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No role binding uuid found to delete\n", formatter.RedColor))
+			util.Fatal("No role binding uuid found to delete")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -58,7 +52,7 @@ var deleteRoleBindingCmd = &cobra.Command{
 		userListRequest := authAPI.ListUsers()
 		email, err := cmd.Flags().GetString("email")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rUsersResponse, response, err := userListRequest.Execute()
@@ -74,24 +68,21 @@ var deleteRoleBindingCmd = &cobra.Command{
 		}
 
 		if len(rUsers) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"No user with email : "+email+" found\n",
-					formatter.RedColor))
+			util.Fatal("No user with email : " + email + " found")
 		}
 
 		userUUID := rUsers[0].GetUuid()
 
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rList, err := authAPI.ListRoleBindingRest(
 			userUUID, "RBAC: Role Bindings",
 			"Delete - List Role Bindings")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		roleResourceDefintionList := make([]ybaclient.RoleResourceDefinition, 0)
@@ -117,10 +108,7 @@ var deleteRoleBindingCmd = &cobra.Command{
 		}
 
 		if len(roleResourceDefintionList) == len(rList[userUUID]) {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"No role bindings with UUID : "+uuid+" found\n",
-					formatter.RedColor))
+			util.Fatal("No role bindings with UUID : " + uuid + " found")
 		}
 
 		req := ybaclient.RoleBindingFormData{

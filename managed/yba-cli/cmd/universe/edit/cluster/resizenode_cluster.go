@@ -7,13 +7,11 @@ package cluster
 import (
 	"fmt"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/universeutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // resizeNodeCmd is for changing volume size for nodes in the primary cluster
@@ -30,23 +28,22 @@ var resizeNodeCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to edit\n", formatter.RedColor))
+			util.Fatal("No universe name found to edit")
 		}
 
 		// Validations before upgrade operation
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.EditOperation)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 		}
@@ -56,22 +53,20 @@ var resizeNodeCmd = &cobra.Command{
 				"universe", universeName),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.EditOperation)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		universeUUID := universe.GetUniverseUUID()
 		universeName := universe.GetName()
 		universeDetails := universe.GetUniverseDetails()
 		clusters := universeDetails.GetClusters()
 		if len(clusters) < 1 {
-			err := fmt.Errorf(
-				"No clusters found in universe " + universeName + " (" + universeUUID + ")\n")
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.Fatal("No clusters found in universe " + universeName + " (" + universeUUID + ")")
 		}
 
 		cluster, primaryIndex := universeutil.MustFindPrimaryCluster(
@@ -85,14 +80,14 @@ var resizeNodeCmd = &cobra.Command{
 			if cmd.Flags().Changed("dedicated-master-volume-size") {
 				masterVolumeSize, err := cmd.Flags().GetInt("dedicated-master-volume-size")
 				if err != nil {
-					logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				masterDeviceInfo.SetVolumeSize(int32(masterVolumeSize))
 				userIntent.SetMasterDeviceInfo(masterDeviceInfo)
 			}
 			instanceType, err := cmd.Flags().GetString("dedicated-master-instance-type")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if !util.IsEmptyString(instanceType) {
 				userIntent.SetMasterInstanceType(instanceType)
@@ -102,14 +97,14 @@ var resizeNodeCmd = &cobra.Command{
 		if cmd.Flags().Changed("volume-size") {
 			volumeSize, err := cmd.Flags().GetInt("volume-size")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			deviceInfo.SetVolumeSize(int32(volumeSize))
 		}
 
 		instanceType, err := cmd.Flags().GetString("instance-type")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(instanceType) {
 			userIntent.SetInstanceType(instanceType)
@@ -121,12 +116,12 @@ var resizeNodeCmd = &cobra.Command{
 
 		masterDelay, err := cmd.Flags().GetInt32("delay-between-master-servers")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		tserverDelay, err := cmd.Flags().GetInt32("delay-between-tservers")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		req := ybaclient.ResizeNodeParams{

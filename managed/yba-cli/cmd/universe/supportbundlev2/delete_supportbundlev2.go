@@ -41,13 +41,13 @@ yba universe support-bundlev2 delete --uuid <support-bundle-uuid> --force`,
 			),
 			viper.GetBool("force"),
 		); err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		target, err := resolveSupportBundleV2Target(cmd)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		bundleUUID := util.MustGetFlagString(cmd, "uuid")

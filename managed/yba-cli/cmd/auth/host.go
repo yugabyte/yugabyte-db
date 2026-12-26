@@ -10,7 +10,6 @@ import (
 	"github.com/spf13/viper"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // HostCmd uses user name and password to configure the CLI
@@ -22,11 +21,8 @@ var HostCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		hostString := viper.GetString("host")
 		if util.IsEmptyString(hostString) {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No valid YugabyteDB Anywhere Host detected. "+
-						"Run \"yba auth\" or \"yba login\" to authenticate with YugabyteDB Anywhere.\n",
-					formatter.RedColor))
+			util.Fatal("No valid YugabyteDB Anywhere Host detected. " +
+				"Run \"yba auth\" or \"yba login\" to authenticate with YugabyteDB Anywhere.")
 		}
 
 		ybaAuthClient.NewAuthAPIClientAndCustomer()

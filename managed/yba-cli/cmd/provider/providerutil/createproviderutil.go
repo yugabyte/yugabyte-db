@@ -43,7 +43,7 @@ func WaitForCreateProviderTask(
 				formatter.Colorize(providerName, formatter.GreenColor), providerUUID))
 			err = authAPI.WaitForTask(taskUUID, msg)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		logrus.Infof("The provider %s (%s) has been created\n",
@@ -75,10 +75,7 @@ func WaitForCreateProviderTask(
 
 // ValueNotFoundForKeyError is throws error when value is missing for a key
 func ValueNotFoundForKeyError(key string) {
-	logrus.Fatalln(
-		formatter.Colorize(
-			fmt.Sprintf("Key \"%s\" specified but value is empty\n", key),
-			formatter.RedColor))
+	util.Fatal(fmt.Sprintf("Key \"%s\" specified but value is empty", key))
 }
 
 // ValidateCreateZoneRegions rejects a --zone whose region-name matches no
@@ -118,8 +115,5 @@ func UnknownZoneRegions(
 
 // UnknownKeyError exits when a key-value flag has a key its parser does not know
 func UnknownKeyError(key, description string) {
-	logrus.Fatalln(
-		formatter.Colorize(
-			fmt.Sprintf("Unknown key \"%s\" in %s description\n", key, description),
-			formatter.RedColor))
+	util.Fatal(fmt.Sprintf("Unknown key \"%s\" in %s description", key, description))
 }

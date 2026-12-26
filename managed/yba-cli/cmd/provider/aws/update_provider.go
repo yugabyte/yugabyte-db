@@ -30,30 +30,27 @@ var updateAWSProviderCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(providerName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No provider name found to update\n", formatter.RedColor))
+			util.Fatal("No provider name found to update")
 		}
 		var isIAM bool
 		iamFlagSet := cmd.Flags().Changed("use-iam-instance-profile")
 		if iamFlagSet {
 			isIAM, err = cmd.Flags().GetBool("use-iam-instance-profile")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		accessKeyID, err := cmd.Flags().GetString("access-key-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if isIAM && len(accessKeyID) > 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("Cannot set both credentials and use-iam-instance-profile"+
-					"\n", formatter.RedColor))
+			util.Fatal("Cannot set both credentials and use-iam-instance-profile")
 		}
 
 	},
@@ -62,7 +59,7 @@ var updateAWSProviderCmd = &cobra.Command{
 
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		providerListRequest := authAPI.GetListOfProviders()
@@ -74,11 +71,7 @@ var updateAWSProviderCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No providers with name: %s found\n", providerName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No providers with name: %s found", providerName))
 		}
 
 		var provider ybaclient.Provider
@@ -95,7 +88,7 @@ var updateAWSProviderCmd = &cobra.Command{
 				providerName,
 				providerCode,
 			)
-			logrus.Fatalf(formatter.Colorize(errMessage, formatter.RedColor))
+			util.Fatal(errMessage)
 		}
 
 		providerRegions := provider.GetRegions()
@@ -107,7 +100,7 @@ var updateAWSProviderCmd = &cobra.Command{
 
 		newProviderName, err := cmd.Flags().GetString("new-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if len(newProviderName) > 0 {
@@ -120,7 +113,7 @@ var updateAWSProviderCmd = &cobra.Command{
 
 		hostedZoneID, err := cmd.Flags().GetString("hosted-zone-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(hostedZoneID) > 0 {
 			logrus.Debug("Updating Hosted Zone ID\n")
@@ -129,11 +122,11 @@ var updateAWSProviderCmd = &cobra.Command{
 
 		accessKeyID, err := cmd.Flags().GetString("access-key-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		secretAccessKey, err := cmd.Flags().GetString("secret-access-key")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(accessKeyID) &&
 			!util.IsEmptyString(secretAccessKey) {
@@ -146,7 +139,7 @@ var updateAWSProviderCmd = &cobra.Command{
 		if isIAMFlagSet {
 			isIAM, err := cmd.Flags().GetBool("use-iam-instance-profile")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if isIAM {
 				logrus.Debug("Updating provider to use IAM instance profile\n")
@@ -165,14 +158,14 @@ var updateAWSProviderCmd = &cobra.Command{
 			logrus.Debug("Updating airgap install\n")
 			airgapInstall, err := cmd.Flags().GetBool("airgap-install")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			details.SetAirGapInstall(airgapInstall)
 		}
 
 		ntpServers, err := cmd.Flags().GetStringArray("ntp-servers")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(ntpServers) > 0 {
 			logrus.Debug("Updating NTP servers\n")
@@ -187,38 +180,38 @@ var updateAWSProviderCmd = &cobra.Command{
 
 		addRegions, err := cmd.Flags().GetStringArray("add-region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		addZones, err := cmd.Flags().GetStringArray("add-zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		editRegions, err := cmd.Flags().GetStringArray("edit-region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		editZones, err := cmd.Flags().GetStringArray("edit-zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		removeRegions, err := cmd.Flags().GetStringArray("remove-region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		removeZones, err := cmd.Flags().GetStringArray("remove-zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if err := providerutil.ValidateUpdateAddZoneRegions(
 			addRegions, addZones, providerRegions,
 		); err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		providerRegions = removeAWSRegions(removeRegions, providerRegions)
@@ -233,7 +226,7 @@ var updateAWSProviderCmd = &cobra.Command{
 
 		providerRegions = addAWSRegions(addRegions, addZones, providerRegions)
 		if err := providerutil.ValidateZoneRemovalLeavesActiveZone(removeZones, providerRegions); err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		provider.SetRegions(providerRegions)
@@ -243,42 +236,42 @@ var updateAWSProviderCmd = &cobra.Command{
 
 		addImageBundles, err := cmd.Flags().GetStringArray("add-image-bundle")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		editImageBundles, err := cmd.Flags().GetStringArray("edit-image-bundle")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		removeImageBundles, err := cmd.Flags().GetStringArray("remove-image-bundle")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		editImageBundleRegionOverride, err := cmd.Flags().GetStringArray(
 			"edit-image-bundle-region-override")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		addImageBundleRegionOverride, err := cmd.Flags().GetStringArray(
 			"add-image-bundle-region-override")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if err := providerutil.ValidateImageBundleEdits(
 			removeImageBundles, editImageBundles, editImageBundleRegionOverride,
 			providerImageBundles,
 		); err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		providerImageBundles, err = providerutil.RemoveImageBundles(
 			removeImageBundles, providerImageBundles)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		providerImageBundles, err = editAWSImageBundles(
@@ -286,7 +279,7 @@ var updateAWSProviderCmd = &cobra.Command{
 			editImageBundleRegionOverride,
 			providerImageBundles)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		providerImageBundles = addAWSImageBundles(
@@ -324,7 +317,7 @@ func init() {
 				" Required with secret-access-key.",
 				formatter.GreenColor)))
 	updateAWSProviderCmd.Flags().String("secret-access-key", "",
-		fmt.Sprintf("[Optional] AWS Secret Access Key. "+
+		fmt.Sprintf("[Optional] AWS Secret Access Key. %s",
 			formatter.Colorize("Required if"+
 				" provider does not use IAM instance profile."+
 				" Required with access-key-id.",
@@ -550,9 +543,7 @@ func removeAWSZones(
 ) []ybaclient.AvailabilityZone {
 	if len(removeZones) == 0 {
 		if len(zones) == 0 {
-			logrus.Fatalln(
-				formatter.Colorize("Atleast one zone is required per region.\n",
-					formatter.RedColor))
+			util.Fatal("Atleast one zone is required per region.")
 		}
 		return zones
 	}
@@ -569,9 +560,7 @@ func removeAWSZones(
 		}
 	}
 	if len(zones) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one zone is required per region.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one zone is required per region.")
 	}
 	return zones
 }
@@ -583,9 +572,7 @@ func editAWSZones(
 ) []ybaclient.AvailabilityZone {
 	if len(editZones) == 0 {
 		if len(zones) == 0 {
-			logrus.Fatalln(
-				formatter.Colorize("Atleast one zone is required per region.\n",
-					formatter.RedColor))
+			util.Fatal("Atleast one zone is required per region.")
 		}
 		return zones
 	}
@@ -607,9 +594,7 @@ func editAWSZones(
 		}
 	}
 	if len(zones) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one zone is required per region.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one zone is required per region.")
 	}
 
 	return zones
@@ -622,9 +607,7 @@ func addAWSZones(
 ) []ybaclient.AvailabilityZone {
 	if len(addZones) == 0 {
 		if len(zones) == 0 {
-			logrus.Fatalln(
-				formatter.Colorize("Atleast one zone is required per region.\n",
-					formatter.RedColor))
+			util.Fatal("Atleast one zone is required per region.")
 		}
 		return zones
 	}
@@ -632,9 +615,7 @@ func addAWSZones(
 		zone := providerutil.BuildZoneMapFromString(zoneString, "add")
 
 		if _, ok := zone["subnet"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize("Subnet not specified in add-zone.\n",
-					formatter.RedColor))
+			util.Fatal("Subnet not specified in add-zone.")
 		}
 
 		if strings.Compare(zone["region-name"], regionName) == 0 {
@@ -648,9 +629,7 @@ func addAWSZones(
 		}
 	}
 	if len(zones) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one zone is required per region.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one zone is required per region.")
 	}
 
 	return zones
@@ -687,7 +666,7 @@ func editAWSImageBundles(
 					if len(imageBundle["ssh-port"]) != 0 {
 						sshPort, err := providerutil.ImageBundleSSHPort(imageBundle)
 						if err != nil {
-							logrus.Fatalln(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+							util.FatalErr(err)
 						}
 						details.SetSshPort(sshPort)
 					}
@@ -777,15 +756,12 @@ func addAWSImageBundles(
 			bundle["name"])
 
 		if len(regionOverrides) < numberOfRegions {
-			logrus.Fatalf(formatter.Colorize(
-				"Overrides must be provided for every region added.\n",
-				formatter.RedColor,
-			))
+			util.Fatal("Overrides must be provided for every region added.")
 		}
 
 		sshPort, err := providerutil.ImageBundleSSHPort(bundle)
 		if err != nil {
-			logrus.Fatalln(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		defaultBundle, err := strconv.ParseBool(bundle["default"])

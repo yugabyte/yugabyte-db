@@ -24,14 +24,11 @@ import (
 func CreateEARValidation(cmd *cobra.Command) {
 	configNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if util.IsEmptyString(configNameFlag) {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize(
-				"No encryption at rest config name found to create\n",
-				formatter.RedColor))
+		util.Fatal("No encryption at rest config name found to create")
 	}
 }
 
@@ -62,7 +59,7 @@ func WaitForCreateEARTask(
 					earNameMessage))
 			err = authAPI.WaitForTask(taskUUID, msg)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		logrus.Infof("The encryption at rest configuration %s has been created\n",
@@ -71,7 +68,7 @@ func WaitForCreateEARTask(
 		kmsConfigsList, err := authAPI.GetListOfKMSConfigs(
 			"EAR", "Create - Get KMS Configurations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		kmsConfigs := KMSConfigNameAndCodeFilter(earName, earCode, kmsConfigsList)

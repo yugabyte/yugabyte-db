@@ -40,12 +40,9 @@ func CreateGroupUtil(cmd *cobra.Command, groupName string, roles []string, authC
 	authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
 	groupList := getGroupList(authAPI, "", groupName)
 	if len(groupList) > 0 {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf(
-				"Group %s already exists. Please use update command to update it.\n",
-				groupName,
-			),
-			formatter.RedColor,
+		util.Fatal(fmt.Sprintf(
+			"Group %s already exists. Please use update command to update it.",
+			groupName,
 		))
 	}
 	roleDefinitions := rbacutil.BuildNewRoleResourceDefinitionV2(authAPI, roles)
@@ -54,8 +51,7 @@ func CreateGroupUtil(cmd *cobra.Command, groupName string, roles []string, authC
 	}
 	response, err := authAPI.UpdateGroupMappings().AuthGroupToRolesMapping(requestBody).Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(response, err, "Group", "Create")
-		logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
+		util.FatalHTTPError(response, err, "Group", "Create")
 	}
 	logrus.Info(
 		fmt.Sprintf(
@@ -72,9 +68,7 @@ func UpdateGroupUtil(params UpdateParams) {
 	authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
 	groupToUpdate := getGroupList(authAPI, "", params.groupName)
 	if len(groupToUpdate) < 1 {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Group %s not found\n", params.groupName),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf("Group %s not found", params.groupName))
 		return
 	}
 	if len(groupToUpdate) > 1 {
@@ -117,8 +111,7 @@ func UpdateGroupUtil(params UpdateParams) {
 	groupToUpdate[0].CreationDate = nil
 	response, err := authAPI.UpdateGroupMappings().AuthGroupToRolesMapping(groupToUpdate).Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(response, err, "Group", "Update")
-		logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
+		util.FatalHTTPError(response, err, "Group", "Update")
 	}
 	logrus.Info(
 		fmt.Sprintf(
@@ -136,9 +129,7 @@ func DeleteGroupUtil(cmd *cobra.Command, groupName string) {
 	groupList := getGroupList(authAPI, "", groupName)
 
 	if len(groupList) < 1 {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Group %s not found\n", groupName),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf("Group %s not found", groupName))
 		return
 	}
 	if len(groupList) > 1 {
@@ -150,8 +141,7 @@ func DeleteGroupUtil(cmd *cobra.Command, groupName string) {
 	// Delete the group
 	response, err := authAPI.DeleteGroupMappings(groupList[0].GetUuid()).Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(response, err, "Group", "Delete")
-		logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
+		util.FatalHTTPError(response, err, "Group", "Delete")
 	}
 	logrus.Info(
 		fmt.Sprintf(
@@ -170,8 +160,7 @@ func getGroupList(
 	rList, response, err := authAPI.ListMappings().Execute()
 	if err != nil {
 		callSite := "Group"
-		errMessage := util.ErrorFromHTTPResponse(response, err, callSite, "List")
-		logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
+		util.FatalHTTPError(response, err, callSite, "List")
 	}
 	// Return the full list if both name and code are empty
 	if util.IsEmptyString(groupMappingName) &&
@@ -196,8 +185,7 @@ func printGroupList(
 	roleListRequest := authAPI.ListRoles()
 	rolesList, response, err := roleListRequest.Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(response, err, "Role", "List")
-		logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
+		util.FatalHTTPError(response, err, "Role", "List")
 	}
 	roleMap := make(map[string]string)
 	for _, availableRole := range rolesList {

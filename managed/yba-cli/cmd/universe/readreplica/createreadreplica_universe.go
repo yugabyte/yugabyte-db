@@ -5,6 +5,7 @@
 package readreplica
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -34,22 +35,20 @@ var CreateReadReplicaUniverseCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to add read replica to\n",
-					formatter.RedColor))
+			util.Fatal("No universe name found to add read replica to")
 		}
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.EditOperation)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 	},
@@ -57,7 +56,7 @@ var CreateReadReplicaUniverseCmd = &cobra.Command{
 
 		authAPI, universeUsed, err := universeutil.Validations(cmd, "Create Read Only Cluster")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		universeUUID := universeUsed.GetUniverseUUID()
 		universeName := universeUsed.GetName()
@@ -65,9 +64,7 @@ var CreateReadReplicaUniverseCmd = &cobra.Command{
 		arch := universeDetails.GetArch()
 		clusters := universeDetails.GetClusters()
 		if len(clusters) < 1 {
-			err := fmt.Errorf(
-				"No clusters found in universe " + universeName + " (" + universeUUID + ")")
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.Fatal("No clusters found in universe " + universeName + " (" + universeUUID + ")")
 		}
 
 		primaryCluster, _ := universeutil.MustFindPrimaryCluster(
@@ -86,7 +83,7 @@ var CreateReadReplicaUniverseCmd = &cobra.Command{
 			providerUsedUUID,
 		)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		cloudList := make([]ybaclient.PlacementCloud, 0)
@@ -99,7 +96,7 @@ var CreateReadReplicaUniverseCmd = &cobra.Command{
 
 		zonesString, err := cmd.Flags().GetStringArray("zones")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		cloudList, err = universeutil.RemoveOrAddZones(
 			cloudList,
@@ -111,27 +108,27 @@ var CreateReadReplicaUniverseCmd = &cobra.Command{
 			zonesString,
 		)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		deviceInfo, err := getDeviceInfo(cmd, primaryUserIntent)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rf, err := cmd.Flags().GetInt("replication-factor")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		node, err := cmd.Flags().GetInt("num-nodes")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		userTagsMap, err := cmd.Flags().GetStringToString("user-tags")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if len(userTagsMap) == 0 {
@@ -140,7 +137,7 @@ var CreateReadReplicaUniverseCmd = &cobra.Command{
 
 		tserverGFlagsString, err := cmd.Flags().GetString("tserver-gflags")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var tserverGFlags map[string]string
@@ -175,7 +172,7 @@ var CreateReadReplicaUniverseCmd = &cobra.Command{
 
 		exposingServices, err := cmd.Flags().GetString("exposing-service")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(exposingServices) == 0 {
 			exposingServices = primaryUserIntent.GetEnableExposingService()
@@ -183,7 +180,7 @@ var CreateReadReplicaUniverseCmd = &cobra.Command{
 
 		instanceType, err := cmd.Flags().GetString("instance-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(instanceType) == 0 {
 			instanceType = primaryUserIntent.GetInstanceType()
@@ -194,7 +191,7 @@ var CreateReadReplicaUniverseCmd = &cobra.Command{
 		if cmd.Flags().Changed("k8s-tserver-mem-size") {
 			k8sTserverMemSize, err = cmd.Flags().GetFloat64("k8s-tserver-mem-size")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		} else {
 			spec := primaryUserIntent.GetTserverK8SNodeResourceSpec()
@@ -204,7 +201,7 @@ var CreateReadReplicaUniverseCmd = &cobra.Command{
 		if cmd.Flags().Changed("k8s-tserver-cpu-core-count") {
 			k8sTserverCPUCoreCount, err = cmd.Flags().GetFloat64("k8s-tserver-cpu-core-count")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		} else {
 			spec := primaryUserIntent.GetTserverK8SNodeResourceSpec()
@@ -307,7 +304,7 @@ var CreateReadReplicaUniverseCmd = &cobra.Command{
 					formatter.Colorize(universeName, formatter.GreenColor), universeUUID))
 				err = authAPI.WaitForTask(rTask.GetTaskUUID(), msg)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			logrus.Infof("The read replica for universe %s (%s) has been created\n",
@@ -448,7 +445,7 @@ func getRegionsAndImageBundle(
 	}
 
 	if len(providerUsed.GetUuid()) == 0 {
-		err := fmt.Errorf(
+		err := errors.New(
 			"No provider found for universe " + universeName + " (" + universeUUID + ")",
 		)
 		return nil, nil, "", "", err

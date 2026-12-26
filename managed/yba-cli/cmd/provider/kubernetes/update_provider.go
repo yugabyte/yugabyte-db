@@ -28,12 +28,11 @@ var updateK8sProviderCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		providerNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(providerNameFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No provider name found to update\n", formatter.RedColor))
+			util.Fatal("No provider name found to update")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -41,7 +40,7 @@ var updateK8sProviderCmd = &cobra.Command{
 
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		providerListRequest := authAPI.GetListOfProviders()
@@ -53,11 +52,7 @@ var updateK8sProviderCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No providers with name: %s found\n", providerName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No providers with name: %s found", providerName))
 		}
 
 		var provider ybaclient.Provider
@@ -74,7 +69,7 @@ var updateK8sProviderCmd = &cobra.Command{
 				providerName,
 				providerCode,
 			)
-			logrus.Fatalf(formatter.Colorize(errMessage, formatter.RedColor))
+			util.Fatal(errMessage)
 		}
 
 		providerRegions := provider.GetRegions()
@@ -84,7 +79,7 @@ var updateK8sProviderCmd = &cobra.Command{
 
 		newProviderName, err := cmd.Flags().GetString("new-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(newProviderName) > 0 {
 			logrus.Debug("Updating provider name\n")
@@ -96,7 +91,7 @@ var updateK8sProviderCmd = &cobra.Command{
 
 		providerType, err := cmd.Flags().GetString("type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(providerType) {
 			logrus.Debug("Updating kubernetes provider type\n")
@@ -105,7 +100,7 @@ var updateK8sProviderCmd = &cobra.Command{
 
 		imageRegistry, err := cmd.Flags().GetString("image-registry")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(imageRegistry) {
 			logrus.Debug("Updating Image Registry\n")
@@ -114,7 +109,7 @@ var updateK8sProviderCmd = &cobra.Command{
 
 		pullSecretFilePath, err := cmd.Flags().GetString("pull-secret-file")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(pullSecretFilePath) {
 			logrus.Debug("Reading Kubernetes Pull Secret\n")
@@ -127,7 +122,7 @@ var updateK8sProviderCmd = &cobra.Command{
 
 		configFilePath, err := cmd.Flags().GetString("kubeconfig-file")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(configFilePath) {
 			logrus.Debug("Reading Kube Config\n")
@@ -140,7 +135,7 @@ var updateK8sProviderCmd = &cobra.Command{
 
 		storageClass, err := cmd.Flags().GetString("storage-class")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(storageClass) {
 			logrus.Debug("Updating Kubernetes storage class\n")
@@ -158,7 +153,7 @@ var updateK8sProviderCmd = &cobra.Command{
 			logrus.Debug("Updating airgap install\n")
 			airgapInstall, err := cmd.Flags().GetBool("airgap-install")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			details.SetAirGapInstall(airgapInstall)
 		}
@@ -171,38 +166,38 @@ var updateK8sProviderCmd = &cobra.Command{
 
 		addRegions, err := cmd.Flags().GetStringArray("add-region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		addZones, err := cmd.Flags().GetStringArray("add-zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		editRegions, err := cmd.Flags().GetStringArray("edit-region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		editZones, err := cmd.Flags().GetStringArray("edit-zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		removeRegions, err := cmd.Flags().GetStringArray("remove-region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		removeZones, err := cmd.Flags().GetStringArray("remove-zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if err := providerutil.ValidateUpdateAddZoneRegions(
 			addRegions, addZones, providerRegions,
 		); err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		providerRegions = removeK8sRegions(removeRegions, providerRegions)
@@ -217,7 +212,7 @@ var updateK8sProviderCmd = &cobra.Command{
 
 		providerRegions = addK8sRegions(addRegions, addZones, providerRegions)
 		if err := providerutil.ValidateZoneRemovalLeavesActiveZone(removeZones, providerRegions); err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		provider.SetRegions(providerRegions)
@@ -441,9 +436,7 @@ func addK8sRegions(
 	for _, regionString := range addRegions {
 		region := providerutil.BuildRegionMapFromString(regionString, "")
 		if _, ok := region["name"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize("Name not specified in region.\n",
-					formatter.RedColor))
+			util.Fatal("Name not specified in region.")
 		}
 		var configContent string
 		if filePath, ok := region["config-file-path"]; ok {
@@ -499,9 +492,7 @@ func removeK8sZones(
 ) []ybaclient.AvailabilityZone {
 	if len(removeZones) == 0 {
 		if len(zones) == 0 {
-			logrus.Fatalln(
-				formatter.Colorize("Atleast one zone is required per region.\n",
-					formatter.RedColor))
+			util.Fatal("Atleast one zone is required per region.")
 		}
 		return zones
 	}
@@ -518,9 +509,7 @@ func removeK8sZones(
 		}
 	}
 	if len(zones) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one zone is required per region.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one zone is required per region.")
 	}
 	return zones
 }
@@ -532,9 +521,7 @@ func editK8sZones(
 ) []ybaclient.AvailabilityZone {
 	if len(editZones) == 0 {
 		if len(zones) == 0 {
-			logrus.Fatalln(
-				formatter.Colorize("Atleast one zone is required per region.\n",
-					formatter.RedColor))
+			util.Fatal("Atleast one zone is required per region.")
 		}
 		return zones
 	}
@@ -595,9 +582,7 @@ func editK8sZones(
 		}
 	}
 	if len(zones) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one zone is required per region.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one zone is required per region.")
 	}
 
 	return zones
@@ -609,9 +594,7 @@ func addK8sZones(
 	zones []ybaclient.AvailabilityZone) []ybaclient.AvailabilityZone {
 	if len(addZones) == 0 {
 		if len(zones) == 0 {
-			logrus.Fatalln(
-				formatter.Colorize("Atleast one zone is required per region.\n",
-					formatter.RedColor))
+			util.Fatal("Atleast one zone is required per region.")
 		}
 		return zones
 	}
@@ -660,9 +643,7 @@ func addK8sZones(
 		}
 	}
 	if len(zones) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one zone is required per region.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one zone is required per region.")
 	}
 	return zones
 }

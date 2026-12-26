@@ -26,29 +26,24 @@ var updateAzureEARCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		configNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(configNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No encryption at rest config name found to update\n",
-					formatter.RedColor))
+			util.Fatal("No encryption at rest config name found to update")
 		}
 		isIAM, err := cmd.Flags().GetBool("use-managed-identity")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		clientSecret, err := cmd.Flags().GetString("client-secret")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if isIAM && len(clientSecret) > 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("Cannot set both client-secret and use-managed-identity"+
-					"\n", formatter.RedColor))
+			util.Fatal("Cannot set both client-secret and use-managed-identity")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -56,16 +51,16 @@ var updateAzureEARCmd = &cobra.Command{
 
 		configName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		config, err := earutil.GetEARConfig(authAPI, configName, util.AzureEARType)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		azure := config.Azure
 		if azure == nil {
-			logrus.Fatalf("No Azure details found for %s\n", configName)
+			util.Fatal(fmt.Sprintf("No Azure details found for %s", configName))
 		}
 
 		requestBody := make(map[string]interface{})
@@ -74,7 +69,7 @@ var updateAzureEARCmd = &cobra.Command{
 
 		clientID, err := cmd.Flags().GetString("client-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(clientID) {
 			logrus.Debug("Updating Azure Client ID\n")
@@ -84,7 +79,7 @@ var updateAzureEARCmd = &cobra.Command{
 
 		tenantID, err := cmd.Flags().GetString("tenant-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(tenantID) {
 			logrus.Debug("Updating Azure Tenant ID\n")
@@ -94,7 +89,7 @@ var updateAzureEARCmd = &cobra.Command{
 
 		clientSecret, err := cmd.Flags().GetString("client-secret")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(clientSecret) {
 			logrus.Debug("Updating Azure Client Secret\n")
@@ -106,7 +101,7 @@ var updateAzureEARCmd = &cobra.Command{
 		if isIAMFlagSet {
 			isIAM, err := cmd.Flags().GetBool("use-managed-identity")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if isIAM {
 				logrus.Debug("Updating configuration to use Managed Identity\n")
@@ -124,7 +119,7 @@ var updateAzureEARCmd = &cobra.Command{
 				requestBody)
 			return
 		}
-		logrus.Fatal(formatter.Colorize("No fields found to update\n", formatter.RedColor))
+		util.Fatal("No fields found to update")
 
 	},
 }

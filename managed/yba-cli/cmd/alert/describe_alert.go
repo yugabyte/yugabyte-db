@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -28,13 +27,10 @@ var describeAlertCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(uuid) == 0 {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No UUID specified to describe alert\n",
-					formatter.RedColor))
+			util.Fatal("No UUID specified to describe alert")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -43,7 +39,7 @@ var describeAlertCmd = &cobra.Command{
 
 		alertUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		alertRequest := authAPI.GetAlert(alertUUID)
@@ -69,11 +65,7 @@ var describeAlertCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No alerts with UUID: %s found\n", alertUUID),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No alerts with UUID: %s found", alertUUID))
 		}
 
 		alertCtx := formatter.Context{

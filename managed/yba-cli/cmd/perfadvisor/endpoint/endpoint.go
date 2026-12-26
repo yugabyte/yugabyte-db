@@ -7,13 +7,11 @@ package endpoint
 import (
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybav2client "github.com/yugabyte/platform-go-client/v2"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter/perfadvisor"
 )
 
@@ -45,8 +43,7 @@ func listEndpoints(
 ) []ybav2client.PerfAdvisorEndpoint {
 	endpoints, response, err := authAPI.ListPerfAdvisorEndpoints().Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(response, err, "Perf Advisor Endpoint", "List")
-		logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
+		util.FatalHTTPError(response, err, "Perf Advisor Endpoint", "List")
 	}
 	if name == "" {
 		return endpoints
@@ -67,8 +64,7 @@ func findEndpoint(
 ) ybav2client.PerfAdvisorEndpoint {
 	matched := listEndpoints(authAPI, name)
 	if len(matched) < 1 {
-		logrus.Fatalf("%s", formatter.Colorize(
-			"No Perf Advisor endpoint named \""+name+"\" found\n", formatter.RedColor))
+		util.Fatal("No Perf Advisor endpoint named \"" + name + "\" found")
 	}
 	return matched[0]
 }

@@ -7,12 +7,10 @@ package cluster
 import (
 	"fmt"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/universeutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // editReadReplicaClusterCmd represents the universe command
@@ -26,23 +24,22 @@ var editReadReplicaClusterCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to edit\n", formatter.RedColor))
+			util.Fatal("No universe name found to edit")
 		}
 
 		// Validations before upgrade operation
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.EditOperation)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		err = util.ConfirmCommand(
@@ -50,13 +47,13 @@ var editReadReplicaClusterCmd = &cobra.Command{
 				"universe", universeName),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, req, err := editClusterUtil(cmd, util.ReadReplicaCluster)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rEdit, response, err := authAPI.UpdateReadOnlyCluster(universe.GetUniverseUUID()).

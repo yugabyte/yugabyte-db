@@ -24,14 +24,11 @@ func DeleteEARValidation(cmd *cobra.Command) {
 	viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 	configNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if util.IsEmptyString(configNameFlag) {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize(
-				"No encryption at rest config name found to delete\n",
-				formatter.RedColor))
+		util.Fatal("No encryption at rest config name found to delete")
 	}
 	err = util.ConfirmCommand(
 		fmt.Sprintf(
@@ -39,7 +36,7 @@ func DeleteEARValidation(cmd *cobra.Command) {
 			configNameFlag),
 		viper.GetBool("force"))
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 }
 
@@ -50,14 +47,13 @@ func DeleteEARUtil(cmd *cobra.Command, commandCall, earCode string) {
 
 	earNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	var earName string
 	if len(earNameFlag) > 0 {
 		earName = earNameFlag
 	} else {
-		logrus.Fatalln(
-			formatter.Colorize("No configuration name found to delete\n", formatter.RedColor))
+		util.Fatal("No configuration name found to delete")
 	}
 
 	kmsConfigsMap, response, err := authAPI.ListKMSConfigs().Execute()
@@ -74,7 +70,7 @@ func DeleteEARUtil(cmd *cobra.Command, commandCall, earCode string) {
 		for _, kmsConfig := range kmsConfigsMap {
 			k, err := util.ConvertToKMSConfig(kmsConfig)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if strings.Compare(k.Name, earName) == 0 {
 				if earCode != "" {
@@ -92,16 +88,12 @@ func DeleteEARUtil(cmd *cobra.Command, commandCall, earCode string) {
 	if len(r) < 1 {
 		errMessage := ""
 		if util.IsEmptyString(earCode) {
-			errMessage = fmt.Sprintf("No configurations with name: %s found\n", earName)
+			errMessage = fmt.Sprintf("No configurations with name: %s found", earName)
 		} else {
 			errMessage = fmt.Sprintf(
-				"No configurations with name: %s and type: %s found\n", earName, earCode)
+				"No configurations with name: %s and type: %s found", earName, earCode)
 		}
-		logrus.Fatalf(
-			formatter.Colorize(
-				errMessage,
-				formatter.RedColor,
-			))
+		util.Fatal(errMessage)
 	}
 
 	earUUID := r[0].ConfigUUID
@@ -126,7 +118,7 @@ func DeleteEARUtil(cmd *cobra.Command, commandCall, earCode string) {
 				formatter.Colorize(earName, formatter.GreenColor), earUUID))
 			err = authAPI.WaitForTask(rTask.GetTaskUUID(), msg)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		logrus.Infof("The encryption at rest configuration %s (%s) has been deleted\n",

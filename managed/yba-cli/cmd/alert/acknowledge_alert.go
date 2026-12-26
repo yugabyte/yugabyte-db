@@ -27,13 +27,10 @@ var acknowledgeAlertCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(uuid) == 0 {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No UUID specified to acknowledge alert\n",
-					formatter.RedColor))
+			util.Fatal("No UUID specified to acknowledge alert")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -42,7 +39,7 @@ var acknowledgeAlertCmd = &cobra.Command{
 
 		alertUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rAcknowledge, response, err := authAPI.Acknowledge(alertUUID).Execute()

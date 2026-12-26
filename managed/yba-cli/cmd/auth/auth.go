@@ -11,7 +11,6 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 	"golang.org/x/term"
 )
 
@@ -26,7 +25,7 @@ var AuthCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		force, err := cmd.Flags().GetBool("force")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		var apiToken string
 		var data []byte
@@ -37,29 +36,26 @@ var AuthCmd = &cobra.Command{
 			fmt.Print("Enter API Token: ")
 			data, err = term.ReadPassword(int(os.Stdin.Fd()))
 			if err != nil {
-				logrus.Fatalln(
-					formatter.Colorize("Could not read apiToken: "+err.Error()+"\n",
-						formatter.RedColor))
+				util.Fatal("Could not read apiToken: " + err.Error())
 			}
 			apiToken = string(data)
 
 		} else {
 			apiToken, err = cmd.Flags().GetString("apiToken")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		// Validate that apiToken is a valid
 		if util.IsEmptyString(apiToken) {
-			logrus.Fatalln(formatter.Colorize("apiToken cannot be empty.\n",
-				formatter.RedColor))
+			util.Fatal("apiToken cannot be empty.")
 		}
 
-		logrus.Infoln("\n")
+		logrus.Info("\n")
 
 		showToken, err := cmd.Flags().GetBool("show-api-token")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		InitializeAuthenticatedSession(url, apiToken, showToken)

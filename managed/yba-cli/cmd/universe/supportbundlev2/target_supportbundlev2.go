@@ -13,7 +13,6 @@ import (
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/universeutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 type supportBundleV2Target struct {
@@ -33,7 +32,7 @@ func preflightValidateUniverse(cmd *cobra.Command) {
 		return
 	}
 	if _, _, err := universeutil.Validations(cmd, util.SupportBundleOperation); err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 }
 
@@ -42,7 +41,7 @@ func preflightValidateUniverse(cmd *cobra.Command) {
 func shouldPreflightValidate(cmd *cobra.Command) bool {
 	skipValidations, err := cmd.Flags().GetBool("skip-validations")
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if skipValidations {
 		return false
@@ -50,7 +49,7 @@ func shouldPreflightValidate(cmd *cobra.Command) bool {
 
 	universeName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	return !util.IsEmptyString(universeName)
 }

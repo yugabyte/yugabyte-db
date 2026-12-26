@@ -9,10 +9,11 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
+
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
 	easy "github.com/t-tomalak/logrus-easy-formatter"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // setFormatter sets log formatter for logrus
@@ -47,10 +48,7 @@ func SetLogLevel(logLevel string, debug bool) {
 	if logLevel != "" {
 		level, err := logrus.ParseLevel(logLevel)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(
-				fmt.Sprintf("Error Parsing Log level: %s\n", logLevel),
-				formatter.RedColor,
-			))
+			util.Fatal(fmt.Sprintf("Error Parsing Log level: %s", logLevel))
 		}
 		logrus.SetLevel(level)
 	} else {

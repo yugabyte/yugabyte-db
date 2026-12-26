@@ -25,19 +25,17 @@ var deleteHACmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(configUUID) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No config UUID found to delete HA config\n",
-					formatter.RedColor))
+			util.Fatal("No config UUID found to delete HA config")
 		}
 		err = util.ConfirmCommand(
 			fmt.Sprintf("Are you sure you want to delete HA configuration: %s", configUUID),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -45,7 +43,7 @@ var deleteHACmd = &cobra.Command{
 
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		response, err := authAPI.DeleteHAConfig(configUUID).Execute()

@@ -35,7 +35,7 @@ var updateWebhookChannelAlertCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		alerts := channelutil.ListAndFilterAlertChannels(
 			authAPI,
@@ -46,12 +46,7 @@ var updateWebhookChannelAlertCmd = &cobra.Command{
 		)
 
 		if len(alerts) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"No webhook alert channels with name: "+name+" found\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No webhook alert channels with name: " + name + " found")
 		}
 
 		alert := alerts[0]
@@ -61,7 +56,7 @@ var updateWebhookChannelAlertCmd = &cobra.Command{
 
 		newName, err := cmd.Flags().GetString("new-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(newName) {
 			hasUpdates = true
@@ -71,7 +66,7 @@ var updateWebhookChannelAlertCmd = &cobra.Command{
 
 		webhookURL, err := cmd.Flags().GetString("webhook-url")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(webhookURL) {
 			hasUpdates = true
@@ -82,7 +77,7 @@ var updateWebhookChannelAlertCmd = &cobra.Command{
 		if cmd.Flags().Changed("send-resolved-notifications") {
 			sendResolved, err := cmd.Flags().GetBool("send-resolved-notifications")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			hasUpdates = true
 			logrus.Debug("Updating alert channel send resolved notifications\n")
@@ -92,7 +87,7 @@ var updateWebhookChannelAlertCmd = &cobra.Command{
 		httpAuth := params.GetHttpAuth()
 		authType, err := cmd.Flags().GetString("auth-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(authType) {
 			hasUpdates = true
@@ -103,11 +98,11 @@ var updateWebhookChannelAlertCmd = &cobra.Command{
 		if strings.EqualFold(authType, util.BasicHttpAuthType) {
 			username, err := cmd.Flags().GetString("username")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			password, err := cmd.Flags().GetString("password")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if !util.IsEmptyString(username) && !util.IsEmptyString(password) {
 				hasUpdates = true
@@ -115,18 +110,16 @@ var updateWebhookChannelAlertCmd = &cobra.Command{
 				httpAuth.SetUsername(username)
 				httpAuth.SetPassword(password)
 			} else {
-				logrus.Fatal(formatter.Colorize(
-					"No username or password specified to update alert channel\n",
-					formatter.RedColor))
+				util.Fatal("No username or password specified to update alert channel")
 			}
 		} else if strings.EqualFold(authType, util.TokenHttpAuthType) {
 			tokenHeader, err := cmd.Flags().GetString("token-header")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			tokenValue, err := cmd.Flags().GetString("token-value")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if !util.IsEmptyString(tokenHeader) && !util.IsEmptyString(tokenValue) {
 				hasUpdates = true
@@ -134,9 +127,7 @@ var updateWebhookChannelAlertCmd = &cobra.Command{
 				httpAuth.SetTokenHeader(tokenHeader)
 				httpAuth.SetTokenValue(tokenValue)
 			} else {
-				logrus.Fatal(formatter.Colorize(
-					"No token header or value specified to update alert channel\n",
-					formatter.RedColor))
+				util.Fatal("No token header or value specified to update alert channel")
 			}
 		}
 		params.SetHttpAuth(httpAuth)
@@ -157,7 +148,7 @@ var updateWebhookChannelAlertCmd = &cobra.Command{
 				requestBody)
 			return
 		}
-		logrus.Fatal(formatter.Colorize("No fields found to update\n", formatter.RedColor))
+		util.Fatal("No fields found to update")
 	},
 }
 

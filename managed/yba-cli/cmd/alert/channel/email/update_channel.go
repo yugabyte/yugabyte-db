@@ -10,7 +10,6 @@ import (
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/alert/channel/channelutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // updateEmailChannelAlertCmd represents the ear command
@@ -31,7 +30,7 @@ var updateEmailChannelAlertCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		alerts := channelutil.ListAndFilterAlertChannels(
 			authAPI,
@@ -42,12 +41,7 @@ var updateEmailChannelAlertCmd = &cobra.Command{
 		)
 
 		if len(alerts) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"No email alert channels with name: "+name+" found\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No email alert channels with name: " + name + " found")
 		}
 
 		alert := alerts[0]
@@ -58,7 +52,7 @@ var updateEmailChannelAlertCmd = &cobra.Command{
 
 		newName, err := cmd.Flags().GetString("new-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(newName) {
 			hasUpdates = true
@@ -69,7 +63,7 @@ var updateEmailChannelAlertCmd = &cobra.Command{
 		if cmd.Flags().Changed("use-default-rececipients") {
 			defaultRecipients, err := cmd.Flags().GetBool("use-default-rececipients")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			hasUpdates = true
 			logrus.Debug("Updating alert channel default recipients\n")
@@ -80,15 +74,10 @@ var updateEmailChannelAlertCmd = &cobra.Command{
 			if cmd.Flags().Changed("recipients") {
 				recipients, err := cmd.Flags().GetStringArray("recipients")
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				if len(recipients) == 0 {
-					logrus.Fatalf(
-						formatter.Colorize(
-							"Recipients are required when use-default-recipients is false\n",
-							formatter.RedColor,
-						),
-					)
+					util.Fatal("Recipients are required when use-default-recipients is false")
 				}
 				hasUpdates = true
 				logrus.Debug("Updating alert channel recipients\n")
@@ -101,7 +90,7 @@ var updateEmailChannelAlertCmd = &cobra.Command{
 		if cmd.Flags().Changed("use-default-smtp-settings") {
 			defaultSMTPSettings, err := cmd.Flags().GetBool("use-default-smtp-settings")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			hasUpdates = true
 			logrus.Debug("Updating alert channel default SMTP settings\n")
@@ -111,42 +100,32 @@ var updateEmailChannelAlertCmd = &cobra.Command{
 		if !params.GetDefaultSmtpSettings() {
 			emailFrom, err := cmd.Flags().GetString("email-from")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			hasUpdates = true
 			logrus.Debug("Updating alert channel email from\n")
 			smtpData.SetEmailFrom(emailFrom)
 
 			if smtpData.GetEmailFrom() == "" {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"Email from is required when use-default-smtp-settings is false\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("Email from is required when use-default-smtp-settings is false")
 			}
 
 			server, err := cmd.Flags().GetString("smtp-server")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			hasUpdates = true
 			logrus.Debug("Updating alert channel SMTP server\n")
 			smtpData.SetSmtpServer(server)
 
 			if smtpData.GetSmtpServer() == "" {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"SMTP server is required when use-default-smtp-settings is false\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("SMTP server is required when use-default-smtp-settings is false")
 			}
 
 			if cmd.Flags().Changed("smtp-port") {
 				port, err := cmd.Flags().GetInt("smtp-port")
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				hasUpdates = true
 				logrus.Debug("Updating alert channel SMTP port\n")
@@ -156,7 +135,7 @@ var updateEmailChannelAlertCmd = &cobra.Command{
 			if cmd.Flags().Changed("use-ssl") {
 				useSSL, err := cmd.Flags().GetBool("use-ssl")
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				hasUpdates = true
 				logrus.Debug("Updating alert channel use SSL\n")
@@ -167,7 +146,7 @@ var updateEmailChannelAlertCmd = &cobra.Command{
 
 				useTLS, err := cmd.Flags().GetBool("use-tls")
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				hasUpdates = true
 				logrus.Debug("Updating alert channel use TLS\n")
@@ -176,7 +155,7 @@ var updateEmailChannelAlertCmd = &cobra.Command{
 
 			smtpUsername, err := cmd.Flags().GetString("smtp-username")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			hasUpdates = true
 			logrus.Debug("Updating alert channel SMTP username\n")
@@ -184,7 +163,7 @@ var updateEmailChannelAlertCmd = &cobra.Command{
 
 			smtpPassword, err := cmd.Flags().GetString("smtp-password")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			hasUpdates = true
 			logrus.Debug("Updating alert channel SMTP password\n")
@@ -211,7 +190,7 @@ var updateEmailChannelAlertCmd = &cobra.Command{
 				requestBody)
 			return
 		}
-		logrus.Fatal(formatter.Colorize("No fields found to update\n", formatter.RedColor))
+		util.Fatal("No fields found to update")
 	},
 }
 

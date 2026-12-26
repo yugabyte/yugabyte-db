@@ -170,9 +170,10 @@ the release notes does not make a change safe.
   error, so its caller can fall back or add context, returns
   `util.ErrorFromHTTPResponse(resp, err, entity, operation)`. Printing the raw `err` or response
   body is a finding.
-- Other failures use `logrus.Fatalf` with `formatter.Colorize(..., formatter.RedColor)`. An API
-  error swallowed into a success message, or a `return` after a failed call that exits 0, is a
-  finding.
+- Other failures end with `util.FatalErr(err)` or `util.Fatal(msg)`. They print in red, end the
+  line, and keep the call site in `--debug` output; a new `logrus.Fatal(formatter.Colorize(...))`
+  is a finding. An API error swallowed into a success message, or a `return` after a failed call
+  that exits 0, is a finding.
 - No unchecked type assertion on `map[string]interface{}` data from the server. A missing key
   panics; use `v, ok := ...` and treat a missing key as unset.
 - A secret (password, token, secret ID, kubeconfig, webhook URL, API key) is never printed in
@@ -214,8 +215,8 @@ the release notes does not make a change safe.
   `MarkFlagRequired`. A flag that is required only in some cases is `[Optional]` and names the
   case in green: `formatter.Colorize("Required when <case>", formatter.GreenColor)`. Flags that
   must be given together use `MarkFlagsRequiredTogether`.
-- **Messages end with `\n`.** Every `logrus.Fatalf` and `logrus.Infof` message ends with a newline,
-  or the next output or shell prompt runs onto the same line. Errors are red
+- **Messages end with `\n`.** Every `logrus.Info` message ends with a newline, or the next output
+  or shell prompt runs onto the same line; `util.Fatal` adds it for you. Errors are red
   (`formatter.RedColor`); the object name in a success message is green
   (`formatter.GreenColor`).
 - **Output goes through `internal/formatter`.** `list`, `describe` and the result of a create or
@@ -224,9 +225,9 @@ the release notes does not make a change safe.
 
 ## Tests
 
-- `make test` in `managed/yba-cli` is an empty target and runs nothing. Run
-  `go test -vet=off ./...`: plain `go test` fails on vet's printf check for the existing
-  `logrus.Fatalf(formatter.Colorize(...))` calls, before any test runs.
+- `make test` in `managed/yba-cli` is an empty target and runs nothing. Run `go test ./...`.
+- PR lint runs `go vet ./...` and fails on any vet error; `make vet` runs it locally. Never pass
+  a message built at runtime as a format string.
 - Every fix to an update or edit command adds a round-trip test: read the object, run the
   command with one flag, read it again, and check that every field the flag does not name is
   unchanged. Use a fixture whose optional fields hold non-default values (custom ports,

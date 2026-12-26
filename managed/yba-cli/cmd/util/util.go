@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -178,7 +179,7 @@ func IsEmptyString(s string) bool {
 // or logs a fatal error with the provided message
 func CheckAndDereference[T any](ptr *T, errorMsg string) T {
 	if ptr == nil {
-		logrus.Fatalln(formatter.Colorize(errorMsg+"\n", formatter.RedColor))
+		Fatal(errorMsg)
 	}
 	return *ptr
 }
@@ -186,7 +187,7 @@ func CheckAndDereference[T any](ptr *T, errorMsg string) T {
 // CheckAndAppend checks if a pointer is nil, and if not, dereferences and appends to slice
 func CheckAndAppend[T any](slice []T, ptr *T, errorMsg string) []T {
 	if ptr == nil {
-		logrus.Fatalln(formatter.Colorize(errorMsg+"\n", formatter.RedColor))
+		Fatal(errorMsg)
 	}
 	return append(slice, *ptr)
 }
@@ -262,8 +263,35 @@ func ErrorFromHTTPResponse(resp *http.Response, apiError error, entityName,
 
 // FatalHTTPError logs a fatal error with HTTP response details
 func FatalHTTPError(resp *http.Response, apiError error, entityName, operation string) {
-	errMessage := ErrorFromHTTPResponse(resp, apiError, entityName, operation)
-	logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
+	fatal(ErrorFromHTTPResponse(resp, apiError, entityName, operation).Error())
+}
+
+// Fatal prints msg in red, ends the line and exits.
+func Fatal(msg string) {
+	fatal(msg)
+}
+
+// FatalErr prints err in red, ends the line and exits.
+func FatalErr(err error) {
+	fatal(err.Error())
+}
+
+// fatal must be called directly by the exported helpers: with --debug, logrus reports this
+// file as the caller, so the "site" field names the helper's caller instead.
+func fatal(msg string) {
+	entry := logrus.NewEntry(logrus.StandardLogger())
+	if logrus.StandardLogger().ReportCaller {
+		if _, file, line, ok := runtime.Caller(2); ok {
+			entry = entry.WithField("site", fmt.Sprintf("%s:%d", filepath.Base(file), line))
+		}
+	}
+	// The default and --debug text formatters end the line themselves, and quote msg when stderr
+	// is not a terminal, so a kept "\n" would print as a blank line or as literal "\n".
+	msg = strings.TrimRight(msg, "\n")
+	if _, quoted := logrus.StandardLogger().Formatter.(*logrus.TextFormatter); !quoted {
+		msg += "\n"
+	}
+	entry.Fatal(formatter.Colorize(msg, formatter.RedColor))
 }
 
 // ErrorFromResponseBody is a function to extract error interfaces into string
@@ -410,25 +438,19 @@ func YAMLtoString(filePath string) string {
 	logrus.Debug("YAML File Path: ", filePath)
 	yamlContent, err := os.ReadFile(filePath)
 	if err != nil {
-		logrus.Fatalf(
-			formatter.Colorize("Error reading YAML file: "+err.Error()+"\n",
-				formatter.RedColor))
+		Fatal("Error reading YAML file: " + err.Error())
 	}
 	var data yaml.MapSlice
 
 	// Unmarshal the YAML content into the map
 	err = yaml.Unmarshal(yamlContent, &data)
 	if err != nil {
-		logrus.Fatalf(
-			formatter.Colorize("Error unmarshalling YAML file: "+err.Error()+"\n",
-				formatter.RedColor))
+		Fatal("Error unmarshalling YAML file: " + err.Error())
 	}
 
 	contentBytes, err := yaml.Marshal(data)
 	if err != nil {
-		logrus.Fatalf(
-			formatter.Colorize("Error marshalling YAML file: "+err.Error()+"\n",
-				formatter.RedColor))
+		Fatal("Error marshalling YAML file: " + err.Error())
 	}
 	return string(contentBytes)
 }
@@ -442,19 +464,19 @@ func StringToYAMLFile(contentString string, filePath string, perms fs.FileMode) 
 	// Unmarshal the YAML string into MapSlice
 	err := yaml.Unmarshal([]byte(contentString), &data)
 	if err != nil {
-		return false, fmt.Errorf("Error unmarshalling YAML string: " + err.Error())
+		return false, fmt.Errorf("Error unmarshalling YAML string: %w", err)
 	}
 
 	// Marshal it again to ensure proper formatting (optional)
 	contentBytes, err := yaml.Marshal(data)
 	if err != nil {
-		return false, fmt.Errorf("Error marshalling YAML string: " + err.Error())
+		return false, fmt.Errorf("Error marshalling YAML string: %w", err)
 	}
 
 	// Write YAML content to file
 	err = os.WriteFile(filePath, contentBytes, perms)
 	if err != nil {
-		return false, fmt.Errorf("Error writing YAML to file: " + err.Error())
+		return false, fmt.Errorf("Error writing YAML to file: %w", err)
 	}
 
 	return true, nil
@@ -545,12 +567,10 @@ func FromEpochMilli(millis int64) time.Time {
 func MustGetFlagString(cmd *cobra.Command, name string) string {
 	value, err := cmd.Flags().GetString(name)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Error getting flag '%s': %s\n", name, err), formatter.RedColor))
+		Fatal(fmt.Sprintf("Error getting flag '%s': %s", name, err))
 	}
 	if IsEmptyString(value) {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Flag '%s' is required\n", name), formatter.RedColor))
+		Fatal(fmt.Sprintf("Flag '%s' is required", name))
 	}
 	return value
 }
@@ -559,8 +579,7 @@ func MustGetFlagString(cmd *cobra.Command, name string) string {
 func MustGetFlagInt64(cmd *cobra.Command, name string) int64 {
 	value, err := cmd.Flags().GetInt64(name)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Error getting flag '%s': %s\n", name, err), formatter.RedColor))
+		Fatal(fmt.Sprintf("Error getting flag '%s': %s", name, err))
 	}
 	return value
 }
@@ -569,8 +588,7 @@ func MustGetFlagInt64(cmd *cobra.Command, name string) int64 {
 func MustGetFlagInt32(cmd *cobra.Command, name string) int32 {
 	value, err := cmd.Flags().GetInt32(name)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Error getting flag '%s': %s\n", name, err), formatter.RedColor))
+		Fatal(fmt.Sprintf("Error getting flag '%s': %s", name, err))
 	}
 	return value
 }
@@ -579,8 +597,7 @@ func MustGetFlagInt32(cmd *cobra.Command, name string) int32 {
 func MustGetFlagInt(cmd *cobra.Command, name string) int {
 	value, err := cmd.Flags().GetInt(name)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Error getting flag '%s': %s\n", name, err), formatter.RedColor))
+		Fatal(fmt.Sprintf("Error getting flag '%s': %s", name, err))
 	}
 	return value
 }
@@ -589,8 +606,7 @@ func MustGetFlagInt(cmd *cobra.Command, name string) int {
 func MustGetFlagBool(cmd *cobra.Command, name string) bool {
 	value, err := cmd.Flags().GetBool(name)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Error getting flag '%s': %s\n", name, err), formatter.RedColor))
+		Fatal(fmt.Sprintf("Error getting flag '%s': %s", name, err))
 	}
 	return value
 }
@@ -599,13 +615,11 @@ func MustGetFlagBool(cmd *cobra.Command, name string) bool {
 func MustGetFlagStringSlice(cmd *cobra.Command, name string) []string {
 	value, err := cmd.Flags().GetStringSlice(name)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Error getting flag '%s': %s\n", name, err), formatter.RedColor))
+		Fatal(fmt.Sprintf("Error getting flag '%s': %s", name, err))
 	}
 	// Check if the slice is empty
 	if len(value) == 0 {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Flag '%s' is required\n", name), formatter.RedColor))
+		Fatal(fmt.Sprintf("Flag '%s' is required", name))
 	}
 	return value
 }
@@ -615,13 +629,11 @@ func MustGetFlagStringSlice(cmd *cobra.Command, name string) []string {
 func MustGetStringArray(cmd *cobra.Command, name string) []string {
 	value, err := cmd.Flags().GetStringArray(name)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Error getting flag '%s': %s\n", name, err), formatter.RedColor))
+		Fatal(fmt.Sprintf("Error getting flag '%s': %s", name, err))
 	}
 	// Check if the array is empty
 	if len(value) == 0 {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Flag '%s' is required\n", name), formatter.RedColor))
+		Fatal(fmt.Sprintf("Flag '%s' is required", name))
 	}
 	return value
 }
@@ -631,8 +643,7 @@ func MustGetStringArray(cmd *cobra.Command, name string) []string {
 func MaybeGetFlagString(cmd *cobra.Command, name string) string {
 	value, err := cmd.Flags().GetString(name)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Error getting flag '%s': %s\n", name, err), formatter.RedColor))
+		Fatal(fmt.Sprintf("Error getting flag '%s': %s", name, err))
 	}
 	return value
 }
@@ -657,8 +668,7 @@ func MaybeSetFlagString(cmd *cobra.Command, name string, target *string) {
 func MaybeGetFlagStringSlice(cmd *cobra.Command, name string) []string {
 	value, err := cmd.Flags().GetStringSlice(name)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Error getting flag '%s': %s\n", name, err), formatter.RedColor))
+		Fatal(fmt.Sprintf("Error getting flag '%s': %s", name, err))
 	}
 	return value
 }
@@ -667,18 +677,14 @@ func MaybeGetFlagStringSlice(cmd *cobra.Command, name string) []string {
 func MaybeGetFlagStringArray(cmd *cobra.Command, name string) []string {
 	value, err := cmd.Flags().GetStringArray(name)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Error getting flag '%s': %s\n", name, err), formatter.RedColor))
+		Fatal(fmt.Sprintf("Error getting flag '%s': %s", name, err))
 	}
 	return value
 }
 
 // MissingKeyFromStringDeclaration for complex structures in flags
 func MissingKeyFromStringDeclaration(key, flag string) {
-	logrus.Fatalln(
-		formatter.Colorize(
-			fmt.Sprintf("%s not specified in %s.\n", key, flag),
-			formatter.RedColor))
+	Fatal(fmt.Sprintf("%s not specified in %s.", key, flag))
 }
 
 // GetCLIConfigDirectoryPath returns the CLI config directory path

@@ -40,37 +40,30 @@ yba universe file-collection create --name <universe-name> \
 
 		filePaths, err := cmd.Flags().GetString("file-paths")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		dirPaths, err := cmd.Flags().GetString("directory-paths")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(filePaths) && util.IsEmptyString(dirPaths) {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"At least one of --file-paths or --directory-paths is required\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("At least one of --file-paths or --directory-paths is required")
 		}
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.FileCollectionOperation)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.FileCollectionOperation)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universe.GetName()
@@ -78,7 +71,7 @@ yba universe file-collection create --name <universe-name> \
 
 		filePathsStr, err := cmd.Flags().GetString("file-paths")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var filePaths []string
@@ -93,7 +86,7 @@ yba universe file-collection create --name <universe-name> \
 
 		dirPathsStr, err := cmd.Flags().GetString("directory-paths")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var dirPaths []string
@@ -117,7 +110,7 @@ yba universe file-collection create --name <universe-name> \
 
 		maxDepth, err := cmd.Flags().GetInt32("max-depth")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if cmd.Flags().Changed("max-depth") {
 			options.SetMaxDepth(maxDepth)
@@ -125,7 +118,7 @@ yba universe file-collection create --name <universe-name> \
 
 		maxFileSize, err := cmd.Flags().GetInt64("max-file-size-bytes")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if cmd.Flags().Changed("max-file-size-bytes") {
 			options.SetMaxFileSizeBytes(maxFileSize)
@@ -133,7 +126,7 @@ yba universe file-collection create --name <universe-name> \
 
 		maxTotalSize, err := cmd.Flags().GetInt64("max-total-size-bytes")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if cmd.Flags().Changed("max-total-size-bytes") {
 			options.SetMaxTotalSizeBytes(maxTotalSize)
@@ -141,7 +134,7 @@ yba universe file-collection create --name <universe-name> \
 
 		timeoutSecs, err := cmd.Flags().GetInt64("timeout-secs")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if cmd.Flags().Changed("timeout-secs") {
 			options.SetTimeoutSecs(timeoutSecs)
@@ -149,7 +142,7 @@ yba universe file-collection create --name <universe-name> \
 
 		linuxUser, err := cmd.Flags().GetString("linux-user")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if linuxUser != "" {
 			options.SetLinuxUser(linuxUser)
@@ -159,15 +152,15 @@ yba universe file-collection create --name <universe-name> \
 
 		nodeNamesStr, err := cmd.Flags().GetString("node-names")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		mastersOnly, err := cmd.Flags().GetBool("masters-only")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		tserversOnly, err := cmd.Flags().GetBool("tservers-only")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		hasNodeSelection := !util.IsEmptyString(nodeNamesStr) || mastersOnly || tserversOnly
@@ -209,7 +202,7 @@ yba universe file-collection create --name <universe-name> \
 
 		if util.IsEmptyString(collectionUUID) {
 			if !(ctx.Format.IsJSON() || ctx.Format.IsPrettyJSON()) {
-				logrus.Warnf(
+				logrus.Warn(
 					formatter.Colorize(
 						fmt.Sprintf(
 							"No files were collected from universe %s (%s); "+
@@ -226,19 +219,14 @@ yba universe file-collection create --name <universe-name> \
 
 				totalFailed := summary.GetTotalFilesFailed()
 				totalSkipped := summary.GetTotalFilesSkipped()
-				logrus.Fatalf(
-					formatter.Colorize(
-						fmt.Sprintf(
-							"File collection produced no downloadable archive "+
-								"(files failed: %d, files skipped: %d). "+
-								"Verify --file-paths exist on the nodes and raise "+
-								"--max-file-size-bytes / --max-total-size-bytes as needed.\n",
-							totalFailed,
-							totalSkipped,
-						),
-						formatter.RedColor,
-					),
-				)
+				util.Fatal(fmt.Sprintf(
+					"File collection produced no downloadable archive "+
+						"(files failed: %d, files skipped: %d). "+
+						"Verify --file-paths exist on the nodes and raise "+
+						"--max-file-size-bytes / --max-total-size-bytes as needed.\n",
+					totalFailed,
+					totalSkipped,
+				))
 			}
 		}
 

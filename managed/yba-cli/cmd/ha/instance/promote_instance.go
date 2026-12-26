@@ -23,42 +23,27 @@ var promoteHAInstanceCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		instanceUUID, err := cmd.Flags().GetString("instance-uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		backupFile, err := cmd.Flags().GetString("backup-file")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(configUUID) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Config UUID is required to promote HA instance\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Config UUID is required to promote HA instance")
 		}
 		if util.IsEmptyString(instanceUUID) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Instance UUID is required to promote HA instance\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Instance UUID is required to promote HA instance")
 		}
 		if util.IsEmptyString(backupFile) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Backup file is required to promote HA instance\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Backup file is required to promote HA instance")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -66,23 +51,23 @@ var promoteHAInstanceCmd = &cobra.Command{
 
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		instanceUUID, err := cmd.Flags().GetString("instance-uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		backupFile, err := cmd.Flags().GetString("backup-file")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		curLeader, err := cmd.Flags().GetString("current-leader")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		isForcePromote, err := cmd.Flags().GetBool("force")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		formData := ybaclient.RestorePlatformBackupFormData{
 			BackupFile: backupFile,

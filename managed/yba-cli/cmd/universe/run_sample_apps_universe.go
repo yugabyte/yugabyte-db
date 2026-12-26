@@ -24,14 +24,11 @@ var runSampleAppsUniverseCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		universeNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeNameFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No universe name found to run sample apps\n",
-					formatter.RedColor))
+			util.Fatal("No universe name found to run sample apps")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -47,19 +44,11 @@ var runSampleAppsUniverseCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No universes with name: %s found\n", universeName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No universes with name: %s found", universeName))
 		}
 
 		if len(r) > 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("Multiple universes with name: %s found\n", universeName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("Multiple universes with name: %s found", universeName))
 
 		}
 
@@ -67,11 +56,7 @@ var runSampleAppsUniverseCmd = &cobra.Command{
 		details := universe.GetUniverseDetails()
 		clusters := details.GetClusters()
 		if len(clusters) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No clusters found in universe: %s\n", universeName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No clusters found in universe: %s", universeName))
 
 		}
 
@@ -83,11 +68,7 @@ var runSampleAppsUniverseCmd = &cobra.Command{
 		nodes := details.GetNodeDetailsSet()
 
 		if len(nodes) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No nodes found in universe: %s\n", universeName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No nodes found in universe: %s", universeName))
 		}
 
 		nodeList := ""
@@ -114,7 +95,7 @@ var runSampleAppsUniverseCmd = &cobra.Command{
 
 		workload, err := cmd.Flags().GetString("workload")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		sampleAppCommand := ""
 		app := util.GetAppTypeByCode(workload)

@@ -27,7 +27,7 @@ var deleteEndpointCmd = &cobra.Command{
 			"Are you sure you want to delete the Perf Advisor endpoint "+name,
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatalf("%s", formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -39,9 +39,8 @@ var deleteEndpointCmd = &cobra.Command{
 		response, err := authAPI.
 			DeletePerfAdvisorEndpoint(existing.GetInfo().Uuid).Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(
+			util.FatalHTTPError(
 				response, err, "Perf Advisor Endpoint", "Delete")
-			logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
 		}
 
 		logrus.Infof("Deleted Perf Advisor endpoint %s\n",

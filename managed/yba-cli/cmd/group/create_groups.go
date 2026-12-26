@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
@@ -25,15 +24,10 @@ var CreateGroupCmd = &cobra.Command{
 		groupName := util.MustGetFlagString(cmd, "name")
 		authCode := strings.ToUpper(util.MustGetFlagString(cmd, "auth-code"))
 		if authCode != util.LDAPGroupMappingType && authCode != util.OIDCGroupMappingType {
-			logrus.Fatalln(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"Authentication code provided %s is not supported. Accepted values - LDAP/OIDC",
-						authCode,
-					),
-					formatter.RedColor,
-				),
-			)
+			util.Fatal(fmt.Sprintf(
+				"Authentication code provided %s is not supported. Accepted values - LDAP/OIDC",
+				authCode,
+			))
 		}
 		roles := util.MustGetStringArray(cmd, "role-resource-definition")
 		CreateGroupUtil(cmd, groupName, roles, authCode)

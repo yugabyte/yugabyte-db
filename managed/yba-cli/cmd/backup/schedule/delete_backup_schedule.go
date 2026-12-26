@@ -29,18 +29,17 @@ var deleteBackupScheduleCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		scheduleName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(scheduleName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No backup schedule name found to delete\n", formatter.RedColor))
+			util.Fatal("No backup schedule name found to delete")
 		}
 		err = util.ConfirmCommand(
 			fmt.Sprintf("Are you sure you want to delete %s: %s", "Backup Schedule", scheduleName),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -48,7 +47,7 @@ var deleteBackupScheduleCmd = &cobra.Command{
 
 		scheduleName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		scheduleListRequest := authAPI.ListBackupSchedules()
 
@@ -62,7 +61,7 @@ var deleteBackupScheduleCmd = &cobra.Command{
 
 		universeName, err := cmd.Flags().GetString("universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(universeName) {
 			universeListRequest := authAPI.ListUniverses()
@@ -73,11 +72,7 @@ var deleteBackupScheduleCmd = &cobra.Command{
 				util.FatalHTTPError(response, err, "Backup Schedule", "Delete - Get Universe")
 			}
 			if len(r) < 1 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						fmt.Sprintf("No universes with name: %s found\n", universeName),
-						formatter.RedColor,
-					))
+				util.Fatal(fmt.Sprintf("No universes with name: %s found", universeName))
 			}
 			scheduleAPIFilter.SetUniverseUUIDList([]string{r[0].GetUniverseUUID()})
 		}
@@ -103,11 +98,7 @@ var deleteBackupScheduleCmd = &cobra.Command{
 
 			// Check if backups found
 			if len(r.GetEntities()) < 1 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						fmt.Sprintf("No schedules with name: %s found\n", scheduleName),
-						formatter.RedColor,
-					))
+				util.Fatal(fmt.Sprintf("No schedules with name: %s found", scheduleName))
 
 			}
 
@@ -133,11 +124,7 @@ var deleteBackupScheduleCmd = &cobra.Command{
 		}
 
 		if len(scheduleUUID) == 0 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No schedules with name: %s found\n", scheduleName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No schedules with name: %s found", scheduleName))
 		}
 
 		deleteScheduleRequest := authAPI.DeleteBackupSchedule(scheduleUUID)
@@ -152,12 +139,9 @@ var deleteBackupScheduleCmd = &cobra.Command{
 				formatter.Colorize(scheduleName, formatter.GreenColor), scheduleUUID))
 
 		} else {
-			logrus.Errorf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"An error occurred while deleting schedule %s (%s)\n",
-						formatter.Colorize(scheduleName, formatter.GreenColor), scheduleUUID),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while deleting schedule %s (%s)",
+				formatter.Colorize(scheduleName, formatter.GreenColor), scheduleUUID))
 		}
 	},
 }

@@ -34,33 +34,26 @@ var createSupportBundleUniverseCmd = &cobra.Command{
 		_ = util.MustGetFlagString(cmd, "name")
 		components, err := cmd.Flags().GetString("components")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if components == "" {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"List of components is required to create support bundle\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("List of components is required to create support bundle")
 		}
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.SupportBundleOperation)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.SupportBundleOperation)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		supportbundle.Universe = universe
@@ -70,7 +63,7 @@ var createSupportBundleUniverseCmd = &cobra.Command{
 
 		componentsString, err := cmd.Flags().GetString("components")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		componentsString = strings.Trim(componentsString, " ")
 		components := strings.Split(componentsString, ",")
@@ -81,53 +74,51 @@ var createSupportBundleUniverseCmd = &cobra.Command{
 
 		startTimeString, err := cmd.Flags().GetString("start-time")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		startTime, err := time.Parse(time.RFC3339, startTimeString)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		endTimeString, err := cmd.Flags().GetString("end-time")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		endTime, err := time.Parse(time.RFC3339, endTimeString)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if endTime.Before(startTime) {
-			logrus.Fatalf(
-				formatter.Colorize("End time must be after start time\n", formatter.RedColor),
-			)
+			util.Fatal("End time must be after start time")
 		}
 
 		maxRecentCores, err := cmd.Flags().GetInt("max-recent-cores")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		maxCoreFileSize, err := cmd.Flags().GetInt64("max-core-file-size")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		promStartTimeString, err := cmd.Flags().GetString("prom-dump-start-time")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		promEndTimeString, err := cmd.Flags().GetString("prom-dump-end-time")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		promMetricTypesString, err := cmd.Flags().GetString("prom-metric-types")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		promMetricTypes := make([]string, 0)
 		if promMetricTypesString != "" {
@@ -139,12 +130,7 @@ var createSupportBundleUniverseCmd = &cobra.Command{
 					metricType != "platform" && metricType != "prometheus" &&
 					metricType != "tserver_export" && metricType != "cql_export" &&
 					metricType != "ysql_export" {
-					logrus.Fatalf(
-						formatter.Colorize(
-							"Invalid prometheus metric type: "+metricType+"\n",
-							formatter.RedColor,
-						),
-					)
+					util.Fatal("Invalid prometheus metric type: " + metricType)
 				} else {
 					metricType = strings.ToUpper(metricType)
 					promMetricTypes[i] = metricType
@@ -156,17 +142,17 @@ var createSupportBundleUniverseCmd = &cobra.Command{
 
 		promQueriesString, err := cmd.Flags().GetString("prom-queries")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(promQueriesString) {
 			filePath, err := cmd.Flags().GetString("prom-queries-file-path")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if !util.IsEmptyString(filePath) {
 				fileByte, err := os.ReadFile(filePath)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				promQueriesString = string(fileByte)
 			}
@@ -175,10 +161,7 @@ var createSupportBundleUniverseCmd = &cobra.Command{
 		if !util.IsEmptyString(promQueriesString) {
 			err = json.Unmarshal([]byte(promQueriesString), &promQueriesMap)
 			if err != nil {
-				logrus.Fatal(
-					formatter.Colorize(
-						"Error unmarshaling prometheus queries: "+err.Error()+"\n",
-						formatter.RedColor))
+				util.Fatal("Error unmarshaling prometheus queries: " + err.Error())
 			}
 		} else {
 			promQueriesMap = make(map[string]string, 0)
@@ -197,7 +180,7 @@ var createSupportBundleUniverseCmd = &cobra.Command{
 		if promStartTimeString != "" {
 			promStartTime, err := time.Parse(time.RFC3339, promStartTimeString)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			requestBody.SetPromDumpStartDate(promStartTime)
 		} else {
@@ -206,7 +189,7 @@ var createSupportBundleUniverseCmd = &cobra.Command{
 		if promEndTimeString != "" {
 			promEndTime, err := time.Parse(time.RFC3339, promEndTimeString)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			requestBody.SetPromDumpEndDate(promEndTime)
 		} else {
@@ -243,7 +226,7 @@ var createSupportBundleUniverseCmd = &cobra.Command{
 				)
 				err = authAPI.WaitForTask(taskUUID, msg)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			logrus.Infof("The support bundle %s for universe %s (%s) has been created\n",

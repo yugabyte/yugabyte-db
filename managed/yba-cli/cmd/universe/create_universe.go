@@ -49,7 +49,7 @@ var createUniverseCmd = &cobra.Command{
 
 		config, err := cmd.Flags().GetString("config-template")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		initializeViper(config)
 
@@ -58,14 +58,9 @@ var createUniverseCmd = &cobra.Command{
 		// an unencrypted universe.
 		for _, key := range []string{"enable-volume-encryption", "kms-config"} {
 			if v1.IsSet(key) {
-				logrus.Fatalln(
-					formatter.Colorize(
-						fmt.Sprintf("%s is no longer supported, use "+
-							"encryption-at-rest-kms-config or "+
-							"cloud-volume-encryption-kms-config (AWS only) instead\n", key),
-						formatter.RedColor,
-					),
-				)
+				util.Fatal(fmt.Sprintf("%s is no longer supported, use "+
+					"encryption-at-rest-kms-config or "+
+					"cloud-volume-encryption-kms-config (AWS only) instead\n", key))
 			}
 		}
 
@@ -73,19 +68,13 @@ var createUniverseCmd = &cobra.Command{
 
 		if util.IsEmptyString(universeName) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to create\n", formatter.RedColor))
+			util.Fatal("No universe name found to create")
 		}
 
 		providerCode := v1.GetString("provider-code")
 		if util.IsEmptyString(providerCode) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No provider code found to create universe\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No provider code found to create universe")
 		}
 
 		getProviderType()
@@ -95,12 +84,8 @@ var createUniverseCmd = &cobra.Command{
 
 			if !specialCharsRegex.MatchString(universeName) {
 				cmd.Help()
-				logrus.Fatalln(
-					formatter.Colorize(
-						"Name can only contain lowercase letters, numbers and hyphens in GCP or Kubernetes universes\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("Name can only contain lowercase letters, numbers and hyphens " +
+					"in GCP or Kubernetes universes")
 			}
 		}
 	},
@@ -110,7 +95,7 @@ var createUniverseCmd = &cobra.Command{
 
 		config, err := cmd.Flags().GetString("config-template")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		initializeViper(config)
@@ -119,14 +104,13 @@ var createUniverseCmd = &cobra.Command{
 
 		allowed, version, err := authAPI.UniverseYBAVersionCheck()
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if !allowed {
-			logrus.Fatalf(formatter.Colorize(
-				fmt.Sprintf("Creating universes below version %s (or on restricted"+
-					" versions) is not supported, currently on %s\n", util.YBAAllowUniverseMinVersion,
-					version), formatter.RedColor))
+			util.Fatal(fmt.Sprintf("Creating universes below version %s (or on restricted"+
+				" versions) is not supported, currently on %s\n", util.YBAAllowUniverseMinVersion,
+				version))
 		}
 
 		enableYbc := true
@@ -151,12 +135,9 @@ var createUniverseCmd = &cobra.Command{
 				}
 			}
 			if len(clientRootCACertUUID) == 0 {
-				logrus.Fatalf(formatter.Colorize(
-					fmt.Sprintf(
-						"Client root certificate %s not found\n",
-						clientRootCA,
-					),
-					formatter.RedColor,
+				util.Fatal(fmt.Sprintf(
+					"Client root certificate %s not found",
+					clientRootCA,
 				))
 			}
 		}
@@ -176,8 +157,7 @@ var createUniverseCmd = &cobra.Command{
 				}
 			}
 			if len(rootCACertUUID) == 0 {
-				logrus.Fatalf(formatter.Colorize(
-					fmt.Sprintf("Root certificate %s not found\n", rootCA), formatter.RedColor))
+				util.Fatal(fmt.Sprintf("Root certificate %s not found", rootCA))
 			}
 		}
 
@@ -196,9 +176,7 @@ var createUniverseCmd = &cobra.Command{
 			rootCACertUUID == clientRootCACertUUID
 		if !rootAndClientRootCASame &&
 			providerType == util.K8sProviderType {
-			logrus.Fatalf(formatter.Colorize(
-				"Kubernetes universes need the same --root-ca and --client-root-ca\n",
-				formatter.RedColor))
+			util.Fatal("Kubernetes universes need the same --root-ca and --client-root-ca")
 		}
 
 		opType := buildKMSConfigs(authAPI)
@@ -213,7 +191,7 @@ var createUniverseCmd = &cobra.Command{
 
 		clusters, err := buildClusters(authAPI, universeName)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		requestBody := ybaclient.UniverseConfigureTaskParams{
@@ -255,7 +233,7 @@ var createUniverseCmd = &cobra.Command{
 					formatter.Colorize(universeName, formatter.GreenColor), universeUUID))
 				err = authAPI.WaitForTask(taskUUID, msg)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			logrus.Infof("The universe %s (%s) has been created\n",
@@ -711,7 +689,7 @@ func initializeViper(config string) {
 		v1.SetConfigFile(config)
 		err = v1.ReadInConfig()
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		logrus.Info("Creating universe using config file: " + config + "\n")
 	}

@@ -7,7 +7,6 @@ package ha
 import (
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
@@ -31,9 +30,7 @@ var describeHACmd = &cobra.Command{
 		}
 
 		if haConfig == nil {
-			logrus.Fatalf(
-				formatter.Colorize("No HA config exists\n", formatter.RedColor),
-			)
+			util.Fatal("No HA config exists")
 		}
 
 		haCtx := formatter.Context{

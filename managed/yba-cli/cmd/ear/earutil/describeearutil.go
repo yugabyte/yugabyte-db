@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
@@ -22,14 +21,11 @@ import (
 func DescribeEARValidation(cmd *cobra.Command) {
 	configNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if util.IsEmptyString(configNameFlag) {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize(
-				"No encryption at rest config name found to describe\n",
-				formatter.RedColor))
+		util.Fatal("No encryption at rest config name found to describe")
 	}
 }
 
@@ -40,14 +36,13 @@ func DescribeEARUtil(cmd *cobra.Command, commandCall, earCode string) {
 
 	earNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	var earName string
 	if len(earNameFlag) > 0 {
 		earName = earNameFlag
 	} else {
-		logrus.Fatalln(
-			formatter.Colorize("No configuration name found to describe\n", formatter.RedColor))
+		util.Fatal("No configuration name found to describe")
 	}
 
 	kmsConfigsMap, response, err := authAPI.ListKMSConfigs().Execute()
@@ -64,7 +59,7 @@ func DescribeEARUtil(cmd *cobra.Command, commandCall, earCode string) {
 		for _, kmsConfig := range kmsConfigsMap {
 			k, err := util.ConvertToKMSConfig(kmsConfig)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if strings.Compare(k.Name, earName) == 0 {
 				if earCode != "" {
@@ -89,11 +84,7 @@ func DescribeEARUtil(cmd *cobra.Command, commandCall, earCode string) {
 	}
 
 	if len(r) < 1 {
-		logrus.Fatalf(
-			formatter.Colorize(
-				fmt.Sprintf("No configurations with name: %s found\n", earName),
-				formatter.RedColor,
-			))
+		util.Fatal(fmt.Sprintf("No configurations with name: %s found", earName))
 	}
 
 	earCtx := formatter.Context{

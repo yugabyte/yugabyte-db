@@ -36,7 +36,7 @@ yba universe support-bundlev2 download --uuid <support-bundle-uuid> --path /tmp`
 	Run: func(cmd *cobra.Command, args []string) {
 		target, err := resolveSupportBundleV2Target(cmd)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		bundleUUID := util.MustGetFlagString(cmd, "uuid")
@@ -46,20 +46,14 @@ yba universe support-bundlev2 download --uuid <support-bundle-uuid> --path /tmp`
 			util.FatalHTTPError(response, err, "Universe: Support Bundle v2", "Get")
 		}
 		if bundle.GetBundleUUID() == "" {
-			logrus.Fatal(formatter.Colorize(
-				fmt.Sprintf("No support bundle with uuid %s found\n", bundleUUID),
-				formatter.RedColor,
-			))
+			util.Fatal(fmt.Sprintf("No support bundle with uuid %s found", bundleUUID))
 		}
 		if !strings.EqualFold(bundle.GetStatus(), util.SuccessSupportBundleState) {
-			logrus.Fatal(formatter.Colorize(
-				fmt.Sprintf(
-					"Support bundle %s is in %s state and is not available to download on %s\n",
-					bundleUUID,
-					bundle.GetStatus(),
-					targetLogLabel(target.ybaOnly, target.targetName, target.targetUUID),
-				),
-				formatter.RedColor,
+			util.Fatal(fmt.Sprintf(
+				"Support bundle %s is in %s state and is not available to download on %s",
+				bundleUUID,
+				bundle.GetStatus(),
+				targetLogLabel(target.ybaOnly, target.targetName, target.targetUUID),
 			))
 		}
 
@@ -82,7 +76,7 @@ yba universe support-bundlev2 download --uuid <support-bundle-uuid> --path /tmp`
 
 		path, err := cmd.Flags().GetString("path")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		directoryPath := ""
@@ -91,7 +85,7 @@ yba universe support-bundlev2 download --uuid <support-bundle-uuid> --path /tmp`
 		} else {
 			directoryPath, _, err = util.GetCLIConfigDirectoryPath()
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		if len(directoryPath) == 0 {
@@ -102,7 +96,7 @@ yba universe support-bundlev2 download --uuid <support-bundle-uuid> --path /tmp`
 
 		filePath, err := writeBundleToFile(httpResponse.Body, directoryPath, fileName)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if target.ybaOnly {

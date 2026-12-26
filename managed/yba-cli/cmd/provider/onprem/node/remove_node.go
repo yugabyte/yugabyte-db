@@ -27,29 +27,25 @@ var removeNodesCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		providerNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(providerNameFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No provider name found to remove node"+
-					"\n", formatter.RedColor))
+			util.Fatal("No provider name found to remove node")
 		}
 		ip, err := cmd.Flags().GetString("ip")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(ip) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No node name found to remove"+
-					"\n", formatter.RedColor))
+			util.Fatal("No node name found to remove")
 		}
 		err = util.ConfirmCommand(
 			fmt.Sprintf("Are you sure you want to remove %s: %s", "node", ip),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -57,7 +53,7 @@ var removeNodesCmd = &cobra.Command{
 
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		providerListRequest := authAPI.GetListOfProviders()
 		providerListRequest = providerListRequest.Name(providerName).
@@ -67,18 +63,14 @@ var removeNodesCmd = &cobra.Command{
 			util.FatalHTTPError(response, err, "Node Instance", "Remove - Fetch Provider")
 		}
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No on premises providers with name: %s found\n", providerName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No on premises providers with name: %s found", providerName))
 		}
 
 		providerUUID := r[0].GetUuid()
 
 		ip, err := cmd.Flags().GetString("ip")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rDelete, response, err := authAPI.DeleteInstance(providerUUID, ip).Execute()
@@ -91,12 +83,9 @@ var removeNodesCmd = &cobra.Command{
 				formatter.Colorize(ip, formatter.GreenColor), providerName, providerUUID)
 
 		} else {
-			logrus.Errorf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"An error occurred while removing node %s from provider %s (%s)\n",
-						ip, providerName, providerUUID),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while removing node %s from provider %s (%s)",
+				ip, providerName, providerUUID))
 		}
 	},
 }

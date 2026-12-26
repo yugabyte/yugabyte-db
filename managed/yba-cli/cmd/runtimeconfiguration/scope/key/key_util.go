@@ -23,11 +23,10 @@ func SetKey(
 ) {
 	r, response, err := authAPI.SetKey(scope, key).NewValue(value).Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(
+		util.FatalHTTPError(
 			response,
 			err,
 			"Runtime Configuration Scope Key", "Set")
-		logrus.Fatalf("%s", formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 	}
 
 	if r.GetSuccess() {
@@ -37,12 +36,8 @@ func SetKey(
 		}
 
 	} else {
-		errorMessage := formatter.Colorize(
-			fmt.Sprintf(
-				"An error occurred while updating key %s\n",
-				formatter.Colorize(key, formatter.GreenColor)),
-			formatter.RedColor)
-		logrus.Errorf("%s", errorMessage)
+		util.Fatal(fmt.Sprintf("An error occurred while updating key %s",
+			formatter.Colorize(key, formatter.GreenColor)))
 	}
 }
 
@@ -50,11 +45,10 @@ func SetKey(
 func DeleteKey(authAPI *ybaAuthClient.AuthAPIClient, scope string, key string, logSuccess bool) {
 	r, response, err := authAPI.DeleteKey(scope, key).Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(
+		util.FatalHTTPError(
 			response,
 			err,
 			"Runtime Configuration Scope Key", "Delete")
-		logrus.Fatalf("%s", formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 	}
 
 	if r.GetSuccess() {
@@ -63,12 +57,8 @@ func DeleteKey(authAPI *ybaAuthClient.AuthAPIClient, scope string, key string, l
 				formatter.Colorize(key, formatter.GreenColor), scope))
 		}
 	} else {
-		errorMessage := formatter.Colorize(
-			fmt.Sprintf(
-				"An error occurred while deleting key %s\n",
-				formatter.Colorize(key, formatter.GreenColor)),
-			formatter.RedColor)
-		logrus.Errorf("%s", errorMessage)
+		util.Fatal(fmt.Sprintf("An error occurred while deleting key %s",
+			formatter.Colorize(key, formatter.GreenColor)))
 	}
 }
 

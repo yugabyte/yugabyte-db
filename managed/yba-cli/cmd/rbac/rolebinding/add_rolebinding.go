@@ -8,7 +8,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -31,12 +30,11 @@ var addRoleBindingCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		email, err := cmd.Flags().GetString("email")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(email) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No user email found to add role binding\n", formatter.RedColor))
+			util.Fatal("No user email found to add role binding")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -47,7 +45,7 @@ var addRoleBindingCmd = &cobra.Command{
 		userListRequest := authAPI.ListUsers()
 		email, err := cmd.Flags().GetString("email")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rUsersResponse, response, err := userListRequest.Execute()
@@ -63,10 +61,7 @@ var addRoleBindingCmd = &cobra.Command{
 		}
 
 		if len(rUsers) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"No user with email : "+email+" found\n",
-					formatter.RedColor))
+			util.Fatal("No user with email : " + email + " found")
 		}
 
 		userUUID := rUsers[0].GetUuid()
@@ -76,7 +71,7 @@ var addRoleBindingCmd = &cobra.Command{
 			"RBAC: Role Bindings",
 			"Add - List Role Bindings")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		roleResourceDefintionList := make([]ybaclient.RoleResourceDefinition, 0)
@@ -95,7 +90,7 @@ var addRoleBindingCmd = &cobra.Command{
 
 		roleResourceDefinitionString, err := cmd.Flags().GetStringArray("role-resource-definition")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		resourceRoleDefinition := rbacutil.BuildResourceRoleDefinition(
 			authAPI, roleResourceDefinitionString)

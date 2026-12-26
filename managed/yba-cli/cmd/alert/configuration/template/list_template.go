@@ -31,11 +31,11 @@ var listTemplateAlertCmd = &cobra.Command{
 		// filter by name and/or by template code
 		templateName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		targetType, err := cmd.Flags().GetString("target-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		alertFilter := ybaclient.AlertTemplateApiFilter{

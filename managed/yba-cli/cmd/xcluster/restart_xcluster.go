@@ -30,36 +30,26 @@ var restartXClusterCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(uuid) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No xcluster uuid found to restart replication\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No xcluster uuid found to restart replication")
 		}
 
 		storageConfigNameFlag, err := cmd.Flags().GetString("storage-config-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(storageConfigNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No storage config name found to take a backup\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No storage config name found to take a backup")
 		}
 		err = util.ConfirmCommand(
 			fmt.Sprintf("Are you sure you want to restart %s: %s", "xcluster", uuid),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -67,27 +57,27 @@ var restartXClusterCmd = &cobra.Command{
 
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		dryRun, err := cmd.Flags().GetBool("dry-run")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		tableUUIDsString, err := cmd.Flags().GetString("table-uuids")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		parallelism, err := cmd.Flags().GetInt("parallelism")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		storageConfigName, err := cmd.Flags().GetString("storage-config-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		storageConfigListRequest := authAPI.GetListOfCustomerConfig()
@@ -111,12 +101,8 @@ var restartXClusterCmd = &cobra.Command{
 		rStorageConfigList = storageConfigsName
 
 		if len(rStorageConfigList) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No storage configurations with name: %s found\n",
-						storageConfigName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No storage configurations with name: %s found",
+				storageConfigName))
 			return
 		}
 
@@ -144,7 +130,7 @@ var restartXClusterCmd = &cobra.Command{
 
 		forceDelete, err := cmd.Flags().GetBool("force-delete")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rTask, response, err := authAPI.RestartXClusterConfig(uuid).
@@ -164,7 +150,7 @@ var restartXClusterCmd = &cobra.Command{
 					formatter.Colorize(uuid, formatter.GreenColor)))
 				err = authAPI.WaitForTask(rTask.GetTaskUUID(), msg)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			logrus.Infof("The xcluster %s has been restarted\n",
@@ -199,8 +185,7 @@ var restartXClusterCmd = &cobra.Command{
 				Format:  xcluster.NewXClusterFormat(viper.GetString("output")),
 			}
 			if len(r) < 1 {
-				logrus.Fatalf(formatter.Colorize(
-					fmt.Sprintf("No xcluster with uuid: %s found\n", uuid), formatter.RedColor))
+				util.Fatal(fmt.Sprintf("No xcluster with uuid: %s found", uuid))
 			}
 			xcluster.Write(xclusterCtx, r)
 			return

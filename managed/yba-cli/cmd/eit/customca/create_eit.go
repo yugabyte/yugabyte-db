@@ -11,7 +11,6 @@ import (
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/eit/eitutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // createCustomCAEITCmd represents the eit command
@@ -35,64 +34,59 @@ var createCustomCAEITCmd = &cobra.Command{
 
 		configName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rootCertFilePath, err := cmd.Flags().GetString("root-cert-file-path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if util.IsEmptyString(rootCertFilePath) {
-			logrus.Fatalf(
-				formatter.Colorize("Missing root certificate file path\n", formatter.RedColor),
-			)
+			util.Fatal("Missing root certificate file path")
 		}
 
 		logrus.Debug("Reading contents from root certificate file: ", rootCertFilePath)
 		rootCertContent, err := util.ReadFileToString(rootCertFilePath)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rootCAFilePathOnNode, err := cmd.Flags().GetString("root-ca-file-path-on-node")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		nodeCertFilePathOnNode, err := cmd.Flags().GetString("node-cert-file-path-on-node")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		nodeKeyFilePathOnNode, err := cmd.Flags().GetString("node-key-file-path-on-node")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if util.IsEmptyString(rootCAFilePathOnNode) {
-			logrus.Fatalf(formatter.Colorize("Missing root CA certificate file path on node\n",
-				formatter.RedColor))
+			util.Fatal("Missing root CA certificate file path on node")
 		}
 
 		if util.IsEmptyString(nodeCertFilePathOnNode) {
-			logrus.Fatalf(formatter.Colorize("Missing node certificate file path on node\n",
-				formatter.RedColor))
+			util.Fatal("Missing node certificate file path on node")
 		}
 
 		if util.IsEmptyString(nodeKeyFilePathOnNode) {
-			logrus.Fatalf(formatter.Colorize("Missing node key file path on node\n",
-				formatter.RedColor))
+			util.Fatal("Missing node key file path on node")
 		}
 
 		clientCertFilePathOnNode, err := cmd.Flags().GetString("client-cert-file-path-on-node")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		clientKeyFilePathOnNode, err := cmd.Flags().GetString("client-key-file-path-on-node")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		customCertInfo := ybaclient.CustomCertInfo{

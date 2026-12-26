@@ -28,14 +28,11 @@ var fileArtifactReleaseCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		file, err := cmd.Flags().GetString("file")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(file) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No tar gz file found to upload.\n",
-					formatter.RedColor))
+			util.Fatal("No tar gz file found to upload.")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -45,22 +42,17 @@ var fileArtifactReleaseCmd = &cobra.Command{
 
 		filePath, err := cmd.Flags().GetString("file")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rRelease, err := authAPI.UploadReleaseRest(filePath)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		resourceUUID := rRelease.GetResourceUUID()
 		if util.IsEmptyString(resourceUUID) {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"An error occurred while extracting metadata from tar gz file.\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("An error occurred while extracting metadata from tar gz file.")
 		}
 
 		logrus.Debugf("Resource UUID for current release: %s\n", resourceUUID)
@@ -71,7 +63,7 @@ var fileArtifactReleaseCmd = &cobra.Command{
 
 		r, err := authAPI.WaitForExtractMetadata(resourceUUID, msg, "file")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		r.SetMetadataUuid(resourceUUID)
 		rList := make([]ybaclient.ResponseExtractMetadata, 0)

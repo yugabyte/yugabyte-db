@@ -23,14 +23,11 @@ import (
 func CreateEITValidation(cmd *cobra.Command) {
 	configNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if util.IsEmptyString(configNameFlag) {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize(
-				"No encryption in transit config name found to create\n",
-				formatter.RedColor))
+		util.Fatal("No encryption in transit config name found to create")
 	}
 }
 
@@ -47,11 +44,9 @@ func CreateEITUtil(
 	}
 
 	if util.IsEmptyString(eitUUID) {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf(
-				"An error occurred while adding encryption in transit configration %s\n",
-				eitName),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"An error occurred while adding encryption in transit configration %s",
+			eitName))
 	}
 
 	logrus.Infof(
@@ -77,11 +72,9 @@ func CreateEITUtil(
 		Format:  eit.NewEITFormat(viper.GetString("output")),
 	}
 	if len(r) < 1 {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf(
-				"An error occurred while adding encryption in transit configration %s (%s)\n",
-				eitName, eitUUID),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"An error occurred while adding encryption in transit configration %s (%s)",
+			eitName, eitUUID))
 	}
 	eit.Write(eitCtx, r)
 

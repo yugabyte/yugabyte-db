@@ -25,8 +25,7 @@ import (
 func ListPITRUtil(cmd *cobra.Command, universeName string) {
 	authAPI, universe, err := universeutil.Validations(cmd, util.PITROperation)
 	if err != nil {
-		logrus.Fatal(
-			formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	universeUUID := universe.GetUniverseUUID()
 	ListPITRForUniverse(authAPI, universeUUID, universeName)
@@ -37,8 +36,7 @@ func CreatePITRUtil(cmd *cobra.Command, universeName string, keyspaceName string
 	tableType string, retentionPeriod int64, scheduleInterval int64) {
 	authAPI, universe, err := universeutil.Validations(cmd, util.PITROperation)
 	if err != nil {
-		logrus.Fatal(
-			formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	universeUUID := universe.GetUniverseUUID()
 	requestBody := ybaclient.CreatePitrConfigParams{
@@ -49,9 +47,8 @@ func CreatePITRUtil(cmd *cobra.Command, universeName string, keyspaceName string
 		PitrConfig(requestBody).
 		Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(
+		util.FatalHTTPError(
 			response, err, "PITR", "Create")
-		logrus.Fatal(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 	}
 
 	util.CheckTaskAfterCreation(task)
@@ -74,7 +71,7 @@ func CreatePITRUtil(cmd *cobra.Command, universeName string, keyspaceName string
 			))
 			err = authAPI.WaitForTask(taskUUID, msg)
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		logrus.Infof("The PITR configuration for universe %s (%s) has been created.\n",
@@ -94,15 +91,13 @@ func CreatePITRUtil(cmd *cobra.Command, universeName string, keyspaceName string
 func DeletePITRUtil(cmd *cobra.Command, universeName string, pitrUUID string) {
 	authAPI, universe, err := universeutil.Validations(cmd, util.PITROperation)
 	if err != nil {
-		logrus.Fatal(
-			formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	universeUUID := universe.GetUniverseUUID()
 	task, response, err := authAPI.DeletePITRConfig(universeUUID, pitrUUID).Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(
+		util.FatalHTTPError(
 			response, err, "PITR", "Delete")
-		logrus.Fatal(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 	}
 	util.CheckTaskAfterCreation(task)
 	taskUUID := task.GetTaskUUID()
@@ -124,7 +119,7 @@ func DeletePITRUtil(cmd *cobra.Command, universeName string, pitrUUID string) {
 				))
 			err = authAPI.WaitForTask(taskUUID, msg)
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		logrus.Infof("The PITR configuration for universe %s (%s) has been deleted.\n",
@@ -148,8 +143,7 @@ func EditPITRUtil(
 ) {
 	authAPI, universe, err := universeutil.Validations(cmd, util.PITROperation)
 	if err != nil {
-		logrus.Fatal(
-			formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	universeUUID := universe.GetUniverseUUID()
 	requestBody := ybaclient.UpdatePitrConfigParams{
@@ -159,9 +153,8 @@ func EditPITRUtil(
 		PitrConfig(requestBody).
 		Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(
+		util.FatalHTTPError(
 			response, err, "PITR", "Edit")
-		logrus.Fatal(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 	}
 	util.CheckTaskAfterCreation(task)
 	taskUUID := task.GetTaskUUID()
@@ -180,7 +173,7 @@ func EditPITRUtil(
 			)
 			err = authAPI.WaitForTask(taskUUID, msg)
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		logrus.Infof("The PITR configuration %s for universe %s (%s) has been edited.\n",
@@ -205,8 +198,7 @@ func RecoverToPointInTimeUtil(
 ) {
 	authAPI, universe, err := universeutil.Validations(cmd, util.PITROperation)
 	if err != nil {
-		logrus.Fatal(
-			formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	universeUUID := universe.GetUniverseUUID()
 	ValidateTimestamp(timestamp, universeUUID, pitrUUID)
@@ -216,9 +208,8 @@ func RecoverToPointInTimeUtil(
 	}
 	task, response, err := authAPI.PerformPITR(universeUUID).PerformPitr(requestBody).Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(
+		util.FatalHTTPError(
 			response, err, "PITR", "Recover")
-		logrus.Fatal(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 	}
 	util.CheckTaskAfterCreation(task)
 	taskUUID := task.GetTaskUUID()
@@ -232,7 +223,7 @@ func RecoverToPointInTimeUtil(
 				universeName, universeUUID))
 			err = authAPI.WaitForTask(taskUUID, msg)
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		logrus.Infof("The PITR recovery for universe %s (%s) has been completed.\n",
@@ -255,12 +246,11 @@ func ListPITRForUniverse(
 ) {
 	r, response, err := authAPI.ListPITRConfig(universeUUID).Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(
+		util.FatalHTTPError(
 			response,
 			err,
 			"PITR",
 			"List")
-		logrus.Fatal(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 	}
 	pitrCtx := formatter.Context{
 		Command: "list",
@@ -287,16 +277,16 @@ func ListPITRForUniverse(
 // ValidateTimestamp validates the timestamp for PITR recovery
 func ValidateTimestamp(timestamp int64, universeUUID string, pitrUUID string) {
 	if timestamp <= 0 {
-		logrus.Fatal(formatter.Colorize("Timestamp should be greater than 0\n", formatter.RedColor))
+		util.Fatal("Timestamp should be greater than 0")
 	}
 	minTimestamp, maxTimestamp := GetMinAndMaxRecoverTimeInMillis(universeUUID, pitrUUID)
 	if timestamp < minTimestamp || timestamp > maxTimestamp {
-		msg := fmt.Sprintf("Timestamp should be between %d (%v) and %d (%v) \n",
+		msg := fmt.Sprintf("Timestamp should be between %d (%v) and %d (%v)",
 			minTimestamp,
 			time.Unix(0, minTimestamp*int64(time.Millisecond)),
 			maxTimestamp,
 			time.Unix(0, maxTimestamp*int64(time.Millisecond)))
-		logrus.Fatal(formatter.Colorize(msg, formatter.RedColor))
+		util.Fatal(msg)
 	}
 }
 
@@ -305,23 +295,17 @@ func GetMinAndMaxRecoverTimeInMillis(universeUUID string, pitrUUID string) (int6
 	authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
 	r, response, err := authAPI.ListPITRConfig(universeUUID).Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(
+		util.FatalHTTPError(
 			response,
 			err,
 			"PITR",
 			"Get Retention Period")
-		logrus.Fatal(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 	}
 	for _, pitr := range r {
 		if pitr.GetUuid() == pitrUUID {
 			return pitr.GetMinRecoverTimeInMillis(), pitr.GetMaxRecoverTimeInMillis()
 		}
 	}
-	logrus.Fatal(
-		formatter.Colorize(
-			fmt.Sprintf("PITR config - %s not found\n", pitrUUID),
-			formatter.RedColor,
-		),
-	)
+	util.Fatal(fmt.Sprintf("PITR config - %s not found", pitrUUID))
 	return 0, 0
 }

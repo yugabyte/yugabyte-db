@@ -25,26 +25,21 @@ var deleteMetadataCmd = &cobra.Command{
 
 		allowed, version, err := authAPI.NewAttachDetachYBAVersionCheck()
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if !allowed {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"YugabyteDB Anywhere version %s does not support attach/detach universe commands."+
-							" Upgrade to stable version %s.\n",
-						version,
-						util.YBAAllowNewAttachDetachMinStableVersion,
-					),
-					formatter.RedColor,
-				),
-			)
+			util.Fatal(fmt.Sprintf(
+				"YugabyteDB Anywhere version %s does not support attach/detach universe commands."+
+					" Upgrade to stable version %s.\n",
+				version,
+				util.YBAAllowNewAttachDetachMinStableVersion,
+			))
 		}
 
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		universeListRequest := authAPI.ListUniverses()
 		universeListRequest = universeListRequest.Name(universeName)
@@ -60,11 +55,7 @@ var deleteMetadataCmd = &cobra.Command{
 		}
 
 		if len(rList) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No universes with name: %s found\n", universeName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No universes with name: %s found", universeName))
 		}
 
 		var universeUUID string

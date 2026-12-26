@@ -34,12 +34,12 @@ yba universe support-bundlev2 list`,
 	Run: func(cmd *cobra.Command, args []string) {
 		target, err := resolveSupportBundleV2Target(cmd)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		bundles, err := listSupportBundlesV2(target)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if !target.ybaOnly {
@@ -56,7 +56,7 @@ yba universe support-bundlev2 list`,
 			return
 		}
 		if err := supportbundle.Write(supportBundleCtx, bundles); err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 }

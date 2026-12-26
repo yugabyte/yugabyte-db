@@ -31,22 +31,20 @@ var DeleteReadReplicaUniverseCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to delete read replica from\n",
-					formatter.RedColor))
+			util.Fatal("No universe name found to delete read replica from")
 		}
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.EditOperation)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		err = util.ConfirmCommand(
@@ -54,14 +52,14 @@ var DeleteReadReplicaUniverseCmd = &cobra.Command{
 				"universe", universeName),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 
 		authAPI, universeReq, err := universeutil.Validations(cmd, "Delete Read Only Cluster")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universeReq.GetName()
@@ -69,29 +67,23 @@ var DeleteReadReplicaUniverseCmd = &cobra.Command{
 		details := universeReq.GetUniverseDetails()
 		clusters := details.GetClusters()
 		if len(clusters) < 1 {
-			err := fmt.Errorf(
-				"No clusters found in universe " + universeName + " (" + universeUUID + ")")
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.Fatal("No clusters found in universe " + universeName + " (" + universeUUID + ")")
 		}
 
 		if len(clusters) < 2 {
-			err := fmt.Errorf(
-				"No Read replica cluster found in universe " +
-					universeName + " (" + universeUUID + ") to delete")
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.Fatal("No Read replica cluster found in universe " +
+				universeName + " (" + universeUUID + ") to delete")
 		}
 		cluster, rrIndex := util.FindClusterByType(clusters, util.ReadReplicaClusterType)
 
 		if rrIndex < 0 {
-			err := fmt.Errorf(
-				"No Read replica cluster found in universe " +
-					universeName + " (" + universeUUID + ") to delete")
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.Fatal("No Read replica cluster found in universe " +
+				universeName + " (" + universeUUID + ") to delete")
 		}
 
 		forceDelete, err := cmd.Flags().GetBool("force-delete")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		deleteRR := authAPI.
 			DeleteReadonlyCluster(universeUUID, cluster.GetUuid()).
@@ -114,7 +106,7 @@ var DeleteReadReplicaUniverseCmd = &cobra.Command{
 					formatter.Colorize(universeName, formatter.GreenColor), universeUUID))
 				err = authAPI.WaitForTask(rTask.GetTaskUUID(), msg)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			logrus.Infof("The read replica from universe %s (%s) has been deleted\n",

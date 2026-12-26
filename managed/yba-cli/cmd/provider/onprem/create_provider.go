@@ -38,30 +38,29 @@ var createOnpremProviderCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		providerNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !(len(providerNameFlag) > 0) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No provider name found to create\n", formatter.RedColor))
+			util.Fatal("No provider name found to create")
 		}
 		regions, err := cmd.Flags().GetStringArray("region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		zones, err := cmd.Flags().GetStringArray("zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if err := providerutil.ValidateCreateZoneRegions(regions, zones); err != nil {
-			logrus.Fatalln(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		sshPort, err := cmd.Flags().GetInt("ssh-port")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if _, err := providerutil.SSHPort(sshPort); err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -69,101 +68,91 @@ var createOnpremProviderCmd = &cobra.Command{
 
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		providerCode := util.OnpremProviderType
 
 		airgapInstall, err := cmd.Flags().GetBool("airgap-install")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		sshUser, err := cmd.Flags().GetString("ssh-user")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		skipProvisioning, err := cmd.Flags().GetBool("skip-provisioning")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		keyPairName, err := cmd.Flags().GetString("ssh-keypair-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		// SSH user and keypair are required only when skip-provisioning is false
 		if !skipProvisioning {
 			if util.IsEmptyString(sshUser) {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"SSH user is required when skip-provisioning is false\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("SSH user is required when skip-provisioning is false")
 			}
 			if util.IsEmptyString(keyPairName) {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"SSH keypair name is required when skip-provisioning is false\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("SSH keypair name is required when skip-provisioning is false")
 			}
 		}
 
 		sshPort, err := cmd.Flags().GetInt("ssh-port")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		passwordlessSudoAccess, err := cmd.Flags().GetBool("passwordless-sudo-access")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		installNodeExporter, err := cmd.Flags().GetBool("install-node-exporter")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		var nodeExporterUser string
 		var nodeExporterPort int
 		if installNodeExporter {
 			nodeExporterUser, err = cmd.Flags().GetString("node-exporter-user")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			nodeExporterPort, err = cmd.Flags().GetInt("node-exporter-port")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 
 		ybHomeDir, err := cmd.Flags().GetString("yb-home-dir")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		useClockbound, err := cmd.Flags().GetBool("use-clockbound")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		ntpServers, err := cmd.Flags().GetStringArray("ntp-servers")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		regions, err := cmd.Flags().GetStringArray("region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		zones, err := cmd.Flags().GetStringArray("zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		requestBody := ybaclient.Provider{
@@ -194,27 +183,22 @@ var createOnpremProviderCmd = &cobra.Command{
 			var sshFileContent string
 			filePath, err := cmd.Flags().GetString("ssh-keypair-file-path")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if len(filePath) > 0 {
 				sshFileContentByte, err := os.ReadFile(filePath)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				sshFileContent = string(sshFileContentByte)
 			} else {
 				sshFileContent, err = cmd.Flags().GetString("ssh-keypair-file-contents")
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			if len(sshFileContent) == 0 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"No ssh keypair file content found while using --ssh-keypair-name\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("No ssh keypair file content found while using --ssh-keypair-name")
 			}
 			accessKey := ybaclient.AccessKey{
 				KeyInfo: ybaclient.KeyInfo{
@@ -311,9 +295,7 @@ func init() {
 func buildOnpremRegions(regionStrings, zoneStrings []string) (
 	res []ybaclient.Region) {
 	if len(regionStrings) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one region is required per provider.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one region is required per provider.")
 	}
 	for _, regionString := range regionStrings {
 		region := providerutil.BuildRegionMapFromString(regionString, "")
@@ -370,9 +352,7 @@ func buildOnpremZones(zoneStrings []string, regionName string) (res []ybaclient.
 		}
 	}
 	if len(res) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one zone is required per region.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one zone is required per region.")
 	}
 	return res
 }

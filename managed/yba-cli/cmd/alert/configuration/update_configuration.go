@@ -30,13 +30,10 @@ var updateConfigurationAlertCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(name) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No name specified to update alert policy\n",
-					formatter.RedColor))
+			util.Fatal("No name specified to update alert policy")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -45,14 +42,14 @@ var updateConfigurationAlertCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		existingAlertConfig := findAlertConfigurationByName(authAPI, name, "Update")
 
 		newName, err := cmd.Flags().GetString("new-name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(newName) {
 			logrus.Debug("Updating alert policy name\n")
@@ -61,7 +58,7 @@ var updateConfigurationAlertCmd = &cobra.Command{
 
 		description, err := cmd.Flags().GetString("description")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(description) {
 			logrus.Debug("Updating alert policy description\n")
@@ -72,7 +69,7 @@ var updateConfigurationAlertCmd = &cobra.Command{
 			cmd.Flags().Changed("target-uuids") {
 			targetUUIDsString, err := cmd.Flags().GetString("target-uuids")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			targets := existingAlertConfig.GetTarget()
 			if !util.IsEmptyString(targetUUIDsString) {
@@ -91,11 +88,11 @@ var updateConfigurationAlertCmd = &cobra.Command{
 		threshold := existingAlertConfig.GetThresholds()
 		addThresholdString, err := cmd.Flags().GetStringArray("add-threshold")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		removeThresholdString, err := cmd.Flags().GetStringArray("remove-threshold")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(removeThresholdString) > 0 {
 			logrus.Debug("Removing alert policy thresholds\n")
@@ -114,7 +111,7 @@ var updateConfigurationAlertCmd = &cobra.Command{
 
 		destinationType, err := cmd.Flags().GetString("destination-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(destinationType) {
 			switch destinationType {
@@ -125,7 +122,7 @@ var updateConfigurationAlertCmd = &cobra.Command{
 			case "selected":
 				destinationType = util.SelectedDestinationAlertConfigurationDestinationType
 			default:
-				logrus.Fatalf(formatter.Colorize("Invalid destination type\n", formatter.RedColor))
+				util.Fatal("Invalid destination type")
 			}
 			logrus.Debug("Updating alert policy default destination boolean\n")
 			if destinationType == util.DefaultDestinationAlertConfigurationDestinationType {
@@ -142,7 +139,7 @@ var updateConfigurationAlertCmd = &cobra.Command{
 
 		destination, err := cmd.Flags().GetString("destination")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		rList, response, err := authAPI.ListAlertDestinations().Execute()
 		if err != nil {
@@ -156,23 +153,18 @@ var updateConfigurationAlertCmd = &cobra.Command{
 				}
 			}
 			if len(destinationUUID) == 0 {
-				logrus.Fatalln(
-					formatter.Colorize(
-						"No destination found with name: "+destination+"\n",
-						formatter.RedColor))
+				util.Fatal("No destination found with name: " + destination)
 			}
 			logrus.Debug("Updating alert policy destination\n")
 			existingAlertConfig.SetDestinationUUID(destinationUUID)
 		} else if destinationType == util.SelectedDestinationAlertConfigurationDestinationType {
-			logrus.Fatalf(
-				formatter.Colorize("Destination name is required for \"selected\" destination type.\n",
-					formatter.RedColor))
+			util.Fatal("Destination name is required for \"selected\" destination type.")
 		}
 
 		if cmd.Flags().Changed("duration") {
 			duration, err := cmd.Flags().GetInt("duration")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			logrus.Debug("Updating alert policy duration\n")
 			existingAlertConfig.SetDurationSec(int32(duration))
@@ -180,7 +172,7 @@ var updateConfigurationAlertCmd = &cobra.Command{
 
 		state, err := cmd.Flags().GetString("state")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(state) {
 			active := false
@@ -207,11 +199,9 @@ var updateConfigurationAlertCmd = &cobra.Command{
 		alertConfigUUID := alertConfig.GetUuid()
 
 		if util.IsEmptyString(alertConfigUUID) {
-			logrus.Fatal(formatter.Colorize(
-				fmt.Sprintf(
-					"An error occurred while updating alert policy %s\n",
-					name),
-				formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while updating alert policy %s",
+				name))
 		}
 
 		logrus.Infof(

@@ -15,7 +15,6 @@ import (
 	ybaclient "github.com/yugabyte/platform-go-client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter/backup"
 )
 
@@ -31,12 +30,11 @@ var editBackupCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		backupUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(backupUUID) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No backup UUID specified to edit backup\n", formatter.RedColor))
+			util.Fatal("No backup UUID specified to edit backup")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -44,7 +42,7 @@ var editBackupCmd = &cobra.Command{
 
 		backupUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		requestBody := ybaclient.EditBackupParams{}
@@ -54,7 +52,7 @@ var editBackupCmd = &cobra.Command{
 			timeBeforeDeleteFromPresentInMillis, err := cmd.Flags().
 				GetInt64("time-before-delete-in-ms")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 			requestBody.SetTimeBeforeDeleteFromPresentInMillis(timeBeforeDeleteFromPresentInMillis)
@@ -64,7 +62,7 @@ var editBackupCmd = &cobra.Command{
 
 		storageConfigName, err := cmd.Flags().GetString("storage-config-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var storageUUID string
@@ -90,12 +88,8 @@ var editBackupCmd = &cobra.Command{
 			r = storageConfigsName
 
 			if len(r) < 1 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						fmt.Sprintf("No storage configurations with name: %s found\n",
-							storageConfigName),
-						formatter.RedColor,
-					))
+				util.Fatal(fmt.Sprintf("No storage configurations with name: %s found",
+					storageConfigName))
 				return
 			}
 

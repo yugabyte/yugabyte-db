@@ -6,6 +6,7 @@ package util
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -285,7 +286,7 @@ func AzureCredentialsFromEnv() (AzureCredentials, error) {
 	}
 	if !(isPresentClientID && isPresentClientSecret && isPresentRG &&
 		isPresentSubscriptionID && isPresentTenantID) {
-		return AzureCredentials{}, fmt.Errorf(errorString)
+		return AzureCredentials{}, errors.New(errorString)
 	}
 	return azureCreds, nil
 }
@@ -381,7 +382,7 @@ func HashicorpVaultTokenFromEnv() (string, error) {
 	hcv.Token, isPresentToken = os.LookupEnv(HashicorpVaultTokenEnv)
 	if !isPresentToken {
 		errorString = fmt.Sprintf("%s%s ", errorString, HashicorpVaultTokenEnv)
-		return "", fmt.Errorf(errorString)
+		return "", errors.New(errorString)
 	}
 	return hcv.Token, nil
 }
@@ -395,7 +396,7 @@ func HashicorpVaultAddressFromEnv() (string, error) {
 	hca.Address, isPresentAddress = os.LookupEnv(HashicorpVaultAddressEnv)
 	if !isPresentAddress {
 		errorString = fmt.Sprintf("%s%s ", errorString, HashicorpVaultAddressEnv)
-		return "", fmt.Errorf(errorString)
+		return "", errors.New(errorString)
 	}
 	return hca.Address, nil
 }

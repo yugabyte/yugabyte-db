@@ -61,11 +61,8 @@ func validateGFlags(
 	}
 
 	if len(validateGFlags) == 0 {
-		logrus.Fatalf(
-			formatter.Colorize(
-				"No gflags found to validate. "+
-					"Provide specific-gflags or specific-gflags-file-path\n",
-				formatter.RedColor))
+		util.Fatal("No gflags found to validate. " +
+			"Provide specific-gflags or specific-gflags-file-path")
 	}
 
 	req := ybaclient.GFlagsValidationFormData{

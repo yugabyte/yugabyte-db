@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -23,14 +22,11 @@ import (
 func DescribeEITValidation(cmd *cobra.Command) {
 	configNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if util.IsEmptyString(configNameFlag) {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize(
-				"No encryption in transit config name found to describe\n",
-				formatter.RedColor))
+		util.Fatal("No encryption in transit config name found to describe")
 	}
 }
 
@@ -40,14 +36,13 @@ func DescribeEITUtil(cmd *cobra.Command, commandCall, certType string) {
 
 	eitNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	var eitName string
 	if len(eitNameFlag) > 0 {
 		eitName = eitNameFlag
 	} else {
-		logrus.Fatalln(
-			formatter.Colorize("No configuration name found to describe\n", formatter.RedColor))
+		util.Fatal("No configuration name found to describe")
 	}
 
 	certs, response, err := authAPI.GetListOfCertificates().Execute()
@@ -85,11 +80,7 @@ func DescribeEITUtil(cmd *cobra.Command, commandCall, certType string) {
 	}
 
 	if len(r) < 1 {
-		logrus.Fatalf(
-			formatter.Colorize(
-				fmt.Sprintf("No configurations with name: %s found\n", eitName),
-				formatter.RedColor,
-			))
+		util.Fatal(fmt.Sprintf("No configurations with name: %s found", eitName))
 	}
 
 	eitCtx := formatter.Context{

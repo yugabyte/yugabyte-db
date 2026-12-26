@@ -28,14 +28,11 @@ var urlArtifactReleaseCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		url, err := cmd.Flags().GetString("url")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(url) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No URL found to fetch metadata.\n",
-					formatter.RedColor))
+			util.Fatal("No URL found to fetch metadata.")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -45,7 +42,7 @@ var urlArtifactReleaseCmd = &cobra.Command{
 
 		url, err := cmd.Flags().GetString("url")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		req := ybaclient.ExtractMetadata{
@@ -59,12 +56,7 @@ var urlArtifactReleaseCmd = &cobra.Command{
 
 		resourceUUID := rRelease.GetResourceUUID()
 		if util.IsEmptyString(resourceUUID) {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"An error occurred while extracting metadata from URL.\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("An error occurred while extracting metadata from URL.")
 		}
 
 		logrus.Infof("Resource UUID for current release: %s\n", resourceUUID)
@@ -75,7 +67,7 @@ var urlArtifactReleaseCmd = &cobra.Command{
 
 		r, err := authAPI.WaitForExtractMetadata(resourceUUID, msg, "url")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rList := make([]ybaclient.ResponseExtractMetadata, 0)

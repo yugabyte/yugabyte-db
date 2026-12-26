@@ -35,7 +35,7 @@ var listPermissionCmd = &cobra.Command{
 		// filter by resourceType and/or by permission code
 		resourceType, err := cmd.Flags().GetString("resource-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rList := make([]ybaclient.PermissionInfo, 0)
@@ -69,7 +69,7 @@ var listPermissionCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(name) {
 			for _, p := range rList {

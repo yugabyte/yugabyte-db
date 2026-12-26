@@ -44,39 +44,27 @@ yba universe run-script --name <universe-name> \
 
 		scriptContent, err := cmd.Flags().GetString("script-content")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		scriptFile, err := cmd.Flags().GetString("script-file")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(scriptContent) && util.IsEmptyString(scriptFile) {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"Exactly one of --script-content or --script-file is required\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Exactly one of --script-content or --script-file is required")
 		}
 		if !util.IsEmptyString(scriptContent) && !util.IsEmptyString(scriptFile) {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"--script-content and --script-file are mutually exclusive\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("--script-content and --script-file are mutually exclusive")
 		}
 
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.RunScriptOperation)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 		}
 
@@ -88,13 +76,13 @@ yba universe run-script --name <universe-name> \
 			viper.GetBool("force"),
 		)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.RunScriptOperation)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universe.GetName()
@@ -104,7 +92,7 @@ yba universe run-script --name <universe-name> \
 
 		scriptContent, err := cmd.Flags().GetString("script-content")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(scriptContent) {
 			scriptOptions.SetScriptContent(scriptContent)
@@ -112,7 +100,7 @@ yba universe run-script --name <universe-name> \
 
 		scriptFile, err := cmd.Flags().GetString("script-file")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(scriptFile) {
 			scriptOptions.SetScriptFile(scriptFile)
@@ -120,7 +108,7 @@ yba universe run-script --name <universe-name> \
 
 		paramsStr, err := cmd.Flags().GetString("params")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(paramsStr) {
 			var params []string
@@ -135,7 +123,7 @@ yba universe run-script --name <universe-name> \
 
 		timeoutSecs, err := cmd.Flags().GetInt64("timeout-secs")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if cmd.Flags().Changed("timeout-secs") {
 			scriptOptions.SetTimeoutSecs(timeoutSecs)
@@ -143,7 +131,7 @@ yba universe run-script --name <universe-name> \
 
 		linuxUser, err := cmd.Flags().GetString("linux-user")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(linuxUser) {
 			scriptOptions.SetLinuxUser(linuxUser)
@@ -154,15 +142,15 @@ yba universe run-script --name <universe-name> \
 		// Node selection
 		nodeNamesStr, err := cmd.Flags().GetString("node-names")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		mastersOnly, err := cmd.Flags().GetBool("masters-only")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		tserversOnly, err := cmd.Flags().GetBool("tservers-only")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		hasNodeSelection := !util.IsEmptyString(nodeNamesStr) || mastersOnly || tserversOnly
@@ -211,14 +199,12 @@ yba universe run-script --name <universe-name> \
 				),
 			)
 		} else {
-			logrus.Fatalf(
-				fmt.Sprintf(
-					"Script execution completed with %d failure(s) on universe %s (%s)\n",
-					summary.GetFailedNodes(),
-					universeName,
-					universeUUID,
-				),
-			)
+			util.Fatal(fmt.Sprintf(
+				"Script execution completed with %d failure(s) on universe %s (%s)",
+				summary.GetFailedNodes(),
+				universeName,
+				universeUUID,
+			))
 		}
 	},
 }

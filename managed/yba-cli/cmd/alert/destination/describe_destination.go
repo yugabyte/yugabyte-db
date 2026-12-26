@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -28,20 +27,17 @@ var describeDestinationAlertCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(name) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No name specified to describe alert destination\n",
-					formatter.RedColor))
+			util.Fatal("No name specified to describe alert destination")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
 		destinationName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		r, response, err := authAPI.ListAlertDestinations().Execute()
@@ -74,11 +70,7 @@ var describeDestinationAlertCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No alert destinations with name: %s found\n", destinationName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No alert destinations with name: %s found", destinationName))
 		}
 
 		destinationCtx := formatter.Context{

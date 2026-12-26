@@ -30,13 +30,11 @@ var addNodesCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(providerName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No provider name found to add node instance"+
-					"\n", formatter.RedColor))
+			util.Fatal("No provider name found to add node instance")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -44,7 +42,7 @@ var addNodesCmd = &cobra.Command{
 
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		providerListRequest := authAPI.GetListOfProviders()
 		providerListRequest = providerListRequest.Name(providerName).
@@ -54,23 +52,19 @@ var addNodesCmd = &cobra.Command{
 			util.FatalHTTPError(response, err, "Node Instance", "Add - Fetch Provider")
 		}
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No on premises providers with name: %s found\n", providerName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No on premises providers with name: %s found", providerName))
 		}
 
 		providerUUID := r[0].GetUuid()
 
 		instanceName, err := cmd.Flags().GetString("node-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		instanceType, err := cmd.Flags().GetString("instance-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rInstanceType, response, err := authAPI.InstanceTypeDetail(
@@ -81,23 +75,19 @@ var addNodesCmd = &cobra.Command{
 		}
 
 		if !rInstanceType.GetActive() {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"Instance type: %s is unavailable or not active in provider %s\n",
-						instanceType, providerName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf(
+				"Instance type: %s is unavailable or not active in provider %s",
+				instanceType, providerName))
 		}
 
 		nodeIP, err := cmd.Flags().GetString("ip")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		region, err := cmd.Flags().GetString("region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		regionUUID, err := fetchRegionUUIDFromRegionName(
 			authAPI,
@@ -106,22 +96,22 @@ var addNodesCmd = &cobra.Command{
 			region,
 		)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		zone, err := cmd.Flags().GetString("zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		azUUID, err := fetchZoneUUIDFromZoneName(
 			authAPI, providerName, providerUUID, region, regionUUID, zone)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		sshUser, err := cmd.Flags().GetString("ssh-user")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		node := ybaclient.NodeInstanceData{

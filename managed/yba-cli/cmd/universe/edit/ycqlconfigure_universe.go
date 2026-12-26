@@ -29,65 +29,55 @@ var editYCQLUniverseCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to edit\n", formatter.RedColor))
+			util.Fatal("No universe name found to edit")
 		}
 
 		ycql, err := cmd.Flags().GetString("ycql")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(ycql) {
 			ycql = strings.ToUpper(ycql)
 			if strings.Compare(ycql, util.EnableOpType) != 0 &&
 				strings.Compare(ycql, util.DisableOpType) != 0 {
-				logrus.Fatalf(
-					formatter.Colorize("Invalid ycql value\n", formatter.RedColor))
+				util.Fatal("Invalid ycql value")
 			}
 		}
 
 		ycqlAuth, err := cmd.Flags().GetString("ycql-auth")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(ycqlAuth) {
 			ycqlAuth = strings.ToUpper(ycqlAuth)
 			if strings.Compare(ycqlAuth, util.EnableOpType) != 0 &&
 				strings.Compare(ycqlAuth, util.DisableOpType) != 0 {
-				logrus.Fatalf(
-					formatter.Colorize("Invalid ycql-auth value\n", formatter.RedColor))
+				util.Fatal("Invalid ycql-auth value")
 			}
 		}
 		if strings.Compare(ycqlAuth, util.EnableOpType) == 0 ||
 			strings.Compare(ycqlAuth, util.DisableOpType) == 0 {
 			ycqlPassword, err := cmd.Flags().GetString("ycql-password")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if util.IsEmptyString(ycqlPassword) {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"YCQL password is required when enabling or disabling auth\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("YCQL password is required when enabling or disabling auth")
 			}
 		}
 
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.UpgradeOperation)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 
 		}
@@ -96,13 +86,13 @@ var editYCQLUniverseCmd = &cobra.Command{
 				util.UniverseType, universeName),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.EditOperation)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universe.GetName()
@@ -110,12 +100,8 @@ var editYCQLUniverseCmd = &cobra.Command{
 		universeDetails := universe.GetUniverseDetails()
 		clusters := universeDetails.GetClusters()
 		if len(clusters) < 1 {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No clusters found in universe "+
-						universeName+" ("+universeUUID+")\n",
-					formatter.RedColor),
-			)
+			util.Fatal("No clusters found in universe " +
+				universeName + " (" + universeUUID + ")")
 		}
 
 		req := ybaclient.ConfigureYCQLFormData{}
@@ -126,7 +112,7 @@ var editYCQLUniverseCmd = &cobra.Command{
 
 		ycql, err := cmd.Flags().GetString("ycql")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(ycql) {
 			ycql = strings.ToUpper(ycql)
@@ -146,7 +132,7 @@ var editYCQLUniverseCmd = &cobra.Command{
 
 		ycqlAuth, err := cmd.Flags().GetString("ycql-auth")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(ycqlAuth) {
 			ycqlAuth = strings.ToUpper(ycqlAuth)
@@ -156,7 +142,7 @@ var editYCQLUniverseCmd = &cobra.Command{
 			}
 			ycqlPassword, err := cmd.Flags().GetString("ycql-password")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if !util.IsEmptyString(ycqlPassword) {
 				req.SetYcqlPassword(ycqlPassword)
@@ -176,7 +162,7 @@ var editYCQLUniverseCmd = &cobra.Command{
 		if cmd.Flags().Changed("ycql-server-http-port") {
 			httpPort, err := cmd.Flags().GetInt32("ycql-server-http-port")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			logrus.Debugf("Setting YCQL Server HTTP Port to %d\n", httpPort)
 			ports.SetYqlServerHttpPort(httpPort)
@@ -185,7 +171,7 @@ var editYCQLUniverseCmd = &cobra.Command{
 		if cmd.Flags().Changed("ycql-server-rpc-port") {
 			rpcPort, err := cmd.Flags().GetInt32("ycql-server-rpc-port")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			logrus.Debugf("Setting YCQL Server RPC Port to %d\n", rpcPort)
 			ports.SetYqlServerRpcPort(rpcPort)

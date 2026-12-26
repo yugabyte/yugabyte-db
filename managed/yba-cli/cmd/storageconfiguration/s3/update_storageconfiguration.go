@@ -29,14 +29,11 @@ var updateS3StorageConfigurationCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		storageNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(storageNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No storage configuration name found to update\n",
-					formatter.RedColor))
+			util.Fatal("No storage configuration name found to update")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -64,7 +61,7 @@ var updateS3StorageConfigurationCmd = &cobra.Command{
 		// filter by name and/or by storage-configurations code
 		storageName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if storageName != "" {
 			storageConfigsName := make([]ybaclient.CustomerConfigUI, 0)
@@ -79,12 +76,8 @@ var updateS3StorageConfigurationCmd = &cobra.Command{
 		r = storageConfigs
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No storage configurations with name: %s found\n",
-						storageName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No storage configurations with name: %s found",
+				storageName))
 		}
 
 		var storageConfig ybaclient.CustomerConfigUI
@@ -98,7 +91,7 @@ var updateS3StorageConfigurationCmd = &cobra.Command{
 
 		newStorageName, err := cmd.Flags().GetString("new-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(newStorageName) > 0 {
 			storageName = newStorageName
@@ -107,7 +100,7 @@ var updateS3StorageConfigurationCmd = &cobra.Command{
 		if strings.Compare(storageConfig.GetName(), storageCode) != 0 {
 			err := fmt.Sprintf("Incorrect command to edit selected storage configuration."+
 				" Use %s command.", strings.ToLower(storageConfig.GetName()))
-			logrus.Fatalf(formatter.Colorize(err+"\n", formatter.RedColor))
+			util.Fatal(err)
 		}
 
 		data := storageConfig.GetData()
@@ -117,29 +110,29 @@ var updateS3StorageConfigurationCmd = &cobra.Command{
 		if cmd.Flags().Changed("use-iam-instance-profile") {
 			isIAM, err = cmd.Flags().GetBool("use-iam-instance-profile")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			data[util.IAMInstanceProfile] = strconv.FormatBool(isIAM)
 		}
 
 		accessKeyID, err := cmd.Flags().GetString("access-key-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		secretAccessKey, err := cmd.Flags().GetString("secret-access-key")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		keyFlagSet := cmd.Flags().Changed("access-key-id") ||
 			cmd.Flags().Changed("secret-access-key")
 		updateCreds, err := cmd.Flags().GetBool("update-credentials")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		err = applyS3Keys(
 			data, accessKeyID, secretAccessKey, keyFlagSet, updateCreds, wasIAM, isIAM)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		requestBody := ybaclient.CustomerConfig{

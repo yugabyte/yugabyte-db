@@ -38,7 +38,7 @@ var listScopeCmd = &cobra.Command{
 
 		scopeType, err := cmd.Flags().GetString("type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(scopeType) > 0 {
 			rList := make([]ybaclient.ScopedConfig, 0)

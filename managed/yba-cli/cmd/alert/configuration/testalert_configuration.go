@@ -24,13 +24,10 @@ var testAlertConfigurationAlertCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(name) == 0 {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No name specified to test alert policy\n",
-					formatter.RedColor))
+			util.Fatal("No name specified to test alert policy")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -39,7 +36,7 @@ var testAlertConfigurationAlertCmd = &cobra.Command{
 
 		alertName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		alert := findAlertConfigurationByName(authAPI, alertName, "Test Alert")
@@ -57,12 +54,9 @@ var testAlertConfigurationAlertCmd = &cobra.Command{
 				formatter.Colorize(alertName, formatter.GreenColor), alertUUID))
 
 		} else {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"An error occurred while testing slerts for alert policy %s (%s)\n",
-						formatter.Colorize(alertName, formatter.GreenColor), alertUUID),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while testing slerts for alert policy %s (%s)",
+				formatter.Colorize(alertName, formatter.GreenColor), alertUUID))
 		}
 	},
 }

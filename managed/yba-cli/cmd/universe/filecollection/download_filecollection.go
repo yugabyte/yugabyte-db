@@ -33,21 +33,19 @@ yba universe file-collection download --name <universe-name> --uuid <collection-
 		_ = util.MustGetFlagString(cmd, "uuid")
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.FileCollectionOperation)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.FileCollectionOperation)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universe.GetName()
@@ -55,12 +53,12 @@ yba universe file-collection download --name <universe-name> --uuid <collection-
 
 		collectionUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		cleanupAfter, err := cmd.Flags().GetBool("cleanup-db-nodes-after")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		downloadRequest := authAPI.DownloadFileCollection(universeUUID, collectionUUID)
@@ -76,19 +74,14 @@ yba universe file-collection download --name <universe-name> --uuid <collection-
 
 		contentType := httpResponse.Header.Get("Content-Type")
 		if contentType != "application/gzip" && contentType != "application/octet-stream" {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"Expected gzip response but got: "+contentType+"\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Expected gzip response but got: " + contentType)
 		}
 
 		defer httpResponse.Body.Close()
 
 		path, err := cmd.Flags().GetString("path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		directoryPath := ""
@@ -99,7 +92,7 @@ yba universe file-collection download --name <universe-name> --uuid <collection-
 		} else {
 			directoryPath, perms, err = util.GetCLIConfigDirectoryPath()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		if len(directoryPath) == 0 {
@@ -113,31 +106,21 @@ yba universe file-collection download --name <universe-name> --uuid <collection-
 
 		outFile, errCreate := os.Create(filePath)
 		if errCreate != nil {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"Failed to create output file %s: %s\n",
-						filePath,
-						errCreate.Error(),
-					),
-					formatter.RedColor,
-				),
-			)
+			util.Fatal(fmt.Sprintf(
+				"Failed to create output file %s: %s",
+				filePath,
+				errCreate.Error(),
+			))
 		}
 		defer outFile.Close()
 
 		_, errCopy := io.Copy(outFile, httpResponse.Body)
 		if errCopy != nil {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"Failed to write to output file %s: %s\n",
-						filePath,
-						errCopy.Error(),
-					),
-					formatter.RedColor,
-				),
-			)
+			util.Fatal(fmt.Sprintf(
+				"Failed to write to output file %s: %s",
+				filePath,
+				errCopy.Error(),
+			))
 		}
 
 		logrus.Info(

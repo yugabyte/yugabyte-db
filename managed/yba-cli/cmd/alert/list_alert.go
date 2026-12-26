@@ -33,7 +33,7 @@ var listAlertCmd = &cobra.Command{
 
 		sourceUUIDs, err := cmd.Flags().GetString("source-uuids")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(sourceUUIDs) {
 			alertAPIFilter.SetSourceUUIDs(strings.Split(sourceUUIDs, ","))
@@ -41,7 +41,7 @@ var listAlertCmd = &cobra.Command{
 
 		sourceName, err := cmd.Flags().GetString("source-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(sourceName) {
 			alertAPIFilter.SetSourceName(sourceName)
@@ -49,7 +49,7 @@ var listAlertCmd = &cobra.Command{
 
 		configurationUUID, err := cmd.Flags().GetString("configuration-uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(configurationUUID) {
 			alertAPIFilter.SetConfigurationUuid(configurationUUID)
@@ -57,7 +57,7 @@ var listAlertCmd = &cobra.Command{
 
 		configurationTypes, err := cmd.Flags().GetString("configuration-types")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(configurationTypes) {
 			alertAPIFilter.SetConfigurationTypes(strings.Split(configurationTypes, ","))
@@ -65,7 +65,7 @@ var listAlertCmd = &cobra.Command{
 
 		severities, err := cmd.Flags().GetString("severities")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(severities) {
 			severitiesList := strings.Split(severities, ",")
@@ -79,7 +79,7 @@ var listAlertCmd = &cobra.Command{
 
 		states, err := cmd.Flags().GetString("states")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(states) {
 			statesList := strings.Split(states, ",")
@@ -93,7 +93,7 @@ var listAlertCmd = &cobra.Command{
 
 		uuids, err := cmd.Flags().GetString("uuids")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(uuids) {
 			alertAPIFilter.SetUuids(strings.Split(uuids, ","))
@@ -101,7 +101,7 @@ var listAlertCmd = &cobra.Command{
 
 		sort, err := cmd.Flags().GetString("sorting-field")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if strings.Compare(sort, "create-time") == 0 {
 			sort = "createTime"
@@ -120,7 +120,7 @@ var listAlertCmd = &cobra.Command{
 
 		alertAPIDirection, err := cmd.Flags().GetString("direction")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		alertAPIQuery := ybaclient.AlertPagedApiQuery{
@@ -171,7 +171,7 @@ var listAlertCmd = &cobra.Command{
 				"List more entries",
 				viper.GetBool("force"))
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 			offset += int32(len(r.GetEntities()))

@@ -28,14 +28,12 @@ var deleteSupportBundleUniverseCmd = &cobra.Command{
 		uuid := util.MustGetFlagString(cmd, "uuid")
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.SupportBundleOperation)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 		}
 
@@ -48,13 +46,13 @@ var deleteSupportBundleUniverseCmd = &cobra.Command{
 			viper.GetBool("force"),
 		)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.SupportBundleOperation)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universe.GetName()
@@ -62,7 +60,7 @@ var deleteSupportBundleUniverseCmd = &cobra.Command{
 
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rDelete, response, err := authAPI.DeleteSupportBundle(universeUUID, uuid).Execute()
@@ -75,12 +73,9 @@ var deleteSupportBundleUniverseCmd = &cobra.Command{
 				formatter.Colorize(uuid, formatter.GreenColor), universeName, universeUUID))
 
 		} else {
-			logrus.Errorf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"An error occurred while deleting support bundle %s from universe %s (%s)\n",
-						formatter.Colorize(uuid, formatter.GreenColor), universeName, universeUUID),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while deleting support bundle %s from universe %s (%s)",
+				formatter.Colorize(uuid, formatter.GreenColor), universeName, universeUUID))
 		}
 
 	},

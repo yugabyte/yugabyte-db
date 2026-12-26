@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	ybaclient "github.com/yugabyte/platform-go-client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/storageconfiguration/storageconfigurationutil"
@@ -28,14 +27,11 @@ var createS3StorageConfigurationCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		storageNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(storageNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No storage configuration name found to create\n",
-					formatter.RedColor))
+			util.Fatal("No storage configuration name found to create")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -43,12 +39,12 @@ var createS3StorageConfigurationCmd = &cobra.Command{
 
 		storageName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		backupLocation, err := cmd.Flags().GetString("backup-location")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		storageCode := util.S3StorageConfigType
@@ -58,7 +54,7 @@ var createS3StorageConfigurationCmd = &cobra.Command{
 		}
 		isIAM, err := cmd.Flags().GetBool("use-iam-instance-profile")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if isIAM {
@@ -66,16 +62,16 @@ var createS3StorageConfigurationCmd = &cobra.Command{
 		} else {
 			accessKeyID, err := cmd.Flags().GetString("access-key-id")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			secretAccessKey, err := cmd.Flags().GetString("secret-access-key")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if len(accessKeyID) == 0 && len(secretAccessKey) == 0 {
 				awsCreds, err := util.AwsCredentialsFromEnv()
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				data[util.AWSAccessKeyEnv] = awsCreds.AccessKeyID
 				data[util.AWSSecretAccessKeyEnv] = awsCreds.SecretAccessKey

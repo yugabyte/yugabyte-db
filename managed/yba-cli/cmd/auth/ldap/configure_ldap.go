@@ -25,33 +25,20 @@ var configureLDAPCmd = &cobra.Command{
 		port := util.MustGetFlagInt64(cmd, "ldap-port")
 		// check if port is a valid number
 		if port < 0 || port > 65535 {
-			logrus.Fatal(
-				formatter.Colorize(
-					"Port must be a valid number between 0 and 65535",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Port must be a valid number between 0 and 65535")
 		}
 		ldapSSLProtocol := strings.ToLower(util.MaybeGetFlagString(cmd, "ldap-ssl-protocol"))
 		if ldapSSLProtocol != "" && ldapSSLProtocol != util.LDAPWithSSL &&
 			ldapSSLProtocol != util.LDAPWithStartTLS && ldapSSLProtocol != util.LDAPWithoutSSL {
-			logrus.Fatal(
-				formatter.Colorize(
-					"Invalid value for --ldap-ssl-protocol. Possible values are none, ldaps and starttls.",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Invalid value for --ldap-ssl-protocol. " +
+				"Possible values are none, ldaps and starttls.")
 		}
 		ldapTLSVersion := util.MaybeGetFlagString(cmd, "ldap-tls-version")
 		if ldapTLSVersion != "" && ldapTLSVersion != util.LdapTLSVersion1 &&
 			ldapTLSVersion != util.LdapTLSVersion1_1 &&
 			ldapTLSVersion != util.LdapTLSVersion1_2 {
-			logrus.Fatal(
-				formatter.Colorize(
-					"Invalid value for --ldap-tls-version. Possible values are TLSv1, TLSv1_1 and TLSv1_2.",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Invalid value for --ldap-tls-version. " +
+				"Possible values are TLSv1, TLSv1_1 and TLSv1_2.")
 		}
 		ldapSearchAttribute := util.MaybeGetFlagString(cmd, "ldap-search-attribute")
 		ldapSearchFilter := util.MaybeGetFlagString(cmd, "ldap-search-filter")
@@ -66,12 +53,7 @@ var configureLDAPCmd = &cobra.Command{
 		ldapDefaultRole := util.MaybeGetFlagString(cmd, "default-role")
 		if ldapDefaultRole != "" && ldapDefaultRole != "ReadOnly" &&
 			ldapDefaultRole != "ConnectOnly" {
-			logrus.Fatal(
-				formatter.Colorize(
-					"Invalid value for --default-role. Possible values are ReadOnly and ConnectOnly.",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Invalid value for --default-role. Possible values are ReadOnly and ConnectOnly.")
 		}
 		useGroupSearchQuery := util.MustGetFlagBool(cmd, "group-use-query")
 		ldapGroupMemberOfAttrobute := util.GetFlagValueAsStringIfSet(cmd, "group-member-attribute")
@@ -87,12 +69,8 @@ var configureLDAPCmd = &cobra.Command{
 		if groupSearchScope != "" && groupSearchScope != util.LdapGroupSearchScopeObject &&
 			groupSearchScope != util.LdapGroupSearchScopeOneLevel &&
 			groupSearchScope != util.LdapGroupSearchScopeSubtree {
-			logrus.Fatal(
-				formatter.Colorize(
-					"Invalid value for --group-search-scope. Possible values are OBJECT, ONELEVEL and SUBTREE.",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Invalid value for --group-search-scope. " +
+				"Possible values are OBJECT, ONELEVEL and SUBTREE.")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {

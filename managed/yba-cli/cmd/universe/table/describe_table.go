@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -27,22 +26,20 @@ var describeTableCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		universeNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeNameFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to describe\n", formatter.RedColor))
+			util.Fatal("No universe name found to describe")
 		}
 
 		tableUUIDFlag, err := cmd.Flags().GetString("table-uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(tableUUIDFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No table uuid found to describe\n", formatter.RedColor))
+			util.Fatal("No table uuid found to describe")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -51,7 +48,7 @@ var describeTableCmd = &cobra.Command{
 		universeListRequest := authAPI.ListUniverses()
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		universeListRequest = universeListRequest.Name(universeName)
 
@@ -61,18 +58,14 @@ var describeTableCmd = &cobra.Command{
 		}
 
 		if len(rUniverse) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No universes with name: %s found\n", universeName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No universes with name: %s found", universeName))
 		}
 
 		universeUUID := rUniverse[0].GetUniverseUUID()
 
 		tableUUID, err := cmd.Flags().GetString("table-uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rTable, response, err := authAPI.DescribeTable(universeUUID, tableUUID).Execute()

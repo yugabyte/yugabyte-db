@@ -30,7 +30,7 @@ var listMaintenanceWindowCmd = &cobra.Command{
 		maintenanceWindowListFilter := ybaclient.MaintenanceWindowApiFilter{}
 		states, err := cmd.Flags().GetString("states")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(states) {
 			statesList := strings.Split(states, ",")
@@ -44,7 +44,7 @@ var listMaintenanceWindowCmd = &cobra.Command{
 
 		uuids, err := cmd.Flags().GetString("uuids")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(uuids) {
 			maintenanceWindowListFilter.SetUuids(strings.Split(uuids, ","))
@@ -54,7 +54,7 @@ var listMaintenanceWindowCmd = &cobra.Command{
 			ListMaintenanceWindowsRequest(maintenanceWindowListFilter)
 		maintenanceWindowName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		r, response, err := maintenanceWindowListRequest.Execute()

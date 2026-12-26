@@ -28,7 +28,7 @@ func ListChannelUtil(cmd *cobra.Command, commandCall, channelType string) {
 	}
 	name, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	r := ListAndFilterAlertChannels(authAPI, callSite, "List", name, channelType)
@@ -60,7 +60,7 @@ func DeleteChannelUtil(cmd *cobra.Command, commandCall, channelType string) {
 
 	channelName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	alerts := ListAndFilterAlertChannels(
@@ -72,11 +72,7 @@ func DeleteChannelUtil(cmd *cobra.Command, commandCall, channelType string) {
 	)
 
 	if len(alerts) < 1 {
-		logrus.Fatalf(
-			formatter.Colorize(
-				fmt.Sprintf("No alert channels with name: %s found\n", channelName),
-				formatter.RedColor),
-		)
+		util.Fatal(fmt.Sprintf("No alert channels with name: %s found", channelName))
 	}
 
 	alertUUID := alerts[0].GetUuid()
@@ -93,12 +89,9 @@ func DeleteChannelUtil(cmd *cobra.Command, commandCall, channelType string) {
 			formatter.Colorize(channelName, formatter.GreenColor), alertUUID))
 
 	} else {
-		logrus.Errorf(
-			formatter.Colorize(
-				fmt.Sprintf(
-					"An error occurred while deleting alert channel %s (%s)\n",
-					formatter.Colorize(channelName, formatter.GreenColor), alertUUID),
-				formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"An error occurred while deleting alert channel %s (%s)",
+			formatter.Colorize(channelName, formatter.GreenColor), alertUUID))
 	}
 }
 
@@ -111,7 +104,7 @@ func DescribeChannelUtil(cmd *cobra.Command, commandCall, channelType string) {
 	authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
 	channelName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	r := ListAndFilterAlertChannels(authAPI, callSite, "Describe", channelName, channelType)
@@ -126,11 +119,7 @@ func DescribeChannelUtil(cmd *cobra.Command, commandCall, channelType string) {
 	}
 
 	if len(r) < 1 {
-		logrus.Fatalf(
-			formatter.Colorize(
-				fmt.Sprintf("No alert channels with name: %s found\n", channelName),
-				formatter.RedColor,
-			))
+		util.Fatal(fmt.Sprintf("No alert channels with name: %s found", channelName))
 	}
 
 	channelCtx := formatter.Context{
@@ -146,19 +135,16 @@ func ValidateDeleteChannelUtil(cmd *cobra.Command) {
 	viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 	name, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if len(name) == 0 {
-		logrus.Fatal(
-			formatter.Colorize(
-				"No name specified to delete alert channel\n",
-				formatter.RedColor))
+		util.Fatal("No name specified to delete alert channel")
 	}
 	err = util.ConfirmCommand(
 		fmt.Sprintf("Are you sure you want to delete %s: %s", "alert channel", name),
 		viper.GetBool("force"))
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+		util.FatalErr(err)
 	}
 }
 
@@ -166,16 +152,11 @@ func ValidateDeleteChannelUtil(cmd *cobra.Command) {
 func ValidateChannelUtil(cmd *cobra.Command, operation string) {
 	channelNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if len(channelNameFlag) == 0 {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize(
-				"No alert channel name found to +"+operation+"\n",
-				formatter.RedColor,
-			),
-		)
+		util.Fatal("No alert channel name found to " + operation)
 	}
 }
 
@@ -185,7 +166,7 @@ func ListAndFilterAlertChannels(
 ) []util.AlertChannel {
 	alerts, err := authAPI.ListAlertChannelsRest(callSite, operation)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	if !util.IsEmptyString(channelName) {
@@ -220,17 +201,15 @@ func CreateChannelUtil(
 ) {
 	r, err := authAPI.CreateAlertChannelRest(reqBody, callSite)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	alertChannelUUID := r.GetUuid()
 
 	if util.IsEmptyString(alertChannelUUID) {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf(
-				"An error occurred while adding alert channel %s\n",
-				name),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"An error occurred while adding alert channel %s",
+			name))
 	}
 
 	logrus.Infof(
@@ -256,17 +235,15 @@ func UpdateChannelUtil(
 ) {
 	r, err := authAPI.UpdateAlertChannelRest(uuid, callSite, reqBody)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	alertChannelUUID := r.GetUuid()
 
 	if util.IsEmptyString(alertChannelUUID) {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf(
-				"An error occurred while updating alert channel %s\n",
-				name),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"An error occurred while updating alert channel %s",
+			name))
 	}
 
 	logrus.Infof(

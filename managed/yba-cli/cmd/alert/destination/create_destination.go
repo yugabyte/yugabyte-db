@@ -30,13 +30,10 @@ var createDestinationAlertCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(name) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No name specified to create alert destination\n",
-					formatter.RedColor))
+			util.Fatal("No name specified to create alert destination")
 		}
 
 	},
@@ -46,17 +43,17 @@ var createDestinationAlertCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		setDefault, err := cmd.Flags().GetBool("set-default")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		channelNames, err := cmd.Flags().GetString("channels")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		channelUUIDs := make([]string, 0)
@@ -67,10 +64,7 @@ var createDestinationAlertCmd = &cobra.Command{
 		}
 
 		if len(channels) == 0 {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No alert channels found in YugabyteDB Anywhere\n",
-					formatter.RedColor))
+			util.Fatal("No alert channels found in YugabyteDB Anywhere")
 		}
 
 		for _, channelName := range strings.Split(channelNames, ",") {
@@ -82,20 +76,13 @@ var createDestinationAlertCmd = &cobra.Command{
 		}
 
 		if len(channelUUIDs) == 0 {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No alert channels found in YugabyteDB Anywhere with names: "+channelNames+"\n",
-					formatter.RedColor))
+			util.Fatal("No alert channels found in YugabyteDB Anywhere with names: " + channelNames)
 		}
 
 		if len(channelUUIDs) != len(strings.Split(channelNames, ",")) {
-			logrus.Fatal(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"Could not find all alert channels with names: %s\n",
-						channelNames),
-					formatter.RedColor),
-			)
+			util.Fatal(fmt.Sprintf(
+				"Could not find all alert channels with names: %s",
+				channelNames))
 		}
 
 		reqBody := ybaclient.AlertDestinationFormData{
@@ -119,11 +106,9 @@ var createDestinationAlertCmd = &cobra.Command{
 		alertConfigUUID := alertDestination.GetUuid()
 
 		if util.IsEmptyString(alertConfigUUID) {
-			logrus.Fatal(formatter.Colorize(
-				fmt.Sprintf(
-					"An error occurred while adding alert destination %s\n",
-					name),
-				formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while adding alert destination %s",
+				name))
 		}
 
 		logrus.Infof(

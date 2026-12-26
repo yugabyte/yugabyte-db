@@ -30,31 +30,26 @@ var detachUniverseCmd = &cobra.Command{
 
 		allowed, version, err := authAPI.NewAttachDetachYBAVersionCheck()
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if !allowed {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"YugabyteDB Anywhere version %s does not support attach/detach universe commands."+
-							" Upgrade to stable version %s.\n",
-						version,
-						util.YBAAllowNewAttachDetachMinStableVersion,
-					),
-					formatter.RedColor,
-				),
-			)
+			util.Fatal(fmt.Sprintf(
+				"YugabyteDB Anywhere version %s does not support attach/detach universe commands."+
+					" Upgrade to stable version %s.\n",
+				version,
+				util.YBAAllowNewAttachDetachMinStableVersion,
+			))
 		}
 
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		skipReleases, err := cmd.Flags().GetBool("skip-releases")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeListRequest := authAPI.ListUniverses()
@@ -66,11 +61,7 @@ var detachUniverseCmd = &cobra.Command{
 		}
 
 		if len(rList) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No universes with name: %s found\n", universeName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No universes with name: %s found", universeName))
 		}
 
 		var universeUUID string
@@ -94,19 +85,14 @@ var detachUniverseCmd = &cobra.Command{
 		// For binary responses, ignore the "undefined response type" error and use httpResponse.Body
 		contentType := httpResponse.Header.Get("Content-Type")
 		if contentType != "application/gzip" && contentType != "application/octet-stream" {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"Expected gzip response but got: "+contentType+"\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Expected gzip response but got: " + contentType)
 		}
 
 		defer httpResponse.Body.Close()
 
 		path, err := cmd.Flags().GetString("path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		directoryPath := ""
@@ -117,7 +103,7 @@ var detachUniverseCmd = &cobra.Command{
 		} else {
 			directoryPath, perms, err = util.GetCLIConfigDirectoryPath()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		if len(directoryPath) == 0 {
@@ -130,31 +116,21 @@ var detachUniverseCmd = &cobra.Command{
 
 		outFile, errCreate := os.Create(specFilePath)
 		if errCreate != nil {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"Failed to create output file %s: %s\n",
-						specFilePath,
-						errCreate.Error(),
-					),
-					formatter.RedColor,
-				),
-			)
+			util.Fatal(fmt.Sprintf(
+				"Failed to create output file %s: %s",
+				specFilePath,
+				errCreate.Error(),
+			))
 		}
 		defer outFile.Close()
 
 		_, errCopy := io.Copy(outFile, httpResponse.Body)
 		if errCopy != nil {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"Failed to write to output file %s: %s\n",
-						specFilePath,
-						errCopy.Error(),
-					),
-					formatter.RedColor,
-				),
-			)
+			util.Fatal(fmt.Sprintf(
+				"Failed to write to output file %s: %s",
+				specFilePath,
+				errCopy.Error(),
+			))
 		}
 
 		logrus.Infof("The universe %s (%s) has been detached\n",
