@@ -848,6 +848,14 @@ int yb_auth_frontend_passthrough(od_client_t *client, od_server_t *server)
 						&client->yb_vars_startup, name,
 						name_len, value, value_len);
 				}
+
+				/*
+				 * A startup value, or with no flags a default of the
+				 * role, database or server.
+				 */
+				if (strcmp("idle_session_timeout", name) == 0)
+					yb_client_set_idle_session_timeout(
+						client, value);
 			}
 
 			machine_msg_free(msg);

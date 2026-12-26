@@ -50,6 +50,8 @@ struct od_client {
 	uint64_t time_accept;
 	uint64_t time_setup;
 	uint64_t time_last_active;
+	/* YB: the client's idle_session_timeout in microseconds, 0 if disabled */
+	uint64_t yb_idle_session_timeout_us;
 
 	bool physical_rep;
 	bool logical_rep;
@@ -174,6 +176,8 @@ static inline void od_client_init(od_client_t *client)
 	client->global = NULL;
 	client->time_accept = 0;
 	client->time_setup = 0;
+	client->time_last_active = 0;
+	client->yb_idle_session_timeout_us = 0;
 	client->notify_io = NULL;
 	client->ctl.op = OD_CLIENT_OP_NONE;
 	client->physical_rep = false;
@@ -295,6 +299,36 @@ static inline void yb_client_param_status_sent(od_client_t *client, char *name,
 	else if (yb_kiwi_var_set(var, value, value_len) == -1)
 		yb_kiwi_vars_remove_if_exists(&client->yb_vars_reported, name,
 					      name_len);
+}
+
+/*
+ * YB: Convert a millisecond GUC value as reported to Connection Manager to
+ * microseconds. Postgres reports it as a plain integer, without a unit (see
+ * ReportGUCOption()). Returns -1 if the value is malformed.
+ */
+static inline int64_t yb_parse_ms_guc_us(const char *value)
+{
+	char *end;
+	errno = 0;
+	unsigned long long ms = strtoull(value, &end, 10);
+	if (*value == '\0' || *end != '\0' || errno != 0 || *value == '-' ||
+	    ms > INT64_MAX / 1000)
+		return -1;
+	return (int64_t)(ms * 1000);
+}
+
+/*
+ * YB: Set the client's idle_session_timeout from the value Postgres reported
+ * for it.
+ */
+static inline void yb_client_set_idle_session_timeout(od_client_t *client,
+						      const char *value)
+{
+	client->yb_idle_session_timeout_us = 0;
+
+	int64_t timeout_us = yb_parse_ms_guc_us(value);
+	if (timeout_us > 0)
+		client->yb_idle_session_timeout_us = (uint64_t)timeout_us;
 }
 
 /*

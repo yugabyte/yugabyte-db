@@ -1119,6 +1119,15 @@ static inline int od_backend_startup(od_server_t *server,
 						name, name_len, value,
 						value_len);
 				}
+
+				/*
+				 * A startup value, or with no flags a default of the
+				 * role, database or server.
+				 */
+				if (strcmp("idle_session_timeout", name) == 0)
+					yb_client_set_idle_session_timeout(
+						client->yb_external_client,
+						value);
 			} else if ((name_len != sizeof("session_authorization") ||
 				strncmp(name, "session_authorization", name_len))) {
 				// set server parameters, ignore startup session_authorization
@@ -1714,12 +1723,23 @@ int od_backend_update_parameter(od_server_t *server, char *context, char *data,
 					      name_len);
 
 	if (!server_only) {
-		if (flags & YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION)
+		bool is_idle_session_timeout =
+			strcmp("idle_session_timeout", name) == 0;
+
+		if (flags & YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION) {
 			kiwi_vars_update(&client->yb_vars_session, name,
 					 name_len, value, value_len);
-		else if (flags & YB_PARAM_STATUS_SESSION_VAL_RESET)
+			if (is_idle_session_timeout)
+				yb_client_set_idle_session_timeout(client,
+								   value);
+		} else if (flags & YB_PARAM_STATUS_SESSION_VAL_RESET) {
 			yb_kiwi_vars_remove_if_exists(&client->yb_vars_session,
 						      name, name_len);
+			/* The reported value is the one restored */
+			if (is_idle_session_timeout)
+				yb_client_set_idle_session_timeout(client,
+								   value);
+		}
 	}
 
 	return 0;
