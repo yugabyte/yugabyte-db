@@ -2948,7 +2948,7 @@ AlterSubscriptionOwner_internal(Relation rel, HeapTuple tup, Oid newOwnerId)
 
 	/*
 	 * YB: re-read the row under the subscription lock, as AlterSubscription
-	 * does.  The caller frees its own copy.
+	 * does.  This function frees the new copy, the caller its own.
 	 */
 	if (IsYugaByteEnabled())
 	{
@@ -2970,7 +2970,11 @@ AlterSubscriptionOwner_internal(Relation rel, HeapTuple tup, Oid newOwnerId)
 	Assert(form->subdbid == MyDatabaseId);
 
 	if (form->subowner == newOwnerId)
+	{
+		if (IsYugaByteEnabled())
+			heap_freetuple(tup);
 		return;
+	}							/* YB */
 
 	if (!object_ownercheck(SubscriptionRelationId, form->oid, GetUserId()))
 		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_SUBSCRIPTION,
@@ -3027,6 +3031,9 @@ AlterSubscriptionOwner_internal(Relation rel, HeapTuple tup, Oid newOwnerId)
 	/* Wake up related background processes to handle this change quickly. */
 	ApplyLauncherWakeupAtCommit();
 	LogicalRepWorkersWakeupAtCommit(form->oid);
+
+	if (IsYugaByteEnabled())
+		heap_freetuple(tup);
 }
 
 /*
