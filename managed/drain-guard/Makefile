@@ -7,6 +7,12 @@ GOARCH ?= $(shell go env GOARCH)
 # GOOS/GOARCH pairs for build-all, each written to $(BIN_NAME)-<os>-<arch>.
 PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
+# The FIPS 140-3 validated build of the Go Cryptographic Module: v1.0.0 is CMVP certificate
+# #5247. Building with it links that module and defaults the binary to GODEBUG=fips140=on, which
+# "go version -m <binary>" records. Overridable so a build can be pointed at a newer module once
+# one is certified, but the default is the certified one - not the newest.
+GOFIPS140 ?= v1.0.0
+
 .DELETE_ON_ERROR:
 
 .PHONY: all
@@ -14,7 +20,7 @@ all: fmt vet test build
 
 .PHONY: build
 build:
-	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) \
+	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) GOFIPS140=$(GOFIPS140) \
 	  go build -trimpath -ldflags="-s -w" -o $(BIN_DIR)/$(BIN_NAME) $(MAIN_PKG)
 
 # For DrainGuardLocalTest: adds the test-only pod source (--test-pods-file, -tags testpods).
