@@ -13,6 +13,10 @@
 
 #pragma once
 
+#include <string>
+#include <unordered_set>
+
+#include "yb/util/slice.h"
 #include "yb/util/status_fwd.h"
 
 #include "yb/yql/pggate/pg_tools.h"
@@ -26,9 +30,11 @@ class InsertOnConflictBuffer {
 
   // Functions to manipulate the key cache
   Status AddIndexKey(
-      const LightweightTableYbctid& key, const YbcPgInsertOnConflictKeyInfo& key_info);
-  Result<YbcPgInsertOnConflictKeyInfo> DeleteIndexKey(const LightweightTableYbctid& key);
+      const LightweightTableYbctid& key, const YbcPgInsertOnConflictKeyInfo& key_info,
+      Slice row_ybctid);
+  Result<YbcPgInsertOnConflictKeyInfo> GetIndexKey(const LightweightTableYbctid& key) const;
   Result<YbcPgInsertOnConflictKeyInfo> DeleteNextIndexKey();
+  void RetireRow(Slice row_ybctid);
   YbcPgInsertOnConflictKeyState IndexKeyExists(const LightweightTableYbctid& key) const;
   int64_t GetNumIndexKeys() const;
 
@@ -41,7 +47,13 @@ class InsertOnConflictBuffer {
   bool IsEmpty() const;
 
  private:
-  using InsertOnConflictMap = TableYbctidMap<YbcPgInsertOnConflictKeyInfo>;
+  struct KeyEntry {
+    YbcPgInsertOnConflictKeyInfo info;
+    // The base table row that owns the index key. Empty if the batch read did not fetch the row.
+    std::string row_ybctid;
+  };
+
+  using InsertOnConflictMap = TableYbctidMap<KeyEntry>;
 
   YbcPgInsertOnConflictKeyState IndexKeyExists(const TableYbctid& ybctid) const;
   YbcPgInsertOnConflictKeyInfo DoDeleteIndexKey(InsertOnConflictMap::iterator& iter);
@@ -50,6 +62,11 @@ class InsertOnConflictBuffer {
 
   // An iterator to the map holding the index scan slots. Used to drop the slots one by one.
   InsertOnConflictMap::iterator keys_iter_;
+
+  // Rows that this command updated after the batch read. Their entries in keys_ hold the old
+  // version of the row, so they no longer count as read keys. The entries stay in keys_ because
+  // the map owns their slots until the batch ends.
+  std::unordered_set<std::string> retired_rows_;
 
   // Returns a set of tuple IDs representing modified tuples
   static TableYbctidSet& IntentKeys();
