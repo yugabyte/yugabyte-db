@@ -58,6 +58,24 @@ static const char *const YbDbAdminVariables[] = {
 	"yb_pg_stat_plans_show_max_exec_params",
 };
 
+/*
+ * YB: Whether the current user is yb_db_admin and may set this PGC_SUSET
+ * variable as if a superuser.
+ */
+bool
+YbDbAdminCanSetVariable(const char *name)
+{
+	if (name == NULL || !IsYbDbAdminUser(GetUserId()))
+		return false;
+
+	for (size_t i = 0; i < lengthof(YbDbAdminVariables); i++)
+	{
+		if (strcmp(YbDbAdminVariables[i], name) == 0)
+			return true;
+	}
+	return false;
+}
+
 
 /*
  * SET command
@@ -66,21 +84,7 @@ void
 ExecSetVariableStmt(VariableSetStmt *stmt, bool isTopLevel)
 {
 	GucAction	action = stmt->is_local ? GUC_ACTION_LOCAL : GUC_ACTION_SET;
-	bool		YbDbAdminCanSet = false;
-
-	if (IsYbDbAdminUser(GetUserId()))
-	{
-		for (size_t i = 0;
-			 i < sizeof(YbDbAdminVariables) / sizeof(YbDbAdminVariables[0]);
-			 i++)
-		{
-			if (stmt->name && strcmp(YbDbAdminVariables[i], stmt->name) == 0)
-			{
-				YbDbAdminCanSet = true;
-				break;
-			}
-		}
-	}
+	bool		YbDbAdminCanSet = YbDbAdminCanSetVariable(stmt->name);
 
 	/*
 	 * Workers synchronize these parameters at the start of the parallel
