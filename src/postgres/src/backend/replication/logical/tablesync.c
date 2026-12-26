@@ -126,6 +126,8 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "utils/uuid.h"
+#include "yb/yql/pggate/ybc_pggate.h"
 
 List	   *table_states_not_ready = NIL;
 
@@ -133,6 +135,9 @@ static StringInfo copybuf = NULL;
 
 /* YB declarations */
 pg_noreturn static void YbExitNoApplyWorker(void);
+static const char *yb_universe_uuid_hex(void);
+static void yb_advance_sync_origin(ReplOriginId originid, XLogRecPtr startpos);
+static void yb_copy_from_buffered(CopyFromState cstate);
 
 /*
  * Wait until the relation sync state is set in the catalog to the expected
@@ -1227,10 +1232,25 @@ copy_table(Relation rel)
 										 NULL, false, false);
 
 	attnamelist = make_copy_attnamelist(relmapentry);
+
+	/*
+	 * YB: copy in one transaction, as upstream does, so that a failed copy
+	 * leaves nothing for its retry to copy on top of.  An explicit 0 turns off
+	 * both the batch commits and the non-transactional writes into a
+	 * colocated table that YB's COPY otherwise uses.
+	 */
+	if (IsYugaByteEnabled())
+		options = lappend(options,
+						  makeDefElem("rows_per_transaction",
+									  (Node *) makeInteger(0), -1));
+
 	cstate = BeginCopyFrom(pstate, rel, NULL, NULL, false, copy_read_data, attnamelist, options);
 
 	/* Do the copy */
-	(void) CopyFrom(cstate);
+	if (IsYugaByteEnabled())
+		yb_copy_from_buffered(cstate);
+	else
+		(void) CopyFrom(cstate);
 	EndCopyFrom(cstate);
 
 	logicalrep_rel_close(relmapentry, NoLock);
@@ -1257,6 +1277,37 @@ void
 ReplicationSlotNameForTablesync(Oid suboid, Oid relid,
 								char *syncslotname, Size szslot)
 {
+	/*
+	 * YB: every node has its own system identifier, and the slot is looked up
+	 * again by name from whichever node resumes the sync or drops the
+	 * subscription.  The universe UUID is what the nodes share.  With it the
+	 * name is at most 62 characters, which still fits a slot name.
+	 */
+	if (IsYugaByteEnabled())
+	{
+		const char *uuid = yb_universe_uuid_hex();
+
+		if (uuid == NULL)
+		{
+			/* MyLogicalRepWorker is unset in a backend running DDL. */
+			if (MyLogicalRepWorker != NULL && am_tablesync_worker())
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("could not determine the universe UUID, which names the tablesync slot"),
+						 errhint("The universe UUID is assigned once the AutoFlag master_enable_universe_uuid_heartbeat_check is promoted.")));
+
+			/*
+			 * The master assigns the UUID once and never clears it, so no
+			 * worker can have named a slot after it yet, and the caller's
+			 * drop (missing_ok) of a name no worker uses is a no-op.
+			 */
+			uuid = "";
+		}
+		snprintf(syncslotname, szslot, "pg_%u_sync_%u_%s", suboid, relid,
+				 uuid);
+		return;
+	}
+
 	snprintf(syncslotname, szslot, "pg_%u_sync_%u_" UINT64_FORMAT, suboid,
 			 relid, GetSystemIdentifier());
 }
@@ -1460,10 +1511,29 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 	 * The purpose of doing these before the copy is to avoid doing the copy
 	 * again due to any error in advancing or setting up origin tracking.
 	 */
-	LockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
-	replorigin_advance(originid, *origin_startpos, InvalidXLogRecPtr,
-					   true /* go backward */ , true /* WAL log */ );
-	UnlockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
+	if (!IsYugaByteEnabled())
+	{
+		LockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
+		replorigin_advance(originid, *origin_startpos, InvalidXLogRecPtr,
+						   true /* go backward */ , true /* WAL log */ );
+		UnlockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
+	}
+	else
+	{
+		/*
+		 * With object locking, the tserver keeps a lock until commit even
+		 * after it is released, so advancing here would hold
+		 * pg_replication_origin for the whole copy, and no other table's sync
+		 * and no CREATE SUBSCRIPTION anywhere could create an origin until it
+		 * ended.  Commit the advance first.  A copy that then fails leaves the
+		 * table in DATASYNC, and its retry advances from its own new slot.
+		 */
+		table_close(rel, NoLock);
+		CommitTransactionCommand();
+		yb_advance_sync_origin(originid, *origin_startpos);
+		StartTransactionCommand();
+		rel = table_open(MyLogicalRepWorker->relid, RowExclusiveLock);
+	}
 
 	replorigin_session_setup(originid, 0);
 	replorigin_xact_state.origin = originid;
@@ -1765,4 +1835,85 @@ YbExitNoApplyWorker(void)
 			(errmsg("logical replication table synchronization worker for subscription %u, table %u will stop because this node no longer runs the subscription's apply worker",
 					MyLogicalRepWorker->subid, MyLogicalRepWorker->relid)));
 	proc_exit(0);
+}
+
+/*
+ * YB: The universe UUID without its dashes, so that it can be part of a
+ * replication slot name, or NULL if the universe has none yet: the master
+ * assigns it once the AutoFlag master_enable_universe_uuid_heartbeat_check is
+ * promoted.  It comes from the master rather than this node's tserver, which
+ * stores it only once a heartbeat delivers it, so that all nodes agree on
+ * whether there is one.  It never changes once set, so it is fetched once per
+ * process.  A malformed UUID is an error rather than NULL, which would make a
+ * DDL backend use an empty suffix and miss the slot a worker created.
+ */
+static const char *
+yb_universe_uuid_hex(void)
+{
+	static char hex[2 * UUID_LEN + 1] = "";
+
+	if (hex[0] == '\0')
+	{
+		const char *uuid = NULL;
+		char		buf[sizeof(hex)];
+		size_t		len = 0;
+		const char *c;
+
+		HandleYBStatus(YBCGetUniverseUuid(&uuid));
+		if (uuid[0] == '\0')
+			return NULL;
+		for (c = uuid; *c; c++)
+		{
+			if (*c == '-')
+				continue;
+			if (len == 2 * UUID_LEN ||
+				!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f')))
+				break;
+			buf[len++] = *c;
+		}
+		if (*c != '\0' || len != 2 * UUID_LEN)
+			elog(ERROR, "malformed universe UUID \"%s\"", uuid);
+		buf[len] = '\0';
+		strlcpy(hex, buf, sizeof(hex));
+	}
+	return hex;
+}
+
+/*
+ * YB: Advance the tablesync origin to the copy's start position, in a
+ * transaction of its own.
+ */
+static void
+yb_advance_sync_origin(ReplOriginId originid, XLogRecPtr startpos)
+{
+	StartTransactionCommand();
+	LockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
+	replorigin_advance(originid, startpos, InvalidXLogRecPtr,
+					   true /* go backward */ , true /* WAL log */ );
+	UnlockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
+	CommitTransactionCommand();
+}
+
+/*
+ * YB: CopyFrom() with its writes buffered, as ProcessUtility does around a
+ * client's COPY; without it every row is a synchronous write RPC.  An error
+ * turns the buffering off before it propagates, since only
+ * yb_exec_query_wrapper resets it otherwise, and with disable_on_error the
+ * worker still writes pg_subscription before it exits.
+ */
+static void
+yb_copy_from_buffered(CopyFromState cstate)
+{
+	YBBeginOperationsBuffering();
+	PG_TRY();
+	{
+		(void) CopyFrom(cstate);
+		YBEndOperationsBuffering();
+	}
+	PG_CATCH();
+	{
+		YBResetOperationsBuffering();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 }

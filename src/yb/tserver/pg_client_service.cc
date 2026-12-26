@@ -128,6 +128,10 @@ DEFINE_RUNTIME_int32(pg_locks_retry_delay_ms, 200,
                      "Delay in milliseconds between retries during pg_locks operations. "
                      "Applied when  retrying tablet location lookups and GetLockStatus requests");
 
+DEFINE_test_flag(bool, ysql_hide_universe_uuid, false,
+    "Report no universe UUID to YSQL's yb_servers(), as a tserver does until a heartbeat delivers "
+    "the one the master assigned.");
+
 DEFINE_test_flag(uint64, delay_before_get_old_transactions_heartbeat_intervals, 0,
                  "When non-zero, we sleep for set transaction heartbeat interval periods before "
                  "fetching old transactions. This delay is implemented to ensure that the "
@@ -1876,7 +1880,18 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     for (const auto& server : tablet_servers_info.tablet_servers) {
       server.ToPB(resp->mutable_servers()->Add());
     }
-    resp->set_universe_uuid(VERIFY_RESULT(tablet_server_.GetUniverseUuid()));
+    if (!FLAGS_TEST_ysql_hide_universe_uuid) {
+      resp->set_universe_uuid(VERIFY_RESULT(tablet_server_.GetUniverseUuid()));
+    }
+    return Status::OK();
+  }
+
+  // Read from the master rather than this tserver, which stores the UUID only once a heartbeat
+  // delivers it: every node then agrees on whether there is one.
+  Status GetUniverseUuid(
+      const PgGetUniverseUuidRequestPB& req, PgGetUniverseUuidResponsePB* resp,
+      rpc::RpcContext* context) {
+    resp->set_universe_uuid(VERIFY_RESULT(client().GetUniverseUuid()));
     return Status::OK();
   }
 

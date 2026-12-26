@@ -2567,6 +2567,10 @@ Result<client::TabletServersInfo> PgApiImpl::ListTabletServers() {
   return pg_client_.ListLiveTabletServers(false);
 }
 
+Result<std::string> PgApiImpl::GetUniverseUuid() {
+  return pg_client_.GetUniverseUuid();
+}
+
 Status PgApiImpl::GetIndexBackfillProgress(
     std::vector<PgObjectId> oids, uint64_t* num_rows_read_from_table, double* num_rows_backfilled) {
   return pg_client_.GetIndexBackfillProgress(

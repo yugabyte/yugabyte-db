@@ -350,6 +350,9 @@ YB_DEFINE_TYPED_ENUM(PggateRPC, uint16_t,
   (kDestroyVirtualWALForCDC)
   (kGetConsistentChanges)
   (kUpdateAndPersistLSN)
+
+  // PgClientService RPCs, appended so as not to renumber the ones above
+  (kGetUniverseUuid)
 );
 
 struct WaitStatesDescription {
