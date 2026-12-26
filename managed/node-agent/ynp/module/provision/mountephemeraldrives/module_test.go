@@ -1157,9 +1157,11 @@ func TestAzureLUNMismatchMessageIncludesLUN(t *testing.T) {
 
 // ociDisk is a disk and its lsblk -nr -o NAME,MOUNTPOINT output. signature is what blkid -p
 // prints for it; a disk without one is blank. uuid is its filesystem UUID. blkidError makes blkid
-// fail to open the disk, and lsblkFails makes lsblk fail on it.
+// fail to open the disk, and lsblkFails makes lsblk fail on it. address is its SCSI
+// host:channel:target:lun, if any.
 type ociDisk struct {
 	name       string
+	address    string
 	tree       string
 	signature  string
 	uuid       string
@@ -1190,6 +1192,11 @@ func ociBootDisk(name string) ociDisk {
 	}
 }
 
+func (disk ociDisk) at(address string) ociDisk {
+	disk.address = address
+	return disk
+}
+
 func writeTestExecutable(t *testing.T, path string, content string) {
 	t.Helper()
 	writeTestFile(t, path, content)
@@ -1215,8 +1222,21 @@ func runOCIDiskResolver(
 	)
 	root := t.TempDir()
 	fixtures := filepath.Join(root, "lsblk")
+	sysClassBlock := filepath.Join(root, "sys", "class", "block")
 	diskList := "sr0 rom\n"
 	for _, disk := range disks {
+		if disk.address != "" {
+			device := filepath.Join(root, "sys", "devices", disk.address)
+			for _, dir := range []string{device, filepath.Join(sysClassBlock, disk.name)} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatalf("create %s: %v", dir, err)
+				}
+			}
+			link := filepath.Join(sysClassBlock, disk.name, "device")
+			if err := os.Symlink(device, link); err != nil {
+				t.Fatalf("link %s: %v", link, err)
+			}
+		}
 		diskList += disk.name + " disk\n"
 		writeTestFile(t, filepath.Join(fixtures, "tree", disk.name), disk.tree)
 		if disk.lsblkFails {
@@ -1276,12 +1296,14 @@ DEV_ROOT=/dev
 DEFAULT_SSD_DRIVES=$2
 read -r -a mounts <<< "$3"
 FSTAB_PATH=$4
+SYS_CLASS_BLOCK=$5
 source "$1"
 get_oci_drives
 printf '%s\n' "$get_oci_drives_rv"
 `
 	cmd := exec.Command(
-		"bash", "-c", script, "oci-disk-test", helperPath, requested, mountPaths, fstabPath)
+		"bash", "-c", script, "oci-disk-test", helperPath, requested, mountPaths, fstabPath,
+		sysClassBlock)
 	cmd.Env = append(
 		os.Environ(),
 		"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
@@ -1507,6 +1529,109 @@ func TestResolveOCIDrives(t *testing.T) {
 			mountPaths: "/mnt/d0",
 			want:       "sdc",
 		},
+		{
+			name: "device paths, boot volume is sdb",
+			disks: []ociDisk{
+				ociDataDisk("sda").at("0:0:0:3"),
+				ociBootDisk("sdb").at("0:0:0:1"),
+				ociDataDisk("sdc").at("0:0:0:2"),
+			},
+			requested:  "sdb sdc",
+			mountPaths: "/mnt/d0 /mnt/d1",
+			want:       "sdc sda",
+		},
+		{
+			name: "device paths, data volumes swapped",
+			disks: []ociDisk{
+				ociBootDisk("sda").at("2:0:0:1"),
+				ociDataDisk("sdb").at("2:0:0:3"),
+				ociDataDisk("sdc").at("2:0:0:2"),
+			},
+			requested:  "sdb sdc",
+			mountPaths: "/mnt/d0 /mnt/d1",
+			want:       "sdc sdb",
+		},
+		{
+			name: "fstab is followed over device paths",
+			disks: []ociDisk{
+				ociBootDisk("sda").at("0:0:0:1"),
+				ociDisk{name: "sdb", tree: "sdb \n", uuid: "uuid-1"}.at("0:0:0:2"),
+				ociDisk{name: "sdc", tree: "sdc \n", uuid: "uuid-0"}.at("0:0:0:3"),
+			},
+			requested:  "sdb sdc",
+			mountPaths: "/mnt/d0 /mnt/d1",
+			fstab:      ociFstab("uuid-0", "uuid-1"),
+			want:       "sdc sdb",
+		},
+		{
+			name: "fstab covers every volume, lsblk fails on the boot volume",
+			disks: []ociDisk{
+				ociDisk{name: "sda", tree: "sda \n", lsblkFails: true}.at("0:0:0:1"),
+				ociDisk{name: "sdb", tree: "sdb \n", uuid: "uuid-0"}.at("0:0:0:2"),
+			},
+			requested:  "sdb",
+			mountPaths: "/mnt/d0",
+			fstab:      ociFstab("uuid-0"),
+			want:       "sdb",
+		},
+		{
+			name: "device path for the one volume without an fstab entry",
+			disks: []ociDisk{
+				ociDataDisk("sda").at("0:0:0:3"),
+				ociBootDisk("sdb").at("0:0:0:1"),
+				ociDisk{name: "sdc", tree: "sdc \n", uuid: "uuid-0"}.at("0:0:0:2"),
+			},
+			requested:  "sdb sdc",
+			mountPaths: "/mnt/d0 /mnt/d1",
+			fstab:      ociFstab("uuid-0", ""),
+			want:       "sdc sda",
+		},
+		{
+			// OCI puts each on its own target, at the boot volume's LUN.
+			name: "volumes attached without device paths",
+			disks: []ociDisk{
+				ociDataDisk("sda").at("0:0:2:1"),
+				ociBootDisk("sdb").at("0:0:0:1"),
+				ociDataDisk("sdc").at("0:0:1:1"),
+			},
+			requested:  "sdb sdc",
+			mountPaths: "/mnt/d0 /mnt/d1",
+			want:       "sda sdc",
+		},
+		{
+			// Using sdc for sdb by its device path would leave sdc's own name on the same disk.
+			name: "only some volumes have device paths",
+			disks: []ociDisk{
+				ociBootDisk("sda").at("0:0:0:1"),
+				ociDataDisk("sdb").at("0:0:1:1"),
+				ociDataDisk("sdc").at("0:0:0:2"),
+			},
+			requested:  "sdb sdc",
+			mountPaths: "/mnt/d0 /mnt/d1",
+			want:       "sdb sdc",
+		},
+		{
+			name: "disk at the same LUN on another SCSI host",
+			disks: []ociDisk{
+				ociBootDisk("sda").at("0:0:0:1"),
+				ociDataDisk("sdb").at("0:0:1:1"),
+				ociDataDisk("sdc").at("3:0:0:2"),
+			},
+			requested:  "sdb",
+			mountPaths: "/mnt/d0",
+			want:       "sdb",
+		},
+		{
+			name: "boot volume is not at the device path address",
+			disks: []ociDisk{
+				ociBootDisk("sda").at("0:0:0:0"),
+				ociDataDisk("sdb").at("0:0:0:1"),
+				ociDataDisk("sdc").at("0:0:0:2"),
+			},
+			requested:  "sdb",
+			mountPaths: "/mnt/d0",
+			want:       "sdb",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -1598,6 +1723,38 @@ func TestResolveOCIDrivesRefusesRequestedDisk(t *testing.T) {
 			requested: "sdb",
 			fstab:     ociFstab("uuid-0"),
 			wantError: "Filesystem UUID uuid-0 for /mnt/d0 is on unexpected device /dev/sdb1",
+		},
+		{
+			// Falling back to the kernel names could swap the volumes.
+			name: "lsblk fails on the boot volume",
+			disks: []ociDisk{
+				ociDisk{name: "sda", tree: "sda \n", lsblkFails: true}.at("0:0:0:1"),
+				ociDataDisk("sdb").at("0:0:0:3"),
+				ociDataDisk("sdc").at("0:0:0:2"),
+			},
+			requested: "sdb sdc",
+			wantError: "Cannot tell whether disk sda is the boot volume",
+		},
+		{
+			name: "disk attached with the device path has partitions",
+			disks: []ociDisk{
+				ociBootDisk("sda").at("0:0:0:1"),
+				ociDataDisk("sdb").at("0:0:0:3"),
+				ociDisk{name: "sdc", tree: "sdc \nsdc1 \n"}.at("0:0:0:2"),
+			},
+			requested: "sdb",
+			wantError: "Requested disk sdc has partitions or holders. Refusing to format it.",
+		},
+		{
+			name: "disk attached with the device path holds another mount path's filesystem",
+			disks: []ociDisk{
+				ociBootDisk("sda").at("0:0:0:1"),
+				ociDataDisk("sdb").at("0:0:0:3"),
+				ociDisk{name: "sdc", tree: "sdc \n", uuid: "uuid-1"}.at("0:0:0:2"),
+			},
+			requested: "sdb sdc",
+			fstab:     ociFstab("", "uuid-1"),
+			wantError: "Requested disk sdc holds the filesystem",
 		},
 	}
 	for _, test := range tests {

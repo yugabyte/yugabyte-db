@@ -2,13 +2,18 @@
 #
 # OCI data disk discovery helpers.
 #
-# YBA attaches OCI block volumes to the running instance without a device path,
-# and asks for them as sdb, sdc, ..., assuming the boot volume is sda. The
-# kernel doesn't always name them in that order: the boot volume can take a
-# requested name, and a data volume a name YBA did not request.
+# YBA asks for OCI block volumes as sdb, sdc, ..., assuming the boot volume is
+# sda. The kernel doesn't always name them in that order: the boot volume can
+# take a requested name, and a data volume a name YBA did not request.
+#
+# YBA attaches the volume it asks for as sdb with the device path
+# /dev/oracleoci/oraclevdb, and so on, which fixes its SCSI address. Volumes on
+# images with consistent device paths turned off, or attached by an older YBA,
+# have no device path.
 #
 # The caller defines:
 #   DEV_ROOT            (normally /dev)
+#   SYS_CLASS_BLOCK     (normally /sys/class/block)
 #   FSTAB_PATH          (normally /etc/fstab)
 #   DEFAULT_SSD_DRIVES  the device names YBA requested, e.g. "sdb sdc"
 #   mounts              the mount paths YBA requested, in the same order
@@ -158,24 +163,101 @@ oci_fstab_disk() {
   oci_fstab_disk_rv=${devices##*/}
 }
 
+# Sets oci_disk_names and oci_disk_addresses to the whole sd disks on the boot
+# volume's SCSI target and their host:channel:target:lun addresses. Leaves them
+# empty when the boot volume is not at target 0, LUN 1, where device paths put
+# it: the LUNs then don't follow the device paths. Returns 1 when lsblk fails on
+# the disk at that address.
+oci_list_addressed_disks() {
+  local -a names=()
+  local -a addresses=()
+  local path=""
+  local name=""
+  local address=""
+  local boot_address=""
+  local rc=0
+  local i=0
+
+  oci_disk_names=()
+  oci_disk_addresses=()
+  for path in "$SYS_CLASS_BLOCK"/sd*; do
+    name=${path##*/}
+    if ! [[ "$name" =~ ^sd[a-z]+$ ]]; then
+      continue
+    fi
+    address=$(readlink -e -- "$path/device") || continue
+    address=${address##*/}
+    names+=("$name")
+    addresses+=("$address")
+    if ! [[ "$address" =~ ^[0-9]+:[0-9]+:0:1$ ]]; then
+      continue
+    fi
+    rc=0
+    oci_disk_tree "$name" || rc=$?
+    if [[ $rc -gt 1 ]]; then
+      echo >&2 "Cannot tell whether disk $name is the boot volume."
+      return 1
+    fi
+    if [[ $rc -eq 0 ]] && oci_tree_is_boot_volume "$oci_disk_tree_rv"; then
+      boot_address=$address
+    fi
+  done
+  if [[ -z "$boot_address" ]]; then
+    return 0
+  fi
+  for i in "${!names[@]}"; do
+    if [[ "${addresses[i]%:*}" == "${boot_address%:*}" ]]; then
+      oci_disk_names+=("${names[i]}")
+      oci_disk_addresses+=("${addresses[i]}")
+    fi
+  done
+}
+
+# Sets oci_addressed_disk_rv to the disk attached with the device path for the
+# given requested name, from oci_list_addressed_disks, or an empty string. Its
+# LUN is the position of the path's letter in the alphabet: 2 for sdb and
+# /dev/oracleoci/oraclevdb. Oracle's udev rule names the /dev/oracleoci links
+# from the LUN too, but only some images have that rule, and it ignores the
+# target, so a volume attached without a path takes the boot volume's link.
+oci_addressed_disk() {
+  local lun=0
+  local i=0
+
+  oci_addressed_disk_rv=""
+  if ! [[ "$1" =~ ^sd[b-z]$ ]]; then
+    return 0
+  fi
+  printf -v lun '%d' "'${1#sd}"
+  lun=$((lun - 96))
+  for i in "${!oci_disk_names[@]}"; do
+    if [[ "${oci_disk_addresses[i]##*:}" == "$lun" ]]; then
+      oci_addressed_disk_rv=${oci_disk_names[i]}
+      return 0
+    fi
+  done
+}
+
 # Sets get_oci_drives_rv to a device name for each requested name: the disk
 # holding the filesystem that its mount path's YBA fstab entry names, if any.
 # The kernel can rename disks across reboots, and fstab mounts data volumes with
-# nofail, so they may be unmounted. Otherwise the requested name, with the boot
-# volume's name replaced by a spare: the one already mounted at that name's
-# mount path, or else the first blank one. Other requested names, and local NVMe
-# names, are kept; the probe loop skips a missing one. Returns 1 when an fstab 
-# UUID lookup fails, when a requested name holds another mount
-# path's filesystem, when lsblk fails on a requested disk, or when a requested
-# disk other than the boot volume has partitions or holders, which mount_drives
-# would format away.
+# nofail, so they may be unmounted. Otherwise the disk attached with that name's
+# device path, if every name without an fstab disk has one: a name taken as is
+# could be the disk another name's device path leads to. Otherwise the requested
+# name, with the boot volume's name replaced by a spare: the one already mounted
+# at that name's mount path, or else the first blank one. Other requested names,
+# and local NVMe names, are kept; the probe loop skips a missing one. Returns 1
+# when an fstab UUID lookup fails, when a disk to use holds another mount path's
+# filesystem, when lsblk fails on it or on the boot volume, or when it is not the
+# boot volume and has partitions or holders, which mount_drives would format away.
 get_oci_drives() {
   local -a requested=()
   local -a drives=()
   local -a from_fstab=()
+  local -a by_address=()
   local name=""
   local replacement=""
   local listed=false
+  local addresses_listed=false
   local rc=0
   local i=0
   local j=0
@@ -190,11 +272,31 @@ get_oci_drives() {
     fi
   done
   for i in "${!requested[@]}"; do
+    if [[ -n "${from_fstab[i]}" ]]; then
+      continue
+    fi
+    if ! $addresses_listed; then
+      oci_list_addressed_disks || return 1
+      addresses_listed=true
+    fi
+    oci_addressed_disk "${requested[i]}"
+    if [[ -z "$oci_addressed_disk_rv" ]]; then
+      by_address=()
+      break
+    fi
+    by_address[i]=$oci_addressed_disk_rv
+  done
+  for i in "${!requested[@]}"; do
     name=${requested[i]}
     if [[ -n "${from_fstab[i]}" ]]; then
       drives[i]=${from_fstab[i]}
       echo "Disk ${drives[i]} holds the filesystem $FSTAB_PATH mounts at ${mounts[i]}. Using it there."
       continue
+    fi
+    if [[ -n "${by_address[i]:-}" ]]; then
+      name=${by_address[i]}
+      drives[i]=$name
+      echo "Using $name, attached as /dev/oracleoci/oraclevd${requested[i]#sd}, for ${requested[i]}."
     fi
     if ! [[ "$name" =~ ^sd[a-z]+$ ]]; then
       continue
