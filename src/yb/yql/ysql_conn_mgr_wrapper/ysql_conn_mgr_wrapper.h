@@ -30,6 +30,11 @@ class TabletServerIf;
 // YsqlConnMgrWrapper: managing one instance of a Ysql Connection Manager child process
 namespace ysql_conn_mgr_wrapper {
 
+// Replaces each {%name%} placeholder in a config template line with its value from 'config', whose
+// keys include the {% %} delimiters. Returns an error if a placeholder is not in 'config'.
+Result<std::string> PutConfigValue(
+    const std::string& line, const std::map<std::string, std::string>& config);
+
 class YsqlConnMgrConf : public ProcessWrapperCommonConfig {
  public:
   explicit YsqlConnMgrConf(const std::string& data_path);
