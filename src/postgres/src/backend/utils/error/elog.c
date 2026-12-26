@@ -1270,15 +1270,25 @@ errcode(int sqlerrcode)
 	return 0;					/* return value does not matter */
 }
 
+/*
+ * Whether a SQLSTATE of YB's own is reported to clients as
+ * ERRCODE_T_R_SERIALIZATION_FAILURE.
+ */
+bool
+yb_is_serialization_failure_errcode(int sqlerrcode)
+{
+	return sqlerrcode == ERRCODE_YB_TXN_ABORTED ||
+		sqlerrcode == ERRCODE_YB_RESTART_READ ||
+		sqlerrcode == ERRCODE_YB_TXN_CONFLICT;
+}
+
 static int
 yb_external_errcode(int sqlerrcode)
 {
 	if (yb_enable_extended_sql_codes)
 		return sqlerrcode;
 
-	if (sqlerrcode == ERRCODE_YB_TXN_ABORTED ||
-		sqlerrcode == ERRCODE_YB_RESTART_READ ||
-		sqlerrcode == ERRCODE_YB_TXN_CONFLICT)
+	if (yb_is_serialization_failure_errcode(sqlerrcode))
 		return ERRCODE_T_R_SERIALIZATION_FAILURE;
 
 	if (sqlerrcode == ERRCODE_YB_DEADLOCK)
