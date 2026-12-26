@@ -138,7 +138,7 @@ static int	yb_dump_role_checks = 0;	/* Add to the dump additional checks
 										 * if the used ROLE exists. The ROLE
 										 * usage statements are skipped if the
 										 * ROLE does not exist. */
-static int	dump_single_database = 0;	/* Dump only one DB specified by
+static int	yb_dump_single_database = 0;	/* Dump only one DB specified by
 										 * '--database' argument. */
 
 static bool IsYugabyteEnabled = true;
@@ -210,7 +210,7 @@ main(int argc, char *argv[])
 		{"restrict-key", required_argument, NULL, 9},
 		{"include-yb-metadata", no_argument, &include_yb_metadata, 1},
 		{"dump-role-checks", no_argument, &yb_dump_role_checks, 1},
-		{"dump-single-database", no_argument, &dump_single_database, 1},
+		{"dump-single-database", no_argument, &yb_dump_single_database, 1},
 
 		{NULL, 0, NULL, 0}
 	};
@@ -752,7 +752,7 @@ main(int argc, char *argv[])
 
 	if (!globals_only && !roles_only && !tablespaces_only)
 		/* YB: Dump one DB only with '--dump-single-database'. */
-		dumpDatabases(conn, dump_single_database ? pgdb : NULL);
+		dumpDatabases(conn, yb_dump_single_database ? pgdb : NULL);
 
 	PQfinish(conn);
 
