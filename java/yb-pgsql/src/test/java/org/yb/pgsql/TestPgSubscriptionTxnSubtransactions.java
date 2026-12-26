@@ -214,4 +214,10 @@ public class TestPgSubscriptionTxnSubtransactions extends BasePgSubscriptionTxnC
     }
     syncAndCheck("bursts of tiny transactions", "tiny", "lg");
   }
+
+  // Covers the flag's default (off).
+  @Override
+  protected boolean enableReadCommitted() {
+    return false;
+  }
 }
