@@ -639,9 +639,15 @@ public class TestYBClient extends BaseYBClientTest {
   @Test(timeout = 1200000)
   public void testRemoveTabletServer() throws Exception {
     LOG.info("Starting testRemoveTabletServer");
-    for (HostAndPort master : miniCluster.getMasters().keySet()) {
-      assertTrue(syncClient.setFlag(master, "tserver_unresponsive_timeout_ms", "10000"));
-    }
+    // By default the master reports blacklist progress as 0 for 2 minutes after its election, and
+    // refuses removal until the killed tserver's 2-minute xCluster-guarded lease runs out. The
+    // lease duration is not a runtime flag, so restart the cluster.
+    Map<String, String> masterFlags = new HashMap<>();
+    masterFlags.put("tserver_unresponsive_timeout_ms", "10000");
+    masterFlags.put("xcluster_guarded_lease_duration_ms", "5000");
+    masterFlags.put("blacklist_progress_initial_delay_secs", "0");
+    destroyClientAndMiniCluster();
+    createMiniCluster(masterFlags, Collections.emptyMap());
     Set<HostAndPort> before = new HashSet<>(miniCluster.getTabletServers().keySet());
     miniCluster.startTServer(new HashMap<>());
     assertTrue(miniCluster.waitForTabletServers(NUM_TABLET_SERVERS + 1));
