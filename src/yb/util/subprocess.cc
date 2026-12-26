@@ -556,6 +556,13 @@ Status Subprocess::DoWait(int* ret, int options) {
   do {
     waitpid_ret_val = waitpid(child_pid, ret, options);
   } while (waitpid_ret_val == -1 && errno == EINTR);
+  if (waitpid_ret_val == -1 && errno == ECHILD) {
+    // The kernel auto-reaped the child while SIGCHLD was SIG_IGN (e.g. during webserver start),
+    // so its exit status is lost.
+    LOG(WARNING) << "Child " << child_pid << " of " << program_ << " was reaped elsewhere";
+    waitpid_ret_val = child_pid;
+    *ret = W_EXITCODE(255, 0);
+  }
   if (waitpid_ret_val == -1) {
     return STATUS(RuntimeError, "Unable to wait on child", Errno(errno));
   }
@@ -564,6 +571,11 @@ Status Subprocess::DoWait(int* ret, int options) {
   }
 
   UniqueLock l(state_lock_);
+  if (state_ == SubprocessState::kExited) {
+    // A concurrent DoWait got here first; all callers return the status it recorded.
+    *ret = cached_rc_;
+    return Status::OK();
+  }
   CHECK_EQ(waitpid_ret_val, child_pid_);
   child_pid_ = 0;
   cached_rc_ = *ret;
