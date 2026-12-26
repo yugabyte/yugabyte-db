@@ -208,8 +208,8 @@ class IntentAwareIterator final {
 
   // See rocksdb::Iterator::UpdateFilterKey().
   void UpdateFilterKey(const UserKeyForFilter& key_for_filter, Slice seek_key);
-  // See BoundedRocksDbIterator::filter_group_masks().
-  uint64_t filter_group_masks() { return iter_->filter_group_masks(); }
+  // See BoundedRocksDbIterator::filter_groups_mask().
+  uint64_t filter_groups_mask() { return iter_->filter_groups_mask(); }
   // See BoundedRocksDbIterator::UpdateFilterKey().
   void UpdateFilterKey(const UserKeyForUpToV3Filter& key_for_filter, Slice seek_key);
 

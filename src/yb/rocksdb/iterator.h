@@ -206,7 +206,7 @@ class Iterator : public Cleanable {
   // based on filter (for example, bloom filter). It does not change current entry, but applied
   // during subsequent calls to Seek/Next.
   //
-  // See ReadOptions::user_key_for_filter for which keys a caller may use.
+  // See ReadOptions::common_user_key_for_filter for which keys a caller may use.
   //
   // When `seek_key` is not empty, child iterators that are matching the updated filter and not yet
   // positioned to some key will be positioned to seek_key.

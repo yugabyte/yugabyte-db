@@ -138,7 +138,7 @@ class DocDbAwarePrefixFilterPolicy : public DocDbAwareFilterPolicyBase {
 
 // Returns the most key columns, up to max_key_columns, that one of the bloom filters covers, or 0.
 size_t MaxKeyColumnsForFilters(
-    uint64_t filter_group_masks, size_t max_key_columns, size_t up_to_v3_key_columns);
+    uint64_t filter_groups_mask, size_t max_key_columns, size_t up_to_v3_key_columns);
 
 // Returns the number of leading key columns in the bloom filter of new SST files. Returns nullopt
 // if the table should use the default bloom filter, also when its value is out of range.

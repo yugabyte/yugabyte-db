@@ -968,7 +968,7 @@ class StrongConflictChecker {
           resolver_.doc_db().regular,
           resolver_.doc_db().key_bounds,
           BloomFilterOptions::Variable(
-              bloom_filter_policy_groups_, /* up_front_key= */ UserKeyForFilter()),
+              bloom_filter_policy_groups_, /* common_user_key_for_filter= */ UserKeyForFilter()),
           rocksdb::kDefaultQueryId,
           hybrid_time_file_filter,
           /* iterate_upper_bound = */ nullptr,

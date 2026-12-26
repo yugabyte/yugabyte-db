@@ -312,7 +312,7 @@ Schema RangeSchema(std::optional<uint32_t> value) {
 
 std::string Describe(const BloomFilterOptions& options) {
   return Format("$0 $1 $2", options.mode(), options.policy_groups(),
-                Slice(options.user_key_for_filter()).ToDebugHexString());
+                Slice(options.common_user_key_for_filter()).ToDebugHexString());
 }
 
 std::string Expect(

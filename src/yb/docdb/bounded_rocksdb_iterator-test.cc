@@ -216,7 +216,7 @@ class BoundedRocksDbIteratorFilterKeyTest : public YBTest {
   uint64_t SeekVariable(BloomFilterPolicyGroups policy_groups, const Key& key) {
     const auto checked = Checked();
     auto iter = Iterator(BloomFilterOptions::Variable(
-        policy_groups, /* up_front_key= */ UserKeyForFilter()));
+        policy_groups, /* common_user_key_for_filter= */ UserKeyForFilter()));
     iter.UpdateFilterKey(key, Slice());
     iter.Seek(key.AsSlice());
     return Checked() - checked;
@@ -225,7 +225,7 @@ class BoundedRocksDbIteratorFilterKeyTest : public YBTest {
   uint64_t SeekFixed(const BloomFilterOptions& options) {
     const auto checked = Checked();
     auto iter = Iterator(options);
-    iter.Seek(options.user_key_for_filter());
+    iter.Seek(options.common_user_key_for_filter());
     return Checked() - checked;
   }
 
@@ -261,7 +261,7 @@ TEST_F(BoundedRocksDbIteratorFilterKeyTest, UpToV3KeyWhenCheckingAllFilters) {
 }
 
 // If the up-front key excludes an SST file, the iterator should never check or read it again.
-TEST_F(BoundedRocksDbIteratorFilterKeyTest, UpFrontKey) {
+TEST_F(BoundedRocksDbIteratorFilterKeyTest, CommonUserKey) {
   const auto kAll = BloomFilterPolicyGroup::kUpToV3 | BloomFilterPolicyGroup::kPrefixColumns;
   const auto present = RowKey(1, 2);
   const auto absent = RowKey(7, 8);

@@ -25,20 +25,20 @@ namespace yb::docdb {
 BoundedRocksDbIterator::BoundedRocksDbIterator(
     rocksdb::DB* rocksdb, const rocksdb::ReadOptions& read_opts,
     const KeyBounds* key_bounds)
-    : iterator_(NewIterator(rocksdb, read_opts, &filter_group_masks_)), key_bounds_(key_bounds),
+    : iterator_(NewIterator(rocksdb, read_opts, &filter_groups_mask_)), key_bounds_(key_bounds),
       checks_all_filters_(ChecksAllFilters(read_opts)) {
   CHECK_NOTNULL(key_bounds_);
   VLOG(3) << "key_bounds_ = " << AsString(key_bounds_);
 }
 
 std::unique_ptr<rocksdb::Iterator> BoundedRocksDbIterator::NewIterator(
-    rocksdb::DB* rocksdb, const rocksdb::ReadOptions& read_opts, uint64_t* filter_group_masks) {
+    rocksdb::DB* rocksdb, const rocksdb::ReadOptions& read_opts, uint64_t* filter_groups_mask) {
   if (!read_opts.defer_iterator_filter || !ChecksAllFilters(read_opts)) {
     return std::unique_ptr<rocksdb::Iterator>(rocksdb->NewIterator(read_opts));
   }
-  auto read_opts_with_masks = read_opts;
-  read_opts_with_masks.filter_group_masks = filter_group_masks;
-  return std::unique_ptr<rocksdb::Iterator>(rocksdb->NewIterator(read_opts_with_masks));
+  auto read_opts_with_mask = read_opts;
+  read_opts_with_mask.filter_groups_mask = filter_groups_mask;
+  return std::unique_ptr<rocksdb::Iterator>(rocksdb->NewIterator(read_opts_with_mask));
 }
 
 const rocksdb::KeyValueEntry& BoundedRocksDbIterator::SeekToFirst() {

@@ -175,14 +175,14 @@ DocDbAwarePrefixFilterPolicy::GetKeyTransformer() const {
 }
 
 size_t MaxKeyColumnsForFilters(
-    uint64_t filter_group_masks, size_t max_key_columns, size_t up_to_v3_key_columns) {
+    uint64_t filter_groups_mask, size_t max_key_columns, size_t up_to_v3_key_columns) {
   size_t result = 0;
-  if ((filter_group_masks & BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr()) &&
+  if ((filter_groups_mask & BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr()) &&
       up_to_v3_key_columns <= max_key_columns) {
     result = up_to_v3_key_columns;
   }
   for (size_t k = std::min(max_key_columns, kMaxDocKeyPrefixFilterColumns); k > result; --k) {
-    if (filter_group_masks & (1ULL << (DocDbAwarePrefixFilterPolicy::kKeyColumnsShift + k))) {
+    if (filter_groups_mask & (1ULL << (DocDbAwarePrefixFilterPolicy::kKeyColumnsShift + k))) {
       return k;
     }
   }

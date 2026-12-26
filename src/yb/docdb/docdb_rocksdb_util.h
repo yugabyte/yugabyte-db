@@ -52,8 +52,8 @@ YB_DEFINE_ENUM(BloomFilterMode, (kInactive)(kFixed)(kVariable));
 BloomFilterPolicyGroups GetEnabledBloomFilterPolicyGroups(
     TableType table_type, Colocated colocated, const Schema& schema);
 
-// User key for checking bloom filters, safe for all of them. See ReadOptions::user_key_for_filter
-// for which keys a read can use.
+// User key for checking bloom filters, safe for all of them. See
+// ReadOptions::common_user_key_for_filter for which keys a read can use.
 class UserKeyForFilter {
  public:
   // An empty key, which doesn't exclude any SST files.
@@ -104,11 +104,12 @@ class BloomFilterOptions {
         BloomFilterMode::kInactive, Slice(), BloomFilterPolicyGroup::kUpToV3);
   }
 
-  // up_front_key should be the same for all rows the read can return, because SST files it excludes
-  // are never read. An empty key doesn't exclude any SST files.
+  // common_user_key_for_filter should be the same for all rows the read can return, because SST
+  // files it excludes are never read. An empty key doesn't exclude any SST files.
   static BloomFilterOptions Variable(
-      BloomFilterPolicyGroups policy_groups, const UserKeyForFilter& up_front_key) {
-    return BloomFilterOptions(BloomFilterMode::kVariable, up_front_key.AsSlice(), policy_groups);
+      BloomFilterPolicyGroups policy_groups, const UserKeyForFilter& common_user_key_for_filter) {
+    return BloomFilterOptions(
+        BloomFilterMode::kVariable, common_user_key_for_filter.AsSlice(), policy_groups);
   }
 
   static BloomFilterOptions Fixed(
@@ -150,19 +151,21 @@ class BloomFilterOptions {
   }
 
   // The fixed-mode key, or the variable mode's up-front key.
-  Slice user_key_for_filter() const {
-    return user_key_for_filter_;
+  Slice common_user_key_for_filter() const {
+    return common_user_key_for_filter_;
   }
 
  private:
-  // Private, so the functions above make sure that user_key_for_filter is safe for policy_groups.
+  // Private, so the functions above make sure that common_user_key_for_filter is safe for
+  // policy_groups.
   BloomFilterOptions(
-      BloomFilterMode mode, Slice user_key_for_filter, BloomFilterPolicyGroups policy_groups)
-      : mode_(mode), user_key_for_filter_(user_key_for_filter), policy_groups_(policy_groups) {
+      BloomFilterMode mode, Slice common_user_key_for_filter, BloomFilterPolicyGroups policy_groups)
+      : mode_(mode), common_user_key_for_filter_(common_user_key_for_filter),
+        policy_groups_(policy_groups) {
   }
 
   BloomFilterMode mode_;
-  Slice user_key_for_filter_;
+  Slice common_user_key_for_filter_;
   BloomFilterPolicyGroups policy_groups_;
 };
 

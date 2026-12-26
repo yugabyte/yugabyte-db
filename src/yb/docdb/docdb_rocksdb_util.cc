@@ -297,7 +297,7 @@ void SetupBloomFilter(rocksdb::ReadOptions& read_options, const BloomFilterOptio
       [[fallthrough]];
     case BloomFilterMode::kFixed:
       read_options.iterator_filter = file_filter;
-      read_options.user_key_for_filter = bloom_filter.user_key_for_filter();
+      read_options.common_user_key_for_filter = bloom_filter.common_user_key_for_filter();
       return;
   }
   FATAL_INVALID_ENUM_VALUE(BloomFilterMode, bloom_filter.mode());
@@ -1264,7 +1264,8 @@ Result<BloomFilterOptions> BloomFilterOptions::Make(
       return BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(*user_key_for_fixed_filter));
     }
     if (allow_variable) {
-      return BloomFilterOptions::Variable(policy_groups, /* up_front_key= */ UserKeyForFilter());
+      return BloomFilterOptions::Variable(
+          policy_groups, /* common_user_key_for_filter= */ UserKeyForFilter());
     }
     return BloomFilterOptions::Inactive();
   }
@@ -1288,7 +1289,8 @@ Result<BloomFilterOptions> BloomFilterOptions::MakeForSharedColumns(
     return BloomFilterOptions::Fixed(shared_key, policy_groups);
   }
   if (allow_variable) {
-    return BloomFilterOptions::Variable(policy_groups, /* up_front_key= */ UserKeyForFilter());
+    return BloomFilterOptions::Variable(
+        policy_groups, /* common_user_key_for_filter= */ UserKeyForFilter());
   }
   return BloomFilterOptions::Inactive();
 }

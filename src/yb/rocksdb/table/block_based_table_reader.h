@@ -86,7 +86,7 @@ YB_DEFINE_ENUM(BlockType, (kData)(kIndex));
 // can type their signatures against it.
 struct FilterBlockCache;
 
-// See ReadOptions::user_key_for_filter for requirements for the user key.
+// See ReadOptions::common_user_key_for_filter for requirements for the user key.
 class BloomFilterAwareFileFilter : public IteratorFilter {
  public:
   // policy_groups - which groups of filter policies to check, see FilterPolicy::GroupMask(). For

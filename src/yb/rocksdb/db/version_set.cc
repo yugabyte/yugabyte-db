@@ -859,7 +859,7 @@ void Version::AddLevel0Iterators(
     MergeIteratorBuilderType* merge_iter_builder,
     Arena* arena,
     const CreateIteratorFunc& create_iterator_func) {
-  FilterKeyCache filter_key_cache(read_options.user_key_for_filter);
+  FilterKeyCache filter_key_cache(read_options.common_user_key_for_filter);
   auto filter_options = QueryOptions::FromReadOptions(read_options);
   bool added_iterator = false;
   for (size_t i = 0; i < storage_info_.LevelFilesBrief(0).num_files; i++) {
@@ -869,15 +869,16 @@ void Version::AddLevel0Iterators(
       TableCache::TableReaderWithHandle trwh;
       Status s = GetLevel0TableReader(cfd_, read_options, soptions, file, &trwh);
       if (s.ok()) {
-        // In deferred mode, user_key_for_filter is either empty or valid for all later keys, so we
-        // can already skip SST files.
+        // In deferred mode, common_user_key_for_filter is either empty or valid for all later keys,
+        // so we can already skip SST files.
         if (!read_options.iterator_filter ||
-            (read_options.defer_iterator_filter && read_options.user_key_for_filter.empty()) ||
+            (read_options.defer_iterator_filter &&
+             read_options.common_user_key_for_filter.empty()) ||
             read_options.iterator_filter->Filter(
-                filter_options, read_options.user_key_for_filter, &filter_key_cache,
+                filter_options, read_options.common_user_key_for_filter, &filter_key_cache,
                 /* filter_cache = */ nullptr, trwh.table_reader)) {
-          if (read_options.filter_group_masks) {
-            *read_options.filter_group_masks |= trwh.table_reader->FilterGroupMask();
+          if (read_options.filter_groups_mask) {
+            *read_options.filter_groups_mask |= trwh.table_reader->FilterGroupMask();
           }
           file_iter = create_iterator_func(&trwh, i);
         } else {

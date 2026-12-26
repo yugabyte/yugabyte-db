@@ -179,7 +179,7 @@ class FilterPolicy {
 
   // Returns a mask with the bit of this policy's group. A read chooses which groups to check, see
   // BloomFilterAwareFileFilter. Can have more bits that are not groups, for the user of
-  // ReadOptions::filter_group_masks. Should always return the same value, because we store it when
+  // ReadOptions::filter_groups_mask. Should always return the same value, because we store it when
   // an SST file is opened.
   virtual uint64_t GroupMask() const = 0;
 

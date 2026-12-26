@@ -1587,17 +1587,18 @@ struct ReadOptions {
   // files.
   //
   // The same applies to Iterator::UpdateFilterKey(), but only until its next call.
-  Slice user_key_for_filter;
+  Slice common_user_key_for_filter;
 
   // Defer iterator filter checks to iteration phase. I.e. user could call UpdateFilterKey
   // before Seek/Next, to recheck file filter for all SST files.
-  // If user_key_for_filter is not empty, we also check SST files when the iterator is created.
+  // If common_user_key_for_filter is not empty, we also check SST files when the iterator is
+  // created.
   bool defer_iterator_filter = false;
 
   // If set, NewIterator() adds FilterPolicy::GroupMask() of each level 0 SST file that the iterator
   // uses. SST files of other levels are not covered, but DocDB only has level 0.
   // Only used during that call, so it doesn't have to stay valid after it.
-  uint64_t* filter_group_masks = nullptr;
+  uint64_t* filter_groups_mask = nullptr;
 
   std::shared_ptr<ReadFileFilter> file_filter;
 

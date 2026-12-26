@@ -963,7 +963,7 @@ Result<bool> HybridScanChoices::PrepareIterator(IntentAwareIterator& iter, Slice
   // columns that all rows share, SST files were already checked.
   if (bloom_filter_options_.policy_groups() != BloomFilterPolicyGroup::kUpToV3) {
     const auto useful_key_columns = MaxKeyColumnsForFilters(
-        iter.filter_group_masks(), bloom_filter_key_columns_,
+        iter.filter_groups_mask(), bloom_filter_key_columns_,
         MaxKeyColumnsForUpToV3Filters(num_hash_cols_));
     if (useful_key_columns <= num_shared_key_columns_) {
       bloom_filter_options_.SwitchToFixed();
