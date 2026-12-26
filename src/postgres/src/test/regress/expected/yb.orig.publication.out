@@ -206,3 +206,36 @@ INSERT INTO yb_ri_change_no_pub VALUES (2, 20, 'Y');
 UPDATE yb_ri_change_no_pub SET b = 30 WHERE a = 1;
 DELETE FROM yb_ri_change_no_pub WHERE a = 1;
 DROP TABLE yb_ri_change_no_pub;
+-- FOR ALL TABLES ... EXCEPT leaves the excluded tables out of the
+-- publication's table list (#35638).  With publish_via_partition_root, YB's
+-- list also holds the partitions (the view hides those whose root is listed),
+-- so excluding a partitioned table must drop its partitions too.
+CREATE TABLE yb_exc_t1 (a int PRIMARY KEY);
+CREATE TABLE yb_exc_t2 (a int PRIMARY KEY);
+CREATE TABLE yb_exc_parted (a int PRIMARY KEY) PARTITION BY RANGE (a);
+CREATE TABLE yb_exc_parted_1 PARTITION OF yb_exc_parted FOR VALUES FROM (0) TO (10);
+SET client_min_messages = 'ERROR';
+CREATE PUBLICATION yb_pub_exc FOR ALL TABLES
+	EXCEPT (TABLE yb_exc_t2, yb_exc_parted);
+CREATE PUBLICATION yb_pub_exc_viaroot FOR ALL TABLES
+	EXCEPT (TABLE yb_exc_t2, yb_exc_parted)
+	WITH (publish_via_partition_root = true);
+CREATE PUBLICATION yb_pub_exc_t2_viaroot FOR ALL TABLES
+	EXCEPT (TABLE yb_exc_t2)
+	WITH (publish_via_partition_root = true);
+RESET client_min_messages;
+SELECT pubname, tablename FROM pg_publication_tables
+	WHERE pubname LIKE 'yb_pub_exc%' AND tablename LIKE 'yb_exc%'
+	ORDER BY pubname, tablename;
+        pubname        |   tablename   
+-----------------------+---------------
+ yb_pub_exc            | yb_exc_t1
+ yb_pub_exc_t2_viaroot | yb_exc_parted
+ yb_pub_exc_t2_viaroot | yb_exc_t1
+ yb_pub_exc_viaroot    | yb_exc_t1
+(4 rows)
+
+DROP PUBLICATION yb_pub_exc;
+DROP PUBLICATION yb_pub_exc_viaroot;
+DROP PUBLICATION yb_pub_exc_t2_viaroot;
+DROP TABLE yb_exc_t1, yb_exc_t2, yb_exc_parted;
