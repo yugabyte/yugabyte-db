@@ -646,6 +646,20 @@ Status YsqlManager::CreateListenNotifyObjects() {
     return Status::OK();
   }
 
+  // A restarted master or a new leader skips the PG round trip if the bootstrap is complete.
+  const auto yb_system_db_oid = VERIFY_RESULT(sys_catalog_.GetYsqlDatabaseOid(kYbSystemDbName));
+  if (yb_system_db_oid != kPgInvalidOid) {
+    const auto publications = VERIFY_RESULT(sys_catalog_.ReadPgPublicationInfo(yb_system_db_oid));
+    for (const auto& [_, pub_info] : publications) {
+      // Is this "pg_yb_notifications_publication", the last object the bootstrap creates?
+      if (pub_info.pub_name == kPgYbNotificationsPublicationName) {
+        // Yes. Record in memory that the bootstrap is complete.
+        created_listen_notify_objects_.store(true, std::memory_order_release);
+        return Status::OK();
+      }
+    }
+  }
+
   std::vector<std::string> statements;
   // Prevent catalog version increments from system object creation so that
   // yb_system's catalog version stays deterministic regardless of bg task timing.
