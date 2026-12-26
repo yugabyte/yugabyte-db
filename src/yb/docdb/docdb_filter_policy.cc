@@ -191,7 +191,7 @@ size_t MaxKeyColumnsForFilters(
   return result;
 }
 
-std::optional<size_t> PrefixFilterColumns(
+std::optional<size_t> GetNumColumnsForPrefixBloomFilter(
     TableType table_type, Colocated colocated, const Schema& schema) {
   if (table_type != TableType::PGSQL_TABLE_TYPE || colocated || schema.has_cotable_id()) {
     return std::nullopt;

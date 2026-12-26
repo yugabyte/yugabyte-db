@@ -44,8 +44,9 @@ dockv::KeyBytes AppendDocHt(Slice key, const DocHybridTime& doc_ht);
 YB_DEFINE_ENUM(BloomFilterMode, (kInactive)(kFixed)(kVariable));
 
 // Returns the groups whose bloom filters are enabled for a new iterator over the table:
-// - only kUpToV3 if the table doesn't use DocKeyPrefixFilter.<k> (see PrefixFilterColumns()), or
-//   if use_docdb_aware_bloom_filter or ysql_yb_enable_prefix_columns_bloom_filter is off.
+// - only kUpToV3 if the table doesn't use DocKeyPrefixFilter.<k> (see
+//   GetNumColumnsForPrefixBloomFilter()), or if use_docdb_aware_bloom_filter or
+//   ysql_yb_enable_prefix_columns_bloom_filter is off.
 // - both groups otherwise.
 // The preview flag can change at runtime, so call it once per iterator and use the same result for
 // the iterator's user keys for bloom filter.
@@ -253,13 +254,13 @@ std::shared_ptr<rocksdb::TableFactory> CreateRocksDBTableFactory(
     rocksdb::BlockBasedTableOptions table_options = rocksdb::BlockBasedTableOptions());
 
 // Called for each new SST file, so schema changes apply without reopening the DB.
-using PrefixFilterColumnsProvider = std::function<std::optional<size_t>()>;
+using NumColumnsForPrefixBloomFilterProvider = std::function<std::optional<size_t>()>;
 
 // Unlike CreateRocksDBTableFactory(), chooses the bloom filter for each new SST file.
 std::shared_ptr<rocksdb::TableFactory> CreateTabletRegularDBTableFactory(
     const tablet::TabletOptions& tablet_options, rocksdb::Logger* info_log,
     rocksdb::BlockBasedTableOptions table_options,
-    PrefixFilterColumnsProvider prefix_filter_columns);
+    NumColumnsForPrefixBloomFilterProvider num_columns_for_prefix_filter);
 
 // Base options plus log prefix and statistics, with options->table_factory left at the RocksDB
 // default. Only for callers that cannot name the DB type: DestroyDB over both DBs, or a tool given

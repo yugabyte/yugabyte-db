@@ -142,10 +142,11 @@ size_t MaxKeyColumnsForFilters(
     rocksdb::FilterGroupsMask filter_groups_mask, size_t max_key_columns,
     size_t up_to_v3_key_columns);
 
-// Returns the number of leading key columns in the bloom filter of new SST files. Returns nullopt
-// if the table should use the default bloom filter, also when its value is out of range.
+// Returns the number of leading key columns that DocKeyPrefixFilter.<k> of new SST files should
+// cover. Returns nullopt if the table should use the default bloom filter, also when its value is
+// out of range. Doesn't check the preview flag.
 // colocated - the tablet's colocated flag, or whether the schema has a colocation id for a read.
-std::optional<size_t> PrefixFilterColumns(
+std::optional<size_t> GetNumColumnsForPrefixBloomFilter(
     TableType table_type, Colocated colocated, const Schema& schema);
 
 }  // namespace yb::docdb

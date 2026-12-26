@@ -822,7 +822,7 @@ std::shared_ptr<rocksdb::TableFactory> CreateRocksDBTableFactory(
 std::shared_ptr<rocksdb::TableFactory> CreateTabletRegularDBTableFactory(
     const tablet::TabletOptions& tablet_options, rocksdb::Logger* info_log,
     rocksdb::BlockBasedTableOptions table_options,
-    PrefixFilterColumnsProvider prefix_filter_columns) {
+    NumColumnsForPrefixBloomFilterProvider num_columns_for_prefix_filter) {
   if (!FLAGS_use_docdb_aware_bloom_filter) {
     // Bloom filters are off for every table.
     return CreateRocksDBTableFactory(
@@ -842,10 +842,10 @@ std::shared_ptr<rocksdb::TableFactory> CreateTabletRegularDBTableFactory(
   }
   table_options.filter_policy_selector =
       std::make_shared<const rocksdb::BlockBasedTableOptions::FilterPolicySelector>(
-          [prefix_filter_columns = std::move(prefix_filter_columns), default_policy,
+          [num_columns_for_prefix_filter = std::move(num_columns_for_prefix_filter), default_policy,
            prefix_policies = std::move(prefix_policies)]()
               -> rocksdb::BlockBasedTableOptions::FilterPolicyPtr {
-        const auto columns = prefix_filter_columns();
+        const auto columns = num_columns_for_prefix_filter();
         if (columns && FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) {
           return prefix_policies[*columns - 1];
         }
@@ -1225,7 +1225,7 @@ std::shared_ptr<rocksdb::RateLimiter> CreateRocksDBRateLimiter() {
 BloomFilterPolicyGroups GetEnabledBloomFilterPolicyGroups(
     TableType table_type, Colocated colocated, const Schema& schema) {
   if (!FLAGS_use_docdb_aware_bloom_filter ||
-      !PrefixFilterColumns(table_type, colocated, schema) ||
+      !GetNumColumnsForPrefixBloomFilter(table_type, colocated, schema) ||
       !FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) {
     return BloomFilterPolicyGroup::kUpToV3;
   }
