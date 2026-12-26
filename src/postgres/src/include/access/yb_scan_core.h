@@ -100,6 +100,12 @@ typedef struct YbOpaqueData
 	 */
 	bool		needs_recheck;
 
+	/*
+	 * Holds rows fetched while YB recheck is rejecting them; reset after each
+	 * rejection.  Created the first time a call switches to it.
+	 */
+	MemoryContext recheck_cxt;
+
 	/* Destination for queried data from Yugabyte database */
 	TupleDesc	target_desc;
 	AttrNumber	target_key_attnums[YB_MAX_SCAN_KEYS];
