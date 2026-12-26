@@ -367,7 +367,9 @@ export const StorageTypeField: FC<StorageTypeFieldProps> = ({
               flexShrink: 0
             })}
           >
-            {t('createUniverseV2.instanceSettings.throughputUnit')}
+            {provider?.code === CloudType.aws
+              ? t('createUniverseV2.instanceSettings.throughputUnitAws')
+              : t('createUniverseV2.instanceSettings.throughputUnit')}
           </Box>
         </Box>
       </Box>
