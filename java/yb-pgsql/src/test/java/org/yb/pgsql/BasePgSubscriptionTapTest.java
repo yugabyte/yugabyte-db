@@ -113,7 +113,8 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
     KNOWN_FAILURES.put("037_except", "the slot query API is off");
     KNOWN_FAILURES.put("100_bugs",
         "UNLOGGED tables are logged, so FOR ALL TABLES checks their replica identity, then "
-        + "REPLICA IDENTITY USING INDEX, which YugabyteDB does not support");
+        + "REPLICA IDENTITY USING INDEX, which YugabyteDB does not support; it also attaches a "
+        + "SEQUENCE slot, which the apply worker refuses");
   }
 
   private static final Pattern PLAN_RE =
