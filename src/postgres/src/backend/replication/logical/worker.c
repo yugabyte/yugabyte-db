@@ -7462,15 +7462,20 @@ yb_prefetch_key(LogicalRepRelMapEntry *entry, Relation localrel,
 				return (Datum) 0;
 		}
 		else if (tupdata->colstatus[remoteattnum] == LOGICALREP_COLUMN_BINARY &&
-				 entry->remoterel.atttyps[remoteattnum] == att->atttypid)
+				 entry->remoterel.atttyps[remoteattnum] == att->atttypid &&
+				 att->atttypmod < 0)
 		{
 			Oid			typreceive;
 			Oid			typioparam;
 
+			/*
+			 * A receive function has no soft errors, and it would check the
+			 * value against a local typmod that may be the tighter one.
+			 */
 			colvalue->cursor = 0;
 			getTypeBinaryInputInfo(att->atttypid, &typreceive, &typioparam);
 			*value = OidReceiveFunctionCall(typreceive, colvalue, typioparam,
-											att->atttypmod);
+											-1);
 			if (colvalue->cursor != colvalue->len)
 				return (Datum) 0;
 		}
