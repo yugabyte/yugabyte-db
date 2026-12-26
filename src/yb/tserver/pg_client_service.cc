@@ -13,10 +13,16 @@
 
 #include "yb/tserver/pg_client_service.h"
 
+#include <signal.h>
 #include <sys/wait.h>
+
+#ifndef __linux__
+#include <libproc.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -90,6 +96,7 @@
 #include "yb/tserver/ysql_advisory_lock_table.h"
 
 #include "yb/util/debug-util.h"
+#include "yb/util/errno.h"
 #include "yb/util/flags/flag_tags.h"
 #include "yb/util/logging.h"
 #include "yb/util/net/net_util.h"
@@ -345,14 +352,14 @@ class LockablePgClientSession {
     return session_.GetDbHistoryRetentionPin();
   }
 
-  void SetExpiration(CoarseTimePoint value) {
-    expiration_.store(value, std::memory_order_release);
+  void Expire() {
+    expiration_.store(kExpiredSessionTime, std::memory_order_release);
   }
 
   void Touch() {
     auto new_expiration = NewExpiration();
     auto old_expiration = expiration_.load(std::memory_order_acquire);
-    while (new_expiration > old_expiration) {
+    while (old_expiration != kExpiredSessionTime && new_expiration > old_expiration) {
       if (expiration_.compare_exchange_weak(
           old_expiration, new_expiration, std::memory_order_acq_rel)) {
         break;
@@ -488,7 +495,7 @@ class SessionInfo : public ClientSession {
   uint64_t id() const override { return session_->id(); }
   CoarseTimePoint expiration() const override { return session_->expiration(); }
   void Touch() override { session_->Touch(); }
-  void SetExpiration(CoarseTimePoint value) override { session_->SetExpiration(value); }
+  void Expire() override { session_->Expire(); }
   void StartShutdown(bool service_shutting_down) override {
     session_->StartShutdown(service_shutting_down);
   }
@@ -759,6 +766,19 @@ class OpenTableQuery : public OpenTableQueryBase<PgOpenTableRequestPB, PgOpenTab
 
 [[nodiscard]] bool IsPIDExists(pid_t pid) {
   return !(getsid(pid) == -1 && errno == ESRCH);
+}
+
+[[nodiscard]] bool IsPostgresProcess(pid_t pid) {
+#ifdef __linux__
+  std::ifstream comm_file(Format("/proc/$0/comm", pid));
+  std::string comm;
+  return std::getline(comm_file, comm) && comm == "postgres";
+#else
+  struct proc_bsdshortinfo info;
+  return proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0 /* arg */, &info,
+                      PROC_PIDT_SHORTBSDINFO_SIZE) == PROC_PIDT_SHORTBSDINFO_SIZE &&
+         strcmp(info.pbsi_comm, "postgres") == 0;
+#endif
 }
 
 }  // namespace
@@ -2228,6 +2248,29 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     return txn_snapshot_manager_.Get(snapshot_id);
   }
 
+  void EndSession(uint64_t session_id) {
+    auto session_info = GetSessionInfo(session_id, TouchSession::kFalse);
+    // An expired session's backend has exited or is already being terminated.
+    if (!session_info.ok() || (**session_info).expiration() == kExpiredSessionTime) {
+      return;
+    }
+    session_registry_.Expire(session_id);
+
+    // Also terminate the backend: an idle one sends no request that the expiration could fail.
+    const auto pid = (**session_info).session().pid();
+    if (pid <= 0 || !IsPostgresProcess(pid)) {
+      LOG(WARNING) << "Not terminating the backend of session " << session_id << ": PID " << pid
+                   << " is not a Postgres process";
+      return;
+    }
+    if (kill(pid, SIGTERM) != 0) {
+      LOG(WARNING) << "Failed to terminate backend " << pid << " of session " << session_id
+                   << ": " << ErrnoToString(errno);
+      return;
+    }
+    LOG(INFO) << "Terminated backend " << pid << " of session " << session_id;
+  }
+
   Status ImportTxnSnapshot(
       const PgImportTxnSnapshotRequestPB& req, PgImportTxnSnapshotResponsePB* resp,
       rpc::RpcContext* context) {
@@ -3245,6 +3288,10 @@ void PgClientServiceImpl::BumpDatabaseSequenceCacheEpoch(PgOid db_oid) {
 Result<PgTxnSnapshot> PgClientServiceImpl::GetLocalPgTxnSnapshot(
     const PgTxnSnapshotLocalId& snapshot_id) {
   return impl_->GetLocalPgTxnSnapshot(snapshot_id);
+}
+
+void PgClientServiceImpl::EndSession(uint64_t session_id) {
+  impl_->EndSession(session_id);
 }
 
 std::unordered_map<PgOid, HybridTime> PgClientServiceImpl::GetDatabasePins() {

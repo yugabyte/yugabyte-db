@@ -11,6 +11,7 @@
 // under the License.
 //
 
+#include <signal.h>
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
 
 #include "yb/tablet/tablet.h"
@@ -32,6 +33,9 @@ DECLARE_uint64(pg_client_heartbeat_interval_ms);
 DECLARE_string(ysql_pg_conf_csv);
 DECLARE_uint64(refresh_waiter_timeout_ms);
 DECLARE_int32(pg_client_extra_timeout_ms);
+DECLARE_bool(transaction_disable_heartbeat_in_tests);
+DECLARE_uint64(transaction_heartbeat_usec);
+DECLARE_double(transaction_max_missed_heartbeat_periods);
 
 namespace yb::pgwrapper {
 
@@ -109,8 +113,8 @@ class PgAdvisoryLockTest : public PgAdvisoryLockTestBase {
 
   // Session expiration / heartbeat interval to configure. Tests that exercise expired-session
   // cleanup use the short default; tests that do not should return a larger value so that a
-  // transient reactor stall under load cannot expire a live session (which would DFATAL from the
-  // next heartbeat in debug builds).
+  // transient reactor stall under load cannot expire a live session (which would fail its next
+  // query as FATAL).
   virtual int GetExpiredSessionCleanupMs() {
     return kExpiredSessionCleanupMs;
   }
@@ -202,6 +206,30 @@ TEST_F(PgAdvisoryLockTest, CleanupSessionAdvisoryLock) {
   ASSERT_OK(conn.Fetch("select pg_advisory_unlock(10)"));
 
   ASSERT_FALSE(ASSERT_RESULT(conn.FetchRow<bool>("select pg_advisory_unlock(10)")));
+}
+
+// A session's advisory locks are held by its session-level transaction. Once the transaction
+// coordinator expires that transaction the locks are gone, so the session must end too.
+TEST_F(PgAdvisoryLockTest, SessionEndsWhenSessionTxnExpires) {
+  auto conn = ASSERT_RESULT(Connect());
+  const auto backend_pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+  ASSERT_OK(conn.Fetch("SELECT pg_advisory_lock(10)"));
+
+  // Stop heartbeats long enough for the transaction coordinator to expire the session-level
+  // transaction, as in a network partition. The tserver learns of it from its next heartbeat.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_max_missed_heartbeat_periods) = 4;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_disable_heartbeat_in_tests) = true;
+  SleepFor(FLAGS_transaction_heartbeat_usec * 1us * 10);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_disable_heartbeat_in_tests) = false;
+
+  // The backend is idle, so it exits only because the tserver terminates it.
+  ASSERT_OK(WaitFor([backend_pid]() -> Result<bool> {
+    return kill(backend_pid, 0) != 0 && errno == ESRCH;
+  }, 30s * kTimeMultiplier, "Wait for the backend to exit"));
+  ASSERT_NOK(conn.Fetch("SELECT 1"));
+
+  auto conn2 = ASSERT_RESULT(Connect());
+  ASSERT_TRUE(ASSERT_RESULT(conn2.FetchRow<bool>("SELECT pg_try_advisory_lock(10)")));
 }
 
 // Verify that session-level and transaction-level advisory locks within the same session

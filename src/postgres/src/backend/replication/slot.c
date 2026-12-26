@@ -450,9 +450,8 @@ YbAcquireReplicationSlotLock(const char *slot_name, bool nowait)
 
 /*
  * YB: Warn and clear yb_slot_locktag for ERRCODE_YB_TXN_ABORTED and
- * ERRCODE_YB_TXN_LOCK_NOT_FOUND. Those mean the lock is already gone,
- * and ERROR during walsender cleanup re-enters that cleanup until the
- * error stack overflows. Any other status is still raised as ERROR.
+ * ERRCODE_YB_TXN_LOCK_NOT_FOUND, which mean the lock is already gone. Any
+ * other status is raised.
  */
 static void
 YbReleaseReplicationSlotLock(void)
@@ -1428,15 +1427,19 @@ ReplicationSlotRelease(void)
 			if (MyReplicationSlot->data.yb_replica_identities)
 			{
 				hash_destroy(MyReplicationSlot->data.yb_replica_identities);
-				/* The error cleanup calls this again if the lock release fails. */
 				MyReplicationSlot->data.yb_replica_identities = NULL;
 			}
-			/* Release the advisory lock if we are holding one. */
-			if (yb_slot_locktag.locktag_type != 0)
-				YbReleaseReplicationSlotLock();
 		}
 
 		MyReplicationSlot = NULL;
+
+		/*
+		 * YB: Release the advisory lock if we are holding one.  This comes
+		 * after MyReplicationSlot is reset so that a failed release does not
+		 * get the slot released twice.
+		 */
+		if (IsYugaByteEnabled() && yb_slot_locktag.locktag_type != 0)
+			YbReleaseReplicationSlotLock();
 	}
 
 	/*

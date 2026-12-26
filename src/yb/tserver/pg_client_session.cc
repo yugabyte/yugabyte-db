@@ -4293,6 +4293,13 @@ class PgClientSession::Impl {
       txn->SetLogPrefixTag(kTxnLogPrefixTag, id_);
       txn->SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
       txn->InitPgSessionRequestVersion();
+      // This txn holds the session's advisory locks (including a replication slot's lock). If it
+      // expires, those locks are gone, so end the session and make the client reconnect.
+      txn->RemoteAbortCallback([&tablet_server = context_.tablet_server, session_id = id_] {
+        LOG(INFO) << "Session-level txn of session " << session_id
+                  << " was aborted remotely, ending the session";
+        tablet_server.EndPgClientSession(session_id);
+      });
       // Set the start time (epoch microseconds, like pg_txn_start_us) before initializing the
       // transaction to allow start time to be propagated to txn coordinator.
       // Session level txns is only used for advisory locks. These would not touch regular tables.
