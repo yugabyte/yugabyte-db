@@ -75,6 +75,7 @@ class CDCSDKConsumptionConsistentChangesTest : public CDCSDKYsqlTest {
   void TestVectorIndexAlterDoesNotLeakIndexSchema(bool colocated);
   void TestHiddenObjectDeletionDoesNotHoldCatalogMutexOnStalledCdcStateRead(bool colocated);
   Result<bool> ConsumeDDLTxn(const xrepl::StreamId& stream_id);
+  Status PollUntilActiveTimeAdvances(const xrepl::StreamId& stream_id, const TabletId& tablet_id);
   void TestCreatedTableDroppedBeforeCDCBgTaskProcessing(bool restart_master);
 };
 
@@ -5284,11 +5285,25 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestExplcictCheckpointMovementAft
   ASSERT_OK(UpdateAndPersistLSN(stream_id, commit_lsn_1, commit_lsn_1));
   auto change_resp_2 = ASSERT_RESULT(GetConsistentChangesFromCDC(stream_id));
 
-  // Since we have an unacknowledged DDL (DDL 2), we will not move the checkpoint forward.
   auto new_checkpoint =
       ASSERT_RESULT(GetCheckpointFromStateTable(stream_id, tablets[0].tablet_id()));
-  ASSERT_EQ(old_checkpoint.term, new_checkpoint.term);
-  ASSERT_EQ(old_checkpoint.index, new_checkpoint.index);
+  if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
+    // The checkpoint moves up to the unacknowledged DDL 2. It must move again once row 2 is
+    // acknowledged.
+    ASSERT_OK(WaitFor(
+        [&]() -> Result<bool> {
+          RETURN_NOT_OK(GetConsistentChangesFromCDC(stream_id));
+          new_checkpoint =
+              VERIFY_RESULT(GetCheckpointFromStateTable(stream_id, tablets[0].tablet_id()));
+          return new_checkpoint.index > old_checkpoint.index;
+        },
+        MonoDelta::FromSeconds(30), "Timed out waiting for checkpoint to move up to DDL 2"));
+    old_checkpoint = new_checkpoint;
+  } else {
+    // Since we have an unacknowledged DDL (DDL 2), we will not move the checkpoint forward.
+    ASSERT_EQ(old_checkpoint.term, new_checkpoint.term);
+    ASSERT_EQ(old_checkpoint.index, new_checkpoint.index);
+  }
 
   // Acknowledge row 2 and call GetConsistentChanges to send explicit checkpoint.
   ASSERT_OK(UpdateAndPersistLSN(stream_id, commit_lsn_2, commit_lsn_2));
@@ -5306,6 +5321,85 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestExplcictCheckpointMovementAft
         return new_checkpoint.index > old_checkpoint.index;
       },
       MonoDelta::FromSeconds(30), "Timed out waiting for checkpoint to move forward"));
+}
+
+Status CDCSDKConsumptionConsistentChangesTest::PollUntilActiveTimeAdvances(
+    const xrepl::StreamId& stream_id, const TabletId& tablet_id) {
+  const auto start_time = GetCurrentTimeMicros();
+  const auto deadline = CoarseMonoClock::Now() + MonoDelta::FromSeconds(30) * kTimeMultiplier;
+  while (CoarseMonoClock::Now() < deadline) {
+    RETURN_NOT_OK(GetConsistentChangesFromCDC(stream_id));
+    if (VERIFY_RESULT(GetLastActiveTimeFromCdcStateTable(stream_id, tablet_id, test_client())) >
+        start_time) {
+      return Status::OK();
+    }
+  }
+  return STATUS_FORMAT(TimedOut, "Active time of tablet $0 did not advance", tablet_id);
+}
+
+// ANALYZE is shipped as a DDL since it updates pg_class. It must not make an actively polled slot
+// expire.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestActiveTimeAdvancesAfterAnalyzeWithUnackedTxn) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
+  ASSERT_OK(SetUpWithParams(1, 1, false, true));
+  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName, 1));
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+  ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, nullptr));
+  ASSERT_EQ(tablets.size(), 1);
+  const auto& tablet_id = tablets[0].tablet_id();
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+
+  ASSERT_OK(conn.Execute("INSERT INTO test_table VALUES (1, 1)"));
+  ASSERT_RESULT(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table.table_id()}, 1 /* expected_dml_records */, true /* init_virtual_wal */,
+      kVWALSessionId1, false /* allow_sending_feedback */));
+  ASSERT_OK(PollUntilActiveTimeAdvances(stream_id, tablet_id));
+  const auto checkpoint = ASSERT_RESULT(GetCheckpointFromStateTable(stream_id, tablet_id));
+
+  ASSERT_OK(conn.Execute("ANALYZE test_table"));
+  ASSERT_RESULT(ConsumeDDLTxn(stream_id));
+
+  ASSERT_OK(PollUntilActiveTimeAdvances(stream_id, tablet_id));
+  ASSERT_OK(PollUntilActiveTimeAdvances(stream_id, master::kSysCatalogTabletId));
+  ASSERT_EQ(ASSERT_RESULT(GetCheckpointFromStateTable(stream_id, tablet_id)), checkpoint);
+}
+
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestUnackedDDLTxnIsStreamedAgainAfterRestart) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
+  ASSERT_OK(SetUpWithParams(1, 1, false, true));
+  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName, 1));
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+  ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, nullptr));
+  ASSERT_EQ(tablets.size(), 1);
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+
+  ASSERT_OK(conn.Execute("INSERT INTO test_table VALUES (1, 1)"));
+  auto resp = ASSERT_RESULT(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table.table_id()}, 1 /* expected_dml_records */, true /* init_virtual_wal */,
+      kVWALSessionId1, false /* allow_sending_feedback */));
+  const auto commit_lsn = resp.records.back().row_message().pg_lsn();
+
+  ASSERT_OK(conn.Execute("ALTER TABLE test_table ADD COLUMN value_2 int"));
+  ASSERT_OK(conn.Execute("INSERT INTO test_table VALUES (2, 2, 2)"));
+  // BEGIN + 2 DDL + COMMIT + BEGIN + INSERT + COMMIT.
+  constexpr auto kExpectedRecords = 7;
+  resp = ASSERT_RESULT(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table.table_id()}, 1 /* expected_dml_records */, false /* init_virtual_wal */,
+      kVWALSessionId1, false /* allow_sending_feedback */));
+  ASSERT_EQ(resp.records.size(), kExpectedRecords);
+
+  // Acknowledge only the first INSERT and let the checkpoints be persisted.
+  ASSERT_OK(UpdateAndPersistLSN(stream_id, commit_lsn, commit_lsn + 1));
+  ASSERT_OK(PollUntilActiveTimeAdvances(stream_id, tablets[0].tablet_id()));
+  ASSERT_OK(PollUntilActiveTimeAdvances(stream_id, master::kSysCatalogTabletId));
+
+  ASSERT_OK(DestroyVirtualWAL());
+  resp = ASSERT_RESULT(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table.table_id()}, 1 /* expected_dml_records */, true /* init_virtual_wal */,
+      kVWALSessionId1, false /* allow_sending_feedback */));
+  ASSERT_EQ(resp.records.size(), kExpectedRecords);
 }
 
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestCDCWithSavePoint) {
