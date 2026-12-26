@@ -3942,10 +3942,11 @@ yb_warn_of_partial_copy(Oid relid, char state, Oid subowner)
 /*
  * YB: yb_tablesync_fast_path as the subscription's sync worker reads it: from
  * the settings of this database and the subscription owner, in the order
- * process_settings() applies them, else from this node's configuration.  This
- * session's own value can differ, through a SET, another role, or an ALTER
- * ... SET made after it connected.  A worker on a node configured otherwise
- * can still differ.
+ * process_settings() applies them, else from this session's reset value.  That
+ * is this node's configuration, unless the session's own role or its startup
+ * options set another.  This session's current value can differ, through a SET,
+ * another role, or an ALTER ... SET made after it connected.  A worker on a
+ * node configured otherwise can still differ.
  */
 static bool
 yb_sync_worker_fast_path(Oid subowner)
