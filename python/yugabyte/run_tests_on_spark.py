@@ -310,7 +310,16 @@ set -euo pipefail
         # Remove any left over temp directories
         rm -rf '{remote_yb_src_root}'.*.*.*.*
         mkdir -p "$yb_src_root_extract_tmp_dir"
-        if [[ -x /bin/pigz ]]; then
+        # The archive's first bytes say how it is compressed: zstd's frame magic, else gzip
+        # (yb_dist_tests.ARCHIVE_COMPRESSION_ENV_VAR).
+        if [[ $(od -A n -t x1 -N 4 '{archive_path}' | tr -d '[:space:]') == 28b52ffd ]]; then
+            if ! command -v zstd >/dev/null; then
+                echo "Archive '{archive_path}' is compressed with zstd, which this host does" \
+                     "not have." >&2
+                exit 1
+            fi
+            zstd -q -dc '{archive_path}' | tar xf - -C "$yb_src_root_extract_tmp_dir"
+        elif [[ -x /bin/pigz ]]; then
             # Decompress faster with pigz
             /bin/pigz -dc '{archive_path}' | tar xf - -C "$yb_src_root_extract_tmp_dir"
         else
