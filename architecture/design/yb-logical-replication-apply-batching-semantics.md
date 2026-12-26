@@ -105,8 +105,9 @@ any read) but no local commit after the transaction's read point. Upstream reads
 commit for each change. An RI check enabled `ALWAYS` likewise misses a parent committed locally
 after the read point and raises a violation upstream would not.
 In a batch the read point is the batch's. The first remote transaction after a worker starts
-runs unbuffered at the session default (READ COMMITTED in release), so a trigger's view also
-depends on where its transaction falls after a restart.
+runs unbuffered at the session default (READ COMMITTED if `yb_enable_read_committed_isolation` is
+on, otherwise REPEATABLE READ), so a trigger's view also depends on where its transaction falls
+after a restart.
 
 ### Local writers to rows apply writes
 
