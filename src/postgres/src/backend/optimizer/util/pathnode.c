@@ -4955,7 +4955,17 @@ reparameterize_path(PlannerInfo *root, Path *path,
 				yb_assign_unique_path_node_id(root, (Path *) newpath);
 				newpath->path.param_info =
 					get_baserel_parampathinfo(root, rel, required_outer);
-				cost_index(newpath, root, loop_count, false);
+
+				/*
+				 * YB: cost_index does not support a merge scan.  A merge scan
+				 * exists only when the YB cost model is on.
+				 * TODO(#41130): cost every copy with the cost model that
+				 * costed the original.
+				 */
+				if (newpath->yb_index_path_info.merge_scan_info)
+					yb_cost_index(newpath, root, loop_count, false);
+				else
+					cost_index(newpath, root, loop_count, false);
 				return (Path *) newpath;
 			}
 		case T_BitmapHeapScan:
@@ -5875,6 +5885,9 @@ yb_create_distinct_index_path(PlannerInfo *root,
 	 * 	 At least one key missing from prefix => No unique node necessary
 	 * 	 because the keys are not sufficiently distinct for the query anyway.
 	 * 	 i.e. Unique Node => yb_distinct_nkeys >= 0.
+	 * 	 The same holds when a referenced key of the prefix has no pathkey (see
+	 * 	 build_index_pathkeys): a Unique node would drop rows that differ only
+	 * 	 in that key.
 	 * Hence, a unique node is unnecessary when there are hash columns or
 	 * when some keys are missing from the prefix. For simplicity, the above
 	 * argument excluded the degenerate case where all the referenced columns
