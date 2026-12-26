@@ -545,23 +545,11 @@ public class CertificateInfo extends Model {
     Map<UUID, Set<Universe>> certificateUniverseMap = new HashMap<>();
     universes.forEach(
         universe -> {
-          UUID rootCA = universe.getUniverseDetails().rootCA;
-          UUID clientRootCA = universe.getUniverseDetails().getClientRootCA();
-          if (rootCA != null) {
-            if (certificateInfoSet.contains(rootCA)) {
-              certificateUniverseMap.putIfAbsent(rootCA, new HashSet<>());
-              certificateUniverseMap.get(rootCA).add(universe);
+          for (UUID certUuid : universe.getCertificateUuidsInUse()) {
+            if (certificateInfoSet.contains(certUuid)) {
+              certificateUniverseMap.computeIfAbsent(certUuid, k -> new HashSet<>()).add(universe);
             } else {
-              LOG.error("Universe: {} has unknown rootCA: {}", universe.getUniverseUUID(), rootCA);
-            }
-          }
-          if (clientRootCA != null && !clientRootCA.equals(rootCA)) {
-            if (certificateInfoSet.contains(clientRootCA)) {
-              certificateUniverseMap.putIfAbsent(clientRootCA, new HashSet<>());
-              certificateUniverseMap.get(clientRootCA).add(universe);
-            } else {
-              LOG.error(
-                  "Universe: {} has unknown clientRootCA: {}", universe.getUniverseUUID(), rootCA);
+              LOG.error("Universe: {} has unknown CA: {}", universe.getUniverseUUID(), certUuid);
             }
           }
         });

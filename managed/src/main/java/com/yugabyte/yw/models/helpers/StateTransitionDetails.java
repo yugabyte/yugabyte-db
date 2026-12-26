@@ -13,6 +13,10 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
 import java.util.Comparator;
+import java.util.Set;
+import java.util.UUID;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import lombok.AllArgsConstructor;
 import lombok.Data;
@@ -123,6 +127,25 @@ public class StateTransitionDetails {
           BAD_REQUEST, "Cannot roll back: generateNewValue returned null");
     }
     return Json.fromJson(targetJson, UniverseDefinitionTaskParams.class);
+  }
+
+  /**
+   * The CAs the universe has before and after the task. Reads only those fields, because this is
+   * used for every certificate listing and must not fail on a checkpoint from an older build.
+   */
+  @JsonIgnore
+  public Set<UUID> getCertificateUuids() {
+    if (delta == null) {
+      return Set.of();
+    }
+    return Stream.of("rootCA", "clientRootCA")
+        .map(delta::get)
+        .flatMap(
+            ca ->
+                Stream.of(DeltaEvaluator.generateOldValue(ca), DeltaEvaluator.generateNewValue(ca)))
+        .filter(ca -> ca != null && ca.isTextual())
+        .map(ca -> UUID.fromString(ca.asText()))
+        .collect(Collectors.toSet());
   }
 
   /**

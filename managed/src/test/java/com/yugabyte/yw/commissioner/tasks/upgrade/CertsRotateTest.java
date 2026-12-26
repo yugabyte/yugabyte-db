@@ -5,27 +5,38 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 import static com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType.MASTER;
 import static com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType.TSERVER;
 import static com.yugabyte.yw.common.TestHelper.createTempFile;
+import static com.yugabyte.yw.models.TaskInfo.State.Failure;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
+import com.yugabyte.yw.common.NodeManager.CertRotateAction;
+import com.yugabyte.yw.common.NodeManager.NodeCommandType;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestHelper;
 import com.yugabyte.yw.common.certmgmt.CertConfigType;
+import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.certmgmt.EncryptionInTransitUtil;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.forms.CertsRotateParams;
 import com.yugabyte.yw.forms.TlsConfigUpdateParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -33,12 +44,14 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
+import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeTaskType;
 import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
+import java.io.File;
 import java.io.IOException;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -51,7 +64,9 @@ import java.util.stream.Collectors;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.RandomStringUtils;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -865,6 +880,94 @@ public class CertsRotateTest extends UpgradeTaskTest {
         certsParams.selfSignedClientCertRotate, tlsUpdateParams.selfSignedClientCertRotate);
     assertEquals(
         certsParams.selfSignedServerCertRotate, tlsUpdateParams.selfSignedServerCertRotate);
+  }
+
+  @After
+  public void deleteCertFiles() throws IOException {
+    FileUtils.deleteDirectory(
+        new File(
+            app.config().getString("yb.storage.path") + "/certs/" + defaultCustomer.getUuid()));
+  }
+
+  private UUID createRootCA(String label) {
+    return new CertificateHelper(app.injector().instanceOf(RuntimeConfGetter.class))
+        .createRootCA(app.config(), label, defaultCustomer.getUuid());
+  }
+
+  private CertsRotateParams prepareRootCARotation(UUID oldRootCA, UUID newRootCA)
+      throws IOException, NoSuchAlgorithmException {
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            universe -> {
+              UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+              UserIntent userIntent = details.getPrimaryCluster().userIntent;
+              userIntent.enableNodeToNodeEncrypt = true;
+              userIntent.enableClientToNodeEncrypt = true;
+              details.rootAndClientRootCASame = true;
+              details.allowInsecure = false;
+              details.rootCA = oldRootCA;
+              details.setUniverseUUID(universe.getUniverseUUID());
+              universe.setUniverseDetails(details);
+            },
+            false);
+    CertsRotateParams taskParams = new CertsRotateParams();
+    taskParams.upgradeOption = UpgradeOption.ROLLING_UPGRADE;
+    taskParams.rootAndClientRootCASame = true;
+    taskParams.rootCA = newRootCA;
+    return taskParams;
+  }
+
+  @Test
+  public void testRootCAsOfFailedRotationCannotBeDeleted()
+      throws IOException, NoSuchAlgorithmException {
+    UUID oldRootCA = createRootCA("old-ca");
+    UUID newRootCA = createRootCA("new-ca");
+    CertsRotateParams taskParams = prepareRootCARotation(oldRootCA, newRootCA);
+    when(mockNodeManager.nodeCommand(
+            eq(NodeCommandType.Configure),
+            argThat(
+                p ->
+                    p instanceof AnsibleConfigureServers.Params params
+                        && params.type == UpgradeTaskType.Certs
+                        && params.certRotateAction == CertRotateAction.ROTATE_CERTS)))
+        .thenReturn(ShellResponse.create(1, "cannot copy the certs"));
+
+    assertEquals(Failure, submitTask(taskParams).getTaskState());
+
+    CertificateInfo temporaryCA =
+        CertificateInfo.get(
+            Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+                .getUniverseDetails()
+                .rootCA);
+    assertTrue(CertificateInfo.isTemporary(temporaryCA));
+    for (UUID rootCA : List.of(oldRootCA, newRootCA)) {
+      PlatformServiceException e =
+          assertThrows(
+              PlatformServiceException.class,
+              () -> CertificateInfo.delete(rootCA, defaultCustomer.getUuid()));
+      assertEquals("The certificate is in use.", e.getMessage());
+      assertTrue(new File(CertificateInfo.get(rootCA).getCertificate()).exists());
+    }
+    // It is in the old CA's directory, which deleting the old CA would remove.
+    assertTrue(new File(temporaryCA.getCertificate()).exists());
+  }
+
+  @Test
+  public void testOldRootCACanBeDeletedAfterRotation()
+      throws IOException, NoSuchAlgorithmException {
+    UUID oldRootCA = createRootCA("old-ca");
+    UUID newRootCA = createRootCA("new-ca");
+    File oldRootCAFile = new File(CertificateInfo.get(oldRootCA).getCertificate());
+
+    assertEquals(Success, submitTask(prepareRootCARotation(oldRootCA, newRootCA)).getTaskState());
+
+    CertificateInfo.delete(oldRootCA, defaultCustomer.getUuid());
+    assertNull(CertificateInfo.get(oldRootCA));
+    assertFalse(oldRootCAFile.exists());
+    assertThrows(
+        PlatformServiceException.class,
+        () -> CertificateInfo.delete(newRootCA, defaultCustomer.getUuid()));
   }
 
   // @Test

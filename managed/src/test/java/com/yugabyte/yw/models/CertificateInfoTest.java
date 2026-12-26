@@ -13,13 +13,19 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.spy;
 import static play.mvc.Http.Status.BAD_REQUEST;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.common.DeltaEvaluator;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.NodeDetailsArrayComparator;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.Util.UniverseDetailSubset;
 import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -32,6 +38,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.junit.MockitoJUnitRunner;
+import play.libs.Json;
 
 @RunWith(MockitoJUnitRunner.class)
 public class CertificateInfoTest extends FakeDBApplication {
@@ -148,6 +155,42 @@ public class CertificateInfoTest extends FakeDBApplication {
         assertFalse(cert.getInUse());
         assertEquals(0, cert.getUniverseDetails().size());
       }
+    }
+  }
+
+  @Test
+  public void testGetAllDuringRootCARotation() {
+    UUID temporaryCA = UUID.randomUUID();
+    Universe universe =
+        createUniverse(
+            "Test Universe 1",
+            UUID.randomUUID(),
+            customer.getId(),
+            Common.CloudType.aws,
+            null,
+            certIdList.get(0));
+    UniverseDefinitionTaskParams before = universe.getUniverseDetails();
+    UniverseDefinitionTaskParams target =
+        Json.fromJson(Json.toJson(before), UniverseDefinitionTaskParams.class);
+    target.rootCA = certIdList.get(1);
+    JsonNode delta =
+        DeltaEvaluator.buildDeltaJsonTree(
+            Json.toJson(before), Json.toJson(target), new NodeDetailsArrayComparator());
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          details.rootCA = temporaryCA;
+          u.setUniverseDetails(details);
+          u.setStateTransitionDetails(new StateTransitionDetails(true, delta));
+        });
+
+    for (CertificateInfo cert : CertificateInfo.getAll(customer.getUuid())) {
+      boolean inUse = !cert.getUuid().equals(certIdList.get(2));
+      assertEquals(inUse, cert.getInUse());
+      assertEquals(
+          inUse ? List.of(universe.getUniverseUUID()) : List.of(),
+          cert.getUniverseDetails().stream().map(UniverseDetailSubset::getUuid).toList());
     }
   }
 
