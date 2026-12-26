@@ -180,6 +180,8 @@ sudo ./node-agent-provision.sh
 
 With no extra flag, this is a full provision: root modules and user modules. The script provisions the node, installs node agent, and runs preflight checks. For information on additional flags, see [Additional options](#additional-options).
 
+Starting in YugabyteDB Anywhere v2026.2.0.0, a full run of the script also installs node_exporter as a user-level systemd unit of the `yugabyte` user. A universe you create from that node, with node-to-node encryption on, serves node_exporter over HTTPS. Refer to [Node exporter](../../../security/enable-encryption-in-transit/#node-exporter).
+
 If the `yba` fields are set, the script creates the provider with **Manually Provision Nodes** on, or adds the node when that provider already exists with the option on. In v2026.1.3.0 and later, if the option is off, the script stops and leaves the provider unchanged.
 
 The script is idempotent. If a run stops partway through, run the same command again. The node agent directories and unit files stay in place and the re-run finishes the work. When the `yugabyte` user already exists, that user's home directory wins: the script replaces `ynp.yb_user_home` with it before the modules run. `--generate_config` writes the local user's home when the user exists, and the provider **YB Nodes Home Directory** when the user does not. Manual removal is for uninstalling YugabyteDB from a node you are taking out of service. See [Remove node agent](../../../administer-yugabyte-platform/uninstall-software/#delete-on-premises-database-server-nodes).
@@ -217,7 +219,7 @@ You can `su` to root for `--root`. A `sudo` prefix is only needed when sudo is t
     sudo ./node-agent-provision.sh --root
     ```
 
-    `--root` runs only modules that need elevated privileges (the `yugabyte` user, chrony, THP, ulimits, sysctl, sudoers, node exporter, and root systemd units).
+    `--root` runs only modules that need elevated privileges (the `yugabyte` user, chrony, THP, ulimits, sysctl, sudoers, and root systemd units). Starting in v2026.2.0.0, `--root` also removes a root-level `node_exporter.service`.
 
 1. Database administrators run `--noroot` as `yugabyte`:
 
@@ -225,11 +227,11 @@ You can `su` to root for `--root`. A `sudo` prefix is only needed when sudo is t
     ./node-agent-provision.sh --noroot
     ```
 
-    `--noroot` must run as `yugabyte`. It installs user-level systemd units and cgroups, installs node agent, and registers the node. The node then shows up in the provider free pool.
+    `--noroot` must run as `yugabyte`. It installs user-level systemd units and cgroups, installs node agent, and registers the node. The node then shows up in the provider free pool. Starting in v2026.2.0.0, `--noroot` also installs the user-level node_exporter unit. A `--noroot` run stops while a root-level `node_exporter.service` is still installed. Refer to [Node exporter](../../../security/enable-encryption-in-transit/#node-exporter).
 
 #### Existing universes
 
-Generate the YAML with `--generate_config` (see [Generate configuration files](#generate-configuration-files)), then follow [Re-provision nodes of an existing universe](#re-provision-nodes-of-an-existing-universe-non-sudo-on-premises). The Linux team runs `--root` during the maintenance window. The database team runs `--noroot`.
+Generate the YAML with `--generate_config` (see [Generate configuration files](#generate-configuration-files)), then follow [Re-provision nodes of an existing universe](#re-provision-nodes-of-an-existing-universe-non-sudo-on-premises). The Linux team runs `--root` during the maintenance window. The database team runs `--noroot`. Starting in v2026.2.0.0, run those two steps back to back. `--root` removes the root-level node_exporter unit and `--noroot` installs the user-level unit. Between them the node has no node_exporter, and YugabyteDB Anywhere reports the node unreachable.
 
 ### Preflight check
 
@@ -421,6 +423,8 @@ Perform the following procedure on each node in turn:
 
     From a root shell, omit `sudo`. If the command fails, run it again. See [Run the provisioning script](#run-the-provisioning-script).
 
+    Starting in v2026.2.0.0, this run moves node_exporter from the root-level unit to a user-level unit of the `yugabyte` user. It does not switch the universe to HTTPS. YugabyteDB Anywhere does that the next time it sets the scheme: turn node-to-node encryption off and on, or replace every node. A root run stops root-level YB-Master, YB-TServer, and YB Controller units and does not start them again. Maintenance mode takes those processes down first. Refer to [Node exporter](../../../security/enable-encryption-in-transit/#node-exporter).
+
 1. Start the node.
 
     In YugabyteDB Anywhere, on the **Nodes** tab, click **Actions > Exit Maintenance Mode**. Wait until that task succeeds before you continue to the next node.
@@ -479,7 +483,7 @@ The package you download matches the YugabyteDB Anywhere version you are running
 | Transparent hugepages | Root | v2024.2. Required settings were updated in May 2025. A wrong setting raises **Incorrect THP settings**. **THP Issue Threshold Reached** fires when the node is under memory pressure and RSS is higher than TCMalloc accounts for. |
 | chrony | Root | v2024.2 |
 | ClockBound | Root. Optional (`is_configure_clockbound`, default false). Requires chrony. | v2025.2.3.0 |
-| Node exporter | Root. Installs the bundled node exporter and restarts `node_exporter.service` on `node_exporter_port` (default 9300). An exporter already running under that unit is replaced with the bundled binary, then restarted. | v2024.2 |
+| Node exporter | User (`--noroot`) starting in v2026.2.0.0: a user-level unit of the `yugabyte` user on `node_exporter_port` (default 9300). `--root` removes the root-level unit that earlier releases installed. Before v2026.2.0.0 the script installed that root-level unit and restarted it. | v2024.2. User-level unit in v2026.2.0.0. |
 | cgroups | User (`--noroot`). Controlled by `configure_cgroup` (default true). | v2024.2 |
 | User-level systemd | User. Default (`use_system_level_systemd` false). | Cron-based universes are not supported in v2025.2 and later. |
 | Node agent | User. Installed as `yugabyte` under user-level systemd. | v2024.2. Running as `yugabyte` rather than root is the v2025.2 behavior. |
