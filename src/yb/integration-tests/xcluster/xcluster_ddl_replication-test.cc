@@ -85,6 +85,7 @@ DECLARE_int32(heartbeat_interval_ms);
 DECLARE_uint64(master_ysql_operation_lease_ttl_ms);
 DECLARE_uint32(replication_failure_delay_exponent);
 DECLARE_int32(timestamp_history_retention_interval_sec);
+DECLARE_double(transaction_max_missed_heartbeat_periods);
 DECLARE_int32(update_min_cdc_indices_interval_secs);
 DECLARE_uint64(vector_index_initial_chunk_size);
 DECLARE_uint64(vector_index_max_insert_tasks);
@@ -8987,6 +8988,24 @@ TEST_F(XClusterDDLReplicationStuckCreateTablePauseTest, LongRunningDdlIsNotStuck
   ASSERT_TRUE(ASSERT_RESULT(consumer_conn_->FetchRow<bool>(
       Format("SELECT EXISTS(SELECT 1 FROM pg_class WHERE relname = '$0')", kStuckTableName))));
   ASSERT_FALSE(stuck_log.IsEventOccurred());
+}
+
+// A replicated CREATE TABLE must fail once its table is rolled back, so that ddl_queue retries it.
+TEST_F(XClusterDDLReplicationStuckCreateTablePauseTest, RolledBackCreateTableIsRetried) {
+  ASSERT_OK(SetUpClustersAndReplication());
+  // With PITR, the rollback hides the table instead of deleting it.
+  ASSERT_OK(EnablePITROnClusters());
+  ASSERT_NO_FATALS(WedgeReplicatedCreateTable());
+
+  // Expire the create's transaction. The create's own timeout is 60s.
+  StringWaiterLogSink ddl_failed_log("Error when running DDL");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_max_missed_heartbeat_periods) = 0;
+  ASSERT_OK(ddl_failed_log.WaitFor(40s * kTimeMultiplier));
+
+  // Let the retry finish.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_max_missed_heartbeat_periods) = 30;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_ms) = 0;
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
 }
 
 // Restarting the target tserver while the source is down leaves it with no source client. Pausing

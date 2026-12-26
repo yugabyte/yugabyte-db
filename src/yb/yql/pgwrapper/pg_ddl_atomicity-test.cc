@@ -77,11 +77,14 @@ using yb::tserver::ListTabletsForTabletServerResponsePB;
 
 DECLARE_string(allowed_preview_flags_csv);
 DECLARE_bool(report_ysql_ddl_txn_status_to_master);
+DECLARE_bool(transaction_disable_heartbeat_in_tests);
+DECLARE_double(transaction_max_missed_heartbeat_periods);
 DECLARE_uint32(TEST_abort_create_table);
 DECLARE_string(TEST_block_alter_table);
 DECLARE_bool(TEST_fail_alter_table_after_commit);
 DECLARE_bool(TEST_simulate_crash_after_table_marked_deleting);
 DECLARE_bool(TEST_disable_ysql_ddl_txn_verification);
+DECLARE_bool(TEST_do_not_start_election_test_only);
 DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
 DECLARE_bool(TEST_hang_on_ddl_verification_progress);
 DECLARE_bool(TEST_pause_ddl_rollback);
@@ -2015,6 +2018,20 @@ TEST_F(PgDdlAtomicityMiniClusterTest, CreateTableWithIndexFailure) {
   ASSERT_OK(RestartMaster());
   ASSERT_OK(WaitForNoTablesLeftBehind(
       kTableName, "Wait for the reloaded catalog to have nothing left behind"));
+}
+
+// A CREATE TABLE whose transaction aborts must fail once its table is rolled back, instead of
+// waiting for that table until the DDL timeout.
+TEST_F(PgDdlAtomicityMiniClusterTest, CreateTableFailsWhenRolledBack) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  // The new tablets never get a leader, so the create waits until its transaction expires (1s).
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_do_not_start_election_test_only) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_max_missed_heartbeat_periods) = 2;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_disable_heartbeat_in_tests) = true;
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute("CREATE TABLE test_table (k INT PRIMARY KEY)"), "does not exist");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_disable_heartbeat_in_tests) = false;
 }
 
 // Restarts the master after a DROP TABLE on a table with indexes is written to the sys catalog and
