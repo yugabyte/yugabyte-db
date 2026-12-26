@@ -78,6 +78,7 @@
 /* YB includes */
 #include "pg_yb_utils.h"
 #include "tcop/tcopprot.h"
+#include "tcop/yb_retry.h"
 #include "yb/yql/pggate/ybc_dist_trace.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
@@ -2245,6 +2246,8 @@ YBStartTransaction(TransactionState s)
 	if (IsYugaByteEnabled())
 	{
 		YbEnableSkipIntentsForNewTransaction();
+		/* A query-layer retry's new transaction keeps the old one's state. */
+		YbApplyRetryStartTimestamp();
 		YBInitializeTransaction();
 	}
 }
@@ -2507,7 +2510,15 @@ StartTransaction(void)
 
 	/* Schedule transaction timeout */
 	if (TransactionTimeout > 0)
-		enable_timeout_after(TRANSACTION_TIMEOUT, TransactionTimeout);
+	{
+		/* YB: a query-layer retry's replay keeps the transaction's deadline */
+		TimestampTz yb_deadline = YbReplayTransactionDeadline();
+
+		if (yb_deadline)
+			enable_timeout_at(TRANSACTION_TIMEOUT, yb_deadline);
+		else
+			enable_timeout_after(TRANSACTION_TIMEOUT, TransactionTimeout);
+	}
 
 	YBStartTransaction(s);
 
@@ -2789,6 +2800,7 @@ CommitTransaction(void)
 		 * Postgres transaction can be aborted at this point without an issue
 		 * in case of YBCCommitTransaction failure.
 		 */
+		YbReplayTransactionEnding();
 		YBCCommitTransaction();
 		if (increment_pg_txns)
 			YbIncrementPgTxnsCommitted();
@@ -3504,6 +3516,7 @@ AbortTransaction(void)
 		YbAtEOXact_UpgradeNextOid();
 	}
 
+	YbReplayTransactionEnding();
 	YBCAbortTransaction();
 	YB_DIST_TRACE_END_SPAN();
 
@@ -7484,4 +7497,15 @@ YbRegisterTxnRestartCallback(YbTxnRestartCallback callback, void *arg)
 	item->arg = arg;
 	item->next = yb_txn_restart_callbacks;
 	yb_txn_restart_callbacks = item;
+}
+
+/*
+ * A query-layer retry aborts the transaction and starts a new one; the new
+ * one keeps the aborted one's start time.
+ */
+void
+YbSetCurrentTransactionStartTimestamp(TimestampTz xact_ts)
+{
+	xactStartTimestamp = xact_ts;
+	pgstat_report_xact_timestamp(xactStartTimestamp);
 }

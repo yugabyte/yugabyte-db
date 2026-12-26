@@ -801,6 +801,8 @@ extern bool yb_debug_log_internal_restarts;
  */
 extern bool yb_is_non_atomic_commit_done;
 
+extern bool yb_enable_legacy_transaction_restart;
+
 /*
  * When true, allows the query layer to retry CALL/DO statements even after a
  * non-atomic (in-procedure) COMMIT has been executed. This can lead to

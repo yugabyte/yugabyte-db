@@ -22,3 +22,5 @@
 
 extern void YBSaveOutputBufferPosition(bool sending_non_restartable_data);
 extern void YBRestoreOutputBufferPosition(void);
+extern size_t YBGetOutputBufferPosition(void);
+extern void YBRestoreOutputBufferPositionTo(size_t pos);

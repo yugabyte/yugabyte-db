@@ -91,6 +91,10 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   Status RestartReadPoint(SetupPerformOptionsAccessorTag tag);
   void ResetRetryReadLimitCaps();
   bool IsReadRestartRetryInProgress() const { return read_restart_retry_in_progress_; }
+  // A whole-transaction retry aborts the transaction and replays it in a new one. While set, the
+  // aborts, commits and transaction starts keep the priority, read-restart limit caps,
+  // read-restart flag and origination time, so the replayed transaction gets the aborted one's.
+  void SetPreserveStateForReplay(bool preserve) { preserve_state_for_replay_ = preserve; }
   void SetActiveSubTransactionId(SubTransactionId id);
   Status SetDdlStateInPlainTransaction();
   Status CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info);
@@ -310,6 +314,7 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   HybridTime retry_global_limit_cap_;
   google::protobuf::Map<std::string, uint64_t> retry_local_limit_caps_;
   bool read_restart_retry_in_progress_ = false;
+  bool preserve_state_for_replay_ = false;
   tserver::ReadTimeManipulation read_time_manipulation_ = tserver::ReadTimeManipulation::NONE;
   bool in_txn_blk_ = false;
   bool read_only_stmt_ = false;
