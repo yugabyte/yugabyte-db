@@ -873,6 +873,10 @@ PushVariableMap(JsonbInState *state)
 	 */
 #define X(name) PushVariable(state, name);
 #include "xcluster_ddl_replication_gucs.def"
+	if (IsLogicalReplicationCapture())
+	{
+#include "yb_logical_ddl_replication_gucs.def"
+	}
 #undef X
 
 	(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
