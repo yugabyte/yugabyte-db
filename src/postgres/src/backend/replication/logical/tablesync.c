@@ -1582,6 +1582,10 @@ start_table_sync(XLogRecPtr *origin_startpos, char **slotname)
 	}
 	PG_CATCH();
 	{
+		/* YB: a kill is not a sync error (see start_apply) */
+		if (IsYugaByteEnabled() && ProcDiePending)
+			CHECK_FOR_INTERRUPTS();
+
 		if (MySubscription->disableonerr)
 			DisableSubscriptionAndExit();
 		else
