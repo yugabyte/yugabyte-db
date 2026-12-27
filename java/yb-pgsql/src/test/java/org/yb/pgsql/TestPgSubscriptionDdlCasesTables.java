@@ -296,8 +296,19 @@ public class TestPgSubscriptionDdlCasesTables extends BasePgSubscriptionDdlCases
             "CREATE TABLE IF NOT EXISTS ca AS SELECT id FROM t", "INSERT INTO ca VALUES (11)"),
         onT("select into").run("SELECT id, b INTO si FROM t WHERE id < 4",
                                "INSERT INTO si VALUES (11, 'x')"),
-        onT("create table as execute").run("PREPARE q AS SELECT id FROM t",
-                                           "CREATE TABLE ce AS EXECUTE q").stops("q"),
+        onT("create table as in a transaction").run(
+            "BEGIN", "INSERT INTO t VALUES (11, 1, 'x')", "CREATE TABLE ca AS SELECT * FROM t",
+            "UPDATE t SET a = 5 WHERE id = 11", "INSERT INTO ca VALUES (12, 1, 'x')",
+            "CREATE TABLE c.cb (i, w) AS SELECT id, b FROM ca", "COMMIT",
+            "INSERT INTO cb VALUES (13, 'y')"),
+        onT("create table as that fails").run(
+            FAILS + "CREATE TABLE ca AS SELECT 1 / (id - 1) AS x FROM t",
+            FAILS + "CREATE TABLE t AS SELECT 1 AS id", "INSERT INTO t VALUES (11, 1, 'x')"),
+        onT("temporary table as").run("CREATE TEMP TABLE tt AS SELECT id FROM t",
+                                      "INSERT INTO t SELECT id + 100, 1, 'x' FROM tt"),
+        onT("create table as from a temporary table").run(
+            "CREATE TEMP TABLE tt AS SELECT id FROM t", "CREATE TABLE ca AS SELECT id FROM tt",
+            "INSERT INTO ca VALUES (11)").stops("both temporary and permanent objects"),
         onT("drop table").run("INSERT INTO t VALUES (11, 1, 'x')", "DROP TABLE t"),
         onT("drop several, one missing").run("CREATE TABLE t2 (id INT PRIMARY KEY)",
                                              "INSERT INTO t2 VALUES (1)",

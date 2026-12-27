@@ -67,4 +67,10 @@ extern char *PushAnalyzedRelation(JsonbInState *state, Oid relid);
 extern bool IsLogicalReplicationCapture(void);
 extern void RecordUnsupportedDdl(const char *reason);
 
+/*
+ * Adds to a queue entry what the subscriber needs to run a CREATE TABLE AS that
+ * has not created its table yet.
+ */
+extern void PushTableToCreate(JsonbInState *state, char *nspname, char *relname);
+
 #endif
