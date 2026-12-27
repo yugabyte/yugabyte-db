@@ -404,7 +404,7 @@ public class TestPgSubscriptionDdlCasesTables extends BasePgSubscriptionDdlCases
   }
 
   @Test
-  public void testPartitionsViaRoot() throws Exception {
+  public void testPublishViaPartitionRoot() throws Exception {
     runCases(partitionCases("FOR ALL TABLES WITH (publish_via_partition_root = true)",
                             " via root"));
   }
