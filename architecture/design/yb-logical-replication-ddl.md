@@ -471,9 +471,17 @@ row is streamed to correct it. The logical replication capture marks such statem
 xCluster's capture does not detect them, so under the test override they replay and existing rows
 differ.
 
-`TRUNCATE`: a YugabyteDB publisher sends no Truncate message (#29674). The queue carries it and it
-is replayed as a statement. If the publisher later sends the native message, capture must stop
-recording `TRUNCATE` in the same release, or the table is truncated twice.
+`TRUNCATE`: a YugabyteDB publisher sends no Truncate message yet, so the queue carries it and it is
+replayed as a statement. **DDL replication depends on #29674, which adds the message, and lands
+after it.** Then:
+
+- The logical replication capture skips a `TRUNCATE` exactly when the publisher records it, by the
+  same test when the statement runs: `YbIsTruncateLoggingEnabled()`, which needs the auto flag
+  `ysql_yb_enable_replication_slot_truncate`, transactional DDL and a publication in the database.
+  Each `TRUNCATE` is then sent once, also during an upgrade while the flag is still off.
+- The message follows the publication's `publish` option. With `publish = 'insert, update, delete'`
+  a `TRUNCATE` is no longer replicated, while the queue replays it whatever the option says.
+- `TRUNCATE` of a colocated table stays blocked while a slot exists (#31908).
 
 ### Scope
 
@@ -486,12 +494,13 @@ these differences.
 | `CREATE INDEX`, `DROP INDEX`, `ALTER INDEX` | Replayed, non-concurrently. An index whose build failed on the publisher never reaches the subscriber, so dropping, renaming or altering an index that is not there does nothing. |
 | `REINDEX` | The subscriber stops: what it repairs is specific to each side. |
 | `DROP OWNED`, `REASSIGN OWNED` | The subscriber stops. |
+| `ALTER FOREIGN TABLE` | The subscriber stops: it is not in xCluster's list. |
 | `CREATE TABLE`, `DROP TABLE` | Replayed; membership as above. |
 | `CREATE TABLE AS`, `SELECT INTO` | Replayed without data. |
-| `TRUNCATE` | Replayed. |
+| `TRUNCATE` | Replayed until the publisher sends it itself (#29674). |
 | Schemas, types, domains, sequences, functions, views, policies, triggers, `GRANT`/`REVOKE`, extensions, the rest of the pass-through list | Replayed as text. Sequence values are not replicated, as today. |
 | Materialized views | Replayed; the query runs on the subscriber, whose data at that position matches the publisher's. |
-| Table rewrites | Replayed if the table is empty; otherwise the subscriber stops. The publisher itself refuses them on a colocated table that is in a logical replication stream (#31908), `TRUNCATE` included. |
+| Table rewrites: most type changes, adding or dropping a primary key, adding a stored generated column | Replayed if the table is empty; otherwise the subscriber stops. The publisher itself refuses them on a colocated table that is in a logical replication stream (#31908), `TRUNCATE` included. |
 | `ANALYZE` | Ignored. xCluster forwards it to auto analyze; the subscriber has its own. |
 | Publication commands | Queued; the subscriber follows its publications' tables (see [Publications](#publications)). |
 | Subscription commands, temporary objects | Not queued by the capture. |
@@ -558,13 +567,54 @@ nothing new. Differences to design for then:
 - **Supporting a subscriber without transactional DDL.** The DDL would commit on its own and the
   DML around it could not be atomic with it.
 
-## Known problem
+## Known limitations
 
-A table created and dropped before the walsender has reached the `CREATE` stops the slot for good:
-the walsender adds the table to its stream when it decodes the `pg_class` insert
-(`UpdatePublicationTableList`), the table no longer exists, and every reconnect then fails with
-"could not acquire replication slot". It is independent of DDL replay, but a subscriber that lags
-behind a create-and-drop will hit it.
+Each unsupported statement in [Scope](#scope) stops the subscriber with its reason. Beyond those:
+
+- **A table dropped before the walsender reaches its `CREATE`.** If the master has already deleted
+  the table, its rows can no longer be read: the walsender skips them, with a WARNING in the tserver
+  log that names the table. The subscriber gets no message. Without DDL replication, a subscriber
+  that has the table keeps missing those rows. A plain table is retained for the slot, and its rows
+  are sent.
+- **Publications are read as they are now**, not as of the DDL. If a parent table was renamed,
+  dropped or taken out of the publication before the subscriber got to `PARTITION OF` or `ATTACH
+  PARTITION`, the partition looks unpublished and its rows are missing without an error. The same
+  goes for a partition that was detached, attached again and only then added to the publication by
+  name.
+- **"Tablets of table ... are not pollable yet" counts as an apply error.** The publisher raises it
+  for a new table that is not ready, and a retry succeeds, but it carries no SQLSTATE that
+  identifies it, and `libpqwalreceiver` reports every stream error under its own code. With
+  `disable_on_error` it therefore disables the subscription, which has to be enabled again.
+- **The first table of a tablegroup or colocated database blocks the slot for good** if it is
+  created after the slot. Only a tablet's own table can give it an entry in `cdc_state`, and a
+  shared tablet's own table is an internal parent table that no stream takes. Every refresh then
+  fails with "not pollable yet". This is a publisher bug that needs no DDL replication: it stops
+  plain subscriptions and any other client of a publication's slot. To avoid it, create one
+  published table in the tablegroup or database before the slot.
+- **A colocated table's first rows can be lost.** The shared tablet is already being read when the
+  table is created, and the CDC producer skips, without an error, rows of a table that is not yet in
+  the tserver's cached copy of the stream's table list. This is a publisher bug that needs no DDL
+  replication.
+- **`ALTER PUBLICATION ... SET ALL TABLES`** on an empty publication is not captured: PostgreSQL
+  collects no command for it. Run `ALTER SUBSCRIPTION ... REFRESH PUBLICATION`.
+- **Rows that a `TRUNCATE` trigger inserts into the truncated table** are missing on the subscriber:
+  the queue entry comes after them, so the replay removes them. The native message (#29674) is
+  written before the triggers run, which fixes this.
+- **A new table without a primary key needs `ysql_yb_default_replica_identity=FULL`** on the
+  publisher before it is created, or its updates and deletes cannot be replicated. `ALTER TABLE ...
+  REPLICA IDENTITY` is replayed, but an existing slot does not follow it: see
+  [Replica identity](../../docs/content/stable/additional-features/change-data-capture/using-logical-replication/key-concepts.md#replica-identity).
+- **A replica identity set with `ALTER TABLE` is lost at a `TRUNCATE` or a type change.** The slot
+  goes back to the publisher's default (#35978). For a table with `REPLICA IDENTITY FULL` and no
+  primary key, later updates and deletes then arrive without the old row and are lost, and the
+  subscription goes on. The worker may first fail a few times with "published relation does not have
+  REPLICA IDENTITY FULL", or not at all. The traces are the `update_missing` and `delete_missing`
+  conflicts in the log and `confl_update_missing` and `confl_delete_missing` in
+  `pg_stat_subscription_stats`. A primary key avoids it, and so does setting
+  `ysql_yb_default_replica_identity` on the publisher to the identity the table needs.
+- **`CREATE`, `ALTER` and `DROP TABLEGROUP` are not replicated, and nothing reports it**: they fire
+  no event triggers. Run them on both sides. A table in a tablegroup is replayed if the subscriber
+  has a tablegroup of that name; otherwise the subscriber stops at the table.
 
 ## Tests
 
@@ -609,5 +659,7 @@ leaves as it was.
    a DDL, and catch-up that stops before a DDL.
 3. Done. Capture for logical replication in the extension: unsupported statements recorded,
    non-immutable expressions caught, publication commands queued and followed by the subscriber.
-4. **Later:** the publications each created table belongs to, with partial publications; online
+4. Once #29674 has landed: stop capturing a `TRUNCATE` that the publisher records, and test a
+   `TRUNCATE` trigger that inserts into its table.
+5. **Later:** the publications each created table belongs to, with partial publications; online
    index builds; PostgreSQL capture.
