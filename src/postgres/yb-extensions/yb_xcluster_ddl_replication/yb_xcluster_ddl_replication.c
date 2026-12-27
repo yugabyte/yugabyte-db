@@ -85,6 +85,9 @@ static bool logical_replication_capture = false;
  */
 static char *unsupported_ddl_reason = NULL;
 
+/* The current DDL was queued before its end, by HandleSourceTableRewrite. */
+static bool ddl_queued_early = false;
+
 /*
  * Information about the current DDL.
  * The query string, location and length represent the substring of the query
@@ -304,6 +307,7 @@ ClearUnsupportedDdl(void)
 	if (unsupported_ddl_reason != NULL)
 		pfree(unsupported_ddl_reason);
 	unsupported_ddl_reason = NULL;
+	ddl_queued_early = false;
 }
 
 bool
@@ -543,28 +547,16 @@ InsertIntoReplicatedDDLs(int64 ddl_end_time, int64 query_id)
 	CLOSE_MEM_CONTEXT_AND_SPI;
 }
 
-void
-HandleSourceDDLEnd(EventTriggerData *trig_data)
+/* Starts a ddl_queue entry with the fields every DDL has. */
+static void
+BeginQueueEntry(JsonbInState *state, CommandTag tag, Oid userid)
 {
-	/* Create memory context for handling json creation + query execution. */
-	MemoryContext context_new,
-				context_old;
-	Oid			save_userid;
-	int			save_sec_context;
-
-	INIT_MEM_CONTEXT_AND_SPI_CONNECT("yb_xcluster_ddl_replication.HandleSourceDDLEnd context");
-
-	/* Begin constructing json, fill common fields first. */
-	JsonbInState istate = {0};
-	JsonbInState *state = &istate;
-
 	(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
 	(void) AddNumericJsonEntry(state, "version", 1);
 	(void) AddNStringJsonEntry(state, "query", query_string, query_len);
-	(void) AddStringJsonEntry(state, "command_tag",
-							  GetCommandTagName(trig_data->tag));
+	(void) AddStringJsonEntry(state, "command_tag", GetCommandTagName(tag));
 
-	const char *current_user = GetUserNameFromId(save_userid, false);
+	const char *current_user = GetUserNameFromId(userid, false);
 
 	if (current_user)
 		(void) AddStringJsonEntry(state, "user", current_user);
@@ -575,6 +567,77 @@ HandleSourceDDLEnd(EventTriggerData *trig_data)
 
 	if (cur_schema)
 		(void) AddStringJsonEntry(state, "schema", cur_schema);
+}
+
+static void
+InsertQueueEntry(JsonbInState *state)
+{
+	/* Construct the jsonb and insert completed row into ddl_queue table. */
+	(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
+	JsonbValue *jsonb_val = state->result;
+	Jsonb	   *jsonb = JsonbValueToJsonb(jsonb_val);
+
+	/*
+	 * Compute the current time in micros since epoch.
+	 * This is the ddl_end time, which is after all the docdb schema changes for
+	 * the DDL have occurred (note that the pg catalog changes are not yet
+	 * visible as the txn hasn't committed yet).
+	 * Current time also give us a distinct and ordered time for DDLs within a
+	 * transaction, as opposed to using now(), which is the same within a txn.
+	 *
+	 * TODO (#25999): We will also use this time as the safe time to run the DDL
+	 * on the target, by waiting for other pollers to catch up to this safe time
+	 * before running the DDL. Since this time is after the docdb schema is
+	 * applied, we are fine at this point to catch up the pg catalog changes.
+	 */
+	TimestampTz epoch_time = (GetCurrentTimestamp() - SetEpochTimestamp());
+	int64		query_id = random();
+
+	InsertIntoTable(YB_XCLUSTER_DDL_QUEUE_TABLE_NAME, epoch_time, query_id,
+					jsonb);
+
+	/*
+	 * Also insert into the replicated_ddls table to handle switchovers.
+	 *
+	 * During switchover, we have a middle state with A target <-> B
+	 * target.  In this state, A is polling from B, and so ddl_queue on A
+	 * could try to process its ddl_queue entries. But since we write to
+	 * replicated_ddls on A, the ddl_queue handler will see that all DDLs
+	 * in the queue have been processed.
+	 */
+	InsertIntoReplicatedDDLs(epoch_time, query_id);
+}
+
+/* Queues an entry that only stops the subscriber, for the recorded reason. */
+static void
+QueueUnsupportedDdl(CommandTag tag, Oid userid)
+{
+	JsonbInState istate = {0};
+	JsonbInState *state = &istate;
+
+	BeginQueueEntry(state, tag, userid);
+	(void) AddStringJsonEntry(state, "unsupported", unsupported_ddl_reason);
+	InsertQueueEntry(state);
+}
+
+void
+HandleSourceDDLEnd(EventTriggerData *trig_data)
+{
+	if (ddl_queued_early)
+		return;
+
+	/* Create memory context for handling json creation + query execution. */
+	MemoryContext context_new,
+				context_old;
+	Oid			save_userid;
+	int			save_sec_context;
+
+	INIT_MEM_CONTEXT_AND_SPI_CONNECT("yb_xcluster_ddl_replication.HandleSourceDDLEnd context");
+
+	JsonbInState istate = {0};
+	JsonbInState *state = &istate;
+
+	BeginQueueEntry(state, trig_data->tag, save_userid);
 
 	if (enable_manual_ddl_replication)
 	{
@@ -589,40 +652,7 @@ HandleSourceDDLEnd(EventTriggerData *trig_data)
 
 	if (yb_should_replicate_ddl)
 	{
-		/* Construct the jsonb and insert completed row into ddl_queue table. */
-		(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
-		JsonbValue *jsonb_val = state->result;
-		Jsonb	   *jsonb = JsonbValueToJsonb(jsonb_val);
-
-		/*
-		 * Compute the current time in micros since epoch.
-		 * This is the ddl_end time, which is after all the docdb schema changes for
-		 * the DDL have occurred (note that the pg catalog changes are not yet
-		 * visible as the txn hasn't committed yet).
-		 * Current time also give us a distinct and ordered time for DDLs within a
-		 * transaction, as opposed to using now(), which is the same within a txn.
-		 *
-		 * TODO (#25999): We will also use this time as the safe time to run the DDL
-		 * on the target, by waiting for other pollers to catch up to this safe time
-		 * before running the DDL. Since this time is after the docdb schema is
-		 * applied, we are fine at this point to catch up the pg catalog changes.
-		 */
-		TimestampTz epoch_time = (GetCurrentTimestamp() - SetEpochTimestamp());
-		int64		query_id = random();
-
-		InsertIntoTable(YB_XCLUSTER_DDL_QUEUE_TABLE_NAME, epoch_time, query_id,
-						jsonb);
-
-		/*
-		 * Also insert into the replicated_ddls table to handle switchovers.
-		 *
-		 * During switchover, we have a middle state with A target <-> B
-		 * target.  In this state, A is polling from B, and so ddl_queue on A
-		 * could try to process its ddl_queue entries. But since we write to
-		 * replicated_ddls on A, the ddl_queue handler will see that all DDLs
-		 * in the queue have been processed.
-		 */
-		InsertIntoReplicatedDDLs(epoch_time, query_id);
+		InsertQueueEntry(state);
 	}
 
 	CLOSE_MEM_CONTEXT_AND_SPI;
@@ -674,6 +704,34 @@ HandleSourceSQLDrop(EventTriggerData *trig_data)
 	CLOSE_MEM_CONTEXT_AND_SPI;
 }
 
+static bool
+TableHasRows(Oid relid)
+{
+	char	   *query = psprintf("SELECT 1 FROM ONLY %s LIMIT 1",
+								 quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)),
+															get_rel_name(relid)));
+
+	if (SPI_execute(query, /* readonly */ false, /* tcount */ 1) != SPI_OK_SELECT)
+		elog(ERROR, "SPI_exec failed: %s", query);
+	return SPI_processed > 0;
+}
+
+/*
+ * The publisher sends the rows a rewrite copies as inserts, which a subscriber
+ * that ran the DDL too would apply a second time.  The entry has to come before
+ * those rows for the subscriber to stop on it and not on one of them, so it is
+ * queued now, before the copy, and not at the end of the DDL.
+ */
+static void
+QueueRewriteAsUnsupported(CommandTag tag, Oid userid, Oid relid)
+{
+	RecordUnsupportedDdl(psprintf("it rewrites table %s, whose rows the publisher sends again",
+								  quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)),
+															 get_rel_name(relid))));
+	QueueUnsupportedDdl(tag, userid);
+	ddl_queued_early = true;
+}
+
 void
 HandleSourceTableRewrite(EventTriggerData *trig_data)
 {
@@ -688,7 +746,12 @@ HandleSourceTableRewrite(EventTriggerData *trig_data)
 
 	INIT_MEM_CONTEXT_AND_SPI_CONNECT("yb_xcluster_ddl_replication.HandleSourceTableRewrite context");
 
-	ProcessSourceEventTriggerTableRewrite();
+	Oid			rewritten_oid = ProcessSourceEventTriggerTableRewrite();
+
+	if (IsLogicalReplicationCapture() && !ddl_queued_early &&
+		get_rel_persistence(rewritten_oid) != RELPERSISTENCE_TEMP &&
+		TableHasRows(rewritten_oid))
+		QueueRewriteAsUnsupported(trig_data->tag, save_userid, rewritten_oid);
 
 	CLOSE_MEM_CONTEXT_AND_SPI;
 }
