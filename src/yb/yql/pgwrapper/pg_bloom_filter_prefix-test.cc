@@ -707,9 +707,11 @@ TEST_F(PgBloomFilterPrefixConflictTest, WholeKeyIntentFindsConflictInEachFileKin
 
 // The vector index doesn't have a value, so we should use the value of the primary table.
 TEST_F(PgBloomFilterPrefixConflictTest, ConflictCheckPolicyGroupsFromPrimaryTable) {
-  const docdb::BloomFilterPolicyGroups kUpToV3 = docdb::BloomFilterPolicyGroup::kUpToV3;
+  const docdb::BloomFilterPolicyGroups kHashOrFirstRange =
+      docdb::BloomFilterPolicyGroup::kHashOrFirstRange;
   const auto kAll =
-      docdb::BloomFilterPolicyGroup::kUpToV3 | docdb::BloomFilterPolicyGroup::kPrefixColumns;
+      docdb::BloomFilterPolicyGroup::kHashOrFirstRange |
+      docdb::BloomFilterPolicyGroup::kPrefixColumns;
   auto check = [this](const std::string& table, docdb::BloomFilterPolicyGroups expected) -> Status {
     for (const auto& peer : VERIFY_RESULT(Peers(table))) {
       auto tablet = VERIFY_RESULT(peer->shared_tablet());
@@ -725,15 +727,15 @@ TEST_F(PgBloomFilterPrefixConflictTest, ConflictCheckPolicyGroupsFromPrimaryTabl
   ASSERT_OK(conn_->Execute("CREATE INDEX ON t USING ybhnsw (emb vector_l2_ops)"));
   ASSERT_OK(CreateTable("none", kRangeKey, std::nullopt));
   ASSERT_OK(check("t", kAll));
-  ASSERT_OK(check("none", kUpToV3));
+  ASSERT_OK(check("none", kHashOrFirstRange));
   SetFlag(false);
-  ASSERT_OK(check("t", kUpToV3));
+  ASSERT_OK(check("t", kHashOrFirstRange));
   SetFlag(true);
 
   ASSERT_OK(conn_->Execute("CREATE DATABASE colo WITH colocation = true"));
   auto colo_conn = ASSERT_RESULT(ConnectToDB("colo"));
   ASSERT_OK(colo_conn.Execute("CREATE TABLE c (k INT, v INT, PRIMARY KEY (k ASC))"));
-  ASSERT_OK(check("c", kUpToV3));
+  ASSERT_OK(check("c", kHashOrFirstRange));
 }
 
 namespace {

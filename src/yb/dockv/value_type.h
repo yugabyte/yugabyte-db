@@ -292,6 +292,10 @@ constexpr inline bool IsSpecialKeyEntryType(KeyEntryType value_type) {
          value_type == KeyEntryType::kGreaterThanIntentType;
 }
 
+inline bool StartsWithSpecialKeyEntryType(Slice key) {
+  return !key.empty() && IsSpecialKeyEntryType(static_cast<KeyEntryType>(key[0]));
+}
+
 constexpr inline bool IsInfinity(KeyEntryType entry_type) {
   return entry_type == KeyEntryType::kLowest || entry_type == KeyEntryType::kHighest;
 }

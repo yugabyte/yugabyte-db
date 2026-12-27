@@ -224,10 +224,11 @@ Result<DocHybridTime> GetTableTombstoneTime(
   KeyBuffer table_id_buf(table_id, Slice(suffix));
   table_id = table_id_buf.AsSlice().WithoutSuffix(1);
 
+  // Only tables with a cotable or colocation id get here, and DocKeyPrefixFilter.<k> is not
+  // supported for them.
   auto iter = CreateIntentAwareIterator(
-      doc_db, BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(table_id)), rocksdb::kDefaultQueryId,
-      txn_op_context,
-      read_operation_data.WithStatistics(nullptr));
+      doc_db, BloomFilterOptions::Fixed(UserKeyForHashOrFirstRangeFilter(table_id)),
+      rocksdb::kDefaultQueryId, txn_op_context, read_operation_data.WithStatistics(nullptr));
   IntentAwareIteratorUpperboundScope bound_scope(table_id_buf.AsSlice(), iter.get());
   iter->Seek(table_id, SeekFilter::kAll);
   const auto& entry_data = VERIFY_RESULT_REF(iter->Fetch());
@@ -287,7 +288,7 @@ Result<std::optional<SubDocument>> TEST_GetSubDocument(
     const ReadOperationData& read_operation_data,
     const dockv::ReaderProjection* projection) {
   auto iter = CreateIntentAwareIterator(
-      doc_db, BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(sub_doc_key)), query_id,
+      doc_db, BloomFilterOptions::Fixed(UserKeyForHashOrFirstRangeFilter(sub_doc_key)), query_id,
       txn_op_context, read_operation_data);
   DOCDB_DEBUG_LOG("GetSubDocument for key $0 @ $1", sub_doc_key.ToDebugHexString(),
                   iter->read_time().ToString());

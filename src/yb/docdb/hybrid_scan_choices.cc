@@ -406,7 +406,7 @@ HybridScanChoices::HybridScanChoices(
 
 Status HybridScanChoices::Init(
     const DocReadContext& doc_read_context, BloomFilterPolicyGroups bloom_filter_policy_groups) {
-  if (bloom_filter_policy_groups == BloomFilterPolicyGroup::kUpToV3) {
+  if (bloom_filter_policy_groups == BloomFilterPolicyGroup::kHashOrFirstRange) {
     // Same as before DocKeyPrefixFilter.<k>, so turning the flag off restores the old behavior.
     num_bloom_filter_components_ = doc_read_context.NumColumnsUsedByBloomFilterKey();
     bloom_filter_options_ = VERIFY_RESULT(BloomFilterOptions::Make(
@@ -442,7 +442,7 @@ Status HybridScanChoices::InitBloomFilter(
   }
   num_shared_key_columns_ = shared;
   // With fewer key columns, we couldn't check any bloom filter.
-  const auto min_key_columns = MaxKeyColumnsForUpToV3Filters(num_hash_cols_);
+  const auto min_key_columns = MaxKeyColumnsForHashOrFirstRangeFilters(num_hash_cols_);
   // We use all key columns that we can, because each SST file's bloom filter cuts the key itself.
   // PrepareIterator() then only keeps those that some SST file's bloom filter covers.
   bloom_filter_key_columns_ = NumKeyColumnsForVariableMode(min_key_columns);
@@ -961,7 +961,7 @@ Result<bool> HybridScanChoices::PrepareIterator(IntentAwareIterator& iter, Slice
   }
   // Reading each scan target separately is only worth it for columns that the bloom filter of some
   // SST file covers. For columns that all rows share, SST files were already checked.
-  if (bloom_filter_options_.policy_groups() != BloomFilterPolicyGroup::kUpToV3) {
+  if (bloom_filter_options_.policy_groups() != BloomFilterPolicyGroup::kHashOrFirstRange) {
     const auto useful_key_columns = MaxKeyColumnsForFilters(
         iter.filter_policies(), bloom_filter_key_columns_, num_hash_cols_);
     if (useful_key_columns <= num_shared_key_columns_) {
@@ -1113,9 +1113,9 @@ void HybridScanChoices::FixComponents(const ComponentValues& values) {
 
 Status HybridScanChoices::UpdateFilterKeyFromScanTarget(IntentAwareIterator& iter) {
   const auto target = scan_target_.AsSlice();
-  if (bloom_filter_options_.policy_groups() == BloomFilterPolicyGroup::kUpToV3) {
+  if (bloom_filter_options_.policy_groups() == BloomFilterPolicyGroup::kHashOrFirstRange) {
     // Same key as before DocKeyPrefixFilter.<k>, see Init().
-    iter.UpdateFilterKey(UserKeyForUpToV3Filter(target), target);
+    iter.UpdateFilterKey(UserKeyForHashOrFirstRangeFilter(target), target);
   } else {
     iter.UpdateFilterKey(
         VERIFY_RESULT(UserKeyForFilter::Prefix(target, bloom_filter_key_columns_)), target);

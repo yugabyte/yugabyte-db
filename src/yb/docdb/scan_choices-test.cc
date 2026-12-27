@@ -235,7 +235,7 @@ void ScanChoicesTest::InitializeScanChoicesInstance(
   const auto& bounds = spec.bounds();
   choices_ = down_pointer_cast<HybridScanChoices>(CHECK_RESULT(ScanChoices::Create(
       doc_read_context, spec, bounds, {}, AllowVariableBloomFilter::kFalse,
-      BloomFilterPolicyGroup::kUpToV3)));
+      BloomFilterPolicyGroup::kHashOrFirstRange)));
 }
 
 bool ScanChoicesTest::IsScanChoicesFinished() {

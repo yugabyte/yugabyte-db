@@ -28,7 +28,7 @@
 namespace yb::docdb {
 
 // If there are no hash columns, DocKeyV3Filter covers the first range column.
-inline size_t MaxKeyColumnsForUpToV3Filters(size_t num_hash_key_columns) {
+inline size_t MaxKeyColumnsForHashOrFirstRangeFilters(size_t num_hash_key_columns) {
   return num_hash_key_columns ? num_hash_key_columns : 1;
 }
 
@@ -67,7 +67,7 @@ class DocDbAwareHashedComponentsFilterPolicy : public DocDbAwareFilterPolicyBase
   const KeyTransformer* GetKeyTransformer() const override;
 
   rocksdb::FilterGroupsMask GroupMask() const override {
-    return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr();
+    return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kHashOrFirstRange).ToUIntPtr();
   }
 
   size_t NumKeyColumns(size_t num_hash_key_columns) const override { return num_hash_key_columns; }
@@ -87,7 +87,7 @@ class DocDbAwareV2FilterPolicy : public DocDbAwareFilterPolicyBase {
   const KeyTransformer* GetKeyTransformer() const override;
 
   rocksdb::FilterGroupsMask GroupMask() const override {
-    return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr();
+    return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kHashOrFirstRange).ToUIntPtr();
   }
 
   size_t NumKeyColumns(size_t num_hash_key_columns) const override { return num_hash_key_columns; }
@@ -108,19 +108,16 @@ class DocDbAwareV3FilterPolicy : public DocDbAwareFilterPolicyBase {
   const KeyTransformer* GetKeyTransformer() const override;
 
   rocksdb::FilterGroupsMask GroupMask() const override {
-    return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr();
+    return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kHashOrFirstRange).ToUIntPtr();
   }
 
   size_t NumKeyColumns(size_t num_hash_key_columns) const override {
-    return MaxKeyColumnsForUpToV3Filters(num_hash_key_columns);
+    return MaxKeyColumnsForHashOrFirstRangeFilters(num_hash_key_columns);
   }
 };
 
 // Same as PostgreSQL's INDEX_MAX_KEYS.
 inline constexpr size_t kMaxDocKeyPrefixFilterColumns = 32;
-
-// The name of DocDbAwarePrefixFilterPolicy, stored in each SST file that uses it.
-std::string DocKeyPrefixFilterName(size_t num_key_columns);
 
 // Covers the first num_key_columns key columns. If a key doesn't have all of them, its bloom filter
 // key is empty, so it is not added to the bloom filter and never excludes an SST file.
@@ -141,6 +138,7 @@ class DocDbAwarePrefixFilterPolicy : public DocDbAwareFilterPolicyBase {
 
  private:
   const size_t num_key_columns_;
+  // Stored in each SST file that uses this policy.
   const std::string name_;
 };
 

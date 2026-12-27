@@ -248,7 +248,8 @@ class DocKey {
 
   // Returns the number of leading key columns that have the same value in both scan bounds. Stops
   // at the first special value (see IsSpecialKeyEntryType()). Returns 0 if their hash codes are
-  // different, or if one of the bounds is empty.
+  // different, or if one of the bounds is empty. The bounds should not have a cotable or colocation
+  // id, because such tables don't use DocKeyPrefixFilter.<k>.
   static Result<size_t> NumSharedLeadingKeyColumns(Slice lower, Slice upper);
 
   // Like EncodedHashGroupAndRangeComponentsSize, but fails with Corruption when slice has fewer

@@ -1496,7 +1496,7 @@ bool IntentAwareIterator::HandleStatus(const Status& status) {
   return false;
 }
 
-void IntentAwareIterator::UpdateFilterKey(const UserKeyForFilter& key_for_filter, Slice seek_key) {
+void IntentAwareIterator::UpdateFilterKey(UserKeyForFilter key_for_filter, Slice seek_key) {
   VLOG_WITH_FUNC(4)
       << "key_for_filter: " << DebugDumpKeyToStr(key_for_filter.AsSlice())
       << ", seek_key: " << DebugDumpKeyToStr(seek_key);
@@ -1504,7 +1504,7 @@ void IntentAwareIterator::UpdateFilterKey(const UserKeyForFilter& key_for_filter
 }
 
 void IntentAwareIterator::UpdateFilterKey(
-    const UserKeyForUpToV3Filter& key_for_filter, Slice seek_key) {
+    UserKeyForHashOrFirstRangeFilter key_for_filter, Slice seek_key) {
   VLOG_WITH_FUNC(4)
       << "key_for_filter: " << DebugDumpKeyToStr(key_for_filter.AsSlice())
       << ", seek_key: " << DebugDumpKeyToStr(seek_key);

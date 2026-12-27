@@ -26,6 +26,8 @@
 #include "yb/dockv/primitive_value.h"
 #include "yb/dockv/value_type.h"
 
+#include "yb/gutil/casts.h"
+
 #include "yb/util/compare_util.h"
 #include "yb/util/enums.h"
 #include "yb/util/format.h"
@@ -491,20 +493,24 @@ std::optional<size_t> DocKey::TryGetEncodedPrefixSize(Slice slice, size_t num_ke
       decoder.DecodeHashCode<false>(/* out= */ nullptr, AllowSpecial::kFalse));
   auto& input = *decoder.mutable_input();
   size_t num_decoded = 0;
+  const auto skip_columns = [&input, &num_decoded](size_t max_columns) {
+    return ConsumePrimitiveValuesFromKey<false>(
+        &input, AllowSpecial::kFalse, [&input, &num_decoded] {
+      ++num_decoded;
+      return KeyEntryValue::DecodeKey<false>(&input, /* out= */ nullptr);
+    }, narrow_cast<int>(max_columns));
+  };
   if (has_hash) {
-    // HasPrimitiveValue consumes the group's end marker.
-    while (DOCKV_DECODE_VERIFY_RESULT(HasPrimitiveValue<false>(&input, AllowSpecial::kFalse))) {
-      if (++num_decoded > num_key_columns) {
-        return std::nullopt;
-      }
-      DOCKV_DECODE_RETURN_NOT_OK(KeyEntryValue::DecodeKey<false>(&input, /* out= */ nullptr));
-    }
-  }
-  for (; num_decoded < num_key_columns; ++num_decoded) {
-    if (!DOCKV_DECODE_VERIFY_RESULT(HasPrimitiveValue<false>(&input, AllowSpecial::kFalse))) {
+    // The limit is one column more than we need, so we either consume the group's end marker or see
+    // that the prefix would only include a part of the hash columns.
+    DOCKV_DECODE_RETURN_NOT_OK(skip_columns(num_key_columns + 1));
+    if (num_decoded > num_key_columns) {
       return std::nullopt;
     }
-    DOCKV_DECODE_RETURN_NOT_OK(KeyEntryValue::DecodeKey<false>(&input, /* out= */ nullptr));
+  }
+  DOCKV_DECODE_RETURN_NOT_OK(skip_columns(num_key_columns - num_decoded));
+  if (num_decoded < num_key_columns) {
+    return std::nullopt;
   }
   return decoder.ConsumedSizeFrom(slice.data());
 }
@@ -531,22 +537,6 @@ Result<std::optional<size_t>> DocKey::EncodedHashGroupAndRangeComponentsSize(
 
 namespace {
 
-bool StartsWithSpecial(Slice input) {
-  return !input.empty() && IsSpecialKeyEntryType(static_cast<KeyEntryType>(input[0]));
-}
-
-// Decodes the cotable or colocation id, if any. Returns false if the key has a special value
-// instead of the id or right after it.
-Result<bool> DecodeTableIdBeforeKeyColumns(DocKeyDecoder* decoder) {
-  if (StartsWithSpecial(decoder->left_input())) {
-    return false;
-  }
-  if (!VERIFY_RESULT(decoder->DecodeCotableId())) {
-    RETURN_NOT_OK(decoder->DecodeColocationId());
-  }
-  return !StartsWithSpecial(decoder->left_input());
-}
-
 struct SharedGroupComponents {
   size_t count = 0;
   // Whether both keys ended the group right after these components. The end markers are consumed.
@@ -555,13 +545,14 @@ struct SharedGroupComponents {
 
 // Counts the leading components of the current group that are equal in both keys. Stops at the
 // first special value.
-Result<SharedGroupComponents> DecodeSharedGroupComponents(
+Result<SharedGroupComponents> SkipSharedGroupComponents(
     DocKeyDecoder* lower_decoder, DocKeyDecoder* upper_decoder) {
   auto& lower_input = *lower_decoder->mutable_input();
   auto& upper_input = *upper_decoder->mutable_input();
   SharedGroupComponents result;
   while (!lower_input.empty() && !upper_input.empty() &&
-         !StartsWithSpecial(lower_input) && !StartsWithSpecial(upper_input)) {
+         !StartsWithSpecialKeyEntryType(lower_input) &&
+         !StartsWithSpecialKeyEntryType(upper_input)) {
     const bool lower_ended = lower_input[0] == KeyEntryTypeAsChar::kGroupEnd;
     const bool upper_ended = upper_input[0] == KeyEntryTypeAsChar::kGroupEnd;
     if (lower_ended || upper_ended) {
@@ -590,10 +581,8 @@ Result<size_t> DocKey::NumSharedLeadingKeyColumns(Slice lower, Slice upper) {
   DocKeyDecoder lower_decoder(lower);
   DocKeyDecoder upper_decoder(upper);
   // An unbounded scan can have kLowest or kHighest instead of any part of the key.
-  for (auto* decoder : {&lower_decoder, &upper_decoder}) {
-    if (!VERIFY_RESULT(DecodeTableIdBeforeKeyColumns(decoder))) {
-      return 0;
-    }
+  if (StartsWithSpecialKeyEntryType(lower) || StartsWithSpecialKeyEntryType(upper)) {
+    return 0;
   }
   uint16_t lower_hash = 0, upper_hash = 0;
   const bool lower_has_hash = VERIFY_RESULT(lower_decoder.DecodeHashCode(&lower_hash));
@@ -604,14 +593,14 @@ Result<size_t> DocKey::NumSharedLeadingKeyColumns(Slice lower, Slice upper) {
   size_t num_hash_columns = 0;
   if (lower_has_hash) {
     const auto hash_group = VERIFY_RESULT(
-        DecodeSharedGroupComponents(&lower_decoder, &upper_decoder));
+        SkipSharedGroupComponents(&lower_decoder, &upper_decoder));
     if (!hash_group.both_ended) {
       return hash_group.count;
     }
     num_hash_columns = hash_group.count;
   }
   const auto range_group = VERIFY_RESULT(
-      DecodeSharedGroupComponents(&lower_decoder, &upper_decoder));
+      SkipSharedGroupComponents(&lower_decoder, &upper_decoder));
   return num_hash_columns + range_group.count;
 }
 
@@ -1058,8 +1047,7 @@ Status SubDocKey::DoDecode(rocksdb::Slice* slice,
 
   RETURN_NOT_OK(callback.DecodeDocKey(slice, allow_special));
   for (;;) {
-    if (allow_special && !slice->empty() &&
-        IsSpecialKeyEntryType(static_cast<KeyEntryType>(slice->cdata()[0]))) {
+    if (allow_special && StartsWithSpecialKeyEntryType(*slice)) {
       callback.doc_hybrid_time() = DocHybridTime::kInvalid;
       return Status::OK();
     }

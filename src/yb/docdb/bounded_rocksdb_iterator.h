@@ -77,15 +77,15 @@ class BoundedRocksDbIterator final : public rocksdb::Iterator {
   }
 
   // See rocksdb::Iterator::UpdateFilterKey().
-  void UpdateFilterKey(const UserKeyForFilter& key_for_filter, Slice seek_key);
+  void UpdateFilterKey(UserKeyForFilter key_for_filter, Slice seek_key);
 
   // For scans that pass the same key as before DocKeyPrefixFilter.<k>: the whole scan target,
   // without cutting it with UserKeyForFilter::Prefix(). Other code should use UserKeyForFilter.
   //
   // Should only be called if the iterator checks only bloom filters of
-  // BloomFilterPolicyGroup::kUpToV3. Otherwise logs DFATAL and uses an empty key, which doesn't
-  // exclude any SST files.
-  void UpdateFilterKey(const UserKeyForUpToV3Filter& key_for_filter, Slice seek_key);
+  // BloomFilterPolicyGroup::kHashOrFirstRange. Otherwise logs DFATAL and uses an empty key, which
+  // doesn't exclude any SST files.
+  void UpdateFilterKey(UserKeyForHashOrFirstRangeFilter key_for_filter, Slice seek_key);
 
  private:
   // Private, so DocDB code can't pass a raw slice and has to use UserKeyForFilter.

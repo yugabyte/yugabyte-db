@@ -111,12 +111,12 @@ void BoundedRocksDbIterator::UpdateFilterKey(Slice user_key_for_filter, Slice se
 }
 
 void BoundedRocksDbIterator::UpdateFilterKey(
-    const UserKeyForFilter& key_for_filter, Slice seek_key) {
+    UserKeyForFilter key_for_filter, Slice seek_key) {
   UpdateFilterKey(key_for_filter.AsSlice(), seek_key);
 }
 
 void BoundedRocksDbIterator::UpdateFilterKey(
-    const UserKeyForUpToV3Filter& key_for_filter, Slice seek_key) {
+    UserKeyForHashOrFirstRangeFilter key_for_filter, Slice seek_key) {
   auto user_key = key_for_filter.AsSlice();
   if (checks_all_filters_) {
     YB_LOG_EVERY_N_SECS(DFATAL, 60)

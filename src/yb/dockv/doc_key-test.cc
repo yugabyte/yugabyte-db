@@ -1074,21 +1074,6 @@ TEST_F(DocKeyTest, NumSharedLeadingKeyColumns) {
   ASSERT_EQ(shared(hashed(7, {i32(1), i32(2), i32(3)}, {lowest}),
                    hashed(7, {i32(1), i32(2), i32(3)}, {highest})), 3);
 
-  // A colocation or cotable id in front of the key is not a key column.
-  for (const bool cotable : {false, true}) {
-    auto with_id = [cotable, &i32](const KeyEntryValue& last) {
-      DocKey key(KeyEntryValues({i32(1), i32(2), last}));
-      if (cotable) {
-        key.set_cotable_id(CHECK_RESULT(Uuid::FromHexString("0123456789abcdef0123456789abcdef")));
-      } else {
-        key.set_colocation_id(12345);
-      }
-      return key.Encode();
-    };
-    ASSERT_EQ(shared(with_id(i32(3)), with_id(i32(3))), 3) << "cotable: " << cotable;
-    ASSERT_EQ(shared(with_id(lowest), with_id(highest)), 2) << "cotable: " << cotable;
-  }
-
   // This is fewer columns than DocKeyV3Filter covers.
   ASSERT_EQ(shared(hashed(7, {i32(1), i32(2)}, {i32(3)}),
                    hashed(7, {i32(1), i32(5)}, {i32(3)})), 1);

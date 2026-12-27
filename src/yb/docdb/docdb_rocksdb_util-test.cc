@@ -323,8 +323,9 @@ std::string Expect(
 } // namespace
 
 TEST_F(DocDBRocksDBUtilTest, BloomFilterPolicyGroups) {
-  const BloomFilterPolicyGroups kUpToV3 = BloomFilterPolicyGroup::kUpToV3;
-  const auto kAll = BloomFilterPolicyGroup::kUpToV3 | BloomFilterPolicyGroup::kPrefixColumns;
+  const BloomFilterPolicyGroups kHashOrFirstRange = BloomFilterPolicyGroup::kHashOrFirstRange;
+  const auto kAll =
+      BloomFilterPolicyGroup::kHashOrFirstRange | BloomFilterPolicyGroup::kPrefixColumns;
   auto policy_groups = [](
       const Schema& schema, TableType table_type) {
     return DocReadContext::TEST_Create(schema, table_type).GetEnabledBloomFilterPolicyGroups();
@@ -333,30 +334,33 @@ TEST_F(DocDBRocksDBUtilTest, BloomFilterPolicyGroups) {
   // The flag off.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) = false;
   for (const auto& value : values) {
-    ASSERT_EQ(policy_groups(RangeSchema(value), TableType::PGSQL_TABLE_TYPE), kUpToV3)
+    ASSERT_EQ(policy_groups(RangeSchema(value), TableType::PGSQL_TABLE_TYPE), kHashOrFirstRange)
         << AsString(value);
   }
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) = true;
   // Tables without a value, or with a value out of range, stay on the old code.
   for (const auto& value : values) {
     ASSERT_EQ(policy_groups(RangeSchema(value), TableType::PGSQL_TABLE_TYPE),
-              value == 3 ? kAll : kUpToV3) << AsString(value);
+              value == 3 ? kAll : kHashOrFirstRange)
+        << AsString(value);
   }
   for (const auto& value : values) {
     // Not a YSQL table, a colocation id, a cotable id.
-    ASSERT_EQ(policy_groups(RangeSchema(value), TableType::YQL_TABLE_TYPE), kUpToV3)
+    ASSERT_EQ(policy_groups(RangeSchema(value), TableType::YQL_TABLE_TYPE), kHashOrFirstRange)
         << AsString(value);
     auto colocated = RangeSchema(value);
     colocated.set_colocation_id(16385);
-    ASSERT_EQ(policy_groups(colocated, TableType::PGSQL_TABLE_TYPE), kUpToV3) << AsString(value);
+    ASSERT_EQ(policy_groups(colocated, TableType::PGSQL_TABLE_TYPE), kHashOrFirstRange)
+        << AsString(value);
     auto cotable = RangeSchema(value);
     cotable.set_cotable_id(Uuid::Generate());
-    ASSERT_EQ(policy_groups(cotable, TableType::PGSQL_TABLE_TYPE), kUpToV3) << AsString(value);
+    ASSERT_EQ(policy_groups(cotable, TableType::PGSQL_TABLE_TYPE), kHashOrFirstRange)
+        << AsString(value);
   }
   // With bloom filters off for every table.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_use_docdb_aware_bloom_filter) = false;
   for (const auto& value : values) {
-    ASSERT_EQ(policy_groups(RangeSchema(value), TableType::PGSQL_TABLE_TYPE), kUpToV3)
+    ASSERT_EQ(policy_groups(RangeSchema(value), TableType::PGSQL_TABLE_TYPE), kHashOrFirstRange)
         << AsString(value);
   }
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_use_docdb_aware_bloom_filter) = true;
@@ -364,7 +368,7 @@ TEST_F(DocDBRocksDBUtilTest, BloomFilterPolicyGroups) {
 }
 
 // Passing a key that is not safe for all bloom filters should not compile.
-static_assert(!std::is_constructible_v<UserKeyForFilter, UserKeyForUpToV3Filter>);
+static_assert(!std::is_constructible_v<UserKeyForFilter, UserKeyForHashOrFirstRangeFilter>);
 static_assert(!std::is_constructible_v<UserKeyForFilter, Slice>);
 
 TEST_F(DocDBRocksDBUtilTest, FilterKeys) {
@@ -403,7 +407,8 @@ TEST_F(DocDBRocksDBUtilTest, FilterKeys) {
 TEST_F(DocDBRocksDBUtilTest, BloomFilterOptionsWithoutScanChoices) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) = true;
   const auto with_value = DocReadContext::TEST_Create(RangeSchema(3), TableType::PGSQL_TABLE_TYPE);
-  const auto kAll = BloomFilterPolicyGroup::kUpToV3 | BloomFilterPolicyGroup::kPrefixColumns;
+  const auto kAll =
+      BloomFilterPolicyGroup::kHashOrFirstRange | BloomFilterPolicyGroup::kPrefixColumns;
   auto make = [](const DocReadContext& context, const dockv::KeyBytes& lower,
                  const dockv::KeyBytes& upper, AllowVariableBloomFilter batched) {
     return Describe(CHECK_RESULT(BloomFilterOptions::Make(
@@ -430,7 +435,7 @@ TEST_F(DocDBRocksDBUtilTest, BloomFilterOptionsWithoutScanChoices) {
             Expect(BloomFilterMode::kFixed, kAll, Cut({1, 2})));
   ASSERT_EQ(make(with_value, RangeKey({1}), UpperBound({2}),
                  AllowVariableBloomFilter::kFalse),
-            Expect(BloomFilterMode::kInactive, BloomFilterPolicyGroup::kUpToV3,
+            Expect(BloomFilterMode::kInactive, BloomFilterPolicyGroup::kHashOrFirstRange,
                    /* key= */ Slice()));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) = false;
 }

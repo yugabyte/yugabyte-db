@@ -85,7 +85,8 @@ using dockv::SubDocKey;
 using dockv::ValueControlFields;
 using dockv::ValueEntryType;
 
-// Lazily creates iterator on demand.
+// Lazily creates iterator on demand. Only YCQL and Redis writes read through it, and their tables
+// don't use DocKeyPrefixFilter.<k>, so UserKeyForHashOrFirstRangeFilter is enough.
 struct DocWriteBatch::LazyIterator {
  public:
   IntentAwareIteratorPtr iterator;
@@ -98,7 +99,8 @@ struct DocWriteBatch::LazyIterator {
     if (!iterator) {
       iterator = CreateIntentAwareIterator(
           *doc_db,
-          BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(doc_path->encoded_doc_key().AsSlice())),
+          BloomFilterOptions::Fixed(
+              UserKeyForHashOrFirstRangeFilter(doc_path->encoded_doc_key().AsSlice())),
           query_id,
           TransactionOperationContext(),
           *read_operation_data);
@@ -713,7 +715,7 @@ Status DocWriteBatch::ReplaceRedisInList(
 
   auto iter = CreateIntentAwareIterator(
       doc_db_,
-      BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(key_prefix_.AsSlice())),
+      BloomFilterOptions::Fixed(UserKeyForHashOrFirstRangeFilter(key_prefix_.AsSlice())),
       query_id,
       TransactionOperationContext(),
       read_operation_data);
@@ -813,7 +815,7 @@ Status DocWriteBatch::ReplaceCqlInList(
 
   auto iter = yb::docdb::CreateIntentAwareIterator(
       doc_db_,
-      BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(key_prefix_.AsSlice())),
+      BloomFilterOptions::Fixed(UserKeyForHashOrFirstRangeFilter(key_prefix_.AsSlice())),
       query_id,
       TransactionOperationContext(),
       read_operation_data);

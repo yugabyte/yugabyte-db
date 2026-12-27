@@ -123,7 +123,7 @@ class DocRowwiseIterator final : public YQLRowwiseIteratorIf {
 
   Result<ReadRestartData> GetReadRestartData() override;
 
-  void UpdateFilterKey(const UserKeyForFilter& key_for_filter);
+  void UpdateFilterKey(UserKeyForFilter key_for_filter);
   void Seek(Slice key);
 
   void SeekToDocKeyPrefix(Slice doc_key_prefix) override;

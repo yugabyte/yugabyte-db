@@ -44,7 +44,7 @@ dockv::KeyBytes AppendDocHt(Slice key, const DocHybridTime& doc_ht);
 YB_DEFINE_ENUM(BloomFilterMode, (kInactive)(kFixed)(kVariable));
 
 // Returns the groups whose bloom filters are enabled for a new iterator over the table:
-// - only kUpToV3 if the table doesn't use DocKeyPrefixFilter.<k> (see
+// - only kHashOrFirstRange if the table doesn't use DocKeyPrefixFilter.<k> (see
 //   GetNumColumnsForPrefixBloomFilter()), or if use_docdb_aware_bloom_filter or
 //   ysql_yb_enable_prefix_columns_bloom_filter is off.
 // - both groups otherwise.
@@ -80,13 +80,13 @@ class UserKeyForFilter {
   Slice user_key_;
 };
 
-// User key that is only safe for bloom filters of BloomFilterPolicyGroup::kUpToV3: the columns
-// after the ones they use can differ between the records the iterator needs, and
+// User key that is only safe for bloom filters of BloomFilterPolicyGroup::kHashOrFirstRange: the
+// columns after the ones they use can differ between the records the iterator needs, and
 // DocKeyPrefixFilter.<k> can use those too. It is a separate type, so it can't reach an iterator
 // that checks other bloom filters, except through UpdateFilterKey(), which checks it at runtime.
-class UserKeyForUpToV3Filter {
+class UserKeyForHashOrFirstRangeFilter {
  public:
-  explicit UserKeyForUpToV3Filter(Slice user_key) : user_key_(user_key) {}
+  explicit UserKeyForHashOrFirstRangeFilter(Slice user_key) : user_key_(user_key) {}
 
   Slice AsSlice() const { return user_key_; }
 
@@ -102,25 +102,25 @@ class BloomFilterOptions {
   // The iterator doesn't check any bloom filters, so policy_groups() is not used.
   static BloomFilterOptions Inactive() {
     return BloomFilterOptions(
-        BloomFilterMode::kInactive, Slice(), BloomFilterPolicyGroup::kUpToV3);
+        BloomFilterMode::kInactive, Slice(), BloomFilterPolicyGroup::kHashOrFirstRange);
   }
 
   // common_user_key_for_filter should be the same for all rows the read can return, because SST
   // files it excludes are never read. An empty key doesn't exclude any SST files.
   static BloomFilterOptions Variable(
-      BloomFilterPolicyGroups policy_groups, const UserKeyForFilter& common_user_key_for_filter) {
+      BloomFilterPolicyGroups policy_groups, UserKeyForFilter common_user_key_for_filter) {
     return BloomFilterOptions(
         BloomFilterMode::kVariable, common_user_key_for_filter.AsSlice(), policy_groups);
   }
 
   static BloomFilterOptions Fixed(
-      const UserKeyForFilter& key, BloomFilterPolicyGroups policy_groups) {
+      UserKeyForFilter key, BloomFilterPolicyGroups policy_groups) {
     return BloomFilterOptions(BloomFilterMode::kFixed, key.AsSlice(), policy_groups);
   }
 
-  static BloomFilterOptions Fixed(const UserKeyForUpToV3Filter& key) {
+  static BloomFilterOptions Fixed(UserKeyForHashOrFirstRangeFilter key) {
     return BloomFilterOptions(
-        BloomFilterMode::kFixed, key.AsSlice(), BloomFilterPolicyGroup::kUpToV3);
+        BloomFilterMode::kFixed, key.AsSlice(), BloomFilterPolicyGroup::kHashOrFirstRange);
   }
 
   // Switches from variable to fixed mode with the same key. Should only be called if no other bloom

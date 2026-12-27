@@ -238,12 +238,14 @@ class BoundedRocksDbIteratorFilterKeyTest : public YBTest {
 
 // An empty key should not be an error.
 TEST_F(BoundedRocksDbIteratorFilterKeyTest, KeysThatPass) {
-  const BloomFilterPolicyGroups kUpToV3 = BloomFilterPolicyGroup::kUpToV3;
-  const auto kAll = BloomFilterPolicyGroup::kUpToV3 | BloomFilterPolicyGroup::kPrefixColumns;
+  const BloomFilterPolicyGroups kHashOrFirstRange = BloomFilterPolicyGroup::kHashOrFirstRange;
+  const auto kAll =
+      BloomFilterPolicyGroup::kHashOrFirstRange | BloomFilterPolicyGroup::kPrefixColumns;
   const auto absent = RowKey(7, 8);
-  ASSERT_GT(SeekVariable(kUpToV3, UserKeyForFilter::WholeKey(absent.AsSlice())), 0);
-  ASSERT_GT(SeekVariable(kUpToV3, UserKeyForUpToV3Filter(absent.AsSlice())), 0);
-  ASSERT_GT(SeekFixed(BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(absent.AsSlice()))), 0);
+  ASSERT_GT(SeekVariable(kHashOrFirstRange, UserKeyForFilter::WholeKey(absent.AsSlice())), 0);
+  ASSERT_GT(SeekVariable(kHashOrFirstRange, UserKeyForHashOrFirstRangeFilter(absent.AsSlice())), 0);
+  ASSERT_GT(SeekFixed(BloomFilterOptions::Fixed(
+      UserKeyForHashOrFirstRangeFilter(absent.AsSlice()))), 0);
   ASSERT_GT(SeekVariable(kAll, UserKeyForFilter::WholeKey(absent.AsSlice())), 0);
   ASSERT_GT(SeekFixed(BloomFilterOptions::Fixed(
                 UserKeyForFilter::WholeKey(absent.AsSlice()), kAll)), 0);
@@ -252,10 +254,13 @@ TEST_F(BoundedRocksDbIteratorFilterKeyTest, KeysThatPass) {
 }
 
 // An iterator that checks all bloom filters should not use a key only for DocKeyV3Filter and older.
-TEST_F(BoundedRocksDbIteratorFilterKeyTest, UpToV3KeyWhenCheckingAllFilters) {
-  const auto kAll = BloomFilterPolicyGroup::kUpToV3 | BloomFilterPolicyGroup::kPrefixColumns;
+TEST_F(BoundedRocksDbIteratorFilterKeyTest, HashOrFirstRangeKeyWhenCheckingAllFilters) {
+  const auto kAll =
+      BloomFilterPolicyGroup::kHashOrFirstRange | BloomFilterPolicyGroup::kPrefixColumns;
   const auto absent = RowKey(7, 8);
-  const auto seek = [&] { return SeekVariable(kAll, UserKeyForUpToV3Filter(absent.AsSlice())); };
+  const auto seek = [&] {
+    return SeekVariable(kAll, UserKeyForHashOrFirstRangeFilter(absent.AsSlice()));
+  };
 #ifdef NDEBUG
   ASSERT_EQ(seek(), 0);
 #else
@@ -265,7 +270,8 @@ TEST_F(BoundedRocksDbIteratorFilterKeyTest, UpToV3KeyWhenCheckingAllFilters) {
 
 // If the up-front key excludes an SST file, the iterator should never check or read it again.
 TEST_F(BoundedRocksDbIteratorFilterKeyTest, CommonUserKey) {
-  const auto kAll = BloomFilterPolicyGroup::kUpToV3 | BloomFilterPolicyGroup::kPrefixColumns;
+  const auto kAll =
+      BloomFilterPolicyGroup::kHashOrFirstRange | BloomFilterPolicyGroup::kPrefixColumns;
   const auto present = RowKey(1, 2);
   const auto absent = RowKey(7, 8);
   auto seek = [](BoundedRocksDbIterator& iter, const dockv::KeyBytes& key) {
@@ -293,7 +299,8 @@ TEST_F(BoundedRocksDbIteratorFilterKeyTest, CommonUserKey) {
 
 // Only collected in variable mode, for SST files that the iterator uses.
 TEST_F(BoundedRocksDbIteratorFilterKeyTest, FilterPolicies) {
-  const auto kAll = BloomFilterPolicyGroup::kUpToV3 | BloomFilterPolicyGroup::kPrefixColumns;
+  const auto kAll =
+      BloomFilterPolicyGroup::kHashOrFirstRange | BloomFilterPolicyGroup::kPrefixColumns;
   const auto names = [this](const BloomFilterOptions& options) {
     std::vector<std::string> result;
     auto iter = Iterator(options);

@@ -393,14 +393,15 @@ TEST_F(DocDBFilterPolicyTest, PrefixFilterPolicyRecognized) {
       rocksdb::BlockBasedTableOptions());
   const auto& options =
       *static_cast<const rocksdb::BlockBasedTableOptions*>(factory->GetOptions());
-  const auto up_to_v3 = BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr();
+  const auto hash_or_first_range =
+      BloomFilterPolicyGroups(BloomFilterPolicyGroup::kHashOrFirstRange).ToUIntPtr();
   const auto prefix_columns =
       BloomFilterPolicyGroups(BloomFilterPolicyGroup::kPrefixColumns).ToUIntPtr();
-  ASSERT_EQ(options.filter_policy->GroupMask(), up_to_v3);
+  ASSERT_EQ(options.filter_policy->GroupMask(), hash_or_first_range);
   size_t num_prefix = 0;
   for (const auto& [name, policy] : *options.supported_filter_policies) {
     const bool is_prefix = name.starts_with("DocKeyPrefixFilter.");
-    ASSERT_EQ(policy->GroupMask(), is_prefix ? prefix_columns : up_to_v3) << name;
+    ASSERT_EQ(policy->GroupMask(), is_prefix ? prefix_columns : hash_or_first_range) << name;
     // The table has 2 hash columns.
     const auto num_columns =
         is_prefix ? ASSERT_RESULT(CheckedStoull(name.substr(name.find('.') + 1))) : 2;
@@ -433,7 +434,7 @@ TEST_F(DocDBFilterPolicyTest, MaxKeyColumnsForFilters) {
   ASSERT_EQ(MaxKeyColumnsForFilters({&p2, &p4, &p7}, 5, 0), 4);
 }
 
-TEST_F(DocDBFilterPolicyTest, UpToV3KeepsPrefixFilterFiles) {
+TEST_F(DocDBFilterPolicyTest, HashOrFirstRangeKeepsPrefixFilterFiles) {
   constexpr int kRows = 500;
   std::vector<std::string> records, present, absent, present_v3, absent_v3;
   for (int i = 0; i < kRows; ++i) {
@@ -446,11 +447,11 @@ TEST_F(DocDBFilterPolicyTest, UpToV3KeepsPrefixFilterFiles) {
     KeyShape missing_v3{.hashed = {}, .range = Ints({kRows + i, 1, 7})};
     absent_v3.push_back(missing_v3.ExpectedFilterKey(1));
   }
-  const rocksdb::BloomFilterAwareFileFilter up_to_v3_only(
-      BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr());
+  const rocksdb::BloomFilterAwareFileFilter hash_or_first_range_only(
+      BloomFilterPolicyGroups(BloomFilterPolicyGroup::kHashOrFirstRange).ToUIntPtr());
   auto prefix_file = rocksdb::test::WriteSst(
       std::make_shared<const DocDbAwarePrefixFilterPolicy>(3, kFilterBits, nullptr), records);
-  auto r = OpenAndCheck(prefix_file, present, absent, up_to_v3_only);
+  auto r = OpenAndCheck(prefix_file, present, absent, hash_or_first_range_only);
   ASSERT_OK(r.open_status);
   ASSERT_EQ(r.present_kept, kRows);
   ASSERT_EQ(r.absent_kept, kRows);
@@ -458,7 +459,7 @@ TEST_F(DocDBFilterPolicyTest, UpToV3KeepsPrefixFilterFiles) {
 
   auto v3_file = rocksdb::test::WriteSst(
       std::make_shared<const DocDbAwareV3FilterPolicy>(kFilterBits, nullptr), records);
-  r = OpenAndCheck(v3_file, present_v3, absent_v3, up_to_v3_only);
+  r = OpenAndCheck(v3_file, present_v3, absent_v3, hash_or_first_range_only);
   ASSERT_OK(r.open_status);
   ASSERT_EQ(r.present_kept, kRows);
   ASSERT_LT(r.absent_kept, kRows / 10);

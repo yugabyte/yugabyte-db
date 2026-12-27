@@ -1350,7 +1350,7 @@ docdb::BloomFilterPolicyGroups Tablet::GetConflictCheckBloomFilterPolicyGroups(
     const TableInfo& primary_table_info) const {
   // DocReadContext can't detect this, because a colocation parent doesn't have a colocation id.
   if (colocated_) {
-    return docdb::BloomFilterPolicyGroup::kUpToV3;
+    return docdb::BloomFilterPolicyGroup::kHashOrFirstRange;
   }
   return primary_table_info.doc_read_context->GetEnabledBloomFilterPolicyGroups();
 }

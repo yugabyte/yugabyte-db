@@ -13,6 +13,7 @@
 
 #include "yb/docdb/docdb_rocksdb_util.h"
 
+#include <array>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -276,19 +277,20 @@ KeyBytes AppendDocHt(Slice key, const DocHybridTime& doc_ht) {
 namespace {
 
 const rocksdb::BloomFilterAwareFileFilter kAllFiltersFileFilter(
-    (BloomFilterPolicyGroup::kUpToV3 | BloomFilterPolicyGroup::kPrefixColumns).ToUIntPtr());
-const rocksdb::BloomFilterAwareFileFilter kUpToV3FileFilter(
-    BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr());
+    (BloomFilterPolicyGroup::kHashOrFirstRange |
+     BloomFilterPolicyGroup::kPrefixColumns).ToUIntPtr());
+const rocksdb::BloomFilterAwareFileFilter kHashOrFirstRangeFileFilter(
+    BloomFilterPolicyGroups(BloomFilterPolicyGroup::kHashOrFirstRange).ToUIntPtr());
 
 void SetupBloomFilter(rocksdb::ReadOptions& read_options, const BloomFilterOptions& bloom_filter) {
   if (!FLAGS_use_docdb_aware_bloom_filter) {
     return;
   }
   const auto policy_groups = bloom_filter.policy_groups();
-  DCHECK(policy_groups.Test(BloomFilterPolicyGroup::kUpToV3));
+  DCHECK(policy_groups.Test(BloomFilterPolicyGroup::kHashOrFirstRange));
   const rocksdb::IteratorFilter* file_filter =
       policy_groups.Test(BloomFilterPolicyGroup::kPrefixColumns)
-          ? &kAllFiltersFileFilter : &kUpToV3FileFilter;
+          ? &kAllFiltersFileFilter : &kHashOrFirstRangeFileFilter;
   switch (bloom_filter.mode()) {
     case BloomFilterMode::kInactive:
       return;
@@ -600,20 +602,28 @@ rocksdb::InternalIterator* WrapIterator(
       arena, iterator, arena != nullptr, filter);
 }
 
-// Shared by all regular DBs with the same filter_block_size_bits. The map never changes after it is
-// created, so readers don't need a lock. The policies don't have a logger, because a tablet with
-// its log can be deleted before them.
-std::shared_ptr<rocksdb::BlockBasedTableOptions::FilterPoliciesMap> SharedSupportedFilterPolicies(
-    size_t filter_block_size_bits) {
+struct SharedFilterPolicies {
   using FilterPoliciesMap = rocksdb::BlockBasedTableOptions::FilterPoliciesMap;
+
+  // For BlockBasedTableOptions::supported_filter_policies.
+  std::shared_ptr<FilterPoliciesMap> by_name = std::make_shared<FilterPoliciesMap>();
+  // DocKeyPrefixFilter.<k> is at index k - 1.
+  std::array<rocksdb::BlockBasedTableOptions::FilterPolicyPtr, kMaxDocKeyPrefixFilterColumns>
+      prefix_policies;
+};
+
+// Shared by all regular DBs with the same filter_block_size_bits. The policies never change after
+// they are created, so only this function needs a lock, not the code that uses them. The policies
+// don't have a logger, because a tablet with its log can be deleted before them.
+std::shared_ptr<const SharedFilterPolicies> GetSharedFilterPolicies(size_t filter_block_size_bits) {
   static std::mutex mutex;
-  static std::unordered_map<size_t, std::shared_ptr<FilterPoliciesMap>> registry;
+  static std::unordered_map<size_t, std::shared_ptr<const SharedFilterPolicies>> registry;
   std::lock_guard lock(mutex);
   auto& result = registry[filter_block_size_bits];
   if (!result) {
-    auto policies = std::make_shared<FilterPoliciesMap>();
-    auto add = [&policies](rocksdb::BlockBasedTableOptions::FilterPolicyPtr policy) {
-      policies->emplace(policy->Name(), std::move(policy));
+    auto policies = std::make_shared<SharedFilterPolicies>();
+    auto add = [&policies](const rocksdb::BlockBasedTableOptions::FilterPolicyPtr& policy) {
+      policies->by_name->emplace(policy->Name(), policy);
     };
     add(std::make_shared<const DocDbAwareHashedComponentsFilterPolicy>(
         filter_block_size_bits, /* logger= */ nullptr));
@@ -622,8 +632,10 @@ std::shared_ptr<rocksdb::BlockBasedTableOptions::FilterPoliciesMap> SharedSuppor
     // Register all of them, because a tablet can have SST files with bloom filters that it doesn't
     // write now.
     for (size_t k = 1; k <= kMaxDocKeyPrefixFilterColumns; ++k) {
-      add(std::make_shared<const DocDbAwarePrefixFilterPolicy>(
-          k, filter_block_size_bits, /* logger= */ nullptr));
+      auto& policy = policies->prefix_policies[k - 1];
+      policy = std::make_shared<const DocDbAwarePrefixFilterPolicy>(
+          k, filter_block_size_bits, /* logger= */ nullptr);
+      add(policy);
     }
     result = std::move(policies);
   }
@@ -806,7 +818,8 @@ std::shared_ptr<rocksdb::TableFactory> CreateRocksDBTableFactory(
     const auto filter_block_size_bits = table_options.filter_block_size * 8;
     table_options.filter_policy = std::make_shared<const DocDbAwareV3FilterPolicy>(
         filter_block_size_bits, info_log);
-    table_options.supported_filter_policies = SharedSupportedFilterPolicies(filter_block_size_bits);
+    table_options.supported_filter_policies =
+        GetSharedFilterPolicies(filter_block_size_bits)->by_name;
   }
 
   if (FLAGS_use_multi_level_index) {
@@ -832,22 +845,15 @@ std::shared_ptr<rocksdb::TableFactory> CreateTabletRegularDBTableFactory(
   const auto filter_block_size_bits = table_options.filter_block_size * 8;
   auto default_policy = std::make_shared<const DocDbAwareV3FilterPolicy>(
       filter_block_size_bits, info_log);
-  // A tablet writes with the same shared policies that reads use.
-  const auto shared_policies = SharedSupportedFilterPolicies(filter_block_size_bits);
-  std::vector<rocksdb::BlockBasedTableOptions::FilterPolicyPtr> prefix_policies;
-  for (size_t k = 1; k <= kMaxDocKeyPrefixFilterColumns; ++k) {
-    auto it = shared_policies->find(DocKeyPrefixFilterName(k));
-    CHECK(it != shared_policies->end()) << k;
-    prefix_policies.push_back(it->second);
-  }
   table_options.filter_policy_selector =
       std::make_shared<const rocksdb::BlockBasedTableOptions::FilterPolicySelector>(
           [num_columns_for_prefix_filter = std::move(num_columns_for_prefix_filter), default_policy,
-           prefix_policies = std::move(prefix_policies)]()
+           // A tablet writes with the same shared policies that reads use.
+           shared_policies = GetSharedFilterPolicies(filter_block_size_bits)]()
               -> rocksdb::BlockBasedTableOptions::FilterPolicyPtr {
         const auto columns = num_columns_for_prefix_filter();
         if (columns && FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) {
-          return prefix_policies[*columns - 1];
+          return shared_policies->prefix_policies[*columns - 1];
         }
         return default_policy;
       });
@@ -1227,9 +1233,9 @@ BloomFilterPolicyGroups GetEnabledBloomFilterPolicyGroups(
   if (!FLAGS_use_docdb_aware_bloom_filter ||
       !GetNumColumnsForPrefixBloomFilter(table_type, colocated, schema) ||
       !FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) {
-    return BloomFilterPolicyGroup::kUpToV3;
+    return BloomFilterPolicyGroup::kHashOrFirstRange;
   }
-  return BloomFilterPolicyGroup::kUpToV3 | BloomFilterPolicyGroup::kPrefixColumns;
+  return BloomFilterPolicyGroup::kHashOrFirstRange | BloomFilterPolicyGroup::kPrefixColumns;
 }
 
 UserKeyForFilter UserKeyForFilter::WholeKey(Slice user_key) {
@@ -1249,19 +1255,22 @@ Result<UserKeyForFilter> UserKeyForFilter::Prefix(Slice user_key, size_t num_key
 }
 
 bool ChecksAllFilters(const rocksdb::ReadOptions& read_options) {
+  // Comparing pointers is enough: SetupBloomFilter() is the only DocDB code that sets
+  // iterator_filter, and only to one of the two static filters above.
   return read_options.iterator_filter == &kAllFiltersFileFilter;
 }
 
 Result<BloomFilterOptions> BloomFilterOptions::Make(
     const DocReadContext& doc_read_context, Slice lower, Slice upper,
     AllowVariableBloomFilter allow_variable, BloomFilterPolicyGroups policy_groups) {
-  if (policy_groups == BloomFilterPolicyGroup::kUpToV3) {
+  if (policy_groups == BloomFilterPolicyGroup::kHashOrFirstRange) {
     // Same as before DocKeyPrefixFilter.<k>, so turning the flag off restores the old behavior.
     // Fixed bloom filter mode requires that all keys the scan can return have the bloom filter key.
     const auto user_key_for_fixed_filter =
         VERIFY_RESULT(doc_read_context.UserKeyForFixedBloomFilter(lower, upper));
     if (user_key_for_fixed_filter) {
-      return BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(*user_key_for_fixed_filter));
+      return BloomFilterOptions::Fixed(
+          UserKeyForHashOrFirstRangeFilter(*user_key_for_fixed_filter));
     }
     if (allow_variable) {
       return BloomFilterOptions::Variable(
@@ -1279,7 +1288,8 @@ Result<BloomFilterOptions> BloomFilterOptions::MakeForSharedColumns(
     const Schema& schema, Slice lower, size_t num_shared_key_columns,
     AllowVariableBloomFilter allow_variable, BloomFilterPolicyGroups policy_groups) {
   DCHECK(policy_groups.Test(BloomFilterPolicyGroup::kPrefixColumns));
-  if (num_shared_key_columns >= MaxKeyColumnsForUpToV3Filters(schema.num_hash_key_columns())) {
+  if (num_shared_key_columns >=
+      MaxKeyColumnsForHashOrFirstRangeFilters(schema.num_hash_key_columns())) {
     const auto shared_key = VERIFY_RESULT(UserKeyForFilter::Prefix(lower, num_shared_key_columns));
     if (allow_variable && num_shared_key_columns < schema.num_key_columns()) {
       // Some bloom filters can cover key columns that the rows don't share, so we also check the

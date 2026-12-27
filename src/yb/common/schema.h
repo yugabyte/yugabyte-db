@@ -509,7 +509,7 @@ class TableProperties {
     return ysql_replica_identity_.has_value();
   }
 
-  const std::optional<uint32_t>& bloom_filter_prefix_columns() const {
+  std::optional<uint32_t> bloom_filter_prefix_columns() const {
     return bloom_filter_prefix_columns_;
   }
 
