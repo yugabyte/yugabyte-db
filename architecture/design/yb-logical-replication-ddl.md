@@ -25,7 +25,7 @@ replaces everything after it, because the two systems order and apply changes di
 | Enabling | GUCs only. No new SQL syntax and no catalog change. |
 | Scope | Whole database under a `FOR ALL TABLES` publication: what xCluster's capture queues. |
 | Index builds | Non-concurrent, inside the apply transaction. Online builds are **Later**. |
-| Rewrites | Replayed like any other DDL. That the publisher does not stream the rows a rewrite copies is assumed; it is a separate project. |
+| Rewrites | The subscriber stops at a DDL that rewrites a table with rows, because the publisher sends the copied rows again. A rewrite of an empty table is replayed. |
 | Failure | An apply error at the DDL's position (retry, or `disable_on_error`). The operator fixes the subscriber, or runs the DDL by hand and marks that one entry applied. |
 
 ## What carries over from xCluster, and what does not
@@ -80,7 +80,7 @@ What the subscriber uses from `yb_data`, as xCluster writes it today:
 | `unsupported` | Written only by the logical replication capture. The subscriber stops on the entry. |
 
 The capture is xCluster's source role (`FetchReplicationRole()` makes the database a source) with
-three differences, because a logical subscriber stops loudly where an xCluster target cannot:
+these differences, because a logical subscriber stops loudly where an xCluster target cannot:
 
 - **A statement the subscriber cannot replay runs anyway.** Where xCluster's capture raises an
   error (a command tag outside its lists, a `DROP` of an unsupported object class, temporary and
@@ -95,6 +95,10 @@ three differences, because a logical subscriber stops loudly where an xCluster t
   before the statement because a `USING` expression only resolves against the old column types.
   Implicit casts and materialized-view queries are not checked.
 - **Publication commands are queued.** See [Publications](#publications).
+- **A rewrite of a table with rows is caught** in the `table_rewrite` event trigger, which fires
+  before the rows are copied. The entry is queued there and not at the end of the DDL, so that the
+  subscriber reaches it before the copied rows. See
+  [Rewrites and expressions](#rewrites-and-expressions).
 
 A database that is also an xCluster automatic-mode source or target ignores the setting: xCluster's
 stricter rules win and its queue serves both. ANALYZE is not captured for logical replication.
@@ -438,11 +442,18 @@ only if apply lag during index builds proves to be a problem.
 
 ### Rewrites and expressions
 
-A rewriting statement (`ALTER COLUMN TYPE`, adding or dropping a primary key) is replayed like any
-other: the subscriber rewrites its own copy, which keeps subscriber-only rows and columns. This
-assumes the publisher does not stream the rows a rewrite copies, as PostgreSQL does not. Today a
-YugabyteDB publisher streams them as inserts, and the rewritten table loses its replica identity;
-a separate project fixes both.
+A YugabyteDB publisher sends the rows that a rewrite copies (`ALTER COLUMN TYPE`, adding or dropping
+a primary key) as inserts, in the DDL's transaction. A subscriber that ran the DDL as well would
+apply every row a second time: a duplicate key error, or silent duplicates in a table without a key.
+So the capture queues a rewrite of a table that has rows as `unsupported`, ahead of those rows. If
+the publisher stops sending them, that rule can go.
+
+The copied rows are also the way to recover, since they are the whole table: run the DDL on the
+subscriber by hand, `TRUNCATE` the table there, and mark the entry applied. The rows then arrive
+again. This loses rows that only the subscriber had, and it does not work if the same transaction
+changed the table before the DDL, whose rows then arrive twice. In that case skip the transaction
+(`ALTER SUBSCRIPTION ... SKIP`), repeat its other changes by hand, and resync the table: truncate it
+on the subscriber, then drop it from the publication and add it again.
 
 Expressions: a default on an added column, or a `USING` clause, is evaluated on each side. An
 immutable expression gives the same result. `DEFAULT now()` or `DEFAULT random()` does not, and no
@@ -469,7 +480,7 @@ these differences.
 | `TRUNCATE` | Replayed. |
 | Schemas, types, domains, sequences, functions, views, policies, triggers, `GRANT`/`REVOKE`, extensions, the rest of the pass-through list | Replayed as text. Sequence values are not replicated, as today. |
 | Materialized views | Replayed; the query runs on the subscriber, whose data at that position matches the publisher's. |
-| Table rewrites | Replayed, under the assumption above. |
+| Table rewrites | Replayed if the table is empty; otherwise the subscriber stops. The publisher itself refuses them on a colocated table that is in a logical replication stream (#31908), `TRUNCATE` included. |
 | `ANALYZE` | Ignored. xCluster forwards it to auto analyze; the subscriber has its own. |
 | Publication commands | Queued; the subscriber follows its publications' tables (see [Publications](#publications)). |
 | Subscription commands, temporary objects | Not queued by the capture. |
@@ -568,7 +579,7 @@ Java classes, one cluster:
   killed while a DDL waits for a copy.
 
 The extension's regress suite covers xCluster's capture, which the logical replication setting
-leaves as it was. Rewrites are not tested until the publisher stops streaming the rows they copy.
+leaves as it was.
 
 ## Phases
 

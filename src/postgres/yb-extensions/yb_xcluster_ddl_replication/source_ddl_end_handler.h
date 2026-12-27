@@ -48,7 +48,7 @@ extern bool ProcessSourceEventTriggerDroppedObjects(CommandTag tag);
 /*
  * Retrieve and store the OID of the table that is about to be rewritten.
  */
-extern void ProcessSourceEventTriggerTableRewrite();
+extern Oid	ProcessSourceEventTriggerTableRewrite();
 
 extern void ClearRewrittenTableOidList();
 

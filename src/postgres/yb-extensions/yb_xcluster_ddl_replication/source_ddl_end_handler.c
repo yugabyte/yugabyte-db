@@ -1105,7 +1105,7 @@ ProcessSourceEventTriggerDDLCommands(JsonbInState *state)
 	return should_replicate_ddl;
 }
 
-void
+Oid
 ProcessSourceEventTriggerTableRewrite()
 {
 	StringInfoData query_buf;
@@ -1137,6 +1137,8 @@ ProcessSourceEventTriggerTableRewrite()
 	if (parent_table_oid != InvalidOid)
 		rewritten_table_oid_list = lappend_oid(rewritten_table_oid_list, parent_table_oid);
 	MemoryContextSwitchTo(oldcontext);
+
+	return rewritten_table_oid;
 }
 
 bool
