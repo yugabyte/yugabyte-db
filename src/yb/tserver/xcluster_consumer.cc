@@ -479,7 +479,17 @@ void XClusterConsumer::HandleCdcTableRegistry(const cdc::CdcTablePollerRegistryP
     return;
   }
   LOG_WITH_PREFIX(INFO) << "Updating CDC table poller registry: " << registry.ShortDebugString();
-  cdc_table_registry_ = registry;
+  auto new_registry = registry;
+  for (const auto& stream_id : registry.unloaded_stream_ids()) {
+    // Its pollers go on until the master sends another entry, or no longer lists the stream.
+    const auto it = std::ranges::find(
+        cdc_table_registry_.streams(), stream_id,
+        [](const auto& stream) { return stream.stream_id(); });
+    if (it != cdc_table_registry_.streams().end()) {
+      *new_registry.add_streams() = *it;
+    }
+  }
+  cdc_table_registry_ = std::move(new_registry);
 
   auto& tablet_infos = producer_consumer_tablet_map_from_master_;
   for (auto it = tablet_infos.begin(); it != tablet_infos.end();) {

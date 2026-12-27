@@ -124,15 +124,15 @@ flowchart LR
 
 | Component | Code | Role |
 |---|---|---|
-| Internal stream | `CatalogManager::CreateCdcTableInternalStream`, `CdcsdkManager::CreateMissingInternalStreams` | One per YSQL database except `yb_system`, plugin `yb_cdc_table`. Holds the polled tables, their tablets' cdc_state rows and barriers, and the sys catalog barrier. Created on a background pass or by the database's first slot. |
+| Internal stream | `CatalogManager::CreateCdcTableInternalStream`, `CdcsdkManager::RefreshCdcTableRegistry` | One per YSQL database except `yb_system`, plugin `yb_cdc_table`. Holds the polled tables, their tablets' cdc_state rows and barriers, and the sys catalog barrier. Created on a background pass or by the database's first slot. |
 | User slot | `CatalogManager::CreateNewCdcsdkStream`, `cdc_table_user_slot` | A slot record with no tables. Its only cdc_state row is its slot entry. |
-| Registry | `CdcsdkManager::DoRefreshCdcTableRegistry`, `CdcTablePollerRegistryPB` | Per active internal stream: the polled tables with their replica identities, their tablets, and tablet start positions. Names the tserver that polls the sys catalog. Its version is the leader term in the high 32 bits and a count in the low ones (`NextCdcTableRegistryVersion`), so no version repeats across leaders; a tserver gets it on the heartbeat after it changes. |
+| Registry | `CdcsdkManager::RefreshRegistryEntry`, `CdcTablePollerRegistryPB` | Per active internal stream: the polled tables with their replica identities, their tablets, and tablet start positions. Names the tserver that polls the sys catalog. Changed one entry at a time, see [One database at a time](#one-database-at-a-time). Its version is the leader term in the high 32 bits and a count in the low ones (`NextCdcTableRegistryVersion`), so no version repeats across leaders; a tserver gets it on the heartbeat after it changes. |
 | Pollers | `tserver/cdc_table_poller.{h,cc}` on `XClusterPoller`; `XClusterConsumer::StartCdcTablePoller` | One per (internal stream, polled tablet), on the tablet's leader. The sys catalog poller runs on the named tserver, with a constant leader term. |
 | Output client | `tserver/cdc_table_output_client.cc` | Writes I/U/D rows as non-transactional `PGSQL_UPSERT`s. Keeps a transaction's aborted subtransactions from its BEGIN. Writes the table's OID, looked up once per DocDB table, a hidden one included (`CdcTableOutputClient::TableOid`). |
 | Catalog hook | `CdcsdkManager::ProcessSysCatalogChanges`, from `CDCServiceImpl::GetChanges` on the sys catalog tablet | Applies publication, table and replica identity changes before the sys catalog poller gets the response. |
 | CDC safe time | `XClusterConsumer::FillCdcTableSafeTimeReport`, `CdcTableSafeTimeTracker`, `CdcsdkManager::ComputeCdcSafeTimes` | Each tserver reports the minimum of its pollers' applied safe times per database with every heartbeat; the master takes, for each polled tablet, the highest time that covers it, and the minimum of those once every tablet is covered. |
 | Table reader | reader, client | SPI queries of the CDC table, a catalog pin, and catalog refreshes. |
-| Garbage collection | `CdcsdkManager::SendCdcTableGcBounds`, `AsyncSetCdcTableGcBound`, `RaftGroupMetadata`, the compaction file filter and feed | The master sends each CDC table tablet's leader the database's GC bound, which it writes to its Raft log with a ChangeMetadata op; every replica keeps it in its tablet metadata, and compaction drops the rows below it. |
+| Garbage collection | `CdcsdkManager::SendCdcTableGcBound`, `AsyncSetCdcTableGcBound`, `RaftGroupMetadata`, the compaction file filter and feed | The master sends each CDC table tablet's leader the database's GC bound, which it writes to its Raft log with a ChangeMetadata op; every replica keeps it in its tablet metadata, and compaction drops the rows below it. |
 
 A change's path, end to end:
 
@@ -448,14 +448,14 @@ sequenceDiagram
     participant TS as Tservers
     C->>M: CREATE_REPLICATION_SLOT s LOGICAL pgoutput HYBRID_TIME
     M->>TS: CreateCdcChangesTableIfNotExists through a tserver's postgres
-    M->>CSM: PrepareReplicationSlot takes cdc_table_mutex_
+    M->>CSM: PrepareReplicationSlot takes the lock of the database
     alt first slot of the database
         CSM->>CSM: ActivateInternalStream: catalog_time = now, initial internal slot entry
         CSM->>TS: sys catalog barrier, catalog tables into the stream
     end
     CSM->>TS: EnsureTablesInInternalStream: barriers on the scope's tables
     CSM->>CSM: replica identities as of now, persist the polled tables
-    CSM->>CSM: DoRefreshCdcTableRegistry: tablets in the registry
+    CSM->>CSM: RefreshDatabase: tablets in the registry
     M->>M: CreateNewCdcsdkStream: slot record, snapshot_time
     M-->>C: slot with its consistent point
 ```
@@ -584,7 +584,7 @@ sequenceDiagram
     participant P2 as Pollers of t2
     participant W as Walsender reader
     U->>M: ALTER PUBLICATION p ADD TABLE t2
-    M->>CSM: AlterPublicationModifyTables: barriers inside the DDL, under LockInternalStreams
+    M->>CSM: AlterPublicationModifyTables: barriers inside the DDL, under the lock of the database
     U->>U: commits at T
     SP->>M: GetChanges on the sys catalog
     M->>CSM: ProcessSysCatalogChanges before the response: pg_publication_rel row at T
@@ -633,7 +633,7 @@ report.
   `cdcsdk_table_processing_limit_per_run` (2) tables per pass of `catalog_manager_cdc_bg_task_wait_ms` (1 s).
   Until then the new tablets' pollers fail with "not part of stream" and hold the CDC safe time **[inferred]**.
 - Every commit time with a pg_class, pg_publication or pg_publication_rel change re-reads the scope under
-  `cdc_table_mutex_`, inside the sys catalog's GetChanges.
+  the lock of the database, inside the sys catalog's GetChanges.
 - A new table enters the master's in-memory map of streamed tables before the background task adds it to the
   stream. A new master leader also maps the tables the stream polls that are still in a scope, so a DROP after
   a failover doesn't delete their tablets before they are read.
@@ -732,9 +732,45 @@ stateDiagram-v2
 - **Retention.** The internal stream's restart time is the slowest slot's, so one slow slot holds the sys
   catalog's history and intents, and the CDC table's rows, for every slot of the database. User tablets follow
   their own rows.
-- **Isolation.** Databases share the master's background pass, the sys catalog poller, and each tserver's CDC
-  table poller pool and rate limiter. Any internal stream that fails in a pass fails the whole pass, so the
-  registry never lacks a database's tablets.
+- **Isolation.** On the master each database has its own lock and registry entry
+  ([One database at a time](#one-database-at-a-time)). Databases share the sys catalog poller, and each tserver's
+  CDC table poller pool and rate limiter.
+
+### One database at a time
+
+A database that fails, or waits for its tablets, must not hold up another one.
+- **Lock.** `CdcsdkManager::CdcTableLock` is the lock of one database. Slot creation, a DDL that adds tables to
+  the stream or alters a replica identity, and a sys catalog GetChanges response with a scope change each wait
+  for it up to the deadline of their RPC, and then fail with `TimedOut`. The background pass only tries it, and
+  leaves a database that is locked to the next pass. No thread takes two of them. `cdc_table_registry_mutex_` is
+  taken after it, and no RPC or sys catalog access is done with that one held.
+- **Refresh.** `RefreshDatabase` first brings the registry entry up to date from what is persisted with the
+  stream, without RPCs to tablets, and publishes it. Then it brings the polled tables in line with the slots, and
+  last does the upkeep: slot entry, garbage collection bound, releases, history. A failure of the upkeep is only
+  logged. Slot creation and catalog changes refresh their own database only.
+- **A failed refresh** leaves the database's entry as it was, and says so in `GetCdcTableDatabaseStatuses`, the log
+  and `cdc_table_registry_refresh_failures`:
+
+| Health | When | Registry entry | CDC safe time |
+|---|---|---|---|
+| `kStale` | The refresh fails, and an earlier one in this leader term worked | The last good one | Moves |
+| `kUnloaded` | None has worked in this leader term | None: the stream is in `unloaded_stream_ids`, and a tserver keeps the entry it has | Stays at the persisted one, or the highest that a tserver handed out |
+| `kHeld` | The CDC table is gone, was renamed, or is not the one in `cdc_table_id` | As above | Held: a walsender finds the table by name, and could read another one |
+
+A stale entry breaks no guarantee, so the safe time may move. A table that enters a scope holds the sys catalog
+poller's safe time below that commit until its tablets are in the entry (Invariant 1.3), a slot is not created, a
+split tablet stays in the entry and its safe time doesn't pass the split, and a table that left its last scope only
+holds the safe time back.
+
+While a database is `kUnloaded`, its user tablets are polled no further than the catalog safe time the tservers had:
+the master sends a new one only with an entry.
+
+- **The CDC table's id** is persisted with the internal stream (`SysCDCStreamEntryPB::cdc_table_id`) when the first
+  slot is created. So a new master leader too can tell the table from another one that took its name. A move to
+  another schema isn't detected.
+- **What still waits.** The background pass goes through the databases one after the other, so tablets that are slow
+  in one database delay the upkeep of the others, and the registry change that follows a split. Their slot creation,
+  DDL and safe times don't wait.
 
 ### Tablet splits and master failover
 
@@ -772,15 +808,17 @@ sequenceDiagram
     participant TS as Tservers
     TS->>NM: safe time reports, not acked: the tservers send their tablets next time
     NM-->>TS: heartbeats without a registry or CDC safe times, pollers keep running, tservers keep their times
-    NM->>NM: DoRefreshCdcTableRegistry: rebuild from the persisted polled tables and current tablets, load the persisted CDC safe times
+    NM->>NM: StartCdcTableRegistry: every polled stream unloaded, load the persisted CDC safe times
+    NM->>NM: RefreshDatabase, one by one: rebuild the entry from the persisted polled tables and current tablets
     NM-->>TS: new registry version, reported split positions lost
     TS->>TS: replaced pollers start from their own and ancestors' rows: re-read, never skip
     NM->>NM: ComputeCdcSafeTimes over the new registry and this term's reports
     NM-->>TS: CDC safe times, once every live tserver has reported, raised to the highest any tserver handed out
 ```
 
-A new master leader sends no registry and computes no CDC safe time until it has rebuilt the registry from the
-persisted polled tables: with no registry it can't tell which tablets the reports must cover. A table leaves
+A new master leader computes no CDC safe time for a database until it has rebuilt that database's entry from the
+persisted polled tables: without the entry it can't tell which tablets the reports must cover. Until then the
+tservers keep the entry they have. A table leaves
 the stream once the CDC safe time reaches its `stop_time`, with or without a walsender reading, and the CDC
 table is its only copy from then on.
 
@@ -820,8 +858,8 @@ the table from its resume point upwards and never below it, and a row whose tabl
 rewritten is still needed by a slot behind that event.
 
 **The bound with slots** is the internal stream's restart time, `record_id_commit_time` of its slot entry. The
-master's CDC background pass sets it to the minimum over the database's slot entries, under `cdc_table_mutex_`
-(`UpdateCdcTableInternalSlotEntry`, from `CdcsdkManager::RefreshInternalStream`), and it never moves back.
+master's CDC background pass sets it to the minimum over the database's slot entries, under the lock of the database
+(`UpdateCdcTableInternalSlotEntry`, from `CdcsdkManager::MaintainInternalStream`), and it never moves back.
 Every slot counts, with or without a walsender, as a PostgreSQL slot holds WAL. The comparison is `<`, not
 `<=`: an acked slot has `record_id_commit_time = restart_lsn - 1` and resumes one above it, and a slot that has
 never acked has `record_id_commit_time` equal to its start time (`MakeSlotEntry`) and resumes at it.
@@ -838,10 +876,10 @@ slot entry, and the rows are never read again. The bound becomes the **deactivat
   are never read; a later compaction drops them.
 
 **A slot created later.** `ActivateInternalStream` sets the internal restart time to `catalog_time`, and the
-slot starts at `MaxGlobalNow()` (`CreateNewCdcsdkStream`), both under `cdc_table_mutex_`. Activation uses
+slot starts at `MaxGlobalNow()` (`CreateNewCdcsdkStream`), both under the lock of the database. Activation uses
 `catalog_time = max(Now(), P + 1)`, so it doesn't depend on a new master leader's clock being past `P`. A slot
 created where slots already exist starts at `MaxGlobalNow()`, after the internal restart time, and its entry is
-written under the same mutex as the pass that computes the bound.
+written under the same lock as the pass that computes the bound.
 
 **Dropped tables and databases.** A dropped or rewritten table's rows follow the rule; once every slot is past
 the drop, they go with the rest. Rows of tables out of every scope are filtered by the reader and collected by
@@ -862,7 +900,7 @@ flowchart LR
   internal slot entry if the database has slots, `cdc_table_gc_time` otherwise. A database with a slot being
   created gets none that pass, and its tablets keep the bound they have. The master subtracts
   `cdc_table_gc_retention_ms` (15 minutes) before sending, as a backstop against a bug in the bound.
-- **Send.** After each registry refresh, `SendCdcTableGcBounds` sends a table's bound to each of its tablets
+- **Send.** After each refresh of the database, `SendCdcTableGcBound` sends a table's bound to each of its tablets
   once it has risen by `cdc_table_gc_interval_ms` (2 minutes) since the last send in this leader term, as an
   `AsyncSetCdcTableGcBound` task (an `AsyncTabletLeaderTask`) calling the new tserver admin RPC
   `SetCdcTableGcBound`. The task follows the tablet's leader and retries, except on a missing tablet or
@@ -948,7 +986,7 @@ catalog's history, growing forever. It is PostgreSQL's `max_slot_wal_keep_size`,
   table as `O`. It is the only read garbage collection does. The master takes the smallest
   `O` over the tservers that reported, and invalidates every slot whose `record_id_commit_time` is at or below
   `O` when `O` is older than the cap by its physical clock. The bound then moves to the next slowest valid slot.
-- **Mark.** Under `cdc_table_mutex_`, the master persists `cdc_table_invalidated_time` in the slot's
+- **Mark.** Under the lock of the database, the master persists `cdc_table_invalidated_time` in the slot's
   `SysCDCStreamEntryPB`. From then on `UpdateAndPersistLSN` fails for the slot, START_REPLICATION refuses it with
   the error PostgreSQL gives a slot that exceeded its reserved size, and `pg_replication_slots` shows
   `wal_status = lost` through the `expired` field (`ListReplicationSlots`).
@@ -1104,8 +1142,8 @@ Known gap: whether the watched set covers every catalog table that decoding read
 The sys catalog poller's placement is a liveness matter; two pollers running at once must not break safety.
 With a 5 s heartbeat timeout that overlap is not rare.
 
-**Invariant 4.1: catalog changes are applied once, in order.** `ProcessSysCatalogChanges` runs under
-`cdc_table_mutex_` and skips commit times at or below `catalog_time`, so whichever poller is behind has its
+**Invariant 4.1: catalog changes are applied once, in order.** `ProcessSysCatalogChanges` applies them under
+the lock of the database and skips commit times at or below `catalog_time`, so whichever poller is behind has its
 copy skipped. Both pollers upsert the same CDC table rows under the same keys.
 
 **Invariant 4.2: the catalog safe time only moves up.** `ProcessSysCatalogChanges` takes the max into
@@ -1142,7 +1180,7 @@ time is below `bound - max_clock_skew_usec` could hold a row at or above the bou
 
 | Race | Why it is safe |
 |---|---|
-| Slot creation during GC | The slot starts at `MaxGlobalNow()`, above every bound already sent. Its entry is written under `cdc_table_mutex_`, which the pass that computes the next bound also takes. |
+| Slot creation during GC | The slot starts at `MaxGlobalNow()`, above every bound already sent. Its entry is written under the lock of the database, which the pass that computes the next bound also takes. |
 | First slot after the database had none | Activation uses `max(Now(), P + 1)` as the internal restart time. |
 | A late ack | The ack's write keeps a stored position that is ahead (2.4), so a slot's entry never moves below a bound computed from it. |
 | Master failover | The active bound is in cdc_state, `P` in the sys catalog. A new leader sends nothing until its first pass, then values at or above the old ones. Tservers keep their max meanwhile. |
@@ -1178,27 +1216,20 @@ postgres are the exclusions from publications and xCluster (`yb_is_cdc_table`,
 
 | Action | Who can | What happens |
 |---|---|---|
-| `DROP TABLE`, `ALTER TABLE ... RENAME`, or `DROP SCHEMA public CASCADE` | The owner, `postgres`, or a superuser | The master keeps the table id it looked up in this leader term (`internal_stream_states_`). The pollers' writes fail and retry forever, counted only in `cdc_table_poller_apply_failure_count`. Their checkpoints stop, so the source tablets keep their WAL, and the database's CDC safe time stops. Walsenders fail their query and exit **[inferred]**. After the next master failover, `FindCdcTableId` fails, and with it the registry refresh for every database (below). The next slot creation creates a new empty table, or fails without `public`. A renamed table matches neither name exclusion, so it can join `FOR ALL TABLES` publications and the internal stream, and the pollers would capture their own writes **[inferred]**. |
+| `DROP TABLE`, `ALTER TABLE ... RENAME`, or `DROP SCHEMA public CASCADE` | The owner, `postgres`, or a superuser | The master keeps the table's id (`cdc_table_id`), and holds the database once the table with that id is gone or renamed (`kHeld`). After a DROP the pollers' writes fail and retry forever, counted only in `cdc_table_poller_apply_failure_count`. Their checkpoints stop, so the source tablets keep their WAL, and the database's CDC safe time stops. Walsenders fail their query and exit **[inferred]**. Slot creation fails while another slot exists, after creating a new empty table, or without `public`. A renamed table matches neither name exclusion, so it can join `FOR ALL TABLES` publications and the internal stream, and the pollers would capture their own writes **[inferred]**. |
 | `TRUNCATE`, user `DELETE` | The owner, a superuser, or any role granted the privilege | Changes no slot has read are gone, without an error: the reader reads past the gap. A TRUNCATE that YB runs as a rewrite gets a new DocDB table, which acts as a DROP **[inferred]**. |
 | User `INSERT` or `UPDATE` | The same | The rows stream to every slot of the database. The reader checks only the op, the aborted subtransactions, and that the table OID exists. |
 | `ALTER TABLE` of the columns | The owner or a superuser | The pollers' writes fail with the old schema version until a leader change reopens the table **[inferred]**; see limitation 13. |
-| Drop the table and create another of that name | The same, then any role that can create in `public` | `CheckCdcChangesTable` runs only when a slot is created, so after the next master failover the new table is used unchecked. The master sends GC bounds to its tablets, and `SetCdcTableGcBound` doesn't check which table a tablet belongs to. Compaction then drops every row whose first range column, read as `commit_time`, is below the bound. In a user table keyed `(hash, int64 ASC, ...)`, that is user data **[inferred: each step read, not run]**. Creating such a table before the first slot has the same effect (limitation 12). |
-| `yb-admin delete_change_data_stream` on an internal stream | Anyone who can run yb-admin | Allowed: `GetStreamIfValidForDelete` refuses only an active xCluster stream. Its cdc_state rows are deleted, and the next pass's `CreateMissingInternalStreams` creates an empty stream, activated at `Now()`. The polled tables, retention, `cdc_table_gc_time` and internal slot entry are lost. Changes between the delete and the new stream are never written, and the slots get no error **[inferred]**. |
+| Drop the table and create another of that name | The same, then any role that can create in `public` | While the database has slots it is held, and the new table is not used. After the last slot is dropped the table is looked up by its name again: `CheckCdcChangesTable` checks it only when a slot is created, the master sends GC bounds to its tablets, and `SetCdcTableGcBound` doesn't check which table a tablet belongs to. Compaction then drops every row whose first range column, read as `commit_time`, is below the bound. In a user table keyed `(hash, int64 ASC, ...)`, that is user data **[inferred: each step read, not run]**. Creating such a table before the first slot has the same effect (limitation 12). |
+| `yb-admin delete_change_data_stream` on an internal stream | Anyone who can run yb-admin | Allowed: `GetStreamIfValidForDelete` refuses only an active xCluster stream. Its cdc_state rows are deleted, and the next background pass creates an empty stream, activated at `Now()`. The polled tables, retention, `cdc_table_gc_time` and internal slot entry are lost. Changes between the delete and the new stream are never written, and the slots get no error **[inferred]**. |
 | Other stream admin: `UpdateCDCStream`, `SetCDCCheckpoint`, `remove_user_table_from_change_data_stream`, `disable_dynamic_table_addition_on_change_data_stream`, `validate_and_sync_cdc_state_table_entries_on_change_data_stream`, or writing cdc_state directly | Anyone who can run yb-admin or write cdc_state | None checks for an internal stream. `list_cdc_streams` lists the internal streams, with plugin `yb_cdc_table` and no slot name, so tools that list and delete streams see them; `pg_replication_slots` doesn't. |
 
-**One database's failure stops every database.** `DoRefreshCdcTableRegistry` fails the whole pass when one
-internal stream fails to refresh, because the registry the CDC safe times are computed over must have every
-database's tablets. So one database's missing table, after a master failover, stops the registry everywhere:
-- the tservers keep the old registry;
-- slot creation fails in every database, since it runs the same pass;
-- after a master leader change, no CDC safe time is computed, since there is no registry of the new term.
-
-The only signal is the WARNING "Failed to refresh the CDC table poller registry".
+A database whose table is gone or replaced fails alone: see [One database at a time](#one-database-at-a-time).
 
 **Guardrails to add, all to fix before release:**
 1. **Find the table by a mark, and check it on every pass.** Mark the table the master creates and find it by
-   the mark (limitation 12). On every registry pass, check that the table still has its id, mark, owner and
-   columns, not only when a slot is created. A mismatch fails that database alone.
+   the mark (limitation 12). Every refresh checks the table's id and name; check its mark, owner and columns too,
+   not only when a slot is created.
 2. **Refuse changes to the table in postgres.** Refuse DROP, RENAME, ALTER, TRUNCATE, INSERT, UPDATE and
    DELETE on the table, and a DROP SCHEMA that would cascade to it. A superuser-only override is for the
    recovery workflows below. DROP DATABASE stays allowed.
@@ -1207,14 +1238,13 @@ The only signal is the WARNING "Failed to refresh the CDC table poller registry"
 4. **Protect the internal streams.** DeleteCDCStream, UpdateCDCStream, SetCDCCheckpoint and the yb-admin
    stream commands refuse an internal stream unless forced, and `ListCDCStreams` leaves internal streams out
    unless asked.
-5. **Fail one database at a time.** An internal stream that fails to refresh keeps its last good registry
-   entry, and only its database's CDC safe time stops. Every other database, and xCluster, goes on.
+5. **Fail one database at a time.** Built in layer 16: see [One database at a time](#one-database-at-a-time).
 6. **Never re-create an internal stream silently while its database has slots.** Mark the slots invalidated,
    since changes were lost, with the error a PostgreSQL slot gives when it can't be read. A database without
    slots may get a new stream.
 7. **Report a stuck tablet.** `CdcTablePoller::ReportReplicationError` is a no-op. Keep each tablet's error,
-   and add metrics that name the tablet and the database (limitation 4), plus a counter of failed registry
-   passes per database.
+   and add metrics that name the tablet and the database (limitation 4). `cdc_table_registry_refresh_failures`
+   counts the failed refreshes of all databases together.
 
 ### Admin recovery
 
@@ -1224,7 +1254,7 @@ repair that database without stopping other databases or xCluster. Today's tools
 | Need | Today | Safe? |
 |---|---|---|
 | Delete or re-create an internal stream | `delete_change_data_stream`, then re-created automatically | No: changes are lost without an error. |
-| Drop or re-create the table | SQL DROP; the next slot creation creates a new one | No: the master keeps the old id until it fails over, and then every database stops. |
+| Drop or re-create the table | SQL DROP; the next slot creation creates a new one | No: the database is held, since the master keeps the old id while there are slots. |
 | Reset cdc_state or a checkpoint | `validate_and_sync_cdc_state_table_entries_on_change_data_stream`, or writing cdc_state | No: nothing refuses an internal stream. |
 | Force a registry refresh | Only a master leader stepdown | — |
 | Drop a slot | `pg_drop_replication_slot`, `DROP_REPLICATION_SLOT` | Yes. The last drop deactivates the internal stream. |
@@ -1453,6 +1483,7 @@ writes nothing per row, and costs a new ChangeMetadata field and changes to shar
 | `TEST_cdc_table_output_client_fail_commit_once_tablet` | "" | tserver, test | 1 | Fails once the first write of that tablet that commits a transaction begun in an earlier write. |
 | `TEST_cdcsdk_skip_cdc_table_registry_refresh` | false | master, test | 2 | Skips the registry refresh in the CDC background task. |
 | `cdc_table_sys_catalog_poller_heartbeat_timeout_ms` | 5000 | master, runtime | 3 | Heartbeat age after which the sys catalog poller moves; a candidate needs half that. |
+| `TEST_cdcsdk_fail_cdc_table_refresh_of_database` | 0 | master, test | 16 | Fails the refresh of the database with this OID. |
 | `cdc_table_poller_slot_restart_time_read_interval_ms` | 1000 | tserver, runtime | 6 | How often the sys catalog poller reads the internal slot entry's restart time. |
 | `TEST_cdc_table_poller_retain_sys_catalog_at_slot_restart` | true | tserver, test | 6 | Hold the sys catalog checkpoint at that restart time. |
 | GUC `yb_use_table_based_cdc` | off | PGC_SUSET | 7 | Read the slot from the CDC table. Errors without the test flag, and with it every walsender reads the table anyway. |
@@ -1464,6 +1495,7 @@ writes nothing per row, and costs a new ChangeMetadata field and changes to shar
 
 Server counters: `cdc_table_poller_poll_failure_count` and `cdc_table_poller_apply_failure_count` (layer 1),
 `cdc_table_poller_local_get_changes` and `cdc_table_poller_skipped_applies` (layer 13).
+Master cluster counter: `cdc_table_registry_refresh_failures` (layer 16).
 
 Garbage collection (layer 9). The two invalidation flags are designed and not built:
 
@@ -1509,7 +1541,7 @@ The table names each file by its part after `cdcsdk_cdc_table_`, with its layer:
 | G3 catalog at commit | `scope` (3): `ReplicaIdentityChanges*`, `HistoryKeptForReplicaIdentity`. `reader` (7): `WalsenderStreamsMoreColumnTypes`, `WalsenderStreamsTransactionsWithSavepoints`, `ReplicaIdentityIsTheTables`, `CDCSDKCdcTableDdlModeMixTest.WalsenderRefusesMode`. `reader_publication` (8): `WalsenderStreamsNewTable`, `WalsenderStreamsDroppedTable`, `WalsenderPgoutput*`. `reader_ddl` (8): `CDCSDKCdcTableDdlInTransactionTest.*` (both plugins), `CDCSDKCdcTableReaderDdlWalsenderTest`, `CDCSDKCdcTableChangeBeforeTableReplacedTest.*`, `WalsenderStreamsTableRewrite`, `WalsenderStreamsTableDeletedBeforeRead`, `WalsenderStreamsAcrossOtherCatalogChanges`, `ReplicaIdentityKeptAcrossRewrite`, `SysCatalogRetainedForSlotOfEmptyPublication`. `system` (11): `CDCSDKCdcTableDdlInTransactionTest.ResendsUnconfirmedTransactionWithDdl` | Other catalog tables outside the watched set |
 | G4 catalog path | `scope` (3): `SysCatalogPollerLeavesBlacklistedTserver`, `SysCatalogPollerNotOnReadReplica`, `SysCatalogPollerLeavesTserverWithoutHeartbeats`, `OverlappingSysCatalogPollers`, `SysCatalogCheckpointDoesNotGoBack`. `system` (11): `SysCatalogPollerLeavesBlacklistedAndSilentTservers` | Adding or removing a node with a walsender streaming |
 | G5 garbage collection | `gc` (9), each run once: `GcKeepsRowsOfSlowestSlot`, `BoundTooHighDeletesRowsASlotNeeds` (the negative, with `TEST_cdc_table_gc_bound_offset_ms`), `UserTableOfTheSameNameKept` (a table of the same name in another schema), `GcAfterLastSlotDropped`, `FilesBelowBoundGoAtNextCompaction` (compaction trigger 2, history retention 0), `GcBoundSurvivesRestart`, `GcDisabled`. DocDB unit tests (9) in `compaction_file_filter-test` and `docdb-test` for both drop rules | `GcKeepsRowsAcrossWalsenderRestart`, `GcFollowsAcks`, `SlotCreatedDuringGc`, `GcAcrossMasterFailover`, `GcAcrossCdcTableLeaderChanges`, `GcBoundSurvivesRemoteBootstrap`, `RowsWrittenAgainBelowBoundGoAtCompaction`, `DroppedTableRowsCollectedAfterSlotPassesDrop`, `GcWithTransactionalDdl`, a check that each row's write hybrid time is at least its commit time less the maximum clock skew; invalidation: `SlotInvalidatedWhenBehind`, `IdleSlotNotInvalidated`, `StreamingSlotStopsBeforeGc`, `ReadsStopWithoutHeartbeats`, `InvalidationAcrossMasterFailover` |
-| Safety and isolation | none | DDL and DML on the CDC table refused; deleting an internal stream refused; one database's broken table doesn't stop another's registry; a REPLICATION role that isn't a superuser streams; failover and switchover with slots; each [recovery workflow](#admin-recovery) |
+| Safety and isolation | `isolation` (16): `RefreshOfOneDatabaseFails`, `NewMasterLeaderWhileRefreshFails`, `CdcTableOfOneDatabaseIsReplaced`, `DropLastSlot*`, `OneDatabaseIsLocked` | DDL and DML on the CDC table refused; deleting an internal stream refused; a REPLICATION role that isn't a superuser streams; failover and switchover with slots; each [recovery workflow](#admin-recovery) |
 | Flags and scale | `system` (11): `CDCSDKCdcTablePollerFlagTest` (the sys catalog poller's two flags), `ManySlotsStreamUnderLoad` (12 slots). `poller` (13): `CDCSDKCdcTablePollerTest`, `CDCSDKCdcTablePollerFlagOffTest`. `poller_system` (13): `CDCSDKCdcTablePollerPerformanceFlagTest`. `reader_performance` (14): `WalsenderStreamsWithUseTableBasedCdc`, `WalsenderStreamsWithoutObjectLocks`, `WalsenderBatchesOutput`. `scope` (3) and `system` (11): `*UnderLoad` | Throughput and lag over many tablets; CDC table size over time; a debug-build run |
 
 Disabled tests, each a known gap:
@@ -1678,7 +1710,7 @@ fixed, fails where its comment says: the target refuses the DDL that creates the
     the master runs when the slot is created, so slot creation fails there
     (`XClusterCdcTableAutomaticModeTest.DISABLED_TargetWithSlot`). This is the stack's own gap, not master's.
 16. **Nothing guards the table or the internal streams.** DDL, DML and stream admin can lose changes without
-    an error, and one database's broken table stops every database. See [Guardrails](#guardrails) and
+    an error. See [Guardrails](#guardrails) and
     [Admin recovery](#admin-recovery).
 17. **xCluster isn't isolated.** The pollers share xCluster's consumer and poller code, and several changes
     reach xCluster with the flag off. See [xCluster isolation](#xcluster-isolation).
@@ -1775,6 +1807,7 @@ There are no layers 5 and 10.
 | 13 | Poller performance: local in-thread GetChanges, empty applies skipped, `LEADER_NOT_READY` retried, a poller's cdc_state write bounded by the deadline | Rows and safe time are the same with each optimization on and off; a full GetChanges semaphore is no poll failure | `integration-tests/cdcsdk_cdc_table_poller-test.cc`, `cdcsdk_cdc_table_poller_system-test.cc` | Speed up the CDC table pollers. |
 | 14 | Reader performance: output batching, no object locks for the reader | Output is the same with `records_per_flush` > 1; a DDL isn't held back by a walsender reading the CDC table | `integration-tests/cdcsdk_cdc_table_reader_performance-test.cc` | Batch the walsender's output and skip object locks for the CDC table. |
 | 15 | CDC safe time from heartbeat reports, persisted every 30 s; layer 2's use of the xCluster safe time table and service removed | Layer 2's contract (G1), with every tablet covered by a report before a time is computed; a new master leader starts from the persisted time | `master/cdc_table_safe_time_tracker-test.cc`, layer 2's and 3's tests | Compute the CDC safe time from per-tserver reports in the heartbeat. |
+| 16 | Isolation between databases on the master: a lock and a refresh result per database | A database that fails or waits doesn't stop another's registry, slot creation, catalog changes or CDC safe time; a failed refresh loses no change (G1) | `integration-tests/cdcsdk_cdc_table_isolation-test.cc` | Give each database its own lock and refresh result. |
 
 Rules for the restack:
 - **Tests per layer.** Each layer's tests go in a test file named for that layer, or into an existing test
@@ -1807,12 +1840,12 @@ it changes, not in the current stack. Each row is placed by the layer that intro
 | 0 | The `XClusterPoller` hooks and `XClusterOutputClientIf`: the xCluster owners accept them, or the CDC poller gets an xCluster-neutral base (isolation step 1). |
 | 1 | Check the table on every pass, with its mark, owner and columns (guardrail 1, with layer 3). Refuse DDL and DML on the table (guardrail 2). Leave the table out of xCluster by its mark (step 6). Refuse the `cdc_table` group id only with the flag on, and create `cdc_state_table_` and the poller metrics only with a registry (step 3). Report a stuck tablet (guardrail 7). |
 | 2 | Done by layer 15 (step 2). |
-| 3 | Find the table by its mark (guardrail 1). Fail one database at a time (guardrail 5). Re-create no internal stream silently (guardrail 6). Protect internal streams and leave them out of `ListCDCStreams` (guardrail 4, step 8). Create an internal stream only once a database has a slot, which also leaves `IsNamespacePartOfCDCSDK` false for databases without one. |
+| 3 | Find the table by its mark (guardrail 1). Guardrail 5 is done by layer 16. Re-create no internal stream silently (guardrail 6). Protect internal streams and leave them out of `ListCDCStreams` (guardrail 4, step 8). Create an internal stream only once a database has a slot, which also leaves `IsNamespacePartOfCDCSDK` false for databases without one. |
 | 9 | Check the tablet's table in `SetCdcTableGcBound` (guardrail 3). It blocks turning garbage collection on against real data, not review. |
 | 11 | Refuse a switchover from a source with slots; test failover and switchover with slots (step 7). |
 | 12 | The `DoPoll` lock rewrite and the send and skip-apply hooks: as for layer 0 (step 1). |
 | 13 | The pollers' own gflags and ASH wait code (step 5). |
-| 16, new | The recovery commands: `cdc_table_status`, `cdc_table_refresh`, `cdc_table_disable` and `cdc_table_enable`, `cdc_table_recreate`. |
+| new, not numbered yet | The recovery commands: `cdc_table_status`, `cdc_table_refresh`, `cdc_table_disable` and `cdc_table_enable`, `cdc_table_recreate`. |
 | new, not numbered yet | The AutoFlag that gates the garbage collection bound. It can't be rolled back once promoted ([Compatibility](#compatibility)). |
 
 The changes that reach xCluster with the flag off go in the descriptions of the layers that make them, as

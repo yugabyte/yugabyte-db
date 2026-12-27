@@ -188,7 +188,7 @@ class CDCSDKCdcTableSlotTest : public CDCSDKCdcTableScopeTest {
     std::atomic<int> barrier_starts{0};
     SyncPointScope sync_point;
     sync_point->SetCallBack(
-        "CdcsdkManager::RefreshCdcTableRegistry::Locked", [&](void*) { ++restart_time_starts; });
+        "CdcsdkManager::RefreshCdcTableRegistry::Start", [&](void*) { ++restart_time_starts; });
     sync_point->SetCallBack("CDCMasterBgTask::Start", [&](void* arg) {
       if (arg == leader_cdc_service) {
         ++barrier_starts;

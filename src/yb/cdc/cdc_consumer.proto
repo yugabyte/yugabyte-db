@@ -224,6 +224,9 @@ message CdcTablePollerRegistryPB {
   repeated CdcTableStreamEntryPB streams = 2;
   // The sys catalog tablet has no leader on a tserver, so the master picks the tserver polling it.
   string sys_catalog_poller_ts_uuid = 3;
+  // The streams that are polled, and whose entry this master leader has not been able to compute
+  // yet. A tserver keeps the entry it has for them.
+  repeated string unloaded_stream_ids = 4;
 }
 
 // NOTE: Deprecated
