@@ -125,6 +125,11 @@ public abstract class BasePgSubscriptionApplyBatchTest extends BasePgSubscriptio
     exec(pubConn, "CREATE TABLE gate (id INT PRIMARY KEY)");
     exec(pubConn, "ALTER TABLE gate REPLICA IDENTITY DEFAULT");
     exec(subConn, "CREATE TABLE gate (id INT PRIMARY KEY)");
+    createGateTrigger();
+  }
+
+  /** The subscriber's trigger of createGate, for a gate table that exists. */
+  protected void createGateTrigger() throws Exception {
     exec(subConn, "CREATE FUNCTION gate_wait() RETURNS trigger LANGUAGE plpgsql AS $$ "
                   + "BEGIN IF NEW.id > 0 THEN "
                   + "PERFORM count(*) FROM public.gate; "
