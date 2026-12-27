@@ -400,8 +400,8 @@ public class TestPgReplicationSlotTruncate extends BasePgSQLTest {
     }
   }
 
-  // The client has nothing to acknowledge for a TRUNCATE that is not published, so the walsender must
-  // do it. Otherwise the slot keeps history for as long as the published tables are idle.
+  // The client has nothing to acknowledge for a TRUNCATE that is not published, so the walsender
+  // must do it. Otherwise the slot keeps history for as long as the published tables are idle.
   @Test
   public void testUnpublishedTruncatesDoNotHoldSlot() throws Exception {
     for (HostAndPort tserver : miniCluster.getTabletServers().keySet()) {
@@ -571,16 +571,31 @@ public class TestPgReplicationSlotTruncate extends BasePgSQLTest {
 
   @Test
   public void testHashRangeSlots() throws Exception {
-    // Such a slot needs a publication of a single table.
-    execute("CREATE PUBLICATION pub FOR TABLE done");
-    createSlot(SLOT);
+    // Such a slot needs a publication of a single table. Every range has a tablet, so it gets some
+    // of the 100 rows. TRUNCATE goes back to the default of one tablet per tserver, also 3.
+    execute(
+        "DROP TABLE done",
+        "CREATE TABLE done (a int PRIMARY KEY) SPLIT INTO 3 TABLETS",
+        "CREATE PUBLICATION pub FOR TABLE done");
+    List<String> ranges = Arrays.asList("0,21845", "21845,43690", "43690,65536");
+    for (int i = 0; i < ranges.size(); i++) {
+      createSlot(SLOT + i);
+    }
     execute(
         "TRUNCATE done",
+        "INSERT INTO done SELECT generate_series(1, 100)",
+        "TRUNCATE done",
+        // A table rewrite. The table is empty, since a rewrite also sends the rows that it copies.
+        "ALTER TABLE done ADD COLUMN b float DEFAULT random()",
         "INSERT INTO done SELECT generate_series(1, 100)");
-    // Slots for the other ranges do not read the catalog changes, so they send neither the
-    // TRUNCATE nor the rows after it.
-    try (SlotReader reader = new SlotReader(SLOT, "pub", "hash_range", "0,32768")) {
-      assertEquals(Arrays.asList("BEGIN", "TRUNCATE done", "COMMIT"), reader.readUntilDone());
+    for (int i = 0; i < ranges.size(); i++) {
+      try (SlotReader reader = new SlotReader(SLOT + i, "pub", "hash_range", ranges.get(i))) {
+        for (int j = 0; j < 2; j++) {
+          List<String> received = reader.readUntilDone();
+          received.removeAll(Arrays.asList("BEGIN", "COMMIT"));
+          assertEquals(ranges.get(i), Arrays.asList("TRUNCATE done"), received);
+        }
+      }
     }
   }
 

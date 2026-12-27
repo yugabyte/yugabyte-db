@@ -29,6 +29,7 @@
 #include "yb/rocksdb/db.h"
 #include "yb/tserver/ts_tablet_manager.h"
 #include "yb/util/flags.h"
+#include "yb/util/logging_test_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_macros.h"
@@ -9131,6 +9132,44 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestUnqualifiedTabletOutsideSlotH
   ASSERT_OK(InitVirtualWAL(stream_id_2, {table.table_id()}, kVWALSessionId2, slot_hash_range_2));
 }
 
+// A slot that streamed a hash range that does not start at 0 with an older version never polled the
+// sys catalog tablet, so its entry can have expired. The slot must still work.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestSysCatalogTabletExpiredForSlotWithHashRange) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_consistent_replication_from_hash_range) = true;
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+  auto table = ASSERT_RESULT(
+      CreateTable(&test_cluster_, test_namespace_name, kTableName, 2 /* num_tablets */));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+
+  CDCStateTableEntry entry(master::kSysCatalogTabletId, stream_id);
+  entry.active_time = 1;
+  auto cdc_state_table = MakeCDCStateTable(test_client());
+  ASSERT_OK(cdc_state_table.UpdateEntries({entry}));
+
+  StringWaiterLogSink log_waiter("The sys catalog tablet is expired for this slot");
+  ASSERT_OK(InitVirtualWAL(
+      stream_id, {table.table_id()}, kVWALSessionId1,
+      std::make_unique<ReplicationSlotHashRange>(32768, 65536)));
+  ASSERT_TRUE(log_waiter.IsEventOccurred());
+
+  constexpr int kNumRows = 100;
+  ASSERT_OK(WriteRowsHelper(0, kNumRows, &test_cluster_, true));
+  size_t num_inserts = 0;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto resp = VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id, kVWALSessionId1));
+        for (const auto& record : resp.cdc_sdk_proto_records()) {
+          num_inserts += record.row_message().op() == RowMessage::INSERT;
+        }
+        return num_inserts > 0;
+      },
+      MonoDelta::FromSeconds(60) * kTimeMultiplier, "Rows of the slot's hash range"));
+  ASSERT_LT(num_inserts, kNumRows);
+}
+
 // A transaction on the system catalog tablet is read a few intents at a time, so a batch can end at
 // a TRUNCATE. None may be lost, repeated or moved, also when the virtual WAL is started again.
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestPgTruncateRecordsAcrossGetChangesBatches) {
@@ -9164,9 +9203,9 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestPgTruncateRecordsAcrossGetCha
     expected.push_back(Format("INSERT $0", i));
     expected.push_back(Format("TRUNCATE 2 tables, cascade: 1, restart identity: $0", i % 2));
   }
-  // Several sizes, so that batches end at different places around the TRUNCATE records. With 1 or 2,
-  // a batch can send only the first write of a transaction. Its write id is 0, which is taken for
-  // the start of the transaction, so the same batch is read again.
+  // Several sizes, so that batches end at different places around the TRUNCATE records. With 1 or
+  // 2, a batch can send only the first write of a transaction. Its write id is 0, which is taken
+  // for the start of the transaction, so the same batch is read again.
   for (int max_intent_records : {10, 11, 12, 13, 14, 15, 1000}) {
     SCOPED_TRACE(Format("Max intent records: $0", max_intent_records));
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_max_stream_intent_records) = max_intent_records;

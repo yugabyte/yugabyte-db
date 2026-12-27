@@ -6618,9 +6618,9 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       .start();
 
     List<PgOutputMessage> result = new ArrayList<PgOutputMessage>();
-    // 12 from first txn, 8 from DDLs, 5 from third txn. With transactional DDL, the TRUNCATE adds 3,
-    // and the DDL of a rewrite is decoded after the rewritten row, so the third txn re-sends the
-    // RELATIONs of t1 and t2.
+    // 12 from first txn, 8 from DDLs, 5 from third txn. With transactional DDL, the TRUNCATE adds
+    // 3, and the DDL of a rewrite is decoded after the rewritten row, so the third txn re-sends
+    // the RELATIONs of t1 and t2.
     result.addAll(receiveMessage(stream, txnDdl ? 30 : 25));
 
     List<PgOutputMessage> expectedResult = new ArrayList<PgOutputMessage>() {

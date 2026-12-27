@@ -186,6 +186,11 @@ std::string CDCSDKVirtualWAL::LastSentGetChangesRequestInfo::ToString() const {
 
 bool CDCSDKVirtualWAL::IsTabletEligibleForVWAL(
     const std::string& tablet_id, const PartitionPB& tablet_partition_pb) {
+  // Every slot needs the catalog changes, whatever its hash range: they carry the TRUNCATE and tell
+  // it that the table was rewritten or altered.
+  if (tablet_id == master::kSysCatalogTabletId) {
+    return true;
+  }
   dockv::Partition tablet_partition;
   dockv::Partition::FromPB(tablet_partition_pb, &tablet_partition);
   const auto tablet_start_hash_range = tablet_partition.GetKeyStartAsHashCode();
@@ -538,6 +543,15 @@ Status CDCSDKVirtualWAL::GetTabletListAndCheckpoint(
 
     // Polling an expired / not-of-interest tablet would render the slot useless.
     if (cdc_service_->CheckTabletExpiredOrNotOfInterest(tablet_info, *entry_opt->active_time)) {
+      // Older versions polled the sys catalog tablet only for the hash range that starts at 0, so
+      // its entry can have expired for slots of other ranges. These go on without it, as before.
+      if (tablet_id == master::kSysCatalogTabletId && slot_hash_range_ &&
+          slot_hash_range_->start_range != 0) {
+        LOG_WITH_PREFIX(WARNING)
+            << "The sys catalog tablet is expired for this slot, so it does not see TRUNCATE, "
+            << "table rewrites and other DDL. Create a new slot to get them.";
+        continue;
+      }
       RETURN_NOT_OK(CheckUnqualifiedEntityCanBeSkipped("tablet", tablet_id));
       continue;
     }
@@ -853,12 +867,6 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
             (IsDmlOnPgCatalogTableForDetectingDDL(record) &&
              (record->row_message().table_id() == pg_namespace_table_id_ ||
               VERIFY_RESULT(GetPublishedTableIdFromPgCatalogRecord(record)))))) {
-        continue;
-      }
-      // Slots that split a table by hash range usually feed one target, so only the first range
-      // sends the TRUNCATE. Today the others do not poll the sys catalog tablet at all.
-      if (record->row_message().op() == RowMessage_Op_TRUNCATE && slot_hash_range_ &&
-          slot_hash_range_->start_range != 0) {
         continue;
       }
     }

@@ -215,7 +215,7 @@ In versions later than v2026.1, a replication slot sends a `Truncate` message fo
 
 - Truncates are recorded only in databases that have a publication. Output plugins that don't use publications, such as `wal2json` and `test_decoding`, don't receive truncates in a database without one.
 - Truncates are recorded only while [transactional DDL](../../../../architecture/transactions/transactional-ddl/) is enabled.
-- When several slots each stream a [range of hash codes](../yugabytedb-connector/#parallel-streaming) of a table, only the slot whose range starts at 0 sends the truncate. The other slots don't send the changes made to the table after it.
+- When several slots each stream a [range of hash codes](../yugabytedb-connector/#parallel-streaming) of a table, every slot sends the truncate. The slots are not synchronized with each other, so if they feed the same target table, a slot that is behind can remove rows that another slot already added after the truncate. In that case, exclude `truncate` from the publications, or let only one consumer apply it when all slots have reached it. The truncated table gets the default number of tablets, so the rows can be distributed differently among the slots afterwards.
 - `TRUNCATE` and table rewrites reset the [replica identity](../key-concepts/#replica-identity) that a slot uses for the table to the cluster default, which is `CHANGE` unless configured otherwise. The PostgreSQL catalog still shows the identity that you set. Tracked in {{<issue 35978>}}. With the default of `CHANGE`:
 
     - A slot that uses an output plugin that doesn't support `CHANGE`, such as `pgoutput`, stops with an error.
