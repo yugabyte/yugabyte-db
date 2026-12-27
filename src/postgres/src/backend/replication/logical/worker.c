@@ -650,11 +650,15 @@ static void on_exit_clear_xact_state(int code, Datum arg);
  */
 #define YB_SUBSCRIPTION_LOCK_ATTEMPTS 3
 
+/* YB: how often yb_ask_publisher_position() asks. */
+#define YB_ASK_POSITION_INTERVAL_MS 200
+
 static void yb_apply_worker_onexit(int code, Datum arg);
 static void yb_acquire_subscription_lock(void);
 static void yb_check_slot_lsn_type(const char *slotname);
 static void yb_send_drain_feedback(XLogRecPtr last_received,
 								   TimestampTz last_recv_timestamp);
+static void yb_ask_publisher_position(XLogRecPtr last_received);
 
 /*
  * Form the origin name for the subscription.
@@ -4336,6 +4340,13 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 				wait_time = Min(wait_time, MySubscription->maxretention);
 		}
 
+		/* YB: an idle publisher would leave the table waiting */
+		if (YbSyncWaitsForPosition())
+		{
+			yb_ask_publisher_position(last_received);
+			wait_time = Min(wait_time, YB_ASK_POSITION_INTERVAL_MS);
+		}
+
 		rc = WaitLatchOrSocket(MyLatch,
 							   WL_SOCKET_READABLE | WL_LATCH_SET |
 							   WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
@@ -6840,4 +6851,21 @@ yb_send_drain_feedback(XLogRecPtr last_received,
 
 	send_feedback(last_received, false, false);
 	last_feedback = last_recv_timestamp;
+}
+
+/*
+ * YB: ask the publisher how far its stream has got.  An idle publisher sends
+ * its position only when asked, or as a keepalive once per half
+ * wal_sender_timeout.
+ */
+static void
+yb_ask_publisher_position(XLogRecPtr last_received)
+{
+	static TimestampTz last_asked = 0;
+	TimestampTz now = GetCurrentTimestamp();
+
+	if (!TimestampDifferenceExceeds(last_asked, now, YB_ASK_POSITION_INTERVAL_MS))
+		return;
+	last_asked = now;
+	send_feedback(last_received, true, true);
 }
