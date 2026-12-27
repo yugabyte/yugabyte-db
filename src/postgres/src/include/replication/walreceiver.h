@@ -506,4 +506,7 @@ extern XLogRecPtr GetWalRcvWriteRecPtr(void);
 extern int	GetReplicationApplyDelay(void);
 extern int	GetReplicationTransferLatency(void);
 
+/* YB declarations */
+extern PGDLLIMPORT bool yb_walrcv_publisher_is_yb;
+
 #endif							/* _WALRECEIVER_H */

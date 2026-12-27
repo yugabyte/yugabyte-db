@@ -14,8 +14,13 @@ package org.yb.pgsql;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Map;
+
+import org.junit.Before;
+import org.yb.client.TestUtils;
+import org.yb.util.BuildTypeUtil;
 
 /**
  * Common cluster configuration and query helpers for the logical replication
@@ -50,7 +55,7 @@ public abstract class BasePgSubscriptionLifecycleTest extends BasePgSQLTest {
     // Subscriptions assume transactional DDL and object locking, which debug
     // builds leave off by default.
     toggleDDLMode(flagMap, false /* useLegacy */);
-    appendToYsqlPgConf(flagMap, "yb_enable_pg_subscription=true");
+    flagMap.put("ysql_yb_enable_pg_subscription", "true");
     // The production default (60s) only slows the takeover and restart waits
     // in the multi-node suite.
     appendToYsqlPgConf(flagMap,
@@ -77,7 +82,26 @@ public abstract class BasePgSubscriptionLifecycleTest extends BasePgSQLTest {
     flagMap.put("TEST_dcheck_for_missing_schema_packing", "false");
     flagMap.put("ysql_yb_enable_advisory_locks", "true");
     flagMap.put("yb_enable_read_committed_isolation", Boolean.toString(enableReadCommitted()));
+    // The masters create the table the subscriber persists origin progress in.
+    flagMap.put("ysql_yb_enable_pg_subscription", "true");
     return flagMap;
+  }
+
+  /**
+   * The master creates the progress table in the background, and until it exists an apply worker's
+   * commits fail and it retries, which a test would see as apply errors and restarts.
+   */
+  @Before
+  public void waitForProgressTable() throws Exception {
+    TestUtils.waitFor(() -> {
+      try (Connection conn = getConnectionBuilder().withDatabase("yb_system").connect();
+           Statement stmt = conn.createStatement()) {
+        stmt.executeQuery("SELECT count(*) FROM pg_yb_replication_origin_progress").close();
+        return true;
+      } catch (SQLException e) {
+        return false;
+      }
+    }, BuildTypeUtil.adjustTimeout(120000), POLL_INTERVAL_MS);
   }
 
   /** CREATE SUBSCRIPTION statement pointing at PUB_DB on tserver 0. */

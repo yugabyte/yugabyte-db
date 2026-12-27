@@ -5368,30 +5368,20 @@ ybNotifsReplicationSlotName(void)
 /*
  * Construct and return the relation object corresponding to the
  * pg_yb_notifications relation. Note that this table is not part of relcache as
- * it belongs to the internal yb_system database. Only the fields required by
- * YBCExecuteInsertForDb() and YBCExecuteDelete() are populated.
+ * it belongs to the internal yb_system database.
  */
 static Relation
 ybNotificationsRel(void)
 {
 	if (!pg_yb_notifications_relation)
 	{
-		MemoryContext oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
+		Oid			reloid;
+		Oid			relfilenode;
 
-		Form_pg_class rel_form = (Form_pg_class) palloc0(CLASS_TUPLE_SIZE);
-
-		ybNotificationsRelInfo(&rel_form->oid, &rel_form->relfilenode);
-		rel_form->relnamespace = PG_PUBLIC_NAMESPACE;
-		rel_form->relkind = RELKIND_RELATION;
-		rel_form->relnatts = YB_NOTIFICATIONS_NATTS;
-
-		pg_yb_notifications_relation = (Relation) palloc0(sizeof(RelationData));
-		pg_yb_notifications_relation->rd_rel = rel_form;
-		pg_yb_notifications_relation->rd_id = rel_form->oid;
-		pg_yb_notifications_relation->rd_att =
-			CreateTupleDesc(YB_NOTIFICATIONS_NATTS, YbNotificationsAtts);
-		pg_yb_notifications_relation->belongs_to_yb_system_db = true;
-		MemoryContextSwitchTo(oldcxt);
+		ybNotificationsRelInfo(&reloid, &relfilenode);
+		pg_yb_notifications_relation =
+			YbBuildYbSystemRelation(reloid, relfilenode, YB_NOTIFICATIONS_NATTS,
+									YbNotificationsAtts);
 	}
 	return pg_yb_notifications_relation;
 }

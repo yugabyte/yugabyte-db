@@ -51,6 +51,9 @@ struct WalReceiverConn
 	bool		logical;
 	/* Buffer for currently read records */
 	char	   *recvBuf;
+
+	/* YB fields */
+	bool		yb_publisher_is_yb; /* logical, to a YugabyteDB publisher */
 };
 
 /* Prototypes for interface functions */
@@ -297,6 +300,26 @@ libpqrcv_connect(const char *conninfo, bool replication, bool logical,
 			goto bad_connection;
 		}
 		PQclear(res);
+	}
+
+	/*
+	 * YB: a YugabyteDB publisher's server_version, which every server reports
+	 * on connect, carries -YB-.  Refuse rather than guess: a YugabyteDB
+	 * publisher taken for PostgreSQL has its positions misread, and that
+	 * failure is silent.
+	 */
+	if (logical)
+	{
+		const char *server_version = PQparameterStatus(conn->streamConn,
+													   "server_version");
+
+		if (server_version == NULL)
+		{
+			*err = pstrdup(_("publisher did not report its server_version"));
+			goto bad_connection;
+		}
+		conn->yb_publisher_is_yb = (strstr(server_version, "-YB-") != NULL);
+		yb_walrcv_publisher_is_yb = conn->yb_publisher_is_yb;
 	}
 
 	conn->logical = logical;
@@ -976,7 +999,14 @@ libpqrcv_create_slot(WalReceiverConn *conn, const char *slotname,
 
 	if (conn->logical)
 	{
-		appendStringInfoString(&cmd, " LOGICAL pgoutput ");
+		/*
+		 * YB: yboutput is pgoutput that also streams REPLICA IDENTITY CHANGE,
+		 * a YugabyteDB table's default, which pgoutput refuses.
+		 */
+		if (conn->yb_publisher_is_yb)
+			appendStringInfoString(&cmd, " LOGICAL yboutput ");
+		else
+			appendStringInfoString(&cmd, " LOGICAL pgoutput ");
 		if (use_new_options_syntax)
 			appendStringInfoChar(&cmd, '(');
 		if (two_phase)
@@ -1028,6 +1058,25 @@ libpqrcv_create_slot(WalReceiverConn *conn, const char *slotname,
 			}
 		}
 
+		/*
+		 * YB: a HYBRID_TIME slot numbers its LSNs by commit hybrid time, so a
+		 * position from one slot means the same on any other slot of the
+		 * publisher, and on every node.  The subscriber's durable progress
+		 * relies on that.  The apply worker refuses any other slot, such as
+		 * one attached with create_slot = false.
+		 *
+		 * TODO: the YB walsender creates SEQUENCE slots unless LSN_TYPE says
+		 * otherwise.  Once HYBRID_TIME is its default, and the two other
+		 * TODOs that depend on the publisher type (the snapshot position
+		 * below, send_feedback) are done, only the output plugin depends on
+		 * publisher detection.  Check first the other clients that create
+		 * slots without naming an LSN type, such as the YB Debezium
+		 * connector.
+		 */
+		if (conn->yb_publisher_is_yb)
+			appendStringInfoString(&cmd, use_new_options_syntax ?
+								   ", LSN_TYPE 'HYBRID_TIME'" : " HYBRID_TIME");
+
 		if (use_new_options_syntax)
 			appendStringInfoChar(&cmd, ')');
 	}
@@ -1068,6 +1117,42 @@ libpqrcv_create_slot(WalReceiverConn *conn, const char *slotname,
 		snapshot = NULL;
 
 	PQclear(res);
+
+	/*
+	 * YB: a YugabyteDB publisher names the snapshot by its hybrid time S, and
+	 * a copy made with it holds every transaction that committed at or before
+	 * S.  On a HYBRID_TIME slot a transaction ends at its commit hybrid time
+	 * + 1, so the copy ends at S + 1, as a transaction committed at S would:
+	 * stream from there.  A table's SYNCDONE position is then at least S + 1,
+	 * so the apply worker's statelsn <= remote_final_lsn never takes a
+	 * transaction at S, which the copy holds; one at S + 1 is not in the
+	 * copy, and the walsender, which skips only commits below the start
+	 * position, sends it.
+	 *
+	 * TODO: the YB walsender reports 0/2 as every slot's consistent point.
+	 * Once it reports S + 1 for a HYBRID_TIME slot, as PG reports the point
+	 * its snapshot is consistent at, this can go.
+	 */
+	if (conn->logical && conn->yb_publisher_is_yb && lsn)
+	{
+		uint64		snapshot_ht = 0;
+
+		if (snapshot != NULL)
+		{
+			char	   *end;
+
+			errno = 0;
+			snapshot_ht = strtou64(snapshot, &end, 10);
+			if (errno != 0 || end == snapshot || *end != '\0')
+				snapshot_ht = 0;
+		}
+		if (snapshot_ht == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROTOCOL_VIOLATION),
+					 errmsg("invalid snapshot name \"%s\" from YugabyteDB publisher for replication slot \"%s\"",
+							snapshot ? snapshot : "", slotname)));
+		*lsn = (XLogRecPtr) snapshot_ht + 1;
+	}
 
 	return snapshot;
 }

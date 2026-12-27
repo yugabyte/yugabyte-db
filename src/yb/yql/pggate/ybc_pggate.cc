@@ -3264,6 +3264,7 @@ YbcStatus YBCPgGetCDCConsistentChanges(
       .aborted_subtxn_sets = nullptr,
       .aborted_subtxn_sets_count = 0,
       .response = nullptr,
+      .safe_time = resp->has_safe_time() ? resp->safe_time() : 0,
   };
   if (!publication_refresh_txn_id.empty()) {
     snprintf(
