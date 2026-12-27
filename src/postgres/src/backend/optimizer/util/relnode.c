@@ -695,11 +695,6 @@ build_grouped_rel(PlannerInfo *root, RelOptInfo *rel)
 	grouped_rel->cheapest_total_path = NULL;
 	grouped_rel->cheapest_parameterized_paths = NIL;
 
-	/*
-	 * YB: clear the path that yb_test_force_parallel recorded for rel as
-	 * well.  Left in the copy, set_cheapest() would make a path of rel the
-	 * cheapest path of grouped_rel.
-	 */
 	grouped_rel->yb_forced_gather_path = NULL;
 
 	/*
