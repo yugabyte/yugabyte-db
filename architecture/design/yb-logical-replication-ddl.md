@@ -99,6 +99,8 @@ these differences, because a logical subscriber stops loudly where an xCluster t
   before the rows are copied. The entry is queued there and not at the end of the DDL, so that the
   subscriber reaches it before the copied rows. See
   [Rewrites and expressions](#rewrites-and-expressions).
+- **More settings are captured**: `array_nulls`, `transform_null_equals` and `xmloption`
+  (`yb_logical_ddl_replication_gucs.def`), which change what the text of a DDL means.
 
 A database that is also an xCluster automatic-mode source or target ignores the setting: xCluster's
 stricter rules win and its queue serves both. ANALYZE is not captured for logical replication.

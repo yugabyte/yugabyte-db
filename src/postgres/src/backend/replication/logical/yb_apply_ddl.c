@@ -183,6 +183,7 @@ static const CommandTag yb_replicated_ddl_tags[] = {
 static const char *const yb_replicated_ddl_gucs[] = {
 #define X(name) name,
 #include "postgres/yb-extensions/yb_xcluster_ddl_replication/xcluster_ddl_replication_gucs.def"
+#include "postgres/yb-extensions/yb_xcluster_ddl_replication/yb_logical_ddl_replication_gucs.def"
 #undef X
 };
 
