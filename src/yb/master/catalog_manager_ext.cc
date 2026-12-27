@@ -45,6 +45,7 @@
 #include "yb/dockv/reader_projection.h"
 
 #include "yb/gutil/casts.h"
+#include "yb/gutil/map-util.h"
 
 #include "yb/master/async_rpc_tasks.h"
 #include "yb/master/async_snapshot_tasks.h"
@@ -3541,7 +3542,6 @@ void CatalogManager::CleanupHiddenTables(
   }
 
   std::vector<TableInfoPtr> expired_tables;
-  std::unordered_set<TableId> expired_table_ids;
   for (auto& table : tables) {
     if (table->IsSecondaryTable()) {
       // Table is colocated or a vector index and still registered with its hosting tablet(s).
@@ -3552,10 +3552,33 @@ void CatalogManager::CleanupHiddenTables(
     if (table->IsHiddenButNotDeleting()) {
       auto tablets_deleted_result = table->AreAllTabletsDeleted();
       if (tablets_deleted_result.ok() && *tablets_deleted_result) {
-        expired_table_ids.insert(table->id());
         expired_tables.push_back(std::move(table));
       }
     }
+  }
+
+  // A table that replaces another one (TRUNCATE or a table rewrite) takes over the replica identity
+  // that a CDCSDK stream has for the replaced table, see GetReplicaIdentityForNewTableOfStream().
+  // Keep the replaced table, which has no tablets any more, until the new one is in the streams. It
+  // stays HIDDEN and not DELETED, so that a new master leader loads it too.
+  if (!expired_tables.empty()) {
+    const auto unprocessed_oids = GetPgTableOidsOfCDCSDKUnprocessedTables();
+    std::erase_if(expired_tables, [&unprocessed_oids](const TableInfoPtr& table) {
+      const auto* oids = FindOrNull(unprocessed_oids, table->namespace_id());
+      if (!oids) {
+        return false;
+      }
+      const auto pg_table_oid = table->GetPgTableOid();
+      if (!pg_table_oid.ok() || !oids->contains(*pg_table_oid)) {
+        return false;
+      }
+      TEST_SYNC_POINT("CatalogManager::CleanupHiddenTables:RetainedForUnprocessedReplacement");
+      return true;
+    });
+  }
+  std::unordered_set<TableId> expired_table_ids;
+  for (const auto& table : expired_tables) {
+    expired_table_ids.insert(table->id());
   }
 
   // Sort the expired tables so we acquire write locks in id order. This is the required lock

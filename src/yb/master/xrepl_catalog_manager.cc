@@ -3010,6 +3010,29 @@ Result<PgReplicaIdentity> CatalogManager::GetReplicaIdentityForNewTableOfStream(
   return VERIFY_RESULT(table.GetSchema()).table_properties().replica_identity();
 }
 
+std::unordered_map<NamespaceId, std::unordered_set<uint32_t>>
+CatalogManager::GetPgTableOidsOfCDCSDKUnprocessedTables() const {
+  std::vector<TableId> table_ids;
+  {
+    SharedLock lock(cdcsdk_unprocessed_table_mutex_);
+    for (const auto& [_, ns_table_ids] : namespace_to_cdcsdk_unprocessed_table_map_) {
+      table_ids.insert(table_ids.end(), ns_table_ids.begin(), ns_table_ids.end());
+    }
+  }
+  std::unordered_map<NamespaceId, std::unordered_set<uint32_t>> pg_table_oids;
+  for (const auto& table_id : table_ids) {
+    const auto table = GetTableInfo(table_id);
+    if (!table) {
+      continue;
+    }
+    const auto pg_table_oid = table->GetPgTableOid();
+    if (pg_table_oid.ok()) {
+      pg_table_oids[table->namespace_id()].insert(*pg_table_oid);
+    }
+  }
+  return pg_table_oids;
+}
+
 bool CatalogManager::CDCSDKStreamTakesNewTable(
     const CDCStreamInfo& stream, const TableInfo& table,
     const std::unordered_set<uint32_t>* stream_pg_table_oids) const {
