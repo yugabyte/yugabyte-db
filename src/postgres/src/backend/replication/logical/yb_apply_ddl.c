@@ -24,7 +24,9 @@
 
 #include "access/xact.h"
 #include "catalog/namespace.h"
+#include "catalog/partition.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_subscription_rel.h"
 #include "catalog/pg_type.h"
 #include "executor/spi.h"
@@ -67,6 +69,9 @@ static bool yb_replaying_ddl = false;
  * change that, and replaying one clears it.
  */
 static bool yb_publishes_all_tables = false;
+
+static List *yb_attached_leaves(Node *stmt);
+static void yb_check_attached_leaves(List *leaves, Oid subid);
 
 static const char *const yb_resume_by_hand_hint =
 	"Make the change on the subscriber by hand, then insert the entry's key into "
@@ -628,6 +633,7 @@ yb_run_replicated_ddl(JsonbContainer *root, const char *query, Oid subid)
 	JsonbContainer *variables = yb_json_container(root, "variables");
 	char	   *schema = yb_json_string(root, "schema");
 	char	   *user = yb_json_string(root, "user");
+	List	   *attached;
 	int			nestlevel;
 
 	raw_list = pg_parse_query(query);
@@ -702,9 +708,11 @@ yb_run_replicated_ddl(JsonbContainer *root, const char *query, Oid subid)
 	ProcessUtility(linitial_node(PlannedStmt, plan_list), query,
 				   false /* readOnlyTree */ , PROCESS_UTILITY_QUERY,
 				   NULL, NULL, None_Receiver, NULL);
+	CommandCounterIncrement();
+	attached = yb_attached_leaves(raw->stmt);
 
 	AtEOXact_GUC(true, nestlevel);
-	CommandCounterIncrement();
+	yb_check_attached_leaves(attached, subid);
 }
 
 /* Another connection: the apply worker's own is busy streaming. */
@@ -726,43 +734,64 @@ yb_connect_publisher(void)
 }
 
 /*
- * Whether the publisher sends the rows of a table from its creation on.  A
- * table that only a later ALTER PUBLICATION ... ADD TABLE publishes does not
- * count: the rows it has by then have to be copied, which following that
- * statement does.  The publisher answers as of now, so it may already list it.
+ * Whether the publisher sends the rows of a table that this DDL created or
+ * attached as a partition.  A table that only a later ALTER PUBLICATION ... ADD
+ * TABLE publishes does not count: the rows it has by then have to be copied,
+ * which following that statement does.
+ *
+ * The publisher answers as of now, when the table may have been detached, moved
+ * or dropped again.  So ask about the tables it is a partition of here, and not
+ * about the table itself.
  */
 static bool
-yb_published_from_creation(const char *nspname, const char *relname)
+yb_published_from_creation(Oid relid, bool subscribed)
 {
 	Oid			row[3] = {BOOLOID, BOOLOID, BOOLOID};
+	char	   *nspname = get_namespace_name(get_rel_namespace(relid));
+	char	   *relname = get_rel_name(relid);
+	List	   *ancestors = NIL;
+	ListCell   *lc;
 	WalReceiverConn *wrconn;
 	WalRcvExecResult *res;
 	StringInfoData pubs;
+	StringInfoData parents;
 	StringInfoData cmd;
 	TupleTableSlot *slot;
 	bool		isnull;
-	bool		published;
-	bool		listed;
+	bool		by_parent;
+	bool		by_name;
 
 	if (yb_publishes_all_tables)
 		return true;
+
+	if (get_rel_relispartition(relid))
+		ancestors = get_partition_ancestors(relid);
+	initStringInfo(&parents);
+	foreach(lc, ancestors)
+	{
+		Oid			parent = lfirst_oid(lc);
+
+		appendStringInfo(&parents,
+						 " OR EXISTS (SELECT FROM t WHERE nspname = %s AND relname = %s)",
+						 quote_literal_cstr(get_namespace_name(get_rel_namespace(parent))),
+						 quote_literal_cstr(get_rel_name(parent)));
+	}
 
 	initStringInfo(&pubs);
 	GetPublicationsStr(MySubscription->publications, &pubs, true);
 	initStringInfo(&cmd);
 	appendStringInfo(&cmd,
-					 "SELECT coalesce((SELECT bool_or(puballtables) FROM pg_catalog.pg_publication"
-					 " WHERE pubname IN (%s)), false),"
-					 " EXISTS (SELECT FROM pg_catalog.pg_publication_tables"
-					 " WHERE pubname IN (%s) AND schemaname = %s AND tablename = %s),"
-					 " EXISTS (SELECT FROM pg_catalog.pg_publication_rel pr"
-					 " JOIN pg_catalog.pg_publication p ON p.oid = pr.prpubid"
+					 "WITH p AS (SELECT oid, puballtables FROM pg_catalog.pg_publication"
+					 " WHERE pubname IN (%s)),"
+					 " t AS (SELECT n.nspname, c.relname FROM p"
+					 " JOIN pg_catalog.pg_publication_rel pr ON pr.prpubid = p.oid"
 					 " JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid"
-					 " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
-					 " WHERE p.pubname IN (%s) AND n.nspname = %s AND c.relname = %s)",
-					 pubs.data, pubs.data, quote_literal_cstr(nspname),
-					 quote_literal_cstr(relname), pubs.data,
-					 quote_literal_cstr(nspname), quote_literal_cstr(relname));
+					 " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace)"
+					 " SELECT coalesce((SELECT bool_or(puballtables) FROM p), false),"
+					 " false%s,"
+					 " EXISTS (SELECT FROM t WHERE nspname = %s AND relname = %s)",
+					 pubs.data, parents.data, quote_literal_cstr(nspname),
+					 quote_literal_cstr(relname));
 
 	wrconn = yb_connect_publisher();
 	res = walrcv_exec(wrconn, cmd.data, lengthof(row), row);
@@ -775,24 +804,27 @@ yb_published_from_creation(const char *nspname, const char *relname)
 	if (!tuplestore_gettupleslot(res->tuplestore, true, false, slot))
 		elog(ERROR, "the publisher returned no row");
 	yb_publishes_all_tables = DatumGetBool(slot_getattr(slot, 1, &isnull));
-	published = DatumGetBool(slot_getattr(slot, 2, &isnull));
-	listed = DatumGetBool(slot_getattr(slot, 3, &isnull));
+	by_parent = DatumGetBool(slot_getattr(slot, 2, &isnull));
+	by_name = DatumGetBool(slot_getattr(slot, 3, &isnull));
 	ExecDropSingleTupleTableSlot(slot);
 	walrcv_clear_result(res);
 	walrcv_disconnect(wrconn);
 
 	if (yb_publishes_all_tables)
 		return true;
-	if (!published || listed)
+	if (!by_parent)
 		return false;
 
-	/* Published through its schema or its partitioned table. */
+	/* It was published before it was attached. */
+	if (subscribed && by_name)
+		return true;
+
 	if (yb_walrcv_publisher_is_yb)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("the publisher does not send the rows of table \"%s.%s\"",
 						nspname, relname),
-				 errdetail("It joined a publication through its schema or its partitioned table."),
+				 errdetail("It joined a publication through its partitioned table."),
 				 errhint("Run the statement on the subscriber by hand, insert the entry's key into %s.%s, and add the table to the publication by name.",
 						 YB_XCLUSTER_DDL_REPLICATION_NAME,
 						 YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME)));
@@ -837,10 +869,61 @@ yb_subscribe_new_tables(JsonbContainer *root, Oid subid)
 		/* The map also lists rewritten and truncated tables. */
 		if (!OidIsValid(relid) || get_rel_relkind(relid) != RELKIND_RELATION ||
 			GetSubscriptionRelState(subid, relid, &statelsn) != SUBREL_STATE_UNKNOWN ||
-			!yb_published_from_creation(nspname, relname))
+			!yb_published_from_creation(relid, false))
 			continue;
 		AddSubscriptionRelState(subid, relid, SUBREL_STATE_READY,
 								InvalidXLogRecPtr, true);
+	}
+}
+
+/* The tables that hold the rows of the partitions a statement attaches. */
+static List *
+yb_attached_leaves(Node *stmt)
+{
+	List	   *leaves = NIL;
+	ListCell   *lc;
+
+	if (!IsA(stmt, AlterTableStmt) ||
+		((AlterTableStmt *) stmt)->objtype != OBJECT_TABLE)
+		return NIL;
+	foreach(lc, ((AlterTableStmt *) stmt)->cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+		Oid			relid;
+		ListCell   *lc2;
+
+		if (cmd->subtype != AT_AttachPartition)
+			continue;
+		/* Under IF EXISTS neither table has to exist. */
+		relid = RangeVarGetRelid(castNode(PartitionCmd, cmd->def)->name,
+								 NoLock, true);
+		if (!OidIsValid(relid))
+			continue;
+		foreach(lc2, find_all_inheritors(relid, NoLock, NULL))
+		{
+			if (get_rel_relkind(lfirst_oid(lc2)) == RELKIND_RELATION)
+				leaves = lappend_oid(leaves, lfirst_oid(lc2));
+		}
+	}
+	return leaves;
+}
+
+/*
+ * Stops the subscriber if a partition was attached to a table that is published
+ * by name: a YugabyteDB publisher does not send its rows (#40512).
+ */
+static void
+yb_check_attached_leaves(List *leaves, Oid subid)
+{
+	ListCell   *lc;
+
+	foreach(lc, leaves)
+	{
+		Oid			relid = lfirst_oid(lc);
+		XLogRecPtr	statelsn;
+
+		(void) yb_published_from_creation(relid,
+										  GetSubscriptionRelState(subid, relid, &statelsn) != SUBREL_STATE_UNKNOWN);
 	}
 }
 

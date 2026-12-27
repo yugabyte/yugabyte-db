@@ -113,24 +113,43 @@ public class TestPgSubscriptionDdlCasesTables extends BasePgSubscriptionDdlCases
   @Test
   public void testNarrowPublications() throws Exception {
     String[] both = {"CREATE SCHEMA c", "CREATE TABLE c.t (id INT PRIMARY KEY, a INT)"};
-    String createLeaf = "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)";
-    DdlCase leaf = ddl("add a leaf to a published partitioned table").publication(
-        "FOR TABLE c.p", "CREATE SCHEMA c",
+    String[] partitioned = {
+        "CREATE SCHEMA c",
         "CREATE TABLE c.p (id INT, k INT, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)",
-        "CREATE TABLE c.p1 PARTITION OF c.p FOR VALUES FROM (0) TO (10)").run(
-        "INSERT INTO p VALUES (1, 1)", createLeaf, "INSERT INTO p VALUES (2, 11)",
-        "ALTER PUBLICATION pub ADD TABLE p2", "INSERT INTO p VALUES (3, 12)");
-    if (mode.equals(LIVE)) {
-      // In a backlog the publisher already lists the leaf by name when the DDL is replayed.
-      leaf.stops("does not send the rows of table \"c.p2\"", createLeaf);
-    }
+        "CREATE TABLE c.p1 PARTITION OF c.p FOR VALUES FROM (0) TO (10)"};
+    String createA = "CREATE TABLE a (id INT, k INT, PRIMARY KEY (id, k))";
+    String createLeaf = "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)";
+    String attachLeaf = "ALTER TABLE p ATTACH PARTITION a FOR VALUES FROM (10) TO (20)";
     runCases(
         ddl("create, insert, then add to the publication").publication("FOR TABLE c.t", both).run(
             "CREATE TABLE n (id INT PRIMARY KEY)", "INSERT INTO n VALUES (1)",
             "ALTER PUBLICATION pub ADD TABLE n", "INSERT INTO n VALUES (2)"),
         ddl("create, never add to the publication").publication("FOR TABLE c.t", both).run(
             "CREATE TABLE n (id INT PRIMARY KEY)", "INSERT INTO t VALUES (1, 1)"),
-        leaf,
+        ddl("add a leaf to a published partitioned table").publication(
+            "FOR TABLE c.p", partitioned).run(
+            "INSERT INTO p VALUES (1, 1)", createLeaf, "INSERT INTO p VALUES (2, 11)",
+            "ALTER PUBLICATION pub ADD TABLE p2", "INSERT INTO p VALUES (3, 12)").stops(
+            "does not send the rows of table \"c.p2\"", createLeaf),
+        ddl("attach a leaf to a published partitioned table").publication(
+            "FOR TABLE c.p", partitioned).run(
+            createA, "INSERT INTO a VALUES (1, 11)", attachLeaf, "INSERT INTO p VALUES (2, 12)",
+            "ALTER PUBLICATION pub ADD TABLE a", "INSERT INTO p VALUES (3, 13)").stops(
+            "does not send the rows of table \"c.a\"", attachLeaf),
+        // The publisher answers as of now, when the partition is no longer one.
+        ddl("add and detach a leaf while disabled").publication(
+            "FOR TABLE c.p", partitioned).lagging().run(
+            createLeaf, "INSERT INTO p VALUES (2, 11)", "ALTER TABLE p DETACH PARTITION p2").stops(
+            "does not send the rows of table \"c.p2\""),
+        ddl("attach and detach a leaf while disabled").publication(
+            "FOR TABLE c.p", partitioned).lagging().run(
+            createA, attachLeaf, "INSERT INTO p VALUES (2, 12)",
+            "ALTER TABLE p DETACH PARTITION a").stops(
+            "does not send the rows of table \"c.a\""),
+        ddl("attach a leaf that is published by itself").publication(
+            "FOR TABLE c.p, c.a", "CREATE SCHEMA c", partitioned[1], partitioned[2],
+            "CREATE TABLE c.a (id INT, k INT, PRIMARY KEY (id, k))").run(
+            "INSERT INTO a VALUES (1, 11)", attachLeaf, "INSERT INTO p VALUES (2, 12)"),
         ddl("drop a table from the publication and add it again").publication(
             "FOR TABLE c.t", both).run(
             "INSERT INTO t VALUES (1, 1)", "ALTER PUBLICATION pub DROP TABLE t",
