@@ -34,6 +34,7 @@
 #include "replication/yb_decode.h"
 #include "replication/yb_virtual_wal_client.h"
 #include "utils/catcache.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
@@ -60,6 +61,10 @@ static bool YbDmlHistoricalReadParams(const YbVirtualWalRecord *yb_record,
 									  const char **txn_id);
 static void YbStoreDmlHistoricalReadContext(ReorderBufferChange *change,
 											const YbVirtualWalRecord *yb_record);
+
+static bool YbIsDdlQueueRecord(const YbVirtualWalRecord *yb_record);
+static void YbDecodeDdlQueueEntry(LogicalDecodingContext *ctx,
+								  XLogReaderState *record);
 
 static void YBLogTupleDescIfRequested(const YbVirtualWalRecord *yb_record,
 									  TupleDesc tupdesc);
@@ -128,6 +133,8 @@ YBLogicalDecodingProcessRecord(LogicalDecodingContext *ctx,
 		case YB_PG_ROW_MESSAGE_ACTION_INSERT:
 			{
 				YBDecodeInsert(ctx, record);
+				if (YbIsDdlQueueRecord(record->yb_virtual_wal_record))
+					YbDecodeDdlQueueEntry(ctx, record);
 				break;
 			}
 
@@ -197,9 +204,49 @@ YBDecodeDDL(LogicalDecodingContext *ctx, XLogReaderState *record)
 	change->action = YB_REORDER_BUFFER_CHANGE_DDL;
 	change->origin_id = yb_record->xrepl_origin_id;
 	change->data.yb_ddl.table_oid = yb_record->table_oid;
+	change->data.yb_ddl.is_queue_entry = false;
 
 	ReorderBufferProcessXid(ctx->reorder, yb_record->xid,
 							ctx->reader->ReadRecPtr);
+	ReorderBufferQueueChange(ctx->reorder, yb_record->xid,
+							 ctx->reader->ReadRecPtr, change,
+							 false /* toast_insert */ );
+
+	/* Remember to invalidate caches before reorder-buffer replay. */
+	ctx->yb_inval_catalog_on_decode_commit = true;
+}
+
+static bool
+YbIsDdlQueueRecord(const YbVirtualWalRecord *yb_record)
+{
+	char	   *relname;
+	char	   *nspname;
+
+	if (!yb_publish_ddl_queue || !yb_enable_replication_slot_transactional_ddl)
+		return false;
+	relname = get_rel_name(yb_record->table_oid);
+	if (relname == NULL || strcmp(relname, YB_XCLUSTER_DDL_QUEUE_TABLE_NAME) != 0)
+		return false;
+	nspname = get_namespace_name(get_rel_namespace(yb_record->table_oid));
+	return nspname != NULL &&
+		strcmp(nspname, YB_XCLUSTER_DDL_REPLICATION_NAME) == 0;
+}
+
+/*
+ * Queue a marker after a row of the DDL queue, so that replay reads the catalog
+ * anew from here on.  A DDL that touches no table has no DDL record: after
+ * ALTER TYPE ... RENAME VALUE, rows would still be sent with the old label.
+ */
+static void
+YbDecodeDdlQueueEntry(LogicalDecodingContext *ctx, XLogReaderState *record)
+{
+	const YbVirtualWalRecord *yb_record = record->yb_virtual_wal_record;
+	ReorderBufferChange *change = ReorderBufferAllocChange(ctx->reorder);
+
+	change->action = YB_REORDER_BUFFER_CHANGE_DDL;
+	change->origin_id = yb_record->xrepl_origin_id;
+	change->data.yb_ddl.table_oid = yb_record->table_oid;
+	change->data.yb_ddl.is_queue_entry = true;
 	ReorderBufferQueueChange(ctx->reorder, yb_record->xid,
 							 ctx->reader->ReadRecPtr, change,
 							 false /* toast_insert */ );

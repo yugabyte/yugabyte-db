@@ -185,6 +185,7 @@ typedef struct ReorderBufferChange
 		struct
 		{
 			Oid			table_oid;
+			bool		is_queue_entry; /* for a row of the DDL queue */
 		}			yb_ddl;
 	}			data;
 
