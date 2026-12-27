@@ -902,6 +902,20 @@ PushAnalyzedRelation(JsonbInState *state, Oid relid)
 	return psprintf("ANALYZE %s", quote_qualified_identifier(nspname, relname));
 }
 
+void
+PushTableToCreate(JsonbInState *state, char *nspname, char *relname)
+{
+	AddJsonKey(state, "new_rel_map");
+	(void) pushJsonbValue(state, WJB_BEGIN_ARRAY, NULL);
+	(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
+	AddStringJsonEntry(state, "rel_name", relname);
+	AddStringJsonEntry(state, "rel_namespace", nspname);
+	(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
+	(void) pushJsonbValue(state, WJB_END_ARRAY, NULL);
+
+	PushVariableMap(state);
+}
+
 bool
 ProcessSourceEventTriggerDDLCommands(JsonbInState *state)
 {

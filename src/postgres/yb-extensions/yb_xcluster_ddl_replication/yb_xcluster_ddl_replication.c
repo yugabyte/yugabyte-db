@@ -85,7 +85,10 @@ static bool logical_replication_capture = false;
  */
 static char *unsupported_ddl_reason = NULL;
 
-/* The current DDL was queued before its end, by HandleSourceTableRewrite. */
+/*
+ * The current DDL was queued before its end, by HandleSourceTableRewrite or
+ * QueueCreateTableAs.
+ */
 static bool ddl_queued_early = false;
 
 /*
@@ -905,6 +908,52 @@ CheckAlterTableExpressions(AlterTableStmt *stmt)
 	relation_close(rel, AccessShareLock);
 }
 
+/*
+ * CREATE TABLE AS and SELECT INTO write the rows before the DDL ends.  The
+ * subscriber runs the statement without its data and gets the rows from the
+ * stream, so the entry has to come before them.
+ */
+static void
+QueueCreateTableAs(CommandTag tag, CreateTableAsStmt *stmt)
+{
+	RangeVar   *rel = stmt->into->rel;
+	MemoryContext context_new,
+				context_old;
+	Oid			save_userid;
+	int			save_sec_context;
+
+	if (stmt->objtype != OBJECT_TABLE || stmt->into->skipData ||
+		rel->relpersistence == RELPERSISTENCE_TEMP)
+		return;
+
+	Oid			nspid = RangeVarGetCreationNamespace(rel);
+
+	/* It fails, or IF NOT EXISTS makes it do nothing. */
+	if (isAnyTempNamespace(nspid) ||
+		OidIsValid(get_relname_relid(rel->relname, nspid)))
+		return;
+
+	INIT_MEM_CONTEXT_AND_SPI_CONNECT("yb_xcluster_ddl_replication.QueueCreateTableAs context");
+
+	if (CreateTableAsStmtUsesTempRelation(stmt))
+	{
+		RecordUnsupportedDdl("the statement uses both temporary and permanent objects");
+		QueueUnsupportedDdl(tag, save_userid);
+	}
+	else
+	{
+		JsonbInState istate = {0};
+		JsonbInState *state = &istate;
+
+		BeginQueueEntry(state, tag, save_userid);
+		PushTableToCreate(state, get_namespace_name(nspid), rel->relname);
+		InsertQueueEntry(state);
+	}
+	ddl_queued_early = true;
+
+	CLOSE_MEM_CONTEXT_AND_SPI;
+}
+
 void
 HandleSourceDDLStart(EventTriggerData *trig_data)
 {
@@ -933,6 +982,8 @@ HandleSourceDDLStart(EventTriggerData *trig_data)
 	}
 	else if (parsetree != NULL && IsA(parsetree, AlterTableStmt))
 		CheckAlterTableExpressions((AlterTableStmt *) parsetree);
+	else if (parsetree != NULL && IsA(parsetree, CreateTableAsStmt))
+		QueueCreateTableAs(trig_data->tag, (CreateTableAsStmt *) parsetree);
 }
 
 /*
