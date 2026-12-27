@@ -40,6 +40,7 @@
 #include "yb/yql/pggate/pg_callbacks.h"
 #include "yb/yql/pggate/pg_gate_fwd.h"
 #include "yb/yql/pggate/pg_setup_perform_options_accessor_tag.h"
+#include "yb/yql/pggate/pg_session_knowledge.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
 
@@ -137,6 +138,14 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
       SkipReadTimeOptions skip_read_time_options = SkipReadTimeOptions::kFalse,
       IsCatalogSnapshot is_catalog_snapshot = IsCatalogSnapshot::kFalse);
 
+  // What the session will know after it executed the request that SetupPerformOptions was called for.
+  // Pass it to ConfirmSessionKnowledge after a successful response. Not for a request that the
+  // session can answer without executing the commands.
+  std::optional<SessionKnowledge> TakeKnowledgeAfterRequest() {
+    return std::exchange(knowledge_after_request_, std::nullopt);
+  }
+  void ConfirmSessionKnowledge(const std::optional<SessionKnowledge>& knowledge);
+
   double GetTransactionPriority() const;
   YbcTxnPriorityRequirement GetTransactionPriorityType() const;
 
@@ -227,11 +236,16 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
 
   tserver::ReadTimeSource GetReadTimeSource(
       IsCatalogSnapshot is_catalog_snapshot, std::optional<ReadTimeAction> read_time_action) const;
+  // Names the transaction and read point of the request, and adds a command for each thing that the
+  // session does not know yet.
   Status AddSessionCommands(
       tserver::PgPerformOptionsPB& options,
       NonTransactionalWrites ops_has_non_transactional_writes,
       std::optional<ReadTimeAction> read_time_action, SkipReadTimeOptions skip_read_time_options,
-      IsCatalogSnapshot is_catalog_snapshot) const;
+      IsCatalogSnapshot is_catalog_snapshot);
+
+  // The session forgets its transaction, for example at the end.
+  void ForgetSessionKnowledge();
 
   Status ExitSeparateDdlTxnMode(const std::optional<PgDdlCommitInfo>& commit_info);
 
@@ -253,6 +267,10 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   bool has_writes_ = false;
 
   std::optional<YbcReadPointHandle> catalog_read_point_;
+
+  // What the session knows for sure, and what it will know after the last request was executed.
+  SessionKnowledge session_knowledge_;
+  std::optional<SessionKnowledge> knowledge_after_request_;
   // The query is retried after a read restart, see PgSessionCommandPB::UseReadPointPB.
   bool is_read_restart_retry_ = false;
   bool in_txn_blk_ = false;

@@ -13,12 +13,15 @@
 
 #pragma once
 
+#include <optional>
+
 #include "yb/common/common_fwd.h"
 #include "yb/common/hybrid_time.h"
 
 #include "yb/util/status_fwd.h"
 
 #include "yb/yql/pggate/pg_client.h"
+#include "yb/yql/pggate/pg_session_knowledge.h"
 
 namespace yb::pggate {
 
@@ -32,7 +35,9 @@ class PerformFuture {
   };
 
   PerformFuture() = default;
-  PerformFuture(PerformResultFuture&& future, PgObjectIds&& relations);
+  PerformFuture(
+      PerformResultFuture&& future, PgObjectIds&& relations,
+      std::optional<SessionKnowledge> knowledge_after_request);
   PerformFuture(PerformFuture&&) = default;
   PerformFuture& operator=(PerformFuture&&) = default;
   ~PerformFuture();
@@ -44,6 +49,7 @@ class PerformFuture {
  private:
   PerformResultFuture future_;
   PgObjectIds relations_;
+  std::optional<SessionKnowledge> knowledge_after_request_;
 };
 
 } // namespace yb::pggate

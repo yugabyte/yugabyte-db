@@ -4323,8 +4323,6 @@ class PgClientSession::Impl {
     } else {
       DCHECK(kind == PgClientSessionKind::kPlain);
       EnsureSession(kind, deadline, arena);
-      RSTATUS_DCHECK(
-          !options.commands().empty(), InvalidArgument, "Request does not name its transaction");
       RETURN_NOT_OK(ExecuteSessionCommands(options, deadline, in_txn_limit, locality));
     }
 
@@ -4368,17 +4366,39 @@ class PgClientSession::Impl {
       const OptionsPB& options, CoarseTimePoint deadline, HybridTime in_txn_limit,
       TransactionFullLocality locality) {
     auto& data = GetSessionData(PgClientSessionKind::kPlain);
+    auto started_distributed_txn = false;
+    auto used_read_point = false;
     for (const auto& command : options.commands()) {
+      TEST_SYNC_POINT("PgClientSession::ExecuteSessionCommand");
       if (command.has_begin_transaction()) {
         RETURN_NOT_OK(BeginTransaction(command.begin_transaction(), deadline));
       } else if (command.has_use_read_point()) {
+        used_read_point = true;
         RETURN_NOT_OK(UseReadPoint(command.use_read_point(), options, deadline));
       } else if (command.has_start_distributed_transaction()) {
+        started_distributed_txn = true;
         RETURN_NOT_OK(StartDistributedTransaction(
             command.start_distributed_transaction(), options, deadline, locality));
       } else {
         return STATUS(NotSupported, "Unknown session command");
       }
+    }
+
+    const auto open_txn = txn_ended_ ? 0 : txn_serial_no_;
+    SCHECK_EQ(
+        options.txn_serial_no(), open_txn, IllegalState,
+        "Request names another transaction than the open one");
+    const auto isolation = static_cast<IsolationLevel>(options.isolation());
+    if (isolation != IsolationLevel::NON_TRANSACTIONAL && !started_distributed_txn) {
+      SCHECK(data.transaction, IllegalState, "Request needs a distributed transaction");
+      RETURN_NOT_OK(
+          ContinuePlainTransaction(*data.transaction, isolation, options, deadline, locality));
+    }
+    if (const auto read_point = options.read_time_options().read_time_serial_no();
+        read_point != kInvalidReadTimeSerialNo && !used_read_point) {
+      RETURN_NOT_OK(UseKnownReadPoint(read_point));
+      RETURN_NOT_OK(UpdateReadPointForXClusterConsistentReads(
+          options, deadline, data.session->read_point()));
     }
     data.session->SetForceConsistentRead(client::ForceConsistentRead(!data.transaction));
     if (in_txn_limit) {
@@ -4421,23 +4441,27 @@ class PgClientSession::Impl {
     return Status::OK();
   }
 
+  Status UseKnownReadPoint(uint64_t number) {
+    SCHECK(
+        TakeReadTimePickedByTablet(), IllegalState,
+        "The read time is not known until the response to the previous request");
+    if (number != read_time_serial_no_) {
+      SwitchReadPoint(number);
+    }
+    return Status::OK();
+  }
+
   template <class UseReadPointPB, class OptionsPB>
   Status UseReadPoint(
       const UseReadPointPB& use, const OptionsPB& options, CoarseTimePoint deadline) {
     auto& session = *Session(PgClientSessionKind::kPlain);
-    if (use.read_time_source() == ReadTimeSource::PICKED_AGAIN_BY_TABLET) {
-      DropReadTimePickedByTablet();
-    } else {
-      SCHECK(
-          TakeReadTimePickedByTablet(), IllegalState,
-          "The read time is not known until the response to the previous request");
-    }
     if (!use.is_read_restart_retry()) {
       restart_limits_.reset();
     }
-    if (use.number() != read_time_serial_no_) {
-      SwitchReadPoint(use.number());
+    if (use.read_time_source() == ReadTimeSource::PICKED_AGAIN_BY_TABLET) {
+      DropReadTimePickedByTablet();
     }
+    RETURN_NOT_OK(UseKnownReadPoint(use.number()));
 
     auto& read_point = *session.read_point();
     const auto has_read_time = static_cast<bool>(read_point.GetReadTime());

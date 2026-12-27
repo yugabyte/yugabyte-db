@@ -1105,9 +1105,15 @@ Result<PerformFuture> PgSession::Perform(BufferableOperations&& ops, PerformOpti
   PgObjectIds relations;
   std::move(ops).MoveTo(operations, relations);
   PublishPendingRpcTableInfo(operations, table_cache_);
+  // The response cache and the session of historical reads do not execute the commands.
+  std::optional<SessionKnowledge> knowledge_after_request;
+  if (!ops_options.use_legacy_catalog_session && !ops_options.cache_options &&
+      !historical_read_context_) {
+    knowledge_after_request = pg_txn_manager_->TakeKnowledgeAfterRequest();
+  }
   return PerformFuture(
       pg_client_.PerformAsync(&options, std::move(operations), metrics_),
-      std::move(relations));
+      std::move(relations), knowledge_after_request);
 }
 
 InsertOnConflictBuffer& PgSession::GetInsertOnConflictBuffer(void* plan) {
@@ -1204,6 +1210,10 @@ void PgSession::SetupPerformOptionsForSeparateDdlTxn(
   options->set_connected_database_oid(pg_txn_manager_->connected_database_oid());
   // The RPC may be what creates the separate DDL transaction.
   options->set_origination_ht(pg_txn_manager_->GetOriginationHt());
+}
+
+void PgSession::ConfirmSessionKnowledge(const std::optional<SessionKnowledge>& knowledge) {
+  pg_txn_manager_->ConfirmSessionKnowledge(knowledge);
 }
 
 void PgSession::SetTransactionHasWrites() {

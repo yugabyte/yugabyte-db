@@ -904,6 +904,12 @@ enum ReadTimeSource {
 // Every request repeats the commands that define what it uses, because an earlier request can fail
 // before the session gets it, and parallel workers can send theirs first. So executing a command
 // again has no effect. A number only names an object.
+// Tells the plain session about something new. Each command is sent once, in front of the operations
+// of the next request. A request that is sent before the response to the previous one repeats its
+// commands, so executing a command again must change nothing.
+//
+// Every request also names its transaction (txn_serial_no) and read point (read_time_serial_no),
+// because parallel workers and their leader use one session at the same time.
 message PgSessionCommandPB {
   // Ends the transaction before it, if Postgres did not end that explicitly.
   message BeginTransactionPB {

@@ -1370,6 +1370,41 @@ class PgExplicitSessionCommandsTest : public PgTxnTest {
 //   a distributed transaction that starts with the same request;
 // - a cursor keeps its read point while later statements use newer ones, and after the transaction;
 // - two SERIALIZABLE transactions must conflict, and a REPEATABLE READ snapshot must not move.
+// The session is told once about a transaction, its DocDB transaction and its read point. Statements
+// that bring nothing new send no command.
+TEST_F_EX(PgTxnTest, SessionCommandsAreSentOnce, PgExplicitSessionCommandsTest) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT i, 0 FROM generate_series(1, 100) i"));
+
+  std::atomic<int> commands{0};
+  auto& sync_point = *SyncPoint::GetInstance();
+  sync_point.SetCallBack("PgClientSession::ExecuteSessionCommand", [&](void*) { ++commands; });
+  sync_point.EnableProcessing();
+
+  const auto run = [&conn](int k) {
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>(Format("SELECT v FROM t WHERE k = $0", k))), 0);
+    ASSERT_OK(conn.ExecuteFormat("UPDATE t SET v = 1 WHERE k = $0", k));
+  };
+  for (const auto isolation :
+       {IsolationLevel::SNAPSHOT_ISOLATION, IsolationLevel::SERIALIZABLE_ISOLATION}) {
+    SCOPED_TRACE(IsolationLevel_Name(isolation));
+    ASSERT_OK(conn.StartTransaction(isolation));
+    // Loads the catalog cache, which uses read points of its own, and begins everything.
+    ASSERT_NO_FATALS(run(1));
+    ASSERT_NO_FATALS(run(2));
+    ASSERT_GT(commands.load(), 0);
+    commands = 0;
+    for (int k = 3; k != 13; ++k) {
+      ASSERT_NO_FATALS(run(k));
+    }
+    ASSERT_EQ(commands.load(), 0);
+    ASSERT_OK(conn.RollbackTransaction());
+  }
+  sync_point.DisableProcessing();
+  sync_point.ClearAllCallBacks();
+}
+
 TEST_F_EX(PgTxnTest, ExplicitSessionCommands, PgExplicitSessionCommandsTest) {
   auto setup_conn = ASSERT_RESULT(Connect());
   ASSERT_OK(setup_conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));

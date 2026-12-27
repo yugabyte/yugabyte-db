@@ -459,6 +459,7 @@ Status PgTxnManager::RestartTransaction(SetupPerformOptionsAccessorTag tag) {
 
 Status PgTxnManager::RestartTransactionForRetry(
     SetupPerformOptionsAccessorTag tag, RetryRequestPB::Kind kind) {
+  ForgetSessionKnowledge();
   tserver::PgPerformOptionsPB options;
   if (kind == RetryRequestPB::DEFAULT) {
     RETURN_NOT_OK(SetupPerformOptions(
@@ -545,6 +546,7 @@ Status PgTxnManager::FinishPlainTransaction(
 // to YbcPgTxnState in yb_xact_state.c.
 void PgTxnManager::ResetSession() {
   ClearHeldObjectLocks();
+  ForgetSessionKnowledge();
   isolation_level_ = IsolationLevel::NON_TRANSACTIONAL;
   priority_.reset();
   has_writes_ = false;
@@ -773,14 +775,20 @@ tserver::ReadTimeSource PgTxnManager::GetReadTimeSource(
 Status PgTxnManager::AddSessionCommands(
     tserver::PgPerformOptionsPB& options, NonTransactionalWrites ops_has_non_transactional_writes,
     std::optional<ReadTimeAction> read_time_action, SkipReadTimeOptions skip_read_time_options,
-    IsCatalogSnapshot is_catalog_snapshot) const {
-  auto& begin = *options.add_commands()->mutable_begin_transaction();
-  if (IsTxnInProgress()) {
-    begin.set_number(txn_state().txn_serial_no);
+    IsCatalogSnapshot is_catalog_snapshot) {
+  auto knowledge = session_knowledge_;
+  const auto txn = IsTxnInProgress() ? txn_state().txn_serial_no : 0;
+  options.set_txn_serial_no(txn);
+  // Each request outside of a transaction is on its own.
+  if (!txn || knowledge.txn != txn) {
+    knowledge = {.generation = knowledge.generation, .txn = txn};
+    auto& begin = *options.add_commands()->mutable_begin_transaction();
+    begin.set_number(txn);
+    begin.set_oldest_read_point(txn_state().oldest_read_point);
   }
-  begin.set_oldest_read_point(txn_state().oldest_read_point);
 
-  if (GetIsolationLevel() != IsolationLevel::NON_TRANSACTIONAL) {
+  if (GetIsolationLevel() != IsolationLevel::NON_TRANSACTIONAL && !knowledge.has_docdb_txn) {
+    knowledge.has_docdb_txn = true;
     auto& start = *options.add_commands()->mutable_start_distributed_transaction();
     start.set_isolation(GetIsolationLevel());
     start.set_priority(priority_.value_or(0));
@@ -802,8 +810,11 @@ Status PgTxnManager::AddSessionCommands(
         fixed_read_time = ReadHybridTime::FromUint64(it->second);
       }
     }
-    auto& use = *options.add_commands()->mutable_use_read_point();
-    use.set_number(GetCurrentReadPoint());
+    const auto read_point = GetCurrentReadPoint();
+    options.mutable_read_time_options()->set_read_time_serial_no(read_point);
+    tserver::PgSessionCommandPB command;
+    auto& use = *command.mutable_use_read_point();
+    use.set_number(read_point);
     if (ShouldResetReadTime(read_time_action)) {
       use.set_read_time_source(tserver::PICKED_AGAIN_BY_TABLET);
     } else if (fixed_read_time) {
@@ -818,8 +829,34 @@ Status PgTxnManager::AddSessionCommands(
       use.set_follower_staleness_ms(static_cast<uint32_t>(txn_state().follower_read_staleness_ms));
     }
     use.set_is_read_restart_retry(is_read_restart_retry_);
+
+    const auto is_for_this_request_only =
+        read_point == 0 || use.read_time_source() == tserver::PICKED_AGAIN_BY_TABLET ||
+        use.read_time_source() == tserver::FIXED_BY_POSTGRES;
+    const auto needs_no_read_time_yet = use.read_time_source() == tserver::PICKED_BY_TABLET;
+    const auto is_known =
+        !is_for_this_request_only && knowledge.read_point == read_point &&
+        knowledge.is_read_restart_retry == is_read_restart_retry_ &&
+        (knowledge.has_read_time || needs_no_read_time_yet);
+    if (!is_known) {
+      *options.add_commands() = std::move(command);
+      knowledge.read_point = is_for_this_request_only ? 0 : read_point;
+      knowledge.has_read_time = !needs_no_read_time_yet;
+      knowledge.is_read_restart_retry = is_read_restart_retry_;
+    }
   }
+  knowledge_after_request_ = knowledge;
   return Status::OK();
+}
+
+void PgTxnManager::ConfirmSessionKnowledge(const std::optional<SessionKnowledge>& knowledge) {
+  if (knowledge && knowledge->generation == session_knowledge_.generation) {
+    session_knowledge_ = *knowledge;
+  }
+}
+
+void PgTxnManager::ForgetSessionKnowledge() {
+  session_knowledge_ = {.generation = session_knowledge_.generation + 1};
 }
 
 Status PgTxnManager::SetupPerformOptions(
@@ -827,6 +864,7 @@ Status PgTxnManager::SetupPerformOptions(
     NonTransactionalWrites ops_has_non_transactional_writes,
     std::optional<ReadTimeAction> read_time_action,
     SkipReadTimeOptions skip_read_time_options, IsCatalogSnapshot is_catalog_snapshot) {
+  knowledge_after_request_.reset();
   const auto& state = txn_state();
   options.set_isolation(GetIsolationLevel());
   options.set_ddl_mode(IsDdlMode());
@@ -1052,8 +1090,13 @@ Status PgTxnManager::AcquireObjectLock(
   RETURN_NOT_OK(SetupPerformOptions(
       tag, options, NonTransactionalWrites::kFalse, /* read_time_action= */ {},
       SkipReadTimeOptions::kTrue));
+  const auto knowledge = TakeKnowledgeAfterRequest();
   RETURN_NOT_OK(client_->AcquireObjectLock(
       &options, lock_id, mode, is_session_lock, tablespace_oid));
+  // A session lock belongs to another transaction, so the session does not execute the commands.
+  if (!is_session_lock) {
+    ConfirmSessionKnowledge(knowledge);
+  }
   // Session locks are released individually, and locks of a separate DDL transaction are released
   // when that transaction ends, so only track transaction locks of the regular transaction.
   if (!is_session_lock && !(IsDdlMode() && !IsDdlModeWithRegularTransactionBlock())) {
