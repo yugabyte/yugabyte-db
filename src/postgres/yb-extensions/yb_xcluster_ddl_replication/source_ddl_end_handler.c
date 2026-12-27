@@ -251,6 +251,14 @@ IsIgnoredDdlCommand(CommandTag command_tag)
 	return false;
 }
 
+static bool
+IsPublicationCommand(CommandTag command_tag)
+{
+	return command_tag == CMDTAG_CREATE_PUBLICATION ||
+		   command_tag == CMDTAG_ALTER_PUBLICATION ||
+		   command_tag == CMDTAG_DROP_PUBLICATION;
+}
+
 bool
 IsPassThroughDdlSupported(const char *command_tag_name)
 {
@@ -1047,7 +1055,15 @@ ProcessSourceEventTriggerDDLCommands(JsonbInState *state)
 		}
 		else if (IsIgnoredDdlCommand(command_tag))
 		{
+			/* A subscriber follows its publications' table lists. */
+			if (IsLogicalReplicationCapture() && IsPublicationCommand(command_tag))
+				should_replicate_ddl = true;
 			continue;
+		}
+		else if (IsLogicalReplicationCapture())
+		{
+			RecordUnsupportedDdl(psprintf("%s is not replicated", command_tag_name));
+			should_replicate_ddl = true;
 		}
 		else
 		{
@@ -1056,7 +1072,9 @@ ProcessSourceEventTriggerDDLCommands(JsonbInState *state)
 		}
 	}
 
-	if (should_replicate_ddl && found_temp)
+	if (should_replicate_ddl && found_temp && IsLogicalReplicationCapture())
+		RecordUnsupportedDdl("the statement uses both temporary and permanent objects");
+	else if (should_replicate_ddl && found_temp)
 	{
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -1206,6 +1224,10 @@ ProcessSourceEventTriggerDroppedObjects(CommandTag tag)
 			case PublicationRelationId:
 			case PublicationRelRelationId:
 			case PublicationNamespaceRelationId:
+				/* A subscriber follows its publications' table lists. */
+				if (IsLogicalReplicationCapture())
+					should_replicate_ddl = true;
+				continue;
 			case SubscriptionRelationId:
 			case SubscriptionRelRelationId:
 				continue;
@@ -1218,6 +1240,13 @@ ProcessSourceEventTriggerDroppedObjects(CommandTag tag)
 					const char *object_name = SPI_GetText(spi_tuple,
 														  SQL_DROP_OBJECT_NAME_COLUMN_ID);
 
+					if (IsLogicalReplicationCapture())
+					{
+						RecordUnsupportedDdl(psprintf("dropping %s is not replicated",
+													  object_type));
+						should_replicate_ddl = true;
+						break;
+					}
 					elog(ERROR,
 						 "unsupported Drop DDL for xCluster replicated DB: %s "
 						 "(class_id: %d), object_name: %s.%s\n%s",
@@ -1227,7 +1256,9 @@ ProcessSourceEventTriggerDroppedObjects(CommandTag tag)
 		}
 	}
 
-	if (found_temp && should_replicate_ddl)
+	if (found_temp && should_replicate_ddl && IsLogicalReplicationCapture())
+		RecordUnsupportedDdl("the statement drops both temporary and permanent objects");
+	else if (found_temp && should_replicate_ddl)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot drop temporary and permanent objects in one command"),

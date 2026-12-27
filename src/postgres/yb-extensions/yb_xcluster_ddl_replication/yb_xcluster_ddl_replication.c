@@ -18,7 +18,9 @@
 
 #include "postgres.h"
 
+#include "access/relation.h"
 #include "access/xact.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_type_d.h"
 #include "commands/event_trigger.h"
 #include "commands/extension.h"
@@ -27,10 +29,16 @@
 #include "extension_util.h"
 #include "json_util.h"
 #include "nodes/queryjumble.h"
+#include "optimizer/optimizer.h"
+#include "parser/parse_expr.h"
+#include "parser/parse_relation.h"
+#include "parser/parse_type.h"
 #include "pg_yb_utils.h"
 #include "source_ddl_end_handler.h"
 #include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
+#include "utils/lsyscache.h"
+#include "utils/rel.h"
 
 PG_MODULE_MAGIC;
 
@@ -62,6 +70,20 @@ static const struct config_enum_entry replication_role_overrides[] = {
  */
 static int	replication_role = XCLUSTER_ROLE_UNAVAILABLE;
 static int	replication_role_override = XCLUSTER_ROLE_UNSPECIFIED;
+
+/*
+ * Capture for logical replication subscribers.  Set by FetchReplicationRole()
+ * when capture_for_logical_replication is on and the database is not in
+ * xCluster automatic mode, whose stricter rules then win.
+ */
+static bool capture_for_logical_replication = false;
+static bool logical_replication_capture = false;
+
+/*
+ * Why the subscriber cannot replay the current DDL, or NULL.  Its queue entry
+ * carries the reason.
+ */
+static char *unsupported_ddl_reason = NULL;
 
 /*
  * Information about the current DDL.
@@ -216,6 +238,17 @@ _PG_init(void)
 							 GUC_YB_CONN_MGR_STICKY,
 							 NULL, NULL, NULL);
 
+	DefineCustomBoolVariable("yb_xcluster_ddl_replication.capture_for_logical_replication",
+							 gettext_noop("Queue DDL for logical replication subscribers."),
+							 gettext_noop("Statements a subscriber cannot replay run anyway and are "
+										  "queued with the reason. Ignored in a database that is "
+										  "in xCluster automatic mode."),
+							 &capture_for_logical_replication,
+							 false,
+							 PGC_SUSET,
+							 GUC_YB_CONN_MGR_STICKY,
+							 NULL, NULL, NULL);
+
 	prev_YBCRecordTempRelationDDL = YBCRecordTempRelationDDL_hook;
 	YBCRecordTempRelationDDL_hook = RecordTempRelationDDL;
 
@@ -240,6 +273,37 @@ FetchReplicationRole()
 				(errcode(ERRCODE_YB_ERROR),
 				 errmsg("unable to fetch replication role")));
 	}
+
+	logical_replication_capture = false;
+	if (capture_for_logical_replication &&
+		replication_role != XCLUSTER_ROLE_AUTOMATIC_SOURCE &&
+		replication_role != XCLUSTER_ROLE_AUTOMATIC_TARGET)
+	{
+		replication_role = XCLUSTER_ROLE_AUTOMATIC_SOURCE;
+		logical_replication_capture = true;
+	}
+}
+
+bool
+IsLogicalReplicationCapture(void)
+{
+	return logical_replication_capture;
+}
+
+/* The first reason found is kept. */
+void
+RecordUnsupportedDdl(const char *reason)
+{
+	if (unsupported_ddl_reason == NULL)
+		unsupported_ddl_reason = MemoryContextStrdup(TopMemoryContext, reason);
+}
+
+static void
+ClearUnsupportedDdl(void)
+{
+	if (unsupported_ddl_reason != NULL)
+		pfree(unsupported_ddl_reason);
+	unsupported_ddl_reason = NULL;
 }
 
 bool
@@ -319,6 +383,18 @@ ValidateExtensionScriptStatement(CommandTag command_tag)
 
 	if (IsPassThroughDdlCommandSupported(command_tag))
 		return;
+
+	/*
+	 * The subscriber replays CREATE EXTENSION and runs the script itself, but
+	 * a table the script creates would not be subscribed.
+	 */
+	if (IsLogicalReplicationCapture())
+	{
+		RecordUnsupportedDdl(psprintf("extension %s runs %s in its script",
+									  extension_name,
+									  GetCommandTagName(command_tag)));
+		return;
+	}
 
 	elog(ERROR,
 		 "Database is replicating DDLs for xCluster. Extension %s is not "
@@ -507,6 +583,8 @@ HandleSourceDDLEnd(EventTriggerData *trig_data)
 	else
 	{
 		yb_should_replicate_ddl |= ProcessSourceEventTriggerDDLCommands(state);
+		if (yb_should_replicate_ddl && unsupported_ddl_reason != NULL)
+			(void) AddStringJsonEntry(state, "unsupported", unsupported_ddl_reason);
 	}
 
 	if (yb_should_replicate_ddl)
@@ -615,11 +693,121 @@ HandleSourceTableRewrite(EventTriggerData *trig_data)
 	CLOSE_MEM_CONTEXT_AND_SPI;
 }
 
+/*
+ * Why an added column's values for existing rows could differ between the
+ * publisher and a subscriber that computes them itself, or NULL.  Any
+ * expression that is not immutable counts, since nothing compares the two.
+ */
+static char *
+AddedColumnReason(ParseState *pstate, ColumnDef *def)
+{
+	bool		has_default = false;
+	ListCell   *lc;
+
+	foreach(lc, def->constraints)
+	{
+		Constraint *con = lfirst_node(Constraint, lc);
+
+		if (con->contype == CONSTR_IDENTITY)
+			return psprintf("added column \"%s\" is an identity column",
+							def->colname);
+		if (con->contype == CONSTR_DEFAULT && con->raw_expr != NULL)
+		{
+			Node	   *expr = transformExpr(pstate, copyObject(con->raw_expr),
+											 EXPR_KIND_COLUMN_DEFAULT);
+
+			has_default = true;
+			if (contain_mutable_functions(expr))
+				return psprintf("the default of added column \"%s\" is not immutable",
+								def->colname);
+		}
+	}
+
+	if (list_length(def->typeName->names) == 1)
+	{
+		const char *typname = strVal(linitial(def->typeName->names));
+
+		if (strcmp(typname, "smallserial") == 0 || strcmp(typname, "serial2") == 0 ||
+			strcmp(typname, "serial") == 0 || strcmp(typname, "serial4") == 0 ||
+			strcmp(typname, "bigserial") == 0 || strcmp(typname, "serial8") == 0)
+			return psprintf("added column \"%s\" is serial", def->colname);
+	}
+
+	/* A domain's default fills the column when the column has none. */
+	if (!has_default)
+	{
+		Node	   *typdefault = get_typdefault(typenameTypeId(pstate, def->typeName));
+
+		if (typdefault != NULL && contain_mutable_functions(typdefault))
+			return psprintf("the default of the type of added column \"%s\" is not immutable",
+							def->colname);
+	}
+	return NULL;
+}
+
+/*
+ * Runs before the ALTER TABLE does, while a USING expression still resolves
+ * against the old column types.  Implicit casts are not checked.
+ */
+static void
+CheckAlterTableExpressions(AlterTableStmt *stmt)
+{
+	Oid			relid = RangeVarGetRelid(stmt->relation, NoLock, true);
+	Relation	rel;
+	ParseState *pstate;
+	ParseNamespaceItem *nsitem;
+	ListCell   *lc;
+
+	/* Not a table, or gone: the statement itself reports that. */
+	if (!OidIsValid(relid) || stmt->objtype != OBJECT_TABLE)
+		return;
+	rel = relation_open(relid, AccessShareLock);
+	if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
+	{
+		relation_close(rel, AccessShareLock);
+		return;
+	}
+
+	pstate = make_parsestate(NULL);
+	nsitem = addRangeTableEntryForRelation(pstate, rel, AccessShareLock, NULL,
+										   false, true);
+	addNSItemToQuery(pstate, nsitem, false, true, true);
+
+	foreach(lc, stmt->cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+		char	   *reason = NULL;
+
+		if (cmd->subtype == AT_AddColumn)
+			reason = AddedColumnReason(pstate, castNode(ColumnDef, cmd->def));
+		else if (cmd->subtype == AT_AlterColumnType &&
+				 castNode(ColumnDef, cmd->def)->raw_default != NULL)
+		{
+			Node	   *expr = transformExpr(pstate,
+											 copyObject(castNode(ColumnDef, cmd->def)->raw_default),
+											 EXPR_KIND_ALTER_COL_TRANSFORM);
+
+			if (contain_mutable_functions(expr))
+				reason = psprintf("the USING expression for column \"%s\" is not immutable",
+								  cmd->name);
+		}
+		if (reason != NULL)
+		{
+			RecordUnsupportedDdl(reason);
+			break;
+		}
+	}
+
+	free_parsestate(pstate);
+	relation_close(rel, AccessShareLock);
+}
+
 void
 HandleSourceDDLStart(EventTriggerData *trig_data)
 {
 	/* By default we don't replicate. */
 	yb_should_replicate_ddl = false;
+	ClearUnsupportedDdl();
 	if (enable_manual_ddl_replication)
 	{
 		/*
@@ -631,6 +819,10 @@ HandleSourceDDLStart(EventTriggerData *trig_data)
 	}
 
 	ClearRewrittenTableOidList();
+
+	if (IsLogicalReplicationCapture() && parsetree != NULL &&
+		IsA(parsetree, AlterTableStmt))
+		CheckAlterTableExpressions((AlterTableStmt *) parsetree);
 }
 
 /*

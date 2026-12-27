@@ -2009,6 +2009,8 @@ yb_is_publishable_relation(Relation rel)
  * Must exclude the same tables as the master
  * (CatalogManager::IsInternalTableToBeExcludedFromCDCSDKStream): a slot fails
  * to stream if it asks for a table that the master left out of its stream.
+ * yb_publish_ddl_queue lets the DDL queue through on both sides, for
+ * subscribers that replay DDL from it.
  */
 static bool
 yb_is_internal_table_to_be_excluded_from_cdc(Oid relid)
@@ -2018,7 +2020,8 @@ yb_is_internal_table_to_be_excluded_from_cdc(Oid relid)
 
 	return relname != NULL && nspname != NULL &&
 		strcmp(nspname, YB_XCLUSTER_DDL_REPLICATION_NAME) == 0 &&
-		(strcmp(relname, YB_XCLUSTER_DDL_QUEUE_TABLE_NAME) == 0 ||
+		((strcmp(relname, YB_XCLUSTER_DDL_QUEUE_TABLE_NAME) == 0 &&
+		  !yb_publish_ddl_queue) ||
 		 strcmp(relname, YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME) == 0);
 }
 

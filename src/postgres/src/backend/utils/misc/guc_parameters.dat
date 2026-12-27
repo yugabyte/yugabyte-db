@@ -5151,6 +5151,14 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_publish_ddl_queue', type => 'bool', context => 'PGC_POSTMASTER', group => 'REPLICATION_SENDING',
+  short_desc => 'Make yb_xcluster_ddl_replication.ddl_queue eligible for replication slots and FOR ALL TABLES publications.',
+  long_desc => 'Set through the ysql_yb_publish_ddl_queue flag, on masters and tservers alike.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_publish_ddl_queue',
+  boot_val => 'false',
+},
+
 { name => 'yb_pushdown_is_not_null', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
   short_desc => 'DEPRECATED: no-op.',
   flags => 'GUC_NOT_IN_SAMPLE | GUC_EXPLAIN',
