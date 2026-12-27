@@ -474,7 +474,8 @@ these differences.
 | Statement | Handling |
 |---|---|
 | `ALTER TABLE` without a rewrite: `ADD/DROP/RENAME COLUMN`, defaults, `NOT NULL`, constraints, `RENAME` | Replayed. |
-| `CREATE INDEX`, `DROP INDEX`, `ALTER INDEX` | Replayed, non-concurrently. |
+| `CREATE INDEX`, `DROP INDEX`, `ALTER INDEX` | Replayed, non-concurrently. An index whose build failed on the publisher never reaches the subscriber, so dropping, renaming or altering an index that is not there does nothing. |
+| `REINDEX` | The subscriber stops: what it repairs is specific to each side. |
 | `CREATE TABLE`, `DROP TABLE` | Replayed; membership as above. |
 | `CREATE TABLE AS`, `SELECT INTO` | Replayed without data. |
 | `TRUNCATE` | Replayed. |
