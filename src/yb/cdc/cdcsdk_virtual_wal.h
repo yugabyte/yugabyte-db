@@ -204,8 +204,14 @@ class CDCSDKVirtualWAL {
 
   std::vector<TabletId> GetTabletsForTable(const TableId& table_id);
 
+  // Removes from tables_to_be_added those for which IsTableGone.
   Status ValidateTablesToBeAddedPresentInStream(
-      const std::unordered_set<TableId>& tables_to_be_added, const CoarseTimePoint deadline);
+      std::unordered_set<TableId>* tables_to_be_added, const CoarseTimePoint deadline);
+
+  // Whether the master says that the table is deleted, so that it can neither join the stream nor
+  // be read. False if the table is only hidden, if its tablets are not running, and if the master
+  // did not answer. Logs a warning when true.
+  bool IsTableGone(const TableId& table_id);
 
   std::string LogPrefix() const;
 
