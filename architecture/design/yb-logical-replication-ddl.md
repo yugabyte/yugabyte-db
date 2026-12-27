@@ -591,6 +591,11 @@ Java classes, one cluster:
 
 - `TestPgSubscriptionDdlReplicationFailures`: retry after a fix, `SKIP`, malformed queue rows, a
   local transaction that holds the table, a refresh before the DDL is replayed, a killed worker.
+- `TestPgSubscriptionDdlCasesTables`, `...Objects`, `...Transactions`: lists of DDL cases, each run
+  live, as a batched backlog and as an unbatched one. After each case the runner compares schema,
+  indexes and rows of both databases, and changes every row once more.
+- `TestPgSubscriptionDdlCasesRandom`: random DDL and DML from concurrent sessions, with and without
+  worker kills. Set `YB_SUB_DDL_SEED` to repeat a run.
 
 The extension's regress suite covers xCluster's capture, which the logical replication setting
 leaves as it was.
