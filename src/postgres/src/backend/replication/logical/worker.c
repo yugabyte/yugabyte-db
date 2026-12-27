@@ -5774,6 +5774,14 @@ start_apply(XLogRecPtr origin_startpos)
 		 */
 		replorigin_xact_clear(true);
 
+		/*
+		 * YB: a SIGTERM cuts off this process's RPCs, which can fail a COMMIT
+		 * with an ERROR before interrupts are next checked.  Exit with the
+		 * FATAL the signal calls for, not counting an apply error.
+		 */
+		if (IsYugaByteEnabled() && ProcDiePending)
+			CHECK_FOR_INTERRUPTS();
+
 		if (MySubscription->disableonerr)
 			DisableSubscriptionAndExit();
 		else
