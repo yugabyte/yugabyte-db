@@ -1524,6 +1524,41 @@ TEST_F(PgReadTimeTest, CheckDeferredReadAfterCommitVisibility) {
   ASSERT_OK(ResetMaxBatchSize(&conn));
 }
 
+// Parallel workers read at the same time, so none of them may leave it to the tablet to pick the
+// read time. The leader does not take part, because it would pick the read time before the workers
+// need it.
+TEST_F(PgReadTimeTest, ReadTimeOfParallelWorkers) {
+  auto conn = ASSERT_RESULT(Connect());
+  constexpr auto kNumRows = 1000;
+  constexpr auto kNumTablets = 3;
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE par_test (k INT, v INT, PRIMARY KEY (k ASC)) SPLIT AT VALUES ((300), (600))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO par_test SELECT i, 0 FROM generate_series(1, $0) i", kNumRows));
+  ASSERT_OK(conn.Execute("ANALYZE par_test"));
+  ASSERT_OK(conn.Execute("SET parallel_leader_participation = off"));
+  ASSERT_OK(conn.Execute("SET max_parallel_workers_per_gather = 2"));
+  ASSERT_OK(conn.Execute("SET yb_parallel_range_rows = 1"));
+  ASSERT_OK(conn.Execute("SET yb_enable_cbo = on"));
+  ASSERT_OK(conn.Execute("SET yb_test_force_parallel = force"));
+
+  const std::string query = "SELECT COUNT(*) FROM par_test";
+  const auto plan = ASSERT_RESULT(conn.FetchAllAsString("EXPLAIN (ANALYZE, COSTS OFF) " + query));
+  ASSERT_STR_CONTAINS(plan, "Workers Launched: 2");
+
+  for (const auto isolation :
+       {IsolationLevel::READ_COMMITTED, IsolationLevel::SNAPSHOT_ISOLATION}) {
+    SCOPED_TRACE(IsolationLevel_Name(isolation));
+    ASSERT_OK(conn.StartTransaction(isolation));
+    // Each tablet picks the read time for the request that splits the table into ranges for the
+    // workers. It is not a read of the query.
+    CheckReadTimePickedOnDocdb([&conn, &query, kNumRows] {
+      ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(query)), kNumRows);
+    }, kNumTablets);
+    ASSERT_OK(conn.CommitTransaction());
+  }
+}
+
 TEST_F(PgReadTimeTest, ReadTimeAfterParallelExecution) {
   auto conn = ASSERT_RESULT(Connect());
   constexpr auto kTable = "par_test"sv;

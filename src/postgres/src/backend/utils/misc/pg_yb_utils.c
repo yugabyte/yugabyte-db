@@ -1237,12 +1237,8 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 			.GetSessionReplicationOriginId = &YbGetSessionReplicationOriginId,
 			.GetSessionReplicationOriginTimestamp = &YbGetSessionReplicationOriginTimestamp,
 			.HasProcessableAbortInterrupt = &YBHasProcessableAbortInterrupt,
-			.IsInParallelMode = &IsInParallelMode,
 			.GetInnermostSavepointSubTransactionId = &YbGetInnermostSavepointSubTransactionId,
 			.txn_state = YbGetXactState(),
-			.RecordTxnOperation = &YbXactStateRecordOperation,
-			.NextTxnSerialNo = &YbXactStateNextSerialNo,
-			.GetReadTimeSource = &YbXactStateGetReadTimeSource,
 		};
 
 		ash_config.metadata = &MyProc->yb_ash_metadata;

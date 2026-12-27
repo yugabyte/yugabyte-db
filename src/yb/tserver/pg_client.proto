@@ -907,6 +907,7 @@ enum ReadTimeSource {
 message PgSessionCommandPB {
   // Ends the transaction before it, if Postgres did not end that explicitly.
   message BeginTransactionPB {
+    // 0 for a request outside of a transaction. It uses read point 0, which is never kept.
     uint64 number = 1;
     // Postgres does not use read points with lower numbers anymore.
     uint64 oldest_read_point = 2;

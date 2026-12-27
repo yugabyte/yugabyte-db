@@ -340,6 +340,7 @@ yb_index_check(PG_FUNCTION_ARGS)
 		(void) set_config_option("yb_read_after_commit_visibility", "relaxed",
 								 PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE,
 								 true, 0, false);
+		YbXactStateUpdateReadTimeSource();
 	}
 
 	/*
@@ -369,7 +370,10 @@ yb_index_check(PG_FUNCTION_ARGS)
 	}
 
 	if (!is_txn_block)
+	{
 		AtEOXact_GUC(false, savedGUCLevel);
+		YbXactStateUpdateReadTimeSource();
+	}
 
 	/*
 	 * yb_index_check() uses multiple snapshots in multi_snapshot_mode. Verify

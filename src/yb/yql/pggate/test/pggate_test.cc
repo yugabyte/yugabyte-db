@@ -99,10 +99,6 @@ bool HasProcessableAbortInterruptNoOp() {
   return false;
 }
 
-bool IsInParallelModeNoOp() {
-  return false;
-}
-
 uint32_t GetInnermostSavepointSubTransactionIdNoOp() {
   return 0;
 }
@@ -110,37 +106,12 @@ uint32_t GetInnermostSavepointSubTransactionIdNoOp() {
 // Stands in for yb_xact_state.c, which owns the transaction state in a backend.
 YbcPgTxnState txn_state;
 
-void NextTxnSerialNo() {
-  ++txn_state.txn_serial_no;
-  txn_state.oldest_read_point = ++txn_state.read_point;
-  txn_state.active_sub_transaction_id = kMinSubTransactionId;
-}
-
 void SetTxnInProgress(bool in_progress) {
   txn_state.in_progress = in_progress;
-  txn_state.docdb_isolation_level = IsolationLevel::NON_TRANSACTIONAL;
-  txn_state.has_priority = false;
   txn_state.read_only = false;
-  txn_state.has_writes = false;
-  NextTxnSerialNo();
-}
-
-YbcReadTimeSource GetReadTimeSource(bool is_catalog_snapshot, bool needed_before_response) {
-  return needed_before_response ? YB_READ_TIME_PICKED_NOW : YB_READ_TIME_PICKED_BY_TABLET;
-}
-
-void RecordTxnOperation(const YbcPgTxnOpNeeds* needs) {
-  if (needs->start_transaction) {
-    SetTxnInProgress(true);
-  }
-  txn_state.has_writes |= needs->is_write;
-  if (needs->set_docdb_isolation) {
-    txn_state.docdb_isolation_level = needs->docdb_isolation_level;
-  }
-  if (needs->set_priority) {
-    txn_state.has_priority = true;
-    txn_state.priority = needs->priority;
-  }
+  txn_state.active_sub_transaction_id = kMinSubTransactionId;
+  ++txn_state.txn_serial_no;
+  txn_state.oldest_read_point = ++txn_state.read_point;
 }
 
 } // namespace
@@ -238,15 +209,11 @@ Status PggateTest::Init(
   callbacks.GetSessionReplicationOriginTimestamp = &GetSessionReplicationOriginTimestamp;
   callbacks.HasProcessableAbortInterrupt =
       &HasProcessableAbortInterruptNoOp;
-  callbacks.IsInParallelMode = &IsInParallelModeNoOp;
   callbacks.GetInnermostSavepointSubTransactionId = &GetInnermostSavepointSubTransactionIdNoOp;
   txn_state = {};
   txn_state.pg_isolation_level = static_cast<int>(PgIsolationLevel::REPEATABLE_READ);
   txn_state.active_sub_transaction_id = kMinSubTransactionId;
   callbacks.txn_state = &txn_state;
-  callbacks.RecordTxnOperation = &RecordTxnOperation;
-  callbacks.NextTxnSerialNo = &NextTxnSerialNo;
-  callbacks.GetReadTimeSource = &GetReadTimeSource;
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_pggate_tserver_shared_memory_uuid) =
       cluster_->tablet_server(0)->instance_id().permanent_uuid();

@@ -1131,6 +1131,9 @@ EnterParallelMode(void)
 	Assert(s->parallelModeLevel >= 0);
 
 	++s->parallelModeLevel;
+
+	if (IsYugaByteEnabled())
+		YbXactStateUpdateReadTimeSource();
 }
 
 /*
@@ -1146,6 +1149,9 @@ ExitParallelMode(void)
 		   !ParallelContextActive());
 
 	--s->parallelModeLevel;
+
+	if (IsYugaByteEnabled())
+		YbXactStateUpdateReadTimeSource();
 }
 
 /*

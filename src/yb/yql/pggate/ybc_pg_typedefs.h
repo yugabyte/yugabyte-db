@@ -395,35 +395,6 @@ typedef struct {
   uint32_t* aux;
 } YbcWaitEventInfoPtr;
 
-// The state of the current transaction as far as pggate needs it. Postgres owns it, see
-// yb_xact_state.c, and pggate only reads it.
-typedef struct {
-  bool in_progress;
-  // XACT_* value, see YBGetEffectivePggateIsolationLevel.
-  int pg_isolation_level;
-  bool read_only;
-  bool deferrable;
-  // IsolationLevel. NON_TRANSACTIONAL until an operation needs a DocDB transaction.
-  int docdb_isolation_level;
-  uint64_t txn_serial_no;
-  uint32_t active_sub_transaction_id;
-  // The read point in use, and the oldest one that a snapshot had when the transaction started.
-  uint64_t read_point;
-  uint64_t oldest_read_point;
-  // Has the transaction written to non temporary tables? Together with docdb_isolation_level it
-  // tells whether the writes used the "fast path". It says nothing about read_only: a transaction
-  // can become read only after it has written. Writes made for object locking do not count.
-  bool has_writes;
-  bool has_priority;
-  uint64_t priority;
-  // Applies only while read_only is set.
-  bool follower_reads;
-  int32_t follower_read_staleness_ms;
-  // The current query got a strong object lock, which returns the latest hybrid time of all nodes.
-  // So its read points need no uncertainty window.
-  bool clamp_uncertainty_window;
-} YbcPgTxnState;
-
 // How a read point gets its read time, while it has none. See ReadTimeSource in pg_client.proto.
 typedef enum {
   YB_READ_TIME_PICKED_BY_TABLET,
@@ -433,17 +404,30 @@ typedef enum {
   YB_READ_TIME_PICKED_FOR_FOLLOWERS,
 } YbcReadTimeSource;
 
-// What an operation needs of the current transaction beyond its state so far.
+// The state of the current transaction as far as pggate needs it. Postgres owns it, see
+// yb_xact_state.c, and pggate only reads it.
 typedef struct {
-  // There is no transaction in progress.
-  bool start_transaction;
-  bool is_write;
-  bool set_docdb_isolation;
-  int docdb_isolation_level;
-  bool set_priority;
-  uint64_t priority;
-} YbcPgTxnOpNeeds;
+  bool in_progress;
+  // XACT_* value, see YBGetEffectivePggateIsolationLevel.
+  int pg_isolation_level;
+  bool read_only;
+  bool deferrable;
+  uint64_t txn_serial_no;
+  uint32_t active_sub_transaction_id;
+  // The read point in use, and the oldest one that a snapshot had when the transaction started.
+  uint64_t read_point;
+  uint64_t oldest_read_point;
+  // Applies only while read_only is set.
+  bool follower_reads;
+  int32_t follower_read_staleness_ms;
+  // The current query got a strong object lock, which returns the latest hybrid time of all nodes.
+  // So its read points need no uncertainty window.
+  bool clamp_uncertainty_window;
+  // How the read point in use gets its read time, if it has none yet.
+  YbcReadTimeSource read_time_source;
+} YbcPgTxnState;
 
+// What an operation needs of the current transaction beyond its state so far.
 typedef struct {
   YbcPgMemctx (*GetCurrentYbMemctx)();
   const char* (*GetDebugQueryString)();
@@ -461,13 +445,9 @@ typedef struct {
   int64_t (*GetSessionReplicationOriginTimestamp)();
   bool (*HasProcessableAbortInterrupt)();
   /* xact.h */
-  bool (*IsInParallelMode)();
   uint32_t (*GetInnermostSavepointSubTransactionId)();
   /* yb_xact_state.h */
   const YbcPgTxnState *txn_state;
-  void (*RecordTxnOperation)(const YbcPgTxnOpNeeds *needs);
-  void (*NextTxnSerialNo)();
-  YbcReadTimeSource (*GetReadTimeSource)(bool is_catalog_snapshot, bool needed_before_response);
 } YbcPgCallbacks;
 
 typedef struct {

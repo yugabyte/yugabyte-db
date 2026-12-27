@@ -61,8 +61,8 @@ YB_STRONGLY_TYPED_BOOL(SkipReadTimeOptions);
 YB_STRONGLY_TYPED_BOOL(IsCatalogSnapshot);
 
 // Reads the state of the current transaction, which Postgres owns (YbcPgTxnState), and sends what
-// it is told to. Still kept here: retry limits, DDL state, held object locks and
-// snapshots.
+// it is told to. Decides when an operation needs a DocDB transaction, and keeps what belongs to it.
+// Also kept here: retry limits, DDL state, held object locks and imported snapshots.
 class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
  public:
   PgTxnManager(
@@ -101,11 +101,9 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   Result<bool> TransactionHasNonTransactionalWrites() const;
 
   bool IsTxnInProgress() const { return txn_state().in_progress; }
-  IsolationLevel GetIsolationLevel() const {
-    return static_cast<IsolationLevel>(txn_state().docdb_isolation_level);
-  }
+  IsolationLevel GetIsolationLevel() const { return isolation_level_; }
   bool IsSerializableIsolation() const {
-    return GetIsolationLevel() == IsolationLevel::SERIALIZABLE_ISOLATION;
+    return isolation_level_ == IsolationLevel::SERIALIZABLE_ISOLATION;
   }
   bool IsDdlMode() const { return ddl_state_.has_value(); }
   bool IsDdlModeWithRegularTransactionBlock() const {
@@ -193,10 +191,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
  private:
   const YbcPgTxnState& txn_state() const { return *pg_callbacks_.txn_state; }
 
-  Result<YbcPgTxnOpNeeds> GetOperationNeeds(
-      bool read_only_op, YbcTxnPriorityRequirement txn_priority_requirement,
-      IsLocalObjectLockOp is_local_object_lock_op) const;
-
   void ResetSession();
 
   // Whether the lock is known to be held by the current transaction in a live subtransaction.
@@ -233,6 +227,8 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   Status FinishPlainTransaction(
       Commit commit, const std::optional<PgDdlCommitInfo>& ddl_commit_info);
 
+  tserver::ReadTimeSource GetReadTimeSource(
+      IsCatalogSnapshot is_catalog_snapshot, std::optional<ReadTimeAction> read_time_action) const;
   Status AddSessionCommands(
       tserver::PgPerformOptionsPB& options,
       NonTransactionalWrites ops_has_non_transactional_writes,
@@ -249,6 +245,14 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   // ----------------------------------------------------------------------------------------------
 
   PgClient* client_;
+
+  // NON_TRANSACTIONAL until an operation needs a DocDB transaction.
+  IsolationLevel isolation_level_ = IsolationLevel::NON_TRANSACTIONAL;
+  std::optional<uint64_t> priority_;
+  // Has the transaction written to non temporary tables? Together with isolation_level_ it tells
+  // whether the writes used the "fast path". It says nothing about read only: a transaction can
+  // become read only after it has written. Writes made for object locking do not count.
+  bool has_writes_ = false;
 
   std::optional<YbcReadPointHandle> catalog_read_point_;
   // Each read restart of the statement being retried reports the global and per-tablet local limits

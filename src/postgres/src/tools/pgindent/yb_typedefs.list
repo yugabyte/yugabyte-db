@@ -375,7 +375,6 @@ YbcPgTableLocalityInfo
 YbcPgTabletsDescriptor
 YbcPgThreadLocalRegexpCacheCleanup
 YbcPgTransactionSetting
-YbcPgTxnOpNeeds
 YbcPgTxnSnapshot
 YbcPgTxnState
 YbcPgTypeAttrs

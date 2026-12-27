@@ -4412,13 +4412,16 @@ class PgClientSession::Impl {
 
   template <class BeginTransactionPB>
   Status BeginTransaction(const BeginTransactionPB& begin, CoarseTimePoint deadline) {
-    const auto is_open = begin.number() == txn_serial_no_ && !txn_ended_;
-    if (is_open) {
-      return Status::OK();
+    const auto in_transaction = begin.number() != 0;
+    if (in_transaction) {
+      const auto is_open = begin.number() == txn_serial_no_ && !txn_ended_;
+      if (is_open) {
+        return Status::OK();
+      }
+      SCHECK_GT(
+          begin.number(), txn_serial_no_, IllegalState,
+          "Request of a transaction that is over already");
     }
-    SCHECK_GT(
-        begin.number(), txn_serial_no_, IllegalState,
-        "Request of a transaction that is over already");
 
     auto& [session, txn] = GetSessionData(PgClientSessionKind::kPlain);
     if (txn) {
@@ -4434,8 +4437,10 @@ class PgClientSession::Impl {
     }
     SwitchReadPoint(kInvalidReadTimeSerialNo);
     read_point_history_.Cleanup(begin.oldest_read_point());
-    txn_serial_no_ = begin.number();
-    txn_ended_ = false;
+    txn_ended_ = !in_transaction;
+    if (in_transaction) {
+      txn_serial_no_ = begin.number();
+    }
     return Status::OK();
   }
 
@@ -4498,10 +4503,11 @@ class PgClientSession::Impl {
   void SwitchReadPoint(uint64_t number) {
     auto& session = *Session(PgClientSessionKind::kPlain);
     auto& read_point = *session.read_point();
-    if (read_point.GetReadTime()) {
+    if (read_point.GetReadTime() && read_time_serial_no_ != kInvalidReadTimeSerialNo) {
       read_point_history_.Save(read_point, read_time_serial_no_);
     }
-    if (!read_point_history_.Restore(&read_point, number)) {
+    if (number == kInvalidReadTimeSerialNo ||
+        !read_point_history_.Restore(&read_point, number)) {
       session.ResetReadPoint();
     }
     read_time_serial_no_ = number;

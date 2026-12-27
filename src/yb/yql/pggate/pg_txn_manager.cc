@@ -303,7 +303,10 @@ Status PgTxnManager::BeginTransaction(int64_t start_time, uint64_t origination_t
 
 Status PgTxnManager::RecreateTransaction(SetupPerformOptionsAccessorTag tag) {
   VLOG_TXN_STATE(2);
+  // The retry must not win over the transaction that it conflicted with.
+  const auto priority = priority_;
   ResetSession();
+  priority_ = priority;
   return ResultToStatus(RestartTransactionForRetry(tag, RetryRequestPB::DEFAULT));
 }
 
@@ -361,36 +364,23 @@ uint64_t PgTxnManager::NewPriority(YbcTxnPriorityRequirement txn_priority_requir
 Status PgTxnManager::CalculateIsolation(
     bool read_only_op, YbcTxnPriorityRequirement txn_priority_requirement,
     IsLocalObjectLockOp is_local_object_lock_op) {
-  const auto needs = VERIFY_RESULT(GetOperationNeeds(
-      read_only_op, txn_priority_requirement, is_local_object_lock_op));
-  pg_callbacks_.RecordTxnOperation(&needs);
-  if (needs.start_transaction) {
-    ResetSession();
-  }
-  return Status::OK();
-}
-
-Result<YbcPgTxnOpNeeds> PgTxnManager::GetOperationNeeds(
-    bool read_only_op, YbcTxnPriorityRequirement txn_priority_requirement,
-    IsLocalObjectLockOp is_local_object_lock_op) const {
-  YbcPgTxnOpNeeds needs = {};
   if (YBCIsDdlTransactionBlockEnabled() ? IsDdlModeWithSeparateTransaction() : IsDdlMode()) {
     VLOG_TXN_STATE(2);
-    needs.set_priority = true;
-    needs.priority = NewPriority(txn_priority_requirement);
-    return needs;
+    priority_ = NewPriority(txn_priority_requirement);
+    return Status::OK();
   }
 
   VLOG_TXN_STATE(2);
-  const auto& state = txn_state();
-  if (!state.in_progress) {
-    needs.start_transaction = true;
-    return needs;
+  if (!IsTxnInProgress()) {
+    return Status::OK();
   }
 
-  needs.is_write = !read_only_op && !is_local_object_lock_op;
-
+  const auto& state = txn_state();
   const auto pg_isolation_level = GetPgIsolationLevel();
+  if (!read_only_op && !is_local_object_lock_op) {
+    has_writes_ = true;
+  }
+
   // Force use of a docdb distributed txn for YSQL read only transactions involving savepoints when
   // the transaction takes object locks (only for isolation != read committed case).
   //
@@ -424,18 +414,17 @@ Result<YbcPgTxnOpNeeds> PgTxnManager::GetOperationNeeds(
 
   VLOG_TXN_STATE(2) << "DocDB isolation level: " << IsolationLevel_Name(docdb_isolation);
 
-  const auto isolation_level = GetIsolationLevel();
-  if (isolation_level != IsolationLevel::NON_TRANSACTIONAL) {
+  if (isolation_level_ != IsolationLevel::NON_TRANSACTIONAL) {
     // Sanity check: query layer should ensure that this does not happen.
-    if (isolation_level != docdb_isolation) {
+    if (isolation_level_ != docdb_isolation) {
       return STATUS_FORMAT(
           IllegalState,
           "Attempt to change effective isolation from $0 to $1 in the middle of a transaction. "
           "Postgres-level isolation: $2; read_only: $3.",
-          isolation_level, IsolationLevel_Name(docdb_isolation), pg_isolation_level,
+          isolation_level_, IsolationLevel_Name(docdb_isolation), pg_isolation_level,
           state.read_only);
     }
-    return needs;
+    return Status::OK();
   }
   auto skip_picking_isolation_level = read_only_op &&
       (docdb_isolation == IsolationLevel::SNAPSHOT_ISOLATION ||
@@ -447,19 +436,18 @@ Result<YbcPgTxnOpNeeds> PgTxnManager::GetOperationNeeds(
           << "Unexpected DDL state found in plain transaction";
     }
 
-    if (!state.has_priority) {
-      needs.set_priority = true;
-      needs.priority = NewPriority(txn_priority_requirement);
+    // A retry of the whole transaction keeps its priority.
+    if (!priority_) {
+      priority_ = NewPriority(txn_priority_requirement);
     }
-    needs.set_docdb_isolation = true;
-    needs.docdb_isolation_level = docdb_isolation;
+    isolation_level_ = docdb_isolation;
 
     VLOG_TXN_STATE(2) << "effective isolation level: " << IsolationLevel_Name(docdb_isolation)
-                      << " new priority: "
-                      << (needs.set_priority ? std::to_string(needs.priority) : "none");
+                      << " priority_: " << (priority_ ? std::to_string(*priority_) : "nullopt")
+                      << "; transaction started successfully.";
   }
-  // Else, preserve the DocDB isolation level as NON_TRANSACTIONAL.
-  return needs;
+  // Else, preserve isolation_level_ as NON_TRANSACTIONAL.
+  return Status::OK();
 }
 
 Status PgTxnManager::RestartTransaction(SetupPerformOptionsAccessorTag tag) {
@@ -583,10 +571,13 @@ Status PgTxnManager::FinishPlainTransaction(
   return status;
 }
 
-// Resets what is still kept here when a transaction starts, ends or is recreated. Postgres does the
-// same to YbcPgTxnState in yb_xact_state.c.
+// Resets what is kept here when a transaction starts, ends or is recreated. Postgres does the same
+// to YbcPgTxnState in yb_xact_state.c.
 void PgTxnManager::ResetSession() {
   ClearHeldObjectLocks();
+  isolation_level_ = IsolationLevel::NON_TRANSACTIONAL;
+  priority_.reset();
+  has_writes_ = false;
   crosstxn_explicit_snapshot_read_time_.clear();
 
   enable_tracing_ = false;
@@ -796,18 +787,33 @@ Status PgTxnManager::SetupSeparateDdlReadTimeOptions(
   return Status::OK();
 }
 
+tserver::ReadTimeSource PgTxnManager::GetReadTimeSource(
+    IsCatalogSnapshot is_catalog_snapshot, std::optional<ReadTimeAction> read_time_action) const {
+  // See ClampCatalogReadTime for why it needs no uncertainty window.
+  if (is_catalog_snapshot) {
+    return tserver::PICKED_NOW_EXACT;
+  }
+  const auto source = ToReadTimeSource(txn_state().read_time_source);
+  // Buffered operations are sent without waiting for the response to the previous ones, so the read
+  // time cannot come from a response.
+  return source == tserver::PICKED_BY_TABLET && read_time_action && !IsSerializableIsolation()
+      ? tserver::PICKED_NOW : source;
+}
+
 Status PgTxnManager::AddSessionCommands(
     tserver::PgPerformOptionsPB& options, NonTransactionalWrites ops_has_non_transactional_writes,
     std::optional<ReadTimeAction> read_time_action, SkipReadTimeOptions skip_read_time_options,
     IsCatalogSnapshot is_catalog_snapshot) const {
   auto& begin = *options.add_commands()->mutable_begin_transaction();
-  begin.set_number(txn_state().txn_serial_no);
+  if (IsTxnInProgress()) {
+    begin.set_number(txn_state().txn_serial_no);
+  }
   begin.set_oldest_read_point(txn_state().oldest_read_point);
 
   if (GetIsolationLevel() != IsolationLevel::NON_TRANSACTIONAL) {
     auto& start = *options.add_commands()->mutable_start_distributed_transaction();
     start.set_isolation(GetIsolationLevel());
-    start.set_priority(txn_state().priority);
+    start.set_priority(priority_.value_or(0));
   }
 
   if (!skip_read_time_options) {
@@ -836,8 +842,7 @@ Status PgTxnManager::AddSessionCommands(
     } else if (ops_has_non_transactional_writes) {
       use.set_read_time_source(tserver::PICKED_BY_TABLET);
     } else {
-      use.set_read_time_source(ToReadTimeSource(pg_callbacks_.GetReadTimeSource(
-          is_catalog_snapshot, /* needed_before_response= */ read_time_action.has_value())));
+      use.set_read_time_source(GetReadTimeSource(is_catalog_snapshot, read_time_action));
     }
     if (use.read_time_source() == tserver::PICKED_FOR_FOLLOWERS) {
       use.set_follower_staleness_ms(static_cast<uint32_t>(txn_state().follower_read_staleness_ms));
@@ -856,10 +861,6 @@ Status PgTxnManager::SetupPerformOptions(
     NonTransactionalWrites ops_has_non_transactional_writes,
     std::optional<ReadTimeAction> read_time_action,
     SkipReadTimeOptions skip_read_time_options, IsCatalogSnapshot is_catalog_snapshot) {
-  if (!IsDdlModeWithSeparateTransaction() && !IsTxnInProgress()) {
-    pg_callbacks_.NextTxnSerialNo();
-    crosstxn_explicit_snapshot_read_time_.clear();
-  }
   const auto& state = txn_state();
   options.set_isolation(GetIsolationLevel());
   options.set_ddl_mode(IsDdlMode());
@@ -878,8 +879,8 @@ Status PgTxnManager::SetupPerformOptions(
   // Follower reads are applicable on user tables and as such catalog ops bypass it.
   options.set_read_from_followers(UsesFollowerReads() && !is_catalog_snapshot);
 
-  if (state.has_priority) {
-    options.set_priority(state.priority);
+  if (priority_) {
+    options.set_priority(*priority_);
   }
 
   if (!IsDdlModeWithSeparateTransaction()) {
@@ -898,35 +899,34 @@ Status PgTxnManager::SetupPerformOptions(
 }
 
 double PgTxnManager::GetTransactionPriority() const {
-  const auto& state = txn_state();
-  if (!state.has_priority) {
+  if (!priority_) {
     return 0.0;
   }
 
-  if (state.priority <= yb::kRegularTxnUpperBound) {
-    return ToTxnPriority(state.priority,
+  if (*priority_ <= yb::kRegularTxnUpperBound) {
+    return ToTxnPriority(*priority_,
                          yb::kRegularTxnLowerBound,
                          yb::kRegularTxnUpperBound);
   }
 
-  return ToTxnPriority(state.priority,
+  return ToTxnPriority(*priority_,
                        yb::kHighPriTxnLowerBound,
                        yb::kHighPriTxnUpperBound);
 }
 
 YbcTxnPriorityRequirement PgTxnManager::GetTransactionPriorityType() const {
-  const auto& state = txn_state();
-  if (!state.has_priority || (state.priority <= yb::kRegularTxnUpperBound)) {
+  if (!priority_ || (*priority_ <= yb::kRegularTxnUpperBound)) {
     return kLowerPriorityRange;
   }
-  if (state.priority < yb::kHighPriTxnUpperBound) {
+  if (*priority_ < yb::kHighPriTxnUpperBound) {
     return kHigherPriorityRange;
   }
   return kHighestPriority;
 }
 
 YbcReadPointHandle PgTxnManager::GetCurrentReadPoint() const {
-  return catalog_read_point_.value_or(txn_state().read_point);
+  // Work outside of a transaction has no read point that a later request could use.
+  return catalog_read_point_.value_or(IsTxnInProgress() ? txn_state().read_point : 0);
 }
 
 Result<YbcReadPointHandle> PgTxnManager::RegisterSnapshotReadTime(
@@ -1075,6 +1075,9 @@ Status PgTxnManager::AcquireObjectLock(
     const YbcObjectLockId& lock_id, YbcObjectLockMode mode,
     bool is_session_lock,
     std::optional<PgTablespaceOid> tablespace_oid) {
+  // Nothing would release the lock.
+  RSTATUS_DCHECK(
+      is_session_lock || IsTxnInProgress(), IllegalState, "Object lock outside of a transaction");
   RETURN_NOT_OK(CalculateIsolation(
       false /* read_only, doesn't matter */,
       GetTxnPriorityRequirement(RowMarkType::ROW_MARK_ABSENT),
@@ -1133,16 +1136,14 @@ void PgTxnManager::ClearHeldObjectLocks() {
 }
 
 void PgTxnManager::SetTransactionHasWrites() {
-  YbcPgTxnOpNeeds needs = {};
-  needs.is_write = true;
-  pg_callbacks_.RecordTxnOperation(&needs);
+  has_writes_ = true;
 }
 
 Result<bool> PgTxnManager::TransactionHasNonTransactionalWrites() const {
   RSTATUS_DCHECK(
       IsTxnInProgress(), IllegalState,
       "Transaction is not in progress, cannot check fast-path writes");
-  return txn_state().has_writes && GetIsolationLevel() == NON_TRANSACTIONAL;
+  return has_writes_ && isolation_level_ == NON_TRANSACTIONAL;
 }
 
 YbcTxnPriorityRequirement PgTxnManager::GetTxnPriorityRequirement(RowMarkType row_mark_type) const {
