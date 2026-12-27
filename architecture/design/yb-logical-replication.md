@@ -1012,8 +1012,9 @@ Known failing tests:
     new table sends CHANGE records, an UPDATE or DELETE arrives without an old row, matches nothing,
     and is only logged as `update_missing` or `delete_missing`. If it is CHANGE, the worker exits
     with an error, and loses the change once a restart reads FULL. Workaround: a primary key, or
-    `ysql_yb_default_replica_identity` set to FULL before the table is created. #39718 doesn't cover
-    an identity altered after the slot was created **[inferred]**.
+    `ysql_yb_default_replica_identity` set to FULL before the table is created. #39718 fixes this
+    for an identity set before the slot is created. One set later never reaches that slot, and after
+    a TRUNCATE either identity can still be reported.
 18. **New tables in a shared tablet** (a colocated database or a tablegroup) hit two publisher bugs.
     If the slot is older than the first table there, that table never becomes pollable and
     replication stops for good. In other cases the first rows of a new table can be skipped without
@@ -1130,7 +1131,7 @@ and features.
 | P3 | Filter by origin (#41577) | limitation 6 | — | Publisher; done locally, no PR yet |
 | P4 | A get/peek call returns everything committed before it, by P1's safe time; an idle `get` moves the restart time | [pull-mode](yb-logical-replication-pull-mode.md#publisher-change-p4-a-call-returns-what-was-committed-before-it) | — | Written locally with layer 8, being tested |
 | P5 | Send TRUNCATE to subscribers (#29674) | limitation 16 | — | Publisher; done locally, no PR yet; needs #39718 merged first |
-| P6 | Skip a publication that is newer than the slot's restart time | limitation 15 | — | Publisher; being tested locally |
+| P6 | Skip a publication that is newer than the slot's restart time | limitation 15 | — | Publisher; done locally, no PR yet; needs the CDC team's agreement |
 
 Each layer will get its own explanation doc, describing its code and how it reaches the design
 above.
