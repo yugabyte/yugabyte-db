@@ -153,6 +153,9 @@ static int	yb_overlap_errdetail(Oid relid, Oid other_relid);
 static void yb_advance_sync_origin(ReplOriginId originid, XLogRecPtr startpos);
 static void yb_copy_from_buffered(CopyFromState cstate);
 
+/* YB: a table waits for this apply worker; see YbSyncWaitsForPosition(). */
+static bool yb_sync_waits_for_apply = false;
+
 /*
  * Wait until the relation sync state is set in the catalog to the expected
  * one; return true when it happens.
@@ -418,6 +421,8 @@ ProcessSyncingTablesForApply(XLogRecPtr current_lsn)
 	/* We need up-to-date sync state info for subscription tables here. */
 	FetchRelationStates(NULL, NULL, &started_tx);
 
+	yb_sync_waits_for_apply = false;
+
 	/*
 	 * Prepare a hash table for tracking last start times of workers, to avoid
 	 * immediate restarts.  We don't need it if there are no tables that need
@@ -506,6 +511,8 @@ ProcessSyncingTablesForApply(XLogRecPtr current_lsn)
 										   rstate->relid, rstate->state,
 										   rstate->lsn, true);
 			}
+			else
+				yb_sync_waits_for_apply = true; /* YB */
 		}
 		else
 		{
@@ -2217,4 +2224,24 @@ yb_copy_from_buffered(CopyFromState cstate)
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+}
+
+/*
+ * YB: Whether a table's synchronization waits for this worker's stream to pass
+ * a position: a tablesync worker's own catch-up, or, as of the last
+ * ProcessSyncingTablesForApply(), a finished table that waits for the apply
+ * worker.
+ */
+bool
+YbSyncWaitsForPosition(void)
+{
+	bool		catching_up;
+
+	if (!am_tablesync_worker())
+		return yb_sync_waits_for_apply;
+
+	SpinLockAcquire(&MyLogicalRepWorker->relmutex);
+	catching_up = MyLogicalRepWorker->relstate == SUBREL_STATE_CATCHUP;
+	SpinLockRelease(&MyLogicalRepWorker->relmutex);
+	return catching_up;
 }
