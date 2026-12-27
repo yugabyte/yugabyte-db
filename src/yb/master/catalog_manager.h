@@ -1901,6 +1901,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Result<PgReplicaIdentity> GetReplicaIdentityForNewTableOfStream(
       const SysCDCStreamEntryPB& stream_pb, const TableInfo& table) const EXCLUDES(mutex_);
 
+  // PG table OIDs, by namespace, of the tables that are not added to the CDCSDK streams yet.
+  std::unordered_map<NamespaceId, std::unordered_set<uint32_t>>
+      GetPgTableOidsOfCDCSDKUnprocessedTables() const EXCLUDES(mutex_);
+
   // Whether 'table', created after the CDCSDK stream, can be added to the stream: a regular stream
   // and one bound to a FOR ALL TABLES publication take every new table, while a stream bound to a
   // publication with a table list takes it only if it is a rewrite of one of its tables.

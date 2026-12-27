@@ -10,8 +10,14 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
+#include <algorithm>
+#include <atomic>
+#include <optional>
+
 #include "yb/integration-tests/cdcsdk_ysql_test_base.h"
 #include "yb/master/sys_catalog_initialization.h"
+#include "yb/util/scope_exit.h"
+#include "yb/util/sync_point.h"
 
 DECLARE_bool(cdc_enable_implicit_checkpointing;)
 
@@ -32,6 +38,8 @@ class CDCSDKReplicaIdentityTest : public CDCSDKYsqlTest {
     return CDCSDKYsqlTest::SetUpWithParams(
         replication_factor, num_masters, colocated, cdc_populate_safepoint_record);
   }
+
+  void TestReplacedTableUnneededBeforeNewTableIsAdded(bool restart_master);
 
   void WriteUpdateDelete(std::string table_name = kTableName) {
     ASSERT_OK(WriteRows(1 /* start */, 2 /* end */, &test_cluster_, 2, table_name));
@@ -1437,6 +1445,99 @@ TEST_F(CDCSDKReplicaIdentityTest, StreamKeepsReplicaIdentityWhenTableIsReplaced)
       ASSERT_EQ(*replica_identity, identities[i].first);
     }
   }
+}
+
+// The replaced table can become unnecessary before the new one is added to the stream, if the
+// client of the slot does not read the table: the virtual WAL waits only for the tables that it
+// reads. The new table must still get the replica identity of the replaced one.
+void CDCSDKReplicaIdentityTest::TestReplacedTableUnneededBeforeNewTableIsAdded(
+    bool restart_master) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_table_rewrite_for_cdcsdk_table) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_truncate_cdcsdk_table) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_consumption) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_parent_tablet_deletion_task_retry_secs) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_snapshot_coordinator_poll_interval_ms) = 100;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_update_restart_time_interval_secs) = 0;
+  ASSERT_OK(SetUpWithParams(1, 1, false, true));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  auto read_table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
+  ASSERT_OK(conn.Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t REPLICA IDENTITY FULL"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  ASSERT_OK(conn.Execute("ALTER TABLE t REPLICA IDENTITY DEFAULT"));
+  auto old_table = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t"));
+
+  std::atomic<int> num_retained{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "CatalogManager::CleanupHiddenTables:RetainedForUnprocessedReplacement",
+      [&num_retained](void*) { ++num_retained; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto sync_point_cleanup = ScopeExit([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = true;
+  // The table between the two TRUNCATEs is dropped before it is added to the stream.
+  ASSERT_OK(conn.Execute("TRUNCATE t"));
+  ASSERT_OK(conn.Execute("TRUNCATE t"));
+  auto new_table = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t"));
+
+  auto stream_has_old_table = [&]() -> Result<bool> {
+    auto resp = VERIFY_RESULT(GetCDCStream(stream_id));
+    const auto& table_ids = resp.stream().table_id();
+    return std::ranges::find(table_ids, old_table.table_id()) != table_ids.end();
+  };
+  // Without the retention, the old table leaves the stream here.
+  auto wait_for_cleanup = [&]() {
+    return WaitFor(
+        [&]() -> Result<bool> {
+          return num_retained >= 3 || !VERIFY_RESULT(stream_has_old_table());
+        },
+        MonoDelta::FromSeconds(60) * kTimeMultiplier, "Cleanup of the replaced table");
+  };
+
+  ASSERT_OK(InitVirtualWAL(
+      stream_id, {read_table.table_id()}, kVWALSessionId1, nullptr /* slot_hash_range */,
+      true /* include_oid_to_relfilenode */));
+  ASSERT_OK(PollTillRestartTimeExceedsTableHideTime(stream_id, old_table, client::YBTableName()));
+  ASSERT_OK(wait_for_cleanup());
+  if (restart_master) {
+    ASSERT_OK(test_cluster_.mini_cluster_->mini_master()->Restart());
+    ASSERT_OK(test_cluster_.mini_cluster_->WaitForAllTabletServers());
+    num_retained = 0;
+    ASSERT_OK(wait_for_cleanup());
+  }
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = false;
+  std::optional<PgReplicaIdentity> replica_identity;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto resp = VERIFY_RESULT(GetCDCStream(stream_id));
+        const auto& map = resp.stream().replica_identity_map();
+        if (auto it = map.find(new_table.table_id()); it != map.end()) {
+          replica_identity = it->second;
+        }
+        return replica_identity.has_value();
+      },
+      MonoDelta::FromSeconds(60) * kTimeMultiplier, "New table added to the stream"));
+  ASSERT_EQ(*replica_identity, PgReplicaIdentity::FULL);
+
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> { return !VERIFY_RESULT(stream_has_old_table()); },
+      MonoDelta::FromSeconds(60) * kTimeMultiplier, "Replaced table removed from the stream"));
+}
+
+TEST_F(CDCSDKReplicaIdentityTest, ReplacedTableUnneededBeforeNewTableIsAdded) {
+  ASSERT_NO_FATAL_FAILURE(
+      TestReplacedTableUnneededBeforeNewTableIsAdded(false /* restart_master */));
+}
+
+TEST_F(CDCSDKReplicaIdentityTest, ReplacedTableUnneededBeforeNewTableIsAddedWithMasterRestart) {
+  ASSERT_NO_FATAL_FAILURE(
+      TestReplacedTableUnneededBeforeNewTableIsAdded(true /* restart_master */));
 }
 
 TEST_F(CDCSDKReplicaIdentityTest, TestBeforeImageForNewlyAddedColumn) {
