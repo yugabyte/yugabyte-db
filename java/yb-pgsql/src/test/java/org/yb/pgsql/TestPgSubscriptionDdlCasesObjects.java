@@ -31,6 +31,31 @@ public class TestPgSubscriptionDdlCasesObjects extends BasePgSubscriptionDdlCase
     return ddl(name).setup(T);
   }
 
+  @Test
+  public void testIndexes() throws Exception {
+    runCases(
+        onT("kinds of index").run(
+            "CREATE UNIQUE INDEX i1 ON t (a)", "CREATE INDEX i2 ON t (b) WHERE a > 10",
+            "CREATE INDEX i3 ON t (lower(b))", "CREATE INDEX i4 ON t (a) INCLUDE (b)",
+            "CREATE INDEX i5 ON t (a HASH, b DESC NULLS LAST)", "INSERT INTO t VALUES (11, 1, 'X')",
+            "UPDATE t SET a = 5 WHERE id = 1"),
+        onT("unnamed indexes").run("CREATE INDEX ON t (a)", "CREATE INDEX ON t (a)",
+                                   "CREATE INDEX ON t (lower(b))",
+                                   "INSERT INTO t VALUES (11, 1, 'x')", "DROP INDEX t_a_idx1"),
+        onT("concurrently and nonconcurrently").run(
+            "CREATE INDEX CONCURRENTLY i1 ON t (a)", "CREATE INDEX NONCONCURRENTLY i2 ON t (b)",
+            "INSERT INTO t VALUES (11, 1, 'x')", "DROP INDEX CONCURRENTLY i1"),
+        ddl("gin").setup("CREATE TABLE g (id INT PRIMARY KEY, j JSONB, a INT[])",
+                         "INSERT INTO g VALUES (1, '{\"a\": 1}', '{1,2}')").run(
+            "CREATE INDEX gj ON g USING ybgin (j)", "CREATE INDEX ga ON g USING ybgin (a)",
+            "INSERT INTO g VALUES (2, '{\"a\": 2}', '{3}')"),
+        onT("rename and set an index").run("CREATE INDEX i1 ON t (a)",
+                                           "ALTER INDEX i1 RENAME TO i1b",
+                                           "INSERT INTO t VALUES (11, 1, 'x')", "DROP INDEX i1b"),
+        onT("split index").run("CREATE INDEX i1 ON t (a ASC) SPLIT AT VALUES ((10), (20))",
+                               "INSERT INTO t VALUES (11, 1, 'x')"));
+  }
+
   /** An index build that fails on the publisher leaves an invalid index there. */
   @Test
   public void testInvalidIndexes() throws Exception {
@@ -57,6 +82,93 @@ public class TestPgSubscriptionDdlCasesObjects extends BasePgSubscriptionDdlCase
         ddl("reindex a valid index").setup(duplicate).run(
             "CREATE INDEX i ON t (a)", FAILS + "REINDEX INDEX i", FAILS + "REINDEX TABLE t",
             "INSERT INTO t VALUES (3, 3)"));
+  }
+
+  @Test
+  public void testTypes() throws Exception {
+    runCases(
+        ddl("enum").run(
+            "CREATE TYPE e AS ENUM ('a', 'c')", "CREATE TABLE t (id INT PRIMARY KEY, v e)",
+            "INSERT INTO t VALUES (1, 'a')", "ALTER TYPE e ADD VALUE 'd'",
+            "ALTER TYPE e ADD VALUE 'b' BEFORE 'c'", "ALTER TYPE e ADD VALUE 'a2' AFTER 'a'",
+            "INSERT INTO t VALUES (2, 'b'), (3, 'd'), (4, 'a2')",
+            "ALTER TYPE e RENAME VALUE 'd' TO 'z'", "INSERT INTO t VALUES (5, 'z')"),
+        ddl("composite").run(
+            "CREATE TYPE ct AS (x INT, y TEXT)", "CREATE TABLE t (id INT PRIMARY KEY, v ct)",
+            "INSERT INTO t VALUES (1, (1, 'a'))", "ALTER TYPE ct RENAME ATTRIBUTE y TO z",
+            "INSERT INTO t VALUES (2, (2, 'b'))"),
+        ddl("change a composite type that no table uses").run(
+            "CREATE TYPE ct AS (x INT)", "ALTER TYPE ct ADD ATTRIBUTE y TEXT",
+            "CREATE TABLE t (id INT PRIMARY KEY, v ct)", "INSERT INTO t VALUES (1, (1, 'a'))"),
+        ddl("domain").run(
+            "CREATE DOMAIN d AS INT CHECK (VALUE > 0)", "CREATE TABLE t (id INT PRIMARY KEY, v d)",
+            "INSERT INTO t VALUES (1, 1)",
+            "ALTER DOMAIN d ADD CONSTRAINT small CHECK (VALUE < 100)",
+            "INSERT INTO t VALUES (2, 2)", "ALTER DOMAIN d DROP CONSTRAINT small",
+            "INSERT INTO t VALUES (3, 200)", "ALTER DOMAIN d SET DEFAULT 5",
+            "INSERT INTO t (id) VALUES (4)"),
+        ddl("range type").run(
+            "CREATE TYPE fr AS RANGE (subtype = float8)",
+            "CREATE TABLE t (id INT PRIMARY KEY, v fr)", "INSERT INTO t VALUES (1, '[1.5,2.5)')"),
+        ddl("rename and drop types").run(
+            "CREATE TYPE e AS ENUM ('a')", "ALTER TYPE e RENAME TO e2",
+            "CREATE TABLE t (id INT PRIMARY KEY, v e2)", "INSERT INTO t VALUES (1, 'a')",
+            "ALTER TABLE t DROP COLUMN v", "DROP TYPE e2", "INSERT INTO t VALUES (2)"),
+        ddl("sequence").run(
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT)", "CREATE SEQUENCE s INCREMENT 5",
+            "ALTER SEQUENCE s OWNED BY t.v",
+            "ALTER TABLE t ALTER COLUMN v SET DEFAULT nextval('s')",
+            "INSERT INTO t (id) VALUES (1), (2)", "ALTER SEQUENCE s MAXVALUE 1000",
+            "ALTER TABLE t ALTER COLUMN v DROP DEFAULT", "DROP SEQUENCE s"));
+  }
+
+  @Test
+  public void testViewsAndRoutines() throws Exception {
+    runCases(
+        onT("views and rules").run(
+            "CREATE VIEW v AS SELECT id, a FROM t", "CREATE OR REPLACE VIEW v AS "
+            + "SELECT id, a, b FROM t", "CREATE RULE r AS ON INSERT TO v DO INSTEAD "
+            + "INSERT INTO t VALUES (NEW.id, NEW.a, NEW.b)", "INSERT INTO v VALUES (11, 1, 'x')",
+            "ALTER VIEW v RENAME TO v2", "DROP RULE r ON v2", "DROP VIEW v2"),
+        onT("materialized view").run(
+            "CREATE MATERIALIZED VIEW m AS SELECT id, a FROM t",
+            "INSERT INTO t VALUES (11, 1, 'x')",
+            "REFRESH MATERIALIZED VIEW m", "CREATE UNIQUE INDEX m_id ON m (id)",
+            "INSERT INTO t VALUES (12, 1, 'x')", "REFRESH MATERIALIZED VIEW CONCURRENTLY m",
+            "ALTER MATERIALIZED VIEW m RENAME TO m2"),
+        onT("functions and procedures").run(
+            "CREATE FUNCTION f(x INT) RETURNS INT LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'",
+            "CREATE INDEX t_f ON t (f(a))", "INSERT INTO t VALUES (11, 1, 'x')",
+            "CREATE OR REPLACE FUNCTION g() RETURNS void LANGUAGE plpgsql AS $$ BEGIN "
+            + "INSERT INTO t VALUES (50, 1, 'from a function; with a semicolon'); END $$",
+            "SELECT g()", "CREATE PROCEDURE pr() LANGUAGE sql AS 'DELETE FROM t WHERE id = 3'",
+            "CALL pr()", "ALTER FUNCTION g() RENAME TO g2", "DROP PROCEDURE pr"),
+        onT("function body with a missing object").run(
+            "SET check_function_bodies = off",
+            "CREATE FUNCTION bad() RETURNS INT LANGUAGE sql AS 'SELECT x FROM missing'",
+            "RESET check_function_bodies", "INSERT INTO t VALUES (11, 1, 'x')"),
+        onT("sql-standard function body").run(
+            "CREATE FUNCTION s(x INT) RETURNS BIGINT LANGUAGE sql "
+            + "BEGIN ATOMIC SELECT count(*) FROM t WHERE a > x; END",
+            "INSERT INTO t VALUES (11, 1, 'x')"),
+        ddl("aggregate, operator and cast").run(
+            "CREATE AGGREGATE mysum(INT) (sfunc = int4pl, stype = INT, initcond = '0')",
+            "CREATE FUNCTION addabs(INT, INT) RETURNS INT LANGUAGE sql IMMUTABLE AS "
+            + "'SELECT abs($1) + abs($2)'",
+            "CREATE OPERATOR +++ (leftarg = INT, rightarg = INT, function = addabs)",
+            "CREATE TYPE ct AS (x INT)", "CREATE FUNCTION to_ct(INT) RETURNS ct LANGUAGE sql "
+            + "IMMUTABLE AS 'SELECT ROW($1)::ct'",
+            "CREATE CAST (INT AS ct) WITH FUNCTION to_ct(INT)",
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT DEFAULT (1 +++ -2))",
+            "INSERT INTO t (id) VALUES (1)", "DROP AGGREGATE mysum(INT)"),
+        onT("ordinary and always triggers").run(
+            "CREATE TABLE log (id INT PRIMARY KEY, w TEXT)",
+            "CREATE FUNCTION lg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+            + "INSERT INTO c.log VALUES (NEW.id, TG_NAME) ON CONFLICT DO NOTHING; RETURN NEW; "
+            + "END $$",
+            "CREATE TRIGGER o AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg()",
+            "INSERT INTO t VALUES (11, 1, 'x')", "ALTER TABLE t DISABLE TRIGGER o",
+            "INSERT INTO t VALUES (12, 1, 'x')", "DROP TRIGGER o ON t"));
   }
 
   @Test
@@ -87,8 +199,14 @@ public class TestPgSubscriptionDdlCasesObjects extends BasePgSubscriptionDdlCase
             "CREATE EXTENSION IF NOT EXISTS postgres_fdw",
             "CREATE SERVER sv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'localhost')",
             "CREATE USER MAPPING FOR plain SERVER sv OPTIONS (user 'u')",
-            "CREATE FOREIGN TABLE ft (id INT) SERVER sv", "ALTER FOREIGN TABLE ft ADD COLUMN x INT",
-            "DROP FOREIGN TABLE ft", "DROP SERVER sv CASCADE"),
+            "CREATE FOREIGN TABLE ft (id INT) SERVER sv", "DROP FOREIGN TABLE ft",
+            "DROP SERVER sv CASCADE"),
+        ddl("alter foreign table").run(
+            "CREATE EXTENSION IF NOT EXISTS postgres_fdw",
+            "CREATE SERVER sv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'localhost')",
+            "CREATE FOREIGN TABLE ft (id INT) SERVER sv", "ALTER FOREIGN TABLE ft ADD COLUMN x INT")
+            .stops("ALTER FOREIGN TABLE is not replicated",
+                   "ALTER FOREIGN TABLE ft ADD COLUMN x INT"),
         onT("drop owned").run(
             "GRANT ALL ON SCHEMA c TO owner1", "ALTER TABLE t OWNER TO owner1",
             "DROP OWNED BY owner1").stops("whatever the role owns", "DROP OWNED BY owner1"),

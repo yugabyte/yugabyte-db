@@ -99,4 +99,99 @@ public class TestPgSubscriptionDdlCasesTransactions extends BasePgSubscriptionDd
             "CREATE TABLE ro (id INT PRIMARY KEY)", "INSERT INTO ro VALUES (1)", "RESET ROLE",
             "INSERT INTO ro VALUES (2)"));
   }
+
+  @Test
+  public void testDdlAndDml() throws Exception {
+    runCases(
+        onT("rows around ADD COLUMN").run(
+            "BEGIN", "INSERT INTO t VALUES (11, 1, 'x')", "UPDATE t SET a = 0 WHERE id = 1",
+            "ALTER TABLE t ADD COLUMN x INT", "INSERT INTO t VALUES (12, 1, 'x', 5)",
+            "UPDATE t SET x = 6 WHERE id = 11", "DELETE FROM t WHERE id = 2", "COMMIT"),
+        onT("rows around DROP COLUMN").run(
+            "BEGIN", "INSERT INTO t VALUES (11, 1, 'x')", "ALTER TABLE t DROP COLUMN a",
+            "INSERT INTO t VALUES (12, 'x')", "UPDATE t SET b = 'q' WHERE id = 11", "COMMIT"),
+        onT("rows around RENAME COLUMN").run(
+            "BEGIN", "INSERT INTO t VALUES (11, 1, 'x')", "ALTER TABLE t RENAME COLUMN a TO z",
+            "INSERT INTO t (id, z) VALUES (12, 7)", "UPDATE t SET z = 8 WHERE id = 11", "COMMIT"),
+        ddl("create, insert, index, insert").run(
+            "BEGIN", "CREATE TABLE n (id INT PRIMARY KEY, a INT)", "INSERT INTO n VALUES (1, 1)",
+            "CREATE INDEX n_a ON n (a)", "INSERT INTO n VALUES (2, 2)", "COMMIT"),
+        onT("insert, truncate, insert").run(
+            "BEGIN", "INSERT INTO t VALUES (11, 1, 'x')", "TRUNCATE t",
+            "INSERT INTO t VALUES (11, 2, 'y')", "COMMIT", "INSERT INTO t VALUES (12, 2, 'y')"),
+        onT("several DDLs on several tables").run(
+            "BEGIN", "ALTER TABLE t ADD COLUMN x INT", "CREATE TABLE n (id INT PRIMARY KEY)",
+            "INSERT INTO n VALUES (1)", "ALTER TABLE n ADD COLUMN y INT",
+            "ALTER TABLE t DROP COLUMN a",
+            "INSERT INTO n VALUES (2, 2)", "INSERT INTO t VALUES (11, 'x', 1)", "COMMIT"),
+        onT("ddl on another table between rows").run(
+            "INSERT INTO t VALUES (11, 1, 'x')", "CREATE TABLE o (id INT)",
+            "CREATE VIEW v AS SELECT 1",
+            "INSERT INTO t VALUES (12, 1, 'x')", "DROP TABLE o",
+            "INSERT INTO t VALUES (13, 1, 'x')"),
+        ddl("enum value used in the next transaction").setup(
+            "CREATE TYPE e AS ENUM ('a')", "CREATE TABLE t (id INT PRIMARY KEY, v e)").run(
+            "ALTER TYPE e ADD VALUE 'b'", "INSERT INTO t VALUES (1, 'b')",
+            "ALTER TYPE e ADD VALUE 'c'", "INSERT INTO t VALUES (2, 'c')"),
+        ddl("ddl and many rows in one transaction").run(
+            "BEGIN", "CREATE TABLE big (id INT PRIMARY KEY, v TEXT)",
+            "INSERT INTO big SELECT g, 'v' || g FROM generate_series(1, 20000) g",
+            "ALTER TABLE big ADD COLUMN x INT DEFAULT 1", "UPDATE big SET x = 2 WHERE id <= 1000",
+            "COMMIT"));
+  }
+
+  @Test
+  public void testSavepointsAndRollbacks() throws Exception {
+    runCases(
+        onT("ddl rolled back to a savepoint").run(
+            "BEGIN", "INSERT INTO t VALUES (11, 1, 'x')", "SAVEPOINT s",
+            "ALTER TABLE t ADD COLUMN x INT", "INSERT INTO t VALUES (12, 1, 'x', 5)",
+            "ROLLBACK TO s", "INSERT INTO t VALUES (13, 1, 'x')", "COMMIT",
+            "INSERT INTO t VALUES (14, 1, 'x')"),
+        onT("ddl kept, later rows rolled back").run(
+            "BEGIN", "ALTER TABLE t ADD COLUMN x INT", "SAVEPOINT s",
+            "INSERT INTO t VALUES (12, 1, 'x', 5)", "ROLLBACK TO s",
+            "INSERT INTO t VALUES (13, 1, 'x', 6)", "COMMIT"),
+        onT("nested savepoints").run(
+            "BEGIN", "SAVEPOINT a", "ALTER TABLE t ADD COLUMN x INT", "SAVEPOINT b",
+            "ALTER TABLE t ADD COLUMN y INT", "ROLLBACK TO b", "ALTER TABLE t ADD COLUMN z INT",
+            "INSERT INTO t VALUES (11, 1, 'x', 2, 3)", "RELEASE a", "COMMIT"),
+        onT("table created in a rolled back savepoint").run(
+            "BEGIN", "SAVEPOINT a", "CREATE TABLE n (id INT PRIMARY KEY)",
+            "INSERT INTO n VALUES (1)",
+            "ROLLBACK TO a", "CREATE TABLE n (id INT PRIMARY KEY, other TEXT)",
+            "INSERT INTO n VALUES (1, 'x')", "COMMIT", "INSERT INTO n VALUES (2, 'y')"),
+        onT("whole transaction rolled back").run(
+            "BEGIN", "ALTER TABLE t ADD COLUMN x INT", "CREATE TABLE n (id INT PRIMARY KEY)",
+            "INSERT INTO n VALUES (1)", "ROLLBACK", "INSERT INTO t VALUES (11, 1, 'x')"));
+  }
+
+  /** The publisher's sender reaches the CREATE after the table is gone. */
+  @Test
+  public void testCreateAndDrop() throws Exception {
+    runCases(
+        ddl("create and drop in one transaction").run(
+            "BEGIN", "CREATE TABLE n (id INT PRIMARY KEY)", "INSERT INTO n VALUES (1)",
+            "DROP TABLE n", "COMMIT", "CREATE TABLE k (id INT PRIMARY KEY)",
+            "INSERT INTO k VALUES (1)"),
+        ddl("create and drop in two transactions").run(
+            "CREATE TABLE n (id INT PRIMARY KEY)", "INSERT INTO n VALUES (1)", "DROP TABLE n",
+            "CREATE TABLE k (id INT PRIMARY KEY)", "INSERT INTO k VALUES (1)"),
+        ddl("create, drop and create again").run(
+            "CREATE TABLE n (id INT PRIMARY KEY)", "INSERT INTO n VALUES (1)", "DROP TABLE n",
+            "CREATE TABLE n (id INT PRIMARY KEY, x TEXT)", "INSERT INTO n VALUES (1, 'x')"),
+        ddl("create, rename and drop").run(
+            "CREATE TABLE n (id INT PRIMARY KEY)", "ALTER TABLE n RENAME TO n2",
+            "INSERT INTO n2 VALUES (1)", "DROP TABLE n2", "CREATE TABLE k (id INT PRIMARY KEY)",
+            "INSERT INTO k VALUES (1)"));
+  }
+
+  @Test
+  public void testCreateAndDropBehindALag() throws Exception {
+    runCases(
+        ddl("create and drop while the subscription is disabled").setup(
+            "CREATE TABLE k (id INT PRIMARY KEY)").run(
+            "CREATE TABLE n (id INT PRIMARY KEY)", "INSERT INTO n VALUES (1)", "DROP TABLE n",
+            "INSERT INTO k VALUES (1)").lagging());
+  }
 }
