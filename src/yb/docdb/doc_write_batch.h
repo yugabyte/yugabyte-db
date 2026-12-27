@@ -281,7 +281,9 @@ class DocWriteBatch {
   bool IsCdrEnabled() const { return cdr_enabled_; }
 
   void Clear();
-  bool IsEmpty() const { return put_batch_.empty() && lock_batch_.empty(); }
+  bool IsEmpty() const {
+    return put_batch_.empty() && lock_batch_.empty() && pg_truncate_info_.empty();
+  }
 
   size_t size() const { return put_batch_.size() + lock_batch_.size(); }
 
@@ -335,6 +337,9 @@ class DocWriteBatch {
   void DeleteVectorId(const vector_index::VectorId& id) {
     delete_vector_ids_.Append(id.AsSlice());
   }
+
+  // info is a serialized PgsqlTruncateInfoPB.
+  Status LogPgTruncate(std::string&& info);
 
   void SetIncludesPk(bool pk_is_known) {
     pk_is_known_ = pk_is_known;
@@ -411,6 +416,7 @@ class DocWriteBatch {
 
   MonoDelta ttl_;
   ValueBuffer delete_vector_ids_;
+  std::string pg_truncate_info_;
   boost::tribool pk_is_known_ = boost::indeterminate;
 
   bool cdr_enabled_;

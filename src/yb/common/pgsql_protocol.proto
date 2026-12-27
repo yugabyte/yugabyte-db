@@ -199,6 +199,17 @@ message PgsqlFetchSequenceParamsPB {
 // Data Writing Instructions - INSERT, UPDATE, DELETE, colocated TRUNCATE.
 //--------------------------------------------------------------------------------------------------
 
+// A TRUNCATE statement, as logical replication reports it. One is written per statement to the
+// system catalog tablet, in the transaction of the statement, and dropped when the transaction is
+// applied. CDC reads it from the transaction's intents.
+message PgsqlTruncateInfoPB {
+  // The system catalog tablet is shared by all databases.
+  optional uint32 database_oid = 1;
+  repeated uint32 table_oids = 2;
+  optional bool cascade = 3;
+  optional bool restart_identity = 4;
+}
+
 // Instruction.
 message PgsqlWriteRequestPB {
   // Statement types
@@ -209,6 +220,8 @@ message PgsqlWriteRequestPB {
     PGSQL_UPSERT = 4;
     PGSQL_TRUNCATE_COLOCATED = 5;
     PGSQL_FETCH_SEQUENCE = 6;
+    // Records a TRUNCATE for logical replication, see PgsqlTruncateInfoPB. Changes no row.
+    PGSQL_LOG_TRUNCATE = 7;
   }
 
   // ON CONFLICT action.
@@ -374,6 +387,9 @@ message PgsqlWriteRequestPB {
     CDR_CHECK_REFUSE = 2;
   }
   optional CdrCheck cdr_check = 35 [default = CDR_CHECK_NONE];
+
+  // Set for PGSQL_LOG_TRUNCATE.
+  optional PgsqlTruncateInfoPB truncate_info = 36;
 }
 
 //--------------------------------------------------------------------------------------------------

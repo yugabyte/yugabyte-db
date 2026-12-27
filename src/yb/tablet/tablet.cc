@@ -2397,7 +2397,7 @@ Status Tablet::WriteTransactionalBatch(
   boost::container::small_vector<uint8_t, 16> encoded_replicated_batch_idx_set;
   auto prepare_batch_data = VERIFY_RESULT(transaction_participant()->PrepareBatchData(
       transaction_id, batch_idx, &encoded_replicated_batch_idx_set,
-      !put_batch.write_pairs().empty()));
+      !put_batch.write_pairs().empty() || put_batch.has_pg_truncate_info()));
   if (!prepare_batch_data) {
     // If metadata is missing it could be caused by aborted and removed transaction.
     // In this case we should not add new intents for it.
@@ -2444,7 +2444,8 @@ Status Tablet::ApplyKeyValueRowOperations(
     HybridTime batch_hybrid_time, const docdb::StorageSet& apply_to_storages,
     docdb::XClusterTargetApplied xcluster_target_applied) {
   if (put_batch.write_pairs().empty() && put_batch.read_pairs().empty() &&
-      put_batch.lock_pairs().empty() && put_batch.apply_external_transactions().empty()) {
+      put_batch.lock_pairs().empty() && put_batch.apply_external_transactions().empty() &&
+      !put_batch.has_pg_truncate_info()) {
     return Status::OK();
   }
 
@@ -7775,8 +7776,8 @@ Status Tablet::GetLockStatus(const std::map<TransactionId, SubtxnSet>& transacti
              (!max_txn_locks_per_tablet || txn_intents_count <= max_txn_locks_per_tablet)) {
         DCHECK_EQ(intent_iter->key()[0], KeyEntryTypeAsChar::kTransactionId);
 
-        // The delete list record of a batch holds vector ids, not an intent key.
-        if (dockv::IsVectorIndexRecord(intent_iter->value())) {
+        // E.g. the delete list record of a batch, which holds vector ids and not an intent key.
+        if (dockv::IsNonIntentRecord(intent_iter->value())) {
           intent_iter->Next();
           continue;
         }

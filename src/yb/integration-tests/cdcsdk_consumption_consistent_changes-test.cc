@@ -9131,5 +9131,65 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestUnqualifiedTabletOutsideSlotH
   ASSERT_OK(InitVirtualWAL(stream_id_2, {table.table_id()}, kVWALSessionId2, slot_hash_range_2));
 }
 
+// A transaction on the system catalog tablet is read a few intents at a time, so a batch can end at
+// a TRUNCATE. None may be lost, repeated or moved, also when the virtual WAL is started again.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestPgTruncateRecordsAcrossGetChangesBatches) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_ddl_savepoint_support) = true;
+  ToggleDDLMode(/* use_legacy = */ false);
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* populate_safepoint_record */));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  auto rows_table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "rows_table"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (a SERIAL PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (a INT PRIMARY KEY REFERENCES t1)"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR ALL TABLES"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+
+  constexpr int kNumStatements = 4;
+  ASSERT_OK(conn.Execute("BEGIN"));
+  for (int i = 0; i != kNumStatements; ++i) {
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO rows_table VALUES ($0, $0)", i));
+    ASSERT_OK(conn.Execute("SAVEPOINT s"));
+    ASSERT_OK(conn.Execute("TRUNCATE t2"));
+    ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT s"));
+    ASSERT_OK(conn.ExecuteFormat("TRUNCATE t1 $0 CASCADE", i % 2 ? "RESTART IDENTITY" : ""));
+  }
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  std::vector<std::string> expected;
+  for (int i = 0; i != kNumStatements; ++i) {
+    expected.push_back(Format("INSERT $0", i));
+    expected.push_back(Format("TRUNCATE 2 tables, cascade: 1, restart identity: $0", i % 2));
+  }
+  // Several sizes, so that batches end at different places around the TRUNCATE records. With 1 or 2,
+  // a batch can send only the first write of a transaction. Its write id is 0, which is taken for
+  // the start of the transaction, so the same batch is read again.
+  for (int max_intent_records : {10, 11, 12, 13, 14, 15, 1000}) {
+    SCOPED_TRACE(Format("Max intent records: $0", max_intent_records));
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_max_stream_intent_records) = max_intent_records;
+    auto resp = ASSERT_RESULT(GetAllPendingTxnsFromVirtualWAL(
+        stream_id, {rows_table.table_id()}, 2 * kNumStatements, true /* init_virtual_wal */,
+        kVWALSessionId1, false /* allow_sending_feedback */));
+    std::vector<std::string> actual;
+    for (const auto& record : resp.records) {
+      const auto& row_message = record.row_message();
+      if (row_message.op() == RowMessage::INSERT &&
+          row_message.table_id() == rows_table.table_id()) {
+        actual.push_back(Format("INSERT $0", row_message.new_tuple(0).pg_ql_value().int32_value()));
+      } else if (row_message.op() == RowMessage::TRUNCATE) {
+        const auto& info = row_message.pg_truncate_info();
+        actual.push_back(Format(
+            "TRUNCATE $0 tables, cascade: $1, restart identity: $2", info.table_oids_size(),
+            info.cascade() ? 1 : 0, info.restart_identity() ? 1 : 0));
+      }
+    }
+    ASSERT_EQ(actual, expected);
+    ASSERT_OK(DestroyVirtualWAL());
+  }
+}
+
 }  // namespace cdc
 }  // namespace yb

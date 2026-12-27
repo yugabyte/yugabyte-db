@@ -87,6 +87,7 @@ class PgsqlWriteOperation :
   Status ApplyDelete(const DocOperationApplyData& data, const bool is_persist_needed);
   Status ApplyTruncateColocated(const DocOperationApplyData& data);
   Status ApplyFetchSequence(const DocOperationApplyData& data);
+  Status ApplyLogTruncate(const DocOperationApplyData& data);
 
   Status DeleteRow(const dockv::DocPath& row_path, DocWriteBatch* doc_write_batch,
                    const ReadOperationData& read_operation_data);

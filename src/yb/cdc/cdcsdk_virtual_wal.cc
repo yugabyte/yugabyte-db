@@ -849,9 +849,16 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
       if (!FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ||
           !(record->row_message().op() == RowMessage_Op_BEGIN ||
             record->row_message().op() == RowMessage_Op_COMMIT ||
+            record->row_message().op() == RowMessage_Op_TRUNCATE ||
             (IsDmlOnPgCatalogTableForDetectingDDL(record) &&
              (record->row_message().table_id() == pg_namespace_table_id_ ||
               VERIFY_RESULT(GetPublishedTableIdFromPgCatalogRecord(record)))))) {
+        continue;
+      }
+      // Slots that split a table by hash range usually feed one target, so only the first range
+      // sends the TRUNCATE. Today the others do not poll the sys catalog tablet at all.
+      if (record->row_message().op() == RowMessage_Op_TRUNCATE && slot_hash_range_ &&
+          slot_hash_range_->start_range != 0) {
         continue;
       }
     }
@@ -988,6 +995,12 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
           record_entry.first = *lsn_result;
           break;
         }
+        case RowMessage_Op_TRUNCATE: {
+          metadata.truncate_records++;
+          record_entry.second += 1;
+          record_entry.first = *lsn_result;
+          break;
+        }
         case RowMessage_Op_BEGIN: {
           RETURN_NOT_OK(AddEntryForBeginRecord({unique_id, record}));
           is_txn_in_progress = true;
@@ -1013,7 +1026,6 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
         }
 
         case RowMessage_Op_DDL: FALLTHROUGH_INTENDED;
-        case RowMessage_Op_TRUNCATE: FALLTHROUGH_INTENDED;
         case RowMessage_Op_READ: FALLTHROUGH_INTENDED;
         case RowMessage_Op_SAFEPOINT: FALLTHROUGH_INTENDED;
         case RowMessage_Op_UNKNOWN:
@@ -1079,6 +1091,7 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
         << ", insert_records: " << metadata.insert_records
         << ", update_records: " << metadata.update_records
         << ", delete_records: " << metadata.delete_records
+        << ", truncate_records: " << metadata.truncate_records
         << ", ddl_records: " << metadata.ddl_records
         << ", contains_publication_refresh_record: " << metadata.contains_publication_refresh_record
         << ", VWAL lag: " << vwal_lag.ToPrettyString()

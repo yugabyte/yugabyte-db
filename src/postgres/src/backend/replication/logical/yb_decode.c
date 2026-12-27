@@ -30,6 +30,7 @@
 #include "access/xact.h"
 #include "catalog/yb_type.h"
 #include "pg_yb_utils.h"
+#include "replication/logical.h"
 #include "replication/walsender_private.h"
 #include "replication/yb_decode.h"
 #include "replication/yb_virtual_wal_client.h"
@@ -46,6 +47,7 @@ static void YBDecodePublicationRefresh(LogicalDecodingContext *ctx,
 static void YBDecodeInsert(LogicalDecodingContext *ctx, XLogReaderState *record);
 static void YBDecodeUpdate(LogicalDecodingContext *ctx, XLogReaderState *record);
 static void YBDecodeDelete(LogicalDecodingContext *ctx, XLogReaderState *record);
+static void YbDecodeTruncate(LogicalDecodingContext *ctx, XLogReaderState *record);
 static void YBDecodeCommit(LogicalDecodingContext *ctx, XLogReaderState *record);
 
 static int	YBFindAttributeIndexInDescriptor(Relation relation, TupleDesc tupdesc,
@@ -140,6 +142,12 @@ YBLogicalDecodingProcessRecord(LogicalDecodingContext *ctx,
 		case YB_PG_ROW_MESSAGE_ACTION_DELETE:
 			{
 				YBDecodeDelete(ctx, record);
+				break;
+			}
+
+		case YB_PG_ROW_MESSAGE_ACTION_TRUNCATE:
+			{
+				YbDecodeTruncate(ctx, record);
 				break;
 			}
 
@@ -814,6 +822,9 @@ YBHandleRelcacheRefresh(LogicalDecodingContext *ctx, XLogReaderState *record)
 			yb_switch_fallthrough();
 		case YB_PG_ROW_MESSAGE_ACTION_COMMIT:
 			yb_switch_fallthrough();
+		case YB_PG_ROW_MESSAGE_ACTION_TRUNCATE:
+			/* Decoding it reads no catalog.  Replay sets its own context. */
+			yb_switch_fallthrough();
 		case YB_PG_ROW_MESSAGE_ACTION_PUBLICATION_REFRESH:
 			return;
 	}
@@ -879,4 +890,54 @@ YBLogTupleDescIfRequested(const YbVirtualWalRecord *yb_record,
 				 TupleDescAttr(tupdesc, attr_idx)->atttypid);
 		}
 	}
+}
+
+/*
+ * YB version of the DecodeTruncate function from decode.c
+ */
+static void
+YbDecodeTruncate(LogicalDecodingContext *ctx, XLogReaderState *record)
+{
+	const YbVirtualWalRecord *yb_record = record->yb_virtual_wal_record;
+	ReorderBufferChange *change;
+	uint64_t	read_time;
+	uint64_t	in_txn_limit;
+	const char *txn_id;
+
+	Assert(ctx->reader->ReadRecPtr == yb_record->lsn);
+	Assert(yb_record->truncate_table_count > 0);
+
+	/*
+	 * With two-way replication, a TRUNCATE sent back to where it came from
+	 * would remove the rows written there since.
+	 */
+	if (ctx->callbacks.filter_by_origin_cb != NULL &&
+		filter_by_origin_cb_wrapper(ctx, yb_record->xrepl_origin_id))
+		return;
+
+	/* The virtual WAL sends TRUNCATE only with transactional DDL support. */
+	if (!YbDmlHistoricalReadParams(yb_record, &read_time, &in_txn_limit,
+								   &txn_id))
+		return;
+
+	change = ReorderBufferAllocChange(ctx->reorder);
+	change->action = REORDER_BUFFER_CHANGE_TRUNCATE;
+	change->origin_id = yb_record->xrepl_origin_id;
+	change->data.truncate.cascade = yb_record->truncate_cascade;
+	change->data.truncate.restart_seqs = yb_record->truncate_restart_identity;
+	change->data.truncate.nrelids = yb_record->truncate_table_count;
+	change->data.truncate.relids =
+		ReorderBufferAllocRelids(ctx->reorder, yb_record->truncate_table_count);
+	memcpy(change->data.truncate.relids, yb_record->truncate_table_oids,
+		   yb_record->truncate_table_count * sizeof(Oid));
+	change->data.truncate.yb_read_time = read_time;
+	change->data.truncate.yb_in_txn_limit = in_txn_limit;
+	strlcpy(change->data.truncate.yb_txn_id, txn_id,
+			sizeof(change->data.truncate.yb_txn_id));
+
+	ReorderBufferProcessXid(ctx->reorder, yb_record->xid,
+							ctx->reader->ReadRecPtr);
+	ReorderBufferQueueChange(ctx->reorder, yb_record->xid,
+							 ctx->reader->ReadRecPtr, change,
+							 false /* toast_insert */ );
 }

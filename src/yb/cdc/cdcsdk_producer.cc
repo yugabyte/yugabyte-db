@@ -12,6 +12,8 @@
 
 #include "yb/cdc/cdc_producer.h"
 
+#include <span>
+
 #include <boost/algorithm/string/predicate.hpp>
 
 #include "yb/cdc/xrepl_stream_metadata.h"
@@ -22,6 +24,7 @@
 #include "yb/common/colocated_util.h"
 #include "yb/common/common_util.h"
 #include "yb/common/constants.h"
+#include "yb/common/entity_ids.h"
 #include "yb/common/opid.h"
 #include "yb/common/ql_type.h"
 #include "yb/common/schema_pbutil.h"
@@ -54,6 +57,7 @@
 #include "yb/tablet/transaction_participant.h"
 
 #include "yb/util/logging.h"
+#include "yb/util/pb_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status.h"
 #include "yb/util/status_format.h"
@@ -1176,7 +1180,7 @@ Status PopulateCDCSDKIntentRecord(
     const TransactionId& transaction_id,
     uint32_t xrepl_origin_id,
     const SubtxnSet& aborted_subtxns,
-    const std::vector<docdb::IntentKeyValueForCDC>& intents,
+    std::span<const docdb::IntentKeyValueForCDC> intents,
     const StreamMetadata& metadata,
     const std::shared_ptr<tablet::TabletPeer>& tablet_peer,
     const EnumOidLabelMap& enum_oid_label_map,
@@ -2059,6 +2063,41 @@ void FillCommitRecord(
   throughput_metrics->bytes_sent += proto_record->ByteSizeLong();
 }
 
+// Adds the record of a TRUNCATE statement logged in the transaction, see PgsqlTruncateInfoPB.
+Status PopulateCDCSDKPgTruncateRecord(
+    const OpId& op_id, const TransactionId& transaction_id, uint32_t xrepl_origin_id,
+    const docdb::IntentKeyValueForCDC& truncate, const StreamMetadata& metadata,
+    CDCSDKRequestSource request_source, HybridTime commit_time, GetChangesResponsePB* resp,
+    CDCThroughputMetrics* throughput_metrics) {
+  // Other clients do not know a TRUNCATE of several tables.
+  if (request_source != CDCSDKRequestSource::WALSENDER) {
+    return Status::OK();
+  }
+  auto info = VERIFY_RESULT(
+      pb_util::ParseFromSlice<PgsqlTruncateInfoPB>(truncate.pg_truncate_info));
+  if (info.database_oid() != VERIFY_RESULT(GetPgsqlDatabaseOid(metadata.GetNamespaceId()))) {
+    return Status::OK();
+  }
+
+  auto* proto_record = resp->add_cdc_sdk_proto_records();
+  auto* row_message = proto_record->mutable_row_message();
+  row_message->set_op(RowMessage_Op_TRUNCATE);
+  row_message->set_transaction_id(transaction_id.ToString());
+  row_message->set_commit_time(commit_time.ToUint64());
+  row_message->set_record_time(truncate.intent_ht.hybrid_time().ToUint64());
+  if (xrepl_origin_id) {
+    row_message->set_xrepl_origin_id(xrepl_origin_id);
+  }
+  *row_message->mutable_pg_truncate_info() = std::move(info);
+  SetCDCSDKOpId(
+      op_id.term, op_id.index, truncate.write_id, truncate.reverse_index_key,
+      proto_record->mutable_cdc_sdk_op_id());
+
+  throughput_metrics->records_sent++;
+  throughput_metrics->bytes_sent += proto_record->ByteSizeLong();
+  return Status::OK();
+}
+
 Status ProcessIntents(
     const OpId& op_id, const TransactionId& transaction_id, uint32_t xrepl_origin_id,
     const SubtxnSet& aborted, const StreamMetadata& metadata,
@@ -2097,6 +2136,9 @@ Status ProcessIntents(
   }
 
   for (auto& keyValue : *keyValueIntents) {
+    if (!keyValue.pg_truncate_info.empty()) {
+      continue;
+    }
     dockv::SubDocKey sub_doc_key;
     CHECK_OK(
         sub_doc_key.FullyDecodeFrom(Slice(keyValue.key_buf), dockv::HybridTimeRequired::kFalse));
@@ -2115,12 +2157,30 @@ Status ProcessIntents(
   bool end_of_transaction = (stream_state->key.empty()) && (stream_state->write_id == 0);
 
   // Need to populate the CDCSDKRecords
-  if (!keyValueIntents->empty()) {
-    RETURN_NOT_OK(PopulateCDCSDKIntentRecord(
-        op_id, transaction_id, xrepl_origin_id, aborted, *keyValueIntents, metadata, tablet_peer,
-        enum_oid_label_map, composite_atts_map, request_source, cached_schema_details,
-        schema_packing_storages, resp, consumption, &write_id, &reverse_index_key, commit_time,
-        client, end_of_transaction, throughput_metrics));
+  std::span<const docdb::IntentKeyValueForCDC> intents_left(*keyValueIntents);
+  while (!intents_left.empty()) {
+    const auto truncate = std::ranges::find_if(
+        intents_left, [](const auto& intent) { return !intent.pg_truncate_info.empty(); });
+    const auto rows = intents_left.first(truncate - intents_left.begin());
+    const bool found_truncate = truncate != intents_left.end();
+    if (!rows.empty()) {
+      // A row record stays open while later intents could extend it. Those are never on the other
+      // side of a TRUNCATE, so close it there like at the end of the transaction.
+      RETURN_NOT_OK(PopulateCDCSDKIntentRecord(
+          op_id, transaction_id, xrepl_origin_id, aborted, rows, metadata, tablet_peer,
+          enum_oid_label_map, composite_atts_map, request_source, cached_schema_details,
+          schema_packing_storages, resp, consumption, &write_id, &reverse_index_key, commit_time,
+          client, end_of_transaction || found_truncate, throughput_metrics));
+    }
+    if (!found_truncate) {
+      break;
+    }
+    RETURN_NOT_OK(PopulateCDCSDKPgTruncateRecord(
+        op_id, transaction_id, xrepl_origin_id, *truncate, metadata, request_source, commit_time,
+        resp, throughput_metrics));
+    write_id = truncate->write_id;
+    reverse_index_key = truncate->reverse_index_key;
+    intents_left = intents_left.subspan(rows.size() + 1);
   }
 
   if (end_of_transaction && FLAGS_cdc_reload_schema_after_txn_schema_change) {

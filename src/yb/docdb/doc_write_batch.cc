@@ -911,6 +911,14 @@ void DocWriteBatch::Clear() {
   put_batch_.clear();
   cache_.Clear();
   row_control_fields_ = {};
+  pg_truncate_info_.clear();
+}
+
+Status DocWriteBatch::LogPgTruncate(std::string&& info) {
+  RSTATUS_DCHECK(
+      pg_truncate_info_.empty(), IllegalState, "A write batch can log only one TRUNCATE");
+  pg_truncate_info_ = std::move(info);
+  return Status::OK();
 }
 
 void DocWriteBatch::SetCdrMetadata(const CdrMetadata& cdr_metadata) {
@@ -957,6 +965,9 @@ void DocWriteBatch::MoveToWriteBatchPB(LWKeyValueWriteBatchPB *kv_pb) const {
     if (FLAGS_vector_index_delete_list_with_subtransaction) {
       kv_pb->set_delete_vector_ids_with_subtransaction(true);
     }
+  }
+  if (!pg_truncate_info_.empty()) {
+    kv_pb->dup_pg_truncate_info(pg_truncate_info_);
   }
   MoveLocksToWriteBatchPB(kv_pb, /* is_lock= */ true);
   if (has_ttl()) {

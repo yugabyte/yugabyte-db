@@ -4560,6 +4560,13 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_enable_replication_slot_truncate', type => 'bool', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Autoflag to enable logical replication of TRUNCATE. Not to be touched by users.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_enable_replication_slot_truncate',
+  boot_val => 'true',
+},
+
 { name => 'yb_enable_retry_after_non_atomic_commit', type => 'bool', context => 'PGC_USERSET', group => 'COMPAT_OPTIONS_PREVIOUS',
   short_desc => 'Allow query layer retries of CALL/DO statements after an in-procedure COMMIT.',
   long_desc => 'When enabled, the query layer will retry CALL and DO statements on conflict or read-restart errors even if the procedure or DO block has already performed a COMMIT. This can lead to re-execution of already-committed work (e.g., duplicate inserts) and is provided only as a compatibility option to revert to the old behavior. The default (off) is the safe behavior.',

@@ -70,6 +70,10 @@ extern void YBCDropTable(Relation rel);
 
 extern void YbUnsafeTruncate(Relation rel);
 
+extern bool YbIsTruncateLoggingEnabled(void);
+
+extern void YbLogTruncate(List *relids, bool cascade, bool restart_seqs);
+
 extern void YBCCreateIndex(const char *indexName,
 						   IndexInfo *indexInfo,
 						   TupleDesc indexTupleDesc,

@@ -11403,7 +11403,7 @@ YbPublicationCacheCallback(Datum arg, int cacheid, uint32 hashvalue)
  * CDCSDK may be active in this database.  The result is cached at the session
  * level and invalidated via a syscache callback when publications change.
  */
-static bool
+bool
 YbDatabaseHasPublications(void)
 {
 	if (!yb_publication_callback_registered)

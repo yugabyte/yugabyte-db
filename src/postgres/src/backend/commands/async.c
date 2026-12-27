@@ -4677,6 +4677,10 @@ ybNotifsPollerProcessRecord(const YbcPgRowMessage *record)
 			/* Just ignore the DELETE record. */
 			break;
 
+		case YB_PG_ROW_MESSAGE_ACTION_TRUNCATE:
+			/* Covers other tables of the database. */
+			break;
+
 		case YB_PG_ROW_MESSAGE_ACTION_COMMIT:
 			list_sort(ybNotifsPollerPendingEntries,
 					  ybNotifsPollerPendingEntryCmp);

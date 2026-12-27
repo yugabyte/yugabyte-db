@@ -77,6 +77,7 @@
 #include "yb/yql/pggate/pg_function.h"
 #include "yb/yql/pggate/pg_global_view_read.h"
 #include "yb/yql/pggate/pg_insert.h"
+#include "yb/yql/pggate/pg_log_truncate.h"
 #include "yb/yql/pggate/pg_memctx.h"
 #include "yb/yql/pggate/pg_sample.h"
 #include "yb/yql/pggate/pg_select.h"
@@ -322,6 +323,7 @@ struct TagsResolver<PgDmlWrite> {
   static constexpr StatementTags<PgDmlWrite> kTags = {
       StatementTag<PgInsert>(),
       StatementTag<PgDelete>(),
+      StatementTag<PgLogTruncate>(),
       StatementTag<PgTruncateColocated>(),
       StatementTag<PgUpdate>()
   };
@@ -337,6 +339,7 @@ struct TagsResolver<PgDml> {
       // PgDmlWrite
       StatementTag<PgInsert>(),
       StatementTag<PgDelete>(),
+      StatementTag<PgLogTruncate>(),
       StatementTag<PgTruncateColocated>(),
       StatementTag<PgUpdate>()
   };
@@ -1814,6 +1817,27 @@ Status PgApiImpl::NewTruncateColocated(
 
 Status PgApiImpl::ExecTruncateColocated(PgStatement* handle) {
   return VERIFY_RESULT_REF(GetStatementAs<PgTruncateColocated>(handle)).Exec();
+}
+
+// Log Truncate ------------------------------------------------------------------------------------
+
+Status PgApiImpl::NewLogTruncate(
+    const PgObjectId& catalog_table_id, const YbcPgTableLocalityInfo& locality_info,
+    std::span<const YbcPgOid> table_oids, bool cascade, bool restart_identity,
+    PgStatement** handle) {
+  *handle = nullptr;
+  return AddToCurrentPgMemctx(
+      VERIFY_RESULT(PgLogTruncate::Make(
+          pg_session_, catalog_table_id, locality_info, table_oids, cascade, restart_identity)),
+      handle);
+}
+
+Status PgApiImpl::ExecLogTruncate(PgStatement* handle) {
+  auto& statement = VERIFY_RESULT_REF(GetStatementAs<PgLogTruncate>(handle));
+  // CDC orders the TRUNCATE among the rows of its transaction by the time of the write. Rows sent
+  // to other tablets together with it could get a later time, although they were written before.
+  RETURN_NOT_OK(FlushBufferedOperations(PgFlushDebugContext::ExecuteDdl()));
+  return statement.Exec(ForceNonBufferable::kTrue);
 }
 
 // Select ------------------------------------------------------------------------------------------

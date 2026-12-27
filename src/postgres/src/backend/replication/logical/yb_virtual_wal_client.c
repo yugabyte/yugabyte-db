@@ -892,6 +892,8 @@ TrackUnackedTransaction(YbVirtualWalRecord *record)
 		case YB_PG_ROW_MESSAGE_ACTION_UPDATE:
 			yb_switch_fallthrough();
 		case YB_PG_ROW_MESSAGE_ACTION_DELETE:
+			yb_switch_fallthrough();
+		case YB_PG_ROW_MESSAGE_ACTION_TRUNCATE:
 			break;
 	}
 

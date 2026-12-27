@@ -634,6 +634,17 @@ class PgApiImpl {
   Status ExecTruncateColocated(PgStatement *handle);
 
   //------------------------------------------------------------------------------------------------
+  // Log Truncate.
+  Status NewLogTruncate(const PgObjectId& catalog_table_id,
+                        const YbcPgTableLocalityInfo& locality_info,
+                        std::span<const YbcPgOid> table_oids,
+                        bool cascade,
+                        bool restart_identity,
+                        PgStatement **handle);
+
+  Status ExecLogTruncate(PgStatement *handle);
+
+  //------------------------------------------------------------------------------------------------
   // Select.
   Status NewSelect(
       const PgObjectId& table_id, const PgObjectId& index_id,

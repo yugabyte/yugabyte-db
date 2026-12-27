@@ -195,11 +195,34 @@ For architectural details, see [Table rewrite and DROP TABLE handling](../../../
 
 ### What the client receives
 
-The replication protocol has no dedicated message for a table rewrite, a truncate, or a drop. For a table rewrite, the consumer receives a `Relation` message, as for any other `ALTER TABLE`. For a truncate or a drop, it receives only ordinary change records, so it has to infer the DDL from them. For each DDL, the records the consumer receives, and the open issue tracking the gap, are as follows:
+The replication protocol has no dedicated message for a table rewrite or a drop. For a table rewrite, the consumer receives a `Relation` message, as for any other `ALTER TABLE`. For a drop, it receives only ordinary change records, so it has to infer the DDL from them. For each DDL, the records the consumer receives, and the open issue tracking any gap, are as follows:
 
 - **Rewriting `ALTER TABLE`**: the updated relation metadata, as for any [column change](#column-changes), followed by every existing row streamed again from the new tablets. Consumers must tolerate rows they have already received, for example by applying inserts as upserts. Tracked in {{<issue 31636>}}.
-- **`TRUNCATE`**: no truncate record. Changes committed before the truncate that were not yet streamed are delivered first, followed by changes made after the truncate. The consumer cannot tell where the truncate happened, so an insert after the truncate that reuses a primary key arrives as an insert of a key the consumer already holds. Tracked in {{<issue 29674>}}.
+- **`TRUNCATE`**:
+  - In versions later than v2026.1, a `Truncate` message, as in PostgreSQL, at the position of the `TRUNCATE` among the other changes of its transaction. See [TRUNCATE](#truncate).
+  - In v2026.1, no truncate record. Changes committed before the truncate that were not yet streamed are delivered first, followed by changes made after the truncate. The consumer cannot tell where the truncate happened, so an insert after the truncate that reuses a primary key arrives as an insert of a key the consumer already holds. Tracked in {{<issue 29674>}}.
 - **`DROP TABLE`**: changes committed before the drop, after which no further records for the table are sent.
+
+### TRUNCATE
+
+In versions later than v2026.1, a replication slot sends a `Truncate` message for each `TRUNCATE` statement. The message lists the published tables that were truncated and says whether `CASCADE` and `RESTART IDENTITY` were used.
+
+- A publication sends truncates only if its `publish` option includes `truncate`, which it does by default. After you upgrade and finalize, subscribers of existing publications start to receive truncates and apply them. To avoid this, exclude them before you finalize the upgrade:
+
+    ```sql
+    ALTER PUBLICATION my_publication SET (publish = 'insert, update, delete');
+    ```
+
+- Truncates are recorded only in databases that have a publication. Output plugins that don't use publications, such as `wal2json` and `test_decoding`, don't receive truncates in a database without one.
+- Truncates are recorded only while [transactional DDL](../../../../architecture/transactions/transactional-ddl/) is enabled.
+- When several slots each stream a [range of hash codes](../yugabytedb-connector/#parallel-streaming) of a table, only the slot whose range starts at 0 sends the truncate. The other slots don't send the changes made to the table after it.
+- `TRUNCATE` and table rewrites reset the [replica identity](../key-concepts/#replica-identity) that a slot uses for the table to the cluster default, which is `CHANGE` unless configured otherwise. The PostgreSQL catalog still shows the identity that you set. Tracked in {{<issue 35978>}}. With the default of `CHANGE`:
+
+    - A slot that uses an output plugin that doesn't support `CHANGE`, such as `pgoutput`, stops with an error.
+    - A slot that uses `yboutput` no longer sends the old row for tables with the replica identity `FULL`. If the table has no primary key, updates and deletes don't identify the row that they change, so the target can't apply them. Replication can continue without them, leaving the target with different data.
+
+    To avoid this, set the [ysql_yb_default_replica_identity](../../../../reference/configuration/yb-tserver/#ysql-yb-default-replica-identity) flag to the replica identity that your tables need, instead of only using `ALTER TABLE ... REPLICA IDENTITY`.
+- The YugabyteDB connector skips truncates by default. See [skipped.operations](../yugabytedb-connector-properties/#skipped-operations).
 
 ### Colocated tables
 

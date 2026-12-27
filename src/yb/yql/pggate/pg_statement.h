@@ -48,6 +48,7 @@ YB_DEFINE_TYPED_ENUM(StmtOp, uint8_t,
     (kInsert)
     (kUpdate)
     (kDelete)
+    (kLogTruncate)
     (kTruncate)
     (kSelect)
     (kAlterDatabase)

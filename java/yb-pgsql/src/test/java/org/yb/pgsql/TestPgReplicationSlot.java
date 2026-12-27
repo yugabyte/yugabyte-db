@@ -6592,8 +6592,6 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       stmt.execute("ALTER TABLE t1 ALTER COLUMN b TYPE BIGINT");
       stmt.execute("ALTER TABLE t2 ADD COLUMN serial_num SERIAL");
       stmt.execute("ALTER TABLE t3 DROP COLUMN b");
-      // TODO(#29674): This should result in streaming a TRUNCATE message, similar to
-      // RELATION messages.
       stmt.execute("TRUNCATE TABLE t4");
       stmt.execute("DROP TABLE t5");
     }
@@ -6620,10 +6618,10 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       .start();
 
     List<PgOutputMessage> result = new ArrayList<PgOutputMessage>();
-    // 12 from first txn, 8 from DDLs, 5 from third txn. With transactional DDL, the DDL of a
-    // rewrite is decoded after the rewritten row, so the third txn re-sends the RELATIONs of t1
-    // and t2.
-    result.addAll(receiveMessage(stream, txnDdl ? 27 : 25));
+    // 12 from first txn, 8 from DDLs, 5 from third txn. With transactional DDL, the TRUNCATE adds 3,
+    // and the DDL of a rewrite is decoded after the rewritten row, so the third txn re-sends the
+    // RELATIONs of t1 and t2.
+    result.addAll(receiveMessage(stream, txnDdl ? 30 : 25));
 
     List<PgOutputMessage> expectedResult = new ArrayList<PgOutputMessage>() {
       {
@@ -6697,9 +6695,18 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
           LogSequenceNumber.valueOf(txnDdl ? "0/3C" : "0/E"),
           LogSequenceNumber.valueOf(txnDdl ? "0/3D" : "0/F")));
 
+        if (txnDdl) {
+          // TRUNCATE of t4.
+          add(PgOutputBeginMessage.CreateForComparison(LogSequenceNumber.valueOf("0/42"), 6));
+          add(PgOutputTruncateMessage.CreateForComparison(
+              1, false /* cascade */, false /* restartIdentity */));
+          add(PgOutputCommitMessage.CreateForComparison(
+              LogSequenceNumber.valueOf("0/42"), LogSequenceNumber.valueOf("0/43")));
+        }
+
         // Remaining txn.
         add(PgOutputBeginMessage.CreateForComparison(
-            LogSequenceNumber.valueOf(txnDdl ? "0/51" : "0/13"), txnDdl ? 8 : 5));
+            LogSequenceNumber.valueOf(txnDdl ? "0/52" : "0/13"), txnDdl ? 8 : 5));
         if (txnDdl) {
           add(PgOutputRelationMessage.CreateForComparison("public", "t1", 'c',
             Arrays.asList(PgOutputRelationMessageColumn.CreateForComparison("a", 23),
@@ -6725,8 +6732,8 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
             new PgOutputMessageTupleColumnValue("1"),
             new PgOutputMessageTupleColumnValue("1")))));
         add(PgOutputCommitMessage.CreateForComparison(
-          LogSequenceNumber.valueOf(txnDdl ? "0/51" : "0/13"),
-          LogSequenceNumber.valueOf(txnDdl ? "0/52" : "0/14")));
+          LogSequenceNumber.valueOf(txnDdl ? "0/52" : "0/13"),
+          LogSequenceNumber.valueOf(txnDdl ? "0/53" : "0/14")));
       }
     };
     assertEquals(expectedResult, result);

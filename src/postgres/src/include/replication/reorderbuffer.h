@@ -137,6 +137,11 @@ typedef struct ReorderBufferChange
 			bool		cascade;
 			bool		restart_seqs;
 			Oid		   *relids;
+
+			/* YB fields */
+			uint64		yb_read_time;
+			uint64		yb_in_txn_limit;
+			char		yb_txn_id[37];	/* UUID string (36) + NUL */
 		}			truncate;
 
 		/* Message with arbitrary data. */

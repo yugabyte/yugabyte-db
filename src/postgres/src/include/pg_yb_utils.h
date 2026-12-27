@@ -1935,6 +1935,7 @@ extern YbcPgStatement YbNewTruncateColocatedIgnoreNotFound(Relation rel,
 														   YbcPgTransactionSetting transaction_setting);
 extern YbcPgSkipIntentsOptimizationInfo YbGetSkipIntentsOptimizationInfoWrite(Relation rel);
 extern void YbEnableSkipIntentsForNewTransaction();
+extern bool YbDatabaseHasPublications(void);
 extern void YbMaybeDisableSkipIntentsForCDCSDK(Oid database_oid);
 extern void YbValidateFunctionSetItem(const VariableSetStmt *sstmt);
 

@@ -2590,13 +2590,38 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 						int			nrelations = 0;
 						Relation   *relations;
 
+						if (IsYugaByteEnabled())
+						{
+							const uint32_t *aborted_subtxn_set;
+							int			aborted_subtxn_set_size;
+
+							aborted_subtxn_set =
+								YBCGetAbortedSubtxnSet(change->data.truncate.yb_txn_id,
+													   &aborted_subtxn_set_size);
+							YBCSetHistoricalReadContext(change->data.truncate.yb_read_time,
+														change->data.truncate.yb_in_txn_limit,
+														change->data.truncate.yb_txn_id,
+														aborted_subtxn_set,
+														aborted_subtxn_set_size);
+						}
+
 						relations = palloc0_array(Relation, nrelids);
 						for (i = 0; i < nrelids; i++)
 						{
 							Oid			relid = change->data.truncate.relids[i];
 							Relation	rel;
 
-							rel = RelationIdGetRelation(relid);
+							/*
+							 * YB: As for DMLs, the plugin must see the replica
+							 * identity of the slot, since it can send the
+							 * schema of the relation here.
+							 */
+							if (IsYugaByteEnabled() &&
+								YbSlotHasReplicaIdentityForRelation(relid))
+								rel = YbGetRelationWithOverwrittenReplicaIdentity(relid,
+																				  YBCGetReplicaIdentityForRelation(relid));
+							else
+								rel = RelationIdGetRelation(relid);
 
 							if (!RelationIsValid(rel))
 								elog(ERROR, "could not open relation with OID %u", relid);

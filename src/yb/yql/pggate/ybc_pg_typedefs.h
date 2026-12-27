@@ -758,6 +758,7 @@ typedef enum {
   YB_PG_ROW_MESSAGE_ACTION_DELETE = 5,
   YB_PG_ROW_MESSAGE_ACTION_DDL = 6,
   YB_PG_ROW_MESSAGE_ACTION_PUBLICATION_REFRESH = 7,
+  YB_PG_ROW_MESSAGE_ACTION_TRUNCATE = 8,
 } YbcPgRowMessageAction;
 
 typedef struct {
@@ -782,6 +783,11 @@ typedef struct {
   // DocDB transaction id associated with the record.
   bool has_docdb_txn_id;
   char docdb_txn_id[37]; /* UUID string length (36) + null terminator */
+  // Valid for TRUNCATE, whose table_oid is kPgInvalidOid since it can cover several tables.
+  int truncate_table_count;
+  YbcPgOid* truncate_table_oids;
+  bool truncate_cascade;
+  bool truncate_restart_identity;
 } YbcPgRowMessage;
 
 // Subtransactions of a DocDB transaction rolled back to a savepoint.

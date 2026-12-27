@@ -163,6 +163,9 @@ struct IntentKeyValueForCDC {
   std::string reverse_index_key;
   DocHybridTime intent_ht;
   IntraTxnWriteId write_id = 0;
+  // Serialized PgsqlTruncateInfoPB. When set, this is a TRUNCATE statement and not an intent: it
+  // has no key and value.
+  std::string pg_truncate_info;
 
   std::string ToString() const;
 

@@ -1815,6 +1815,25 @@ YbcStatus YBCPgExecTruncateColocated(YbcPgStatement handle) {
   return ToYBCStatus(pgapi->ExecTruncateColocated(handle));
 }
 
+// Recording TRUNCATE for logical replication ------------------------------------------------------
+YbcStatus YBCPgNewLogTruncate(const YbcPgOid database_oid,
+                              const YbcPgOid catalog_table_relfilenode_oid,
+                              YbcPgTableLocalityInfo locality_info,
+                              const YbcPgOid *table_oids,
+                              size_t num_tables,
+                              bool cascade,
+                              bool restart_identity,
+                              YbcPgStatement *handle) {
+  const PgObjectId catalog_table_id(database_oid, catalog_table_relfilenode_oid);
+  return ToYBCStatus(pgapi->NewLogTruncate(
+      catalog_table_id, locality_info, std::span(table_oids, num_tables), cascade,
+      restart_identity, handle));
+}
+
+YbcStatus YBCPgExecLogTruncate(YbcPgStatement handle) {
+  return ToYBCStatus(pgapi->ExecLogTruncate(handle));
+}
+
 // SELECT Operations -------------------------------------------------------------------------------
 YbcStatus YBCPgNewSelect(
     YbcPgOid database_oid, YbcPgOid table_relfilenode_oid, const YbcPgPrepareParameters* params,
@@ -3089,6 +3108,8 @@ YbcPgRowMessageAction GetRowMessageAction(const yb::cdc::RowMessage& row_message
       return YB_PG_ROW_MESSAGE_ACTION_DELETE;
     case cdc::RowMessage_Op_DDL:
       return YB_PG_ROW_MESSAGE_ACTION_DDL;
+    case cdc::RowMessage_Op_TRUNCATE:
+      return YB_PG_ROW_MESSAGE_ACTION_TRUNCATE;
     default:
       LOG(FATAL) << Format("Received unexpected operation $0", row_message_pb.op());
       return YB_PG_ROW_MESSAGE_ACTION_UNKNOWN;
@@ -3218,6 +3239,14 @@ YbcStatus YBCPgGetCDCConsistentChanges(
       }
     }
 
+    const auto& truncate_info = row_message_pb.pg_truncate_info();
+    YbcPgOid* truncate_table_oids = nullptr;
+    if (!truncate_info.table_oids().empty()) {
+      truncate_table_oids = static_cast<YbcPgOid*>(
+          YBCPAlloc(sizeof(YbcPgOid) * truncate_info.table_oids_size()));
+      std::ranges::copy(truncate_info.table_oids(), truncate_table_oids);
+    }
+
     const auto& docdb_txn_id = row_message_pb.transaction_id();
     const bool has_docdb_txn_id = !docdb_txn_id.empty();
 
@@ -3237,7 +3266,11 @@ YbcStatus YBCPgGetCDCConsistentChanges(
         .xrepl_origin_id =
             row_message_pb.has_xrepl_origin_id() ? row_message_pb.xrepl_origin_id() : 0,
         .has_docdb_txn_id = has_docdb_txn_id,
-        .docdb_txn_id = {}};
+        .docdb_txn_id = {},
+        .truncate_table_count = truncate_info.table_oids_size(),
+        .truncate_table_oids = truncate_table_oids,
+        .truncate_cascade = truncate_info.cascade(),
+        .truncate_restart_identity = truncate_info.restart_identity()};
     if (has_docdb_txn_id) {
       snprintf(
           resp_rows[row_idx].docdb_txn_id, sizeof(resp_rows[row_idx].docdb_txn_id), "%s",
