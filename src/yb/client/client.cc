@@ -1904,7 +1904,18 @@ Result<CDCSDKStreamInfo> YBClient::GetCDCStream(
                                << " of replication slot " << replication_slot_name;
         continue;
       }
-      auto table_info = VERIFY_RESULT(GetYBTableInfoById(entry.first, true /* include_hidden */));
+      auto table_info_result = GetYBTableInfoById(entry.first, true /* include_hidden */);
+      if (!table_info_result.ok() && table_info_result.status().IsNotFound() &&
+          master::MasterError(table_info_result.status()) ==
+              master::MasterErrorPB::OBJECT_NOT_FOUND) {
+        // Deleted since the GetCDCStream response. Callers take NotFound to mean that the
+        // replication slot does not exist.
+        LOG_WITH_FUNC(WARNING) << "Skipping replica identity of deleted table " << entry.first
+                               << " of replication slot " << replication_slot_name << ": "
+                               << table_info_result.status();
+        continue;
+      }
+      auto table_info = VERIFY_RESULT(std::move(table_info_result));
 
       const auto pg_table_id = table_info.pg_table_id;
       auto table_oid = VERIFY_RESULT(
