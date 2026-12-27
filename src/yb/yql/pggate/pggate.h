@@ -705,7 +705,7 @@ class PgApiImpl {
   Status RecreateTransaction();
   Status RestartTransaction();
   Status RestartReadPoint();
-  void ResetRetryReadLimitCaps();
+  void EndReadRestartRetry();
   bool IsReadRestartRetryInProgress() const;
   void ClearForeignKeyReferenceCache();
   Status PrepareToCommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info);

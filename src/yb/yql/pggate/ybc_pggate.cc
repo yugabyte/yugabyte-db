@@ -2045,8 +2045,8 @@ YbcStatus YBCPgRestartReadPoint() {
   return ToYBCStatus(pgapi->RestartReadPoint());
 }
 
-void YBCPgResetRetryReadLimitCaps() {
-  pgapi->ResetRetryReadLimitCaps();
+void YBCPgEndReadRestartRetry() {
+  pgapi->EndReadRestartRetry();
 }
 
 bool YBCPgIsReadRestartRetryInProgress() {

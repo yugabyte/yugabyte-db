@@ -6601,7 +6601,7 @@ yb_exec_query_wrapper(MemoryContext exec_context,
 	YbResetRetryCounts();
 
 	if (IsYugaByteEnabled())
-		YBCPgResetRetryReadLimitCaps();
+		YBCPgEndReadRestartRetry();
 
 	/*
 	 * Reset the flag that tracks whether a non-atomic (in-procedure) COMMIT

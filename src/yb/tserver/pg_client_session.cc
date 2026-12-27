@@ -2446,31 +2446,7 @@ class PgClientSession::Impl {
       const PgRestartTransactionForRetryRequestPB& req,
       PgRestartTransactionForRetryResponsePB* resp, rpc::RpcContext* context) {
     VLOG_WITH_PREFIX_AND_FUNC(2) << req.ShortDebugString();
-    TEST_SYNC_POINT("PgClientSession::RestartTransactionForRetry");
-    const auto& session = Session(PgClientSessionKind::kPlain);
-    // The limits are taken only from a read point with a pending restart, i.e. the one that faced
-    // it. If a request with another read time serial no switched the session's read point since,
-    // no limits are returned and the retry gets full uncertainty windows: capping at another
-    // point's limits, e.g. a clamped catalog read point, could close the retry's windows.
-    if (session && session->read_point()->IsRestartRequired()) {
-      const auto& read_point = *session->read_point();
-      if (const auto global_limit = read_point.GetReadTime().global_limit;
-          global_limit.is_valid()) {
-        resp->set_global_limit_ht(global_limit.ToUint64());
-        auto& local_limits = *resp->mutable_local_limits();
-        for (const auto& [tablet, local_limit] : read_point.RestartLocalLimits()) {
-          local_limits[tablet] = local_limit.ToUint64();
-        }
-      }
-      // The retry reads at the current time, so it must already be past the restart time, which
-      // the restarting read's response propagated to this clock.
-      const auto restart_read_ht = read_point.GetRestartReadHt();
-      LOG_IF_WITH_PREFIX(DFATAL, read_point.Now() <= restart_read_ht)
-          << "Clock is not past the restart time " << restart_read_ht;
-    }
     switch (req.kind()) {
-      case PgRestartTransactionForRetryRequestPB::FETCH_GLOBAL_LOCAL_LIMITS_ONLY:
-        return Status::OK();
       case PgRestartTransactionForRetryRequestPB::REPLACE_DIST_TRANSACTION_ONLY:
         return ReplacePlainTransaction(context->GetClientDeadline());
       case PgRestartTransactionForRetryRequestPB::DEFAULT:
@@ -2496,6 +2472,7 @@ class PgClientSession::Impl {
     if (!txn) {
       return Status::OK();
     }
+    KeepRestartLimits();
     txn->Abort();
     session_data.session->SetTransaction(nullptr);
     txn = nullptr;
@@ -4384,8 +4361,8 @@ class PgClientSession::Impl {
   }
 
   // Sets up the plain session from what Postgres says, see PgSessionCommandPB. Nothing here depends
-  // on the previous request. txn_serial_no_ and read_time_serial_no_ are the numbers of the open transaction and of the read point that the
-  // session holds.
+  // on the previous request. txn_serial_no_ and read_time_serial_no_ are the numbers of the open
+  // transaction and of the read point that the session holds.
   template <class OptionsPB>
   Status ExecuteSessionCommands(
       const OptionsPB& options, CoarseTimePoint deadline, HybridTime in_txn_limit,
@@ -4455,6 +4432,9 @@ class PgClientSession::Impl {
           TakeReadTimePickedByTablet(), IllegalState,
           "The read time is not known until the response to the previous request");
     }
+    if (!use.is_read_restart_retry()) {
+      restart_limits_.reset();
+    }
     if (use.number() != read_time_serial_no_) {
       SwitchReadPoint(use.number());
     }
@@ -4494,7 +4474,10 @@ class PgClientSession::Impl {
             std::to_underlying(use.read_time_source()));
     }
     RETURN_NOT_OK(UpdateReadPointForXClusterConsistentReads(options, deadline, &read_point));
-    CapReadLimits(use, read_point);
+    if (use.is_read_restart_retry() &&
+        use.read_time_source() != ReadTimeSource::PICKED_AGAIN_BY_TABLET) {
+      CapReadLimits(read_point);
+    }
     return Status::OK();
   }
 
@@ -4503,6 +4486,7 @@ class PgClientSession::Impl {
   void SwitchReadPoint(uint64_t number) {
     auto& session = *Session(PgClientSessionKind::kPlain);
     auto& read_point = *session.read_point();
+    KeepRestartLimits();
     if (read_point.GetReadTime() && read_time_serial_no_ != kInvalidReadTimeSerialNo) {
       read_point_history_.Save(read_point, read_time_serial_no_);
     }
@@ -4513,21 +4497,37 @@ class PgClientSession::Impl {
     read_time_serial_no_ = number;
   }
 
-  template <class LimitCapsPB>
-  static void CapReadLimits(const LimitCapsPB& caps, ConsistentReadPoint& read_point) {
-    const auto global_cap = HybridTime::FromPB(caps.global_limit_cap_ht());
-    if (!global_cap) {
+  // Must be called before the session leaves the read point in use, because only that read point
+  // knows the limits. If it faced a read restart, the retry of the statement needs them. Those of
+  // an earlier restart of the statement are not lower, because they capped this read point.
+  void KeepRestartLimits() {
+    const auto& read_point = *Session(PgClientSessionKind::kPlain)->read_point();
+    if (!read_point.IsRestartRequired()) {
+      return;
+    }
+    TEST_SYNC_POINT("PgClientSession::KeepRestartLimits");
+    // The retry reads at the current time, so it must already be past the restart time, which
+    // the restarting read's response propagated to this clock.
+    const auto restart_read_ht = read_point.GetRestartReadHt();
+    LOG_IF_WITH_PREFIX(DFATAL, read_point.Now() <= restart_read_ht)
+        << "Clock is not past the restart time " << restart_read_ht;
+    restart_limits_ = RestartLimits{
+        .global_limit = read_point.GetReadTime().global_limit,
+        .local_limits = read_point.RestartLocalLimits()};
+  }
+
+  void CapReadLimits(ConsistentReadPoint& read_point) const {
+    // Without limits the retry gets full uncertainty windows.
+    if (!restart_limits_ || !restart_limits_->global_limit.is_valid()) {
       return;
     }
     // A read time picked by DocDB would get an uncapped global limit.
     if (!read_point.GetReadTime()) {
       read_point.SetCurrentReadTime();
     }
-    read_point.CapGlobalLimit(global_cap);
-    for (const auto& entry : caps.local_limit_caps()) {
-      using rpc::map_util::ExtractKey;
-      using rpc::map_util::ExtractValue;
-      read_point.CapLocalLimit(ExtractKey(entry), HybridTime(ExtractValue(entry)));
+    read_point.CapGlobalLimit(restart_limits_->global_limit);
+    for (const auto& [tablet, local_limit] : restart_limits_->local_limits) {
+      read_point.CapLocalLimit(tablet, local_limit);
     }
   }
 
@@ -5363,6 +5363,14 @@ class PgClientSession::Impl {
   uint64_t txn_serial_no_ = 0;
   // Whether Postgres ended that transaction. Used only by BeginTransaction.
   bool txn_ended_ = false;
+
+  // The limits of the last read point that faced a read restart, until a request comes that is not
+  // part of the retry.
+  struct RestartLimits {
+    HybridTime global_limit;
+    ConsistentReadPoint::HybridTimeMap local_limits;
+  };
+  std::optional<RestartLimits> restart_limits_;
   uint64_t read_time_serial_no_ = 0;
   ReadPointHistory read_point_history_;
   TransactionMetadata ddl_txn_metadata_;

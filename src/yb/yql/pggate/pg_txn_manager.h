@@ -62,7 +62,7 @@ YB_STRONGLY_TYPED_BOOL(IsCatalogSnapshot);
 
 // Reads the state of the current transaction, which Postgres owns (YbcPgTxnState), and sends what
 // it is told to. Decides when an operation needs a DocDB transaction, and keeps what belongs to it.
-// Also kept here: retry limits, DDL state, held object locks and imported snapshots.
+// Also kept here: DDL state, held object locks and imported snapshots.
 class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
  public:
   PgTxnManager(
@@ -82,9 +82,8 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   // Used by query layer retries. Both apply the change on the tserver before returning.
   Status RecreateTransaction(SetupPerformOptionsAccessorTag tag);
   Status RestartTransaction(SetupPerformOptionsAccessorTag tag);
-  Status RestartReadPoint(SetupPerformOptionsAccessorTag tag);
-  void ResetRetryReadLimitCaps();
-  bool IsReadRestartRetryInProgress() const { return read_restart_retry_in_progress_; }
+  void SetReadRestartRetry(bool value) { is_read_restart_retry_ = value; }
+  bool IsReadRestartRetryInProgress() const { return is_read_restart_retry_; }
   Status SetDdlStateInPlainTransaction();
   Status CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info);
   Status AbortPlainTransaction();
@@ -201,9 +200,8 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   void ClearHeldObjectLocks();
   void StartNewSession();
   using RetryRequestPB = tserver::PgRestartTransactionForRetryRequestPB;
-  Result<tserver::PgRestartTransactionForRetryResponsePB> RestartTransactionForRetry(
+  Status RestartTransactionForRetry(
       SetupPerformOptionsAccessorTag tag, RetryRequestPB::Kind kind);
-  void CapRetryReadLimits(const tserver::PgRestartTransactionForRetryResponsePB& resp);
   Status SetupSeparateDdlReadTimeOptions(
       tserver::PgPerformOptionsPB::ReadTimeOptionsPB& read_time_options,
       SkipReadTimeOptions skip_read_time_options, IsCatalogSnapshot is_catalog_snapshot) const;
@@ -255,12 +253,8 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   bool has_writes_ = false;
 
   std::optional<YbcReadPointHandle> catalog_read_point_;
-  // Each read restart of the statement being retried reports the global and per-tablet local limits
-  // of the read point that faced it; these keep the lowest of each across those restarts, and read
-  // points picked for the retry are capped at them.
-  HybridTime retry_global_limit_cap_;
-  google::protobuf::Map<std::string, uint64_t> retry_local_limit_caps_;
-  bool read_restart_retry_in_progress_ = false;
+  // The query is retried after a read restart, see PgSessionCommandPB::UseReadPointPB.
+  bool is_read_restart_retry_ = false;
   bool in_txn_blk_ = false;
   bool read_only_stmt_ = false;
 

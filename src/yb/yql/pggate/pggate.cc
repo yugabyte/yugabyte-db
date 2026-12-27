@@ -2233,11 +2233,13 @@ Status PgApiImpl::RestartTransaction() {
 }
 
 Status PgApiImpl::RestartReadPoint() {
-  return pg_txn_manager_->RestartReadPoint(ClearSessionState());
+  ClearSessionState();
+  pg_txn_manager_->SetReadRestartRetry(true);
+  return Status::OK();
 }
 
-void PgApiImpl::ResetRetryReadLimitCaps() {
-  pg_txn_manager_->ResetRetryReadLimitCaps();
+void PgApiImpl::EndReadRestartRetry() {
+  pg_txn_manager_->SetReadRestartRetry(false);
 }
 
 bool PgApiImpl::IsReadRestartRetryInProgress() const {

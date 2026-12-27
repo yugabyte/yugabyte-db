@@ -918,11 +918,10 @@ message PgSessionCommandPB {
     ReadTimeSource read_time_source = 2;
     uint32 follower_staleness_ms = 3;
     ReadHybridTimePB fixed_read_time = 4;
-    // While a statement is retried after a read restart, read points picked for it get a global
-    // limit no later than this, so the retry's uncertainty windows shrink and it converges.
-    fixed64 global_limit_cap_ht = 5;
-    // Per-tablet counterpart of global_limit_cap_ht, keyed by tablet id.
-    map<string, fixed64> local_limit_caps = 6;
+    // The statement is retried after a read restart. A read time that is picked for it gets limits
+    // no later than those of the read point that faced the restart. So the uncertainty windows of
+    // the retry shrink and it converges.
+    bool is_read_restart_retry = 5;
   }
 
   // The operation writes, locks rows or needs SERIALIZABLE reads. Comes before UseReadPoint,
@@ -1150,9 +1149,7 @@ message PgRestartTransactionForRetryRequestPB {
     DEFAULT = 0;
     // Replace the distributed transaction with a new one, keeping the txn_serial_no.
     REPLACE_DIST_TRANSACTION_ONLY = 1;
-    // Only return the limits of the read point that faced the restart; used by READ COMMITTED
-    // statement retries, which don't restart the transaction.
-    FETCH_GLOBAL_LOCAL_LIMITS_ONLY = 2;
+    reserved 2;
   }
   uint64 session_id = 1;
   PgPerformOptionsPB options = 2;
@@ -1161,9 +1158,7 @@ message PgRestartTransactionForRetryRequestPB {
 
 message PgRestartTransactionForRetryResponsePB {
   AppStatusPB status = 1;
-  // Global and per-tablet local limits of the plain session's read point before the restart.
-  fixed64 global_limit_ht = 2;
-  map<string, fixed64> local_limits = 3;
+  reserved 2, 3;
 }
 
 message PgTabletServerCountRequestPB {

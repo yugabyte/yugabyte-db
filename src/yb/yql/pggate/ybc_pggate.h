@@ -804,7 +804,7 @@ YbcStatus YBCPgBeginTransaction(int64_t start_time, uint64_t origination_time);
 YbcStatus YBCPgRecreateTransaction();
 YbcStatus YBCPgRestartTransaction();
 YbcStatus YBCPgRestartReadPoint();
-void YBCPgResetRetryReadLimitCaps();
+void YBCPgEndReadRestartRetry();
 bool YBCPgIsReadRestartRetryInProgress();
 // Flushes the buffered operations. ddl_commit_info is NULL when the transaction contains no DDL.
 YbcStatus YBCPgPrepareToCommitPlainTransaction(const YbcPgDdlCommitInfo *ddl_commit_info);

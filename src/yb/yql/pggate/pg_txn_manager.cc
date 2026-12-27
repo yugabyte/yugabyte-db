@@ -307,7 +307,7 @@ Status PgTxnManager::RecreateTransaction(SetupPerformOptionsAccessorTag tag) {
   const auto priority = priority_;
   ResetSession();
   priority_ = priority;
-  return ResultToStatus(RestartTransactionForRetry(tag, RetryRequestPB::DEFAULT));
+  return RestartTransactionForRetry(tag, RetryRequestPB::DEFAULT);
 }
 
 PgIsolationLevel PgTxnManager::GetPgIsolationLevel() const {
@@ -453,12 +453,11 @@ Status PgTxnManager::CalculateIsolation(
 Status PgTxnManager::RestartTransaction(SetupPerformOptionsAccessorTag tag) {
   // The tserver releases all object locks of the transaction when it restarts it.
   ClearHeldObjectLocks();
-  CapRetryReadLimits(VERIFY_RESULT(
-      RestartTransactionForRetry(tag, RetryRequestPB::REPLACE_DIST_TRANSACTION_ONLY)));
-  return Status::OK();
+  is_read_restart_retry_ = true;
+  return RestartTransactionForRetry(tag, RetryRequestPB::REPLACE_DIST_TRANSACTION_ONLY);
 }
 
-Result<tserver::PgRestartTransactionForRetryResponsePB> PgTxnManager::RestartTransactionForRetry(
+Status PgTxnManager::RestartTransactionForRetry(
     SetupPerformOptionsAccessorTag tag, RetryRequestPB::Kind kind) {
   tserver::PgPerformOptionsPB options;
   if (kind == RetryRequestPB::DEFAULT) {
@@ -466,36 +465,7 @@ Result<tserver::PgRestartTransactionForRetryResponsePB> PgTxnManager::RestartTra
         tag, options, NonTransactionalWrites::kFalse, /* read_time_action= */ {},
         SkipReadTimeOptions::kTrue));
   }
-  return client_->RestartTransactionForRetry(&options, kind);
-}
-
-void PgTxnManager::CapRetryReadLimits(const tserver::PgRestartTransactionForRetryResponsePB& resp) {
-  read_restart_retry_in_progress_ = true;
-  const auto global_limit = HybridTime::FromPB(resp.global_limit_ht());
-  if (!global_limit) {
-    return;
-  }
-  if (!retry_global_limit_cap_ || global_limit < retry_global_limit_cap_) {
-    retry_global_limit_cap_ = global_limit;
-  }
-  for (const auto& [tablet, local_limit] : resp.local_limits()) {
-    auto [it, inserted] = retry_local_limit_caps_.insert({tablet, local_limit});
-    if (!inserted) {
-      it->second = std::min(it->second, local_limit);
-    }
-  }
-}
-
-void PgTxnManager::ResetRetryReadLimitCaps() {
-  retry_global_limit_cap_ = HybridTime::kInvalid;
-  retry_local_limit_caps_.clear();
-  read_restart_retry_in_progress_ = false;
-}
-
-Status PgTxnManager::RestartReadPoint(SetupPerformOptionsAccessorTag tag) {
-  CapRetryReadLimits(VERIFY_RESULT(
-      RestartTransactionForRetry(tag, RetryRequestPB::FETCH_GLOBAL_LOCAL_LIMITS_ONLY)));
-  return Status::OK();
+  return ResultToStatus(client_->RestartTransactionForRetry(&options, kind));
 }
 
 Status PgTxnManager::CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info) {
@@ -522,7 +492,7 @@ Status PgTxnManager::FinishPlainTransaction(
     Commit commit, const std::optional<PgDdlCommitInfo>& ddl_commit_info) {
   // A query can end the transaction its retried statement ran in (a procedure's COMMIT) and start
   // another, whose reads must get full uncertainty windows.
-  ResetRetryReadLimitCaps();
+  is_read_restart_retry_ = false;
   if (PREDICT_FALSE(IsDdlMode() && IsDdlModeWithSeparateTransaction())) {
     // GH #22353 - A DML txn must be aborted or committed only when there is no active DDL txn
     // (ie. after any active DDL txn has itself committed or aborted). Silently ignoring this
@@ -699,7 +669,7 @@ bool PgTxnManager::ShouldClamp() const {
 Status PgTxnManager::CheckConflictsAcrossReadTimeOptions(
     std::optional<ReadTimeAction> read_time_action,
     NonTransactionalWrites ops_has_non_transactional_writes, bool has_read_time) const {
-  if (read_restart_retry_in_progress_) {
+  if (is_read_restart_retry_) {
     RSTATUS_DCHECK(
         !IsSerializableIsolation(), IllegalState,
         "Serializable transactions do not face read restart errors.");
@@ -847,11 +817,7 @@ Status PgTxnManager::AddSessionCommands(
     if (use.read_time_source() == tserver::PICKED_FOR_FOLLOWERS) {
       use.set_follower_staleness_ms(static_cast<uint32_t>(txn_state().follower_read_staleness_ms));
     }
-    if (retry_global_limit_cap_ && !IsSerializableIsolation() &&
-        use.read_time_source() != tserver::PICKED_AGAIN_BY_TABLET) {
-      use.set_global_limit_cap_ht(retry_global_limit_cap_.ToUint64());
-      *use.mutable_local_limit_caps() = retry_local_limit_caps_;
-    }
+    use.set_is_read_restart_retry(is_read_restart_retry_);
   }
   return Status::OK();
 }
@@ -1011,7 +977,7 @@ Status PgTxnManager::CheckConflictWithCrossTxnSnapshotTime(
       !txn_state().deferrable,
       NotSupported, "Deferred read point can't be used with exported/imported snapshot.");
   RSTATUS_DCHECK(
-      !read_restart_retry_in_progress_, IllegalState,
+      !is_read_restart_retry_, IllegalState,
       "Exported/imported snapshots must not be retried at a different read point.");
   SCHECK(
       !ShouldResetReadTime(read_time_action) && !ops_has_non_transactional_writes, NotSupported,
