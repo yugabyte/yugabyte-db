@@ -514,7 +514,7 @@ these differences.
 | `CREATE INDEX`, `DROP INDEX`, `ALTER INDEX` | Replayed, non-concurrently. An index whose build failed on the publisher never reaches the subscriber, so dropping, renaming or altering an index that is not there does nothing. |
 | `REINDEX` | The subscriber stops: what it repairs is specific to each side. |
 | `DROP OWNED`, `REASSIGN OWNED` | The subscriber stops. |
-| `ALTER FOREIGN TABLE` | The subscriber stops: it is not in xCluster's list. |
+| `ALTER FOREIGN TABLE`, `IMPORT FOREIGN SCHEMA` | Replayed. `IMPORT` runs again on the subscriber, against the foreign server as it is by then. |
 | `CREATE TABLE`, `DROP TABLE` | Replayed; membership as above. |
 | `CREATE TABLE AS`, `SELECT INTO` | Replayed without data. |
 | `TRUNCATE` | Replayed until the publisher sends it itself (#29674). |

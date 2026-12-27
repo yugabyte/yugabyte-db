@@ -1071,6 +1071,15 @@ ProcessSourceEventTriggerDDLCommands(JsonbInState *state)
 		{
 			should_replicate_ddl = !is_temporary_object;
 		}
+		else if (IsLogicalReplicationCapture() &&
+				 command_tag == CMDTAG_ALTER_FOREIGN_TABLE)
+		{
+			/*
+			 * CREATE FOREIGN TABLE and IMPORT FOREIGN SCHEMA also report one
+			 * for each column with options.
+			 */
+			should_replicate_ddl = true;
+		}
 		else if (IsIgnoredDdlCommand(command_tag))
 		{
 			/* A subscriber follows its publications' table lists. */
