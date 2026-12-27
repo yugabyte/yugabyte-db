@@ -60,19 +60,13 @@ YB_STRONGLY_TYPED_BOOL(NonTransactionalWrites);
 YB_STRONGLY_TYPED_BOOL(SkipReadTimeOptions);
 YB_STRONGLY_TYPED_BOOL(IsCatalogSnapshot);
 
-struct TxnReadPoint {
-  uint64_t txn; // Transaction serial number
-  uint64_t read_time_serial_no; // Read time serial number
-};
-
 // Reads the state of the current transaction, which Postgres owns (YbcPgTxnState), and sends what
-// it is told to. Still kept here: read points, retry limits, DDL state, held object locks and
+// it is told to. Still kept here: retry limits, DDL state, held object locks and
 // snapshots.
 class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
  public:
   PgTxnManager(
-      PgClient* pg_client, YbcPgCallbacks pg_callbacks, bool backend_should_take_object_locks,
-      std::atomic<uint64_t>& next_read_time_serial_no);
+      PgClient* pg_client, YbcPgCallbacks pg_callbacks, bool backend_should_take_object_locks);
 
   ~PgTxnManager();
 
@@ -88,7 +82,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   // Used by query layer retries. Both apply the change on the tserver before returning.
   Status RecreateTransaction(SetupPerformOptionsAccessorTag tag);
   Status RestartTransaction(SetupPerformOptionsAccessorTag tag);
-  Status ResetTransactionReadPoint(bool is_catalog_snapshot);
   Status RestartReadPoint(SetupPerformOptionsAccessorTag tag);
   void ResetRetryReadLimitCaps();
   bool IsReadRestartRetryInProgress() const { return read_restart_retry_in_progress_; }
@@ -150,16 +143,13 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   double GetTransactionPriority() const;
   YbcTxnPriorityRequirement GetTransactionPriorityType() const;
 
-  void DumpSessionState(YbcPgSessionState* session_data);
-  void RestoreSessionState(const YbcPgSessionState& session_data);
-
   [[nodiscard]] YbcReadPointHandle GetCurrentReadPoint() const;
-  [[nodiscard]] YbcReadPointHandle GetMaxReadPoint() const;
-  [[nodiscard]] TxnReadPoint GetCurrentReadPointState() const;
-  Status RestoreReadPoint(YbcReadPointHandle read_point);
-  // Restores the read point to saved_read_point.read_time, but only if the current
-  // txn matches saved_read_point.txn. If txn doesn't match, no restore is performed.
-  Status RestoreReadPoint(const TxnReadPoint& saved_read_point);
+  // Catalog operations use the read point of the catalog snapshot instead of the one that Postgres
+  // has in use. Returns the previous value, because catalog operations can be nested.
+  std::optional<YbcReadPointHandle> SetCatalogReadPoint(
+      std::optional<YbcReadPointHandle> read_point) {
+    return std::exchange(catalog_read_point_, read_point);
+  }
   Result<YbcReadPointHandle> RegisterSnapshotReadTime(uint64_t read_time, bool use_read_time);
 
   Result<std::string> ExportSnapshot(
@@ -189,10 +179,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
 
   YbcTxnPriorityRequirement GetTxnPriorityRequirement(RowMarkType row_mark_type) const;
 
-  void SetReadTimeHistoryCutoffDisabled(bool disabled) {
-    is_read_time_history_cutoff_disabled_ = disabled;
-  }
-
   bool UsingObjectLocksGloballyForCurrentTxn() const;
   bool UsingObjectLocksLocally() const;
 
@@ -205,34 +191,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   }
 
  private:
-  class ReadTimeSerialNo {
-   public:
-    explicit ReadTimeSerialNo(std::atomic<uint64_t>& next_read_time_serial_no);
-    void Set(uint64_t read_time_serial_no);
-    void StartTxn(bool preserve_read_time_history, YbcReadPointHandle catalog_read_time_serial_no);
-    void IncReadTime();
-    void IncMaxReadTime();
-    Status RestoreReadTime(uint64_t read_time_serial_no);
-    [[nodiscard]] uint64_t read_time() const { return read_time_; }
-    [[nodiscard]] uint64_t min_read_time() const { return min_read_time_; }
-    [[nodiscard]] uint64_t max_read_time() const { return max_read_time_; }
-    std::string ToString() const {
-      return YB_CLASS_TO_STRING(read_time, min_read_time, max_read_time);
-    }
-
-   private:
-    uint64_t NextReadTimeSerialNo();
-
-    std::atomic<uint64_t>& next_read_time_serial_no_;
-    uint64_t read_time_;
-    // Txn may have multiple valid read time values (i.e. multiple read times inside
-    // same transaction). The [min_read_time_, max_read_time_] segment describes the set of
-    // valid values for read_time_ for the current txn. The RestoreReadTime method checks that
-    // read_time_serial_no has a valid value in context of the current txn.
-    uint64_t min_read_time_;
-    uint64_t max_read_time_;
-  };
-
   const YbcPgTxnState& txn_state() const { return *pg_callbacks_.txn_state; }
 
   Result<YbcPgTxnOpNeeds> GetOperationNeeds(
@@ -275,8 +233,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   Status FinishPlainTransaction(
       Commit commit, const std::optional<PgDdlCommitInfo>& ddl_commit_info);
 
-  void StartReadTimeHistory();
-
   Status AddSessionCommands(
       tserver::PgPerformOptionsPB& options,
       NonTransactionalWrites ops_has_non_transactional_writes,
@@ -294,7 +250,7 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
 
   PgClient* client_;
 
-  ReadTimeSerialNo serial_no_;
+  std::optional<YbcReadPointHandle> catalog_read_point_;
   // Each read restart of the statement being retried reports the global and per-tablet local limits
   // of the read point that faced it; these keep the lowest of each across those restarts, and read
   // points picked for the retry are capped at them.
@@ -328,7 +284,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   // Object locks known to be held by the current transaction, see HeldObjectLocks in the .cc file.
   class HeldObjectLocks;
   const std::unique_ptr<HeldObjectLocks> held_object_locks_;
-  bool is_read_time_history_cutoff_disabled_{false};
 
 #ifndef NDEBUG
  public:

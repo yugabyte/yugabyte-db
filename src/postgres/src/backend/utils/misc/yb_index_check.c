@@ -28,6 +28,7 @@
 #include "access/htup_details.h"
 #include "access/relation.h"
 #include "access/tupdesc.h"
+#include "access/yb_xact_state.h"
 #include "catalog/heap.h"
 #include "catalog/index.h"
 #include "catalog/namespace.h"
@@ -322,7 +323,7 @@ yb_index_check(PG_FUNCTION_ARGS)
 	log_store.log_max_index_inconsistencies = log_num_errors;
 
 	uint64		original_read_point PG_USED_FOR_ASSERTS_ONLY =
-		YBCPgGetCurrentReadPoint();
+		YbGetXactState()->read_point;
 
 	bool		is_txn_block = IsTransactionBlock();
 
@@ -374,7 +375,7 @@ yb_index_check(PG_FUNCTION_ARGS)
 	 * yb_index_check() uses multiple snapshots in multi_snapshot_mode. Verify
 	 * that it restored the original read point at the end.
 	 */
-	Assert(original_read_point == YBCPgGetCurrentReadPoint());
+	Assert(original_read_point == YbGetXactState()->read_point);
 
 	rsinfo->returnMode = SFRM_Materialize;
 	rsinfo->setResult = log_store.tupstore;

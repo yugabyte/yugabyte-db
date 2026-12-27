@@ -24,6 +24,7 @@
 #ifndef YB_XACT_STATE_H
 #define YB_XACT_STATE_H
 
+#include "storage/proc.h"
 #include "yb/yql/pggate/util/ybc_util.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
 
@@ -45,7 +46,8 @@ extern void YbXactStateSetClampUncertaintyWindow(bool clamp);
 
 /* Read points */
 extern void YbXactStateEnsureReadPoint(void);
-extern void YbXactStateResetReadPoint(bool is_catalog_snapshot);
+extern YbcReadPointHandle YbXactStateNewReadPoint(bool is_catalog_snapshot);
+extern void YbXactStateSwitchReadPoint(YbcReadPointHandle read_point);
 
 /* Called by pggate through YbcPgCallbacks */
 extern void YbXactStateRecordOperation(const YbcPgTxnOpNeeds *needs);
@@ -54,6 +56,7 @@ extern YbcReadTimeSource YbXactStateGetReadTimeSource(bool is_catalog_snapshot,
 													  bool needed_before_response);
 
 /* Parallel workers */
+extern void YbXactStateSetParallelLeader(PGPROC *leader);
 extern void YbXactStateDump(YbcPgSessionState *session_state);
 extern void YbXactStateRestore(const YbcPgSessionState *session_state);
 

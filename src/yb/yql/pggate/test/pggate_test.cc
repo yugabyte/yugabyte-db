@@ -112,6 +112,7 @@ YbcPgTxnState txn_state;
 
 void NextTxnSerialNo() {
   ++txn_state.txn_serial_no;
+  txn_state.oldest_read_point = ++txn_state.read_point;
   txn_state.active_sub_transaction_id = kMinSubTransactionId;
 }
 

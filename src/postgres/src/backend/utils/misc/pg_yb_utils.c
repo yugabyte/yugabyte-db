@@ -9839,7 +9839,7 @@ YbOptionalReadPointHandle
 YbBuildCurrentReadPointHandle()
 {
 	return !YbSkipPgSnapshotManagement()
-		? YbMakeReadPointHandle(YBCPgGetCurrentReadPoint())
+		? YbMakeReadPointHandle(YbGetXactState()->read_point)
 		: (YbOptionalReadPointHandle)
 	{
 	};
@@ -9876,12 +9876,7 @@ YbResetTransactionReadPoint(bool is_catalog_snapshot)
 	 * Flush all earlier operations so that they complete on the previous snapshot.
 	 */
 	YBFlushBufferedOperations(YBCMakeFlushDebugContextGetTxnSnapshot());
-	YbXactStateResetReadPoint(is_catalog_snapshot);
-
-	if (!YBCIsLegacyModeForCatalogOps() && is_catalog_snapshot)
-		return YbMakeReadPointHandle(YBCPgGetMaxReadPoint());
-	else
-		return YbMakeReadPointHandle(YBCPgGetCurrentReadPoint());
+	return YbMakeReadPointHandle(YbXactStateNewReadPoint(is_catalog_snapshot));
 }
 
 /*

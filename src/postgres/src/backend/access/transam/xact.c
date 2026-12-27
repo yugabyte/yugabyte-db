@@ -2329,15 +2329,9 @@ YBCommitTransactionIntermediate(void)
 	if (!YBTransactionsEnabled())
 		return;
 
-	/*
-	 * The snapshots of the Postgres transaction outlive this commit, so their
-	 * read points must stay valid.
-	 */
-	YBCPgSetReadTimeHistoryCutoffDisabled(true);
 	status = YbCommitPlainTransaction(NULL /* ddl_commit_info */ );
 	if (!status)
 		status = YbBeginPlainTransaction();
-	YBCPgSetReadTimeHistoryCutoffDisabled(false);
 	HandleYBStatus(status);
 }
 

@@ -704,7 +704,6 @@ class PgApiImpl {
   Status BeginTransaction(int64_t start_time, uint64_t origination_time);
   Status RecreateTransaction();
   Status RestartTransaction();
-  Status ResetTransactionReadPoint(bool is_catalog_snapshot);
   Status RestartReadPoint();
   void ResetRetryReadLimitCaps();
   bool IsReadRestartRetryInProgress() const;
@@ -936,8 +935,7 @@ class PgApiImpl {
   Result<int64_t> GetCronLastMinute();
 
   [[nodiscard]] YbcReadPointHandle GetCurrentReadPoint() const;
-  [[nodiscard]] YbcReadPointHandle GetMaxReadPoint() const;
-  Status RestoreReadPoint(YbcReadPointHandle read_point);
+  Status FlushBeforeReadPointChange(YbcReadPointHandle read_point);
   Result<YbcReadPointHandle> RegisterSnapshotReadTime(uint64_t read_time, bool use_read_time);
   void PublishOldestReadPointSerialNo(uint64_t serial_no);
 
@@ -967,10 +965,6 @@ class PgApiImpl {
   Status ReleaseSessionObjectLock(const YbcObjectLockId& lock_id, bool release_all);
   Status WaitForLockersMultiple(
       const YbcObjectLockId* lock_ids, YbcObjectLockMode lock_mode, int num_locks);
-
-  void SetReadTimeHistoryCutoffDisabled(bool disabled) {
-    pg_txn_manager_->SetReadTimeHistoryCutoffDisabled(disabled);
-  }
 
   Result<bool> IsRowSkipped(
       YbcIsExplicitlyLockedRowSkippedCheckHandle handle, YbcPgExplicitRowLockErrorInfo& error_info);

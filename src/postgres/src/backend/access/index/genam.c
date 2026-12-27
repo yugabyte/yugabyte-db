@@ -634,7 +634,7 @@ systable_recheck_tuple(SysScanDesc sysscan, HeapTuple tup)
 	 * Upstream takes a fresh snapshot via GetCatalogSnapshot() for the
 	 * recheck.  There is no equivalent call here because every catalog read
 	 * in YB is bound to the current catalog snapshot by pggate (see
-	 * PgSession::UpdateReadPointForCatalogOps), which creates a new snapshot
+	 * PgSession::GetReadPointForCatalogOps), which creates a new snapshot
 	 * if the previous one was invalidated.  If acquiring the lock waited, it
 	 * ran AcceptInvalidationMessages() on the way out, which applied the
 	 * committed DDL's invalidation messages and dropped the old snapshot, so

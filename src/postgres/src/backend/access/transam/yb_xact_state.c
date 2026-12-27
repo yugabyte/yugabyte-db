@@ -36,6 +36,8 @@
 #include "access/xact.h"
 #include "access/yb_xact_state.h"
 #include "pg_yb_utils.h"
+#include "storage/proc.h"
+#include "utils/snapmgr.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 #include "yb/yql/pggate/ybc_pggate.h"
@@ -48,10 +50,27 @@ static YbcPgTxnState xact_state = {
 /* The last read point that YbXactStateEnsureReadPoint was called for. */
 static YbcReadPointHandle ensured_read_point = YbcInvalidReadPointHandle;
 
+/* NULL means the counter of this backend */
+static pg_atomic_uint64 *leader_last_read_point = NULL;
+
 const YbcPgTxnState *
 YbGetXactState(void)
 {
 	return &xact_state;
+}
+
+/* Must be called before the worker takes its first snapshot. */
+void
+YbXactStateSetParallelLeader(PGPROC *leader)
+{
+	leader_last_read_point = &leader->yb_last_read_point;
+}
+
+static YbcReadPointHandle
+next_read_point(void)
+{
+	return pg_atomic_add_fetch_u64(leader_last_read_point ? leader_last_read_point :
+								   &MyProc->yb_last_read_point, 1);
 }
 
 /*
@@ -61,8 +80,18 @@ YbGetXactState(void)
 void
 YbXactStateNextSerialNo(void)
 {
+	YbcReadPointHandle oldest = YbGetOldestReadPointHandle();
+
 	++xact_state.txn_serial_no;
 	xact_state.active_sub_transaction_id = TopSubTransactionId;
+	xact_state.read_point = next_read_point();
+
+	/*
+	 * Snapshots can outlive a transaction: the catalog snapshot, and those of a
+	 * COPY that commits after each batch.
+	 */
+	xact_state.oldest_read_point =
+		oldest != YbcInvalidReadPointHandle ? oldest : xact_state.read_point;
 }
 
 /*
@@ -201,18 +230,39 @@ YbXactStateSetClampUncertaintyWindow(bool clamp)
 void
 YbXactStateEnsureReadPoint(void)
 {
-	ensured_read_point = YBCPgGetCurrentReadPoint();
+	ensured_read_point = xact_state.read_point;
 }
 
-/* Continue with a new read point, for a new snapshot. */
-void
-YbXactStateResetReadPoint(bool is_catalog_snapshot)
+/*
+ * A new read point, for a new snapshot.  Catalog operations switch to the read
+ * point of the catalog snapshot themselves, others continue with the new one.
+ */
+YbcReadPointHandle
+YbXactStateNewReadPoint(bool is_catalog_snapshot)
 {
-	HandleYBStatus(YBCPgResetTransactionReadPoint(is_catalog_snapshot));
-	if (!is_catalog_snapshot &&
-		xact_state.pg_isolation_level == XACT_READ_COMMITTED &&
+	YbcReadPointHandle read_point = next_read_point();
+
+	if (is_catalog_snapshot)
+		return read_point;
+
+	xact_state.read_point = read_point;
+	if (xact_state.pg_isolation_level == XACT_READ_COMMITTED &&
 		*YBCGetGFlags()->ysql_rc_force_pick_read_time_on_pg_client)
-		ensured_read_point = YBCPgGetCurrentReadPoint();
+		ensured_read_point = read_point;
+	return read_point;
+}
+
+/* Continue with the read point of a snapshot that is active again. */
+void
+YbXactStateSwitchReadPoint(YbcReadPointHandle read_point)
+{
+	/* The tserver session has forgotten the read times of older ones */
+	if (read_point < xact_state.oldest_read_point)
+		elog(ERROR, "read point " UINT64_FORMAT " is older than the oldest one, " UINT64_FORMAT,
+			 read_point, xact_state.oldest_read_point);
+
+	HandleYBStatus(YBCPgFlushBeforeReadPointChange(read_point));
+	xact_state.read_point = read_point;
 }
 
 /*
@@ -252,7 +302,7 @@ YbXactStateGetReadTimeSource(bool is_catalog_snapshot,
 		return YB_READ_TIME_PICKED_NOW_DEFERRED;
 
 	if (needed_before_response ||
-		ensured_read_point == YBCPgGetCurrentReadPoint() ||
+		ensured_read_point == xact_state.read_point ||
 		(IsInParallelMode() && !yb_skip_ensure_read_time_in_parallel_execution))
 		return YB_READ_TIME_PICKED_NOW;
 
@@ -280,6 +330,7 @@ YbXactStateDump(YbcPgSessionState *session_state)
 {
 	session_state->txn_serial_no = xact_state.txn_serial_no;
 	session_state->active_sub_transaction_id = xact_state.active_sub_transaction_id;
+	session_state->read_time_serial_no = xact_state.read_point;
 }
 
 void
@@ -287,4 +338,6 @@ YbXactStateRestore(const YbcPgSessionState *session_state)
 {
 	xact_state.txn_serial_no = session_state->txn_serial_no;
 	xact_state.active_sub_transaction_id = session_state->active_sub_transaction_id;
+	xact_state.read_point = session_state->read_time_serial_no;
+	xact_state.oldest_read_point = session_state->read_time_serial_no;
 }

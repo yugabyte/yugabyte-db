@@ -2028,10 +2028,6 @@ YbcStatus YBCPgRestartTransaction() {
   return ToYBCStatus(pgapi->RestartTransaction());
 }
 
-YbcStatus YBCPgResetTransactionReadPoint(bool is_catalog_snapshot) {
-  return ToYBCStatus(pgapi->ResetTransactionReadPoint(is_catalog_snapshot));
-}
-
 double YBCGetTransactionPriority() {
   return pgapi->GetTransactionPriority();
 }
@@ -3519,16 +3515,8 @@ YbcStatus YBCGetCronLastMinute(int64_t* last_minute) {
   return YBCStatusOK();
 }
 
-YbcReadPointHandle YBCPgGetCurrentReadPoint() {
-  return pgapi->GetCurrentReadPoint();
-}
-
-YbcReadPointHandle YBCPgGetMaxReadPoint() {
-  return pgapi->GetMaxReadPoint();
-}
-
-YbcStatus YBCPgRestoreReadPoint(YbcReadPointHandle read_point) {
-  return ToYBCStatus(pgapi->RestoreReadPoint(read_point));
+YbcStatus YBCPgFlushBeforeReadPointChange(YbcReadPointHandle read_point) {
+  return ToYBCStatus(pgapi->FlushBeforeReadPointChange(read_point));
 }
 
 YbcStatus YBCPgRegisterSnapshotReadTime(
@@ -3628,10 +3616,6 @@ YbcStatus YBCInitTransaction(const YbcPgInitTransactionData *data) {
   return ToYBCStatus(YBCInitTransactionImpl(*data));
 }
 
-void YBCPgSetReadTimeHistoryCutoffDisabled(bool disabled) {
-  pgapi->SetReadTimeHistoryCutoffDisabled(disabled);
-}
-
 YbcStatus YBCTriggerRelcacheInitConnection(const char* dbname) {
   if (!dbname) {
     return ToYBCStatus(STATUS(InvalidArgument, "Database name must not be null"));
@@ -3648,7 +3632,7 @@ YbcFlushDebugContext YBCMakeFlushDebugContextEndSubTxn(uint32_t id) {
 }
 
 YbcFlushDebugContext YBCMakeFlushDebugContextGetTxnSnapshot() {
-  return PgFlushDebugContext::YbcGetTxnSnapshot(YBCPgGetCurrentReadPoint());
+  return PgFlushDebugContext::YbcGetTxnSnapshot(pgapi->GetCurrentReadPoint());
 }
 
 YbcFlushDebugContext YBCMakeFlushDebugContextUnbatchableStmtInSqlFunc(

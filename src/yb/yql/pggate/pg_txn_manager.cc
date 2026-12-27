@@ -162,58 +162,6 @@ tserver::ReadTimeSource ToReadTimeSource(YbcReadTimeSource source) {
 
 DEPRECATE_FLAG(int32, pg_yb_session_timeout_ms, "02_2024");
 
-PgTxnManager::ReadTimeSerialNo::ReadTimeSerialNo(std::atomic<uint64_t>& next_read_time_serial_no)
-    : next_read_time_serial_no_(next_read_time_serial_no),
-      read_time_(0),
-      min_read_time_(0),
-      max_read_time_(0) {
-}
-
-void PgTxnManager::ReadTimeSerialNo::Set(uint64_t read_time_serial_no) {
-  read_time_ = min_read_time_ = max_read_time_ = read_time_serial_no;
-}
-
-uint64_t PgTxnManager::ReadTimeSerialNo::NextReadTimeSerialNo() {
-  // fetch_add returns the previous value, so the first allocated serial number is 1. This matches
-  // the historical behaviour where read time serial numbers started from 1.
-  return next_read_time_serial_no_.fetch_add(1, std::memory_order_acq_rel) + 1;
-}
-
-void PgTxnManager::ReadTimeSerialNo::StartTxn(
-    bool preserve_read_time_history, YbcReadPointHandle catalog_read_time_serial_no) {
-  VLOG_WITH_FUNC(4)
-      << "min_read_time=" << min_read_time_
-      << " , preserve_read_time_history=" << preserve_read_time_history;
-  IncReadTime();
-  if (!preserve_read_time_history) {
-    min_read_time_ = read_time_;
-    if (!YBCIsLegacyModeForCatalogOps() && catalog_read_time_serial_no &&
-        catalog_read_time_serial_no < min_read_time_) {
-      min_read_time_ = catalog_read_time_serial_no;
-    }
-    VLOG_WITH_FUNC(4) << "Updated min_read_time_ to: " << min_read_time_;
-  }
-}
-
-void PgTxnManager::ReadTimeSerialNo::IncReadTime() {
-  read_time_ = max_read_time_ = NextReadTimeSerialNo();
-  VLOG(4) << "IncReadTime to " << max_read_time_;
-}
-
-void PgTxnManager::ReadTimeSerialNo::IncMaxReadTime() {
-  max_read_time_ = NextReadTimeSerialNo();
-  VLOG(4) << "IncMaxReadTime to " << max_read_time_;
-}
-
-Status PgTxnManager::ReadTimeSerialNo::RestoreReadTime(uint64_t read_time_serial_no) {
-  RSTATUS_DCHECK(
-      read_time_serial_no <= max_read_time_ && read_time_serial_no >= min_read_time_, IllegalState,
-      "Bad read time serial no $0 while [$1, $2] is expected", read_time_serial_no, min_read_time_,
-      max_read_time_);
-  read_time_ = read_time_serial_no;
-  return Status::OK();
-}
-
 #ifndef NDEBUG
 void PgTxnManager::DEBUG_UpdateLastObjectLockingInfo() {
   debug_last_object_locking_txn_serial_ = txn_state().txn_serial_no;
@@ -302,10 +250,8 @@ class PgTxnManager::HeldObjectLocks {
 };
 
 PgTxnManager::PgTxnManager(
-    PgClient* client, YbcPgCallbacks pg_callbacks, bool backend_should_take_object_locks,
-    std::atomic<uint64_t>& next_read_time_serial_no)
+    PgClient* client, YbcPgCallbacks pg_callbacks, bool backend_should_take_object_locks)
     : client_(client),
-      serial_no_(next_read_time_serial_no),
       pg_callbacks_(pg_callbacks),
       backend_should_take_object_locks_(backend_should_take_object_locks),
       held_object_locks_(std::make_unique<HeldObjectLocks>()) {}
@@ -558,27 +504,6 @@ void PgTxnManager::ResetRetryReadLimitCaps() {
   read_restart_retry_in_progress_ = false;
 }
 
-// Reset to a new read point. This corresponds to a new latest snapshot.
-Status PgTxnManager::ResetTransactionReadPoint(bool is_catalog_snapshot) {
-  VLOG_WITH_FUNC(4);
-  if (is_catalog_snapshot) {
-    // For a new catalog snapshot, create a new read time serial number but do not switch
-    // to it yet. Switching to it will happen via PgSession::UpdateReadPointForCatalogOps()
-    // when catalog operations are performed.
-    //
-    // NOTE: If YBCIsLegacyModeForCatalogOps() is true, we will not arrive here for
-    // catalog snapshots.
-    serial_no_.IncMaxReadTime();
-  } else {
-    // For transaction snapshots, create and switch to the new read time serial number.
-    // Leaving it upto the caller would have worked too, but this is how it has been, so not
-    // changing it now.
-    serial_no_.IncReadTime();
-  }
-
-  return Status::OK();
-}
-
 Status PgTxnManager::RestartReadPoint(SetupPerformOptionsAccessorTag tag) {
   CapRetryReadLimits(VERIFY_RESULT(
       RestartTransactionForRetry(tag, RetryRequestPB::FETCH_GLOBAL_LOCAL_LIMITS_ONLY)));
@@ -662,7 +587,7 @@ Status PgTxnManager::FinishPlainTransaction(
 // same to YbcPgTxnState in yb_xact_state.c.
 void PgTxnManager::ResetSession() {
   ClearHeldObjectLocks();
-  StartReadTimeHistory();
+  crosstxn_explicit_snapshot_read_time_.clear();
 
   enable_tracing_ = false;
   crosstxn_snapshot_read_time_is_used_ = false;
@@ -768,7 +693,7 @@ std::string PgTxnManager::TxnStateDebugStr() const {
       "{ ddl_state: $0 read_only: $1 deferrable: $2 txn_in_progress: $3 txn_serial_no: $4 "
       "read_time_serial_no: $5 pg_isolation_level: $6 isolation_level: $7 }",
       ddl_state_, state.read_only, state.deferrable, state.in_progress, state.txn_serial_no,
-      serial_no_, GetPgIsolationLevel(), GetIsolationLevel());
+      GetCurrentReadPoint(), GetPgIsolationLevel(), GetIsolationLevel());
 }
 
 bool PgTxnManager::ShouldResetReadTime(std::optional<ReadTimeAction> read_time_action) const {
@@ -848,7 +773,7 @@ Status PgTxnManager::SetupSeparateDdlReadTimeOptions(
   if (skip_read_time_options) {
     return Status::OK();
   }
-  read_time_options.set_read_time_serial_no(serial_no_.read_time());
+  read_time_options.set_read_time_serial_no(GetCurrentReadPoint());
   if (crosstxn_snapshot_read_time_is_used_ && !is_catalog_snapshot) {
     // Fails, because a DDL can't run with such a snapshot.
     RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime());
@@ -877,7 +802,7 @@ Status PgTxnManager::AddSessionCommands(
     IsCatalogSnapshot is_catalog_snapshot) const {
   auto& begin = *options.add_commands()->mutable_begin_transaction();
   begin.set_number(txn_state().txn_serial_no);
-  begin.set_oldest_read_point(serial_no_.min_read_time());
+  begin.set_oldest_read_point(txn_state().oldest_read_point);
 
   if (GetIsolationLevel() != IsolationLevel::NON_TRANSACTIONAL) {
     auto& start = *options.add_commands()->mutable_start_distributed_transaction();
@@ -896,13 +821,13 @@ Status PgTxnManager::AddSessionCommands(
       RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime(
           read_time_action, ops_has_non_transactional_writes, static_cast<bool>(fixed_read_time)));
       // The "USE SNAPSHOT" option of the CREATE REPLICATION SLOT command.
-      if (const auto it = crosstxn_explicit_snapshot_read_time_.find(serial_no_.read_time());
+      if (const auto it = crosstxn_explicit_snapshot_read_time_.find(GetCurrentReadPoint());
           it != crosstxn_explicit_snapshot_read_time_.end()) {
         fixed_read_time = ReadHybridTime::FromUint64(it->second);
       }
     }
     auto& use = *options.add_commands()->mutable_use_read_point();
-    use.set_number(serial_no_.read_time());
+    use.set_number(GetCurrentReadPoint());
     if (ShouldResetReadTime(read_time_action)) {
       use.set_read_time_source(tserver::PICKED_AGAIN_BY_TABLET);
     } else if (fixed_read_time) {
@@ -933,7 +858,7 @@ Status PgTxnManager::SetupPerformOptions(
     SkipReadTimeOptions skip_read_time_options, IsCatalogSnapshot is_catalog_snapshot) {
   if (!IsDdlModeWithSeparateTransaction() && !IsTxnInProgress()) {
     pg_callbacks_.NextTxnSerialNo();
-    StartReadTimeHistory();
+    crosstxn_explicit_snapshot_read_time_.clear();
   }
   const auto& state = txn_state();
   options.set_isolation(GetIsolationLevel());
@@ -1000,63 +925,14 @@ YbcTxnPriorityRequirement PgTxnManager::GetTransactionPriorityType() const {
   return kHighestPriority;
 }
 
-void PgTxnManager::StartReadTimeHistory() {
-  serial_no_.StartTxn(
-      is_read_time_history_cutoff_disabled_,
-      pg_callbacks_.GetCatalogSnapshotReadPoint(
-          0 /* table_oid*/, false /* create_if_not_exists */));
-  crosstxn_explicit_snapshot_read_time_.clear();
-}
-
-void PgTxnManager::DumpSessionState(YbcPgSessionState* session_data) {
-  VLOG(2) << "DumpSessionState: read_time_serial_no=" << serial_no_.read_time();
-  session_data->read_time_serial_no = serial_no_.read_time();
-  // TODO (#30932): Dump and Restore other necessary session state here.
-}
-
-void PgTxnManager::RestoreSessionState(const YbcPgSessionState& session_data) {
-  VLOG(2) << "RestoreSessionState: read_time_serial_no=" << session_data.read_time_serial_no;
-  serial_no_.Set(session_data.read_time_serial_no);
-  VLOG_TXN_STATE(2);
-}
-
 YbcReadPointHandle PgTxnManager::GetCurrentReadPoint() const {
-  return serial_no_.read_time();
-}
-
-YbcReadPointHandle PgTxnManager::GetMaxReadPoint() const { return serial_no_.max_read_time(); }
-
-TxnReadPoint PgTxnManager::GetCurrentReadPointState() const {
-  return TxnReadPoint{txn_state().txn_serial_no, serial_no_.read_time()};
-}
-
-// Requires that any pending buffered entities are flushed at
-// the current read point before restoring to read_point.
-Status PgTxnManager::RestoreReadPoint(YbcReadPointHandle read_point) {
-  if (VLOG_IS_ON(2) || yb_debug_log_snapshot_mgmt) {
-    LOG(INFO) << "Setting read time serial_no to : " << read_point
-              << ", current read time serial number: " << serial_no_.read_time()
-              << " for txn serial number: " << txn_state().txn_serial_no;
-  }
-  return serial_no_.RestoreReadTime(read_point);
-}
-
-Status PgTxnManager::RestoreReadPoint(const TxnReadPoint& saved_read_point) {
-  // Only restore if the current txn matches the saved
-  if (txn_state().txn_serial_no != saved_read_point.txn) {
-    if (VLOG_IS_ON(2) || yb_debug_log_snapshot_mgmt) {
-      LOG(INFO) << "Skipping RestoreReadPoint: saved txn " << saved_read_point.txn
-                << " but current is " << txn_state().txn_serial_no;
-    }
-    return Status::OK();
-  }
-  return RestoreReadPoint(saved_read_point.read_time_serial_no);
+  return catalog_read_point_.value_or(txn_state().read_point);
 }
 
 Result<YbcReadPointHandle> PgTxnManager::RegisterSnapshotReadTime(
     uint64_t read_time, bool use_read_time) {
   RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime());
-  const auto read_time_serial_no = serial_no_.read_time();
+  const auto read_time_serial_no = GetCurrentReadPoint();
   auto [it, inserted] =
       crosstxn_explicit_snapshot_read_time_.emplace(read_time_serial_no, read_time);
   RSTATUS_DCHECK(

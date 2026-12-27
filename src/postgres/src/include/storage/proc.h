@@ -422,6 +422,12 @@ typedef struct PGPROC
 	bool		yb_is_conn_mgr_pooled_server;
 
 	YbcPgSharedDataPlaceholder yb_shared_data;
+
+	/*
+	 * The last read point number.  Parallel workers use their leader's, because
+	 * they share its tserver session.
+	 */
+	pg_atomic_uint64 yb_last_read_point;
 }
 PGPROC;
 

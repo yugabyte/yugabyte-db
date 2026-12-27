@@ -803,7 +803,6 @@ YbcStatus YBCFinalizeFunctionTargets(YbcPgFunction handle);
 YbcStatus YBCPgBeginTransaction(int64_t start_time, uint64_t origination_time);
 YbcStatus YBCPgRecreateTransaction();
 YbcStatus YBCPgRestartTransaction();
-YbcStatus YBCPgResetTransactionReadPoint(bool is_catalog_snapshot);
 YbcStatus YBCPgRestartReadPoint();
 void YBCPgResetRetryReadLimitCaps();
 bool YBCPgIsReadRestartRetryInProgress();
@@ -1143,9 +1142,7 @@ YbcStatus YBCServersMetrics(YbcPgServerMetricsInfo** serverMetricsInfo, size_t* 
 
 YbcStatus YBCDatabaseClones(YbcPgDatabaseCloneInfo** databaseClones, size_t* count);
 
-YbcReadPointHandle YBCPgGetCurrentReadPoint();
-YbcReadPointHandle YBCPgGetMaxReadPoint();
-YbcStatus YBCPgRestoreReadPoint(YbcReadPointHandle read_point);
+YbcStatus YBCPgFlushBeforeReadPointChange(YbcReadPointHandle read_point);
 YbcStatus YBCPgRegisterSnapshotReadTime(
     uint64_t read_time, bool use_read_time, YbcReadPointHandle* handle);
 
@@ -1194,7 +1191,6 @@ bool YBCIsBinaryUpgrade();
 void YBCSetBinaryUpgrade(bool value);
 
 YbcStatus YBCInitTransaction(const YbcPgInitTransactionData *data);
-void YBCPgSetReadTimeHistoryCutoffDisabled(bool disabled);
 
 YbcStatus YBCTriggerRelcacheInitConnection(const char* dbname);
 

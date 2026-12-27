@@ -696,12 +696,6 @@ Result<dockv::KeyBytes> PgApiImpl::TupleIdBuilder::Build(
 
 struct PgApiImpl::PgSharedData {
   std::atomic<uint64_t> next_perform_op_serial_no{0};
-  // Source of read time serial numbers for the current backend. For parallel query, the leader and
-  // all of its workers share the same PgSharedData (via MyProc->yb_shared_data in DSM), so this
-  // counter hands out globally unique read time serial numbers across them. This prevents two
-  // unrelated snapshots in different parallel workers (or the leader) from sharing the same
-  // read_time_serial_no in the shared pg_client_session's read point history.
-  std::atomic<uint64_t> next_read_time_serial_no{0};
 };
 
 static_assert(std::is_trivially_destructible_v<PgApiImpl::PgSharedData>);
@@ -733,7 +727,6 @@ PgApiImpl::PgSharedDataHolder::PgSharedDataHolder(
   if (is_owner_) {
     signed_data_ = new (aligned_placeholder) SignedPgSharedData{};
     CHECK(signed_data_->data.next_perform_op_serial_no.is_lock_free());
-    CHECK(signed_data_->data.next_read_time_serial_no.is_lock_free());
   } else {
     signed_data_ = pointer_cast<SignedPgSharedData*>(aligned_placeholder);
     CHECK_EQ(
@@ -785,8 +778,7 @@ PgApiImpl::PgApiImpl(
       pg_txn_manager_(new PgTxnManager(
           &pg_client_, pg_callbacks_,
           /* backend_should_take_object_locks= */
-          !YBCIsInitDbModeEnvVarSet() && !YBCIsBinaryUpgrade() && !is_parallel_worker_,
-          pg_shared_data_->next_read_time_serial_no)),
+          !YBCIsInitDbModeEnvVarSet() && !YBCIsBinaryUpgrade() && !is_parallel_worker_)),
       pg_session_(PgSession::Make(
           pg_client_, pg_txn_manager_, pg_callbacks_, session_stats, is_binary_upgrade,
           wait_event_watcher_, buffering_settings_)),
@@ -2240,10 +2232,6 @@ Status PgApiImpl::RestartTransaction() {
   return pg_txn_manager_->RestartTransaction(ClearSessionState());
 }
 
-Status PgApiImpl::ResetTransactionReadPoint(bool is_catalog_snapshot) {
-  return pg_txn_manager_->ResetTransactionReadPoint(is_catalog_snapshot);
-}
-
 Status PgApiImpl::RestartReadPoint() {
   return pg_txn_manager_->RestartReadPoint(ClearSessionState());
 }
@@ -2627,12 +2615,10 @@ Result<TableKeyRanges> PgApiImpl::GetTableKeyRanges(
 
 void PgApiImpl::DumpSessionState(YbcPgSessionState* session_data) {
   session_data->session_id = GetSessionID();
-  pg_txn_manager_->DumpSessionState(session_data);
 }
 
 void PgApiImpl::RestoreSessionState(const YbcPgSessionState& session_data) {
   DCHECK_EQ(GetSessionID(), session_data.session_id);
-  pg_txn_manager_->RestoreSessionState(session_data);
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -2823,17 +2809,12 @@ YbcReadPointHandle PgApiImpl::GetCurrentReadPoint() const {
   return pg_txn_manager_->GetCurrentReadPoint();
 }
 
-YbcReadPointHandle PgApiImpl::GetMaxReadPoint() const {
-  return pg_txn_manager_->GetMaxReadPoint();
-}
-
 void PgApiImpl::PublishOldestReadPointSerialNo(uint64_t serial_no) {
   pg_client_.PublishOldestReadPointSerialNo(serial_no);
 }
 
-Status PgApiImpl::RestoreReadPoint(YbcReadPointHandle read_point) {
-  RETURN_NOT_OK(FlushBufferedOperations(PgFlushDebugContext::ChangeTxnSnapshot(read_point)));
-  return pg_txn_manager_->RestoreReadPoint(read_point);
+Status PgApiImpl::FlushBeforeReadPointChange(YbcReadPointHandle read_point) {
+  return FlushBufferedOperations(PgFlushDebugContext::ChangeTxnSnapshot(read_point));
 }
 
 Result<YbcReadPointHandle> PgApiImpl::RegisterSnapshotReadTime(

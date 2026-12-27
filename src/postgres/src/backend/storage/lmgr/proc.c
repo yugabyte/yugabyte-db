@@ -392,6 +392,9 @@ ProcGlobalShmemInit(void *arg)
 		pg_atomic_init_u32(&(proc->procArrayGroupNext), INVALID_PROC_NUMBER);
 		pg_atomic_init_u32(&(proc->clogGroupNext), INVALID_PROC_NUMBER);
 		pg_atomic_init_u64(&(proc->waitStart), 0);
+
+		/* YB */
+		pg_atomic_init_u64(&(proc->yb_last_read_point), 0);
 	}
 
 	/* Should have consumed exactly the expected amount of fast-path memory. */

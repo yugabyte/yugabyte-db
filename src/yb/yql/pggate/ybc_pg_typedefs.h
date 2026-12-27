@@ -407,6 +407,9 @@ typedef struct {
   int docdb_isolation_level;
   uint64_t txn_serial_no;
   uint32_t active_sub_transaction_id;
+  // The read point in use, and the oldest one that a snapshot had when the transaction started.
+  uint64_t read_point;
+  uint64_t oldest_read_point;
   // Has the transaction written to non temporary tables? Together with docdb_isolation_level it
   // tells whether the writes used the "fast path". It says nothing about read_only: a transaction
   // can become read only after it has written. Writes made for object locking do not count.

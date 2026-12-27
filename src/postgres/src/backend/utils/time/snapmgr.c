@@ -126,6 +126,7 @@
 #include "utils/syscache.h"
 
 /* YB includes */
+#include "access/yb_xact_state.h"
 #include "pg_yb_utils.h"
 #include "utils/timestamp.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
@@ -254,7 +255,6 @@ ResourceOwnerForgetSnapshot(ResourceOwner owner, Snapshot snap)
 
 /* YB declarations */
 static void YbResetReadPoint(void);
-static YbcReadPointHandle YbGetOldestReadPointHandle(void);
 static void YbNoteReadPointAdded(YbOptionalReadPointHandle handle);
 static void YbNoteReadPointRemoved(YbOptionalReadPointHandle handle);
 static void YbPublishOldestReadPointIfChanged(void);
@@ -345,7 +345,7 @@ YBCOnActiveSnapshotChange()
 	if (snap &&
 		snap->yb_read_point_handle.has_value)
 	{
-		YbcReadPointHandle current_read_point = YBCPgGetCurrentReadPoint();
+		YbcReadPointHandle current_read_point = YbGetXactState()->read_point;
 
 		if (snap->yb_read_point_handle.value == current_read_point)
 		{
@@ -353,7 +353,7 @@ YBCOnActiveSnapshotChange()
 				 "Avoid restoring read point since it is already set to %" PRIu64, current_read_point);
 			return;
 		}
-		HandleYBStatus(YBCPgRestoreReadPoint(snap->yb_read_point_handle.value));
+		YbXactStateSwitchReadPoint(snap->yb_read_point_handle.value);
 	}
 }
 
@@ -2379,7 +2379,7 @@ YbResetReadPoint(void)
  * this backend, walking the live snapshots only when the previous oldest
  * handle has since been removed.
  */
-static YbcReadPointHandle
+YbcReadPointHandle
 YbGetOldestReadPointHandle(void)
 {
 	if (yb_oldest_read_point == YbcInvalidReadPointHandle)
