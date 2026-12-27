@@ -16,12 +16,17 @@ import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertFalse;
 import static org.yb.AssertionWrappers.assertTrue;
 
+import com.google.common.net.HostAndPort;
+
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -42,6 +47,8 @@ public class TestPgSubscriptionDdlReplicationFailures extends BasePgSubscription
       LoggerFactory.getLogger(TestPgSubscriptionDdlReplicationFailures.class);
 
   private static final Pattern FINISH_LSN = Pattern.compile("finished at ([0-9A-F]+/[0-9A-F]+)");
+
+  private static final String PAUSE_COMMIT_FLAG = "TEST_pause_commit_of_pid";
 
   private int lastId = 0;
 
@@ -264,5 +271,155 @@ public class TestPgSubscriptionDdlReplicationFailures extends BasePgSubscription
     String rows = "SELECT t::text FROM t ORDER BY id";
     assertEquals("rows", fetchRows(pubConn, rows), fetchRows(subConn, rows));
     assertEquals("DDLs run", transactions, replicatedDdlCount());
+  }
+
+  /** With lock_timeout set, a DDL that waits too long fails and is retried. */
+  @Test
+  public void testLockTimeout() throws Exception {
+    execOnBoth("CREATE TABLE t (id INT PRIMARY KEY)");
+    exec(subConn, "ALTER DATABASE " + SUB_DB + " SET lock_timeout = '2s'");
+    createAllTablesPubSub("copy_data = false");
+    List<String> timeouts = collectPgLogLines("canceling statement due to lock timeout");
+
+    try (Connection local = getConnectionBuilder().withDatabase(SUB_DB).connect()) {
+      local.setAutoCommit(false);
+      exec(local, "LOCK TABLE t IN ACCESS EXCLUSIVE MODE");
+      execInTransaction("ALTER TABLE t ADD COLUMN a INT", "INSERT INTO t VALUES (1, 10)");
+      waitForLogLine(timeouts, "the DDL to give up on the lock");
+      TestUtils.waitFor(() -> timeouts.size() > 1, TIMEOUT_MS, POLL_INTERVAL_MS);
+      local.rollback();
+    }
+    waitForCatchup();
+    waitForRows("SELECT id, a FROM t", Arrays.asList(row("1", "10")));
+    assertEquals("DDLs run", 1, replicatedDdlCount());
+  }
+
+  /** A local transaction and a replicated one take the same two tables in opposite orders. */
+  @Test
+  public void testDeadlockWithLocalTransaction() throws Exception {
+    execOnBoth("CREATE TABLE t1 (id INT PRIMARY KEY)");
+    execOnBoth("CREATE TABLE t2 (id INT PRIMARY KEY)");
+    createGate();
+    createAllTablesPubSub("copy_data = false");
+
+    try (Connection local = getConnectionBuilder().withDatabase(SUB_DB).connect()) {
+      local.setAutoCommit(false);
+      exec(local, "LOCK TABLE t2 IN ACCESS EXCLUSIVE MODE");
+      try (Connection lockConn = holdGate(1)) {
+        waitForGateHeld();
+        execInTransaction("ALTER TABLE t1 ADD COLUMN a INT", "ALTER TABLE t2 ADD COLUMN a INT",
+                          "INSERT INTO t1 VALUES (1, 10)", "INSERT INTO t2 VALUES (1, 10)");
+      }
+      Thread.sleep(5000);
+      try {
+        exec(local, "LOCK TABLE t1 IN ACCESS EXCLUSIVE MODE");
+        LOG.info("The replicated transaction lost");
+      } catch (SQLException e) {
+        LOG.info("The local transaction lost: {}", e.getMessage());
+      }
+      local.rollback();
+    }
+    waitForCatchup();
+    waitForRows("SELECT t1.a, t2.a FROM t1, t2", Arrays.asList(row("10", "10")));
+    assertEquals("DDLs run", 2, replicatedDdlCount());
+  }
+
+  /**
+   * Local DDL while DDLs are replayed: in the first round on the replicated table, then on others.
+   * One round, because a DDL and a replayed ALTER TABLE of the same table can wait for each other
+   * until one is aborted, after 30 seconds.
+   */
+  @Test
+  public void testLocalDdlAtTheSameTime() throws Exception {
+    final int transactions = 20;
+    execOnBoth("CREATE TABLE t (id INT PRIMARY KEY)");
+    createAllTablesPubSub("copy_data = false");
+
+    AtomicBoolean done = new AtomicBoolean();
+    CountDownLatch firstRoundDone = new CountDownLatch(1);
+    AtomicInteger localDdls = new AtomicInteger();
+    List<Exception> failures = new ArrayList<>();
+    Thread localDdl = new Thread(() -> {
+      try (Connection conn = getConnectionBuilder().withDatabase(SUB_DB).connect()) {
+        for (int i = 1; !done.get(); i++) {
+          for (String sql : Arrays.asList(
+              "CREATE TABLE local" + i + " (id INT PRIMARY KEY)",
+              "CREATE INDEX local_i" + i + " ON " + (i == 1 ? "t" : "local" + i) + " (id DESC)",
+              "DROP INDEX local_i" + i)) {
+            try {
+              exec(conn, sql);
+              localDdls.incrementAndGet();
+            } catch (SQLException e) {
+              // The apply worker may win.
+              LOG.info("{}: {}", sql, e.getMessage());
+            }
+          }
+          firstRoundDone.countDown();
+        }
+      } catch (Exception e) {
+        failures.add(e);
+      } finally {
+        firstRoundDone.countDown();
+      }
+    });
+    localDdl.start();
+    try {
+      for (int i = 1; i <= transactions; i++) {
+        execInTransaction("INSERT INTO t (id) VALUES (" + (2 * i - 1) + ")",
+                          "ALTER TABLE t ADD COLUMN c" + i + " INT",
+                          "INSERT INTO t (id, c" + i + ") VALUES (" + (2 * i) + ", " + i + ")");
+      }
+      firstRoundDone.await();
+      waitForCatchup();
+    } finally {
+      done.set(true);
+      localDdl.join();
+    }
+    assertTrue("the local session failed: " + failures, failures.isEmpty());
+    assertTrue("no local DDL succeeded", localDdls.get() > 0);
+    String rows = "SELECT t::text FROM t ORDER BY id";
+    assertEquals("rows", fetchRows(pubConn, rows), fetchRows(subConn, rows));
+    assertEquals("DDLs run", transactions, replicatedDdlCount());
+  }
+
+  /** The apply worker is killed while the COMMIT of a transaction with a DDL is in flight. */
+  @Test
+  public void testWorkerKilledDuringCommit() throws Exception {
+    killWorkerDuringCommit("copy_data = false");
+    assertEquals("apply errors", 0L, applyErrorCount());
+  }
+
+  @Test
+  public void testWorkerKilledDuringCommitWithDisableOnError() throws Exception {
+    killWorkerDuringCommit("copy_data = false, disable_on_error = true");
+  }
+
+  private void killWorkerDuringCommit(String options) throws Exception {
+    execOnBoth("CREATE TABLE t (id INT PRIMARY KEY)");
+    createAllTablesPubSub(options);
+    waitForCatchup();
+
+    int pid = applyWorkerPid(subConn, SUB_NAME);
+    List<String> paused = collectPgLogLines("Pausing due to flag " + PAUSE_COMMIT_FLAG);
+    setPausedPid(pid);
+    try {
+      execInTransaction("INSERT INTO t VALUES (1)", "ALTER TABLE t ADD COLUMN a INT",
+                        "INSERT INTO t VALUES (2, 20)");
+      waitForLogLine(paused, "the worker's commit to pause");
+      exec(subConn, "SELECT pg_terminate_backend(" + pid + ")");
+      TestUtils.waitFor(() -> applyWorkerPid(subConn, SUB_NAME) != pid,
+                        TIMEOUT_MS, POLL_INTERVAL_MS);
+    } finally {
+      setPausedPid(0);
+    }
+    waitForCatchup();
+    waitForRows("SELECT id, a FROM t", Arrays.asList(row("1", null), row("2", "20")));
+    assertEquals("DDLs run", 1, replicatedDdlCount());
+  }
+
+  private void setPausedPid(int pid) throws Exception {
+    for (HostAndPort tserver : miniCluster.getTabletServers().keySet()) {
+      setServerFlag(tserver, PAUSE_COMMIT_FLAG, String.valueOf(pid));
+    }
   }
 }
