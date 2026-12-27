@@ -965,8 +965,8 @@ Known failing tests:
    row, and the subscriber's replay of the rewrite copies them again. Needs P2.
 6. **`origin = none` doesn't filter on a YB publisher.** `yb_decode.c` sets each change's
    `origin_id` from the record but never calls `FilterByOrigin`, the only way into pgoutput's
-   origin filter, so two-way replication loops. Needs P3.
-7. **Pull mode needs P4**, which is design only. Until then the subscriber refuses pull mode.
+   origin filter, so two-way replication loops. Needs P3 (#41577).
+7. **Pull mode needs P4**, which goes in with layer 8. Until then the subscriber refuses pull mode.
 8. **No conflict reports** for `insert_exists` or `update_exists` (#34102).
 9. **Takeover after a node dies waits for DocDB** to release the dead session's lock, then for
    the survivor's next probe, at most `yb_subscription_takeover_probe_interval_ms` (60 s) later.
@@ -1001,7 +1001,37 @@ Known failing tests:
     also looks publications up as of the change it decodes. A caught-up slot usually passes, as its
     restart time follows closely; a lagging one doesn't, and pull mode, which looks the publication
     up on every poll, fails more often. Until the publisher can skip a publication that doesn't exist
-    yet, create it, wait for `yb_restart_commit_ht` to pass that moment, then switch **[not tested]**.
+    yet (P6), create it, wait for `yb_restart_commit_ht` to pass that moment, then switch
+    **[not tested]**.
+16. **A YB publisher doesn't send TRUNCATE** (#29674). Rows truncated on the publisher stay on the
+    subscriber, without an error. Needs P5; layer 7 replays TRUNCATE as DDL until then.
+17. **Updates and deletes can be lost after a rewrite of a table without a primary key.** A replica
+    identity set with `ALTER TABLE` is lost when a TRUNCATE or a type change creates a new DocDB
+    table, which takes the cluster default (#35978, fix in #39718). The slot then lists both
+    identities for one table, and `YBClient::GetCDCStream` reports either. If that is FULL while the
+    new table sends CHANGE records, an UPDATE or DELETE arrives without an old row, matches nothing,
+    and is only logged as `update_missing` or `delete_missing`. If it is CHANGE, the worker exits
+    with an error, and loses the change once a restart reads FULL. Workaround: a primary key, or
+    `ysql_yb_default_replica_identity` set to FULL before the table is created. #39718 doesn't cover
+    an identity altered after the slot was created **[inferred]**.
+18. **New tables in a shared tablet** (a colocated database or a tablegroup) hit two publisher bugs.
+    If the slot is older than the first table there, that table never becomes pollable and
+    replication stops for good. In other cases the first rows of a new table can be skipped without
+    an error, most likely because the tserver's cached table list for the stream is older than the
+    table **[inferred]**. Workaround: publish one table there before creating the slot, and don't
+    write to a new table for its first seconds.
+19. **Partitions added later aren't streamed** when the publication names the partitioned table
+    (#40512). `FOR ALL TABLES` streams them.
+20. **A tablet split can end the walsender with an error** when it reads the split before the
+    master lists the children (#30985). The apply worker reconnects and no rows are lost, but the
+    exit counts as an apply error, so `disable_on_error` disables the subscription.
+21. **A REFRESH that removes a table which has just finished its copy** can make the apply worker
+    exit once with "subscription relation ... does not exist". It restarts, but the exit counts as
+    an apply error, so `disable_on_error` disables the subscription. The logic is upstream's.
+22. **A walsender can use a stale partition list.** Dropping a partitioned table that a publication
+    names crashes the walsender on every reconnect. A walsender that is behind can also skip the
+    rows of partitions created or attached since, after another table is rewritten. Fixed in
+    layer 7's branch; the fix is independent of it and can go to master alone.
 
 ## Miscellaneous
 
@@ -1097,8 +1127,10 @@ and features.
 | — | Fast tablesync copy (design only) | [fast-tablesync-copy](yb-logical-replication-fast-tablesync-copy.md) | Draft #40900, to be replaced by local branch `claude/fast-tablesync-copy-phase1b` | Design; builds on layer 5b |
 | P1 | VWAL safe time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | #41020 against master | In review; also the first commit of #41064 |
 | P2 | Skip the rows a table rewrite copies (#31636) | limitation 5 | — | Publisher, later |
-| P3 | Filter by origin (#41577) | limitation 6 | — | Publisher; being written locally |
-| P4 | A get/peek call returns everything committed before it, by P1's safe time; an idle `get` moves the restart time | [pull-mode](yb-logical-replication-pull-mode.md#publisher-change-p4-a-call-returns-what-was-committed-before-it) | — | Design |
+| P3 | Filter by origin (#41577) | limitation 6 | — | Publisher; done locally, no PR yet |
+| P4 | A get/peek call returns everything committed before it, by P1's safe time; an idle `get` moves the restart time | [pull-mode](yb-logical-replication-pull-mode.md#publisher-change-p4-a-call-returns-what-was-committed-before-it) | — | Written locally with layer 8, being tested |
+| P5 | Send TRUNCATE to subscribers (#29674) | limitation 16 | — | Publisher; done locally, no PR yet; needs #39718 merged first |
+| P6 | Skip a publication that is newer than the slot's restart time | limitation 15 | — | Publisher; being tested locally |
 
 Each layer will get its own explanation doc, describing its code and how it reaches the design
 above.
