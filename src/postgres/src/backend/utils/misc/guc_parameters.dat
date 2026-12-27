@@ -5364,6 +5364,14 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_subscription_replicate_ddl', type => 'bool', context => 'PGC_SUSET', group => 'REPLICATION_SUBSCRIBERS',
+  short_desc => 'Replay DDL that the publisher queued in yb_xcluster_ddl_replication.ddl_queue.',
+  long_desc => 'The apply worker runs each queued statement inside the transaction that replicates it, with the rights of the subscription owner. Set it for the database or in the configuration file, so that the workers and the session that creates the subscription agree.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_subscription_replicate_ddl',
+  boot_val => 'false',
+},
+
 { name => 'yb_subscription_takeover_probe_interval_ms', type => 'int', context => 'PGC_SIGHUP', group => 'REPLICATION_SUBSCRIBERS',
   short_desc => 'Sets how often the logical replication launcher re-probes the advisory lock of a subscription run by another node.',
   long_desc => 'Bounds how quickly a node takes over a subscription after the owning node dies. Every non-owning node probes every such subscription at most this often, and each probe is a no-wait lock acquire against the advisory lock table.',

@@ -139,6 +139,7 @@
 #include "pg_yb_utils.h"
 #include "replication/logicalworker.h"
 #include "replication/walsender.h"
+#include "replication/yb_apply_ddl.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 #include <assert.h>
 #include <inttypes.h>
@@ -2662,6 +2663,14 @@ void
 YbAssertSubscriptionInvalsOnly(void)
 {
 	if (!IsYugaByteEnabled() || transInvalInfo == NULL || !IsLogicalWorker())
+		return;
+
+	/*
+	 * A replicated DDL writes these catalogs too (DROP TABLE removes the
+	 * table's pg_subscription_rel row), with the DDL's own invalidations
+	 * queued.  Its version increment at commit carries them all.
+	 */
+	if (YbIsReplayingDdl())
 		return;
 	ProcessInvalidationMessages(&transInvalInfo->ii.CurrentCmdInvalidMsgs,
 								YbAssertSubscriptionInvalMessage);

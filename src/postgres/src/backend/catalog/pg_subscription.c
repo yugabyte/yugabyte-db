@@ -39,6 +39,7 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "replication/yb_apply_ddl.h"
 
 static List *textarray_to_stringlist(ArrayType *textarray);
 
@@ -573,6 +574,9 @@ RemoveSubscriptionRel(Oid subid, Oid relid)
 		 * synchronization.
 		 */
 		if (!OidIsValid(subid) &&
+			/* YB: a replicated DROP TABLE takes the unfinished sync with it */
+			!YbReplicatedDdlDropsSync(subrel->srsubid, relid,
+									  subrel->srsubstate) &&
 			subrel->srsubstate != SUBREL_STATE_READY &&
 			get_rel_relkind(subrel->srrelid) != RELKIND_SEQUENCE)
 		{

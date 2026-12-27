@@ -57,5 +57,6 @@ extern Oid	GetRelationIdentityOrPK(Relation rel);
 
 /* YB declarations */
 extern LogicalRepRelMapEntry *yb_logicalrep_rel_peek(LogicalRepRelId remoteid);
+extern LogicalRepRelation *yb_logicalrep_remote_rel(LogicalRepRelId remoteid);
 
 #endif							/* LOGICALRELATION_H */
