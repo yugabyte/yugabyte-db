@@ -2016,6 +2016,40 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
     conn.close();
   }
 
+  // Making the list of all tables, at the start and after CREATE TABLE, must not wait for the lock
+  // that an open transaction holds on one of them.
+  @Test
+  public void openDdlTransactionDoesNotBlockStream() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t (a int primary key, b text)");
+      stmt.execute("CREATE TABLE locked (a int primary key, b text)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    try (Connection ddlConn = getConnectionBuilder().withTServer(0).connect();
+         Statement ddlStmt = ddlConn.createStatement();
+         Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO t VALUES (1, 'existing table')");
+      stmt.execute("CREATE TABLE n (a int primary key, b text)");
+      stmt.execute("INSERT INTO n VALUES (2, 'new table')");
+      ddlStmt.execute("BEGIN");
+      ddlStmt.execute("ALTER TABLE locked ADD COLUMN c int");
+
+      PGReplicationStream stream = startStream(replConnection, "test_slot", "pub");
+      List<PgOutputMessage> result = receiveMessage(stream, 8);
+      assertEquals(insert("1", "existing table"), result.get(2));
+      assertEquals(insert("2", "new table"), result.get(6));
+
+      ddlStmt.execute("ROLLBACK");
+      stream.close();
+    }
+    conn.close();
+  }
+
   // The publication lists a partitioned table, and one of its partitions is dropped before the
   // walsender gets there. The rows committed to it before the DROP are streamed, and so are the
   // rows of the other table after it.
