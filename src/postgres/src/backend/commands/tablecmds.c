@@ -2610,13 +2610,11 @@ ExecuteTruncateGuts(List *explicit_rels,
 		 * a new relfilenumber in the current (sub)transaction, then we can
 		 * just truncate it in-place, because a rollback would cause the whole
 		 * table or the current physical file to be thrown away anyway.
-		 * YB: Check if the unsafe truncate method should be used.
 		 */
-		if (YbUseUnsafeTruncate(rel) != YB_SAFE_TRUNCATE)
-			YbUnsafeTruncate(rel);
-		else if ((rel->rd_createSubid == mySubid ||
-				  rel->rd_newRelfilelocatorSubid == mySubid) &&
-				 !IsYBRelation(rel))
+		if (IsYBRelation(rel))
+			YbTruncateRelation(rel, false /* copy_split_options */ );
+		else if (rel->rd_createSubid == mySubid ||
+			rel->rd_newRelfilelocatorSubid == mySubid)
 		{
 			/* Immediate, non-rollbackable truncation is OK */
 			heap_truncate_one_rel(rel);
@@ -27998,4 +27996,36 @@ YbCheckAlterTypeOfVectorIndexColumn(Oid indoid, const char *colName)
 						   getObjectDescription(&obj, false), colName),
 				 errhint("Drop the index first, or add a new column with the new type.")));
 	}
+}
+
+/*
+ * The part of TRUNCATE that empties one relation and its indexes, without
+ * TRUNCATE's checks, triggers and sequence restarts.  With copy_split_options
+ * the new DocDB tables keep the tablet splits of the old ones.
+ */
+void
+YbTruncateRelation(Relation rel, bool copy_split_options)
+{
+	ReindexParams reindex_params = {0};
+
+	Assert(IsYBRelation(rel));
+
+	if (YbUseUnsafeTruncate(rel) != YB_SAFE_TRUNCATE)
+	{
+		YbUnsafeTruncate(rel);
+		return;
+	}
+
+	/* The rest is what ExecuteTruncateGuts() does for other relations. */
+	CheckTableForSerializableConflictIn(rel);
+	RelationSetNewRelfilenumber(rel, rel->rd_rel->relpersistence,
+								copy_split_options,
+								NULL /* preserved_index_split_options */ );
+	/* YB relations have no TOAST table. */
+	reindex_relation(NULL, RelationGetRelid(rel), REINDEX_REL_PROCESS_TOAST,
+					 &reindex_params,
+					 true /* is_yb_table_rewrite */ ,
+					 copy_split_options,
+					 NIL /* changedIndexNames */ ,
+					 NIL /* changedIndexSplitOpts */ );
 }

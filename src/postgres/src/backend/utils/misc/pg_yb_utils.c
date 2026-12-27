@@ -2496,6 +2496,7 @@ bool		yb_enable_pg_subscription = false;
 bool		yb_test_subscription_skip_feedback = false;
 int			yb_insert_on_conflict_read_batch_size = 1024;
 int			yb_subscription_takeover_probe_interval_ms = 60000; /* 60 s */
+bool		yb_tablesync_fast_path = false;
 bool		yb_enable_fkey_catcache = true;
 bool		yb_enable_fkey_batched_docdb_lookup_when_types_mismatch = true;
 bool		yb_enable_nop_alter_role_optimization = true;
