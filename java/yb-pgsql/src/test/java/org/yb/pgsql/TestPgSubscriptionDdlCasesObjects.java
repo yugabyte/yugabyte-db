@@ -89,6 +89,13 @@ public class TestPgSubscriptionDdlCasesObjects extends BasePgSubscriptionDdlCase
             "CREATE USER MAPPING FOR plain SERVER sv OPTIONS (user 'u')",
             "CREATE FOREIGN TABLE ft (id INT) SERVER sv", "ALTER FOREIGN TABLE ft ADD COLUMN x INT",
             "DROP FOREIGN TABLE ft", "DROP SERVER sv CASCADE"),
+        onT("drop owned").run(
+            "GRANT ALL ON SCHEMA c TO owner1", "ALTER TABLE t OWNER TO owner1",
+            "DROP OWNED BY owner1").stops("whatever the role owns", "DROP OWNED BY owner1"),
+        onT("reassign owned").run(
+            "GRANT ALL ON SCHEMA c TO owner1, plain", "ALTER TABLE t OWNER TO owner1",
+            "REASSIGN OWNED BY owner1 TO plain", "INSERT INTO t VALUES (11, 1, 'x')").stops(
+            "whatever the role owns", "ALTER TABLE c.t OWNER TO plain"),
         ddl("temporary tables").run(
             "CREATE TEMP TABLE tt (id INT)", "ALTER TABLE tt ADD COLUMN x INT", "DROP TABLE tt",
             "CREATE TABLE t (id INT PRIMARY KEY)", "INSERT INTO t VALUES (1)"),
