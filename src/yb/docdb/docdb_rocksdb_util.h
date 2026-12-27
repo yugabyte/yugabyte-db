@@ -94,8 +94,9 @@ class UserKeyForHashOrFirstRangeFilter {
   Slice user_key_;
 };
 
-// Whether read_options were set up for an iterator that checks all bloom filters.
-bool ChecksAllFilters(const rocksdb::ReadOptions& read_options);
+// Whether an iterator with read_options checks bloom filters other than
+// BloomFilterPolicyGroup::kHashOrFirstRange, so UserKeyForHashOrFirstRangeFilter is not safe.
+bool ChecksFiltersOtherThanHashOrFirstRange(const rocksdb::ReadOptions& read_options);
 
 class BloomFilterOptions {
  public:

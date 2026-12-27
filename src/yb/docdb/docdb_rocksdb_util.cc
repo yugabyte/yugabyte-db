@@ -1254,10 +1254,17 @@ Result<UserKeyForFilter> UserKeyForFilter::Prefix(Slice user_key, size_t num_key
   return UserKeyForFilter(user_key.Prefix(*size));
 }
 
-bool ChecksAllFilters(const rocksdb::ReadOptions& read_options) {
-  // Comparing pointers is enough: SetupBloomFilter() is the only DocDB code that sets
-  // iterator_filter, and only to one of the two static filters above.
-  return read_options.iterator_filter == &kAllFiltersFileFilter;
+bool ChecksFiltersOtherThanHashOrFirstRange(const rocksdb::ReadOptions& read_options) {
+  if (!read_options.iterator_filter) {
+    // The iterator doesn't check any bloom filters.
+    return false;
+  }
+  // The only class of iterator filters that DocDB uses.
+  const auto* filter =
+      down_cast<const rocksdb::BloomFilterAwareFileFilter*>(read_options.iterator_filter);
+  const auto hash_or_first_range =
+      BloomFilterPolicyGroups(BloomFilterPolicyGroup::kHashOrFirstRange).ToUIntPtr();
+  return (filter->policy_groups() & ~hash_or_first_range) != 0;
 }
 
 Result<BloomFilterOptions> BloomFilterOptions::Make(

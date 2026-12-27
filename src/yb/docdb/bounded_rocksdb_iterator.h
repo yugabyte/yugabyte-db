@@ -96,7 +96,7 @@ class BoundedRocksDbIterator final : public rocksdb::Iterator {
 
   std::unique_ptr<rocksdb::Iterator> iterator_;
   const KeyBounds* key_bounds_ = nullptr;
-  bool checks_all_filters_ = false;
+  bool checks_filters_other_than_hash_or_first_range_ = false;
 };
 
 } // namespace yb::docdb

@@ -253,7 +253,8 @@ TEST_F(BoundedRocksDbIteratorFilterKeyTest, KeysThatPass) {
   ASSERT_EQ(SeekFixed(BloomFilterOptions::Fixed(UserKeyForFilter(), kAll)), 0);
 }
 
-// An iterator that checks all bloom filters should not use a key only for DocKeyV3Filter and older.
+// An iterator that checks bloom filters other than kHashOrFirstRange should not use a key that is
+// only safe for kHashOrFirstRange.
 TEST_F(BoundedRocksDbIteratorFilterKeyTest, HashOrFirstRangeKeyWhenCheckingAllFilters) {
   const auto kAll =
       BloomFilterPolicyGroup::kHashOrFirstRange | BloomFilterPolicyGroup::kPrefixColumns;
@@ -264,7 +265,7 @@ TEST_F(BoundedRocksDbIteratorFilterKeyTest, HashOrFirstRangeKeyWhenCheckingAllFi
 #ifdef NDEBUG
   ASSERT_EQ(seek(), 0);
 #else
-  ASSERT_DEATH(seek(), "only for bloom filters up to DocKeyV3Filter");
+  ASSERT_DEATH(seek(), "checks bloom filters other than kHashOrFirstRange");
 #endif
 }
 

@@ -105,6 +105,8 @@ class BloomFilterAwareFileFilter : public IteratorFilter {
       const QueryOptions& options, Slice user_key, FilterKeyCache* filter_key_cache,
       FilterBlockCache* filter_cache, TableReader* reader) const;
 
+  FilterGroupsMask policy_groups() const { return policy_groups_; }
+
  private:
   const FilterGroupsMask policy_groups_;
 };
