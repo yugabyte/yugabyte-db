@@ -430,8 +430,28 @@ yb_adjust_replicated_stmt(Node *stmt, JsonbContainer *root)
 		case T_RefreshMatViewStmt:
 			((RefreshMatViewStmt *) stmt)->concurrent = false;
 			break;
+
+			/*
+			 * An index whose build failed exists on the publisher, invalid,
+			 * and never got here: failed statements are not queued.  Its later
+			 * drop, rename or change has nothing to do then.
+			 */
 		case T_DropStmt:
-			((DropStmt *) stmt)->concurrent = false;
+			{
+				DropStmt   *drop = (DropStmt *) stmt;
+
+				drop->concurrent = false;
+				if (drop->removeType == OBJECT_INDEX)
+					drop->missing_ok = true;
+				break;
+			}
+		case T_RenameStmt:
+			if (((RenameStmt *) stmt)->renameType == OBJECT_INDEX)
+				((RenameStmt *) stmt)->missing_ok = true;
+			break;
+		case T_AlterTableStmt:
+			if (((AlterTableStmt *) stmt)->objtype == OBJECT_INDEX)
+				((AlterTableStmt *) stmt)->missing_ok = true;
 			break;
 		default:
 			break;
