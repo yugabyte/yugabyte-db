@@ -229,6 +229,34 @@ TEST_F(CDCSDKYsqlQueryApiTest, TestNoRecordsReturnsEmpty) {
   ASSERT_EQ(PQntuples(result.get()), 0);
 }
 
+// Verify that a call frees what it allocated for decoding: a session that polls a slot must not
+// grow with every call.
+TEST_F(CDCSDKYsqlQueryApiTest, TestCallsLeaveNoMemoryContexts) {
+  constexpr auto kCalls = 5;
+  ASSERT_OK(SetUpWithParams(3, 1, false, true));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE TABLE test_table (id int PRIMARY KEY, name text)"));
+  ASSERT_OK(conn.Fetch(
+      "SELECT * FROM pg_create_logical_replication_slot('test_slot', 'test_decoding')"));
+
+  // Contexts by name, for the hash tables that a call creates.
+  auto count_contexts = [&conn] {
+    return conn.FetchRow<pgwrapper::PGUint64>(
+        "SELECT count(*) FROM pg_backend_memory_contexts WHERE name IN "
+        "('yb_needs_relcache_invalidation table', 'yb_repl_slot_replica_identities')");
+  };
+
+  for (const auto* function : {"pg_logical_slot_peek_changes", "pg_logical_slot_get_changes"}) {
+    for (int i = 0; i < kCalls; ++i) {
+      ASSERT_OK(conn.ExecuteFormat("INSERT INTO test_table VALUES ($0, '$1')", i, function));
+      ASSERT_OK(conn.FetchFormat("SELECT * FROM $0('test_slot', NULL, NULL)", function));
+      ASSERT_OK(conn.Execute("DELETE FROM test_table"));
+    }
+    ASSERT_EQ(ASSERT_RESULT(count_contexts()), 0) << "after " << function;
+  }
+}
+
 // Verify upto_nchanges limits the number of returned rows.
 TEST_F(CDCSDKYsqlQueryApiTest, TestUptoNchangesLimit) {
   ASSERT_OK(SetUpWithParams(3, 1, false, true));
