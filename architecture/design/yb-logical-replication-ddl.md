@@ -84,8 +84,8 @@ these differences, because a logical subscriber stops loudly where an xCluster t
 
 - **A statement the subscriber cannot replay runs anyway.** Where xCluster's capture raises an
   error (a command tag outside its lists, a `DROP` of an unsupported object class, temporary and
-  permanent objects in one statement, an extension script that runs more than pass-through
-  statements), the statement goes ahead and its entry carries `unsupported` with the reason. The
+  permanent objects in one statement, an extension script that creates tables), the statement goes
+  ahead and its entry carries `unsupported` with the reason. The
   subscriber stops there; see [Failure and recovery](#failure-and-recovery).
 - **Non-immutable expressions are caught.** At `ddl_command_start`, before the statement runs, an
   `ALTER TABLE` is checked for an added column whose default is not immutable (including the type's

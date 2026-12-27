@@ -385,20 +385,23 @@ ValidateExtensionScriptStatement(CommandTag command_tag)
 		strcmp(extension_name, YB_XCLUSTER_DDL_REPLICATION_NAME) == 0)
 		return;
 
-	if (IsPassThroughDdlCommandSupported(command_tag))
-		return;
-
 	/*
 	 * The subscriber replays CREATE EXTENSION and runs the script itself, but
 	 * a table the script creates would not be subscribed.
 	 */
 	if (IsLogicalReplicationCapture())
 	{
-		RecordUnsupportedDdl(psprintf("extension %s runs %s in its script",
-									  extension_name,
-									  GetCommandTagName(command_tag)));
+		if (command_tag == CMDTAG_CREATE_TABLE ||
+			command_tag == CMDTAG_CREATE_TABLE_AS ||
+			command_tag == CMDTAG_SELECT_INTO)
+			RecordUnsupportedDdl(psprintf("extension %s runs %s in its script",
+										  extension_name,
+										  GetCommandTagName(command_tag)));
 		return;
 	}
+
+	if (IsPassThroughDdlCommandSupported(command_tag))
+		return;
 
 	elog(ERROR,
 		 "Database is replicating DDLs for xCluster. Extension %s is not "
