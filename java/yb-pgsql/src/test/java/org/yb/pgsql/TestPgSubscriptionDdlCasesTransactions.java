@@ -113,6 +113,15 @@ public class TestPgSubscriptionDdlCasesTransactions extends BasePgSubscriptionDd
             "BEGIN", "INSERT INTO t VALUES (11, 1, 'x')", "UPDATE t SET a = 0 WHERE id = 1",
             "ALTER TABLE t ADD COLUMN x INT", "INSERT INTO t VALUES (12, 1, 'x', 5)",
             "UPDATE t SET x = 6 WHERE id = 11", "DELETE FROM t WHERE id = 2", "COMMIT"),
+        onT("read committed").run(
+            "BEGIN ISOLATION LEVEL READ COMMITTED", "INSERT INTO t VALUES (11, 1, 'x')",
+            "ALTER TABLE t ADD COLUMN x INT", "INSERT INTO t VALUES (12, 1, 'x', 5)", "COMMIT"),
+        onT("repeatable read").run(
+            "BEGIN ISOLATION LEVEL REPEATABLE READ", "INSERT INTO t VALUES (11, 1, 'x')",
+            "ALTER TABLE t ADD COLUMN x INT", "INSERT INTO t VALUES (12, 1, 'x', 5)", "COMMIT"),
+        onT("serializable").run(
+            "BEGIN ISOLATION LEVEL SERIALIZABLE", "INSERT INTO t VALUES (11, 1, 'x')",
+            "ALTER TABLE t ADD COLUMN x INT", "INSERT INTO t VALUES (12, 1, 'x', 5)", "COMMIT"),
         onT("rows around DROP COLUMN").run(
             "BEGIN", "INSERT INTO t VALUES (11, 1, 'x')", "ALTER TABLE t DROP COLUMN a",
             "INSERT INTO t VALUES (12, 'x')", "UPDATE t SET b = 'q' WHERE id = 11", "COMMIT"),
