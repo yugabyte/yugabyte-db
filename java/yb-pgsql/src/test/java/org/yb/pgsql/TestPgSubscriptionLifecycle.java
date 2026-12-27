@@ -844,6 +844,44 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   }
 
   /**
+   * Two sessions, such as the tablesync workers of two tables, create an
+   * origin at the same time.  The second one reads the catalog before it waits
+   * for the first one's lock, and must still see the ID the first one took.
+   */
+  @Test
+  public void testConcurrentOriginCreation() throws Exception {
+    ExecutorService exec = Executors.newSingleThreadExecutor();
+    try (Connection holder =
+             getConnectionBuilder().withDatabase(SUB_DB).connect();
+         Connection waiter =
+             getConnectionBuilder().withDatabase(SUB_DB).connect();
+         Statement h = holder.createStatement();
+         Statement w = waiter.createStatement()) {
+      holder.setAutoCommit(false);
+      h.execute("SELECT pg_replication_origin_create('origin_a')");
+      Future<?> waiting = exec.submit(() -> {
+        w.execute("SELECT pg_replication_origin_oid('origin_b'), "
+                  + "pg_replication_origin_create('origin_b')");
+        return null;
+      });
+      Thread.sleep(3000);
+      assertTrue("the second creation should wait for the first one's lock",
+                 !waiting.isDone());
+      holder.commit();
+      waiting.get(LIFECYCLE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    } finally {
+      exec.shutdownNow();
+    }
+    try (Statement sub = subConn.createStatement();
+         ResultSet rs = sub.executeQuery(
+             "SELECT count(DISTINCT roident) FROM pg_replication_origin "
+             + "WHERE roname IN ('origin_a', 'origin_b')")) {
+      assertTrue(rs.next());
+      assertEquals(2, rs.getInt(1));
+    }
+  }
+
+  /**
    * A copy in progress must not hold pg_replication_origin: with object
    * locking, a lock taken in the copy transaction lasts until it commits, and
    * every origin creation conflicts with it.  tab_free's sync starts only once
