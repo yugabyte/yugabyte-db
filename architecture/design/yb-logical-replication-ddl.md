@@ -236,6 +236,12 @@ between the dump and the slot.
   a later `ALTER PUBLICATION ... ADD TABLE` subscribes it and copies the rows it has by then. The
   worker asks the publisher which of the two applies, and remembers a `FOR ALL TABLES` answer until
   it replays a publication command.
+- **`CREATE TABLE ... PARTITION OF` and `ATTACH PARTITION`** on a table that is published by name: a
+  YugabyteDB publisher lists the new partition but does not send its rows
+  ([#40512](https://github.com/yugabyte/yugabyte-db/issues/40512)), so the subscriber stops. The way
+  past it is to run the statement by hand, mark the entry applied, and add the partition to the
+  publication by name. The worker asks about the parents, not about the partition, which may have
+  been detached since.
 - **`DROP TABLE`**: dropping the relation already removes its `pg_subscription_rel` row
   (`heap_drop_with_catalog`), provided the table is `READY`. For a table that is not, see
   [DDL and tablesync](#ddl-and-tablesync).
