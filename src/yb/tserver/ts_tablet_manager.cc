@@ -671,7 +671,8 @@ TSTabletManager::TSTabletManager(FsManager* fs_manager,
     server_(server),
     deleted_tablet_ids_(FLAGS_deleted_tablet_cache_max_size),
     metric_registry_(metric_registry),
-    state_(MANAGER_INITIALIZING) {
+    state_(MANAGER_INITIALIZING),
+    vector_index_backfill_semaphore_(narrow_cast<int>(SanitizerCappedConcurrency())) {
   ThreadPoolMetrics metrics = {
       .queue_length_stats = METRIC_op_apply_queue_length.Instantiate(server_->metric_entity()),
       .queue_time_us_stats = METRIC_op_apply_queue_time.Instantiate(server_->metric_entity()),
@@ -2849,6 +2850,7 @@ void TSTabletManager::OpenTablet(
         .vector_index_thread_pool_provider = [this](auto type) {
           return VectorIndexThreadPool(type);
         },
+        .vector_index_backfill_semaphore = &vector_index_backfill_semaphore_,
         .vector_index_compaction_token_provider = [this]() {
           return VectorIndexCompactionToken();
         },
@@ -4922,6 +4924,11 @@ rpc::ThreadPool* TSTabletManager::VectorIndexThreadPool(tablet::VectorIndexThrea
     .max_workers = type == tablet::VectorIndexThreadPoolType::kInsert
         ? FLAGS_vector_index_concurrent_writes : 0,
   };
+  if (type == tablet::VectorIndexThreadPoolType::kBackfill) {
+    // A backfill could wait long for the applies of earlier transactions, and must not block the
+    // backfills of other tablets. vector_index_backfill_semaphore_ limits the running ones.
+    options.max_workers = rpc::ThreadPoolOptions::kUnlimitedWorkers;
+  }
   if (options.max_workers == 0) {
     // Auto: use all CPUs, but cap under sanitizers (see SanitizerCappedConcurrency) so the vector
     // index thread pools do not saturate an instrumented machine.

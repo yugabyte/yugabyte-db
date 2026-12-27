@@ -57,6 +57,8 @@ DECLARE_bool(vector_index_enable_compactions);
 DECLARE_bool(vector_index_dump_stats);
 DECLARE_bool(vector_index_no_deletions_skip_filter_check);
 DECLARE_bool(vector_index_store_payload);
+DECLARE_bool(TEST_disable_apply_committed_transactions);
+DECLARE_bool(TEST_pause_ddl_rollback);
 DECLARE_bool(TEST_simulate_abrupt_server_restart);
 DECLARE_int32(bytes_durable_wal_write_mb);
 DECLARE_int32(db_block_cache_num_shard_bits);
@@ -65,6 +67,7 @@ DECLARE_int32(interval_durable_wal_write_ms);
 DECLARE_int32(max_nexts_to_avoid_seek);
 DECLARE_int32(timestamp_history_retention_interval_sec);
 DECLARE_int32(tserver_heartbeat_metrics_interval_ms);
+DECLARE_int32(TEST_inject_load_transaction_delay_ms);
 DECLARE_uint64(TEST_inject_sleep_before_applying_intents_ms);
 DECLARE_int64(db_block_cache_size_bytes);
 DECLARE_int64(db_block_size_bytes);
@@ -1080,6 +1083,51 @@ TEST_P(PgVectorIndexSingleServerTest, FailedVectorFlushRetiresIntentsAndAdmissio
   });
   ASSERT_TRUE(shutdown_done.WaitFor(30s * kTimeMultiplier));
   threads.JoinAll();
+}
+
+// A tablet could shut down while the transactions a backfill waits for are still loading.
+TEST_P(PgVectorIndexSingleServerTest, ShutdownWhileBackfillWaitsForLoad) {
+  constexpr int64_t kNumRows = 100;
+
+  auto conn = ASSERT_RESULT(MakeTable());
+  // The backfill waits for the apply, so it does not finish before the restart.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = true;
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(InsertBatch(conn, 1, kNumRows));
+  ASSERT_OK(conn.CommitTransaction());
+
+  TestThreadHolder threads;
+  threads.AddThreadFunctor([this] {
+    auto index_conn = ASSERT_RESULT(Connect());
+    WARN_NOT_OK(CreateIndex(index_conn), "CREATE INDEX interrupted by shutdown");
+  });
+  ASSERT_OK(WaitFor(
+      [this] { return ListVectorIndexes(cluster_.get()).size() == 1; }, 30s * kTimeMultiplier,
+      "Index created"));
+
+  // The shutdown aborts CREATE INDEX, and its rollback would drop the index.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_ddl_rollback) = true;
+  auto resume_rollback = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_ddl_rollback) = false;
+  });
+  auto* tserver = cluster_->mini_tablet_server(0);
+  tserver->Shutdown();
+  threads.JoinAll();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_load_transaction_delay_ms) =
+      narrow_cast<int32_t>(ToMilliseconds(60s * kTimeMultiplier));
+  StringWaiterLogSink backfill_waits("waits for the applies of earlier transactions");
+  ASSERT_OK(tserver->Start());
+  ASSERT_OK(backfill_waits.WaitFor(30s * kTimeMultiplier));
+  tserver->Shutdown();
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_load_transaction_delay_ms) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = false;
+  ASSERT_OK(tserver->Start());
+  ASSERT_OK(tserver->WaitStarted());
+  ASSERT_OK(WaitForVectorIndexBackfills(1, "Index backfilled"));
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), kNumRows) << index->ToString();
+  }
 }
 
 TEST_P(PgVectorIndexSingleServerTest, ReverseMappingCleanup) {

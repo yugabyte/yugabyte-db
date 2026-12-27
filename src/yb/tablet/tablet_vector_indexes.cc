@@ -52,6 +52,7 @@
 #include "yb/tablet/tablet_retention_policy.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_metrics.h"
+#include "yb/tablet/transaction_loader.h"
 #include "yb/tablet/transaction_participant.h"
 #include "yb/tablet/vector_index_checker.h"
 
@@ -96,7 +97,8 @@ DEFINE_RUNTIME_uint64(vector_index_backfill_single_chunk_size_bytes, 0,
 
 DEFINE_RUNTIME_uint32(vector_index_backfill_retry_delay_ms, 5000,
     "Delay before retrying vector index backfills that were aborted because the tablet storages "
-    "were being replaced, e.g. by a truncate or a restore.");
+    "were being replaced, e.g. by a truncate or a restore, or because the transaction status "
+    "requests of the backfill failed, e.g. because of a shutdown of the status tablet.");
 
 DECLARE_bool(backfill_index_check_snapshot_too_old);
 DECLARE_bool(vector_index_include_into_post_split_compaction);
@@ -469,11 +471,13 @@ void TabletVectorIndexes::PendingDestroys::Add(
 TabletVectorIndexes::TabletVectorIndexes(
     Tablet* tablet,
     const VectorIndexThreadPoolProvider& thread_pool_provider,
+    Semaphore* backfill_semaphore,
     const VectorIndexCompactionTokenProvider& compaction_token_provider,
     const hnsw::BlockCachePtr& block_cache,
     MetricRegistry* metric_registry)
     : TabletComponent(tablet),
       thread_pool_provider_(thread_pool_provider),
+      backfill_semaphore_(backfill_semaphore),
       compaction_token_provider_(compaction_token_provider),
       block_cache_(block_cache),
       mem_tracker_(MemTracker::CreateTracker(-1, "vector_indexes", tablet->mem_tracker())),
@@ -908,7 +912,11 @@ Status TabletVectorIndexes::Backfill(
   // The backfill task holds only a non-blocking ScopedRWOperation here (not the tablet metadata
   // apply lock), so a test may park it until the tablet starts shutting down without wedging the
   // tserver. On release, the backfill fails fast if the tablet is shutting down.
-  TEST_SYNC_POINT("TabletVectorIndexes::Backfill:Start");
+  TEST_SYNC_POINT_CALLBACK("TabletVectorIndexes::Backfill:Start", &tablet());
+
+  // Not limited by the turns, so that the backfills waiting here do not block the others.
+  RETURN_NOT_OK(WaitForAppliesBefore(*vector_index, backfill_ht));
+  auto turn = VERIFY_RESULT(WaitForBackfillTurn(vector_index.get()));
 
   // Held for the whole backfill, so StartShutdownStorages, which pauses blocking operations before
   // it stops the vector index, does not stop it while a batch is inserted.
@@ -998,7 +1006,6 @@ Status TabletVectorIndexes::Backfill(
     }
     if (!reader) {
       RETURN_NOT_OK(reader.Init(backfill_ht, next_key));
-      TEST_SYNC_POINT("TabletVectorIndexes::Backfill:ReaderOpened");
     }
     if (!VERIFY_RESULT(reader.FetchNext())) {
       break;
@@ -1228,6 +1235,7 @@ Status TabletVectorIndexes::RepairReverseMapping(const TableId& table_id) {
     // Dropped, or already repaired.
     return Status::OK();
   }
+  auto turn = VERIFY_RESULT(WaitForBackfillTurn(/* vector_index= */ nullptr));
   RETURN_NOT_OK(tablet().WriteMissingVectorReverseMappings(**table_info, (**table_info).op_id));
 
   auto flush_op = tablet().CreateScopedRWOperationBlockingRocksDbShutdownStart();
@@ -1250,6 +1258,72 @@ Status TabletVectorIndexes::RepairReverseMapping(const TableId& table_id) {
   }
   LOG_WITH_PREFIX(INFO) << "Reverse mapping repair of " << table_id << " done";
   return Status::OK();
+}
+
+bool TabletVectorIndexes::IsListed(const docdb::DocVectorIndex& vector_index) const {
+  SharedLock lock(vector_indexes_mutex_);
+  auto it = vector_indexes_map_.find(vector_index.table_id());
+  return it != vector_indexes_map_.end() && it->second.get() == &vector_index;
+}
+
+Status TabletVectorIndexes::CheckStopBackfillWait(
+    const docdb::DocVectorIndex* vector_index) const {
+  if (tablet().IsShutdownRequested()) {
+    return STATUS(ShutdownInProgress, "Tablet is shutting down");
+  }
+  // StartShutdownStorages pauses the applies, then stops the vector indexes, and then waits for the
+  // operation of the waiting task.
+  if (!shutdown_controller_.IsRunning()) {
+    return STATUS(TryAgain, "Tablet storages are being replaced");
+  }
+  if (vector_index && !IsListed(*vector_index)) {
+    // The retry launches the backfill of an index added again meanwhile.
+    return STATUS(TryAgain, "Vector index is removed");
+  }
+  return Status::OK();
+}
+
+Result<std::unique_lock<Semaphore>> TabletVectorIndexes::WaitForBackfillTurn(
+    const docdb::DocVectorIndex* vector_index) {
+  while (!backfill_semaphore_->TimedAcquire(kCheckStopInterval)) {
+    RETURN_NOT_OK(CheckStopBackfillWait(vector_index));
+  }
+  return std::unique_lock(*backfill_semaphore_, std::adopt_lock);
+}
+
+Status TabletVectorIndexes::WaitForAppliesBefore(
+    const docdb::DocVectorIndex& vector_index, HybridTime backfill_ht) {
+  auto* participant = tablet().transaction_participant();
+  if (!participant) {
+    return Status::OK();
+  }
+  const auto start = CoarseMonoClock::now();
+  auto check_stop_functor = [this, &vector_index, backfill_ht, start]() -> Status {
+    RETURN_NOT_OK(CheckStopBackfillWait(&vector_index));
+    const auto passed = CoarseMonoClock::now() - start;
+    if (passed > 1s) {
+      YB_LOG_WITH_PREFIX_EVERY_N_SECS(INFO, 10)
+          << "Backfill at " << backfill_ht << " waits for the applies of earlier transactions for "
+          << MonoDelta(passed);
+    }
+    return Status::OK();
+  };
+  auto check_stop = make_lw_function(check_stop_functor);
+  auto status = participant->ResolveIntents(
+      backfill_ht, CoarseTimePoint::max(), WaitForApply::kTrue, &check_stop);
+  if (status.ok()) {
+    return status;
+  }
+  if (tablet().IsShutdownRequested()) {
+    return STATUS_FORMAT(ShutdownInProgress, "Tablet is shutting down: $0", status);
+  }
+  if (status.IsAborted() || status.IsShutdownInProgress() || status.IsTimedOut()) {
+    // The client that sends the status requests can shut down before the tablet, and a status
+    // tablet can shut down on another node. TimedOut means that the client is not ready, since the
+    // wait has no deadline.
+    return STATUS_FORMAT(TryAgain, "Failed to wait for applies: $0", status);
+  }
+  return status;
 }
 
 void TabletVectorIndexes::ScheduleBackfill(
@@ -1280,7 +1354,8 @@ void TabletVectorIndexes::ScheduleBackfill(
         // An operation pause taken to replace the tablet storages, e.g. by a truncate or a restore.
         // The replacement re-creates the vector indexes, so retry through
         // LaunchBackfillsIfNecessary rather than resuming this task: this index object is gone by
-        // then.
+        // then. WaitForAppliesBefore also returns TryAgain when its status requests fail, and then
+        // the retry uses the same index object.
         ScheduleBackfillRetry(FLAGS_vector_index_backfill_retry_delay_ms * 1ms);
       }
     } else if (!status.ok()) {

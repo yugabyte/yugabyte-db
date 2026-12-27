@@ -475,7 +475,8 @@ Status TransactionLoader::WaitLoaded(const TransactionId& id, CoarseTimePoint de
   // ::WaitLoaded seems to executed in the following paths -
   // 1. transaction handling - add/ apply/cleanup etc
   // 2. tablet shutdown - to abort active transactions
-  // 3. ResolveIntents, from the backup, xCluster and CDCSDK RPC handlers on a leader
+  // 3. ResolveIntents, from the backup, xCluster and CDCSDK RPC handlers on a leader, and from a
+  //    vector index backfill on every replica
   //
   // It looks like state_ != TransactionLoaderState::kNotStarted would always hold true here.
   // In case of 1 and 3, tablet open would have succeeded => loader was successfully started.
@@ -513,7 +514,14 @@ Status TransactionLoader::WaitLoaded(const TransactionIdApplyOpIdMap& txns) {
   return WaitLoaded(max_txn->first);
 }
 
-Status TransactionLoader::WaitAllLoaded(CoarseTimePoint deadline) {
+Status TransactionLoader::WaitAllLoaded(
+    CoarseTimePoint deadline, const LWFunction<Status()>* check_stop) {
+  if (check_stop) {
+    while (Loading() && CoarseMonoClock::now() < deadline) {
+      RETURN_NOT_OK((*check_stop)());
+      std::this_thread::sleep_for(kCheckStopInterval);
+    }
+  }
   return WaitLoaded(TransactionId::Max(), deadline);
 }
 

@@ -97,6 +97,21 @@ std::vector<tablet::TabletPeerPtr> ListTabletPeersWithVectorIndexes(
   return result;
 }
 
+VectorIndexBackfillStartWaiter::VectorIndexBackfillStartWaiter() {
+  sync_point_->SetCallBack("TabletVectorIndexes::Backfill:Start", [this](void* tablet) {
+    std::lock_guard lock(mutex_);
+    started_tablets_.insert(tablet);
+  });
+  sync_point_->EnableProcessing();
+}
+
+Status VectorIndexBackfillStartWaiter::Wait(size_t num_tablets) {
+  return WaitFor([this, num_tablets] {
+    std::lock_guard lock(mutex_);
+    return started_tablets_.size() >= num_tablets;
+  }, 30s * kTimeMultiplier, "Backfills started");
+}
+
 Status WaitAllReplicasAppliedLeaderCommitted(MiniCluster* cluster, CoarseDuration timeout) {
   return WaitAllReplicasSynchronizedWithLeader(
       cluster, timeout, RequireLeaderIsReady::kTrue, WaitForApplied::kTrue);
@@ -308,6 +323,11 @@ Status PgVectorIndexTestBase::InsertBatch(PGConn& conn, int64_t start_id, int64_
 
 Status PgVectorIndexTestBase::WaitForVectorIndexBackfills(
     size_t expected_num_indexes, const std::string& description) {
+  return WaitForVectorIndexBackfills(expected_num_indexes, description, 60s * kTimeMultiplier);
+}
+
+Status PgVectorIndexTestBase::WaitForVectorIndexBackfills(
+    size_t expected_num_indexes, const std::string& description, MonoDelta timeout) {
   return WaitFor([this, expected_num_indexes]() -> Result<bool> {
     auto indexes = ListVectorIndexes(cluster_.get());
     if (indexes.size() != expected_num_indexes) {
@@ -319,7 +339,7 @@ Status PgVectorIndexTestBase::WaitForVectorIndexBackfills(
       }
     }
     return true;
-  }, 60s * kTimeMultiplier, description);
+  }, timeout, description);
 }
 
 Status PgVectorIndexTestBase::WaitForVectorIndexBackfillsStarted(size_t expected_num_indexes) {
@@ -433,9 +453,12 @@ Result<std::string> PgVectorIndexTestBase::VectorIndexInconsistencies() {
       dockv::DocKey doc_key;
       RETURN_NOT_OK(doc_key.FullyDecodeFrom(
           inconsistency.has_ybctid() ? inconsistency.ybctid() : inconsistency.index_ybctid()));
+      // Colocated tables do not have hash columns.
+      const auto& key_columns =
+          doc_key.hashed_group().empty() ? doc_key.range_group() : doc_key.hashed_group();
       result.push_back(Format(
           "$0 $1", tablet::VectorIndexInconsistencyKind_Name(inconsistency.kind()),
-          doc_key.hashed_group().at(0).GetInt64()));
+          key_columns.at(0).GetInt64()));
     }
   }
   std::ranges::sort(result);

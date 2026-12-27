@@ -65,6 +65,7 @@
 using namespace std::literals;
 
 DECLARE_bool(enable_lease_revocation);
+DECLARE_bool(TEST_disable_apply_committed_transactions);
 DECLARE_bool(TEST_disallow_lmp_failures);
 DECLARE_bool(enable_multi_raft_heartbeat_batcher);
 DECLARE_bool(fail_on_out_of_range_clock_skew);
@@ -464,6 +465,10 @@ class SingleTabletSnapshotTxnTest : public SnapshotTxnTestBase {
   }
 
   Result<PagingReadCounts> TestPaging();
+
+  // Checks that ResolveIntents times out while it waits for a committed transaction that is not
+  // applied, and that the error contains expected_details.
+  void TestResolveIntentsTimeout(const std::string& expected_details);
 };
 
 // Test reading from a transactional table using paging.
@@ -1003,7 +1008,8 @@ TEST_F_EX(SnapshotTxnTest, ResolveIntents, SingleTabletSnapshotTxnTest) {
     auto peer = peers[0];
     auto tablet = ASSERT_RESULT(peer->shared_tablet());
     ASSERT_OK(tablet->transaction_participant()->ResolveIntents(
-        peer->clock().Now(), CoarseTimePoint::max(), tablet::WaitForApply::kTrue));
+        peer->clock().Now(), CoarseTimePoint::max(), tablet::WaitForApply::kTrue,
+        /* check_stop= */ nullptr));
     auto current_ht = clock_->Now();
     ASSERT_OK(tablet->Flush(tablet::FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
     bool found = false;
@@ -1024,6 +1030,37 @@ TEST_F_EX(SnapshotTxnTest, ResolveIntents, SingleTabletSnapshotTxnTest) {
 
     prev_ht = current_ht;
   }
+}
+
+void SingleTabletSnapshotTxnTest::TestResolveIntentsTimeout(const std::string& expected_details) {
+  // Disable load balancing to avoid leader change after getting the leader peer.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = true;
+
+  auto txn = CreateTransaction();
+  auto session = CreateSession(txn);
+  ASSERT_OK(WriteRow(session, /* key= */ 1, /* value= */ 1));
+  ASSERT_OK(txn->CommitFuture().get());
+
+  auto peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_->id());
+  ASSERT_EQ(peers.size(), 1);
+  auto tablet = ASSERT_RESULT(peers[0]->shared_tablet());
+  auto status = tablet->transaction_participant()->ResolveIntents(
+      peers[0]->clock().Now(), CoarseMonoClock::now() + 2s * kTimeMultiplier,
+      tablet::WaitForApply::kTrue, /* check_stop= */ nullptr);
+  LOG(INFO) << "Status: " << status;
+  ASSERT_TRUE(status.IsTimedOut()) << status;
+  ASSERT_STR_CONTAINS(status.ToString(), expected_details);
+}
+
+TEST_F_EX(SnapshotTxnTest, ResolveIntentsApplyTimeout, SingleTabletSnapshotTxnTest) {
+  TestResolveIntentsTimeout("status unknown: 0, committed and not applied: 1");
+}
+
+TEST_F_EX(SnapshotTxnTest, ResolveIntentsStatusTimeout, SingleTabletSnapshotTxnTest) {
+  // Longer than the deadline of ResolveIntents, so no status request succeeds.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_status_resolver_delay_ms) = 3000 * kTimeMultiplier;
+  TestResolveIntentsTimeout("status unknown: 1, committed and not applied: 0");
 }
 
 void SnapshotTxnTestBase::TestDeleteOnLoad() {

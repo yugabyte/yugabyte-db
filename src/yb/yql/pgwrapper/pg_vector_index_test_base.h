@@ -14,14 +14,19 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <numeric>
 #include <random>
+#include <unordered_set>
 
 #include "yb/client/client_fwd.h"
 
 #include "yb/common/column_id.h"
 
 #include "yb/docdb/docdb_fwd.h"
+
+#include "yb/gutil/thread_annotations.h"
 
 #include "yb/integration-tests/mini_cluster.h"
 
@@ -34,6 +39,7 @@
 #include "yb/util/mem_tracker_fwd.h"
 #include "yb/util/metrics_fwd.h"
 #include "yb/util/strongly_typed_bool.h"
+#include "yb/util/sync_point.h"
 
 #include "yb/vector_index/distance.h"
 #include "yb/vector_index/usearch_include_wrapper_internal.h"
@@ -67,6 +73,21 @@ YB_DEFINE_ENUM(PackingMode, (kNone)(kV1)(kV2));
 // Returns the tablet peers matching `filter` that currently host at least one vector index.
 std::vector<tablet::TabletPeerPtr> ListTabletPeersWithVectorIndexes(
     MiniCluster* cluster, ListPeersFilter filter = ListPeersFilter::kAll);
+
+// Waits for the vector index backfills that start after its construction, on every tserver.
+// A backfill starts just before it waits for the applies of the earlier transactions.
+class VectorIndexBackfillStartWaiter {
+ public:
+  VectorIndexBackfillStartWaiter();
+
+  // A backfill that is started again counts once.
+  Status Wait(size_t num_tablets) EXCLUDES(mutex_);
+
+ private:
+  std::mutex mutex_;
+  std::unordered_set<void*> started_tablets_ GUARDED_BY(mutex_);
+  SyncPointScope sync_point_;
+};
 
 // Waits for every replica to apply all the ops its leader has committed. The leader must be
 // LEADER_AND_READY, since a new leader's committed op id may lag writes already acknowledged.
@@ -167,6 +188,8 @@ class PgVectorIndexTestBase : public PgMiniTestBase {
   // Waits until all `expected_num_indexes` vector indexes of the cluster report their backfill as
   // finished. Fails right away if a backfill failed.
   Status WaitForVectorIndexBackfills(size_t expected_num_indexes, const std::string& description);
+  Status WaitForVectorIndexBackfills(
+      size_t expected_num_indexes, const std::string& description, MonoDelta timeout);
 
   // Waits until all `expected_num_indexes` vector indexes of the cluster have inserted the first
   // batch of their backfill.

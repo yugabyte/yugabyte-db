@@ -124,6 +124,7 @@ class TransactionStatusResolver::Impl {
     // So we could avoid doing synchronization here.
     auto& tablet_id_and_queue = *queues_.begin();
     auto client_result = participant_context_.client();
+    TEST_SYNC_POINT_CALLBACK("TransactionStatusResolver::Impl::Execute:Client", &client_result);
     if (!client_result.ok()) {
       Complete(client_result.status());
       return;
@@ -233,6 +234,7 @@ class TransactionStatusResolver::Impl {
                       int request_size) {
     VLOG_WITH_PREFIX(2) << "Received statuses: " << status << ", " << response.ShortDebugString();
     DEBUG_ONLY_TEST_SYNC_POINT("TransactionStatusResolver::Impl::StatusReceived");
+    TEST_SYNC_POINT_CALLBACK("TransactionStatusResolver::Impl::StatusReceived:Status", &status);
     AtomicFlagSleepMs(&FLAGS_TEST_inject_status_resolver_unregister_rpc_delay_ms);
     rpcs_.Unregister(&handle_);
 

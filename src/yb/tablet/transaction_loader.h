@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <map>
 #include <optional>
 #include <thread>
@@ -24,6 +25,7 @@
 
 #include "yb/docdb/docdb.h"
 
+#include "yb/util/lw_function.h"
 #include "yb/util/monotime.h"
 #include "yb/util/status_format.h"
 
@@ -38,6 +40,9 @@ namespace tablet {
 
 class TransactionStatusResolver;
 struct TransactionalBatchData;
+
+// How often a wait calls its check_stop.
+constexpr auto kCheckStopInterval = std::chrono::milliseconds(50);
 
 using ApplyStatesMap = std::unordered_map<
     TransactionId, docdb::PendingApplyState, TransactionIdHash>;
@@ -99,7 +104,10 @@ class TransactionLoader {
   // Fail with TimedOut once the deadline passes.
   Status WaitLoaded(const TransactionId& id, CoarseTimePoint deadline = CoarseTimePoint::max());
   Status WaitLoaded(const TransactionIdApplyOpIdMap& txns);
-  Status WaitAllLoaded(CoarseTimePoint deadline = CoarseTimePoint::max());
+  // If check_stop is set, it is called each kCheckStopInterval, and the wait stops once it fails.
+  Status WaitAllLoaded(
+      CoarseTimePoint deadline = CoarseTimePoint::max(),
+      const LWFunction<Status()>* check_stop = nullptr);
 
   std::optional<docdb::PendingApplyState> GetPendingApply(const TransactionId& id) const
       EXCLUDES(pending_applies_mtx_);

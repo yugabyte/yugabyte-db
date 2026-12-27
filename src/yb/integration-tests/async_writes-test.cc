@@ -219,7 +219,7 @@ class YSqlAsyncWriteTest : public pgwrapper::PgMiniTestBase {
     auto tablet = VERIFY_RESULT(tablet_peer->shared_tablet());
 
     RETURN_NOT_OK(tablet->transaction_participant()->ResolveIntents(
-        now_ht, CoarseTimePoint::max(), tablet::WaitForApply::kTrue));
+        now_ht, CoarseTimePoint::max(), tablet::WaitForApply::kTrue, /* check_stop= */ nullptr));
 
     auto log = VERIFY_RESULT(tablet_peer->GetRaftConsensus())->log();
     RETURN_NOT_OK(log->WaitUntilAllFlushed());

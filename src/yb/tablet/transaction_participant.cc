@@ -100,9 +100,12 @@ DEFINE_test_flag(double, transaction_ignore_applying_probability, 0,
 DEFINE_test_flag(bool, fail_in_apply_if_no_metadata, false,
                  "Fail when applying intents if metadata is not found.");
 
-DEFINE_UNKNOWN_int32(max_transactions_in_status_request, 128,
+constexpr int32_t kDefaultMaxTransactionsInStatusRequest = 128;
+
+DEFINE_UNKNOWN_int32(max_transactions_in_status_request, kDefaultMaxTransactionsInStatusRequest,
              "Request status for at most specified number of transactions at once. "
-                 "0 disables load time transaction status resolution.");
+                 "0 disables transaction status resolution at load time and in the periodic "
+                 "abort check.");
 
 DEFINE_UNKNOWN_uint64(transactions_cleanup_cache_size, 256, "Transactions cleanup cache size.");
 
@@ -1492,135 +1495,9 @@ class TransactionParticipant::Impl
   }
 
   Status ResolveIntents(
-      HybridTime resolve_at, CoarseTimePoint deadline, WaitForApply wait_for_apply) {
-    // Transactions not loaded yet are missing from transactions_, which the loop below scans.
-    RETURN_NOT_OK(loader_.WaitAllLoaded(deadline));
-    RETURN_NOT_OK(WaitUntil(participant_context_.clock_ptr().get(), resolve_at, deadline));
-
-    if (FLAGS_max_transactions_in_status_request == 0) {
-      return STATUS(
-          IllegalState,
-          "Cannot resolve intents when FLAGS_max_transactions_in_status_request is zero");
-    }
-
-    std::vector<TransactionId> recheck_ids, committed_ids;
-
-    // Maintain a set of transactions, check their statuses, and remove them as they get
-    // committed/applied, aborted or we realize that transaction was not committed at
-    // resolve_at.
-    for (;;) {
-      // Committed transactions are no longer applied once shutdown starts, so waiting for them
-      // below would block until the deadline and stall shutdown of the calling RPC handler thread.
-      RETURN_NOT_OK(CheckClosing());
-
-      TransactionStatusResolver resolver(
-          &participant_context_, &rpcs_, FLAGS_max_transactions_in_status_request,
-          [this, resolve_at, &recheck_ids, &committed_ids](
-              const std::vector <TransactionStatusInfo>& status_infos) {
-            std::vector<TransactionStatusInfo> aborted;
-            for (const auto& info : status_infos) {
-              VLOG_WITH_PREFIX(4) << "Transaction status: " << info.ToString();
-              if (info.status == TransactionStatus::COMMITTED) {
-                if (info.status_ht <= resolve_at) {
-                  // Transaction was committed, but not yet applied.
-                  // So rely on filtering recheck_ids before next phase.
-                  committed_ids.push_back(info.transaction_id);
-                }
-              } else if (info.status == TransactionStatus::ABORTED) {
-                aborted.push_back(info);
-              } else {
-                LOG_IF_WITH_PREFIX(DFATAL, info.status != TransactionStatus::PENDING)
-                    << "Transaction is in unexpected state: " << info.ToString();
-                if (info.status_ht <= resolve_at) {
-                  recheck_ids.push_back(info.transaction_id);
-                }
-              }
-            }
-            if (!aborted.empty()) {
-              MinRunningNotifier min_running_notifier(&applier_);
-              std::lock_guard lock(mutex_);
-              for (const auto& info : aborted) {
-                // TODO: Refactor so that the clean up code can use the established iterator
-                // instead of executing find again.
-                auto it = transactions_.find(info.transaction_id);
-                if (it != transactions_.end() && (*it)->status_tablet() != info.status_tablet) {
-                  VLOG_WITH_PREFIX(2) << "Dropping Aborted status for txn "
-                                      << info.transaction_id.ToString()
-                                      << " from old status tablet " << info.status_tablet
-                                      << ". New status tablet " << (*it)->status_tablet();
-                  continue;
-                }
-                EnqueueRemoveUnlocked(
-                    info.transaction_id, info.status_tablet, RemoveReason::kStatusReceived,
-                    &min_running_notifier, info.expected_deadlock_status);
-              }
-            }
-          });
-      auto se = ScopeExit([&resolver] {
-        resolver.Shutdown();
-      });
-      {
-        std::lock_guard <std::mutex> lock(mutex_);
-        if (recheck_ids.empty() && committed_ids.empty()) {
-          // First step, check all transactions.
-          for (const auto& transaction : transactions_) {
-            if (!transaction->local_commit_time().is_valid()) {
-              resolver.Add(transaction->metadata().status_tablet, transaction->id());
-            } else if (MustWaitForPendingApply(*transaction, resolve_at, wait_for_apply)) {
-              committed_ids.push_back(transaction->id());
-            }
-          }
-        } else {
-          for (const auto& id : recheck_ids) {
-            auto it = transactions_.find(id);
-            if (it == transactions_.end()) {
-              continue;
-            }
-            if (!(**it).local_commit_time().is_valid()) {
-              resolver.Add((**it).metadata().status_tablet, id);
-            } else if (MustWaitForPendingApply(**it, resolve_at, wait_for_apply)) {
-              committed_ids.push_back(id);
-            }
-          }
-          auto filter = [this, resolve_at, wait_for_apply](const TransactionId& id) {
-            auto it = transactions_.find(id);
-            return it == transactions_.end() ||
-                   ((**it).local_commit_time().is_valid() &&
-                    !MustWaitForPendingApply(**it, resolve_at, wait_for_apply));
-          };
-          committed_ids.erase(std::remove_if(committed_ids.begin(), committed_ids.end(), filter),
-                              committed_ids.end());
-        }
-      }
-
-      recheck_ids.clear();
-      resolver.Start(deadline);
-
-      RETURN_NOT_OK(resolver.ResultFuture().get());
-
-      if (recheck_ids.empty()) {
-        if (committed_ids.empty()) {
-          break;
-        } else {
-          // We are waiting only for committed transactions to be applied. Honor the deadline
-          // instead of spinning forever: the resolver returns quickly for already-committed
-          // transactions, so nothing in this loop observes the deadline otherwise. A committed
-          // transaction that never gets applied (e.g. when the applier is stopped during
-          // shutdown) would keep this loop sleeping indefinitely and block callers such as CDC
-          // GetChanges from returning.
-          auto now = CoarseMonoClock::Now();
-          if (now >= deadline) {
-            return STATUS(
-                TimedOut, "Timed out waiting for committed transactions to be applied");
-          }
-          // So just add some delay, but don't sleep past the deadline.
-          std::this_thread::sleep_for(std::min<CoarseMonoClock::Duration>(
-              10ms * std::min<size_t>(10, committed_ids.size()), deadline - now));
-        }
-      }
-    }
-
-    return Status::OK();
+      HybridTime resolve_at, CoarseTimePoint deadline, WaitForApply wait_for_apply,
+      const LWFunction<Status()>* check_stop) {
+    return ResolveIntentsHelper(*this, resolve_at, deadline, wait_for_apply, check_stop).Run();
   }
 
   consensus::PostponedApplyPtr PostponeForPendingApplies(
@@ -2099,6 +1976,232 @@ class TransactionParticipant::Impl
           >
       >
   >;
+
+  // Implements ResolveIntents.
+  // Maintains a set of transactions, checks their statuses, and removes them as they get
+  // committed/applied, aborted or we realize that transaction was not committed at resolve_at.
+  class ResolveIntentsHelper {
+   public:
+    ResolveIntentsHelper(
+        Impl& participant, HybridTime resolve_at, CoarseTimePoint deadline,
+        WaitForApply wait_for_apply, const LWFunction<Status()>* check_stop)
+        : participant_(participant), resolve_at_(resolve_at), deadline_(deadline),
+          wait_for_apply_(wait_for_apply), check_stop_(check_stop) {
+    }
+
+    Status Run() {
+      auto status = DoRun();
+      return status.ok() || (Done() && !num_requested_)
+          ? status : status.CloneAndAppend(PendingToString());
+    }
+
+   private:
+    const std::string& LogPrefix() const {
+      return participant_.LogPrefix();
+    }
+
+    Status DoRun() {
+      // Transactions not loaded yet are missing from transactions_, which AddTransactions scans.
+      RETURN_NOT_OK(participant_.loader_.WaitAllLoaded(deadline_, check_stop_));
+      RETURN_NOT_OK(WaitUntil(
+          participant_.participant_context_.clock_ptr().get(), resolve_at_, deadline_));
+
+      do {
+        // Committed transactions are no longer applied once shutdown starts, so waiting for them
+        // would block until the deadline and stall shutdown of the calling RPC handler thread.
+        RETURN_NOT_OK(participant_.CheckClosing());
+        RETURN_NOT_OK(CheckStop());
+        RETURN_NOT_OK(RequestStatuses());
+
+        if (!aborted_ids_.empty()) {
+          TEST_SYNC_POINT_CALLBACK("TransactionParticipant::Impl::ResolveIntents:Aborted",
+                                   &aborted_ids_);
+        }
+
+        if (recheck_ids_.empty() && !Done()) {
+          DelayRecheck();
+        }
+      } while (!Done());
+
+      return Status::OK();
+    }
+
+    std::string PendingToString() const {
+      return Format(
+          "status unknown: $0, committed and not applied: $1, reported as aborted at $2: $3, "
+          "safe time: $4",
+          num_requested_ + recheck_ids_.size(), committed_ids_.size(), aborted_ht_,
+          aborted_ids_.size(),
+          participant_.participant_context_.SafeTimeForTransactionParticipant());
+    }
+
+    bool Done() const {
+      return recheck_ids_.empty() && committed_ids_.empty() && aborted_ids_.empty();
+    }
+
+    Status CheckStop() const {
+      return check_stop_ ? (*check_stop_)() : Status::OK();
+    }
+
+    Status RequestStatuses() {
+      // Zero turns off only the background resolution: at load time and in the periodic abort
+      // check.
+      const auto max_transactions_per_request = FLAGS_max_transactions_in_status_request > 0
+          ? FLAGS_max_transactions_in_status_request : kDefaultMaxTransactionsInStatusRequest;
+      TransactionStatusResolver resolver(
+          &participant_.participant_context_, &participant_.rpcs_, max_transactions_per_request,
+          [this](const std::vector<TransactionStatusInfo>& status_infos) {
+            StatusesReceived(status_infos);
+          });
+      auto se = ScopeExit([&resolver] {
+        resolver.Shutdown();
+      });
+      AddTransactions(resolver);
+      resolver.Start(deadline_);
+
+      auto resolved = resolver.ResultFuture();
+      if (check_stop_) {
+        while (resolved.wait_for(kCheckStopInterval) != std::future_status::ready) {
+          RETURN_NOT_OK(CheckStop());
+        }
+      }
+      return resolved.get();
+    }
+
+    // Adds the transactions whose status is not known yet to the resolver.
+    void AddTransactions(TransactionStatusResolver& resolver) {
+      std::lock_guard lock(participant_.mutex_);
+      const auto& transactions = participant_.transactions_;
+      if (Done()) {
+        // First step, check all transactions.
+        for (const auto& transaction : transactions) {
+          AddTransaction(*transaction, resolver);
+        }
+        return;
+      }
+
+      std::erase_if(committed_ids_, [this, &transactions](const TransactionId& id) {
+        auto it = transactions.find(id);
+        return it == transactions.end() ||
+               ((**it).local_commit_time().is_valid() && !MustWaitForApply(**it));
+      });
+      for (const auto& id : std::exchange(recheck_ids_, {})) {
+        auto it = transactions.find(id);
+        if (it != transactions.end()) {
+          AddTransaction(**it, resolver);
+        }
+      }
+      if (aborted_ids_.empty()) {
+        return;
+      }
+      auto safe_time = participant_.participant_context_.SafeTimeForTransactionParticipant();
+      if (!safe_time.is_valid() || safe_time <= aborted_ht_) {
+        return;
+      }
+      for (const auto& id : std::exchange(aborted_ids_, {})) {
+        auto it = transactions.find(id);
+        if (it != transactions.end() && MustWaitForApply(**it)) {
+          committed_ids_.push_back(id);
+        }
+      }
+    }
+
+    void AddTransaction(
+        const RunningTransaction& transaction, TransactionStatusResolver& resolver) {
+      if (!transaction.local_commit_time().is_valid()) {
+        resolver.Add(transaction.metadata().status_tablet, transaction.id());
+        ++num_requested_;
+      } else if (MustWaitForApply(transaction)) {
+        committed_ids_.push_back(transaction.id());
+      }
+    }
+
+    bool MustWaitForApply(const RunningTransaction& transaction) const {
+      return MustWaitForPendingApply(transaction, resolve_at_, wait_for_apply_);
+    }
+
+    void StatusesReceived(const std::vector<TransactionStatusInfo>& status_infos) {
+      num_requested_ -= status_infos.size();
+      std::vector<TransactionStatusInfo> aborted;
+      for (const auto& info : status_infos) {
+        VLOG_WITH_PREFIX(4) << "Transaction status: " << info.ToString();
+        if (info.status == TransactionStatus::COMMITTED) {
+          if (info.status_ht <= resolve_at_) {
+            // Transaction was committed, but not yet applied.
+            // So rely on filtering committed_ids_ before next phase.
+            committed_ids_.push_back(info.transaction_id);
+          }
+        } else if (info.status == TransactionStatus::ABORTED) {
+          aborted.push_back(info);
+        } else {
+          LOG_IF_WITH_PREFIX(DFATAL, info.status != TransactionStatus::PENDING)
+              << "Transaction is in unexpected state: " << info.ToString();
+          if (info.status_ht <= resolve_at_) {
+            recheck_ids_.push_back(info.transaction_id);
+          }
+        }
+      }
+      if (!aborted.empty()) {
+        HandleAborted(aborted);
+      }
+    }
+
+    void HandleAborted(const std::vector<TransactionStatusInfo>& aborted) {
+      MinRunningNotifier min_running_notifier(&participant_.applier_);
+      std::lock_guard lock(participant_.mutex_);
+      const auto& transactions = participant_.transactions_;
+      for (const auto& info : aborted) {
+        // TODO: Refactor so that the clean up code can use the established iterator
+        // instead of executing find again.
+        auto it = transactions.find(info.transaction_id);
+        if (it != transactions.end() && (*it)->status_tablet() != info.status_tablet) {
+          VLOG_WITH_PREFIX(2) << "Dropping Aborted status for txn "
+                              << info.transaction_id.ToString()
+                              << " from old status tablet " << info.status_tablet
+                              << ". New status tablet " << (*it)->status_tablet();
+          continue;
+        }
+        // A transaction started after resolve_at_ could not commit before it.
+        if (wait_for_apply_ && it != transactions.end() && (*it)->start_ht() <= resolve_at_) {
+          aborted_ids_.push_back(info.transaction_id);
+        }
+        participant_.EnqueueRemoveUnlocked(
+            info.transaction_id, info.status_tablet, RemoveReason::kStatusReceived,
+            &min_running_notifier, info.expected_deadlock_status);
+      }
+      aborted_ht_ = participant_.participant_context_.Now();
+    }
+
+    // We are waiting only for committed transactions to be applied, or for the safe time to pass
+    // aborted_ht_, so just add some delay. Don't sleep past the deadline, which the resolver checks
+    // in the next round, even when it has no statuses to request.
+    void DelayRecheck() const {
+      std::this_thread::sleep_for(std::min<CoarseMonoClock::Duration>(
+          10ms * std::min<size_t>(10, committed_ids_.size() + aborted_ids_.size()),
+          deadline_ - CoarseMonoClock::Now()));
+    }
+
+    Impl& participant_;
+    const HybridTime resolve_at_;
+    const CoarseTimePoint deadline_;
+    const WaitForApply wait_for_apply_;
+    const LWFunction<Status()>* const check_stop_;
+
+    // Transactions passed to the resolver whose status has not been received yet.
+    size_t num_requested_ = 0;
+    // Pending transactions, whose status should be requested again.
+    std::vector<TransactionId> recheck_ids_;
+    // Committed transactions that are not applied yet.
+    std::vector<TransactionId> committed_ids_;
+    // The coordinator also reports a transaction as aborted when it has forgotten it, which happens
+    // once the leaders have applied it. Its APPLY op could be still on the way to this replica, but
+    // it is received before the safe time passes aborted_ht_. See DoProcessRemoveQueueUnlocked.
+    // Also reported so by the old status tablet of a promoted transaction, when the PROMOTING op is
+    // not applied here yet. Such a transaction needs no wait: it commits only after that op, so
+    // above resolve_at_, which the caller takes from an already applied op or on the leader.
+    std::vector<TransactionId> aborted_ids_;
+    HybridTime aborted_ht_;
+  };
 
   struct AppliedTransactionState {
     OpId apply_op_id;
@@ -3494,8 +3597,9 @@ void TransactionParticipant::WaitMinRunningHybridTime(HybridTime ht) {
 }
 
 Status TransactionParticipant::ResolveIntents(
-    HybridTime resolve_at, CoarseTimePoint deadline, WaitForApply wait_for_apply) {
-  return impl_->ResolveIntents(resolve_at, deadline, wait_for_apply);
+    HybridTime resolve_at, CoarseTimePoint deadline, WaitForApply wait_for_apply,
+    const LWFunction<Status()>* check_stop) {
+  return impl_->ResolveIntents(resolve_at, deadline, wait_for_apply, check_stop);
 }
 
 consensus::PostponedApplyPtr TransactionParticipant::PostponeForPendingApplies(
