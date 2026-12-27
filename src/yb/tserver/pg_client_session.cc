@@ -188,6 +188,9 @@ DEFINE_test_flag(bool, pause_perform_with_packed_rows, false,
     "Pause Perform requests that contain a write operation with packed rows, until the flag is "
     "reset.");
 
+DEFINE_test_flag(int32, pause_commit_of_pid, 0,
+    "Pause the commits of the PG backend with this PID, until the flag is reset to 0.");
+
 DEFINE_test_flag(bool, pause_session_lock_after_release, false,
     "Pause after releasing session object lock.");
 
@@ -4945,6 +4948,9 @@ class PgClientSession::Impl {
     saved_priority_.reset();
     const auto is_ddl_mode = req.has_ddl_mode();
     const auto is_commit = req.commit();
+    if (is_commit && PREDICT_FALSE(FLAGS_TEST_pause_commit_of_pid == pid_)) {
+      TEST_PAUSE_IF_FLAG(TEST_pause_commit_of_pid);
+    }
     const auto ddl_use_regular_transaction_block =
         is_ddl_mode && req.ddl_mode().use_regular_transaction_block();
     const auto kind =
