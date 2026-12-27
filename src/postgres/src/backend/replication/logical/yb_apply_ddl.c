@@ -834,6 +834,10 @@ yb_published_from_creation(Oid relid, bool subscribed)
 /*
  * All rows of a table that is published from its creation follow in the stream.
  * Subscribe to it at this position with nothing to copy.
+ *
+ * That includes partitioned tables: under publish_via_partition_root the rows
+ * come as rows of the topmost one.  The partitions are subscribed all the same,
+ * so that one that is detached later goes on receiving rows.
  */
 static void
 yb_subscribe_new_tables(JsonbContainer *root, Oid subid)
@@ -850,6 +854,7 @@ yb_subscribe_new_tables(JsonbContainer *root, Oid subid)
 		char	   *relname;
 		Oid			nspid;
 		Oid			relid;
+		char		relkind;
 		XLogRecPtr	statelsn;
 
 		if (elem == NULL || elem->type != jbvBinary)
@@ -865,9 +870,12 @@ yb_subscribe_new_tables(JsonbContainer *root, Oid subid)
 		if (!OidIsValid(nspid))
 			continue;
 		relid = get_relname_relid(relname, nspid);
+		if (!OidIsValid(relid))
+			continue;
+		relkind = get_rel_relkind(relid);
 
 		/* The map also lists rewritten and truncated tables. */
-		if (!OidIsValid(relid) || get_rel_relkind(relid) != RELKIND_RELATION ||
+		if ((relkind != RELKIND_RELATION && relkind != RELKIND_PARTITIONED_TABLE) ||
 			GetSubscriptionRelState(subid, relid, &statelsn) != SUBREL_STATE_UNKNOWN ||
 			!yb_published_from_creation(relid, false))
 			continue;

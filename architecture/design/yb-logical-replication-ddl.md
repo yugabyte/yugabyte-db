@@ -235,7 +235,8 @@ between the dump and the slot.
   already are in the catalog.) Under a narrower publication the table is created but not subscribed;
   a later `ALTER PUBLICATION ... ADD TABLE` subscribes it and copies the rows it has by then. The
   worker asks the publisher which of the two applies, and remembers a `FOR ALL TABLES` answer until
-  it replays a publication command.
+  it replays a publication command. A partitioned table is added like its partitions, because under
+  `publish_via_partition_root` the rows arrive as rows of the topmost one.
 - **`CREATE TABLE ... PARTITION OF` and `ATTACH PARTITION`** on a table that is published by name: a
   YugabyteDB publisher lists the new partition but does not send its rows
   ([#40512](https://github.com/yugabyte/yugabyte-db/issues/40512)), so the subscriber stops. The way
@@ -508,8 +509,6 @@ these differences.
 | Anything else | Run on the publisher and queued as `unsupported`; the subscriber stops on it. |
 
 Column lists and row filters are **Later**, along with partial publications.
-Partition DDL is replayed, but membership of new partitions is only defined for publications that
-do not publish through the root.
 
 ### Failure and recovery
 
