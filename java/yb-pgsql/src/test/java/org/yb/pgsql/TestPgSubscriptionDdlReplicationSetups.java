@@ -123,9 +123,9 @@ public class TestPgSubscriptionDdlReplicationSetups extends BasePgSubscriptionDd
   @Test
   public void testTwoSubscriptionsOfOneDatabase() throws Exception {
     execOnBoth("CREATE TABLE t (id INT PRIMARY KEY)");
+    exec(pubConn, "CREATE PUBLICATION other_pub FOR TABLE " + DDL_QUEUE);
     createAllTablesPubSub("copy_data = false");
     List<String> lines = collectPgLogLines("ddl_queue_pkey");
-    exec(pubConn, "CREATE PUBLICATION other_pub FOR TABLE " + DDL_QUEUE);
     exec(subConn, createSubscriptionSql(OTHER_SUB, "other_pub",
                                         "copy_data = false, disable_on_error = true"));
     try {
