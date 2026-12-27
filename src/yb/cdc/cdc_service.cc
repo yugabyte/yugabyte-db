@@ -2040,8 +2040,8 @@ void CDCServiceImpl::GetChanges(
     // Before the caller gets the response: see CdcsdkManager::ProcessSysCatalogChanges for why
     // the order matters. If this fails, the caller asks for the same changes again.
     RPC_STATUS_RETURN_ERROR(
-        context_->ProcessCdcTableSysCatalogChanges(stream_id, *resp), resp->mutable_error(),
-        CDCErrorPB::INTERNAL_ERROR, context);
+        context_->ProcessCdcTableSysCatalogChanges(stream_id, *resp, deadline),
+        resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
   }
 
   // Store information about the last server read & remote client ACK.

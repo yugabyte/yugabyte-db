@@ -61,7 +61,8 @@ class CDCServiceContext {
   // publications in it, see master::CdcsdkManager::ProcessSysCatalogChanges. A failure fails the
   // GetChanges call.
   virtual Status ProcessCdcTableSysCatalogChanges(
-      const xrepl::StreamId& stream_id, const GetChangesResponsePB& resp) {
+      const xrepl::StreamId& stream_id, const GetChangesResponsePB& resp,
+      CoarseTimePoint deadline) {
     return Status::OK();
   }
 

@@ -881,7 +881,7 @@ void AsyncSetCdcTableGcBound::HandleResponse(int attempt) {
                              << ": setting the CDC table garbage collection bound failed: "
                              << status;
     // Retried otherwise, as a tablet leader changes. A tablet that is given up on gets the next
-    // bound that the master sends, see CdcsdkManager::SendCdcTableGcBounds.
+    // bound that the master sends, see CdcsdkManager::SendCdcTableGcBound.
     if (resp_.error().code() == TabletServerErrorPB::TABLET_NOT_FOUND ||
         status.IsInvalidArgument()) {
       TransitionToFailedState(server::MonitoredTaskState::kRunning, status);

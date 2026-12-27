@@ -4046,10 +4046,10 @@ TEST_F(CDCSDKCdcTableScopeTest, ChangesAreNotPolledPastCatalogChanges) {
   ASSERT_EQ(ASSERT_RESULT(ImagesInOrder(conn, t1.filter)), "I -/- a/x; U a/x b/x");
 }
 
-// A pass of the CDC bg task holds the lock on the internal streams for as long as it takes, sys
-// catalog writes and RPCs to tablets included. While the catalog does not change, the poller of
-// the sys catalog tablet is not held up by it: the changes keep getting to the CDC table, and the
-// CDC safe time keeps moving.
+// A pass of the CDC bg task holds the lock of a database for as long as it refreshes it, sys
+// catalog writes and RPCs to tablets included. While the catalog does not change, the poller of the
+// sys catalog tablet is not held up by it: the changes keep getting to the CDC table, and the CDC
+// safe time keeps moving.
 TEST_F(CDCSDKCdcTableScopeTest, CatalogSafeTimeMovesDuringBgTaskPass) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = true;
   ASSERT_OK(SetUpCluster());
@@ -4063,7 +4063,10 @@ TEST_F(CDCSDKCdcTableScopeTest, CatalogSafeTimeMovesDuringBgTaskPass) {
   std::atomic<bool> pass_held{false};
   std::atomic<bool> continue_pass{false};
   SyncPointScope sync_point;
-  sync_point->SetCallBack("CdcsdkManager::RefreshCdcTableRegistry::Locked", [&](void*) {
+  sync_point->SetCallBack("CdcsdkManager::RefreshDatabase::Locked", [&](void* namespace_id) {
+    if (*static_cast<NamespaceId*>(namespace_id) != GetPgsqlNamespaceId(database_oid)) {
+      return;
+    }
     pass_held = true;
     while (!continue_pass) {
       SleepFor(10ms);
