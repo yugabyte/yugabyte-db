@@ -896,6 +896,15 @@ Result<bool> HybridScanChoices::PrepareIterator(IntentAwareIterator& iter, Slice
   if (bloom_filter_options_.mode() != BloomFilterMode::kVariable) {
     return false;
   }
+  if (!upper_doc_key_.empty()) {
+    scan_target_.Reset();
+    for (size_t i = 0; i != num_bloom_filter_cols_; ++i) {
+      scan_target_.Append(scan_options_[i].back());
+    }
+    const KeyBytes past_last_option(scan_target_.AsSlice(), dockv::KeyEntryTypeAsChar::kHighest);
+    options_exceed_upper_bound_ = past_last_option.CompareTo(upper_doc_key_) > 0;
+  }
+
   // When lower doc key is specified, use it for initial position.
   // Otherwise, use min target provided by options.
   if (!lower_doc_key_.empty()) {
@@ -1006,7 +1015,7 @@ Status HybridScanChoices::SyncIteratorToScanTarget(IntentAwareIterator* iter) {
       bloom_filter_key != upper_bound_.AsSlice().WithoutSuffix(1);
 
   // DocRowwiseIterator ignores rows at or after upper_doc_key_, so further options can't match.
-  if (need_update && !upper_doc_key_.empty() &&
+  if (need_update && options_exceed_upper_bound_ &&
       scan_target_.AsSlice().compare(upper_doc_key_) >= 0) {
     finished_ = true;
     return Status::OK();
