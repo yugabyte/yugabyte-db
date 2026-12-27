@@ -205,9 +205,10 @@ public class TestPgSubscriptionDdlCasesObjects extends BasePgSubscriptionDdlCase
         ddl("alter foreign table").run(
             "CREATE EXTENSION IF NOT EXISTS postgres_fdw",
             "CREATE SERVER sv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'localhost')",
-            "CREATE FOREIGN TABLE ft (id INT) SERVER sv", "ALTER FOREIGN TABLE ft ADD COLUMN x INT")
-            .stops("ALTER FOREIGN TABLE is not replicated",
-                   "ALTER FOREIGN TABLE ft ADD COLUMN x INT"),
+            "CREATE FOREIGN TABLE ft (id INT OPTIONS (column_name 'x')) SERVER sv",
+            "ALTER FOREIGN TABLE ft ADD COLUMN y INT",
+            "ALTER FOREIGN TABLE ft ALTER COLUMN id OPTIONS (SET column_name 'z')",
+            "ALTER FOREIGN TABLE ft RENAME TO ft2", "DROP SERVER sv CASCADE"),
         onT("drop owned").run(
             "GRANT ALL ON SCHEMA c TO owner1", "ALTER TABLE t OWNER TO owner1",
             "DROP OWNED BY owner1").stops("whatever the role owns", "DROP OWNED BY owner1"),
@@ -262,6 +263,15 @@ public class TestPgSubscriptionDdlCasesObjects extends BasePgSubscriptionDdlCase
         ddl("forced policy of an ordinary role").setup(ownedByPlain).run(
             "ALTER TABLE r FORCE ROW LEVEL SECURITY", "INSERT INTO r VALUES (1, 1)").stops(
             "cannot replicate into relation with row-level security enabled"),
+        ddl("import a foreign schema").run(
+            "CREATE EXTENSION IF NOT EXISTS postgres_fdw",
+            String.format("CREATE SERVER sv FOREIGN DATA WRAPPER postgres_fdw OPTIONS "
+                          + "(host '%s', port '%d', dbname 'yugabyte')",
+                          getPgHost(0), getPgPort(0)),
+            "CREATE USER MAPPING FOR CURRENT_USER SERVER sv",
+            "IMPORT FOREIGN SCHEMA pg_catalog LIMIT TO (pg_am) FROM SERVER sv INTO c",
+            "CREATE TABLE t (id INT PRIMARY KEY)", "INSERT INTO t VALUES (1)",
+            "DROP SERVER sv CASCADE"),
         ddl("collation").run(
             "CREATE COLLATION nc FROM \"C\"", "CREATE TABLE t (id INT PRIMARY KEY, "
             + "v TEXT COLLATE nc)", "INSERT INTO t VALUES (1, 'a')",
