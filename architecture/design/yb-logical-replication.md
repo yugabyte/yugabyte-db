@@ -517,7 +517,7 @@ The batch has one REPEATABLE READ read point, taken when its local transaction s
 or DELETE misses a row a local session committed after that point. The one exception is a commit
 within `max_clock_skew_usec` (500 ms by default) of the read point, on a tablet the batch first
 reads after it: that read raises "Restart read required", and the batch is retried and applies the
-change. Windows read at the same read point, so they don't widen the race (limitation 15).
+change. Windows read at the same read point, so they don't widen the race (limitation 14).
 
 A buffered failure is logged and the worker exits. Every worker applies its first transaction
 unbuffered, so a real conflict reports from its change, and its batches then grow 1, 2, 4, … up to
@@ -666,7 +666,7 @@ apply transaction's lookup missed it, and nothing rechecks the miss at commit: R
 doesn't read-lock an absent key. So the change is reported as missing and skipped, as on PG. A
 batch widens the window, since its lookups read at the batch's read point. Locking each missed key at
 commit would close it, but it turns a skipped change into a failed transaction, so it is left to
-a layer of its own rather than batching (limitation 15).
+a layer of its own rather than batching (limitation 14).
 
 ### G3. Exactly-once and commit order
 
@@ -924,7 +924,7 @@ asynchronous apply.
 | Guarantee | Java tests | Gaps |
 |---|---|---|
 | G1 ownership, catalog freshness | `TestPgSubscriptionLifecycleMultiNode` (one worker across nodes, tablesync stopped on apply exit, failover, cross-node ALTER, DISABLE and REFRESH, `disable_on_error` keeping another node's ALTER, no worker without invalidation messages), `TestPgSubscriptionLifecycle`, `…CatalogRefresh`, `…LegacyDdlMode` (CREATE SUBSCRIPTION refused), `…GlobalObjectLocks` (refused, and no worker, while object locking is only local) | A partition; a lost lock; a slow-exiting owner |
-| G2 apply path | `TestPgSubscription` (a REPLICA IDENTITY FULL lookup uses the secondary index), `…ApplyChecks`, `…IndexBuild`, `…PartitionUpdate`, `…SecondaryIndex` (an UPDATE writes only the indexes whose columns changed), `…SkipTransaction`, `…SubscriberOnlyColumn`, `…YbOutputChange` (the subscriber's own slot is `yboutput`), `…CommitTimestamp` (no origin reports for YB rows) | A key-changing UPDATE; TRUNCATE, which needs a PG publisher |
+| G2 apply path | `TestPgSubscription` (a REPLICA IDENTITY FULL lookup uses the secondary index), `…ApplyChecks`, `…IndexBuild`, `…PartitionUpdate`, `…SecondaryIndex` (an UPDATE writes only the indexes whose columns changed), `…SkipTransaction`, `…SubscriberOnlyColumn`, `…YbOutputChange` (the subscriber's own slot is `yboutput`), `…CommitTimestamp` (no origin reports for YB rows), `…WorkerKilledInCommit` (a worker killed while its COMMIT is in flight exits with FATAL, not counted as an apply error) | A key-changing UPDATE; TRUNCATE, which needs a PG publisher |
 | G3 exactly-once, feedback | `TestPgSubscriptionApplyProgress` (resent transactions applied once, repeated restarts, DROP removes the origin's row), `…HybridTime` (slots are `HYBRID_TIME`, restart resumes from the origin's progress, feedback never passes a transaction being received or the local commit), `…FailoverExactlyOnce` (about 15,000 rows across a node kill, with and without feedback), `…DrainFeedback` (a drain longer than `wal_sender_timeout` keeps its walsender and logs no error) | Two owners at once (3.6); a `SEQUENCE` slot attached by hand (unsupported) |
 | P1 keepalive contract | `TestPgReplicationSlot.testHybridTimeKeepaliveCarriesSafeTime` (positions pass an idle publisher's hybrid time within seconds, with nothing acknowledged and no restart-time override, and never go back); C++ `cdcsdk_consumption_consistent_changes-test` (`TestGetConsistentChangesIncludesSafeTime`: the safe time moves while idle; `TestSafeTimeNotAheadOfUnsentRows`: a response's safe time isn't reported before its rows are read) | — |
 | G4 table sync | `TestPgSubscriptionLifecycle.testTableSyncWithCopyData`, `testTableSyncRetriesAfterCopyFailure` (a failed copy rolls back, and the retry syncs exactly the publisher's rows), `testCopyDoesNotHoldOriginCatalog` (another table reaches READY, and a CREATE SUBSCRIPTION returns, during a copy), `…HybridTime` (READY on an idle publisher; a sync that fails after its copy resumes from S + 1 and applies every row once), `…LifecycleMultiNode.testCrossNodeDropDropsTablesyncSlot`, `…NoUniverseUuid` | A restart in SYNCWAIT or CATCHUP; a commit at exactly S, which a test can't arrange (argued in 4.1) |
@@ -976,14 +976,7 @@ Known failing tests:
 13. **By default a copy is one transaction.** A large table's copy is one large distributed
     transaction, which must commit within the publisher's retention; the size this handles is not
     measured. The tablesync fast path (layer 5b) lifts that, for an empty target only.
-14. **A worker killed during an unbuffered COMMIT counts as an apply error.** The commit can raise
-    `ERROR: Shutdown connection` instead of the FATAL that a SIGTERM usually raises, and
-    `start_apply`'s handler treats any ERROR outside the buffered path as an apply failure: it
-    increments `apply_error_count`, or with `disable_on_error` disables the subscription. So a node
-    restart or `pg_terminate_backend` can disable a subscription. The consistency tests' restart
-    workload hits it about once in 120 kills, with batching off only. TODO: when a shutdown is
-    pending, have the handler exit as for a FATAL instead.
-15. **Apply skips a row committed after its lookup missed it**, reporting `update_missing` or
+14. **Apply skips a row committed after its lookup missed it**, reporting `update_missing` or
     `delete_missing` as upstream does ([Invariant 2.2](#g2-a-change-is-applied-as-upstream-would-apply-it)).
     A buffered transaction, and so a batch, has one read point, so the window grows from one
     change's lookup to the transaction's age, and with batching to the batch's: up to
@@ -1082,7 +1075,7 @@ batching; layer 6 and above are performance and features.
 | 7 | DDL replication | [DDL replication](#ddl-replication) | Draft #40903 | To rebase onto layer 6: no missing publisher dependency, about a dozen small fixes; DDL inside a batch to settle first |
 | 8 | Pull mode | [Pull mode](#pull-mode) | Draft #40902 | Blocked on P4; resent-transaction filter and H keepalive to rework onto `HYBRID_TIME` positions |
 | — | Drain benchmark | — | — | After layer 5 |
-| — | Lock a missed key at commit, so a late local row fails the transaction instead of being skipped | limitation 15 | — | Separate PR, on layer 6; devserver branch `feature-stack/yb-logical-replication/09b-missed-row-lock`, to be redone on lookup windows |
+| — | Lock a missed key at commit, so a late local row fails the transaction instead of being skipped | limitation 14 | — | Separate PR, on layer 6; devserver branch `feature-stack/yb-logical-replication/09b-missed-row-lock`, to be redone on lookup windows |
 | — | Fast tablesync copy (design only) | [fast-tablesync-copy](yb-logical-replication-fast-tablesync-copy.md) | Draft #40900, to be replaced by local branch `claude/fast-tablesync-copy-phase1b` | Design; builds on layer 5b |
 | P1 | VWAL safe time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | #41020 against master, draft | Also the first commit of #41064; revised from the restart time to the safe time |
 | P2 | Skip the rows a table rewrite copies (#31636) | limitation 5 | — | Publisher, later |
