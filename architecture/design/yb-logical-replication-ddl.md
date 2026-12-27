@@ -603,6 +603,11 @@ Each unsupported statement in [Scope](#scope) stops the subscriber with its reas
   for a new table that is not ready, and a retry succeeds, but it carries no SQLSTATE that
   identifies it, and `libpqwalreceiver` reports every stream error under its own code. With
   `disable_on_error` it therefore disables the subscription, which has to be enabled again.
+- **DDL run on the subscriber can deadlock with a replayed `ALTER TABLE`** of the same table, for
+  example `CREATE INDEX` or `DROP INDEX`. After about 30 seconds one of them is aborted. If it is
+  the replay, that counts as an apply error: the worker retries, but with `disable_on_error` the
+  subscription is disabled. Disable the subscription for local DDL on a table the publisher is
+  altering.
 - **The first table of a tablegroup or colocated database blocks the slot for good** if it is
   created after the slot. Only a tablet's own table can give it an entry in `cdc_state`, and a
   shared tablet's own table is an internal parent table that no stream takes. Every refresh then
@@ -655,20 +660,22 @@ publisher the same files write each row by hand in the DDL's transaction.
 Java classes, one cluster:
 
 - `TestPgSubscriptionDdlReplication`: DDL around rows in one and several transactions, objects
-  under another `search_path`, `TRUNCATE`, `disable_on_error` with both ways to resume.
+  under another `search_path`, `TRUNCATE`, `disable_on_error` with both ways to resume, settings
+  turned on late.
 - `TestPgSubscriptionDdlReplicationBatch`: DDL in a backlog, batching around it, a failing one,
   and an index built after a local row was committed.
 - `TestPgSubscriptionDdlReplicationTablesync`: a copy from an idle publisher, and the apply worker
   killed while a DDL waits for a copy.
-
 - `TestPgSubscriptionDdlReplicationFailures`: retry after a fix, `SKIP`, malformed queue rows, a
-  local transaction that holds the table, a refresh before the DDL is replayed, a killed worker.
+  local transaction that holds the table, a lock timeout, a deadlock, local DDL at the same time, a
+  refresh before the DDL is replayed, a worker killed between and during commits.
 - `TestPgSubscriptionDdlReplicationSetups`: `binary`, `run_as_owner` and `streaming`, a subscriber
   without the extension, a chain of three databases, two subscriptions in one database, DDL while
-  tables are copied.
+  tables are copied, also with the fast copy.
 - `TestPgSubscriptionDdlReplicationCleanup`: old entries leave the tables on both sides.
 - `TestPgSubscriptionDdlReplicationMultiNode`: three nodes; sessions on each see the new schema, and
-  the worker's node, the master leader and the walsender are killed between DDLs.
+  the worker's node, the publisher's node, the master leader and the walsender are killed between
+  DDLs.
 - `TestPgSubscriptionDdlCasesTables`, `...Objects`, `...Transactions`: lists of DDL cases, each run
   live, as a batched backlog and as an unbatched one. After each case the runner compares schema,
   indexes and rows of both databases, and changes every row once more.
