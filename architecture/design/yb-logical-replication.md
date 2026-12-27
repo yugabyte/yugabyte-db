@@ -1038,7 +1038,9 @@ Known failing tests:
     capacity reached for VirtualWAL" and its worker keeps restarting. Raise the flag to cover the
     subscriptions and concurrent table syncs connected to a node, and `max_replication_slots` (10 by
     default) to cover the slots. In pull mode only a running poll holds one, so polls fail when more
-    of them overlap than the flag allows.
+    of them overlap than the flag allows. The subscriber has PG's own limits,
+    shared by apply and tablesync workers on a node: 4 `max_logical_replication_workers` and 10
+    `max_active_replication_origins` by default.
 
 ## Miscellaneous
 
