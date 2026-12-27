@@ -78,39 +78,6 @@ QLRocksDBStorage::QLRocksDBStorage(
       doc_db_(doc_db),
       encoded_partition_bounds_(encoded_partition_bounds) {}
 
-namespace {
-
-Result<DocKey> DecodeBound(const Schema& schema, Slice encoded) {
-  DocKey result(schema);
-  RETURN_NOT_OK(result.DecodeFrom(
-      &encoded, dockv::DocKeyPart::kWholeDocKey, dockv::AllowSpecial::kTrue));
-  return result;
-}
-
-// An empty bound means that the scan is not limited on that side.
-Status NarrowBoundsToTablet(
-    const Schema& schema, const EncodedPartitionBounds& tablet_bounds, const DocKey& page_start,
-    DocKey* lower, DocKey* upper) {
-  const auto tablet_start = tablet_bounds.start_key.AsSlice();
-  const auto tablet_end = tablet_bounds.end_key.AsSlice();
-  // Not expected, as pages are routed by their start key, but DocPgsqlScanSpec would fail on it.
-  if (!page_start.empty() &&
-      !KeyBounds(tablet_start, tablet_end).IsWithinBounds(page_start.Encode().AsSlice())) {
-    return Status::OK();
-  }
-  if (!tablet_start.empty() &&
-      (lower->empty() || lower->Encode().AsSlice().compare(tablet_start) < 0)) {
-    *lower = VERIFY_RESULT(DecodeBound(schema, tablet_start));
-  }
-  if (!tablet_end.empty() &&
-      (upper->empty() || upper->Encode().AsSlice().compare(tablet_end) > 0)) {
-    *upper = VERIFY_RESULT(DecodeBound(schema, tablet_end));
-  }
-  return Status::OK();
-}
-
-} // namespace
-
 //--------------------------------------------------------------------------------------------------
 
 Status QLRocksDBStorage::GetIterator(
@@ -282,7 +249,9 @@ Status QLRocksDBStorage::GetIterator(
   if (request.has_lower_bound() &&
       (schema.num_hash_key_columns() == 0 ||
        !dockv::PartitionSchema::IsValidHashPartitionKeyBound(request.lower_bound().key()))) {
-      lower_doc_key = VERIFY_RESULT(DecodeBound(schema, request.lower_bound().key()));
+      Slice lower_key_slice = request.lower_bound().key();
+      RETURN_NOT_OK(lower_doc_key.DecodeFrom(
+          &lower_key_slice, dockv::DocKeyPart::kWholeDocKey, dockv::AllowSpecial::kTrue));
       if (request.lower_bound().has_is_inclusive()
           && !request.lower_bound().is_inclusive()) {
           lower_doc_key.AddRangeComponent(dockv::KeyEntryValue(dockv::KeyEntryType::kHighest));
@@ -293,19 +262,15 @@ Status QLRocksDBStorage::GetIterator(
   if (request.has_upper_bound() &&
       (schema.num_hash_key_columns() == 0 ||
        !dockv::PartitionSchema::IsValidHashPartitionKeyBound(request.upper_bound().key()))) {
-      upper_doc_key = VERIFY_RESULT(DecodeBound(schema, request.upper_bound().key()));
+      Slice upper_key_slice = request.upper_bound().key();
+      RETURN_NOT_OK(upper_doc_key.DecodeFrom(
+          &upper_key_slice, dockv::DocKeyPart::kWholeDocKey, dockv::AllowSpecial::kTrue));
       if (request.upper_bound().has_is_inclusive()
           && request.upper_bound().is_inclusive()) {
           upper_doc_key.AddRangeComponent(dockv::KeyEntryValue(dockv::KeyEntryType::kHighest));
       }
   }
 
-  // pggate sends the tablet range only for unordered scans. Backward ones skip by found rows.
-  if (request.is_forward_scan() && request.has_condition_expr() &&
-      schema.num_hash_key_columns() == 0 && !schema.is_colocated()) {
-    RETURN_NOT_OK(NarrowBoundsToTablet(
-        schema, encoded_partition_bounds_, start_doc_key, &lower_doc_key, &upper_doc_key));
-  }
 
   SCHECK(!request.has_where_expr(),
          InternalError,
@@ -315,25 +280,30 @@ Status QLRocksDBStorage::GetIterator(
     hash_key_options = VERIFY_RESULT(HashKeyOptions::Decode(
         request.encoded_hash_keys(), schema, request.is_forward_scan()));
   }
-  RETURN_NOT_OK(doc_iter->Init(
-      DocPgsqlScanSpec(
-          schema,
-          request.stmt_id(),
-          arena,
-          hashed_components,
-          range_components,
-          PgsqlConditionPBPtr(
-                request.has_condition_expr() ? &request.condition_expr().condition() : nullptr),
-          request.hash_code(),
-          request.has_max_hash_code() ? std::make_optional<int32_t>(request.max_hash_code())
-                                      : std::nullopt,
-          start_doc_key,
-          request.is_forward_scan(),
-          lower_doc_key,
-          upper_doc_key,
-          request.prefix_length(),
-          hash_key_options ? &*hash_key_options : nullptr),
-      skip_seek));
+  DocPgsqlScanSpec scan_spec(
+      schema,
+      request.stmt_id(),
+      arena,
+      hashed_components,
+      range_components,
+      PgsqlConditionPBPtr(
+            request.has_condition_expr() ? &request.condition_expr().condition() : nullptr),
+      request.hash_code(),
+      request.has_max_hash_code() ? std::make_optional<int32_t>(request.max_hash_code())
+                                  : std::nullopt,
+      start_doc_key,
+      request.is_forward_scan(),
+      lower_doc_key,
+      upper_doc_key,
+      request.prefix_length(),
+      hash_key_options ? &*hash_key_options : nullptr);
+  // pggate sends the tablet range only for unordered scans. Backward ones skip by found rows.
+  if (request.is_forward_scan() && request.has_condition_expr() &&
+      schema.num_hash_key_columns() == 0 && !schema.is_colocated()) {
+    scan_spec.LimitBounds(
+        encoded_partition_bounds_.start_key.AsSlice(), encoded_partition_bounds_.end_key.AsSlice());
+  }
+  RETURN_NOT_OK(doc_iter->Init(scan_spec, skip_seek));
 
   *iter = std::move(doc_iter);
   return Status::OK();

@@ -3712,18 +3712,23 @@ TEST_F(DocRowwiseIteratorTest, InListScanBoundsOfTablet) {
     return result;
   };
 
-  EXPECT_EQ(ASSERT_RESULT(scan("", "", DocKey())), "abdeg");
-  EXPECT_EQ(ASSERT_RESULT(scan("c", "f", DocKey())), "de");
-  EXPECT_EQ(ASSERT_RESULT(scan("", "e", DocKey())), "abd");
-  EXPECT_EQ(ASSERT_RESULT(scan("e", "", DocKey())), "eg");
-  // The tablet has none of the values.
-  EXPECT_EQ(ASSERT_RESULT(scan("c", "d", DocKey())), "");
-  EXPECT_EQ(ASSERT_RESULT(scan("h", "", DocKey())), "");
-  // The page starts within the tablet, before it, at its end and after it.
-  EXPECT_EQ(ASSERT_RESULT(scan("c", "f", dockv::MakeDocKey("e", 1))), "e");
-  EXPECT_EQ(ASSERT_RESULT(scan("c", "f", dockv::MakeDocKey("b", 1))), "bdeg");
-  EXPECT_EQ(ASSERT_RESULT(scan("c", "e", dockv::MakeDocKey("e", 1))), "eg");
-  EXPECT_EQ(ASSERT_RESULT(scan("c", "f", dockv::MakeDocKey("g", 1))), "g");
+  for (bool variable_bloom_filter : {true, false}) {
+    SCOPED_TRACE(Format("variable_bloom_filter: $0", variable_bloom_filter));
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_scan_choices_variable_bloom_filter) =
+        variable_bloom_filter;
+    EXPECT_EQ(ASSERT_RESULT(scan("", "", DocKey())), "abdeg");
+    EXPECT_EQ(ASSERT_RESULT(scan("c", "f", DocKey())), "de");
+    EXPECT_EQ(ASSERT_RESULT(scan("", "e", DocKey())), "abd");
+    EXPECT_EQ(ASSERT_RESULT(scan("e", "", DocKey())), "eg");
+    // The tablet has none of the values.
+    EXPECT_EQ(ASSERT_RESULT(scan("c", "d", DocKey())), "");
+    EXPECT_EQ(ASSERT_RESULT(scan("h", "", DocKey())), "");
+    // The page starts within the tablet, before it, at its end and after it.
+    EXPECT_EQ(ASSERT_RESULT(scan("c", "f", dockv::MakeDocKey("e", 1))), "e");
+    EXPECT_EQ(ASSERT_RESULT(scan("c", "f", dockv::MakeDocKey("b", 1))), "de");
+    EXPECT_EQ(ASSERT_RESULT(scan("c", "e", dockv::MakeDocKey("e", 1))), "");
+    EXPECT_EQ(ASSERT_RESULT(scan("c", "f", dockv::MakeDocKey("g", 1))), "");
+  }
 }
 
 }  // namespace docdb

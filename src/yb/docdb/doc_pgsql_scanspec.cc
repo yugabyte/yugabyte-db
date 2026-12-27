@@ -555,6 +555,16 @@ dockv::KeyEntryValues DocPgsqlScanSpec::DoRangeComponents(
                              trivial);
 }
 
+void DocPgsqlScanSpec::LimitBounds(Slice start, Slice end) {
+  if (bounds_.lower.AsSlice().compare(start) < 0) {
+    bounds_.lower.Reset(start);
+  }
+  if (!end.empty() &&
+      (bounds_.upper.empty() || bounds_.upper.AsSlice().compare(end) > 0)) {
+    bounds_.upper.Reset(end);
+  }
+}
+
 void DocPgsqlScanSpec::CompleteBounds() {
   if (start_doc_key_.empty()) {
     return;

@@ -990,13 +990,6 @@ Status HybridScanChoices::SyncIteratorToScanTarget(IntentAwareIterator* iter) {
   }
 
   DCHECK_EQ(bloom_filter_options_.mode(), BloomFilterMode::kVariable);
-
-  // DocRowwiseIterator ignores rows at or after upper_doc_key_, so further options can't match.
-  if (!upper_doc_key_.empty() && scan_target_.AsSlice().compare(upper_doc_key_) >= 0) {
-    finished_ = true;
-    return Status::OK();
-  }
-
   RSTATUS_DCHECK_LE(
       num_bloom_filter_cols_, scan_target_.num_columns(), IllegalState,
       Format("Wrong number of columns in scan target $0, while at least $1 required",
@@ -1011,6 +1004,13 @@ Status HybridScanChoices::SyncIteratorToScanTarget(IntentAwareIterator* iter) {
       !iterator_bound_scope_ ||
       bloom_filter_start_ != scan_target_.AsSlice().cdata() ||
       bloom_filter_key != upper_bound_.AsSlice().WithoutSuffix(1);
+
+  // DocRowwiseIterator ignores rows at or after upper_doc_key_, so further options can't match.
+  if (need_update && !upper_doc_key_.empty() &&
+      scan_target_.AsSlice().compare(upper_doc_key_) >= 0) {
+    finished_ = true;
+    return Status::OK();
+  }
 
   VLOG_WITH_FUNC(4)
       << "has iter: " << (iter != nullptr) << ", current_scan_target: "
