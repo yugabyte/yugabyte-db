@@ -113,9 +113,10 @@ void
 YbXactStateRetry(void)
 {
 	bool		has_priority = xact_state.has_priority;
+	bool		explicit_commands = *YBCGetGFlags()->pg_client_explicit_session_commands;
 
-	start_xact_state(!yb_explicit_session_commands /* use_saved_priority */ );
-	if (yb_explicit_session_commands)
+	start_xact_state(!explicit_commands /* use_saved_priority */ );
+	if (explicit_commands)
 		xact_state.has_priority = has_priority;
 }
 

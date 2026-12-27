@@ -75,6 +75,7 @@ TAG_FLAG(ysql_yb_follower_reads_behavior_before_fixing_20482, advanced);
                      << "; query: { " << ::yb::pggate::GetDebugQueryString(pg_callbacks_) << " }; "
 
 DECLARE_bool(enable_object_locking_for_table_locks);
+DECLARE_bool(pg_client_explicit_session_commands);
 DECLARE_bool(disable_global_object_locks);
 
 namespace {
@@ -1088,7 +1089,7 @@ Status PgTxnManager::SetupPerformOptions(
     options.set_priority(state.priority);
   }
 
-  if (yb_explicit_session_commands && !IsDdlModeWithSeparateTransaction()) {
+  if (FLAGS_pg_client_explicit_session_commands && !IsDdlModeWithSeparateTransaction()) {
     RETURN_NOT_OK(AddSessionCommands(
         options, ops_has_non_transactional_writes, read_time_action, skip_read_time_options,
         is_catalog_snapshot));
@@ -1224,7 +1225,7 @@ Result<std::string> PgTxnManager::ExportSnapshot(
           options.mutable_read_time_options()->mutable_read_time());
     }
   };
-  if (yb_explicit_session_commands) {
+  if (FLAGS_pg_client_explicit_session_commands) {
     set_explicit_read_time();
   }
   RETURN_NOT_OK(
