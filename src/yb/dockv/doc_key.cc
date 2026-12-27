@@ -578,6 +578,14 @@ Result<SharedGroupComponents> SkipSharedGroupComponents(
 } // namespace
 
 Result<size_t> DocKey::NumSharedLeadingKeyColumns(Slice lower, Slice upper) {
+  for (auto bound : {lower, upper}) {
+    // Otherwise we would count the id as a key column, and a scan could miss rows.
+    RSTATUS_DCHECK(
+        !bound.starts_with(KeyEntryTypeAsChar::kTableId) &&
+            !bound.starts_with(KeyEntryTypeAsChar::kColocationId),
+        IllegalState,
+        Format("Scan bound has a cotable or colocation id: $0", bound.ToDebugHexString()));
+  }
   DocKeyDecoder lower_decoder(lower);
   DocKeyDecoder upper_decoder(upper);
   // An unbounded scan can have kLowest or kHighest instead of any part of the key.
