@@ -124,9 +124,15 @@
 #include "utils/usercontext.h"
 #include "utils/wait_event.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 List	   *table_states_not_ready = NIL;
 
 static StringInfo copybuf = NULL;
+
+/* YB declarations */
+pg_noreturn static void YbExitNoApplyWorker(void);
 
 /*
  * Wait until the relation sync state is set in the catalog to the expected
@@ -149,6 +155,10 @@ wait_for_table_state_change(Oid relid, char expected_state)
 		XLogRecPtr	statelsn;
 
 		CHECK_FOR_INTERRUPTS();
+
+		/* YB: read the state as of now, not the last catalog read time */
+		if (IsYugaByteEnabled())
+			YbResetCatalogReadState();
 
 		InvalidateCatalogSnapshot();
 		state = GetSubscriptionRelState(MyLogicalRepWorker->subid,
@@ -216,6 +226,12 @@ wait_for_worker_state_change(char expected_state)
 		if (worker && worker->proc)
 			logicalrep_worker_wakeup_ptr(worker);
 		LWLockRelease(LogicalRepWorkerLock);
+
+		/* YB: see YbExitNoApplyWorker */
+		if (IsYugaByteEnabled() &&
+			!yb_logicalrep_owns_subscription(MyLogicalRepWorker->subid))
+			YbExitNoApplyWorker();
+
 		if (!worker)
 			break;
 
@@ -1269,6 +1285,11 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 	bool		must_use_password;
 	bool		run_as_owner;
 
+	/* YB: see YbExitNoApplyWorker */
+	if (IsYugaByteEnabled() &&
+		!yb_logicalrep_owns_subscription(MyLogicalRepWorker->subid))
+		YbExitNoApplyWorker();
+
 	/* Check the state of the table synchronization. */
 	StartTransactionCommand();
 	relstate = GetSubscriptionRelState(MyLogicalRepWorker->subid,
@@ -1696,6 +1717,11 @@ UpdateTwoPhaseState(Oid suboid, char new_state)
 		   new_state == LOGICALREP_TWOPHASE_STATE_ENABLED);
 
 	rel = table_open(SubscriptionRelationId, RowExclusiveLock);
+
+	/* YB: lock before reading the row (see YbLockSubscriptionForUpdate) */
+	if (IsYugaByteEnabled())
+		YbLockSubscriptionForUpdate(suboid);
+
 	tup = SearchSysCacheCopy1(SUBSCRIPTIONOID, ObjectIdGetDatum(suboid));
 	if (!HeapTupleIsValid(tup))
 		elog(ERROR,
@@ -1713,8 +1739,30 @@ UpdateTwoPhaseState(Oid suboid, char new_state)
 
 	tup = heap_modify_tuple(tup, RelationGetDescr(rel),
 							values, nulls, replaces);
+
+	/*
+	 * YB: other nodes' cached rows must see the new state, or an ALTER
+	 * SUBSCRIPTION there would write the old one back
+	 */
+	YB_BEGIN_SYS_TABLE_WRITE(YB_DDL_MODE_VERSION_INCREMENT);
 	CatalogTupleUpdate(rel, &tup->t_self, tup);
+	YB_END_SYS_TABLE_WRITE();
 
 	heap_freetuple(tup);
 	table_close(rel, RowExclusiveLock);
+}
+
+/*
+ * Called when this node does not own the subscription.  The apply worker
+ * stops its tablesync workers when it exits (yb_apply_worker_onexit in
+ * worker.c), so another node can take the subscription over once its lock is
+ * free; this catches a tablesync worker that was still starting then.
+ */
+static void
+YbExitNoApplyWorker(void)
+{
+	ereport(LOG,
+			(errmsg("logical replication table synchronization worker for subscription %u, table %u will stop because this node no longer runs the subscription's apply worker",
+					MyLogicalRepWorker->subid, MyLogicalRepWorker->relid)));
+	proc_exit(0);
 }

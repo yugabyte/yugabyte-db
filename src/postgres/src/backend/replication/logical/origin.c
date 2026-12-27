@@ -493,6 +493,18 @@ replorigin_drop_by_name(const char *name, bool missing_ok, bool nowait)
 
 	roident = replorigin_by_name(name, missing_ok);
 
+	/*
+	 * YB: an object lock carries no lock tag type, so a lock on origin 0 is
+	 * a lock on pg_replication_origin itself, which would conflict until
+	 * commit with every RowExclusiveLock on it.  A missing origin needs no
+	 * lock: there is nothing to drop.
+	 */
+	if (IsYugaByteEnabled() && roident == InvalidReplOriginId)
+	{
+		table_close(rel, RowExclusiveLock);
+		return;
+	}
+
 	/* Lock the origin to prevent concurrent drops. */
 	LockSharedObject(ReplicationOriginRelationId, roident, 0,
 					 AccessExclusiveLock);
