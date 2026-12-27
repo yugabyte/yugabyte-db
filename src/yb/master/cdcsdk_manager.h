@@ -254,6 +254,19 @@ class CdcsdkManager : public CdcsdkManagerIf {
   void PublicationDdlFinished(const NamespaceId& namespace_id)
       EXCLUDES(publication_ddl_times_mutex_);
 
+  // Invalidates a replication slot of the database, or every one without slot_id. An invalidated
+  // slot can no longer be read or acknowledged, only dropped, and once no walsender can read for
+  // it (see FenceInvalidatedSlots) its changes are no longer kept. 'reason' goes into the errors
+  // that the users of the slot get, and completes "invalidated: ".
+  //
+  // The slots are marked one at a time. After a failure or a master failover the call can be
+  // repeated: a slot that is marked keeps its first time and reason. Fails until every node runs a
+  // version that knows of invalidated slots, and with TimedOut as LockDatabase does.
+  Status InvalidateSlots(
+      const NamespaceId& namespace_id, const std::optional<xrepl::StreamId>& slot_id,
+      const std::string& reason, CoarseTimePoint deadline, const LeaderEpoch& epoch)
+      EXCLUDES(cdc_table_databases_mutex_, cdc_table_registry_mutex_);
+
  private:
   // The positions that the pollers of the split tablets of a stream reported, by tablet.
   using CdcTableSplitReports = std::map<TabletId, cdc::CdcTablePollerPositionPB>;
@@ -289,6 +302,16 @@ class CdcsdkManager : public CdcsdkManagerIf {
 
   using PgClassByReadTime = std::map<HybridTime, PgOidToRelfilenodeAndReplidentMap>;
 
+  struct DatabaseMetrics;
+
+  // An invalidated slot that the tservers are told of.
+  struct InvalidatedSlot {
+    NamespaceId namespace_id;
+    std::string reason;
+    // No heartbeat of this leader term was answered without the slot after this.
+    MonoTime announced_at;
+  };
+
   // What this class keeps for a database in the current leader term, on top of what is persisted
   // with its internal stream.
   struct DatabaseState {
@@ -318,6 +341,13 @@ class CdcsdkManager : public CdcsdkManagerIf {
     TableId gc_bound_table_id;
     HybridTime gc_bound_sent;
     CoarseTimePoint gc_bound_sent_at;
+    // The slot that holds the restart time of the stream.
+    xrepl::StreamId slowest_slot_id = xrepl::StreamId::Nil();
+    // The slots that are past cdc_table_max_slot_retention_secs, with when this leader first found
+    // them so. See InvalidateSlotsFarBehind.
+    std::map<xrepl::StreamId, MonoTime> slots_far_behind;
+    // See GetDatabaseMetrics.
+    std::shared_ptr<DatabaseMetrics> metrics;
 
     // Below: only while the database has no slots. The CDC table that gets the garbage collection
     // bound, found by its name.
@@ -365,8 +395,8 @@ class CdcsdkManager : public CdcsdkManagerIf {
       EXCLUDES(cdc_table_databases_mutex_, cdc_table_registry_mutex_);
 
   // Starts the registry of this leader term, if that is yet to be done: without the entry of any
-  // database, and with the persisted CDC safe times. Every other change to the registry comes after
-  // it.
+  // database, and with the persisted CDC safe times and the invalidated slots. Every other change
+  // to the registry comes after it.
   void StartCdcTableRegistry(const LeaderEpoch& epoch) EXCLUDES(cdc_table_registry_mutex_);
 
   // Brings the registry entry of the locked database up to date and publishes it, and then brings
@@ -400,7 +430,8 @@ class CdcsdkManager : public CdcsdkManagerIf {
       const LeaderEpoch& epoch);
 
   // The rest of RefreshDatabase: the slot entry of the stream, the garbage collection bound of the
-  // CDC table, and the tables and the history that are no longer needed.
+  // CDC table, the slots that are too far behind, and the tables and the history that are no longer
+  // needed.
   //
   // The bound is a time that no slot of the database reads a change from before, now or later:
   // - With slots, the restart time of the stream's slot entry. A slot's restart time never moves
@@ -422,6 +453,43 @@ class CdcsdkManager : public CdcsdkManagerIf {
   void SendCdcTableGcBound(
       const TableId& cdc_table_id, HybridTime gc_time, DatabaseState& state,
       const LeaderEpoch& epoch);
+
+  // The part of InvalidateSlots for the locked database.
+  Status DoInvalidateSlots(
+      const NamespaceId& namespace_id, const std::optional<xrepl::StreamId>& slot_id,
+      const std::string& reason, DatabaseState& state, const LeaderEpoch& epoch)
+      EXCLUDES(cdc_table_registry_mutex_);
+
+  // Counts out the invalidated slots of the locked database that no walsender can read for any
+  // more.
+  //
+  // A tserver answers a walsender's check of its slot only within half of the fence that the last
+  // heartbeat response with a CdcTableSlotInvalidationPB brought, from when it sent that request.
+  // If the response is from before the slot was announced, so is the request, and the checks end
+  // before announced_at plus the fence. The time is counted from the start of the registry of a new
+  // leader again: an earlier one can have failed before it told the tservers.
+  Status FenceInvalidatedSlots(const NamespaceId& namespace_id, const LeaderEpoch& epoch)
+      EXCLUDES(cdc_table_registry_mutex_);
+
+  // Invalidates the slots of the stream's database that have had a change to read for longer than
+  // cdc_table_max_slot_retention_secs. A slot that has read everything is not behind, however old
+  // its restart time is.
+  Status InvalidateSlotsFarBehind(
+      const CDCStreamInfoPtr& stream, const TableId& cdc_table_id,
+      const std::vector<SlotScope>& slots, DatabaseState& state, const LeaderEpoch& epoch)
+      EXCLUDES(cdc_table_registry_mutex_);
+
+  // The invalidated slots of every database, without announced_at.
+  std::map<xrepl::StreamId, InvalidatedSlot> GetInvalidatedSlots() const;
+
+  // Stops telling the tservers of the invalidated slots that are gone.
+  void ForgetDroppedInvalidatedSlots() EXCLUDES(cdc_table_registry_mutex_);
+
+  // Adds the invalidated slots and what the tservers look for the oldest unread changes with.
+  void FillSlotInvalidation(CdcTableSlotInvalidationPB* invalidation)
+      REQUIRES(cdc_table_registry_mutex_);
+
+  DatabaseMetrics& GetDatabaseMetrics(const NamespaceId& namespace_id, DatabaseState& state);
 
   // Puts the entry in the registry in place of the one of the same stream.
   void PublishRegistryEntry(cdc::CdcTableStreamEntryPB entry, const LeaderEpoch& epoch)
@@ -473,7 +541,8 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // In the order of their ids, so that every pass takes them in the same order.
   std::vector<CDCStreamInfoPtr> GetInternalStreams() const;
 
-  // The slots of the database that are not being dropped.
+  // The slots of the database that are not being dropped and that the CDC table is kept for: an
+  // invalidated one is among them until FenceInvalidatedSlots counts it out.
   std::vector<SlotScope> GetSlots(const NamespaceId& namespace_id) const;
 
   // The first slot of a database: the stream gets the catalog tables with its barrier on the sys
@@ -689,6 +758,19 @@ class CdcsdkManager : public CdcsdkManagerIf {
   std::unordered_map<xrepl::StreamId, HybridTime> cdc_table_catalog_safe_times_
       GUARDED_BY(cdc_table_registry_mutex_);
   CdcTableSysCatalogPollers cdc_table_sys_catalog_pollers_ GUARDED_BY(cdc_table_registry_mutex_);
+  // Of the leader term of the registry.
+  std::map<xrepl::StreamId, InvalidatedSlot> cdc_table_invalidated_slots_
+      GUARDED_BY(cdc_table_registry_mutex_);
+  // The longest fence that a tserver can still go by. Not cdc_table_slot_invalidation_fence_ms,
+  // which can be lowered at any time.
+  MonoDelta cdc_table_max_fence_sent_ GUARDED_BY(cdc_table_registry_mutex_) = MonoDelta::kZero;
+  // By internal stream that is polled, the CDC table of its database and its restart time.
+  std::unordered_map<xrepl::StreamId, std::pair<TableId, HybridTime>> cdc_table_restart_times_
+      GUARDED_BY(cdc_table_registry_mutex_);
+  // By tserver UUID, the last TSHeartbeatRequestPB.cdc_table_oldest_unread_times. An old one does
+  // no harm: a slot that has read past the time in it does not match it.
+  std::unordered_map<std::string, std::unordered_map<TableId, HybridTime>>
+      cdc_table_oldest_unread_times_ GUARDED_BY(cdc_table_registry_mutex_);
   CdcTableSafeTimeTracker cdc_table_safe_time_tracker_ GUARDED_BY(cdc_table_registry_mutex_);
   // The leader term of the heartbeats that cdc_table_safe_time_tracker_ has the reports of.
   std::optional<int64_t> cdc_table_safe_time_tracker_leader_term_

@@ -116,6 +116,7 @@ class PgCronLeaderService;
 
 namespace tserver {
 
+class CdcTableUnreadScanner;
 class GetYSQLLeaseInfoResponsePB;
 class PgClientServiceImpl;
 struct PgClientServiceHolder;
@@ -444,6 +445,11 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   void FillCdcTableSplitReports(master::TSHeartbeatRequestPB* req) const;
 
   void FillCdcTableSafeTimeReport(master::TSHeartbeatRequestPB* req) const;
+
+  void FillCdcTableOldestUnreadTimes(master::TSHeartbeatRequestPB* req) const;
+
+  void HandleCdcTableSlotInvalidation(
+      const master::TSHeartbeatResponsePB& resp, MonoTime heartbeat_sent_at);
 
   Result<uint32_t> XClusterConfigVersion() const;
 
@@ -835,6 +841,9 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   HostPort pgsql_proxy_bind_address_;
 
   std::unique_ptr<TserverXClusterContext> xcluster_context_;
+
+  // Created when the master first asks for unread changes. Only the heartbeat thread uses it.
+  std::unique_ptr<CdcTableUnreadScanner> cdc_table_unread_scanner_;
 
   // Declared after xcluster_context_ so it detaches the lease gauge, which reads
   // xcluster_context_, before xcluster_context_ is destroyed.

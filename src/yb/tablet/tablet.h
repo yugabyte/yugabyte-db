@@ -1059,6 +1059,11 @@ class Tablet : public AbstractTablet,
   // applied when its apply record arrives.
   Result<bool> HasExternalIntents() const;
 
+  // For a tablet of a CDC table (cdc::kCdcTableColumns) whose bucket_id is in [0, num_buckets): the
+  // lowest commit_time above 'after' of a row in the regular DB, if there is one.
+  Result<std::optional<HybridTime>> FirstCdcTableCommitTimeAfter(
+      HybridTime after, int32_t num_buckets) const;
+
   // Get all the entries of intent db.
   // Potentially takes a long time. Used for testing/debugging.
   Status ReadIntents(std::vector<std::string>* resp);

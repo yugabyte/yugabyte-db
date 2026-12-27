@@ -85,6 +85,7 @@
 #include "yb/tablet/tablet_peer.h"
 
 #include "yb/tserver/backup_service.h"
+#include "yb/tserver/cdc_table_unread_scanner.h"
 #include "yb/tserver/heartbeater.h"
 #include "yb/tserver/heartbeater_factory.h"
 #include "yb/tserver/metrics_snapshotter.h"
@@ -407,6 +408,11 @@ bool ValidateEnableYsqlConnMgr(const char* flag_name, bool value) {
 
 DEFINE_validator(enable_ysql_conn_mgr, &ValidateEnableYsqlConnMgr);
 
+// What a master that does not know of slot invalidation would send as half of
+// CdcTableSlotInvalidationPB.fence_ms. Such a master cannot invalidate a slot, but the one that
+// leads after an upgrade can.
+constexpr std::chrono::seconds kCdcTableReadLeaseOfOlderMaster{30};
+
 class CDCServiceContextImpl : public cdc::CDCServiceContext {
  public:
   explicit CDCServiceContextImpl(TabletServer* tablet_server) : tablet_server_(*tablet_server) {}
@@ -437,6 +443,11 @@ class CDCServiceContextImpl : public cdc::CDCServiceContext {
 
   bool ShouldLocalPeerUpdateOwnBarriers() const override {
     return FLAGS_enable_update_local_peer_min_index;
+  }
+
+  Status CheckCdcTableSlotNotInvalidated(const xrepl::StreamId& stream_id) const override {
+    return tablet_server_.GetXClusterContext().CheckCdcTableSlotNotInvalidated(
+        stream_id.ToString());
   }
 
 #ifdef __linux__
@@ -1128,6 +1139,10 @@ void TabletServer::Shutdown() {
 
   maintenance_manager_->Shutdown();
   heartbeater_->Shutdown();
+  // Used by the heartbeater.
+  if (cdc_table_unread_scanner_) {
+    cdc_table_unread_scanner_->Shutdown();
+  }
 
   if (FLAGS_tserver_enable_metrics_snapshotter) {
     WARN_NOT_OK(metrics_snapshotter_->Stop(), "Failed to stop TS Metrics Snapshotter thread");
@@ -2948,6 +2963,50 @@ void TabletServer::FillCdcTableSafeTimeReport(master::TSHeartbeatRequestPB* req)
     report->set_has_tablets(true);
   }
   *report->mutable_namespace_safe_times() = xcluster_context_->GetCdcSafeTimes();
+}
+
+void TabletServer::FillCdcTableOldestUnreadTimes(master::TSHeartbeatRequestPB* req) const {
+  req->clear_cdc_table_oldest_unread_times();
+  if (cdc_table_unread_scanner_) {
+    for (const auto& [cdc_table_id, commit_time] :
+         cdc_table_unread_scanner_->OldestUnreadTimes()) {
+      (*req->mutable_cdc_table_oldest_unread_times())[cdc_table_id] = commit_time.ToUint64();
+    }
+  }
+}
+
+void TabletServer::HandleCdcTableSlotInvalidation(
+    const master::TSHeartbeatResponsePB& resp, MonoTime heartbeat_sent_at) {
+  if (!resp.has_cdc_table_slot_invalidation()) {
+    // From an older master, which has no invalidated slots.
+    if (resp.cdc_namespace_to_safe_time_complete()) {
+      xcluster_context_->UpdateCdcTableSlotInvalidation(
+          master::CdcTableSlotInvalidationPB(),
+          heartbeat_sent_at + MonoDelta(kCdcTableReadLeaseOfOlderMaster));
+    }
+    return;
+  }
+  const auto& invalidation = resp.cdc_table_slot_invalidation();
+  // Half, for the reads that a walsender has started by then.
+  xcluster_context_->UpdateCdcTableSlotInvalidation(
+      invalidation, heartbeat_sent_at + MonoDelta::FromMilliseconds(invalidation.fence_ms() / 2));
+
+  if (!cdc_table_unread_scanner_) {
+    if (invalidation.restart_times().empty()) {
+      return;
+    }
+    auto scanner = std::make_unique<CdcTableUnreadScanner>(*tablet_manager_);
+    if (auto s = scanner->Init(); !s.ok()) {
+      LOG(WARNING) << "Failed to start the scanner of unread changes in CDC tables: " << s;
+      return;
+    }
+    cdc_table_unread_scanner_ = std::move(scanner);
+  }
+  std::unordered_map<TableId, HybridTime> restart_times;
+  for (const auto& [cdc_table_id, restart_time] : invalidation.restart_times()) {
+    restart_times.emplace(cdc_table_id, HybridTime(restart_time));
+  }
+  cdc_table_unread_scanner_->SetRestartTimes(std::move(restart_times));
 }
 
 Result<uint32_t> TabletServer::XClusterConfigVersion() const {

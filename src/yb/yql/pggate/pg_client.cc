@@ -2003,11 +2003,12 @@ class PgClient::Impl : public BigDataFetcher {
     return resp;
   }
 
-  Result<uint64_t> GetCdcSafeTime(PgOid db_oid) {
+  Result<uint64_t> GetCdcSafeTime(PgOid db_oid, const std::string& stream_id) {
     tserver::PgGetCdcSafeTimeRequestPB req;
     tserver::PgGetCdcSafeTimeResponsePB resp;
 
     req.set_db_oid(db_oid);
+    req.set_stream_id(stream_id);
     RETURN_NOT_OK(proxy_.GetCdcSafeTime(req, &resp, PrepareController()));
     RETURN_NOT_OK(ResponseStatus(resp));
     return resp.safe_time();
@@ -2655,8 +2656,8 @@ Result<cdc::UpdateAndPersistLSNResponsePB> PgClient::UpdateAndPersistLSN(
   return impl_->UpdateAndPersistLSN(stream_id, restart_lsn, confirmed_flush, table_based);
 }
 
-Result<uint64_t> PgClient::GetCdcSafeTime(PgOid db_oid) {
-  return impl_->GetCdcSafeTime(db_oid);
+Result<uint64_t> PgClient::GetCdcSafeTime(PgOid db_oid, const std::string& stream_id) {
+  return impl_->GetCdcSafeTime(db_oid, stream_id);
 }
 
 Result<tserver::PgTabletsMetadataResponsePB> PgClient::TabletsMetadata(bool local_only) {

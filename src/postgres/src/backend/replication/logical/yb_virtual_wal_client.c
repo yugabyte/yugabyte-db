@@ -71,6 +71,13 @@ static XLogRecPtr last_txn_begin_lsn = InvalidXLogRecPtr;
 static XLogRecPtr last_filtered_commit_lsn = InvalidXLogRecPtr;
 
 /*
+ * When TrackChangesDroppedByTableReader last tracked changes, and up to where.
+ */
+#define DROPPED_CHANGES_ACK_INTERVAL_MS 10000
+static TimestampTz last_dropped_changes_tracked_time = 0;
+static XLogRecPtr last_dropped_changes_lsn = InvalidXLogRecPtr;
+
+/*
  * Aborted subtransaction sets (YbcPgAbortedSubtxnSet) of the DocDB
  * transactions being streamed, from the aborted_subtxns map of the
  * GetConsistentChanges responses. In the case of commit time ties between
@@ -168,6 +175,7 @@ static void PreProcessBeforeFetchingNextBatch();
 
 static void TrackUnackedTransaction(YbVirtualWalRecord *record);
 static void AddAbortedSubtxnSets(YbcPgChangeRecordBatch *batch);
+static void TrackChangesDroppedByTableReader(void);
 static void AckFilteredOrSkippedTransactions(void);
 static XLogRecPtr CalculateRestartLSN(XLogRecPtr confirmed_flush);
 static void CleanupAckedTransactions(XLogRecPtr confirmed_flush);
@@ -341,6 +349,8 @@ YBCInitVirtualWal(List *yb_publication_names)
 	last_getconsistentchanges_response_receipt_time = 0;
 	last_txn_begin_lsn = InvalidXLogRecPtr;
 	last_filtered_commit_lsn = InvalidXLogRecPtr;
+	last_dropped_changes_tracked_time = 0;
+	last_dropped_changes_lsn = InvalidXLogRecPtr;
 
 	needs_publication_table_list_refresh = false;
 	explicit_alter_publication_detected = false;
@@ -887,6 +897,8 @@ YBCReadRecord(List *publication_names)
 			explicit_alter_publication_detected = false;
 		}
 
+		if (use_table_reader)
+			TrackChangesDroppedByTableReader();
 		AckFilteredOrSkippedTransactions();
 
 		Assert(CurrentMemoryContext == cached_records_context);
@@ -1190,6 +1202,54 @@ YBCTrackSkippedTransaction(TransactionId xid)
 	 * removed it.
 	 */
 	elog(DEBUG1, "Skipped transaction %u is no longer unacknowledged", xid);
+}
+
+/*
+ * Tracks the changes that the table reader dropped, to tables outside of the
+ * publication, as a transaction that the client does not get. It is acked once
+ * the client has acked the transactions before it. Without this a slot whose
+ * tables are quiet would stay behind in a busy database: it would keep the
+ * changes to every table, until it is invalidated.
+ *
+ * Each ack writes to cdc_state, so not for every batch.
+ *
+ * Called when every record that the reader has returned is tracked.
+ */
+static void
+TrackChangesDroppedByTableReader(void)
+{
+	const XLogRecPtr dropped_up_to = YbTableReaderDroppedUpTo();
+	const TimestampTz now = GetCurrentTimestamp();
+	YBUnackedTransactionInfo *last_txn = NULL;
+	YBUnackedTransactionInfo *dropped;
+	MemoryContext caller_context;
+
+	if (dropped_up_to <= last_dropped_changes_lsn ||
+		!TimestampDifferenceExceeds(last_dropped_changes_tracked_time, now,
+									DROPPED_CHANGES_ACK_INTERVAL_MS))
+		return;
+
+	last_dropped_changes_tracked_time = now;
+	last_dropped_changes_lsn = dropped_up_to;
+
+	if (unacked_transactions != NIL)
+		last_txn = llast(unacked_transactions);
+	if (last_txn && last_txn->commit_lsn >= dropped_up_to)
+		return;
+	if (last_txn && !TransactionIdIsValid(last_txn->xid))
+	{
+		last_txn->commit_lsn = dropped_up_to;
+		return;
+	}
+
+	caller_context = MemoryContextSwitchTo(unacked_txn_list_context);
+	dropped = palloc(sizeof(YBUnackedTransactionInfo));
+	dropped->xid = InvalidTransactionId;
+	dropped->begin_lsn = dropped_up_to;
+	dropped->commit_lsn = dropped_up_to;
+	dropped->skipped = true;
+	unacked_transactions = lappend(unacked_transactions, dropped);
+	MemoryContextSwitchTo(caller_context);
 }
 
 /*

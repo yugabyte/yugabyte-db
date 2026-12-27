@@ -296,6 +296,11 @@ message TSHeartbeatRequestPB {
   repeated cdc.CdcTableSplitReportPB cdc_table_split_reports = 27;
 
   optional cdc.CdcTableSafeTimeReportPB cdc_table_safe_time_report = 28;
+
+  // Map[TableId of a CDC table]: the lowest commit time above
+  // CdcTableSlotInvalidationPB.restart_times of a row in the tablets that this tserver leads. No
+  // entry for a table without such a row. Found every cdc_table_unread_scan_interval_ms.
+  map<string, fixed64> cdc_table_oldest_unread_times = 29;
 }
 
 // Load levels are defined by the admission thresholds in master_tablet_service: BUSY means new
@@ -306,6 +311,27 @@ enum YsqlCatalogPrefetchLoadPB {
   YSQL_CATALOG_PREFETCH_LOAD_LOW = 1;
   YSQL_CATALOG_PREFETCH_LOAD_BUSY = 2;
   YSQL_CATALOG_PREFETCH_LOAD_SUPER_BUSY = 3;
+}
+
+// What the tservers need to stop reading a CDC table for a replication slot that was invalidated,
+// before the rows that only this slot needs are garbage collected.
+message CdcTableSlotInvalidationPB {
+  message SlotPB {
+    optional string stream_id = 1;
+    optional string reason = 2;
+  }
+  // Every invalidated slot that has not been dropped.
+  repeated SlotPB invalidated_slots = 1;
+
+  // The master leader counts an invalidated slot out this long after it first sent it here. A
+  // tserver reads CDC tables for walsenders only within half of this from when it sent the request
+  // of the last heartbeat that brought it this message.
+  optional uint32 fence_ms = 2;
+
+  // Map[TableId of a CDC table]: the lowest restart time of the slots of its database, for the
+  // databases where it is old enough for a slot to be invalidated.
+  // See TSHeartbeatRequestPB.cdc_table_oldest_unread_times.
+  map<string, fixed64> restart_times = 3;
 }
 
 message TSHeartbeatResponsePB {
@@ -448,6 +474,10 @@ message TSHeartbeatResponsePB {
   // The cover_seqno of cdc_table_safe_time_report whose tablets the master holds. Unset when it
   // holds none, and then the tserver sends them with its next report.
   optional uint64 cdc_table_safe_time_acked_cover_seqno = 42;
+
+  // Not set until the master leader knows of every invalidated slot. A master that sends CDC safe
+  // times without it is of a version that does not invalidate slots.
+  optional CdcTableSlotInvalidationPB cdc_table_slot_invalidation = 44;
 }
 
 service MasterHeartbeat {
