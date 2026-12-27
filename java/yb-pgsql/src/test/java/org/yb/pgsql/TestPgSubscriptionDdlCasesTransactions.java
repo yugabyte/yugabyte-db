@@ -97,7 +97,13 @@ public class TestPgSubscriptionDdlCasesTransactions extends BasePgSubscriptionDd
         onT("non-superuser role").run(
             "GRANT ALL ON SCHEMA c TO plain", "SET ROLE plain",
             "CREATE TABLE ro (id INT PRIMARY KEY)", "INSERT INTO ro VALUES (1)", "RESET ROLE",
-            "INSERT INTO ro VALUES (2)"));
+            "INSERT INTO ro VALUES (2)"),
+        onT("$user in search_path").run(
+            "GRANT ALL ON SCHEMA c TO plain", "CREATE SCHEMA plain AUTHORIZATION plain",
+            "SET ROLE plain", "SET search_path = \"$user\", c",
+            "CREATE TABLE us (id INT PRIMARY KEY)", "INSERT INTO us VALUES (1)", "RESET ROLE",
+            "SET search_path = c", "INSERT INTO t VALUES (11, 1, 'x')").cleanup(
+            "DROP SCHEMA plain CASCADE"));
   }
 
   @Test

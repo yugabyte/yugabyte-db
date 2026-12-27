@@ -106,9 +106,14 @@ public class TestPgSubscriptionDdlReplicationSetups extends BasePgSubscriptionDd
                      scalar(third, "SELECT count(*) FROM " + REPLICATED_DDLS));
         assertEquals("DDLs run on the first subscriber", 2, replicatedDdlCount());
       } finally {
-        exec(third, "DROP SUBSCRIPTION " + OTHER_SUB);
+        dropOtherSubscription(third);
       }
     }
+  }
+
+  private void dropOtherSubscription(Connection connection) throws Exception {
+    exec(connection, "ALTER SUBSCRIPTION " + OTHER_SUB + " DISABLE");
+    exec(connection, "DROP SUBSCRIPTION " + OTHER_SUB);
   }
 
   /**
@@ -133,7 +138,7 @@ public class TestPgSubscriptionDdlReplicationSetups extends BasePgSubscriptionDd
       waitForLogLine(lines, "the second subscription to stop at the queue row");
       assertEquals("DDLs run", 1, replicatedDdlCount());
     } finally {
-      exec(subConn, "DROP SUBSCRIPTION " + OTHER_SUB);
+      dropOtherSubscription(subConn);
     }
   }
 
