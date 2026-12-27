@@ -958,6 +958,19 @@ YBCReadRecord(List *publication_names)
 	return record;
 }
 
+/*
+ * Whether the last GetConsistentChanges response reported a publication change
+ * or asked for a refresh of the table list. Such a response makes progress even
+ * without records.
+ */
+bool
+YbLastResponseHasPublicationRefresh(void)
+{
+	return cached_records &&
+		(cached_records->needs_publication_table_list_refresh ||
+		 cached_records->explicit_alter_publication_detected);
+}
+
 static void
 PreProcessBeforeFetchingNextBatch()
 {
