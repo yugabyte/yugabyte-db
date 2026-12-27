@@ -1377,9 +1377,15 @@ TEST_F_EX(PgTxnTest, SessionCommandsAreSentOnce, PgExplicitSessionCommandsTest) 
   ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
   ASSERT_OK(conn.Execute("INSERT INTO t SELECT i, 0 FROM generate_series(1, 100) i"));
 
+  // Background sessions use READ COMMITTED, so the isolation level tells which commands are ours.
+  std::atomic<IsolationLevel> isolation_of_test{IsolationLevel::NON_TRANSACTIONAL};
   std::atomic<int> commands{0};
   auto& sync_point = *SyncPoint::GetInstance();
-  sync_point.SetCallBack("PgClientSession::ExecuteSessionCommand", [&](void*) { ++commands; });
+  sync_point.SetCallBack("PgClientSession::ExecuteSessionCommand", [&](void* isolation) {
+    if (*static_cast<IsolationLevel*>(isolation) == isolation_of_test) {
+      ++commands;
+    }
+  });
   sync_point.EnableProcessing();
 
   const auto run = [&conn](int k) {
@@ -1389,6 +1395,8 @@ TEST_F_EX(PgTxnTest, SessionCommandsAreSentOnce, PgExplicitSessionCommandsTest) 
   for (const auto isolation :
        {IsolationLevel::SNAPSHOT_ISOLATION, IsolationLevel::SERIALIZABLE_ISOLATION}) {
     SCOPED_TRACE(IsolationLevel_Name(isolation));
+    isolation_of_test = isolation;
+    commands = 0;
     ASSERT_OK(conn.StartTransaction(isolation));
     // Loads the catalog cache, which uses read points of its own, and begins everything.
     ASSERT_NO_FATALS(run(1));

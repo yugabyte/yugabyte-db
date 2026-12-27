@@ -4369,7 +4369,8 @@ class PgClientSession::Impl {
     auto started_distributed_txn = false;
     auto used_read_point = false;
     for (const auto& command : options.commands()) {
-      TEST_SYNC_POINT("PgClientSession::ExecuteSessionCommand");
+      [[maybe_unused]] auto isolation_level = static_cast<IsolationLevel>(options.isolation());
+      TEST_SYNC_POINT_CALLBACK("PgClientSession::ExecuteSessionCommand", &isolation_level);
       if (command.has_begin_transaction()) {
         RETURN_NOT_OK(BeginTransaction(command.begin_transaction(), deadline));
       } else if (command.has_use_read_point()) {
