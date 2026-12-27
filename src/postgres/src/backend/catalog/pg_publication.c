@@ -1140,10 +1140,17 @@ GetAllPublicationRelations(Oid pubid, char relkind, bool pubviaroot)
 		{
 			Relation	rel;
 
-			rel = table_open(relid, AccessShareLock);
+			/*
+			 * As in upstream, take no lock.  The walsender comes here whenever
+			 * its list of tables changes.  It would wait for, and could
+			 * deadlock with, any open DDL transaction in the database.
+			 */
+			rel = RelationIdGetRelation(relid);
+			if (!RelationIsValid(rel))
+				continue;
 			if (yb_is_publishable_relation(rel))
 				result = lappend_oid(result, relid);
-			table_close(rel, AccessShareLock);
+			RelationClose(rel);
 
 			/* Skip the below is_publishable_class call. */
 			continue;
