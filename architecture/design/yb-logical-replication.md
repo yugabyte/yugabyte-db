@@ -1033,6 +1033,12 @@ Known failing tests:
     names crashes the walsender on every reconnect. A walsender that is behind can also skip the
     rows of partitions created or attached since, after another table is rewritten. Fixed in
     layer 7's branch; the fix is independent of it and can go to master alone.
+23. **A YB publisher node serves five streams by default** (`cdc_max_virtual_wal_per_tserver`).
+    Every walsender that is streaming holds one, tablesync's included. One more fails with "max
+    capacity reached for VirtualWAL" and its worker keeps restarting. Raise the flag to cover the
+    subscriptions and concurrent table syncs connected to a node, and `max_replication_slots` (10 by
+    default) to cover the slots. In pull mode only a running poll holds one, so polls fail when more
+    of them overlap than the flag allows.
 
 ## Miscellaneous
 
