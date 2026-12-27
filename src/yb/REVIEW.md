@@ -8,7 +8,7 @@ Flag new code that departs from the C++ rules in the [coding style guide](../../
 
 `CHECK` or `assert` on a fallible path is a crash: use `RETURN_NOT_OK`, `VERIFY_RESULT`, `RSTATUS_DCHECK`, or `SCHECK` (coding style: "Error checking macros"). An impossible state that is not worth crashing release builds for is `LOG(DFATAL)`. A `Status` that is computed and dropped, or an error path that logs and continues where it should return, is a finding.
 
-In log messages, `Status` messages and `ToString`, binary data in a `std::string`, `std::string_view` or `Slice` is printed as hex, with `AsDebugHexString` or `Slice::ToDebugHexString`. When it is known to be an encoded `DocKey` or `SubDocKey`, it is printed with `DocKey::DebugSliceToString` or `SubDocKey::DebugSliceToString` instead. `AsString` and `Format` print all three as raw bytes, also when nested in a pair, a collection or a struct printed with `YB_STRUCT_TO_STRING`. `<<` is fine only for a `Slice`. For a collection, pass `AsString` a transform that formats each element.
+In log messages, `Status` messages and `ToString`, binary data in a `std::string`, `std::string_view` or `Slice` is printed as hex, with `AsDebugHexString` or `Slice::ToDebugHexString`. `Slice::ToDebugString` is also acceptable, since it escapes non-printable bytes. When it is known to be an encoded `DocKey` or `SubDocKey`, it is printed with `DocKey::DebugSliceToString` or `SubDocKey::DebugSliceToString` instead. `AsString` and `Format` print all three as raw bytes, also when nested in a pair, a collection or a struct printed with `YB_STRUCT_TO_STRING`. `<<` is fine only for a `Slice`. For a collection, pass `AsString` a transform that formats each element.
 
 ## Tests
 
