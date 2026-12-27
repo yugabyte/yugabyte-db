@@ -513,4 +513,37 @@ public class TestPgSubscriptionDdlCasesTables extends BasePgSubscriptionDdlCases
             "INSERT INTO t VALUES (1, 1)", "ALTER PUBLICATION pub DROP TABLE t",
             "TRUNCATE t", "ALTER PUBLICATION pub ADD TABLE t", "INSERT INTO t VALUES (2, 1)"));
   }
+
+  /** Publication commands inside a transaction with rows, and with the other commands around. */
+  @Test
+  public void testPublicationChanges() throws Exception {
+    String[] both = {"CREATE SCHEMA c", "CREATE TABLE c.t (id INT PRIMARY KEY, a INT)",
+                     "CREATE TABLE c.u (id INT PRIMARY KEY, a INT)"};
+    runCases(
+        ddl("add a table between rows").publication("FOR TABLE c.t", both).run(
+            "BEGIN", "INSERT INTO t VALUES (1, 1)", "ALTER PUBLICATION pub ADD TABLE u",
+            "INSERT INTO t VALUES (2, 1)", "COMMIT", "INSERT INTO u VALUES (1, 1)"),
+        ddl("create, add and insert in one transaction").publication("FOR TABLE c.t", both).run(
+            "BEGIN", "CREATE TABLE n (id INT PRIMARY KEY)", "INSERT INTO t VALUES (1, 1)",
+            "ALTER PUBLICATION pub ADD TABLE n", "INSERT INTO t VALUES (2, 1)",
+            "INSERT INTO n VALUES (1)", "COMMIT", "INSERT INTO n VALUES (2)"),
+        ddl("drop a table between rows").publication("FOR TABLE c.t, c.u", both).run(
+            "INSERT INTO u VALUES (1, 1)", "BEGIN", "INSERT INTO t VALUES (1, 1)",
+            "ALTER PUBLICATION pub DROP TABLE u", "INSERT INTO t VALUES (2, 1)", "COMMIT",
+            "INSERT INTO t VALUES (3, 1)", "DROP TABLE u"),
+        ddl("set the tables between rows").publication("FOR TABLE c.t", both).run(
+            "BEGIN", "INSERT INTO t VALUES (1, 1)", "ALTER PUBLICATION pub SET TABLE t, u, "
+            + "public.marker, public.gate, " + DDL_QUEUE, "INSERT INTO t VALUES (2, 1)", "COMMIT",
+            "INSERT INTO u VALUES (1, 1)"),
+        ddl("add a table, rolled back").publication("FOR TABLE c.t", both).run(
+            "BEGIN", "INSERT INTO t VALUES (1, 1)", "ALTER PUBLICATION pub ADD TABLE u",
+            "ROLLBACK", "INSERT INTO t VALUES (2, 1)"),
+        ddl("add a table with a row filter").publication("FOR TABLE c.t", both).run(
+            "ALTER PUBLICATION pub ADD TABLE u WHERE (id > 1)", "INSERT INTO t VALUES (1, 1)")
+            .stops("has a row filter or a column list"),
+        // YugabyteDB does not support schemas in a publication.
+        ddl("add a schema").publication("FOR TABLE c.t", both).run(
+            FAILS + "ALTER PUBLICATION pub ADD TABLES IN SCHEMA c",
+            "INSERT INTO t VALUES (1, 1)"));
+  }
 }
