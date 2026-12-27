@@ -734,6 +734,7 @@ static void yb_start_buffered_xact(void);
 static void yb_stop_apply_buffering(void);
 static void yb_exit_for_unbuffered_retry(void);
 static bool yb_is_serialization_failure(int sqlerrcode);
+static bool yb_is_schema_version_mismatch(void);
 static void yb_after_local_commit(bool skipped);
 static bool yb_batch_takes_xact(LogicalRepBeginData *begin_data);
 static bool yb_batch_add_xact(LogicalRepCommitData *commit_data);
@@ -6048,7 +6049,8 @@ start_apply(XLogRecPtr origin_startpos)
 		 * retried as a batch is, unbuffered first.
 		 */
 		if (yb_batch_xacts > 0 ||
-			(yb_apply_buffered && yb_is_serialization_failure(geterrcode())))
+			(yb_apply_buffered && yb_is_serialization_failure(geterrcode())) ||
+			yb_is_schema_version_mismatch())
 			yb_exit_for_unbuffered_retry();
 
 		if (MySubscription->disableonerr)
@@ -7147,10 +7149,36 @@ yb_is_serialization_failure(int sqlerrcode)
 }
 
 /*
+ * YB: whether the error being handled is DocDB's refusal of a write planned
+ * with another version of the table's schema.  A concurrent ALTER TABLE raises
+ * it, and so does one that was rolled back, for example with the replayed DDL
+ * of a worker killed in its COMMIT: the rollback also moves the version, and
+ * this node's tserver still has the old one.  The refusal drops that entry, so
+ * the next attempt reads the new version.
+ */
+static bool
+yb_is_schema_version_mismatch(void)
+{
+	MemoryContext oldcontext;
+	ErrorData  *edata;
+	bool		result;
+
+	if (geterrcode() != ERRCODE_T_R_SERIALIZATION_FAILURE)
+		return false;
+
+	oldcontext = MemoryContextSwitchTo(ApplyContext);
+	edata = CopyErrorData();
+	MemoryContextSwitchTo(oldcontext);
+	result = strstr(edata->message, "schema version mismatch for table") != NULL;
+	FreeErrorData(edata);
+	return result;
+}
+
+/*
  * YB: an ERROR caught by start_apply in a batch, which neither the error
- * context nor disable_on_error can go by, or a buffered transaction's
- * serialization failure, which upstream would not raise.  Drop it and exit;
- * see yb_batch_cap.
+ * context nor disable_on_error can go by, or one that upstream would not
+ * raise and that a retry gets past: a buffered transaction's serialization
+ * failure or a schema version mismatch.  Drop it and exit; see yb_batch_cap.
  */
 static void
 yb_exit_for_unbuffered_retry(void)
@@ -7168,7 +7196,7 @@ yb_exit_for_unbuffered_retry(void)
 			(errmsg("logical replication worker for subscription \"%s\" will apply the transactions after %X/%08X again, in batches from one transaction",
 					MySubscription->name,
 					LSN_FORMAT_ARGS(replorigin_session_get_progress(false))),
-			 errdetail("The buffered attempt failed: %s", edata->message)));
+			 errdetail("The attempt failed: %s", edata->message)));
 
 	proc_exit(1);
 }

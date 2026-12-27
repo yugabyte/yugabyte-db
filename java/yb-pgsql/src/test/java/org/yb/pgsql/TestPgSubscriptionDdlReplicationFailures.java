@@ -386,7 +386,6 @@ public class TestPgSubscriptionDdlReplicationFailures extends BasePgSubscription
   @Test
   public void testWorkerKilledDuringCommit() throws Exception {
     killWorkerDuringCommit("copy_data = false");
-    assertEquals("apply errors", 0L, applyErrorCount());
   }
 
   @Test
@@ -415,6 +414,7 @@ public class TestPgSubscriptionDdlReplicationFailures extends BasePgSubscription
     waitForCatchup();
     waitForRows("SELECT id, a FROM t", Arrays.asList(row("1", null), row("2", "20")));
     assertEquals("DDLs run", 1, replicatedDdlCount());
+    assertEquals("apply errors", 0L, applyErrorCount());
   }
 
   private void setPausedPid(int pid) throws Exception {
