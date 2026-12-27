@@ -1140,7 +1140,14 @@ GetAllPublicationRelations(Oid pubid, char relkind, bool pubviaroot)
 		{
 			bool		publishable;
 
+			/*
+			 * The walsender can read the catalog as of the middle of a
+			 * transaction, where the transient table of a table rewrite is
+			 * visible.  It is not a table to publish, and the slot has no
+			 * replica identity for it.
+			 */
 			publishable = (is_publishable_class(relid, relForm) &&
+						   !OidIsValid(relForm->relrewrite) &&
 						   !yb_is_internal_table_to_be_excluded_from_cdc(relid));
 
 			if (publishable && !yb_cdcsdk_stream_tables_without_primary_key)
