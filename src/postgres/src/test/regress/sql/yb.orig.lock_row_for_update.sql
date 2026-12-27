@@ -75,3 +75,8 @@ BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
 UPDATE yb_row_locking SET v1 = 4 WHERE hk = 2 AND rk = 2;
 SELECT * FROM get_lock_status(); -- lock
 COMMIT;
+
+-- SKIP LOCKED is not supported in SERIALIZABLE yet: it warns, and waits for locks instead.
+BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+SELECT hk, rk FROM yb_row_locking WHERE v1 = 4 FOR UPDATE SKIP LOCKED;
+COMMIT;

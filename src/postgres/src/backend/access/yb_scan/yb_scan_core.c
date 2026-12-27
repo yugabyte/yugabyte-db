@@ -405,6 +405,51 @@ yb_scan_apply_next_parallel_range(YbcPgStatement handle,
 	return true;
 }
 
+/*
+ * Raise the error for a status that a scan fetch returned.  When the scan
+ * takes row locks (in SERIALIZABLE, the scan itself locks the rows it reads),
+ * a conflict on a row lock becomes the error of the lock clause: 55P03 for
+ * NOWAIT, 40001 otherwise.  SKIP LOCKED's skip becomes the end of the rows.
+ * ybScan is NULL for a fetch that takes no row locks.
+ */
+static void
+ybcHandleFetchStatus(YbOpaque ybScan, YbcStatus status, bool *has_data)
+{
+	if (status && ybScan != NULL)
+	{
+		const uint32_t err_code = YBCStatusPgsqlError(status);
+
+		if (ybScan->exec_params != NULL && err_code == ERRCODE_YB_TXN_CONFLICT)
+		{
+			elog(DEBUG2, "Error when trying to lock row. "
+				 "pg_wait_policy=%d docdb_wait_policy=%d message=%s",
+				 ybScan->exec_params->pg_wait_policy,
+				 ybScan->exec_params->docdb_wait_policy,
+				 YBCStatusMessageBegin(status));
+			YBCFreeStatus(status);
+			status = NULL;
+			if (ybScan->exec_params->pg_wait_policy == LockWaitError)
+				ereport(ERROR,
+						(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+						 errmsg("could not obtain lock on row in relation \"%s\"",
+								RelationGetRelationName(ybScan->table))));
+			else
+				ereport(ERROR,
+						(errcode(ERRCODE_YB_TXN_CONFLICT),
+						 errmsg("could not serialize access due to concurrent update")));
+		}
+		else if (err_code == ERRCODE_YB_TXN_SKIP_LOCKING)
+		{
+			/* For skip locking, it's correct to simply return no results. */
+			*has_data = false;
+			YBCFreeStatus(status);
+			status = NULL;
+		}
+	}
+
+	HandleYBStatus(status);
+}
+
 static HeapTuple
 ybcFetchNextHeapTuple(YbOpaque ybScan, ScanDirection dir)
 {
@@ -464,39 +509,7 @@ ybcFetchNextHeapTuple(YbOpaque ybScan, ScanDirection dir)
 										   &syscols,
 										   &has_data);
 
-		if (status && !IsolationIsSerializable())
-		{
-			const uint32_t err_code = YBCStatusPgsqlError(status);
-
-			if (ybScan->exec_params != NULL && err_code == ERRCODE_YB_TXN_CONFLICT)
-			{
-				elog(DEBUG2, "Error when trying to lock row. "
-					 "pg_wait_policy=%d docdb_wait_policy=%d message=%s",
-					 ybScan->exec_params->pg_wait_policy,
-					 ybScan->exec_params->docdb_wait_policy,
-					 YBCStatusMessageBegin(status));
-				YBCFreeStatus(status);
-				status = NULL;
-				if (ybScan->exec_params->pg_wait_policy == LockWaitError)
-					ereport(ERROR,
-							(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
-							 errmsg("could not obtain lock on row in relation \"%s\"",
-									RelationGetRelationName(ybScan->table))));
-				else
-					ereport(ERROR,
-							(errcode(ERRCODE_YB_TXN_CONFLICT),
-							 errmsg("could not serialize access due to concurrent update")));
-			}
-			else if (err_code == ERRCODE_YB_TXN_SKIP_LOCKING)
-			{
-				/* For skip locking, it's correct to simply return no results. */
-				has_data = false;
-				YBCFreeStatus(status);
-				status = NULL;
-			}
-		}
-
-		HandleYBStatus(status);
+		ybcHandleFetchStatus(ybScan, status, &has_data);
 
 		if (has_data)
 		{
@@ -3900,7 +3913,8 @@ ybc_getnext_aggslot(IndexScanDesc scan, YbcPgStatement handle,
 	 * TODO(jason): this may need to be revisited when supporting GROUP BY
 	 * aggregate pushdown where system columns are directly targeted.
 	 */
-	ybFetchNext(handle, scan->yb_agg_slot, InvalidOid /* relid */ );
+	ybFetchNext(handle, NULL /* ybScan */ , scan->yb_agg_slot,
+				InvalidOid /* relid */ );
 	/* For IndexScan, hack to make index_getnext think there are tuples. */
 	if (!index_only_scan)
 		scan->xs_hitup = (HeapTuple) 1;
@@ -4258,7 +4272,7 @@ ybc_heap_getnextslot(TableScanDesc tsdesc, ScanDirection direction,
 			MemoryContextSwitchTo(oldcxt);
 		}
 
-		ybFetchNext(ybScan->handle, slot,
+		ybFetchNext(ybScan->handle, ybScan, slot,
 					RelationGetRelid(tsdesc->rs_rd));
 
 		if (!TupIsNull(slot))
@@ -4306,9 +4320,13 @@ ybc_heap_endscan(TableScanDesc tsdesc)
  * slot is expected to be a VirtualTupleTableSlot. Its t_tableOid field is
  * updated with provided relid and ybctid field is set to returned ybctid
  * value.
+ *
+ * ybScan is the scan that the statement belongs to, used to raise the error of
+ * its row lock clause on a lock conflict, or NULL if there is none.
  */
 void
-ybFetchNext(YbcPgStatement handle, TupleTableSlot *slot, Oid relid)
+ybFetchNext(YbcPgStatement handle, YbOpaque ybScan, TupleTableSlot *slot,
+			Oid relid)
 {
 	Assert(slot != NULL);
 	Assert(TTS_IS_VIRTUAL(slot));
@@ -4320,12 +4338,14 @@ ybFetchNext(YbcPgStatement handle, TupleTableSlot *slot, Oid relid)
 
 	ExecClearTuple(slot);
 	/* Fetch one row. */
-	HandleYBStatus(YBCPgDmlFetch(handle,
-								 tupdesc->natts,
-								 (uint64_t *) values,
-								 nulls,
-								 &syscols,
-								 &has_data));
+	ybcHandleFetchStatus(ybScan,
+						 YBCPgDmlFetch(handle,
+									   tupdesc->natts,
+									   (uint64_t *) values,
+									   nulls,
+									   &syscols,
+									   &has_data),
+						 &has_data);
 	if (has_data)
 	{
 		slot->tts_nvalid = tupdesc->natts;

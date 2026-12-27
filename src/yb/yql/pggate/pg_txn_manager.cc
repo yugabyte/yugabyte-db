@@ -21,7 +21,6 @@
 #include <boost/tuple/tuple.hpp>
 
 #include "yb/common/common.pb.h"
-#include "yb/common/row_mark.h"
 #include "yb/common/transaction_priority.h"
 
 #include "yb/docdb/object_lock_shared_state.h"
@@ -79,34 +78,6 @@ DECLARE_bool(disable_global_object_locks);
 
 namespace {
 
-// Local copies that can be modified.
-uint64_t txn_priority_highpri_upper_bound = yb::kHighPriTxnUpperBound;
-uint64_t txn_priority_highpri_lower_bound = yb::kHighPriTxnLowerBound;
-
-uint64_t txn_priority_regular_upper_bound = yb::kRegularTxnUpperBound;
-uint64_t txn_priority_regular_lower_bound = yb::kRegularTxnLowerBound;
-
-// Converts double value in range 0..1 to uint64_t value in range [minValue, maxValue]
-uint64_t ConvertBound(long double value, uint64_t minValue, uint64_t maxValue) {
-  if (value <= 0.0) {
-    return minValue;
-  }
-
-  if (value >= 1.0) {
-    return maxValue;
-  }
-
-  return minValue + value * (maxValue - minValue);
-}
-
-uint64_t ConvertRegularPriorityTxnBound(double value) {
-  return ConvertBound(value, yb::kRegularTxnLowerBound, yb::kRegularTxnUpperBound);
-}
-
-uint64_t ConvertHighPriorityTxnBound(double value) {
-  return ConvertBound(value, yb::kHighPriTxnLowerBound, yb::kHighPriTxnUpperBound);
-}
-
 // Convert uint64_t value in range [minValue, maxValue] to double value in range 0..1
 double ToTxnPriority(uint64_t value, uint64_t minValue, uint64_t maxValue) {
   if (value <= minValue) {
@@ -118,28 +89,6 @@ double ToTxnPriority(uint64_t value, uint64_t minValue, uint64_t maxValue) {
   }
 
   return static_cast<double>(value - minValue) / (maxValue - minValue);
-}
-
-} // namespace
-
-extern "C" {
-
-void YBCAssignTransactionPriorityLowerBound(double newval, void* extra) {
-  txn_priority_regular_lower_bound = ConvertRegularPriorityTxnBound(newval);
-  txn_priority_highpri_lower_bound = ConvertHighPriorityTxnBound(newval);
-  // YSQL layer checks (guc.c) should ensure this.
-  DCHECK_LE(txn_priority_regular_lower_bound, txn_priority_regular_upper_bound);
-  DCHECK_LE(txn_priority_highpri_lower_bound, txn_priority_highpri_upper_bound);
-  DCHECK_LE(txn_priority_regular_lower_bound, txn_priority_highpri_lower_bound);
-}
-
-void YBCAssignTransactionPriorityUpperBound(double newval, void* extra) {
-  txn_priority_regular_upper_bound = ConvertRegularPriorityTxnBound(newval);
-  txn_priority_highpri_upper_bound = ConvertHighPriorityTxnBound(newval);
-  // YSQL layer checks (guc.c) should ensure this.
-  DCHECK_LE(txn_priority_regular_lower_bound, txn_priority_regular_upper_bound);
-  DCHECK_LE(txn_priority_highpri_lower_bound, txn_priority_highpri_upper_bound);
-  DCHECK_LE(txn_priority_regular_upper_bound, txn_priority_highpri_lower_bound);
 }
 
 } // namespace
@@ -445,27 +394,19 @@ Status PgTxnManager::SetReadOnlyStmt(bool read_only_stmt) {
 }
 
 uint64_t PgTxnManager::NewPriority(YbcTxnPriorityRequirement txn_priority_requirement) {
-  VLOG(1) << "txn_priority_requirement: " << txn_priority_requirement
-          << " txn_priority_highpri_lower_bound: " << txn_priority_highpri_lower_bound
-          << " txn_priority_highpri_upper_bound: " << txn_priority_highpri_upper_bound
-          << " txn_priority_regular_lower_bound: " << txn_priority_regular_lower_bound
-          << " txn_priority_regular_upper_bound: " << txn_priority_regular_upper_bound;
   if (txn_priority_requirement == kHighestPriority) {
     return yb::kHighPriTxnUpperBound;
   }
 
   if (txn_priority_requirement == kLowestPriority) {
-    // Ignores the priority bound GUCs on purpose: must stay below every other priority, including
-    // the regular range.
+    // Must stay below every other priority, including the regular range.
     return yb::kRegularTxnLowerBound;
   }
 
   if (txn_priority_requirement == kHigherPriorityRange) {
-    return RandomUniformInt(txn_priority_highpri_lower_bound,
-                            txn_priority_highpri_upper_bound);
+    return RandomUniformInt(yb::kHighPriTxnLowerBound, yb::kHighPriTxnUpperBound);
   }
-  return RandomUniformInt(txn_priority_regular_lower_bound,
-                          txn_priority_regular_upper_bound);
+  return RandomUniformInt(yb::kRegularTxnLowerBound, yb::kRegularTxnUpperBound);
 }
 
 Status PgTxnManager::CalculateIsolation(
@@ -1304,7 +1245,7 @@ Status PgTxnManager::AcquireObjectLock(
     std::optional<PgTablespaceOid> tablespace_oid) {
   RETURN_NOT_OK(CalculateIsolation(
       false /* read_only, doesn't matter */,
-      GetTxnPriorityRequirement(RowMarkType::ROW_MARK_ABSENT),
+      GetTxnPriorityRequirement(),
       IsLocalObjectLockOp(mode <= YbcObjectLockMode::YB_OBJECT_ROW_EXCLUSIVE_LOCK)));
   tserver::PgPerformOptionsPB options;
   RETURN_NOT_OK(SetupPerformOptions(
@@ -1370,41 +1311,19 @@ Result<bool> PgTxnManager::TransactionHasNonTransactionalWrites() const {
   return has_writes_ && isolation_level_ == NON_TRANSACTIONAL;
 }
 
-YbcTxnPriorityRequirement PgTxnManager::GetTxnPriorityRequirement(RowMarkType row_mark_type) const {
-  if (IsDdlMode()) {
-    // DDLs acquire object locks to serialize conflicting concurrent DDLs. Concurrent DDLs that
-    // don't conflict can make progress without blocking each other.
-    //
-    // However, if object locks are disabled, concurrent DDLs are disallowed for safety.
-    // This is done by relying on conflicting increments to the catalog version (most DDLs do this
-    // except some like CREATE TABLE). Note that global DDLs (those that affect catalog tables
-    // shared across databases) conflict with all other DDLs since they increment all per-db
-    // catalog versions.
-    //
-    // We want ANALYZE DDLs spawned by auto-analyze to be pre-empted in case of such concurrent
-    // DDL conflicts. To achieve this, all regular DDLs take a FOR KEY SHARE lock on the catalog
-    // version row with the highest priority and ANALYZE spawned by auto-analyze takes a
-    // FOR UPDATE exclusive lock with the lowest priority. Given DDLs run with fail-on-conflict
-    // concurrency control, these priorities achieve the goal.
-    //
-    // The lowest priority is used for auto-analyze instead of the higher priority range because a
-    // DDL that joins an already started plain transaction block keeps the regular range priority
-    // picked by the first, non-DDL statement of that block, and would otherwise lose to
-    // auto-analyze.
-    //
-    // Regular DDLs keep the highest priority: since conflict resolution aborts the incoming
-    // transaction on a priority tie, a single priority shared by all DDLs makes concurrent DDL
-    // conflicts resolve in favour of the first writer, and keeps a plain user transaction from
-    // aborting a DDL.
-    //
-    // With object level locking, priorities are meaningless since DDLs don't rely on DocDB's
-    // conflict resolution for concurrent DDLs.
-    return yb_use_internal_auto_analyze_service_conn ? kLowestPriority : kHighestPriority;
-  }
-  if (GetPgIsolationLevel() == PgIsolationLevel::READ_COMMITTED) {
-    return kHighestPriority;
-  }
-  return RowMarkNeedsHigherPriority(row_mark_type) ? kHigherPriorityRange : kLowerPriorityRange;
+YbcTxnPriorityRequirement PgTxnManager::GetTxnPriorityRequirement() const {
+  // Priorities only matter under Fail-on-Conflict, where the incoming transaction fails on a
+  // priority tie. Two things rely on that:
+  //
+  // 1. NOWAIT, which always uses Fail-on-Conflict: since all transactions share the highest
+  //    priority, a NOWAIT statement fails instead of aborting the transactions holding the lock.
+  //
+  // 2. Concurrent DDLs when object locks are disabled: they conflict on their catalog version
+  //    increments, and the first writer wins. ANALYZE spawned by auto-analyze is the exception: it
+  //    uses the lowest priority, and takes a FOR UPDATE lock on the catalog version row against
+  //    the FOR KEY SHARE lock that regular DDLs take, so that any other DDL pre-empts it.
+  return IsDdlMode() && yb_use_internal_auto_analyze_service_conn
+      ? kLowestPriority : kHighestPriority;
 }
 
 }  // namespace yb::pggate

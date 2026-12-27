@@ -65,7 +65,7 @@ yb_scan_desc_fetch_next(TableScanDesc scan, TupleTableSlot *slot, Oid relid)
 {
 	YbOpaque	opaque = ((YbTableScanDesc) scan)->ybscan;
 
-	ybFetchNext(opaque->handle, slot, relid);
+	ybFetchNext(opaque->handle, opaque, slot, relid);
 }
 
 /*
