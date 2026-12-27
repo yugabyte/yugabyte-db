@@ -330,6 +330,14 @@ replorigin_create(const char *roname)
 	rel = table_open(ReplicationOriginRelationId, ExclusiveLock);
 
 	/*
+	 * YB: catalog scans ignore SnapshotDirty and use the catalog snapshot,
+	 * which may predate the wait for the lock.  Take a new one, to see the
+	 * origins created meanwhile; their creators held the lock until commit.
+	 */
+	if (IsYugaByteEnabled())
+		YbInvalidateCatalogSnapshot();
+
+	/*
 	 * We want to be able to access pg_replication_origin without setting up a
 	 * snapshot.  To make that safe, it needs to not have a TOAST table, since
 	 * TOASTed data cannot be fetched without a snapshot.  As of this writing,
