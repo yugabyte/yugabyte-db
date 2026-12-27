@@ -1243,7 +1243,7 @@ dumpRoleMembership(PGconn *conn)
 								yb_grantor, /* role2; note: yb_grantor can be
 											 * NULL */
 								NULL,	/* role3 */
-								yb_sql, restrict_key);
+								yb_sql, NULL);
 			destroyPQExpBuffer(yb_source_sql);
 		}
 
@@ -1301,7 +1301,7 @@ dumpRoleGUCPrivs(PGconn *conn)
 		if (!buildACLCommands(conn, fparname, NULL, NULL, "PARAMETER",
 							  paracl, acldefault,
 							  parowner, "", server_version, yb_dump_role_checks,
-							  restrict_key, buf))
+							  NULL, buf))
 		{
 			pg_log_error("could not parse ACL list (%s) for parameter \"%s\"",
 						 paracl, parname);
@@ -1470,7 +1470,7 @@ dumpTablespaces(PGconn *conn)
 			!buildACLCommands(conn, fspcname, NULL, NULL, "TABLESPACE",
 							  spcacl, acldefault,
 							  spcowner, "", server_version, yb_dump_role_checks,
-							  restrict_key, buf))
+							  NULL, buf))
 		{
 			pg_log_error("could not parse ACL list (%s) for tablespace \"%s\"",
 						 spcacl, spcname);
@@ -1608,7 +1608,7 @@ dumpUserConfig(PGconn *conn, const char *username)
 		resetPQExpBuffer(buf);
 		makeAlterConfigCommand(conn, PQgetvalue(res, i, 0),
 							   "ROLE", username, NULL, NULL,
-							   yb_dump_role_checks, restrict_key, buf);
+							   yb_dump_role_checks, NULL, buf);
 		fprintf(OPF, "%s", buf->data);
 	}
 
@@ -2321,7 +2321,7 @@ dumpYbRoleProfiles(PGconn *conn)
 								role_name,	/* role1 */
 								NULL,	/* role2 */
 								NULL,	/* role3 */
-								stmt, restrict_key);
+								stmt, NULL);
 			destroyPQExpBuffer(yb_source_sql);
 		}
 

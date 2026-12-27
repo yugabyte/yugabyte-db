@@ -377,6 +377,8 @@ typedef struct _tableInfo
 	struct _triggerInfo *triggers;	/* array of TriggerInfo structs */
 
 	/* YB */
+	DumpId		yb_owned_by_dump_id;	/* SEQUENCE OWNED BY entry of an owned
+									 * sequence, once it is dumped */
 	struct _indxInfo *primaryKeyIndex;	/* Associated index of a PRIMARY KEY
 										 * constraint */
 } TableInfo;

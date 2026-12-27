@@ -520,7 +520,9 @@ usage(const char *progname)
 	printf(_("  -C, --create                 create the target database\n"));
 	printf(_("  -e, --exit-on-error          exit on error, default is to continue\n"));
 	printf(_("  -I, --index=NAME             restore named index\n"));
-	printf(_("  -j, --jobs=NUM               use this many parallel jobs to restore\n"));
+	/* YB: YB-Controller looks for --include-yb-metadata here */
+	printf(_("  -j, --jobs=NUM               use this many parallel jobs to restore, also for\n"
+			 "                               archives of ysql_dump --include-yb-metadata\n"));
 	printf(_("  -L, --use-list=FILENAME      use table of contents from this file for\n"
 			 "                               selecting/ordering output\n"));
 	printf(_("  -n, --schema=NAME            restore only objects in this schema\n"));

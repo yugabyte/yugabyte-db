@@ -419,6 +419,27 @@ YbLockImplicitTablegroup(Oid tablespaceoid)
  * Return whether an implicit tablegroup should be dropped along with a
  * relation that is being dropped from it.
  */
+/*
+ * In yb_binary_restore, a colocated table or index whose preserved tablegroup
+ * does not exist yet creates it.  The tablegroup has no TOC entry of its own,
+ * so parallel restore workers can reach that point together for the first
+ * relations of one tablegroup: each finds it missing and creates it, and all
+ * but one fail with a serialization error.  Take the creation lock that
+ * YbLockImplicitTablegroup takes for the default tablespace, so the others
+ * wait for the creator to commit.  Returns true if the lock was taken; the
+ * caller must then look the tablegroup up again.
+ */
+bool
+YbLockPreservedTablegroupCreation(void)
+{
+	if (!YBCUsingObjectLocksGloballyForCurrentTxn())
+		return false;
+	LockDatabaseObject(TableSpaceRelationId, MyDatabaseTableSpace, 0,
+					   AccessExclusiveLock);
+	YbInvalidateCatalogSnapshot();
+	return true;
+}
+
 bool
 YbLockImplicitTablegroupForDrop(Oid grp_oid)
 {

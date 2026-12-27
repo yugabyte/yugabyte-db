@@ -27,19 +27,13 @@ SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
 
--- Set variable use_tablespaces (if not already set)
-\unrestrict test
-\if :{?use_tablespaces}
-\else
-\set use_tablespaces true
-\endif
-\restrict test
-
--- Set variable use_roles (if not already set)
+-- Copy psql variables use_roles and use_tablespaces, if set
 \unrestrict test
 \if :{?use_roles}
-\else
-\set use_roles true
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
 \endif
 \restrict test
 
@@ -50,13 +44,13 @@ SET row_security = off;
 CREATE DATABASE rename_db_tgt WITH TEMPLATE = template0 ENCODING = 'UTF8' LOCALE_PROVIDER = libc LC_COLLATE = 'C' LC_CTYPE = 'en_US.UTF-8' colocation = false;
 
 
-\unrestrict test
-\if :use_roles
-\restrict test
-    ALTER DATABASE rename_db_tgt OWNER TO yugabyte_test;
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$ALTER DATABASE rename_db_tgt OWNER TO yugabyte_test;$yb$;
+  END IF;
+END
+$do$;
 
 \unrestrict test
 \connect rename_db_tgt
@@ -81,6 +75,16 @@ SET check_function_bodies = false;
 SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
+
+-- Copy psql variables use_roles and use_tablespaces, if set
+\unrestrict test
+\if :{?use_roles}
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
+\endif
+\restrict test
 
 
 -- YB: preserve restored reltuples during index creation
@@ -102,13 +106,13 @@ COMMENT ON DATABASE rename_db_tgt IS 'rename_database test source';
 --
 
 ALTER DATABASE rename_db_tgt SET "TimeZone" TO 'UTC';
-\unrestrict test
-\if :use_roles
-\restrict test
-ALTER ROLE yugabyte_test IN DATABASE rename_db_tgt SET search_path TO 'public';
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$ALTER ROLE yugabyte_test IN DATABASE rename_db_tgt SET search_path TO 'public';$yb$;
+  END IF;
+END
+$do$;
 
 
 \unrestrict test
@@ -134,6 +138,16 @@ SET check_function_bodies = false;
 SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
+
+-- Copy psql variables use_roles and use_tablespaces, if set
+\unrestrict test
+\if :{?use_roles}
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
+\endif
+\restrict test
 
 
 -- YB: preserve restored reltuples during index creation
@@ -160,21 +174,21 @@ CREATE SEQUENCE public.s
     CACHE 1;
 
 
-\unrestrict test
-\if :use_roles
-\restrict test
-    ALTER TABLE public.s OWNER TO yugabyte_test;
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$ALTER TABLE public.s OWNER TO yugabyte_test;$yb$;
+  END IF;
+END
+$do$;
 
-\unrestrict test
-\if :use_tablespaces
-\restrict test
-    SET default_tablespace = '';
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_tablespaces', true), 'true')::boolean THEN
+    EXECUTE $yb$SET default_tablespace = '';$yb$;
+  END IF;
+END
+$do$;
 
 SET default_table_access_method = heap;
 
@@ -209,13 +223,13 @@ WITH (yb_presplit='3')
 SPLIT INTO 3 TABLETS;
 
 
-\unrestrict test
-\if :use_roles
-\restrict test
-    ALTER TABLE public.t OWNER TO yugabyte_test;
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$ALTER TABLE public.t OWNER TO yugabyte_test;$yb$;
+  END IF;
+END
+$do$;
 
 --
 -- Name: vw; Type: VIEW; Schema: public; Owner: yugabyte_test
@@ -239,13 +253,13 @@ CREATE VIEW public.vw AS
    FROM public.t;
 
 
-\unrestrict test
-\if :use_roles
-\restrict test
-    ALTER TABLE public.vw OWNER TO yugabyte_test;
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$ALTER TABLE public.vw OWNER TO yugabyte_test;$yb$;
+  END IF;
+END
+$do$;
 
 --
 -- Data for Name: t; Type: TABLE DATA; Schema: public; Owner: yugabyte_test
@@ -294,45 +308,45 @@ CREATE INDEX NONCONCURRENTLY t_v_idx ON public.t USING lsm (v HASH) WITH (yb_pre
 -- Name: FUNCTION pg_stat_statements_reset(userid oid, dbid oid, queryid bigint); Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint) FROM PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint) FROM PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements_info; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --

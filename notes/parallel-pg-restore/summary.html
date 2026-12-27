@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Parallel YSQL backup restore</title>
+<meta name="author" content="Sanketh I">
+<meta name="description" content="pg_restore -j for YSQL backup restore on 2026.2: 2.9x faster schema restore on a multi-AZ cluster, how it works, what limits it, and how ysql_dump records dependencies">
+<meta name="tags" content="ysql, backup, restore, pg_restore, ysql_dump, parallel-restore, object-locks, 2026.2">
+<meta name="category" content="Report">
+<style>
+:root {
+  --bg: #ffffff;
+  --surface: #f6f7f9;
+  --surface-2: #eceef2;
+  --border: #d9dde3;
+  --text: #191919;
+  --text-2: #555b65;
+  --accent: #257de0;
+  --accent-soft: #e3eefb;
+  --warn: #b45309;
+  --warn-soft: #fdf0e1;
+  --ok: #15803d;
+  --code-bg: #f1f3f6;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #15171a;
+    --surface: #1d2024;
+    --surface-2: #262a30;
+    --border: #353a42;
+    --text: #efefef;
+    --text-2: #a3a9b3;
+    --accent: #338ced;
+    --accent-soft: #1c2c40;
+    --warn: #f0a24b;
+    --warn-soft: #3a2a17;
+    --ok: #4ade80;
+    --code-bg: #1f2328;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #15171a; --surface: #1d2024; --surface-2: #262a30; --border: #353a42;
+  --text: #efefef; --text-2: #a3a9b3; --accent: #338ced; --accent-soft: #1c2c40;
+  --warn: #f0a24b; --warn-soft: #3a2a17; --ok: #4ade80; --code-bg: #1f2328;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 16px/1.55 var(--sans);
+}
+main { max-width: 920px; margin: 0 auto; padding: 32px 16px 64px; }
+h1 { font-size: 1.85rem; line-height: 1.2; margin: 0 0 6px; }
+h2 { font-size: 1.3rem; margin: 40px 0 12px; padding-top: 8px; border-top: 1px solid var(--border); }
+h3 { font-size: 1.05rem; margin: 24px 0 8px; }
+p { margin: 8px 0; }
+a { color: var(--accent); }
+.sub { color: var(--text-2); margin: 0 0 20px; }
+.meta { color: var(--text-2); font-size: .875rem; }
+code, pre { font-family: var(--mono); font-size: .85rem; }
+code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+pre { background: var(--code-bg); padding: 12px 14px; border-radius: 8px; overflow-x: auto; line-height: 1.45; margin: 10px 0; }
+pre code { background: none; padding: 0; }
+ul { padding-left: 22px; margin: 8px 0; }
+li { margin: 4px 0; }
+li > ul { margin-top: 4px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; margin: 14px 0; }
+.callout { border-left: 4px solid var(--warn); background: var(--warn-soft); padding: 10px 14px; border-radius: 0 8px 8px 0; margin: 10px 0; }
+.callout.info { border-left-color: var(--accent); background: var(--accent-soft); }
+blockquote { margin: 8px 0; padding: 6px 12px; border-left: 3px solid var(--border); color: var(--text-2); font-style: italic; }
+table { border-collapse: collapse; width: 100%; font-size: .92rem; margin: 10px 0; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--text-2); font-weight: 600; font-size: .82rem; text-transform: uppercase; letter-spacing: .03em; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.table-wrap { overflow-x: auto; }
+
+/* Chart */
+.chart { margin: 8px 0 4px; }
+.bar-row { display: grid; grid-template-columns: 150px 1fr; align-items: center; gap: 10px; margin: 8px 0; }
+.bar-label { font-size: .9rem; color: var(--text-2); text-align: right; }
+.bar-track { position: relative; height: 26px; }
+.bar {
+  height: 100%; background: var(--accent); border-radius: 0 4px 4px 0;
+  min-width: 2px; cursor: default; position: relative;
+}
+.bar-row:hover .bar { filter: brightness(1.12); }
+.bar-value { position: absolute; top: 50%; transform: translateY(-50%); font-size: .85rem; color: var(--text); white-space: nowrap; padding-left: 8px; font-variant-numeric: tabular-nums; }
+.axis { display: grid; grid-template-columns: 150px 1fr; gap: 10px; font-size: .75rem; color: var(--text-2); }
+.axis-ticks { position: relative; height: 16px; border-top: 1px solid var(--border); }
+.axis-ticks span { position: absolute; transform: translateX(-50%); top: 2px; }
+.tip {
+  position: fixed; pointer-events: none; background: var(--text); color: var(--bg);
+  padding: 6px 9px; border-radius: 6px; font-size: .8rem; opacity: 0; transition: opacity .08s;
+  max-width: 260px; z-index: 10;
+}
+@media (max-width: 560px) {
+  .bar-row, .axis { grid-template-columns: 92px 1fr; }
+  .bar-label { font-size: .8rem; }
+}
+
+/* Lock timeline + diagrams */
+svg { max-width: 100%; height: auto; display: block; }
+svg text { font-family: var(--sans); fill: var(--text); }
+.svg-muted { fill: var(--text-2); }
+.diagram { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin: 12px 0; overflow-x: auto; }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: .82rem; color: var(--text-2); margin-top: 8px; }
+.legend i { display: inline-block; width: 14px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+
+/* Disclosure */
+details { border: 1px solid var(--border); border-radius: 10px; margin: 16px 0; background: var(--surface); }
+details > summary { cursor: pointer; padding: 14px 18px; font-weight: 600; list-style: none; }
+details > summary::-webkit-details-marker { display: none; }
+details > summary::before { content: "\25B8"; display: inline-block; margin-right: 8px; transition: transform .15s; color: var(--text-2); }
+details[open] > summary::before { transform: rotate(90deg); }
+details > .inner { padding: 0 18px 18px; }
+details .card { background: var(--bg); }
+
+/* TOC entry cards */
+.toc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; margin: 12px 0; }
+.entry { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: var(--bg); font-size: .85rem; }
+.entry .hdr { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.entry .id { font-family: var(--mono); color: var(--text-2); }
+.entry .desc { font-weight: 700; }
+.entry .sec { font-size: .72rem; text-transform: uppercase; letter-spacing: .04em; padding: 1px 6px; border-radius: 10px; background: var(--surface-2); color: var(--text-2); white-space: nowrap; }
+.entry .deps { margin-top: 6px; font-family: var(--mono); font-size: .78rem; }
+.entry .deps b { font-family: var(--sans); font-weight: 600; color: var(--text-2); }
+.entry .sched { margin-top: 6px; font-size: .78rem; }
+.tag-par { color: var(--ok); font-weight: 600; }
+.tag-bar { color: var(--warn); font-weight: 600; }
+.anatomy { display: grid; grid-template-columns: 170px 1fr; gap: 0; font-size: .88rem; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--bg); }
+.anatomy div { padding: 7px 10px; border-bottom: 1px solid var(--border); }
+.anatomy div:nth-last-child(-n+2) { border-bottom: none; }
+.anatomy .k { font-family: var(--mono); background: var(--surface-2); }
+@media (max-width: 560px) { .anatomy { grid-template-columns: 1fr; } .anatomy .k { border-bottom: none; } }
+footer { margin-top: 48px; color: var(--text-2); font-size: .85rem; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Parallel YSQL backup restore with <code>pg_restore -j</code></h1>
+<p class="sub">YugabyteDB 2026.2 prototype. Backup restore today replays a plain <code>ysql_dump --include-yb-metadata</code> script serially with <code>ysqlsh -f</code>. This work lets the same restore run as a parallel <code>pg_restore</code> of an archive.</p>
+<p class="meta">Branch <a href="https://github.com/iSignal/yugabyte-db/tree/parallel-pg-restore-2026.2">iSignal/yugabyte-db: parallel-pg-restore-2026.2</a> &middot; December 2026</p>
+
+<h2 id="result">Result</h2>
+<p>250-table schema-only restore (250 tables, 275 secondary indexes, 10 views, 5 materialized views, 20% bigserial keys) on a multi-AZ cluster: 3 nodes (master and tserver each), RF3, one node per zone, 4 ms round trip between zones. The restore runs on the master leader's node, as YBA runs it. Baseline is today's backup restore: serial <code>ysqlsh -f</code> of the plain YB-metadata dump.</p>
+
+<div class="card">
+  <div class="chart" id="chart" role="img" aria-label="Restore time at 4 ms RTT: serial 243.6 s, -j4 95.1 s, -j8 83.4 s, -j16 86.4 s">
+  </div>
+  <div class="axis"><div></div><div class="axis-ticks" id="ticks"></div></div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Restore</th><th class="num">Time</th><th class="num">Speedup</th><th class="num">Leader master CPU avg / peak</th></tr></thead>
+    <tbody>
+      <tr><td>Serial <code>ysqlsh -f</code> (today)</td><td class="num">243.6 s</td><td class="num">1x</td><td class="num">0.22 / 0.76 cores</td></tr>
+      <tr><td><code>pg_restore -j4</code></td><td class="num">95.1 s</td><td class="num">2.6x</td><td class="num">0.47 / 0.76 cores</td></tr>
+      <tr><td><code>pg_restore -j8</code></td><td class="num">83.4 s</td><td class="num">2.9x</td><td class="num">0.53 / 0.77 cores</td></tr>
+      <tr><td><code>pg_restore -j16</code></td><td class="num">86.4 s</td><td class="num">2.8x</td><td class="num">0.53 / 0.85 cores</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="meta">Serial and -j8: mean of 3 runs each (serial 242.8 / 243.4 / 244.7 s; -j8 83.0 / 82.7 / 84.4 s). -j4 and -j16: one run each. Fresh cluster per run, zone latency injected with tc-netem (measured RTT 4.04-4.06 ms), all nodes on one 4 vCPU host (31-37% idle during parallel runs). Every parallel result is identical to the serial result (schema dump compared). The leader master stays under 0.9 cores.</p>
+</div>
+
+<h2 id="how">How</h2>
+<p>Parallelism follows <code>pg_restore</code>: workers take an archive entry once everything it depends on has finished, and index builds run in parallel after the tables. Two main changes make that work for YSQL backup restore:</p>
+
+<div class="card">
+<h3 style="margin-top:0">1. Run CREATE TABLE and other relation DDL in parallel, unlike upstream</h3>
+<p>Tables, views, materialized views, sequences and column defaults run in parallel. Each still waits for the dependencies recorded in the archive. Every other schema item (types, functions, domains) runs alone, as a barrier.</p>
+<ul>
+  <li>Upstream <code>pg_restore</code> runs all pre-data (schema DDL) serially before it forks workers. The reason: <code>pg_dump</code>'s dependency information for schema objects is not trusted to be complete, and parallel schema creation is not a priority upstream, whose parallelism targets data loading and index builds.
+    <ul>
+      <li>Tom Lane: <q>We don't run restore operations in parallel during the pre-data phase, mainly because we lack faith that the dependencies are really completely represented for those objects (particularly in older archives).</q> (<a href="https://www.postgresql.org/message-id/2751.1535928132@sss.pgh.pa.us">pgsql-hackers, 2018</a>)</li>
+      <li>Missing dependencies have caused ordering bugs even in the parallel phases: <q>we lack dependencies that would guarantee the restore order</q> (<a href="https://www.postgresql.org/message-id/3170626.1594842723@sss.pgh.pa.us">pgsql-hackers, 2020</a>).</li>
+      <li>The upstream code comment: running the early items in one connection is fast enough, and old <code>pg_dump</code> versions did not show all pre-data dependencies (<a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/bin/pg_dump/pg_backup_archiver.c#L4437">restore_toc_entries_prefork</a>).</li>
+    </ul>
+  </li>
+  <li class="callout" style="list-style:none;margin-left:-22px">So parallel relation DDL relies on dependency information that upstream does not rely on, and <strong>may have correctness issues not yet found</strong>. Tests cover inheritance (parents listed in opposite order), partitions, row types, casts, typed tables, views on views, materialized views, colocated databases and tablegroups. A missing dependency would show as a restore error or as a difference from the serial restore.</li>
+</ul>
+</div>
+
+<div class="card">
+<h3 style="margin-top:0">2. Convert the psql meta-commands of YB restore to PL/pgSQL</h3>
+<p><code>--include-yb-metadata</code> output decided owners, grants, policies, role settings, tablespaces and role checks with psql meta-commands (<code>\if</code>, <code>\gset</code>, <code>\echo</code>). <code>pg_restore</code> sends each entry to the server and cannot run them, so the option was limited to plain format. They are now DO blocks the server evaluates:</p>
+<pre><code>DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'r_own') THEN
+      EXECUTE $yb$ALTER TABLE app.orders OWNER TO r_own;$yb$;
+    ELSE
+      RAISE WARNING '%', $yb$Skipping owner privilege due to missing role: r_own$yb$;
+    END IF;
+  END IF;
+END
+$do$;</code></pre>
+<ul>
+  <li>Restore options become settings (<code>yb_restore.use_roles</code>, <code>yb_restore.use_tablespaces</code>, for example through <code>PGOPTIONS</code>). A plain script still maps the psql variables <code>-v use_roles=...</code> onto them, so existing callers keep working.</li>
+  <li><code>--include-yb-metadata</code> now works with custom and directory format. A <code>YB RESTORE OPTIONS</code> archive entry (SQL comments only, no format version bump) tells <code>pg_restore</code> the YB options that the archiver applies at print time: YB session settings, owner role checks, owner renaming.</li>
+  <li>The old and new plain dumps restore identically with <code>ysqlsh</code> for 10 option combinations, and serial replay takes the same time (within 0.3%).</li>
+</ul>
+</div>
+
+<h3>Plus correctness fixes for parallel DDL</h3>
+<p>Each was found by restoring the same dump serially and in parallel and comparing the results:</p>
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Failure</th><th>Cause</th><th>Fix</th></tr></thead>
+  <tbody>
+    <tr><td>Concurrent CREATE TABLE in a colocated database: serialization errors</td><td>In restore mode the server created a missing tablegroup without the lock the normal path takes; workers each created it.</td><td>Take the tablegroup creation lock in the restore path (server).</td></tr>
+    <tr><td>Two CREATE INDEX on one table: serialization error</td><td>Non-concurrent builds took compatible ShareLocks.</td><td>Non-concurrent build takes ShareRowExclusiveLock (server).</td></tr>
+    <tr><td>DO blocks cut apart</td><td>pg_restore sends some entries one statement at a time; its splitter did not know dollar quotes.</td><td>Dollar-quote aware splitter.</td></tr>
+    <tr><td><code>permission denied for schema</code></td><td>A table's grant by a non-owner grantor ran before the schema's grant of USAGE; the archive records no edge between them (same gap upstream).</td><td>All schema grants run before all other grants, in their own pass.</td></tr>
+  </tbody>
+</table>
+</div>
+<p>Verification: serial and <code>-j8</code> restores identical (schema, role settings, database ACL, every relation's oid, relfilenode and colocation id, skip messages) for default, role checks, roles off, <code>--rename-owner</code>, colocated database and a role missing on the target. See <a href="design.md">design.md</a> for the full list of tests.</p>
+
+<h2 id="bottleneck">Current bottleneck</h2>
+<p>Going from 8 to 16 workers gains nothing (83.4 s vs 86.4 s). Each database has one catalog version row, and almost every restore statement (CREATE TABLE, ALTER ... OWNER, CREATE INDEX) increments it. To keep those increments from conflicting, a DDL takes a global <code>ExclusiveLock</code> on <code>pg_yb_catalog_version</code> and holds it until its object locks are released, after commit, the DDL status report, DDL verification and the lock release protocol:</p>
+
+<div class="diagram">
+<svg viewBox="0 0 860 190" role="img" aria-label="Three workers: each finishes its DDL work in parallel, then waits for the catalog version lock; only one holds it at a time, through commit, report, verify and release.">
+  <text x="10" y="22" font-size="13" font-weight="600">worker A</text>
+  <text x="10" y="82" font-size="13" font-weight="600">worker B</text>
+  <text x="10" y="142" font-size="13" font-weight="600">worker C</text>
+  <!-- A -->
+  <rect x="90" y="8" width="150" height="22" rx="4" fill="var(--surface-2)" stroke="var(--border)"/>
+  <text x="165" y="23" font-size="12" text-anchor="middle">DDL work</text>
+  <rect x="242" y="8" width="210" height="22" rx="4" fill="var(--warn)"/>
+  <text x="347" y="23" font-size="12" text-anchor="middle" style="fill:var(--bg)">holds lock: commit, report, verify, release</text>
+  <!-- B -->
+  <rect x="90" y="68" width="160" height="22" rx="4" fill="var(--surface-2)" stroke="var(--border)"/>
+  <text x="170" y="83" font-size="12" text-anchor="middle">DDL work</text>
+  <rect x="252" y="68" width="200" height="22" rx="4" fill="none" stroke="var(--warn)" stroke-dasharray="4 3"/>
+  <text x="352" y="83" font-size="12" text-anchor="middle" class="svg-muted">waits for the lock</text>
+  <rect x="454" y="68" width="210" height="22" rx="4" fill="var(--warn)"/>
+  <text x="559" y="83" font-size="12" text-anchor="middle" style="fill:var(--bg)">holds lock</text>
+  <!-- C -->
+  <rect x="90" y="128" width="170" height="22" rx="4" fill="var(--surface-2)" stroke="var(--border)"/>
+  <text x="175" y="143" font-size="12" text-anchor="middle">DDL work</text>
+  <rect x="262" y="128" width="402" height="22" rx="4" fill="none" stroke="var(--warn)" stroke-dasharray="4 3"/>
+  <text x="463" y="143" font-size="12" text-anchor="middle" class="svg-muted">waits for the lock</text>
+  <rect x="666" y="128" width="180" height="22" rx="4" fill="var(--warn)"/>
+  <text x="756" y="143" font-size="12" text-anchor="middle" style="fill:var(--bg)">holds lock</text>
+  <text x="90" y="182" font-size="11.5" class="svg-muted">The DDL work overlaps; the lock-holding tails run one at a time across the cluster (all databases, all tservers).</text>
+</svg>
+</div>
+
+<ul>
+  <li>Inter-zone latency adds about 19 round trips per DDL to serial replay (+74 s over the same cluster without latency), but only about 7 per DDL to <code>-j8</code> (+28 s). Those 7 are inside the lock-holding tail: commit replication, the DDL status report, and the release protocol (two master persists plus fan-out to every tserver). The other round trips overlap across workers.</li>
+  <li>The tail is therefore about 87 ms per DDL at 4 ms RTT (83.4 s for about 960 DDLs), which caps the cluster at about <strong>11-12 DDL/s</strong>; serial replay does about <strong>4 DDL/s</strong> (~254 ms per DDL). That is the ~3x ceiling, and why latency does not raise the multiple: it lengthens the serialized tail in proportion.</li>
+  <li>Evidence from profiling: the workers stay busy (15-16 items running most of the time at -j16); the host is not CPU-bound; ASH shows waits for global locks on the master growing with workers; the master's lock manager shows waiters on one object only, <code>pg_yb_catalog_version</code>; dropping the lock (throwaway test) gives serialization failures on the version row; per-DDL timing shows the global lock release as the largest part of the tail.</li>
+</ul>
+<div class="callout info"><strong>Next step:</strong> replace the object lock with a row lock on the catalog version row that is released at commit. The row lives in the master's sys catalog tablet, which has no wait queue today (a concurrent writer fails instead of waiting), so this needs wait queues on the master.</div>
+
+<h2 id="code">Code</h2>
+<p>All on <a href="https://github.com/iSignal/yugabyte-db/tree/parallel-pg-restore-2026.2">parallel-pg-restore-2026.2</a>, based on <code>2026.2</code>. Whole change: <a href="https://github.com/yugabyte/yugabyte-db/compare/2026.2...iSignal:yugabyte-db:parallel-pg-restore-2026.2">compare with 2026.2</a>.</p>
+<div class="table-wrap">
+<table>
+  <thead><tr><th>What</th><th>Where</th></tr></thead>
+  <tbody>
+    <tr><td>Server-evaluated guard (DO block) generator</td><td><a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/bin/pg_dump/dumputils.c#L1259">dumputils.c: ybAppendGuardedSql</a></td></tr>
+    <tr><td>Server-side role checks</td><td><a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/bin/pg_dump/dumputils.c#L465">dumputils.c: YBWwrapInRoleChecks</a></td></tr>
+    <tr><td>Per-grantee guarded ACLs</td><td><a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/bin/pg_dump/pg_dump.c#L15858">pg_dump.c: dumpACL</a></td></tr>
+    <tr><td>YB RESTORE OPTIONS entry (dump side)</td><td><a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/bin/pg_dump/pg_dump.c#L20846">pg_dump.c: ybDumpRestoreOptions</a></td></tr>
+    <tr><td>YB RESTORE OPTIONS entry (restore side)</td><td><a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/bin/pg_dump/pg_backup_archiver.c#L5677">pg_backup_archiver.c: ybApplyRestoreOptions</a></td></tr>
+    <tr><td>psql-variable bridge in plain scripts</td><td><a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/bin/pg_dump/pg_backup_archiver.c#L3395">pg_backup_archiver.c: _doSetFixedOutputState</a></td></tr>
+    <tr><td>Parallel relation DDL, barriers</td><td><a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/bin/pg_dump/pg_backup_archiver.c#L5498">YbIsRelationPreDataItem</a>, <a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/bin/pg_dump/pg_backup_archiver.c#L5545">YbDeferPreDataItem</a>, <a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/bin/pg_dump/pg_backup_archiver.c#L5611">YbSetTableLockDeps</a></td></tr>
+    <tr><td>Non-concurrent index builds in restore</td><td><a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/bin/pg_dump/pg_backup_archiver.c#L5459">YbUseNonconcurrentIndexBuilds</a></td></tr>
+    <tr><td>Schema grants first</td><td><a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/bin/pg_dump/pg_backup_archiver.c#L3324">_tocEntryRestorePass</a></td></tr>
+    <tr><td>Dollar-quote aware statement splitter</td><td><a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/bin/pg_dump/pg_backup_db.c#L597">pg_backup_db.c: ybScanDollarQuote</a></td></tr>
+    <tr><td>Tablegroup creation lock (server)</td><td><a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/backend/commands/yb_tablegroup.c#L433">yb_tablegroup.c: YbLockPreservedTablegroupCreation</a></td></tr>
+    <tr><td>CREATE INDEX lock (server)</td><td><a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/backend/commands/indexcmds.c#L893">indexcmds.c</a></td></tr>
+    <tr><td>Archive has no meta-commands (test)</td><td><a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/java/yb-pgsql/src/test/java/org/yb/pgsql/TestYsqlDump.java#L680">TestYsqlDump: ysqlDumpYbMetadataArchiveHasNoMetaCommands</a></td></tr>
+    <tr><td>The bottleneck lock (unchanged)</td><td><a href="https://github.com/iSignal/yugabyte-db/blob/c1e418817c57047a8df992e5b069168ff39e0b47/src/postgres/src/backend/catalog/yb_catalog/yb_catalog_version.c#L525">yb_catalog_version.c</a></td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="internals">Under the hood</h2>
+<details>
+<summary>How ysql_dump turns a schema into archive (TOC) entries, how dependencies are recorded, and how restore uses them</summary>
+<div class="inner">
+
+<h3>1. Example schema</h3>
+<pre><code>CREATE SCHEMA app;
+CREATE TABLE app.orders (id bigserial PRIMARY KEY, cust int);
+CREATE TABLE app.items  (order_id bigint REFERENCES app.orders (id), sku text);
+CREATE INDEX items_sku ON app.items (sku);
+CREATE VIEW app.big_orders AS SELECT id FROM app.orders WHERE cust > 100;
+GRANT SELECT ON app.orders TO analyst;</code></pre>
+
+<h3>2. What a TOC entry holds</h3>
+<p>The dump writes one entry per object. The archive's table of contents (TOC) is the list of entries in a valid restore order.</p>
+<div class="anatomy">
+  <div class="k">dumpId</div><div>Number of the entry in this archive; dependencies refer to it.</div>
+  <div class="k">desc, tag, namespace</div><div>Object kind (<code>TABLE</code>, <code>INDEX</code>, <code>ACL</code>, ...), name, schema.</div>
+  <div class="k">section</div><div><code>pre-data</code> (schema), <code>data</code>, <code>post-data</code> (indexes, constraints, triggers). ACLs run in a pass after everything else.</div>
+  <div class="k">owner</div><div>Owner role. The <code>ALTER ... OWNER TO</code> statement is generated from it when the entry is printed (guarded by a DO block in YB-metadata mode).</div>
+  <div class="k">defn</div><div>The SQL. In YB-metadata mode a TABLE entry starts with OID setters (<code>binary_upgrade_set_next_*</code>), which must stay in the same entry as the CREATE they apply to.</div>
+  <div class="k">dependencies</div><div>dumpIds this entry must wait for.</div>
+</div>
+
+<h3>3. How dependencies are found</h3>
+<ul>
+  <li>From the catalog: <code>ysql_dump</code> reads <code>pg_depend</code> and turns each row into an edge between dumped objects (the view selects from <code>app.orders</code>, so the view entry depends on the table entry).</li>
+  <li>A few edges are added by hand where <code>pg_depend</code> has nothing usable (an ACL depends on its object; a column default depends on its table and sequence).</li>
+  <li>Objects are sorted by type and name, then topologically by the edges. A cycle is broken by splitting an object (a self-referencing view is first created as a table, then turned into a view by a later rule).</li>
+</ul>
+
+<h3>4. The entries for the example</h3>
+<p class="meta">dumpIds are illustrative. Arrows in the next diagram follow the <b>deps</b> lists.</p>
+<div class="toc-grid">
+  <div class="entry"><div class="hdr"><span><span class="id">#5</span> <span class="desc">SCHEMA</span> app</span><span class="sec">pre-data</span></div><div class="deps"><b>deps</b> &mdash;</div><div class="sched tag-bar">barrier</div></div>
+  <div class="entry"><div class="hdr"><span><span class="id">#210</span> <span class="desc">TABLE</span> orders</span><span class="sec">pre-data</span></div><div class="deps"><b>deps</b> 5</div><div class="sched tag-par">parallel</div></div>
+  <div class="entry"><div class="hdr"><span><span class="id">#211</span> <span class="desc">SEQUENCE</span> orders_id_seq</span><span class="sec">pre-data</span></div><div class="deps"><b>deps</b> 5</div><div class="sched tag-par">parallel</div></div>
+  <div class="entry"><div class="hdr"><span><span class="id">#212</span> <span class="desc">SEQUENCE OWNED BY</span></span><span class="sec">pre-data</span></div><div class="deps"><b>deps</b> 210, 211</div><div class="sched tag-par">parallel</div></div>
+  <div class="entry"><div class="hdr"><span><span class="id">#213</span> <span class="desc">DEFAULT</span> orders.id</span><span class="sec">pre-data</span></div><div class="deps"><b>deps</b> 210, 211, 212</div><div class="sched tag-par">parallel</div></div>
+  <div class="entry"><div class="hdr"><span><span class="id">#220</span> <span class="desc">TABLE</span> items</span><span class="sec">pre-data</span></div><div class="deps"><b>deps</b> 5</div><div class="sched tag-par">parallel</div></div>
+  <div class="entry"><div class="hdr"><span><span class="id">#230</span> <span class="desc">VIEW</span> big_orders</span><span class="sec">pre-data</span></div><div class="deps"><b>deps</b> 5, 210</div><div class="sched tag-par">parallel</div></div>
+  <div class="entry"><div class="hdr"><span><span class="id">#400</span> <span class="desc">INDEX</span> items_sku</span><span class="sec">post-data</span></div><div class="deps"><b>deps</b> 220</div><div class="sched">parallel (upstream too)</div></div>
+  <div class="entry"><div class="hdr"><span><span class="id">#401</span> <span class="desc">FK CONSTRAINT</span> items_order_id_fkey</span><span class="sec">post-data</span></div><div class="deps"><b>deps</b> 220, 210</div><div class="sched">parallel (upstream too)</div></div>
+  <div class="entry"><div class="hdr"><span><span class="id">#500</span> <span class="desc">ACL</span> TABLE orders</span><span class="sec">ACL pass</span></div><div class="deps"><b>deps</b> 210 <span class="tag-par">after all schema ACLs</span></div><div class="sched">parallel (upstream too)</div></div>
+  <div class="entry"><div class="hdr"><span><span class="id">#4</span> <span class="desc">YB RESTORE OPTIONS</span></span><span class="sec">special</span></div><div class="deps"><b>deps</b> &mdash;</div><div class="sched">read by pg_restore, never run</div></div>
+</div>
+<p class="meta">In YB the primary key is part of CREATE TABLE (a YB table needs its key at creation), so there is no separate PRIMARY KEY constraint entry as in upstream.</p>
+
+<div class="diagram">
+<svg viewBox="0 0 860 300" role="img" aria-label="Dependency graph of the example entries">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-2)"/>
+    </marker>
+  </defs>
+  <!-- column headers -->
+  <text x="20" y="20" font-size="12" class="svg-muted">pre-data</text>
+  <text x="560" y="20" font-size="12" class="svg-muted">post-data</text>
+  <text x="740" y="20" font-size="12" class="svg-muted">ACL pass</text>
+  <!-- nodes -->
+  <g font-size="12">
+    <rect x="20" y="130" width="110" height="34" rx="6" fill="var(--warn-soft)" stroke="var(--warn)"/><text x="75" y="151" text-anchor="middle">#5 SCHEMA</text>
+    <rect x="190" y="40" width="130" height="34" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="255" y="61" text-anchor="middle">#210 TABLE orders</text>
+    <rect x="190" y="110" width="130" height="34" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="255" y="131" text-anchor="middle">#211 SEQUENCE</text>
+    <rect x="190" y="200" width="130" height="34" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="255" y="221" text-anchor="middle">#220 TABLE items</text>
+    <rect x="380" y="30" width="140" height="34" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="450" y="51" text-anchor="middle">#230 VIEW</text>
+    <rect x="380" y="90" width="140" height="34" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="450" y="111" text-anchor="middle">#212 OWNED BY</text>
+    <rect x="380" y="150" width="140" height="34" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="450" y="171" text-anchor="middle">#213 DEFAULT</text>
+    <rect x="560" y="200" width="150" height="34" rx="6" fill="var(--surface-2)" stroke="var(--border)"/><text x="635" y="221" text-anchor="middle">#400 INDEX items_sku</text>
+    <rect x="560" y="250" width="150" height="34" rx="6" fill="var(--surface-2)" stroke="var(--border)"/><text x="635" y="271" text-anchor="middle">#401 FK items&#8594;orders</text>
+    <rect x="740" y="40" width="110" height="34" rx="6" fill="var(--surface-2)" stroke="var(--border)"/><text x="795" y="61" text-anchor="middle">#500 ACL</text>
+  </g>
+  <!-- edges: from dependent to dependency (arrow points at what it waits for) -->
+  <g stroke="var(--text-2)" stroke-width="1.3" fill="none" marker-end="url(#arr)">
+    <path d="M190,57 C150,57 150,140 131,145"/>
+    <path d="M190,127 L131,143"/>
+    <path d="M190,217 C150,217 150,155 131,152"/>
+    <path d="M380,47 L321,55"/>
+    <path d="M380,103 C350,95 340,70 321,62"/>
+    <path d="M380,110 L321,125"/>
+    <path d="M380,163 C350,150 340,75 321,68"/>
+    <path d="M380,170 L321,135"/>
+    <path d="M450,150 L450,125"/>
+    <path d="M560,217 L321,217"/>
+    <path d="M560,265 C420,265 400,230 321,224"/>
+    <path d="M560,262 C470,240 360,100 321,70"/>
+    <path d="M740,57 C620,57 420,20 321,50"/>
+  </g>
+</svg>
+<div class="legend"><span><i style="background:var(--accent-soft);border:1px solid var(--accent)"></i>relation DDL, defaults: parallel (YB)</span><span><i style="background:var(--warn-soft);border:1px solid var(--warn)"></i>other pre-data: barrier</span><span><i style="background:var(--surface-2);border:1px solid var(--border)"></i>post-data / ACL: parallel upstream too</span><span>Arrow: waits for</span></div>
+</div>
+
+<h3>5. How restore schedules them</h3>
+<ul>
+  <li><b>Serial</b> (<code>ysqlsh -f</code>, <code>pg_restore -j1</code>): ignores the lists and runs the entries in file order, which is already a valid order.</li>
+  <li><b>Parallel</b> (<code>pg_restore -jN</code>): a worker takes an entry only when every entry in its deps list has finished. Two adjustments: a post-data item that depends on a table waits for that table's data, and post-data items that take an exclusive lock on the same table do not run at the same time (CREATE INDEX is exempt).</li>
+</ul>
+
+<div class="diagram">
+<svg viewBox="0 0 860 210" role="img" aria-label="Schedules: upstream runs all pre-data serially in the parent; YB runs relation DDL in parallel with barriers for other pre-data items">
+  <text x="10" y="20" font-size="13" font-weight="600">upstream -j</text>
+  <g font-size="11">
+    <rect x="110" y="8" width="56" height="22" rx="3" fill="var(--warn-soft)" stroke="var(--warn)"/><text x="138" y="23" text-anchor="middle">SCHEMA</text>
+    <rect x="168" y="8" width="56" height="22" rx="3" fill="var(--warn-soft)" stroke="var(--warn)"/><text x="196" y="23" text-anchor="middle">orders</text>
+    <rect x="226" y="8" width="56" height="22" rx="3" fill="var(--warn-soft)" stroke="var(--warn)"/><text x="254" y="23" text-anchor="middle">seq</text>
+    <rect x="284" y="8" width="56" height="22" rx="3" fill="var(--warn-soft)" stroke="var(--warn)"/><text x="312" y="23" text-anchor="middle">owned</text>
+    <rect x="342" y="8" width="56" height="22" rx="3" fill="var(--warn-soft)" stroke="var(--warn)"/><text x="370" y="23" text-anchor="middle">default</text>
+    <rect x="400" y="8" width="56" height="22" rx="3" fill="var(--warn-soft)" stroke="var(--warn)"/><text x="428" y="23" text-anchor="middle">items</text>
+    <rect x="458" y="8" width="56" height="22" rx="3" fill="var(--warn-soft)" stroke="var(--warn)"/><text x="486" y="23" text-anchor="middle">view</text>
+    <rect x="520" y="8" width="70" height="22" rx="3" fill="var(--surface-2)" stroke="var(--border)"/><text x="555" y="23" text-anchor="middle">index</text>
+    <rect x="520" y="34" width="70" height="22" rx="3" fill="var(--surface-2)" stroke="var(--border)"/><text x="555" y="49" text-anchor="middle">FK</text>
+    <rect x="594" y="8" width="56" height="22" rx="3" fill="var(--surface-2)" stroke="var(--border)"/><text x="622" y="23" text-anchor="middle">ACL</text>
+  </g>
+  <text x="110" y="74" font-size="11" class="svg-muted">all pre-data serial in one connection, then workers</text>
+
+  <text x="10" y="112" font-size="13" font-weight="600">YB -j</text>
+  <g font-size="11">
+    <rect x="110" y="100" width="56" height="22" rx="3" fill="var(--warn-soft)" stroke="var(--warn)"/><text x="138" y="115" text-anchor="middle">SCHEMA</text>
+    <rect x="168" y="100" width="56" height="22" rx="3" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="196" y="115" text-anchor="middle">orders</text>
+    <rect x="168" y="126" width="56" height="22" rx="3" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="196" y="141" text-anchor="middle">seq</text>
+    <rect x="168" y="152" width="56" height="22" rx="3" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="196" y="167" text-anchor="middle">items</text>
+    <rect x="226" y="100" width="56" height="22" rx="3" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="254" y="115" text-anchor="middle">view</text>
+    <rect x="226" y="126" width="56" height="22" rx="3" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="254" y="141" text-anchor="middle">owned</text>
+    <rect x="286" y="100" width="56" height="22" rx="3" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="314" y="115" text-anchor="middle">default</text>
+    <rect x="346" y="100" width="70" height="22" rx="3" fill="var(--surface-2)" stroke="var(--border)"/><text x="381" y="115" text-anchor="middle">index</text>
+    <rect x="346" y="126" width="70" height="22" rx="3" fill="var(--surface-2)" stroke="var(--border)"/><text x="381" y="141" text-anchor="middle">FK</text>
+    <rect x="420" y="100" width="56" height="22" rx="3" fill="var(--surface-2)" stroke="var(--border)"/><text x="448" y="115" text-anchor="middle">ACL</text>
+  </g>
+  <text x="110" y="198" font-size="11" class="svg-muted">relation DDL and defaults in parallel once their deps finish; other pre-data items run alone (barriers)</text>
+</svg>
+</div>
+<div class="callout info">A worker runs each entry on its own connection, so an entry must not rely on session state left by another entry (an OID setter, a <code>SET</code>). An audit of <code>ysql_dump</code> found every setter in the same entry as the statement that consumes it.</div>
+</div>
+</details>
+
+<h2 id="sources">Sources</h2>
+<ul>
+  <li><a href="https://www.postgresql.org/message-id/2751.1535928132@sss.pgh.pa.us">Tom Lane, "Re: pg_dump --load-via-partition-root vs. parallel restore", pgsql-hackers, 2018-09-02</a></li>
+  <li><a href="https://www.postgresql.org/message-id/3170626.1594842723@sss.pgh.pa.us">Tom Lane, "Dependencies for partitioned indexes are still a mess", pgsql-hackers, 2020-07-15</a></li>
+  <li><a href="https://www.postgresql.org/message-id/20200706050129.GW4107@telsasoft.com">"tuple concurrently updated" in pg_restore --jobs (ACLs restored in parallel), pgsql-hackers, 2020</a></li>
+  <li><a href="https://www.postgresql.org/docs/current/app-pgrestore.html">PostgreSQL documentation: pg_restore</a></li>
+</ul>
+
+<footer>Measurements: 3 nodes, RF3, one per zone, 4 ms RTT between zones (tc-netem), restore on the master leader's node, schema-only, fresh cluster per run, one 4 vCPU host. Measured on an early 2026.2 build of this change (0ffe36809c1), before column defaults ran in parallel. Not yet reviewed.</footer>
+</main>
+<div class="tip" id="tip"></div>
+<script>
+(function () {
+  var data = [
+    { label: "serial ysqlsh -f", t: 243.6, x: "1x" },
+    { label: "pg_restore -j4", t: 95.1, x: "2.6x" },
+    { label: "pg_restore -j8", t: 83.4, x: "2.9x" },
+    { label: "pg_restore -j16", t: 86.4, x: "2.8x" }
+  ];
+  var max = 250, chart = document.getElementById("chart"), tip = document.getElementById("tip");
+  data.forEach(function (d) {
+    var row = document.createElement("div"); row.className = "bar-row";
+    row.innerHTML = '<div class="bar-label">' + d.label + '</div>' +
+      '<div class="bar-track"><div class="bar" style="width:' + (100 * d.t / max) + '%"></div>' +
+      '<span class="bar-value" style="left:' + (100 * d.t / max) + '%">' + d.t + ' s &middot; ' + d.x + '</span></div>';
+    row.addEventListener("mousemove", function (e) {
+      tip.textContent = d.label + ": " + d.t + " s, " + d.x + " vs serial";
+      tip.style.left = (e.clientX + 12) + "px"; tip.style.top = (e.clientY + 12) + "px"; tip.style.opacity = 1;
+    });
+    row.addEventListener("mouseleave", function () { tip.style.opacity = 0; });
+    chart.appendChild(row);
+  });
+  var ticks = document.getElementById("ticks");
+  [0, 50, 100, 150, 200, 250].forEach(function (v) {
+    var s = document.createElement("span"); s.style.left = (100 * v / max) + "%"; s.textContent = v + " s";
+    ticks.appendChild(s);
+  });
+})();
+</script>
+</body>
+</html>
