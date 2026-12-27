@@ -4204,30 +4204,6 @@ class PgClientSession::Impl {
     return Status::OK();
   }
 
-  void ProcessReadTimeManipulation(
-      ReadTimeManipulation manipulation, uint64_t read_time_serial_no) {
-    VLOG_WITH_PREFIX(2) << "ProcessReadTimeManipulation: " << manipulation
-                        << ", read_time_serial_no: " << read_time_serial_no
-                        << ", read_time_serial_no_: " << read_time_serial_no_;
-
-    switch (manipulation) {
-      case ReadTimeManipulation::ENSURE_READ_TIME_IS_SET:
-        // The new read time is picked after UpdateReadPointForXClusterConsistentReads, so that on
-        // an xCluster target it is the safe time, not a current time that a safe time which has
-        // stopped advancing never reaches (#37675).
-        if (read_time_serial_no_ != read_time_serial_no) {
-          Session(PgClientSessionKind::kPlain)->ResetReadPoint();
-        }
-        return;
-      case ReadTimeManipulation::NONE:
-        return;
-      case ReadTimeManipulation::ReadTimeManipulation_INT_MIN_SENTINEL_DO_NOT_USE_:
-      case ReadTimeManipulation::ReadTimeManipulation_INT_MAX_SENTINEL_DO_NOT_USE_:
-        break;
-    }
-    FATAL_INVALID_ENUM_VALUE(ReadTimeManipulation, manipulation);
-  }
-
   template <class OptionsPB>
   Status UpdateReadPointForXClusterConsistentReads(
       const OptionsPB& options, const CoarseTimePoint& deadline,
@@ -4444,9 +4420,9 @@ class PgClientSession::Impl {
         RSTATUS_DCHECK(
             !read_time_options.defer_read_point(), IllegalState,
             "Cannot manipulate read time when read point needs to be deferred.");
-        ProcessReadTimeManipulation(
-            read_time_options.read_time_manipulation(), read_time_serial_no);
-      } else if (has_follower_staleness) {
+      }
+
+      if (has_follower_staleness) {
         auto& read_point = *session.read_point();
         if (read_time_serial_no_ != read_time_serial_no) {
           SetFollowerReadTime(read_point, read_time_options.follower_read_staleness_ms().value());
@@ -4520,6 +4496,8 @@ class PgClientSession::Impl {
         VLOG_WITH_PREFIX(2) << "Clamping read time to " << session.read_point()->GetReadTime();
       }
 
+      // After UpdateReadPointForXClusterConsistentReads, so that on an xCluster target the new read
+      // time is the safe time. A stopped safe time never reaches the current time (#37675).
       if (read_time_options.read_time_manipulation() ==
               ReadTimeManipulation::ENSURE_READ_TIME_IS_SET &&
           !session.read_point()->GetReadTime()) {

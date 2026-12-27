@@ -83,6 +83,7 @@ DECLARE_int32(ysql_client_read_write_timeout_ms);
 DECLARE_uint64(post_split_compaction_input_size_threshold_bytes);
 DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_uint64(transaction_resend_applying_interval_usec);
+DECLARE_bool(yb_enable_read_committed_isolation);
 DECLARE_uint32(xcluster_consistent_wal_safe_time_frequency_ms);
 
 using namespace std::chrono_literals;
@@ -1689,6 +1690,8 @@ TEST_F(XClusterDBScopedTest, VerifyXClusterSliceReportsTryAgainWhenTargetIsBehin
 // "now", ahead of the frozen safe time, and then wait for the safe time to reach it, which never
 // happens while the source is down.
 TEST_F(XClusterDBScopedTest, ParallelQueryOnTargetWhileSourceIsDown) {
+  // Release builds map READ COMMITTED to REPEATABLE READ by default.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_read_committed_isolation) = true;
   // Bounds the wait of a read that is stuck behind the safe time, so the unfixed code fails here
   // instead of at the 600 s default.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_client_read_write_timeout_ms) =
