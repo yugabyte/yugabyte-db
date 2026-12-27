@@ -13,6 +13,7 @@
 package org.yb.pgsql;
 
 import static org.yb.AssertionWrappers.assertEquals;
+import static org.yb.AssertionWrappers.assertNotEquals;
 import static org.yb.AssertionWrappers.assertTrue;
 
 import com.google.common.net.HostAndPort;
@@ -20,6 +21,7 @@ import java.net.InetSocketAddress;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -273,6 +275,60 @@ public class TestPgSubscriptionDdlReplicationMultiNode
     }
     assertTrue("the killer failed: " + errors, errors.isEmpty());
     assertTrue("no walsender was killed", kills.get() > 0);
+    checkAllReplayedOnce();
+  }
+
+  /** Host of the node that sends the changes, or null. */
+  private String walsenderHost() throws Exception {
+    for (String host : liveHosts()) {
+      try (Connection conn = hostConn(host, PUB_DB)) {
+        if (scalar(conn, "SELECT 1 FROM pg_stat_activity WHERE backend_type = 'walsender' "
+                         + "AND datname = '" + PUB_DB + "' LIMIT 1") != null) {
+          return host;
+        }
+      } catch (SQLException e) {
+        LOG.info("{} not reachable while polling: {}", host, e.getMessage());
+      }
+    }
+    return null;
+  }
+
+  /** The node that sends the changes dies, and the worker on another node connects elsewhere. */
+  @Test
+  public void testPublisherNodeKilled() throws Exception {
+    execOnBoth("CREATE TABLE t (id INT PRIMARY KEY)");
+    subscribeThroughAllNodes();
+    List<InetSocketAddress> nodes = new ArrayList<>(miniCluster.getPostgresContactPoints());
+    // The worker takes the first host that answers, and may move when the connection changes.
+    for (int i = 0; i < 10 && streamingHost().equals(walsenderHost()); i++) {
+      Collections.rotate(nodes, 1);
+      List<String> hosts = new ArrayList<>();
+      List<String> ports = new ArrayList<>();
+      for (InetSocketAddress p : nodes) {
+        hosts.add(p.getHostName());
+        ports.add(String.valueOf(p.getPort()));
+      }
+      exec(subConn, String.format(
+          "ALTER SUBSCRIPTION %s CONNECTION 'host=%s port=%s dbname=%s user=%s'", SUB_NAME,
+          String.join(",", hosts), String.join(",", ports), PUB_DB, TEST_PG_USER));
+      waitForCatchup();
+      TestUtils.waitFor(() -> streamingHost() != null && walsenderHost() != null, TIMEOUT_MS,
+                        POLL_INTERVAL_MS);
+    }
+    String victim = walsenderHost();
+    assertNotEquals("the walsender is on the worker's node", streamingHost(), victim);
+    moveConnectionsAwayFrom(victim);
+    runWithFault(() -> {
+      for (HostAndPort hp : new ArrayList<>(miniCluster.getTabletServers().keySet())) {
+        if (hp.getHost().equals(victim)) {
+          miniCluster.killTabletServerOnHostPort(hp);
+        }
+      }
+    });
+    TestUtils.waitFor(() -> {
+      String host = walsenderHost();
+      return host != null && !host.equals(victim);
+    }, FAILOVER_TIMEOUT_MS, POLL_INTERVAL_MS);
     checkAllReplayedOnce();
   }
 }

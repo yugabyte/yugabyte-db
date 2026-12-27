@@ -168,4 +168,36 @@ public class TestPgSubscriptionDdlReplication extends BasePgSubscriptionDdlRepli
     assertTrue("the queue row is applied",
                "1".equals(scalar(subConn, "SELECT count(*) FROM " + DDL_QUEUE)));
   }
+
+  /** DDLs from before either setting was turned on are not run later. */
+  @Test
+  public void testSettingsTurnedOnLater() throws Exception {
+    exec(pubConn, "SET yb_xcluster_ddl_replication.capture_for_logical_replication = off");
+    setReplicateDdl(false);
+    execOnBoth("CREATE TABLE t (id INT PRIMARY KEY)");
+    createAllTablesPubSub("copy_data = false");
+
+    // Not captured, so it is up to the user.
+    execOnBoth("ALTER TABLE t ADD COLUMN a INT");
+    execOnPublisher("INSERT INTO t VALUES (1, 10)");
+    waitForCatchup();
+
+    // Captured, but arrives as a row.
+    exec(pubConn, "SET yb_xcluster_ddl_replication.capture_for_logical_replication = on");
+    exec(subConn, "ALTER TABLE t ADD COLUMN b INT");
+    exec(pubConn, "ALTER TABLE t ADD COLUMN b INT");
+    execOnPublisher("INSERT INTO t VALUES (2, 20, 200)");
+    waitForCatchup();
+    assertEquals("DDLs run", 0, replicatedDdlCount());
+
+    disableSubscription();
+    setReplicateDdl(true);
+    execInTransaction("ALTER TABLE t ADD COLUMN c INT", "INSERT INTO t VALUES (3, 30, 300, 3000)");
+    enableSubscription();
+    waitForCatchup();
+    waitForRows("SELECT id, a, b, c FROM t",
+                Arrays.asList(row("1", "10", null, null), row("2", "20", "200", null),
+                              row("3", "30", "300", "3000")));
+    assertEquals("DDLs run", 1, replicatedDdlCount());
+  }
 }
