@@ -223,13 +223,13 @@ dump the schema at its snapshot time (`ysql_dump --schema-only --read-time`), re
 `CREATE SUBSCRIPTION ... WITH (create_slot = false)`. Otherwise no DDL may run on the publisher
 between the dump and the slot.
 
-- **`CREATE TABLE`**: each table in `new_rel_map` that is not yet in `pg_subscription_rel` is
-  added as `READY` at this transaction's position, with no tablesync. (The map also lists
-  rewritten and truncated tables, which already are.) Under `FOR ALL TABLES` it is published from
-  birth and its rows all follow in the stream. Under a narrower publication this is wrong: the
-  table is not published yet, and rows it gets before a later `ALTER PUBLICATION ... ADD TABLE`
-  are never copied, without an error, because the subscriber already has the table as `READY`.
-  Fixing it needs the publications in the payload (**Later**).
+- **`CREATE TABLE`**: a table in `new_rel_map` that is not yet in `pg_subscription_rel` is added as
+  `READY` at this transaction's position, with no tablesync, if the publisher sends its rows from
+  its creation on. That is so under `FOR ALL TABLES`. (The map also lists truncated tables, which
+  already are in the catalog.) Under a narrower publication the table is created but not subscribed;
+  a later `ALTER PUBLICATION ... ADD TABLE` subscribes it and copies the rows it has by then. The
+  worker asks the publisher which of the two applies, and remembers a `FOR ALL TABLES` answer until
+  it replays a publication command.
 - **`DROP TABLE`**: dropping the relation already removes its `pg_subscription_rel` row
   (`heap_drop_with_catalog`), provided the table is `READY`. For a table that is not, see
   [DDL and tablesync](#ddl-and-tablesync).
@@ -261,9 +261,6 @@ after later statements. That has limits, each of which stops the subscriber as `
 The stream follows by itself: the walsender refreshes the slot's table list when it reaches the
 `pg_publication_rel` change, as pgoutput does on a PostgreSQL publisher, so the apply worker keeps
 its connection.
-
-`CREATE TABLE` membership still assumes `FOR ALL TABLES`: under a narrower publication a new
-table is subscribed although it is not published, and gets no rows until it is.
 
 ### DDL and tablesync
 
