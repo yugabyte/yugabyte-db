@@ -108,4 +108,32 @@ public class TestPgSubscriptionDdlCasesTables extends BasePgSubscriptionDdlCases
             "COMMIT", "INSERT INTO t VALUES (11, 1, 'x')", "UPDATE t SET b = 'z' WHERE a = 10")
             .stops("rewrites table c.t"));
   }
+
+  /** Membership when the publication does not publish every table. */
+  @Test
+  public void testNarrowPublications() throws Exception {
+    String[] both = {"CREATE SCHEMA c", "CREATE TABLE c.t (id INT PRIMARY KEY, a INT)"};
+    String createLeaf = "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)";
+    DdlCase leaf = ddl("add a leaf to a published partitioned table").publication(
+        "FOR TABLE c.p", "CREATE SCHEMA c",
+        "CREATE TABLE c.p (id INT, k INT, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)",
+        "CREATE TABLE c.p1 PARTITION OF c.p FOR VALUES FROM (0) TO (10)").run(
+        "INSERT INTO p VALUES (1, 1)", createLeaf, "INSERT INTO p VALUES (2, 11)",
+        "ALTER PUBLICATION pub ADD TABLE p2", "INSERT INTO p VALUES (3, 12)");
+    if (mode.equals(LIVE)) {
+      // In a backlog the publisher already lists the leaf by name when the DDL is replayed.
+      leaf.stops("does not send the rows of table \"c.p2\"", createLeaf);
+    }
+    runCases(
+        ddl("create, insert, then add to the publication").publication("FOR TABLE c.t", both).run(
+            "CREATE TABLE n (id INT PRIMARY KEY)", "INSERT INTO n VALUES (1)",
+            "ALTER PUBLICATION pub ADD TABLE n", "INSERT INTO n VALUES (2)"),
+        ddl("create, never add to the publication").publication("FOR TABLE c.t", both).run(
+            "CREATE TABLE n (id INT PRIMARY KEY)", "INSERT INTO t VALUES (1, 1)"),
+        leaf,
+        ddl("drop a table from the publication and add it again").publication(
+            "FOR TABLE c.t", both).run(
+            "INSERT INTO t VALUES (1, 1)", "ALTER PUBLICATION pub DROP TABLE t",
+            "TRUNCATE t", "ALTER PUBLICATION pub ADD TABLE t", "INSERT INTO t VALUES (2, 1)"));
+  }
 }
