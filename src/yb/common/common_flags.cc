@@ -298,10 +298,6 @@ DEFINE_NON_RUNTIME_bool(ysql_yb_pg_partman_use_native_txn_ddl_and_locks,
 DEFINE_RUNTIME_bool(pg_client_use_shared_memory, !yb::kIsMac,
                     "Use shared memory for executing read and write pg client queries");
 
-DEFINE_NON_RUNTIME_bool(pg_client_explicit_session_commands, false,
-    "Tell the PG client session with explicit commands which transaction and read point a request "
-    "uses, instead of letting it work that out from serial numbers. Prototype, off by default.");
-
 DEFINE_NON_RUNTIME_bool(enable_object_lock_fastpath, !yb::kIsMac,
     "Whether to use shared memory fastpath for shared object locks.");
 

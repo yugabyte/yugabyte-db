@@ -2045,10 +2045,6 @@ uint64_t YBCGetMaxRpcResponseSize() {
       FLAGS_rpc_max_message_size * FLAGS_max_buffer_size_to_rpc_limit_ratio);
 }
 
-YbcStatus YBCPgEnsureReadPoint() {
-  return ToYBCStatus(pgapi->EnsureReadPoint());
-}
-
 YbcStatus YBCPgRestartReadPoint() {
   return ToYBCStatus(pgapi->RestartReadPoint());
 }

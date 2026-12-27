@@ -41,7 +41,6 @@ using std::string;
 
 using namespace std::literals;
 
-DECLARE_bool(pg_client_explicit_session_commands);
 DECLARE_bool(docdb_keep_unmerged_column_tombstones_over_packed_row);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(enable_wait_queues);
@@ -1361,7 +1360,6 @@ TEST_F(PgTxnTest, ColumnTombstoneCollectedByPartialCompaction) {
 class PgExplicitSessionCommandsTest : public PgTxnTest {
  protected:
   void SetUp() override {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_explicit_session_commands) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_read_committed_isolation) = true;
     PgTxnTest::SetUp();
   }

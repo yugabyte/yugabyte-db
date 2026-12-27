@@ -89,7 +89,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   Status RecreateTransaction(SetupPerformOptionsAccessorTag tag);
   Status RestartTransaction(SetupPerformOptionsAccessorTag tag);
   Status ResetTransactionReadPoint(bool is_catalog_snapshot);
-  Status EnsureReadPoint();
   Status RestartReadPoint(SetupPerformOptionsAccessorTag tag);
   void ResetRetryReadLimitCaps();
   bool IsReadRestartRetryInProgress() const { return read_restart_retry_in_progress_; }
@@ -253,21 +252,16 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   Result<tserver::PgRestartTransactionForRetryResponsePB> RestartTransactionForRetry(
       SetupPerformOptionsAccessorTag tag, RetryRequestPB::Kind kind);
   void CapRetryReadLimits(const tserver::PgRestartTransactionForRetryResponsePB& resp);
-  Status SetupReadTimeOptions(
+  Status SetupSeparateDdlReadTimeOptions(
       tserver::PgPerformOptionsPB::ReadTimeOptionsPB& read_time_options,
-      std::optional<ReadTimeAction> read_time_action,
-      NonTransactionalWrites ops_has_non_transactional_writes,
-      SkipReadTimeOptions skip_read_time_options,
-      IsCatalogSnapshot is_catalog_snapshot);
+      SkipReadTimeOptions skip_read_time_options, IsCatalogSnapshot is_catalog_snapshot) const;
   bool ShouldResetReadTime(std::optional<ReadTimeAction> read_time_action) const;
   bool ShouldClamp() const;
   void ClampCatalogReadTime(
       tserver::PgPerformOptionsPB::ReadTimeOptionsPB& read_time_options) const;
   Status CheckConflictsAcrossReadTimeOptions(
-      const tserver::PgPerformOptionsPB::ReadTimeOptionsPB& read_time_options,
       std::optional<ReadTimeAction> read_time_action,
-      tserver::ReadTimeManipulation manipulation,
-      NonTransactionalWrites ops_has_non_transactional_writes) const;
+      NonTransactionalWrites ops_has_non_transactional_writes, bool has_read_time) const;
 
   bool UsesFollowerReads() const;
 
@@ -307,7 +301,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   HybridTime retry_global_limit_cap_;
   google::protobuf::Map<std::string, uint64_t> retry_local_limit_caps_;
   bool read_restart_retry_in_progress_ = false;
-  tserver::ReadTimeManipulation read_time_manipulation_ = tserver::ReadTimeManipulation::NONE;
   bool in_txn_blk_ = false;
   bool read_only_stmt_ = false;
 

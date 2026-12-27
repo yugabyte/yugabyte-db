@@ -1797,11 +1797,6 @@ Request ReleaseRequestFor(
   return req;
 }
 
-template <class ReadTimeOptionsPB>
-bool IsReadPointResetRequested(const ReadTimeOptionsPB& read_time_options) {
-  return read_time_options.has_read_time() && !read_time_options.read_time().has_read_ht();
-}
-
 void InitSharedMemoryPgWaitState(
     ash::WaitStateInfo& wait_state, const AshMetadataPB& metadata, const char* method_name) {
   static std::atomic<int64_t> next_rpc_id{0};
@@ -2345,19 +2340,13 @@ class PgClientSession::Impl {
     SCHECK(
         options.read_time_options().has_read_time(), InvalidArgument,
         "Snapshot Read Time not provided");
-    if (!options.commands().empty()) {
-      auto& session = *VERIFY_RESULT(SetupSession(
-          options, deadline, /* arena= */ nullptr)).session_data.session;
-      SCHECK(
-          !session.read_point()->GetReadTime(), IllegalState,
-          "Snapshot read time can only be set at the very beginning of transaction.");
-      session.SetReadPoint(ReadHybridTime::FromPB(options.read_time_options().read_time()));
-      return Status::OK();
-    }
+    auto& session = *VERIFY_RESULT(SetupSession(
+        options, deadline, /* arena= */ nullptr)).session_data.session;
     SCHECK(
-        txn_serial_no_ != options.txn_serial_no(), IllegalState,
+        !session.read_point()->GetReadTime(), IllegalState,
         "Snapshot read time can only be set at the very beginning of transaction.");
-    return ResultToStatus(SetupSession(options, deadline, /* arena= */ nullptr));
+    session.SetReadPoint(ReadHybridTime::FromPB(options.read_time_options().read_time()));
+    return Status::OK();
   }
 
   Status WaitForBackendsCatalogVersion(
@@ -2494,8 +2483,8 @@ class PgClientSession::Impl {
   }
 
   // The retry's next request starts a new distributed transaction for the same txn_serial_no, with
-  // the replaced transaction's priority. The read point is reset so the new transaction does not
-  // take the failed attempt's read time as its own (BeginTransactionIfNecessary keeps a read time
+  // the priority that Postgres kept. The read point is reset so the new transaction does not
+  // take the failed attempt's read time as its own (StartDistributedTransaction keeps a read time
   // the session already has), whether the retry reads or writes first. A non-transactional session
   // only releases the failed attempt's object locks: the retry's new read_time_serial_no resets its
   // read point.
@@ -2507,7 +2496,6 @@ class PgClientSession::Impl {
     if (!txn) {
       return Status::OK();
     }
-    saved_priority_ = txn->GetPriority();
     txn->Abort();
     session_data.session->SetTransaction(nullptr);
     txn = nullptr;
@@ -4115,7 +4103,7 @@ class PgClientSession::Impl {
     data->used_read_time_applier = MakeUsedReadTimeApplier(setup_session_result, data->req);
     // MakeUsedReadTimeApplier has set plain_session_used_read_time_.pending_update, so the next
     // request expects a used read time stored by the applier, which
-    // CheckPlainSessionPendingUsedReadTime consumes while resetting the flag. Failing out below
+    // TakeReadTimePickedByTablet consumes while resetting the flag. Failing out below
     // without running the applier would leave nothing stored, making that check reject every later
     // request on this session. An empty read time is its "request has finished with error" case.
     CancelableScopeExit applier_se{[data] {
@@ -4214,29 +4202,6 @@ class PgClientSession::Impl {
     }, /* buffers_holder= */ data);
     RefreshHistoryRetentionPinFromSharedMemory();
     return Status::OK();
-  }
-
-  void ProcessReadTimeManipulation(
-      ReadTimeManipulation manipulation, uint64_t read_time_serial_no) {
-    VLOG_WITH_PREFIX(2) << "ProcessReadTimeManipulation: " << manipulation
-                        << ", read_time_serial_no: " << read_time_serial_no
-                        << ", read_time_serial_no_: " << read_time_serial_no_;
-
-    auto& read_point = *Session(PgClientSessionKind::kPlain)->read_point();
-    switch (manipulation) {
-      case ReadTimeManipulation::ENSURE_READ_TIME_IS_SET:
-        if (!read_point.GetReadTime() || (read_time_serial_no_ != read_time_serial_no)) {
-          read_point.SetCurrentReadTime();
-          VLOG(1) << "Setting current ht as read point " << read_point.GetReadTime();
-        }
-        return;
-      case ReadTimeManipulation::NONE:
-        return;
-      case ReadTimeManipulation::ReadTimeManipulation_INT_MIN_SENTINEL_DO_NOT_USE_:
-      case ReadTimeManipulation::ReadTimeManipulation_INT_MAX_SENTINEL_DO_NOT_USE_:
-        break;
-    }
-    FATAL_INVALID_ENUM_VALUE(ReadTimeManipulation, manipulation);
   }
 
   template <class OptionsPB>
@@ -4381,12 +4346,9 @@ class PgClientSession::Impl {
     } else {
       DCHECK(kind == PgClientSessionKind::kPlain);
       EnsureSession(kind, deadline, arena);
-      if (options.commands().empty()) {
-        RETURN_NOT_OK(SetupPlainSessionReadTime(options));
-        RETURN_NOT_OK(BeginTransactionIfNecessary(options, deadline, locality, arena));
-      } else {
-        RETURN_NOT_OK(ExecuteSessionCommands(options, deadline, in_txn_limit, locality));
-      }
+      RSTATUS_DCHECK(
+          !options.commands().empty(), InvalidArgument, "Request does not name its transaction");
+      RETURN_NOT_OK(ExecuteSessionCommands(options, deadline, in_txn_limit, locality));
     }
 
     auto& session_data = GetSessionData(kind);
@@ -4396,8 +4358,8 @@ class PgClientSession::Impl {
     VLOG_WITH_PREFIX_AND_FUNC(4) << options.ShortDebugString() << ", deadline: "
         << MonoDelta(deadline - CoarseMonoClock::now());
 
-    if (kind != PgClientSessionKind::kPlain || options.commands().empty()) {
-      RETURN_NOT_OK(UpdateReadTime(options, kind, deadline, in_txn_limit));
+    if (kind != PgClientSessionKind::kPlain) {
+      RETURN_NOT_OK(UpdateReadTime(options, kind, deadline));
     }
 
     session.SetDeadline(deadline);
@@ -4422,8 +4384,7 @@ class PgClientSession::Impl {
   }
 
   // Sets up the plain session from what Postgres says, see PgSessionCommandPB. Nothing here depends
-  // on the previous request, so this path does not use saved_priority_. txn_serial_no_ and
-  // read_time_serial_no_ are the numbers of the open transaction and of the read point that the
+  // on the previous request. txn_serial_no_ and read_time_serial_no_ are the numbers of the open transaction and of the read point that the
   // session holds.
   template <class OptionsPB>
   Status ExecuteSessionCommands(
@@ -4592,6 +4553,13 @@ class PgClientSession::Impl {
     RenewSignature(plain_session_used_read_time_.value);
   }
 
+  // TODO(advisory-locks): The session level transaction could get aborted in the background, for
+  // instance, it could happen if the heartbeats get delayed due to load etc. If we decide to
+  // honor the assumption that all session advisory locks taken in the past are active till the
+  // ysql session ends, then we need to explicitly check status of pg_session_transaction_, if
+  // exists, and fail all read/write ops if pg_session_transaction_ has failed.
+  //
+  // Refer https://github.com/yugabyte/yugabyte-db/issues/25566 for details.
   template <class StartDistributedTransactionPB, class OptionsPB>
   Status StartDistributedTransaction(
       const StartDistributedTransactionPB& start, const OptionsPB& options,
@@ -4611,159 +4579,51 @@ class PgClientSession::Impl {
         isolation, start.priority(), /* keep_read_time= */ true, options, deadline, locality);
   }
 
+  // The read time of a session other than the plain one, whose read points come with the commands.
   template <class OptionsPB>
   Status UpdateReadTime(
-      const OptionsPB& options, PgClientSessionKind kind, CoarseTimePoint deadline,
-      HybridTime in_txn_limit = {}) {
+      const OptionsPB& options, PgClientSessionKind kind, CoarseTimePoint deadline) {
     auto& session_data = GetSessionData(kind);
     auto& session = *session_data.session;
     auto& txn = session_data.transaction;
 
     const auto& read_time_options = options.read_time_options();
-    const auto txn_serial_no = options.txn_serial_no();
-    const auto read_time_serial_no = read_time_options.read_time_serial_no();
-    const auto skip_read_time =
-        read_time_serial_no == kInvalidReadTimeSerialNo && kind == PgClientSessionKind::kPlain;
-
+    const auto has_read_time =
+        read_time_options.has_read_time() && read_time_options.read_time().has_read_ht();
     RSTATUS_DCHECK(
-        kind != PgClientSessionKind::kHistoricalRead ||
-            (read_time_options.has_read_time() && read_time_options.read_time().has_read_ht()),
+        kind != PgClientSessionKind::kHistoricalRead || has_read_time,
         IllegalState, "Historical read session must have a read time");
 
-    if (!skip_read_time) {
-      const auto is_plain_session = (kind == PgClientSessionKind::kPlain);
-      const auto has_read_time = read_time_options.has_read_time();
-      const auto has_follower_staleness = read_time_options.has_follower_read_staleness_ms();
-      const auto has_time_manipulation =
-          read_time_options.read_time_manipulation() != ReadTimeManipulation::NONE;
-      RSTATUS_DCHECK(
-          !has_time_manipulation || !(has_read_time || has_follower_staleness),
-          IllegalState,
-          "Unexpected combination of read time fields: has_read_time_manipulation=true, "
-          "has_read_time=$0, has_follower_read_staleness_ms=$1",
-          has_read_time, has_follower_staleness);
-
-      if (has_time_manipulation) {
-        VLOG_WITH_PREFIX(3) << "Processing read time manipulation"
-            << read_time_options.read_time_manipulation();
-        RSTATUS_DCHECK(
-            is_plain_session, IllegalState,
-            "Read time manipulation can't be specified for non kPlain sessions");
-        RSTATUS_DCHECK(
-            !read_time_options.defer_read_point(), IllegalState,
-            "Cannot manipulate read time when read point needs to be deferred.");
-        ProcessReadTimeManipulation(
-            read_time_options.read_time_manipulation(), read_time_serial_no);
-      } else if (has_follower_staleness) {
-        auto& read_point = *session.read_point();
-        if (read_time_serial_no_ != read_time_serial_no) {
-          SetFollowerReadTime(read_point, read_time_options.follower_read_staleness_ms().value());
-        } else {
-          RSTATUS_DCHECK(
-              read_point.GetReadTime(), IllegalState,
-              "Follower read with an unchanged read_time_serial_no must already have a read time");
-        }
-      } else if (has_read_time && read_time_options.read_time().has_read_ht()) {
-        const auto read_time = ReadHybridTime::FromPB(read_time_options.read_time());
-        session.SetReadPoint(read_time);
-        VLOG_WITH_PREFIX(3) << "Read time: " << read_time;
-      } else if (IsReadPointResetRequested(read_time_options) ||
-                options.use_legacy_catalog_session() ||
-                (is_plain_session && (read_time_serial_no_ != read_time_serial_no))) {
-        VLOG_WITH_PREFIX(3) << "Resetting read point for session kind " << kind
-            << " read point reset requested: " << IsReadPointResetRequested(read_time_options)
-            << " use legacy catalog session: " << options.use_legacy_catalog_session()
-            << " change in read time serial number "
-            << read_time_serial_no_ << ", " << read_time_serial_no;
-        ResetReadPoint(kind);
+    if (read_time_options.has_follower_read_staleness_ms()) {
+      auto& read_point = *session.read_point();
+      if (read_time_serial_no_ != read_time_options.read_time_serial_no()) {
+        SetFollowerReadTime(read_point, read_time_options.follower_read_staleness_ms().value());
       } else {
-        VLOG_WITH_PREFIX(3) << "Keep read time: " << session.read_point()->GetReadTime();
-
-        // TODO: The below check would have caught #29283.
-        //
-        // Weexpect a read time to be already set except for cases such as:
-        //
-        // 1. Serializable isolation
-        //
-        // 2. NON_TRANSACTIONAL writes. For example, the PgOpBufferingTest.FKCheckWithNonTxnWrites
-        // test results in an INSERT performing a NON_TRANSACTIONAL write followed by a
-        // transactional write with the same read_time_serial_no. This will fail the below check.
-        //
-        // 3. Any session other than kPlain
-        //
-        // 4. The rpcs before this rpc were AcquireObjectLock rpcs which don't pick a
-        //    read time.
-        //
-        // The check is disabled now because the above list might not be exhaustive.
-        //
-        // auto invariant = session.read_point()->GetReadTime().read != HybridTime::kInvalid ||
-        //     !is_plain_session ||
-        //     (txn && txn->isolation() == SERIALIZABLE_ISOLATION) ||
-        //     (options.isolation() == IsolationLevel::NON_TRANSACTIONAL);
-        // if (!invariant) {
-        //   LOG(ERROR) << "Read time is expected to be set";
-        //   return STATUS(IllegalState, "Read time is expected to be set");
-        // }
-      }
-    }
-
-    if (!skip_read_time) {
-      RETURN_NOT_OK(
-          UpdateReadPointForXClusterConsistentReads(options, deadline, session.read_point()));
-
-      if (!options.ddl_mode() && !options.use_legacy_catalog_session() &&
-          read_time_options.defer_read_point()) {
-        // For DMLs, only fast path writes cannot be deferred.
-        RETURN_NOT_OK(session.read_point()->TrySetDeferredCurrentReadTime());
-        VLOG_WITH_PREFIX(3) << "Set current read time for deferred mode "
-            << session.read_point()->GetReadTime();
-      }
-
-      // TODO(#30357): Measure the performance of picking time here instead of the storage layer.
-      if (read_time_options.clamp_uncertainty_window() && !session.read_point()->GetReadTime()) {
         RSTATUS_DCHECK(
-          options.uses_catalog_snapshot() || !(txn && txn->isolation() == SERIALIZABLE_ISOLATION),
-          IllegalState, "Clamping applies to SERIALIZABLE txns only for catalog snapshot reads.");
-        session.read_point()->SetCurrentReadTime(ClampUncertaintyWindow::kTrue);
-        VLOG_WITH_PREFIX(2) << "Clamping read time to " << session.read_point()->GetReadTime();
+            read_point.GetReadTime(), IllegalState,
+            "Follower read with an unchanged read_time_serial_no must already have a read time");
       }
-
-      // After clamping, so a clamped read keeps its empty uncertainty window. A reset read point
-      // (e.g. non-transactional writes) must get its read time from the storage layer, so it is
-      // not capped.
-      if (const auto cap = HybridTime::FromPB(read_time_options.global_limit_cap_ht());
-          cap && kind == PgClientSessionKind::kPlain &&
-          !IsReadPointResetRequested(read_time_options) &&
-          !(txn && txn->isolation() == SERIALIZABLE_ISOLATION)) {
-        // A read time picked by DocDB would get an uncapped global limit.
-        if (!session.read_point()->GetReadTime()) {
-          session.read_point()->SetCurrentReadTime();
-        }
-        auto& read_point = *session.read_point();
-        read_point.CapGlobalLimit(cap);
-        for (const auto& entry : read_time_options.local_limit_caps()) {
-          using rpc::map_util::ExtractKey;
-          using rpc::map_util::ExtractValue;
-          read_point.CapLocalLimit(ExtractKey(entry), HybridTime(ExtractValue(entry)));
-        }
-      }
+    } else if (has_read_time) {
+      const auto read_time = ReadHybridTime::FromPB(read_time_options.read_time());
+      session.SetReadPoint(read_time);
+      VLOG_WITH_PREFIX(3) << "Read time: " << read_time;
+    } else if (options.use_legacy_catalog_session()) {
+      ResetReadPoint(kind);
+    } else {
+      VLOG_WITH_PREFIX(3) << "Keep read time: " << session.read_point()->GetReadTime();
     }
 
-    // TODO: Reset in_txn_limit which might be on session from past Perform? Not resetting will not
-    // cause any issue, but should we reset for safety?
-    if (!(options.ddl_mode() && !options.ddl_use_regular_transaction_block()) &&
-        !options.use_legacy_catalog_session() &&
-        !options.use_historical_read_session()) {
-      txn_serial_no_ = txn_serial_no;
-      if (!skip_read_time) {
-        read_time_serial_no_ = read_time_serial_no;
-        if (in_txn_limit) {
-          // TODO: Shouldn't the below logic for DDL transactions as well?
-          session.SetInTxnLimit(in_txn_limit);
-        }
-      }
-    }
+    RETURN_NOT_OK(
+        UpdateReadPointForXClusterConsistentReads(options, deadline, session.read_point()));
 
+    // TODO(#30357): Measure the performance of picking time here instead of the storage layer.
+    if (read_time_options.clamp_uncertainty_window() && !session.read_point()->GetReadTime()) {
+      RSTATUS_DCHECK(
+        options.uses_catalog_snapshot() || !(txn && txn->isolation() == SERIALIZABLE_ISOLATION),
+        IllegalState, "Clamping applies to SERIALIZABLE txns only for catalog snapshot reads.");
+      session.read_point()->SetCurrentReadTime(ClampUncertaintyWindow::kTrue);
+      VLOG_WITH_PREFIX(2) << "Clamping read time to " << session.read_point()->GetReadTime();
+    }
     return Status::OK();
   }
 
@@ -4781,63 +4641,6 @@ class PgClientSession::Impl {
     LOG(INFO) << "Previous pending used_read_time update is still active, deactivating";
     plain_session_used_read_time_.pending_update = false;
     RenewSignature(plain_session_used_read_time_.value);
-  }
-
-  template <class OptionsPB>
-  Status BeginTransactionIfNecessary(
-      const OptionsPB& options, CoarseTimePoint deadline,
-      TransactionFullLocality locality, const ThreadSafeArenaPtr& arena) {
-    RETURN_NOT_OK(DoBeginTransactionIfNecessary(options, deadline, locality, arena));
-    const auto& data = GetSessionData(PgClientSessionKind::kPlain);
-    data.session->SetForceConsistentRead(client::ForceConsistentRead(!data.transaction));
-    return Status::OK();
-  }
-
-  template <class OptionsPB>
-  Status DoBeginTransactionIfNecessary(
-      const OptionsPB& options, CoarseTimePoint deadline,
-      TransactionFullLocality locality, const ThreadSafeArenaPtr& arena) {
-    const auto isolation = static_cast<IsolationLevel>(options.isolation());
-
-    constexpr auto kSessionKind = PgClientSessionKind::kPlain;
-    auto& session = EnsureSession(kSessionKind, deadline, arena);
-    auto& txn = GetSessionData(kSessionKind).transaction;
-    if (txn && txn_serial_no_ != options.txn_serial_no()) {
-      VLOG_WITH_PREFIX(2)
-          << "Abort previous transaction, use existing priority: "
-          << options.use_existing_priority()
-          << ", new isolation: " << IsolationLevel_Name(isolation);
-
-      if (options.use_existing_priority()) {
-        saved_priority_ = txn->GetPriority();
-      }
-      RETURN_NOT_OK(ReleaseObjectLocksIfNecessary(txn, kSessionKind, deadline));
-      txn->Abort();
-      ClearTransaction(*session);
-      txn = nullptr;
-    }
-
-    // TODO(advisory-locks): The session level transaction could get aborted in the background, for
-    // instance, it could happen if the heartbeats get delayed due to load etc. If we decide to
-    // honor the assumption that all session advisory locks taken in the past are active till the
-    // ysql session ends, then we need to explicitly check status of pg_session_transaction_, if
-    // exists, and fail all read/write ops if pg_session_transaction_ has failed.
-    //
-    // Refer https://github.com/yugabyte/yugabyte-db/issues/25566 for details.
-    if (isolation == IsolationLevel::NON_TRANSACTIONAL) {
-      return Status::OK();
-    }
-
-    if (txn) {
-      return ContinuePlainTransaction(*txn, isolation, options, deadline, locality);
-    }
-
-    RETURN_NOT_OK(CreatePlainTransaction(
-        isolation, saved_priority_.value_or(options.priority()),
-        /* keep_read_time= */ txn_serial_no_ == options.txn_serial_no(),
-        options, deadline, locality));
-    saved_priority_ = std::nullopt;
-    return Status::OK();
   }
 
   template <class OptionsPB>
@@ -5019,72 +4822,6 @@ class PgClientSession::Impl {
     return session;
   }
 
-  template <class OptionsPB>
-  Status SetupPlainSessionReadTime(const OptionsPB& options) {
-    const auto& session_data = GetSessionData(PgClientSessionKind::kPlain);
-    RETURN_NOT_OK(CheckPlainSessionPendingUsedReadTime(session_data, options));
-    read_point_history_.Cleanup(options.read_time_options().read_time_serial_no_history_min());
-    const auto read_time_serial_no = options.read_time_options().read_time_serial_no();
-    if (read_time_serial_no != read_time_serial_no_) {
-      // Update history because a read point could have been chosen (due to multiple reasons:
-      // a used read time was received from DocDB or a read time was chosen while sending previous
-      // request).
-      auto& read_point = *session_data.session->read_point();
-      if (read_point.GetReadTime()) {
-        read_point_history_.Save(read_point, read_time_serial_no_);
-      }
-      if (read_point_history_.Restore(&read_point, read_time_serial_no)) {
-        read_time_serial_no_ = read_time_serial_no;
-      }
-    }
-    return Status::OK();
-  }
-
-  template <class OptionsPB>
-  Status CheckPlainSessionPendingUsedReadTime(
-      const SessionData& plain_session_data, const OptionsPB& options) {
-    if (!plain_session_used_read_time_.pending_update) {
-      return Status::OK();
-    }
-    client::TabletReadTime read_time_data;
-    {
-      auto& used_read_time = plain_session_used_read_time_.value;
-      std::lock_guard guard(used_read_time.lock);
-      if (!used_read_time.data) {
-        if (txn_serial_no_ != options.txn_serial_no()) {
-          // Allow sending request with new txn_serial_no in case previous request with different
-          // txn_serial_no has not been finished yet. This may help to prevent stuck in case of
-          // request timeout.
-          return Status::OK();
-        }
-        if (options.read_time_options().read_time_serial_no() == read_time_serial_no_ &&
-            !plain_session_data.transaction &&
-            options.isolation() == IsolationLevel::NON_TRANSACTIONAL &&
-            IsReadPointResetRequested(options.read_time_options())) {
-          // Read time from previous operations is not required for non-transaction operation which
-          // will reset session's read time prior to the execution.
-          return Status::OK();
-        }
-
-        return STATUS(
-            IllegalState, "Expecting a used read time from the previous RPC but didn't find one");
-      }
-      read_time_data = std::move(*used_read_time.data);
-      used_read_time.data.reset();
-    }
-    plain_session_used_read_time_.pending_update = false;
-    // At this point the read_time_data.value could be empty in 2 cases:
-    // - session already has a read time (i.e. was selected prior to sending of the request)
-    // - request has finished with error
-    auto& session = *plain_session_data.session;
-    if (read_time_data.value) {
-      VLOG_WITH_PREFIX(3) << "Applying non empty used read time: " << read_time_data.value
-          << " to read time serial no: " << read_time_serial_no_;
-      session.SetReadPoint(read_time_data.value, read_time_data.tablet_id);
-    }
-    return Status::OK();
-  }
-
   void ScheduleBigSharedMemExpirationCheck(std::chrono::steady_clock::duration delay) {
     big_shared_mem_expiration_task_.Schedule([this](const Status& status) {
       if (!status.ok()) {
@@ -5163,7 +4900,6 @@ class PgClientSession::Impl {
   std::optional<Status> DoFinishTransaction(
       const PgFinishTransactionRequestPB& req, PgFinishTransactionResponsePB* resp,
       TransitOwner<rpc::RpcContext>& context_owner, PgSessionGuard& guard) {
-    saved_priority_.reset();
     const auto is_ddl_mode = req.has_ddl_mode();
     const auto is_commit = req.commit();
     const auto ddl_use_regular_transaction_block =
@@ -5623,7 +5359,6 @@ class PgClientSession::Impl {
   bool txn_ended_ = false;
   uint64_t read_time_serial_no_ = 0;
   ReadPointHistory read_point_history_;
-  std::optional<uint64_t> saved_priority_;
   TransactionMetadata ddl_txn_metadata_;
   PendingUsedReadTime plain_session_used_read_time_;
 

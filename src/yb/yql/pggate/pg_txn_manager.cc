@@ -75,7 +75,6 @@ TAG_FLAG(ysql_yb_follower_reads_behavior_before_fixing_20482, advanced);
                      << "; query: { " << ::yb::pggate::GetDebugQueryString(pg_callbacks_) << " }; "
 
 DECLARE_bool(enable_object_locking_for_table_locks);
-DECLARE_bool(pg_client_explicit_session_commands);
 DECLARE_bool(disable_global_object_locks);
 
 namespace {
@@ -157,29 +156,6 @@ tserver::ReadTimeSource ToReadTimeSource(YbcReadTimeSource source) {
     case YB_READ_TIME_PICKED_FOR_FOLLOWERS: return tserver::PICKED_FOR_FOLLOWERS;
   }
   FATAL_INVALID_ENUM_VALUE(YbcReadTimeSource, source);
-}
-
-tserver::ReadTimeManipulation GetActualReadTimeManipulator(
-    IsolationLevel isolation_level, tserver::ReadTimeManipulation manipulator,
-    std::optional<ReadTimeAction> read_time_action) {
-  if (isolation_level == IsolationLevel::SERIALIZABLE_ISOLATION) {
-    return manipulator;
-  }
-  const auto ensure_read_time =
-      read_time_action && (*read_time_action) == ReadTimeAction::ENSURE_IS_SET;
-  switch (manipulator) {
-    case tserver::ReadTimeManipulation::NONE:
-      return ensure_read_time
-          ? tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET : manipulator;
-
-    case tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET:
-      return manipulator;
-
-    case tserver::ReadTimeManipulation::ReadTimeManipulation_INT_MIN_SENTINEL_DO_NOT_USE_:
-    case tserver::ReadTimeManipulation::ReadTimeManipulation_INT_MAX_SENTINEL_DO_NOT_USE_:
-      break;
-  }
-  FATAL_INVALID_ENUM_VALUE(tserver::ReadTimeManipulation, manipulator);
 }
 
 } // namespace
@@ -525,7 +501,7 @@ Result<YbcPgTxnOpNeeds> PgTxnManager::GetOperationNeeds(
           << "Unexpected DDL state found in plain transaction";
     }
 
-    if (!state.use_saved_priority && !state.has_priority) {
+    if (!state.has_priority) {
       needs.set_priority = true;
       needs.priority = NewPriority(txn_priority_requirement);
     }
@@ -600,17 +576,6 @@ Status PgTxnManager::ResetTransactionReadPoint(bool is_catalog_snapshot) {
     serial_no_.IncReadTime();
   }
 
-  if (GetPgIsolationLevel() != PgIsolationLevel::READ_COMMITTED) {
-    return Status::OK();
-  }
-  read_time_manipulation_ = PREDICT_FALSE(FLAGS_ysql_rc_force_pick_read_time_on_pg_client)
-      ? tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET
-      : tserver::ReadTimeManipulation::NONE;
-  return Status::OK();
-}
-
-Status PgTxnManager::EnsureReadPoint() {
-  read_time_manipulation_ = tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET;
   return Status::OK();
 }
 
@@ -701,7 +666,6 @@ void PgTxnManager::ResetSession() {
 
   enable_tracing_ = false;
   crosstxn_snapshot_read_time_is_used_ = false;
-  read_time_manipulation_ = tserver::ReadTimeManipulation::NONE;
   read_only_stmt_ = false;
 
   // GH #22353 - Ideally the reset of the ddl_state_ should happen without the if condition, but
@@ -817,12 +781,8 @@ bool PgTxnManager::ShouldClamp() const {
 }
 
 Status PgTxnManager::CheckConflictsAcrossReadTimeOptions(
-    const tserver::PgPerformOptionsPB::ReadTimeOptionsPB& read_time_options,
     std::optional<ReadTimeAction> read_time_action,
-    tserver::ReadTimeManipulation manipulation,
-    NonTransactionalWrites ops_has_non_transactional_writes) const {
-  const auto has_read_time = read_time_options.has_read_time();
-
+    NonTransactionalWrites ops_has_non_transactional_writes, bool has_read_time) const {
   if (read_restart_retry_in_progress_) {
     RSTATUS_DCHECK(
         !IsSerializableIsolation(), IllegalState,
@@ -834,10 +794,6 @@ Status PgTxnManager::CheckConflictsAcrossReadTimeOptions(
   }
 
   if (ShouldResetReadTime(read_time_action) || ops_has_non_transactional_writes) {
-    RSTATUS_DCHECK(
-        manipulation != tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET, IllegalState,
-        "Reset picks the read time in the storage layer, incompatible with "
-        "ENSURE_READ_TIME_IS_SET which picks read time in the query layer");
     RSTATUS_DCHECK(
         !has_read_time, IllegalState,
         "Non transactional writes must pick a read time in the storage layer.");
@@ -854,10 +810,6 @@ Status PgTxnManager::CheckConflictsAcrossReadTimeOptions(
         !has_read_time, IllegalState,
         "Serializable transaction picks the read time in the storage layer and"
         " hence cannot use a passed read time.");
-    RSTATUS_DCHECK(
-        manipulation != tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET, IllegalState,
-        "Serializable transaction picks the read time in the storage layer and"
-        " ENSURE_READ_TIME picks read time in the query layer.");
     RSTATUS_DCHECK(
         !UsesFollowerReads(), IllegalState,
         "Follower reads are read only transactions and serializable is not applicable.");
@@ -889,117 +841,33 @@ void PgTxnManager::ClampCatalogReadTime(
   read_time_options.set_clamp_uncertainty_window(true);
 }
 
-Status PgTxnManager::SetupReadTimeOptions(
+// A separate DDL transaction has a session of its own in the tserver, which gets no commands.
+Status PgTxnManager::SetupSeparateDdlReadTimeOptions(
     tserver::PgPerformOptionsPB::ReadTimeOptionsPB& read_time_options,
-    std::optional<ReadTimeAction> read_time_action,
-    NonTransactionalWrites ops_has_non_transactional_writes,
-    SkipReadTimeOptions skip_read_time_options,
-    IsCatalogSnapshot is_catalog_snapshot) {
-  read_time_options.set_read_time_serial_no_history_min(serial_no_.min_read_time());
-
+    SkipReadTimeOptions skip_read_time_options, IsCatalogSnapshot is_catalog_snapshot) const {
   if (skip_read_time_options) {
-    // Not all RPCs target docdb data and hence do not need a read time.
-    // In fact, this might be too early to determine read time options.
-    // However, the RPC still needs to restart the transaction if necessary.
-    // Invalid read_time_serial_no skips read time logic on the proxy.
     return Status::OK();
   }
-
   read_time_options.set_read_time_serial_no(serial_no_.read_time());
-  if (retry_global_limit_cap_) {
-    read_time_options.set_global_limit_cap_ht(retry_global_limit_cap_.ToUint64());
-    *read_time_options.mutable_local_limit_caps() = retry_local_limit_caps_;
-  }
-
-  // read_time may be set by
-  // - PgSession::SetReadTimeIfPresent.
-  // - cross txn snapshot mechanism below.
-  // cross txn snapshot does not apply to catalog snapshot.
   if (crosstxn_snapshot_read_time_is_used_ && !is_catalog_snapshot) {
-    RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime(
-        read_time_action, ops_has_non_transactional_writes, read_time_options.has_read_time()));
+    // Fails, because a DDL can't run with such a snapshot.
+    RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime());
   }
-
-  const auto manipulation =
-      GetActualReadTimeManipulator(GetIsolationLevel(), read_time_manipulation_, read_time_action);
-  if (!IsDdlModeWithSeparateTransaction() && !is_catalog_snapshot) {
-    // The state in read_time_manipulation_ is only for kPlain transactions. And if YSQL switches to
-    // kDdl mode for sometime, we should keep read_time_manipulation_ as is so that once YSQL
-    // switches back to kPlain mode, the read_time_manipulation_ is not lost.
-    //
-    // read_time_manipulation_ is not intended for catalog ops but for user table ops.
-    read_time_manipulation_ = tserver::ReadTimeManipulation::NONE;
-  }
-
-  const auto need_defer_read_point = ShouldDeferReadPoint();
-
-  RETURN_NOT_OK(CheckConflictsAcrossReadTimeOptions(
-      read_time_options, read_time_action, manipulation, ops_has_non_transactional_writes));
-
-  if (ShouldResetReadTime(read_time_action)) {
-    read_time_options.mutable_read_time()->Clear();
+  if (read_time_options.has_read_time()) {
     return Status::OK();
   }
-
-  if (ops_has_non_transactional_writes || read_time_options.has_read_time()) {
-    return Status::OK(); // Other read time options below do not apply.
-  }
-
-  // Catalog reads of a SERIALIZABLE transaction take a read time too, and the tserver serves them
-  // as snapshot reads: this is to avoid taking read intents and conflict resolution for catalog
-  // reads.
   if (is_catalog_snapshot) {
     ClampCatalogReadTime(read_time_options);
-    return Status::OK();
-  }
-
-  if (IsSerializableIsolation()) {
-    return Status::OK();
-  }
-
-  if (crosstxn_snapshot_read_time_is_used_) {
-    if (auto it = crosstxn_explicit_snapshot_read_time_.find(serial_no_.read_time());
-        it != crosstxn_explicit_snapshot_read_time_.end()) {
-      // i.e., the "USE SNAPSHOT" option is set with the CREATE REPLICATION SLOT command
-      ReadHybridTime::FromUint64(it->second).ToPB(read_time_options.mutable_read_time());
-      return Status::OK();
-    }
-  }
-
-  if (UsesFollowerReads()) {
+  } else if (IsSerializableIsolation()) {
+    // Its read time is picked in the storage layer.
+  } else if (UsesFollowerReads()) {
     read_time_options.mutable_follower_read_staleness_ms()->set_value(
         static_cast<uint32_t>(txn_state().follower_read_staleness_ms));
-    return Status::OK();
-  }
-
-  if (ShouldClamp()) {
+  } else if (ShouldClamp()) {
     read_time_options.set_clamp_uncertainty_window(true);
-    return Status::OK();
-  }
-
-  // Fast-path txns and serializable isolation transactions do not need deferred mode since they
-  // can't face read restart errors. We return early if ops_has_non_transactional_writes/
-  // IsSerializableIsolation().
-  if (need_defer_read_point) {
+  } else if (ShouldDeferReadPoint()) {
     read_time_options.set_defer_read_point(true);
-    return Status::OK();
   }
-
-  // In parallel execution (leader and workers), always pick read time on the proxy instead
-  // of a remote tserver. This is required because the "used_read_time" mechanism
-  // doesn't work with parallel rpcs. In other words, if some operation from Pg to the proxy
-  // doesn't have a read time picked already and expects one to be picked on the remote tserver,
-  // no simultaneous operation should be performed before the response for the rpc is received.
-  //
-  // For serializable isolation, there is no read time.
-  if (!IsDdlModeWithSeparateTransaction() &&
-      (manipulation == tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET ||
-       (pg_callbacks_.IsInParallelMode() &&
-        !yb_skip_ensure_read_time_in_parallel_execution && !UsesFollowerReads()))) {
-    read_time_options.set_read_time_manipulation(
-        tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET);
-  }
-
   return Status::OK();
 }
 
@@ -1022,6 +890,8 @@ Status PgTxnManager::AddSessionCommands(
     if (options.read_time_options().has_read_time()) {
       fixed_read_time = ReadHybridTime::FromPB(options.read_time_options().read_time());
     }
+    RETURN_NOT_OK(CheckConflictsAcrossReadTimeOptions(
+        read_time_action, ops_has_non_transactional_writes, static_cast<bool>(fixed_read_time)));
     if (crosstxn_snapshot_read_time_is_used_ && !is_catalog_snapshot) {
       RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime(
           read_time_action, ops_has_non_transactional_writes, static_cast<bool>(fixed_read_time)));
@@ -1083,20 +953,17 @@ Status PgTxnManager::SetupPerformOptions(
   // Follower reads are applicable on user tables and as such catalog ops bypass it.
   options.set_read_from_followers(UsesFollowerReads() && !is_catalog_snapshot);
 
-  if (state.use_saved_priority) {
-    options.set_use_existing_priority(true);
-  } else if (state.has_priority) {
+  if (state.has_priority) {
     options.set_priority(state.priority);
   }
 
-  if (FLAGS_pg_client_explicit_session_commands && !IsDdlModeWithSeparateTransaction()) {
+  if (!IsDdlModeWithSeparateTransaction()) {
     RETURN_NOT_OK(AddSessionCommands(
         options, ops_has_non_transactional_writes, read_time_action, skip_read_time_options,
         is_catalog_snapshot));
   } else {
-    RETURN_NOT_OK(SetupReadTimeOptions(
-        *options.mutable_read_time_options(), read_time_action, ops_has_non_transactional_writes,
-        skip_read_time_options, is_catalog_snapshot));
+    RETURN_NOT_OK(SetupSeparateDdlReadTimeOptions(
+        *options.mutable_read_time_options(), skip_read_time_options, is_catalog_snapshot));
   }
 
   options.set_force_global_transaction(yb_force_global_transaction);
@@ -1219,18 +1086,12 @@ Result<std::string> PgTxnManager::ExportSnapshot(
     read_time_action.reset();
   }
   auto& options = *req.mutable_options();
-  const auto set_explicit_read_time = [&options, &crosstxn_explicit_read_time_value] {
-    if (crosstxn_explicit_read_time_value) {
-      ReadHybridTime::FromUint64(*crosstxn_explicit_read_time_value).ToPB(
-          options.mutable_read_time_options()->mutable_read_time());
-    }
-  };
-  if (FLAGS_pg_client_explicit_session_commands) {
-    set_explicit_read_time();
+  if (crosstxn_explicit_read_time_value) {
+    ReadHybridTime::FromUint64(*crosstxn_explicit_read_time_value).ToPB(
+        options.mutable_read_time_options()->mutable_read_time());
   }
   RETURN_NOT_OK(
       SetupPerformOptions(tag, options, NonTransactionalWrites::kFalse, read_time_action));
-  set_explicit_read_time();
   auto res = client_->ExportTxnSnapshot(&req);
   if (res.ok()) {
     has_exported_snapshots_ = true;

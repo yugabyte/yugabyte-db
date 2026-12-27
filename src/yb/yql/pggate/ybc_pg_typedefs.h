@@ -413,9 +413,6 @@ typedef struct {
   bool has_writes;
   bool has_priority;
   uint64_t priority;
-  // On a transaction conflict the transaction is recreated with the priority of the last one, or it
-  // could get a higher priority and cancel the other transaction.
-  bool use_saved_priority;
   // Applies only while read_only is set.
   bool follower_reads;
   int32_t follower_read_staleness_ms;

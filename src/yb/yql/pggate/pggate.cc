@@ -2244,10 +2244,6 @@ Status PgApiImpl::ResetTransactionReadPoint(bool is_catalog_snapshot) {
   return pg_txn_manager_->ResetTransactionReadPoint(is_catalog_snapshot);
 }
 
-Status PgApiImpl::EnsureReadPoint() {
-  return pg_txn_manager_->EnsureReadPoint();
-}
-
 Status PgApiImpl::RestartReadPoint() {
   return pg_txn_manager_->RestartReadPoint(ClearSessionState());
 }

@@ -83,10 +83,9 @@ reset_xact_state(void)
 }
 
 static void
-start_xact_state(bool use_saved_priority)
+start_xact_state(void)
 {
 	reset_xact_state();
-	xact_state.use_saved_priority = use_saved_priority;
 	xact_state.in_progress = true;
 }
 
@@ -100,24 +99,21 @@ YbXactStateBegin(void)
 	if (YBCIsInitDbModeEnvVarSet() || xact_state.in_progress)
 		return false;
 
-	start_xact_state(false /* use_saved_priority */ );
+	start_xact_state();
 	return true;
 }
 
 /*
  * The whole transaction is retried.  The retry keeps the priority, so that it
- * does not win over the transaction that it conflicted with.  Without explicit
- * session commands it is the tserver that remembers the priority.
+ * does not win over the transaction that it conflicted with.
  */
 void
 YbXactStateRetry(void)
 {
 	bool		has_priority = xact_state.has_priority;
-	bool		explicit_commands = *YBCGetGFlags()->pg_client_explicit_session_commands;
 
-	start_xact_state(!explicit_commands /* use_saved_priority */ );
-	if (explicit_commands)
-		xact_state.has_priority = has_priority;
+	start_xact_state();
+	xact_state.has_priority = has_priority;
 }
 
 static void
@@ -206,7 +202,6 @@ void
 YbXactStateEnsureReadPoint(void)
 {
 	ensured_read_point = YBCPgGetCurrentReadPoint();
-	HandleYBStatus(YBCPgEnsureReadPoint());
 }
 
 /* Continue with a new read point, for a new snapshot. */
@@ -268,7 +263,7 @@ void
 YbXactStateRecordOperation(const YbcPgTxnOpNeeds *needs)
 {
 	if (needs->start_transaction)
-		start_xact_state(false /* use_saved_priority */ );
+		start_xact_state();
 	if (needs->is_write)
 		xact_state.has_writes = true;
 	if (needs->set_docdb_isolation)
