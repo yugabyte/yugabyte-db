@@ -442,6 +442,12 @@ class CDCSDKVirtualWAL {
   // that cause table rewrites.
   std::unordered_map<uint32_t, uint32_t> oid_to_relfilenode_;
 
+  // The table whose creation last triggered a publication refresh.
+  uint32_t last_created_table_oid_ = kPgInvalidOid;
+
+  // Rewritten tables that a refresh found before the pg_class record of their creation was reached.
+  std::unordered_set<uint32_t> oids_awaiting_creation_;
+
   // This decides whether to use pub refresh mechanism or to the mechanism to poll the sys catalog
   // tablet for determining changes to the publication.
   bool detect_publication_changes_implicitly_ = false;
