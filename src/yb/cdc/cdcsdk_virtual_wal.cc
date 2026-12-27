@@ -18,8 +18,11 @@
 #include "yb/cdc/xrepl_stream_metadata.h"
 
 #include "yb/client/client.h"
+#include "yb/client/yb_table_name.h"
 #include "yb/common/entity_ids.h"
 
+#include "yb/master/master_client.pb.h"
+#include "yb/master/master_error.h"
 #include "yb/master/sys_catalog_constants.h"
 
 #include "yb/util/backoff_waiter.h"
@@ -353,6 +356,9 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     // list of tables and provide the information in one shot.
     auto s = GetTabletListAndCheckpoint(table_id, hostport, deadline);
     if (!s.ok()) {
+      if (IsTableGone(table_id)) {
+        continue;
+      }
       s = s.CloneAndPrepend(Format(
           "Error fetching tablet list & checkpoints for table_id $0: $1", table_id));
       LOG_WITH_PREFIX(WARNING) << s;
@@ -1892,7 +1898,7 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
     // stream is done by the master background thread. Calling GetTabletListAndCheckpoint on a table
     // that is yet to be added to the stream will cause it to fail.
     const auto unqualified_tables =
-        VERIFY_RESULT(ValidateTablesToBeAddedPresentInStream(tables_to_be_added, deadline));
+        VERIFY_RESULT(ValidateTablesToBeAddedPresentInStream(&tables_to_be_added, deadline));
     for (auto table_id : tables_to_be_added) {
       if (unqualified_tables.contains(table_id)) {
         continue;
@@ -1901,6 +1907,9 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
       // Initialize the tablet_queues_, tablet_id_to_table_id_map_, and tablet_next_req_map_
       auto s = GetTabletListAndCheckpoint(table_id, hostport, deadline);
       if (!s.ok()) {
+        if (IsTableGone(table_id)) {
+          continue;
+        }
         LOG_WITH_PREFIX(WARNING) << s.CloneAndPrepend(
             Format("Error fetching tablet list & checkpoints for table_id: $0", table_id));
         RETURN_NOT_OK(s);
@@ -2020,7 +2029,7 @@ std::string CDCSDKVirtualWAL::GetLastDecidedPubRefreshTimeString() {
 }
 
 Result<std::unordered_set<TableId>> CDCSDKVirtualWAL::ValidateTablesToBeAddedPresentInStream(
-    const std::unordered_set<TableId>& tables_to_be_added, const CoarseTimePoint deadline) {
+    std::unordered_set<TableId>* tables_to_be_added, const CoarseTimePoint deadline) {
   CoarseTimePoint now = CoarseMonoClock::now();
   auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(
       deadline - now - std::chrono::milliseconds(1));
@@ -2048,13 +2057,22 @@ Result<std::unordered_set<TableId>> CDCSDKVirtualWAL::ValidateTablesToBeAddedPre
           tables_in_stream.insert(table_id);
         }
 
-        return std::ranges::all_of(tables_to_be_added, [&tables_in_stream](const auto& table_id) {
-          return tables_in_stream.contains(table_id);
+        bool all_tables_present_in_stream = true;
+        std::erase_if(*tables_to_be_added, [&](const auto& table_id) {
+          if (tables_in_stream.contains(table_id)) {
+            return false;
+          }
+          if (IsTableGone(table_id)) {
+            return true;
+          }
+          all_tables_present_in_stream = false;
+          return false;
         });
+        return all_tables_present_in_stream;
       },
       timeout, "Timed out waiting for table to get added to the stream"));
 
-  return CheckForUnqualifiedTables(tables_to_be_added, *stream_metadata);
+  return CheckForUnqualifiedTables(*tables_to_be_added, *stream_metadata);
 }
 
 Result<std::unordered_set<TableId>> CDCSDKVirtualWAL::CheckForUnqualifiedTables(
@@ -2080,6 +2098,22 @@ Status CDCSDKVirtualWAL::CheckUnqualifiedEntityCanBeSkipped(
                            << " to the polling list as it has been unqualified for stream: "
                            << stream_id_;
   return Status::OK();
+}
+
+bool CDCSDKVirtualWAL::IsTableGone(const TableId& table_id) {
+  client::YBTableName table_name;
+  table_name.set_table_id(table_id);
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+  auto s = cdc_service_->client()->GetTablets(
+      table_name, 0 /* max_tablets */, &tablets, nullptr /* partition_list_version */,
+      RequireTabletsRunning::kFalse, master::IncludeInactive::kTrue);
+  if (!s.IsNotFound() || master::MasterError(s) != master::MasterErrorPB::OBJECT_NOT_FOUND) {
+    return false;
+  }
+  LOG_WITH_PREFIX(WARNING) << "Table " << table_id << " is deleted and can no longer be read. "
+                           << "Rows committed to it before the drop that were not sent yet are "
+                           << "skipped: " << s;
+  return true;
 }
 
 std::vector<TabletId> CDCSDKVirtualWAL::GetTabletIdsFromVirtualWAL() {

@@ -6733,6 +6733,88 @@ TEST_F(
       TestCreatedTableDroppedBeforeCDCBgTaskProcessing(true /* restart_master */));
 }
 
+// A table that is deleted before it joins the stream never will. The VWAL must go on without it,
+// both when it follows the publication and when a session starts.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestTableDeletedBeforeJoiningStreamIsSkipped) {
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* populate_safepoint_record */));
+  auto table_1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  ASSERT_OK(InitVirtualWAL(stream_id, {table_1.table_id()}));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = true;
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE TABLEGROUP tg1"));
+  ASSERT_OK(conn.Execute("CREATE TABLE test2 (id int primary key) TABLEGROUP tg1"));
+  auto table_2 = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "test2"));
+  ASSERT_OK(conn.Execute("INSERT INTO test2 VALUES (1)"));
+  ASSERT_OK(conn.Execute("DROP TABLE test2"));
+  ASSERT_OK(conn.Execute("DROP TABLEGROUP tg1"));
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+        return test_client()->GetTabletsFromTableId(table_2.table_id(), 0, &tablets).IsNotFound();
+      },
+      MonoDelta::FromSeconds(60 * kTimeMultiplier), "Timed out waiting for test2 to be deleted"));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = false;
+
+  ASSERT_OK(UpdatePublicationTableList(
+      stream_id, {table_1.table_id(), table_2.table_id()}, kVWALSessionId1,
+      false /* include_oid_to_relfilenode */, 30 * kTimeMultiplier /* timeout */));
+  ASSERT_OK(WriteRows(1 /* start */, 4 /* end */, &test_cluster_));
+  auto resp = ASSERT_RESULT(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {} /* table_ids */, 3 /* expected_dml_records */, false /* init_virtual_wal */));
+  CheckRecordCount(resp, 3);
+
+  ASSERT_OK(DestroyVirtualWAL());
+  ASSERT_OK(InitVirtualWAL(
+      stream_id, {table_1.table_id(), table_2.table_id()}, kVWALSessionId1,
+      nullptr /* slot_hash_range */, false /* include_oid_to_relfilenode */,
+      30 * kTimeMultiplier /* timeout */));
+}
+
+// A dropped table that the master still retains for the stream is not skipped, however long it
+// takes to join and even if the master is away meanwhile: its rows are sent.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestRetainedDroppedTableIsWaitedFor) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_parent_tablet_deletion_task_retry_secs) = 1;
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* populate_safepoint_record */));
+  auto table_1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  ASSERT_OK(InitVirtualWAL(stream_id, {table_1.table_id()}));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = true;
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE TABLE test2 (id int primary key) SPLIT INTO 1 TABLETS"));
+  auto table_2 = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "test2"));
+  ASSERT_OK(conn.Execute("INSERT INTO test2 SELECT generate_series(1, 3)"));
+  ASSERT_OK(conn.Execute("DROP TABLE test2"));
+
+  std::atomic<bool> updated{false};
+  Status update_status;
+  TestThreadHolder threads;
+  threads.AddThreadFunctor([&] {
+    update_status = UpdatePublicationTableList(
+        stream_id, {table_1.table_id(), table_2.table_id()}, kVWALSessionId1,
+        false /* include_oid_to_relfilenode */, 120 * kTimeMultiplier /* timeout */);
+    updated = true;
+  });
+  SleepFor(MonoDelta::FromSeconds(3 * kTimeMultiplier));
+  ASSERT_OK(test_cluster_.mini_cluster_->mini_master()->Restart());
+  ASSERT_OK(test_cluster_.mini_cluster_->WaitForAllTabletServers());
+  SleepFor(MonoDelta::FromSeconds(3 * kTimeMultiplier));
+  ASSERT_FALSE(updated) << "Did not wait for the dropped table: " << update_status;
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = false;
+  threads.JoinAll();
+  ASSERT_OK(update_status);
+  auto resp = ASSERT_RESULT(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {} /* table_ids */, 3 /* expected_dml_records */, false /* init_virtual_wal */));
+  CheckRecordCount(resp, 3);
+}
+
 // TODO(#31908): Re-enable the test once support for colocated rewrite + CDC is added.
 // This test verifies that VWAL is able to correctly switchover to new table upon table rewrite for
 // colocated table.

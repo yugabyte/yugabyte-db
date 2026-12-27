@@ -208,9 +208,15 @@ class CDCSDKVirtualWAL {
   std::vector<TabletId> GetTabletsForTable(const TableId& table_id);
 
   // Waits till each of tables_to_be_added is in the stream's qualified or unqualified table list,
-  // and returns those that are unqualified, as CheckForUnqualifiedTables does.
+  // and returns those that are unqualified, as CheckForUnqualifiedTables does. Removes from
+  // tables_to_be_added those for which IsTableGone.
   Result<std::unordered_set<TableId>> ValidateTablesToBeAddedPresentInStream(
-      const std::unordered_set<TableId>& tables_to_be_added, const CoarseTimePoint deadline);
+      std::unordered_set<TableId>* tables_to_be_added, const CoarseTimePoint deadline);
+
+  // Whether the master says that the table is deleted, so that it can neither join the stream nor
+  // be read. False if the table is only hidden, if its tablets are not running, and if the master
+  // did not answer. Logs a warning when true.
+  bool IsTableGone(const TableId& table_id);
 
   // Fails if any of table_ids is in the stream metadata's unqualified list, unless
   // FLAGS_cdc_skip_unqualified_tables_for_polling allows leaving it out of the polling list.
