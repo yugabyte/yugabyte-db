@@ -118,8 +118,8 @@ DEFINE_RUNTIME_bool(ysql_auto_add_new_index_to_bidirectional_xcluster, true,
     "must be created concurrently on both universes.");
 
 DEFINE_RUNTIME_int32(xcluster_cleanup_tables_frequency_secs, /*half an hour*/ 30 * 60,
-    "Frequency at which we will clean up old xCluster automatic mode"
-    "DDL replication table entries.  0 means do not perform cleanup.");
+    "Frequency at which we will clean up old DDL replication table entries, of xCluster automatic "
+    "mode and of logical replication.  0 means do not perform cleanup.");
 
 DEFINE_RUNTIME_uint32(xcluster_ddl_tables_retention_secs, /*1 week*/ 7 * 24 * 60 * 60,
     "Age of DDL replication table entries beyond which they are cleaned up.  This needs to be "
@@ -128,6 +128,7 @@ DEFINE_RUNTIME_uint32(xcluster_ddl_tables_retention_secs, /*1 week*/ 7 * 24 * 60
 DEFINE_validator(xcluster_ddl_tables_retention_secs, FLAG_GE_VALUE_VALIDATOR(1 * 24 * 60 * 60));
 
 DECLARE_bool(enforce_xcluster_guarded_lease);
+DECLARE_bool(ysql_yb_publish_ddl_queue);
 DECLARE_uint64(max_clock_skew_usec);
 DECLARE_bool(persist_tserver_registry);
 
@@ -1456,6 +1457,16 @@ void XClusterManager::ProcessCleanupTablesPeriodically() {
   // the start or end time of the run.
   time_of_last_clean_tables_task_run_ = now;
 
+  // Databases that may queue DDL for logical replication subscribers.
+  std::unordered_set<NamespaceId> namespaces_with_queue;
+  if (FLAGS_ysql_yb_publish_ddl_queue) {
+    for (const auto& table : catalog_manager_.GetTables(GetTablesMode::kRunning)) {
+      if (table->IsXClusterDDLReplicationDDLQueueTable()) {
+        namespaces_with_queue.insert(table->namespace_id());
+      }
+    }
+  }
+
   std::vector<scoped_refptr<NamespaceInfo>> namespaces;
   catalog_manager_.GetAllNamespaces(&namespaces, /*include_only_running_namespaces=*/true);
   for (const auto& namespace_info : namespaces) {
@@ -1463,7 +1474,9 @@ void XClusterManager::ProcessCleanupTablesPeriodically() {
     const auto namespace_id = namespace_info->id();
     bool is_source = IsNamespaceInAutomaticModeSource(namespace_id);
     bool is_target = IsNamespaceInAutomaticModeTarget(namespace_id);
-    if (!(is_source || is_target)) {
+    const bool is_logical =
+        !is_source && !is_target && namespaces_with_queue.contains(namespace_id);
+    if (!(is_source || is_target || is_logical)) {
       continue;
     }
 
@@ -1475,6 +1488,18 @@ void XClusterManager::ProcessCleanupTablesPeriodically() {
         GetCurrentTimeMicros() -
         static_cast<int64_t>(FLAGS_xcluster_ddl_tables_retention_secs) * 1000 * 1000;
     std::vector<std::string> statements;
+    if (is_logical) {
+      // A slot that is behind still streams the entry, which it reads from the WAL.  A key in
+      // replicated_ddls without an entry stays: the database may be a subscriber too, where it was
+      // put in by hand to skip a DDL that has not arrived.
+      statements.push_back(Format(
+          "WITH old AS ("
+          "  DELETE FROM yb_xcluster_ddl_replication.ddl_queue "
+          "  WHERE ddl_end_time < $0 RETURNING ddl_end_time, query_id) "
+          "DELETE FROM yb_xcluster_ddl_replication.replicated_ddls r USING old "
+          "WHERE r.ddl_end_time = old.ddl_end_time AND r.query_id = old.query_id;",
+          too_old_time));
+    }
     if (is_source) {
       // Next statement will fail if it runs on a target (mode switch might occur before the
       // statement runs).
@@ -1483,22 +1508,24 @@ void XClusterManager::ProcessCleanupTablesPeriodically() {
           "WHERE ddl_end_time < $0;",
           too_old_time));
     }
-    statements.push_back("SET yb_non_ddl_txn_for_sys_tables_allowed = 1;");
-    // Remaining statements don't fail if run on target.
-    statements.push_back(Format(
-        "DELETE FROM yb_xcluster_ddl_replication.replicated_ddls "
-        "WHERE replicated_ddls.ddl_end_time < $0 "
-        // Below skips the special row.
-        "  AND yb_xcluster_ddl_replication.replicated_ddls.query_id != 1 "
-        // Below checks that a matching row does NOT exist in the ddl_queue table.
-        "  AND NOT EXISTS ( "
-        "    SELECT 1 "
-        "    FROM yb_xcluster_ddl_replication.ddl_queue "
-        "    WHERE "
-        "      ddl_queue.ddl_end_time = replicated_ddls.ddl_end_time "
-        "      AND ddl_queue.query_id = replicated_ddls.query_id "
-        "  );",
-        too_old_time));
+    if (!is_logical) {
+      statements.push_back("SET yb_non_ddl_txn_for_sys_tables_allowed = 1;");
+      // Remaining statements don't fail if run on target.
+      statements.push_back(Format(
+          "DELETE FROM yb_xcluster_ddl_replication.replicated_ddls "
+          "WHERE replicated_ddls.ddl_end_time < $0 "
+          // Below skips the special row.
+          "  AND yb_xcluster_ddl_replication.replicated_ddls.query_id != 1 "
+          // Below checks that a matching row does NOT exist in the ddl_queue table.
+          "  AND NOT EXISTS ( "
+          "    SELECT 1 "
+          "    FROM yb_xcluster_ddl_replication.ddl_queue "
+          "    WHERE "
+          "      ddl_queue.ddl_end_time = replicated_ddls.ddl_end_time "
+          "      AND ddl_queue.query_id = replicated_ddls.query_id "
+          "  );",
+          too_old_time));
+    }
 
     // Run statements against the namespace best effort asynchronously.
     StdStatusCallback callback = [namespace_name, is_source, is_target](const Status& status) {

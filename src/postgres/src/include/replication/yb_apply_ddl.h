@@ -25,6 +25,9 @@ extern YbReplicatedDdl *YbReadReplicatedDdl(LogicalRepRelMapEntry *rel,
 											TupleTableSlot *slot);
 extern bool YbReplicatedDdlChangesSchema(YbReplicatedDdl *ddl);
 extern void YbExecuteReplicatedDdl(YbReplicatedDdl *ddl, Oid subid);
+extern YbReplicatedDdl *YbReadDeletedDdl(LogicalRepRelMapEntry *rel,
+										 TupleTableSlot *slot);
+extern void YbForgetReplicatedDdl(YbReplicatedDdl *ddl);
 extern bool YbReplicatedDdlDropsSync(Oid subid, Oid relid, char state);
 extern bool YbIsReplayingDdl(void);
 

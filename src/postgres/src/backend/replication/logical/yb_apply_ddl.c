@@ -304,6 +304,19 @@ YbReadReplicatedDdl(LogicalRepRelMapEntry *rel, TupleTableSlot *slot)
 	return ddl;
 }
 
+/* The same for a DELETE, which has the key only. */
+YbReplicatedDdl *
+YbReadDeletedDdl(LogicalRepRelMapEntry *rel, TupleTableSlot *slot)
+{
+	YbReplicatedDdl *ddl = palloc0(sizeof(YbReplicatedDdl));
+
+	ddl->ddl_end_time = DatumGetInt64(yb_queue_column(rel, slot, "ddl_end_time",
+													  INT8OID));
+	ddl->query_id = DatumGetInt64(yb_queue_column(rel, slot, "query_id",
+												  INT8OID));
+	return ddl;
+}
+
 /*
  * False for the ANALYZE entries, which are for xCluster's benefit: the
  * subscriber keeps its own statistics.  Everything else changes the schema at
@@ -369,6 +382,31 @@ yb_record_ddl(YbReplicatedDdl *ddl, const char *query, bool manual)
 							  4, argtypes, values, NULL,
 							  false /* read_only */ , 0) != SPI_OK_INSERT)
 		elog(ERROR, "could not write replicated_ddls");
+	SPI_finish();
+}
+
+/*
+ * The publisher cleaned up the entry.  This subscription is past it for good,
+ * so its key is not needed any more.
+ */
+void
+YbForgetReplicatedDdl(YbReplicatedDdl *ddl)
+{
+	Oid			argtypes[] = {INT8OID, INT8OID};
+	Datum		values[2];
+
+	values[0] = Int64GetDatum(ddl->ddl_end_time);
+	values[1] = Int64GetDatum(ddl->query_id);
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "SPI_connect failed");
+	if (SPI_execute_with_args("DELETE FROM "
+							  YB_XCLUSTER_DDL_REPLICATION_NAME "."
+							  YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME
+							  " WHERE ddl_end_time = $1 AND query_id = $2",
+							  2, argtypes, values, NULL,
+							  false /* read_only */ , 0) != SPI_OK_DELETE)
+		elog(ERROR, "could not clean up replicated_ddls");
 	SPI_finish();
 }
 

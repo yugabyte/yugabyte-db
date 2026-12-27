@@ -3282,6 +3282,9 @@ apply_handle_delete(StringInfo s)
 	MemoryContext oldctx;
 	bool		run_as_owner;
 
+	/* YB declarations */
+	YbReplicatedDdl *yb_ddl = NULL;
+
 	/*
 	 * Quick return if we are skipping data modification changes or handling
 	 * streamed transactions.
@@ -3346,6 +3349,10 @@ apply_handle_delete(StringInfo s)
 		ExecCloseIndices(relinfo);
 	}
 
+	/* YB: keep the key for below. */
+	if (YbIsReplicatedDdlQueue(&rel->remoterel))
+		yb_ddl = YbReadDeletedDdl(rel, remoteslot);
+
 	finish_edata(edata);
 
 	/* Reset relation for error callback */
@@ -3355,6 +3362,9 @@ apply_handle_delete(StringInfo s)
 		RestoreUserContext(&ucxt);
 
 	logicalrep_rel_close(rel, NoLock);
+
+	if (yb_ddl != NULL)
+		YbForgetReplicatedDdl(yb_ddl);
 
 	end_replication_step();
 }
