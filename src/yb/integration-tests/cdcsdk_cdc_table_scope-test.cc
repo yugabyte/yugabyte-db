@@ -2445,12 +2445,7 @@ TEST_F(CDCSDKCdcTableScopeTest, PublicationAddTableWhileTserverIsDown) {
   const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
 
   // The one that polls the sys catalog tablet, unless that is the one that runs postgres.
-  const auto sys_catalog_poller = ASSERT_RESULT(test_cluster()
-                                                    ->mini_master()
-                                                    ->catalog_manager_impl()
-                                                    .GetCdcsdkManagerImpl()
-                                                    .GetCdcTableRegistry())
-                                      .sys_catalog_poller_ts_uuid();
+  const auto sys_catalog_poller = ASSERT_RESULT(SysCatalogPollerUuid());
   auto tserver_index = RestartableTservers().front();
   bool polls_sys_catalog = false;
   for (const auto index : RestartableTservers()) {

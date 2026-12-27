@@ -34,6 +34,7 @@
 #include "yb/gutil/ref_counted.h"
 
 #include "yb/master/cdc_table_safe_time_tracker.h"
+#include "yb/master/cdc_table_sys_catalog_pollers.h"
 #include "yb/master/cdcsdk_manager_if.h"
 #include "yb/master/master_fwd.h"
 #include "yb/master/master_heartbeat.fwd.h"
@@ -145,6 +146,11 @@ class CdcsdkManager : public CdcsdkManagerIf {
 
   void RunBgTasks(const LeaderEpoch& epoch) override;
 
+  // Computes and persists the CDC safe times, and moves the pollers of the sys catalog tablet that
+  // are stuck. On a task of its own, and without the lock of any database, since a refresh of a
+  // database can wait for its tablets for long.
+  void RunSafeTimeTask(const LeaderEpoch& epoch) EXCLUDES(cdc_table_registry_mutex_);
+
   // Adds the CDC table poller registry if the tserver has not applied the current version, and
   // takes the tserver's reports of split tablets.
   void FillHeartbeatResponse(const TSHeartbeatRequestPB& req, TSHeartbeatResponsePB* resp)
@@ -179,6 +185,11 @@ class CdcsdkManager : public CdcsdkManagerIf {
   Status ProcessSysCatalogChanges(
       const xrepl::StreamId& stream_id, const cdc::GetChangesResponsePB& resp,
       CoarseTimePoint deadline) EXCLUDES(cdc_table_registry_mutex_);
+
+  // Called by the CDC service of the master when the tserver asks for changes of the sys catalog
+  // tablet for an internal stream. See CdcTableSysCatalogPollers.
+  void SysCatalogPolled(const xrepl::StreamId& stream_id, const std::string& ts_uuid)
+      EXCLUDES(cdc_table_registry_mutex_);
 
   // A table that was dropped or rewritten, and a tablet that was split, are kept hidden for a
   // CDCSDK stream until the restart time of its slot is past the time they were hidden at. An
@@ -432,9 +443,9 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // To be called after a change to the registry: gives it a new version.
   void RegistryChangedUnlocked(int64_t leader_term) REQUIRES(cdc_table_registry_mutex_);
 
-  // Names the tserver that polls the sys catalog tablet, and another one once it no longer
-  // qualifies.
-  void UpdateSysCatalogPoller(const LeaderEpoch& epoch) EXCLUDES(cdc_table_registry_mutex_);
+  // Has another tserver poll the sys catalog tablet for each stream whose poller should move, see
+  // CdcTableSysCatalogPollers. Not for a database that is held: nothing waits on its poller.
+  void MoveSysCatalogPollers(const LeaderEpoch& epoch) EXCLUDES(cdc_table_registry_mutex_);
 
   // The version of a new non-empty registry, see cdc_table_registry_last_version_.
   uint64_t NextCdcTableRegistryVersion(int64_t leader_term)
@@ -545,8 +556,7 @@ class CdcsdkManager : public CdcsdkManagerIf {
   void ComputeCdcSafeTimes(const LeaderEpoch& epoch) EXCLUDES(cdc_table_registry_mutex_);
 
   // Computes the CDC safe times from the reports of the tservers, see CdcTableSafeTimeTracker.
-  // Also run by the heartbeats: a pass of the CDC bg task can take long, and the CDC safe time
-  // must keep moving meanwhile.
+  // Also run by the heartbeats, which bring the reports.
   void UpdateCdcSafeTimesUnlocked(int64_t leader_term) REQUIRES(cdc_table_registry_mutex_);
 
   // Every cdc_table_safe_time_persist_interval_secs.
@@ -678,6 +688,7 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // ProcessSysCatalogChanges was called with. Not under the lock of the database: see there.
   std::unordered_map<xrepl::StreamId, HybridTime> cdc_table_catalog_safe_times_
       GUARDED_BY(cdc_table_registry_mutex_);
+  CdcTableSysCatalogPollers cdc_table_sys_catalog_pollers_ GUARDED_BY(cdc_table_registry_mutex_);
   CdcTableSafeTimeTracker cdc_table_safe_time_tracker_ GUARDED_BY(cdc_table_registry_mutex_);
   // The leader term of the heartbeats that cdc_table_safe_time_tracker_ has the reports of.
   std::optional<int64_t> cdc_table_safe_time_tracker_leader_term_
@@ -691,7 +702,7 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // reported the CDC safe times it hands out, which cdc_safe_times_ are then raised to: a tserver
   // that restarted gets none lower than it handed out before, as long as another one has it.
   std::optional<int64_t> cdc_safe_times_sent_leader_term_ GUARDED_BY(cdc_table_registry_mutex_);
-  // Only used by the CDC bg task.
+  // Only used by RunSafeTimeTask.
   MonoTime cdc_safe_times_persisted_at_;
 
   scoped_refptr<Counter> metric_refresh_failures_;

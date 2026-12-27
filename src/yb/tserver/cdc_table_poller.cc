@@ -35,6 +35,7 @@
 #include "yb/util/result.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
+#include "yb/util/sync_point.h"
 
 DEFINE_RUNTIME_bool(cdc_table_poller_local_get_changes, true,
     "Whether a CDC table poller calls GetChanges on the CDC service of its own tserver in process, "
@@ -110,6 +111,7 @@ CdcTablePoller::CdcTablePoller(
           /* auto_flags_version= */ nullptr, thread_pool, rpcs, local_client,
           /* source_client= */ nullptr, xcluster_consumer, leader_term, std::move(get_leader_term),
           /* is_automatic_mode= */ false, /* is_stream_paused= */ false, ts_uuid),
+      ts_uuid_(ts_uuid),
       cdc_state_table_(cdc_state_table),
       stream_id_str_(producer_tablet_info.stream_id.ToString()),
       // The empty HostPort makes the proxy call the service of this tserver in process. If the
@@ -297,6 +299,12 @@ Status CdcTablePoller::PrepareGetChangesRequest(cdc::GetChangesRequestPB* req) {
   if (GetProducerTabletInfo().tablet_id != master::kSysCatalogTabletId) {
     xcluster_consumer()->FillCdcTableGetChangesOptions(
         GetProducerTabletInfo().stream_id, GetProducerTabletInfo().tablet_id, options);
+  } else {
+    options->set_sys_catalog_poller_ts_uuid(ts_uuid_);
+    Status status;
+    std::pair<const std::string&, Status&> ts_uuid_and_status{ts_uuid_, status};
+    TEST_SYNC_POINT_CALLBACK("CdcTablePoller::PollSysCatalog", &ts_uuid_and_status);
+    RETURN_NOT_OK(status);
   }
   return Status::OK();
 }

@@ -66,6 +66,11 @@ class CDCServiceContext {
     return Status::OK();
   }
 
+  // Called when a CDC table poller on the tserver asks for changes of the sys catalog tablet,
+  // before anything can fail the request. See master::CdcsdkManager::SysCatalogPolled.
+  virtual void CdcTableSysCatalogPolled(
+      const xrepl::StreamId& stream_id, const std::string& ts_uuid) {}
+
 #ifdef __linux__
   // Returns the system-high cgroup for moving latency-sensitive threads into.
   // Returns nullptr when QoS cgroup management is not enabled.

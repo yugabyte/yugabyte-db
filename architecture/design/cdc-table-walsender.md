@@ -126,8 +126,8 @@ flowchart LR
 |---|---|---|
 | Internal stream | `CatalogManager::CreateCdcTableInternalStream`, `CdcsdkManager::RefreshCdcTableRegistry` | One per YSQL database except `yb_system`, plugin `yb_cdc_table`. Holds the polled tables, their tablets' cdc_state rows and barriers, and the sys catalog barrier. Created on a background pass or by the database's first slot. |
 | User slot | `CatalogManager::CreateNewCdcsdkStream`, `cdc_table_user_slot` | A slot record with no tables. Its only cdc_state row is its slot entry. |
-| Registry | `CdcsdkManager::RefreshRegistryEntry`, `CdcTablePollerRegistryPB` | Per active internal stream: the polled tables with their replica identities, their tablets, and tablet start positions. Names the tserver that polls the sys catalog. Changed one entry at a time, see [One database at a time](#one-database-at-a-time). Its version is the leader term in the high 32 bits and a count in the low ones (`NextCdcTableRegistryVersion`), so no version repeats across leaders; a tserver gets it on the heartbeat after it changes. |
-| Pollers | `tserver/cdc_table_poller.{h,cc}` on `XClusterPoller`; `XClusterConsumer::StartCdcTablePoller` | One per (internal stream, polled tablet), on the tablet's leader. The sys catalog poller runs on the named tserver, with a constant leader term. |
+| Registry | `CdcsdkManager::RefreshRegistryEntry`, `CdcTablePollerRegistryPB` | Per active internal stream: the polled tables with their replica identities, their tablets, tablet start positions, and the tserver that polls the sys catalog for it. Changed one entry at a time, see [One database at a time](#one-database-at-a-time). Its version is the leader term in the high 32 bits and a count in the low ones (`NextCdcTableRegistryVersion`), so no version repeats across leaders; a tserver gets it on the heartbeat after it changes. |
+| Pollers | `tserver/cdc_table_poller.{h,cc}` on `XClusterPoller`; `XClusterConsumer::StartCdcTablePoller` | One per (internal stream, polled tablet), on the tablet's leader. The sys catalog poller runs on the tserver that the stream's entry names, with a constant leader term. |
 | Output client | `tserver/cdc_table_output_client.cc` | Writes I/U/D rows as non-transactional `PGSQL_UPSERT`s. Keeps a transaction's aborted subtransactions from its BEGIN. Writes the table's OID, looked up once per DocDB table, a hidden one included (`CdcTableOutputClient::TableOid`). |
 | Catalog hook | `CdcsdkManager::ProcessSysCatalogChanges`, from `CDCServiceImpl::GetChanges` on the sys catalog tablet | Applies publication, table and replica identity changes before the sys catalog poller gets the response. |
 | CDC safe time | `XClusterConsumer::FillCdcTableSafeTimeReport`, `CdcTableSafeTimeTracker`, `CdcsdkManager::ComputeCdcSafeTimes` | Each tserver reports the minimum of its pollers' applied safe times per database with every heartbeat; the master takes, for each polled tablet, the highest time that covers it, and the minimum of those once every tablet is covered. |
@@ -331,9 +331,9 @@ Each tserver reports its pollers' safe times to the master with every heartbeat
   registry, and the sys catalog tablet if it is polled, once every one of them is covered. Otherwise the
   stream keeps its last value. Reports and registry are read under one mutex, so the registry is at least as
   new as the reports (Invariant 1.3). The value only moves up in a leader term. The heartbeats run it at most
-  every 500 ms, and the CDC background pass (`ComputeCdcSafeTimes`, 1 s) runs it after dropping the reports of
-  tservers that are no longer live. Both run it because a background pass can be held up for long, by sys
-  catalog writes or RPCs to tablets, and the CDC safe time must keep moving meanwhile.
+  every 500 ms, and a master task of its own (`CdcsdkManager::RunSafeTimeTask`, 1 s) runs it after dropping the
+  reports of tservers that are no longer live. Neither takes the lock of a database, which can be held for long,
+  across sys catalog writes and RPCs to tablets.
 - **A report covers its tablets after they move.** Every change of a tablet that commits at or below the safe
   time its poller had is in the CDC table, so an old report is still a lower bound. A tablet reported by two
   tservers, the old and the new leader, counts with the higher time, so a tserver that stops, and is not yet
@@ -732,9 +732,9 @@ stateDiagram-v2
 - **Retention.** The internal stream's restart time is the slowest slot's, so one slow slot holds the sys
   catalog's history and intents, and the CDC table's rows, for every slot of the database. User tablets follow
   their own rows.
-- **Isolation.** On the master each database has its own lock and registry entry
-  ([One database at a time](#one-database-at-a-time)). Databases share the sys catalog poller, and each tserver's
-  CDC table poller pool and rate limiter.
+- **Isolation.** On the master each database has its own lock, registry entry and sys catalog poller
+  ([One database at a time](#one-database-at-a-time)). Databases share each tserver's CDC table poller pool and
+  rate limiter.
 
 ### One database at a time
 
@@ -824,16 +824,21 @@ table is its only copy from then on.
 
 ### Sys catalog poller placement
 
-One tserver polls the sys catalog for every database, and its catalog safe time gates every user tablet
-through `max_commit_time`. `CdcsdkManager::ChooseSysCatalogPoller` picks it on every CDC background pass (1 s),
-and the chosen tserver learns of it on its next heartbeat:
+Each internal stream has its own poller of the sys catalog tablet, whose catalog safe time gates the user tablets of
+its database through `max_commit_time`. `CdcTableSysCatalogPollers` picks the tserver, by a hash of the stream and
+the tserver, so that a tserver that fails holds up only some databases. The master checks the choice every second in
+`RunSafeTimeTask`, and the tservers learn of a change with their next heartbeat:
 - **Eligible:** live tservers of the primary cluster on neither the blacklist nor the leader blacklist. Read
-  replicas and draining nodes never get the poller.
-- **Sticky:** the current poller is kept while its last heartbeat is younger than
-  `cdc_table_sys_catalog_poller_heartbeat_timeout_ms` (5 s). Another tserver qualifies only with a heartbeat
-  younger than half that, and the smallest UUID among those is taken only when the current poller no longer
-  qualifies. So a late heartbeat moves the poller at most once, and a tserver that comes back, leaves the
-  blacklist or joins with a smaller UUID doesn't take it.
+  replicas and draining nodes never get a poller.
+- **Sticky:** the current tserver keeps the poller while its last heartbeat is younger than
+  `cdc_table_sys_catalog_poller_heartbeat_timeout_ms` (5 s). Another one qualifies only with a heartbeat younger than
+  half that. So a late heartbeat moves the poller at most once, and a tserver that comes back, leaves the blacklist
+  or joins doesn't take it.
+- **Moved when its requests stop:** a tserver can heartbeat while its poller is stuck. The poller puts its tserver's
+  UUID in each GetChanges, and the master's CDC service notes it before anything can fail the request. After
+  `cdc_table_sys_catalog_poller_request_timeout_ms` (2 min) without one the poller moves to a tserver that hasn't had
+  its turn, and the timeout doubles, up to 16 times, until a tserver has kept asking for that long. A request that
+  fails counts as progress: another tserver would ask the same master the same thing.
 - **Fallbacks:** with no fresh candidate, any eligible tserver, which covers a new master leader that has had
   no heartbeats yet; with none of those, any live tserver.
 
@@ -1017,20 +1022,20 @@ lost, but nothing new comes out. Durations marked **[inferred]** add up the defa
 | Scenario | Correctness | Freshness and availability | Cost |
 |---|---|---|---|
 | High write throughput | Holds | The slowest tablet sets the lag for the whole database | Every change written twice; apply capped at 100 MB/s per tserver |
-| Leader changes, stuck tablets | Holds: re-reads land on the same keys | One stuck tablet pauses every slot of its database; a stuck sys catalog poller pauses every database | Up to 15 s of changes re-read per moved tablet |
+| Leader changes, stuck tablets | Holds: re-reads land on the same keys | One stuck tablet pauses every slot of its database; a stuck sys catalog poller pauses its databases for about 2 min | Up to 15 s of changes re-read per moved tablet |
 | Tablet splits | Holds | Each split pauses the database for 2–4 s **[inferred]** | Parent WAL kept until the children report |
 | New tables | Holds, except tables joining a polled colocated tablet | About 0.5 s of pause per new table in scope **[inferred]** | A bulk load is written twice |
-| Node add, remove, blacklist | Holds: moves are leader changes | Losing the sys catalog poller's node pauses every database for about 5 s | Mass re-reads |
+| Node add, remove, blacklist | Holds: moves are leader changes | Losing a node pauses the databases whose sys catalog poller it had for about 5 s | Mass re-reads |
 
 **Freshness.** A change is readable only once every polled tablet of its database has applied past it. The
 path adds the heartbeat that reports the pollers' safe times (`heartbeat_interval_ms`, 1 s), the master's
-computation on its CDC background pass (`catalog_manager_cdc_bg_task_wait_ms`, 1 s), the heartbeat to the
+computation with the heartbeats (every 500 ms at most), the heartbeat to the
 walsender's tserver (1 s), and for user tablets the catalog safe time's own trip, so the lag is a few seconds
 even when no tablet is slow **[inferred]**.
 
 **Nodes.** Adding, draining or removing a node moves its leaders; blacklisting moves all of them at once, and
 the database's safe time waits for the slowest new poller. The CDC table's own tablets move like any others,
-and its writers retry. The sys catalog poller leaves a blacklisted node within about a pass, and a stopped one
+and its writers retry. A sys catalog poller leaves a blacklisted node within about a second, and a stopped one
 after 5 s without heartbeats instead of the 60 s `tserver_unresponsive_timeout_ms`.
 
 ## Correctness
@@ -1419,8 +1424,8 @@ bound, and whether rows are deleted instead:
 |---|---|
 | The tablet leader's tserver submitting the op itself, from bounds the heartbeat brings every tserver, as `SetAllInitialCDCSDKRetentionBarriers` does | Built first and replaced: it needs a heartbeat field to every tserver, a thread on each, and per-tablet state for when to write. The master already knows the tablets and the bound, and its tablet tasks follow leaders and retry. |
 | The master's CDC background task, deleting rows | Every database's GC I/O through one process, in the same pass whose catalog safe time gates every user tablet. |
-| The sys catalog poller's tserver, deleting rows | Adds to the one point of stall for every database. |
-| One tserver per database, named by the master, deleting rows | Needs the sys catalog poller's placement, heartbeat and stickiness rules again, and reads one database's table remotely from one node. |
+| The sys catalog poller's tserver, deleting rows | Adds to what the CDC safe time of a database waits on. |
+| One tserver per database, named by the master, deleting rows | Needs the placement, heartbeat and stickiness rules of the sys catalog pollers again, and reads one database's table remotely from one node. |
 | A YSQL background worker per database running `DELETE` | Needs per-database workers, their own failover and an election, and deletes transactionally through postgres. |
 
 **How garbage collection drops rows.** Compaction drops rows below a bound written to the WAL: it reads and
@@ -1482,7 +1487,8 @@ writes nothing per row, and costs a new ChangeMetadata field and changes to shar
 | `TEST_cdc_table_output_client_fail_writes` | false | tserver, test | 1 | Fails every write to the CDC table. |
 | `TEST_cdc_table_output_client_fail_commit_once_tablet` | "" | tserver, test | 1 | Fails once the first write of that tablet that commits a transaction begun in an earlier write. |
 | `TEST_cdcsdk_skip_cdc_table_registry_refresh` | false | master, test | 2 | Skips the registry refresh in the CDC background task. |
-| `cdc_table_sys_catalog_poller_heartbeat_timeout_ms` | 5000 | master, runtime | 3 | Heartbeat age after which the sys catalog poller moves; a candidate needs half that. |
+| `cdc_table_sys_catalog_poller_heartbeat_timeout_ms` | 5000 | master, runtime | 3 | Heartbeat age after which a sys catalog poller moves; a candidate needs half that. |
+| `cdc_table_sys_catalog_poller_request_timeout_ms` | 120000 | master, runtime | 16 | Time without a GetChanges after which a sys catalog poller moves off a tserver that heartbeats. Has to be longer than a poller's longest retry delay (`replication_failure_delay_exponent`). |
 | `TEST_cdcsdk_fail_cdc_table_refresh_of_database` | 0 | master, test | 16 | Fails the refresh of the database with this OID. |
 | `cdc_table_poller_slot_restart_time_read_interval_ms` | 1000 | tserver, runtime | 6 | How often the sys catalog poller reads the internal slot entry's restart time. |
 | `TEST_cdc_table_poller_retain_sys_catalog_at_slot_restart` | true | tserver, test | 6 | Hold the sys catalog checkpoint at that restart time. |
@@ -1541,7 +1547,7 @@ The table names each file by its part after `cdcsdk_cdc_table_`, with its layer:
 | G3 catalog at commit | `scope` (3): `ReplicaIdentityChanges*`, `HistoryKeptForReplicaIdentity`. `reader` (7): `WalsenderStreamsMoreColumnTypes`, `WalsenderStreamsTransactionsWithSavepoints`, `ReplicaIdentityIsTheTables`, `CDCSDKCdcTableDdlModeMixTest.WalsenderRefusesMode`. `reader_publication` (8): `WalsenderStreamsNewTable`, `WalsenderStreamsDroppedTable`, `WalsenderPgoutput*`. `reader_ddl` (8): `CDCSDKCdcTableDdlInTransactionTest.*` (both plugins), `CDCSDKCdcTableReaderDdlWalsenderTest`, `CDCSDKCdcTableChangeBeforeTableReplacedTest.*`, `WalsenderStreamsTableRewrite`, `WalsenderStreamsTableDeletedBeforeRead`, `WalsenderStreamsAcrossOtherCatalogChanges`, `ReplicaIdentityKeptAcrossRewrite`, `SysCatalogRetainedForSlotOfEmptyPublication`. `system` (11): `CDCSDKCdcTableDdlInTransactionTest.ResendsUnconfirmedTransactionWithDdl` | Other catalog tables outside the watched set |
 | G4 catalog path | `scope` (3): `SysCatalogPollerLeavesBlacklistedTserver`, `SysCatalogPollerNotOnReadReplica`, `SysCatalogPollerLeavesTserverWithoutHeartbeats`, `OverlappingSysCatalogPollers`, `SysCatalogCheckpointDoesNotGoBack`. `system` (11): `SysCatalogPollerLeavesBlacklistedAndSilentTservers` | Adding or removing a node with a walsender streaming |
 | G5 garbage collection | `gc` (9), each run once: `GcKeepsRowsOfSlowestSlot`, `BoundTooHighDeletesRowsASlotNeeds` (the negative, with `TEST_cdc_table_gc_bound_offset_ms`), `UserTableOfTheSameNameKept` (a table of the same name in another schema), `GcAfterLastSlotDropped`, `FilesBelowBoundGoAtNextCompaction` (compaction trigger 2, history retention 0), `GcBoundSurvivesRestart`, `GcDisabled`. DocDB unit tests (9) in `compaction_file_filter-test` and `docdb-test` for both drop rules | `GcKeepsRowsAcrossWalsenderRestart`, `GcFollowsAcks`, `SlotCreatedDuringGc`, `GcAcrossMasterFailover`, `GcAcrossCdcTableLeaderChanges`, `GcBoundSurvivesRemoteBootstrap`, `RowsWrittenAgainBelowBoundGoAtCompaction`, `DroppedTableRowsCollectedAfterSlotPassesDrop`, `GcWithTransactionalDdl`, a check that each row's write hybrid time is at least its commit time less the maximum clock skew; invalidation: `SlotInvalidatedWhenBehind`, `IdleSlotNotInvalidated`, `StreamingSlotStopsBeforeGc`, `ReadsStopWithoutHeartbeats`, `InvalidationAcrossMasterFailover` |
-| Safety and isolation | `isolation` (16): `RefreshOfOneDatabaseFails`, `NewMasterLeaderWhileRefreshFails`, `CdcTableOfOneDatabaseIsReplaced`, `DropLastSlot*`, `OneDatabaseIsLocked` | DDL and DML on the CDC table refused; deleting an internal stream refused; a REPLICATION role that isn't a superuser streams; failover and switchover with slots; each [recovery workflow](#admin-recovery) |
+| Safety and isolation | `isolation` (16): `RefreshOfOneDatabaseFails`, `NewMasterLeaderWhileRefreshFails`, `CdcTableOfOneDatabaseIsReplaced`, `DropLastSlot*`, `OneDatabaseIsLocked`, `SysCatalogPollerMovesWhenItsRequestsStop`; unit test `cdc_table_sys_catalog_pollers-test` (16) | DDL and DML on the CDC table refused; deleting an internal stream refused; a REPLICATION role that isn't a superuser streams; failover and switchover with slots; each [recovery workflow](#admin-recovery) |
 | Flags and scale | `system` (11): `CDCSDKCdcTablePollerFlagTest` (the sys catalog poller's two flags), `ManySlotsStreamUnderLoad` (12 slots). `poller` (13): `CDCSDKCdcTablePollerTest`, `CDCSDKCdcTablePollerFlagOffTest`. `poller_system` (13): `CDCSDKCdcTablePollerPerformanceFlagTest`. `reader_performance` (14): `WalsenderStreamsWithUseTableBasedCdc`, `WalsenderStreamsWithoutObjectLocks`, `WalsenderBatchesOutput`. `scope` (3) and `system` (11): `*UnderLoad` | Throughput and lag over many tablets; CDC table size over time; a debug-build run |
 
 Disabled tests, each a known gap:
@@ -1631,8 +1637,9 @@ fixed, fails where its comment says: the target refuses the DDL that creates the
    - pgoutput sends extra RELATIONs with the same schema, and none after a DDL transaction when the schema
      equals the last one sent; every change with a new schema had its RELATION.
    - Before images of rows written before ADD COLUMN omit the new column, where PostgreSQL prints null.
-8. **One point of stall for every database.** A sys catalog poller's tserver that hangs while it heartbeats
-   keeps the poller, and the catalog safe time stops everywhere.
+8. **A stuck sys catalog poller.** On a tserver that hangs while it heartbeats, it keeps the CDC safe times of its
+   databases for `cdc_table_sys_catalog_poller_request_timeout_ms` (2 min). One that asks and gets nowhere isn't
+   moved.
 9. **Reader limits.** A commit group over 100,000 rows is read in one query; 21 restart-read errors in a row stop
    the walsender. A walsender started with the `hash_range` option is refused: the reader doesn't filter by hash
    range.
@@ -1807,7 +1814,7 @@ There are no layers 5 and 10.
 | 13 | Poller performance: local in-thread GetChanges, empty applies skipped, `LEADER_NOT_READY` retried, a poller's cdc_state write bounded by the deadline | Rows and safe time are the same with each optimization on and off; a full GetChanges semaphore is no poll failure | `integration-tests/cdcsdk_cdc_table_poller-test.cc`, `cdcsdk_cdc_table_poller_system-test.cc` | Speed up the CDC table pollers. |
 | 14 | Reader performance: output batching, no object locks for the reader | Output is the same with `records_per_flush` > 1; a DDL isn't held back by a walsender reading the CDC table | `integration-tests/cdcsdk_cdc_table_reader_performance-test.cc` | Batch the walsender's output and skip object locks for the CDC table. |
 | 15 | CDC safe time from heartbeat reports, persisted every 30 s; layer 2's use of the xCluster safe time table and service removed | Layer 2's contract (G1), with every tablet covered by a report before a time is computed; a new master leader starts from the persisted time | `master/cdc_table_safe_time_tracker-test.cc`, layer 2's and 3's tests | Compute the CDC safe time from per-tserver reports in the heartbeat. |
-| 16 | Isolation between databases on the master: a lock and a refresh result per database | A database that fails or waits doesn't stop another's registry, slot creation, catalog changes or CDC safe time; a failed refresh loses no change (G1) | `integration-tests/cdcsdk_cdc_table_isolation-test.cc` | Give each database its own lock and refresh result. |
+| 16 | Isolation between databases on the master: a lock, a refresh result and a sys catalog poller per database, the CDC safe times on their own task | A database that fails or waits doesn't stop another's registry, slot creation, catalog changes or CDC safe time; a failed refresh loses no change (G1) | `integration-tests/cdcsdk_cdc_table_isolation-test.cc`, `master/cdc_table_sys_catalog_pollers-test.cc` | Two commits: a lock and a refresh result per database; the safe time task and a sys catalog poller per stream. |
 
 Rules for the restack:
 - **Tests per layer.** Each layer's tests go in a test file named for that layer, or into an existing test

@@ -444,6 +444,9 @@ message GetChangesCdcTableOptionsPB {
   // catalog tablet.
   optional fixed64 max_commit_time = 1;
   repeated GetChangesTableReplicaIdentitiesPB tables = 2;
+  // Set for the sys catalog tablet: the tserver of the poller. The master moves the poller to
+  // another tserver when the requests of this one stop.
+  optional string sys_catalog_poller_ts_uuid = 3;
 }
 
 message KeyValuePairPB {
