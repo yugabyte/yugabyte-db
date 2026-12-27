@@ -112,6 +112,11 @@ class MasterCDCServiceContextImpl : public cdc::CDCServiceContext {
         stream_id, resp, deadline);
   }
 
+  void CdcTableSysCatalogPolled(
+      const xrepl::StreamId& stream_id, const std::string& ts_uuid) override {
+    master_.catalog_manager_impl()->GetCdcsdkManagerImpl().SysCatalogPolled(stream_id, ts_uuid);
+  }
+
  private:
   MasterTabletServer& master_tablet_server_;
   Master& master_;

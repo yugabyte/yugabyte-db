@@ -96,12 +96,20 @@ class CDCSDKCdcTableScopeTest : public CDCSDKCdcTableSafeTimeTest {
     return VERIFY_RESULT(InternalStream())->StreamId();
   }
 
-  // The uuid of the tserver that the master names to poll the sys catalog tablet.
-  Result<std::string> SysCatalogPollerUuid() {
-    return VERIFY_RESULT(VERIFY_RESULT(LeaderCatalogManager())
-                             ->GetCdcsdkManagerImpl()
-                             .GetCdcTableRegistry())
-        .sys_catalog_poller_ts_uuid();
+  // The uuid of the tserver that the master names to poll the sys catalog tablet for the internal
+  // stream, by default the one of the test database.
+  Result<std::string> SysCatalogPollerUuid(
+      const std::optional<xrepl::StreamId>& stream_id = std::nullopt) {
+    const auto id =
+        stream_id ? *stream_id : VERIFY_RESULT(InternalStream())->StreamId();
+    const auto registry = VERIFY_RESULT(
+        VERIFY_RESULT(LeaderCatalogManager())->GetCdcsdkManagerImpl().GetCdcTableRegistry());
+    for (const auto& stream : registry.streams()) {
+      if (stream.stream_id() == id.ToString()) {
+        return stream.sys_catalog_poller_ts_uuid();
+      }
+    }
+    return STATUS_FORMAT(NotFound, "Internal stream $0 is not in the registry", id);
   }
 
   // The running tservers that run a poller of the sys catalog tablet.

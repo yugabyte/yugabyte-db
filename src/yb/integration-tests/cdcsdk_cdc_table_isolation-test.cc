@@ -15,6 +15,7 @@
 #include <atomic>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "yb/integration-tests/cdcsdk_cdc_table_scope_test_base.h"
@@ -31,6 +32,7 @@
 
 DECLARE_uint32(TEST_cdcsdk_fail_cdc_table_refresh_of_database);
 DECLARE_bool(TEST_enable_sync_points);
+DECLARE_int32(cdc_table_sys_catalog_poller_request_timeout_ms);
 
 namespace yb::cdc {
 
@@ -310,6 +312,41 @@ TEST_F(CDCSDKCdcTableIsolationTest, OneDatabaseIsLocked) {
   unlock = true;
   ASSERT_OK(LoggedWaitFor(
       [&] { return slot_created.load(); }, kTimeout, "Wait for the slot of the bad database"));
+}
+
+// The pollers of the sys catalog tablet on one tserver stop asking, while the tserver heartbeats.
+// The master moves them to other tservers, and leaves the rest where they are.
+TEST_F(CDCSDKCdcTableIsolationTest, SysCatalogPollerMovesWhenItsRequestsStop) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_table_sys_catalog_poller_request_timeout_ms) =
+      5000 * kTimeMultiplier;
+  ASSERT_NO_FATALS(SetUpTwoDatabases());
+  const auto stream_id = ASSERT_RESULT(InternalStream())->StreamId();
+  const auto bad_stream_id = ASSERT_RESULT(InternalStream(kBadDatabase))->StreamId();
+  const auto before = ASSERT_RESULT(SysCatalogPollerUuid(stream_id));
+  const auto stuck_ts_uuid = ASSERT_RESULT(SysCatalogPollerUuid(bad_stream_id));
+
+  SyncPointScope sync_point;
+  sync_point->SetCallBack("CdcTablePoller::PollSysCatalog", [&stuck_ts_uuid](void* arg) {
+    auto& [ts_uuid, status] = *static_cast<std::pair<const std::string&, Status&>*>(arg);
+    if (ts_uuid == stuck_ts_uuid) {
+      status = STATUS(InternalError, "Stuck by the test");
+    }
+  });
+  sync_point->EnableProcessing();
+
+  for (const auto& [id, oid] : {std::pair(stream_id, oid_), std::pair(bad_stream_id, bad_oid_)}) {
+    ASSERT_OK(LoggedWaitFor(
+        [&, id = id]() -> Result<bool> {
+          return VERIFY_RESULT(SysCatalogPollerUuid(id)) != stuck_ts_uuid;
+        },
+        kTimeout, Format("Wait for the sys catalog poller of stream $0 to move", id)));
+    ASSERT_RESULT(WaitForCdcSafeTime(0, oid, Now()));
+  }
+  if (before != stuck_ts_uuid) {
+    ASSERT_EQ(ASSERT_RESULT(SysCatalogPollerUuid(stream_id)), before);
+  }
+  ASSERT_NO_FATALS(CheckOtherDatabaseGoesOn("after_move"));
 }
 
 }  // namespace yb::cdc

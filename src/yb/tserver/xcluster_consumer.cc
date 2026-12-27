@@ -616,8 +616,7 @@ void XClusterConsumer::AddCdcTableTablets() {
       add_tablet(tablet_id);
     }
     // No tserver hosts the sys catalog tablet, so the master names the one to poll it.
-    if (stream.poll_sys_catalog() &&
-        cdc_table_registry_.sys_catalog_poller_ts_uuid() == ts_uuid_) {
+    if (stream.poll_sys_catalog() && stream.sys_catalog_poller_ts_uuid() == ts_uuid_) {
       add_tablet(master::kSysCatalogTabletId);
     }
   }

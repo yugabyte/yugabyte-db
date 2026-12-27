@@ -52,6 +52,21 @@ DEFINE_RUNTIME_int32(catalog_manager_cdc_bg_task_wait_ms, 1000,
 
 namespace yb::master {
 
+namespace {
+
+constexpr auto kSafeTimeTaskInterval = 1s;
+
+Status InitTask(BackgroundTask* task) {
+  RETURN_NOT_OK(task->Init());
+  auto status = task->Wake();
+  if (!status.ok()) {
+    task->Shutdown();
+  }
+  return status;
+}
+
+}  // namespace
+
 CatalogManagerCdcBgTasks::CatalogManagerCdcBgTasks(Master* master)
     : catalog_manager_(master->catalog_manager_impl()) {}
 
@@ -63,26 +78,30 @@ Status CatalogManagerCdcBgTasks::Init() {
       "catalog manager",
       "cdc-bgtasks",
       std::chrono::milliseconds(FLAGS_catalog_manager_cdc_bg_task_wait_ms));
-  Status s = task_->Init();
-  if (!s.ok()) {
+  auto status = InitTask(task_.get());
+  if (!status.ok()) {
     task_.reset();
-    return s;
+    return status;
   }
-  s = task_->Wake();
-  if (!s.ok()) {
-    task_->Shutdown();
-    task_.reset();
-    return s;
+  safe_time_task_ = std::make_unique<BackgroundTask>(
+      [this] { RunSafeTimeTask(); }, "catalog manager", "cdc-safe-time", kSafeTimeTaskInterval);
+  status = InitTask(safe_time_task_.get());
+  if (!status.ok()) {
+    safe_time_task_.reset();
+    Shutdown();
   }
-  return Status::OK();
+  return status;
 }
 
 void CatalogManagerCdcBgTasks::Shutdown() {
-  if (!task_) {
-    return;
+  if (safe_time_task_) {
+    safe_time_task_->Shutdown();
+    safe_time_task_.reset();
   }
-  task_->Shutdown();
-  task_.reset();
+  if (task_) {
+    task_->Shutdown();
+    task_.reset();
+  }
 }
 
 void CatalogManagerCdcBgTasks::Wake() {
@@ -120,6 +139,13 @@ void CatalogManagerCdcBgTasks::Run() {
                  << l.catalog_status().ToString();
   } else if (l.leader_status().ok()) {
     RunOnceAsLeader(l.epoch());
+  }
+}
+
+void CatalogManagerCdcBgTasks::RunSafeTimeTask() {
+  SCOPED_LEADER_SHARED_LOCK(l, catalog_manager_);
+  if (l.catalog_status().ok() && l.leader_status().ok()) {
+    catalog_manager_->cdcsdk_manager_->RunSafeTimeTask(l.epoch());
   }
 }
 

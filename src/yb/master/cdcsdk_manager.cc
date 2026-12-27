@@ -68,12 +68,6 @@ DEFINE_test_flag(uint32, cdcsdk_fail_cdc_table_refresh_of_database, 0,
 
 DECLARE_bool(cdcsdk_enable_dynamic_table_addition_with_table_cleanup);
 
-DEFINE_RUNTIME_int32(cdc_table_sys_catalog_poller_heartbeat_timeout_ms, 5000,
-    "The time without a heartbeat after which the master moves the poller of the sys catalog "
-    "tablet of the CDC table off its tserver, rather than wait for "
-    "tserver_unresponsive_timeout_ms. A tserver gets that poller anew only if its last heartbeat "
-    "is within half of this time.");
-
 DEFINE_RUNTIME_uint64(cdc_table_gc_retention_ms, 900000,
     "How far below the garbage collection bound of a CDC table the master leader sends the bound "
     "to its tablets. The bound is a time that no replication slot of the database reads a change "
@@ -144,51 +138,33 @@ bool AnyTakesBeforeImages(const CdcTablePolledTablePB& polled_table) {
   });
 }
 
-// The tserver that polls the sys catalog tablet for every database. The catalog safe time of every
-// database, and so the CDC safe time of all of their tablets, waits on it, so it should be a
-// tserver of the primary cluster that is not being drained and that heartbeats. The current one is
-// kept while it qualifies, with twice the leeway on its heartbeats, so that a late heartbeat does
-// not move the poller back and forth; otherwise the one with the smallest uuid is chosen.
-std::string ChooseSysCatalogPoller(
-    const CatalogManager& catalog_manager, const TSManager& ts_manager,
-    const std::string& current) {
-  const auto heartbeat_timeout =
-      MonoDelta::FromMilliseconds(FLAGS_cdc_table_sys_catalog_poller_heartbeat_timeout_ms);
-  TSDescriptorVector eligible;
+// The live tservers, for CdcTableSysCatalogPollers.
+std::vector<CdcTableSysCatalogPollers::Candidate> GetSysCatalogPollerCandidates(
+    const CatalogManager& catalog_manager, const TSManager& ts_manager) {
+  std::unordered_set<std::string> eligible_ts_uuids;
   auto placement_uuid = catalog_manager.placement_uuid();
   auto blacklist = catalog_manager.BlacklistSetFromPB();
   auto leader_blacklist = catalog_manager.BlacklistSetFromPB(/* leader_blacklist= */ true);
   if (placement_uuid.ok() && blacklist.ok() && leader_blacklist.ok()) {
+    TSDescriptorVector eligible;
     ts_manager.GetAllLiveDescriptorsInCluster(
         &eligible, *placement_uuid, *blacklist, /* primary_cluster= */ true);
-    std::erase_if(eligible, [&leader_blacklist](const auto& tserver) {
-      return tserver->IsBlacklisted(*leader_blacklist);
-    });
-  }
-  auto candidates = eligible;
-  std::erase_if(candidates, [&](const auto& tserver) {
-    const auto max_heartbeat_age =
-        tserver->permanent_uuid() == current ? heartbeat_timeout : heartbeat_timeout / 2;
-    return tserver->TimeSinceHeartbeat() >= max_heartbeat_age;
-  });
-  // Right after this master becomes the leader, no tserver has heartbeated to it yet.
-  if (candidates.empty()) {
-    candidates = std::move(eligible);
-  }
-  // Rather a poor home than none: without a poller, no database has a CDC safe time.
-  if (candidates.empty()) {
-    ts_manager.GetAllLiveDescriptors(&candidates);
-  }
-  std::string chosen;
-  for (const auto& tserver : candidates) {
-    if (tserver->permanent_uuid() == current) {
-      return current;
-    }
-    if (chosen.empty() || tserver->permanent_uuid() < chosen) {
-      chosen = tserver->permanent_uuid();
+    for (const auto& tserver : eligible) {
+      if (!tserver->IsBlacklisted(*leader_blacklist)) {
+        eligible_ts_uuids.insert(tserver->permanent_uuid());
+      }
     }
   }
-  return chosen;
+  TSDescriptorVector live;
+  ts_manager.GetAllLiveDescriptors(&live);
+  std::vector<CdcTableSysCatalogPollers::Candidate> result;
+  for (const auto& tserver : live) {
+    result.push_back(CdcTableSysCatalogPollers::Candidate{
+        .ts_uuid = tserver->permanent_uuid(),
+        .time_since_heartbeat = tserver->TimeSinceHeartbeat(),
+        .is_eligible = eligible_ts_uuids.contains(tserver->permanent_uuid())});
+  }
+  return result;
 }
 
 CoarseTimePoint GetDeadline(const rpc::RpcContext* rpc) {
@@ -1894,7 +1870,6 @@ Status CdcsdkManager::UpdateCdcTablePolledTablets(
 void CdcsdkManager::RefreshCdcTableRegistry(const LeaderEpoch& epoch) {
   TEST_SYNC_POINT("CdcsdkManager::RefreshCdcTableRegistry::Start");
   StartCdcTableRegistry(epoch);
-  UpdateSysCatalogPoller(epoch);
 
   // Read before the streams: a stream that is in the registry by now and not among them is gone.
   std::map<xrepl::StreamId, NamespaceId> polled_streams;
@@ -1986,31 +1961,29 @@ void CdcsdkManager::StartCdcTableRegistry(const LeaderEpoch& epoch) {
     }
   }
 
-  {
-    std::lock_guard l(cdc_table_registry_mutex_);
-    if (cdc_table_registry_leader_term_ == epoch.leader_term) {
-      return;
-    }
-    cdc_table_registry_leader_term_ = epoch.leader_term;
-    // What an earlier leader term of this master left does not hold for what another master has
-    // done since.
-    cdc_table_registry_.clear_streams();
-    cdc_table_registry_.clear_unloaded_stream_ids();
-    cdc_table_catalog_safe_times_.clear();
-    cdc_table_refresh_failures_.clear();
-    cdc_table_split_reports_.clear();
-    for (const auto& [stream_id, _] : polled_streams) {
-      cdc_table_registry_.add_unloaded_stream_ids(stream_id.ToString());
-    }
-    cdc_table_polled_streams_ = std::move(polled_streams);
-    // Each persisted time was a CDC safe time, and the changes up to it are in the CDC table for
-    // good.
-    cdc_safe_times_ = std::move(persisted_safe_times);
-    RegistryChangedUnlocked(epoch.leader_term);
-    LOG(INFO) << "New CDC table poller registry in leader term " << epoch.leader_term << ": "
-              << cdc_table_registry_.ShortDebugString();
+  std::lock_guard l(cdc_table_registry_mutex_);
+  if (cdc_table_registry_leader_term_ == epoch.leader_term) {
+    return;
   }
-  UpdateSysCatalogPoller(epoch);
+  cdc_table_registry_leader_term_ = epoch.leader_term;
+  // What an earlier leader term of this master left does not hold for what another master has
+  // done since.
+  cdc_table_registry_.clear_streams();
+  cdc_table_registry_.clear_unloaded_stream_ids();
+  cdc_table_sys_catalog_pollers_.Clear();
+  cdc_table_catalog_safe_times_.clear();
+  cdc_table_refresh_failures_.clear();
+  cdc_table_split_reports_.clear();
+  for (const auto& [stream_id, _] : polled_streams) {
+    cdc_table_registry_.add_unloaded_stream_ids(stream_id.ToString());
+  }
+  cdc_table_polled_streams_ = std::move(polled_streams);
+  // Each persisted time was a CDC safe time, and the changes up to it are in the CDC table for
+  // good.
+  cdc_safe_times_ = std::move(persisted_safe_times);
+  RegistryChangedUnlocked(epoch.leader_term);
+  LOG(INFO) << "New CDC table poller registry in leader term " << epoch.leader_term << ": "
+            << cdc_table_registry_.ShortDebugString();
 }
 
 Status CdcsdkManager::RefreshDatabase(
@@ -2227,11 +2200,14 @@ void CdcsdkManager::RegistryChangedUnlocked(int64_t leader_term) {
 void CdcsdkManager::PublishRegistryEntry(
     cdc::CdcTableStreamEntryPB entry, const LeaderEpoch& epoch) {
   const auto stream_id = CHECK_RESULT(xrepl::StreamId::FromString(entry.stream_id()));
+  const auto candidates = GetSysCatalogPollerCandidates(catalog_manager_, *master_.ts_manager());
   std::lock_guard l(cdc_table_registry_mutex_);
   if (cdc_table_registry_leader_term_ != epoch.leader_term) {
     return;
   }
   cdc_table_polled_streams_[stream_id] = entry.namespace_id();
+  entry.set_sys_catalog_poller_ts_uuid(
+      cdc_table_sys_catalog_pollers_.Choose(stream_id, candidates, MonoTime::Now()));
   auto* streams = cdc_table_registry_.mutable_streams();
   const auto it = std::ranges::find(
       *streams, entry.stream_id(), [](const auto& stream) { return stream.stream_id(); });
@@ -2258,6 +2234,7 @@ void CdcsdkManager::RemoveRegistryEntry(
   if (cdc_table_polled_streams_.erase(stream_id) == 0) {
     return;
   }
+  cdc_table_sys_catalog_pollers_.Remove(stream_id);
   cdc_table_catalog_safe_times_.erase(stream_id);
   cdc_table_split_reports_.erase(stream_id);
   cdc_safe_times_.erase(stream_id);
@@ -2320,24 +2297,57 @@ void CdcsdkManager::RecordRefreshResult(
   }
 }
 
-void CdcsdkManager::UpdateSysCatalogPoller(const LeaderEpoch& epoch) {
-  std::string current;
-  {
-    std::lock_guard l(cdc_table_registry_mutex_);
-    current = cdc_table_registry_.sys_catalog_poller_ts_uuid();
-  }
-  auto chosen = ChooseSysCatalogPoller(catalog_manager_, *master_.ts_manager(), current);
-  if (chosen == current) {
+void CdcsdkManager::SysCatalogPolled(
+    const xrepl::StreamId& stream_id, const std::string& ts_uuid) {
+  if (!FLAGS_TEST_cdcsdk_enable_cdc_table) {
     return;
   }
+  const auto leader_term = catalog_manager_.GetLeaderEpochInternal().leader_term;
+  std::lock_guard l(cdc_table_registry_mutex_);
+  if (cdc_table_registry_leader_term_ == leader_term) {
+    cdc_table_sys_catalog_pollers_.RequestReceived(stream_id, ts_uuid, MonoTime::Now());
+  }
+}
+
+void CdcsdkManager::MoveSysCatalogPollers(const LeaderEpoch& epoch) {
+  const auto candidates = GetSysCatalogPollerCandidates(catalog_manager_, *master_.ts_manager());
   std::lock_guard l(cdc_table_registry_mutex_);
   if (cdc_table_registry_leader_term_ != epoch.leader_term) {
     return;
   }
-  LOG(INFO) << "The sys catalog tablet is polled by tserver " << chosen << ", before by "
-            << (current.empty() ? "none" : current);
-  cdc_table_registry_.set_sys_catalog_poller_ts_uuid(std::move(chosen));
-  RegistryChangedUnlocked(epoch.leader_term);
+  bool changed = false;
+  for (auto& entry : *cdc_table_registry_.mutable_streams()) {
+    const auto stream_id = CHECK_RESULT(xrepl::StreamId::FromString(entry.stream_id()));
+    const auto failure_it = cdc_table_refresh_failures_.find(stream_id);
+    if (failure_it != cdc_table_refresh_failures_.end() && failure_it->second.cdc_table_is_wrong) {
+      continue;
+    }
+    auto ts_uuid = cdc_table_sys_catalog_pollers_.Choose(stream_id, candidates, MonoTime::Now());
+    if (ts_uuid == entry.sys_catalog_poller_ts_uuid()) {
+      continue;
+    }
+    LOG(INFO) << "The sys catalog tablet is polled for internal stream " << stream_id
+              << " by tserver " << ts_uuid << " from here on, before by "
+              << (entry.sys_catalog_poller_ts_uuid().empty() ? "none"
+                                                             : entry.sys_catalog_poller_ts_uuid());
+    entry.set_sys_catalog_poller_ts_uuid(std::move(ts_uuid));
+    changed = true;
+  }
+  if (changed) {
+    RegistryChangedUnlocked(epoch.leader_term);
+  }
+}
+
+void CdcsdkManager::RunSafeTimeTask(const LeaderEpoch& epoch) {
+  if (!FLAGS_TEST_cdcsdk_enable_cdc_table) {
+    return;
+  }
+  if (!FLAGS_TEST_cdcsdk_skip_cdc_table_registry_refresh) {
+    StartCdcTableRegistry(epoch);
+    MoveSysCatalogPollers(epoch);
+  }
+  ComputeCdcSafeTimes(epoch);
+  PersistCdcSafeTimes(epoch);
 }
 
 void CdcsdkManager::ComputeCdcSafeTimes(const LeaderEpoch& epoch) {
@@ -2524,10 +2534,6 @@ uint64_t CdcsdkManager::NextCdcTableRegistryVersion(int64_t leader_term) {
 void CdcsdkManager::RunBgTasks(const LeaderEpoch& epoch) {
   if (FLAGS_TEST_cdcsdk_enable_cdc_table && !FLAGS_TEST_cdcsdk_skip_cdc_table_registry_refresh) {
     RefreshCdcTableRegistry(epoch);
-  }
-  if (FLAGS_TEST_cdcsdk_enable_cdc_table) {
-    ComputeCdcSafeTimes(epoch);
-    PersistCdcSafeTimes(epoch);
   }
 
   if (!FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) {
