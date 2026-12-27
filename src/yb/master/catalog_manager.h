@@ -3516,10 +3516,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // from: a reader of the CDC table reads the catalog as of the changes from its restart time on.
   // The restart time only moves forward. initial_restart_time is for before the first slot has its
   // entry. Returns the restart time that the entry has after the call, or kInvalid if there is no
-  // entry.
+  // entry. Sets *slowest_slot_id, if given, to the slot with the lowest restart time.
   Result<HybridTime> UpdateCdcTableInternalSlotEntry(
       const xrepl::StreamId& stream_id, const std::vector<xrepl::StreamId>& slot_ids,
-      std::optional<HybridTime> initial_restart_time = std::nullopt);
+      std::optional<HybridTime> initial_restart_time = std::nullopt,
+      xrepl::StreamId* slowest_slot_id = nullptr);
 
   // Marks the record (SysCdcsdkPublicationDdlStateEntryPB) ABORTED, which is all a failing
   // publication DDL has to do. The rollback itself is left to CleanUpAbortedPublicationDdlStates.

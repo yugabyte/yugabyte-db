@@ -868,6 +868,16 @@ uint64_t ActiveTimeOfNewTabletRow(const CDCStreamInfo& stream) {
   return GetCurrentTimeMicros();
 }
 
+void SetCdcTableSlotInfo(const SysCDCStreamEntryPB& entry, CDCStreamInfoPB* stream_info) {
+  if (!entry.cdc_table_user_slot()) {
+    return;
+  }
+  stream_info->set_cdc_table_user_slot(true);
+  if (entry.has_cdc_table_invalidated_time()) {
+    stream_info->set_cdc_table_invalidation_reason(entry.cdc_table_invalidation_reason());
+  }
+}
+
 // Whether the request creates a replication slot in a database whose changes are written to a
 // CDC table. Such a slot has no tables of its own, see SysCDCStreamEntryPB.
 bool IsCdcTableUserSlotCreationRequest(
@@ -2541,7 +2551,8 @@ Status CatalogManager::AlterPublicationModifyTables(
       // A replication slot of a database with a CDC table has no tables. The tables that enter its
       // scope go to the internal stream of the database, below.
       if (l->pb.cdc_table_user_slot()) {
-        has_cdc_table_user_slot = true;
+        // Nothing reads the tables for a slot that is counted out.
+        has_cdc_table_user_slot |= !l->pb.cdc_table_invalidation_fenced();
         continue;
       }
 
@@ -4364,7 +4375,7 @@ Status CatalogManager::AddCatalogTablesToCdcTableInternalStream(
 
 Result<HybridTime> CatalogManager::UpdateCdcTableInternalSlotEntry(
     const xrepl::StreamId& stream_id, const std::vector<xrepl::StreamId>& slot_ids,
-    std::optional<HybridTime> initial_restart_time) {
+    std::optional<HybridTime> initial_restart_time, xrepl::StreamId* slowest_slot_id) {
   const cdc::CDCStateTableKey key{kCDCSDKSlotEntryTabletId, stream_id};
   const auto existing = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
       key, cdc::CDCStateTableEntrySelector().IncludeRecordIdCommitTime()));
@@ -4375,8 +4386,12 @@ Result<HybridTime> CatalogManager::UpdateCdcTableInternalSlotEntry(
         {kCDCSDKSlotEntryTabletId, slot_id},
         cdc::CDCStateTableEntrySelector().IncludeRecordIdCommitTime()));
     // A slot that is being created has no entry yet. It starts after every slot that has one.
-    if (entry && entry->record_id_commit_time) {
-      restart_time = std::min(restart_time, HybridTime(*entry->record_id_commit_time));
+    if (entry && entry->record_id_commit_time &&
+        HybridTime(*entry->record_id_commit_time) < restart_time) {
+      restart_time = HybridTime(*entry->record_id_commit_time);
+      if (slowest_slot_id) {
+        *slowest_slot_id = slot_id;
+      }
     }
   }
   if (restart_time == HybridTime::kMax) {
@@ -5824,6 +5839,8 @@ Status CatalogManager::GetCDCStream(
         stream_lock->pb.cdcsdk_ysql_bound_publication_name());
   }
 
+  SetCdcTableSlotInfo(stream_lock->pb, stream_info);
+
   if (stream_lock->pb.has_cdcsdk_stream_metadata()) {
     auto cdcsdk_stream_metadata = stream_lock->pb.cdcsdk_stream_metadata();
     if (cdcsdk_stream_metadata.has_snapshot_time()) {
@@ -6059,6 +6076,8 @@ Status CatalogManager::ListCDCStreams(
     if (ltm->pb.has_cdcsdk_ysql_bound_publication_name()) {
       stream->set_cdcsdk_ysql_bound_publication_name(ltm->pb.cdcsdk_ysql_bound_publication_name());
     }
+
+    SetCdcTableSlotInfo(ltm->pb, stream);
 
     if (FLAGS_ysql_yb_allow_replication_slot_lsn_types) {
       if (ltm->pb.has_cdcsdk_ysql_replication_slot_lsn_type()) {

@@ -42,6 +42,14 @@ class TserverXClusterContextIf {
   // Invalid while the database has none: no such tablets, or not all of them have reported yet.
   virtual HybridTime GetCdcSafeTime(NamespaceIdView namespace_id) const = 0;
 
+  // Not xCluster either: fails if the replication slot with this stream has been invalidated, so
+  // the changes it has yet to read from the CDC table can be garbage collected.
+  virtual Status CheckCdcTableSlotNotInvalidated(const std::string& stream_id) const = 0;
+
+  // Also fails if this tserver has not heard from the master leader for so long that the slot could
+  // have been invalidated. The rows that a walsender read before a call that succeeds are complete.
+  virtual Status CheckCdcTableReadAllowed(const std::string& stream_id) const = 0;
+
   virtual XClusterNamespaceInfoPB_XClusterRole GetXClusterRole(
       NamespaceIdView namespace_id) const = 0;
 

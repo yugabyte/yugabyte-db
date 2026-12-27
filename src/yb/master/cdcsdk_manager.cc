@@ -89,10 +89,42 @@ DEFINE_RUNTIME_int32(cdc_table_safe_time_persist_interval_secs, 30,
     "polled into its CDC table. A new master leader starts from the persisted times, so the CDC "
     "safe time can go back by up to this much across a master leader change.");
 
+DEFINE_RUNTIME_uint64(cdc_table_max_slot_retention_secs, 604800,
+    "Invalidate a replication slot that is streamed from the CDC table of its database once it has "
+    "had a change to read for longer than this. An invalidated slot can only be dropped, and the "
+    "changes that only it needs are garbage collected. 0 to never invalidate a slot for this: one "
+    "that is not read then keeps the CDC table and the history of the catalog growing.");
+
+DEFINE_RUNTIME_uint32(cdc_table_slot_invalidation_fence_ms, 60000,
+    "How long the master leader keeps the changes of a replication slot after it has invalidated "
+    "it, for the walsenders on every tserver to stop reading them. A tserver that has not heard "
+    "from the master leader for half of this stops every read of a CDC table by a walsender.");
+
+DEFINE_RUNTIME_AUTO_bool(enable_cdc_table_slot_invalidation, kLocalPersisted, false, true,
+    "Allow replication slots that are streamed from a CDC table to be invalidated. An older "
+    "master would take an invalidated slot for a valid one, and an older tserver would keep "
+    "reading for it.");
+
 METRIC_DEFINE_counter(cluster, cdc_table_registry_refresh_failures,
     "CDC Table Registry Refresh Failures", yb::MetricUnit::kUnits,
     "Number of times that the master leader failed to bring the CDC table poller registry entry of "
     "a database up to date. The database keeps its last entry until a refresh works.");
+
+METRIC_DEFINE_gauge_uint64(cluster, cdc_table_gc_bound_lag_ms,
+    "CDC table garbage collection lag", yb::MetricUnit::kMilliseconds,
+    "Time since the restart time of the slowest replication slot of the database, from which its "
+    "CDC table keeps changes. Also grows while the database has no changes.");
+
+METRIC_DEFINE_gauge_uint64(cluster, cdc_table_oldest_unread_change_age_ms,
+    "Age of the oldest unread change in the CDC table", yb::MetricUnit::kMilliseconds,
+    "Age of a change in the CDC table that some replication slot of the database has yet to read, "
+    "once it is past cdc_table_max_slot_retention_secs. 0 otherwise.");
+
+METRIC_DEFINE_counter(cluster, cdc_table_slots_invalidated,
+    "Replication slots invalidated", yb::MetricUnit::kUnits,
+    "Number of replication slots of the database that this master has invalidated.");
+
+METRIC_DECLARE_entity(cluster);
 
 using namespace std::literals;
 
@@ -109,6 +141,11 @@ constexpr std::chrono::milliseconds kCdcSafeTimeHeartbeatComputeInterval{500};
 // How often the garbage collection bound of a CDC table is sent again while it does not rise, as
 // after the last slot is dropped, for the tablets that missed it.
 constexpr std::chrono::hours kCdcTableGcResendInterval{1};
+
+// How long a master leader has to have found a slot to be past cdc_table_max_slot_retention_secs
+// before it invalidates it, unless that is shorter. After an outage of the whole universe, every
+// slot with unread changes is past it before its client can have connected again.
+constexpr std::chrono::hours kFarBehindSlotGracePeriod{1};
 
 PgReplicaIdentity ReplicaIdentityFromPgClass(char relreplident) {
   switch (relreplident) {
@@ -172,7 +209,23 @@ CoarseTimePoint GetDeadline(const rpc::RpcContext* rpc) {
              : CoarseMonoClock::now() + FLAGS_master_rpc_timeout_ms * 1ms;
 }
 
+uint64_t AgeMs(HybridTime time, HybridTime now) {
+  return now > time ? now.PhysicalDiff(time).ToMilliseconds() : 0;
+}
+
 }  // namespace
+
+struct CdcsdkManager::DatabaseMetrics {
+  explicit DatabaseMetrics(const scoped_refptr<MetricEntity>& entity)
+      : gc_bound_lag_ms(METRIC_cdc_table_gc_bound_lag_ms.Instantiate(entity, 0)),
+        oldest_unread_change_age_ms(
+            METRIC_cdc_table_oldest_unread_change_age_ms.Instantiate(entity, 0)),
+        slots_invalidated(METRIC_cdc_table_slots_invalidated.Instantiate(entity)) {}
+
+  scoped_refptr<AtomicGauge<uint64_t>> gc_bound_lag_ms;
+  scoped_refptr<AtomicGauge<uint64_t>> oldest_unread_change_age_ms;
+  scoped_refptr<Counter> slots_invalidated;
+};
 
 CdcsdkManager::CdcTableLock& CdcsdkManager::CdcTableLock::operator=(CdcTableLock&& other) noexcept {
   // What this one held is released with 'other', in the order that the destructor has it.
@@ -219,12 +272,18 @@ void CdcsdkManager::FillHeartbeatResponse(
     if (acked_cover_seqno) {
       resp->set_cdc_table_safe_time_acked_cover_seqno(*acked_cover_seqno);
     }
+    auto& unread_times = cdc_table_oldest_unread_times_[instance.permanent_uuid()];
+    unread_times.clear();
+    for (const auto& [cdc_table_id, commit_time] : req.cdc_table_oldest_unread_times()) {
+      unread_times.emplace(cdc_table_id, HybridTime(commit_time));
+    }
   }
   // Until this leader has computed the registry, the tservers keep polling what they have, and
   // keep the CDC safe times they have.
   if (cdc_table_registry_leader_term_ != leader_term) {
     return;
   }
+  FillSlotInvalidation(resp->mutable_cdc_table_slot_invalidation());
   // Inequality is enough: no two registries get the same version, see
   // cdc_table_registry_last_version_.
   if (req.cdc_table_registry_version() != cdc_table_registry_.version()) {
@@ -429,6 +488,7 @@ std::vector<CdcsdkManager::SlotScope> CdcsdkManager::GetSlots(
     // A slot that is INITIATED is being created, or is what is left of a creation that failed and
     // is yet to be rolled back. Either way its tables stay.
     if (!l->pb.cdc_table_user_slot() || l->namespace_id() != namespace_id ||
+        l->pb.cdc_table_invalidation_fenced() ||
         (l->pb.state() != SysCDCStreamEntryPB::ACTIVE &&
          l->pb.state() != SysCDCStreamEntryPB::INITIATED)) {
       continue;
@@ -1896,6 +1956,7 @@ void CdcsdkManager::RefreshCdcTableRegistry(const LeaderEpoch& epoch) {
   for (const auto& [stream_id, _] : polled_streams) {
     RemoveRegistryEntry(stream_id, epoch);
   }
+  ForgetDroppedInvalidatedSlots();
   {
     std::lock_guard l(cdc_table_databases_mutex_);
     // References are only taken under this mutex, so nobody can get to one that has no other.
@@ -1947,7 +2008,8 @@ void CdcsdkManager::StartCdcTableRegistry(const LeaderEpoch& epoch) {
   }
   // Read before the registry mutex: no stream lock is taken with it held. A stream that starts or
   // stops being polled after this gets or loses its entry in the registry that is started here,
-  // since whoever does that has been through this function first.
+  // since whoever does that has been through this function first. The same goes for a slot that is
+  // invalidated.
   std::map<xrepl::StreamId, NamespaceId> polled_streams;
   std::unordered_map<xrepl::StreamId, HybridTime> persisted_safe_times;
   for (const auto& stream : GetInternalStreams()) {
@@ -1960,6 +2022,7 @@ void CdcsdkManager::StartCdcTableRegistry(const LeaderEpoch& epoch) {
       persisted_safe_times.emplace(stream->StreamId(), HybridTime(l->pb.cdc_table_safe_time()));
     }
   }
+  auto invalidated_slots = GetInvalidatedSlots();
 
   std::lock_guard l(cdc_table_registry_mutex_);
   if (cdc_table_registry_leader_term_ == epoch.leader_term) {
@@ -1974,6 +2037,12 @@ void CdcsdkManager::StartCdcTableRegistry(const LeaderEpoch& epoch) {
   cdc_table_catalog_safe_times_.clear();
   cdc_table_refresh_failures_.clear();
   cdc_table_split_reports_.clear();
+  cdc_table_restart_times_.clear();
+  cdc_table_invalidated_slots_ = std::move(invalidated_slots);
+  for (auto& [_, slot] : cdc_table_invalidated_slots_) {
+    slot.announced_at = MonoTime::Now();
+  }
+  cdc_table_max_fence_sent_ = MonoDelta::kZero;
   for (const auto& [stream_id, _] : polled_streams) {
     cdc_table_registry_.add_unloaded_stream_ids(stream_id.ToString());
   }
@@ -1997,6 +2066,10 @@ Status CdcsdkManager::RefreshDatabase(
   auto namespace_id = lock.namespace_id();
   TEST_SYNC_POINT_CALLBACK("CdcsdkManager::RefreshDatabase::Locked", &namespace_id);
   auto& state = lock.state();
+  // If it fails, the slots keep the changes until a later pass counts them out.
+  WARN_NOT_OK(
+      FenceInvalidatedSlots(namespace_id, epoch),
+      Format("Failed to count out the invalidated slots of internal stream $0", stream->id()));
   const auto slots = GetSlots(namespace_id);
   if (slots.empty() && !slot_is_being_created) {
     // Also when the stream is not polled: it can have kept tables from when it was.
@@ -2007,6 +2080,10 @@ Status CdcsdkManager::RefreshDatabase(
       return status;
     }
     SendCdcTableGcBoundWithoutSlots(stream, state, epoch);
+    if (state.metrics) {
+      state.metrics->gc_bound_lag_ms->set_value(0);
+      state.metrics->oldest_unread_change_age_ms->set_value(0);
+    }
     return Status::OK();
   }
 
@@ -2069,19 +2146,37 @@ Status CdcsdkManager::MaintainInternalStream(
     auto l = stream->LockForRead();
     return std::pair(l->pb.cdc_table_polled_tables(), l->pb.cdc_table_id());
   }();
+  const auto& stream_id = stream->StreamId();
+  auto slowest_slot_id = xrepl::StreamId::Nil();
   // On every pass, since a walsender moves the restart time of its slot as its client confirms
   // changes. Under the lock of the database, which the creation of a slot also takes, so the
   // restart time of the stream cannot pass a slot that is being created.
   // If it fails, the stream retains more than it has to until a later pass does it.
   const auto restart_time = catalog_manager_.UpdateCdcTableInternalSlotEntry(
-      stream->StreamId(),
-      std::vector<xrepl::StreamId>(state.slot_ids->begin(), state.slot_ids->end()));
+      stream_id, std::vector<xrepl::StreamId>(state.slot_ids->begin(), state.slot_ids->end()),
+      /* initial_restart_time= */ std::nullopt, &slowest_slot_id);
   WARN_NOT_OK(
       restart_time, Format("Failed to update the slot entry of internal stream $0", stream->id()));
   // Invalid when no slot has an entry.
   if (restart_time.ok() && restart_time->is_valid()) {
     SendCdcTableGcBound(cdc_table_id, *restart_time, state, epoch);
+    if (state.slowest_slot_id != slowest_slot_id) {
+      LOG(INFO) << "Replication slot " << slowest_slot_id << " holds the restart time of "
+                << "internal stream " << stream_id << " at " << *restart_time;
+      state.slowest_slot_id = slowest_slot_id;
+    }
+    GetDatabaseMetrics(stream->namespace_id(), state)
+        .gc_bound_lag_ms->set_value(AgeMs(*restart_time, master_.clock()->Now()));
+    std::lock_guard l(cdc_table_registry_mutex_);
+    if (cdc_table_registry_leader_term_ == epoch.leader_term &&
+        cdc_table_polled_streams_.contains(stream_id)) {
+      cdc_table_restart_times_[stream_id] = {cdc_table_id, *restart_time};
+    }
   }
+  // Before what can fail below: a slot that is too far behind must not outlast that.
+  WARN_NOT_OK(
+      InvalidateSlotsFarBehind(stream, cdc_table_id, slots, state, epoch),
+      Format("Failed to look for slots of internal stream $0 to invalidate", stream_id));
   RETURN_NOT_OK(ReleaseUnneededTables(stream, slots, polled_tables, state, epoch));
   return ReconcileHistoryRetention(stream, &polled_tables, state, epoch);
 }
@@ -2237,6 +2332,7 @@ void CdcsdkManager::RemoveRegistryEntry(
   cdc_table_sys_catalog_pollers_.Remove(stream_id);
   cdc_table_catalog_safe_times_.erase(stream_id);
   cdc_table_split_reports_.erase(stream_id);
+  cdc_table_restart_times_.erase(stream_id);
   cdc_safe_times_.erase(stream_id);
   const auto id = stream_id.ToString();
   auto* streams = cdc_table_registry_.mutable_streams();
@@ -2365,6 +2461,9 @@ void CdcsdkManager::ComputeCdcSafeTimes(const LeaderEpoch& epoch) {
   }
   cdc_table_safe_time_tracker_.RemoveTservers(
       [&live_tservers](const std::string& ts_uuid) { return live_tservers.contains(ts_uuid); });
+  std::erase_if(cdc_table_oldest_unread_times_, [&live_tservers](const auto& entry) {
+    return !live_tservers.contains(entry.first);
+  });
   UpdateCdcSafeTimesUnlocked(epoch.leader_term);
   if (cdc_safe_times_sent_leader_term_ == epoch.leader_term) {
     return;
@@ -2522,6 +2621,242 @@ void CdcsdkManager::SendCdcTableGcBound(
   state.gc_bound_table_id = cdc_table_id;
   state.gc_bound_sent = bound;
   state.gc_bound_sent_at = now;
+}
+
+Status CdcsdkManager::InvalidateSlots(
+    const NamespaceId& namespace_id, const std::optional<xrepl::StreamId>& slot_id,
+    const std::string& reason, CoarseTimePoint deadline, const LeaderEpoch& epoch) {
+  const auto lock = VERIFY_RESULT(LockDatabase(namespace_id, deadline, epoch));
+  SCHECK(lock.owns_lock(), IllegalState, "No changes are written to CDC tables");
+  // Before a slot is marked: a registry that starts later could have read the slots before that.
+  StartCdcTableRegistry(epoch);
+  return DoInvalidateSlots(namespace_id, slot_id, reason, lock.state(), epoch);
+}
+
+Status CdcsdkManager::DoInvalidateSlots(
+    const NamespaceId& namespace_id, const std::optional<xrepl::StreamId>& slot_id,
+    const std::string& reason, DatabaseState& state, const LeaderEpoch& epoch) {
+  SCHECK(
+      FLAGS_enable_cdc_table_slot_invalidation, IllegalState,
+      "Replication slots can be invalidated only once the upgrade is finalized");
+  std::vector<CDCStreamInfoPtr> slots;
+  {
+    CatalogManager::SharedLock lock(catalog_manager_.mutex_);
+    for (const auto& [stream_id, stream] : catalog_manager_.cdc_stream_map_) {
+      if (slot_id && *slot_id != stream_id) {
+        continue;
+      }
+      auto l = stream->LockForRead();
+      if (l->pb.cdc_table_user_slot() && l->namespace_id() == namespace_id &&
+          !l->started_deleting()) {
+        slots.push_back(stream);
+      }
+    }
+  }
+  SCHECK_FORMAT(
+      !slot_id || !slots.empty(), NotFound,
+      "Replication slot $0 of database $1 is not streamed from a CDC table", slot_id, namespace_id);
+
+  for (const auto& slot : slots) {
+    {
+      auto l = slot->LockForWrite();
+      if (l->started_deleting() || l->pb.has_cdc_table_invalidated_time()) {
+        continue;
+      }
+      auto& pb = l.mutable_data()->pb;
+      pb.set_cdc_table_invalidated_time(master_.clock()->Now().ToUint64());
+      pb.set_cdc_table_invalidation_reason(reason);
+      RETURN_NOT_OK(sys_catalog_.Upsert(epoch, slot));
+      l.Commit();
+    }
+    LOG(WARNING) << "Replication slot " << slot->id() << " of database " << namespace_id
+                 << " has been invalidated: " << reason;
+    GetDatabaseMetrics(namespace_id, state).slots_invalidated->Increment();
+    std::lock_guard l(cdc_table_registry_mutex_);
+    if (cdc_table_registry_leader_term_ == epoch.leader_term) {
+      cdc_table_invalidated_slots_.try_emplace(
+          slot->StreamId(), InvalidatedSlot{
+                                .namespace_id = namespace_id,
+                                .reason = reason,
+                                .announced_at = MonoTime::Now()});
+    }
+  }
+  return Status::OK();
+}
+
+Status CdcsdkManager::FenceInvalidatedSlots(
+    const NamespaceId& namespace_id, const LeaderEpoch& epoch) {
+  std::vector<xrepl::StreamId> fenced;
+  {
+    std::lock_guard l(cdc_table_registry_mutex_);
+    if (cdc_table_registry_leader_term_ != epoch.leader_term) {
+      return Status::OK();
+    }
+    const auto fence = std::max(
+        cdc_table_max_fence_sent_,
+        MonoDelta::FromMilliseconds(FLAGS_cdc_table_slot_invalidation_fence_ms));
+    const auto now = MonoTime::Now();
+    for (const auto& [slot_id, slot] : cdc_table_invalidated_slots_) {
+      if (slot.namespace_id == namespace_id && now - slot.announced_at >= fence) {
+        fenced.push_back(slot_id);
+      }
+    }
+  }
+  for (const auto& slot_id : fenced) {
+    const auto slot = catalog_manager_.GetXReplStreamInfo(slot_id);
+    if (!slot.ok()) {
+      // Dropped since.
+      continue;
+    }
+    if ((*slot)->LockForRead()->pb.cdc_table_invalidation_fenced()) {
+      continue;
+    }
+    auto l = (*slot)->LockForWrite();
+    if (l->started_deleting()) {
+      continue;
+    }
+    // Persisted, so that a new master leader does not have the tables of the slot polled again, or
+    // a stream that was deactivated since activated for it.
+    l.mutable_data()->pb.set_cdc_table_invalidation_fenced(true);
+    RETURN_NOT_OK(sys_catalog_.Upsert(epoch, *slot));
+    l.Commit();
+    LOG(INFO) << "Invalidated replication slot " << slot_id << " of database " << namespace_id
+              << " no longer keeps changes in the CDC table";
+  }
+  return Status::OK();
+}
+
+Status CdcsdkManager::InvalidateSlotsFarBehind(
+    const CDCStreamInfoPtr& stream, const TableId& cdc_table_id,
+    const std::vector<SlotScope>& slots, DatabaseState& state, const LeaderEpoch& epoch) {
+  const auto max_retention = MonoDelta::FromSeconds(FLAGS_cdc_table_max_slot_retention_secs);
+  const auto now = master_.clock()->Now();
+
+  // The latest of the changes that are past the retention: every slot with a restart time below it
+  // has yet to read it.
+  HybridTime unread_time = HybridTime::kMin;
+  if (FLAGS_enable_cdc_table_slot_invalidation && max_retention > MonoDelta::kZero) {
+    std::lock_guard l(cdc_table_registry_mutex_);
+    const auto safe_time = cdc_safe_times_.find(stream->StreamId());
+    for (const auto& [_, unread_times] : cdc_table_oldest_unread_times_) {
+      const auto it = unread_times.find(cdc_table_id);
+      // No slot can have read a change from above the CDC safe time.
+      if (it != unread_times.end() && safe_time != cdc_safe_times_.end() &&
+          it->second < safe_time->second && now.PhysicalDiff(it->second) > max_retention) {
+        unread_time = std::max(unread_time, it->second);
+      }
+    }
+  }
+
+  std::map<xrepl::StreamId, MonoTime> far_behind;
+  if (unread_time != HybridTime::kMin) {
+    for (const auto& slot : slots) {
+      const auto slot_info = catalog_manager_.GetXReplStreamInfo(slot.slot_id);
+      // Dropped since, or invalidated and yet to be counted out.
+      if (!slot_info.ok() || (*slot_info)->LockForRead()->pb.has_cdc_table_invalidated_time()) {
+        continue;
+      }
+      const auto entry = VERIFY_RESULT(catalog_manager_.cdc_state_table_->TryFetchEntry(
+          {kCDCSDKSlotEntryTabletId, slot.slot_id},
+          cdc::CDCStateTableEntrySelector().IncludeRecordIdCommitTime()));
+      // The restart time is the commit time of the last transaction that the client confirmed.
+      if (!entry || !entry->record_id_commit_time ||
+          HybridTime(*entry->record_id_commit_time) >= unread_time) {
+        continue;
+      }
+      const auto it = state.slots_far_behind.find(slot.slot_id);
+      far_behind.emplace(
+          slot.slot_id, it != state.slots_far_behind.end() ? it->second : MonoTime::Now());
+    }
+  }
+  state.slots_far_behind = std::move(far_behind);
+  GetDatabaseMetrics(stream->namespace_id(), state)
+      .oldest_unread_change_age_ms->set_value(
+          state.slots_far_behind.empty() ? 0 : AgeMs(unread_time, now));
+
+  for (const auto& [slot_id, since] : state.slots_far_behind) {
+    if (MonoTime::Now() - since >= std::min(MonoDelta(kFarBehindSlotGracePeriod), max_retention)) {
+      RETURN_NOT_OK(DoInvalidateSlots(
+          stream->namespace_id(), slot_id,
+          Format(
+              "it has not read a change that is older than cdc_table_max_slot_retention_secs ($0)",
+              max_retention),
+          state, epoch));
+    }
+  }
+  return Status::OK();
+}
+
+std::map<xrepl::StreamId, CdcsdkManager::InvalidatedSlot> CdcsdkManager::GetInvalidatedSlots()
+    const {
+  std::map<xrepl::StreamId, InvalidatedSlot> result;
+  CatalogManager::SharedLock lock(catalog_manager_.mutex_);
+  for (const auto& [stream_id, stream] : catalog_manager_.cdc_stream_map_) {
+    auto l = stream->LockForRead();
+    if (l->pb.has_cdc_table_invalidated_time() && !l->started_deleting()) {
+      result.emplace(
+          stream_id, InvalidatedSlot{
+                         .namespace_id = l->namespace_id(),
+                         .reason = l->pb.cdc_table_invalidation_reason(),
+                         .announced_at = {}});
+    }
+  }
+  return result;
+}
+
+void CdcsdkManager::ForgetDroppedInvalidatedSlots() {
+  std::vector<xrepl::StreamId> slot_ids;
+  {
+    std::lock_guard l(cdc_table_registry_mutex_);
+    for (const auto& [slot_id, _] : cdc_table_invalidated_slots_) {
+      slot_ids.push_back(slot_id);
+    }
+  }
+  std::erase_if(slot_ids, [this](const auto& slot_id) {
+    return catalog_manager_.GetXReplStreamInfo(slot_id).ok();
+  });
+  if (slot_ids.empty()) {
+    return;
+  }
+  // In whatever leader term this is by now: a slot that is gone does not come back.
+  std::lock_guard l(cdc_table_registry_mutex_);
+  for (const auto& slot_id : slot_ids) {
+    cdc_table_invalidated_slots_.erase(slot_id);
+  }
+}
+
+void CdcsdkManager::FillSlotInvalidation(CdcTableSlotInvalidationPB* invalidation) {
+  for (const auto& [slot_id, slot] : cdc_table_invalidated_slots_) {
+    auto* slot_pb = invalidation->add_invalidated_slots();
+    slot_pb->set_stream_id(slot_id.ToString());
+    slot_pb->set_reason(slot.reason);
+  }
+  const auto fence_ms = FLAGS_cdc_table_slot_invalidation_fence_ms;
+  invalidation->set_fence_ms(fence_ms);
+  cdc_table_max_fence_sent_ =
+      std::max(cdc_table_max_fence_sent_, MonoDelta::FromMilliseconds(fence_ms));
+
+  const auto max_retention = MonoDelta::FromSeconds(FLAGS_cdc_table_max_slot_retention_secs);
+  if (!FLAGS_enable_cdc_table_slot_invalidation || max_retention == MonoDelta::kZero) {
+    return;
+  }
+  const auto now = master_.clock()->Now();
+  for (const auto& [_, table_and_time] : cdc_table_restart_times_) {
+    const auto& [cdc_table_id, restart_time] = table_and_time;
+    // A change above a later restart time is not past the retention either.
+    if (now.PhysicalDiff(restart_time) > max_retention) {
+      (*invalidation->mutable_restart_times())[cdc_table_id] = restart_time.ToUint64();
+    }
+  }
+}
+
+CdcsdkManager::DatabaseMetrics& CdcsdkManager::GetDatabaseMetrics(
+    const NamespaceId& namespace_id, DatabaseState& state) {
+  if (!state.metrics) {
+    state.metrics = std::make_shared<DatabaseMetrics>(METRIC_ENTITY_cluster.Instantiate(
+        master_.metric_registry(), namespace_id, {{"namespace_id", namespace_id}}));
+  }
+  return *state.metrics;
 }
 
 uint64_t CdcsdkManager::NextCdcTableRegistryVersion(int64_t leader_term) {

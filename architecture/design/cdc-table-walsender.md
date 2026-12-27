@@ -20,8 +20,7 @@ guarantees:
 
 Status: a prototype behind the test flag `TEST_cdcsdk_enable_cdc_table`. It started as PR
 yugabyte/yugabyte-db#38713; the [implementation plan](#appendix-implementation-plan) lists the changes
-stacked on it. Garbage collection is built as layer 9; slot invalidation is designed and not built. Code is cited by function name; paths are relative to
-`src/yb/` unless they start with `src/postgres/`. Two short names:
+stacked on it. Code is cited by function name; paths are relative to `src/yb/` unless they start with `src/postgres/`. Two short names:
 - **reader:** `src/postgres/src/backend/replication/logical/yb_virtual_wal_table_reader.c`
 - **client:** `src/postgres/src/backend/replication/logical/yb_virtual_wal_client.c`
 
@@ -853,8 +852,7 @@ written; `cdc_sdk_safe_time` and the last replication time stay as stored, with 
 
 ### Garbage collection
 
-Garbage collection (GC) is built as layer 9, except slot invalidation, below, which is designed. Each database's CDC table is garbage collected below a bound that no slot can still
-need, by compaction on every replica of its tablets.
+Each database's CDC table is garbage collected (GC) below a bound that no slot can still need, by compaction on every replica of its tablets.
 
 **The rule.** Drop every row with `commit_time < GC bound of the database`. The master computes the bound and
 sends it to each CDC table tablet's leader, which writes it to the tablet's Raft log, and compaction drops the
@@ -981,34 +979,59 @@ state, and dropping rows by `commit_time < bound` is the first to look at the va
 drops only rows no reader reads. Compaction keeps each version's hybrid time, so it causes no restart-read
 errors **[inferred]**.
 
-**Slot invalidation.** A slot is invalidated once it is more than `cdc_table_max_slot_retention_secs` behind
-(7 days by default, 0 for never). Without the cap, one abandoned slot keeps its database's table, and the sys
-catalog's history, growing forever. It is PostgreSQL's `max_slot_wal_keep_size`, by age rather than size.
-- **When.** "Behind" means the slot has an unread change older than the cap; on an idle database a healthy
-  slot's restart time doesn't move, and it must stay valid. With the bound, the master sends the tablet leaders
-  the internal restart time without the margin. Periodically, each CDC table tablet's leader seeks each of its buckets to the
-  first key at or above it, one seek per bucket, and each tserver reports the smallest such commit time per CDC
-  table as `O`. It is the only read garbage collection does. The master takes the smallest
-  `O` over the tservers that reported, and invalidates every slot whose `record_id_commit_time` is at or below
-  `O` when `O` is older than the cap by its physical clock. The bound then moves to the next slowest valid slot.
-- **Mark.** Under the lock of the database, the master persists `cdc_table_invalidated_time` in the slot's
-  `SysCDCStreamEntryPB`. From then on `UpdateAndPersistLSN` fails for the slot, START_REPLICATION refuses it with
-  the error PostgreSQL gives a slot that exceeded its reserved size, and `pg_replication_slots` shows
-  `wal_status = lost` through the `expired` field (`ListReplicationSlots`).
-- **Tell.** Heartbeats carry each database's invalidated slots. `GetCdcSafeTime`, which the reader calls before
-  each window, also takes the slot and fails for an invalidated one; the reader checks again after each batch is
-  read and before it is sent, and stops the walsender on failure.
-- **Wait.** The master drops the slot from the bound only `cdc_table_slot_invalidation_fence_ms` (60 s) after
-  the mark, timed on its own clock. A tserver answers `GetCdcSafeTime` only while its latest heartbeat response
-  came from a request it sent less than half the fence ago. The master sends the fence on the heartbeat.
-- **After.** The slot counts as dropped for the CDC table: it leaves the scope union, the internal restart time
-  and the bound. A database whose every slot is invalidated is deactivated. The slot's record and cdc_state
-  entry stay until the user drops it, as in PostgreSQL.
+**Slot invalidation** (layer 17). A slot is invalidated once it has had a change to read for longer than
+`cdc_table_max_slot_retention_secs` (7 days by default, 0 for never). Without the cap, one abandoned slot keeps
+its database's table, and the sys catalog's history, growing forever. It is PostgreSQL's
+`max_slot_wal_keep_size`, by age rather than size.
+- **When.** On an idle database a healthy slot's restart time doesn't move, so its age alone says nothing: the
+  slot must have an unread change that is older than the cap. While a database's internal restart time `R` is
+  older than the cap, the master's heartbeat responses carry it. `CdcTableUnreadScanner` on each tserver then
+  seeks every bucket of the CDC table tablets it leads to the first key **above** `R`, every
+  `cdc_table_unread_scan_interval_ms`, and the tserver reports the lowest commit time found per CDC table, `O`.
+  Above, not at: `R` is the commit time of the last transaction that the slowest slot confirmed.
+  `CdcsdkManager::InvalidateSlotsFarBehind` takes a slot to be behind if some reported `O` is older than the cap
+  by the master's physical clock, is above the slot's `record_id_commit_time`, and is below the CDC safe time.
+  The last condition is for a stalled poller: no slot can read above the safe time, so none is at fault. A slot
+  is invalidated only after the same master leader has found it behind for an hour, or for the cap if that is
+  shorter. Otherwise a universe that was down for longer than the cap would lose every slot with an unread
+  change before its client could connect.
+- **Quiet tables in a busy database.** The reader reads the changes to tables outside of the slot's publication
+  and drops them, and no client acks those. The client (`TrackChangesDroppedByTableReader`) tracks them as a
+  skipped transaction, at most every 10 s, which is acked once everything before it is. Without that, a healthy
+  slot whose own tables are quiet would hold the bound and be invalidated.
+- **Mark.** `CdcsdkManager::InvalidateSlots` takes a database, optionally one of its slots, and a reason. It
+  persists `cdc_table_invalidated_time` and `cdc_table_invalidation_reason` in each slot's
+  `SysCDCStreamEntryPB`, one slot at a time, and keeps the first mark on a repeated call. The pass that finds
+  slots behind calls it for one slot. [Admin recovery](#admin-recovery), restore and a lost internal stream need
+  it for a whole database, and don't call it yet.
+- **What the user sees.** START_REPLICATION fails with PostgreSQL's error for an invalidated slot, "can no longer
+  access replication slot", with the cause `wal_removed` and the reason. `pg_replication_slots` shows
+  `wal_status = lost` and `invalidation_reason = wal_removed`. The slot can only be dropped. A slot that is
+  streamed from the CDC table is `lost` only for this: `cdc_intent_retention_ms`, after which an idle slot of the
+  WAL path shows it, doesn't apply.
+  Neither does the master's expiry of slots that are bound to a publication: it goes by a slot's tablet rows in
+  cdc_state, and these slots have none.
+- **Tell.** Every heartbeat response carries the invalidated slots that aren't dropped, once the leader has
+  loaded them, which it does when it starts its registry. `GetCdcSafeTime`, which the reader calls before each window, takes the slot's stream and
+  fails for an invalidated one. The reader calls it again after a batch is read and before it is sent, and a
+  failure ends the walsender. `UpdateAndPersistLSN` fails for the slot too.
+- **Fence.** The slot keeps holding the bound until `cdc_table_slot_invalidation_fence_ms` (60 s) after the
+  leader first put it in its heartbeat responses, on the leader's own clock. A tserver lets the reader's check
+  pass only within half the fence from when it sent the request of its latest heartbeat that brought the list.
+  The fence travels with the list; the leader waits for the longest one it has sent in its term. An older
+  master sends CDC safe times without a list, which counts as 30 s.
+- **After.** `FenceInvalidatedSlots` persists `cdc_table_invalidation_fenced`, and the slot counts as dropped for
+  the CDC table: it leaves the scope union, the internal restart time and the bound. A database whose every slot
+  is fenced is deactivated. Both steps are per database, under its lock, so a database whose
+  [refresh fails](#one-database-at-a-time) invalidates no slot for its age until it works again. The slot's record and cdc_state entry stay until the user drops it, as in PostgreSQL.
+  The second flag is persisted so that a new leader doesn't activate the internal stream again, or have the
+  slot's tables polled again, for a slot that is already counted out.
 
-Metrics: per CDC table tablet, the bound received, the bound in its metadata, failed bound ops, and the files
-and rows compaction dropped below the bound; per database on the master, bound lag, the age of `O`, and slots
-invalidated, with the slot holding the bound logged when it changes. The table's size already comes from its
-tablets' SST metrics.
+Metrics per database on the master leader: `cdc_table_gc_bound_lag_ms`,
+`cdc_table_oldest_unread_change_age_ms` (0 unless a slot is past the cap) and `cdc_table_slots_invalidated`. The
+slot holding the bound is logged when it changes. The table's size already comes from its tablets' SST metrics.
+Not built, per CDC table tablet: the bound received, the bound in its metadata, failed bound ops, and the files
+and rows compaction dropped below the bound.
 
 Decided on 2026-12-14: the 15-minute retention margin; invalidation after 7 days, configurable; and the
 conditional ack write first, as a fix of its own, which is done. Decided on 2026-12-17: the bound in the WAL and
@@ -1198,12 +1221,16 @@ time is below `bound - max_clock_skew_usec` could hold a row at or above the bou
 | A table squatting on the CDC table's name | The drop applies to whichever table the master resolves by name: its tablets' leaders write the bound; the owner check under [access control](#limitations-and-future-work) covers both. |
 
 **Invalidation doesn't drop rows under a reader.** Say a reader's check passes at time V. Its tserver's latest
-heartbeat response came from a request sent after V − fence/2, and the master answered it before persisting the
-invalidation. So the invalidation persisted after V − fence/2, the bound without the slot was computed after
-V + fence/2, and nothing the batch read before V had been dropped. The argument uses only elapsed time measured
-on each node. A new master leader starts the fence again from its first pass. Stale `O` reports are harmless: a
-report is the commit time of a row that existed, a slot that moved past an old `O` no longer matches, and a
-tablet that hasn't reported can only hide an older row, which delays invalidation and never makes it early.
+heartbeat response with a list came from a request sent after V − fence/2, and the slot wasn't in it. So the
+leader put the slot in its responses after V − fence/2, it counted the slot out after V + fence/2, and nothing
+that the batch read before V had been dropped. The argument uses only elapsed time measured on each node.
+- A new master leader doesn't know when an earlier one first told the tservers, so it starts the fence again
+  when it starts its registry, and before that it sends neither the list nor a bound.
+- A tserver that just started has no CDC safe time, and gets one only in or after a response with the list.
+- The fence that counts is the longest the leader sent in its term. Lowering the flag right before a master
+  leader change is the one case it doesn't cover: a tserver can still go by the longer fence of the old leader.
+- Stale `O` reports are harmless: a report is the commit time of a row that existed, a slot that moved past an
+  old `O` no longer matches, and a tablet that hasn't reported can only delay invalidation.
 
 ## Safety and operations
 
@@ -1464,9 +1491,11 @@ writes nothing per row, and costs a new ChangeMetadata field and changes to shar
   master must send the bound only behind an AutoFlag. **To fix before release:**
   today garbage collection, like the rest of the stack, sits behind `TEST_cdcsdk_enable_cdc_table` with no
   AutoFlag.
-  Invalidation adds `cdc_table_invalidated_time` and
-  heartbeat fields; a tserver that doesn't know the fence wouldn't stop its readers, so the master must not drop
-  an invalidated slot from the bound until every tserver understands it, which needs an AutoFlag.
+- **Slot invalidation upgrade.** A tserver that doesn't know the fence wouldn't stop its readers, and an older
+  master leader would take an invalidated slot for a valid one. So no slot is invalidated, and `InvalidateSlots`
+  fails, until the AutoFlag `enable_cdc_table_slot_invalidation` (`kLocalPersisted`) is promoted at the end of the
+  upgrade. The heartbeat fields are ignored by older nodes. Until the promotion a rollback finds none of the new
+  sys catalog fields; after it, a rollback isn't possible, as for any `kLocalPersisted` flag.
 - **On-disk formats.** The serialized images and the table's schema must stay readable by later versions.
 - **Rollback** to a version without the feature leaves the table, the internal streams and their cdc_state rows,
   with nothing to remove them. Collected rows are gone, but no slot can read them. Once a garbage collection
@@ -1503,15 +1532,17 @@ Server counters: `cdc_table_poller_poll_failure_count` and `cdc_table_poller_app
 `cdc_table_poller_local_get_changes` and `cdc_table_poller_skipped_applies` (layer 13).
 Master cluster counter: `cdc_table_registry_refresh_failures` (layer 16).
 
-Garbage collection (layer 9). The two invalidation flags are designed and not built:
+Garbage collection (layer 9) and slot invalidation (layer 17):
 
 | Name | Default | Kind | What |
 |---|---|---|---|
 | `cdc_table_gc_enabled` | true | master and tserver, runtime | Off on the master: it sends no bound. Off on a tserver: its compactions drop nothing for the bound. |
 | `cdc_table_gc_interval_ms` | 120000 | master, runtime | How far a CDC table's bound must rise before the master sends it to the table's tablets again; each send is a Raft op per tablet. |
 | `cdc_table_gc_retention_ms` | 900000 | master, runtime | Subtracted from the bound before it is sent. Tests that count rows set it to 0. |
-| `cdc_table_max_slot_retention_secs` | 604800 | master, runtime | How far behind a slot may fall before it is invalidated; 0 means never. |
-| `cdc_table_slot_invalidation_fence_ms` | 60000 | master, runtime | Time between marking a slot invalidated and dropping it from the bound. |
+| `cdc_table_max_slot_retention_secs` | 604800 | master, runtime | How long a slot may have a change to read before it is invalidated; 0 means never. |
+| `cdc_table_slot_invalidation_fence_ms` | 60000 | master, runtime | Time between telling the tservers that a slot is invalidated and dropping it from the bound. Walsenders stop reading CDC tables on a tserver without a heartbeat response for half of it. |
+| `cdc_table_unread_scan_interval_ms` | 60000 | tserver, runtime | How often a tserver looks for the oldest unread change, in databases whose restart time is past the cap. |
+| `enable_cdc_table_slot_invalidation` | false, promoted to true | master, AutoFlag `kLocalPersisted` | No slot is invalidated while it is off. |
 | `TEST_cdc_table_gc_bound_offset_ms` | 0 | master, test | Added to the bound, to show the negative tests catch a bound that is too high. |
 
 Existing settings that shape behaviour: `yb_enable_replication_slot_transactional_ddl`,
@@ -1546,7 +1577,7 @@ The table names each file by its part after `cdcsdk_cdc_table_`, with its layer:
 | G2 exactly-once, order | `slot` (6): `StaleAckDoesNotMoveSlotBack`, `ConfirmedFlushNeverMovesBack`, `AckRetriedWhenEntryChanges`. `reader` (7): `WalsenderHoldsAtSafeTimeWhileTabletLags`, `WalsenderStreamsWholeTransactionsAcrossBatches`, `WalsenderResendsUnconfirmedTransactionAfterClientCrash`. `system` (11): `WalsenderExactlyOnceAcrossClientKills`, `WalsenderExactlyOnceAcrossTserverRestarts`, `WalsenderResumesAcrossPostgresTserverRestart`, `WalsenderExactlyOnceAcrossSplitAndClientRestart`, `DISABLED_WalsenderReadsAgainOnReadRestart`, chaos | A one-hour chaos soak |
 | G3 catalog at commit | `scope` (3): `ReplicaIdentityChanges*`, `HistoryKeptForReplicaIdentity`. `reader` (7): `WalsenderStreamsMoreColumnTypes`, `WalsenderStreamsTransactionsWithSavepoints`, `ReplicaIdentityIsTheTables`, `CDCSDKCdcTableDdlModeMixTest.WalsenderRefusesMode`. `reader_publication` (8): `WalsenderStreamsNewTable`, `WalsenderStreamsDroppedTable`, `WalsenderPgoutput*`. `reader_ddl` (8): `CDCSDKCdcTableDdlInTransactionTest.*` (both plugins), `CDCSDKCdcTableReaderDdlWalsenderTest`, `CDCSDKCdcTableChangeBeforeTableReplacedTest.*`, `WalsenderStreamsTableRewrite`, `WalsenderStreamsTableDeletedBeforeRead`, `WalsenderStreamsAcrossOtherCatalogChanges`, `ReplicaIdentityKeptAcrossRewrite`, `SysCatalogRetainedForSlotOfEmptyPublication`. `system` (11): `CDCSDKCdcTableDdlInTransactionTest.ResendsUnconfirmedTransactionWithDdl` | Other catalog tables outside the watched set |
 | G4 catalog path | `scope` (3): `SysCatalogPollerLeavesBlacklistedTserver`, `SysCatalogPollerNotOnReadReplica`, `SysCatalogPollerLeavesTserverWithoutHeartbeats`, `OverlappingSysCatalogPollers`, `SysCatalogCheckpointDoesNotGoBack`. `system` (11): `SysCatalogPollerLeavesBlacklistedAndSilentTservers` | Adding or removing a node with a walsender streaming |
-| G5 garbage collection | `gc` (9), each run once: `GcKeepsRowsOfSlowestSlot`, `BoundTooHighDeletesRowsASlotNeeds` (the negative, with `TEST_cdc_table_gc_bound_offset_ms`), `UserTableOfTheSameNameKept` (a table of the same name in another schema), `GcAfterLastSlotDropped`, `FilesBelowBoundGoAtNextCompaction` (compaction trigger 2, history retention 0), `GcBoundSurvivesRestart`, `GcDisabled`. DocDB unit tests (9) in `compaction_file_filter-test` and `docdb-test` for both drop rules | `GcKeepsRowsAcrossWalsenderRestart`, `GcFollowsAcks`, `SlotCreatedDuringGc`, `GcAcrossMasterFailover`, `GcAcrossCdcTableLeaderChanges`, `GcBoundSurvivesRemoteBootstrap`, `RowsWrittenAgainBelowBoundGoAtCompaction`, `DroppedTableRowsCollectedAfterSlotPassesDrop`, `GcWithTransactionalDdl`, a check that each row's write hybrid time is at least its commit time less the maximum clock skew; invalidation: `SlotInvalidatedWhenBehind`, `IdleSlotNotInvalidated`, `StreamingSlotStopsBeforeGc`, `ReadsStopWithoutHeartbeats`, `InvalidationAcrossMasterFailover` |
+| G5 garbage collection | `gc` (9), each run once: `GcKeepsRowsOfSlowestSlot`, `BoundTooHighDeletesRowsASlotNeeds` (the negative, with `TEST_cdc_table_gc_bound_offset_ms`), `UserTableOfTheSameNameKept` (a table of the same name in another schema), `GcAfterLastSlotDropped`, `FilesBelowBoundGoAtNextCompaction` (compaction trigger 2, history retention 0), `GcBoundSurvivesRestart`, `GcDisabled`. DocDB unit tests (9) in `compaction_file_filter-test` and `docdb-test` for both drop rules. `slot_invalidation` (17): `SlotInvalidatedWhenBehind`, `IdleSlotNotInvalidated`, `QuietSlotOfBusyDatabaseKeepsUp`, `StreamingSlotStopsBeforeGc`, `ReadsStopWithoutHeartbeats`, `InvalidatedSlotCanOnlyBeDropped`, `InvalidationAcrossMasterFailover`, `AllSlotsOfDatabaseInvalidated` | `GcKeepsRowsAcrossWalsenderRestart`, `GcFollowsAcks`, `SlotCreatedDuringGc`, `GcAcrossMasterFailover`, `GcAcrossCdcTableLeaderChanges`, `GcBoundSurvivesRemoteBootstrap`, `RowsWrittenAgainBelowBoundGoAtCompaction`, `DroppedTableRowsCollectedAfterSlotPassesDrop`, `GcWithTransactionalDdl`, a check that each row's write hybrid time is at least its commit time less the maximum clock skew |
 | Safety and isolation | `isolation` (16): `RefreshOfOneDatabaseFails`, `NewMasterLeaderWhileRefreshFails`, `CdcTableOfOneDatabaseIsReplaced`, `DropLastSlot*`, `OneDatabaseIsLocked`, `SysCatalogPollerMovesWhenItsRequestsStop`; unit test `cdc_table_sys_catalog_pollers-test` (16) | DDL and DML on the CDC table refused; deleting an internal stream refused; a REPLICATION role that isn't a superuser streams; failover and switchover with slots; each [recovery workflow](#admin-recovery) |
 | Flags and scale | `system` (11): `CDCSDKCdcTablePollerFlagTest` (the sys catalog poller's two flags), `ManySlotsStreamUnderLoad` (12 slots). `poller` (13): `CDCSDKCdcTablePollerTest`, `CDCSDKCdcTablePollerFlagOffTest`. `poller_system` (13): `CDCSDKCdcTablePollerPerformanceFlagTest`. `reader_performance` (14): `WalsenderStreamsWithUseTableBasedCdc`, `WalsenderStreamsWithoutObjectLocks`, `WalsenderBatchesOutput`. `scope` (3) and `system` (11): `*UnderLoad` | Throughput and lag over many tablets; CDC table size over time; a debug-build run |
 
@@ -1603,9 +1634,9 @@ fixed, fails where its comment says: the target refuses the DDL that creates the
 
 ## Limitations and future work
 
-1. **Slot invalidation isn't built.** Garbage collection keeps every row the slowest slot can read, so one
-   abandoned slot keeps its database's table growing, and the 256-tablet ceiling makes each tablet's growth
-   unbounded.
+1. **An abandoned slot keeps its database's table for 7 days** (`cdc_table_max_slot_retention_secs`), whatever
+   its size: invalidation goes by age only. With 0 the table grows without a limit, and the 256-tablet ceiling
+   makes each tablet's growth unbounded.
 2. **Colocation.** Rows of a table created in, or added to, a colocated tablet that is already polled are
    dropped until the poller is recreated: `CdcTableOutputClient` filters by the table list it started with
    (TODO in `AddWrites`). A colocated table that leaves the scope leaves its flag to keep history on the shared
@@ -1749,9 +1780,10 @@ fixed, fails where its comment says: the target refuses the DDL that creates the
   PITR moves data back but not the slots' `restart_lsn`, so a slot can be ahead of the data it streams. A
   clone gets the table but not the slots. Should backups and clones exclude it, and what must PITR do to such
   slots?
-- **Reads without heartbeats.** Invalidation stops a tserver's CDC table reads after 30 s without a heartbeat
-  response; today a master outage only stops the CDC safe time. Acceptable, or should invalidation wait for each
-  walsender to stop?
+- **Reads without heartbeats.** Slot invalidation ends every walsender that reads a CDC table, with an error,
+  after its tserver has had no heartbeat response for 30 s. Without it a master outage would only stop the CDC
+  safe time, and the walsenders would wait. Clients that reconnect resume once the tserver hears from the master.
+  Acceptable, or should the walsender wait instead, or invalidation wait for each walsender to stop?
 - **Write hybrid time against commit time.** The file rule relies on a CDC table row's write hybrid time being at
   least its commit time, less the maximum clock skew ([G5](#g5-garbage-collection-never-drops-a-row-a-slot-can-read)).
   The rule now depends on it; confirm it in code.
@@ -1808,13 +1840,14 @@ There are no layers 5 and 10.
 | 6 | Slots, acks, retention: `table_based` acks, the conditional ack, the internal slot entry, the sys catalog held at the slowest slot | A slot's position persists and each field only moves forward; sys catalog history is kept from the slowest slot | `integration-tests/cdcsdk_cdc_table_slot-test.cc`, `cdcsdk_cdc_table_slot_test_base.h`, `tserver/cdc_table_poller-test.cc` | Persist the position of a CDC table slot and retain the catalog for it. |
 | 7 | Reader core: commit groups, reads below the CDC safe time, several slots, tables without a primary key, the mode check | A walsender streams every change exactly once, in commit order, across restarts, for a schema that doesn't change (G2); it refuses unsupported modes | `integration-tests/cdcsdk_cdc_table_reader-test.cc`, `cdcsdk_cdc_table_reader_test_base.h` | Stream a replication slot from the CDC table in the walsender. |
 | 8 | Reader catalog as of commit: publications, rewrites and drops, transactional DDL, replica identity, the change's table by OID | Each change is decoded and filtered with the catalog as of its commit (G3) | `integration-tests/cdcsdk_cdc_table_reader_publication-test.cc`, `..._reader_publication_test_base.h`, `cdcsdk_cdc_table_reader_ddl-test.cc`, `..._reader_ddl_test_base.h` | Decode and filter each CDC table change with the catalog as of its commit. |
-| 9 | Garbage collection and slot invalidation, between layers 8 and 11 | Drops only rows below every slot's position (G5) | `integration-tests/cdcsdk_cdc_table_gc-test.cc`, `docdb/compaction_file_filter-test.cc`, `docdb/docdb-test.cc` | Garbage collect the CDC table by a bound from the master. Slot invalidation is not built. |
+| 9 | Garbage collection, between layers 8 and 11 | Drops only rows below every slot's position (G5) | `integration-tests/cdcsdk_cdc_table_gc-test.cc`, `docdb/compaction_file_filter-test.cc`, `docdb/docdb-test.cc` | Garbage collect the CDC table by a bound from the master. |
 | 11 | System tests: failures, lag, drains, packed rows, scale, chaos | The guarantees hold together, end to end | `integration-tests/cdcsdk_cdc_table_system-test.cc`, `cdcsdk_cdc_table_system_test_base.h` | Add system tests of the CDC table and its walsender. |
 | 12 | xCluster poller test hooks: send with the lock released, skip applies | xCluster behaviour unchanged | none new; the xCluster tests | Let a subclass of the xCluster poller send GetChanges and skip applies. |
 | 13 | Poller performance: local in-thread GetChanges, empty applies skipped, `LEADER_NOT_READY` retried, a poller's cdc_state write bounded by the deadline | Rows and safe time are the same with each optimization on and off; a full GetChanges semaphore is no poll failure | `integration-tests/cdcsdk_cdc_table_poller-test.cc`, `cdcsdk_cdc_table_poller_system-test.cc` | Speed up the CDC table pollers. |
 | 14 | Reader performance: output batching, no object locks for the reader | Output is the same with `records_per_flush` > 1; a DDL isn't held back by a walsender reading the CDC table | `integration-tests/cdcsdk_cdc_table_reader_performance-test.cc` | Batch the walsender's output and skip object locks for the CDC table. |
 | 15 | CDC safe time from heartbeat reports, persisted every 30 s; layer 2's use of the xCluster safe time table and service removed | Layer 2's contract (G1), with every tablet covered by a report before a time is computed; a new master leader starts from the persisted time | `master/cdc_table_safe_time_tracker-test.cc`, layer 2's and 3's tests | Compute the CDC safe time from per-tserver reports in the heartbeat. |
 | 16 | Isolation between databases on the master: a lock, a refresh result and a sys catalog poller per database, the CDC safe times on their own task | A database that fails or waits doesn't stop another's registry, slot creation, catalog changes or CDC safe time; a failed refresh loses no change (G1) | `integration-tests/cdcsdk_cdc_table_isolation-test.cc`, `master/cdc_table_sys_catalog_pollers-test.cc` | Two commits: a lock and a refresh result per database; the safe time task and a sys catalog poller per stream. |
+| 17 | Slot invalidation: the oldest unread change, the mark, the fence, the errors | A slot is invalidated only with an unread change past the cap, and no walsender reads for it once its rows can go (G5) | `integration-tests/cdcsdk_cdc_table_slot_invalidation-test.cc` | Invalidate a slot of the CDC table that falls too far behind. |
 
 Rules for the restack:
 - **Tests per layer.** Each layer's tests go in a test file named for that layer, or into an existing test

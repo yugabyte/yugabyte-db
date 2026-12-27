@@ -57,4 +57,9 @@ inline constexpr std::array<CdcTableColumn, 13> kCdcTableColumns = {{
 
 inline constexpr size_t kCdcTableNumKeyColumns = 7;
 
+// The changes are spread over this many values of bucket_id, from 0. The walsender's reader lists
+// them all (YB_TABLE_READER_NUM_BUCKETS in yb_virtual_wal_table_reader.c), and loses the rows of
+// any bucket it doesn't list.
+inline constexpr int32_t kCdcTableNumBuckets = 256;
+
 }  // namespace yb::cdc

@@ -2982,6 +2982,7 @@ YbcStatus YBCPgListReplicationSlots(
           .allow_tables_without_primary_key = info.allow_tables_without_primary_key(),
           .detect_publication_changes_implicitly = info.detect_publication_changes_implicitly(),
           .bound_publication_name = YBCPAllocStdString(info.bound_publication_name()),
+          .invalidation_reason = YBCPAllocStdString(info.invalidation_reason()),
       };
       ++dest;
     }
@@ -3041,6 +3042,7 @@ YbcStatus YBCPgGetReplicationSlot(
       .allow_tables_without_primary_key = slot_info.allow_tables_without_primary_key(),
       .detect_publication_changes_implicitly = slot_info.detect_publication_changes_implicitly(),
       .bound_publication_name = YBCPAllocStdString(slot_info.bound_publication_name()),
+      .invalidation_reason = YBCPAllocStdString(slot_info.invalidation_reason()),
   };
 
   return YBCStatusOK();
@@ -3458,8 +3460,8 @@ YbcStatus YBCPgUpdateAndPersistLSN(
   return YBCStatusOK();
 }
 
-YbcStatus YBCPgGetCdcSafeTime(YbcPgOid db_oid, uint64_t* safe_time) {
-  return ExtractValueFromResult(pgapi->GetCdcSafeTime(db_oid), safe_time);
+YbcStatus YBCPgGetCdcSafeTime(YbcPgOid db_oid, const char* stream_id, uint64_t* safe_time) {
+  return ExtractValueFromResult(pgapi->GetCdcSafeTime(db_oid, stream_id), safe_time);
 }
 
 bool YBCIsPublicationCatalogTable(YbcPgOid table_oid) {
