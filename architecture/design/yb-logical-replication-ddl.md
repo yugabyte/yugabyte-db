@@ -667,6 +667,8 @@ Java classes, one cluster:
   without the extension, a chain of three databases, two subscriptions in one database, DDL while
   tables are copied.
 - `TestPgSubscriptionDdlReplicationCleanup`: old entries leave the tables on both sides.
+- `TestPgSubscriptionDdlReplicationMultiNode`: three nodes; sessions on each see the new schema, and
+  the worker's node, the master leader and the walsender are killed between DDLs.
 - `TestPgSubscriptionDdlCasesTables`, `...Objects`, `...Transactions`: lists of DDL cases, each run
   live, as a batched backlog and as an unbatched one. After each case the runner compares schema,
   indexes and rows of both databases, and changes every row once more.
