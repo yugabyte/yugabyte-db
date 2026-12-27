@@ -31,13 +31,15 @@ SUB_JOIN_ADDRS="${SUB_JOIN_ADDRS:-}"
 # Subscriptions need transactional DDL, which comes with object locking and
 # concurrent DDL (the flag validators tie them together on masters and tservers
 # alike), and advisory locks, which the apply worker takes to exclude workers on
-# other nodes.
+# other nodes.  ysql_yb_publish_ddl_queue lets a slot stream
+# yb_xcluster_ddl_replication.ddl_queue, for the DDL replication tests.
 master_flags="master_auto_run_initdb=true,\
 TEST_dcheck_for_missing_schema_packing=false,\
 ysql_yb_enable_pg_subscription=true,\
 ysql_yb_enable_advisory_locks=true,\
 ysql_yb_ddl_transaction_block_enabled=true,\
-enable_object_locking_for_table_locks=true"
+enable_object_locking_for_table_locks=true,\
+ysql_yb_publish_ddl_queue=true"
 
 # The replica identity is the gflag, not only the GUC: the master builds a
 # stream's replica identities from the DocDB schema, which follows the gflag,
@@ -48,6 +50,7 @@ TEST_dcheck_for_missing_schema_packing=false,\
 ysql_yb_enable_advisory_locks=true,\
 ysql_yb_ddl_transaction_block_enabled=true,\
 enable_object_locking_for_table_locks=true,\
+ysql_yb_publish_ddl_queue=true,\
 allowed_preview_flags_csv=ysql_yb_enable_replication_slot_exclusive_lock,\
 ysql_yb_enable_replication_slot_exclusive_lock=true,\
 ysql_cdc_active_replication_slot_window_ms=0,\
