@@ -1377,6 +1377,68 @@ TEST_F(CDCSDKReplicaIdentityTest, TestBeforeImageForNullOnNullUpdates) {
   }
 }
 
+// TRUNCATE and table rewrites replace the DocDB table. A stream must keep the replica identity that
+// it has for the table, even if ALTER TABLE changed it after the stream was created.
+TEST_F(CDCSDKReplicaIdentityTest, StreamKeepsReplicaIdentityWhenTableIsReplaced) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_table_rewrite_for_cdcsdk_table) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_enable_dynamic_schema_changes) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_truncate_cdcsdk_table) = true;
+  ASSERT_OK(SetUpWithParams(1, 1, false));
+
+  // Identity when the stream is created, and the one set afterwards.
+  const std::vector<std::pair<PgReplicaIdentity, PgReplicaIdentity>> identities = {
+      {PgReplicaIdentity::FULL, PgReplicaIdentity::FULL},
+      {PgReplicaIdentity::FULL, PgReplicaIdentity::DEFAULT},
+      {PgReplicaIdentity::CHANGE, PgReplicaIdentity::FULL},
+  };
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  auto table_name = [](size_t i) { return Format("t$0", i); };
+  auto set_identity = [&](size_t i, PgReplicaIdentity identity) {
+    return conn.ExecuteFormat(
+        "ALTER TABLE $0 REPLICA IDENTITY $1", table_name(i), PgReplicaIdentity_Name(identity));
+  };
+  auto get_table_id = [&](size_t i) -> Result<TableId> {
+    return VERIFY_RESULT(
+        GetTable(&test_cluster_, test_namespace_name, table_name(i))).table_id();
+  };
+
+  std::vector<TableId> table_ids;
+  for (size_t i = 0; i != identities.size(); ++i) {
+    ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (id INT PRIMARY KEY, v INT)", table_name(i)));
+    ASSERT_OK(set_identity(i, identities[i].first));
+    table_ids.push_back(ASSERT_RESULT(get_table_id(i)));
+  }
+  auto stream_id = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  for (size_t i = 0; i != identities.size(); ++i) {
+    ASSERT_OK(set_identity(i, identities[i].second));
+  }
+
+  for (const std::string ddl :
+       {"TRUNCATE $0", "ALTER TABLE $0 ALTER COLUMN v TYPE BIGINT", "TRUNCATE $0"}) {
+    SCOPED_TRACE(ddl);
+    for (size_t i = 0; i != identities.size(); ++i) {
+      SCOPED_TRACE(table_name(i));
+      ASSERT_OK(conn.ExecuteFormat(ddl, table_name(i)));
+      auto new_table_id = ASSERT_RESULT(get_table_id(i));
+      ASSERT_NE(new_table_id, table_ids[i]);
+      table_ids[i] = new_table_id;
+
+      std::optional<PgReplicaIdentity> replica_identity;
+      ASSERT_OK(WaitFor(
+          [&]() -> Result<bool> {
+            auto resp = VERIFY_RESULT(GetCDCStream(stream_id));
+            const auto& map = resp.stream().replica_identity_map();
+            if (auto it = map.find(new_table_id); it != map.end()) {
+              replica_identity = it->second;
+            }
+            return replica_identity.has_value();
+          },
+          MonoDelta::FromSeconds(60) * kTimeMultiplier, "New table added to the stream"));
+      ASSERT_EQ(*replica_identity, identities[i].first);
+    }
+  }
+}
+
 TEST_F(CDCSDKReplicaIdentityTest, TestBeforeImageForNewlyAddedColumn) {
   ASSERT_OK(SetUpWithParams(1, 1, false, true));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;

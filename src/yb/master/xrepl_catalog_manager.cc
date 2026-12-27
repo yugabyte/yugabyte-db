@@ -10,6 +10,8 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
+#include <ranges>
+
 #include "yb/cdc/cdc_service.h"
 #include "yb/cdc/cdc_state_table.h"
 
@@ -2985,6 +2987,29 @@ std::unordered_set<uint32_t> CatalogManager::GetPgTableOidsOfCDCSDKStreamTables(
   return pg_table_oids;
 }
 
+Result<PgReplicaIdentity> CatalogManager::GetReplicaIdentityForNewTableOfStream(
+    const SysCDCStreamEntryPB& stream_pb, const TableInfo& table) const {
+  const auto oids = VERIFY_RESULT(table.GetPgTableAllOids());
+  if (oids.relfilenode_oid != oids.pg_table_oid) {
+    // The newest table that this one replaces is the last one in the list.
+    for (const auto& table_id : std::views::reverse(stream_pb.table_id())) {
+      const auto it = stream_pb.replica_identity_map().find(table_id);
+      if (table_id == table.id() || it == stream_pb.replica_identity_map().end()) {
+        continue;
+      }
+      const auto stream_table = GetTableInfo(table_id);
+      if (!stream_table) {
+        continue;
+      }
+      const auto pg_table_oid = stream_table->GetPgTableOid();
+      if (pg_table_oid.ok() && *pg_table_oid == oids.pg_table_oid) {
+        return it->second;
+      }
+    }
+  }
+  return VERIFY_RESULT(table.GetSchema()).table_properties().replica_identity();
+}
+
 bool CatalogManager::CDCSDKStreamTakesNewTable(
     const CDCStreamInfo& stream, const TableInfo& table,
     const std::unordered_set<uint32_t>* stream_pg_table_oids) const {
@@ -3614,8 +3639,8 @@ Status CatalogManager::ProcessNewTablesForCDCSDKStreams(
 
       if (FLAGS_ysql_yb_enable_replica_identity && requires_replica_identity_map) {
         auto table = VERIFY_RESULT(FindTableById(table_id));
-        auto schema = VERIFY_RESULT(table->GetSchema());
-        PgReplicaIdentity replica_identity = schema.table_properties().replica_identity();
+        const auto replica_identity =
+            VERIFY_RESULT(GetReplicaIdentityForNewTableOfStream(stream_lock->pb, *table));
 
         stream_lock.mutable_data()->pb.mutable_replica_identity_map()->insert(
             {table_id, replica_identity});

@@ -1894,6 +1894,13 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const google::protobuf::RepeatedPtrField<std::string>& table_ids) const
       REQUIRES_SHARED(mutex_);
 
+  // Returns the replica identity to store for 'table', which is being added to the stream. A stream
+  // keeps the replica identity that a table had when it joined, so a table that replaces another
+  // one of the stream (TRUNCATE or a table rewrite) takes over the one stored for that table. The
+  // walsender has one replica identity per PG table, so it could not handle two different ones.
+  Result<PgReplicaIdentity> GetReplicaIdentityForNewTableOfStream(
+      const SysCDCStreamEntryPB& stream_pb, const TableInfo& table) const EXCLUDES(mutex_);
+
   // Whether 'table', created after the CDCSDK stream, can be added to the stream: a regular stream
   // and one bound to a FOR ALL TABLES publication take every new table, while a stream bound to a
   // publication with a table list takes it only if it is a rewrite of one of its tables.
