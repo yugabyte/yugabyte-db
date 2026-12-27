@@ -8665,10 +8665,9 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
    *
    * This mimics the state the walsender is left in after a YSQL major version upgrade, but reaches
    * it through a different condition: creating the publication after the slot, rather than
-   * rebuilding the catalog. This ordering is test only though. In a real deployment the publication
-   * must exist before the slot, or START_REPLICATION fails with publication not found. The test
-   * avoids that only by setting yb_ignore_read_time_in_walsender, which the connector sets only
-   * during a major version upgrade.
+   * rebuilding the catalog. The walsender retries only with yb_ignore_read_time_in_walsender, which
+   * the connector sets only during a major version upgrade. Without it, nothing is sent until the
+   * stream reaches the publication's creation: see TestPgReplicationSlotLatePublication.
    */
   @Test
   public void testPublicationCreatedAfterSlot() throws Exception {
