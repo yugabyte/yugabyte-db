@@ -695,6 +695,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
       pub.execute("INSERT INTO t VALUES (1, 'x'), (2, 'y')");
     }
     createPublication("t");
+    long start = System.currentTimeMillis();
     createSubscription(true /* copyData */);
 
     waitForWorkerPid(SUB_NAME);
@@ -703,8 +704,13 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
      * The apply worker moves the table from SYNCDONE to READY once its
      * position passes the table's.  With the publisher idle, only the
      * keepalives, which follow the virtual WAL's safe time, move it there.
+     * The worker asks for them; unasked, the next one comes after half of
+     * wal_sender_timeout.
      */
     waitForTableState(SUB_NAME, "t", 'r');
+    long elapsedMs = System.currentTimeMillis() - start;
+    assertTrue("the table took " + elapsedMs + " ms to become READY",
+               elapsedMs < BuildTypeUtil.adjustTimeout(25000));
 
     try (Statement stmt = subConn.createStatement();
          ResultSet rs = stmt.executeQuery("SELECT count(*) FROM t")) {
