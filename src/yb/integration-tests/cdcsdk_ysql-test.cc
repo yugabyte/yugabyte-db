@@ -13118,6 +13118,36 @@ TEST_F(CDCSDKYsqlTest, TestDropTableWithXcluster) {
   ASSERT_EQ(replica_identities.size(), 2 + NumberOfCatalogTablesBeingPolledByCDC());
 }
 
+// A slot can be read while one of its tables is deleted but not yet in dropped_table_id. Not
+// maintaining that list, nor cleaning up the stream, makes this state last.
+TEST_F(CDCSDKYsqlTest, TestGetReplicationSlotWithDeletedTable) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_table_rewrite_for_cdcsdk_table) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_use_dropped_table_list_for_cleanup) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_disable_drop_table_cleanup) = true;
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+  auto dropped_table = ASSERT_RESULT(
+      CreateTable(&test_cluster_, test_namespace_name, "test_table_to_drop", 1 /* num_tablets */));
+  auto other_table = ASSERT_RESULT(
+      CreateTable(&test_cluster_, test_namespace_name, "test_table_non_dropped",
+                  1 /* num_tablets */));
+
+  const auto slot_name = "test_slot";
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(slot_name));
+  DropTable(&test_cluster_, "test_table_to_drop");
+  VerifyTablesAndStateInStreamMetadata(
+      stream_id, std::unordered_set<std::string>{dropped_table.table_id(), other_table.table_id()},
+      std::nullopt /* expected_unqualified_table_ids */,
+      std::nullopt /* expected_dropped_table_ids */, master::SysCDCStreamEntryPB::DELETING_METADATA,
+      true /* include_catalog_tables */,
+      "Timed out waiting for the dropped table to be deleted" /* timeout_msg */);
+
+  std::unordered_map<uint32_t, PgReplicaIdentity> replica_identities;
+  ASSERT_OK(test_client()->GetCDCStream(ReplicationSlotName(slot_name), &replica_identities));
+  ASSERT_EQ(replica_identities.size(), 1 + NumberOfCatalogTablesBeingPolledByCDC());
+}
+
 TEST_F(CDCSDKYsqlTest, TestYbRestartCommitTimeInPgReplicationSlots) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_consumption) = true;
