@@ -589,6 +589,9 @@ Java classes, one cluster:
 - `TestPgSubscriptionDdlReplicationTablesync`: a copy from an idle publisher, and the apply worker
   killed while a DDL waits for a copy.
 
+- `TestPgSubscriptionDdlReplicationFailures`: retry after a fix, `SKIP`, malformed queue rows, a
+  local transaction that holds the table, a refresh before the DDL is replayed, a killed worker.
+
 The extension's regress suite covers xCluster's capture, which the logical replication setting
 leaves as it was.
 
