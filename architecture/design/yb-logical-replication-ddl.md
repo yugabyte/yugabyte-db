@@ -99,6 +99,10 @@ these differences, because a logical subscriber stops loudly where an xCluster t
   before the rows are copied. The entry is queued there and not at the end of the DDL, so that the
   subscriber reaches it before the copied rows. See
   [Rewrites and expressions](#rewrites-and-expressions).
+- **`DROP OWNED` and `REASSIGN OWNED` are `unsupported`.** They act on whatever the role owns, which
+  can differ on the subscriber: replayed, `DROP OWNED` could drop objects that the publisher kept.
+  `DROP OWNED` stops the subscriber even if `REASSIGN OWNED` was never used. `REASSIGN OWNED` fires
+  no event trigger, so the extension's `ProcessUtility` hook queues it.
 - **More settings are captured**: `array_nulls`, `transform_null_equals` and `xmloption`
   (`yb_logical_ddl_replication_gucs.def`), which change what the text of a DDL means.
 
@@ -475,6 +479,7 @@ these differences.
 | `ALTER TABLE` without a rewrite: `ADD/DROP/RENAME COLUMN`, defaults, `NOT NULL`, constraints, `RENAME` | Replayed. |
 | `CREATE INDEX`, `DROP INDEX`, `ALTER INDEX` | Replayed, non-concurrently. An index whose build failed on the publisher never reaches the subscriber, so dropping, renaming or altering an index that is not there does nothing. |
 | `REINDEX` | The subscriber stops: what it repairs is specific to each side. |
+| `DROP OWNED`, `REASSIGN OWNED` | The subscriber stops. |
 | `CREATE TABLE`, `DROP TABLE` | Replayed; membership as above. |
 | `CREATE TABLE AS`, `SELECT INTO` | Replayed without data. |
 | `TRUNCATE` | Replayed. |

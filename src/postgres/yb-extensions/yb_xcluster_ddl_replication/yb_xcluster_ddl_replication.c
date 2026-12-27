@@ -167,6 +167,7 @@ IsProcessedDdl()
  * Util functions.
  */
 static void RecordTempRelationDDL();
+static void HandleSourceReassignOwned(void);
 static void XClusterAnalyzeRelEnd(Oid relid);
 static void XClusterProcessUtility(PlannedStmt *pstmt,
 								   const char *queryString,
@@ -188,6 +189,10 @@ static void XClusterProcessUtility(PlannedStmt *pstmt,
  * Once this becomes true, it remains true for the rest of the DDL.
  */
 static bool yb_should_replicate_ddl = false;
+
+/* Replayed, DROP OWNED could drop objects the publisher kept. */
+#define OWNED_BY_REASON \
+	"it acts on whatever the role owns, which can differ on the subscriber"
 
 static YbcRecordTempRelationDDL_hook_type prev_YBCRecordTempRelationDDL = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
@@ -483,6 +488,9 @@ XClusterProcessUtility(PlannedStmt *pstmt,
 		else
 			standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
 									params, queryEnv, dest, qc);
+
+		if (is_complete_query && IsA(pstmt->utilityStmt, ReassignOwnedStmt))
+			HandleSourceReassignOwned();
 	}
 	PG_FINALLY();
 	{
@@ -621,6 +629,35 @@ QueueUnsupportedDdl(CommandTag tag, Oid userid)
 	BeginQueueEntry(state, tag, userid);
 	(void) AddStringJsonEntry(state, "unsupported", unsupported_ddl_reason);
 	InsertQueueEntry(state);
+}
+
+/*
+ * REASSIGN OWNED fires no event triggers, so the ProcessUtility hook calls
+ * this.
+ */
+static void
+HandleSourceReassignOwned(void)
+{
+	MemoryContext context_new,
+				context_old;
+	Oid			save_userid;
+	int			save_sec_context;
+
+	if (!capture_for_logical_replication || enable_manual_ddl_replication ||
+		InsideProcessedDdlSubtree() ||
+		!OidIsValid(get_extension_oid(YB_XCLUSTER_DDL_REPLICATION_NAME, true)))
+		return;
+	FetchReplicationRole();
+	if (!IsLogicalReplicationCapture())
+		return;
+
+	INIT_MEM_CONTEXT_AND_SPI_CONNECT("yb_xcluster_ddl_replication.HandleSourceReassignOwned context");
+
+	ClearUnsupportedDdl();
+	RecordUnsupportedDdl(OWNED_BY_REASON);
+	QueueUnsupportedDdl(CMDTAG_REASSIGN_OWNED, save_userid);
+
+	CLOSE_MEM_CONTEXT_AND_SPI;
 }
 
 void
@@ -886,8 +923,15 @@ HandleSourceDDLStart(EventTriggerData *trig_data)
 
 	ClearRewrittenTableOidList();
 
-	if (IsLogicalReplicationCapture() && parsetree != NULL &&
-		IsA(parsetree, AlterTableStmt))
+	if (!IsLogicalReplicationCapture())
+		return;
+	if (trig_data->tag == CMDTAG_DROP_OWNED)
+	{
+		/* Privileges it revokes fire neither sql_drop nor a collected command. */
+		RecordUnsupportedDdl(OWNED_BY_REASON);
+		yb_should_replicate_ddl = true;
+	}
+	else if (parsetree != NULL && IsA(parsetree, AlterTableStmt))
 		CheckAlterTableExpressions((AlterTableStmt *) parsetree);
 }
 
