@@ -39,7 +39,8 @@ import org.slf4j.LoggerFactory;
  * subscriber must end up holding exactly the publisher's rows, with sound indexes.  The publisher
  * is the oracle, so a test states only the workload, never the expected rows.
  *
- * Every test runs under each publisher replica identity.  applyPgConf() holds the apply worker's
+ * Every test runs under each publisher replica identity, with the apply worker's write buffering
+ * (yb_subscription_apply_buffer_writes) on and off.  applyPgConf() holds the apply worker's
  * settings for a test; they are tserver flags, so they rely on the cluster being recreated for
  * every test method.
  *
@@ -57,8 +58,15 @@ public abstract class BasePgSubscriptionConsistencyTest extends BasePgSubscripti
   private static final Logger LOG =
       LoggerFactory.getLogger(BasePgSubscriptionConsistencyTest.class);
 
+  /** yb_subscription_apply_buffer_writes on. */
+  protected static final String BUFFERED = "buffered";
+  /** yb_subscription_apply_buffer_writes off. */
+  protected static final String UNBUFFERED = "unbuffered";
+
   private static final int MAX_DIFF_ROWS = 10;
   private static final int MAX_DIFF_ROW_CHARS = 300;
+
+  protected final String applyMode;
 
   /** Publish from a stock PostgreSQL server rather than from the cluster. */
   protected final boolean pgPublisher;
@@ -69,20 +77,24 @@ public abstract class BasePgSubscriptionConsistencyTest extends BasePgSubscripti
   /** Expected failures that were hit, reported at the end of the test. */
   private final List<String> expectedFailuresHit = new ArrayList<>();
 
-  protected BasePgSubscriptionConsistencyTest(String replicaIdentity) {
-    this(false, replicaIdentity);
+  protected BasePgSubscriptionConsistencyTest(String replicaIdentity, String applyMode) {
+    this(false, replicaIdentity, applyMode);
   }
 
-  protected BasePgSubscriptionConsistencyTest(boolean pgPublisher, String replicaIdentity) {
+  protected BasePgSubscriptionConsistencyTest(boolean pgPublisher, String replicaIdentity,
+                                              String applyMode) {
     super(replicaIdentity);
     this.pgPublisher = pgPublisher;
+    this.applyMode = applyMode;
   }
 
-  @Parameterized.Parameters(name = "{0}")
+  @Parameterized.Parameters(name = "{0}_{1}")
   public static List<Object[]> consistencyParameters() {
     List<Object[]> params = new ArrayList<>();
     for (String ri : Arrays.asList("CHANGE", "DEFAULT", "FULL")) {
-      params.add(new Object[] {ri});
+      for (String mode : Arrays.asList(BUFFERED, UNBUFFERED)) {
+        params.add(new Object[] {ri, mode});
+      }
     }
     return params;
   }
@@ -94,9 +106,15 @@ public abstract class BasePgSubscriptionConsistencyTest extends BasePgSubscripti
   public static List<Object[]> pgPublisherParameters() {
     List<Object[]> params = new ArrayList<>();
     for (String ri : Arrays.asList("DEFAULT", "FULL")) {
-      params.add(new Object[] {ri});
+      for (String mode : Arrays.asList(BUFFERED, UNBUFFERED)) {
+        params.add(new Object[] {ri, mode});
+      }
     }
     return params;
+  }
+
+  protected boolean isBuffered() {
+    return BUFFERED.equals(applyMode);
   }
 
   @Override
@@ -113,10 +131,11 @@ public abstract class BasePgSubscriptionConsistencyTest extends BasePgSubscripti
 
   /**
    * The apply worker's ysql_pg_conf_csv entries for a test; a PostgreSQL publisher never gets
-   * them.  None: every test runs the worker with its defaults.
+   * them.
    */
   protected List<String> applyPgConf() {
-    return Collections.emptyList();
+    return Collections.singletonList(
+        "yb_subscription_apply_buffer_writes=" + (isBuffered() ? "on" : "off"));
   }
 
   /**
