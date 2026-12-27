@@ -51,7 +51,7 @@ class MasterReplicationServiceImpl : public MasterServiceBase, public MasterRepl
     (RemoveUserTableFromCDCSDKStream)
     (ValidateAndSyncCDCStateEntriesForCDCSDKStream)
     (RemoveTablesFromCDCSDKStream)
-    (AlterPublicationAddTables)
+    (AlterPublicationModifyTables)
   )
 
   MASTER_SERVICE_IMPL_ON_LEADER_WITH_LOCK(
