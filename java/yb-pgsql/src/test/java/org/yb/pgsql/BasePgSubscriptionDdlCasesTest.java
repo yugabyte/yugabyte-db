@@ -350,7 +350,7 @@ public abstract class BasePgSubscriptionDdlCasesTest extends BasePgSubscriptionD
       boolean inTransaction = false;
       for (String sql : c.statements) {
         execOnPub(sql);
-        inTransaction = sql.equals("BEGIN")
+        inTransaction = sql.startsWith("BEGIN")
             || (inTransaction && !sql.equals("COMMIT") && !sql.equals("ROLLBACK"));
         if (!inTransaction && stop == null) {
           stop = catchUp();

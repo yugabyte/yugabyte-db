@@ -145,6 +145,16 @@ public class TestPgSubscriptionDdlReplicationSetups extends BasePgSubscriptionDd
   /** Tables change while the subscription copies them. */
   @Test
   public void testDdlWhileTablesCopy() throws Exception {
+    runDdlWhileTablesCopy();
+  }
+
+  @Test
+  public void testDdlWhileTablesCopyOnFastPath() throws Exception {
+    exec(subConn, "ALTER DATABASE " + SUB_DB + " SET yb_tablesync_fast_path = on");
+    runDdlWhileTablesCopy();
+  }
+
+  private void runDdlWhileTablesCopy() throws Exception {
     final String[] ddls = {
         "ALTER TABLE %s ADD COLUMN c INT DEFAULT 7",
         "ALTER TABLE %s DROP COLUMN a",

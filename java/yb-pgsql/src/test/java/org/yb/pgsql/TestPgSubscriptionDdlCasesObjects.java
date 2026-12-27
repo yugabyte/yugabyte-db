@@ -49,6 +49,12 @@ public class TestPgSubscriptionDdlCasesObjects extends BasePgSubscriptionDdlCase
                          "INSERT INTO g VALUES (1, '{\"a\": 1}', '{1,2}')").run(
             "CREATE INDEX gj ON g USING ybgin (j)", "CREATE INDEX ga ON g USING ybgin (a)",
             "INSERT INTO g VALUES (2, '{\"a\": 2}', '{3}')"),
+        ddl("vector").run(
+            "CREATE EXTENSION vector WITH SCHEMA c",
+            "CREATE TABLE v (id INT PRIMARY KEY, e vector(3))",
+            "INSERT INTO v VALUES (1, '[1,2,3]')",
+            "CREATE INDEX v_e ON v USING ybhnsw (e vector_l2_ops)",
+            "INSERT INTO v VALUES (2, '[4,5,6]')", "DROP INDEX v_e"),
         onT("rename and set an index").run("CREATE INDEX i1 ON t (a)",
                                            "ALTER INDEX i1 RENAME TO i1b",
                                            "INSERT INTO t VALUES (11, 1, 'x')", "DROP INDEX i1b"),
