@@ -25,7 +25,8 @@ below comes from grouping.
 | Trigger on A writes a row of B between two batched lookups of B | as upstream, index consistent | as upstream |
 | TRUNCATE between earlier and later transactions' rows | as upstream | as upstream |
 | UPDATE and DELETE of rows a local session inserted after the batch's read point, batch already read that tablet | **both skipped**, logged as `update_missing` and `delete_missing` | applied |
-| Same, tablet first read after the insert | "Restart read required", batch retried, then applied | applied |
+| Same, tablet first read after the insert, which committed more than `max_clock_skew_usec` (500 ms by default) after the read point | **both skipped**, logged the same way | applied |
+| Same, insert committed within `max_clock_skew_usec` after the read point | "Restart read required", batch retried, then applied | applied |
 | Deferred FK with RI triggers `ENABLE ALWAYS`, child before parent in the next transaction | passed (fixed since: the batch closes at pending deferred events) | violation reported, apply stops |
 | `now()` default in 10 remote transactions | 1 value | 10 values |
 | `SET LOCAL` in a trigger | **visible in the next remote transaction** | gone |
@@ -60,10 +61,12 @@ transaction commits: the lock reads at the read point, where the row is absent, 
 it against later commits to the key, so one there fails the transaction and the retry finds the
 row. That needs a key, so it covers primary-key lookups only, and costs a locking read per miss.
 
-Whether a miss happens depends on YB's read restart: if the transaction's first read from that
-tablet comes after the insert, the read fails with "Restart read required" and the transaction
-is retried. If it has already read the tablet, as any earlier change to the same table does, the
-read returns the old state without error, and the change is logged as `update_missing` or
+YB's read restart prevents the miss only for an insert that commits within `max_clock_skew_usec`
+(500 ms by default) after the read point, into a tablet the transaction first reads after that:
+the insert could then have come before the read point on another node's clock, so the read fails
+with "Restart read required" and the transaction is retried. After a later insert, or if the
+transaction has already read the tablet, as any earlier change to the same table does, the read
+returns the old state without error, and the change is logged as `update_missing` or
 `delete_missing`, as upstream logs a row it does not find, though the row exists.
 
 CDR does not cover it: detection in DocDB happens at write time, and this case never writes. A
@@ -105,16 +108,19 @@ any read) but no local commit after the transaction's read point. Upstream reads
 commit for each change. An RI check enabled `ALWAYS` likewise misses a parent committed locally
 after the read point and raises a violation upstream would not.
 In a batch the read point is the batch's. The first remote transaction after a worker starts
-runs unbuffered at the session default (READ COMMITTED in release), so a trigger's view also
-depends on where its transaction falls after a restart.
+runs unbuffered at the session default (READ COMMITTED if `yb_enable_read_committed_isolation` is
+on, otherwise REPEATABLE READ), so a trigger's view also depends on where its transaction falls
+after a restart.
 
 ### Local writers to rows apply writes
 
 A local commit to a row after the read point fails the apply transaction's write to it ("could
 not serialize access due to concurrent update"), where upstream's write lands after the local
 one. That includes a local write to a subscriber-only column the publisher never sends, so the
-conflict is per row, not per column. The worker restarts and applies the transaction again at a
-new read point.
+conflict is per row, not per column. The worker restarts and applies the transaction again,
+unbuffered, at a new read point. The failure is not counted in `apply_error_count` and
+`disable_on_error` does not act on it, also for a transaction committed on its own (234,
+`max_txns = 1`), since upstream would have raised no error.
 In a batch the whole batch rolls back and is retried in growing batches from one transaction;
 in 234 (`max_txns = 20`, 5 s `wal_retrieve_retry_interval`) each such conflict delayed apply by
 about 10 s. While a batch is open its provisional writes hold its rows: a local writer to one

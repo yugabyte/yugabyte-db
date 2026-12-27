@@ -1,7 +1,8 @@
 # Batching in the logical replication apply worker
 
-Status: implemented (phases 1 to 3). The [Results](#results) were measured on earlier
-builds of this stack; the targets in [Measurement](#measurement) stay provisional.
+Status: implemented (phases 1 to 3). The [Results](#results) give the gain of all three phases
+on one node; the per-phase numbers are from earlier builds. The targets in
+[Measurement](#measurement) stay provisional.
 
 ## Goal
 
@@ -28,9 +29,9 @@ Raft replication of its provisional records, so each of these is a full round tr
 | one DELETE, table with n secondary indexes | 1 row read + 1 row write + n index writes, then origin progress + commit |
 
 Turning buffering on is not enough by itself. `begin_replication_step()` runs
-`GetTransactionSnapshot()` for every change. With READ COMMITTED enabled (the release default)
-that takes a new snapshot each time, and `YbResetTransactionReadPoint()` flushes the buffer and
-waits before it does.
+`GetTransactionSnapshot()` for every change. With `yb_enable_read_committed_isolation` on (off by
+default, but yugabyted and YugabyteDB Anywhere set it) that takes a new snapshot each time, and
+`YbResetTransactionReadPoint()` flushes the buffer and waits before it does.
 
 ## Design
 
@@ -54,7 +55,12 @@ the worker already gets on any cluster without `yb_enable_read_committed_isolati
 that a local commit to a row the transaction later writes is a serialization failure instead of
 a silent overwrite, and that a lookup misses a row a local session committed after the
 transaction's read point; see the
-[semantics write-up](yb-logical-replication-apply-batching-semantics.md).
+[semantics write-up](yb-logical-replication-apply-batching-semantics.md). The worker retries a
+serialization failure as it does a failed batch ([Failure and restart](#failure-and-restart)),
+so it is not counted and `disable_on_error` does not act on it, as upstream raises none. That is
+any error a client would see as 40001: DocDB raises a write conflict, a read restart or an
+aborted transaction with its own SQLSTATE (YB003, YB002, YB001), which `yb_is_serialization_failure`
+matches too.
 
 The isolation is set through `transaction_isolation` (as `SET TRANSACTION ISOLATION LEVEL`
 would) right after the local transaction starts, before `maybe_reread_subscription()` reads the
@@ -167,7 +173,7 @@ commit. Feedback is sent after every batch close at idle. A keepalive may advanc
 `last_received` while a batch is open; nothing confirms it, and
 `ProcessSyncingRelations(last_received)` runs only once the batch has closed.
 
-`yb_send_drain_feedback()`, which confirms between transactions during a drain so that the
+`yb_send_drain_feedback()`, which confirms between messages during a drain so that the
 publisher's `wal_sender_timeout` does not end it, goes through `send_feedback()` too, so it reports
 the last batch commit while a batch is open.
 
@@ -187,9 +193,15 @@ the failure down in steps, with no stored state:
 - **The first remote transaction after a worker starts is unbuffered**, at the session's
   default isolation. A real conflict there fails with the upstream message, relation included.
 - **Then batches that start at one remote transaction and double** after each local commit, up
-  to `yb_subscription_apply_batch_max_txns`. A failed batch fails again in one at most half its
-  size, so the failing transaction ends up applied alone within about log2 of the batch size
-  restarts, buffered or as the first after a restart, and its error is reported as in phase 1.
+  to `yb_subscription_apply_batch_max_txns`. The successor's batches cover positions 2, 3-4,
+  5-8, ... from where it started while a backlog is queued, so the batch that holds the failing
+  transaction is smaller than its position, and the batches before it commit: each restart at
+  least halves the failing transaction's position. It ends up applied alone within about log2 of
+  its position restarts, buffered or as the first after a restart, and its error is reported as
+  in phase 1. The batch that fails need not shrink by half: one of 100 that fails at its last
+  transaction fails again in one of 64. A batch that closes early doubles the limit too, so with
+  a queue that keeps running dry it can take more restarts than that, but each worker commits at
+  least its first transaction, so it always ends.
   A clean restart is back to full batches within a few hundred milliseconds.
 - **An ERROR in a batch** rolls the local transaction back, logs what will be retried (with the
   original message), and exits for a restart. It does not disable the subscription and is not
@@ -208,9 +220,9 @@ and START_REPLICATION begins past it.
 **No batch while a table syncs.** An apply worker that exits also stops its tablesync workers
 (`yb_apply_worker_onexit`), and a copy that was interrupted starts again from the beginning: it
 rolls back, or with the tablesync fast path its rows are emptied first. So no
-batch forms while `table_states_not_ready` is not empty: the worker exits for a retry only
-from a batch, and so then only for a real error, as without batching. Buffering stays on, since
-a single buffered transaction's error does not exit. The apply worker refreshes that list before
+batch forms while `table_states_not_ready` is not empty. Buffering stays on: a single buffered
+transaction exits for a retry only on a serialization failure, which would otherwise have ended
+the worker as an error. The apply worker refreshes that list before
 it starts a tablesync worker and only between batches, so it is never empty while one can run.
 The cost is no batching for the whole subscription while any table syncs, a REFRESH that adds
 one table included. Restarting the stream in-process after a failed batch (end streaming,
@@ -223,7 +235,8 @@ What users see:
   restarts, `wal_retrieve_retry_interval` apart. With `max_txns` = 10000 that is about 15
   restarts.
 - A failed batch's error is logged at LOG ("will apply ... again") and not counted in
-  `apply_error_count`, whatever its cause, a lost publisher connection included.
+  `apply_error_count`, whatever its cause, a lost publisher connection included; so is a
+  buffered transaction's serialization failure.
 - A conflict that `ReportApplyConflict` logs and counts inside a batch that later rolls back is
   logged and counted again on the retry.
 - `maybe_reread_subscription()` runs when a local transaction starts, so SKIP, DISABLE and
@@ -269,10 +282,20 @@ Phase 2 decides once: a BEGIN inside a window is not checked again when it is ap
 points the messages do not show (deferred trigger events, the batch's age) commit the batch at
 a COMMIT, and the window closes with the local transaction. Changes to tables a window cannot
 read by key (`yb_prefetch_table_eligible`: partitioned tables and partitions, tables without a
-primary key or with another replica identity) pass through it uncached and look their rows up
-one at a time. A change routed to a partition with a trigger firing in apply closes the window,
-since the partitioned table's triggers do not show the partition's and the trigger can write any
-row the window read.
+primary key or with another replica identity, or with a key column of a user-defined or domain
+type) pass through it uncached and look their rows up one at a time. A change routed to a
+partition with a trigger firing in apply closes the window, since the partitioned table's
+triggers do not show the partition's and the trigger can write any row the window read.
+
+**Decoding ahead.** A window converts only key columns (`yb_prefetch_key`), and runs before any
+handler, so before the switch to the table owner, while the error context still names the
+transaction being applied. A user-defined input function or domain CHECK would run there as the
+subscription owner, defeating `run_as_owner = false`, so key columns must be of built-in,
+non-domain types. A value that fails to convert would be reported with the wrong finish LSN, and
+SKIP would skip the wrong transaction, so text values go through soft-error input. A binary value
+has no soft-error path, so it is converted only if the publisher sent it as the local column's
+type and that column has no type modifier, such as a length, to check it against. A key that does
+not convert ends the window, and its change raises the error when it is applied.
 
 **The read.** At the window's first lookup, one scan per table with the window's `ybctid`s
 bound to it (the path a TID scan uses, `yb_scan_desc_bind_ybctids`). Every scan is executed
@@ -304,7 +327,8 @@ in between.
 **Local writers.** A row the lookup found needs no lock step: under REPEATABLE READ a local
 write to it after the batch's read point fails the batch's write, and the batch is retried. A
 row the lookup did not find is never written, so a local insert committed after the read point
-goes unnoticed and the change is skipped as missing. Upstream at READ COMMITTED has the same
+goes unnoticed and the change is skipped as missing, except where YB's read restart catches an
+insert within `max_clock_skew_usec` of the read point. Upstream at READ COMMITTED has the same
 race, for a local insert committed just after its lookup; phases 1 and 2 widen it to the
 transaction's and the batch's age, and the window does not widen it further. See the
 [semantics write-up](yb-logical-replication-apply-batching-semantics.md#missed-rows-after-the-read-point).
@@ -313,7 +337,8 @@ transaction's and the batch's age, and the window does not widen it further. See
 miss: reads fell from one per change to one per table per run. On the RF3 bench the indexed
 workload from a PostgreSQL publisher went from 300 to 1,994 transactions/s, 2.0 reads and 6.0
 tablet writes per transaction becoming 0.033 and 0.115; from a YugabyteDB publisher it ran at
-1,328/s. The window design reads the same keys at window granularity and has not been measured.
+1,328/s. The window design was measured on one node only: about 4,800 transactions/s on that
+workload, with 0.02 reads and 0.07 tablet writes per transaction ([Results](#results)).
 
 **Rejected.** Using the old tuple instead of reading: the publisher sends one only for a key
 change or REPLICA IDENTITY FULL. Reading on demand with the rest of the current remote
@@ -369,7 +394,25 @@ with the latency between nodes.
 
 ### Results
 
-Measured on earlier builds of this stack. One machine, RF3
+**All three phases, one node.** The time to drain a backlog from a PostgreSQL 16 publisher into a
+one-node (RF1) subscriber on the same 16-vCPU machine, before batching (layer 2, the apply path
+alone) and with the whole stack at its defaults. Median of three runs each, alternating between
+the builds; no run logged an apply error.
+
+| Transaction | Before, txns/s | Batched, txns/s | Gain | Tablet writes per transaction | Tablet reads per transaction |
+|---|---|---|---|---|---|
+| One-row INSERT | 900 | 25,345 | 28x | 1.0 → 0.02 | none |
+| One-row UPDATE | 736 | 11,692 | 16x | 1.0 → 0.03 | 1.0 → 0.02 |
+| One-row DELETE | 761 | 15,635 | 21x | 1.0 → 0.03 | 1.0 → 0.02 |
+| One-row UPDATE of an indexed column | 458 | 8,888 | 19x | 3.0 → 0.05 | 1.0 → 0.02 |
+| Indexed (3 changes) | 242 | 4,775 | 20x | 7.0 → 0.07 | 2.0 → 0.02 |
+| 99 changes over three tables | 16.7 | 418 | 25x | 99 → 0.26 | 69 → 0.2 |
+
+The table is for `yb_enable_read_committed_isolation` on; with it off the gains are 17x to 26x.
+One node means no write waits for replication to another, so the rates and ratios do not carry
+over to an RF3 cluster, where only the earlier builds below were measured.
+
+**Each phase, RF3.** Measured on earlier builds of this stack. One machine, RF3
 subscriber, sub-millisecond latency between nodes, shared with other work: the per-transaction
 counts repeat to within 2% across runs and publishers, the rates do not. `Perform` includes the
 shared memory exchange; tablet writes and reads are `TabletServerService` RPCs.
@@ -466,7 +509,7 @@ Java, under `java/yb-pgsql/src/test/java/org/yb/pgsql`:
   - `TestPgSubscriptionApplyBatchLookups`: windows over two secondary indexes, repeated and
     changed keys, a unique value freed and taken again, rows the subscriber lacks; a 3000-row
     UPDATE of 8KB rows past the byte cap; a trigger on a partition that writes a row a window
-    read.
+    read; a domain CHECK that must run as the table owner, on a key and on a non-key column.
 
 TAP, under `src/postgres/src/test/subscription/t`, run by `TestPgSubscriptionTapBatchChange`,
 `...BatchDefault` and `...BatchFull` (the `yb.orig` files with "apply" in their names):

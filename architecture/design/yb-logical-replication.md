@@ -278,8 +278,9 @@ flowchart TD
   the stored row would save that read, but needs its own eligibility rules, a rows-affected count
   to report a missing row, and changed `ExecSimpleRelationUpdate`/`Delete` signatures: about 370
   lines of YB code. Unbatched, the read costs about 40% of UPDATE and DELETE throughput (about
-  1,050 and 1,130 rows/s against 1,750 and 2,025 on one devserver); apply batching's lookups
-  should win it back (measured on an earlier lookup design; lookup windows are not yet measured).
+  1,050 and 1,130 rows/s against 1,750 and 2,025 on one devserver); apply batching's
+  lookup windows read a batch's rows together, and one-row UPDATEs and DELETEs then apply 16 to 21
+  times faster than unbatched ([results](yb-logical-replication-apply-batching.md#results), one node).
 - **Lookup.** No dirty-snapshot wait and no tuple lock; the primary key is the only index-based
   replica identity.
 - **UPDATE** writes only the columns the publisher sent, so subscriber-only columns keep their
