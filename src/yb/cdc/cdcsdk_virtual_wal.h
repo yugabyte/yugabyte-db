@@ -57,7 +57,8 @@ class CDCSDKVirtualWAL {
       std::unordered_set<TableId> table_list,
       const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode, const HostPort hostport,
       const CoarseTimePoint deadline, std::unique_ptr<ReplicationSlotHashRange> slot_hash_range,
-      const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables);
+      const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables,
+      std::unordered_set<std::string> publication_names);
 
   Status GetConsistentChangesInternal(
       GetConsistentChangesResponsePB* resp, const HostPort hostport,
@@ -234,6 +235,8 @@ class CDCSDKVirtualWAL {
     kPublicationTableChanged,
     // A pg_publication row updated: ALTER PUBLICATION SET (...), RENAME, OWNER.
     kPublicationUpdated,
+    // One of the client's publications created, or another one renamed to its name.
+    kPublicationAppeared,
     // A relation created under a FOR ALL TABLES publication.
     kTableCreated,
     kTableRewritten,
@@ -242,6 +245,10 @@ class CDCSDKVirtualWAL {
   };
 
   PubRefreshTrigger DeterminePubRefreshFromMasterRecord(const RecordInfo& record_info);
+
+  // Returns true if the pg_publication record gives one of the client's publication names to a
+  // publication that isn't in publications_list_ yet, and adds it there.
+  bool CheckForPublicationAppeared(const std::shared_ptr<CDCSDKProtoRecordPB>& record);
 
   bool IsCatalogTableEligibleForCDC(const TableId& table_id) const;
 
@@ -427,6 +434,10 @@ class CDCSDKVirtualWAL {
 
   // The list of publication OIDs that are being polled by the virtual WAL.
   std::unordered_set<uint32_t> publications_list_;
+
+  // The names of all the publications the client asked for, including any that don't exist yet at
+  // the position being streamed.
+  std::unordered_set<std::string> publication_names_;
 
   // Indicates whether any of the publications being polled is an "ALL TABLES" publication.
   bool pub_all_tables_ = false;

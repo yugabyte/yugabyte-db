@@ -34,6 +34,7 @@
 #include "replication/yb_virtual_wal_client.h"
 #include "utils/catcache.h"
 #include "utils/inval.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
 #include "utils/varlena.h"
@@ -86,6 +87,13 @@ static uint64_t publication_refresh_time = 0;
  */
 static uint64_t publication_refresh_record_time = 0;
 static char publication_refresh_txn_id[37] = "";
+
+/*
+ * OIDs that the client's publications last had in this session, in the order of
+ * their names. InvalidOid for one that hasn't existed so far. Maintained only
+ * for slots that don't detect publication changes implicitly.
+ */
+static Oid *last_publication_oids = NULL;
 
 /*
  * Returned by YBCReadRecord right after it handles an explicit publication
@@ -142,6 +150,11 @@ static List *YBCGetTablesWithRetryIfNeeded(List *publication_names,
 										   bool *yb_is_pub_all_tables,
 										   bool *skip_setting_yb_read_time);
 static void YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(List **tables);
+static bool YbUpdatePublicationOids(List *publication_names);
+static void YbCheckMissingPublications(List *publication_names,
+									   uint64_t read_time_ht,
+									   uint64_t in_txn_limit_ht,
+									   const char *docdb_txn_id);
 
 static void InitVirtualWal(List *publication_names,
 						   const YbcReplicationSlotHashRange *slot_hash_range);
@@ -370,8 +383,14 @@ YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables)
 
 	if (publication_names != NIL)
 	{
+		/*
+		 * YbCheckMissingPublications has rejected the missing publications that
+		 * can't be skipped. It leaves them to the caller's retry when
+		 * yb_ignore_read_time_in_walsender is set.
+		 */
 		yb_publications =
-			YBGetPublicationsByNames(publication_names, false /* missing_ok */ );
+			YBGetPublicationsByNames(publication_names,
+									 !yb_ignore_read_time_in_walsender /* missing_ok */ );
 
 		tables = yb_pg_get_publications_tables(yb_publications, yb_is_pub_all_tables,
 											   true /* yb_expand_all_tables_pub */ );
@@ -443,6 +462,108 @@ YBCGetTablesWithRetryIfNeeded(List *publication_names, bool *yb_is_pub_all_table
 	YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(&tables);
 
 	return tables;
+}
+
+/*
+ * Look up the OIDs of the publications as of the current catalog snapshot.
+ * Returns true if a name has got a new OID since the last call, i.e. if a
+ * publication was created, or dropped and created again. One that is dropped
+ * keeps its last OID.
+ */
+static bool
+YbUpdatePublicationOids(List *publication_names)
+{
+	bool		changed = false;
+
+	YbCatalogCacheFlushCatalogWithoutCallbacks(PublicationRelationId);
+	for (int i = 0; i < list_length(publication_names); i++)
+	{
+		Oid			oid = get_publication_oid((char *) list_nth(publication_names, i),
+											  true /* missing_ok */ );
+
+		if (OidIsValid(oid) && oid != last_publication_oids[i])
+		{
+			last_publication_oids[i] = oid;
+			changed = true;
+		}
+	}
+
+	return changed;
+}
+
+/*
+ * Find the publications that do not exist as of the catalog snapshot described
+ * by the last three arguments, which must be the current one.
+ *
+ * A publication created after that point is skipped with a warning, as pgoutput
+ * does. An error would repeat on every restart: nothing gets streamed, so the
+ * slot never moves past the creation. The virtual WAL reports the creation once
+ * it gets there.
+ *
+ * A publication that does not exist now either is an error. The client would
+ * otherwise get an endless empty stream for a misspelled name.
+ */
+static void
+YbCheckMissingPublications(List *publication_names, uint64_t read_time_ht,
+						   uint64_t in_txn_limit_ht, const char *docdb_txn_id)
+{
+	List	   *missing = NIL;
+	ListCell   *lc;
+
+	/* The lookup is retried with the current catalog instead. */
+	if (yb_ignore_read_time_in_walsender)
+		return;
+
+	foreach(lc, publication_names)
+	{
+		char	   *name = (char *) lfirst(lc);
+
+		if (OidIsValid(get_publication_oid(name, true /* missing_ok */ )))
+			continue;
+
+		/*
+		 * A slot that doesn't detect publication changes doesn't report that a
+		 * publication was dropped while it streams.
+		 */
+		if (last_publication_oids &&
+			OidIsValid(last_publication_oids[foreach_current_index(lc)]))
+			continue;
+
+		missing = lappend(missing, name);
+	}
+
+	if (missing == NIL)
+		return;
+
+	/*
+	 * A hash range needs its table from the start, and a slot can only be bound
+	 * to a publication that exists.
+	 */
+	if (slot_hash_range != NULL ||
+		NameStr(MyReplicationSlot->data.yb_bound_publication_name)[0] != '\0')
+		(void) get_publication_oid((char *) linitial(missing),
+								   false /* missing_ok */ );
+
+	/* Raise the error unless the publications exist now. */
+	YbResetVirtualWalCatalogSnapshot();
+	YbCatalogCacheFlushCatalogWithoutCallbacks(PublicationRelationId);
+	foreach(lc, missing)
+		(void) get_publication_oid((char *) lfirst(lc), false /* missing_ok */ );
+
+	/* Don't let the catalog snapshot of the lookups above serve later reads. */
+	YbInvalidateCatalogSnapshot();
+	YbSetVirtualWalCatalogSnapshot(read_time_ht, in_txn_limit_ht, docdb_txn_id);
+	YbCatalogCacheFlushCatalogWithoutCallbacks(PublicationRelationId);
+
+	foreach(lc, missing)
+		ereport(WARNING,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("skipped loading publication \"%s\"",
+						(char *) lfirst(lc)),
+				 errdetail("The publication does not exist at this point in the WAL."),
+				 errhint("Its changes are sent from its creation onwards.")));
+
+	list_free(missing);
 }
 
 static void
@@ -532,26 +653,27 @@ InitVirtualWal(List *publication_names,
 	List	   *tables;
 	Oid		   *table_oids;
 	Oid		   *yb_publication_oids;
+	size_t		num_publication_oids;
 	bool		yb_is_pub_all_tables = false;
 	bool		skip_setting_yb_read_time = false;
+	uint64_t	read_time_ht;
 
 	if (MyReplicationSlot->data.yb_detect_publication_changes_implicitly)
 	{
+		read_time_ht = MyReplicationSlot->data.yb_initial_record_commit_time_ht;
 		elog(DEBUG2,
 			 "Setting catalog snapshot to initial_record_commit_time for %" PRIu64,
-			 MyReplicationSlot->data.yb_initial_record_commit_time_ht);
-		YbSetVirtualWalCatalogSnapshot(MyReplicationSlot->data.yb_initial_record_commit_time_ht,
-									   PG_UINT64_MAX, "");
+			 read_time_ht);
 	}
 	else
 	{
+		read_time_ht = MyReplicationSlot->data.yb_last_pub_refresh_time;
 		elog(DEBUG2,
 			 "Setting catalog snapshot to last_pub_refresh_time for "
 			 "InitVirtualWal: %" PRIu64,
-			 MyReplicationSlot->data.yb_last_pub_refresh_time);
-		YbSetVirtualWalCatalogSnapshot(MyReplicationSlot->data.yb_last_pub_refresh_time,
-									   PG_UINT64_MAX, "");
+			 read_time_ht);
 	}
+	YbSetVirtualWalCatalogSnapshot(read_time_ht, PG_UINT64_MAX, "");
 
 	/*
 	 * Flush the pg_publication syscaches (PUBLICATIONNAME / PUBLICATIONOID) so
@@ -562,21 +684,34 @@ InitVirtualWal(List *publication_names,
 	 */
 	YbCatalogCacheFlushCatalogWithoutCallbacks(PublicationRelationId);
 
+	if (last_publication_oids)
+	{
+		pfree(last_publication_oids);
+		last_publication_oids = NULL;
+	}
+	YbCheckMissingPublications(publication_names, read_time_ht, PG_UINT64_MAX, "");
+	if (!MyReplicationSlot->data.yb_detect_publication_changes_implicitly &&
+		!yb_ignore_read_time_in_walsender)
+	{
+		last_publication_oids =
+			MemoryContextAllocZero(TopMemoryContext,
+								   sizeof(Oid) * list_length(publication_names));
+		(void) YbUpdatePublicationOids(publication_names);
+	}
+
 	/*
-	 * We may encounter a failure prompting a retry in 2 cases:
-	 *   1. When publication was created after the slot creation.
-	 *   2. After PG 15 upgrade if last_pub_refresh_time lies in the period
-	 * 		where YB was running PG 11.
-	 * In the first case we do not expect yb_ignore_read_time_in_walsender
-	 * to be true and we should error out without retrying.
-	 * In the second case, the only way to proceed is to query
-	 * the tables in the publication as of now. So, yb_ignore_read_time_in_walsender
-	 * should be set and we will fetch the tables in publication as of now.
+	 * A failure prompts a retry after PG 15 upgrade if last_pub_refresh_time
+	 * lies in the period where YB was running PG 11. The only way to proceed is
+	 * to query the tables in the publication as of now. So,
+	 * yb_ignore_read_time_in_walsender should be set and we will fetch the
+	 * tables in publication as of now.
 	 */
 	tables = YBCGetTablesWithRetryIfNeeded(publication_names, &yb_is_pub_all_tables,
 										   &skip_setting_yb_read_time);
 
-	yb_publication_oids = YBGetPublicationOidsByNames(publication_names);
+	yb_publication_oids = YBGetPublicationOidsByNames(publication_names,
+													  !yb_ignore_read_time_in_walsender /* missing_ok */ ,
+													  &num_publication_oids);
 	if (yb_enable_consistent_replication_from_hash_range &&
 		slot_hash_range != NULL)
 	{
@@ -599,8 +734,8 @@ InitVirtualWal(List *publication_names,
 
 	YBCInitVirtualWalForCDC(MyReplicationSlot->data.yb_stream_id, table_oids,
 							list_length(tables), slot_hash_range, MyProcPid,
-							yb_publication_oids, list_length(publication_names),
-							yb_is_pub_all_tables);
+							yb_publication_oids, num_publication_oids,
+							yb_is_pub_all_tables, publication_names);
 
 	if (!MyReplicationSlot->data.yb_detect_publication_changes_implicitly &&
 		!skip_setting_yb_read_time)
@@ -716,11 +851,20 @@ YBCReadRecord(List *publication_names)
 			YbSetVirtualWalCatalogSnapshot(publication_refresh_time, in_txn_limit,
 										   docdb_txn_id);
 
-			if (explicit_alter_publication_detected)
+			/*
+			 * A slot that doesn't detect publication changes isn't told when a
+			 * publication is created, so have pgoutput look them up again.
+			 */
+			if (explicit_alter_publication_detected ||
+				(last_publication_oids &&
+				 YbUpdatePublicationOids(publication_names)))
 			{
 				ResetCatalogCaches();
 				CallSystemCacheCallbacks();
 			}
+
+			YbCheckMissingPublications(publication_names, publication_refresh_time,
+									   in_txn_limit, docdb_txn_id);
 
 			/*
 			 * We will need a retry post PG 15 upgrade, when the publication_refresh_time

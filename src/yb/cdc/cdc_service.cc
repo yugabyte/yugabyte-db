@@ -5800,10 +5800,12 @@ void CDCServiceImpl::InitVirtualWALForCDC(
 
   bool pub_all_tables = false;
   std::unordered_set<uint32_t> publications_list;
+  std::unordered_set<std::string> publication_names;
   if (FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) {
     for (const auto& publication : req->publication_oid()) {
       publications_list.insert(publication);
     }
+    publication_names.insert(req->publication_name().begin(), req->publication_name().end());
 
     if (req->has_pub_all_tables()) {
       pub_all_tables = req->pub_all_tables();
@@ -5830,7 +5832,7 @@ void CDCServiceImpl::InitVirtualWALForCDC(
 
   Status s = virtual_wal->InitVirtualWALInternal(
       table_list, oid_to_relfilenode, hostport, GetDeadline(context, client()),
-      std::move(slot_hash_range), publications_list, pub_all_tables);
+      std::move(slot_hash_range), publications_list, pub_all_tables, std::move(publication_names));
   if (!s.ok()) {
     {
       std::lock_guard l(mutex_);

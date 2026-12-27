@@ -2991,7 +2991,8 @@ void YBCStoreTServerAshSamples(
 YbcStatus YBCPgInitVirtualWalForCDC(
     const char *stream_id, const YbcPgOid database_oid, YbcPgOid *relations, YbcPgOid *relfilenodes,
     size_t num_relations, const YbcReplicationSlotHashRange *slot_hash_range, uint64_t active_pid,
-    YbcPgOid *publications, size_t num_publications, bool yb_is_pub_all_tables) {
+    YbcPgOid *publications, size_t num_publications, bool yb_is_pub_all_tables,
+    const char **publication_names, size_t num_publication_names) {
   std::vector<PgObjectId> tables;
   std::unordered_map<uint32_t, uint32_t> oid_to_relfilenode;
   tables.reserve(num_relations);
@@ -3011,7 +3012,8 @@ YbcStatus YBCPgInitVirtualWalForCDC(
 
   const auto result = pgapi->InitVirtualWALForCDC(
       std::string(stream_id), tables, oid_to_relfilenode, slot_hash_range, active_pid,
-      publications_oid_list, yb_is_pub_all_tables);
+      publications_oid_list, yb_is_pub_all_tables,
+      std::vector<std::string>(publication_names, publication_names + num_publication_names));
   if (!result.ok()) {
     return ToYBCStatus(result.status());
   }

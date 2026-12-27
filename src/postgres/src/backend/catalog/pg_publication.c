@@ -1341,7 +1341,8 @@ GetAllSchemaPublicationRelations(Oid pubid, PublicationPartOpt pub_partopt)
 }
 
 /*
- * Gets list of publications by its name.
+ * Gets list of publications by its name. If missing_ok is true, the result
+ * leaves out the publications that do not exist.
  */
 List *
 YBGetPublicationsByNames(List *pubnames, bool missing_ok)
@@ -1354,7 +1355,8 @@ YBGetPublicationsByNames(List *pubnames, bool missing_ok)
 		char	   *pubname = (char *) lfirst(lc);
 		Publication *pub = GetPublicationByName(pubname, missing_ok);
 
-		result = lappend(result, pub);
+		if (pub)
+			result = lappend(result, pub);
 	}
 
 	return result;
@@ -1362,21 +1364,23 @@ YBGetPublicationsByNames(List *pubnames, bool missing_ok)
 
 /*
  * Gets list of publications oids by name. It is the responsibility of the
- * caller to free the memory allocated to the result.
+ * caller to free the memory allocated to the result. If missing_ok is true, the
+ * result leaves out the publications that do not exist.
  */
 Oid *
-YBGetPublicationOidsByNames(List *pubnames)
+YBGetPublicationOidsByNames(List *pubnames, bool missing_ok, size_t *num_oids)
 {
 	List	   *yb_publications = NIL;
 	Oid		   *result = palloc(sizeof(Oid) * list_length(pubnames));
 	ListCell   *lc;
 
+	*num_oids = 0;
 	if (pubnames == NIL)
 	{
 		return result;
 	}
 
-	yb_publications = YBGetPublicationsByNames(pubnames, false /* missing_ok */ );
+	yb_publications = YBGetPublicationsByNames(pubnames, missing_ok);
 
 	size_t		table_idx = 0;
 
@@ -1387,6 +1391,7 @@ YBGetPublicationOidsByNames(List *pubnames)
 		result[table_idx++] = pub->oid;
 	}
 
+	*num_oids = table_idx;
 	list_free(yb_publications);
 	return result;
 }

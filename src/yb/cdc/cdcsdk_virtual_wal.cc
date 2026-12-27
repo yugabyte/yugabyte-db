@@ -143,6 +143,8 @@ namespace {
 DEFINE_GET_PG_CATALOG_COLUMN(uint32_t, uint32, Uint32)
 // Protobuf represents int8 as int32.
 DEFINE_GET_PG_CATALOG_COLUMN(int32_t, int8, Int8)
+DEFINE_GET_PG_CATALOG_COLUMN(bool, bool, Bool)
+DEFINE_GET_PG_CATALOG_COLUMN(std::string, string, String)
 
 #undef DEFINE_GET_PG_CATALOG_COLUMN
 
@@ -242,7 +244,8 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     std::unordered_set<TableId> table_list,
     const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode, const HostPort hostport,
     const CoarseTimePoint deadline, std::unique_ptr<ReplicationSlotHashRange> slot_hash_range,
-    const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables) {
+    const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables,
+    std::unordered_set<std::string> publication_names) {
   DCHECK_EQ(publication_table_list_.size(), 0);
   LOG_WITH_PREFIX(INFO) << "Publication table list: " << AsString(table_list);
   auto slot_entry_opt = VERIFY_RESULT(cdc_service_->cdc_state_table_->TryFetchEntry(
@@ -310,6 +313,7 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
   if (detect_publication_changes_implicitly_) {
     pub_all_tables_ = pub_all_tables;
     publications_list_ = std::move(publications_list);
+    publication_names_ = std::move(publication_names);
 
     // Add the PG catalog tables to the table_list.
     auto namespace_id = stream->GetNamespaceId();
@@ -800,6 +804,15 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
                           << implicit_conversion_stop_time_;
       break;
     }
+    // Without any table to poll, no tablet's records or safe time hold back the publication refresh
+    // record, but the walsender can't read the catalog at a time in the future.
+    const bool only_pub_refresh_queue =
+        tablet_queues_.size() == 1 && tablet_queues_.contains(kPublicationRefreshTabletID);
+    if (only_pub_refresh_queue &&
+        sorted_records.top().second.first->GetCommitTime() >
+            HybridTime::FromMicros(GetCurrentTimeMicros()).ToUint64()) {
+      break;
+    }
     auto tablet_record_info_pair = VERIFY_RESULT(
         GetNextRecordToBeShipped(&sorted_records, &empty_tablet_queues, hostport, deadline));
     const auto tablet_id = tablet_record_info_pair.first;
@@ -812,9 +825,15 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
       if (pub_refresh_trigger != PubRefreshTrigger::kNone) {
         const bool explicit_alter_pub_detected =
             pub_refresh_trigger == PubRefreshTrigger::kPublicationTableChanged ||
-            pub_refresh_trigger == PubRefreshTrigger::kPublicationUpdated;
+            pub_refresh_trigger == PubRefreshTrigger::kPublicationUpdated ||
+            pub_refresh_trigger == PubRefreshTrigger::kPublicationAppeared;
         bool needs_table_list_refresh = true;
         last_pub_refresh_time = unique_id->GetCommitTime();
+        if (pub_refresh_trigger == PubRefreshTrigger::kPublicationAppeared) {
+          // The tables of the publication may have older changes, which it doesn't publish. Move
+          // the last seen record here so that they are filtered.
+          last_seen_unique_record_id_ = unique_id;
+        }
         if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
           DCHECK(record->row_message().has_record_time());
           DCHECK(record->row_message().has_transaction_id());
@@ -828,7 +847,10 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
             // If the publication properties are updated, we don't need to refresh the table list.
             // For example: ALTER PUBLICATION SET (publish = 'insert');
             needs_table_list_refresh = false;
-          } else if (pub_refresh_trigger != PubRefreshTrigger::kTableCreated) {
+          } else if (pub_refresh_trigger != PubRefreshTrigger::kTableCreated &&
+                     pub_refresh_trigger != PubRefreshTrigger::kPublicationAppeared) {
+            // A publication that appeared is read as of the commit instead: the walsender finds it
+            // through pg_publication_pubname_index, whose entry is written after this record.
             resp->set_publication_refresh_record_time(record->row_message().record_time());
             resp->set_publication_refresh_txn_id(record->row_message().transaction_id());
           }
@@ -932,6 +954,11 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
       if (record->row_message().has_transaction_id() &&
           record->row_message().transaction_id() == kDummyTransactionID) {
         last_pub_refresh_time = unique_id->GetCommitTime();
+        if (only_pub_refresh_queue) {
+          // Nothing was published until now. Filter the older changes of the tables that this
+          // refresh may add.
+          last_seen_unique_record_id_ = unique_id;
+        }
         resp->set_needs_publication_table_list_refresh(true);
         resp->set_publication_refresh_time(last_pub_refresh_time);
         metadata.contains_publication_refresh_record = true;
@@ -2165,6 +2192,10 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
     }
     return PubRefreshTrigger::kReplicationOriginChanged;
   } else if (table_id == pg_publication_table_id_) {
+    if (CheckForPublicationAppeared(record)) {
+      return PubRefreshTrigger::kPublicationAppeared;
+    }
+
     if (record->row_message().op() != RowMessage_Op_UPDATE) {
       return PubRefreshTrigger::kNone;
     }
@@ -2200,6 +2231,30 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
       << " pg_replication_origin_table_id_ = " << pg_replication_origin_table_id_
       << " pg_publication_table_id_ = " << pg_publication_table_id_;
   return PubRefreshTrigger::kNone;
+}
+
+bool CDCSDKVirtualWAL::CheckForPublicationAppeared(
+    const std::shared_ptr<CDCSDKProtoRecordPB>& record) {
+  const auto& row_message = record->row_message();
+  if (row_message.op() != RowMessage_Op_INSERT && row_message.op() != RowMessage_Op_UPDATE) {
+    return false;
+  }
+
+  // An UPDATE that doesn't change the name may lack it.
+  auto pub_oid = GetPgCatalogUint32Column(row_message, "oid", true /* use_new_tuple */);
+  auto pub_name = GetPgCatalogStringColumn(row_message, "pubname", true /* use_new_tuple */);
+  if (!pub_oid || !pub_name || !publication_names_.contains(*pub_name) ||
+      !publications_list_.insert(*pub_oid).second) {
+    return false;
+  }
+
+  // A renamed publication may lack puballtables. Assuming ALL TABLES then only causes additional
+  // refreshes.
+  pub_all_tables_ |=
+      GetPgCatalogBoolColumn(row_message, "puballtables", true /* use_new_tuple */).value_or(true);
+  LOG_WITH_PREFIX(INFO) << "Publication " << *pub_name << " with OID " << *pub_oid
+                        << " appeared at commit time " << row_message.commit_time();
+  return true;
 }
 
 Status CDCSDKVirtualWAL::AddSyntheticDDLRecordFromCatalogDML(

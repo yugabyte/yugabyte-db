@@ -184,6 +184,9 @@ message InitVirtualWALForCDCRequestPB {
   optional bool pub_all_tables = 8;
   // Mapping of table's OID to relfilenode. This is used to detect table rewrites.
   map<uint32,uint32> oid_to_relfilenode = 9;
+  // Names of all the publications the client asked for. publication_oid has no entry for the ones
+  // that don't exist yet at the slot's restart time. The virtual WAL finds those by name.
+  repeated string publication_name = 10;
 }
 
 message InitVirtualWALForCDCResponsePB {

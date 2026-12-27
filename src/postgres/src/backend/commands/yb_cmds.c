@@ -2485,20 +2485,30 @@ YBCInitVirtualWalForCDC(const char *stream_id, Oid *relations,
 						const YbcReplicationSlotHashRange *slot_hash_range,
 						uint64_t active_pid,
 						Oid *publications, size_t numpublications,
-						bool yb_is_pub_all_tables)
+						bool yb_is_pub_all_tables, List *publication_names)
 {
 	Assert(MyDatabaseId);
 
 	Oid		   *relfilenodes;
+	const char **names;
+	int			num_names = 0;
+	ListCell   *lc;
 
 	relfilenodes = palloc(sizeof(Oid) * numrelations);
 	YBCGetRelfileNodes(relations, numrelations, relfilenodes);
 
+	/* Elements of publication_names are raw strings, not String nodes. */
+	names = palloc(sizeof(char *) * list_length(publication_names));
+	foreach(lc, publication_names)
+		names[num_names++] = (const char *) lfirst(lc);
+
 	HandleYBStatus(YBCPgInitVirtualWalForCDC(stream_id, MyDatabaseId, relations,
 											 relfilenodes, numrelations,
 											 slot_hash_range, active_pid, publications,
-											 numpublications, yb_is_pub_all_tables));
+											 numpublications, yb_is_pub_all_tables,
+											 names, num_names));
 
+	pfree(names);
 	pfree(relfilenodes);
 }
 
