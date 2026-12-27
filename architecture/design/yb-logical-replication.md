@@ -985,6 +985,14 @@ Known failing tests:
     that. Lookup windows read at the same read point and don't widen it. Locking missed keys at commit (`yb_lock_missed_row`) is kept for
     a separate PR: branch `feature-stack/yb-logical-replication/09b-missed-row-lock` on the
     devserver, written on the old layer 6's lookup runs, to be redone on lookup windows.
+15. **Switching to a publication newer than the slot's restart time can stop replication.** A YB
+    publisher looks the publication up as of that time (`InitVirtualWal`) and fails with
+    `publication "..." does not exist` on every walsender start. The slot then can't advance, so
+    retrying doesn't help. The error is deliberate and applies to every client of these slots; PG 15
+    also looks publications up as of the change it decodes. A caught-up slot usually passes, as its
+    restart time follows closely; a lagging one doesn't, and pull mode, which looks the publication
+    up on every poll, fails more often. Until the publisher can skip a publication that doesn't exist
+    yet, create it, wait for `yb_restart_commit_ht` to pass that moment, then switch **[not tested]**.
 
 ## Miscellaneous
 
