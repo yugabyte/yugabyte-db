@@ -18,6 +18,7 @@ import static org.yb.AssertionWrappers.assertNull;
 import static org.yb.AssertionWrappers.assertTrue;
 
 import java.util.Arrays;
+import java.util.List;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -114,6 +115,7 @@ public class TestPgSubscriptionDdlReplication extends BasePgSubscriptionDdlRepli
   public void testFailedDdlStopsUntilResumedByHand() throws Exception {
     execOnBoth("CREATE TABLE t (id INT PRIMARY KEY)");
     createAllTablesPubSub("copy_data = false, disable_on_error = true");
+    List<String> contexts = collectPgLogLines("replaying replicated DDL");
 
     // The subscriber already has the column, with another type.
     exec(subConn, "ALTER TABLE t ADD COLUMN a TEXT");
@@ -124,6 +126,12 @@ public class TestPgSubscriptionDdlReplication extends BasePgSubscriptionDdlRepli
     waitForRows("SELECT id FROM t", Arrays.asList(row("1")));
     assertEquals("apply errors", 1L, applyErrorCount());
     assertEquals("DDLs run", 0, replicatedDdlCount());
+    // The operator needs the key to record the DDL.
+    waitForLogLine(contexts, "the DDL");
+    String expected = scalar(pubConn,
+        "SELECT format('(ddl_end_time %s, query_id %s): ALTER TABLE t ADD COLUMN a INT', "
+        + "ddl_end_time, query_id) FROM " + DDL_QUEUE + " ORDER BY ddl_end_time DESC LIMIT 1");
+    assertTrue(expected + " in " + contexts, contexts.get(0).contains(expected));
 
     exec(subConn, "ALTER TABLE t DROP COLUMN a");
     exec(subConn, "ALTER TABLE t ADD COLUMN a INT");

@@ -107,6 +107,31 @@ public class TestPgSubscriptionDdlReplicationFailures extends BasePgSubscription
                     "DROP VIEW v");
   }
 
+  /** The subscription's owner must be allowed to take the role that ran the DDL. */
+  @Test
+  public void testOwnerMayNotSetRole() throws Exception {
+    exec(connection, "CREATE ROLE ddl_role");
+    exec(connection, "CREATE ROLE sub_owner LOGIN");
+    // The tables belong to the test user, whom a subscription's owner has to be able to become.
+    exec(connection, "GRANT pg_create_subscription, " + TEST_PG_USER + " TO sub_owner");
+    exec(subConn, "GRANT CREATE ON DATABASE " + SUB_DB + " TO sub_owner");
+    execOnBoth("GRANT CREATE ON SCHEMA public TO ddl_role");
+    createAllTablesPubSub("copy_data = false, password_required = false");
+    exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " OWNER TO sub_owner");
+    List<String> lines = collectPgLogLines("permission denied to set role \"ddl_role\"");
+
+    execInTransaction("SET LOCAL ROLE ddl_role", "CREATE TABLE r (id INT PRIMARY KEY)");
+    waitForLogLine(lines, "permission denied");
+    assertEquals("DDLs run", 0, replicatedDdlCount());
+
+    exec(connection, "GRANT ddl_role TO sub_owner");
+    execOnPublisher("INSERT INTO r VALUES (1)");
+    waitForCatchup();
+    waitForRows("SELECT id FROM r", Arrays.asList(row("1")));
+    assertEquals("owner of the table", "ddl_role",
+                 scalar(subConn, "SELECT relowner::regrole FROM pg_class WHERE relname = 'r'"));
+  }
+
   /** SKIP gets past a DDL, together with the rows of its transaction. */
   @Test
   public void testSkipTheTransaction() throws Exception {

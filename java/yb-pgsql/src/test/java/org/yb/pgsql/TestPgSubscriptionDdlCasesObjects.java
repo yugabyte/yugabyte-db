@@ -233,4 +233,53 @@ public class TestPgSubscriptionDdlCasesObjects extends BasePgSubscriptionDdlCase
             "CREATE TABLE t (id INT PRIMARY KEY)", "INSERT INTO t VALUES (1)",
             "ALTER EVENT TRIGGER ev DISABLE", "DROP EVENT TRIGGER ev"));
   }
+
+  /** Schemas, policies of an ordinary role, and objects of the kinds the other tests leave out. */
+  @Test
+  public void testSchemasAndServerObjects() throws Exception {
+    String placement = "'{\"num_replicas\": 1, \"placement_blocks\": [{\"cloud\": \"cloud1\", "
+        + "\"region\": \"datacenter1\", \"zone\": \"rack1\", \"min_num_replicas\": 1}]}'";
+    String tablespace = "ts_" + mode;
+    String language = "CREATE LANGUAGE lang2 HANDLER plpgsql_call_handler "
+        + "INLINE plpgsql_inline_handler VALIDATOR plpgsql_validator";
+    String[] ownedByPlain = {
+        "GRANT ALL ON SCHEMA c TO plain", "SET ROLE plain",
+        "CREATE TABLE r (id INT PRIMARY KEY, a INT)", "ALTER TABLE r ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON r USING (a > 1)", "RESET ROLE"};
+    runCases(
+        onT("drop a schema with its objects").run(
+            "CREATE SCHEMA c5", "CREATE TABLE c5.d (id INT PRIMARY KEY)",
+            "INSERT INTO c5.d VALUES (1)", "CREATE VIEW v AS SELECT id FROM c5.d",
+            FAILS + "DROP SCHEMA c5", "DROP SCHEMA c5 CASCADE",
+            "INSERT INTO t VALUES (11, 1, 'x')"),
+        ddl("owner of a schema").run(
+            "CREATE SCHEMA c6 AUTHORIZATION plain", "ALTER SCHEMA c6 OWNER TO owner1",
+            "SET ROLE owner1", "CREATE TABLE c6.o (id INT PRIMARY KEY)",
+            "INSERT INTO c6.o VALUES (1)", "RESET ROLE").cleanup("DROP SCHEMA c6 CASCADE"),
+        ddl("policy of an ordinary role").setup(ownedByPlain).run(
+            "INSERT INTO r VALUES (1, 1), (2, 2)", "UPDATE r SET a = 0 WHERE id = 2"),
+        // PostgreSQL's apply worker refuses a table whose policies apply to the role it runs as.
+        ddl("forced policy of an ordinary role").setup(ownedByPlain).run(
+            "ALTER TABLE r FORCE ROW LEVEL SECURITY", "INSERT INTO r VALUES (1, 1)").stops(
+            "cannot replicate into relation with row-level security enabled"),
+        ddl("collation").run(
+            "CREATE COLLATION nc FROM \"C\"", "CREATE TABLE t (id INT PRIMARY KEY, "
+            + "v TEXT COLLATE nc)", "INSERT INTO t VALUES (1, 'a')",
+            "ALTER COLLATION nc RENAME TO nc2", "INSERT INTO t VALUES (2, 'B')"),
+        onT("security label without a provider").run(
+            FAILS + "SECURITY LABEL ON TABLE t IS 'x'", "INSERT INTO t VALUES (11, 1, 'x')"),
+        ddl("language").run(language).stops("CREATE LANGUAGE is not replicated", language),
+        onT("vacuum").run("VACUUM t", "VACUUM ANALYZE t", "INSERT INTO t VALUES (11, 1, 'x')"),
+        // DROP DATABASE waits for every backend, and one that waits for an advisory lock, as the
+        // worker does during a backlog, does not answer.
+        onT("another database").run("CREATE DATABASE other_" + mode,
+                                    "INSERT INTO t VALUES (11, 1, 'x')").cleanup(
+            "DROP DATABASE other_" + mode),
+        ddl("tablespaces").run(
+            "CREATE TABLESPACE " + tablespace + " WITH (replica_placement = " + placement + ")",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT) TABLESPACE " + tablespace,
+            "CREATE INDEX t_a ON t (a) TABLESPACE " + tablespace, "INSERT INTO t VALUES (1, 1)",
+            "SET default_tablespace = " + tablespace, "CREATE TABLE t2 (id INT PRIMARY KEY)",
+            "RESET default_tablespace", "INSERT INTO t2 VALUES (1)"));
+  }
 }
