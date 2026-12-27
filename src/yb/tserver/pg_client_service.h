@@ -86,6 +86,7 @@ class TserverXClusterContextIf;
     (QueryAutoAnalyze) \
     (ResetAutoAnalyzeMutationCounters) \
     (ListLiveTabletServers) \
+    (GetUniverseUuid) \
     (ListSlotEntries) \
     (ListReplicationSlots) \
     (RemoteExec) \

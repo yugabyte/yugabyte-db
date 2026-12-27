@@ -2531,6 +2531,12 @@ YbcStatus YBCGetTabletServerHosts(YbcServerDescriptor **servers, size_t *count) 
   return YBCStatusOK();
 }
 
+YbcStatus YBCGetUniverseUuid(const char **universe_uuid) {
+  return ExtractValueFromResult(pgapi->GetUniverseUuid(), [universe_uuid](std::string uuid) {
+    *universe_uuid = YBCPAllocStdString(uuid);
+  });
+}
+
 /*
  * Get the index backfill progress.
  *

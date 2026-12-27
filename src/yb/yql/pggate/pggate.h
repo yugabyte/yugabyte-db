@@ -817,6 +817,8 @@ class PgApiImpl {
       const std::string &table_id, const std::string &transaction_id);
   Result<client::TabletServersInfo> ListTabletServers();
 
+  Result<std::string> GetUniverseUuid();
+
   Status GetIndexBackfillProgress(std::vector<PgObjectId> oids,
                                   uint64_t* num_rows_read_from_table,
                                   double* num_rows_backfilled);

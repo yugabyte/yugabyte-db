@@ -69,6 +69,7 @@ service PgClientService {
   }
   rpc ListLiveTabletServers(PgListLiveTabletServersRequestPB)
       returns (PgListLiveTabletServersResponsePB);
+  rpc GetUniverseUuid(PgGetUniverseUuidRequestPB) returns (PgGetUniverseUuidResponsePB);
   rpc ListSlotEntries(PgListSlotEntriesRequestPB)
       returns (PgListSlotEntriesResponsePB);
   rpc ListReplicationSlots(PgListReplicationSlotsRequestPB)
@@ -770,6 +771,15 @@ message PgListLiveTabletServersResponsePB {
   AppStatusPB status = 1;
   repeated PgLiveTabletServerPB servers = 2;
   string universe_uuid = 3;
+}
+
+message PgGetUniverseUuidRequestPB {
+}
+
+message PgGetUniverseUuidResponsePB {
+  AppStatusPB status = 1;
+  // The master's copy; empty until the master assigns one.
+  string universe_uuid = 2;
 }
 
 message PgListSlotEntriesRequestPB {

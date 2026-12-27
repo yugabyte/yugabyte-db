@@ -1297,6 +1297,100 @@ public class TestPgSubscriptionLifecycleMultiNode
   }
 
   /**
+   * Every node must compute the same name for a tablesync slot, because the
+   * slot is looked up by name from whichever node resumes the sync or drops
+   * the subscription.  Named after a node's system identifier, a DROP from
+   * another node missed the slot and left it on the publisher.
+   *
+   * A slow ALWAYS trigger keeps the copy running, so the slot, which the
+   * tablesync worker creates before it copies, is there when the
+   * subscription is disabled; only the next attempt would drop it.
+   */
+  @Test
+  public void testCrossNodeDropDropsTablesyncSlot() throws Exception {
+    crossNodeDropDropsTablesyncSlot(false /* hideLocalUuid */);
+  }
+
+  /**
+   * The same, from a node whose tserver has no universe UUID yet, as each
+   * does until a heartbeat delivers the one the master assigned.  Naming the
+   * slot after the local UUID, that node's DROP missed the slot.
+   */
+  @Test
+  public void testCrossNodeDropWithoutLocalUniverseUuid() throws Exception {
+    crossNodeDropDropsTablesyncSlot(true /* hideLocalUuid */);
+  }
+
+  private void crossNodeDropDropsTablesyncSlot(boolean hideLocalUuid)
+      throws Exception {
+    // About a minute of copy: the DISABLE must reach the owner well before the
+    // copy could finish.
+    final int numRows = 6000;
+    createPublishedTable("t");
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      pub.execute("INSERT INTO t SELECT g, 'v' || g "
+                  + "FROM generate_series(1, " + numRows + ") g");
+      pub.execute("CREATE PUBLICATION " + PUB_NAME + " FOR TABLE t");
+      sub.execute("CREATE FUNCTION slow_row() RETURNS trigger LANGUAGE plpgsql "
+                  + "AS $$ BEGIN PERFORM pg_sleep(0.01); RETURN NEW; END $$");
+      sub.execute("CREATE TRIGGER slow_copy BEFORE INSERT ON t "
+                  + "FOR EACH ROW EXECUTE FUNCTION slow_row()");
+      sub.execute("ALTER TABLE t ENABLE ALWAYS TRIGGER slow_copy");
+      sub.execute(createSubscriptionSql(SUB_NAME, PUB_NAME, true /* copyData */));
+    }
+
+    String prefix = tablesyncSlotPrefix(subConn, SUB_NAME, "t");
+    String expectedSlot = expectedTablesyncSlotName(subConn, SUB_NAME, "t");
+    TestUtils.waitFor(() -> !slotsWithPrefix(pubConn, prefix).isEmpty(),
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    assertEquals("the tablesync slot must be named after the universe",
+                 Collections.singletonList(expectedSlot),
+                 slotsWithPrefix(pubConn, prefix));
+
+    int owner = findApplyWorkerNode();
+    assertTrue("no node runs the apply worker", owner >= 0);
+    int other = otherNode(owner);
+    try (Connection conn = nodeConn(other, SUB_DB);
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " DISABLE");
+    }
+    TestUtils.waitFor(() -> {
+      for (int node = 0; node < NUM_NODES; node++) {
+        int[] counts = workerCountsOnNode(node);
+        if (counts[0] + counts[1] > 0) {
+          return false;
+        }
+      }
+      return true;
+    }, CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    assertEquals("the copy must have been interrupted", "d", relState("t"));
+    assertTrue("the interrupted sync must leave its slot",
+               publisherHasSlot(expectedSlot));
+
+    HostAndPort otherTserver = tserverHostPortForNode(other);
+    if (hideLocalUuid) {
+      setServerFlag(otherTserver, "TEST_ysql_hide_universe_uuid", "true");
+    }
+    try (Connection conn = nodeConn(other, SUB_DB);
+         Statement stmt = conn.createStatement()) {
+      if (hideLocalUuid) {
+        assertEquals("node " + other + " must report no universe UUID", "0",
+                     scalar(stmt, "SELECT count(*) FROM yb_servers() "
+                            + "WHERE universe_uuid <> ''"));
+      }
+      stmt.execute("DROP SUBSCRIPTION " + SUB_NAME);
+    } finally {
+      if (hideLocalUuid) {
+        setServerFlag(otherTserver, "TEST_ysql_hide_universe_uuid", "false");
+      }
+    }
+    assertEquals("DROP on node " + other + " must drop the tablesync slot "
+                 + "created on node " + owner,
+                 Collections.emptyList(), slotsWithPrefix(pubConn, prefix));
+  }
+
+  /**
    * REFRESH that removes a table still syncing stops its tablesync worker,
    * which works only on the owner node, so elsewhere it must fail fast.
    * Removing a table that finished syncing touches no worker and works from
