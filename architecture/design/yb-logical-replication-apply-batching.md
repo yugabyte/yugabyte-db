@@ -1,7 +1,8 @@
 # Batching in the logical replication apply worker
 
-Status: implemented (phases 1 to 3). The [Results](#results) were measured on earlier
-builds of this stack; the targets in [Measurement](#measurement) stay provisional.
+Status: implemented (phases 1 to 3). The [Results](#results) give the gain of all three phases
+on one node; the per-phase numbers are from earlier builds. The targets in
+[Measurement](#measurement) stay provisional.
 
 ## Goal
 
@@ -336,7 +337,8 @@ transaction's and the batch's age, and the window does not widen it further. See
 miss: reads fell from one per change to one per table per run. On the RF3 bench the indexed
 workload from a PostgreSQL publisher went from 300 to 1,994 transactions/s, 2.0 reads and 6.0
 tablet writes per transaction becoming 0.033 and 0.115; from a YugabyteDB publisher it ran at
-1,328/s. The window design reads the same keys at window granularity and has not been measured.
+1,328/s. The window design was measured on one node only: about 4,800 transactions/s on that
+workload, with 0.02 reads and 0.07 tablet writes per transaction ([Results](#results)).
 
 **Rejected.** Using the old tuple instead of reading: the publisher sends one only for a key
 change or REPLICA IDENTITY FULL. Reading on demand with the rest of the current remote
@@ -392,7 +394,25 @@ with the latency between nodes.
 
 ### Results
 
-Measured on earlier builds of this stack. One machine, RF3
+**All three phases, one node.** The time to drain a backlog from a PostgreSQL 16 publisher into a
+one-node (RF1) subscriber on the same 16-vCPU machine, before batching (layer 2, the apply path
+alone) and with the whole stack at its defaults. Median of three runs each, alternating between
+the builds; no run logged an apply error.
+
+| Transaction | Before, txns/s | Batched, txns/s | Gain | Tablet writes per transaction | Tablet reads per transaction |
+|---|---|---|---|---|---|
+| One-row INSERT | 900 | 25,345 | 28x | 1.0 → 0.02 | none |
+| One-row UPDATE | 736 | 11,692 | 16x | 1.0 → 0.03 | 1.0 → 0.02 |
+| One-row DELETE | 761 | 15,635 | 21x | 1.0 → 0.03 | 1.0 → 0.02 |
+| One-row UPDATE of an indexed column | 458 | 8,888 | 19x | 3.0 → 0.05 | 1.0 → 0.02 |
+| Indexed (3 changes) | 242 | 4,775 | 20x | 7.0 → 0.07 | 2.0 → 0.02 |
+| 99 changes over three tables | 16.7 | 418 | 25x | 99 → 0.26 | 69 → 0.2 |
+
+The table is for `yb_enable_read_committed_isolation` on; with it off the gains are 17x to 26x.
+One node means no write waits for replication to another, so the rates and ratios do not carry
+over to an RF3 cluster, where only the earlier builds below were measured.
+
+**Each phase, RF3.** Measured on earlier builds of this stack. One machine, RF3
 subscriber, sub-millisecond latency between nodes, shared with other work: the per-transaction
 counts repeat to within 2% across runs and publishers, the rates do not. `Perform` includes the
 shared memory exchange; tablet writes and reads are `TabletServerService` RPCs.
