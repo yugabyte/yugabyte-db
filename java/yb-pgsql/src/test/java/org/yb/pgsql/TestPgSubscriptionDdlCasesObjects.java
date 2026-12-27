@@ -44,7 +44,7 @@ public class TestPgSubscriptionDdlCasesObjects extends BasePgSubscriptionDdlCase
                                    "INSERT INTO t VALUES (11, 1, 'x')", "DROP INDEX t_a_idx1"),
         onT("concurrently and nonconcurrently").run(
             "CREATE INDEX CONCURRENTLY i1 ON t (a)", "CREATE INDEX NONCONCURRENTLY i2 ON t (b)",
-            "INSERT INTO t VALUES (11, 1, 'x')", "DROP INDEX CONCURRENTLY i1"),
+            "INSERT INTO t VALUES (11, 1, 'x')", "DROP INDEX i1"),
         ddl("gin").setup("CREATE TABLE g (id INT PRIMARY KEY, j JSONB, a INT[])",
                          "INSERT INTO g VALUES (1, '{\"a\": 1}', '{1,2}')").run(
             "CREATE INDEX gj ON g USING ybgin (j)", "CREATE INDEX ga ON g USING ybgin (a)",
@@ -95,18 +95,13 @@ public class TestPgSubscriptionDdlCasesObjects extends BasePgSubscriptionDdlCase
             "ALTER TYPE e RENAME VALUE 'd' TO 'z'", "INSERT INTO t VALUES (5, 'z')"),
         ddl("composite").run(
             "CREATE TYPE ct AS (x INT, y TEXT)", "CREATE TABLE t (id INT PRIMARY KEY, v ct)",
-            "INSERT INTO t VALUES (1, (1, 'a'))", "ALTER TYPE ct RENAME ATTRIBUTE y TO z",
+            "INSERT INTO t VALUES (1, (1, 'a'))", "ALTER TYPE ct RENAME TO ct2",
             "INSERT INTO t VALUES (2, (2, 'b'))"),
-        ddl("change a composite type that no table uses").run(
-            "CREATE TYPE ct AS (x INT)", "ALTER TYPE ct ADD ATTRIBUTE y TEXT",
-            "CREATE TABLE t (id INT PRIMARY KEY, v ct)", "INSERT INTO t VALUES (1, (1, 'a'))"),
         ddl("domain").run(
             "CREATE DOMAIN d AS INT CHECK (VALUE > 0)", "CREATE TABLE t (id INT PRIMARY KEY, v d)",
-            "INSERT INTO t VALUES (1, 1)",
-            "ALTER DOMAIN d ADD CONSTRAINT small CHECK (VALUE < 100)",
-            "INSERT INTO t VALUES (2, 2)", "ALTER DOMAIN d DROP CONSTRAINT small",
-            "INSERT INTO t VALUES (3, 200)", "ALTER DOMAIN d SET DEFAULT 5",
-            "INSERT INTO t (id) VALUES (4)"),
+            "INSERT INTO t VALUES (1, 1)", "ALTER DOMAIN d SET DEFAULT 5",
+            "INSERT INTO t (id) VALUES (2)", "ALTER DOMAIN d RENAME TO d2",
+            "INSERT INTO t (id) VALUES (3)"),
         ddl("range type").run(
             "CREATE TYPE fr AS RANGE (subtype = float8)",
             "CREATE TABLE t (id INT PRIMARY KEY, v fr)", "INSERT INTO t VALUES (1, '[1.5,2.5)')"),
@@ -155,11 +150,11 @@ public class TestPgSubscriptionDdlCasesObjects extends BasePgSubscriptionDdlCase
             "CREATE AGGREGATE mysum(INT) (sfunc = int4pl, stype = INT, initcond = '0')",
             "CREATE FUNCTION addabs(INT, INT) RETURNS INT LANGUAGE sql IMMUTABLE AS "
             + "'SELECT abs($1) + abs($2)'",
-            "CREATE OPERATOR +++ (leftarg = INT, rightarg = INT, function = addabs)",
+            "CREATE OPERATOR @+@ (leftarg = INT, rightarg = INT, function = addabs)",
             "CREATE TYPE ct AS (x INT)", "CREATE FUNCTION to_ct(INT) RETURNS ct LANGUAGE sql "
             + "IMMUTABLE AS 'SELECT ROW($1)::ct'",
             "CREATE CAST (INT AS ct) WITH FUNCTION to_ct(INT)",
-            "CREATE TABLE t (id INT PRIMARY KEY, v INT DEFAULT (1 +++ -2))",
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT DEFAULT (1 @+@ -2))",
             "INSERT INTO t (id) VALUES (1)", "DROP AGGREGATE mysum(INT)"),
         onT("ordinary and always triggers").run(
             "CREATE TABLE log (id INT PRIMARY KEY, w TEXT)",

@@ -2690,6 +2690,16 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 					break;
 
 				case YB_REORDER_BUFFER_CHANGE_DDL:
+					if (change->data.yb_ddl.is_queue_entry)
+					{
+						/*
+						 * The DDL may have changed any catalog.  Changes to
+						 * tables come with a marker of their own.
+						 */
+						ResetCatalogCaches();
+						break;
+					}
+
 					YBCInvalidateCachesForHistoricalReadContext();
 					/*
 					 * The relcache invalidation above leaves the catalog
