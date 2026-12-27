@@ -295,6 +295,10 @@ flowchart TD
   changed. A key change deletes and re-inserts every entry.
 - **Conflicts.** A replicated INSERT or UPDATE that hits an existing key fails with DocDB's
   duplicate-key error and retries as on PG.
+- **Read time.** The local tserver picks each apply transaction's read time from its own clock.
+  Left to the tablet it is the tablet's safe time, which an operation still in flight there can hold
+  below the worker's previous commit, and a write to a row that commit wrote then fails with a
+  conflict or a read restart.
 - **Error context.** Workers keep the PG error context on DocDB errors
   (`yb_keep_docdb_error_context`), so it names the failing change and carries the finish LSN that
   `ALTER SUBSCRIPTION ... SKIP` needs. SKIP isn't checked against node-local origin progress.
@@ -365,13 +369,17 @@ Upstream confirms only at the end of the receive loop, which it doesn't reach wh
 arriving, and answers a keepalive's reply request only when it gets to that message in the stream.
 Apply on YB is much slower than decoding, so a backlog that takes longer than the publisher's
 `wal_sender_timeout` to apply would lose its connection and resume after an error. The worker
-also confirms between transactions, at most once per `wal_receiver_status_interval`
-(`yb_send_drain_feedback`).
+also confirms between and inside transactions, at most once per `wal_receiver_status_interval`
+(`yb_send_drain_feedback`). Inside a transaction this acknowledges nothing early: a YB publisher's
+flush position comes only from local commits, and a PG one's change LSNs are below their own
+transaction's commit.
 
 Upstream's walsender reports its send position in keepalives, which stays put while the
 publisher is idle. A table waiting to pass a position, such as one in SYNCDONE, would then wait
 for the next write. On a `HYBRID_TIME` slot the walsender reports the VWAL's safe time instead
 when it is later (P1), so upstream's `last_received` advances while the publisher is idle.
+A keepalive is due only after half of `wal_sender_timeout`, so while a table waits for a position
+the worker asks for one every 200 ms, with upstream's reply-requested status update.
 
 The VWAL's safe time is the commit time of the last record it took from its merge queue, a commit
 or a tablet's safepoint. It takes a record only once every tablet's next record is in the queue,
@@ -687,7 +695,8 @@ its position.
 transaction's LSNs are its commit hybrid time, which every slot of the publisher reports alike. So
 R, recorded on one node, in one worker lifetime, against one slot, is a valid start point for any
 later worker on any node, and for a replaced slot. This holds only on `HYBRID_TIME` slots, which
-is why the subscriber creates no other kind: on a `SEQUENCE` slot, R would filter the wrong
+is why the subscriber creates no other kind, and why the apply worker refuses a `SEQUENCE` slot
+attached with `create_slot = false` (`yb_check_slot_lsn_type`): there R would filter the wrong
 transactions, silently.
 
 **Invariant 3.4: feedback confirms only what is durable.**
@@ -792,9 +801,7 @@ times), raw commit times from the publisher (`ysql_yb_use_commit_time_ht_in_repl
 recognize a resent transaction, a slot-type check before every resume, and a full resend on every
 restart. Progress recorded on one slot also silently dropped a new slot's first transactions.
 `HYBRID_TIME` slots remove all of that and let upstream's LSN logic run unchanged. Nothing makes
-`SEQUENCE` the better choice for a subscriber. Checking a slot attached with
-`create_slot = false` for its type cost a query at every start and an extra setting probe, for a
-slot nothing in the subscriber creates, so it was dropped.
+`SEQUENCE` the better choice for a subscriber.
 
 **A subscriber-owned progress table.** An earlier design had the apply worker upsert
 `(subid, relid) → end_lsn` in its own table and skip resent transactions on BEGIN. It works, but it
@@ -917,20 +924,23 @@ Publisher settings:
 
 Each guarantee is checked by Java regress tests (`java/yb-pgsql`, `TestPgSubscription*`), which
 CI runs. Most subscribe one database of a MiniCluster to another database on the same cluster;
-the multi-node tests run on a three-node MiniCluster. Each implementation layer brings the tests
+the multi-node tests run on a three-node MiniCluster. They run with
+`yb_enable_read_committed_isolation` on, as yugabyted and YugabyteDB Anywhere set it; a few classes
+keep the default (off), so apply is tested at both levels. Each implementation layer brings the tests
 for what it adds. pg_regress (`yb.orig.subscription`) covers syntax only, because it can't wait for
 asynchronous apply.
 
 | Guarantee | Java tests | Gaps |
 |---|---|---|
 | G1 ownership, catalog freshness | `TestPgSubscriptionLifecycleMultiNode` (one worker across nodes, tablesync stopped on apply exit, failover, cross-node ALTER, DISABLE and REFRESH, `disable_on_error` keeping another node's ALTER, no worker without invalidation messages), `TestPgSubscriptionLifecycle`, `…CatalogRefresh`, `…LegacyDdlMode` (CREATE SUBSCRIPTION refused), `…GlobalObjectLocks` (refused, and no worker, while object locking is only local) | A partition; a lost lock; a slow-exiting owner |
-| G2 apply path | `TestPgSubscription` (a REPLICA IDENTITY FULL lookup uses the secondary index), `…ApplyChecks`, `…IndexBuild`, `…PartitionUpdate`, `…SecondaryIndex` (an UPDATE writes only the indexes whose columns changed), `…SkipTransaction`, `…SubscriberOnlyColumn`, `…YbOutputChange` (the subscriber's own slot is `yboutput`), `…CommitTimestamp` (no origin reports for YB rows), `…WorkerKilledInCommit` (a worker killed while its COMMIT is in flight exits with FATAL, not counted as an apply error) | A key-changing UPDATE; TRUNCATE, which needs a PG publisher |
-| G3 exactly-once, feedback | `TestPgSubscriptionApplyProgress` (resent transactions applied once, repeated restarts, DROP removes the origin's row), `…HybridTime` (slots are `HYBRID_TIME`, restart resumes from the origin's progress, feedback never passes a transaction being received or the local commit), `…FailoverExactlyOnce` (about 15,000 rows across a node kill, with and without feedback), `…DrainFeedback` (a drain longer than `wal_sender_timeout` keeps its walsender and logs no error) | Two owners at once (3.6); a `SEQUENCE` slot attached by hand (unsupported) |
+| G2 apply path | `TestPgSubscription` (a REPLICA IDENTITY FULL lookup uses the secondary index), `…ApplyChecks`, `…IndexBuild`, `…PartitionUpdate`, `…SecondaryIndex` (an UPDATE writes only the indexes whose columns changed), `…SkipTransaction`, `…SubscriberOnlyColumn`, `…YbOutputChange` (the subscriber's own slot is `yboutput`), `…CommitTimestamp` (no origin reports for YB rows), `…ApplyReadTime` and `…ApplyReadTimeReadCommitted` (a write to a just-committed row doesn't conflict), `…WorkerKilledInCommit` (a worker killed while its COMMIT is in flight exits with FATAL, not counted as an apply error) | — |
+| G3 exactly-once, feedback | `TestPgSubscriptionApplyProgress` (resent transactions applied once, repeated restarts, DROP removes the origin's row), `…HybridTime` (slots are `HYBRID_TIME`, restart resumes from the origin's progress, feedback never passes a transaction being received or the local commit), `…FailoverExactlyOnce` (about 15,000 rows across a node kill, with and without feedback), `…DrainFeedback` (a drain longer than `wal_sender_timeout` keeps its walsender and logs no error), `…ProgressTableMissing` (no apply without the progress table), `…OriginProgressMixedNodes` (origins created or dropped on a node with subscriptions off) | Two owners at once (3.6) |
 | P1 keepalive contract | `TestPgReplicationSlot.testHybridTimeKeepaliveCarriesSafeTime` (positions pass an idle publisher's hybrid time within seconds, with nothing acknowledged and no restart-time override, and never go back); C++ `cdcsdk_consumption_consistent_changes-test` (`TestGetConsistentChangesIncludesSafeTime`: the safe time moves while idle; `TestSafeTimeNotAheadOfUnsentRows`: a response's safe time isn't reported before its rows are read) | — |
 | G4 table sync | `TestPgSubscriptionLifecycle.testTableSyncWithCopyData`, `testTableSyncRetriesAfterCopyFailure` (a failed copy rolls back, and the retry syncs exactly the publisher's rows), `testCopyDoesNotHoldOriginCatalog` (another table reaches READY, and a CREATE SUBSCRIPTION returns, during a copy), `…HybridTime` (READY on an idle publisher; a sync that fails after its copy resumes from S + 1 and applies every row once), `…LifecycleMultiNode.testCrossNodeDropDropsTablesyncSlot`, `…NoUniverseUuid` | A restart in SYNCWAIT or CATCHUP; a commit at exactly S, which a test can't arrange (argued in 4.1) |
 | G5 batching, pull mode, DDL | `TestPgSubscriptionApplyBuffered`, `…ApplyBatching` (deferred trigger events close the batch), `…ApplyBatchLookups`, `…ApplyBatchTablesync`, `…TapBatch{Change,Default,Full}` (TAP 231–236, 239, 240), `…ApplyBatchStress`, `…ApplyBatchStressNoPipelining`, `…FailoverExactlyOnceBatched` | Pull mode and DDL replication need Java tests |
+| G2–G5 end to end | The consistency tests (layer 5c): `…Consistency{Types,Indexes,Shapes,Colocated}` and `…Txn{SameRow,MultiTable,Truncate,Subtransactions,RandomWorkload,RandomWorkloadRestart}`. Each runs a workload, then compares rows and indexes with the publisher's, per replica identity and with write buffering on and off. Each has a `*PgPublisher` variant against a stock PostgreSQL server | CI has no PostgreSQL server (limitation 12) |
 
-The drain benchmark behind the batching numbers goes up as its own change after layer 5.
+The drain benchmark behind the batching numbers will be its own change.
 
 Known failing tests:
 - `testCrossNodeRefreshRemovingTables` trips a relcache in-progress assertion in assert builds
@@ -966,16 +976,15 @@ Known failing tests:
     full, this node waits a probe interval before taking over.
 11. **No `update_origin_differs` or `delete_origin_differs` reports for YB tables**, until DocDB
     can give the commit time and origin of a stored row's write.
-12. **No CI run uses a PostgreSQL publisher.** The JUnit wrapper starts two YB clusters, so the
-    PostgreSQL-publisher path is checked only by running the TAP suite by hand against a community
-    PostgreSQL. That path includes `yb_publisher_is_yb = false` in apply and table sync, TRUNCATE,
-    a key-changing UPDATE (TAP 200) and an unsupplied column in a partition (201). TODO: a wrapper
-    class whose publisher is a `PostgreSQL::Test::Cluster` that the test starts with
-    `install_path` set to a community PostgreSQL install. The CI image needs that install,
-    preferably PG19, because 036–038 use PG19 publisher features.
+12. **CI most likely runs nothing against a PostgreSQL publisher.** The `*PgPublisher` consistency tests
+    start a stock PostgreSQL server and skip when none is installed, and the test image has none
+    **[inferred]**; they pass on a machine with PostgreSQL 16. The TAP wrappers start two YB
+    clusters, so files that need a PostgreSQL publisher (200, 201, 271) are run by hand. TODO:
+    install PostgreSQL in the CI image, preferably PG19, because 036–038 use PG19 publisher
+    features.
 13. **By default a copy is one transaction.** A large table's copy is one large distributed
-    transaction, which must commit within the publisher's retention; the size this handles is not
-    measured. The tablesync fast path (layer 5b) lifts that, for an empty target only.
+    transaction, which must commit within the publisher's retention. One million small rows copy in
+    8.2 s on one node; larger sizes are not measured. The tablesync fast path (layer 5b) lifts that, for an empty target only.
 14. **Apply skips a row committed after its lookup missed it**, reporting `update_missing` or
     `delete_missing` as upstream does ([Invariant 2.2](#g2-a-change-is-applied-as-upstream-would-apply-it)).
     A buffered transaction, and so a batch, has one read point, so the window grows from one
@@ -1061,33 +1070,34 @@ flowchart LR
   L3 --> L4[4 tablesync] --> L5[5 TAP suite] --> L5b[5b tablesync fast path] --> L5c[5c consistency tests] --> L6[6 batching]
   L5 -.-> B[drain benchmark]
   L6 --> L7[7 DDL replication]
-  L6 --> L8[8 pull mode]
+  L7 --> L8[8 pull mode]
   P2[P2 publisher:<br/>skip rewrite rows] -.-> L7
   P4[P4 publisher:<br/>complete peek] --> L8
 ```
 
-Each layer is stacked on the one before it (7 and 8 each on 6) and brings its own Java tests; layer 5's TAP suite also
-runs on every layer above it. Layers 1 to 5c are a complete subscriber with its tests, without
-batching; layer 6 and above are performance and features.
+The PRs form one GitHub stack in the order above. Each layer is stacked on the one before it, 8 on
+7, and brings its own Java tests; layer 5's TAP suite also runs on every layer above it. Layers 1
+to 5c are a complete subscriber with its tests, without batching; layer 6 and above are performance
+and features.
 
 | # | Change | Design sections | PR | Status |
 |---|---|---|---|---|
-| 1 | Apply worker lifecycle; CREATE SUBSCRIPTION refuses without transactional DDL, cluster-wide object locking and invalidation messages | [Ownership and lifecycle](#ownership-and-lifecycle) | #40415 | In review; review fixes and the cluster-wide object locking check done locally |
-| 2 | Apply path into YB relations; apply tests under DEFAULT, FULL and CHANGE | [Applying a change](#applying-a-change-to-docdb) | #40416, on #40415 | In review; read-first (the local row is always read, as upstream) and review fixes done locally |
-| 3 | `HYBRID_TIME` positions, durable origin progress, `yboutput` slots, drain feedback | [Positions](#positions), [Durable progress](#durable-progress-and-restart), [Feedback](#feedback-and-an-idle-publisher) | #41064, on #40416; carries P1 | In review; `yboutput` slots, drain feedback and P1's safe time done locally |
-| 4 | Tablesync: slot names, a buffered copy in one transaction, origin advance before the copy | [Table synchronization](#table-synchronization) | New PR, for #40893 | Being reworked locally from #41216, without the fast path |
+| 1 | Apply worker lifecycle; CREATE SUBSCRIPTION refuses without transactional DDL, cluster-wide object locking and invalidation messages | [Ownership and lifecycle](#ownership-and-lifecycle) | #40415 | In review |
+| 2 | Apply path into YB relations; apply tests under DEFAULT, FULL and CHANGE | [Applying a change](#applying-a-change-to-docdb) | #40416 | In review |
+| 3 | `HYBRID_TIME` positions, durable origin progress, `yboutput` slots, drain feedback | [Positions](#positions), [Durable progress](#durable-progress-and-restart), [Feedback](#feedback-and-an-idle-publisher) | #41064; carries P1 | In review; needs #41020 merged first |
+| 4 | Tablesync: slot names, a buffered copy in one transaction, origin advance before the copy | [Table synchronization](#table-synchronization) | #41865, for #40893 and #40894 | In review |
 | 5 | TAP suite and JUnit wrappers | [The TAP suite](#the-tap-suite) | #40898, for #40892 | In review |
-| 5b | Tablesync fast path: a batched copy, with a failed copy emptied before its retry; a performance option | [Table synchronization](#table-synchronization) | #41216, to move onto layer 5 | Being split out of layer 4 locally |
-| 5c | Consistency tests: transactional consistency of the applied data under concurrent and random workloads, with YB and PostgreSQL publishers | — | #41284 | Being moved below batching locally; tests that need batching move to layer 6 |
-| 6 | Apply batching: buffered writes, batches, lookup windows | [Apply batching](#apply-batching) | #40901, for #40895 | In review; contents to be replaced by a three-commit rewrite, built locally |
-| 7 | DDL replication | [DDL replication](#ddl-replication) | Draft #40903 | To rebase onto layer 6: no missing publisher dependency, about a dozen small fixes; DDL inside a batch to settle first |
-| 8 | Pull mode | [Pull mode](#pull-mode) | Draft #40902 | Blocked on P4; resent-transaction filter and H keepalive to rework onto `HYBRID_TIME` positions |
-| — | Drain benchmark | — | — | After layer 5 |
+| 5b | Tablesync fast path: a batched copy, with a failed copy emptied before its retry; a performance option | [Table synchronization](#table-synchronization) | #41216, for #40894 | In review |
+| 5c | Consistency tests: transactional consistency of the applied data under concurrent and random workloads, with YB and PostgreSQL publishers | — | #41284, for #40892 | In review |
+| 6 | Apply batching: buffered writes, batches, lookup windows | [Apply batching](#apply-batching) | #40901, for #40895 | In review |
+| 7 | DDL replication | [DDL replication](#ddl-replication) | Draft #40903 | Being reworked onto layer 6 locally |
+| 8 | Pull mode | [Pull mode](#pull-mode) | Draft #40902 | Being reworked onto layer 7 locally, with P4 |
+| — | Drain benchmark | — | — | Done; [results](yb-logical-replication-apply-batching.md#results) |
 | — | Lock a missed key at commit, so a late local row fails the transaction instead of being skipped | limitation 14 | — | Separate PR, on layer 6; devserver branch `feature-stack/yb-logical-replication/09b-missed-row-lock`, to be redone on lookup windows |
 | — | Fast tablesync copy (design only) | [fast-tablesync-copy](yb-logical-replication-fast-tablesync-copy.md) | Draft #40900, to be replaced by local branch `claude/fast-tablesync-copy-phase1b` | Design; builds on layer 5b |
-| P1 | VWAL safe time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | #41020 against master, draft | Also the first commit of #41064; revised from the restart time to the safe time |
+| P1 | VWAL safe time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | #41020 against master | In review; also the first commit of #41064 |
 | P2 | Skip the rows a table rewrite copies (#31636) | limitation 5 | — | Publisher, later |
-| P3 | Filter by origin | limitation 6 | — | Publisher, TODO |
+| P3 | Filter by origin (#41577) | limitation 6 | — | Publisher; being written locally |
 | P4 | A get/peek call returns everything committed before it, by P1's safe time; an idle `get` moves the restart time | [pull-mode](yb-logical-replication-pull-mode.md#publisher-change-p4-a-call-returns-what-was-committed-before-it) | — | Design |
 
 Each layer will get its own explanation doc, describing its code and how it reaches the design
