@@ -2494,6 +2494,7 @@ bool		yb_disable_parallel_query_in_ddl = true;
 bool		yb_enable_advanced_index_cond_fold = true;
 bool		yb_enable_pg_subscription = false;
 bool		yb_test_subscription_skip_feedback = false;
+bool		yb_subscription_replicate_ddl = false;
 bool		yb_publish_ddl_queue = false;
 bool		yb_subscription_apply_buffer_writes = true;
 int			yb_insert_on_conflict_read_batch_size = 1024;
