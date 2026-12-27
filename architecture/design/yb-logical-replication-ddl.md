@@ -99,6 +99,8 @@ these differences, because a logical subscriber stops loudly where an xCluster t
   before the rows are copied. The entry is queued there and not at the end of the DDL, so that the
   subscriber reaches it before the copied rows. See
   [Rewrites and expressions](#rewrites-and-expressions).
+- **`CREATE TABLE AS` and `SELECT INTO` are queued at `ddl_command_start`**, because they write the
+  rows before `ddl_command_end`. The subscriber has to have the table by then.
 - **`DROP OWNED` and `REASSIGN OWNED` are `unsupported`.** They act on whatever the role owns, which
   can differ on the subscriber: replayed, `DROP OWNED` could drop objects that the publisher kept.
   `DROP OWNED` stops the subscriber even if `REASSIGN OWNED` was never used. `REASSIGN OWNED` fires
@@ -138,7 +140,10 @@ the DDL's DocDB transaction, so:
   `ysql_yb_enable_replication_slot_transactional_ddl` order records inside the transaction by
   `record_time` and `write_id` and decode each row with the catalog as of that point. The queue
   row is written at `ddl_command_end`, so it falls after the rows written before the DDL and
-  before the rows written after it.
+  before the rows written after it. A statement that writes rows itself is queued before them.
+- The walsender drops its catalog caches at each queue row. It also does so at the DDL record of a
+  table, but a DDL that touches no table has none: after `ALTER TYPE ... RENAME VALUE`, rows would
+  still be sent with the old label. A slot that does not stream the queue has that problem.
 - pgoutput sends a new Relation message before the next change to an altered table, as it already
   does.
 
@@ -166,8 +171,9 @@ relation's name. On an insert into it, after inserting the row into the local `d
 7. Insert the key into `replicated_ddls`.
 8. Add created tables to the subscription (below).
 
-Updates and deletes on the queue are applied to the local table and nothing is executed. Tablesync
-workers never execute a queue row.
+Updates and deletes on the queue are applied to the local table and nothing is executed. A delete
+also removes the key from the local `replicated_ddls` ([Cleanup](#cleanup)). Tablesync workers never
+execute a queue row.
 
 All of this is inside the apply transaction; `apply_handle_truncate` already joins a DDL to it the
 same way. The worker runs with `session_replication_role = replica`, so the extension's event
@@ -180,6 +186,19 @@ Parse-tree adjustments:
   by name still matches.
 - `CREATE TABLE AS` and `SELECT INTO` run `WITH NO DATA`: the rows arrive in the stream.
 - `REFRESH MATERIALIZED VIEW CONCURRENTLY` and `DROP INDEX CONCURRENTLY` run non-concurrently.
+
+### Cleanup
+
+The master's periodic cleanup of xCluster's queue tables also covers databases with a queue that may
+be published (`ysql_yb_publish_ddl_queue`), under the same flags: every
+`xcluster_cleanup_tables_frequency_secs` it deletes entries older than
+`xcluster_ddl_tables_retention_secs` from `ddl_queue`, with their keys in `replicated_ddls`. A slot
+that is behind loses nothing, because it reads the entry from the WAL.
+
+The subscriber does not go by age. The publisher's deletes reach it in the stream, after the entries
+themselves, and remove both rows there. A key put in by hand to skip a DDL that has not arrived
+stays, however old the DDL is. If the publication does not publish deletes, the subscriber's tables
+are not cleaned up.
 
 ### Exactly once
 
@@ -611,6 +630,10 @@ Each unsupported statement in [Scope](#scope) stops the subscriber with its reas
   conflicts in the log and `confl_update_missing` and `confl_delete_missing` in
   `pg_stat_subscription_stats`. A primary key avoids it, and so does setting
   `ysql_yb_default_replica_identity` on the publisher to the identity the table needs.
+- **Only one subscription per database can follow a publisher's queue.** A second one, such as
+  another `FOR ALL TABLES` subscription to the same publisher, stops with a duplicate key in
+  `ddl_queue`: at each DDL, whichever comes second stops. Nothing runs twice. Subscriptions to
+  different publishers do not collide.
 - **`CREATE`, `ALTER` and `DROP TABLEGROUP` are not replicated, and nothing reports it**: they fire
   no event triggers. Run them on both sides. A table in a tablegroup is replayed if the subscriber
   has a tablegroup of that name; otherwise the subscriber stops at the table.
@@ -640,6 +663,10 @@ Java classes, one cluster:
 
 - `TestPgSubscriptionDdlReplicationFailures`: retry after a fix, `SKIP`, malformed queue rows, a
   local transaction that holds the table, a refresh before the DDL is replayed, a killed worker.
+- `TestPgSubscriptionDdlReplicationSetups`: `binary`, `run_as_owner` and `streaming`, a subscriber
+  without the extension, a chain of three databases, two subscriptions in one database, DDL while
+  tables are copied.
+- `TestPgSubscriptionDdlReplicationCleanup`: old entries leave the tables on both sides.
 - `TestPgSubscriptionDdlCasesTables`, `...Objects`, `...Transactions`: lists of DDL cases, each run
   live, as a batched backlog and as an unbatched one. After each case the runner compares schema,
   indexes and rows of both databases, and changes every row once more.
