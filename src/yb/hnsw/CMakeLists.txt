@@ -16,6 +16,7 @@ set(YB_PCH_PREFIX hnsw)
 set(NHSW_SRCS
   hnsw_block_cache.cc
   hnsw.cc
+  rabitq.cc
   )
 
 set(NHSW_LIBS

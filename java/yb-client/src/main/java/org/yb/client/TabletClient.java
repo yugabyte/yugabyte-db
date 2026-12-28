@@ -41,6 +41,7 @@
 //
 package org.yb.client;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.stumbleupon.async.Deferred;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -536,10 +537,20 @@ public class TabletClient extends ReplayingDecoder<Void> {
     return null;
   }
 
-  private Exception dispatchCDCErrorOrReturnException(YRpc rpc,
-                                                     CdcService.CDCErrorPB error) {
+  @VisibleForTesting
+  Exception dispatchCDCErrorOrReturnException(YRpc rpc, CdcService.CDCErrorPB error) {
     WireProtocol.AppStatusPB.ErrorCode code = error.getStatus().getCode();
     CDCErrorException ex = new CDCErrorException(uuid, error);
+    // The WAL at the requested index was GC'd, so fail now instead of the NOT_FOUND retry below.
+    // GetChangesRequest.takeCheckpointTooOldRetry allows one retry without from_cdc_sdk_checkpoint.
+    if (error.getCode() == CdcService.CDCErrorPB.Code.CHECKPOINT_TOO_OLD) {
+      if (rpc instanceof GetChangesRequest
+          && ((GetChangesRequest) rpc).takeCheckpointTooOldRetry()) {
+        ybClient.handleRetryableError(rpc, ex, this);
+        return null;
+      }
+      return ex;
+    }
     if (error.getCode() == CdcService.CDCErrorPB.Code.TABLET_NOT_RUNNING ||
       error.getCode() == CdcService.CDCErrorPB.Code.LEADER_NOT_READY ||
       error.getCode() == CdcService.CDCErrorPB.Code.NOT_LEADER ||

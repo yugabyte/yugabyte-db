@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import re
 import hashlib
 import unicodedata
@@ -15,6 +16,10 @@ import mistune
 from mistune.block_parser import _CLOSE_TAG_END, _OPEN_TAG_END
 from mistune.helpers import BLOCK_TAGS, HTML_TAGNAME, PRE_TAGS
 from langchain_core.documents import Document
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+from rag_pipeline.chunk import DEFAULT_ARGS
+from rag_pipeline.content_profile import PROSE_MERGE_CHARS, merge_paragraphs
 
 @dataclass
 class CodeBlock:
@@ -702,11 +707,16 @@ def _iter_section_pieces(section: str) -> Iterator[str]:
     two lists. That is accepted, because the alternative is a worker that runs
     out of memory on input the api-server accepted.
 
-    This changes the number of rows stored, not just their text. The chunk
-    count out of this walk is unchanged, since chunks flush on headings only,
-    but ``split_embed_text`` then cuts each chunk to its estimated-token
-    budget, and the cut rows render as prose rather than as a table, which
-    estimates differently. Every row's text is still present.
+    This changes the number of rows stored, not just their text. In a
+    document with headings, the chunk count out of this walk is unchanged,
+    since chunks flush on headings only, but ``split_embed_text`` then cuts
+    each chunk to its estimated-token budget, and the cut rows render as
+    prose rather than as a table, which estimates differently. With
+    ``split_headingless``, a document with no heading is chunked by its
+    blocks, so any divergence below that changes the blocks (a table's rows
+    turned into a paragraph, one list or paragraph become two) also changes
+    that document's chunk count and chunk text. Every row's text is still
+    present.
 
     No cut is taken where the scanner reports a line as inside a fenced code
     block or an HTML block, including a fence nested in a list item or a
@@ -851,8 +861,61 @@ def _document_from_frontmatter(
     return doc, body
 
 
-def _iter_chunks(body: str) -> Iterator[ParsedChunk]:
-    """Walk the block tokens, splitting on headings, yielding as we go."""
+@dataclass
+class _Unit:
+    """One block of a heading-less document, in document order."""
+    text:   str
+    codes:  list[CodeBlock] = field(default_factory=list)
+    tables: list[TableBlock] = field(default_factory=list)
+    links:  list[str] = field(default_factory=list)
+
+
+def _split_headingless(
+    units: Sequence[_Unit],
+) -> Iterator[tuple[str, list[CodeBlock], list[TableBlock], list[str]]]:
+    """Cut a heading-less document the way plain-text prose is cut.
+
+    The same two steps stream_partition_and_chunk takes for a ``.txt`` file
+    profiled as prose under ENABLE_CONTENT_AWARE_CHUNKING: merge_paragraphs
+    up to PROSE_MERGE_CHARS, then the default splitter on each merged piece.
+    Without this, a document with no heading is one chunk that only
+    split_embed_text cuts, at thousands of tokens, and a search hit on it
+    returns most of the document.
+
+    Yields (text, code blocks, tables, links) per piece. A unit's code blocks,
+    tables and links go with the last piece its text lands in.
+    """
+    args = json.loads(DEFAULT_ARGS)
+    splitter = RecursiveCharacterTextSplitter(**args)
+    remaining = iter(units)
+    for merged in merge_paragraphs(
+        (u.text for u in units), min(PROSE_MERGE_CHARS, args["chunk_size"])
+    ):
+        # merge_paragraphs joins whole consecutive units with "\n\n", so its
+        # length says which units went into this piece.
+        group = [next(remaining)]
+        size = len(group[0].text)
+        while size < len(merged):
+            group.append(next(remaining))
+            size += 2 + len(group[-1].text)
+        pieces = splitter.split_text(merged) or [merged]
+        for i, piece in enumerate(pieces):
+            if i < len(pieces) - 1:
+                yield piece, [], [], []
+            else:
+                yield (piece,
+                       [c for u in group for c in u.codes],
+                       [t for u in group for t in u.tables],
+                       [link for u in group for link in u.links])
+
+
+def _iter_chunks(body: str, split_headingless: bool = False) -> Iterator[ParsedChunk]:
+    """Walk the block tokens, splitting on headings, yielding as we go.
+
+    With ``split_headingless``, a document with no heading at all is cut into
+    paragraph-sized chunks by :func:`_split_headingless` instead of being one
+    chunk. Documents with a heading chunk the same either way.
+    """
     heading_stack:    list[str] = []
     current_depth:    int = 0
     current_text:     list[str] = []
@@ -860,6 +923,17 @@ def _iter_chunks(body: str) -> Iterator[ParsedChunk]:
     current_tables:   list[TableBlock] = []
     current_links:    list[str] = []
     chunk_index:      int = 0
+    # Blocks in document order, kept only until the first heading: if none
+    # comes, the document is split from these. A heading-less chunk renders
+    # all table prose after all paragraphs, which a split would turn into
+    # tables moved to the last chunks.
+    units:            list[_Unit] = []
+    leading_codes:    list[CodeBlock] = []
+    leading_tables:   list[TableBlock] = []
+    leading_links:    list[str] = []
+
+    def recording() -> bool:
+        return split_headingless and not heading_stack
 
     def flush(final: bool = False) -> ParsedChunk | None:
         nonlocal chunk_index
@@ -910,26 +984,69 @@ def _iter_chunks(body: str) -> Iterator[ParsedChunk]:
             heading_stack = heading_stack[:depth - 1]
             heading_stack.append(title)
             current_depth = depth
+            # Text before the first heading joins the first heading's chunk,
+            # through the buffers above; these are only for a document that
+            # never has a heading.
+            units.clear()
+            leading_codes.clear()
+            leading_tables.clear()
+            leading_links.clear()
 
         elif ntype == "block_code":
             lang = (node.get("attrs") or {}).get("info") or ""
             code = node.get("raw", "").rstrip()
             current_codes.append(CodeBlock(language=lang, code=code))
+            if recording():
+                (units[-1].codes if units else leading_codes).append(
+                    current_codes[-1])
 
         elif ntype == "table":
             current_tables.append(_table_to_block(node))
+            if recording():
+                prose = current_tables[-1].to_prose().strip()
+                if prose:
+                    units.append(_Unit(prose, tables=[current_tables[-1]]))
+                else:
+                    (units[-1].tables if units else leading_tables).append(
+                        current_tables[-1])
 
         elif ntype in ("paragraph", "block_quote", "list"):
             current_text.append(_extract_text(node).strip())
-            current_links.extend(_extract_links(node))
+            links = _extract_links(node)
+            current_links.extend(links)
+            if recording():
+                if current_text[-1]:
+                    units.append(_Unit(current_text[-1], links=links))
+                else:
+                    (units[-1].links if units else leading_links).extend(links)
 
-    pending = flush(final=True)
-    if pending is not None:
-        yield pending
+    if not recording() or not units:
+        # A document with code blocks but no text stays one chunk.
+        pending = flush(final=True)
+        if pending is not None:
+            yield pending
+        return
+
+    first = True
+    for text, codes, tables, links in _split_headingless(units):
+        if first:
+            codes, tables = leading_codes + codes, leading_tables + tables
+            links = leading_links + links
+            first = False
+        yield ParsedChunk(
+            heading_path  = [],
+            heading_depth = current_depth,
+            text          = text,
+            code_blocks   = codes,
+            tables        = tables,
+            links         = links,
+            chunk_index   = chunk_index,
+        )
+        chunk_index += 1
 
 
 def stream_markdown(
-    content: str, source_file: str = ""
+    content: str, source_file: str = "", split_headingless: bool = False,
 ) -> tuple[ParsedDocument, Iterator[ParsedChunk]]:
     """Parse the frontmatter now; yield chunks lazily.
 
@@ -943,14 +1060,20 @@ def stream_markdown(
     ``doc.total_chunks`` stays 0 while the iterator runs, so it cannot feed
     :meth:`ParsedChunk.to_metadata`'s ``doc_length``. That is why
     :class:`MekoMarkdownParser`, which needs the metadata, still collects.
+
+    ``split_headingless`` cuts a document with no heading into
+    paragraph-sized chunks (see :func:`_iter_chunks`). The ingestion
+    chunkers set it from ENABLE_CONTENT_AWARE_CHUNKING.
     """
     doc, body = _document_from_frontmatter(content, source_file)
-    return doc, _iter_chunks(body)
+    return doc, _iter_chunks(body, split_headingless)
 
 
-def parse_markdown(content: str, source_file: str = "") -> ParsedDocument:
+def parse_markdown(
+    content: str, source_file: str = "", split_headingless: bool = False,
+) -> ParsedDocument:
     """Parse a whole Markdown document, chunks included."""
-    doc, chunks = stream_markdown(content, source_file)
+    doc, chunks = stream_markdown(content, source_file, split_headingless)
     doc.chunks.extend(chunks)
     return doc
 

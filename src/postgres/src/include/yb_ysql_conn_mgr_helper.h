@@ -139,6 +139,13 @@ extern char *yb_ycm_internal_client_addr;
 extern int	yb_ycm_internal_client_port;
 
 /*
+ * Address and port of Ysql Connection Manager that the logical client
+ * currently attached to this backend connected to. "" and -1 when not set.
+ */
+extern char *yb_ycm_internal_server_addr;
+extern int	yb_ycm_internal_server_port;
+
+/*
  * Check whether the connection is made from Ysql Connection Manager.
  */
 extern bool YbIsClientYsqlConnMgr();
@@ -148,6 +155,13 @@ extern bool YbIsClientYsqlConnMgr();
  * address, i.e. whether yb_ycm_internal_client_addr/port replace MyProcPort.
  */
 extern bool YbHasConnMgrLogicalClientAddr(void);
+
+/*
+ * Check whether Ysql Connection Manager has forwarded the address the logical
+ * client connected to, i.e. whether yb_ycm_internal_server_addr/port replace
+ * MyProcPort.
+ */
+extern bool YbHasConnMgrServerAddr(void);
 
 /*
  * Add/update the changed session parameters in the shared memory.
@@ -201,6 +215,8 @@ extern bool YbGetNumYsqlConnMgrConnections(const Oid db_oid,
 										   uint32_t *num_logical_conn,
 										   uint32_t *num_physical_conn);
 
+extern bool YbGetYsqlConnMgrStatsTimestamp(uint64_t *timestamp_ms);
+
 extern void yb_is_client_ysqlconnmgr_assign_hook(bool newval, void *extra);
 
 extern void YbSendParameterStatusForConnectionManager(const char *name, const char *value);
@@ -219,3 +235,7 @@ extern int YbAuthFailedErrorLevel(const bool auth_passthrough);
 extern bool YbIsAuthPassthroughInProgress(struct Port *port);
 
 extern bool YbIsConnMgrReservedStartupParameter(const char *name);
+
+extern const char *YbGetStartupOption(struct Port *port, const char *name);
+
+extern bool YbIsConnMgrPooledServerStartup(struct Port *port);

@@ -49,11 +49,18 @@
 #include "yb/yql/pgwrapper/pg_vector_index_test_base.h"
 
 DECLARE_bool(enable_automatic_tablet_splitting);
+DECLARE_bool(enable_table_owned_vector_reverse_mapping);
+DECLARE_bool(TEST_disable_apply_committed_transactions);
 DECLARE_bool(TEST_skip_flush_deactivated_vector_indexes);
+DECLARE_bool(TEST_vector_index_skip_payload_write_time);
 DECLARE_bool(vector_index_enable_compactions);
+DECLARE_bool(vector_index_no_deletions_skip_filter_check);
+DECLARE_bool(vector_index_skip_filter_check);
+DECLARE_bool(vector_index_store_payload);
 DECLARE_bool(TEST_skip_vector_index_stamp_after_restore_reopen);
 DECLARE_int32(timestamp_history_retention_interval_sec);
 DECLARE_int32(TEST_sleep_before_restore_checkpoint_resumes_ops_ms);
+DECLARE_uint64(transaction_resend_applying_interval_usec);
 DECLARE_uint32(vector_index_concurrent_writes);
 DECLARE_uint64(vector_index_task_size);
 
@@ -74,12 +81,26 @@ class PgVectorIndexSnapshotTest : public PgVectorIndexTestParamsDecorator<PgVect
 
 MAKE_VECTOR_INDEX_PARAM_TEST_SUITE(PgVectorIndexSnapshotTest);
 
+// What an index of the in-place truncate tests decides its candidates by.
+YB_DEFINE_ENUM(TruncateTestIndex,
+    (kReverseMapping)
+    (kPayload)
+    // Stores payloads on a table which writes the reverse mapping.
+    (kHybrid)
+    // As kHybrid, with the payloads of an older release.
+    (kHybridWithoutWriteTime));
+
 class PgVectorIndexColocationOnlyTest
     : public PgVectorIndexTestParamsDecoratorBase<
           PgVectorIndexTestBase, PgVectorIndexColocationOnlyParam> {
  protected:
   void TestDroppedIndexKeepsUnflushedRows(bool skip_deactivation_flush);
   void TestSkippedIndexStorageDestroyedOnRemove(bool with_kept_index);
+  Result<PGConn> MakeTruncateTestIndex(TruncateTestIndex kind);
+  Result<bool> HasTableTombstone();
+  void TestInPlaceTruncateCompacted(TruncateTestIndex kind);
+  void TestInPlaceTruncateLateApply(TruncateTestIndex kind);
+  void TestInPlaceTruncateTriggerInsert(TruncateTestIndex kind);
 };
 
 MAKE_VECTOR_INDEX_PARAM_TEST_SUITE(PgVectorIndexColocationOnlyTest);
@@ -334,6 +355,299 @@ TEST_P(PgVectorIndexSnapshotTest, SnapshotRestoreNonTransactionalWrites) {
 // not at the snapshot's OpIds. See issue #35077.
 TEST_P(PgVectorIndexSnapshotTest, SnapshotRestoreCrashAfterReopen) {
   TestSnapshotRestoreNonTransactionalWrites(CrashAfterRestoreReopen::kTrue);
+}
+
+// An in-place truncate of a colocated table tombstones the table without vector deletions, so a
+// search of an index which stores payloads rejects the vectors written before it by the tombstone
+// time, without reading rows, also after a restart.
+TEST_P(PgVectorIndexColocationOnlyTest, StoredPayloadInPlaceTruncate) {
+  if (!IsColocated()) {
+    GTEST_SKIP() << "Only a colocated table is truncated in place";
+  }
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+
+  constexpr size_t kNumRows = 5;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  ASSERT_OK(conn.Execute("SET yb_enable_alter_table_rewrite = false"));
+  ASSERT_OK(conn.Execute("TRUNCATE test"));
+  ASSERT_OK(InsertRows(conn, 1, 3));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  const auto query = Format(
+      "SELECT id FROM test ORDER BY embedding $0 '[0, 0, 0]' LIMIT $1",
+      pgwrapper::DistanceOpName(distance_kind_), kNumRows);
+  auto read_rows = [this] {
+    int64_t result = 0;
+    for (const auto& index : ListVectorIndexes(cluster_.get())) {
+      result += index->metrics().filter_read_rows->TotalSum();
+    }
+    return result;
+  };
+  auto check = [&conn, &query, &read_rows](bool reads_rows) -> Status {
+    auto read_rows_before = read_rows();
+    SCHECK_EQ(AsString(VERIFY_RESULT(conn.FetchRows<int64_t>(query))), "[1, 2, 3]", IllegalState,
+              "Wrong search results");
+    SCHECK_EQ(read_rows() > read_rows_before, reads_rows, IllegalState, "Rows read by the search");
+    return Status::OK();
+  };
+  ASSERT_OK(check(false));
+  ASSERT_OK(check(false));
+  ASSERT_OK(RestartCluster());
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(check(false));
+  ASSERT_OK(check(false));
+}
+
+Result<PGConn> PgVectorIndexColocationOnlyTest::MakeTruncateTestIndex(TruncateTestIndex kind) {
+  const bool hybrid =
+      kind == TruncateTestIndex::kHybrid || kind == TruncateTestIndex::kHybridWithoutWriteTime;
+  if (!hybrid) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) =
+        kind == TruncateTestIndex::kPayload;
+    return MakeIndex();
+  }
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_table_owned_vector_reverse_mapping) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = false;
+  auto conn = VERIFY_RESULT(MakeTable());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_vector_index_skip_payload_write_time) =
+      kind == TruncateTestIndex::kHybridWithoutWriteTime;
+  RETURN_NOT_OK(CreateIndex(conn));
+  return conn;
+}
+
+// Whether a replica has the table tombstone of an indexed table.
+Result<bool> PgVectorIndexColocationOnlyTest::HasTableTombstone() {
+  for (const auto& peer : ListTabletPeersWithVectorIndexes(cluster_.get())) {
+    auto tablet = VERIFY_RESULT(peer->shared_tablet());
+    for (const auto& vector_index : *tablet->vector_indexes().List()) {
+      auto tombstone_time = VERIFY_RESULT(
+          vector_index->context().IndexedTableTombstoneTime(ReadHybridTime::Max()));
+      if (tombstone_time.is_valid()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Regular compaction keeps the table tombstone of an in-place truncate while the vector index
+// could hold vectors of the truncated rows, which only the tombstone tells dead, see #41222. Once a
+// vector compaction drops them, regular compaction drops the tombstone too.
+void PgVectorIndexColocationOnlyTest::TestInPlaceTruncateCompacted(TruncateTestIndex kind) {
+  constexpr size_t kNumRows = 5;
+  auto conn = ASSERT_RESULT(MakeTruncateTestIndex(kind));
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  ASSERT_OK(conn.Execute("SET yb_enable_alter_table_rewrite = false"));
+  ASSERT_OK(conn.Execute("TRUNCATE test"));
+  ASSERT_OK(InsertRows(conn, 1, 3));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  const auto query = Format(
+      "SELECT id FROM test ORDER BY embedding $0 '[0, 0, 0]' LIMIT $1",
+      pgwrapper::DistanceOpName(distance_kind_), kNumRows);
+  auto check = [&query](PGConn& conn) -> Status {
+    SCHECK_EQ(
+        AsString(VERIFY_RESULT(conn.FetchRows<int64_t>(query))), "[1, 2, 3]", IllegalState,
+        "Search results");
+    return Status::OK();
+  };
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_OK(cluster_->CompactTablets());
+  ASSERT_TRUE(ASSERT_RESULT(HasTableTombstone()));
+  ASSERT_OK(check(conn));
+
+  // Reading the row of every candidate rejects the truncated vectors too.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_no_deletions_skip_filter_check) = false;
+  ASSERT_OK(check(conn));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_no_deletions_skip_filter_check) = true;
+
+  // A vector compaction which skips the filter checks keeps the truncated vectors.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_skip_filter_check) = true;
+  ASSERT_OK(CompactVectorIndexes());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_skip_filter_check) = false;
+  ASSERT_OK(cluster_->CompactTablets());
+  ASSERT_TRUE(ASSERT_RESULT(HasTableTombstone()));
+  ASSERT_OK(check(conn));
+
+  ASSERT_OK(CompactVectorIndexes());
+  ASSERT_OK(check(conn));
+  // The vectors are gone, so a restarted tablet must not accept reads below the truncate, see
+  // Tablet::Open.
+  for (const auto& peer : ListTabletPeersWithVectorIndexes(cluster_.get())) {
+    auto tablet = ASSERT_RESULT(peer->shared_tablet());
+    for (const auto& vector_index : *tablet->vector_indexes().List()) {
+      auto tombstone_time = ASSERT_RESULT(
+          vector_index->context().IndexedTableTombstoneTime(ReadHybridTime::Max()));
+      ASSERT_TRUE(tombstone_time.is_valid());
+      auto frontier = vector_index->GetFlushedFrontier();
+      ASSERT_TRUE(frontier);
+      ASSERT_TRUE(frontier->history_cutoff().primary_cutoff_ht) << peer->LogPrefix();
+      ASSERT_GE(frontier->history_cutoff().primary_cutoff_ht, tombstone_time.hybrid_time())
+          << peer->LogPrefix();
+    }
+  }
+  // The transactions of the inserts could still be running in the participant for a while.
+  ASSERT_OK(WaitFor([this]() -> Result<bool> {
+    RETURN_NOT_OK(cluster_->CompactTablets());
+    return !VERIFY_RESULT(HasTableTombstone());
+  }, 30s * kTimeMultiplier, "Table tombstone dropped"));
+  ASSERT_OK(check(conn));
+  ASSERT_OK(RestartCluster());
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(check(conn));
+}
+
+TEST_P(PgVectorIndexColocationOnlyTest, StoredPayloadInPlaceTruncateCompacted) {
+  if (!IsColocated()) {
+    GTEST_SKIP() << "Only a colocated table is truncated in place";
+  }
+  TestInPlaceTruncateCompacted(TruncateTestIndex::kPayload);
+}
+
+TEST_P(PgVectorIndexColocationOnlyTest, InPlaceTruncateCompacted) {
+  if (!IsColocated()) {
+    GTEST_SKIP() << "Only a colocated table is truncated in place";
+  }
+  TestInPlaceTruncateCompacted(TruncateTestIndex::kReverseMapping);
+}
+
+TEST_P(PgVectorIndexColocationOnlyTest, HybridInPlaceTruncateCompacted) {
+  if (!IsColocated()) {
+    GTEST_SKIP() << "Only a colocated table is truncated in place";
+  }
+  TestInPlaceTruncateCompacted(TruncateTestIndex::kHybrid);
+}
+
+TEST_P(PgVectorIndexColocationOnlyTest, HybridInPlaceTruncateCompactedWithoutWriteTime) {
+  if (!IsColocated()) {
+    GTEST_SKIP() << "Only a colocated table is truncated in place";
+  }
+  TestInPlaceTruncateCompacted(TruncateTestIndex::kHybridWithoutWriteTime);
+}
+
+// The rows an AFTER TRUNCATE trigger inserts are written at the hybrid time of the table tombstone,
+// with higher write ids, so they are not truncated.
+void PgVectorIndexColocationOnlyTest::TestInPlaceTruncateTriggerInsert(TruncateTestIndex kind) {
+  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_fail_on_seq_scan_with_vector_indexes) = false;
+  auto conn = ASSERT_RESULT(MakeTruncateTestIndex(kind));
+  ASSERT_OK(InsertRows(conn, 1, 5));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION refill() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+      "INSERT INTO test VALUES (1, '[1, 1, 1]'), (2, '[2, 2, 2]'); RETURN NULL; END $$"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TRIGGER refill AFTER TRUNCATE ON test FOR EACH STATEMENT EXECUTE FUNCTION refill()"));
+  ASSERT_OK(conn.Execute("SET yb_enable_alter_table_rewrite = false"));
+  ASSERT_OK(conn.Execute("TRUNCATE test"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  auto check = [this, &conn]() -> Status {
+    for (const auto& query : {
+             std::string("SELECT id FROM test ORDER BY id"),
+             Format("SELECT id FROM test ORDER BY embedding $0 '[0, 0, 0]' LIMIT 5",
+                    pgwrapper::DistanceOpName(distance_kind_)) }) {
+      SCHECK_EQ(
+          AsString(VERIFY_RESULT(conn.FetchRows<int64_t>(query))), "[1, 2]", IllegalState, query);
+    }
+    return Status::OK();
+  };
+  ASSERT_OK(check());
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_OK(CompactVectorIndexes());
+  ASSERT_OK(cluster_->CompactTablets());
+  ASSERT_OK(check());
+}
+
+TEST_P(PgVectorIndexColocationOnlyTest, InPlaceTruncateTriggerInsert) {
+  if (!IsColocated()) {
+    GTEST_SKIP() << "Only a colocated table is truncated in place";
+  }
+  TestInPlaceTruncateTriggerInsert(TruncateTestIndex::kReverseMapping);
+}
+
+TEST_P(PgVectorIndexColocationOnlyTest, StoredPayloadInPlaceTruncateTriggerInsert) {
+  if (!IsColocated()) {
+    GTEST_SKIP() << "Only a colocated table is truncated in place";
+  }
+  TestInPlaceTruncateTriggerInsert(TruncateTestIndex::kPayload);
+}
+
+// A transaction committed before an in-place truncate can be applied after it. Its rows are below
+// the table tombstone, so their vectors must not come back with the rows inserted again later.
+void PgVectorIndexColocationOnlyTest::TestInPlaceTruncateLateApply(TruncateTestIndex kind) {
+  constexpr size_t kNumRows = 10;
+  auto conn = ASSERT_RESULT(MakeTruncateTestIndex(kind));
+
+  // The coordinator sends APPLY again after this time, unless disabled by the test flag. Must be
+  // enough to apply the truncate alone.
+  const auto resend_interval = 30s * kTimeMultiplier;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_resend_applying_interval_usec) =
+      resend_interval / 1us;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = true;
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  ASSERT_OK(conn.Execute("SET yb_enable_alter_table_rewrite = false"));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = false;
+  ASSERT_OK(conn.Execute("TRUNCATE test"));
+  ASSERT_OK(WaitFor([this] { return HasTableTombstone(); }, 5s * kTimeMultiplier,
+                    "Truncate applied"));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = true;
+  for (const auto& peer : ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "test"))) {
+    auto tablet = ASSERT_RESULT(peer->shared_tablet());
+    ASSERT_GT(ASSERT_RESULT(tablet->TEST_CountDBRecords(docdb::StorageDbType::kIntents)), 0)
+        << peer->LogPrefix();
+  }
+
+  // The indexes have no vectors, so only the transactions still to be applied keep the tombstone.
+  // The check is called directly, since a compaction keeps the tombstones above the running
+  // transactions of the participant without it, see Tablet::CompactionHybridTimeConstraints.
+  size_t num_checked = 0;
+  for (const auto& peer : ListTabletPeersWithVectorIndexes(cluster_.get())) {
+    auto tablet = ASSERT_RESULT(peer->shared_tablet());
+    for (const auto& vector_index : *tablet->vector_indexes().List()) {
+      ASSERT_FALSE(vector_index->MinVectorHybridTime());
+      auto tombstone_time = ASSERT_RESULT(
+          vector_index->context().IndexedTableTombstoneTime(ReadHybridTime::Max()));
+      if (tombstone_time.is_valid()) {
+        ASSERT_TRUE(tablet->vector_indexes().ShouldKeepTableTombstone(
+            vector_index->indexed_table_key_prefix(), tombstone_time.hybrid_time()));
+        ++num_checked;
+      }
+    }
+  }
+  ASSERT_GT(num_checked, 0);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_OK(cluster_->CompactTablets());
+  ASSERT_TRUE(ASSERT_RESULT(HasTableTombstone()));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = false;
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get(), resend_interval * 2));
+
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  const auto query = Format(
+      "SELECT id FROM test ORDER BY embedding $0 '[0, 0, 0]' LIMIT $1",
+      pgwrapper::DistanceOpName(distance_kind_), kNumRows);
+  ASSERT_EQ(AsString(ASSERT_RESULT(conn.FetchRows<int64_t>(query))),
+            "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]");
+}
+
+TEST_P(PgVectorIndexColocationOnlyTest, StoredPayloadInPlaceTruncateLateApply) {
+  if (!IsColocated()) {
+    GTEST_SKIP() << "Only a colocated table is truncated in place";
+  }
+  TestInPlaceTruncateLateApply(TruncateTestIndex::kPayload);
+}
+
+TEST_P(PgVectorIndexColocationOnlyTest, InPlaceTruncateLateApply) {
+  if (!IsColocated()) {
+    GTEST_SKIP() << "Only a colocated table is truncated in place";
+  }
+  TestInPlaceTruncateLateApply(TruncateTestIndex::kReverseMapping);
 }
 
 // Rows a vector index holds only in memory when a snapshot is taken must survive a restore served
@@ -1317,11 +1631,16 @@ TEST_P(PgVectorIndexColocationOnlyTest, ReAddIndexWaitsForPendingDestroy) {
   tablet::TableInfoPB index_table_pb;
   index_table->ToPB(&index_table_pb);
 
+  CountDownLatch destroy_pending{1};
   CountDownLatch destroys_held{1};
   std::atomic<bool> re_add_waiting{false};
   auto* sync_point = SyncPoint::GetInstance();
   sync_point->SetCallBack(
-      "VectorLSM::CompleteShutdown:RegistriesStopped", [&destroys_held](void*) {
+      "VectorLSM::CompleteShutdown:RegistriesStopped",
+      [&storage_dir, &destroy_pending, &destroys_held](void* arg) {
+    if (*static_cast<const std::string*>(arg) == storage_dir) {
+      destroy_pending.CountDown();
+    }
     destroys_held.Wait();
   });
   sync_point->SetCallBack(
@@ -1336,9 +1655,10 @@ TEST_P(PgVectorIndexColocationOnlyTest, ReAddIndexWaitsForPendingDestroy) {
   });
 
   ASSERT_OK(conn.Execute("DROP INDEX " + kVectorIndexName));
-  ASSERT_OK(WaitFor([&tablet, &index_table_id] {
-    return !tablet->metadata()->GetTableInfo(index_table_id).ok();
-  }, 30s * kTimeMultiplier, "Index removed from the tablet"));
+  // Not just for the metadata to stop listing the index: the removal schedules the destroy after
+  // that, and Raft applies a re-add only after the whole removal.
+  ASSERT_TRUE(destroy_pending.WaitFor(30s * kTimeMultiplier)) << "Destroy did not start";
+  ASSERT_FALSE(tablet->metadata()->HasTable(index_table_id));
 
   std::atomic<bool> created{false};
   TestThreadHolder threads;

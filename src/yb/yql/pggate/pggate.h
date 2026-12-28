@@ -891,12 +891,12 @@ class PgApiImpl {
       const std::vector<PgOid>& publication_oids, bool pub_all_tables,
       const std::vector<PgOid>& parent_partition_table_oids);
 
-  // Called from ALTER PUBLICATION ... ADD TABLE / SET TABLE before the DDL commits, so that CDC
+  // Called from ALTER PUBLICATION ... ADD / DROP / SET TABLE before the DDL commits, so that CDC
   // retention barriers are in place on the newly covered tables before the membership change
-  // becomes visible.
-  Status AlterPublicationAddTables(
+  // becomes visible, and the master knows the dropped tables when the DDL commits.
+  Status AlterPublicationModifyTables(
       PgOid database_oid, const std::string& publication_name,
-      const std::vector<PgObjectId>& tables_to_add);
+      const std::vector<PgObjectId>& tables_to_add, const std::vector<PgObjectId>& tables_to_drop);
 
   Result<cdc::UpdatePublicationTableListResponsePB> UpdatePublicationTableList(
       const std::string& stream_id, const std::vector<PgObjectId>& table_ids,

@@ -82,6 +82,7 @@ Version refers to the latest tested version of the integration.
 | DBeaver         | 23.2.2  | Full    | [DBeaver](tools/dbeaver-ysql/) |
 | DBine           |         | Community | [DBine](tools/dbine/) |
 | DbSchema        |         | Full    | [DbSchema](tools/dbschema/) |
+| Draxlr          |         | Community | [Draxlr](tools/draxlr/) |
 | LibreDB Studio  |         | Community | [LibreDB Studio](tools/libredb-studio/) |
 | Metabase        |         | Full    | [Metabase](tools/metabase/) |
 | pgAdmin         |         | Full    | [pgAdmin](tools/pgadmin/) |

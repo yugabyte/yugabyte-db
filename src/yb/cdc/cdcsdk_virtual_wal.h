@@ -76,7 +76,10 @@ class CDCSDKVirtualWAL {
       const CoarseTimePoint deadline,
       const std::unordered_set<uint32_t>& parent_partition_table_oids);
 
-  xrepl::StreamId GetStreamId();
+  xrepl::StreamId GetStreamId() const;
+
+  // Identifies this instance among all the VirtualWALs ever created for the stream, on any tserver.
+  const std::string& GetInstanceId() const;
 
   std::vector<TabletId> GetTabletIdsFromVirtualWAL();
 
@@ -289,6 +292,8 @@ class CDCSDKVirtualWAL {
   xrepl::StreamId stream_id_;
 
   uint64_t vwal_session_id_;
+
+  const std::string instance_id_;
 
   std::string log_prefix_;
 

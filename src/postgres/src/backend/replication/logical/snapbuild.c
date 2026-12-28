@@ -149,6 +149,7 @@
 /* YB includes */
 #include "pg_yb_utils.h"
 
+
 /*
  * Starting a transaction -- which we need to do while exporting a snapshot --
  * removes knowledge about the previously used resowner, so we save it here.
