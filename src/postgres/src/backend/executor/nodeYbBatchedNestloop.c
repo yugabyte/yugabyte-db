@@ -1038,15 +1038,12 @@ CreateBatch(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
 					Form_pg_attribute attr =
 						TupleDescAttr(econtext->ecxt_outertuple->tts_tupleDescriptor,
 									  nlp->paramval->varattno - 1);
+					MemoryContext oldcxt =
+						MemoryContextSwitchTo(bnlstate->bnl_batchcxt);
 
-					if (!attr->attbyval)
-					{
-						MemoryContext oldcxt =
-							MemoryContextSwitchTo(bnlstate->bnl_batchcxt);
-
-						prm->value = datumCopy(prm->value, false, attr->attlen);
-						MemoryContextSwitchTo(oldcxt);
-					}
+					prm->value = datumCopy(prm->value, attr->attbyval,
+										   attr->attlen);
+					MemoryContextSwitchTo(oldcxt);
 				}
 			}
 			else
