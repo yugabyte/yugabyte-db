@@ -43,13 +43,6 @@
 #include "utils/syscache.h"
 #include "utils/varlena.h"
 
-/*
- * Defined in guc_tables.c next to the generated table; extern'd here because
- * the transaction-priority bound check hooks below cross-read the two bounds.
- */
-extern double yb_transaction_priority_lower_bound;
-extern double yb_transaction_priority_upper_bound;
-
 /* True while InitializeGUCOptions() initializes the GUCs one by one */
 bool		yb_initializing_guc_options = false;
 
@@ -98,46 +91,14 @@ yb_show_maxconnections(void)
 }
 
 bool
-check_transaction_priority_lower_bound(double *newval, void **extra, GucSource source)
+check_yb_transaction_priority_bound(double *newval, void **extra, GucSource source)
 {
-	if (*newval > yb_transaction_priority_upper_bound)
-	{
-		GUC_check_errdetail("must be less than or equal to yb_transaction_priority_upper_bound (%f).",
-							yb_transaction_priority_upper_bound);
-		return false;
-	}
-
-	if (IsYBReadCommitted() || YBIsWaitQueueEnabled())
-	{
-		ereport(NOTICE,
-				(errmsg("priorities don't exist for read committed isolation transations, the "
-						"transaction will wait for conflicting transactions to commit before "
-						"proceeding"),
-				 errdetail("This also applies to other isolation levels if using Wait-on-Conflict "
-						   "concurrency control.")));
-	}
-	return true;
-}
-
-bool
-check_transaction_priority_upper_bound(double *newval, void **extra, GucSource source)
-{
-	if (*newval < yb_transaction_priority_lower_bound)
-	{
-		GUC_check_errdetail("must be greater than or equal to yb_transaction_priority_lower_bound (%f).",
-							yb_transaction_priority_lower_bound);
-		return false;
-	}
-
-	if (IsYBReadCommitted() || YBIsWaitQueueEnabled())
-	{
-		ereport(NOTICE,
-				(errmsg("priorities don't exist for read committed isolation transations, the "
-						"transaction will wait for conflicting transactions to commit before "
-						"proceeding"),
-				 errdetail("This also applies to other isolation levels if using Wait-on-Conflict "
-						   "concurrency control.")));
-	}
+	/* Warn only where a user set it: not at startup, nor again in each parallel worker. */
+	if (source != PGC_S_DEFAULT && !InitializingParallelWorker)
+		ereport(WARNING,
+				(errmsg("the parameters \"yb_transaction_priority_lower_bound\" and "
+						"\"yb_transaction_priority_upper_bound\" are deprecated and "
+						"have no effect")));
 	return true;
 }
 

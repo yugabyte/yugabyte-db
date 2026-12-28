@@ -1027,14 +1027,6 @@ Result<PGConn> Execute(Result<PGConn> connection, const std::string& query) {
   return connection;
 }
 
-Result<PGConn> SetHighPriTxn(Result<PGConn> connection) {
-  return Execute(std::move(connection), "SET yb_transaction_priority_lower_bound=0.5");
-}
-
-Result<PGConn> SetLowPriTxn(Result<PGConn> connection) {
-  return Execute(std::move(connection), "SET yb_transaction_priority_upper_bound=0.4");
-}
-
 Status SetDefaultTransactionIsolation(PGConn& conn, IsolationLevel isolation_level) {
   return conn.Execute(VERIFY_RESULT(SetDefaultTransactionIsolationQuery(isolation_level)));
 }
