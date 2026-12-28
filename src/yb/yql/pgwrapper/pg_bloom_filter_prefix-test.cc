@@ -119,7 +119,7 @@ class PgBloomFilterPrefixReadTest : public PgBloomFilterPrefixTest {
     return std::make_pair(after.first - before.first, after.second - before.second);
   }
 
-  // All SST files have the first 2 key columns of these rows.
+  // One SST file has the first 2 key columns of these rows, but none has the third one.
   std::vector<std::string> AbsentPointLookups(const std::string& table) {
     std::vector<std::string> result;
     for (int i = 0; i != 20; ++i) {
@@ -958,6 +958,10 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
       statements.push_back(Format(
           "SELECT * FROM rm WHERE k1 = 1 AND k2 IN (2, 5) AND k3 = 0 AND k4 IN (2, 8) AND "
           "k5 IN (0, 3, 9) AND k6 IN (0, 1) AND k7 IN (8, 211, 400, 1000001)$0", order));
+      // Has rows 13 and 223.
+      statements.push_back(Format(
+          "SELECT * FROM rm WHERE k1 = 1 AND k2 = 2 AND k3 = 0 AND k4 IN (2, 3) AND k5 IN (0, 2) "
+          "AND k6 = 1 AND k7 IN (13, 223, 1000001) AND k8 IN (2, 5, 13)$0", order));
     }
     statements.push_back("SELECT COUNT(*), SUM(v) FROM rm");
     statements.push_back("SELECT COUNT(*), SUM(v) FROM hm");
