@@ -308,6 +308,7 @@
 #include "executor/ybModifyTable.h"
 #include "nodes/miscnodes.h"
 #include "pg_yb_utils.h"
+#include "replication/yb_apply_ddl.h"
 #include "replication/yb_apply_prefetch.h"
 #include "utils/builtins.h"
 #include "utils/datum.h"
@@ -733,11 +734,12 @@ static void yb_start_buffered_xact(void);
 static void yb_stop_apply_buffering(void);
 static void yb_exit_for_unbuffered_retry(void);
 static bool yb_is_serialization_failure(int sqlerrcode);
+static bool yb_is_schema_version_mismatch(void);
 static void yb_after_local_commit(bool skipped);
 static bool yb_batch_takes_xact(LogicalRepBeginData *begin_data);
 static bool yb_batch_add_xact(LogicalRepCommitData *commit_data);
 static void yb_close_batch(void);
-static void yb_batch_before_message(LogicalRepMsgType action);
+static void yb_batch_before_message(LogicalRepMsgType action, StringInfo s);
 static int	yb_walrcv_receive(char **buf, pgsocket *fd);
 static void yb_window_before_message(LogicalRepMsgType action, StringInfo s);
 
@@ -756,6 +758,8 @@ static void yb_prefetch_note_partition(Relation partrel);
 static void yb_apply_worker_onexit(int code, Datum arg);
 static void yb_acquire_subscription_lock(void);
 static void yb_check_slot_lsn_type(const char *slotname);
+static YbReplicatedDdl *yb_read_ddl_queue_row(LogicalRepRelMapEntry *rel,
+											  LogicalRepTupleData *tup);
 static void yb_send_drain_feedback(XLogRecPtr last_received,
 								   TimestampTz last_recv_timestamp);
 static void yb_ask_publisher_position(XLogRecPtr last_received);
@@ -2860,6 +2864,9 @@ apply_handle_insert(StringInfo s)
 	MemoryContext oldctx;
 	bool		run_as_owner;
 
+	/* YB declarations */
+	YbReplicatedDdl *yb_ddl = NULL;
+
 	/*
 	 * Quick return if we are skipping data modification changes or handling
 	 * streamed transactions.
@@ -2872,6 +2879,12 @@ apply_handle_insert(StringInfo s)
 
 	relid = logicalrep_read_insert(s, &newtup);
 	rel = logicalrep_rel_open(relid, RowExclusiveLock);
+
+	/* YB: catch-up ends before a transaction that changes the schema. */
+	if (am_tablesync_worker() && YbIsReplicatedDdlQueue(&rel->remoterel) &&
+		YbReplicatedDdlChangesSchema(yb_read_ddl_queue_row(rel, &newtup)))
+		YbEndCatchupBeforeDdl(YbPosBeforeRemoteXact());
+
 	if (!should_apply_changes_for_rel(rel))
 	{
 		/*
@@ -2921,6 +2934,10 @@ apply_handle_insert(StringInfo s)
 		ExecCloseIndices(relinfo);
 	}
 
+	/* YB: the row describes a DDL the publisher ran; keep it for below. */
+	if (YbIsReplicatedDdlQueue(&rel->remoterel))
+		yb_ddl = YbReadReplicatedDdl(rel, remoteslot);
+
 	finish_edata(edata);
 
 	/* Reset relation for error callback */
@@ -2930,6 +2947,16 @@ apply_handle_insert(StringInfo s)
 		RestoreUserContext(&ucxt);
 
 	logicalrep_rel_close(rel, NoLock);
+
+	/*
+	 * YB: run it at this position in the transaction, once the row is in and,
+	 * as for TRUNCATE, the writes buffered before it are sent.
+	 */
+	if (yb_ddl != NULL)
+	{
+		yb_stop_apply_buffering();
+		YbExecuteReplicatedDdl(yb_ddl, MySubscription->oid);
+	}
 
 	end_replication_step();
 }
@@ -3256,6 +3283,9 @@ apply_handle_delete(StringInfo s)
 	MemoryContext oldctx;
 	bool		run_as_owner;
 
+	/* YB declarations */
+	YbReplicatedDdl *yb_ddl = NULL;
+
 	/*
 	 * Quick return if we are skipping data modification changes or handling
 	 * streamed transactions.
@@ -3320,6 +3350,10 @@ apply_handle_delete(StringInfo s)
 		ExecCloseIndices(relinfo);
 	}
 
+	/* YB: keep the key for below. */
+	if (YbIsReplicatedDdlQueue(&rel->remoterel))
+		yb_ddl = YbReadDeletedDdl(rel, remoteslot);
+
 	finish_edata(edata);
 
 	/* Reset relation for error callback */
@@ -3329,6 +3363,9 @@ apply_handle_delete(StringInfo s)
 		RestoreUserContext(&ucxt);
 
 	logicalrep_rel_close(rel, NoLock);
+
+	if (yb_ddl != NULL)
+		YbForgetReplicatedDdl(yb_ddl);
 
 	end_replication_step();
 }
@@ -4078,7 +4115,7 @@ apply_dispatch(StringInfo s)
 
 	if (IsYugaByteEnabled())
 	{
-		yb_batch_before_message(action);
+		yb_batch_before_message(action, s);
 		yb_window_before_message(action, s);
 	}
 
@@ -6012,7 +6049,8 @@ start_apply(XLogRecPtr origin_startpos)
 		 * retried as a batch is, unbuffered first.
 		 */
 		if (yb_batch_xacts > 0 ||
-			(yb_apply_buffered && yb_is_serialization_failure(geterrcode())))
+			(yb_apply_buffered && yb_is_serialization_failure(geterrcode())) ||
+			yb_is_schema_version_mismatch())
 			yb_exit_for_unbuffered_retry();
 
 		if (MySubscription->disableonerr)
@@ -6160,6 +6198,10 @@ run_apply_worker(void)
 							 MySubscription->twophasestate == LOGICALREP_TWOPHASE_STATE_PENDING ? "PENDING" :
 							 MySubscription->twophasestate == LOGICALREP_TWOPHASE_STATE_ENABLED ? "ENABLED" :
 							 "?")));
+
+	/* YB: a replicated DDL waits for the tables already past their copy. */
+	if (yb_subscription_replicate_ddl)
+		YbLoadCopiesInFlight();
 
 	/* Run the main loop. */
 	start_apply(origin_startpos);
@@ -7107,10 +7149,36 @@ yb_is_serialization_failure(int sqlerrcode)
 }
 
 /*
+ * YB: whether the error being handled is DocDB's refusal of a write planned
+ * with another version of the table's schema.  A concurrent ALTER TABLE raises
+ * it, and so does one that was rolled back, for example with the replayed DDL
+ * of a worker killed in its COMMIT: the rollback also moves the version, and
+ * this node's tserver still has the old one.  The refusal drops that entry, so
+ * the next attempt reads the new version.
+ */
+static bool
+yb_is_schema_version_mismatch(void)
+{
+	MemoryContext oldcontext;
+	ErrorData  *edata;
+	bool		result;
+
+	if (geterrcode() != ERRCODE_T_R_SERIALIZATION_FAILURE)
+		return false;
+
+	oldcontext = MemoryContextSwitchTo(ApplyContext);
+	edata = CopyErrorData();
+	MemoryContextSwitchTo(oldcontext);
+	result = strstr(edata->message, "schema version mismatch for table") != NULL;
+	FreeErrorData(edata);
+	return result;
+}
+
+/*
  * YB: an ERROR caught by start_apply in a batch, which neither the error
- * context nor disable_on_error can go by, or a buffered transaction's
- * serialization failure, which upstream would not raise.  Drop it and exit;
- * see yb_batch_cap.
+ * context nor disable_on_error can go by, or one that upstream would not
+ * raise and that a retry gets past: a buffered transaction's serialization
+ * failure or a schema version mismatch.  Drop it and exit; see yb_batch_cap.
  */
 static void
 yb_exit_for_unbuffered_retry(void)
@@ -7128,7 +7196,7 @@ yb_exit_for_unbuffered_retry(void)
 			(errmsg("logical replication worker for subscription \"%s\" will apply the transactions after %X/%08X again, in batches from one transaction",
 					MySubscription->name,
 					LSN_FORMAT_ARGS(replorigin_session_get_progress(false))),
-			 errdetail("The buffered attempt failed: %s", edata->message)));
+			 errdetail("The attempt failed: %s", edata->message)));
 
 	proc_exit(1);
 }
@@ -7263,17 +7331,45 @@ yb_close_batch(void)
 	MemoryContextSwitchTo(ApplyMessageContext);
 }
 
+/* YB: whether an INSERT, positioned after its type, is one into the DDL queue. */
+static bool
+yb_is_ddl_queue_insert(StringInfo s)
+{
+	StringInfoData m = *s;
+	LogicalRepRelation *remoterel;
+
+	remoterel = yb_logicalrep_remote_rel(pq_getmsgint(&m, 4));
+	return remoterel != NULL && YbIsReplicatedDdlQueue(remoterel);
+}
+
 /*
  * YB: before apply_dispatch handles a message.  Only plain transactions are
  * grouped.  Any other message, ORIGIN included, runs after the batch has
  * committed, unless the open remote transaction already has changes in it;
  * then that transaction's commit closes the batch, since the message ends its
  * buffering (TRUNCATE) or is not batched.
+ *
+ * A replicated DDL does the same, but is an INSERT.  One that starts its
+ * transaction, as almost all do, also turns buffering off for it, so that it
+ * runs at the worker's own isolation level.  After earlier changes it runs at
+ * the REPEATABLE READ they started.
  */
 static void
-yb_batch_before_message(LogicalRepMsgType action)
+yb_batch_before_message(LogicalRepMsgType action, StringInfo s)
 {
-	if (yb_batch_xacts == 0 || (in_remote_transaction && yb_remote_xact_stepped))
+	if (in_remote_transaction && yb_remote_xact_stepped)
+		return;
+
+	if (action == LOGICAL_REP_MSG_INSERT && yb_subscription_replicate_ddl &&
+		yb_apply_buffered && yb_is_ddl_queue_insert(s))
+	{
+		if (yb_batch_xacts > 0)
+			yb_close_batch();
+		yb_apply_buffered = false;
+		return;
+	}
+
+	if (yb_batch_xacts == 0)
 		return;
 
 	switch (action)
@@ -7389,7 +7485,8 @@ yb_prefetch_table_eligible(Relation localrel)
 /*
  * YB: a table the change being applied writes; see yb_prefetch_safe_rels.
  * Tables a window cannot read by key are listed too, so that a window can pass
- * over their changes, which look their rows up one at a time.
+ * over their changes, which look their rows up one at a time.  The DDL queue is
+ * not: a window must end before a replicated DDL.
  */
 static void
 yb_prefetch_note_rel(LogicalRepRelMapEntry *rel)
@@ -7400,6 +7497,7 @@ yb_prefetch_note_rel(LogicalRepRelMapEntry *rel)
 
 	yb_prefetch_rel = rel;
 	if (!yb_apply_buffering_on || yb_rel_has_apply_triggers(localrel) ||
+		YbIsReplicatedDdlQueue(&rel->remoterel) ||
 		yb_prefetch_safe_rel(rel->remoterel.remoteid) != NULL)
 		return;
 
@@ -7894,4 +7992,55 @@ yb_ask_publisher_position(XLogRecPtr last_received)
 		return;
 	last_asked = now;
 	send_feedback(last_received, true, true);
+}
+
+/*
+ * YB: the tablesync position just before the remote transaction being applied:
+ * a table SYNCDONE there gets this transaction from the apply worker, and a
+ * copy that starts there does not contain it.  It is the comparison
+ * should_apply_changes_for_rel makes.
+ */
+XLogRecPtr
+YbPosBeforeRemoteXact(void)
+{
+	return remote_final_lsn;
+}
+
+/*
+ * YB: drop what the open remote transaction has done here, for a caller that
+ * then exits or hands over to another worker.  No other remote transaction can
+ * be in the local one: no batch forms while a table is being synchronized
+ * (yb_batch_add_xact), which is when this is needed.
+ */
+void
+YbAbortRemoteXact(void)
+{
+	Assert(yb_batch_xacts == 0);
+	replorigin_xact_clear(true);
+	if (yb_apply_buffering_on)
+	{
+		yb_apply_buffering_on = false;
+		YBResetOperationsBuffering();
+	}
+	AbortOutOfAnyTransaction();
+}
+
+/* YB: read a DDL queue row in a tablesync worker, which never applies it. */
+static YbReplicatedDdl *
+yb_read_ddl_queue_row(LogicalRepRelMapEntry *rel, LogicalRepTupleData *tup)
+{
+	ApplyExecutionData *edata = create_edata_for_relation(rel);
+	EState	   *estate = edata->estate;
+	TupleTableSlot *slot;
+	MemoryContext oldctx;
+	YbReplicatedDdl *ddl;
+
+	slot = ExecInitExtraTupleSlot(estate, RelationGetDescr(rel->localrel),
+								  &TTSOpsVirtual);
+	oldctx = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
+	slot_store_data(slot, rel, tup);
+	MemoryContextSwitchTo(oldctx);
+	ddl = YbReadReplicatedDdl(rel, slot);
+	finish_edata(edata);
+	return ddl;
 }

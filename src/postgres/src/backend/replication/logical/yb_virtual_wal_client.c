@@ -1453,7 +1453,12 @@ ValidateReplicaIdentities(Oid *table_oids, int num_tables)
 															HASH_FIND,
 															NULL);
 
-		Assert(value);
+		/*
+		 * The virtual WAL skips a deleted table, which may never have been in
+		 * the stream.
+		 */
+		if (value == NULL)
+			continue;
 		if (value->identity_type == YBC_YB_REPLICA_IDENTITY_CHANGE)
 			ereport(ERROR,
 					(errmsg("replica identity CHANGE (for table: %u) is not supported for output "

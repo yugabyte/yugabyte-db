@@ -309,7 +309,14 @@ CreateTableAsUsesTempRelation(CollectedCommand *cmd)
 		!IsA(cmd->parsetree, CreateTableAsStmt))
 		return false;
 
-	Node	   *query = castNode(CreateTableAsStmt, cmd->parsetree)->query;
+	return CreateTableAsStmtUsesTempRelation(castNode(CreateTableAsStmt,
+													  cmd->parsetree));
+}
+
+bool
+CreateTableAsStmtUsesTempRelation(CreateTableAsStmt *stmt)
+{
+	Node	   *query = stmt->query;
 
 	return query != NULL && IsA(query, Query) &&
 		QueryUsesTempRelationWalker(query, NULL);

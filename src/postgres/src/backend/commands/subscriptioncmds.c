@@ -62,6 +62,7 @@
 #include "access/genam.h"
 #include "catalog/pg_db_role_setting.h"
 #include "pg_yb_utils.h"
+#include "replication/yb_apply_ddl.h"
 #include "utils/array.h"
 #include "utils/catcache.h"
 #include "utils/fmgroids.h"
@@ -1032,6 +1033,13 @@ CreateSubscription(ParseState *pstate, CreateSubscriptionStmt *stmt,
 										   rv->schemaname, rv->relname);
 				has_tables |= (relkind != RELKIND_SEQUENCE);
 
+				if (YbSubscribesDdlQueueWithoutCopy(rv))
+				{
+					AddSubscriptionRelState(subid, relid, SUBREL_STATE_READY,
+											InvalidXLogRecPtr, true);
+					continue;
+				}
+
 				if (IsYugaByteEnabled() && yb_tablesync_fast_path &&
 					relkind != RELKIND_SEQUENCE)
 					yb_logicalrep_check_copy_target(relid, subid,
@@ -1244,6 +1252,13 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 				!bsearch(&relid, subseq_local_oids,
 						 seq_count, sizeof(Oid), oid_cmp))
 			{
+				if (YbSubscribesDdlQueueWithoutCopy(rv))
+				{
+					AddSubscriptionRelState(sub->oid, relid, SUBREL_STATE_READY,
+											InvalidXLogRecPtr, true);
+					continue;
+				}
+
 				if (IsYugaByteEnabled() && yb_tablesync_fast_path &&
 					relkind != RELKIND_SEQUENCE)
 					yb_logicalrep_check_copy_target(relid, sub->oid,

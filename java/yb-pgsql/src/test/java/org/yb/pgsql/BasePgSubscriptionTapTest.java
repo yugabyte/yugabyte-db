@@ -209,6 +209,15 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
   }
 
   @Override
+  protected Map<String, String> getMasterFlags() {
+    Map<String, String> flagMap = super.getMasterFlags();
+    // The DDL replication files stream yb_xcluster_ddl_replication.ddl_queue, which masters and
+    // tservers must agree to publish.
+    flagMap.put("ysql_yb_publish_ddl_queue", "true");
+    return flagMap;
+  }
+
+  @Override
   protected Map<String, String> getTServerFlags() {
     return tserverFlags("subscriber", "DEFAULT", extraSubscriberPgConf());
   }
@@ -220,6 +229,7 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
     // DocDB schema, which follows the gflag, while pg_class follows the GUC.
     flagMap.put("ysql_yb_default_replica_identity", replicaIdentity);
     appendToYsqlPgConf(flagMap, "yb_default_replica_identity=" + replicaIdentity);
+    flagMap.put("ysql_yb_publish_ddl_queue", "true");
     // The tests drop and recreate their databases, and DROP DATABASE waits on a
     // ProcSignalBarrier that an auto-analyze backend connecting to it never absorbs.
     flagMap.put("ysql_enable_auto_analyze", "false");

@@ -22,6 +22,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Predicate;
 
 import org.junit.After;
 import org.junit.Before;
@@ -241,13 +242,18 @@ public abstract class BasePgSubscriptionApplyTest extends BasePgSubscriptionLife
    * per test because the cluster is recreated for each one.
    */
   protected List<String> collectPgLogLines(String needle) throws Exception {
+    return collectPgLogLines(line -> line.contains(needle));
+  }
+
+  /** As above, for the lines 'wanted' accepts. */
+  protected List<String> collectPgLogLines(Predicate<String> wanted) throws Exception {
     List<String> matched = Collections.synchronizedList(new ArrayList<>());
 
     for (MiniYBDaemon tserver : miniCluster.getTabletServers().values()) {
       tserver.getLogPrinter().addErrorListener(new LogErrorListener() {
         @Override
         public void handleLine(String line) {
-          if (line.contains(needle))
+          if (wanted.test(line))
             matched.add(line);
         }
 

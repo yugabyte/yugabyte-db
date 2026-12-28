@@ -204,8 +204,14 @@ class CDCSDKVirtualWAL {
 
   std::vector<TabletId> GetTabletsForTable(const TableId& table_id);
 
+  // Removes from tables_to_be_added those for which IsTableGone.
   Status ValidateTablesToBeAddedPresentInStream(
-      const std::unordered_set<TableId>& tables_to_be_added, const CoarseTimePoint deadline);
+      std::unordered_set<TableId>* tables_to_be_added, const CoarseTimePoint deadline);
+
+  // Whether the master says that the table is deleted, so that it can neither join the stream nor
+  // be read. False if the table is only hidden, if its tablets are not running, and if the master
+  // did not answer. Logs a warning when true.
+  bool IsTableGone(const TableId& table_id);
 
   std::string LogPrefix() const;
 
@@ -435,6 +441,12 @@ class CDCSDKVirtualWAL {
   // Maintains the mapping between table's PG OID and relfilenode. This is used in detecting DDLs
   // that cause table rewrites.
   std::unordered_map<uint32_t, uint32_t> oid_to_relfilenode_;
+
+  // The table whose creation last triggered a publication refresh.
+  uint32_t last_created_table_oid_ = kPgInvalidOid;
+
+  // Rewritten tables that a refresh found before the pg_class record of their creation was reached.
+  std::unordered_set<uint32_t> oids_awaiting_creation_;
 
   // This decides whether to use pub refresh mechanism or to the mechanism to poll the sys catalog
   // tablet for determining changes to the publication.

@@ -1007,3 +1007,15 @@ yb_logicalrep_rel_peek(LogicalRepRelId remoteid)
 		return NULL;
 	return entry;
 }
+
+/* YB: what the publisher said about a remote relation, or NULL. */
+LogicalRepRelation *
+yb_logicalrep_remote_rel(LogicalRepRelId remoteid)
+{
+	LogicalRepRelMapEntry *entry;
+
+	if (LogicalRepRelMap == NULL)
+		return NULL;
+	entry = hash_search(LogicalRepRelMap, &remoteid, HASH_FIND, NULL);
+	return entry ? &entry->remoterel : NULL;
+}

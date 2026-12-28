@@ -199,6 +199,12 @@ DEFINE_NON_RUNTIME_PG_FLAG(bool, yb_ddl_transaction_block_enabled, kEnableDdlTra
     "block instead of their separate transactions. Ensure DDL atomicity is "
     "enabled via ysql_yb_enable_ddl_atomicity_infra and ysql_yb_ddl_rollback_enabled flags.");
 
+DEFINE_NON_RUNTIME_PG_FLAG(bool, yb_publish_ddl_queue, false,
+    "If true, yb_xcluster_ddl_replication.ddl_queue is eligible for logical replication slots and "
+    "FOR ALL TABLES publications, so that a subscriber with yb_subscription_replicate_ddl can "
+    "replay the DDL queued in it. Must be the same on masters and tservers: a slot that asks for a "
+    "table the master left out of its stream fails to stream.");
+
 DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_ddl_savepoint_infra, kLocalPersisted, false, true,
     "Auto flag that controls whether DDL savepoint support can be safely enabled "
     "during upgrade. Both this flag and ysql_yb_enable_ddl_savepoint_support "

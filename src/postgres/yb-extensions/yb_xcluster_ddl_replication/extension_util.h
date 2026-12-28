@@ -94,6 +94,7 @@ extern bool IsTemporaryRule(Oid rule_oid);
  * (also includes temp views, subqueries or CTEs).  False for other commands.
  */
 extern bool CreateTableAsUsesTempRelation(CollectedCommand *cmd);
+extern bool CreateTableAsStmtUsesTempRelation(CreateTableAsStmt *stmt);
 
 /* Returns the relation's colocation id or InvalidOid (0) if not colocated. */
 extern Oid	GetColocationIdFromRelation(Relation *rel, bool is_table_rewrite);

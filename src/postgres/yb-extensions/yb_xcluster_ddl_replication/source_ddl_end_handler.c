@@ -251,6 +251,14 @@ IsIgnoredDdlCommand(CommandTag command_tag)
 	return false;
 }
 
+static bool
+IsPublicationCommand(CommandTag command_tag)
+{
+	return command_tag == CMDTAG_CREATE_PUBLICATION ||
+		   command_tag == CMDTAG_ALTER_PUBLICATION ||
+		   command_tag == CMDTAG_DROP_PUBLICATION;
+}
+
 bool
 IsPassThroughDdlSupported(const char *command_tag_name)
 {
@@ -865,6 +873,10 @@ PushVariableMap(JsonbInState *state)
 	 */
 #define X(name) PushVariable(state, name);
 #include "xcluster_ddl_replication_gucs.def"
+	if (IsLogicalReplicationCapture())
+	{
+#include "yb_logical_ddl_replication_gucs.def"
+	}
 #undef X
 
 	(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
@@ -888,6 +900,20 @@ PushAnalyzedRelation(JsonbInState *state, Oid relid)
 	(void) pushJsonbValue(state, WJB_END_ARRAY, NULL);
 
 	return psprintf("ANALYZE %s", quote_qualified_identifier(nspname, relname));
+}
+
+void
+PushTableToCreate(JsonbInState *state, char *nspname, char *relname)
+{
+	AddJsonKey(state, "new_rel_map");
+	(void) pushJsonbValue(state, WJB_BEGIN_ARRAY, NULL);
+	(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
+	AddStringJsonEntry(state, "rel_name", relname);
+	AddStringJsonEntry(state, "rel_namespace", nspname);
+	(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
+	(void) pushJsonbValue(state, WJB_END_ARRAY, NULL);
+
+	PushVariableMap(state);
 }
 
 bool
@@ -1045,9 +1071,26 @@ ProcessSourceEventTriggerDDLCommands(JsonbInState *state)
 		{
 			should_replicate_ddl = !is_temporary_object;
 		}
+		else if (IsLogicalReplicationCapture() &&
+				 command_tag == CMDTAG_ALTER_FOREIGN_TABLE)
+		{
+			/*
+			 * CREATE FOREIGN TABLE and IMPORT FOREIGN SCHEMA also report one
+			 * for each column with options.
+			 */
+			should_replicate_ddl = true;
+		}
 		else if (IsIgnoredDdlCommand(command_tag))
 		{
+			/* A subscriber follows its publications' table lists. */
+			if (IsLogicalReplicationCapture() && IsPublicationCommand(command_tag))
+				should_replicate_ddl = true;
 			continue;
+		}
+		else if (IsLogicalReplicationCapture())
+		{
+			RecordUnsupportedDdl(psprintf("%s is not replicated", command_tag_name));
+			should_replicate_ddl = true;
 		}
 		else
 		{
@@ -1056,7 +1099,9 @@ ProcessSourceEventTriggerDDLCommands(JsonbInState *state)
 		}
 	}
 
-	if (should_replicate_ddl && found_temp)
+	if (should_replicate_ddl && found_temp && IsLogicalReplicationCapture())
+		RecordUnsupportedDdl("the statement uses both temporary and permanent objects");
+	else if (should_replicate_ddl && found_temp)
 	{
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -1087,7 +1132,7 @@ ProcessSourceEventTriggerDDLCommands(JsonbInState *state)
 	return should_replicate_ddl;
 }
 
-void
+Oid
 ProcessSourceEventTriggerTableRewrite()
 {
 	StringInfoData query_buf;
@@ -1119,6 +1164,8 @@ ProcessSourceEventTriggerTableRewrite()
 	if (parent_table_oid != InvalidOid)
 		rewritten_table_oid_list = lappend_oid(rewritten_table_oid_list, parent_table_oid);
 	MemoryContextSwitchTo(oldcontext);
+
+	return rewritten_table_oid;
 }
 
 bool
@@ -1206,6 +1253,10 @@ ProcessSourceEventTriggerDroppedObjects(CommandTag tag)
 			case PublicationRelationId:
 			case PublicationRelRelationId:
 			case PublicationNamespaceRelationId:
+				/* A subscriber follows its publications' table lists. */
+				if (IsLogicalReplicationCapture())
+					should_replicate_ddl = true;
+				continue;
 			case SubscriptionRelationId:
 			case SubscriptionRelRelationId:
 				continue;
@@ -1218,6 +1269,13 @@ ProcessSourceEventTriggerDroppedObjects(CommandTag tag)
 					const char *object_name = SPI_GetText(spi_tuple,
 														  SQL_DROP_OBJECT_NAME_COLUMN_ID);
 
+					if (IsLogicalReplicationCapture())
+					{
+						RecordUnsupportedDdl(psprintf("dropping %s is not replicated",
+													  object_type));
+						should_replicate_ddl = true;
+						break;
+					}
 					elog(ERROR,
 						 "unsupported Drop DDL for xCluster replicated DB: %s "
 						 "(class_id: %d), object_name: %s.%s\n%s",
@@ -1227,7 +1285,9 @@ ProcessSourceEventTriggerDroppedObjects(CommandTag tag)
 		}
 	}
 
-	if (found_temp && should_replicate_ddl)
+	if (found_temp && should_replicate_ddl && IsLogicalReplicationCapture())
+		RecordUnsupportedDdl("the statement drops both temporary and permanent objects");
+	else if (found_temp && should_replicate_ddl)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot drop temporary and permanent objects in one command"),

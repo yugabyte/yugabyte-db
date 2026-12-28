@@ -155,6 +155,7 @@
 #include "utils/typcache.h"
 #include "utils/uuid.h"
 #include "utils/wait_event.h"
+#include "utils/yb_inheritscache.h"
 #include "yb/yql/pggate/util/ybc_util.h"
 #include "yb/yql/pggate/ybc_dist_trace.h"
 #include "yb/yql/pggate/ybc_gflags.h"
@@ -2494,6 +2495,8 @@ bool		yb_disable_parallel_query_in_ddl = true;
 bool		yb_enable_advanced_index_cond_fold = true;
 bool		yb_enable_pg_subscription = false;
 bool		yb_test_subscription_skip_feedback = false;
+bool		yb_subscription_replicate_ddl = false;
+bool		yb_publish_ddl_queue = false;
 bool		yb_subscription_apply_buffer_writes = true;
 int			yb_insert_on_conflict_read_batch_size = 1024;
 int			yb_subscription_apply_batch_max_txns = 100;
@@ -9753,6 +9756,19 @@ YbGetRelationWithOverwrittenReplicaIdentity(Oid relid, char replident)
 	return relation;
 }
 
+/*
+ * Drops what was read from the catalog as of the previous read time.  The
+ * pg_inherits cache has to go along with the relcache: a partition dropped in
+ * between would still be listed under its parent, but no longer be found in
+ * the relcache.
+ */
+static void
+YbInvalidateCachesForNewReadTime(void)
+{
+	YbRelationCacheInvalidate();
+	YbPgInheritsCacheInvalidate(InvalidOid);
+}
+
 void
 YBCUpdateYbReadTimeAndInvalidateRelcache(uint64_t read_time_ht)
 {
@@ -9763,7 +9779,7 @@ YBCUpdateYbReadTimeAndInvalidateRelcache(uint64_t read_time_ht)
 	sprintf(read_time, "%llu ht", (unsigned long long) read_time_ht);
 	assign_yb_read_time(read_time, NULL);
 	YBCPgResetHistoricalReadContext();
-	YbRelationCacheInvalidate();
+	YbInvalidateCachesForNewReadTime();
 }
 
 void
@@ -9794,7 +9810,7 @@ YBCSetHistoricalReadContext(uint64_t read_time_ht,
 void
 YBCInvalidateCachesForHistoricalReadContext(void)
 {
-	YbRelationCacheInvalidate();
+	YbInvalidateCachesForNewReadTime();
 }
 
 void
@@ -9820,7 +9836,7 @@ void
 YBCResetYbReadTimeAndInvalidateRelcache()
 {
 	assign_yb_read_time("0", NULL);
-	YbRelationCacheInvalidate();
+	YbInvalidateCachesForNewReadTime();
 }
 
 uint64_t

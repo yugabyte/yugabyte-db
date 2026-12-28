@@ -18,8 +18,11 @@
 #include "yb/cdc/xrepl_stream_metadata.h"
 
 #include "yb/client/client.h"
+#include "yb/client/yb_table_name.h"
 #include "yb/common/entity_ids.h"
 
+#include "yb/master/master_client.pb.h"
+#include "yb/master/master_error.h"
 #include "yb/master/sys_catalog_constants.h"
 
 #include "yb/util/backoff_waiter.h"
@@ -346,6 +349,9 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     // list of tables and provide the information in one shot.
     auto s = GetTabletListAndCheckpoint(table_id, hostport, deadline);
     if (!s.ok()) {
+      if (IsTableGone(table_id)) {
+        continue;
+      }
       s = s.CloneAndPrepend(Format(
           "Error fetching tablet list & checkpoints for table_id $0: $1", table_id));
       LOG_WITH_PREFIX(WARNING) << s;
@@ -1863,9 +1869,17 @@ void CDCSDKVirtualWAL::UpdateOidToRelfilenodeMap(
     VLOG_WITH_PREFIX(1) << "Removing entry [" << oid_to_be_removed << " , "
                         << oid_to_relfilenode_[oid_to_be_removed] << "] from oid_to_relfilenode_";
     oid_to_relfilenode_.erase(oid_to_be_removed);
+    oids_awaiting_creation_.erase(oid_to_be_removed);
   }
 
   for (const auto& oid_to_be_added : oids_to_be_added) {
+    // The refresh for a new table reads the list as of the commit. It also finds the tables that
+    // the same transaction creates later, whose pg_class records are still to come.
+    if (!oid_to_relfilenode_.contains(oid_to_be_added) &&
+        oid_to_be_added != last_created_table_oid_ &&
+        new_oid_to_relfilenode.at(oid_to_be_added) != oid_to_be_added) {
+      oids_awaiting_creation_.insert(oid_to_be_added);
+    }
     VLOG_WITH_PREFIX(1) << "Adding / updating entry [" << oid_to_be_added << " , "
                         << new_oid_to_relfilenode.at(oid_to_be_added) << "] to oid_to_relfilenode_";
     oid_to_relfilenode_[oid_to_be_added] = new_oid_to_relfilenode.at(oid_to_be_added);
@@ -1898,11 +1912,14 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
     // the stream. This is required for the dynamically created tables, as their addition to the
     // stream is done by the master background thread. Calling GetTabletListAndCheckpoint on a table
     // that is yet to be added to the stream will cause it to fail.
-    RETURN_NOT_OK(ValidateTablesToBeAddedPresentInStream(tables_to_be_added, deadline));
+    RETURN_NOT_OK(ValidateTablesToBeAddedPresentInStream(&tables_to_be_added, deadline));
     for (auto table_id : tables_to_be_added) {
       // Initialize the tablet_queues_, tablet_id_to_table_id_map_, and tablet_next_req_map_
       auto s = GetTabletListAndCheckpoint(table_id, hostport, deadline);
       if (!s.ok()) {
+        if (IsTableGone(table_id)) {
+          continue;
+        }
         LOG_WITH_PREFIX(WARNING) << s.CloneAndPrepend(
             Format("Error fetching tablet list & checkpoints for table_id: $0", table_id));
         RETURN_NOT_OK(s);
@@ -2022,7 +2039,7 @@ std::string CDCSDKVirtualWAL::GetLastDecidedPubRefreshTimeString() {
 }
 
 Status CDCSDKVirtualWAL::ValidateTablesToBeAddedPresentInStream(
-    const std::unordered_set<TableId>& tables_to_be_added, const CoarseTimePoint deadline) {
+    std::unordered_set<TableId>* tables_to_be_added, const CoarseTimePoint deadline) {
   CoarseTimePoint now = CoarseMonoClock::now();
   auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(
       deadline - now - std::chrono::milliseconds(1));
@@ -2046,8 +2063,15 @@ Status CDCSDKVirtualWAL::ValidateTablesToBeAddedPresentInStream(
 
         bool all_tables_present_in_stream = true;
 
-        for (const auto& table_id : tables_to_be_added) {
-          all_tables_present_in_stream &= tables_in_stream.contains(table_id);
+        for (auto it = tables_to_be_added->begin(); it != tables_to_be_added->end();) {
+          if (!tables_in_stream.contains(*it)) {
+            if (IsTableGone(*it)) {
+              it = tables_to_be_added->erase(it);
+              continue;
+            }
+            all_tables_present_in_stream = false;
+          }
+          ++it;
         }
 
         return all_tables_present_in_stream;
@@ -2055,6 +2079,22 @@ Status CDCSDKVirtualWAL::ValidateTablesToBeAddedPresentInStream(
       timeout, "Timed out waiting for table to get added to the stream"));
 
   return Status::OK();
+}
+
+bool CDCSDKVirtualWAL::IsTableGone(const TableId& table_id) {
+  client::YBTableName table_name;
+  table_name.set_table_id(table_id);
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+  auto s = cdc_service_->client()->GetTablets(
+      table_name, 0 /* max_tablets */, &tablets, nullptr /* partition_list_version */,
+      RequireTabletsRunning::kFalse, master::IncludeInactive::kTrue);
+  if (!s.IsNotFound() || master::MasterError(s) != master::MasterErrorPB::OBJECT_NOT_FOUND) {
+    return false;
+  }
+  LOG_WITH_PREFIX(WARNING) << "Table " << table_id << " is deleted and can no longer be read. "
+                           << "Rows committed to it before the drop that were not sent yet are "
+                           << "skipped: " << s;
+  return true;
 }
 
 std::vector<TabletId> CDCSDKVirtualWAL::GetTabletIdsFromVirtualWAL() {
@@ -2130,6 +2170,8 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
       return PubRefreshTrigger::kNone;
     }
 
+    last_created_table_oid_ = GetPgCatalogUint32Column(
+        record->row_message(), "oid", true /* use_new_tuple */).value_or(kPgInvalidOid);
     return PubRefreshTrigger::kTableCreated;
   } else if (table_id == pg_publication_rel_table_id_ ||
              (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
@@ -2317,6 +2359,14 @@ bool CDCSDKVirtualWAL::CheckForTableRewriteOrDrop(std::shared_ptr<CDCSDKProtoRec
     if (!new_rel_file_node) {
       LOG_WITH_PREFIX(DFATAL) << "relfilenode column not found in pg_class record for OID: "
                               << *oid;
+      return false;
+    }
+
+    // The creation of a table that an earlier refresh already found, with the relfilenode of a
+    // later rewrite. Not a rewrite: at this record's time the table has no columns yet. The next
+    // record with this relfilenode is taken for one, which adds the original table to the polling
+    // list.
+    if (oids_awaiting_creation_.erase(*oid) && *new_rel_file_node == *oid) {
       return false;
     }
 

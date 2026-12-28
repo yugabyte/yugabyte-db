@@ -32,7 +32,8 @@ extern bool IsPassThroughDdlCommandSupported(CommandTag command_tag);
  *
  * There are three return cases for this function:
  * 1. The DDL contains some unsupported command - This function throws an error
- *    which aborts the transaction.
+ *    which aborts the transaction.  Under logical replication capture it
+ *    records the reason with RecordUnsupportedDdl() and returns true instead.
  * 2. The DDL is valid but does not need to be replicated (eg all the objects in
  *    the DDL are temp) - This function returns false.
  * 3. The DDL is valid and should be replicated - This function returns true.
@@ -47,7 +48,7 @@ extern bool ProcessSourceEventTriggerDroppedObjects(CommandTag tag);
 /*
  * Retrieve and store the OID of the table that is about to be rewritten.
  */
-extern void ProcessSourceEventTriggerTableRewrite();
+extern Oid	ProcessSourceEventTriggerTableRewrite();
 
 extern void ClearRewrittenTableOidList();
 
@@ -56,5 +57,20 @@ extern void ClearRewrittenTableOidList();
  * the ANALYZE statement naming it (or NULL if the relation has gone away).
  */
 extern char *PushAnalyzedRelation(JsonbInState *state, Oid relid);
+
+/*
+ * Capture for a logical replication subscriber rather than an xCluster target
+ * (yb_xcluster_ddl_replication.capture_for_logical_replication).  A statement
+ * the subscriber cannot replay runs on the publisher anyway; its queue entry
+ * carries the reason and the subscriber stops there.
+ */
+extern bool IsLogicalReplicationCapture(void);
+extern void RecordUnsupportedDdl(const char *reason);
+
+/*
+ * Adds to a queue entry what the subscriber needs to run a CREATE TABLE AS that
+ * has not created its table yet.
+ */
+extern void PushTableToCreate(JsonbInState *state, char *nspname, char *relname);
 
 #endif

@@ -111,6 +111,14 @@ typedef struct LogicalRepWorker
 
 	/* YB fields */
 	bool		yb_owns_subscription;	/* apply worker holds the sub's lock */
+
+	/*
+	 * Tablesync worker under yb_subscription_replicate_ddl: the position of
+	 * the copy's snapshot, and whether the apply worker has let the copy
+	 * start.  Protected by relmutex.
+	 */
+	XLogRecPtr	yb_copy_snapshot_lsn;
+	bool		yb_copy_released;
 } LogicalRepWorker;
 
 /*
@@ -409,6 +417,11 @@ extern void yb_logicalrep_stop_sync_workers(Oid subid);
 extern bool yb_logicalrep_table_has_rows(Oid relid);
 extern void yb_logicalrep_check_copy_target(Oid relid, Oid subid,
 											bool copy_data);
+extern void YbLoadCopiesInFlight(void);
 extern bool YbSyncWaitsForPosition(void);
+extern void YbSyncTablesBeforeDdl(XLogRecPtr pos);
+extern void YbEndCatchupBeforeDdl(XLogRecPtr pos);
+extern XLogRecPtr YbPosBeforeRemoteXact(void);
+extern void YbAbortRemoteXact(void);
 
 #endif							/* WORKER_INTERNAL_H */
