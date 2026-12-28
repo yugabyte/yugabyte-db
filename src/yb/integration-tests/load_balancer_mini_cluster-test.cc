@@ -23,8 +23,13 @@
 #include "yb/integration-tests/mini_cluster.h"
 #include "yb/integration-tests/yb_table_test_base.h"
 
+#include "yb/consensus/consensus.h"
+
+#include "yb/master/async_rpc_tasks.h"
+#include "yb/master/catalog_manager_if.h"
 #include "yb/master/cluster_balance.h"
 #include "yb/master/master.h"
+#include "yb/master/mini_master.h"
 #include "yb/master/ts_manager.h"
 
 #include "yb/rocksdb/util/multi_drive_test_env.h"
@@ -38,6 +43,7 @@
 #include "yb/tserver/tablet_server_options.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/logging_test_util.h"
 #include "yb/util/metrics.h"
 #include "yb/util/monotime.h"
 #include "yb/util/multi_drive_test_env.h"
@@ -48,6 +54,7 @@ METRIC_DECLARE_gauge_uint32(tablets_in_wrong_placement);
 METRIC_DECLARE_gauge_uint32(total_table_load_difference);
 
 DECLARE_bool(TEST_fail_async_delete_replica_task);
+DECLARE_bool(TEST_tserver_disable_heartbeat);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(load_balancer_drive_aware);
 DECLARE_bool(tserver_heartbeat_metrics_add_drive_data);
@@ -708,6 +715,87 @@ TEST_F(LoadBalancerMiniClusterTest, ClearPendingDeletesOnFailure) {
     return num_delete_tasks > 0;
   }, kDefaultTimeout, "deleted tasks failed"));
   ASSERT_OK(WaitForNoPendingDeletes());
+}
+
+class RemoveSteppedDownLeaderTest : public LoadBalancerMiniClusterTest {
+ protected:
+  void SetUp() override {
+    LoadBalancerMiniClusterTest::SetUp();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+    auto& catalog_manager = ASSERT_RESULT(mini_cluster()->GetLeaderMiniMaster())->catalog_manager();
+    auto table = catalog_manager.GetTableInfoFromNamespaceNameAndTableName(
+        table_name().namespace_type(), table_name().namespace_name(), table_name().table_name());
+    ASSERT_NE(table, nullptr);
+    tablet_ = ASSERT_RESULT(table->GetTablets()).front();
+    old_leader_ = ASSERT_RESULT(tablet_->GetLeader())->id();
+  }
+
+  void TearDown() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_tserver_disable_heartbeat) = false;
+    LoadBalancerMiniClusterTest::TearDown();
+  }
+
+  // Steps down the leader in favor of new_leader (the leader's own pick if empty) and removes it,
+  // with tserver heartbeats paused so that the master keeps the stepped-down peer as leader.
+  Status StepDownAndRemoveLeader(const TabletServerId& new_leader = "") {
+    auto* mini_master = VERIFY_RESULT(mini_cluster()->GetLeaderMiniMaster());
+    auto& catalog_manager = mini_master->catalog_manager();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_tserver_disable_heartbeat) = true;
+    auto task = std::make_shared<master::AsyncTryStepDown>(
+        mini_master->master(), catalog_manager.AsyncTaskPool(), tablet_,
+        tablet_->LockForRead()->pb.committed_consensus_state(), old_leader_,
+        /* also_remove_replica = */ true, catalog_manager.GetLeaderEpochInternal(), "test",
+        new_leader);
+    tablet_->table()->AddTask(task);
+    return task->Run();
+  }
+
+  Status WaitForOldLeaderRemoved() {
+    return WaitFor([&]() -> Result<bool> {
+      for (const auto& peer : VERIFY_RESULT(ListTabletPeers(mini_cluster(), tablet_->id()))) {
+        auto consensus = VERIFY_RESULT(peer->GetConsensus());
+        if (consensus->GetLeaderStatus() == consensus::LeaderStatus::NOT_LEADER) {
+          continue;
+        }
+        return std::ranges::none_of(
+            consensus->CommittedConfig().peers(), [&](const consensus::RaftPeerPB& config_peer) {
+              return config_peer.permanent_uuid() == old_leader_;
+            });
+      }
+      return false;
+    }, kDefaultTimeout, "Old leader removed from the config");
+  }
+
+  master::TabletInfoPtr tablet_;
+  TabletServerId old_leader_;
+};
+
+// The master learns of a new leader only from tablet reports, so the remove that follows a leader
+// stepdown reaches the old leader first. It must still remove the replica (#32364).
+TEST_F(RemoveSteppedDownLeaderTest, BeforeNewLeaderIsReported) {
+  StringWaiterLogSink remove_failed_on_old_leader(
+      Format("ChangeConfig() failed on leader $0 due to error NOT_THE_LEADER", old_leader_));
+  ASSERT_OK(StepDownAndRemoveLeader());
+  ASSERT_OK(remove_failed_on_old_leader.WaitFor(kDefaultTimeout));
+  ASSERT_EQ(ASSERT_RESULT(tablet_->GetLeader())->id(), old_leader_);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_tserver_disable_heartbeat) = false;
+  ASSERT_OK(WaitForOldLeaderRemoved());
+}
+
+// With a nominated new leader, the remove goes to the nominee and does not wait for the master to
+// learn of the new leader.
+TEST_F(RemoveSteppedDownLeaderTest, AtNominatedLeader) {
+  TabletServerId nominee;
+  for (const auto& peer : tablet_->LockForRead()->pb.committed_consensus_state().config().peers()) {
+    if (peer.permanent_uuid() != old_leader_) {
+      nominee = peer.permanent_uuid();
+      break;
+    }
+  }
+  ASSERT_FALSE(nominee.empty());
+  ASSERT_OK(StepDownAndRemoveLeader(nominee));
+  ASSERT_OK(WaitForOldLeaderRemoved());
+  ASSERT_EQ(ASSERT_RESULT(tablet_->GetLeader())->id(), old_leader_);
 }
 
 TEST_F(LoadBalancerMiniClusterTest, LeaderMovesWithGeopartitionedTables) {
