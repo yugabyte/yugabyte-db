@@ -167,10 +167,28 @@ Status SetupDDLReplicationExtension(
   std::vector<std::string> statements = {
       Format("CREATE EXTENSION IF NOT EXISTS $0", kXClusterDDLExtensionName)};
   // A database restored from a backup keeps the extension version it was dumped with, and the YSQL
-  // migrations that update the extension may already have run. Bring such an install to this
-  // binary's default version. This is a no-op when it is already there.
+  // migrations that update the extension may already have run. Bring such an install to the
+  // default version of the tserver that runs this. During an upgrade or rollback that tserver can
+  // be older than the installed version, so update only when it has an update path.
   if (!FLAGS_TEST_xcluster_skip_ddl_extension_update) {
-    statements.push_back(Format("ALTER EXTENSION $0 UPDATE", kXClusterDDLExtensionName));
+    statements.push_back(Format(R"(
+        DO $$$$
+        DECLARE
+          ext CONSTANT pg_catalog.name := '$0';
+          new_version pg_catalog.text;
+        BEGIN
+          SELECT a.default_version INTO new_version
+          FROM pg_catalog.pg_extension e
+          JOIN pg_catalog.pg_available_extensions a ON a.name OPERATOR(pg_catalog.=) e.extname
+          WHERE e.extname OPERATOR(pg_catalog.=) ext AND EXISTS (
+              SELECT 1 FROM pg_catalog.pg_extension_update_paths(ext) p
+              WHERE p.source OPERATOR(pg_catalog.=) e.extversion
+                  AND p.target OPERATOR(pg_catalog.=) a.default_version
+                  AND p.path IS NOT NULL);
+          IF new_version IS NOT NULL THEN
+            EXECUTE pg_catalog.format('ALTER EXTENSION %I UPDATE TO %L', ext, new_version);
+          END IF;
+        END $$$$)", kXClusterDDLExtensionName));
   }
   // ExecutePgsqlStatements is asynchronous.  Block until it actually completes so that we only
   // change the xCluster role after the extension has been successfully created.  This runs on an

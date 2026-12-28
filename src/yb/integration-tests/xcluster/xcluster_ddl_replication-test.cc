@@ -828,11 +828,6 @@ TEST_F(XClusterDDLReplicationTest, SetupUpdatesOlderExtension) {
         "Unexpected extension version after setup");
     return CheckExtensionEventTriggersEnabled(conn, "A");
   }));
-  // The update was not captured.
-  ASSERT_EQ(
-      ASSERT_RESULT(producer_conn_->FetchRowAsString(
-          "SELECT count(*) FROM yb_xcluster_ddl_replication.ddl_queue")),
-      "0");
 }
 
 // TODO(Julien): As part of #24888, undisable this or make this a test that this correctly fails

@@ -5,8 +5,9 @@
 -- source nor blocked on an xCluster target.
 DO $$
 BEGIN
-    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'yb_xcluster_ddl_replication'
-               AND extversion = '1.0') THEN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_extension
+               WHERE extname OPERATOR(pg_catalog.=) 'yb_xcluster_ddl_replication'
+               AND extversion OPERATOR(pg_catalog.=) '1.0') THEN
         ALTER EXTENSION yb_xcluster_ddl_replication UPDATE TO '1.1';
     END IF;
 END $$;
