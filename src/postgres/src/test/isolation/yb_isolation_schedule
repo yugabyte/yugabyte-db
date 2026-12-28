@@ -32,3 +32,4 @@ test: yb.orig.drop-expression-partitioned-table
 test: yb.orig.row-lock-conflict-matrix
 test: yb.orig.partial-pk-conflict
 test: yb.orig.nowait-across-isolation-levels
+test: yb.orig.yb_read_time_catalog_version_check
