@@ -3012,22 +3012,23 @@ Result<PgReplicaIdentity> CatalogManager::GetReplicaIdentityForNewTableOfStream(
 
 std::unordered_map<NamespaceId, std::unordered_set<uint32_t>>
 CatalogManager::GetPgTableOidsOfCDCSDKUnprocessedTables() const {
-  std::vector<TableId> table_ids;
+  // Copied, so that the lookups below take no lock while cdcsdk_unprocessed_table_mutex_ is held.
+  decltype(namespace_to_cdcsdk_unprocessed_table_map_) unprocessed_tables;
   {
     SharedLock lock(cdcsdk_unprocessed_table_mutex_);
-    for (const auto& [_, ns_table_ids] : namespace_to_cdcsdk_unprocessed_table_map_) {
-      table_ids.insert(table_ids.end(), ns_table_ids.begin(), ns_table_ids.end());
-    }
+    unprocessed_tables = namespace_to_cdcsdk_unprocessed_table_map_;
   }
   std::unordered_map<NamespaceId, std::unordered_set<uint32_t>> pg_table_oids;
-  for (const auto& table_id : table_ids) {
-    const auto table = GetTableInfo(table_id);
-    if (!table) {
-      continue;
-    }
-    const auto pg_table_oid = table->GetPgTableOid();
-    if (pg_table_oid.ok()) {
-      pg_table_oids[table->namespace_id()].insert(*pg_table_oid);
+  for (const auto& [namespace_id, table_ids] : unprocessed_tables) {
+    for (const auto& table_id : table_ids) {
+      const auto table = GetTableInfo(table_id);
+      if (!table) {
+        continue;
+      }
+      const auto pg_table_oid = table->GetPgTableOid();
+      if (pg_table_oid.ok()) {
+        pg_table_oids[namespace_id].insert(*pg_table_oid);
+      }
     }
   }
   return pg_table_oids;
