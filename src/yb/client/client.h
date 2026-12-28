@@ -750,7 +750,8 @@ class YBClient {
       std::optional<bool>* xcluster_use_target_applied_filter = nullptr,
       bool* paused_for_upgrade = nullptr,
       bool* unusable_with_transactional_ddl = nullptr,
-      std::optional<HybridTime>* implicit_conversion_barrier_ht = nullptr);
+      std::optional<HybridTime>* implicit_conversion_barrier_ht = nullptr,
+      bool* cdcsdk_ysql_publications_bound_stream = nullptr);
 
   Result<CDCSDKStreamInfo> GetCDCStream(
       const ReplicationSlotName& replication_slot_name,

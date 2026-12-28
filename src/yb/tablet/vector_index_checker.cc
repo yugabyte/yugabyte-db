@@ -87,7 +87,8 @@ struct CollectedVector {
 // only when its reverse mapping entry is gone, not just tombstoned, and regular compaction removes
 // a tombstone only below the history cutoff, which the read time is registered at or above. An
 // index without the reverse mapping drops vectors by their deletions at or below its deletions
-// cutoff, which is at or below that history cutoff too.
+// cutoff, which is at or below that history cutoff too. Any index also drops the vectors written at
+// or below an in-place truncate, which is at or below that cutoff as well.
 class VectorIndexChecker {
  public:
   VectorIndexChecker(

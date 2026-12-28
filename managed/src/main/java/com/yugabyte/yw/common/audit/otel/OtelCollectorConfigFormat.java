@@ -62,6 +62,24 @@ public class OtelCollectorConfigFormat {
     private List<StaticConfig> static_configs;
     private List<MetricRelabelConfig> metric_relabel_configs;
     private TlsConfig tls_config;
+
+    /** Keeps the scraped series' own job and instance, as federation needs. */
+    private Boolean honor_labels;
+
+    private List<FileSdConfig> file_sd_configs;
+    private ScrapeBasicAuth basic_auth;
+  }
+
+  /** Targets read from files, which Prometheus rereads when they change. */
+  @Data
+  public static class FileSdConfig {
+    private List<String> files;
+  }
+
+  @Data
+  public static class ScrapeBasicAuth {
+    private String username;
+    private String password_file;
   }
 
   @Data
@@ -414,6 +432,9 @@ public class OtelCollectorConfigFormat {
   @EqualsAndHashCode(callSuper = true)
   public static class BearerTokenAuthExtension extends Extension {
     private String token;
+
+    /** A file to read the token from instead, which the collector rereads when it changes. */
+    private String filename;
   }
 
   @Data
