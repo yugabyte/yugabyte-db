@@ -1545,7 +1545,7 @@ Status CDCSDKYsqlTest::InitVirtualWAL(
     const uint64_t session_id, const std::unique_ptr<ReplicationSlotHashRange>& slot_hash_range,
     bool include_oid_to_relfilenode, int timeout,
     const std::vector<uint32_t>& publication_oids, bool pub_all_tables, RetryInit retry,
-    uint64_t active_pid) {
+    uint64_t active_pid, bool parent_partition_table_oids_known) {
   InitVirtualWALForCDCRequestPB init_req;
   init_req.set_stream_id(stream_id.ToString());
   init_req.set_session_id(session_id);
@@ -1557,6 +1557,9 @@ Status CDCSDKYsqlTest::InitVirtualWAL(
     init_req.add_publication_oid(publication_oid);
   }
   init_req.set_pub_all_tables(pub_all_tables);
+  if (parent_partition_table_oids_known) {
+    init_req.set_parent_partition_table_oids_known(true);
+  }
 
   if (FLAGS_ysql_yb_enable_consistent_replication_from_hash_range && slot_hash_range) {
     auto slot_hash_range_req = init_req.mutable_slot_hash_range();

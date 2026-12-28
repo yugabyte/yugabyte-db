@@ -34,7 +34,9 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "replication/yb_virtual_wal_client.h"
 #include "utils/catcache.h"
+#include "utils/lsyscache.h"
 
 /*
  * Entry of a hash table used in find_all_inheritors. See below.
@@ -102,9 +104,16 @@ find_inheritance_children_extended(Oid parentrelId, bool omit_detached,
 	/*
 	 * Can skip the scan if pg_class shows the relation has never had a
 	 * subclass.
+	 *
+	 * YB: not for a partitioned table while the walsender reads the virtual
+	 * WAL's table list (see yb_reading_virtual_wal_table_list).
 	 */
-	if (!has_subclass(parentrelId))
-		return NIL;
+	if (!yb_reading_virtual_wal_table_list ||
+		get_rel_relkind(parentrelId) != RELKIND_PARTITIONED_TABLE)
+	{
+		if (!has_subclass(parentrelId))
+			return NIL;
+	}
 
 	/*
 	 * Scan pg_inherits and build a working array of subclass OIDs.
@@ -144,6 +153,13 @@ find_inheritance_children_extended(Oid parentrelId, bool omit_detached,
 		{
 			if (detached_exist)
 				*detached_exist = true;
+
+			/*
+			 * YB: the walsender reads the virtual WAL's table list without an
+			 * active snapshot (see yb_reading_virtual_wal_table_list).
+			 */
+			if (omit_detached && yb_reading_virtual_wal_table_list)
+				continue;
 
 			if (omit_detached && ActiveSnapshotSet())
 			{

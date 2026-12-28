@@ -579,7 +579,8 @@ class CDCSDKYsqlTest : public CDCSDKTestBase {
       const std::vector<uint32_t>& publication_oids = {},
       bool pub_all_tables = false,
       RetryInit retry = RetryInit::kTrue,
-      uint64_t active_pid = 0);
+      uint64_t active_pid = 0,
+      bool parent_partition_table_oids_known = false);
 
   Status DestroyVirtualWAL(const uint64_t session_id = kVWALSessionId1);
 

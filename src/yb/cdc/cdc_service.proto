@@ -184,6 +184,10 @@ message InitVirtualWALForCDCRequestPB {
   optional bool pub_all_tables = 8;
   // Mapping of table's OID to relfilenode. This is used to detect table rewrites.
   map<uint32,uint32> oid_to_relfilenode = 9;
+  // Published partitioned tables; VWAL uses them to pick which pg_inherits changes need a refresh.
+  repeated uint32 parent_partition_table_oid = 10;
+  // Set when the walsender sent the list (it may be empty); unset if postgres has the flag off.
+  optional bool parent_partition_table_oids_known = 11;
 }
 
 message InitVirtualWALForCDCResponsePB {
@@ -279,6 +283,8 @@ message UpdatePublicationTableListRequestPB {
   reserved 4; // ASH metadata is now passed in RequestHeader PB
   // Mapping of table's OID to relfilenode. This is used to detect table rewrites.
   map<uint32,uint32> oid_to_relfilenode = 5;
+  // Same as InitVirtualWALForCDCRequestPB.parent_partition_table_oid.
+  repeated uint32 parent_partition_table_oid = 6;
 }
 
 message UpdatePublicationTableListResponsePB {

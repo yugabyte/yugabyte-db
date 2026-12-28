@@ -79,6 +79,9 @@ static const uint32_t kPgReplicationOriginOid = 6000;
 inline constexpr std::array<uint32_t, 3> kTxnDdlCatalogTableOids = {
     kPgAttributeTableOid, kPgNamespaceTableOid, kPgPublicationRelPrpubidIndexOid};
 
+// Hardcoded for pg_inherits_parent_index (in pg_inherits.h).
+static const uint32_t kPgInheritsParentIndexOid = 2187;
+
 extern const TableId kPgProcTableId;
 extern const TableId kPgYbCatalogVersionTableId;
 extern const TableId kPgYbCatalogVersionTableIdPriorVersion;

@@ -92,6 +92,7 @@ DECLARE_bool(TEST_export_wait_state_names);
 DECLARE_int32(ysql_yb_ash_sample_size);
 DECLARE_bool(ysql_yb_enable_consistent_replication_from_hash_range);
 DECLARE_bool(ysql_yb_enable_implicit_dynamic_tables_logical_replication);
+DECLARE_bool(ysql_yb_enable_cdc_dynamic_partition_tables);
 DECLARE_bool(enable_table_rewrite_for_cdcsdk_table);
 
 extern int yb_locks_min_txn_age;
@@ -1881,7 +1882,8 @@ class PgClient::Impl : public BigDataFetcher {
       const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
       const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode,
       const YbcReplicationSlotHashRange* slot_hash_range, uint64_t active_pid,
-      const std::vector<PgOid>& publication_oids, bool pub_all_tables) {
+      const std::vector<PgOid>& publication_oids, bool pub_all_tables,
+      const std::vector<PgOid>& parent_partition_table_oids) {
     cdc::InitVirtualWALForCDCRequestPB req;
 
     req.set_session_id(session_id_);
@@ -1902,6 +1904,12 @@ class PgClient::Impl : public BigDataFetcher {
         req.add_publication_oid(publication_oid);
       }
       req.set_pub_all_tables(pub_all_tables);
+    }
+    if (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables) {
+      for (const auto& parent_oid : parent_partition_table_oids) {
+        req.add_parent_partition_table_oid(parent_oid);
+      }
+      req.set_parent_partition_table_oids_known(true);
     }
 
     if (FLAGS_ysql_yb_enable_consistent_replication_from_hash_range) {
@@ -1937,7 +1945,8 @@ class PgClient::Impl : public BigDataFetcher {
 
   Result<cdc::UpdatePublicationTableListResponsePB> UpdatePublicationTableList(
       const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
-      const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode) {
+      const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode,
+      const std::vector<PgOid>& parent_partition_table_oids) {
     cdc::UpdatePublicationTableListRequestPB req;
     req.set_session_id(session_id_);
     req.set_stream_id(stream_id);
@@ -1948,6 +1957,12 @@ class PgClient::Impl : public BigDataFetcher {
     if (FLAGS_enable_table_rewrite_for_cdcsdk_table) {
       for (const auto& e : oid_to_relfilenode) {
         req.mutable_oid_to_relfilenode()->emplace(e.first, e.second);
+      }
+    }
+
+    if (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables) {
+      for (const auto& parent_oid : parent_partition_table_oids) {
+        req.add_parent_partition_table_oid(parent_oid);
       }
     }
 
@@ -2607,10 +2622,11 @@ Result<cdc::InitVirtualWALForCDCResponsePB> PgClient::InitVirtualWALForCDC(
     const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
     const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode,
     const YbcReplicationSlotHashRange* slot_hash_range, uint64_t active_pid,
-    const std::vector<PgOid>& publication_oids, bool pub_all_tables) {
+    const std::vector<PgOid>& publication_oids, bool pub_all_tables,
+    const std::vector<PgOid>& parent_partition_table_oids) {
   return impl_->InitVirtualWALForCDC(
       stream_id, table_ids, oid_to_relfilenode, slot_hash_range, active_pid, publication_oids,
-      pub_all_tables);
+      pub_all_tables, parent_partition_table_oids);
 }
 
 Result<cdc::GetLagMetricsResponsePB> PgClient::GetLagMetrics(
@@ -2620,8 +2636,10 @@ Result<cdc::GetLagMetricsResponsePB> PgClient::GetLagMetrics(
 
 Result<cdc::UpdatePublicationTableListResponsePB> PgClient::UpdatePublicationTableList(
     const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
-    const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode) {
-  return impl_->UpdatePublicationTableList(stream_id, table_ids, oid_to_relfilenode);
+    const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode,
+    const std::vector<PgOid>& parent_partition_table_oids) {
+  return impl_->UpdatePublicationTableList(stream_id, table_ids, oid_to_relfilenode,
+                                           parent_partition_table_oids);
 }
 
 Result<cdc::DestroyVirtualWALForCDCResponsePB> PgClient::DestroyVirtualWALForCDC() {
