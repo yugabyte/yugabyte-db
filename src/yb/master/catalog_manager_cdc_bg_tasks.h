@@ -58,10 +58,13 @@ class CatalogManagerCdcBgTasks final {
 
  private:
   void Run();
+  void RunSafeTimeTask();
   void RunOnceAsLeader(const LeaderEpoch& epoch);
 
   CatalogManager* catalog_manager_;
   std::unique_ptr<BackgroundTask> task_;
+  // See CdcsdkManager::RunSafeTimeTask.
+  std::unique_ptr<BackgroundTask> safe_time_task_;
 };
 
 }  // namespace master

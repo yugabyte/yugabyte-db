@@ -14,6 +14,7 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -33,13 +34,16 @@
 #include "yb/gutil/ref_counted.h"
 
 #include "yb/master/cdc_table_safe_time_tracker.h"
+#include "yb/master/cdc_table_sys_catalog_pollers.h"
 #include "yb/master/cdcsdk_manager_if.h"
 #include "yb/master/master_fwd.h"
 #include "yb/master/master_heartbeat.fwd.h"
 #include "yb/master/sys_catalog_types.h"
 
+#include "yb/util/enums.h"
+#include "yb/util/metrics_fwd.h"
 #include "yb/util/monotime.h"
-#include "yb/util/status_fwd.h"
+#include "yb/util/status.h"
 
 namespace yb::cdc {
 class GetChangesResponsePB;
@@ -55,6 +59,27 @@ class CDCStreamInfo;
 class CdcTablePolledTablesPB;
 
 using CDCStreamInfoPtr = scoped_refptr<CDCStreamInfo>;
+
+// How the last refresh of the registry entry of a database with replication slots went.
+YB_DEFINE_ENUM(CdcTableDatabaseHealth,
+    (kOk)
+    // It failed. The tservers keep the last entry of this leader term, and the CDC safe time moves:
+    // see CdcsdkManager::RefreshDatabase for why that is safe.
+    (kStale)
+    // None has worked in this leader term yet. The tservers keep the entry they have, and the
+    // CDC safe time stays at the persisted one.
+    (kUnloaded)
+    // The CDC table is gone, or is not the one that the changes were written to. As above, with the
+    // CDC safe time held: a walsender finds the table by its name, and could read another one.
+    (kHeld));
+
+struct CdcTableDatabaseStatus {
+  CdcTableDatabaseHealth health = CdcTableDatabaseHealth::kOk;
+  // Below: unset if kOk.
+  Status error;
+  MonoTime failing_since;
+  int failures_in_a_row = 0;
+};
 
 // With TEST_cdcsdk_enable_cdc_table, the changes of a database with replication slots are written
 // to its CDC table by pollers on the tservers. This class decides what they poll.
@@ -77,14 +102,42 @@ using CDCStreamInfoPtr = scoped_refptr<CDCStreamInfo>;
 //   applied up to (CdcTableCatalogSafeTimePB).
 // - The tablets of a table keep their history while a replica identity that takes before images
 //   can apply to a change that is yet to be polled. See SetHistoryRetention.
+//
+// A database that fails, or that waits for its tablets, must not hold up another. So each has a
+// lock of its own (CdcTableLock), and is refreshed by itself (RefreshDatabase).
 class CdcsdkManager : public CdcsdkManagerIf {
+ private:
+  struct DatabaseState;
+  struct Database;
+
  public:
-  // Of cdc_table_mutex_. The functions that return or take one are NO_THREAD_SAFETY_ANALYSIS: the
-  // analysis can't follow a lock that is handed to the caller. Those that take one check it at run
-  // time, see HoldsInternalStreamsLock.
-  using CdcTableLock = std::unique_lock<std::mutex>;
-  // By CDC table, the time that no replication slot of its database reads a change from before.
-  using CdcTableGcBounds = std::unordered_map<TableId, HybridTime>;
+  // The lock of one database. It is held while its internal stream or the tables in it are changed:
+  // by a pass of the CDC bg task over the database, by the CDC service when it has read a change to
+  // the catalog, while a replication slot is created, and while a DDL adds tables to the stream.
+  // Sys catalog reads and writes and RPCs to tablets are done under it, so it must not be taken
+  // with CatalogManager::mutex_ or a catalog entity lock held. No thread takes the locks of two
+  // databases.
+  class CdcTableLock {
+   public:
+    // Locks nothing.
+    CdcTableLock() = default;
+    CdcTableLock(CdcTableLock&&) = default;
+    CdcTableLock& operator=(CdcTableLock&& other) noexcept;
+
+    bool owns_lock() const { return lock_.owns_lock(); }
+    const NamespaceId& namespace_id() const { return namespace_id_; }
+
+   private:
+    friend class CdcsdkManager;
+
+    // What the lock guards.
+    DatabaseState& state() const;
+
+    NamespaceId namespace_id_;
+    std::shared_ptr<Database> database_;
+    // Last, to be unlocked before the mutex can go.
+    std::unique_lock<std::timed_mutex> lock_;
+  };
 
   explicit CdcsdkManager(
       Master& master, CatalogManager& catalog_manager, SysCatalogTable& sys_catalog);
@@ -93,18 +146,28 @@ class CdcsdkManager : public CdcsdkManagerIf {
 
   void RunBgTasks(const LeaderEpoch& epoch) override;
 
+  // Computes and persists the CDC safe times, and moves the pollers of the sys catalog tablet that
+  // are stuck. On a task of its own, and without the lock of any database, since a refresh of a
+  // database can wait for its tablets for long.
+  void RunSafeTimeTask(const LeaderEpoch& epoch) EXCLUDES(cdc_table_registry_mutex_);
+
   // Adds the CDC table poller registry if the tserver has not applied the current version, and
   // takes the tserver's reports of split tablets.
   void FillHeartbeatResponse(const TSHeartbeatRequestPB& req, TSHeartbeatResponsePB* resp)
       EXCLUDES(cdc_table_registry_mutex_);
 
-  // Fails until the registry has been computed in the current leader term: an older one, or none,
-  // must not pass for the tablets that are polled now.
+  // Fails in a leader term that has no registry yet: an older one, or none, must not pass for the
+  // tablets that are polled now. The databases that are yet to be refreshed in this term are
+  // in unloaded_stream_ids.
   Result<cdc::CdcTablePollerRegistryPB> GetCdcTableRegistry() const
       EXCLUDES(cdc_table_registry_mutex_);
 
   // By database, the CDC safe times that the heartbeat responses carry.
   std::unordered_map<NamespaceId, HybridTime> GetCdcSafeTimes() const
+      EXCLUDES(cdc_table_registry_mutex_);
+
+  // The databases whose changes are polled, and those that failed to be.
+  std::unordered_map<NamespaceId, CdcTableDatabaseStatus> GetCdcTableDatabaseStatuses() const
       EXCLUDES(cdc_table_registry_mutex_);
 
   std::unordered_map<xrepl::StreamId, std::vector<TabletId>> TEST_CdcTableCoveredTablets() const
@@ -120,8 +183,13 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // CDC safe time of the database must not get past that commit time before the tablets of a table
   // that the change brought into a scope are in the registry.
   Status ProcessSysCatalogChanges(
-      const xrepl::StreamId& stream_id, const cdc::GetChangesResponsePB& resp)
-      EXCLUDES(cdc_table_mutex_, cdc_table_registry_mutex_);
+      const xrepl::StreamId& stream_id, const cdc::GetChangesResponsePB& resp,
+      CoarseTimePoint deadline) EXCLUDES(cdc_table_registry_mutex_);
+
+  // Called by the CDC service of the master when the tserver asks for changes of the sys catalog
+  // tablet for an internal stream. See CdcTableSysCatalogPollers.
+  void SysCatalogPolled(const xrepl::StreamId& stream_id, const std::string& ts_uuid)
+      EXCLUDES(cdc_table_registry_mutex_);
 
   // A table that was dropped or rewritten, and a tablet that was split, are kept hidden for a
   // CDCSDK stream until the restart time of its slot is past the time they were hidden at. An
@@ -148,21 +216,23 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // failed: nothing else gets to decide that no slot needs these tables in between.
   Result<CdcTableLock> PrepareReplicationSlot(
       const NamespaceId& namespace_id, const std::optional<std::vector<TableId>>& scope_table_ids,
-      rpc::RpcContext* rpc, const LeaderEpoch& epoch) EXCLUDES(cdc_table_mutex_);
+      rpc::RpcContext* rpc, const LeaderEpoch& epoch);
 
   // To be called once the record of the slot exists, with 'lock' the one PrepareReplicationSlot
   // returned. Does what the next pass of the CDC bg task would do for the new slot, so that the
   // creation of a slot returns with everything in place.
   Status ReplicationSlotCreated(const CdcTableLock& lock, const LeaderEpoch& epoch);
 
-  // Held by whoever adds tables to an internal stream from outside this class. Not locked if no
-  // changes are written to CDC tables.
-  CdcTableLock LockInternalStreams() EXCLUDES(cdc_table_mutex_);
+  // Also for whoever adds tables to an internal stream from outside this class. Returns TimedOut if
+  // the lock is not free by the deadline. Not locked if no changes are written to CDC tables.
+  Result<CdcTableLock> LockDatabase(
+      const NamespaceId& namespace_id, CoarseTimePoint deadline, const LeaderEpoch& epoch)
+      EXCLUDES(cdc_table_databases_mutex_);
 
   // Adds tables to an internal stream, with their rows in cdc_state and their retention barriers.
   // Their history is kept from here on if the replica identity in their DocDB schema takes before
   // images. That is the one of an ALTER TABLE that is yet to commit, if there is one, which
-  // pg_class does not show. 'lock' is the one of LockInternalStreams.
+  // pg_class does not show. 'lock' is the one of the database of the stream.
   Status AddTablesToInternalStream(
       const CdcTableLock& lock, const CDCStreamInfoPtr& stream,
       const std::vector<TableId>& table_ids, rpc::RpcContext* rpc, const LeaderEpoch& epoch,
@@ -177,7 +247,7 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // still polled with the old one. The history is given up by ReconcileHistoryRetention.
   Status ReplicaIdentityAltered(
       const TableInfoPtr& table, PgReplicaIdentity replica_identity, rpc::RpcContext* rpc,
-      const LeaderEpoch& epoch) EXCLUDES(cdc_table_mutex_);
+      const LeaderEpoch& epoch);
 
   // Called when the master is done with a DDL that adds tables to a publication of the database,
   // whether the DDL committed or not.
@@ -185,9 +255,8 @@ class CdcsdkManager : public CdcsdkManagerIf {
       EXCLUDES(publication_ddl_times_mutex_);
 
  private:
-  // The position that the poller of a split tablet reported, by stream and tablet.
-  using CdcTableSplitReports =
-      std::map<std::pair<xrepl::StreamId, TabletId>, cdc::CdcTablePollerPositionPB>;
+  // The positions that the pollers of the split tablets of a stream reported, by tablet.
+  using CdcTableSplitReports = std::map<TabletId, cdc::CdcTablePollerPositionPB>;
 
   // The tablets polled for a stream.
   struct CdcTablePolledTablets {
@@ -220,11 +289,12 @@ class CdcsdkManager : public CdcsdkManagerIf {
 
   using PgClassByReadTime = std::map<HybridTime, PgOidToRelfilenodeAndReplidentMap>;
 
-  // What this class keeps for an internal stream in the current leader term, on top of what is
-  // persisted with the stream.
-  struct InternalStreamState {
-    // Of the CDC table of the database. Empty until the stream first gets a registry entry.
-    TableId cdc_table_id;
+  // What this class keeps for a database in the current leader term, on top of what is persisted
+  // with its internal stream.
+  struct DatabaseState {
+    int64_t leader_term = -1;
+    // The internal stream that the rest is about.
+    xrepl::StreamId stream_id = xrepl::StreamId::Nil();
     // The slots that the polled tables were last brought in line with.
     std::optional<std::set<xrepl::StreamId>> slot_ids;
     // The tables of the stream that were found to be in no scope, with the time they were found
@@ -238,28 +308,99 @@ class CdcsdkManager : public CdcsdkManagerIf {
       uint64_t decision_time;
     };
     std::map<TableId, HistoryReleaseCandidate> history_release_candidates;
-  };
+    // Not persisted, and not derived from the tables' current tablets on every pass: a split tablet
+    // stays polled until the CDC service tells its poller about the split, which is when its
+    // children can take over. A new master leader starts from the current tablets of the polled
+    // tables, which are persisted with the stream. See UpdateCdcTablePolledTablets.
+    CdcTablePolledTablets polled_tablets;
+    // The garbage collection bound last sent, and the CDC table it was sent to. See
+    // SendCdcTableGcBound.
+    TableId gc_bound_table_id;
+    HybridTime gc_bound_sent;
+    CoarseTimePoint gc_bound_sent_at;
 
-  // What this class keeps for an internal stream without slots in the current leader term.
-  struct InactiveStreamState {
-    // Of the CDC table of the database, once the stream has a CDC table garbage collection bound.
-    TableId cdc_table_id;
+    // Below: only while the database has no slots. The CDC table that gets the garbage collection
+    // bound, found by its name.
+    TableId unpolled_cdc_table_id;
     // Whether the stream has had no slot entry in cdc_state since it was last deactivated.
     bool slot_entry_deleted = false;
   };
 
-  // Recomputes the registry of tablets that the CDC table pollers on the tservers poll. A
-  // database whose id is slot_creation_namespace_id has a slot that is being created, which is
-  // not among its slots yet.
-  Status RefreshCdcTableRegistry(const LeaderEpoch& epoch)
-      EXCLUDES(cdc_table_mutex_, cdc_table_registry_mutex_);
-  Status DoRefreshCdcTableRegistry(
-      const LeaderEpoch& epoch, const NamespaceId* slot_creation_namespace_id = nullptr)
-      REQUIRES(cdc_table_mutex_) EXCLUDES(cdc_table_registry_mutex_);
+  struct Database {
+    std::timed_mutex mutex;
+    // Guarded by mutex. Only reached through a CdcTableLock.
+    DatabaseState state;
+  };
 
-  // Brings one internal stream up to date with the slots of its database, and adds its entry to
-  // the registry and its CDC table garbage collection bound to gc_bounds if it has them. No bound
-  // is computed while a slot of the database is being created.
+  // The last refresh of a registry entry, if it failed.
+  struct RefreshFailure {
+    NamespaceId namespace_id;
+    Status error;
+    MonoTime since;
+    int failures_in_a_row = 0;
+    // See CdcTableDatabaseHealth::kHeld.
+    bool cdc_table_is_wrong = false;
+  };
+
+  // nullopt if the lock is not free.
+  std::optional<CdcTableLock> TryLockDatabase(
+      const NamespaceId& namespace_id, const LeaderEpoch& epoch)
+      EXCLUDES(cdc_table_databases_mutex_);
+
+  std::shared_ptr<Database> GetDatabase(const NamespaceId& namespace_id)
+      EXCLUDES(cdc_table_databases_mutex_);
+
+  // Starts the state over if it is from an earlier leader term.
+  static CdcTableLock MakeLock(
+      const NamespaceId& namespace_id, std::shared_ptr<Database> database,
+      std::unique_lock<std::timed_mutex> lock, const LeaderEpoch& epoch);
+
+  // The internal stream of the locked database, or nullptr. Starts the state over if it is about
+  // another one.
+  CDCStreamInfoPtr FindInternalStream(const CdcTableLock& lock);
+
+  // A pass of the CDC bg task: refreshes every database that is not locked by another thread. One
+  // that is locked, or that fails, is left to the next pass.
+  void RefreshCdcTableRegistry(const LeaderEpoch& epoch)
+      EXCLUDES(cdc_table_databases_mutex_, cdc_table_registry_mutex_);
+
+  // Starts the registry of this leader term, if that is yet to be done: without the entry of any
+  // database, and with the persisted CDC safe times. Every other change to the registry comes after
+  // it.
+  void StartCdcTableRegistry(const LeaderEpoch& epoch) EXCLUDES(cdc_table_registry_mutex_);
+
+  // Brings the registry entry of the locked database up to date and publishes it, and then brings
+  // the rest in line with its slots. With slot_is_being_created, a slot is being created that is
+  // not among the slots yet, and only the first part is done.
+  //
+  // Returns whether the first part worked. If it did not, the entry stays what it was. No change
+  // below the CDC safe time is missed for that:
+  // - A table that enters a scope holds the safe time of the sys catalog poller below that time
+  //   until its tablets are in the entry, see ProcessSysCatalogChanges.
+  // - The creation of a slot fails.
+  // - A tablet that was split stays in the entry, and its safe time does not get past the split.
+  // - A table that left its last scope stays polled, which can only hold the CDC safe time back.
+  // A failure of the second part is logged, and the next pass tries again.
+  Status RefreshDatabase(
+      const CdcTableLock& lock, bool slot_is_being_created, const LeaderEpoch& epoch)
+      EXCLUDES(cdc_table_registry_mutex_);
+
+  // The first part of RefreshDatabase. It goes by what is persisted with the stream, without reads
+  // of the catalog as of an earlier time and without RPCs to tablets, so that little can fail it.
+  Status RefreshRegistryEntry(
+      const CDCStreamInfoPtr& stream, DatabaseState& state, const LeaderEpoch& epoch)
+      EXCLUDES(cdc_table_registry_mutex_);
+  Status DoRefreshRegistryEntry(
+      const CDCStreamInfoPtr& stream, DatabaseState& state, const LeaderEpoch& epoch,
+      bool* cdc_table_is_wrong) EXCLUDES(cdc_table_registry_mutex_);
+
+  // Brings the polled tables in line with the slots of the database. Returns whether they changed.
+  Result<bool> ReconcilePolledTables(
+      const CDCStreamInfoPtr& stream, const std::vector<SlotScope>& slots, DatabaseState& state,
+      const LeaderEpoch& epoch);
+
+  // The rest of RefreshDatabase: the slot entry of the stream, the garbage collection bound of the
+  // CDC table, and the tables and the history that are no longer needed.
   //
   // The bound is a time that no slot of the database reads a change from before, now or later:
   // - With slots, the restart time of the stream's slot entry. A slot's restart time never moves
@@ -267,16 +408,44 @@ class CdcsdkManager : public CdcsdkManagerIf {
   //   and a slot that is created starts after it.
   // - Without slots, cdc_table_gc_time of the stream, see DeactivateInternalStream. The first slot
   //   that is created later starts after it, see ActivateInternalStream.
-  Status RefreshInternalStream(
-      const CDCStreamInfoPtr& stream, bool slot_is_being_created,
-      const CdcTableSplitReports& split_reports, const LeaderEpoch& epoch,
-      cdc::CdcTablePollerRegistryPB* registry, CdcTableGcBounds* gc_bounds)
-      REQUIRES(cdc_table_mutex_);
+  Status MaintainInternalStream(
+      const CDCStreamInfoPtr& stream, const std::vector<SlotScope>& slots, DatabaseState& state,
+      const LeaderEpoch& epoch);
 
-  // Sends each CDC table's tablets its bound when it has risen by cdc_table_gc_interval_ms since
-  // it was last sent in this leader term, or when that was kCdcTableGcResendInterval ago.
-  void SendCdcTableGcBounds(const CdcTableGcBounds& gc_bounds, const LeaderEpoch& epoch)
-      REQUIRES(cdc_table_mutex_);
+  // Sends the garbage collection bound of a database without slots, if it has one.
+  void SendCdcTableGcBoundWithoutSlots(
+      const CDCStreamInfoPtr& stream, DatabaseState& state, const LeaderEpoch& epoch);
+
+  // Sends the tablets of the CDC table of the database its bound when it has risen by
+  // cdc_table_gc_interval_ms since it was last sent in this leader term, or when that was
+  // kCdcTableGcResendInterval ago.
+  void SendCdcTableGcBound(
+      const TableId& cdc_table_id, HybridTime gc_time, DatabaseState& state,
+      const LeaderEpoch& epoch);
+
+  // Puts the entry in the registry in place of the one of the same stream.
+  void PublishRegistryEntry(cdc::CdcTableStreamEntryPB entry, const LeaderEpoch& epoch)
+      EXCLUDES(cdc_table_registry_mutex_);
+
+  // The stream is no longer polled.
+  void RemoveRegistryEntry(const xrepl::StreamId& stream_id, const LeaderEpoch& epoch)
+      EXCLUDES(cdc_table_registry_mutex_);
+
+  // Records how RefreshRegistryEntry went for a stream that is polled.
+  void RecordRefreshResult(
+      const CDCStreamInfo& stream, const Status& status, bool cdc_table_is_wrong,
+      const LeaderEpoch& epoch) EXCLUDES(cdc_table_registry_mutex_);
+
+  // The entry of the stream in the registry, or nullptr.
+  const cdc::CdcTableStreamEntryPB* FindRegistryEntryUnlocked(
+      const xrepl::StreamId& stream_id) const REQUIRES(cdc_table_registry_mutex_);
+
+  // To be called after a change to the registry: gives it a new version.
+  void RegistryChangedUnlocked(int64_t leader_term) REQUIRES(cdc_table_registry_mutex_);
+
+  // Has another tserver poll the sys catalog tablet for each stream whose poller should move, see
+  // CdcTableSysCatalogPollers. Not for a database that is held: nothing waits on its poller.
+  void MoveSysCatalogPollers(const LeaderEpoch& epoch) EXCLUDES(cdc_table_registry_mutex_);
 
   // The version of a new non-empty registry, see cdc_table_registry_last_version_.
   uint64_t NextCdcTableRegistryVersion(int64_t leader_term)
@@ -290,21 +459,16 @@ class CdcsdkManager : public CdcsdkManagerIf {
       const xrepl::StreamId& stream_id, const CdcTablePolledTablesPB& polled_tables,
       const CdcTableSplitReports& split_reports, CdcTablePolledTablets* polled);
 
-  // The CDC table of the database of the stream. Looked up once per stream, see
-  // InternalStreamState::cdc_table_id: it goes through every table.
+  // The CDC table of the database of the stream, by its name. Goes through every table, so it is
+  // done for the first slot only: see SysCDCStreamEntryPB::cdc_table_id.
   Result<TableId> FindCdcTableId(const CDCStreamInfo& stream);
 
-  bool HoldsInternalStreamsLock(const CdcTableLock& lock) const {
-    return lock.owns_lock() && lock.mutex() == &cdc_table_mutex_;
-  }
+  // Whether the table with this id is still the one that a walsender finds by the name of the CDC
+  // table.
+  Status CheckCdcTable(const TableId& cdc_table_id);
 
-  Status PrepareReplicationSlotUnlocked(
-      const NamespaceId& namespace_id, const std::optional<std::vector<TableId>>& scope_table_ids,
-      rpc::RpcContext* rpc, const LeaderEpoch& epoch) REQUIRES(cdc_table_mutex_);
-
-  // For every database that does not have its internal stream yet: nothing creates the stream when
-  // the database is created. PrepareReplicationSlot does, if a slot is created before this has run.
-  void CreateMissingInternalStreams(const LeaderEpoch& epoch) REQUIRES(cdc_table_mutex_);
+  // Below, a function that takes an internal stream and changes it, or that takes a DatabaseState,
+  // is called with the lock of the database held.
 
   // In the order of their ids, so that every pass takes them in the same order.
   std::vector<CDCStreamInfoPtr> GetInternalStreams() const;
@@ -314,20 +478,19 @@ class CdcsdkManager : public CdcsdkManagerIf {
 
   // The first slot of a database: the stream gets the catalog tables with its barrier on the sys
   // catalog tablet, and is polled from here on.
-  Status ActivateInternalStream(const CDCStreamInfoPtr& stream, const LeaderEpoch& epoch)
-      REQUIRES(cdc_table_mutex_);
+  Status ActivateInternalStream(
+      const CDCStreamInfoPtr& stream, DatabaseState& state, const LeaderEpoch& epoch);
 
   // No slot is left: nothing of the stream is polled, and it gives up its tables and its slot
   // entry. Before the slot entry goes, cdc_table_gc_time of the stream is raised to now: from then
   // on, no slot of the database reads a change that committed before it.
-  Status DeactivateInternalStream(const CDCStreamInfoPtr& stream, const LeaderEpoch& epoch)
-      REQUIRES(cdc_table_mutex_);
+  Status DeactivateInternalStream(
+      const CDCStreamInfoPtr& stream, DatabaseState& state, const LeaderEpoch& epoch);
 
   // Keeps cdcsdk_ysql_include_new_tables of the stream true while the scope of some slot is every
   // table, so that a table gets its barriers when its tablets are created.
   Status SetIncludeNewTables(
-      const CDCStreamInfoPtr& stream, bool include_new_tables, const LeaderEpoch& epoch)
-      REQUIRES(cdc_table_mutex_);
+      const CDCStreamInfoPtr& stream, bool include_new_tables, const LeaderEpoch& epoch);
 
   // Makes the stream have the tables that it does not have yet, with their retention barriers.
   // A table that enters a scope is expected to be in the stream by then, see the class comment.
@@ -335,15 +498,13 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // barriers were set here are lost.
   Status EnsureTablesInInternalStream(
       const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids,
-      bool expected_in_stream, rpc::RpcContext* rpc, const LeaderEpoch& epoch)
-      REQUIRES(cdc_table_mutex_);
+      bool expected_in_stream, rpc::RpcContext* rpc, const LeaderEpoch& epoch);
 
   // Takes out of the stream the tables that are in no scope, and whose changes up to the time
   // they left their last scope are in the CDC table.
   Status ReleaseUnneededTables(
       const CDCStreamInfoPtr& stream, const std::vector<SlotScope>& slots,
-      const CdcTablePolledTablesPB& polled_tables, const LeaderEpoch& epoch)
-      REQUIRES(cdc_table_mutex_);
+      const CdcTablePolledTablesPB& polled_tables, DatabaseState& state, const LeaderEpoch& epoch);
 
   // The tables that are in the scope of at least one of the slots, going by the catalog of the
   // database as of the given time. A slot that starts after that time is taken as of the time it
@@ -372,14 +533,13 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // applied up to when the slots have changed. Returns whether they changed.
   Result<bool> UpdatePolledTablesAsOf(
       const CDCStreamInfoPtr& stream, const std::vector<SlotScope>& slots, HybridTime time,
-      const LeaderEpoch& epoch, CdcTablePolledTablesPB* polled_tables)
-      REQUIRES(cdc_table_mutex_);
+      const LeaderEpoch& epoch, CdcTablePolledTablesPB* polled_tables);
 
   // The part of ProcessSysCatalogChanges for a response with changes to the catalog that the
   // tables in scope follow from, which committed at commit_times.
   Status ApplyCatalogChanges(
       const CDCStreamInfoPtr& stream, const std::set<uint64_t>& commit_times,
-      const LeaderEpoch& epoch) EXCLUDES(cdc_table_mutex_, cdc_table_registry_mutex_);
+      CoarseTimePoint deadline, const LeaderEpoch& epoch) EXCLUDES(cdc_table_registry_mutex_);
 
   // The entry of cdc_table_catalog_safe_times_ for the stream, or kMin if it has none in this
   // leader term.
@@ -396,8 +556,7 @@ class CdcsdkManager : public CdcsdkManagerIf {
   void ComputeCdcSafeTimes(const LeaderEpoch& epoch) EXCLUDES(cdc_table_registry_mutex_);
 
   // Computes the CDC safe times from the reports of the tservers, see CdcTableSafeTimeTracker.
-  // Also run by the heartbeats: a pass of the CDC bg task can take long, and the CDC safe time
-  // must keep moving meanwhile.
+  // Also run by the heartbeats, which bring the reports.
   void UpdateCdcSafeTimesUnlocked(int64_t leader_term) REQUIRES(cdc_table_registry_mutex_);
 
   // Every cdc_table_safe_time_persist_interval_secs.
@@ -409,11 +568,11 @@ class CdcsdkManager : public CdcsdkManagerIf {
 
   Status PersistPolledTables(
       const CDCStreamInfoPtr& stream, const CdcTablePolledTablesPB& polled_tables,
-      const LeaderEpoch& epoch) REQUIRES(cdc_table_mutex_);
+      const LeaderEpoch& epoch, const std::optional<TableId>& cdc_table_id = std::nullopt);
 
   Status DoAddTablesToInternalStream(
       const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids, rpc::RpcContext* rpc,
-      const LeaderEpoch& epoch, UseAlterTableThrottler use_throttler) REQUIRES(cdc_table_mutex_);
+      const LeaderEpoch& epoch, UseAlterTableThrottler use_throttler);
 
   // Gives each polled table the replica identity that its relation has in pg_class as of the
   // given time: the first one of a table that has none yet, and another one from that time on
@@ -438,30 +597,28 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // ReconcileHistoryRetention.
   Result<HybridTime> PersistHistoryDecision(
       const CDCStreamInfoPtr& stream, const std::vector<TableId>& requiring_table_ids,
-      const std::vector<TableId>& releasing_table_ids, const LeaderEpoch& epoch)
-      REQUIRES(cdc_table_mutex_);
+      const std::vector<TableId>& releasing_table_ids, const LeaderEpoch& epoch);
 
   // For a decision that tells all of table_ids the same.
   Result<HybridTime> PersistHistoryDecision(
       const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids, bool required,
-      const LeaderEpoch& epoch) REQUIRES(cdc_table_mutex_);
+      const LeaderEpoch& epoch);
   Status FinishHistoryDecision(
       const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids, bool required,
-      const LeaderEpoch& epoch) REQUIRES(cdc_table_mutex_);
+      const LeaderEpoch& epoch);
 
   // The tablets of required_table_ids have been told to keep their history. Those of
   // removed_table_ids have been told not to, or have nothing to be told any more.
   Status FinishHistoryDecision(
       const CDCStreamInfoPtr& stream, const std::vector<TableId>& required_table_ids,
-      const std::vector<TableId>& removed_table_ids, const LeaderEpoch& epoch)
-      REQUIRES(cdc_table_mutex_);
+      const std::vector<TableId>& removed_table_ids, const LeaderEpoch& epoch);
 
   // Tells the tablets of tables that have their rows in cdc_state whether to keep their history,
   // and waits for all of them. A tablet then keeps its history from the time it is told, which
   // is why this is done before the replica identity that needs it can commit.
   Status SetHistoryRetention(
       const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids, bool required,
-      rpc::RpcContext* rpc, const LeaderEpoch& epoch) REQUIRES(cdc_table_mutex_);
+      rpc::RpcContext* rpc, const LeaderEpoch& epoch);
 
   // The lowest of the safe times in the rows in cdc_state of the polled tablets of the table: a
   // poller that starts on one of them asks for the changes that commit after the time in its
@@ -481,39 +638,17 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // - Has the history of a table kept if one of its replica identities takes before images and
   //   nothing has asked for it, which is too late for the changes since.
   Status ReconcileHistoryRetention(
-      const CDCStreamInfoPtr& stream, const CdcTablePolledTablets& polled,
-      CdcTablePolledTablesPB* polled_tables, const LeaderEpoch& epoch)
-      REQUIRES(cdc_table_mutex_);
+      const CDCStreamInfoPtr& stream, CdcTablePolledTablesPB* polled_tables, DatabaseState& state,
+      const LeaderEpoch& epoch);
 
   Master& master_;
   CatalogManager& catalog_manager_;
   SysCatalogTable& sys_catalog_;
 
-  // Held for a whole pass over the streams by the CDC bg task, by the CDC service when it has read
-  // a change to the catalog, while a replication slot is created, and while a DDL adds tables to
-  // an internal stream. Sys catalog reads and writes and RPCs to tablets are done under it, so it
-  // must not be taken with CatalogManager::mutex_ or a catalog entity lock held.
-  std::mutex cdc_table_mutex_;
-
-  // Not persisted, and not derived from the tables' current tablets on every pass: a split tablet
-  // stays polled until the CDC service tells its poller about the split, which is when its
-  // children can take over. A new master leader starts from the current tablets of the polled
-  // tables, which are persisted with the stream. See UpdateCdcTablePolledTablets.
-  std::unordered_map<xrepl::StreamId, CdcTablePolledTablets> cdc_table_polled_tablets_
-      GUARDED_BY(cdc_table_mutex_);
-  std::unordered_map<xrepl::StreamId, InternalStreamState> internal_stream_states_
-      GUARDED_BY(cdc_table_mutex_);
-  std::unordered_map<xrepl::StreamId, InactiveStreamState> inactive_stream_states_
-      GUARDED_BY(cdc_table_mutex_);
-  // The bound last sent to the tablets of each CDC table, and when, see SendCdcTableGcBounds.
-  struct SentCdcTableGcBound {
-    HybridTime bound;
-    CoarseTimePoint time;
-  };
-  std::unordered_map<TableId, SentCdcTableGcBound> cdc_table_gc_bounds_sent_
-      GUARDED_BY(cdc_table_mutex_);
-  // The leader term that the maps above are from.
-  int64_t cdc_table_polled_tablets_leader_term_ GUARDED_BY(cdc_table_mutex_) = -1;
+  std::mutex cdc_table_databases_mutex_;
+  // Every one that was locked and still exists.
+  std::unordered_map<NamespaceId, std::shared_ptr<Database>> cdc_table_databases_
+      GUARDED_BY(cdc_table_databases_mutex_);
 
   // By database, a time that the changes to the catalog of every DDL that added tables to a
   // publication and that the master is done with committed before, if they committed. Only what
@@ -522,8 +657,9 @@ class CdcsdkManager : public CdcsdkManagerIf {
   std::unordered_map<NamespaceId, HybridTime> last_publication_ddl_times_
       GUARDED_BY(publication_ddl_times_mutex_);
 
-  mutable std::mutex cdc_table_registry_mutex_ ACQUIRED_AFTER(cdc_table_mutex_);
-  // Not persisted: a new master leader recomputes it.
+  // Taken after the lock of a database, if both are.
+  mutable std::mutex cdc_table_registry_mutex_;
+  // Not persisted: a new master leader recomputes it, one database at a time.
   // TODO: send each tserver only the entries relevant to it instead of the full registry.
   cdc::CdcTablePollerRegistryPB cdc_table_registry_ GUARDED_BY(cdc_table_registry_mutex_);
   // The version of the last non-empty registry that this master computed: its leader term in the
@@ -533,22 +669,31 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // Raft gives a term one leader, and the count only grows within a term. A wall clock version
   // could repeat after the clock steps back.
   uint64_t cdc_table_registry_last_version_ GUARDED_BY(cdc_table_registry_mutex_) = 0;
-  // The leader term in which cdc_table_registry_ was last computed.
+  // The leader term that cdc_table_registry_ is from, see StartCdcTableRegistry.
   std::optional<int64_t> cdc_table_registry_leader_term_ GUARDED_BY(cdc_table_registry_mutex_);
-  // From the heartbeats since the last pass of the CDC bg task. The tservers repeat their reports,
-  // so nothing is lost by dropping the ones that a pass could not use.
-  CdcTableSplitReports cdc_table_split_reports_ GUARDED_BY(cdc_table_registry_mutex_);
+  // The internal streams that are polled, with their databases: those with an entry in the
+  // registry, and its unloaded_stream_ids.
+  std::map<xrepl::StreamId, NamespaceId> cdc_table_polled_streams_
+      GUARDED_BY(cdc_table_registry_mutex_);
+  // The databases whose last refresh failed, by internal stream.
+  std::unordered_map<xrepl::StreamId, RefreshFailure> cdc_table_refresh_failures_
+      GUARDED_BY(cdc_table_registry_mutex_);
+  // By stream, from the heartbeats since the last refresh of its database. The tservers repeat
+  // their reports, so nothing is lost by dropping the ones that a refresh could not use.
+  std::unordered_map<xrepl::StreamId, CdcTableSplitReports> cdc_table_split_reports_
+      GUARDED_BY(cdc_table_registry_mutex_);
   // By internal stream, the time that the catalog changes of its database have been applied to
   // the polled tables and to cdc_table_registry_ up to, in the leader term of the registry. Set
   // after the registry has them, from the safe times of the responses that
-  // ProcessSysCatalogChanges was called with. Not under cdc_table_mutex_: see there.
+  // ProcessSysCatalogChanges was called with. Not under the lock of the database: see there.
   std::unordered_map<xrepl::StreamId, HybridTime> cdc_table_catalog_safe_times_
       GUARDED_BY(cdc_table_registry_mutex_);
+  CdcTableSysCatalogPollers cdc_table_sys_catalog_pollers_ GUARDED_BY(cdc_table_registry_mutex_);
   CdcTableSafeTimeTracker cdc_table_safe_time_tracker_ GUARDED_BY(cdc_table_registry_mutex_);
   // The leader term of the heartbeats that cdc_table_safe_time_tracker_ has the reports of.
   std::optional<int64_t> cdc_table_safe_time_tracker_leader_term_
       GUARDED_BY(cdc_table_registry_mutex_);
-  // By internal stream in the registry, the CDC safe time of its database. Starts from the
+  // By internal stream that is polled, the CDC safe time of its database. Starts from the
   // persisted times in each leader term, and only moves forward in it.
   std::unordered_map<xrepl::StreamId, HybridTime> cdc_safe_times_
       GUARDED_BY(cdc_table_registry_mutex_);
@@ -557,8 +702,10 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // reported the CDC safe times it hands out, which cdc_safe_times_ are then raised to: a tserver
   // that restarted gets none lower than it handed out before, as long as another one has it.
   std::optional<int64_t> cdc_safe_times_sent_leader_term_ GUARDED_BY(cdc_table_registry_mutex_);
-  // Only used by the CDC bg task.
+  // Only used by RunSafeTimeTask.
   MonoTime cdc_safe_times_persisted_at_;
+
+  scoped_refptr<Counter> metric_refresh_failures_;
 };
 
 }  // namespace yb::master

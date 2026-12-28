@@ -216,14 +216,19 @@ message CdcTableStreamEntryPB {
   repeated CdcTableTabletStartPB tablet_starts = 7;
   // One for each of published_table_ids.
   repeated CdcTablePolledTableInfoPB polled_tables = 8;
+  // The sys catalog tablet has no leader on a tserver, so the master picks the tserver that polls
+  // it for this stream.
+  string sys_catalog_poller_ts_uuid = 9;
 }
 
 // Sent by the master to the tservers in the heartbeat response.
 message CdcTablePollerRegistryPB {
   uint64 version = 1;
   repeated CdcTableStreamEntryPB streams = 2;
-  // The sys catalog tablet has no leader on a tserver, so the master picks the tserver polling it.
-  string sys_catalog_poller_ts_uuid = 3;
+  reserved 3;
+  // The streams that are polled, and whose entry this master leader has not been able to compute
+  // yet. A tserver keeps the entry it has for them.
+  repeated string unloaded_stream_ids = 4;
 }
 
 // NOTE: Deprecated

@@ -106,9 +106,15 @@ class MasterCDCServiceContextImpl : public cdc::CDCServiceContext {
   }
 
   Status ProcessCdcTableSysCatalogChanges(
-      const xrepl::StreamId& stream_id, const cdc::GetChangesResponsePB& resp) override {
+      const xrepl::StreamId& stream_id, const cdc::GetChangesResponsePB& resp,
+      CoarseTimePoint deadline) override {
     return master_.catalog_manager_impl()->GetCdcsdkManagerImpl().ProcessSysCatalogChanges(
-        stream_id, resp);
+        stream_id, resp, deadline);
+  }
+
+  void CdcTableSysCatalogPolled(
+      const xrepl::StreamId& stream_id, const std::string& ts_uuid) override {
+    master_.catalog_manager_impl()->GetCdcsdkManagerImpl().SysCatalogPolled(stream_id, ts_uuid);
   }
 
  private:

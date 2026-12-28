@@ -2482,7 +2482,8 @@ Status CatalogManager::AlterPublicationModifyTables(
   // With a CDC table, the tables go to the internal stream of the database, which CdcsdkManager
   // also takes tables out of. From the record of this DDL being registered until its tables are
   // in the stream, it must not find a table of this DDL in the stream and take it out.
-  const auto cdc_table_lock = cdcsdk_manager_->LockInternalStreams();
+  const auto cdc_table_lock = VERIFY_RESULT(
+      cdcsdk_manager_->LockDatabase(namespace_id, rpc->GetClientDeadline(), epoch));
 
   bool ddl_state_persisted = false;
   auto se_abort = CancelableScopeExit([this, &ddl_state, &ddl_state_persisted, &epoch] {

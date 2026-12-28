@@ -2445,12 +2445,7 @@ TEST_F(CDCSDKCdcTableScopeTest, PublicationAddTableWhileTserverIsDown) {
   const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
 
   // The one that polls the sys catalog tablet, unless that is the one that runs postgres.
-  const auto sys_catalog_poller = ASSERT_RESULT(test_cluster()
-                                                    ->mini_master()
-                                                    ->catalog_manager_impl()
-                                                    .GetCdcsdkManagerImpl()
-                                                    .GetCdcTableRegistry())
-                                      .sys_catalog_poller_ts_uuid();
+  const auto sys_catalog_poller = ASSERT_RESULT(SysCatalogPollerUuid());
   auto tserver_index = RestartableTservers().front();
   bool polls_sys_catalog = false;
   for (const auto index : RestartableTservers()) {
@@ -4046,10 +4041,10 @@ TEST_F(CDCSDKCdcTableScopeTest, ChangesAreNotPolledPastCatalogChanges) {
   ASSERT_EQ(ASSERT_RESULT(ImagesInOrder(conn, t1.filter)), "I -/- a/x; U a/x b/x");
 }
 
-// A pass of the CDC bg task holds the lock on the internal streams for as long as it takes, sys
-// catalog writes and RPCs to tablets included. While the catalog does not change, the poller of
-// the sys catalog tablet is not held up by it: the changes keep getting to the CDC table, and the
-// CDC safe time keeps moving.
+// A pass of the CDC bg task holds the lock of a database for as long as it refreshes it, sys
+// catalog writes and RPCs to tablets included. While the catalog does not change, the poller of the
+// sys catalog tablet is not held up by it: the changes keep getting to the CDC table, and the CDC
+// safe time keeps moving.
 TEST_F(CDCSDKCdcTableScopeTest, CatalogSafeTimeMovesDuringBgTaskPass) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = true;
   ASSERT_OK(SetUpCluster());
@@ -4063,7 +4058,10 @@ TEST_F(CDCSDKCdcTableScopeTest, CatalogSafeTimeMovesDuringBgTaskPass) {
   std::atomic<bool> pass_held{false};
   std::atomic<bool> continue_pass{false};
   SyncPointScope sync_point;
-  sync_point->SetCallBack("CdcsdkManager::RefreshCdcTableRegistry::Locked", [&](void*) {
+  sync_point->SetCallBack("CdcsdkManager::RefreshDatabase::Locked", [&](void* namespace_id) {
+    if (*static_cast<NamespaceId*>(namespace_id) != GetPgsqlNamespaceId(database_oid)) {
+      return;
+    }
     pass_held = true;
     while (!continue_pass) {
       SleepFor(10ms);

@@ -171,6 +171,7 @@ class CdcTablePoller : public XClusterPoller {
   // with backoff until the read succeeds.
   void ReadStartingPoint() EXCLUDES(data_mutex_);
 
+  const std::string ts_uuid_;
   cdc::CDCStateTable& cdc_state_table_;
 
   const std::string stream_id_str_;

@@ -1635,6 +1635,13 @@ bool CDCServiceImpl::IsReplicationPausedForStream(const std::string& stream_id) 
 void CDCServiceImpl::GetChanges(
     const GetChangesRequestPB* req, GetChangesResponsePB* resp, RpcContext context) {
   const auto start_time = MonoTime::Now();
+  if (req->cdc_table_options().has_sys_catalog_poller_ts_uuid()) {
+    if (const auto poller_stream_id = xrepl::StreamId::FromString(req->stream_id());
+        poller_stream_id.ok()) {
+      context_->CdcTableSysCatalogPolled(
+          *poller_stream_id, req->cdc_table_options().sys_catalog_poller_ts_uuid());
+    }
+  }
   RPC_CHECK_AND_RETURN_ERROR(
       get_changes_rpc_sem_.TryAcquire(), STATUS(LeaderNotReadyToServe, "Not ready to serve"),
       resp->mutable_error(), CDCErrorPB::LEADER_NOT_READY, context);
@@ -2040,8 +2047,8 @@ void CDCServiceImpl::GetChanges(
     // Before the caller gets the response: see CdcsdkManager::ProcessSysCatalogChanges for why
     // the order matters. If this fails, the caller asks for the same changes again.
     RPC_STATUS_RETURN_ERROR(
-        context_->ProcessCdcTableSysCatalogChanges(stream_id, *resp), resp->mutable_error(),
-        CDCErrorPB::INTERNAL_ERROR, context);
+        context_->ProcessCdcTableSysCatalogChanges(stream_id, *resp, deadline),
+        resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
   }
 
   // Store information about the last server read & remote client ACK.

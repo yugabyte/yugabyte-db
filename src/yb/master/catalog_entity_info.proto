@@ -889,6 +889,11 @@ message SysCDCStreamEntryPB {
   // cdc_table_safe_time_persist_interval_secs. A new master leader hands it out until it has
   // computed a later one.
   optional fixed64 cdc_table_safe_time = 33;
+  // Of an internal stream, set with cdc_table_polled_tables: the DocDB table that the changes are
+  // written to. Looked up by its name when the first replication slot is created. A table that
+  // takes the name later does not have the changes, so the database is held then: see
+  // CdcTableDatabaseHealth.
+  optional bytes cdc_table_id = 35;
 }
 
 // A table of an internal stream whose tablets keep their history for before images.

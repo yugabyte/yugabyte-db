@@ -61,9 +61,15 @@ class CDCServiceContext {
   // publications in it, see master::CdcsdkManager::ProcessSysCatalogChanges. A failure fails the
   // GetChanges call.
   virtual Status ProcessCdcTableSysCatalogChanges(
-      const xrepl::StreamId& stream_id, const GetChangesResponsePB& resp) {
+      const xrepl::StreamId& stream_id, const GetChangesResponsePB& resp,
+      CoarseTimePoint deadline) {
     return Status::OK();
   }
+
+  // Called when a CDC table poller on the tserver asks for changes of the sys catalog tablet,
+  // before anything can fail the request. See master::CdcsdkManager::SysCatalogPolled.
+  virtual void CdcTableSysCatalogPolled(
+      const xrepl::StreamId& stream_id, const std::string& ts_uuid) {}
 
 #ifdef __linux__
   // Returns the system-high cgroup for moving latency-sensitive threads into.
