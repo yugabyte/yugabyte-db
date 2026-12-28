@@ -117,7 +117,8 @@ public class AwsEARServiceUtilTest extends FakeDBApplication {
     KmsException accessDenied =
         (KmsException)
             KmsException.builder()
-                .awsErrorDetails(AwsErrorDetails.builder().errorCode("AccessDeniedException").build())
+                .awsErrorDetails(
+                    AwsErrorDetails.builder().errorCode("AccessDeniedException").build())
                 .statusCode(400)
                 .build();
     when(client.describeKey(any(DescribeKeyRequest.class))).thenThrow(accessDenied);
@@ -129,7 +130,8 @@ public class AwsEARServiceUtilTest extends FakeDBApplication {
       AwsEARServiceUtil.validateKeyIsUsable(authConfig, CMK_ID, false);
       // On refresh it does, as before.
       assertThrows(
-          KmsException.class, () -> AwsEARServiceUtil.validateKeyIsUsable(authConfig, CMK_ID, true));
+          KmsException.class,
+          () -> AwsEARServiceUtil.validateKeyIsUsable(authConfig, CMK_ID, true));
     }
   }
 

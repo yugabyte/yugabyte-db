@@ -205,8 +205,8 @@ public class EncryptionAtRestManager {
   }
 
   /**
-   * Throws a PlatformServiceException with a user-facing message if the master key of the given
-   * KMS config cannot be used to create a universe key, for example an AWS key pending deletion.
+   * Throws a PlatformServiceException with a user-facing message if the master key of the given KMS
+   * config cannot be used to create a universe key, for example an AWS key pending deletion.
    */
   public void validateKmsKeyIsUsable(UUID configUUID) {
     KmsConfig kmsConfig = KmsConfig.getOrBadRequest(configUUID);
