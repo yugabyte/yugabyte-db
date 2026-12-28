@@ -1904,7 +1904,23 @@ Result<CDCSDKStreamInfo> YBClient::GetCDCStream(
                                << " of replication slot " << replication_slot_name;
         continue;
       }
-      auto table_info = VERIFY_RESULT(GetYBTableInfoById(entry.first, true /* include_hidden */));
+
+      auto table_info_result = GetYBTableInfoById(entry.first, true /* include_hidden */);
+
+      if (!table_info_result.ok()) {
+        const auto& status = table_info_result.status();
+
+        if (status.IsNotFound() &&
+            master::MasterError(status) == master::MasterErrorPB::OBJECT_NOT_FOUND) {
+          LOG_WITH_FUNC(WARNING) << "Skipping replica identity of missing table " << entry.first
+                                 << " of replication slot " << replication_slot_name;
+          continue;
+        }
+
+        return status;
+      }
+
+      const auto& table_info = *table_info_result;
 
       const auto pg_table_id = table_info.pg_table_id;
       auto table_oid = VERIFY_RESULT(
