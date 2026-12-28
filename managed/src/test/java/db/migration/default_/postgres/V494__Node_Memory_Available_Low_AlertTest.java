@@ -30,7 +30,7 @@ import java.util.stream.Collectors;
 import org.apache.commons.io.IOUtils;
 import org.junit.Test;
 
-public class V491__Node_Memory_Available_Low_AlertTest extends FakeDBApplication {
+public class V494__Node_Memory_Available_Low_AlertTest extends FakeDBApplication {
 
   @Test
   public void testWarningAndSevereConfigurationWithDefinitionsOnVmUniversesOnly() throws Exception {
@@ -74,10 +74,10 @@ public class V491__Node_Memory_Available_Low_AlertTest extends FakeDBApplication
   private static void runMigration() throws Exception {
     String sql =
         IOUtils.toString(
-            V491__Node_Memory_Available_Low_AlertTest.class
+            V494__Node_Memory_Available_Low_AlertTest.class
                 .getClassLoader()
                 .getResourceAsStream(
-                    "db/migration/default_/postgres/V491__Node_Memory_Available_Low_Alert.sql"),
+                    "db/migration/default_/postgres/V494__Node_Memory_Available_Low_Alert.sql"),
             StandardCharsets.UTF_8);
     try (Connection connection = DB.getDefault().dataSource().getConnection();
         Statement statement = connection.createStatement()) {

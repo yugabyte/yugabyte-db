@@ -78,7 +78,7 @@ import org.apache.commons.lang3.StringUtils;
 @Slf4j
 public class AeonIntegrationService {
 
-  static final String METRICS_PATH = "/api/v1/otlp/metrics";
+  public static final String METRICS_PATH = "/api/v1/otlp/metrics";
 
   private final YbmServiceClient ybm;
   private final PerfAdvisorClient paClient;
@@ -121,8 +121,25 @@ public class AeonIntegrationService {
     this.clock = clock;
   }
 
-  /** What a user sets on an integration. A null service key on an edit keeps the stored one. */
-  public record Spec(String name, String ybmUrl, String ingestUrl, String serviceKey) {}
+  /**
+   * What a user sets on an integration. A null service key or scrape interval on an edit keeps the
+   * stored one.
+   */
+  public record Spec(
+      String name,
+      String ybmUrl,
+      String ingestUrl,
+      String serviceKey,
+      Integer metricsScrapeIntervalSec) {}
+
+  /**
+   * The range a scrape interval may take. Under 10 seconds the scrape of a large tserver can
+   * outlast it; over 5 minutes a sample falls out of Prometheus's lookback before the next one
+   * comes.
+   */
+  static final int MIN_METRICS_SCRAPE_INTERVAL_SEC = 10;
+
+  static final int MAX_METRICS_SCRAPE_INTERVAL_SEC = 300;
 
   /** Aeon integrations are part of connected mode, and share its flag. */
   public void checkEnabled(UUID customerUuid) {
@@ -627,6 +644,9 @@ public class AeonIntegrationService {
         .setMetricsEndpoint(ingest + METRICS_PATH)
         .setMetricsType(ExportMetricsType.otlphttp)
         .setMetricsAuth(auth)
+        // YugabyteDB Aeon's ingest endpoint presents a publicly trusted certificate for its name,
+        // so it is always verified.
+        .setVerifyTls(true)
         .setYbmAccountId(integration.getYbmAccountId().toString())
         .setYbmProjectId(integration.getYbmProjectId().toString())
         .setIncludeGlobalPaMetrics(false);
@@ -731,6 +751,9 @@ public class AeonIntegrationService {
     if (StringUtils.isNotBlank(spec.serviceKey())) {
       integration.setServiceKey(spec.serviceKey().trim());
     }
+    if (spec.metricsScrapeIntervalSec() != null) {
+      integration.setMetricsScrapeIntervalSec(spec.metricsScrapeIntervalSec());
+    }
     integration.setYbmAccountId(claims.accountId());
     integration.setYbmProjectId(claims.projectId());
     integration.setYbmIntegrationId(claims.integrationId());
@@ -749,6 +772,16 @@ public class AeonIntegrationService {
           "ingestUrl", "is required when the YugabyteDB Aeon URL is not a DNS name in a domain");
     }
     httpUrl(integration.getIngestUrl(), "ingestUrl");
+    int interval = integration.getMetricsScrapeIntervalSec();
+    if (interval < MIN_METRICS_SCRAPE_INTERVAL_SEC || interval > MAX_METRICS_SCRAPE_INTERVAL_SEC) {
+      throw fieldError(
+          "metricsScrapeIntervalSec",
+          "must be between "
+              + MIN_METRICS_SCRAPE_INTERVAL_SEC
+              + " and "
+              + MAX_METRICS_SCRAPE_INTERVAL_SEC
+              + " seconds");
+    }
     boolean nameTaken =
         AeonIntegration.createQuery()
             .eq("customerUUID", integration.getCustomerUUID())
