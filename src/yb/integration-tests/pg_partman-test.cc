@@ -138,7 +138,6 @@ class PgPartmanTestBase : public MiniClusterTestWithClient<ExternalMiniCluster> 
 
   virtual void ConfigureClusterFlags(ExternalMiniClusterOptions* opts) = 0;
 
-  // Whether the test runs in a colocated database instead of the default one.
   virtual bool UseColocatedDatabase() const { return false; }
 
   static void ConfigurePrerequisitesOffFlags(ExternalMiniClusterOptions* opts) {
@@ -206,7 +205,6 @@ class PgPartmanTest : public PgPartmanTestBase,
 };
 
 std::string TestModeName(const ::testing::TestParamInfo<PgPartmanTestMode>& info) {
-  // FlagOff, FlagOn, or Colocated.
   return ToString(info.param).substr(1);
 }
 
@@ -229,8 +227,6 @@ class PgPartmanNativeTest : public PgPartmanTestBase {
     return Status::OK();
   }
 
-  // Restarts the cluster in the legacy DDL mode, where DDLs take no table level locks and don't
-  // run in the enclosing transaction block, or back in the mode that ConfigureNativeFlags sets.
   Status RestartInDDLMode(bool use_legacy) {
     cluster_->Shutdown();
     for (auto* daemon : cluster_->daemons()) {
@@ -336,11 +332,6 @@ TEST_F(PgPartmanNativeTest, DisableAndReEnable) {
   }
 }
 
-// A colocated set registered on the native path, after table level locks and transactional DDL
-// are turned off. Without table level locks, a schema change of a colocated table aborts every
-// other transaction on the colocation tablet, so run_maintenance skips the set, and the functions
-// that create or drop its partitions fail before any DDL, which would commit at once. A
-// non-colocated set in the same database is still maintained.
 TEST_F(PgPartmanNativeTest, ColocatedSetInLegacyDDLMode) {
   constexpr auto kDatabase = "db1";
   ASSERT_OK(conn_->ExecuteFormat("CREATE DATABASE $0 WITH colocation = true", kDatabase));
@@ -406,9 +397,6 @@ TEST_F(PgPartmanNativeTest, ColocatedSetInLegacyDDLMode) {
   ASSERT_GT(ASSERT_RESULT(num_children("colocated")), colocated_children);
 }
 
-// A partition's colocation is fixed when it is created, so a template's colocation option must not
-// reach the partition's reloptions: ysql_dump writes them out, and a colocated table stored with
-// colocation = false fails to restore.
 TEST_F(PgPartmanNativeTest, TemplateColocationIsNotCopied) {
   constexpr auto kDatabase = "db1";
   ASSERT_OK(conn_->ExecuteFormat("CREATE DATABASE $0 WITH colocation = true", kDatabase));
@@ -675,12 +663,6 @@ TEST_P(PgPartmanTest, TestTimeHourlyNonSuperUser) {
 
 }
 
-// In a colocated database, a colocated parent needs the native path, and a colocation = false
-// parent works on both. Every partition, at every level, and every template gets its parent's
-// colocation. Colocated partitions would break a colocation = false parent: its default HASH
-// primary key can't be colocated, and without table level locks, a schema change of a colocated
-// table, such as ATTACH PARTITION or the template's ALTER OWNER, aborts every other transaction on
-// the colocation tablet. A transaction kept open on another colocated table checks the latter.
 TEST_P(PgPartmanTest, TestColocatedDatabase) {
   if (UseColocatedDatabase()) {
     GTEST_SKIP() << "The test makes its own colocated database, so this would repeat FlagOn";
@@ -691,6 +673,7 @@ TEST_P(PgPartmanTest, TestColocatedDatabase) {
   ASSERT_OK(CreatePartmanSchema(&conn));
   ASSERT_OK(CreatePgPartmanExtension(&conn));
 
+  // Stays open during the DDLs below, which must not abort it.
   auto other = ASSERT_RESULT(cluster_->ConnectToDB(kDatabase));
   ASSERT_OK(other.Execute("CREATE TABLE public.other (id int PRIMARY KEY)"));
   ASSERT_OK(other.Execute("BEGIN"));
@@ -712,7 +695,6 @@ TEST_P(PgPartmanTest, TestColocatedDatabase) {
         "ysql_yb_pg_partman_use_native_txn_ddl_and_locks");
   }
 
-  // A time based set, and an id based one sub-partitioned by time.
   ASSERT_OK(conn.Execute(
       "CREATE TABLE public.not_colocated (id int NOT NULL, created timestamptz NOT NULL, "
       "PRIMARY KEY (id, created)) PARTITION BY RANGE (created) WITH (colocation = false)"));
@@ -750,8 +732,6 @@ TEST_P(PgPartmanTest, TestColocatedDatabase) {
                 "WHERE t.is_colocated IS DISTINCT FROM p.is_colocated")),
             0);
 
-  // How many tables of a set, its parent and partitions at every level, are colocated, how many are
-  // partitioned, and how many there are.
   const auto set_tables = [&conn](const std::string& table) {
     return conn.FetchRow<int64_t, int64_t, int64_t>(Format(
         "WITH RECURSIVE tree(relid) AS (SELECT 'public.$0'::regclass::oid UNION ALL "
@@ -776,8 +756,6 @@ TEST_P(PgPartmanTest, TestColocatedDatabase) {
   ASSERT_EQ(colocated, 0);
 }
 
-// A colocated database on the native path, with ysql_yb_enable_colocated_tables_with_tablespaces
-// off, or on (its default).
 class PgPartmanColocatedTablespaceTest : public PgPartmanTestBase,
                                          public ::testing::WithParamInterface<bool> {
  protected:
@@ -789,9 +767,6 @@ class PgPartmanColocatedTablespaceTest : public PgPartmanTestBase,
   }
 };
 
-// Partitions are created in their parent's tablespace. With the flag on, a colocated parent and its
-// partitions share that tablespace's own tablegroup, so the tablespace's placement applies to them.
-// With it off, they stay in the default tablegroup, and the tablespace is only recorded.
 TEST_P(PgPartmanColocatedTablespaceTest, PartitionsFollowParentTablespace) {
   ASSERT_OK(conn_->Execute(
       "CREATE TABLESPACE ts1 WITH (replica_placement = '{\"num_replicas\": 1, "
@@ -804,13 +779,11 @@ TEST_P(PgPartmanColocatedTablespaceTest, PartitionsFollowParentTablespace) {
       "CREATE TABLE public.not_colocated (id int NOT NULL, created timestamptz NOT NULL, "
       "PRIMARY KEY (id, created)) PARTITION BY RANGE (created) WITH (colocation = false) "
       "TABLESPACE ts1"));
-  // Past the premade partitions, so that rows for it go to the default partition, and
-  // partition_data_time creates a partition for them.
+  // Past the premade partitions, so the rows land in the default partition.
   const auto [later, later_suffix] = ASSERT_RESULT((conn_->FetchRow<std::string, std::string>(
       "SELECT (now() + interval '10 days')::text, "
       "to_char(now() + interval '10 days', 'YYYY_MM_DD')")));
-  // A non-colocated default that already exists outside the parent's tablespace is moved there
-  // when create_parent attaches it.
+  // Created outside ts1, so create_parent has to move it there.
   ASSERT_OK(conn_->Execute(
       "CREATE TABLE public.not_colocated_default (LIKE public.not_colocated INCLUDING ALL) "
       "WITH (colocation = false)"));
@@ -819,8 +792,7 @@ TEST_P(PgPartmanColocatedTablespaceTest, PartitionsFollowParentTablespace) {
         "SELECT partman.create_parent('public.$0', 'created', 'native', 'daily', "
         "p_premake := 1)", table))));
   }
-  // A non-colocated child that already exists outside the parent's tablespace, say from a run
-  // that failed after creating it, is moved there when it is attached.
+  // Likewise for a partition that a failed run left behind.
   ASSERT_OK(conn_->ExecuteFormat(
       "CREATE TABLE public.not_colocated_p$0 (LIKE public.not_colocated INCLUDING ALL) "
       "WITH (colocation = false)", later_suffix));
@@ -832,8 +804,6 @@ TEST_P(PgPartmanColocatedTablespaceTest, PartitionsFollowParentTablespace) {
   }
   ASSERT_RESULT(conn_->Fetch("SELECT partman.run_maintenance()"));
 
-  // How many of a set's partitions, its default included, are outside ts1, are colocated, are in
-  // a tablegroup other than the parent's, and how many there are.
   const auto partitions = [this](const std::string& table) {
     return conn_->FetchRow<int64_t, int64_t, int64_t, int64_t>(Format(
         "SELECT count(*) FILTER (WHERE t.spcname IS DISTINCT FROM 'ts1'), "
@@ -860,6 +830,7 @@ TEST_P(PgPartmanColocatedTablespaceTest, PartitionsFollowParentTablespace) {
                   Format("SELECT count(*) FROM public.$0", table))),
               10);
   }
+  // With the flag off, the tablespace of a colocated table is recorded but not used.
   ASSERT_EQ(ASSERT_RESULT(conn_->FetchRow<std::string>(
                 "SELECT coalesce(t.spcname, '') "
                 "FROM yb_table_properties('public.colocated'::regclass) p "

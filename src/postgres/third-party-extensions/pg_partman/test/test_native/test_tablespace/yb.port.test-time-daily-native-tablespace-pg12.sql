@@ -146,7 +146,6 @@ SELECT results_eq('SELECT count(*)::int FROM partman_test.time_taptest_table_p'|
 SELECT results_eq('SELECT count(*)::int FROM partman_test.time_taptest_table_p'||to_char(CURRENT_TIMESTAMP-'4 days'::interval, 'YYYY_MM_DD'), 
     ARRAY[15], 'Check count from time_taptest_table_p'||to_char(CURRENT_TIMESTAMP-'4 days'::interval, 'YYYY_MM_DD'));
 
--- YB: Check that the children are in the parent's tablespace.
 SELECT is_empty($$SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid LEFT JOIN pg_tablespace t ON t.oid = c.reltablespace WHERE i.inhparent = 'partman_test.time_taptest_table'::regclass AND t.spcname IS DISTINCT FROM 'mytablespace'$$, 'YB: Check that all children are in mytablespace');
 
 UPDATE part_config SET premake = 5 WHERE parent_table = 'partman_test.time_taptest_table';
@@ -235,7 +234,6 @@ SELECT is_indexed('partman_test', 'time_taptest_table_p'||to_char(CURRENT_TIMEST
 INSERT INTO partman_test.time_taptest_table (peaktemp_f, logdate) VALUES (generate_series(200,210), CURRENT_TIMESTAMP + '20 days'::interval);
 SELECT results_eq('SELECT count(*)::int FROM partman_test.time_taptest_table_default', ARRAY[11], 'Check that data outside trigger scope goes to default');
 \endif \\ -- YB: Only the native path creates a default partition.
--- YB: Check that the children are in the parent's tablespace.
 SELECT is_empty($$SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid LEFT JOIN pg_tablespace t ON t.oid = c.reltablespace WHERE i.inhparent = 'partman_test.time_taptest_table'::regclass AND t.spcname IS DISTINCT FROM 'mytablespace'$$, 'YB: Check that all children are in mytablespace');
 
 

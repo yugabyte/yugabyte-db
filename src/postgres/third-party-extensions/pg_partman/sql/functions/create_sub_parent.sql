@@ -63,10 +63,9 @@ AND c.relname = split_part(p_top_parent, '.', 2)::name;
         RAISE EXCEPTION 'Unable to find given parent table in system catalogs. Please create parent table first: %', p_top_parent;
     END IF;
 
--- YB: Refuse a colocated parent when the native path is off, as create_partition_* do, before the
--- existing children are dropped below.
 IF NOT yb_v_use_native_txn_ddl_and_locks AND (SELECT is_colocated FROM yb_table_properties(
         (quote_ident(v_parent_schema) || '.' || quote_ident(v_parent_tablename))::regclass)) THEN
+    -- create_partition_* refuse this too, but only after the children below are dropped.
     RAISE EXCEPTION 'Partition table % is a colocated table hence maintaining it with pg_partman requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', p_top_parent;
 END IF; -- NOT yb_v_use_native_txn_ddl_and_locks AND the parent's is_colocated
 

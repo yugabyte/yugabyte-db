@@ -162,11 +162,9 @@ LOOP
     WHERE n.nspname = split_part(v_row.parent_table, '.', 1)::name
     AND c.relname = split_part(v_row.parent_table, '.', 2)::name;
 
-    -- YB: Maintaining a colocated set needs table level locks: without them, each schema change of
-    -- a colocated table aborts every other transaction on the colocation tablet. create_parent only
-    -- registers one on the native path, but that path can be turned off later.
     IF NOT yb_v_use_native_txn_ddl_and_locks
             AND (SELECT is_colocated FROM yb_table_properties(v_parent_oid)) THEN
+        -- Maintaining a colocated set needs table level locks. See create_parent.
         RAISE NOTICE 'Skip run maintenance job for table % as it is a colocated table, which requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', v_row.parent_table;
         CONTINUE;
     END IF; -- NOT yb_v_use_native_txn_ddl_and_locks AND the parent's is_colocated

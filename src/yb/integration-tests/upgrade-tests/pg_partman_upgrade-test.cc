@@ -44,7 +44,6 @@ class PgPartmanUpgradeTest : public UpgradeTestBase {
   }
 };
 
-// pg_partman stays at its old version until the upgrade is finalized, and is then updated.
 TEST_F(PgPartmanUpgradeTest, UpdateAtFinalize) {
   ASSERT_OK(StartClusterInOldVersion());
   std::string old_version;

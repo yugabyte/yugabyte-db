@@ -264,11 +264,9 @@ FOR v_relopt IN
     WHERE oid = v_template_oid
 LOOP
 
-    -- YB: A table's colocation is fixed when it is created, and create_partition_* give each child
-    -- its parent's. ALTER TABLE can't change it, but would still store the template's colocation
-    -- option in the child's reloptions, which ysql_dump writes out: a colocated child stored with
-    -- colocation = false then fails to restore.
     IF split_part(v_relopt.value, '=', 1) IN ('colocated', 'colocation') THEN
+        -- YB: SET would only store this option. A backup of a colocated partition that stores
+        -- colocation = false can't be restored.
         CONTINUE;
     END IF;
 

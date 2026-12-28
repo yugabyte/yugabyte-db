@@ -141,11 +141,9 @@ FROM pg_catalog.pg_tables
 WHERE schemaname = split_part(p_parent_table, '.', 1)::name
 AND tablename = split_part(p_parent_table, '.', 2)::name;
 
--- YB: Refuse a colocated parent when the native path is off, as create_partition_* do: without
--- table level locks, detaching a colocated partition aborts every other transaction on the
--- colocation tablet.
 IF NOT yb_v_use_native_txn_ddl_and_locks AND (SELECT is_colocated FROM yb_table_properties(
         (quote_ident(v_parent_schema) || '.' || quote_ident(v_parent_tablename))::regclass)) THEN
+    -- Maintaining a colocated set needs table level locks. See create_parent.
     RAISE EXCEPTION 'Partition table % is a colocated table hence maintaining it with pg_partman requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', p_parent_table;
 END IF; -- NOT yb_v_use_native_txn_ddl_and_locks AND the parent's is_colocated
 

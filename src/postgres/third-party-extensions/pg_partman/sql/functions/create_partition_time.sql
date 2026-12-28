@@ -115,13 +115,11 @@ LEFT OUTER JOIN pg_catalog.pg_tablespace t ON c.reltablespace = t.oid
 WHERE n.nspname = split_part(p_parent_table, '.', 1)::name
 AND c.relname = split_part(p_parent_table, '.', 2)::name;
 
--- YB: A set that create_parent registered on the native path stays colocated if that path is
--- turned off later. Refuse it then, before any DDL: without table level locks, a schema change of a
--- colocated table aborts every other transaction on the colocation tablet.
 SELECT is_colocated INTO yb_v_is_colocated_parent
 FROM yb_table_properties(
     (quote_ident(v_parent_schema) || '.' || quote_ident(v_parent_tablename))::regclass);
 IF yb_v_is_colocated_parent AND NOT yb_v_use_native_txn_ddl_and_locks THEN
+    -- Maintaining a colocated set needs table level locks. See create_parent.
     RAISE EXCEPTION 'Partition table % is a colocated table hence maintaining it with pg_partman requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', p_parent_table;
 END IF; -- yb_v_is_colocated_parent AND NOT yb_v_use_native_txn_ddl_and_locks
 
@@ -275,13 +273,11 @@ FOREACH v_time IN ARRAY p_partition_times LOOP
         END IF;
     END IF;
 
-    -- YB: In a colocated database a child is colocated unless it opts out, whatever its parent's
-    -- colocation, so give it the parent's.
+    -- YB: LIKE doesn't copy colocation = false, and YB can't move a single colocated table to
+    -- another tablespace later, so set both when creating the table.
     IF yb_is_database_colocated() AND NOT yb_v_is_colocated_parent THEN
         v_sql := v_sql || ' WITH (colocation = false)';
     END IF;
-    -- YB: Create the child in the parent's tablespace, as upstream does since 5.1.0, instead of
-    -- moving it there below, since YB refuses to move a single colocated table.
     IF v_parent_tablespace IS NOT NULL THEN
         v_sql := v_sql || format(' TABLESPACE %I', v_parent_tablespace);
     END IF;
@@ -293,9 +289,6 @@ FOREACH v_time IN ARRAY p_partition_times LOOP
 
     IF v_partition_type = 'native' THEN
 
-        -- YB: A child created above is in the parent's tablespace already. Move one that existed
-        -- before, unless it is colocated: YB refuses to move a single colocated table, so that one
-        -- is attached where it is.
         IF v_exists > 0 AND NOT (SELECT is_colocated FROM yb_table_properties(
                 (quote_ident(v_parent_schema) || '.' || quote_ident(v_partition_name))::regclass)) THEN
         IF current_setting('server_version_num')::int >= 120000 THEN

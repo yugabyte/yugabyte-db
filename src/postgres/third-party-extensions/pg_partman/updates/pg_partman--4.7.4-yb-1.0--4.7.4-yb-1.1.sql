@@ -102,9 +102,9 @@ yb_v_table_name := split_part(p_parent_table, '.', 2);
 EXECUTE format('SELECT is_colocated FROM yb_table_properties(%L::regclass)', quote_ident(yb_v_schema_name) || '.' || quote_ident(yb_v_table_name))
 INTO yb_v_is_colocated_table;
 
--- YB: Without table level locks, a schema change of a colocated table, such as ATTACH PARTITION or
--- ALTER OWNER, aborts every other transaction on the colocation tablet, this one included (#24515).
 IF yb_v_is_colocated_table AND NOT yb_v_use_native_txn_ddl_and_locks THEN
+    -- Without table level locks, ATTACH or DETACH PARTITION on a colocated table aborts all open
+    -- transactions that wrote to its tablet, including this one (#24515).
     RAISE EXCEPTION 'Partition table % is a colocated table hence registering it to pg_partman maintenance requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', p_parent_table;
 END IF; -- yb_v_is_colocated_table AND NOT yb_v_use_native_txn_ddl_and_locks
 
@@ -200,10 +200,8 @@ IF p_type = 'native' THEN
         v_template_schema := '@extschema@';
         v_template_tablename := @extschema@.check_name_length('template_'||v_parent_schema||'_'||v_parent_tablename);
 
-        -- YB: Give the template the parent's colocation, as create_partition_* do for children.
-        -- Otherwise, without table level locks, the ALTER OWNER below would abort the other
-        -- transactions on the colocation tablet.
         IF yb_is_database_colocated() AND NOT yb_v_is_colocated_table THEN
+            -- LIKE doesn't copy colocation = false.
             EXECUTE format('CREATE TABLE IF NOT EXISTS %I.%I (LIKE %I.%I) WITH (colocation = false)', '@extschema@', v_template_tablename, v_parent_schema, v_parent_tablename);
         ELSE
         EXECUTE format('CREATE TABLE IF NOT EXISTS %I.%I (LIKE %I.%I)', '@extschema@', v_template_tablename, v_parent_schema, v_parent_tablename);
@@ -791,9 +789,8 @@ IF p_type = 'native' AND current_setting('server_version_num')::int >= 110000 TH
     v_sql := v_sql || ' INCLUDING INDEXES ';
     v_sql := v_sql || ')';
 
-    -- YB: Give the default the parent's colocation, as create_partition_* do for children, and
-    -- create it in the parent's tablespace, as upstream does since 5.1.0, instead of moving it
-    -- there below, since YB refuses to move a single colocated table.
+    -- YB: LIKE doesn't copy colocation = false, and YB can't move a single colocated table to
+    -- another tablespace later, so set both when creating the table.
     IF yb_is_database_colocated() AND NOT yb_v_is_colocated_table THEN
         v_sql := v_sql || ' WITH (colocation = false)';
     END IF;
@@ -812,8 +809,6 @@ IF p_type = 'native' AND current_setting('server_version_num')::int >= 110000 TH
     END IF;
 
 
-    -- YB: Skip the move for a colocated default, since YB refuses to move a single colocated table.
-    -- A default created above is in the parent's tablespace already, so nothing moves.
     IF NOT (SELECT is_colocated FROM yb_table_properties(
             (quote_ident(v_parent_schema) || '.' || quote_ident(v_default_partition))::regclass)) THEN
     IF current_setting('server_version_num')::int >= 120000 AND v_parent_tablespace IS NOT NULL THEN
@@ -997,13 +992,11 @@ WHERE n.nspname = split_part(p_parent_table, '.', 1)::name
 
 AND c.relname = split_part(p_parent_table, '.', 2)::name;
 
--- YB: A set that create_parent registered on the native path stays colocated if that path is
--- turned off later. Refuse it then, before any DDL: without table level locks, a schema change of a
--- colocated table aborts every other transaction on the colocation tablet.
 SELECT is_colocated INTO yb_v_is_colocated_parent
 FROM yb_table_properties(
     (quote_ident(v_parent_schema) || '.' || quote_ident(v_parent_tablename))::regclass);
 IF yb_v_is_colocated_parent AND NOT yb_v_use_native_txn_ddl_and_locks THEN
+    -- Maintaining a colocated set needs table level locks. See create_parent.
     RAISE EXCEPTION 'Partition table % is a colocated table hence maintaining it with pg_partman requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', p_parent_table;
 END IF; -- yb_v_is_colocated_parent AND NOT yb_v_use_native_txn_ddl_and_locks
 
@@ -1124,13 +1117,11 @@ FOREACH v_id IN ARRAY p_partition_ids LOOP
         END IF;
     END IF;
 
-    -- YB: In a colocated database a child is colocated unless it opts out, whatever its parent's
-    -- colocation, so give it the parent's.
+    -- YB: LIKE doesn't copy colocation = false, and YB can't move a single colocated table to
+    -- another tablespace later, so set both when creating the table.
     IF yb_is_database_colocated() AND NOT yb_v_is_colocated_parent THEN
         v_sql := v_sql || ' WITH (colocation = false)';
     END IF;
-    -- YB: Create the child in the parent's tablespace, as upstream does since 5.1.0, instead of
-    -- moving it there below, since YB refuses to move a single colocated table.
     IF v_parent_tablespace IS NOT NULL THEN
         v_sql := v_sql || format(' TABLESPACE %I', v_parent_tablespace);
     END IF;
@@ -1142,9 +1133,6 @@ FOREACH v_id IN ARRAY p_partition_ids LOOP
 
     IF v_partition_type = 'native' THEN
 
-        -- YB: A child created above is in the parent's tablespace already. Move one that existed
-        -- before, unless it is colocated: YB refuses to move a single colocated table, so that one
-        -- is attached where it is.
         IF v_exists IS NOT NULL AND NOT (SELECT is_colocated FROM yb_table_properties(
                 (quote_ident(v_parent_schema) || '.' || quote_ident(v_partition_name))::regclass)) THEN
         IF current_setting('server_version_num')::int >= 120000 THEN
@@ -1472,13 +1460,11 @@ LEFT OUTER JOIN pg_catalog.pg_tablespace t ON c.reltablespace = t.oid
 WHERE n.nspname = split_part(p_parent_table, '.', 1)::name
 AND c.relname = split_part(p_parent_table, '.', 2)::name;
 
--- YB: A set that create_parent registered on the native path stays colocated if that path is
--- turned off later. Refuse it then, before any DDL: without table level locks, a schema change of a
--- colocated table aborts every other transaction on the colocation tablet.
 SELECT is_colocated INTO yb_v_is_colocated_parent
 FROM yb_table_properties(
     (quote_ident(v_parent_schema) || '.' || quote_ident(v_parent_tablename))::regclass);
 IF yb_v_is_colocated_parent AND NOT yb_v_use_native_txn_ddl_and_locks THEN
+    -- Maintaining a colocated set needs table level locks. See create_parent.
     RAISE EXCEPTION 'Partition table % is a colocated table hence maintaining it with pg_partman requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', p_parent_table;
 END IF; -- yb_v_is_colocated_parent AND NOT yb_v_use_native_txn_ddl_and_locks
 
@@ -1632,13 +1618,11 @@ FOREACH v_time IN ARRAY p_partition_times LOOP
         END IF;
     END IF;
 
-    -- YB: In a colocated database a child is colocated unless it opts out, whatever its parent's
-    -- colocation, so give it the parent's.
+    -- YB: LIKE doesn't copy colocation = false, and YB can't move a single colocated table to
+    -- another tablespace later, so set both when creating the table.
     IF yb_is_database_colocated() AND NOT yb_v_is_colocated_parent THEN
         v_sql := v_sql || ' WITH (colocation = false)';
     END IF;
-    -- YB: Create the child in the parent's tablespace, as upstream does since 5.1.0, instead of
-    -- moving it there below, since YB refuses to move a single colocated table.
     IF v_parent_tablespace IS NOT NULL THEN
         v_sql := v_sql || format(' TABLESPACE %I', v_parent_tablespace);
     END IF;
@@ -1650,9 +1634,6 @@ FOREACH v_time IN ARRAY p_partition_times LOOP
 
     IF v_partition_type = 'native' THEN
 
-        -- YB: A child created above is in the parent's tablespace already. Move one that existed
-        -- before, unless it is colocated: YB refuses to move a single colocated table, so that one
-        -- is attached where it is.
         IF v_exists > 0 AND NOT (SELECT is_colocated FROM yb_table_properties(
                 (quote_ident(v_parent_schema) || '.' || quote_ident(v_partition_name))::regclass)) THEN
         IF current_setting('server_version_num')::int >= 120000 THEN
@@ -2013,10 +1994,9 @@ AND c.relname = split_part(p_top_parent, '.', 2)::name;
         RAISE EXCEPTION 'Unable to find given parent table in system catalogs. Please create parent table first: %', p_top_parent;
     END IF;
 
--- YB: Refuse a colocated parent when the native path is off, as create_partition_* do, before the
--- existing children are dropped below.
 IF NOT yb_v_use_native_txn_ddl_and_locks AND (SELECT is_colocated FROM yb_table_properties(
         (quote_ident(v_parent_schema) || '.' || quote_ident(v_parent_tablename))::regclass)) THEN
+    -- create_partition_* refuse this too, but only after the children below are dropped.
     RAISE EXCEPTION 'Partition table % is a colocated table hence maintaining it with pg_partman requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', p_top_parent;
 END IF; -- NOT yb_v_use_native_txn_ddl_and_locks AND the parent's is_colocated
 
@@ -2367,11 +2347,9 @@ FROM pg_catalog.pg_tables
 WHERE schemaname = split_part(p_parent_table, '.', 1)::name
 AND tablename = split_part(p_parent_table, '.', 2)::name;
 
--- YB: Refuse a colocated parent when the native path is off, as create_partition_* do: without
--- table level locks, detaching a colocated partition aborts every other transaction on the
--- colocation tablet.
 IF NOT yb_v_use_native_txn_ddl_and_locks AND (SELECT is_colocated FROM yb_table_properties(
         (quote_ident(v_parent_schema) || '.' || quote_ident(v_parent_tablename))::regclass)) THEN
+    -- Maintaining a colocated set needs table level locks. See create_parent.
     RAISE EXCEPTION 'Partition table % is a colocated table hence maintaining it with pg_partman requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', p_parent_table;
 END IF; -- NOT yb_v_use_native_txn_ddl_and_locks AND the parent's is_colocated
 
@@ -2701,11 +2679,9 @@ FROM pg_catalog.pg_tables
 WHERE schemaname = split_part(p_parent_table, '.', 1)::name
 AND tablename = split_part(p_parent_table, '.', 2)::name;
 
--- YB: Refuse a colocated parent when the native path is off, as create_partition_* do: without
--- table level locks, detaching a colocated partition aborts every other transaction on the
--- colocation tablet.
 IF NOT yb_v_use_native_txn_ddl_and_locks AND (SELECT is_colocated FROM yb_table_properties(
         (quote_ident(v_parent_schema) || '.' || quote_ident(v_parent_tablename))::regclass)) THEN
+    -- Maintaining a colocated set needs table level locks. See create_parent.
     RAISE EXCEPTION 'Partition table % is a colocated table hence maintaining it with pg_partman requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', p_parent_table;
 END IF; -- NOT yb_v_use_native_txn_ddl_and_locks AND the parent's is_colocated
 
@@ -3143,11 +3119,9 @@ FOR v_relopt IN
     WHERE oid = v_template_oid
 LOOP
 
-    -- YB: A table's colocation is fixed when it is created, and create_partition_* give each child
-    -- its parent's. ALTER TABLE can't change it, but would still store the template's colocation
-    -- option in the child's reloptions, which ysql_dump writes out: a colocated child stored with
-    -- colocation = false then fails to restore.
     IF split_part(v_relopt.value, '=', 1) IN ('colocated', 'colocation') THEN
+        -- YB: SET would only store this option. A backup of a colocated partition that stores
+        -- colocation = false can't be restored.
         CONTINUE;
     END IF;
 
@@ -3327,11 +3301,9 @@ LOOP
     WHERE n.nspname = split_part(v_row.parent_table, '.', 1)::name
     AND c.relname = split_part(v_row.parent_table, '.', 2)::name;
 
-    -- YB: Maintaining a colocated set needs table level locks: without them, each schema change of
-    -- a colocated table aborts every other transaction on the colocation tablet. create_parent only
-    -- registers one on the native path, but that path can be turned off later.
     IF NOT yb_v_use_native_txn_ddl_and_locks
             AND (SELECT is_colocated FROM yb_table_properties(v_parent_oid)) THEN
+        -- Maintaining a colocated set needs table level locks. See create_parent.
         RAISE NOTICE 'Skip run maintenance job for table % as it is a colocated table, which requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', v_row.parent_table;
         CONTINUE;
     END IF; -- NOT yb_v_use_native_txn_ddl_and_locks AND the parent's is_colocated
