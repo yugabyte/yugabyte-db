@@ -252,6 +252,17 @@ ARCHIVE_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
 # the same hold of the lock.
 S3_DOWNLOAD_TIMEOUT_SEC = 5 * 60
 
+# The format of the base build record this understands (see make_baseline_conf_from_record).
+BASELINE_RECORD_FORMAT = 1
+STORAGE_READ_TIMEOUT_SEC = 120
+
+# How many times Spark gets to run a task whose worker cannot set up or run a build that is checked
+# there (TestConfig.check_build_runs) before the task gives up on its test and reports it as not
+# run. Each retry is a chance of another worker. Has to stay below spark.task.maxFailures (4 by
+# default), at which Spark fails the whole job.
+UNRUNNABLE_BUILD_MAX_TASK_ATTEMPTS = 3
+BUILD_CHECK_TIMEOUT_SEC = 30
+
 # The untar script's first command: it waits for the lock on fd 200, which the script opens on the
 # lock file. A caller that already holds that lock (hold_archive_lock) puts the no-op in its place.
 UNTAR_SCRIPT_TAKE_LOCK_CMD = 'flock -w 180 200 || exit 5'
@@ -499,6 +510,26 @@ def storage_copy_cmd(source: str, destination: str) -> List[str]:
     if source.startswith('gs://') or destination.startswith('gs://'):
         return ['gcloud', 'storage', 'cp', source, destination]
     return ['aws', 's3', 'cp', '--only-show-errors', source, destination]
+
+
+def read_storage_object(url: str) -> Optional[str]:
+    """The text of a small GCS or S3 object, or None if it is not there or cannot be read."""
+    if parse_storage_url(url)[0] == 'gs':
+        read_cmd = ['gcloud', 'storage', 'cat', url]
+    else:
+        read_cmd = storage_copy_cmd(url, '-')
+    try:
+        result = subprocess.run(
+            read_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=STORAGE_READ_TIMEOUT_SEC)
+        if result.returncode == 0:
+            return result.stdout.decode('utf-8')
+        # The CLI's own message is what tells a missing object from one we may not read.
+        reason = result.stderr.decode('utf-8', 'replace').strip()[-500:]
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as error:
+        reason = str(error)
+    logging.info("Could not read %s: %s", url, reason)
+    return None
 
 
 def publish_archive_to_storage(conf: yb_dist_tests.TestConfig, prefix: Optional[str]) -> None:
@@ -820,6 +851,21 @@ def join_build_root_with(conf: yb_dist_tests.TestConfig, rel_path: str) -> str:
     return os.path.join(conf.build_root, rel_path)
 
 
+# Runs on a Spark worker, once conf's tree is in place. Raises if the build does not run here.
+#
+# Runs bin/run-with-timeout, the binary every C++ test is launched through. It is linked against
+# yb_util, so loading it exercises the tree's library resolution at this path. That takes the
+# build's own thirdparty, so install it first: run-test.sh would only do that after this check.
+def check_build_runs_here(conf: yb_dist_tests.TestConfig) -> None:
+    if not os.path.isdir(os.environ.get('YB_THIRDPARTY_DIR', '')):
+        subprocess.check_call([
+            os.path.join(conf.yb_src_root, 'build-support', 'find_or_download_thirdparty.sh')])
+    subprocess.check_call(
+        [os.path.join(conf.build_root, 'bin', 'run-with-timeout'), str(BUILD_CHECK_TIMEOUT_SEC),
+         'true'],
+        timeout=BUILD_CHECK_TIMEOUT_SEC * 2)
+
+
 # This is executed on a Spark executor.
 def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: Any,
                       rerun: bool,
@@ -835,10 +881,33 @@ def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: A
     task's own copy rather than module state a previous task on this worker happened to leave
     behind. env_vars carries the same job's CSI launch (see run_tests_job).
     """
+    from pyspark import TaskContext  # type: ignore
+    attempt = TaskContext.get().attemptNumber()
+
     worker_uptime_sec = read_uptime_sec()
     try:
         setup_times = initialize_remote_task(conf, env_vars)
+        if conf.check_build_runs:
+            check_build_runs_here(conf)
     except Exception as e:
+        if conf.check_build_runs and attempt + 1 >= UNRUNNABLE_BUILD_MAX_TASK_ATTEMPTS:
+            logging.exception(
+                f"{job_log_prefix}The build in {conf.build_root} does not run on "
+                f"{socket.gethostname()}, not running {test_descriptor_str}")
+            # Only a command that ran has an exit code: 1 stands for all else. A negative one is the
+            # signal that ended it, which a shell shows as 128 + signal.
+            exit_code = getattr(e, 'returncode', None) or 1
+            test_results.add(yb_dist_tests.TestResult(
+                exit_code=128 - exit_code if exit_code < 0 else exit_code,
+                test_descriptor=yb_dist_tests.TestDescriptor(test_descriptor_str),
+                elapsed_time_sec=0.0,
+                failed_without_output=False,
+                artifact_paths=None,
+                artifact_copy_result=None,
+                spark_error_copy_result=None,
+                build_unrunnable=True,
+                worker_host=socket.gethostname()))
+            return
         build_host = os.environ.get('YB_BUILD_HOST', None)
         if build_host:
             copy_spark_stderr(conf, test_descriptor_str, '', build_host)
@@ -888,9 +957,6 @@ def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: A
     timer_thread = None
     build_host = os.environ.get('YB_BUILD_HOST')
     assert build_host is not None
-
-    from pyspark import TaskContext  # type: ignore
-    attempt = TaskContext.get().attemptNumber()
 
     try:
         start_time_sec = time.time()
@@ -2130,28 +2196,42 @@ def create_archive_and_record_checksum(
         archive_sha_file.write(conf.archive_sha256sum)
 
 
+# What a build recorded in a file of its build root, or None if it has no such file or the file
+# cannot be read. recorded_files stands in for the build root when the tree is not on this host
+# (TestConfig.recorded_files).
+def read_build_root_file(
+        build_root: str, file_name: str,
+        recorded_files: Optional[Dict[str, str]]) -> Optional[str]:
+    if recorded_files is not None:
+        contents = recorded_files.get(file_name)
+        return None if contents is None else contents.strip()
+    file_path = os.path.join(build_root, file_name)
+    if not os.path.exists(file_path):
+        return None
+    try:
+        with open(file_path) as build_root_file:
+            return build_root_file.read().strip()
+    except (OSError, UnicodeDecodeError):
+        # UnicodeDecodeError too: a truncated or binary record is as unusable as one we cannot read,
+        # and it is a ValueError, so it would otherwise escape this handler.
+        logging.exception("Could not read %s", file_path)
+        return None
+
+
 # The Maven local repo that the build in build_root actually used, as that build recorded it.
 # Preferred over guessing, since we did not configure that build.
 #
 # Fall back to where yb-jenkins-build.sh points it so the caller reaches the archive step and its
 # validate_mvn_local_repo warnings, rather than failing here on a missing file.
-def get_mvn_local_repo(build_root: str) -> str:
-    mvn_repo_file_path = os.path.join(build_root, 'mvn_repo')
+def get_mvn_local_repo(
+        build_root: str, recorded_files: Optional[Dict[str, str]] = None) -> str:
+    mvn_repo_file_path = os.path.join(build_root, MVN_REPO_FILE_NAME)
     default_mvn_local_repo = os.path.join(build_root, 'm2_repository')
-    if not os.path.exists(mvn_repo_file_path):
+    recorded_mvn_local_repo = read_build_root_file(build_root, MVN_REPO_FILE_NAME, recorded_files)
+    if recorded_mvn_local_repo is None:
         logging.warning(
             "No Maven repo record at %s (the build likely skipped its Java build); assuming %s",
             mvn_repo_file_path, default_mvn_local_repo)
-        return default_mvn_local_repo
-
-    try:
-        with open(mvn_repo_file_path) as mvn_repo_file:
-            recorded_mvn_local_repo = mvn_repo_file.read().strip()
-    except (OSError, UnicodeDecodeError):
-        # UnicodeDecodeError too: a truncated or binary record is as unusable as one we cannot read,
-        # and it is a ValueError, so it would otherwise escape this handler.
-        logging.exception("Could not read the Maven repo record %s; assuming %s",
-                          mvn_repo_file_path, default_mvn_local_repo)
         return default_mvn_local_repo
     if not recorded_mvn_local_repo:
         logging.warning("Maven repo record %s is empty; assuming %s",
@@ -2162,6 +2242,8 @@ def get_mvn_local_repo(build_root: str) -> str:
                  mvn_repo_file_path, recorded_mvn_local_repo)
     return recorded_mvn_local_repo
 
+
+MVN_REPO_FILE_NAME = 'mvn_repo'
 
 # The env vars naming the thirdparty a build used - where it sits and where it came from - and the
 # file each build records the value in.
@@ -2192,19 +2274,11 @@ THIRDPARTY_ENV_VARS = {
 # Spark worker, and it downloads what it does not already have: thirdparty lives under a fixed
 # /opt/yb-build parent, so a path recorded on the build host names the same place on the worker,
 # and download_and_extract_archive leaves an existing one alone.
-def get_thirdparty_env_vars(build_root: str) -> Dict[str, str]:
+def get_thirdparty_env_vars(
+        build_root: str, recorded_files: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     thirdparty_env_vars: Dict[str, str] = {}
     for env_var_name, record_file_name in THIRDPARTY_ENV_VARS.items():
-        record_file_path = os.path.join(build_root, record_file_name)
-        if not os.path.exists(record_file_path):
-            continue
-        try:
-            with open(record_file_path) as record_file:
-                recorded_value = record_file.read().strip()
-        except (OSError, UnicodeDecodeError):
-            # UnicodeDecodeError too: it is a ValueError, so it would otherwise escape this handler.
-            logging.exception("Could not read the thirdparty record %s", record_file_path)
-            continue
+        recorded_value = read_build_root_file(build_root, record_file_name, recorded_files)
         if recorded_value:
             thirdparty_env_vars[env_var_name] = recorded_value
     return thirdparty_env_vars
@@ -2292,6 +2366,120 @@ def prepare_baseline_conf_and_archive(
     return conf
 
 
+class BaselineSkipped(Exception):
+    """The failed tests cannot run on the baseline. status is what to report for it."""
+    def __init__(self, status: str, reason: str) -> None:
+        super().__init__(reason)
+        self.status = status
+
+
+# Raises ValueError unless workers may put the baseline tree of build_root in place, which removes
+# whatever is there. The path comes from an object another job wrote, and ends up in the untar
+# script.
+def check_baseline_build_root(build_root: Any, diff_yb_src_root: str) -> None:
+    if not isinstance(build_root, str) or not re.fullmatch(r'/[A-Za-z0-9._/@+=-]+', build_root):
+        raise ValueError("not a valid path: %r" % (build_root,))
+    if os.path.normpath(build_root) != build_root:
+        raise ValueError("not a normalized path: %s" % build_root)
+    yb_src_root = os.path.dirname(os.path.dirname(build_root))
+    if os.path.basename(yb_src_root) != os.path.basename(diff_yb_src_root):
+        raise ValueError("%s is not a source tree named like ours, %s" % (
+            yb_src_root, diff_yb_src_root))
+    if os.path.commonpath([yb_src_root, diff_yb_src_root]) in (yb_src_root, diff_yb_src_root):
+        raise ValueError("%s overlaps our own tree %s" % (yb_src_root, diff_yb_src_root))
+
+
+# Builds the baseline tree's conf from the record its build uploaded, for workers that download the
+# worker archive which that build made. The tree itself never comes to this host. Raises
+# BaselineSkipped if the build is not there (yet) or its record is not usable.
+#
+# Called right before the failed tests run on the baseline: the baseline build is started together
+# with the diff's own, and has the whole main run to finish.
+#
+# The record is a JSON object with:
+#   format          BASELINE_RECORD_FORMAT
+#   archive_url     gs:// or s3:// URL of the worker archive, in the cloud of the Spark cluster
+#   archive_sha256  its checksum
+#   build_root      where the build was made, and so where the workers put it
+#   files           contents of the build root's files that we read (get_mvn_local_repo and
+#                   get_thirdparty_env_vars), by file name, without those the build does not have
+def make_baseline_conf_from_record(
+        record_url: str, diff_conf: yb_dist_tests.TestConfig) -> yb_dist_tests.TestConfig:
+    record_text = read_storage_object(record_url)
+    if record_text is None:
+        raise BaselineSkipped('skip-no-baseline-build', "no record at %s" % record_url)
+    try:
+        record = json.loads(record_text)
+        if record['format'] != BASELINE_RECORD_FORMAT:
+            raise ValueError("unknown format %r" % (record['format'],))
+        archive_url = record['archive_url']
+        parse_storage_url(archive_url)
+        archive_sha256 = record['archive_sha256']
+        if not re.fullmatch('[0-9a-f]{64}', archive_sha256):
+            raise ValueError("not a SHA256 sum: %r" % (archive_sha256,))
+        build_root = record['build_root']
+        files = record['files']
+        if not isinstance(files, dict) or not all(isinstance(v, str) for v in files.values()):
+            raise ValueError("files is not a map of file names to contents")
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise BaselineSkipped('skip-bad-baseline-record', "unusable record %s: %r" % (
+            record_url, error))
+    try:
+        check_baseline_build_root(build_root, diff_conf.yb_src_root)
+        conf = yb_dist_tests.make_conf_for_build_root(
+            build_root, True, yb_dist_tests.BASELINE_ARCHIVE_FOR_WORKERS_NAME)
+    except ValueError as error:
+        raise BaselineSkipped('skip-wrong-baseline-path', "build root in %s: %s" % (
+            record_url, error))
+    # The bucket deletes old objects, and the archive is older than its record.
+    if storage_object_age_sec(archive_url) is None:
+        raise BaselineSkipped('skip-no-baseline-build', "no archive at %s" % archive_url)
+    conf.archive_storage_url = archive_url
+    conf.archive_sha256sum = archive_sha256
+    conf.recorded_files = files
+    conf.check_build_runs = True
+    return conf
+
+
+# Whether the pipeline asked for the failed tests to run on the baseline.
+def baseline_requested(args: Any) -> bool:
+    return bool(args.baseline_build_root or args.baseline_build_record)
+
+
+# Decides what of the failed tests runs on the baseline, once they are known. Returns the baseline
+# tree's conf, None if nothing runs on it, and the tests to run. baseline_conf is the conf made
+# during setup, if it was. Reports the reason when it decides against the baseline.
+def plan_baseline_rerun(
+        failed_test_descriptors: List[yb_dist_tests.TestDescriptor],
+        conf: yb_dist_tests.TestConfig,
+        baseline_conf: Optional[yb_dist_tests.TestConfig],
+        args: Any) -> Tuple[Optional[yb_dist_tests.TestConfig],
+                            List[yb_dist_tests.TestDescriptor]]:
+    if baseline_conf is None and not args.baseline_build_record:
+        return None, failed_test_descriptors
+    # Before looking for the baseline build: what peer diffs already ran needs none.
+    baseline_test_descriptors = filter_already_run_on_baseline(
+        failed_test_descriptors, args.baseline_commit_id)
+    if not baseline_test_descriptors:
+        # Every failed test was already run on this baseline by a peer diff.
+        write_baseline_status(args.baseline_status_file, 'skip-already-run-on-baseline')
+        return None, baseline_test_descriptors
+    if baseline_conf is None:
+        try:
+            baseline_conf = make_baseline_conf_from_record(args.baseline_build_record, conf)
+            logging.info("Baseline test run: enabled; workers download the baseline archive from "
+                         "%s", baseline_conf.archive_storage_url)
+        except BaselineSkipped as skipped:
+            logging.warning("Not running the failed tests on the baseline: %s", skipped)
+            write_baseline_status(args.baseline_status_file, skipped.status)
+        except Exception:
+            # Best-effort like the rest of the baseline work: the diff's re-runs go ahead.
+            logging.exception("Could not prepare the baseline build from its record %s; not "
+                              "running the failed tests on it", args.baseline_build_record)
+            write_baseline_status(args.baseline_status_file, 'skip-prepare-failed')
+    return baseline_conf, baseline_test_descriptors
+
+
 # Re-run the failed tests on diff and baseline build as two jobs in this same SparkContext:
 # two Spark jobs on separate threads, each with its own tree conf, CSI env, and job group.
 # Returns the diff re-run results, baseline results go to CSI (the baseline launch) and are
@@ -2308,7 +2496,7 @@ def rerun_failed_tests_on_diff_and_baseline(
         args: Any) -> List[yb_dist_tests.TestResult]:
     from concurrent.futures import ThreadPoolExecutor
 
-    # main() refuses --baseline_build_root without it, and we only get here with a baseline conf.
+    # main() refuses to run on the baseline without it, and we only get here with a baseline conf.
     assert args.baseline_csi_launch, (
         "the failed tests on the baseline have no CSI launch to report to")
 
@@ -2320,7 +2508,8 @@ def rerun_failed_tests_on_diff_and_baseline(
     baseline_env_vars['YB_CSI_LID'] = args.baseline_csi_launch
     baseline_env_vars['YB_CSI_REPS'] = str(args.baseline_repetitions)
     # Point at the baseline tree's own repo, the one packed into its worker archive.
-    baseline_env_vars['YB_MVN_LOCAL_REPO'] = get_mvn_local_repo(baseline_conf.build_root)
+    baseline_env_vars['YB_MVN_LOCAL_REPO'] = get_mvn_local_repo(
+        baseline_conf.build_root, baseline_conf.recorded_files)
     # Same for the thirdparty: propagate_env_vars() picked up the diff's from our environment, and
     # on the worker find_or_download_thirdparty stops at the variable once it is set, without ever
     # looking at the build root's own record. The two trees usually share it, but a diff that bumps
@@ -2329,7 +2518,8 @@ def rerun_failed_tests_on_diff_and_baseline(
     #
     # Overwritten, never deleted: a Spark worker is reused across tasks and set_env_on_spark_worker
     # only assigns, so dropping a key leaves the previous task's value in place on the worker.
-    baseline_thirdparty = get_thirdparty_env_vars(baseline_conf.build_root)
+    baseline_thirdparty = get_thirdparty_env_vars(
+        baseline_conf.build_root, baseline_conf.recorded_files)
     for thirdparty_env_var_name in THIRDPARTY_ENV_VARS:
         if thirdparty_env_var_name in baseline_thirdparty:
             baseline_env_vars[thirdparty_env_var_name] = baseline_thirdparty[
@@ -2475,6 +2665,13 @@ def rerun_failed_tests_on_diff_and_baseline(
         # In a finally for the same reason: a diff job that raises still leaves a baseline sample
         # to account for, and an absent status file reads as no-status-from-test-runner, which the
         # pipeline treats as a bug in this script rather than as a recorded outcome.
+        unrunnable_results = [r for r in baseline_results if r.build_unrunnable]
+        baseline_results = [r for r in baseline_results if not r.build_unrunnable]
+        if unrunnable_results:
+            logging.warning(
+                "Baseline test run: %d tasks not run, the baseline build does not run on: %s",
+                len(unrunnable_results),
+                ', '.join(sorted(set(str(r.worker_host) for r in unrunnable_results))))
         baseline_failed = sum(1 for r in baseline_results if r.exit_code != 0)
         logging.info(
             "Baseline test run: %d/%d task results collected, %d failed on the baseline",
@@ -2483,9 +2680,14 @@ def rerun_failed_tests_on_diff_and_baseline(
 
         # Failures here are what we came for, so they are not an error status. What the pipeline
         # needs to know is how complete the sample is: a short count means tasks were lost
-        # (cancelled on reaching the failure limit, executor loss), so how often the test fails on
+        # (cancelled on reaching the failure limit, executor loss, a worker the baseline build does
+        # not run on), so how often the test fails on
         # the baseline rests on fewer repetitions than were asked for.
-        if not baseline_results:
+        if not baseline_results and unrunnable_results:
+            write_baseline_status(
+                args.baseline_status_file,
+                'skip-baseline-unrunnable-{}'.format(unrunnable_results[0].exit_code))
+        elif not baseline_results:
             write_baseline_status(args.baseline_status_file, 'failed-no-results')
         elif len(baseline_results) < len(baseline_descriptors):
             write_baseline_status(
@@ -2912,6 +3114,12 @@ def main() -> None:
     parser.add_argument('--baseline_build_root',
                         help='Build root of the extracted baseline build. If specified, the '
                              'failed tests also run on it.')
+    parser.add_argument('--baseline_build_record',
+                        help='gs:// or s3:// URL of the record that the baseline build uploads '
+                             'once its worker archive is in object storage. If specified, the '
+                             'failed tests also run on that build, if the record is there by the '
+                             'time they are known. Instead of --baseline_build_root, and needs '
+                             'no baseline tree on this host.')
     parser.add_argument('--baseline_repetitions', type=int, default=10,
                         help='Times to run each failed test on the baseline build.')
     parser.add_argument('--baseline_csi_launch',
@@ -3005,12 +3213,20 @@ def main() -> None:
         fatal_error("File specified by --disable_list does not exist or is not a file: '{}'".format(
             disable_list_path))
 
-    if args.baseline_build_root and not args.baseline_csi_launch:
+    if args.baseline_build_root and args.baseline_build_record:
+        fatal_error("--baseline_build_root and --baseline_build_record are mutually exclusive.")
+
+    if args.baseline_build_record and not args.send_archive_to_workers:
+        fatal_error("--baseline_build_record requires --send_archive_to_workers: the workers get "
+                    "the baseline tree from its archive.")
+
+    if baseline_requested(args) and not args.baseline_csi_launch:
         # Without a launch to report to there is nothing to show for the failed tests on the
         # baseline, and each of their tasks would fail on the worker setting $YB_CSI_LID. Refuse
         # here instead.
-        fatal_error("--baseline_build_root requires --baseline_csi_launch: the failed tests on "
-                    "the baseline report to their own CSI launch, not to this run's.")
+        fatal_error("--baseline_build_root and --baseline_build_record require "
+                    "--baseline_csi_launch: the failed tests on the baseline report to their own "
+                    "CSI launch, not to this run's.")
 
     if ('YB_MVN_LOCAL_REPO' not in os.environ and
             args.run_java_tests and
@@ -3309,7 +3525,7 @@ def main() -> None:
             save_to_build_dir=args.save_report_to_build_dir)
 
     tot_failures = len(failed_test_descriptors)
-    if args.baseline_build_root:
+    if baseline_requested(args):
         # Record the reason when we decided not to run failed tests on baseline.
         if tot_failures == 0:
             write_baseline_status(args.baseline_status_file, 'no-failed-tests')
@@ -3330,15 +3546,8 @@ def main() -> None:
                 for test_descriptor in failed_test_descriptors
                 for i in range(1, args.fail_repetitions + 1)
             ]
-            baseline_test_descriptors = failed_test_descriptors
-            if baseline_conf is not None:
-                baseline_test_descriptors = filter_already_run_on_baseline(
-                    failed_test_descriptors, args.baseline_commit_id)
-                if not baseline_test_descriptors:
-                    # Every failed test was already run on this baseline by a peer diff.
-                    write_baseline_status(args.baseline_status_file,
-                                          'skip-already-run-on-baseline')
-                    baseline_conf = None
+            baseline_conf, baseline_test_descriptors = plan_baseline_rerun(
+                failed_test_descriptors, conf, baseline_conf, args)
             rerun_results = run_tests_job_with_resubmits(
                 test_descriptors_rerun, rerun=True, conf=conf, env_vars=propagated_env_vars,
                 baseline_conf=baseline_conf,

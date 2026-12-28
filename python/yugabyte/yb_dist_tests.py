@@ -64,6 +64,13 @@ class TestConfig:
     # instead of receiving it through Spark. Set by the driver once the archive is there (uploaded,
     # or found from an earlier run); None otherwise.
     archive_storage_url: Optional[str]
+    # Contents of the build root's files that the driver reads, by file name, for a tree that is not
+    # on this host (see run_tests_on_spark.make_baseline_conf_from_record). None means the driver
+    # reads them from build_root.
+    recorded_files: Optional[Dict[str, str]]
+    # Whether a worker checks that this build runs there before it runs a test from it, and drops
+    # the test instead of failing it when it does not. For a build nobody has run before.
+    check_build_runs: bool
 
     def __init__(
             self,
@@ -82,6 +89,8 @@ class TestConfig:
         self.archive_sha256sum = archive_sha256sum
         self.compiler_type = compiler_type
         self.archive_storage_url = None
+        self.recorded_files = None
+        self.check_build_runs = False
 
     def get_run_test_script_path(self) -> str:
         return os.path.join(self.yb_src_root, 'build-support', 'run-test.sh')
@@ -136,6 +145,11 @@ class TestResult:
     # results Spark dropped when the executor was lost (csi_report.create_test). Whatever this
     # execution's exit code is, the test has failed in this build.
     failed_in_earlier_task_attempt: bool = False
+
+    # The test did not run: the worker could not set up its build, or the build does not run there
+    # (TestConfig.check_build_runs). exit_code is that of the step that failed. Says nothing about
+    # the test, so whoever submits such a job has to leave these out.
+    build_unrunnable: bool = False
 
     # Where and when the test ran and what its Spark task did on the worker before it, for
     # run_tests_on_spark.summarize_worker_time. worker_uptime_sec is how long the worker had been
