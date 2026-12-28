@@ -46,12 +46,12 @@ The engine seeds the cluster with a set of extensions. **PostgreSQL** is the def
 
 Choose a size:
 
-- **Small**: 2 vCPU and 16 GiB.
-- **Medium**: 4 vCPU and 32 GiB.
-- **Large**: 8 vCPU and 64 GiB.
+- **Small**: 1 vCPU and 8 GiB.
+- **Medium**: 2 vCPU and 16 GiB.
+- **Large**: 4 vCPU and 32 GiB.
 - **Custom**: Enter the **vCPU** and **Memory**. Enter vCPU as a number of cores or in millicores (for example, `1500m`), and memory in GiB or MiB. Memory must be at least 8 GiB per vCPU.
 
-Your organization gets 2 vCPU free. If you choose a size larger than the free allowance and the account has no [billing profile](../../cloud-admin/cloud-billing-profile/), you are prompted to create one before the cluster is created.
+Your organization gets one free cluster, with 1 vCPU and 8 GiB. If you choose a size larger than the free tier, or create more clusters, and the account has no [billing profile](../../cloud-admin/cloud-billing-profile/), you are prompted to create one before the cluster is created.
 
 #### Extensions
 
@@ -93,9 +93,9 @@ Connect to your serverless cluster using [psql](https://www.postgresql.org/docs/
 
 To connect to an endpoint, do the following:
 
-1. On the **Clusters** page, open the serverless cluster.
+1. On the **Clusters** page, open the serverless cluster, and select the **Branches** tab.
 
-1. Select the endpoint you want to connect to and click **Connect**.
+1. Find the endpoint you want to connect to, and click **Connect**.
 
 1. If the dialog offers **Download CA Cert**, click it and save the certificate.
 

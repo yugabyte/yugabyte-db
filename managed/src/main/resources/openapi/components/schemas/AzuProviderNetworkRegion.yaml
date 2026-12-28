@@ -1,0 +1,36 @@
+title: AzuProviderNetworkRegion
+description: |
+  AzuProviderNetworkRegion
+
+  An Azure region of a provider. Part of AzuProviderNetworkSpec.
+type: object
+required:
+  - code
+  - vnet
+  - security_group
+  - zones
+properties:
+  code:
+    description: Azure region code
+    type: string
+    example: westus2
+    minLength: 1
+  vnet:
+    description: Name of the VNet of the region
+    type: string
+    minLength: 1
+  security_group:
+    description: Name or resource ID of the network security group that YBA attaches to the nodes
+    type: string
+    minLength: 1
+  network_resource_group:
+    description: 'Resource group of the VNet and the network security group of this region, when it is not the provider''s'
+    type: string
+  zones:
+    description: 'Zones of the region, each with its subnet'
+    type: array
+    items:
+      $ref: "./AzuProviderNetworkZone.yaml"
+    minItems: 1
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

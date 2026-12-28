@@ -1777,8 +1777,8 @@ TEST_F(SkipIntentsMetricTest, TestGucSetEarlierInPipeline) {
 }
 
 // A SET inside a transaction block, before the transaction's first query, applies to that
-// transaction. Connection Manager replays a client's SETs as one multi-statement query, which runs
-// in an implicit transaction block, so the check hook must accept a SET there.
+// transaction. A multi-statement query runs in an implicit transaction block, so the check hook
+// must accept a SET there too.
 TEST_F(SkipIntentsMetricTest, TestGucSetInsideTxnBlockBeforeFirstQuery) {
   constexpr auto kParentGuc = "yb_enable_new_relation_fastpath_write";
   auto conn = ASSERT_RESULT(Connect());

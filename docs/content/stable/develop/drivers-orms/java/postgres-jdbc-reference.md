@@ -297,26 +297,22 @@ Steps for configuring the JDBC client for server authentication in a Kubernetes 
 1. Check for the key and certificate files in yb-tserver.
 
    ```sh
-   $ kubectl exec -n yb-demo -it yb-tserver-0 -- bash
-   [root@yb-tserver-0 cores]# ls -al /root/.yugabytedb/
+   $ kubectl exec -n yb-demo yb-tserver-0 -- ls /home/yugabyte/.yugabytedb/
    ```
 
    ```output
-   total 4
-   drwxrwxrwt 3 root root  140 Oct 22 06:04 .
-   dr-xr-x--- 1 root root 4096 Oct 22 06:19 ..
-   drwxr-xr-x 2 root root  100 Oct 22 06:04 ..2021_10_22_06_04_46.596961191
-   lrwxrwxrwx 1 root root   31 Oct 22 06:04 ..data -> ..2021_10_22_06_04_46.596961191
-   lrwxrwxrwx 1 root root   15 Oct 22 06:04 root.crt -> ..data/root.crt
-   lrwxrwxrwx 1 root root   21 Oct 22 06:04 yugabytedb.crt -> ..data/yugabytedb.crt
-   lrwxrwxrwx 1 root root   21 Oct 22 06:04 yugabytedb.key -> ..data/yugabytedb.key
+   root.crt
+   yugabytedb.crt
+   yugabytedb.key
    ```
+
+   Helm charts earlier than v2026.1.3 mount these files in `/root/.yugabytedb/`. If your chart is earlier, use that directory in this step and the next.
 
 1. Download these files to your system and proceed to step 2 under [Set up SSL certificates](#set-up-ssl-certificates-for-java-applications).
 
    ```sh
    % mkdir YBClusterCerts; cd YBClusterCerts
-   % kubectl exec -n "yb-demo" "yb-tserver-0" -- tar -C "/root/.yugabytedb" -cf - . |tar xf -
+   % kubectl exec -n "yb-demo" "yb-tserver-0" -- tar -C "/home/yugabyte/.yugabytedb" -cf - . |tar xf -
    Defaulted container "yb-tserver" out of: yb-tserver, yb-cleanup
    % ls
    root.crt yugabytedb.crt yugabytedb.key

@@ -7,8 +7,6 @@
  * Scalable PostgreSQL connection pooler.
  */
 
-#define MAX_STARTUP_ATTEMPTS 7
-
 extern int yb_max_query_size;
 extern int yb_wait_timeout;
 
@@ -133,6 +131,8 @@ int od_frontend_fatal(od_client_t *, char *, char *, ...)
 int od_frontend_fatal_forward(od_client_t *, char *, char *, ...)
 	__attribute__((format(printf, 3, 4)));
 void od_frontend(void *);
+extern bool yb_od_frontend_close_disconnected_server(od_client_t *client,
+						     char *context);
 extern int yb_execute_on_control_connection(od_client_t *,
 					    int (*)(od_client_t *,
 						    od_server_t *));

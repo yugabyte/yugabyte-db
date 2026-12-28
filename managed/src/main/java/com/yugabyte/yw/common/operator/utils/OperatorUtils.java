@@ -571,8 +571,10 @@ public class OperatorUtils {
       log.info("Removing finalizer for resource:{}", resource.getMetadata().getName());
       ObjectMeta objectMeta = resource.getMetadata();
       List<String> finalizers = objectMeta.getFinalizers();
-      if (CollectionUtils.isNotEmpty(finalizers)) {
-        finalizers.remove(YB_FINALIZER);
+      // Patch only when ours was there. The patch is a diff against the server's current object,
+      // so with nothing of ours to remove it could only undo what others changed since this copy
+      // was read, such as the garbage collector removing its orphan finalizer.
+      if (CollectionUtils.isNotEmpty(finalizers) && finalizers.remove(YB_FINALIZER)) {
         client
             .inNamespace(objectMeta.getNamespace())
             .withName(objectMeta.getName())

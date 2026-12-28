@@ -136,9 +136,14 @@ analyze ce.s;
 --
 -- queries  : base join queries WITHOUT the leading/join-method hint.  The hint
 --            comment is prepended per join method by explain_join_json().
--- methods  : the four join methods, each pinned with a Leading((s r)) hint so
---            s is always the outer and r (ce.r or ce.rC, aliased r) the inner,
---            plus the method hint (or Set hint) that disables the others.  The
+--            leading_hint is the hint that pins the join order, empty to
+--            leave the order to the planner, and join_rels the relations of
+--            the join that the methods are compared on.  The defaults are
+--            those of a 2-table join with s the outer and r (ce.r or ce.rC,
+--            aliased r) the inner.
+-- methods  : the four join methods, each pinned with the query's
+--            leading_hint (@L@) plus the method hint on its join_rels (@J@),
+--            or the Set hint, that disables the others.  The
 --            '/p' rows repeat them with distinct pushdown off (plain inner
 --            scan, DISTINCT resolved above the join) and run only for the
 --            queries flagged distinct_inner.
@@ -148,35 +153,40 @@ analyze ce.s;
 ------------------------------------------------------------------------------
 drop table if exists queries cascade;
 create table queries (qid int primary key, descr text, query text,
-                      distinct_inner boolean not null default false);
+                      distinct_inner boolean not null default false,
+                      leading_hint text not null default 'Leading((s r))',
+                      join_rels text not null default 's r');
 drop table if exists methods cascade;
 create table methods (mid int primary key, label text, family text, hint text,
                       expect text, plain_inner boolean not null default false);
 insert into methods values
-    (1, 'BNL', 'BNL', 'Leading((s r)) YbBatchedNL(s r)',             'Batched Nested Loop', false),
-    (2, 'HJ',  'HJ',  'Leading((s r)) HashJoin(s r)',                'Hash Join',           false),
-    (3, 'MJ',  'MJ',  'Leading((s r)) MergeJoin(s r)',               'Merge Join',          false),
-    (4, 'NL',  'NL',  'Leading((s r)) NestLoop(s r)',                'Nested Loop',         false),
-    (11, 'BNL/p', 'BNL', 'Leading((s r)) YbBatchedNL(s r) Set(yb_enable_distinct_pushdown off)',
+    (1, 'BNL', 'BNL', '@L@ YbBatchedNL(@J@)',                        'Batched Nested Loop', false),
+    (2, 'HJ',  'HJ',  '@L@ HashJoin(@J@)',                           'Hash Join',           false),
+    (3, 'MJ',  'MJ',  '@L@ MergeJoin(@J@)',                          'Merge Join',          false),
+    (4, 'NL',  'NL',  '@L@ NestLoop(@J@)',                           'Nested Loop',         false),
+    (11, 'BNL/p', 'BNL', '@L@ YbBatchedNL(@J@) Set(yb_enable_distinct_pushdown off)',
                                                                      'Batched Nested Loop', true),
-    (12, 'HJ/p',  'HJ',  'Leading((s r)) HashJoin(s r) Set(yb_enable_distinct_pushdown off)',
+    (12, 'HJ/p',  'HJ',  '@L@ HashJoin(@J@) Set(yb_enable_distinct_pushdown off)',
                                                                      'Hash Join',           true),
-    (13, 'MJ/p',  'MJ',  'Leading((s r)) MergeJoin(s r) Set(yb_enable_distinct_pushdown off)',
+    (13, 'MJ/p',  'MJ',  '@L@ MergeJoin(@J@) Set(yb_enable_distinct_pushdown off)',
                                                                      'Merge Join',          true),
-    (14, 'NL/p',  'NL',  'Leading((s r)) NestLoop(s r) Set(yb_enable_distinct_pushdown off)',
+    (14, 'NL/p',  'NL',  '@L@ NestLoop(@J@) Set(yb_enable_distinct_pushdown off)',
                                                                      'Nested Loop',         true);
 drop table if exists query_method_hints cascade;
 create table query_method_hints (qid int, label text, hint text not null,
                                  primary key (qid, label));
--- The hint a method runs a query with: the method's own hint, then the
--- query's hints for the method, if any.
+-- The hint a method runs a query with: the method's own hint with the query's
+-- leading_hint and join_rels, then the query's hints for the method, if any.
 drop function if exists method_hint cascade;
 create function method_hint(qid int, label text, hint text) returns text
 language sql stable as
 $$
-    select hint || coalesce(
-        (select ' ' || h.hint from query_method_hints h
-         where h.qid = method_hint.qid and h.label = method_hint.label), '');
+    select replace(replace(hint, '@L@', q.leading_hint), '@J@', q.join_rels)
+        || coalesce(
+            (select ' ' || h.hint from query_method_hints h
+             where h.qid = method_hint.qid and h.label = method_hint.label), '')
+    from queries q
+    where q.qid = method_hint.qid;
 $$;
 -- Run a single base query with the supplied hint comment under
 -- EXPLAIN (FORMAT JSON) and return the plan tree.  With exec (the default)
@@ -185,7 +195,8 @@ $$;
 -- "Read Metrics" (rocksdb seeks/nexts); SUMMARY ON adds the query-level
 -- "Storage Read Requests"/"Storage Rows Scanned" aggregates.  With
 -- exec = false the query is only planned.
--- The hint MUST precede EXPLAIN so pg_hint_plan reads it.
+-- The hint MUST precede EXPLAIN so pg_hint_plan reads it.  An empty hint runs
+-- the query without a hint comment.
 drop function if exists explain_join_json cascade;
 create function explain_join_json(hint text, query_sql text,
                                   exec boolean default true)
@@ -195,7 +206,7 @@ $$
 declare
     j jsonb;
 begin
-    execute '/*+ ' || hint || ' */ '
+    execute case when hint = '' then '' else '/*+ ' || hint || ' */ ' end
         || 'explain (format json'
         || case when exec then ', analyze, debug, dist, summary on' else '' end
         || ') '
@@ -225,6 +236,32 @@ $$
     select jsonb_path_query_first(
         node, 'strict $.**{0 to last} ? (exists(@."Alias"))'
     )->>'Alias';
+$$;
+-- Shape of a sub-plan: each node's type, join type, index, alias and
+-- conditions, followed by its children in parentheses.  Sub-plans of the same
+-- shape read the same relations through the same scans and joins.  A Sort,
+-- Hash or Materialize node has the shape of its input: it serves the join
+-- above it and reads nothing itself.
+drop function if exists plan_shape cascade;
+create function plan_shape(node jsonb) returns text
+language plpgsql immutable as
+$$
+declare
+    children text;
+begin
+    if node->>'Node Type' in ('Sort', 'Hash', 'Materialize') then
+        return plan_shape(node->'Plans'->0);
+    end if;
+    select string_agg(plan_shape(c), ', ' order by ord) into children
+    from jsonb_array_elements(node->'Plans') with ordinality t(c, ord);
+    return concat_ws(' ', node->>'Node Type', node->>'Join Type',
+                     node->>'Index Name', node->>'Alias',
+                     node->>'Join Filter', node->>'Hash Cond',
+                     node->>'Merge Cond', node->>'Index Cond',
+                     node->>'Storage Index Filter', node->>'Storage Filter',
+                     node->>'Filter')
+        || coalesce(' (' || children || ')', '');
+end;
 $$;
 -- Mask a cost as one '#' per integer digit (fraction dropped).  The collapsed
 -- test output prints masked costs so it shows each plan's relative magnitude
@@ -292,6 +329,8 @@ $$;
 -- join_plans: plan shape and costs from a plain EXPLAIN -- nothing is
 -- executed.  Feeds the up-front plan validation (method_ok / leading_ok), so
 -- hint failures surface without paying a run of every (query, method) pair.
+-- join_type, outer_shape and inner_shape serve the queries whose outer or
+-- inner side is a join.
 drop view if exists join_plans cascade;
 create view join_plans as
 select
@@ -302,6 +341,9 @@ select
     join_node->>'Node Type'                              join_node_type,
     side_alias(join_node->'Plans'->0)                    outer_alias,
     side_alias(join_node->'Plans'->1)                    inner_alias,
+    join_node->>'Join Type'                              join_type,
+    plan_shape(join_node->'Plans'->0)                    outer_shape,
+    plan_shape(join_node->'Plans'->1)                    inner_shape,
     (root->>'Startup Cost')::float8                      startup_cost,
     (root->>'Total Cost')::float8                        total_cost,
     (root->>'Plan Rows')::float8                         plan_rows,
@@ -408,11 +450,11 @@ select *,
                  rows between unbounded preceding and current row) rt_rank
 from m;
 -- join_choice: the join method the planner picks when the hint fixes only the
--- join order (Leading((s r)), no method), from a plain EXPLAIN.  Printed beside
--- the rankings, it asserts the planner's own choice on data whose fastest
--- method is measured.  For the distinct_inner queries, '/p' marks a choice
--- whose inner is not a distinct index scan, as the '/p' methods' inners are
--- not.
+-- join order (the query's leading_hint, no method), from a plain EXPLAIN.
+-- Printed beside the rankings, it asserts the planner's own choice on data
+-- whose fastest method is measured.  For the distinct_inner queries, '/p'
+-- marks a choice whose inner is not a distinct index scan, as the '/p'
+-- methods' inners are not.
 drop view if exists join_choice cascade;
 create view join_choice as
 select
@@ -424,7 +466,7 @@ select
                 then '/p' else '' end                    chosen
 from
     queries q,
-    lateral explain_join_json('Leading((s r))', q.query, false) plan,
+    lateral explain_join_json(q.leading_hint, q.query, false) plan,
     lateral (
         select jsonb_path_query_first(
             plan, 'strict $.**{0 to last} ? (@."Node Type" like_regex "(Join|Nested Loop)")')

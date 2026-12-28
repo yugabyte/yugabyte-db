@@ -28,14 +28,14 @@ public class GCPDiskLimitsTest {
 
   private static BaselineDiskLimit forStorageType(
       String instanceType, int numCores, StorageType storageType) {
-    return GCPDiskLimits.forAllStorageTypes(instanceType, numCores).stream()
+    return GCPDiskLimits.getBaselineDiskLimits(instanceType, numCores).stream()
         .filter(limits -> limits.storageType == storageType)
         .findFirst()
         .orElse(null);
   }
 
   private static Set<StorageType> storageTypesOf(String instanceType, int numCores) {
-    return GCPDiskLimits.forAllStorageTypes(instanceType, numCores).stream()
+    return GCPDiskLimits.getBaselineDiskLimits(instanceType, numCores).stream()
         .map(limits -> limits.storageType)
         .collect(toSet());
   }
@@ -240,10 +240,10 @@ public class GCPDiskLimitsTest {
   public void testSharedCoreTypes() {
     assertLimits("e2-medium", 2, StorageType.Persistent, 10_000, 200);
     assertNoLimits("e2-medium", 2, StorageType.Hyperdisk_Balanced);
-    assertTrue(GCPDiskLimits.forAllStorageTypes("e2-micro", 2).isEmpty());
-    assertTrue(GCPDiskLimits.forAllStorageTypes("e2-small", 2).isEmpty());
-    assertTrue(GCPDiskLimits.forAllStorageTypes("f1-micro", 1).isEmpty());
-    assertTrue(GCPDiskLimits.forAllStorageTypes("g1-small", 1).isEmpty());
+    assertTrue(GCPDiskLimits.getBaselineDiskLimits("e2-micro", 2).isEmpty());
+    assertTrue(GCPDiskLimits.getBaselineDiskLimits("e2-small", 2).isEmpty());
+    assertTrue(GCPDiskLimits.getBaselineDiskLimits("f1-micro", 1).isEmpty());
+    assertTrue(GCPDiskLimits.getBaselineDiskLimits("g1-small", 1).isEmpty());
   }
 
   @Test
@@ -279,8 +279,8 @@ public class GCPDiskLimitsTest {
     assertLimits("z4m-highmem-192-metal-cd", 192, StorageType.Hyperdisk_Balanced, 320_000, 12_500);
     assertLimits("z4m-highmem-192-metal-cd", 192, StorageType.Hyperdisk_Extreme, 500_000, 12_500);
     assertEquals(
-        GCPDiskLimits.forAllStorageTypes("z4m-highmem-192", 192),
-        GCPDiskLimits.forAllStorageTypes("z4m-highmem-192-cd", 192));
+        GCPDiskLimits.getBaselineDiskLimits("z4m-highmem-192", 192),
+        GCPDiskLimits.getBaselineDiskLimits("z4m-highmem-192-cd", 192));
 
     assertTrue(
         GCPDiskLimits.TABLES
@@ -351,7 +351,7 @@ public class GCPDiskLimitsTest {
       int expectedIops,
       int expectedMiBps) {
     List<BaselineDiskLimit> limits =
-        GCPDiskLimits.forAllStorageTypes(tables, instanceType, numCores);
+        GCPDiskLimits.getBaselineDiskLimits(tables, instanceType, numCores);
     assertEquals(instanceType, 1, limits.size());
     assertEquals(instanceType, StorageType.Hyperdisk_Extreme, limits.get(0).storageType);
     assertEquals(instanceType, expectedIops, limits.get(0).iops.intValue());
@@ -385,17 +385,17 @@ public class GCPDiskLimitsTest {
 
   @Test
   public void testNoLimits() {
-    assertTrue(GCPDiskLimits.forAllStorageTypes("n2-custom-1", 1).isEmpty());
-    assertTrue(GCPDiskLimits.forAllStorageTypes("x9-standard-8", 8).isEmpty());
-    assertTrue(GCPDiskLimits.forAllStorageTypes("", 8).isEmpty());
-    assertTrue(GCPDiskLimits.forAllStorageTypes(null, 8).isEmpty());
+    assertTrue(GCPDiskLimits.getBaselineDiskLimits("n2-custom-1", 1).isEmpty());
+    assertTrue(GCPDiskLimits.getBaselineDiskLimits("x9-standard-8", 8).isEmpty());
+    assertTrue(GCPDiskLimits.getBaselineDiskLimits("", 8).isEmpty());
+    assertTrue(GCPDiskLimits.getBaselineDiskLimits(null, 8).isEmpty());
   }
 
   @Test
   public void testSetLimits() {
     InstanceTypeDetails c3 = new InstanceTypeDetails();
     assertTrue(GCPDiskLimits.setLimits(c3, "c3-standard-88", 88));
-    assertEquals(GCPDiskLimits.forAllStorageTypes("c3-standard-88", 88), c3.baselineDiskLimits);
+    assertEquals(GCPDiskLimits.getBaselineDiskLimits("c3-standard-88", 88), c3.baselineDiskLimits);
     assertEquals(
         storageTypesOf("c3-standard-88", 88),
         c3.baselineDiskLimits.stream().map(limits -> limits.storageType).collect(toSet()));
