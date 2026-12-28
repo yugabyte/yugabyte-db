@@ -1121,7 +1121,7 @@ Status CatalogManager::TriggerDdlVerificationIfNeeded(
     }
     // Pick a table that is not in nochange_tables.
     for (const auto& [table_info, _] : verifier_state->tables | std::views::values) {
-      const auto& table_id = table->id();
+      const auto& table_id = table_info->id();
       if (!verifier_state->nochange_tables.contains(table_id)) {
         VLOG(3) << "Picked table " << table_id;
         table = table_info;
