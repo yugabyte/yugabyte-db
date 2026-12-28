@@ -129,6 +129,10 @@ COMMIT;
 
 ## Optimistic concurrency control
 
+{{< warning title="Deprecated" >}}
+The `yb_transaction_priority_lower_bound` and `yb_transaction_priority_upper_bound` parameters are deprecated. Do not use them in new applications. In a future release, all YSQL transactions will have the same priority, and setting these parameters will have no effect. With the default [Wait-on-Conflict](../../../../architecture/transactions/concurrency-control/#wait-on-conflict) policy, conflicting transactions wait for each other instead of being aborted based on priority.
+{{< /warning >}}
+
 As noted, all transactions are dynamically assigned a priority. This is a value in the range of `[0.0, 1.0]`. The current priority can be fetched using the `yb_get_current_transaction_priority` setting as follows:
 
 ```plpgsql

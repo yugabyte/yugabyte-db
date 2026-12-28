@@ -24,6 +24,10 @@ type: docs
 
 </ul>
 
+{{< warning title="Deprecated" >}}
+The `yb_transaction_priority_lower_bound` and `yb_transaction_priority_upper_bound` parameters are deprecated. Do not use them in new applications. In a future release, all YSQL transactions will have the same priority, and setting these parameters will have no effect. With the default [Wait-on-Conflict](../../../architecture/transactions/concurrency-control/#wait-on-conflict) policy, conflicting transactions wait for each other instead of being aborted based on priority.
+{{< /warning >}}
+
 When using YugabyteDB with the [Fail-on-Conflict](../../../architecture/transactions/concurrency-control/#fail-on-conflict) concurrency control policy, higher priority transactions can abort lower priority transactions when conflicts occur. External applications may control the priority of individual transactions using the YSQL parameters `yb_transaction_priority_lower_bound` and `yb_transaction_priority_upper_bound`.
 
 A random number between the lower and upper bound is picked and used to compute a transaction priority for the transactions in that session as explained in [Transaction Priorities](../../../architecture/transactions/transaction-priorities/).
