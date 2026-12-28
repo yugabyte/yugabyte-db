@@ -2696,6 +2696,62 @@ TEST_P(SkipIntentsIsolationTest, ExceptionBlockAfterSecondRefresh) {
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM mv_copy")), kNumRows);
 }
 
+// An EXCEPTION block that only rewrites the table leaves the transaction back at top level with the
+// fastpath still on, so later statements use it on the storage of the first rewrite.
+// 1. Take the transaction's snapshot, then TRUNCATE the table and reload it on the fastpath.
+// 2. TRUNCATE it again in an EXCEPTION block that raises an error.
+// 3. Check that an INSERT takes the fastpath, then modify and lock the reloaded rows.
+// 4. Write in a savepoint, roll back to it and check that only those writes are undone.
+// 5. Commit and check the rows.
+TEST_P(SkipIntentsIsolationTest, FastpathResumesAfterExceptionBlock) {
+  constexpr auto kNumRows = 100;
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (0, 0)"));
+
+  // Step 1
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), 1);
+  ASSERT_OK(conn.Execute("TRUNCATE t"));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO t SELECT g, g FROM generate_series(1, $0) g",
+                               kNumRows));
+
+  // Step 2
+  ASSERT_OK(conn.Execute(
+      "DO $$ BEGIN\n"
+      "  TRUNCATE t;\n"
+      "  PERFORM 1 / 0;\n"
+      "EXCEPTION WHEN division_by_zero THEN NULL;\n"
+      "END $$"));
+
+  // Step 3
+  const auto writes_before = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO t VALUES ($0, 0)", kNumRows + 1));
+  ASSERT_GT(ASSERT_RESULT(GetSkipIntentsCount()), writes_before);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>(
+      "UPDATE t SET v = -1 WHERE k = 1 RETURNING k")), 1);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT v FROM t WHERE k = 1 FOR UPDATE")), -1);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("DELETE FROM t WHERE k = 2 RETURNING k")), 2);
+
+  // Step 4
+  const std::string all_rows = "SELECT k, v FROM t ORDER BY k";
+  const auto rows_before = ASSERT_RESULT((conn.FetchRows<int32_t, int32_t>(all_rows)));
+  ASSERT_OK(conn.Execute("SAVEPOINT sp"));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO t VALUES ($0, 0)", kNumRows + 2));
+  ASSERT_OK(conn.ExecuteFormat("UPDATE t SET v = -9 WHERE k IN (1, 3, $0)", kNumRows + 1));
+  ASSERT_OK(conn.Execute("DELETE FROM t WHERE k = 4"));
+  ASSERT_NE(ASSERT_RESULT((conn.FetchRows<int32_t, int32_t>(all_rows))), rows_before);
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT sp"));
+  ASSERT_EQ(ASSERT_RESULT((conn.FetchRows<int32_t, int32_t>(all_rows))), rows_before);
+
+  // Step 5
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT((conn.FetchRows<int32_t, int32_t>(all_rows))), rows_before);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), kNumRows);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRows<int32_t>("SELECT k FROM t WHERE v <= 0 ORDER BY k")),
+            (std::vector<int32_t>{1, kNumRows + 1}));
+}
+
 // A table that is back on its original storage still counts as not new in the transaction. Here t
 // is rewritten only in the savepoint, so ROLLBACK TO returns t to the storage it had before the
 // transaction and resets both rd_newRelfilelocatorSubid and rd_firstRelfilelocatorSubid to 0. If t
