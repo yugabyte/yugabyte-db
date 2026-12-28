@@ -162,6 +162,9 @@ EXPECT_NEW = {
     ("conf/cluster_metrics.json", "PROMQL_NAME_REGEX"),
 }
 
+BAD_NAME = ('auto p = std::make_unique<OwningGaugePrototype<int>>("server", StrCat("x_", v), "l", '
+            'u, "d", l);\n')
+
 
 def run(root, *args):
     p = subprocess.run([sys.executable, LINT, "--root", root] + list(args),
@@ -310,6 +313,114 @@ class LintTest(unittest.TestCase):
         self._git_base()
         rc, _ = run(self.root, "--no-baseline-growth", "origin/does-not-exist")
         self.assertEqual(rc, 2)
+
+    def _write(self, rel, body):
+        with open(os.path.join(self.root, rel), "w") as f:
+            f.write(body)
+
+    def _branch_with_debt_landed_elsewhere(self):
+        """A branch off a base that holds an unbaselined bad name, src/landed.cc."""
+        g = self._git_base()
+        self._write("src/landed.cc", BAD_NAME)
+        g("add", "-A")
+        g("commit", "-qm", "landed without the gate")
+        g("branch", "base")
+        g("checkout", "-qb", "pr")
+        return g
+
+    def _gate(self):
+        return run(self.root, "--github", "--fail-on-stale", "--changed-since", "base",
+                   "--no-baseline-growth", "base")
+
+    def test_changed_since_fails_only_on_touched_files(self):
+        g = self._branch_with_debt_landed_elsewhere()
+        self._write("src/unrelated.cc", "int x;\n")
+        g("add", "-A")
+        rc, out = self._gate()
+        self.assertEqual(rc, 0, out)                        # someone else's name: listed only
+        self.assertIn("src/landed.cc", out)
+        self.assertNotIn("file=src/landed.cc", out)         # no annotation on this PR
+        self._write("src/mine.cc", BAD_NAME)
+        g("add", "-A")
+        rc, out = self._gate()
+        self.assertEqual(rc, 1, out)                        # this PR's own name still fails
+        self.assertIn("::error file=src/mine.cc", out)
+        self.assertIn("(1 blocking)", out)
+
+    def test_changed_since_uses_merge_base(self):
+        g = self._branch_with_debt_landed_elsewhere()
+        self._write("src/unrelated.cc", "int x;\n")
+        g("add", "-A")
+        g("commit", "-qm", "pr change")
+        g("checkout", "-q", "base")                         # the base fixes it after we branched
+        os.remove(os.path.join(self.root, "src/landed.cc"))
+        g("add", "-A")
+        g("commit", "-qm", "fix on base")
+        g("checkout", "-q", "pr")
+        rc, out = self._gate()
+        self.assertEqual(rc, 0, out)
+
+    def test_changed_since_scopes_stale_entries(self):
+        g = self._git_base()
+        os.remove(os.path.join(self.root, "py/bad.py"))     # fixed, baseline not updated
+        g("add", "-A")
+        g("commit", "-qm", "fixed without the gate")
+        g("branch", "base")
+        rc, out = self._gate()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1 stale", out)
+        # Renaming a file and fixing it leaves a stale entry under the old path. Git sees a
+        # rename, so the old path must still count as touched.
+        g("mv", "src/bad_ns.cc", "src/renamed.cc")
+        p = os.path.join(self.root, "src/renamed.cc")
+        with open(p) as f:
+            body = f.read()
+        self._write("src/renamed.cc", "// metric-name-lint: allow(x)" + body)
+        g("add", "-A")
+        rc, out = self._gate()
+        self.assertIn("0 new", out)                         # so only the stale entry can fail it
+        self.assertEqual(rc, 1, out)
+
+    def test_changed_since_scopes_baseline_growth(self):
+        g = self._branch_with_debt_landed_elsewhere()
+        os.remove(os.path.join(self.root, "py/bad.py"))     # we fix one and update the baseline,
+        g("add", "-A")
+        run(self.root, "--update-baseline")                 # which also records src/landed.cc
+        rc, out = self._gate()
+        self.assertEqual(rc, 0, out)
+        p = os.path.join(self.root, "metric_name_lint_baseline.json")
+        with open(p) as f:
+            data = json.load(f)
+        data["findings"].append({"fingerprint": "0" * 16, "rule": "DYNAMIC_NAME",
+                                 "path": "src/good.cc", "detail": "reserved for later"})
+        with open(p, "w") as f:
+            json.dump(data, f)
+        rc, out = self._gate()
+        self.assertEqual(rc, 1, out)                        # an entry with no finding behind it
+        self.assertIn("ADDS 1", out)
+
+    def test_changed_since_judges_gate_changes_on_whole_repo(self):
+        self._branch_with_debt_landed_elsewhere()
+        self._write(".metric-name-lint.json", json.dumps({"exclude": [], "family_min_size": 3,
+                                                          "guide": "X.md"}))
+        rc, out = self._gate()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("::error file=src/landed.cc", out)
+
+    def test_changed_since_rejects_bad_ref_and_scrape(self):
+        self._git_base()
+        self.assertEqual(run(self.root, "--changed-since", "origin/does-not-exist")[0], 2)
+        self.assertEqual(run(self.root, "--changed-since", "HEAD", "--scrape", os.devnull)[0], 2)
+
+    def test_generator_instances_have_no_finding(self):
+        # METRIC_NAMING.md tells readers this; if it changes, so should the "doesn't catch" list.
+        self._write("src/instances.cc", """
+            THREAD_POOL_METRICS_DEFINE(server, new_pool, "New pool");
+            auto t = MemTracker::FindOrCreateTracker(stream_id.ToString(), cdc_mem_tracker);
+        """)
+        self._write("src/svc.proto", "service S { rpc NewCall(Req) returns (Resp); }\n")
+        _, new = self.findings()
+        self.assertFalse({"src/instances.cc", "src/svc.proto"} & {f["path"] for f in new})
 
     def test_warn_only_does_not_grow_or_go_stale(self):
         g = self._git_base()

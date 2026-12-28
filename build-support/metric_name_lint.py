@@ -24,6 +24,7 @@ Zero dependencies (stdlib only, Python 3.8+). Usage:
   metric_name_lint.py                      # scan repo per .metric-name-lint.json, ratchet
   metric_name_lint.py --files a.cc b.go    # scan only these files (pre-commit / arc lint)
   metric_name_lint.py --github             # also emit GitHub Actions annotations
+  metric_name_lint.py --changed-since REF  # scan all, fail only for files changed since REF
   metric_name_lint.py --update-baseline    # accept current findings as the new baseline
   metric_name_lint.py --scrape dump.prom   # check a live /prometheus-metrics scrape
 
@@ -642,14 +643,33 @@ def write_baseline(path, findings):
         f.write("\n")
 
 
-def _git_show(root, ref, rel):
-    """Contents of ref:rel, or None if the path does not exist at ref. Any other git failure
-    (unknown ref, unfetched base) raises, so it can't be mistaken for 'no baseline yet'."""
+def _require_ref(root, ref):
     try:
         subprocess.check_output(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"],
                                 cwd=root, stderr=subprocess.DEVNULL)
     except (subprocess.CalledProcessError, OSError):
-        raise RuntimeError("cannot resolve git ref %r for the baseline-growth check" % ref)
+        raise RuntimeError("cannot resolve git ref %r" % ref)
+
+
+def changed_files(root, ref):
+    """Files this change touches: the working tree against its merge base with `ref`, so commits
+    that landed on `ref` in the meantime don't count. A rename counts as both paths, because a
+    stale baseline entry is recorded under the old one."""
+    _require_ref(root, ref)
+    try:
+        base = subprocess.check_output(["git", "merge-base", ref, "HEAD"], cwd=root, text=True,
+                                       stderr=subprocess.DEVNULL).strip()
+        out = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", "-z", base],
+                                      cwd=root, text=True, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError:
+        raise RuntimeError("cannot diff against the merge base with %r (shallow clone?)" % ref)
+    return {p for p in out.split("\0") if p}
+
+
+def _git_show(root, ref, rel):
+    """Contents of ref:rel, or None if the path does not exist at ref. Any other git failure
+    (unknown ref, unfetched base) raises, so it can't be mistaken for 'no baseline yet'."""
+    _require_ref(root, ref)
     p = subprocess.run(["git", "cat-file", "-e", "%s:%s" % (ref, rel)], cwd=root,
                        stderr=subprocess.DEVNULL)
     if p.returncode != 0:
@@ -711,10 +731,15 @@ def main(argv=None):
                          "origin/master); set METRIC_NAME_LINT_ALLOW_GROWTH=1 to override")
     ap.add_argument("--fail-on-stale", action="store_true",
                     help="fail if baseline has fixed entries (forces the baseline to shrink)")
+    ap.add_argument("--changed-since", metavar="GIT_REF",
+                    help="fail only for files changed since the merge base with GIT_REF; list "
+                         "findings in other files without failing")
     ap.add_argument("--arc-severity", choices=["error", "warning"], default="error",
                     help="severity of blocking findings in --format arc (warning keeps the "
                          "per-file lint advisory)")
     args = ap.parse_args(argv)
+    if args.scrape and args.changed_since:
+        ap.error("--changed-since doesn't apply to --scrape: a scrape has no source files")
 
     root = os.path.abspath(args.root or repo_root())
     cfg = load_config(root)
@@ -754,42 +779,63 @@ def main(argv=None):
     baseline = {} if args.no_baseline else load_baseline(base_path)
     warn_only = set() if args.strict else set(cfg["warn_only_rules"])
 
+    seen = {f.fingerprint for f in findings}
     grown = []
+    touched = None                              # None: every file counts
+    try:
+        if args.changed_since:
+            touched = changed_files(root, args.changed_since)
+            # New rules or settings can turn up findings in any file, so a change to the gate
+            # itself is judged on the whole repo.
+            if touched & {CONFIG_FILE, os.path.relpath(os.path.abspath(__file__), root)}:
+                touched = None
+        if args.no_baseline_growth:
+            grown = baseline_growth(root, args.no_baseline_growth, cfg, baseline, args.baseline)
+    except RuntimeError as e:
+        print("metric-name-lint: %s" % e, file=sys.stderr)
+        return 2
+
+    def in_scope(path):
+        return touched is None or path in touched
+
+    def is_growth(entry):
+        # An entry for an untouched file is fine if it records a finding that is really there
+        # (--update-baseline picks up names that landed elsewhere), but not if it reserves room
+        # for a future one.
+        return in_scope(entry["path"]) or (entry["rule"] != "CONFIG" and
+                                           entry["fingerprint"] not in seen)
+
+    grown = [e for e in grown if is_growth(e)]
     if args.no_baseline_growth:
-        try:
-            grown = baseline_growth(root, args.no_baseline_growth, cfg, baseline,
-                                    args.baseline)
-        except RuntimeError as e:
-            print("metric-name-lint: %s" % e, file=sys.stderr)
-            return 2
         if grown and os.environ.get("METRIC_NAME_LINT_ALLOW_GROWTH") == "1":
             print("metric-name-lint: baseline grew by %d entr%s (override approved)" %
                   (len(grown), "y" if len(grown) == 1 else "ies"))
             grown = []
     new = [f for f in findings if f.fingerprint not in baseline]
     known = [f for f in findings if f.fingerprint in baseline]
-    blocking = [f for f in new if f.rule not in warn_only]
+    blocking = [f for f in new if f.rule not in warn_only and in_scope(f.path)]
+    blocking_fps = {f.fingerprint for f in blocking}
+    elsewhere = [f for f in new if f.rule not in warn_only and not in_scope(f.path)]
     stale = []
     if scope_full:
-        seen = {f.fingerprint for f in findings}
         stale = [e for fp, e in baseline.items() if fp not in seen]
     # Warn-only findings (PromQL) never block, so a fixed one doesn't force a baseline update.
-    stale_blocking = [e for e in stale if e["rule"] not in warn_only]
+    stale_blocking = [e for e in stale if e["rule"] not in warn_only and in_scope(e["path"])]
 
     if args.format == "json":
         print(json.dumps({
             "new": [dict(rule=f.rule, path=f.path, line=f.line, message=f.message(),
-                         fingerprint=f.fingerprint, blocking=f.rule not in warn_only)
+                         fingerprint=f.fingerprint, blocking=f.fingerprint in blocking_fps)
                     for f in new],
             "baselined": len(known), "stale_baseline": stale}, indent=2))
     elif args.format == "arc":
         # One line per finding, consumed by yugabyte-db build-support/lint.py script-and-regex.
         for f in new:
-            sev = args.arc_severity if f.rule not in warn_only else "warning"
+            sev = args.arc_severity if f.fingerprint in blocking_fps else "warning"
             print("%s:%d:%s:%s:%s" % (f.path, f.line, sev, f.rule, f.message()))
     else:
         for f in new:
-            tag = "ERROR" if f.rule not in warn_only else "warn "
+            tag = "ERROR" if f.fingerprint in blocking_fps else "warn "
             print("%s %s:%d: %s" % (tag, f.path, f.line, f.message()))
         if stale:
             print("\nmetric-name-lint: %d baseline entr%s no longer found (fixed? run "
@@ -803,15 +849,23 @@ def main(argv=None):
                   (len(grown), "y" if len(grown) == 1 else "ies", DOC))
             for e in grown:
                 print("  + %s %s: %s" % (e["rule"], e["path"], e["detail"]))
+        if elsewhere:
+            print("\nmetric-name-lint: %d of these are in files this change doesn't touch, so they "
+                  "don't fail it" % len(elsewhere))
         print("\nmetric-name-lint: %d new (%d blocking), %d baselined, %d stale. Guide: %s" %
               (len(new), len(blocking), len(known), len(stale), DOC))
 
     if args.github:
         for f in new:
-            lvl = "error" if f.rule not in warn_only else "warning"
+            if not in_scope(f.path):
+                continue                        # don't annotate every PR with others' findings
+            lvl = "error" if f.fingerprint in blocking_fps else "warning"
             msg = f.message().replace("%", "%25").replace("\n", "%0A")
             print("::%s file=%s,line=%d,title=metric-name-lint %s::%s" %
                   (lvl, f.path, max(f.line, 1), f.rule, msg))
+        if elsewhere:
+            print("::warning title=metric-name-lint::%d new findings in files this change doesn't "
+                  "touch; see the log" % len(elsewhere))
         if stale:
             print("::warning title=metric-name-lint::%d baseline entries are fixed; run "
                   "metric_name_lint.py --update-baseline to shrink the baseline" % len(stale))

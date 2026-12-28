@@ -10,6 +10,23 @@ and security fixes follow its
 Before you write a change, read [REVIEW.md](REVIEW.md) and the guides it links for the files
 you change. Write the change to those rules, and check it against them before you call it done.
 
+## Metric names
+
+Before you add or rename a metric, read
+[METRIC_NAMING.md](../src/yb/util/METRIC_NAMING.md), which defines rules MN1-MN8. In YBA:
+
+- `PlatformMetrics` derives the exported name from the enum constant (`HEALTH_CHECK_STATUS` becomes
+  `ybp_health_check_status`). Add one constant per quantity, not one per server type, check or task
+  (MN4), and put the value in a label.
+- In a Prometheus collector, in Java or in node agent, the name is a string literal and the value goes
+  in `labelNames` or the `*Vec` labels (MN1).
+- `HEALTH_CHECK_MASTER_*` and `HEALTH_CHECK_TSERVER_*` are existing debt, not a pattern to copy.
+- A rename breaks customer dashboards and alerts, and folding a family into labels renames every
+  metric in it (MN8). Don't do either as a side effect of another change.
+
+Before you finish, run `python3 build-support/metric_name_lint.py --files <changed files>` from the
+repo root, and list the metric names you added or changed in the PR description.
+
 ## v2 REST API
 
 The v2 API is defined in OpenAPI and its Play controllers are generated. API clients include

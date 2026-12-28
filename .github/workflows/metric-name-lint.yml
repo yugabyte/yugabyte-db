@@ -9,7 +9,9 @@ name: metric-name-lint
 # and force every consumer to regex-parse __name__.
 #
 # Ratchet semantics:
-#   * NEW violations fail.
+#   * NEW violations fail, but only in files the PR changes (--changed-since). A bad name that
+#     reached the base branch some other way is listed without failing everyone else's PR. The
+#     same goes for the stale and growth checks below.
 #   * Existing debt lives in build-support/metric_name_lint_baseline.json and is reported only.
 #   * The baseline may only shrink: fixing an entry without removing it fails
 #     (--fail-on-stale), and a PR that ADDS entries fails unless it carries the
@@ -18,10 +20,10 @@ name: metric-name-lint
 #
 # The same checker also runs per-file via .arclint (build-support/lint.py), so authors see
 # findings locally and in the pr-lint job. During evaluation it reports there as WARNINGS
-# (--arc-severity warning), so pr-lint does not fail on it. This workflow is the full-repo check
-# the per-file mode can't do: cross-file families, stale-baseline detection and
+# (--arc-severity warning), so pr-lint does not fail on it. This workflow scans the full repo for
+# what the per-file mode can't do: cross-file families, stale-baseline detection and
 # baseline-growth protection. Changing .metric-name-lint.json's gate settings counts as
-# baseline growth.
+# baseline growth, and a PR that changes them or the checker is judged on the whole repo.
 #
 # Advisory while the team evaluates it: not a required check yet. To make the gate blocking,
 # drop --arc-severity from .arclint and mark this check required.
@@ -76,6 +78,7 @@ jobs:
           args=(--github --fail-on-stale)
           if [[ -n "${{ github.base_ref }}" ]]; then
             git fetch -q origin "${{ github.base_ref }}"
+            args+=(--changed-since "origin/${{ github.base_ref }}")
             args+=(--no-baseline-growth "origin/${{ github.base_ref }}")
           fi
           python3 build-support/metric_name_lint.py "${args[@]}"
