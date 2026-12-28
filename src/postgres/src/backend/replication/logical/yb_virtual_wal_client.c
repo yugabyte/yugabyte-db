@@ -26,6 +26,7 @@
 #include <inttypes.h>
 
 #include "access/xact.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_publication.h"
 #include "commands/yb_cmds.h"
 #include "pg_yb_utils.h"
@@ -558,6 +559,20 @@ YbResetVirtualWalCatalogSnapshot(void)
 	 * later catalog reads pick a fresh read time.
 	 */
 	YbInvalidateCatalogSnapshot();
+}
+
+/*
+ * The output plugin finds a partition's ancestors through pg_class
+ * (relispartition) and the pg_inherits cache, so flush both at the point of
+ * the transaction where a partition ATTACH/DETACH took effect.
+ */
+void
+YbFlushPartitionAncestorCaches(void)
+{
+	if (!*YBCGetGFlags()->ysql_yb_enable_cdc_dynamic_partition_tables)
+		return;
+	CatalogCacheFlushCatalog(RelationRelationId);
+	YbPgInheritsCacheInvalidate(InvalidOid);
 }
 
 static void
