@@ -70,7 +70,7 @@ static int	_SPI_connected = -1;	/* current stack index */
 /*
  * YB: True if the current top-level CALL/DO ran a statement not safe to retry.
  * Reset at outermost SPI_connect_ext(); consumed by YbProcRetryBlocked() /
- * yb_is_retry_possible() in postgres.c. See YbIsRetriableProcStmtTag for the
+ * yb_is_retry_possible() in yb_retry.c. See YbIsRetriableProcStmtTag for the
  * safe set.
  */
 static bool yb_proc_retry_blocked = false;

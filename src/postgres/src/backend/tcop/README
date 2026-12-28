@@ -22,8 +22,8 @@ transparently retries these at the query layer when the retry is safe.
 
 | # | Retry | Where |
 |---|-------|-------|
-| 1 | Schema / catalog cache mismatch | `YBPrepareCacheRefreshIfNeeded` (postgres.c) |
-| 2 | Serialization errors (read restart / conflict / deadlock / aborted) | `yb_is_retry_possible` + `yb_exec_query_wrapper` (postgres.c) |
+| 1 | Schema / catalog cache mismatch | `YBPrepareCacheRefreshIfNeeded` (yb_retry.c) |
+| 2 | Serialization errors (read restart / conflict / deadlock / aborted) | `yb_is_retry_possible` + `yb_exec_query_wrapper` (yb_retry.c) |
 | 3 | RPC retries, query -> storage | pggate / docdb |
 | 4 | Wait-queue retries | docdb wait queues |
 | 5 | Storage-layer read-restart retries | docdb |
@@ -55,7 +55,7 @@ must survive across attempts.
 ### Which statements are retried
 
 See the "Supported retries" comment block in `yb_is_retry_possible`
-(postgres.c) for the per-isolation, per-error-kind matrix. The two
+(yb_retry.c) for the per-isolation, per-error-kind matrix. The two
 opt-in GUCs -- `yb_extra_commands_to_retry` (top level) and
 `yb_extra_commands_to_retry_in_proc` (inside CALL/DO bodies) -- widen
 that set.
