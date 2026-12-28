@@ -112,6 +112,18 @@ typename DecodePolicy<kDescribeErrors>::StatusType ConsumePrimitiveValuesFromKey
   }, n_values_limit);
 }
 
+// Adds the number of consumed values to num_values.
+template <bool kDescribeErrors>
+typename DecodePolicy<kDescribeErrors>::StatusType ConsumePrimitiveValuesFromKey(
+    Slice* slice, AllowSpecial allow_special, size_t* num_values,
+    int n_values_limit = kNumValuesNoLimit) {
+  return ConsumePrimitiveValuesFromKey<kDescribeErrors>(
+      slice, allow_special, [slice, num_values] {
+    ++*num_values;
+    return KeyEntryValue::DecodeKey<kDescribeErrors>(slice, /* out= */ nullptr);
+  }, n_values_limit);
+}
+
 template <bool kDescribeErrors>
 typename DecodePolicy<kDescribeErrors>::StatusType ConsumePrimitiveValuesFromKey(
     Slice* slice, AllowSpecial allow_special, KeyEntryValues* result,
@@ -483,33 +495,36 @@ std::optional<std::pair<size_t, bool>> DocKey::TryGetEncodedSizeAndHashPresent(
   return std::make_pair(decoder.left_input().cdata() - initial_begin, hash_present);
 }
 
+namespace {
+
+class NumHashColumnsCallback : public DummyCallback {
+ public:
+  explicit NumHashColumnsCallback(size_t* num_hash_columns) : num_hash_columns_(num_hash_columns) {}
+
+  size_t* hashed_group() const {
+    return num_hash_columns_;
+  }
+
+ private:
+  size_t* num_hash_columns_;
+};
+
+} // namespace
+
 std::optional<size_t> DocKey::TryGetEncodedPrefixSize(Slice slice, size_t num_key_columns) {
-  using Policy = DecodePolicy<false>;
   DocKeyDecoder decoder(slice);
-  if (!DOCKV_DECODE_VERIFY_RESULT(decoder.DecodeCotableId<false>(/* uuid= */ nullptr))) {
-    DOCKV_DECODE_RETURN_NOT_OK(decoder.DecodeColocationId<false>(/* colocation_id= */ nullptr));
-  }
-  const bool has_hash = DOCKV_DECODE_VERIFY_RESULT(
-      decoder.DecodeHashCode<false>(/* out= */ nullptr, AllowSpecial::kFalse));
-  auto& input = *decoder.mutable_input();
   size_t num_decoded = 0;
-  const auto skip_columns = [&input, &num_decoded](size_t max_columns) {
-    return ConsumePrimitiveValuesFromKey<false>(
-        &input, AllowSpecial::kFalse, [&input, &num_decoded] {
-      ++num_decoded;
-      return KeyEntryValue::DecodeKey<false>(&input, /* out= */ nullptr);
-    }, narrow_cast<int>(max_columns));
-  };
-  if (has_hash) {
-    // The limit is one column more than we need, so we either consume the group's end marker or see
-    // that the prefix would only include a part of the hash columns.
-    DOCKV_DECODE_RETURN_NOT_OK(skip_columns(num_key_columns + 1));
-    if (num_decoded > num_key_columns) {
-      return std::nullopt;
-    }
+  // Everything before the range columns, including the hash group's end marker.
+  if (!DoDecode<false>(
+          &decoder, DocKeyPart::kUpToHash, AllowSpecial::kFalse,
+          NumHashColumnsCallback(&num_decoded)).ok() ||
+      num_decoded > num_key_columns) {
+    return std::nullopt;
   }
-  DOCKV_DECODE_RETURN_NOT_OK(skip_columns(num_key_columns - num_decoded));
-  if (num_decoded < num_key_columns) {
+  if (!ConsumePrimitiveValuesFromKey<false>(
+          decoder.mutable_input(), AllowSpecial::kFalse, &num_decoded,
+          narrow_cast<int>(num_key_columns - num_decoded)).ok() ||
+      num_decoded < num_key_columns) {
     return std::nullopt;
   }
   return decoder.ConsumedSizeFrom(slice.data());
