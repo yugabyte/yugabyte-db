@@ -1178,7 +1178,8 @@ TEST_F(SnapshotTest, UnflushedDeleteReplayedOnRestart) {
     // flushed frontier: bootstrap will replay it.
     auto tablet = ASSERT_RESULT(peer->shared_tablet());
     const auto flushed_op_id = docdb::MaxPersistentOpIdForDb(
-        tablet->regular_db(), /* invalid_if_no_new_data = */ false);
+        tablet->regular_db(), /* invalid_if_no_new_data = */ false,
+        storage::IncludeMemTableWithoutEntries::kTrue);
     const auto last_op_id = peer->GetLatestLogEntryOpId();
     LOG(INFO) << peer->LogPrefix() << "flushed op id: " << flushed_op_id
               << ", last log op id: " << last_op_id;

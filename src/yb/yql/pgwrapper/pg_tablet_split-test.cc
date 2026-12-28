@@ -54,6 +54,8 @@
 
 #include "yb/gutil/dynamic_annotations.h"
 
+#include "yb/integration-tests/cluster_itest_util.h"
+
 #include "yb/master/catalog_entity_info.h"
 #include "yb/master/catalog_manager_if.h"
 #include "yb/master/master_admin.pb.h"
@@ -1211,6 +1213,85 @@ TEST_F_EX(PgTabletSplitTest, InListReadOfRangeSplitChildBeforePostSplitCompactio
           PgTabletSplitInListTest) {
   ASSERT_NO_FATALS(TestInListReadOfSplitChildBeforePostSplitCompaction(
       /* range_partitioned= */ true));
+}
+
+// A column_lists read whose tablets split between pages, in several rounds, so children that have
+// served pages split again. With one row per key, pages end at a chunk boundary; with three, inside
+// a chunk. Cursors stop at different rows, so children get positions on either side of a split.
+TEST_F(PgTabletSplitTest, HashColumnListsReadAcrossSplit) {
+  constexpr int kNumKeys = 500;
+  constexpr int kNumCursors = 4;
+  constexpr int kNumSplitRounds = 3;
+  constexpr int kRowsPerCursorStep = 20;
+  using Row = std::tuple<int32_t, int32_t>;
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("SET yb_push_hash_column_lists_to_docdb = true"));
+  ASSERT_OK(conn.Execute("SET yb_fetch_row_limit = 10"));
+  std::string in_list;
+  for (int h = 1; h <= kNumKeys; ++h) {
+    in_list += (h == 1 ? "" : ", ") + std::to_string(h);
+  }
+
+  for (const int rows_per_key : {1, 3}) {
+    SCOPED_TRACE(Format("rows_per_key: $0", rows_per_key));
+    const auto table = Format("t$0", rows_per_key);
+    ASSERT_OK(conn.ExecuteFormat(
+        "CREATE TABLE $0(h INT, r INT, PRIMARY KEY((h) HASH, r ASC)) SPLIT INTO 1 TABLETS",
+        table));
+    ASSERT_OK(conn.ExecuteFormat(
+        "INSERT INTO $0 SELECT h, r FROM generate_series(1, $1) h, generate_series(1, $2) r",
+        table, kNumKeys, rows_per_key));
+    ASSERT_OK(WaitForIntentsAppliedAndFlush());
+    const auto table_id = ASSERT_RESULT(GetTableIDFromTableName(table));
+    std::vector<Row> expected;
+    for (int h = 1; h <= kNumKeys; ++h) {
+      for (int r = 1; r <= rows_per_key; ++r) {
+        expected.emplace_back(h, r);
+      }
+    }
+
+    const auto select = Format("SELECT h, r FROM $0 WHERE h IN ($1)", table, in_list);
+    ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    std::vector<std::vector<Row>> rows(kNumCursors);
+    for (int i = 0; i < kNumCursors; ++i) {
+      ASSERT_OK(conn.ExecuteFormat("DECLARE c$0 CURSOR FOR $1", i, select));
+    }
+    size_t num_tablets = 1;
+    for (int round = 0; round < kNumSplitRounds; ++round) {
+      SCOPED_TRACE(Format("round: $0", round));
+      for (int i = 0; i < kNumCursors; ++i) {
+        const auto fetched = ASSERT_RESULT((conn.FetchRows<int32_t, int32_t>(
+            Format("FETCH $0 FROM c$1", (i + 1) * kRowsPerCursorStep, i))));
+        rows[i].insert(rows[i].end(), fetched.begin(), fetched.end());
+      }
+      // Split every tablet. A child can split only after its post-split compaction and after its
+      // parent is deleted, so wait for both before the next round.
+      std::vector<TabletId> parents;
+      for (const auto& peer : ListTableActiveTabletLeadersPeers(cluster_.get(), table_id)) {
+        parents.push_back(peer->tablet_id());
+        ASSERT_OK(InvokeSplitTabletRpcAndWaitForDataCompacted(cluster_.get(), peer->tablet_id()));
+      }
+      num_tablets *= 2;
+      ASSERT_OK(WaitForSplitCompletion(table_id, num_tablets));
+      auto* catalog_mgr = ASSERT_RESULT(catalog_manager());
+      for (const auto& parent : parents) {
+        ASSERT_OK(itest::WaitForTabletIsDeletedOrHidden(
+            catalog_mgr, parent, MonoDelta::FromSeconds(30) * kTimeMultiplier));
+      }
+    }
+
+    for (int i = 0; i < kNumCursors; ++i) {
+      SCOPED_TRACE(Format("cursor: $0", i));
+      const auto rest = ASSERT_RESULT((conn.FetchRows<int32_t, int32_t>(
+          Format("FETCH ALL FROM c$0", i))));
+      auto& all = rows[i];
+      all.insert(all.end(), rest.begin(), rest.end());
+      std::sort(all.begin(), all.end());
+      EXPECT_EQ(all, expected);
+    }
+    ASSERT_OK(conn.CommitTransaction());
+  }
 }
 
 TEST_F(PgTabletSplitTest, SplitSequencesDataTable) {

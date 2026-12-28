@@ -326,22 +326,36 @@ def run_golint(linter: Linter, files: list[str]) -> list[Message]:
 # too; no configured regex has one.
 _PERL_NAMED_GROUP = re.compile(r"(?<!\\)((?:\\\\)*)\(\?<([A-Za-z_]\w*)>")
 
+_PERL_FLAGS = {"i": re.IGNORECASE, "m": re.MULTILINE, "s": re.DOTALL}
+
 
 def _parse_perl_regex(raw_regex: str) -> re.Pattern:
     """Convert a Perl-style ``/pattern/flags`` string (as used in .lint) into a Python pattern."""
     delim = raw_regex[0]
-    end = raw_regex.rfind(delim)
+    # As arcanist (PHP's preg_match) does, reject a letter, digit, or backslash as the delimiter,
+    # and end the pattern at the first unescaped delimiter, even inside [...].  Bracket-pair
+    # delimiters such as {...} and leading whitespace are not handled.  .arclint uses neither.
+    if delim.isalnum() or delim == "\\":
+        raise ValueError(f"delimiter {delim!r} must not be alphanumeric or backslash in "
+                         f"{raw_regex!r}")
+    end = 1
+    while end < len(raw_regex) and raw_regex[end] != delim:
+        end += 2 if raw_regex[end] == "\\" else 1
+    if end >= len(raw_regex):
+        raise ValueError(f"no ending delimiter {delim!r} in {raw_regex!r}")
     # arcanist (PHP/PCRE) accepts both (?P<name>...) and (?<name>...); Python's re only accepts
     # the first, so rewrite the second.
     body = _PERL_NAMED_GROUP.sub(r"\1(?P<\2>", raw_regex[1:end])
-    flags_str = raw_regex[end + 1:]
+    # Skip a space, LF, or CR, as PHP does, and reject any other modifier not in _PERL_FLAGS rather
+    # than ignore it.  PHP rejects some of those with "Unknown modifier", and the rest, such as x,
+    # have no translation here.
     re_flags = 0
-    if "i" in flags_str:
-        re_flags |= re.IGNORECASE
-    if "s" in flags_str:
-        re_flags |= re.DOTALL
-    if "m" in flags_str:
-        re_flags |= re.MULTILINE
+    for flag in raw_regex[end + 1:]:
+        if flag in " \n\r":
+            continue
+        if flag not in _PERL_FLAGS:
+            raise ValueError(f"unsupported modifier {flag!r} in {raw_regex!r}")
+        re_flags |= _PERL_FLAGS[flag]
     return re.compile(body, re_flags)
 
 
@@ -442,6 +456,12 @@ def main() -> int:
         except Exception as exc:  # pylint: disable=broad-exception-caught
             print(f"[lint] {linter.name} failed: {exc}", file=sys.stderr)
             traceback.print_exc()
+            # The linter didn't finish, so its files must not pass: some may not have been
+            # checked, and the findings for the ones that were are lost.
+            where = matched[0] if len(matched) == 1 else f"{matched[0]} (+{len(matched) - 1} more)"
+            all_msgs.append(Message(where, None, "error", "runner-failed",
+                                    f"linter failed to run: {type(exc).__name__}: {exc}",
+                                    linter.name))
 
     for m in all_msgs:
         print(m.format())

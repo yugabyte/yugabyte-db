@@ -5,37 +5,50 @@ package com.yugabyte.yw.commissioner.tasks;
 import static com.yugabyte.yw.common.ApiUtils.getTestUserIntent;
 import static com.yugabyte.yw.common.AssertHelper.assertJsonEqual;
 import static com.yugabyte.yw.common.ModelFactory.createUniverse;
+import static com.yugabyte.yw.models.TaskInfo.State.Failure;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.lenient;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.kms.KmsKeyCheckRunner;
+import com.yugabyte.yw.common.kms.services.EncryptionAtRestService;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.InstanceType;
+import com.yugabyte.yw.models.KmsHistory;
+import com.yugabyte.yw.models.KmsHistoryId;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
+import java.time.Duration;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Test;
@@ -49,14 +62,20 @@ public class PauseUniverseTest extends CommissionerBaseTest {
 
   @Before
   public void setUp() {
-    ShellResponse dummyShellResponse = new ShellResponse();
-    dummyShellResponse.message = "true";
-    when(mockNodeManager.nodeCommand(any(), any()))
-        .then(
+    mockNodeCommands(Collections.emptySet());
+  }
+
+  // The List command returns no instance for the nodes in missingNodeNames.
+  private void mockNodeCommands(Set<String> missingNodeNames) {
+    lenient()
+        .doAnswer(
             invocation -> {
               if (invocation.getArgument(0).equals(NodeManager.NodeCommandType.List)) {
                 ShellResponse listResponse = new ShellResponse();
                 NodeTaskParams params = invocation.getArgument(1);
+                if (missingNodeNames.contains(params.nodeName)) {
+                  return listResponse;
+                }
                 if (params.nodeUuid == null) {
                   listResponse.message = "{\"universe_uuid\":\"" + params.getUniverseUUID() + "\"}";
                 } else {
@@ -71,7 +90,9 @@ public class PauseUniverseTest extends CommissionerBaseTest {
                 return listResponse;
               }
               return ShellResponse.create(ShellResponse.ERROR_CODE_SUCCESS, "true");
-            });
+            })
+        .when(mockNodeManager)
+        .nodeCommand(any(), any());
   }
 
   private void setupUniverse(boolean updateInProgress) {
@@ -239,5 +260,167 @@ public class PauseUniverseTest extends CommissionerBaseTest {
         taskParams.getUniverseUUID(),
         TaskType.PauseUniverse,
         taskParams);
+  }
+
+  // Pause must fail before it stops any process when KMS cannot return the universe key.
+  @Test
+  public void testPauseUniverseFailsWhenKmsKeyUnavailable() {
+    setupUniverse(false);
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    PauseUniverse.Params taskParams = new PauseUniverse.Params();
+    taskParams.customerUUID = defaultCustomer.getUuid();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.AnsibleClusterServerCtl));
+  }
+
+  // A pause that fails in the KMS check never froze the universe, so YBA refuses a retry. A new
+  // pause runs the check again.
+  @Test
+  public void testPauseFailedInKmsCheckIsNotRetryable() {
+    setupUniverse(false);
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    PauseUniverse.Params taskParams = new PauseUniverse.Params();
+    taskParams.customerUUID = defaultCustomer.getUuid();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertKmsCheckFailed(taskInfo);
+    CustomerTask customerTask =
+        CustomerTask.create(
+            defaultCustomer,
+            defaultUniverse.getUniverseUUID(),
+            taskInfo.getUuid(),
+            CustomerTask.TargetType.Universe,
+            CustomerTask.TaskType.Pause,
+            defaultUniverse.getName());
+    assertFalse(customerTaskManager.isTaskRetryable(customerTask, taskInfo));
+  }
+
+  // A hung KMS call fails the check at the universe timeout (1s), not the global one (1 minute).
+  @Test(timeout = 30000)
+  public void testPauseFailsWhenKmsHangs() throws Exception {
+    setupUniverse(false);
+    EncryptionAtRestService<?> keyService =
+        setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), true /* kmsWorks */);
+    CountDownLatch release = new CountDownLatch(1);
+    lenient()
+        .when(keyService.retrieveKeyFromKms(any(), any(), any(), any()))
+        .thenAnswer(
+            inv -> {
+              release.await();
+              return "some_key_val".getBytes();
+            });
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue(UniverseConfKeys.kmsUniverseKeyPrecheckTimeout.getKey(), "1s");
+    try {
+      PauseUniverse.Params taskParams = new PauseUniverse.Params();
+      taskParams.customerUUID = defaultCustomer.getUuid();
+      TaskInfo taskInfo = submitTask(taskParams);
+      assertEquals(Failure, taskInfo.getTaskState());
+      TaskInfo check = getKmsCheck(taskInfo);
+      assertEquals(Failure, check.getTaskState());
+      assertThat(
+          check.getErrorMessage(),
+          containsString("did not return the universe key within 1 second"));
+      assertTrue(
+          taskInfo.getSubTasks().stream()
+              .noneMatch(t -> t.getTaskType() == TaskType.AnsibleClusterServerCtl));
+      assertFalse(
+          Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+              .getUniverseDetails()
+              .updateInProgress);
+    } finally {
+      release.countDown();
+    }
+  }
+
+  // A KMS config with 2 hung calls fails new checks at once, before they wait for the timeout.
+  @Test(timeout = 30000)
+  public void testPauseFailsAtOnceWhenKmsHasHungCalls() throws Exception {
+    setupUniverse(false);
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), true /* kmsWorks */);
+    UUID configUuid =
+        KmsHistory.getActiveHistory(
+                defaultUniverse.getUniverseUUID(), KmsHistoryId.TargetType.UNIVERSE_KEY)
+            .getConfigUuid();
+    KmsKeyCheckRunner runner = app.injector().instanceOf(KmsKeyCheckRunner.class);
+    CountDownLatch release = new CountDownLatch(1);
+    try {
+      for (int i = 0; i < 2; i++) {
+        assertThrows(
+            TimeoutException.class,
+            () ->
+                runner.call(
+                    configUuid,
+                    () -> {
+                      // Like a socket read, ignores the interrupt of the timed-out wait.
+                      Uninterruptibles.awaitUninterruptibly(release);
+                      return null;
+                    },
+                    Duration.ofMillis(100)));
+      }
+      PauseUniverse.Params taskParams = new PauseUniverse.Params();
+      taskParams.customerUUID = defaultCustomer.getUuid();
+      TaskInfo taskInfo = submitTask(taskParams);
+      assertEquals(Failure, taskInfo.getTaskState());
+      assertThat(
+          getKmsCheck(taskInfo).getErrorMessage(),
+          containsString("is not answering: 2 earlier calls have not returned"));
+    } finally {
+      release.countDown();
+    }
+  }
+
+  // PLAT-24083: a node whose instance was terminated outside YBA must fail Pause before the
+  // universe is frozen, so the node can still be replaced or removed.
+  @Test
+  public void testPauseUniverseFailsBeforeFreezeWhenInstanceMissing() {
+    setupUniverse(false);
+    String missingNodeName =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getNodes()
+            .iterator()
+            .next()
+            .nodeName;
+    mockNodeCommands(Set.of(missingNodeName));
+    PauseUniverse.Params taskParams = new PauseUniverse.Params();
+    taskParams.customerUUID = defaultCustomer.getUuid();
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertThat(taskInfo.getErrorMessage(), containsString("no cloud instance found"));
+    assertThat(taskInfo.getErrorMessage(), containsString(missingNodeName));
+    assertTrue(taskInfo.getSubTasks().isEmpty());
+
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+    assertFalse(details.universePaused);
+    assertFalse(details.updateInProgress);
+    assertNull(details.updatingTaskUUID);
+    assertNull(details.placementModificationTaskUuid);
+    for (NodeDetails node : universe.getNodes()) {
+      assertEquals(NodeDetails.NodeState.Live, node.state);
+    }
+
+    // The universe doesn't point at the failed task, so it can't be retried past the check; the
+    // user has to submit a new Pause, which runs the check again.
+    CustomerTask.create(
+        defaultCustomer,
+        universe.getUniverseUUID(),
+        taskInfo.getUuid(),
+        CustomerTask.TargetType.Universe,
+        CustomerTask.TaskType.Pause,
+        universe.getName());
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                customerTaskManager.retryCustomerTask(
+                    defaultCustomer.getUuid(), taskInfo.getUuid()));
+    assertThat(e.getMessage(), containsString("cannot be retried"));
   }
 }

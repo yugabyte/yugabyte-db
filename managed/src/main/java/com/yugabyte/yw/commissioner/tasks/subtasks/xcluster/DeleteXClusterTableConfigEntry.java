@@ -25,6 +25,10 @@ public class DeleteXClusterTableConfigEntry extends XClusterConfigTaskBase {
 
     // The list of tables to delete from the xCluster config object.
     public Set<String> tableIds;
+
+    // The names of the databases that stop being part of the xCluster config because all of their
+    // tables in it are deleted from it, if any.
+    public Set<String> droppedDatabases;
   }
 
   @Override
@@ -45,6 +49,9 @@ public class DeleteXClusterTableConfigEntry extends XClusterConfigTaskBase {
     XClusterConfig xClusterConfig = getXClusterConfigFromTaskParams();
 
     xClusterConfig.removeTables(taskParams().tableIds);
+    if (taskParams().droppedDatabases != null) {
+      xClusterConfig.clearExternallyOwnedPitrConfigs(taskParams().droppedDatabases);
+    }
 
     log.info("Completed {}", getName());
   }

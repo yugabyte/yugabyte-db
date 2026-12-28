@@ -16,6 +16,10 @@
 
 #include "yb/dockv/value_type.h"
 
+#include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_metadata.h"
+#include "yb/tablet/tablet_peer.h"
+
 #include "yb/util/backoff_waiter.h"
 
 #include "yb/yql/pgwrapper/pg_test_utils.h"
@@ -24,6 +28,8 @@
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(enable_table_owned_vector_reverse_mapping);
+DECLARE_bool(flush_rocksdb_on_shutdown);
+DECLARE_bool(vector_index_store_payload);
 DECLARE_bool(ysql_enable_packed_row);
 DECLARE_bool(ysql_use_packed_row_v2);
 DECLARE_int32(timestamp_history_retention_interval_sec);
@@ -213,6 +219,88 @@ TEST_P(PgVectorIndexReverseMappingCompactionGcColocatedTest, DropTable) {
   // Keep the colocated tablet alive via dummy; compact and dump through that table.
   ASSERT_OK(CompactTabletForTable("dummy"));
   ASSERT_STR_EQ_VERBOSE_TRIMMED("", ASSERT_RESULT(DumpSingleTabletReverseMapping("dummy")));
+}
+
+// Covers GH#40775. A delete list does not say which table its vectors are from, so a tablet writes
+// the reverse mapping tombstones only while one of its tables writes the reverse mapping.
+TEST_P(PgVectorIndexReverseMappingCompactionGcColocatedTest, DeletionTombstones) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(conn.Execute("CREATE TABLE dummy (id int PRIMARY KEY)"));
+  ASSERT_OK(InsertRows(conn, 1, 3));
+  ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 1"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_STR_EQ_VERBOSE_TRIMMED("", ASSERT_RESULT(DumpSingleTabletReverseMapping()));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = false;
+  // The vector column is added later, so the new table starts to write the reverse mapping then.
+  ASSERT_OK(conn.Execute("CREATE TABLE mapped (id int PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("ALTER TABLE mapped ADD COLUMN embedding vector(3)"));
+  ASSERT_OK(conn.Execute("INSERT INTO mapped VALUES (7, '[7, 7, 7]')"));
+  ASSERT_OK(conn.Execute("DELETE FROM mapped WHERE id = 7"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  const auto with_mapped = ASSERT_RESULT(DumpSingleTabletReverseMapping());
+  ASSERT_STR_EQ_VERBOSE_TRIMMED(
+      R"#(
+          ybctid_7_vector_1 -> ybctid_7
+          ybctid_7_vector_1 -> DEL
+      )#",
+      with_mapped);
+
+  const auto mapped_id = ASSERT_RESULT(yb::FindTableId(cluster_.get(), "mapped"));
+  ASSERT_OK(conn.Execute("DROP TABLE mapped"));
+  // The drop does not wait for the tablet to remove the table.
+  ASSERT_OK(WaitFor([this, &mapped_id]() -> Result<bool> {
+    const auto test_id = VERIFY_RESULT(yb::FindTableId(cluster_.get(), "test"));
+    for (const auto& peer : ListTableActiveTabletLeadersPeers(cluster_.get(), test_id)) {
+      auto tablet = VERIFY_RESULT(peer->shared_tablet());
+      return !tablet->metadata()->GetTableInfo(mapped_id).ok();
+    }
+    return false;
+  }, 10s * kTimeMultiplier, "Dropped table removed from the tablet"));
+  ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 2"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_STR_EQ_VERBOSE_TRIMMED(with_mapped, ASSERT_RESULT(DumpSingleTabletReverseMapping()));
+}
+
+// The replay after a crash uses the current schemas, so an update from before its table lost the
+// vector column still has to write the tombstone: a restore to a time before the drop reads it.
+TEST_P(PgVectorIndexReverseMappingCompactionGcColocatedTest, ReplayUpdateAfterDropColumn) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, 1, 3));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = false;
+  ASSERT_OK(conn.Execute("CREATE TABLE mapped (id int PRIMARY KEY, embedding vector(3))"));
+  ASSERT_OK(conn.Execute("INSERT INTO mapped VALUES (7, '[7, 7, 7]')"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_OK(conn.Execute("UPDATE mapped SET embedding = '[8, 8, 8]' WHERE id = 7"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  ASSERT_OK(conn.Execute("ALTER TABLE mapped DROP COLUMN embedding"));
+  const auto mapped_id = ASSERT_RESULT(yb::FindTableId(cluster_.get(), "mapped"));
+  ASSERT_OK(WaitFor([this, &mapped_id]() -> Result<bool> {
+    for (const auto& peer : ListTableActiveTabletLeadersPeers(cluster_.get(), mapped_id)) {
+      auto tablet = VERIFY_RESULT(peer->shared_tablet());
+      auto table_info = VERIFY_RESULT(tablet->metadata()->GetTableInfo(mapped_id));
+      return !table_info->schema().has_vectors();
+    }
+    return false;
+  }, 10s * kTimeMultiplier, "Vector column dropped"));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_flush_rocksdb_on_shutdown) = false;
+  ASSERT_OK(RestartCluster());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_flush_rocksdb_on_shutdown) = true;
+
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_STR_EQ_VERBOSE_TRIMMED(
+      R"#(
+          ybctid_7_vector_1 -> ybctid_7
+          ybctid_7_vector_2 -> ybctid_7
+          ybctid_7_vector_1 -> DEL
+      )#",
+      ASSERT_RESULT(DumpSingleTabletReverseMapping()));
 }
 
 using PgVectorIndexReverseMappingTestParam = std::tuple<bool, PackingMode>;

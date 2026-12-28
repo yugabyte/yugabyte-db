@@ -23,10 +23,8 @@ This displays the configured instance types and instances for the selected provi
 
 ![Configure on-prem instances](/images/yb-platform/config/yba-onprem-config-instances.png)
 
-{{< note title="Legacy assisted manual script" >}}
-For legacy manual provisioning (deprecated), the **Instances** page additionally displays the command for running the assisted manual provisioning script (provision_instance.py). Use of this script is deprecated and strictly for legacy assisted manual provisioning.
-
-Instead, provision your nodes automatically using the [node agent script](../../prepare/server-nodes-software/software-on-prem/) (node-agent-provision.sh).
+{{< note title="Legacy Assisted Manual Deprecated" >}}
+Assisted manual provisioning (`provision_instance.py`) is deprecated. For a new provider, prepare the node with [non-privileged access](../../prepare/server-nodes-software/software-on-prem/) or [privileged access](../../prepare/server-nodes-software/software-on-prem-auto/).
 {{< /note >}}
 
 To add nodes to a provider manually, do the following:
@@ -35,9 +33,9 @@ To add nodes to a provider manually, do the following:
 1. [Add the compute instances](#add-instances).
 1. [Run preflight checks](#run-preflight-checks).
 
-{{< tip title="Automatic provisioning" >}}
+{{< tip title="Who adds the node" >}}
 
-If you are using automatic provisioning, nodes that you provision are automatically added to the provider free pool when provisioning nodes. Refer to [Automatically provision on-premises nodes](../../prepare/server-nodes-software/software-on-prem/).
+With [non-privileged access](../../prepare/server-nodes-software/software-on-prem/), `node-agent-provision.sh` adds the node to the free pool. With [privileged access](../../prepare/server-nodes-software/software-on-prem-auto/), you add the instance here and YugabyteDB Anywhere provisions it.
 
 {{< /tip >}}
 

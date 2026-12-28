@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include "access/htup_details.h"
+#include "access/xact.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_type.h"
 #include "catalog/pg_yb_role_profile.h"
@@ -41,6 +42,7 @@
 #include "libpq/libpq-be.h"
 #include "libpq/libpq.h"
 #include "libpq/pqformat.h"
+#include "miscadmin.h"
 #include "pg_yb_utils.h"
 #include "postmaster/postmaster.h"
 #include "storage/dsm_impl.h"
@@ -48,6 +50,7 @@
 #include "tcop/tcopprot.h"
 #include "utils/acl.h"
 #include "utils/backend_status.h"
+#include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/guc_hooks.h"
 #include "utils/syscache.h"
@@ -99,6 +102,14 @@ YbHasConnMgrLogicalClientAddr(void)
 {
 	return YbIsClientYsqlConnMgr() && yb_ycm_internal_client_addr &&
 		   yb_ycm_internal_client_addr[0] != '\0';
+}
+
+/* As above, for the address the logical client connected to. */
+bool
+YbHasConnMgrServerAddr(void)
+{
+	return YbIsClientYsqlConnMgr() && yb_ycm_internal_server_addr &&
+		   yb_ycm_internal_server_addr[0] != '\0';
 }
 
 bool		yb_conn_mgr_is_auth_passthrough_backend = false;
@@ -919,6 +930,60 @@ YbCreateClientIdWithDatabaseOid(Oid database_oid)
 }
 
 /*
+ * Set up the logical client after an auth passthrough request authenticated
+ * it: create its client id, then apply the GUCs from its startup packet.
+ *
+ * An ERROR here (for example an invalid value in the startup "options") must
+ * fail only this logical connection. Raising it would skip the restore of the
+ * control backend's MyProcPort fields, and a FATAL would close the control
+ * backend that other clients share. So send it as a
+ * FatalForLogicalConnection followed by a WARNING, the same way a failed
+ * login is reported. The caller aborts the transaction, which rolls back the
+ * GUCs that were already set.
+ */
+void
+YbAuthPassthroughSetupLogicalClient(void)
+{
+	MemoryContext oldcontext = CurrentMemoryContext;
+
+	Assert(YbIsAuthPassthroughInProgress(MyProcPort));
+
+	PG_TRY();
+	{
+		Oid			database_oid;
+
+		if (YbCreateClientId(&database_oid) == 0)
+			YbAuthPassthroughSetupGUCAndReport(database_oid);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(oldcontext);
+		edata = CopyErrorData();
+		FlushErrorState();
+
+		/*
+		 * A reserved name in "options" may have failed this logical
+		 * connection already. Report only the first failure, as
+		 * process_postgres_switches() does.
+		 */
+		if (!MyProcPort->yb_has_auth_passthrough_finished)
+		{
+			MyProcPort->yb_has_auth_passthrough_finished = true;
+			YbSendFatalForLogicalConnectionPacket();
+			ereport(YbAuthFailedErrorLevel(true /* auth_passthrough */ ),
+					(errcode(edata->sqlerrcode),
+					 errmsg_internal("%s", edata->message),
+					 edata->detail ? errdetail_internal("%s", edata->detail) : 0,
+					 edata->hint ? errhint("%s", edata->hint) : 0));
+		}
+		FreeErrorData(edata);
+	}
+	PG_END_TRY();
+}
+
+/*
  * `FATALFORLOGICALCONNECTION` packet informs the odyssey that the upcoming
  * WARNING packet should be treated as a FATAL packet.
  */
@@ -929,6 +994,22 @@ YbSendFatalForLogicalConnectionPacket()
 	StringInfoData buf;
 
 	CHECK_FOR_INTERRUPTS();
+
+	/*
+	 * Conn mgr takes the message after this packet as the client's FATAL, so
+	 * the WARNING sent next must not be filtered out. The client's startup
+	 * options may have raised client_min_messages above WARNING; conn mgr
+	 * would then take the ReadyForQuery for it and wait for another one
+	 * forever. Lower it until the auth passthrough transaction ends. Unlike
+	 * PGC_S_SESSION, PGC_S_OVERRIDE is not reported to conn mgr when the
+	 * transaction rolls it back.
+	 */
+	if (YbIsAuthPassthroughInProgress(MyProcPort) && IsTransactionState() &&
+		client_min_messages > WARNING)
+		(void) set_config_option("client_min_messages", "warning",
+								 PGC_SUSET, PGC_S_OVERRIDE, GUC_ACTION_LOCAL,
+								 true /* changeVal */ , 0 /* elevel */ ,
+								 false /* is_reload */ );
 
 	pq_beginmessage(&buf, 'F');
 	pq_endmessage(&buf);
@@ -1030,34 +1111,22 @@ yb_is_client_ysqlconnmgr_assign_hook(bool newval, void *extras)
 }
 
 /*
- * If one out of db_oid or user_oid is invalid (invalid entries are marked with -1),
- * calculate number of logical and physical connections across all pools corresponding to the
- * provided valid db_oid or user_oid.
- * If both db_oid and usr_oid are valid, then connections will be calculated for that specific
- * pool.
- *
- * These values are read from the shared memory segment for Ysql Connection
- * Manager stats.
+ * The stats shared-memory segment is created once by tserver at startup and
+ * lives for the entire lifetime of this backend, and the environment
+ * variables describing it never change. YbGetNumYsqlConnMgrConnections is on
+ * the per-connection auth path, so attaching (shmget + shmat) and detaching
+ * (shmdt) on every call adds several syscalls plus page-table/TLB work per
+ * connection. Attach lazily once and cache the mapping (and the derived
+ * pool count) in process-local statics for all subsequent calls. This
+ * mirrors how Odyssey caches the same mapping in instance->yb_stats.
  */
-bool
-YbGetNumYsqlConnMgrConnections(const Oid db_oid, const Oid user_oid,
-							   uint32_t *num_logical_conn,
-							   uint32_t *num_physical_conn)
-{
-	/*
-	 * The stats shared-memory segment is created once by tserver at startup and
-	 * lives for the entire lifetime of this backend, and the environment
-	 * variables describing it never change. This function is on the
-	 * per-connection auth path, so attaching (shmget + shmat) and detaching
-	 * (shmdt) on every call adds several syscalls plus page-table/TLB work per
-	 * connection. Attach lazily once and cache the mapping (and the derived
-	 * pool count) in process-local statics for all subsequent calls. This
-	 * mirrors how Odyssey caches the same mapping in instance->yb_stats.
-	 */
-	static struct ConnectionStats *shmp = NULL;
-	static int	max_pools = 0;
+static struct ConnectionStats *yb_conn_mgr_stats = NULL;
+static int	yb_conn_mgr_max_pools = 0;
 
-	if (shmp == NULL)
+static bool
+YbAttachYsqlConnMgrStats(void)
+{
+	if (yb_conn_mgr_stats == NULL)
 	{
 		const char *stats_shm_key = getenv(YSQL_CONN_MGR_SHMEM_KEY_ENV_NAME);
 
@@ -1102,10 +1171,34 @@ YbGetNumYsqlConnMgrConnections(const Oid db_oid, const Oid user_oid,
 			return false;
 		}
 
-		max_pools = atoi(max_pools_char);
+		yb_conn_mgr_max_pools = atoi(max_pools_char);
 
-		shmp = (struct ConnectionStats *) addr;
+		yb_conn_mgr_stats = (struct ConnectionStats *) addr;
 	}
+
+	return true;
+}
+
+/*
+ * If one out of db_oid or user_oid is invalid (invalid entries are marked with -1),
+ * calculate number of logical and physical connections across all pools corresponding to the
+ * provided valid db_oid or user_oid.
+ * If both db_oid and usr_oid are valid, then connections will be calculated for that specific
+ * pool.
+ *
+ * These values are read from the shared memory segment for Ysql Connection
+ * Manager stats.
+ */
+bool
+YbGetNumYsqlConnMgrConnections(const Oid db_oid, const Oid user_oid,
+							   uint32_t *num_logical_conn,
+							   uint32_t *num_physical_conn)
+{
+	struct ConnectionStats *shmp;
+
+	if (!YbAttachYsqlConnMgrStats())
+		return false;
+	shmp = yb_conn_mgr_stats;
 
 	/*
 	 * Count the number of logical and physical connections associated with
@@ -1113,7 +1206,7 @@ YbGetNumYsqlConnMgrConnections(const Oid db_oid, const Oid user_oid,
 	 */
 	*num_logical_conn = 0;
 	*num_physical_conn = 0;
-	for (int32_t itr = 0; itr < max_pools; ++itr)
+	for (int32_t itr = 0; itr < yb_conn_mgr_max_pools; ++itr)
 	{
 		if (shmp[itr].user_oid == -1 ||
 			shmp[itr].database_oid == -1)
@@ -1139,6 +1232,20 @@ YbGetNumYsqlConnMgrConnections(const Oid db_oid, const Oid user_oid,
 }
 
 /*
+ * When Connection Manager last started writing its stats, in milliseconds
+ * since the epoch. Odyssey stamps this before it writes the pool counts of
+ * that sample.
+ */
+bool
+YbGetYsqlConnMgrStatsTimestamp(uint64_t *timestamp_ms)
+{
+	if (!YbAttachYsqlConnMgrStats())
+		return false;
+	*timestamp_ms = yb_conn_mgr_stats[0].last_updated_timestamp;
+	return true;
+}
+
+/*
  * Create a provision to send a ParameterStatus packet back to Connection Manager to
  * change the cached value of a certain GUC variable, outside of the usual
  * ReportGucOption function. This can be useful for some implicit changes to
@@ -1151,13 +1258,8 @@ YbSendParameterStatusForConnectionManager(const char *name, const char *value)
 	Assert(YbIsClientYsqlConnMgr());
 
 	CHECK_FOR_INTERRUPTS();
-	StringInfoData msgbuf;
-
-	pq_beginmessage(&msgbuf, 'r');
-	pq_sendstring(&msgbuf, name);
-	pq_sendstring(&msgbuf, value);
-	pq_sendbyte(&msgbuf, YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION);
-	pq_endmessage(&msgbuf);
+	YbSendConnMgrParamStatus(name, value,
+							 YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION);
 
 	pq_flush();
 	CHECK_FOR_INTERRUPTS();
@@ -1341,17 +1443,153 @@ assign_yb_conn_mgr_client_port(int newval, void *extra)
 }
 
 /*
- * Whether a startup parameter name is reserved for the connection manager:
- * anything with the yb_ycm_internal_ prefix, the legacy names that guc.c
- * still maps onto reserved parameters, and yb_conn_mgr_client_hostname, which
- * pg_stat_activity reports as the logical client's hostname.
+ * Only the connection manager may set the server addr and port. See
+ * check_yb_conn_mgr_client_addr() about parallel workers. Unlike the client
+ * addr, the server addr is not cleaned with pg_clean_ascii(): it is not
+ * published to pg_stat_activity, and its only reader, inet_server_addr(),
+ * parses it with network_in().
+ */
+bool
+check_yb_conn_mgr_server_addr(char **newval, void **extra, GucSource source)
+{
+	if ((*newval)[0] == '\0')
+		return true;
+
+	if (!YbIsClientYsqlConnMgr() && !yb_is_parallel_worker)
+	{
+		GUC_check_errmsg("yb_ycm_internal_server_addr can only be set by "
+						 "YSQL Connection Manager");
+		return false;
+	}
+
+	return true;
+}
+
+bool
+check_yb_conn_mgr_server_port(int *newval, void **extra, GucSource source)
+{
+	if (*newval == -1)
+		return true;
+
+	if (!YbIsClientYsqlConnMgr() && !yb_is_parallel_worker)
+	{
+		GUC_check_errmsg("yb_ycm_internal_server_port can only be set by "
+						 "YSQL Connection Manager");
+		return false;
+	}
+
+	return true;
+}
+
+/*
+ * Sends a YbParameterStatus ('r') packet with the name and value as they are,
+ * in the server encoding, which is how Connection Manager stores them.
+ */
+void
+YbSendConnMgrParamStatus(const char *name, const char *val, uint8 flags)
+{
+	StringInfoData msgbuf;
+
+	pq_beginmessage(&msgbuf, 'r');
+	pq_sendbytes(&msgbuf, name, strlen(name) + 1);
+	pq_sendbytes(&msgbuf, val, strlen(val) + 1);
+	pq_sendbyte(&msgbuf, flags);
+	pq_endmessage(&msgbuf);
+}
+
+/*
+ * Startup parameter names reserved for the connection manager, besides
+ * everything with the yb_ycm_internal_ prefix.
+ */
+static const char *const YbConnMgrReservedStartupParameters[] = {
+	/* pg_stat_activity reports it as the logical client's hostname. */
+	"yb_conn_mgr_client_hostname",
+
+	/*
+	 * Only internal connections, which don't go through the connection
+	 * manager, may set it.  ProcessStartupPacket() raises a FATAL for an
+	 * invalid value, which would close the shared auth passthrough control
+	 * backend.
+	 */
+	"yb_internal_conn_kind",
+
+	/* Legacy names that guc.c still maps onto reserved parameters. */
+	"yb_is_client_ysqlconnmgr",
+	"yb_use_tserver_key_auth",
+};
+
+/*
+ * Whether a startup parameter name is reserved for the connection manager,
+ * so a logical client must not send it.
  */
 bool
 YbIsConnMgrReservedStartupParameter(const char *name)
 {
-	return pg_strncasecmp(name, YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX,
-						  strlen(YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX)) == 0 ||
-		pg_strcasecmp(name, "yb_conn_mgr_client_hostname") == 0 ||
-		pg_strcasecmp(name, "yb_is_client_ysqlconnmgr") == 0 ||
-		pg_strcasecmp(name, "yb_use_tserver_key_auth") == 0;
+	if (pg_strncasecmp(name, YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX,
+					   strlen(YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX)) == 0)
+		return true;
+
+	for (int i = 0; i < lengthof(YbConnMgrReservedStartupParameters); i++)
+	{
+		if (pg_strcasecmp(name, YbConnMgrReservedStartupParameters[i]) == 0)
+			return true;
+	}
+
+	return false;
+}
+
+const char *
+YbGetStartupOption(struct Port *port, const char *name)
+{
+	ListCell   *gucopts;
+
+	gucopts = list_head(port->guc_options);
+	while (gucopts)
+	{
+		char	   *optname;
+		char	   *value;
+
+		optname = lfirst(gucopts);
+		gucopts = lnext(port->guc_options, gucopts);
+
+		value = lfirst(gucopts);
+		gucopts = lnext(port->guc_options, gucopts);
+
+		if (pg_strcasecmp(optname, name) == 0)
+			return value;
+	}
+
+	return NULL;
+}
+
+/*
+ * Whether this backend is starting as a Connection Manager pooled server.
+ * InitPostgres calls this before it publishes databaseId, while the
+ * yb_is_client_ysqlconnmgr GUC is not applied yet, so read the startup
+ * parameter the way yb_set_hba_tserver_key does.
+ *
+ * Auth backends and control backends are not pooled servers: an auth backend
+ * connects to the database its client is logging in to, before that client
+ * joins any pool, and so stands for a session; control backends sit on the
+ * internal connection database, which must not be dropped under them.
+ */
+bool
+YbIsConnMgrPooledServerStartup(struct Port *port)
+{
+	const char *value;
+	bool		result;
+
+	if (!IsYugaByteEnabled() || port == NULL)
+		return false;
+
+	if (yb_is_auth_backend || yb_conn_mgr_is_auth_passthrough_backend)
+		return false;
+
+	/* Same requirements as yb_is_client_ysqlconnmgr_check_hook. */
+	if (port->raddr.addr.ss_family != AF_UNIX ||
+		!port->yb_is_tserver_auth_method)
+		return false;
+
+	value = YbGetStartupOption(port, YB_YCM_IS_CLIENT_YSQLCONNMGR);
+	return value && parse_bool(value, &result) && result;
 }

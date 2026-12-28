@@ -550,12 +550,13 @@ SocketBackend(StringInfo inBuf)
 						 errmsg("invalid frontend message type %d", qtype)));
 			break;
 
-		case YbConnMgr_ResetAll:
+		case YbConnMgr_GucState:
 			maxmsglen = PQ_LARGE_MESSAGE_LIMIT;
 			if (!YbIsClientYsqlConnMgr())
 				ereport(FATAL,
 						(errcode(ERRCODE_PROTOCOL_VIOLATION),
 						 errmsg("invalid frontend message type %d", qtype)));
+			doing_extended_query_message = false;
 			break;
 
 		case YbConnMgr_ResetGucDefaults:
@@ -564,6 +565,7 @@ SocketBackend(StringInfo inBuf)
 				ereport(FATAL,
 						(errcode(ERRCODE_PROTOCOL_VIOLATION),
 						 errmsg("invalid frontend message type %d", qtype)));
+			doing_extended_query_message = false;
 			break;
 
 		case YbConnMgr_ThrowError:
@@ -4797,6 +4799,16 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
 		if (errs)
 			optctx.optind--;	/* complain about the previous argument */
 
+		/*
+		 * YB: In auth passthrough, raise an ERROR so that only the logical
+		 * connection fails, see YbAuthPassthroughSetupLogicalClient().
+		 */
+		if (YbIsAuthPassthroughInProgress(MyProcPort))
+			ereport(ERROR,
+					errcode(ERRCODE_SYNTAX_ERROR),
+					errmsg("invalid command-line argument for server process: %s", argv[optctx.optind]),
+					errhint("Try \"%s --help\" for more information.", progname));
+
 		/* spell the error message a bit differently depending on context */
 		if (IsUnderPostmaster)
 			ereport(FATAL,
@@ -5439,7 +5451,7 @@ YbRefreshCacheBetweenStatements(uint64_t catalog_master_version, bool is_retry)
 	PG_END_TRY();
 }
 
-static void
+void
 YBCheckSharedCatalogCacheVersion()
 {
 	/*
@@ -8485,12 +8497,8 @@ PostgresMain(const char *dbname, const char *username)
 						 */
 						if (!MyProcPort->yb_has_auth_passthrough_finished)
 						{
-							Oid			database_oid;
-
 							YbLogAuthPassthroughConnAuthenticated(MyProcPort);
-
-							if (YbCreateClientId(&database_oid) == 0)
-								YbAuthPassthroughSetupGUCAndReport(database_oid);
+							YbAuthPassthroughSetupLogicalClient();
 						}
 
 						MyProcPort->yb_has_auth_passthrough_finished = true;
@@ -8576,12 +8584,23 @@ PostgresMain(const char *dbname, const char *username)
 				}
 				break;
 
-			case YbConnMgr_ResetAll:
+			case YbConnMgr_GucState:
 				if (YbIsClientYsqlConnMgr())
 				{
+					int			subtype = pq_getmsgbyte(&input_message);
+					const char *data = input_message.data + input_message.cursor;
+					int			len = input_message.len - input_message.cursor;
+
 					start_xact_command();
-					YbSetYsqlConnMgrGucDefaults(input_message.data,
-												input_message.len);
+					if (subtype == 'D')
+						YbSetYsqlConnMgrGucDefaults(data, len);
+					else if (subtype == 'S')
+						YbSetYsqlConnMgrSessionState(data, len);
+					else
+						ereport(FATAL,
+								(errcode(ERRCODE_PROTOCOL_VIOLATION),
+								 errmsg("invalid ConnMgr session state message subtype %d",
+										subtype)));
 					finish_xact_command();
 					send_ready_for_query = true;
 				}

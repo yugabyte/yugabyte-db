@@ -871,6 +871,10 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   // destroyed.
   std::unique_ptr<tablet::PersistenceGate> persistence_gate_;
 
+  // Given to every TabletPeer: refuses YSQL writes and commits whose session's YSQL lease epoch
+  // was revoked, or while this TServer's YSQL lease is not live.
+  tablet::YsqlLeaseCheckFunc ysql_lease_check_;
+
   consensus::RaftPeerPB local_peer_pb_;
 
   using TabletMap = std::unordered_map<

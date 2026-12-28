@@ -1,6 +1,6 @@
 ---
 title: Using DBeaver with YCQL
-headerTitle: Using DBeaver
+headerTitle: DBeaver
 linkTitle: DBeaver
 description: Use the DBeaver multi-platform database tool to explore and query YugabyteDB YCQL.
 menu:

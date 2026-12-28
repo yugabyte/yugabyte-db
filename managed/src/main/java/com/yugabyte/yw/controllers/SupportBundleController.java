@@ -146,20 +146,16 @@ public class SupportBundleController extends AuthenticatedController {
         resourceLocation = @Resource(path = Util.CUSTOMERS, sourceType = SourceType.ENDPOINT))
   })
   public Result download(UUID customerUUID, UUID universeUUID, UUID bundleUUID) {
-    Customer customer = Customer.getOrBadRequest(customerUUID);
-    Universe.getOrBadRequest(universeUUID, customer);
-    SupportBundle bundle = SupportBundle.getOrBadRequest(bundleUUID);
+    SupportBundle bundle = universeBundleOrBadRequest(customerUUID, universeUUID, bundleUUID);
 
     if (bundle.getStatus() != SupportBundleStatusType.Success) {
       throw new PlatformServiceException(
           NOT_FOUND, String.format("No bundle found for %s", bundleUUID.toString()));
     }
-    InputStream is = SupportBundle.getAsInputStream(bundleUUID);
+    InputStream is = bundle.openInputStream();
     return ok(is)
         .as("application/x-compressed")
-        .withHeader(
-            "Content-Disposition",
-            "attachment; filename=" + SupportBundle.get(bundleUUID).getFileName());
+        .withHeader("Content-Disposition", "attachment; filename=" + bundle.getFileName());
   }
 
   @ApiOperation(
@@ -201,11 +197,10 @@ public class SupportBundleController extends AuthenticatedController {
         resourceLocation = @Resource(path = Util.CUSTOMERS, sourceType = SourceType.ENDPOINT))
   })
   public Result get(UUID customerUUID, UUID universeUUID, UUID supportBundleUUID) {
-    Customer customer = Customer.getOrBadRequest(customerUUID);
-    Universe.getOrBadRequest(universeUUID, customer);
+    SupportBundle supportBundle =
+        universeBundleOrBadRequest(customerUUID, universeUUID, supportBundleUUID);
     int retentionDays = confGetter.getStaticConf().getInt("yb.support_bundle.retention_days");
     SupportBundle.setRetentionDays(retentionDays);
-    SupportBundle supportBundle = SupportBundle.getOrBadRequest(supportBundleUUID);
     return PlatformResults.withData(supportBundle);
   }
 
@@ -225,9 +220,8 @@ public class SupportBundleController extends AuthenticatedController {
   })
   public Result delete(
       UUID customerUUID, UUID universeUUID, UUID bundleUUID, Http.Request request) {
-    SupportBundle supportBundle = SupportBundle.getOrBadRequest(bundleUUID);
-    Customer customer = Customer.getOrBadRequest(customerUUID);
-    Universe.getOrBadRequest(universeUUID, customer);
+    SupportBundle supportBundle =
+        universeBundleOrBadRequest(customerUUID, universeUUID, bundleUUID);
 
     // Throw error if support bundle is running.
     if (SupportBundleStatusType.Running.equals(supportBundle.getStatus())) {
@@ -245,6 +239,13 @@ public class SupportBundleController extends AuthenticatedController {
             Audit.ActionType.Delete);
     log.info("Successfully deleted the support bundle: " + bundleUUID.toString());
     return YBPSuccess.empty();
+  }
+
+  private SupportBundle universeBundleOrBadRequest(
+      UUID customerUUID, UUID universeUUID, UUID bundleUUID) {
+    Customer customer = Customer.getOrBadRequest(customerUUID);
+    Universe.getOrBadRequest(universeUUID, customer);
+    return SupportBundle.getInUniverseOrBadRequest(universeUUID, bundleUUID);
   }
 
   @ApiOperation(

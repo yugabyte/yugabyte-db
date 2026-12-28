@@ -781,10 +781,11 @@ int			yb_log_min_backtraces = FATAL;
 bool		yb_enable_memory_tracking = true;
 bool		yb_conn_mgr_modifying_defaults = false;
 bool		yb_test_skip_binding_scan_keys;
-double		yb_transaction_priority_lower_bound = 0.0;
-double		yb_transaction_priority_upper_bound = 1.0;
+static double yb_transaction_priority_lower_bound = 0.0;
+static double yb_transaction_priority_upper_bound = 1.0;
 static double yb_transaction_priority = 0.0;
 static int	yb_tcmalloc_sample_period = 1024 * 1024;	/* 1MB */
+static int	yb_otel_log_throttle_interval_secs = 10;
 static char *yb_effective_transaction_isolation_level_string;
 static char *yb_xcluster_consistency_level_string;
 static char *yb_read_time_string;

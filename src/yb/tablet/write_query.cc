@@ -155,6 +155,9 @@ void SetupKeyValueBatch(const tserver::WriteRequestMsg& client_request, LWWriteP
   if (client_request.has_origination_info()) {
     *out_request->mutable_origination_info() = client_request.origination_info();
   }
+  if (client_request.has_ysql_lease_stamp()) {
+    *out_request->mutable_ysql_lease_stamp() = client_request.ysql_lease_stamp();
+  }
 }
 
 template <class Code, class Resp>
@@ -487,6 +490,8 @@ void WriteQuery::ExecuteDone(const Status& status) {
 
   docdb_locks_ = std::move(prepare_result_.lock_batch);
   scoped_read_operation_.Reset();
+  // The transaction participant, which the tablet owns, is used after the request is unregistered.
+  auto tablet = tablet_.lock();
   // Reset request_scope_ using RAII here to prevent it from blocking transaction cleanup.
   auto request_scope = std::move(request_scope_);
   switch (execute_mode_) {

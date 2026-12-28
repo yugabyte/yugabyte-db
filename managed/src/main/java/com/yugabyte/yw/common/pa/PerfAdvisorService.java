@@ -30,6 +30,7 @@ import com.yugabyte.yw.forms.paging.PaUniversePagedApiQuery;
 import com.yugabyte.yw.forms.paging.PaUniversePagedApiResponse;
 import com.yugabyte.yw.metrics.MetricQueryHelper;
 import com.yugabyte.yw.metrics.MetricQueryResponse;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.PACollector;
 import com.yugabyte.yw.models.PerfAdvisorEndpoint;
@@ -56,6 +57,8 @@ public class PerfAdvisorService {
   // itself, and YBA's own Prometheus, which advanced observability remote-writes into.
   static final String K8S_PA_COLLECTOR_CONTAINER = "perf-advisor";
   static final String K8S_PROMETHEUS_CONTAINER = "prometheus";
+  // cAdvisor reports an unset limit as 0 (cgroup v2) or close to 2^63 (cgroup v1).
+  private static final long UNLIMITED_CGROUP_MEMORY_BYTES = 1L << 62;
   private static final Pattern YUGAWARE_POD_NAME =
       Pattern.compile("([a-z0-9]([-a-z0-9]*[a-z0-9])?)-yugaware-\\d+");
 
@@ -219,9 +222,14 @@ public class PerfAdvisorService {
             .findList()
             .stream()
             .collect(Collectors.toMap(PerfAdvisorEndpoint::getUuid, PerfAdvisorEndpoint::getName));
+    Map<UUID, String> integrationNames =
+        AeonIntegration.list(collector.getCustomerUUID()).stream()
+            .collect(Collectors.toMap(AeonIntegration::getUuid, AeonIntegration::getName));
 
     Stream<PaUniverseInfo> infoStream =
         allMetadata.stream()
+            // OFF universes are registered automatically; this lists the opted-in ones.
+            .filter(meta -> PaRegistrationMode.of(meta).collects())
             .map(
                 meta -> {
                   PaUniverseInfo info = new PaUniverseInfo();
@@ -230,15 +238,20 @@ public class PerfAdvisorService {
                   info.setUniverseName(universe.map(Universe::getName).orElse(null));
                   info.setAdvancedObservability(meta.isMetricsExportToPrometheusEnabled());
                   info.setMode(PaRegistrationMode.of(meta));
-                  // The collector's export config ids are Perf Advisor Endpoint uuids by
-                  // construction, so the name comes from the local record.
-                  UUID endpointUuid =
+                  // The collector's export config ids are the uuids of Perf Advisor Endpoints or
+                  // Aeon integrations by construction, so the kind and name come from the local
+                  // records.
+                  UUID destinationUuid =
                       CollectionUtils.isEmpty(meta.getExportConfigIds())
                           ? null
                           : meta.getExportConfigIds().get(0);
-                  info.setPaEndpointUuid(endpointUuid);
-                  info.setPaEndpointName(
-                      endpointUuid == null ? null : endpointNames.get(endpointUuid));
+                  if (destinationUuid != null && integrationNames.containsKey(destinationUuid)) {
+                    info.setAeonIntegrationUuid(destinationUuid);
+                    info.setAeonIntegrationName(integrationNames.get(destinationUuid));
+                  } else if (destinationUuid != null) {
+                    info.setPaEndpointUuid(destinationUuid);
+                    info.setPaEndpointName(endpointNames.get(destinationUuid));
+                  }
                   return info;
                 });
 
@@ -308,6 +321,7 @@ public class PerfAdvisorService {
       case BASIC -> PaMemoryMode.COLLECTOR_ONLY;
       case ADVANCED -> PaMemoryMode.ADVANCED;
       case ONLINE -> PaMemoryMode.ONLINE;
+      case OFF -> PaMemoryMode.NONE;
     };
   }
 
@@ -425,15 +439,13 @@ public class PerfAdvisorService {
       return;
     }
     long availableMb = getK8sContainerAvailableMemoryMb(containerName);
-    if (availableMb < 0 && K8S_PA_COLLECTOR_CONTAINER.equals(containerName)) {
-      // No series when Perf Advisor runs outside this release, or the chart predates scraping it.
-      log.warn("No memory metrics for the {} container, skipping its check", containerName);
-      return;
-    }
     if (availableMb < 0) {
-      throw new PlatformServiceException(
-          INTERNAL_SERVER_ERROR,
-          String.format("Could not determine available memory for container %s", containerName));
+      // No limit or usage series: the container has no memory limit or request, cluster metrics
+      // aren't scraped (scrapeKubernetesNodes off), or Perf Advisor runs outside this release.
+      log.warn(
+          "No memory limit or usage metrics for the {} container, skipping its check",
+          containerName);
+      return;
     }
     if (requiredMb > availableMb) {
       throw new PlatformServiceException(
@@ -529,16 +541,33 @@ public class PerfAdvisorService {
           queryScalarBytes(
               String.format("max(kube_pod_container_resource_limits_memory_bytes{%s})", labels));
       if (capacityBytes <= 0) {
+        // kube-state-metrics is often not deployed; cAdvisor still reports the cgroup limit.
+        long cgroupLimitBytes =
+            queryScalarBytes(String.format("max(container_spec_memory_limit_bytes{%s})", labels));
+        if (cgroupLimitBytes > 0 && cgroupLimitBytes < UNLIMITED_CGROUP_MEMORY_BYTES) {
+          capacityBytes = cgroupLimitBytes;
+        }
+      }
+      if (capacityBytes <= 0) {
         capacityBytes =
             queryScalarBytes(
                 String.format(
                     "max(kube_pod_container_resource_requests_memory_bytes{%s})", labels));
       }
       if (capacityBytes <= 0) {
+        // A request without a limit has no cgroup figure, so only the chart knows it.
+        capacityBytes = chartMemoryRequestBytes(containerName);
+      }
+      boolean prometheus = K8S_PROMETHEUS_CONTAINER.equals(containerName);
+      if (capacityBytes <= 0) {
         return -1;
       }
       long usedBytes =
           queryScalarBytes(String.format("max(container_memory_working_set_bytes{%s})", labels));
+      if (usedBytes < 0 && prometheus) {
+        // No cAdvisor scrape (scrapeKubernetesNodes off): use prometheus' own self-scrape.
+        usedBytes = queryScalarBytes("max(process_resident_memory_bytes{job=\"prometheus\"})");
+      }
       if (usedBytes < 0) {
         return -1;
       }
@@ -546,6 +575,16 @@ public class PerfAdvisorService {
       return availableBytes / (1024 * 1024);
     } catch (Exception e) {
       log.warn("Failed to query container memory for {} from Prometheus", containerName, e);
+    }
+    return -1;
+  }
+
+  private static long chartMemoryRequestBytes(String containerName) {
+    if (K8S_PROMETHEUS_CONTAINER.equals(containerName)) {
+      return KubernetesEnvironmentVariables.getPrometheusMemoryRequestBytes();
+    }
+    if (K8S_PA_COLLECTOR_CONTAINER.equals(containerName)) {
+      return KubernetesEnvironmentVariables.getPaCollectorMemoryRequestBytes();
     }
     return -1;
   }
@@ -571,7 +610,7 @@ public class PerfAdvisorService {
 
     boolean dbQueryApiEnabled =
         runtimeConfig.getBoolean(UniverseConfKeys.enableDbQueryApi.getKey());
-    if (!dbQueryApiEnabled) {
+    if (mode.collects() && !dbQueryApiEnabled) {
       log.info(
           "Enabling {} for universe {}",
           UniverseConfKeys.enableDbQueryApi.getKey(),
@@ -642,6 +681,10 @@ public class PerfAdvisorService {
 
   public void deleteUniverse(PACollector paCollector, Universe universe) {
     client.deleteUniverseMetadata(paCollector, universe.getUniverseUUID());
+  }
+
+  public void deleteUniverse(PACollector paCollector, UUID universeUuid) {
+    client.deleteUniverseMetadata(paCollector, universeUuid);
   }
 
   public void validate(PACollector platform) {

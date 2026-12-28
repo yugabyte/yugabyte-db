@@ -69,7 +69,14 @@ public class PauseUniverse extends UniverseTaskBase {
       log.error(msg);
       throw new RuntimeException(msg);
     }
+    if (isFirstTry()) {
+      checkNodeInstancesExistForPause(universe);
+    }
     super.createPrecheckTasks(universe);
+    // A retry only finishes stopping processes, which needs no key.
+    if (isFirstTry()) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
   }
 
   @Override

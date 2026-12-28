@@ -7,6 +7,7 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.CONFLICT;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 import static play.mvc.Http.Status.METHOD_NOT_ALLOWED;
+import static play.mvc.Http.Status.NOT_FOUND;
 
 import api.v2.mappers.ClusterMapper;
 import api.v2.mappers.UniverseDefinitionTaskParamsMapper;
@@ -215,6 +216,23 @@ public class UniverseManagementHandler extends ApiControllerUtils {
 
   private static final int DEFAULT_MAX_PARALLEL_NODES = 50;
 
+  /**
+   * Leaves out the admin passwords. They are writeOnly in the v2 schema, and the v1 redaction rules
+   * match them only by their v1 names, ysqlPassword and ycqlPassword.
+   */
+  public static void omitAdminPasswords(api.v2.models.Universe universe) {
+    api.v2.models.UniverseSpec spec = universe.getSpec();
+    if (spec == null) {
+      return;
+    }
+    if (spec.getYsql() != null) {
+      spec.getYsql().setPassword(null);
+    }
+    if (spec.getYcql() != null) {
+      spec.getYcql().setPassword(null);
+    }
+  }
+
   public api.v2.models.Universe getUniverse(UUID cUUID, UUID uniUUID)
       throws JsonProcessingException {
     Customer customer = Customer.getOrNotFound(cUUID);
@@ -375,6 +393,8 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     UniverseSpec v2Universe =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV2UniverseSpec(
             dbUniverse.getUniverseDetails());
+    // Before verifyPartitionsEdit: it maps the edit spec onto dbUniverse's details.
+    verifyRemovedProviderSpecsExist(universeEditSpec, dbUniverse);
     // A placement-only edit of a cluster with stored partitions would otherwise be a no-op: the
     // stored partitions win. Clusters without stored partitions (e.g. an old geo-partitioned
     // primary) are skipped, so this runs for every edit.
@@ -387,11 +407,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
                 () ->
                     new PlatformServiceException(
                         INTERNAL_SERVER_ERROR, "Cannot find primary cluster in db"));
-    boolean isRREdited =
+    boolean isRRListed =
         universeEditSpec.getClusters().stream()
-            .filter(c -> !c.getUuid().equals(primaryV2Cluster.getUuid()))
-            .findAny()
-            .isPresent();
+            .anyMatch(c -> !c.getUuid().equals(primaryV2Cluster.getUuid()));
     boolean isPrimaryEdited =
         universeEditSpec.getClusters().stream()
             .anyMatch(c -> c.getUuid().equals(primaryV2Cluster.getUuid()));
@@ -399,6 +417,14 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     UniverseDefinitionTaskParams v1DefnParams =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV1UniverseDefinitionTaskParamsFromEditSpec(
             universeEditSpec, dbUniverse.getUniverseDetails());
+    // After verifyPartitionsEdit, which may move a placement_spec into the partitions.
+    verifyNoPlacementInRemovedProviders(universeEditSpec, v1DefnParams);
+    // dbUniverse.getUniverseDetails() was the MapStruct @MappingTarget above, so it already holds
+    // the request. Compare and validate against the stored universe instead.
+    Universe storedUniverse = Universe.getOrBadRequest(dbUniverse.getUniverseUUID());
+    // checkTaskParamsForUpdate repeats this, but configure() below would reach the nodes of a
+    // removed provider first.
+    UniverseCRUDHandler.checkNoNodesInRemovedProviders(storedUniverse, v1DefnParams.clusters);
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
             v1DefnParams, request);
@@ -446,6 +472,14 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     if (oldGeoPartitioned) {
       checkOldGeoPartitionedConversionAllowed(dbUniverse, v1Params);
     }
+    // Universe-wide settings such as networking_spec.assign_public_ip reach the read replica's
+    // intent without the read replica being listed in clusters. Configure it anyway, or its nodes
+    // keep the old setting while its stored intent says the new one.
+    boolean isRREdited =
+        isRRListed
+            || v1Params.getReadOnlyClusters().stream()
+                .anyMatch(
+                    c -> UniverseCRUDHandler.areNodeSettingsChanged(v1Params, storedUniverse, c));
 
     // edit universe with v1 spec
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.EDIT;
@@ -482,9 +516,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       PlacementInfoUtil.validateNoZoneDuplicates(
           v1Params.getReadOnlyClusters().get(0).getOverallPlacement());
     }
-    // dbUniverse.getUniverseDetails() was the MapStruct @MappingTarget above, so it already holds
-    // the request. Validate against the snapshot taken before that mapping.
-    Universe storedUniverse = Universe.getOrBadRequest(dbUniverse.getUniverseUUID());
     universeCRUDHandler.checkCanEdit(customer, storedUniverse);
     universeCRUDHandler.checkTaskParamsForUpdate(storedUniverse, customer, v1Params, false);
 
@@ -2005,6 +2036,58 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     return false;
   }
 
+  // Must run on the stored universe, before the edit spec is mapped onto it. The mapper skips a
+  // provider without a spec, since the handler can map the same spec twice.
+  private static void verifyRemovedProviderSpecsExist(
+      UniverseEditSpec universeEditSpec, Universe dbUniverse) {
+    for (ClusterEditSpec clusterEditSpec : universeEditSpec.getClusters()) {
+      List<UUID> removed = clusterEditSpec.getRemoveProviderSpecs();
+      Cluster cluster = dbUniverse.getUniverseDetails().getClusterByUuid(clusterEditSpec.getUuid());
+      // The mapper rejects removal from a cluster without provider specs, and a null UUID.
+      if (CollectionUtils.isEmpty(removed)
+          || cluster == null
+          || !cluster.userIntent.isMulticloudSupport()) {
+        continue;
+      }
+      Set<UUID> existing = cluster.userIntent.getAllProviderUUIDs();
+      for (UUID providerUUID : removed) {
+        if (providerUUID != null && !existing.contains(providerUUID)) {
+          throw new PlatformServiceException(
+              NOT_FOUND,
+              "Cluster " + cluster.uuid + " has no provider spec for provider " + providerUUID);
+        }
+      }
+    }
+  }
+
+  // Validation later assumes that every provider in the placement has a provider spec.
+  private static void verifyNoPlacementInRemovedProviders(
+      UniverseEditSpec universeEditSpec, UniverseDefinitionTaskParams v1DefnParams) {
+    for (ClusterEditSpec clusterEditSpec : universeEditSpec.getClusters()) {
+      List<UUID> removed = clusterEditSpec.getRemoveProviderSpecs();
+      Cluster cluster = v1DefnParams.getClusterByUuid(clusterEditSpec.getUuid());
+      if (CollectionUtils.isEmpty(removed) || cluster == null) {
+        continue;
+      }
+      PlacementInfo placement = cluster.getOverallPlacement();
+      if (placement == null) {
+        continue;
+      }
+      for (PlacementInfo.PlacementCloud cloud : placement.cloudList) {
+        if (removed.contains(cloud.uuid)
+            && cloud.regionList.stream().anyMatch(r -> !CollectionUtils.isEmpty(r.azList))) {
+          throw new PlatformServiceException(
+              BAD_REQUEST,
+              "Cannot remove the provider spec of provider "
+                  + cloud.uuid
+                  + ": the placement of cluster "
+                  + cluster.uuid
+                  + " still uses its zones");
+        }
+      }
+    }
+  }
+
   private void verifyPartitionsEdit(
       UniverseEditSpec universeEditSpec, UniverseSpec v2Universe, Universe dbUniverse) {
     for (@Valid ClusterEditSpec clusterEditSpec : universeEditSpec.getClusters()) {
@@ -2086,14 +2169,16 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         taskParams,
         cluster.uuid,
         UniverseConfigureTaskParams.ClusterOperationType.EDIT);
-    Set<UniverseDefinitionTaskParams.UpdateOptions> updateOptions =
+    UniverseCRUDHandler.UpdateOptionsState updateOptionsState =
         UniverseCRUDHandler.getUpdateOptions(
             taskParams, UniverseConfigureTaskParams.ClusterOperationType.EDIT, cluster, dbUniverse);
     log.info(
         "Check resize options for universe {} cluster {}: {}",
         uniUUID,
         spec.getClusterUuid(),
-        updateOptions);
+        updateOptionsState);
+    Set<UniverseDefinitionTaskParams.UpdateOptions> updateOptions =
+        updateOptionsState.getUpdateOptions();
     List<ResizeUpdateOption> res = new ArrayList<>();
     for (UniverseDefinitionTaskParams.UpdateOptions updateOption : updateOptions) {
       try {
@@ -2112,7 +2197,10 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         && updateOptions.contains(UniverseDefinitionTaskParams.UpdateOptions.UPDATE)) {
       res.add(ResizeUpdateOption.FULL_MOVE);
     }
-    return new CheckResizeOptionsResp().options(res);
+    return new CheckResizeOptionsResp()
+        .options(res)
+        .hasResizeChanges(updateOptionsState.isHasResizeChanges())
+        .resizeRestrictions(updateOptionsState.getResizeRestrictions().stream().sorted().toList());
   }
 
   // Before we completely replace instance type with resourceSpec for k8s,

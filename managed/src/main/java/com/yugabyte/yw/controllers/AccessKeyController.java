@@ -19,6 +19,7 @@ import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.Audit;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.common.YbaApi;
 import com.yugabyte.yw.models.common.YbaApi.YbaApiVisibility;
 import com.yugabyte.yw.rbac.annotations.AuthzPath;
@@ -198,15 +199,26 @@ public class AccessKeyController extends AuthenticatedController {
   })
   @BlockYnpManagedProvider(operation = "Deleting an access key")
   public Result delete(UUID customerUUID, UUID providerUUID, String keyCode, Http.Request request) {
-    Customer.getOrBadRequest(customerUUID);
-    Provider provider = Provider.getOrBadRequest(customerUUID, providerUUID);
-    long universesCount = provider.getUniverseCount();
-    if (universesCount > 0) {
+    Customer customer = Customer.getOrBadRequest(customerUUID);
+    Provider.getOrBadRequest(customerUUID, providerUUID);
+    AccessKey accessKey = AccessKey.getOrBadRequest(providerUUID, keyCode);
+    long universesUsingKey = countUniversesUsingKey(customer, providerUUID, keyCode);
+    if (universesUsingKey > 0) {
       throw new PlatformServiceException(
-          FORBIDDEN, "Cannot delete the access key for the provider in use!");
+          FORBIDDEN,
+          String.format(
+              "Cannot delete access key %s: %d universe(s) use it", keyCode, universesUsingKey));
+    }
+    // A rotation installs its new key on the nodes and removes the old one before any universe
+    // names the new key, so no key of the provider can be told unused until the rotation ends.
+    if (TaskInfo.hasIncompleteAccessKeyRotation(providerUUID)) {
+      throw new PlatformServiceException(
+          CONFLICT,
+          String.format(
+              "Cannot delete access key %s: an access key rotation on the provider is in progress",
+              keyCode));
     }
 
-    AccessKey accessKey = AccessKey.getOrBadRequest(providerUUID, keyCode);
     LOG.info(
         "Deleting access key {} for customer {}, provider {}", keyCode, customerUUID, providerUUID);
 
@@ -218,5 +230,19 @@ public class AccessKeyController extends AuthenticatedController {
             Objects.toString(accessKey.getIdKey(), null),
             Audit.ActionType.Delete);
     return withMessage("Deleted KeyCode: " + keyCode);
+  }
+
+  // A provider keeps its old keys after RotateAccessKey, so whether a key can be deleted depends on
+  // the clusters that name it, not on whether the provider has universes.
+  private static long countUniversesUsingKey(Customer customer, UUID providerUUID, String keyCode) {
+    return customer.getUniversesForProvider(providerUUID).stream()
+        .filter(
+            universe ->
+                universe.getUniverseDetails().clusters.stream()
+                    .filter(c -> c.userIntent.getAllProviderUUIDs().contains(providerUUID))
+                    .anyMatch(
+                        c ->
+                            keyCode.equals(c.userIntent.getAccessKeyCodeForProvider(providerUUID))))
+        .count();
   }
 }

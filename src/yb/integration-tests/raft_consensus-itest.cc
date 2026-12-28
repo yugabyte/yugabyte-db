@@ -114,9 +114,11 @@ DECLARE_int32(leader_lease_duration_ms);
 DECLARE_int32(ht_lease_duration_ms);
 DECLARE_int32(rpc_timeout);
 
+METRIC_DECLARE_entity(server);
 METRIC_DECLARE_entity(tablet);
 METRIC_DECLARE_counter(not_leader_rejections);
 METRIC_DECLARE_gauge_int64(raft_term);
+METRIC_DECLARE_counter(raft_concurrent_election_losses);
 METRIC_DECLARE_counter(log_cache_disk_reads);
 METRIC_DECLARE_gauge_int64(log_cache_num_ops);
 
@@ -382,6 +384,16 @@ class RaftConsensusITest : public TabletServerIntegrationTestBase {
   // Thread which loops until '*finish' becomes true, trying to insert a row
   // on the given tablet server identified by 'replica_idx'.
   void StubbornlyWriteSameRowThread(int replica_idx, const AtomicBool* finish);
+
+  // Starts a cluster whose tservers use the given election timeout jitter, then repeatedly kills
+  // the tablet leader under writes and counts the failovers slower than max_failover_time, and the
+  // elections the surviving replicas lost to concurrent candidates.
+  void CountSlowFailovers(
+      double max_jitter_fraction, MonoDelta max_failover_time, int* slow_failovers,
+      int64_t* concurrent_election_losses);
+
+  // Sum of the concurrent-election-loss counters of the given replicas' tservers.
+  Result<int64_t> SumConcurrentElectionLosses(const vector<TServerDetails*>& replicas);
 
   // Stops the current leader of the configuration, runs leader election and then brings it back.
   // Before stopping the leader this pauses all follower nodes in regular intervals so that
@@ -767,17 +779,27 @@ void RaftConsensusITest::WriteOpsToLeader(int num_writes, size_t size_bytes, boo
   // generate dummy payload.
   string test_payload(size_bytes, '0');
   for (int i = 0; i < num_writes; i++) {
-    rpc.Reset();
     req.Clear();
     req.set_tablet_id(tablet_id_);
     AddTestRowInsert(key, key, test_payload, &req);
     key++;
 
-    auto s = leader->tserver_proxy->Write(req, &resp, &rpc);
-    if (!accept_failure) {
-      ASSERT_OK(s);
-      ASSERT_FALSE(resp.has_error()) << resp.DebugString();
+    if (accept_failure) {
+      rpc.Reset();
+      WARN_NOT_OK(leader->tserver_proxy->Write(req, &resp, &rpc), "Write failed");
+      continue;
     }
+    // Leader lookup waits only for the old leader lease. A new leader rejects writes until the
+    // old leader's hybrid time lease expires too, which can be slightly later. Retry like
+    // YBClient does.
+    auto wait_status = WaitFor([&]() -> Result<bool> {
+      rpc.Reset();
+      resp.Clear();
+      RETURN_NOT_OK(leader->tserver_proxy->Write(req, &resp, &rpc));
+      return !resp.has_error() || resp.error().status().code() != AppStatusPB::LEADER_HAS_NO_LEASE;
+    }, 10s * kTimeMultiplier, "Write accepted by leader");
+    ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+    ASSERT_OK(wait_status);
   }
 }
 
@@ -1871,6 +1893,172 @@ TEST_F(RaftConsensusITest, TestAutomaticLeaderElectionOneReplica) {
 
   TServerDetails* leader;
   ASSERT_OK(GetLeaderReplicaWithRetries(tablet_id_, &leader));
+}
+
+namespace {
+
+constexpr int kFailoverTestHeartbeatMs = NonTsanVsTsan(500, 1000);
+constexpr int kFailoverTestMissedHeartbeatPeriods = 6;
+constexpr int kFailoverTestMinElectionTimeoutMs =
+    kFailoverTestHeartbeatMs * kFailoverTestMissedHeartbeatPeriods;
+// A slow failover is rare but not impossible: two candidates can still time out or retry within an
+// RPC hop of each other. Before the fixes for #40577 most kills were slow, so allowing a third of
+// the iterations keeps both false failures and missed regressions rare.
+constexpr int kFailoverTestIterations = 10;
+constexpr int kFailoverTestMaxSlowFailovers = 3;
+
+} // namespace
+
+Result<int64_t> RaftConsensusITest::SumConcurrentElectionLosses(
+    const vector<TServerDetails*>& replicas) {
+  int64_t sum = 0;
+  for (auto* replica : replicas) {
+    sum += VERIFY_RESULT(cluster_->tablet_server_by_uuid(replica->uuid())->GetMetric<int64>(
+        &METRIC_ENTITY_server, "yb.tabletserver", &METRIC_raft_concurrent_election_losses,
+        "value"));
+  }
+  return sum;
+}
+
+void RaftConsensusITest::CountSlowFailovers(
+    double max_jitter_fraction, MonoDelta max_failover_time, int* slow_failovers,
+    int64_t* concurrent_election_losses) {
+  // Successful writes to wait for before each kill.
+  constexpr int64_t kMinWrites = 10;
+
+  ASSERT_NO_FATALS(BuildAndStart(
+      {
+        Format("--raft_heartbeat_interval_ms=$0", kFailoverTestHeartbeatMs),
+        Format("--leader_failure_max_missed_heartbeat_periods=$0",
+               kFailoverTestMissedHeartbeatPeriods),
+        Format("--leader_failure_detection_max_jitter_fraction=$0", max_jitter_fraction),
+        // The scenario needs writes in flight; don't let a nearly full test host reject them.
+        "--reject_writes_min_disk_space_pct=0",
+      },
+      {"--enable_load_balancing=false"}));
+
+  std::atomic<int64_t> successful_writes{0};
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([this, &stop = thread_holder.stop_flag(), &successful_writes] {
+    client::TableHandle table;
+    ASSERT_OK(table.Open(kTableName, client_.get()));
+    auto session = client_->NewSession(5s);
+    for (int32_t key = 0; !stop.load(std::memory_order_acquire); ++key) {
+      auto op = table.NewWriteOp(session->arena(), QLWriteRequestPB::QL_STMT_INSERT);
+      auto* const req = op->mutable_request();
+      QLAddInt32HashValue(req, key);
+      table.AddInt32ColumnValue(req, "int_val", key);
+      table.AddStringColumnValue(req, "string_val", "v");
+      session->Apply(op);
+      // Writes fail while there is no leader; keep going.
+      const auto status = session->TEST_Flush();
+      if (status.ok()) {
+        successful_writes.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        YB_LOG_EVERY_N_SECS(WARNING, 1) << "Write failed: " << status;
+      }
+    }
+  });
+
+  *slow_failovers = 0;
+  *concurrent_election_losses = 0;
+  for (int i = 0; i < kFailoverTestIterations; ++i) {
+    SCOPED_TRACE(Format("Iteration $0", i));
+    TServerDetails* leader;
+    ASSERT_OK(GetLeaderReplicaWithRetries(tablet_id_, &leader));
+    vector<TServerDetails*> followers;
+    GetOnlyLiveFollowerReplicas(tablet_id_, &followers);
+    ASSERT_EQ(followers.size(), static_cast<size_t>(FLAGS_num_replicas - 1));
+    // Kill the leader only while writes are flowing, so that the followers' failure detectors are
+    // snoozed by the same requests.
+    const auto writes_before = successful_writes.load(std::memory_order_relaxed);
+    ASSERT_OK(WaitFor([&] {
+      return successful_writes.load(std::memory_order_relaxed) >= writes_before + kMinWrites;
+    }, 30s, "Writes in flight before killing the leader"));
+
+    const auto losses_before = ASSERT_RESULT(SumConcurrentElectionLosses(followers));
+
+    // Shutdown() SIGKILLs the leader right away, so timing from before the call can only
+    // overstate the failover.
+    const auto kill_time = MonoTime::Now();
+    auto* leader_ets = cluster_->tablet_server_by_uuid(leader->uuid());
+    leader_ets->Shutdown();
+
+    TServerDetails* new_leader = nullptr;
+    ASSERT_OK(WaitFor([&]() -> Result<bool> {
+      for (auto* follower : followers) {
+        consensus::ConsensusStatePB cstate;
+        if (itest::GetConsensusState(
+                follower, tablet_id_, consensus::CONSENSUS_CONFIG_ACTIVE, 500ms, &cstate).ok() &&
+            cstate.leader_uuid() == follower->uuid()) {
+          new_leader = follower;
+          return true;
+        }
+      }
+      return false;
+    }, 60s, "New leader elected", 20ms, 1.0));
+    const auto failover_time = MonoTime::Now() - kill_time;
+    *concurrent_election_losses +=
+        ASSERT_RESULT(SumConcurrentElectionLosses(followers)) - losses_before;
+
+    LOG(INFO) << "Iteration " << i << ": failover from " << leader->uuid() << " to "
+              << new_leader->uuid() << " took " << failover_time;
+    if (failover_time > max_failover_time) {
+      ++*slow_failovers;
+      LOG(WARNING) << "Slow failover: " << failover_time << " > " << max_failover_time;
+    }
+
+    // Start the next iteration with every replica caught up to the new leader. Writes keep the
+    // leader's index moving, so wait for each replica to reach it rather than for all to agree.
+    ASSERT_OK(leader_ets->Restart());
+    const auto leader_index = ASSERT_RESULT(GetLastOpIdForReplica(
+        tablet_id_, new_leader, consensus::RECEIVED_OPID, 10s)).index;
+    for (const auto& entry : tablet_servers_) {
+      auto* const ts = entry.second.get();
+      ASSERT_OK(WaitFor([&]() -> Result<bool> {
+        auto op_id = GetLastOpIdForReplica(tablet_id_, ts, consensus::RECEIVED_OPID, 500ms);
+        return op_id.ok() && op_id->index >= leader_index;
+      }, 60s, Format("Replica $0 caught up to index $1", ts->uuid(), leader_index)));
+    }
+  }
+
+  thread_holder.Stop();
+  LOG(INFO) << "Slow failovers: " << *slow_failovers
+            << ", elections lost to concurrent candidates: " << *concurrent_election_losses;
+}
+
+// Kills the leader of a tablet that is taking writes and checks how long a follower takes to
+// become leader. A failover should take one randomized election timeout, which the bound allows
+// with half a minimum election timeout of slack; a second full election timeout, which a split
+// vote used to cost, exceeds it.
+TEST_F(RaftConsensusITest, FailoverTimeAfterLeaderKill) {
+  constexpr double kMaxJitterFraction = 0.25;
+  const auto max_failover_time = MonoDelta::FromMilliseconds(
+      kFailoverTestMinElectionTimeoutMs + kFailoverTestHeartbeatMs * kMaxJitterFraction +
+      kFailoverTestMinElectionTimeoutMs / 2);
+  int slow_failovers = 0;
+  int64_t concurrent_election_losses = 0;
+  ASSERT_NO_FATALS(CountSlowFailovers(
+      kMaxJitterFraction, max_failover_time, &slow_failovers, &concurrent_election_losses));
+  ASSERT_LE(slow_failovers, kFailoverTestMaxSlowFailovers)
+      << "Failovers slower than " << max_failover_time << " out of " << kFailoverTestIterations;
+}
+
+// Same as FailoverTimeAfterLeaderKill, but without the election timeout jitter, so the followers
+// time out together and most failovers hit a split vote. The losing candidates retry within a
+// heartbeat interval instead of after another election timeout.
+TEST_F(RaftConsensusITest, FailoverTimeAfterSplitVote) {
+  const auto max_failover_time = MonoDelta::FromMilliseconds(
+      kFailoverTestMinElectionTimeoutMs + kFailoverTestHeartbeatMs +
+      kFailoverTestMinElectionTimeoutMs / 2);
+  int slow_failovers = 0;
+  int64_t concurrent_election_losses = 0;
+  ASSERT_NO_FATALS(CountSlowFailovers(/* max_jitter_fraction= */ 0, max_failover_time,
+                                      &slow_failovers, &concurrent_election_losses));
+  ASSERT_LE(slow_failovers, kFailoverTestMaxSlowFailovers)
+      << "Failovers slower than " << max_failover_time << " out of " << kFailoverTestIterations;
+  // Otherwise the test didn't exercise the retry.
+  ASSERT_GT(concurrent_election_losses, 0);
 }
 
 void RaftConsensusITest::StubbornlyWriteSameRowThread(int replica_idx, const AtomicBool* finish) {

@@ -16,6 +16,8 @@
 #include <functional>
 #include <vector>
 
+#include "yb/storage/storage_fwd.h"
+
 #include "yb/util/scope_exit.h"
 #include "yb/util/slice.h"
 #include "yb/util/strongly_typed_uuid.h"
@@ -37,5 +39,7 @@ YB_STRONGLY_TYPED_UUID_DECL(VectorId);
 // Filter for search candidates. Receives the vector id and the payload attached to the vector
 // (empty when the vector has no payload).
 using VectorFilter = std::function<bool(const VectorId&, Slice)>;
+
+using FrontiersModifier = std::function<void(storage::UserFrontiers&)>;
 
 } // namespace yb::vector_index
