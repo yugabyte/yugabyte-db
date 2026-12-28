@@ -1120,6 +1120,10 @@ static inline int od_backend_startup(od_server_t *server,
 						value_len,
 				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
 				}
+
+				yb_client_apply_tcp_setting(
+					instance, client->yb_external_client,
+					name, value);
 			} else if ((name_len != sizeof("session_authorization") ||
 				strncmp(name, "session_authorization", name_len))) {
 				// set server parameters, ignore startup session_authorization
@@ -1726,6 +1730,12 @@ int od_backend_update_parameter(od_server_t *server, char *context, char *data,
 		else if (flags & YB_PARAM_STATUS_SESSION_VAL_RESET)
 			yb_kiwi_vars_remove_if_exists(&client->yb_vars_session,
 						      name, name_len);
+
+		/* After a RESET or rollback, value is the one restored. */
+		if (flags & (YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION |
+			     YB_PARAM_STATUS_SESSION_VAL_RESET))
+			yb_client_apply_tcp_setting(instance, client, name,
+						    value);
 	}
 
 	return 0;

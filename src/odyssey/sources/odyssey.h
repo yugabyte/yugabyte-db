@@ -128,6 +128,7 @@
 
 #include "sources/internal_client.h"
 #include "sources/yb_auth_passthrough.h"
+#include "sources/yb_tcp_settings.h"
 
 #include "sources/option.h"
 #include "sources/cron.h"

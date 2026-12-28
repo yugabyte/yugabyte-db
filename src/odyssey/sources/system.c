@@ -385,6 +385,7 @@ static inline void od_system_server(void *arg)
 		client->time_accept = 0;
 		client->notify_io = notify_io;
 		client->time_accept = machine_time_us();
+		yb_client_init_tcp_settings(client, &instance->config);
 
 		/* create new client event and pass it to worker pool */
 		machine_msg_t *msg;

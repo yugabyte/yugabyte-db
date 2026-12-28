@@ -478,6 +478,23 @@ DEFINE_validator(ysql_yb_xcluster_consistency_level, FLAG_IN_SET_VALIDATOR("data
 DEFINE_NON_RUNTIME_string(ysql_conn_mgr_warmup_db, "yugabyte",
     "Database for which warmup needs to be done.");
 
+DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_tcp_keepalive, 15,
+    "TCP keepalive time in Ysql Connection Manager. Set to zero, to disable keepalive. When "
+    "nonzero, the ysql_conn_mgr_tcp_keepalive* flags are the defaults of the tcp_keepalives_* and "
+    "tcp_user_timeout YSQL parameters, which override them.");
+
+DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_tcp_keepalive_keep_interval, 20,
+    "TCP keepalive interval in Ysql Connection Manager. This is applicable if "
+    "'ysql_conn_mgr_tcp_keepalive' is enabled.");
+
+DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_tcp_keepalive_probes, 4,
+    "TCP keepalive probes in Ysql Connection Manager. This is applicable if "
+    "'ysql_conn_mgr_tcp_keepalive' is enabled.");
+
+DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_tcp_keepalive_usr_timeout, 0,
+    "TCP user timeout in Ysql Connection Manager. This is applicable if "
+    "'ysql_conn_mgr_tcp_keepalive' is enabled.");
+
 DEFINE_NON_RUNTIME_string(ysql_cron_database_name, "yugabyte",
     "Database in which pg_cron metadata is kept.");
 
@@ -806,6 +823,25 @@ DEFINE_validator(ysql_yb_enable_cbo,
                           "legacy_ignore_stats_bnl_mode"));
 
 namespace {
+// With Connection Manager, a client's TCP connection ends at Connection Manager, which applies the
+// values Postgres reports for these settings. Make its own flags their defaults.
+void AppendConnMgrTcpSettings(vector<string>* lines) {
+  if (!FLAGS_enable_ysql_conn_mgr || FLAGS_ysql_conn_mgr_tcp_keepalive == 0) {
+    return;
+  }
+  const std::pair<const char*, uint32_t> settings[] = {
+    {"tcp_keepalives_idle", FLAGS_ysql_conn_mgr_tcp_keepalive},
+    {"tcp_keepalives_interval", FLAGS_ysql_conn_mgr_tcp_keepalive_keep_interval},
+    {"tcp_keepalives_count", FLAGS_ysql_conn_mgr_tcp_keepalive_probes},
+    {"tcp_user_timeout", FLAGS_ysql_conn_mgr_tcp_keepalive_usr_timeout},
+  };
+  for (const auto& [name, value] : settings) {
+    // Postgres doesn't start if a value exceeds its maximum, INT_MAX.
+    lines->push_back(Format(
+        "$0=$1", name, std::min<uint32_t>(value, std::numeric_limits<int32_t>::max())));
+  }
+}
+
 // Append any Pg gFlag with non default value, or non-promoted AutoFlag
 void AppendPgGFlags(vector<string>* lines) {
   vector<CommandLineFlagInfo> flags;
@@ -922,6 +958,9 @@ Result<string> WritePostgresConfig(const PgProcessConf& conf, const string& ysql
     lines.push_back(line);
   }
   conf_file.close();
+
+  // The last entry for a parameter wins, so add these before the user's settings.
+  AppendConnMgrTcpSettings(&lines);
 
   vector<string> user_configs;
   if (!ysql_pg_conf_csv.empty()) {

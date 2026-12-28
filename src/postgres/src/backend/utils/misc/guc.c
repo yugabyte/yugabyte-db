@@ -350,6 +350,7 @@ static bool yb_conn_mgr_next_guc_entry(const char **ptr, const char *end,
 									   const char **name, const char **value,
 									   bool *skip_check);
 static char *YbShowOptionRaw(struct config_generic *record);
+static bool yb_conn_mgr_applies_guc(const struct config_generic *record);
 
 /*
  * This function handles both actual config file (re)loads and execution of
@@ -2953,7 +2954,7 @@ BeginReportingGUCOptions(void)
 	{
 		struct config_generic *conf = hentry->gucvar;
 
-		if (yb_should_report_guc(conf))
+		if (yb_should_report_guc(conf) || yb_conn_mgr_applies_guc(conf))
 		{
 			ReportGUCOption(conf);
 
@@ -8322,4 +8323,31 @@ YbShowOptionRaw(struct config_generic *record)
 										  sizeof(buffer));
 
 	return pstrdup(val ? val : "");
+}
+
+/*
+ * Whether Connection Manager applies the GUC to the client's own connection.
+ * Such a GUC is reported at login whatever its source, because its value can
+ * come from ALTER ROLE/DATABASE or ysql_pg.conf.  Those are sent without a
+ * source flag, so Connection Manager doesn't replay them.
+ */
+static bool
+yb_conn_mgr_applies_guc(const struct config_generic *record)
+{
+	static const char *const names[] = {
+		"tcp_keepalives_count",
+		"tcp_keepalives_idle",
+		"tcp_keepalives_interval",
+		"tcp_user_timeout",
+	};
+
+	if (!YbIsClientYsqlConnMgr())
+		return false;
+
+	for (int i = 0; i < lengthof(names); i++)
+	{
+		if (strcmp(record->name, names[i]) == 0)
+			return true;
+	}
+	return false;
 }

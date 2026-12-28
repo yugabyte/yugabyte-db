@@ -33,6 +33,15 @@ struct od_client_ctl {
  */
 #define YB_CLIENT_CERT_DER_MAX 4096
 
+/* YB: Postgres settings applied to the client's socket, see yb_tcp_settings.c */
+typedef enum {
+	YB_TCP_KEEPALIVES_IDLE,
+	YB_TCP_KEEPALIVES_INTERVAL,
+	YB_TCP_KEEPALIVES_COUNT,
+	YB_TCP_USER_TIMEOUT,
+	YB_TCP_SETTING_COUNT
+} yb_tcp_setting_t;
+
 struct od_client {
 	od_client_state_t state;
 	od_pool_client_type_t type;
@@ -147,6 +156,13 @@ struct od_client {
 	 */
 	unsigned char *yb_client_cert_der;
 	int yb_client_cert_der_len;
+
+	/*
+	 * YB: Values the client's socket was last asked to use, in the units of
+	 * the Postgres settings.
+	 */
+	int yb_tcp_settings[YB_TCP_SETTING_COUNT];
+	bool yb_tcp_keepalive_enabled;
 };
 
 static const size_t OD_CLIENT_DEFAULT_HASHMAP_SZ = 420;
@@ -218,6 +234,8 @@ static inline void od_client_init(od_client_t *client)
 	client->yb_ycm_client_port[0] = '\0';
 	client->yb_ycm_server_addr[0] = '\0';
 	client->yb_ycm_server_port[0] = '\0';
+	memset(client->yb_tcp_settings, 0, sizeof(client->yb_tcp_settings));
+	client->yb_tcp_keepalive_enabled = false;
 }
 
 static inline od_client_t *od_client_allocate(void)
