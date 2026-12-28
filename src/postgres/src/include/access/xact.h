@@ -555,6 +555,9 @@ typedef void (*YbTxnRestartCallback) (void *arg);
 extern void YbRegisterTxnRestartCallback(YbTxnRestartCallback callback, void *arg);
 
 extern void YbBeginInternalSubTransactionForReadCommittedStatement();
+extern bool YbUsesInternalStatementSavepoint(void);
+extern void YbReplaceInternalStatementSavepoint(bool push_new);
+extern bool YbHasUserSavepoint(void);
 
 /*
  * Determine if the transaction block contains a savepoint other than the
