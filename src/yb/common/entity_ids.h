@@ -90,6 +90,14 @@ inline constexpr std::array<uint32_t, 3> kTxnDdlCatalogTableOids = {
 inline constexpr std::array<uint32_t, 3> kCdcTableCatalogTableOids = {
     kPgAttributeTableOid, kPgTypeTableOid, kPgEnumTableOid};
 
+// Catalog tables whose changes can change the tables of a publication: a table created or
+// rewritten, a publication changed. For the CDC table, the master reads the tables in scope again
+// at a change to one of them, and the walsender's reader moves its catalog to the change.
+// pg_inherits is not among them: a partition that is created, attached or detached has its row
+// in pg_class changed by the same transaction.
+inline constexpr std::array<uint32_t, 3> kPublicationCatalogTableOids = {
+    kPgPublicationOid, kPgPublicationRelOid, kPgClassTableOid};
+
 extern const TableId kPgProcTableId;
 extern const TableId kPgYbCatalogVersionTableId;
 extern const TableId kPgYbCatalogVersionTableIdPriorVersion;
