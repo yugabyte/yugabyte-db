@@ -1,13 +1,13 @@
 /*-------------------------------------------------------------------------
  *
- * passwordcheck.c
+ * passwordcheck_extra.c
  *
  * Copyright (c) 2009-2026, PostgreSQL Global Development Group
  *
  * Author: Laurenz Albe <laurenz.albe@wien.gv.at>
  *
  * IDENTIFICATION
- *	  contrib/passwordcheck/passwordcheck.c
+ *	  passwordcheck_extra/passwordcheck_extra.c
  *
  *-------------------------------------------------------------------------
  */
@@ -227,10 +227,10 @@ check_password(const char *username,
  * Entry point for parameter loading
  */
 static void
-passwordcheck_load_params(void)
+passwordcheck_extra_load_params(void)
 {
 	/* Special character set */
-	DefineCustomStringVariable("passwordcheck.special_chars",
+	DefineCustomStringVariable("passwordcheck.special_chars",	/* YB */
 							   "Special characters defined.",
 							   "Default value is \"!@#$%^&*()_+{}|<>?=\".",
 							   &password_special_chars,
@@ -239,7 +239,7 @@ passwordcheck_load_params(void)
 							   0, NULL, NULL, NULL);
 
 	/* Restrict use of lower-case characters */
-	DefineCustomBoolVariable("passwordcheck.restrict_lower",
+	DefineCustomBoolVariable("passwordcheck.restrict_lower",	/* YB */
 							 "Enforce use of lower-case characters.",
 							 NULL,
 							 &password_lower_case,
@@ -248,7 +248,7 @@ passwordcheck_load_params(void)
 							 0, NULL, NULL, NULL);
 
 	/* Restrict use of upper-case characters */
-	DefineCustomBoolVariable("passwordcheck.restrict_upper",
+	DefineCustomBoolVariable("passwordcheck.restrict_upper",	/* YB */
 							 "Enforce use of upper-case characters.",
 							 NULL,
 							 &password_upper_case,
@@ -257,7 +257,7 @@ passwordcheck_load_params(void)
 							 0, NULL, NULL, NULL);
 
 	/* Restrict use of numbers */
-	DefineCustomBoolVariable("passwordcheck.restrict_numbers",
+	DefineCustomBoolVariable("passwordcheck.restrict_numbers",	/* YB */
 							 "Enforce use of numbers.",
 							 NULL,
 							 &password_numbers,
@@ -266,7 +266,7 @@ passwordcheck_load_params(void)
 							 0, NULL, NULL, NULL);
 
 	/* Restrict use of special characters */
-	DefineCustomBoolVariable("passwordcheck.restrict_special",
+	DefineCustomBoolVariable("passwordcheck.restrict_special",	/* YB */
 							 "Enforce use of special characters.",
 							 NULL,
 							 &password_special,
@@ -275,7 +275,7 @@ passwordcheck_load_params(void)
 							 0, NULL, NULL, NULL);
 
 	/* Minimum password length */
-	DefineCustomIntVariable("passwordcheck.minimum_length",
+	DefineCustomIntVariable("passwordcheck.minimum_length",	/* YB */
 							"Minimum length of password allowed",
 							"Default value set to 8.",
 							&password_min_len,
@@ -284,7 +284,7 @@ passwordcheck_load_params(void)
 							0, NULL, NULL, NULL);
 
 	/* Maximum password length */
-	DefineCustomIntVariable("passwordcheck.maximum_length",
+	DefineCustomIntVariable("passwordcheck.maximum_length",	/* YB */
 							"Maximum length of password allowed",
 							"Default value set to 15, which actually sucks.",
 							&password_max_len,
@@ -303,7 +303,7 @@ void
 _PG_init(void)
 {
 	/* Load library parameters */
-	passwordcheck_load_params();
+	passwordcheck_extra_load_params();
 
 	/* activate password checks when the module is loaded */
 	check_password_hook = check_password;
