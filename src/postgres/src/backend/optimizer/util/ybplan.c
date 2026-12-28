@@ -1180,19 +1180,21 @@ yb_get_federated_tserver_uuid_attno(Oid relid)
 }
 
 /*
- * Compute the columns that a single-row write fetches from DocDB after the
- * write: every column that the RETURNING clause and the WITH CHECK OPTION
- * constraints of views read, and every column for a whole-row reference such
- * as RETURNING t.  Dropped columns are skipped.
+ * This function computes a list of columns that a write operation must fetch
+ * from DocDB.  Currently, single shard UPDATE is the only consumer.
  *
- * returningLists and withCheckOptionLists hold one list per result relation,
- * as in ModifyTable.  rt_index is the range table index of the target
- * relation rel.  Returns a list of YbExprColrefDesc nodes, or NIL when no
- * column needs to be fetched.
+ * The list has every column that the RETURNING clause and the WITH CHECK
+ * OPTION constraints of views read, and every column for a whole-row
+ * reference such as RETURNING t.  Dropped columns are skipped.
+ *
+ * returningList and withCheckOptionList are those of the target relation rel,
+ * whose range table index is rt_index.  Returns a list of YbExprColrefDesc
+ * nodes, or NIL when no column needs to be fetched.
  */
 List *
-YbComputeReturningColumns(Relation rel, Index rt_index, List *returningLists,
-						  List *withCheckOptionLists)
+YbComputeColumnsToFetchAfterWrite(Relation rel, Index rt_index,
+								  List *returningList,
+								  List *withCheckOptionList)
 {
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 	AttrNumber	attr_offset = YBGetFirstLowInvalidAttributeNumber(rel);
@@ -1201,32 +1203,28 @@ YbComputeReturningColumns(Relation rel, Index rt_index, List *returningLists,
 	ListCell   *lc;
 	bool		whole_row;
 
-	if (returningLists == NIL && withCheckOptionLists == NIL)
+	if (returningList == NIL && withCheckOptionList == NIL)
 		return NIL;
 
 	/* Add the columns that RETURNING reads. */
-	pull_varattnos_min_attr((Node *) returningLists, rt_index, &fetch_attrs,
+	pull_varattnos_min_attr((Node *) returningList, rt_index, &fetch_attrs,
 							attr_offset + 1);
 
 	/*
-	 * Add the columns that the views' check options read.  Only
-	 * WCO_VIEW_CHECK runs after the write (ExecUpdateEpilogue), on the
-	 * fetched row.  The RLS checks, such as WCO_RLS_UPDATE_CHECK, run before
-	 * the write (ExecUpdateAct), on the Result's tuple, so fetching their
-	 * columns would not change what they read.
+	 * Add the columns that the views' check options (WCO_VIEW_CHECK) read.
+	 * They are fetched together with the RETURNING columns because:
+	 * (1) The scan was skipped, so their values are not known to complete the
+	 *     check.  In all other kinds, the check happens before the write.
+	 * (2) The check will never be violated, so there is no concern about
+	 *     erroring out after the write.
 	 */
-	foreach(lc, withCheckOptionLists)
+	foreach(lc, withCheckOptionList)
 	{
-		ListCell   *lc2;
+		WithCheckOption *wco = lfirst_node(WithCheckOption, lc);
 
-		foreach(lc2, (List *) lfirst(lc))
-		{
-			WithCheckOption *wco = lfirst_node(WithCheckOption, lc2);
-
-			if (wco->kind == WCO_VIEW_CHECK)
-				pull_varattnos_min_attr(wco->qual, rt_index, &fetch_attrs,
-										attr_offset + 1);
-		}
+		if (wco->kind == WCO_VIEW_CHECK)
+			pull_varattnos_min_attr(wco->qual, rt_index, &fetch_attrs,
+									attr_offset + 1);
 	}
 	whole_row = bms_is_member(InvalidAttrNumber - attr_offset, fetch_attrs);
 
@@ -1242,7 +1240,7 @@ YbComputeReturningColumns(Relation rel, Index rt_index, List *returningLists,
 		 * (2) RETURNING or a view check reads this column.
 		 */
 		if (att->attisdropped ||
-			!(whole_row || bms_is_member(attnum - attr_offset, fetch_attrs)))
+			(!whole_row && !bms_is_member(attnum - attr_offset, fetch_attrs)))
 			continue;
 
 		column = makeNode(YbExprColrefDesc);

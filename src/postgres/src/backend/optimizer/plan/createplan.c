@@ -3505,8 +3505,9 @@ yb_contain_vars_returning_old_walker(Node *node, void *context)
  * OPTION constraints of views read.  The values already known at planning
  * time, such as the primary key values from the WHERE clause and the constant
  * SET values, must not be used instead.  They are held in the Result node and
- * are not normalized to the stored column before they populate the RETURNING
- * clause, so their data type, typmod or size can differ from the column's.
+ * are not normalized to the stored column's data type before they populate
+ * the RETURNING clause, so their data type, typmod or size can differ from
+ * the column's.
  */
 static bool
 yb_single_row_update_or_delete_path(PlannerInfo *root,
@@ -3530,6 +3531,8 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 	ListCell   *subpath_tlist_values;
 	List	   *subpath_tlist = NIL;
 	List	   *colrefs = NIL;
+	List	   *returning_list = NIL;
+	List	   *wco_list = NIL;
 	TargetEntry **indexquals = NULL;
 	int			rt_index;
 	int			attr_num;
@@ -4093,9 +4096,13 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 	 * of views read after the write.  The fetched row replaces the Result's
 	 * tuple.
 	 */
-	*returning_cols = YbComputeReturningColumns(relation, rt_index,
-												path->returningLists,
-												path->withCheckOptionLists);
+	if (path->returningLists)
+		returning_list = linitial(path->returningLists);
+	if (path->withCheckOptionLists)
+		wco_list = linitial(path->withCheckOptionLists);
+	*returning_cols = YbComputeColumnsToFetchAfterWrite(relation, rt_index,
+														returning_list,
+														wco_list);
 
 	/* Return column references collected before */
 	*column_refs = colrefs;
