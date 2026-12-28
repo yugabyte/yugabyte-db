@@ -283,7 +283,10 @@ typedef struct PlannerGlobal
 	 */
 	List	   *ybPlanHintsAliasMapping;
 
-	/* YB: optional hashtable of the aliases in ybPlanHintsAliasMapping */
+	/*
+	 * YB: optional hashtable of the aliases in ybPlanHintsAliasMapping.  Once
+	 * it exists, code that adds to or replaces that list must do the same here.
+	 */
 	struct HTAB *ybHintAliasHash pg_node_attr(read_write_ignore);
 
 	/* YB: count of number of blocks */

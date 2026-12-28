@@ -1251,54 +1251,329 @@ explain (hints on, costs off) select * from hp, hq hp_3, hr hp_34 where hp.k = h
  Generated hints: /*+ Leading(((hp hp_3) hp_34)) SeqScan(hp_3) HashJoin(hp hp_3) IndexScan(hp_34 hr_pkey) YbBatchedNL(hp hp_3 hp_34) SeqScan(hp_1) SeqScan(hp_2) SeqScan(hp_4) SeqScan(hp_5) SeqScan(hp_6) SeqScan(hp_7) SeqScan(hp_8) SeqScan(hp_9) SeqScan(hp_10) SeqScan(hp_11) SeqScan(hp_12) SeqScan(hp_13) SeqScan(hp_14) SeqScan(hp_15) SeqScan(hp_16) SeqScan(hp_17) SeqScan(hp_18) SeqScan(hp_19) SeqScan(hp_20) SeqScan(hp_21) SeqScan(hp_22) SeqScan(hp_23) SeqScan(hp_24) SeqScan(hp_25) SeqScan(hp_26) SeqScan(hp_27) SeqScan(hp_28) SeqScan(hp_29) SeqScan(hp_30) SeqScan(hp_31) SeqScan(hp_32) SeqScan(hp_33) SeqScan(hp_35) SeqScan(hp_36) Set(yb_enable_optimizer_statistics off) Set(yb_enable_base_scans_cost_model off) Set(enable_hashagg on) Set(enable_material on) Set(enable_memoize on) Set(enable_sort on) Set(enable_incremental_sort on) Set(max_parallel_workers_per_gather 2) Set(parallel_tuple_cost 0.22) Set(parallel_setup_cost 4080.00) Set(min_parallel_table_scan_size 1024) Set(yb_prefer_bnl on) Set(yb_bnl_batch_size 1024) Set(yb_fetch_row_limit 1024) Set(from_collapse_limit 8) Set(join_collapse_limit 8) Set(yb_max_merge_scan_streams 64) Set(geqo false) */
 (44 rows)
 
-explain (hints on, costs off) select * from hq hp_3, hr hp_34, hp where hp.k = hp_3.k and hp.k = hp_34.k;
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Hash Join
-   Hash Cond: (hp.k = hp_3.k)
+-- A subquery planned after the partitions: hq is free, hp_34 is taken by a partition.
+explain (hints on, costs off) select * from hp, (select * from hq offset 0) s where hp.k = s.k;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ YB Batched Nested Loop Join
+   Join Filter: (hq.k = hp.k)
+   ->  Seq Scan on hq (Hint Alias : s)
    ->  Append
-         ->  Seq Scan on hp_p0 hp_1
-         ->  Seq Scan on hp_p1 hp_2
-         ->  Seq Scan on hp_p2 hp_4
-         ->  Seq Scan on hp_p3 hp_5
-         ->  Seq Scan on hp_p4 hp_6
-         ->  Seq Scan on hp_p5 hp_7
-         ->  Seq Scan on hp_p6 hp_8
-         ->  Seq Scan on hp_p7 hp_9
-         ->  Seq Scan on hp_p8 hp_10
-         ->  Seq Scan on hp_p9 hp_11
-         ->  Seq Scan on hp_p10 hp_12
-         ->  Seq Scan on hp_p11 hp_13
-         ->  Seq Scan on hp_p12 hp_14
-         ->  Seq Scan on hp_p13 hp_15
-         ->  Seq Scan on hp_p14 hp_16
-         ->  Seq Scan on hp_p15 hp_17
-         ->  Seq Scan on hp_p16 hp_18
-         ->  Seq Scan on hp_p17 hp_19
-         ->  Seq Scan on hp_p18 hp_20
-         ->  Seq Scan on hp_p19 hp_21
-         ->  Seq Scan on hp_p20 hp_22
-         ->  Seq Scan on hp_p21 hp_23
-         ->  Seq Scan on hp_p22 hp_24
-         ->  Seq Scan on hp_p23 hp_25
-         ->  Seq Scan on hp_p24 hp_26
-         ->  Seq Scan on hp_p25 hp_27
-         ->  Seq Scan on hp_p26 hp_28
-         ->  Seq Scan on hp_p27 hp_29
-         ->  Seq Scan on hp_p28 hp_30
-         ->  Seq Scan on hp_p29 hp_31
-         ->  Seq Scan on hp_p30 hp_32
-         ->  Seq Scan on hp_p31 hp_33
-         ->  Seq Scan on hp_p32 hp_35
-         ->  Seq Scan on hp_p33 hp_36
-   ->  Hash
-         ->  YB Batched Nested Loop Join
-               Join Filter: (hp_3.k = hp_34.k)
-               ->  Seq Scan on hq hp_3
-               ->  Index Scan using hr_pkey on hr hp_34
-                     Index Cond: (k = ANY (ARRAY[hp_3.k, $1, $2, ..., $1023]))
- Generated hints: /*+ Leading((hp (hp_3 hp_34))) SeqScan(hp_3) IndexScan(hp_34 hr_pkey) YbBatchedNL(hp_3 hp_34) HashJoin(hp hp_3 hp_34) SeqScan(hp_1) SeqScan(hp_2) SeqScan(hp_4) SeqScan(hp_5) SeqScan(hp_6) SeqScan(hp_7) SeqScan(hp_8) SeqScan(hp_9) SeqScan(hp_10) SeqScan(hp_11) SeqScan(hp_12) SeqScan(hp_13) SeqScan(hp_14) SeqScan(hp_15) SeqScan(hp_16) SeqScan(hp_17) SeqScan(hp_18) SeqScan(hp_19) SeqScan(hp_20) SeqScan(hp_21) SeqScan(hp_22) SeqScan(hp_23) SeqScan(hp_24) SeqScan(hp_25) SeqScan(hp_26) SeqScan(hp_27) SeqScan(hp_28) SeqScan(hp_29) SeqScan(hp_30) SeqScan(hp_31) SeqScan(hp_32) SeqScan(hp_33) SeqScan(hp_35) SeqScan(hp_36) Set(yb_enable_optimizer_statistics off) Set(yb_enable_base_scans_cost_model off) Set(enable_hashagg on) Set(enable_material on) Set(enable_memoize on) Set(enable_sort on) Set(enable_incremental_sort on) Set(max_parallel_workers_per_gather 2) Set(parallel_tuple_cost 0.22) Set(parallel_setup_cost 4080.00) Set(min_parallel_table_scan_size 1024) Set(yb_prefer_bnl on) Set(yb_bnl_batch_size 1024) Set(yb_fetch_row_limit 1024) Set(from_collapse_limit 8) Set(join_collapse_limit 8) Set(yb_max_merge_scan_streams 64) Set(geqo false) */
-(44 rows)
+         ->  Index Scan using hp_p0_pkey on hp_p0 hp_1
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p1_pkey on hp_p1 hp_2
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p2_pkey on hp_p2 hp_3
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p3_pkey on hp_p3 hp_4
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p4_pkey on hp_p4 hp_5
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p5_pkey on hp_p5 hp_6
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p6_pkey on hp_p6 hp_7
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p7_pkey on hp_p7 hp_8
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p8_pkey on hp_p8 hp_9
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p9_pkey on hp_p9 hp_10
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p10_pkey on hp_p10 hp_11
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p11_pkey on hp_p11 hp_12
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p12_pkey on hp_p12 hp_13
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p13_pkey on hp_p13 hp_14
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p14_pkey on hp_p14 hp_15
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p15_pkey on hp_p15 hp_16
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p16_pkey on hp_p16 hp_17
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p17_pkey on hp_p17 hp_18
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p18_pkey on hp_p18 hp_19
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p19_pkey on hp_p19 hp_20
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p20_pkey on hp_p20 hp_21
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p21_pkey on hp_p21 hp_22
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p22_pkey on hp_p22 hp_23
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p23_pkey on hp_p23 hp_24
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p24_pkey on hp_p24 hp_25
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p25_pkey on hp_p25 hp_26
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p26_pkey on hp_p26 hp_27
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p27_pkey on hp_p27 hp_28
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p28_pkey on hp_p28 hp_29
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p29_pkey on hp_p29 hp_30
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p30_pkey on hp_p30 hp_31
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p31_pkey on hp_p31 hp_32
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p32_pkey on hp_p32 hp_33
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p33_pkey on hp_p33 hp_34
+               Index Cond: (k = ANY (ARRAY[hq.k, $1, $2, ..., $1023]))
+ Generated hints: /*+ Leading((s hp)) YbBatchedNL(hp s) SeqScan(hq) IndexScan(hp_1 hp_p0_pkey) IndexScan(hp_2 hp_p1_pkey) IndexScan(hp_3 hp_p2_pkey) IndexScan(hp_4 hp_p3_pkey) IndexScan(hp_5 hp_p4_pkey) IndexScan(hp_6 hp_p5_pkey) IndexScan(hp_7 hp_p6_pkey) IndexScan(hp_8 hp_p7_pkey) IndexScan(hp_9 hp_p8_pkey) IndexScan(hp_10 hp_p9_pkey) IndexScan(hp_11 hp_p10_pkey) IndexScan(hp_12 hp_p11_pkey) IndexScan(hp_13 hp_p12_pkey) IndexScan(hp_14 hp_p13_pkey) IndexScan(hp_15 hp_p14_pkey) IndexScan(hp_16 hp_p15_pkey) IndexScan(hp_17 hp_p16_pkey) IndexScan(hp_18 hp_p17_pkey) IndexScan(hp_19 hp_p18_pkey) IndexScan(hp_20 hp_p19_pkey) IndexScan(hp_21 hp_p20_pkey) IndexScan(hp_22 hp_p21_pkey) IndexScan(hp_23 hp_p22_pkey) IndexScan(hp_24 hp_p23_pkey) IndexScan(hp_25 hp_p24_pkey) IndexScan(hp_26 hp_p25_pkey) IndexScan(hp_27 hp_p26_pkey) IndexScan(hp_28 hp_p27_pkey) IndexScan(hp_29 hp_p28_pkey) IndexScan(hp_30 hp_p29_pkey) IndexScan(hp_31 hp_p30_pkey) IndexScan(hp_32 hp_p31_pkey) IndexScan(hp_33 hp_p32_pkey) IndexScan(hp_34 hp_p33_pkey) Set(yb_enable_optimizer_statistics off) Set(yb_enable_base_scans_cost_model off) Set(enable_hashagg on) Set(enable_material on) Set(enable_memoize on) Set(enable_sort on) Set(enable_incremental_sort on) Set(max_parallel_workers_per_gather 2) Set(parallel_tuple_cost 0.22) Set(parallel_setup_cost 4080.00) Set(min_parallel_table_scan_size 1024) Set(yb_prefer_bnl on) Set(yb_bnl_batch_size 1024) Set(yb_fetch_row_limit 1024) Set(from_collapse_limit 8) Set(join_collapse_limit 8) Set(yb_max_merge_scan_streams 64) Set(geqo false) */
+(73 rows)
+
+explain (hints on, costs off) select * from hp, (select * from hr hp_34 offset 0) s where hp.k = s.k;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ YB Batched Nested Loop Join
+   Join Filter: (hp_34_1.k = hp.k)
+   ->  Seq Scan on hr hp_34_1 (Hint Alias : s)
+   ->  Append
+         ->  Index Scan using hp_p0_pkey on hp_p0 hp_1
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p1_pkey on hp_p1 hp_2
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p2_pkey on hp_p2 hp_3
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p3_pkey on hp_p3 hp_4
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p4_pkey on hp_p4 hp_5
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p5_pkey on hp_p5 hp_6
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p6_pkey on hp_p6 hp_7
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p7_pkey on hp_p7 hp_8
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p8_pkey on hp_p8 hp_9
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p9_pkey on hp_p9 hp_10
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p10_pkey on hp_p10 hp_11
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p11_pkey on hp_p11 hp_12
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p12_pkey on hp_p12 hp_13
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p13_pkey on hp_p13 hp_14
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p14_pkey on hp_p14 hp_15
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p15_pkey on hp_p15 hp_16
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p16_pkey on hp_p16 hp_17
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p17_pkey on hp_p17 hp_18
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p18_pkey on hp_p18 hp_19
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p19_pkey on hp_p19 hp_20
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p20_pkey on hp_p20 hp_21
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p21_pkey on hp_p21 hp_22
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p22_pkey on hp_p22 hp_23
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p23_pkey on hp_p23 hp_24
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p24_pkey on hp_p24 hp_25
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p25_pkey on hp_p25 hp_26
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p26_pkey on hp_p26 hp_27
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p27_pkey on hp_p27 hp_28
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p28_pkey on hp_p28 hp_29
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p29_pkey on hp_p29 hp_30
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p30_pkey on hp_p30 hp_31
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p31_pkey on hp_p31 hp_32
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p32_pkey on hp_p32 hp_33
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+         ->  Index Scan using hp_p33_pkey on hp_p33 hp_34
+               Index Cond: (k = ANY (ARRAY[hp_34_1.k, $1, $2, ..., $1023]))
+ Generated hints: /*+ Leading((s hp)) YbBatchedNL(hp s) SeqScan(hp_34_1) IndexScan(hp_1 hp_p0_pkey) IndexScan(hp_2 hp_p1_pkey) IndexScan(hp_3 hp_p2_pkey) IndexScan(hp_4 hp_p3_pkey) IndexScan(hp_5 hp_p4_pkey) IndexScan(hp_6 hp_p5_pkey) IndexScan(hp_7 hp_p6_pkey) IndexScan(hp_8 hp_p7_pkey) IndexScan(hp_9 hp_p8_pkey) IndexScan(hp_10 hp_p9_pkey) IndexScan(hp_11 hp_p10_pkey) IndexScan(hp_12 hp_p11_pkey) IndexScan(hp_13 hp_p12_pkey) IndexScan(hp_14 hp_p13_pkey) IndexScan(hp_15 hp_p14_pkey) IndexScan(hp_16 hp_p15_pkey) IndexScan(hp_17 hp_p16_pkey) IndexScan(hp_18 hp_p17_pkey) IndexScan(hp_19 hp_p18_pkey) IndexScan(hp_20 hp_p19_pkey) IndexScan(hp_21 hp_p20_pkey) IndexScan(hp_22 hp_p21_pkey) IndexScan(hp_23 hp_p22_pkey) IndexScan(hp_24 hp_p23_pkey) IndexScan(hp_25 hp_p24_pkey) IndexScan(hp_26 hp_p25_pkey) IndexScan(hp_27 hp_p26_pkey) IndexScan(hp_28 hp_p27_pkey) IndexScan(hp_29 hp_p28_pkey) IndexScan(hp_30 hp_p29_pkey) IndexScan(hp_31 hp_p30_pkey) IndexScan(hp_32 hp_p31_pkey) IndexScan(hp_33 hp_p32_pkey) IndexScan(hp_34 hp_p33_pkey) Set(yb_enable_optimizer_statistics off) Set(yb_enable_base_scans_cost_model off) Set(enable_hashagg on) Set(enable_material on) Set(enable_memoize on) Set(enable_sort on) Set(enable_incremental_sort on) Set(max_parallel_workers_per_gather 2) Set(parallel_tuple_cost 0.22) Set(parallel_setup_cost 4080.00) Set(min_parallel_table_scan_size 1024) Set(yb_prefer_bnl on) Set(yb_bnl_batch_size 1024) Set(yb_fetch_row_limit 1024) Set(from_collapse_limit 8) Set(join_collapse_limit 8) Set(yb_max_merge_scan_streams 64) Set(geqo false) */
+(73 rows)
+
+-- min() plans its table a second time with its own alias list.
+-- The "no path being found" warnings come from the internal hint test and are expected.
+explain (hints on, costs off) select min(k) from hp;
+WARNING:  hinting led to no path being found for relation "hp_1"
+WARNING:  hinting led to no path being found for relation "hp_2"
+WARNING:  hinting led to no path being found for relation "hp_3"
+WARNING:  hinting led to no path being found for relation "hp_4"
+WARNING:  hinting led to no path being found for relation "hp_5"
+WARNING:  hinting led to no path being found for relation "hp_6"
+WARNING:  hinting led to no path being found for relation "hp_7"
+WARNING:  hinting led to no path being found for relation "hp_8"
+WARNING:  hinting led to no path being found for relation "hp_9"
+WARNING:  hinting led to no path being found for relation "hp_10"
+WARNING:  hinting led to no path being found for relation "hp_11"
+WARNING:  hinting led to no path being found for relation "hp_12"
+WARNING:  hinting led to no path being found for relation "hp_13"
+WARNING:  hinting led to no path being found for relation "hp_14"
+WARNING:  hinting led to no path being found for relation "hp_15"
+WARNING:  hinting led to no path being found for relation "hp_16"
+WARNING:  hinting led to no path being found for relation "hp_17"
+WARNING:  hinting led to no path being found for relation "hp_18"
+WARNING:  hinting led to no path being found for relation "hp_19"
+WARNING:  hinting led to no path being found for relation "hp_20"
+WARNING:  hinting led to no path being found for relation "hp_21"
+WARNING:  hinting led to no path being found for relation "hp_22"
+WARNING:  hinting led to no path being found for relation "hp_23"
+WARNING:  hinting led to no path being found for relation "hp_24"
+WARNING:  hinting led to no path being found for relation "hp_25"
+WARNING:  hinting led to no path being found for relation "hp_26"
+WARNING:  hinting led to no path being found for relation "hp_27"
+WARNING:  hinting led to no path being found for relation "hp_28"
+WARNING:  hinting led to no path being found for relation "hp_29"
+WARNING:  hinting led to no path being found for relation "hp_30"
+WARNING:  hinting led to no path being found for relation "hp_31"
+WARNING:  hinting led to no path being found for relation "hp_32"
+WARNING:  hinting led to no path being found for relation "hp_33"
+WARNING:  hinting led to no path being found for relation "hp_34"
+WARNING:  unused hints, and/or hints causing errors, exist
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Result
+   Replaces: MinMaxAggregate
+   InitPlan minmax_1
+     ->  Limit
+           ->  Merge Append
+                 Sort Key: hp.k
+                 ->  Index Scan using hp_p0_pkey on hp_p0 hp_1
+                 ->  Index Scan using hp_p1_pkey on hp_p1 hp_2
+                 ->  Index Scan using hp_p2_pkey on hp_p2 hp_3
+                 ->  Index Scan using hp_p3_pkey on hp_p3 hp_4
+                 ->  Index Scan using hp_p4_pkey on hp_p4 hp_5
+                 ->  Index Scan using hp_p5_pkey on hp_p5 hp_6
+                 ->  Index Scan using hp_p6_pkey on hp_p6 hp_7
+                 ->  Index Scan using hp_p7_pkey on hp_p7 hp_8
+                 ->  Index Scan using hp_p8_pkey on hp_p8 hp_9
+                 ->  Index Scan using hp_p9_pkey on hp_p9 hp_10
+                 ->  Index Scan using hp_p10_pkey on hp_p10 hp_11
+                 ->  Index Scan using hp_p11_pkey on hp_p11 hp_12
+                 ->  Index Scan using hp_p12_pkey on hp_p12 hp_13
+                 ->  Index Scan using hp_p13_pkey on hp_p13 hp_14
+                 ->  Index Scan using hp_p14_pkey on hp_p14 hp_15
+                 ->  Index Scan using hp_p15_pkey on hp_p15 hp_16
+                 ->  Index Scan using hp_p16_pkey on hp_p16 hp_17
+                 ->  Index Scan using hp_p17_pkey on hp_p17 hp_18
+                 ->  Index Scan using hp_p18_pkey on hp_p18 hp_19
+                 ->  Index Scan using hp_p19_pkey on hp_p19 hp_20
+                 ->  Index Scan using hp_p20_pkey on hp_p20 hp_21
+                 ->  Index Scan using hp_p21_pkey on hp_p21 hp_22
+                 ->  Index Scan using hp_p22_pkey on hp_p22 hp_23
+                 ->  Index Scan using hp_p23_pkey on hp_p23 hp_24
+                 ->  Index Scan using hp_p24_pkey on hp_p24 hp_25
+                 ->  Index Scan using hp_p25_pkey on hp_p25 hp_26
+                 ->  Index Scan using hp_p26_pkey on hp_p26 hp_27
+                 ->  Index Scan using hp_p27_pkey on hp_p27 hp_28
+                 ->  Index Scan using hp_p28_pkey on hp_p28 hp_29
+                 ->  Index Scan using hp_p29_pkey on hp_p29 hp_30
+                 ->  Index Scan using hp_p30_pkey on hp_p30 hp_31
+                 ->  Index Scan using hp_p31_pkey on hp_p31 hp_32
+                 ->  Index Scan using hp_p32_pkey on hp_p32 hp_33
+                 ->  Index Scan using hp_p33_pkey on hp_p33 hp_34
+ Generated hints: /*+ IndexScan(hp_1 hp_p0_pkey) IndexScan(hp_2 hp_p1_pkey) IndexScan(hp_3 hp_p2_pkey) IndexScan(hp_4 hp_p3_pkey) IndexScan(hp_5 hp_p4_pkey) IndexScan(hp_6 hp_p5_pkey) IndexScan(hp_7 hp_p6_pkey) IndexScan(hp_8 hp_p7_pkey) IndexScan(hp_9 hp_p8_pkey) IndexScan(hp_10 hp_p9_pkey) IndexScan(hp_11 hp_p10_pkey) IndexScan(hp_12 hp_p11_pkey) IndexScan(hp_13 hp_p12_pkey) IndexScan(hp_14 hp_p13_pkey) IndexScan(hp_15 hp_p14_pkey) IndexScan(hp_16 hp_p15_pkey) IndexScan(hp_17 hp_p16_pkey) IndexScan(hp_18 hp_p17_pkey) IndexScan(hp_19 hp_p18_pkey) IndexScan(hp_20 hp_p19_pkey) IndexScan(hp_21 hp_p20_pkey) IndexScan(hp_22 hp_p21_pkey) IndexScan(hp_23 hp_p22_pkey) IndexScan(hp_24 hp_p23_pkey) IndexScan(hp_25 hp_p24_pkey) IndexScan(hp_26 hp_p25_pkey) IndexScan(hp_27 hp_p26_pkey) IndexScan(hp_28 hp_p27_pkey) IndexScan(hp_29 hp_p28_pkey) IndexScan(hp_30 hp_p29_pkey) IndexScan(hp_31 hp_p30_pkey) IndexScan(hp_32 hp_p31_pkey) IndexScan(hp_33 hp_p32_pkey) IndexScan(hp_34 hp_p33_pkey) Set(yb_enable_optimizer_statistics off) Set(yb_enable_base_scans_cost_model off) Set(enable_hashagg on) Set(enable_material on) Set(enable_memoize on) Set(enable_sort on) Set(enable_incremental_sort on) Set(max_parallel_workers_per_gather 2) Set(parallel_tuple_cost 0.22) Set(parallel_setup_cost 4080.00) Set(min_parallel_table_scan_size 1024) Set(yb_prefer_bnl on) Set(yb_bnl_batch_size 1024) Set(yb_fetch_row_limit 1024) Set(from_collapse_limit 8) Set(join_collapse_limit 8) Set(yb_max_merge_scan_streams 64) Set(geqo false) */
+(41 rows)
+
+explain (hints on, costs off) select * from hp, (select min(k) as m from hq) s where hp.k = s.m;
+WARNING:  hinting led to no path being found for relation "hq"
+WARNING:  unused hints, and/or hints causing errors, exist
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ YB Batched Nested Loop Join
+   Join Filter: (((InitPlan minmax_1).col1) = hp.k)
+   ->  Result (Hint Alias : s)
+         Replaces: MinMaxAggregate
+         InitPlan minmax_1
+           ->  Limit
+                 ->  Index Scan using hq_pkey on hq
+   ->  Append
+         ->  Index Scan using hp_p0_pkey on hp_p0 hp_1
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p1_pkey on hp_p1 hp_2
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p2_pkey on hp_p2 hp_3
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p3_pkey on hp_p3 hp_4
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p4_pkey on hp_p4 hp_5
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p5_pkey on hp_p5 hp_6
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p6_pkey on hp_p6 hp_7
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p7_pkey on hp_p7 hp_8
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p8_pkey on hp_p8 hp_9
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p9_pkey on hp_p9 hp_10
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p10_pkey on hp_p10 hp_11
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p11_pkey on hp_p11 hp_12
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p12_pkey on hp_p12 hp_13
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p13_pkey on hp_p13 hp_14
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p14_pkey on hp_p14 hp_15
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p15_pkey on hp_p15 hp_16
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p16_pkey on hp_p16 hp_17
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p17_pkey on hp_p17 hp_18
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p18_pkey on hp_p18 hp_19
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p19_pkey on hp_p19 hp_20
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p20_pkey on hp_p20 hp_21
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p21_pkey on hp_p21 hp_22
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p22_pkey on hp_p22 hp_23
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p23_pkey on hp_p23 hp_24
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p24_pkey on hp_p24 hp_25
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p25_pkey on hp_p25 hp_26
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p26_pkey on hp_p26 hp_27
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p27_pkey on hp_p27 hp_28
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p28_pkey on hp_p28 hp_29
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p29_pkey on hp_p29 hp_30
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p30_pkey on hp_p30 hp_31
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p31_pkey on hp_p31 hp_32
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p32_pkey on hp_p32 hp_33
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+         ->  Index Scan using hp_p33_pkey on hp_p33 hp_34
+               Index Cond: (k = ANY (ARRAY[((InitPlan minmax_1).col1), $2, $3, ..., $1024]))
+ Generated hints: /*+ Leading((s hp)) YbBatchedNL(hp s) IndexScan(hp_1 hp_p0_pkey) IndexScan(hp_2 hp_p1_pkey) IndexScan(hp_3 hp_p2_pkey) IndexScan(hp_4 hp_p3_pkey) IndexScan(hp_5 hp_p4_pkey) IndexScan(hp_6 hp_p5_pkey) IndexScan(hp_7 hp_p6_pkey) IndexScan(hp_8 hp_p7_pkey) IndexScan(hp_9 hp_p8_pkey) IndexScan(hp_10 hp_p9_pkey) IndexScan(hp_11 hp_p10_pkey) IndexScan(hp_12 hp_p11_pkey) IndexScan(hp_13 hp_p12_pkey) IndexScan(hp_14 hp_p13_pkey) IndexScan(hp_15 hp_p14_pkey) IndexScan(hp_16 hp_p15_pkey) IndexScan(hp_17 hp_p16_pkey) IndexScan(hp_18 hp_p17_pkey) IndexScan(hp_19 hp_p18_pkey) IndexScan(hp_20 hp_p19_pkey) IndexScan(hp_21 hp_p20_pkey) IndexScan(hp_22 hp_p21_pkey) IndexScan(hp_23 hp_p22_pkey) IndexScan(hp_24 hp_p23_pkey) IndexScan(hp_25 hp_p24_pkey) IndexScan(hp_26 hp_p25_pkey) IndexScan(hp_27 hp_p26_pkey) IndexScan(hp_28 hp_p27_pkey) IndexScan(hp_29 hp_p28_pkey) IndexScan(hp_30 hp_p29_pkey) IndexScan(hp_31 hp_p30_pkey) IndexScan(hp_32 hp_p31_pkey) IndexScan(hp_33 hp_p32_pkey) IndexScan(hp_34 hp_p33_pkey) IndexScan(hq hq_pkey) Set(yb_enable_optimizer_statistics off) Set(yb_enable_base_scans_cost_model off) Set(enable_hashagg on) Set(enable_material on) Set(enable_memoize on) Set(enable_sort on) Set(enable_incremental_sort on) Set(max_parallel_workers_per_gather 2) Set(parallel_tuple_cost 0.22) Set(parallel_setup_cost 4080.00) Set(min_parallel_table_scan_size 1024) Set(yb_prefer_bnl on) Set(yb_bnl_batch_size 1024) Set(yb_fetch_row_limit 1024) Set(from_collapse_limit 8) Set(join_collapse_limit 8) Set(yb_max_merge_scan_streams 64) Set(geqo false) */
+(77 rows)
 
 drop table hp, hq, hr;
 -- Test hint table using query id instead of query text.

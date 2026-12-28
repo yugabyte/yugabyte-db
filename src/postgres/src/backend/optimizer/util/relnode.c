@@ -263,8 +263,7 @@ ybFindHintAlias(List *ybPlanHintsAliasMapping, char *hintAlias)
 }
 
 /*
- * Every "<alias>_<k>" with k below nextSuffix is taken.  This needs each alias
- * added to ybPlanHintsAliasMapping to be added to the hash, and none removed.
+ * Every "<alias>_<k>" with k below nextSuffix is taken.
  */
 typedef struct YbHintAliasHashEntry
 {
@@ -272,6 +271,9 @@ typedef struct YbHintAliasHashEntry
 	int			nextSuffix;
 } YbHintAliasHashEntry;
 
+/*
+ * Hash an alias by its text; the key is a pointer to the string.
+ */
 static uint32
 ybHintAliasHashFn(const void *key, Size keysize)
 {
@@ -280,12 +282,19 @@ ybHintAliasHashFn(const void *key, Size keysize)
 	return hash_bytes((const unsigned char *) alias, strlen(alias));
 }
 
+/*
+ * Compare two aliases by their text; returns 0 on a match, as dynahash expects.
+ */
 static int
 ybHintAliasMatchFn(const void *key1, const void *key2, Size keysize)
 {
 	return strcmp(*((char *const *) key1), *((char *const *) key2));
 }
 
+/*
+ * Mark an alias as taken.  The hash keeps the pointer, not a copy, so the
+ * string must live as long as the hash.
+ */
 static void
 ybAddHintAliasToHash(HTAB *hashtab, char *hintAlias)
 {
@@ -298,6 +307,9 @@ ybAddHintAliasToHash(HTAB *hashtab, char *hintAlias)
 		hentry->nextSuffix = 1;
 }
 
+/*
+ * Create the hash and mark every alias in the global list as taken.
+ */
 static void
 ybBuildHintAliasHash(PlannerGlobal *glob)
 {
@@ -324,6 +336,10 @@ ybBuildHintAliasHash(PlannerGlobal *glob)
 	}
 }
 
+/*
+ * Return baseAlias if it is free in all query blocks, else "<baseAlias>_<n>"
+ * with the lowest free n.  The caller must record the result as taken.
+ */
 static char *
 ybChooseHintAlias(PlannerGlobal *glob, char *baseAlias)
 {
@@ -331,6 +347,10 @@ ybChooseHintAlias(PlannerGlobal *glob, char *baseAlias)
 	char	   *hintAlias;
 	int			aliasSuffix;
 
+	/*
+	 * Switch to using hash lookup when list grows "too long".  The threshold
+	 * is arbitrary and is known only here.
+	 */
 	if (!glob->ybHintAliasHash &&
 		list_length(glob->ybPlanHintsAliasMapping) > 32)
 		ybBuildHintAliasHash(glob);
@@ -347,7 +367,10 @@ ybChooseHintAlias(PlannerGlobal *glob, char *baseAlias)
 	hentry = (YbHintAliasHashEntry *) hash_search(glob->ybHintAliasHash,
 												  &baseAlias, HASH_FIND, NULL);
 	if (hentry == NULL)
+	{
+		Assert(!ybFindHintAlias(glob->ybPlanHintsAliasMapping, baseAlias));
 		return baseAlias;
+	}
 
 	for (aliasSuffix = hentry->nextSuffix;; aliasSuffix++)
 	{
@@ -358,6 +381,7 @@ ybChooseHintAlias(PlannerGlobal *glob, char *baseAlias)
 	}
 	hentry->nextSuffix = aliasSuffix + 1;
 
+	Assert(!ybFindHintAlias(glob->ybPlanHintsAliasMapping, hintAlias));
 	return hintAlias;
 }
 
