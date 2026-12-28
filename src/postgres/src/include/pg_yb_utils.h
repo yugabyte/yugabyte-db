@@ -590,26 +590,24 @@ extern bool yb_enable_distinct_pushdown;
 extern bool yb_enable_index_aggregate_pushdown;
 
 /*
- * Enables grouped aggregate pushdown for GROUP BY queries. The group keys must
- * be the leading columns of the scanned index, and the index must have no hash
- * column. The scan must be an index-only scan on a secondary index or a primary
- * index scan. A primary index scan is also gated by
- * yb_enable_index_aggregate_pushdown.
+ * Enables pushdown of GROUP BY aggregates to DocDB. See
+ * yb_agg_grouped_pushdown_supported for the supported plan shapes. A primary
+ * index scan also needs yb_enable_index_aggregate_pushdown.
  */
-extern bool yb_enable_docdb_groupby_pushdown;
+extern bool yb_enable_group_by_pushdown;
 
 /*
- * Set from the tserver auto flag ysql_yb_enable_docdb_groupby_pushdown_infra,
- * which stays false until it is promoted. A session cannot change it. Grouped
- * pushdown requires this and the GUC above.
+ * Set from the tserver AutoFlag ysql_yb_enable_group_by_pushdown_infra, which
+ * stays false until it is promoted. Grouped pushdown requires this and the
+ * GUC above.
  */
-extern bool yb_enable_docdb_groupby_pushdown_infra;
+extern bool yb_enable_group_by_pushdown_infra;
 
 static inline bool
-YbIsGroupbyPushdownEnabled()
+YbIsGroupByPushdownEnabled(void)
 {
-	return yb_enable_docdb_groupby_pushdown &&
-		yb_enable_docdb_groupby_pushdown_infra;
+	return yb_enable_group_by_pushdown &&
+		yb_enable_group_by_pushdown_infra;
 }
 
 /*

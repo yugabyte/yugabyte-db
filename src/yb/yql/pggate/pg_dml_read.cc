@@ -505,12 +505,10 @@ Status PgDmlRead::Exec(const YbcPgExecParameters* exec_params) {
 
   SetColumnRefs();
 
-  // Don't rewrite a grouped read's key binds to a ybctid batch. A grouped read
-  // has a scan direction, so the batch would be read with keep_order, which
-  // merges tablet streams using one order tag per returned row. A grouped
-  // response has one row per group, not one per ybctid. With the binds, the
-  // read stays one ordered scan, and DocDB applies is_forward_scan and any IN
-  // list. A plain aggregate has no direction and still gets the rewrite.
+  // Keep the key binds of a grouped read. It sets a scan direction, so its ybctid batch would be
+  // read with keep_order, and that merge needs one order tag for each returned row. A grouped
+  // response has one row for each group. A plain aggregate sets no direction and still gets the
+  // rewrite.
   if (doc_op_ && !ybctid_provider() && IsAllKeyColumnsBound() &&
       !IsGroupedAggregateRead(*read_req_)) {
     RETURN_NOT_OK(SubstituteKeyBindsWithYbctids());

@@ -2758,7 +2758,7 @@ ExplainNode(PlanState *planstate, List *ancestors,
 	if (IsYugaByteEnabled())
 	{
 		List	  **aggrefs = YbPlanStateTryGetAggrefs(planstate);
-		List	  **groupby_cols = YbPlanStateTryGetGroupbyCols(planstate);
+		List	  **groupby_cols = YbPlanStateTryGetGroupByCols(planstate);
 
 		yb_is_agg_pushdown = aggrefs && *aggrefs != NIL;
 		yb_is_plain_agg_pushdown = yb_is_agg_pushdown &&

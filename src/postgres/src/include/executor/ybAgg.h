@@ -26,3 +26,6 @@
 
 extern bool yb_agg_grouped_pushdown_supported(AggState *aggstate,
 											  ScanState *ss);
+extern int	YbAggScanSlotBase(Scan *plan, TupleDesc rel_desc);
+extern TupleDesc YbBuildAggScanSlotDesc(Scan *plan, TupleDesc rel_desc,
+										List *aggrefs, List *groupby_cols);

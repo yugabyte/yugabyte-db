@@ -469,8 +469,6 @@ static void yb_grouped_copy_group_keys(AggState *aggstate,
 									   TupleTableSlot *dst,
 									   TupleTableSlot *src,
 									   MemoryContext dst_mcxt);
-static void yb_grouped_init_first_partial(AggState *aggstate,
-									   TupleTableSlot *src);
 static bool yb_agg_merge_grouped_partials(AggState *aggstate,
 										  AggStatePerGroup pergroup);
 static bool yb_agg_merge_partials(AggState *aggstate,
@@ -2298,8 +2296,8 @@ yb_agg_pushdown_supported(AggState *aggstate)
 	else
 		return;
 
-	/* Checked first, since grouped pushdown is off by default. */
-	if (grouped_pushdown && !YbIsGroupbyPushdownEnabled())
+	/* Checked before the costlier checks, since it is off by default. */
+	if (grouped_pushdown && !YbIsGroupByPushdownEnabled())
 		return;
 
 	/* Phase 0 is a dummy phase, so there should be two phases. */
@@ -2383,9 +2381,9 @@ yb_agg_pushdown_supported(AggState *aggstate)
 			return;
 
 		/*
-		 * ExecInitAgg merges the DocDB partials with the aggregate's combine
-		 * function, as a Finalize Aggregate does. Reject an aggregate that
-		 * has none.
+		 * The DocDB partials are merged with the aggregate's combine
+		 * function, as in a Finalize Aggregate. Reject an aggregate that has
+		 * none.
 		 */
 		aggtuple = SearchSysCache1(AGGFNOID,
 								   ObjectIdGetDatum(aggref->aggfnoid));
@@ -2586,18 +2584,15 @@ yb_agg_pushdown_supported(AggState *aggstate)
 		 * A DocDB partial has the group keys and the aggregates, and no other
 		 * column. So every column that the Agg reads outside an aggregate must
 		 * be a group key. Functional dependency can break this, as in
-		 * SELECT b ... GROUP BY a when a determines b. find_cols is static in
-		 * this file, so this check is not in yb_agg_grouped_pushdown_supported.
+		 * SELECT b ... GROUP BY a when a determines b.
 		 */
 		find_cols(aggstate, &aggregated, &unaggregated);
 		for (int i = 0; i < aggnode->numCols; i++)
 			group_cols = bms_add_member(group_cols, aggnode->grpColIdx[i]);
-		if (!bms_is_subset(unaggregated, group_cols))
+		if (!bms_is_subset(unaggregated, group_cols) ||
+			!yb_agg_grouped_pushdown_supported(aggstate, ss))
 			return;
 	}
-
-	if (grouped_pushdown && !yb_agg_grouped_pushdown_supported(aggstate, ss))
-		return;
 
 	/* If this is reached, YB pushdown is supported. */
 	aggstate->yb_pushdown_supported = true;
@@ -2617,13 +2612,26 @@ yb_agg_pushdown(AggState *aggstate)
 
 	if (yb_agg_is_grouped_pushdown(aggstate))
 	{
-		List	  **groupby_cols = YbPlanStateTryGetGroupbyCols(ps);
+		List	  **groupby_cols = YbPlanStateTryGetGroupByCols(ps);
 		int			num_group_keys = ((Agg *) aggstate->ss.ps.plan)->numCols;
+		TupleDesc	scan_desc =
+			aggstate->ss.ss_ScanTupleSlot->tts_tupleDescriptor;
 
 		Assert(groupby_cols != NULL && *groupby_cols == NIL);
 		for (int i = 0; i < num_group_keys; ++i)
 			*groupby_cols = lappend_int(*groupby_cols,
 										aggstate->yb_grp_scan_colidx[i]);
+
+		/*
+		 * The key slots have the shape of the Agg's input, so eqfunctions and
+		 * the projection read the keys at grpColIdx.
+		 */
+		aggstate->yb_grp_first_keys_slot =
+			ExecInitExtraTupleSlot(aggstate->ss.ps.state, scan_desc,
+								   &TTSOpsVirtual);
+		aggstate->yb_grp_outer_keys_slot =
+			ExecInitExtraTupleSlot(aggstate->ss.ps.state, scan_desc,
+								   &TTSOpsVirtual);
 	}
 
 	/*
@@ -2671,9 +2679,10 @@ yb_agg_pushdown(AggState *aggstate)
 }
 
 /*
- * True when this Agg runs grouped pushdown rather than plain pushdown. The
- * gate accepts a plain Agg only with no group keys and a grouped one only
- * with at least one, so the plan's key count tells the two apart.
+ * True when this Agg runs grouped pushdown rather than plain pushdown.
+ * yb_agg_pushdown_supported accepts an AGG_PLAIN Agg, which has no group
+ * keys, or an AGG_SORTED Agg with at least one. So the key count tells them
+ * apart.
  */
 static bool
 yb_agg_is_grouped_pushdown(AggState *aggstate)
@@ -2703,7 +2712,7 @@ yb_agg_combine_partial_row(AggState *aggstate, TupleTableSlot *slot,
 	num_pushed = list_length(*pushed_aggrefs);
 	pushed_lc = list_head(*pushed_aggrefs);
 
-	/* ybFetchNext fills every attribute, and so does yb_grp_next_slot. */
+	/* ybFetchNext sets every attribute. */
 	Assert(slot->tts_nvalid == slot->tts_tupleDescriptor->natts);
 	valno = slot->tts_tupleDescriptor->natts - num_pushed;
 	Assert(valno >= 0);
@@ -2810,7 +2819,7 @@ yb_grouped_copy_group_keys(AggState *aggstate,
 
 	Assert(TTS_IS_VIRTUAL(dst));
 	Assert(!TupIsNull(src));
-	/* ybFetchNext fills every attribute, and so does yb_grp_next_slot. */
+	/* ybFetchNext sets every attribute. */
 	Assert(src->tts_nvalid == src->tts_tupleDescriptor->natts);
 
 	ExecStoreAllNullTuple(dst);
@@ -2822,14 +2831,9 @@ yb_grouped_copy_group_keys(AggState *aggstate,
 		int			dst_att = aggnode->grpColIdx[i] - 1;
 		Form_pg_attribute attr;
 
-		/*
-		 * A wrong attno here would leave the key NULL, and NULL keys compare
-		 * equal, merging every group. Assert is gone in a release build, so
-		 * fail the query instead.
-		 */
-		if (src_att < 0 || src_att >= src->tts_nvalid ||
-			dst_att < 0 || dst_att >= desc->natts)
-			elog(ERROR, "grouped pushdown key is outside the scan slot");
+		/* Both positions are fixed in ExecInitAgg. */
+		Assert(src_att >= 0 && src_att < src->tts_nvalid);
+		Assert(dst_att >= 0 && dst_att < desc->natts);
 
 		attr = TupleDescAttr(desc, dst_att);
 		dst->tts_isnull[dst_att] = src->tts_isnull[src_att];
@@ -2840,40 +2844,9 @@ yb_grouped_copy_group_keys(AggState *aggstate,
 }
 
 /*
- * yb_grp_next_slot has to hold a whole partial, including aggregate
- * attributes appended to the scan slot. That descriptor is installed when
- * the scan starts, after ExecInitAgg.
- */
-static void
-yb_grouped_init_first_partial(AggState *aggstate, TupleTableSlot *src)
-{
-	MemoryContext oldcontext;
-
-	if (aggstate->yb_grp_next_slot != NULL)
-		return;
-
-	/*
-	 * ExecInitExtraTupleSlot registers the slot on the estate. The slot also
-	 * materializes copied values in the memory context it is created in. The
-	 * slot, its descriptor and those values must live until the end of the
-	 * query, so create them in es_query_cxt. The caller usually runs in that
-	 * context already, so the switch only makes the lifetime explicit.
-	 */
-	oldcontext = MemoryContextSwitchTo(aggstate->ss.ps.state->es_query_cxt);
-	aggstate->yb_grp_next_slot =
-		ExecInitExtraTupleSlot(aggstate->ss.ps.state,
-							   CreateTupleDescCopy(src->tts_tupleDescriptor),
-							   &TTSOpsVirtual);
-	MemoryContextSwitchTo(oldcontext);
-}
-
-/*
- * Merge consecutive DocDB partials that share a group key. Returns false
- * when the scan produced no row, so the caller skips projection.
- *
- * PgGate writes each key at its scan-slot attno and the aggregates after all
- * the columns of the scan (see YbAggScanSlotBase). Same-key partials arrive
- * consecutively.
+ * Combine the DocDB partials of the next group into pergroup. The scan
+ * returns the partials of one group consecutively. Returns false when the
+ * scan has no rows at all.
  */
 static bool
 yb_agg_merge_grouped_partials(AggState *aggstate, AggStatePerGroup pergroup)
@@ -2884,18 +2857,20 @@ yb_agg_merge_grouped_partials(AggState *aggstate, AggStatePerGroup pergroup)
 	TupleTableSlot *outerslot;
 
 	/*
-	 * The first partial of the group is the one that the previous call
-	 * saved in yb_grp_next_slot, or else the next one from the scan.
+	 * The first partial of the group is the one that the previous call left
+	 * in the scan slot, or else the next one from the scan.
 	 */
-	if (!TupIsNull(aggstate->yb_grp_next_slot))
-		outerslot = aggstate->yb_grp_next_slot;
+	if (aggstate->yb_grp_pending_slot != NULL)
+	{
+		outerslot = aggstate->yb_grp_pending_slot;
+		aggstate->yb_grp_pending_slot = NULL;
+	}
 	else
 	{
 		outerslot = fetch_input_tuple(aggstate);
 		if (TupIsNull(outerslot))
 		{
 			/* The scan is empty, so there is no group to finalize. */
-			aggstate->input_done = true;
 			aggstate->agg_done = true;
 			return false;
 		}
@@ -2919,10 +2894,6 @@ yb_agg_merge_grouped_partials(AggState *aggstate, AggStatePerGroup pergroup)
 	{
 		yb_agg_combine_partial_row(aggstate, outerslot, pergroup);
 
-		/* The saved first partial is used up once it has been combined. */
-		if (outerslot == aggstate->yb_grp_next_slot)
-			ExecClearTuple(aggstate->yb_grp_next_slot);
-
 		/* Reset per-input-tuple context after each tuple */
 		ResetExprContext(tmpcontext);
 
@@ -2938,12 +2909,9 @@ yb_agg_merge_grouped_partials(AggState *aggstate, AggStatePerGroup pergroup)
 		 * The scan slot holds each key at its own attno, so copy the keys
 		 * into yb_grp_outer_keys_slot first.
 		 *
-		 * TODO(aman.mangal): avoid this comparison for most partials. A page
-		 * is the response of one tablet to one request. Its partials are
-		 * already sorted, and each group is in it once. So only the first
-		 * partial of a page can belong to the current group. pggate could
-		 * mark that partial, and the comparison would then run once for each
-		 * page instead of once for each partial.
+		 * TODO(aman.mangal): skip this comparison for all but the first
+		 * partial of a page. A page has each group once, so only its first
+		 * partial can continue the current group.
 		 */
 		yb_grouped_copy_group_keys(aggstate,
 								   aggstate->yb_grp_outer_keys_slot,
@@ -2955,12 +2923,12 @@ yb_agg_merge_grouped_partials(AggState *aggstate, AggStatePerGroup pergroup)
 					  tmpcontext))
 		{
 			/*
-			 * This is the first partial of the next group. ExecCopySlot
-			 * materializes by-ref values in the slot's own memory, so they
-			 * outlive the next fetch.
+			 * This is the first partial of the next group. It stays valid in
+			 * the scan slot until the next fetch, and the next call combines
+			 * it before it fetches. Nested Loop relies on the same for its
+			 * outer tuple.
 			 */
-			yb_grouped_init_first_partial(aggstate, outerslot);
-			ExecCopySlot(aggstate->yb_grp_next_slot, outerslot);
+			aggstate->yb_grp_pending_slot = outerslot;
 			break;
 		}
 	}
@@ -3015,6 +2983,11 @@ ExecAgg(PlanState *pstate)
 		 * the number of rows to be read. As a result, we have to use default prefetch limit.
 		 *
 		 * Pushdown aggregates to DocDB if the plan state meets proper conditions.
+		 *
+		 * TODO(#27614): with grouped pushdown, DocDB counts the request's row
+		 * limit in groups. So a LIMIT above this Agg makes DocDB aggregate up to
+		 * yb_fetch_row_limit groups. Pass LIMIT + OFFSET + 1 groups down instead.
+		 * The extra group ends the last one that the query returns.
 		 */
 		if (IsYugaByteEnabled())
 		{
@@ -3218,7 +3191,7 @@ agg_retrieve_direct(AggState *aggstate)
 			 * empty grouped scan has no group to project.
 			 */
 			if (!yb_agg_merge_partials(aggstate, pergroups[currentSet]))
-				continue;
+				return NULL;
 		}
 		else
 		{
@@ -4953,19 +4926,6 @@ ExecInitAgg(Agg *node, EState *estate, int eflags)
 	{
 		if (aggstate->yb_pushdown_supported)
 			yb_agg_pushdown(aggstate);
-
-		/*
-		 * yb_grp_next_slot is made at the first group boundary instead. It
-		 * needs the descriptor of the scan slot, which gets its aggregate
-		 * attributes only when the scan starts.
-		 */
-		if (yb_agg_is_grouped_pushdown(aggstate))
-		{
-			aggstate->yb_grp_first_keys_slot =
-				ExecInitExtraTupleSlot(estate, scanDesc, &TTSOpsVirtual);
-			aggstate->yb_grp_outer_keys_slot =
-				ExecInitExtraTupleSlot(estate, scanDesc, &TTSOpsVirtual);
-		}
 	}
 
 	return aggstate;
@@ -5394,13 +5354,8 @@ ExecReScanAgg(AggState *node)
 	}
 	ExecClearTuple(node->ss.ss_ScanTupleSlot);
 
-	/* YB: a saved first partial belongs to the previous scan. */
-	if (node->yb_grp_next_slot)
-		ExecClearTuple(node->yb_grp_next_slot);
-	if (node->yb_grp_first_keys_slot)
-		ExecClearTuple(node->yb_grp_first_keys_slot);
-	if (node->yb_grp_outer_keys_slot)
-		ExecClearTuple(node->yb_grp_outer_keys_slot);
+	/* YB: a pending first partial belongs to the previous scan. */
+	node->yb_grp_pending_slot = NULL;
 
 	/* Forget current agg values */
 	MemSet(econtext->ecxt_aggvalues, 0, sizeof(Datum) * node->numaggs);

@@ -535,8 +535,6 @@ ybginDoFirstExec(IndexScanDesc scan, ScanDirection dir)
 		YbDmlAppendTargetsAggregate(scan->yb_aggrefs,
 									NULL,
 									RelationGetDescr(scan->indexRelation),
-									scan->indexRelation,
-									scan->xs_want_itup,
 									ybso->handle,
 									0 /* agg_slot_base */ );
 	else

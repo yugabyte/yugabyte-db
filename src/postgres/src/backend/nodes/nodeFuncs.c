@@ -4919,11 +4919,11 @@ YbPlanStateTryGetAggrefs(PlanState *ps)
 }
 
 /*
- * Returns the grouped pushdown key attnos of a scan. Only IndexScan and
- * IndexOnlyScan have them. Other pushdown scans are never grouped.
+ * Given PlanState, return pointer to groupby_cols field if it exists, NULL
+ * otherwise. Only Index Scan and Index Only Scan support grouped pushdown.
  */
 List	  **
-YbPlanStateTryGetGroupbyCols(PlanState *ps)
+YbPlanStateTryGetGroupByCols(PlanState *ps)
 {
 	switch (nodeTag(ps))
 	{

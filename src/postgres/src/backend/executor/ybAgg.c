@@ -1,8 +1,7 @@
 /*--------------------------------------------------------------------------------------------------
  *
  * ybAgg.c
- *        YB routines that check whether an Agg node can push its aggregates
- *        down to DocDB.
+ *        YB routines for pushing GROUP BY aggregates down to DocDB.
  *
  * Copyright (c) YugabyteDB, Inc.
  *
@@ -26,9 +25,11 @@
 
 #include "access/parallel.h"
 #include "catalog/pg_index.h"
+#include "executor/executor.h"
 #include "executor/ybAgg.h"
 #include "nodes/pathnodes.h"
 #include "parser/parsetree.h"
+#include "pg_yb_utils.h"
 #include "utils/rel.h"
 
 static AttrNumber *yb_grouped_get_scan_col_idx(AggState *aggstate);
@@ -37,8 +38,7 @@ static bool yb_grouped_index_scan_supported(ScanState *ss,
 											int num_group_keys);
 static bool yb_grouped_keys_match_index_prefix(Relation index_rel,
 											   const AttrNumber *group_key_attnos,
-											   int num_group_keys,
-											   bool index_positions);
+											   int num_group_keys);
 
 /*
  * Checks specific to grouped pushdown. The caller has made the shared ones.
@@ -127,8 +127,7 @@ yb_agg_grouped_pushdown_supported(AggState *aggstate, ScanState *ss)
  * table Var, and the scan slot is shaped like the table, so varattno is a
  * table attno. For an IndexOnlyScan it is an INDEX_VAR, and the scan slot is
  * shaped like indextlist, so varattno is the key's position in indextlist, not
- * a table attno. yb_grouped_keys_match_index_prefix then checks the position
- * directly, so the i-th key must be at position i + 1.
+ * a table attno.
  */
 static AttrNumber *
 yb_grouped_get_scan_col_idx(AggState *aggstate)
@@ -141,29 +140,27 @@ yb_grouped_get_scan_col_idx(AggState *aggstate)
 	Assert(aggnode->numCols >= 1);
 	Assert(IsA(outer_ps, IndexScanState) || IsA(outer_ps, IndexOnlyScanState));
 
-	attnos = palloc(sizeof(AttrNumber) * aggnode->numCols);
+	attnos = palloc_array(AttrNumber, aggnode->numCols);
 	for (int i = 0; i < aggnode->numCols; ++i)
 	{
 		int			group_col_idx = aggnode->grpColIdx[i];
 		TargetEntry *group_tle;
 		Var		   *group_var;
 
-		/*
-		 * grpColIdx is a resno in the scan's target list. Only a plain column
-		 * maps to a slot attno that DocDB can group by. An expression key,
-		 * such as GROUP BY a + 1, is not pushed down.
-		 */
+		/* An expression key, such as GROUP BY a + 1, has no slot attno. */
 		group_tle = get_tle_by_resno(outer_tlist, group_col_idx);
-		if (group_tle == NULL || !IsA(group_tle->expr, Var))
+		Assert(group_tle != NULL);
+		if (!IsA(group_tle->expr, Var))
 			return NULL;
 
+		/* A system column or a whole-row Var has no slot attno. */
 		group_var = castNode(Var, group_tle->expr);
 		if (group_var->varattno <= 0)
 			return NULL;
 
-		if (IsA(outer_ps->plan, IndexOnlyScan) &&
-			group_var->varno != INDEX_VAR)
-			return NULL;
+		/* set_indexonlyscan_references makes every Var an INDEX_VAR. */
+		Assert(!IsA(outer_ps->plan, IndexOnlyScan) ||
+			   group_var->varno == INDEX_VAR);
 
 		attnos[i] = group_var->varattno;
 	}
@@ -171,113 +168,161 @@ yb_grouped_get_scan_col_idx(AggState *aggstate)
 }
 
 /*
- * Checks that are specific to the scan type. ss is an Index Scan or an Index
- * Only Scan.
- *
- * First, the scan must not be a merge scan. A merge scan reads one stream per
- * IN value and merges the streams on its sort columns. A grouped request does
- * not return those columns (TODO #38305). The key-prefix check already
- * rejects every merge scan that the planner builds today. This check makes
- * the rejection explicit.
- *
- * Second, the scan must read the right kind of index. An Index Scan
- * aggregates on the table tablets, which are ordered by primary key, so the
- * scanned index must be the primary key. A secondary Index Scan fetches rows
- * by ybctid, so its rows are not in group-key order. An Index Only Scan
- * aggregates on the index tablets, so the scanned index must be a secondary
- * index.
- *
- * Third, the group keys must be an ordered prefix of the scanned index. Then
- * the partials for one group arrive consecutively and GroupAggregate can
- * merge them. A match on another index does not order this scan.
+ * Checks that depend on the scan type. ss is an Index Scan or an Index Only
+ * Scan.
  */
 static bool
 yb_grouped_index_scan_supported(ScanState *ss,
 								const AttrNumber *group_key_attnos,
 								int num_group_keys)
 {
+	bool		index_only = IsA(ss, IndexOnlyScanState);
+	Relation	index;
+	YbMergeScanInfo *merge_scan_info;
+
 	Assert(num_group_keys >= 1);
-
-	if (IsA(ss, IndexScanState))
+	if (index_only)
 	{
-		IndexScan  *plan = (IndexScan *) ss->ps.plan;
-		Relation	index = castNode(IndexScanState, ss)->iss_RelationDesc;
-
-		Assert(index != NULL);
-
-		if (plan->yb_merge_scan_info != NULL)
-			return false;
-
-		if (!index->rd_index->indisprimary)
-			return false;
-
-		return yb_grouped_keys_match_index_prefix(index, group_key_attnos,
-												  num_group_keys,
-												  false /* index_positions */ );
+		index = castNode(IndexOnlyScanState, ss)->ioss_RelationDesc;
+		merge_scan_info = ((IndexOnlyScan *) ss->ps.plan)->yb_merge_scan_info;
 	}
-	else if (IsA(ss, IndexOnlyScanState))
+	else
 	{
-		IndexOnlyScan *plan = (IndexOnlyScan *) ss->ps.plan;
-		Relation	index = castNode(IndexOnlyScanState, ss)->ioss_RelationDesc;
-
-		Assert(index != NULL);
-
-		if (plan->yb_merge_scan_info != NULL)
-			return false;
-
-		/*
-		 * ybcincanreturn is false for a primary key, so the planner builds a
-		 * primary Index Only Scan only when the query reads no columns, as
-		 * for count(*). Grouped pushdown reads its group keys, and the scan
-		 * slot setup assumes a secondary index, so reject a primary index
-		 * rather than read keys at the wrong positions.
-		 */
-		if (index->rd_index->indisprimary)
-			return false;
-
-		return yb_grouped_keys_match_index_prefix(index, group_key_attnos,
-												  num_group_keys,
-												  true /* index_positions */ );
+		index = castNode(IndexScanState, ss)->iss_RelationDesc;
+		merge_scan_info = ((IndexScan *) ss->ps.plan)->yb_merge_scan_info;
 	}
+	Assert(index != NULL);
 
-	return false;
+	/*
+	 * A merge scan merges one stream per IN value on its sort columns, which
+	 * a grouped request does not return. TODO(#38305)
+	 */
+	if (merge_scan_info != NULL)
+		return false;
+
+	/*
+	 * An Index Scan aggregates on the table tablets, which are in primary key
+	 * order. A secondary Index Scan fetches table rows by ybctid, in no key
+	 * order. An Index Only Scan must read a secondary index, because its scan
+	 * slot holds the index columns. ybcincanreturn is false for a primary
+	 * key, so the planner builds a primary Index Only Scan only for a query
+	 * that reads no columns, as count(*) does.
+	 */
+	if (index->rd_index->indisprimary == index_only)
+		return false;
+
+	return yb_grouped_keys_match_index_prefix(index, group_key_attnos,
+											  num_group_keys);
 }
 
 /*
- * True when the keys are the leading columns of index_rel, in order.
- * group_key_attnos are table attnos. When index_positions is set, as for an
- * IndexOnlyScan, they are index column positions instead.
+ * True when the group keys are the leading columns of index_rel, in order.
+ * Then the partials of one group arrive consecutively, and GroupAggregate can
+ * merge them. A primary key scan reads table rows, so its keys are table
+ * attnos. A secondary index is read by an Index Only Scan, so its keys are
+ * index column positions. The access method maps scan keys the same way, see
+ * ybMergeScanStreamColAttnum.
  */
 static bool
 yb_grouped_keys_match_index_prefix(Relation index_rel,
 								   const AttrNumber *group_key_attnos,
-								   int num_group_keys, bool index_positions)
+								   int num_group_keys)
 {
 	Form_pg_index index_form = index_rel->rd_index;
 
 	if (index_form->indnkeyatts < num_group_keys)
 		return false;
 
+	/*
+	 * A hash column is not ordered across tablets, and hash columns come
+	 * first. This check is defensive. The planner puts a sorted Agg directly
+	 * on a hash scan only when an equality binds every hash column, and then
+	 * it drops those columns from the group keys.
+	 */
+	if (YbGetIndexKeySortOrdering(index_rel) == SORTBY_HASH)
+		return false;
+
 	for (int i = 0; i < num_group_keys; ++i)
 	{
-		AttrNumber	key_attno = group_key_attnos[i];
+		AttrNumber	index_attno = index_form->indkey.values[i];
 
-		/*
-		 * A hash column is not ordered across tablets. This check is
-		 * defensive. The planner puts a sorted Agg directly on a hash scan
-		 * only when an equality binds every hash column, and then it drops
-		 * those columns from the group keys.
-		 */
-		if (index_rel->rd_indoption[i] & INDOPTION_HASH)
+		/* An expression column has indkey 0 and never matches. */
+		if (index_attno <= 0)
 			return false;
 
-		/* An expression key has indkey 0 and never matches. */
-		if (index_form->indkey.values[i] <= 0)
-			return false;
-
-		if (index_positions ? key_attno != i + 1 :
-			index_form->indkey.values[i] != key_attno)
+		if (group_key_attnos[i] !=
+			(index_form->indisprimary ? index_attno : i + 1))
 			return false;
 	}
 	return true;
+}
+
+/*
+ * Returns the number of columns before the aggregates in a grouped pushdown
+ * scan slot. That is every column of the table for an Index Scan, dropped ones
+ * included, and every entry of indextlist for an Index Only Scan. pggate
+ * writes aggregate number n at this position plus n, and the scan node sizes
+ * its slot with it.
+ */
+int
+YbAggScanSlotBase(Scan *plan, TupleDesc rel_desc)
+{
+	Assert(plan != NULL);
+	if (IsA(plan, IndexOnlyScan))
+		return list_length(((IndexOnlyScan *) plan)->indextlist);
+	return rel_desc->natts;
+}
+
+/*
+ * Builds the scan slot descriptor for aggregate pushdown. For plain pushdown,
+ * the slot has one attribute per aggregate. For grouped pushdown, it has the
+ * columns that the scan reads, so each group key keeps its attno, followed by
+ * one attribute per aggregate. rel_desc describes the scanned table.
+ */
+TupleDesc
+YbBuildAggScanSlotDesc(Scan *plan, TupleDesc rel_desc, List *aggrefs,
+					   List *groupby_cols)
+{
+	int			naggs = list_length(aggrefs);
+	TupleDesc	base_desc;
+	TupleDesc	tupdesc;
+	int			attno;
+	ListCell   *lc;
+
+	/*
+	 * The executor reads the plain slot's values directly and never deforms
+	 * it, so its attributes are left uninitialized.
+	 */
+	if (groupby_cols == NIL)
+		return CreateTemplateTupleDesc(naggs);
+
+	/*
+	 * An Index Only Scan reads the index, and its group keys are indextlist
+	 * positions. So its columns are those of indextlist, as
+	 * ExecInitIndexOnlyScan builds them.
+	 */
+	base_desc = IsA(plan, IndexOnlyScan) ?
+		ExecTypeFromTL(((IndexOnlyScan *) plan)->indextlist) : rel_desc;
+	Assert(base_desc->natts == YbAggScanSlotBase(plan, rel_desc));
+
+	tupdesc = CreateTemplateTupleDesc(base_desc->natts + naggs);
+	for (attno = 1; attno <= base_desc->natts; attno++)
+		TupleDescCopyEntry(tupdesc, attno, base_desc, attno);
+
+	attno = base_desc->natts + 1;
+	foreach(lc, aggrefs)
+	{
+		Aggref	   *aggref = lfirst_node(Aggref, lc);
+
+		/*
+		 * DocDB returns values typed as the aggregate transition type, see
+		 * YbDmlAppendTargetsAggregate.
+		 */
+		TupleDescInitEntry(tupdesc, attno, NULL, aggref->aggtranstype, -1, 0);
+		TupleDescInitEntryCollation(tupdesc, attno, aggref->aggcollid);
+		attno++;
+	}
+
+	TupleDescFinalize(tupdesc);
+	return tupdesc;
 }

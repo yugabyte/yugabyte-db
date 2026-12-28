@@ -51,6 +51,7 @@
 #include "catalog/pg_opfamily.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
+#include "executor/ybAgg.h"
 #include "optimizer/clauses.h"
 #include "utils/fmgroids.h"
 
@@ -2306,59 +2307,9 @@ yb_agg_pushdown_init_scan_slot(IndexScanState *node)
 	TupleDesc	tupdesc;
 
 	Assert(node->yb_iss_aggrefs);
-	tupdesc =
-		YbBuildAggScanSlotDesc(RelationGetDescr(node->ss.ss_currentRelation),
-							   node->yb_iss_aggrefs,
-							   node->yb_iss_groupby_cols);
+	tupdesc = YbBuildAggScanSlotDesc((Scan *) node->ss.ps.plan,
+									 RelationGetDescr(node->ss.ss_currentRelation),
+									 node->yb_iss_aggrefs,
+									 node->yb_iss_groupby_cols);
 	ExecInitScanTupleSlot(node->ss.ps.state, &node->ss, tupdesc, &TTSOpsVirtual, 0 /* flags */ );
-}
-
-/*
- * Builds the scan slot descriptor for aggregate pushdown.
- *
- * For plain pushdown, the slot has one attribute per aggregate. For grouped
- * pushdown, it is base_desc followed by one attribute per aggregate, so each
- * column keeps its attno. base_desc is the table's descriptor for an Index
- * Scan and the indextlist descriptor for an Index Only Scan. The access method
- * writes the aggregates right after those columns (see YbAggScanSlotBase).
- */
-TupleDesc
-YbBuildAggScanSlotDesc(TupleDesc base_desc, List *aggrefs, List *groupby_cols)
-{
-	int			nkeys = list_length(groupby_cols);
-	int			naggs = list_length(aggrefs);
-	int			attno;
-	TupleDesc	tupdesc;
-	ListCell   *lc;
-
-	/*
-	 * The executor reads the plain slot's values directly and never deforms
-	 * it, so its attributes are left uninitialized.
-	 */
-	if (nkeys == 0)
-		return CreateTemplateTupleDesc(naggs);
-
-	Assert(base_desc != NULL);
-
-	tupdesc = CreateTemplateTupleDesc(base_desc->natts + naggs);
-	for (attno = 1; attno <= base_desc->natts; attno++)
-		TupleDescCopyEntry(tupdesc, attno, base_desc, attno);
-
-	attno = base_desc->natts + 1;
-	foreach(lc, aggrefs)
-	{
-		Aggref	   *aggref = lfirst_node(Aggref, lc);
-
-		/*
-		 * DocDB returns values typed as the aggregate transition type
-		 * (see YbDmlAppendTargetsAggregate).
-		 */
-		TupleDescInitEntry(tupdesc, attno, NULL,
-						   aggref->aggtranstype, -1, 0);
-		TupleDescInitEntryCollation(tupdesc, attno, aggref->aggcollid);
-		attno++;
-	}
-
-	TupleDescFinalize(tupdesc);
-	return tupdesc;
 }

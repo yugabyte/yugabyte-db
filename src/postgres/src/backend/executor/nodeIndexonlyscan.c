@@ -49,6 +49,7 @@
 
 /* YB includes */
 #include "catalog/yb_type.h"
+#include "executor/ybAgg.h"
 #include "pg_yb_utils.h"
 
 
@@ -1135,21 +1136,12 @@ ExecIndexOnlyScanRetrieveInstrumentation(IndexOnlyScanState *node)
 static void
 yb_agg_pushdown_init_scan_slot(IndexOnlyScanState *node)
 {
-	TupleDesc	base_desc = NULL;
 	TupleDesc	tupdesc;
 
 	Assert(node->yb_ioss_aggrefs);
-
-	/*
-	 * Grouped keys are indextlist positions, so the grouped slot starts from
-	 * the indextlist descriptor, as ExecInitIndexOnlyScan builds it. It is
-	 * built again rather than taken from the scan slot, which this function
-	 * replaces.
-	 */
-	if (node->yb_ioss_groupby_cols != NIL)
-		base_desc =
-			ExecTypeFromTL(((IndexOnlyScan *) node->ss.ps.plan)->indextlist);
-	tupdesc = YbBuildAggScanSlotDesc(base_desc, node->yb_ioss_aggrefs,
+	tupdesc = YbBuildAggScanSlotDesc((Scan *) node->ss.ps.plan,
+									 RelationGetDescr(node->ss.ss_currentRelation),
+									 node->yb_ioss_aggrefs,
 									 node->yb_ioss_groupby_cols);
 	ExecInitScanTupleSlot(node->ss.ps.state, &node->ss, tupdesc, &TTSOpsVirtual, 0 /* flags */ );
 }

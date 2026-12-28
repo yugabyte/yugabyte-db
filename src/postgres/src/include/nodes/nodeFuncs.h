@@ -223,6 +223,6 @@ extern bool planstate_tree_walker_impl(PlanState *planstate,
 
 /* YB additions. */
 extern List **YbPlanStateTryGetAggrefs(struct PlanState *planstate);
-extern List **YbPlanStateTryGetGroupbyCols(struct PlanState *planstate);
+extern List **YbPlanStateTryGetGroupByCols(struct PlanState *planstate);
 
 #endif							/* NODEFUNCS_H */

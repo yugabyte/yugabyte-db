@@ -2743,15 +2743,12 @@ typedef struct GroupState
  *	create a second ExprContext, tmpcontext, in which to evaluate input
  *	expressions and run the aggregate transition functions.
  *
- *	YB: the yb_grp_* fields hold the merge state of grouped pushdown. They
- *	play the roles that grp_firstTuple, firstSlot and outerslot play in
- *	agg_retrieve_direct. yb_grp_next_slot holds the first partial of the
- *	next group, in the shape of the scan slot, which has the aggregate
- *	values after all the table columns. yb_grp_first_keys_slot holds the
- *	keys of the current group, and yb_grp_outer_keys_slot holds the keys of
- *	the partial just read, to compare with them. Both hold the keys at
- *	grpColIdx, in the shape of the Agg's input, so eqfunctions and the
- *	projection work unchanged.
+ *	YB: the yb_grp_*_slot fields hold the merge state of grouped pushdown.
+ *	yb_grp_pending_slot is the scan slot while it holds the first partial of
+ *	the next group. The key slots have the shape of the Agg's input, with the
+ *	keys at grpColIdx, so eqfunctions and the projection work unchanged.
+ *	yb_grp_first_keys_slot holds the keys of the current group, and
+ *	yb_grp_outer_keys_slot the keys of the partial just read.
  * ---------------------
  */
 /* these structs are private in nodeAgg.c: */
@@ -2839,7 +2836,8 @@ typedef struct AggState
 
 	/* YB specific attributes. */
 	bool		yb_pushdown_supported;	/* YB pushdown supported for agg */
-	TupleTableSlot *yb_grp_next_slot;	/* first partial of next group */
+	TupleTableSlot *yb_grp_pending_slot;	/* scan slot, if first partial
+											 * of next group */
 	TupleTableSlot *yb_grp_first_keys_slot;	/* keys of current group */
 	TupleTableSlot *yb_grp_outer_keys_slot;	/* keys of partial just read */
 	AttrNumber *yb_grp_scan_colidx;	/* scan-slot attno of each group key */
