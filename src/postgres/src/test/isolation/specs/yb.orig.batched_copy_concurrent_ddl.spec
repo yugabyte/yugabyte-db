@@ -49,7 +49,7 @@ teardown
 session s1
 step s1_copy_t			{ COPY t FROM PROGRAM $$seq -f "%g,1" 1 20; seq -f "%g,999" 21 40$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); }
 step s1_copy_t_null		{ COPY t FROM PROGRAM $$seq -f "%g,1" 1 20; seq -f "%g," 21 40$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); }
-step s1_copy_t_many		{ COPY t FROM PROGRAM $$seq -f "%g,1" 1 200$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 1); }
+step s1_copy_t_many		{ COPY t FROM PROGRAM $$seq -f "%g,1" 1 200$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 1) WHERE k % 2 = 1; }
 step s1_copy_t2		{ COPY t2 FROM PROGRAM $$seq -f "%g,1" 1 25; seq -f "%g,1500" 26 40$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); }
 step s1_copy_pf			{ COPY pf FROM PROGRAM $$seq -f "%g,1" 1 25; echo 1500,1; seq -f "%g,999" 26 40$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); }
 step s1_copy_pt			{ COPY pt FROM PROGRAM $$seq -f "%g,1" 1 40$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); }
@@ -127,11 +127,12 @@ permutation s3_create_t s3_lock s1_copy_t s2_add_column(s1_copy_t) s3_columns s3
 
 # A DDL that waits through many batch commits, each of which releases the
 # session locks of one batch and takes them again for the next. The DDL counts
-# the rows while it still holds its lock, so a count below 200 means that it
+# the rows while it still holds its lock, so a count below 100 means that it
 # got in between two batches. That happens if the session lock release is
 # async: the end of the next batch then finds its session locks still held and
 # does not really acquire them, and the older release can land after that and
-# leave the commit uncovered.
+# leave the commit uncovered. Every other batch writes no row (WHERE filters it
+# out), but must keep its locks all the same.
 permutation s3_create_t s3_lock s1_copy_t_many s2_create_trigger_count(s1_copy_t_many) s3_unlock
 
 # A COPY that fails while it commits its second batch keeps no lock: a DDL does

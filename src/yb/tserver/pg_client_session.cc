@@ -3417,6 +3417,10 @@ class PgClientSession::Impl {
       auto background_txn_meta_res = background_txn->GetMetadata(deadline).get();
       RETURN_NOT_OK(background_txn_meta_res);
       opt_bg_txn_meta = std::move(*background_txn_meta_res);
+    } else if (data->req.is_session_lock() && transaction_provider_.HasNextTxnForPlain()) {
+      // The plain transaction holds object locks but has not written yet. Without it, this request
+      // would wait behind a DDL that waits for those locks, and both would hang.
+      opt_bg_txn_meta = VERIFY_RESULT(NextObjectLockingTxnMeta(locality, deadline));
     }
     RSTATUS_DCHECK(
         primary_session_data->transaction || primary_session_kind == PgClientSessionKind::kPlain,
