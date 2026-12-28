@@ -72,6 +72,7 @@ YbColFoldState
 YbColFoldType
 YbCommandInfo
 YbConcurrencyContext
+YbCopiedMessage
 YbCostModel
 YbCounters
 YbCreateProfileStmt
@@ -212,6 +213,8 @@ YbRange
 YbRegisterOuterMatchFn_t
 YbRelationAttrsProcessingState
 YbRemovedAclKind
+YbReplayPhase
+YbReplayState
 YbResetBatchFn_t
 YbRetryKind
 YbRowBounds

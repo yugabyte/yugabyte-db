@@ -25,6 +25,8 @@
 #ifndef YB_RETRY_H
 #define YB_RETRY_H
 
+#include "datatype/timestamp.h"
+#include "lib/stringinfo.h"
 #include "nodes/pg_list.h"
 #include "tcop/cmdtag.h"
 #include "tcop/dest.h"
@@ -58,6 +60,18 @@ extern void YBPrepareCacheRefreshIfNeeded(ErrorData *edata,
 										  bool is_dml,
 										  bool *need_retry);
 extern bool yb_is_dml_command(const char *query_string);
+
+/* The copy of the transaction's messages that a retry replays. */
+extern void YbRecordInputMessage(int qtype, StringInfo msg, bool extended);
+extern bool YbReadReplayedMessage(StringInfo inBuf, int *qtype, bool *extended);
+extern bool YbIsReplaying(void);
+extern void YbReplayStatementFinished(void);
+extern bool YbTakeReplayRequest(void);
+extern TimestampTz YbReplayStatementDeadline(void);
+extern TimestampTz YbReplayTransactionDeadline(void);
+extern void YbAbortForReplay(void);
+extern void YbApplyRetryStartTimestamp(void);
+extern void YbReplayTransactionEnding(void);
 
 /* Set by postgres.c for each simple-protocol message. */
 extern bool yb_is_multi_statement_query;

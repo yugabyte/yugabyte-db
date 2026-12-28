@@ -709,6 +709,7 @@ class PgApiImpl {
   Status RestartReadPoint();
   void ResetRetryReadLimitCaps();
   bool IsReadRestartRetryInProgress() const;
+  void SetPreserveTxnStateForReplay(bool preserve);
   Status CommitPlainTransaction(
         const std::optional<PgDdlCommitInfo>& ddl_commit_info = std::nullopt);
   Status AbortPlainTransaction();

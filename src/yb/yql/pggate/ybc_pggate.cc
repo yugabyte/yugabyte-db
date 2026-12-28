@@ -2059,6 +2059,10 @@ void YBCPgResetRetryReadLimitCaps() {
   pgapi->ResetRetryReadLimitCaps();
 }
 
+void YBCPgSetPreserveTxnStateForReplay(bool preserve) {
+  pgapi->SetPreserveTxnStateForReplay(preserve);
+}
+
 bool YBCPgIsReadRestartRetryInProgress() {
   return pgapi->IsReadRestartRetryInProgress();
 }

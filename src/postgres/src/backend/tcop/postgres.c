@@ -632,6 +632,14 @@ static int
 ReadCommand(StringInfo inBuf)
 {
 	int			result;
+	bool		yb_extended;
+
+	/* YB: a message a query-layer retry runs again; see yb_retry.c */
+	if (YbReadReplayedMessage(inBuf, &result, &yb_extended))
+	{
+		doing_extended_query_message = yb_extended;
+		return result;
+	}
 
 	if (whereToSendOutput == DestRemote)
 		result = SocketBackend(inBuf);
@@ -1905,6 +1913,15 @@ exec_parse_message(const char *query_string,	/* string to execute */
 	is_named = (stmt_name[0] != '\0');
 	if (is_named)
 	{
+		/*
+		 * YB: a replayed Parse makes again the statement the client's Parse
+		 * made, which the retry's abort kept. The client gets the replayed
+		 * Parse's reply, so, as for an unnamed statement, its outcome alone
+		 * decides whether the statement exists.
+		 */
+		if (YbIsReplaying())
+			DropPreparedStatement(stmt_name, false);
+
 		/* Named prepared statement --- parse in MessageContext */
 		oldcontext = MemoryContextSwitchTo(MessageContext);
 	}
@@ -5617,6 +5634,13 @@ PostgresMain(const char *dbname, const char *username)
 	if (sigsetjmp(local_sigjmp_buf, 1) != 0)
 	{
 		/*
+		 * YB: a whole-transaction query-layer retry ends here: abort and
+		 * replay the transaction's messages instead of reporting the error.
+		 * See yb_retry.c.
+		 */
+		bool		yb_replay = YbTakeReplayRequest();
+
+		/*
 		 * NOTE: if you are tempted to add more code in this if-block,
 		 * consider the high probability that it should be in
 		 * AbortTransaction() instead.  The only stuff done directly here
@@ -5641,8 +5665,15 @@ PostgresMain(const char *dbname, const char *username)
 		 * query cancels from being misreported as timeouts in case we're
 		 * forgetting a timeout cancel.
 		 */
-		disable_all_timeouts(false);	/* do first to avoid race condition */
-		QueryCancelPending = false;
+		disable_all_timeouts(yb_replay);	/* do first to avoid race condition */
+
+		/*
+		 * YB: a retry's statement is not over; the replay runs it again, so a
+		 * cancel that arrived meanwhile still ends it. The kept timeout
+		 * indicators report a statement timeout as one.
+		 */
+		if (!yb_replay)
+			QueryCancelPending = false;
 		idle_in_transaction_timeout_enabled = false;
 		idle_session_timeout_enabled = false;
 
@@ -5653,7 +5684,8 @@ PostgresMain(const char *dbname, const char *username)
 		pq_comm_reset();
 
 		/* Report the error to the client and/or server log */
-		EmitErrorReport();
+		if (!yb_replay)
+			EmitErrorReport();
 
 		/*
 		 * If Valgrind noticed something during the erroneous query, print the
@@ -5670,7 +5702,10 @@ PostgresMain(const char *dbname, const char *username)
 		/*
 		 * Abort the current transaction in order to recover.
 		 */
-		AbortCurrentTransaction();
+		if (yb_replay)
+			YbAbortForReplay();
+		else
+			AbortCurrentTransaction();
 
 		if (am_walsender)
 			WalSndErrorCleanup();
@@ -5704,7 +5739,7 @@ PostgresMain(const char *dbname, const char *username)
 		 * skip till next Sync.  This also causes us not to issue
 		 * ReadyForQuery (until we get Sync).
 		 */
-		if (doing_extended_query_message)
+		if (doing_extended_query_message && !yb_replay)
 			ignore_till_sync = true;
 
 		/* We don't have a transaction command open anymore */
@@ -5958,6 +5993,8 @@ PostgresMain(const char *dbname, const char *username)
 		 * (3) read a command (loop blocks here)
 		 */
 		firstchar = ReadCommand(&input_message);
+		YbRecordInputMessage(firstchar, &input_message,
+							 doing_extended_query_message);
 
 		/*
 		 * (4) turn off the idle-in-transaction and idle-session timeouts if
@@ -6309,6 +6346,12 @@ PostgresMain(const char *dbname, const char *username)
 
 				/* commit the function-invocation transaction */
 				finish_xact_command();
+
+				/*
+				 * YB: the call does not go through the retry wrapper, which
+				 * marks the end of every other statement.
+				 */
+				YbReplayStatementFinished();
 
 				valgrind_report_error_query("fastpath function call");
 
@@ -7155,7 +7198,15 @@ enable_statement_timeout(void)
 		&& (StatementTimeout < TransactionTimeout || TransactionTimeout == 0))
 	{
 		if (!get_timeout_active(STATEMENT_TIMEOUT))
-			enable_timeout_after(STATEMENT_TIMEOUT, StatementTimeout);
+		{
+			/* YB: a query-layer retry's replay keeps the statement's deadline */
+			TimestampTz yb_deadline = YbReplayStatementDeadline();
+
+			if (yb_deadline)
+				enable_timeout_at(STATEMENT_TIMEOUT, yb_deadline);
+			else
+				enable_timeout_after(STATEMENT_TIMEOUT, StatementTimeout);
+		}
 	}
 	else
 	{

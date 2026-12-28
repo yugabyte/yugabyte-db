@@ -555,6 +555,7 @@ typedef void (*YbTxnRestartCallback) (void *arg);
 extern void YbRegisterTxnRestartCallback(YbTxnRestartCallback callback, void *arg);
 
 extern void YbBeginInternalSubTransactionForReadCommittedStatement();
+extern void YbSetCurrentTransactionStartTimestamp(TimestampTz xact_ts);
 
 /*
  * Determine if the transaction block contains a savepoint other than the

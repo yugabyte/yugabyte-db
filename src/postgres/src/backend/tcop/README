@@ -39,18 +39,30 @@ transparently retries these at the query layer when the retry is safe.
 ### Where the retry sits
 
 The loop wraps `exec_simple_query` (simple protocol `Q`) and
-`exec_execute_message` (extended-protocol Execute). Parse and Bind are
-not replayed; the redo reuses the already-bound portal, so portal state
-must survive across attempts.
+`exec_execute_message` (extended-protocol Execute). A statement retry
+and the legacy transaction retry re-run the already-bound portal, so
+portal state must survive across attempts. The default transaction
+retry instead replays the transaction's messages, Parse and Bind
+included; see the next section.
 
 ### Statement retry vs. transaction retry
 
 - **Statement retry** rolls back to an internal sub-transaction taken
   before the statement (`RollbackAndReleaseCurrentSubTransaction`) and
   re-runs it. RC path.
-- **Transaction retry** restarts the whole transaction surgically using
+- **Transaction retry** aborts the transaction and replays its
+  messages. RR/SR path, and RC for deadlocks and aborts. The main loop
+  copies each message it reads; on a retry, the main loop's error
+  handler aborts, and `ReadCommand` returns the copied messages again,
+  without replies, until the failed statement runs again. Only a
+  transaction whose failed statement is its first statement other than
+  BEGIN is replayed. The state machine is at `YbReplayState` in
+  `yb_retry.c`.
+- **Legacy transaction retry** (`yb_enable_legacy_transaction_restart`)
+  restarts the whole transaction in place: a new DocDB transaction
   (`YBCRestartWriteTransaction()`, plus a read-point reset for read
-  restarts). RR/SR path.
+  restarts) under the same PG transaction, so PG state from the failed
+  attempt survives into the retry (#36726).
 
 ### Which statements are retried
 
