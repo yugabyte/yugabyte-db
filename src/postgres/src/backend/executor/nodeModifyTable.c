@@ -94,7 +94,6 @@
 
 /* YB includes */
 #include "access/sysattr.h"
-#include "access/yb_special_scans.h"
 #include "catalog/index.h"
 #include "catalog/pg_database.h"
 #include "executor/ybModifyTable.h"
@@ -277,8 +276,6 @@ static void YbDropInsertOnConflictReadSlots(YbInsertOnConflictBatchState *state)
 
 static bool ybCanSkipFetchingTargetTuple(ModifyTable *modifyTable,
 										 Relation targetRel);
-static TupleTableSlot *YbFetchUpdatedRow(ResultRelInfo *resultRelInfo,
-										 TupleTableSlot *slot);
 static Bitmapset *YbRemoveUnknownGeneratedCols(ResultRelInfo *resultRelInfo,
 											   Bitmapset *cols);
 
@@ -2601,6 +2598,9 @@ ExecUpdateAct(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 		context->mtstate->yb_skip_fetch_target_tuple ?
 		YbGetRowChecks(resultRelInfo) : NULL;
 
+	if (yb_row_checks)
+		slot->tts_flags |= TTS_FLAG_YB_PARTIAL_ROW;
+
 	updateCxt->crossPartUpdate = false;
 
 	/*
@@ -2662,8 +2662,9 @@ lreplace:
 		 * ExecWithCheckOptions() will skip any WCOs which are not of the kind
 		 * we are looking for at this point.
 		 */
-		ExecWithCheckOptions(WCO_RLS_UPDATE_CHECK,
-							 resultRelInfo, slot, estate);
+		if (!ExecWithCheckOptions(WCO_RLS_UPDATE_CHECK,
+								  resultRelInfo, slot, estate))
+			return TM_Invisible;	/* YB */
 	}
 
 	/*
@@ -2776,35 +2777,9 @@ lreplace:
 	 * passes all other constraints, so we will call ExecConstraints() and
 	 * have it validate all remaining checks.
 	 */
-	if (resultRelationDesc->rd_att->constr)
-	{
-		/*
-		 * YB: a single-row UPDATE builds the new row without reading the
-		 * stored one, so it skips the checks the planner proved to hold.
-		 */
-		if (yb_row_checks)
-		{
-			if (!ExecConstraints(resultRelInfo, slot, estate, yb_row_checks))
-			{
-				/*
-				 * PostgreSQL raises the error only for a row it found.  The
-				 * write would tell whether the row exists, but it must not be
-				 * sent, so read the row.  Then check the whole new row, which
-				 * raises the error with all of its values in the detail.
-				 */
-				TupleTableSlot *updated_row = YbFetchUpdatedRow(resultRelInfo,
-																slot);
-
-				if (updated_row == NULL)
-					return TM_Invisible;
-				ExecConstraints(resultRelInfo, updated_row, estate,
-								NULL /* yb_row_checks */ );
-				ExecDropSingleTupleTableSlot(updated_row);
-			}
-		}
-		else
-			ExecConstraints(resultRelInfo, slot, estate, NULL /* yb_row_checks */ );
-	}
+	if (resultRelationDesc->rd_att->constr &&
+		!ExecConstraints(resultRelInfo, slot, estate, yb_row_checks))
+		return TM_Invisible;	/* YB */
 
 	if (IsYBRelation(resultRelationDesc))
 	{
@@ -7094,49 +7069,6 @@ ybCanSkipFetchingTargetTuple(ModifyTable *modifyTable, Relation targetRel)
 		return false;
 
 	return true;
-}
-
-/*
- * YbFetchUpdatedRow
- *
- * Build the whole new row of a single-row UPDATE that didn't read the stored
- * one: read it now, and lay the values PG computed, which 'slot' holds, over
- * it.  Returns NULL if the row doesn't exist.  The caller must drop the slot.
- *
- * Columns DocDB computes keep their stored values: the planner keeps this path
- * only when no constraint reads them.
- */
-static TupleTableSlot *
-YbFetchUpdatedRow(ResultRelInfo *resultRelInfo, TupleTableSlot *slot)
-{
-	Relation	rel = resultRelInfo->ri_RelationDesc;
-	TupleDesc	tupdesc = RelationGetDescr(rel);
-	Bitmapset  *new_value_attrs = resultRelInfo->ri_ybRowChecks->new_value_attrs;
-	Datum		ybctid = YBCComputeYBTupleIdFromSlot(rel, slot);
-	HeapTuple	tuple;
-	TupleTableSlot *result;
-	int			i = -1;
-
-	if (ybctid == 0 || !YbFetchHeapTuple(rel, ybctid, &tuple))
-		return NULL;
-
-	result = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
-	heap_deform_tuple(tuple, tupdesc, result->tts_values, result->tts_isnull);
-	slot_getallattrs(slot);
-	while ((i = bms_next_member(new_value_attrs, i)) >= 0)
-	{
-		AttrNumber	attnum = i + YBGetFirstLowInvalidAttributeNumber(rel);
-
-		result->tts_values[attnum - 1] = slot->tts_values[attnum - 1];
-		result->tts_isnull[attnum - 1] = slot->tts_isnull[attnum - 1];
-	}
-	ExecStoreVirtualTuple(result);
-	result->tts_tableOid = RelationGetRelid(rel);
-
-	/* The values still point into the tuple. */
-	ExecMaterializeSlot(result);
-	heap_freetuple(tuple);
-	return result;
 }
 
 /*

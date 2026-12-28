@@ -292,12 +292,16 @@ CREATE VIEW view_t_42 WITH (check_option = cascaded) AS
 	SELECT id, status, note FROM view_t WHERE tenant = 42;
 :explain UPDATE view_t_42 SET status = 'a' WHERE id = 7;
 UPDATE view_t_42 SET status = 'a' WHERE id = 7;
+UPDATE view_t_42 SET status = 'a' WHERE id = 999;
+\echo rows: :ROW_COUNT
 -- RETURNING a column that is neither key nor SET (#37779).
 UPDATE view_t_42 SET status = 'b' WHERE id = 7 RETURNING note;
 -- A filter on another column reads first.
 CREATE VIEW view_t_open WITH (check_option = local) AS
 	SELECT * FROM view_t WHERE status <> 'closed';
 :explain UPDATE view_t_open SET note = 'x' WHERE tenant = 42 AND id = 7;
+UPDATE view_t_open SET status = 'closed' WHERE tenant = 42 AND id = 999;
+\echo rows: :ROW_COUNT
 UPDATE view_t_open SET status = 'closed' WHERE tenant = 42 AND id = 7;
 SELECT * FROM view_t ORDER BY tenant, id;
 

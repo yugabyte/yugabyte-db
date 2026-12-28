@@ -641,6 +641,9 @@ CREATE VIEW view_t_42 WITH (check_option = cascaded) AS
 (2 rows)
 
 UPDATE view_t_42 SET status = 'a' WHERE id = 7;
+UPDATE view_t_42 SET status = 'a' WHERE id = 999;
+\echo rows: :ROW_COUNT
+rows: 0
 -- RETURNING a column that is neither key nor SET (#37779).
 UPDATE view_t_42 SET status = 'b' WHERE id = 7 RETURNING note;
  note 
@@ -660,6 +663,9 @@ CREATE VIEW view_t_open WITH (check_option = local) AS
          Storage Filter: (status <> 'closed'::text)
 (4 rows)
 
+UPDATE view_t_open SET status = 'closed' WHERE tenant = 42 AND id = 999;
+\echo rows: :ROW_COUNT
+rows: 0
 UPDATE view_t_open SET status = 'closed' WHERE tenant = 42 AND id = 7;
 ERROR:  new row violates check option for view "view_t_open"
 DETAIL:  Failing row contains (42, 7, closed, n).

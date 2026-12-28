@@ -67,6 +67,7 @@
 
 /* YB includes */
 #include "commands/extension.h"
+#include "executor/ybModifyTable.h"
 #include "pg_yb_utils.h"
 
 
@@ -2119,6 +2120,12 @@ ExecPartitionCheckEmitError(ResultRelInfo *resultRelInfo,
 	Bitmapset  *modifiedCols;
 
 	/*
+	 * YB: a row that fails the partition constraint may have to move, so
+	 * YbClassifyRowChecks never lets it be tested on a partial row.
+	 */
+	Assert(!TTS_YB_PARTIAL_ROW(slot));
+
+	/*
 	 * If the tuple has been routed, it's been converted to the partition's
 	 * rowtype, which might differ from the root table's.  We must convert it
 	 * back to the root table's rowtype so that val_desc in the error message
@@ -2179,15 +2186,13 @@ ExecPartitionCheckEmitError(ResultRelInfo *resultRelInfo,
  * have been converted from the original input tuple after tuple routing.
  * 'resultRelInfo' is the final result relation, after tuple routing.
  *
- * YB: 'yb_row_checks' is for a write that doesn't read the stored row, whose
- * slot holds placeholders for the columns it doesn't know.  The checks it
- * lists are skipped, and a failure returns false instead of raising an error,
- * because the row may not exist.  The caller then reads the row and calls
- * again with NULL, which skips nothing and raises.  Get it from
- * YbGetRowChecks, which verifies it.  Any new check added here
- * must be classified in YbClassifyRowChecks, and any new error needs a return
- * before it.  Not-null on a virtual column has none, because it always needs the
- * stored row.
+ * YB: 'yb_row_checks' lists the checks to skip, for a write that doesn't read
+ * the stored row.  NULL skips none.  Get it from YbGetRowChecks, which verifies
+ * it.  Any new check added here must be classified in YbClassifyRowChecks, and
+ * any new error needs a call to YbGetWholeRowForError before it.
+ *
+ * Returns false if a check failed but the row to update doesn't exist, so there
+ * is nothing to update and no violation.
  */
 bool							/* YB: void in upstream */
 ExecConstraints(ResultRelInfo *resultRelInfo,
@@ -2224,7 +2229,7 @@ ExecConstraints(ResultRelInfo *resultRelInfo,
 				notnull_virtual_attrs = lappend_int(notnull_virtual_attrs, attnum);
 			else if (att->attnotnull && slot_attisnull(slot, attnum))
 			{
-				if (yb_row_checks)
+				if (!YbGetWholeRowForError(resultRelInfo, &slot))
 					return false;
 				ReportNotNullViolationError(resultRelInfo, slot, estate, attnum);
 			}
@@ -2241,7 +2246,11 @@ ExecConstraints(ResultRelInfo *resultRelInfo,
 		attnum = ExecRelGenVirtualNotNull(resultRelInfo, slot, estate,
 										  notnull_virtual_attrs);
 		if (attnum != InvalidAttrNumber)
+		{
+			if (!YbGetWholeRowForError(resultRelInfo, &slot))
+				return false;
 			ReportNotNullViolationError(resultRelInfo, slot, estate, attnum);
+		}
 	}
 
 	/*
@@ -2257,7 +2266,7 @@ ExecConstraints(ResultRelInfo *resultRelInfo,
 			char	   *val_desc;
 			Relation	orig_rel = rel;
 
-			if (yb_row_checks)
+			if (!YbGetWholeRowForError(resultRelInfo, &slot))
 				return false;
 
 			/*
@@ -2453,8 +2462,11 @@ ReportNotNullViolationError(ResultRelInfo *resultRelInfo, TupleTableSlot *slot,
  * WITH CHECK OPTIONs are handled (both those from views which have the WITH
  * CHECK OPTION set and from row-level security policies).  See ExecInsert()
  * and ExecUpdate().
+ *
+ * YB: returns false if a check failed but the row to update doesn't exist, as
+ * ExecConstraints does.
  */
-void
+bool							/* YB: void in upstream */
 ExecWithCheckOptions(WCOKind kind, ResultRelInfo *resultRelInfo,
 					 TupleTableSlot *slot, EState *estate)
 {
@@ -2498,6 +2510,9 @@ ExecWithCheckOptions(WCOKind kind, ResultRelInfo *resultRelInfo,
 		{
 			char	   *val_desc;
 			Bitmapset  *modifiedCols;
+
+			if (!YbGetWholeRowForError(resultRelInfo, &slot))
+				return false;
 
 			switch (wco->kind)
 			{
@@ -2602,6 +2617,8 @@ ExecWithCheckOptions(WCOKind kind, ResultRelInfo *resultRelInfo,
 			}
 		}
 	}
+
+	return true;				/* YB */
 }
 
 /*
@@ -2638,6 +2655,11 @@ ExecBuildSlotValueDescription(Oid reloid,
 	AclResult	aclresult;
 	bool		table_perm = false;
 	bool		any_perm = false;
+
+	/* YB: placeholders must never be shown, see YbGetWholeRowForError. */
+	if (TTS_YB_PARTIAL_ROW(slot))
+		elog(ERROR, "error raised for a row of relation %u that was not read",
+			 reloid);
 
 	/*
 	 * Check if RLS is enabled and should be active for the relation; if so,

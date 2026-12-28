@@ -29,6 +29,7 @@
 #include "access/sysattr.h"
 #include "access/xact.h"
 #include "access/yb_scan_plan.h"
+#include "access/yb_special_scans.h"
 #include "access/yb_target.h"
 #include "catalog/catalog.h"
 #include "catalog/heap.h"
@@ -2040,5 +2041,100 @@ YbGetRowChecks(ResultRelInfo *resultRelInfo)
 		elog(ERROR, "a write to relation \"%s\" must read the row first",
 			 RelationGetRelationName(rel));
 
+	/*
+	 * An UPDATE checks views after the write, which is too late for a row that
+	 * wasn't read: see YbGetWholeRowForError.
+	 */
+	if (!checks->skip_view_checks)
+	{
+		ListCell   *lc;
+
+		foreach(lc, resultRelInfo->ri_WithCheckOptions)
+		{
+			if (lfirst_node(WithCheckOption, lc)->kind == WCO_VIEW_CHECK)
+				elog(ERROR, "view checks on relation \"%s\" must run before a write that doesn't read the row",
+					 RelationGetRelationName(rel));
+		}
+	}
+
 	return checks;
+}
+
+/*
+ * YbFetchUpdatedRow
+ *
+ * Build the whole new row of a single-row UPDATE that didn't read the stored
+ * one: read it now, and lay the values PG computed, which 'slot' holds, over
+ * it.  Returns NULL if the row doesn't exist.
+ *
+ * Columns DocDB computes keep their stored values: the planner keeps this path
+ * only when no constraint reads them.
+ */
+static TupleTableSlot *
+YbFetchUpdatedRow(ResultRelInfo *resultRelInfo, TupleTableSlot *slot)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	Bitmapset  *new_value_attrs = YbGetRowChecks(resultRelInfo)->new_value_attrs;
+	Datum		ybctid = YBCComputeYBTupleIdFromSlot(rel, slot);
+	HeapTuple	tuple;
+	TupleTableSlot *result;
+	int			i = -1;
+
+	if (ybctid == 0 || !YbFetchHeapTuple(rel, ybctid, &tuple))
+		return NULL;
+
+	result = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
+	heap_deform_tuple(tuple, tupdesc, result->tts_values, result->tts_isnull);
+	slot_getallattrs(slot);
+	while ((i = bms_next_member(new_value_attrs, i)) >= 0)
+	{
+		AttrNumber	attnum = i + YBGetFirstLowInvalidAttributeNumber(rel);
+
+		result->tts_values[attnum - 1] = slot->tts_values[attnum - 1];
+		result->tts_isnull[attnum - 1] = slot->tts_isnull[attnum - 1];
+	}
+	ExecStoreVirtualTuple(result);
+	result->tts_tableOid = RelationGetRelid(rel);
+
+	/* The values still point into the tuple. */
+	ExecMaterializeSlot(result);
+	heap_freetuple(tuple);
+	return result;
+}
+
+/*
+ * YbGetWholeRowForError
+ *
+ * Every function that raises an error for a row that fails a row check must
+ * call this first, and return without raising if it returns false.
+ *
+ * PostgreSQL checks only rows it found.  A write that doesn't read the stored
+ * row checks a partial one (see TTS_FLAG_YB_PARTIAL_ROW), which may not exist.
+ * If it doesn't, return false: there is no violation.  If it does, replace
+ * *slot with the whole new row, so that the error shows no placeholders.  Does
+ * nothing for a row that is whole.  The checks that failed read only values PG
+ * knows, so they fail for the whole row too.
+ *
+ * This must run before the write: a single-shard write commits by itself, so an
+ * error raised after it can't undo it.
+ *
+ * An RLS USING policy may hide a row that exists, which then counts as missing.
+ * That can't happen here, because the planner doesn't skip the scan if there is
+ * any filter besides the primary key.  If that changes, test the policy here.
+ */
+bool
+YbGetWholeRowForError(ResultRelInfo *resultRelInfo, TupleTableSlot **slot)
+{
+	TupleTableSlot *whole_row;
+
+	if (!TTS_YB_PARTIAL_ROW(*slot))
+		return true;
+
+	whole_row = YbFetchUpdatedRow(resultRelInfo, *slot);
+	if (whole_row == NULL)
+		return false;
+
+	*slot = whole_row;
+	return true;
 }
