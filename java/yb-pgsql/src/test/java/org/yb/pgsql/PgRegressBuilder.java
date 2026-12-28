@@ -82,10 +82,10 @@ public class PgRegressBuilder {
       throw new RuntimeException("Failed to create directory " + outputDir);
     }
 
-    // pg_regress-based executables (both pg_regress and pg_isolation_regress) look up expected
-    // files in outputDir before inputDir and post-process them in place before diffing (see
+    // pg_regress-based executables post-process expected files in place before diffing (see
     // addPostProcessEnvVar).  Give each run a private copy so runs sharing inputDir don't rewrite
-    // the same files.
+    // the same files.  pg_isolation_regress finds it through --outputdir, pg_regress only through
+    // --expecteddir.
     try {
       FileUtils.copyDirectory(new File(inputDir, "expected"), new File(outputDir, "expected"));
     } catch (IOException ex) {
@@ -127,6 +127,7 @@ public class PgRegressBuilder {
 
     args.add("--inputdir=" + inputDir);
     args.add("--outputdir=" + outputDir);
+    args.add("--expecteddir=" + outputDir);
     return this;
   }
 
