@@ -18,6 +18,7 @@
 #include "yb/cdc/cdc_state_table.h"
 
 #include "yb/common/ddl_mode-test-util.h"
+#include "yb/common/pgsql_error.h"
 
 #include "yb/gutil/dynamic_annotations.h"
 #include "yb/integration-tests/cdcsdk_ysql_test_base.h"
@@ -34,6 +35,7 @@
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
 
+DECLARE_bool(TEST_cdcsdk_bound_slots_allow_colocated_tables);
 DECLARE_bool(TEST_cdcsdk_enable_publication_scoped_replication_slots);
 DECLARE_bool(TEST_cdcsdk_fail_publication_ddl_catalog_check);
 DECLARE_int32(TEST_cdcsdk_publication_ddl_delay_before_awaiting_commit_ms);
@@ -1457,6 +1459,7 @@ TEST_F(CDCSDKYsqlTest, TestRewriteOfTableAddedByAlterPublication) {
 
 TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddColocatedTableOnTabletInStream) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_bound_slots_allow_colocated_tables) = true;
   // Keeps the UpdatePeersAndMetrics thread from moving the barriers this test reads.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_retention_barrier_no_revision_interval_secs) = 120;
   ToggleDDLMode(/* use_legacy = */ false);
@@ -1529,6 +1532,100 @@ TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddColocatedTableOnTabletInStream) {
       MonoDelta::FromSeconds(60 * kTimeMultiplier), "Waiting for t2's row"));
   ASSERT_EQ(inserts_per_table["t1"], kNumT1Rows);
   ASSERT_EQ(inserts_per_table["t2"], 1);
+}
+
+// A slot bound to a publication leaves out colocated tables. Unless
+// yb_skip_colocated_tables_for_publication_bound_slots is on, a statement that would give the slot
+// one fails: creating the slot while the publication has one, adding one to the publication, and
+// creating one while the publication is FOR ALL TABLES. With the GUC on, these statements succeed
+// and the slot leaves the colocated tables out.
+TEST_F(CDCSDKYsqlTest, TestColocatedTablesLeftOutOfBoundSlots) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, true /* colocated */));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id int PRIMARY KEY, value int)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id int PRIMARY KEY, value int)"));
+  ASSERT_OK(
+      conn.Execute("CREATE TABLE t3 (id int PRIMARY KEY, value int) WITH (colocation = false)"));
+  ASSERT_OK(
+      conn.Execute("CREATE TABLE t4 (id int PRIMARY KEY, value int) WITH (colocation = false)"));
+  auto table3 = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t3"));
+  auto table4 = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t4"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE t3"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE t1"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub_all FOR ALL TABLES"));
+
+  auto create_slot = [&](const std::string& slot_name, const std::string& publication_name) {
+    return CreateConsistentSnapshotStreamWithReplicationSlot(
+        slot_name, CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+        test_namespace_name, "pgoutput", publication_name);
+  };
+  auto check_refused = [](const Status& status, const std::string& expected_message) {
+    ASSERT_NOK(status);
+    ASSERT_STR_CONTAINS(status.ToString(), expected_message);
+    ASSERT_EQ(PgsqlError::ValueFromStatus(status), YBPgErrorCode::YB_PG_FEATURE_NOT_SUPPORTED)
+        << status;
+  };
+  // create_slot opens its own connection, so set the GUC on the database as well.
+  auto set_skip_guc = [this, &conn](const std::string& value) -> Status {
+    const auto setting =
+        Format("SET yb_skip_colocated_tables_for_publication_bound_slots = $0", value);
+    RETURN_NOT_OK(conn.Execute(setting));
+    return conn.ExecuteFormat("ALTER DATABASE $0 $1", test_namespace_name, setting);
+  };
+
+  ASSERT_NO_FATALS(check_refused(
+      ResultToStatus(create_slot("rs1", "pub1")),
+      "Replication slot rs1 cannot be bound to publication pub1, which has colocated table t1"));
+  ASSERT_NO_FATALS(check_refused(
+      ResultToStatus(create_slot("rs2", "pub_all")),
+      "Replication slot rs2 cannot be bound to publication pub_all, which has colocated table"));
+
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 DROP TABLE t1"));
+  auto stream_id1 = ASSERT_RESULT(create_slot("rs1", "pub1"));
+  ASSERT_NO_FATALS(check_refused(
+      conn.Execute("ALTER PUBLICATION pub1 ADD TABLE t2"),
+      "Colocated table t2 cannot be added to publication pub1 while replication slot rs1 is bound "
+      "to it"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE t4"));
+
+  ASSERT_OK(set_skip_guc("on"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE t2"));
+  VerifyTablesInStreamMetadata(
+      stream_id1, {table3.table_id(), table4.table_id()}, "rs1 does not have just t3 and t4",
+      std::nullopt, /* include_catalog_tables */ true);
+  auto stream_id2 = ASSERT_RESULT(create_slot("rs2", "pub_all"));
+  VerifyTablesInStreamMetadata(
+      stream_id2, {table3.table_id(), table4.table_id()}, "rs2 does not have just t3 and t4",
+      std::nullopt, /* include_catalog_tables */ true);
+
+  ASSERT_OK(set_skip_guc("off"));
+  // Dropping a colocated table that the slot left out works whatever the GUC says.
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 DROP TABLE t2"));
+  ASSERT_NO_FATALS(check_refused(
+      conn.Execute("CREATE TABLE t5 (id int PRIMARY KEY, value int)"),
+      "Colocated table t5 cannot be created while replication slot rs2 is bound to FOR ALL TABLES "
+      "publication pub_all"));
+  // The rewrite of a table that rs2 left out is let through.
+  ASSERT_OK(conn.Execute("TRUNCATE t1"));
+
+  ASSERT_OK(set_skip_guc("on"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t5 (id int PRIMARY KEY, value int)"));
+  ASSERT_OK(
+      conn.Execute("CREATE TABLE t6 (id int PRIMARY KEY, value int) WITH (colocation = false)"));
+  auto table6 = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t6"));
+  VerifyTablesInStreamMetadata(
+      stream_id2, {table3.table_id(), table4.table_id(), table6.table_id()},
+      "rs2 does not have just t3, t4 and t6", std::nullopt, /* include_catalog_tables */ true);
+  // The background task handles t5 no later than t6, but in any order within a run. t7 is handled
+  // in a later run, so once it joins, the run that handled t5 is over.
+  ASSERT_OK(
+      conn.Execute("CREATE TABLE t7 (id int PRIMARY KEY, value int) WITH (colocation = false)"));
+  auto table7 = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t7"));
+  VerifyTablesInStreamMetadata(
+      stream_id2, {table3.table_id(), table4.table_id(), table6.table_id(), table7.table_id()},
+      "rs2 does not have just t3, t4, t6 and t7", std::nullopt, /* include_catalog_tables */ true);
 }
 
 }  // namespace cdc

@@ -2229,7 +2229,8 @@ class PgClientSession::Impl {
     TableIds tables_to_drop(req.dropped_table_ids().begin(), req.dropped_table_ids().end());
     const auto master_time = VERIFY_RESULT(client_.AlterPublicationModifyTables(
         GetPgsqlNamespaceId(req.database_oid()), req.publication_name(), tables_to_add,
-        tables_to_drop, *metadata, clock()->Now(), context->GetClientDeadline()));
+        tables_to_drop, req.skip_colocated_tables(), *metadata, clock()->Now(),
+        context->GetClientDeadline()));
     if (master_time.is_valid()) {
       clock()->Update(master_time);
     }
@@ -2298,11 +2299,13 @@ class PgClientSession::Impl {
     std::optional<std::string> bound_publication_name;
     std::vector<TableId> bound_publication_table_ids;
     bool bound_publication_all_tables = false;
+    bool skip_colocated_tables = false;
     if (!req.bound_publication_name().empty()) {
       bound_publication_name = req.bound_publication_name();
       bound_publication_table_ids.assign(
           req.bound_publication_table_ids().begin(), req.bound_publication_table_ids().end());
       bound_publication_all_tables = req.bound_publication_all_tables();
+      skip_colocated_tables = req.skip_colocated_tables();
     }
 
     uint64_t consistent_snapshot_time;
@@ -2319,7 +2322,8 @@ class PgClientSession::Impl {
         /* bound_table_ids */ {},
         bound_publication_name,
         bound_publication_table_ids,
-        bound_publication_all_tables));
+        bound_publication_all_tables,
+        skip_colocated_tables));
     *resp->mutable_stream_id() = stream_result.ToString();
     resp->set_cdcsdk_consistent_snapshot_time(consistent_snapshot_time);
     return Status::OK();

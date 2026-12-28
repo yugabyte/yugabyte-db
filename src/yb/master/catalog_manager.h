@@ -1896,7 +1896,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   // Whether 'table', created after the CDCSDK stream, can be added to the stream: a regular stream
   // and one bound to a FOR ALL TABLES publication take every new table, while a stream bound to a
-  // publication with a table list takes it only if it is a rewrite of one of its tables.
+  // publication with a table list takes it only if it is a rewrite of one of its tables. A stream
+  // bound to a publication takes a colocated table only if it allows them.
   // 'stream_pg_table_oids', if given, is GetPgTableOidsOfCDCSDKStreamTables of the stream's tables,
   // so a caller testing many tables builds it once; otherwise it is computed here when needed.
   bool CDCSDKStreamTakesNewTable(
@@ -1909,6 +1910,12 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // PG table oid, so sharing a PG table oid with a stream table is what identifies one.
   static bool IsRewriteOfStreamTable(
       const std::unordered_set<uint32_t>& stream_pg_table_oids, const TableInfo& table);
+
+  // Fails the creation of the colocated user table in 'req' if a slot bound to a FOR ALL TABLES
+  // publication in 'namespace_id' would leave it out, unless the request asks for that.
+  Status CheckNewColocatedTableForCDCSDKBoundStreams(
+      const NamespaceId& namespace_id, const CreateTableRequestPB& req, const Schema& schema)
+      EXCLUDES(mutex_);
 
   // This method compares all tables in the namespace eligible for a CDCSDK stream to all the tables
   // added to a CDCSDK stream, to find indexes / mat views that are part of the CDCSDK streams.

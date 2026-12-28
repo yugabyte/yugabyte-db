@@ -1446,7 +1446,8 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     // With the flag off, binding a slot to a publication is rejected.
     executeExpectingError(conn,
         "CREATE_REPLICATION_SLOT rs1 LOGICAL yboutput (yb_publication 'pub1')",
-        "replication slot cannot be bound to a publication");
+        "replication slots bound to a publication requires the flag "
+            + PUBLICATION_SCOPED_SLOTS_FLAG);
 
     setServerFlag(masterLeader, PUBLICATION_SCOPED_SLOTS_FLAG, "true");
 
@@ -1657,6 +1658,91 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     assertPublicationBoundStreamMessages(stream, 8, 2 /* expectedInserts */,
         0 /* expectedUpdates */, new HashSet<>(Arrays.asList("test1", "test2")));
     stream.close();
+  }
+
+  // A slot bound to a FOR ALL TABLES publication leaves out colocated tables, both those that exist
+  // when it is created and those created later, and its walsender does not wait for them to join
+  // the stream.
+  @Test
+  public void replicationConnectionConsumptionWithPublicationBoundSlotInColocatedDb()
+      throws Exception {
+    Map<String, String> masterFlags = super.getMasterFlags();
+    masterFlags.put(PUBLICATION_SCOPED_SLOTS_FLAG, "true");
+    Map<String, String> tserverFlags = super.getTServerFlags();
+    tserverFlags.put(PUBLICATION_SCOPED_SLOTS_FLAG, "true");
+    // pgoutput refuses replica identity CHANGE, the default for new tables.
+    tserverFlags.put("ysql_yb_default_replica_identity", "DEFAULT");
+    restartClusterWithFlags(masterFlags, tserverFlags);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE DATABASE col_db WITH colocation = true");
+      stmt.execute("ALTER DATABASE col_db "
+          + "SET yb_skip_colocated_tables_for_publication_bound_slots = on");
+    }
+    Connection conn = getConnectionBuilder().withDatabase("col_db").connect();
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
+      stmt.execute("CREATE TABLE t2 (a int primary key, b text) WITH (colocation = false)");
+      stmt.execute("CREATE PUBLICATION pub_all FOR ALL TABLES");
+    }
+
+    Connection replConn =
+        getConnectionBuilder().withDatabase("col_db").withTServer(0).replicationConnect();
+    try (Statement stmt = replConn.createStatement()) {
+      stmt.execute("CREATE_REPLICATION_SLOT bound_slot LOGICAL pgoutput "
+          + "(yb_publication 'pub_all', SNAPSHOT 'nothing')");
+    }
+
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute("INSERT INTO t1 VALUES (1, 'abcd')");
+      stmt.execute("INSERT INTO t2 VALUES (1, 'efgh')");
+    }
+    // Only t2's transaction: BEGIN, RELATION, INSERT, COMMIT.
+    PGReplicationStream stream = replConn.unwrap(PGConnection.class)
+                                     .getReplicationAPI()
+                                     .replicationStream()
+                                     .logical()
+                                     .withSlotName("bound_slot")
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("proto_version", 1)
+                                     .withSlotOption("publication_names", "pub_all")
+                                     .start();
+    assertPublicationBoundStreamMessages(stream, 4, 1 /* expectedInserts */,
+        0 /* expectedUpdates */, new HashSet<>(Arrays.asList("t2")));
+
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE t3 (a int primary key, b text)");
+      stmt.execute("CREATE TABLE t4 (a int primary key, b text) WITH (colocation = false)");
+      stmt.execute("INSERT INTO t3 VALUES (1, 'ijkl')");
+      stmt.execute("INSERT INTO t1 VALUES (2, 'mnop')");
+      stmt.execute("INSERT INTO t4 VALUES (1, 'qrst')");
+    }
+    // Only t4's transaction: BEGIN, RELATION, INSERT, COMMIT.
+    assertPublicationBoundStreamMessages(stream, 4, 1 /* expectedInserts */,
+        0 /* expectedUpdates */, new HashSet<>(Arrays.asList("t4")));
+    stream.close();
+    replConn.close();
+
+    // Nothing was acknowledged, so the new walsender reads the catalog as of a time before the
+    // TRUNCATE, and sees t1's old DocDB table, which no longer exists.
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute("TRUNCATE TABLE t1");
+    }
+    replConn = getConnectionBuilder().withDatabase("col_db").withTServer(0).replicationConnect();
+    stream = replConn.unwrap(PGConnection.class)
+                 .getReplicationAPI()
+                 .replicationStream()
+                 .logical()
+                 .withSlotName("bound_slot")
+                 .withStartPosition(LogSequenceNumber.valueOf(0L))
+                 .withSlotOption("proto_version", 1)
+                 .withSlotOption("publication_names", "pub_all")
+                 .start();
+    // The transactions of t2 and t4 again.
+    assertPublicationBoundStreamMessages(stream, 8, 2 /* expectedInserts */,
+        0 /* expectedUpdates */, new HashSet<>(Arrays.asList("t2", "t4")));
+    stream.close();
+    conn.close();
   }
 
   private void assertPublicationBoundStreamMessages(PGReplicationStream stream, int totalMessages,

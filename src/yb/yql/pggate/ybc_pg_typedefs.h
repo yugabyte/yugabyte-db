@@ -712,6 +712,7 @@ typedef struct {
   bool allow_tables_without_primary_key;
   bool detect_publication_changes_implicitly;
   const char *bound_publication_name;
+  bool allow_colocated_tables;
 } YbcReplicationSlotDescriptor;
 
 typedef struct {

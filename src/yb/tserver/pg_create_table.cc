@@ -23,6 +23,7 @@
 
 #include "yb/common/hybrid_time.h"
 #include "yb/common/pg_system_attr.h"
+#include "yb/common/pgsql_error.h"
 #include "yb/common/ql_type.h"
 #include "yb/common/schema.h"
 
@@ -155,7 +156,9 @@ Status PgCreateTable::Exec(
                 .schema(&schema)
                 .is_colocated_via_database(req_.is_colocated_via_database())
                 .is_matview(req_.is_matview())
-                .is_truncate(req_.is_truncate());
+                .is_truncate(req_.is_truncate())
+                .skip_colocated_table_for_bound_slots(
+                    req_.skip_colocated_table_for_bound_slots());
   if (req_.is_pg_catalog_table()) {
     table_creator->is_pg_catalog_table();
   }
@@ -253,7 +256,10 @@ Status PgCreateTable::Exec(
       }
       return STATUS(InvalidArgument, "Duplicate table");
     }
-    return STATUS_FORMAT(InvalidArgument, "Invalid table definition: $0", s.message());
+    auto status = STATUS_FORMAT(InvalidArgument, "Invalid table definition: $0", s.message());
+    // Keep the SQLSTATE that the master gave the error, if any.
+    const auto pg_error = PgsqlError::ValueFromStatus(s);
+    return pg_error ? status.CloneAndAddErrorCode(PgsqlError(*pg_error)) : status;
   }
 
   return Status::OK();

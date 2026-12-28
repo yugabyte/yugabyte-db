@@ -1119,6 +1119,9 @@ retry:
 		namestrcpy(&s->data.yb_bound_publication_name,
 				   yb_replication_slot->bound_publication_name);
 
+		s->data.yb_allow_colocated_tables =
+			yb_replication_slot->allow_colocated_tables;
+
 		MyReplicationSlot = s;
 
 		/* Setup the per-table replica identity table. */

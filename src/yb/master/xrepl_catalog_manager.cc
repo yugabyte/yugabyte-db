@@ -26,6 +26,7 @@
 #include "yb/common/common_flags.h"
 #include "yb/common/constants.h"
 #include "yb/common/pg_system_attr.h"
+#include "yb/common/pgsql_error.h"
 #include "yb/common/xcluster_util.h"
 
 #include "yb/docdb/docdb_pgapi.h"
@@ -134,6 +135,9 @@ DEFINE_RUNTIME_uint32(cdcsdk_publication_dropped_tables_cleanup_interval_secs, 6
     "the replication slots bound to it. A later cleanup only keeps the old changes of such tables "
     "a little longer.");
 
+DEFINE_test_flag(bool, cdcsdk_bound_slots_allow_colocated_tables, false,
+    "New replication slots bound to a publication take colocated tables.");
+
 DEPRECATE_FLAG(bool, cdcsdk_enable_cleanup_of_non_eligible_tables_from_stream, "09_2024");
 
 DEFINE_test_flag(bool, cdcsdk_disable_drop_table_cleanup, false,
@@ -239,6 +243,15 @@ namespace master {
 ////////////////////////////////////////////////////////////
 // CDC Stream Loader
 ////////////////////////////////////////////////////////////
+
+namespace {
+
+// Whether 'stream' is bound to a publication and created not to take colocated tables.
+bool StreamLeavesOutColocatedTables(const SysCDCStreamEntryPB& stream) {
+  return stream.cdcsdk_ysql_publications_bound_stream() && !stream.allow_colocated_tables();
+}
+
+}  // namespace
 
 class CDCStreamLoader : public Visitor<PersistentCDCStreamInfo> {
  public:
@@ -388,6 +401,11 @@ class CDCStreamLoader : public Visitor<PersistentCDCStreamInfo> {
             catalog_manager_->GetPgTableOidsOfCDCSDKStreamTables(metadata.table_id());
         std::erase_if(eligible_tables_info, [&](const TableInfoPtr& table_info) {
           return !CatalogManager::IsRewriteOfStreamTable(stream_pg_table_oids, *table_info);
+        });
+      }
+      if (StreamLeavesOutColocatedTables(metadata)) {
+        std::erase_if(eligible_tables_info, [](const TableInfoPtr& table_info) {
+          return table_info->colocated();
         });
       }
       catalog_manager_->FindAllTablesMissingInCDCSDKStream(
@@ -1321,10 +1339,13 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
     is_publications_bound_stream_req = IsPublicationsBoundStreamCreationRequest(req, ns->name());
 
     if (has_bound_publication) {
-      SCHECK(
-          is_publications_bound_stream_req, NotSupported,
-          "Creation of replication slots bound to a publication requires the flag "
-          "TEST_cdcsdk_enable_publication_scoped_replication_slots to be enabled");
+      if (!is_publications_bound_stream_req) {
+        return STATUS(
+            NotSupported,
+            "Creation of replication slots bound to a publication requires the flag "
+            "TEST_cdcsdk_enable_publication_scoped_replication_slots to be enabled",
+            Slice(), PgsqlError(YBPgErrorCode::YB_PG_FEATURE_NOT_SUPPORTED));
+      }
       SCHECK(
           !has_bound_table_ids, InvalidArgument,
           "bound_table_ids and bound_publication_name cannot be specified together");
@@ -1393,6 +1414,27 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
       tables = FindAllTablesForCDCSDK(
           namespace_id, allow_tables_without_primary_key,
           false /* allow_cdc_used_syscatalog_tables */);
+    }
+
+    if (is_publications_bound_stream_req && !FLAGS_TEST_cdcsdk_bound_slots_allow_colocated_tables) {
+      const auto& publication_name = req.cdcsdk_stream_create_options().bound_publication_name();
+      for (const auto& table : tables) {
+        if (table->colocated() &&
+            !req.cdcsdk_stream_create_options().skip_colocated_tables()) {
+          return STATUS(
+              NotSupported,
+              Format(
+                  "Replication slot $0 cannot be bound to publication $1, which has colocated "
+                  "table $2",
+                  req.cdcsdk_ysql_replication_slot_name(), publication_name, table->name()),
+              Slice(), PgsqlError(YBPgErrorCode::YB_PG_FEATURE_NOT_SUPPORTED));
+        }
+      }
+      const auto num_erased =
+          std::erase_if(tables, [](const TableInfoPtr& table) { return table->colocated(); });
+      LOG_IF(INFO, num_erased > 0)
+          << "Replication slot " << req.cdcsdk_ysql_replication_slot_name() << " leaves out "
+          << num_erased << " colocated table(s) of publication " << publication_name;
     }
   }
 
@@ -1658,6 +1700,7 @@ Status CatalogManager::CreateNewCdcsdkStream(
     metadata->set_cdcsdk_ysql_publications_bound_stream(true);
     metadata->set_cdcsdk_ysql_bound_publication_name(create_options.bound_publication_name());
     metadata->set_cdcsdk_ysql_include_new_tables(create_options.bound_publication_all_tables());
+    metadata->set_allow_colocated_tables(FLAGS_TEST_cdcsdk_bound_slots_allow_colocated_tables);
   }
   metadata->set_cdcsdk_disable_dynamic_table_addition(disable_dynamic_tables);
 
@@ -2375,6 +2418,24 @@ Status CatalogManager::AlterPublicationModifyTables(
                             << " is not eligible for stream " << stream_id;
           continue;
         }
+        // A publication with no slot bound to it takes colocated tables: regular slots stream
+        // them, and a slot bound to it later is checked at its creation.
+        if (table_info->colocated() && StreamLeavesOutColocatedTables(l->pb)) {
+          if (!req->skip_colocated_tables()) {
+            return STATUS(
+                NotSupported,
+                Format(
+                    "Colocated table $0 cannot be added to publication $1 while replication slot "
+                    "$2 is bound to it",
+                    table_info->name(), publication_name,
+                    l->pb.cdcsdk_ysql_replication_slot_name()),
+                Slice(), PgsqlError(YBPgErrorCode::YB_PG_FEATURE_NOT_SUPPORTED));
+          }
+          LOG_WITH_FUNC(INFO) << "Replication slot " << l->pb.cdcsdk_ysql_replication_slot_name()
+                              << " leaves out colocated table " << table_id
+                              << " added to publication " << publication_name;
+          continue;
+        }
         tables_not_in_stream.push_back(table_id);
       }
 
@@ -2989,8 +3050,13 @@ bool CatalogManager::CDCSDKStreamTakesNewTable(
     const CDCStreamInfo& stream, const TableInfo& table,
     const std::unordered_set<uint32_t>* stream_pg_table_oids) const {
   auto ltm = stream.LockForRead();
-  if (!ltm->pb.cdcsdk_ysql_publications_bound_stream() ||
-      ltm->pb.cdcsdk_ysql_include_new_tables()) {
+  if (!ltm->pb.cdcsdk_ysql_publications_bound_stream()) {
+    return true;
+  }
+  if (table.colocated() && StreamLeavesOutColocatedTables(ltm->pb)) {
+    return false;
+  }
+  if (ltm->pb.cdcsdk_ysql_include_new_tables()) {
     return true;
   }
   if (stream_pg_table_oids) {
@@ -3003,6 +3069,42 @@ bool CatalogManager::IsRewriteOfStreamTable(
     const std::unordered_set<uint32_t>& stream_pg_table_oids, const TableInfo& table) {
   auto pg_table_oid = table.GetPgTableOid();
   return pg_table_oid.ok() && stream_pg_table_oids.contains(*pg_table_oid);
+}
+
+Status CatalogManager::CheckNewColocatedTableForCDCSDKBoundStreams(
+    const NamespaceId& namespace_id, const CreateTableRequestPB& req, const Schema& schema) {
+  // Like IsTableEligibleForCDCSDKStream, leave out indexes and materialized views. A rewrite (ALTER
+  // TABLE, TRUNCATE) is let through: the stream already left out the old table.
+  if (req.skip_colocated_table_for_bound_slots() || !req.old_rewrite_table_id().empty() ||
+      req.has_index_info() || req.has_indexed_table_id() || req.is_matview()) {
+    return Status::OK();
+  }
+  const bool has_user_specified_primary_key =
+      std::ranges::none_of(schema.columns(), [](const ColumnSchema& col) {
+        return col.order() == static_cast<int32_t>(PgSystemAttrNum::kYBRowId);
+      });
+  SharedLock lock(mutex_);
+  for (const auto& [_, stream] : cdc_stream_map_) {
+    // The streams that would take the table if it were not colocated.
+    if (stream->IsDynamicTableAdditionDisabled()) {
+      continue;
+    }
+    auto l = stream->LockForRead();
+    if (l->namespace_id() != namespace_id || l->pb.state() != SysCDCStreamEntryPB::ACTIVE ||
+        !StreamLeavesOutColocatedTables(l->pb) || !l->pb.cdcsdk_ysql_include_new_tables() ||
+        (!has_user_specified_primary_key && !l->pb.allow_tables_without_primary_key())) {
+      continue;
+    }
+    return STATUS(
+        NotSupported,
+        Format(
+            "Colocated table $0 cannot be created while replication slot $1 is bound to FOR ALL "
+            "TABLES publication $2",
+            req.name(), l->pb.cdcsdk_ysql_replication_slot_name(),
+            l->pb.cdcsdk_ysql_bound_publication_name()),
+        Slice(), PgsqlError(YBPgErrorCode::YB_PG_FEATURE_NOT_SUPPORTED));
+  }
+  return Status::OK();
 }
 
 Status CatalogManager::FindCDCSDKStreamsForNonEligibleTables(
@@ -5431,6 +5533,7 @@ Status CatalogManager::GetCDCStream(
   stream_info->set_allow_tables_without_primary_key(
       stream_lock->pb.has_allow_tables_without_primary_key() &&
       stream_lock->pb.allow_tables_without_primary_key());
+  stream_info->set_allow_colocated_tables(stream_lock->pb.allow_colocated_tables());
 
   stream_info->set_detect_publication_changes_implicitly(
       stream_lock->pb.has_detect_publication_changes_implicitly() &&
@@ -5647,6 +5750,7 @@ Status CatalogManager::ListCDCStreams(
     stream->set_allow_tables_without_primary_key(
         ltm->pb.has_allow_tables_without_primary_key() &&
         ltm->pb.allow_tables_without_primary_key());
+    stream->set_allow_colocated_tables(ltm->pb.allow_colocated_tables());
 
     stream->set_detect_publication_changes_implicitly(
         ltm->pb.has_detect_publication_changes_implicitly() &&

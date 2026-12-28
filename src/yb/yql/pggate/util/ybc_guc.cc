@@ -73,6 +73,8 @@ bool yb_cdcsdk_stream_tables_without_primary_key = true;
 
 bool yb_cdcsdk_allow_dml_without_pk = false;
 
+bool yb_skip_colocated_tables_for_publication_bound_slots = false;
+
 bool yb_enable_replication_slot_transactional_ddl = true;
 
 // If this is set in the user's session to a positive value, it will supersede the gflag

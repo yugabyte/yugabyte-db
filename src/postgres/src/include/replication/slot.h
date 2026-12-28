@@ -202,6 +202,12 @@ typedef struct ReplicationSlotPersistentData
 	 * for regular slots.
 	 */
 	NameData	yb_bound_publication_name;
+
+	/*
+	 * YB: For a slot bound to a publication, whether it takes colocated
+	 * tables. One that doesn't leaves them out of the publication's tables.
+	 */
+	bool		yb_allow_colocated_tables;
 } ReplicationSlotPersistentData;
 
 /*

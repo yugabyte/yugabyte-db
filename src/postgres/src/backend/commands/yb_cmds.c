@@ -2391,18 +2391,6 @@ YBCCreateReplicationSlot(const char *slot_name,
 						 "on master and tserver.")));
 	}
 
-	if (yb_publication_name != NULL && YBCStatusIsNotSupported(status))
-	{
-		YBCFreeStatus(status);
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("replication slot cannot be bound to a publication"),
-				 errdetail("Binding a replication slot to a publication requires "
-						   "the flag "
-						   "TEST_cdcsdk_enable_publication_scoped_replication_slots "
-						   "to be enabled.")));
-	}
-
 	HandleYBStatus(status);
 }
 

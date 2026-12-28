@@ -5322,6 +5322,14 @@
   check_hook => 'check_yb_silence_advisory_locks_not_supported_error',
 },
 
+{ name => 'yb_skip_colocated_tables_for_publication_bound_slots', type => 'bool', context => 'PGC_SUSET', group => 'CUSTOM_OPTIONS',
+  short_desc => 'Leaves colocated tables out of replication slots bound to a publication instead of failing the statement that would add them.',
+  long_desc => 'Replication slots bound to a publication do not take colocated tables. This applies to creating such a slot, adding a colocated table to its publication, and creating a colocated table while a slot is bound to a FOR ALL TABLES publication. The slot does not stream the changes of the tables it leaves out.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_skip_colocated_tables_for_publication_bound_slots',
+  boot_val => 'false',
+},
+
 { name => 'yb_skip_ensure_read_time_in_parallel_execution', type => 'bool', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'Skip forcing ENSURE_READ_TIME_IS_SET during parallel execution.',
   long_desc => 'When true, parallel execution will not force read time to be picked on the proxy. This should be used with caution.',

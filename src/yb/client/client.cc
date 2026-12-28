@@ -1693,7 +1693,8 @@ Result<xrepl::StreamId> YBClient::CreateCDCSDKStreamForNamespace(
     const std::vector<TableId>& bound_table_ids,
     const std::optional<std::string>& bound_publication_name,
     const std::vector<TableId>& bound_publication_table_ids,
-    bool bound_publication_all_tables) {
+    bool bound_publication_all_tables,
+    bool skip_colocated_tables) {
   CreateCDCStreamRequestPB req;
 
   if (populate_namespace_id_as_table_id) {
@@ -1735,6 +1736,7 @@ Result<xrepl::StreamId> YBClient::CreateCDCSDKStreamForNamespace(
     auto* create_options = req.mutable_cdcsdk_stream_create_options();
     create_options->set_bound_publication_name(*bound_publication_name);
     create_options->set_bound_publication_all_tables(bound_publication_all_tables);
+    create_options->set_skip_colocated_tables(skip_colocated_tables);
     // Set even when empty: an empty publication binds the stream to no tables.
     auto* member_ids = create_options->mutable_bound_publication_table_ids();
     for (const auto& id : bound_publication_table_ids) {
@@ -2100,8 +2102,8 @@ Status YBClient::RemoveTablesFromCDCSDKStream(
 
 Result<HybridTime> YBClient::AlterPublicationModifyTables(
     const NamespaceId& namespace_id, const std::string& publication_name,
-    const TableIds& tables_to_add, const TableIds& tables_to_drop, const TransactionMetadata& txn,
-    HybridTime propagated_hybrid_time, CoarseTimePoint deadline) {
+    const TableIds& tables_to_add, const TableIds& tables_to_drop, bool skip_colocated_tables,
+    const TransactionMetadata& txn, HybridTime propagated_hybrid_time, CoarseTimePoint deadline) {
   master::AlterPublicationModifyTablesRequestPB req;
   master::AlterPublicationModifyTablesResponsePB resp;
   req.set_namespace_id(namespace_id);
@@ -2116,6 +2118,7 @@ Result<HybridTime> YBClient::AlterPublicationModifyTables(
   for (const auto& table_id : tables_to_drop) {
     req.add_dropped_table_ids(table_id);
   }
+  req.set_skip_colocated_tables(skip_colocated_tables);
 
   CALL_SYNC_LEADER_MASTER_RPC_WITH_DEADLINE(
       Replication, req, resp, deadline, AlterPublicationModifyTables);
