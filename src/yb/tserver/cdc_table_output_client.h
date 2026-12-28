@@ -54,6 +54,16 @@ class CdcTableOutputClient : public XClusterOutputClientIf,
 
   void ApplyChanges(std::shared_ptr<cdc::GetChangesResponsePB> resp) override;
 
+  // Whether ApplyChanges has to see the response: it has a change of a published table to write,
+  // or the BEGIN of a transaction with subtransactions rolled back to a savepoint, which the
+  // transaction's changes in later responses are written with.
+  static bool NeedsApply(
+      const cdc::GetChangesResponsePB& resp,
+      const std::optional<std::unordered_set<TableId>>& published_table_ids);
+  bool NeedsApply(const cdc::GetChangesResponsePB& resp) const {
+    return NeedsApply(resp, published_table_ids_);
+  }
+
   // Maps the schema versions of an xCluster source to those of its target, which do not exist here.
   void UpdateSchemaVersionMappings(
       const cdc::XClusterSchemaVersionMap& schema_version_map,

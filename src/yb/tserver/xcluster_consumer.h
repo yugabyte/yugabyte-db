@@ -171,6 +171,8 @@ class XClusterConsumer : public XClusterConsumerIf {
   struct CdcTablePollerMetrics {
     scoped_refptr<Counter> apply_failures;
     scoped_refptr<Counter> poll_failures;
+    scoped_refptr<Counter> local_get_changes;
+    scoped_refptr<Counter> skipped_applies;
   };
 
   const CdcTablePollerMetrics& cdc_table_poller_metrics() const {
