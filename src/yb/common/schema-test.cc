@@ -328,8 +328,7 @@ TEST(TestSchema, TestTableProperties) {
   ASSERT_FALSE(properties3.HasDefaultTimeToLive());
 }
 
-// Only the comparisons for snapshot import and xCluster ignore yb_bloom_filter_prefix_columns, and
-// alters never change it.
+// The comparison for xCluster ignores yb_bloom_filter_prefix_columns, and alters never change it.
 TEST(TestSchema, TestBloomFilterPrefixColumnsCompared) {
   TableProperties properties1;
   properties1.SetBloomFilterPrefixColumns(3);
@@ -352,12 +351,8 @@ TEST(TestSchema, TestBloomFilterPrefixColumnsCompared) {
   auto schema2 = make_schema(properties2);
   auto schema3 = make_schema(properties3);
   ASSERT_TRUE(schema1.Equals(make_schema(properties1)));
-  for (const auto* other : {&schema2, &schema3}) {
-    ASSERT_FALSE(schema1.Equals(*other));
-    // Snapshot import.
-    ASSERT_TRUE(schema1.Equals(
-        *other, ColumnSchema::CompareByDefault, IgnoreBloomFilterPrefixColumns::kTrue));
-  }
+  ASSERT_FALSE(schema1.Equals(schema2));
+  ASSERT_FALSE(schema1.Equals(schema3));
   ASSERT_TRUE(schema1.EquivalentForDataCopy(schema2));
   ASSERT_TRUE(schema1.EquivalentForDataCopy(schema3));
 
