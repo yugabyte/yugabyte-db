@@ -4420,6 +4420,11 @@ class PgClientSession::Impl {
         RSTATUS_DCHECK(
             !read_time_options.defer_read_point(), IllegalState,
             "Cannot manipulate read time when read point needs to be deferred.");
+        RSTATUS_DCHECK(
+            read_time_options.read_time_manipulation() ==
+                ReadTimeManipulation::ENSURE_READ_TIME_IS_SET,
+            IllegalState, "Unexpected read time manipulation: $0",
+            std::to_underlying(read_time_options.read_time_manipulation()));
       }
 
       if (has_follower_staleness) {
