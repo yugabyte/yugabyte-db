@@ -804,8 +804,7 @@ YBCReadRecord(List *publication_names)
 	caller_context = MemoryContextSwitchTo(cached_records_context);
 
 	/* Fetch a batch of changes from CDC service if needed. */
-	if (cached_records == NULL ||
-		cached_records_last_sent_row_idx >= cached_records->row_count)
+	if (!YBCHasCachedRecord())
 	{
 		/*
 		 * The last GetConsistentChanges response reported an explicit
@@ -1285,6 +1284,17 @@ AckFilteredOrSkippedTransactions(void)
 	if (restart_lsn != InvalidXLogRecPtr)
 		MyReplicationSlot->data.restart_lsn = restart_lsn;
 	SpinLockRelease(&MyReplicationSlot->mutex);
+}
+
+/*
+ * Whether the next YBCReadRecord returns a record that is already in hand,
+ * without fetching a batch from the source.
+ */
+bool
+YBCHasCachedRecord(void)
+{
+	return cached_records != NULL &&
+		cached_records_last_sent_row_idx < cached_records->row_count;
 }
 
 XLogRecPtr
