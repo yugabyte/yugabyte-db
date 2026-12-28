@@ -482,8 +482,17 @@ class AbstractCloud(AbstractCommandParser):
             raise YBOpsRuntimeError(
                 "Server cert: {} is absent or is not readable.".format(server_crt_path))
 
+        # The key only has to be readable by the yugabyte user, so a key owned by yugabyte with
+        # mode 600 is not readable by a different ssh user. In that case read the key as yugabyte.
+        key_cmd_prefix = ""
         key_file_verify = remote_shell.run_command_raw("test -r {}".format(server_key_path))
-        if key_file_verify.exited == 1:
+        if key_file_verify.exited != 0:
+            as_yugabyte = "sudo -n -u yugabyte "
+            key_file_verify = remote_shell.run_command_raw(
+                "{}test -r {}".format(as_yugabyte, server_key_path))
+            if key_file_verify.exited == 0:
+                key_cmd_prefix = as_yugabyte
+        if key_file_verify.exited != 0:
             raise YBOpsRuntimeError(
                 "Key file: {} is absent or is not readable.".format(server_key_path))
 
@@ -532,7 +541,7 @@ class AbstractCloud(AbstractCommandParser):
 
             # Verify server key is RSA and at least 2048 bits
             key_info = remote_shell.run_command_raw(
-                f"openssl rsa -in {server_key_path} -noout -text")
+                f"{key_cmd_prefix}openssl rsa -in {server_key_path} -noout -text")
             if key_info.exited != 0:
                 raise YBOpsRuntimeError(f"Key file: {server_key_path} is not using RSA algorithm.")
 
@@ -550,8 +559,8 @@ class AbstractCloud(AbstractCommandParser):
                 "openssl x509 -noout -modulus -in {} | openssl sha256".format(
                     server_crt_path))
             key_result = remote_shell.run_command_raw(
-                "openssl rsa -noout -modulus -in {} | openssl sha256".format(
-                    server_key_path))
+                "{}openssl rsa -noout -modulus -in {} | openssl sha256".format(
+                    key_cmd_prefix, server_key_path))
             # Checked before comparing: run_command_raw does not raise, and a failed command
             # leaves stdout empty on both sides, so an unchecked comparison would read as a match
             # and pass a cert/key pair nothing had actually verified.
