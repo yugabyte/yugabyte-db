@@ -3213,7 +3213,7 @@ def test_runs_on_a_worker_the_baseline_build_does_not_run_on_are_left_out(
 
     assert len(diff_results) == 2
     assert read_status(tmp_path) == expected_status
-    assert ('does not run on: bad-worker' in caplog.text) == bool(unrunnable_exit_codes)
+    assert ('run the baseline build on: bad-worker' in caplog.text) == bool(unrunnable_exit_codes)
     # Not counted as failures of the tests.
     assert '%d failed on the baseline' % sum(baseline_exit_codes) in caplog.text
     # From the record: there is no baseline tree here to read them from.

@@ -944,7 +944,7 @@ def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: A
     except Exception as e:
         if conf.check_build_runs and attempt + 1 >= UNRUNNABLE_BUILD_MAX_TASK_ATTEMPTS:
             logging.exception(
-                f"{job_log_prefix}The build in {conf.build_root} does not run on "
+                f"{job_log_prefix}Could not set up or run the build in {conf.build_root} on "
                 f"{socket.gethostname()}, not running {test_descriptor_str}")
             # Only a command that ran has an exit code: 1 stands for all else. A negative one is the
             # signal that ended it, which a shell shows as 128 + signal.
@@ -2428,8 +2428,8 @@ class BaselineSkipped(Exception):
 
 
 # Raises ValueError unless workers may put the baseline tree of build_root in place, which removes
-# whatever is there. The path comes from an object another job wrote, and ends up in the untar
-# script.
+# whatever is there. This is against a wrong or damaged record, and not a security boundary: whoever
+# can write the record can also name the archive that the workers run binaries from.
 def check_baseline_build_root(build_root: Any, diff_yb_src_root: str) -> None:
     if not isinstance(build_root, str) or not re.fullmatch(r'/[A-Za-z0-9._/@+=-]+', build_root):
         raise ValueError("not a valid path: %r" % (build_root,))
@@ -2462,7 +2462,8 @@ def make_baseline_conf_from_record(
     try:
         record_text = read_storage_object(record_url)
     except IOError as error:
-        # Not the same as a build that is not ready: this one does not go away by itself.
+        # Not reported as a build that is not ready: we could not tell. S3 says access denied for a
+        # missing object too, unless this host may list the bucket.
         raise BaselineSkipped('skip-baseline-build-unreadable', str(error))
     if record_text is None:
         raise BaselineSkipped('skip-no-baseline-build', "no record at %s" % record_url)
@@ -2735,7 +2736,8 @@ def rerun_failed_tests_on_diff_and_baseline(
         baseline_results = [r for r in baseline_results if not r.build_unrunnable]
         if unrunnable_results:
             logging.warning(
-                "Baseline test run: %d tasks not run, the baseline build does not run on: %s",
+                "Baseline test run: %d tests not run, could not set up or run the baseline build "
+                "on: %s",
                 len(unrunnable_results),
                 ', '.join(sorted(set(str(r.worker_host) for r in unrunnable_results))))
         baseline_failed = sum(1 for r in baseline_results if r.exit_code != 0)
