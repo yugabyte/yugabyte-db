@@ -2511,10 +2511,14 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // after the timeout, we regenerate a new one and proceed with a new
   // assignment/creation.
   //
-  // This method is part of the "ProcessPendingAssignmentsPerTable()"
+  // This method is part of the "ProcessPendingAssignmentsPerTable()". It is also called after the
+  // sys catalog is loaded, to resend the requests for tablets loaded in CREATING state.
   //
   // This must be called after persisting the tablet state as
   // CREATING to ensure coherent state after Master failover.
+  //
+  // Tablets that are no longer CREATING, or whose table is being deleted, are skipped without an
+  // error.
   Status SendCreateTabletRequests(
       const std::vector<TabletInfoPtr>& tablets,
       const LeaderEpoch& epoch);

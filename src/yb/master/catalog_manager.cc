@@ -1750,6 +1750,20 @@ Status CatalogManager::RunLoaders(SysCatalogLoadingState* state) {
   RETURN_NOT_OK(Load<TabletLoader>("tablets", state));
   // Must follow the tablet loader, which collects the PREPARING tables.
   AddPostLoadTaskToSendAddTableToTablet(state);
+  // The CreateTablet requests of the previous term may have been lost. Split and cloned tablets are
+  // created by their source tablet replicas instead.
+  TabletInfos creating_tablets;
+  for (const auto& [_, tablet] : *tablet_map_) {
+    if (auto lock = tablet->LockForRead(); lock->pb.state() == SysTabletsEntryPB::CREATING &&
+        !lock->pb.has_split_parent_tablet_id() && !lock->pb.created_by_clone()) {
+      creating_tablets.push_back(tablet);
+    }
+  }
+  if (!creating_tablets.empty()) {
+    state->AddPostLoadTask([this, tablets = std::move(creating_tablets), epoch = state->epoch] {
+      WARN_NOT_OK(SendCreateTabletRequests(tablets, epoch), "Failed to resend CreateTablet");
+    }, "Resend CreateTablet for CREATING tablets");
+  }
   RETURN_NOT_OK(Load<UDTypeLoader>("user-defined types", state));
   RETURN_NOT_OK(Load<ClusterConfigLoader>("cluster configuration", state));
   RETURN_NOT_OK(Load<RedisConfigLoader>("Redis config", state));
@@ -13557,7 +13571,16 @@ Status CatalogManager::SendCreateTabletRequests(
       }
     }
 
+    // DeleteTable aborts the table's tasks after it commits DELETING, which waits for table_lock.
+    // So such a table is either deleting here, or the tasks are added in time to be aborted.
+    // Tablets of a hidden table are still created, as a restore can bring the table back. Hiding a
+    // table and cleaning up a hidden one do not abort tasks, so a task can create a replica of a
+    // tablet that is already deleted. The master deletes the replica once a heartbeat reports it.
+    auto table_lock = tablet->table()->LockForRead();
     auto tablet_lock = tablet->LockForRead();
+    if (table_lock->started_deleting() || tablet_lock->pb.state() != SysTabletsEntryPB::CREATING) {
+      continue;
+    }
     for (const auto& peer : tablet_lock->pb.committed_consensus_state().config().peers()) {
       CDCSDKSetRetentionBarriers cdc_sdk_set_retention_barriers(
           can_set_cdc_sdk_retention_barriers && FLAGS_ysql_yb_enable_replication_slot_consumption);
