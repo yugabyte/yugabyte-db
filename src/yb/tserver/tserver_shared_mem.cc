@@ -24,6 +24,7 @@
 #include "yb/gutil/casts.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/debug-util.h"
 #include "yb/util/enums.h"
 #include "yb/util/env.h"
 #include "yb/util/flags.h"
@@ -45,6 +46,10 @@ DEFINE_RUNTIME_uint64(ts_shared_memory_setup_max_wait_ms, 10000,
 
 DEFINE_test_flag(bool, pg_client_crash_on_shared_memory_send, false,
                  "Crash while performing pg client send via shared memory.");
+
+DEFINE_test_flag(bool, pause_shared_exchange_before_post, false,
+                 "Pause sending a response via shared exchange after the exchange state says it "
+                 "is sent, but before the semaphore is posted.");
 
 DEFINE_test_flag(bool, skip_remove_tserver_shared_memory_object, false,
                  "Skip remove tserver shared memory object in tests.");
@@ -176,6 +181,7 @@ class SharedExchangeHeader {
     WARN_NOT_OK(
         TransferState(SharedExchangeState::kProcessingRequest, SharedExchangeState::kResponseSent),
         "Transfer state failed");
+    TEST_PAUSE_IF_FLAG(TEST_pause_shared_exchange_before_post);
     WARN_NOT_OK(response_semaphore_.Post(), "Respond failed");
   }
 
