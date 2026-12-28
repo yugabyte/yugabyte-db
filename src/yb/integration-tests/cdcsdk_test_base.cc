@@ -86,7 +86,7 @@ void AddCatalogTableIdsPolledByCDC(PgOid database_oid, std::unordered_set<TableI
   table_ids->insert(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
   table_ids->insert(GetPgsqlTableId(database_oid, kPgPublicationOid));
   if (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables) {
-    table_ids->insert(GetPgsqlTableId(database_oid, kPgInheritsOid));
+    table_ids->insert(GetPgsqlTableId(database_oid, kPgInheritsParentIndexOid));
   }
   if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
     for (const auto table_oid : kTxnDdlCatalogTableOids) {

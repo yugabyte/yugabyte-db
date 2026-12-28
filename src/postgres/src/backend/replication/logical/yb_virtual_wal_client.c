@@ -40,6 +40,7 @@
 #include "utils/wait_event.h"
 #include "utils/yb_inheritscache.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
+#include "yb/yql/pggate/ybc_gflags.h"
 
 static MemoryContext virtual_wal_context = NULL;
 static MemoryContext cached_records_context = NULL;
@@ -66,6 +67,19 @@ static XLogRecPtr last_filtered_commit_lsn = InvalidXLogRecPtr;
  * COMMIT of such a block carries the id of only one of them.
  */
 static List *aborted_subtxn_sets = NIL;
+
+/*
+ * Set while the walsender reads the publication's table list for the virtual
+ * WAL, when ysql_yb_enable_cdc_dynamic_partition_tables is on, so that
+ * find_inheritance_children (pg_inherits.c):
+ * - Doesn't trust the parent's relhassubclass. A refresh reads the catalog as
+ *   of a pg_inherits_parent_index entry, which ATTACH and CREATE TABLE ...
+ *   PARTITION OF write before setting relhassubclass on a parent that had no
+ *   children, so the shortcut would hide the new partition.
+ * - Omits a partition whose DETACH ... CONCURRENTLY is pending, as PostgreSQL's
+ *   output plugin stops publishing it at that point (get_partition_ancestors).
+ */
+bool		yb_reading_virtual_wal_table_list = false;
 
 /*
  * Marker to refresh publication's tables list. If set to true call
@@ -380,9 +394,20 @@ YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
 		yb_publications =
 			YBGetPublicationsByNames(publication_names, false /* missing_ok */ );
 
-		tables = yb_pg_get_publications_tables(yb_publications, yb_is_pub_all_tables,
-											   true /* yb_expand_all_tables_pub */ ,
-											   yb_parent_partition_table_oids);
+		yb_reading_virtual_wal_table_list =
+			*YBCGetGFlags()->ysql_yb_enable_cdc_dynamic_partition_tables;
+		PG_TRY();
+		{
+			tables = yb_pg_get_publications_tables(yb_publications,
+												   yb_is_pub_all_tables,
+												   true /* yb_expand_all_tables_pub */ ,
+												   yb_parent_partition_table_oids);
+		}
+		PG_FINALLY();
+		{
+			yb_reading_virtual_wal_table_list = false;
+		}
+		PG_END_TRY();
 		list_free(yb_publications);
 	}
 	else

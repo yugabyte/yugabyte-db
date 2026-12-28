@@ -9050,9 +9050,11 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
           + "PARTITION BY RANGE (a)");
       stmt.execute("CREATE TABLE pt_via_p1 PARTITION OF pt_via "
           + "FOR VALUES FROM (1) TO (100)");
+      stmt.execute("CREATE TABLE pt_via_p2 (a int primary key, b text)");
       if (usePgoutput) {
         stmt.execute("ALTER TABLE pt_via REPLICA IDENTITY DEFAULT");
         stmt.execute("ALTER TABLE pt_via_p1 REPLICA IDENTITY DEFAULT");
+        stmt.execute("ALTER TABLE pt_via_p2 REPLICA IDENTITY DEFAULT");
       }
       stmt.execute("CREATE PUBLICATION pub_via FOR TABLE pt_via "
           + "WITH (publish_via_partition_root = true)");
@@ -9073,10 +9075,6 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
         relationForInsert(streamed, "1", "before_via_attach"));
 
     try (Statement stmt = connection.createStatement()) {
-      stmt.execute("CREATE TABLE pt_via_p2 (a int primary key, b text)");
-      if (usePgoutput) {
-        stmt.execute("ALTER TABLE pt_via_p2 REPLICA IDENTITY DEFAULT");
-      }
       stmt.execute("ALTER TABLE pt_via ATTACH PARTITION pt_via_p2 "
           + "FOR VALUES FROM (100) TO (200)");
       stmt.execute("INSERT INTO pt_via VALUES (100, 'after_via_attach')");
@@ -9231,6 +9229,209 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
     stream.close();
     replConnection.dropReplicationSlot("test_md_slot");
+    conn.close();
+  }
+
+  // Each catalog write gets its own hybrid time (object locks on), as in a release build, whatever
+  // the build type, so a refresh read can land between a DDL's catalog writes.
+  private void setFlagsForTransactionalDdlPartitionTablesTest() throws Exception {
+    Map<String, String> tserverFlags = super.getTServerFlags();
+    Map<String, String> masterFlags = super.getMasterFlags();
+    addConcurrentDdlFlags(tserverFlags);
+    addConcurrentDdlFlags(masterFlags);
+    setFlagsForDynamicTablesTest(tserverFlags, masterFlags, false /* usePubRefresh */,
+        false /* streamTablesWithoutPrimaryKey */, true /* dynamicPartitionTables */);
+    assertTrue("Needs ysql_yb_enable_replication_slot_transactional_ddl",
+        isTransactionalDdlEnabled());
+  }
+
+  // ATTACH/DETACH inside a transaction block: as in PostgreSQL, a row is published by the partition
+  // tree at the statement that wrote it, not at the transaction's commit.
+  @Test
+  public void testPartitionedTableAttachDetachInTransaction() throws Exception {
+    setFlagsForTransactionalDdlPartitionTablesTest();
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_txn (a int primary key, b text) PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE pt_txn_p1 PARTITION OF pt_txn FOR VALUES FROM (1) TO (100)");
+      stmt.execute("CREATE TABLE pt_txn_p2 (a int primary key, b text)");
+      stmt.execute("CREATE TABLE pt_txn_p3 (a int primary key, b text)");
+      stmt.execute("CREATE PUBLICATION pub_txn FOR TABLE pt_txn");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_txn_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    PGReplicationStream stream = openStream(conn, "test_txn_slot", "pub_txn", 0);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO pt_txn VALUES (1, 'warmup')");
+    }
+    List<PgOutputMessage> streamed = new ArrayList<>(receiveThroughInsert(stream, "1", "warmup"));
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("BEGIN");
+      stmt.execute("INSERT INTO pt_txn_p2 VALUES (150, 'before_attach')");
+      stmt.execute("ALTER TABLE pt_txn ATTACH PARTITION pt_txn_p2 FOR VALUES FROM (100) TO (200)");
+      stmt.execute("INSERT INTO pt_txn VALUES (160, 'after_attach')");
+      stmt.execute("COMMIT");
+    }
+    streamed.addAll(receiveThroughInsert(stream, "160", "after_attach"));
+    assertFalse(containsInsert(streamed, "150", "before_attach"));
+    assertEquals(relationMessage("pt_txn_p2", 'c'),
+        relationForInsert(streamed, "160", "after_attach"));
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("BEGIN");
+      stmt.execute("INSERT INTO pt_txn VALUES (5, 'before_detach')");
+      stmt.execute("ALTER TABLE pt_txn DETACH PARTITION pt_txn_p1");
+      stmt.execute("INSERT INTO pt_txn_p1 VALUES (6, 'after_detach')");
+      stmt.execute("COMMIT");
+      stmt.execute("INSERT INTO pt_txn VALUES (170, 'marker')");
+    }
+    // receiveThroughInsert returns every row committed before the marker, so a leaked
+    // after_detach row would be in this list.
+    List<PgOutputMessage> afterDetach = receiveThroughInsert(stream, "170", "marker");
+    assertTrue(containsInsert(afterDetach, "5", "before_detach"));
+    assertFalse(containsInsert(afterDetach, "6", "after_detach"));
+
+    // ATTACH then DETACH of the same partition: the row written while it was attached is
+    // published, although the partition is detached again by the commit.
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("BEGIN");
+      stmt.execute("INSERT INTO pt_txn_p3 VALUES (250, 'before_attach_p3')");
+      stmt.execute("ALTER TABLE pt_txn ATTACH PARTITION pt_txn_p3 FOR VALUES FROM (200) TO (300)");
+      stmt.execute("INSERT INTO pt_txn VALUES (260, 'attached_p3')");
+      stmt.execute("ALTER TABLE pt_txn DETACH PARTITION pt_txn_p3");
+      stmt.execute("INSERT INTO pt_txn_p3 VALUES (270, 'detached_p3')");
+      stmt.execute("COMMIT");
+      stmt.execute("INSERT INTO pt_txn VALUES (180, 'marker2')");
+    }
+    List<PgOutputMessage> attachDetach = receiveThroughInsert(stream, "180", "marker2");
+    assertFalse(containsInsert(attachDetach, "250", "before_attach_p3"));
+    assertTrue(containsInsert(attachDetach, "260", "attached_p3"));
+    assertFalse(containsInsert(attachDetach, "270", "detached_p3"));
+
+    // DETACH then ATTACH again: only the row written while it was detached is dropped.
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("BEGIN");
+      stmt.execute("INSERT INTO pt_txn VALUES (185, 'before_detach_p2')");
+      stmt.execute("ALTER TABLE pt_txn DETACH PARTITION pt_txn_p2");
+      stmt.execute("INSERT INTO pt_txn_p2 VALUES (186, 'detached_p2')");
+      stmt.execute("ALTER TABLE pt_txn ATTACH PARTITION pt_txn_p2 FOR VALUES FROM (100) TO (200)");
+      stmt.execute("INSERT INTO pt_txn VALUES (187, 'reattached_p2')");
+      stmt.execute("COMMIT");
+      stmt.execute("INSERT INTO pt_txn VALUES (190, 'marker3')");
+    }
+    List<PgOutputMessage> detachAttach = receiveThroughInsert(stream, "190", "marker3");
+    assertTrue(containsInsert(detachAttach, "185", "before_detach_p2"));
+    assertFalse(containsInsert(detachAttach, "186", "detached_p2"));
+    assertTrue(containsInsert(detachAttach, "187", "reattached_p2"));
+
+    stream.close();
+    replConnection.dropReplicationSlot("test_txn_slot");
+    conn.close();
+  }
+
+  // The first partition of a published parent with no partitions. CREATE TABLE ... PARTITION OF
+  // (like ATTACH) sets the parent's relhassubclass after the pg_inherits_parent_index entry that
+  // triggers the refresh, so the refresh must find the partition without it.
+  @Test
+  public void testPartitionedTableFirstPartitionOfEmptyParent() throws Exception {
+    setFlagsForTransactionalDdlPartitionTablesTest();
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_empty (a int primary key, b text) PARTITION BY RANGE (a)");
+      stmt.execute("CREATE PUBLICATION pub_empty FOR TABLE pt_empty");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_empty_slot", YB_OUTPUT_PLUGIN_NAME);
+    PGReplicationStream stream = openStream(conn, "test_empty_slot", "pub_empty", 0);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_empty_p1 PARTITION OF pt_empty FOR VALUES FROM (1) TO (100)");
+      stmt.execute("INSERT INTO pt_empty VALUES (1, 'first_partition')");
+    }
+    List<PgOutputMessage> streamed = receiveThroughInsert(stream, "1", "first_partition");
+    assertEquals(relationMessage("pt_empty_p1", 'c'),
+        relationForInsert(streamed, "1", "first_partition"));
+
+    stream.close();
+    replConnection.dropReplicationSlot("test_empty_slot");
+    conn.close();
+  }
+
+  // DETACH ... CONCURRENTLY: as in PostgreSQL, the partition stops being published once the first
+  // transaction marks the detach pending, before the second one removes it from pg_inherits.
+  @Test
+  public void testPartitionedTableDetachConcurrently() throws Exception {
+    setFlagsForTransactionalDdlPartitionTablesTest();
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_dc (a int primary key, b text) PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE pt_dc_p1 PARTITION OF pt_dc FOR VALUES FROM (1) TO (100)");
+      stmt.execute("CREATE TABLE pt_dc_p2 PARTITION OF pt_dc FOR VALUES FROM (100) TO (200)");
+      stmt.execute("CREATE PUBLICATION pub_dc FOR TABLE pt_dc");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_dc_slot", YB_OUTPUT_PLUGIN_NAME);
+    PGReplicationStream stream = openStream(conn, "test_dc_slot", "pub_dc", 0);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO pt_dc VALUES (5, 'before_detach')");
+    }
+    receiveThroughInsert(stream, "5", "before_detach");
+
+    // An open transaction that has read pt_dc holds the DETACH between its two transactions.
+    AtomicReference<Exception> detachError = new AtomicReference<>();
+    Thread detachThread;
+    try (Connection blocker = getConnectionBuilder().withTServer(0).connect();
+         Statement blockerStmt = blocker.createStatement()) {
+      blockerStmt.execute("BEGIN");
+      blockerStmt.execute("SELECT count(*) FROM pt_dc");
+
+      detachThread = new Thread(() -> {
+        try (Connection detachConn = getConnectionBuilder().withTServer(0).connect();
+             Statement stmt = detachConn.createStatement()) {
+          stmt.execute("ALTER TABLE pt_dc DETACH PARTITION pt_dc_p1 CONCURRENTLY");
+        } catch (Exception e) {
+          detachError.set(e);
+        }
+      });
+      detachThread.start();
+
+      try (Statement stmt = connection.createStatement()) {
+        TestUtils.waitFor(() -> {
+          try (ResultSet rs = stmt.executeQuery("SELECT inhdetachpending FROM pg_inherits "
+              + "WHERE inhrelid = 'pt_dc_p1'::regclass")) {
+            return rs.next() && rs.getBoolean(1);
+          }
+        }, 30000);
+        stmt.execute("INSERT INTO pt_dc_p1 VALUES (7, 'while_pending')");
+      }
+      blockerStmt.execute("COMMIT");
+    }
+    detachThread.join(60000);
+    assertFalse("DETACH ... CONCURRENTLY did not finish", detachThread.isAlive());
+    if (detachError.get() != null) {
+      throw new AssertionError("DETACH ... CONCURRENTLY failed", detachError.get());
+    }
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO pt_dc_p1 VALUES (8, 'after_detach')");
+      stmt.execute("INSERT INTO pt_dc VALUES (150, 'marker')");
+    }
+    List<PgOutputMessage> afterDetach = receiveThroughInsert(stream, "150", "marker");
+    assertFalse(containsInsert(afterDetach, "7", "while_pending"));
+    assertFalse(containsInsert(afterDetach, "8", "after_detach"));
+
+    stream.close();
+    replConnection.dropReplicationSlot("test_dc_slot");
     conn.close();
   }
 

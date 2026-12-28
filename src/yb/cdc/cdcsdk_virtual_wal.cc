@@ -319,7 +319,8 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     pg_database_oid_ = VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id));
     pg_class_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgClassTableOid);
     pg_publication_rel_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgPublicationRelOid);
-    pg_inherits_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgInheritsOid);
+    pg_inherits_parent_index_table_id_ =
+        GetPgsqlTableId(pg_database_oid_, kPgInheritsParentIndexOid);
     pg_replication_origin_table_id_ = GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid);
     pg_publication_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgPublicationOid);
     table_list.emplace(pg_class_table_id_);
@@ -336,17 +337,19 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
       table_list.emplace(pg_publication_rel_prpubid_index_table_id_);
     }
 
-    // Poll pg_inherits only for non-ALL-TABLES streams created with it, from a new walsender.
+    // Poll pg_inherits_parent_index only for non-ALL-TABLES streams created with it, from a new
+    // walsender.
     if (parent_partition_table_oids_known_ && !pub_all_tables_) {
       const auto stream_table_ids = stream->GetTableIds();
-      poll_pg_inherits_ =
-          std::ranges::find(stream_table_ids, pg_inherits_table_id_) != stream_table_ids.end();
-      if (poll_pg_inherits_) {
-        table_list.emplace(pg_inherits_table_id_);
+      poll_pg_inherits_parent_index_ =
+          std::ranges::find(stream_table_ids, pg_inherits_parent_index_table_id_) !=
+          stream_table_ids.end();
+      if (poll_pg_inherits_parent_index_) {
+        table_list.emplace(pg_inherits_parent_index_table_id_);
       } else {
         LOG_WITH_PREFIX(INFO)
-            << "pg_inherits is not in stream metadata; partition ATTACH/DETACH will not "
-            << "be detected for this stream";
+            << "pg_inherits_parent_index is not in stream metadata; partition ATTACH/DETACH will "
+            << "not be detected for this stream";
       }
     }
 
@@ -355,7 +358,7 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
                                 ? ", pg_attribute, pg_namespace, pg_publication_rel_prpubid_index"
                                 : "")
                         << ", pg_publication_rel, pg_replication_origin, pg_publication"
-                        << (poll_pg_inherits_ ? ", pg_inherits" : "")
+                        << (poll_pg_inherits_parent_index_ ? ", pg_inherits_parent_index" : "")
                         << " to the polling list.";
   }
 
@@ -1991,9 +1994,9 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
   std::unordered_set<TableId> tables_to_be_added;
   std::unordered_set<TableId> tables_to_be_removed;
 
-  // Refresh the parent table OIDs so that the pg_inherits filter in DeterminePubRefreshFromMaster
-  // reflects the latest published partitioned tables (e.g. after ALTER PUBLICATION ADD TABLE adds
-  // a new partitioned table).
+  // Refresh the parent table OIDs so that the pg_inherits_parent_index filter in
+  // DeterminePubRefreshFromMasterRecord reflects the latest published partitioned tables (e.g.
+  // after ALTER PUBLICATION ADD TABLE adds a new partitioned table).
   parent_partition_table_oids_ = parent_partition_table_oids;
 
   for (auto table_id : new_tables) {
@@ -2018,10 +2021,12 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
     RETURN_NOT_OK(ValidateTablesToBeAddedPresentInStream(tables_to_be_added, deadline));
     for (auto table_id : tables_to_be_added) {
       // Initialize the tablet_queues_, tablet_id_to_table_id_map_, and tablet_next_req_map_.
-      // On streams that poll pg_inherits, start at refresh HT - 1: earlier WAL is skipped, while
-      // DMLs in the same transaction as the DDL (same commit HT) still ship.
+      // On streams that poll pg_inherits_parent_index, start at refresh HT - 1: earlier WAL is
+      // skipped, while DMLs in the same transaction as the DDL (same commit HT) still ship.
       const uint64_t min_safe_hybrid_time =
-          (poll_pg_inherits_ && last_pub_refresh_time > 0) ? last_pub_refresh_time - 1 : 0;
+          (poll_pg_inherits_parent_index_ && last_pub_refresh_time > 0)
+              ? last_pub_refresh_time - 1
+              : 0;
       auto s = GetTabletListAndCheckpoint(
           table_id, hostport, deadline, /*parent_tablet_id=*/"", min_safe_hybrid_time);
       if (!s.ok()) {
@@ -2064,7 +2069,7 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
           continue;
         }
 
-        if (!poll_pg_inherits_ || last_pub_refresh_time == 0) {
+        if (!poll_pg_inherits_parent_index_ || last_pub_refresh_time == 0) {
           EraseTabletPollingState(tablet);
           continue;
         }
@@ -2193,8 +2198,8 @@ std::vector<TabletId> CDCSDKVirtualWAL::GetTabletIdsFromVirtualWAL() {
 
 bool CDCSDKVirtualWAL::IsCatalogTableEligibleForCDC(const TableId& table_id) const {
   return table_id == pg_class_table_id_ || table_id == pg_publication_rel_table_id_ ||
-         table_id == pg_inherits_table_id_ || table_id == pg_replication_origin_table_id_ ||
-         table_id == pg_publication_table_id_ ||
+         table_id == pg_inherits_parent_index_table_id_ ||
+         table_id == pg_replication_origin_table_id_ || table_id == pg_publication_table_id_ ||
          (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
           std::ranges::any_of(kTxnDdlCatalogTableOids, [&](uint32_t table_oid) {
             return table_id == GetPgsqlTableId(pg_database_oid_, table_oid);
@@ -2285,76 +2290,38 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
     }
 
     return PubRefreshTrigger::kPublicationTableChanged;
-  } else if (table_id == pg_inherits_table_id_) {
+  } else if (table_id == pg_inherits_parent_index_table_id_) {
     // Skip for FOR ALL TABLES (ATTACH/DETACH don't change its tables; new partitions come in
     // through pg_class) and for old walsenders (keep previous behavior).
     if (pub_all_tables_ || !parent_partition_table_oids_known_) {
       return PubRefreshTrigger::kNone;
     }
 
-    // DETACH PARTITION CONCURRENTLY's first transaction only UPDATEs inhdetachpending. The
-    // walsender's refresh runs without an active snapshot, so find_inheritance_children still
-    // returns the partition until the second transaction DELETEs the row.
+    // A catalog UPDATE rewrites the index entry as a DELETE and an INSERT, so the entry only ever
+    // shows up as one of the two. The DELETE carries the key columns on the old tuple; inhparent is
+    // the index key, so it is present for both. The child is only in the encoded ybidxbasectid,
+    // and isn't needed: parent_partition_table_oids_ covers every level of the published tree.
     const auto op = record->row_message().op();
     const bool is_delete = op == RowMessage_Op_DELETE;
-    const bool is_insert = op == RowMessage_Op_INSERT;
-    if (!is_insert && !is_delete) {
+    if (!is_delete && op != RowMessage_Op_INSERT) {
       return PubRefreshTrigger::kNone;
     }
-
-    // INSERT carries values on the new tuple. DELETE ships only key columns on the old tuple.
-    auto inhrelid = GetPgCatalogUint32Column(
-        record->row_message(), "inhrelid", !is_delete /* use_new_tuple */);
     auto inhparent = GetPgCatalogUint32Column(
         record->row_message(), "inhparent", !is_delete /* use_new_tuple */);
 
-    if (is_delete) {
-      if (!inhrelid) {
-        LOG_WITH_PREFIX(INFO)
-            << "Partition hierarchy change detected in pg_inherits (DETACH) "
-            << "but inhrelid was missing; triggering a publication refresh"
-            << ", record commit_time: " << record_info.first->GetCommitTime();
-        return PubRefreshTrigger::kPartitionHierarchyChanged;
-      }
-      // Computed parent set (possibly empty): only refresh if this child is a published parent or
-      // a polled leaf.
-      const bool detached_tracked_parent = parent_partition_table_oids_.contains(*inhrelid);
-      const bool detached_polled_leaf =
-          GetPublishedTableIdForOid(*inhrelid).has_value();
-      if (!detached_tracked_parent && !detached_polled_leaf) {
-        VLOG_WITH_PREFIX(1) << "Ignoring pg_inherits DETACH for inhrelid: " << *inhrelid
-                            << " (not a published parent or polled leaf)";
-        return PubRefreshTrigger::kNone;
-      }
-      LOG_WITH_PREFIX(INFO) << "Partition hierarchy change detected in pg_inherits (DETACH)"
-                            << ", will trigger a publication refresh"
-                            << ", record commit_time: " << record_info.first->GetCommitTime()
-                            << ", inhrelid: " << *inhrelid;
-      return PubRefreshTrigger::kPartitionHierarchyChanged;
-    }
-
-    // Missing value columns: fail open and refresh rather than drop an ATTACH.
-    if (!inhrelid || !inhparent) {
-      LOG_WITH_PREFIX(INFO)
-          << "Partition hierarchy change detected in pg_inherits (ATTACH/CREATE) "
-          << "but inhrelid/inhparent was missing; triggering a publication refresh"
-          << ", record commit_time: " << record_info.first->GetCommitTime();
-      return PubRefreshTrigger::kPartitionHierarchyChanged;
-    }
-
-    // Only trigger a publication refresh if the parent table is one of the published partitioned
-    // tables.
-    if (!parent_partition_table_oids_.contains(*inhparent)) {
-      VLOG_WITH_PREFIX(1) << "Ignoring pg_inherits change for inhparent: " << *inhparent
-                          << ", inhrelid: " << *inhrelid << " (parent not in publication)";
+    // Missing column: fail open and refresh rather than drop an ATTACH/DETACH.
+    if (inhparent && !parent_partition_table_oids_.contains(*inhparent)) {
+      VLOG_WITH_PREFIX(1) << "Ignoring pg_inherits_parent_index change for inhparent: "
+                          << *inhparent << " (parent not in publication)";
       return PubRefreshTrigger::kNone;
     }
 
-    LOG_WITH_PREFIX(INFO) << "Partition hierarchy change detected in pg_inherits (ATTACH/CREATE)"
-                          << ", will trigger a publication refresh"
+    LOG_WITH_PREFIX(INFO) << "Partition hierarchy change detected in pg_inherits_parent_index ("
+                          << (is_delete ? "DETACH" : "ATTACH/CREATE")
+                          << "), will trigger a publication refresh"
                           << ", record commit_time: " << record_info.first->GetCommitTime()
-                          << ", inhrelid: " << *inhrelid
-                          << ", inhparent: " << *inhparent;
+                          << ", inhparent: "
+                          << (inhparent ? std::to_string(*inhparent) : "<missing>");
     return PubRefreshTrigger::kPartitionHierarchyChanged;
   } else if (table_id == pg_replication_origin_table_id_) {
     if (record->row_message().op() != RowMessage_Op_INSERT &&
@@ -2382,8 +2349,8 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
   }
 
   // We should only receive records corresponding to pg_class, pg_attribute and pg_namespace (when
-  // detecting DDL from catalog DML), pg_publication_rel, pg_inherits, pg_replication_origin and
-  // pg_publication
+  // detecting DDL from catalog DML), pg_publication_rel, pg_inherits_parent_index,
+  // pg_replication_origin and pg_publication
   // tables. Only possibility of reaching here is when a DDL record is sent from sys catalog tablet,
   // for ex: when a new slot is created, the existing slot sees the CHANGE_METADATA_OP used for
   // setting retention barriers and sends a DDL record.
@@ -2396,7 +2363,7 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
       << " pg_publication_rel_table_id_ = " << pg_publication_rel_table_id_
       << " pg_publication_rel_prpubid_index_table_id_ = "
       << pg_publication_rel_prpubid_index_table_id_
-      << " pg_inherits_table_id_ = " << pg_inherits_table_id_
+      << " pg_inherits_parent_index_table_id_ = " << pg_inherits_parent_index_table_id_
       << " pg_replication_origin_table_id_ = " << pg_replication_origin_table_id_
       << " pg_publication_table_id_ = " << pg_publication_table_id_;
   return PubRefreshTrigger::kNone;

@@ -124,7 +124,9 @@
 #include "replication/walsender_private.h"
 #include "replication/yb_virtual_wal_client.h"
 #include "utils/catcache.h"
+#include "utils/yb_inheritscache.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
+#include "yb/yql/pggate/ybc_gflags.h"
 
 /*
  * Each transaction has an 8MB limit for invalidation messages distributed from
@@ -2723,14 +2725,21 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 
 				case YB_REORDER_BUFFER_CHANGE_PUBLICATION_INVALIDATION:
 					/*
-					 * An explicit ALTER PUBLICATION took effect at this point
-					 * of the transaction. Flushing these catalog caches and
-					 * invalidating every relation sync entry makes the output
-					 * plugin rebuild its publication info on the next change,
-					 * under that change's historical read context.
+					 * An explicit ALTER PUBLICATION or partition ATTACH/DETACH
+					 * took effect at this point of the transaction. Flushing
+					 * these catalog caches and invalidating every relation
+					 * sync entry makes the output plugin rebuild its
+					 * publication info on the next change, under that change's
+					 * historical read context. pg_class (relispartition) and
+					 * the pg_inherits cache give a partition's ancestors.
 					 */
 					CatalogCacheFlushCatalog(PublicationRelationId);
 					CatalogCacheFlushCatalog(PublicationRelRelationId);
+					if (*YBCGetGFlags()->ysql_yb_enable_cdc_dynamic_partition_tables)
+					{
+						CatalogCacheFlushCatalog(RelationRelationId);
+						YbPgInheritsCacheInvalidate(InvalidOid);
+					}
 					CallRelSyncCallbacks(InvalidOid);
 					break;
 			}

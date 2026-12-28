@@ -681,7 +681,7 @@ std::string CDCStreamInfosAsString(const std::vector<CDCStreamInfoPointer>& cdc_
 
 bool IsCatalogTableEligibleForCDC(uint32_t table_oid) {
   return table_oid == kPgClassTableOid || table_oid == kPgPublicationRelOid ||
-         table_oid == kPgInheritsOid ||
+         table_oid == kPgInheritsParentIndexOid ||
          table_oid == kPgReplicationOriginOid || table_oid == kPgPublicationOid ||
          (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
           std::ranges::find(kTxnDdlCatalogTableOids, table_oid) != kTxnDdlCatalogTableOids.end());
@@ -739,11 +739,11 @@ Result<std::vector<TableId>> GetCatalogTableIdsPolledByLogicalReplication(
   return table_ids;
 }
 
-// pg_inherits is added only at stream creation. It stays eligible but is never added to existing
-// streams, since an old VWAL in a rolling upgrade DFATALs on it.
-bool IsPgInheritsCatalogTable(const TableInfo::ReadLock& lock, const TableId& table_id) {
+// pg_inherits_parent_index is added only at stream creation. It stays eligible but is never added
+// to existing streams, since an old VWAL in a rolling upgrade DFATALs on it.
+bool IsPgInheritsParentIndexCatalogTable(const TableInfo::ReadLock& lock, const TableId& table_id) {
   auto pg_oid = lock->GetPgTableOid(table_id);
-  return pg_oid.ok() && *pg_oid == kPgInheritsOid;
+  return pg_oid.ok() && *pg_oid == kPgInheritsParentIndexOid;
 }
 
 ReplicationSlotName MakeGrpcSlotName(const xrepl::StreamId& stream_id) {
@@ -1386,18 +1386,20 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
     auto catalog_table_ids =
         VERIFY_RESULT(GetCatalogTableIdsPolledByLogicalReplication(namespace_id));
     table_ids.insert(table_ids.end(), catalog_table_ids.begin(), catalog_table_ids.end());
-    // pg_inherits is added only here, at creation, so the preview flag never changes the
-    // membership of existing streams.
+    // pg_inherits_parent_index is added only here, at creation, so the preview flag never changes
+    // the membership of existing streams.
     if (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables) {
       auto database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id));
-      table_ids.push_back(GetPgsqlTableId(database_oid, kPgInheritsOid));
+      table_ids.push_back(GetPgsqlTableId(database_oid, kPgInheritsParentIndexOid));
     }
     VLOG_WITH_FUNC(1) << "Added the catalog tables pg_class"
                       << (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl
                               ? ", pg_attribute, pg_namespace, pg_publication_rel_prpubid_index"
                               : "")
                       << ", pg_publication_rel"
-                      << (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables ? ", pg_inherits" : "")
+                      << (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables
+                              ? ", pg_inherits_parent_index"
+                              : "")
                       << ", pg_replication_origin and pg_publication to the stream metadata "
                       << "tables list.";
   }
@@ -2790,7 +2792,7 @@ bool CatalogManager::CanUnprocessedTableBePartOfCDCSDKStream(
           table, table_lock, /*check_schema=*/true,
           stream_info->IsTablesWithoutPrimaryKeyAllowed(),
           stream_info->DetectPublicationChangesImplicitly()) ||
-      IsPgInheritsCatalogTable(table_lock, table->id())) {
+      IsPgInheritsParentIndexCatalogTable(table_lock, table->id())) {
     return false;
   }
 
@@ -2908,7 +2910,7 @@ void CatalogManager::FindAllTablesMissingInCDCSDKStream(
   // unqualified table list, we add the table id to 'cdcsdk_unprocessed_tables'.
   for (const auto& table_info : eligible_tables_info) {
     auto ltm = table_info->LockForRead();
-    if (IsPgInheritsCatalogTable(ltm, table_info->id())) {
+    if (IsPgInheritsParentIndexCatalogTable(ltm, table_info->id())) {
       continue;
     }
     if (!stream_qualified_table_ids.contains(table_info->id()) &&

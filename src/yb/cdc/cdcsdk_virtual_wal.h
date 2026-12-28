@@ -249,7 +249,8 @@ class CDCSDKVirtualWAL {
     kTableRewritten,
     kTableDropped,
     kReplicationOriginChanged,
-    // A pg_inherits row added or removed under a published partitioned table (ATTACH / DETACH).
+    // A pg_inherits_parent_index entry added or removed under a published partitioned table
+    // (ATTACH / DETACH / CREATE TABLE ... PARTITION OF).
     kPartitionHierarchyChanged,
   };
 
@@ -440,9 +441,11 @@ class CDCSDKVirtualWAL {
   // The table ID of pg_publication catalog table for the database on which virtual WAL is polling.
   TableId pg_publication_table_id_;
 
-  // The table ID of pg_inherits catalog table for the database on which virtual WAL is polling.
-  // Used to detect partition attach/detach operations.
-  TableId pg_inherits_table_id_;
+  // The table ID of pg_inherits_parent_index for the database on which virtual WAL is polling. Used
+  // to detect partition attach/detach. The index entry, not the pg_inherits row, is the trigger:
+  // it is written after the row (on insert and delete) and the walsender finds children through
+  // it, so a catalog read at its record_time is consistent.
+  TableId pg_inherits_parent_index_table_id_;
 
   // Published partitioned tables; only ATTACH/DETACH under these triggers a publication refresh.
   std::unordered_set<uint32_t> parent_partition_table_oids_;
@@ -452,7 +455,7 @@ class CDCSDKVirtualWAL {
   bool parent_partition_table_oids_known_ = false;
 
   // Stream tracks ATTACH/DETACH (flag on, not FOR ALL TABLES); other streams keep old behavior.
-  bool poll_pg_inherits_ = false;
+  bool poll_pg_inherits_parent_index_ = false;
 
   // The PG database OID for the namespace on which this virtual WAL is polling.
   uint32_t pg_database_oid_ = 0;

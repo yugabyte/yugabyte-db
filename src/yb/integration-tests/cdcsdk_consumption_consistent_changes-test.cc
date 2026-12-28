@@ -8564,7 +8564,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALPubRefreshCutsResponseOnA
 // A table dropped from and re-added to the publication before its tablet drains must resume:
 // rows committed while it was out are skipped, rows after the re-add (already fetched into the
 // tablet queue while it was parked) still ship. Parking applies only to streams that poll
-// pg_inherits, so the stream is created with the partition flag on.
+// pg_inherits_parent_index, so the stream is created with the partition flag on.
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALTableReaddedBeforeTabletDrains) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = true;
