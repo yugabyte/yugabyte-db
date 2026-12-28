@@ -31,7 +31,6 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 
 @Slf4j
@@ -273,10 +272,10 @@ public class InstallNodeAgent extends NodeTaskBase {
     if (config.getBoolean(CommonUtils.FIPS_ENABLED)) {
       sb.append(" --fips_enabled");
     }
-    List<String> tlsCiphers = NodeAgentClient.getAllowedTlsCiphers(confGetter);
-    if (CollectionUtils.isNotEmpty(tlsCiphers)) {
-      sb.append(" --tls_cipher_suites ").append(String.join(",", tlsCiphers));
-    }
+    // Sent even when empty: without the flag, a reinstall keeps the list saved on the node.
+    sb.append(" --tls_cipher_suites '")
+        .append(String.join(",", NodeAgentClient.getAllowedTlsCiphers(confGetter)))
+        .append("'");
     command = getCommand("/bin/bash", "-c", sb.toString());
     log.debug("Running node agent installation command: {}", command);
 

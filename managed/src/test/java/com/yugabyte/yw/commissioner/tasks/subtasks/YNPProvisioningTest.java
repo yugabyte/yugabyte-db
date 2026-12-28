@@ -480,13 +480,16 @@ public class YNPProvisioningTest extends FakeDBApplication {
             .nodeAgentHome(Paths.get("/tmp/node-agent"))
             .provider(provider)
             .build();
-    // Unset or empty leaves the field out, for the node agent's default suites.
-    assertFalse(
-        ynpConfigGenerator.generateConfig(params).get("ynp").has("node_agent_tls_cipher_suites"));
+    // Empty is sent too, so a re-provision resets the list saved on the node to the default.
     when(confGetter.getGlobalConf(GlobalConfKeys.nodeAgentServerAllowedTlsCiphers))
         .thenReturn(List.of());
-    assertFalse(
-        ynpConfigGenerator.generateConfig(params).get("ynp").has("node_agent_tls_cipher_suites"));
+    assertEquals(
+        "",
+        ynpConfigGenerator
+            .generateConfig(params)
+            .get("ynp")
+            .get("node_agent_tls_cipher_suites")
+            .asText());
 
     when(confGetter.getGlobalConf(GlobalConfKeys.nodeAgentServerAllowedTlsCiphers))
         .thenReturn(

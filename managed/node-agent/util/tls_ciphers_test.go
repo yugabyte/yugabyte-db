@@ -4,12 +4,19 @@ package util
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/fips140"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"math/big"
 	"net"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -75,11 +82,50 @@ func TestServerTLSCipherSuites(t *testing.T) {
 		t.Fatalf("Expected %s, found %v", gcmSuite, got)
 	}
 
-	// A bad manual edit falls back to the default rather than refusing every handshake.
-	config.Update(NodeAgentTLSCipherSuitesKey, []string{"TLS_FOO"})
-	if got := ServerTLSCipherSuites(ctx, config); !slices.Equal(got, DefaultTLSCipherSuites()) {
-		t.Fatalf("Expected the default suites for an invalid value, found %v", got)
+	// An invalid name is dropped and the valid ones are kept.
+	config.Update(NodeAgentTLSCipherSuitesKey, []string{"TLS_FOO", gcmSuite})
+	if got := ServerTLSCipherSuites(ctx, config); !slices.Equal(got, want) {
+		t.Fatalf("Expected %v, found %v", want, got)
 	}
+	if got := ConfiguredTLSCipherSuites(config); !slices.Equal(got, []string{gcmSuite}) {
+		t.Fatalf("Expected %s, found %v", gcmSuite, got)
+	}
+}
+
+// fipsTLS12Suites must be exactly the TLS 1.2 suites Go negotiates in FIPS mode.
+func TestFipsTLS12Suites(t *testing.T) {
+	if !fips140.Enabled() {
+		t.Skip("Needs GODEBUG=fips140=on")
+	}
+	private, public := GetPublicAndPrivateKey()
+	rsaCert, err := tls.X509KeyPair(public, private)
+	if err != nil {
+		t.Fatalf("Failed to load the test cert - %s", err.Error())
+	}
+	server := &tls.Config{Certificates: []tls.Certificate{rsaCert, ecdsaTestCert(t)}}
+	for _, suite := range tls.CipherSuites() {
+		if !slices.Contains(suite.SupportedVersions, tls.VersionTLS12) {
+			continue
+		}
+		works := handshake(t, server, suite.ID) == nil
+		if works != slices.Contains(fipsTLS12Suites, suite.ID) {
+			t.Errorf("%s: handshake works %t, in fipsTLS12Suites %t", suite.Name, works, !works)
+		}
+	}
+}
+
+func ecdsaTestCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
 // The suites are saved as a YAML list in the config file, and read back as one.

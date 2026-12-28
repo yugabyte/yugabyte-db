@@ -2,8 +2,6 @@
 
 package com.yugabyte.yw.common;
 
-import static play.mvc.Http.Status.BAD_REQUEST;
-
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.google.api.client.util.Throwables;
 import com.google.common.annotations.VisibleForTesting;
@@ -29,6 +27,7 @@ import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.NodeAgent.State;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeExporterSystemdLevel;
 import com.yugabyte.yw.models.helpers.YBAError;
 import com.yugabyte.yw.nodeagent.AbortTaskRequest;
@@ -1214,30 +1213,17 @@ public class NodeAgentClient {
 
   /**
    * Returns the TLS cipher suites node agents must accept, from {@code
-   * yb.node_agent.server.tls_cipher_suites}, trimmed and without blanks or duplicates, in the form
-   * node agents report in {@code ServerInfo.tlsCipherSuites}. Empty means the default.
+   * yb.node_agent.server.tls_cipher_suites}, trimmed and without blanks or duplicates. Empty means
+   * the default.
    */
   public static List<String> getAllowedTlsCiphers(RuntimeConfGetter confGetter) {
     List<String> ciphers =
         confGetter.getGlobalConf(GlobalConfKeys.nodeAgentServerAllowedTlsCiphers);
     if (CollectionUtils.isEmpty(ciphers)) {
-      return ciphers;
+      return List.of();
     }
-    return ciphers.stream()
-        .map(String::trim)
-        .filter(StringUtils::isNotEmpty)
-        .distinct()
-        .peek(
-            cipher -> {
-              if (!NodeAgentAllowedTlsCiphersValidator.SUPPORTED_CIPHERS.contains(cipher)) {
-                String errMsg =
-                    String.format(
-                        "Unsupported TLS cipher suite %s. Supported ciphers: %s",
-                        ciphers, NodeAgentAllowedTlsCiphersValidator.SUPPORTED_CIPHERS);
-                throw new PlatformServiceException(BAD_REQUEST, errMsg);
-              }
-            })
-        .collect(Collectors.toList());
+    return NodeAgentAllowedTlsCiphersValidator.validate(
+        ciphers, confGetter.getStaticConf().getBoolean(CommonUtils.FIPS_ENABLED));
   }
 
   /**

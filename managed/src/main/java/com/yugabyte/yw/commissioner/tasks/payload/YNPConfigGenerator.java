@@ -486,11 +486,11 @@ public class YNPConfigGenerator {
     // universe's own flag below when there is one.
     ynpNode.put("is_fips_enabled", confGetter.getStaticConf().getBoolean(CommonUtils.FIPS_ENABLED));
 
-    List<String> tlsCiphers = NodeAgentClient.getAllowedTlsCiphers(confGetter);
-    if (CollectionUtils.isNotEmpty(tlsCiphers)) {
-      // TLS 1.2 cipher suites the node agent accepts from the start, passed to its installer.
-      ynpNode.put("node_agent_tls_cipher_suites", String.join(",", tlsCiphers));
-    }
+    // TLS 1.2 cipher suites the node agent accepts, passed to its installer. Set even when empty,
+    // so a re-provision replaces the list saved on the node.
+    ynpNode.put(
+        "node_agent_tls_cipher_suites",
+        String.join(",", NodeAgentClient.getAllowedTlsCiphers(confGetter)));
     // Propagate the YNP version check flag so the YNP (Go) code respects it uniformly when
     // comparing versions across all provisioning and precheck paths.
     extraNode.put(

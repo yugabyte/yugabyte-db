@@ -16,8 +16,8 @@ import lombok.extern.slf4j.Slf4j;
  * Sends the server settings that YBA owns, such as {@code yb.node_agent.server.tls_cipher_suites},
  * to the node agent on a node. The node agent saves them and applies them when it restarts, so this
  * runs before the node agent upgrade, which restarts it. Sending the same settings again changes
- * nothing, so the task can be retried. A node agent from before the settings has no RPC for them
- * and is skipped: it gets them from the next upgrade.
+ * nothing, so the task can be retried. An outdated node agent is upgraded first, so that it has the
+ * RPC; the poller has usually upgraded it already.
  */
 @Slf4j
 public class UpdateNodeAgentServerConfig extends NodeTaskBase {

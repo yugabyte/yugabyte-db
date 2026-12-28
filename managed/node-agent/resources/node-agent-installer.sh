@@ -19,6 +19,7 @@ SKIP_VERIFY_CERT=""
 # Yugabyte Anywhere is FIPS enabled, so node agent runs in FIPS mode.
 FIPS_ENABLED="false"
 TLS_CIPHER_SUITES=""
+TLS_CIPHER_SUITES_SET=""
 #Disable node to Yugabyte Anywhere connection.
 DISABLE_EGRESS="false"
 SILENT_INSTALL="false"
@@ -658,7 +659,8 @@ main() {
     if [ "$FIPS_ENABLED" = "true" ]; then
       NODE_AGENT_CONFIG_ARGS+=(--fips_enabled)
     fi
-    if [ -n "$TLS_CIPHER_SUITES" ]; then
+    # Detect if the certs are passed explicitly to override existing config.
+    if [ -n "$TLS_CIPHER_SUITES_SET" ]; then
       NODE_AGENT_CONFIG_ARGS+=(--tls_cipher_suites "$TLS_CIPHER_SUITES")
     fi
     node-agent node configure "${NODE_AGENT_CONFIG_ARGS[@]}"
@@ -725,7 +727,12 @@ while [[ $# -gt 0 ]]; do
     ;;
     --tls_cipher_suites)
       TLS_CIPHER_SUITES="$2"
+      TLS_CIPHER_SUITES_SET="true"
       shift
+    ;;
+    --tls_cipher_suites=*)
+      TLS_CIPHER_SUITES="${1#*=}"
+      TLS_CIPHER_SUITES_SET="true"
     ;;
     --disable_egress)
       DISABLE_EGRESS="true"
