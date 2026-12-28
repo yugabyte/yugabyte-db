@@ -2429,7 +2429,7 @@ def test_the_age_of_an_object_is_read_with_the_clouds_own_cli(
 
     def fake_run(cmd: List[str], **kwargs: Any) -> Any:
         commands.append(cmd)
-        return types.SimpleNamespace(returncode=0, stdout=described)
+        return types.SimpleNamespace(returncode=0, stdout=described, stderr='')
 
     monkeypatch.setattr(rts.subprocess, 'run', fake_run)
     described_time_sec = calendar.timegm((2026, 12, 1, 17, 46, 34))
@@ -2444,7 +2444,8 @@ def test_an_object_that_cannot_be_described_has_no_age(
         monkeypatch: pytest.MonkeyPatch, returncode: int, described: str) -> None:
     monkeypatch.setattr(
         rts.subprocess, 'run',
-        lambda cmd, **kwargs: types.SimpleNamespace(returncode=returncode, stdout=described))
+        lambda cmd, **kwargs: types.SimpleNamespace(
+            returncode=returncode, stdout=described, stderr=''))
     assert rts.storage_object_age_sec('s3://a-bucket/a/b.tar.gz') is None
 
 
@@ -2930,8 +2931,8 @@ def make_record(**overrides: Any) -> Dict[str, Any]:
     return record
 
 
-def put_in_storage(monkeypatch: pytest.MonkeyPatch, record: Any, archive_exists: bool = True,
-                   ) -> List[str]:
+def put_in_storage(monkeypatch: pytest.MonkeyPatch, record: Any,
+                   archive_age_sec: Optional[float] = 60.0) -> List[str]:
     """Makes record (a dict, or the raw text; None for no record) the object at RECORD_URL. Returns
     the list that the URLs read or looked up are added to."""
     urls: List[str] = []
@@ -2942,10 +2943,10 @@ def put_in_storage(monkeypatch: pytest.MonkeyPatch, record: Any, archive_exists:
 
     def age_sec(url: str) -> Optional[float]:
         urls.append(url)
-        return 60.0 if archive_exists else None
+        return archive_age_sec
 
     monkeypatch.setattr(rts, 'read_storage_object', read)
-    monkeypatch.setattr(rts, 'storage_object_age_sec', age_sec)
+    monkeypatch.setattr(rts, 'get_storage_object_age_sec', age_sec)
     return urls
 
 
@@ -2982,52 +2983,68 @@ def test_recorded_files_are_not_mixed_with_files_on_this_host(tmp_path: Any) -> 
     assert rts.get_thirdparty_env_vars(str(tmp_path), {}) == {}
 
 
-@pytest.mark.parametrize('record, archive_exists, expected_status', [
-    (None, True, 'skip-no-baseline-build'),
-    # Expired before its record.
-    (make_record(), False, 'skip-no-baseline-build'),
-    ('not json', True, 'skip-bad-baseline-record'),
-    ('[]', True, 'skip-bad-baseline-record'),
-    ('{}', True, 'skip-bad-baseline-record'),
-    (make_record(format=2), True, 'skip-bad-baseline-record'),
-    (make_record(archive_url='/local/path'), True, 'skip-bad-baseline-record'),
-    (make_record(archive_url=None), True, 'skip-bad-baseline-record'),
-    (make_record(archive_sha256="a'; rm -rf /"), True, 'skip-bad-baseline-record'),
-    (make_record(archive_sha256='a' * 64 + '\n'), True, 'skip-bad-baseline-record'),
-    (make_record(archive_sha256=None), True, 'skip-bad-baseline-record'),
-    (make_record(files={'mvn_repo': None}), True, 'skip-bad-baseline-record'),
-    (make_record(files=[]), True, 'skip-bad-baseline-record'),
-    (make_record(build_root=None), True, 'skip-wrong-baseline-path'),
-    (make_record(build_root='relative/build/debug-clang17'), True, 'skip-wrong-baseline-path'),
-    (make_record(build_root="/ws/it's/yugabyte-db/build/debug-clang17"), True,
+@pytest.mark.parametrize('record, expected_status', [
+    (None, 'skip-no-baseline-build'),
+    ('not json', 'skip-bad-baseline-record'),
+    ('[]', 'skip-bad-baseline-record'),
+    ('{}', 'skip-bad-baseline-record'),
+    (make_record(format=2), 'skip-bad-baseline-record'),
+    (make_record(archive_url='/local/path'), 'skip-bad-baseline-record'),
+    (make_record(archive_url=None), 'skip-bad-baseline-record'),
+    (make_record(archive_sha256="a'; rm -rf /"), 'skip-bad-baseline-record'),
+    (make_record(archive_sha256='a' * 64 + '\n'), 'skip-bad-baseline-record'),
+    (make_record(archive_sha256=None), 'skip-bad-baseline-record'),
+    (make_record(files={'mvn_repo': None}), 'skip-bad-baseline-record'),
+    (make_record(files=[]), 'skip-bad-baseline-record'),
+    (make_record(build_root=None), 'skip-wrong-baseline-path'),
+    (make_record(build_root='relative/build/debug-clang17'), 'skip-wrong-baseline-path'),
+    (make_record(build_root="/ws/it's/yugabyte-db/build/debug-clang17"),
      'skip-wrong-baseline-path'),
-    (make_record(build_root='/ws/x/../diff-job/yugabyte-db/build/debug-clang17'), True,
+    (make_record(build_root='/ws/x/../diff-job/yugabyte-db/build/debug-clang17'),
      'skip-wrong-baseline-path'),
     # Extracting there would remove a directory that is no source tree.
-    (make_record(build_root='/ws/build/debug-clang17'), True, 'skip-wrong-baseline-path'),
+    (make_record(build_root='/ws/build/debug-clang17'), 'skip-wrong-baseline-path'),
     # The diff's own tree, a tree inside it, and one around it.
-    (make_record(build_root=DIFF_CONF.build_root), True, 'skip-wrong-baseline-path'),
-    (make_record(build_root='/ws/diff-job/yugabyte-db/x/yugabyte-db/build/debug-clang17'), True,
+    (make_record(build_root=DIFF_CONF.build_root), 'skip-wrong-baseline-path'),
+    (make_record(build_root='/ws/diff-job/yugabyte-db/x/yugabyte-db/build/debug-clang17'),
      'skip-wrong-baseline-path'),
 ])
 def test_an_unusable_baseline_build_is_skipped_with_its_reason(
-        monkeypatch: pytest.MonkeyPatch, record: Any, archive_exists: bool,
-        expected_status: str) -> None:
-    put_in_storage(monkeypatch, record, archive_exists)
+        monkeypatch: pytest.MonkeyPatch, record: Any, expected_status: str) -> None:
+    put_in_storage(monkeypatch, record)
     with pytest.raises(rts.BaselineSkipped) as skipped:
         rts.make_baseline_conf_from_record(RECORD_URL, DIFF_CONF)
     assert skipped.value.status == expected_status
 
 
-def test_a_record_that_cannot_be_read_is_not_a_build_that_is_not_ready(
-        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+@pytest.mark.parametrize('archive_age_sec, usable', [
+    (None, False),
+    (2 * 24 * 3600, True),
+    # The bucket deletes it at 3 days, maybe before the workers have downloaded it.
+    (3 * 24 * 3600 - 60, False),
+])
+def test_an_archive_has_to_outlive_the_rerun(
+        monkeypatch: pytest.MonkeyPatch, archive_age_sec: Optional[float], usable: bool) -> None:
+    put_in_storage(monkeypatch, make_record(), archive_age_sec)
+    if usable:
+        rts.make_baseline_conf_from_record(RECORD_URL, DIFF_CONF)
+        return
+    with pytest.raises(rts.BaselineSkipped) as skipped:
+        rts.make_baseline_conf_from_record(RECORD_URL, DIFF_CONF)
+    assert skipped.value.status == 'skip-no-baseline-build'
+
+
+@pytest.mark.parametrize('lookup', ['read_storage_object', 'get_storage_object_age_sec'])
+def test_a_baseline_build_that_cannot_be_read_is_not_one_that_is_not_ready(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any, lookup: str) -> None:
     def access_denied(url: str) -> None:
         raise IOError('AccessDenied')
-    monkeypatch.setattr(rts, 'read_storage_object', access_denied)
+    put_in_storage(monkeypatch, make_record())
+    monkeypatch.setattr(rts, lookup, access_denied)
     baseline_conf, _ = rts.plan_baseline_rerun(
         FAILED_TESTS, DIFF_CONF, None, make_plan_args(tmp_path))
     assert baseline_conf is None
-    assert read_status(tmp_path) == 'skip-baseline-record-unreadable'
+    assert read_status(tmp_path) == 'skip-baseline-build-unreadable'
 
 
 def test_a_build_root_that_is_a_symlink_here_is_refused(
@@ -3118,17 +3135,20 @@ def test_a_baseline_tree_on_this_host_is_used_as_before(
     assert urls == []
 
 
+@pytest.mark.parametrize('read', [rts.read_storage_object, rts.get_storage_object_age_sec])
 @pytest.mark.parametrize('url, cli, not_found', [
     # The messages are the CLIs' own.
     ('gs://a-bucket/r.json', 'gcloud',
      'ERROR: (gcloud.storage.cat) The following URLs matched no objects or files:'),
+    ('gs://a-bucket/r.json', 'gcloud',
+     'ERROR: (gcloud.storage.objects.describe) gs://a-bucket/r.json not found: 404.'),
     ('s3://a-bucket/r.json', 'aws',
      'download failed: s3://a-bucket/r.json to - An error occurred (404) when calling the '
      'HeadObject operation: Not Found'),
 ])
-def test_a_storage_object_is_read_with_the_cloud_s_cli(
-        monkeypatch: pytest.MonkeyPatch, tmp_path: Any, url: str, cli: str,
-        not_found: str) -> None:
+def test_a_missing_storage_object_is_told_from_one_that_cannot_be_read(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any, url: str, cli: str, not_found: str,
+        read: Any) -> None:
     cli_path = tmp_path / cli
     monkeypatch.setenv('PATH', '%s:%s' % (tmp_path, os.environ['PATH']))
     cli_path.write_text('#!/bin/sh\necho "args: $*"\n')
@@ -3137,18 +3157,18 @@ def test_a_storage_object_is_read_with_the_cloud_s_cli(
     assert contents is not None and url in contents
 
     cli_path.write_text('#!/bin/sh\necho "%s" >&2; exit 1\n' % not_found)
-    assert rts.read_storage_object(url) is None
+    assert read(url) is None
 
     cli_path.write_text('#!/bin/sh\necho "partial output"; echo "AccessDenied" >&2; exit 1\n')
     with pytest.raises(IOError, match='AccessDenied'):
-        rts.read_storage_object(url)
+        read(url)
+    assert rts.storage_object_age_sec(url) is None
 
     # exec: the kill has to reach the process that holds the pipe.
     cli_path.write_text('#!/bin/sh\nexec sleep 60\n')
     monkeypatch.setattr(rts, 'STORAGE_READ_TIMEOUT_SEC', 0.3)
     with pytest.raises(IOError, match='timed out'):
-        rts.read_storage_object(url)
-    assert rts.storage_object_age_sec(url) is None
+        read(url)
 
 
 @pytest.mark.parametrize('baseline_exit_codes, unrunnable_exit_codes, expected_status', [
@@ -3285,6 +3305,45 @@ def test_giving_up_on_a_build_comes_before_spark_gives_up_on_the_job() -> None:
     assert rts.UNRUNNABLE_BUILD_MAX_TASK_ATTEMPTS < 4
 
 
+def make_thirdparty_script(conf: Any, text: str) -> None:
+    script = os.path.join(conf.yb_src_root, 'build-support', 'find_or_download_thirdparty.sh')
+    os.makedirs(os.path.dirname(script))
+    with open(script, 'w') as script_file:
+        script_file.write('#!/usr/bin/env bash\n' + text)
+    os.chmod(script, 0o755)
+
+
+def test_a_stuck_thirdparty_download_does_not_keep_its_lock(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """The script's own children do the download, and inherit the lock."""
+    monkeypatch.setenv('YB_THIRDPARTY_DIR', str(tmp_path / 'not-installed'))
+    conf = make_archive_conf(tmp_path, 'a' * 64)
+    pid_file = tmp_path / 'child.pid'
+    make_thirdparty_script(conf, 'sleep 60 & echo $! >"%s.tmp"; mv "%s.tmp" "%s"; wait\n' % (
+        (pid_file,) * 3))
+    with pytest.raises(subprocess.TimeoutExpired):
+        rts.install_thirdparty_if_missing(conf, timeout_sec=3)
+    child_pid = int(pid_file.read_text())
+    deadline_sec = time.time() + 10
+    while time.time() < deadline_sec:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    raise AssertionError('the download is still running')
+
+
+def test_a_failed_thirdparty_install_is_reported(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    monkeypatch.setenv('YB_THIRDPARTY_DIR', str(tmp_path / 'not-installed'))
+    conf = make_archive_conf(tmp_path, 'a' * 64)
+    make_thirdparty_script(conf, 'exit 3\n')
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        rts.install_thirdparty_if_missing(conf)
+    assert error.value.returncode == 3
+
+
 @pytest.mark.parametrize('thirdparty_installed', [True, False])
 def test_the_build_is_checked_with_its_thirdparty_in_place(
         monkeypatch: pytest.MonkeyPatch, tmp_path: Any, thirdparty_installed: bool) -> None:
@@ -3294,13 +3353,15 @@ def test_the_build_is_checked_with_its_thirdparty_in_place(
     monkeypatch.setenv('YB_THIRDPARTY_DIR', str(thirdparty_dir))
     conf = make_archive_conf(tmp_path, 'a' * 64)
     commands: List[str] = []
+    if not thirdparty_installed:
+        make_thirdparty_script(conf, 'mkdir "$YB_THIRDPARTY_DIR"\n')
 
     def check_call(cmd: List[str], timeout: Optional[float] = None) -> None:
         # Runs before the timer that ends a test that takes too long, so nothing else limits it.
         assert timeout is not None
+        assert thirdparty_dir.is_dir()
         commands.append(os.path.basename(cmd[0]))
 
     monkeypatch.setattr(rts.subprocess, 'check_call', check_call)
     rts.check_build_runs_here(conf)
-    assert commands == ([] if thirdparty_installed else ['find_or_download_thirdparty.sh']) + [
-        'run-with-timeout']
+    assert commands == ['run-with-timeout']

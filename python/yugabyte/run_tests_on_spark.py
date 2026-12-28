@@ -68,6 +68,7 @@ import random
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -254,11 +255,14 @@ S3_DOWNLOAD_TIMEOUT_SEC = 5 * 60
 
 # The format of the base build record this understands (see make_baseline_conf_from_record).
 BASELINE_RECORD_FORMAT = 1
+# The worker archive of a baseline build is used only while younger than this. The bucket deletes it
+# at 3 days, and workers download it during the re-run phase, which this leaves 4 hours for.
+BASELINE_ARCHIVE_MAX_AGE_SEC = (3 * 24 - 4) * 3600
 # How long to wait for the cloud CLI to read or describe one small object.
 STORAGE_READ_TIMEOUT_SEC = 120
 # What the gcloud and aws CLIs print when the object to read is not there. Anything else, such as
 # access denied, says nothing about whether it is.
-STORAGE_NOT_FOUND_MESSAGES = ('matched no objects', '(404)', '(NoSuchKey)')
+STORAGE_NOT_FOUND_MESSAGES = ('matched no objects', 'not found: 404', '(404)', '(NoSuchKey)')
 
 # How many times Spark gets to run a task whose worker cannot set up or run a build that is checked
 # there (TestConfig.check_build_runs) before the task gives up on its test and reports it as not
@@ -487,8 +491,28 @@ def parse_storage_url(url: str) -> Tuple[str, str, str]:
     return scheme, bucket, object_name
 
 
-def storage_object_age_sec(url: str) -> Optional[float]:
-    """Age of the GCS or S3 object in seconds, or None if it is not there or cannot be described."""
+def run_storage_read_cmd(cmd: List[str], url: str) -> Optional[str]:
+    """
+    The output of a cloud CLI command that reads or describes the object at url, or None if the
+    object is not there. Raises IOError if that cannot be told.
+    """
+    try:
+        result = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding='utf-8', errors='replace', timeout=STORAGE_READ_TIMEOUT_SEC)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise IOError("Could not read %s: %s" % (url, error))
+    if result.returncode == 0:
+        return result.stdout
+    message = result.stderr.strip()
+    if any(not_found in message for not_found in STORAGE_NOT_FOUND_MESSAGES):
+        return None
+    raise IOError("Could not read %s: %s" % (url, message[-500:]))
+
+
+def get_storage_object_age_sec(url: str) -> Optional[float]:
+    """Age of the GCS or S3 object in seconds, or None if it is not there. Raises IOError if that
+    cannot be told."""
     scheme, bucket, object_name = parse_storage_url(url)
     if scheme == 'gs':
         describe_cmd = ['gcloud', 'storage', 'objects', 'describe', url,
@@ -496,16 +520,10 @@ def storage_object_age_sec(url: str) -> Optional[float]:
     else:
         describe_cmd = ['aws', 's3api', 'head-object', '--bucket', bucket, '--key', object_name,
                         '--query', 'LastModified', '--output', 'text']
-    try:
-        result = subprocess.run(
-            describe_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, timeout=STORAGE_READ_TIMEOUT_SEC)
-    except subprocess.TimeoutExpired:
-        logging.warning("Timed out describing %s", url)
+    output = run_storage_read_cmd(describe_cmd, url)
+    if output is None:
         return None
-    created = result.stdout.strip()
-    if result.returncode != 0 or not created:
-        return None
+    created = output.strip()
     try:
         created_at = datetime.fromisoformat(created.replace('Z', '+00:00'))
     except ValueError:
@@ -513,8 +531,17 @@ def storage_object_age_sec(url: str) -> Optional[float]:
             # Version 1 of the aws CLI prints S3's own format: "Tue, 01 Dec 2026 17:46:34 GMT".
             created_at = email.utils.parsedate_to_datetime(created)
         except (TypeError, ValueError):
-            return None
+            raise IOError("Could not tell the age of %s from %r" % (url, created))
     return time.time() - created_at.timestamp()
+
+
+def storage_object_age_sec(url: str) -> Optional[float]:
+    """Age of the GCS or S3 object in seconds, or None if it is not there or cannot be described."""
+    try:
+        return get_storage_object_age_sec(url)
+    except IOError as error:
+        logging.warning("%s", error)
+        return None
 
 
 def storage_copy_cmd(source: str, destination: str) -> List[str]:
@@ -530,21 +557,8 @@ def read_storage_object(url: str) -> Optional[str]:
     be told or the object cannot be read.
     """
     if parse_storage_url(url)[0] == 'gs':
-        read_cmd = ['gcloud', 'storage', 'cat', url]
-    else:
-        read_cmd = storage_copy_cmd(url, '-')
-    try:
-        result = subprocess.run(
-            read_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=STORAGE_READ_TIMEOUT_SEC)
-        if result.returncode == 0:
-            return result.stdout.decode('utf-8')
-    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as error:
-        raise IOError("Could not read %s: %s" % (url, error))
-    message = result.stderr.decode('utf-8', 'replace').strip()
-    if any(not_found in message for not_found in STORAGE_NOT_FOUND_MESSAGES):
-        return None
-    raise IOError("Could not read %s: %s" % (url, message[-500:]))
+        return run_storage_read_cmd(['gcloud', 'storage', 'cat', url], url)
+    return run_storage_read_cmd(storage_copy_cmd(url, '-'), url)
 
 
 def publish_archive_to_storage(conf: yb_dist_tests.TestConfig, prefix: Optional[str]) -> None:
@@ -873,10 +887,20 @@ def join_build_root_with(conf: yb_dist_tests.TestConfig, rel_path: str) -> str:
 # BUILD_ROOT in the environment.
 def install_thirdparty_if_missing(
         conf: yb_dist_tests.TestConfig, timeout_sec: Optional[float] = None) -> None:
-    if not os.path.isdir(os.environ.get('YB_THIRDPARTY_DIR', '')):
-        subprocess.check_call(
-            [os.path.join(conf.yb_src_root, 'build-support', 'find_or_download_thirdparty.sh')],
-            timeout=timeout_sec)
+    if os.path.isdir(os.environ.get('YB_THIRDPARTY_DIR', '')):
+        return
+    cmd = [os.path.join(conf.yb_src_root, 'build-support', 'find_or_download_thirdparty.sh')]
+    # In a session of its own, so that all it started can be killed with it. The download runs below
+    # it and holds the lock that every other install of this thirdparty on the host waits for.
+    process = subprocess.Popen(cmd, start_new_session=True)
+    try:
+        return_code = process.wait(timeout=timeout_sec)
+    except BaseException:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        raise
+    if return_code != 0:
+        raise subprocess.CalledProcessError(return_code, cmd)
 
 
 # Runs on a Spark worker, once conf's tree is in place. Raises if the build does not run here.
@@ -2433,7 +2457,7 @@ def make_baseline_conf_from_record(
         record_text = read_storage_object(record_url)
     except IOError as error:
         # Not the same as a build that is not ready: this one does not go away by itself.
-        raise BaselineSkipped('skip-baseline-record-unreadable', str(error))
+        raise BaselineSkipped('skip-baseline-build-unreadable', str(error))
     if record_text is None:
         raise BaselineSkipped('skip-no-baseline-build', "no record at %s" % record_url)
     try:
@@ -2463,8 +2487,13 @@ def make_baseline_conf_from_record(
         raise BaselineSkipped('skip-wrong-baseline-path', "build root in %s: %s" % (
             record_url, error))
     # The bucket deletes old objects, and the archive is older than its record.
-    if storage_object_age_sec(archive_url) is None:
-        raise BaselineSkipped('skip-no-baseline-build', "no archive at %s" % archive_url)
+    try:
+        archive_age_sec = get_storage_object_age_sec(archive_url)
+    except IOError as error:
+        raise BaselineSkipped('skip-baseline-build-unreadable', str(error))
+    if archive_age_sec is None or archive_age_sec > BASELINE_ARCHIVE_MAX_AGE_SEC:
+        raise BaselineSkipped('skip-no-baseline-build', "no archive at %s, or it is about to be "
+                              "deleted (age: %s sec)" % (archive_url, archive_age_sec))
     conf.archive_storage_url = archive_url
     conf.archive_sha256sum = archive_sha256
     conf.recorded_files = files
