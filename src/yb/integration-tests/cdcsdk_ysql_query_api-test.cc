@@ -257,6 +257,34 @@ TEST_F(CDCSDKYsqlQueryApiTest, TestCallsLeaveNoMemoryContexts) {
   }
 }
 
+// Verify that rebuilding the relation cache, which every call does, frees what the entries held.
+TEST_F(CDCSDKYsqlQueryApiTest, TestCallsDoNotGrowRelationCache) {
+  constexpr auto kWarmupCalls = 10;
+  constexpr auto kCalls = 50;
+  constexpr auto kMaxGrowthPerCall = 50;
+  ASSERT_OK(SetUpWithParams(3, 1, false, true));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE TABLE test_table (id int PRIMARY KEY, name text)"));
+  ASSERT_OK(conn.Fetch(
+      "SELECT * FROM pg_create_logical_replication_slot('test_slot', 'test_decoding')"));
+  ASSERT_OK(conn.Execute("INSERT INTO test_table VALUES (1, 'a')"));
+
+  auto cache_size_after = [&conn](int calls) -> Result<int64_t> {
+    for (int i = 0; i < calls; ++i) {
+      RETURN_NOT_OK(conn.Fetch(
+          "SELECT * FROM pg_logical_slot_peek_changes('test_slot', NULL, NULL)"));
+    }
+    return conn.FetchRow<int64_t>(
+        "SELECT used_bytes FROM pg_backend_memory_contexts WHERE name = 'CacheMemoryContext'");
+  };
+
+  const auto before = ASSERT_RESULT(cache_size_after(kWarmupCalls));
+  const auto after = ASSERT_RESULT(cache_size_after(kCalls));
+  LOG(INFO) << "CacheMemoryContext: " << before << " -> " << after;
+  ASSERT_LE(after - before, kCalls * kMaxGrowthPerCall);
+}
+
 // Verify upto_nchanges limits the number of returned rows.
 TEST_F(CDCSDKYsqlQueryApiTest, TestUptoNchangesLimit) {
   ASSERT_OK(SetUpWithParams(3, 1, false, true));
