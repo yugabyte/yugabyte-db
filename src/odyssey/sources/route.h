@@ -42,6 +42,10 @@ struct od_route {
 
 	od_route_status_t status;
 
+	/* YB: Limit entries of the route's role and database OIDs. */
+	struct yb_conn_limit_entry *yb_role_conn_limit;
+	struct yb_conn_limit_entry *yb_db_conn_limit;
+
 	od_list_t link;
 };
 
@@ -72,6 +76,9 @@ static inline void od_route_init(od_route_t *route, bool extra_route_logging)
 	od_list_init(&route->link);
 	route->wait_bus = NULL;
 	pthread_mutex_init(&route->lock, NULL);
+	/* YB */
+	route->yb_role_conn_limit = NULL;
+	route->yb_db_conn_limit = NULL;
 }
 
 static inline void od_route_free(od_route_t *route)
