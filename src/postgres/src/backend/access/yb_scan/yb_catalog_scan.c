@@ -40,6 +40,7 @@ typedef struct YbDefaultSysScanData
 {
 	YbSysScanBaseData base;
 	YbOpaque	ybscan;
+	ScanKey		index_keys;		/* the scan's own keys, if it uses an index */
 } YbDefaultSysScanData;
 
 typedef struct YbDefaultSysScanData *YbDefaultSysScan;
@@ -287,6 +288,8 @@ ybc_systable_endscan(YbSysScanBaseData *default_scan)
 	YbDefaultSysScan scan = (void *) default_scan;
 
 	ybc_free_ybscan(scan->ybscan);
+	if (scan->index_keys)
+		pfree(scan->index_keys);
 	pfree(scan);
 }
 
@@ -304,6 +307,7 @@ ybc_systable_begin_default_scan(Relation relation,
 								ScanKey keys)
 {
 	Relation	index = NULL;
+	ScanKey		index_keys = NULL;
 
 	/*
 	 * Look up the index to scan with if we can. If the index is the primary key which is part
@@ -328,13 +332,21 @@ ybc_systable_begin_default_scan(Relation relation,
 			 *
 			 * - When selecting using INDEX, the key values are bound to the IndexTable, so index attnum
 			 *   must be used for bindings.
+			 *
+			 * - Convert a copy, which the scan keeps pointing to.  The caller may start another scan
+			 *   with its keys, as SearchCatCacheList() does if an invalidation arrives meanwhile.
 			 */
+			index_keys = palloc_array(ScanKeyData, nkeys);
+			memcpy(index_keys, keys, nkeys * sizeof(ScanKeyData));
 			for (int i = 0; i < nkeys; ++i)
-				keys[i].sk_attno = YbGetIndexAttnum(index, keys[i].sk_attno);
+				index_keys[i].sk_attno = YbGetIndexAttnum(index, keys[i].sk_attno);
+			keys = index_keys;
 		}
 	}
 
 	YbDefaultSysScan scan = palloc0(sizeof(YbDefaultSysScanData));
+
+	scan->index_keys = index_keys;
 
 	/*
 	 * In case of an index scan here, it would do a full scan and use local
