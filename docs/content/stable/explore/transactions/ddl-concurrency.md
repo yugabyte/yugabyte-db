@@ -115,12 +115,7 @@ Other recommendations:
 
 ### Deadlocks
 
-If two transactions each hold a lock that the other needs, YugabyteDB detects the deadlock and aborts one of them. Roll back the aborted transaction and retry it.
-
-The error depends on the locks involved:
-
-- Only table-level locks: the message includes `aborted due to a deadlock`, with SQLSTATE `XX000`. Check the message as well as the code, because `XX000` is also used for other internal errors.
-- Any other combination, such as row locks, or a row lock and a table-level lock: the message is `deadlock detected`, with SQLSTATE `40P01`.
+If two transactions each hold a lock that the other needs, YugabyteDB aborts one of them. With a short `lock_timeout`, a schema change usually fails with the lock timeout error first. In both cases, roll back the whole transaction and retry it. See [Client-side retry](../../../develop/learn/transactions/transactions-retries-ysql/#client-side-retry).
 
 ### See what is waiting
 

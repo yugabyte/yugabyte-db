@@ -50,7 +50,7 @@ Most transaction errors that happen due to conflicts and deadlocks can be restar
 {{<warning title="Scenarios where retries should be avoided">}}
 Retries should only be performed when they are deemed safe, and should be avoided in the following situations:
 
-- For unfamiliar errors, such as internal errors, to prevent potential data corruption.
+- For unfamiliar errors, such as internal errors, to prevent potential data corruption. The exception is the table-level lock deadlock described in [40P01](#40p01-deadlock-detected).
 - For commit or auto-commit statements, as it's unclear whether the failure occurred before or after the commit.
 {{</warning>}}
 
@@ -108,7 +108,21 @@ and they fail with the following error:
 ERROR:  deadlock detected (...)
 ```
 
-Retries to handle this error are similar to serialization errors (40001).
+Retries to handle this error are similar to serialization errors (40001). Roll back the whole transaction. Rolling back to a savepoint isn't enough after a deadlock.
+
+In v2026.2, a deadlock that involves only [table-level locks](../../../../architecture/transactions/concurrency-control/#table-level-locks) returns SQLSTATE `XX000`, with a message that includes `aborted due to a deadlock`. You can retry this error in the same way. To avoid it, set a short `lock_timeout`, so that the statement fails with [55P03](#55p03-lock-timeout) instead.
+
+##### 55P03 - Lock timeout
+
+This error occurs when a statement waits for a lock longer than `lock_timeout`:
+
+```output
+ERROR:  canceling statement due to lock timeout
+```
+
+Roll back and retry the transaction.
+
+For [schema changes](../../../../explore/transactions/ddl-concurrency/), wait longer between retries than you would for row conflicts: start at a few seconds and double the wait each time. If the retries keep failing, look for a long-running transaction or an index build on the same table. Index builds appear in the `pg_stat_progress_create_index` view.
 
 ## Savepoints
 
