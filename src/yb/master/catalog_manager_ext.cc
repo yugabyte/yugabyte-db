@@ -3546,7 +3546,7 @@ void CatalogManager::CleanupHiddenTables(
   // OID. When the master adds the new table to a CDCSDK stream, the new table gets the replica
   // identity that the stream has for the old table (GetReplicaIdentityForNewTableOfStream()), so
   // the old table must not be deleted before that. Until then, keep it HIDDEN, which a new master
-  // leader also loads. Computed only once a table has expired, so that most passes take no lock.
+  // leader also loads.
   std::optional<std::unordered_map<NamespaceId, std::unordered_set<uint32_t>>> unprocessed_oids;
   auto replacement_not_in_streams = [this, &unprocessed_oids](const TableInfo& table) {
     if (!unprocessed_oids) {
