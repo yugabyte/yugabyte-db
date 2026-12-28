@@ -1850,8 +1850,15 @@ InitPostgresImpl(const char *in_dbname, Oid dboid,
 	if (MyProcPort != NULL)
 		process_startup_options(MyProcPort, am_superuser);
 
-	/* Process pg_db_role_setting options */
-	process_settings(MyDatabaseId, GetSessionUserId());
+	/*
+	 * YB: An auth passthrough control backend authenticates clients of any role
+	 * and database, and applies each client's settings on top of its own (see
+	 * YbAuthPassthroughSetupGUCAndReport()).  With the settings of its own role
+	 * and database, it would report those to clients that don't override them.
+	 */
+	if (!YbIsAuthPassthroughControlBackend())
+		/* Process pg_db_role_setting options */
+		process_settings(MyDatabaseId, GetSessionUserId());
 
 	/* Apply PostAuthDelay as soon as we've read all options */
 	if (PostAuthDelay > 0)

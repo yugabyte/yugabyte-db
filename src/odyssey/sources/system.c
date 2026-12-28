@@ -326,8 +326,9 @@ static inline void od_system_server(void *arg)
 
 		/* set network options */
 		machine_set_nodelay(client_io, instance->config.nodelay);
+		bool yb_keepalive_set = false;
 		if (instance->config.keepalive > 0)
-			machine_set_keepalive(
+			yb_keepalive_set = !machine_set_keepalive(
 				client_io, 1, instance->config.keepalive,
 				instance->config.keepalive_keep_interval,
 				instance->config.keepalive_probes,
@@ -385,7 +386,8 @@ static inline void od_system_server(void *arg)
 		client->time_accept = 0;
 		client->notify_io = notify_io;
 		client->time_accept = machine_time_us();
-		yb_client_init_tcp_settings(client, &instance->config);
+		if (yb_keepalive_set)
+			yb_client_init_tcp_settings(client, &instance->config);
 
 		/* create new client event and pass it to worker pool */
 		machine_msg_t *msg;

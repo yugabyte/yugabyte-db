@@ -47,14 +47,12 @@ static const struct {
 };
 
 /*
- * Record what od_system_server() set on the socket it accepted, so that a
- * reported value equal to it costs no system call.
+ * Record the configured values once od_system_server() has set all of them on the
+ * socket it accepted, so that a reported value equal to them costs no system
+ * call.
  */
 void yb_client_init_tcp_settings(od_client_t *client, const od_config_t *config)
 {
-	if (config->keepalive <= 0)
-		return;
-
 	client->yb_tcp_keepalive_enabled = true;
 	client->yb_tcp_settings[YB_TCP_KEEPALIVES_IDLE] = config->keepalive;
 	client->yb_tcp_settings[YB_TCP_KEEPALIVES_INTERVAL] =
@@ -126,7 +124,6 @@ void yb_client_apply_tcp_setting(od_instance_t *instance, od_client_t *client,
 
 	if (client->yb_tcp_settings[setting] == new_value)
 		return;
-	client->yb_tcp_settings[setting] = (int)new_value;
 
 	int fd = machine_fd(client->io.io);
 	int domain;
@@ -135,27 +132,29 @@ void yb_client_apply_tcp_setting(od_instance_t *instance, od_client_t *client,
 	    domain == AF_UNIX)
 		return;
 
-	int enable = yb_client_needs_keepalive(instance, client);
-	if (enable != client->yb_tcp_keepalive_enabled) {
-		if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enable,
-			       sizeof(enable)) == -1)
-			od_error(&instance->logger, "tcp settings", client,
-				 NULL, "failed to set SO_KEEPALIVE to %d: %s",
-				 enable, strerror(errno));
-		else
-			client->yb_tcp_keepalive_enabled = enable;
-	}
-
 	int option = yb_tcp_settings[setting].option;
 	int option_value = (int)new_value;
 	if ((option_value == 0 &&
 	     yb_get_default_tcp_option(option, &option_value) == -1) ||
 	    setsockopt(fd, IPPROTO_TCP, option, &option_value,
-		       sizeof(option_value)) == -1)
+		       sizeof(option_value)) == -1) {
 		od_error(&instance->logger, "tcp settings", client, NULL,
 			 "failed to set %s to %ld: %s", name, new_value,
 			 strerror(errno));
+		return;
+	}
+	client->yb_tcp_settings[setting] = (int)new_value;
+	od_debug(&instance->logger, "tcp settings", client, NULL,
+		 "set %s to %d", name, option_value);
+
+	int enable = yb_client_needs_keepalive(instance, client);
+	if (enable == client->yb_tcp_keepalive_enabled)
+		return;
+	if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enable, sizeof(enable)) ==
+	    -1)
+		od_error(&instance->logger, "tcp settings", client, NULL,
+			 "failed to set SO_KEEPALIVE to %d: %s", enable,
+			 strerror(errno));
 	else
-		od_debug(&instance->logger, "tcp settings", client, NULL,
-			 "set %s to %d", name, option_value);
+		client->yb_tcp_keepalive_enabled = enable;
 }

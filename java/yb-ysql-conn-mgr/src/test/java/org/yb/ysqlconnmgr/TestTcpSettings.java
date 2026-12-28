@@ -56,6 +56,7 @@ public class TestTcpSettings extends BaseYsqlConnMgr {
   private static final int ROLE_IDLE = 4000;
   private static final int STARTUP_IDLE = 5000;
   private static final int SESSION_IDLE = 6000;
+  private static final int INTERNAL_USER_IDLE = 8000;
 
   private static final int TIMER_TOLERANCE_SEC = 120;
 
@@ -192,6 +193,32 @@ public class TestTcpSettings extends BaseYsqlConnMgr {
     checkLoginValues();
   }
 
+  // In auth passthrough, a control backend logs in as the internal user (yugabyte) and then
+  // authenticates clients of every role. Its own role's settings are not theirs.
+  @Test
+  public void testInternalUserSettingsDoNotReachOtherClients() throws Exception {
+    final String plainRole = "tcp_plain_role";
+    // A cluster of its own, because the test changes the default user.
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), Collections.emptyMap());
+    createRoleAndDatabase();
+    try (Connection conn = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES).connect()) {
+      execute(conn,
+          "CREATE ROLE " + plainRole + " LOGIN",
+          "ALTER ROLE yugabyte SET tcp_keepalives_idle = " + INTERNAL_USER_IDLE,
+          // The next login starts a control backend, after the setting was added.
+          "SELECT pg_terminate_backend(pid, 60000) FROM pg_stat_activity "
+              + "WHERE backend_type = 'yb-conn-mgr control connection'");
+    }
+    try (Connection plainClient = connMgr().withUser(plainRole).connect();
+         Connection dbClient = connMgr().withDatabase(DB).withUser(plainRole).connect();
+         Connection internalUserClient = connMgr().connect()) {
+      assertKeepaliveIdle(plainClient, FLAG_IDLE);
+      assertKeepaliveIdle(dbClient, DB_IDLE);
+      assertKeepaliveIdle(internalUserClient, INTERNAL_USER_IDLE);
+    }
+  }
+
   // The user's ysql_pg.conf settings override the flags, also for direct connections to Postgres.
   @Test
   public void testPgConfOverridesFlag() throws Exception {
@@ -260,11 +287,26 @@ public class TestTcpSettings extends BaseYsqlConnMgr {
     }
   }
 
+  // The kernel rejects an interval of 0, which must not keep the flags after it from being applied.
+  @Test
+  public void testRejectedFlagDoesNotBlockOthers() throws Exception {
+    restartWithFlag("ysql_conn_mgr_tcp_keepalive_keep_interval", "0");
+    ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
+    try (Connection conn = connMgr().connect()) {
+      assertNotNull("tcp_keepalives_count was not applied", tailer.waitForLogRegex(
+          "set tcp_keepalives_count to 4$", 10, TimeUnit.SECONDS));
+      assertKeepaliveIdle(conn, FLAG_IDLE);
+    }
+  }
+
   // With the flag at 0, keepalive is on only while a setting has a value.
   @Test
   public void testKeepaliveDisabledByFlag() throws Exception {
     restartWithFlag("ysql_conn_mgr_tcp_keepalive", "0");
     try (Connection conn = connMgr().connect()) {
+      assertKeepaliveOff(conn);
+      // A value the kernel rejects doesn't count.
+      execute(conn, "SET tcp_keepalives_count = 1000");
       assertKeepaliveOff(conn);
       execute(conn, "SET tcp_keepalives_idle = " + SESSION_IDLE);
       assertKeepaliveIdle(conn, SESSION_IDLE);

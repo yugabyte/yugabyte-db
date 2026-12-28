@@ -158,8 +158,8 @@ struct od_client {
 	int yb_client_cert_der_len;
 
 	/*
-	 * YB: Values the client's socket was last asked to use, in the units of
-	 * the Postgres settings.
+	 * YB: Values set on the client's socket, in the units of the Postgres
+	 * settings.
 	 */
 	int yb_tcp_settings[YB_TCP_SETTING_COUNT];
 	bool yb_tcp_keepalive_enabled;

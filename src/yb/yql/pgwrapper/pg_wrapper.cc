@@ -481,7 +481,8 @@ DEFINE_NON_RUNTIME_string(ysql_conn_mgr_warmup_db, "yugabyte",
 DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_tcp_keepalive, 15,
     "TCP keepalive time in Ysql Connection Manager. Set to zero, to disable keepalive. When "
     "nonzero, the ysql_conn_mgr_tcp_keepalive* flags are the defaults of the tcp_keepalives_* and "
-    "tcp_user_timeout YSQL parameters, which override them.");
+    "tcp_user_timeout YSQL parameters, which override them. While Connection Manager is enabled, "
+    "these defaults also apply to direct connections to Postgres.");
 
 DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_tcp_keepalive_keep_interval, 20,
     "TCP keepalive interval in Ysql Connection Manager. This is applicable if "
