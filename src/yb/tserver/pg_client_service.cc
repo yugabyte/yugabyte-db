@@ -1917,6 +1917,11 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       if (entry.key.tablet_id != kCDCSDKSlotEntryTabletId) {
         continue;
       }
+      // No virtual WAL has streamed the slot: it is new, a walsender streams it from the CDC table,
+      // or it is the entry of the CDC table's internal stream. The caller looks slots up by pid.
+      if (!entry.active_pid) {
+        continue;
+      }
       RSTATUS_DCHECK(
           entry.confirmed_flush_lsn.has_value(), IllegalState,
           "Slot entry for stream $0 does not have confirmed flush LSN", entry.key.stream_id);
