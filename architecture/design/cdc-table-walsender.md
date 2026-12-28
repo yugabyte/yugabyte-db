@@ -30,6 +30,15 @@ As of 2026-12-28. Layers 0–17 are built, as a stack of draft changes on master
 prototype yugabyte/yugabyte-db#38713. Everything runs only with the test flag. **It isn't ready to release:** the
 third column below comes first.
 
+The stack also replaces the earlier drafts built on that prototype, which are still open:
+[#38839](https://github.com/yugabyte/yugabyte-db/pull/38839),
+[#38840](https://github.com/yugabyte/yugabyte-db/pull/38840),
+[#38842](https://github.com/yugabyte/yugabyte-db/pull/38842),
+[#38843](https://github.com/yugabyte/yugabyte-db/pull/38843),
+[#38844](https://github.com/yugabyte/yugabyte-db/pull/38844),
+[#38845](https://github.com/yugabyte/yugabyte-db/pull/38845) and
+[#38846](https://github.com/yugabyte/yugabyte-db/pull/38846). Review the new stack, not those.
+
 | Area | State | Left before release |
 |---|---|---|
 | Capture: write path, scope, CDC safe time (layers 1, 2, 3, 15) | Built and tested | A table that joins a polled colocated tablet, a superseded poller, and stuck tablets ([limitations](#limitations-and-future-work) 2–4) |
@@ -46,6 +55,11 @@ third column below comes first.
 One known duplicate isn't fixed in the stack: after a remote bootstrap a change can be written, and streamed,
 twice. The bug is in master's tablet write code, and its fix is a change of its own
 ([Open questions](#open-questions), key uniqueness).
+
+One fix overlaps with master: reading `pg_stat_replication` failed when a slot had never been streamed. Layer 7
+leaves such slots out of the list the view reads. Master fixed the same failure on 2026-12-28 in
+[#41793](https://github.com/yugabyte/yugabyte-db/pull/41793), which lists them with pid 0 and isn't in this
+stack's base yet. The two merge without a conflict, and layer 7's rule then applies first.
 
 ### Layers
 
