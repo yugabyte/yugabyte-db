@@ -45,8 +45,7 @@ class SafeTimeTablePK {
  public:
   static Result<SafeTimeTablePK> FromProducerTabletInfo(const ProducerTabletInfo& info);
 
-  // stream_id becomes part of the key once xcluster_safe_time_table_include_stream_id is promoted,
-  // and is always part of it for kCdcTableReplicationGroupId.
+  // stream_id becomes part of the key once xcluster_safe_time_table_include_stream_id is promoted.
   static Result<SafeTimeTablePK> FromProducerTabletInfo(
       const xcluster::ReplicationGroupId& replication_group_id,
       const std::string& producer_tablet_id, const std::string& producer_table_id,

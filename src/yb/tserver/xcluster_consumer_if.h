@@ -14,6 +14,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 
 #include "yb/cdc/cdc_consumer.pb.h"
 #include "yb/client/client_fwd.h"
@@ -71,6 +72,10 @@ class XClusterConsumerIf {
   // Adds a report for each CDC table poller whose tablet has been split.
   virtual void FillCdcTableSplitReports(
       google::protobuf::RepeatedPtrField<cdc::CdcTableSplitReportPB>* reports) = 0;
+  // The safe times of the CDC table pollers, for the master to compute the CDC safe times from.
+  virtual void FillCdcTableSafeTimeReport(cdc::CdcTableSafeTimeReportPB* report) = 0;
+  // From the heartbeat response to the last report: the cover_seqno whose tablets the master holds.
+  virtual void HandleCdcTableSafeTimeAck(std::optional<uint64_t> acked_cover_seqno) = 0;
 
   virtual Status ReloadCertificates() = 0;
   virtual void PopulateMasterHeartbeatRequest(

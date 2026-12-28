@@ -14,6 +14,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -121,6 +122,12 @@ class XClusterConsumer : public XClusterConsumerIf {
   void FillCdcTableSplitReports(
       google::protobuf::RepeatedPtrField<cdc::CdcTableSplitReportPB>* reports) override
       EXCLUDES(pollers_map_mutex_);
+
+  void FillCdcTableSafeTimeReport(cdc::CdcTableSafeTimeReportPB* report) override
+      EXCLUDES(pollers_map_mutex_, cdc_table_safe_time_report_mutex_);
+
+  void HandleCdcTableSafeTimeAck(std::optional<uint64_t> acked_cover_seqno) override
+      EXCLUDES(cdc_table_safe_time_report_mutex_);
 
   void TEST_IncrementNumSuccessfulWriteRpcs() { TEST_num_successful_write_rpcs_++; }
 
@@ -362,6 +369,14 @@ class XClusterConsumer : public XClusterConsumerIf {
   // handed out.
   std::unordered_map<xrepl::StreamId, HybridTime> cdc_table_catalog_safe_times_
       GUARDED_BY(cdc_table_polling_mutex_);
+
+  // What FillCdcTableSafeTimeReport last reported, see CdcTableSafeTimeReportPB.
+  std::mutex cdc_table_safe_time_report_mutex_;
+  std::map<xrepl::StreamId, std::vector<TabletId>> cdc_table_covered_tablets_
+      GUARDED_BY(cdc_table_safe_time_report_mutex_);
+  uint64_t cdc_table_cover_seqno_ GUARDED_BY(cdc_table_safe_time_report_mutex_) = 0;
+  std::optional<uint64_t> cdc_table_acked_cover_seqno_
+      GUARDED_BY(cdc_table_safe_time_report_mutex_);
 
   // The CDC table pollers read their initial checkpoints from it.
   std::unique_ptr<cdc::CDCStateTable> cdc_state_table_;

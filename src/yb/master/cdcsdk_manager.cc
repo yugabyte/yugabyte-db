@@ -17,6 +17,7 @@
 #include <array>
 #include <list>
 #include <set>
+#include <unordered_set>
 #include <vector>
 
 #include "yb/cdc/cdc_service.pb.h"
@@ -39,7 +40,6 @@
 #include "yb/master/sys_catalog.h"
 #include "yb/master/ts_descriptor.h"
 #include "yb/master/ts_manager.h"
-#include "yb/master/xcluster/xcluster_manager.h"
 
 #include "yb/util/flags/flag_tags.h"
 #include "yb/util/logging.h"
@@ -83,11 +83,20 @@ DEFINE_test_flag(int64, cdc_table_gc_bound_offset_ms, 0,
 
 DECLARE_bool(cdc_table_gc_enabled);
 
+DEFINE_RUNTIME_int32(cdc_table_safe_time_persist_interval_secs, 30,
+    "How often the master leader persists the CDC safe time of each database whose changes are "
+    "polled into its CDC table. A new master leader starts from the persisted times, so the CDC "
+    "safe time can go back by up to this much across a master leader change.");
+
 namespace yb::master {
 
 using TableStreamIdsMap = std::unordered_map<TableId, std::list<CDCStreamInfoPtr>>;
 
 namespace {
+
+// How often the heartbeats compute the CDC safe times, at most: each run goes over every tablet of
+// the registry.
+constexpr std::chrono::milliseconds kCdcSafeTimeHeartbeatComputeInterval{500};
 
 // How often the garbage collection bound of a CDC table is sent again while it does not rise, as
 // after the last slot is dropped, for the tablets that missed it.
@@ -183,7 +192,24 @@ void CdcsdkManager::FillHeartbeatResponse(
   }
   const auto leader_term = catalog_manager_.GetLeaderEpochInternal().leader_term;
   std::lock_guard l(cdc_table_registry_mutex_);
-  // Until this leader has computed the registry, the tservers keep polling what they have.
+  // Taken before this leader has computed the registry too, so that it has the tablets of every
+  // tserver by then.
+  if (req.has_cdc_table_safe_time_report()) {
+    if (cdc_table_safe_time_tracker_leader_term_ != leader_term) {
+      // A report acked in an earlier leader term of this master can be out of date: another
+      // master may have acked a later one since. The tservers send their tablets again.
+      cdc_table_safe_time_tracker_.Clear();
+      cdc_table_safe_time_tracker_leader_term_ = leader_term;
+    }
+    const auto& instance = req.common().ts_instance();
+    const auto acked_cover_seqno = cdc_table_safe_time_tracker_.ProcessReport(
+        instance.permanent_uuid(), instance.instance_seqno(), req.cdc_table_safe_time_report());
+    if (acked_cover_seqno) {
+      resp->set_cdc_table_safe_time_acked_cover_seqno(*acked_cover_seqno);
+    }
+  }
+  // Until this leader has computed the registry, the tservers keep polling what they have, and
+  // keep the CDC safe times they have.
   if (cdc_table_registry_leader_term_ != leader_term) {
     return;
   }
@@ -213,6 +239,52 @@ void CdcsdkManager::FillHeartbeatResponse(
     cdc_table_split_reports_.emplace(
         std::make_pair(*stream_id, report.tablet_id()), report.position());
   }
+  if (!cdc_safe_times_computed_at_ || MonoTime::Now() - cdc_safe_times_computed_at_ >=
+                                          MonoDelta(kCdcSafeTimeHeartbeatComputeInterval)) {
+    UpdateCdcSafeTimesUnlocked(leader_term);
+  }
+  // Until then the tservers keep the CDC safe times they have.
+  if (cdc_safe_times_sent_leader_term_ != leader_term) {
+    return;
+  }
+  resp->set_cdc_namespace_to_safe_time_complete(true);
+  for (const auto& stream : cdc_table_registry_.streams()) {
+    auto stream_id = xrepl::StreamId::FromString(stream.stream_id());
+    if (!stream_id.ok()) {
+      continue;
+    }
+    // 0 for a database without one yet: the tserver keeps what it has, and drops only a database
+    // that is not sent.
+    const auto it = cdc_safe_times_.find(*stream_id);
+    (*resp->mutable_cdc_namespace_to_safe_time())[stream.namespace_id()] =
+        it != cdc_safe_times_.end() ? it->second.ToUint64() : 0;
+  }
+}
+
+std::unordered_map<NamespaceId, HybridTime> CdcsdkManager::GetCdcSafeTimes() const {
+  const auto leader_term = catalog_manager_.GetLeaderEpochInternal().leader_term;
+  std::unordered_map<NamespaceId, HybridTime> result;
+  std::lock_guard l(cdc_table_registry_mutex_);
+  if (cdc_table_registry_leader_term_ != leader_term) {
+    return result;
+  }
+  for (const auto& stream : cdc_table_registry_.streams()) {
+    auto stream_id = xrepl::StreamId::FromString(stream.stream_id());
+    if (!stream_id.ok()) {
+      continue;
+    }
+    const auto it = cdc_safe_times_.find(*stream_id);
+    if (it != cdc_safe_times_.end()) {
+      result[stream.namespace_id()] = it->second;
+    }
+  }
+  return result;
+}
+
+std::unordered_map<xrepl::StreamId, std::vector<TabletId>>
+CdcsdkManager::TEST_CdcTableCoveredTablets() const {
+  std::lock_guard l(cdc_table_registry_mutex_);
+  return cdc_table_safe_time_tracker_.TEST_CoveredTablets();
 }
 
 Result<cdc::CdcTablePollerRegistryPB> CdcsdkManager::GetCdcTableRegistry() const {
@@ -462,11 +534,14 @@ std::vector<TabletId> CdcsdkManager::SplitAncestors(const TabletId& tablet_id) c
   return result;
 }
 
-std::optional<HybridTime> CdcsdkManager::CdcSafeTime(const NamespaceId& namespace_id) const {
-  const auto safe_times =
-      catalog_manager_.GetXClusterManagerImpl()->GetCdcNamespaceToSafeTimeMap();
-  const auto it = safe_times.find(namespace_id);
-  if (it == safe_times.end() || !it->second.is_valid() || it->second.is_special()) {
+std::optional<HybridTime> CdcsdkManager::CdcSafeTime(const xrepl::StreamId& stream_id) const {
+  const auto leader_term = catalog_manager_.GetLeaderEpochInternal().leader_term;
+  std::lock_guard l(cdc_table_registry_mutex_);
+  if (cdc_table_registry_leader_term_ != leader_term) {
+    return std::nullopt;
+  }
+  const auto it = cdc_safe_times_.find(stream_id);
+  if (it == cdc_safe_times_.end() || it->second.is_special()) {
     return std::nullopt;
   }
   return it->second;
@@ -491,7 +566,7 @@ std::optional<HybridTime> CdcsdkManager::GetTimeDoneWithHiddenTable(
   // Read before the polled tables. A table that is found not to be polled after the safe time
   // has passed its hide time has left for good. The other way around, it could be a table whose
   // pollers have read it to the end and whose tablets are still in the registry.
-  const auto safe_time = CdcSafeTime(stream.namespace_id()).value_or(HybridTime::kMin);
+  const auto safe_time = CdcSafeTime(stream.StreamId()).value_or(HybridTime::kMin);
 
   auto l = stream.LockForRead();
   if (!l->pb.has_cdc_table_polled_tables()) {
@@ -767,7 +842,7 @@ bool CdcsdkManager::RemoveStoppedTables(
   // The safe time of the database is the minimum over the tablets in the registry, and the
   // tablets of these tables have been in it all along. Once it is at stop_time, their pollers
   // have written every change up to stop_time to the CDC table.
-  const auto cdc_safe_time = CdcSafeTime(stream.namespace_id());
+  const auto cdc_safe_time = CdcSafeTime(stream.StreamId());
   if (!cdc_safe_time) {
     return false;
   }
@@ -1919,11 +1994,24 @@ Status CdcsdkManager::DoRefreshCdcTableRegistry(
         catalog_manager_, *master_.ts_manager(), current_sys_catalog_poller));
   }
 
-  bool start_safe_time_service;
+  // Read before the registry mutex: no stream lock is taken with it held.
+  std::unordered_map<xrepl::StreamId, HybridTime> persisted_safe_times;
+  for (const auto& stream : streams) {
+    const auto safe_time = stream->LockForRead()->pb.cdc_table_safe_time();
+    if (safe_time != 0) {
+      persisted_safe_times.emplace(stream->StreamId(), HybridTime(safe_time));
+    }
+  }
+
   {
     std::lock_guard l(cdc_table_registry_mutex_);
     const bool first_in_leader_term = cdc_table_registry_leader_term_ != epoch.leader_term;
     cdc_table_registry_leader_term_ = epoch.leader_term;
+    if (first_in_leader_term) {
+      // Each persisted time was a CDC safe time, and the changes up to it are in the CDC table for
+      // good.
+      cdc_safe_times_ = std::move(persisted_safe_times);
+    }
     // A time from an earlier leader term of this master does not hold for what was applied by
     // another master since, and one of a stream that is no longer polled is of no use.
     std::set<std::string> polled_stream_ids;
@@ -1945,18 +2033,120 @@ Status CdcsdkManager::DoRefreshCdcTableRegistry(
       LOG(INFO) << "New CDC table poller registry: " << registry.ShortDebugString();
       cdc_table_registry_ = std::move(registry);
     }
-    start_safe_time_service =
-        (changed || first_in_leader_term) && cdc_table_registry_.streams_size() > 0;
   }
 
   SendCdcTableGcBounds(gc_bounds, epoch);
-
-  if (start_safe_time_service) {
-    // The service computes the CDC safe time of the database from the safe times that the pollers
-    // write to its table. It idles while no tablets are polled, and when the leader changes.
-    catalog_manager_.GetXClusterManagerImpl()->CreateXClusterSafeTimeTableAndStartService();
-  }
   return Status::OK();
+}
+
+void CdcsdkManager::ComputeCdcSafeTimes(const LeaderEpoch& epoch) {
+  TSDescriptorVector live_descriptors;
+  master_.ts_manager()->GetAllLiveDescriptors(&live_descriptors);
+  std::unordered_set<std::string> live_tservers;
+  for (const auto& ts : live_descriptors) {
+    live_tservers.insert(ts->permanent_uuid());
+  }
+
+  std::lock_guard l(cdc_table_registry_mutex_);
+  if (cdc_table_registry_leader_term_ != epoch.leader_term ||
+      cdc_table_safe_time_tracker_leader_term_ != epoch.leader_term) {
+    return;
+  }
+  cdc_table_safe_time_tracker_.RemoveTservers(
+      [&live_tservers](const std::string& ts_uuid) { return live_tservers.contains(ts_uuid); });
+  UpdateCdcSafeTimesUnlocked(epoch.leader_term);
+  if (cdc_safe_times_sent_leader_term_ == epoch.leader_term) {
+    return;
+  }
+  for (const auto& ts_uuid : live_tservers) {
+    if (!cdc_table_safe_time_tracker_.HasReportOf(ts_uuid)) {
+      return;
+    }
+  }
+  // Each was a CDC safe time, handed out by an earlier leader.
+  const auto handed_out = cdc_table_safe_time_tracker_.MaxHandedOutSafeTimes();
+  for (const auto& stream : cdc_table_registry_.streams()) {
+    auto stream_id = xrepl::StreamId::FromString(stream.stream_id());
+    const auto handed_out_it = handed_out.find(stream.namespace_id());
+    if (!stream_id.ok() || handed_out_it == handed_out.end()) {
+      continue;
+    }
+    auto [it, inserted] = cdc_safe_times_.try_emplace(*stream_id, handed_out_it->second);
+    if (!inserted && it->second < handed_out_it->second) {
+      it->second = handed_out_it->second;
+    }
+  }
+  LOG(INFO) << "Sending the CDC safe times to the tservers in leader term " << epoch.leader_term;
+  cdc_safe_times_sent_leader_term_ = epoch.leader_term;
+}
+
+void CdcsdkManager::UpdateCdcSafeTimesUnlocked(int64_t leader_term) {
+  if (cdc_table_registry_leader_term_ != leader_term ||
+      cdc_table_safe_time_tracker_leader_term_ != leader_term) {
+    return;
+  }
+  cdc_safe_times_computed_at_ = MonoTime::Now();
+  // Under the registry mutex, which every report is taken with: the registry is at least as new
+  // as the reports, see CdcTableSafeTimeTracker::Compute.
+  const auto computed = cdc_table_safe_time_tracker_.Compute(cdc_table_registry_);
+
+  std::unordered_set<xrepl::StreamId> stream_ids;
+  for (const auto& stream : cdc_table_registry_.streams()) {
+    auto stream_id = xrepl::StreamId::FromString(stream.stream_id());
+    if (stream_id.ok()) {
+      stream_ids.insert(*stream_id);
+    }
+  }
+  std::erase_if(cdc_safe_times_, [&stream_ids](const auto& entry) {
+    return !stream_ids.contains(entry.first);
+  });
+  for (const auto& [stream_id, safe_time] : computed) {
+    // Never goes back in a leader term. A safe time from an older report can be below the last
+    // one, and both are lower bounds.
+    auto [it, inserted] = cdc_safe_times_.try_emplace(stream_id, safe_time);
+    if (!inserted && it->second < safe_time) {
+      it->second = safe_time;
+    }
+    VLOG(2) << "CDC safe time of internal stream " << stream_id << ": " << it->second;
+  }
+}
+
+void CdcsdkManager::PersistCdcSafeTimes(const LeaderEpoch& epoch) {
+  const auto now = MonoTime::Now();
+  if (cdc_safe_times_persisted_at_ &&
+      now - cdc_safe_times_persisted_at_ <
+          MonoDelta::FromSeconds(FLAGS_cdc_table_safe_time_persist_interval_secs)) {
+    return;
+  }
+
+  std::unordered_map<xrepl::StreamId, HybridTime> safe_times;
+  {
+    std::lock_guard l(cdc_table_registry_mutex_);
+    if (cdc_table_registry_leader_term_ != epoch.leader_term) {
+      return;
+    }
+    safe_times = cdc_safe_times_;
+  }
+  cdc_safe_times_persisted_at_ = now;
+  for (const auto& stream : GetInternalStreams()) {
+    const auto it = safe_times.find(stream->StreamId());
+    if (it == safe_times.end()) {
+      continue;
+    }
+    auto l = stream->LockForWrite();
+    if (l->pb.state() != SysCDCStreamEntryPB::ACTIVE ||
+        l->pb.cdc_table_safe_time() >= it->second.ToUint64()) {
+      continue;
+    }
+    l.mutable_data()->pb.set_cdc_table_safe_time(it->second.ToUint64());
+    const auto status = sys_catalog_.Upsert(epoch, stream);
+    if (!status.ok()) {
+      LOG(WARNING) << "Failed to persist the CDC safe time of internal stream " << stream->id()
+                   << ": " << status;
+      continue;
+    }
+    l.Commit();
+  }
 }
 
 void CdcsdkManager::SendCdcTableGcBounds(
@@ -2017,6 +2207,10 @@ void CdcsdkManager::RunBgTasks(const LeaderEpoch& epoch) {
   if (FLAGS_TEST_cdcsdk_enable_cdc_table && !FLAGS_TEST_cdcsdk_skip_cdc_table_registry_refresh) {
     WARN_NOT_OK(
         RefreshCdcTableRegistry(epoch), "Failed to refresh the CDC table poller registry");
+  }
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table) {
+    ComputeCdcSafeTimes(epoch);
+    PersistCdcSafeTimes(epoch);
   }
 
   if (!FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) {

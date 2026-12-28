@@ -13,6 +13,9 @@
 
 #include "yb/tserver/xcluster_consumer.h"
 
+#include <algorithm>
+#include <map>
+
 #include "yb/cdc/cdc_consumer.pb.h"
 #include "yb/cdc/cdc_state_table.h"
 #include "yb/cdc/xcluster_types.h"
@@ -681,6 +684,60 @@ void XClusterConsumer::FillCdcTableSplitReports(
   }
 }
 
+void XClusterConsumer::FillCdcTableSafeTimeReport(cdc::CdcTableSafeTimeReportPB* report) {
+  // By stream: the minimum safe time, and the tablets of the pollers it is the minimum of. Each
+  // safe time is read once, so that a tablet is only reported with a time that is in the minimum.
+  std::map<xrepl::StreamId, std::pair<HybridTime, std::vector<TabletId>>> streams;
+  {
+    SharedLock read_lock(pollers_map_mutex_);
+    for (const auto& [producer_info, poller] : pollers_map_) {
+      if (!IsCdcTablePoller(*poller)) {
+        continue;
+      }
+      // Invalid until the poller has applied a response, and once it stops.
+      const auto safe_time = poller->GetSafeTime();
+      if (safe_time.is_special()) {
+        continue;
+      }
+      auto& [min_safe_time, tablet_ids] =
+          streams.try_emplace(producer_info.stream_id, HybridTime::kMax, std::vector<TabletId>())
+              .first->second;
+      min_safe_time = std::min(min_safe_time, safe_time);
+      tablet_ids.push_back(producer_info.tablet_id);
+    }
+  }
+  std::map<xrepl::StreamId, std::vector<TabletId>> covered_tablets;
+  for (auto& [stream_id, entry] : streams) {
+    std::ranges::sort(entry.second);
+    covered_tablets.emplace(stream_id, entry.second);
+  }
+
+  std::lock_guard l(cdc_table_safe_time_report_mutex_);
+  // An empty set is reported as well: the master must drop what this tserver reported before.
+  if (cdc_table_cover_seqno_ == 0 || covered_tablets != cdc_table_covered_tablets_) {
+    ++cdc_table_cover_seqno_;
+    cdc_table_covered_tablets_ = std::move(covered_tablets);
+  }
+  report->set_cover_seqno(cdc_table_cover_seqno_);
+  const bool has_tablets = cdc_table_acked_cover_seqno_ != cdc_table_cover_seqno_;
+  report->set_has_tablets(has_tablets);
+  for (auto& [stream_id, entry] : streams) {
+    auto* stream = report->add_streams();
+    stream->set_stream_id(stream_id.ToString());
+    stream->set_safe_time(entry.first.ToUint64());
+    if (has_tablets) {
+      for (auto& tablet_id : entry.second) {
+        stream->add_tablet_ids(std::move(tablet_id));
+      }
+    }
+  }
+}
+
+void XClusterConsumer::HandleCdcTableSafeTimeAck(std::optional<uint64_t> acked_cover_seqno) {
+  std::lock_guard l(cdc_table_safe_time_report_mutex_);
+  cdc_table_acked_cover_seqno_ = acked_cover_seqno;
+}
+
 // NOTE: This happens on TS.heartbeat, so it needs to finish quickly
 void XClusterConsumer::UpdateReplicationGroupInMemState(
     const xcluster::ReplicationGroupId& replication_group_id,
@@ -1109,11 +1166,7 @@ void XClusterConsumer::PublishXClusterSafeTime() {
 }
 
 Status XClusterConsumer::PublishXClusterSafeTimeInternal() {
-  // The safe times of the CDC table pollers go to the same table, from which the master computes
-  // the CDC safe time of their database. A non-empty registry has a non-zero version.
-  const bool has_cdc_table_pollers = cdc_table_registry_version() != 0;
-  if (is_shutdown_ ||
-      (!has_cdc_table_pollers && !xcluster_context_.SafeTimeComputationRequired())) {
+  if (is_shutdown_ || !xcluster_context_.SafeTimeComputationRequired()) {
     return Status::OK();
   }
 
@@ -1128,7 +1181,9 @@ Status XClusterConsumer::PublishXClusterSafeTimeInternal() {
   {
     SharedLock read_lock(pollers_map_mutex_);
     for (auto& [producer_info, poller] : pollers_map_) {
-      if (IsCdcTablePoller(*poller) ||
+      // The safe times of the CDC table pollers go to the master in the heartbeat instead, see
+      // FillCdcTableSafeTimeReport.
+      if (!IsCdcTablePoller(*poller) &&
           xcluster_context_.SafeTimeComputationRequired(poller->GetConsumerNamespaceId())) {
         auto safe_time = poller->GetSafeTime();
         VLOG_IF_WITH_FUNC(2, safe_time.is_special()) << Format(

@@ -128,6 +128,30 @@ message CdcTableSplitReportPB {
   CdcTablePollerPositionPB position = 3;
 }
 
+// The CDC table pollers of one stream on a tserver.
+message CdcTableStreamSafeTimePB {
+  string stream_id = 1;
+  // Hybrid time: the minimum of the safe times of these pollers.
+  fixed64 safe_time = 2;
+  // The tablets of these pollers. Set when the report has has_tablets.
+  repeated string tablet_ids = 3;
+}
+
+// Sent by a tserver to the master with every heartbeat. The master computes the CDC safe time of a
+// database from these reports, once every tablet polled for its stream is in one of them.
+message CdcTableSafeTimeReportPB {
+  // Changes whenever the tablets change. The master acks the number of the tablets it holds.
+  uint64 cover_seqno = 1;
+  // Whether the streams carry their tablets: until the master acks cover_seqno.
+  bool has_tablets = 2;
+  // Only the pollers that have a safe time, and each safe time is the one read when its tablet was
+  // added: a tablet is covered only by a safe time that is in the minimum.
+  repeated CdcTableStreamSafeTimePB streams = 3;
+  // Hybrid times, by namespace id: the CDC safe times the tserver hands out. A new master leader
+  // hands out none lower.
+  map<string, fixed64> namespace_safe_times = 4;
+}
+
 // A polled table, for what its pollers put in their GetChanges requests.
 message CdcTablePolledTableInfoPB {
   string table_id = 1;

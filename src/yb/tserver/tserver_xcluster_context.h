@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <unordered_map>
@@ -65,7 +66,12 @@ class TserverXClusterContext : public TserverXClusterContextIf {
 
   void UpdateSafeTimeMap(const XClusterNamespaceToSafeTimePBMap& safe_time_map);
 
-  void UpdateCdcSafeTimeMap(const XClusterNamespaceToSafeTimePBMap& safe_time_map);
+  // Never moves the CDC safe time of a database back, and keeps it when safe_time_map has 0 for the
+  // database. One that is not in safe_time_map is dropped.
+  void UpdateCdcSafeTimeMap(const XClusterNamespaceToSafeTimePBMap& safe_time_map)
+      EXCLUDES(cdc_safe_times_mutex_);
+
+  XClusterNamespaceToSafeTimePBMap GetCdcSafeTimes() const EXCLUDES(cdc_safe_times_mutex_);
 
   void UpdateXClusterGuardedLease(MonoTime lease_expiration_time);
 
@@ -112,6 +118,9 @@ class TserverXClusterContext : public TserverXClusterContextIf {
   // Kept apart from safe_time_map_, whose databases are xCluster targets: read only, and read at
   // their safe time.
   XClusterSafeTimeMap cdc_safe_time_map_;
+  // What cdc_safe_time_map_ was last updated with.
+  mutable std::mutex cdc_safe_times_mutex_;
+  XClusterNamespaceToSafeTimePBMap cdc_safe_times_ GUARDED_BY(cdc_safe_times_mutex_);
 
   mutable std::shared_mutex mutex_;
 
