@@ -124,7 +124,6 @@ public class OtelCollectorConfigGenerator {
   private static final String PARAM_SHOW_HELP = "__param_show_help";
   private static final String PARAM_PRIORITY_REGEX = "__param_priority_regex";
   private static final String PARAM_METRICS = "__param_metrics";
-  private static final String DEFAULT_SHOW_HELP = "true";
 
   // Receiver prefixes
   private static final String RECEIVER_PREFIX_FILELOG = "filelog/";
@@ -2574,7 +2573,7 @@ public class OtelCollectorConfigGenerator {
       labels.put(PARAM_METRICS, metrics);
     }
 
-    labels.put(PARAM_SHOW_HELP, DEFAULT_SHOW_HELP);
+    labels.put(PARAM_SHOW_HELP, String.valueOf(metricsExportConfig.isShowHelpEnabled()));
 
     // Set all labels at once
     staticConfig.setLabels(ImmutableMap.copyOf(labels));
@@ -2605,7 +2604,7 @@ public class OtelCollectorConfigGenerator {
       labels.put(PARAM_METRICS, metrics);
     }
 
-    labels.put(PARAM_SHOW_HELP, DEFAULT_SHOW_HELP);
+    labels.put(PARAM_SHOW_HELP, String.valueOf(metricsExportConfig.isShowHelpEnabled()));
 
     // Set all labels at once
     staticConfig.setLabels(ImmutableMap.copyOf(labels));
@@ -2613,7 +2612,7 @@ public class OtelCollectorConfigGenerator {
   }
 
   private OtelCollectorConfigFormat.StaticConfig createYsqlStaticConfig(
-      String nodeAddress, int ysqlServerHttpPort) {
+      String nodeAddress, int ysqlServerHttpPort, MetricsExportConfig metricsExportConfig) {
     OtelCollectorConfigFormat.StaticConfig staticConfig =
         new OtelCollectorConfigFormat.StaticConfig();
     staticConfig.setTargets(ImmutableList.of(nodeAddress + ":" + ysqlServerHttpPort));
@@ -2622,7 +2621,7 @@ public class OtelCollectorConfigGenerator {
     Map<String, String> labels = new HashMap<>();
     labels.put("export_type", EXPORT_TYPE_YSQL);
     labels.put("service", SERVICE_TSERVER);
-    labels.put(PARAM_SHOW_HELP, DEFAULT_SHOW_HELP);
+    labels.put(PARAM_SHOW_HELP, String.valueOf(metricsExportConfig.isShowHelpEnabled()));
 
     // Set all labels at once
     staticConfig.setLabels(ImmutableMap.copyOf(labels));
@@ -2630,7 +2629,7 @@ public class OtelCollectorConfigGenerator {
   }
 
   private OtelCollectorConfigFormat.StaticConfig createCqlStaticConfig(
-      String nodeAddress, int yqlServerHttpPort) {
+      String nodeAddress, int yqlServerHttpPort, MetricsExportConfig metricsExportConfig) {
     OtelCollectorConfigFormat.StaticConfig staticConfig =
         new OtelCollectorConfigFormat.StaticConfig();
     staticConfig.setTargets(ImmutableList.of(nodeAddress + ":" + yqlServerHttpPort));
@@ -2639,7 +2638,7 @@ public class OtelCollectorConfigGenerator {
     Map<String, String> labels = new HashMap<>();
     labels.put("export_type", EXPORT_TYPE_CQL);
     labels.put("service", SERVICE_TSERVER);
-    labels.put(PARAM_SHOW_HELP, DEFAULT_SHOW_HELP);
+    labels.put(PARAM_SHOW_HELP, String.valueOf(metricsExportConfig.isShowHelpEnabled()));
 
     // Set all labels at once
     staticConfig.setLabels(ImmutableMap.copyOf(labels));
@@ -2784,10 +2783,11 @@ public class OtelCollectorConfigGenerator {
           createTserverStaticConfig(nodeAddress, tserverHttpPort, metricsExportConfig));
     }
     if (scrapeConfigTargets.contains(ScrapeConfigTargetType.YSQL_EXPORT)) {
-      staticConfigs.add(createYsqlStaticConfig(nodeAddress, ysqlServerHttpPort));
+      staticConfigs.add(
+          createYsqlStaticConfig(nodeAddress, ysqlServerHttpPort, metricsExportConfig));
     }
     if (scrapeConfigTargets.contains(ScrapeConfigTargetType.CQL_EXPORT)) {
-      staticConfigs.add(createCqlStaticConfig(nodeAddress, yqlServerHttpPort));
+      staticConfigs.add(createCqlStaticConfig(nodeAddress, yqlServerHttpPort, metricsExportConfig));
     }
 
     scrapeConfig.setStatic_configs(staticConfigs);
