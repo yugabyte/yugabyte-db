@@ -1638,6 +1638,43 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadSearchReadsNoRows) {
   ASSERT_OK(check(true));
 }
 
+// The payload of a vector has the key of its row, which could be larger than a block of the vector
+// index file.
+TEST_F(PgVectorIndexUtilTest, StoredPayloadLargeKey) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+
+  constexpr int kNumRows = 4;
+  auto conn = ASSERT_RESULT(MakeTable());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE large_key (k text PRIMARY KEY, embedding vector(3)) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute(
+      "CREATE INDEX large_key_vi ON large_key USING ybhnsw (embedding vector_l2_ops)"));
+
+  auto check = [&conn] {
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchAllAsString(
+        "SELECT left(k, 1), length(k) FROM large_key ORDER BY embedding <-> '[0, 0, 0]' LIMIT 10")),
+        "1, 100000; 2, 100000; 3, 100000; 4, 100000");
+  };
+  auto insert = [&conn](int begin, int end) -> Status {
+    for (int i = begin; i <= end; ++i) {
+      RETURN_NOT_OK(conn.ExecuteFormat(
+          "INSERT INTO large_key VALUES (repeat('$0', 100000), '[$0, 0, 0]')", i));
+    }
+    return Status::OK();
+  };
+
+  ASSERT_OK(insert(1, kNumRows / 2));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_OK(insert(kNumRows / 2 + 1, kNumRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_NO_FATALS(check());
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_NO_FATALS(check());
+  ASSERT_OK(cluster_->CompactTablets());
+  ASSERT_NO_FATALS(check());
+}
+
 // The ybctid of a candidate has its key columns, so a search checks a filter that uses only them
 // without reading rows.
 void PgVectorIndexUtilTest::TestKeyColumnsFilter(StorePayload store_payload, Colocated colocated) {

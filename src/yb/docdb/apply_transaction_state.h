@@ -13,12 +13,17 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
+#include <unordered_map>
 
 #include "yb/common/doc_hybrid_time.h"
+#include "yb/common/entity_ids_types.h"
 #include "yb/common/hybrid_time.h"
 #include "yb/common/opid.h"
 #include "yb/common/transaction.h"
+
+#include "yb/docdb/docdb_fwd.h"
 
 #include "yb/util/result.h"
 
@@ -86,5 +91,34 @@ struct ApplyStateWithCommitInfo {
 
   std::string ToString() const;
 };
+
+// Where each storage resumes applying a large transaction, e.g. after a restart. The regular DB
+// keeps its progress in its apply state record. An inactive state means from the beginning of the
+// transaction.
+// TODO(#40921): Keep the progress of a vector index in its frontier, see LargeApplyProgressMap.
+struct ApplyResumeStates {
+  // Not set when the regular DB is not applied.
+  std::optional<ApplyTransactionState> regular;
+
+  // By vector index table id. An index without an entry is not applied.
+  std::unordered_map<TableId, ApplyTransactionState> vector_indexes;
+
+  // The state the first batch of the apply starts from: the earliest state of the storages.
+  ApplyTransactionState StartState(const TransactionId& transaction_id) const;
+
+  std::string ToString() const;
+};
+
+// A large transaction apply to resume, e.g. after a restart.
+struct PendingApplyState : ApplyStateWithCommitInfo {
+  // Null when every storage resumes from state.
+  ApplyResumeStatesPtr resume_states = nullptr;
+
+  std::string ToString() const;
+};
+
+// The first key of the transaction reverse index. An apply continued from it applies the whole
+// transaction.
+std::string TransactionApplyStartKey(const TransactionId& transaction_id);
 
 } // namespace yb::docdb

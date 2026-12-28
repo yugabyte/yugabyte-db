@@ -1,4 +1,4 @@
-import { Box, MenuItem } from '@material-ui/core';
+import { Box, FormHelperText, MenuItem } from '@material-ui/core';
 import { FormProvider, useForm, useWatch } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
 import { useQueryClient } from 'react-query';
@@ -8,7 +8,8 @@ import {
   YBLabel,
   YBModal,
   YBPasswordField,
-  YBSelectField
+  YBSelectField,
+  YBToggleField
 } from '../../../components';
 import {
   useCreatePerfAdvisorEndpoint,
@@ -43,6 +44,7 @@ interface FormValues {
   metricsAuthType: PerfAdvisorEndpointAuthType;
   metricsUsername: string;
   metricsPassword: string;
+  verifyTls: boolean;
   ybmAccountId: string;
   ybmProjectId: string;
 }
@@ -73,6 +75,7 @@ const EMPTY_FORM_VALUES: Record<keyof FormValues, true> = {
   metricsAuthType: true,
   metricsUsername: true,
   metricsPassword: true,
+  verifyTls: true,
   ybmAccountId: true,
   ybmProjectId: true
 };
@@ -91,6 +94,7 @@ const toFormValues = (endpoint: PerfAdvisorEndpoint | null): FormValues => {
     metricsAuthType: spec?.metrics_auth?.type ?? 'NONE',
     metricsUsername: spec?.metrics_auth?.username ?? '',
     metricsPassword: spec?.metrics_auth?.password ?? '',
+    verifyTls: spec?.verify_tls ?? true,
     ybmAccountId: spec?.ybm_account_id ?? '',
     ybmProjectId: spec?.ybm_project_id ?? ''
   };
@@ -160,6 +164,7 @@ export const AddEditEndpointModal = ({ open, endpoint, onClose }: AddEditEndpoin
         values.metricsAuthType === 'BASIC'
           ? { type: 'BASIC', username: values.metricsUsername, password: values.metricsPassword }
           : { type: 'NONE' },
+      verify_tls: values.verifyTls,
       ybm_account_id: values.ybmAccountId.trim() || undefined,
       ybm_project_id: values.ybmProjectId.trim() || undefined
     };
@@ -346,6 +351,16 @@ export const AddEditEndpointModal = ({ open, endpoint, onClose }: AddEditEndpoin
               </Box>
             </>
           )}
+
+          <Box display="flex" flexDirection="row" alignItems="center">
+            <YBLabel width="220px" dataTestId="Endpoint-VerifyTls-Label">
+              {t(`${I18N}.verifyTls`)}
+            </YBLabel>
+            <Box flex={1}>
+              <YBToggleField control={control} name="verifyTls" />
+              <FormHelperText>{t(`${I18N}.verifyTlsHelper`)}</FormHelperText>
+            </Box>
+          </Box>
 
           <Box display="flex" flexDirection="row" alignItems="center">
             <YBLabel width="220px" dataTestId="Endpoint-YbmAccountId-Label">

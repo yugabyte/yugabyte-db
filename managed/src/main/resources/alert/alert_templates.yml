@@ -2633,6 +2633,29 @@ templates:
         YugabyteDB Aeon integration '{{ $labels.source_name }}' has failed to sync for the
         configured time interval - see its last error under Integrations, Perf Advisor, Aeon
 
+  YBA_OTEL_COLLECTOR_DOWN:
+    name: YBA OTel Collector Down
+    description: >-
+      The OpenTelemetry collector that runs next to YugabyteDB Anywhere is expected to run, to send
+      YBA's own metrics to YugabyteDB Aeon, but YBA's Prometheus can't scrape it
+    queryTemplate: ybp_yba_otel_collector_expected_up{customer_uuid = "__customerUuid__"} == 1
+      and on() absent(up{job="yba-otel-collector"} == 1) == 1
+    createForNewCustomer: true
+    defaultDurationSec: 600
+    defaultThresholdMap:
+      SEVERE:
+        threshold: 1.0
+    targetType: PLATFORM
+    defaultThresholdCondition: LESS_THAN
+    defaultThresholdUnit: STATUS
+    thresholdMaxValue: 1.0
+    thresholdReadOnly: true
+    annotations:
+      summary: >-
+        The OpenTelemetry collector next to YugabyteDB Anywhere is expected to run but has not
+        been reachable for the configured interval - check the otel-collector service (or the
+        yugaware pod's otel-collector container) status and logs
+
   YBA_NODE_CPU_USAGE:
     name: YBA node CPU usage
     description: Average YBA node CPU usage percentage for 30 minutes is above threshold
