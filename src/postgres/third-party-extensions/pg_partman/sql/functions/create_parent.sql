@@ -98,10 +98,11 @@ yb_v_table_name := split_part(p_parent_table, '.', 2);
 EXECUTE format('SELECT is_colocated FROM yb_table_properties(%L::regclass)', quote_ident(yb_v_schema_name) || '.' || quote_ident(yb_v_table_name))
 INTO yb_v_is_colocated_table;
 
--- YB: Disable create_parent call for colocated table.
-IF yb_v_is_colocated_table = true THEN
-    RAISE EXCEPTION 'Partition table % is a colocated table hence registering it to pg_partman maintenance is not supported', p_parent_table;
-END IF;
+-- YB: Without table level locks, a schema change of a colocated table, such as ATTACH PARTITION or
+-- ALTER OWNER, aborts every other transaction on the colocation tablet, this one included (#24515).
+IF yb_v_is_colocated_table AND NOT yb_v_use_native_txn_ddl_and_locks THEN
+    RAISE EXCEPTION 'Partition table % is a colocated table hence registering it to pg_partman maintenance requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', p_parent_table;
+END IF; -- yb_v_is_colocated_table AND NOT yb_v_use_native_txn_ddl_and_locks
 
 IF p_upsert <> '' THEN
     IF current_setting('server_version_num')::int < 90500 THEN
@@ -194,7 +195,15 @@ IF p_type = 'native' THEN
     IF p_template_table IS NULL THEN
         v_template_schema := '@extschema@';
         v_template_tablename := @extschema@.check_name_length('template_'||v_parent_schema||'_'||v_parent_tablename);
+
+        -- YB: Give the template the parent's colocation, as create_partition_* do for children.
+        -- Otherwise, without table level locks, the ALTER OWNER below would abort the other
+        -- transactions on the colocation tablet.
+        IF yb_is_database_colocated() AND NOT yb_v_is_colocated_table THEN
+            EXECUTE format('CREATE TABLE IF NOT EXISTS %I.%I (LIKE %I.%I) WITH (colocation = false)', '@extschema@', v_template_tablename, v_parent_schema, v_parent_tablename);
+        ELSE
         EXECUTE format('CREATE TABLE IF NOT EXISTS %I.%I (LIKE %I.%I)', '@extschema@', v_template_tablename, v_parent_schema, v_parent_tablename);
+        END IF; -- yb_is_database_colocated() AND NOT yb_v_is_colocated_table
 
         SELECT pg_get_userbyid(c.relowner) INTO v_parent_owner 
         FROM pg_catalog.pg_class c
@@ -777,6 +786,17 @@ IF p_type = 'native' AND current_setting('server_version_num')::int >= 110000 TH
     -- resulting table is the same.
     v_sql := v_sql || ' INCLUDING INDEXES ';
     v_sql := v_sql || ')';
+
+    -- YB: Give the default the parent's colocation, as create_partition_* do for children, and
+    -- create it in the parent's tablespace, as upstream does since 5.1.0, instead of moving it
+    -- there below, since YB refuses to move a single colocated table.
+    IF yb_is_database_colocated() AND NOT yb_v_is_colocated_table THEN
+        v_sql := v_sql || ' WITH (colocation = false)';
+    END IF;
+    IF v_parent_tablespace IS NOT NULL THEN
+        v_sql := v_sql || format(' TABLESPACE %I', v_parent_tablespace);
+    END IF;
+
     EXECUTE v_sql;
     v_sql := format('ALTER TABLE %I.%I ATTACH PARTITION %I.%I DEFAULT'
         , v_parent_schema, v_parent_tablename, v_parent_schema, v_default_partition);
@@ -788,10 +808,15 @@ IF p_type = 'native' AND current_setting('server_version_num')::int >= 110000 TH
     END IF;
 
 
+    -- YB: Skip the move for a colocated default, since YB refuses to move a single colocated table.
+    -- A default created above is in the parent's tablespace already, so nothing moves.
+    IF NOT (SELECT is_colocated FROM yb_table_properties(
+            (quote_ident(v_parent_schema) || '.' || quote_ident(v_default_partition))::regclass)) THEN
     IF current_setting('server_version_num')::int >= 120000 AND v_parent_tablespace IS NOT NULL THEN
         -- Tablespace managed via inherit_template_properties() call below if PG11 or earliser
         EXECUTE format('ALTER TABLE %I.%I SET TABLESPACE %I', v_parent_schema, v_default_partition, v_parent_tablespace);
     END IF;
+    END IF; -- YB: NOT the default's is_colocated
 
     -- Manage template inherited properies
     PERFORM @extschema@.inherit_template_properties(p_parent_table, v_parent_schema, v_default_partition);

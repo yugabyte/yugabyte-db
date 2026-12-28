@@ -263,6 +263,15 @@ FOR v_relopt IN
     FROM pg_catalog.pg_class
     WHERE oid = v_template_oid
 LOOP
+
+    -- YB: A table's colocation is fixed when it is created, and create_partition_* give each child
+    -- its parent's. ALTER TABLE can't change it, but would still store the template's colocation
+    -- option in the child's reloptions, which ysql_dump writes out: a colocated child stored with
+    -- colocation = false then fails to restore.
+    IF split_part(v_relopt.value, '=', 1) IN ('colocated', 'colocation') THEN
+        CONTINUE;
+    END IF;
+
     v_sql := format('ALTER TABLE %I.%I SET (%s)'
                     , v_child_schema
                     , v_child_tablename

@@ -58,6 +58,8 @@ yb_v_child_table                record;
 yb_v_child_tables               text[] := '{}';
 yb_v_is_child_table_attached    boolean;
 yb_v_constraint_name            text;
+yb_v_is_colocated_parent        boolean;
+yb_v_use_native_txn_ddl_and_locks boolean := pg_catalog.yb_pg_partman_check_native_txn_ddl_and_locks();
 
 BEGIN
 /*
@@ -112,6 +114,16 @@ JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
 LEFT OUTER JOIN pg_catalog.pg_tablespace t ON c.reltablespace = t.oid
 WHERE n.nspname = split_part(p_parent_table, '.', 1)::name
 AND c.relname = split_part(p_parent_table, '.', 2)::name;
+
+-- YB: A set that create_parent registered on the native path stays colocated if that path is
+-- turned off later. Refuse it then, before any DDL: without table level locks, a schema change of a
+-- colocated table aborts every other transaction on the colocation tablet.
+SELECT is_colocated INTO yb_v_is_colocated_parent
+FROM yb_table_properties(
+    (quote_ident(v_parent_schema) || '.' || quote_ident(v_parent_tablename))::regclass);
+IF yb_v_is_colocated_parent AND NOT yb_v_use_native_txn_ddl_and_locks THEN
+    RAISE EXCEPTION 'Partition table % is a colocated table hence maintaining it with pg_partman requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', p_parent_table;
+END IF; -- yb_v_is_colocated_parent AND NOT yb_v_use_native_txn_ddl_and_locks
 
 SELECT general_type INTO v_control_type FROM @extschema@.check_control_type(v_parent_schema, v_parent_tablename, v_control);
 IF v_control_type <> 'time' THEN 
@@ -263,6 +275,17 @@ FOREACH v_time IN ARRAY p_partition_times LOOP
         END IF;
     END IF;
 
+    -- YB: In a colocated database a child is colocated unless it opts out, whatever its parent's
+    -- colocation, so give it the parent's.
+    IF yb_is_database_colocated() AND NOT yb_v_is_colocated_parent THEN
+        v_sql := v_sql || ' WITH (colocation = false)';
+    END IF;
+    -- YB: Create the child in the parent's tablespace, as upstream does since 5.1.0, instead of
+    -- moving it there below, since YB refuses to move a single colocated table.
+    IF v_parent_tablespace IS NOT NULL THEN
+        v_sql := v_sql || format(' TABLESPACE %I', v_parent_tablespace);
+    END IF;
+
     IF v_exists = 0 THEN
         RAISE DEBUG 'create_partition_time v_sql: %', v_sql;
         EXECUTE v_sql;
@@ -270,6 +293,11 @@ FOREACH v_time IN ARRAY p_partition_times LOOP
 
     IF v_partition_type = 'native' THEN
 
+        -- YB: A child created above is in the parent's tablespace already. Move one that existed
+        -- before, unless it is colocated: YB refuses to move a single colocated table, so that one
+        -- is attached where it is.
+        IF v_exists > 0 AND NOT (SELECT is_colocated FROM yb_table_properties(
+                (quote_ident(v_parent_schema) || '.' || quote_ident(v_partition_name))::regclass)) THEN
         IF current_setting('server_version_num')::int >= 120000 THEN
             -- PG12 fixed tablespace marking on the parent of a native partition set
             -- Versions older than 12 handle tablespace setting via inherit_template_properties() call below
@@ -277,6 +305,7 @@ FOREACH v_time IN ARRAY p_partition_times LOOP
                 EXECUTE format('ALTER TABLE %I.%I SET TABLESPACE %I', v_parent_schema, v_partition_name, v_parent_tablespace);
             END IF;
         END IF;
+        END IF; -- YB: v_exists > 0 AND NOT the child's is_colocated
 
         IF v_template_table IS NOT NULL THEN
             PERFORM @extschema@.inherit_template_properties(p_parent_table, v_parent_schema, v_partition_name);

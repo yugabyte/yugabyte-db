@@ -141,6 +141,14 @@ FROM pg_catalog.pg_tables
 WHERE schemaname = split_part(p_parent_table, '.', 1)::name
 AND tablename = split_part(p_parent_table, '.', 2)::name;
 
+-- YB: Refuse a colocated parent when the native path is off, as create_partition_* do: without
+-- table level locks, detaching a colocated partition aborts every other transaction on the
+-- colocation tablet.
+IF NOT yb_v_use_native_txn_ddl_and_locks AND (SELECT is_colocated FROM yb_table_properties(
+        (quote_ident(v_parent_schema) || '.' || quote_ident(v_parent_tablename))::regclass)) THEN
+    RAISE EXCEPTION 'Partition table % is a colocated table hence maintaining it with pg_partman requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', p_parent_table;
+END IF; -- NOT yb_v_use_native_txn_ddl_and_locks AND the parent's is_colocated
+
 -- Loop through child tables starting from highest to get current max value in partition set
 -- Avoids doing a scan on entire partition set and/or getting any values accidentally in parent.
 FOR v_row_max_id IN
