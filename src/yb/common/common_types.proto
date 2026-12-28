@@ -214,6 +214,15 @@ enum PgReplicaIdentity {
   CHANGE = 3;
 }
 
+// A replica identity that a table has from a commit time on. In a list, in the order of
+// from_time.
+message PgReplicaIdentityFromTimePB {
+  // Hybrid time. A change that commits at or after it has this replica identity, up to the
+  // from_time of the next entry.
+  optional fixed64 from_time = 1;
+  optional PgReplicaIdentity replica_identity = 2;
+}
+
 enum XClusterReplicationType {
   XCLUSTER_NON_TRANSACTIONAL = 0;  // YCQL and YSQL. Unidirectional and Bidirectional. Table level.
   XCLUSTER_YSQL_TRANSACTIONAL = 1; // YSQL, Unidirectional only. Table level.

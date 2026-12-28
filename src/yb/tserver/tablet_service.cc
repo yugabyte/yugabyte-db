@@ -47,6 +47,7 @@
 #include "yb/client/transaction_pool.h"
 
 #include "yb/common/colocated_util.h"
+#include "yb/common/common_flags.h"
 #include "yb/common/pg_types.h"
 #include "yb/common/pgsql_error.h"
 #include "yb/common/ql_value.h"
@@ -2057,6 +2058,20 @@ Status TabletServiceAdminImpl::SetupCDCSDKRetentionOnNewTablet(
   RETURN_NOT_OK(
       set_failed_on_error(ResultToStatus(tablet_peer->SetAllInitialCDCSDKRetentionBarriers(
           data.op_id, server_->Clock()->Now(), true /* require_history_cutoff */))));
+
+  // For a stream without a replica identity map, the history of the table is kept from here on
+  // only while the field that this sets says so. The table starts with the replica identity it
+  // is created with. Any decision of the master is later than this one. Only the internal streams
+  // of the CDC table use the field, so it is not persisted without the CDC table.
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table) {
+    const auto schema = tablet_peer->tablet_metadata()->schema();
+    const auto& table_properties = schema->table_properties();
+    RETURN_NOT_OK(set_failed_on_error(tablet_peer->tablet_metadata()->SetCdcHistoryRetention(
+        TableId(),
+        table_properties.HasReplicaIdentity() &&
+            table_properties.replica_identity() != PgReplicaIdentity::CHANGE,
+        HybridTime::kMin)));
+  }
 
   TEST_SYNC_POINT("SetupCDCSDKRetentionOnNewTablet::End");
 
