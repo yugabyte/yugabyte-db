@@ -2342,7 +2342,9 @@ Status PgApiImpl::ExitSeparateDdlTxnMode(PgOid db_oid, bool is_silent_modificati
 }
 
 Status PgApiImpl::ClearSeparateDdlTxnMode() {
-  ClearSessionState(kMinSubTransactionId);
+  // A failed DDL reaches this before its subtransaction aborts, and the statement that ran the DDL
+  // can be in an enclosing subtransaction. That statement must keep its state.
+  ClearSessionState(pg_txn_manager_->GetActiveSubTransactionId());
   return pg_txn_manager_->ExitSeparateDdlTxnModeWithAbort();
 }
 

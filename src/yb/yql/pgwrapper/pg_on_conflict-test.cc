@@ -569,6 +569,22 @@ class PgOnConflictReadCommittedTest : public PgOnConflictTest {
   }
 };
 
+class PgOnConflictSeparateDdlTxnTest : public PgOnConflictTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
+    PgOnConflictTest::UpdateMiniClusterOptions(opts);
+    // A DDL then runs in its own transaction. The other flags depend on transactional DDL.
+    for (const auto* flag : {
+        "--enable_object_locking_for_table_locks=false",
+        "--ysql_yb_ddl_transaction_block_enabled=false",
+        "--ysql_yb_enable_ddl_savepoint_support=false",
+        "--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=false",
+        "--ysql_enable_concurrent_ddl=false"}) {
+      opts->extra_tserver_flags.push_back(flag);
+    }
+  }
+};
+
 namespace {
 
 const std::string kSecondTimeError = "cannot affect row a second time";
@@ -1024,6 +1040,21 @@ void CheckManyRollbacks(PGConn* conn) {
       "301, 100, 0");
 }
 
+// A DDL fails inside an exception block. Without transactional DDL the DDL error path clears the
+// session state before the subtransaction aborts. That clear must keep the outer buffer too.
+void CheckFailedDdlInExceptionBlock(PGConn* conn) {
+  ASSERT_OK(UseFreshSchema(conn, "failed_ddl_in_exception_block"));
+  ASSERT_OK(conn->Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn->Execute("INSERT INTO t VALUES (1, 0), (2, 0)"));
+  ASSERT_OK(CreateFunction(
+      conn, "f(x INT)",
+      "BEGIN CREATE TABLE t (k INT); EXCEPTION WHEN duplicate_table THEN NULL; END; RETURN x;"));
+  ASSERT_OK(conn->Execute(
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30) "
+      "ON CONFLICT (k) DO UPDATE SET v = f(EXCLUDED.v)"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "t")), "1, 10; 2, 20; 3, 30");
+}
+
 void CheckAllSubtxnScenarios(PGConn* conn) {
   ASSERT_NO_FATALS(CheckRollbackInDoUpdate(conn));
   ASSERT_NO_FATALS(CheckNestedIntentsDropped(conn));
@@ -1085,6 +1116,19 @@ TEST_F_EX(PgOnConflictTest, SubtxnRollbackReadCommitted, PgOnConflictReadCommitt
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SHOW transaction_isolation")),
             "read committed");
   ASSERT_NO_FATALS(CheckAllSubtxnScenarios(&conn));
+}
+
+TEST_F(PgOnConflictTest, SubtxnRollbackFailedDdl) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_NO_FATALS(CheckFailedDdlInExceptionBlock(&conn));
+}
+
+// Release builds default to transactional DDL, which skips the DDL error path under test.
+TEST_F_EX(PgOnConflictTest, SubtxnRollbackFailedDdlInSeparateTxn, PgOnConflictSeparateDdlTxnTest) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SHOW yb_ddl_transaction_block_enabled")),
+            "off");
+  ASSERT_NO_FATALS(CheckFailedDdlInExceptionBlock(&conn));
 }
 
 } // namespace pgwrapper
