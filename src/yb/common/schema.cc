@@ -286,6 +286,7 @@ void TableProperties::AlterFromTablePropertiesPB(const TablePropertiesPB& pb) {
 
   // Don't merge yb_bloom_filter_prefix_columns: it can't change after table creation, but REPLICA
   // IDENTITY resends all cached properties.
+  // TODO(bloom_filter): merge it if we support ALTER INDEX ... SET later.
 }
 
 void TableProperties::Reset() {

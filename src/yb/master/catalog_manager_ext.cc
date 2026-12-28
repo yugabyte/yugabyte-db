@@ -2462,9 +2462,12 @@ Status CatalogManager::ImportTableEntry(
     // We also ensure that the number of columns is the same for both regular tables and indexes.
     // Additionally, for indexes, we compare the column ids as we expect them to be
     // preserved.
+    // The YSQL dump can create the table with another yb_bloom_filter_prefix_columns value than the
+    // one in the snapshot, or without a value. This is safe, because each SST file stores the name
+    // of its filter policy.
     const vector<ColumnId>& column_ids = schema.column_ids();
     if (table_data->validate_schema &&
-        (!persisted_schema.Equals(schema, comparator) ||
+        (!persisted_schema.Equals(schema, comparator, IgnoreBloomFilterPrefixColumns::kTrue) ||
          persisted_schema.column_ids().size() != column_ids.size() ||
          (table->is_index() && persisted_schema.column_ids() != column_ids))) {
       const string msg = Format(

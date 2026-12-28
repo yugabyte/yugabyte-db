@@ -347,6 +347,9 @@ class ContiguousRow;
 
 inline constexpr uint32_t kCurrentPartitioningVersion = 1;
 
+// Whether a comparison ignores TableProperties::bloom_filter_prefix_columns().
+YB_STRONGLY_TYPED_BOOL(IgnoreBloomFilterPrefixColumns);
+
 class TableProperties {
  public:
   inline TableProperties() {
@@ -356,7 +359,21 @@ class TableProperties {
   // Containing counters is a internal property instead of a user-defined property, so we don't use
   // it when comparing table properties.
   bool operator==(const TableProperties& other) const {
+    return Equals(other, IgnoreBloomFilterPrefixColumns::kFalse);
+  }
+
+  bool operator!=(const TableProperties& other) const {
+    return !(*this == other);
+  }
+
+  bool Equals(
+      const TableProperties& other, IgnoreBloomFilterPrefixColumns ignore_prefix_columns) const {
     if (!Equivalent(other)) {
+      return false;
+    }
+
+    if (!ignore_prefix_columns &&
+        bloom_filter_prefix_columns_ != other.bloom_filter_prefix_columns_) {
       return false;
     }
 
@@ -369,11 +386,6 @@ class TableProperties {
     // Ignoring partitioning_version_.
     // Ignoring owns_vector_reverse_mapping_.
     // Ignoring writes_vector_reverse_mapping_.
-    // Ignoring bloom_filter_prefix_columns_.
-  }
-
-  bool operator!=(const TableProperties& other) const {
-    return !(*this == other);
   }
 
   bool Equivalent(const TableProperties& other) const {
@@ -562,8 +574,11 @@ class TableProperties {
   // This is optional since its a ysql only field
   std::optional<PgReplicaIdentity> ysql_replica_identity_;
 
-  // Ignored in operator==, Equivalent() and AlterFromTablePropertiesPB(), so restore and xCluster
-  // don't fail when the values differ, and ALTER doesn't change it.
+  // Like default_time_to_live_, compared in operator== but ignored in Equivalent(), so xCluster
+  // doesn't fail when the values differ. Snapshot import also ignores it, see
+  // IgnoreBloomFilterPrefixColumns.
+  // Like owns_vector_reverse_mapping_, not changed by AlterFromTablePropertiesPB() until we support
+  // ALTER INDEX ... SET for it.
   std::optional<uint32_t> bloom_filter_prefix_columns_;
 };
 
@@ -970,10 +985,15 @@ class Schema : public MissingValueProvider {
   // Return true if the schemas have exactly the same set of columns
   // and respective types, and the same table properties.
   template <typename ColumnComparator>
-  bool Equals(const Schema &other, ColumnComparator comp) const {
+  bool Equals(
+      const Schema &other, ColumnComparator comp,
+      IgnoreBloomFilterPrefixColumns ignore_prefix_columns =
+          IgnoreBloomFilterPrefixColumns::kFalse) const {
     if (this == &other) return true;
     if (this->num_key_columns_ != other.num_key_columns_) return false;
-    if (this->table_properties_ != other.table_properties_) return false;
+    if (!this->table_properties_.Equals(other.table_properties_, ignore_prefix_columns)) {
+      return false;
+    }
     if (this->cols_.size() != other.cols_.size()) return false;
 
     for (size_t i = 0; i < other.cols_.size(); i++) {
