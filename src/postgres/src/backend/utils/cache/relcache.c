@@ -6124,6 +6124,7 @@ RelationRebuildRelation(Relation relation)
 
 		/* YB declarations */
 		bool		yb_keep_pgstats;
+		bool		yb_keep_dummy_index;
 
 		/* Build temporary entry, but don't link it into hashtable */
 		newrel = RelationBuildDesc(save_relid, false);
@@ -6203,6 +6204,15 @@ RelationRebuildRelation(Relation relation)
 		keep_partkey = (relation->rd_partkey != NULL);
 
 		/*
+		 * YB: yb_index_check() scans the base table through dummy index fields
+		 * that yb_dummy_baserel_index_open() sets on the open entry.  They are
+		 * not in the catalogs, so the new entry does not have them.
+		 */
+		yb_keep_dummy_index = (relation->rd_index != NULL &&
+							   (relation->rd_rel->relkind == RELKIND_RELATION ||
+								relation->rd_rel->relkind == RELKIND_MATVIEW));
+
+		/*
 		 * Perform swapping of the relcache entry contents.  Within this
 		 * process the old entry is momentarily invalid, so there *must* be no
 		 * possibility of CHECK_FOR_INTERRUPTS within this sequence. Do it in
@@ -6267,6 +6277,13 @@ RelationRebuildRelation(Relation relation)
 		{
 			SWAPFIELD(PartitionKey, rd_partkey);
 			SWAPFIELD(MemoryContext, rd_partkeycxt);
+		}
+		/* YB: preserve the dummy index fields if they are in use */
+		if (yb_keep_dummy_index)
+		{
+			SWAPFIELD(Form_pg_index, rd_index);
+			SWAPFIELD(const struct IndexAmRoutine *, rd_indam);
+			SWAPFIELD(Oid *, rd_opfamily);
 		}
 		if (newrel->rd_pdcxt != NULL || newrel->rd_pddcxt != NULL)
 		{
