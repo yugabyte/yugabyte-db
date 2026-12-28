@@ -4381,6 +4381,49 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestHiddenTabletDeletionOfUnpolle
   }
 }
 
+// The lookup of a slot by name skips a table that the master has deleted but that the stream does
+// not list in dropped_table_id. Without dropped_table_id, and without the background cleanup of
+// the stream metadata, such a table stays in replica_identity_map.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestSlotLookupSkipsDeletedTableNotInDroppedList) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_use_dropped_table_list_for_cleanup) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_disable_drop_table_cleanup) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_update_restart_time_interval_secs) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_parent_tablet_deletion_task_retry_secs) = 2;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) =
+      true;
+
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* populate_safepoint_record */));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test_table"));
+  const auto slot_name = "test_slot";
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(slot_name));
+  ASSERT_OK(InitVirtualWAL(
+      stream_id, {table.table_id()}, kVWALSessionId1, nullptr /*vslot_hash_range */,
+      true /* include_oid_to_relfilenode */));
+
+  ASSERT_OK(WriteRowsHelper(0, 1, &test_cluster_, true, 2, table.table_name().c_str()));
+  ASSERT_OK(conn.ExecuteFormat("DROP TABLE $0", table.table_name()));
+
+  ASSERT_OK(PollTillRestartTimeExceedsTableHideTime(stream_id, table));
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        SleepFor(MonoDelta::FromSeconds(1));
+        return test_client()->GetTabletsFromTableId(table.table_id(), 0, &tablets).IsNotFound();
+      },
+      MonoDelta::FromSeconds(60), "Timed out waiting for the hidden table to be deleted"));
+
+  const auto stream = ASSERT_RESULT(GetCDCStream(stream_id)).stream();
+  ASSERT_TRUE(stream.replica_identity_map().contains(table.table_id()));
+  ASSERT_TRUE(stream.dropped_table_id().empty());
+
+  std::unordered_map<uint32_t, PgReplicaIdentity> replica_identities;
+  ASSERT_OK(test_client()->GetCDCStream(ReplicationSlotName(slot_name), &replica_identities));
+  ASSERT_EQ(replica_identities.size(), NumberOfCatalogTablesBeingPolledByCDC());
+}
+
 // TODO(cdc): https://github.com/yugabyte/yugabyte-db/issues/31970
 // requires_fresh_db: this test sets cdc_intent_retention_ms=0 mid-test and then asserts that
 // children inherit the parent tablet's checkpoint after parent deletion.  With retention=0 the
