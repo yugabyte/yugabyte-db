@@ -56,7 +56,7 @@ class PgSessionGuard;
 
 #define PG_CLIENT_SESSION_METHODS \
     (AlterDatabase) \
-    (AlterPublicationAddTables) \
+    (AlterPublicationModifyTables) \
     (AlterTable) \
     (StartTableBackfill) \
     (CreateDatabase) \

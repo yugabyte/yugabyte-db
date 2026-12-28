@@ -159,7 +159,11 @@ func (h *Server) target(pod *corev1.Pod) (guard.Target, bool) {
 		return guard.Target{}, false
 	}
 	t.Type = guard.ServerType(m[1])
-	t.Host = podAddress(h.opts.PodAddressTemplate, pod, h.opts.ClusterDomain)
+	if h.opts.PodHost != nil {
+		t.Host = h.opts.PodHost(pod)
+	} else {
+		t.Host = podAddress(h.opts.PodAddressTemplate, pod, h.opts.ClusterDomain)
+	}
 	return t, true
 }
 

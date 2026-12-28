@@ -400,6 +400,40 @@ error:
 	return -1;
 }
 
+/*
+ * YB: Poll the socket of the server just attached to the client. If its
+ * backend is gone, close the server and return true: the caller must then
+ * attach again. Does nothing for a server that is not connected yet, or when
+ * the pool has pool_attach_check disabled.
+ */
+bool yb_od_frontend_close_disconnected_server(od_client_t *client,
+					      char *context)
+{
+	od_instance_t *instance = client->global->instance;
+	od_router_t *router = client->global->router;
+	od_server_t *server = client->server;
+
+	if (server->io.io == NULL ||
+	    !((od_route_t *)server->route)->rule->pool->attach_check)
+		return false;
+
+	int rc = od_io_poll(&server->io);
+	if (rc != 0) {
+		od_error(&instance->logger, context, client, server,
+			 "server fd poll failed, errno=%d (%s)",
+			 machine_errno(), strerror(machine_errno()));
+	}
+
+	if (machine_connected(server->io.io))
+		return false;
+
+	od_log(&instance->logger, context, client, server,
+	       "server disconnected (%s), close connection and retry attach",
+	       od_io_error(&server->io));
+	od_router_close(router, client);
+	return true;
+}
+
 static inline od_frontend_status_t
 od_frontend_attach(od_client_t *client, char *context,
 		   kiwi_params_t *route_params)
@@ -422,27 +456,10 @@ od_frontend_attach(od_client_t *client, char *context,
 			return OD_EATTACH;
 		}
 
-		od_server_t *server = client->server;
-		if (server->io.io &&
-		    ((od_route_t *)server->route)->rule->pool->attach_check) {
-			int rc = od_io_poll(&server->io);
-			if (rc != 0) {
-				od_error(&instance->logger, context, client,
-					 server,
-					 "server fd poll failed, errno=%d (%s)",
-					 machine_errno(),
-					 strerror(machine_errno()));
-			}
+		if (yb_od_frontend_close_disconnected_server(client, context))
+			continue;
 
-			if (!machine_connected(server->io.io)) {
-				od_log(&instance->logger, context, client,
-				       server,
-				       "server disconnected (%s), close connection and retry attach",
-				       od_io_error(&server->io));
-				od_router_close(router, client);
-				continue;
-			}
-		}
+		od_server_t *server = client->server;
 		od_debug(&instance->logger, context, client, server,
 			 "client %s%.*s attached to %s%.*s",
 			 client->id.id_prefix,
@@ -3262,6 +3279,28 @@ void od_frontend(void *arg)
 				 client->yb_ycm_client_addr, client->yb_ycm_client_port);
 	}
 
+	/*
+	 * YB: The address and port the logical client connected to, for
+	 * inet_server_addr() and inet_server_port(), sent the same way as the
+	 * client's. The port always equals the ysql_conn_mgr_port flag, and so
+	 * does the address when pgsql_proxy_bind_address names a single one, so
+	 * Postgres could read both from the tserver. But a wildcard or
+	 * multi-address bind accepts on several addresses, and only this socket
+	 * knows which one the client used. Take both from it, the source of
+	 * truth, rather than keep a second path for the port.
+	 */
+	char server_ip[64];
+	od_getsockname(client->io.io, server_ip, sizeof(server_ip), 1, 0);
+	if (server_ip[0] != '\0' && server_ip[0] != '<') {
+		snprintf(client->yb_ycm_server_addr,
+			 sizeof(client->yb_ycm_server_addr), "%s", server_ip);
+		od_getsockname(client->io.io, client->yb_ycm_server_port,
+			       sizeof(client->yb_ycm_server_port), 0, 1);
+		od_debug(&instance->logger, "startup", client, NULL,
+				 "client " YB_YCM_SERVER_ADDR " = %s, " YB_YCM_SERVER_PORT " = %s",
+				 client->yb_ycm_server_addr, client->yb_ycm_server_port);
+	}
+
 	/* client authentication */
 	if (rc == OK_RESPONSE)
 		rc = od_auth_frontend(client);
@@ -3526,17 +3565,29 @@ int yb_execute_on_control_connection(od_client_t *client,
 		goto failed_to_acquire_control_connection;
 	}
 
-	/* attach */
-	status = od_router_attach(router, control_conn_client, false, client);
-	if (status != OD_ROUTER_OK) {
-		od_debug(
-			&instance->logger, "control connection",
-			control_conn_client, NULL,
-			"failed to attach internal client for control connection to route: %s",
-			od_router_status_to_str(status));
-		od_router_unroute(router, control_conn_client);
-		od_client_free_extended(control_conn_client);
-		goto failed_to_acquire_control_connection;
+	/*
+	 * attach
+	 *
+	 * YB: A pooled control connection whose backend has died (for example
+	 * after a PostgreSQL restart) is closed here, and the attach is
+	 * retried, instead of failing the client's login on it.
+	 */
+	for (;;) {
+		status = od_router_attach(router, control_conn_client, false,
+					  client);
+		if (status != OD_ROUTER_OK) {
+			od_debug(
+				&instance->logger, "control connection",
+				control_conn_client, NULL,
+				"failed to attach internal client for control connection to route: %s",
+				od_router_status_to_str(status));
+			od_router_unroute(router, control_conn_client);
+			od_client_free_extended(control_conn_client);
+			goto failed_to_acquire_control_connection;
+		}
+		if (!yb_od_frontend_close_disconnected_server(
+			    control_conn_client, "control connection"))
+			break;
 	}
 
 	od_server_t *server;

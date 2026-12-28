@@ -33,9 +33,8 @@ void TwoGroupMutex::Lock(Side& mine, const Side& other) {
   }
   ++mine.waiting;
   auto phase = mine.phase;
-  mine.cond.wait(lock, [this, &mine, phase] { return mode_ == mine.mode && mine.phase != phase; });
-  --mine.waiting;
-  ++active_;
+  // StartPhase admits this request into active_, so the phase cannot end before it runs.
+  mine.cond.wait(lock, [&mine, phase] { return mine.phase != phase; });
 }
 
 void TwoGroupMutex::Unlock(Side& mine, Side& other) {
@@ -65,6 +64,11 @@ void TwoGroupMutex::Unlock(Side& mine, Side& other) {
 std::condition_variable& TwoGroupMutex::StartPhase(Side& side) {
   mode_ = side.mode;
   ++side.phase;
+  // Admits all the waiters at once. Counting each one only once it woke let the first one to wake
+  // end the phase while the others were still waking, so under steady contention a phase could
+  // admit a single request.
+  active_ += side.waiting;
+  side.waiting = 0;
   return side.cond;
 }
 

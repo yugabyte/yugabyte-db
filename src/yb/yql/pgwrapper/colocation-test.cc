@@ -701,9 +701,10 @@ TEST_F(ColocatedDBTest, MasterFailoverPromotesEachPreparingTable) {
       auto conn = ASSERT_RESULT(ConnectToDB(db_name));
       pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
       // The two concurrent DDLs conflict when the second one commits, after its table was created.
+      // The conflict surfaces as a serialization error or as a read restart.
       for (;;) {
         auto status = conn.ExecuteFormat("CREATE TABLE t$0 (key INT PRIMARY KEY, value INT)", i);
-        if (!IsSerializeAccessError(status)) {
+        if (!HasTransactionError(status)) {
           ASSERT_OK(status);
           break;
         }

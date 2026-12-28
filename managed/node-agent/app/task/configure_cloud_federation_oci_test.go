@@ -161,3 +161,30 @@ func TestOciTokenFresh(t *testing.T) {
 		}
 	}
 }
+
+func TestDropStaleOciRefresher(t *testing.T) {
+	for name, tc := range map[string]struct {
+		handler *ConfigureCloudFederation
+		removed bool
+	}{
+		"aws source removes the refresher": {gcsHandler(testAudience), true},
+		"gcp source removes the refresher": {
+			s3Handler("arn:aws:iam::123456789012:role/r", testAudience, "p"), true,
+		},
+		"oci source keeps the refresher": {ociHandler(testAudience, testDomain), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			called := false
+			err := tc.handler.dropStaleOciRefresher(context.Background(), func(context.Context) error {
+				called = true
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if called != tc.removed {
+				t.Errorf("remove called = %v, want %v", called, tc.removed)
+			}
+		})
+	}
+}

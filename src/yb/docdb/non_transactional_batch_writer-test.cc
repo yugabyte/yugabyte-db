@@ -17,6 +17,7 @@
 #include "yb/docdb/docdb-internal.h"
 #include "yb/docdb/docdb-test.h"
 
+#include "yb/docdb/apply_transaction_state.h"
 #include "yb/docdb/consensus_frontier.h"
 #include "yb/docdb/docdb.messages.h"
 #include "yb/docdb/doc_vector_index.h"
@@ -30,6 +31,8 @@
 
 #include "yb/vector_index/vector_index_fwd.h"
 #include "yb/vector_index/vector_lsm_deletions.h"
+
+DECLARE_int32(txn_max_apply_batch_records);
 
 namespace yb::docdb {
 
@@ -51,9 +54,10 @@ class CountingVectorIndex : public DocVectorIndex {
     size_t num_entries = 0;
   };
 
-  CountingVectorIndex(Slice table_key_prefix, ColumnId column_id, HybridTime hybrid_time)
+  CountingVectorIndex(
+      Slice table_key_prefix, ColumnId column_id, HybridTime hybrid_time, TableId table_id)
       : table_key_prefix_(table_key_prefix.ToBuffer()), column_id_(column_id),
-        hybrid_time_(hybrid_time) {}
+        hybrid_time_(hybrid_time), table_id_(std::move(table_id)) {}
 
   Slice indexed_table_key_prefix() const override { return table_key_prefix_; }
   ColumnId column_id() const override { return column_id_; }
@@ -81,20 +85,27 @@ class CountingVectorIndex : public DocVectorIndex {
   // the table.
   bool StoresPayload() const override { return false; }
 
+  const TableId& table_id() const override { return table_id_; }
+
   // Unused on the external-apply vector-feed path.
-  const TableId& table_id() const override { LOG(FATAL) << "Unexpected call"; }
   const PgVectorIdxOptionsPB& options() const override { LOG(FATAL) << "Unexpected call"; }
   const std::string& path() const override { LOG(FATAL) << "Unexpected call"; }
   const DocVectorIndexContext& context() const override { LOG(FATAL) << "Unexpected call"; }
   const DocVectorIndexMetrics& metrics() const override { LOG(FATAL) << "Unexpected call"; }
   Result<bool> IsEligibleVector(Slice) const override { LOG(FATAL) << "Unexpected call"; }
+  std::optional<vector_index::VectorLSMDeletionsLookup> DeletionsLookup() const override {
+    LOG(FATAL) << "Unexpected call";
+  }
+  HybridTime MinVectorHybridTime() const override {
+    LOG(FATAL) << "Unexpected call";
+  }
   Result<DocVectorIndexViewPtr> CreateImmutableView() override {
     LOG(FATAL) << "Unexpected call";
   }
   size_t EstimateNumVectorsForBytes(size_t) const override { LOG(FATAL) << "Unexpected call"; }
   size_t DefaultChunkCapacity() const override { LOG(FATAL) << "Unexpected call"; }
   Result<DocVectorIndexSearchResult> Search(
-      Slice, const vector_index::SearchOptions&, bool, DocVectorIndexReverseMappingReader&)
+      Slice, const vector_index::SearchOptions&, bool, DocVectorIndexReverseMappingReader*)
       override {
     LOG(FATAL) << "Unexpected call";
   }
@@ -134,6 +145,7 @@ class CountingVectorIndex : public DocVectorIndex {
   const std::string table_key_prefix_;
   const ColumnId column_id_;
   const HybridTime hybrid_time_;
+  const TableId table_id_;
   size_t inserted_entries_ = 0;
   size_t insert_calls_ = 0;
   vector_index::VectorLSMDeletionList deletions_;
@@ -156,12 +168,13 @@ class NonTransactionalBatchWriterTest : public DocDBTestBase {
       const StorageSet& apply_to_storages = StorageSet::All(),
       TableType table_type = TableType::PGSQL_TABLE_TYPE,
       std::atomic<bool>* can_advance_intents_flush_op_id = nullptr,
-      XClusterTargetApplied xcluster_target_applied = XClusterTargetApplied::kFalse) {
+      XClusterTargetApplied xcluster_target_applied = XClusterTargetApplied::kFalse,
+      const KeyBounds& key_bounds = KeyBounds::kNoBounds) {
     ConsensusFrontiers frontiers;
     rocksdb::WriteBatch intents_write_batch;
     NonTransactionalBatchWriter batcher(
-        put_batch, write_ht, batch_ht, intents_db(), &intents_write_batch, *this, frontiers,
-        vector_indexes, apply_to_storages, table_type, can_advance_intents_flush_op_id,
+        put_batch, write_ht, batch_ht, intents_db(), &intents_write_batch, key_bounds, *this,
+        frontiers, vector_indexes, apply_to_storages, table_type, can_advance_intents_flush_op_id,
         xcluster_target_applied);
 
     rocksdb::WriteBatch regular_write_batch;
@@ -238,7 +251,7 @@ class NonTransactionalBatchWriterTest : public DocDBTestBase {
   static std::shared_ptr<CountingVectorIndex> MakeCountingIndex(
       HybridTime hybrid_time = HybridTime::kMin) {
     return std::make_shared<CountingVectorIndex>(
-        /* table_key_prefix = */ Slice(), ColumnId(11), hybrid_time);
+        /* table_key_prefix = */ Slice(), ColumnId(11), hybrid_time, /* table_id= */ TableId());
   }
 
   // The vector column (column_id 11) of a hash partitioned row.
@@ -486,6 +499,49 @@ SubDocKey(DocKey(0x0320, ["h8"], []), [HT{ physical: 6000 w: 3 }]) -> "value17"
 SubDocKey(DocKey(0x0320, ["h8"], []), [HT{ physical: 6000 w: 2 }]) -> "value16"
 SubDocKey(DocKey(0x0384, ["h9"], []), [HT{ physical: 6000 w: 5 }]) -> "value19"
 SubDocKey(DocKey(0x0384, ["h9"], []), [HT{ physical: 6000 w: 4 }]) -> "value18"
+    )#");
+}
+
+// A split child keeps only the intents that a later apply to it still needs.
+TEST_F(NonTransactionalBatchWriterTest, ApplyExternalIntentsWithinKeyBounds) {
+  docdb::LWKeyValueWriteBatchPB put_batch(&arena_);
+  Uuid tablet = ASSERT_RESULT(Uuid::FromString(kTabletUUID));
+  TransactionId txn = ASSERT_RESULT(FullyDecodeTransactionId(kTxnId));
+
+  // One batch per key, as xCluster writes them.
+  for (int hash : {0, 300, 700}) {
+    const DocKey hk(hash, MakeKeyEntryValues(Format("h$0", hash)));
+    std::vector<ExternalIntent> intents = {
+        {DocPath(hk.Encode()), EncodeValue(QLValue::Primitive(Format("value$0", hash)))}};
+    AddExternalIntentsWritePair(&put_batch, txn, kMinSubTransactionId, intents, tablet);
+  }
+  const auto kBatchHT = 5000_usec_ht;
+  const auto kWriteHT = 6000_usec_ht;
+  ASSERT_OK(SendWriteBatch(put_batch, kWriteHT, kBatchHT));
+
+  // The child holds [0, 400). The first producer tablet holds [0, 200): the key at 300 waits for
+  // the apply of the other producer tablet, and the key at 700 belongs to the other child.
+  const KeyBounds key_bounds("", GetEncodedHashPartitionKey(400));
+  auto apply = [&](const std::string& filter_start_key, const std::string& filter_end_key) {
+    put_batch.Clear();
+    AddApplyExternalTxn(&put_batch, txn, kWriteHT, filter_start_key, filter_end_key);
+    return SendWriteBatch(
+        put_batch, kWriteHT, kBatchHT, /* vector_indexes= */ nullptr, StorageSet::All(),
+        TableType::PGSQL_TABLE_TYPE, /* can_advance_intents_flush_op_id= */ nullptr,
+        XClusterTargetApplied::kFalse, key_bounds);
+  };
+  ASSERT_OK(apply("", GetEncodedHashPartitionKey(200)));
+  ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
+SubDocKey(DocKey(0x0000, ["h0"], []), [HT{ physical: 6000 }]) -> "value0"
+TXN EXT 30303030-3030-3030-3030-303030303031 HT{ physical: 5000 w: 1 } -> \
+    IT 03e99a3f0a8bb38b4944a75e911d3e4c [\
+    SubDocKey(DocKey(0x012c, ["h300"], []), []) -> "value300"]
+    )#");
+
+  ASSERT_OK(apply(GetEncodedHashPartitionKey(200), ""));
+  ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
+SubDocKey(DocKey(0x0000, ["h0"], []), [HT{ physical: 6000 }]) -> "value0"
+SubDocKey(DocKey(0x012c, ["h300"], []), [HT{ physical: 6000 }]) -> "value300"
     )#");
 }
 
@@ -1068,6 +1124,217 @@ TEST_F(NonTransactionalBatchWriterTest, XClusterWriteBelowIndexHybridTime) {
   add_plain_write(&put_batch, /* row= */ 0);
   AddApplyExternalTxn(&put_batch, txn, kWriteHT);
   ASSERT_EQ(inserted_entries(put_batch, XClusterTargetApplied::kFalse), 2);
+}
+
+// Applies a transaction that writes the vector column of kNumRows rows.
+class ApplyIntentsContextTest : public NonTransactionalBatchWriterTest {
+ public:
+  struct ApplyResult {
+    // Active when the apply stopped at the batch limit.
+    ApplyTransactionState state;
+    // The rows written to the regular DB.
+    std::vector<int> rows;
+    // Whether the apply state record was written or deleted.
+    bool wrote_apply_state = false;
+  };
+
+  void SetUp() override {
+    NonTransactionalBatchWriterTest::SetUp();
+
+    docdb::LWKeyValueWriteBatchPB put_batch(&arena_);
+    for (int row = 0; row != kNumRows; ++row) {
+      auto* write_pair = put_batch.add_write_pairs();
+      write_pair->dup_key(EncodeDocPathKey(VectorColumnPath(row)).AsSlice());
+      write_pair->dup_value(
+          EncodeTableOwnedVectorColumnValue(vector_index::VectorId::GenerateRandom()));
+    }
+    TransactionalWriter writer(
+        put_batch, 5000_usec_ht, txn_id_, IsolationLevel::SNAPSHOT_ISOLATION,
+        dockv::PartialRangeKeyIntents::kFalse, /* replicated_batches_state= */ Slice(),
+        /* intra_txn_write_id= */ 0, /* applier= */ nullptr);
+    rocksdb::WriteBatch write_batch;
+    write_batch.SetDirectWriter(&writer);
+    ASSERT_OK(intents_db_->Write(write_options(), &write_batch));
+  }
+
+  // Runs one batch, without writing it to the regular DB.
+  Result<ApplyResult> Apply(
+      const ApplyTransactionState* apply_state, const ApplyResumeStates* resume_states,
+      const DocVectorIndexesPtr& vector_indexes) {
+    const TabletId tablet_id = kTabletUUID;
+    const auto commit_ht = 6000_usec_ht;
+    const SubtxnSet aborted;
+    ConsensusFrontiers frontiers;
+    ApplyIntentsContext context(
+        tablet_id, txn_id_, apply_state, aborted, commit_ht, /* log_ht= */ commit_ht,
+        /* file_filter_ht= */ HybridTime::kMin, OpId(1, 10), &KeyBounds::kNoBounds, *this,
+        frontiers, intents_db(), vector_indexes, StorageSet::All(), resume_states,
+        TableType::PGSQL_TABLE_TYPE, /* complete_listener= */ {});
+    IntentsWriter writer(
+        apply_state ? Slice(apply_state->key) : Slice(), HybridTime::kMin, intents_db(), &context);
+    ResultCollector collector;
+    RETURN_NOT_OK(writer.Apply(collector));
+    collector.result.state = context.apply_state();
+    return std::move(collector.result);
+  }
+
+  static std::shared_ptr<CountingVectorIndex> AddIndex(
+      const DocVectorIndexesPtr& indexes, const TableId& table_id) {
+    auto index = std::make_shared<CountingVectorIndex>(
+        /* table_key_prefix = */ Slice(), ColumnId(11), HybridTime::kMin, table_id);
+    indexes->push_back(index);
+    return index;
+  }
+
+ protected:
+  static constexpr int kNumRows = 5;
+
+  const TransactionId txn_id_ = TransactionId::GenerateRandom();
+
+ private:
+  class ResultCollector : public rocksdb::DirectWriteHandler {
+   public:
+    std::pair<Slice, Slice> Put(const SliceParts& key, const SliceParts& value) override {
+      KeyBuffer buffer;
+      const auto key_slice = key.AsSingleSlice(&buffer);
+      if (key_slice.starts_with(dockv::KeyEntryTypeAsChar::kTransactionApplyState)) {
+        result.wrote_apply_state = true;
+      }
+      for (int row = 0; row != kNumRows; ++row) {
+        if (key_slice.starts_with(EncodeDocPathKey(VectorColumnPath(row)).AsSlice())) {
+          result.rows.push_back(row);
+        }
+      }
+      return {};
+    }
+
+    void SingleDelete(const Slice& key) override {}
+
+    ApplyResult result;
+  };
+};
+
+// Each storage of a resumed apply gets the rows from its own start on.
+TEST_F(ApplyIntentsContextTest, StoragesStartAtTheirOwnKeys) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_txn_max_apply_batch_records) = 2;
+
+  // Two batches of the regular DB alone, for the keys an apply stops at.
+  const auto first = ASSERT_RESULT(Apply(
+      /* apply_state= */ nullptr, /* resume_states= */ nullptr, /* vector_indexes= */ nullptr));
+  ASSERT_EQ(first.rows, (std::vector{0, 1}));
+  ASSERT_TRUE(first.state.active());
+  ASSERT_TRUE(first.wrote_apply_state);
+  const auto second = ASSERT_RESULT(Apply(
+      &first.state, /* resume_states= */ nullptr, /* vector_indexes= */ nullptr));
+  ASSERT_EQ(second.rows, (std::vector{2, 3}));
+  ASSERT_TRUE(second.state.active());
+
+  auto indexes = std::make_shared<DocVectorIndexes>();
+  auto from_beginning = AddIndex(indexes, "from_beginning");
+  auto finished = AddIndex(indexes, "finished");
+  auto resumed = AddIndex(indexes, "resumed");
+
+  ApplyResumeStates resume_states {
+    .regular = second.state,
+    .vector_indexes = {{"from_beginning", {}}, {"resumed", first.state}},
+  };
+  auto start = resume_states.StartState(txn_id_);
+  auto result = ASSERT_RESULT(Apply(&start, &resume_states, indexes));
+  EXPECT_FALSE(result.state.active());
+  EXPECT_EQ(result.rows, (std::vector{4}));
+  EXPECT_TRUE(result.wrote_apply_state);
+  EXPECT_EQ(from_beginning->inserted_entries(), kNumRows);
+  EXPECT_EQ(finished->inserted_entries(), 0);
+  EXPECT_EQ(resumed->inserted_entries(), kNumRows - 2);
+
+  // A regular DB that finished the apply gets nothing, its apply state record included.
+  resume_states.regular.reset();
+  resume_states.vector_indexes.erase("from_beginning");
+  start = resume_states.StartState(txn_id_);
+  result = ASSERT_RESULT(Apply(&start, &resume_states, indexes));
+  EXPECT_FALSE(result.state.active());
+  EXPECT_EQ(result.rows, std::vector<int>());
+  EXPECT_FALSE(result.wrote_apply_state);
+  EXPECT_EQ(from_beginning->inserted_entries(), kNumRows);
+  EXPECT_EQ(finished->inserted_entries(), 0);
+  EXPECT_EQ(resumed->inserted_entries(), 2 * (kNumRows - 2));
+}
+
+// The apply can stop at the batch limit before a storage starts.
+TEST_F(ApplyIntentsContextTest, RegularDBStartsInLaterBatch) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_txn_max_apply_batch_records) = 2;
+
+  const auto first = ASSERT_RESULT(Apply(
+      /* apply_state= */ nullptr, /* resume_states= */ nullptr, /* vector_indexes= */ nullptr));
+  const auto second = ASSERT_RESULT(Apply(
+      &first.state, /* resume_states= */ nullptr, /* vector_indexes= */ nullptr));
+
+  const ApplyResumeStates resume_states {
+    .regular = second.state,
+    .vector_indexes = {{"from_beginning", {}}},
+  };
+  const auto start = resume_states.StartState(txn_id_);
+  // An apply with vector indexes ignores the batch limit.
+  auto result = ASSERT_RESULT(Apply(&start, &resume_states, /* vector_indexes= */ nullptr));
+  EXPECT_EQ(result.state, first.state);
+  EXPECT_EQ(result.rows, std::vector<int>());
+  EXPECT_FALSE(result.wrote_apply_state);
+
+  result = ASSERT_RESULT(Apply(&first.state, &resume_states, /* vector_indexes= */ nullptr));
+  EXPECT_EQ(result.state, second.state);
+  EXPECT_EQ(result.rows, std::vector<int>());
+
+  result = ASSERT_RESULT(Apply(&second.state, &resume_states, /* vector_indexes= */ nullptr));
+  EXPECT_FALSE(result.state.active());
+  EXPECT_EQ(result.rows, (std::vector{4}));
+  EXPECT_TRUE(result.wrote_apply_state);
+}
+
+// As an apply op replayed by bootstrap: only the batches after the first one have resume states.
+TEST_F(ApplyIntentsContextTest, ResumeStatesFromSecondBatch) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_txn_max_apply_batch_records) = 2;
+
+  const ApplyResumeStates resume_states {
+    .regular = ApplyTransactionState(),
+    .vector_indexes = {},
+  };
+  auto result = ASSERT_RESULT(Apply(
+      /* apply_state= */ nullptr, /* resume_states= */ nullptr, /* vector_indexes= */ nullptr));
+  auto rows = result.rows;
+  while (result.state.active()) {
+    const auto state = result.state;
+    result = ASSERT_RESULT(Apply(&state, &resume_states, /* vector_indexes= */ nullptr));
+    EXPECT_TRUE(result.wrote_apply_state);
+    rows.insert(rows.end(), result.rows.begin(), result.rows.end());
+  }
+  EXPECT_EQ(rows, (std::vector{0, 1, 2, 3, 4}));
+}
+
+TEST_F(ApplyIntentsContextTest, StartState) {
+  SubtxnSet aborted;
+  ASSERT_OK(aborted.SetRange(2, 3));
+  const ApplyTransactionState beginning { .key = {}, .write_id = 0, .aborted = aborted };
+  const ApplyTransactionState early { .key = "key1", .write_id = 10, .aborted = aborted };
+  const ApplyTransactionState late { .key = "key2", .write_id = 20, .aborted = aborted };
+  const ApplyTransactionState transaction_start {
+    .key = TransactionApplyStartKey(txn_id_), .write_id = 0, .aborted = aborted };
+
+  auto start_state = [this](const ApplyResumeStates& states) {
+    return states.StartState(txn_id_);
+  };
+  EXPECT_FALSE(start_state({}).active());
+  EXPECT_EQ(start_state({ .regular = late, .vector_indexes = {} }), late);
+  EXPECT_EQ(start_state({ .regular = late, .vector_indexes = {{"index", early}} }), early);
+  EXPECT_EQ(start_state({ .regular = early, .vector_indexes = {{"index", late}} }), early);
+  EXPECT_EQ(
+      start_state({ .regular = {}, .vector_indexes = {{"index1", late}, {"index2", early}} }),
+      early);
+  EXPECT_EQ(
+      start_state({ .regular = late, .vector_indexes = {{"index", beginning}} }),
+      transaction_start);
+  EXPECT_EQ(
+      start_state({ .regular = beginning, .vector_indexes = {{"index", late}} }),
+      transaction_start);
 }
 
 }  // namespace yb::docdb

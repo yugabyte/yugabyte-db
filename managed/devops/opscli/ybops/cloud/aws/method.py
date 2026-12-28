@@ -159,7 +159,21 @@ class AwsCreateRootVolumesMethod(CreateRootVolumesMethod):
 
         self.create_method.run_create_instance(args)
         host_info = self.cloud.get_host_info(args)
-
+        if not host_info:
+            raise YBOpsRuntimeError(
+                "Could not find AWS instance {} created for the master volume.".format(
+                    args.search_pattern))
+        try:
+            self.wait_for_master_instance_boot(args, host_info)
+        except Exception:
+            # The volume is left detached and tagged; the next successful DeleteRootVolumes
+            # removes it. A cleanup error must not hide why the boot check failed.
+            try:
+                self.delete_instance(args, host_info["id"])
+            except Exception as cleanup_error:
+                logging.warning("Could not clean up AWS instance {}. Failed with error {}."
+                                .format(host_info["id"], cleanup_error))
+            raise
         self.delete_instance(args, host_info["id"])
         return host_info["root_volume"]
 
