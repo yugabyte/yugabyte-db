@@ -1,3 +1,6 @@
 # Local env files (Vite): personal, machine-specific overrides. Never commit these.
 .env.local
 .env.*.local
+
+# tsc incremental build info
+*.tsbuildinfo

@@ -140,6 +140,8 @@ export type InstanceSettingsProps = {
   embedded?: boolean;
   /** Rendered right under the non-K8s T-Server volume count x size row (e.g. a cool-down warning). */
   volumeInfoNote?: ReactNode;
+  /** Same as `volumeInfoNote`, under the dedicated Master volume row. */
+  masterVolumeInfoNote?: ReactNode;
 };
 
 export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
@@ -153,7 +155,8 @@ export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
       formDefaults,
       onValidated,
       embedded = false,
-      volumeInfoNote
+      volumeInfoNote,
+      masterVolumeInfoNote
     },
     forwardRef
   ) => {
@@ -522,6 +525,7 @@ export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
               provider={provider}
               useDedicatedNodes={useDedicatedNodes}
               regions={effectiveRegions}
+              volumeInfoNote={masterVolumeInfoNote}
             />
           </>
         )}

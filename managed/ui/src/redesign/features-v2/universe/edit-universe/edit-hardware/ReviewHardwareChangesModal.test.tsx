@@ -6,6 +6,7 @@ import { ResizeUpdateOption } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas
 import {
   ReviewHardwareChangesModal,
   getChangedStorageKeys,
+  getCooldownEndTime,
   type HardwareReviewSection
 } from './ReviewHardwareChangesModal';
 
@@ -211,6 +212,52 @@ describe('ReviewHardwareChangesModal', () => {
     });
 
     expect(screen.getByText('availableAt')).toBeInTheDocument();
+  });
+
+  it('parses the cool-down end from the server restriction text', () => {
+    const now = new Date('2026-01-01T00:00:00Z');
+    expect(
+      getCooldownEndTime(
+        ['Resize cooldown in aws (6 hours) is still active, retry in 10 minute(s)'],
+        now
+      )
+    ).toEqual(new Date('2026-01-01T00:10:00Z'));
+    expect(getCooldownEndTime(['Placement has changed'], now)).toBeUndefined();
+    expect(getCooldownEndTime(undefined, now)).toBeUndefined();
+  });
+
+  it('uses pod wording and no delay input for K8s', () => {
+    renderReview({ isK8s: true, replicationFactor: 3 });
+
+    expect(screen.getByText('rollingRestartPod')).toBeInTheDocument();
+    expect(screen.queryByTestId('hardware-delay-seconds-input')).not.toBeInTheDocument();
+    expect(screen.getByTestId('edit-hardware-confirm-and-apply')).toHaveTextContent(
+      'rollingRestartCtaPod'
+    );
+
+    fireEvent.click(screen.getByTestId('hardware-toggle-other-option'));
+    expect(screen.getByText('migrateNodesPod')).toBeInTheDocument();
+    expect(screen.getByText('migrateNodesDescriptionPod')).toBeInTheDocument();
+  });
+
+  it('offers no update method and disables confirm when the options check failed', () => {
+    renderReview({ optionsCheckFailed: true, resizeOptions: [] });
+
+    expect(screen.getByText('optionsCheckFailed')).toBeInTheDocument();
+    expect(screen.queryByTestId('hardware-rolling-restart')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('hardware-migrate-nodes')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('hardware-resize-nodes-disabled')).not.toBeInTheDocument();
+    const confirm = screen.getByTestId('edit-hardware-confirm-and-apply');
+    expect(confirm).toBeDisabled();
+    expect(confirm).toHaveTextContent('applyChanges');
+  });
+
+  it('uses a neutral confirm label while the options are loading', () => {
+    renderReview({ isLoadingOptions: true, resizeOptions: undefined });
+
+    expect(screen.getByTestId('edit-hardware-confirm-and-apply')).toHaveTextContent(
+      'applyChanges'
+    );
   });
 
   it('shows only rolling, without the toggle, when only SMART_RESIZE is available', () => {

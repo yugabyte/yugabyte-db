@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useSelector } from 'react-redux';
 import { Trans, useTranslation } from 'react-i18next';
 import {
   AlertVariant,
@@ -14,7 +13,7 @@ import {
 import { YBLoadingCircleIcon } from '@app/components/common/indicators';
 import InfoIcon from '@app/redesign/assets/approved/info-new.svg';
 import WarningIcon from '@app/redesign/assets/approved/alert-solid.svg';
-import { formatDatetime, YBTimeFormats } from '../../../../helpers/DateUtils';
+import { useFormatDatetime, YBTimeFormats } from '../../../../helpers/DateUtils';
 import { ResizeUpdateOption } from '../../../../../v2/api/yugabyteDBAnywhereV2APIs.schemas';
 
 const { Box, Typography, styled } = mui;
@@ -145,6 +144,8 @@ interface ReviewHardwareChangesModalProps {
   /** `resize_restrictions` from check-resize-options; used to show when a cool-down ends. */
   resizeRestrictions?: string[];
   isLoadingOptions?: boolean;
+  /** check-resize-options failed: no update method is known, so none is offered. */
+  optionsCheckFailed?: boolean;
   replicationFactor?: number;
   isK8s?: boolean;
   isAws?: boolean;
@@ -406,6 +407,7 @@ export const ReviewHardwareChangesModal = ({
   resizeOptions,
   resizeRestrictions,
   isLoadingOptions = false,
+  optionsCheckFailed = false,
   replicationFactor,
   isK8s = false,
   isAws = false,
@@ -450,7 +452,8 @@ export const ReviewHardwareChangesModal = ({
   }, [strategy, canRolling, canMigrate]);
 
   const parsedDelaySeconds = useMemo(() => Number(delaySecondsInput), [delaySecondsInput]);
-  const needsDelay = strategy === 'rolling';
+  // K8s rolling edits go through edit-universe, which takes no delay between pods.
+  const needsDelay = strategy === 'rolling' && !isK8s;
   const isDelayValid =
     !needsDelay || (Number.isFinite(parsedDelaySeconds) && parsedDelaySeconds > 0);
   const hasValidStrategy =
@@ -465,7 +468,10 @@ export const ReviewHardwareChangesModal = ({
         : isRf1
           ? 'restartNodesCta'
           : 'rollingRestartCta';
-  const userTimezone = useSelector((state: any) => state.customer?.currentUser?.data?.timezone);
+  // K8s universes talk about pods, everything else about nodes.
+  const tm = (key: string, options?: Record<string, unknown>) =>
+    t(isK8s ? `${key}Pod` : key, options);
+  const formatDatetime = useFormatDatetime();
   const cooldownEnd = useMemo(() => getCooldownEndTime(resizeRestrictions), [resizeRestrictions]);
 
   const sectionBlocks = useMemo(() => {
@@ -494,7 +500,11 @@ export const ReviewHardwareChangesModal = ({
           strategy
         })
       }
-      submitLabel={t(submitLabelKey)}
+      submitLabel={
+        isLoadingOptions || !hasValidStrategy
+          ? t('applyChanges', { keyPrefix: 'common' })
+          : tm(submitLabelKey)
+      }
       buttonProps={{
         primary: {
           dataTestId: 'edit-hardware-confirm-and-apply',
@@ -611,7 +621,10 @@ export const ReviewHardwareChangesModal = ({
             <YBLoadingCircleIcon size="small" />
           </Box>
         ) : null}
-        {!isLoadingOptions ? (
+        {!isLoadingOptions && optionsCheckFailed ? (
+          <YBAlert open variant={AlertVariant.Error} text={t('optionsCheckFailed')} />
+        ) : null}
+        {!isLoadingOptions && !optionsCheckFailed ? (
           <OptionsContainer>
             <Typography variant="body2" fontWeight={600} lineHeight="16px" color="#14181C">
               {t('updateMethod')}
@@ -625,10 +638,10 @@ export const ReviewHardwareChangesModal = ({
                     onChange={() => setStrategy('rolling')}
                     value="resize"
                     size="small"
-                    label={<OptionLabel>{t('resizeNodes')}</OptionLabel>}
+                    label={<OptionLabel>{tm('resizeNodes')}</OptionLabel>}
                   />
                   <Typography variant="subtitle1" sx={optionDescriptionSx}>
-                    {t('nonRestartDescription')}
+                    {tm('nonRestartDescription')}
                   </Typography>
                 </OptionCard>
               ) : null}
@@ -642,7 +655,7 @@ export const ReviewHardwareChangesModal = ({
                       value="rolling"
                       size="small"
                       label={
-                        <OptionLabel>{t(isRf1 ? 'restartNodes' : 'rollingRestart')}</OptionLabel>
+                        <OptionLabel>{tm(isRf1 ? 'restartNodes' : 'rollingRestart')}</OptionLabel>
                       }
                     />
                     {!isRf1 ? (
@@ -672,7 +685,7 @@ export const ReviewHardwareChangesModal = ({
                       </Typography>
                     )
                   ) : null}
-                  {strategy === 'rolling' ? (
+                  {needsDelay ? (
                     <Box display="flex" alignItems="center" gap={1} pl={5}>
                       <Typography variant="body2">{t('delayBetweenNodes')}</Typography>
                       <YBInput
@@ -723,9 +736,9 @@ export const ReviewHardwareChangesModal = ({
                       onChange={() => setStrategy('migrate')}
                       value="migrate"
                       size="small"
-                      label={<OptionLabel>{t('migrateNodes')}</OptionLabel>}
+                      label={<OptionLabel>{tm('migrateNodes')}</OptionLabel>}
                     />
-                    <YBTooltip title={t('migrateNodesInfo')}>
+                    <YBTooltip title={tm('migrateNodesInfo')}>
                       <Box display="flex" mt="3px">
                         <InfoIcon width={18} height={18} />
                       </Box>
@@ -748,18 +761,18 @@ export const ReviewHardwareChangesModal = ({
                     </YBTag>
                   </Box>
                   <Typography variant="subtitle1" sx={optionDescriptionSx}>
-                    {t('migrateNodesDescription')}
+                    {tm('migrateNodesDescription')}
                   </Typography>
                 </OptionCard>
               ) : null}
               {onlyFullMove ? (
                 <YBTooltip
                   title={
-                    cooldownEnd && isAws
+                    cooldownEnd
                       ? t('resizeDisabledCooldown', {
-                          time: formatDatetime(cooldownEnd, YBTimeFormats.YB_TIME_12H, userTimezone)
+                          time: formatDatetime(cooldownEnd, YBTimeFormats.YB_TIME_12H)
                         })
-                      : (resizeRestrictions?.[0] ?? t('resizeDisabledGeneric'))
+                      : (resizeRestrictions?.[0] ?? tm('resizeDisabledGeneric'))
                   }
                 >
                   <OptionCard sx={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
@@ -771,13 +784,13 @@ export const ReviewHardwareChangesModal = ({
                       size="small"
                       disabled
                       label={
-                        <OptionLabel sx={{ color: '#97A5B0' }}>{t('resizeNodes')}</OptionLabel>
+                        <OptionLabel sx={{ color: '#97A5B0' }}>{tm('resizeNodes')}</OptionLabel>
                       }
                     />
                     {cooldownEnd ? (
                       <YBTag size="small" customSx={disabledTagSx}>
                         {t('availableAt', {
-                          time: formatDatetime(cooldownEnd, YBTimeFormats.YB_TIME_12H, userTimezone)
+                          time: formatDatetime(cooldownEnd, YBTimeFormats.YB_TIME_12H)
                         })}
                       </YBTag>
                     ) : null}

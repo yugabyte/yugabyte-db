@@ -32,6 +32,8 @@ const mockState = vi.hoisted(() => ({
   editMutate: vi.fn(),
   resizeMutate: vi.fn(),
   checkMutate: vi.fn(),
+  checkFails: false,
+  restrictions: undefined as string[] | undefined,
   toastError: vi.fn(),
   settings: {} as InstanceSettingProps,
   strategy: 'rolling' as 'rolling' | 'migrate',
@@ -87,9 +89,25 @@ vi.mock('../../../../../v2/api/universe/universe', () => ({
     isLoading: false
   }),
   useCheckResizeOptions: () => ({
-    mutate: (vars: unknown, opts?: { onSuccess?: (data: { options: typeof mockState.resizeOptions }) => void }) => {
+    mutate: (
+      vars: unknown,
+      opts?: {
+        onSuccess?: (data: {
+          options: typeof mockState.resizeOptions;
+          resize_restrictions?: string[];
+        }) => void;
+        onError?: (error: unknown) => void;
+      }
+    ) => {
       mockState.checkMutate(vars);
-      opts?.onSuccess?.({ options: mockState.resizeOptions });
+      if (mockState.checkFails) {
+        opts?.onError?.(new Error('boom'));
+        return;
+      }
+      opts?.onSuccess?.({
+        options: mockState.resizeOptions,
+        resize_restrictions: mockState.restrictions
+      });
     },
     isLoading: false
   })
@@ -122,14 +140,17 @@ vi.mock('./ReviewHardwareChangesModal', async (importOriginal) => {
     ...actual,
     ReviewHardwareChangesModal: ({
       visible,
+      optionsCheckFailed,
       onConfirm
     }: {
       visible: boolean;
+      optionsCheckFailed?: boolean;
       onConfirm: (payload: ReviewHardwareConfirmPayload) => void;
     }) =>
       visible ? (
         <button
           data-testid="confirm-review"
+          data-options-check-failed={String(!!optionsCheckFailed)}
           onClick={() =>
             onConfirm({ delaySeconds: 1, strategy: mockState.strategy })
           }
@@ -147,7 +168,7 @@ vi.mock('../../create-universe/steps', async () => {
   >('../../create-universe/CreateUniverseContext');
 
   return {
-    InstanceSettings: ReactActual.forwardRef((_props, ref) => {
+    InstanceSettings: ReactActual.forwardRef((props: any, ref) => {
       const [, methods] = ReactActual.useContext(CreateUniverseContext) as any;
       ReactActual.useImperativeHandle(ref, () => ({
         onNext: () => {
@@ -156,7 +177,12 @@ vi.mock('../../create-universe/steps', async () => {
         },
         onPrev: vi.fn()
       }));
-      return ReactActual.createElement('div', { 'data-testid': 'mock-instance-settings' });
+      return ReactActual.createElement(
+        'div',
+        { 'data-testid': 'mock-instance-settings' },
+        ReactActual.createElement('div', { 'data-testid': 'tserver-note' }, props.volumeInfoNote),
+        ReactActual.createElement('div', { 'data-testid': 'master-note' }, props.masterVolumeInfoNote)
+      );
     })
   };
 });
@@ -267,6 +293,8 @@ describe('EditHardwareConfirmModal payloads', () => {
     mockState.editMutate.mockReset();
     mockState.resizeMutate.mockReset();
     mockState.checkMutate.mockReset();
+    mockState.checkFails = false;
+    mockState.restrictions = undefined;
     mockState.toastError.mockReset();
     mockState.settings = vmSettings();
     mockState.strategy = 'rolling';
@@ -456,12 +484,78 @@ describe('EditHardwareConfirmModal payloads', () => {
     expect(args.data.node_spec.storage_spec).toBeTruthy();
   });
 
-  it('probes the volume cool-down on open with a +1 GB change (AWS/GCP only)', async () => {
+  const COOLDOWN_RESTRICTION =
+    'Resize cooldown in aws (6 hours) is still active, retry in 30 minute(s)';
+
+  const withProviderCode = (code: string): Universe => {
+    const u = makeNonGeoUniverse() as any;
+    u.spec.clusters[0].placement_spec.cloud_list[0].code = code;
+    return u as Universe;
+  };
+
+  it('probes the volume cool-down on open with a +1 GB change', async () => {
     renderModal(makeNonGeoUniverse());
     await waitFor(() => expect(mockState.checkMutate).toHaveBeenCalled());
     const current = makeNonGeoUniverse().spec?.clusters?.[0]?.node_spec?.storage_spec?.volume_size;
     const probe = mockState.checkMutate.mock.calls[0][0];
     expect(probe.data.node_spec.storage_spec.volume_size).toBe((current ?? 0) + 1);
+  });
+
+  it.each(['gcp'])('probes the cool-down for %s too', async (code) => {
+    renderModal(withProviderCode(code));
+    await waitFor(() => expect(mockState.checkMutate).toHaveBeenCalled());
+  });
+
+  it.each(['azu', 'onprem'])('does not probe the cool-down for %s', async (code) => {
+    renderModal(withProviderCode(code));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mockState.checkMutate).not.toHaveBeenCalled();
+  });
+
+  it('does not probe the cool-down when the review step is skipped', async () => {
+    renderModal(makeNonGeoUniverseWithDedicatedNodeDetails(), {
+      mode: 'master',
+      skipHardwareReviewStep: true
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mockState.checkMutate).not.toHaveBeenCalled();
+  });
+
+  it('shows the cool-down warning under the T-Server volume row', async () => {
+    mockState.restrictions = [COOLDOWN_RESTRICTION];
+    renderModal(makeNonGeoUniverse());
+    await waitFor(() =>
+      expect(screen.getByTestId('tserver-note')).toHaveTextContent('volumeCooldownWarning')
+    );
+    expect(screen.getByTestId('master-note')).toBeEmptyDOMElement();
+  });
+
+  it('probes and warns on the Master volume in dedicated master mode', async () => {
+    mockState.restrictions = [COOLDOWN_RESTRICTION];
+    renderModal(makeNonGeoUniverseWithDedicatedNodeDetails(), { mode: 'master' });
+    await waitFor(() =>
+      expect(screen.getByTestId('master-note')).toHaveTextContent('volumeCooldownWarning')
+    );
+    expect(screen.getByTestId('tserver-note')).toBeEmptyDOMElement();
+    const probe = mockState.checkMutate.mock.calls[0][0];
+    expect(probe.data.node_spec.master.storage_spec.volume_size).toBe(101);
+    // The T-Server disk is unchanged, so the server skips its nodes' cool-down.
+    expect(probe.data.node_spec.tserver.storage_spec.volume_size).toBe(100);
+  });
+
+  it('offers no update method when check-resize-options fails', async () => {
+    mockState.checkFails = true;
+    mockState.strategy = 'migrate';
+    renderModal(makeNonGeoUniverse());
+    fireEvent.click(screen.getByText('submitLabel'));
+    await waitFor(() => expect(screen.getByTestId('confirm-review')).toBeInTheDocument());
+    expect(screen.getByTestId('confirm-review')).toHaveAttribute(
+      'data-options-check-failed',
+      'true'
+    );
+    fireEvent.click(screen.getByTestId('confirm-review'));
+    expect(mockState.editMutate).not.toHaveBeenCalled();
+    expect(mockState.resizeMutate).not.toHaveBeenCalled();
   });
 
   it('keeps geo-partitioned VM hardware edits cluster-level only', async () => {
@@ -482,7 +576,7 @@ describe('EditHardwareConfirmModal payloads', () => {
     expect(payload.node_spec.tserver.instance_type).toBe('c5.2xlarge');
     expect(payload.node_spec).not.toHaveProperty('master');
     expect(mockState.checkMutate).toHaveBeenCalled();
-    expect(mockState.checkMutate.mock.calls[0][0].data.node_spec.tserver).toBeTruthy();
+    expect(mockState.checkMutate.mock.calls.at(-1)![0].data.node_spec.tserver).toBeTruthy();
   });
 
   it('emits only master changes for dedicated VM master mode', async () => {
