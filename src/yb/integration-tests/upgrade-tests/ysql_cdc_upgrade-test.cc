@@ -19,7 +19,6 @@
 #include "yb/common/constants.h"
 #include "yb/common/entity_ids.h"
 #include "yb/common/hybrid_time.h"
-#include "yb/gutil/endian.h"
 #include "yb/integration-tests/cdc_test_util.h"
 #include "yb/integration-tests/upgrade-tests/upgrade_test_base.h"
 #include "yb/util/backoff_waiter.h"
@@ -196,16 +195,9 @@ class CdcUpgradeTest : public UpgradeTestBase {
 
   void TestPubRefreshInsideCatalogRestore(SlotTables slot_tables);
 
-  // Each row's value names its table, so streamed rows can be told apart.
-  static Status InsertTaggedRows(
-      pgwrapper::PGConn& conn, const std::string& table, int first, int last) {
-    return conn.ExecuteFormat(
-        "INSERT INTO $0 SELECT i, '$0_' || i FROM generate_series($1, $2) i", table, first, last);
-  }
-
   // Returns the first time in (after, before] as of which query returns a nonzero count. query must
   // return 0 as of after, and nonzero as of before and every later time.
-  Result<HybridTime> FindFirstTimeCounted(
+  Result<HybridTime> FindLowestReadHTForQuery(
       const std::string& query, HybridTime after, HybridTime before) {
     auto counted_at = [this, &query](uint64_t read_time) -> Result<bool> {
       // A session that read the catalog as of a time before the upgrade fails to read it again,
@@ -251,6 +243,13 @@ class CdcUpgradeTest : public UpgradeTestBase {
     return conn.ExecuteFormat(
         "INSERT INTO $0 SELECT i, 'value_' || i FROM generate_series($1, $2) i", kTableName, first,
         last);
+  }
+
+  // Each row's value names its table, so streamed rows can be told apart.
+  static Status InsertTaggedRows(
+      pgwrapper::PGConn& conn, const std::string& table, int first, int last) {
+    return conn.ExecuteFormat(
+        "INSERT INTO $0 SELECT i, '$0_' || i FROM generate_series($1, $2) i", table, first, last);
   }
 
   static std::vector<std::string> ExpectedRows(int first, int last, WithNewCol with_new_col) {
@@ -303,61 +302,6 @@ class CdcUpgradeTest : public UpgradeTestBase {
       conn_str += " options='-c yb_ignore_read_time_in_walsender=true'";
     }
     return conn_str;
-  }
-
-  // Streams the slot with wal2json until a transaction contains needle, then acknowledges that
-  // transaction. wal2json sends each transaction as one message, appended to transactions.
-  Status StreamWal2JsonAndAcknowledge(
-      const std::string& slot_name, const std::string& needle, MonoDelta timeout,
-      IgnoreReadTime ignore_read_time, std::vector<std::string>* transactions) {
-    const auto conn_str = SlotConnStr(ignore_read_time) + " replication=database";
-    pgwrapper::PGConnPtr conn(PQconnectdb(conn_str.c_str()));
-    SCHECK_EQ(PQstatus(conn.get()), CONNECTION_OK, IllegalState, PQerrorMessage(conn.get()));
-    pgwrapper::PGResultPtr result(PQexec(
-        conn.get(), Format("START_REPLICATION SLOT $0 LOGICAL 0/0", slot_name).c_str()));
-    SCHECK_EQ(
-        PQresultStatus(result.get()), PGRES_COPY_BOTH, IllegalState, PQerrorMessage(conn.get()));
-
-    // XLogData: 'w', start LSN, end LSN, send time, message. A message written at commit starts at
-    // the transaction's end LSN.
-    constexpr size_t kXLogDataHeaderSize = 25;
-    constexpr size_t kStartLsnOffset = 1;
-    std::optional<uint64_t> ack_lsn;
-    auto deadline = CoarseMonoClock::now() + timeout;
-    auto next_ack_time = CoarseMonoClock::now();
-    while (CoarseMonoClock::now() < deadline) {
-      char* buffer = nullptr;
-      auto length = PQgetCopyData(conn.get(), &buffer, /*async=*/1);
-      std::unique_ptr<char, decltype(&PQfreemem)> buffer_holder(buffer, &PQfreemem);
-      if (length > 0) {
-        std::string_view message(buffer, length);
-        if (message[0] == 'w' && message.size() > kXLogDataHeaderSize) {
-          auto payload = message.substr(kXLogDataHeaderSize);
-          transactions->emplace_back(payload);
-          if (!ack_lsn && payload.find(needle) != std::string_view::npos) {
-            ack_lsn = BigEndian::Load64(message.data() + kStartLsnOffset);
-            deadline = CoarseMonoClock::now() + 3s;
-          }
-        }
-      } else if (length == 0) {
-        SCHECK_GE(PQconsumeInput(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
-        SleepFor(10ms);
-      } else {
-        // Virtual WAL init errors arrive after COPY BOTH mode is entered.
-        if (length == -1) {
-          result.reset(PQgetResult(conn.get()));
-        }
-        return STATUS(IllegalState, PQerrorMessage(conn.get()));
-      }
-      if (ack_lsn && CoarseMonoClock::now() >= next_ack_time) {
-        RETURN_NOT_OK(pgwrapper::SendStandbyStatusUpdate(conn.get(), *ack_lsn));
-        next_ack_time = CoarseMonoClock::now() + 200ms;
-      }
-    }
-    SCHECK_FORMAT(
-        ack_lsn, TimedOut, "Slot $0 did not stream a transaction containing $1", slot_name,
-        needle);
-    return Status::OK();
   }
 
   // Creates a replication connection to the database.
@@ -485,7 +429,8 @@ void CdcUpgradeTest::TestPubRefreshInsideCatalogRestore(SlotTables slot_tables) 
     RETURN_NOT_OK(
         pgoutput
             ? StreamAndAcknowledge(slot, needle, timeout, ignore_read_time, &messages)
-            : StreamWal2JsonAndAcknowledge(slot, needle, timeout, ignore_read_time, &messages));
+            : pgwrapper::StreamWal2JsonAndAcknowledge(
+                  SlotConnStr(ignore_read_time), slot, needle, timeout, &messages));
     const std::regex tagged_value(Format("($0|$1)_[0-9]+", kEarlyTable, kLateTable));
     std::unordered_set<std::string> values;
     for (const auto& message : messages) {
@@ -532,7 +477,7 @@ void CdcUpgradeTest::TestPubRefreshInsideCatalogRestore(SlotTables slot_tables) 
   ASSERT_OK(InsertTaggedRows(conn, kEarlyTable, 1, 10));
   ASSERT_OK(ResultToStatus(stream(Format("$0_10", kEarlyTable), 60s, IgnoreReadTime::kFalse)));
 
-  // As in the report, write to both tables throughout the upgrade.
+  // Write to both tables throughout the upgrade.
   std::vector<int> written_early;
   std::vector<int> written_late;
   TestThreadHolder writer;
@@ -578,9 +523,9 @@ void CdcUpgradeTest::TestPubRefreshInsideCatalogRestore(SlotTables slot_tables) 
       ? "SELECT count(*) FROM pg_publication_rel JOIN pg_class ON prrelid = pg_class.oid "
         "WHERE relname = '$0'"
       : "SELECT count(*) FROM pg_class WHERE relname = '$0'";
-  const auto early_restored = ASSERT_RESULT(FindFirstTimeCounted(
+  const auto early_restored = ASSERT_RESULT(FindLowestReadHTForQuery(
       Format(restored_query, kEarlyTable), before_upgrade, after_upgrade));
-  const auto late_restored = ASSERT_RESULT(FindFirstTimeCounted(
+  const auto late_restored = ASSERT_RESULT(FindLowestReadHTForQuery(
       Format(restored_query, kLateTable), before_upgrade, after_upgrade));
   ASSERT_LT(early_restored, late_restored);
   // Just before the late table's row: by then the upgrade has restored all of the early table.
@@ -627,7 +572,7 @@ TEST_F(CdcUpgradeTest, PubRefreshInsideCatalogRestoreForTableList) {
   TestPubRefreshInsideCatalogRestore(SlotTables::kPubForTableList);
 }
 
-// As in the report: wal2json takes no publication, so the slot streams every table.
+// wal2json takes no publication, so the slot streams every table.
 TEST_F(CdcUpgradeTest, PubRefreshInsideCatalogRestoreWithoutPublication) {
   TestPubRefreshInsideCatalogRestore(SlotTables::kNoPublication);
 }

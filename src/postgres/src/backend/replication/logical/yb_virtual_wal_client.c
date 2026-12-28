@@ -530,10 +530,10 @@ InitVirtualWal(List *publication_names,
 
 	/*
 	 * Flush the pg_publication syscaches (PUBLICATIONNAME / PUBLICATIONOID) so
-	 * that the by-name publication lookup in YBCGetTables
-	 * below is served from storage at the catalog snapshot just set above,
-	 * rather than from a catcache entry that may have been warmed earlier at a
-	 * different (latest) read time.
+	 * that the by-name publication lookup in YBCGetTables below is served from
+	 * storage at the catalog snapshot just set above, rather than from a
+	 * catcache entry that may have been warmed earlier at a different (latest)
+	 * read time.
 	 */
 	YbCatalogCacheFlushCatalogWithoutCallbacks(PublicationRelationId);
 
