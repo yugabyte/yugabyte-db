@@ -253,7 +253,7 @@ ARCHIVE_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
 # the same hold of the lock.
 S3_DOWNLOAD_TIMEOUT_SEC = 5 * 60
 
-# The format of the base build record this understands (see make_baseline_conf_from_record).
+# The format of the baseline build record this understands (see make_baseline_conf_from_record).
 BASELINE_RECORD_FORMAT = 1
 # The worker archive of a baseline build is used only while younger than this. The bucket deletes it
 # at 3 days, and workers download it during the re-run phase, which this leaves 4 hours for.
@@ -1470,7 +1470,8 @@ def covered_sec(intervals: List[Tuple[float, float]]) -> float:
 def summarize_worker_time(results: List[yb_dist_tests.TestResult]) -> Dict[str, Any]:
     """
     What a job's workers spent their time on, from the results of its tests. Leaves out results
-    that carry no worker (a result not built by a task).
+    that carry no worker or start time: one not built by a task, or of a test that did not run
+    because its build could not (TestResult.build_unrunnable).
 
     - workers, tests: how many workers ran the tests, and how many tests.
     - setups: how many times a task downloaded or extracted the archive.
@@ -2736,9 +2737,9 @@ def rerun_failed_tests_on_diff_and_baseline(
         baseline_results = [r for r in baseline_results if not r.build_unrunnable]
         if unrunnable_results:
             logging.warning(
-                "Baseline test run: %d tests not run, could not set up or run the baseline build "
-                "on: %s",
-                len(unrunnable_results),
+                "Baseline test run: %d of %d test attempts not run, could not set up or run the "
+                "baseline build on: %s",
+                len(unrunnable_results), len(baseline_descriptors),
                 ', '.join(sorted(set(str(r.worker_host) for r in unrunnable_results))))
         baseline_failed = sum(1 for r in baseline_results if r.exit_code != 0)
         logging.info(

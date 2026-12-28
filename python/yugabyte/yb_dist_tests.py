@@ -157,7 +157,7 @@ class TestResult:
     # Where and when the test ran and what its Spark task did on the worker before it, for
     # run_tests_on_spark.summarize_worker_time. worker_uptime_sec is how long the worker had been
     # up when the task turned to this test, before that setup, where it can be read. None on a
-    # result not built by a task.
+    # result not built by a task, and all but worker_host on one with build_unrunnable.
     worker_host: Optional[str] = None
     start_time_sec: Optional[float] = None
     worker_uptime_sec: Optional[float] = None
