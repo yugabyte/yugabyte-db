@@ -50,6 +50,12 @@ func (a *AuthAPIClient) GetNewRelease(
 	return a.APIClient.NewReleaseManagementAPI.GetNewRelease(a.ctx, a.CustomerUUID, rUUID)
 }
 
+// createReleaseTimeout bounds "yb-db-version create". When the version's flag files aren't on YBA
+// yet, the server downloads and reads the DB tarball within the request, which can take longer
+// than the REST client's 30 s timeout; failing then would leave the server creating the release
+// and a retry failing with "already exists".
+const createReleaseTimeout = 10 * time.Minute
+
 // CreateNewReleaseRest creates a release with a body that leaves out unset fields; see
 // util.CreateReleaseRequest for why ybaclient.CreateRelease can't be used.
 func (a *AuthAPIClient) CreateNewReleaseRest(
@@ -68,6 +74,7 @@ func (a *AuthAPIClient) CreateNewReleaseRest(
 			urlRoute:        "ybdb_release",
 			method:          http.MethodPost,
 			operationString: "create YugabyteDB version",
+			timeout:         createReleaseTimeout,
 		},
 	)
 	if err != nil {

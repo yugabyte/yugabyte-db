@@ -81,10 +81,10 @@ func DateMsecsFlag(cmd *cobra.Command) *int64 {
 	return &msecs
 }
 
-// AddArchitectureRequest builds the update that adds artifact to release. The server matches each
-// artifact in an update to a stored one by platform and architecture and changes the match in
-// place, so adding a platform and architecture the release already has would silently change that
-// artifact; that is an error that points to "architecture edit".
+// AddArchitectureRequest builds the update that adds artifact to release. YBA 2026.1 and later
+// match each artifact in an update to a stored one by platform and architecture and change the
+// match in place, so adding a platform and architecture the release already has would silently
+// change that artifact; that is an error.
 func AddArchitectureRequest(
 	release ybaclient.ResponseRelease,
 	artifact util.UpdateReleaseArtifact,
@@ -92,7 +92,7 @@ func AddArchitectureRequest(
 	if findArtifact(release.GetArtifacts(), artifact.Platform, artifact.Architecture) != -1 {
 		return util.UpdateReleaseRequest{}, fmt.Errorf(
 			"YugabyteDB version %s already has an artifact for platform %s%s. "+
-				"Use \"yba yb-db-version architecture edit\" to change it",
+				"\"yba yb-db-version architecture edit\" can change only its SHA256",
 			release.GetVersion(), artifact.Platform, describeArchitecture(artifact))
 	}
 	return util.UpdateReleaseRequest{

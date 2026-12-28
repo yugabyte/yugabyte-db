@@ -36,10 +36,10 @@ type CreateReleaseRequest struct {
 	ReleaseTag       string                  `json:"release_tag,omitempty"`
 }
 
-// UpdateReleaseArtifact is an artifact in an update or a create. In an update, the server matches
-// it to a stored artifact by platform and architecture, and changes only the fields that are set;
-// an artifact with only platform and architecture is kept unchanged. An unmatched artifact is
-// added.
+// UpdateReleaseArtifact is an artifact in an update or a create. In an update, YBA 2026.1 and
+// later match it to a stored artifact by platform and architecture, and YBA 2025.2 and earlier by
+// package_file_id or package_url. Either way the match changes only the fields that are set and
+// differ, an unmatched artifact is added, and a stored artifact that nothing matches is deleted.
 type UpdateReleaseArtifact struct {
 	Platform      string `json:"platform"`
 	Architecture  string `json:"architecture,omitempty"`
@@ -57,13 +57,18 @@ func PrintReleaseDate(dateMsecs int64) string {
 	return PrintTime(FromEpochMilli(dateMsecs))
 }
 
-// KeepReleaseArtifacts lists every artifact of a release so an update leaves them in place.
+// KeepReleaseArtifacts lists every artifact of a release so an update leaves them in place. Each
+// carries its platform, architecture and the package_file_id or package_url from the list
+// response, so servers of every version match it to the stored artifact and change nothing. It
+// leaves out sha256, which the list response doesn't include.
 func KeepReleaseArtifacts(artifacts []ybaclient.Artifact) []UpdateReleaseArtifact {
 	keep := make([]UpdateReleaseArtifact, 0, len(artifacts))
 	for _, a := range artifacts {
 		keep = append(keep, UpdateReleaseArtifact{
-			Platform:     a.GetPlatform(),
-			Architecture: a.GetArchitecture(),
+			Platform:      a.GetPlatform(),
+			Architecture:  a.GetArchitecture(),
+			PackageFileID: a.GetPackageFileId(),
+			PackageURL:    a.GetPackageUrl(),
 		})
 	}
 	return keep

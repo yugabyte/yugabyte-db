@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/spf13/viper"
 
@@ -23,6 +24,8 @@ type RestAPIParameters struct {
 	method          string
 	urlRoute        string
 	operationString string
+	// timeout replaces the client's 30 s timeout for this call when it is set.
+	timeout time.Duration
 }
 
 // restAPICall issues params against the given base path - "api/v2/customers/<uuid>" and the like.
@@ -117,7 +120,14 @@ func (a *AuthAPIClient) RestAPICall(
 	req.Header.Set("X-AUTH-YW-API-TOKEN", token)
 	req.Header.Set("User-Agent", UserAgent())
 
-	r, err := a.RestClient.Client.Do(req)
+	httpClient := a.RestClient.Client
+	if params.timeout > 0 {
+		withTimeout := *httpClient
+		withTimeout.Timeout = params.timeout
+		httpClient = &withTimeout
+	}
+
+	r, err := httpClient.Do(req)
 	if err != nil {
 		return nil,
 			fmt.Errorf("Error occured during %s call for %s %s",

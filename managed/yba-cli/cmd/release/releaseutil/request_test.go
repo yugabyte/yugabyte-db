@@ -28,8 +28,13 @@ func fixtureRelease() ybaclient.ResponseRelease {
 	return r
 }
 
-// Kept artifacts carry only platform and architecture, so the server leaves them unchanged.
-const keptArtifacts = `{"platform":"KUBERNETES"},{"platform":"LINUX","architecture":"x86_64"}`
+// Kept artifacts carry platform, architecture and file ID or URL but not sha256, so servers that
+// match by either leave them unchanged.
+const (
+	keptK8s       = `{"platform":"KUBERNETES","package_url":"https://example.com/yb.tgz"`
+	keptX86       = `{"platform":"LINUX","architecture":"x86_64","package_file_id":"file-uuid"`
+	keptArtifacts = keptK8s + `},` + keptX86 + `}`
+)
 
 func marshal(t *testing.T, req util.UpdateReleaseRequest) string {
 	t.Helper()
@@ -98,10 +103,10 @@ func TestEditArchitectureRequest(t *testing.T) {
 		platform, arch, sha256 string
 		want                   string
 	}{
-		{"linux", "x86_64", "new-sha", `{"artifacts":[{"platform":"KUBERNETES"},` +
-			`{"platform":"LINUX","architecture":"x86_64","sha256":"new-sha"}]}`},
-		{"kubernetes", "", "new-sha", `{"artifacts":[{"platform":"KUBERNETES","sha256":"new-sha"},` +
-			`{"platform":"LINUX","architecture":"x86_64"}]}`},
+		{"linux", "x86_64", "new-sha",
+			`{"artifacts":[` + keptK8s + `},` + keptX86 + `,"sha256":"new-sha"}]}`},
+		{"kubernetes", "", "new-sha",
+			`{"artifacts":[` + keptK8s + `,"sha256":"new-sha"},` + keptX86 + `}]}`},
 		{"linux", "x86_64", " ", `{"artifacts":[` + keptArtifacts + `]}`},
 	} {
 		req, err := EditArchitectureRequest(fixtureRelease(), tc.platform, tc.arch, tc.sha256)
