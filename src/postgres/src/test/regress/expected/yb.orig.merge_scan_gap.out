@@ -13,7 +13,7 @@
 \i :filename
 \set _echo_parameterized_query :ECHO
 \set ECHO none
-\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF)'
+\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)'
 \set off '/*+Set(yb_max_merge_scan_streams 0)*/'
 \set on '/*+Set(yb_max_merge_scan_streams 64)*/'
 \set P1 ':explain'
@@ -40,14 +40,15 @@ ANALYZE gap_coll_tbl;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_coll_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_coll_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
                               QUERY PLAN                               
 -----------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_coll_tbl.gap COLLATE "en_US", gap_coll_tbl.ord2
    Sort Method: quicksort
-   ->  Seq Scan on public.gap_coll_tbl (actual rows=3 loops=1)
+   ->  Seq Scan on public.gap_coll_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Storage Filter: (gap_coll_tbl.bkt = ANY ('{1,2}'::integer[]))
          Filter: (gap_coll_tbl.ord1 = gap_coll_tbl.gap)
@@ -55,12 +56,12 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
          Storage Table Read Requests: 1
          Storage Table Read Ops: 1
          Storage Table Rows Scanned: 4
-(12 rows)
+(13 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_coll_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_coll_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
                                                 QUERY PLAN                                                
 ----------------------------------------------------------------------------------------------------------
- Index Scan using gap_coll_tbl_pkey on public.gap_coll_tbl (actual rows=3 loops=1)
+ Index Scan using gap_coll_tbl_pkey on public.gap_coll_tbl (actual rows=3.00 loops=1)
    Output: gap, ord1, ord2, bkt
    Index Cond: (gap_coll_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_coll_tbl.ord1 COLLATE "en_US", gap_coll_tbl.gap COLLATE "en_US", gap_coll_tbl.ord2
@@ -114,42 +115,44 @@ ANALYZE gap_idx_tbl;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT d, gap, ord1, ord2, bkt FROM gap_idx_tbl WHERE bkt IN (1, 2) AND ord1 = d AND gap = d ORDER BY ord1, ord2;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT d, gap, ord1, ord2, bkt FROM gap_idx_tbl WHERE bkt IN (1, 2) AND ord1 = d AND gap = d ORDER BY ord1, ord2;
                                                                      QUERY PLAN                                                                      
 -----------------------------------------------------------------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: d, gap, ord1, ord2, bkt
    Sort Key: gap_idx_tbl.d, gap_idx_tbl.ord2
    Sort Method: quicksort
-   ->  Seq Scan on public.gap_idx_tbl (actual rows=3 loops=1)
+   ->  Seq Scan on public.gap_idx_tbl (actual rows=3.00 loops=1)
          Output: d, gap, ord1, ord2, bkt
          Storage Filter: ((gap_idx_tbl.bkt = ANY ('{1,2}'::integer[])) AND (gap_idx_tbl.ord1 = gap_idx_tbl.d) AND (gap_idx_tbl.d = gap_idx_tbl.gap))
          Storage Table Read Requests: 1
          Storage Table Read Ops: 1
          Storage Table Rows Scanned: 4
-(10 rows)
+(11 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT d, gap, ord1, ord2, bkt FROM gap_idx_tbl WHERE bkt IN (1, 2) AND ord1 = d AND ord1 = gap ORDER BY ord1, ord2;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT d, gap, ord1, ord2, bkt FROM gap_idx_tbl WHERE bkt IN (1, 2) AND ord1 = d AND ord1 = gap ORDER BY ord1, ord2;
 (output identical to previous)
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT d, gap, ord1, ord2, bkt FROM gap_idx_tbl WHERE bkt IN (1, 2) AND ord1 = gap AND ord1 = d ORDER BY ord1, ord2;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT d, gap, ord1, ord2, bkt FROM gap_idx_tbl WHERE bkt IN (1, 2) AND ord1 = gap AND ord1 = d ORDER BY ord1, ord2;
                                                                       QUERY PLAN                                                                       
 -------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: d, gap, ord1, ord2, bkt
    Sort Key: gap_idx_tbl.d, gap_idx_tbl.ord2
    Sort Method: quicksort
-   ->  Seq Scan on public.gap_idx_tbl (actual rows=3 loops=1)
+   ->  Seq Scan on public.gap_idx_tbl (actual rows=3.00 loops=1)
          Output: d, gap, ord1, ord2, bkt
          Storage Filter: ((gap_idx_tbl.bkt = ANY ('{1,2}'::integer[])) AND (gap_idx_tbl.ord1 = gap_idx_tbl.gap) AND (gap_idx_tbl.gap = gap_idx_tbl.d))
          Storage Table Read Requests: 1
          Storage Table Read Ops: 1
          Storage Table Rows Scanned: 4
-(10 rows)
+(11 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT d, gap, ord1, ord2, bkt FROM gap_idx_tbl WHERE bkt IN (1, 2) AND ord1 = d AND gap = d ORDER BY ord1, ord2;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT d, gap, ord1, ord2, bkt FROM gap_idx_tbl WHERE bkt IN (1, 2) AND ord1 = d AND gap = d ORDER BY ord1, ord2;
                                           QUERY PLAN                                          
 ----------------------------------------------------------------------------------------------
- Index Scan using gap_idx_tbl_idx on public.gap_idx_tbl (actual rows=3 loops=1)
+ Index Scan using gap_idx_tbl_idx on public.gap_idx_tbl (actual rows=3.00 loops=1)
    Output: d, gap, ord1, ord2, bkt
    Index Cond: (gap_idx_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_idx_tbl.ord1, gap_idx_tbl.gap, gap_idx_tbl.ord2
@@ -165,12 +168,12 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
    Storage Index Rows Scanned: 4
 (14 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT d, gap, ord1, ord2, bkt FROM gap_idx_tbl WHERE bkt IN (1, 2) AND ord1 = d AND ord1 = gap ORDER BY ord1, ord2;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT d, gap, ord1, ord2, bkt FROM gap_idx_tbl WHERE bkt IN (1, 2) AND ord1 = d AND ord1 = gap ORDER BY ord1, ord2;
 (output identical to previous)
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT d, gap, ord1, ord2, bkt FROM gap_idx_tbl WHERE bkt IN (1, 2) AND ord1 = gap AND ord1 = d ORDER BY ord1, ord2;
-                                   QUERY PLAN                                   
---------------------------------------------------------------------------------
- Index Scan using gap_idx_tbl_idx on public.gap_idx_tbl (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT d, gap, ord1, ord2, bkt FROM gap_idx_tbl WHERE bkt IN (1, 2) AND ord1 = gap AND ord1 = d ORDER BY ord1, ord2;
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Index Scan using gap_idx_tbl_idx on public.gap_idx_tbl (actual rows=3.00 loops=1)
    Output: d, gap, ord1, ord2, bkt
    Index Cond: (gap_idx_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_idx_tbl.ord1, gap_idx_tbl.gap, gap_idx_tbl.ord2
@@ -231,26 +234,27 @@ SET yb_enable_expression_pushdown = off;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_desc_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_desc_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
                                                  QUERY PLAN                                                 
 ------------------------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_desc_tbl.gap, gap_desc_tbl.ord2
    Sort Method: quicksort
-   ->  Seq Scan on public.gap_desc_tbl (actual rows=3 loops=1)
+   ->  Seq Scan on public.gap_desc_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Filter: ((gap_desc_tbl.bkt = ANY ('{1,2}'::integer[])) AND (gap_desc_tbl.ord1 = gap_desc_tbl.gap))
          Rows Removed by Filter: 2
          Storage Table Read Requests: 1
          Storage Table Read Ops: 1
          Storage Table Rows Scanned: 5
-(11 rows)
+(12 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_desc_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
-                                    QUERY PLAN                                     
------------------------------------------------------------------------------------
- Index Scan using gap_desc_tbl_pkey on public.gap_desc_tbl (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_desc_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ Index Scan using gap_desc_tbl_pkey on public.gap_desc_tbl (actual rows=3.00 loops=1)
    Output: gap, ord1, ord2, bkt
    Index Cond: (gap_desc_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_desc_tbl.ord1, gap_desc_tbl.gap DESC, gap_desc_tbl.ord2
@@ -278,26 +282,27 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_desc_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1 DESC, ord2 DESC;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_desc_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1 DESC, ord2 DESC;
                                                  QUERY PLAN                                                 
 ------------------------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_desc_tbl.gap DESC, gap_desc_tbl.ord2 DESC
    Sort Method: quicksort
-   ->  Seq Scan on public.gap_desc_tbl (actual rows=3 loops=1)
+   ->  Seq Scan on public.gap_desc_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Filter: ((gap_desc_tbl.bkt = ANY ('{1,2}'::integer[])) AND (gap_desc_tbl.ord1 = gap_desc_tbl.gap))
          Rows Removed by Filter: 2
          Storage Table Read Requests: 1
          Storage Table Read Ops: 1
          Storage Table Rows Scanned: 5
-(11 rows)
+(12 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_desc_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1 DESC, ord2 DESC;
-                                         QUERY PLAN                                         
---------------------------------------------------------------------------------------------
- Index Scan Backward using gap_desc_tbl_pkey on public.gap_desc_tbl (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_desc_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1 DESC, ord2 DESC;
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Index Scan Backward using gap_desc_tbl_pkey on public.gap_desc_tbl (actual rows=3.00 loops=1)
    Output: gap, ord1, ord2, bkt
    Index Cond: (gap_desc_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_desc_tbl.ord1 DESC, gap_desc_tbl.gap, gap_desc_tbl.ord2 DESC
@@ -346,14 +351,15 @@ SET yb_enable_expression_pushdown = off;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexOnlyScan(gap_null_tbl gap_null_tbl_fwd_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_null_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
-                                           QUERY PLAN                                            
--------------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexOnlyScan(gap_null_tbl gap_null_tbl_fwd_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_null_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_null_tbl.gap, gap_null_tbl.ord2
    Sort Method: quicksort
-   ->  Index Only Scan using gap_null_tbl_fwd_idx on public.gap_null_tbl (actual rows=3 loops=1)
+   ->  Index Only Scan using gap_null_tbl_fwd_idx on public.gap_null_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Index Cond: (gap_null_tbl.bkt = ANY ('{1,2}'::integer[]))
          Filter: (gap_null_tbl.ord1 = gap_null_tbl.gap)
@@ -362,12 +368,12 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexOnl
          Storage Index Read Requests: 1
          Storage Index Read Ops: 1
          Storage Index Rows Scanned: 5
-(13 rows)
+(14 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexOnlyScan(gap_null_tbl gap_null_tbl_fwd_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_null_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
-                                        QUERY PLAN                                         
--------------------------------------------------------------------------------------------
- Index Only Scan using gap_null_tbl_fwd_idx on public.gap_null_tbl (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexOnlyScan(gap_null_tbl gap_null_tbl_fwd_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_null_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ Index Only Scan using gap_null_tbl_fwd_idx on public.gap_null_tbl (actual rows=3.00 loops=1)
    Output: gap, ord1, ord2, bkt
    Index Cond: (gap_null_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_null_tbl.ord1, gap_null_tbl.gap NULLS FIRST, gap_null_tbl.ord2
@@ -398,14 +404,15 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexOnl
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexOnlyScan(gap_null_tbl gap_null_tbl_bwd_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_null_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1 DESC, ord2 DESC;
-                                           QUERY PLAN                                            
--------------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexOnlyScan(gap_null_tbl gap_null_tbl_bwd_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_null_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1 DESC, ord2 DESC;
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_null_tbl.gap DESC, gap_null_tbl.ord2 DESC
    Sort Method: quicksort
-   ->  Index Only Scan using gap_null_tbl_bwd_idx on public.gap_null_tbl (actual rows=3 loops=1)
+   ->  Index Only Scan using gap_null_tbl_bwd_idx on public.gap_null_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Index Cond: (gap_null_tbl.bkt = ANY ('{1,2}'::integer[]))
          Filter: (gap_null_tbl.ord1 = gap_null_tbl.gap)
@@ -414,12 +421,12 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexOnl
          Storage Index Read Requests: 1
          Storage Index Read Ops: 1
          Storage Index Rows Scanned: 5
-(13 rows)
+(14 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexOnlyScan(gap_null_tbl gap_null_tbl_bwd_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_null_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1 DESC, ord2 DESC;
-                                             QUERY PLAN                                             
-----------------------------------------------------------------------------------------------------
- Index Only Scan Backward using gap_null_tbl_bwd_idx on public.gap_null_tbl (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexOnlyScan(gap_null_tbl gap_null_tbl_bwd_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_null_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1 DESC, ord2 DESC;
+                                              QUERY PLAN                                               
+-------------------------------------------------------------------------------------------------------
+ Index Only Scan Backward using gap_null_tbl_bwd_idx on public.gap_null_tbl (actual rows=3.00 loops=1)
    Output: gap, ord1, ord2, bkt
    Index Cond: (gap_null_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_null_tbl.ord1 DESC, gap_null_tbl.gap NULLS FIRST, gap_null_tbl.ord2 DESC
@@ -471,26 +478,27 @@ SET yb_enable_expression_pushdown = off;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT g1, ord1, g2, g3, ord2, ord3, bkt FROM gap_multi_tbl WHERE bkt IN (1, 2) AND ord1 = g1 AND ord2 = g2 AND ord2 = g3 ORDER BY ord1, ord2, ord3;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT g1, ord1, g2, g3, ord2, ord3, bkt FROM gap_multi_tbl WHERE bkt IN (1, 2) AND ord1 = g1 AND ord2 = g2 AND ord2 = g3 ORDER BY ord1, ord2, ord3;
                                                                                              QUERY PLAN                                                                                             
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: g1, ord1, g2, g3, ord2, ord3, bkt
    Sort Key: gap_multi_tbl.g1, gap_multi_tbl.g2, gap_multi_tbl.ord3
    Sort Method: quicksort
-   ->  Seq Scan on public.gap_multi_tbl (actual rows=3 loops=1)
+   ->  Seq Scan on public.gap_multi_tbl (actual rows=3.00 loops=1)
          Output: g1, ord1, g2, g3, ord2, ord3, bkt
          Filter: ((gap_multi_tbl.bkt = ANY ('{1,2}'::integer[])) AND (gap_multi_tbl.ord1 = gap_multi_tbl.g1) AND (gap_multi_tbl.ord2 = gap_multi_tbl.g2) AND (gap_multi_tbl.g2 = gap_multi_tbl.g3))
          Rows Removed by Filter: 3
          Storage Table Read Requests: 1
          Storage Table Read Ops: 1
          Storage Table Rows Scanned: 6
-(11 rows)
+(12 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT g1, ord1, g2, g3, ord2, ord3, bkt FROM gap_multi_tbl WHERE bkt IN (1, 2) AND ord1 = g1 AND ord2 = g2 AND ord2 = g3 ORDER BY ord1, ord2, ord3;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT g1, ord1, g2, g3, ord2, ord3, bkt FROM gap_multi_tbl WHERE bkt IN (1, 2) AND ord1 = g1 AND ord2 = g2 AND ord2 = g3 ORDER BY ord1, ord2, ord3;
                                                                 QUERY PLAN                                                                 
 -------------------------------------------------------------------------------------------------------------------------------------------
- Index Scan using gap_multi_tbl_pkey on public.gap_multi_tbl (actual rows=3 loops=1)
+ Index Scan using gap_multi_tbl_pkey on public.gap_multi_tbl (actual rows=3.00 loops=1)
    Output: g1, ord1, g2, g3, ord2, ord3, bkt
    Index Cond: (gap_multi_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_multi_tbl.ord1, gap_multi_tbl.g1, gap_multi_tbl.ord2, gap_multi_tbl.g2, gap_multi_tbl.g3, gap_multi_tbl.ord3
@@ -557,14 +565,15 @@ ANALYZE gap_expr_tbl;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_pred_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND gap || '' = 'b' ORDER BY ord2;
-                                         QUERY PLAN                                          
----------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_pred_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND gap || '' = 'b' ORDER BY ord2;
+                                           QUERY PLAN                                           
+------------------------------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: gap, ord2, bkt
    Sort Key: gap_expr_tbl.ord2
    Sort Method: quicksort
-   ->  Index Scan using gap_expr_tbl_pred_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+   ->  Index Scan using gap_expr_tbl_pred_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
          Output: gap, ord2, bkt
          Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
          Storage Table Read Requests: 1
@@ -573,12 +582,12 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexSca
          Storage Index Read Requests: 1
          Storage Index Read Ops: 1
          Storage Index Rows Scanned: 3
-(13 rows)
+(14 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_pred_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND gap || '' = 'b' ORDER BY ord2;
-                                      QUERY PLAN                                       
----------------------------------------------------------------------------------------
- Index Scan using gap_expr_tbl_pred_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_pred_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND gap || '' = 'b' ORDER BY ord2;
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
+ Index Scan using gap_expr_tbl_pred_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
    Output: gap, ord2, bkt
    Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: ((gap_expr_tbl.gap)::text || ''::text), gap_expr_tbl.ord2
@@ -610,14 +619,15 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexSca
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
-                                        QUERY PLAN                                         
--------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_expr_tbl.ord1, gap_expr_tbl.ord2
    Sort Method: quicksort
-   ->  Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+   ->  Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
          Storage Filter: (gap_expr_tbl.ord1 = ((gap_expr_tbl.gap)::text || ''::text))
@@ -627,12 +637,12 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexSca
          Storage Index Read Requests: 1
          Storage Index Read Ops: 1
          Storage Index Rows Scanned: 4
-(14 rows)
+(15 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
                                            QUERY PLAN                                           
 ------------------------------------------------------------------------------------------------
- Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+ Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
    Output: gap, ord1, ord2, bkt
    Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_expr_tbl.ord1, ((gap_expr_tbl.gap)::text || ''::text), gap_expr_tbl.ord2
@@ -662,14 +672,15 @@ SET yb_enable_expression_pushdown = off;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
-                                        QUERY PLAN                                         
--------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_expr_tbl.ord1, gap_expr_tbl.ord2
    Sort Method: quicksort
-   ->  Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+   ->  Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
          Filter: (gap_expr_tbl.ord1 = ((gap_expr_tbl.gap)::text || ''::text))
@@ -680,12 +691,12 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexSca
          Storage Index Read Requests: 1
          Storage Index Read Ops: 1
          Storage Index Rows Scanned: 4
-(15 rows)
+(16 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
                                            QUERY PLAN                                           
 ------------------------------------------------------------------------------------------------
- Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+ Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
    Output: gap, ord1, ord2, bkt
    Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_expr_tbl.ord1, ((gap_expr_tbl.gap)::text || ''::text), gap_expr_tbl.ord2
@@ -721,14 +732,15 @@ RESET yb_enable_expression_pushdown;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
-                                           QUERY PLAN                                           
-------------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_expr_tbl.gap, gap_expr_tbl.ord2
    Sort Method: quicksort
-   ->  Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+   ->  Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
          Storage Filter: (gap_expr_tbl.ord1 = (gap_expr_tbl.gap)::text)
@@ -738,12 +750,12 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexSca
          Storage Index Read Requests: 1
          Storage Index Read Ops: 1
          Storage Index Rows Scanned: 4
-(14 rows)
+(15 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
-                                        QUERY PLAN                                        
-------------------------------------------------------------------------------------------
- Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
+                                         QUERY PLAN                                          
+---------------------------------------------------------------------------------------------
+ Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
    Output: gap, ord1, ord2, bkt
    Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_expr_tbl.ord1, (gap_expr_tbl.gap)::text, gap_expr_tbl.ord2
@@ -773,14 +785,15 @@ SET yb_enable_expression_pushdown = off;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
-                                           QUERY PLAN                                           
-------------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_expr_tbl.gap, gap_expr_tbl.ord2
    Sort Method: quicksort
-   ->  Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+   ->  Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
          Filter: (gap_expr_tbl.ord1 = (gap_expr_tbl.gap)::text)
@@ -791,12 +804,12 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexSca
          Storage Index Read Requests: 1
          Storage Index Read Ops: 1
          Storage Index Rows Scanned: 4
-(15 rows)
+(16 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
-                                        QUERY PLAN                                        
-------------------------------------------------------------------------------------------
- Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
+                                         QUERY PLAN                                          
+---------------------------------------------------------------------------------------------
+ Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
    Output: gap, ord1, ord2, bkt
    Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_expr_tbl.ord1, (gap_expr_tbl.gap)::text, gap_expr_tbl.ord2
@@ -854,10 +867,10 @@ ANALYZE gap_unread_tbl;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_unread_tbl gap_unread_tbl_pkey) Set(yb_max_merge_scan_streams 64)*/ SELECT ord1, ord2, bkt FROM gap_unread_tbl WHERE bkt IN (1, 2) AND ord1 = x AND x = gap ORDER BY ord1, ord2;
-                                      QUERY PLAN                                       
----------------------------------------------------------------------------------------
- Index Scan using gap_unread_tbl_pkey on public.gap_unread_tbl (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_unread_tbl gap_unread_tbl_pkey) Set(yb_max_merge_scan_streams 64)*/ SELECT ord1, ord2, bkt FROM gap_unread_tbl WHERE bkt IN (1, 2) AND ord1 = x AND x = gap ORDER BY ord1, ord2;
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
+ Index Scan using gap_unread_tbl_pkey on public.gap_unread_tbl (actual rows=3.00 loops=1)
    Output: ord1, ord2, bkt
    Index Cond: (gap_unread_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_unread_tbl.ord1, gap_unread_tbl.gap, gap_unread_tbl.ord2
@@ -872,10 +885,10 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexSca
    Storage Table Rows Scanned: 4
 (13 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexOnlyScan(gap_unread_tbl gap_unread_tbl_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT ord1, ord2, bkt FROM gap_unread_tbl WHERE bkt IN (1, 2) AND ord1 = x AND x = gap ORDER BY ord1, ord2;
-                                        QUERY PLAN                                         
--------------------------------------------------------------------------------------------
- Index Only Scan using gap_unread_tbl_idx on public.gap_unread_tbl (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexOnlyScan(gap_unread_tbl gap_unread_tbl_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT ord1, ord2, bkt FROM gap_unread_tbl WHERE bkt IN (1, 2) AND ord1 = x AND x = gap ORDER BY ord1, ord2;
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ Index Only Scan using gap_unread_tbl_idx on public.gap_unread_tbl (actual rows=3.00 loops=1)
    Output: ord1, ord2, bkt
    Index Cond: (gap_unread_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_unread_tbl.ord1, gap_unread_tbl.gap, gap_unread_tbl.ord2
@@ -891,10 +904,10 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexOnl
    Storage Index Rows Scanned: 4
 (14 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_unread_tbl gap_unread_tbl_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT ord1, ord2, bkt FROM gap_unread_tbl WHERE bkt IN (1, 2) AND ord1 = x AND x = gap ORDER BY ord1, ord2;
-                                      QUERY PLAN                                      
---------------------------------------------------------------------------------------
- Index Scan using gap_unread_tbl_idx on public.gap_unread_tbl (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_unread_tbl gap_unread_tbl_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT ord1, ord2, bkt FROM gap_unread_tbl WHERE bkt IN (1, 2) AND ord1 = x AND x = gap ORDER BY ord1, ord2;
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Index Scan using gap_unread_tbl_idx on public.gap_unread_tbl (actual rows=3.00 loops=1)
    Output: ord1, ord2, bkt
    Index Cond: (gap_unread_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_unread_tbl.ord1, gap_unread_tbl.gap, gap_unread_tbl.ord2
@@ -939,7 +952,7 @@ RESET TimeZone;
 \i :filename
 \set _echo_parameterized_query :ECHO
 \set ECHO none
-\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF)'
+\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)'
 \set off '/*+Set(yb_max_merge_scan_streams 0)*/'
 \set on '/*+Set(yb_max_merge_scan_streams 64)*/'
 \set P1 ':explain'
@@ -994,23 +1007,24 @@ ANALYZE gap_expr_tbl;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_pred_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND gap || '' = 'b' ORDER BY ord2;
-                                         QUERY PLAN                                          
----------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_pred_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND gap || '' = 'b' ORDER BY ord2;
+                                           QUERY PLAN                                           
+------------------------------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: gap, ord2, bkt
    Sort Key: gap_expr_tbl.ord2
    Sort Method: quicksort
-   ->  Index Scan using gap_expr_tbl_pred_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+   ->  Index Scan using gap_expr_tbl_pred_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
          Output: gap, ord2, bkt
          Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
          Storage Table Rows Scanned: 3
          Storage Index Read Requests: 1
          Storage Index Read Ops: 1
          Storage Index Rows Scanned: 3
-(11 rows)
+(12 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_pred_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND gap || '' = 'b' ORDER BY ord2;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_pred_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND gap || '' = 'b' ORDER BY ord2;
 (output identical to previous)
 /*+IndexScan(gap_expr_tbl gap_expr_tbl_pred_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND gap || '' = 'b' ORDER BY ord2;
  gap | ord2 | bkt 
@@ -1029,14 +1043,15 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexSca
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
-                                        QUERY PLAN                                         
--------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_expr_tbl.ord1, gap_expr_tbl.ord2
    Sort Method: quicksort
-   ->  Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+   ->  Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
          Storage Filter: (gap_expr_tbl.ord1 = ((gap_expr_tbl.gap)::text || ''::text))
@@ -1044,17 +1059,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexSca
          Storage Index Read Requests: 1
          Storage Index Read Ops: 1
          Storage Index Rows Scanned: 4
-(12 rows)
+(13 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
-                                        QUERY PLAN                                         
--------------------------------------------------------------------------------------------
- Incremental Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ Incremental Sort (actual rows=3.00 loops=1)
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_expr_tbl.ord1, gap_expr_tbl.ord2
    Presorted Key: gap_expr_tbl.ord1
    Full-sort Groups: 1  Sort Method: quicksort
-   ->  Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+   ->  Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
          Merge Sort Key: gap_expr_tbl.ord1
@@ -1082,14 +1097,15 @@ SET yb_enable_expression_pushdown = off;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
-                                        QUERY PLAN                                         
--------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_expr_tbl.ord1, gap_expr_tbl.ord2
    Sort Method: quicksort
-   ->  Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+   ->  Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
          Filter: (gap_expr_tbl.ord1 = ((gap_expr_tbl.gap)::text || ''::text))
@@ -1098,17 +1114,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexSca
          Storage Index Read Requests: 1
          Storage Index Read Ops: 1
          Storage Index Rows Scanned: 4
-(13 rows)
+(14 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
-                                        QUERY PLAN                                         
--------------------------------------------------------------------------------------------
- Incremental Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_op_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap || '' ORDER BY ord1, ord2;
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ Incremental Sort (actual rows=3.00 loops=1)
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_expr_tbl.ord1, gap_expr_tbl.ord2
    Presorted Key: gap_expr_tbl.ord1
    Full-sort Groups: 1  Sort Method: quicksort
-   ->  Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+   ->  Index Scan using gap_expr_tbl_op_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
          Merge Sort Key: gap_expr_tbl.ord1
@@ -1142,14 +1158,15 @@ RESET yb_enable_expression_pushdown;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
-                                           QUERY PLAN                                           
-------------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_expr_tbl.gap, gap_expr_tbl.ord2
    Sort Method: quicksort
-   ->  Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+   ->  Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
          Storage Filter: (gap_expr_tbl.ord1 = (gap_expr_tbl.gap)::text)
@@ -1157,17 +1174,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexSca
          Storage Index Read Requests: 1
          Storage Index Read Ops: 1
          Storage Index Rows Scanned: 4
-(12 rows)
+(13 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
-                                           QUERY PLAN                                           
-------------------------------------------------------------------------------------------------
- Incremental Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
+ Incremental Sort (actual rows=3.00 loops=1)
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_expr_tbl.gap, gap_expr_tbl.ord2
    Presorted Key: gap_expr_tbl.gap
    Full-sort Groups: 1  Sort Method: quicksort
-   ->  Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+   ->  Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
          Merge Sort Key: gap_expr_tbl.ord1
@@ -1195,14 +1212,15 @@ SET yb_enable_expression_pushdown = off;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
-                                           QUERY PLAN                                           
-------------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_expr_tbl.gap, gap_expr_tbl.ord2
    Sort Method: quicksort
-   ->  Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+   ->  Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
          Filter: (gap_expr_tbl.ord1 = (gap_expr_tbl.gap)::text)
@@ -1211,17 +1229,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexSca
          Storage Index Read Requests: 1
          Storage Index Read Ops: 1
          Storage Index Rows Scanned: 4
-(13 rows)
+(14 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
-                                           QUERY PLAN                                           
-------------------------------------------------------------------------------------------------
- Incremental Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_expr_tbl gap_expr_tbl_relabel_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT gap, ord1, ord2, bkt FROM gap_expr_tbl WHERE bkt IN (1, 2) AND ord1 = gap ORDER BY ord1, ord2;
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
+ Incremental Sort (actual rows=3.00 loops=1)
    Output: gap, ord1, ord2, bkt
    Sort Key: gap_expr_tbl.gap, gap_expr_tbl.ord2
    Presorted Key: gap_expr_tbl.gap
    Full-sort Groups: 1  Sort Method: quicksort
-   ->  Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3 loops=1)
+   ->  Index Scan using gap_expr_tbl_relabel_idx on public.gap_expr_tbl (actual rows=3.00 loops=1)
          Output: gap, ord1, ord2, bkt
          Index Cond: (gap_expr_tbl.bkt = ANY ('{1,2}'::integer[]))
          Merge Sort Key: gap_expr_tbl.ord1
@@ -1277,10 +1295,10 @@ ANALYZE gap_unread_tbl;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_unread_tbl gap_unread_tbl_pkey) Set(yb_max_merge_scan_streams 64)*/ SELECT ord1, ord2, bkt FROM gap_unread_tbl WHERE bkt IN (1, 2) AND ord1 = x AND x = gap ORDER BY ord1, ord2;
-                                      QUERY PLAN                                       
----------------------------------------------------------------------------------------
- Index Scan using gap_unread_tbl_pkey on public.gap_unread_tbl (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_unread_tbl gap_unread_tbl_pkey) Set(yb_max_merge_scan_streams 64)*/ SELECT ord1, ord2, bkt FROM gap_unread_tbl WHERE bkt IN (1, 2) AND ord1 = x AND x = gap ORDER BY ord1, ord2;
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
+ Index Scan using gap_unread_tbl_pkey on public.gap_unread_tbl (actual rows=3.00 loops=1)
    Output: ord1, ord2, bkt
    Index Cond: (gap_unread_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_unread_tbl.ord1, gap_unread_tbl.gap, gap_unread_tbl.ord2
@@ -1295,10 +1313,10 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexSca
    Storage Table Rows Scanned: 4
 (13 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexOnlyScan(gap_unread_tbl gap_unread_tbl_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT ord1, ord2, bkt FROM gap_unread_tbl WHERE bkt IN (1, 2) AND ord1 = x AND x = gap ORDER BY ord1, ord2;
-                                        QUERY PLAN                                         
--------------------------------------------------------------------------------------------
- Index Only Scan using gap_unread_tbl_idx on public.gap_unread_tbl (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexOnlyScan(gap_unread_tbl gap_unread_tbl_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT ord1, ord2, bkt FROM gap_unread_tbl WHERE bkt IN (1, 2) AND ord1 = x AND x = gap ORDER BY ord1, ord2;
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ Index Only Scan using gap_unread_tbl_idx on public.gap_unread_tbl (actual rows=3.00 loops=1)
    Output: ord1, ord2, bkt
    Index Cond: (gap_unread_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_unread_tbl.ord1, gap_unread_tbl.gap, gap_unread_tbl.ord2
@@ -1314,10 +1332,10 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexOnl
    Storage Index Rows Scanned: 4
 (14 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexScan(gap_unread_tbl gap_unread_tbl_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT ord1, ord2, bkt FROM gap_unread_tbl WHERE bkt IN (1, 2) AND ord1 = x AND x = gap ORDER BY ord1, ord2;
-                                      QUERY PLAN                                      
---------------------------------------------------------------------------------------
- Index Scan using gap_unread_tbl_idx on public.gap_unread_tbl (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(gap_unread_tbl gap_unread_tbl_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT ord1, ord2, bkt FROM gap_unread_tbl WHERE bkt IN (1, 2) AND ord1 = x AND x = gap ORDER BY ord1, ord2;
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Index Scan using gap_unread_tbl_idx on public.gap_unread_tbl (actual rows=3.00 loops=1)
    Output: ord1, ord2, bkt
    Index Cond: (gap_unread_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_unread_tbl.ord1, gap_unread_tbl.gap, gap_unread_tbl.ord2
@@ -1374,14 +1392,15 @@ SET yb_enable_primary_key_decode_from_index = on;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexOnlyScan(gap_pk_tbl gap_pk_tbl_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT k1, gap, ord1, ord2, bkt FROM gap_pk_tbl WHERE bkt IN (1, 2) AND gap = k1 AND ord1 = k1 ORDER BY ord1, ord2;
-                                        QUERY PLAN                                        
-------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexOnlyScan(gap_pk_tbl gap_pk_tbl_idx) Set(yb_max_merge_scan_streams 0)*/ SELECT k1, gap, ord1, ord2, bkt FROM gap_pk_tbl WHERE bkt IN (1, 2) AND gap = k1 AND ord1 = k1 ORDER BY ord1, ord2;
+                                         QUERY PLAN                                         
+--------------------------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
+   Disabled: true
    Output: k1, gap, ord1, ord2, bkt
    Sort Key: gap_pk_tbl.k1, gap_pk_tbl.ord2
    Sort Method: quicksort
-   ->  Index Only Scan using gap_pk_tbl_idx on public.gap_pk_tbl (actual rows=3 loops=1)
+   ->  Index Only Scan using gap_pk_tbl_idx on public.gap_pk_tbl (actual rows=3.00 loops=1)
          Output: k1, gap, ord1, ord2, bkt
          Index Cond: (gap_pk_tbl.bkt = ANY ('{1,2}'::integer[]))
          Filter: ((gap_pk_tbl.gap = gap_pk_tbl.k1) AND (gap_pk_tbl.k1 = gap_pk_tbl.ord1))
@@ -1390,12 +1409,12 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexOnl
          Storage Index Read Requests: 1
          Storage Index Read Ops: 1
          Storage Index Rows Scanned: 4
-(13 rows)
+(14 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+IndexOnlyScan(gap_pk_tbl gap_pk_tbl_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT k1, gap, ord1, ord2, bkt FROM gap_pk_tbl WHERE bkt IN (1, 2) AND gap = k1 AND ord1 = k1 ORDER BY ord1, ord2;
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- Index Only Scan using gap_pk_tbl_idx on public.gap_pk_tbl (actual rows=3 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexOnlyScan(gap_pk_tbl gap_pk_tbl_idx) Set(yb_max_merge_scan_streams 64)*/ SELECT k1, gap, ord1, ord2, bkt FROM gap_pk_tbl WHERE bkt IN (1, 2) AND gap = k1 AND ord1 = k1 ORDER BY ord1, ord2;
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ Index Only Scan using gap_pk_tbl_idx on public.gap_pk_tbl (actual rows=3.00 loops=1)
    Output: k1, gap, ord1, ord2, bkt
    Index Cond: (gap_pk_tbl.bkt = ANY ('{1,2}'::integer[]))
    Merge Sort Key: gap_pk_tbl.ord1, gap_pk_tbl.gap, gap_pk_tbl.ord2

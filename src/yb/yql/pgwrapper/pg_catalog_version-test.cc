@@ -557,9 +557,9 @@ class PgCatalogVersionTest : public LibPqTestBase {
     for (size_t i = 0; i < indexes.size(); ++i) {
       auto result = ASSERT_RESULT(conns[i].FetchAllAsString("SELECT 1"));
       ASSERT_EQ(result, "1");
-      // i == 0 needs to be NOSUPERUSER or else it is a noop that does not increment
+      // i == 0 needs to be NOCREATEDB or else it is a noop that does not increment
       // the catalog version.
-      ASSERT_OK(BumpCatalogVersion(1, &conn_yugabyte, i % 2 == 0 ? "NOSUPERUSER" : "SUPERUSER"));
+      ASSERT_OK(BumpCatalogVersion(1, &conn_yugabyte, i % 2 == 0 ? "NOCREATEDB" : "CREATEDB"));
       WaitForCatalogVersionToPropagate();
     }
     // Use datid != 1 to exclude template1, which is the database that the tserver
@@ -1239,6 +1239,99 @@ TEST_P(PgCatalogVersionEnableAuthTest, ChangeUserPassword) {
   }
 }
 
+// Connection manager auth passthrough control backends are long-lived and authenticate against
+// the pg_authid rows in their catalog caches, which only a catalog version increment refreshes.
+// The parameter selects whether the DDL runs through connection manager or directly on postgres.
+class PgCatalogVersionConnMgrAuthPassthroughTest
+    : public PgCatalogVersionTest,
+      public ::testing::WithParamInterface<bool> {
+ protected:
+  static constexpr int kHeartbeatIntervalMs = 3000;
+
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgCatalogVersionTest::UpdateMiniClusterOptions(options);
+    options->enable_ysql_conn_mgr = true;
+    options->extra_tserver_flags.push_back("--ysql_enable_auth=true");
+    options->extra_tserver_flags.push_back("--ysql_conn_mgr_use_auth_backend=false");
+    // The tserver response cache already makes role DDLs increment the catalog version.
+    options->extra_tserver_flags.push_back(
+        "--ysql_enable_read_request_cache_for_connection_auth=false");
+    // See PgCatalogVersionConnManagerTest.
+    options->extra_tserver_flags.push_back("--ysql_conn_mgr_reserve_internal_conns=5");
+    // The 2025.2 defaults, under which ALTER ROLE ... PASSWORD does not increment the catalog
+    // version by itself; it then does only because connection manager auth may be stale. Negative
+    // catcache entries are off there too: they are only supported when every DDL increments the
+    // catalog version.
+    options->extra_tserver_flags.push_back(
+        "--ysql_yb_test_make_all_ddl_statements_incrementing=false");
+    options->extra_tserver_flags.push_back(
+        "--ysql_pg_conf_csv=" + MaxQueryLayerRetriesConf(2) +
+        ",yb_always_increment_catalog_version_on_ddl=false"
+        ",yb_enable_negative_catcache_entries=false");
+    // Object locking and transactional DDL are off there too. With object locking, releasing the
+    // DDL's locks hands the new catalog version to every tserver; without it, the other nodes hear
+    // of it only at their next heartbeat.
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
+    // Widens the window in which another node has not yet heard of the new catalog version, so
+    // that a login right after the DDL lands in it unless the DDL waited it out.
+    options->extra_tserver_flags.push_back(
+        Format("--heartbeat_interval_ms=$0", kHeartbeatIntervalMs));
+  }
+};
+
+INSTANTIATE_TEST_CASE_P(DdlThroughConnMgr, PgCatalogVersionConnMgrAuthPassthroughTest,
+                        ::testing::Bool());
+
+// A password change must reach the control backends of every node before the DDL returns, whether
+// or not it runs through connection manager.
+TEST_P(PgCatalogVersionConnMgrAuthPassthroughTest,
+       YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(ChangeUserPassword)) {
+  const bool ddl_through_conn_mgr = GetParam();
+  constexpr auto* kTestUser = "test_user";
+  constexpr auto* kOldPassword = "123";
+  constexpr auto* kNewPassword = "456";
+  // Logins are sequential, so they mostly reuse one control backend; repeat them so that any
+  // control backend still holding the old pg_authid row gets exercised.
+  constexpr int kNumLogins = 3;
+  auto* const ddl_ts = cluster_->tablet_server(0);
+  auto* const login_ts = cluster_->tablet_server(1);
+  auto connect = [](ExternalTabletServer* ts, uint16_t port, const std::string& user,
+                    const std::string& password) {
+    return PGConnBuilder({
+        .host = ts->bind_host(),
+        .port = port,
+        .dbname = kYugabyteDatabase,
+        .user = user,
+        .password = password,
+      }).Connect();
+  };
+  auto conn_yugabyte = ASSERT_RESULT(connect(
+      ddl_ts, ddl_through_conn_mgr ? ddl_ts->ysql_port() : ddl_ts->pgsql_rpc_port(),
+      "yugabyte", "yugabyte"));
+  const auto initial_version = ASSERT_RESULT(GetCatalogVersion(&conn_yugabyte));
+  ASSERT_OK(conn_yugabyte.ExecuteFormat(
+      "CREATE USER $0 PASSWORD '$1'", kTestUser, kOldPassword));
+  // CREATE USER still does not increment it; only ALTER ROLE ... PASSWORD loses its exemption.
+  ASSERT_EQ(ASSERT_RESULT(GetCatalogVersion(&conn_yugabyte)), initial_version);
+  // Caches the pg_authid row of the test user in the control backends of login_ts.
+  for (int i = 0; i < kNumLogins; ++i) {
+    ASSERT_OK(connect(login_ts, login_ts->ysql_port(), kTestUser, kOldPassword));
+  }
+
+  const auto version_before = ASSERT_RESULT(GetCatalogVersion(&conn_yugabyte));
+  ASSERT_OK(conn_yugabyte.ExecuteFormat(
+      "ALTER USER $0 PASSWORD '$1'", kTestUser, kNewPassword));
+  ASSERT_GT(ASSERT_RESULT(GetCatalogVersion(&conn_yugabyte)), version_before);
+
+  for (int i = 0; i < kNumLogins; ++i) {
+    auto status = ResultToStatus(
+        connect(login_ts, login_ts->ysql_port(), kTestUser, kOldPassword));
+    ASSERT_STR_CONTAINS(status.ToString(), "password authentication failed");
+    ASSERT_OK(connect(login_ts, login_ts->ysql_port(), kTestUser, kNewPassword));
+  }
+}
+
 class PgCatalogVersionFailOnConflictTest : public PgCatalogVersionTest {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
@@ -1271,7 +1364,7 @@ TEST_F(PgCatalogVersionTest, ResetIsGlobalDdlState) {
   ASSERT_OK(conn_yugabyte.Execute("SET yb_test_fail_next_inc_catalog_version=true"));
   // The following ALTER ROLE is a global impact DDL statement. It will
   // fail due to yb_test_fail_next_inc_catalog_version=true.
-  auto status = conn_yugabyte.Execute("ALTER ROLE yugabyte NOSUPERUSER");
+  auto status = conn_yugabyte.Execute("ALTER ROLE yugabyte NOCREATEDB");
   ASSERT_TRUE(status.IsNetworkError()) << status;
   ASSERT_STR_CONTAINS(status.ToString(), "Failed increment catalog version as requested");
 
@@ -2251,7 +2344,7 @@ TEST_F(PgCatalogVersionTest, AnalyzeSingleTable) {
   auto result = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(
       "SELECT db_oid, current_version, length(messages) FROM pg_yb_invalidation_messages"));
   LOG(INFO) << "result:\n" << result;
-  const string expected = Format("$0, 2, 792", yugabyte_db_oid);
+  const string expected = Format("$0, 2, 816", yugabyte_db_oid);
   ASSERT_EQ(result, expected);
 }
 
@@ -2267,7 +2360,7 @@ TEST_F(PgCatalogVersionTest, AnalyzeTwoTables) {
       "SELECT db_oid, current_version, length(messages) FROM pg_yb_invalidation_messages"));
   LOG(INFO) << "result:\n" << result;
   const string expected = IsTransactionalDdlEnabled()
-      ? Format("$0, 2, 792; $0, 3, 624", yugabyte_db_oid)
+      ? Format("$0, 2, 816; $0, 3, 600", yugabyte_db_oid)
       : Format("$0, 2, 1416", yugabyte_db_oid);
   ASSERT_EQ(result, expected);
 }
@@ -2281,17 +2374,17 @@ TEST_F(PgCatalogVersionTest, AnalyzeAllTables) {
       "SELECT db_oid, current_version, length(messages) FROM pg_yb_invalidation_messages"));
   LOG(INFO) << "result:\n" << result;
   string expected = IsTransactionalDdlEnabled()
-      ? "$0, 2, 120; $0, 3, 768; $0, 4, 624; $0, 5, 720; "
-        "$0, 6, 792; $0, 7, 504; $0, 8, 96; $0, 9, 600; $0, 10, 192; "
-        "$0, 11, 168; $0, 12, 216; $0, 13, 528; $0, 14, 96; $0, 15, 216; "
-        "$0, 16, 144; $0, 17, 144; $0, 18, 624; $0, 19, 192; $0, 20, 168; "
+      ? "$0, 2, 120; $0, 3, 768; $0, 4, 600; $0, 5, 720; "
+        "$0, 6, 816; $0, 7, 288; $0, 8, 168; $0, 9, 648; $0, 10, 192; "
+        "$0, 11, 192; $0, 12, 216; $0, 13, 528; $0, 14, 96; $0, 15, 216; "
+        "$0, 16, 144; $0, 17, 144; $0, 18, 672; $0, 19, 192; $0, 20, 168; "
         "$0, 21, 96; $0, 22, 504; $0, 23, 216; $0, 24, 96; $0, 25, 216; "
         "$0, 26, 360; $0, 27, 192; $0, 28, 120; $0, 29, 192; $0, 30, 72; "
-        "$0, 31, 120; $0, 32, 264; $0, 33, 168; $0, 34, 144; $0, 35, 192; "
+        "$0, 31, 120; $0, 32, 288; $0, 33, 288; $0, 34, 144; $0, 35, 192; "
         "$0, 36, 120; $0, 37, 96; $0, 38, 120; $0, 39, 216; $0, 40, 96; "
         "$0, 41, 48; $0, 42, 240; $0, 43, 168; $0, 44, 120; $0, 45, 120; "
         "$0, 46, 96"
-      : "$0, 2, 11064";
+      : "$0, 2, 11184";
   expected = Format(expected, yugabyte_db_oid);
   if (result != expected) {
     LOG(INFO) << ASSERT_RESULT(conn_yugabyte.FetchAllAsString(
@@ -2538,13 +2631,14 @@ DROP TABLE tempTable2;
   LOG(INFO) << "result.size(): " << result.size();
   LOG(INFO) << "fingerprint: " << fingerprint;
   // Concurrent CREATE INDEX produces one extra invalidation message with object locking
-  // (post-backfill WaitForBackendsCatalogVersion).
+  // (post-backfill WaitForBackendsCatalogVersion). Object locking is off by default in debug
+  // builds (fastdebug, ASAN, TSAN), so they check the second pair of values.
   if (IsObjectLockingEnabled()) {
-    ASSERT_EQ(result.size(), 81203U);
-    ASSERT_EQ(fingerprint, 12064643112462199543UL);
+    ASSERT_EQ(result.size(), 84371U);
+    ASSERT_EQ(fingerprint, 2847386067960096240UL);
   } else {
-    ASSERT_EQ(result.size(), 81149U);
-    ASSERT_EQ(fingerprint, 16593107344753565685UL);
+    ASSERT_EQ(result.size(), 84317U);
+    ASSERT_EQ(fingerprint, 15160001237822712471UL);
   }
 }
 
@@ -2862,7 +2956,7 @@ COMMIT;
 
   // version 2 messages.
   auto result2 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 2)));
-  ASSERT_EQ(result2.size(), 144U);
+  ASSERT_EQ(result2.size(), 48U);
 
   // version 3 messages.
   auto result3 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 3)));
@@ -2870,7 +2964,7 @@ COMMIT;
 
   // version 4 messages.
   auto result4 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 4)));
-  ASSERT_EQ(result4.size(), 144U);
+  ASSERT_EQ(result4.size(), 48U);
 
   // version 5 messages.
   auto result5 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 5)));
@@ -3371,11 +3465,11 @@ TEST_F(PgCatalogVersionTest, InvalMessageDeltaTableLoad) {
               << ", get_schema_count_before: " << get_schema_count_before
               << ", get_schema_count_after: " << get_schema_count_after;
     if (i == 0) {
-      ASSERT_EQ(open_table_count_after - open_table_count_before, 143);
-      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 734);
+      ASSERT_EQ(open_table_count_after - open_table_count_before, 146);
+      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 737);
     } else {
-      ASSERT_EQ(open_table_count_after - open_table_count_before, 638);
-      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 834);
+      ASSERT_EQ(open_table_count_after - open_table_count_before, 641);
+      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 837);
     }
   }
 }

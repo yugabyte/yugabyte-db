@@ -1,6 +1,6 @@
 package com.yugabyte.yw.common.operator.utils;
 
-import com.fasterxml.jackson.annotation.JsonInclude.Include;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.module.SimpleModule;
@@ -246,7 +246,6 @@ public class OperatorUtils {
   private final KubernetesManagerFactory kubernetesManagerFactory;
   private Config _k8sClientConfig;
   private ReleaseManager releaseManager;
-  private ObjectMapper objectMapper;
 
   // Keyed on path plus last-modified time and size, so an entry is only reused while the file it
   // was read from is untouched. Bounded rather than expiring: a stale key cannot be read.
@@ -270,7 +269,6 @@ public class OperatorUtils {
     namespace = confGetter.getGlobalConf(GlobalConfKeys.KubernetesOperatorNamespace);
     this.validatingFormFactory = validatingFormFactory;
     this.kubernetesClientFactory = kubernetesClientFactory;
-    this.objectMapper = new ObjectMapper();
     this.ybService = ybService;
     this.universeImporter = universeImporter;
   }
@@ -839,8 +837,8 @@ public class OperatorUtils {
       return null;
     }
     ObjectMapper mapper = new ObjectMapper(new YAMLFactory());
-    mapper.setSerializationInclusion(Include.NON_NULL);
-    mapper.setSerializationInclusion(Include.NON_EMPTY);
+    mapper.setDefaultPropertyInclusion(
+        JsonInclude.Value.construct(JsonInclude.Include.NON_EMPTY, JsonInclude.Include.NON_EMPTY));
     SimpleModule simpleModule = new SimpleModule();
     simpleModule.addSerializer(new KubernetesOverridesSerializer());
     mapper.registerModule(simpleModule);
@@ -905,6 +903,14 @@ public class OperatorUtils {
                       pPFlags.value.put(ServerType.MASTER, e.getValue().getMasterGFlags());
                     }
                     azOverridesMap.put(oAz.get().getUuid(), pPFlags);
+                  } else {
+                    log.warn(
+                        "Ignoring gFlags.perAZ entry '{}' of YBUniverse {}/{}: no active"
+                            + " availability zone with that code in provider {}",
+                        e.getKey(),
+                        ybUniverse.getMetadata().getNamespace(),
+                        ybUniverse.getMetadata().getName(),
+                        provider.getName());
                   }
                 });
         specificGFlags.setPerAZ(azOverridesMap);
@@ -1798,7 +1804,7 @@ public class OperatorUtils {
   public BackupRequestParams getScheduleBackupRequestFromCr(
       BackupSchedule backupSchedule, SharedIndexInformer<StorageConfig> scInformer)
       throws Exception {
-    JsonNode crParams = objectMapper.valueToTree(backupSchedule.getSpec());
+    JsonNode crParams = Util.OBJECT_MAPPER.valueToTree(backupSchedule.getSpec());
     BackupRequestParams backupRequestParams =
         getBackupRequestFromCr(crParams, backupSchedule.getMetadata().getNamespace(), scInformer);
     backupRequestParams.baseBackupUUID = null;
@@ -1813,7 +1819,7 @@ public class OperatorUtils {
 
   public BackupRequestParams getBackupRequestFromCr(
       Backup backup, SharedIndexInformer<StorageConfig> scInformer) throws Exception {
-    JsonNode crParams = objectMapper.valueToTree(backup.getSpec());
+    JsonNode crParams = Util.OBJECT_MAPPER.valueToTree(backup.getSpec());
     BackupRequestParams backupRequestParams =
         getBackupRequestFromCr(crParams, backup.getMetadata().getNamespace(), scInformer);
     backupRequestParams.setKubernetesResourceDetails(
@@ -2320,7 +2326,7 @@ public class OperatorUtils {
 
   public DrConfigCreateForm getDrConfigCreateFormFromCr(
       DrConfig drConfig, SharedIndexInformer<StorageConfig> scInformer) throws Exception {
-    ObjectNode crParams = objectMapper.valueToTree(drConfig.getSpec());
+    ObjectNode crParams = Util.OBJECT_MAPPER.valueToTree(drConfig.getSpec());
     DrConfigCreateForm drConfigCreateForm =
         getDrConfigCreateFormFromCr(crParams, drConfig.getMetadata().getNamespace(), scInformer);
     drConfigCreateForm.setKubernetesResourceDetails(
@@ -2398,7 +2404,7 @@ public class OperatorUtils {
 
   public DrConfigSetDatabasesForm getDrConfigSetDatabasesFormFromCr(DrConfig drConfig)
       throws Exception {
-    JsonNode crParams = objectMapper.valueToTree(drConfig.getSpec());
+    JsonNode crParams = Util.OBJECT_MAPPER.valueToTree(drConfig.getSpec());
     DrConfigSetDatabasesForm drConfigSetDatabasesForm =
         getDrConfigSetDatabasesFormFromCr(crParams, drConfig.getMetadata().getNamespace());
     drConfigSetDatabasesForm.setKubernetesResourceDetails(
@@ -2871,7 +2877,7 @@ public class OperatorUtils {
             String.format(
                 "%s KMS is not yet supported via the Kubernetes operator", provider.name()));
     }
-    return objectMapper.convertValue(spec, KMSConfigSpec.class);
+    return Util.OBJECT_MAPPER.convertValue(spec, KMSConfigSpec.class);
   }
 
   private ObjectNode buildAwsSpec(
@@ -3368,7 +3374,7 @@ public class OperatorUtils {
   public CreatePitrConfigParams getCreatePitrConfigParamsFromCr(PitrConfig pitrConfig)
       throws Exception {
 
-    ObjectNode crParams = objectMapper.valueToTree(pitrConfig.getSpec());
+    ObjectNode crParams = Util.OBJECT_MAPPER.valueToTree(pitrConfig.getSpec());
     Customer cust = getOperatorCustomer();
     String crUniverseName = crParams.get("universe").asText();
     Universe universe = getUniverseFromNameAndNamespace(cust.getId(), crUniverseName, namespace);
@@ -3391,7 +3397,7 @@ public class OperatorUtils {
   public UpdatePitrConfigParams getUpdatePitrConfigParamsFromCr(PitrConfig pitrConfig)
       throws Exception {
 
-    ObjectNode crParams = objectMapper.valueToTree(pitrConfig.getSpec());
+    ObjectNode crParams = Util.OBJECT_MAPPER.valueToTree(pitrConfig.getSpec());
     Customer cust = getOperatorCustomer();
     String crUniverseName = crParams.get("universe").asText();
     Universe universe = getUniverseFromNameAndNamespace(cust.getId(), crUniverseName, namespace);
@@ -3416,7 +3422,7 @@ public class OperatorUtils {
 
   /** Returns the backend {@link KeyProvider} for the given KMSConfig custom resource. */
   public KeyProvider getKMSConfigProvider(KMSConfig kmsConfig) {
-    ObjectNode spec = objectMapper.valueToTree(kmsConfig.getSpec());
+    ObjectNode spec = Util.OBJECT_MAPPER.valueToTree(kmsConfig.getSpec());
     JsonNode providerNode = spec.get("provider");
     if (providerNode == null || providerNode.isNull()) {
       throw new RuntimeException("KMS config provider is not set");
@@ -3437,7 +3443,7 @@ public class OperatorUtils {
    * explicit placeholder for future support.
    */
   public ObjectNode getKMSConfigFormDataFromCr(KMSConfig kmsConfig) {
-    ObjectNode spec = objectMapper.valueToTree(kmsConfig.getSpec());
+    ObjectNode spec = Util.OBJECT_MAPPER.valueToTree(kmsConfig.getSpec());
     KeyProvider provider = getKMSConfigProvider(kmsConfig);
     String resourceNamespace = kmsConfig.getMetadata().getNamespace();
     ObjectNode formData = Json.newObject();
@@ -3548,7 +3554,7 @@ public class OperatorUtils {
 
   private JsonNode readJson(String json) {
     try {
-      return objectMapper.readTree(json);
+      return Util.OBJECT_MAPPER.readTree(json);
     } catch (Exception e) {
       throw new RuntimeException("GCP credentials Secret does not contain valid JSON", e);
     }

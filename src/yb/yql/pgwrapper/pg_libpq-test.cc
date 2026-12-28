@@ -272,71 +272,28 @@ TEST_F(PgLibPqTest, PgStatIdxScanNoIncrementOnErrorTest) {
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(idx_scan_query)), 1);
 }
 
-TEST_F_EX(PgLibPqTest, SerializableColoring, PgLibPqFailOnConflictTest) {
+TEST_F(PgLibPqTest, SerializableColoring) {
   SerializableColoringHelper();
 }
 
 TEST_F_EX(PgLibPqTest, SerializableReadWriteConflict, PgLibPqFailOnConflictTest) {
   const auto kKeys = RegularBuildVsSanitizers(20, 5);
-  const auto kNumTries = RegularBuildVsSanitizers(4, 1);
-  auto tries = 1;
-  for (; tries <= kNumTries; ++tries) {
-    auto conn = ASSERT_RESULT(Connect());
-    ASSERT_OK(conn.Execute("DROP TABLE IF EXISTS t"));
-    ASSERT_OK(conn.Execute("CREATE TABLE t (key INT PRIMARY KEY)"));
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (key INT PRIMARY KEY)"));
 
-    size_t reads_won = 0, writes_won = 0;
-    for (int i = 0; i != kKeys; ++i) {
-      // With fail-on-conflict concurrency control, we expect one of these operations to fail.
-      // Otherwise, one of them will block indefinitely.
-      auto read_conn = ASSERT_RESULT(Connect());
-      ASSERT_OK(read_conn.Execute("BEGIN ISOLATION LEVEL SERIALIZABLE"));
-      auto res = read_conn.FetchFormat("SELECT * FROM t WHERE key = $0", i);
-      auto read_status = ResultToStatus(res);
+  for (int i = 0; i != kKeys; ++i) {
+    // With fail-on-conflict concurrency control, the write fails since the read took its lock
+    // first. Otherwise, the write would block indefinitely.
+    auto read_conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(read_conn.Execute("BEGIN ISOLATION LEVEL SERIALIZABLE"));
+    ASSERT_OK(read_conn.FetchFormat("SELECT * FROM t WHERE key = $0", i));
 
-      auto write_conn = ASSERT_RESULT(Connect());
-      ASSERT_OK(write_conn.Execute("BEGIN ISOLATION LEVEL SERIALIZABLE"));
-      auto write_status = write_conn.ExecuteFormat("INSERT INTO t (key) VALUES ($0)", i);
+    auto write_conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(write_conn.Execute("BEGIN ISOLATION LEVEL SERIALIZABLE"));
+    ASSERT_NOK(write_conn.ExecuteFormat("INSERT INTO t (key) VALUES ($0)", i));
 
-      std::thread read_commit_thread([&read_conn, &read_status] {
-        if (read_status.ok()) {
-          read_status = read_conn.Execute("COMMIT");
-        }
-      });
-
-      std::thread write_commit_thread([&write_conn, &write_status] {
-        if (write_status.ok()) {
-          write_status = write_conn.Execute("COMMIT");
-        }
-      });
-
-      read_commit_thread.join();
-      write_commit_thread.join();
-
-      LOG(INFO) << "Read: " << read_status << ", write: " << write_status;
-
-      if (!read_status.ok()) {
-        ASSERT_OK(write_status);
-        ++writes_won;
-      } else {
-        ASSERT_NOK(write_status);
-        ++reads_won;
-      }
-    }
-
-    LOG(INFO) << "Reads won: " << reads_won << ", writes won: " << writes_won
-              << " (" << tries << "/" << kNumTries << ")";
-    // always pass for TSAN, we're just looking for memory issues
-    if (RegularBuildVsSanitizers(/*regular_build_value=*/false, /*sanitizer_value=*/true)) {
-      break;
-    }
-    // break (succeed) if we hit 25% on our "coin toss" transaction conflict above
-    if (reads_won >= kKeys / 4 && writes_won >= kKeys / 4) {
-      break;
-    }
-    // otherwise, retry and see if this is consistent behavior
+    ASSERT_OK(read_conn.Execute("COMMIT"));
   }
-  ASSERT_LE(tries, kNumTries);
 }
 
 TEST_F(PgLibPqTest, ReadRestart) {
@@ -642,7 +599,7 @@ void PgLibPqTest::TestMultiBankAccount(IsolationLevel isolation, const bool colo
           ASSERT_OK(conn.Execute("ROLLBACK;"));
         }
         if (!status.ok()) {
-          ASSERT_TRUE(TransactionalFailure(status)) << status;
+          ASSERT_TRUE(HasTransactionError(status)) << status;
         } else {
           LOG(INFO) << "Updated: " << from << " => " << to << " by " << amount;
           ++writes;
@@ -651,25 +608,15 @@ void PgLibPqTest::TestMultiBankAccount(IsolationLevel isolation, const bool colo
     });
   }
 
-  thread_holder.AddThreadFunctor([this, &counter, &reads, &writes, isolation,
+  thread_holder.AddThreadFunctor([this, &counter, &reads, isolation,
                                   &stop_flag = thread_holder.stop_flag(), &db_name]() {
     SetFlagOnExit set_flag_on_exit(&stop_flag);
     auto connection = ASSERT_RESULT(ConnectToDB(db_name));
-    auto failures_in_row = 0;
     while (!stop_flag.load(std::memory_order_acquire)) {
-      if (isolation == IsolationLevel::SERIALIZABLE_ISOLATION) {
-        auto lower_bound = reads.load() * kRequiredWrites < writes.load() * kRequiredReads
-            ? 1.0 - 1.0 / (1ULL << failures_in_row) : 0.0;
-        ASSERT_OK(connection.ExecuteFormat(
-            "SET yb_transaction_priority_lower_bound = $0", lower_bound));
-      }
       auto sum = ReadSumBalance(&connection, kAccounts, isolation, &counter);
       if (!sum.ok()) {
-        // Do not overflow long when doing bitshift above.
-        failures_in_row = std::min(failures_in_row + 1, 63);
-        ASSERT_TRUE(TransactionalFailure(sum.status())) << sum.status();
+        ASSERT_TRUE(HasTransactionError(sum.status())) << sum.status();
       } else {
-        failures_in_row = 0;
         ASSERT_EQ(*sum, kAccounts * kInitialBalance);
         ++reads;
       }
@@ -697,6 +644,13 @@ void PgLibPqTest::TestMultiBankAccount(IsolationLevel isolation, const bool colo
     EXPECT_EQ(*sum, kAccounts * kInitialBalance);
     return true;
   }, 10s, "Final read"));
+
+  if (isolation == IsolationLevel::SERIALIZABLE_ISOLATION) {
+    // The SERIALIZABLE tests run with wait queues, which poll the local participant for the status
+    // of each waiter. A waiter that has not written to that tablet yet is unknown there, so
+    // transaction_not_found grows with the time spent waiting.
+    return;
+  }
 
   auto total_not_found = 0;
   for (auto* tserver : cluster_->tserver_daemons()) {
@@ -754,11 +708,11 @@ TEST_F_EX(
   TestMultiBankAccount(IsolationLevel::SNAPSHOT_ISOLATION, /*colocation=*/true);
 }
 
-TEST_F_EX(PgLibPqTest, MultiBankAccountSerializable, PgLibPqFailOnConflictTest) {
+TEST_F(PgLibPqTest, MultiBankAccountSerializable) {
   TestMultiBankAccount(IsolationLevel::SERIALIZABLE_ISOLATION);
 }
 
-TEST_F_EX(PgLibPqTest, MultiBankAccountSerializableWithColocation, PgLibPqFailOnConflictTest) {
+TEST_F(PgLibPqTest, MultiBankAccountSerializableWithColocation) {
   TestMultiBankAccount(IsolationLevel::SERIALIZABLE_ISOLATION, /*colocation=*/true);
 }
 
@@ -1113,7 +1067,7 @@ class PgLibPqReadFromSysCatalogTest : public PgLibPqTest {
         break;
       }
       LOG(INFO) << "ITERATION " << i;
-      RETURN_NOT_OK(BumpCatalogVersion(1, &conn, i % 2 == 1 ? "NOSUPERUSER" : "SUPERUSER"));
+      RETURN_NOT_OK(BumpCatalogVersion(1, &conn, i % 2 == 1 ? "NOCREATEDB" : "CREATEDB"));
       LOG(INFO) << "Fetching CatalogVersion. Expecting " << i + ver_orig;
       uint64_t ver = 0;
       RETURN_NOT_OK(client->GetYsqlDBCatalogMasterVersion("postgres", &ver));
@@ -1664,8 +1618,8 @@ TEST_F_EX(
 void PgLibPqTest::PerformSimultaneousTxnsAndVerifyConflicts(
     const string database_name, bool colocated, const string tablegroup_name,
     const string query_statement) {
-  auto conn1 = ASSERT_RESULT(SetHighPriTxn(ConnectToDB(database_name)));
-  auto conn2 = ASSERT_RESULT(SetLowPriTxn(ConnectToDB(database_name)));
+  auto conn1 = ASSERT_RESULT(ConnectToDB(database_name));
+  auto conn2 = ASSERT_RESULT(ConnectToDB(database_name));
 
   if (colocated) {
     ASSERT_OK(conn1.ExecuteFormat("CREATE TABLE t (a INT, PRIMARY KEY (a ASC))"));
@@ -1685,7 +1639,7 @@ void PgLibPqTest::PerformSimultaneousTxnsAndVerifyConflicts(
   ASSERT_OK(conn2.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
   auto status = conn2.Execute("DELETE FROM t WHERE a = 1");
   ASSERT_TRUE(IsSerializeAccessError(status)) <<  status;
-  ASSERT_STR_CONTAINS(status.ToString(), "conflicts with higher priority transaction");
+  ASSERT_STR_CONTAINS(status.ToString(), "conflicts with same priority transaction");
 
   ASSERT_OK(conn1.CommitTransaction());
   ASSERT_OK(conn2.CommitTransaction());
@@ -3457,6 +3411,84 @@ TEST_F_EX(PgLibPqTest,
   ASSERT_EQ(row, (decltype(row){"SELECT pg_stat_statements_reset()", "Terminated by SIGKILL"}));
 }
 
+// The postmaster does not release AIO state, so a backend killed while holding any must restart
+// every child. test_aio leaves that state outside a critical section and without locks, so the AIO
+// check can validate that the postmaster refuses the cleanup.
+namespace {
+
+constexpr auto kAioStateWarning = "cannot cleanup after a process that left AIO state behind";
+
+Status WaitForPgSleep(PGConn* conn, int32_t pid) {
+  return WaitFor([conn, pid]() -> Result<bool> {
+    auto wait_event = VERIFY_RESULT(conn->FetchRow<std::string>(Format(
+        "SELECT COALESCE(wait_event, '') FROM pg_stat_activity WHERE pid = $0", pid)));
+    return wait_event == "PgSleep";
+  }, 30s * kTimeMultiplier, Format("Backend $0 to sleep", pid));
+}
+
+Status WaitForRestart(PGConn* conn) {
+  return WaitFor([conn]() -> Result<bool> {
+    return !conn->Fetch("SELECT 1").ok();
+  }, 30s * kTimeMultiplier, "Postmaster to restart all children");
+}
+
+} // namespace
+
+TEST_F(PgLibPqTest, TestPgBackendKillWithAioHandle) {
+  auto conn = ASSERT_RESULT(Connect());
+  auto other_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION test_aio"));
+  const auto pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&conn] {
+    // handle_get() keeps its handle until the statement ends.
+    ASSERT_NOK(conn.Fetch("SELECT handle_get(), pg_sleep(600)"));
+  });
+  ASSERT_OK(WaitForPgSleep(&other_conn, pid));
+
+  LogWaiter log_waiter(cluster_->tablet_server(0), kAioStateWarning);
+  ASSERT_EQ(kill(pid, SIGKILL), 0);
+  ASSERT_OK(log_waiter.WaitFor(30s * kTimeMultiplier));
+  thread_holder.JoinAll();
+  ASSERT_OK(WaitForRestart(&other_conn));
+}
+
+TEST_F(PgLibPqTest, TestPgBackendKillInAioBatchMode) {
+  auto conn = ASSERT_RESULT(Connect());
+  auto other_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION test_aio"));
+  const auto pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+
+  // Batch mode stays on until the transaction ends.
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Fetch("SELECT batch_start()"));
+
+  LogWaiter log_waiter(cluster_->tablet_server(0), kAioStateWarning);
+  ASSERT_EQ(kill(pid, SIGKILL), 0);
+  ASSERT_OK(log_waiter.WaitFor(30s * kTimeMultiplier));
+  ASSERT_OK(WaitForRestart(&other_conn));
+}
+
+TEST_F(PgLibPqTest, TestPgBackendKillAfterAioHandleReleased) {
+  auto conn = ASSERT_RESULT(Connect());
+  auto other_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION test_aio"));
+  const auto pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+  ASSERT_OK(conn.Fetch("SELECT handle_get_release()"));
+
+  LogWaiter log_waiter(cluster_->tablet_server(0), kAioStateWarning);
+  ASSERT_EQ(kill(pid, SIGKILL), 0);
+
+  // The dead backend leaves pg_stat_activity only if the postmaster cleaned up after it; a restart
+  // would instead break other_conn and fail the wait.
+  ASSERT_OK(WaitFor([&other_conn, pid]() -> Result<bool> {
+    return VERIFY_RESULT(other_conn.FetchRow<int64_t>(Format(
+        "SELECT COUNT(*) FROM pg_stat_activity WHERE pid = $0", pid))) == 0;
+  }, 30s * kTimeMultiplier, Format("Backend $0 to be cleaned up", pid)));
+  ASSERT_FALSE(log_waiter.IsEventOccurred());
+}
+
 TEST_F_EX(PgLibPqTest,
           YB_DISABLE_TEST_IN_TSAN(TestWebserverKill),
           PgLibPqYSQLBackendCrash) {
@@ -4312,7 +4344,12 @@ TEST_F(PgLibPqTest, CatalogCacheMemoryLeak) {
   const string& index_name
 ) {
   static const std::regex table_name_regex(
-    "(pg_publication_namespace|"
+    "(pg_propgraph_label_property|"
+    "pg_propgraph_element_label|"
+    "pg_propgraph_element|"
+    "pg_propgraph_property|"
+    "pg_propgraph_label|"
+    "pg_publication_namespace|"
     "pg_foreign_data_wrapper|"
     "pg_largeobject_metadata|"
     "pg_replication_origin|"
@@ -5998,25 +6035,37 @@ class PgLibPqBlockDangerousRolesTest : public PgLibPqTest {
 };
 
 TEST_F_EX(PgLibPqTest, BlockDangerousRoles, PgLibPqBlockDangerousRolesTest) {
+  // Without ADMIN OPTION on a role, admin's grant of it fails PG's own check, whose error has the
+  // same error code as the dangerous-role check's, so match the messages.
+  constexpr auto kNoAdminOptionError = "permission denied to grant role";
+  constexpr auto kDangerousRoleError = "read/write data/files roles are disabled";
   PGConn conn_yugabyte = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn_yugabyte.Execute("CREATE USER admin WITH CREATEROLE ROLE yb_db_admin"));
+  // Create admin as a member of yb_db_admin. "IN ROLE yb_db_admin" adds admin to
+  // yb_db_admin; the similar-looking "ROLE yb_db_admin" would do the opposite and add
+  // yb_db_admin to admin.
+  ASSERT_OK(conn_yugabyte.Execute("CREATE USER admin WITH CREATEROLE IN ROLE yb_db_admin"));
   PGConn conn_admin = ASSERT_RESULT(ConnectToDBAsUser("" /* db_name */, "admin"));
   ASSERT_OK(conn_admin.Execute("CREATE ROLE r"));
 
   for (const auto& granted_role : {"pg_read_all_data", "pg_write_all_data", "pg_read_server_files",
                                    "pg_write_server_files", "pg_execute_server_program"}) {
     LOG(INFO) << "granted_role: " << granted_role;
-    ASSERT_NOK_PG_ERROR_CODE(conn_admin.ExecuteFormat("GRANT $0 TO r", granted_role),
-                             YBPgErrorCode::YB_PG_INSUFFICIENT_PRIVILEGE);
-    ASSERT_OK(conn_yugabyte.ExecuteFormat("GRANT $0 to r", granted_role));
+    // Without ADMIN OPTION, the grant fails before reaching the dangerous-role check.
+    ASSERT_NOK_STR_CONTAINS(conn_admin.ExecuteFormat("GRANT $0 TO r", granted_role),
+                            kNoAdminOptionError);
+    ASSERT_OK(conn_yugabyte.ExecuteFormat("GRANT $0 TO admin WITH ADMIN OPTION", granted_role));
+    ASSERT_NOK_STR_CONTAINS(conn_admin.ExecuteFormat("GRANT $0 TO r", granted_role),
+                            kDangerousRoleError);
+    // GRANTED BY admin, because a non-superuser can only revoke grants made by itself.
+    ASSERT_OK(conn_yugabyte.ExecuteFormat("GRANT $0 to r GRANTED BY admin", granted_role));
     ASSERT_OK(conn_admin.ExecuteFormat("REVOKE $0 FROM r", granted_role));
     // Avoid catalog version mismatch by refreshing session.
     conn_yugabyte.Reset();
     for (const auto& option : {"IN ROLE", "IN GROUP"}) {
       LOG(INFO) << "option: " << option;
-      ASSERT_NOK_PG_ERROR_CODE(conn_admin.ExecuteFormat("CREATE ROLE invalid WITH $0 $1",
-                                                        option, granted_role),
-                               YBPgErrorCode::YB_PG_INSUFFICIENT_PRIVILEGE);
+      ASSERT_NOK_STR_CONTAINS(conn_admin.ExecuteFormat("CREATE ROLE invalid WITH $0 $1",
+                                                       option, granted_role),
+                              kDangerousRoleError);
       ASSERT_OK(conn_yugabyte.ExecuteFormat("CREATE ROLE \"invalid$0$1\" WITH $0 $1",
                                             option, granted_role));
     }
@@ -6027,10 +6076,18 @@ TEST_F_EX(PgLibPqTest, BlockDangerousRoles, PgLibPqBlockDangerousRolesTest) {
     }
   }
 
-  for (const auto& granted_role : {"pg_checkpoint", "pg_read_all_stats", "yb_db_admin", "admin"}) {
+  // The flag blocks only the five roles above: admin can still grant other predefined roles,
+  // yb_db_admin, and an ordinary role.
+  for (const auto& granted_role : {"pg_checkpoint", "pg_read_all_stats", "yb_db_admin"}) {
     LOG(INFO) << "granted_role: " << granted_role;
+    ASSERT_NOK_STR_CONTAINS(conn_admin.ExecuteFormat("GRANT $0 TO r", granted_role),
+                            kNoAdminOptionError);
+    ASSERT_OK(conn_yugabyte.ExecuteFormat("GRANT $0 TO admin WITH ADMIN OPTION", granted_role));
     ASSERT_OK(conn_admin.ExecuteFormat("GRANT $0 TO r", granted_role));
   }
+  // admin created u, so it already has ADMIN OPTION on it.
+  ASSERT_OK(conn_admin.Execute("CREATE ROLE u"));
+  ASSERT_OK(conn_admin.Execute("GRANT u TO r"));
 
   // Avoid catalog version mismatch by refreshing session.
   conn_admin.Reset();
@@ -6401,17 +6458,6 @@ TEST_F(PgLibPqTest, InconsistentIndexRead) {
   thread_holder.WaitAndStop(std::chrono::seconds(30));
 }
 
-class PgLibPqTestTableLocksDisabled : public PgLibPqTest {
- protected:
-  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
-    // TODO(#28742): Fix interaction with ysql_yb_ddl_transaction_block_enabled here.
-    // Enabling table locks+concurrent DDLs causes the ConcurrentAnalyzeWithDDL fail.
-    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
-    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
-    PgLibPqTest::UpdateMiniClusterOptions(options);
-  }
-};
-
 // Widens the read-restart uncertainty window and warms PG catalog caches at connect time so
 // the InconsistentUpdateReadNonPrefixKey test is not derailed by sanitizer-amplified per-backend
 // catalog warm-up: under SAN the first DML on a fresh connection pays 100s of ms loading
@@ -6494,7 +6540,7 @@ TEST_F_EX(PgLibPqTest, InconsistentUpdateReadNonPrefixKey, PgLibPqInconsistentRe
 // An unclean retry of ANALYZE having set SecurityRestrictionContext, in_progress_list_len, or
 // other variables causes assertion failure in StartTransactionCommand, making
 // its connection FATAL. So, retries on `ANALYZE` are disabled.
-TEST_F_EX(PgLibPqTest, ConcurrentAnalyzeWithDDL, PgLibPqTestTableLocksDisabled) {
+TEST_F(PgLibPqTest, ConcurrentAnalyzeWithDDL) {
   auto conn = ASSERT_RESULT(Connect());
   auto conn2 = ASSERT_RESULT(Connect());
 

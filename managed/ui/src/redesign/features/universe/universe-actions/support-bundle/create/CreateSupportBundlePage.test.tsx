@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { ThemeProvider } from '@material-ui/core';
 import { QueryClient, QueryClientProvider } from 'react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from 'i18next';
@@ -7,6 +8,7 @@ import { YBThemeProvider, yba } from '@yugabyte-ui-library/core';
 
 import { YBToastProvider } from '@app/redesign/features-v2/universe/create-universe/helpers/ToastUtils';
 import { Universe } from '@app/redesign/features/universe/universe-form/utils/dto';
+import { mainTheme } from '@app/redesign/theme/mainTheme';
 import en from '@app/translations/en.json';
 
 import { CreateSupportBundlePage } from './CreateSupportBundlePage';
@@ -48,16 +50,19 @@ const renderPage = () => {
   const onCreated = vi.fn();
   render(
     <YBThemeProvider theme={yba.ybaTheme}>
-      <QueryClientProvider client={queryClient}>
-        <YBToastProvider>
-          <CreateSupportBundlePage
-            universe={universe}
-            context={VM_CONTEXT}
-            onClose={vi.fn()}
-            onCreated={onCreated}
-          />
-        </YBToastProvider>
-      </QueryClientProvider>
+      {/* The custom queries modal is still a Material UI v4 component. */}
+      <ThemeProvider theme={mainTheme}>
+        <QueryClientProvider client={queryClient}>
+          <YBToastProvider>
+            <CreateSupportBundlePage
+              universe={universe}
+              context={VM_CONTEXT}
+              onClose={vi.fn()}
+              onCreated={onCreated}
+            />
+          </YBToastProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     </YBThemeProvider>
   );
   return { onCreated };
@@ -216,6 +221,27 @@ describe('CreateSupportBundlePage', () => {
     const categoryCheckbox = (categoryId: string) =>
       within(screen.getByTestId(`CustomizeCategory-${categoryId}`)).getAllByRole('checkbox')[0];
 
+    it('adds PromQL custom queries from the Prometheus settings', async () => {
+      await selectCustomize();
+      fireEvent.click(categoryCheckbox('performanceMetrics'));
+      openSelect('PrometheusSettings-CollectionMethod');
+      fireEvent.click(await screen.findByRole('option', { name: 'PromQL' }));
+
+      fireEvent.click(screen.getByRole('button', { name: 'Add Custom Queries' }));
+      const modal = await screen.findByRole('dialog');
+      fireEvent.click(within(modal).getByRole('button', { name: 'Add Custom Query' }));
+      const [folderName, query] = within(modal).getAllByRole('textbox');
+      fireEvent.change(folderName, { target: { value: 'cpu' } });
+      fireEvent.change(query, { target: { value: 'up' } });
+      fireEvent.click(within(modal).getByRole('button', { name: 'Confirm' }));
+
+      expect(await screen.findByText('1 custom query')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Edit custom queries' })).toBeInTheDocument();
+      await waitFor(() => expect(lastEstimateSpec().prom_queries).toEqual({ cpu: 'up' }), {
+        timeout: 2000
+      });
+    });
+
     it('leaves out the categories and components the user unchecks', async () => {
       await selectCustomize();
 
@@ -247,6 +273,60 @@ describe('CreateSupportBundlePage', () => {
 
       fireEvent.click(screen.getByTestId('CreateSupportBundlePage-Customize-Select'));
       await waitFor(() => expect(lastEstimateSpec().components).not.toContain('ApplicationLogs'), {
+        timeout: 2000
+      });
+    });
+
+    it('sends each Custom Collection entry as its own flag', async () => {
+      const flagsByEntry = {
+        CustomBashScripts: 'custom_bash_scripts_enabled',
+        CustomYsqlQueries: 'custom_ysql_queries_enabled',
+        CustomYcqlQueries: 'custom_ycql_queries_enabled',
+        CustomYbAdminCommands: 'ybadmin_commands_enabled'
+      };
+      const flags = Object.values(flagsByEntry);
+      const flagsWith = (enabled?: string) =>
+        Object.fromEntries(flags.map((flag) => [flag, flag === enabled]));
+
+      await selectCustomize();
+      await waitFor(() => expect(lastEstimateSpec()).toMatchObject(flagsWith()), {
+        timeout: 2000
+      });
+
+      fireEvent.click(screen.getByTestId('CustomizeCategory-customCollection-Expand'));
+      for (const [entry, flag] of Object.entries(flagsByEntry)) {
+        const checkbox = within(screen.getByTestId(`CustomizeComponent-${entry}`)).getByRole(
+          'checkbox'
+        );
+        fireEvent.click(checkbox);
+        await waitFor(() => expect(lastEstimateSpec()).toMatchObject(flagsWith(flag)), {
+          timeout: 2000
+        });
+        expect(lastEstimateSpec().components).not.toContain(entry);
+        fireEvent.click(checkbox);
+      }
+    });
+
+    it("sizes a Custom Collection entry from its scripts' estimates", async () => {
+      api.estimateSupportBundleSize.mockResolvedValue({
+        data: {
+          YBA: { ApplicationLogs: 1_300_000_000 },
+          n1: {
+            UniverseLogs: 5_800_000_000,
+            ysql_yugabyte_queries: 2_000_000,
+            ysql_system_platform_queries: 1_000_000
+          }
+        }
+      });
+      await selectCustomize();
+      fireEvent.click(screen.getByTestId('CustomizeCategory-customCollection-Expand'));
+      fireEvent.click(
+        within(screen.getByTestId('CustomizeComponent-CustomYsqlQueries')).getByRole('checkbox')
+      );
+
+      // Once on the category header and once on the YSQL row.
+      const category = screen.getByTestId('CustomizeCategory-customCollection');
+      await waitFor(() => expect(within(category).getAllByText('3 MB')).toHaveLength(2), {
         timeout: 2000
       });
     });

@@ -200,7 +200,6 @@ where unn1 < 4 and ch1 > ch2;
 -- Complex query;
 explain (hints on, costs off) select count(*) from t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, (select a1 x from t1, t2, t3, t4, t5, t6, t7, t8, t9, t10 where a1=a2 and a1=a3 and a1=a4 and a1=a5 and a5=a6 and a5=a7 and a5=a8 and a5=a9 and b7=1) dt where a1=a2 and a1=a3 and a1=a4 and a1=a5 and a5=a6 and a5=a7 and a5=a8 and a5=a9 and b7=1 and a1=x;
 
--- Warns because the two top-level YbBatchedNL hints are ignored (#34351).
 /*+ Leading(((((t10 (((((((t7_1 t3_1) t6_1) t8_1) (t5_1 t4_1)) (t10_1 t9_1)) t2_1) t1_1)) ((((t9 t3) t8) (t6 t5)) (t7 t4))) t2) t1)) SeqScan(t10) SeqScan(t7_1) SeqScan(t3_1) HashJoin(t3_1 t7_1) SeqScan(t6_1) HashJoin(t3_1 t6_1 t7_1) SeqScan(t8_1) HashJoin(t3_1 t6_1 t7_1 t8_1) SeqScan(t5_1) SeqScan(t4_1) HashJoin(t4_1 t5_1) HashJoin(t3_1 t4_1 t5_1 t6_1 t7_1 t8_1) SeqScan(t10_1) SeqScan(t9_1) NestLoop(t10_1 t9_1) HashJoin(t10_1 t3_1 t4_1 t5_1 t6_1 t7_1 t8_1 t9_1) IndexOnlyScan(t2_1 t2_a2_idx) YbBatchedNL(t10_1 t2_1 t3_1 t4_1 t5_1 t6_1 t7_1 t8_1 t9_1) IndexOnlyScan(t1_1 t1_a1_asc_idx) YbBatchedNL(t10_1 t1_1 t2_1 t3_1 t4_1 t5_1 t6_1 t7_1 t8_1 t9_1) NestLoop(t10 t10_1 t1_1 t2_1 t3_1 t4_1 t5_1 t6_1 t7_1 t8_1 t9_1) SeqScan(t9) SeqScan(t3) HashJoin(t3 t9) SeqScan(t8) HashJoin(t3 t8 t9) SeqScan(t6) SeqScan(t5) HashJoin(t5 t6) HashJoin(t3 t5 t6 t8 t9) SeqScan(t7) SeqScan(t4) HashJoin(t4 t7) HashJoin(t3 t4 t5 t6 t7 t8 t9) HashJoin(t10 t10_1 t1_1 t2_1 t3 t3_1 t4 t4_1 t5 t5_1 t6 t6_1 t7 t7_1 t8 t8_1 t9 t9_1) IndexOnlyScan(t2 t2_a2_idx) YbBatchedNL(t10 t10_1 t1_1 t2 t2_1 t3 t3_1 t4 t4_1 t5 t5_1 t6 t6_1 t7 t7_1 t8 t8_1 t9 t9_1) IndexOnlyScan(t1 t1_a1_asc_idx) YbBatchedNL(t1 t10 t10_1 t1_1 t2 t2_1 t3 t3_1 t4 t4_1 t5 t5_1 t6 t6_1 t7 t7_1 t8 t8_1 t9 t9_1) Set(enable_hashagg on) Set(enable_material on) Set(enable_memoize on) Set(enable_sort on) Set(enable_incremental_sort on) Set(max_parallel_workers_per_gather 2) Set(parallel_tuple_cost 0.10) Set(parallel_setup_cost 1000.00) Set(min_parallel_table_scan_size 1024) Set(yb_prefer_bnl on) Set(yb_bnl_batch_size 1024) Set(yb_fetch_row_limit 1024) Set(from_collapse_limit 20) Set(join_collapse_limit 20) Set(geqo false) */ explain (hints on, costs off) select count(*) from t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, (select a1 x from t1, t2, t3, t4, t5, t6, t7, t8, t9, t10 where a1=a2 and a1=a3 and a1=a4 and a1=a5 and a5=a6 and a5=a7 and a5=a8 and a5=a9 and b7=1) dt where a1=a2 and a1=a3 and a1=a4 and a1=a5 and a5=a6 and a5=a7 and a5=a8 and a5=a9 and b7=1 and a1=x;
 
 -- Correlated subquery with multiple blocks. Should not give any warnings/errors.
@@ -219,9 +218,13 @@ create temporary view v3 as select a7, a8, a9 z from t7, t8, t9 where a7=a8 and 
 explain (hints on, costs off) select * from v3, t9 where z=a9;
 
 create temporary view v4 as select a7, a8, a9 z from t7, t8, t9 where a7=a8 and a7=a9 intersect all select a7, a8, a9 from t7, t8, t9 where a7=a8 and a7=a9;
+-- TODO(#33985): the hints generated from this plan have a syntax error, which
+-- the internal hint test reports; expected: no warnings or errors.
 explain (hints on, costs off) select * from v4, t9 where z=a9;
 
 create temporary view v5 as select a7, a8, a9 z from t7, t8, t9 where a7=a8 and a7=a9 except all select a7, a8, a9 from t7, t8, t9 where a7=a8 and a7=a9;
+-- TODO(#33985): the hints generated from this plan have a syntax error, which
+-- the internal hint test reports; expected: no warnings or errors.
 explain (hints on, costs off) select * from v5, t9 where z=a9;
 
 CREATE OR REPLACE FUNCTION func1(integer, integer) RETURNS integer
@@ -253,6 +256,11 @@ explain (hints on, costs off) select count(*) from prt1 p1 join prt2 p2 on p1.a=
 SET enable_partitionwise_join to true;
 /*+ Mergejoin(t1 t2) */ explain (hints on, costs off) SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a, t2.b;
 
+-- Leading on partitioned tables with partitionwise joins enabled. The partition joins follow
+-- the hinted order too, but the Leading hint registers only the join at the parent level,
+-- which ranks ahead of any partitionwise plan, so the hinted order is planned there.
+/*+ Leading((t2 t1)) HashJoin(t1 t2) */ explain (hints on, costs off) SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a, t2.b;
+
 -- Hint/join 2 partitions individually and union results. Should be OK.
 /*+ NestLoop(t1_1 t2_1) Leading(t2_1 t1_1) MergeJoin(t1 t2) Leading((t1 t2)) IndexScan(t1 iprt1_p1_a) IndexScan(t2_1 iprt2_p2_b) */ explain (hints on, costs off) select count(*) from (select *
  from prt1_p1 t1, prt2_p1 t2 where t1.a+1=t2.b and t1.a=5 union all select * from prt1_p2 t1, prt2_p2 t2 where t1.a=t2.b and t1.a=10) dt;
@@ -267,21 +275,21 @@ explain (hints on, costs off) SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t
 -- Test hint table using query id instead of query text.
 create extension if not exists pg_hint_plan;
 set pg_hint_plan.enable_hint_table to on;
-set pg_hint_plan.yb_use_query_id_for_hinting to on;
 
 delete from hint_plan.hints;
 
 -- Query id is expected to be -7371982929224359937 for 'select * from information_schema.columns'.
-INSERT INTO hint_plan.hints (norm_query_string, application_name, hints) VALUES ('-7371982929224359937', '', 'Leading(((dep seq) ((co nco) (nt (((((c a) t) (bt nbt)) ad) nc))))) set(yb_prefer_bnl false) set(yb_enable_batchednl false) Set(from_collapse_limit 12) Set(join_collapse_limit 12) Set(geqo false)');
+INSERT INTO hint_plan.hints (query_id, application_name, hints) VALUES (-7371982929224359937, '', 'Leading(((dep seq) ((co nco) (nt (((((c a) t) (bt nbt)) ad) nc))))) set(yb_prefer_bnl false) set(yb_enable_batchednl false) Set(from_collapse_limit 12) Set(join_collapse_limit 12) Set(geqo false)');
 
 select * from hint_plan.hints;
 
+-- TODO(#36091): the hint table row is keyed by PG15's query id, so it never
+-- matches and the query plans without hints.
 explain (hints on, costs off, verbose on) select * from information_schema.columns;
 
 delete from hint_plan.hints;
 
 reset pg_hint_plan.enable_hint_table;
-reset pg_hint_plan.yb_use_query_id_for_hinting;
 
 -- Test Leading semantics. Since this form of Leading allows (((t1 t2) t3)) or (((t2 t1) t3)) the following
 -- 2 queries should give the same plan.
@@ -418,6 +426,8 @@ reset yb_enable_cbo;
 /*+ Leading(((t0 t1) t2)) */ explain (hints on, costs off, uids on) select count(*) from t0 left join (t1 join t2 on a1=a2) on a0=a1;
 
 -- Syntax error. Should see warnings/error.
+-- TODO(#36092): the internal hint test then fails the query with "Multiple
+-- hints are not supported"; expected: the plan without hints.
 /*+ nestLoop(t4 t5 */ explain (hints on, costs off) select count(*) from t4 full join t5 on a4=a5;
 
 -- Fix the syntax error and try again. No joy since NLJ cannot be used for FULL join. Will give warnings.
@@ -428,12 +438,12 @@ reset yb_enable_cbo;
 
 -- Change join order and use all merge joins.  The middle join has no merge
 -- clause, so its MergeJoin hint cannot be honored and gets a warning.
-/*+ Leading((((t1 ANY_subquery) ANY_subquery_1) t2)) MergeJoin(t1 ANY_subquery) MergeJoin(t1 ANY_subquery ANY_subquery_1) MergeJoin(ANY_subquery ANY_subquery_1 t1 t2) */ explain (hints on, costs off) select count(*) from t1, t2 where a1=a2 and b1 in (select a4 from t4 group by a4, b4) and b2 in (select a5 from t5 group by a5, b5);
+/*+ Leading((((t1 unnamed_subquery) unnamed_subquery_1) t2)) MergeJoin(t1 unnamed_subquery) MergeJoin(t1 unnamed_subquery unnamed_subquery_1) MergeJoin(unnamed_subquery unnamed_subquery_1 t1 t2) */ explain (hints on, costs off) select count(*) from t1, t2 where a1=a2 and b1 in (select a4 from t4 group by a4, b4) and b2 in (select a5 from t5 group by a5, b5);
 
 -- Same with sort-based deduping of the subqueries; the Leading order must
 -- still hold.
 set enable_hashagg to off;
-/*+ Leading((((t1 ANY_subquery) ANY_subquery_1) t2)) MergeJoin(t1 ANY_subquery) MergeJoin(t1 ANY_subquery ANY_subquery_1) MergeJoin(ANY_subquery ANY_subquery_1 t1 t2) */ explain (hints on, costs off) select count(*) from t1, t2 where a1=a2 and b1 in (select a4 from t4 group by a4, b4) and b2 in (select a5 from t5 group by a5, b5);
+/*+ Leading((((t1 unnamed_subquery) unnamed_subquery_1) t2)) MergeJoin(t1 unnamed_subquery) MergeJoin(t1 unnamed_subquery unnamed_subquery_1) MergeJoin(unnamed_subquery unnamed_subquery_1 t1 t2) */ explain (hints on, costs off) select count(*) from t1, t2 where a1=a2 and b1 in (select a4 from t4 group by a4, b4) and b2 in (select a5 from t5 group by a5, b5);
 reset enable_hashagg;
 
 -- Try to use hash join without an equality predicate. Should get an error, re-plan, and get first 5 rows.
@@ -442,12 +452,16 @@ set pg_hint_plan.yb_bad_hint_mode to replan;
 set pg_hint_plan.yb_bad_hint_mode to warn;
 
 -- Hint a cross join with bad ROWS hint syntax error. Should get warnings/errors.
+-- TODO(#36093): "errors found in hints" is missing; the parse error is
+-- reported only after planning.
 /*+ Leading(((((t5 t4) t1) t3) t2)) Rows(t4 t5 !10000) */ explain (hints on, costs off) select count(*) from t1, t2, t3, t4, t5 where a2=a3 and a2=a4 and a2=a5;
 
 -- Hint a cross join with bad table name ROWS hint. Should get warnings/errors.
 /*+ Leading(((((t5 t4) t1) t3) t2)) Rows(t4 t0 #10000) */ explain (hints on, costs off) select count(*) from t1, t2, t3, t4, t5 where a2=a3 and a2=a4 and a2=a5;
 
 -- Syntax error in parallel hint. Should get warnings/errors.
+-- TODO(#36093): "errors found in hints" is missing; the parse error is
+-- reported only after planning.
 /*+ Parallel(t1 3 hrd) */ explain (hints on, costs off) select count(*) from t1;
 
 -- Bad table name in parallel hint. Should get warnings/errors.
@@ -461,15 +475,20 @@ set yb_enable_base_scans_cost_model to on;
 set yb_enable_parallel_append to on;
 set parallel_setup_cost to 0;
 set parallel_tuple_cost to 0;
+set yb_parallel_setup_cost_per_relation to 0;
 /*+ Parallel(prt1 2 hard) */ explain (costs off) select count(*) from prt1;
 reset parallel_setup_cost;
 reset parallel_tuple_cost;
+reset yb_parallel_setup_cost_per_relation;
 
--- Without cheap parallel costs the serial Append is chosen.  Hard Parallel
--- is not used as intended.
+-- Hard Parallel gets the parallel plan at the default parallel costs too.
 /*+ Parallel(prt1 2 hard) */ explain (costs off) select count(*) from prt1;
+
+-- pg_current_xact_id() is parallel unsafe, so the query cannot run in
+-- parallel.  Hard Parallel is not used as intended.
+/*+ Parallel(prt1 2 hard) */ explain (costs off) select count(*) from prt1 where pg_current_xact_id() is not null;
 set pg_hint_plan.yb_bad_hint_mode to error;
-/*+ Parallel(prt1 2 hard) */ explain (costs off) select count(*) from prt1;
+/*+ Parallel(prt1 2 hard) */ explain (costs off) select count(*) from prt1 where pg_current_xact_id() is not null;
 set pg_hint_plan.yb_bad_hint_mode to warn;
 reset yb_enable_base_scans_cost_model;
 reset yb_enable_parallel_append;
@@ -498,7 +517,7 @@ set pg_hint_plan.yb_bad_hint_mode to error;
 
 -- Try to join subqueries first. This is illegal because they are semijoined so should see warnings.
 set pg_hint_plan.yb_bad_hint_mode to warn;
-/*+ Leading((((ANY_subquery ANY_subquery_1) t1) t2)) */ explain (hints on, costs off, uids on) select count(*) from t1, t2 where a1=a2 and b1 in (select a4 from t4 group by a4, b4) and b2 in (select a5 from t5 group by a5, b5);
+/*+ Leading((((unnamed_subquery unnamed_subquery_1) t1) t2)) */ explain (hints on, costs off, uids on) select count(*) from t1, t2 where a1=a2 and b1 in (select a4 from t4 group by a4, b4) and b2 in (select a5 from t5 group by a5, b5);
 
 set pg_hint_plan.yb_bad_hint_mode to replan;
 -- Not OK since forcing t1 and t2 to be directly joined. Should generate warnings and replan.
@@ -507,6 +526,66 @@ set pg_hint_plan.yb_bad_hint_mode to replan;
 set pg_hint_plan.yb_bad_hint_mode to warn;
 -- Should warn since planner will not try joining t2-t3.
 /*+ noNestLoop(t1 t2) noNestLoop(t1 t3) */ explain (costs off, uids on) select max(a1) from t1 join t2 on a1<a2 join t3 on a1>a3;
+
+-- ====================================================================
+-- Join path ranking under hints
+--
+-- At a join rel, add_path ranks two paths by these keys, in order; the
+-- first key that differs decides:
+--   1. a path forced by yb_hinted_uids beats one that is not;
+--   2. a path without a join that the hints prohibit beats one with one;
+--   3. a path that follows the Leading hint beats one that does not;
+--   4. the path with fewer disabled nodes wins;
+--   5. the cheaper path wins.
+-- Each test below is decided by one key, from the last key up.  Key 1 is
+-- not tested here because UIDs change whenever planning changes.
+--
+-- The plans below depend on costs from the cost-based optimizer, so it is
+-- on.  Hash and merge joins are off so that only nested loops compete: a
+-- disabled hash or merge join is not built at all.  yb_prefer_bnl is off so
+-- that a batched nested loop gets no preference over a plain one.
+-- ====================================================================
+set yb_enable_cbo to on;
+set enable_hashjoin to off;
+set enable_mergejoin to off;
+set yb_prefer_bnl to off;
+
+-- Key 5, cost.  Both nested loops follow the hint and neither has a
+-- disabled node, so the cheaper one wins: a plain nested loop over a
+-- Materialize of t2 rather than a batched nested loop.
+/*+ Leading((t1 t2)) */ explain (costs off) select * from t1 join t2 on a1 = a2;
+
+-- Key 4, disabled nodes.  As above, but with sequential scans disabled.
+-- The Materialize plan still costs less, but its scan of t2 is now
+-- disabled, so the batched nested loop, which probes t2_a2_idx, wins.
+/*+ Leading((t1 t2)) Set(enable_seqscan off) */ explain (costs off) select * from t1 join t2 on a1 = a2;
+
+-- Key 3, Leading.  The hinted order puts the join (t3 t1) on the inner side
+-- of the top join, so the top join cannot be batched and is a disabled
+-- plain nested loop.  The hinted plan has three disabled nodes: the nested
+-- loop and the scans of t2 and t3.  It beats ((t3 t1) t2), a batched plan
+-- that is cheaper and has two (the scan of t3 and the top join, which the
+-- Leading hint disables), because only the hinted plan follows the hint.
+-- The warning names t2 and not t3 because the check for disabled nodes
+-- reports only the first one it finds, searching the outer side first.
+set enable_seqscan to off;
+set enable_nestloop to off;
+/*+ Leading((t2 (t3 t1))) */ explain (costs off) select * from t1, t2, t3 where a1 = a3 and a2 = a3;
+reset enable_seqscan;
+reset enable_nestloop;
+
+-- Key 2, prohibited join.  NoNestLoop prohibits the nested loops of t1 and
+-- t2 in either order, batched ones too because the hint turns yb_prefer_bnl
+-- on, so every plan that joins t1 and t2 first uses a prohibited join.  The
+-- hinted plan, ((t1 t2) t3), has one disabled node: the nested loop of t1
+-- and t2.  It loses to ((t3 t1) t2), which has two (both joins, which the
+-- Leading hint disables) but no prohibited join.
+/*+ Leading(((t1 t2) t3)) NoNestLoop(t1 t2) Set(yb_prefer_bnl on) */ explain (costs off) select * from t1, t2, t3 where a1 = a3 and a2 = a3;
+
+reset yb_enable_cbo;
+reset enable_hashjoin;
+reset enable_mergejoin;
+reset yb_prefer_bnl;
 
 drop schema yb_hints cascade;
 
@@ -573,6 +652,8 @@ set yb_max_merge_scan_streams = 1;
 
 reset yb_max_merge_scan_streams;
 
+-- TODO(#33985): for the three EXCEPT ALL statements below, the hints generated from
+-- PG19's HashSetOp plan include Leading(dt1dt2); expected: no Leading hint.
 explain (hints on, costs off) /*+ IndexScan(test i1d (merge=on)) IndexScan(test_1 i1 (merge=off)) */
 SELECT *
 FROM (

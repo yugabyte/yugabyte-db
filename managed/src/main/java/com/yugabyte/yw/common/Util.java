@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.type.MapType;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
@@ -128,6 +129,7 @@ import org.postgresql.util.PSQLException;
 import org.postgresql.util.PSQLState;
 import org.postgresql.util.ServerErrorMessage;
 import org.slf4j.MDC;
+import org.yb.util.ServerInfo;
 import play.libs.Json;
 
 @Slf4j
@@ -171,6 +173,8 @@ public class Util {
   public static final String UNIVERSE_UUID = "universeUUID";
   public static final String SOURCE_UNIVERSE_UUID = "sourceUniverseUUID";
   public static final String TARGET_UNIVERSE_UUID = "targetUniverseUUID";
+  // The universe that owns a backup schedule, in the schedule row (V2 schedule delete authz).
+  public static final String OWNER_UUID = "ownerUUID";
   // Nested path into TaskInfo.taskParams used by the V2 task rollback authz to resolve the
   // universe from a failed task (mirrors the V1 rollback @Resource path).
   public static final String TASK_PARAMS_UNIVERSE_UUID = "taskParams.universeUUID";
@@ -229,7 +233,8 @@ public class Util {
   public static final String K8S_POD_FQDN_TEMPLATE =
       "{pod_name}.{service_name}.{namespace}.svc.{cluster_domain}";
 
-  public static final String YBA_VERSION_REGEX = "^(\\d+.\\d+.\\d+.\\d+)(-(b(\\d+)|(\\w+)))?$";
+  public static final Pattern YBA_VERSION_PATTERN =
+      Pattern.compile("^(\\d+.\\d+.\\d+.\\d+)(-(b(\\d+)|(\\w+)))?$");
 
   /* The following DBs are reserved for system activity */
   public static final List<String> RESERVED_DBS =
@@ -268,6 +273,12 @@ public class Util {
 
   public static final String RESTORE_BACKUP_CUSTOMER_TASK_FILE =
       "RestoreBackupCustomerTaskInfo.json";
+
+  /** Plain, strict mapper; read stored JSON with Json.mapper(). Shared: never configure it. */
+  public static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+
+  public static final MapType MAP_STRING_STRING_JSON_TYPE =
+      OBJECT_MAPPER.getTypeFactory().constructMapType(HashMap.class, String.class, String.class);
 
   public static volatile String YBA_VERSION;
 
@@ -334,11 +345,20 @@ public class Util {
   public static UUID getUUIDRepresentation(String id) {
     if (id.length() != 32 || id.contains("-")) {
       return null;
-    } else {
-      String uuidWithHyphens =
-          id.replaceAll("(\\w{8})(\\w{4})(\\w{4})(\\w{4})(\\w{12})", "$1-$2-$3-$4-$5");
-      return UUID.fromString(uuidWithHyphens);
     }
+    String uuidWithHyphens =
+        new StringBuilder(36)
+            .append(id, 0, 8)
+            .append('-')
+            .append(id, 8, 12)
+            .append('-')
+            .append(id, 12, 16)
+            .append('-')
+            .append(id, 16, 20)
+            .append('-')
+            .append(id, 20, 32)
+            .toString();
+    return UUID.fromString(uuidWithHyphens);
   }
 
   public static String getIdRepresentation(UUID uuid) {
@@ -632,9 +652,7 @@ public class Util {
       currentVersion = versionParts[0] + "-" + versionParts[1];
     }
 
-    Pattern versionPattern = Pattern.compile(YBA_VERSION_REGEX);
-    Matcher versionMatcher = versionPattern.matcher(currentVersion);
-
+    Matcher versionMatcher = YBA_VERSION_PATTERN.matcher(currentVersion);
     if (versionMatcher.find()) {
       String[] v1Numbers = versionMatcher.group(1).split("\\.");
       int minorVersion = Integer.parseInt(v1Numbers[1]);
@@ -711,9 +729,8 @@ public class Util {
       v2 = v2Parts[0] + "-" + v2Parts[1];
     }
 
-    Pattern versionPattern = Pattern.compile(YBA_VERSION_REGEX);
-    Matcher v1Matcher = versionPattern.matcher(v1);
-    Matcher v2Matcher = versionPattern.matcher(v2);
+    Matcher v1Matcher = YBA_VERSION_PATTERN.matcher(v1);
+    Matcher v2Matcher = YBA_VERSION_PATTERN.matcher(v2);
 
     if (v1Matcher.find() && v2Matcher.find()) {
       String[] v1Numbers = v1Matcher.group(1).split("\\.");
@@ -962,6 +979,16 @@ public class Util {
     return Stream.of(node.cloudInfo.private_ip, node.cloudInfo.secondary_private_ip)
         .filter(ip -> StringUtils.isNotBlank(ip) && !"null".equals(ip))
         .collect(Collectors.toSet());
+  }
+
+  /**
+   * Whether a tserver registry entry is on one of the given IPs. It checks the private RPC host as
+   * well as the reported host (the broadcast address, if any), because a Kubernetes {@code
+   * serverBroadcastAddress} override broadcasts the host machine's IP, which YBA does not record.
+   */
+  public static boolean isTServerOnIps(ServerInfo server, Set<String> ips) {
+    return ips.contains(server.getHost())
+        || (server.getPrivateRpcHost() != null && ips.contains(server.getPrivateRpcHost()));
   }
 
   /**
@@ -1263,8 +1290,6 @@ public class Util {
     if (userIntent.instanceTags != null) {
       spec.setInstanceTags(new HashMap<>(userIntent.instanceTags));
     }
-    spec.setEnableLoadBalancer(userIntent.enableLB);
-    spec.setExposingServiceState(userIntent.enableExposingService);
     spec.setHelmOverrides(userIntent.universeOverrides);
     if (userIntent.azOverrides != null) {
       spec.setAzHelmOverrides(new HashMap<>(userIntent.azOverrides));
@@ -1387,8 +1412,6 @@ public class Util {
     userIntent.instanceTags =
         spec.getInstanceTags() == null ? new HashMap<>() : new HashMap<>(spec.getInstanceTags());
     userIntent.awsArnString = spec.getAwsInstanceProfile();
-    userIntent.enableLB = spec.isEnableLoadBalancer();
-    userIntent.enableExposingService = spec.getExposingServiceState();
     userIntent.universeOverrides = spec.getHelmOverrides();
 
     userIntent.azOverrides =

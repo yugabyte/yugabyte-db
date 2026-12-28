@@ -306,6 +306,24 @@ class TestClaimAndRetry:
         except RuntimeError as outer:
             assert _is_rate_limited(outer)
 
+    def test_a_pdf_worker_without_its_models_is_retried(self):
+        # Not the document's fault; every other PDF error fails it.
+        from pdf_processing.errors import (
+            PdfConversionError,
+            PdfConversionMemoryError,
+            PdfWorkerUnavailableError,
+        )
+        from rag_pipeline.document_preprocessor import _retry_reason
+
+        assert _retry_reason(PdfWorkerUnavailableError("models")) == "PDF models not loaded"
+        try:
+            raise RuntimeError("pipeline failed") from PdfWorkerUnavailableError("models")
+        except RuntimeError as outer:
+            assert _retry_reason(outer) == "PDF models not loaded"
+        assert _retry_reason(Exception("Error code: 429")) == "rate limited"
+        assert _retry_reason(PdfConversionError("exit code 3")) is None
+        assert _retry_reason(PdfConversionMemoryError("needed more than")) is None
+
 
 class _Renewals:
     """A renew_lease stand-in that records calls and lets a test wait for the Nth."""

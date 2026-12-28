@@ -7,7 +7,7 @@ import {
   CommunicationPortsSpec,
   PlacementRegion,
   UniverseCreateReqBody,
-  ClusterNetworkingSpecAllOfEnableExposingService,
+  ExposingServiceState,
   EncryptionInTransitSpec,
   ClusterPlacementSpec,
   ClusterPerProviderSpec,
@@ -252,8 +252,8 @@ function mapClusterNetworkingSpec(
   return {
     enable_lb: false,
     enable_exposing_service: securitySettings?.enableExposingService
-      ? ClusterNetworkingSpecAllOfEnableExposingService.EXPOSED
-      : ClusterNetworkingSpecAllOfEnableExposingService.UNEXPOSED,
+      ? ExposingServiceState.EXPOSED
+      : ExposingServiceState.UNEXPOSED,
     ...(proxySettings.enableProxyServer
       ? { proxy_config: mapProxySettingsToProxyConfig(proxySettings) }
       : {})

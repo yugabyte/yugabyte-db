@@ -6,8 +6,12 @@ import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.tasks.RegisterUniverseWithPACollector;
 import com.yugabyte.yw.commissioner.tasks.UnregisterUniverseFromPACollector;
+import com.yugabyte.yw.commissioner.tasks.upgrade.KubernetesRegisterUniverseWithPACollector;
+import com.yugabyte.yw.commissioner.tasks.upgrade.KubernetesUnregisterUniverseFromPACollector;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.aeon.AeonIntegrationService;
+import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.common.pa.PerfAdvisorEndpointService;
 import com.yugabyte.yw.common.pa.PerfAdvisorService;
@@ -20,6 +24,7 @@ import com.yugabyte.yw.forms.PlatformResults.YBPSuccess;
 import com.yugabyte.yw.forms.PlatformResults.YBPTask;
 import com.yugabyte.yw.forms.paging.PaUniversePagedApiQuery;
 import com.yugabyte.yw.forms.paging.PaUniversePagedApiResponse;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Audit;
 import com.yugabyte.yw.models.Audit.ActionType;
 import com.yugabyte.yw.models.Audit.TargetType;
@@ -56,6 +61,8 @@ public class PACollectorController extends AuthenticatedController {
 
   @Inject private PerfAdvisorService perfAdvisorService;
   @Inject private PerfAdvisorEndpointService perfAdvisorEndpointService;
+  @Inject private AeonIntegrationService aeonIntegrationService;
+  @Inject private AeonMetricsExport aeonMetricsExport;
   @Inject private Commissioner commissioner;
 
   @ApiOperation(
@@ -242,21 +249,32 @@ public class PACollectorController extends AuthenticatedController {
     }
 
     PaRegistrationMode mode = PaRegistrationMode.of(metadata);
-    // The collector reports its own export config ids, which are Perf Advisor Endpoint uuids by
-    // construction. Resolved to a local record so callers see a name rather than a bare uuid.
-    UUID endpointUuid =
+    // The collector reports its own export config ids, which are the uuids of Perf Advisor
+    // Endpoints or Aeon integrations by construction. Resolved to a local record so callers see
+    // which kind it is, and a name rather than a bare uuid.
+    UUID destinationUuid =
         CollectionUtils.isEmpty(metadata.getExportConfigIds())
             ? null
             : metadata.getExportConfigIds().get(0);
-    String endpointName =
-        endpointUuid == null
-            ? null
-            : Optional.ofNullable(perfAdvisorEndpointService.get(customerUUID, endpointUuid))
+    PaRegistrationStatusResponse response = new PaRegistrationStatusResponse();
+    // OFF reports success=false: there is no collection to disable.
+    response.setSuccess(mode.collects());
+    response.setAdvancedObservability(metadata.isMetricsExportToPrometheusEnabled());
+    response.setMode(mode);
+    if (destinationUuid != null) {
+      Optional<AeonIntegration> integration = AeonIntegration.get(customerUUID, destinationUuid);
+      if (integration.isPresent()) {
+        response.setAeonIntegrationUuid(destinationUuid);
+        response.setAeonIntegrationName(integration.get().getName());
+      } else {
+        response.setPaEndpointUuid(destinationUuid);
+        response.setPaEndpointName(
+            Optional.ofNullable(perfAdvisorEndpointService.get(customerUUID, destinationUuid))
                 .map(PerfAdvisorEndpoint::getName)
-                .orElse(null);
-    return PlatformResults.withData(
-        new PaRegistrationStatusResponse(
-            true, metadata.isMetricsExportToPrometheusEnabled(), mode, endpointUuid, endpointName));
+                .orElse(null));
+      }
+    }
+    return PlatformResults.withData(response);
   }
 
   @ApiOperation(
@@ -277,22 +295,31 @@ public class PACollectorController extends AuthenticatedController {
       Boolean advancedObservability,
       String mode,
       UUID paEndpointUUID,
+      UUID aeonIntegrationUUID,
       Http.Request request) {
     Customer customer = Customer.getOrBadRequest(customerUUID);
     PACollector collector = perfAdvisorService.getOrBadRequest(customerUUID, collectorUUID);
     Universe universe = Universe.getOrBadRequest(universeUUID);
 
     PaRegistrationMode targetRegistrationMode =
-        resolveRegistrationMode(mode, advancedObservability, paEndpointUUID);
+        resolveRegistrationMode(mode, advancedObservability, paEndpointUUID, aeonIntegrationUUID);
     if (targetRegistrationMode.requiresExportConfig()) {
-      // Gated here rather than inside the task: online mode is off by default, and a task that can
-      // only fail is a worse answer than a rejected request. Resolving the endpoint now also turns
-      // an unknown uuid into a bad request instead of a failed subtask.
+      // Gated here rather than inside the task: connected mode is off by default, and a task that
+      // can only fail is a worse answer than a rejected request. Resolving the destination now
+      // also turns an unknown uuid into a bad request instead of a failed subtask.
       perfAdvisorEndpointService.checkEnabled(customerUUID);
-      perfAdvisorEndpointService.getOrBadRequest(customerUUID, paEndpointUUID);
+      if (aeonIntegrationUUID != null) {
+        aeonIntegrationService.getForRegistration(customerUUID, aeonIntegrationUUID);
+      } else {
+        perfAdvisorEndpointService.getOrBadRequest(customerUUID, paEndpointUUID);
+      }
     }
 
-    PerfAdvisorService.PaMemoryMode currentMode = currentPaMemoryMode(universe, collector);
+    PaRegistrationMode currentRegistrationMode = currentRegistrationMode(universe, collector);
+    PerfAdvisorService.PaMemoryMode currentMode =
+        currentRegistrationMode == null
+            ? PerfAdvisorService.PaMemoryMode.NONE
+            : PerfAdvisorService.toMemoryMode(currentRegistrationMode);
     PerfAdvisorService.PaMemoryMode targetMode =
         PerfAdvisorService.toMemoryMode(targetRegistrationMode);
     perfAdvisorService.validatePerfAdvisorMemory(
@@ -301,14 +328,32 @@ public class PACollectorController extends AuthenticatedController {
         targetMode,
         "Cannot register universe with Performance Advisor Collector");
 
-    RegisterUniverseWithPACollector.Params params = new RegisterUniverseWithPACollector.Params();
-    params.setUniverseUUID(universeUUID);
-    params.customerUuid = customerUUID;
-    params.paCollectorUuid = collectorUUID;
-    params.mode = targetRegistrationMode;
-    params.paEndpointUuid = paEndpointUUID;
-
-    UUID taskUUID = commissioner.submit(TaskType.RegisterUniverseWithPACollector, params);
+    UUID taskUUID;
+    // A K8s pod's collector config changes only with the pod, so a registration that changes the
+    // Aeon pipeline rolls the pods.
+    if (Util.isKubernetesBasedUniverse(universe)
+        && aeonMetricsExport.registrationChangesPipeline(
+            universe, targetRegistrationMode, aeonIntegrationUUID)) {
+      KubernetesRegisterUniverseWithPACollector.Params params =
+          new KubernetesRegisterUniverseWithPACollector.Params();
+      params.setUniverseUUID(universeUUID);
+      params.expectedUniverseVersion = universe.getVersion();
+      params.customerUuid = customerUUID;
+      params.paCollectorUuid = collectorUUID;
+      params.mode = targetRegistrationMode;
+      params.paEndpointUuid = paEndpointUUID;
+      params.aeonIntegrationUuid = aeonIntegrationUUID;
+      taskUUID = commissioner.submit(TaskType.KubernetesRegisterUniverseWithPACollector, params);
+    } else {
+      RegisterUniverseWithPACollector.Params params = new RegisterUniverseWithPACollector.Params();
+      params.setUniverseUUID(universeUUID);
+      params.customerUuid = customerUUID;
+      params.paCollectorUuid = collectorUUID;
+      params.mode = targetRegistrationMode;
+      params.paEndpointUuid = paEndpointUUID;
+      params.aeonIntegrationUuid = aeonIntegrationUUID;
+      taskUUID = commissioner.submit(TaskType.RegisterUniverseWithPACollector, params);
+    }
     CustomerTask.create(
         customer,
         universeUUID,
@@ -316,7 +361,7 @@ public class PACollectorController extends AuthenticatedController {
         CustomerTask.TargetType.Universe,
         CustomerTask.TaskType.RegisterWithPACollector,
         universe.getName(),
-        registrationTaskDescription(universe, targetRegistrationMode));
+        registrationTaskDescription(currentRegistrationMode, targetRegistrationMode));
     auditService()
         .createAuditEntryWithReqBody(
             request,
@@ -346,15 +391,35 @@ public class PACollectorController extends AuthenticatedController {
       return YBPSuccess.empty();
     }
 
-    perfAdvisorService.getOrBadRequest(customerUUID, paCollectorUuid);
+    PACollector collector = perfAdvisorService.getOrBadRequest(customerUUID, paCollectorUuid);
+    if (isCollectionOff(universe, collector)) {
+      // Nothing to disable, so no task; the request itself is still audited.
+      auditService()
+          .createAuditEntryWithReqBody(
+              request,
+              Audit.TargetType.Universe,
+              universeUUID.toString(),
+              Audit.ActionType.PACollectorUnregister);
+      return YBPSuccess.empty();
+    }
 
-    UnregisterUniverseFromPACollector.Params params =
-        new UnregisterUniverseFromPACollector.Params();
-    params.setUniverseUUID(universeUUID);
-    params.customerUuid = customerUUID;
-    params.paCollectorUuid = paCollectorUuid;
-
-    UUID taskUUID = commissioner.submit(TaskType.UnregisterUniverseFromPACollector, params);
+    UUID taskUUID;
+    if (Util.isKubernetesBasedUniverse(universe) && aeonMetricsExport.isOn(universe)) {
+      KubernetesUnregisterUniverseFromPACollector.Params params =
+          new KubernetesUnregisterUniverseFromPACollector.Params();
+      params.setUniverseUUID(universeUUID);
+      params.expectedUniverseVersion = universe.getVersion();
+      params.customerUuid = customerUUID;
+      params.paCollectorUuid = paCollectorUuid;
+      taskUUID = commissioner.submit(TaskType.KubernetesUnregisterUniverseFromPACollector, params);
+    } else {
+      UnregisterUniverseFromPACollector.Params params =
+          new UnregisterUniverseFromPACollector.Params();
+      params.setUniverseUUID(universeUUID);
+      params.customerUuid = customerUUID;
+      params.paCollectorUuid = paCollectorUuid;
+      taskUUID = commissioner.submit(TaskType.UnregisterUniverseFromPACollector, params);
+    }
     CustomerTask.create(
         customer,
         universeUUID,
@@ -407,63 +472,90 @@ public class PACollectorController extends AuthenticatedController {
     return collectorExt;
   }
 
-  private PerfAdvisorService.PaMemoryMode currentPaMemoryMode(
-      Universe universe, PACollector collector) {
+  /** Null when the universe isn't registered with the collector. */
+  private PaRegistrationMode currentRegistrationMode(Universe universe, PACollector collector) {
     if (universe.getUniverseDetails().getPaCollectorUuid() == null) {
-      return PerfAdvisorService.PaMemoryMode.NONE;
+      return null;
     }
     var metadata = perfAdvisorService.getUniverseMetadata(collector, universe);
-    if (metadata == null) {
-      // Universe is marked as registered locally but the collector has no record.
-      // Be conservative and treat as not currently consuming any PA memory.
-      return PerfAdvisorService.PaMemoryMode.NONE;
-    }
-    return PerfAdvisorService.toMemoryMode(PaRegistrationMode.of(metadata));
+    // Marked as registered locally but the collector has no record: treat as not registered.
+    return metadata == null ? null : PaRegistrationMode.of(metadata);
   }
 
   /**
-   * The mode query parameter supersedes {@code advancedObservability}, which predates online mode
-   * and stays accepted so existing callers keep working.
+   * Whether the universe is registered with collection OFF, which checkRegistered already reports
+   * as not registered: there is nothing to disable. A collector that can't be asked falls through
+   * to the task, which copes with that.
+   */
+  private boolean isCollectionOff(Universe universe, PACollector collector) {
+    try {
+      return currentRegistrationMode(universe, collector) == PaRegistrationMode.OFF;
+    } catch (Exception e) {
+      log.warn("Could not read the PA registration of universe {}", universe.getUniverseUUID(), e);
+      return false;
+    }
+  }
+
+  /**
+   * The mode query parameter supersedes {@code advancedObservability}, which predates connected
+   * mode and stays accepted so existing callers keep working.
    */
   private PaRegistrationMode resolveRegistrationMode(
-      String mode, Boolean advancedObservability, UUID paEndpointUUID) {
+      String mode, Boolean advancedObservability, UUID paEndpointUUID, UUID aeonIntegrationUUID) {
     PaRegistrationMode registrationMode;
     if (StringUtils.isEmpty(mode)) {
       registrationMode = PaRegistrationMode.of(Boolean.TRUE.equals(advancedObservability));
     } else {
-      try {
-        registrationMode = PaRegistrationMode.valueOf(mode.toUpperCase());
-      } catch (IllegalArgumentException e) {
-        throw new PlatformServiceException(
-            BAD_REQUEST,
-            "Unknown registration mode '"
-                + mode
-                + "'. Expected one of "
-                + Arrays.toString(PaRegistrationMode.values()));
-      }
+      // OFF is YBA's own registration for PA metrics, not a mode a user asks for: a universe
+      // registered OFF looks automatic, and is deleted when PA metrics are turned off.
+      List<PaRegistrationMode> requestable =
+          Arrays.stream(PaRegistrationMode.values()).filter(PaRegistrationMode::collects).toList();
+      registrationMode =
+          requestable.stream()
+              .filter(m -> m.name().equalsIgnoreCase(mode))
+              .findFirst()
+              .orElseThrow(
+                  () ->
+                      new PlatformServiceException(
+                          BAD_REQUEST,
+                          "Unknown registration mode '"
+                              + mode
+                              + "'. Expected one of "
+                              + requestable));
     }
     // PA rejects an ONLINE universe with no destination too, but failing here keeps the user out
     // of a task that can only fail.
-    if (registrationMode.requiresExportConfig() && paEndpointUUID == null) {
-      throw new PlatformServiceException(
-          BAD_REQUEST, "A Perf Advisor Endpoint is required to register a universe in ONLINE mode");
-    }
-    if (!registrationMode.requiresExportConfig() && paEndpointUUID != null) {
+    boolean hasDestination = paEndpointUUID != null || aeonIntegrationUUID != null;
+    if (paEndpointUUID != null && aeonIntegrationUUID != null) {
       throw new PlatformServiceException(
           BAD_REQUEST,
-          "A Perf Advisor Endpoint only applies to ONLINE mode, not " + registrationMode);
+          "A universe sends its data to a Perf Advisor Endpoint or an Aeon integration, not both");
+    }
+    if (registrationMode.requiresExportConfig() && !hasDestination) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "A Perf Advisor Endpoint or an Aeon integration is required to register a universe in"
+              + " ONLINE mode");
+    }
+    if (!registrationMode.requiresExportConfig() && hasDestination) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "A Perf Advisor Endpoint or an Aeon integration only applies to ONLINE mode, not "
+              + registrationMode);
     }
     return registrationMode;
   }
 
-  private static String registrationTaskDescription(Universe universe, PaRegistrationMode mode) {
-    if (universe.getUniverseDetails().getPaCollectorUuid() == null) {
+  private static String registrationTaskDescription(
+      PaRegistrationMode current, PaRegistrationMode mode) {
+    if ((current == null || !current.collects()) && mode.collects()) {
       return "Enable PA Collector For";
     }
     return switch (mode) {
       case ADVANCED -> "Enable Advanced Observability For";
       case BASIC -> "Disable Advanced Observability For";
-      case ONLINE -> "Enable Online Perf Advisor Collection For";
+      case ONLINE -> "Enable Connected Perf Advisor Collection For";
+      case OFF -> "Disable PA Collector For";
     };
   }
 }

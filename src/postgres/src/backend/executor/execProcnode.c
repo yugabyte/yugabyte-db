@@ -7,7 +7,7 @@
  *	 ExecProcNode, or ExecEndNode on its subnodes and do the appropriate
  *	 processing.
  *
- * Portions Copyright (c) 1996-2022, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
  *
@@ -73,6 +73,7 @@
 #include "postgres.h"
 
 #include "executor/executor.h"
+#include "executor/instrument.h"
 #include "executor/nodeAgg.h"
 #include "executor/nodeAppend.h"
 #include "executor/nodeBitmapAnd.h"
@@ -127,8 +128,6 @@
 #include "pg_yb_utils.h"
 
 static TupleTableSlot *ExecProcNodeFirst(PlanState *node);
-static TupleTableSlot *ExecProcNodeInstr(PlanState *node);
-static TupleTableSlot *YbExecProcNodeTrace(PlanState *node);
 static const char *YbGetExecNodeSpanName(PlanState *node);
 static bool ExecShutdownNode_walker(PlanState *node, void *context);
 
@@ -422,6 +421,10 @@ ExecInitNode(Plan *node, EState *estate, int eflags)
 	/*
 	 * Initialize any initPlans present in this node.  The planner put them in
 	 * a separate list for us.
+	 *
+	 * The defining characteristic of initplans is that they don't have
+	 * arguments, so we don't need to evaluate them (in contrast to
+	 * ExecInitSubPlanExpr()).
 	 */
 	subps = NIL;
 	foreach(l, node->initPlan)
@@ -430,6 +433,7 @@ ExecInitNode(Plan *node, EState *estate, int eflags)
 		SubPlanState *sstate;
 
 		Assert(IsA(subplan, SubPlan));
+		Assert(subplan->args == NIL);
 		sstate = ExecInitSubPlan(subplan, result);
 		subps = lappend(subps, sstate);
 	}
@@ -437,8 +441,8 @@ ExecInitNode(Plan *node, EState *estate, int eflags)
 
 	/* Set up instrumentation for this node if requested */
 	if (estate->es_instrument)
-		result->instrument = InstrAlloc(1, estate->es_instrument,
-										result->async_capable);
+		result->instrument = InstrAllocNode(estate->es_instrument,
+											result->async_capable);
 
 	return result;
 }
@@ -647,14 +651,13 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_ExprContext:
 		case T_ProjectionInfo:
 		case T_JunkFilter:
-		case T_OnConflictSetState:
 		case T_MergeActionState:
 		case T_ResultRelInfo:
 		case T_EState:
 		case T_TupleTableSlot:
+		case T_OnConflictActionState:
 
 		/* plan nodes (plannodes.h) */
-		case T_Plan:
 		case T_Result:
 		case T_ProjectSet:
 		case T_ModifyTable:
@@ -663,7 +666,6 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_RecursiveUnion:
 		case T_BitmapAnd:
 		case T_BitmapOr:
-		case T_Scan:
 		case T_SeqScan:
 		case T_SampleScan:
 		case T_IndexScan:
@@ -683,7 +685,6 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_WorkTableScan:
 		case T_ForeignScan:
 		case T_CustomScan:
-		case T_Join:
 		case T_NestLoop:
 		case T_MergeJoin:
 		case T_HashJoin:
@@ -708,9 +709,10 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_PartitionPruneStepOp:
 		case T_PartitionPruneStepCombine:
 		case T_PlanInvalItem:
+		case T_ElidedNode:
+		case T_SubPlanRTInfo:
 
 		/* base plan state types */
-		case T_PlanState:
 		case T_ScanState:
 		case T_JoinState:
 
@@ -767,6 +769,19 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_FromExpr:
 		case T_OnConflictExpr:
 		case T_IntoClause:
+		case T_JsonBehavior:
+		case T_JsonConstructorExpr:
+		case T_JsonExpr:
+		case T_JsonFormat:
+		case T_JsonIsPredicate:
+		case T_JsonReturning:
+		case T_JsonTablePath:
+		case T_JsonTablePathScan:
+		case T_JsonTableSiblingJoin:
+		case T_JsonValueExpr:
+		case T_MergeSupportFunc:
+		case T_ReturningExpr:
+		case T_WindowFuncRunCondition:
 
 		/* expression state nodes (execnodes.h) */
 		case T_ExprState:
@@ -809,7 +824,6 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_SortPath:
 		case T_IncrementalSortPath:
 		case T_GroupPath:
-		case T_UpperUniquePath:
 		case T_AggPath:
 		case T_GroupingSetsPath:
 		case T_MinMaxAggPath:
@@ -822,7 +836,6 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_EquivalenceClass:
 		case T_EquivalenceMember:
 		case T_PathKey:
-		case T_PathKeyInfo:
 		case T_PathTarget:
 		case T_RestrictInfo:
 		case T_IndexClause:
@@ -837,11 +850,21 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_GroupingSetData:
 		case T_StatisticExtInfo:
 		case T_MergeAction:
+		case T_AggClauseInfo:
+		case T_AggInfo:
+		case T_AggTransInfo:
+		case T_GroupByOrdering:
+		case T_GroupingExprInfo:
+		case T_JoinDomain:
+		case T_OuterJoinClauseInfo:
+		case T_RelAggInfo:
+		case T_UniqueRelInfo:
 
 		/* memory nodes (memnodes.h) */
 		case T_AllocSetContext:
 		case T_SlabContext:
 		case T_GenerationContext:
+		case T_BumpContext:
 
 		/* value nodes (value.h) */
 		case T_Integer:
@@ -854,6 +877,7 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_List:
 		case T_IntList:
 		case T_OidList:
+		case T_XidList:
 
 		/* extensible nodes (extensible.h) */
 		case T_ExtensibleNode:
@@ -877,7 +901,6 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_GrantRoleStmt:
 		case T_AlterDefaultPrivilegesStmt:
 		case T_ClosePortalStmt:
-		case T_ClusterStmt:
 		case T_CopyStmt:
 		case T_CreateStmt:
 		case T_DefineStmt:
@@ -981,6 +1004,8 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_AlterCollationStmt:
 		case T_CallStmt:
 		case T_AlterStatsStmt:
+		case T_RepackStmt:
+		case T_WaitStmt:
 
 		/* parse tree nodes (parsenodes.h) */
 		case T_A_Expr:
@@ -1041,6 +1066,27 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_VacuumRelation:
 		case T_PublicationObjSpec:
 		case T_PublicationTable:
+		case T_ATAlterConstraint:
+		case T_JsonAggConstructor:
+		case T_JsonArgument:
+		case T_JsonArrayAgg:
+		case T_JsonArrayConstructor:
+		case T_JsonArrayQueryConstructor:
+		case T_JsonFuncExpr:
+		case T_JsonKeyValue:
+		case T_JsonObjectAgg:
+		case T_JsonObjectConstructor:
+		case T_JsonOutput:
+		case T_JsonParseExpr:
+		case T_JsonScalarExpr:
+		case T_JsonSerializeExpr:
+		case T_JsonTable:
+		case T_JsonTableColumn:
+		case T_JsonTablePathSpec:
+		case T_PublicationAllObjSpec:
+		case T_ReturningClause:
+		case T_ReturningOption:
+		case T_RTEPermissionInfo:
 		case T_YbOptSplit:
 		case T_YbRowBounds:
 
@@ -1052,6 +1098,8 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_ReadReplicationSlotCmd:
 		case T_StartReplicationCmd:
 		case T_TimeLineHistoryCmd:
+		case T_AlterReplicationSlotCmd:
+		case T_UploadManifestCmd:
 
 		/* random other stuff */
 		case T_TriggerData:
@@ -1066,12 +1114,18 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_TsmRoutine:
 		case T_ForeignKeyCacheInfo:
 		case T_CallContext:
+		case T_Bitmapset:
+		case T_ErrorSaveContext:
 		case T_SupportRequestSimplify:
 		case T_SupportRequestSelectivity:
 		case T_SupportRequestCost:
 		case T_SupportRequestRows:
 		case T_SupportRequestIndexCondition:
 		case T_SupportRequestWFuncMonotonic:
+		case T_SupportRequestInlineInFrom:
+		case T_SupportRequestModifyInPlace:
+		case T_SupportRequestOptimizeWindowClause:
+		case T_SupportRequestSimplifyAggref:
 
 		/* yugabyte nodes */
 		case T_YbPgExecOutParam:
@@ -1097,37 +1151,13 @@ YbGetExecNodeSpanName(PlanState *node)
 
 
 /*
- * ExecProcNode wrapper that performs instrumentation calls.  By keeping
- * this a separate function, we avoid overhead in the normal case where
- * no instrumentation is wanted.
- */
-static TupleTableSlot *
-ExecProcNodeInstr(PlanState *node)
-{
-	TupleTableSlot *result;
-
-	InstrStartNode(node->instrument);
-
-	if (YBCIsDistTraceActive())
-		result = YbExecProcNodeTrace(node);
-	else
-		result = node->ExecProcNodeReal(node);
-
-	InstrStopNode(node->instrument, TupIsNull(result) ? 0.0 : 1.0);
-	YbUpdateSessionStats(&node->instrument->yb_instr);
-
-	return result;
-}
-
-
-/*
  * Create the node's span on its first call and make it current while
  * ExecProcNodeReal runs, so child spans (RPC, shared-memory) nest under it.
  * The span is ended at ExecEndNode, or earlier at the end of the protocol
  * message when the portal suspends (cursors, extended-protocol row limits);
  * a later resume then creates a fresh span under that message's root span.
  */
-static TupleTableSlot *
+TupleTableSlot *
 YbExecProcNodeTrace(PlanState *node)
 {
 	TupleTableSlot *result;
@@ -1161,7 +1191,6 @@ YbExecProcNodeTrace(PlanState *node)
 
 	return result;
 }
-
 
 /* ----------------------------------------------------------------
  *		MultiExecProcNode
@@ -1368,20 +1397,8 @@ ExecEndNode(PlanState *node)
 			ExecEndTableFuncScan((TableFuncScanState *) node);
 			break;
 
-		case T_ValuesScanState:
-			ExecEndValuesScan((ValuesScanState *) node);
-			break;
-
 		case T_CteScanState:
 			ExecEndCteScan((CteScanState *) node);
-			break;
-
-		case T_NamedTuplestoreScanState:
-			ExecEndNamedTuplestoreScan((NamedTuplestoreScanState *) node);
-			break;
-
-		case T_WorkTableScanState:
-			ExecEndWorkTableScan((WorkTableScanState *) node);
 			break;
 
 		case T_ForeignScanState:
@@ -1462,6 +1479,12 @@ ExecEndNode(PlanState *node)
 			ExecEndLimit((LimitState *) node);
 			break;
 
+			/* No clean up actions for these nodes. */
+		case T_ValuesScanState:
+		case T_NamedTuplestoreScanState:
+		case T_WorkTableScanState:
+			break;
+
 		default:
 			elog(ERROR, "unrecognized node type: %d", (int) nodeTag(node));
 			break;
@@ -1485,10 +1508,10 @@ ExecEndNode(PlanState *node)
  * Give execution nodes a chance to stop asynchronous resource consumption
  * and release any resources still held.
  */
-bool
+void
 ExecShutdownNode(PlanState *node)
 {
-	return ExecShutdownNode_walker(node, NULL);
+	(void) ExecShutdownNode_walker(node, NULL);
 }
 
 static bool

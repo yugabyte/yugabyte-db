@@ -1,8 +1,6 @@
 Parsed test spec with 2 sessions
 
-starting permutation: s1_high_priority s2_low_priority s1_begin_rr s1_xact_lock s2_begin_rr s2_xact_lock s1_commit s2_commit
-step s1_high_priority: SET yb_transaction_priority_lower_bound = 0.5;
-step s2_low_priority: SET yb_transaction_priority_upper_bound = 0.4;
+starting permutation: s1_begin_rr s1_xact_lock s2_begin_rr s2_xact_lock s1_commit s2_commit
 step s1_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
 step s1_xact_lock: SELECT pg_advisory_xact_lock(1);
 pg_advisory_xact_lock
@@ -21,9 +19,7 @@ pg_advisory_xact_lock
 
 step s2_commit: COMMIT;
 
-starting permutation: s1_high_priority s2_low_priority s1_begin_rr s1_xact_lock s2_query_layer_retries_0 s2_begin_rr s2_xact_lock s1_commit s2_commit
-step s1_high_priority: SET yb_transaction_priority_lower_bound = 0.5;
-step s2_low_priority: SET yb_transaction_priority_upper_bound = 0.4;
+starting permutation: s1_begin_rr s1_xact_lock s2_query_layer_retries_0 s2_begin_rr s2_xact_lock s1_commit s2_commit
 step s1_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
 step s1_xact_lock: SELECT pg_advisory_xact_lock(1);
 pg_advisory_xact_lock

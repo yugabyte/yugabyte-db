@@ -782,7 +782,7 @@ YbcStatus YBCPgRetrieveYbctids(YbcPgStatement handle, const YbcPgExecParameters 
                                bool *exceeded_work_mem);
 YbcStatus YBCPgFetchRequestedYbctids(YbcPgStatement handle, const YbcPgExecParameters *exec_params,
                                      YbcConstSliceVector ybctids);
-YbcStatus YBCPgBindYbctids(YbcPgStatement handle, int n, uintptr_t* datums);
+YbcStatus YBCPgBindYbctids(YbcPgStatement handle, int n, uint64_t* datums);
 
 bool YBCPgIsValidYbctid(uint64_t ybctid);
 
@@ -989,10 +989,8 @@ void* YBCPgSetThreadLocalErrStatus(void* new_status);
 
 void* YBCPgGetThreadLocalErrStatus();
 
-YbcPgThreadLocalRegexpCache* YBCPgGetThreadLocalRegexpCache();
-
-YbcPgThreadLocalRegexpCache* YBCPgInitThreadLocalRegexpCache(
-    size_t buffer_size, YbcPgThreadLocalRegexpCacheCleanup cleanup);
+void YBCPgRegisterThreadLocalRegexpCacheCleanup(
+    YbcPgThreadLocalRegexpCacheCleanup cleanup);
 
 void YBCPgResetCatalogReadTime();
 
@@ -1110,9 +1108,9 @@ YbcStatus YBCPgUpdatePublicationTableList(
     const char *stream_id, const YbcPgOid database_oid, YbcPgOid *relations, YbcPgOid *relfilenodes,
     size_t num_relations);
 
-YbcStatus YBCPgAlterPublicationAddTables(
-    const YbcPgOid database_oid, const char *publication_name, YbcPgOid *relfilenodes,
-    size_t num_relations);
+YbcStatus YBCPgAlterPublicationModifyTables(
+    const YbcPgOid database_oid, const char *publication_name, YbcPgOid *added_relfilenodes,
+    size_t num_added, YbcPgOid *dropped_relfilenodes, size_t num_dropped);
 
 YbcStatus YBCPgDestroyVirtualWalForCDC();
 

@@ -27,6 +27,7 @@
 #include "yb/common/read_hybrid_time.h"
 #include "yb/common/transaction.h"
 
+#include "yb/docdb/apply_transaction_state.h"
 #include "yb/docdb/docdb_fwd.h"
 #include "yb/dockv/doc_path.h"
 #include "yb/docdb/doc_write_batch.h"
@@ -181,57 +182,6 @@ struct IntentKeyValueForCDC {
         .reverse_index_key = pb.reverse_index_key(),
         .write_id = pb.write_id(),
     };
-  }
-};
-
-// See ApplyTransactionStatePB for details.
-struct ApplyTransactionState {
-  std::string key;
-  IntraTxnWriteId write_id = 0;
-  SubtxnSet aborted;
-
-  bool active() const {
-    return !key.empty();
-  }
-
-  std::string ToString() const;
-
-  template <class PB>
-  void ToPB(PB* pb) const {
-    pb->set_key(key);
-    pb->set_write_id(write_id);
-    aborted.ToPB(pb->mutable_aborted()->mutable_set());
-  }
-
-  template <class PB>
-  static Result<ApplyTransactionState> FromPB(const PB& pb) {
-    return ApplyTransactionState {
-      .key = pb.key(),
-      .write_id = pb.write_id(),
-      .aborted = VERIFY_RESULT(SubtxnSet::FromPB(pb.aborted().set())),
-    };
-  }
-};
-
-struct ApplyStateWithCommitInfo {
-  ApplyTransactionState state;
-  HybridTime commit_ht;
-  OpId apply_op_id;
-  // Invalid if the stored state was written by a version that did not store it.
-  HybridTime log_ht;
-
-  template <class PB>
-  static Result<ApplyStateWithCommitInfo> FromPB(const PB& pb) {
-    return ApplyStateWithCommitInfo {
-      .state = VERIFY_RESULT(ApplyTransactionState::FromPB(pb)),
-      .commit_ht = HybridTime(pb.commit_ht()),
-      .apply_op_id = OpId::FromPB(pb.apply_op_id()),
-      .log_ht = HybridTime::FromPB(pb.log_ht()),
-    };
-  }
-
-  std::string ToString() const {
-    return YB_STRUCT_TO_STRING(state, commit_ht, apply_op_id, log_ht);
   }
 };
 

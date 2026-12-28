@@ -15,12 +15,12 @@ CREATE MATERIALIZED VIEW mv AS SELECT * FROM base_tbl;
 CREATE UNIQUE INDEX mv_idx ON mv (id);
 REFRESH MATERIALIZED VIEW CONCURRENTLY mv;
 SELECT yb_data FROM public.TEST_filtered_ddl_queue() ORDER BY ddl_end_time;
-                                                                                                                                                                                                                                                                                                                                                                yb_data                                                                                                                                                                                                                                                                                                                                                                 
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- {"user": "yugabyte", "query": "CREATE TABLE base_tbl (id INT PRIMARY KEY, v TEXT)", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE TABLE", "new_rel_map": [{"rel_name": "base_tbl", "relfile_oid": "***", "rel_namespace": "public"}]}
- {"user": "yugabyte", "query": "CREATE MATERIALIZED VIEW mv AS SELECT * FROM base_tbl", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE MATERIALIZED VIEW", "new_rel_map": [{"rel_name": "mv", "relfile_oid": "***", "rel_namespace": "public"}]}
- {"user": "yugabyte", "query": "CREATE UNIQUE INDEX mv_idx ON mv (id)", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE INDEX", "new_rel_map": [{"is_index": true, "rel_name": "mv_idx", "relfile_oid": "***", "rel_namespace": "public"}]}
- {"user": "yugabyte", "query": "REFRESH MATERIALIZED VIEW CONCURRENTLY mv", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "REFRESH MATERIALIZED VIEW", "new_rel_map": [{"rel_name": "mv", "relfile_oid": "***", "rel_namespace": "public"}, {"is_index": true, "rel_name": "mv_idx", "relfile_oid": "***", "rel_namespace": "public"}]}
+                                                                                                                                                                                                                                                                                                                                              yb_data                                                                                                                                                                                                                                                                                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"user": "yugabyte", "query": "CREATE TABLE base_tbl (id INT PRIMARY KEY, v TEXT)", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE TABLE", "new_rel_map": [{"rel_name": "base_tbl", "relfile_oid": "***", "rel_namespace": "public"}]}
+ {"user": "yugabyte", "query": "CREATE MATERIALIZED VIEW mv AS SELECT * FROM base_tbl", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE MATERIALIZED VIEW", "new_rel_map": [{"rel_name": "mv", "relfile_oid": "***", "rel_namespace": "public"}]}
+ {"user": "yugabyte", "query": "CREATE UNIQUE INDEX mv_idx ON mv (id)", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE INDEX", "new_rel_map": [{"is_index": true, "rel_name": "mv_idx", "relfile_oid": "***", "rel_namespace": "public"}]}
+ {"user": "yugabyte", "query": "REFRESH MATERIALIZED VIEW CONCURRENTLY mv", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "REFRESH MATERIALIZED VIEW", "new_rel_map": [{"rel_name": "mv", "relfile_oid": "***", "rel_namespace": "public"}, {"is_index": true, "rel_name": "mv_idx", "relfile_oid": "***", "rel_namespace": "public"}]}
 (4 rows)
 
 select * from TEST_verify_replicated_ddls();
@@ -54,15 +54,15 @@ BEGIN
 END $$;
 CALL refresh_mv();
 SELECT yb_data FROM public.TEST_filtered_ddl_queue() ORDER BY ddl_end_time;
-                                                                                                                                                                                                                                                                                                                                                                yb_data                                                                                                                                                                                                                                                                                                                                                                 
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- {"user": "yugabyte", "query": "CREATE TABLE do_tbl1 (id INT)", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE TABLE", "new_rel_map": [{"rel_name": "do_tbl1", "relfile_oid": "***", "rel_namespace": "public"}]}
- {"user": "yugabyte", "query": "CREATE TABLE do_tbl2 (id INT)", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE TABLE", "new_rel_map": [{"rel_name": "do_tbl2", "relfile_oid": "***", "rel_namespace": "public"}]}
- {"user": "yugabyte", "query": "CREATE PROCEDURE create_tables() LANGUAGE plpgsql AS $$\nBEGIN\n  CREATE TABLE proc_tbl (id INT);\n  CREATE INDEX proc_idx ON proc_tbl (id);\nEND $$", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE PROCEDURE"}
- {"user": "yugabyte", "query": "CREATE TABLE proc_tbl (id INT)", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE TABLE", "new_rel_map": [{"rel_name": "proc_tbl", "relfile_oid": "***", "rel_namespace": "public"}]}
- {"user": "yugabyte", "query": "CREATE INDEX proc_idx ON proc_tbl (id)", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE INDEX", "new_rel_map": [{"is_index": true, "rel_name": "proc_idx", "relfile_oid": "***", "rel_namespace": "public"}]}
- {"user": "yugabyte", "query": "CREATE PROCEDURE refresh_mv() LANGUAGE plpgsql AS $$\nBEGIN\n  REFRESH MATERIALIZED VIEW CONCURRENTLY mv;\nEND $$", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE PROCEDURE"}
- {"user": "yugabyte", "query": "REFRESH MATERIALIZED VIEW CONCURRENTLY mv", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "REFRESH MATERIALIZED VIEW", "new_rel_map": [{"rel_name": "mv", "relfile_oid": "***", "rel_namespace": "public"}, {"is_index": true, "rel_name": "mv_idx", "relfile_oid": "***", "rel_namespace": "public"}]}
+                                                                                                                                                                                                                                                                                                                                              yb_data                                                                                                                                                                                                                                                                                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"user": "yugabyte", "query": "CREATE TABLE do_tbl1 (id INT)", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE TABLE", "new_rel_map": [{"rel_name": "do_tbl1", "relfile_oid": "***", "rel_namespace": "public"}]}
+ {"user": "yugabyte", "query": "CREATE TABLE do_tbl2 (id INT)", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE TABLE", "new_rel_map": [{"rel_name": "do_tbl2", "relfile_oid": "***", "rel_namespace": "public"}]}
+ {"user": "yugabyte", "query": "CREATE PROCEDURE create_tables() LANGUAGE plpgsql AS $$\nBEGIN\n  CREATE TABLE proc_tbl (id INT);\n  CREATE INDEX proc_idx ON proc_tbl (id);\nEND $$", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE PROCEDURE"}
+ {"user": "yugabyte", "query": "CREATE TABLE proc_tbl (id INT)", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE TABLE", "new_rel_map": [{"rel_name": "proc_tbl", "relfile_oid": "***", "rel_namespace": "public"}]}
+ {"user": "yugabyte", "query": "CREATE INDEX proc_idx ON proc_tbl (id)", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE INDEX", "new_rel_map": [{"is_index": true, "rel_name": "proc_idx", "relfile_oid": "***", "rel_namespace": "public"}]}
+ {"user": "yugabyte", "query": "CREATE PROCEDURE refresh_mv() LANGUAGE plpgsql AS $$\nBEGIN\n  REFRESH MATERIALIZED VIEW CONCURRENTLY mv;\nEND $$", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE PROCEDURE"}
+ {"user": "yugabyte", "query": "REFRESH MATERIALIZED VIEW CONCURRENTLY mv", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "REFRESH MATERIALIZED VIEW", "new_rel_map": [{"rel_name": "mv", "relfile_oid": "***", "rel_namespace": "public"}, {"is_index": true, "rel_name": "mv_idx", "relfile_oid": "***", "rel_namespace": "public"}]}
 (7 rows)
 
 select * from TEST_verify_replicated_ddls();
@@ -83,13 +83,132 @@ BEGIN
 END $$;
 DROP EXTENSION pgcrypto;
 SELECT yb_data FROM public.TEST_filtered_ddl_queue() ORDER BY ddl_end_time;
-                                                                                                                                                                                                                                                           yb_data                                                                                                                                                                                                                                                            
-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- {"user": "yugabyte", "query": "CREATE EXTENSION pgcrypto", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE EXTENSION"}
- {"user": "yugabyte", "query": "DROP EXTENSION pgcrypto", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "DROP EXTENSION"}
- {"user": "yugabyte", "query": "CREATE EXTENSION pgcrypto", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE EXTENSION"}
- {"user": "yugabyte", "query": "DROP EXTENSION pgcrypto", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "DROP EXTENSION"}
+                                                                                                                                                                                                                                         yb_data                                                                                                                                                                                                                                         
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"user": "yugabyte", "query": "CREATE EXTENSION pgcrypto", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE EXTENSION"}
+ {"user": "yugabyte", "query": "DROP EXTENSION pgcrypto", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "DROP EXTENSION"}
+ {"user": "yugabyte", "query": "CREATE EXTENSION pgcrypto", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE EXTENSION"}
+ {"user": "yugabyte", "query": "DROP EXTENSION pgcrypto", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "DROP EXTENSION"}
 (4 rows)
+
+select * from TEST_verify_replicated_ddls();
+ test_verify_replicated_ddls 
+-----------------------------
+ t
+(1 row)
+
+CALL TEST_reset();
+-- CREATE TABLE AS that references PL/pgSQL variables is rejected: the target
+-- re-parses the query text without the variable values.
+CREATE TABLE ctas_base (k INT, v TEXT);
+DO $$
+#variable_conflict use_variable
+DECLARE
+  v BIGINT := 1;
+BEGIN
+  CREATE TABLE ctas_shadow AS SELECT k, v FROM ctas_base;
+END $$;
+ERROR:  CREATE TABLE AS with bound parameters is not supported
+DETAIL:  This database is being replicated using xCluster automatic mode, which does not support CREATE TABLE AS statements that reference variables or parameters.
+HINT:  Put the values in the statement text as literals, or use EXECUTE format().
+CONTEXT:  SQL statement "CREATE TABLE ctas_shadow AS SELECT k, v FROM ctas_base"
+PL/pgSQL function inline_code_block line 6 at SQL statement
+DO $$
+DECLARE
+  x INT := 1;
+BEGIN
+  CREATE TABLE ctas_var AS SELECT k, x AS v FROM ctas_base;
+END $$;
+ERROR:  CREATE TABLE AS with bound parameters is not supported
+DETAIL:  This database is being replicated using xCluster automatic mode, which does not support CREATE TABLE AS statements that reference variables or parameters.
+HINT:  Put the values in the statement text as literals, or use EXECUTE format().
+CONTEXT:  SQL statement "CREATE TABLE ctas_var AS SELECT k, x AS v FROM ctas_base"
+PL/pgSQL function inline_code_block line 5 at SQL statement
+DO $$
+DECLARE
+  x INT := 1;
+BEGIN
+  EXECUTE 'CREATE TABLE ctas_using AS SELECT k, $1 AS v FROM ctas_base' USING x;
+END $$;
+ERROR:  CREATE TABLE AS with bound parameters is not supported
+DETAIL:  This database is being replicated using xCluster automatic mode, which does not support CREATE TABLE AS statements that reference variables or parameters.
+HINT:  Put the values in the statement text as literals, or use EXECUTE format().
+CONTEXT:  SQL statement "CREATE TABLE ctas_using AS SELECT k, $1 AS v FROM ctas_base"
+PL/pgSQL function inline_code_block line 5 at EXECUTE
+-- So are $n function parameters, also in the SELECT INTO form.
+CREATE FUNCTION ctas_sql_fn(INT) RETURNS VOID LANGUAGE SQL AS
+  'CREATE TABLE ctas_sql_param AS SELECT k, $1 AS v FROM ctas_base';
+SELECT ctas_sql_fn(1);
+ERROR:  CREATE TABLE AS with bound parameters is not supported
+DETAIL:  This database is being replicated using xCluster automatic mode, which does not support CREATE TABLE AS statements that reference variables or parameters.
+HINT:  Put the values in the statement text as literals, or use EXECUTE format().
+CONTEXT:  SQL function "ctas_sql_fn" statement 1
+CREATE FUNCTION ctas_sql_into_fn(INT) RETURNS VOID LANGUAGE SQL AS
+  'SELECT k, $1 AS v INTO ctas_sql_into FROM ctas_base';
+SELECT ctas_sql_into_fn(1);
+ERROR:  SELECT INTO with bound parameters is not supported
+DETAIL:  This database is being replicated using xCluster automatic mode, which does not support SELECT INTO statements that reference variables or parameters.
+HINT:  Put the values in the statement text as literals, or use EXECUTE format().
+CONTEXT:  SQL function "ctas_sql_into_fn" statement 1
+CREATE FUNCTION ctas_plpgsql_fn(INT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  CREATE TABLE ctas_plpgsql_param AS SELECT k, $1 AS v FROM ctas_base;
+END $$;
+SELECT ctas_plpgsql_fn(1);
+ERROR:  CREATE TABLE AS with bound parameters is not supported
+DETAIL:  This database is being replicated using xCluster automatic mode, which does not support CREATE TABLE AS statements that reference variables or parameters.
+HINT:  Put the values in the statement text as literals, or use EXECUTE format().
+CONTEXT:  SQL statement "CREATE TABLE ctas_plpgsql_param AS SELECT k, $1 AS v FROM ctas_base"
+PL/pgSQL function ctas_plpgsql_fn(integer) line 3 at SQL statement
+-- SQL prepared statements are rejected: the target has no CREATE TABLE AS
+-- EXECUTE's prepared statement, and an EXECUTE of a prepared SELECT INTO
+-- captures the PREPARE text.
+PREPARE ctas_select AS SELECT k, v FROM ctas_base;
+CREATE TABLE IF NOT EXISTS ctas_execute AS EXECUTE ctas_select;
+ERROR:  CREATE TABLE AS with a prepared statement is not supported
+DETAIL:  This database is being replicated using xCluster automatic mode, which does not support CREATE TABLE AS statements run through PREPARE and EXECUTE.
+HINT:  Run the statement directly.
+PREPARE ctas_select_into AS SELECT k, v INTO ctas_prepared_into FROM ctas_base;
+EXECUTE ctas_select_into;
+ERROR:  SELECT INTO with a prepared statement is not supported
+DETAIL:  This database is being replicated using xCluster automatic mode, which does not support SELECT INTO statements run through PREPARE and EXECUTE.
+HINT:  Run the statement directly.
+-- With a temporary target table, CREATE TABLE AS with variables or a prepared
+-- statement is allowed: temporary tables are not replicated.
+DO $$
+DECLARE
+  x INT := 1;
+BEGIN
+  CREATE TEMP TABLE ctas_temp AS SELECT k, x AS v FROM ctas_base;
+  CREATE TABLE pg_temp.ctas_pg_temp AS SELECT k, x AS v FROM ctas_base;
+  PERFORM set_config('search_path', 'pg_temp, public', true);
+  CREATE TABLE ctas_temp_path AS SELECT k, x AS v FROM ctas_base;
+END $$;
+CREATE TEMP TABLE IF NOT EXISTS ctas_execute_temp AS EXECUTE ctas_select;
+PREPARE ctas_select_into_temp AS
+  SELECT k, v INTO TEMP ctas_prepared_into_temp FROM ctas_base;
+EXECUTE ctas_select_into_temp;
+DEALLOCATE ALL;
+-- Without parameters, CREATE TABLE AS in a DO block is still replicated, and
+-- so is one whose values are inlined with EXECUTE format().
+DO $$
+DECLARE
+  x BIGINT := 1;
+BEGIN
+  CREATE TABLE ctas_noparam AS SELECT k, v FROM ctas_base;
+  EXECUTE format('CREATE TABLE ctas_format AS SELECT k, %L::BIGINT AS v '
+                 'FROM ctas_base', x);
+END $$;
+SELECT yb_data FROM public.TEST_filtered_ddl_queue() ORDER BY ddl_end_time;
+                                                                                                                                                                                                                                                                                                              yb_data                                                                                                                                                                                                                                                                                                              
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"user": "yugabyte", "query": "CREATE TABLE ctas_base (k INT, v TEXT)", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE TABLE", "new_rel_map": [{"rel_name": "ctas_base", "relfile_oid": "***", "rel_namespace": "public"}]}
+ {"user": "yugabyte", "query": "CREATE FUNCTION ctas_sql_fn(INT) RETURNS VOID LANGUAGE SQL AS\n  'CREATE TABLE ctas_sql_param AS SELECT k, $1 AS v FROM ctas_base'", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE FUNCTION"}
+ {"user": "yugabyte", "query": "CREATE FUNCTION ctas_sql_into_fn(INT) RETURNS VOID LANGUAGE SQL AS\n  'SELECT k, $1 AS v INTO ctas_sql_into FROM ctas_base'", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE FUNCTION"}
+ {"user": "yugabyte", "query": "CREATE FUNCTION ctas_plpgsql_fn(INT) RETURNS VOID LANGUAGE plpgsql AS $$\nBEGIN\n  CREATE TABLE ctas_plpgsql_param AS SELECT k, $1 AS v FROM ctas_base;\nEND $$", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE FUNCTION"}
+ {"user": "yugabyte", "query": "CREATE TABLE ctas_noparam AS SELECT k, v FROM ctas_base", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE TABLE AS", "new_rel_map": [{"rel_name": "ctas_noparam", "relfile_oid": "***", "rel_namespace": "public"}]}
+ {"user": "yugabyte", "query": "CREATE TABLE ctas_format AS SELECT k, '1'::BIGINT AS v FROM ctas_base", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE TABLE AS", "new_rel_map": [{"rel_name": "ctas_format", "relfile_oid": "***", "rel_namespace": "public"}]}
+(6 rows)
 
 select * from TEST_verify_replicated_ddls();
  test_verify_replicated_ddls 

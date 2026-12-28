@@ -14,11 +14,20 @@
 
 #include <cstdint>
 
+#include "yb/util/monotime.h"
+
 namespace yb::tserver {
 
 struct YSQLLeaseInfo {
+  // Whether the lease checker still treats the lease as live.  It clears this only on its next run
+  // after the lease expires, so it can lag behind expiry_time.
   bool is_live;
   uint64_t lease_epoch;
+  // When the lease expires locally.  CoarseTimePoint::max() when local expiry checks are disabled.
+  CoarseTimePoint expiry_time = CoarseTimePoint::max();
+
+  // Whether the lease is live and has not expired yet.  Ops served under the lease must use this.
+  bool IsLiveNow() const { return is_live && CoarseMonoClock::now() < expiry_time; }
 };
 
-}
+}  // namespace yb::tserver

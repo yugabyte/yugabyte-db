@@ -36,7 +36,6 @@ import { NodeAvailabilityProps } from './dtos';
 import { Region } from '../../../../../features/universe/universe-form/utils/dto';
 import { ResilienceFormMode, type ResilienceAndRegionsProps } from '../resilence-regions/dtos';
 import {
-  ENABLE_MULTI_PROVIDER_CREATE,
   getPrimaryProvider,
   getProviderConfigurations,
   isMultiProvider
@@ -297,8 +296,8 @@ export function useNodesAvailabilityStep(
     () => getProviderConfigurations(generalSettings),
     [generalSettings?.providerConfigurations]
   );
-  const multiPlacement =
-    ENABLE_MULTI_PROVIDER_CREATE && isMultiProvider(generalSettings);
+  const { enableMultiProviderUi, enablePrimaryRf9 } = useRuntimeConfigValues();
+  const multiPlacement = enableMultiProviderUi && isMultiProvider(generalSettings);
 
   const resilienceForPlacement = useMemo(
     () =>
@@ -311,7 +310,6 @@ export function useNodesAvailabilityStep(
   const { t } = useTranslation('translation', {
     keyPrefix: 'createUniverseV2.nodesAndAvailability'
   });
-  const { enablePrimaryRf9 } = useRuntimeConfigValues();
 
   const placementApplyOptions = useMemo(
     () => ({ multiPlacement, providers, enablePrimaryRf9 }),

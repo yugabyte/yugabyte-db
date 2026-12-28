@@ -54,6 +54,9 @@ When a fix goes to release branches, open those PRs together with the master PR 
 merge on the same day. A fix that sits on master alone tells readers what the released
 branches lack.
 
+Which branches a security fix goes to is set in `src/AGENTS.md` § Security and
+customer-sensitive changes; `/backport-commit` finds the point-release branches.
+
 ## Step 4: Review
 
 - For `embargoed` and `customer`, answer review questions that need the sensitive context in

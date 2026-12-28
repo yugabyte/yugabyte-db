@@ -1,6 +1,10 @@
 import type { SupportBundleSizeEstimateResponse } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 
-import { getCategoryForComponent, SupportBundleCategoryId } from './categories';
+import {
+  getCategoryForComponent,
+  getComponentForEstimateKey,
+  SupportBundleCategoryId
+} from './categories';
 
 /** Matches `formatBytes`, which uses decimal units, so "20 GB" in the UI means this many bytes. */
 export const LARGE_BUNDLE_THRESHOLD_BYTES = 20 * 1000 * 1000 * 1000;
@@ -18,7 +22,8 @@ export const summarizeEstimate = (
 ): SupportBundleEstimateSummary => {
   const componentBytes: Record<string, number> = {};
   Object.values(response?.data ?? {}).forEach((nodeComponents) => {
-    Object.entries(nodeComponents).forEach(([component, bytes]) => {
+    Object.entries(nodeComponents).forEach(([key, bytes]) => {
+      const component = getComponentForEstimateKey(key);
       componentBytes[component] = (componentBytes[component] ?? 0) + bytes;
     });
   });

@@ -565,6 +565,16 @@ func MustGetFlagInt64(cmd *cobra.Command, name string) int64 {
 	return value
 }
 
+// MustGetFlagInt32 returns the value of the int32 flag with the given name
+func MustGetFlagInt32(cmd *cobra.Command, name string) int32 {
+	value, err := cmd.Flags().GetInt32(name)
+	if err != nil {
+		logrus.Fatal(formatter.Colorize(
+			fmt.Sprintf("Error getting flag '%s': %s\n", name, err), formatter.RedColor))
+	}
+	return value
+}
+
 // MustGetFlagInt returns the value of the int flag with the given name
 func MustGetFlagInt(cmd *cobra.Command, name string) int {
 	value, err := cmd.Flags().GetInt(name)

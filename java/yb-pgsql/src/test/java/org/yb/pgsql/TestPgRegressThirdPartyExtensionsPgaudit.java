@@ -19,6 +19,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.client.TestUtils;
 import org.yb.YBTestRunner;
+import org.yb.minicluster.MiniYBClusterBuilder;
 
 @RunWith(value=YBTestRunner.class)
 public class TestPgRegressThirdPartyExtensionsPgaudit extends BasePgRegressTestPorted {
@@ -37,6 +38,15 @@ public class TestPgRegressThirdPartyExtensionsPgaudit extends BasePgRegressTestP
     appendToYsqlPgConf(flags, TURN_OFF_COPY_FROM_BATCH_TRANSACTION);
     flags.put("ysql_conn_mgr_alter_guc_stale_backend_ttl_ms", "-1");
     return flags;
+  }
+
+  @Override
+  protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
+    super.customizeMiniClusterBuilder(builder);
+    // The FK tests expect the audited query of RI_Initial_Check(), which needs object locking. Its
+    // flags are common flags, and the masters serve the global object locks, so set the new DDL
+    // mode on the masters and the TServers, in every build type.
+    toggleDDLMode(builder, /* useLegacy */ false);
   }
 
   // STATEMENT_ID in the expected output is a per-backend counter, so each \connect must land on

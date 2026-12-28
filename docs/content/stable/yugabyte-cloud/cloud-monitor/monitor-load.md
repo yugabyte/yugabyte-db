@@ -4,8 +4,6 @@ headerTitle: Cluster Load
 linkTitle: Cluster Load
 description: Detect anomalies in cluster performance.
 headcontent: Discover whether the system was overloaded, and why
-tags:
-  feature: tech-preview
 menu:
   stable_yugabyte-cloud:
     identifier: monitor-load
@@ -23,13 +21,7 @@ The dashboard shows the status of your cluster at a glance:
 
 Load monitoring is only available for clusters running YugabyteDB v2024.2.7 and later.
 
-{{< note title="Tech Preview" >}}
-
-Load monitoring is currently in Tech Preview. To try the feature, contact {{% support-cloud %}}.
-
-{{< /note >}}
-
-To view cluster load, navigate to the cluster **Performance** tab and choose **Cluster Load**. You can choose between **Overall Load** and **Load by Database**.
+To view cluster load, navigate to the cluster **Monitoring** tab and choose **Cluster Load**. You can choose between **Overall Load** and **Load by Database**.
 
 ![Cluster Load](/images/yb-cloud/monitor-load.png)
 

@@ -158,39 +158,46 @@ public class SupportBundleV2ManifestMerger {
       }
     }
 
-    // The remaining groups are small, universally useful diagnostics rather than a choice the
-    // caller
-    // makes per bundle, so every enabled member is collected regardless of what was requested.
-    for (String name : group(spec.getNodeComponents(), BASH_GROUP)) {
-      if (isEnabled(spec, name)) {
-        createSpec.addBashComponentSpecsItem(
-            SupportBundleV2ManifestSpecBuilder.buildBashComponentSpec(
-                spec, name, requireConfig(spec, name)));
-        componentTypes.add(SupportBundleComponentType.BashComponent.toString());
+    // Each script group comes only with its request flag, whatever components names; the
+    // manifest's enabled flags still pick the members.
+    if (isOn(createSpec.getCustomBashScriptsEnabled())) {
+      for (String name : group(spec.getNodeComponents(), BASH_GROUP)) {
+        if (isEnabled(spec, name)) {
+          createSpec.addBashComponentSpecsItem(
+              SupportBundleV2ManifestSpecBuilder.buildBashComponentSpec(
+                  spec, name, requireConfig(spec, name)));
+          componentTypes.add(SupportBundleComponentType.BashComponent.toString());
+        }
       }
     }
-    for (String name : group(spec.getNodeComponents(), YSQL_GROUP)) {
-      if (isEnabled(spec, name)) {
-        createSpec.addYsqlComponentSpecsItem(
-            SupportBundleV2ManifestSpecBuilder.buildYsqlComponentSpec(
-                spec, name, requireConfig(spec, name)));
-        componentTypes.add(SupportBundleComponentType.YSQLComponent.toString());
+    if (isOn(createSpec.getCustomYsqlQueriesEnabled())) {
+      for (String name : group(spec.getNodeComponents(), YSQL_GROUP)) {
+        if (isEnabled(spec, name)) {
+          createSpec.addYsqlComponentSpecsItem(
+              SupportBundleV2ManifestSpecBuilder.buildYsqlComponentSpec(
+                  spec, name, requireConfig(spec, name)));
+          componentTypes.add(SupportBundleComponentType.YSQLComponent.toString());
+        }
       }
     }
-    for (String name : group(spec.getNodeComponents(), YCQL_GROUP)) {
-      if (isEnabled(spec, name)) {
-        createSpec.addYcqlComponentSpecsItem(
-            SupportBundleV2ManifestSpecBuilder.buildYcqlComponentSpec(
-                spec, name, requireConfig(spec, name)));
-        componentTypes.add(SupportBundleComponentType.YCQLComponent.toString());
+    if (isOn(createSpec.getCustomYcqlQueriesEnabled())) {
+      for (String name : group(spec.getNodeComponents(), YCQL_GROUP)) {
+        if (isEnabled(spec, name)) {
+          createSpec.addYcqlComponentSpecsItem(
+              SupportBundleV2ManifestSpecBuilder.buildYcqlComponentSpec(
+                  spec, name, requireConfig(spec, name)));
+          componentTypes.add(SupportBundleComponentType.YCQLComponent.toString());
+        }
       }
     }
-    for (String name : group(spec.getNodeComponents(), YB_ADMIN_GROUP)) {
-      if (isEnabled(spec, name)) {
-        createSpec.addYbAdminComponentSpecsItem(
-            SupportBundleV2ManifestSpecBuilder.buildYbAdminComponentSpec(
-                spec, name, requireConfig(spec, name)));
-        componentTypes.add(SupportBundleComponentType.YbAdminComponent.toString());
+    if (isOn(createSpec.getYbadminCommandsEnabled())) {
+      for (String name : group(spec.getNodeComponents(), YB_ADMIN_GROUP)) {
+        if (isEnabled(spec, name)) {
+          createSpec.addYbAdminComponentSpecsItem(
+              SupportBundleV2ManifestSpecBuilder.buildYbAdminComponentSpec(
+                  spec, name, requireConfig(spec, name)));
+          componentTypes.add(SupportBundleComponentType.YbAdminComponent.toString());
+        }
       }
     }
 
@@ -534,6 +541,11 @@ public class SupportBundleV2ManifestMerger {
           "component '%s' is listed under spec but has no componentConfigs entry", componentName);
     }
     return componentCfg;
+  }
+
+  /** The script-group flags default to off, so only an explicit true turns one on. */
+  private static boolean isOn(Boolean flag) {
+    return Boolean.TRUE.equals(flag);
   }
 
   /** An absent {@code componentConfigs} entry counts as enabled, matching the CLI. */

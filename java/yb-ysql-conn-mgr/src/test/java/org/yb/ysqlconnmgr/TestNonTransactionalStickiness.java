@@ -47,7 +47,7 @@ public class TestNonTransactionalStickiness extends BaseYsqlConnMgr {
   private static final String ORIGIN_USER = "nontxn_origin_user";
   private static final String ORIGIN_USER_PASSWORD = "pwd";
   private static final String ORIGIN_FUNCTIONS =
-      "pg_replication_origin_session_setup(text), "
+      "pg_replication_origin_session_setup(text, integer), "
       + "yb_replication_origin_session_setup_shared(text), "
       + "pg_replication_origin_session_is_setup()";
 
@@ -116,6 +116,20 @@ public class TestNonTransactionalStickiness extends BaseYsqlConnMgr {
       boolean hasState(Statement stmt) throws Exception {
         try {
           stmt.executeQuery("SELECT lastval()").close();
+          return true;
+        } catch (SQLException e) {
+          assertTrue(e.getMessage(), e.getMessage().contains("not yet defined"));
+          return false;
+        }
+      }
+    },
+    // setval defines currval but not lastval, so this checks currval.
+    SESSION_SEQUENCE_SETVAL("SELECT setval('" + SEQUENCE + "', 42)",
+        "PERFORM setval('" + SEQUENCE + "', 42)") {
+      @Override
+      boolean hasState(Statement stmt) throws Exception {
+        try {
+          stmt.executeQuery("SELECT currval('" + SEQUENCE + "')").close();
           return true;
         } catch (SQLException e) {
           assertTrue(e.getMessage(), e.getMessage().contains("not yet defined"));

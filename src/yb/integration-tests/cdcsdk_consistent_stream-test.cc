@@ -1535,5 +1535,179 @@ TEST_F(CDCSDKConsistentStreamTest, TestPartialTxnResumeWithOutOfOrderApply) {
   ASSERT_EQ(rest.record_count[1], 18);
 }
 
+// While a write waits to commit, GetChanges waits for it in PeerMessageQueue. The wait must not
+// poll queue_lock_ in a tight loop: the commit path needs the same lock, and starving it costs the
+// leader its lease. Once the write commits, GetChanges must return the records already committed
+// instead of an empty "try again" response.
+TEST_F(CDCSDKConsistentStreamTest, TestGetChangesDoesNotSpinAndMakesProgressOnPendingCommit) {
+  // A 1 ms poll allows about 1000 reads per second; a tight loop does orders of magnitude more.
+  constexpr int64_t kMaxCommitIndexReadsPerSecond = 5000;
+
+  auto tablets = ASSERT_RESULT(SetUpWithOneTablet(1, 1, false));
+  const auto& tablet_id = tablets[0].tablet_id();
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStream());
+  ASSERT_OK(WriteRows(0, 1, &test_cluster_));
+
+  // Hold the commit of the next write after it is majority replicated.
+  CountDownLatch commit_held(1), release_commit(1);
+  std::atomic<bool> hold_commit{true};
+  std::atomic<int64_t> commit_index_reads{0};
+  SyncPointScope sync_point;
+  sync_point->SetCallBack("RaftConsensus::UpdateMajorityReplicated::Start", [&](void* arg) {
+    if (*static_cast<TabletId*>(arg) == tablet_id && hold_commit.exchange(false)) {
+      commit_held.CountDown();
+      release_commit.WaitFor(MonoDelta::FromSeconds(60));
+    }
+  });
+  sync_point->SetCallBack(
+      "PeerMessageQueue::GetCommittedAndMajorityReplicatedIndex", [&](void* arg) {
+        if (*static_cast<TabletId*>(arg) == tablet_id) {
+          ++commit_index_reads;
+        }
+      });
+  sync_point->EnableProcessing();
+
+  GetChangesResponsePB change_resp;
+  TestThreadHolder thread_holder;
+
+  auto release_on_exit = ScopeExit([&] { release_commit.CountDown(); });
+  thread_holder.AddThreadFunctor([this] { ASSERT_OK(WriteRows(1, 2, &test_cluster_)); });
+  ASSERT_TRUE(commit_held.WaitFor(MonoDelta::FromSeconds(30)));
+
+  thread_holder.AddThreadFunctor(
+      [&] { change_resp = ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets)); });
+  ASSERT_OK(WaitFor(
+      [&] { return commit_index_reads > 0; }, MonoDelta::FromSeconds(30),
+      "GetChanges reads the commit index"));
+
+  // GetChanges cannot finish while the write is held, so it spends this second waiting for it.
+  const int64_t reads_before = commit_index_reads;
+  SleepFor(MonoDelta::FromSeconds(1));
+  ASSERT_LT(commit_index_reads - reads_before, kMaxCommitIndexReadsPerSecond);
+
+  release_commit.CountDown();
+  thread_holder.JoinAll();
+
+  int record_count[8] = {};
+  for (const auto& record : change_resp.cdc_sdk_proto_records()) {
+    UpdateRecordCount(record, record_count);
+  }
+  // Only the first row: the held write committed after the response's safe time was computed.
+  ASSERT_EQ(record_count[1], 1);
+
+  // The held write comes in the next GetChanges call.
+  change_resp = ASSERT_RESULT(GetChangesFromCDC(
+      stream_id, tablets, &change_resp.cdc_sdk_checkpoint(), 0, change_resp.safe_hybrid_time(),
+      change_resp.wal_segment_index()));
+  std::fill(std::begin(record_count), std::end(record_count), 0);
+  for (const auto& record : change_resp.cdc_sdk_proto_records()) {
+    UpdateRecordCount(record, record_count);
+  }
+  ASSERT_EQ(record_count[1], 1);
+}
+
+// A WAL segment can roll over before its last op commits. GetChanges reading that closed segment
+// waits for the op to commit, and that wait must not poll queue_lock_ in a tight loop either.
+TEST_F(CDCSDKConsistentStreamTest, TestGetChangesDoesNotSpinOnClosedSegmentPendingCommit) {
+  // A 1 ms poll allows about 1000 reads per second; a tight loop does orders of magnitude more.
+  constexpr int64_t kMaxCommitIndexReadsPerSecond = 5000;
+
+  auto tablets = ASSERT_RESULT(SetUpWithOneTablet(1, 1, false));
+  const auto& tablet_id = tablets[0].tablet_id();
+  auto leader_peer = ASSERT_RESULT(GetLeaderPeerForTablet(test_cluster(), tablet_id));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStream());
+  ASSERT_OK(WriteRows(0, 1, &test_cluster_));
+
+  // Hold the commit of the next write after it is majority replicated.
+  CountDownLatch commit_held(1), release_commit(1);
+  std::atomic<bool> hold_commit{true};
+  std::atomic<int64_t> commit_index_reads{0};
+  SyncPointScope sync_point;
+  sync_point->SetCallBack("RaftConsensus::UpdateMajorityReplicated::Start", [&](void* arg) {
+    if (*static_cast<TabletId*>(arg) == tablet_id && hold_commit.exchange(false)) {
+      commit_held.CountDown();
+      release_commit.WaitFor(MonoDelta::FromSeconds(60));
+    }
+  });
+  sync_point->SetCallBack(
+      "PeerMessageQueue::GetCommittedAndMajorityReplicatedIndex", [&](void* arg) {
+        if (*static_cast<TabletId*>(arg) == tablet_id) {
+          ++commit_index_reads;
+        }
+      });
+  sync_point->EnableProcessing();
+
+  GetAllPendingChangesResponse changes;
+  TestThreadHolder thread_holder;
+
+  auto release_on_exit = ScopeExit([&] { release_commit.CountDown(); });
+  thread_holder.AddThreadFunctor([this] { ASSERT_OK(WriteRows(1, 2, &test_cluster_)); });
+  ASSERT_TRUE(commit_held.WaitFor(MonoDelta::FromSeconds(30)));
+
+  // The closed segment now ends with the held write, which is not committed.
+  ASSERT_OK(leader_peer->log()->AllocateSegmentAndRollOver());
+
+  thread_holder.AddThreadFunctor([&] {
+    changes = GetAllPendingChangesFromCdc(
+        stream_id, tablets, /* cp = */ nullptr, /* tablet_idx = */ 0,
+        /* safe_hybrid_time = */ -1, /* wal_segment_index = */ 0,
+        /* expected_records_count = */ 6);
+  });
+  ASSERT_OK(WaitFor(
+      [&] { return commit_index_reads > 0; }, MonoDelta::FromSeconds(30),
+      "GetChanges reads the commit index"));
+
+  // GetChanges cannot read the closed segment while the write is held, so it spends this second
+  // waiting for it.
+  const int64_t reads_before = commit_index_reads;
+  SleepFor(MonoDelta::FromSeconds(1));
+  ASSERT_LT(commit_index_reads - reads_before, kMaxCommitIndexReadsPerSecond);
+
+  release_commit.CountDown();
+  thread_holder.JoinAll();
+
+  // Both rows arrive once the held write commits.
+  ASSERT_EQ(changes.record_count[1], 2);
+}
+
+// Under heavy writes, new ops keep committing while GetChanges reads the WAL in batches. The read
+// must stop at the ops its safe time can cover instead of chasing new commits until the deadline,
+// which would return an empty response.
+TEST_F(CDCSDKConsistentStreamTest, TestGetChangesDoesNotChaseNewCommits) {
+  constexpr int kNumRows = 10;
+
+  auto tablets = ASSERT_RESULT(SetUpWithOneTablet(1, 1, false));
+  const auto& tablet_id = tablets[0].tablet_id();
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStream());
+  ASSERT_OK(WriteRows(0, kNumRows, &test_cluster_));
+
+  // Read one op per batch, so that the read takes many passes.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_consensus_max_batch_size_bytes) = 1;
+
+  // Commit a new row every time GetChanges reads the commit index.
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  std::atomic<bool> write_on_read{true};
+  int next_row = kNumRows;
+  SyncPointScope sync_point;
+  sync_point->SetCallBack(
+      "PeerMessageQueue::GetCommittedAndMajorityReplicatedIndex", [&](void* arg) {
+        if (*static_cast<TabletId*>(arg) == tablet_id && write_on_read) {
+          ASSERT_OK(WriteRowsWithConn(next_row, next_row + 1, &test_cluster_, &conn));
+          ++next_row;
+        }
+      });
+  sync_point->EnableProcessing();
+
+  auto change_resp = ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets));
+  write_on_read = false;
+
+  int record_count[8] = {};
+  for (const auto& record : change_resp.cdc_sdk_proto_records()) {
+    UpdateRecordCount(record, record_count);
+  }
+  // Rows written during the call commit after its safe time, so only the earlier rows ship.
+  ASSERT_EQ(record_count[1], kNumRows);
+}
+
 }  // namespace cdc
 }  // namespace yb

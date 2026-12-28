@@ -251,7 +251,7 @@ class PackedRowData {
 
   Status ProcessPackedRow(
       Slice internal_key, size_t doc_key_size, Slice full_value, size_t control_fields_size,
-      const ValueControlFields& control_fields, Slice intent_doc_ht,
+      const ValueControlFields& control_fields,
       const EncodedDocHybridTime& encoded_row_doc_ht, size_t new_doc_key_serial,
       RepackAllowed repack_allowed) {
     VLOG_WITH_FUNC(4)
@@ -271,7 +271,6 @@ class PackedRowData {
     // replaces the CDR stamp among them (ProcessLivenessColumn). They are kept decoded and encoded
     // only when the packer is created, so replacing a field does not depend on the encoding.
     row_control_fields_ = control_fields;
-    row_intent_doc_ht_.Assign(intent_doc_ht);
     row_cdr_doc_ht_ = encoded_row_doc_ht;
     encoded_doc_ht_ = encoded_row_doc_ht;
     repack_allowed_ = repack_allowed;
@@ -304,7 +303,6 @@ class PackedRowData {
     // to move onto the packed row or it will be lost at the first compaction.
     row_control_fields_ = {};
     row_control_fields_.cdr_metadata = liveness_control_fields.cdr_metadata;
-    row_intent_doc_ht_.Reset();
     row_cdr_doc_ht_ = encoded_doc_ht;
     encoded_doc_ht_ = encoded_doc_ht;
     old_value_slice_ = Slice();
@@ -416,20 +414,9 @@ class PackedRowData {
       new_packing_.packed_row_version = old_packing_.packed_row_version;
     }
     RETURN_NOT_OK(InitPacker());
-    switch (*old_packing_.packed_row_version) {
-      case dockv::PackedRowVersion::kV1:
-        CreateOldRowDecoderHelper<dockv::PackedRowDecoderV1>();
-        return Status::OK();
-      case dockv::PackedRowVersion::kV2:
-        CreateOldRowDecoderHelper<dockv::PackedRowDecoderV2>();
-        return Status::OK();
-    }
-    return dockv::UnexpectedPackedRowVersionStatus(*old_packing_.packed_row_version);
-  }
-
-  template <class Decoder>
-  void CreateOldRowDecoderHelper() {
-    old_row_decoder_.emplace<Decoder>(*old_packing_.schema_packing, old_value_slice_.data());
+    old_row_decoder_ = dockv::MakePackedRowDecoder(
+        *old_packing_.packed_row_version, *old_packing_.schema_packing, old_value_slice_.data());
+    return Status::OK();
   }
 
   Status InitPacker() {
@@ -445,8 +432,7 @@ class PackedRowData {
         packed_row_version = dockv::PackedRowVersion::kV1;
       }
       control_fields_buffer_.clear();
-      row_control_fields_.AppendEncodedWithIntentDocHt(
-          row_intent_doc_ht_.AsSlice(), &control_fields_buffer_);
+      row_control_fields_.AppendEncoded(&control_fields_buffer_);
       switch (packed_row_version) {
         case dockv::PackedRowVersion::kV1:
           InitPackerHelper<dockv::RowPackerV1>();
@@ -610,7 +596,6 @@ class PackedRowData {
   SchemaPackingProvider* schema_packing_provider_; // Owned externally.
 
   ValueControlFields row_control_fields_;
-  EncodedDocHybridTime row_intent_doc_ht_;
   EncodedDocHybridTime row_cdr_doc_ht_;
   size_t doc_key_serial_ = std::numeric_limits<size_t>::max();
   KeyBuffer key_;
@@ -717,6 +702,12 @@ class VectorMetadataFilter {
         << "value: " << value.ToDebugHexString() << ", "
         << "decision: " << decision;
     return decision;
+  }
+
+  // See DocVectorMetadataIteratorProvider::ShouldKeepTableTombstone.
+  bool ShouldKeepTableTombstone(Slice table_key_prefix, HybridTime hybrid_time) const {
+    return iterator_provider_ &&
+           iterator_provider_->ShouldKeepTableTombstone(table_key_prefix, hybrid_time);
   }
 
  private:
@@ -1045,6 +1036,17 @@ class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed
   // leaving only the coprefix end.
   Result<bool> IsTableTombstone(Slice value) const {
     return sub_key_ends_.size() == 1 && VERIFY_RESULT(dockv::Value::IsTombstoned(value));
+  }
+
+  // Whether the tombstone with the key is a table tombstone of a colocated table which must be
+  // kept, see DocVectorMetadataIteratorProvider::ShouldKeepTableTombstone.
+  Result<bool> ShouldKeepTableTombstone(
+      Slice key, dockv::KeyEntryType key_type, const EncodedDocHybridTime& doc_ht) const {
+    if (key_type != dockv::KeyEntryType::kColocationId || sub_key_ends_.size() != 1) {
+      return false;
+    }
+    return vector_metadata_filter_->ShouldKeepTableTombstone(
+        key.Prefix(sub_key_ends_[0]), VERIFY_RESULT(doc_ht.Decode()).hybrid_time());
   }
 
   // An xCluster target gets an index's backfill rows before it runs the CREATE INDEX, so they
@@ -1579,8 +1581,12 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
   // merge did not happen -- e.g. packing is disabled via gflags so can_start_packing() is false,
   // or repack is not allowed for this row -- dropping the tombstone would resurrect the
   // pre-delete column value. Keep it; a later compaction that performs the merge collects it.
+  //
+  // Exception: a table tombstone that a vector index of the table still needs, see
+  // DocVectorMetadataIteratorProvider::ShouldKeepTableTombstone.
   bool keeping_unmerged_column_tombstone = false;
-  if (value_type == dockv::ValueEntryType::kTombstone && !CanHaveOtherDataBefore(encoded_doc_ht)) {
+  if (value_type == dockv::ValueEntryType::kTombstone && !CanHaveOtherDataBefore(encoded_doc_ht) &&
+      !VERIFY_RESULT(ShouldKeepTableTombstone(key, key_type, encoded_doc_ht))) {
     if (!packed_row_.active()) {
       DVLOG_WITH_FUNC(4) << "Skipping due to Tombstoned value and no data before";
       return Status::OK();
@@ -1659,20 +1665,19 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
     new_value_buffer_.Append(value_slice);
     new_value = new_value_buffer_.AsSlice();
     within_merge_block_ = false;
-  } else if (IsPackedRow(value_type)) {
-    return packed_row_.ProcessPackedRow(
-        internal_key, sub_key_ends_.back(), value, value_slice.data() - value.data(),
-        control_fields, intent_doc_ht, encoded_doc_ht, doc_key_serial_,
-        RepackAllowed(encoded_doc_ht > encoded_repack_min_ht_));
-  } else if (!intent_doc_ht.empty()) {
-    // Cleanup intent doc hybrid time when we don't need it anymore.
-    // See https://github.com/yugabyte/yugabyte-db/issues/4535 for details.
-    new_value_buffer_.Clear();
-
-    // We are reusing the existing encoded value without decoding/encoding it.
-    control_fields.AppendEncoded(&new_value_buffer_);
-    new_value_buffer_.Append(value_slice);
-    new_value = new_value_buffer_.AsSlice();
+  } else {
+    if (!intent_doc_ht.empty()) {
+      // Cleanup intent doc hybrid time when we don't need it anymore, packed rows included.
+      // See https://github.com/yugabyte/yugabyte-db/issues/4535 for details.
+      // Applying a transaction puts the intent doc hybrid time at the start of the value.
+      new_value = Slice(intent_doc_ht.end(), value.end());
+    }
+    if (IsPackedRow(value_type)) {
+      return packed_row_.ProcessPackedRow(
+          internal_key, sub_key_ends_.back(), new_value, new_value.size() - value_slice.size(),
+          control_fields, encoded_doc_ht, doc_key_serial_,
+          RepackAllowed(encoded_doc_ht > encoded_repack_min_ht_));
+    }
   }
 
   // Counted here rather than at the decision above because the TTL-expiry branch drops the entry

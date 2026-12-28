@@ -6,4 +6,92 @@ SET pgaudit.log_parameter = ON;
 -- of the current system is such that logging is disable. We test that corner case here.
 SET pgaudit.log = 'NONE';
 SET pgaudit.log = 'ALL';
-NOTICE:  AUDIT: SESSION,1,1,MISC,SET,,,SET pgaudit.log = 'ALL';,<none>
+NOTICE:  AUDIT: SESSION,1,1,MISC,SET,,,SET pgaudit.log = 'ALL',<none>
+-- Test that FK checks made by the RI fast path are not logged against the
+-- statement, and that a deferred check at a top-level COMMIT, which runs with
+-- the stack empty, does not fail.  YB tables look the key up in DocDB instead
+-- of taking the fast path (see yb.port.pgaudit), so this uses temp tables.
+-- pgaudit.log_relation stays off: it would log the temp schema, whose name
+-- includes the tserver UUID.
+CREATE TEMP TABLE ri_tmp_pk (id int PRIMARY KEY);
+NOTICE:  AUDIT: SESSION,2,1,DDL,CREATE TABLE,,,CREATE TEMP TABLE ri_tmp_pk (id int PRIMARY KEY),<none>
+CREATE TEMP TABLE ri_tmp_fk (id int REFERENCES ri_tmp_pk (id) DEFERRABLE);
+NOTICE:  AUDIT: SESSION,3,1,DDL,CREATE TABLE,,,CREATE TEMP TABLE ri_tmp_fk (id int REFERENCES ri_tmp_pk (id) DEFERRABLE),<none>
+INSERT INTO ri_tmp_pk VALUES (1), (2);
+NOTICE:  AUDIT: SESSION,4,1,WRITE,INSERT,,,"INSERT INTO ri_tmp_pk VALUES (1), (2)",<none>
+CREATE PROCEDURE ri_tmp_proc() LANGUAGE plpgsql AS $$
+BEGIN
+	SET CONSTRAINTS ALL DEFERRED;
+	INSERT INTO ri_tmp_fk VALUES (1);
+	COMMIT;
+END $$;
+NOTICE:  AUDIT: SESSION,5,1,DDL,CREATE PROCEDURE,,,"CREATE PROCEDURE ri_tmp_proc() LANGUAGE plpgsql AS $$
+BEGIN
+	SET CONSTRAINTS ALL DEFERRED;
+	INSERT INTO ri_tmp_fk VALUES (1);
+	COMMIT;
+END $$",<none>
+-- With pgaudit.log_rows off, then on: log_rows saves the statement's range
+-- table to read after the statement finishes.
+SET pgaudit.log_rows = OFF;
+NOTICE:  AUDIT: SESSION,6,1,MISC,SET,,,SET pgaudit.log_rows = OFF,<none>
+INSERT INTO ri_tmp_fk VALUES (1);
+NOTICE:  AUDIT: SESSION,7,1,WRITE,INSERT,,,INSERT INTO ri_tmp_fk VALUES (1),<none>
+BEGIN;
+NOTICE:  AUDIT: SESSION,8,1,MISC,BEGIN,,,BEGIN,<none>
+SET CONSTRAINTS ALL DEFERRED;
+NOTICE:  AUDIT: SESSION,9,1,MISC,SET CONSTRAINTS,,,SET CONSTRAINTS ALL DEFERRED,<none>
+INSERT INTO ri_tmp_fk VALUES (2);
+NOTICE:  AUDIT: SESSION,10,1,WRITE,INSERT,,,INSERT INTO ri_tmp_fk VALUES (2),<none>
+COMMIT;
+NOTICE:  AUDIT: SESSION,11,1,MISC,COMMIT,,,COMMIT,<none>
+BEGIN;
+NOTICE:  AUDIT: SESSION,12,1,MISC,BEGIN,,,BEGIN,<none>
+SET CONSTRAINTS ALL DEFERRED;
+NOTICE:  AUDIT: SESSION,13,1,MISC,SET CONSTRAINTS,,,SET CONSTRAINTS ALL DEFERRED,<none>
+INSERT INTO ri_tmp_fk VALUES (1);
+NOTICE:  AUDIT: SESSION,14,1,WRITE,INSERT,,,INSERT INTO ri_tmp_fk VALUES (1),<none>
+SET CONSTRAINTS ALL IMMEDIATE;
+NOTICE:  AUDIT: SESSION,15,1,MISC,SET CONSTRAINTS,,,SET CONSTRAINTS ALL IMMEDIATE,<none>
+COMMIT;
+NOTICE:  AUDIT: SESSION,16,1,MISC,COMMIT,,,COMMIT,<none>
+CALL ri_tmp_proc();
+NOTICE:  AUDIT: SESSION,17,1,FUNCTION,EXECUTE,FUNCTION,public.ri_tmp_proc,CALL ri_tmp_proc(),<none>
+NOTICE:  AUDIT: SESSION,17,2,MISC,SET CONSTRAINTS,,,SET CONSTRAINTS ALL DEFERRED,<none>
+NOTICE:  AUDIT: SESSION,17,3,WRITE,INSERT,,,INSERT INTO ri_tmp_fk VALUES (1),<none>
+NOTICE:  AUDIT: SESSION,17,4,MISC,CALL,,,CALL ri_tmp_proc(),<none>
+SET pgaudit.log_rows = ON;
+NOTICE:  AUDIT: SESSION,18,1,MISC,SET,,,SET pgaudit.log_rows = ON,<none>,0
+INSERT INTO ri_tmp_fk VALUES (1);
+NOTICE:  AUDIT: SESSION,19,1,WRITE,INSERT,,,INSERT INTO ri_tmp_fk VALUES (1),<none>,1
+BEGIN;
+NOTICE:  AUDIT: SESSION,20,1,MISC,BEGIN,,,BEGIN,<none>,0
+SET CONSTRAINTS ALL DEFERRED;
+NOTICE:  AUDIT: SESSION,21,1,MISC,SET CONSTRAINTS,,,SET CONSTRAINTS ALL DEFERRED,<none>,0
+INSERT INTO ri_tmp_fk VALUES (2);
+NOTICE:  AUDIT: SESSION,22,1,WRITE,INSERT,,,INSERT INTO ri_tmp_fk VALUES (2),<none>,1
+COMMIT;
+NOTICE:  AUDIT: SESSION,23,1,MISC,COMMIT,,,COMMIT,<none>,0
+BEGIN;
+NOTICE:  AUDIT: SESSION,24,1,MISC,BEGIN,,,BEGIN,<none>,0
+SET CONSTRAINTS ALL DEFERRED;
+NOTICE:  AUDIT: SESSION,25,1,MISC,SET CONSTRAINTS,,,SET CONSTRAINTS ALL DEFERRED,<none>,0
+INSERT INTO ri_tmp_fk VALUES (1);
+NOTICE:  AUDIT: SESSION,26,1,WRITE,INSERT,,,INSERT INTO ri_tmp_fk VALUES (1),<none>,1
+SET CONSTRAINTS ALL IMMEDIATE;
+NOTICE:  AUDIT: SESSION,27,1,MISC,SET CONSTRAINTS,,,SET CONSTRAINTS ALL IMMEDIATE,<none>,0
+COMMIT;
+NOTICE:  AUDIT: SESSION,28,1,MISC,COMMIT,,,COMMIT,<none>,0
+CALL ri_tmp_proc();
+NOTICE:  AUDIT: SESSION,29,1,FUNCTION,EXECUTE,FUNCTION,public.ri_tmp_proc,CALL ri_tmp_proc(),<none>,0
+NOTICE:  AUDIT: SESSION,29,2,MISC,SET CONSTRAINTS,,,SET CONSTRAINTS ALL DEFERRED,<none>,0
+NOTICE:  AUDIT: SESSION,29,3,WRITE,INSERT,,,INSERT INTO ri_tmp_fk VALUES (1),<none>,1
+NOTICE:  AUDIT: SESSION,29,4,MISC,CALL,,,CALL ri_tmp_proc(),<none>,0
+SET pgaudit.log_rows = OFF;
+NOTICE:  AUDIT: SESSION,30,1,MISC,SET,,,SET pgaudit.log_rows = OFF,<none>
+DROP PROCEDURE ri_tmp_proc();
+NOTICE:  AUDIT: SESSION,31,1,DDL,DROP PROCEDURE,,,DROP PROCEDURE ri_tmp_proc(),<none>
+DROP TABLE ri_tmp_fk;
+NOTICE:  AUDIT: SESSION,32,1,DDL,DROP TABLE,,,DROP TABLE ri_tmp_fk,<none>
+DROP TABLE ri_tmp_pk;
+NOTICE:  AUDIT: SESSION,33,1,DDL,DROP TABLE,,,DROP TABLE ri_tmp_pk,<none>

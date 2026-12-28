@@ -7,6 +7,9 @@ export const DEFAULT_RELEASE_NOTES_URL = 'https://docs.yugabyte.com/preview/rele
 export const NEW_EXPERIENCE_DOCS_URL =
   'https://docs.yugabyte.com/stable/yugabyte-platform/yba-overview/#new-experience';
 
+export const ENABLE_NEW_EXPERIENCE_DOCS_URL =
+  'https://docs.yugabyte.com/stable/yugabyte-platform/yba-overview/#enable-the-new-experience';
+
 export const ModalBody = styled(Box)(() => ({
   display: 'flex',
   flexDirection: 'column',

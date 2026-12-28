@@ -25,86 +25,89 @@ SET yb_bnl_batch_size to 1;
 \set Q1 '/*+ IndexScan(t1) NestLoop(t2 t1) Leading((t2 t1)) */'
 \set query ':explain :Q1 SELECT * FROM nulltest t1 JOIN nulltest2 t2 ON t1.a = t2.x;'
 :query
-DEBUG:  rehashing catalog cache id 13 for pg_opclass; 65 tups, 32 buckets
 DEBUG:  skipping a scan due to unsatisfiable condition
-                                 QUERY PLAN                                 
-----------------------------------------------------------------------------
- Nested Loop (actual rows=0 loops=1)
-   ->  Seq Scan on nulltest2 t2 (actual rows=1 loops=1)
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Nested Loop (actual rows=0.00 loops=1)
+   ->  Seq Scan on nulltest2 t2 (actual rows=1.00 loops=1)
          Storage Table Read Requests: 1
          Storage Table Read Ops: 3
          Storage Table Rows Scanned: 1
-   ->  Index Scan using i_nulltest_a on nulltest t1 (actual rows=0 loops=1)
+   ->  Index Scan using i_nulltest_a on nulltest t1 (actual rows=0.00 loops=1)
          Index Cond: (a = t2.x)
 (7 rows)
 
 \set query ':explain :Q1 SELECT * FROM nulltest t1 JOIN nulltest2 t2 ON t1.a <= t2.x;'
 :query
-                         QUERY PLAN                          
--------------------------------------------------------------
- Nested Loop (actual rows=0 loops=1)
+DEBUG:  rehashing catalog cache id 13 for pg_opclass; 65 tups, 32 buckets
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Nested Loop (actual rows=0.00 loops=1)
    Join Filter: (t1.a <= t2.x)
    Rows Removed by Join Filter: 4
-   ->  Seq Scan on nulltest2 t2 (actual rows=1 loops=1)
+   ->  Seq Scan on nulltest2 t2 (actual rows=1.00 loops=1)
          Storage Table Read Requests: 1
          Storage Table Read Ops: 3
          Storage Table Rows Scanned: 1
-   ->  Materialize (actual rows=4 loops=1)
-         ->  Seq Scan on nulltest t1 (actual rows=4 loops=1)
+   ->  Materialize (actual rows=4.00 loops=1)
+         ->  Seq Scan on nulltest t1 (actual rows=4.00 loops=1)
+               Disabled: true
                Storage Table Read Requests: 1
                Storage Table Read Ops: 3
                Storage Table Rows Scanned: 4
-(12 rows)
+(13 rows)
 
 \set query ':explain :Q1 SELECT * FROM nulltest t1 JOIN nulltest2 t2 ON t1.a BETWEEN t2.x AND t2.x + 2;'
 :query
-                         QUERY PLAN                          
--------------------------------------------------------------
- Nested Loop (actual rows=0 loops=1)
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Nested Loop (actual rows=0.00 loops=1)
    Join Filter: ((t1.a >= t2.x) AND (t1.a <= (t2.x + 2)))
    Rows Removed by Join Filter: 4
-   ->  Seq Scan on nulltest2 t2 (actual rows=1 loops=1)
+   ->  Seq Scan on nulltest2 t2 (actual rows=1.00 loops=1)
          Storage Table Read Requests: 1
          Storage Table Read Ops: 3
          Storage Table Rows Scanned: 1
-   ->  Materialize (actual rows=4 loops=1)
-         ->  Seq Scan on nulltest t1 (actual rows=4 loops=1)
+   ->  Materialize (actual rows=4.00 loops=1)
+         ->  Seq Scan on nulltest t1 (actual rows=4.00 loops=1)
+               Disabled: true
                Storage Table Read Requests: 1
                Storage Table Read Ops: 3
                Storage Table Rows Scanned: 4
-(12 rows)
+(13 rows)
 
 \set query ':explain :Q1 SELECT * FROM nulltest t1 JOIN nulltest2 t2 ON (t1.a, t1.b) = (t2.x, t2.y);'
 :query
 DEBUG:  skipping a scan due to unsatisfiable condition
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Nested Loop (actual rows=0 loops=1)
-   ->  Seq Scan on nulltest2 t2 (actual rows=1 loops=1)
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Nested Loop (actual rows=0.00 loops=1)
+   ->  Seq Scan on nulltest2 t2 (actual rows=1.00 loops=1)
          Storage Table Read Requests: 1
          Storage Table Read Ops: 3
          Storage Table Rows Scanned: 1
-   ->  Index Scan using i_nulltest_ba on nulltest t1 (actual rows=0 loops=1)
+   ->  Index Scan using i_nulltest_ba on nulltest t1 (actual rows=0.00 loops=1)
          Index Cond: ((b = t2.y) AND (a = t2.x))
 (7 rows)
 
 \set query ':explain :Q1 SELECT * FROM nulltest t1 JOIN nulltest2 t2 ON (t1.a, t1.b) <= (t2.x, t2.y);'
 :query
-                         QUERY PLAN                          
--------------------------------------------------------------
- Nested Loop (actual rows=0 loops=1)
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Nested Loop (actual rows=0.00 loops=1)
    Join Filter: (ROW(t1.a, t1.b) <= ROW(t2.x, t2.y))
    Rows Removed by Join Filter: 4
-   ->  Seq Scan on nulltest2 t2 (actual rows=1 loops=1)
+   ->  Seq Scan on nulltest2 t2 (actual rows=1.00 loops=1)
          Storage Table Read Requests: 1
          Storage Table Read Ops: 3
          Storage Table Rows Scanned: 1
-   ->  Materialize (actual rows=4 loops=1)
-         ->  Seq Scan on nulltest t1 (actual rows=4 loops=1)
+   ->  Materialize (actual rows=4.00 loops=1)
+         ->  Seq Scan on nulltest t1 (actual rows=4.00 loops=1)
+               Disabled: true
                Storage Table Read Requests: 1
                Storage Table Read Ops: 3
                Storage Table Rows Scanned: 4
-(12 rows)
+(13 rows)
 
 \set Q1 '/*+ IndexScan(t1) */'
 \set Q2 '/*+ IndexScan(t1 i_nulltest_ba) */'
@@ -113,15 +116,16 @@ DEBUG:  skipping a scan due to unsatisfiable condition
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, DIST ON, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t1) */ SELECT * FROM nulltest t1 WHERE (a, b) <= (null, 1);
-                   QUERY PLAN                    
--------------------------------------------------
- Seq Scan on nulltest t1 (actual rows=0 loops=1)
+                     QUERY PLAN                     
+----------------------------------------------------
+ Seq Scan on nulltest t1 (actual rows=0.00 loops=1)
+   Disabled: true
    Filter: (ROW(a, b) <= ROW(NULL::integer, 1))
    Rows Removed by Filter: 4
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
    Storage Table Rows Scanned: 4
-(6 rows)
+(7 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, DIST ON, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t1 i_nulltest_ba) */ SELECT * FROM nulltest t1 WHERE (a, b) <= (null, 1);
 (output identical to previous)
@@ -130,16 +134,16 @@ EXPLAIN (ANALYZE, COSTS OFF, DIST ON, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t1 
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, DIST ON, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t1) */ SELECT a FROM nulltest t1 WHERE a IN (null, null);
-                              QUERY PLAN                              
-----------------------------------------------------------------------
- Index Scan using i_nulltest_a on nulltest t1 (actual rows=0 loops=1)
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Scan using i_nulltest_a on nulltest t1 (actual rows=0.00 loops=1)
    Index Cond: (a = ANY ('{NULL,NULL}'::integer[]))
 (2 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, DIST ON, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t1 i_nulltest_ba) */ SELECT a FROM nulltest t1 WHERE a IN (null, null);
-                              QUERY PLAN                               
------------------------------------------------------------------------
- Index Scan using i_nulltest_ba on nulltest t1 (actual rows=0 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Index Scan using i_nulltest_ba on nulltest t1 (actual rows=0.00 loops=1)
    Index Cond: (a = ANY ('{NULL,NULL}'::integer[]))
    Rows Removed by Index Recheck: 4
    Storage Table Read Requests: 2
@@ -158,9 +162,9 @@ EXPLAIN (ANALYZE, COSTS OFF, DIST ON, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t1 
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, DIST ON, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t1) */ SELECT a FROM nulltest t1 WHERE a IN (null, 1);
-                              QUERY PLAN                              
-----------------------------------------------------------------------
- Index Scan using i_nulltest_a on nulltest t1 (actual rows=2 loops=1)
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Scan using i_nulltest_a on nulltest t1 (actual rows=2.00 loops=1)
    Index Cond: (a = ANY ('{NULL,1}'::integer[]))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 2
@@ -171,9 +175,9 @@ EXPLAIN (ANALYZE, COSTS OFF, DIST ON, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t1)
 (8 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, DIST ON, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t1 i_nulltest_ba) */ SELECT a FROM nulltest t1 WHERE a IN (null, 1);
-                              QUERY PLAN                               
------------------------------------------------------------------------
- Index Scan using i_nulltest_ba on nulltest t1 (actual rows=2 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Index Scan using i_nulltest_ba on nulltest t1 (actual rows=2.00 loops=1)
    Index Cond: (a = ANY ('{NULL,1}'::integer[]))
    Rows Removed by Index Recheck: 2
    Storage Table Read Requests: 2
@@ -199,15 +203,16 @@ EXPLAIN (ANALYZE, COSTS OFF, DIST ON, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t1 
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, DIST ON, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t1) */ SELECT a FROM nulltest t1 WHERE (a, b) <= (2, null);
-                   QUERY PLAN                    
--------------------------------------------------
- Seq Scan on nulltest t1 (actual rows=2 loops=1)
+                     QUERY PLAN                     
+----------------------------------------------------
+ Seq Scan on nulltest t1 (actual rows=2.00 loops=1)
+   Disabled: true
    Filter: (ROW(a, b) <= ROW(2, NULL::integer))
    Rows Removed by Filter: 2
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
    Storage Table Rows Scanned: 4
-(6 rows)
+(7 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, DIST ON, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t1 i_nulltest_ba) */ SELECT a FROM nulltest t1 WHERE (a, b) <= (2, null);
 (output identical to previous)
@@ -227,9 +232,9 @@ EXPLAIN (ANALYZE, COSTS OFF, DIST ON, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t1 
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, DIST ON, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t1) */ SELECT a FROM nulltest t1 WHERE a IS NULL;
-                              QUERY PLAN                              
-----------------------------------------------------------------------
- Index Scan using i_nulltest_a on nulltest t1 (actual rows=2 loops=1)
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Scan using i_nulltest_a on nulltest t1 (actual rows=2.00 loops=1)
    Index Cond: (a IS NULL)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 2

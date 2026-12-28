@@ -32,7 +32,7 @@ export const getMapRankGetter = (regions: MapRegion[] | undefined) => {
   return (region: MapRegion, az: AzLeaderFields) => (isReadReplica(region) ? 0 : rankOf(az));
 };
 
-const placementAzs = (placement?: ClusterPlacementSpec): PlacementAZ[] =>
+export const placementAzs = (placement?: ClusterPlacementSpec): PlacementAZ[] =>
   (placement?.cloud_list ?? [])
     .flatMap((cloud) => cloud.region_list ?? [])
     .flatMap((region) => region.az_list ?? []);

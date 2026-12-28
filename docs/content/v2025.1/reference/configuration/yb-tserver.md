@@ -1250,7 +1250,7 @@ Stop retaining logs if the space available for the logs falls below this limit, 
 Default: `28800000` (8 hours)
 {{% /tags/wrap %}}
 
-The time period, in milliseconds, after which the intents will be cleaned up if there is no client polling for the change records.
+The time period, in milliseconds, after which the intents will be cleaned up if there is no client polling for the change records. The value must be no larger than `cdc_wal_retention_time_secs * 1000`. Equal values are valid, and the defaults are equal. If the value is larger, the process doesn't start and logs `Must be less than cdc_wal_retention_time_secs * 1000`. An equal value is accepted.
 
 ##### --cdc_wal_retention_time_secs
 
@@ -1260,7 +1260,7 @@ The time period, in milliseconds, after which the intents will be cleaned up if 
 Default: `28800` (8 hours)
 {{% /tags/wrap %}}
 
-WAL retention time, in seconds, to be used for tables for which a CDC stream was created. Used in both xCluster and CDCSDK.
+WAL retention time, in seconds, to be used for tables for which a CDC stream was created. Used in both xCluster and CDCSDK. `cdc_wal_retention_time_secs * 1000` must be at least `cdc_intent_retention_ms`. Equal values are valid, and the defaults are equal. If WAL retention is shorter, the process doesn't start and logs `Must be greater than cdc_intent_retention_ms (in seconds)`. An equal value is accepted.
 
 ##### --cdcsdk_table_processing_limit_per_run
 
@@ -2338,13 +2338,15 @@ For details on how online index backfill works, see the [Online Index Backfill](
 {{% tags/wrap %}}
 
 
-Default: `-1` (automatic setting)
+Default: `-1` (automatic setting, resolved when the process starts)
 {{% /tags/wrap %}}
 
 [Online Index Backfill](https://github.com/yugabyte/yugabyte-db/blob/master/architecture/design/online-index-backfill.md) uses a number of distributed workers to backfill older data from the main table into the index table. This flag sets the number of concurrent index backfill jobs that are allowed to execute on each yb-tserver process. By default, the number of jobs is set automatically as follows:
 
 - When the node has >= 16 cores, it is set to 8 jobs.
 - When the node has < 16 cores, it is set to (number of cores) / 2 jobs.
+
+The value `-1` is resolved once, when the YB-TServer process starts. Don't set `-1` on a running YB-TServer. Index backfill on that server stops, and each backfill request fails with `Already running 0 backfill requests`. To change the limit at runtime, set a positive value, for example `8`. To return to the automatic value, remove the override and restart the YB-TServer.
 
 Increasing the number of backfill jobs can allow the index creation to complete faster, however setting it to a higher number can impact foreground workload operations and also increase the chance of failures and retries of backfill jobs if CPU usage becomes too high.
 

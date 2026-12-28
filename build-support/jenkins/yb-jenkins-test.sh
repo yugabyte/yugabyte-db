@@ -218,14 +218,13 @@ if [[ ${YB_COMPILE_ONLY} != "1" ]]; then
         fi
       fi
       run_tests_extra_args+=( "--send_archive_to_workers" )
-      # A gs:// prefix from the pipeline: the workers download the archive from there instead of
-      # all fetching it from this host through Spark. Without it the archive goes through Spark.
-      # The pipeline sets it only for lanes whose Spark cluster is on GCP: the workers get their
-      # GCS credentials from the GCP metadata server. The check of this host only guards against a
-      # prefix set for a lane that runs outside GCP.
-      # TODO(DEVOPS-4059): the same for lanes whose Spark cluster is on AWS, from S3.
-      if [[ -n "${YB_SPARK_ARCHIVE_GCS_PREFIX:-}" ]] && is_running_on_gcp; then
-        run_tests_extra_args+=( "--archive_gcs_prefix" "$YB_SPARK_ARCHIVE_GCS_PREFIX" )
+      # YB_SPARK_ARCHIVE_PREFIX, from the pipeline, is a gs:// or s3:// prefix in the cloud where
+      # this lane's Spark cluster runs: the workers download the archive from there, each with its
+      # own VM's credentials, instead of all fetching it from this host through Spark. The pipeline
+      # names the prefix because it chooses the cluster; nothing here looks at where this host is.
+      # Without it the archive goes through Spark.
+      if [[ -n "${YB_SPARK_ARCHIVE_PREFIX:-}" ]]; then
+        run_tests_extra_args+=( "--archive_storage_prefix" "$YB_SPARK_ARCHIVE_PREFIX" )
       fi
 
       # Workers use /private path, which caused mis-match when check is done by yb_dist_tests that

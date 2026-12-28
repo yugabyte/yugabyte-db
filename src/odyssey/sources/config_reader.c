@@ -775,11 +775,14 @@ static int od_config_reader_listen(od_config_reader_t *reader)
 				return NOT_OK_RESPONSE;
 			continue;
 		/* client_login_timeout */
-		case OD_LCLIENT_LOGIN_TIMEOUT:
-			if (!yb_od_config_reader_number32(
-				    reader, &listen->client_login_timeout))
+		case OD_LCLIENT_LOGIN_TIMEOUT: {
+			/* YB: First read uint32 and then assign to _Atomic uint32 */
+			uint32_t val;
+			if (!yb_od_config_reader_number32(reader, &val))
 				return NOT_OK_RESPONSE;
+			listen->client_login_timeout = val;
 			continue;
+		}
 		/* backlog */
 		case OD_LBACKLOG:
 			if (!od_config_reader_number(reader, &listen->backlog))
@@ -2381,27 +2384,36 @@ static int od_config_reader_parse(od_config_reader_t *reader,
 
 			continue;
 		/* client_max */
-		case OD_LCLIENT_MAX:
-			if (!od_config_reader_number(reader,
-						     &config->client_max)) {
+		case OD_LCLIENT_MAX: {
+			/* YB: First read int and then assign to _Atomic int */
+			int val;
+			if (!od_config_reader_number(reader, &val)) {
 				goto error;
 			}
+			config->client_max = val;
 			config->client_max_set = 1;
 			continue;
+		}
 		/* client_max_routing */
-		case OD_LCLIENT_MAX_ROUTING:
-			if (!od_config_reader_number(
-				    reader, &config->client_max_routing)) {
+		case OD_LCLIENT_MAX_ROUTING: {
+			/* YB: First read int and then assign to _Atomic int */
+			int val;
+			if (!od_config_reader_number(reader, &val)) {
 				goto error;
 			}
+			config->client_max_routing = val;
 			continue;
+		}
 		/* server_login_retry */
-		case OD_LSERVER_LOGIN_RETRY:
-			if (!od_config_reader_number(
-				    reader, &config->server_login_retry)) {
+		case OD_LSERVER_LOGIN_RETRY: {
+			/* YB: First read int and then assign to _Atomic int */
+			int val;
+			if (!od_config_reader_number(reader, &val)) {
 				goto error;
 			}
+			config->server_login_retry = val;
 			continue;
+		}
 		/* readahead */
 		case OD_LREADAHEAD:
 			if (!od_config_reader_number(reader,
@@ -2664,13 +2676,14 @@ static int od_config_reader_parse(od_config_reader_t *reader,
 			}
 			continue;
 		/* yb_alter_guc_stale_backend_ttl_ms */
-		case OD_YB_ALTER_GUC_STALE_BACKEND_TTL_MS:
-			if (!od_config_reader_number(
-				    reader,
-				    &config->yb_alter_guc_stale_backend_ttl_ms)) {
+		case OD_YB_ALTER_GUC_STALE_BACKEND_TTL_MS: {
+			int val;
+			if (!od_config_reader_number(reader, &val)) {
 				goto error;
 			}
+			config->yb_alter_guc_stale_backend_ttl_ms = val;
 			continue;
+		}
 		/* yb_max_prepared_statements */
 		case OD_YB_MAX_PREPARED_STATEMENTS: {
 			int val;

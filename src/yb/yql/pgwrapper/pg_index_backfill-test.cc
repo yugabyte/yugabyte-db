@@ -540,7 +540,6 @@ TEST_P(PgIndexBackfillTest, WaitForSplitsToComplete) {
   // backfill terminally.  Restore the production retention interval so the backfill read time
   // survives the compaction.
   ASSERT_OK(cluster_->SetFlagOnTServers("timestamp_history_retention_interval_sec", "900"));
-  constexpr int kTimeoutSec = 3;
   constexpr int kNumRows = 1000;
   // Use 1 tablet so we guarantee we have a middle key to split by.
   ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (i int) SPLIT INTO 1 TABLETS", kTableName));
@@ -551,7 +550,10 @@ TEST_P(PgIndexBackfillTest, WaitForSplitsToComplete) {
   // Flush the data to generate SST files that can be split.
   const std::string table_id = ASSERT_RESULT(GetTableIdByTableName(
       client.get(), kDatabaseName, kTableName));
-  ASSERT_OK(client->FlushTables({table_id}, MonoDelta::FromSeconds(kTimeoutSec)));
+  // A replica whose apply lands in the regular DB after the admin flush switched its memtable
+  // defers the intents flush by intents_flush_max_delay_ms (2s), then forces a regular DB flush.
+  // The rest is headroom for that flush, which has stalled for an unexplained ~3s on that replica.
+  ASSERT_OK(client->FlushTables({table_id}, 10s * kTimeMultiplier));
 
   // Create a split that will not complete until we set the test flag to true.
   ASSERT_OK(cluster_->SetFlagOnTServers("TEST_pause_tserver_get_split_key", "true"));
@@ -3509,6 +3511,67 @@ TEST_P(PgIndexBackfillBlockDoBackfill, DuplicatesExistBeforeBackfill) {
         kIndexName, IndexStateFlags{IndexStateFlag::kIndIsLive, IndexStateFlag::kIndIsReady})));
 
     // Unblock CREATE INDEX waiting to do backfill.
+    ASSERT_OK(cluster_->SetFlagOnMasters("TEST_block_do_backfill", "false"));
+  });
+  thread_holder_.JoinAll();
+}
+
+// Unique index backfill must still find duplicates on index tablets that were split before the
+// backfill wrote to them: split children load their metadata from a superblock. See #41133.
+TEST_P(PgIndexBackfillBlockDoBackfill, DuplicatesFoundAfterIndexTabletSplit) {
+  constexpr int kNumRows = 1000;
+  auto client = ASSERT_RESULT(cluster_->CreateClient());
+  // The index's split children compact after the split; keep the backfill read time in history.
+  ASSERT_OK(cluster_->SetFlagOnTServers("timestamp_history_retention_interval_sec", "900"));
+  ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (a int PRIMARY KEY, b int)", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat(
+      "INSERT INTO $0 SELECT i, i FROM generate_series(1, $1) i", kTableName, kNumRows));
+  // Duplicate of b = 1.
+  ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 VALUES ($1, 1)", kTableName, kNumRows + 1));
+
+  thread_holder_.AddThreadFunctor([this] {
+    PGConn create_conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
+    auto status = create_conn.ExecuteFormat(
+        "CREATE UNIQUE INDEX $0 ON $1 (b ASC)", kIndexName, kTableName);
+    LOG(INFO) << "CREATE INDEX status: " << status;
+    ASSERT_NOK(status);
+    ASSERT_EQ(PgsqlError::ValueFromStatus(status), YBPgErrorCode::YB_PG_UNIQUE_VIOLATION) << status;
+  });
+  thread_holder_.AddThreadFunctor([this, &client] {
+    ASSERT_OK(WaitForBackfillSafeTime(kYBTableName));
+
+    // Online writes go to the index while backfill is blocked; they give its tablet data to split.
+    ASSERT_OK(conn_->ExecuteFormat(
+        "INSERT INTO $0 SELECT i, i FROM generate_series($1, $2) i",
+        kTableName, 10 * kNumRows + 1, 11 * kNumRows));
+    const auto index_id = ASSERT_RESULT(GetTableIdByTableName(
+        client.get(), kDatabaseName, kIndexName));
+    ASSERT_OK(client->FlushTables({index_id}, 30s * kTimeMultiplier));
+
+    const auto index_tablet = ASSERT_RESULT(GetSingleTabletId(kIndexName));
+    auto proxy = cluster_->GetLeaderMasterProxy<master::MasterAdminProxy>();
+    master::SplitTabletRequestPB req;
+    req.set_tablet_id(index_tablet);
+    req.set_split_factor(cluster_->GetSplitFactor());
+    master::SplitTabletResponsePB resp;
+    rpc::RpcController controller;
+    controller.set_timeout(30s * kTimeMultiplier);
+    ASSERT_OK(proxy.SplitTablet(req, &resp, &controller));
+    ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+
+    ASSERT_OK(WaitFor([this, &index_tablet]() -> Result<bool> {
+      std::set<TabletId> children;
+      for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
+        for (const auto& entry : VERIFY_RESULT(cluster_->GetTablets(cluster_->tablet_server(i)))) {
+          if (entry.table_name() == kIndexName && entry.tablet_id() != index_tablet &&
+              entry.is_leader() && entry.state() == tablet::RaftGroupStatePB::RUNNING) {
+            children.insert(entry.tablet_id());
+          }
+        }
+      }
+      return std::cmp_equal(children.size(), cluster_->GetSplitFactor());
+    }, 60s * kTimeMultiplier, "Wait for the index tablet split"));
+
     ASSERT_OK(cluster_->SetFlagOnMasters("TEST_block_do_backfill", "false"));
   });
   thread_holder_.JoinAll();
