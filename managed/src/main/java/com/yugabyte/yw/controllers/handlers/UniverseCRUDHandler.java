@@ -81,6 +81,7 @@ import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.forms.AdditionalServicesStateData;
 import com.yugabyte.yw.forms.CertsRotateParams;
 import com.yugabyte.yw.forms.DiskIncreaseFormData;
+import com.yugabyte.yw.forms.EncryptionAtRestConfig;
 import com.yugabyte.yw.forms.HierarchicalNodesSpec;
 import com.yugabyte.yw.forms.ImportUniverseTaskParams;
 import com.yugabyte.yw.forms.ResizeNodeParams;
@@ -1443,6 +1444,7 @@ public class UniverseCRUDHandler {
     RpcClientCert.validate(taskParams);
     validateTmpDirGflagConsistency(taskParams);
     validateOciInstanceTags(taskParams);
+    validateKmsKeyIsUsable(taskParams);
 
     // Only tasks write this state. Universe.create() below would save a copy sent by the client.
     taskParams.setManagedLoadBalancerState(null);
@@ -3756,6 +3758,25 @@ public class UniverseCRUDHandler {
           throw new PlatformServiceException(BAD_REQUEST, tmpDirErrMsg);
         }
       }
+    }
+  }
+
+  /**
+   * Fails the create request when its KMS config's master key cannot be used, for example an AWS
+   * key pending deletion, instead of letting the universe task fail deep in EnableEncryptionAtRest.
+   */
+  private void validateKmsKeyIsUsable(UniverseDefinitionTaskParams taskParams) {
+    if (taskParams.encryptionAtRestConfig == null
+        || taskParams.encryptionAtRestConfig.kmsConfigUUID == null) {
+      return;
+    }
+    Cluster primaryCluster = taskParams.getPrimaryCluster();
+    boolean enablesEar =
+        taskParams.encryptionAtRestConfig.opType == EncryptionAtRestConfig.OpType.ENABLE;
+    boolean enablesVolumeEncryption =
+        primaryCluster != null && primaryCluster.userIntent.enableVolumeEncryption;
+    if (enablesEar || enablesVolumeEncryption) {
+      keyManager.validateKmsKeyIsUsable(taskParams.encryptionAtRestConfig.kmsConfigUUID);
     }
   }
 

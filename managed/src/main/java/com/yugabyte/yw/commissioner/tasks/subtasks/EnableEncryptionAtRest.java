@@ -104,6 +104,9 @@ public class EnableEncryptionAtRest extends AbstractTaskBase {
             throw new RuntimeException(errMsg);
           }
         }
+        // Fail with a clear message if the master key cannot be used, e.g. AWS PendingDeletion.
+        // generateUniverseKey only logs the KMS error and returns null.
+        keyManager.validateKmsKeyIsUsable(kmsConfigUUID);
         EncryptionKey universeKeyRef =
             keyManager.generateUniverseKey(
                 kmsConfigUUID, universeUUID, taskParams().encryptionAtRestConfig);

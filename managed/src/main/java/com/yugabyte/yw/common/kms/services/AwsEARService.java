@@ -223,6 +223,18 @@ public class AwsEARService extends EncryptionAtRestService<AwsAlgorithm> {
   }
 
   @Override
+  public void validateKeyIsUsable(UUID configUUID) {
+    ObjectNode authConfig = EncryptionAtRestUtil.getAuthConfig(configUUID);
+    String cmkId = AwsEARServiceUtil.getCMKId(authConfig);
+    if (cmkId == null) {
+      return;
+    }
+    // Credentials without kms:DescribeKey can still encrypt, so a failure to describe the key
+    // must not block universe key creation; only a known unusable key state does.
+    AwsEARServiceUtil.validateKeyIsUsable(authConfig, cmkId, false /* failOnDescribeError */);
+  }
+
+  @Override
   public void refreshKmsWithService(UUID configUUID, ObjectNode authConfig) throws Exception {
     if (!authConfig.has(AwsKmsAuthConfigField.CMK_ID.fieldName)) {
       throw new RuntimeException(
@@ -233,8 +245,8 @@ public class AwsEARService extends EncryptionAtRestService<AwsAlgorithm> {
     // Test if you can get KMS client.
     String cmkId = authConfig.get(AwsKmsAuthConfigField.CMK_ID.fieldName).asText();
     AwsEARServiceUtil.getKMSClient(null, authConfig);
-    // Test if key exists.
-    AwsEARServiceUtil.describeKey(authConfig, cmkId);
+    // Test if key exists and can be used for encryption.
+    AwsEARServiceUtil.validateKeyIsUsable(authConfig, cmkId, true /* failOnDescribeError */);
     // Test if GenerateDataKeyWithoutPlaintext permission exists.
     byte[] randomEncryptedBytes =
         AwsEARServiceUtil.generateDataKey(null, authConfig, cmkId, "AES", 256);
