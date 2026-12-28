@@ -166,6 +166,11 @@ Status ChangeMetadataOperation::Apply(int64_t leader_term, Status* complete_stat
     }
   }
 
+  if (request()->has_cdc_table_gc_bound()) {
+    // Sent alone, see ChangeMetadataRequestPB::cdc_table_gc_bound.
+    return tablet->metadata()->RaiseCdcTableGcBound(HybridTime(request()->cdc_table_gc_bound()));
+  }
+
   // Only perform one operation.
   enum MetadataChange {
     NONE,

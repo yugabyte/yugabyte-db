@@ -72,6 +72,10 @@ DEFINE_test_flag(uint64, committed_history_cutoff_initial_value_usec, 0,
 
 DECLARE_int32(timestamp_history_retention_interval_sec);
 
+DEFINE_RUNTIME_bool(cdc_table_gc_enabled, true,
+    "Whether CDC tables are garbage collected: the master leader sends each CDC table tablet its "
+    "bound, and the tablet's compactions drop the rows below it. Off keeps every row.");
+
 namespace yb {
 namespace tablet {
 
@@ -157,6 +161,8 @@ HistoryRetentionDirective TabletRetentionPolicy::GetRetentionDirective() {
         docdb::ShouldRetainDeleteMarkersInMajorCompaction(
             ShouldRetainDeleteMarkersInMajorCompaction()),
     .is_transactional_xcluster_target = is_transactional_xcluster_target,
+    .cdc_table_gc_bound =
+        FLAGS_cdc_table_gc_enabled ? metadata_.cdc_table_gc_bound() : HybridTime::kInvalid,
   };
 }
 

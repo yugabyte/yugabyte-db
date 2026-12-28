@@ -624,6 +624,12 @@ service TabletServerAdminService {
     option (yb.rpc.send_metadata) = true;
   }
 
+  // Raises the CDC table garbage collection bound of a tablet of a CDC table. Only accepts requests
+  // with cdc_table_gc_bound alone set, and does not pause writes.
+  rpc SetCdcTableGcBound(tablet.ChangeMetadataRequestPB) returns (ChangeMetadataResponsePB) {
+    option (yb.rpc.send_metadata) = true;
+  }
+
   rpc FlushTablets(FlushTabletsRequestPB) returns (FlushTabletsResponsePB);
 
   // Records target_tier as a tablet replica's placement intent and starts moving its SSTs there
