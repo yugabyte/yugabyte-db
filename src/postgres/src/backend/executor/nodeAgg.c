@@ -2521,6 +2521,15 @@ yb_agg_pushdown_supported(AggState *aggstate)
 
 			if (!IsA(tle->expr, Var))
 				return;
+
+			/*
+			 * YbDmlAppendTargetsAggregate looks up each column in the
+			 * relation's tuple descriptor, which has only user columns. So an
+			 * aggregate of a system column, such as tableoid, stays in
+			 * Postgres (#18621).
+			 */
+			if (castNode(Var, tle->expr)->varattno <= 0)
+				return;
 		}
 	}
 

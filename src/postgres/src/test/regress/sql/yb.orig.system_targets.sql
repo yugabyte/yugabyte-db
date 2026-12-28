@@ -16,3 +16,17 @@ SELECT tableoid::regclass, * FROM t_temp;
 SELECT xmin, * FROM t_temp;
 SELECT xmax, * FROM t_temp;
 SELECT ctid, * FROM t_temp;
+
+-- aggregates of system columns are not pushed down (#18621)
+CREATE TABLE t_range (k INT, v INT, PRIMARY KEY (k ASC));
+INSERT INTO t_range VALUES (1, 1), (2, 2);
+explain (costs off)
+/*+ SeqScan(t_normal) */ SELECT min(tableoid), max(tableoid) FROM t_normal;
+/*+ SeqScan(t_normal) */ SELECT min(tableoid)::regclass, max(tableoid)::regclass FROM t_normal;
+explain (costs off)
+/*+ IndexScan(t_range t_range_pkey) */ SELECT max(tableoid) FROM t_range WHERE k > 0;
+/*+ IndexScan(t_range t_range_pkey) */ SELECT max(tableoid)::regclass FROM t_range WHERE k > 0;
+-- an aggregate of a user column is still pushed down
+explain (costs off)
+/*+ IndexScan(t_range t_range_pkey) */ SELECT max(v) FROM t_range WHERE k > 0;
+DROP TABLE t_range;

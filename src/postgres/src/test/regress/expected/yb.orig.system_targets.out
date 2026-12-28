@@ -47,3 +47,47 @@ SELECT ctid, * FROM t_temp;
  (0,1) | 1 | 1
 (1 row)
 
+-- aggregates of system columns are not pushed down (#18621)
+CREATE TABLE t_range (k INT, v INT, PRIMARY KEY (k ASC));
+INSERT INTO t_range VALUES (1, 1), (2, 2);
+explain (costs off)
+/*+ SeqScan(t_normal) */ SELECT min(tableoid), max(tableoid) FROM t_normal;
+         QUERY PLAN         
+----------------------------
+ Aggregate
+   ->  Seq Scan on t_normal
+(2 rows)
+
+/*+ SeqScan(t_normal) */ SELECT min(tableoid)::regclass, max(tableoid)::regclass FROM t_normal;
+   min    |   max    
+----------+----------
+ t_normal | t_normal
+(1 row)
+
+explain (costs off)
+/*+ IndexScan(t_range t_range_pkey) */ SELECT max(tableoid) FROM t_range WHERE k > 0;
+                   QUERY PLAN                   
+------------------------------------------------
+ Aggregate
+   ->  Index Scan using t_range_pkey on t_range
+         Index Cond: (k > 0)
+(3 rows)
+
+/*+ IndexScan(t_range t_range_pkey) */ SELECT max(tableoid)::regclass FROM t_range WHERE k > 0;
+   max   
+---------
+ t_range
+(1 row)
+
+-- an aggregate of a user column is still pushed down
+explain (costs off)
+/*+ IndexScan(t_range t_range_pkey) */ SELECT max(v) FROM t_range WHERE k > 0;
+                   QUERY PLAN                   
+------------------------------------------------
+ Finalize Aggregate
+   ->  Index Scan using t_range_pkey on t_range
+         Index Cond: (k > 0)
+         Partial Aggregate: true
+(4 rows)
+
+DROP TABLE t_range;
