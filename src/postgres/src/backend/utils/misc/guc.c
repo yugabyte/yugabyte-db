@@ -4005,8 +4005,8 @@ static struct config_bool ConfigureNamesBool[] =
 
 	{
 		{"yb_ignore_read_time_in_walsender", PGC_USERSET, CUSTOM_OPTIONS,
-			gettext_noop("When set, walsender will fetch the publication as of current time if "
-						 "it encounters any failures while reading the catalog tables as of yb_read_time"),
+			gettext_noop("When set, walsender reads the publication as of the current time "
+						 "instead of as of yb_read_time."),
 			gettext_noop("This GUC should be set carefully and only till the time "
 						 "the process of upgrading logical replication streams is "
 						 "complete (i.e till the yb_restart_time of all the streams "
