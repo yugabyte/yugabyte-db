@@ -33,6 +33,7 @@
 
 #include "yb/util/result.h"
 #include "yb/util/size_literals.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_util.h"
 
@@ -171,6 +172,8 @@ TEST_F(BoundedRocksDbIteratorTest, SeekToLastEmptyDatabase) {
             std::nullopt);
 }
 
+YB_STRONGLY_TYPED_BOOL(CollectFilterPolicies);
+
 // Tests for the bloom filter checks of an iterator.
 class BoundedRocksDbIteratorFilterKeyTest : public YBTest {
  protected:
@@ -302,7 +305,7 @@ TEST_F(BoundedRocksDbIteratorFilterKeyTest, CommonUserKey) {
 TEST_F(BoundedRocksDbIteratorFilterKeyTest, FilterPolicies) {
   const auto kAll =
       BloomFilterPolicyGroup::kHashOrFirstRange | BloomFilterPolicyGroup::kPrefixColumns;
-  const auto names = [this](BloomFilterOptions options, bool collect = true) {
+  const auto names = [this](BloomFilterOptions options, CollectFilterPolicies collect) {
     if (collect) {
       options.CollectFilterPolicies();
     }
@@ -318,17 +321,21 @@ TEST_F(BoundedRocksDbIteratorFilterKeyTest, FilterPolicies) {
   ASSERT_OK(db_->Flush(rocksdb::FlushOptions()));
   const auto present = RowKey(1, 2);
   const auto absent = RowKey(7, 8);
-  ASSERT_EQ(names(BloomFilterOptions::Variable(
-                kAll, UserKeyForFilter::WholeKey(present.AsSlice()))),
+  ASSERT_EQ(names(
+                BloomFilterOptions::Variable(kAll, UserKeyForFilter::WholeKey(present.AsSlice())),
+                CollectFilterPolicies::kTrue),
             std::vector<std::string>{"DocKeyV3Filter"});
-  ASSERT_EQ(names(BloomFilterOptions::Variable(
-                kAll, UserKeyForFilter::WholeKey(present.AsSlice())), /* collect= */ false),
+  ASSERT_EQ(names(
+                BloomFilterOptions::Variable(kAll, UserKeyForFilter::WholeKey(present.AsSlice())),
+                CollectFilterPolicies::kFalse),
             std::vector<std::string>());
-  ASSERT_EQ(names(BloomFilterOptions::Variable(
-                kAll, UserKeyForFilter::WholeKey(absent.AsSlice()))),
+  ASSERT_EQ(names(
+                BloomFilterOptions::Variable(kAll, UserKeyForFilter::WholeKey(absent.AsSlice())),
+                CollectFilterPolicies::kTrue),
             std::vector<std::string>());
-  ASSERT_EQ(names(BloomFilterOptions::Fixed(
-                UserKeyForFilter::WholeKey(present.AsSlice()), kAll)),
+  ASSERT_EQ(names(
+                BloomFilterOptions::Fixed(UserKeyForFilter::WholeKey(present.AsSlice()), kAll),
+                CollectFilterPolicies::kTrue),
             std::vector<std::string>());
 }
 

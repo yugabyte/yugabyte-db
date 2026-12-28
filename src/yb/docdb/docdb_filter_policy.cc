@@ -98,8 +98,7 @@ class DocKeyPrefixExtractor : public rocksdb::FilterPolicy::KeyTransformer {
 
   Slice Transform(Slice key) const override {
     // A regular DB metadata key gives an empty bloom filter key.
-    if (key.empty() ||
-        dockv::IsRegularDBMetaKeyType(static_cast<dockv::KeyEntryType>(key[0]))) {
+    if (key.empty() || dockv::IsRegularDBMetaKeyType(dockv::DecodeKeyEntryType(key))) {
       return Slice();
     }
     auto size = dockv::DocKey::TryGetEncodedPrefixSize(key, num_key_columns_);
