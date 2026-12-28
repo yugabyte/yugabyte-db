@@ -1908,7 +1908,11 @@ Result<CDCSDKStreamInfo> YBClient::GetCDCStream(
       if (!table_info_result.ok() && table_info_result.status().IsNotFound() &&
           master::MasterError(table_info_result.status()) ==
               master::MasterErrorPB::OBJECT_NOT_FOUND) {
-        // Deleted since the GetCDCStream response. Callers take NotFound to mean that the
+        // The table is deleted but not in dropped_table_id. This happens when:
+        // - it was deleted after the GetCDCStream response above;
+        // - the master has deleted it but not yet added it to dropped_table_id (it does that
+        //   second), or never will (cdcsdk_use_dropped_table_list_for_cleanup is off).
+        // Skip it like a dropped table. Returning NotFound would make callers report that the
         // replication slot does not exist.
         LOG_WITH_FUNC(WARNING) << "Skipping replica identity of deleted table " << entry.first
                                << " of replication slot " << replication_slot_name << ": "
