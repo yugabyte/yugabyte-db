@@ -210,15 +210,17 @@ export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
             />
           </Box>
           {showK8sSpanWarning && (
-            <YBAlert
-              open
-              variant={AlertVariant.Warning}
-              text={
-                <>
-                  <b>{t('errMsg.kubernetesSpanNotSupported')}</b> {t('errMsg.kubernetesSpanHint')}
-                </>
-              }
-            />
+            <div style={{ marginTop: '-16px' }}>
+              <YBAlert
+                open
+                variant={AlertVariant.Warning}
+                text={
+                  <>
+                    <b>{t('errMsg.kubernetesSpanNotSupported')}</b> {t('errMsg.kubernetesSpanHint')}
+                  </>
+                }
+              />
+            </div>
           )}
           {multiUi
             ? selectedClouds.map((code) => (
