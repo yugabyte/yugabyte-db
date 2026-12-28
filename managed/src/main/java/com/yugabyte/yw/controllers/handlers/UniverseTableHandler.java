@@ -92,8 +92,11 @@ public class UniverseTableHandler {
   private static final String COLOCATED_NAME_SUFFIX = ".colocated.parent.tablename";
   private static final String COLOCATION_NAME_SUFFIX = ".colocation.parent.tablename";
 
+  // yb_system is the internal database that the DB creates for LISTEN/NOTIFY.
   private static final Set<String> PGSQL_SYSTEM_NAMESPACE_LIST =
-      new HashSet<>(Arrays.asList("system_platform", "template0", "template1", "system_postgres"));
+      new HashSet<>(
+          Arrays.asList(
+              "system_platform", "template0", "template1", "system_postgres", "yb_system"));
   private static final Set<String> YCQL_SYSTEM_NAMESPACES_LIST =
       new HashSet<>(Arrays.asList("system_schema", "system_auth", "system"));
 
