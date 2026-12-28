@@ -1540,6 +1540,66 @@ TEST_F(CDCSDKReplicaIdentityTest, ReplacedTableUnneededBeforeNewTableIsAddedWith
       TestReplacedTableUnneededBeforeNewTableIsAdded(true /* restart_master */));
 }
 
+// A stream drops a table that its slot does not read (it becomes unqualified), but keeps the
+// table's replica identity. Another slot reads the table, so the master keeps it HIDDEN after a
+// TRUNCATE. In the stream that dropped it, the new table must still get the replica identity that
+// this stream has for the table.
+TEST_F(CDCSDKReplicaIdentityTest, UnqualifiedTableReplacedWhileAnotherSlotReadsIt) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_interval_secs) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_master_interval_secs) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_table_rewrite_for_cdcsdk_table) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_truncate_cdcsdk_table) = true;
+  ASSERT_OK(SetUpWithParams(1, 1, false));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t REPLICA IDENTITY FULL"));
+  auto reading_stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  ASSERT_OK(conn.Execute("ALTER TABLE t REPLICA IDENTITY DEFAULT"));
+
+  auto old_table = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t"));
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+  ASSERT_OK(test_client()->GetTablets(old_table, 0, &tablets, nullptr));
+  auto checkpoint =
+      ASSERT_RESULT(GetCDCSDKSnapshotCheckpoint(reading_stream_id, tablets[0].tablet_id()));
+  ASSERT_RESULT(UpdateCheckpoint(reading_stream_id, tablets, checkpoint));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_tablet_not_of_interest_timeout_secs) = 0;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto resp = VERIFY_RESULT(GetCDCStream(stream_id));
+        const auto& unqualified_table_ids = resp.stream().unqualified_table_id();
+        const auto& table_ids = resp.stream().table_id();
+        return std::ranges::find(unqualified_table_ids, old_table.table_id()) !=
+                   unqualified_table_ids.end() &&
+               std::ranges::find(table_ids, old_table.table_id()) == table_ids.end();
+      },
+      MonoDelta::FromSeconds(60) * kTimeMultiplier, "Table removed from the stream"));
+  auto stream = ASSERT_RESULT(GetCDCStream(stream_id)).stream();
+  ASSERT_EQ(stream.replica_identity_map().at(old_table.table_id()), PgReplicaIdentity::FULL);
+  auto reading_stream = ASSERT_RESULT(GetCDCStream(reading_stream_id)).stream();
+  ASSERT_NE(std::ranges::find(reading_stream.table_id(), old_table.table_id()),
+            reading_stream.table_id().end());
+
+  ASSERT_OK(conn.Execute("TRUNCATE t"));
+  auto new_table = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t"));
+
+  std::optional<PgReplicaIdentity> replica_identity;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto resp = VERIFY_RESULT(GetCDCStream(stream_id));
+        const auto& map = resp.stream().replica_identity_map();
+        if (auto it = map.find(new_table.table_id()); it != map.end()) {
+          replica_identity = it->second;
+        }
+        return replica_identity.has_value();
+      },
+      MonoDelta::FromSeconds(60) * kTimeMultiplier, "New table added to the stream"));
+  ASSERT_EQ(*replica_identity, PgReplicaIdentity::FULL);
+}
+
 TEST_F(CDCSDKReplicaIdentityTest, TestBeforeImageForNewlyAddedColumn) {
   ASSERT_OK(SetUpWithParams(1, 1, false, true));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;

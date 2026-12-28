@@ -2991,19 +2991,16 @@ Result<PgReplicaIdentity> CatalogManager::GetReplicaIdentityForNewTableOfStream(
     const SysCDCStreamEntryPB& stream_pb, const TableInfo& table) const {
   const auto oids = VERIFY_RESULT(table.GetPgTableAllOids());
   if (oids.relfilenode_oid != oids.pg_table_oid) {
-    // The newest table that this one replaces is the last one in the list.
-    for (const auto& table_id : std::views::reverse(stream_pb.table_id())) {
-      const auto it = stream_pb.replica_identity_map().find(table_id);
-      if (table_id == table.id() || it == stream_pb.replica_identity_map().end()) {
-        continue;
-      }
-      const auto stream_table = GetTableInfo(table_id);
+    // This table replaces another one (TRUNCATE or a table rewrite) with the same PG table OID.
+    // Return the replica identity that this stream has stored for that table.
+    for (const auto& [stream_table_id, replica_identity] : stream_pb.replica_identity_map()) {
+      const auto stream_table = GetTableInfo(stream_table_id);
       if (!stream_table) {
         continue;
       }
       const auto pg_table_oid = stream_table->GetPgTableOid();
       if (pg_table_oid.ok() && *pg_table_oid == oids.pg_table_oid) {
-        return it->second;
+        return replica_identity;
       }
     }
   }
@@ -3012,7 +3009,6 @@ Result<PgReplicaIdentity> CatalogManager::GetReplicaIdentityForNewTableOfStream(
 
 std::unordered_map<NamespaceId, std::unordered_set<uint32_t>>
 CatalogManager::GetPgTableOidsOfCDCSDKUnprocessedTables() const {
-  // Copied, so that the lookups below take no lock while cdcsdk_unprocessed_table_mutex_ is held.
   decltype(namespace_to_cdcsdk_unprocessed_table_map_) unprocessed_tables;
   {
     SharedLock lock(cdcsdk_unprocessed_table_mutex_);
