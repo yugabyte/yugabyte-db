@@ -324,6 +324,7 @@ YbcPgDatumFromData
 YbcPgDatumKind
 YbcPgDatumMessage
 YbcPgDatumToData
+YbcPgDdlCommitInfo
 YbcPgExecEventMetric
 YbcPgExecOutParamValue
 YbcPgExecParameters
@@ -375,6 +376,7 @@ YbcPgTabletsDescriptor
 YbcPgThreadLocalRegexpCacheCleanup
 YbcPgTransactionSetting
 YbcPgTxnSnapshot
+YbcPgTxnState
 YbcPgTypeAttrs
 YbcPgTypeEntities
 YbcPgTypeEntity
@@ -391,6 +393,7 @@ YbcPostgresCallbacks
 YbcReadAfterCommitVisibilityEnum
 YbcReadHybridTime
 YbcReadPointHandle
+YbcReadTimeSource
 YbcRecordTempRelationDDL_hook_type
 YbcReplicationInfo
 YbcReplicationSlotDescriptor

@@ -704,28 +704,22 @@ class PgApiImpl {
   Status BeginTransaction(int64_t start_time, uint64_t origination_time);
   Status RecreateTransaction();
   Status RestartTransaction();
-  Status ResetTransactionReadPoint(bool is_catalog_snapshot);
-  Status EnsureReadPoint();
   Status RestartReadPoint();
-  void ResetRetryReadLimitCaps();
+  void EndReadRestartRetry();
   bool IsReadRestartRetryInProgress() const;
-  Status CommitPlainTransaction(
-        const std::optional<PgDdlCommitInfo>& ddl_commit_info = std::nullopt);
+  void ClearForeignKeyReferenceCache();
+  Status PrepareToCommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info);
+  Status CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info);
   Status AbortPlainTransaction();
-  Status SetTransactionIsolationLevel(int isolation);
-  Status SetTransactionReadOnly(bool read_only);
-  Status SetTransactionDeferrable(bool deferrable);
-  void SetClampUncertaintyWindow(bool clamp);
   Status SetInTxnBlock(bool in_txn_blk);
   Status SetReadOnlyStmt(bool read_only_stmt);
   Status SetEnableTracing(bool tracing);
-  Status UpdateFollowerReadsConfig(bool enable_follower_reads, int32_t staleness_ms);
   Status SetDdlStateInPlainTransaction();
   Status EnterSeparateDdlTxnMode();
   bool HasWriteOperationsInDdlTxnMode() const;
   Status ExitSeparateDdlTxnMode(PgOid db_oid, bool is_silent_modification);
   Status ClearSeparateDdlTxnMode();
-  Status SetActiveSubTransaction(SubTransactionId id);
+  Status FlushBeforeSubTransactionChange(SubTransactionId id);
   Status RollbackToSubTransaction(SubTransactionId id);
   double GetTransactionPriority() const;
   YbcTxnPriorityRequirement GetTransactionPriorityType() const;
@@ -941,8 +935,7 @@ class PgApiImpl {
   Result<int64_t> GetCronLastMinute();
 
   [[nodiscard]] YbcReadPointHandle GetCurrentReadPoint() const;
-  [[nodiscard]] YbcReadPointHandle GetMaxReadPoint() const;
-  Status RestoreReadPoint(YbcReadPointHandle read_point);
+  Status FlushBeforeReadPointChange(YbcReadPointHandle read_point);
   Result<YbcReadPointHandle> RegisterSnapshotReadTime(uint64_t read_time, bool use_read_time);
   void PublishOldestReadPointSerialNo(uint64_t serial_no);
 
@@ -972,10 +965,6 @@ class PgApiImpl {
   Status ReleaseSessionObjectLock(const YbcObjectLockId& lock_id, bool release_all);
   Status WaitForLockersMultiple(
       const YbcObjectLockId* lock_ids, YbcObjectLockMode lock_mode, int num_locks);
-
-  auto TemporaryDisableReadTimeHistoryCutoff() {
-    return pg_txn_manager_->TemporaryDisableReadTimeHistoryCutoff();
-  }
 
   Result<bool> IsRowSkipped(
       YbcIsExplicitlyLockedRowSkippedCheckHandle handle, YbcPgExplicitRowLockErrorInfo& error_info);

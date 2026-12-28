@@ -48,6 +48,7 @@
 #include "utils/wait_event.h"
 
 /* YB includes */
+#include "access/yb_xact_state.h"
 #include "catalog/yb_catalog_version.h"
 #include "pg_yb_utils.h"
 #include "yb_ysql_conn_mgr_helper.h"
@@ -384,7 +385,10 @@ InitializeParallelDSM(ParallelContext *pcxt)
 	fps->parallel_leader_proc_number = MyProcNumber;
 	fps->parallel_master_is_yb_session = IsYugaByteEnabled();
 	if (fps->parallel_master_is_yb_session)
+	{
 		YBCDumpCurrentPgSessionState(&fps->parallel_master_yb_session_state);
+		YbXactStateDump(&fps->parallel_master_yb_session_state);
+	}
 	fps->yb_origination_time = yb_origination_time;
 	fps->xact_ts = GetCurrentTransactionStartTimestamp();
 	fps->stmt_ts = GetCurrentStatementStartTimestamp();
@@ -637,7 +641,7 @@ LaunchParallelWorkers(ParallelContext *pcxt)
 		if (YBCPgIsReadRestartRetryInProgress())
 			return;
 		YBFlushBufferedOperations(YBCMakeFlushDebugContextParallelWorkers());
-		HandleYBStatus(YBCPgEnsureReadPoint());
+		YbXactStateEnsureReadPoint();
 	}
 
 	/* We need to be a lock group leader. */
@@ -1512,6 +1516,8 @@ ParallelWorkerMain(Datum main_arg)
 	 */
 	if (fps->parallel_master_is_yb_session)
 	{
+		YbXactStateSetParallelLeader(fps->parallel_leader_pgproc);
+
 		YbcPgInitPostgresInfo yb_init_info = {
 			.parallel_leader_session_id = &fps->parallel_master_yb_session_state.session_id,
 			.shared_data = &fps->parallel_leader_pgproc->yb_shared_data
@@ -1585,7 +1591,10 @@ ParallelWorkerMain(Datum main_arg)
 	AttachSession(*(dsm_handle *) session_dsm_handle_space);
 
 	if (fps->parallel_master_is_yb_session)
+	{
 		YBCRestorePgSessionState(&fps->parallel_master_yb_session_state);
+		YbXactStateRestore(&fps->parallel_master_yb_session_state);
+	}
 
 	/*
 	 * If the transaction isolation level is REPEATABLE READ or SERIALIZABLE,
@@ -1606,7 +1615,7 @@ ParallelWorkerMain(Datum main_arg)
 	RestoreTransactionSnapshot(tsnapshot,
 							   fps->parallel_leader_pgproc);
 	if (IsYugaByteEnabled())
-		YBCPgEnsureReadPoint();
+		YbXactStateEnsureReadPoint();
 	PushActiveSnapshot(asnapshot);
 
 	/*

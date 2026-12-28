@@ -803,29 +803,22 @@ YbcStatus YBCFinalizeFunctionTargets(YbcPgFunction handle);
 YbcStatus YBCPgBeginTransaction(int64_t start_time, uint64_t origination_time);
 YbcStatus YBCPgRecreateTransaction();
 YbcStatus YBCPgRestartTransaction();
-YbcStatus YBCPgResetTransactionReadPoint(bool is_catalog_snapshot);
-YbcStatus YBCPgEnsureReadPoint();
 YbcStatus YBCPgRestartReadPoint();
-void YBCPgResetRetryReadLimitCaps();
+void YBCPgEndReadRestartRetry();
 bool YBCPgIsReadRestartRetryInProgress();
-YbcStatus YBCPgCommitPlainTransaction();
-YbcStatus YBCPgCommitPlainTransactionContainingDDL(
-    YbcPgOid ddl_db_oid, bool ddl_is_silent_altering);
+// Flushes the buffered operations. ddl_commit_info is NULL when the transaction contains no DDL.
+YbcStatus YBCPgPrepareToCommitPlainTransaction(const YbcPgDdlCommitInfo *ddl_commit_info);
+YbcStatus YBCPgCommitPlainTransaction(const YbcPgDdlCommitInfo *ddl_commit_info);
 YbcStatus YBCPgAbortPlainTransaction();
-YbcStatus YBCPgSetTransactionIsolationLevel(int isolation);
-YbcStatus YBCPgSetTransactionReadOnly(bool read_only);
-YbcStatus YBCPgSetTransactionDeferrable(bool deferrable);
-void YBCPgSetClampUncertaintyWindow(bool clamp);
 YbcStatus YBCPgSetInTxnBlock(bool in_txn_blk);
 YbcStatus YBCPgSetReadOnlyStmt(bool read_only_stmt);
 YbcStatus YBCPgSetEnableTracing(bool tracing);
-YbcStatus YBCPgUpdateFollowerReadsConfig(bool enable_follower_reads, int32_t staleness_ms);
 YbcStatus YBCPgSetDdlStateInPlainTransaction();
 YbcStatus YBCPgEnterSeparateDdlTxnMode();
 bool YBCPgHasWriteOperationsInDdlTxnMode();
 YbcStatus YBCPgExitSeparateDdlTxnMode(YbcPgOid db_oid, bool is_silent_altering);
 YbcStatus YBCPgClearSeparateDdlTxnMode();
-YbcStatus YBCPgSetActiveSubTransaction(uint32_t id);
+YbcStatus YBCPgFlushBeforeSubTransactionChange(uint32_t id);
 YbcStatus YBCPgRollbackToSubTransaction(uint32_t id);
 double YBCGetTransactionPriority();
 YbcTxnPriorityRequirement YBCGetTransactionPriorityType();
@@ -1149,9 +1142,7 @@ YbcStatus YBCServersMetrics(YbcPgServerMetricsInfo** serverMetricsInfo, size_t* 
 
 YbcStatus YBCDatabaseClones(YbcPgDatabaseCloneInfo** databaseClones, size_t* count);
 
-YbcReadPointHandle YBCPgGetCurrentReadPoint();
-YbcReadPointHandle YBCPgGetMaxReadPoint();
-YbcStatus YBCPgRestoreReadPoint(YbcReadPointHandle read_point);
+YbcStatus YBCPgFlushBeforeReadPointChange(YbcReadPointHandle read_point);
 YbcStatus YBCPgRegisterSnapshotReadTime(
     uint64_t read_time, bool use_read_time, YbcReadPointHandle* handle);
 
@@ -1200,7 +1191,6 @@ bool YBCIsBinaryUpgrade();
 void YBCSetBinaryUpgrade(bool value);
 
 YbcStatus YBCInitTransaction(const YbcPgInitTransactionData *data);
-YbcStatus YBCCommitTransactionIntermediate(const YbcPgInitTransactionData *data);
 
 YbcStatus YBCTriggerRelcacheInitConnection(const char* dbname);
 

@@ -601,13 +601,13 @@ Result<std::unordered_set<int>> DockeyBoundsForHashPartitionedTablesHelper(
   bool* isnulls = static_cast<bool*>(YBCPAlloc(col_count * sizeof(bool)));
 
   // Execute select statement.
-  YBCPgBeginTransaction(/*start_time=*/0, /*origination_time=*/0);
+  PggateTest::BeginTransaction();
 
   auto status = Status(YBCPgExecSelect(pg_stmt, nullptr /* exec_params */), AddRef::kFalse);
 
   // This can fail (expected) if the AutoFlag yb_allow_dockey_bounds is false.
   if (!status.ok()) {
-    YBCPgAbortPlainTransaction();
+    PggateTest::AbortTransaction();
     return status;
   }
 
@@ -620,7 +620,7 @@ Result<std::unordered_set<int>> DockeyBoundsForHashPartitionedTablesHelper(
     SCHECK(!isnulls[0], InternalError, "Scan result unexpectedly null");
     result.insert(static_cast<int>(values[0]));
   }
-  YBCPgCommitPlainTransaction();
+  PggateTest::CommitTransaction();
 
   return result;
 }

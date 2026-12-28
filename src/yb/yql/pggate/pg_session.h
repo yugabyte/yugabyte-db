@@ -210,6 +210,7 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
   void SetupPerformOptionsForSeparateDdlTxn(tserver::PgPerformOptionsPB* options) const;
 
   void SetTransactionHasWrites();
+  void ConfirmSessionKnowledge(const std::optional<SessionKnowledge>& knowledge);
   Result<bool> CurrentTransactionUsesFastPath() const;
 
   void ResetHasCatalogWriteOperationsInDdlMode();
@@ -256,7 +257,7 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
   std::string FlushReasonToString(const PgFlushDebugContext& debug_context) const;
 
   std::string LogPrefix() const;
-  Result<TxnReadPoint> UpdateReadPointForCatalogOps(PgOid catalog_table_oid);
+  Result<YbcReadPointHandle> GetReadPointForCatalogOps(PgOid catalog_table_oid);
 
   class RunHelper;
 

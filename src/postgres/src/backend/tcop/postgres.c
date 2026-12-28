@@ -88,6 +88,7 @@
 #include "utils/varlena.h"
 
 /* YB includes */
+#include "access/yb_xact_state.h"
 #include "catalog/storage.h"
 #include "catalog/yb_catalog_version.h"
 #include "commands/explain.h"
@@ -6353,7 +6354,7 @@ yb_restart_current_stmt(int attempt, bool is_read_restart)
 	}
 	else
 	{
-		HandleYBStatus(YBCPgResetTransactionReadPoint(false));
+		YbXactStateNewReadPoint(false /* is_catalog_snapshot */ );
 		yb_maybe_sleep_on_txn_conflict(attempt);
 	}
 }
@@ -6602,7 +6603,7 @@ yb_exec_query_wrapper(MemoryContext exec_context,
 	YbResetRetryCounts();
 
 	if (IsYugaByteEnabled())
-		YBCPgResetRetryReadLimitCaps();
+		YBCPgEndReadRestartRetry();
 
 	/*
 	 * Reset the flag that tracks whether a non-atomic (in-procedure) COMMIT
@@ -7563,7 +7564,7 @@ PostgresMain(const char *dbname, const char *username)
 			/* New Query => Did not sent any data for the current query. */
 			YBMarkDataNotSentForCurrQuery();
 			/* Unclamp uncertainty window at the start of each new query. */
-			YBCPgSetClampUncertaintyWindow(false);
+			YbXactStateSetClampUncertaintyWindow(false);
 		}
 
 		switch (firstchar)

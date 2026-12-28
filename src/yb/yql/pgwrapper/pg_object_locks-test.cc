@@ -1608,7 +1608,7 @@ TEST_F(PgObjectLocksTestMixModeDuringPromotion, TestConcurrentTxnsMayNotTakeTabl
 // catalog operations from its first statement, whether or not it latched the object locking infra
 // auto flag, so promoting the flag under it changes nothing.
 //
-// The read path is observed through the read point that PgSession::UpdateReadPointForCatalogOps()
+// The read path is observed through the read point that PgSession::GetReadPointForCatalogOps()
 // logs under yb_debug_log_snapshot_mgmt, which runs only on the non-legacy path.
 TEST_F(PgObjectLocksTestMixModeDuringPromotion, TestCatalogOpModeStableAcrossPromotion) {
   const std::string kCatalogSnapshotLogLine = "Using catalog snapshot read time serial number";
@@ -4880,7 +4880,7 @@ class PgObjectLocksRetryTest : public PgObjectLocksTestRF1,
 TEST_P(PgObjectLocksRetryTest, TableLocksSurviveReadRestartRetry) {
   auto writer = ASSERT_RESULT(ConnectWriter());
   std::atomic<int> restarts{0};
-  SyncPoint::GetInstance()->SetCallBack("PgClientSession::RestartTransactionForRetry", [&](void*) {
+  SyncPoint::GetInstance()->SetCallBack("PgClientSession::KeepRestartLimits", [&](void*) {
     ++restarts;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_read_restart_with_probability) = 0;
   });
@@ -4932,7 +4932,7 @@ TEST_P(PgObjectLocksRetryTest, ReadRestartRetryConvergesWithInjectionOn) {
 
   std::atomic<int> restarts{0};
   SyncPoint::GetInstance()->SetCallBack(
-      "PgClientSession::RestartTransactionForRetry", [&](void*) { ++restarts; });
+      "PgClientSession::KeepRestartLimits", [&](void*) { ++restarts; });
   SyncPoint::GetInstance()->EnableProcessing();
 
   for (const auto isolation :
@@ -4964,7 +4964,7 @@ TEST_P(PgObjectLocksRetryTest, ReadRestartRetryKeepsLocalLimits) {
 
   std::atomic<int> restarts{0};
   SyncPoint::GetInstance()->SetCallBack(
-      "PgClientSession::RestartTransactionForRetry", [&](void*) { ++restarts; });
+      "PgClientSession::KeepRestartLimits", [&](void*) { ++restarts; });
   // Each tablet's read of the statement first commits a write to every tablet of lim. The write
   // lands after the statement's read time was picked and before this tablet is read.
   std::mutex mutex;
@@ -5014,7 +5014,7 @@ TEST_P(PgObjectLocksRetryTest, ReadRestartRetryLimitsEndWithTheTransaction) {
 
   std::atomic<int> retries{0};
   SyncPoint::GetInstance()->SetCallBack(
-      "PgClientSession::RestartTransactionForRetry", [&](void*) { ++retries; });
+      "PgClientSession::KeepRestartLimits", [&](void*) { ++retries; });
   SyncPoint::GetInstance()->EnableProcessing();
 
   auto call_with_injection = [&](const std::string& proc) {
@@ -5047,7 +5047,7 @@ TEST_P(PgObjectLocksRetryTest, IndexStaysConsistentUnderRetriedWrites) {
 
   std::atomic<int> retries{0};
   SyncPoint::GetInstance()->SetCallBack(
-      "PgClientSession::RestartTransactionForRetry", [&retries](void*) { ++retries; });
+      "PgClientSession::KeepRestartLimits", [&retries](void*) { ++retries; });
   SyncPoint::GetInstance()->EnableProcessing();
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_read_restart_with_probability) = 0.02;
 
@@ -5127,7 +5127,7 @@ class PgObjectLocksRetryReadTimeTest : public PgObjectLocksRetryTest {
   Status RunWithInjection(PGConn& writer, const std::string& stmt, int* retries) {
     std::atomic<int> count{0};
     SyncPoint::GetInstance()->SetCallBack(
-        "PgClientSession::RestartTransactionForRetry", [&count](void*) { ++count; });
+        "PgClientSession::KeepRestartLimits", [&count](void*) { ++count; });
     SyncPoint::GetInstance()->EnableProcessing();
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_read_restart_with_probability) = 1.0;
     auto status =

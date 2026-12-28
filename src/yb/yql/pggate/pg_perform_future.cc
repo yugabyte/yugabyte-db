@@ -45,8 +45,11 @@ Status PatchStatus(const Status& status, const PgObjectIds& relations) {
 
 } // namespace
 
-PerformFuture::PerformFuture(PerformResultFuture&& future, PgObjectIds&& relations)
-    : future_(std::move(future)), relations_(std::move(relations)) {
+PerformFuture::PerformFuture(
+    PerformResultFuture&& future, PgObjectIds&& relations,
+    std::optional<SessionKnowledge> knowledge_after_request)
+    : future_(std::move(future)), relations_(std::move(relations)),
+      knowledge_after_request_(knowledge_after_request) {
 }
 
 PerformFuture::~PerformFuture() {
@@ -72,6 +75,7 @@ Result<PerformFuture::Data> PerformFuture::Get(PgSession& session) {
   auto future = std::move(future_);
   auto result = VERIFY_RESULT(future.Get());
   RETURN_NOT_OK(PatchStatus(result.status, relations_));
+  session.ConfirmSessionKnowledge(knowledge_after_request_);
   session.TrySetCatalogReadPoint(result.catalog_read_time);
   auto& metrics = session.metrics();
   for (const auto& op : result.operations) {

@@ -23,6 +23,7 @@
 #include "yb/common/ddl_mode-test-util.h"
 #include "yb/common/entity_ids.h"
 #include "yb/common/pg_types.h"
+#include "yb/common/transaction.h"
 
 #include "yb/gutil/ref_counted.h"
 
@@ -37,6 +38,7 @@
 #include "yb/util/result.h"
 #include "yb/util/status_log.h"
 
+#include "yb/yql/pggate/pg_txn_manager.h"
 #include "yb/yql/pggate/pggate_flags.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
@@ -97,12 +99,19 @@ bool HasProcessableAbortInterruptNoOp() {
   return false;
 }
 
-bool IsInParallelModeNoOp() {
-  return false;
-}
-
 uint32_t GetInnermostSavepointSubTransactionIdNoOp() {
   return 0;
+}
+
+// Stands in for yb_xact_state.c, which owns the transaction state in a backend.
+YbcPgTxnState txn_state;
+
+void SetTxnInProgress(bool in_progress) {
+  txn_state.in_progress = in_progress;
+  txn_state.read_only = false;
+  txn_state.active_sub_transaction_id = kMinSubTransactionId;
+  ++txn_state.txn_serial_no;
+  txn_state.oldest_read_point = ++txn_state.read_point;
 }
 
 } // namespace
@@ -200,8 +209,11 @@ Status PggateTest::Init(
   callbacks.GetSessionReplicationOriginTimestamp = &GetSessionReplicationOriginTimestamp;
   callbacks.HasProcessableAbortInterrupt =
       &HasProcessableAbortInterruptNoOp;
-  callbacks.IsInParallelMode = &IsInParallelModeNoOp;
   callbacks.GetInnermostSavepointSubTransactionId = &GetInnermostSavepointSubTransactionIdNoOp;
+  txn_state = {};
+  txn_state.pg_isolation_level = static_cast<int>(PgIsolationLevel::REPEATABLE_READ);
+  txn_state.active_sub_transaction_id = kMinSubTransactionId;
+  callbacks.txn_state = &txn_state;
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_pggate_tserver_shared_memory_uuid) =
       cluster_->tablet_server(0)->instance_id().permanent_uuid();
@@ -264,11 +276,26 @@ void PggateTest::CommitDDLTransaction() {
 }
 
 void PggateTest::BeginTransaction() {
+  if (txn_state.in_progress) {
+    return;
+  }
+  SetTxnInProgress(true);
   CHECK_YBC_STATUS(YBCPgBeginTransaction(/*start_time=*/0, /*origination_time=*/0));
 }
 
 void PggateTest::CommitTransaction() {
-  CHECK_YBC_STATUS(YBCPgCommitPlainTransaction());
+  CHECK_YBC_STATUS(YBCPgPrepareToCommitPlainTransaction(/* ddl_commit_info= */ nullptr));
+  CHECK_YBC_STATUS(YBCPgCommitPlainTransaction(/* ddl_commit_info= */ nullptr));
+  if (txn_state.in_progress) {
+    SetTxnInProgress(false);
+  }
+}
+
+void PggateTest::AbortTransaction() {
+  CHECK_YBC_STATUS(YBCPgAbortPlainTransaction());
+  if (txn_state.in_progress) {
+    SetTxnInProgress(false);
+  }
 }
 
 void PggateTest::ExecCreateTableTransaction(YbcPgStatement pg_stmt) {

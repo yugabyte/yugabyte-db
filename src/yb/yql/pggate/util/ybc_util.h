@@ -200,8 +200,6 @@ void YBCSetHistoricalCatalogReadForCurrTxn(bool historical_catalog_read);
 bool YBCIsObjectLockingLatchedForCurrTxn();
 bool YBCIsHistoricalCatalogReadForCurrTxn();
 
-void YBCPgSetClampUncertaintyWindow(bool clamp);
-
 bool YBCIsAutoAnalyzeEnabled();
 
 void YBCSetupCgroups();

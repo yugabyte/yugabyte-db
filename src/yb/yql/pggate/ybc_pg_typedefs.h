@@ -395,6 +395,39 @@ typedef struct {
   uint32_t* aux;
 } YbcWaitEventInfoPtr;
 
+// How a read point gets its read time, while it has none. See ReadTimeSource in pg_client.proto.
+typedef enum {
+  YB_READ_TIME_PICKED_BY_TABLET,
+  YB_READ_TIME_PICKED_NOW,
+  YB_READ_TIME_PICKED_NOW_EXACT,
+  YB_READ_TIME_PICKED_NOW_DEFERRED,
+  YB_READ_TIME_PICKED_FOR_FOLLOWERS,
+} YbcReadTimeSource;
+
+// The state of the current transaction as far as pggate needs it. Postgres owns it, see
+// yb_xact_state.c, and pggate only reads it.
+typedef struct {
+  bool in_progress;
+  // XACT_* value, see YBGetEffectivePggateIsolationLevel.
+  int pg_isolation_level;
+  bool read_only;
+  bool deferrable;
+  uint64_t txn_serial_no;
+  uint32_t active_sub_transaction_id;
+  // The read point in use, and the oldest one that a snapshot had when the transaction started.
+  uint64_t read_point;
+  uint64_t oldest_read_point;
+  // Applies only while read_only is set.
+  bool follower_reads;
+  int32_t follower_read_staleness_ms;
+  // The current query got a strong object lock, which returns the latest hybrid time of all nodes.
+  // So its read points need no uncertainty window.
+  bool clamp_uncertainty_window;
+  // How the read point in use gets its read time, if it has none yet.
+  YbcReadTimeSource read_time_source;
+} YbcPgTxnState;
+
+// What an operation needs of the current transaction beyond its state so far.
 typedef struct {
   YbcPgMemctx (*GetCurrentYbMemctx)();
   const char* (*GetDebugQueryString)();
@@ -412,8 +445,9 @@ typedef struct {
   int64_t (*GetSessionReplicationOriginTimestamp)();
   bool (*HasProcessableAbortInterrupt)();
   /* xact.h */
-  bool (*IsInParallelMode)();
   uint32_t (*GetInnermostSavepointSubTransactionId)();
+  /* yb_xact_state.h */
+  const YbcPgTxnState *txn_state;
 } YbcPgCallbacks;
 
 typedef struct {
@@ -1149,13 +1183,15 @@ typedef struct {
 } YbcPgInitPostgresInfo;
 
 typedef struct {
+  YbcPgOid db_oid;
+  bool is_silent_altering;
+} YbcPgDdlCommitInfo;
+
+typedef struct {
+  // False when the transaction is already in progress.
+  bool start_transaction;
   int64_t xact_start_timestamp;
-  bool xact_read_only;
-  bool xact_deferrable;
   bool enable_tracing;
-  int effective_pggate_isolation_level;
-  bool read_from_followers_enabled;
-  int32_t follower_read_staleness_ms;
   // Unix microseconds; see yb_origination_time in pg_yb_utils.c.
   uint64_t origination_time;
 } YbcPgInitTransactionData;

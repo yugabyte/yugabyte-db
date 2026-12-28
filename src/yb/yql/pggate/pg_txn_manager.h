@@ -35,12 +35,12 @@
 #include "yb/tserver/tserver_fwd.h"
 
 #include "yb/util/enums.h"
-#include "yb/util/scope_exit.h"
 
 #include "yb/yql/pggate/pg_client.h"
 #include "yb/yql/pggate/pg_callbacks.h"
 #include "yb/yql/pggate/pg_gate_fwd.h"
 #include "yb/yql/pggate/pg_setup_perform_options_accessor_tag.h"
+#include "yb/yql/pggate/pg_session_knowledge.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
 
@@ -61,16 +61,13 @@ YB_STRONGLY_TYPED_BOOL(NonTransactionalWrites);
 YB_STRONGLY_TYPED_BOOL(SkipReadTimeOptions);
 YB_STRONGLY_TYPED_BOOL(IsCatalogSnapshot);
 
-struct TxnReadPoint {
-  uint64_t txn; // Transaction serial number
-  uint64_t read_time_serial_no; // Read time serial number
-};
-
+// Reads the state of the current transaction, which Postgres owns (YbcPgTxnState), and sends what
+// it is told to. Decides when an operation needs a DocDB transaction, and keeps what belongs to it.
+// Also kept here: DDL state, held object locks and imported snapshots.
 class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
  public:
   PgTxnManager(
-      PgClient* pg_client, YbcPgCallbacks pg_callbacks, bool backend_should_take_object_locks,
-      std::atomic<uint64_t>& next_read_time_serial_no);
+      PgClient* pg_client, YbcPgCallbacks pg_callbacks, bool backend_should_take_object_locks);
 
   ~PgTxnManager();
 
@@ -86,21 +83,13 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   // Used by query layer retries. Both apply the change on the tserver before returning.
   Status RecreateTransaction(SetupPerformOptionsAccessorTag tag);
   Status RestartTransaction(SetupPerformOptionsAccessorTag tag);
-  Status ResetTransactionReadPoint(bool is_catalog_snapshot);
-  Status EnsureReadPoint();
-  Status RestartReadPoint(SetupPerformOptionsAccessorTag tag);
-  void ResetRetryReadLimitCaps();
-  bool IsReadRestartRetryInProgress() const { return read_restart_retry_in_progress_; }
-  void SetActiveSubTransactionId(SubTransactionId id);
+  void SetReadRestartRetry(bool value) { is_read_restart_retry_ = value; }
+  bool IsReadRestartRetryInProgress() const { return is_read_restart_retry_; }
   Status SetDdlStateInPlainTransaction();
   Status CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info);
   Status AbortPlainTransaction();
-  Status SetPgIsolationLevel(int isolation);
   PgIsolationLevel GetPgIsolationLevel() const;
-  void SetReadOnly(bool read_only);
   Status SetEnableTracing(bool tracing);
-  void UpdateFollowerReadsConfig(bool enable_follower_reads, int32_t staleness);
-  Status SetDeferrable(bool deferrable);
   Status EnterSeparateDdlTxnMode();
   Status ExitSeparateDdlTxnModeWithAbort();
   Status ExitSeparateDdlTxnModeWithCommit(uint32_t db_oid, bool is_silent_altering);
@@ -111,7 +100,7 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   void SetTransactionHasWrites();
   Result<bool> TransactionHasNonTransactionalWrites() const;
 
-  bool IsTxnInProgress() const { return txn_in_progress_; }
+  bool IsTxnInProgress() const { return txn_state().in_progress; }
   IsolationLevel GetIsolationLevel() const { return isolation_level_; }
   bool IsSerializableIsolation() const {
     return isolation_level_ == IsolationLevel::SERIALIZABLE_ISOLATION;
@@ -139,7 +128,7 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   // (2) Fast-path txns don't face read restart errors because
   //    they pick a read time after conflict resolution.
   bool ShouldDeferReadPoint() const {
-    return (read_only_ && deferrable_) ||
+    return (txn_state().read_only && txn_state().deferrable) ||
            yb_read_after_commit_visibility == YB_DEFERRED_READ_AFTER_COMMIT_VISIBILITY;
   }
 
@@ -149,19 +138,24 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
       SkipReadTimeOptions skip_read_time_options = SkipReadTimeOptions::kFalse,
       IsCatalogSnapshot is_catalog_snapshot = IsCatalogSnapshot::kFalse);
 
+  // What the session will know after it executed the request that SetupPerformOptions was called for.
+  // Pass it to ConfirmSessionKnowledge after a successful response. Not for a request that the
+  // session can answer without executing the commands.
+  std::optional<SessionKnowledge> TakeKnowledgeAfterRequest() {
+    return std::exchange(knowledge_after_request_, std::nullopt);
+  }
+  void ConfirmSessionKnowledge(const std::optional<SessionKnowledge>& knowledge);
+
   double GetTransactionPriority() const;
   YbcTxnPriorityRequirement GetTransactionPriorityType() const;
 
-  void DumpSessionState(YbcPgSessionState* session_data);
-  void RestoreSessionState(const YbcPgSessionState& session_data);
-
   [[nodiscard]] YbcReadPointHandle GetCurrentReadPoint() const;
-  [[nodiscard]] YbcReadPointHandle GetMaxReadPoint() const;
-  [[nodiscard]] TxnReadPoint GetCurrentReadPointState() const;
-  Status RestoreReadPoint(YbcReadPointHandle read_point);
-  // Restores the read point to saved_read_point.read_time, but only if the current
-  // txn matches saved_read_point.txn. If txn doesn't match, no restore is performed.
-  Status RestoreReadPoint(const TxnReadPoint& saved_read_point);
+  // Catalog operations use the read point of the catalog snapshot instead of the one that Postgres
+  // has in use. Returns the previous value, because catalog operations can be nested.
+  std::optional<YbcReadPointHandle> SetCatalogReadPoint(
+      std::optional<YbcReadPointHandle> read_point) {
+    return std::exchange(catalog_read_point_, read_point);
+  }
   Result<YbcReadPointHandle> RegisterSnapshotReadTime(uint64_t read_time, bool use_read_time);
 
   Result<std::string> ExportSnapshot(
@@ -191,17 +185,8 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
 
   YbcTxnPriorityRequirement GetTxnPriorityRequirement() const;
 
-  auto TemporaryDisableReadTimeHistoryCutoff() {
-    const auto original_value = is_read_time_history_cutoff_disabled_;
-    is_read_time_history_cutoff_disabled_ = true;
-    return ScopeExit(
-        [this, original_value] { is_read_time_history_cutoff_disabled_ = original_value; });
-  }
-
   bool UsingObjectLocksGloballyForCurrentTxn() const;
   bool UsingObjectLocksLocally() const;
-
-  void SetClampUncertaintyWindow(bool clamp) { clamp_uncertainty_window_ = clamp; }
 
   void SetConnectedDatabaseOid(PgOid oid) { connected_database_oid_ = oid; }
   PgOid connected_database_oid() const { return connected_database_oid_; }
@@ -212,40 +197,9 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   }
 
  private:
-  class SerialNo {
-   public:
-    explicit SerialNo(std::atomic<uint64_t>& next_read_time_serial_no);
-    void Set(uint64_t txn_serial_no, uint64_t read_time_serial_no);
-    void IncTxn(bool preserve_read_time_history, YbcReadPointHandle catalog_read_time_serial_no);
-    void IncReadTime();
-    void IncMaxReadTime();
-    Status RestoreReadTime(uint64_t read_time_serial_no);
-    [[nodiscard]] uint64_t txn() const { return txn_; }
-    [[nodiscard]] uint64_t read_time() const { return read_time_; }
-    [[nodiscard]] uint64_t min_read_time() const { return min_read_time_; }
-    [[nodiscard]] uint64_t max_read_time() const { return max_read_time_; }
-    std::string ToString() const {
-      return YB_CLASS_TO_STRING(txn, read_time, min_read_time, max_read_time);
-    }
+  const YbcPgTxnState& txn_state() const { return *pg_callbacks_.txn_state; }
 
-   private:
-    uint64_t NextReadTimeSerialNo();
-
-    std::atomic<uint64_t>& next_read_time_serial_no_;
-    uint64_t txn_;
-    uint64_t read_time_;
-    // Txn may have multiple valid read time values (i.e. multiple read times inside
-    // same transaction). The [min_read_time_, max_read_time_] segment describes the set of
-    // valid values for read_time_ for current txn_. The RestoreReadTime method checks that
-    // read_time_serial_no has a valid value in context of current txn_.
-    uint64_t min_read_time_;
-    uint64_t max_read_time_;
-  };
-
-  YB_STRONGLY_TYPED_BOOL(NeedsHigherPriorityTxn);
-  YB_STRONGLY_TYPED_BOOL(SavePriority);
-
-  void ResetTxnAndSession();
+  void ResetSession();
 
   // Whether the lock is known to be held by the current transaction in a live subtransaction.
   [[nodiscard]] bool IsObjectLockHeld(
@@ -255,25 +209,18 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   void ClearHeldObjectLocks();
   void StartNewSession();
   using RetryRequestPB = tserver::PgRestartTransactionForRetryRequestPB;
-  Result<tserver::PgRestartTransactionForRetryResponsePB> RestartTransactionForRetry(
+  Status RestartTransactionForRetry(
       SetupPerformOptionsAccessorTag tag, RetryRequestPB::Kind kind);
-  void CapRetryReadLimits(const tserver::PgRestartTransactionForRetryResponsePB& resp);
-  Status RecreateTransaction(SavePriority save_priority);
-  Status SetupReadTimeOptions(
+  Status SetupSeparateDdlReadTimeOptions(
       tserver::PgPerformOptionsPB::ReadTimeOptionsPB& read_time_options,
-      std::optional<ReadTimeAction> read_time_action,
-      NonTransactionalWrites ops_has_non_transactional_writes,
-      SkipReadTimeOptions skip_read_time_options,
-      IsCatalogSnapshot is_catalog_snapshot);
+      SkipReadTimeOptions skip_read_time_options, IsCatalogSnapshot is_catalog_snapshot) const;
   bool ShouldResetReadTime(std::optional<ReadTimeAction> read_time_action) const;
   bool ShouldClamp() const;
   void ClampCatalogReadTime(
       tserver::PgPerformOptionsPB::ReadTimeOptionsPB& read_time_options) const;
   Status CheckConflictsAcrossReadTimeOptions(
-      const tserver::PgPerformOptionsPB::ReadTimeOptionsPB& read_time_options,
       std::optional<ReadTimeAction> read_time_action,
-      tserver::ReadTimeManipulation manipulation,
-      NonTransactionalWrites ops_has_non_transactional_writes) const;
+      NonTransactionalWrites ops_has_non_transactional_writes, bool has_read_time) const;
 
   bool UsesFollowerReads() const;
 
@@ -287,7 +234,18 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   Status FinishPlainTransaction(
       Commit commit, const std::optional<PgDdlCommitInfo>& ddl_commit_info);
 
-  void IncTxnSerialNo();
+  tserver::ReadTimeSource GetReadTimeSource(
+      IsCatalogSnapshot is_catalog_snapshot, std::optional<ReadTimeAction> read_time_action) const;
+  // Names the transaction and read point of the request, and adds a command for each thing that the
+  // session does not know yet.
+  Status AddSessionCommands(
+      tserver::PgPerformOptionsPB& options,
+      NonTransactionalWrites ops_has_non_transactional_writes,
+      std::optional<ReadTimeAction> read_time_action, SkipReadTimeOptions skip_read_time_options,
+      IsCatalogSnapshot is_catalog_snapshot);
+
+  // The session forgets its transaction, for example at the end.
+  void ForgetSessionKnowledge();
 
   Status ExitSeparateDdlTxnMode(const std::optional<PgDdlCommitInfo>& commit_info);
 
@@ -300,26 +258,25 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
 
   PgClient* client_;
 
-  bool txn_in_progress_ = false;
+  // NON_TRANSACTIONAL until an operation needs a DocDB transaction.
   IsolationLevel isolation_level_ = IsolationLevel::NON_TRANSACTIONAL;
-  SerialNo serial_no_;
-  SubTransactionId active_sub_transaction_id_ = kMinSubTransactionId;
-  // Each read restart of the statement being retried reports the global and per-tablet local limits
-  // of the read point that faced it; these keep the lowest of each across those restarts, and read
-  // points picked for the retry are capped at them.
-  HybridTime retry_global_limit_cap_;
-  google::protobuf::Map<std::string, uint64_t> retry_local_limit_caps_;
-  bool read_restart_retry_in_progress_ = false;
-  tserver::ReadTimeManipulation read_time_manipulation_ = tserver::ReadTimeManipulation::NONE;
+  std::optional<uint64_t> priority_;
+  // Has the transaction written to non temporary tables? Together with isolation_level_ it tells
+  // whether the writes used the "fast path". It says nothing about read only: a transaction can
+  // become read only after it has written. Writes made for object locking do not count.
+  bool has_writes_ = false;
+
+  std::optional<YbcReadPointHandle> catalog_read_point_;
+
+  // What the session knows for sure, and what it will know after the last request was executed.
+  SessionKnowledge session_knowledge_;
+  std::optional<SessionKnowledge> knowledge_after_request_;
+  // The query is retried after a read restart, see PgSessionCommandPB::UseReadPointPB.
+  bool is_read_restart_retry_ = false;
   bool in_txn_blk_ = false;
   bool read_only_stmt_ = false;
 
-  // Postgres transaction characteristics.
-  PgIsolationLevel pg_isolation_level_ = PgIsolationLevel::REPEATABLE_READ;
-  bool read_only_ = false;
   bool enable_tracing_ = false;
-  std::optional<uint64_t> follower_read_staleness_ms_;
-  bool deferrable_ = false;
 
   // DDL state is set either when entering a separate DDL transaction or when executing a DDL
   // statement within a regular transaction block with transactional DDL enabled i.e.,
@@ -327,11 +284,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   // stays set until the lifetime of the transaction.
   std::optional<DdlState> ddl_state_;
 
-  // On a transaction conflict error we want to recreate the transaction with the same priority as
-  // the last transaction. This avoids the case where the current transaction gets a higher priority
-  // and cancels the other transaction.
-  std::optional<uint64_t> priority_;
-  SavePriority use_saved_priority_ = SavePriority::kFalse;
   int64_t pg_txn_start_us_ = 0;
   PgOid connected_database_oid_ = kPgInvalidOid;
   // Unix microseconds; see yb_origination_time in pg_yb_utils.c.
@@ -340,22 +292,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   bool has_exported_snapshots_ = false;
 
   YbcPgCallbacks pg_callbacks_;
-  // The transaction manager tracks the following semantics:
-  // 1. read_only_: Is the current transaction marked as read-only? A read-only transaction is one
-  //                that does not write to non temporary tables. This is a postgres construct that
-  //                is determined by the GUCs "default_transaction_read_only" and
-  //                "transaction_read_only". Note that a transaction can be marked as read-only
-  //                after it has already performed some writes.
-  // 2. read_only_stmt_: Does the current statement write to non temporary tables? Relevant in the
-  //                     context of read-only transactions, where all statements must be read-only.
-  // 3. has_writes_: Has the current transaction performed any writes to non temporary tables?
-  //                 This is used to track whether the transaction writes use the "fast path".
-  //                 Note that a transaction can be marked as non-read-only and not have any writes.
-  //                 The reverse is also true: a transaction can be marked as read-only and still
-  //                 have writes (before it was marked as read-only). So, no conclusion can be drawn
-  //                 about the transaction's read-only status based on the has_writes_ flag.
-  //                 This flag does not include writes made for object locking.
-  bool has_writes_ = false;
 
   const bool backend_should_take_object_locks_;
 
@@ -364,8 +300,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   // Object locks known to be held by the current transaction, see HeldObjectLocks in the .cc file.
   class HeldObjectLocks;
   const std::unique_ptr<HeldObjectLocks> held_object_locks_;
-  bool is_read_time_history_cutoff_disabled_{false};
-  bool clamp_uncertainty_window_{false};
 
 #ifndef NDEBUG
  public:

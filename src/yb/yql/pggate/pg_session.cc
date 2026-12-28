@@ -46,6 +46,7 @@
 #include "yb/util/lw_function.h"
 #include "yb/util/oid_generator.h"
 #include "yb/util/result.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 
 #include "yb/yql/pggate/pg_client.h"
@@ -230,7 +231,7 @@ Result<bool> ShouldHandleTransactionally(const PgTxnManager& txn_manager,
   // catalog mode, such a read can't join the transaction, because an earlier table read may have
   // pinned the transaction's read point to yb_read_time.  In transactional catalog mode it still
   // joins, which is fine: catalog reads there first switch to their own catalog snapshot
-  // read point (see UpdateReadPointForCatalogOps).
+  // read point (see GetReadPointForCatalogOps).
   const auto read_catalog_as_of_now =
       op.is_read() && yb_read_time != 0 && yb_read_time_skip_catalog;
   if (txn_manager.IsDdlMode() ||
@@ -493,12 +494,11 @@ class PgSession::RunHelper {
     if (ops_info_.ops.Empty() && pg_session_.buffering_enabled_ &&
         !force_non_bufferable_ && op->is_write()) {
         if (PREDICT_FALSE(yb_debug_log_docdb_requests)) {
-          const auto rp = pg_session_.pg_txn_manager_->GetCurrentReadPointState();
-          LOG_WITH_PREFIX(INFO)
+                    LOG_WITH_PREFIX(INFO)
               << "Buffering operation on table "
               << table.table_name().table_name()
-              << ", txn_serial_no: " << rp.txn
-              << ", read_time_serial_no: " << rp.read_time_serial_no
+              << ", txn_serial_no: " << pg_session_.pg_callbacks_.txn_state->txn_serial_no
+              << ", read_time_serial_no: " << pg_session_.pg_txn_manager_->GetCurrentReadPoint()
               << ": " << op->ToString();
         }
         return buffer.Add(table,
@@ -537,12 +537,11 @@ class PgSession::RunHelper {
     }
 
     if (PREDICT_FALSE(yb_debug_log_docdb_requests)) {
-      const auto rp = pg_session_.pg_txn_manager_->GetCurrentReadPointState();
-      LOG_WITH_PREFIX(INFO)
+            LOG_WITH_PREFIX(INFO)
           << "Applying operation on table "
           << table.table_name().table_name()
-          << ", txn_serial_no: " << rp.txn
-          << ", read_time_serial_no: " << rp.read_time_serial_no
+          << ", txn_serial_no: " << pg_session_.pg_callbacks_.txn_state->txn_serial_no
+          << ", read_time_serial_no: " << pg_session_.pg_txn_manager_->GetCurrentReadPoint()
           << ": " << op->ToString();
     }
 
@@ -1106,9 +1105,15 @@ Result<PerformFuture> PgSession::Perform(BufferableOperations&& ops, PerformOpti
   PgObjectIds relations;
   std::move(ops).MoveTo(operations, relations);
   PublishPendingRpcTableInfo(operations, table_cache_);
+  // The response cache and the session of historical reads do not execute the commands.
+  std::optional<SessionKnowledge> knowledge_after_request;
+  if (!ops_options.use_legacy_catalog_session && !ops_options.cache_options &&
+      !historical_read_context_) {
+    knowledge_after_request = pg_txn_manager_->TakeKnowledgeAfterRequest();
+  }
   return PerformFuture(
       pg_client_.PerformAsync(&options, std::move(operations), metrics_),
-      std::move(relations));
+      std::move(relations), knowledge_after_request);
 }
 
 InsertOnConflictBuffer& PgSession::GetInsertOnConflictBuffer(void* plan) {
@@ -1207,6 +1212,10 @@ void PgSession::SetupPerformOptionsForSeparateDdlTxn(
   options->set_origination_ht(pg_txn_manager_->GetOriginationHt());
 }
 
+void PgSession::ConfirmSessionKnowledge(const std::optional<SessionKnowledge>& knowledge) {
+  pg_txn_manager_->ConfirmSessionKnowledge(knowledge);
+}
+
 void PgSession::SetTransactionHasWrites() {
   pg_txn_manager_->SetTransactionHasWrites();
 }
@@ -1272,21 +1281,16 @@ Status PgSession::ValidatePlacements(
   return Status::OK();
 }
 
-Result<TxnReadPoint> PgSession::UpdateReadPointForCatalogOps(PgOid catalog_table_oid) {
-  const auto original_read_point = pg_txn_manager_->GetCurrentReadPointState();
-  auto catalog_read_time_serial_no = pg_callbacks_.GetCatalogSnapshotReadPoint(
+Result<YbcReadPointHandle> PgSession::GetReadPointForCatalogOps(PgOid catalog_table_oid) {
+  const auto read_point = pg_callbacks_.GetCatalogSnapshotReadPoint(
       catalog_table_oid, /* create_if_not_exists = */ true);
   LOG_IF(INFO, VLOG_IS_ON(2) || yb_debug_log_snapshot_mgmt)
-      << "Using catalog snapshot read time serial number: " << catalog_read_time_serial_no
-      << " and saving read time serial no " << original_read_point.read_time_serial_no
-      << " for txn no " << original_read_point.txn;
-  RSTATUS_DCHECK(
-      catalog_read_time_serial_no != 0, IllegalState, "Catalog snapshot read time is 0");
+      << "Using catalog snapshot read time serial number: " << read_point
+      << " instead of " << pg_txn_manager_->GetCurrentReadPoint();
+  RSTATUS_DCHECK(read_point != 0, IllegalState, "Catalog snapshot read time is 0");
   // Changing snapshots. Buffered writes are on the current snapshot. Flush them before the switch.
-  RETURN_NOT_OK(FlushBufferedEntities(
-      PgFlushDebugContext::SwitchToCatalogSnapshot(catalog_read_time_serial_no)));
-  RETURN_NOT_OK(pg_txn_manager_->RestoreReadPoint(catalog_read_time_serial_no));
-  return original_read_point;
+  RETURN_NOT_OK(FlushBufferedEntities(PgFlushDebugContext::SwitchToCatalogSnapshot(read_point)));
+  return read_point;
 }
 
 template<class Generator>
@@ -1315,14 +1319,22 @@ Result<PerformFuture> PgSession::DoRunAsync(
     RETURN_NOT_OK(Flush(explicit_row_lock_buffer_));
   }
   auto force_non_bufferable = options.force_non_bufferable;
-  std::optional<TxnReadPoint> read_point_before_catalog_ops;
+  bool uses_catalog_read_point = false;
+  std::optional<YbcReadPointHandle> outer_catalog_read_point;
+  auto restore_read_point = ScopeExit([&] {
+    if (uses_catalog_read_point) {
+      pg_txn_manager_->SetCatalogReadPoint(outer_catalog_read_point);
+    }
+  });
   if (!YBCIsLegacyModeForCatalogOps() &&
       first_table.schema().table_properties().is_ysql_catalog_table()) {
     // TODO(#29284): Are catalog writes buffered in the legacy mode? Allow buffering of catalog
     // writes.
     force_non_bufferable = ForceNonBufferable::kTrue;
-    read_point_before_catalog_ops.emplace(VERIFY_RESULT(UpdateReadPointForCatalogOps(
-        first_table.pg_table_id().object_oid)));
+    const auto read_point = VERIFY_RESULT(GetReadPointForCatalogOps(
+        first_table.pg_table_id().object_oid));
+    outer_catalog_read_point = pg_txn_manager_->SetCatalogReadPoint(read_point);
+    uses_catalog_read_point = true;
   }
   RunHelper runner(
       this, group_session_type, options.in_txn_limit, force_non_bufferable);
@@ -1367,14 +1379,9 @@ Result<PerformFuture> PgSession::DoRunAsync(
     RETURN_NOT_OK(processor(table_op));
   }
   auto result = runner.Flush(std::move(cache_options), connection_prefetch);
-  if (read_point_before_catalog_ops) {
-    LOG_IF(INFO, VLOG_IS_ON(2) || yb_debug_log_snapshot_mgmt)
-        << "Restoring original read time serial no to "
-        << read_point_before_catalog_ops->read_time_serial_no
-        << " for txn no " << read_point_before_catalog_ops->txn;
-    RETURN_NOT_OK(FlushBufferedEntities(PgFlushDebugContext::ChangeTxnSnapshot(
-        read_point_before_catalog_ops->read_time_serial_no)));
-    RETURN_NOT_OK(pg_txn_manager_->RestoreReadPoint(*read_point_before_catalog_ops));
+  if (uses_catalog_read_point) {
+    RETURN_NOT_OK(FlushBufferedEntities(
+        PgFlushDebugContext::ChangeTxnSnapshot(pg_txn_manager_->GetCurrentReadPoint())));
   }
   return result;
 }

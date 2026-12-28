@@ -25,6 +25,7 @@ backend_sources += files(
   'xlogstats.c',
   'xlogutils.c',
   'xlogwait.c',
+  'yb_xact_state.c',
 )
 
 # used by frontend programs to build a frontend xlogreader

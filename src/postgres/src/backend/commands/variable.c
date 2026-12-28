@@ -42,6 +42,7 @@
 #include "utils/varlena.h"
 
 /* YB includes */
+#include "access/yb_xact_state.h"
 #include "pg_yb_utils.h"
 
 /*
@@ -582,7 +583,7 @@ assign_transaction_read_only(bool newval, void *extra)
 	XactReadOnly = newval;
 	if (YBTransactionsEnabled())
 	{
-		HandleYBStatus(YBCPgSetTransactionReadOnly(XactReadOnly));
+		YbXactStateSetReadOnly(XactReadOnly);
 	}
 }
 
@@ -644,7 +645,7 @@ yb_assign_XactIsoLevel(int newval, void *extra)
 {
 	XactIsoLevel = newval;
 	if (YBTransactionsEnabled())
-		HandleYBStatus(YBCPgSetTransactionIsolationLevel(YBGetEffectivePggateIsolationLevel()));
+		YbXactStateSetIsolationLevel(YBGetEffectivePggateIsolationLevel());
 }
 
 bool
@@ -748,8 +749,8 @@ assign_follower_reads(bool newval, void *extra)
 
 	yb_read_from_followers = newval;
 	if (YBTransactionsEnabled())
-		HandleYBStatus(YBCPgUpdateFollowerReadsConfig(YBReadFromFollowersEnabled(),
-													  YBFollowerReadStalenessMs()));
+		YbXactStateSetFollowerReads(YBReadFromFollowersEnabled(),
+									YBFollowerReadStalenessMs());
 }
 
 bool
@@ -797,8 +798,8 @@ assign_follower_read_staleness_ms(int32_t newval, void *extra)
 {
 	yb_follower_read_staleness_ms = newval;
 	if (YBTransactionsEnabled() && !YBFollowerReadsBehaviorBefore20482())
-		HandleYBStatus(YBCPgUpdateFollowerReadsConfig(YBReadFromFollowersEnabled(),
-													  YBFollowerReadStalenessMs()));
+		YbXactStateSetFollowerReads(YBReadFromFollowersEnabled(),
+									YBFollowerReadStalenessMs());
 }
 
 /*
@@ -834,7 +835,7 @@ assign_transaction_deferrable(bool newval, void *extra)
 	XactDeferrable = newval;
 	if (YBTransactionsEnabled())
 	{
-		HandleYBStatus(YBCPgSetTransactionDeferrable(XactDeferrable));
+		YbXactStateSetDeferrable(XactDeferrable);
 	}
 }
 
