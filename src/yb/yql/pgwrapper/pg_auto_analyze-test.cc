@@ -2191,6 +2191,30 @@ TEST_F(PgConcurrentDDLAnalyzeTest, ConcurrentDDLAnalyzeMultiTable) {
 // the test suite would fail.
 class PgAnalyzeReadBufferLimitTest : public LibPqTestBase {
  protected:
+  void SetUp() override {
+    LibPqTestBase::SetUp();
+    // The LISTEN/NOTIFY bootstrap's relcache preload (~4.4MB) nearly fills the read buffer, so
+    // no YSQL connection may open until it is over. Ask the master first: it needs no connection.
+    ASSERT_OK(WaitForListenNotifyTableOnMaster());
+    ASSERT_OK(WaitForListenNotifyBootstrap());
+  }
+
+  Status WaitForListenNotifyTableOnMaster() {
+    auto client = VERIFY_RESULT(cluster_->CreateClient());
+    return LoggedWaitFor(
+        [&client] { return ListenNotifyTableExists(*client); },
+        60s * kTimeMultiplier,
+        "LISTEN/NOTIFY bootstrap to create its table");
+  }
+
+  static Result<bool> ListenNotifyTableExists(client::YBClient& client) {
+    const auto tables = VERIFY_RESULT(client.ListTables(
+        /* filter= */ master::kPgYbNotificationsTableName,
+        /* exclude_ysql= */ false,
+        /* ysql_db_filter= */ master::kYbSystemDbName));
+    return !tables.empty();
+  }
+
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     options->extra_tserver_flags.push_back("--ysql_enable_auto_analyze=false");
     // Set the read buffer memory limit low, but still high enough to successfully establish a
@@ -2198,9 +2222,6 @@ class PgAnalyzeReadBufferLimitTest : public LibPqTestBase {
     // connection (the relcache preload, ~4.5MB) and the ~7.2MB ANALYZE payload each test below
     // generates; a connection cannot be established at all if it is under the former.
     options->extra_tserver_flags.push_back("--read_buffer_memory_limit=5000000");
-    // The LISTEN/NOTIFY bootstrap's yb_system relcache preload (~4.4MB) can run concurrently with
-    // the test's connect or ANALYZE, and together they exceed the limit, so one call is dropped.
-    options->extra_master_flags.push_back("--ysql_yb_enable_listen_notify=false");
   }
 };
 
