@@ -29,13 +29,6 @@ namespace yb {
 
 namespace cdc {
 
-enum class UnqualifiedEntityType {
-  kTable,
-  kTablet,
-};
-
-std::string ToString(UnqualifiedEntityType entity_type);
-
 class CDCSDKVirtualWAL {
  public:
   explicit CDCSDKVirtualWAL(
@@ -228,7 +221,7 @@ class CDCSDKVirtualWAL {
   // Returns OK iff FLAGS_cdc_skip_unqualified_tables_for_polling allows leaving the unqualified
   // table or tablet out of the polling list.
   Status CheckUnqualifiedEntityCanBeSkipped(
-      UnqualifiedEntityType entity_type, const std::string& entity_id) const;
+      const std::string& entity_type, const std::string& entity_id) const;
 
   std::string LogPrefix() const;
 

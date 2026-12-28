@@ -23,7 +23,6 @@
 #include "yb/master/sys_catalog_constants.h"
 
 #include "yb/util/backoff_waiter.h"
-#include "yb/util/enums.h"
 #include "yb/util/status_format.h"
 #include "yb/util/uuid.h"
 
@@ -539,7 +538,7 @@ Status CDCSDKVirtualWAL::GetTabletListAndCheckpoint(
 
     // Polling an expired / not-of-interest tablet would render the slot useless.
     if (cdc_service_->CheckTabletExpiredOrNotOfInterest(tablet_info, *entry_opt->active_time)) {
-      RETURN_NOT_OK(CheckUnqualifiedEntityCanBeSkipped(UnqualifiedEntityType::kTablet, tablet_id));
+      RETURN_NOT_OK(CheckUnqualifiedEntityCanBeSkipped("tablet", tablet_id));
       continue;
     }
 
@@ -2063,32 +2062,21 @@ Result<std::unordered_set<TableId>> CDCSDKVirtualWAL::CheckForUnqualifiedTables(
   std::unordered_set<TableId> unqualified_tables;
   for (const auto& table_id : stream_metadata.GetUnqualifiedTableIds()) {
     if (table_ids.contains(table_id)) {
-      RETURN_NOT_OK(CheckUnqualifiedEntityCanBeSkipped(UnqualifiedEntityType::kTable, table_id));
+      RETURN_NOT_OK(CheckUnqualifiedEntityCanBeSkipped("table", table_id));
       unqualified_tables.insert(table_id);
     }
   }
   return unqualified_tables;
 }
 
-std::string ToString(UnqualifiedEntityType entity_type) {
-  switch (entity_type) {
-    case UnqualifiedEntityType::kTable:
-      return "table";
-    case UnqualifiedEntityType::kTablet:
-      return "tablet";
-  }
-  FATAL_INVALID_ENUM_VALUE(UnqualifiedEntityType, entity_type);
-}
-
 Status CDCSDKVirtualWAL::CheckUnqualifiedEntityCanBeSkipped(
-    UnqualifiedEntityType entity_type, const std::string& entity_id) const {
-  const auto entity_type_name = ToString(entity_type);
+    const std::string& entity_type, const std::string& entity_id) const {
   SCHECK_FORMAT(
       FLAGS_cdc_skip_unqualified_tables_for_polling, IllegalState,
       "Cannot add $0: $1 to the polling list as it has been unqualified for stream: $2. To skip "
       "adding this $0 and proceed enable the flag cdc_skip_unqualified_tables_for_polling.",
-      entity_type_name, entity_id, stream_id_);
-  LOG_WITH_PREFIX(WARNING) << "Not adding " << entity_type_name << ": " << entity_id
+      entity_type, entity_id, stream_id_);
+  LOG_WITH_PREFIX(WARNING) << "Not adding " << entity_type << ": " << entity_id
                            << " to the polling list as it has been unqualified for stream: "
                            << stream_id_;
   return Status::OK();
