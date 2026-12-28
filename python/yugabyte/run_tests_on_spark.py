@@ -254,7 +254,11 @@ S3_DOWNLOAD_TIMEOUT_SEC = 5 * 60
 
 # The format of the base build record this understands (see make_baseline_conf_from_record).
 BASELINE_RECORD_FORMAT = 1
+# How long to wait for the cloud CLI to read or describe one small object.
 STORAGE_READ_TIMEOUT_SEC = 120
+# What the gcloud and aws CLIs print when the object to read is not there. Anything else, such as
+# access denied, says nothing about whether it is.
+STORAGE_NOT_FOUND_MESSAGES = ('matched no objects', '(404)', '(NoSuchKey)')
 
 # How many times Spark gets to run a task whose worker cannot set up or run a build that is checked
 # there (TestConfig.check_build_runs) before the task gives up on its test and reports it as not
@@ -262,6 +266,9 @@ STORAGE_READ_TIMEOUT_SEC = 120
 # default), at which Spark fails the whole job.
 UNRUNNABLE_BUILD_MAX_TASK_ATTEMPTS = 3
 BUILD_CHECK_TIMEOUT_SEC = 30
+# How long a worker may take to install the thirdparty of a build that is checked there. The check
+# runs before the timer that ends a test that takes too long.
+THIRDPARTY_INSTALL_TIMEOUT_SEC = 10 * 60
 
 # The untar script's first command: it waits for the lock on fd 200, which the script opens on the
 # lock file. A caller that already holds that lock (hold_archive_lock) puts the no-op in its place.
@@ -489,8 +496,13 @@ def storage_object_age_sec(url: str) -> Optional[float]:
     else:
         describe_cmd = ['aws', 's3api', 'head-object', '--bucket', bucket, '--key', object_name,
                         '--query', 'LastModified', '--output', 'text']
-    result = subprocess.run(
-        describe_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        result = subprocess.run(
+            describe_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, timeout=STORAGE_READ_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired:
+        logging.warning("Timed out describing %s", url)
+        return None
     created = result.stdout.strip()
     if result.returncode != 0 or not created:
         return None
@@ -513,23 +525,26 @@ def storage_copy_cmd(source: str, destination: str) -> List[str]:
 
 
 def read_storage_object(url: str) -> Optional[str]:
-    """The text of a small GCS or S3 object, or None if it is not there or cannot be read."""
+    """
+    The text of a small GCS or S3 object, or None if it is not there. Raises IOError if that cannot
+    be told or the object cannot be read.
+    """
     if parse_storage_url(url)[0] == 'gs':
         read_cmd = ['gcloud', 'storage', 'cat', url]
     else:
         read_cmd = storage_copy_cmd(url, '-')
     try:
         result = subprocess.run(
-            read_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            read_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=STORAGE_READ_TIMEOUT_SEC)
         if result.returncode == 0:
             return result.stdout.decode('utf-8')
-        # The CLI's own message is what tells a missing object from one we may not read.
-        reason = result.stderr.decode('utf-8', 'replace').strip()[-500:]
     except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as error:
-        reason = str(error)
-    logging.info("Could not read %s: %s", url, reason)
-    return None
+        raise IOError("Could not read %s: %s" % (url, error))
+    message = result.stderr.decode('utf-8', 'replace').strip()
+    if any(not_found in message for not_found in STORAGE_NOT_FOUND_MESSAGES):
+        return None
+    raise IOError("Could not read %s: %s" % (url, message[-500:]))
 
 
 def publish_archive_to_storage(conf: yb_dist_tests.TestConfig, prefix: Optional[str]) -> None:
@@ -822,6 +837,9 @@ def copy_spark_stderr(
     :param build_host: Host to which the log will be copied.
     :return: None
     """
+    if conf.recorded_files is not None:
+        # The build host has no copy of this tree to put the log into.
+        return artifact_upload.FileTransferResult()
     try:
         from pyspark import SparkFiles  # type: ignore
         spark_stderr_src = os.path.join(os.path.abspath(SparkFiles.getRootDirectory()), 'stderr')
@@ -851,15 +869,23 @@ def join_build_root_with(conf: yb_dist_tests.TestConfig, rel_path: str) -> str:
     return os.path.join(conf.build_root, rel_path)
 
 
+# Installs the thirdparty of conf's build where YB_THIRDPARTY_DIR says, unless it is there. Needs
+# BUILD_ROOT in the environment.
+def install_thirdparty_if_missing(
+        conf: yb_dist_tests.TestConfig, timeout_sec: Optional[float] = None) -> None:
+    if not os.path.isdir(os.environ.get('YB_THIRDPARTY_DIR', '')):
+        subprocess.check_call(
+            [os.path.join(conf.yb_src_root, 'build-support', 'find_or_download_thirdparty.sh')],
+            timeout=timeout_sec)
+
+
 # Runs on a Spark worker, once conf's tree is in place. Raises if the build does not run here.
 #
 # Runs bin/run-with-timeout, the binary every C++ test is launched through. It is linked against
 # yb_util, so loading it exercises the tree's library resolution at this path. That takes the
 # build's own thirdparty, so install it first: run-test.sh would only do that after this check.
 def check_build_runs_here(conf: yb_dist_tests.TestConfig) -> None:
-    if not os.path.isdir(os.environ.get('YB_THIRDPARTY_DIR', '')):
-        subprocess.check_call([
-            os.path.join(conf.yb_src_root, 'build-support', 'find_or_download_thirdparty.sh')])
+    install_thirdparty_if_missing(conf, THIRDPARTY_INSTALL_TIMEOUT_SEC)
     subprocess.check_call(
         [os.path.join(conf.build_root, 'bin', 'run-with-timeout'), str(BUILD_CHECK_TIMEOUT_SEC),
          'true'],
@@ -1072,7 +1098,8 @@ def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: A
             else:
                 logging.warning("Artifact list does not exist: '%s'", artifact_list_path)
 
-            if not csi_id:
+            # With recorded_files the build host has no copy of this tree to copy to.
+            if not csi_id and conf.recorded_files is None:
                 artifact_copy_result = copy_to_host(artifact_paths, build_host)
             if exit_code != 0:
                 if not csi_id:
@@ -1264,10 +1291,7 @@ def list_test_descriptors(conf: yb_dist_tests.TestConfig,
     This function lists all individual tests within a C++ test program.
     """
     os.environ['BUILD_ROOT'] = conf.build_root
-    if not os.path.isdir(os.environ['YB_THIRDPARTY_DIR']):
-        find_or_download_thirdparty_script_path = os.path.join(
-            conf.yb_src_root, 'build-support', 'find_or_download_thirdparty.sh')
-        subprocess.check_call(find_or_download_thirdparty_script_path)
+    install_thirdparty_if_missing(conf)
 
     list_tests_cmd_line = [
             os.path.join(conf.build_root, rel_test_path), '--gtest_list_tests']
@@ -2405,7 +2429,11 @@ def check_baseline_build_root(build_root: Any, diff_yb_src_root: str) -> None:
 #                   get_thirdparty_env_vars), by file name, without those the build does not have
 def make_baseline_conf_from_record(
         record_url: str, diff_conf: yb_dist_tests.TestConfig) -> yb_dist_tests.TestConfig:
-    record_text = read_storage_object(record_url)
+    try:
+        record_text = read_storage_object(record_url)
+    except IOError as error:
+        # Not the same as a build that is not ready: this one does not go away by itself.
+        raise BaselineSkipped('skip-baseline-record-unreadable', str(error))
     if record_text is None:
         raise BaselineSkipped('skip-no-baseline-build', "no record at %s" % record_url)
     try:
@@ -2415,8 +2443,7 @@ def make_baseline_conf_from_record(
         archive_url = record['archive_url']
         parse_storage_url(archive_url)
         archive_sha256 = record['archive_sha256']
-        if not re.fullmatch('[0-9a-f]{64}', archive_sha256):
-            raise ValueError("not a SHA256 sum: %r" % (archive_sha256,))
+        yb_dist_tests.validate_sha256sum(archive_sha256)
         build_root = record['build_root']
         files = record['files']
         if not isinstance(files, dict) or not all(isinstance(v, str) for v in files.values()):
@@ -2428,6 +2455,10 @@ def make_baseline_conf_from_record(
         check_baseline_build_root(build_root, diff_conf.yb_src_root)
         conf = yb_dist_tests.make_conf_for_build_root(
             build_root, True, yb_dist_tests.BASELINE_ARCHIVE_FOR_WORKERS_NAME)
+        # It resolves symlinks on this host. The workers would then use a path that was not checked,
+        # and not the one the build was made at.
+        if conf.build_root != build_root:
+            raise ValueError("%s is %s on this host" % (build_root, conf.build_root))
     except ValueError as error:
         raise BaselineSkipped('skip-wrong-baseline-path', "build root in %s: %s" % (
             record_url, error))
@@ -3297,9 +3328,9 @@ def main() -> None:
         logging.info("Ignoring %d tests from ignore list %s", initial_num - len(test_descriptors),
                      ignore_list_path)
 
-    # Conf of the baseline tree, set below when running the failed tests on the baseline is
-    # enabled and its tree could be prepared. None means the failed tests do not run on the
-    # baseline this run.
+    # Conf of the baseline tree, set below when it is on this host (--baseline_build_root) and could
+    # be prepared. With --baseline_build_record it stays None until plan_baseline_rerun sets it,
+    # once the failed tests are known. None after that means they do not run on the baseline.
     baseline_conf: Optional[yb_dist_tests.TestConfig] = None
 
     # This needs to be done before Spark context initialization.

@@ -2993,6 +2993,7 @@ def test_recorded_files_are_not_mixed_with_files_on_this_host(tmp_path: Any) -> 
     (make_record(archive_url='/local/path'), True, 'skip-bad-baseline-record'),
     (make_record(archive_url=None), True, 'skip-bad-baseline-record'),
     (make_record(archive_sha256="a'; rm -rf /"), True, 'skip-bad-baseline-record'),
+    (make_record(archive_sha256='a' * 64 + '\n'), True, 'skip-bad-baseline-record'),
     (make_record(archive_sha256=None), True, 'skip-bad-baseline-record'),
     (make_record(files={'mvn_repo': None}), True, 'skip-bad-baseline-record'),
     (make_record(files=[]), True, 'skip-bad-baseline-record'),
@@ -3016,6 +3017,33 @@ def test_an_unusable_baseline_build_is_skipped_with_its_reason(
     with pytest.raises(rts.BaselineSkipped) as skipped:
         rts.make_baseline_conf_from_record(RECORD_URL, DIFF_CONF)
     assert skipped.value.status == expected_status
+
+
+def test_a_record_that_cannot_be_read_is_not_a_build_that_is_not_ready(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    def access_denied(url: str) -> None:
+        raise IOError('AccessDenied')
+    monkeypatch.setattr(rts, 'read_storage_object', access_denied)
+    baseline_conf, _ = rts.plan_baseline_rerun(
+        FAILED_TESTS, DIFF_CONF, None, make_plan_args(tmp_path))
+    assert baseline_conf is None
+    assert read_status(tmp_path) == 'skip-baseline-record-unreadable'
+
+
+def test_a_build_root_that_is_a_symlink_here_is_refused(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """It could lead to the diff's own tree, which the workers would then replace."""
+    tmp_path = tmp_path.resolve()
+    diff_tree = tmp_path / 'diff-job' / 'yugabyte-db'
+    (diff_tree / 'build' / 'debug-clang17-dynamic-ninja').mkdir(parents=True)
+    (tmp_path / 'baseline-job').symlink_to(tmp_path / 'diff-job')
+    diff_conf = yb_dist_tests.make_conf_for_build_root(
+        str(diff_tree / 'build' / 'debug-clang17-dynamic-ninja'), False, 'unused')
+    put_in_storage(monkeypatch, make_record(build_root=str(
+        tmp_path / 'baseline-job' / 'yugabyte-db' / 'build' / 'debug-clang17-dynamic-ninja')))
+    with pytest.raises(rts.BaselineSkipped) as skipped:
+        rts.make_baseline_conf_from_record(RECORD_URL, diff_conf)
+    assert skipped.value.status == 'skip-wrong-baseline-path'
 
 
 def make_plan_args(tmp_path: Any, **overrides: Any) -> Any:
@@ -3090,10 +3118,17 @@ def test_a_baseline_tree_on_this_host_is_used_as_before(
     assert urls == []
 
 
-@pytest.mark.parametrize('url, cli', [('gs://a-bucket/r.json', 'gcloud'),
-                                      ('s3://a-bucket/r.json', 'aws')])
+@pytest.mark.parametrize('url, cli, not_found', [
+    # The messages are the CLIs' own.
+    ('gs://a-bucket/r.json', 'gcloud',
+     'ERROR: (gcloud.storage.cat) The following URLs matched no objects or files:'),
+    ('s3://a-bucket/r.json', 'aws',
+     'download failed: s3://a-bucket/r.json to - An error occurred (404) when calling the '
+     'HeadObject operation: Not Found'),
+])
 def test_a_storage_object_is_read_with_the_cloud_s_cli(
-        monkeypatch: pytest.MonkeyPatch, tmp_path: Any, caplog: Any, url: str, cli: str) -> None:
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any, url: str, cli: str,
+        not_found: str) -> None:
     cli_path = tmp_path / cli
     monkeypatch.setenv('PATH', '%s:%s' % (tmp_path, os.environ['PATH']))
     cli_path.write_text('#!/bin/sh\necho "args: $*"\n')
@@ -3101,10 +3136,19 @@ def test_a_storage_object_is_read_with_the_cloud_s_cli(
     contents = rts.read_storage_object(url)
     assert contents is not None and url in contents
 
+    cli_path.write_text('#!/bin/sh\necho "%s" >&2; exit 1\n' % not_found)
+    assert rts.read_storage_object(url) is None
+
     cli_path.write_text('#!/bin/sh\necho "partial output"; echo "AccessDenied" >&2; exit 1\n')
-    with caplog.at_level('INFO'):
-        assert rts.read_storage_object(url) is None
-    assert 'AccessDenied' in caplog.text
+    with pytest.raises(IOError, match='AccessDenied'):
+        rts.read_storage_object(url)
+
+    # exec: the kill has to reach the process that holds the pipe.
+    cli_path.write_text('#!/bin/sh\nexec sleep 60\n')
+    monkeypatch.setattr(rts, 'STORAGE_READ_TIMEOUT_SEC', 0.3)
+    with pytest.raises(IOError, match='timed out'):
+        rts.read_storage_object(url)
+    assert rts.storage_object_age_sec(url) is None
 
 
 @pytest.mark.parametrize('baseline_exit_codes, unrunnable_exit_codes, expected_status', [
@@ -3178,7 +3222,10 @@ def run_test_on_a_worker(monkeypatch: pytest.MonkeyPatch, conf: Any,
     monkeypatch.setitem(
         sys.modules, 'pyspark', types.SimpleNamespace(TaskContext=FakeTaskContext))
     monkeypatch.setattr(rts.csi_report, 'create_test', must_not_report)
-    monkeypatch.delenv('YB_BUILD_HOST', raising=False)
+    # The baseline tree is not on the build host, so nothing may be copied into it there.
+    monkeypatch.setattr(rts.csi_report, 'upload_log', must_not_report)
+    monkeypatch.setattr(rts, 'copy_to_host', must_not_report)
+    monkeypatch.setenv('YB_BUILD_HOST', 'a-build-host')
     test_results = ResultsAccumulator()
     fail_count = ResultsAccumulator()
     rts.parallel_run_test('tests-x/a-test:::A.B', fail_count, test_results, False, conf, {}, '')
@@ -3197,10 +3244,19 @@ def test_a_test_is_dropped_once_its_build_did_not_run_on_enough_workers(
         expected_exit_code: int) -> None:
     conf = make_archive_conf(tmp_path, 'a' * 64)
     conf.check_build_runs = True
+    conf.recorded_files = {}
 
     def fail(*args: Any) -> None:
         raise error
 
+    copies: List[Any] = []
+    real_copy_spark_stderr = rts.copy_spark_stderr
+
+    def copy_spark_stderr(*args: Any) -> Any:
+        copies.append(real_copy_spark_stderr(*args))
+        return copies[-1]
+
+    monkeypatch.setattr(rts, 'copy_spark_stderr', copy_spark_stderr)
     monkeypatch.setattr(rts, 'initialize_remote_task', lambda conf, env_vars: None)
     monkeypatch.setattr(rts, 'check_build_runs_here', lambda conf: None)
     monkeypatch.setattr(rts, failing_step, fail)
@@ -3209,6 +3265,8 @@ def test_a_test_is_dropped_once_its_build_did_not_run_on_enough_workers(
     for attempt in range(rts.UNRUNNABLE_BUILD_MAX_TASK_ATTEMPTS - 1):
         with pytest.raises(type(error)):
             run_test_on_a_worker(monkeypatch, conf, attempt)
+    # Skipped, and not attempted and failed: that is caught and shows only in the result.
+    assert copies == [rts.artifact_upload.FileTransferResult()] * len(copies)
     [result] = run_test_on_a_worker(
         monkeypatch, conf, rts.UNRUNNABLE_BUILD_MAX_TASK_ATTEMPTS - 1)
     assert result.build_unrunnable
@@ -3236,9 +3294,13 @@ def test_the_build_is_checked_with_its_thirdparty_in_place(
     monkeypatch.setenv('YB_THIRDPARTY_DIR', str(thirdparty_dir))
     conf = make_archive_conf(tmp_path, 'a' * 64)
     commands: List[str] = []
-    monkeypatch.setattr(
-        rts.subprocess, 'check_call',
-        lambda cmd, **kwargs: commands.append(os.path.basename(cmd[0])))
+
+    def check_call(cmd: List[str], timeout: Optional[float] = None) -> None:
+        # Runs before the timer that ends a test that takes too long, so nothing else limits it.
+        assert timeout is not None
+        commands.append(os.path.basename(cmd[0]))
+
+    monkeypatch.setattr(rts.subprocess, 'check_call', check_call)
     rts.check_build_runs_here(conf)
     assert commands == ([] if thirdparty_installed else ['find_or_download_thirdparty.sh']) + [
         'run-with-timeout']
