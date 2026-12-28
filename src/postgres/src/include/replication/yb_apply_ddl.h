@@ -24,6 +24,7 @@ extern bool YbIsReplicatedDdlQueue(const LogicalRepRelation *remoterel);
 extern YbReplicatedDdl *YbReadReplicatedDdl(LogicalRepRelMapEntry *rel,
 											TupleTableSlot *slot);
 extern bool YbReplicatedDdlChangesSchema(YbReplicatedDdl *ddl);
+extern void YbBuildReplicatedIndexOnline(YbReplicatedDdl *ddl);
 extern void YbExecuteReplicatedDdl(YbReplicatedDdl *ddl, Oid subid);
 extern YbReplicatedDdl *YbReadDeletedDdl(LogicalRepRelMapEntry *rel,
 										 TupleTableSlot *slot);

@@ -5364,6 +5364,14 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_subscription_online_index_builds', type => 'bool', context => 'PGC_SUSET', group => 'REPLICATION_SUBSCRIBERS',
+  short_desc => 'Build the index of a replayed CREATE INDEX online, without blocking local writers.',
+  long_desc => 'The build runs before the transaction that replicates the statement, and applying waits for it. An index that is not the first change of its publisher transaction is still built inside that transaction. Has no effect without yb_subscription_replicate_ddl.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_subscription_online_index_builds',
+  boot_val => 'false',
+},
+
 { name => 'yb_subscription_replicate_ddl', type => 'bool', context => 'PGC_SUSET', group => 'REPLICATION_SUBSCRIBERS',
   short_desc => 'Replay DDL that the publisher queued in yb_xcluster_ddl_replication.ddl_queue.',
   long_desc => 'The apply worker runs each queued statement inside the transaction that replicates it, with the rights of the subscription owner. Set it for the database or in the configuration file, so that the workers and the session that creates the subscription agree.',

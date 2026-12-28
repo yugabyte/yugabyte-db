@@ -760,6 +760,7 @@ static void yb_apply_worker_onexit(int code, Datum arg);
 static void yb_acquire_subscription_lock(void);
 static YbReplicatedDdl *yb_read_ddl_queue_row(LogicalRepRelMapEntry *rel,
 											  LogicalRepTupleData *tup);
+static void yb_before_first_insert(StringInfo s);
 static void yb_send_drain_feedback(XLogRecPtr last_received,
 								   TimestampTz last_recv_timestamp);
 static void yb_ask_publisher_position(XLogRecPtr last_received);
@@ -2873,6 +2874,9 @@ apply_handle_insert(StringInfo s)
 	if (is_skipping_changes() ||
 		handle_streamed_transaction(LOGICAL_REP_MSG_INSERT, s))
 		return;
+
+	if (yb_subscription_online_index_builds && !IsTransactionState())
+		yb_before_first_insert(s);
 
 	begin_replication_step();
 
@@ -8004,7 +8008,7 @@ YbAbortRemoteXact(void)
 	AbortOutOfAnyTransaction();
 }
 
-/* YB: read a DDL queue row in a tablesync worker, which never applies it. */
+/* YB: read a DDL queue row that is not applied, or not yet. */
 static YbReplicatedDdl *
 yb_read_ddl_queue_row(LogicalRepRelMapEntry *rel, LogicalRepTupleData *tup)
 {
@@ -8022,4 +8026,32 @@ yb_read_ddl_queue_row(LogicalRepRelMapEntry *rel, LogicalRepTupleData *tup)
 	ddl = YbReadReplicatedDdl(rel, slot);
 	finish_edata(edata);
 	return ddl;
+}
+
+/*
+ * YB: before the insert that starts a remote transaction, which is where an
+ * index can still be built online: nothing of the transaction is in a local one
+ * yet.  If changes follow the CREATE INDEX in its transaction, the index just
+ * exists a little before them.
+ */
+static void
+yb_before_first_insert(StringInfo s)
+{
+	StringInfoData m = *s;
+	LogicalRepRelMapEntry *rel;
+	LogicalRepTupleData tup;
+	YbReplicatedDdl *ddl = NULL;
+
+	if (!am_leader_apply_worker() || !yb_is_ddl_queue_insert(s))
+		return;
+
+	begin_replication_step();
+	rel = logicalrep_rel_open(logicalrep_read_insert(&m, &tup), RowExclusiveLock);
+	if (should_apply_changes_for_rel(rel))
+		ddl = yb_read_ddl_queue_row(rel, &tup);
+	logicalrep_rel_close(rel, RowExclusiveLock);
+	end_replication_step();
+
+	if (ddl != NULL)
+		YbBuildReplicatedIndexOnline(ddl);
 }

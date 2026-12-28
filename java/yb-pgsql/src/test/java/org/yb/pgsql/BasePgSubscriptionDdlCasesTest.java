@@ -48,6 +48,8 @@ import org.yb.util.BuildTypeUtil;
  * of databases; the others share one.
  *
  * All cases of a test method run, and the failures are reported together at its end.
+ *
+ * With YB_SUB_DDL_ONLINE_INDEXES=1 in the environment, the subscriber builds indexes online.
  */
 public abstract class BasePgSubscriptionDdlCasesTest extends BasePgSubscriptionDdlReplicationTest {
   private static final Logger LOG = LoggerFactory.getLogger(BasePgSubscriptionDdlCasesTest.class);
@@ -64,6 +66,9 @@ public abstract class BasePgSubscriptionDdlCasesTest extends BasePgSubscriptionD
 
   /** Longer than an apply worker restart, which a table synchronization can take. */
   private static final long CATCHUP_TIMEOUT_MS = BuildTypeUtil.adjustTimeout(45000);
+
+  private static final boolean ONLINE_INDEXES =
+      "1".equals(System.getenv("YB_SUB_DDL_ONLINE_INDEXES"));
 
   private static final String USER_SCHEMAS =
       "n.nspname NOT IN ('pg_catalog', 'information_schema', 'public', "
@@ -246,6 +251,8 @@ public abstract class BasePgSubscriptionDdlCasesTest extends BasePgSubscriptionD
     exec(connection, "ALTER DATABASE " + pubDb
                      + " SET yb_xcluster_ddl_replication.capture_for_logical_replication = on");
     exec(connection, "ALTER DATABASE " + subDb + " SET yb_subscription_replicate_ddl = on");
+    exec(connection, "ALTER DATABASE " + subDb + " SET yb_subscription_online_index_builds = "
+                     + (ONLINE_INDEXES ? "on" : "off"));
     pubConn = connect(pubDb);
     subConn = connect(subDb);
     createGateTrigger();

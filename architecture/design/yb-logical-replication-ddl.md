@@ -24,7 +24,7 @@ replaces everything after it, because the two systems order and apply changes di
 | Exactly once | The DDL commits atomically with the apply progress row; `replicated_ddls` is the second guard and the manual override. |
 | Enabling | GUCs only. No new SQL syntax and no catalog change. |
 | Scope | Whole database under a `FOR ALL TABLES` publication: what xCluster's capture queues. |
-| Index builds | Non-concurrent, inside the apply transaction. Online builds are **Later**. |
+| Index builds | Non-concurrent, inside the apply transaction. Online, before that transaction, with `yb_subscription_online_index_builds`. |
 | Rewrites | The subscriber stops at a DDL that rewrites a table with rows, because the publisher sends the copied rows again. A rewrite of an empty table is replayed. |
 | Failure | An apply error at the DDL's position (retry, or `disable_on_error`). The operator fixes the subscriber, or runs the DDL by hand and marks that one entry applied. |
 
@@ -426,7 +426,7 @@ refuses a derived index name held by an invalid index because the target would d
 one. None of the backfill-time machinery applies here: the subscriber builds its own index from
 its own table, at its own time.
 
-**Now: non-concurrent, in the apply transaction.** A non-top-level `CREATE INDEX`
+**By default: non-concurrent, in the apply transaction.** A non-top-level `CREATE INDEX`
 already falls back to a non-concurrent build (`utility.c`), and an explicit `CONCURRENTLY` is
 cleared. The build is atomic with the transaction and needs no restart handling. Its costs:
 
@@ -435,27 +435,53 @@ cleared. The build is atomic with the transaction and needs no restart handling.
 - It takes `ShareLock` on the table and blocks local writers for the build.
 - The apply stream waits for the build. This is true of every option that builds in order.
 
-**Later: online builds.** Two designs.
+**With `yb_subscription_online_index_builds`: online, before the apply transaction.** The queue row
+is written by the last transaction of the publisher's statement, so the transaction that carries it
+usually contains nothing else. When the leader apply worker meets such a row first in a transaction:
 
-*A. In order, at a transaction boundary.* The publisher cannot run an online build inside a
-transaction block either, and the queue row is written by the statement's last transaction, so
-the publisher transaction that carries it contains nothing else. When the apply worker meets such
-a row first in a transaction, it ends the empty apply transaction, runs the build as the top-level
-multi-transaction statement it is, then starts a transaction for the `replicated_ddls`, queue and
-progress rows.
+1. It ends the empty apply transaction and disconnects from the publisher.
+2. It builds the index as the top-level statement it is, under the name
+   `yb_ddl_index_<subscription OID>_<ddl_end_time>_<query_id>`: the subscription and the key of the
+   entry.
+3. It restarts and gets the transaction again. The replay now finds the finished index, and only
+   renames it, together with the queue, `replicated_ddls` and progress rows.
 
-- The build and the marker are no longer atomic. Recovery is by name, which is why the name is
-  pinned from `new_rel_map`: before replaying, look the index up. Valid: record the entry and
-  skip. Invalid: drop it and build again. Absent: build.
-- The apply stream still waits for the build. A build longer than `wal_sender_timeout` loses the
-  publisher connection; the worker reconnects after the marker commits, so this is noise, not
-  loss.
-- An entry that turns out not to be alone in its transaction falls back to the non-concurrent
-  build.
+The name makes recovery possible without other state, because the build and the record of it are not
+atomic. An index with the entry's name is the entry's: valid, it is renamed; invalid, it is dropped
+and built again; absent, it is built. Looking for the final name instead could take an unrelated
+index of the subscriber for a failed build and drop it. If the final name is already taken, the
+build does not start and the entry fails as it does by default. The replay looks for the entry's
+index whatever the setting says by then, and drops it if the operator has recorded the entry.
 
-*B. Out of order, in a separate worker.* The apply worker records the build as pending and keeps
-applying; a background worker runs `CREATE INDEX CONCURRENTLY`. Replication no longer waits for
-index builds, which matters for large tables.
+The worker disconnects because the publisher ends a connection that is silent for
+`wal_sender_timeout`, and with `disable_on_error` that would disable the subscription.
+
+The setting is off by default and belongs to the subscriber. Following the publisher's choice,
+online for `CREATE INDEX CONCURRENTLY` only, would not work: in YugabyteDB a plain `CREATE INDEX` is
+already online, so its use says nothing, and what the build costs (local writers, the size of the
+transaction) is the subscriber's concern.
+
+What to expect from it:
+
+- The stream still waits for the build.
+- As during any online build, a local write can fail with a schema version mismatch when the index
+  changes state, and has to be retried.
+- These are built inside the apply transaction as before: an index that is not the first change of
+  its publisher transaction, one on a partitioned table, and one in a transaction that is streamed
+  in progress. If other changes follow the index in its transaction, it exists a little before them.
+- A unique violation, which only rows of the subscriber can cause, names the index by its temporary
+  name; the error's context shows the statement. The invalid index stays until the next attempt,
+  and local writes maintain it.
+- After `ALTER SUBSCRIPTION ... SKIP` of a failed build, or after disabling and dropping the
+  subscription during one, the invalid `yb_ddl_index_...` index has to be dropped by hand. The next
+  index of the same name is then replicated as usual.
+- Two subscriptions that follow the same queue each build their own index. One replays the entry, and
+  the other stops at the queue row, as at any DDL; its `yb_ddl_index_...` index is left to drop by
+  hand.
+
+**Later: out of order, in a separate worker.** The apply worker records the build as pending and
+keeps applying; a background worker runs the build. Replication no longer waits for index builds,
+which matters for large tables.
 
 - A non-unique index does not affect apply correctness, so building it late is safe.
 - A later DDL on the same table (drop or rename of the index, a constraint using it, a column
@@ -466,8 +492,8 @@ index builds, which matters for large tables.
   stream has moved on, not at `D`.
 - Pending builds need durable state and their own status reporting.
 
-Recommendation: A first, since it keeps "DDL fails at its own position" and adds little state; B
-only if apply lag during index builds proves to be a problem.
+This gives up "DDL fails at its own position", so it is worth doing only if apply lag during index
+builds proves to be a problem.
 
 ### Rewrites and expressions
 
@@ -511,7 +537,7 @@ these differences.
 | Statement | Handling |
 |---|---|
 | `ALTER TABLE` without a rewrite: `ADD/DROP/RENAME COLUMN`, defaults, `NOT NULL`, constraints, `RENAME` | Replayed. |
-| `CREATE INDEX`, `DROP INDEX`, `ALTER INDEX` | Replayed, non-concurrently. An index whose build failed on the publisher never reaches the subscriber, so dropping, renaming or altering an index that is not there does nothing. |
+| `CREATE INDEX`, `DROP INDEX`, `ALTER INDEX` | Replayed, by default non-concurrently (see [Index builds](#index-builds)). An index whose build failed on the publisher never reaches the subscriber, so dropping, renaming or altering an index that is not there does nothing. |
 | `REINDEX` | The subscriber stops: what it repairs is specific to each side. |
 | `DROP OWNED`, `REASSIGN OWNED` | The subscriber stops. |
 | `ALTER FOREIGN TABLE`, `IMPORT FOREIGN SCHEMA` | Replayed. `IMPORT` runs again on the subscriber, against the foreign server as it is by then. |
@@ -669,6 +695,11 @@ Java classes, one cluster:
 - `TestPgSubscriptionDdlReplicationFailures`: retry after a fix, `SKIP`, malformed queue rows, a
   local transaction that holds the table, a lock timeout, a deadlock, local DDL at the same time, a
   refresh before the DDL is replayed, a worker killed between and during commits.
+- `TestPgSubscriptionDdlOnlineIndex`: online index builds. Local writes during one, kinds of
+  indexes, a worker killed during the build and before the entry is recorded, a unique violation, a
+  name that a local index holds, two subscriptions that build at once, the index left by a skipped
+  or dropped build, an index with other changes in its transaction, a build longer than
+  `wal_sender_timeout`, the setting off.
 - `TestPgSubscriptionDdlReplicationSetups`: `binary`, `run_as_owner` and `streaming`, a subscriber
   without the extension, a chain of three databases, two subscriptions in one database, DDL while
   tables are copied, also with the fast copy.
@@ -678,7 +709,8 @@ Java classes, one cluster:
   DDLs.
 - `TestPgSubscriptionDdlCasesTables`, `...Objects`, `...Transactions`: lists of DDL cases, each run
   live, as a batched backlog and as an unbatched one. After each case the runner compares schema,
-  indexes and rows of both databases, and changes every row once more.
+  indexes and rows of both databases, and changes every row once more. Set
+  `YB_SUB_DDL_ONLINE_INDEXES=1` to run them with online index builds.
 - `TestPgSubscriptionDdlCasesRandom`: random DDL and DML from concurrent sessions, with and without
   worker kills. Set `YB_SUB_DDL_SEED` to repeat a run.
 
@@ -696,5 +728,6 @@ leaves as it was.
    non-immutable expressions caught, publication commands queued and followed by the subscriber.
 4. Once #29674 has landed: stop capturing a `TRUNCATE` that the publisher records, and test a
    `TRUNCATE` trigger that inserts into its table.
-5. **Later:** the publications each created table belongs to, with partial publications; online
-   index builds; PostgreSQL capture.
+5. Done, off by default. Online index builds, in order.
+6. **Later:** the publications each created table belongs to, with partial publications; index
+   builds that the stream does not wait for; PostgreSQL capture.

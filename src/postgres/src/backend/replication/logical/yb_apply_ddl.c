@@ -9,7 +9,9 @@
  * worker at the DDL's commit position, between the row changes made before
  * and after it.  The worker applies the row to its own ddl_queue and then
  * runs the statement in the same transaction, so the DDL, the rows around it
- * and the apply progress commit or abort together.
+ * and the apply progress commit or abort together.  The exception is an index
+ * built online (yb_subscription_online_index_builds), which precedes that
+ * transaction.
  *
  * See architecture/design/yb-logical-replication-ddl.md.
  *
@@ -34,11 +36,13 @@
 #include "miscadmin.h"
 #include "nodes/parsenodes.h"
 #include "pg_yb_utils.h"
+#include "replication/logicallauncher.h"
 #include "replication/origin.h"
 #include "replication/slot.h"
 #include "replication/walreceiver.h"
 #include "replication/worker_internal.h"
 #include "replication/yb_apply_ddl.h"
+#include "storage/ipc.h"
 #include "tcop/cmdtag.h"
 #include "tcop/dest.h"
 #include "tcop/tcopprot.h"
@@ -50,6 +54,7 @@
 #include "utils/lsyscache.h"
 #include "utils/numeric.h"
 #include "utils/rel.h"
+#include "utils/snapmgr.h"
 
 /* The only yb_data layout this code understands. */
 #define YB_DDL_QUEUE_VERSION 1
@@ -331,6 +336,14 @@ YbReplicatedDdlChangesSchema(YbReplicatedDdl *ddl)
 	return tag == NULL || strcmp(tag, GetCommandTagName(CMDTAG_ANALYZE)) != 0;
 }
 
+static bool
+yb_is_create_index_entry(YbReplicatedDdl *ddl)
+{
+	char	   *tag = yb_json_string(&ddl->data->root, "command_tag");
+
+	return tag != NULL && strcmp(tag, GetCommandTagName(CMDTAG_CREATE_INDEX)) == 0;
+}
+
 /*
  * replicated_ddls holds the queue entries this database has dealt with.  It is
  * also the manual override: an operator who ran a failing DDL by hand inserts
@@ -446,7 +459,8 @@ yb_adjust_replicated_stmt(Node *stmt, JsonbContainer *root)
 
 				/*
 				 * An online build commits several times, so it cannot be part
-				 * of the apply transaction.
+				 * of the apply transaction.  YbBuildReplicatedIndexOnline()
+				 * turns it back on.
 				 */
 				index->concurrent = YB_CONCURRENCY_DISABLED;
 
@@ -656,34 +670,34 @@ yb_set_for_ddl(const char *name, const char *value)
 							 PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
 }
 
-/*
- * Runs the statement as the publisher's session would have: its schema, the
- * settings it captured and its role, all restored afterwards.
- */
-static void
-yb_run_replicated_ddl(JsonbContainer *root, const char *query, Oid subid)
+/* The one statement of an entry, changed where replay has to differ. */
+static RawStmt *
+yb_parse_replicated_ddl(JsonbContainer *root, const char *query)
 {
-	List	   *raw_list;
-	List	   *query_list;
-	List	   *plan_list;
+	List	   *raw_list = pg_parse_query(query);
 	RawStmt    *raw;
-	Query	   *analyzed;
-	CommandTag	tag;
-	JsonbContainer *variables = yb_json_container(root, "variables");
-	char	   *schema = yb_json_string(root, "schema");
-	char	   *user = yb_json_string(root, "user");
-	List	   *attached;
-	int			nestlevel;
 
-	raw_list = pg_parse_query(query);
 	if (list_length(raw_list) != 1)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("replicated DDL is not a single statement")));
 	raw = linitial_node(RawStmt, raw_list);
 	yb_adjust_replicated_stmt(raw->stmt, root);
+	return raw;
+}
 
-	nestlevel = NewGUCNestLevel();
+/*
+ * Takes on the publisher session's schema, the settings it captured and its
+ * role, until the returned GUC nest level or the transaction ends.
+ */
+static int
+yb_adopt_publisher_session(JsonbContainer *root)
+{
+	JsonbContainer *variables = yb_json_container(root, "variables");
+	char	   *schema = yb_json_string(root, "schema");
+	char	   *user = yb_json_string(root, "user");
+	int			nestlevel = NewGUCNestLevel();
+
 	if (schema != NULL)
 		yb_set_for_ddl("search_path", quote_identifier(schema));
 	if (variables != NULL && JsonContainerIsObject(variables))
@@ -713,16 +727,17 @@ yb_run_replicated_ddl(JsonbContainer *root, const char *query, Oid subid)
 					 errhint("Create the role on the subscriber.")));
 		yb_set_for_ddl("role", user);
 	}
+	return nestlevel;
+}
 
-	/* Resolved with the publisher's search_path, but not run. */
-	if (yb_is_publication_stmt(raw->stmt))
-	{
-		yb_publishes_all_tables = false;
-		if (IsA(raw->stmt, AlterPublicationStmt))
-			yb_follow_publication((AlterPublicationStmt *) raw->stmt, subid);
-		AtEOXact_GUC(true, nestlevel);
-		return;
-	}
+static void
+yb_process_replicated_stmt(RawStmt *raw, const char *query,
+						   ProcessUtilityContext context)
+{
+	List	   *query_list;
+	List	   *plan_list;
+	Query	   *analyzed;
+	CommandTag	tag;
 
 	query_list = pg_analyze_and_rewrite_fixedparams(raw, query, NULL, 0, NULL);
 	if (list_length(query_list) != 1)
@@ -739,14 +754,126 @@ yb_run_replicated_ddl(JsonbContainer *root, const char *query, Oid subid)
 						GetCommandTagName(tag))));
 
 	plan_list = pg_plan_queries(query_list, query, 0, NULL);
+	ProcessUtility(linitial_node(PlannedStmt, plan_list), query,
+				   false /* readOnlyTree */ , context,
+				   NULL, NULL, None_Receiver, NULL);
+}
+
+/*
+ * An online build commits several times, so it runs before the transaction of
+ * its entry and can be interrupted, or finish without the entry being recorded.
+ * The index has a name of its own until that transaction renames it: whatever
+ * has this name is this entry's, and an index that merely has the final name is
+ * never taken for it.  It includes the subscription, because another one can
+ * follow the same queue and must not drop the index this one is building.
+ */
+static char *
+yb_online_index_name(YbReplicatedDdl *ddl)
+{
+	return psprintf("yb_ddl_index_%u_" INT64_FORMAT "_" INT64_FORMAT,
+					MySubscription->oid, ddl->ddl_end_time, ddl->query_id);
+}
+
+/* The qualified name of the index an online build left, or NULL. */
+static char *
+yb_find_online_index(YbReplicatedDdl *ddl, bool *valid)
+{
+	MemoryContext callercxt = CurrentMemoryContext;
+	Oid			argtypes[] = {TEXTOID};
+	Datum		values[1];
+	char	   *name = NULL;
+
+	values[0] = CStringGetTextDatum(yb_online_index_name(ddl));
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "SPI_connect failed");
+	if (SPI_execute_with_args("SELECT pg_catalog.format('%I.%I', n.nspname, c.relname),"
+							  " i.indisvalid FROM pg_catalog.pg_class c"
+							  " JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid"
+							  " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
+							  " WHERE c.relname = $1::pg_catalog.name",
+							  1, argtypes, values, NULL,
+							  false /* read_only */ , 1) != SPI_OK_SELECT)
+		elog(ERROR, "could not look up index of replicated DDL");
+	if (SPI_processed > 0)
+	{
+		bool		isnull;
+
+		name = MemoryContextStrdup(callercxt,
+								   SPI_getvalue(SPI_tuptable->vals[0],
+												SPI_tuptable->tupdesc, 1));
+		*valid = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+											SPI_tuptable->tupdesc, 2, &isnull));
+	}
+	SPI_finish();
+	return name;
+}
+
+static void
+yb_run_on_online_index(const char *cmd)
+{
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "SPI_connect failed");
+	if (SPI_execute(cmd, false /* read_only */ , 0) != SPI_OK_UTILITY)
+		elog(ERROR, "could not run \"%s\"", cmd);
+	SPI_finish();
+}
+
+/*
+ * Gives a finished online build its real name, and drops one that was
+ * interrupted or, without a name to give, is not needed any more.  Returns
+ * whether the entry's index is now there.  Runs whatever
+ * yb_subscription_online_index_builds says now.
+ */
+static bool
+yb_adopt_online_index(YbReplicatedDdl *ddl, const char *idxname)
+{
+	bool		valid;
+	char	   *built = yb_find_online_index(ddl, &valid);
+
+	if (built == NULL)
+		return false;
+	if (valid && idxname != NULL)
+	{
+		yb_run_on_online_index(psprintf("ALTER INDEX %s RENAME TO %s", built,
+										quote_identifier(idxname)));
+		return true;
+	}
+	yb_run_on_online_index(psprintf("DROP INDEX %s", built));
+	return false;
+}
+
+/* Runs the statement as the publisher's session would have. */
+static void
+yb_run_replicated_ddl(YbReplicatedDdl *ddl, const char *query, Oid subid)
+{
+	JsonbContainer *root = &ddl->data->root;
+	RawStmt    *raw = yb_parse_replicated_ddl(root, query);
+	int			nestlevel = yb_adopt_publisher_session(root);
+	List	   *attached;
+
+	/* Resolved with the publisher's search_path, but not run. */
+	if (yb_is_publication_stmt(raw->stmt))
+	{
+		yb_publishes_all_tables = false;
+		if (IsA(raw->stmt, AlterPublicationStmt))
+			yb_follow_publication((AlterPublicationStmt *) raw->stmt, subid);
+		AtEOXact_GUC(true, nestlevel);
+		return;
+	}
+
+	if (IsA(raw->stmt, IndexStmt) &&
+		yb_adopt_online_index(ddl, ((IndexStmt *) raw->stmt)->idxname))
+	{
+		AtEOXact_GUC(true, nestlevel);
+		return;
+	}
 
 	/*
 	 * Not top level: the statement joins the apply transaction, and anything
 	 * that must run outside a transaction is refused.
 	 */
-	ProcessUtility(linitial_node(PlannedStmt, plan_list), query,
-				   false /* readOnlyTree */ , PROCESS_UTILITY_QUERY,
-				   NULL, NULL, None_Receiver, NULL);
+	yb_process_replicated_stmt(raw, query, PROCESS_UTILITY_QUERY);
 	CommandCounterIncrement();
 	attached = yb_attached_leaves(raw->stmt);
 
@@ -998,6 +1125,117 @@ yb_ddl_error_callback(void *arg)
 			   ctx->query ? ctx->query : "(unknown)");
 }
 
+static bool
+yb_ddl_version_known(JsonbContainer *root)
+{
+	JsonbValue *version = yb_json_get(root, "version", jbvNumeric);
+
+	return version != NULL &&
+		DatumGetInt32(DirectFunctionCall1(numeric_int4,
+										  NumericGetDatum(version->val.numeric))) == YB_DDL_QUEUE_VERSION;
+}
+
+/*
+ * Builds the index of a CREATE INDEX entry online, if that is asked for and the
+ * index can be: under a name of its own, for YbExecuteReplicatedDdl() to rename.
+ * Anything else, errors included, is left to that function.
+ *
+ * Must be called before the entry's transaction has changed anything.  As in
+ * YbSyncTablesBeforeDdl(), the worker disconnects and in the end restarts to get
+ * the transaction again: the publisher drops a connection that is silent for
+ * wal_sender_timeout, which would count as an apply error.
+ */
+void
+YbBuildReplicatedIndexOnline(YbReplicatedDdl *ddl)
+{
+	JsonbContainer *root = &ddl->data->root;
+	YbDdlErrorContext ctx = {.ddl = ddl,.query = yb_json_string(root, "query")};
+	ErrorContextCallback errcallback;
+	RawStmt    *raw;
+	IndexStmt  *stmt;
+	Oid			heapid;
+	bool		valid = false;
+	bool		recorded;
+	int			nestlevel;
+
+	if (!yb_subscription_online_index_builds || !yb_is_create_index_entry(ddl) ||
+		!yb_ddl_version_known(root) || ctx.query == NULL ||
+		yb_json_bool(root, "manual_replication") ||
+		yb_json_string(root, "unsupported") != NULL)
+		return;
+
+	/* May not return, as in YbExecuteReplicatedDdl(). */
+	YbSyncTablesBeforeDdl(YbPosBeforeRemoteXact());
+
+	errcallback.callback = yb_ddl_error_callback;
+	errcallback.arg = &ctx;
+	errcallback.previous = error_context_stack;
+	error_context_stack = &errcallback;
+
+	PushActiveSnapshot(GetTransactionSnapshot());
+	raw = yb_parse_replicated_ddl(root, ctx.query);
+	stmt = (IndexStmt *) raw->stmt;
+	/* As the subscription owner: the publisher's role may not read it. */
+	recorded = yb_ddl_is_recorded(ddl);
+	nestlevel = yb_adopt_publisher_session(root);
+	heapid = IsA(stmt, IndexStmt) ?
+		RangeVarGetRelid(stmt->relation, NoLock, true) : InvalidOid;
+
+	/* A build that has finished only needs its name. */
+	if (!OidIsValid(heapid) || stmt->idxname == NULL ||
+		(get_rel_relkind(heapid) != RELKIND_RELATION &&
+		 get_rel_relkind(heapid) != RELKIND_MATVIEW) ||
+		OidIsValid(get_relname_relid(stmt->idxname,
+									 get_rel_namespace(heapid))) ||
+		recorded ||
+		(yb_find_online_index(ddl, &valid) != NULL && valid))
+	{
+		AtEOXact_GUC(true, nestlevel);
+		PopActiveSnapshot();
+		error_context_stack = errcallback.previous;
+		return;
+	}
+
+	ereport(LOG,
+			(errmsg("logical replication builds the index of a replicated DDL online"),
+			 errdetail("%s", ctx.query)));
+
+	/* Nor may any commit of the build carry the remote transaction's origin. */
+	PopActiveSnapshot();
+	YbAbortRemoteXact();
+	walrcv_disconnect(LogRepWorkerWalRcvConn);
+	LogRepWorkerWalRcvConn = NULL;
+
+	yb_replaying_ddl = true;
+
+	/* What an interrupted build left cannot be continued. */
+	StartTransactionCommand();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	(void) yb_adopt_publisher_session(root);
+	yb_adopt_online_index(ddl, NULL);
+	PopActiveSnapshot();
+	CommitTransactionCommand();
+
+	/* The build's first commit ends the settings; the rest needs none. */
+	StartTransactionCommand();
+	(void) yb_adopt_publisher_session(root);
+	PushActiveSnapshot(GetTransactionSnapshot());
+	MemoryContextSwitchTo(ApplyMessageContext);
+	stmt->idxname = yb_online_index_name(ddl);
+	stmt->concurrent = YB_CONCURRENCY_IMPLICIT_ENABLED;
+	yb_process_replicated_stmt(raw, ctx.query, PROCESS_UTILITY_TOPLEVEL);
+	/* An online build pops the snapshot. */
+	if (ActiveSnapshotSet())
+		PopActiveSnapshot();
+	CommitTransactionCommand();
+
+	ereport(LOG,
+			(errmsg("logical replication apply worker for subscription \"%s\" will restart to replay a replicated DDL",
+					MySubscription->name)));
+	ApplyLauncherForgetWorkerStartTime(MySubscription->oid);
+	proc_exit(0);
+}
+
 /*
  * Runs the DDL a queue row describes, unless this database already dealt with
  * it.  Must be called in the apply transaction after the row was applied.
@@ -1006,7 +1244,6 @@ void
 YbExecuteReplicatedDdl(YbReplicatedDdl *ddl, Oid subid)
 {
 	JsonbContainer *root = &ddl->data->root;
-	JsonbValue *version = yb_json_get(root, "version", jbvNumeric);
 	YbDdlErrorContext ctx = {.ddl = ddl,.query = yb_json_string(root, "query")};
 	ErrorContextCallback errcallback;
 	bool		manual;
@@ -1024,6 +1261,19 @@ YbExecuteReplicatedDdl(YbReplicatedDdl *ddl, Oid subid)
 
 	if (yb_ddl_is_recorded(ddl))
 	{
+		bool		valid;
+
+		/* The operator took over after an online build that failed. */
+		if (yb_is_create_index_entry(ddl) &&
+			yb_find_online_index(ddl, &valid) != NULL)
+		{
+			int			nestlevel = yb_adopt_publisher_session(root);
+
+			yb_replaying_ddl = true;
+			yb_adopt_online_index(ddl, NULL);
+			yb_replaying_ddl = false;
+			AtEOXact_GUC(true, nestlevel);
+		}
 		error_context_stack = errcallback.previous;
 		ereport(LOG,
 				(errmsg("logical replication skips replicated DDL already recorded in %s",
@@ -1032,9 +1282,7 @@ YbExecuteReplicatedDdl(YbReplicatedDdl *ddl, Oid subid)
 		return;
 	}
 
-	if (version == NULL ||
-		DatumGetInt32(DirectFunctionCall1(numeric_int4,
-										  NumericGetDatum(version->val.numeric))) != YB_DDL_QUEUE_VERSION)
+	if (!yb_ddl_version_known(root))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("replicated DDL has an unsupported format version")));
@@ -1057,7 +1305,7 @@ YbExecuteReplicatedDdl(YbReplicatedDdl *ddl, Oid subid)
 	if (!manual && YbReplicatedDdlChangesSchema(ddl))
 	{
 		yb_replaying_ddl = true;
-		yb_run_replicated_ddl(root, ctx.query, subid);
+		yb_run_replicated_ddl(ddl, ctx.query, subid);
 		yb_replaying_ddl = false;
 		yb_subscribe_new_tables(root, subid);
 		ran = true;

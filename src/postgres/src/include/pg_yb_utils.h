@@ -172,6 +172,7 @@ extern bool yb_enable_docdb_tracing;
 extern bool yb_enable_pg_subscription;
 extern bool yb_test_subscription_skip_feedback;
 extern bool yb_subscription_replicate_ddl;
+extern bool yb_subscription_online_index_builds;
 extern bool yb_publish_ddl_queue;
 extern bool yb_subscription_apply_buffer_writes;
 extern int	yb_subscription_apply_batch_max_txns;
