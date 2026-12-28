@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <vector>
 
 #include "yb/cdc/cdc_service.proxy.h"
 #include "yb/cdc/cdc_state_table.h"
@@ -32,17 +33,23 @@
 
 #include "yb/integration-tests/cdcsdk_cdc_table_scope_test_base.h"
 
+#include "yb/master/catalog_entity_info.h"
+#include "yb/master/catalog_manager.h"
 #include "yb/master/master.h"
+#include "yb/master/master_defaults.h"
 #include "yb/master/master_tserver.h"
 #include "yb/master/mini_master.h"
 #include "yb/master/sys_catalog_constants.h"
 
 #include "yb/server/clock.h"
 
+#include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
+#include "yb/tserver/ts_tablet_manager.h"
 
 #include "yb/util/sync_point.h"
 
@@ -209,6 +216,47 @@ class CDCSDKCdcTableSlotTest : public CDCSDKCdcTableScopeTest {
         Format(
             "Wait for $0 restart time passes and $1 barrier passes of the master",
             restart_time_passes, barrier_passes));
+  }
+
+  Result<TableId> CdcTableId() {
+    const auto table = VERIFY_RESULT(LeaderCatalogManager())
+        ->GetTableInfoFromNamespaceNameAndTableName(
+            YQL_DATABASE_PGSQL, test_namespace_name, master::kPgYbCdcChangesTableName, "public");
+    SCHECK(table, NotFound, "No CDC table");
+    return table->id();
+  }
+
+  // The bound that each replica of each tablet of the CDC table holds, invalid for none.
+  Result<std::vector<HybridTime>> ReplicaBounds() {
+    const auto table_id = VERIFY_RESULT(CdcTableId());
+    std::vector<HybridTime> result;
+    for (size_t i = 0; i != test_cluster()->num_tablet_servers(); ++i) {
+      auto* server = test_cluster()->mini_tablet_server(i)->server();
+      for (const auto& peer : server->tablet_manager()->GetTabletPeersWithTableId(table_id)) {
+        auto tablet = peer->shared_tablet_maybe_null();
+        result.push_back(tablet ? tablet->metadata()->cdc_table_gc_bound() : HybridTime());
+      }
+    }
+    SCHECK(!result.empty(), IllegalState, "No replica of the CDC table");
+    return result;
+  }
+
+  Status WaitForReplicaBoundsAtLeast(HybridTime bound) {
+    return LoggedWaitFor(
+        [&]() -> Result<bool> {
+          for (const auto& held : VERIFY_RESULT(ReplicaBounds())) {
+            if (!held.is_valid() || held < bound) {
+              return false;
+            }
+          }
+          return true;
+        },
+        kTimeout, Format("Wait for every replica of the CDC table to hold a bound >= $0", bound));
+  }
+
+  Status FlushAndCompact() {
+    RETURN_NOT_OK(test_cluster()->FlushTablets());
+    return test_cluster()->CompactTablets();
   }
 };
 

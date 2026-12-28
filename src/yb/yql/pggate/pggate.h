@@ -915,7 +915,7 @@ class PgApiImpl {
       const std::string& stream_id, YbcPgXLogRecPtr restart_lsn, YbcPgXLogRecPtr confirmed_flush,
       bool table_based);
 
-  Result<uint64_t> GetCdcSafeTime(PgOid db_oid);
+  Result<uint64_t> GetCdcSafeTime(PgOid db_oid, const std::string& stream_id);
 
   // Drop Replication Slot.
   Status NewDropReplicationSlot(const char *slot_name,

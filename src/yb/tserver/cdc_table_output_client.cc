@@ -60,11 +60,6 @@ namespace yb::tserver {
 
 namespace {
 
-// The CDC table spreads the changes over this many values of its hash column. The walsender's
-// reader lists them all (YB_TABLE_READER_NUM_BUCKETS in yb_virtual_wal_table_reader.c), and loses
-// the rows of any bucket it doesn't list.
-constexpr uint32_t kNumBuckets = 256;
-
 // The columns of the tuple as a serialized image, in the form described in the header. nullopt if
 // the tuple has no columns, which is how the CDC service sends an image it does not have.
 Result<std::optional<std::string>> TupleToImage(
@@ -121,13 +116,13 @@ bool IsPublished(
   return !published_table_ids || published_table_ids->contains(row.table_id());
 }
 
-// Same value as yb_hash_code(row_ybctid) % kNumBuckets in YSQL.
+// Same value as yb_hash_code(row_ybctid) % cdc::kCdcTableNumBuckets in YSQL.
 int32_t BucketId(const std::string& ybctid) {
   QLValuePB value;
   value.set_binary_value(ybctid);
   std::string encoded;
   AppendToKey(value, &encoded);
-  return YBPartition::HashColumnCompoundValue(encoded) % kNumBuckets;
+  return YBPartition::HashColumnCompoundValue(encoded) % cdc::kCdcTableNumBuckets;
 }
 
 }  // namespace

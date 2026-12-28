@@ -712,6 +712,8 @@ typedef struct {
   bool allow_tables_without_primary_key;
   bool detect_publication_changes_implicitly;
   const char *bound_publication_name;
+  // Empty unless the slot has been invalidated.
+  const char *invalidation_reason;
 } YbcReplicationSlotDescriptor;
 
 typedef struct {

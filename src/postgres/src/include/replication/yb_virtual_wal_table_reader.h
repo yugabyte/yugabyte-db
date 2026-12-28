@@ -67,4 +67,11 @@ extern void YbTableReaderDestroy(void);
  */
 extern YbcPgChangeRecordBatch *YbTableReaderGetChanges(void);
 
+/*
+ * The commit time of the last change that was read and not returned, because it
+ * is not to a table of the publication. Every change up to it has been read.
+ * Invalid if there is none.
+ */
+extern XLogRecPtr YbTableReaderDroppedUpTo(void);
+
 #endif							/* YB_VIRTUAL_WAL_TABLE_READER_H */

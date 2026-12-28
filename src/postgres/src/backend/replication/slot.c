@@ -1067,6 +1067,20 @@ retry:
 		}
 		PG_END_TRY();
 
+		/* The error of upstream's check of data.invalidated below. */
+		if (error_if_invalid && yb_replication_slot->invalidation_reason[0] != '\0')
+		{
+			if (yb_slot_locktag.locktag_type != 0)
+				YbReleaseReplicationSlotLock();
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("can no longer access replication slot \"%s\"", name),
+					 errdetail("This replication slot has been invalidated due to \"%s\": %s.",
+							   GetSlotInvalidationCauseName(RS_INVAL_WAL_REMOVED),
+							   yb_replication_slot->invalidation_reason),
+					 errhint("Drop the replication slot and create a new one.")));
+		}
+
 		/*
 		 * Fields not set below must hold their unset value, which is 0 for
 		 * all of them (e.g. data.invalidated, which CreateDecodingContext

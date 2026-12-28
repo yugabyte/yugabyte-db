@@ -88,6 +88,7 @@
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "pg_yb_utils.h"
+#include "replication/slot.h"
 #include "replication/yb_virtual_wal_client.h"
 #include "replication/yb_virtual_wal_table_reader.h"
 #include "utils/builtins.h"
@@ -113,7 +114,7 @@
  * The pollers hash the ybctid of a row into this many buckets, the hash column
  * of the table's key. Listing them all lets a query seek to a commit_time range
  * in every bucket through the primary key, instead of scanning the table. Must
- * not be less than kNumBuckets in cdc_table_output_client.cc: the rows of the
+ * not be less than kCdcTableNumBuckets in cdc_table_columns.h: the rows of the
  * other buckets would be lost without an error.
  */
 #define YB_TABLE_READER_NUM_BUCKETS 256
@@ -203,6 +204,9 @@ static uint64 yb_reader_catalog_refreshed_to = 0;
 /* The next query starts at the first commit group with at least this commit_time. */
 static uint64 yb_reader_next_commit_time = 0;
 
+/* See YbTableReaderDroppedUpTo. */
+static uint64 yb_reader_dropped_up_to = 0;
+
 static TransactionId yb_reader_next_xid = FirstNormalTransactionId;
 
 /* The current window of commit times, in microseconds of physical time. */
@@ -238,6 +242,7 @@ YbTableReaderInit(const Oid *table_oids, int num_tables,
 	YbTableReaderSetTables(table_oids, num_tables);
 
 	yb_reader_next_commit_time = resume_commit_time;
+	yb_reader_dropped_up_to = 0;
 	yb_reader_next_xid = FirstNormalTransactionId;
 	yb_reader_window_micros = YB_TABLE_READER_INITIAL_WINDOW_MICROS;
 	yb_reader_batch_rows = yb_test_cdc_table_reader_batch_rows > 0 ?
@@ -756,9 +761,12 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 	int			group_start_sets = 0;
 	int			nrows = 0;
 	TransactionId xid = InvalidTransactionId;
+	uint64		dropped_commit_time = 0;
 	uint64_t	safe_time = 0;
 
-	HandleYBStatus(YBCPgGetCdcSafeTime(MyDatabaseId, &safe_time));
+	HandleYBStatus(YBCPgGetCdcSafeTime(MyDatabaseId,
+									   MyReplicationSlot->data.yb_stream_id,
+									   &safe_time));
 	if (safe_time <= yb_reader_next_commit_time)
 		return false;
 
@@ -966,7 +974,10 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 												commit_time, batch->response,
 												&ddl_table_oid);
 			if (catalog_action == YB_PG_ROW_MESSAGE_ACTION_UNKNOWN)
+			{
+				dropped_commit_time = commit_time;
 				continue;
+			}
 
 			/*
 			 * The decoder reads the catalog of a DDL record through the
@@ -975,12 +986,18 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 			 * has read.
 			 */
 			if (catalog_action == YB_PG_ROW_MESSAGE_ACTION_DDL && txn_id_isnull)
+			{
+				dropped_commit_time = commit_time;
 				continue;
+			}
 		}
 		else
 		{
 			if (!YbIsGroupTable(table_oid, commit_time))
+			{
+				dropped_commit_time = commit_time;
 				continue;
+			}
 			if (!YbIsReaderTable(table_oid))
 				YbCacheReplicaIdentityOfGroupTable(table_oid, commit_time);
 			else if (!YbTableInCatalog(table_oid))
@@ -1049,6 +1066,19 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 	PopActiveSnapshot();
 	AbortCurrentTransaction();
 	MemoryContextSwitchTo(caller_context);
+
+	/*
+	 * If the slot has been invalidated since the check above, rows that this
+	 * batch lacks can have been garbage collected.
+	 */
+	HandleYBStatus(YBCPgGetCdcSafeTime(MyDatabaseId,
+									   MyReplicationSlot->data.yb_stream_id,
+									   &safe_time));
+
+	/* The group of a change to the catalog is read again. */
+	if (dropped_commit_time != 0)
+		yb_reader_dropped_up_to = Min(dropped_commit_time,
+									  yb_reader_next_commit_time - 1);
 
 	return true;
 }
@@ -1122,6 +1152,12 @@ YbReadBatchWithRestarts(YbcPgChangeRecordBatch *batch)
 				 errdetail("Restart %d of at most %d.", restarts + 1,
 						   YB_TABLE_READER_MAX_RESTARTS)));
 	}
+}
+
+XLogRecPtr
+YbTableReaderDroppedUpTo(void)
+{
+	return yb_reader_dropped_up_to;
 }
 
 YbcPgChangeRecordBatch *

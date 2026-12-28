@@ -1195,6 +1195,14 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     auto safe_time = HybridTime::kInvalid;
     if (xcluster_context) {
       safe_time = xcluster_context->GetCdcSafeTime(GetPgsqlNamespaceId(req.db_oid()));
+      if (!req.stream_id().empty()) {
+        RETURN_NOT_OK(xcluster_context->CheckCdcTableSlotNotInvalidated(req.stream_id()));
+        // Nothing can be read without a CDC safe time, which a tserver that just started has yet to
+        // get from the master.
+        if (safe_time.is_valid()) {
+          RETURN_NOT_OK(xcluster_context->CheckCdcTableReadAllowed(req.stream_id()));
+        }
+      }
     }
     resp->set_safe_time(safe_time.is_valid() ? safe_time.ToUint64() : 0);
     return Status::OK();
@@ -2065,7 +2073,11 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
         idle_duration_micros = current_time - stream_to_latest_active_time[*stream_id];
       }
 
-      auto is_stream_expired = idle_duration_micros > expiration_threshold_micros;
+      // The intents of the tables are not kept for a slot that is streamed from the CDC table, and
+      // the changes in the CDC table are until the slot is invalidated.
+      auto is_stream_expired = stream.cdc_table_user_slot
+                                   ? !stream.invalidation_reason.empty()
+                                   : idle_duration_micros > expiration_threshold_micros;
       replication_slot->set_expired(is_stream_expired);
 
       if (stream_to_metadata.contains(*stream_id)) {
@@ -2148,7 +2160,9 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     slot_info->set_record_id_commit_time_ht(record_id_commit_time_ht);
     slot_info->set_last_pub_refresh_time(last_pub_refresh_time);
     slot_info->set_active_pid(active_pid);
-    slot_info->set_expired(is_stream_expired);
+    // See ListReplicationSlots.
+    slot_info->set_expired(
+        stream.cdc_table_user_slot ? !stream.invalidation_reason.empty() : is_stream_expired);
     return Status::OK();
   }
 

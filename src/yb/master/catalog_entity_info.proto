@@ -894,6 +894,15 @@ message SysCDCStreamEntryPB {
   // takes the name later does not have the changes, so the database is held then: see
   // CdcTableDatabaseHealth.
   optional bytes cdc_table_id = 35;
+
+  // Of a replication slot of a database with a CDC table: when the master leader invalidated it,
+  // and why. The slot can only be dropped then. Never cleared.
+  optional fixed64 cdc_table_invalidated_time = 36;
+  optional string cdc_table_invalidation_reason = 37;
+  // Set cdc_table_slot_invalidation_fence_ms after the slot was invalidated, when no walsender can
+  // read for it any more. From then on it counts as dropped for the CDC table: it is in neither
+  // the scope nor the restart time of the internal stream.
+  optional bool cdc_table_invalidation_fenced = 38 [default = false];
 }
 
 // A table of an internal stream whose tablets keep their history for before images.

@@ -483,7 +483,8 @@ pg_get_replication_slots(PG_FUNCTION_ARGS)
 
 			/* Fill in the dummy/constant values. */
 			slot_contents.data.persistency = RS_PERSISTENT;
-			slot_contents.data.invalidated = RS_INVAL_NONE;
+			slot_contents.data.invalidated = slot->invalidation_reason[0] != '\0' ?
+				RS_INVAL_WAL_REMOVED : RS_INVAL_NONE;
 			slot_contents.data.two_phase_at = InvalidXLogRecPtr;
 			slot_contents.data.two_phase = false;
 		}

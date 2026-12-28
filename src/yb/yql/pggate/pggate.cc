@@ -2755,8 +2755,8 @@ Result<cdc::UpdateAndPersistLSNResponsePB> PgApiImpl::UpdateAndPersistLSN(
   return pg_client_.UpdateAndPersistLSN(stream_id, restart_lsn, confirmed_flush, table_based);
 }
 
-Result<uint64_t> PgApiImpl::GetCdcSafeTime(PgOid db_oid) {
-  return pg_client_.GetCdcSafeTime(db_oid);
+Result<uint64_t> PgApiImpl::GetCdcSafeTime(PgOid db_oid, const std::string& stream_id) {
+  return pg_client_.GetCdcSafeTime(db_oid, stream_id);
 }
 
 Status PgApiImpl::NewDropReplicationSlot(const char* slot_name, PgStatement** handle) {

@@ -6182,6 +6182,9 @@ void CDCServiceImpl::UpdateAndPersistLSN(
             InvalidArgument, "Stream $0 is not a replication slot with HYBRID_TIME LSNs",
             stream_id),
         resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+    if (auto s = context_->CheckCdcTableSlotNotInvalidated(stream_id); !s.ok()) {
+      RPC_STATUS_RETURN_ERROR(s, resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+    }
     auto restart_lsn = cdc_state_table_->AdvanceSlotPosition(
         stream_id, req->restart_lsn(), req->confirmed_flush_lsn());
     if (!restart_lsn.ok()) {

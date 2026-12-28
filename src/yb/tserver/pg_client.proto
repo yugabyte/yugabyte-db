@@ -650,6 +650,10 @@ message PgGetXClusterRoleResponsePB {
 
 message PgGetCdcSafeTimeRequestPB {
   uint32 db_oid = 1;
+  // The stream of the replication slot that pg_yb_cdc_changes is read for. Fails if the slot has
+  // been invalidated, or if this tserver has not heard from the master leader for so long that it
+  // could have been.
+  bytes stream_id = 2;
 }
 
 message PgGetCdcSafeTimeResponsePB {
@@ -828,6 +832,8 @@ message PgReplicationSlotInfoPB {
   // Publication this slot is statically bound to (publication-scoped replication slots).
   // Empty for regular slots.
   string bound_publication_name = 17;
+  // Set only for a slot that has been invalidated, which can only be dropped.
+  string invalidation_reason = 18;
 }
 
 message PgListReplicationSlotsResponsePB {

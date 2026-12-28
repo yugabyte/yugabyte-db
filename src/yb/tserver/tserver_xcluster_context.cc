@@ -14,7 +14,10 @@
 #include "yb/tserver/tserver_xcluster_context.h"
 
 #include "yb/common/pg_types.h"
+#include "yb/common/pgsql_error.h"
 #include "yb/gutil/map-util.h"
+
+#include "yb/master/master_heartbeat.pb.h"
 
 #include "yb/tserver/pg_client.pb.h"
 #include "yb/tserver/pg_create_table.h"
@@ -26,6 +29,7 @@
 #include "yb/util/result.h"
 #include "yb/util/shared_lock.h"
 #include "yb/util/status_format.h"
+#include "yb/util/yb_pg_errcodes.h"
 
 DECLARE_bool(enforce_xcluster_guarded_lease);
 
@@ -39,6 +43,46 @@ Result<std::optional<HybridTime>> TserverXClusterContext::GetSafeTime(
 HybridTime TserverXClusterContext::GetCdcSafeTime(NamespaceIdView namespace_id) const {
   auto safe_time = cdc_safe_time_map_.GetSafeTime(namespace_id);
   return safe_time.ok() && *safe_time ? **safe_time : HybridTime::kInvalid;
+}
+
+Status TserverXClusterContext::CheckCdcTableSlotNotInvalidated(
+    const std::string& stream_id) const {
+  SharedLock lock(cdc_table_slots_mutex_);
+  return CheckCdcTableSlotNotInvalidatedUnlocked(stream_id);
+}
+
+Status TserverXClusterContext::CheckCdcTableReadAllowed(const std::string& stream_id) const {
+  SharedLock lock(cdc_table_slots_mutex_);
+  RETURN_NOT_OK(CheckCdcTableSlotNotInvalidatedUnlocked(stream_id));
+  if (!cdc_table_read_lease_expiration_ || MonoTime::Now() >= cdc_table_read_lease_expiration_) {
+    return STATUS(
+        ServiceUnavailable,
+        "The CDC table cannot be read: this node has not heard from the master leader for too long "
+        "to know whether the replication slot is still valid");
+  }
+  return Status::OK();
+}
+
+Status TserverXClusterContext::CheckCdcTableSlotNotInvalidatedUnlocked(
+    const std::string& stream_id) const {
+  if (const auto* reason = FindOrNull(cdc_table_invalidated_slots_, stream_id)) {
+    return STATUS_FORMAT(IllegalState, "The replication slot has been invalidated: $0", *reason)
+        .CloneAndAddErrorCode(
+            PgsqlError(YBPgErrorCode::YB_PG_OBJECT_NOT_IN_PREREQUISITE_STATE));
+  }
+  return Status::OK();
+}
+
+void TserverXClusterContext::UpdateCdcTableSlotInvalidation(
+    const master::CdcTableSlotInvalidationPB& invalidation, MonoTime read_lease_expiration) {
+  std::unordered_map<std::string, std::string> invalidated_slots;
+  for (const auto& slot : invalidation.invalidated_slots()) {
+    invalidated_slots.emplace(slot.stream_id(), slot.reason());
+  }
+  // Together: a read that the new lease allows must see the slots that came with it.
+  std::lock_guard lock(cdc_table_slots_mutex_);
+  cdc_table_invalidated_slots_ = std::move(invalidated_slots);
+  cdc_table_read_lease_expiration_ = read_lease_expiration;
 }
 
 XClusterNamespaceInfoPB_XClusterRole TserverXClusterContext::GetXClusterRole(

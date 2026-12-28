@@ -71,6 +71,12 @@ class CDCServiceContext {
   virtual void CdcTableSysCatalogPolled(
       const xrepl::StreamId& stream_id, const std::string& ts_uuid) {}
 
+  // Fails if this server knows that the replication slot, which is streamed from a CDC table, has
+  // been invalidated.
+  virtual Status CheckCdcTableSlotNotInvalidated(const xrepl::StreamId& stream_id) const {
+    return Status::OK();
+  }
+
 #ifdef __linux__
   // Returns the system-high cgroup for moving latency-sensitive threads into.
   // Returns nullptr when QoS cgroup management is not enabled.

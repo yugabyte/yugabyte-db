@@ -1154,7 +1154,12 @@ YbcStatus YBCPgUpdateAndPersistLSN(
 // none: no replication slot, or the tablets have not all been polled yet. While the database
 // keeps a slot it only moves forward. It is the value this node last got from the master, so it
 // lags by a few seconds and can be behind the value on another node.
-YbcStatus YBCPgGetCdcSafeTime(YbcPgOid db_oid, uint64_t *safe_time);
+//
+// stream_id is of the replication slot that the caller reads pg_yb_cdc_changes for. Fails if the
+// slot has been invalidated, or could have been without this node knowing. Until then the rows
+// after the slot's restart time are kept, so what the caller read before a call that succeeds is
+// complete.
+YbcStatus YBCPgGetCdcSafeTime(YbcPgOid db_oid, const char* stream_id, uint64_t *safe_time);
 
 // Whether a change to the catalog table can change the tables of a publication
 // (kPublicationCatalogTableOids).
