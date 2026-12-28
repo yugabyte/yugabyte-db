@@ -55,6 +55,7 @@ import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -104,6 +105,9 @@ public class LocalNodeManager {
 
   private static final Pattern SHARED_MEMORY_IN_USE =
       Pattern.compile("pre-existing shared memory block \\(key (\\d+),");
+  // From 2025.1, initdb writes its backends' output to this file instead of the tserver's stderr.
+  private static final Pattern INITDB_FAILED =
+      Pattern.compile("initdb failed\\. initdb log path: (\\S+)");
 
   private static final String LOOPBACK_PREFIX = "127.0.";
   public static final String COMMAND_OUTPUT_PREFIX = "Command output:";
@@ -905,6 +909,20 @@ public class LocalNodeManager {
     log.warn("Postgres processes of {} are still running", nodeDataDir);
   }
 
+  // The file is appended to across attempts, so each key is checked once.
+  private static void logSharedMemoryUsersInInitdbLog(Path initdbLog) {
+    try (Stream<String> lines = Files.lines(initdbLog, StandardCharsets.ISO_8859_1)) {
+      lines
+          .map(SHARED_MEMORY_IN_USE::matcher)
+          .filter(Matcher::find)
+          .map(m -> Long.parseLong(m.group(1)))
+          .distinct()
+          .forEach(LocalNodeManager::logSharedMemoryUsers);
+    } catch (IOException | UncheckedIOException e) {
+      log.warn("Could not read {}", initdbLog, e);
+    }
+  }
+
   // Logs the processes still attached to the shared memory segment that postgres refused to reuse,
   // to tell where a leftover that killLeftoverPostgresProcesses missed comes from.
   private static void logSharedMemoryUsers(long key) {
@@ -1029,6 +1047,10 @@ public class LocalNodeManager {
                     Matcher sharedMemoryInUse = SHARED_MEMORY_IN_USE.matcher(line);
                     if (sharedMemoryInUse.find()) {
                       logSharedMemoryUsers(Long.parseLong(sharedMemoryInUse.group(1)));
+                    }
+                    Matcher initdbFailed = INITDB_FAILED.matcher(line);
+                    if (initdbFailed.find()) {
+                      logSharedMemoryUsersInInitdbLog(Paths.get(initdbFailed.group(1)));
                     }
                     if (error) {
                       log.error("{}_{}: {}", nodeInfo.name, serverType, line);
