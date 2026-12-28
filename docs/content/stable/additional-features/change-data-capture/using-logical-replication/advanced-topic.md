@@ -216,12 +216,12 @@ In versions later than v2026.1, a replication slot sends a `Truncate` message fo
 - Truncates are recorded only in databases that have a publication. Output plugins that don't use publications, such as `wal2json` and `test_decoding`, don't receive truncates in a database without one.
 - Truncates are recorded only while [transactional DDL](../../../../architecture/transactions/transactional-ddl/) is enabled.
 - When several slots each stream a [range of hash codes](../yugabytedb-connector/#parallel-streaming) of a table, every slot sends the truncate. The slots are not synchronized with each other, so if they feed the same target table, a slot that is behind can remove rows that another slot already added after the truncate. In that case, exclude `truncate` from the publications, or let only one consumer apply it when all slots have reached it. The truncated table gets the default number of tablets, so the rows can be distributed differently among the slots afterwards.
-- `TRUNCATE` and table rewrites reset the [replica identity](../key-concepts/#replica-identity) that a slot uses for the table to the cluster default, which is `CHANGE` unless configured otherwise. The PostgreSQL catalog still shows the identity that you set. Tracked in {{<issue 35978>}}. With the default of `CHANGE`:
+- A slot keeps the [replica identity](../key-concepts/#replica-identity) that it uses for a table when the table is truncated or rewritten. Slots that you create afterwards use the cluster default instead, which is `CHANGE` unless configured otherwise. The PostgreSQL catalog still shows the identity that you set. Tracked in {{<issue 35978>}}. With the default of `CHANGE`:
 
     - A slot that uses an output plugin that doesn't support `CHANGE`, such as `pgoutput`, stops with an error.
-    - A slot that uses `yboutput` no longer sends the old row for tables with the replica identity `FULL`. If the table has no primary key, updates and deletes don't identify the row that they change, so the target can't apply them. Replication can continue without them, leaving the target with different data.
+    - A slot that uses `yboutput` doesn't send the old row for tables with the replica identity `FULL`. If the table has no primary key, updates and deletes don't identify the row that they change, so the target can't apply them. Replication can continue without them, leaving the target with different data.
 
-    To avoid this, set the [ysql_yb_default_replica_identity](../../../../reference/configuration/yb-tserver/#ysql-yb-default-replica-identity) flag to the replica identity that your tables need, instead of only using `ALTER TABLE ... REPLICA IDENTITY`.
+    To avoid this, run `ALTER TABLE ... REPLICA IDENTITY` again after the truncate or rewrite, before you create the slot.
 - The YugabyteDB connector skips truncates by default. See [skipped.operations](../yugabytedb-connector-properties/#skipped-operations).
 
 ### Colocated tables
