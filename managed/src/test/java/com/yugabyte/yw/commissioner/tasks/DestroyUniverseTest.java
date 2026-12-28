@@ -57,6 +57,7 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -66,6 +67,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
+import org.apache.commons.io.FileUtils;
 import org.jboss.logging.MDC;
 import org.junit.Before;
 import org.junit.Rule;
@@ -324,6 +326,36 @@ public class DestroyUniverseTest extends UniverseModifyBaseTest {
     assertFalse(Universe.checkIfUniverseExists(defaultUniverse.getName()));
     assertFalse(certFolder.exists());
     assertNull(CertificateInfo.get(certInfo.getUuid()));
+  }
+
+  @Test
+  public void testDestroyUniverseWithTemporaryRootCAKeepsOriginalCA() throws Exception {
+    // A root CA rotation that failed midway leaves the universe on a temporary cert, stored in the
+    // directory of the old CA.
+    File multiCert = new File(certFolder, "test.ca.multi.root.crt");
+    FileUtils.write(multiCert, "old and new CA", StandardCharsets.UTF_8);
+    CertificateInfo temporaryCA =
+        CertificateInfo.createCopy(certInfo, "temporary", multiCert.getAbsolutePath());
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> u.getUniverseDetails().rootCA = temporaryCA.getUuid());
+    Universe otherUniverse = ModelFactory.createUniverse("other", defaultCustomer.getId());
+    Universe.saveDetails(
+        otherUniverse.getUniverseUUID(), u -> u.getUniverseDetails().rootCA = certInfo.getUuid());
+
+    DestroyUniverse.Params taskParams = new DestroyUniverse.Params();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.customerUUID = defaultCustomer.getUuid();
+    taskParams.isForceDelete = false;
+    taskParams.isDeleteBackups = false;
+    taskParams.isDeleteAssociatedCerts = true;
+    TaskInfo taskInfo = submitTask(taskParams, 5);
+
+    assertEquals(Success, taskInfo.getTaskState());
+    assertNull(CertificateInfo.get(temporaryCA.getUuid()));
+    assertFalse(multiCert.exists());
+    assertTrue(CertificateInfo.get(certInfo.getUuid()).getInUse());
+    assertTrue(new File(certInfo.getCertificate()).exists());
   }
 
   private TaskInfo submitTask(DestroyUniverse.Params taskParams, int version) {

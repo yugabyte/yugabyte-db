@@ -39,8 +39,11 @@ import jakarta.persistence.Transient;
 import jakarta.persistence.UniqueConstraint;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -591,9 +594,29 @@ public class CertificateInfo extends Model {
                   "The certificate is still referenced by %s and cannot be deleted.",
                   referencingTable));
     }
-    File certDirectory = new File(certificate.getCertificate()).getParentFile();
-    FileData.deleteFiles(certDirectory.getAbsolutePath(), true);
+    if (isTemporary(certificate)) {
+      certificate.deleteTemporaryFiles();
+    } else {
+      File certDirectory = new File(certificate.getCertificate()).getParentFile();
+      FileData.deleteFiles(certDirectory.getAbsolutePath(), true);
+    }
     LOG.info("Successfully deleted the certificate: {}", certUUID);
+  }
+
+  // A temporary cert lives in the directory of the CA it was copied from and may still use that
+  // CA's private key, so only the files made for the temporary cert can go.
+  private void deleteTemporaryFiles() {
+    for (String path : Arrays.asList(getCertificate(), getPrivateKey())) {
+      if (path == null || !new File(path).getName().contains("ca.multi.root")) {
+        continue;
+      }
+      FileData.deleteFileFromDB(path);
+      try {
+        Files.deleteIfExists(Paths.get(path));
+      } catch (IOException e) {
+        LOG.error("Failed to delete temporary cert file {}", path, e);
+      }
+    }
   }
 
   public void checkEditable(UUID certUUID, UUID customerUUID) {

@@ -28,9 +28,11 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import org.apache.commons.io.FileUtils;
 import org.junit.After;
@@ -102,6 +104,36 @@ public class CertificateInfoTest extends FakeDBApplication {
     CertificateInfo.delete(certUuid, customer.getUuid());
     assertNull(CertificateInfo.get(certUuid));
     assertFalse(certFile.exists());
+  }
+
+  @Test
+  public void testDeleteTemporaryKeepsOriginalCA() throws Exception {
+    CertificateInfo oldCA = CertificateInfo.get(certIdList.get(0));
+    File caDir = new File(oldCA.getCertificate()).getParentFile();
+    Set<String> caFiles = Set.of(caDir.list());
+    File multiCert = new File(caDir, "test.ca.multi.root.crt");
+    File multiKey = new File(caDir, "test.ca.multi.root.key.pem");
+
+    // The temporary cert uses the original CA's key at first, and gets its own on Kubernetes.
+    for (boolean ownKey : new boolean[] {false, true}) {
+      FileUtils.write(multiCert, "certs", StandardCharsets.UTF_8);
+      FileData.upsertFileInDB(multiCert.getAbsolutePath());
+      CertificateInfo temporaryCA =
+          CertificateInfo.createCopy(oldCA, "temporary", multiCert.getAbsolutePath());
+      if (ownKey) {
+        FileUtils.write(multiKey, "key", StandardCharsets.UTF_8);
+        temporaryCA.setPrivateKey(multiKey.getAbsolutePath());
+        temporaryCA.update();
+      }
+
+      CertificateInfo.delete(temporaryCA.getUuid(), customer.getUuid());
+
+      assertNull(CertificateInfo.get(temporaryCA.getUuid()));
+      assertTrue(caDir.exists());
+      assertEquals(caFiles, Set.of(caDir.list()));
+      assertNull(FileData.getFromFile(FileData.getRelativePath(multiCert.getAbsolutePath())));
+      assertNotNull(FileData.getFromFile(FileData.getRelativePath(oldCA.getCertificate())));
+    }
   }
 
   @Test
