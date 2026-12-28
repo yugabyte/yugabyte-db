@@ -69,6 +69,7 @@ public class CustomCAStoreManager {
     try {
       x509CACerts = getCertChain(customerId, name, contents);
       validateNewCert(name, x509CACerts, validate);
+      verifyFipsCompliance(x509CACerts);
     } catch (CertificateException e) {
       log.error(String.format("Failed to validate certificate %s", name), e);
       throw new PlatformServiceException(BAD_REQUEST, e.getLocalizedMessage());
@@ -118,6 +119,16 @@ public class CustomCAStoreManager {
     return certId;
   }
 
+  /**
+   * Not gated by yb.tls.enable_config_validation, as for universe certificates: in FIPS mode YBA
+   * cannot verify a chain with such a key or signature, so the CA would only fail in use.
+   */
+  private static void verifyFipsCompliance(List<X509Certificate> x509CACerts) {
+    if (AppConfigHelper.isFipsEnabled()) {
+      CertificateHelper.verifyFipsCompliance(x509CACerts);
+    }
+  }
+
   private void validateNewCert(String name, List<X509Certificate> x509CACerts, boolean validate) {
     CustomCaCertificateInfo cert = CustomCaCertificateInfo.getByName(name);
     if (cert != null) {
@@ -155,6 +166,7 @@ public class CustomCAStoreManager {
     try {
       // Validate new certificate's chain and expiry.
       List<X509Certificate> x509CACerts = getCertChain(customerId, name, newCertContents);
+      verifyFipsCompliance(x509CACerts);
       if (validate) {
         CertificateHelper.verifyCertValidity(x509CACerts);
       } else {
@@ -304,6 +316,34 @@ public class CustomCAStoreManager {
     return deleted;
   }
 
+  /**
+   * Adds the certificates of active custom CAs that are missing from the YBA trust store. Before
+   * PLAT-23769 only the first certificate of a multi-certificate upload was stored.
+   */
+  public void addMissingTrustStoreCertificates(String storagePath) {
+    String trustStoreHome = getTruststoreHome(storagePath);
+    int added = 0;
+    for (CustomCaCertificateInfo cert : getAll()) {
+      if (!cert.isActive()) {
+        continue;
+      }
+      String certPath = getCustomCACertsPath(trustStoreHome, cert.getId());
+      if (!Files.exists(Path.of(certPath))) {
+        log.warn("CA certificate file {} of '{}' does not exist", certPath, cert.getName());
+        continue;
+      }
+      try {
+        added +=
+            ybaTrustStoreManager.addMissingCertificates(certPath, cert.getName(), trustStoreHome);
+      } catch (Exception e) {
+        log.error("Failed to add missing certificates of CA '{}'", cert.getName(), e);
+      }
+    }
+    if (added > 0) {
+      notifyListeners();
+    }
+  }
+
   public List<CustomCaCertificateInfo> getAll() {
     boolean noContents = true;
     return CustomCaCertificateInfo.getAll(noContents);
@@ -321,22 +361,29 @@ public class CustomCAStoreManager {
     String trustStoreHome = getTruststoreHome(storagePath);
     List ybaJavaKeyStoreConfig = new ArrayList<>();
 
-    if (Files.exists(Paths.get(trustStoreHome))) {
+    // A store without certificates fails the whole SSL context ("the trustAnchors parameter must
+    // be non-empty"), and deleting the last CA leaves one behind.
+    if (Files.exists(Paths.get(trustStoreHome)) && hasCertificates(getYbaKeyStore())) {
       TrustStoreManager.TrustStoreInfo trustStoreInfo =
           ybaTrustStoreManager.getYbaTrustStoreInfo(trustStoreHome);
-      String javaTrustStorePathStr = trustStoreInfo.getPath();
-      Path javaTrustStorePath = Paths.get(javaTrustStorePathStr);
-      if (Files.exists(javaTrustStorePath)) {
-        Map<String, String> trustStoreMap = new HashMap<>();
-        trustStoreMap.put("path", javaTrustStorePathStr);
-        trustStoreMap.put("type", trustStoreInfo.getType());
-        trustStoreMap.put("password", trustStoreInfo.getPassword());
-        ybaJavaKeyStoreConfig.add(trustStoreMap);
-      }
+      Map<String, String> trustStoreMap = new HashMap<>();
+      trustStoreMap.put("path", trustStoreInfo.getPath());
+      trustStoreMap.put("type", trustStoreInfo.getType());
+      trustStoreMap.put("password", trustStoreInfo.getPassword());
+      ybaJavaKeyStoreConfig.add(trustStoreMap);
     }
 
     log.debug("YBA custom java trust store config is {}", ybaJavaKeyStoreConfig);
     return ybaJavaKeyStoreConfig;
+  }
+
+  private static boolean hasCertificates(KeyStore keyStore) {
+    try {
+      return keyStore != null && keyStore.size() > 0;
+    } catch (KeyStoreException e) {
+      log.error("Failed to get the size of YBA custom keystore", e);
+      throw new PlatformServiceException(INTERNAL_SERVER_ERROR, e.getLocalizedMessage());
+    }
   }
 
   private KeyStore getYbaKeyStore() {

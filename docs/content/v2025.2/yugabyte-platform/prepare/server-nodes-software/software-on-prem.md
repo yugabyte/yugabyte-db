@@ -1,18 +1,26 @@
 ---
-title: Requirements for servers for database nodes using on-premises providers
-headerTitle: Automatically provision database nodes for on-premises providers
-linkTitle: On-premises provider
-description: Prepare a VM for deploying universes on-premises.
-headContent: Prepare a VM for deploying universes on-premises
+title: Automatic provisioning without privileged access
+headerTitle: Automatic provisioning without privileged access
+linkTitle: Non-privileged
+description: Prepare on-premises database nodes when YugabyteDB Anywhere has no SSH access.
+headContent: Prepare a VM when YugabyteDB Anywhere has no SSH access to it
 menu:
   v2025.2_yugabyte-platform:
     identifier: software-on-prem
-    parent: server-nodes-software
-    weight: 20
+    parent: on-prem-provisioning
+    weight: 10
 type: docs
 rightNav:
   hideH4: true
 ---
+
+{{< note title="Non-privileged access" >}}
+Use these instructions when YugabyteDB Anywhere has no SSH access to the provider VMs. You don't provide SSH Key Pairs in the provider configuration, and **Manually Provision Nodes** is on.
+
+(This provisioning method was formerly called automatic provisioning with the node agent script.)
+
+On a provider with SSH keys and **Manually Provision Nodes** off, YugabyteDB Anywhere provisions the nodes itself. Run this script only on nodes that will be added to a non-privileged provider. In v2025.2.8.0 and later, the script stops on a privileged provider and leaves it unchanged. See [Automatic provisioning with privileged access](../software-on-prem-auto/).
+{{< /note >}}
 
 When deploying universes using an on-premises provider, YugabyteDB Anywhere relies on you to manually create the VMs for the database nodes and provide these pre-created VMs to YugabyteDB Anywhere.
 
@@ -29,6 +37,10 @@ Using the `node-agent-provision.sh` script, you can automatically provision a VM
 
 - VMs are accessible to YugabyteDB Anywhere over ports 9070 and 443. See [Networking requirements](../../networking/) for more information.
 
+### Create data directories or mount points
+
+Configure data directories or mount points for the node (typically `/data`). If you have multiple data drives, these might be for example `/mnt/d0`, `/mnt/d1`, and so on. The data drives must be accessible to the `yugabyte` user that will be created by the script.
+
 ## How to prepare the nodes for use in a database cluster
 
 After you have created the VMs with the operating system and additional software, you must further prepare the VMs as follows:
@@ -37,7 +49,13 @@ After you have created the VMs with the operating system and additional software
 1. Modify the configuration file.
 1. Run the provisioning script (as root or via sudo).
 
-These steps prepare the node for use by YugabyteDB Anywhere, including setting ulimits and transparent hugepages. If you have already [installed YugabyteDB Anywhere](../../../install-yugabyte-platform/) and it is running (recommended), the script additionally creates (or updates) an [on-premises provider](../../../configure-yugabyte-platform/on-premises/) with the node already added.
+These steps prepare the node for use by YugabyteDB Anywhere, including setting ulimits and transparent hugepages. If you have already [installed YugabyteDB Anywhere](../../../install-yugabyte-platform/) and it is running (recommended), the script creates an [on-premises provider](../../../configure-yugabyte-platform/on-premises/) with **Manually Provision Nodes** on and adds the node, or adds the node when that option is already on. If **Manually Provision Nodes** is off, the script stops and leaves the provider unchanged.
+
+{{< tip title="Brownfield provisioning (Re-provision existing nodes)" >}}
+
+For brownfield use cases where the nodes are already added to the node instances of the provider, you can generate config files. See [Generate configuration files](#generate-configuration-files).
+
+{{< /tip >}}
 
 Root or sudo privileges are only required to provision the nodes. After the node is provisioned (with [YugabyteDB Anywhere node agent](/stable/faq/yugabyte-platform/#what-is-a-node-agent) installed), sudo is no longer required.
 
@@ -67,36 +85,34 @@ tar -xvzf node-agent.tar.gz && cd {{<yb-version version="v2025.2" format="build"
 
 #### Direct download
 
-Alternatively, the node agent package is included in the YBA Installer package. Download and extract the YBA Installer by entering the following commands:
+Alternatively, obtain the node agent package from the YBA Installer package.
 
-```sh
-wget https://downloads.yugabyte.com/releases/{{<yb-version version="v2025.2" format="long">}}/yba_installer_full-{{<yb-version version="v2025.2" format="build">}}-linux-x86_64.tar.gz
-tar -xf yba_installer_full-{{<yb-version version="v2025.2" format="build">}}-linux-x86_64.tar.gz
-cd yba_installer_full-{{<yb-version version="v2025.2" format="build">}}/
-```
+1. Download and extract the YBA Installer by entering the following commands:
 
-Extract the yugabundle package:
+    ```sh
+    wget https://downloads.yugabyte.com/releases/{{<yb-version version="v2025.2" format="long">}}/yba_installer_full-{{<yb-version version="v2025.2" format="build">}}-linux-x86_64.tar.gz
+    tar -xf yba_installer_full-{{<yb-version version="v2025.2" format="build">}}-linux-x86_64.tar.gz
+    cd yba_installer_full-{{<yb-version version="v2025.2" format="build">}}/
+    ```
 
-```sh
-tar -xf yugabundle-{{<yb-version version="v2025.2" format="build">}}-centos-x86_64.tar.gz
-cd yugabyte-{{<yb-version version="v2025.2" format="build">}}/
-```
+1. Extract the yugabundle package:
 
-Extract the node agent package and go to the `scripts` directory:
+    ```sh
+    tar -xf yugabundle-{{<yb-version version="v2025.2" format="build">}}-centos-x86_64.tar.gz
+    cd yugabyte-{{<yb-version version="v2025.2" format="build">}}/
+    ```
 
-```sh
-tar -xf node_agent-{{<yb-version version="v2025.2" format="build">}}-linux-amd64.tar.gz && cd {{<yb-version version="v2025.2" format="build">}}/scripts/
-```
+1. Extract the node agent package and go to the `scripts` directory:
 
-or
+    ```sh
+    tar -xf node_agent-{{<yb-version version="v2025.2" format="build">}}-linux-amd64.tar.gz && cd {{<yb-version version="v2025.2" format="build">}}/scripts/
+    ```
 
-```sh
-tar -xf node_agent-{{<yb-version version="v2025.2" format="build">}}-linux-arm64.tar.gz && cd {{<yb-version version="v2025.2" format="build">}}/scripts/
-```
+    On ARM, run:
 
-### Create data directories or mount points
-
-Configure data directories or mount points for the node (typically `/data`). If you have multiple data drives, these might be for example `/mnt/d0`, `/mnt/d1`, and so on. The data drives must be accessible to the `yugabyte` user that will be created by the script.
+    ```sh
+    tar -xf node_agent-{{<yb-version version="v2025.2" format="build">}}-linux-arm64.tar.gz && cd {{<yb-version version="v2025.2" format="build">}}/scripts/
+    ```
 
 ### Modify the configuration file
 
@@ -116,7 +132,7 @@ The following table describes options that are changed for a typical installatio
 | `tmp_directory` | The directory on the node to use for storing temporary files during provisioning. |
 | `is_configure_clockbound` | [ClockBound](https://github.com/aws/clock-bound) improves clock accuracy and reduces read-restart errors in YSQL. ClockBound requires [chrony](https://chrony-project.org/) to be configured. <br/>The provisioning script installs ClockBound as a systemd unit and configures it to communicate with chronyd. <br/>The script also configures the on-premises provider configuration (see the following options) so that universes created using the provider automatically have the [time_source](../../../../reference/configuration/yb-master/#time-source) flag set to `clockbound`. |
 
-Set the following options to have node agent create (or update) the [on-premises provider configuration](../../../configure-yugabyte-platform/on-premises-provider/) where you want to add the node. (YugabyteDB Anywhere must be installed and running.)
+Set the following options so the script can create the [on-premises provider configuration](../../../configure-yugabyte-platform/on-premises-provider/) with **Manually Provision Nodes** on, or add the node when that option is already on. If the option is off, the script stops and leaves the provider unchanged. (YugabyteDB Anywhere must be installed and running.)
 
 | Option | Value |
 | :--- | :--- |
@@ -126,11 +142,11 @@ Set the following options to have node agent create (or update) the [on-premises
 | `node_name` | A name for the node. |
 | `node_external_fqdn` | The fully qualified domain name (FQDN) or IP address of the node, must be accessible from the YugabyteDB Anywhere server. |
 
-Enter the following on-premises provider configuration details. If the provider does not exist, node agent creates it; otherwise, it adds the node instance to the existing provider.
+Enter the following on-premises provider configuration details. If the provider does not exist, node agent creates it with **Manually Provision Nodes** on. If the provider exists and that option is on, node agent adds the node. In v2025.2.8.0 and later, if the option is off, the script stops.
 
 | Option | Value |
 | :--- | :--- |
-| `provider name` | Name for the provider configuration (if new) or of the existing provider where you want to add the node. |
+| `provider name` | Name for the provider configuration (if new), or of the existing provider that already has **Manually Provision Nodes** on. |
 | `region name` | Name of the region where the node is located. For example, `us-west-1`. |
 | `zone name` | Name of the zone where the node is located. For example, `us-west-1a`. |
 | `instance_type name` | Name of the instance type to use. If you are creating a new instance type, provide a name to be used internally to identify the type of VM. For example, for cloud provider VMs, you might name the instance type 'c5.large' for AWS, or 'n1-standard-4' for GCP. |
@@ -163,59 +179,56 @@ After the node is provisioned, reboot the node.
 
 If the preflight check fails, rebooting the node may solve some issues (for example, incorrect ulimit settings).
 
-<!-- TODO for 2026.1
-#### Run root or non-root
+### Per-node overrides
 
-Use the `--noroot` flag to run only the modules specific to the `yugabyte` user. The script must be run as the user `yugabyte`.
+Using the `--config_override` flag (available in v2025.2.4.0 and later), you can use a single `node-agent-provision.yaml` configuration file for a fleet (for specifying YugabyteDB Anywhere URL, API token, chrony servers, home directories, provider defaults, and so on), while varying only a few fields per VM (such as node IP/FQDN, node name, zone, mount points, and so on) from the command line.
 
-Use the `--root` flag to run only the modules that require root privileges. Modules which do not require root are skipped. The script must be run as the user `root`.
--->
+You can pass as many overrides as needed.
 
-#### Verify provisioning
+Without `--config_override`, per-node changes require either:
+
+- Maintaining a separate YAML copy per node, or
+- Editing the shared file before every run (error-prone and awkward for automation).
+
+**How it works**
+
+1. Keep one common provision YAML checked into ops tooling or shared across the OS/DB teams.
+2. For each node, run the script with that file and pass only the node-specific deltas:
+
+    ```sh
+    ./node-agent-provision.sh \
+        --config_override yba.node_external_fqdn=\"db-node-03.example.com\" \
+        --config_override ynp.node_ip=\"10.1.2.3\" \
+        --config_override yba.node_name=\"db-node-03\"
+    ```
+
+The value after `=` is JSON, and it must match that field's type in the provision configuration: a quoted string, a number, `true` or `false`, or a JSON array. Nested fields use dotted paths, such as `yba.instance_type.name`.
+
+For example:
+
+- Override chrony servers (list of strings) under ynp:
+
+    ```sh
+    ./node-agent-provision.sh --config_override ynp.chrony_servers=[\"s1\",\"s2\"]
+    ```
+
+- Override FQDN and YugabyteDB Anywhere URL at the same time:
+
+    ```sh
+    ./node-agent-provision.sh --config_override yba.node_external_fqdn=\"my-new-fqdn\" --config_override yba.url=\"https://new-yba-url.com\"
+    ```
+
+## Verify provisioning
 
 After running the script and rebooting the VM, you can verify that provisioning was successful and YugabyteDB Anywhere can communicate with the node by navigating to `https://<yugabytedbanywhere-host-ip>/nodeagent`, where `yugabytedbanywhere-host-ip` is the IP address hosting your YugabyteDB Anywhere instance.
 
 The page lists the node agents that have been activated and their status.
 
-#### Preflight check
+## Generate configuration files
 
-For troubleshooting, you can run the script's preflight checks separately as follows:
+Use the `--generate_config` flag to generate a new YAML config by pulling information from YugabyteDB Anywhere without actually executing any other command. Use this for brownfield use cases where the nodes are already added to the node instances of the provider and they need to be _re-provisioned_. This option allows you to generate the configuration YAML file without having to manually create it. The YugabyteDB Anywhere URL, API token, and the node FQDN/IP added to node instances in the provider minimally are required in `node-agent-provision.yaml`. (Available in v2025.2.4.0 and later.)
 
-```sh
-sudo ./node-agent-provision.sh --preflight_check
-```
-
-Use the `--preflight_check_out_file` flag (v2025.2.4.0 and later) to specify the file path for the preflight_check output. Only the check JSON output is saved. You can read and parse the files for automation.
-
-#### Override configuration
-
-You can use the `--config_override` flag to override settings in the configuration file from the command line. You can pass as many overrides as needed. The data types are validated strictly. Use periods to indicate the nesting level for the override. (Available in v2025.2.4.0 and later.)
-
-Examples:
-
-Override the FQDN (string type) under yba:
-
-```sh
-./node-agent-provision.sh --config_override yba.node_external_fqdn=\"my-new-fqdn\"
-```
-
-Override chrony servers (list of strings) under ynp:
-
-```sh
-./node-agent-provision.sh --config_override ynp.chrony_servers=[\"s1\",\"s2\"]
-```
-
-Override FQDN and YBA URL at the same time:
-
-```sh
-./node-agent-provision.sh --config_override ynp.node_external_fqdn=\"my-new-fqdn\" --config_override yba.url=\"https://new-yba-url.com\"
-```
-
-Note this only overrides fields like yba.url that are used for fetching data from YugabyteDB Anywhere, not the data fetched from YugabyteDB Anywhere.
-
-#### Generate a configuration file
-
-Use the `--generate_config` flag to generate a new yaml config by pulling information from YugabyteDB Anywhere without actually executing any other command. Use this for brownfield use-cases where the nodes are already added to the node instances of the provider and they need to be _re-provisioned_. This option allows you to generate the configuration YAML file without having to manually create it. The YugabyteDB Anywhere URL, API token, and the node FQDN/IP added to node instances in the provider minimally are required in `node-agent-provision.yaml`. (Available in v2025.2.4.0 and later.)
+When you combine [--config_override](#per-node-overrides) with `--generate_config`, overrides apply to fields used to contact YugabyteDB Anywhere (for example, `yba.url`), not to values that YugabyteDB Anywhere returns into the generated file.
 
 The generated file is named `node-agent-provision-generated.yaml`.
 
@@ -232,6 +245,16 @@ To do a dry run with the generated configuration file:
 ```sh
 ./node-agent-provision.sh  --generate_and_run --dry_run
 ```
+
+## Preflight check
+
+For troubleshooting, you can run the script's preflight checks separately as follows:
+
+```sh
+sudo ./node-agent-provision.sh --preflight_check
+```
+
+Use the `--preflight_check_out_file` flag (v2025.2.4.0 and later) to specify the file path for the preflight_check output. Only the check JSON output is saved. You can read and parse the files for automation.
 
 ## sudo whitelist
 

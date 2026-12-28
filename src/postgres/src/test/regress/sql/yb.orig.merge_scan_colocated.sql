@@ -127,6 +127,10 @@
 \set query ':explain :Q SELECT r2, r3, r4, r5, n, r1 FROM r5n WHERE r1 >= ALL (ARRAY[0, 2, 4, 6, 8]) ORDER BY r2, r3, r4, r5, n LIMIT 5;'
 \i :run_query
 
+-- IN/>ANY, sort...
+\set query ':P :Q SELECT r2, r3, r4, r5, n, r1 FROM r5n WHERE r1 IN (0, 2, 4, 6, 8) AND r1 > ANY (ARRAY[0, 2, 4, 6, 8]) ORDER BY r2, r3, r4, r5, n LIMIT 5;'
+\i :run_query
+
 -- IN, sort, =, sort
 \set query ':P :Q SELECT r3, r2, r4, n, r1 FROM r5n WHERE r1 IN (0, 1, 2, 3, 4, 5) AND r3 = 2 ORDER BY r2, r4, n LIMIT 5;'
 \i :run_query
@@ -155,6 +159,14 @@
 \set query ':P :Q SELECT r3, r4, r5, n, r1, r2 FROM r5n WHERE r2 IN (7, 8, 9) AND r2 = r1 ORDER BY r3, r4, r5, n LIMIT 5;'
 \i :run_query
 
+-- The five IN-equivalence queries below, through "last non-key sort column",
+-- each estimate 7 result rows (DEFAULT_EQ_SEL on the column = column
+-- clause).  That fits one response page at 16 rows, so both plans charge the
+-- whole scan to startup_cost and tie, and merge scan's 2% cost penalty makes
+-- the plain scan cheaper.  Merge scan needs a much smaller page to win.
+-- TODO(#29078): remove this SET and its restore once merge scan is costed.
+SET yb_fetch_row_limit = 3;
+
 -- IN equivalence to first key sort column
 \set query ':P :Q SELECT r1, r3, r4, r5, n, r2 FROM r5n WHERE r1 IN (1, 2, 3, 4, 5, 6, 7, 8, 9) AND r2 IN (6, 0, 5) AND r1 = r3 ORDER BY r3, r4, r5, n LIMIT 5;'
 \i :run_query
@@ -174,6 +186,8 @@
 -- IN equivalence to last non-key sort column
 \set query ':P :Q SELECT r3, r4, r5, r1, n, r2 FROM r5n WHERE r1 IN (1, 2, 3, 4, 5, 6, 7, 8, 9) AND r2 IN (6, 0, 5) AND r1 = n ORDER BY r3, r4, r5, n LIMIT 5;'
 \i :run_query
+
+SET yb_fetch_row_limit = 16;
 
 -- =-var equivalence prefix
 -- Merge scan should not be used.
@@ -217,9 +231,8 @@ DROP INDEX r5n_r1_r4_r3_r2_idx;
 
 -- =-var equivalence covering a gap between sort columns
 -- r2 = r3 makes r3 redundant for the ORDER BY without binding it, so r3 is not
--- a stream key, and the merge order relies on the r2 = r3 filter running in
--- storage (issue #33384).
-\set query ':P :Q SELECT r2, r4, r5, n, r1, r3 FROM r5n WHERE r1 IN (0, 1, 2) AND r2 = r3 ORDER BY r2, r4, r5, n LIMIT 5;'
+-- a stream key, and the merge also sorts on r3.
+\set query ':P :Q SELECT r2, r4, r5, n, r1, r3 FROM r5n WHERE r1 IN (0, 1, 2, 3, 4, 5, 6) AND r2 = r3 ORDER BY r2, r4, r5, n LIMIT 5;'
 \i :run_query
 
 -- OR clause
@@ -364,7 +377,7 @@ DROP INDEX r5n_r1_r4_r3_r2_idx;
 \i :run_query
 \unset Q3
 \unset Q4
-\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF)'
+\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)'
 
 --
 -- Secondary index
@@ -383,7 +396,7 @@ CREATE INDEX NONCONCURRENTLY ON r5n (r2 ASC, r3, r4, r5);
 
 -- Following queries send various numbers of requests/scan various number of rows
 -- due to non-deterministic order of equal rows in merge sort, hide their DIST
-\set explain 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF)'
+\set explain 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)'
 
 -- Forward scan
 \set query ':P :Q SELECT * FROM r5n WHERE r2 IN (0, 1, 2, 3) ORDER BY r3, r4, n LIMIT 5;'
@@ -398,7 +411,7 @@ CREATE INDEX NONCONCURRENTLY ON r5n (r2 ASC, r3, r4, r5);
 \i :run_query
 
 -- (Reset the explain change)
-\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF)'
+\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)'
 
 -- Only duplicates in IN
 \set query ':P :Q SELECT r3, r4, r5, n, r2 FROM r5n WHERE r2 IN (1, 1) ORDER BY r3, r4, r5, n LIMIT 5;'
@@ -433,8 +446,7 @@ CREATE OPERATOR =#= (
     leftarg = int8,
     rightarg = int8,
     procedure = int8eq,
-    commutator = =#=,
-    negator = <>
+    commutator = =#=
 );
 CREATE FUNCTION my_int8_sort(int8,int8) RETURNS int LANGUAGE sql AS $$
     SELECT CASE WHEN $1 = $2 THEN 0 WHEN $1 > $2 THEN 1 ELSE -1 END;
@@ -492,8 +504,7 @@ CREATE OPERATOR #=# (
     leftarg = numeric,
     rightarg = numeric,
     procedure = numeric_eq,
-    commutator = #=#,
-    negator = <>
+    commutator = #=#
 );
 CREATE OPERATOR #>=# (
     leftarg = numeric,
@@ -554,7 +565,7 @@ CREATE INDEX NONCONCURRENTLY ON r5n (r2 ASC, r3, r4, r5) INCLUDE (r1, n);
 
 -- Following queries send various numbers of requests/scan various number of rows
 -- due to non-deterministic order of equal rows in merge sort, hide their DIST
-\set explain 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF)'
+\set explain 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)'
 
 -- Forward scan
 \set query ':P :Q SELECT * FROM r5n WHERE r2 IN (0, 1, 2, 3) ORDER BY r3, r4, n LIMIT 5;'
@@ -569,7 +580,7 @@ CREATE INDEX NONCONCURRENTLY ON r5n (r2 ASC, r3, r4, r5) INCLUDE (r1, n);
 \i :run_query
 
 -- (Reset the explain change)
-\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF)'
+\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)'
 
 -- Secondary index only scan VS merge PK scan
 -- Expected secondary index-only scan; merge PK scan is expected to be fixed by #29078.
@@ -587,12 +598,8 @@ ANALYZE r5n;
 
 -- No order
 -- Merge scan should not be used.
--- Third hint is to use the expression index, which the first two do not choose
--- because a sequential scan is cheaper for an unordered scan of it.
 \set query ':explain :Q SELECT * FROM r5n WHERE (greatest(r2, r3, r4) - least(r2, r3, r4)) IN (0, 2) LIMIT 5;'
-\set Q3 '/*+IndexScan(r5n r5n_expr_r2_r3_r4_idx) Set(yb_max_merge_scan_streams 64)*/'
 \i :run_query
-\unset Q3
 
 -- Forward scan
 \set query ':P :Q SELECT * FROM r5n WHERE (greatest(r2, r3, r4) - least(r2, r3, r4)) IN (0, 2) ORDER BY r2, r3, r4, n LIMIT 5;'
@@ -607,8 +614,13 @@ ANALYZE r5n;
 \i :run_query
 
 -- Secondary index scan VS merge PK scan
+-- Third hint is to use the PK index: a colocated secondary index scan bundles
+-- its table read into the index RPC and stays cheaper, so the second hint does
+-- not switch to the merge PK scan as it does in yb.orig.merge_scan_range.
 \set query ':P :Q SELECT (greatest(r2, r3, r4) - least(r2, r3, r4)), r2, r3, r4, n, r1 FROM r5n WHERE r1 IN (1, 2, 3, 4, 5) AND (greatest(r2, r3, r4) - least(r2, r3, r4)) = 4 ORDER BY r2, r3, r4, n LIMIT 5;'
+\set Q3 '/*+IndexScan(r5n r5n_pkey) Set(yb_max_merge_scan_streams 64)*/'
 \i :run_query
+\unset Q3
 
 -- Merge secondary index scan VS merge PK scan
 -- Third hint is to use the expression index as the second hint ends up using
@@ -626,6 +638,29 @@ ANALYZE r5n;
 
 -- (Drop this index)
 DROP INDEX r5n_expr_r2_r3_r4_idx;
+
+--
+-- Expression middle secondary index
+--
+CREATE INDEX NONCONCURRENTLY ON r5n (r2 ASC, r3, (r4 + 0), r5, r4);
+ANALYZE r5n;
+
+-- DISTINCT
+-- The merge sort keys stop before the expression column, which leaves the
+-- merge distinct path with fewer pathkeys than its distinct prefix, the
+-- state #36012 guards against.  The path wins as a forward scan whose merge
+-- order on r3 feeds an Incremental Sort.  Without the #36012 reset of
+-- yb_distinct_nkeys in yb_finalize_merge_scan_info, the merge-on EXPLAIN
+-- fails an assertion.
+-- Index only scan is off, since only a plain index scan on a colocated index
+-- needs its merge sort keys to stop before an expression column (issue #36017).
+SET enable_indexonlyscan = off;
+\set query ':P :Q SELECT DISTINCT r3, r4 + 0, r5, r4 FROM r5n WHERE r2 IN (0, 1) ORDER BY r3, r4 + 0, r5, r4 LIMIT 5;'
+\i :run_query
+RESET enable_indexonlyscan;
+
+-- (Drop this index)
+DROP INDEX r5n_r2_r3_expr_r5_r4_idx;
 
 --
 -- Expression suffix secondary index
@@ -662,7 +697,7 @@ ANALYZE r5n;
 
 -- Following queries send various numbers of requests/scan various number of rows
 -- due to non-deterministic order of equal rows in merge sort, hide their DIST
-\set explain 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF)'
+\set explain 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)'
 
 -- Forward scan
 \set query ':P :Q SELECT * FROM r5n WHERE r2 IN (0, 1, 2, 3) AND (r3 + r4) IN (4, 5) ORDER BY r5, n LIMIT 5;'
@@ -693,11 +728,41 @@ ANALYZE r5n;
 \set query ':explain :Q SELECT r5, 1, r5 FROM r5n WHERE r2 IN (0, 1, 2, 3) ORDER BY (r3 + r4) DESC, r2, n LIMIT 5;'
 \i :run_query
 
+-- Expression column tied to a plain column
+-- Third hint is to encourage merge scan by pinning the index and disabling
+-- sort.
+-- TODO(#36180): the third hint should use merge scan.
+\set query ':P :Q SELECT r4, r2, n FROM r5n WHERE r2 IN (0, 1, 2, 3) AND r4 = r3 + r4 ORDER BY r4, n LIMIT 5;'
+\set Q3 '/*+IndexScan(r5n r5n_r2_expr_r21_expr1_r22_r5_idx) Set(yb_max_merge_scan_streams 64) Set(enable_sort off)*/'
+\i :run_query
+\unset Q3
+
 -- (Reset the explain change)
-\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF)'
+\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)'
 
 -- (Drop this index)
 DROP INDEX r5n_r2_expr_r21_expr1_r22_r5_idx;
+
+--
+-- Cast expression secondary index
+--
+CREATE INDEX NONCONCURRENTLY ON r5n (r2 ASC, (r3::oid), r4);
+ANALYZE r5n;
+
+-- Following queries send various numbers of requests/scan various number of rows
+-- due to non-deterministic order of equal rows in merge sort, hide their DIST
+\set explain 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)'
+
+-- Order by the cast expression
+-- TODO(#36180): this should use merge scan.
+\set query ':P :Q SELECT r3, r2, n FROM r5n WHERE r2 IN (0, 1, 2, 3) ORDER BY r3::oid, n LIMIT 5;'
+\i :run_query
+
+-- (Reset the explain change)
+\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)'
+
+-- (Drop this index)
+DROP INDEX r5n_r2_r3_r4_idx;
 
 -- test yb_enable_advanced_index_cond_fold flag off
 SET yb_enable_advanced_index_cond_fold = off;
@@ -706,6 +771,8 @@ SET yb_enable_advanced_index_cond_fold = off;
 \set query ':P :Q SELECT r2, r3, r4, r5, n, r1 FROM r5n WHERE r1 > 1 AND r1 IN (0, 2, 4, 6, 8) AND r1 < 7 ORDER BY r2, r3, r4, r5, n LIMIT 5;'
 \i :run_query
 \set query ':P :Q SELECT r2, r3, r4, r5, n, r1 FROM r5n WHERE r1 IN (1, 2, 3, 4, 5, 6) AND r1 IN (3, 4, 5, 6, 7) AND r1 IN (5, 6, 7, 8, 9, 10) ORDER BY r2, r3, r4, r5, n LIMIT 5;'
+\i :run_query
+\set query ':P :Q SELECT r2, r3, r4, r5, n, r1 FROM r5n WHERE r1 IN (0, 2, 4, 6, 8) AND r1 > ANY (ARRAY[0, 2, 4, 6, 8]) ORDER BY r2, r3, r4, r5, n LIMIT 5;'
 \i :run_query
 RESET yb_enable_advanced_index_cond_fold;
 

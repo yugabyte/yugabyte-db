@@ -33,6 +33,7 @@
 #include "yb/master/master_client.pb.h"
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/master_ddl.proxy.h"
+#include "yb/master/master_defaults.h"
 #include "yb/master/master_replication.proxy.h"
 #include "yb/master/mini_master.h"
 #include "yb/master/sys_catalog_initialization.h"
@@ -47,6 +48,7 @@
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/ts_tablet_manager.h"
 
+#include "yb/util/format.h"
 #include "yb/util/status_format.h"
 #include "yb/util/test_util.h"
 
@@ -58,6 +60,9 @@ using std::string;
 DECLARE_bool(ysql_enable_pack_full_row_update);
 DECLARE_string(pgsql_proxy_bind_address);
 DECLARE_bool(cdc_enable_implicit_checkpointing);
+DECLARE_bool(ysql_yb_enable_listen_notify);
+DECLARE_bool(ysql_yb_enable_replication_commands);
+DECLARE_uint64(TEST_pg_auth_key);
 
 namespace yb {
 using client::YBClient;
@@ -70,6 +75,24 @@ std::string GenerateRandomReplicationSlotName() {
   // contain dash. Hence, we remove them from here.
   auto uuid_without_dash = StringReplace(Uuid::Generate().ToString(), "-", "", true);
   return Format("test_replication_slot_$0", uuid_without_dash);
+}
+
+int NumberOfCatalogTablesBeingPolledByCDC() {
+  return 4 + (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl
+                  ? static_cast<int>(kTxnDdlCatalogTableOids.size())
+                  : 0);
+}
+
+void AddCatalogTableIdsPolledByCDC(PgOid database_oid, std::unordered_set<TableId>* table_ids) {
+  table_ids->insert(GetPgsqlTableId(database_oid, kPgClassTableOid));
+  table_ids->insert(GetPgsqlTableId(database_oid, kPgPublicationRelOid));
+  table_ids->insert(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
+  table_ids->insert(GetPgsqlTableId(database_oid, kPgPublicationOid));
+  if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
+    for (const auto table_oid : kTxnDdlCatalogTableOids) {
+      table_ids->insert(GetPgsqlTableId(database_oid, table_oid));
+    }
+  }
 }
 
 void CDCSDKTestBase::TearDown() {
@@ -107,8 +130,7 @@ Status CDCSDKTestBase::CreateDatabase(
 // Set up a cluster with the specified parameters.
 Status CDCSDKTestBase::SetUpWithParams(
     uint32_t replication_factor, uint32_t num_masters, bool colocated,
-    bool cdc_populate_safepoint_record, bool set_pgsql_proxy_bind_address,
-    bool requires_fresh_db) {
+    bool cdc_populate_safepoint_record, bool requires_fresh_db) {
   master::SetDefaultInitialSysCatalogSnapshotFlags();
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_ysql) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_auto_run_initdb) = true;
@@ -120,6 +142,11 @@ Status CDCSDKTestBase::SetUpWithParams(
   // Set max_replication_slots to a large value so that we don't run out of them during tests and
   // don't have to do cleanups after every test case.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_max_replication_slots) = 500;
+  // All tservers share the one PG, so whichever tserver the master leader picks can run the
+  // LISTEN/NOTIFY bootstrap. Each tserver overwrites the "postgres" auth key as it starts, so
+  // force an identical key, as XClusterYsqlTestBase::InitFlags does.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pg_auth_key) =
+      RandomUniformInt<uint64_t>(1, std::numeric_limits<uint64_t>::max());
 
   MiniClusterOptions opts;
   opts.num_masters = num_masters;
@@ -128,29 +155,20 @@ Status CDCSDKTestBase::SetUpWithParams(
 
   test_cluster_.mini_cluster_ = std::make_unique<MiniCluster>(opts);
 
-  size_t pg_ts_idx = 0;
-  uint16_t pg_port = 0;
-  if (set_pgsql_proxy_bind_address) {
-    // Randomly select the tserver index that will serve the postgres proxy.
-    pg_ts_idx = RandomUniformInt<size_t>(0, opts.num_tablet_servers - 1);
-    const std::string pg_addr = server::TEST_RpcAddress(pg_ts_idx + 1, server::Private::kTrue);
-    // The 'pgsql_proxy_bind_address' flag must be set before starting the cluster. Each
-    // tserver will store this address when it starts.
-    pg_port = test_cluster_.mini_cluster_->AllocateFreePort();
-    auto host_port = HostPort(pg_addr, pg_port);
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pgsql_proxy_bind_address) = host_port.ToString();
-    test_cluster_.mini_cluster_->SetPgTServerSelected(pg_ts_idx, host_port);
-  }
+  // Randomly select the tserver index that will serve the postgres proxy.
+  const size_t pg_ts_idx = RandomUniformInt<size_t>(0, opts.num_tablet_servers - 1);
+  const std::string pg_addr = server::TEST_RpcAddress(pg_ts_idx + 1, server::Private::kTrue);
+  // The 'pgsql_proxy_bind_address' flag must be set before starting the cluster. Each
+  // tserver will store this address when it starts.
+  const uint16_t pg_port = test_cluster_.mini_cluster_->AllocateFreePort();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_pgsql_proxy_bind_address) =
+      HostPort(pg_addr, pg_port).ToString();
 
   RETURN_NOT_OK(test_cluster()->Start());
   RETURN_NOT_OK(test_cluster()->WaitForTabletServerCount(replication_factor));
   RETURN_NOT_OK(WaitForInitDb(test_cluster()));
   test_cluster_.client_ = VERIFY_RESULT(test_cluster()->CreateClient());
-  if (set_pgsql_proxy_bind_address) {
-    RETURN_NOT_OK(test_cluster_.InitPostgres(pg_ts_idx, pg_port));
-  } else {
-    RETURN_NOT_OK(test_cluster_.InitPostgres());
-  }
+  RETURN_NOT_OK(test_cluster_.InitPostgres(pg_ts_idx, pg_port));
   auto pg_ts = test_cluster_.mini_cluster_->mini_tablet_server(test_cluster_.pg_ts_idx_);
   RETURN_NOT_OK(pg_ts->StartPgIfConfigured());
 
@@ -166,6 +184,14 @@ Status CDCSDKTestBase::SetUpWithParams(
   }
 
   cdc_proxy_ = GetCdcProxy();
+
+  // The bootstrap creates a publication, which fails while replication commands are off.
+  if (FLAGS_ysql_yb_enable_listen_notify && FLAGS_ysql_yb_enable_replication_commands) {
+    // The bootstrap's DDL is streamed from the catalog tablet if it lands after stream creation.
+    RETURN_NOT_OK(pgwrapper::WaitForListenNotifyBootstrap(
+        [this] { return test_cluster_.ConnectToDB(master::kYbSystemDbName); },
+        MonoDelta::FromSeconds(90) * kTimeMultiplier));
+  }
 
   LOG(INFO) << "Cluster created successfully for CDCSDK";
   return Status::OK();
@@ -440,24 +466,29 @@ Result<xrepl::StreamId> CDCSDKTestBase::CreateDBStreamWithReplicationSlot(
 
 Result<xrepl::StreamId> CDCSDKTestBase::CreateConsistentSnapshotStreamWithReplicationSlot(
     const std::string& slot_name, CDCSDKSnapshotOption snapshot_option, bool verify_snapshot_name,
-    std::string namespace_name, const std::string& output_plugin_name) {
+    std::string namespace_name, const std::string& output_plugin_name,
+    const std::string& bound_publication_name) {
   auto repl_conn = VERIFY_RESULT(test_cluster_.ConnectToDBWithReplication(namespace_name));
 
   std::string snapshot_action;
   switch (snapshot_option) {
     case NOEXPORT_SNAPSHOT:
-      snapshot_action = "NOEXPORT_SNAPSHOT";
+      snapshot_action = "nothing";
       break;
     case USE_SNAPSHOT:
-      snapshot_action = "USE_SNAPSHOT";
+      snapshot_action = "use";
       break;
     case EXPORT_SNAPSHOT:
-      snapshot_action = "EXPORT_SNAPSHOT";
+      snapshot_action = "export";
       break;
+  }
+  std::string options = Format("SNAPSHOT '$0'", snapshot_action);
+  if (!bound_publication_name.empty()) {
+    options += Format(", yb_publication '$0'", bound_publication_name);
   }
 
   auto result = VERIFY_RESULT(repl_conn.FetchFormat(
-      "CREATE_REPLICATION_SLOT $0 LOGICAL $1 $2", slot_name, output_plugin_name, snapshot_action));
+      "CREATE_REPLICATION_SLOT $0 LOGICAL $1 ($2)", slot_name, output_plugin_name, options));
   auto snapshot_name =
       VERIFY_RESULT(pgwrapper::GetValue<std::optional<std::string>>(result.get(), 0, 2));
   LOG(INFO) << "Snapshot Name: " << (snapshot_name.has_value() ? *snapshot_name : "NULL");
@@ -578,7 +609,7 @@ Result<std::string> CDCSDKTestBase::HybridTimeToReadableString(uint64_t hybrid_t
     return "Invalid time";
   }
   strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_info);
-  return Format("$0.$1+00", buf, StringPrintf("%06" PRIu64, microseconds));
+  return Format("$0.$1+00", buf, ZeroPadded(microseconds, 6));
 }
 
 Result<GetChangesResponsePB> CDCSDKTestBase::GetChangesFromMaster(
@@ -609,6 +640,22 @@ Result<GetChangesResponsePB> CDCSDKTestBase::GetChangesFromMaster(
       VERIFY_RESULT(test_cluster_.mini_cluster_->GetLeaderMasterBoundRpcAddr()));
 
   RETURN_NOT_OK(master_proxy.GetChanges(change_req, &change_resp, &change_rpc));
+  return change_resp;
+}
+
+Result<GetChangesResponsePB> CDCSDKTestBase::GetChangesFromMasterUntilRecordCount(
+    const xrepl::StreamId& stream_id, int expected_records,
+    const CDCSDKCheckpointPB* explicit_checkpoint, MonoDelta timeout) {
+  GetChangesResponsePB change_resp;
+  RETURN_NOT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        change_resp = VERIFY_RESULT(GetChangesFromMaster(stream_id, explicit_checkpoint));
+        if (change_resp.has_error()) {
+          return StatusFromPB(change_resp.error().status());
+        }
+        return change_resp.cdc_sdk_proto_records_size() >= expected_records;
+      },
+      timeout, Format("Waiting for $0 records from sys catalog tablet", expected_records)));
   return change_resp;
 }
 

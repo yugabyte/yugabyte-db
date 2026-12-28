@@ -138,12 +138,16 @@ class HeaderManagerImpl : public HeaderManager {
     return universe_key_manager_->IsEncryptionEnabled();
   }
 
+  Result<EncryptionAlgorithmPB> GetEncryptionAlgorithm() override {
+    return universe_key_manager_->GetEncryptionAlgorithm();
+  }
+
  private:
   Status CheckSliceCanBeDecoded(const Slice& s, uint32_t expected_length, const string& field) {
     if (s.size() < expected_length) {
-      return STATUS_SUBSTITUTE(InvalidArgument,
-                               "Error parsing field $0: expect $1 bytes found $2",
-                               field, expected_length, s.size());
+      return STATUS_FORMAT(InvalidArgument,
+                           "Error parsing field $0: expect $1 bytes found $2",
+                           field, expected_length, s.size());
     }
     return Status::OK();
   }

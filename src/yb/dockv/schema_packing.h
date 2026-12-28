@@ -201,6 +201,9 @@ class SchemaPackingStorage {
 
   void AddSchema(SchemaVersion version, const Schema& schema);
 
+  // Adds an already-built packing under the given version. No-op if the version is present.
+  void AddPacking(SchemaVersion version, const SchemaPacking& packing);
+
   Status LoadFromPB(const google::protobuf::RepeatedPtrField<SchemaPackingPB>& schemas);
   Status MergeWithRestored(
       SchemaVersion schema_version, const SchemaPB& schema,
@@ -223,6 +226,9 @@ class SchemaPackingStorage {
   bool HasVersionBelow(SchemaVersion version) const;
 
   bool HasVersion(SchemaVersion version) const;
+
+  // Whether any of the stored packings has a vector column.
+  bool HasVectorColumns() const;
 
   TableType table_type() const {
     return table_type_;
@@ -466,6 +472,11 @@ class PackedRowDecoder {
 };
 
 using PackedRowDecoderVariant = std::variant<PackedRowDecoderV1, PackedRowDecoderV2>;
+
+// Returns the decoder for a packed row of the given version, data points after its schema version.
+PackedRowDecoderVariant MakePackedRowDecoder(
+    PackedRowVersion version, std::reference_wrapper<const SchemaPacking> packing,
+    const uint8_t* data);
 
 template <bool kCheckNull, bool kLast, bool kIncrementProjectionIndex = true>
 UnsafeStatus CallNextDecoderV2(

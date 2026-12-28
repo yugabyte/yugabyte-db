@@ -52,6 +52,7 @@ ADD_YB_LIBRARY(yb_docdb_shared
         DEPS ${DOCDB_SHARED_DEPS})
 
 set(DOCDB_SRCS
+        apply_transaction_state.cc
         bounded_rocksdb_iterator.cc
         compaction_file_filter.cc
         conflict_data.cc
@@ -83,6 +84,7 @@ set(DOCDB_SRCS
         docdb_rocksdb_util.cc
         docdb_statistics.cc
         docdb_util.cc
+        hash_column_list_scan.cc
         hybrid_scan_choices.cc
         intent_aware_iterator.cc
         intent_format.cc
@@ -93,11 +95,16 @@ set(DOCDB_SRCS
         lock_batch.cc
         object_lock_manager.cc
         object_lock_shared_state_manager.cc
+        pgsql_filtering_iterator.cc
         pgsql_operation.cc
+        pgsql_read_request_ybctid_provider.cc
+        pgsql_read_result.cc
+        pgsql_vector_filter.cc
         ql_rocksdb_storage.cc
         ql_rowwise_iterator_interface.cc
         redis_operation.cc
         rocksdb_writer.cc
+        sample_block_resolver.cc
         scan_choices.cc
         shared_lock_manager.cc
         transaction_dump.cc
@@ -160,22 +167,27 @@ set(YB_TEST_LINK_LIBS yb_common_test_util yb_docdb_test_common ${YB_MIN_TEST_LIB
 
 ADD_YB_TEST(bounded_rocksdb_iterator-test)
 ADD_YB_TEST(doc_operation-test)
+ADD_YB_TEST(doc_vector_index-test)
 ADD_YB_TEST(docdb_filter_policy-test)
 ADD_YB_TEST(docdb-perf-test)
 ADD_YB_TEST(docdb_pgapi-test)
 YB_TEST_TARGET_LINK_LIBRARIES(docdb_pgapi-test yb_pgbackend)
 ADD_YB_TEST(docdb_rocksdb_util-test)
 ADD_YB_TEST(docdb-test)
+ADD_YB_TEST(pgsql_cdr_stamping-test)
 ADD_YB_TEST(docdb-ttl-test)
 ADD_YB_TEST(docdb-test-wrapper)
 ADD_YB_TEST(docrowwiseiterator-test)
 ADD_YB_TEST(non_transactional_batch_writer-test)
+ADD_YB_TEST(pgsql_operation_grouped_aggregate-test)
+ADD_YB_TEST(pgsql_read_request_ybctid_provider-test)
+ADD_YB_TEST(pgsql_read_result-test)
 ADD_YB_TEST(randomized_docdb-test)
+ADD_YB_TEST(sample_block_resolver-test)
 ADD_YB_TEST(scan_choices-test)
 ADD_YB_TEST(shared_lock_manager-test)
 ADD_YB_TEST(consensus_frontier-test)
 ADD_YB_TEST(compaction_file_filter-test)
-ADD_YB_TEST(usearch_vector_index-test)
 ADD_YB_TEST(advisory_lock_doc_operation-test)
 
 if(YB_BUILD_FUZZ_TARGETS)

@@ -21,7 +21,9 @@
   get:
     operationId: getUniverse
     summary: Get a YugabyteDB Universe
-    description: Get details of a single YugabyteDB Universe.
+    description: |-
+      Get details of a single YugabyteDB Universe.
+      Early access: when the runtime flag yb.api.conditional_get.enabled is set, this endpoint supports conditional requests. Send a previously returned ETag in If-None-Match to get 304 Not Modified if the universe is unchanged. Fields derived from related resources (for example DR configs or pricing) may be stale in that case.
     tags:
       - Universe
     responses:
@@ -43,6 +45,9 @@
           path: universes
           sourceType: endpoint
         checkOnlyPermission: false
+    x-yba-api-conditional-get:
+      provider: com.yugabyte.yw.common.http.conditional.UniverseRevisionProvider
+      resourcePathSegment: universes
     x-yba-api-since: 2024.2.0.0
     x-yba-api-visibility: preview
   put:
@@ -60,6 +65,10 @@
         description: Invalid input
       '403':
         description: Resource is controlled by the Kubernetes operator
+      '404':
+        description: A provider in remove_provider_specs has no provider spec in the cluster
+      '409':
+        description: Request conflicts with the current state of the universe
       '500':
         description: Server error
     security:
@@ -366,6 +375,46 @@
           sourceType: endpoint
         checkOnlyPermission: false
     x-yba-api-since: 2025.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/fetch-universe-resources-per-provider':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: getUniverseResourcesPerProvider
+    summary: Get per-provider resource utilisation of a YugabyteDB Universe
+    description: Fetches an estimate of pricing and cpu/memory/storage resource utilisation for each provider in the Universe. This is meant to be used before creating the Universe.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseCreateReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/UniverseResourcesPerProviderResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: READ
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-since: 2026.2.0.0
     x-yba-api-visibility: preview
 '/customers/{cUUID}/universes/{uniUUID}/gflags':
   parameters:

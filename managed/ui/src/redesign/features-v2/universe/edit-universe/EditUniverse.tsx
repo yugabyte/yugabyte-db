@@ -11,7 +11,9 @@ import { api, runtimeConfigQueryKey } from '@app/redesign/helpers/api';
 import { isK8OperatorApiBlocked } from '@app/redesign/helpers/k8OperatorResourceUtils';
 import { useGetUniverse } from '@app/v2/api/universe/universe';
 import { ClusterSpecClusterType } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
-import { getClusterByType } from './EditUniverseUtils';
+import { useYBToast } from '../create-universe/helpers/ToastUtils';
+import { useProviderRegions } from './hooks/useProviderRegions';
+import { getClusterByType, getClusterProviderUuids } from './EditUniverseUtils';
 import {
   EditUniverseContext,
   EditUniverseTabs,
@@ -75,15 +77,23 @@ const EditUniverseComponent: FC<EditUniverseProps & WithRouterProps> = ({
   const primaryCluster = universeData
     ? getClusterByType(universeData, ClusterSpecClusterType.PRIMARY)
     : undefined;
-  const providerUUID = primaryCluster?.provider_spec?.provider;
+  const providerUUIDs = useMemo(() => getClusterProviderUuids(primaryCluster), [primaryCluster]);
 
-  const { data: providerRegions, isLoading: isProviderLoading } = useQuery(
-    [universeUUID, providerUUID],
-    () => api.fetchProviderRegions(providerUUID),
-    {
-      enabled: isSuccess && !!providerUUID
+  const {
+    providerRegions,
+    isStale: isProviderRegionsStale,
+    isError: isProviderRegionsError
+  } = useProviderRegions(universeUUID, providerUUIDs, isSuccess);
+  const toast = useYBToast();
+  useEffect(() => {
+    if (isProviderRegionsError && providerRegions) {
+      toast.error(
+        t('providerRegionsLoadFailed', { keyPrefix: 'editUniverse.placement.infraProvider' })
+      );
     }
-  );
+    // Report each failure once, not on every render that still has the last loaded regions.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isProviderRegionsError]);
 
   const { data: runtimeConfigs } = useQuery(runtimeConfigQueryKey.globalScope(), () =>
     api.fetchRuntimeConfigs(DEFAULT_RUNTIME_GLOBAL_SCOPE)
@@ -100,12 +110,14 @@ const EditUniverseComponent: FC<EditUniverseProps & WithRouterProps> = ({
       activeTab: selectedTab,
       universeData: universeData ?? null,
       providerRegions: providerRegions ?? [],
-      isK8OperatorEditBlocked
+      isK8OperatorEditBlocked,
+      isProviderRegionsStale
     }),
-    [selectedTab, universeData, providerRegions, isK8OperatorEditBlocked]
+    [selectedTab, universeData, providerRegions, isK8OperatorEditBlocked, isProviderRegionsStale]
   );
 
-  if (isLoading || !universeData || isProviderLoading || !providerRegions) {
+  // Only before regions have ever loaded: later provider changes keep the last loaded set.
+  if (isLoading || !universeData || !providerRegions) {
     return <YBLoadingCircleIcon />;
   }
 

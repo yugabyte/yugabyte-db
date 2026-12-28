@@ -10,6 +10,7 @@
 
 import datetime
 import functools
+import hashlib
 import logging
 import os
 import paramiko
@@ -45,6 +46,18 @@ CONNECTION_RETRY_DELAY_SEC = 15
 # Just having timeout in shell script, which we're running on the node,
 # does not seem to always help - as ssh client connection itself or command results read can hang.
 COMMAND_TIMEOUT_SEC = 600
+
+
+# paramiko calls get_fingerprint() only for its logs, but its plain md5() fails on a host whose
+# OpenSSL is in FIPS mode, which failed every connect.
+def _fips_safe_fingerprint(key):
+    try:
+        return hashlib.md5(key.asbytes(), usedforsecurity=False).digest()
+    except ValueError:
+        return hashlib.sha256(key.asbytes()).digest()
+
+
+paramiko.PKey.get_fingerprint = _fips_safe_fingerprint
 
 
 def ssh_retry_decorator(fn_to_call, exc_handler=None, retry_delay=None):
@@ -130,9 +143,12 @@ def check_ssh2_bin_present():
         return False
 
 
-def run_command(args, num_retry=1, timeout=1, **kwargs):
-    cmd_as_str = quote_cmd_line_for_bash(args)
-    logging.info("[app] Executing command \"{}\"".format(cmd_as_str))
+def run_command(args, num_retry=1, timeout=1, skip_cmd_logging=False, **kwargs):
+    # With skip_cmd_logging, neither the command nor its error output is logged: both can hold
+    # secrets or users' query text. The raised error still has the output.
+    cmd_as_str = "<not logged>" if skip_cmd_logging else quote_cmd_line_for_bash(args)
+    if not skip_cmd_logging:
+        logging.info("[app] Executing command \"{}\"".format(cmd_as_str))
     while num_retry > 0:
         num_retry = num_retry - 1
         try:
@@ -141,12 +157,13 @@ def run_command(args, num_retry=1, timeout=1, **kwargs):
             output, err = process.communicate()
             if process.returncode != 0:
                 logging.error("Failed to run command [[ {} ]]: code={} output={}".format(
-                  cmd_as_str, process.returncode, err))
+                  cmd_as_str, process.returncode, "<not logged>" if skip_cmd_logging else err))
                 raise YBOpsRuntimeError(err.decode('utf-8'))
             return output.decode('utf-8')
 
         except Exception as ex:
-            logging.error("Failed to run command [[ {} ]]: {}".format(cmd_as_str, ex))
+            logging.error("Failed to run command [[ {} ]]: {}".format(
+                cmd_as_str, type(ex).__name__ if skip_cmd_logging else ex))
             sleep_or_raise(num_retry, timeout, ex)
 
 
@@ -453,7 +470,7 @@ class SSHClient(object):
                 self.hostname,
                 self.port, self.username,
                 self.key, command=command)
-            output = run_command(cmd)
+            output = run_command(cmd, skip_cmd_logging=skip_cmd_logging)
             return 0, output, None
 
     def close_connection(self):

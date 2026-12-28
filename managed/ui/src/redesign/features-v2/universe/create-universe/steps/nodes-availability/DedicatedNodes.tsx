@@ -1,4 +1,5 @@
 import { useContext } from 'react';
+import { useRuntimeConfigValues } from '../../helpers/utils';
 import { useFormContext } from 'react-hook-form';
 import { Trans, useTranslation } from 'react-i18next';
 import { StyledProps } from '@material-ui/core';
@@ -7,8 +8,15 @@ import { StyledPanel } from '../../components/DefaultComponents';
 import { NodeAvailabilityProps } from './dtos';
 import { getNodeCount } from '../../CreateUniverseUtils';
 import { CreateUniverseContext, CreateUniverseContextMethods } from '../../CreateUniverseContext';
-import { REPLICATION_FACTOR } from '../../fields/FieldNames';
-import { CloudType } from '../../../../../features/universe/universe-form/utils/dto';
+import { REPLICATION_FACTOR, AVAILABILITY_ZONES_BY_PROVIDER } from '../../fields/FieldNames';
+import {
+  includesKubernetesCloud,
+  isMultiProvider
+} from '../../helpers/providerConfigurations';
+import {
+  getNodeCountFromByProvider,
+  type AvailabilityZonesByProvider
+} from '../../helpers/nodesByProvider';
 
 //icons
 import Return from '../../../../../assets/tree.svg';
@@ -52,11 +60,19 @@ export const DedicatedNode = ({ noAccordion }: { noAccordion?: boolean }) => {
   const [{ resilienceAndRegionsSettings, generalSettings }] = useContext(
     CreateUniverseContext
   ) as unknown as CreateUniverseContextMethods;
-  const isK8sUniverse = generalSettings?.cloud === CloudType.kubernetes;
+  const isK8sUniverse = includesKubernetesCloud(generalSettings?.cloud);
 
   const availabilityZones = watch('availabilityZones');
+  const byProvider = watch(AVAILABILITY_ZONES_BY_PROVIDER) as
+    | AvailabilityZonesByProvider
+    | undefined;
   const useDedicatedNodes = watch('useDedicatedNodes');
-  const nodeCount = getNodeCount(availabilityZones);
+  const { enableMultiProviderUi } = useRuntimeConfigValues();
+  const multiPlacement =
+    enableMultiProviderUi && isMultiProvider(generalSettings);
+  const nodeCount = multiPlacement
+    ? getNodeCountFromByProvider(byProvider)
+    : getNodeCount(availabilityZones);
   const replicationFactor = watch(REPLICATION_FACTOR) ?? 1;
 
   if (isK8sUniverse) {

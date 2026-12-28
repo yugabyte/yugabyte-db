@@ -10,6 +10,8 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
+#include <signal.h>
+
 #include <chrono>
 #include <latch>
 #include <optional>
@@ -183,6 +185,38 @@ TEST(TestProcessSupervisor, WaitForProcessStartAfterLastRestartNeedsFreshStart) 
   // the wait completes.
   supervisor.SetSucceedProcessStart(true);
   ASSERT_OK(supervisor.WaitForProcessStartAfterLastRestart(MonoDelta::FromSeconds(30)));
+  supervisor.Stop();
+}
+
+TEST(TestProcessSupervisor, WaitForProcessStartAfterLastRestartOneStartServesManyRequests) {
+  FailStartProcessSupervisor supervisor;
+  ASSERT_OK(supervisor.Start());
+  ASSERT_OK(supervisor.WaitForProcessSpawn(1)->WaitForStart());
+  ASSERT_OK(supervisor.WaitForProcessStartAfterLastRestart(MonoDelta::FromSeconds(10)));
+
+  supervisor.SetSucceedProcessStart(false);
+  ASSERT_OK(supervisor.Restart());
+  ASSERT_OK(supervisor.Restart());
+  auto status = supervisor.WaitForProcessStartAfterLastRestart(MonoDelta::FromMilliseconds(200));
+  ASSERT_TRUE(status.IsTimedOut()) << status;
+
+  // The process stays up after this start, so it is the only one that can satisfy both requests.
+  supervisor.SetSucceedProcessStart(true);
+  ASSERT_OK(supervisor.WaitForProcessStartAfterLastRestart(MonoDelta::FromSeconds(30)));
+  supervisor.Stop();
+}
+
+TEST(TestProcessSupervisor, WaitForProcessStartAfterLastRestartAfterCrashRespawn) {
+  FailStartProcessSupervisor supervisor;
+  ASSERT_OK(supervisor.Start());
+  ASSERT_OK(supervisor.WaitForProcessSpawn(1)->WaitForStart());
+  ASSERT_OK(supervisor.WaitForProcessStartAfterLastRestart(MonoDelta::FromSeconds(10)));
+
+  auto pid = supervisor.ProcessId();
+  ASSERT_TRUE(pid.has_value());
+  ASSERT_EQ(kill(static_cast<pid_t>(*pid), SIGKILL), 0);
+  ASSERT_OK(supervisor.WaitForProcessSpawn(2)->WaitForStart());
+  ASSERT_OK(supervisor.WaitForProcessStartAfterLastRestart(MonoDelta::FromSeconds(10)));
   supervisor.Stop();
 }
 

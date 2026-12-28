@@ -39,7 +39,7 @@ CONFIG_EMBEDED_NAME:=$(CURDIR)/pkg/config/yba-ctl.yml
 VERSION_METADATA_JSON:=$(CURDIR)/version_metadata.json
 
 # get the perf advisor version to bundle
-PERF_ADVISOR_VERSION ?= 1.6.0-b7
+PERF_ADVISOR_VERSION ?= 1.11.0-b12
 PA_BINARY_NAME ?= perf_advisor-$(PERF_ADVISOR_VERSION).tar.gz
 PA_BINARY_URL := https://s3.us-west-2.amazonaws.com/releases.yugabyte.com/perf-advisor/$(PERF_ADVISOR_VERSION)/$(PA_BINARY_NAME)
 PA_BINARY_SHA_URL := $(PA_BINARY_URL).sha
@@ -51,19 +51,21 @@ SHA1SUM ?= $(shell command -v sha1sum >/dev/null 2>&1 && echo sha1sum || echo sh
 PREREQS_DIR := ${TOP_BUILDDIR}/prereqs
 
 # Prometheus Version
-PROMETHEUS_VERSION ?= 3.13.1
+PROMETHEUS_VERSION ?= 3.16.0
 
 # Node Exporter Version
-NODE_EXPORTER_VERSION ?= 1.12.1-fips
+NODE_EXPORTER_VERSION ?= 1.13.1-fips
 
-# https://github.com/yugabyte/yba-pg-build/releases/tag/2025-03-05-17-09
-POSTGRES_VERSION ?= 14.23
-PG_BINARY_NAME ?= postgres-linux-${POSTGRES_VERSION}.tar.gz
+# https://github.com/yugabyte/yba-pg-build/
+POSTGRES_VERSION ?= 18.7
+
+# Built against a bundled OpenSSL 3 with the validated FIPS provider, instead of the system 1.1.1.
+PG_BINARY_NAME ?= postgres-linux-${POSTGRES_VERSION}-openssl3.tar.gz
 PG_BINARY_URL := https://s3.us-west-2.amazonaws.com/uploads.dev.yugabyte.com/yba-pg-build/${PG_BINARY_NAME}
 
 # https://adoptium.net/temurin/releases/
-JDK_BINARY_NAME ?= OpenJDK17U-jre_x64_linux_hotspot_17.0.7_7.tar.gz
-JDK_BINARY_URL ?= https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.7%2B7/OpenJDK17U-jre_x64_linux_hotspot_17.0.7_7.tar.gz
+JDK_BINARY_NAME ?= OpenJDK17U-jre_x64_linux_hotspot_17.0.21.1_2.tar.gz
+JDK_BINARY_URL ?= https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jre_x64_linux_hotspot_17.0.21.1_2.tar.gz
 # Package stable ybdb release in yba-installer.
 # Currently disabled.
 YBDB_BINARY_NAME ?= yugabyte-2.17.2.0-b216-linux-x86_64.tar.gz
@@ -72,7 +74,7 @@ YBDB_BINARY_URL ?= https://s3.us-west-2.amazonaws.com/downloads.yugabyte.com/rel
 # Perf Advisor collects table DDL with ysql_dump, which nothing else on a yba-installer host
 # provides. We repackage just ysql_dump and the YugabyteDB C++ runtime it links against out of a
 # YBDB release, rather than shipping the whole release.
-YSQL_DUMP_YBDB_VERSION ?= 2026.1.0.0-b118
+YSQL_DUMP_YBDB_VERSION ?= 2026.1.3.2-b1
 YSQL_DUMP_YBDB_RELEASE ?= $(shell echo $(YSQL_DUMP_YBDB_VERSION) | sed 's/-b.*//')
 YSQL_DUMP_YBDB_PLATFORM ?= $(if $(filter arm64,$(GOARCH)),el8-aarch64,linux-x86_64)
 YSQL_DUMP_YBDB_BINARY_NAME ?= yugabyte-$(YSQL_DUMP_YBDB_VERSION)-$(YSQL_DUMP_YBDB_PLATFORM).tar.gz
@@ -146,7 +148,14 @@ ${PREREQS_DIR}/${YBDB_BINARY_NAME}:
 # libraries the bundle ships, which is what proves the trim is complete; that check needs a host
 # that can execute the target's binaries, so it is skipped when cross-building.
 ysql_dump_client: ${PREREQS_DIR}/${YSQL_DUMP_CLIENT_BUNDLE}
-${PREREQS_DIR}/${YSQL_DUMP_CLIENT_BUNDLE}:
+# yba-ctl expects the bundle under a fixed name, so this stamp makes a version or platform change
+# rebuild it. It is dot-named so package doesn't ship it.
+YSQL_DUMP_STAMP := ${PREREQS_DIR}/.ysql_dump_client-$(YSQL_DUMP_YBDB_VERSION)-$(YSQL_DUMP_YBDB_PLATFORM)
+${YSQL_DUMP_STAMP}:
+	mkdir -p ${PREREQS_DIR}
+	rm -f ${PREREQS_DIR}/.ysql_dump_client-*
+	touch $@
+${PREREQS_DIR}/${YSQL_DUMP_CLIENT_BUNDLE}: ${YSQL_DUMP_STAMP}
 	set -eu; \
 	tmp_dir=$$(mktemp -d); \
 	trap 'rm -rf "$$tmp_dir"' EXIT; \
@@ -196,7 +205,7 @@ ${BIN_DIR}/${BIN_NAME}:
 	CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} GOFIPS140=${GOFIPS140} go build -a -o $@ -tags ${BUILD_TAGS} -ldflags=" \
 	-X 'github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/components/ybactl.Version=${VERSION}' \
 	-X 'github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/components/ybactl.BuildID=${BUILD_ID}' \
-	-X 'github.com/yugabyte/yugabyte-db/managed/yba-installer/cmd.PostgresVersion=${POSTGRES_VERSION}' \
+	-X 'github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/common.PostgresVersion=${POSTGRES_VERSION}' \
 	-X 'github.com/yugabyte/yugabyte-db/managed/yba-installer/cmd.PrometheusVersion=${PROMETHEUS_VERSION}' \
 	-X 'github.com/yugabyte/yugabyte-db/managed/yba-installer/cmd.PerfAdvisorVersion=${PERF_ADVISOR_VERSION}' \
 	-X 'github.com/yugabyte/yugabyte-db/managed/yba-installer/cmd.NodeExporterVersion=${NODE_EXPORTER_VERSION}'"
@@ -219,7 +228,7 @@ clean: clean-bin clean-prereqs clean-package
 clean-bin:
 	rm -rf bin/*
 clean-prereqs:
-	rm -rf prereqs/*
+	rm -rf prereqs/* prereqs/.ysql_dump_client-*
 clean-package:
 	rm -rf ${PACKAGE_DIR}
 	rm -rf ${PACKAGE_NAME}

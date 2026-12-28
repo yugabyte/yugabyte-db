@@ -53,8 +53,6 @@ public class TestDeallocatePrepStmts extends BaseYsqlConnMgr {
   @Override
   protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
     super.customizeMiniClusterBuilder(builder);
-    builder.addCommonTServerFlag(
-      "ysql_conn_mgr_optimized_extended_query_protocol", "true");
     builder.addCommonTServerFlag("ysql_conn_mgr_log_settings",
     "log_query,log_debug");
     builder.addCommonTServerFlag("ysql_conn_mgr_idle_time",
@@ -335,8 +333,7 @@ public class TestDeallocatePrepStmts extends BaseYsqlConnMgr {
         stmt.execute("PREPARE testPlan AS SELECT 123");
         stmt.execute("EXECUTE testPlan");
 
-        verifySessionParameterValue(stmt,
-          "ysql_conn_mgr_sticky_object_count", "1");
+        waitForStickyConnections(1);
 
         stmt.execute("DEALLOCATE ALL");
         rs = stmt.executeQuery(QUERY_ALL_PREP_STMTS);
@@ -356,6 +353,7 @@ public class TestDeallocatePrepStmts extends BaseYsqlConnMgr {
                       3, matchCount);
         assertFalse("Expected SQL-level prepared statement to be dropped " +
                       "by DEALLOCATE ALL", sqlStmtFound);
+        waitForStickyConnections(0);
 
         pstmt1.execute();
         pstmt2.execute();
@@ -382,8 +380,7 @@ public class TestDeallocatePrepStmts extends BaseYsqlConnMgr {
       rs.next();
       assertEquals(123, rs.getInt(1));
 
-      verifySessionParameterValue(stmt,
-        "ysql_conn_mgr_sticky_object_count", "1");
+      waitForStickyConnections(1);
 
       rs = stmt.executeQuery(queryPgPreparedStatements);
       rs.next();

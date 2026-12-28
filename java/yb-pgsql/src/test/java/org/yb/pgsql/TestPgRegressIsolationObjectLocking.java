@@ -13,7 +13,8 @@
 
 package org.yb.pgsql;
 
-import java.util.Collections;
+import static org.junit.Assume.assumeTrue;
+
 import java.util.Map;
 
 import org.junit.Test;
@@ -27,11 +28,8 @@ public class TestPgRegressIsolationObjectLocking extends BasePgRegressTest {
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
     flagMap.put("yb_enable_read_committed_isolation", "true");
-    flagMap.put("ysql_yb_ddl_transaction_block_enabled", "true");
-    flagMap.put("enable_object_locking_for_table_locks", "true");
-    flagMap.put("ysql_enable_concurrent_ddl", "true");
-    flagMap.put("allowed_preview_flags_csv",
-      "enable_object_locking_for_table_locks,ysql_enable_concurrent_ddl");
+    toggleDDLMode(flagMap, /* useLegacy */ false);
+    flagMap.put("ysql_yb_enable_ddl_savepoint_support", "true");
     flagMap.put("ysql_suppress_unsafe_alter_notice", "true");
     flagMap.put("ysql_beta_features", "true");
     return flagMap;
@@ -40,22 +38,56 @@ public class TestPgRegressIsolationObjectLocking extends BasePgRegressTest {
   @Override
   protected Map<String, String> getMasterFlags() {
     Map<String, String> flagMap = super.getMasterFlags();
-    flagMap.put("ysql_yb_ddl_transaction_block_enabled", "true");
-    flagMap.put("enable_object_locking_for_table_locks", "true");
-    flagMap.put("allowed_preview_flags_csv", "enable_object_locking_for_table_locks");
+    toggleDDLMode(flagMap, /* useLegacy */ false);
+    flagMap.put("ysql_yb_enable_ddl_savepoint_support", "true");
     return flagMap;
   }
 
   @Override
   public int getTestMethodTimeoutSec() {
-    return 600;
+    return 900;
+  }
+
+  // The specs are split across two schedules so that each test method finishes within its
+  // timeout. The second schedule holds the slowest specs.
+  protected String getSchedule() {
+    return "yb_isolation_object_locking_schedule";
+  }
+
+  // Returns null when there is no second schedule, which skips the testPgRegress2* methods.
+  protected String getSchedule2() {
+    return "yb_isolation_object_locking2_schedule";
+  }
+
+  private void runSchedule(String schedule, boolean useAllHosts) throws Exception {
+    runPgRegressTest(
+      PgRegressBuilder.PG_ISOLATION_REGRESS_DIR /* inputDir */,
+      schedule,
+      0 /* maxRuntimeMillis */, PgRegressBuilder.PG_ISOLATION_REGRESS_EXECUTABLE,
+      useAllHosts);
   }
 
   @Test
   public void testPgRegress() throws Exception {
-    runPgRegressTest(
-      PgRegressBuilder.PG_ISOLATION_REGRESS_DIR /* inputDir */,
-      "yb_isolation_object_locking_schedule",
-      0 /* maxRuntimeMillis */, PgRegressBuilder.PG_ISOLATION_REGRESS_EXECUTABLE);
+    runSchedule(getSchedule(), false /* useAllHosts */);
+  }
+
+  // Sessions are spread round-robin across tservers, so conflicting sessions acquire object locks
+  // and receive invalidation messages on different nodes.
+  @Test
+  public void testPgRegressAcrossTServers() throws Exception {
+    runSchedule(getSchedule(), true /* useAllHosts */);
+  }
+
+  @Test
+  public void testPgRegress2() throws Exception {
+    assumeTrue(getSchedule2() != null);
+    runSchedule(getSchedule2(), false /* useAllHosts */);
+  }
+
+  @Test
+  public void testPgRegress2AcrossTServers() throws Exception {
+    assumeTrue(getSchedule2() != null);
+    runSchedule(getSchedule2(), true /* useAllHosts */);
   }
 }

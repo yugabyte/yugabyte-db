@@ -7,6 +7,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.forms.UniverseTaskParams;
@@ -34,7 +35,7 @@ public class ManageCatalogUpgradeSuperUser extends UniverseTaskBase {
 
   public static class Params extends UniverseTaskParams {
     public Action action;
-    public String password;
+    public String catalogUpgradePassword;
   }
 
   public Params taskParams() {
@@ -61,21 +62,29 @@ public class ManageCatalogUpgradeSuperUser extends UniverseTaskBase {
     if (taskParams().action == Action.CREATE_USER) {
       dropUser(universe, masterLeaderNode);
       deletePGPassFile(universe, masterLeaderNode, pgPassFilePath);
-      createUser(universe, masterLeaderNode, taskParams().password);
+      createUser(universe, masterLeaderNode, taskParams().catalogUpgradePassword);
     } else if (taskParams().action == Action.DELETE_USER) {
       dropUser(universe, masterLeaderNode);
       deletePGPassFile(universe, masterLeaderNode, pgPassFilePath);
     } else if (taskParams().action == Action.CREATE_USER_AND_PG_PASS_FILE) {
       dropUser(universe, masterLeaderNode);
       deletePGPassFile(universe, masterLeaderNode, pgPassFilePath);
-      createUser(universe, masterLeaderNode, taskParams().password);
+      createUser(universe, masterLeaderNode, taskParams().catalogUpgradePassword);
       createPGPassFile(
-          universe, masterLeaderNode, pgPassFileDir, pgPassFilePath, taskParams().password);
+          universe,
+          masterLeaderNode,
+          pgPassFileDir,
+          pgPassFilePath,
+          taskParams().catalogUpgradePassword);
     } else if (taskParams().action == Action.DELETE_PG_PASS_FILE) {
       deletePGPassFile(universe, masterLeaderNode, pgPassFilePath);
     } else if (taskParams().action == Action.CREATE_PG_PASS_FILE) {
       createPGPassFile(
-          universe, masterLeaderNode, pgPassFileDir, pgPassFilePath, taskParams().password);
+          universe,
+          masterLeaderNode,
+          pgPassFileDir,
+          pgPassFilePath,
+          taskParams().catalogUpgradePassword);
     }
   }
 
@@ -97,12 +106,11 @@ public class ManageCatalogUpgradeSuperUser extends UniverseTaskBase {
   private void createUser(Universe universe, NodeDetails node, String password) {
     String query =
         String.format(
-            """
-    DO $$DECLARE time TIMESTAMP := now() + INTERVAL '4 HOURS';
-    BEGIN
-    EXECUTE format('CREATE ROLE %s WITH SUPERUSER LOGIN PASSWORD ''%s'' VALID UNTIL ''%s'';', time);
-    END$$;
-    """,
+            "DO $$DECLARE time TIMESTAMP := now() + INTERVAL '4 HOURS';\n"
+                + "BEGIN\n"
+                + "EXECUTE format('CREATE ROLE %s WITH SUPERUSER LOGIN PASSWORD ''%s'' VALID UNTIL"
+                + " ''%s'';', time);\n"
+                + "END$$;\n",
             UPGRADE_SUPERUSER, password, "%s");
     ysqlQueryExecutor.runUserDbCommands(query, "template1", universe);
   }
@@ -134,19 +142,27 @@ public class ManageCatalogUpgradeSuperUser extends UniverseTaskBase {
       command = command.replace("$", "\\$");
       nodeUniverseManager
           .runCommand(
-              node,
-              universe,
-              ImmutableList.of("/bin/bash", "-c", command),
-              ShellProcessContext.builder()
-                  .logCmdOutput(false)
-                  .redactedVals(ImmutableMap.of(command, redactedCommand))
-                  .build())
+              NodeUniverseContext.of(
+                  universe,
+                  node,
+                  ShellProcessContext.builder()
+                      .logCmdOutput(false)
+                      .redactedVals(ImmutableMap.of(command, redactedCommand))
+                      .build()),
+              ImmutableList.of("/bin/bash", "-c", command))
           .processErrors();
     } else {
       nodeUniverseManager
           .runCommand(
-              node,
-              universe,
+              NodeUniverseContext.of(
+                  universe,
+                  node,
+                  ShellProcessContext.builder()
+                      .logCmdOutput(false)
+                      .redactedVals(
+                          ImmutableMap.of(
+                              pgPassFileContent, "*:*:*:REDACTED_USERNAME:REDACTED_PASSWORD"))
+                      .build()),
               ImmutableList.of(
                   "rm",
                   "-f",
@@ -163,13 +179,7 @@ public class ManageCatalogUpgradeSuperUser extends UniverseTaskBase {
                   ";",
                   "chmod",
                   "600",
-                  pgPassFilePath),
-              ShellProcessContext.builder()
-                  .logCmdOutput(false)
-                  .redactedVals(
-                      ImmutableMap.of(
-                          pgPassFileContent, "*:*:*:REDACTED_USERNAME:REDACTED_PASSWORD"))
-                  .build())
+                  pgPassFilePath))
           .processErrors();
     }
   }

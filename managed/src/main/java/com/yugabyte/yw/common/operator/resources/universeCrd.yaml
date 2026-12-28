@@ -41,6 +41,10 @@ spec:
               - message: rootCA cannot be set when both node-to-node and client-to-node TLS are disabled.
                 rule: >
                   self.enableNodeToNodeEncrypt || self.enableClientToNodeEncrypt || !has(self.rootCA)
+              - message: useNodeToNodeClientCerts requires enableNodeToNodeEncrypt and a rootCA.
+                rule: >
+                  !has(self.useNodeToNodeClientCerts) || !self.useNodeToNodeClientCerts
+                  || (self.enableNodeToNodeEncrypt && has(self.rootCA))
             properties:
               universeName:
                 type: string
@@ -169,6 +173,18 @@ spec:
                   client and database.
                 type: boolean
                 default: true
+              useNodeToNodeClientCerts:
+                description: >
+                  (Preview) Make masters and tservers require a client certificate signed by the
+                  root CA on node-to-node RPCs (node_to_node_encryption_use_client_certificates).
+                  YugabyteDB Anywhere presents the client certificate cert-manager issues for the
+                  universe. Supported only with a K8S_CERT_MANAGER rootCA, and only at creation:
+                  it can't be changed afterwards, and node-to-node encryption can't be turned off.
+                type: boolean
+                default: false
+                x-kubernetes-validations:
+                - message: useNodeToNodeClientCerts cannot be changed
+                  rule: self == oldSelf
               encryptionAtRest:
                 description: >
                   Encryption at rest (EAR) configuration for the universe. Omit to leave EAR off.
@@ -781,9 +797,9 @@ spec:
                             default: false
                           logRetentionDays:
                             description: >
-                              Days to keep extracted YSQL audit log archives on the node. 0 or
-                              unset disables the dedicated audit-log retention pipeline and
-                              keeps the default size-based postgres log purge behavior.
+                              Not supported: audit log retention only works on VM universes, and
+                              the operator manages Kubernetes universes. Leave it unset or 0; a
+                              new or changed value above 0 is rejected.
                             type: integer
                             minimum: 0
                       ycqlAuditConfig:
@@ -851,9 +867,9 @@ spec:
                               - ERROR
                           logRetentionDays:
                             description: >
-                              Days to keep gzipped YCQL audit log archives on the node. 0 or
-                              unset disables the dedicated audit-log retention pipeline and
-                              keeps the default size-based tserver log purge behavior.
+                              Not supported: audit log retention only works on VM universes, and
+                              the operator manages Kubernetes universes. Leave it unset or 0; a
+                              new or changed value above 0 is rejected.
                             type: integer
                             minimum: 0
                       exporters:
@@ -952,8 +968,8 @@ spec:
                           logLinePrefix:
                             description: >
                               printf-style prefix for each postgres log line, for example
-                              "%m [%p] ". A log_line_prefix set through gFlags takes precedence
-                              over this value.
+                              "%m [%p] ". When query logging is enabled, this value takes
+                              precedence over a log_line_prefix set through gFlags.
                             type: string
                       exporters:
                         description: >
@@ -1041,11 +1057,12 @@ spec:
                         default: NORMAL
                       scrapeConfigTargets:
                         description: >
-                          Endpoints to scrape. Only pod-local targets exist on Kubernetes, so
-                          the VM-only NODE_EXPORT and NODE_AGENT_EXPORT targets are absent from
-                          this enum on purpose - the collector sidecar cannot reach them from
-                          inside the DB pods, and YBA rejects them for a Kubernetes universe.
-                          When omitted, the operator scrapes all five supported targets.
+                          Endpoints to scrape. Only pod-local targets exist on Kubernetes.
+                          NODE_EXPORT scrapes the node_exporter sidecar of the pods that run it;
+                          pods without it export no node_exporter metrics. The VM-only
+                          NODE_AGENT_EXPORT target is absent from this enum on purpose, because
+                          there is no node agent in the DB pods. When omitted, the operator
+                          scrapes all six supported targets.
                         type: array
                         items:
                           type: string
@@ -1054,6 +1071,7 @@ spec:
                             - TSERVER_EXPORT
                             - YSQL_EXPORT
                             - CQL_EXPORT
+                            - NODE_EXPORT
                             - OTEL_EXPORT
                       exporters:
                         description: >

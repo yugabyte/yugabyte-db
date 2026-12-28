@@ -12,7 +12,7 @@
 
 -- Always choose index scan.
 SET enable_seqscan = off;
-SET yb_test_ybgin_disable_cost_factor = 0.5;
+SET yb_test_ybgin_unsupported_disabled_nodes = 0;
 
 -- Set jsonbs to have jsonb_ops index, not jsonb_path_ops index.
 DROP INDEX jsonbs_j_idx;
@@ -272,3 +272,40 @@ ALTER TABLE altercoltab RENAME COLUMN j TO k;
 SELECT * FROM altercoltab WHERE a && '{1}';
 -- Cleanup
 DROP TABLE altercoltab;
+
+--
+-- Join on a ybgin-indexed column (GH#33922).  A batched nested loop join turns
+-- the join clause into a ScalarArrayOpExpr, which ybgin cannot execute, so the
+-- hinted query must fall back to an unbatched ybgin index scan.  The arrays are
+-- non-empty: that scan still fails on an outer '{}' (GH#12322).
+--
+CREATE TABLE ybgin_selfjoin (k int PRIMARY KEY, v int[]);
+CREATE INDEX NONCONCURRENTLY ON ybgin_selfjoin USING ybgin (v);
+INSERT INTO ybgin_selfjoin VALUES (1, '{1,2}'), (2, '{1,2}'), (3, '{3}'), (4, '{1}');
+SET enable_memoize = off;
+EXPLAIN (COSTS OFF) /*+ Leading((p c)) YbBatchedNL(p c) */ SELECT p.k, c.k FROM ybgin_selfjoin p JOIN ybgin_selfjoin c ON c.v = p.v ORDER BY p.k, c.k;
+/*+ Leading((p c)) YbBatchedNL(p c) */ SELECT p.k, c.k FROM ybgin_selfjoin p JOIN ybgin_selfjoin c ON c.v = p.v ORDER BY p.k, c.k;
+RESET enable_memoize;
+DROP TABLE ybgin_selfjoin;
+
+--
+-- Prefix match on a non-C collation
+--
+
+-- Setup
+CREATE DATABASE ybgin_en_us_db LOCALE "en_US.UTF-8" TEMPLATE template0;
+\c ybgin_en_us_db
+CREATE TABLE vectors (i serial PRIMARY KEY, v tsvector);
+CREATE INDEX ON vectors USING ybgin (v);
+INSERT INTO vectors (v) VALUES
+    ('c-c'),
+    ('c-d'),
+    ('c-zz');
+-- Test the scan fails because yb_make_greater_string does not give a reliable
+-- upper bound in a non-C collation.  Otherwise, it would miss 'c-zz': en_US
+-- ignores "-" at the first comparison level, so 'c-zz' sorts after the greater
+-- string for 'c-'.
+SELECT $$
+:P /*+IndexScan(vectors)*/ SELECT v FROM vectors WHERE v @@ '''c-'':*' ORDER BY i;
+$$ AS query \gset
+\i :run_query

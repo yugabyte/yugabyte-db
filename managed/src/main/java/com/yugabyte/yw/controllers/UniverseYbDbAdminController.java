@@ -18,6 +18,7 @@ import com.google.inject.Inject;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.SoftwareUpgradeHelper;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.rbac.PermissionInfo.Action;
 import com.yugabyte.yw.common.rbac.PermissionInfo.ResourceType;
 import com.yugabyte.yw.controllers.handlers.UniverseYbDbAdminHandler;
@@ -32,6 +33,7 @@ import com.yugabyte.yw.forms.PlatformResults.YBPSuccess;
 import com.yugabyte.yw.forms.PlatformResults.YBPTask;
 import com.yugabyte.yw.forms.RunQueryFormData;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.Audit;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
@@ -48,6 +50,7 @@ import io.swagger.annotations.ApiOperation;
 import io.swagger.annotations.Authorization;
 import java.util.UUID;
 import org.apache.commons.lang3.StringUtils;
+import play.libs.Json;
 import play.mvc.Http;
 import play.mvc.Result;
 
@@ -58,6 +61,7 @@ public class UniverseYbDbAdminController extends AuthenticatedController {
 
   @Inject private UniverseYbDbAdminHandler universeYbDbAdminHandler;
   @Inject private SoftwareUpgradeHelper softwareUpgradeHelper;
+  @Inject private RuntimeConfGetter runtimeConfGetter;
 
   @ApiOperation(
       notes = "YbaApi Internal.",
@@ -288,6 +292,9 @@ public class UniverseYbDbAdminController extends AuthenticatedController {
     Universe universe = Universe.getOrBadRequest(universeUUID);
     ConfigureDBApiParams requestParams = getGeneralizedConfigureDBApiParams(request, universe);
     ConfigureYSQLFormData formData = parseJsonAndValidate(request, ConfigureYSQLFormData.class);
+    formData.communicationPorts =
+        UniverseControllerRequestBinder.mergeBodyPorts(
+            universe.getUniverseDetails().communicationPorts, request.body().asJson());
     formData.mergeWithConfigureDBApiParams(requestParams);
     UUID taskUUID =
         universeYbDbAdminHandler.configureYSQL(
@@ -338,6 +345,9 @@ public class UniverseYbDbAdminController extends AuthenticatedController {
     Universe universe = Universe.getOrBadRequest(universeUUID);
     ConfigureDBApiParams requestParams = getGeneralizedConfigureDBApiParams(request, universe);
     ConfigureYCQLFormData formData = parseJsonAndValidate(request, ConfigureYCQLFormData.class);
+    formData.communicationPorts =
+        UniverseControllerRequestBinder.mergeBodyPorts(
+            universe.getUniverseDetails().communicationPorts, request.body().asJson());
     formData.mergeWithConfigureDBApiParams(requestParams);
     UUID taskUUID = universeYbDbAdminHandler.configureYCQL(requestParams, customer, universe);
     auditService()
@@ -353,7 +363,7 @@ public class UniverseYbDbAdminController extends AuthenticatedController {
       Http.Request request, Universe universe) {
     ConfigureDBApiParams requestParams =
         UniverseControllerRequestBinder.bindFormDataToUpgradeTaskParams(
-            request, ConfigureDBApiParams.class, universe);
+            request, ConfigureDBApiParams.class, universe.getUniverseUUID(), runtimeConfGetter);
     UniverseDefinitionTaskParams.UserIntent userIntent =
         universe.getUniverseDetails().getPrimaryCluster().userIntent;
     requestParams.setUniverseUUID(universe.getUniverseUUID());
@@ -361,7 +371,11 @@ public class UniverseYbDbAdminController extends AuthenticatedController {
     requestParams.enableYCQLAuth = userIntent.enableYCQLAuth;
     requestParams.enableYSQL = userIntent.enableYSQL;
     requestParams.enableYSQLAuth = userIntent.enableYSQLAuth;
-    requestParams.communicationPorts = universe.getUniverseDetails().communicationPorts;
+    // A copy, so the request's ports do not overwrite the universe's ports that verifyParams reads.
+    requestParams.communicationPorts =
+        Json.fromJson(
+            Json.toJson(universe.getUniverseDetails().communicationPorts),
+            UniverseTaskParams.CommunicationPorts.class);
     return requestParams;
   }
 }

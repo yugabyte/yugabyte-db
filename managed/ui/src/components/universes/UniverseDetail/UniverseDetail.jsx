@@ -48,8 +48,13 @@ import {
 import { SecurityMenu } from '../SecurityModal/SecurityMenu';
 import { UniverseLevelBackup } from '../../backupv2/Universe/UniverseLevelBackup';
 import { UniverseSupportBundleModal } from '../UniverseSupportBundle/UniverseSupportBundleModal';
+import {
+  isSupportBundleRedesignEnabled,
+  SupportBundleReadyWatcher
+} from '../../../redesign/features/universe/universe-actions/support-bundle';
 import { XClusterReplication } from '../../xcluster/XClusterReplication';
 import { EnablePerfAdvisorModal } from '../../../redesign/features/universe/universe-actions/enable-perf-advisor/EnablePerfAdvisorModal';
+import { PaRegistrationMode } from '../../../redesign/features/PerfAdvisor/api';
 import { EncryptionAtRest } from '../../../redesign/features/universe/universe-actions/encryption-at-rest/EncryptionAtRest';
 import { EncryptionInTransit } from '../../../redesign/features/universe/universe-actions/encryption-in-transit/EncryptionInTransit';
 import { EnableYSQLModal } from '../../../redesign/features/universe/universe-actions/edit-ysql-ycql/EnableYSQLModal';
@@ -57,6 +62,8 @@ import { EnableYCQLModal } from '../../../redesign/features/universe/universe-ac
 import { EditPGCompatibilityModal } from '../../../redesign/features/universe/universe-actions/edit-pg-compatibility/EditPGCompatibilityModal';
 import { EditConnectionPoolModal } from '../../../redesign/features/universe/universe-actions/edit-connection-pool/EditConnectionPoolModal';
 import { EditMultiTenancyModal } from '../../../redesign/features/universe/universe-actions/edit-multi-tenancy/EditMultiTenancyModal';
+import { CrossCloudFederationModal } from '../../../redesign/features/universe/universe-actions/cross-cloud-federation/CrossCloudFederationModal';
+import { isCrossCloudFederatedIamEnabled } from '../../backupv2/common/BackupUtils';
 import { EditGflagsModal } from '../../../redesign/features/universe/universe-actions/edit-gflags/EditGflags';
 import { EditUniverse } from '@app/redesign/features-v2/universe/edit-universe';
 import { EditUniverseTabs } from '@app/redesign/features-v2/universe/edit-universe/EditUniverseContext';
@@ -71,23 +78,27 @@ import { UniverseState, getUniverseStatus, SoftwareUpgradeState } from '../helpe
 import { TaskDetailBanner } from '../../../redesign/features/tasks/components/TaskDetailBanner';
 import { RbacValidator } from '../../../redesign/features/rbac/common/RbacApiPermValidator';
 import { ApiPermissionMap } from '../../../redesign/features/rbac/ApiAndUserPermMapping';
-import { RegisterYBAToPerfAdvisor } from '../AttachUniverseToPerfAdvisor/RegisterYBAToPerfAdvisor';
+import { MonitoringTab } from '../Monitoring/MonitoringTab';
+import { getLegacyMonitoringRedirect, isMonitoringPath } from '../Monitoring/monitoringUrlHelpers';
 import {
   VM_PATCHING_RUNTIME_CONFIG,
   isImgBundleSupportedByProvider
 } from '../../configRedesign/providerRedesign/components/linuxVersionCatalog/LinuxVersionUtils';
+import {
+  hasUpgradableProvider,
+  isMultiProviderUniverse
+} from '../../configRedesign/providerRedesign/components/linuxVersionCatalog/multiProviderUpgrade';
 import { DrConfigList } from '../../xcluster/disasterRecovery/DrConfigList';
 import { InstallNodeAgentModal } from '../../../redesign/features/universe/universe-actions/install-node-agent/InstallNodeAgentModal';
 import { UpdateNodeAgentModal } from '../../../redesign/features/universe/universe-actions/update-node-agent/UpdateNodeAgentModal';
 import { ReprovisionNodesWithYnpModal } from '../../../redesign/features/universe/universe-actions/reprovision-nodes-with-ynp/ReprovisionNodesWithYnpModal';
 import { YBMenuItemLabel } from '../../../redesign/components/YBDropdownMenu/YBMenuItemLabel';
 import {
+  EDIT_ROLLBACK_TASK_TYPES,
   PerfAdvisorModalIntention,
-  PERF_ADVISOR_PATH,
   RuntimeConfigKey,
   UNIVERSE_TASKS
 } from '../../../redesign/helpers/constants';
-import { AppName } from '@app/redesign/helpers/dtos';
 import { isActionFrozen } from '../../../redesign/helpers/utils';
 import { isK8OperatorApiBlocked } from '../../../redesign/helpers/k8OperatorResourceUtils';
 import {
@@ -96,7 +107,7 @@ import {
   isUniverseRevampExperienceEnabled
 } from '@app/redesign/features-v2/onboarding/universe-revamp/helper-methods';
 import { SettingsTabTitleWithPopover } from '@app/redesign/features-v2/onboarding/universe-revamp/popovers/DetailSettingsPopover';
-import { BeforeProceedWithNewModal } from '@app/redesign/features-v2/onboarding/universe-revamp/modals/BeforeProceedWithNewModal';
+import { SameFeaturesNewHomeModal } from '@app/redesign/features-v2/onboarding/universe-revamp/modals/SameFeaturesNewHomeModal';
 import {
   TourStep,
   dismissTourStep,
@@ -167,6 +178,20 @@ const withDisabledActionTooltip = (title, children) =>
     children
   );
 
+const runtimeConfigEnabled = (runtimeConfigs, key) =>
+  runtimeConfigs?.data?.configEntries?.find((entry) => entry.key === key)?.value === 'true';
+
+const isEmbeddedPerfAdvisorUiEnabled = (runtimeConfigs) =>
+  runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.ENABLE_PA_COLLECTOR) &&
+  runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.ENABLE_NEW_PERF_ADVISOR_UI);
+
+// Basic and advanced both store data locally. Connected forwards everything elsewhere, so it has no
+// local data behind Monitoring's Perf Advisor views.
+const isPerformanceTabEnabled = (runtimeConfigs, paStatus) =>
+  isEmbeddedPerfAdvisorUiEnabled(runtimeConfigs) &&
+  !!paStatus?.data?.success &&
+  paStatus?.data?.mode !== PaRegistrationMode.ONLINE;
+
 class UniverseDetail extends Component {
   constructor(props) {
     super(props);
@@ -178,10 +203,18 @@ class UniverseDetail extends Component {
       showAlert: false,
       actionsDropdownOpen: false,
       refetchedUniverseDetails: false,
-      showBeforeProceedModal: true,
+      showSameFeaturesModal: true,
       isOnboardingExperienceEnabled: isOnboardingNewExperienceEnabled()
     };
   }
+
+  redirectLegacyMonitoringUrl = () => {
+    const { location, router } = this.props;
+    const target = getLegacyMonitoringRedirect(location?.pathname, location?.query);
+    if (target) {
+      router.replace(target);
+    }
+  };
 
   hasReadReplica = (universeInfo) => {
     const clusters = universeInfo.universeDetails.clusters;
@@ -213,6 +246,7 @@ class UniverseDetail extends Component {
   };
 
   componentDidMount() {
+    this.redirectLegacyMonitoringUrl();
     this.props.fetchPerfAdvisorList();
     this.unsubscribeOnboardingExperience = subscribeOnboardingNewExperienceChange(
       this.handleOnboardingExperienceChange
@@ -264,6 +298,12 @@ class UniverseDetail extends Component {
       customer: { ybaToPaServiceDetails },
       universeTables
     } = this.props;
+    if (
+      prevProps.location?.pathname !== this.props.location?.pathname ||
+      prevProps.location?.search !== this.props.location?.search
+    ) {
+      this.redirectLegacyMonitoringUrl();
+    }
     // Always refresh universe info on Overview tab or when universe uuid in the route changes.
     if (prevProps.params.uuid !== this.props.params.uuid) {
       // Clear stale universe so we never paint the previous universe under a new route.
@@ -328,20 +368,14 @@ class UniverseDetail extends Component {
       this.props.getUniversePaRegistrationStatus(currentUniverse.data.universeUUID);
     }
 
-    // Redirect to Overview when on Performance tab but it should no longer be shown
-    // (perf advisor collector or advanced observability disabled for the universe)
-    const isOnPerfAdvisorTab = this.props.location?.pathname?.includes(PERF_ADVISOR_PATH);
-    const { universePaRegistrationStatus: paStatus } = this.props.universe;
-    const paPromiseState = getPromiseState(paStatus);
-    const shouldShowPerformanceTab =
-      paStatus?.data?.success && paStatus?.data?.advancedObservability;
-    const paStatusResolved = paPromiseState.isError() || paPromiseState.isSuccess();
+    // The Perf Advisor list can arrive after the universe; fetch the status then too.
     if (
-      isOnPerfAdvisorTab &&
-      paStatusResolved &&
-      (paPromiseState.isError() || !shouldShowPerformanceTab)
+      !isNonEmptyArray(prevProps.customer.ybaToPaServiceDetails?.data) &&
+      isNonEmptyArray(ybaToPaServiceDetails?.data) &&
+      getPromiseState(currentUniverse).isSuccess() &&
+      getPromiseState(this.props.universe.universePaRegistrationStatus).isInit()
     ) {
-      this.props.router.push(`/universes/${this.props.params.uuid}/overview`);
+      this.props.getUniversePaRegistrationStatus(currentUniverse.data.universeUUID);
     }
   }
 
@@ -461,14 +495,14 @@ class UniverseDetail extends Component {
       showDeleteUniverseModal,
       showForceDeleteUniverseModal,
       showEnablePerfAdvisorModal,
-      showEnableAdvancedObservabilityModal,
-      showDisableAdvancedObservabilityModal,
+      showEditPerfAdvisorModal,
       showToggleUniverseStateModal,
       showToggleBackupModal,
       showEnableYSQLModal,
       showEnableYCQLModal,
       showPGCompatibilityModal,
       showConnectionPoolModal,
+      showCrossCloudFederationModal,
       showMultiTenancyModal,
       updateBackupState,
       closeModal,
@@ -500,9 +534,8 @@ class UniverseDetail extends Component {
     //universe state to determine upgrade state of universe
     const upgradeState = universe?.currentUniverse?.data?.universeDetails?.softwareUpgradeState;
 
-    const primaryCluster = getPrimaryCluster(
-      universe?.currentUniverse?.data?.universeDetails?.clusters
-    );
+    const universeClusters = universe?.currentUniverse?.data?.universeDetails?.clusters;
+    const primaryCluster = getPrimaryCluster(universeClusters);
     const useSystemd = primaryCluster?.userIntent?.useSystemd;
     const isYSQLEnabledInUniverse = primaryCluster?.userIntent?.enableYSQL;
     const isYCQLEnabledInUniverse = primaryCluster?.userIntent?.enableYCQL;
@@ -519,7 +552,21 @@ class UniverseDetail extends Component {
 
     const providerUUID = primaryCluster?.userIntent?.provider;
     const provider = providers.data.find((provider) => provider.uuid === providerUUID);
+    // A multi-provider universe has no single provider: offer the action when any of its providers
+    // is one the modal can upgrade.
+    const isLinuxUpgradeSupportedByProvider = isMultiProviderUniverse(universeClusters)
+      ? hasUpgradableProvider(
+          universeClusters,
+          providers.data,
+          universe?.currentUniverse?.data?.universeDetails?.nodeDetailsSet
+        )
+      : isImgBundleSupportedByProvider(provider);
     const isProviderNodeAgentEnabled = provider?.details?.enableNodeAgent;
+    // Shown even when the provider has federation off: the modal then explains that the provider
+    // must be configured first, and a configured universe can still be disabled.
+    const isCrossCloudFederationAvailable =
+      isCrossCloudFederatedIamEnabled(runtimeConfigs?.data) &&
+      ['aws', 'gcp', 'onprem'].includes(provider?.code);
     const isNodeAgentMissing = universe?.currentUniverse?.data?.universeDetails?.nodeAgentMissing;
 
     const onPremWithoutSudoAccess =
@@ -579,31 +626,57 @@ class UniverseDetail extends Component {
     - Integrations -> Perf Advisor (to attach a customer to Perf Advisor service)
     - Under Universe Actions -> Show options to enable/disable Performance Monitoring for the universe (Perf Advisor Service)
     */
-    const isPACollectorEnabled =
-      runtimeConfigs?.data?.configEntries?.find(
-        (c) => c.key === RuntimeConfigKey.ENABLE_PA_COLLECTOR
-      )?.value === 'true';
+    const isPACollectorEnabled = runtimeConfigEnabled(
+      runtimeConfigs,
+      RuntimeConfigKey.ENABLE_PA_COLLECTOR
+    );
 
-    const isEmbeddedPAEnabled =
-      isPACollectorEnabled &&
-      runtimeConfigs?.data?.configEntries?.find(
-        (c) => c.key === RuntimeConfigKey.ENABLE_NEW_PERF_ADVISOR_UI
-      )?.value === 'true';
+    const isEmbeddedPAEnabled = isEmbeddedPerfAdvisorUiEnabled(runtimeConfigs);
 
-    // Online mode is gated by its own flag. enable_new_perf_advisor_ui covers advanced
-    // observability and the Performance tab, which online mode is neither part of - a universe
-    // forwarding everything to an external Perf Advisor has no local data behind that tab.
+    // Connected mode is gated by its own flag, separate from enable_new_perf_advisor_ui.
     const isPaOnlineModeEnabled =
       isPACollectorEnabled &&
-      runtimeConfigs?.data?.configEntries?.find(
-        (c) => c.key === RuntimeConfigKey.ENABLE_PA_ONLINE_MODE
-      )?.value === 'true';
+      runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.ENABLE_PA_ONLINE_MODE);
 
-    // Performance Tab should be shown only if Perf Advisor is enabled for the universe with advanced observability
-    const isPATabEnabled =
+    const isPATabEnabled = isPerformanceTabEnabled(runtimeConfigs, universePaRegistrationStatus);
+
+    const isFeatureShown = (feature) => !isNonAvailable(currentCustomer.data.features, feature);
+    const showClassicMetrics = isFeatureShown('universes.details.metrics');
+    const showQueries = isFeatureShown('universes.details.queries');
+    const showPerfAdvisor =
+      isFeatureShown('universes.details.performance') &&
+      !!isPATabEnabled &&
+      ybaToPaServiceDetails?.data?.length > 0;
+
+    // Cluster Load reads Prometheus, which only advanced mode writes.
+    const showClusterLoad =
+      showPerfAdvisor && universePaRegistrationStatus?.data?.mode === PaRegistrationMode.ADVANCED;
+    // With yb.pa.advanced_metrics.enabled on, Perf Advisor's metrics view replaces Classic for a
+    // universe registered with Perf Advisor. Any other universe keeps Classic.
+    const showAdvancedMetrics =
+      showClassicMetrics &&
       isEmbeddedPAEnabled &&
-      universePaRegistrationStatus?.data?.success &&
-      universePaRegistrationStatus?.data?.advancedObservability;
+      runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.PA_ADVANCED_METRICS) &&
+      ybaToPaServiceDetails?.data?.length > 0 &&
+      !!universePaRegistrationStatus?.data?.mode;
+    const isLoaded = (state) => {
+      const promiseState = state && getPromiseState(state);
+      return !!promiseState && !promiseState.isInit() && !promiseState.isLoading();
+    };
+
+    // Until these load, a Perf Advisor link waits rather than falling back to another view.
+    const isPerfAdvisorPending =
+      !isLoaded(runtimeConfigs) ||
+      (isEmbeddedPAEnabled &&
+        (!isLoaded(ybaToPaServiceDetails) ||
+          (ybaToPaServiceDetails?.data?.length > 0 && !isLoaded(universePaRegistrationStatus))));
+    const isOnMonitoringPath = isMonitoringPath(location?.pathname);
+    const showMonitoringTab =
+      showClassicMetrics ||
+      showQueries ||
+      showPerfAdvisor ||
+      showAdvancedMetrics ||
+      isOnMonitoringPath;
 
     const isAuditLogEnabled =
       runtimeConfigs?.data?.configEntries?.find(
@@ -634,6 +707,9 @@ class UniverseDetail extends Component {
       runtimeConfigs?.data,
       currentUser?.data?.role
     );
+    // The audit-log section is for a user's first visit with the new UI on.
+    const showAuditLogSection =
+      isV2EditUniverseUIEnabled === true && !isTourStepDismissed(TourStep.BeforeProceed);
 
     if (
       getPromiseState(currentUniverse).isLoading() ||
@@ -751,6 +827,8 @@ class UniverseDetail extends Component {
     isUniverseStatusPending || isActionFrozen(allowedTasks, UNIVERSE_TASKS.INSTALL);
     const isInstallNodeAgentDisabled =
       isUniverseStatusPending || isActionFrozen(allowedTasks, UNIVERSE_TASKS.INSTALL_NODE_AGENT);
+    const isUpdateNodeAgentCertDisabled =
+      isUniverseStatusPending || isActionFrozen(allowedTasks, UNIVERSE_TASKS.UPDATE_NODE_AGENT);
     const isReprovisionNodesWithYnpDisabled =
       isUniverseStatusPending ||
       isActionFrozen(allowedTasks, UNIVERSE_TASKS.REPROVISION_NODES_WITH_YNP);
@@ -773,10 +851,28 @@ class UniverseDetail extends Component {
     const isSampleAppsDisabled = isUniverseStatusPending && !backupRestoreInProgress;
     const isSupportBundleDisabled =
       this.isUniverseDeleting() || isActionFrozen(allowedTasks, UNIVERSE_TASKS.SUPPORT_BUNDLES);
-    const isBackupsDisabled = isUniverseStatusPending || isK8ActionsDisabled;
+    // Disable Backup only flips a universe flag (update_backup_state). It is not a task, so
+    // allowedTasks cannot express it; mirror the failed-rollback lock here instead.
+    const isLockedByFailedRollback =
+      !!allowedTasks?.restricted &&
+      EDIT_ROLLBACK_TASK_TYPES.includes(universeInfo.universeDetails?.updatingTask);
+    const isBackupsDisabled =
+      isUniverseStatusPending || isLockedByFailedRollback || isK8ActionsDisabled;
     const isUniverseRegisteredToPa =
       universePaRegistrationStatus?.data?.success && isNonEmptyArray(ybaToPaServiceDetails?.data);
-    const isPerfAdvisorActionDisabled = isUniverseStatusPending;
+    // Enable Performance Monitoring registers the universe and Disable unregisters it. Edit
+    // re-registers it in another mode, or with another destination.
+    const isPerfMonitoringDisabled =
+      isUniverseStatusPending ||
+      isActionFrozen(
+        allowedTasks,
+        isUniverseRegisteredToPa
+          ? UNIVERSE_TASKS.UNREGISTER_UNIVERSE_FROM_PERF_ADVISOR
+          : UNIVERSE_TASKS.REGISTER_UNIVERSE_TO_PERF_ADVISOR
+      );
+    const isEditPerfMonitoringDisabled =
+      isUniverseStatusPending ||
+      isActionFrozen(allowedTasks, UNIVERSE_TASKS.REGISTER_UNIVERSE_TO_PERF_ADVISOR);
     const isPauseUniverseDisabled =
       (universePaused && isUniverseStatusPending) ||
       this.isUniverseDeleting() ||
@@ -804,11 +900,12 @@ class UniverseDetail extends Component {
     const defaultTab = isNotHidden(currentCustomer.data.features, 'universes.details.overview')
       ? 'overview'
       : 'overview';
-    // Check if the pathname contains "performance" to determine if we should show the performance tab
-    const isPerfAdvisorPath = location?.pathname?.includes(PERF_ADVISOR_PATH);
+    // Old Metrics, Queries and Performance URLs show Monitoring until they are redirected there.
+    const isMonitoringTabPath =
+      isOnMonitoringPath || !!getLegacyMonitoringRedirect(location?.pathname, location?.query);
     const isSettingsPath = location?.pathname?.includes('/settings');
-    const activeTab = isPerfAdvisorPath
-      ? PERF_ADVISOR_PATH
+    const activeTab = isMonitoringTabPath
+      ? 'monitoring'
       : isSettingsPath || tab === 'settings'
         ? 'settings'
         : tab || defaultTab;
@@ -861,44 +958,57 @@ class UniverseDetail extends Component {
           </Tab.Pane>
         ),
 
-        isNotHidden(currentCustomer.data.features, 'universes.details.metrics') && (
+        showMonitoringTab && (
           <Tab.Pane
-            eventKey={'metrics'}
-            tabtitle="Metrics"
-            key="metrics-tab"
-            mountOnEnter={true}
-            unmountOnExit={true}
-            disabled={isDisabled(currentCustomer.data.features, 'universes.details.metrics')}
-          >
-            <div className="universe-detail-content-container">
-              <CustomerMetricsPanel
-                customer={customer}
-                origin={'universe'}
-                width={width}
-                nodePrefixes={nodePrefixes}
-                isKubernetesUniverse={isKubernetesUniverse}
-                visibleModal={visibleModal}
-                featureFlags={featureFlags}
-                graph={graph}
-                provider={provider}
-              />
-            </div>
-          </Tab.Pane>
-        ),
-
-        isNotHidden(currentCustomer.data.features, 'universes.details.queries') && (
-          <Tab.Pane
-            eventKey={'queries'}
-            tabtitle="Queries"
-            key="queries-tab"
+            eventKey={'monitoring'}
+            tabtitle={
+              <>
+                {'Monitoring'}
+                <YBTag
+                  variant="light"
+                  size="small"
+                  color="gradient"
+                  customSx={{ marginLeft: '8px' }}
+                >
+                  {'New'}
+                </YBTag>
+              </>
+            }
+            key="monitoring-tab"
             mountOnEnter={true}
             unmountOnExit={true}
             onExit={this.stripQueryParams}
-            disabled={isDisabled(currentCustomer.data.features, 'universes.details.queries')}
           >
-            <QueriesViewer isLegacyPAEnabled={isLegacyPAEnabled} />
+            <MonitoringTab
+              universeUuid={currentUniverse.data.universeUUID}
+              timezone={currentUser.data.timezone}
+              showClassicMetrics={showClassicMetrics}
+              showQueries={showQueries}
+              showAdvancedMetrics={showAdvancedMetrics}
+              showClusterLoad={showClusterLoad}
+              showDatabases={showPerfAdvisor}
+              registrationMode={universePaRegistrationStatus?.data?.mode}
+              isPerfAdvisorPending={isPerfAdvisorPending}
+              classicMetrics={
+                <div className="universe-detail-content-container">
+                  <CustomerMetricsPanel
+                    customer={customer}
+                    origin={'universe'}
+                    width={width}
+                    nodePrefixes={nodePrefixes}
+                    isKubernetesUniverse={isKubernetesUniverse}
+                    visibleModal={visibleModal}
+                    featureFlags={featureFlags}
+                    graph={graph}
+                    provider={provider}
+                  />
+                </div>
+              }
+              queries={<QueriesViewer isLegacyPAEnabled={isLegacyPAEnabled} />}
+            />
           </Tab.Pane>
         ),
+
         isNotHidden(currentCustomer.data.features, 'universes.details.recovery') && isDrEnabled && (
           <Tab.Pane
             eventKey={'recovery'}
@@ -944,37 +1054,7 @@ class UniverseDetail extends Component {
               visibleModal={visibleModal}
             />
           </Tab.Pane>
-        ),
-        isNotHidden(currentCustomer.data.features, 'universes.details.performance') &&
-          isPATabEnabled &&
-          ybaToPaServiceDetails?.data?.length > 0 && (
-            <Tab.Pane
-              eventKey={'perfAdvisor'}
-              tabtitle={
-                <>
-                  {'Performance'}
-                  <YBTag
-                    variant="light"
-                    size="small"
-                    color="gradient"
-                    customSx={{ marginLeft: '8px' }}
-                  >
-                    {'Beta'}
-                  </YBTag>
-                </>
-              }
-              key="performance-tab"
-              mountOnEnter={true}
-              unmountOnExit={true}
-              disabled={isDisabled(currentCustomer.data.features, 'universes.details.performance')}
-            >
-              <RegisterYBAToPerfAdvisor
-                universeUuid={currentUniverse.data.universeUUID}
-                timezone={currentUser.data.timezone}
-                appName={AppName.YBA}
-              />
-            </Tab.Pane>
-          )
+        )
       ],
       //tabs relevant for non-imported universes only
       ...(isReadOnlyUniverse
@@ -1110,6 +1190,7 @@ class UniverseDetail extends Component {
           >
             <MenuItemsContainer
               parentDropdownOpen={this.state.actionsDropdownOpen}
+              fitSubmenuToContent
               mainMenu={(setActiveSubmenu) => (
                 <>
                   {!universePaused && !isRollBackFeatureEnabled && (
@@ -1199,7 +1280,7 @@ class UniverseDetail extends Component {
                   )}
                   {!universePaused &&
                     isOsPatchingEnabled &&
-                    isImgBundleSupportedByProvider(provider) && (
+                    isLinuxUpgradeSupportedByProvider && (
                       <RbacValidator
                         isControl
                         accessRequiredOn={{
@@ -1799,6 +1880,27 @@ class UniverseDetail extends Component {
                           )}
                         </RbacValidator>
                       )}
+                    {!universePaused && isCrossCloudFederationAvailable && (
+                      <RbacValidator
+                        accessRequiredOn={{
+                          onResource: uuid,
+                          ...ApiPermissionMap.MANAGE_CROSS_CLOUD_FEDERATION
+                        }}
+                        isControl
+                      >
+                        {withDisabledActionTooltip(
+                          k8OperatorTooltipTitle,
+                          <YBMenuItem
+                            disabled={isUniverseStatusPending || isK8ActionsDisabled}
+                            onClick={showCrossCloudFederationModal}
+                          >
+                            <YBLabelWithIcon icon="fa fa-cloud fa-fw">
+                              {i18n.t('universeActions.crossCloudFederation.menuLabel')}
+                            </YBLabelWithIcon>
+                          </YBMenuItem>
+                        )}
+                      </RbacValidator>
+                    )}
                     {!universePaused && (
                       <RbacValidator
                         isControl
@@ -1855,7 +1957,7 @@ class UniverseDetail extends Component {
                           }}
                         >
                           <YBMenuItem
-                            disabled={isInstallNodeAgentDisabled}
+                            disabled={isUpdateNodeAgentCertDisabled}
                             onClick={showUpdateNodeAgentModal}
                           >
                             <YBLabelWithIcon icon="fa fa-refresh">
@@ -1932,7 +2034,7 @@ class UniverseDetail extends Component {
                           }}
                         >
                           <YBMenuItem
-                            disabled={isPerfAdvisorActionDisabled}
+                            disabled={isPerfMonitoringDisabled}
                             onClick={showEnablePerfAdvisorModal}
                           >
                             <YBLabelWithIcon
@@ -1949,10 +2051,9 @@ class UniverseDetail extends Component {
                           </YBMenuItem>
                         </RbacValidator>
                       )}
-                    {isEmbeddedPAEnabled &&
+                    {(isEmbeddedPAEnabled || isPaOnlineModeEnabled) &&
                       !universePaused &&
-                      universePaRegistrationStatus?.data?.success &&
-                      !universePaRegistrationStatus?.data?.advancedObservability && (
+                      isUniverseRegisteredToPa && (
                         <RbacValidator
                           isControl
                           accessRequiredOn={{
@@ -1961,32 +2062,11 @@ class UniverseDetail extends Component {
                           }}
                         >
                           <YBMenuItem
-                            disabled={isPerfAdvisorActionDisabled}
-                            onClick={showEnableAdvancedObservabilityModal}
+                            disabled={isEditPerfMonitoringDisabled}
+                            onClick={showEditPerfAdvisorModal}
                           >
-                            <YBLabelWithIcon icon="fa fa-line-chart fa-fw">
-                              Enable Advanced Observability
-                            </YBLabelWithIcon>
-                          </YBMenuItem>
-                        </RbacValidator>
-                      )}
-                    {isEmbeddedPAEnabled &&
-                      !universePaused &&
-                      universePaRegistrationStatus?.data?.success &&
-                      universePaRegistrationStatus?.data?.advancedObservability && (
-                        <RbacValidator
-                          isControl
-                          accessRequiredOn={{
-                            onResource: uuid,
-                            ...ApiPermissionMap.REGISTER_UNIVERSE_TO_PERF_ADVISOR
-                          }}
-                        >
-                          <YBMenuItem
-                            disabled={isPerfAdvisorActionDisabled}
-                            onClick={showDisableAdvancedObservabilityModal}
-                          >
-                            <YBLabelWithIcon icon="fa fa-line-chart fa-fw">
-                              Disable Advanced Observability
+                            <YBLabelWithIcon icon="fa fa-pencil fa-fw">
+                              Edit Performance Monitoring
                             </YBLabelWithIcon>
                           </YBMenuItem>
                         </RbacValidator>
@@ -2232,18 +2312,12 @@ class UniverseDetail extends Component {
         <EnablePerfAdvisorModal
           open={
             showModal &&
-            [
-              'enablePerfAdvisorModal',
-              'enableAdvancedObservabilityModal',
-              'disableAdvancedObservabilityModal'
-            ].includes(visibleModal)
+            ['enablePerfAdvisorModal', 'editPerfAdvisorModal'].includes(visibleModal)
           }
           paModalIntention={
-            visibleModal === 'enableAdvancedObservabilityModal'
-              ? PerfAdvisorModalIntention.ENABLE_ADVANCED_OBSERVABILITY_ONLY
-              : visibleModal === 'disableAdvancedObservabilityModal'
-                ? PerfAdvisorModalIntention.DISABLE_ADVANCED_OBSERVABILITY_ONLY
-                : PerfAdvisorModalIntention.ENABLE_OR_DISABLE_PA_COLLECTOR
+            visibleModal === 'editPerfAdvisorModal'
+              ? PerfAdvisorModalIntention.EDIT_PA_COLLECTOR
+              : PerfAdvisorModalIntention.ENABLE_OR_DISABLE_PA_COLLECTOR
           }
           onClose={() => {
             closeModal();
@@ -2288,6 +2362,20 @@ class UniverseDetail extends Component {
           }}
           universeData={currentUniverse.data}
         />
+
+        {/* Mounted only while open so the toggle re-reads federationConfigured each time. */}
+        {showModal && visibleModal === 'crossCloudFederationModal' && (
+          <CrossCloudFederationModal
+            open
+            onClose={() => {
+              closeModal();
+              this.props.fetchCustomerTasks();
+              this.props.getUniverseInfo(currentUniverse.data.universeUUID);
+            }}
+            universeData={currentUniverse.data}
+            provider={provider}
+          />
+        )}
 
         <InstallNodeAgentModal
           modalProps={{
@@ -2334,6 +2422,12 @@ class UniverseDetail extends Component {
             closeModal={closeModal}
           />
         )}
+        {isSupportBundleRedesignEnabled(runtimeConfigs?.data?.configEntries) && (
+          <SupportBundleReadyWatcher
+            universeUuid={currentUniverse.data.universeUUID}
+            universeNodeCount={currentUniverse.data.universeDetails?.nodeDetailsSet?.length ?? 0}
+          />
+        )}
 
         <Measure onMeasure={this.onResize.bind(this)}>
           <YBTabsWithLinksPanel
@@ -2343,24 +2437,32 @@ class UniverseDetail extends Component {
             id={'universe-tab-panel'}
             className={`universe-detail${
               activeTab === 'settings' ? ' universe-detail-settings' : ''
-            }`}
+            }${activeTab === 'monitoring' ? ' universe-detail-monitoring' : ''}`}
           >
             {[...tabElements, <div title={actionMenuButtons} />]}
           </YBTabsWithLinksPanel>
         </Measure>
-        {isV2EditUniverseUIEnabled && (
-          <BeforeProceedWithNewModal
-            open={
-              isTourProgressReady() &&
-              this.state.showBeforeProceedModal &&
-              !isTourStepDismissed(TourStep.BeforeProceed)
-            }
-            onClose={() => {
+        <SameFeaturesNewHomeModal
+          open={
+            isTourProgressReady() &&
+            // Wait for the flag so the modal does not open as one variant and switch to the other.
+            isV2EditUniverseUIEnabled !== undefined &&
+            this.state.showSameFeaturesModal &&
+            (showAuditLogSection ||
+              ((showClassicMetrics || showQueries) &&
+                !isTourStepDismissed(TourStep.MonitoringMoved)))
+          }
+          showAuditLogSection={showAuditLogSection}
+          showMetrics={showClassicMetrics}
+          showQueries={showQueries}
+          onClose={() => {
+            if (showAuditLogSection) {
               dismissTourStep(TourStep.BeforeProceed);
-              this.setState({ showBeforeProceedModal: false });
-            }}
-          />
-        )}
+            }
+            dismissTourStep(TourStep.MonitoringMoved);
+            this.setState({ showSameFeaturesModal: false });
+          }}
+        />
       </Grid>
     );
   }

@@ -16,6 +16,7 @@ import json
 from googleapiclient import discovery
 from googleapiclient.errors import HttpError
 import google.auth
+import google.auth.transport.requests
 from six.moves import http_client
 
 from ybops.common.exceptions import YBOpsRuntimeError
@@ -41,6 +42,7 @@ STARTUP_SCRIPT_META_KEY = "startup-script"
 SERVER_TYPE_META_KEY = "server_type"
 SSH_KEYS_META_KEY = "ssh-keys"
 BLOCK_PROJECT_SSH_KEY = "block-project-ssh-keys"
+OS_LOGIN_META_KEY = "enable-oslogin"
 
 META_KEYS = [STARTUP_SCRIPT_META_KEY, SERVER_TYPE_META_KEY, SSH_KEYS_META_KEY]
 
@@ -150,6 +152,16 @@ class GcpMetadata():
     @staticmethod
     def network():
         return GcpMetadata._query_endpoint("instance/network-interfaces/0/network")
+
+    @staticmethod
+    def private_ip():
+        return GcpMetadata._query_endpoint("instance/network-interfaces/0/ip")
+
+    @staticmethod
+    def zone():
+        # Of the form projects/PROJECT_NUMBER/zones/ZONE.
+        zone = GcpMetadata._query_endpoint("instance/zone")
+        return zone.split("/")[-1] if zone else None
 
     @staticmethod
     def service_accounts():
@@ -572,9 +584,11 @@ class GoogleCloudAdmin():
 
         self.metadata = metadata
         self.waiter = Waiter(self.project, self.compute)
-        # Memoizes instance template name -> (boot disk key, data disk key), to avoid refetching
-        # the template for every disk we create during a single invocation.
+        # Memoize instance template name -> template and -> (boot disk key, data disk key), to
+        # avoid refetching the template for every disk we create during a single invocation.
+        self.templates = {}
         self.template_kms_keys = {}
+        self.oslogin = None
 
     def network(self, dest_vpc_id=None, host_vpc_id=None, per_region_meta=None,
                 create_new_vpc=False):
@@ -589,12 +603,17 @@ class GoogleCloudAdmin():
         network = GcpMetadata.network()
         shared_vpc_project = GcpMetadata.shared_vpc_project()
         project = GcpMetadata.project()
+        zone = GcpMetadata.zone()
         if network is None or project is None:
             raise YBOpsRuntimeError("Unable to auto-discover GCP provider information")
         return {
             "network": network.split("/")[-1],
             "shared_vpc_project": shared_vpc_project,
-            "project": project
+            "project": project,
+            "zone": zone,
+            "privateIp": GcpMetadata.private_ip(),
+            # A zone is its region plus a one-letter suffix, e.g. us-central1-a.
+            "region": zone.rsplit("-", 1)[0] if zone else None
         }
 
     def get_image(self, image, project=None):
@@ -610,6 +629,78 @@ class GoogleCloudAdmin():
         return self.compute.instanceTemplates().get(
             project=self.project, instanceTemplate=name).execute()
 
+    def _read_instance_template(self, template_name):
+        if template_name not in self.templates:
+            try:
+                self.templates[template_name] = self.get_instance_template(template_name)
+            except HttpError as e:
+                raise YBOpsRuntimeError("Failed to read instance template {}: {}".format(
+                    template_name, e))
+        return self.templates[template_name]
+
+    def get_template_os_login_metadata(self, template_name):
+        """Returns the template's enable-oslogin metadata item, or None if it does not set one.
+
+        instances().insert() replaces the template's metadata "items" list with ours, so the
+        template's enable-oslogin is dropped unless we copy it into the items we send.
+        """
+        if not template_name:
+            return None
+        items = self._read_instance_template(template_name).get(
+            "properties", {}).get("metadata", {}).get("items", [])
+        return next((item for item in items if item.get("key") == OS_LOGIN_META_KEY), None)
+
+    def is_os_login_enabled_by_template(self, template_name):
+        item = self.get_template_os_login_metadata(template_name)
+        return item is not None and str(item.get("value", "")).lower() == "true"
+
+    def _get_principal_email(self):
+        email = getattr(self.credentials, "service_account_email", None)
+        if email in (None, "default"):
+            # Compute Engine credentials only learn the attached service account on refresh.
+            self.credentials.refresh(google.auth.transport.requests.Request())
+            email = getattr(self.credentials, "service_account_email", None)
+        return None if email == "default" else email
+
+    def import_os_login_ssh_key(self, public_key):
+        """Adds public_key to the OS Login profile of the principal YBA authenticates as.
+
+        OS Login ignores the ssh-keys instance metadata, so this is what lets YBA SSH into nodes
+        that have OS Login enabled. Importing a key that is already on the profile is a no-op.
+        Returns the profile's POSIX username for this project, or None if the credentials have no
+        identifiable principal (e.g. user credentials), in which case the key must be imported
+        out of band.
+
+        The key is imported without an expiration and nothing removes it, so rotating or deleting
+        the access key does not revoke it: the old key keeps working on every OS Login VM where
+        the principal has login access, until removed with `gcloud compute os-login ssh-keys
+        remove`.
+        """
+        email = self._get_principal_email()
+        if not email:
+            logging.warning("[app] Cannot determine the principal of the GCP credentials; skipping "
+                            "OS Login SSH key import. Import the key manually and set the SSH "
+                            "user of the universe's Linux version (or the provider, if the "
+                            "Linux version does not set one) to the OS Login POSIX username.")
+            return None
+        if self.oslogin is None:
+            self.oslogin = discovery.build(
+                "oslogin", "v1", credentials=self.credentials, num_retries=3)
+        try:
+            response = self.oslogin.users().importSshPublicKey(
+                parent="users/{}".format(email), projectId=self.project,
+                body={"key": public_key}).execute()
+        except HttpError as e:
+            raise YBOpsRuntimeError(
+                "Failed to import SSH key into the OS Login profile of {}: {}".format(email, e))
+        accounts = response.get("loginProfile", {}).get("posixAccounts", [])
+        account = next((a for a in accounts if a.get("primary")), accounts[0] if accounts else None)
+        if account is None:
+            raise YBOpsRuntimeError("OS Login profile of {} has no POSIX account".format(email))
+        logging.info("[app] Imported SSH key into the OS Login profile of {} (POSIX user {})"
+                     .format(email, account.get("username")))
+        return account.get("username")
+
     def get_template_disk_kms_keys(self, template_name):
         """Returns the (boot disk, data disk) CMEK keys declared on an instance template.
 
@@ -623,11 +714,7 @@ class GoogleCloudAdmin():
             return (None, None)
         if template_name in self.template_kms_keys:
             return self.template_kms_keys[template_name]
-        try:
-            template = self.get_instance_template(template_name)
-        except HttpError as e:
-            raise YBOpsRuntimeError("Failed to read instance template {}: {}".format(
-                template_name, e))
+        template = self._read_instance_template(template_name)
         boot_key = None
         data_key = None
         for disk in template.get("properties", {}).get("disks", []):
@@ -828,10 +915,16 @@ class GoogleCloudAdmin():
             address = "ip-" + instance_name
             logging.info("[app] Deleting static ip {} attached to VM {}".format(
                 address, instance_name))
-            self.compute.addresses().delete(
-                project=self.project, region=region, address=address).execute()
-            logging.info("[app] Deleted static ip {} attached to VM {}".format(
-                address, instance_name))
+            try:
+                self.compute.addresses().delete(
+                    project=self.project, region=region, address=address).execute()
+                logging.info("[app] Deleted static ip {} attached to VM {}".format(
+                    address, instance_name))
+            except HttpError as e:
+                # A retry after a destroy that deleted the address but not the VM.
+                if e.resp.status != http_client.NOT_FOUND:
+                    raise
+                logging.info("[app] Static ip {} is already deleted".format(address))
         operation = self.compute.instances().delete(
             project=self.project, zone=zone, instance=instance_name).execute()
         self.waiter.wait(operation, zone=zone)
@@ -1135,6 +1228,10 @@ class GoogleCloudAdmin():
             }
         }
 
+        os_login_item = self.get_template_os_login_metadata(instance_template_to_read)
+        if os_login_item is not None:
+            body["metadata"]["items"].append(os_login_item)
+
         if capacity_reservation:
             logging.info(f'[app] Using capacity reservation: {capacity_reservation}')
             body["reservationAffinity"] = {
@@ -1273,6 +1370,98 @@ class GoogleCloudAdmin():
             instance=instance['name'],
             body={'fingerprint': metadata.get('fingerprint'), 'items': current_items}
         ).execute(), zone=args.zone)
+
+    def _get_instance_metadata(self, zone, instance_name):
+        return self.compute.instances().get(
+            project=self.project, zone=zone, instance=instance_name).execute().get("metadata", {})
+
+    def _set_instance_metadata(self, zone, instance_name, metadata, items):
+        # The fingerprint makes GCP reject the write if the metadata changed since it was read.
+        self.waiter.wait(self.compute.instances().setMetadata(
+            project=self.project,
+            zone=zone,
+            instance=instance_name,
+            body={"fingerprint": metadata.get("fingerprint"), "items": items}
+        ).execute(), zone=zone)
+
+    @staticmethod
+    def _is_os_login_enabled(items):
+        item = next((i for i in items if i.get("key") == OS_LOGIN_META_KEY), None)
+        return item is not None and str(item.get("value", "")).lower() == "true"
+
+    @staticmethod
+    def _ssh_key_entries(items):
+        """Returns the ssh-keys item (or None) and its (user, key type and data) entries."""
+        item = next((i for i in items if i.get("key") == SSH_KEYS_META_KEY), None)
+        entries = []
+        for line in (item.get("value") or "").splitlines() if item is not None else []:
+            user, sep, key = line.partition(":")
+            entries.append((user.strip(), key.split()[:2]) if sep else (None, None))
+        return item, entries
+
+    def add_metadata_ssh_key(self, zone, instance_name, public_key, ssh_user, old_public_key=None):
+        """Adds public_key to the instance's ssh-keys metadata during an access key rotation.
+
+        The guest agent installs ssh-keys onto every boot disk the instance gets, including a new
+        one from a VM image upgrade, so the metadata has to follow the rotation. The key is added
+        for each user that has old_public_key, or for ssh_user if none does.
+        """
+        metadata = self._get_instance_metadata(zone, instance_name)
+        items = metadata.get("items", [])
+        if self._is_os_login_enabled(items):
+            # OS Login ignores ssh-keys and only accepts keys on the OS Login profile.
+            self.import_os_login_ssh_key(public_key)
+            return
+
+        item, entries = self._ssh_key_entries(items)
+        old_key = old_public_key.split()[:2] if old_public_key else None
+        users = [u for u, k in entries if old_key and k == old_key]
+        if not users:
+            users = [ssh_user]
+        new_key = public_key.split()[:2]
+        lines = item["value"].splitlines() if item is not None and item.get("value") else []
+        added = []
+        for user in dict.fromkeys(users):
+            if (user, new_key) not in entries:
+                lines.append("{}:{} {}".format(user, " ".join(new_key), user))
+                added.append(user)
+        if not added:
+            logging.info("[app] ssh-keys of {} already has the key".format(instance_name))
+            return
+        if item is None:
+            items.append({"key": SSH_KEYS_META_KEY, "value": "\n".join(lines)})
+        else:
+            item["value"] = "\n".join(lines)
+        logging.info("[app] Adding the key for {} to ssh-keys of {}".format(
+            ", ".join(added), instance_name))
+        self._set_instance_metadata(zone, instance_name, metadata, items)
+
+    def remove_metadata_ssh_key(self, zone, instance_name, public_key):
+        """Removes every ssh-keys entry with public_key from the instance's metadata.
+
+        On a running instance the guest agent then removes the keys it installed for them.
+        """
+        metadata = self._get_instance_metadata(zone, instance_name)
+        items = metadata.get("items", [])
+        if self._is_os_login_enabled(items):
+            # The OS Login profile is shared by every instance the principal logs in to, and
+            # other universes may still use the old key.
+            logging.warning(
+                "[app] {} uses OS Login; the old key stays on the OS Login profile and still "
+                "logs in. Once no universe uses it, remove it with `gcloud compute os-login "
+                "ssh-keys remove --key <old public key>`".format(instance_name))
+            return
+
+        item, entries = self._ssh_key_entries(items)
+        old_key = public_key.split()[:2]
+        if item is None or not any(k == old_key for _, k in entries):
+            logging.info("[app] ssh-keys of {} does not have the old key".format(instance_name))
+            return
+        lines = [line for line, (_, k) in zip(item["value"].splitlines(), entries)
+                 if k != old_key]
+        item["value"] = "\n".join(lines)
+        logging.info("[app] Removing the old key from ssh-keys of {}".format(instance_name))
+        self._set_instance_metadata(zone, instance_name, metadata, items)
 
     def modify_tags(self, args, instance, tags_to_set_str, tags_to_remove_str):
         tags_to_set = json.loads(tags_to_set_str) if tags_to_set_str is not None else {}

@@ -38,6 +38,10 @@ struct LockData {
   TabletId status_tablet;
   MonoTime start_time;
   TransactionId background_transaction_id = TransactionId::Nil();
+  // Callers may treat the request as finished once this is invoked, e.g. TSLocalLockManager leaves
+  // its in-progress scope, after which Shutdown() can proceed. So after invoking it, including
+  // inline from Lock(), nothing in the lock manager may be accessed other than state that
+  // Shutdown() waits for.
   StdStatusCallback callback;
 
   std::string ToString() const {
@@ -117,10 +121,13 @@ class ObjectLockManager {
   void PopulateObjectLockWaiterBlockers(
       std::unordered_map<ObjectLockOwner, std::vector<TransactionId>>& blockers_by_owner);
 
+  void UpdateStatusTablet(TransactionId txn_id, const TabletId& status_tablet);
+
   size_t TEST_GrantedLocksSize();
   size_t TEST_WaitingLocksSize();
-  std::unordered_map<ObjectLockPrefix, LockState>
-      TEST_GetLockStateMapForTxn(const TransactionId& txn) const;
+  std::unordered_map<ObjectLockPrefix, LockState> TEST_GetLockStateMapForTxn(
+      TransactionId txn) const;
+  TabletId TEST_GetStatusTabletForTxn(TransactionId txn) const;
 
  private:
   std::unique_ptr<ObjectLockManagerImpl> impl_;

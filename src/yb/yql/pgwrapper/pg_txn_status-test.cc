@@ -28,6 +28,7 @@
 
 #include "yb/tserver/tserver_service.proxy.h"
 
+#include "yb/util/format.h"
 #include "yb/util/monotime.h"
 #include "yb/util/status_format.h"
 #include "yb/yql/pgwrapper/pg_locks_test_base.h"
@@ -61,7 +62,7 @@ class TransactionInfoValidator {
     std::sort(response_tablets.begin(), response_tablets.end());
 
     auto not_equal = [&]() {
-      return strings::Substitute(
+      return Format(
           "Tablets received for txn $0 differ from tablets expected. Received: $1 vs. expected: $2",
           data_.transaction_id(), VectorToString(response_tablets), VectorToString(tablets));
     };
@@ -309,6 +310,8 @@ TEST_F(PgCancelTxnTest, Simple) {
   ASSERT_NOK(s.conn.CommitTransaction());
 
   ASSERT_EQ(0, ASSERT_RESULT(cancel_session.FetchRow<int32_t>("SELECT v FROM foo where k=5")));
+  // The session whose COMMIT failed is still usable.
+  ASSERT_EQ(0, ASSERT_RESULT(s.conn.FetchRow<int32_t>("SELECT v FROM foo where k=5")));
 
   // Cancelling the same transaction again should return false
   ASSERT_FALSE(ASSERT_RESULT(cancel_session.FetchRow<bool>(

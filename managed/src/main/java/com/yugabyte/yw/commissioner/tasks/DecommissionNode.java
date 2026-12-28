@@ -85,6 +85,7 @@ public class DecommissionNode extends EditUniverseTaskBase {
       setToBeRemovedState(currentNode);
       configureTaskParams(universe, true /* moveMastersFirst */);
     }
+    createCheckUniverseKeyForAddedMasters(universe);
 
     // Check again after locking.
     runBasicChecks(getUniverse());
@@ -101,10 +102,11 @@ public class DecommissionNode extends EditUniverseTaskBase {
 
   @Override
   protected void freezeUniverseInTxn(Universe universe) {
-    super.freezeUniverseInTxn(universe);
+    // Set before the parent persists the task params, so that a retry resolves the same cluster.
     NodeDetails currentNode = universe.getNode(taskParams().nodeName);
     taskParams().azUuid = currentNode.azUuid;
     taskParams().placementUuid = currentNode.placementUuid;
+    super.freezeUniverseInTxn(universe);
   }
 
   @Override

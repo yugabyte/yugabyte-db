@@ -18,7 +18,6 @@ import com.yugabyte.yw.models.FileData;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.Region;
-import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -256,31 +255,31 @@ public class AccessKeyHandler {
     return newAccessKey;
   }
 
+  // A key file that is already gone must not block deleting the key. Its file_data row is deleted
+  // either way: on startup YBA writes every file_data row with no file on disk back to disk.
   public void deleteFile(String filePath) {
-    if (!new File(filePath).delete()) {
-      log.error("Failed to delete {}", filePath);
+    if (StringUtils.isBlank(filePath)) {
+      return;
+    }
+    try {
+      // Unlike File.exists(), this reports a permission error instead of treating the file as gone.
+      Files.deleteIfExists(Path.of(filePath));
+    } catch (IOException e) {
+      log.error("Failed to delete {}", filePath, e);
       throw new PlatformServiceException(
           BAD_REQUEST, String.format("Failed to delete %s", filePath));
     }
-    // Delete the key from file_data
     FileData.deleteFileFromDB(filePath);
   }
 
   public void delete(AccessKey accessKey) {
     KeyInfo keyInfo = accessKey.getKeyInfo();
 
-    // Delete the key from FS : publicKey, privateKey, vault_password, vaultFile
     try {
       deleteFile(keyInfo.publicKey);
       deleteFile(keyInfo.privateKey);
-      // Allow deletion of old files.
-      if (StringUtils.isNotBlank(keyInfo.vaultFile)) {
-        deleteFile(keyInfo.vaultFile);
-      }
-      // Allow deletion of old files.
-      if (StringUtils.isNotBlank(keyInfo.vaultPasswordFile)) {
-        deleteFile(keyInfo.vaultPasswordFile);
-      }
+      deleteFile(keyInfo.vaultFile);
+      deleteFile(keyInfo.vaultPasswordFile);
     } catch (Exception e) {
       log.error("Failed to delete access key with error: ", e);
       throw new PlatformServiceException(

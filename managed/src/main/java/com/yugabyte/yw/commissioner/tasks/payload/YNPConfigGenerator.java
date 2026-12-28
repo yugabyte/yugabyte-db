@@ -2,7 +2,6 @@
 
 package com.yugabyte.yw.commissioner.tasks.payload;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.commissioner.Common;
@@ -24,6 +23,7 @@ import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.NodeInstance;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.io.IOException;
@@ -100,7 +100,6 @@ public class YNPConfigGenerator {
   private final CloudQueryHelper queryHelper;
   private final ImageBundleUtil imageBundleUtil;
   private final FileHelperService fileHelperService;
-  private final ObjectMapper mapper;
 
   /** Generator input parameters. Some fields are optional. */
   @Builder(toBuilder = true)
@@ -139,7 +138,6 @@ public class YNPConfigGenerator {
     this.queryHelper = queryHelper;
     this.imageBundleUtil = imageBundleUtil;
     this.fileHelperService = fileHelperService;
-    this.mapper = new ObjectMapper();
   }
 
   private String getLogLevel() {
@@ -324,7 +322,7 @@ public class YNPConfigGenerator {
     // Set package path
     extraNode.put("package_path", params.getNodeAgentHome().resolve("thirdparty").toString());
     if (CollectionUtils.isNotEmpty(params.getProvider().getDetails().getNtpServers())) {
-      ArrayNode arrayNode = mapper.createArrayNode();
+      ArrayNode arrayNode = Util.OBJECT_MAPPER.createArrayNode();
       params.getProvider().getDetails().getNtpServers().forEach(s -> arrayNode.add(s));
       ynpNode.set("chrony_servers", arrayNode);
     }
@@ -425,7 +423,17 @@ public class YNPConfigGenerator {
   private void populateFromUniverse(ConfigParams params, ObjectNode rootNode) {
     Universe universe = Objects.requireNonNull(params.getUniverse());
     ObjectNode ynpNode = (ObjectNode) rootNode.get("ynp");
-    setCommunicationPorts(ynpNode, universe.getUniverseDetails().communicationPorts);
+    UniverseTaskParams.CommunicationPorts ports = universe.getUniverseDetails().communicationPorts;
+    if (params.getNodeDetails() != null) {
+      // The universe's saved ports are still the old ones while an Edit Universe that changes
+      // them is running (they are only persisted at the end of the task). The node carries the
+      // ports it is being provisioned with, and the node agent checks node_exporter on the node's
+      // port, so every port YNP configures or prechecks must come from the node.
+      ports =
+          UniverseTaskParams.CommunicationPorts.exportToCommunicationPorts(
+              new UniverseTaskParams.CommunicationPorts(), params.getNodeDetails());
+    }
+    setCommunicationPorts(ynpNode, ports);
     ynpNode.put("is_ybcontroller_disabled", !universe.getUniverseDetails().isEnableYbc());
     ynpNode.put(
         "is_configure_clockbound",
@@ -439,7 +447,7 @@ public class YNPConfigGenerator {
     if (enableEarlyoomFeature) {
       AdditionalServicesStateData data = universe.getUniverseDetails().additionalServicesStateData;
       if (data != null) {
-        ObjectNode earlyoomNode = mapper.createObjectNode();
+        ObjectNode earlyoomNode = Util.OBJECT_MAPPER.createObjectNode();
         if (data.isEarlyoomEnabled()) {
           earlyoomNode.put("earlyoom_enable", true);
           earlyoomNode.put(
@@ -458,10 +466,10 @@ public class YNPConfigGenerator {
    */
   public ObjectNode generateConfig(ConfigParams params) {
     // Create the required JSON nodes.
-    ObjectNode rootNode = mapper.createObjectNode();
-    ObjectNode ynpNode = mapper.createObjectNode();
-    ObjectNode extraNode = mapper.createObjectNode();
-    ObjectNode loggingNode = mapper.createObjectNode();
+    ObjectNode rootNode = Util.OBJECT_MAPPER.createObjectNode();
+    ObjectNode ynpNode = Util.OBJECT_MAPPER.createObjectNode();
+    ObjectNode extraNode = Util.OBJECT_MAPPER.createObjectNode();
+    ObjectNode loggingNode = Util.OBJECT_MAPPER.createObjectNode();
     // Field 'ynp' inserts key-value pairs inside 'ynp'section in the config.
     rootNode.set("ynp", ynpNode);
     // Field 'extra' inserts key-value pairs at the top-level in the config.
@@ -472,6 +480,10 @@ public class YNPConfigGenerator {
     ynpNode.put("is_install_node_agent", false);
     ynpNode.put("yb_user_id", "1994");
     ynpNode.put("is_yb_prebuilt_image", params.isYbPrebuiltImage());
+    // A FIPS enabled YBA only allows FIPS enabled universes, so a node checked without a universe
+    // (adding it to an on-prem provider) is held to the same requirement. Overridden by the
+    // universe's own flag below when there is one.
+    ynpNode.put("is_fips_enabled", confGetter.getStaticConf().getBoolean(CommonUtils.FIPS_ENABLED));
     // Propagate the YNP version check flag so the YNP (Go) code respects it uniformly when
     // comparing versions across all provisioning and precheck paths.
     extraNode.put(
@@ -529,7 +541,8 @@ public class YNPConfigGenerator {
       Path tmpConfigFilepath =
           fileHelperService.createTempFile(ynpNode.get("node_ip").asText() + "-", ".json");
       // Convert to JSON string
-      String jsonString = mapper.writerWithDefaultPrettyPrinter().writeValueAsString(rootNode);
+      String jsonString =
+          Util.OBJECT_MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(rootNode);
       // Log JSON for debugging
       log.debug("Generated JSON:\n{}", jsonString);
       // Write to file with proper truncation

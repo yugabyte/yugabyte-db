@@ -31,7 +31,7 @@ static inline int od_auth_frontend_cleartext(od_client_t *client)
 
 	/* wait for password response */
 	while (1) {
-		msg = od_read(&client->io, UINT32_MAX);
+		msg = yb_od_read_auth(&client->io, UINT32_MAX);
 		if (msg == NULL) {
 			od_error(&instance->logger, "auth", client, NULL,
 				 "read error: %s", od_io_error(&client->io));
@@ -201,7 +201,7 @@ static inline int od_auth_frontend_md5(od_client_t *client)
 
 	/* wait for password response */
 	while (1) {
-		msg = od_read(&client->io, UINT32_MAX);
+		msg = yb_od_read_auth(&client->io, UINT32_MAX);
 		if (msg == NULL) {
 			od_error(&instance->logger, "auth", client, NULL,
 				 "read error: %s", od_io_error(&client->io));
@@ -353,7 +353,7 @@ static inline int od_auth_frontend_scram_sha_256(od_client_t *client)
 
 	/* wait for SASLInitialResponse */
 	while (1) {
-		msg = od_read(&client->io, UINT32_MAX);
+		msg = yb_od_read_auth(&client->io, UINT32_MAX);
 		if (msg == NULL) {
 			od_error(&instance->logger, "auth", client, NULL,
 				 "read error: %s", od_io_error(&client->io));
@@ -506,7 +506,7 @@ static inline int od_auth_frontend_scram_sha_256(od_client_t *client)
 	while (1) {
 		// TODO: here's infinite wait, need to replace it with
 		// client_login_timeout
-		msg = od_read(&client->io, UINT32_MAX);
+		msg = yb_od_read_auth(&client->io, UINT32_MAX);
 		if (msg == NULL) {
 			od_error(&instance->logger, "auth", client, NULL,
 				 "read error: %s", od_io_error(&client->io));
@@ -541,7 +541,7 @@ static inline int od_auth_frontend_scram_sha_256(od_client_t *client)
 
 	char *final_nonce;
 	size_t final_nonce_size;
-	char *client_proof;
+	uint8_t *client_proof;
 	rc = od_scram_read_client_final_message(&scram_state, auth_data,
 						auth_data_size, &final_nonce,
 						&final_nonce_size,
@@ -956,7 +956,7 @@ static inline int od_auth_backend_sasl_continue(od_server_t *server,
 	if (client != NULL && client->password.password != NULL) {
 		od_error(
 			&instance->logger, "auth", NULL, server,
-			"cannot authenticate with SCRAM secret from auth_query",
+			"cannot authenticate with SCRAM secret from auth_query (db %s, user %s)",
 			route->rule->db_name, route->rule->user_name);
 
 		return -1;
@@ -1047,24 +1047,22 @@ static inline int yb_od_relay_client_to_auth_server(od_server_t *server,
 	kiwi_fe_type_t type;
 	machine_msg_t *msg = NULL;
 
-	const int login_timeout_ms = client->config_listen->client_login_timeout;
-
-	uint64_t start_ts = machine_time_us();
 	while (true) {
-		msg = od_read(&client->io, login_timeout_ms);
+		msg = yb_od_read_auth(&client->io,
+				      yb_od_client_login_time_left_ms(client));
 
 		/*
 		 * YB: Unconditionally exit if the client has not given a relevant
-		 * (KIWI_FE_PASSWORD_MESSAGE) response within the timeout. This avoids a
-		 * malicious client keeping the connection open by sending irrelevant
-		 * packets.
+		 * (KIWI_FE_PASSWORD_MESSAGE) response within the login timeout. This
+		 * avoids a malicious client keeping the connection open by sending
+		 * irrelevant packets.
 		 */
-		uint64_t now_ts = machine_time_us();
-		if (now_ts - start_ts > login_timeout_ms * ((uint64_t)1000)) {
+		if (yb_od_client_login_timed_out(client, msg)) {
 			od_error(
 				&instance->logger, context, client, server,
-				"Timeout during auth packet read from client (%"PRIu64" ms). Closing connection",
-				(now_ts - start_ts) / 1000);
+				"Timeout during auth packet read from client (login time %"PRIu64" ms, limit %"PRIu32" ms). Closing connection",
+				yb_od_client_login_elapsed_ms(client),
+				client->config_listen->client_login_timeout);
 
 			if (msg != NULL)
 				machine_msg_free(msg);

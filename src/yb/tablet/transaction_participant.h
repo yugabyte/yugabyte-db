@@ -28,6 +28,8 @@
 #include "yb/common/opid.pb.h"
 #include "yb/common/transaction.h"
 
+#include "yb/consensus/consensus_fwd.h"
+
 #include "yb/docdb/docdb_fwd.h"
 #include "yb/docdb/storage_set.h"
 
@@ -75,7 +77,14 @@ struct TransactionApplyData {
   HybridTime log_ht = {};
   bool sealed = false;
   TabletId status_tablet = {};
+
+  // Positional, see docdb::StorageSet, so a set other than All() is valid only for the first batch
+  // of the apply. The later ones carry resume_states.
   docdb::StorageSet apply_to_storages = docdb::StorageSet::All();
+
+  // When set, the storages the apply goes to and where each of them starts, instead of
+  // apply_to_storages.
+  docdb::ApplyResumeStatesPtr resume_states = nullptr;
 
   // Owned by running transaction if non-null.
   const docdb::ApplyTransactionState* apply_state = nullptr;
@@ -108,6 +117,7 @@ struct TransactionalBatchData {
 class FastModeTransactionScope;
 
 YB_STRONGLY_TYPED_BOOL(OnlyAbortTxnsNotUsingTableLocks);
+YB_STRONGLY_TYPED_BOOL(WaitForApply);
 
 // TransactionParticipant manages running transactions, i.e. transactions that have intents in
 // appropriate tablet. Since this class manages transactions of tablet there is separate class
@@ -149,6 +159,8 @@ class TransactionParticipant : public TransactionStatusManager {
   HybridTime LocalCommitTime(const TransactionId& id) override;
 
   std::optional<TransactionLocalState> LocalTxnData(const TransactionId& id) override;
+
+  void FilterUncleanableTxns(TransactionIdSet& ids) override;
 
   void RequestStatusAt(const StatusRequest& request) override;
 
@@ -207,9 +219,26 @@ class TransactionParticipant : public TransactionStatusManager {
 
   // Resolve all transactions that were committed or aborted at resolve_at.
   // After this function returns with success:
-  // - All intents of committed transactions will have been applied.
+  // - All committed transactions have local commit time, i.e. their APPLY records are applied.
+  //   With wait_for_apply, their intents are also written to regular DB.
   // - No transactions can be committed with commit time <= resolve_at from that point on..
-  Status ResolveIntents(HybridTime resolve_at, CoarseTimePoint deadline);
+  Status ResolveIntents(
+      HybridTime resolve_at, CoarseTimePoint deadline, WaitForApply wait_for_apply);
+
+  // Returns non-null if WaitForPendingApplies(commit_ht) could wait: transactions are still being
+  // loaded, or one with local commit time <= commit_ht is still writing its intents to regular DB.
+  // Called for a snapshot operation after the operations preceding it are applied, and gets the
+  // result of the previous call for it.
+  consensus::PostponedApplyPtr PostponeForPendingApplies(
+      HybridTime commit_ht, consensus::PostponedApplyPtr postponed);
+
+  // Waits until transactions with local commit time <= commit_ht have all their intents written to
+  // regular DB. During bootstrap, when apply tasks do not run yet, writes them on the calling
+  // thread. Fails if transactions could not be loaded or shutdown has started.
+  // Called by a Raft apply under ReplicaState's lock, or during bootstrap, so shutdown waits for
+  // it, and tasks on the participant strand must not block on that apply, e.g. by taking the lock
+  // or waiting for safe time.
+  Status WaitForPendingApplies(HybridTime commit_ht);
 
   // Attempts to abort all transactions that started prior to cutoff time.
   // Waits until deadline, for txns to abort. If not, it returns a TimedOut.
@@ -220,10 +249,6 @@ class TransactionParticipant : public TransactionStatusManager {
       CoarseTimePoint deadline, TransactionId* exclude_txn_id = nullptr);
 
   void IgnoreAllTransactionsStartedBefore(HybridTime limit);
-
-  // Update transaction metadata to change the status tablet for the given transaction.
-  Status UpdateTransactionPromoting(
-      const TransactionId& transaction_id, const TabletId& new_status_tablet);
 
   std::string DumpTransactions() const;
 
@@ -248,6 +273,9 @@ class TransactionParticipant : public TransactionStatusManager {
   void RecordConflictResolutionScanLatency(MonoDelta latency) override;
 
   size_t GetNumRunningTransactions() const;
+
+  // Whether the transactions in the intents DB were loaded after start.
+  bool AllTransactionsLoaded() const;
 
   void SetMinReplayTxnFirstWriteTimeUpdateCallback(std::function<void(HybridTime)> callback);
 

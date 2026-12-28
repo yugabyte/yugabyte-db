@@ -29,7 +29,9 @@
 #include <arpa/inet.h>
 
 #include "access/hash.h"
+#include "access/htup_details.h"
 #include "common/ip.h"
+#include "common/pg_yb_common.h"
 #include "executor/executor.h"
 #include "funcapi.h"
 #include "libpq/libpq-be.h"
@@ -53,6 +55,7 @@
 #include "utils/guc.h"
 #include "utils/timestamp.h"
 #include "utils/uuid.h"
+#include "utils/wait_event.h"
 #include "yb/yql/pggate/util/ybc_util.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
 #include "yb/yql/pggate/ybc_pggate.h"
@@ -169,6 +172,16 @@ ShouldResolvePlanId(void)
 		(yb_qpm_configuration.track == YB_QPM_TRACK_TOP && nested_level == 0);
 }
 
+/* Shared memory callbacks */
+static void YbAshShmemRequest(void *arg);
+static void YbAshShmemInit(void *arg);
+static Size YbAshShmemSize(void);
+
+const ShmemCallbacks YbAshShmemCallbacks = {
+	.request_fn = YbAshShmemRequest,
+	.init_fn = YbAshShmemInit,
+};
+
 static void YbAshInstallHooks(void);
 static int	yb_ash_cb_max_entries(void);
 static void YbAshSetQueryPlanPair(YbcAshQueryPlanPair qp_pair);
@@ -185,7 +198,7 @@ static YbcAshQueryPlanPair YbAshQueryPlanPairStackPop(YbcAshQueryPlanPair expect
 static void yb_ash_ExecutorStart(QueryDesc *queryDesc, int eflags);
 static void yb_ash_ExecutorRun(QueryDesc *queryDesc,
 							   ScanDirection direction,
-							   uint64 count, bool execute_once);
+							   uint64 count);
 static void yb_ash_ExecutorFinish(QueryDesc *queryDesc);
 static void yb_ash_ExecutorEnd(QueryDesc *queryDesc);
 static void yb_ash_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
@@ -194,12 +207,12 @@ static void yb_ash_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 								  QueryEnvironment *queryEnv, DestReceiver *dest,
 								  QueryCompletion *qc);
 static void yb_ash_post_parse_analyze(ParseState *pstate, Query *query,
-									  JumbleState *jstate);
+									  const JumbleState *jstate);
 
-static void YbAshMaybeReplaceSample(PGPROC *proc, int num_procs, TimestampTz sample_time,
+static void YbAshMaybeReplaceSample(PGPROC *proc, const YbcWaitEventInfo *info, TimestampTz sample_time,
 									int samples_considered);
 static YbcWaitEventInfo YbGetWaitEventInfo(const PGPROC *proc);
-static void copy_pgproc_sample_fields(PGPROC *proc, int index);
+static void copy_pgproc_sample_fields(PGPROC *proc, const YbcWaitEventInfo *info, int index);
 static void copy_non_pgproc_sample_fields(TimestampTz sample_time, int index);
 static void YbAshIncrementCircularBufferIndex(void);
 static YbcAshSample *YbAshGetNextCircularBufferSlot(void);
@@ -358,7 +371,7 @@ YbAshQueryPlanPairStackPop(YbcAshQueryPlanPair expected_qp_pair)
  * YbAshShmemSize
  *		Compute space needed for ASH-related shared memory
  */
-Size
+static Size
 YbAshShmemSize(void)
 {
 	Size		size;
@@ -371,25 +384,35 @@ YbAshShmemSize(void)
 }
 
 /*
- * YbAshShmemInit
- *		Allocate and initialize ASH-related shared memory
+ * YbAshShmemRequest
+ *		Request ASH-related shared memory
  */
-void
-YbAshShmemInit(void)
+static void
+YbAshShmemRequest(void *arg)
 {
-	bool		found = false;
+	if (!YBIsEnabledInPostgresEnvVar() || !yb_enable_ash)
+		return;
 
-	yb_ash = ShmemInitStruct("yb_ash_circular_buffer",
-							 YbAshShmemSize(),
-							 &found);
+	ShmemRequestStruct(.name = "yb_ash_circular_buffer",
+					   .size = YbAshShmemSize(),
+					   .ptr = (void **) &yb_ash);
+}
 
-	if (!found)
-	{
-		LWLockInitialize(&yb_ash->lock, LWTRANCHE_YB_ASH_CIRCULAR_BUFFER);
-		yb_ash->index = 0;
-		yb_ash->max_entries = yb_ash_cb_max_entries();
-		MemSet(yb_ash->circular_buffer, 0, yb_ash->max_entries * sizeof(YbcAshSample));
-	}
+/*
+ * YbAshShmemInit
+ *		Initialize ASH-related shared memory
+ */
+static void
+YbAshShmemInit(void *arg)
+{
+	if (!YBIsEnabledInPostgresEnvVar() || !yb_enable_ash)
+		return;
+
+	Assert(yb_ash != NULL);
+
+	LWLockInitialize(&yb_ash->lock, LWTRANCHE_YB_ASH_CIRCULAR_BUFFER);
+	yb_ash->index = 0;
+	yb_ash->max_entries = yb_ash_cb_max_entries();
 }
 
 static YbcAshQueryPlanPair
@@ -423,7 +446,8 @@ ybAshGetQpPair(QueryDesc *queryDesc)
  * catalog reads are correctly attributed in all code paths.
  */
 static void
-yb_ash_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate)
+yb_ash_post_parse_analyze(ParseState *pstate, Query *query,
+						  const JumbleState *jstate)
 {
 	if (prev_post_parse_analyze_hook)
 		prev_post_parse_analyze_hook(pstate, query, jstate);
@@ -475,8 +499,7 @@ yb_ash_ExecutorStart(QueryDesc *queryDesc, int eflags)
 }
 
 static void
-yb_ash_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count,
-				   bool execute_once)
+yb_ash_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 {
 	YbcAshQueryPlanPair qp_pair = {YB_ASH_INVALID_QUERY_ID, YB_ASH_DEFAULT_PLAN_ID};
 
@@ -487,9 +510,9 @@ yb_ash_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count,
 	PG_TRY();
 	{
 		if (prev_ExecutorRun)
-			prev_ExecutorRun(queryDesc, direction, count, execute_once);
+			prev_ExecutorRun(queryDesc, direction, count);
 		else
-			standard_ExecutorRun(queryDesc, direction, count, execute_once);
+			standard_ExecutorRun(queryDesc, direction, count);
 		--nested_level;
 	}
 	PG_CATCH();
@@ -639,7 +662,7 @@ YbAshGetConstQueryId()
 
 	if (am_walsender)
 		type = QUERY_ID_TYPE_WALSENDER;
-	else if (IsBackgroundWorker)
+	else if (AmBackgroundWorkerProcess())
 		type = QUERY_ID_TYPE_BACKGROUND_WORKER;
 
 	return YBCGetConstQueryId(type);
@@ -847,12 +870,9 @@ YbAshSetOneTimeMetadata()
 	MemSet(MyProc->yb_ash_metadata.client_addr, 0, 16);
 	MyProc->yb_ash_metadata.client_port = 0;
 
-	/* Background workers and bootstrap processing may have null MyProcPort */
+	/* Non-client backends have NULL MyProcPort */
 	if (MyProcPort == NULL)
-	{
-		Assert(MyProc->isBackgroundWorker == true);
 		return;
-	}
 
 	MyProc->yb_ash_metadata.addr_family = MyProcPort->raddr.addr.ss_family;
 
@@ -1005,7 +1025,7 @@ YbAshMain(Datum main_arg)
 		if (rc & WL_POSTMASTER_DEATH)
 			proc_exit(1);
 
-		HandleMainLoopInterrupts();
+		ProcessMainLoopInterrupts();
 
 		if (yb_enable_ash && yb_ash_sample_size > 0)
 		{
@@ -1038,7 +1058,7 @@ YbAshIncrementCircularBufferIndex(void)
 }
 
 static void
-YbAshMaybeReplaceSample(PGPROC *proc, int num_procs, TimestampTz sample_time,
+YbAshMaybeReplaceSample(PGPROC *proc, const YbcWaitEventInfo *info, TimestampTz sample_time,
 						int samples_considered)
 {
 	int			random_index;
@@ -1058,23 +1078,32 @@ YbAshMaybeReplaceSample(PGPROC *proc, int num_procs, TimestampTz sample_time,
 	if (replace_index < 0)
 		replace_index += yb_ash->max_entries;
 
-	YbAshStoreSample(proc, num_procs, sample_time, replace_index);
+	YbAshStoreSample(proc, info, sample_time, replace_index);
 }
 
 void
 YbAshMaybeIncludeSample(PGPROC *proc, int num_procs, TimestampTz sample_time,
 						int *samples_considered)
 {
+	/*
+	 * Read the wait event once: the backend may have entered an idle wait
+	 * after the caller's idle check.
+	 */
+	YbcWaitEventInfo info = YbGetWaitEventInfo(proc);
+
+	if (YbIsIdleWaitEvent(info.wait_event))
+		return;
+
 	if (++(*samples_considered) <= yb_ash_sample_size)
-		YbAshStoreSample(proc, num_procs, sample_time, yb_ash->index);
+		YbAshStoreSample(proc, &info, sample_time, yb_ash->index);
 	else
-		YbAshMaybeReplaceSample(proc, num_procs, sample_time, *samples_considered);
+		YbAshMaybeReplaceSample(proc, &info, sample_time, *samples_considered);
 }
 
 void
-YbAshStoreSample(PGPROC *proc, int num_procs, TimestampTz sample_time, int index)
+YbAshStoreSample(PGPROC *proc, const YbcWaitEventInfo *info, TimestampTz sample_time, int index)
 {
-	copy_pgproc_sample_fields(proc, index);
+	copy_pgproc_sample_fields(proc, info, index);
 	copy_non_pgproc_sample_fields(sample_time, index);
 	YbAshIncrementCircularBufferIndex();
 }
@@ -1120,7 +1149,7 @@ YbGetWaitEventInfo(const PGPROC *proc)
 }
 
 static void
-copy_pgproc_sample_fields(PGPROC *proc, int index)
+copy_pgproc_sample_fields(PGPROC *proc, const YbcWaitEventInfo *info, int index)
 {
 	YbcAshSample *cb_sample = &yb_ash->circular_buffer[index];
 
@@ -1128,11 +1157,9 @@ copy_pgproc_sample_fields(PGPROC *proc, int index)
 	memcpy(&cb_sample->metadata, &proc->yb_ash_metadata, sizeof(YbcAshMetadata));
 	LWLockRelease(&proc->yb_ash_metadata_lock);
 
-	YbcWaitEventInfo info = YbGetWaitEventInfo(proc);
-
-	cb_sample->encoded_wait_event_code = info.wait_event;
-	if (info.aux != 0)
-		snprintf(cb_sample->aux_info, sizeof(cb_sample->aux_info), "%u", info.aux);
+	cb_sample->encoded_wait_event_code = info->wait_event;
+	if (info->aux != 0)
+		snprintf(cb_sample->aux_info, sizeof(cb_sample->aux_info), "%u", info->aux);
 	else
 		cb_sample->aux_info[0] = '\0';
 }
@@ -1248,6 +1275,13 @@ GetAshIndexesFromInput(FunctionCallInfo fcinfo, int *start_idx, int *end_idx)
 							   timestamptz_to_str(start_time),
 							   timestamptz_to_str(end_time))));
 		}
+
+		/*
+		 * Every sample is after 2000-01-01, where TimestampTz is 0. Return
+		 * here, as an end_time of 0 means "not given" from here on.
+		 */
+		if (!is_end_time_null && end_time <= 0)
+			return;
 	}
 
 	/*
@@ -1561,21 +1595,29 @@ GetAshRangeIndexes(TimestampTz start_time, TimestampTz end_time,
 	TimestampTz buffer_min_time = cb[min_time_index].sample_time;
 	TimestampTz buffer_max_time = cb[max_time_index].sample_time;
 	TimestampTz buffer_first_entry_time = cb[0].sample_time;
+	TimestampTz buffer_last_entry_time = cb[max_entries - 1].sample_time;
 
 	/* Time range is not there in the buffer */
 	if ((start_time > 0 && start_time > buffer_max_time) ||
 		(end_time > 0 && end_time < buffer_min_time))
 		return;
 
+	/*
+	 * A time after the last slot but before slot 0, in the gap where the
+	 * buffer wraps, has no match in the older half. It maps to slot 0.
+	 */
+
 	/* Find the start_index, if not already set */
 	if (*start_index == -1)
 	{
 		if (start_time <= buffer_min_time)
 			*start_index = min_time_index;
-		else if (start_time < buffer_first_entry_time)
+		else if (start_time <= buffer_last_entry_time)
 			*start_index = BinarySearchAshIndex(start_time, index,
 												max_entries - 1,
 												true /* is_lower_bound */ );
+		else if (start_time < buffer_first_entry_time)
+			*start_index = 0;
 		else
 			*start_index = BinarySearchAshIndex(start_time, 0, max_time_index,
 												true /* is_lower_bound */ );
@@ -1586,9 +1628,11 @@ GetAshRangeIndexes(TimestampTz start_time, TimestampTz end_time,
 	{
 		if (end_time > buffer_max_time)
 			*end_index = max_time_index + 1;
-		else if (end_time < buffer_first_entry_time)
+		else if (end_time <= buffer_last_entry_time)
 			*end_index = BinarySearchAshIndex(end_time, index, max_entries - 1,
 											  is_end_time_exclusive);
+		else if (end_time < buffer_first_entry_time)
+			*end_index = 0;
 		else
 			*end_index = BinarySearchAshIndex(end_time, 0, max_time_index,
 											  is_end_time_exclusive);
@@ -1600,4 +1644,12 @@ GetAshRangeIndexes(TimestampTz start_time, TimestampTz end_time,
 
 	Assert(*start_index >= 0 && *start_index < max_entries);
 	Assert(*end_index >= 0 && *end_index < max_entries);
+
+	/*
+	 * Equal indexes mean either the whole wrapped buffer or no samples. With
+	 * an end time, there are none when that slot is not before end_time.
+	 */
+	if (end_time > 0 && *start_index == *end_index &&
+		cb[*start_index].sample_time >= end_time)
+		*start_index = *end_index = -1;
 }

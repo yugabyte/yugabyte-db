@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <future>
 #include <memory>
 #include <optional>
@@ -29,6 +30,7 @@
 #include "yb/util/condition_variable.h"
 #include "yb/util/mutex.h"
 #include "yb/util/status_fwd.h"
+#include "yb/util/tostring.h"
 
 namespace yb {
 
@@ -43,6 +45,7 @@ class CreateTableRequestPB;
 
 namespace cdc {
 static const char* const kCdcStateTableName = "cdc_state";
+static const char* const kCDCSDKVWALInstanceId = "vwal_instance_id";
 
 YB_STRONGLY_TYPED_BOOL(SetActiveTimeToCurrent);
 
@@ -100,6 +103,8 @@ struct CDCStateTableEntry {
   std::optional<uint32_t> start_hash_range;
   std::optional<uint32_t> end_hash_range;
   std::optional<uint64_t> active_pid;
+  // Instance id of the VirtualWAL that set active_pid.
+  std::optional<std::string> vwal_instance_id;
 
   std::string ToString() const;
 };
@@ -147,6 +152,14 @@ class ShutDownState {
 // uses the YBClient and YBSession to access the table.
 class CDCStateTable {
  public:
+  // Write condition on an entry of the data map column: data[key] = value.
+  struct DataEntryCondition {
+    std::string key;
+    std::string value;
+
+    std::string ToString() const { return YB_STRUCT_TO_STRING(key, value); }
+  };
+
   explicit CDCStateTable(std::shared_future<client::YBClient*> client_future);
 
   static const std::string& GetNamespaceName();
@@ -162,6 +175,11 @@ class CDCStateTable {
   Status UpsertEntries(
       const std::vector<CDCStateTableEntry>& entries, const bool replace_full_map = false,
       const std::vector<std::string>& keys_to_delete = {}) EXCLUDES(mutex_);
+  // Updates each entry only if its stored data map satisfies all the conditions. If it doesn't,
+  // the entry is left unchanged and the call still returns OK.
+  Status UpdateEntriesIfDataEntriesEqual(
+      const std::vector<CDCStateTableEntry>& entries,
+      const std::vector<DataEntryCondition>& data_entry_conditions) EXCLUDES(mutex_);
   Status DeleteEntries(const std::vector<CDCStateTableKey>& entry_keys) EXCLUDES(mutex_);
 
   Result<CDCStateTableRange> GetTableRange(
@@ -169,6 +187,10 @@ class CDCStateTable {
   // Returns early if the CDC state table doesn't exist.
   Result<CDCStateTableRange> GetTableRangeAsync(
       CDCStateTableEntrySelector&& field_filter, Status* iteration_status) EXCLUDES(mutex_);
+
+  // Returns whether the CDC state table exists. Unlike GetTableRange, doesn't wait for the table to
+  // be created or take mutex_, which GetTable() holds exclusively while waiting.
+  Result<bool> TableExists();
 
   // Get a single row from the table. If the row is not found, returns an nullopt.
   Result<std::optional<CDCStateTableEntry>> TryFetchEntry(
@@ -185,23 +207,29 @@ class CDCStateTable {
   Status WaitForCreateTableToFinishWithoutCache();
   Result<std::shared_ptr<client::TableHandle>> GetTable() EXCLUDES(mutex_);
   Result<std::shared_ptr<client::TableHandle>> OpenTable();
+
+  // The write is applied only if condition_op and all data_entry_conditions hold.
   template <class CDCEntry>
   Status WriteEntriesAsync(
       const std::vector<CDCEntry>& entries, QLWriteRequestPB::QLStmtType statement_type,
       StdStatusCallback callback, QLOperator condition_op = QL_OP_NOOP,
-      const bool replace_full_map = false, const std::vector<std::string>& keys_to_delete = {})
+      const bool replace_full_map = false, const std::vector<std::string>& keys_to_delete = {},
+      const std::vector<DataEntryCondition>& data_entry_conditions = {})
       EXCLUDES(mutex_);
 
   template <class CDCEntry>
   Status WriteEntries(
       const std::vector<CDCEntry>& entries, QLWriteRequestPB::QLStmtType statement_type,
       QLOperator condition_op = QL_OP_NOOP, const bool replace_full_map = false,
-      const std::vector<std::string>& keys_to_delete = {}) EXCLUDES(mutex_);
+      const std::vector<std::string>& keys_to_delete = {},
+      const std::vector<DataEntryCondition>& data_entry_conditions = {})
+      EXCLUDES(mutex_);
 
   std::shared_mutex mutex_;
   std::shared_future<client::YBClient*> client_future_;
 
   std::shared_ptr<client::TableHandle> cdc_table_ GUARDED_BY(mutex_);
+  std::atomic<bool> table_opened_{false};
   bool created_ GUARDED_BY(mutex_) = false;
   std::shared_ptr<ShutDownState> shutdown_;
 };

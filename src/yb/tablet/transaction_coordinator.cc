@@ -25,6 +25,8 @@
 #include <boost/multi_index/ordered_index.hpp>
 #include <boost/multi_index_container.hpp>
 
+#include "yb/ash/wait_state.h"
+
 #include "yb/client/client.h"
 #include "yb/client/transaction_rpc.h"
 
@@ -129,6 +131,16 @@ DEFINE_test_flag(bool, skip_returning_old_transactions, false,
                  "When set, the coordinator returns an empty response to all GetOldTransactions "
                  "requests.");
 
+DEFINE_test_flag(uint64, commit_time_override_ht, 0,
+                 "When set, transactions listed in TEST_commit_time_override_txn_ids commit at "
+                 "this hybrid time instead of the hybrid time of their commit record. Lets a test "
+                 "make different transactions commit at the same time. The caller must pick a "
+                 "time after the transactions wrote all their intents and before they commit.");
+
+DEFINE_test_flag(string, commit_time_override_txn_ids, "",
+                 "Comma separated ids of the transactions that TEST_commit_time_override_ht "
+                 "applies to.");
+
 DECLARE_bool(enable_wait_queues);
 DECLARE_bool(disable_deadlock_detection);
 DECLARE_int32(rpc_workers_limit);
@@ -156,6 +168,7 @@ struct NotifyApplyingData {
   SubtxnSetPB aborted;
   HybridTime commit_time;
   bool sealed;
+  ash::WaitStateInfoPtr wait_state;
   uint32_t xrepl_origin_id = 0;
   // Only for external/xcluster transactions. How long to wait before retrying a failed apply
   // transaction.
@@ -421,7 +434,11 @@ class TransactionState {
 
     replicating_ = nullptr;
 
-    // We are not leader, so could abort all queued requests.
+    // Replication of this transaction's update failed (e.g., this peer lost leadership, the Raft
+    // append failed, or a leader-side check refused it); the transaction itself is not aborted and
+    // keeps its status.  Fail the requests queued behind the update: the client can resend a
+    // refused COMMITTED update, and an ABORTED update dropped here is redone when the transaction
+    // expires.
     ClearRequests(STATUS(Aborted, "Replication failed"));
   }
 
@@ -468,6 +485,10 @@ class TransactionState {
 
   const std::shared_ptr<const SubtxnSetAndPB>& GetAbortedSubtxnInfo() const {
     return aborted_subtxn_info_;
+  }
+
+  void SetCommitWaitState(ash::WaitStateInfoPtr wait_state) {
+    commit_wait_state_ = std::move(wait_state);
   }
 
   Result<TransactionStatusResult> GetStatus(
@@ -606,6 +627,7 @@ class TransactionState {
                  .aborted = GetAbortedSubtxnInfo()->pb(),
                  .commit_time = commit_time_,
                  .sealed = status_ == TransactionStatus::SEALED,
+                 .wait_state = commit_wait_state_,
                  .xrepl_origin_id = xrepl_origin_id_});
           }
         }
@@ -776,6 +798,16 @@ class TransactionState {
             TryAgain, "Heartbeat with inactive pg_session_req_version",
             AdvisoryLocksError(*pg_session_req_version_));
       }
+      // A transaction of a blocked database is aborted here, so its locks release and its waiters
+      // fail at once; the client's own cleanup on the refused heartbeat does not abort it at the
+      // coordinator.
+      if (status.ok() && state.has_origination_info()) {
+        status = context_.coordinator_context().CheckTransactionMayContinue(
+            state.origination_info());
+        if (!status.ok()) {
+          Abort();
+        }
+      }
       // When session level txns are involved in a deadlock due to cyclic advisory lock request
       // dependencies, the detector sends an update transaction request with PENDING status but
       // deadlock status set. In such cases, don't update meta information like first_touch_ etc.
@@ -934,6 +966,18 @@ class TransactionState {
     return Status::OK();
   }
 
+  void MaybeOverrideCommitTimeForTest() {
+    if (PREDICT_TRUE(FLAGS_TEST_commit_time_override_ht == 0)) {
+      return;
+    }
+    const auto txn_ids = Format(",$0,", FLAGS_TEST_commit_time_override_txn_ids);
+    if (txn_ids.find(Format(",$0,", id_)) == std::string::npos) {
+      return;
+    }
+    commit_time_ = HybridTime(FLAGS_TEST_commit_time_override_ht);
+    LOG_WITH_PREFIX(INFO) << "Overriding commit time to " << commit_time_ << " for test";
+  }
+
   Status CommittedReplicationFinished(const TransactionCoordinator::ReplicatedData& data) {
     if (status_ != TransactionStatus::PENDING) {
       auto status = STATUS_FORMAT(
@@ -948,6 +992,7 @@ class TransactionState {
 
     last_touch_ = data.hybrid_time;
     commit_time_ = data.hybrid_time;
+    MaybeOverrideCommitTimeForTest();
     first_entry_raft_index_ = data.op_id.index;
     RETURN_NOT_OK(UpdateAbortedSubtxnSetAndPB(data.state.aborted()));
 
@@ -1038,6 +1083,7 @@ class TransactionState {
             .aborted = GetAbortedSubtxnInfo()->pb(),
             .commit_time = commit_time_,
             .sealed = status_ == TransactionStatus::SEALED,
+            .wait_state = commit_wait_state_,
             .xrepl_origin_id = xrepl_origin_id_,
         });
       }
@@ -1105,6 +1151,8 @@ class TransactionState {
   size_t tablets_with_not_applied_intents_ = 0;
   // Don't resend applying until this time.
   MonoTime resend_applying_time_;
+  // Carries the replicated ASH metadata of the commit, for APPLYING sends.
+  ash::WaitStateInfoPtr commit_wait_state_;
   int64_t first_entry_raft_index_ = std::numeric_limits<int64_t>::max();
 
   // Metadata tracking aborted subtransaction IDs in this transaction.
@@ -1466,6 +1514,14 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
       return std::move(id.status());
     }
 
+    ash::WaitStateInfoPtr commit_wait_state;
+    if (data.state.has_ash_metadata()) {
+      commit_wait_state = ash::WaitStateInfo::CreateIfAshIsEnabled<ash::WaitStateInfo>();
+      if (commit_wait_state) {
+        commit_wait_state->UpdateMetadataFromPB(data.state.ash_metadata().ToGoogleProtobuf());
+      }
+    }
+
     bool last_transaction = false;
     Status result;
     {
@@ -1474,9 +1530,13 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
       if (it == managed_transactions_.end()) {
         return Status::OK();
       }
-      managed_transactions_.modify(it, [&result, &data](TransactionState& state) {
-        result = state.ProcessReplicated(data);
-      });
+      managed_transactions_.modify(
+          it, [&result, &data, &commit_wait_state](TransactionState& state) {
+            if (commit_wait_state) {
+              state.SetCommitWaitState(std::move(commit_wait_state));
+            }
+            result = state.ProcessReplicated(data);
+          });
       CheckCompleted(it);
       last_transaction = managed_transactions_.empty();
     }
@@ -1536,6 +1596,17 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
       LOG(WARNING) << "Failed to decode id from " << state.ShortDebugString() << ": " << id;
       request->CompleteWithStatus(id.status());
       return;
+    }
+
+    // Taken on the committing RPC's thread: a queued commit is submitted under another request's
+    // wait state.
+    if (state.status() == TransactionStatus::COMMITTED ||
+        state.status() == TransactionStatus::SEALED) {
+      if (const auto& wait_state = ash::WaitStateInfo::CurrentWaitState()) {
+        auto& metadata = *request->mutable_request()->mutable_ash_metadata();
+        wait_state->MetadataToPB(&metadata);
+        metadata.clear_rpc_request_id();
+      }
     }
 
     std::optional<tserver::UpdateTransactionWaitingForStatusRequestPB> opt_probe = std::nullopt;
@@ -1693,6 +1764,9 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
     }
     *state.mutable_aborted() = action.aborted;
 
+    // Without replicated metadata, keep the caller's, e.g. the applying operation's.
+    ADOPT_WAIT_STATE(
+        action.wait_state ? action.wait_state : ash::WaitStateInfo::CurrentWaitState());
     auto handle = rpcs_.Prepare();
     if (handle != rpcs_.InvalidHandle()) {
       *handle = UpdateTransaction(

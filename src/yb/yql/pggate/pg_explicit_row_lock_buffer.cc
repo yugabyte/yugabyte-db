@@ -73,15 +73,10 @@ class ExplicitRowLockBuffer::Impl {
       YbcIsExplicitlyLockedRowSkippedCheckHandle handle,
       std::optional<ErrorStatusAdditionalInfo>& error_info) {
 
-    if (skipped_.erase(handle)) {
-      return true;
+    if (!skippable_.empty()) {
+      RETURN_NOT_OK(DoFlush(error_info));
     }
 
-    if (skippable_.empty()) {
-      return false;
-    }
-
-    RETURN_NOT_OK(DoFlush(error_info));
     return skipped_.erase(handle);
   }
 

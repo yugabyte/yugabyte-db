@@ -23,8 +23,13 @@
 #include "yb/integration-tests/mini_cluster.h"
 #include "yb/integration-tests/yb_table_test_base.h"
 
+#include "yb/consensus/consensus.h"
+
+#include "yb/master/async_rpc_tasks.h"
+#include "yb/master/catalog_manager_if.h"
 #include "yb/master/cluster_balance.h"
 #include "yb/master/master.h"
+#include "yb/master/mini_master.h"
 #include "yb/master/ts_manager.h"
 
 #include "yb/rocksdb/util/multi_drive_test_env.h"
@@ -38,6 +43,7 @@
 #include "yb/tserver/tablet_server_options.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/logging_test_util.h"
 #include "yb/util/metrics.h"
 #include "yb/util/monotime.h"
 #include "yb/util/multi_drive_test_env.h"
@@ -49,6 +55,7 @@ METRIC_DECLARE_gauge_uint32(tablets_in_wrong_placement);
 METRIC_DECLARE_gauge_uint32(total_table_load_difference);
 
 DECLARE_bool(TEST_fail_async_delete_replica_task);
+DECLARE_bool(TEST_tserver_disable_heartbeat);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(load_balancer_drive_aware);
 DECLARE_bool(tserver_heartbeat_metrics_add_drive_data);
@@ -270,41 +277,40 @@ TEST_F(LoadBalancerMiniClusterRf3Test, DurationMetric) {
 }
 
 TEST_F(LoadBalancerMiniClusterTest, TaskTracker) {
-  auto kTimeout = 30s;
   auto load_balancer = ASSERT_RESULT(
       mini_cluster()->GetLeaderMiniMaster())->master()->catalog_manager()->cluster_balancer();
-  ASSERT_TRUE(load_balancer->GetLatestActivityInfo().IsIdle());
+
+  const auto& activity_buffer = load_balancer->TEST_activity_buffer();
+
+  // Wait for load_balancer_num_idle_runs consecutive idle runs rather than one: a single idle run
+  // can occur mid-move, and the move's follow-up tasks would then land in the next phase. Checking
+  // every buffered run, not just the latest, catches a task type that shows up in only one run.
+  auto wait_for_task_then_idle = [&](server::MonitoredTaskType type, const std::string& phase) {
+    ASSERT_OK(WaitFor(
+        [&] { return activity_buffer.AnyRunHasOnlyTasksOfType(type); },
+        kDefaultTimeout * kTimeMultiplier, Format("Wait for $0 task to start", phase)));
+    WaitLoadBalancerIdle(client_.get(), Format("Wait for $0 task to complete", phase));
+  };
+
+  // A partially filled buffer reports idle after fewer than load_balancer_num_idle_runs runs.
+  ASSERT_OK(WaitFor([&] { return activity_buffer.IsFull(); }, kDefaultTimeout * kTimeMultiplier,
+                    "Wait for activity buffer to fill"));
+  ASSERT_NO_FATALS(
+      WaitLoadBalancerIdle(client_.get(), "Wait for initial load balancing to complete"));
 
   // Add a tablet server. The load balancer should start an add server task.
   auto new_ts_index = mini_cluster()->num_tablet_servers();
   ASSERT_OK(mini_cluster()->AddTabletServer());
-  ASSERT_OK(WaitFor([&] {
-    auto tasks_summary = load_balancer->GetLatestActivityInfo().GetTasksSummary();
-    return tasks_summary.size() == 1 &&
-           tasks_summary.begin()->first.first == server::MonitoredTaskType::kAddServer;
-  }, kTimeout, "Wait for add server task to start"));
-  ASSERT_OK(WaitFor([&] { return load_balancer->GetLatestActivityInfo().IsIdle(); },
-      kTimeout, "Wait for add server task to complete"));
+  ASSERT_NO_FATALS(wait_for_task_then_idle(server::MonitoredTaskType::kAddServer, "add server"));
 
   // Leader blacklist the new tablet server. The load balancer should start a stepdown task.
   ASSERT_OK(mini_cluster()->AddTServerToLeaderBlacklist(new_ts_index));
-  ASSERT_OK(WaitFor([&] {
-    auto tasks_summary = load_balancer->GetLatestActivityInfo().GetTasksSummary();
-    return tasks_summary.size() == 1 &&
-           tasks_summary.begin()->first.first == server::MonitoredTaskType::kTryStepDown;
-  }, kTimeout, "Wait for stepdown task to start"));
-  ASSERT_OK(WaitFor([&] { return load_balancer->GetLatestActivityInfo().IsIdle(); },
-      kTimeout, "Wait for stepdown task to complete"));
+  ASSERT_NO_FATALS(wait_for_task_then_idle(server::MonitoredTaskType::kTryStepDown, "stepdown"));
 
   // Blacklist the new tablet server. The load balancer should start a remove server task.
   ASSERT_OK(mini_cluster()->AddTServerToBlacklist(new_ts_index));
-  ASSERT_OK(WaitFor([&] {
-    auto tasks_summary = load_balancer->GetLatestActivityInfo().GetTasksSummary();
-    return tasks_summary.size() == 1 &&
-           tasks_summary.begin()->first.first == server::MonitoredTaskType::kRemoveServer;
-  }, kTimeout, "Wait for remove server task to start"));
-  ASSERT_OK(WaitFor([&] { return load_balancer->GetLatestActivityInfo().IsIdle(); },
-      kTimeout, "Wait for remove server task to complete"));
+  ASSERT_NO_FATALS(
+      wait_for_task_then_idle(server::MonitoredTaskType::kRemoveServer, "remove server"));
 }
 
 TEST_F(LoadBalancerMiniClusterTest, TabletsInWrongPlacementMetric) {
@@ -709,6 +715,87 @@ TEST_F(LoadBalancerMiniClusterTest, ClearPendingDeletesOnFailure) {
     return num_delete_tasks > 0;
   }, kDefaultTimeout, "deleted tasks failed"));
   ASSERT_OK(WaitForNoPendingDeletes());
+}
+
+class RemoveSteppedDownLeaderTest : public LoadBalancerMiniClusterTest {
+ protected:
+  void SetUp() override {
+    LoadBalancerMiniClusterTest::SetUp();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+    auto& catalog_manager = ASSERT_RESULT(mini_cluster()->GetLeaderMiniMaster())->catalog_manager();
+    auto table = catalog_manager.GetTableInfoFromNamespaceNameAndTableName(
+        table_name().namespace_type(), table_name().namespace_name(), table_name().table_name());
+    ASSERT_NE(table, nullptr);
+    tablet_ = ASSERT_RESULT(table->GetTablets()).front();
+    old_leader_ = ASSERT_RESULT(tablet_->GetLeader())->id();
+  }
+
+  void TearDown() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_tserver_disable_heartbeat) = false;
+    LoadBalancerMiniClusterTest::TearDown();
+  }
+
+  // Steps down the leader in favor of new_leader (the leader's own pick if empty) and removes it,
+  // with tserver heartbeats paused so that the master keeps the stepped-down peer as leader.
+  Status StepDownAndRemoveLeader(const TabletServerId& new_leader = "") {
+    auto* mini_master = VERIFY_RESULT(mini_cluster()->GetLeaderMiniMaster());
+    auto& catalog_manager = mini_master->catalog_manager();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_tserver_disable_heartbeat) = true;
+    auto task = std::make_shared<master::AsyncTryStepDown>(
+        mini_master->master(), catalog_manager.AsyncTaskPool(), tablet_,
+        tablet_->LockForRead()->pb.committed_consensus_state(), old_leader_,
+        /* also_remove_replica = */ true, catalog_manager.GetLeaderEpochInternal(), "test",
+        new_leader);
+    tablet_->table()->AddTask(task);
+    return task->Run();
+  }
+
+  Status WaitForOldLeaderRemoved() {
+    return WaitFor([&]() -> Result<bool> {
+      for (const auto& peer : VERIFY_RESULT(ListTabletPeers(mini_cluster(), tablet_->id()))) {
+        auto consensus = VERIFY_RESULT(peer->GetConsensus());
+        if (consensus->GetLeaderStatus() == consensus::LeaderStatus::NOT_LEADER) {
+          continue;
+        }
+        return std::ranges::none_of(
+            consensus->CommittedConfig().peers(), [&](const consensus::RaftPeerPB& config_peer) {
+              return config_peer.permanent_uuid() == old_leader_;
+            });
+      }
+      return false;
+    }, kDefaultTimeout, "Old leader removed from the config");
+  }
+
+  master::TabletInfoPtr tablet_;
+  TabletServerId old_leader_;
+};
+
+// The master learns of a new leader only from tablet reports, so the remove that follows a leader
+// stepdown reaches the old leader first. It must still remove the replica (#32364).
+TEST_F(RemoveSteppedDownLeaderTest, BeforeNewLeaderIsReported) {
+  StringWaiterLogSink remove_failed_on_old_leader(
+      Format("ChangeConfig() failed on leader $0 due to error NOT_THE_LEADER", old_leader_));
+  ASSERT_OK(StepDownAndRemoveLeader());
+  ASSERT_OK(remove_failed_on_old_leader.WaitFor(kDefaultTimeout));
+  ASSERT_EQ(ASSERT_RESULT(tablet_->GetLeader())->id(), old_leader_);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_tserver_disable_heartbeat) = false;
+  ASSERT_OK(WaitForOldLeaderRemoved());
+}
+
+// With a nominated new leader, the remove goes to the nominee and does not wait for the master to
+// learn of the new leader.
+TEST_F(RemoveSteppedDownLeaderTest, AtNominatedLeader) {
+  TabletServerId nominee;
+  for (const auto& peer : tablet_->LockForRead()->pb.committed_consensus_state().config().peers()) {
+    if (peer.permanent_uuid() != old_leader_) {
+      nominee = peer.permanent_uuid();
+      break;
+    }
+  }
+  ASSERT_FALSE(nominee.empty());
+  ASSERT_OK(StepDownAndRemoveLeader(nominee));
+  ASSERT_OK(WaitForOldLeaderRemoved());
+  ASSERT_EQ(ASSERT_RESULT(tablet_->GetLeader())->id(), old_leader_);
 }
 
 TEST_F(LoadBalancerMiniClusterTest, LeaderMovesWithGeopartitionedTables) {

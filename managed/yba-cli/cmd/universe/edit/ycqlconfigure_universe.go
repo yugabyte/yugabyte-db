@@ -120,7 +120,9 @@ var editYCQLUniverseCmd = &cobra.Command{
 
 		req := ybaclient.ConfigureYCQLFormData{}
 
-		userIntent := clusters[0].GetUserIntent()
+		primaryCluster, _ := universeutil.MustFindPrimaryCluster(
+			clusters, universeName, universeUUID)
+		userIntent := primaryCluster.GetUserIntent()
 
 		ycql, err := cmd.Flags().GetString("ycql")
 		if err != nil {
@@ -222,8 +224,8 @@ func init() {
 				formatter.GreenColor,
 			),
 		))
-	editYCQLUniverseCmd.Flags().Int("ycql-server-http-port", 13000,
+	editYCQLUniverseCmd.Flags().Int32("ycql-server-http-port", 12000,
 		"[Optional] YCQL Server HTTP Port.")
-	editYCQLUniverseCmd.Flags().Int("ycql-server-rpc-port", 5433,
+	editYCQLUniverseCmd.Flags().Int32("ycql-server-rpc-port", 9042,
 		"[Optional] YCQL Server RPC Port.")
 }

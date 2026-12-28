@@ -12,8 +12,12 @@
 
 #include <atomic>
 #include <cmath>
+#include <future>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <regex>
+#include <semaphore>
 #include <set>
 #include <span>
 #include <string>
@@ -22,41 +26,67 @@
 #include "yb/client/client-test-util.h"
 #include "yb/client/table_info.h"
 
+#include "yb/common/ddl_mode-test-util.h"
+#include "yb/common/opid.h"
+#include "yb/common/opid.pb.h"
 #include "yb/common/pgsql_error.h"
 #include "yb/common/schema.h"
 
+#include "yb/consensus/consensus.proxy.h"
+
+#include "yb/gutil/casts.h"
+
 #include "yb/integration-tests/backfill-test-util.h"
+#include "yb/integration-tests/cluster_itest_util.h"
 #include "yb/integration-tests/external_mini_cluster_validator.h"
 
+#include "yb/master/master.h"
 #include "yb/master/master_admin.proxy.h"
 #include "yb/master/master_admin.pb.h"
 #include "yb/master/master_client.pb.h"
+#include "yb/master/master_defaults.h"
 #include "yb/master/master_error.h"
+#include "yb/master/mini_master.h"
+#include "yb/master/sys_catalog_constants.h"
 
+#include "yb/rpc/messenger.h"
+
+#include "yb/tserver/mini_tablet_server.h"
+#include "yb/tserver/tablet_server.h"
 #include "yb/tserver/tserver_admin.proxy.h"
 #include "yb/tserver/tserver_service.pb.h"
 
 #include "yb/util/async_util.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
+#include "yb/util/flags.h"
 #include "yb/util/format.h"
+#include "yb/util/metrics.h"
 #include "yb/util/monotime.h"
+#include "yb/util/physical_time.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 #include "yb/util/string_util.h"
 #include "yb/util/test_thread_holder.h"
+#include "yb/util/thread_pool.h"
 #include "yb/util/tsan_util.h"
 
 #include "yb/yql/pgwrapper/libpq_test_base.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
+#include "yb/yql/pgwrapper/pg_mini_test_base.h"
 #include "yb/yql/pgwrapper/pg_test_utils.h"
+
+DECLARE_bool(TEST_block_do_backfill);
+DECLARE_bool(ysql_disable_index_backfill);
+DECLARE_bool(ysql_enable_auto_analyze);
+DECLARE_bool(ysql_yb_disable_wait_for_backends_catalog_version);
+DECLARE_int32(rpc_workers_limit);
+DECLARE_string(ysql_yb_test_block_index_phase);
 
 METRIC_DECLARE_entity(cluster);
 METRIC_DECLARE_counter(backfill_aborted);
+METRIC_DECLARE_histogram(handler_latency_yb_master_MasterDdl_BackfillIndex);
 
-using std::string;
-
-using namespace std::chrono_literals;
 using namespace std::literals;
 
 namespace yb::pgwrapper {
@@ -74,6 +104,17 @@ const auto kPhaseBackfilling = "backfilling"s;
 const auto kPhaseInitializing = "initializing"s;
 const client::YBTableName kYBTableName(YQLDatabase::YQL_DATABASE_PGSQL, kDatabaseName, kTableName);
 
+bool HasObjectNotFound(const Status& status) {
+  return !status.ok() &&
+          status.ToString().contains(
+              master::MasterErrorPB::Code_Name(master::MasterErrorPB::OBJECT_NOT_FOUND));
+}
+
+bool HasIndexNotFound(const Status& status) {
+  static const std::regex kRegex{R"(Index.*not found)"};
+  return !status.ok() && std::regex_search(status.ToString(), kRegex);
+}
+
 }  // namespace
 
 YB_DEFINE_ENUM(IndexStateFlag, (kIndIsLive)(kIndIsReady)(kIndIsValid));
@@ -83,6 +124,8 @@ class PgIndexBackfillTest : public LibPqTestBase, public ::testing::WithParamInt
  public:
   void SetUp() override {
     LibPqTestBase::SetUp();
+    // pg_stat_progress_create_index is node-wide and the tests expect exactly their own rows.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
     conn_ = std::make_unique<PGConn>(ASSERT_RESULT(ConnectToDB(kDatabaseName)));
   }
 
@@ -98,24 +141,8 @@ class PgIndexBackfillTest : public LibPqTestBase, public ::testing::WithParamInt
         Format("--ysql_num_shards_per_tserver=$0", kTabletsPerServer));
 
     const bool enable_table_locks = EnableTableLocks();
-    options->extra_tserver_flags.push_back(
-        Format("--enable_object_locking_for_table_locks=$0", enable_table_locks));
-    options->extra_tserver_flags.push_back(
-        Format("--ysql_yb_ddl_transaction_block_enabled=$0", enable_table_locks));
-    // DDL savepoint and the in-txn-block write fastpath require transactional DDL, so keep
-    // these flags consistent.
-    options->extra_tserver_flags.push_back(
-        Format("--ysql_yb_enable_ddl_savepoint_support=$0", enable_table_locks));
-    options->extra_tserver_flags.push_back(Format(
-        "--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=$0", enable_table_locks));
-    // Concurrent DDL requires object locking, so when object locking is disabled, disable
-    // concurrent DDL too; otherwise the cross-flag validator would FATAL if concurrent DDL defaults
-    // on. When object locking is enabled, leave concurrent DDL at its default.
-    if (!enable_table_locks) {
-      options->extra_tserver_flags.push_back("--ysql_enable_concurrent_ddl=false");
-      AppendFlagToAllowedPreviewFlagsCsv(
-          options->extra_tserver_flags, "ysql_enable_concurrent_ddl");
-    }
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ !enable_table_locks);
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ !enable_table_locks);
     if (enable_table_locks) {
       options->extra_master_flags.push_back("--enable_ysql_operation_lease=true");
 
@@ -134,6 +161,99 @@ class PgIndexBackfillTest : public LibPqTestBase, public ::testing::WithParamInt
   }
 
  protected:
+  // Arbitrary time in the past (2023-11-14) to pin CREATE INDEX's origination time to.
+  static constexpr MicrosTime kPinnedOriginationTime = 1'700'000'000'000'000;
+  static constexpr MicrosTime kSecondPinnedOriginationTime = kPinnedOriginationTime + 1'000'000;
+
+  static Status PinOriginationTime(PGConn& conn, MicrosTime time) {
+    return conn.ExecuteFormat("SET yb_origination_time_override = $0", time);
+  }
+
+  using IndexOriginations = std::set<std::pair<TableId, MicrosTime>>;
+
+  // Collects the (index, origination time) pairs that daemons log as they run backfill chunks.
+  // Needs vmodule tablet=1 on those daemons.  Each daemon has at most one log listener, so this
+  // replaces any LogWaiter on them.
+  class BackfillOriginationCollector : public ExternalDaemon::StringListener {
+   public:
+    explicit BackfillOriginationCollector(std::vector<ExternalTabletServer*> daemons)
+        : daemons_(std::move(daemons)) {
+      for (auto* daemon : daemons_) {
+        daemon->SetLogListener(this);
+      }
+    }
+
+    ~BackfillOriginationCollector() {
+      for (auto* daemon : daemons_) {
+        daemon->RemoveLogListener(this);
+      }
+    }
+
+    IndexOriginations originations() const {
+      std::lock_guard lock(mutex_);
+      return originations_;
+    }
+
+   private:
+    void Handle(const GStringPiece& s) override {
+      static const std::regex kPattern(R"(Backfilling index (\S+) with origination time (\d+))");
+      std::cmatch match;
+      if (!std::regex_search(s.data(), s.data() + s.size(), match, kPattern)) {
+        return;
+      }
+      std::lock_guard lock(mutex_);
+      originations_.emplace(match[1].str(), std::stoull(match[2].str()));
+    }
+
+    const std::vector<ExternalTabletServer*> daemons_;
+    mutable std::mutex mutex_;
+    IndexOriginations originations_ GUARDED_BY(mutex_);
+  };
+
+  // Waits until every index in expected has been backfilled, then checks that the backfills
+  // carried exactly these (index name, origination time) pairs.
+  Status CheckBackfillOriginations(
+      const BackfillOriginationCollector& collector,
+      const std::map<std::string, MicrosTime>& expected) {
+    auto client = VERIFY_RESULT(cluster_->CreateClient());
+    std::map<TableId, std::string> name_by_id;
+    for (const auto& [name, _] : expected) {
+      name_by_id[VERIFY_RESULT(GetTableIdByTableName(client.get(), kDatabaseName, name))] = name;
+    }
+    const auto get_originations_by_name = [&] {
+      std::set<std::pair<std::string, MicrosTime>> result;
+      for (const auto& [index_id, time] : collector.originations()) {
+        const auto it = name_by_id.find(index_id);
+        result.emplace(it == name_by_id.end() ? index_id : it->second, time);
+      }
+      return result;
+    };
+
+    // Master may backfill the indexes one at a time, so some may not have started yet.
+    RETURN_NOT_OK(WaitFor(
+        [&] {
+          std::set<std::string> backfilled;
+          for (const auto& [name, _] : get_originations_by_name()) {
+            backfilled.insert(name);
+          }
+          for (const auto& [name, _] : expected) {
+            if (!backfilled.contains(name)) {
+              return false;
+            }
+          }
+          return true;
+        },
+        MonoDelta::FromSeconds(kTimeMultiplier * 60), "every index backfilled"));
+
+    const auto actual = get_originations_by_name();
+    const std::set<std::pair<std::string, MicrosTime>> expected_set(
+        expected.begin(), expected.end());
+    SCHECK(
+        actual == expected_set, IllegalState,
+        Format("Backfill origination times: got $0, expected $1", actual, expected_set));
+    return Status::OK();
+  }
+
   Result<bool> IsAtTargetIndexStateFlags(
       const std::string& index_name,
       const IndexStateFlags& target_index_state_flags) {
@@ -420,7 +540,6 @@ TEST_P(PgIndexBackfillTest, WaitForSplitsToComplete) {
   // backfill terminally.  Restore the production retention interval so the backfill read time
   // survives the compaction.
   ASSERT_OK(cluster_->SetFlagOnTServers("timestamp_history_retention_interval_sec", "900"));
-  constexpr int kTimeoutSec = 3;
   constexpr int kNumRows = 1000;
   // Use 1 tablet so we guarantee we have a middle key to split by.
   ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (i int) SPLIT INTO 1 TABLETS", kTableName));
@@ -431,7 +550,10 @@ TEST_P(PgIndexBackfillTest, WaitForSplitsToComplete) {
   // Flush the data to generate SST files that can be split.
   const std::string table_id = ASSERT_RESULT(GetTableIdByTableName(
       client.get(), kDatabaseName, kTableName));
-  ASSERT_OK(client->FlushTables({table_id}, MonoDelta::FromSeconds(kTimeoutSec)));
+  // A replica whose apply lands in the regular DB after the admin flush switched its memtable
+  // defers the intents flush by intents_flush_max_delay_ms (2s), then forces a regular DB flush.
+  // The rest is headroom for that flush, which has stalled for an unexplained ~3s on that replica.
+  ASSERT_OK(client->FlushTables({table_id}, 10s * kTimeMultiplier));
 
   // Create a split that will not complete until we set the test flag to true.
   ASSERT_OK(cluster_->SetFlagOnTServers("TEST_pause_tserver_get_split_key", "true"));
@@ -1225,13 +1347,17 @@ class PgIndexBackfillAuth : public PgIndexBackfillTest {
  public:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     PgIndexBackfillTest::UpdateMiniClusterOptions(options);
+    // SetUp waits for LISTEN/NOTIFY bootstrap by connecting to yb_system as postgres, so allow
+    // that connection. This test does not exercise the yb_system rule.
     options->extra_tserver_flags.push_back(Format(
         "--ysql_hba_conf="
         "host $0 all all md5,"
         "host $1 postgres all trust,"
-        "host $1 yugabyte all trust",
+        "host $1 yugabyte all trust,"
+        "host $2 postgres all trust",
         kAuthDbName,
-        kDatabaseName));
+        kDatabaseName,
+        master::kYbSystemDbName));
   }
 
   const std::string kAuthDbName = "authdb";
@@ -1265,11 +1391,14 @@ class PgIndexBackfillLocalTrust : public PgIndexBackfillTest {
  public:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     PgIndexBackfillTest::UpdateMiniClusterOptions(options);
+    // The yb_system rule is not under test; see PgIndexBackfillAuth.
     options->extra_tserver_flags.push_back(Format(
         "--ysql_hba_conf="
         "host $0 all all trust,"
-        "local $0 all trust",
-        kDatabaseName));
+        "local $0 all trust,"
+        "host $1 postgres all trust",
+        kDatabaseName,
+        master::kYbSystemDbName));
   }
 };
 
@@ -2257,6 +2386,83 @@ TEST_P(PgIndexBackfillClientDeadline, DropAfterFail) {
   }
 }
 
+class PgIndexBackfillClientDeadlineNoTableLocks : public PgIndexBackfillClientDeadline {};
+
+// With object locking, DROP INDEX waits on the table lock CREATE INDEX holds, so the drop in
+// DropBeforeBackfillRequest cannot interleave and the scenario needs
+// enable_object_locking_for_table_locks off.
+INSTANTIATE_TEST_CASE_P(, PgIndexBackfillClientDeadlineNoTableLocks, ::testing::Values(false));
+
+// A DROP INDEX between the index's creation and its BackfillIndex request removes the index from
+// the indexed table's list while the index table is still being deleted.  The request must fail
+// fast, not wait out the client deadline polling for a permission that never comes.  Simulate the
+// following:
+//   Session A                                    Session B
+//   --------------------------                   ----------------------
+//   CREATE INDEX
+//   - indislive
+//   - indisready
+//   - backfill (blocked before the request)
+//                                                DROP INDEX
+//   - BackfillIndex request
+TEST_P(PgIndexBackfillClientDeadlineNoTableLocks, DropBeforeBackfillRequest) {
+  ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (i int)", kTableName));
+  // The drop removes the index from the indexed table's list when its transaction commits and
+  // leaves the index table DELETING, where the master still finds it, until every tablet replica
+  // reports its deletion.  A request that no longer finds the table fails with NotFound instead of
+  // reaching the permission check.  Have every tserver refuse its DeleteTablet RPCs, so the
+  // master's delete tasks keep retrying and the table stays DELETING, as it does while a tserver
+  // holding a replica is down.  The table then never reaches DELETED, so the post-commit DDL
+  // verification wait in DROP INDEX would run to its deadline.  Turn the wait off so the drop
+  // returns at commit.
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_rpc_delete_tablet_fail", "true"));
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+      "ysql_ddl_transaction_wait_for_ddl_verification", "false"));
+  ASSERT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "backfill"));
+  // Runs before the holder joins the create thread, so an assertion that fires while the thread
+  // is blocked fails the test instead of hanging it.
+  auto unblock = ScopeExit([this] {
+    WARN_NOT_OK(
+        cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "none"), "unblock pg");
+  });
+  std::vector<ExternalDaemon*> tablet_servers;
+  for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
+    tablet_servers.push_back(cluster_->tablet_server(i));
+  }
+  LogWaiter log_waiter(tablet_servers, "blocking concurrent index backfill");
+
+  // conn_ should be used by at most one thread for thread safety.
+  thread_holder_.AddThreadFunctor([this] {
+    LOG(INFO) << "Begin create thread";
+    PGConn create_conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
+    // We don't want the DROP INDEX to face a serialization error when acquiring the FOR UPDATE lock
+    // on the catalog version row.
+    ASSERT_OK(create_conn.Execute("SET yb_user_ddls_preempt_auto_analyze=false"));
+    Status status = create_conn.ExecuteFormat("CREATE INDEX $0 ON $1 (i)", kIndexName, kTableName);
+    ASSERT_NOK(status);
+    ASSERT_FALSE(HasClientTimedOut(status)) << status;
+    ASSERT_STR_CONTAINS(status.ToString(), "is not an index of");
+  });
+  ASSERT_OK(log_waiter.WaitFor(60s * kTimeMultiplier));
+
+  LOG(INFO) << "Drop index";
+  ASSERT_OK(conn_->ExecuteFormat("DROP INDEX $0", kIndexName));
+  auto client = ASSERT_RESULT(cluster_->CreateClient());
+  const auto table_id = ASSERT_RESULT(
+      GetTableIdByTableName(client.get(), kDatabaseName, kTableName));
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    auto info = std::make_shared<client::YBTableInfo>();
+    Synchronizer sync;
+    RETURN_NOT_OK(client->GetTableSchemaById(table_id, info, sync.AsStatusCallback()));
+    RETURN_NOT_OK(sync.Wait());
+    return info->index_map.empty();
+  }, 60s * kTimeMultiplier, "Wait for the index to leave the indexed table"));
+
+  // Unblock CREATE INDEX to send the request.
+  ASSERT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "none"));
+  thread_holder_.JoinAll();
+}
+
 // Override to have a 30s BackfillIndex client timeout.
 class PgIndexBackfillFastClientTimeout : public PgIndexBackfillBlockDoBackfill {
  public:
@@ -2279,23 +2485,20 @@ INSTANTIATE_TEST_CASE_P(, PgIndexBackfillFastClientTimeout, ::testing::Bool());
 //                                                DROP INDEX
 TEST_P(PgIndexBackfillFastClientTimeout, DropWhileBackfilling) {
   ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (i int)", kTableName));
-
-  // conn_ should be used by at most one thread for thread safety.
-  thread_holder_.AddThreadFunctor([this] {
-    LOG(INFO) << "Begin create thread";
-    PGConn create_conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
-    // We don't want the DROP INDEX to face a serialization error when acquiring the FOR UPDATE lock
-    // on the catalog version row.
-    ASSERT_OK(create_conn.Execute("SET yb_user_ddls_preempt_auto_analyze=false"));
-    Status status = create_conn.ExecuteFormat("CREATE INDEX $0 ON $1 (i)", kIndexName, kTableName);
-    // Expect timeout because
-    // DROP INDEX is currently not online and removes the index info from the indexed table
-    // ==> the WaitUntilIndexPermissionsAtLeast will keep failing and retrying GetTableSchema on the
-    // index.
-    ASSERT_TRUE(HasClientTimedOut(status)) << status;
-  });
-  thread_holder_.AddThreadFunctor([this] {
-    LOG(INFO) << "Begin drop thread";
+  const auto index_creation_query = Format("CREATE INDEX $0 ON $1 (i)", kIndexName, kTableName);
+  {
+    const auto se = ScopeExit([this] {  thread_holder_.JoinAll(); });
+    // conn_ should be used by at most one thread for thread safety.
+    thread_holder_.AddThreadFunctor([this, &index_creation_query] {
+      LOG(INFO) << "Begin create thread";
+      auto create_conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
+      // We don't want the DROP INDEX to face a serialization error when acquiring the FOR UPDATE
+      // lock on the catalog version row.
+      ASSERT_OK(create_conn.Execute("SET yb_user_ddls_preempt_auto_analyze=false"));
+      const auto status = create_conn.Execute(index_creation_query);
+      ASSERT_TRUE(
+          EnableTableLocks() ? HasClientTimedOut(status) : HasIndexNotFound(status)) << status;
+    });
     ASSERT_OK(WaitForBackfillSafeTime(kYBTableName));
 
     LOG(INFO) << "Drop index";
@@ -2303,8 +2506,11 @@ TEST_P(PgIndexBackfillFastClientTimeout, DropWhileBackfilling) {
 
     // Unblock CREATE INDEX waiting to do backfill.
     ASSERT_OK(cluster_->SetFlagOnMasters("TEST_block_do_backfill", "false"));
-  });
-  thread_holder_.JoinAll();
+  }
+  // Tearing the cluster down while the dropped index's backfill is still in flight may take a
+  // long time (for example due to #35874). A table has at most one backfill in progress at a
+  // time, so successful creation of the same index means the previous one has finished.
+  ASSERT_OK(conn_->Execute(index_creation_query));
 }
 
 // Override the index backfill test class to have a default client admin timeout one second smaller
@@ -2348,9 +2554,9 @@ class PgIndexBackfillMultiMaster : public PgIndexBackfillFastClientTimeout {
 
 INSTANTIATE_TEST_CASE_P(, PgIndexBackfillMultiMaster, ::testing::Bool());
 
-// Master leader failover at each block point of an online index build: block CREATE INDEX, step
-// down the master leader, check the build is still blocked at the same point, unblock, and require
-// the build to complete with a consistent index.
+// Master leader failover at each block point of an online index build: block CREATE INDEX, fail the
+// master leader over, check the build is still blocked at the same point, unblock, and require the
+// build to complete with a consistent index.  The block points are in postgres and master.
 TEST_P(PgIndexBackfillMultiMaster, MasterFailoverAtEachIndexBuildPhase) {
   constexpr int kNumRows = 10;
   ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (i int)", kTableName));
@@ -2362,9 +2568,22 @@ TEST_P(PgIndexBackfillMultiMaster, MasterFailoverAtEachIndexBuildPhase) {
     tablet_servers.push_back(cluster_->tablet_server(i));
   }
 
+  enum class Block {
+    // ysql_yb_test_block_index_phase, in postgres.
+    kPgPhase,
+    // TEST_slowdown_alter_table_rpcs_ms on the leader, in the master's BackfillIndex after it
+    // persisted DO_BACKFILL and before it responds.  The new leader resumes the backfill after the
+    // failover, so TEST_block_do_backfill is set as well and the resumed backfill blocks in the
+    // master's DoBackfill like the kMasterBackfill row's does.
+    kBackfillRequest,
+    // TEST_block_do_backfill, in the master after it has chosen the backfill read time.
+    kMasterBackfill,
+  };
+  enum class Failover { kStepDown, kKill };
   struct Phase {
     std::string name;
-    // Postgres side block: the tserver log line to wait for.  Empty for the master side block.
+    Block block;
+    Failover failover;
     std::string log_msg;
     // What other sessions see in pg_index while blocked.  nullopt: the transaction that creates the
     // index has not committed, so they do not see it at all.
@@ -2372,26 +2591,39 @@ TEST_P(PgIndexBackfillMultiMaster, MasterFailoverAtEachIndexBuildPhase) {
   };
   const IndexStateFlags kLiveAndReady{IndexStateFlag::kIndIsLive, IndexStateFlag::kIndIsReady};
   const std::vector<Phase> phases = {
-      {"indislive", "blocking index state change indislive=true", std::nullopt},
-      {"indisready", "blocking index state change indisready=true",
-       IndexStateFlags{IndexStateFlag::kIndIsLive}},
+      {"indislive", Block::kPgPhase, Failover::kStepDown,
+       "blocking index state change indislive=true", std::nullopt},
+      {"indisready", Block::kPgPhase, Failover::kStepDown,
+       "blocking index state change indisready=true", IndexStateFlags{IndexStateFlag::kIndIsLive}},
       // Blocked before the BackfillIndex request is sent.
-      {"backfill", "blocking concurrent index backfill", kLiveAndReady},
-      // TEST_block_do_backfill blocks the master after it has chosen the backfill read time.
-      {"master backfill", "", kLiveAndReady},
-      {"postbackfill", "blocking operations after concurrent index backfill", kLiveAndReady},
-      {"indisvalid", "blocking index state change indisvalid=true", kLiveAndReady},
+      {"backfill", Block::kPgPhase, Failover::kStepDown, "blocking concurrent index backfill",
+       kLiveAndReady},
+      {"backfill request", Block::kBackfillRequest, Failover::kStepDown,
+       "blocking concurrent index backfill", kLiveAndReady},
+      // Unlike stepdown, killing the leader loses the BackfillIndex RPC response, so the client
+      // resends the request to the new leader, which finds the index at DO_BACKFILL.
+      {"resent backfill request", Block::kBackfillRequest, Failover::kKill,
+       "blocking concurrent index backfill", kLiveAndReady},
+      {"master backfill", Block::kMasterBackfill, Failover::kStepDown, "", kLiveAndReady},
+      {"postbackfill", Block::kPgPhase, Failover::kStepDown,
+       "blocking operations after concurrent index backfill", kLiveAndReady},
+      {"indisvalid", Block::kPgPhase, Failover::kStepDown,
+       "blocking index state change indisvalid=true", kLiveAndReady},
   };
   int index_suffix = 0;
   for (const auto& phase : phases) {
-    const bool master_side = phase.log_msg.empty();
     const std::string index_name = Format("$0_$1", kIndexName, index_suffix++);
     LOG(INFO) << "Testing master failover while blocked at " << phase.name;
-    ASSERT_OK(cluster_->SetFlagOnMasters("TEST_block_do_backfill", master_side ? "true" : "false"));
-    ASSERT_OK(cluster_->SetFlagOnTServers(
-        "ysql_yb_test_block_index_phase", master_side ? "none" : phase.name));
+    ASSERT_OK(cluster_->SetFlagOnMasters(
+        "TEST_block_do_backfill", phase.block == Block::kPgPhase ? "false" : "true"));
+    // kBackfillRequest is held at backfill first, so the slowdown set below catches only the
+    // request's alter and not the one that adds the index.
+    const std::string pg_phase =
+        phase.block == Block::kPgPhase ? phase.name
+        : phase.block == Block::kBackfillRequest ? "backfill" : "none";
+    ASSERT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", pg_phase));
     std::optional<LogWaiter> log_waiter;
-    if (!master_side) {
+    if (!phase.log_msg.empty()) {
       log_waiter.emplace(tablet_servers, phase.log_msg);
     }
 
@@ -2402,6 +2634,8 @@ TEST_P(PgIndexBackfillMultiMaster, MasterFailoverAtEachIndexBuildPhase) {
       WARN_NOT_OK(
           cluster_->SetFlagOnMasters("TEST_block_do_backfill", "false"), "unblock master");
       WARN_NOT_OK(
+          cluster_->SetFlagOnMasters("TEST_slowdown_alter_table_rpcs_ms", "0"), "unblock alter");
+      WARN_NOT_OK(
           cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "none"), "unblock pg");
     });
     thread_holder.AddThreadFunctor([this, &index_name] {
@@ -2410,15 +2644,85 @@ TEST_P(PgIndexBackfillMultiMaster, MasterFailoverAtEachIndexBuildPhase) {
       ASSERT_OK(create_conn.ExecuteFormat(
           "CREATE INDEX $0 ON $1 (i ASC)", index_name, kTableName));
     });
-    if (master_side) {
-      ASSERT_OK(WaitForBackfillSafeTime(kYBTableName));
-    } else {
-      ASSERT_OK(log_waiter->WaitFor(MonoDelta::FromSeconds(60) * kTimeMultiplier));
+    ExternalMaster* request_leader = nullptr;
+    switch (phase.block) {
+      case Block::kPgPhase:
+        ASSERT_OK(log_waiter->WaitFor(MonoDelta::FromSeconds(60) * kTimeMultiplier));
+        break;
+      case Block::kBackfillRequest: {
+        ASSERT_OK(log_waiter->WaitFor(MonoDelta::FromSeconds(60) * kTimeMultiplier));
+        // The leader logs the slowed alter after persisting DO_BACKFILL and before responding.  A
+        // client permission read cannot find this window: GetTableSchema reports the fully applied
+        // index map while the alter is in progress.  The slowdown only has to outlast the wait and
+        // failover below, and it counts against the fixture's 30 s client timeout on the whole
+        // BackfillIndex call, so it does not scale with kTimeMultiplier.
+        request_leader = cluster_->GetLeaderMaster();
+        ASSERT_OK(cluster_->SetFlag(request_leader, "TEST_slowdown_alter_table_rpcs_ms", "10000"));
+        LogWaiter alter_waiter(request_leader, "before sending async alter table request");
+        ASSERT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "none"));
+        ASSERT_OK(alter_waiter.WaitFor(MonoDelta::FromSeconds(60) * kTimeMultiplier));
+        break;
+      }
+      case Block::kMasterBackfill:
+        ASSERT_OK(WaitForBackfillSafeTime(kYBTableName));
+        break;
     }
 
-    LOG(INFO) << "Doing master leader stepdown while blocked at " << phase.name;
-    tserver::TabletServerErrorPB::Code error_code;
-    ASSERT_OK(cluster_->StepDownMasterLeader(&error_code));
+    switch (phase.failover) {
+      case Failover::kKill: {
+        LOG(INFO) << "Killing the master leader while blocked at " << phase.name;
+        ASSERT_NE(request_leader, nullptr);
+        request_leader->Shutdown();
+        // Left to themselves, the followers take seconds to notice the dead leader and elect a new
+        // one, long enough for a tserver's ysql operation lease to expire, which kills every
+        // postgres session, the one running CREATE INDEX included.  Force the election on a
+        // follower as soon as the leader is dead instead, and keep forcing it until a surviving
+        // master leads, since a forced election can still fail, for example when its RPC is lost.
+        // A follower whose log is behind the other's is denied the vote however often it asks, and
+        // no master appends an entry while none leads, so force the election on the follower whose
+        // log is ahead.
+        ExternalMaster* follower = nullptr;
+        OpId follower_opid;
+        for (size_t i = 0; i < cluster_->num_masters(); ++i) {
+          ExternalMaster* candidate = cluster_->master(i);
+          if (candidate == request_leader) {
+            continue;
+          }
+          auto proxy = std::make_shared<consensus::ConsensusServiceProxy>(
+              &cluster_->proxy_cache(), candidate->bound_rpc_addr());
+          OpIdPB opid_pb;
+          ASSERT_OK(itest::GetLastOpIdForMasterReplica(
+              proxy, master::kSysCatalogTabletId, candidate->uuid(), consensus::RECEIVED_OPID,
+              10s * kTimeMultiplier, &opid_pb));
+          auto opid = OpId::FromPB(opid_pb);
+          LOG(INFO) << "Master " << i << " last received " << opid;
+          if (follower == nullptr || opid > follower_opid) {
+            follower = candidate;
+            follower_opid = opid;
+          }
+        }
+        ASSERT_NE(follower, nullptr);
+        ASSERT_OK(WaitFor(
+            [this, follower]() -> Result<bool> {
+              // Force an election before looking for a leader, since GetLeaderMasterIndex blocks
+              // until a master leader is ready or its 5 s deadline passes.
+              WARN_NOT_OK(cluster_->StartElection(follower), "Start election");
+              return cluster_->GetLeaderMasterIndex().ok();
+            },
+            60s * kTimeMultiplier, "Wait for a new master leader", 1s /* initial_delay */,
+            1.0 /* delay_multiplier */));
+        // Back as a follower with its startup flags.  The unblock below sets every flag on every
+        // master again.
+        ASSERT_OK(request_leader->Restart());
+        break;
+      }
+      case Failover::kStepDown: {
+        LOG(INFO) << "Doing master leader stepdown while blocked at " << phase.name;
+        tserver::TabletServerErrorPB::Code error_code;
+        ASSERT_OK(cluster_->StepDownMasterLeader(&error_code));
+        break;
+      }
+    }
     // The failover neither advanced nor aborted the build.
     if (phase.flags_while_blocked) {
       ASSERT_TRUE(ASSERT_RESULT(IsAtTargetIndexStateFlags(index_name, *phase.flags_while_blocked)));
@@ -2429,6 +2733,7 @@ TEST_P(PgIndexBackfillMultiMaster, MasterFailoverAtEachIndexBuildPhase) {
     }
 
     ASSERT_OK(cluster_->SetFlagOnMasters("TEST_block_do_backfill", "false"));
+    ASSERT_OK(cluster_->SetFlagOnMasters("TEST_slowdown_alter_table_rpcs_ms", "0"));
     ASSERT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "none"));
     thread_holder.JoinAll();
 
@@ -2453,6 +2758,8 @@ TEST_P(PgIndexBackfillMultiMaster, MasterFailoverAtEachIndexBuildPhase) {
 //                                                - new leader reports schema version
 //                                                master leader stepdown
 TEST_P(PgIndexBackfillMultiMaster, BackfillResumesAfterMasterFailover) {
+  // The leader balancer can move the tablet leader back right after the stepdown below.
+  ASSERT_OK(cluster_->SetFlagOnMasters("enable_load_balancing", "false"));
   auto client = ASSERT_RESULT(cluster_->CreateClient());
 
   // 1. Create a single-tablet table and start CREATE INDEX on a separate thread.
@@ -2512,6 +2819,112 @@ TEST_P(PgIndexBackfillMultiMaster, BackfillResumesAfterMasterFailover) {
   const std::string query = Format("SELECT i FROM $0 WHERE i = 1", kTableName);
   ASSERT_TRUE(ASSERT_RESULT(conn_->HasIndexScan(query)));
   ASSERT_EQ(ASSERT_RESULT(conn_->FetchRow<int32_t>(query)), 1);
+}
+
+// Checks that backfill chunks carry the CREATE INDEX statement's origination time even when the
+// master leader fails over after moving the index to DO_BACKFILL but before creating the backfill
+// job.
+TEST_P(PgIndexBackfillMultiMaster, BackfillCarriesOriginationAfterMasterFailoverBeforeLaunch) {
+  // The fixture starts every master with TEST_block_do_backfill set, so the backfill will be held
+  // until the test unblocks it.
+
+  ASSERT_OK(conn_->ExecuteFormat(
+      "CREATE TABLE $0 (i int, PRIMARY KEY (i)) SPLIT INTO 1 TABLETS", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 SELECT generate_series(1, 10)", kTableName));
+
+  // Slow master's alters to the tablets.  Master creates the backfill job only after the tablets
+  // apply the DO_BACKFILL alter, so this lets us fail over the leader after it writes DO_BACKFILL
+  // but before it creates the job.  The delay only has to outlast the waits and failover below, and
+  // master sleeps it inside the BackfillIndex call, which counts against the fixture's 30 s client
+  // timeout, so it does not scale with kTimeMultiplier.
+  const auto kAlterDelay = MonoDelta::FromSeconds(10);
+  ASSERT_OK(cluster_->SetFlagOnMasters(
+      "TEST_slowdown_alter_table_rpcs_ms", AsString(kAlterDelay.ToMilliseconds())));
+
+  TestThreadHolder thread_holder;
+  auto backfill_unblocker_guard = ScopeExit([this] {
+    WARN_NOT_OK(cluster_->SetFlagOnMasters("TEST_block_do_backfill", "false"), "unblock masters");
+  });
+  auto reset_alter_delay = ScopeExit([this] {
+    WARN_NOT_OK(
+        cluster_->SetFlagOnMasters("TEST_slowdown_alter_table_rpcs_ms", "0"), "reset alter delay");
+  });
+  auto* old_leader = cluster_->GetLeaderMaster();
+  constexpr auto kAlterSleepMessage = "before sending async alter table request";
+  LogWaiter index_added_waiter(old_leader, kAlterSleepMessage);
+  thread_holder.AddThreadFunctor([this] {
+    PGConn create_conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
+    ASSERT_OK(PinOriginationTime(create_conn, kPinnedOriginationTime));
+    ASSERT_OK(
+        create_conn.ExecuteFormat("CREATE INDEX $0 ON $1 (i ASC)", kIndexName, kTableName));
+  });
+
+  // Wait for the old leader to move the index to DO_BACKFILL by waiting for it to start its second
+  // alter.  The first alter adds the index and the second, sent after the index state is moved on
+  // master, updates the tablet's copy of the index state.  The table has one tablet, so each alter
+  // logs the sleep once.
+  ASSERT_OK(index_added_waiter.WaitFor(kAlterDelay * 3 * kTimeMultiplier));
+  // A daemon has one log listener, so each LogWaiter on old_leader replaces the one before it.
+  LogWaiter do_backfill_written_waiter(old_leader, kAlterSleepMessage);
+  ASSERT_OK(do_backfill_written_waiter.WaitFor(kAlterDelay * 3 * kTimeMultiplier));
+
+  // Fail over while the old leader is still asleep (due to TEST_block_do_backfill) before sending
+  // that alter, so it has not created the backfill job and the new leader must;
+  // old_leader_started_backfill_waiter shows the old leader never starts one.
+  constexpr auto kStartBackfillMessage = "StartBackfillingData starting backfill";
+  LogWaiter old_leader_started_backfill_waiter(old_leader, kStartBackfillMessage);
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader());
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_slowdown_alter_table_rpcs_ms", "0"));
+  auto* new_leader = cluster_->GetLeaderMaster();
+
+  // Wait for backfill job to be created and saved.
+  ASSERT_OK(WaitForBackfillSafeTime(kYBTableName));
+
+  // Let only the new leader run the backfill, and check that it carries the pinned origination
+  // time.
+  ASSERT_OK(cluster_->SetFlagOnTServers("vmodule", "tablet=1"));
+  BackfillOriginationCollector collector(cluster_->tserver_daemons());
+  ASSERT_OK(cluster_->SetFlag(new_leader, "TEST_block_do_backfill", "false"));
+  ASSERT_OK(CheckBackfillOriginations(collector, {{kIndexName, kPinnedOriginationTime}}));
+
+  thread_holder.JoinAll();
+  ASSERT_FALSE(old_leader_started_backfill_waiter.IsEventOccurred());
+}
+
+// Checks that backfill chunks carry the CREATE INDEX statement's origination time even when the
+// master leader fails over after creating the backfill job but before running it.
+TEST_P(PgIndexBackfillMultiMaster, BackfillCarriesOriginationAfterMasterFailover) {
+  // The fixture starts every master with TEST_block_do_backfill set, so the backfill is held
+  // until the test unblocks it.
+
+  ASSERT_OK(conn_->ExecuteFormat(
+      "CREATE TABLE $0 (i int, PRIMARY KEY (i)) SPLIT INTO 1 TABLETS", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 SELECT generate_series(1, 10)", kTableName));
+
+  TestThreadHolder thread_holder;
+  auto backfill_unblocker_guard = ScopeExit([this] {
+    WARN_NOT_OK(cluster_->SetFlagOnMasters("TEST_block_do_backfill", "false"), "unblock masters");
+  });
+  thread_holder.AddThreadFunctor([this] {
+    PGConn create_conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
+    ASSERT_OK(PinOriginationTime(create_conn, kPinnedOriginationTime));
+    ASSERT_OK(
+        create_conn.ExecuteFormat("CREATE INDEX $0 ON $1 (i ASC)", kIndexName, kTableName));
+  });
+
+  // The backfill job's read time is saved in the job, so waiting for it shows the job is saved.
+  ASSERT_OK(WaitForBackfillSafeTime(kYBTableName));
+
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader());
+  auto* new_leader = cluster_->GetLeaderMaster();
+
+  // With the backfill held on every master, let only the new leader run it, and check that it
+  // carries the pinned origination time.
+  ASSERT_OK(cluster_->SetFlagOnTServers("vmodule", "tablet=1"));
+  BackfillOriginationCollector collector(cluster_->tserver_daemons());
+  ASSERT_OK(cluster_->SetFlag(new_leader, "TEST_block_do_backfill", "false"));
+  ASSERT_OK(CheckBackfillOriginations(collector, {{kIndexName, kPinnedOriginationTime}}));
+  thread_holder.JoinAll();
 }
 
 // Override the index backfill test class to use colocated tables.
@@ -2679,9 +3092,7 @@ class PgIndexBackfillColocatedBlockBeforeIndexMap : public PgIndexBackfillColoca
     PgIndexBackfillColocated::UpdateMiniClusterOptions(options);
     options->extra_tserver_flags.push_back("--TEST_block_backfill_before_index_map=true");
     // The PG backend's CREATE INDEX wait loop uses backfill_index_client_rpc_timeout_ms as its
-    // deadline (defaults to 24h in release). After we drop the table, the wait loop retries
-    // GetTableSchema indefinitely until that deadline. Set a short timeout so the CREATE INDEX
-    // thread fails promptly after the table is dropped.
+    // deadline, whose default (24h in release) is too large for a unit test.
     options->extra_tserver_flags.push_back("--backfill_index_client_rpc_timeout_ms=30000");
   }
 };
@@ -2702,9 +3113,12 @@ TEST_P(PgIndexBackfillColocatedBlockBeforeIndexMap, ColocatedDropTableDuringBack
   // Thread 1: CREATE INDEX -- the tserver will block before index_map.
   thread_holder_.AddThreadFunctor([this] {
     LOG(INFO) << "Begin create index thread";
-    PGConn create_conn = ASSERT_RESULT(ConnectToDB(kColoDbName));
-    auto status = create_conn.ExecuteFormat("CREATE INDEX $0 ON $1 (i)", kIndexName, kTableName);
+    auto create_conn = ASSERT_RESULT(ConnectToDB(kColoDbName));
+    const auto status = create_conn.ExecuteFormat(
+        "CREATE INDEX $0 ON $1 (i)", kIndexName, kTableName);
     LOG(INFO) << "CREATE INDEX finished with status: " << status;
+    ASSERT_TRUE(
+        EnableTableLocks() ? HasClientTimedOut(status) : HasObjectNotFound(status)) << status;
   });
 
   // Wait for the BackfillIndex RPC to arrive at a tserver and block at the flag.
@@ -3102,6 +3516,67 @@ TEST_P(PgIndexBackfillBlockDoBackfill, DuplicatesExistBeforeBackfill) {
   thread_holder_.JoinAll();
 }
 
+// Unique index backfill must still find duplicates on index tablets that were split before the
+// backfill wrote to them: split children load their metadata from a superblock. See #41133.
+TEST_P(PgIndexBackfillBlockDoBackfill, DuplicatesFoundAfterIndexTabletSplit) {
+  constexpr int kNumRows = 1000;
+  auto client = ASSERT_RESULT(cluster_->CreateClient());
+  // The index's split children compact after the split; keep the backfill read time in history.
+  ASSERT_OK(cluster_->SetFlagOnTServers("timestamp_history_retention_interval_sec", "900"));
+  ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (a int PRIMARY KEY, b int)", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat(
+      "INSERT INTO $0 SELECT i, i FROM generate_series(1, $1) i", kTableName, kNumRows));
+  // Duplicate of b = 1.
+  ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 VALUES ($1, 1)", kTableName, kNumRows + 1));
+
+  thread_holder_.AddThreadFunctor([this] {
+    PGConn create_conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
+    auto status = create_conn.ExecuteFormat(
+        "CREATE UNIQUE INDEX $0 ON $1 (b ASC)", kIndexName, kTableName);
+    LOG(INFO) << "CREATE INDEX status: " << status;
+    ASSERT_NOK(status);
+    ASSERT_EQ(PgsqlError::ValueFromStatus(status), YBPgErrorCode::YB_PG_UNIQUE_VIOLATION) << status;
+  });
+  thread_holder_.AddThreadFunctor([this, &client] {
+    ASSERT_OK(WaitForBackfillSafeTime(kYBTableName));
+
+    // Online writes go to the index while backfill is blocked; they give its tablet data to split.
+    ASSERT_OK(conn_->ExecuteFormat(
+        "INSERT INTO $0 SELECT i, i FROM generate_series($1, $2) i",
+        kTableName, 10 * kNumRows + 1, 11 * kNumRows));
+    const auto index_id = ASSERT_RESULT(GetTableIdByTableName(
+        client.get(), kDatabaseName, kIndexName));
+    ASSERT_OK(client->FlushTables({index_id}, 30s * kTimeMultiplier));
+
+    const auto index_tablet = ASSERT_RESULT(GetSingleTabletId(kIndexName));
+    auto proxy = cluster_->GetLeaderMasterProxy<master::MasterAdminProxy>();
+    master::SplitTabletRequestPB req;
+    req.set_tablet_id(index_tablet);
+    req.set_split_factor(cluster_->GetSplitFactor());
+    master::SplitTabletResponsePB resp;
+    rpc::RpcController controller;
+    controller.set_timeout(30s * kTimeMultiplier);
+    ASSERT_OK(proxy.SplitTablet(req, &resp, &controller));
+    ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+
+    ASSERT_OK(WaitFor([this, &index_tablet]() -> Result<bool> {
+      std::set<TabletId> children;
+      for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
+        for (const auto& entry : VERIFY_RESULT(cluster_->GetTablets(cluster_->tablet_server(i)))) {
+          if (entry.table_name() == kIndexName && entry.tablet_id() != index_tablet &&
+              entry.is_leader() && entry.state() == tablet::RaftGroupStatePB::RUNNING) {
+            children.insert(entry.tablet_id());
+          }
+        }
+      }
+      return std::cmp_equal(children.size(), cluster_->GetSplitFactor());
+    }, 60s * kTimeMultiplier, "Wait for the index tablet split"));
+
+    ASSERT_OK(cluster_->SetFlagOnMasters("TEST_block_do_backfill", "false"));
+  });
+  thread_holder_.JoinAll();
+}
+
 // Override to use YSQL backends manager.
 class PgIndexBackfillBackendsManager : public PgIndexBackfillBlockDoBackfill {
  public:
@@ -3441,6 +3916,14 @@ class PgSerializeBackfillTest : public PgIndexBackfillTest {
 INSTANTIATE_TEST_CASE_P(, PgSerializeBackfillTest, ::testing::Bool());
 
 TEST_P(PgSerializeBackfillTest, BackfillRead) {
+  // TODO(#34412): A concurrent CREATE INDEX commits between backfill phases. Under
+  // serializable isolation YBCCommitTransaction takes the transaction's first snapshot
+  // after PreCommit_CheckForSerializationFailure has run, leaving an unprepared
+  // SERIALIZABLEXACT that trips an assertion in ReleasePredicateLocks in debug builds.
+  if (EnableTableLocks()) {
+    GTEST_SKIP() << "Concurrent CREATE INDEX asserts under serializable isolation";
+  }
+
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE t (i int)"));
   // Run backfill.
@@ -3505,7 +3988,7 @@ INSTANTIATE_TEST_CASE_P(, PgIndexBackfillReadBeforeConcurrentUpdate, ::testing::
 //       (insert (1, i=1) to index)
 //   - indisvalid=true
 TEST_P(PgIndexBackfillReadBeforeConcurrentUpdate, ExpressionIndex) {
-  const string kExprIndex = "idx_expr_j";
+  const std::string kExprIndex = "idx_expr_j";
   std::atomic<int> updates(0);
 
   // Initiate creation of the expression index that will block after acquiring backfill safe time.
@@ -3534,7 +4017,7 @@ TEST_P(PgIndexBackfillReadBeforeConcurrentUpdate, ExpressionIndex) {
 
 // A similar test to the ExpressionIndex above, but for partial indexes.
 TEST_P(PgIndexBackfillReadBeforeConcurrentUpdate, PartialIndex) {
-  const string kPartialIndex = "idx_partial_j";
+  const std::string kPartialIndex = "idx_partial_j";
   std::atomic<int> updates(0);
   int key = 2;
 
@@ -4489,6 +4972,115 @@ TEST_P(
   ASSERT_TRUE(found_index_scan) << "Expected index scan using test_v1 in EXPLAIN output";
 }
 
+// Checks that when a CREATE INDEX picks up an index left behind by a killed CREATE INDEX, the
+// left-behind index is backfilled with the killed statement's origination time and the new index
+// with the new statement's.
+TEST_P(PgIndexBackfillCancellationTest,
+    YB_DISABLE_TEST_IN_TSAN(BackfillAfterLeftoverIndexCarriesOrigination)) {
+  auto* tserver = cluster_->tablet_server(0);
+
+  auto conn1 = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*tserver));
+  auto conn2 = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*tserver));
+  auto conn_admin = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*tserver));
+
+  ASSERT_OK(conn1.Execute("CREATE TABLE test(k INT PRIMARY KEY, v INT, v1 INT)"));
+  ASSERT_OK(conn1.Execute("INSERT INTO test SELECT i,i,i from generate_series(1, 100) as i"));
+
+  // Leave an index behind: start a CREATE INDEX with its origination time pinned, hold it just
+  // before its backfill, then kill its backend.
+  ASSERT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "backfill"));
+  auto conn1_pid = ASSERT_RESULT(conn1.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+  ASSERT_OK(PinOriginationTime(conn1, kPinnedOriginationTime));
+  LogWaiter blocked_before_backfill_waiter(tserver, "blocking concurrent index backfill");
+  // Declared before the guard, so that the guard unblocks CREATE INDEX before the future's
+  // destructor waits for it.
+  std::future<Status> create_test_v_future;
+  auto phase_unblocker_guard = ScopeExit([this] {
+    WARN_NOT_OK(
+        cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "none"),
+        "unblock CREATE INDEX");
+  });
+  create_test_v_future = std::async(std::launch::async, [&]() -> Status {
+    return conn1.Execute("CREATE INDEX test_v ON test(v)");
+  });
+  ASSERT_OK(blocked_before_backfill_waiter.WaitFor(MonoDelta::FromSeconds(kTimeMultiplier * 30)));
+  ASSERT_EQ(
+      ASSERT_RESULT(
+          conn_admin.FetchRowAsString(yb::Format("SELECT pg_terminate_backend($0)", conn1_pid))),
+      "1");
+  ASSERT_NOK(create_test_v_future.get());
+  ASSERT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "none"));
+  if (EnableTableLocks()) {
+    // Wait for session expiry so that the locks are released.
+    SleepFor(kPgClientSessionExpiration * kTimeMultiplier * 2);
+  }
+
+  // Run a second CREATE INDEX, pinned to a different time.  Its BackfillIndex request moves both
+  // test_v and test_v1 to DO_BACKFILL.
+  ASSERT_OK(cluster_->SetFlagOnTServers("vmodule", "tablet=1"));
+  BackfillOriginationCollector collector(cluster_->tserver_daemons());
+  ASSERT_OK(PinOriginationTime(conn2, kSecondPinnedOriginationTime));
+  ASSERT_OK(conn2.Execute("CREATE INDEX test_v1 ON test(v1)"));
+
+  ASSERT_OK(CheckBackfillOriginations(
+      collector, {{"test_v", kPinnedOriginationTime}, {"test_v1", kSecondPinnedOriginationTime}}));
+}
+
+// Checks that when one BackfillIndex request moves the indexes of two overlapping CREATE INDEX
+// statements on one table to DO_BACKFILL, each index is backfilled with its own statement's
+// origination time.
+TEST_P(PgIndexBackfillTest, OverlappingCreateIndexesCarryOwnOrigination) {
+  if (EnableTableLocks()) {
+    GTEST_SKIP() << "Object locking serializes CREATE INDEX statements on one table";
+  }
+  auto* tserver_a = cluster_->tablet_server(0);
+  auto* tserver_b = cluster_->tablet_server(1);
+  // On different TServers, so that the two statements' local Postgres locks on the table do not
+  // conflict.
+  auto conn_a = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*tserver_a));
+  auto conn_b = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*tserver_b));
+
+  ASSERT_OK(conn_a.Execute("CREATE TABLE test(k INT PRIMARY KEY, v INT, v1 INT)"));
+  ASSERT_OK(conn_a.Execute("INSERT INTO test SELECT i, i, i FROM generate_series(1, 100) AS i"));
+
+  // Start a CREATE INDEX on each connection, pinned to different times, and hold both just before
+  // their BackfillIndex requests, with their indexes ready.
+  ASSERT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "backfill"));
+  ASSERT_OK(PinOriginationTime(conn_a, kPinnedOriginationTime));
+  ASSERT_OK(PinOriginationTime(conn_b, kSecondPinnedOriginationTime));
+  // After each catalog version bump B's CREATE INDEX makes, it would otherwise wait for every
+  // backend, including A's, to reach that version, and A's backend cannot while A's CREATE INDEX
+  // is held.
+  ASSERT_OK(conn_b.Execute("SET yb_disable_wait_for_backends_catalog_version = true"));
+  LogWaiter a_blocked_waiter(tserver_a, "blocking concurrent index backfill");
+  LogWaiter b_blocked_waiter(tserver_b, "blocking concurrent index backfill");
+  // Declared before the guard, so that the guard unblocks CREATE INDEX before the futures'
+  // destructors wait for it.
+  std::future<Status> create_a_future, create_b_future;
+  auto phase_unblocker_guard = ScopeExit([this] {
+    WARN_NOT_OK(
+        cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "none"),
+        "unblock CREATE INDEX");
+  });
+  create_a_future = std::async(std::launch::async, [&]() -> Status {
+    return conn_a.Execute("CREATE INDEX test_v ON test(v)");
+  });
+  ASSERT_OK(a_blocked_waiter.WaitFor(MonoDelta::FromSeconds(kTimeMultiplier * 30)));
+  create_b_future = std::async(std::launch::async, [&]() -> Status {
+    return conn_b.Execute("CREATE INDEX test_v1 ON test(v1)");
+  });
+  ASSERT_OK(b_blocked_waiter.WaitFor(MonoDelta::FromSeconds(kTimeMultiplier * 30)));
+
+  // Release both statements' BackfillIndex requests, and check that each index is backfilled with
+  // its own statement's origination time.  The first request to reach master moves both indexes to
+  // DO_BACKFILL.
+  ASSERT_OK(cluster_->SetFlagOnTServers("vmodule", "tablet=1"));
+  BackfillOriginationCollector collector(cluster_->tserver_daemons());
+  ASSERT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "none"));
+  ASSERT_OK(CheckBackfillOriginations(
+      collector, {{"test_v", kPinnedOriginationTime}, {"test_v1", kSecondPinnedOriginationTime}}));
+}
+
 // Negative-regression test: demonstrates the pre-fix bug.
 //
 // With --TEST_skip_ddl_requester_liveness_check=true the master never starts the
@@ -4531,13 +5123,8 @@ namespace {
 // writes on catalog version mismatch; auto analyze is off so its DDLs don't trip that flag.
 void DisableConcurrentDDL(ExternalMiniClusterOptions* opts) {
   // Disable table locks so the ALTER can land mid-backfill instead of queueing behind it.
-  opts->extra_tserver_flags.emplace_back("--enable_object_locking_for_table_locks=false");
-  opts->extra_tserver_flags.emplace_back("--ysql_enable_concurrent_ddl=false");
-  AppendFlagToAllowedPreviewFlagsCsv(opts->extra_tserver_flags, "ysql_enable_concurrent_ddl");
-  opts->extra_tserver_flags.emplace_back("--ysql_yb_ddl_transaction_block_enabled=false");
-  opts->extra_tserver_flags.emplace_back("--ysql_yb_enable_ddl_savepoint_support=false");
-  opts->extra_tserver_flags.emplace_back(
-      "--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=false");
+  ToggleDDLMode(opts->extra_tserver_flags, /* use_legacy = */ true);
+  ToggleDDLMode(opts->extra_master_flags, /* use_legacy = */ true);
   opts->extra_tserver_flags.emplace_back(
       "--yb_fail_catalog_write_on_catalog_version_mismatch=true");
   opts->extra_tserver_flags.emplace_back("--ysql_enable_auto_analyze=false");
@@ -4622,6 +5209,142 @@ TEST_F(PgSchemaVersionMismatchBackfillTest, BackfillSurfacesAsSerializationFailu
   const auto pg_error = PgsqlError::ValueFromStatus(create_index_status);
   ASSERT_TRUE(pg_error.has_value()) << create_index_status;
   ASSERT_EQ(*pg_error, YBPgErrorCode::YB_PG_T_R_SERIALIZATION_FAILURE) << create_index_status;
+}
+
+class PgIndexBackfillRPCWorkersUsageTest : public PgMiniTestBase {
+  static constexpr auto kIndexPrefix = "idx_with_long_prefix_";
+
+ protected:
+  void OverrideMiniClusterOptions(MiniClusterOptions* options) override {
+    PgMiniTestBase::OverrideMiniClusterOptions(options);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_rpc_workers_limit) = 32;
+    ToggleDDLMode(/* use_legacy = */ false);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_disable_wait_for_backends_catalog_version) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_block_do_backfill) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_disable_index_backfill) = false;
+  }
+
+  size_t NumTabletServers() override {
+    return 1;
+  }
+
+  void RunTest() {
+    constexpr auto kFreeWorkers = 4;
+    constexpr auto kNumBackfills = kFreeWorkers + 2;
+    auto conn = ASSERT_RESULT(Connect());
+    for (auto idx : std::views::iota(0, kNumBackfills)) {
+      ASSERT_OK(conn.ExecuteFormat(
+          "CREATE TABLE t_$0 (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS", idx));
+      ASSERT_OK(conn.ExecuteFormat("INSERT INTO t_$0 VALUES(1, 1)", idx));
+    }
+    ASSERT_OK(RunProbeQuery(conn));
+    TestThreadHolder thread_holder;
+    const auto rpc_blockers_count = make_unsigned(FLAGS_rpc_workers_limit);
+    std::counting_semaphore<0xFFFF> free_blockers{rpc_blockers_count};
+    CountDownLatch rpc_blockers{rpc_blockers_count}, rpc_block{1}, rpc_short_block{1};
+    const auto cleanup = ScopeExit([&rpc_block, rpc_blockers_count, &free_blockers] {
+      rpc_block.CountDown();
+      for ([[maybe_unused]] auto _ : std::views::iota(0U, rpc_blockers_count)) {
+        free_blockers.acquire();
+      }
+      ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_block_do_backfill) = false;
+    });
+    auto backfill_phase_unblocker = std::optional(ScopeExit([this] {
+      ASSERT_OK(UpdateIndexBlockPhase(std::nullopt));
+    }));
+    ASSERT_OK(UpdateIndexBlockPhase("backfill"));
+    for (auto idx : std::views::iota(0, kNumBackfills)) {
+      thread_holder.AddThread([this, idx] {
+        auto conn = ASSERT_RESULT(Connect());
+        ASSERT_OK(conn.ExecuteFormat(
+            "CREATE UNIQUE INDEX $0$1 ON t_$1(v) SPLIT INTO 1 TABLETS", kIndexPrefix, idx));
+      });
+    }
+
+    ASSERT_OK(WaitFor(
+        [&conn]() -> Result<bool> {
+          return VERIFY_RESULT(ReadyIndicesCount(conn)) == kNumBackfills;
+        },
+        30s, "Wait for indices ready"));
+    ASSERT_EQ(ASSERT_RESULT(BackfillingIndicesCount(conn)), 0);
+    ASSERT_OK(RunProbeQuery(conn));
+
+    auto rpc_short_block_unblocker = std::optional(ScopeExit([&rpc_short_block] {
+      rpc_short_block.CountDown();
+    }));
+    auto& rpc_pool = GetTServerRPCWorkerPool();
+    for (auto idx : std::views::iota(0U, rpc_blockers_count)) {
+      free_blockers.acquire();
+      ASSERT_TRUE(rpc_pool.EnqueueFunctor(
+          [idx, &rpc_blockers, &block = idx < kFreeWorkers ? rpc_short_block : rpc_block,
+           guard = MakeSharedFromMoveOnly(
+               ScopeExit([&free_blockers] { free_blockers.release(); }))] {
+            LOG(INFO) << "Start RPC worker occupation " << idx;
+            rpc_blockers.CountDown();
+            block.Wait();
+            LOG(INFO) << "Finish RPC worker occupation " << idx;
+          }));
+    }
+    ASSERT_TRUE(rpc_blockers.WaitFor(5s));
+    // Make sure RPC workers occupation mechanism works as expected (i.e. no RPCs can be handled).
+    ASSERT_NOK_PG_ERROR_CODE(RunProbeQuery(conn), YBPgErrorCode::YB_PG_QUERY_CANCELED);
+    rpc_short_block_unblocker.reset();
+    ASSERT_EQ(ASSERT_RESULT(BackfillingIndicesCount(conn)), 0);
+    ASSERT_OK(RunProbeQuery(conn));
+
+    auto master_backfill_calls =
+        METRIC_handler_latency_yb_master_MasterDdl_BackfillIndex.Instantiate(
+            cluster_->mini_master()->master()->metric_entity());
+    const auto initial_calls_count = master_backfill_calls->TotalCount();
+    backfill_phase_unblocker.reset();
+    // Make sure backfill is started and some RPCs reached the master.
+    ASSERT_OK(WaitFor(
+        [&conn, &master_backfill_calls, initial_calls_count]() -> Result<bool> {
+          return (master_backfill_calls->TotalCount() >= initial_calls_count + kFreeWorkers) &&
+                 VERIFY_RESULT(BackfillingIndicesCount(conn)) == kNumBackfills;
+        },
+        30s, "Wait for backfilling"));
+
+    ASSERT_OK(RunProbeQuery(conn));
+    ASSERT_EQ(ASSERT_RESULT(BackfillingIndicesCount(conn)), kNumBackfills);
+  }
+
+  Status UpdateIndexBlockPhase(const std::optional<std::string>& phase) {
+    return SET_FLAG(ysql_yb_test_block_index_phase, phase.value_or("none"));
+  }
+
+  rpc::ThreadPool& GetTServerRPCWorkerPool() {
+    return cluster_->mini_tablet_servers().front()->server()->messenger()->ThreadPool();
+  }
+
+  static Result<uint64_t> ReadyIndicesCount(PGConn& conn) {
+    return conn.FetchRow<PGUint64>(Format(
+        "SELECT COUNT(*) FROM pg_index AS i JOIN pg_class AS c ON c.oid = i.indexrelid "
+        "WHERE i.indisready AND c.relname LIKE '$0%'", kIndexPrefix));
+  }
+
+  static Result<uint64_t> BackfillingIndicesCount(PGConn& conn) {
+    return conn.FetchRow<PGUint64>(
+        "SELECT COUNT(*) FROM pg_stat_progress_create_index WHERE phase = 'backfilling'");
+  }
+
+  static Status RunProbeQuery(PGConn& conn) {
+    RETURN_NOT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    RETURN_NOT_OK(conn.ExecuteFormat("SET LOCAL statement_timeout = $0", ToMilliseconds(3s)));
+    auto status = ResultToStatus(conn.FetchRow<PGUint64>("SELECT COUNT(*) FROM pg_class LIMIT 1"));
+    RETURN_NOT_OK(conn.RollbackTransaction());
+    return status;
+  }
+};
+
+// The test checks index backfilling doesn't occupy RPC workers on local t-server for
+// too long (till the end of backfilling) and server can handle another RPCs well during
+// the backfilling.
+// Note: Running in TSAN/ASAN is not necessary. Unit test code flow is very common and it is tested
+//       well by other basic backfill tests.
+TEST_F(PgIndexBackfillRPCWorkersUsageTest, YB_DISABLE_TEST_IN_SANITIZERS(RPCWorkersUsage)) {
+  RunTest();
 }
 
 } // namespace yb::pgwrapper

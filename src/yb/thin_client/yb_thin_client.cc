@@ -80,6 +80,7 @@
 #include "yb/util/slice.h"
 #include "yb/util/status.h"
 #include "yb/util/status_format.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/tsan_util.h"
 
 DECLARE_bool(use_libunwind_for_stack_trace_collection);
@@ -121,6 +122,9 @@ struct ybthin_connection {
   std::vector<std::unique_ptr<tserver::ThinClientServiceProxy>> proxies;
   // The host new sessions open on.
   std::atomic<size_t> host_index{0};
+  // Bumped when a session on this connection is lost, since the next socket may reach another
+  // tserver. Sessions opened at an older epoch reopen before their next use.
+  std::atomic<uint64_t> epoch{0};
 };
 
 // One ThinClientService session. The server keeps no per-session state, so Performs need no
@@ -132,6 +136,7 @@ struct ybthin_session {
   bool open GUARDED_BY(mutex) = false;
   // Session ids are local to a tserver, so a session lives on the host it was opened on.
   size_t host_index GUARDED_BY(mutex) = 0;
+  uint64_t conn_epoch GUARDED_BY(mutex) = 0;  // the connection's epoch it was opened at
   uint32_t generation GUARDED_BY(mutex) = 0;
   uint64_t session_id GUARDED_BY(mutex) = 0;
   uint64_t stmt_id GUARDED_BY(mutex) = 1;
@@ -239,20 +244,25 @@ bool IsAlreadyReplicatedWrite(const Status& status) {
   return status.IsAlreadyPresent() && !yb::PgsqlError::ValueFromStatus(status);
 }
 
+// The tserver does not know the session or is shutting it down (ThinClientService's
+// SessionLostStatus). Tservers older than SESSION_LOST send these statuses without the code.
+bool IsSessionLost(const Status& status) {
+  if (const auto ts_error = tserver::TabletServerError::ValueFromStatus(status)) {
+    return *ts_error == tserver::TabletServerErrorPB::SESSION_LOST;
+  }
+  if (status.IsInvalidArgument()) {
+    return status.message().starts_with(Slice("Unknown session"));
+  }
+  return status.IsShutdownInProgress() && status.message() == Slice("Session is shutting down");
+}
+
 ybthin_status FromStatus(const Status& status) {
   if (status.ok()) {
     return OkStatus();
   }
-  auto code = ClassifyStatus(status);
-  const auto msg = status.ToString();
-  // A dropped/expired session surfaces as an app error; steer the caller to reconnect.
-  if (code == YBTHIN_OTHER || code == YBTHIN_INVALID) {
-    if (msg.find("ession") != std::string::npos &&
-        (msg.find("nknown") != std::string::npos || msg.find("xpired") != std::string::npos)) {
-      code = YBTHIN_NETWORK;
-    }
-  }
-  return MakeStatus(code, msg);
+  // A lost session surfaces as an app error; steer the caller to reconnect.
+  const auto code = IsSessionLost(status) ? YBTHIN_NETWORK : ClassifyStatus(status);
+  return MakeStatus(code, status.ToString());
 }
 
 Status BindToQLValue(const ybthin_bind& bind, yb::QLValuePB* out) {
@@ -325,10 +335,25 @@ Result<std::string> ReadFile(const char* path) {
   return data.ToString();
 }
 
-// `create` opens a new session and returns its assigned id; otherwise `session_id` is kept alive.
+// Our socket to the connection's host broke, or the tserver lost the session: the next socket
+// may reach a tserver that never issued the connection's session ids, so drop them all. A
+// NetworkError the tserver returns is about its own work. Only the first loss seen at `epoch` bumps
+// it, and a call to a host the connection has moved off bumps nothing.
+void MaybeDropConnectionSessions(
+    ybthin_connection& conn, size_t host, uint64_t epoch, const Status& status, bool from_tserver) {
+  if (host != conn.host_index.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (from_tserver ? IsSessionLost(status) : status.IsNetworkError()) {
+    conn.epoch.compare_exchange_strong(epoch, epoch + 1, std::memory_order_acq_rel);
+  }
+}
+
+// `create` opens a new session on `host` and returns its id; otherwise `session_id` is kept alive.
+// `conn_epoch` is the connection's epoch the call is sent at.
 Result<uint64_t> DoHeartbeat(
-    const tserver::ThinClientServiceProxy& proxy, const MonoDelta& timeout, bool create,
-    uint64_t session_id) {
+    ybthin_connection& conn, size_t host, uint64_t conn_epoch, const MonoDelta& timeout,
+    bool create, uint64_t session_id) {
   tserver::ThinHeartbeatRequestPB req;
   if (!create) {
     req.set_session_id(session_id);
@@ -336,7 +361,12 @@ Result<uint64_t> DoHeartbeat(
   tserver::ThinHeartbeatResponsePB resp;
   rpc::RpcController controller;
   controller.set_timeout(timeout);
-  RETURN_NOT_OK(proxy.Heartbeat(req, &resp, &controller));
+  Status rpc_status = conn.proxies[host]->Heartbeat(req, &resp, &controller);
+  if (!rpc_status.ok()) {
+    MaybeDropConnectionSessions(conn, host, conn_epoch, rpc_status, /* from_tserver= */ false);
+    return rpc_status;
+  }
+  // A failed reply is about the one session, so the caller, which knows its generation, decides.
   RETURN_NOT_OK(yb::ResponseStatus(resp));
   return resp.session_id();
 }
@@ -396,11 +426,13 @@ Status OpenSession(
   auto& conn = ConnectionOf(client, session);
   session.open = false;
   uint64_t session_id = 0;
+  uint64_t epoch = 0;
   const size_t opened_host = VERIFY_RESULT(RunOnHosts(
       client, conn, try_every_host ? client.hosts.size() : 1, /* timeout_means_down= */ true,
       [&](size_t host) -> Status {
+        epoch = conn.epoch.load(std::memory_order_acquire);
         session_id =
-            VERIFY_RESULT(DoHeartbeat(*conn.proxies[host], timeout, /* create= */ true, 0));
+            VERIFY_RESULT(DoHeartbeat(conn, host, epoch, timeout, /* create= */ true, 0));
         return Status::OK();
       }));
   // A session lives on the host it opened on, so at create the connection follows it there.
@@ -414,16 +446,19 @@ Status OpenSession(
   session.host_index = opened_host;
   // The replaced id is left for its tserver to expire, since a reopen follows a failure there.
   session.session_id = session_id;
+  session.conn_epoch = epoch;
   ++session.generation;
   session.open = true;
   return Status::OK();
 }
 
-// False for a dropped session, and for one stranded on a host its connection has moved off.
+// False for a dropped session, for one stranded on a host its connection has moved off, and for one
+// opened before its connection last lost a session.
 bool IsSessionUsable(const ybthin_client& client, const ybthin_session& session)
     REQUIRES(session.mutex) {
-  const size_t conn_host = ConnectionOf(client, session).host_index.load(std::memory_order_acquire);
-  return session.open && session.host_index == conn_host;
+  const auto& conn = ConnectionOf(client, session);
+  return session.open && session.host_index == conn.host_index.load(std::memory_order_acquire) &&
+         session.conn_epoch == conn.epoch.load(std::memory_order_acquire);
 }
 
 Status EnsureSessionOpen(ybthin_client& client, ybthin_session& session)
@@ -458,19 +493,21 @@ ybthin_session& NextWriteSession(ybthin_client& client) {
 }
 
 // The shim's own envelope around the server's paging state, handed back to the caller opaquely:
-//   [magic][version][u32 read-session index][u32 generation][u64 read_ht]
+//   [magic][version][u32 read-session index][u32 generation][u64 read_ht][u8 flags]
 //   + the server's paging state.
 // A continuation routes back to the same session (generation-checked) and replays the read time its
 // scan was served at, so every page reads at one snapshot without the server tracking read points.
-// Nothing in YugabyteDB defines this format -- pggate keeps the equivalent state in process memory
-// and never serializes it. Version 3 replaced the read serial with the read time itself; bump the
-// version for any further layout change.
+// The flags carry the scan's read_from_followers, so every page of a follower scan asks for a
+// follower. Nothing in YugabyteDB defines this format -- pggate keeps the equivalent state in
+// process memory and never serializes it. Version 3 replaced the read serial with the read time
+// itself, version 4 added the flags; bump the version for any further layout change.
 constexpr uint8_t kPagingMagic = 0xB1;
-constexpr uint8_t kPagingVersion = 3;
+constexpr uint8_t kPagingVersion = 4;
 constexpr size_t kPagingPrefixLen = 2;  // magic + version
+constexpr uint8_t kPagingFlagReadFromFollowers = 0x01;
 // Derived from the layout above so the writer, the reader and the length cannot drift apart.
 constexpr size_t kPagingHeaderLen =
-    kPagingPrefixLen + 2 * sizeof(uint32_t) + sizeof(uint64_t);
+    kPagingPrefixLen + 2 * sizeof(uint32_t) + sizeof(uint64_t) + sizeof(uint8_t);
 
 void AppendU32LE(std::string* out, uint32_t value) {
   char buf[sizeof(value)];
@@ -496,9 +533,11 @@ uint64_t ReadU64LE(const uint8_t** cursor) {
   return value;
 }
 
+YB_STRONGLY_TYPED_BOOL(ReadFromFollowers);
+
 std::string WrapPagingState(
     uint32_t session_index, uint32_t generation, uint64_t read_ht,
-    const std::string& server_paging_state) {
+    ReadFromFollowers read_from_followers, const std::string& server_paging_state) {
   std::string out;
   out.reserve(kPagingHeaderLen + server_paging_state.size());
   out.push_back(static_cast<char>(kPagingMagic));
@@ -506,6 +545,7 @@ std::string WrapPagingState(
   AppendU32LE(&out, session_index);
   AppendU32LE(&out, generation);
   AppendU64LE(&out, read_ht);
+  out.push_back(static_cast<char>(read_from_followers ? kPagingFlagReadFromFollowers : 0));
   out.append(server_paging_state);
   return out;
 }
@@ -515,6 +555,8 @@ struct PinInfo {
   uint32_t generation;
   // Replayed by a continuation so the server restores the scan's read point.
   uint64_t read_ht;
+  // Replayed alongside it, so the continuation is served by a follower like its first page.
+  ReadFromFollowers read_from_followers = ReadFromFollowers::kFalse;
   Slice server_paging_state;
 };
 
@@ -527,6 +569,7 @@ Result<PinInfo> UnwrapPagingState(const uint8_t* data, size_t len) {
   pin.session_index = ReadU32LE(&cursor);
   pin.generation = ReadU32LE(&cursor);
   pin.read_ht = ReadU64LE(&cursor);
+  pin.read_from_followers = ReadFromFollowers((*cursor++ & kPagingFlagReadFromFollowers) != 0);
   pin.server_paging_state = Slice(cursor, data + len);
   return pin;
 }
@@ -595,16 +638,28 @@ struct SessionCall {
   ybthin_client* client;
   ybthin_session* session;
   size_t host_index;    // the host the session lives on, which the Perform was sent to
+  uint64_t conn_epoch;  // the connection epoch the session was opened at
   uint32_t generation;  // session incarnation the Perform ran at
 };
 
-// A Perform with no reply moves its connection off a host that is down, and drops its session.
-ybthin_status OnRpcFailed(const SessionCall& call, const Status& rpc_status) {
-  if (!IsHostUp(rpc_status, /* timeout_means_down= */ false)) {
-    MoveOffHost(
-        *call.client, ConnectionOf(*call.client, *call.session), call.host_index, rpc_status);
+bool IsCurrentGeneration(ybthin_session& session, uint32_t generation) {
+  std::lock_guard<std::mutex> lock(session.mutex);
+  return session.generation == generation;
+}
+
+// The caller's status for a Perform that failed with `status`, from the RPC or, if `from_tserver`,
+// from the tserver's reply. A Perform with no reply moves its connection off a host that is down,
+// and drops its session.
+ybthin_status PerformFailed(const SessionCall& call, const Status& status, bool from_tserver) {
+  auto& conn = ConnectionOf(*call.client, *call.session);
+  // A reply about a session that has since been reopened says nothing about the connection.
+  if (!from_tserver || IsCurrentGeneration(*call.session, call.generation)) {
+    MaybeDropConnectionSessions(conn, call.host_index, call.conn_epoch, status, from_tserver);
   }
-  auto st = FromStatus(rpc_status);
+  if (!from_tserver && !IsHostUp(status, /* timeout_means_down= */ false)) {
+    MoveOffHost(*call.client, conn, call.host_index, status);
+  }
+  auto st = FromStatus(status);
   MaybeMarkSessionDead(*call.session, call.generation, st);
   return st;
 }
@@ -619,6 +674,9 @@ struct ReadCall : SessionCall {
   // The read time this batch was pinned to, either by the caller or, for a continuation, by the
   // scan. 0 means the server picked one, which FinishRead reads out of the response paging state.
   uint64_t read_ht;
+  // Whether the batch asks for followers: the caller's choice for a fresh batch, the scan's own
+  // for a continuation. Wrapped into the response paging state so the next page asks again.
+  ReadFromFollowers read_from_followers = ReadFromFollowers::kFalse;
   tserver::ThinPerformRequestPB req;
   tserver::ThinPerformResponsePB resp;
   rpc::RpcController controller;
@@ -749,14 +807,12 @@ void FinishRead(ReadCall* read_call) {
 
   Status rpc_status = call->controller.status();
   if (!rpc_status.ok()) {
-    call->cb(call->ctx, OnRpcFailed(*call, rpc_status), nullptr);
+    call->cb(call->ctx, PerformFailed(*call, rpc_status, /* from_tserver= */ false), nullptr);
     return;
   }
   Status app_status = yb::ResponseStatus(call->resp);
   if (!app_status.ok()) {
-    auto st = FromStatus(app_status);
-    MaybeMarkSessionDead(*call->session, call->generation, st);
-    call->cb(call->ctx, st, nullptr);
+    call->cb(call->ctx, PerformFailed(*call, app_status, /* from_tserver= */ true), nullptr);
     return;
   }
   const size_t n_ops = call->op_target_types.size();
@@ -766,11 +822,22 @@ void FinishRead(ReadCall* read_call) {
   }
   // A Perform fails/read-restarts as a unit, so any op error fails the whole call with no partial
   // results.
+  // The batch's snapshot is the time we pinned, or the one the server reports in a paging state. A
+  // page that ends at a tablet boundary reports none, so find it before stamping any continuation.
+  // One Perform reads at one time, so every op that reports one reports the same, and equals any
+  // pinned time.
+  uint64_t batch_read_ht = call->read_ht;
   for (size_t op_idx = 0; op_idx < n_ops; ++op_idx) {
     const auto& op = call->resp.responses(static_cast<int>(op_idx));
     if (op.status() != yb::PgsqlResponsePB::PGSQL_STATUS_OK) {
       call->cb(call->ctx, PgsqlResponseError(op), nullptr);
       return;
+    }
+    if (op.has_paging_state() && op.paging_state().read_time().has_read_ht()) {
+      const uint64_t op_read_ht = op.paging_state().read_time().read_ht();
+      DCHECK(batch_read_ht == 0 || batch_read_ht == op_read_ht)
+          << "batch read time " << batch_read_ht << " but an op reported " << op_read_ht;
+      batch_read_ht = op_read_ht;
     }
   }
 
@@ -778,10 +845,6 @@ void FinishRead(ReadCall* read_call) {
   result->n_ops = n_ops;
   result->results = static_cast<ybthin_read_op_result*>(
       calloc(n_ops ? n_ops : 1, sizeof(ybthin_read_op_result)));
-
-  // A fresh batch's snapshot is reported in the paging state; surface it so the caller can pin
-  // follow-up batches to the same one.
-  uint64_t picked_read_ht = 0;
 
   for (size_t op_idx = 0; op_idx < n_ops; ++op_idx) {
     const auto& op = call->resp.responses(static_cast<int>(op_idx));
@@ -809,22 +872,15 @@ void FinishRead(ReadCall* read_call) {
     // No paging_state means the scan is exhausted. Otherwise add the pinning header, so a
     // continuation returns to this batch's session.
     if (op.has_paging_state()) {
-      if (op.paging_state().read_time().has_read_ht()) {
-        picked_read_ht = op.paging_state().read_time().read_ht();
-      }
-      // The next page has to read at this page's snapshot: the time we pinned, or the one the
-      // server picked and reported here.
-      const uint64_t scan_read_ht = call->read_ht != 0 ? call->read_ht : picked_read_ht;
       std::string srv;
       op.paging_state().SerializeToString(&srv);
       std::string wrapped = WrapPagingState(
-          call->session_index, call->generation, scan_read_ht, srv);
+          call->session_index, call->generation, batch_read_ht, call->read_from_followers, srv);
       op_result.paging_state = DupBytes(wrapped.data(), wrapped.size());
       op_result.paging_state_len = wrapped.size();
     }
   }
-  // Pinned batch: echo the time we sent. Fresh batch: report the server-picked one.
-  result->used_read_time_ht = call->read_ht != 0 ? call->read_ht : picked_read_ht;
+  result->used_read_time_ht = batch_read_ht;
   call->cb(call->ctx, OkStatus(), result);
 }
 
@@ -833,7 +889,7 @@ void FinishWrite(WriteCall* write_call) {
 
   Status rpc_status = call->controller.status();
   if (!rpc_status.ok()) {
-    call->cb(call->ctx, OnRpcFailed(*call, rpc_status));
+    call->cb(call->ctx, PerformFailed(*call, rpc_status, /* from_tserver= */ false));
     return;
   }
   Status app_status = yb::ResponseStatus(call->resp);
@@ -845,9 +901,7 @@ void FinishWrite(WriteCall* write_call) {
       call->cb(call->ctx, OkStatus());
       return;
     }
-    auto st = FromStatus(app_status);
-    MaybeMarkSessionDead(*call->session, call->generation, st);
-    call->cb(call->ctx, st);
+    call->cb(call->ctx, PerformFailed(*call, app_status, /* from_tserver= */ true));
     return;
   }
   // A dropped row is an error, never a silent short write.
@@ -955,6 +1009,9 @@ ybthin_status ybthin_client_create(
     auto conn = std::make_unique<ybthin_connection>();
     rpc::MessengerBuilder builder("yb_thin_client");
     builder.set_num_reactors(client->num_reactors);
+    // A load balancer may pick a tserver per socket, so a connection's calls share one socket to
+    // reach the tserver that issued its session ids.
+    builder.set_num_connections_to_server(1);
     builder.UseDefaultConnectionContextFactory();
     if (client->secure_context) {
       rpc::ApplySecureContext(client->secure_context.get(), &builder);
@@ -1024,6 +1081,7 @@ ybthin_status ybthin_client_create(
         auto& conn = ConnectionOf(*client_ptr, session);
         uint64_t session_id;
         size_t host;
+        uint64_t conn_epoch;
         uint32_t generation;
         {
           std::lock_guard<std::mutex> session_lock(session.mutex);
@@ -1042,16 +1100,20 @@ ybthin_status ybthin_client_create(
           }
           session_id = session.session_id;
           host = session.host_index;
+          conn_epoch = session.conn_epoch;
           generation = session.generation;
         }
         auto result = DoHeartbeat(
-            *conn.proxies[host], heartbeat_timeout, /* create= */ false, session_id);
+            conn, host, conn_epoch, heartbeat_timeout, /* create= */ false, session_id);
         if (!result.ok()) {
           if (!IsHostUp(result.status(), /* timeout_means_down= */ true)) {
             MoveOffHost(*client_ptr, conn, host, result.status());
           }
           std::lock_guard<std::mutex> session_lock(session.mutex);
+          // A reply about a session that has since been reopened says nothing about the connection.
           if (session.generation == generation) {
+            MaybeDropConnectionSessions(
+                conn, host, conn_epoch, result.status(), /* from_tserver= */ true);
             session.open = false;
           }
         }
@@ -1109,7 +1171,10 @@ ybthin_status ybthin_table_open(
       *client, conn, client->hosts.size(), /* timeout_means_down= */ false, [&](size_t host) {
         rpc::RpcController controller;
         controller.set_timeout(client->timeout);
-        return conn.proxies[host]->OpenTable(req, &resp, &controller);
+        const auto epoch = conn.epoch.load(std::memory_order_acquire);
+        Status rpc_status = conn.proxies[host]->OpenTable(req, &resp, &controller);
+        MaybeDropConnectionSessions(conn, host, epoch, rpc_status, /* from_tserver= */ false);
+        return rpc_status;
       }));
   if (!status.ok()) {
     return FromStatus(status);
@@ -1168,16 +1233,22 @@ void ybthin_columns_free(ybthin_column* columns, size_t /* n */) {
 }
 
 void ybthin_read_async(
-    ybthin_client* client, const ybthin_read_op* ops, size_t n_ops, uint64_t read_time_ht,
-    ybthin_read_cb cb, void* ctx) {
+    ybthin_client* client, const ybthin_read_op* ops, size_t n_ops,
+    const ybthin_read_options* options, ybthin_read_cb cb, void* ctx) {
   if (n_ops == 0) {
     cb(ctx, MakeStatus(YBTHIN_INVALID, "read batch has no ops"), nullptr);
     return;
   }
+  const ybthin_read_options no_options = {};
+  if (!options) {
+    options = &no_options;
+  }
+  const uint64_t read_time_ht = options->read_time_ht;
   auto call = std::make_unique<ReadCall>();
   call->cb = cb;
   call->ctx = ctx;
   call->read_ht = read_time_ht;
+  call->read_from_followers = ReadFromFollowers(options->read_from_followers != 0);
 
   // A continuation must return to the session that issued it, so every one in a batch has to pin
   // the same session. A batch with no continuations round-robins the read pool.
@@ -1185,6 +1256,7 @@ void ybthin_read_async(
   size_t session_index = 0;
   uint32_t pinned_generation = 0;
   uint64_t pinned_read_ht = 0;
+  ReadFromFollowers pinned_read_from_followers = ReadFromFollowers::kFalse;
   std::vector<Slice> server_paging_states(n_ops);  // empty entry => fresh op
   for (size_t op_idx = 0; op_idx < n_ops; ++op_idx) {
     const auto& op = ops[op_idx];
@@ -1205,9 +1277,11 @@ void ybthin_read_async(
       session_index = pin->session_index;
       pinned_generation = pin->generation;
       pinned_read_ht = pin->read_ht;
+      pinned_read_from_followers = pin->read_from_followers;
     } else if (pin->session_index != session_index || pin->generation != pinned_generation ||
-               pin->read_ht != pinned_read_ht) {
-      // One Perform carries one read time, hence one snapshot.
+               pin->read_ht != pinned_read_ht ||
+               pin->read_from_followers != pinned_read_from_followers) {
+      // One Perform carries one read time, hence one snapshot, and one replica choice.
       cb(ctx, MakeStatus(
              YBTHIN_INVALID, "all continuation ops in a batch must share the paging session"),
          nullptr);
@@ -1224,6 +1298,23 @@ void ybthin_read_async(
   call->has_continuation = have_pinned;
   call->pinned_generation = pinned_generation;
   call->pinned_read_ht = pinned_read_ht;
+  // A continuation keeps its scan's replica choice over the options. Without a read time in its
+  // paging state it reads at the leader, since a follower read needs one. A follower scan's
+  // paging state has no read time only if an older tserver served its first page.
+  if (have_pinned) {
+    call->read_from_followers =
+        ReadFromFollowers(pinned_read_from_followers && pinned_read_ht != 0);
+  }
+  // A fresh follower batch reads at now - staleness, so a zero staleness would read at now, which
+  // no follower can serve: refuse it here rather than hand every such read to the leader.
+  if (call->read_from_followers && read_time_ht == 0 && !have_pinned &&
+      options->follower_read_staleness_ms == 0) {
+    cb(ctx, MakeStatus(
+           YBTHIN_INVALID,
+           "read_from_followers needs a positive follower_read_staleness_ms or a read_time_ht"),
+       nullptr);
+    return;
+  }
 
   // One Perform with n_ops read requests, in caller order -- results map back by index.
   auto& req = call->req;
@@ -1387,6 +1478,16 @@ void ybthin_read_async(
     rt->set_read_ht(read_time_ht);
     rt->set_global_limit_ht(read_time_ht);
   }
+  if (call->read_from_followers) {
+    rto->set_read_from_followers(true);
+    // The staleness only applies to a fresh, unpinned batch. A pinned one reads at its snapshot,
+    // and a follower continuation at the one in its paging state, set below (one without a read
+    // time is not a follower read, see above). Sending both a read time and a staleness would
+    // leave the server to pick, so the request carries at most one.
+    if (read_time_ht == 0 && !call->has_continuation) {
+      rto->set_follower_read_staleness_ms(options->follower_read_staleness_ms);
+    }
+  }
 
   // A continuation whose session was dropped or reopened can no longer be served, so report
   // READ_RESTART without reopening it.
@@ -1406,6 +1507,7 @@ void ybthin_read_async(
     } else {
       read_call->generation = session.generation;
       read_call->host_index = session.host_index;
+      read_call->conn_epoch = session.conn_epoch;
       // A continuation replays the read time its scan was served at, so every page reads at that
       // one snapshot. A fresh scan sends no read time and the server picks one, which it reports
       // back in the paging state. Either way the server keeps no read state of its own.
@@ -1517,6 +1619,7 @@ void ybthin_upsert_batch_async(
     } else {
       write_call->generation = session.generation;
       write_call->host_index = session.host_index;
+      write_call->conn_epoch = session.conn_epoch;
       for (auto& op : *write_call->req.mutable_ops()) {
         op.mutable_write()->set_stmt_id(session.stmt_id++);
       }

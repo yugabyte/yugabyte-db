@@ -16,46 +16,78 @@
 // tserver. Most tests drive an in-process mini cluster; the TLS data path needs an
 // ExternalMiniCluster, whose tservers get --certs_dir and can therefore serve SQL under encryption.
 
+#include <sys/wait.h>
+
 #include <algorithm>
 #include <functional>
 #include <tuple>
 #include <utility>
 #include <array>
+#include <atomic>
 #include <future>
 #include <memory>
+#include <numeric>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/write.hpp>
+
 #include "yb/thin_client/yb_thin_client.h"
+
+#include "yb/client/client.h"
 
 #include "yb/consensus/raft_consensus.h"
 #include "yb/consensus/retryable_requests.h"
 
 #include "yb/integration-tests/mini_cluster.h"
+#include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_metrics.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tserver/mini_tablet_server.h"
+#include "yb/tserver/tablet_server.h"
+#include "yb/tserver/thin_client.pb.h"
+#include "yb/tserver/thin_client.proxy.h"
 
+#include "yb/common/entity_ids.h"
 #include "yb/common/hybrid_time.h"
+#include "yb/common/wire_protocol.h"
+
+#include "yb/rpc/proxy.h"
+#include "yb/rpc/rpc_controller.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/errno.h"
 #include "yb/util/file_system.h"
 #include "yb/util/format.h"
 #include "yb/util/hdr_histogram.h"
 #include "yb/util/metrics.h"
 #include "yb/util/monotime.h"
 #include "yb/util/net/net_util.h"
+#include "yb/util/net/sockaddr.h"
 #include "yb/util/path_util.h"
 #include "yb/util/result.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/slice.h"
+#include "yb/util/status_format.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_util.h"
+#include "yb/util/tsan_util.h"
 
 #include "yb/yql/pgwrapper/libpq_utils.h"
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
 #include "yb/yql/pgwrapper/pg_wrapper_test_base.h"
 
 DECLARE_bool(TEST_asyncrpc_finished_set_timedout);
+DECLARE_bool(enable_load_balancing);
 DECLARE_uint64(TEST_thin_client_perform_delay_ms);
+DECLARE_bool(TEST_thin_client_omit_session_lost_code);
+DECLARE_uint64(max_clock_skew_usec);
+DECLARE_uint64(pg_client_heartbeat_interval_ms);
+DECLARE_uint64(pg_client_session_expiration_ms);
 DECLARE_bool(use_libunwind_for_stack_trace_collection);
 DECLARE_bool(use_node_to_node_encryption);
 DECLARE_bool(use_client_to_server_encryption);
@@ -65,6 +97,7 @@ DECLARE_string(certs_dir);
 DECLARE_string(TEST_public_hostname_suffix);
 DECLARE_int32(TEST_delay_before_added_to_leader_ms);
 
+METRIC_DECLARE_histogram(handler_latency_yb_tserver_TabletServerService_Read);
 METRIC_DECLARE_histogram(handler_latency_yb_tserver_ThinClientService_Perform);
 
 namespace yb::pgwrapper {
@@ -87,8 +120,29 @@ struct ReadOutcome {
   std::vector<DecodedCell> cells;
   std::vector<uint8_t> paging_state;
   uint64_t used_read_time_ht = 0;
+  // Every op of the batch, in op order.
+  std::vector<ReadOutcome> ops;
 };
 
+void DecodeReadOp(const ybthin_read_op_result& op, ReadOutcome* out) {
+  out->n_rows = op.n_rows;
+  out->n_cols = op.n_cols;
+  out->cells.resize(op.n_rows * op.n_cols);
+  for (size_t idx = 0; idx < out->cells.size(); ++idx) {
+    const ybthin_cell& src = op.cells[idx];
+    DecodedCell& dst = out->cells[idx];
+    dst.tag = src.tag;
+    dst.int_value = src.int_value;
+    if (src.bytes && src.bytes_len) {
+      dst.bytes.assign(reinterpret_cast<const char*>(src.bytes), src.bytes_len);
+    }
+  }
+  if (op.paging_state) {
+    out->paging_state.assign(op.paging_state, op.paging_state + op.paging_state_len);
+  }
+}
+
+// Decodes every op of a batch into `ops`; `out` itself carries op 0, for single-op callers.
 void OnReadDone(void* ctx, ybthin_status status, ybthin_read_result* result) {
   auto* promise = static_cast<std::promise<ReadOutcome>*>(ctx);
   ReadOutcome out;
@@ -99,24 +153,12 @@ void OnReadDone(void* ctx, ybthin_status status, ybthin_read_result* result) {
   }
   if (result) {
     out.used_read_time_ht = result->used_read_time_ht;
-    // This test drives a single-op batch, so read results[0].
     if (result->n_ops > 0) {
-      const ybthin_read_op_result& op = result->results[0];
-      out.n_rows = op.n_rows;
-      out.n_cols = op.n_cols;
-      out.cells.resize(op.n_rows * op.n_cols);
-      for (size_t idx = 0; idx < out.cells.size(); ++idx) {
-        const ybthin_cell& src = op.cells[idx];
-        DecodedCell& dst = out.cells[idx];
-        dst.tag = src.tag;
-        dst.int_value = src.int_value;
-        if (src.bytes && src.bytes_len) {
-          dst.bytes.assign(reinterpret_cast<const char*>(src.bytes), src.bytes_len);
-        }
-      }
-      if (op.paging_state) {
-        out.paging_state.assign(op.paging_state, op.paging_state + op.paging_state_len);
-      }
+      DecodeReadOp(result->results[0], &out);
+    }
+    out.ops.resize(result->n_ops);
+    for (size_t op_idx = 0; op_idx < result->n_ops; ++op_idx) {
+      DecodeReadOp(result->results[op_idx], &out.ops[op_idx]);
     }
     ybthin_read_result_free(result);
   }
@@ -361,7 +403,7 @@ TEST_F(PgThinClientTest, OpenUpsertReadPaged) {
     op.spec = spec;
     op.paging_state_in = paging_state.empty() ? nullptr : paging_state.data();
     op.paging_state_in_len = paging_state.size();
-    ybthin_read_async(client, &op, 1, /* read_time_ht= */ 0, &OnReadDone, &promise);
+    ybthin_read_async(client, &op, 1, /* options= */ nullptr, &OnReadDone, &promise);
     auto out = future.get();
     ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
     // The shim decoded the sidecar into typed cells: 2 targets (v INT4, payload BYTEA).
@@ -445,7 +487,7 @@ TEST_F(PgThinClientTest, OidColumnRoundTrip) {
     ybthin_read_op op = {};
     op.table = table;
     op.spec = spec;
-    ybthin_read_async(client, &op, 1, /* read_time_ht= */ 0, &OnReadDone, &promise);
+    ybthin_read_async(client, &op, 1, /* options= */ nullptr, &OnReadDone, &promise);
     return future.get();
   };
 
@@ -564,7 +606,7 @@ TEST_F(PgThinClientTest, PagedReadHoldsSnapshotAcrossPages) {
     op.paging_state_in_len = paging_state.size();
     // Continue the scan with just the paging_state (read_time_ht == 0): the scan must stay on its
     // original snapshot on its own, not silently jump to a newer one on each page.
-    ybthin_read_async(client, &op, 1, /* read_time_ht= */ 0, &OnReadDone, &promise);
+    ybthin_read_async(client, &op, 1, /* options= */ nullptr, &OnReadDone, &promise);
     auto out = future.get();
     ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
     for (size_t row_idx = 0; row_idx < out.n_rows; ++row_idx) {
@@ -680,7 +722,7 @@ TEST_F(PgThinClientTest, RangeShardedTable) {
     ybthin_read_op op = {};
     op.table = table;
     op.spec = spec;
-    ybthin_read_async(client, &op, 1, /* read_time_ht= */ 0, &OnReadDone, &promise);
+    ybthin_read_async(client, &op, 1, /* options= */ nullptr, &OnReadDone, &promise);
     auto out = future.get();
     ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
     ASSERT_EQ(out.n_rows, 1u);
@@ -708,7 +750,7 @@ TEST_F(PgThinClientTest, RangeShardedTable) {
       op.spec = spec;
       op.paging_state_in = paging_state.empty() ? nullptr : paging_state.data();
       op.paging_state_in_len = paging_state.size();
-      ybthin_read_async(client, &op, 1, /* read_time_ht= */ 0, &OnReadDone, &promise);
+      ybthin_read_async(client, &op, 1, /* options= */ nullptr, &OnReadDone, &promise);
       auto out = future.get();
       ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
       for (size_t row_idx = 0; row_idx < out.n_rows; ++row_idx) {
@@ -751,7 +793,7 @@ TEST_F(PgThinClientTest, RangeShardedTable) {
       op.spec = spec;
       op.paging_state_in = paging_state.empty() ? nullptr : paging_state.data();
       op.paging_state_in_len = paging_state.size();
-      ybthin_read_async(client, &op, 1, /* read_time_ht= */ 0, &OnReadDone, &promise);
+      ybthin_read_async(client, &op, 1, /* options= */ nullptr, &OnReadDone, &promise);
       auto out = future.get();
       ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
       for (size_t row_idx = 0; row_idx < out.n_rows; ++row_idx) {
@@ -789,7 +831,7 @@ TEST_F(PgThinClientTest, RangeShardedTable) {
     ybthin_read_op op = {};
     op.table = table;
     op.spec = spec;
-    ybthin_read_async(client, &op, 1, /* read_time_ht= */ 0, &OnReadDone, &promise);
+    ybthin_read_async(client, &op, 1, /* options= */ nullptr, &OnReadDone, &promise);
     auto out = future.get();
     ASSERT_EQ(out.code, YBTHIN_INVALID) << "expected hash_values on a range table to be rejected";
   }
@@ -879,7 +921,7 @@ TEST_F(PgThinClientTest, RangeKeyPrefixesAndKeyColumnConditions) {
       op.spec = spec;
       op.paging_state_in = paging_state.empty() ? nullptr : paging_state.data();
       op.paging_state_in_len = paging_state.size();
-      ybthin_read_async(client, &op, 1, /* read_time_ht= */ 0, &OnReadDone, &promise);
+      ybthin_read_async(client, &op, 1, /* options= */ nullptr, &OnReadDone, &promise);
       auto out = future.get();
       SCHECK_EQ(out.code, YBTHIN_OK, IllegalState, out.message);
       for (size_t row_idx = 0; row_idx < out.n_rows; ++row_idx) {
@@ -1013,7 +1055,7 @@ TEST_F(PgThinClientTest, RangeShardedDescendingPrefixSinglePage) {
     ybthin_read_op op = {};
     op.table = table;
     op.spec = spec;
-    ybthin_read_async(client, &op, 1, /* read_time_ht= */ 0, &OnReadDone, &promise);
+    ybthin_read_async(client, &op, 1, /* options= */ nullptr, &OnReadDone, &promise);
     auto out = future.get();
     SCHECK_EQ(out.code, YBTHIN_OK, IllegalState, out.message);
     std::vector<std::pair<int64_t, int64_t>> rows;
@@ -1111,7 +1153,7 @@ TEST_F(PgThinClientTest, RangeShardedDescendingPrefixSinglePage) {
       op.spec = spec;
       op.paging_state_in = ps.empty() ? nullptr : ps.data();
       op.paging_state_in_len = ps.size();
-      ybthin_read_async(client, &op, 1, /* read_time_ht= */ 0, &OnReadDone, &promise);
+      ybthin_read_async(client, &op, 1, /* options= */ nullptr, &OnReadDone, &promise);
       auto out = future.get();
       ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
       for (size_t row_idx = 0; row_idx < out.n_rows; ++row_idx) {
@@ -1203,7 +1245,7 @@ TEST_F(PgThinClientTest, DeepRangeKeyPrefixes) {
     ybthin_read_op op = {};
     op.table = table;
     op.spec = spec;
-    ybthin_read_async(client, &op, 1, 0, &OnReadDone, &promise);
+    ybthin_read_async(client, &op, 1, /* options= */ nullptr, &OnReadDone, &promise);
     auto out = future.get();
     SCHECK_EQ(out.code, YBTHIN_OK, IllegalState, out.message);
     return out.n_rows;
@@ -1232,7 +1274,7 @@ TEST_F(PgThinClientTest, DeepRangeKeyPrefixes) {
     ybthin_read_op op = {};
     op.table = table;
     op.spec = spec;
-    ybthin_read_async(client, &op, 1, 0, &OnReadDone, &promise);
+    ybthin_read_async(client, &op, 1, /* options= */ nullptr, &OnReadDone, &promise);
     auto out = future.get();
     ASSERT_EQ(out.code, YBTHIN_INVALID) << "a null range key value must be rejected";
   }
@@ -1334,7 +1376,7 @@ TEST_F(PgThinClientTest, RangeScanStopsAtTheEndOfItsKeyRange) {
         op.spec = spec;
         op.paging_state_in = ps.empty() ? nullptr : ps.data();
         op.paging_state_in_len = ps.size();
-        ybthin_read_async(client, &op, 1, /* read_time_ht= */ 0, &OnReadDone, &promise);
+        ybthin_read_async(client, &op, 1, /* options= */ nullptr, &OnReadDone, &promise);
         auto out = future.get();
         SCHECK_EQ(out.code, YBTHIN_OK, IllegalState, out.message);
         out_counts.rows += out.n_rows;
@@ -1412,6 +1454,90 @@ TEST_F(PgThinClientTest, RangeScanStopsAtTheEndOfItsKeyRange) {
   check_table(desc_table_oid, "k1 DESC");
 
   ybthin_client_destroy(client);
+}
+
+// Two scans batched into one Perform must be able to continue together. Both start in the first
+// tablet, so no batch-wide read time is picked and that tablet picks its own: the scan that stops
+// at its row limit reports it in its paging state, but the one that runs off the end of the tablet
+// gets a paging state with no read time. Its continuation must still carry the batch's time, or
+// the next batch mixes two read times and the shim refuses it.
+TEST_F(PgThinClientTest, BatchedScansContinueAcrossATabletBoundary) {
+  constexpr int kRows = 20;
+  constexpr int kSplitAt = 10;
+  constexpr int kRowAfter = 25;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE TABLE rs (r int, v int, PRIMARY KEY(r ASC)) SPLIT AT VALUES (($0))", kSplitAt));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO rs SELECT r, r FROM generate_series(0, $0) r", kRows - 1));
+  const TableOids oids{
+      ASSERT_RESULT(FetchOid(&conn, kDbOidQuery)),
+      ASSERT_RESULT(FetchOid(&conn, "SELECT 'rs'::regclass::oid"))};
+
+  auto client = ASSERT_RESULT(CreateThinClient({TServerAddr()}, nullptr, 60000));
+  auto table = ASSERT_RESULT(ThinTable::Open(client.get(), oids));
+  int32_t target_ids[] = {table.ColumnId(0)};
+
+  // The first scan reads the whole first tablet and stops at its end; the second stops at its row
+  // limit inside it.
+  constexpr uint64_t kLimits[] = {100, 3};
+  constexpr size_t kNumOps = std::size(kLimits);
+  std::vector<std::vector<uint8_t>> paging_states(kNumOps);
+  std::vector<std::vector<int64_t>> seen(kNumOps);
+  std::vector<size_t> active(kNumOps);
+  std::iota(active.begin(), active.end(), 0);
+  for (int round = 1; !active.empty(); ++round) {
+    SCOPED_TRACE(Format("round $0", round));
+    ASSERT_LT(round, 100) << "paging did not terminate";
+    std::vector<ybthin_read_op> ops;
+    for (auto op_idx : active) {
+      ybthin_read_op op = {};
+      op.table = table.get();
+      op.spec.target_ids = target_ids;
+      op.spec.n_targets = 1;
+      op.spec.limit = kLimits[op_idx];
+      op.spec.is_forward_scan = 1;
+      const auto& paging_state = paging_states[op_idx];
+      op.paging_state_in = paging_state.empty() ? nullptr : paging_state.data();
+      op.paging_state_in_len = paging_state.size();
+      ops.push_back(op);
+    }
+    std::promise<ReadOutcome> promise;
+    auto future = promise.get_future();
+    ybthin_read_async(
+        client.get(), ops.data(), ops.size(), /* options= */ nullptr, &OnReadDone, &promise);
+    auto out = future.get();
+    ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
+    ASSERT_EQ(out.ops.size(), active.size());
+    if (round == 1) {
+      ASSERT_EQ(out.ops[0].n_rows, static_cast<size_t>(kSplitAt))
+          << "the first scan should end at the tablet boundary";
+      ASSERT_EQ(out.ops[1].n_rows, kLimits[1]);
+      ASSERT_FALSE(out.ops[0].paging_state.empty());
+      ASSERT_FALSE(out.ops[1].paging_state.empty());
+      // Written after the batch's snapshot, so neither scan may see it.
+      ASSERT_OK(conn.ExecuteFormat("INSERT INTO rs VALUES ($0, $0)", kRowAfter));
+    }
+    std::vector<size_t> next;
+    for (size_t slot = 0; slot < active.size(); ++slot) {
+      const auto op_idx = active[slot];
+      auto& op_out = out.ops[slot];
+      for (const auto& cell : op_out.cells) {
+        seen[op_idx].push_back(cell.int_value);
+      }
+      paging_states[op_idx] = std::move(op_out.paging_state);
+      if (!paging_states[op_idx].empty()) {
+        next.push_back(op_idx);
+      }
+    }
+    active = std::move(next);
+  }
+
+  std::vector<int64_t> expected(kRows);
+  std::iota(expected.begin(), expected.end(), 0);
+  for (size_t op_idx = 0; op_idx < kNumOps; ++op_idx) {
+    ASSERT_EQ(seen[op_idx], expected) << "op " << op_idx;
+  }
 }
 
 // A write the server has ALREADY replicated must report success, not failure.
@@ -1676,14 +1802,16 @@ namespace {
 
 // Upserts rows (hash_key, v) for v in [from, to) into a (k int, v int) table keyed on (k HASH, v).
 WriteOutcome UpsertKeys(
-    ybthin_client* client, ybthin_table* table, int hash_key, int from, int to) {
+    ybthin_client* client, ybthin_table* table, int hash_key, int from, int to,
+    uint64_t ignore_after_hybrid_time = 0) {
   std::vector<std::array<ybthin_bind, 2>> keys;
   for (int v = from; v < to; ++v) {
     keys.push_back({I32(hash_key), I32(v)});
   }
   std::vector<ybthin_upsert_row> rows;
   for (auto& key : keys) {
-    rows.push_back(ybthin_upsert_row{table, key.data(), 2, nullptr, nullptr, 0, 0});
+    rows.push_back(
+        ybthin_upsert_row{table, key.data(), 2, nullptr, nullptr, 0, ignore_after_hybrid_time});
   }
   std::promise<WriteOutcome> promise;
   auto future = promise.get_future();
@@ -1708,10 +1836,12 @@ Status UpsertKeysWithRetries(
 }
 
 // Starts one page of the scan over `hash_key`, returning column `v_id`. The callback owns the
-// promise, so the read may outlive the caller.
+// promise, so the read may outlive the caller. A null `options` is a leader read at a snapshot
+// the server picks.
 std::future<ReadOutcome> StartReadKeys(
     ybthin_client* client, ybthin_table* table, int hash_key, int32_t v_id, uint64_t limit,
-    const std::vector<uint8_t>& paging_state, bool forward_scan = true) {
+    const std::vector<uint8_t>& paging_state, const ybthin_read_options* options,
+    bool forward_scan = true) {
   ybthin_bind hash_values[] = {I32(hash_key)};
   int32_t target_ids[] = {v_id};
   ybthin_read_op op = {};
@@ -1726,22 +1856,22 @@ std::future<ReadOutcome> StartReadKeys(
   op.paging_state_in_len = paging_state.size();
   auto* promise = new std::promise<ReadOutcome>();
   auto future = promise->get_future();
-  ybthin_read_async(
-      client, &op, 1, /* read_time_ht= */ 0,
-      [](void* ctx, ybthin_status status, ybthin_read_result* result) {
-        std::unique_ptr<std::promise<ReadOutcome>> owned(
-            static_cast<std::promise<ReadOutcome>*>(ctx));
-        OnReadDone(owned.get(), status, result);
-      },
-      promise);
+  auto cb = [](void* ctx, ybthin_status status, ybthin_read_result* result) {
+    std::unique_ptr<std::promise<ReadOutcome>> owned(
+        static_cast<std::promise<ReadOutcome>*>(ctx));
+    OnReadDone(owned.get(), status, result);
+  };
+  ybthin_read_async(client, &op, 1, options, cb, promise);
   return future;
 }
 
 // One page of the scan over `hash_key`, returning column `v_id`.
 ReadOutcome ReadKeys(
     ybthin_client* client, ybthin_table* table, int hash_key, int32_t v_id, uint64_t limit,
-    const std::vector<uint8_t>& paging_state, bool forward_scan = true) {
-  return StartReadKeys(client, table, hash_key, v_id, limit, paging_state, forward_scan).get();
+    const std::vector<uint8_t>& paging_state, const ybthin_read_options* options,
+    bool forward_scan = true) {
+  return StartReadKeys(
+      client, table, hash_key, v_id, limit, paging_state, options, forward_scan).get();
 }
 
 // The v values of the scan over `hash_key` from `paging_state` on, in scan order. An empty
@@ -1752,7 +1882,11 @@ Result<std::vector<int32_t>> ContinueScanKeys(
   std::vector<int32_t> values;
   int pages = 0;
   do {
-    auto out = ReadKeys(client, table, hash_key, v_id, limit, paging_state, forward_scan);
+    if (pages++ == max_pages) {
+      return STATUS(IllegalState, "paging did not terminate");
+    }
+    auto out = ReadKeys(
+        client, table, hash_key, v_id, limit, paging_state, /* options= */ nullptr, forward_scan);
     if (out.code != YBTHIN_OK) {
       return STATUS_FORMAT(
           IllegalState, "read failed with code $0: $1", static_cast<int>(out.code), out.message);
@@ -1761,9 +1895,6 @@ Result<std::vector<int32_t>> ContinueScanKeys(
       values.push_back(static_cast<int32_t>(out.cells[row_idx * out.n_cols].int_value));
     }
     paging_state = std::move(out.paging_state);
-    if (++pages >= max_pages) {
-      return STATUS(IllegalState, "paging did not terminate");
-    }
   } while (!paging_state.empty());
   return values;
 }
@@ -1819,7 +1950,8 @@ TEST_F(PgThinClientTest, LateFailureKeepsTheReopenedSession) {
     auto out = UpsertKeys(client.get(), table.get(), kHashKey, 0, kRows);
     ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
   }
-  auto old_page = ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {});
+  auto old_page =
+      ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, /* options= */ nullptr);
   ASSERT_EQ(old_page.code, YBTHIN_OK) << old_page.message;
   ASSERT_FALSE(old_page.paging_state.empty());
 
@@ -1827,16 +1959,19 @@ TEST_F(PgThinClientTest, LateFailureKeepsTheReopenedSession) {
   // timeout after the first. They are held longer than the test runs, so neither is applied while
   // the cluster shuts down.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_thin_client_perform_delay_ms) = 600000;
-  auto dropping_read = StartReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {});
+  auto dropping_read = StartReadKeys(
+      client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, /* options= */ nullptr);
   SleepFor(MonoDelta::FromMilliseconds(rpc_timeout_ms / 2));
-  auto late_read = StartReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {});
+  auto late_read = StartReadKeys(
+      client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, /* options= */ nullptr);
   {
     auto out = dropping_read.get();
     ASSERT_EQ(out.code, YBTHIN_NETWORK) << out.message;
   }
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_thin_client_perform_delay_ms) = 0;
 
-  auto new_page = ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {});
+  auto new_page =
+      ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, /* options= */ nullptr);
   ASSERT_EQ(new_page.code, YBTHIN_OK) << new_page.message;
   ASSERT_FALSE(new_page.paging_state.empty());
   ASSERT_EQ(late_read.wait_for(0s), std::future_status::timeout)
@@ -1844,7 +1979,8 @@ TEST_F(PgThinClientTest, LateFailureKeepsTheReopenedSession) {
       << "already failed";
   {
     auto out = ReadKeys(
-        client.get(), table.get(), kHashKey, v_id, kPageLimit, old_page.paging_state);
+        client.get(), table.get(), kHashKey, v_id, kPageLimit, old_page.paging_state,
+        /* options= */ nullptr);
     ASSERT_EQ(out.code, YBTHIN_READ_RESTART) << out.message;
     ASSERT_STR_CONTAINS(out.message, "reopened");
   }
@@ -1855,9 +1991,101 @@ TEST_F(PgThinClientTest, LateFailureKeepsTheReopenedSession) {
   }
   {
     auto out = ReadKeys(
-        client.get(), table.get(), kHashKey, v_id, kPageLimit, new_page.paging_state);
+        client.get(), table.get(), kHashKey, v_id, kPageLimit, new_page.paging_state,
+        /* options= */ nullptr);
     ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
   }
+}
+
+// A fenced batch is an ordinary write failure, so it leaves the connection's other sessions open: a
+// scan paged on one of them continues after it.
+TEST_F(PgThinClientTest, FencedBatchKeepsOtherSessionsOpen) {
+  constexpr int kHashKey = 1;
+  constexpr int kRows = 10;
+  constexpr uint64_t kPageLimit = 4;
+  const auto oids = ASSERT_RESULT(CreateKeyTable());
+  auto client = ASSERT_RESULT(CreateThinClient({TServerAddr()}, &kOneConnectionPool, 60000));
+  auto table = ASSERT_RESULT(ThinTable::Open(client.get(), oids));
+  const int32_t v_id = table.ColumnId(1);
+
+  ASSERT_EQ(UpsertKeys(client.get(), table.get(), kHashKey, 0, kRows).code, YBTHIN_OK);
+  auto first_page =
+      ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, /* options= */ nullptr);
+  ASSERT_EQ(first_page.code, YBTHIN_OK) << first_page.message;
+  ASSERT_FALSE(first_page.paging_state.empty());
+
+  // More than one row, so the tserver combines the per-row errors into one status.
+  auto fenced = UpsertKeys(
+      client.get(), table.get(), kHashKey, kRows, kRows + 2, /* ignore_after_hybrid_time= */ 1);
+  ASSERT_EQ(fenced.code, YBTHIN_FENCED) << fenced.message;
+
+  auto next_page = ReadKeys(
+      client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state,
+      /* options= */ nullptr);
+  ASSERT_EQ(next_page.code, YBTHIN_OK) << next_page.message;
+}
+
+// Sessions expire after a few seconds. Postgres heartbeats its own sessions often enough to keep
+// them, while the thin client's keepalive does not.
+class PgThinClientSessionExpiryTest : public PgThinClientTest {
+ protected:
+  // Not scaled for sanitizers: it must stay below the thin client's 10s keepalive interval.
+  static constexpr uint64_t kSessionLifetimeMs = 5000;
+
+  void SetUp() override {
+    // Set before the cluster starts, since the session registry schedules its expiry checks by it.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_session_expiration_ms) = kSessionLifetimeMs;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_heartbeat_interval_ms) = kSessionLifetimeMs / 3;
+    PgThinClientTest::SetUp();
+  }
+
+  // A Perform that finds its session just before the session expires is answered "Session is
+  // shutting down". That loses the session like an unknown one: the call fails with
+  // YBTHIN_NETWORK, and its session and the connection's other sessions reopen before their next
+  // use.
+  void HoldPerformPastSessionExpiry() {
+    constexpr int kHashKey = 1;
+    constexpr int kRows = 10;
+    constexpr uint64_t kPageLimit = 4;
+    const auto oids = ASSERT_RESULT(CreateKeyTable());
+    auto client = ASSERT_RESULT(CreateThinClient({TServerAddr()}, &kOneConnectionPool, 60000));
+    auto table = ASSERT_RESULT(ThinTable::Open(client.get(), oids));
+    const int32_t v_id = table.ColumnId(1);
+
+    ASSERT_EQ(UpsertKeys(client.get(), table.get(), kHashKey, 0, kRows).code, YBTHIN_OK);
+    auto first_page =
+        ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, /* options= */ nullptr);
+    ASSERT_EQ(first_page.code, YBTHIN_OK) << first_page.message;
+    ASSERT_FALSE(first_page.paging_state.empty());
+
+    // Held past two lifetimes, since a keepalive ping may postpone the expiry once.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_thin_client_perform_delay_ms) =
+        2 * kSessionLifetimeMs + 1000 * kTimeMultiplier;
+    auto lost = UpsertKeys(client.get(), table.get(), kHashKey, kRows, 2 * kRows);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_thin_client_perform_delay_ms) = 0;
+    ASSERT_EQ(lost.code, YBTHIN_NETWORK) << lost.message;
+    ASSERT_STR_CONTAINS(lost.message, "Session is shutting down");
+
+    // The read session shares the connection, so the scan pinned to it restarts.
+    auto next_page = ReadKeys(
+        client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state,
+        /* options= */ nullptr);
+    ASSERT_EQ(next_page.code, YBTHIN_READ_RESTART) << next_page.message;
+    // The write session reopens, so the retried upsert lands.
+    auto retried = UpsertKeys(client.get(), table.get(), kHashKey, kRows, 2 * kRows);
+    ASSERT_EQ(retried.code, YBTHIN_OK) << retried.message;
+  }
+};
+
+TEST_F(PgThinClientSessionExpiryTest, ShuttingDownSessionIsLost) {
+  ASSERT_NO_FATALS(HoldPerformPastSessionExpiry());
+}
+
+// A tserver older than SESSION_LOST reports a shutting down session by its text alone, which the
+// client still treats as lost.
+TEST_F(PgThinClientSessionExpiryTest, ShuttingDownSessionIsLostOnOlderTservers) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_thin_client_omit_session_lost_code) = true;
+  ASSERT_NO_FATALS(HoldPerformPastSessionExpiry());
 }
 
 // Three tservers, so one can stop while its tablets stay served. Postgres runs on tserver 0, so the
@@ -1903,7 +2131,8 @@ TEST_F(PgThinClientFailoverTest, OneConnectionPoolMovesOffAStoppedTserver) {
     auto out = UpsertKeys(client.get(), table.get(), kHashKey, 0, kRowsBefore);
     ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
   }
-  auto first_page = ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {});
+  auto first_page =
+      ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, /* options= */ nullptr);
   ASSERT_EQ(first_page.code, YBTHIN_OK) << first_page.message;
   ASSERT_FALSE(first_page.paging_state.empty());
   ASSERT_GT(PerformCount(kStoppedTs), 0U);
@@ -1917,7 +2146,8 @@ TEST_F(PgThinClientFailoverTest, OneConnectionPoolMovesOffAStoppedTserver) {
   ASSERT_GT(PerformCount(kLiveTs), 0U);
 
   auto next_page = ReadKeys(
-      client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state);
+      client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state,
+      /* options= */ nullptr);
   ASSERT_EQ(next_page.code, YBTHIN_READ_RESTART) << next_page.message;
   ASSERT_EQ(
       ASSERT_RESULT(ScanKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit)).size(),
@@ -1978,7 +2208,8 @@ TEST_F(PgThinClientFailoverTest, ScansOnOtherConnectionsKeepPaging) {
   // Fresh scans round-robin the read sessions, so scan i is pinned to read session i.
   std::vector<ReadOutcome> first_pages;
   for (uint32_t scan_idx = 0; scan_idx < kReadSessions; ++scan_idx) {
-    first_pages.push_back(ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {}));
+    first_pages.push_back(ReadKeys(
+        client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, /* options= */ nullptr));
     ASSERT_EQ(first_pages.back().code, YBTHIN_OK) << first_pages.back().message;
     ASSERT_FALSE(first_pages.back().paging_state.empty());
   }
@@ -1992,10 +2223,12 @@ TEST_F(PgThinClientFailoverTest, ScansOnOtherConnectionsKeepPaging) {
       // The first call to reach the stopped tserver gets NETWORK and drops its session, so the
       // retry restarts. If the keepalive got there first, the first try restarts.
       auto out = ReadKeys(
-          client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state);
+          client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state,
+          /* options= */ nullptr);
       if (out.code == YBTHIN_NETWORK) {
         out = ReadKeys(
-            client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state);
+            client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state,
+            /* options= */ nullptr);
       }
       ASSERT_EQ(out.code, YBTHIN_READ_RESTART) << "scan " << scan_idx << ": " << out.message;
       continue;
@@ -2003,6 +2236,940 @@ TEST_F(PgThinClientFailoverTest, ScansOnOtherConnectionsKeepPaging) {
     const auto rest = ASSERT_RESULT(ContinueScanKeys(
         client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state));
     ASSERT_EQ(first_page.n_rows + rest.size(), static_cast<size_t>(kRows)) << "scan " << scan_idx;
+  }
+}
+
+// Follower reads: a batch that asks for them is served by the closest replica at a snapshot the
+// tserver computes from its own clock minus the staleness. RF3 on three tservers, and the table is
+// one tablet so every tserver holds exactly one replica of it and its leader is known.
+class PgThinClientFollowerReadTest : public PgThinClientFailoverTest {
+ protected:
+  static constexpr int kHashKey = 1;
+  static constexpr uint32_t kStalenessMs = 1000 * kTimeMultiplier;
+  static constexpr uint32_t kRpcTimeoutMs = 60000;
+
+  struct Replicas {
+    TabletId tablet_id;
+    size_t leader_idx;
+    std::vector<size_t> follower_idxs;
+  };
+
+  Result<TableOids> CreateSingleTabletKeyTable() {
+    auto conn = VERIFY_RESULT(Connect());
+    RETURN_NOT_OK(conn.Execute(
+        "CREATE TABLE t (k int, v int, PRIMARY KEY((k) HASH, v)) SPLIT INTO 1 TABLETS"));
+    const auto db_oid = VERIFY_RESULT(FetchOid(&conn, kDbOidQuery));
+    return TableOids{db_oid, VERIFY_RESULT(FetchOid(&conn, kKeyTableOidQuery))};
+  }
+
+  Result<Replicas> FindReplicas() {
+    auto leaders = VERIFY_RESULT(
+        ListTabletPeersForTableName(cluster_.get(), "t", ListPeersFilter::kLeaders));
+    SCHECK_EQ(leaders.size(), 1, IllegalState, "expected one tablet with one leader");
+    Replicas replicas;
+    replicas.tablet_id = leaders[0]->tablet_id();
+    for (size_t ts_idx = 0; ts_idx < cluster_->num_tablet_servers(); ++ts_idx) {
+      if (cluster_->mini_tablet_server(ts_idx)->server()->permanent_uuid() ==
+          leaders[0]->permanent_uuid()) {
+        replicas.leader_idx = ts_idx;
+      } else {
+        replicas.follower_idxs.push_back(ts_idx);
+      }
+    }
+    SCHECK_EQ(replicas.follower_idxs.size(), 2, IllegalState, "expected two followers");
+    return replicas;
+  }
+
+  Result<tablet::TabletPeerPtr> PeerOn(const Replicas& replicas, size_t ts_idx) {
+    const auto peers = VERIFY_RESULT(ListTabletPeers(cluster_.get(), replicas.tablet_id));
+    for (const auto& peer : peers) {
+      if (peer->permanent_uuid() ==
+          cluster_->mini_tablet_server(ts_idx)->server()->permanent_uuid()) {
+        return peer;
+      }
+    }
+    return STATUS_FORMAT(NotFound, "no peer of $0 on tserver $1", replicas.tablet_id, ts_idx);
+  }
+
+  uint64_t ReadRpcCount(size_t ts_idx) {
+    return cluster_->mini_tablet_server(ts_idx)
+        ->metric_entity()
+        .FindOrCreateMetric<Histogram>(&METRIC_handler_latency_yb_tserver_TabletServerService_Read)
+        ->underlying()
+        ->TotalCount();
+  }
+
+  static ybthin_read_options FollowerOptions() {
+    ybthin_read_options options = {};
+    options.read_from_followers = 1;
+    options.follower_read_staleness_ms = kStalenessMs;
+    return options;
+  }
+
+  // The tablet's consistent-prefix read count on one tserver's replica. ReadQuery bumps it on
+  // every CONSISTENT_PREFIX read that reaches a replica, before deciding whether the replica can
+  // serve it, so a refused attempt counts too.
+  Result<uint64_t> ConsistentPrefixReads(const Replicas& replicas, size_t ts_idx) {
+    auto peer = VERIFY_RESULT(PeerOn(replicas, ts_idx));
+    return VERIFY_RESULT(peer->shared_tablet())->metrics()->Get(
+        tablet::TabletCounters::kConsistentPrefixReadRequests);
+  }
+
+  // One count per tserver, in tserver order.
+  Result<std::vector<uint64_t>> ConsistentPrefixReads(const Replicas& replicas) {
+    std::vector<uint64_t> counts;
+    for (size_t ts_idx = 0; ts_idx < cluster_->num_tablet_servers(); ++ts_idx) {
+      counts.push_back(VERIFY_RESULT(ConsistentPrefixReads(replicas, ts_idx)));
+    }
+    return counts;
+  }
+
+  // The same per tserver, summed over every tablet of `table_name`.
+  Result<std::vector<uint64_t>> TableConsistentPrefixReads(const std::string& table_name) {
+    std::vector<uint64_t> counts(cluster_->num_tablet_servers());
+    const auto peers = VERIFY_RESULT(ListTabletPeersForTableName(cluster_.get(), table_name));
+    for (const auto& peer : peers) {
+      const auto ts_idx = VERIFY_RESULT(TServerIdx(peer->permanent_uuid()));
+      counts[ts_idx] += VERIFY_RESULT(peer->shared_tablet())->metrics()->Get(
+          tablet::TabletCounters::kConsistentPrefixReadRequests);
+    }
+    return counts;
+  }
+
+  Result<size_t> TServerIdx(const std::string& uuid) {
+    for (size_t ts_idx = 0; ts_idx < cluster_->num_tablet_servers(); ++ts_idx) {
+      if (cluster_->mini_tablet_server(ts_idx)->server()->permanent_uuid() == uuid) {
+        return ts_idx;
+      }
+    }
+    return STATUS_FORMAT(NotFound, "no tserver $0", uuid);
+  }
+
+  HybridTime NowOn(size_t ts_idx) {
+    return cluster_->mini_tablet_server(ts_idx)->server()->clock()->Now();
+  }
+
+  static Result<HybridTime> FollowerSafeTime(const tablet::TabletPeerPtr& peer) {
+    return VERIFY_RESULT(peer->shared_tablet())->SafeTime(tablet::RequireLease::kFalse);
+  }
+
+  // Waits until a follower read through tserver `ts_idx`, at its clock minus the staleness, is past
+  // `written_ht` and every one of `peers` can serve it. A follower's safe time follows the leader's
+  // heartbeats, so time passing is not enough. Half the staleness is left as slack, since the
+  // Perform derives its read time a moment later.
+  Status WaitUntilFollowersCanServe(
+      size_t ts_idx, const std::vector<tablet::TabletPeerPtr>& peers, HybridTime written_ht) {
+    return WaitFor(
+        [this, ts_idx, &peers, written_ht]() -> Result<bool> {
+          const auto now = NowOn(ts_idx);
+          if (now.AddMilliseconds(-static_cast<int64_t>(kStalenessMs)) <= written_ht) {
+            return false;
+          }
+          const auto with_slack = now.AddMilliseconds(-static_cast<int64_t>(kStalenessMs / 2));
+          for (const auto& peer : peers) {
+            if (VERIFY_RESULT(FollowerSafeTime(peer)) < with_slack) {
+              return false;
+            }
+          }
+          return true;
+        },
+        30s * kTimeMultiplier, "followers to reach a read time behind by the staleness");
+  }
+
+  // A session on the service itself, for batches the shim never builds.
+  Result<uint64_t> OpenRawSession(tserver::ThinClientServiceProxy* proxy) {
+    tserver::ThinHeartbeatRequestPB req;
+    tserver::ThinHeartbeatResponsePB resp;
+    rpc::RpcController controller;
+    controller.set_timeout(MonoDelta::FromMilliseconds(kRpcTimeoutMs));
+    RETURN_NOT_OK(proxy->Heartbeat(req, &resp, &controller));
+    RETURN_NOT_OK(ResponseStatus(resp));
+    return resp.session_id();
+  }
+
+  // The service's status for a Perform, or the RPC's if that failed.
+  Status RawPerform(
+      tserver::ThinClientServiceProxy* proxy, const tserver::ThinPerformRequestPB& req) {
+    tserver::ThinPerformResponsePB resp;
+    rpc::RpcController controller;
+    controller.set_timeout(MonoDelta::FromMilliseconds(kRpcTimeoutMs));
+    RETURN_NOT_OK(proxy->Perform(req, &resp, &controller));
+    return ResponseStatus(resp);
+  }
+};
+
+// A Perform sent to a follower's tserver with read_from_followers and a staleness is served by that
+// follower: the client inside the tserver picks its local replica, which is the only one that sees
+// a consistent-prefix read.
+TEST_F(PgThinClientFollowerReadTest, StaleReadIsServedByAFollower) {
+  constexpr int kRows = 20;
+  const auto oids = ASSERT_RESULT(CreateSingleTabletKeyTable());
+  const auto replicas = ASSERT_RESULT(FindReplicas());
+  const size_t follower_idx = replicas.follower_idxs[0];
+  auto client =
+      ASSERT_RESULT(CreateThinClient({TServerAddrOf(follower_idx)}, nullptr, kRpcTimeoutMs));
+  auto table = ASSERT_RESULT(ThinTable::Open(client.get(), oids));
+  const int32_t v_id = table.ColumnId(1);
+
+  ASSERT_EQ(UpsertKeys(client.get(), table.get(), kHashKey, 0, kRows).code, YBTHIN_OK);
+  ASSERT_OK(WaitUntilFollowersCanServe(
+      follower_idx, {ASSERT_RESULT(PeerOn(replicas, follower_idx))}, NowOn(follower_idx)));
+
+  const auto before = ASSERT_RESULT(ConsistentPrefixReads(replicas));
+  const auto options = FollowerOptions();
+  auto out = ReadKeys(client.get(), table.get(), kHashKey, v_id, /* limit= */ 0, {}, &options);
+  ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
+  ASSERT_EQ(out.n_rows, static_cast<size_t>(kRows));
+  const auto after = ASSERT_RESULT(ConsistentPrefixReads(replicas));
+  for (size_t ts_idx = 0; ts_idx < after.size(); ++ts_idx) {
+    ASSERT_EQ(after[ts_idx] - before[ts_idx], ts_idx == follower_idx ? 1 : 0)
+        << "tserver " << ts_idx << (ts_idx == replicas.leader_idx ? " (leader)" : "");
+  }
+}
+
+// A follower that has fallen further behind than the staleness cannot serve the read time. It hands
+// the read over inside the tserver rather than waiting for its safe time to catch up, so the read
+// still returns the rows, promptly.
+TEST_F(PgThinClientFollowerReadTest, LaggingFollowerHandsTheReadOver) {
+  constexpr int kRows = 20;
+  constexpr uint64_t kPageLimit = kRows / 2;
+  // Otherwise the load balancer can move the leader onto the frozen follower.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+  const auto oids = ASSERT_RESULT(CreateSingleTabletKeyTable());
+  const auto replicas = ASSERT_RESULT(FindReplicas());
+  const size_t lagging_idx = replicas.follower_idxs[0];
+  auto client =
+      ASSERT_RESULT(CreateThinClient({TServerAddrOf(lagging_idx)}, nullptr, kRpcTimeoutMs));
+  auto table = ASSERT_RESULT(ThinTable::Open(client.get(), oids));
+  const int32_t v_id = table.ColumnId(1);
+
+  ASSERT_EQ(UpsertKeys(client.get(), table.get(), kHashKey, 0, kRows).code, YBTHIN_OK);
+  const auto written_ht = NowOn(lagging_idx);
+
+  // Freeze the follower the Perform lands on: with no more UpdateConsensus its safe time stops.
+  auto lagging_peer = ASSERT_RESULT(PeerOn(replicas, lagging_idx));
+  auto lagging_consensus = ASSERT_RESULT(lagging_peer->GetRaftConsensus());
+  lagging_consensus->TEST_PauseUpdateConsensus(true);
+  auto resume = ScopeExit([&lagging_consensus] {
+    lagging_consensus->TEST_PauseUpdateConsensus(false);
+  });
+  // Until a read behind by the staleness is past the frozen safe time.
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        return NowOn(lagging_idx).AddMilliseconds(-static_cast<int64_t>(kStalenessMs)) >
+               VERIFY_RESULT(FollowerSafeTime(lagging_peer));
+      },
+      30s * kTimeMultiplier, "the frozen follower to fall behind the staleness"));
+  // The other follower keeps up, so the read is served by whichever replica takes it next.
+  ASSERT_OK(WaitUntilFollowersCanServe(
+      lagging_idx, {ASSERT_RESULT(PeerOn(replicas, replicas.follower_idxs[1]))}, written_ht));
+
+  const auto before = ASSERT_RESULT(ConsistentPrefixReads(replicas));
+  const auto options = FollowerOptions();
+  const auto start = MonoTime::Now();
+  auto out = ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, &options);
+  const auto elapsed = MonoTime::Now() - start;
+  ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
+  ASSERT_EQ(out.n_rows, kPageLimit);
+  ASSERT_LT(elapsed, MonoDelta::FromMilliseconds(kRpcTimeoutMs / 4))
+      << "the read waited rather than moving to another replica";
+  // The frozen follower saw the one attempt it refused, and exactly one other replica served it.
+  const auto after = ASSERT_RESULT(ConsistentPrefixReads(replicas));
+  ASSERT_EQ(after[lagging_idx] - before[lagging_idx], 1);
+  uint64_t served_elsewhere = 0;
+  for (size_t ts_idx = 0; ts_idx < after.size(); ++ts_idx) {
+    if (ts_idx != lagging_idx) {
+      served_elsewhere += after[ts_idx] - before[ts_idx];
+    }
+  }
+  ASSERT_EQ(served_elsewhere, 1);
+}
+
+// Every page of a follower scan is served by the follower at the first page's snapshot: a
+// continuation carries the scan's read_from_followers and read time itself, so it needs no options.
+TEST_F(PgThinClientFollowerReadTest, PagedFollowerScanHoldsItsSnapshot) {
+  constexpr int kRows = 30;
+  constexpr int kRowsAfter = 10;
+  constexpr uint64_t kPageLimit = 10;
+  const auto oids = ASSERT_RESULT(CreateSingleTabletKeyTable());
+  const auto replicas = ASSERT_RESULT(FindReplicas());
+  const size_t follower_idx = replicas.follower_idxs[0];
+  auto client =
+      ASSERT_RESULT(CreateThinClient({TServerAddrOf(follower_idx)}, nullptr, kRpcTimeoutMs));
+  auto table = ASSERT_RESULT(ThinTable::Open(client.get(), oids));
+  const int32_t v_id = table.ColumnId(1);
+
+  ASSERT_EQ(UpsertKeys(client.get(), table.get(), kHashKey, 0, kRows).code, YBTHIN_OK);
+  ASSERT_OK(WaitUntilFollowersCanServe(
+      follower_idx, {ASSERT_RESULT(PeerOn(replicas, follower_idx))}, NowOn(follower_idx)));
+
+  const auto before = ASSERT_RESULT(ConsistentPrefixReads(replicas));
+  const auto options = FollowerOptions();
+  auto page = ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, &options);
+  ASSERT_EQ(page.code, YBTHIN_OK) << page.message;
+  ASSERT_FALSE(page.paging_state.empty());
+  const uint64_t snapshot_ht = page.used_read_time_ht;
+  ASSERT_NE(snapshot_ht, 0u);
+
+  // Rows the scan has not reached yet, written after its first page.
+  ASSERT_EQ(
+      UpsertKeys(client.get(), table.get(), kHashKey, kRows, kRows + kRowsAfter).code, YBTHIN_OK);
+
+  std::vector<int32_t> seen;
+  int pages = 0;
+  while (true) {
+    for (size_t row_idx = 0; row_idx < page.n_rows; ++row_idx) {
+      seen.push_back(static_cast<int32_t>(page.cells[row_idx * page.n_cols].int_value));
+    }
+    ASSERT_EQ(page.used_read_time_ht, snapshot_ht) << "page " << pages;
+    if (page.paging_state.empty()) {
+      break;
+    }
+    ASSERT_LT(++pages, 100) << "paging did not terminate";
+    page = ReadKeys(
+        client.get(), table.get(), kHashKey, v_id, kPageLimit, page.paging_state,
+        /* options= */ nullptr);
+    ASSERT_EQ(page.code, YBTHIN_OK) << page.message;
+  }
+  ASSERT_GT(pages, 1);
+  // One consistent-prefix read per page, all on the Perform's own follower.
+  const auto after = ASSERT_RESULT(ConsistentPrefixReads(replicas));
+  for (size_t ts_idx = 0; ts_idx < after.size(); ++ts_idx) {
+    ASSERT_EQ(
+        after[ts_idx] - before[ts_idx],
+        ts_idx == follower_idx ? static_cast<uint64_t>(pages + 1) : 0)
+        << "tserver " << ts_idx << (ts_idx == replicas.leader_idx ? " (leader)" : "");
+  }
+  std::sort(seen.begin(), seen.end());
+  ASSERT_EQ(seen.size(), static_cast<size_t>(kRows))
+      << "rows written after the first page became visible mid-scan";
+  ASSERT_EQ(seen.back(), kRows - 1);
+}
+
+// A follower scan of a range-sharded table crosses tablet boundaries at one snapshot. DocDB's
+// paging state for the next tablet carries no read time, so the service stamps the batch's own:
+// the first page ends at the first tablet's end, and its continuation still has the snapshot to
+// pin.
+TEST_F(PgThinClientFollowerReadTest, PagedFollowerScanCrossesTablets) {
+  constexpr int kRows = 200;
+  constexpr int kRowsAfter = 10;
+  constexpr uint64_t kPageLimit = 32;  // above the first tablet's 10 rows
+  constexpr size_t kReaderIdx = 0;
+  // The leaders stay where the test puts them.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE rs (r int, v int, PRIMARY KEY(r ASC)) "
+      "SPLIT AT VALUES ((10), (100), (150))"));
+  const TableOids oids{
+      ASSERT_RESULT(FetchOid(&conn, kDbOidQuery)),
+      ASSERT_RESULT(FetchOid(&conn, "SELECT 'rs'::regclass::oid"))};
+
+  // The Perform's tserver follows every tablet, so every page is a follower read.
+  const auto& reader_uuid = cluster_->mini_tablet_server(kReaderIdx)->server()->permanent_uuid();
+  const auto& other_uuid = cluster_->mini_tablet_server(kReaderIdx + 1)->server()->permanent_uuid();
+  const auto initial_leaders =
+      ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "rs", ListPeersFilter::kLeaders));
+  for (const auto& leader : initial_leaders) {
+    if (leader->permanent_uuid() == reader_uuid) {
+      ASSERT_OK(StepDown(leader, other_uuid, ForceStepDown::kTrue));
+    }
+  }
+  auto reader_leads_none = [&]() -> Result<bool> {
+    const auto leaders = VERIFY_RESULT(
+        ListTabletPeersForTableName(cluster_.get(), "rs", ListPeersFilter::kLeaders));
+    return leaders.size() == 4u &&
+           std::none_of(leaders.begin(), leaders.end(), [&reader_uuid](const auto& leader) {
+             return leader->permanent_uuid() == reader_uuid;
+           });
+  };
+  ASSERT_OK(WaitFor(reader_leads_none, 30s * kTimeMultiplier, "leaders off the reader"));
+
+  auto client =
+      ASSERT_RESULT(CreateThinClient({TServerAddrOf(kReaderIdx)}, nullptr, kRpcTimeoutMs));
+  auto table = ASSERT_RESULT(ThinTable::Open(client.get(), oids));
+  const int32_t r_id = table.ColumnId(0);
+  const int32_t v_id = table.ColumnId(1);
+
+  auto upsert = [&](int from, int to) {
+    std::vector<ybthin_bind> keys;
+    std::vector<ybthin_bind> values;
+    for (int r = from; r < to; ++r) {
+      keys.push_back(I32(r));
+      values.push_back(I32(r));
+    }
+    std::vector<ybthin_upsert_row> rows;
+    for (size_t row_idx = 0; row_idx < keys.size(); ++row_idx) {
+      rows.push_back(ybthin_upsert_row{
+          table.get(), &keys[row_idx], 1, &v_id, &values[row_idx], 1,
+          /* ignore_after_hybrid_time= */ 0});
+    }
+    std::promise<WriteOutcome> promise;
+    auto future = promise.get_future();
+    ybthin_upsert_batch_async(client.get(), rows.data(), rows.size(), &OnWriteDone, &promise);
+    return future.get();
+  };
+  auto read_page = [&](const std::vector<uint8_t>& paging_state,
+                       const ybthin_read_options* options) {
+    int32_t target_ids[] = {r_id};
+    ybthin_read_op op = {};
+    op.table = table.get();
+    op.spec.target_ids = target_ids;
+    op.spec.n_targets = 1;
+    op.spec.limit = kPageLimit;
+    op.spec.is_forward_scan = 1;
+    op.paging_state_in = paging_state.empty() ? nullptr : paging_state.data();
+    op.paging_state_in_len = paging_state.size();
+    std::promise<ReadOutcome> promise;
+    auto future = promise.get_future();
+    ybthin_read_async(client.get(), &op, 1, options, &OnReadDone, &promise);
+    return future.get();
+  };
+
+  auto written = upsert(0, kRows);
+  ASSERT_EQ(written.code, YBTHIN_OK) << written.message;
+  std::vector<tablet::TabletPeerPtr> reader_peers;
+  for (const auto& peer : ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "rs"))) {
+    if (peer->permanent_uuid() == reader_uuid) {
+      reader_peers.push_back(peer);
+    }
+  }
+  ASSERT_EQ(reader_peers.size(), 4u);
+  ASSERT_OK(WaitUntilFollowersCanServe(kReaderIdx, reader_peers, NowOn(kReaderIdx)));
+
+  const auto before = ASSERT_RESULT(TableConsistentPrefixReads("rs"));
+  const auto options = FollowerOptions();
+  auto page = read_page({}, &options);
+  ASSERT_EQ(page.code, YBTHIN_OK) << page.message;
+  ASSERT_EQ(page.n_rows, 10u) << "the first page should end at the first tablet's end";
+  ASSERT_FALSE(page.paging_state.empty());
+  const uint64_t snapshot_ht = page.used_read_time_ht;
+  ASSERT_NE(snapshot_ht, 0u) << "the tablet-boundary paging state carried no read time";
+
+  // Rows in the last tablet, which the scan reaches only after they are written.
+  written = upsert(kRows, kRows + kRowsAfter);
+  ASSERT_EQ(written.code, YBTHIN_OK) << written.message;
+
+  std::vector<int32_t> seen;
+  int pages = 1;
+  while (true) {
+    for (size_t row_idx = 0; row_idx < page.n_rows; ++row_idx) {
+      seen.push_back(static_cast<int32_t>(page.cells[row_idx * page.n_cols].int_value));
+    }
+    ASSERT_EQ(page.used_read_time_ht, snapshot_ht) << "page " << pages;
+    if (page.paging_state.empty()) {
+      break;
+    }
+    ASSERT_LT(++pages, 100) << "paging did not terminate";
+    page = read_page(page.paging_state, /* options= */ nullptr);
+    ASSERT_EQ(page.code, YBTHIN_OK) << "page " << pages << ": " << page.message;
+  }
+  // 10 | 32 32 26 | 32 18 | 32 18
+  ASSERT_EQ(pages, 8);
+  ASSERT_EQ(seen.size(), static_cast<size_t>(kRows))
+      << "rows written after the first page became visible mid-scan";
+  ASSERT_TRUE(std::is_sorted(seen.begin(), seen.end()));
+  ASSERT_EQ(seen.front(), 0);
+  ASSERT_EQ(seen.back(), kRows - 1);
+  // One consistent-prefix read per page, all on the reader's own replicas, which are followers.
+  const auto after = ASSERT_RESULT(TableConsistentPrefixReads("rs"));
+  for (size_t ts_idx = 0; ts_idx < after.size(); ++ts_idx) {
+    ASSERT_EQ(
+        after[ts_idx] - before[ts_idx], ts_idx == kReaderIdx ? static_cast<uint64_t>(pages) : 0)
+        << "tserver " << ts_idx;
+  }
+  ASSERT_TRUE(ASSERT_RESULT(reader_leads_none()));
+}
+
+// A read with no options is served by the leader, unpinned, so it sees rows written a moment
+// ago, which a follower read behind the staleness would not.
+TEST_F(PgThinClientFollowerReadTest, ReadWithoutOptionsStaysOnTheLeader) {
+  constexpr int kRows = 20;
+  const auto oids = ASSERT_RESULT(CreateSingleTabletKeyTable());
+  const auto replicas = ASSERT_RESULT(FindReplicas());
+  const size_t follower_idx = replicas.follower_idxs[0];
+  auto client =
+      ASSERT_RESULT(CreateThinClient({TServerAddrOf(follower_idx)}, nullptr, kRpcTimeoutMs));
+  auto table = ASSERT_RESULT(ThinTable::Open(client.get(), oids));
+  const int32_t v_id = table.ColumnId(1);
+
+  ASSERT_EQ(UpsertKeys(client.get(), table.get(), kHashKey, 0, kRows).code, YBTHIN_OK);
+  const auto leader_reads_before = ReadRpcCount(replicas.leader_idx);
+  const auto follower_reads_before = ReadRpcCount(follower_idx);
+  auto out = ReadKeys(
+      client.get(), table.get(), kHashKey, v_id, /* limit= */ 0, {}, /* options= */ nullptr);
+  ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
+  ASSERT_EQ(out.n_rows, static_cast<size_t>(kRows));
+  ASSERT_GT(ReadRpcCount(replicas.leader_idx), leader_reads_before);
+  ASSERT_EQ(ReadRpcCount(follower_idx), follower_reads_before)
+      << "the Perform's own tserver served the read instead of the leader";
+}
+
+// A scan keeps the replica choice of its first page. Follower options on the continuation of a
+// scan that started at the leader are ignored: the page succeeds and no replica takes a
+// consistent-prefix read.
+TEST_F(PgThinClientFollowerReadTest, ContinuationKeepsTheScansReplicaChoice) {
+  constexpr int kRows = 30;
+  constexpr uint64_t kPageLimit = 10;
+  const auto oids = ASSERT_RESULT(CreateSingleTabletKeyTable());
+  const auto replicas = ASSERT_RESULT(FindReplicas());
+  const size_t follower_idx = replicas.follower_idxs[0];
+  auto client =
+      ASSERT_RESULT(CreateThinClient({TServerAddrOf(follower_idx)}, nullptr, kRpcTimeoutMs));
+  auto table = ASSERT_RESULT(ThinTable::Open(client.get(), oids));
+  const int32_t v_id = table.ColumnId(1);
+
+  ASSERT_EQ(UpsertKeys(client.get(), table.get(), kHashKey, 0, kRows).code, YBTHIN_OK);
+  // A follower read of these rows would succeed, so the counters below are what tells the two
+  // apart.
+  ASSERT_OK(WaitUntilFollowersCanServe(
+      follower_idx, {ASSERT_RESULT(PeerOn(replicas, follower_idx))}, NowOn(follower_idx)));
+
+  auto page =
+      ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, /* options= */ nullptr);
+  ASSERT_EQ(page.code, YBTHIN_OK) << page.message;
+  ASSERT_FALSE(page.paging_state.empty());
+
+  const auto before = ASSERT_RESULT(ConsistentPrefixReads(replicas));
+  const auto options = FollowerOptions();
+  size_t rows = page.n_rows;
+  int pages = 0;
+  while (!page.paging_state.empty()) {
+    ASSERT_LT(++pages, 100) << "paging did not terminate";
+    page = ReadKeys(
+        client.get(), table.get(), kHashKey, v_id, kPageLimit, page.paging_state, &options);
+    ASSERT_EQ(page.code, YBTHIN_OK) << page.message;
+    rows += page.n_rows;
+  }
+  ASSERT_GT(pages, 1);
+  ASSERT_EQ(rows, static_cast<size_t>(kRows));
+  const auto after = ASSERT_RESULT(ConsistentPrefixReads(replicas));
+  for (size_t ts_idx = 0; ts_idx < after.size(); ++ts_idx) {
+    ASSERT_EQ(after[ts_idx], before[ts_idx])
+        << "tserver " << ts_idx << " served a continuation of a leader scan as a follower read";
+  }
+}
+
+// A follower scan whose paging state holds no read time continues as a leader read. Only a first
+// page served by a tserver that predates read_from_followers leaves one like that: it serves the
+// page at the leader, unpinned, and a page that ends at a tablet boundary carries no read time.
+// Its continuation can still reach a tserver that knows the flag, which refuses
+// read_from_followers without a read time. The test builds that paging state from a leader scan
+// by setting the follower flag in the shim's envelope.
+TEST_F(PgThinClientFollowerReadTest, FollowerContinuationWithoutAReadTimeReadsAtTheLeader) {
+  constexpr int kRows = 20;
+  constexpr uint64_t kPageLimit = 32;  // above the first tablet's 10 rows
+  // The envelope's flags byte, after the magic, the version, two u32s and a u64
+  // (WrapPagingState in yb_thin_client.cc).
+  constexpr size_t kEnvelopeFlagsOffset = 2 + 2 * sizeof(uint32_t) + sizeof(uint64_t);
+  constexpr uint8_t kReadFromFollowersFlag = 0x01;
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE rs (r int, v int, PRIMARY KEY(r ASC)) SPLIT AT VALUES ((10))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO rs SELECT g, g FROM generate_series(0, $0) g", kRows - 1));
+  const TableOids oids{
+      ASSERT_RESULT(FetchOid(&conn, kDbOidQuery)),
+      ASSERT_RESULT(FetchOid(&conn, "SELECT 'rs'::regclass::oid"))};
+  auto client = ASSERT_RESULT(CreateThinClient({TServerAddrOf(0)}, nullptr, kRpcTimeoutMs));
+  auto table = ASSERT_RESULT(ThinTable::Open(client.get(), oids));
+  const int32_t r_id = table.ColumnId(0);
+
+  auto read_page = [&](const std::vector<uint8_t>& paging_state) {
+    int32_t target_ids[] = {r_id};
+    ybthin_read_op op = {};
+    op.table = table.get();
+    op.spec.target_ids = target_ids;
+    op.spec.n_targets = 1;
+    op.spec.limit = kPageLimit;
+    op.spec.is_forward_scan = 1;
+    op.paging_state_in = paging_state.empty() ? nullptr : paging_state.data();
+    op.paging_state_in_len = paging_state.size();
+    std::promise<ReadOutcome> promise;
+    auto future = promise.get_future();
+    ybthin_read_async(client.get(), &op, 1, /* options= */ nullptr, &OnReadDone, &promise);
+    return future.get();
+  };
+
+  auto page = read_page({});
+  ASSERT_EQ(page.code, YBTHIN_OK) << page.message;
+  ASSERT_EQ(page.n_rows, 10u) << "the first page should end at the first tablet's end";
+  ASSERT_EQ(page.used_read_time_ht, 0u) << "the tablet-boundary paging state carried a read time";
+  ASSERT_GT(page.paging_state.size(), kEnvelopeFlagsOffset);
+  page.paging_state[kEnvelopeFlagsOffset] |= kReadFromFollowersFlag;
+
+  const auto before = ASSERT_RESULT(TableConsistentPrefixReads("rs"));
+  size_t rows = page.n_rows;
+  int pages = 0;
+  while (!page.paging_state.empty()) {
+    ASSERT_LT(++pages, 100) << "paging did not terminate";
+    page = read_page(page.paging_state);
+    ASSERT_EQ(page.code, YBTHIN_OK) << page.message;
+    rows += page.n_rows;
+  }
+  ASSERT_EQ(rows, static_cast<size_t>(kRows));
+  ASSERT_EQ(ASSERT_RESULT(TableConsistentPrefixReads("rs")), before)
+      << "a continuation without a read time was sent as a follower read";
+}
+
+// The staleness only makes sense for follower reads; the server refuses it on a write batch, and on
+// a read batch without read_from_followers, which the leader would otherwise serve at a historical
+// snapshot. The shim sends neither, so the batches are built on the proxy directly.
+TEST_F(PgThinClientFollowerReadTest, StalenessOutsideAFollowerReadIsRejected) {
+  const auto oids = ASSERT_RESULT(CreateSingleTabletKeyTable());
+  tserver::ThinClientServiceProxy proxy(
+      &client_->proxy_cache(),
+      HostPort::FromBoundEndpoint(cluster_->mini_tablet_server(0)->bound_rpc_addr()));
+  const auto session_id = ASSERT_RESULT(OpenRawSession(&proxy));
+  const auto table_id = GetPgsqlTableId(oids.db_oid, oids.table_oid);
+  {
+    tserver::ThinPerformRequestPB req;
+    req.set_session_id(session_id);
+    req.mutable_read_time_options()->set_follower_read_staleness_ms(kStalenessMs);
+    auto* write = req.add_ops()->mutable_write();
+    write->set_table_id(table_id);
+    write->set_stmt_type(PgsqlWriteRequestPB::PGSQL_UPSERT);
+    const auto status = RawPerform(&proxy, req);
+    ASSERT_TRUE(status.IsInvalidArgument()) << status;
+    ASSERT_STR_CONTAINS(status.ToString(), "not allowed on a write batch");
+  }
+  {
+    tserver::ThinPerformRequestPB req;
+    req.set_session_id(session_id);
+    req.mutable_read_time_options()->set_follower_read_staleness_ms(kStalenessMs);
+    req.add_ops()->mutable_read()->set_table_id(table_id);
+    const auto status = RawPerform(&proxy, req);
+    ASSERT_TRUE(status.IsInvalidArgument()) << status;
+    ASSERT_STR_CONTAINS(status.ToString(), "needs read_from_followers");
+  }
+}
+
+// A staleness below 2 * max_clock_skew_usec would usually read past what a follower can serve, so
+// the read would be handed to another replica. The service refuses it, as YSQL does, and a zero
+// staleness with it.
+TEST_F(PgThinClientFollowerReadTest, TooSmallStalenessIsRejectedByTheService) {
+  const auto oids = ASSERT_RESULT(CreateSingleTabletKeyTable());
+  tserver::ThinClientServiceProxy proxy(
+      &client_->proxy_cache(),
+      HostPort::FromBoundEndpoint(cluster_->mini_tablet_server(0)->bound_rpc_addr()));
+  const auto session_id = ASSERT_RESULT(OpenRawSession(&proxy));
+  const auto bound_ms = static_cast<uint32_t>(2 * FLAGS_max_clock_skew_usec / 1000);
+  for (const auto& [staleness_ms, message] : {
+           std::pair<uint32_t, std::string>{0, "positive"},
+           {1, "at least 2 * max_clock_skew_usec"},
+           {bound_ms - 1, "at least 2 * max_clock_skew_usec"}}) {
+    tserver::ThinPerformRequestPB req;
+    req.set_session_id(session_id);
+    req.mutable_read_time_options()->set_read_from_followers(true);
+    req.mutable_read_time_options()->set_follower_read_staleness_ms(staleness_ms);
+    req.add_ops()->mutable_read()->set_table_id(GetPgsqlTableId(oids.db_oid, oids.table_oid));
+    const auto status = RawPerform(&proxy, req);
+    ASSERT_TRUE(status.IsInvalidArgument()) << staleness_ms << ": " << status;
+    ASSERT_STR_CONTAINS(status.ToString(), message);
+  }
+}
+
+// The shim refuses the same batch before it is sent; a pinned batch needs no staleness.
+TEST_F(PgThinClientFollowerReadTest, ZeroStalenessIsInvalidAtTheShim) {
+  constexpr int kRows = 10;
+  constexpr uint64_t kPageLimit = kRows / 2;  // a second page, so the batch reports its read time
+  const auto oids = ASSERT_RESULT(CreateSingleTabletKeyTable());
+  const auto replicas = ASSERT_RESULT(FindReplicas());
+  const size_t follower_idx = replicas.follower_idxs[0];
+  auto client =
+      ASSERT_RESULT(CreateThinClient({TServerAddrOf(follower_idx)}, nullptr, kRpcTimeoutMs));
+  auto table = ASSERT_RESULT(ThinTable::Open(client.get(), oids));
+  const int32_t v_id = table.ColumnId(1);
+  ASSERT_EQ(UpsertKeys(client.get(), table.get(), kHashKey, 0, kRows).code, YBTHIN_OK);
+  ASSERT_OK(WaitUntilFollowersCanServe(
+      follower_idx, {ASSERT_RESULT(PeerOn(replicas, follower_idx))}, NowOn(follower_idx)));
+
+  ybthin_read_options zero_staleness = {};
+  zero_staleness.read_from_followers = 1;
+  auto out = ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, &zero_staleness);
+  ASSERT_EQ(out.code, YBTHIN_INVALID) << out.message;
+  ASSERT_STR_CONTAINS(out.message, "follower_read_staleness_ms");
+
+  // Pinned to an earlier follower batch's snapshot, the batch has nothing to derive from the
+  // staleness, so none is needed.
+  const auto options = FollowerOptions();
+  auto stale = ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, &options);
+  ASSERT_EQ(stale.code, YBTHIN_OK) << stale.message;
+  ASSERT_NE(stale.used_read_time_ht, 0u);
+  zero_staleness.read_time_ht = stale.used_read_time_ht;
+  auto pinned =
+      ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, &zero_staleness);
+  ASSERT_EQ(pinned.code, YBTHIN_OK) << pinned.message;
+  ASSERT_EQ(pinned.used_read_time_ht, stale.used_read_time_ht);
+}
+
+namespace {
+
+// Forwards each accepted connection to the next backend in turn, as a Kubernetes ClusterIP Service
+// picks a pod per connection.
+class RoundRobinBalancer {
+ public:
+  explicit RoundRobinBalancer(std::vector<Endpoint> backends)
+      : backends_(std::move(backends)), acceptor_(io_context_) {}
+
+  ~RoundRobinBalancer() {
+    io_context_.stop();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+  Status Start(const Endpoint& local) {
+    boost::system::error_code ec;
+    acceptor_.open(local.protocol(), ec);
+    if (!ec) {
+      acceptor_.bind(local, ec);
+    }
+    if (!ec) {
+      acceptor_.listen(boost::asio::socket_base::max_listen_connections, ec);
+    }
+    if (ec) {
+      return STATUS_FORMAT(NetworkError, "Balancer cannot listen on $0: $1", local, ec.message());
+    }
+    Accept();
+    thread_ = std::thread([this] { io_context_.run(); });
+    return Status::OK();
+  }
+
+  // Connections accepted so far.
+  size_t Accepted() const { return next_backend_.load(std::memory_order_acquire); }
+
+  // Closes every forwarded connection, as when a backend restarts or the Service resets it.
+  void DropConnections() {
+    std::promise<void> done;
+    boost::asio::post(io_context_, [this, &done] {
+      for (auto& pipe : pipes_) {
+        if (auto live = pipe.lock()) {
+          live->Close();
+        }
+      }
+      pipes_.clear();
+      done.set_value();
+    });
+    done.get_future().wait();
+  }
+
+ private:
+  using Socket = boost::asio::ip::tcp::socket;
+  using Buffer = std::array<char, 4096>;
+
+  // Both directions of one forwarded connection; either side closing ends both.
+  struct Pipe : std::enable_shared_from_this<Pipe> {
+    Pipe(Socket&& client_socket, boost::asio::io_context& io_context)
+        : client(std::move(client_socket)), backend(io_context) {}
+
+    void Start(const Endpoint& to) {
+      backend.async_connect(to, [self = shared_from_this()](const boost::system::error_code& ec) {
+        if (ec) {
+          self->Close();
+          return;
+        }
+        self->Relay(self->client, self->backend, self->to_backend);
+        self->Relay(self->backend, self->client, self->to_client);
+      });
+    }
+
+    void Relay(Socket& from, Socket& to, Buffer& buffer) {
+      from.async_read_some(
+          boost::asio::buffer(buffer),
+          [self = shared_from_this(), &from, &to, &buffer](
+              const boost::system::error_code& ec, size_t size) {
+            if (ec) {
+              self->Close();
+              return;
+            }
+            boost::asio::async_write(
+                to, boost::asio::buffer(buffer.data(), size),
+                [self, &from, &to, &buffer](const boost::system::error_code& ec, size_t) {
+                  if (ec) {
+                    self->Close();
+                    return;
+                  }
+                  self->Relay(from, to, buffer);
+                });
+          });
+    }
+
+    void Close() {
+      boost::system::error_code ec;
+      client.close(ec);
+      backend.close(ec);
+    }
+
+    Socket client;
+    Socket backend;
+    Buffer to_backend;
+    Buffer to_client;
+  };
+
+  void Accept() {
+    acceptor_.async_accept([this](const boost::system::error_code& ec, Socket client) {
+      if (ec) {
+        return;
+      }
+      auto pipe = std::make_shared<Pipe>(std::move(client), io_context_);
+      pipes_.push_back(pipe);
+      pipe->Start(backends_[next_backend_++ % backends_.size()]);
+      Accept();
+    });
+  }
+
+  boost::asio::io_context io_context_;
+  const std::vector<Endpoint> backends_;
+  boost::asio::ip::tcp::acceptor acceptor_;
+  std::atomic<size_t> next_backend_{0};
+  std::vector<std::weak_ptr<Pipe>> pipes_;
+  std::thread thread_;
+};
+
+// Starts `balancer` on a free local port, held by `port_lock`, and returns its address.
+Result<std::string> StartBalancer(
+    RoundRobinBalancer& balancer, std::unique_ptr<FileLock>* port_lock) {
+  const auto addr = HostPort("127.0.0.1", GetFreePort(port_lock)).ToString();
+  RETURN_NOT_OK(balancer.Start(VERIFY_RESULT(ParseEndpoint(addr, 0))));
+  return addr;
+}
+
+}  // namespace
+
+// A balancer over the first and second tservers, in front of a one-connection client.
+class PgThinClientLoadBalancerTest : public PgThinClientFailoverTest {
+ protected:
+  static constexpr size_t kFirstTs = 1;
+  static constexpr size_t kSecondTs = 2;
+  static constexpr int kHashKey = 1;
+  static constexpr uint64_t kPageLimit = 4;
+
+  void DoTearDown() override {
+    table_.reset();
+    client_.reset();
+    other_client_.reset();
+    balancer_.reset();
+    PgThinClientFailoverTest::DoTearDown();
+  }
+
+  void StartClientBehindBalancer() {
+    const auto oids = ASSERT_RESULT(CreateKeyTable());
+
+    // Other clients' sessions on the tserver the balancer picks first put its session ids ahead of
+    // the other's, as on a shared universe. A Perform on the wrong tserver then finds no session,
+    // rather than another client's that happens to share its id.
+    constexpr ybthin_pool_opts kOtherClientsPool = {
+        /* read_sessions= */ 8, /* write_sessions= */ 1, /* sessions_per_conn= */ 0};
+    other_client_ = ASSERT_RESULT(
+        CreateThinClient({TServerAddrOf(kFirstTs)}, &kOtherClientsPool, 60000));
+
+    balancer_ = std::make_unique<RoundRobinBalancer>(std::vector<Endpoint>{
+        cluster_->mini_tablet_server(kFirstTs)->bound_rpc_addr(),
+        cluster_->mini_tablet_server(kSecondTs)->bound_rpc_addr()});
+    const auto balancer_addr = ASSERT_RESULT(StartBalancer(*balancer_, &port_lock_));
+
+    client_ = ASSERT_RESULT(CreateThinClient({balancer_addr}, &kOneConnectionPool, 60000));
+    table_.emplace(ASSERT_RESULT(ThinTable::Open(client_.get(), oids)));
+    v_id_ = table_->ColumnId(1);
+  }
+
+  // When the socket drops, the reconnect can reach the other tserver, where none of the
+  // connection's sessions exist. The first call to fail drops them all, so the others reopen
+  // without failing too.
+  void DropSocketsAndReopenSessions() {
+    constexpr int kRows = 10;
+    ASSERT_NO_FATALS(StartClientBehindBalancer());
+    ASSERT_EQ(UpsertKeys(client_.get(), table_->get(), kHashKey, 0, kRows).code, YBTHIN_OK);
+    ASSERT_EQ(
+        ASSERT_RESULT(ScanKeys(client_.get(), table_->get(), kHashKey, v_id_, kPageLimit)).size(),
+        static_cast<size_t>(kRows));
+    ASSERT_EQ(PerformCount(kSecondTs), 0U);
+    const auto first_ts_performs = PerformCount(kFirstTs);
+
+    balancer_->DropConnections();
+
+    // The write session may be the first to find out.
+    auto out = UpsertKeys(client_.get(), table_->get(), kHashKey, kRows, 2 * kRows);
+    if (out.code != YBTHIN_OK) {
+      ASSERT_EQ(out.code, YBTHIN_NETWORK) << out.message;
+      out = UpsertKeys(client_.get(), table_->get(), kHashKey, kRows, 2 * kRows);
+      ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
+    }
+    // The read session shares the connection, so it reopened with the write session.
+    ASSERT_EQ(
+        ASSERT_RESULT(ScanKeys(client_.get(), table_->get(), kHashKey, v_id_, kPageLimit)).size(),
+        static_cast<size_t>(2 * kRows));
+    // So both sessions now live on the second tserver.
+    ASSERT_EQ(PerformCount(kFirstTs), first_ts_performs);
+    ASSERT_GT(PerformCount(kSecondTs), 0U);
+  }
+
+  std::unique_ptr<FileLock> port_lock_;
+  std::unique_ptr<RoundRobinBalancer> balancer_;
+  ThinClientPtr other_client_;
+  ThinClientPtr client_;
+  std::optional<ThinTable> table_;
+  int32_t v_id_ = 0;
+};
+
+// A load balancer, like a Kubernetes ClusterIP Service, picks a tserver per TCP connection, while a
+// session id is known only to the tserver it opened on. So a connection's Performs must ride the
+// one socket its sessions opened on.
+TEST_F(PgThinClientLoadBalancerTest, ConnectionStaysOnOneTserverBehindALoadBalancer) {
+  constexpr int kRounds = 5;
+  constexpr int kRowsPerRound = 10;
+  ASSERT_NO_FATALS(StartClientBehindBalancer());
+
+  for (int round = 0; round < kRounds; ++round) {
+    auto out = UpsertKeys(
+        client_.get(), table_->get(), kHashKey, round * kRowsPerRound,
+        (round + 1) * kRowsPerRound);
+    ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
+    ASSERT_EQ(
+        ASSERT_RESULT(ScanKeys(client_.get(), table_->get(), kHashKey, v_id_, kPageLimit)).size(),
+        static_cast<size_t>((round + 1) * kRowsPerRound));
+  }
+  ASSERT_GT(PerformCount(kFirstTs), 0U);
+  ASSERT_EQ(PerformCount(kSecondTs), 0U) << "the pool's one connection should stay on one tserver";
+}
+
+TEST_F(PgThinClientLoadBalancerTest, SessionsReopenTogetherAfterTheSocketDrops) {
+  ASSERT_NO_FATALS(DropSocketsAndReopenSessions());
+}
+
+// A tserver older than SESSION_LOST reports an unknown session by its text alone, which the client
+// still treats as lost.
+TEST_F(PgThinClientLoadBalancerTest, SessionsReopenTogetherBehindOlderTservers) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_thin_client_omit_session_lost_code) = true;
+  ASSERT_NO_FATALS(DropSocketsAndReopenSessions());
+}
+
+// A connection keeps one socket to its host however many addresses it is given, since any of them
+// may be a load balancer.
+TEST_F(PgThinClientTest, OneSocketPerConnection) {
+  constexpr int kUpserts = 20;
+  const auto oids = ASSERT_RESULT(CreateKeyTable());
+  const std::vector<Endpoint> tserver = {cluster_->mini_tablet_server(0)->bound_rpc_addr()};
+  for (size_t num_addrs : {1, 2}) {
+    SCOPED_TRACE(Format("$0 addresses", num_addrs));
+    // Forwarders to the one tserver stand in for the addresses, and count the sockets opened.
+    std::vector<std::unique_ptr<FileLock>> port_locks(num_addrs);
+    std::vector<std::unique_ptr<RoundRobinBalancer>> forwarders;
+    std::vector<std::string> addrs;
+    for (auto& port_lock : port_locks) {
+      forwarders.push_back(std::make_unique<RoundRobinBalancer>(tserver));
+      addrs.push_back(ASSERT_RESULT(StartBalancer(*forwarders.back(), &port_lock)));
+    }
+    auto client = ASSERT_RESULT(CreateThinClient(addrs, &kOneConnectionPool, 60000));
+    auto table = ASSERT_RESULT(ThinTable::Open(client.get(), oids));
+    for (int v = 0; v < kUpserts; ++v) {
+      ASSERT_EQ(UpsertKeys(client.get(), table.get(), /* hash_key= */ 1, v, v + 1).code, YBTHIN_OK);
+    }
+    // The pool's one connection talks to the first address.
+    ASSERT_EQ(forwarders.front()->Accepted(), 1U);
   }
 }
 
@@ -2195,8 +3362,8 @@ TEST_F(PgThinClientExternalFailoverTest, WritesMoveOffAFrozenTserver) {
     ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
   }
 
-  ASSERT_OK(frozen_ts->Pause());
   ScopedResumeExternalDaemon resume_frozen_ts(frozen_ts);
+  ASSERT_OK(frozen_ts->Pause());
   const auto frozen_at = CoarseMonoClock::Now();
 
   ASSERT_OK(UpsertKeysWithRetries(
@@ -2234,21 +3401,24 @@ TEST_F(PgThinClientExternalFailoverTest, PagedScanAcrossAFrozenTserver) {
     auto out = UpsertKeys(client.get(), table.get(), kHashKey, 0, kRows);
     ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
   }
-  auto first_page = ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {});
+  auto first_page =
+      ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, /* options= */ nullptr);
   ASSERT_EQ(first_page.code, YBTHIN_OK) << first_page.message;
   ASSERT_FALSE(first_page.paging_state.empty());
 
-  ASSERT_OK(frozen_ts->Pause());
   ScopedResumeExternalDaemon resume_frozen_ts(frozen_ts);
+  ASSERT_OK(frozen_ts->Pause());
 
   {
     auto out = ReadKeys(
-        client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state);
+        client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state,
+        /* options= */ nullptr);
     ASSERT_EQ(out.code, YBTHIN_NETWORK) << out.message;
   }
   {
     auto out = ReadKeys(
-        client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state);
+        client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state,
+        /* options= */ nullptr);
     ASSERT_EQ(out.code, YBTHIN_READ_RESTART) << out.message;
     ASSERT_STR_CONTAINS(out.message, "no longer open");
   }
@@ -2280,16 +3450,18 @@ TEST_F(PgThinClientExternalFailoverTest, PageInFlightWhenItsTserverDies) {
     auto out = UpsertKeys(client.get(), table.get(), kHashKey, 0, kRows);
     ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
   }
-  auto first_page = ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {});
+  auto first_page =
+      ReadKeys(client.get(), table.get(), kHashKey, v_id, kPageLimit, {}, /* options= */ nullptr);
   ASSERT_EQ(first_page.code, YBTHIN_OK) << first_page.message;
   ASSERT_FALSE(first_page.paging_state.empty());
 
   // Frozen, the tserver holds the page unanswered until it is killed. The guard resumes it if the
   // test fails first, so teardown can stop it.
-  ASSERT_OK(dying_ts->Pause());
   ScopedResumeExternalDaemon resume_dying_ts(dying_ts);
+  ASSERT_OK(dying_ts->Pause());
   auto in_flight = StartReadKeys(
-      client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state);
+      client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state,
+      /* options= */ nullptr);
   ASSERT_EQ(in_flight.wait_for(1s), std::future_status::timeout);
   dying_ts->Shutdown();
   {
@@ -2298,7 +3470,8 @@ TEST_F(PgThinClientExternalFailoverTest, PageInFlightWhenItsTserverDies) {
   }
   {
     auto out = ReadKeys(
-        client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state);
+        client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state,
+        /* options= */ nullptr);
     ASSERT_EQ(out.code, YBTHIN_READ_RESTART) << out.message;
   }
   ASSERT_EQ(

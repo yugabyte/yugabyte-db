@@ -1,4 +1,5 @@
 import { useContext, useState } from 'react';
+import { useRuntimeConfigValues } from '../../helpers/utils';
 import { Trans, useTranslation } from 'react-i18next';
 import { useFormContext } from 'react-hook-form';
 import pluralize from 'pluralize';
@@ -10,6 +11,10 @@ import { FAULT_TOLERANCE_TYPE, RESILIENCE_FACTOR } from '../../fields/FieldNames
 import { ResilienceRequirementCard } from './ResilienceRequirementCard';
 import { CreateUniverseContext, CreateUniverseContextMethods } from '../../CreateUniverseContext';
 import { CloudType } from '@app/redesign/helpers/dtos';
+import {
+  getPrimaryProvider,
+  isMultiProvider
+} from '../../helpers/providerConfigurations';
 
 const { Box, styled, Typography } = mui;
 
@@ -120,20 +125,22 @@ export const GuidedMode = () => {
   ) as unknown as CreateUniverseContextMethods;
   const isK8s =
     generalSettings?.cloud === CloudType.kubernetes ||
-    generalSettings?.providerConfiguration?.code === CloudType.kubernetes;
+    getPrimaryProvider(generalSettings)?.code === CloudType.kubernetes;
+  const { enableMultiProviderUi } = useRuntimeConfigValues();
+  const multiProvider = enableMultiProviderUi && isMultiProvider(generalSettings);
   const resilienceFactor = watch(RESILIENCE_FACTOR);
   const faultToleranceType = watch(FAULT_TOLERANCE_TYPE);
   const isNone = faultToleranceType === FaultToleranceType.NONE;
 
   return (
     <Root>
-      <ResilienceHeader>{t('header')}</ResilienceHeader>
+      {!multiProvider && <ResilienceHeader>{t('header')}</ResilienceHeader>}
       <Typography
         variant="body2"
         sx={(theme) => ({ fontWeight: 500, lineHeight: '16px', color: theme.palette.grey[900] })}
       >
         <Trans
-          i18nKey="helpText"
+          i18nKey={multiProvider ? 'helpTextMulti' : 'helpText'}
           t={t}
           components={{
             a: (
@@ -176,6 +183,7 @@ export const GuidedMode = () => {
             label=""
             t={t}
             isK8s={isK8s}
+            disableNodeAndNone={multiProvider}
             sx={{ width: '200px', minWidth: '200px', flexShrink: 0 }}
           />
           {!isNone && <> {pluralize(t('resilienceOutageWord'), resilienceFactor)}.</>}

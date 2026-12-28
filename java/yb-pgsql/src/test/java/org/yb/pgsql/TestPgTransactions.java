@@ -53,20 +53,17 @@ import static org.yb.AssertionWrappers.*;
 public class TestPgTransactions extends BasePgSQLTest {
 
   private static final Logger LOG = LoggerFactory.getLogger(TestPgTransactions.class);
-  private final boolean objectLockingEnabled;
-  private final boolean concurrentDDLEnabled;
+  // Object locking and transactional DDL are validated against each other in common_flags.cc,
+  // so a single parameter drives both. Concurrent DDL moves with them.
+  private final boolean useLegacyDDLMode;
 
-  public TestPgTransactions(boolean objectLockingEnabled, boolean concurrentDDLEnabled) {
-    this.objectLockingEnabled = objectLockingEnabled;
-    this.concurrentDDLEnabled = concurrentDDLEnabled;
+  public TestPgTransactions(boolean useLegacyDDLMode) {
+    this.useLegacyDDLMode = useLegacyDDLMode;
   }
 
-  @Parameterized.Parameters(name = "objectLocking={0}-concurrentDDL={1}")
+  @Parameterized.Parameters(name = "useLegacyDDLMode={0}")
   public static List<Object[]> parameters() {
-    return Arrays.asList(
-        new Object[]{false, false},
-        new Object[]{true, false},
-        new Object[]{true, true});
+    return Arrays.asList(new Object[]{true}, new Object[]{false});
   }
 
   private static boolean isYBTransactionError(PSQLException ex) {
@@ -82,31 +79,21 @@ public class TestPgTransactions extends BasePgSQLTest {
     return PSQLState.IN_FAILED_SQL_TRANSACTION.getState().equals(ex.getSQLState());
   }
 
-  private void checkTransactionFairness(
-      int numFirstWinners,
-      int numSecondWinners,
-      int totalIterations) {
-    // similar logic to cxx-test: PgLibPqTest.SerializableReadWriteOnConflict
-    // break if we hit 25% accuracy
-    // Coin Toss Problem: 100 iterations, 25 heads.  False positive probability == 1 in 1.6M
-    assertLessThan("First Win Too Low", totalIterations / 4, numFirstWinners);
-    assertLessThan("Second Win Too Low", totalIterations / 4, numSecondWinners);
-  }
-
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flags = super.getTServerFlags();
     appendToYsqlPgConf(flags, maxQueryLayerRetriesConf(2));
     // Auto Analyze makes testSerializableReadDelayWrite time out on a few build.
     flags.put("ysql_enable_auto_analyze", "false");
-    flags.put("allowed_preview_flags_csv", "ysql_enable_concurrent_ddl");
-    flags.put("ysql_yb_ddl_transaction_block_enabled", String.valueOf(objectLockingEnabled));
-    flags.put("ysql_yb_enable_ddl_savepoint_support", String.valueOf(objectLockingEnabled));
-    flags.put("ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks",
-        String.valueOf(objectLockingEnabled));
-    flags.put("enable_object_locking_for_table_locks", String.valueOf(objectLockingEnabled));
-    flags.put("ysql_enable_concurrent_ddl", String.valueOf(concurrentDDLEnabled));
+    toggleDDLMode(flags, useLegacyDDLMode);
     return flags;
+  }
+
+  @Override
+  protected Map<String, String> getMasterFlags() {
+    Map<String, String> flagMap = super.getMasterFlags();
+    toggleDDLMode(flagMap, useLegacyDDLMode);
+    return flagMap;
   }
 
   @Override
@@ -448,7 +435,9 @@ public class TestPgTransactions extends BasePgSQLTest {
       }
       LOG.info("INSERT succeeded " + numSuccess1 + " times, " +
                "SELECT succeeded " + numSuccess2 + " times");
-      checkTransactionFairness(numSuccess1, numSuccess2, TOTAL_ITERATIONS);
+      // The INSERT comes first, so it wins the conflict every time.
+      assertEquals(TOTAL_ITERATIONS, numSuccess1);
+      assertEquals(0, numSuccess2);
     }
   }
 
@@ -629,7 +618,9 @@ public class TestPgTransactions extends BasePgSQLTest {
       }
       LOG.info(String.format(
           "First txn won in %d cases, second won in %d cases", numFirstWinners, numSecondWinners));
-      checkTransactionFairness(numFirstWinners, numSecondWinners, totalIterations);
+      // The transaction that inserts first wins the conflict every time.
+      assertEquals(totalIterations, numFirstWinners);
+      assertEquals(0, numSecondWinners);
     }
   }
 
@@ -906,12 +897,12 @@ public class TestPgTransactions extends BasePgSQLTest {
     statement.execute("CREATE INDEX idx_test_idx on idx_test(v)");
     statement.execute("INSERT INTO idx_test VALUES (1,1), (2,2), (3,3)");
 
-    // Using a smaller number of iterations when expecting one txn to always win (i.e. explicit
-    // locking vs regular transaction) and a larger number when expecting a coin-toss
-    // (i.e. explicit locking vs explicit locking) to more accurately test for a fair
-    // distribution in the latter case.
-    int numItersSmall = 32;
-    int numItersLarge = 120;
+    // checkConflictingStatements runs txn1's statement first in half of the iterations, and the
+    // transaction whose statement runs first wins the conflict.
+    // The UPDATEs get committed when they win, so the SELECTs on the value column use a predicate
+    // that still matches the updated rows.
+    int numIters = 32;
+    int expectedTxn1Successes = numIters / 2;
 
     try (Connection connection1 = getConnectionBuilder().withTServer(0).connect();
          Connection connection2 = getConnectionBuilder().withTServer(1).connect();
@@ -921,83 +912,83 @@ public class TestPgTransactions extends BasePgSQLTest {
       //--------------------------------------------------------------------------------------------
       // Test explicit locking on key columns.
 
-      // Check that explicit locking always wins against regular transactions.
+      // Explicit locking vs regular transactions.
       String selectStmt = "SELECT * FROM test WHERE k = 1 %s";
       int txn1_successes = checkConflictingStatements(statement1,
                                                       String.format(selectStmt, "FOR UPDATE"),
                                                       statement2,
                                                       "UPDATE test SET v = 10 WHERE k = 1",
-                                                      numItersSmall);
-      assertEquals(numItersSmall, txn1_successes);
+                                                      numIters);
+      assertEquals(expectedTxn1Successes, txn1_successes);
 
       txn1_successes = checkConflictingStatements(statement1,
                                                   String.format(selectStmt, "FOR NO KEY UPDATE"),
                                                   statement2,
                                                   "UPDATE test SET v = 10 WHERE k = 1",
-                                                  numItersSmall);
-      assertEquals(numItersSmall, txn1_successes);
+                                                  numIters);
+      assertEquals(expectedTxn1Successes, txn1_successes);
 
       txn1_successes = checkConflictingStatements(statement1,
                                                   String.format(selectStmt, "FOR SHARE"),
                                                   statement2,
                                                   "UPDATE test SET v = 10 WHERE k = 1",
-                                                  numItersSmall);
-      assertEquals(numItersSmall, txn1_successes);
+                                                  numIters);
+      assertEquals(expectedTxn1Successes, txn1_successes);
 
-      // Check that for two explicit-locking statements exactly one succeeds.
+      // Two explicit-locking statements.
       txn1_successes = checkConflictingStatements(statement1,
                                                   String.format(selectStmt, "FOR UPDATE"),
                                                   statement2,
                                                   String.format(selectStmt, "FOR NO KEY UPDATE"),
-                                                  numItersLarge);
-      checkTransactionFairness(txn1_successes, numItersLarge - txn1_successes, numItersLarge);
+                                                  numIters);
+      assertEquals(expectedTxn1Successes, txn1_successes);
 
       //--------------------------------------------------------------------------------------------
       // Test explicit locking on value columns (without index).
 
-      // Check that explicit locking always wins against regular transactions.
+      // Explicit locking vs regular transactions.
       txn1_successes = checkConflictingStatements(statement1,
-                                                  "SELECT * FROM test WHERE v = 1 FOR UPDATE",
+                                                  "SELECT * FROM test WHERE v < 100 FOR UPDATE",
                                                   statement2,
                                                   "UPDATE test SET v = 10 WHERE k = 1",
-                                                  numItersSmall);
-      assertEquals(numItersSmall, txn1_successes);
+                                                  numIters);
+      assertEquals(expectedTxn1Successes, txn1_successes);
 
-      // Check that for two explicit-locking statements exactly one succeeds.
+      // Two explicit-locking statements.
       txn1_successes = checkConflictingStatements(statement1,
-                                                  "SELECT * FROM test WHERE v = 1 FOR UPDATE",
+                                                  "SELECT * FROM test WHERE v < 100 FOR UPDATE",
                                                   statement2,
-                                                  "SELECT * FROM test WHERE v = 1 FOR SHARE",
-                                                  numItersLarge);
-      checkTransactionFairness(txn1_successes, numItersLarge - txn1_successes, numItersLarge);
+                                                  "SELECT * FROM test WHERE v < 100 FOR SHARE",
+                                                  numIters);
+      assertEquals(expectedTxn1Successes, txn1_successes);
 
       //--------------------------------------------------------------------------------------------
       // Test explicit locking on index columns.
 
-      // Check that explicit locking always wins against regular transactions.
+      // Explicit locking vs regular transactions.
       // Update with condition on key column.
       txn1_successes = checkConflictingStatements(statement1,
-                                                  "SELECT * FROM idx_test WHERE v = 1 FOR UPDATE",
+                                                  "SELECT * FROM idx_test WHERE v < 100 FOR UPDATE",
                                                   statement2,
                                                   "UPDATE idx_test SET v = 10 WHERE k = 1",
-                                                  numItersSmall);
-      assertEquals(numItersSmall, txn1_successes);
+                                                  numIters);
+      assertEquals(expectedTxn1Successes, txn1_successes);
 
       // Update with condition on value column.
       txn1_successes = checkConflictingStatements(statement1,
-                                                  "SELECT * FROM idx_test WHERE v = 1 FOR UPDATE",
+                                                  "SELECT * FROM idx_test WHERE v < 100 FOR UPDATE",
                                                   statement2,
-                                                  "UPDATE idx_test SET v = 10 WHERE v = 1",
-                                                  numItersSmall);
-      assertEquals(numItersSmall, txn1_successes);
+                                                  "UPDATE idx_test SET v = 10 WHERE v < 100",
+                                                  numIters);
+      assertEquals(expectedTxn1Successes, txn1_successes);
 
-      // Check that for two explicit-locking statements exactly one succeeds.
+      // Two explicit-locking statements.
       txn1_successes = checkConflictingStatements(statement1,
-                                                  "SELECT * FROM idx_test WHERE v = 1 FOR UPDATE",
+                                                  "SELECT * FROM idx_test WHERE v < 100 FOR UPDATE",
                                                   statement2,
-                                                  "SELECT * FROM idx_test WHERE v = 1 FOR SHARE",
-                                                  numItersLarge);
-      checkTransactionFairness(txn1_successes, numItersLarge - txn1_successes, numItersLarge);
+                                                  "SELECT * FROM idx_test WHERE v < 100 FOR SHARE",
+                                                  numIters);
+      assertEquals(expectedTxn1Successes, txn1_successes);
     }
   }
 
@@ -1336,7 +1327,7 @@ public class TestPgTransactions extends BasePgSQLTest {
   // Test for #30739.
   @Test
   public void testCatalogSnapshotDoesNotCorruptReadPoint() throws Exception {
-    Assume.assumeFalse("This test requires concurrent DDL to be off", concurrentDDLEnabled);
+    Assume.assumeTrue("This test requires concurrent DDL to be off", useLegacyDDLMode);
 
     try (Statement setup = connection.createStatement()) {
       setup.execute("CREATE TYPE test_mood AS ENUM ('sad', 'ok', 'happy')");

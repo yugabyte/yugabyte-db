@@ -30,6 +30,7 @@
 #include "yb/dockv/doc_key.h"
 #include "yb/dockv/doc_path.h"
 #include "yb/dockv/expiration.h"
+#include "yb/dockv/intent.h"
 #include "yb/dockv/pg_row.h"
 #include "yb/dockv/reader_projection.h"
 
@@ -316,7 +317,7 @@ Slice DocRowwiseIterator::GetRowKey() const {
   return row_key_;
 }
 
-void DocRowwiseIterator::SeekTuple(Slice tuple_id, docdb::UpdateFilterKey update_filter_key) {
+Slice DocRowwiseIterator::TupleKey(Slice tuple_id) {
   // If cotable id / colocation id is present in the table schema, then
   // we need to prepend it in the tuple key to seek.
   if (schema_->has_cotable_id() || schema_->has_colocation_id()) {
@@ -340,12 +341,39 @@ void DocRowwiseIterator::SeekTuple(Slice tuple_id, docdb::UpdateFilterKey update
     tuple_key_->AppendRawBytes(tuple_id);
     tuple_id = *tuple_key_;
   }
+  return tuple_id;
+}
+
+void DocRowwiseIterator::SeekTuple(Slice tuple_id, docdb::UpdateFilterKey update_filter_key) {
+  tuple_id = TupleKey(tuple_id);
   if (update_filter_key) {
     UpdateFilterKey(tuple_id);
   }
   Seek(tuple_id);
 
   row_key_.Clear();
+}
+
+void DocRowwiseIterator::SeekSingleTuple(Slice tuple_id) {
+  const auto key = TupleKey(tuple_id);
+  if (upperbound_scope_) {
+    tuple_upper_bound_.Clear();
+    tuple_upper_bound_.AppendRawBytes(key);
+    tuple_upper_bound_.AppendKeyEntryType(dockv::KeyEntryType::kMaxByte);
+    SetUpperBound(tuple_upper_bound_.AsSlice());
+    tuple_bound_set_ = true;
+  }
+  UpdateFilterKey(key);
+  Seek(key);
+
+  row_key_.Clear();
+}
+
+void DocRowwiseIterator::ClearTupleBound() {
+  if (tuple_bound_set_) {
+    SetUpperBound(Slice());
+    tuple_bound_set_ = false;
+  }
 }
 
 Result<bool> DocRowwiseIterator::FetchTuple(Slice tuple_id, qlexpr::QLTableRow* row) {
@@ -491,35 +519,6 @@ const dockv::SchemaPackingStorage& DocRowwiseIterator::schema_packing_storage() 
   return doc_read_context_.schema_packing_storage;
 }
 
-Result<DocHybridTime> DocRowwiseIterator::GetTableTombstoneTime(Slice root_doc_key) const {
-  if (!doc_read_context_.schema().has_colocation_id() ||
-      !FLAGS_enable_colocated_table_tombstone_cache) {
-    return docdb::GetTableTombstoneTime(
-        root_doc_key, doc_db_, txn_op_context_, read_operation_data_);
-  }
-
-  const auto read_ht = read_operation_data_.read_time.read;
-  const auto watermark_before = doc_read_context_.tombstone_cache_watermark();
-  const auto gen_before = doc_read_context_.tombstone_cache_generation();
-  if (auto cached_tombstone_time =
-          doc_read_context_.GetCachedTableTombstoneTime(read_ht)) {
-    return *cached_tombstone_time;
-  }
-
-  auto doc_ht = VERIFY_RESULT(docdb::GetTableTombstoneTime(
-      root_doc_key, doc_db_, txn_op_context_, read_operation_data_));
-  // Cache doc_ht only if this read is still eligible and watermark/generation did not change
-  // during the DocDB lookup. Stamp with gen_before so a mid-lookup truncate cannot make a
-  // pre-truncate "no tombstone" result look current.
-  const auto watermark_after = doc_read_context_.tombstone_cache_watermark();
-  const auto gen_after = doc_read_context_.tombstone_cache_generation();
-  if (doc_read_context_.IsTombstoneCacheEligible(read_ht) &&
-      watermark_before == watermark_after && gen_before == gen_after) {
-    doc_read_context_.set_table_tombstone_time(doc_ht, gen_before);
-  }
-  return doc_ht;
-}
-
 Status DocRowwiseIterator::InitIterator(
     const BloomFilterOptions& bloom_filter,
     AvoidUselessNextInsteadOfSeek avoid_useless_next_instead_of_seek,
@@ -561,17 +560,7 @@ Status DocRowwiseIterator::InitIterator(
           *db_iter_, doc_read_context_.table_key_prefix()));
 
   if (!scan_choices_has_upperbound) {
-    auto prefix = shared_key_prefix();
-    if (is_forward_scan_ && has_bound_key_ &&
-        bound_key_.data().data()[0] != dockv::KeyEntryTypeAsChar::kHighest) {
-      DCHECK(bound_key_.AsSlice().starts_with(prefix))
-          << "Bound key: " << bound_key_.AsSlice().ToDebugHexString()
-          << ", prefix: " << prefix.ToDebugHexString();
-      upperbound_scope_.emplace(bound_key_, db_iter_.get());
-    } else {
-      DCHECK(!upperbound().empty());
-      upperbound_scope_.emplace(upperbound(), db_iter_.get());
-    }
+    upperbound_scope_.emplace(GetInitialUpperBound(), db_iter_.get());
   }
 
   if (use_fast_backward_scan_) {
@@ -641,11 +630,47 @@ void DocRowwiseIterator::Seek(Slice key) {
   db_iter_->Seek(Slice(&null_low, 1), seek_filter_, Full::kFalse);
 }
 
-inline void DocRowwiseIterator::SeekToDocKeyPrefix(Slice doc_key_prefix) {
+void DocRowwiseIterator::SeekToDocKeyPrefix(Slice doc_key_prefix) {
   VLOG_WITH_FUNC(3) << "Seeking to " << doc_key_prefix.ToDebugHexString();
+  // A fetch marks the iterator as done once it reaches the upper bound, e.g. the end of the
+  // previous sample block. The seek starts at a new position, so fetching has to resume.
+  done_ = false;
+  if (doc_key_prefix.empty()) {
+    Seek(Slice());
+    row_key_.Clear();
+    return;
+  }
   prev_doc_found_ = DocReaderResult::kNotFound;
   db_iter_->Seek(doc_key_prefix, SeekFilter::kAll, Full::kFalse);
   row_key_.Clear();
+}
+
+Slice DocRowwiseIterator::GetInitialUpperBound() const {
+  if (is_forward_scan_ && has_bound_key_ &&
+      bound_key_.data().data()[0] != dockv::KeyEntryTypeAsChar::kHighest) {
+    DCHECK(bound_key_.AsSlice().starts_with(shared_key_prefix()))
+        << "Bound key: " << bound_key_.AsSlice().ToDebugHexString()
+        << ", prefix: " << shared_key_prefix().ToDebugHexString();
+    return bound_key_.AsSlice();
+  }
+  DCHECK(!upperbound().empty());
+  return upperbound();
+}
+
+void DocRowwiseIterator::SetUpperBound(Slice upper_bound) {
+  VLOG_WITH_FUNC(3) << upper_bound.ToDebugHexString();
+  DCHECK(is_forward_scan_);
+  DCHECK(upperbound_scope_) << "Requires the iterator to own the upper bound";
+  const auto initial_upper_bound = GetInitialUpperBound();
+  // The scope could refer to upper_bound_, so it has to go before the buffer changes.
+  upperbound_scope_.reset();
+  if (upper_bound.empty() || upper_bound >= initial_upper_bound) {
+    upper_bound_.Clear();
+    upperbound_scope_.emplace(initial_upper_bound, db_iter_.get());
+    return;
+  }
+  upper_bound_.Assign(upper_bound);
+  upperbound_scope_.emplace(upper_bound_.AsSlice(), db_iter_.get());
 }
 
 inline void DocRowwiseIterator::SeekPrevDocKey(Slice key) {
@@ -774,6 +799,18 @@ Result<bool> DocRowwiseIterator::FetchNextImpl(TableRow table_row) {
     }
     first_iteration = false;
 
+    // The IntentAwareIterator upper bound lets an intent pass when its key prefix is equal to the
+    // bound, for example an intent for a whole row whose doc key is the bound. The intents iterator
+    // doesn't return such an intent today, but this check doesn't depend on it.
+    if (is_forward_scan_ && !upper_bound_.empty() &&
+        key_data.key.compare(upper_bound_.AsSlice()) >= 0) {
+      VLOG(3) << "Done since " << dockv::SubDocKey::DebugSliceToString(key_data.key)
+              << " out of upper bound: "
+              << dockv::SubDocKey::DebugSliceToString(upper_bound_.AsSlice());
+      done_ = true;
+      return false;
+    }
+
     if (has_bound_key_ && is_forward_scan_ == (key_data.key.compare(bound_key_) >= 0)) {
       VLOG(3) << "Done since " << dockv::SubDocKey::DebugSliceToString(key_data.key)
               << " out of bound: " << dockv::SubDocKey::DebugSliceToString(bound_key_);
@@ -797,8 +834,9 @@ Result<bool> DocRowwiseIterator::FetchNextImpl(TableRow table_row) {
       doc_reader_ = std::make_unique<DocDBTableReader>(
           db_iter_.get(), deadline_info_, &projection_, table_type_,
           schema_packing_storage(), schema(), use_fast_backward_scan_);
-      RETURN_NOT_OK(doc_reader_->UpdateTableTombstoneTime(
-          VERIFY_RESULT(GetTableTombstoneTime(row_key))));
+      doc_reader_->SetCollectRowControlFields(collect_row_control_fields_);
+      RETURN_NOT_OK(doc_reader_->UpdateTableTombstoneTime(VERIFY_RESULT(GetTableTombstoneTime(
+          doc_read_context_, row_key, doc_db_, txn_op_context_, read_operation_data_))));
       if (!ignore_ttl_) {
         doc_reader_->SetTableTtl(schema());
       }
@@ -819,6 +857,16 @@ Result<bool> DocRowwiseIterator::FetchNextImpl(TableRow table_row) {
     if (doc_found != DocReaderResult::kNotFound) {
       RETURN_NOT_OK(FillRow(table_row));
       prev_doc_found_ = doc_found;
+      break;
+    }
+
+    // Intents alone are not the whole row, e.g. a column set to NULL reads as not found. So this
+    // mode returns every row with intents. Except the table's top level key: a transaction can
+    // take a strong intent on it, e.g. a serializable one in skip prefix locks mode, but it is not
+    // a row.
+    if (seek_filter_ == SeekFilter::kIntentsOnly && !dockv::IsTopLevelIntentKey(row_key_)) {
+      RETURN_NOT_OK(FillRow(table_row));
+      prev_doc_found_ = DocReaderResult::kFoundNotFinished;
       break;
     }
 
@@ -878,6 +926,18 @@ std::string DocRowwiseIterator::ToString() const {
 
 Result<ReadRestartData> DocRowwiseIterator::GetReadRestartData() {
   return db_iter_->GetReadRestartData();
+}
+
+const dockv::ValueControlFields& DocRowwiseIterator::row_control_fields() const {
+  static const dockv::ValueControlFields kEmpty;
+  return doc_reader_ ? doc_reader_->row_control_fields() : kEmpty;
+}
+
+Result<HybridTime> DocRowwiseIterator::row_control_fields_write_ht() const {
+  if (!doc_reader_) {
+    return HybridTime::kMin;
+  }
+  return VERIFY_RESULT(doc_reader_->row_control_fields_write_time().Decode()).hybrid_time();
 }
 
 HybridTime DocRowwiseIterator::TEST_MaxSeenHt() {

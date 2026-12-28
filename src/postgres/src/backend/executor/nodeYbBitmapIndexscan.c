@@ -28,6 +28,7 @@
 #include "miscadmin.h"
 #include "pg_yb_utils.h"
 #include "utils/memutils.h"
+#include "utils/rel.h"
 
 static void yb_init_bitmap_index_scandesc(YbBitmapIndexScanState *node);
 
@@ -68,12 +69,15 @@ yb_init_bitmap_index_scandesc(YbBitmapIndexScanState *node)
 	 * primary keys on colocated indexes don't have a secondary index in their
 	 * request
 	 */
+	YbResetScanPushdownCxt(node->biss_pushdown_cxt);
 	if (is_colocated && is_primary)
 		scandesc->yb_rel_pushdown =
-			YbInstantiatePushdownExprs(&plan->yb_idx_pushdown, estate);
+			YbInstantiateScanPushdownExprs(&node->biss_pushdown_cxt, estate,
+										   &plan->yb_idx_pushdown);
 	else
 		scandesc->yb_idx_pushdown =
-			YbInstantiatePushdownExprs(&plan->yb_idx_pushdown, estate);
+			YbInstantiateScanPushdownExprs(&node->biss_pushdown_cxt, estate,
+										   &plan->yb_idx_pushdown);
 }
 
 /* ----------------------------------------------------------------
@@ -101,6 +105,7 @@ MultiExecYbBitmapIndexScan(YbBitmapIndexScanState *node)
 		node->biss_ScanDesc =
 			index_beginscan_bitmap(node->biss_RelationDesc,
 								   estate->es_snapshot,
+								   NULL /* instrument */ ,
 								   node->biss_NumScanKeys);
 
 		node->biss_ScanDesc->xs_want_itup = true;
@@ -228,23 +233,6 @@ ExecEndYbBitmapIndexScan(YbBitmapIndexScanState *node)
 	 */
 	indexRelationDesc = node->biss_RelationDesc;
 	indexScanDesc = node->biss_ScanDesc;
-
-	/*
-	 * Free the exprcontext ... now dead code, see ExecFreeExprContext
-	 */
-#ifdef NOT_USED
-	if (node->biss_RuntimeContext)
-		FreeExprContext(node->biss_RuntimeContext, true);
-#endif
-
-	if (IsYugaByteEnabled())
-	{
-		if (indexScanDesc && indexScanDesc->yb_idx_pushdown)
-		{
-			pfree(indexScanDesc->yb_idx_pushdown);
-			indexScanDesc->yb_idx_pushdown = NULL;
-		}
-	}
 
 	/*
 	 * close the index relation (no-op if we didn't open it)

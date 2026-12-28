@@ -18,6 +18,9 @@
   */
 #include "postgres.h"
 
+#include <limits.h>
+
+#include "access/htup_details.h"
 #include "access/transam.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
@@ -912,8 +915,7 @@ _jumbleRowCompareExpr(YbJumbleState *jstate, Node *node)
 {
 	RowCompareExpr *expr = (RowCompareExpr *) node;
 
-	/* JUMBLE_FIELD(cmptype); */
-	JUMBLE_FIELD(rctype);
+	JUMBLE_FIELD(cmptype);
 	JUMBLE_NODE(largs);
 	JUMBLE_NODE(rargs);
 }
@@ -2106,8 +2108,7 @@ _jumbleInsertStmt(YbJumbleState *jstate, Node *node)
 	JUMBLE_NODE(cols);
 	JUMBLE_NODE(selectStmt);
 	JUMBLE_NODE(onConflictClause);
-	/* JUMBLE_NODE(returningClause); */
-	JUMBLE_NODE(returningList);
+	JUMBLE_NODE(returningClause);
 	JUMBLE_NODE(withClause);
 	JUMBLE_FIELD(override);
 }
@@ -2120,8 +2121,7 @@ _jumbleDeleteStmt(YbJumbleState *jstate, Node *node)
 	JUMBLE_NODE(relation);
 	JUMBLE_NODE(usingClause);
 	JUMBLE_NODE(whereClause);
-	/* JUMBLE_NODE(returningClause); */
-	JUMBLE_NODE(returningList);
+	JUMBLE_NODE(returningClause);
 	JUMBLE_NODE(withClause);
 }
 
@@ -2134,8 +2134,7 @@ _jumbleUpdateStmt(YbJumbleState *jstate, Node *node)
 	JUMBLE_NODE(targetList);
 	JUMBLE_NODE(whereClause);
 	JUMBLE_NODE(fromClause);
-	/* JUMBLE_NODE(returningClause); */
-	JUMBLE_NODE(returningList);
+	JUMBLE_NODE(returningClause);
 	JUMBLE_NODE(withClause);
 }
 
@@ -3264,9 +3263,9 @@ _jumbleAlterSystemStmt(YbJumbleState *jstate, Node *node)
 }
 
 static void
-_jumbleClusterStmt(YbJumbleState *jstate, Node *node)
+_jumbleRepackStmt(YbJumbleState *jstate, Node *node)
 {
-	ClusterStmt *expr = (ClusterStmt *) node;
+	RepackStmt *expr = (RepackStmt *) node;
 
 	JUMBLE_NODE(relation);
 	JUMBLE_STRING(indexname);
@@ -3612,7 +3611,6 @@ _jumbleModifyTable(YbJumbleState *jstate, Node *node)
 	JUMBLE_FIELD(canSetTag);
 	JUMBLE_FIELD(nominalRelation);
 	JUMBLE_FIELD(rootRelation);
-	JUMBLE_FIELD(partColsUpdated);
 	JUMBLE_NODE(resultRelations);
 	JUMBLE_NODE(updateColnosLists);
 	JUMBLE_NODE(withCheckOptionLists);
@@ -3808,6 +3806,9 @@ _jumbleIndexScan(YbJumbleState *jstate, Node *node)
 
 	_jumbleYbPushdownExprs(jstate, &(expr->yb_idx_pushdown));
 	_jumbleYbPushdownExprs(jstate, &(expr->yb_rel_pushdown));
+
+	if (expr->yb_merge_scan_info != NULL)
+		JUMBLE_NODE(yb_merge_scan_info);
 }
 
 static void
@@ -3853,6 +3854,37 @@ _jumbleIndexOnlyScan(YbJumbleState *jstate, Node *node)
 	JUMBLE_FIELD(indexorderdir);
 
 	_jumbleYbPushdownExprs(jstate, &(expr->yb_pushdown));
+
+	if (expr->yb_merge_scan_info != NULL)
+		JUMBLE_NODE(yb_merge_scan_info);
+}
+
+static void
+_jumbleYbMergeScanInfo(YbJumbleState *jstate, Node *node)
+{
+	YbMergeScanInfo *expr = (YbMergeScanInfo *) node;
+	JUMBLE_NODE(stream_cols);		/* List of YbMergeScanStreamColInfo */
+	JUMBLE_NODE(sort_cols);
+}
+
+static void
+_jumbleYbSortInfo(YbJumbleState *jstate, Node *node)
+{
+	YbSortInfo *expr = (YbSortInfo *) node;
+	JUMBLE_ARRAY(sortColIdx, expr->numCols);		/* List of YbMergeScanStreamColInfo */
+	JUMBLE_ARRAY(sortOperators, expr->numCols);
+	JUMBLE_ARRAY(collations, expr->numCols);
+	JUMBLE_ARRAY(nullsFirst, expr->numCols);
+}
+
+static void
+_jumbleYbMergeScanStreamColInfo(YbJumbleState *jstate, Node *node)
+{
+	YbMergeScanStreamColInfo *expr = (YbMergeScanStreamColInfo *) node;
+	JUMBLE_NODE(clause);
+	JUMBLE_FIELD(indexcol);
+	JUMBLE_FIELD(num_elems);
+	JUMBLE_FIELD(derived);
 }
 
 static void
@@ -5506,8 +5538,8 @@ YbJumbleNode(YbJumbleState *jstate, Node *node)
 		case T_AlterSystemStmt:
 			_jumbleAlterSystemStmt(jstate, expr);
 			break;
-		case T_ClusterStmt:
-			_jumbleClusterStmt(jstate, expr);
+		case T_RepackStmt:
+			_jumbleRepackStmt(jstate, expr);
 			break;
 		case T_VacuumStmt:
 			_jumbleVacuumStmt(jstate, expr);
@@ -5632,6 +5664,15 @@ YbJumbleNode(YbJumbleState *jstate, Node *node)
 			break;
 		case T_IndexOnlyScan:
 			_jumbleIndexOnlyScan(jstate, expr);
+			break;
+		case T_YbMergeScanInfo:
+			_jumbleYbMergeScanInfo(jstate, expr);
+			break;
+		case T_YbSortInfo:
+			_jumbleYbSortInfo(jstate, expr);
+			break;
+		case T_YbMergeScanStreamColInfo:
+			_jumbleYbMergeScanStreamColInfo(jstate, expr);
 			break;
 		case T_BitmapIndexScan:
 			_jumbleBitmapIndexScan(jstate, expr);

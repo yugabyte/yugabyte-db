@@ -13,10 +13,23 @@
 
 #include <regex>
 
+#include "yb/cdc/cdc_types.h"
+#include "yb/client/client.h"
+#include "yb/common/entity_ids.h"
 #include "yb/integration-tests/upgrade-tests/upgrade_test_base.h"
+#include "yb/util/backoff_waiter.h"
+#include "yb/util/debug.h"
+#include "yb/util/string_util.h"
+#include "yb/util/strongly_typed_bool.h"
+#include "yb/util/subprocess.h"
+#include "yb/util/test_util.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
+#include "yb/yql/pgwrapper/logical_replication_test_utils.h"
 
 namespace yb {
+
+YB_STRONGLY_TYPED_BOOL(IgnoreReadTime);
+YB_STRONGLY_TYPED_BOOL(WithNewCol);
 
 // In 2024.x without ysql_enable_pg_export_snapshot flag:
 //   - Must use USE_SNAPSHOT (not EXPORT_SNAPSHOT)
@@ -27,7 +40,8 @@ namespace yb {
 //   - Returns a snapshot ID in format: "<32-char-hex>-<32-char-hex>"
 class CdcUpgradeTest : public UpgradeTestBase {
  public:
-  CdcUpgradeTest() : UpgradeTestBase(kBuild_2024_2_4_0) {}
+  explicit CdcUpgradeTest(const std::string& from_version = kBuild_2024_2_4_0)
+      : UpgradeTestBase(from_version) {}
 
   void TearDown() override {
     // Old version tservers hang on SIGTERM for 60s if masters are already down (the CDC
@@ -41,6 +55,7 @@ class CdcUpgradeTest : public UpgradeTestBase {
  protected:
   static constexpr auto kTableName = "test_table";
   static constexpr auto kDbName = "yugabyte";
+  static constexpr auto kPubName = "test_pub";
 
   // A snapshot ID is in the format: two 32-character hex strings separated by a dash.
   // Example: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
@@ -101,6 +116,126 @@ class CdcUpgradeTest : public UpgradeTestBase {
     return snapshot_name_value;
   }
 
+  // Returns the slot's stream id and whether it detects publication changes implicitly.
+  Result<std::pair<xrepl::StreamId, bool>> GetSlotStream(const std::string& slot_name) {
+    auto conn = VERIFY_RESULT(cluster_->ConnectToDB(kDbName));
+    auto stream_id = VERIFY_RESULT(xrepl::StreamId::FromString(VERIFY_RESULT(
+        conn.FetchRow<std::string>(Format(
+            "SELECT yb_stream_id FROM pg_replication_slots WHERE slot_name = '$0'",
+            slot_name)))));
+    auto client = VERIFY_RESULT(cluster_->CreateClient());
+    NamespaceId ns_id;
+    TableIds table_ids;
+    std::unordered_map<std::string, std::string> options;
+    cdc::StreamModeTransactional transactional(false);
+    std::optional<bool> implicit;
+    RETURN_NOT_OK(client->GetCDCStream(
+        stream_id, &ns_id, &table_ids, &options, &transactional, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, &implicit));
+    return std::make_pair(stream_id, implicit.value_or(false));
+  }
+
+  Result<bool> HasTxnDdlCatalogTables(const std::string& slot_name) {
+    const auto stream_id = VERIFY_RESULT(GetSlotStream(slot_name)).first;
+    auto conn = VERIFY_RESULT(cluster_->ConnectToDB(kDbName));
+    auto db_oid = VERIFY_RESULT(conn.FetchRow<pgwrapper::PGOid>(
+        "SELECT oid FROM pg_database WHERE datname = current_database()"));
+    auto client = VERIFY_RESULT(cluster_->CreateClient());
+    NamespaceId ns_id;
+    TableIds table_ids;
+    std::unordered_map<std::string, std::string> options;
+    cdc::StreamModeTransactional transactional(false);
+    RETURN_NOT_OK(client->GetCDCStream(stream_id, &ns_id, &table_ids, &options, &transactional));
+    for (auto table_oid : kTxnDdlCatalogTableOids) {
+      if (std::ranges::find(table_ids, GetPgsqlTableId(db_oid, table_oid)) == table_ids.end()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Returns yb-admin's output, or its error output as the error.
+  Result<std::string> RunYbAdmin(const std::string& yb_admin_command, const std::string& arg) {
+    auto command = ToStringVector(
+        GetToolPath("yb-admin"), "--master_addresses", cluster_->GetMasterAddresses(),
+        "--timeout_ms", 60000, yb_admin_command);
+    if (!arg.empty()) {
+      command.push_back(arg);
+    }
+    std::string output, error;
+    auto status = Subprocess::Call(command, &output, &error);
+    LOG(INFO) << "yb-admin output: " << output << ", error output: " << error;
+    if (!status.ok()) {
+      return STATUS_FORMAT(RuntimeError, "$0: $1", status, error);
+    }
+    return output;
+  }
+
+  Status PrepareSlotForTxnDdl(const std::string& slot_name) {
+    auto output =
+        VERIFY_RESULT(RunYbAdmin("prepare_replication_slots_for_transactional_ddl", slot_name));
+    SCHECK_STR_CONTAINS(
+        output, Format("Prepared replication slots for transactional DDL: [$0]", slot_name));
+    SCHECK(VERIFY_RESULT(HasTxnDdlCatalogTables(slot_name)), IllegalState,
+           Format("$0 lacks the transactional DDL catalog tables", slot_name));
+    return Status::OK();
+  }
+
+  Status InsertRows(int first, int last) {
+    auto conn = VERIFY_RESULT(cluster_->ConnectToDB(kDbName));
+    return conn.ExecuteFormat(
+        "INSERT INTO $0 SELECT i, 'value_' || i FROM generate_series($1, $2) i", kTableName, first,
+        last);
+  }
+
+  static std::vector<std::string> ExpectedRows(int first, int last, WithNewCol with_new_col) {
+    std::vector<std::string> rows;
+    for (int i = first; i <= last; ++i) {
+      rows.push_back(with_new_col ? Format("$0,value_$0,$0", i) : Format("$0,value_$0", i));
+    }
+    return rows;
+  }
+
+  // Delivery is at least once, so rows before the expected ones may be restreamed.
+  static Status CheckNoRowsLost(
+      const std::vector<std::string>& streamed, const std::vector<std::string>& expected) {
+    const auto error = Format("Streamed $0, expected $1", streamed, expected);
+    const std::unordered_set<std::string> streamed_set(streamed.begin(), streamed.end());
+    const std::unordered_set<std::string> expected_set(expected.begin(), expected.end());
+    for (const auto& row : expected) {
+      SCHECK(streamed_set.contains(row), IllegalState, error);
+    }
+    const auto first_expected_id = std::stoi(expected.front());
+    for (const auto& row : streamed) {
+      SCHECK(
+          expected_set.contains(row) || std::stoi(row) < first_expected_id, IllegalState, error);
+    }
+    return Status::OK();
+  }
+
+  Result<std::vector<std::string>> StreamRows(
+      const std::string& slot_name, int last_id, IgnoreReadTime ignore_read_time) {
+    std::vector<std::string> rows;
+    RETURN_NOT_OK(StreamAndAcknowledge(
+        slot_name, Format("value_$0", last_id), 120s, ignore_read_time, &rows));
+    return rows;
+  }
+
+  // Streams the slot until a change contains needle, then acknowledges that transaction's commit.
+  Status StreamAndAcknowledge(
+      const std::string& slot_name, const std::string& needle, MonoDelta timeout,
+      IgnoreReadTime ignore_read_time, std::vector<std::string>* inserted_rows) {
+    auto* ts = cluster_->tablet_server(0);
+    auto conn_str = Format(
+        "host=$0 port=$1 dbname=$2 user=postgres", ts->bind_host(), ts->ysql_port(), kDbName);
+    // Needed after a PG11 -> PG15 upgrade; 2024.2 doesn't have the GUC.
+    if (ignore_read_time) {
+      conn_str += " options='-c yb_ignore_read_time_in_walsender=true'";
+    }
+    return pgwrapper::StreamSlotAndAcknowledge(
+        conn_str, slot_name, kPubName, needle, timeout, inserted_rows);
+  }
+
   // Creates a replication connection to the database.
   // ExternalMiniCluster doesn't have ConnectToDBWithReplication, so we create it manually.
   Result<pgwrapper::PGConn> ConnectToDBWithReplication(const std::string& db_name) {
@@ -114,6 +249,10 @@ class CdcUpgradeTest : public UpgradeTestBase {
     return pgwrapper::PGConnBuilder(settings).Connect(/*simple_query_protocol=*/true);
   }
 };
+
+// TODO(#37894): after pg19 becomes master, remove DefaultBehaviorAfterUpgrade,
+// FlagEnabledInOldVersion and RollbackBeforeFinalize. They are meaningful only with a
+// 2024.2 (PG11) source.
 
 // In 2024.x without the flag, USE_SNAPSHOT returns hybrid time format.
 // After upgrade and finalization, EXPORT_SNAPSHOT returns snapshot ID format.
@@ -203,6 +342,83 @@ TEST_F(CdcUpgradeTest, RollbackBeforeFinalize) {
       << "Expected hybrid time format after rollback, got: " << snapshot_name_after_rollback;
   ASSERT_FALSE(IsSnapshotIdFormat(snapshot_name_after_rollback))
       << "Should not be snapshot ID format after rollback";
+}
+
+// An implicit slot's stream lists the PG catalog tables it polls by table ID, and a catalog table's
+// ID includes the PG catalog version. Finalizing a PG15 -> PG19 major upgrade drops the PG15
+// catalog tables, so the slot can't stream until it is prepared for transactional DDL, which adds
+// the PG19 catalog tables to its stream.
+class CdcMajorUpgradeTest : public CdcUpgradeTest {
+ public:
+  CdcMajorUpgradeTest() : CdcUpgradeTest(kBuild_2026_1_4_0) {}
+};
+
+TEST_F(CdcMajorUpgradeTest, ImplicitSlotStreamsAfterPrepare) {
+  if (kIsDebug) {
+    GTEST_SKIP() << "The walsender asserts on a DDL record without a DocDB transaction id after "
+                    "the slot is prepared (#41299)";
+  }
+  constexpr auto kSlot = "implicit_slot";
+  constexpr auto kTable2 = "test_table2";
+  ASSERT_OK(StartClusterInOldVersion());
+  ASSERT_OK(PrepareTableWithData());
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (id INT PRIMARY KEY, value TEXT)", kTable2));
+    // pgoutput doesn't support YB's default replica identity, CHANGE.
+    for (const auto* table : {kTableName, kTable2}) {
+      ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 REPLICA IDENTITY DEFAULT", table));
+    }
+    ASSERT_OK(conn.ExecuteFormat("CREATE PUBLICATION $0 FOR TABLE $1", kPubName, kTableName));
+  }
+  ASSERT_RESULT(CreateReplicationSlotWithExportSnapshot(kSlot));
+  ASSERT_TRUE(ASSERT_RESULT(GetSlotStream(kSlot)).second);
+  ASSERT_OK(InsertRows(11, 20));
+  ASSERT_OK(CheckNoRowsLost(
+      ASSERT_RESULT(StreamRows(kSlot, 20, IgnoreReadTime::kFalse)),
+      ExpectedRows(11, 20, WithNewCol::kFalse)));
+
+  ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes, /*auto_finalize=*/true));
+
+  ASSERT_OK(InsertRows(21, 25));
+  ASSERT_NOK_STR_CONTAINS(
+      StreamAndAcknowledge(kSlot, "value_25", 60s, IgnoreReadTime::kTrue, nullptr),
+      "prepare_replication_slots_for_transactional_ddl");
+  ASSERT_OK(PrepareSlotForTxnDdl(kSlot));
+  ASSERT_OK(CheckNoRowsLost(
+      ASSERT_RESULT(StreamRows(kSlot, 25, IgnoreReadTime::kTrue)),
+      ExpectedRows(21, 25, WithNewCol::kFalse)));
+
+  // The slot sees a table join the publication through the PG19 pg_publication_rel.
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    ASSERT_OK(conn.ExecuteFormat("ALTER PUBLICATION $0 ADD TABLE $1", kPubName, kTable2));
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1001, 'value_1001')", kTable2));
+  }
+  ASSERT_OK(InsertRows(26, 30));
+  auto expected_rows = ExpectedRows(26, 30, WithNewCol::kFalse);
+  expected_rows.push_back("1001,value_1001");
+  ASSERT_OK(CheckNoRowsLost(
+      ASSERT_RESULT(StreamRows(kSlot, 30, IgnoreReadTime::kTrue)), expected_rows));
+
+  // The slot decodes the new column from the PG19 pg_attribute.
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 ADD COLUMN new_col INT", kTableName));
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (31, 'value_31', 31)", kTableName));
+  }
+  ASSERT_OK(CheckNoRowsLost(
+      ASSERT_RESULT(StreamRows(kSlot, 31, IgnoreReadTime::kTrue)),
+      ExpectedRows(31, 31, WithNewCol::kTrue)));
+
+  // Once the slot is past the upgrade, its consumer streams without ignoring the read time.
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (32, 'value_32', 32)", kTableName));
+  }
+  ASSERT_OK(CheckNoRowsLost(
+      ASSERT_RESULT(StreamRows(kSlot, 32, IgnoreReadTime::kFalse)),
+      ExpectedRows(32, 32, WithNewCol::kTrue)));
 }
 
 }  // namespace yb

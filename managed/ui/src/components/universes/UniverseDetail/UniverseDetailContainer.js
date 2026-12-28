@@ -108,11 +108,8 @@ const mapDispatchToProps = (dispatch) => {
     showEnablePerfAdvisorModal: () => {
       dispatch(openDialog('enablePerfAdvisorModal'));
     },
-    showEnableAdvancedObservabilityModal: () => {
-      dispatch(openDialog('enableAdvancedObservabilityModal'));
-    },
-    showDisableAdvancedObservabilityModal: () => {
-      dispatch(openDialog('disableAdvancedObservabilityModal'));
+    showEditPerfAdvisorModal: () => {
+      dispatch(openDialog('editPerfAdvisorModal'));
     },
     showForceDeleteUniverseModal: () => {
       dispatch(openDialog('forceDeleteUniverseModal'));
@@ -167,6 +164,9 @@ const mapDispatchToProps = (dispatch) => {
     },
     showConnectionPoolModal: () => {
       dispatch(openDialog('enableConnectionPooling'));
+    },
+    showCrossCloudFederationModal: () => {
+      dispatch(openDialog('crossCloudFederationModal'));
     },
     showMultiTenancyModal: () => {
       dispatch(openDialog('enableMultiTenancy'));

@@ -11,25 +11,50 @@ import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.verify;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.operator.utils.KubernetesEnvironmentVariables;
+import com.yugabyte.yw.forms.paging.PaUniversePagedApiQuery;
+import com.yugabyte.yw.forms.paging.PaUniversePagedApiResponse;
 import com.yugabyte.yw.metrics.MetricQueryResponse;
+import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.PACollector;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.filters.PACollectorFilter;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.io.IOException;
+import java.math.BigInteger;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.KeyStore;
+import java.security.cert.Certificate;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
 import junitparams.JUnitParamsRunner;
 import okhttp3.HttpUrl;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.RecordedRequest;
 import org.apache.commons.lang3.tuple.ImmutablePair;
+import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.asn1.x509.Extension;
+import org.bouncycastle.asn1.x509.GeneralName;
+import org.bouncycastle.asn1.x509.GeneralNames;
+import org.bouncycastle.cert.X509v3CertificateBuilder;
+import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
+import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -165,6 +190,21 @@ public class PerfAdvisorServiceTest extends FakeDBApplication {
   }
 
   @Test
+  public void testCreateOverTlsWithCertificateForAnotherHost() throws Exception {
+    // As yba-installer: PA at localhost, serving a certificate issued for the YBA host.
+    try (MockWebServer server = new MockWebServer()) {
+      server.useHttps(sslContextFor("yba.example.com").getSocketFactory(), false);
+      server.start();
+      PACollector platform = createTestPlatform("https://localhost:" + server.getPort());
+      server.enqueue(new MockResponse().setBody(convertToCustomerMetadata(platform)));
+
+      perfAdvisorService.save(platform, false);
+
+      assertThat(server.takeRequest().getMethod(), equalTo("PUT"));
+    }
+  }
+
+  @Test
   public void testDelete() throws IOException {
     try (MockWebServer server = new MockWebServer()) {
       server.start();
@@ -180,6 +220,183 @@ public class PerfAdvisorServiceTest extends FakeDBApplication {
       PACollector fromDb = perfAdvisorService.get(platform.getCustomerUUID(), platform.getUuid());
       assertThat(fromDb, nullValue());
     }
+  }
+
+  @Test
+  public void testSyncActiveTableMetricsSendsTheUniversesSetting() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      Universe universe = registeredUniverse(server);
+      // PA has it on; the universe's runtime flag is at its default, off.
+      server.enqueue(new MockResponse().setBody(universeMetadataJson(universe, true)));
+      server.enqueue(new MockResponse().setBody(universeMetadataJson(universe, false)));
+
+      perfAdvisorService.syncActiveTableMetrics(universe);
+
+      server.takeRequest(); // registering the collector
+      assertThat(server.takeRequest().getMethod(), equalTo("GET"));
+      RecordedRequest put = server.takeRequest();
+      assertThat(put.getMethod(), equalTo("PUT"));
+      assertThat(
+          Json.parse(put.getBody().readUtf8()).get("active_table_metrics_enabled").asBoolean(),
+          equalTo(false));
+    }
+  }
+
+  @Test
+  public void testSyncActiveTableMetricsSkipsAnUnchangedSetting() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      Universe universe = registeredUniverse(server);
+      server.enqueue(new MockResponse().setBody(universeMetadataJson(universe, false)));
+
+      perfAdvisorService.syncActiveTableMetrics(universe);
+
+      assertThat(server.getRequestCount(), equalTo(2));
+    }
+  }
+
+  @Test
+  public void testSyncActiveTableMetricsIgnoresUnregisteredUniverses() {
+    perfAdvisorService.syncActiveTableMetrics(ModelFactory.createUniverse());
+  }
+
+  @Test
+  public void testPagedListHidesOffRegistrations() throws Exception {
+    // OFF universes are registered by YBA for PA metrics; the list is of the opted-in ones.
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      Universe off = registeredUniverse(server);
+      Universe basic =
+          ModelFactory.createUniverse("basic", Customer.get(defaultCustomerUuid).getId());
+      PACollector collector =
+          perfAdvisorService.get(
+              defaultCustomerUuid, off.getUniverseDetails().getPaCollectorUuid());
+      server.enqueue(
+          new MockResponse()
+              .setHeader("Content-Type", "application/json")
+              .setBody(
+                  "{\"entities\": ["
+                      + universeJson(off, "OFF")
+                      + ", "
+                      + universeJson(basic, "LOCAL")
+                      + "], \"has_next\": false}"));
+
+      PaUniversePagedApiResponse response =
+          perfAdvisorService.pagedListRegisteredUniverses(collector, new PaUniversePagedApiQuery());
+
+      assertThat(response.getTotalCount(), equalTo(1));
+      assertThat(response.getEntities(), hasSize(1));
+      assertThat(response.getEntities().get(0).getUniverseUuid(), equalTo(basic.getUniverseUUID()));
+      assertThat(response.getEntities().get(0).getMode(), equalTo(PaRegistrationMode.BASIC));
+    }
+  }
+
+  @Test
+  public void testPutUniverseInOffLeavesTheDbQueryApiOff() throws Exception {
+    // Collection is what needs the DB query API; OFF only keeps universe details for PA metrics.
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      Universe universe = registeredUniverse(server);
+      PACollector collector =
+          perfAdvisorService.get(
+              defaultCustomerUuid, universe.getUniverseDetails().getPaCollectorUuid());
+      server.enqueue(
+          new MockResponse()
+              .setHeader("Content-Type", "application/json")
+              .setBody(universeJson(universe, "OFF")));
+
+      perfAdvisorService.putUniverse(collector, universe, PaRegistrationMode.OFF, null);
+
+      server.takeRequest(); // registering the collector
+      RecordedRequest put = server.takeRequest();
+      assertThat(put.getMethod(), equalTo("PUT"));
+      assertThat(
+          Json.parse(put.getBody().readUtf8()).get("collection_mode").asText(), equalTo("OFF"));
+      assertThat(
+          app.injector()
+              .instanceOf(SettableRuntimeConfigFactory.class)
+              .forUniverse(universe)
+              .getBoolean(UniverseConfKeys.enableDbQueryApi.getKey()),
+          equalTo(false));
+    }
+  }
+
+  @Test
+  public void testOffNeedsNoPerfAdvisorMemory() {
+    // So switching a universe from OFF to a collecting mode is checked for its full budget.
+    assertThat(
+        PerfAdvisorService.toMemoryMode(PaRegistrationMode.OFF),
+        equalTo(PerfAdvisorService.PaMemoryMode.NONE));
+  }
+
+  /** The universe as the collector's v2 API returns it, registered in the given mode. */
+  private String universeJson(Universe universe, String collectionMode) {
+    ObjectNode universeJson = Json.newObject();
+    universeJson.putObject("info").put("universe_uuid", universe.getUniverseUUID().toString());
+    universeJson
+        .putObject("spec")
+        .put("customer_uuid", defaultCustomerUuid.toString())
+        .put("collection_mode", collectionMode);
+    return Json.stringify(universeJson);
+  }
+
+  /** A universe registered with a collector served by {@code server}. */
+  private Universe registeredUniverse(MockWebServer server) {
+    HttpUrl baseUrl = server.url("/");
+    PACollector platform =
+        createTestPlatform(baseUrl.scheme() + "://" + baseUrl.host() + ":" + baseUrl.port());
+    server.enqueue(new MockResponse().setBody(convertToCustomerMetadata(platform)));
+    perfAdvisorService.save(platform, false);
+    Universe universe = ModelFactory.createUniverse(Customer.get(defaultCustomerUuid).getId());
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> u.getUniverseDetails().setPaCollectorUuid(platform.getUuid()));
+  }
+
+  /** PA's answer to a metadata lookup: a list with the universe's record. */
+  /** The universe as the collector's v2 API returns it. */
+  private String universeMetadataJson(Universe universe, boolean activeTableMetricsEnabled) {
+    ObjectNode universeJson = Json.newObject();
+    universeJson.putObject("info").put("universe_uuid", universe.getUniverseUUID().toString());
+    universeJson
+        .putObject("spec")
+        .put("customer_uuid", defaultCustomerUuid.toString())
+        .put("active_table_metrics_enabled", activeTableMetricsEnabled);
+    return Json.stringify(universeJson);
+  }
+
+  private static SSLContext sslContextFor(String host) throws Exception {
+    KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+    generator.initialize(2048);
+    KeyPair keyPair = generator.generateKeyPair();
+    long now = System.currentTimeMillis();
+    X509v3CertificateBuilder builder =
+        new JcaX509v3CertificateBuilder(
+            new X500Name("CN=" + host),
+            BigInteger.valueOf(now),
+            new Date(now - TimeUnit.HOURS.toMillis(1)),
+            new Date(now + TimeUnit.DAYS.toMillis(1)),
+            new X500Name("CN=" + host),
+            keyPair.getPublic());
+    builder.addExtension(
+        Extension.subjectAlternativeName,
+        false,
+        new GeneralNames(new GeneralName(GeneralName.dNSName, host)));
+    X509Certificate cert =
+        new JcaX509CertificateConverter()
+            .getCertificate(
+                builder.build(
+                    new JcaContentSignerBuilder("SHA256withRSA").build(keyPair.getPrivate())));
+    KeyStore keyStore = KeyStore.getInstance(KeyStore.getDefaultType());
+    keyStore.load(null, null);
+    keyStore.setKeyEntry("server", keyPair.getPrivate(), new char[0], new Certificate[] {cert});
+    KeyManagerFactory keyManagers =
+        KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+    keyManagers.init(keyStore, new char[0]);
+    SSLContext context = SSLContext.getInstance("TLS");
+    context.init(keyManagers.getKeyManagers(), null, null);
+    return context;
   }
 
   private PACollector createTestPlatform(String name) {
@@ -277,37 +494,133 @@ public class PerfAdvisorServiceTest extends FakeDBApplication {
                         && q.contains("namespace=\"yb-platform\"")));
   }
 
+  /** Answers each Prometheus query with the value keyed by its metric and container name. */
+  private void mockSeries(Map<String, Long> valueByMetricAndContainer) {
+    doAnswer(
+            invocation -> {
+              String query = invocation.getArgument(0);
+              for (Map.Entry<String, Long> e : valueByMetricAndContainer.entrySet()) {
+                String[] metricAndContainer = e.getKey().split("/", -1);
+                if (query.contains(metricAndContainer[0] + "{")
+                    && (metricAndContainer[1].isEmpty()
+                        || query.contains("container_name=\"" + metricAndContainer[1] + "\""))) {
+                  MetricQueryResponse.Entry entry = new MetricQueryResponse.Entry();
+                  entry.values =
+                      new ArrayList<>(List.of(ImmutablePair.of(0.0, (double) e.getValue())));
+                  return new ArrayList<>(List.of(entry));
+                }
+              }
+              return new ArrayList<>();
+            })
+        .when(mockMetricQueryHelper)
+        .queryDirect(anyString());
+  }
+
+  private void validateAdvanced(Universe universe) {
+    perfAdvisorService.validatePerfAdvisorMemory(
+        universe,
+        PerfAdvisorService.PaMemoryMode.NONE,
+        PerfAdvisorService.PaMemoryMode.ADVANCED,
+        "Cannot register");
+  }
+
+  // Without kube-state-metrics, the limit comes from cAdvisor.
   @Test
-  public void testK8sCollectorCheckSkippedWithoutMetrics() {
+  public void testK8sLimitFromCadvisorWithoutKubeStateMetrics() {
     Universe universe = universeWithTservers(3);
-    mockContainerMemory(Map.of());
+    long mb = 1024 * 1024;
+    mockSeries(
+        Map.of(
+            "container_spec_memory_limit_bytes/prometheus", 1024 * mb,
+            "container_memory_working_set_bytes/prometheus", 900 * mb,
+            "container_spec_memory_limit_bytes/perf-advisor", 4096 * mb,
+            "container_memory_working_set_bytes/perf-advisor", 100 * mb));
     try (MockedStatic<KubernetesEnvironmentVariables> env = mockYugawarePod()) {
-      perfAdvisorService.validatePerfAdvisorMemory(
-          universe,
-          PerfAdvisorService.PaMemoryMode.NONE,
-          PerfAdvisorService.PaMemoryMode.COLLECTOR_ONLY,
-          "Cannot register");
+      PlatformServiceException e =
+          assertThrows(PlatformServiceException.class, () -> validateAdvanced(universe));
+      assertThat(e.getMessage(), containsString("in container prometheus"));
     }
   }
 
+  // The chart's default: prometheus has a request but no limit, and kube-state-metrics isn't
+  // deployed, so the request comes from the Downward API variable.
   @Test
-  public void testK8sPrometheusBudgetStillRequiresMetrics() {
+  public void testK8sPrometheusRequestFromEnvWithoutKubeStateMetrics() {
     Universe universe = universeWithTservers(3);
     long mb = 1024 * 1024;
-    mockContainerMemory(Map.of("perf-advisor", new long[] {4096 * mb, 100 * mb}));
+    mockSeries(
+        Map.of(
+            "container_spec_memory_limit_bytes/prometheus",
+            0L,
+            "container_memory_working_set_bytes/prometheus",
+            900 * mb));
     try (MockedStatic<KubernetesEnvironmentVariables> env = mockYugawarePod()) {
+      env.when(KubernetesEnvironmentVariables::getPrometheusMemoryRequestBytes)
+          .thenReturn(1024 * mb);
       PlatformServiceException e =
-          assertThrows(
-              PlatformServiceException.class,
-              () ->
-                  perfAdvisorService.validatePerfAdvisorMemory(
-                      universe,
-                      PerfAdvisorService.PaMemoryMode.NONE,
-                      PerfAdvisorService.PaMemoryMode.ADVANCED,
-                      "Cannot register"));
-      assertThat(
-          e.getMessage(), containsString("Could not determine available memory for container"));
-      assertThat(e.getMessage(), containsString("prometheus"));
+          assertThrows(PlatformServiceException.class, () -> validateAdvanced(universe));
+      assertThat(e.getMessage(), containsString("in container prometheus"));
+    }
+  }
+
+  // The collector has a request but no limit, and kube-state-metrics isn't deployed, so the request
+  // comes from the chart's values.
+  @Test
+  public void testK8sCollectorRequestFromEnvWithoutKubeStateMetrics() {
+    Universe universe = universeWithTservers(3);
+    long mb = 1024 * 1024;
+    mockSeries(
+        Map.of(
+            "container_spec_memory_limit_bytes/perf-advisor",
+            0L,
+            "container_memory_working_set_bytes/perf-advisor",
+            300 * mb));
+    try (MockedStatic<KubernetesEnvironmentVariables> env = mockYugawarePod()) {
+      env.when(KubernetesEnvironmentVariables::getPaCollectorMemoryRequestBytes)
+          .thenReturn(512 * mb);
+      PlatformServiceException e =
+          assertThrows(PlatformServiceException.class, () -> validateAdvanced(universe));
+      assertThat(e.getMessage(), containsString("in container perf-advisor"));
+    }
+  }
+
+  // Without cAdvisor either (scrapeKubernetesNodes off), prometheus' own RSS stands in for usage.
+  @Test
+  public void testK8sPrometheusUsageFromSelfScrapeWithoutClusterMetrics() {
+    Universe universe = universeWithTservers(3);
+    long mb = 1024 * 1024;
+    mockSeries(Map.of("process_resident_memory_bytes/", 900 * mb));
+    try (MockedStatic<KubernetesEnvironmentVariables> env = mockYugawarePod()) {
+      env.when(KubernetesEnvironmentVariables::getPrometheusMemoryRequestBytes)
+          .thenReturn(1024 * mb);
+      PlatformServiceException e =
+          assertThrows(PlatformServiceException.class, () -> validateAdvanced(universe));
+      assertThat(e.getMessage(), containsString("in container prometheus"));
+    }
+  }
+
+  // cgroup v1 reports an unset limit as close to 2^63; with no request either there's no budget.
+  @Test
+  public void testK8sUnlimitedCadvisorLimitSkipsCheck() {
+    Universe universe = universeWithTservers(3);
+    mockSeries(
+        Map.of(
+            "container_spec_memory_limit_bytes/prometheus",
+            9223372036854771712L,
+            "container_memory_working_set_bytes/prometheus",
+            900L * 1024 * 1024));
+    try (MockedStatic<KubernetesEnvironmentVariables> env = mockYugawarePod()) {
+      validateAdvanced(universe);
+    }
+  }
+
+  // No limit, request or usage for either container: both checks are skipped.
+  @Test
+  public void testK8sChecksSkippedWithoutMetrics() {
+    Universe universe = universeWithTservers(3);
+    mockSeries(Map.of());
+    try (MockedStatic<KubernetesEnvironmentVariables> env = mockYugawarePod()) {
+      validateAdvanced(universe);
     }
   }
 }

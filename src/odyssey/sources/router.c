@@ -344,7 +344,8 @@ static inline int yb_od_router_expire_stale_lcv_server_cb(od_server_t *server,
 	od_instance_t *instance = server->global->instance;
 	od_debug(
 		&instance->logger, "lcv expire", NULL, server,
-		"now_us=%lu, ttl_us=%lu, new_logical_client_version=%ld, server_lcv=%d",
+		"now_us=%" PRIu64 ", ttl_us=%" PRIu64
+		", new_logical_client_version=%" PRId64 ", server_lcv=%" PRId64,
 		now_us, ttl_us, new_logical_client_version,
 		server->yb_logical_client_version);
 
@@ -361,18 +362,18 @@ static inline int yb_od_router_expire_stale_lcv_server_cb(od_server_t *server,
 	if (ttl_us == 0) {
 		server->yb_marked_for_close = true;
 		od_debug(&instance->logger, "lcv expire", NULL, server,
-			 "marking server for close, server lcv=%d, new lcv=%d",
+			 "marking server for close, server lcv=%" PRId64 ", new lcv=%" PRId64,
 			 server->yb_logical_client_version,
 			 new_logical_client_version);
 	} else if (server->yb_expiry_time_us == UINT64_MAX) {
 		/*
 		 * server could already have expiry time due to some previous ALTER's TTL so we
-		 * don't modify that. The backend will expire before our TTL anyway.
+		 * don't modify that.
 		 */
 		server->yb_expiry_time_us = now_us + machine_lrand48() % ttl_us;
 		od_debug(
 			&instance->logger, "lcv expire", NULL, server,
-			"setting expiry time for server, server lcv=%d, new lcv=%d, expiry_time_us=%lu",
+			"setting expiry time for server, server lcv=%" PRId64 ", new lcv=%" PRId64 ", expiry_time_us=%" PRIu64,
 			server->yb_logical_client_version,
 			new_logical_client_version, server->yb_expiry_time_us);
 	}
@@ -415,13 +416,16 @@ void yb_od_router_expire_stale_lcv_servers(od_router_t *router,
 
 		od_debug(
 			&instance->logger, "lcv check", NULL, NULL,
-			"Found logical client version %ld greater than current max version %ld",
+			"Found logical client version %" PRId64
+			" greater than current max version %" PRId64,
 			new_logical_client_version, max_logical_client_version);
 		break;
 	}
 
+	int ttl_ms = instance->config.yb_alter_guc_stale_backend_ttl_ms;
+
 	/* Early exit if we are not going to close older backends */
-	if (instance->config.yb_alter_guc_stale_backend_ttl_ms == -1) {
+	if (ttl_ms == -1) {
 		od_debug(&instance->logger, "lcv check", NULL, NULL,
 			 "Skipping stale LCV server expiration, ttl_ms is -1");
 		return;
@@ -430,7 +434,7 @@ void yb_od_router_expire_stale_lcv_servers(od_router_t *router,
 	uint64_t now_us = machine_time_us();
 	void *argv[] = {
 		&now_us,
-		&instance->config.yb_alter_guc_stale_backend_ttl_ms,
+		&ttl_ms,
 		&new_logical_client_version,
 	};
 
@@ -468,6 +472,19 @@ void yb_mark_routes_inactive(od_router_t *router, int db_oid, int user_oid)
 	od_router_foreach(router, yb_mark_route_inactive, argv);
 }
 
+static inline int yb_kill_idle_client_cb(od_client_t *client, void **argv)
+{
+	int *killed = argv[0];
+
+	/* Safety check since od_client_kill uses client->notify_io */
+	if (client->notify_io == NULL)
+		return 0;
+
+	od_client_kill(client);
+	(*killed)++;
+	return 0;
+}
+
 static inline int od_router_gc_cb(od_route_t *route, void **argv)
 {
 	od_route_pool_t *pool = argv[0];
@@ -475,9 +492,26 @@ static inline int od_router_gc_cb(od_route_t *route, void **argv)
 	int index = route->id.yb_stats_index;
 	od_route_lock(route);
 
-	if (route->status == YB_ROUTE_INACTIVE &&
-	    od_server_pool_active(&route->server_pool) == 0)
-		goto clean;
+	if (route->status == YB_ROUTE_INACTIVE) {
+		if (od_server_pool_active(&route->server_pool) == 0 &&
+		    od_client_pool_total(&route->client_pool) == 0)
+			goto clean;
+
+		int killed = 0;
+		void *kill_argv[] = { &killed };
+		od_client_pool_foreach(&route->client_pool, OD_CLIENT_PENDING,
+				       yb_kill_idle_client_cb, kill_argv);
+		int queued = yb_od_client_pool_queue(&route->client_pool);
+		for (int i = 0; i < queued; i++)
+			od_route_signal(route);
+		if (killed > 0 || queued > 0)
+			od_log(&instance->logger, "router-gc", NULL, NULL,
+			       "sent kill op to %d pending clients and woke %d"
+				   " queued clients on inactive route %s.%s",
+			       killed, queued, route->yb_database_name,
+			       route->yb_user_name);
+		goto done;
+	}
 
 	if (od_server_pool_total(&route->server_pool) > 0 ||
 	    od_client_pool_total(&route->client_pool) > 0)
@@ -613,19 +647,10 @@ od_router_status_t od_router_route(od_router_t *router, od_client_t *client)
 	/* force settings required by route */
 	od_route_id_t id = { .yb_db_oid = client->yb_db_oid,
 			     .yb_user_oid = client->yb_user_oid,
-			     .physical_rep = false,
-			     .logical_rep = false,
+			     .physical_rep = client->physical_rep,
+			     .logical_rep = client->logical_rep,
 			     .yb_stats_index = -1 };
 
-	if (startup->replication.value_len != 0) {
-		if (strcmp(startup->replication.value, "database") == 0)
-			id.logical_rep = true;
-		else if (!parse_bool(startup->replication.value,
-				     &id.physical_rep)) {
-			od_router_unlock(router);
-			return OD_ROUTER_ERROR_REPLICATION;
-		}
-	}
 #ifdef LDAP_FOUND
 	if (rule->ldap_storage_credentials_attr) {
 		od_ldap_server_t *ldap_server = NULL;
@@ -1039,6 +1064,11 @@ od_router_status_t od_router_attach(od_router_t *router,
 		 client_for_router->yb_logical_client_version);
 
 	for (;;) {
+		if (route->status == YB_ROUTE_INACTIVE) {
+			od_route_unlock(route);
+			return OD_ROUTER_ERROR;
+		}
+
 		/*
 		 * YB: In YB_GUC_ADOPTION_CONNECTION_STATIC mode with an outdated client version,
 		 * we cannot spawn new connections (they would get the latest version). Instead,
@@ -1532,6 +1562,14 @@ void od_router_close(od_router_t *router, od_client_t *client)
 	assert(route != NULL);
 
 	od_server_t *server = client->server;
+
+	/*
+	 * YB: Mark the role's routes inactive if the role was dropped. The normal
+	 * path is at RFQ but this is added as a fallback if the backend dies
+	 * after sending the error but before sending RFQ.
+	 */
+	yb_apply_dropped_object(server);
+
 	od_backend_close_connection(server);
 
 	od_route_lock(route);

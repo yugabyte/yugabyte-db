@@ -17,10 +17,10 @@
 
 #include <memory>
 #include <string>
-#include <unordered_set>
 
 #include "yb/util/flags.h"
 
+#include "yb/common/ddl_mode-test-util.h"
 #include "yb/common/entity_ids.h"
 #include "yb/common/pg_types.h"
 
@@ -47,8 +47,6 @@ using namespace std::literals;
 
 DECLARE_string(pggate_master_addresses);
 DECLARE_string(test_leave_files);
-DECLARE_bool(enable_object_locking_for_table_locks);
-DECLARE_bool(ysql_enable_concurrent_ddl);
 
 namespace yb {
 namespace pggate {
@@ -91,12 +89,20 @@ uint16_t GetSessionReplicationOriginId() {
   return 0;
 }
 
+int64_t GetSessionReplicationOriginTimestamp() {
+  return 0;
+}
+
 bool HasProcessableAbortInterruptNoOp() {
   return false;
 }
 
 bool IsInParallelModeNoOp() {
   return false;
+}
+
+uint32_t GetInnermostSavepointSubTransactionIdNoOp() {
+  return 0;
 }
 
 } // namespace
@@ -152,9 +158,7 @@ void PggateTest::SetUp() {
   // (and thus acquiring relevant object locks). As a result, the sanity check which ensures
   // that some object locks are taken before performing a read/write fails for these tests.
   // Hence, disabling the object locks feature for this suite.
-  // Concurrent DDL requires object locking, so keep the two flags consistent.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_locking_for_table_locks) = false;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_concurrent_ddl) = false;
+  ToggleDDLMode(/* use_legacy = */ true);
   YBTest::SetUp();
 }
 
@@ -185,17 +189,19 @@ Status PggateTest::Init(
 
   YbcPgCallbacks callbacks;
 
-  auto* session_stats =
+  session_stats_ =
       static_cast<YbcPgExecStatsState*>(PggateTestAlloc(sizeof(YbcPgExecStatsState)));
-  memset(session_stats, 0, sizeof(YbcPgExecStatsState));
+  memset(session_stats_, 0, sizeof(YbcPgExecStatsState));
   callbacks.GetCurrentYbMemctx = &GetCurrentTestYbMemctx;
   callbacks.GetDebugQueryString = &GetDebugQueryStringStub;
   callbacks.PgstatReportWaitStart = &PgstatReportWaitStartNoOp;
   callbacks.GetCatalogSnapshotReadPoint = &GetCatalogSnapshotReadPoint;
   callbacks.GetSessionReplicationOriginId = &GetSessionReplicationOriginId;
+  callbacks.GetSessionReplicationOriginTimestamp = &GetSessionReplicationOriginTimestamp;
   callbacks.HasProcessableAbortInterrupt =
       &HasProcessableAbortInterruptNoOp;
   callbacks.IsInParallelMode = &IsInParallelModeNoOp;
+  callbacks.GetInnermostSavepointSubTransactionId = &GetInnermostSavepointSubTransactionIdNoOp;
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_pggate_tserver_shared_memory_uuid) =
       cluster_->tablet_server(0)->instance_id().permanent_uuid();
@@ -207,7 +213,7 @@ Status PggateTest::Init(
     .parallel_leader_session_id = nullptr,
     .shared_data = &shared_data_placeholder};
   CHECK_YBC_STATUS(YBCInitPgGate(
-      YBCTestGetTypeTable(), &callbacks, &init_info, &ash_config, session_stats,
+      YBCTestGetTypeTable(), &callbacks, &init_info, &ash_config, session_stats_,
       false /* is_binary_upgrade */));
   if (should_create_db) {
     CreateDB();
@@ -258,7 +264,7 @@ void PggateTest::CommitDDLTransaction() {
 }
 
 void PggateTest::BeginTransaction() {
-  CHECK_YBC_STATUS(YBCPgBeginTransaction(0));
+  CHECK_YBC_STATUS(YBCPgBeginTransaction(/*start_time=*/0, /*origination_time=*/0));
 }
 
 void PggateTest::CommitTransaction() {

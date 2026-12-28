@@ -85,8 +85,9 @@ struct ElectionResult;
 
 constexpr int32_t kDefaultLeaderLeaseDurationMs = 2000;
 
-YB_STRONGLY_TYPED_BOOL(WriteEmpty);
+YB_STRONGLY_TYPED_BOOL(IgnorePeersInTransition);
 YB_STRONGLY_TYPED_BOOL(PreElected);
+YB_STRONGLY_TYPED_BOOL(WriteEmpty);
 
 YB_DEFINE_ENUM(RejectMode, (kNone)(kAll)(kNonEmpty));
 
@@ -164,6 +165,12 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   Status StepDown(const LeaderStepDownRequestPB* req,
                   LeaderStepDownResponsePB* resp) override;
 
+  // With ignore_peers_in_transition, steps down even while a live PRE_VOTER or PRE_OBSERVER may
+  // still be in remote bootstrap.  That remote bootstrap must then be redone if the new leader has
+  // GCed the WAL its new peer needs to catch up.
+  Status StepDown(const LeaderStepDownRequestPB* req, LeaderStepDownResponsePB* resp,
+                  IgnorePeersInTransition ignore_peers_in_transition);
+
   Status TEST_Replicate(const ConsensusRoundPtr& round) override;
   Status ReplicateBatch(const ConsensusRounds& rounds) override;
 
@@ -215,6 +222,12 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // This method is thread safe.
   ConsensusStatePB GetConsensusStateFromCache() const;
 
+  // committed_op_index of the cached committed config. Thread safe and lock free.
+  int64_t GetCachedCommittedConfigOpIndex() const;
+
+  // Lock-free read of this peer's role with the current term.
+  std::pair<PeerRole, int64_t> GetRoleAndTerm() const;
+
   RaftConfigPB CommittedConfig() const override;
   RaftConfigPB CommittedConfigUnlocked() const;
 
@@ -247,9 +260,16 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   OpId GetLastCommittedOpId() override;
 
+  // Same as GetLastCommittedOpId, but does not wait for the operations being applied.
+  OpId GetLastCommittedOpIdLockFree() const;
+
   OpId GetLastAppliedOpId() override;
 
   OpId GetAllAppliedOpId();
+
+  // The last op that all peers, the leader included, fsynced, as known by the leader. On a
+  // follower it is the value most recently sent by a leader.
+  OpId GetAllDurableOpId() const;
 
   struct WalGcRetentionOpIdInfo {
     OpId committed_op_id = OpId::Max();
@@ -281,6 +301,9 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   size_t LogCacheSize();
   size_t EvictLogCache(size_t bytes_to_evict);
 
+  // NotFound if the entry was GCed.
+  Result<OpId> LookupOpId(int64_t op_index) const;
+
   const scoped_refptr<log::Log>& log() { return log_; }
 
   RetryableRequestsCounts TEST_CountRetryableRequests();
@@ -289,6 +312,7 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
     reject_mode_.store(value, std::memory_order_release);
   }
 
+  // Delays each Update by duration. Setting it to zero also releases any hold in progress.
   void TEST_DelayUpdate(MonoDelta duration) {
     TEST_delay_update_.store(duration, std::memory_order_release);
   }
@@ -419,12 +443,10 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
         const ConsensusRounds& rounds, size_t* processed_rounds,
         std::vector<ReplicateMsgPtr>* replicate_msgs);
 
-  // Rejects a write whose WritePB::ignore_after_hybrid_time is not after the hybrid time the round
-  // was assigned, letting a client with a time-bounded lease stop its writes landing once the
-  // lease is gone. Must run after NotifyAddedToLeader and before the round is added as pending --
-  // see the call site. Returns false if the round was rejected; it is then already failed and
-  // unbound, and the caller must skip it.
-  [[nodiscard]] bool CheckWriteFenceUnlocked(const ConsensusRoundPtr& round);
+  // Fails a round that ConsensusContext::CheckReplicateAllowed rejected, i.e., after
+  // NotifyAddedToLeader and before the round was added as pending.  The round is then unbound, and
+  // the caller must skip it.
+  void RejectRoundUnlocked(const ConsensusRoundPtr& round, const Status& status);
 
   // Control whether printing of log messages should be done for a particular
   // function call.
@@ -613,8 +635,9 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // Start tracking the leader for failures. This typically occurs at startup
   // and when the local peer steps down as leader.
   //
-  // If 'delta' is set, it is used as the initial failure period. Otherwise,
-  // the minimum election timeout is used.
+  // If 'delta' is set, it is used as the initial failure period. Otherwise, the period is
+  // MinimumElectionTimeout() with the timer's own +/-25% jitter, which spreads out replicas whose
+  // detectors start together, for example when a cluster restarts.
   //
   // If the failure detector is already registered, has no effect.
   void EnableFailureDetector(MonoDelta delta = MonoDelta());
@@ -626,8 +649,7 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   // "Reset" the failure detector to indicate leader activity.
   // When this is called a failure is guaranteed not to be detected
-  // before 'FLAGS_leader_failure_max_missed_heartbeat_periods' *
-  // 'FLAGS_raft_heartbeat_interval_ms' has elapsed, unless 'delta' is set, in
+  // before RandomizedElectionTimeout() has elapsed, unless 'delta' is set, in
   // which case its value is used as the next failure period.
   // If 'allow_logging' is set to ALLOW_LOGGING, then this method
   // will print a log message when called.
@@ -635,9 +657,28 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   void SnoozeFailureDetector(AllowLogging allow_logging,
                              MonoDelta delta = MonoDelta());
 
+  // Sets the next failure check to 'delta' from now, even if that is earlier than an already
+  // scheduled check. SnoozeFailureDetector() can't move a check much earlier than the timer's
+  // minimum period.
+  void RescheduleFailureDetector(MonoDelta delta);
+
   // Return the minimum election timeout. Due to backoff and random
   // jitter, election timeouts may be longer than this.
   MonoDelta MinimumElectionTimeout() const;
+
+  // Returns MinimumElectionTimeout() plus a random delay of up to
+  // leader_failure_detection_max_jitter_fraction heartbeat intervals, so that followers that last
+  // heard from the leader at the same moment don't time out together.
+  MonoDelta RandomizedElectionTimeout() const;
+
+  // Returns how long a candidate waits before retrying an election it lost to a concurrent
+  // candidate: at least leader_failure_detection_max_jitter_fraction heartbeat intervals,
+  // randomized over a window that grows with each failed election, and never more than
+  // MinimumElectionTimeout().
+  MonoDelta ConcurrentElectionRetryDelay() const;
+
+  // Whether the next election this replica starts begins with a pre-election.
+  bool PreElectionsEnabled() const;
 
   // Calculates a snooze delta for leader election.
   // The delta increases exponentially with the difference
@@ -739,6 +780,8 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // Checked whether we should start step down when protege did not synchronize before timeout.
   void CheckDelayedStepDown(const Status& status);
 
+  void SignalDeferredRequest(const Status& status);
+
   // Whether the delayed step down protege has received every operation present in our log.
   bool ProtegeSynchronizedUnlocked() const;
 
@@ -775,6 +818,11 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // on this peer.
   std::atomic<MonoTime> withhold_election_start_until_{MonoTime::Min()};
 
+  // Until this time, a failure detector election doesn't start: this replica has just voted for
+  // another candidate. Covers an election task the failure detector queued before the vote, which
+  // the vote's snooze can't recall. Protected by the ReplicaState lock.
+  MonoTime withhold_election_after_vote_until_ = MonoTime::Min();
+
   // We record the moment at which we discover that an election has been lost by our "protege"
   // during leader stepdown. Then, when the master asks us to step down again in favor of the same
   // server, we'll reply with the amount of time that has passed to avoid leader stepdown loops.s
@@ -790,6 +838,15 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   DelayedStepDown delayed_step_down_;
   rpc::ScheduledTaskTracker step_down_check_tracker_;
+
+  // Holds the signal deferred by raft_deferred_update_delay_ms.
+  rpc::ScheduledTaskTracker deferred_signal_tracker_;
+  // Last op index in the log when the pending deferred signal was armed.
+  std::atomic<int64_t> deferred_signal_op_index_{0};
+  // Set (under the replica lock) by whoever schedules the deferred signal and cleared when it runs
+  // or is aborted. At most one task is armed, so its deadline is fixed by the first arming and a
+  // run of deferrable appends cannot keep pushing the send out.
+  std::atomic<bool> deferred_signal_armed_{false};
 
   // The number of times this node has called and lost a leader election since
   // the last time it saw a stable leader (either itself or another node).
@@ -809,6 +866,7 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   scoped_refptr<Counter> deprecated_follower_memory_pressure_rejections_;
   scoped_refptr<AtomicGauge<int64_t>> term_metric_;
+  scoped_refptr<Counter> concurrent_election_losses_metric_;
   scoped_refptr<AtomicMillisLag> follower_last_update_time_ms_metric_;
   scoped_refptr<AtomicGauge<int64_t>> is_raft_leader_metric_;
   std::shared_ptr<MemTracker> parent_mem_tracker_;

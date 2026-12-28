@@ -27,9 +27,11 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
 import java.io.IOException;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import okhttp3.HttpUrl;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.Before;
 import org.junit.Test;
 import play.libs.Json;
@@ -38,8 +40,8 @@ import play.mvc.Result;
 public class PerfAdvisorEndpointApiControllerImpTest extends FakeDBApplication {
 
   private static final String VALID_REPORT =
-      "{\"checks\":[{\"field\":\"collectionEndpoint\",\"ok\":true},"
-          + "{\"field\":\"metricsEndpoint\",\"ok\":true}]}";
+      "{\"checks\":[{\"field\":\"collection.url\",\"ok\":true},"
+          + "{\"field\":\"metrics.url\",\"ok\":true}]}";
 
   private Customer customer;
   private Users user;
@@ -81,9 +83,9 @@ public class PerfAdvisorEndpointApiControllerImpTest extends FakeDBApplication {
       server.enqueue(
           new MockResponse()
               .setBody(
-                  "{\"checks\":[{\"field\":\"collectionEndpoint\",\"ok\":false,"
+                  "{\"checks\":[{\"field\":\"collection.url\",\"ok\":false,"
                       + "\"message\":\"Cannot reach the Collection API\"},"
-                      + "{\"field\":\"metricsEndpoint\",\"ok\":true}]}"));
+                      + "{\"field\":\"metrics.url\",\"ok\":true}]}"));
 
       Result result = assertPlatformException(() -> post(spec("byoc-prod")));
 
@@ -115,6 +117,53 @@ public class PerfAdvisorEndpointApiControllerImpTest extends FakeDBApplication {
       assertThat(stored.getName(), equalTo("byoc-renamed"));
       assertThat(stored.getCollectionAuth().getPassword(), equalTo("s3cret"));
     }
+  }
+
+  @Test
+  public void testVerifyTlsDefaultsOnAndAnEditThatOmitsItKeepsIt() throws IOException {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      registerCollector(server);
+      server.enqueue(new MockResponse().setBody(VALID_REPORT));
+      JsonNode created = created(post(spec("byoc-prod")));
+      UUID uuid = UUID.fromString(created.get("info").get("uuid").asText());
+      assertThat(created.get("spec").get("verify_tls").asBoolean(), equalTo(true));
+
+      // Turned off, and the collector is asked to probe the destination without verifying.
+      ObjectNode off = spec("byoc-prod");
+      off.put("verify_tls", false);
+      server.enqueue(new MockResponse().setBody(VALID_REPORT));
+      assertThat(
+          doRequestWithAuthTokenAndBody("PUT", endpointUrl(uuid), authToken, off).status(),
+          equalTo(OK));
+      assertThat(
+          PerfAdvisorEndpoint.createQuery().idEq(uuid).findOne().isVerifyTls(), equalTo(false));
+      RecordedRequest probe = lastRequest(server);
+      assertThat(
+          Json.parse(probe.getBody().readUtf8()).get("spec").get("verify_tls").asBoolean(),
+          equalTo(false));
+
+      // A client that predates the field leaves it as it was.
+      server.enqueue(new MockResponse().setBody(VALID_REPORT));
+      assertThat(
+          doRequestWithAuthTokenAndBody("PUT", endpointUrl(uuid), authToken, spec("byoc-prod"))
+              .status(),
+          equalTo(OK));
+      assertThat(
+          PerfAdvisorEndpoint.createQuery().idEq(uuid).findOne().isVerifyTls(), equalTo(false));
+    }
+  }
+
+  private static RecordedRequest lastRequest(MockWebServer server) {
+    RecordedRequest last = null;
+    try {
+      for (RecordedRequest r; (r = server.takeRequest(0, TimeUnit.SECONDS)) != null; ) {
+        last = r;
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    return last;
   }
 
   @Test
@@ -189,7 +238,7 @@ public class PerfAdvisorEndpointApiControllerImpTest extends FakeDBApplication {
                     authToken));
 
     assertThat(list.status(), equalTo(BAD_REQUEST));
-    assertThat(contentAsString(list), containsString("online mode is not enabled"));
+    assertThat(contentAsString(list), containsString("connected mode is not enabled"));
   }
 
   @Test
@@ -200,7 +249,7 @@ public class PerfAdvisorEndpointApiControllerImpTest extends FakeDBApplication {
       server.enqueue(
           new MockResponse()
               .setBody(
-                  "{\"checks\":[{\"field\":\"metricsEndpoint\",\"ok\":false,"
+                  "{\"checks\":[{\"field\":\"metrics.url\",\"ok\":false,"
                       + "\"message\":\"rejected these credentials\"}]}"));
 
       Result result =
@@ -267,8 +316,8 @@ public class PerfAdvisorEndpointApiControllerImpTest extends FakeDBApplication {
     auth.put("username", "writer");
     auth.put("password", "s3cret");
     spec.set("collection_auth", auth);
-    spec.put("ybm_account_id", "account-1");
-    spec.put("ybm_project_id", "project-1");
+    spec.put("ybm_account_id", "6f4c7a0e-2b1d-4c3e-9a8f-1d2e3f4a5b6c");
+    spec.put("ybm_project_id", "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d");
     return spec;
   }
 

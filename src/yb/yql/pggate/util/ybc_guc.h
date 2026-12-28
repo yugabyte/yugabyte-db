@@ -123,6 +123,12 @@ extern bool yb_run_with_explain_analyze;
 extern bool yb_enable_hash_batch_in;
 
 /*
+ * GUC variable that enables sending hash column lists to DocDB on
+ * PgsqlReadRequestPB. Tied to an auto-flag for rolling upgrades.
+ */
+extern bool yb_push_hash_column_lists_to_docdb;
+
+/*
  * GUC variable that enables using the default value for existing rows after
  * an ADD COLUMN ... DEFAULT operation.
  */
@@ -187,6 +193,12 @@ extern bool yb_enable_consistent_replication_from_hash_range;
 extern bool yb_enable_replication_slot_exclusive_lock;
 
 /*
+ * GUC variable bounding the number of advisory-lock RPC retries for
+ * DROP_REPLICATION_SLOT ... WAIT. 0 means retry indefinitely.
+ */
+extern int yb_replication_slot_wait_max_retries;
+
+/*
  * GUC variable that enables streaming tables without primary key to CDCSDK logical replication
  * streams.
  */
@@ -198,7 +210,9 @@ extern bool yb_cdcsdk_stream_tables_without_primary_key;
  */
 extern bool yb_cdcsdk_allow_dml_without_pk;
 
-extern bool enable_object_locking_infra;
+extern bool yb_enable_replication_slot_transactional_ddl;
+
+extern bool yb_enable_global_object_locking_infra;
 
 extern bool yb_enable_ddl_savepoint_infra;
 
@@ -226,6 +240,9 @@ extern int yb_xcluster_consistency_level;
 extern uint64_t yb_read_time;
 extern bool yb_is_read_time_ht;
 extern bool yb_disable_catalog_version_check;
+
+/* Makes yb_read_time apply only to user tables; the catalog is read as of now. */
+extern bool yb_read_time_skip_catalog;
 
 /*
  * Allows for customizing the number of rows to be prefetched.
@@ -328,6 +345,8 @@ extern int yb_major_version_upgrade_compatibility;
 
 extern bool yb_upgrade_to_pg15_completed;
 
+extern bool yb_upgrade_to_pg19_completed;
+
 extern bool yb_debug_log_catcache_events;
 
 extern bool yb_debug_log_snapshot_mgmt;
@@ -349,8 +368,6 @@ extern bool yb_use_internal_auto_analyze_service_conn;
 #define kEnableDdlTransactionBlocks false
 #endif
 extern bool yb_ddl_transaction_block_enabled;
-
-extern bool yb_disable_ddl_transaction_block_for_read_committed;
 
 extern bool yb_allow_dockey_bounds;
 

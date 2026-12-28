@@ -20,53 +20,17 @@ namespace cdc {
 
 class CDCSDKReplicaIdentityTest : public CDCSDKYsqlTest {
  public:
-  // TODO(#21681): This function is almost a duplicate of the corresponding function from the test
-  // base. It should de-duped.
   Status SetUpWithParams(
       uint32_t replication_factor, uint32_t num_masters, bool colocated,
       bool cdc_populate_safepoint_record = false) {
-    master::SetDefaultInitialSysCatalogSnapshotFlags();
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_ysql) = true;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_auto_run_initdb) = true;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_hide_pg_catalog_table_creation_logs) = true;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_replication_factor) = replication_factor;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_pack_full_row_update) = true;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_populate_safepoint_record) = cdc_populate_safepoint_record;
-    // Set max_replication_slots to a large value so that we don't run out of them during tests
-    // and don't have to do cleanups after every test case.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_max_replication_slots) = 500;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replica_identity) = true;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_enable_implicit_checkpointing) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
 
     // TODO(#23000) Rationalize the tests to run with consistent / non-consistent snapshot streams.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = false;
 
-    MiniClusterOptions opts;
-    opts.num_masters = num_masters;
-    opts.num_tablet_servers = replication_factor;
-    opts.cluster_id = "cdcsdk_cluster";
-
-    test_cluster_.mini_cluster_ = std::make_unique<MiniCluster>(opts);
-
-    RETURN_NOT_OK(test_cluster()->StartSync());
-    RETURN_NOT_OK(test_cluster()->WaitForTabletServerCount(replication_factor));
-    RETURN_NOT_OK(WaitForInitDb(test_cluster()));
-    test_cluster_.client_ = VERIFY_RESULT(test_cluster()->CreateClient());
-    RETURN_NOT_OK(test_cluster_.InitPostgres());
-    auto pg_ts = test_cluster()->mini_tablet_server(test_cluster_.pg_ts_idx_);
-    RETURN_NOT_OK(pg_ts->StartPgIfConfigured());
-    if (colocated) {
-      test_namespace_name = "test_namespace";
-      RETURN_NOT_OK(CreateDatabase(&test_cluster_, test_namespace_name, colocated));
-    } else {
-      test_namespace_name = kDefaultYsqlDatabaseName;
-    }
-
-    cdc_proxy_ = GetCdcProxy();
-
-    LOG(INFO) << "Cluster created successfully for CDCSDK";
-    return Status::OK();
+    return CDCSDKYsqlTest::SetUpWithParams(
+        replication_factor, num_masters, colocated, cdc_populate_safepoint_record);
   }
 
   void WriteUpdateDelete(std::string table_name = kTableName) {
@@ -398,7 +362,7 @@ TEST_F(CDCSDKReplicaIdentityTest, YB_DISABLE_TEST_IN_TSAN(TestMultiShardUpdateRe
 
   ExpectedRecord expected_records[] = {{0, 0}, {1, 2},   {1, 88}, {1, 888},
                                        {2, 3}, {1, 999}, {2, 99}};
-  ExpectedRecord expected_before_image_records[] = {{}, {}, {1, 2}, {1, 2}, {}, {1, 888}, {2, 3}};
+  ExpectedRecord expected_before_image_records[] = {{}, {}, {1, 2}, {1, 88}, {}, {1, 888}, {2, 3}};
 
   // A transaction's APPLY reaches the tablet WAL asynchronously after commit, so a single
   // GetChanges can observe only a prefix of the DML records. Poll until all 6 are streamed.
@@ -472,8 +436,8 @@ TEST_F(
 
   ExpectedRecord expected_records[] = {{0, 0},  {1, 2},   {1, 3}, {1, 4},   {2, 3},
                                        {2, 88}, {2, 888}, {3, 4}, {2, 999}, {3, 99}};
-  ExpectedRecord expected_before_image_records[] = {{},     {0, 0}, {1, 2}, {1, 3},   {0, 0},
-                                                    {2, 3}, {2, 3}, {0, 0}, {2, 888}, {3, 4}};
+  ExpectedRecord expected_before_image_records[] = {{},     {0, 0},  {1, 2}, {1, 3},   {0, 0},
+                                                    {2, 3}, {2, 88}, {0, 0}, {2, 888}, {3, 4}};
 
   GetChangesResponsePB change_resp = ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets));
 
@@ -1240,7 +1204,7 @@ TEST_F(
 
   ExpectedRecord expected_records[] = {{0, 0}, {1, 2},   {1, 88}, {1, 888},
                                        {2, 3}, {1, 999}, {2, 99}};
-  ExpectedRecord expected_before_image_records[] = {{}, {}, {1, 2}, {1, 2}, {}, {1, 888}, {2, 3}};
+  ExpectedRecord expected_before_image_records[] = {{}, {}, {1, 2}, {1, 88}, {}, {1, 888}, {2, 3}};
 
   GetChangesResponsePB change_resp = ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets));
 

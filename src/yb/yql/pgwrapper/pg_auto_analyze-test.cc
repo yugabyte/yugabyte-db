@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
+#include "yb/common/ddl_mode-test-util.h"
 #include "yb/common/ql_value.h"
 #include "yb/gutil/integral_types.h"
 
@@ -71,7 +72,6 @@ DECLARE_bool(TEST_sort_auto_analyze_target_table_ids);
 DECLARE_int32(TEST_simulate_analyze_deleted_table_secs);
 DECLARE_string(vmodule);
 DECLARE_int64(TEST_delay_after_table_analyze_ms);
-DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(ysql_yb_user_ddls_preempt_auto_analyze);
 DECLARE_uint64(TEST_ysql_auto_analyze_max_history_entries);
 DECLARE_int32(ysql_auto_analyze_max_retry_backoff);
@@ -600,6 +600,25 @@ TEST_F(PgAutoAnalyzeTest, TriggerAnalyzeSingleTable) {
   // INSERT one more row to trigger analyze.
   ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (102, 102)", table_name));
   ASSERT_OK(WaitForTableReltuples(conn, table_name, 102));
+}
+
+TEST_F(PgAutoAnalyzeTest, TriggerAnalyzeQuotedIdentifiers) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_threshold) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_scale_factor) = 0.01;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_cooldown_per_table_scale_factor) = 1;
+  auto conn = ASSERT_RESULT(Connect());
+
+  const std::string schema_name = "s\"chema";
+  const std::string table_name = "t\"bl";
+  const auto qualified_table_name =
+      PqEscapeIdentifier(schema_name) + "." + PqEscapeIdentifier(table_name);
+
+  ASSERT_OK(conn.ExecuteFormat("CREATE SCHEMA $0", PqEscapeIdentifier(schema_name)));
+  ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (i INT)", qualified_table_name));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 SELECT generate_series(1, 10)",
+                               qualified_table_name));
+
+  ASSERT_OK(WaitForTableReltuples(conn, table_name, 10));
 }
 
 TEST_F(PgAutoAnalyzeTest, MutationCountHelperResetAndSaturatingSubtract) {
@@ -1460,7 +1479,8 @@ TEST_F(PgAutoAnalyzeTest, AutoAnalyzeForMappedRelations) {
 }
 
 // Test the default cooldown scale factor.
-// This test is disabled in ASAN/TSAN builds because the timing becomes difficult to predict.
+// The timing checks are skipped in ASAN/TSAN builds because the timing becomes difficult to
+// predict.
 TEST_F(PgAutoAnalyzeTest, PerTableCooldown) {
   auto conn = ASSERT_RESULT(Connect());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_threshold) = 1;
@@ -1482,7 +1502,25 @@ TEST_F(PgAutoAnalyzeTest, PerTableCooldown) {
         "test_tbl_" + std::to_string(static_cast<int>(scale_factor * 10));
     const std::string table_creation_stmt =
         "CREATE TABLE $0 AS SELECT s AS h1, s AS v1 FROM generate_series(1, 1000) AS s";
-    ASSERT_OK(conn.ExecuteFormat(table_creation_stmt, table_name));
+    // In legacy DDL mode (non-NDEBUG builds), an auto-ANALYZE that commits a catalog version bump
+    // while this DDL runs makes it fail with a read restart that the query layer never retries
+    // for DDLs (see https://github.com/yugabyte/yugabyte-db/issues/28391).
+    Status last_retryable_error;
+    auto create_status = WaitFor([&]() -> Result<bool> {
+      auto s = conn.ExecuteFormat(table_creation_stmt, table_name);
+      if (s.ok()) {
+        return true;
+      }
+      if (!IsRetryable(s)) {
+        return s;
+      }
+      LOG(WARNING) << "Retrying CREATE TABLE AS: " << s;
+      last_retryable_error = std::move(s);
+      return false;
+    }, 30s, "Create table");
+    ASSERT_TRUE(create_status.ok())
+        << create_status.ToString() << "; last retryable error: "
+        << last_retryable_error.ToString();
     auto start_time = std::chrono::system_clock::now();
 
     while (std::chrono::system_clock::now() - start_time < test_duration) {
@@ -1607,11 +1645,14 @@ TEST_F(PgAutoAnalyzeTest, AutoAnalyzeObservability) {
   ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0.$1 SELECT generate_series(1, $2)",
                                schema_name, table_name, num_rows));
   ASSERT_OK(WaitForTableReltuples(conn, table_name, 2 * num_rows));
+  // The service records analyze history only after ANALYZE has updated reltuples.
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    last_analyze_info = VERIFY_RESULT((conn.FetchRow<std::optional<std::string>>(
+        Format("SELECT last_analyze_info::TEXT FROM yb_stat_auto_analyze() "
+               "WHERE relid = '$0'", table_oid))));
+    return last_analyze_info.has_value();
+  }, 30s * kTimeMultiplier, "Wait for last_analyze_info"));
   // Parse Json and Verify
-  last_analyze_info =
-    ASSERT_RESULT((conn.FetchRow<std::optional<std::string>>(
-      Format("SELECT last_analyze_info::TEXT FROM yb_stat_auto_analyze() "
-             "WHERE relid = '$0'", table_oid))));
   common::Jsonb jsonb;
   ASSERT_OK(jsonb.FromString(*last_analyze_info));
   rapidjson::Document doc;
@@ -1626,6 +1667,18 @@ TEST_F(PgAutoAnalyzeTest, AutoAnalyzeObservability) {
   ASSERT_LT(start_time, history_event["timestamp"].GetInt64());
   // cooldown value is stored in microseconds and its flag value is in unit of miliseconds.
   ASSERT_EQ(1000 * cooldown_value, history_event["cooldown"].GetInt64());
+
+  // Auto-analyze on this node should publish last_autoanalyze, not last_analyze.
+  auto [has_last_analyze, has_last_autoanalyze, analyze_count, autoanalyze_count] =
+      ASSERT_RESULT((conn.FetchRow<bool, bool, PGUint64, PGUint64>(
+          Format("SELECT last_analyze IS NOT NULL, last_autoanalyze IS NOT NULL, "
+                 "analyze_count, autoanalyze_count "
+                 "FROM pg_stat_user_tables WHERE schemaname = '$0' AND relname = '$1'",
+                 schema_name, table_name))));
+  ASSERT_FALSE(has_last_analyze);
+  ASSERT_TRUE(has_last_autoanalyze);
+  ASSERT_EQ(0, analyze_count);
+  ASSERT_GE(autoanalyze_count, 1);
 }
 
 // yb_stat_auto_analyze must keep reporting pg_class.oid after a rewrite, when
@@ -1831,28 +1884,8 @@ class PgConcurrentDDLAnalyzeTest : public LibPqTestBase {
     options->extra_tserver_flags.push_back("--ysql_yb_user_ddls_preempt_auto_analyze=true");
     // The test verifies a long ANALYZE can be interrupted by another DDL. However, table lock
     // prevents this so we're disabling it to keep the test's original intent.
-    options->extra_tserver_flags.emplace_back("--enable_object_locking_for_table_locks=false");
-    options->extra_master_flags.emplace_back("--enable_object_locking_for_table_locks=false");
-    // Concurrent DDL requires object locking, so keep the two flags consistent.
-    options->extra_tserver_flags.emplace_back("--ysql_enable_concurrent_ddl=false");
-    options->extra_master_flags.emplace_back("--ysql_enable_concurrent_ddl=false");
-    AppendFlagToAllowedPreviewFlagsCsv(
-        options->extra_tserver_flags, "ysql_enable_concurrent_ddl");
-    AppendFlagToAllowedPreviewFlagsCsv(
-        options->extra_master_flags, "ysql_enable_concurrent_ddl");
-
-    // The test is specifically written for cases when txn ddl is disabled.
-    // For the enabled case, see PgConcurrentDDLAnalyzeTestTxnDDL below.
-    options->extra_tserver_flags.emplace_back("--ysql_yb_ddl_transaction_block_enabled=false");
-    options->extra_master_flags.emplace_back("--ysql_yb_ddl_transaction_block_enabled=false");
-    // DDL savepoint and the in-txn-block write fastpath require transactional DDL, so keep
-    // these flags consistent.
-    options->extra_tserver_flags.emplace_back("--ysql_yb_enable_ddl_savepoint_support=false");
-    options->extra_tserver_flags.emplace_back(
-        "--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=false");
-    options->extra_master_flags.emplace_back("--ysql_yb_enable_ddl_savepoint_support=false");
-    options->extra_master_flags.emplace_back(
-        "--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=false");
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
 
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_vmodule) = "libpq_utils*=1";
   }
@@ -1900,6 +1933,44 @@ class PgConcurrentDDLAnalyzeTest : public LibPqTestBase {
     ASSERT_OK(LogWaiter(ts1, wait_string).WaitFor(30s));
     ASSERT_OK(conn2.Execute("CREATE TABLE test4(k INT PRIMARY KEY REFERENCES test3(k))"));
     thread_holder.JoinAll();
+
+    // Case: A long (auto) ANALYZE is not interrupted by DISCARD ALL
+    auto pooler_conn = ASSERT_RESULT(PGConnBuilder({
+                                                       .host = ts2->bind_host(),
+                                                       .port = ts2->ysql_port(),
+                                                   })
+                                         .Connect());
+    thread_holder.AddThreadFunctor([&conn1]() -> void {
+      ASSERT_OK(conn1.Execute("SET yb_use_internal_auto_analyze_service_conn=true"));
+      ASSERT_OK(conn1.Execute("ANALYZE test1, test2"));
+      ASSERT_OK(conn1.Execute("SET yb_use_internal_auto_analyze_service_conn=false"));
+    });
+    ASSERT_OK(LogWaiter(ts1, wait_string).WaitFor(30s));
+    for (int i = 0; i < 20; ++i) {
+      ASSERT_OK(pooler_conn.Execute("DISCARD ALL"));
+    }
+    thread_holder.JoinAll();
+
+    // Case: (auto) ANALYZE is not interrupted by a long DISCARD ALL. DISCARD ALL resets session
+    // GUCs before it commits, so the delay must come from a role default.
+    ASSERT_OK(conn2.Execute("CREATE ROLE pooler LOGIN"));
+    ASSERT_OK(conn2.Execute("ALTER ROLE pooler SET yb_test_delay_next_ddl=" + wait_time_str));
+    auto delayed_pooler_conn = ASSERT_RESULT(PGConnBuilder({
+                                                               .host = ts3->bind_host(),
+                                                               .port = ts3->ysql_port(),
+                                                               .user = "pooler",
+                                                           })
+                                                 .Connect());
+    thread_holder.AddThreadFunctor([&delayed_pooler_conn]() -> void {
+      ASSERT_OK(delayed_pooler_conn.Execute("DISCARD ALL"));
+    });
+    ASSERT_OK(LogWaiter(ts3, wait_string).WaitFor(30s));
+    ASSERT_OK(conn2.Execute("SET yb_use_internal_auto_analyze_service_conn=true"));
+    // Join before asserting: the thread is still using delayed_pooler_conn.
+    auto analyze_status = conn2.Execute("ANALYZE test1, test2");
+    thread_holder.JoinAll();
+    ASSERT_OK(analyze_status);
+    ASSERT_OK(conn2.Execute("SET yb_use_internal_auto_analyze_service_conn=false"));
 
     // Case: A long regular DDL cannot be interrupted by (auto) ANALYZE
     thread_holder.AddThreadFunctor(
@@ -2000,12 +2071,17 @@ TEST_F(PgConcurrentDDLAnalyzeTest, ConcurrentDDLWithinTxnAnalyze) {
 class PgConcurrentCreateIndexTest : public PgConcurrentDDLAnalyzeTest {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    // The master leader rejects WaitForYsqlBackendsCatalogVersion until the lease TTL has passed
+    // since it became leader, which can be after CREATE INDEX starts waiting. Make the wait timeout
+    // cover that window plus the time needed for the wait itself.
+    constexpr int kLeaseTtlMs = 10000;
     options->extra_tserver_flags.emplace_back(
             Format("--ysql_yb_wait_for_backends_catalog_version_timeout=$0",
-                   5000 * kTimeMultiplier));
+                   kLeaseTtlMs + 5000 * kTimeMultiplier));
     options->extra_tserver_flags.emplace_back(
             "--wait_for_ysql_backends_catalog_version_client_master_rpc_timeout_ms=1000");
-    options->extra_master_flags.emplace_back("--master_ysql_operation_lease_ttl_ms=10000");
+    options->extra_master_flags.emplace_back(
+            Format("--master_ysql_operation_lease_ttl_ms=$0", kLeaseTtlMs));
     PgConcurrentDDLAnalyzeTest::UpdateMiniClusterOptions(options);
   }
 };
@@ -2014,8 +2090,10 @@ TEST_F(PgConcurrentCreateIndexTest, ConcurrentCreateIndex) {
     auto* ts1 = cluster_->tserver_daemons()[0];
     auto* ts2 = cluster_->tserver_daemons()[1];
     // Set the read buffer memory limit so that we can successfully establish a connection, but
-    // fail ANALYZEing a table with large primary keys.
-    ts2->AddExtraFlag("read_buffer_memory_limit", "4000000");
+    // fail ANALYZEing a table with large primary keys. The value must sit between the largest
+    // single message needed to open a connection (the relcache preload, ~4.5MB) and the ~7.2MB
+    // ANALYZE payload below; a connection cannot be established at all if it is under the former.
+    ts2->AddExtraFlag("read_buffer_memory_limit", "5000000");
     // Shutdown() is needed before calling Restart().
     ts2->Shutdown();
     ASSERT_OK(ts2->Restart());
@@ -2054,22 +2132,7 @@ TEST_F(PgConcurrentCreateIndexTest, ConcurrentCreateIndex) {
     ts2->Shutdown(SafeShutdown::kFalse);
 }
 
-class PgConcurrentDDLAnalyzeTestTxnDDL : public PgConcurrentDDLAnalyzeTest {
- protected:
-  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
-    // The base class appends --ysql_yb_ddl_transaction_block_enabled=false, and gflags takes the
-    // last occurrence, so these must come after it to win.
-    PgConcurrentDDLAnalyzeTest::UpdateMiniClusterOptions(options);
-    options->extra_tserver_flags.emplace_back("--ysql_yb_ddl_transaction_block_enabled=true");
-    options->extra_master_flags.emplace_back("--ysql_yb_ddl_transaction_block_enabled=true");
-  }
-};
-
-TEST_F(PgConcurrentDDLAnalyzeTestTxnDDL, ConcurrentDDLAnalyzeTxnDDLMode) {
-  testConcurrentDDLAnalyze();
-}
-
-TEST_F(PgConcurrentDDLAnalyzeTestTxnDDL, ConcurrentDDLAnalyzeMultiTable) {
+TEST_F(PgConcurrentDDLAnalyzeTest, ConcurrentDDLAnalyzeMultiTable) {
   auto* ts1 = cluster_->tserver_daemons()[0];
   auto* ts2 = cluster_->tserver_daemons()[1];
 
@@ -2105,9 +2168,20 @@ TEST_F(PgConcurrentDDLAnalyzeTestTxnDDL, ConcurrentDDLAnalyzeMultiTable) {
     }
   });
 
+  // A concurrent ANALYZE catalog version bump can legitimately cause a read restart on the DDL's
+  // catalog version read; retry only that error since query layer retries are disabled.
+  auto execute_ddl = [&conn2](const std::string& ddl) -> Status {
+    for (int attempt = 1;; ++attempt) {
+      auto s = conn2.Execute(ddl);
+      if (s.ok() || attempt >= 10 ||
+          s.message().ToBuffer().find("Restart read required") == std::string::npos) {
+        return s;
+      }
+    }
+  };
   for (int i = 1; i <= 20; i++) {
-    ASSERT_OK(conn2.Execute("ALTER TABLE test3 ADD COLUMN v1 INT"));
-    ASSERT_OK(conn2.Execute("ALTER TABLE test3 DROP COLUMN v1"));
+    ASSERT_OK(execute_ddl("ALTER TABLE test3 ADD COLUMN v1 INT"));
+    ASSERT_OK(execute_ddl("ALTER TABLE test3 DROP COLUMN v1"));
   }
 
   thread_holder.Stop();
@@ -2119,9 +2193,14 @@ class PgAnalyzeReadBufferLimitTest : public LibPqTestBase {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     options->extra_tserver_flags.push_back("--ysql_enable_auto_analyze=false");
-    // Set the read buffer memory limit low (around 4MB), but still high enough
-    // to successfully establish a connection.
-    options->extra_tserver_flags.push_back("--read_buffer_memory_limit=4000000");
+    // Set the read buffer memory limit low, but still high enough to successfully establish a
+    // connection. The value must sit between the largest single message needed to open a
+    // connection (the relcache preload, ~4.5MB) and the ~7.2MB ANALYZE payload each test below
+    // generates; a connection cannot be established at all if it is under the former.
+    options->extra_tserver_flags.push_back("--read_buffer_memory_limit=5000000");
+    // The LISTEN/NOTIFY bootstrap's yb_system relcache preload (~4.4MB) can run concurrently with
+    // the test's connect or ANALYZE, and together they exceed the limit, so one call is dropped.
+    options->extra_master_flags.push_back("--ysql_yb_enable_listen_notify=false");
   }
 };
 
@@ -2134,9 +2213,9 @@ TEST_F(PgAnalyzeReadBufferLimitTest, AnalyzeWithBigResponse) {
       .port = ts1->ysql_port(),
     }).Connect());
     ASSERT_OK(conn1.Execute("CREATE TABLE test (k INT PRIMARY KEY, v TEXT)"));
-    // With the default batch size the setup INSERT sends ~2.5MB write requests, which the 4MB read
-    // buffer limit can reject. A rejected call gets no response, so the backend would block on it
-    // until the RPC timeout.
+    // With the default batch size the setup INSERT sends ~2.5MB write requests; two in flight
+    // exceed the 5MB read buffer limit. A rejected call gets no response, so the backend would
+    // block on it until the RPC timeout.
     ASSERT_OK(conn1.Execute("SET ysql_session_max_batch_size = 512"));
     ASSERT_OK(conn1.Execute("INSERT INTO test SELECT s, repeat('abcdefg', 100) || '-' || s::TEXT "
                             "FROM generate_series(1, 10000) AS s"));
@@ -2153,8 +2232,11 @@ TEST_F(PgAnalyzeReadBufferLimitTest, AnalyzeWithBigRequest) {
       .port = ts1->ysql_port(),
     }).Connect());
     ASSERT_OK(conn1.Execute("CREATE TABLE test (k TEXT PRIMARY KEY)"));
+    // Two default-sized ~2.5MB write batches in flight exceed the 5MB read buffer limit.
+    ASSERT_OK(conn1.Execute("SET ysql_session_max_batch_size = 512"));
     ASSERT_OK(conn1.Execute("INSERT INTO test SELECT repeat('abcdefg', 100) || '-' || s::TEXT "
                             "FROM generate_series(1, 10000) AS s"));
+    ASSERT_OK(conn1.Execute("RESET ysql_session_max_batch_size"));
     ASSERT_OK(conn1.Execute("ANALYZE test"));
 }
 

@@ -434,6 +434,20 @@ public class YBClient implements YBClientApi {
   }
 
   /**
+   * Remove a tablet server from the master's registry; see {@link
+   * AsyncYBClient#removeTabletServer}.
+   *
+   * @param permanentUuid the tablet server's permanent UUID
+   * @throws MasterErrorException when the master refuses, including for an unknown tablet server
+   *     (TABLET_SERVER_NOT_FOUND)
+   */
+  @Override
+  public RemoveTabletServerResponse removeTabletServer(String permanentUuid) throws Exception {
+    Deferred<RemoveTabletServerResponse> d = asyncClient.removeTabletServer(permanentUuid);
+    return d.join(getDefaultAdminOperationTimeoutMs());
+  }
+
+  /**
    * Get the list of all the masters.
    *
    * @return a list of masters
@@ -702,8 +716,13 @@ public class YBClient implements YBClientApi {
       if (clientForHostAndPort == null) {
         String message = "Couldn't resolve this master's host/port " + hostAndPort.toString();
         LOG.warn(message);
+        continue;
       }
       clients.put(hostAndPort, clientForHostAndPort);
+    }
+    if (clients.isEmpty()) {
+      LOG.error("Couldn't resolve any master's host/port.");
+      return null;
     }
 
     CountDownLatch finished = new CountDownLatch(1);

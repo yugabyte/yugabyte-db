@@ -197,6 +197,15 @@ message InstallOtelCollectorInput {
     // zip_purge_yb_logs.sh needs it to group multi-line audit statements into
     // whole records when archiving; empty falls back to the script's default.
     string ysqlAuditLineStartRegex = 14;
+    // Exporter credentials the collector config references as ${env:NAME}, keyed by NAME.
+    map<string, string> otelColSecretEnv = 15;
+    // When true, no export is enabled: stop and disable the collector if it is installed,
+    // remove its config and credentials, and refresh the log-purge script. The package is not
+    // installed, so a broken package cannot block turning export off.
+    bool disableCollector = 16;
+    // When true, node agent stops and disables a root-level otel-collector unit that runs the
+    // YBA collector. YBA sets it from a runtime flag, so false is the kill switch for that stop.
+    bool stopRootCollector = 17;
 }
 
 message InstallOtelCollectorOutput {
@@ -213,6 +222,7 @@ message ConfigureCloudFederationInput {
         CLOUD_PROVIDER_UNSPECIFIED = 0;
         AWS = 1;
         GCP = 2;
+        OCI = 3;
     }
     // Cloud this node runs on. For an on-prem provider YBA detects it from the node's
     // metadata service; it is not the provider type.
@@ -232,14 +242,23 @@ message ConfigureCloudFederationInput {
         GcsConfig gcs = 5;
         S3Config s3 = 6;
     }
+    // Set only when sourceCloud is OCI.
+    OciSourceConfig ociSource = 9;
 }
 
 // GCP Workload Identity Federation audience for a node writing to GCS. The node
 // renders the full external_account JSON from this audience; the rest of the
-// credential (type, token_url, credential_source) is fixed in the
-// gcp-fed-creds.json.j2 template. The audience comes from the provider config.
+// credential (type, token_url, credential_source) is fixed by the template for the
+// node's source cloud (gcp-fed-creds.json.j2 for AWS, gcp-fed-creds-oci.json.j2 for
+// OCI). The audience comes from the provider config.
 message GcsConfig {
     string audience = 1;
+}
+
+// An OCI node exchanges its instance principal at this identity domain for a JWT.
+message OciSourceConfig {
+    // For example https://idcs-<id>.identity.oraclecloud.com. https only, no path.
+    string identityDomainUrl = 1;
 }
 
 // Params for a GCP node writing to S3 via AWS AssumeRoleWithWebIdentity. The node
@@ -257,6 +276,24 @@ message ConfigureCloudFederationOutput {
     bool changed = 1;
     // Human-readable reason, e.g. "creds drift" or "already configured".
     string detail = 2;
+}
+
+// Input to point node_exporter's web config at the node's TLS certificate (or at nothing, for
+// plain HTTP) and make the running exporter serve that scheme.
+message ConfigureNodeExporterInput {
+    string ybHomeDir = 1;
+    uint32 nodeExporterPort = 2;
+    bool tlsEnabled = 3;
+    // Server certificate and key; required when tlsEnabled is true.
+    string certFile = 4;
+    string keyFile = 5;
+}
+
+message ConfigureNodeExporterOutput {
+    // Scheme the exporter serves when the task returns: "http" or "https".
+    string scheme = 1;
+    // True if the task restarted the exporter to switch schemes.
+    bool restarted = 2;
 }
 
 message SetupCGroupInput {
@@ -294,4 +331,29 @@ message RotateSshKeyInput {
 }
 
 message RotateSshKeyOutput {
+}
+
+message HealthCheckInput {
+    // Opaque id for this schedule configuration. Changing it forces a reschedule.
+    string generation_id = 1;
+    string yb_home_dir = 2;
+    int32 schedule_interval_sec = 3;
+    int32 run_timeout_sec = 4;
+    int32 idle_timeout_sec = 5;
+    bool ddl_atomicity_check = 6;
+    string master_leader_url = 7;
+    string yba_ynp_version = 8;
+    // Earliest acceptable end_epoch_secs for a cached result. Set once per YBA
+    // health cycle (typically cycle_start - schedule_interval) so every node
+    // returns a result from the same window, or waits for the next tick.
+    int64 min_result_epoch_secs = 9;
+}
+
+message HealthCheckOutput {
+    // Same as HealthCheckInput.generation_id for the schedule that produced this result.
+    string generation_id = 1;
+    string report_json = 2;
+    int64 start_epoch_secs = 3;
+    int64 end_epoch_secs = 4;
+    optional Error error = 5;
 }

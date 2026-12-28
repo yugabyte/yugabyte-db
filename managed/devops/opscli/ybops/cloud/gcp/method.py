@@ -58,7 +58,10 @@ class GcpCreateInstancesMethod(CreateInstancesMethod):
                                  help="Instance type template for GCP instances")
         self.parser.add_argument("--read_instance_template", action="store_true",
                                  help="Read the instance template and carry its settings over to "
-                                      "the disks created for this instance.")
+                                      "this instance: CMEK keys to its disks and enable-oslogin "
+                                      "to its metadata. With OS Login on, import the SSH key "
+                                      "into the OS Login profile and require the SSH user to be "
+                                      "its POSIX username.")
         self.parser.add_argument("--disk_iops", type=int, default=None,
                                  help="Desired iops for instance volumes.")
         self.parser.add_argument("--disk_throughput", type=int, default=None,
@@ -83,8 +86,28 @@ class GcpCreateInstancesMethod(CreateInstancesMethod):
             rsa_key = validated_key_file(args.private_key_file)
             public_key = format_rsa_key(rsa_key, public_key=True)
             ssh_keys = "{}:{} {}".format(self.SSH_USER, public_key, self.SSH_USER)
+            self._prepare_os_login(args, public_key)
 
         self.cloud.create_instance(args, server_type, can_ip_forward, machine_image, ssh_keys)
+
+    def _prepare_os_login(self, args, public_key):
+        """Makes the node reachable over SSH when the instance template turns on OS Login.
+
+        OS Login ignores the ssh-keys metadata and only accepts keys on the principal's OS Login
+        profile, logged in as that profile's POSIX username. Runs before the VM is created so a
+        wrong SSH user fails fast instead of timing out in the wait for SSH.
+        """
+        admin = self.cloud.get_admin()
+        template = get_instance_template_to_read(args)
+        if not admin.is_os_login_enabled_by_template(template):
+            return
+        posix_user = admin.import_os_login_ssh_key(public_key)
+        if posix_user and posix_user != self.SSH_USER:
+            raise YBOpsRuntimeError(
+                "Instance template {} enables OS Login, which only accepts SSH as the OS Login "
+                "POSIX user {}, but the SSH user is {}. Set the SSH user of the universe's Linux "
+                "version to {}, or the provider SSH user if the Linux version does not set one."
+                .format(template, posix_user, self.SSH_USER, posix_user))
 
 
 class GcpProvisionInstancesMethod(ProvisionInstancesMethod):
@@ -397,6 +420,38 @@ class GcpTagsMethod(AbstractInstancesMethod):
 
     def callback(self, args):
         self.cloud.modify_tags(args)
+
+
+class GcpUpdateMetadataSshKeysMethod(AbstractInstancesMethod):
+    """Makes the instance's ssh-keys metadata follow an access key rotation."""
+
+    def __init__(self, base_command):
+        super(GcpUpdateMetadataSshKeysMethod, self).__init__(
+            base_command, "update_metadata_ssh_keys")
+
+    def add_extra_args(self):
+        super(GcpUpdateMetadataSshKeysMethod, self).add_extra_args()
+        self.parser.add_argument("--add_public_key", default=None,
+                                 help="Public key to add, for each user that has "
+                                      "--old_public_key, or for --ssh_user if none does.")
+        self.parser.add_argument("--old_public_key", default=None,
+                                 help="Public key being rotated out.")
+        self.parser.add_argument("--remove_public_key", default=None,
+                                 help="Public key to remove for every user.")
+
+    def callback(self, args):
+        if bool(args.add_public_key) == bool(args.remove_public_key):
+            raise YBOpsRuntimeError(
+                "Exactly one of --add_public_key and --remove_public_key is required")
+        if args.add_public_key and not args.ssh_user:
+            raise YBOpsRuntimeError("--ssh_user is required with --add_public_key")
+        admin = self.cloud.get_admin()
+        if args.add_public_key:
+            admin.add_metadata_ssh_key(args.zone, args.search_pattern, args.add_public_key,
+                                       args.ssh_user, args.old_public_key)
+        else:
+            admin.remove_metadata_ssh_key(args.zone, args.search_pattern,
+                                          args.remove_public_key)
 
 
 class GcpQueryDeviceNames(AbstractMethod):

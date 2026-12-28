@@ -25,6 +25,7 @@ import com.google.common.collect.ImmutableSet;
 import com.yugabyte.yw.common.AlertTemplate;
 import com.yugabyte.yw.common.BeanValidator;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.alerts.impl.AlertTemplateService;
 import com.yugabyte.yw.common.alerts.impl.AlertTemplateService.AlertTemplateDescription;
 import com.yugabyte.yw.common.concurrent.MultiKeyLock;
@@ -58,6 +59,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -526,6 +528,8 @@ public class AlertConfigurationService {
         beforeList.stream()
             .collect(Collectors.toMap(AlertConfiguration::getUuid, Function.identity()));
 
+    Map<UUID, Customer> customerMap = new HashMap<>();
+    Map<UUID, Set<Universe>> customerUniversesMap = new HashMap<>();
     for (UUID uuid : configurationUUIDs) {
       AlertConfiguration configuration = configurationsMap.get(uuid);
       AlertConfiguration before = beforeMap.get(uuid);
@@ -540,7 +544,9 @@ public class AlertConfigurationService {
         AlertTemplateDescription templateDescription =
             alertTemplateService.getTemplateDescription(configuration.getTemplate());
         boolean configurationChanged = before != null && !before.equals(configuration);
-        Customer customer = Customer.getOrBadRequest(configuration.getCustomerUUID());
+        Customer customer =
+            customerMap.computeIfAbsent(
+                configuration.getCustomerUUID(), k -> Customer.getOrBadRequest(k));
         AlertConfigurationTarget target = configuration.getTarget();
         switch (configuration.getTargetType()) {
           case PLATFORM:
@@ -580,7 +586,9 @@ public class AlertConfigurationService {
             if (target.isAll()) {
               // Get all universes + concat universe UUIDs from existing definitions for
               // the universes which were deleted.
-              universes = Universe.getAllWithoutResources(customer);
+              universes =
+                  customerUniversesMap.computeIfAbsent(
+                      customer.getUuid(), k -> Universe.getAllWithoutResources(customer));
               universeUUIDs =
                   Stream.concat(
                           currentDefinitions.stream().map(AlertDefinition::getUniverseUUID),
@@ -615,7 +623,10 @@ public class AlertConfigurationService {
                   (target.isAll() || target.getUuids().contains(universeUuid))
                       && universe != null
                       && universe.getUniverseDetails() != null
-                      && universe.getUniverseDetails().creationSucceeded;
+                      && universe.getUniverseDetails().creationSucceeded
+                      && templateDescription
+                          .getUniverseType()
+                          .matches(Util.isKubernetesBasedUniverse(universe));
               AlertDefinition universeDefinition;
               if (shouldHaveDefinition) {
                 if (CollectionUtils.isEmpty(universeDefinitions)) {

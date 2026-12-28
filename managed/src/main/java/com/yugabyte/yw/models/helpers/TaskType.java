@@ -488,6 +488,28 @@ public enum TaskType {
       CustomerTask.TaskType.Delete,
       CustomerTask.TargetType.CustomerConfiguration),
 
+  DeleteStorageConfig(
+      com.yugabyte.yw.commissioner.tasks.DeleteStorageConfig.class,
+      CustomerTask.TaskType.Delete,
+      CustomerTask.TargetType.CustomerConfiguration),
+
+  EditStorageConfig(
+      com.yugabyte.yw.commissioner.tasks.EditStorageConfig.class,
+      CustomerTask.TaskType.Edit,
+      CustomerTask.TargetType.CustomerConfiguration),
+
+  ValidateStorageConfig(
+      com.yugabyte.yw.commissioner.tasks.ValidateStorageConfig.class,
+      ImmutableSet.of(
+          new Pair<>(CustomerTask.TaskType.Create, CustomerTask.TargetType.CustomerConfiguration),
+          new Pair<>(
+              CustomerTask.TaskType.Validate, CustomerTask.TargetType.CustomerConfiguration))),
+
+  ValidateProvider(
+      com.yugabyte.yw.commissioner.tasks.ValidateProvider.class,
+      CustomerTask.TaskType.Validate,
+      CustomerTask.TargetType.Provider),
+
   ResizeNode(
       com.yugabyte.yw.commissioner.tasks.upgrade.ResizeNode.class,
       CustomerTask.TaskType.ResizeNode,
@@ -776,6 +798,21 @@ public enum TaskType {
       CustomerTask.TaskType.UnregisterFromPACollector,
       CustomerTask.TargetType.Universe),
 
+  KubernetesRegisterUniverseWithPACollector(
+      com.yugabyte.yw.commissioner.tasks.upgrade.KubernetesRegisterUniverseWithPACollector.class,
+      CustomerTask.TaskType.RegisterWithPACollector,
+      CustomerTask.TargetType.Universe),
+
+  KubernetesUnregisterUniverseFromPACollector(
+      com.yugabyte.yw.commissioner.tasks.upgrade.KubernetesUnregisterUniverseFromPACollector.class,
+      CustomerTask.TaskType.UnregisterFromPACollector,
+      CustomerTask.TargetType.Universe),
+
+  KubernetesUpdateAeonIngestKey(
+      com.yugabyte.yw.commissioner.tasks.upgrade.KubernetesUpdateAeonIngestKey.class,
+      CustomerTask.TaskType.RegisterWithPACollector,
+      CustomerTask.TargetType.Universe),
+
   UpgradeNodeAgent(
       com.yugabyte.yw.commissioner.tasks.UpgradeNodeAgent.class,
       CustomerTask.TaskType.Update,
@@ -891,6 +928,9 @@ public enum TaskType {
 
   PushPaExportConfig(com.yugabyte.yw.commissioner.tasks.subtasks.PushPaExportConfig.class),
 
+  RegisterUniverseWithAeon(
+      com.yugabyte.yw.commissioner.tasks.subtasks.RegisterUniverseWithAeon.class),
+
   UnregisterUniverseFromPaCollector(
       com.yugabyte.yw.commissioner.tasks.subtasks.UnregisterUniverseFromPaCollector.class),
 
@@ -951,6 +991,10 @@ public enum TaskType {
   RunExternalScript(com.yugabyte.yw.commissioner.tasks.subtasks.RunExternalScript.class),
 
   RemoveAuthorizedKey(com.yugabyte.yw.commissioner.tasks.subtasks.RemoveAuthorizedKey.class),
+
+  UpdateMetadataSshKeys(com.yugabyte.yw.commissioner.tasks.subtasks.UpdateMetadataSshKeys.class),
+
+  RemoveLaunchSshKey(com.yugabyte.yw.commissioner.tasks.subtasks.RemoveLaunchSshKey.class),
 
   UpdateUniverseAccessKey(
       com.yugabyte.yw.commissioner.tasks.subtasks.UpdateUniverseAccessKey.class),
@@ -1253,6 +1297,9 @@ public enum TaskType {
 
   ManageCloudFederation(com.yugabyte.yw.commissioner.tasks.subtasks.ManageCloudFederation.class),
 
+  ConfigureNodeExporterTls(
+      com.yugabyte.yw.commissioner.tasks.subtasks.ConfigureNodeExporterTls.class),
+
   UpdateAndPersistAuditLoggingConfig(
       com.yugabyte.yw.commissioner.tasks.subtasks.UpdateAndPersistAuditLoggingConfig.class),
 
@@ -1367,6 +1414,12 @@ public enum TaskType {
   DeleteCapacityReservation(
       com.yugabyte.yw.commissioner.tasks.subtasks.DeleteCapacityReservation.class),
 
+  EnsureManagedLoadBalancer(
+      com.yugabyte.yw.commissioner.tasks.subtasks.EnsureManagedLoadBalancer.class),
+
+  DeleteManagedLoadBalancer(
+      com.yugabyte.yw.commissioner.tasks.subtasks.DeleteManagedLoadBalancer.class),
+
   DisablePitrConfig(com.yugabyte.yw.commissioner.tasks.subtasks.DisablePitrConfig.class),
 
   EnablePitrConfig(com.yugabyte.yw.commissioner.tasks.subtasks.EnablePitrConfig.class),
@@ -1388,6 +1441,8 @@ public enum TaskType {
   CheckNodeCommandExecution(
       com.yugabyte.yw.commissioner.tasks.subtasks.CheckNodeCommandExecution.class),
 
+  CheckUniverseKeyInKms(com.yugabyte.yw.commissioner.tasks.subtasks.CheckUniverseKeyInKms.class),
+
   CheckNodeDataDirDiskSpace(
       com.yugabyte.yw.commissioner.tasks.subtasks.CheckNodeDataDirDiskSpace.class),
 
@@ -1403,7 +1458,9 @@ public enum TaskType {
   RunUpgradeNodeAgent(com.yugabyte.yw.commissioner.tasks.subtasks.RunUpgradeNodeAgent.class),
 
   CreateYbStorageDatabase(
-      com.yugabyte.yw.commissioner.tasks.subtasks.CreateYbStorageDatabase.class);
+      com.yugabyte.yw.commissioner.tasks.subtasks.CreateYbStorageDatabase.class),
+
+  WaitForRpcClientCert(com.yugabyte.yw.commissioner.tasks.subtasks.WaitForRpcClientCert.class);
 
   private final Class<? extends ITask> taskClass;
 

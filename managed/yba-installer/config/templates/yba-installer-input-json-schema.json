@@ -197,6 +197,9 @@
             "hsts_enabled": {
               "type": "boolean"
             },
+            "multi_tenant": {
+              "type": "boolean"
+            },
             "custom_headers": {
               "type": "array"
             },
@@ -312,6 +315,18 @@
             },
             "authPassword": {
               "type": "string"
+            }
+          }
+        },
+        "otelCollector": {
+          "description": "OpenTelemetry Collector Config Parameters",
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "metricsPort": {
+              "type": "integer"
             }
           }
         },

@@ -17,7 +17,6 @@ import io.fabric8.kubernetes.client.dsl.MixedOperation;
 import io.fabric8.kubernetes.client.dsl.Resource;
 import io.fabric8.kubernetes.client.informers.ResourceEventHandler;
 import io.fabric8.kubernetes.client.informers.SharedIndexInformer;
-import io.fabric8.kubernetes.client.informers.cache.Lister;
 import io.yugabyte.operator.v1alpha1.StorageConfig;
 import io.yugabyte.operator.v1alpha1.StorageConfigStatus;
 import io.yugabyte.operator.v1alpha1.storageconfigspec.AwsSecretAccessKeySecret;
@@ -36,7 +35,6 @@ public class StorageConfigReconciler implements ResourceEventHandler<StorageConf
   public static final String AZURE_STORAGE_SAS_TOKEN_SECRET_KEY = "azureStorageSasToken";
 
   private final SharedIndexInformer<StorageConfig> informer;
-  private final Lister<StorageConfig> lister;
   private final MixedOperation<
           StorageConfig, KubernetesResourceList<StorageConfig>, Resource<StorageConfig>>
       resourceClient;
@@ -63,7 +61,6 @@ public class StorageConfigReconciler implements ResourceEventHandler<StorageConf
       OperatorUtils operatorUtils) {
     this.resourceClient = resourceClient;
     this.informer = scInformer;
-    this.lister = new Lister<>(informer.getIndexer());
     this.ccs = ccs;
     this.namespace = namespace;
     this.operatorUtils = operatorUtils;
@@ -77,8 +74,6 @@ public class StorageConfigReconciler implements ResourceEventHandler<StorageConf
     objectMapper.configure(SerializationFeature.WRITE_NULL_MAP_VALUES, false);
     // Convert to upper snake case for the customer config
     objectMapper.setPropertyNamingStrategy(PropertyNamingStrategies.UPPER_SNAKE_CASE);
-
-    ObjectNode payload = objectMapper.createObjectNode();
 
     Data data = sc.getSpec().getData();
     JsonNode dataJson = objectMapper.valueToTree(data);
@@ -256,7 +251,6 @@ public class StorageConfigReconciler implements ResourceEventHandler<StorageConf
     // Persist the latest resource YAML so the OperatorResource table stays current.
     UUID localInstanceUuid = operatorUtils.getLocalPlatformInstanceUuid().orElse(null);
     resourceTracker.trackResource(newSc, localInstanceUuid);
-    ObjectMapper objectMapper = new ObjectMapper();
     String cuuid;
     String configUUID = null;
     if (oldSc.getStatus() != null && oldSc.getStatus().getResourceUUID() != null) {

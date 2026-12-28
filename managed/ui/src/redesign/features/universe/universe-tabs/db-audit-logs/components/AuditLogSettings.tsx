@@ -54,6 +54,8 @@ interface AuditLogSettingProps {
   universeUUID: string;
   auditLogInfo: AuditLogConfig | undefined;
   universeName: string;
+  // Audit log retention is applied by the node agent, which Kubernetes universes don't run.
+  isKubernetes: boolean;
 }
 
 interface LabelWithTooltipProps {
@@ -77,7 +79,8 @@ export const AuditLogSettings: FC<AuditLogSettingProps> = ({
   onClose,
   universeUUID,
   auditLogInfo,
-  universeName
+  universeName,
+  isKubernetes
 }) => {
   const classes = auditLogStyles();
   const { t } = useTranslation();
@@ -133,6 +136,9 @@ export const AuditLogSettings: FC<AuditLogSettingProps> = ({
 
   const handleFormSubmit = handleSubmit(async (values) => {
     const { exportActive, exporterUuid, ...ysqlAuditConfig } = values;
+    if (isKubernetes) {
+      delete ysqlAuditConfig.logRetentionDays;
+    }
     try {
       const payload: AuditLogPayload = {
         installOtelCollector: true,
@@ -320,21 +326,23 @@ export const AuditLogSettings: FC<AuditLogSettingProps> = ({
                 'pgaudit.log_statement_once',
                 t('dbAuitLog.tooltips.logStatementOnce')
               )}
-              <Box className={classes.logOption}>
-                <LabelWithTooltip
-                  label={t('dbAuitLog.settingsModal.logRetentionDaysLabel')}
-                  tooltip={t('dbAuitLog.tooltips.logRetentionDays')}
-                />
-                <YBInputField
-                  control={control}
-                  name="logRetentionDays"
-                  type="number"
-                  inputProps={{
-                    min: 0,
-                    'data-testid': 'AuditLogSettings-LogRetentionDays'
-                  }}
-                />
-              </Box>
+              {!isKubernetes && (
+                <Box className={classes.logOption}>
+                  <LabelWithTooltip
+                    label={t('dbAuitLog.settingsModal.logRetentionDaysLabel')}
+                    tooltip={t('dbAuitLog.tooltips.logRetentionDays')}
+                  />
+                  <YBInputField
+                    control={control}
+                    name="logRetentionDays"
+                    type="number"
+                    inputProps={{
+                      min: 0,
+                      'data-testid': 'AuditLogSettings-LogRetentionDays'
+                    }}
+                  />
+                </Box>
+              )}
             </Box>
           </Box>
           <Box display={'flex'} flexDirection={'column'} mt={4.5}>

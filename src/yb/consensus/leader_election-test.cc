@@ -42,8 +42,8 @@
 
 #include "yb/gutil/casts.h"
 #include "yb/gutil/map-util.h"
-#include "yb/gutil/strings/substitute.h"
 
+#include "yb/util/format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_util.h"
@@ -59,7 +59,6 @@ namespace consensus {
 using std::string;
 using std::unordered_map;
 using std::vector;
-using strings::Substitute;
 
 namespace {
 
@@ -69,7 +68,7 @@ const MonoDelta kLeaderElectionTimeout = MonoDelta::FromSeconds(10);
 static vector<string> GenVoterUUIDs(int num_voters) {
   vector<string> voter_uuids;
   for (int i = 0; i < num_voters; i++) {
-    voter_uuids.push_back(Substitute("peer-$0", i));
+    voter_uuids.push_back(Format("peer-$0", i));
   }
   return voter_uuids;
 }
@@ -153,10 +152,9 @@ class LeaderElectionTest : public YBTest {
   // grant / deny / error responses.
   // num_grant must be at least 1, for the candidate to vote for itself.
   // num_grant + num_deny + num_error must add up to an odd number.
-  LeaderElectionPtr SetUpElectionWithGrantDenyErrorVotes(ConsensusTerm election_term,
-                                                                     int num_grant,
-                                                                     int num_deny,
-                                                                     int num_error);
+  LeaderElectionPtr SetUpElectionWithGrantDenyErrorVotes(
+      ConsensusTerm election_term, int num_grant, int num_deny, int num_error,
+      ConsensusErrorPB::Code deny_code);
 
   const string tablet_id_;
   string candidate_uuid_;
@@ -312,7 +310,8 @@ LeaderElectionPtr LeaderElectionTest::SetUpElectionWithHighTermVoter(ConsensusTe
 }
 
 LeaderElectionPtr LeaderElectionTest::SetUpElectionWithGrantDenyErrorVotes(
-    ConsensusTerm election_term, int num_grant, int num_deny, int num_error) {
+    ConsensusTerm election_term, int num_grant, int num_deny, int num_error,
+    ConsensusErrorPB::Code deny_code) {
   const int kNumVoters = num_grant + num_deny + num_error;
   CHECK_GE(num_grant, 1);       // Gotta vote for yourself.
   CHECK_EQ(1, kNumVoters % 2);  // RaftConfig size must be odd.
@@ -336,8 +335,8 @@ LeaderElectionPtr LeaderElectionTest::SetUpElectionWithGrantDenyErrorVotes(
       response.set_responder_uuid(voter_uuids_[voter_index]);
       response.set_responder_term(election_term);
       response.set_vote_granted(false);
-      response.mutable_consensus_error()->set_code(ConsensusErrorPB::LAST_OPID_TOO_OLD);
-      StatusToPB(STATUS(InvalidArgument, "Last OpId"),
+      response.mutable_consensus_error()->set_code(deny_code);
+      StatusToPB(STATUS(InvalidArgument, "Denied"),
           response.mutable_consensus_error()->mutable_status());
       --num_deny;
     } else if (num_error > 0) {
@@ -474,7 +473,7 @@ TEST_F(LeaderElectionTest, TestWithDenyVotes) {
   const int kNumDeny = 3;
   const int kNumError = 0;
   auto election = SetUpElectionWithGrantDenyErrorVotes(
-      kElectionTerm, kNumGrant, kNumDeny, kNumError);
+      kElectionTerm, kNumGrant, kNumDeny, kNumError, ConsensusErrorPB::LAST_OPID_TOO_OLD);
   LOG(INFO) << "Running";
   election->Run();
 
@@ -483,6 +482,7 @@ TEST_F(LeaderElectionTest, TestWithDenyVotes) {
   ASSERT_EQ(ElectionVote::kDenied, result_->decision);
   ASSERT_FALSE(result_->higher_term);
   ASSERT_TRUE(result_->message.empty());
+  ASSERT_FALSE(result_->concurrent_election);
   LOG(INFO) << "Election denied.";
 
   pool_->Wait(); // Wait for the election callbacks to finish before we destroy proxies.
@@ -495,7 +495,7 @@ TEST_F(LeaderElectionTest, TestWithErrorVotes) {
   const int kNumDeny = 0;
   const int kNumError = 4;
   auto election = SetUpElectionWithGrantDenyErrorVotes(
-      kElectionTerm, kNumGrant, kNumDeny, kNumError);
+      kElectionTerm, kNumGrant, kNumDeny, kNumError, ConsensusErrorPB::LAST_OPID_TOO_OLD);
   election->Run();
 
   latch_.Wait();
@@ -503,7 +503,38 @@ TEST_F(LeaderElectionTest, TestWithErrorVotes) {
   ASSERT_EQ(ElectionVote::kDenied, result_->decision);
   ASSERT_FALSE(result_->higher_term);
   ASSERT_TRUE(result_->message.empty());
+  ASSERT_FALSE(result_->concurrent_election);
   LOG(INFO) << "Election denied.";
+
+  pool_->Wait(); // Wait for the election callbacks to finish before we destroy proxies.
+}
+
+// Voters that already voted for another candidate in this term mean a concurrent election.
+TEST_F(LeaderElectionTest, TestConcurrentElection) {
+  const ConsensusTerm kElectionTerm = 2;
+  auto election = SetUpElectionWithGrantDenyErrorVotes(
+      kElectionTerm, /* num_grant= */ 2, /* num_deny= */ 3, /* num_error= */ 0,
+      ConsensusErrorPB::ALREADY_VOTED);
+  election->Run();
+
+  latch_.Wait();
+  ASSERT_EQ(ElectionVote::kDenied, result_->decision);
+  ASSERT_TRUE(result_->concurrent_election);
+
+  pool_->Wait(); // Wait for the election callbacks to finish before we destroy proxies.
+}
+
+// Any other kind of denial means the loss was not only to a concurrent candidate.
+TEST_F(LeaderElectionTest, TestConcurrentElectionWithOtherDenial) {
+  const ConsensusTerm kElectionTerm = 2;
+  auto election = SetUpElectionWithGrantDenyErrorVotes(
+      kElectionTerm, /* num_grant= */ 1, /* num_deny= */ 1, /* num_error= */ 1,
+      ConsensusErrorPB::ALREADY_VOTED);
+  election->Run();
+
+  latch_.Wait();
+  ASSERT_EQ(ElectionVote::kDenied, result_->decision);
+  ASSERT_FALSE(result_->concurrent_election);
 
   pool_->Wait(); // Wait for the election callbacks to finish before we destroy proxies.
 }

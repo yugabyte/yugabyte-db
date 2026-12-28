@@ -38,6 +38,17 @@ public class RollbackKubernetesUpgrade extends KubernetesUpgradeTaskBase {
     this.softwareUpgradeHelper = softwareUpgradeHelper;
   }
 
+  // A rollback of a failed or paused upgrade recovers a started task, like a master failover.
+  // With the key cached its key pushes need no KMS call, so a KMS outage must not block it. A
+  // rollback of a finished upgrade is a new operation, and checks unless the request sets
+  // skipMatchWithUserIntent or skipNodeChecks.
+  @Override
+  protected boolean finishesStartedTask() {
+    return super.finishesStartedTask()
+        || RollbackUpgradeParams.recoversUnfinishedUpgrade(
+            getUniverse().getUniverseDetails().softwareUpgradeState);
+  }
+
   @Override
   protected RollbackUpgradeParams taskParams() {
     return (RollbackUpgradeParams) taskParams;
@@ -167,6 +178,10 @@ public class RollbackKubernetesUpgrade extends KubernetesUpgradeTaskBase {
                       : null,
                   reconcilePgDataOwnership));
 
+          // Fail the rollback if any pod is still reporting the pre-rollback version.
+          createCheckSoftwareVersionTaskForPods(universe, targetVersion)
+              .setSubTaskGroupType(getTaskSubGroupType());
+
           if (ysqlMajorVersionUpgrade) {
             // Un-set the flag ysql_yb_major_version_upgrade_compatibility as major version upgrade
             // is
@@ -186,6 +201,8 @@ public class RollbackKubernetesUpgrade extends KubernetesUpgradeTaskBase {
           // Update Software version
           createUpdateSoftwareVersionTask(targetVersion, false /*isSoftwareUpdateViaVm*/)
               .setSubTaskGroupType(getTaskSubGroupType());
+          // The node_exporter sidecar's scrape targets follow the DB version.
+          createSwamperTargetUpdateTask(false /* removeFile */);
 
           createUpdateUniverseSoftwareUpgradeStateTask(
               UniverseDefinitionTaskParams.SoftwareUpgradeState.Ready,

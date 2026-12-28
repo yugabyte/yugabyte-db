@@ -26,8 +26,11 @@ jobs:
             -w "$(pwd)" \
             yugabyteci/yb_build_infra_ubuntu2204_x86_64:latest \
             bash -c 'chown -R yugabyteci .'
+          # The image's default java is the OpenJDK 11 that its maven package pulls in, which
+          # can't parse Java 17 sources; use the image's Zulu 17 for managed/lint/lint-java.sh.
           docker run \
             --user yugabyteci \
+            -e JAVA_HOME=/usr/lib/jvm/zulu-17.jdk \
             -v "$(pwd):$(pwd)" \
             -w "$(pwd)" \
             yugabyteci/yb_build_infra_ubuntu2204_x86_64:latest \
@@ -37,7 +40,14 @@ jobs:
               set -x
               if [[ -n "${{ github.base_ref }}" ]]; then
                 git fetch origin ${{ github.base_ref }}
-                ./build-support/lint.py --rev origin/${{ github.base_ref }}
+                # Keep going when lint fails so that one run reports both lint and test failures.
+                lint_status=0
+                ./build-support/lint.py --rev origin/${{ github.base_ref }} || lint_status=$?
+                # These tests run here, not in Jenkins.  Jenkins runs its Python tests before it
+                # compiles, so if they ran there, one failing test would stop the whole build.
+                # With --durations=5, a run that slows down lists its slowest tests in this log.
+                python3 -m pytest --durations=5 src/lint/tests/
+                exit "$lint_status"
               else
                 echo No base reference to compare
                 exit 1

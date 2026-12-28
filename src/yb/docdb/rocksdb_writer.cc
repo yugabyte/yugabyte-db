@@ -46,10 +46,13 @@
 
 #include "yb/util/bitmap.h"
 #include "yb/util/debug-util.h"
+#include "yb/util/endian_util.h"
 #include "yb/util/fast_varint.h"
 #include "yb/util/flags.h"
 #include "yb/util/pb_util.h"
 #include "yb/util/status_format.h"
+
+#include "yb/vector_index/vector_lsm.h"
 
 DEFINE_UNKNOWN_bool(enable_transaction_sealing, false,
             "Whether transaction sealing is enabled.");
@@ -58,10 +61,15 @@ DEFINE_UNKNOWN_int32(txn_max_apply_batch_records, 100000,
              "When a transaction's data in one tablet does not fit into specified number of "
              "records, it will be applied using multiple RocksDB write batches.");
 
+DECLARE_bool(TEST_vector_index_skip_reverse_mapping_write);
+
 DEFINE_test_flag(bool, docdb_sort_weak_intents, false,
                 "Sort weak intents to make their order deterministic.");
 DEFINE_test_flag(bool, fail_on_replicated_batch_idx_set_in_txn_record, false,
                  "Fail when a set of replicated batch indexes is found in txn record.");
+DEFINE_test_flag(bool, store_apply_state_without_apply_op_id_and_log_ht, false,
+                 "Store the apply state of a large transaction without its apply op id and log "
+                 "hybrid time, as older releases did.");
 
 namespace yb::docdb {
 
@@ -222,8 +230,15 @@ void PutApplyState(
   handler.Put(key_parts, value_parts);
 }
 
+// The hybrid time a write pair is written at. A row and its vector reverse mapping entry must both
+// use it.
+HybridTime RecordHybridTime(const yb::docdb::LWKeyValuePairPB& kv_pair, HybridTime hybrid_time) {
+  return kv_pair.has_external_hybrid_time() ? HybridTime(kv_pair.external_hybrid_time())
+                                            : hybrid_time;
+}
+
 void HandleRegularRecord(
-    const yb::docdb::LWKeyValuePairPB& kv_pair, HybridTime hybrid_time,
+    const yb::docdb::LWKeyValuePairPB& kv_pair, HybridTime record_hybrid_time,
     DocHybridTimeBuffer* doc_ht_buffer, rocksdb::DirectWriteHandler& handler,
     IntraTxnWriteId* write_id) {
 #ifndef NDEBUG
@@ -245,8 +260,6 @@ void HandleRegularRecord(
   // same key (row/column) within a transaction. We set it based on the position of the write
   // operation in its write batch.
 
-  auto record_hybrid_time =
-      kv_pair.has_external_hybrid_time() ? HybridTime(kv_pair.external_hybrid_time()) : hybrid_time;
   std::array<Slice, 2> key_parts = {{
       Slice(kv_pair.key()),
       doc_ht_buffer->EncodeWithValueType(record_hybrid_time, *write_id),
@@ -257,21 +270,37 @@ void HandleRegularRecord(
   ++(*write_id);
 }
 
-Status TombstoneVectorReverseMappingIds(
-    rocksdb::DirectWriteHandler& handler, Slice ids, DocHybridTime write_ht) {
+// Calls f with each id of ids, the deleted vector ids of a batch one after another.
+template <class F>
+Status ForEachDeletedVectorId(Slice ids, const F& f) {
+  const auto id_size = vector_index::VectorId::StaticSize();
   RSTATUS_DCHECK_EQ(
-      ids.size() % vector_index::VectorId::StaticSize(), 0, Corruption,
+      ids.size() % id_size, 0, Corruption,
       Format("Wrong size of deleted vector ids: $0", ids.ToDebugHexString()));
+  for (; !ids.empty(); ids.RemovePrefix(id_size)) {
+    RETURN_NOT_OK(f(ids.Prefix(id_size)));
+  }
+  return Status::OK();
+}
+
+Status TombstoneVectorReverseMappingIds(
+    SchemaPackingProvider& schema_packing_provider, rocksdb::DirectWriteHandler& handler, Slice ids,
+    DocHybridTime write_ht) {
+  if (ids.empty() || FLAGS_TEST_vector_index_skip_reverse_mapping_write) {
+    return Status::OK();
+  }
+  // The ids do not say which table they are from, so this is decided for the whole tablet.
+  if (!schema_packing_provider.MayHaveVectorReverseMapping()) {
+    return Status::OK();
+  }
   DocHybridTimeBuffer ht_buf;
   auto encoded_write_time = ht_buf.EncodeWithValueType(write_ht);
   char tombstone = dockv::ValueEntryTypeAsChar::kTombstone;
   Slice tombstone_value(&tombstone, 1);
-  while (!ids.empty()) {
-    auto id = ids.Prefix(vector_index::VectorId::StaticSize());
+  return ForEachDeletedVectorId(ids, [&](Slice id) -> Status {
     handler.Put(dockv::DocVectorKeyAsParts(id, encoded_write_time), {&tombstone_value, 1});
-    ids.RemovePrefix(vector_index::VectorId::StaticSize());
-  }
-  return Status::OK();
+    return Status::OK();
+  });
 }
 
 [[nodiscard]] dockv::ReadIntentTypeSets GetIntentTypesForRead(
@@ -303,7 +332,8 @@ Status NonTransactionalWriter::Apply(rocksdb::DirectWriteHandler& handler) {
       continue;
     }
 
-    HandleRegularRecord(kv_pair, hybrid_time_, &doc_ht_buffer, handler, &write_id);
+    HandleRegularRecord(
+        kv_pair, RecordHybridTime(kv_pair, hybrid_time_), &doc_ht_buffer, handler, &write_id);
   }
 
   return Status::OK();
@@ -392,17 +422,35 @@ Status TransactionalWriter::Apply(rocksdb::DirectWriteHandler& handler) {
   if (put_batch_.has_delete_vector_ids()) {
     auto key_type = KeyEntryTypeAsChar::kTransactionId;
     DocHybridTimeBuffer doc_ht_buffer;
+    dockv::DocHybridTimeWordBuffer inverted_doc_ht_buffer;
 
+    // Encoded like the reverse index keys of the intents (AddIntent), so the apply tombstones
+    // these ids right after the rows of this batch. Then the tombstones win over the reverse
+    // mapping entries of vectors that earlier writes of the same transaction added.
+    // The leader picks the encoding, see vector_index_delete_list_after_rows.
+    auto doc_ht = doc_ht_buffer.EncodeWithValueType(hybrid_time_, write_id_++);
     std::array<Slice, 3> key = {{
       Slice(&key_type, sizeof(key_type)),
       transaction_id_.AsSlice(),
-      doc_ht_buffer.EncodeWithValueType(hybrid_time_, write_id_++),
+      put_batch_.delete_vector_ids_after_rows()
+          ? dockv::InvertEncodedDocHT(doc_ht, &inverted_doc_ht_buffer) : doc_ht,
     }};
-    auto value_type = ValueEntryTypeAsChar::kDeleteVectorIds;
-    std::array<Slice, 2> value = {{
-      Slice(&value_type, sizeof(value_type)),
-      Slice(put_batch_.delete_vector_ids()),
-    }};
+    // The value is a header and the vector ids. Before vector_index_delete_list_with_subtransaction
+    // the header is just ValueEntryType::kDeleteVectorIds.
+    // The header takes up to 2 + sizeof(SubTransactionId) bytes, while a ByteBuffer holds at least
+    // sizeof(void*) bytes inline.
+    constexpr size_t kHeaderSize = 8;
+    static_assert(2 + sizeof(SubTransactionId) <= kHeaderSize);
+    ByteBuffer<kHeaderSize> header;
+    if (put_batch_.delete_vector_ids_with_subtransaction()) {
+      header.PushBack(ValueEntryTypeAsChar::kVectorIndexRecord);
+      header.PushBack(std::to_underlying(dockv::VectorIndexRecordType::kDeleteList));
+      auto big_endian_id = BigEndian::FromHost32(subtransaction_id_);
+      header.Append(Slice::FromPod(&big_endian_id));
+    } else {
+      header.PushBack(ValueEntryTypeAsChar::kDeleteVectorIds);
+    }
+    std::array<Slice, 2> value = {{header.AsSlice(), Slice(put_batch_.delete_vector_ids())}};
 
     handler.Put(key, value);
   }
@@ -490,17 +538,7 @@ Status TransactionalWriter::operator()(
   const auto write_id_value_type = ValueEntryTypeAsChar::kWriteId;
   IntraTxnWriteId big_endian_write_id = BigEndian::FromHost32(intra_txn_write_id_);
 
-  const auto subtransaction_value_type = KeyEntryTypeAsChar::kSubTransactionId;
-  SubTransactionId big_endian_subtxn_id;
-  Slice subtransaction_marker;
-  Slice subtransaction_id;
-  if (subtransaction_id_ > kMinSubTransactionId) {
-    subtransaction_marker = Slice(&subtransaction_value_type, 1);
-    big_endian_subtxn_id = BigEndian::FromHost32(subtransaction_id_);
-    subtransaction_id = Slice::FromPod(&big_endian_subtxn_id);
-  } else {
-    DCHECK_EQ(subtransaction_id_, kMinSubTransactionId);
-  }
+  auto subtransaction_id = EncodeSubTransactionId(subtransaction_id_);
 
   if (is_top_level_key && intent_value.empty() &&
       intent_types.Test(dockv::IntentType::kStrongWrite)) {
@@ -512,11 +550,10 @@ Status TransactionalWriter::operator()(
     RSTATUS_DCHECK_EQ(skip_prefix_locks_, dockv::SkipPrefixLocks::kTrue, InvalidArgument, msg);
   }
 
-  std::array<Slice, 7> value = {{
+  std::array<Slice, 6> value = {{
       Slice(&transaction_value_type, 1),
       transaction_id_.AsSlice(),
-      subtransaction_marker,
-      subtransaction_id,
+      subtransaction_id.AsSlice(),
       Slice(&write_id_value_type, 1),
       Slice::FromPod(&big_endian_write_id),
       intent_value,
@@ -549,23 +586,11 @@ Status TransactionalWriter::Finish() {
 
   DocHybridTimeBuffer doc_ht_buffer;
 
-  const auto subtransaction_value_type = KeyEntryTypeAsChar::kSubTransactionId;
-  SubTransactionId big_endian_subtxn_id;
-  Slice subtransaction_marker;
-  Slice subtransaction_id;
-  if (subtransaction_id_ > kMinSubTransactionId) {
-    subtransaction_marker = Slice(&subtransaction_value_type, 1);
-    big_endian_subtxn_id = BigEndian::FromHost32(subtransaction_id_);
-    subtransaction_id = Slice::FromPod(&big_endian_subtxn_id);
-  } else {
-    DCHECK_EQ(subtransaction_id_, kMinSubTransactionId);
-  }
-
-  std::array<Slice, 4> value = {{
+  auto subtransaction_id = EncodeSubTransactionId(subtransaction_id_);
+  std::array<Slice, 3> value = {{
       Slice(&transaction_id_value_type, 1),
       transaction_id_.AsSlice(),
-      subtransaction_marker,
-      subtransaction_id,
+      subtransaction_id.AsSlice(),
   }};
 
   if (PREDICT_FALSE(FLAGS_TEST_docdb_sort_weak_intents)) {
@@ -588,7 +613,7 @@ Status TransactionalWriter::Finish() {
 
 Status TransactionalWriter::AddWeakIntent(
     const std::pair<KeyBuffer, dockv::IntentTypeSet>& intent_and_types,
-    const std::array<Slice, 4>& value,
+    const std::array<Slice, 3>& value,
     DocHybridTimeBuffer* doc_ht_buffer) {
   char intent_type[2] = { KeyEntryTypeAsChar::kIntentTypeSet,
                           static_cast<char>(intent_and_types.second.ToUIntPtr()) };
@@ -691,6 +716,10 @@ IntentsWriter::IntentsWriter(const Slice& start_key,
       rocksdb::CacheRestartBlockKeys::kFalse);
 }
 
+void IntentsWriter::WriteApplied() {
+  context_.WriteApplied();
+}
+
 Status IntentsWriter::Apply(rocksdb::DirectWriteHandler& handler) {
   Slice key_prefix = txn_reverse_index_prefix_.AsSlice();
   key_prefix.remove_suffix(1);
@@ -734,7 +763,20 @@ Status IntentsWriter::Apply(rocksdb::DirectWriteHandler& handler) {
         CHECK(!FLAGS_TEST_fail_on_replicated_batch_idx_set_in_txn_record);
         RETURN_NOT_OK(OneWayBitmap::Skip(&reverse_index_value));
       } else if (reverse_index_value.TryConsumeByte(ValueEntryTypeAsChar::kDeleteVectorIds)) {
-        RETURN_NOT_OK(context_.DeleteVectorIds(key_slice, reverse_index_value, handler));
+        RETURN_NOT_OK(context_.DeleteVectorIds(
+            key_slice, kMinSubTransactionId, reverse_index_value, handler));
+        continue;
+      } else if (reverse_index_value.TryConsumeByte(ValueEntryTypeAsChar::kVectorIndexRecord)) {
+        if (!reverse_index_value.TryConsumeByte(
+                std::to_underlying(dockv::VectorIndexRecordType::kDeleteList))) {
+          return STATUS_FORMAT(
+              Corruption, "Unknown vector index record: $0",
+              reverse_index_value.ToDebugHexString());
+        }
+        auto subtransaction_id = VERIFY_RESULT((
+            CheckedRead<SubTransactionId, BigEndian>(reverse_index_value)));
+        RETURN_NOT_OK(context_.DeleteVectorIds(
+            key_slice, subtransaction_id, reverse_index_value, handler));
         continue;
       }
     }
@@ -776,10 +818,11 @@ ApplyIntentsContext::ApplyIntentsContext(
     ConsensusFrontiers& frontiers,
     rocksdb::DB* intents_db,
     DocVectorIndexesPtr vector_indexes,
-    const docdb::StorageSet& apply_to_storages,
+    const StorageSet& apply_to_storages,
+    const ApplyResumeStates* resume_states,
     TableType table_type,
     ApplyIntentsContextCompleteListener complete_listener)
-      // TODO(vector_index) Add support for large transactions.
+      // TODO(vector_index): Apply large transactions in batches also with vector indexes.
     : IntentsWriterContextBase(transaction_id, IgnoreMaxApplyLimit(vector_indexes != nullptr),
           intents_db, key_bounds, file_filter_ht),
       FrontierSchemaVersionUpdater(schema_packing_provider, frontiers),
@@ -798,21 +841,81 @@ ApplyIntentsContext::ApplyIntentsContext(
       apply_to_storages_(apply_to_storages),
       complete_listener_(std::move(complete_listener)),
       intents_db_(intents_db) {
-
+  if (resume_states) {
+    InitResumedStorages(*resume_states, vector_indexes.get());
+  }
   if (ShouldMaintainVectorIndexes(table_type)) {
     vector_indexes_updater_.emplace(
-        std::move(vector_indexes), schema_packing_provider, frontiers_,
-        apply_to_storages, commit_ht, write_id_);
+        std::move(vector_indexes), schema_packing_provider, frontiers_, apply_to_storages_,
+        chunk_holds_);
   }
+}
+
+void ApplyIntentsContext::InitResumedStorages(
+    const ApplyResumeStates& resume_states, const DocVectorIndexes* vector_indexes) {
+  DCHECK_ONLY_NOTNULL(apply_state_);
+  const auto num_vector_indexes = vector_indexes ? vector_indexes->size() : 0;
+  apply_to_storages_ = StorageSet();
+  apply_to_storages_.Resize(num_vector_indexes);
+  const Slice batch_start = apply_state_->key;
+  // The first batch starts at ApplyResumeStates::StartState. So when a storage starts before
+  // batch_start, the previous batches applied the entries in between to it.
+  auto add = [this, batch_start](const std::string& start, size_t storage_bit) {
+    if (Slice(start) <= batch_start) {
+      apply_to_storages_.RawSet(storage_bit);
+    } else {
+      storage_starts_.emplace_back(start, storage_bit);
+    }
+  };
+  if (resume_states.regular) {
+    add(resume_states.regular->key, StorageSet::kRegularDBBit);
+  }
+  for (size_t i = 0; i != num_vector_indexes; ++i) {
+    auto it = resume_states.vector_indexes.find((*vector_indexes)[i]->table_id());
+    if (it != resume_states.vector_indexes.end()) {
+      add(it->second.key, StorageSet::VectorIndexBit(i));
+    }
+  }
+  // Latest start first, so DoStartStorages pops them from the back.
+  std::sort(storage_starts_.begin(), storage_starts_.end(), std::greater<>());
+}
+
+void ApplyIntentsContext::DoStartStorages(Slice key) {
+  while (!storage_starts_.empty() && key >= Slice(storage_starts_.back().first)) {
+    const auto& [start, storage_bit] = storage_starts_.back();
+    LOG_IF(DFATAL, key != Slice(start))
+        << "Storage " << storage_bit << " starts from wrong key: " << key.ToDebugHexString()
+        << ", expected: " << Slice(start).ToDebugHexString() << ", txn: " << transaction_id();
+    apply_to_storages_.RawSet(storage_bit);
+    storage_starts_.pop_back();
+  }
+}
+
+ApplyIntentsContext::~ApplyIntentsContext() = default;
+
+void ApplyIntentsContext::WriteApplied() {
+  chunk_holds_.clear();
 }
 
 Result<bool> ApplyIntentsContext::StoreApplyState(
     const Slice& key, rocksdb::DirectWriteHandler& handler) {
   SetApplyState(key, write_id_, aborted_);
+  // The RegularDB starts later, or is not applied at all. It keeps its apply state record, if any.
+  if (!ApplyToRegularDB()) {
+    return true;
+  }
+
   ApplyTransactionStatePB pb;
-  apply_state().ToPB(&pb);
-  pb.set_commit_ht(commit_ht_.ToUint64());
-  apply_op_id_.ToPB(pb.mutable_apply_op_id());
+  ApplyStateWithCommitInfo {
+    .state = apply_state(),
+    .commit_ht = commit_ht_,
+    .apply_op_id = apply_op_id_,
+    .log_ht = log_ht_,
+  }.ToPB(&pb);
+  if (FLAGS_TEST_store_apply_state_without_apply_op_id_and_log_ht) {
+    pb.clear_apply_op_id();
+    pb.clear_log_ht();
+  }
   faststring encoded_pb;
   RETURN_NOT_OK(pb_util::SerializeToString(pb, &encoded_pb));
   char string_value_type = ValueEntryTypeAsChar::kString;
@@ -827,7 +930,8 @@ Result<bool> ApplyIntentsContext::StoreApplyState(
 }
 
 void ApplyIntentsContext::Start(const std::optional<Slice>& first_key) {
-  if (!apply_state_) {
+  // Starting from the beginning of the transaction, there could be no metadata record.
+  if (!apply_state_ || apply_state_->key == TransactionApplyStartKey(transaction_id())) {
     return;
   }
   // This sanity check is invalid for remove case, because .SST file could be deleted.
@@ -840,6 +944,7 @@ void ApplyIntentsContext::Start(const std::optional<Slice>& first_key) {
 
 Result<bool> ApplyIntentsContext::Entry(
     const Slice& key, const Slice& value, bool metadata, rocksdb::DirectWriteHandler& handler) {
+  StartStorages(key);
   // Value of reverse index is a key of original intent record, so seek it and check match.
   if (metadata || !IsWithinBounds(key_bounds_, value)) {
     return false;
@@ -886,17 +991,7 @@ Result<bool> ApplyIntentsContext::Entry(
 
     write_id_ = decoded_value.write_id;
 
-    if (dockv::IsTopLevelIntentKey(intent.doc_path) && decoded_value.body.empty()) {
-      return false;
-    }
-
-    // Intents for row locks should be ignored (i.e. should not be written as regular records).
-    if (decoded_value.body.starts_with(ValueEntryTypeAsChar::kRowLock)) {
-      return false;
-    }
-
-    // Intents from aborted subtransactions should not be written as regular records.
-    if (aborted_.Test(decoded_value.subtransaction_id)) {
+    if (IsNonRecordStrongWriteIntent(intent.doc_path, decoded_value, aborted_)) {
       return false;
     }
 
@@ -926,8 +1021,14 @@ Result<bool> ApplyIntentsContext::Entry(
       handler.Put(key_parts, value_parts);
     }
 
-    if (vector_indexes_updater_) {
-      RETURN_NOT_OK(vector_indexes_updater_->Feed(handler, intent.doc_path, decoded_value.body));
+    // See NonTransactionalBatchWriter::Apply.
+    const auto decode_row =
+        ApplyToRegularDB() ||
+        (vector_indexes_updater_ &&
+         vector_indexes_updater_->AppliesToRow(intent.doc_path, commit_ht_));
+    if (vector_indexes_updater_ && decode_row) {
+      RETURN_NOT_OK(vector_indexes_updater_->Feed(
+          handler, intent.doc_path, decoded_value.body, DocHybridTime(commit_ht_, write_id_)));
     }
 
     ++write_id_;
@@ -946,7 +1047,9 @@ Result<bool> ApplyIntentsContext::Entry(
     MaybeNotifyTableTombstoneWritten(
         schema_packing_provider(), intent.doc_path, decoded_value.body, commit_ht_);
 
-    RETURN_NOT_OK(UpdateSchemaVersion(intent.doc_path, decoded_value.body));
+    if (decode_row) {
+      RETURN_NOT_OK(UpdateSchemaVersion(intent.doc_path, decoded_value.body));
+    }
   }
 
   return false;
@@ -955,16 +1058,23 @@ Result<bool> ApplyIntentsContext::Entry(
 Status ApplyIntentsContext::Complete(
     rocksdb::DirectWriteHandler& handler, bool transaction_finished) {
   if (transaction_finished) {
-    if (apply_state_) {
+    LOG_IF(DFATAL, !storage_starts_.empty())
+        << "Apply finished before storages started: "
+        << AsString(storage_starts_, [](const auto& start) {
+             return Format("$0: $1", start.second, Slice(start.first).ToDebugHexString());
+           })
+        << ", txn: " << transaction_id();
+    if (apply_state_ && ApplyToRegularDB()) {
       char tombstone_value_type = ValueEntryTypeAsChar::kTombstone;
       std::array<Slice, 1> value_parts = {{Slice(&tombstone_value_type, 1)}};
       PutApplyState(transaction_id().AsSlice(), commit_ht_, write_id_, value_parts, handler);
     }
   }
+  // Before Complete: the vector index inserts copy the frontiers, schema versions included.
+  FlushSchemaVersion();
   if (vector_indexes_updater_) {
     RETURN_NOT_OK(vector_indexes_updater_->Complete());
   }
-  FlushSchemaVersion();
   if (complete_listener_) {
     complete_listener_(frontiers_);
   }
@@ -972,10 +1082,18 @@ Status ApplyIntentsContext::Complete(
 }
 
 Status ApplyIntentsContext::DeleteVectorIds(
-    Slice key, Slice ids, rocksdb::DirectWriteHandler& handler) {
+    Slice key, SubTransactionId subtransaction_id, Slice ids,
+    rocksdb::DirectWriteHandler& handler) {
+  // The rows of a rolled back subtransaction keep their vectors.
+  if (aborted_.Test(subtransaction_id)) {
+    return Status::OK();
+  }
   if (ApplyToRegularDB()) {
     RETURN_NOT_OK(TombstoneVectorReverseMappingIds(
-        handler, ids, DocHybridTime(commit_ht_, write_id_)));
+        schema_packing_provider(), handler, ids, DocHybridTime(commit_ht_, write_id_)));
+  }
+  if (vector_indexes_updater_) {
+    RETURN_NOT_OK(vector_indexes_updater_->DeleteVectors(ids, commit_ht_, commit_ht_));
   }
   frontiers_.Largest().SetHasVectorDeletion();
   return Status::OK();
@@ -1085,7 +1203,8 @@ Status RemoveIntentsContext::Complete(
 }
 
 Status RemoveIntentsContext::DeleteVectorIds(
-    Slice key, Slice ids, rocksdb::DirectWriteHandler& handler) {
+    Slice key, SubTransactionId subtransaction_id, Slice ids,
+    rocksdb::DirectWriteHandler& handler) {
   handler.SingleDelete(key);
   YB_TRANSACTION_DUMP(RemoveIntent, transaction_id(), reason_, key);
   RegisterRecord();
@@ -1149,18 +1268,22 @@ struct ExternalTxnApplyStateData {
 NonTransactionalBatchWriter::NonTransactionalBatchWriter(
     std::reference_wrapper<const LWKeyValueWriteBatchPB> put_batch, HybridTime write_hybrid_time,
     HybridTime batch_hybrid_time, rocksdb::DB* intents_db, rocksdb::WriteBatch* intents_write_batch,
-    SchemaPackingProvider& schema_packing_provider, ConsensusFrontiers& frontiers,
-    const DocVectorIndexesPtr& vector_indexes, const StorageSet& apply_to_storages,
-    TableType table_type, std::atomic<bool>* can_advance_intents_flush_op_id)
+    const KeyBounds& key_bounds, SchemaPackingProvider& schema_packing_provider,
+    ConsensusFrontiers& frontiers, const DocVectorIndexesPtr& vector_indexes,
+    const StorageSet& apply_to_storages, TableType table_type,
+    std::atomic<bool>* can_advance_intents_flush_op_id,
+    XClusterTargetApplied xcluster_target_applied)
     : FrontierSchemaVersionUpdater(schema_packing_provider, frontiers),
       put_batch_(put_batch),
       write_hybrid_time_(write_hybrid_time),
       batch_hybrid_time_(batch_hybrid_time),
       intents_write_batch_(intents_write_batch),
+      key_bounds_(key_bounds),
       vector_indexes_(vector_indexes),
       apply_to_storages_(apply_to_storages),
       table_type_(table_type),
-      can_advance_intents_flush_op_id_(can_advance_intents_flush_op_id) {
+      can_advance_intents_flush_op_id_(can_advance_intents_flush_op_id),
+      xcluster_target_applied_(xcluster_target_applied) {
   if (put_batch_.apply_external_transactions().size() > 0) {
     intents_db_iter_ = CreateRocksDBIterator(
         intents_db, &docdb::KeyBounds::kNoBounds, BloomFilterOptions::Inactive(),
@@ -1168,6 +1291,8 @@ NonTransactionalBatchWriter::NonTransactionalBatchWriter(
         rocksdb::CacheRestartBlockKeys::kFalse);
   }
 }
+
+NonTransactionalBatchWriter::~NonTransactionalBatchWriter() = default;
 
 bool NonTransactionalBatchWriter::Empty() const {
   return !put_batch_.write_pairs_size() && !put_batch_.apply_external_transactions_size();
@@ -1179,6 +1304,19 @@ Status NotEnoughBytes(size_t present, size_t required, const Slice& full) {
   return STATUS_FORMAT(
       Corruption, "Not enough bytes in external intents $0 while $1 expected, full: $2", present,
       required, full.ToDebugHexString());
+}
+
+// Only the xCluster consumer writes external intents and applies external transactions.
+bool HasExternalTransactions(const LWKeyValueWriteBatchPB& put_batch) {
+  if (!put_batch.apply_external_transactions().empty()) {
+    return true;
+  }
+  for (const auto& write_pair : put_batch.write_pairs()) {
+    if (write_pair.key().starts_with(KeyEntryTypeAsChar::kExternalTransactionId)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -1211,12 +1349,6 @@ Result<bool> NonTransactionalBatchWriter::PrepareApplyExternalIntentsBatch(
     return can_delete_entire_batch;
   }
 
-  std::optional<VectorIndexesUpdater> vector_indexes_updater;
-  if (ShouldMaintainVectorIndexes(table_type_)) {
-    vector_indexes_updater.emplace(
-        vector_indexes_, schema_packing_provider_, frontiers_, apply_to_storages_,
-        apply_data.commit_ht, apply_data.write_id, /* xcluster_target= */ true);
-  }
   for (;;) {
     auto key_size = VERIFY_RESULT(FastDecodeUnsignedVarInt(&input_value));
     if (key_size == 0) {
@@ -1234,11 +1366,14 @@ Result<bool> NonTransactionalBatchWriter::PrepareApplyExternalIntentsBatch(
     auto output_value = input_value.Prefix(value_size);
     input_value.remove_prefix(value_size);
 
+    // A key outside this tablet, e.g. of the other split child, is never applied here.
+    if (!key_bounds_.IsWithinBounds(output_key)) {
+      continue;
+    }
+    // A key of another producer tablet is applied by that tablet's apply, which needs the batch.
     if (!VERIFY_RESULT(apply_data.IsWithinBounds(output_key))) {
       VLOG(1) << "Skipping APPLY of external intent with key: " << output_key.ToDebugHexString()
               << " since it is outside of filter range: " << apply_data.filter_range.ToString();
-      // Skip this entry. Ensure that we don't delete this batch, as another apply will need this
-      // skipped intent.
       can_delete_entire_batch = false;
       continue;
     }
@@ -1261,8 +1396,15 @@ Result<bool> NonTransactionalBatchWriter::PrepareApplyExternalIntentsBatch(
       }};
       regular_write_handler.Put(key_parts, value_parts);
     }
-    if (vector_indexes_updater) {
-      RETURN_NOT_OK(vector_indexes_updater->Feed(regular_write_handler, output_key, output_value));
+    // See NonTransactionalBatchWriter::Apply.
+    const auto decode_row =
+        apply_to_storages_.TestRegularDB() ||
+        (vector_indexes_updater_ &&
+         vector_indexes_updater_->AppliesToRow(output_key, apply_data.commit_ht));
+    if (vector_indexes_updater_ && decode_row) {
+      RETURN_NOT_OK(vector_indexes_updater_->Feed(
+          regular_write_handler, output_key, output_value,
+          DocHybridTime(apply_data.commit_ht, apply_data.write_id)));
     }
     ++apply_data.write_id;
 
@@ -1279,20 +1421,24 @@ Result<bool> NonTransactionalBatchWriter::PrepareApplyExternalIntentsBatch(
           output_key.ToBuffer(), output_value.ToBuffer(), apply_data.commit_ht});
     }
 
-    // Update min/max schema version.
-    RETURN_NOT_OK(UpdateSchemaVersion(output_key, output_value));
-  }
-  if (vector_indexes_updater) {
-    RETURN_NOT_OK(vector_indexes_updater->Complete());
+    if (decode_row) {
+      RETURN_NOT_OK(UpdateSchemaVersion(output_key, output_value));
+    }
   }
 
   // Remaining bytes after the key-value terminator are delete_vector_ids appended by
-  // xCluster consumer. Tombstone each old vector ID's reverse mapping.
+  // xCluster consumer.
   if (!input_value.empty()) {
     if (apply_to_storages_.TestRegularDB()) {
       RETURN_NOT_OK(TombstoneVectorReverseMappingIds(
-          regular_write_handler, input_value,
+          schema_packing_provider(), regular_write_handler, input_value,
           DocHybridTime(apply_data.commit_ht, apply_data.write_id)));
+    }
+    if (vector_indexes_updater_) {
+      // apply_data.commit_ht is the commit time at the source, which can be below the deletions
+      // cutoff of a compaction done already, see VectorLSMOptions::deletions_cutoff.
+      RETURN_NOT_OK(vector_indexes_updater_->DeleteVectors(
+          input_value, apply_data.commit_ht, batch_hybrid_time_));
     }
     frontiers_.Largest().SetHasVectorDeletion();
   }
@@ -1325,8 +1471,7 @@ Status NonTransactionalBatchWriter::PrepareApplyExternalIntents(
         break;
       }
 
-      // Returns whether or not we filtered out any intents, if we did then do not delete as a later
-      // apply (with a different filter) might still need it.
+      // A batch with intents that a later apply (with a different filter) needs is kept.
       bool can_delete_entire_batch = VERIFY_RESULT(
           PrepareApplyExternalIntentsBatch(intents_db_iter_.value(), apply_data, handler));
 
@@ -1397,32 +1542,46 @@ Result<bool> NonTransactionalBatchWriter::AddEntryToWriteBatch(
 }
 
 Status NonTransactionalBatchWriter::Apply(rocksdb::DirectWriteHandler& handler) {
+  // One updater for every record of the op, so each vector index gets all of the op's vectors in
+  // one insert, which lands in a single chunk. A chunk saved with only part of them would carry
+  // the op's OpId as flushed, and bootstrap, also after a remote bootstrap, would not replay the
+  // op into the index, losing the vectors left in later chunks (GH#37821).
+  if (ShouldMaintainVectorIndexes(table_type_)) {
+    // On an xCluster target rows are written at the source's hybrid time, which can be below
+    // the hybrid time of a vector index whose backfill ran before this write arrived (#34697).
+    // A consumer older than WritePB.xcluster_target_applied does not set it, but its external
+    // transactions still mark the op as an xCluster one.
+    vector_indexes_updater_.emplace(
+        vector_indexes_, schema_packing_provider_, frontiers_, apply_to_storages_, chunk_holds_,
+        xcluster_target_applied_ || (vector_indexes_ && HasExternalTransactions(put_batch_)));
+  }
+
   auto apply_external_transactions = VERIFY_RESULT(ExternalTxnApplyStateData::FromPB(put_batch_));
   if (!apply_external_transactions.empty()) {
     DCHECK(intents_db_iter_.Initialized());
     RETURN_NOT_OK(PrepareApplyExternalIntents(apply_external_transactions, handler));
   }
 
-  std::optional<VectorIndexesUpdater> vector_indexes_updater;
   IntraTxnWriteId write_id = 0;
-  if (ShouldMaintainVectorIndexes(table_type_)) {
-    vector_indexes_updater.emplace(
-        vector_indexes_, schema_packing_provider_, frontiers_, apply_to_storages_,
-        write_hybrid_time_, write_id);
-  }
-
   DocHybridTimeBuffer doc_ht_buffer;
   for (const auto& write_pair : put_batch_.write_pairs()) {
     if (VERIFY_RESULT(AddEntryToWriteBatch(
             write_pair, apply_external_transactions, handler, write_id))) {
-      if (vector_indexes_updater) {
-        RETURN_NOT_OK(vector_indexes_updater->Feed(
-            handler, write_pair.key(), write_pair.value()));
+      const HybridTime pair_ht = RecordHybridTime(write_pair, write_hybrid_time_);
+      // A replay into vector indexes only does not decode the rows no index takes, e.g. of other
+      // tables: their schema packings could be GCed already (GH#35466).
+      const auto decode_row =
+          apply_to_storages_.TestRegularDB() ||
+          (vector_indexes_updater_ &&
+           vector_indexes_updater_->AppliesToRow(write_pair.key(), pair_ht));
+      if (vector_indexes_updater_ && decode_row) {
+        RETURN_NOT_OK(vector_indexes_updater_->Feed(
+            handler, write_pair.key(), write_pair.value(), DocHybridTime(pair_ht, write_id)));
       }
       // GH#32797: bootstrap replay clears the regular bit when the op is already flushed to the
       // regular DB but not to a vector index. Keep the write id sequence unchanged either way.
       if (apply_to_storages_.TestRegularDB()) {
-        HandleRegularRecord(write_pair, write_hybrid_time_, &doc_ht_buffer, handler, &write_id);
+        HandleRegularRecord(write_pair, pair_ht, &doc_ht_buffer, handler, &write_id);
       } else {
         ++write_id;
       }
@@ -1430,26 +1589,30 @@ Status NonTransactionalBatchWriter::Apply(rocksdb::DirectWriteHandler& handler) 
       // Non-transactional regular-DB write_pairs (direct PutBatch without a transaction). Local
       // colocated TRUNCATE is always transactional, so this hook is not the YSQL truncate path;
       // it covers any non-txn table-tombstone write_pair shape (and stays consistent with the
-      // external-intents notify above once those are applied via write_pairs). Prefer the pair's
-      // external_hybrid_time when present (xCluster producer HT), else the batch write HT.
-      const HybridTime pair_ht = write_pair.has_external_hybrid_time()
-          ? HybridTime(write_pair.external_hybrid_time())
-          : write_hybrid_time_;
+      // external-intents notify above once those are applied via write_pairs).
       MaybeNotifyTableTombstoneWritten(
           schema_packing_provider(), write_pair.key(), write_pair.value(), pair_ht);
 
-      RETURN_NOT_OK(UpdateSchemaVersion(write_pair.key(), write_pair.value()));
+      if (decode_row) {
+        RETURN_NOT_OK(UpdateSchemaVersion(write_pair.key(), write_pair.value()));
+      }
     }
   }
 
-  if (vector_indexes_updater) {
-    RETURN_NOT_OK(vector_indexes_updater->Complete());
+  // See ApplyIntentsContext::Complete.
+  FlushSchemaVersion();
+  if (vector_indexes_updater_) {
+    // On an xCluster target write_hybrid_time_ is the time of the source, like the external
+    // intents commit time above.
+    RETURN_NOT_OK(vector_indexes_updater_->DeleteVectors(
+        Slice(put_batch_.delete_vector_ids()), write_hybrid_time_, batch_hybrid_time_));
+    RETURN_NOT_OK(vector_indexes_updater_->Complete());
   }
 
   if (put_batch_.has_delete_vector_ids()) {
     if (apply_to_storages_.TestRegularDB()) {
       RETURN_NOT_OK(TombstoneVectorReverseMappingIds(
-          handler, Slice(put_batch_.delete_vector_ids()),
+          schema_packing_provider(), handler, Slice(put_batch_.delete_vector_ids()),
           DocHybridTime(write_hybrid_time_, write_id)));
     }
     frontiers_.Largest().SetHasVectorDeletion();
@@ -1464,6 +1627,10 @@ Status NonTransactionalBatchWriter::Apply(rocksdb::DirectWriteHandler& handler) 
   }
 
   return Status::OK();
+}
+
+void NonTransactionalBatchWriter::WriteApplied() {
+  chunk_holds_.clear();
 }
 
 void NonTransactionalBatchWriter::FlushPendingTableTombstoneNotifies() {
@@ -1511,7 +1678,8 @@ Result<bool> DumpIntentsContext::Entry(const Slice& reverse_index_key,
 }
 
 Status DumpIntentsContext::DeleteVectorIds(
-    Slice key, Slice ids, rocksdb::DirectWriteHandler& handler) {
+    Slice key, SubTransactionId subtransaction_id, Slice ids,
+    rocksdb::DirectWriteHandler& handler) {
   return Status::OK();
 }
 
@@ -1525,11 +1693,11 @@ Status DumpIntentsContext::Complete(rocksdb::DirectWriteHandler& handler,
 
 VectorIndexesUpdater::VectorIndexesUpdater(
     DocVectorIndexesPtr indexes, SchemaPackingProvider& schema_packing_provider,
-    ConsensusFrontiers& frontiers, const StorageSet& apply_to_storages, HybridTime commit_ht,
-    std::reference_wrapper<IntraTxnWriteId> write_id, bool xcluster_target)
+    ConsensusFrontiers& frontiers, std::reference_wrapper<const StorageSet> apply_to_storages,
+    vector_index::VectorLSMChunkHolds& chunk_holds, bool xcluster_target)
     : indexes_(std::move(indexes)), schema_packing_provider_(schema_packing_provider),
       frontiers_(frontiers),
-      apply_to_storages_(apply_to_storages), commit_ht_(commit_ht), write_id_(write_id),
+      apply_to_storages_(apply_to_storages), chunk_holds_(chunk_holds),
       xcluster_target_(xcluster_target) {
   if (indexes_) {
     batches_.resize(indexes_->size());
@@ -1537,8 +1705,16 @@ VectorIndexesUpdater::VectorIndexesUpdater(
 }
 
 bool VectorIndexesUpdater::IntentApplyShouldUpdateVectorIndex(
-    const DocVectorIndex& vector_index) const {
-  return commit_ht_ > vector_index.hybrid_time() || xcluster_target_;
+    const DocVectorIndex& vector_index, HybridTime write_ht) const {
+  // Also applies to xCluster targets: a restore can only bring a deactivated index back as of a
+  // time before it was deactivated. An active index has an invalid cutoff, which compares above
+  // any write time. write_ht is the time the row is stored at, which is what a restore compares
+  // against, so it is the right input on an xCluster target too, where write_ht is a source hybrid
+  // time and the cutoff a local one.
+  if (write_ht > vector_index.deactivated_hybrid_time()) {
+    return false;
+  }
+  return write_ht > vector_index.hybrid_time() || xcluster_target_;
 }
 
 Result<bool> VectorIndexesUpdater::TableWritesVectorReverseMapping(Slice table_key_prefix) {
@@ -1570,21 +1746,26 @@ Result<bool> VectorIndexesUpdater::TableWritesVectorReverseMapping(Slice table_k
 }
 
 Status VectorIndexesUpdater::Feed(
-    rocksdb::DirectWriteHandler& handler, Slice key, Slice value) {
-  if (value.starts_with(ValueEntryTypeAsChar::kTombstone)) {
+    rocksdb::DirectWriteHandler& handler, Slice key, Slice value, DocHybridTime write_time) {
+  DCHECK(write_time.hybrid_time().is_valid());
+  write_time_ = write_time;
+  auto row_value = value;
+  RETURN_NOT_OK(dockv::ValueControlFields::Decode(&row_value));
+
+  if (row_value.starts_with(ValueEntryTypeAsChar::kTombstone)) {
     return Status::OK();
   }
 
   auto sizes = VERIFY_RESULT(dockv::DocKey::EncodedPrefixAndDocKeySizes(key));
-  auto packed_row_version = dockv::GetPackedRowVersion(value);
+  auto packed_row_version = dockv::GetPackedRowVersion(row_value);
   if (packed_row_version.has_value()) {
     switch (*packed_row_version) {
       case dockv::PackedRowVersion::kV1:
         return FeedPackedRow<dockv::PackedRowDecoderV1>(
-            handler, sizes.prefix_size, key, value);
+            handler, sizes.prefix_size, key, row_value);
       case dockv::PackedRowVersion::kV2:
         return FeedPackedRow<dockv::PackedRowDecoderV2>(
-            handler, sizes.prefix_size, key, value);
+            handler, sizes.prefix_size, key, row_value);
     }
     FATAL_INVALID_ENUM_VALUE(dockv::PackedRowVersion, *packed_row_version);
   }
@@ -1607,7 +1788,7 @@ Status VectorIndexesUpdater::Feed(
         column_id = VERIFY_RESULT(ColumnId::Decode(&column_id_slice));
         auto ybctid = key.Prefix(sizes.doc_key_size).WithoutPrefix(sizes.prefix_size);
         DocVectorIndex::ApplyReverseEntry(
-            handler, ybctid, value, DocHybridTime(commit_ht_, write_id_),
+            handler, ybctid, dockv::EncodedDocVectorValue::FromSlice(value).id, write_time_,
             column_id, key.Prefix(sizes.prefix_size));
         need_reverse_entry = false; // Apply only once, not during vector index processing.
       }
@@ -1621,22 +1802,19 @@ Status VectorIndexesUpdater::Feed(
         // We expect small amount of vector indexes, usually 1. So it's faster to iterate over them.
         for (size_t i = 0; i != indexes_->size(); ++i) {
           const auto& vector_index = *(*indexes_)[i];
-          auto table_key_prefix = vector_index.indexed_table_key_prefix();
-          if (key.starts_with(table_key_prefix) && vector_index.column_id() == column_id &&
-              IntentApplyShouldUpdateVectorIndex(vector_index)) {
+          if (vector_index.IsIndexedTableKey(key) && vector_index.column_id() == column_id &&
+              IntentApplyShouldUpdateVectorIndex(vector_index, write_time_.hybrid_time())) {
             // The vector index knows its table key prefix and column id, so the payload stores
             // the ybctid alone.
-            auto ybctid = key.Prefix(sizes.doc_key_size).WithoutPrefix(table_key_prefix.size());
+            auto ybctid = key.Prefix(sizes.doc_key_size).WithoutPrefix(
+                vector_index.indexed_table_key_prefix().size());
             if (ApplyToVectorIndex(i)) {
-              batches_[i].push_back(DocVectorIndexInsertEntry {
-                .value = ValueBuffer(value.WithoutPrefix(1)),
-                .ybctid = KeyBuffer(ybctid),
-              });
+              RETURN_NOT_OK(Batch(i).Add(value.WithoutPrefix(1), ybctid, write_time_));
             }
             if (need_reverse_entry &&
                 VERIFY_RESULT(TableWritesVectorReverseMapping(key.Prefix(sizes.prefix_size)))) {
               DocVectorIndex::ApplyReverseEntry(
-                  handler, ybctid, value, DocHybridTime(commit_ht_, write_id_));
+                  handler, ybctid, dockv::EncodedDocVectorValue::FromSlice(value).id, write_time_);
               need_reverse_entry = false; // Apply only once, not for every vector index.
             }
           }
@@ -1730,14 +1908,12 @@ Status VectorIndexesUpdater::FeedPackedRowTableOwnedReverseMapping(
   for (size_t i = 0; i != schema_packing_->vector_columns_count(); ++i) {
     auto column_id = schema_packing_->vector_column_packing_data(i).id;
     auto column_value = decoder.FetchValue(column_id);
-    if (column_value.IsNull()) {
-      continue;
-    }
+    const auto is_null = column_value.IsNull();
 
-    if (apply_to_storages_.TestRegularDB() &&
+    if (!is_null && apply_to_storages_.TestRegularDB() &&
         VERIFY_RESULT(TableWritesVectorReverseMapping(table_key_prefix))) {
       DocVectorIndex::ApplyReverseEntry(
-          handler, ybctid, *column_value, DocHybridTime(commit_ht_, write_id_),
+          handler, ybctid, dockv::EncodedDocVectorValue::FromSlice(*column_value).id, write_time_,
           column_id, table_key_prefix);
     }
 
@@ -1749,12 +1925,13 @@ Status VectorIndexesUpdater::FeedPackedRowTableOwnedReverseMapping(
       const auto& vector_index = *(*indexes_)[index_idx];
       if (vector_index.column_id() == column_id &&
           table_key_prefix == vector_index.indexed_table_key_prefix() &&
-          IntentApplyShouldUpdateVectorIndex(vector_index) &&
+          IntentApplyShouldUpdateVectorIndex(vector_index, write_time_.hybrid_time()) &&
           ApplyToVectorIndex(index_idx)) {
-        batches_[index_idx].push_back(DocVectorIndexInsertEntry {
-          .value = ValueBuffer(column_value->WithoutPrefix(kValuePrefixToStrip)),
-          .ybctid = KeyBuffer(ybctid),
-        });
+        auto& batch = Batch(index_idx);
+        if (!is_null) {
+          RETURN_NOT_OK(batch.Add(
+              column_value->WithoutPrefix(kValuePrefixToStrip), ybctid, write_time_));
+        }
       }
     }
   }
@@ -1778,23 +1955,22 @@ Status VectorIndexesUpdater::FeedPackedRowLegacyVectorIndexes(
   for (size_t i = 0; i != indexes_->size(); ++i) {
     const auto& vector_index = *(*indexes_)[i];
     if (table_key_prefix != vector_index.indexed_table_key_prefix() ||
-        !IntentApplyShouldUpdateVectorIndex(vector_index)) {
+        !IntentApplyShouldUpdateVectorIndex(vector_index, write_time_.hybrid_time())) {
       continue;
     }
     if (vector_index.column_id() != prev_index_column_id) {
       prev_index_column_id = vector_index.column_id();
       column_value = decoder.FetchValue(prev_index_column_id);
     }
+    auto* batch = ApplyToVectorIndex(i) ? &Batch(i) : nullptr;
     if (column_value.IsNull()) {
       VLOG_WITH_FUNC(3) << "Ignoring null vector value, key: '" << key.ToDebugHexString() << "'";
       continue;
     }
 
-    if (ApplyToVectorIndex(i)) {
-      batches_[i].push_back(DocVectorIndexInsertEntry {
-        .value = ValueBuffer(column_value->WithoutPrefix(kValuePrefixToStrip)),
-        .ybctid = KeyBuffer(ybctid),
-      });
+    if (batch) {
+      RETURN_NOT_OK(batch->Add(
+          column_value->WithoutPrefix(kValuePrefixToStrip), ybctid, write_time_));
     }
 
     if (apply_to_storages_.TestRegularDB() &&
@@ -1804,7 +1980,8 @@ Status VectorIndexesUpdater::FeedPackedRowLegacyVectorIndexes(
           std::max(columns_added_to_vector_index.size(), column_index + 1));
       if (!columns_added_to_vector_index.test_set(column_index)) {
         DocVectorIndex::ApplyReverseEntry(
-            handler, ybctid, *column_value, DocHybridTime(commit_ht_, write_id_));
+            handler, ybctid, dockv::EncodedDocVectorValue::FromSlice(*column_value).id,
+            write_time_);
       }
     }
   }
@@ -1812,20 +1989,74 @@ Status VectorIndexesUpdater::FeedPackedRowLegacyVectorIndexes(
   return Status::OK();
 }
 
+Status VectorIndexesUpdater::DeleteVectors(
+    Slice ids, HybridTime write_ht, HybridTime deletion_ht) {
+  if (!indexes_ || ids.empty()) {
+    return Status::OK();
+  }
+  for (size_t i = 0; i != indexes_->size(); ++i) {
+    const auto& vector_index = *(*indexes_)[i];
+    if (vector_index.HasReverseMapping() || !ApplyToVectorIndex(i) ||
+        !IntentApplyShouldUpdateVectorIndex(vector_index, write_ht)) {
+      continue;
+    }
+    Batch(i);
+    auto& deletions = batches_[i].deletions;
+    RETURN_NOT_OK(ForEachDeletedVectorId(ids, [&deletions, deletion_ht](Slice id) -> Status {
+      deletions.push_back(vector_index::VectorLSMDeletion {
+        .vector_id = VERIFY_RESULT(vector_index::FullyDecodeVectorId(id)),
+        .hybrid_time = deletion_ht,
+      });
+      return Status::OK();
+    }));
+  }
+  return Status::OK();
+}
+
+bool VectorIndexesUpdater::AppliesToRow(Slice key, HybridTime write_ht) const {
+  if (!indexes_) {
+    return false;
+  }
+  for (size_t i = 0; i != indexes_->size(); ++i) {
+    const auto& vector_index = *(*indexes_)[i];
+    if (ApplyToVectorIndex(i) && vector_index.IsIndexedTableKey(key) &&
+        IntentApplyShouldUpdateVectorIndex(vector_index, write_ht)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 Status VectorIndexesUpdater::Complete() {
   if (!indexes_) {
     return Status::OK();
   }
   for (size_t i = 0; i != batches_.size(); ++i) {
-    if (!batches_[i].empty()) {
+    // Bootstrap replays an op into the index until the index flushes it, and decodes its rows with
+    // their schema packings. So insert even when all vectors are NULL: the frontiers keep the
+    // schema versions, and so the packings.
+    auto& batch = batches_[i];
+    if (batch.insert_batch) {
       InsertOptions options = {
         .frontiers = &frontiers_,
         .reservation_mode = rocksdb::Cache::ReservationMode::kAlways,
+        .chunk_holds = &chunk_holds_,
+        .deletions = batch.deletions,
+        .source_write_times = xcluster_target_,
       };
-      RETURN_NOT_OK((*indexes_)[i]->Insert(batches_[i], options));
+      RETURN_NOT_OK((*indexes_)[i]->Insert(std::move(*batch.insert_batch), options));
+      batch = IndexBatch();
     }
   }
   return Status::OK();
+}
+
+DocVectorIndexInsertBatch& VectorIndexesUpdater::Batch(size_t index) {
+  auto& batch = batches_[index].insert_batch;
+  if (!batch) {
+    batch = (*indexes_)[index]->CreateInsertBatch();
+  }
+  return *batch;
 }
 
 } // namespace yb::docdb

@@ -60,9 +60,6 @@ extern int	yb_ash_sample_size;
 typedef bool (*YbAshTrackNestedQueries) (void);
 extern YbAshTrackNestedQueries yb_ash_track_nested_queries;
 
-extern Size YbAshShmemSize(void);
-extern void YbAshShmemInit(void);
-
 extern void YbAshRegister(void);
 extern void YbAshMain(Datum main_arg);
 
@@ -73,7 +70,7 @@ extern bool YbAshShouldIgnoreWaitEvent(uint32 wait_event_info);
 extern void YbAshMaybeIncludeSample(PGPROC *proc, int num_procs,
 									TimestampTz sample_time,
 									int *samples_considered);
-extern void YbAshStoreSample(PGPROC *proc, int num_procs,
+extern void YbAshStoreSample(PGPROC *proc, const YbcWaitEventInfo *info,
 							 TimestampTz sample_time,
 							 int index);
 extern void YbAshFillSampleWeight(int samples_considered);

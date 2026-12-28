@@ -133,7 +133,9 @@ var editYSQLUniverseCmd = &cobra.Command{
 
 		req := ybaclient.ConfigureYSQLFormData{}
 
-		userIntent := clusters[0].GetUserIntent()
+		primaryCluster, _ := universeutil.MustFindPrimaryCluster(
+			clusters, universeName, universeUUID)
+		userIntent := primaryCluster.GetUserIntent()
 
 		ysql, err := cmd.Flags().GetString("ysql")
 		if err != nil {
@@ -297,10 +299,10 @@ func init() {
 	// 		"  \"--connection-pooling-gflags "+
 	// 		"\"connection-pooling-gflag-key-1: value-1\nconnection-pooling-gflag-key-2"+
 	// 		": value-2\nconnection-pooling-gflag-key-3: value-3\".")
-	editYSQLUniverseCmd.Flags().Int("ysql-server-http-port", 13000,
+	editYSQLUniverseCmd.Flags().Int32("ysql-server-http-port", 13000,
 		"[Optional] YSQL Server HTTP Port.")
-	editYSQLUniverseCmd.Flags().Int("ysql-server-rpc-port", 5433,
+	editYSQLUniverseCmd.Flags().Int32("ysql-server-rpc-port", 5433,
 		"[Optional] YSQL Server RPC Port.")
-	editYSQLUniverseCmd.Flags().Int("internal-ysql-server-rpc-port", 6433,
+	editYSQLUniverseCmd.Flags().Int32("internal-ysql-server-rpc-port", 6433,
 		"[Optional] Internal YSQL Server RPC Port used when connection pooling is enabled.")
 }

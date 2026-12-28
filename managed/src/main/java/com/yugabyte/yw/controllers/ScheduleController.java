@@ -269,9 +269,7 @@ public class ScheduleController extends AuthenticatedController {
             .forEach(
                 backup -> {
                   Date newExpiry =
-                      new DateTime(backup.getCreateTime())
-                          .plusMillis((int) params.timeBeforeDelete)
-                          .toDate();
+                      new DateTime(backup.getCreateTime()).plus(params.timeBeforeDelete).toDate();
                   backup.setExpiry(newExpiry);
                   backup.save();
                 });
@@ -394,7 +392,9 @@ public class ScheduleController extends AuthenticatedController {
     // Generate task params with modified schedule params
     BackupScheduleTaskParams taskParams =
         UniverseControllerRequestBinder.bindFormDataToUpgradeTaskParams(
-            request, BackupScheduleTaskParams.class, universe);
+            request, BackupScheduleTaskParams.class, universe.getUniverseUUID(), confGetter);
+    // Only the v2 create sets these; a v1 body must not.
+    taskParams.clearV2CreateParams();
     taskParams.setCustomerUUID(customerUUID);
     taskParams.setScheduleUUID(schedule.getScheduleUUID());
     taskParams.setScheduleParams(scheduleParams);

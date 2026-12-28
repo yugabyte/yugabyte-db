@@ -20,6 +20,7 @@
 namespace yb {
 
 std::unique_ptr<rocksdb::Env> NewRocksDBEncryptedEnv(
-    std::unique_ptr<encryption::HeaderManager> header_manager);
+    std::unique_ptr<encryption::HeaderManager> header_manager,
+    rocksdb::RocksDBFileFactory* file_factory = rocksdb::Env::DefaultFileFactory());
 
 } // namespace yb

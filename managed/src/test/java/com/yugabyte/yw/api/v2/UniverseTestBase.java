@@ -7,6 +7,7 @@ import static com.yugabyte.yw.common.TestHelper.createTempFile;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.emptyCollectionOf;
 import static org.hamcrest.Matchers.emptyString;
 import static org.hamcrest.Matchers.hasEntry;
@@ -14,6 +15,7 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -212,6 +214,10 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     return setupUniverse(universeCreateSpec, null);
   }
 
+  protected UUID setupGeoPartitionedUniverse(boolean multicloud) throws ApiException, IOException {
+    return setupUniverse(getUniverseCreateSpecV2Geo(multicloud), null);
+  }
+
   protected UUID setupUniverse(
       UniverseCreateSpec universeCreateSpec, Consumer<UniverseDefinitionTaskParams> paramsCallback)
       throws ApiException, IOException {
@@ -381,6 +387,103 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     return placementAZ;
   }
 
+  /**
+   * Creates a second provider that is a copy of the current one: same cloud type (so same cloud
+   * code), regions and zone codes. A multiprovider placement using both has the same
+   * cloud:region:zone twice, which the master rejects.
+   */
+  protected Provider createDuplicateProvider() {
+    Provider original = Provider.getOrBadRequest(providerUuid);
+    Provider duplicate =
+        newProvider(customer, original.getCloudCode(), original.getName() + "-duplicate");
+    for (Region region : Region.getByProvider(providerUuid)) {
+      Region regionCopy =
+          Region.create(duplicate, region.getCode(), region.getName(), "yb-image-1");
+      for (AvailabilityZone az : AvailabilityZone.getAZsForRegion(region.getUuid())) {
+        AvailabilityZone.createOrThrow(regionCopy, az.getCode(), az.getName(), az.getSubnet());
+      }
+    }
+    ImageBundleDetails imageDetails = new ImageBundleDetails();
+    imageDetails.setArch(Architecture.aarch64);
+    imageDetails.setGlobalYbImage("yb-image-global");
+    ImageBundle.create(duplicate, "centos-image-ami-duplicate", imageDetails, true);
+    return duplicate;
+  }
+
+  // A GCP provider with a default image bundle, not used by the universe.
+  protected Provider createUnplacedProvider() {
+    Provider provider = newProvider(customer, CloudType.gcp, "gcp-2");
+    Region region = Region.create(provider, "us-central1", "us-central1", "yb-image");
+    AvailabilityZone.createOrThrow(region, "gcp-az-1", "GCP AZ 1", "subnet-1");
+    ImageBundleDetails imageDetails = new ImageBundleDetails();
+    imageDetails.setArch(Architecture.aarch64);
+    imageDetails.setGlobalYbImage("yb-image-global");
+    ImageBundle.create(provider, "centos-image", imageDetails, true);
+    return provider;
+  }
+
+  // A spec added without node settings keeps them unset, with the root the intent's getters need.
+  protected static void assertNoNodeSettings(ProviderSpecification spec) {
+    assertThat(spec.getNodesSpecs(), notNullValue());
+    assertThat(spec.getNodesSpecs().getTserverSpecification(), nullValue());
+  }
+
+  protected ClusterPerProviderSpec perProviderSpecFor(
+      ClusterPerProviderSpec template, Provider provider) {
+    return new ClusterPerProviderSpec()
+        .provider(provider.getUuid())
+        .imageBundleUuid(ImageBundle.getAll(provider.getUuid()).get(0).getUuid())
+        .accessKeyCode(template.getAccessKeyCode())
+        .instanceTags(template.getInstanceTags())
+        .nodesSpecs(template.getNodesSpecs());
+  }
+
+  /**
+   * Geo partitions as in {@link #getUniverseCreateSpecV2Geo}, except that the second one is placed
+   * in the duplicate provider: in the same region as the first partition if {@code overlap} (so the
+   * zones are duplicated), otherwise in the next one.
+   */
+  protected List<ClusterPartitionSpec> geoPartitionsWithDuplicateProvider(
+      Provider duplicate, boolean overlap) {
+    List<ClusterPartitionSpec> partitions = new ArrayList<>();
+    for (int i = 0; i < 3; i++) {
+      UUID provider = i == 1 ? duplicate.getUuid() : providerUuid;
+      int regionIdx = i == 1 && overlap ? 0 : i;
+      int rf = i == 0 ? 5 : 3;
+      ClusterPartitionSpec partition = new ClusterPartitionSpec();
+      partition.setName("geo" + i);
+      partition.setDefaultPartition(i == 0);
+      partition.setTablespaceName("tablespace" + i);
+      partition.setReplicationFactor(rf);
+      partition.setPlacement(
+          new ClusterPlacementSpec()
+              .cloudList(List.of(placementFromProvider(provider, regionIdx, 5 + i, rf))));
+      partitions.add(partition);
+    }
+    return partitions;
+  }
+
+  /** A multiprovider create spec whose first and second geo partitions share cloud and zones. */
+  protected UniverseCreateSpec getUniverseCreateSpecV2DuplicateZones(Provider duplicate) {
+    UniverseCreateSpec universeCreateSpec = getUniverseCreateSpecV2Geo(true);
+    ClusterSpec clusterSpec = universeCreateSpec.getSpec().getClusters().get(0);
+    clusterSpec.addProviderSpecsItem(
+        perProviderSpecFor(clusterSpec.getProviderSpecs().get(0), duplicate));
+    clusterSpec.setPartitionsSpec(geoPartitionsWithDuplicateProvider(duplicate, true));
+    return universeCreateSpec;
+  }
+
+  protected void assertDuplicateZoneRejected(ApiException e) {
+    assertEquals(400, e.getCode());
+    Region region = Region.getByProvider(providerUuid).get(0);
+    assertThat(e.getResponseBody(), containsString("Found duplicate zone: "));
+    assertThat(
+        e.getResponseBody(),
+        containsString(
+            String.format(
+                "in region %s in cloud %s", region.getCode(), region.getProvider().getCode())));
+  }
+
   // Place nodes evenly across zones of first region
   protected PlacementCloud placementFromProvider(int numNodesToPlace, int rfTotal) {
     return placementFromProvider(0, numNodesToPlace, rfTotal);
@@ -388,6 +491,11 @@ public class UniverseTestBase extends UniverseControllerTestBase {
 
   // Place nodes evenly across zones of regionIdx region
   protected PlacementCloud placementFromProvider(int regionIdx, int numNodesToPlace, int rfTotal) {
+    return placementFromProvider(providerUuid, regionIdx, numNodesToPlace, rfTotal);
+  }
+
+  protected PlacementCloud placementFromProvider(
+      UUID providerUuid, int regionIdx, int numNodesToPlace, int rfTotal) {
     Provider provider = Provider.get(customer.getUuid(), providerUuid);
     PlacementCloud placementCloud =
         new PlacementCloud().uuid(providerUuid).code(provider.getCode());
@@ -499,9 +607,10 @@ public class UniverseTestBase extends UniverseControllerTestBase {
           .provider(providerUuid)
           .imageBundleUuid(ImageBundle.getAll(providerUuid).get(0).getUuid())
           .accessKeyCode(ApiUtils.DEFAULT_ACCESS_KEY_CODE)
-          .networkingSpec(clusterNetworkingSpec)
           .instanceTags(Map.of("itag1", "ival1", "itag2", "ival2"));
       primaryClusterSpec.addProviderSpecsItem(perProviderSpec);
+      // The proxy of a multicloud cluster comes from the per-provider node specs.
+      primaryClusterSpec.setNetworkingSpec(clusterNetworkingSpec);
     } else {
       ClusterProviderSpec providerSpec = new ClusterProviderSpec();
       providerSpec.setProvider(providerUuid);
@@ -702,14 +811,39 @@ public class UniverseTestBase extends UniverseControllerTestBase {
   }
 
   private void validateUniverseEditNetworkingSpec(
-      UniverseNetworkingSpec v2EditNetworking, UniverseDefinitionTaskParams v1EditParams) {
+      UniverseNetworkingSpec v2EditNetworking,
+      UniverseDefinitionTaskParams v1EditParams,
+      UniverseNetworkingSpec currentNetworking) {
     if (v2EditNetworking.getCommunicationPorts() != null) {
       validateCommunicationPorts(
           v2EditNetworking.getCommunicationPorts(),
           v1EditParams.communicationPorts,
           Universe.getOrBadRequest(universeUuid).getUniverseDetails().communicationPorts);
     }
-    validateUniverseNetworkingUserIntentFlags(v2EditNetworking, v1EditParams);
+    UserIntent primaryUserIntent = v1EditParams.getPrimaryCluster().userIntent;
+    assertEditFlagUnchangedWhenOmitted(
+        v2EditNetworking.getAssignPublicIp(),
+        primaryUserIntent.assignPublicIP,
+        currentNetworking == null ? null : currentNetworking.getAssignPublicIp());
+    assertEditFlagUnchangedWhenOmitted(
+        v2EditNetworking.getAssignStaticPublicIp(),
+        primaryUserIntent.assignStaticPublicIP,
+        currentNetworking == null ? null : currentNetworking.getAssignStaticPublicIp());
+    assertEditFlagUnchangedWhenOmitted(
+        v2EditNetworking.getEnableIpv6(),
+        primaryUserIntent.enableIPV6,
+        currentNetworking == null ? null : currentNetworking.getEnableIpv6());
+  }
+
+  private void assertEditFlagUnchangedWhenOmitted(
+      Boolean requested, boolean mapped, Boolean current) {
+    if (requested == null) {
+      if (current != null) {
+        assertThat(mapped, is(current));
+      }
+    } else {
+      assertThat(requested, is(mapped));
+    }
   }
 
   private void validateCommunicationPorts(
@@ -879,6 +1013,8 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     if (!CollectionUtils.isEmpty(v2Cluster.getProviderSpecs())) {
       validateProviderSpecs(
           v2Cluster.getProviderSpecs(), dbCluster.userIntent.providerSpecifications);
+      validateLoadBalancerSettings(
+          v2Cluster.getNetworkingSpec(), dbCluster, v2PrimaryCluster.getNetworkingSpec());
     } else {
       validateClusterNodeSpec(
           v2Cluster.getNodeSpec(), dbCluster.userIntent, v2PrimaryCluster.getNodeSpec());
@@ -1161,12 +1297,22 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     if (v2NetworkingSpec == null) {
       v2NetworkingSpec = v2PrimaryNetworkingSpec;
     }
+    validateLoadBalancerSettings(v2NetworkingSpec, dbCluster, v2PrimaryNetworkingSpec);
+    validateProxyConfig(v2NetworkingSpec.getProxyConfig(), dbCluster.userIntent.getProxyConfig());
+    // TODO: validate tserver/master and az level properties when user intent overrides are used
+  }
+
+  private void validateLoadBalancerSettings(
+      ClusterNetworkingSpec v2NetworkingSpec,
+      Cluster dbCluster,
+      ClusterNetworkingSpec v2PrimaryNetworkingSpec) {
+    if (v2NetworkingSpec == null) {
+      v2NetworkingSpec = v2PrimaryNetworkingSpec;
+    }
     assertThat(
         v2NetworkingSpec.getEnableExposingService().getValue(),
         is(dbCluster.userIntent.enableExposingService.name()));
     assertThat(v2NetworkingSpec.getEnableLb(), is(dbCluster.userIntent.enableLB));
-    validateProxyConfig(v2NetworkingSpec.getProxyConfig(), dbCluster.userIntent.getProxyConfig());
-    // TODO: validate tserver/master and az level properties when user intent overrides are used
   }
 
   private void validateProxyConfig(NodeProxyConfig v2ProxyConfig, ProxyConfig dbProxyConfig) {
@@ -1542,7 +1688,11 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     Context context = new Context(mockRuntimeConfig, dbUniverse);
     com.yugabyte.yw.cloud.UniverseResourceDetails v1UniverseResourceDetails =
         com.yugabyte.yw.cloud.UniverseResourceDetails.create(
-            dbUniverse.getUniverseDetails(), context);
+            Optional.empty(),
+            dbUniverse.getNodes(),
+            dbUniverse.getUniverseDetails(),
+            context,
+            true);
     validateUniverseInfoResources(v2UnivInfo.getResources(), v1UniverseResourceDetails);
     assertThat(
         v2UnivInfo.getSoftwareUpgradeState().getValue(), is(dbUniv.softwareUpgradeState.name()));
@@ -1806,14 +1956,23 @@ public class UniverseTestBase extends UniverseControllerTestBase {
           universeEditSpec.getExpectedUniverseVersion(), is(v1EditParams.expectedUniverseVersion));
     }
     if (universeEditSpec.getNetworkingSpec() != null) {
-      validateUniverseEditNetworkingSpec(universeEditSpec.getNetworkingSpec(), v1EditParams);
+      validateUniverseEditNetworkingSpec(
+          universeEditSpec.getNetworkingSpec(), v1EditParams, v2dbUniverseSpec.getNetworkingSpec());
     }
     validateClustersEditSpec(
         universeEditSpec.getClusters(), v1EditParams.clusters, v2dbUniverseSpec.getClusters());
-    if (universeEditSpec.getUniverseSettings() != null
-        && universeEditSpec.getUniverseSettings().getExpertMode() != null) {
-      assertThat(
-          getExpertMode(v1EditParams), is(universeEditSpec.getUniverseSettings().getExpertMode()));
+    if (universeEditSpec.getUniverseSettings() != null) {
+      if (universeEditSpec.getUniverseSettings().getExpertMode() != null) {
+        assertThat(
+            getExpertMode(v1EditParams),
+            is(universeEditSpec.getUniverseSettings().getExpertMode()));
+      } else {
+        Boolean currentExpert =
+            v2dbUniverseSpec.getUniverseSettings() == null
+                ? null
+                : v2dbUniverseSpec.getUniverseSettings().getExpertMode();
+        assertThat(getExpertMode(v1EditParams), is(currentExpert));
+      }
     }
   }
 

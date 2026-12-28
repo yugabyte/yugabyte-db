@@ -19,13 +19,13 @@ PYTHON_REQUIREMENTS_FILE=""
 
 # Generate the PEX file that supports multiple platforms and Python versions.
 # Currently targets manylinux_2_28 and Python versions listed in common.sh
-# (currently 3.10 through 3.13). macOS support might also be added in the future.
+# (currently 3.10 through 3.15). macOS support might also be added in the future.
 function generateMultiPlatformPex {
 
     echo "Generating the PEX file ... "
     # Executable command to generate the PEX file. Components:
     # -r Required Python dependencies (python3_requirements_frozen.txt)
-    # --python Required Python versions (currently 3.10, 3.11, 3.12, 3.13)
+    # --python Required Python versions (currently 3.10, 3.11, 3.12, 3.13, 3.14, 3.15)
     # --platform Required Linux Platforms (manyLinux2014, one for each Python version)
     # -D Data directories to bundle into the PEX (opscli)
     # --resolve-local-platforms flag (Ensure wheels built in the pex match platform specifications)
@@ -70,7 +70,10 @@ function repairPexWheels {
                 echo "Skipping non-platform wheel $whl"
             fi
     else
-        auditwheel repair --plat manylinux_2_28_x86_64 $whl --no-update-tags
+        # libpcre2-8 is only pulled in through libpq -> krb5 -> libselinux. Leave it out so
+        # the wheels use the host's copy instead of shipping the build image's old pcre2.
+        auditwheel repair --plat manylinux_2_28_x86_64 $whl --no-update-tags \
+            --exclude libpcre2-8.so.0
     fi
 done
 }

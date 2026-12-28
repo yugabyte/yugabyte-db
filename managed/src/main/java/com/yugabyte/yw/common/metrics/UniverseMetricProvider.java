@@ -14,15 +14,16 @@ import static com.yugabyte.yw.common.metrics.MetricService.buildMetricTemplate;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
+import com.yugabyte.yw.commissioner.tasks.subtasks.ConfigureNodeExporterTls;
 import com.yugabyte.yw.common.AccessKeyRotationUtil;
 import com.yugabyte.yw.common.AccessManager;
 import com.yugabyte.yw.common.ConfigHelper;
-import com.yugabyte.yw.common.ImageBundleUtil;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.ReleaseContainer;
 import com.yugabyte.yw.common.ReleaseManager;
@@ -33,6 +34,7 @@ import com.yugabyte.yw.common.kms.util.KeyProvider;
 import com.yugabyte.yw.common.kms.util.hashicorpvault.HashicorpVaultConfigParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
+import com.yugabyte.yw.metrics.MetricQueryHelper;
 import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AccessKeyId;
 import com.yugabyte.yw.models.Customer;
@@ -50,7 +52,9 @@ import com.yugabyte.yw.models.helpers.KnownAlertLabels;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
 import com.yugabyte.yw.models.helpers.TaskType;
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -71,8 +75,6 @@ public class UniverseMetricProvider implements MetricsProvider {
   @Inject MetricService metricService;
 
   @Inject AccessManager accessManager;
-
-  @Inject ImageBundleUtil imageBundleUtil;
 
   @Inject Environment environment;
 
@@ -96,23 +98,25 @@ public class UniverseMetricProvider implements MetricsProvider {
           PlatformMetrics.UNIVERSE_NODE_PROVISIONED_IOPS,
           PlatformMetrics.UNIVERSE_NODE_PROVISIONED_THROUGHPUT,
           PlatformMetrics.UNIVERSE_RELEASE_FILES_STATUS,
-          PlatformMetrics.UNIVERSE_ACTIVE_TASK_CODE);
+          PlatformMetrics.UNIVERSE_ACTIVE_TASK_CODE,
+          PlatformMetrics.UNIVERSE_MOUNT_POINT,
+          PlatformMetrics.CONTAINER_RESOURCE_REQUESTS_CPU_CORES,
+          PlatformMetrics.CONTAINER_RESOURCE_REQUESTS_MEMORY_BYTES,
+          PlatformMetrics.CONTAINER_RESOURCE_LIMITS_MEMORY_BYTES);
 
   @Override
   public List<MetricSaveGroup> getMetricGroups() throws Exception {
     List<MetricSaveGroup> metricSaveGroups = new ArrayList<>();
     Map<UUID, KmsHistory> activeEncryptionKeys =
-        KmsHistory.getAllActiveHistory(TargetType.UNIVERSE_KEY).stream()
+        KmsHistory.getAllActiveHistoryWithoutEncryptionContext(TargetType.UNIVERSE_KEY).stream()
             .collect(Collectors.toMap(key -> key.getUuid().targetUuid, Function.identity()));
     Map<UUID, KmsConfig> kmsConfigMap =
-        KmsConfig.listAllKMSConfigs().stream()
+        KmsConfig.listAllKMSConfigsWithoutAuthConfig().stream()
             .collect(Collectors.toMap(config -> config.getConfigUUID(), Function.identity()));
     Map<AccessKeyId, AccessKey> allAccessKeys = accessKeyRotationUtil.createAllAccessKeysMap();
     boolean vmOsPatchingEnabled = confGetter.getGlobalConf(GlobalConfKeys.enableVMOSPatching);
-    Map<UUID, ImageBundle> imageBundleMap = null;
-    if (vmOsPatchingEnabled) {
-      imageBundleMap = imageBundleUtil.collectUniversesImageBundles();
-    }
+    // Image bundles of the universes seen so far, fetched once per run. Null for a missing one.
+    Map<UUID, ImageBundle> imageBundleMap = new HashMap<>();
 
     String ybaVersion = ConfigHelper.getCurrentVersion(environment);
     Map<String, ReleaseContainer> releaseContainers =
@@ -165,6 +169,26 @@ public class UniverseMetricProvider implements MetricsProvider {
                   PlatformMetrics.UNIVERSE_IS_SYSTEMD,
                   statusValue(
                       universe.getUniverseDetails().getPrimaryCluster().userIntent.useSystemd)));
+          // The node_exporter TLS alert fires where HTTPS is allowed but the exporters serve HTTP.
+          universeGroup.metric(
+              createUniverseMetric(
+                  customer,
+                  universe,
+                  PlatformMetrics.UNIVERSE_NODE_EXPORTER_HTTPS_ALLOWED,
+                  statusValue(
+                      universe
+                              .getUniverseDetails()
+                              .getPrimaryCluster()
+                              .userIntent
+                              .enableNodeToNodeEncrypt
+                          && ConfigureNodeExporterTls.isNodeExporterTlsAllowed(
+                              confGetter, customer, universe))));
+          universeGroup.metric(
+              createUniverseMetric(
+                  customer,
+                  universe,
+                  PlatformMetrics.UNIVERSE_NODE_EXPORTER_HTTPS,
+                  statusValue(universe.isNodeExporterHttps())));
           Double encryptionKeyExpiryDays =
               getEncryptionKeyExpiryDays(
                   activeEncryptionKeys.get(universe.getUniverseUUID()), kmsConfigMap);
@@ -223,8 +247,12 @@ public class UniverseMetricProvider implements MetricsProvider {
             if (userIntent != null) {
               int universeOSUpdateRequired = 0;
               for (UUID imageBundleUUID : userIntent.getAllImageBundles()) {
-                if (imageBundleMap != null && imageBundleMap.containsKey(imageBundleUUID)) {
-                  ImageBundle bundle = ImageBundle.get(imageBundleUUID);
+                if (imageBundleUUID != null) {
+                  // Also remember missing bundles (null), so they are not queried again.
+                  if (!imageBundleMap.containsKey(imageBundleUUID)) {
+                    imageBundleMap.put(imageBundleUUID, ImageBundle.get(imageBundleUUID));
+                  }
+                  ImageBundle bundle = imageBundleMap.get(imageBundleUUID);
                   if (bundle != null
                       && bundle.getMetadata() != null
                       && bundle.getMetadata().getType() != null
@@ -254,17 +282,13 @@ public class UniverseMetricProvider implements MetricsProvider {
                     PlatformMetrics.UNIVERSE_RELEASE_FILES_STATUS,
                     universeFilepathMetric));
           }
+          universeGroup.metrics(mountPointMetrics(customer, universe));
           if (universe.getUniverseDetails().nodeDetailsSet != null) {
             UserIntent primaryUserIntent =
                 universe.getUniverseDetails().getPrimaryCluster().userIntent;
             boolean isK8SUniverse = Util.isKubernetesBasedUniverse(universe);
             Map<UUID, Map<String, Object>> finalUniverseOverridesAZMap =
-                isK8SUniverse
-                    ? KubernetesUtil.getFinalOverrides(
-                        universe.getUniverseDetails().getPrimaryCluster(),
-                        primaryUserIntent.universeOverrides,
-                        primaryUserIntent.azOverrides)
-                    : null;
+                isK8SUniverse ? getFinalOverridesForAllZones(universe, primaryUserIntent) : null;
             for (NodeDetails nodeDetails : universe.getUniverseDetails().nodeDetailsSet) {
               if (nodeDetails.cloudInfo == null || nodeDetails.cloudInfo.private_ip == null) {
                 // Node IP is missing - node is being created
@@ -414,6 +438,28 @@ public class UniverseMetricProvider implements MetricsProvider {
                             PlatformMetrics.CONTAINER_RESOURCE_REQUESTS_CPU_CORES,
                             nodeDetails,
                             cpuCoreCount));
+                    universeGroup.metric(
+                        createContainerMetric(
+                            customer,
+                            universe,
+                            PlatformMetrics.CONTAINER_RESOURCE_REQUESTS_MEMORY_BYTES,
+                            nodeDetails,
+                            KubernetesUtil.getMemoryBytesForUniverseForServer(
+                                cluster.userIntent,
+                                finalUniverseOverridesAZMap,
+                                nodeDetails,
+                                false)));
+                    universeGroup.metric(
+                        createContainerMetric(
+                            customer,
+                            universe,
+                            PlatformMetrics.CONTAINER_RESOURCE_LIMITS_MEMORY_BYTES,
+                            nodeDetails,
+                            KubernetesUtil.getMemoryBytesForUniverseForServer(
+                                cluster.userIntent,
+                                finalUniverseOverridesAZMap,
+                                nodeDetails,
+                                true)));
                   }
                 }
               }
@@ -438,6 +484,20 @@ public class UniverseMetricProvider implements MetricsProvider {
       }
     }
     return metricSaveGroups;
+  }
+
+  // Applying the primary cluster's overrides to every cluster's zones, since read replica pods
+  // are deployed with them.
+  @VisibleForTesting
+  static Map<UUID, Map<String, Object>> getFinalOverridesForAllZones(
+      Universe universe, UserIntent primaryUserIntent) throws IOException {
+    Map<UUID, Map<String, Object>> result = new HashMap<>();
+    for (UniverseDefinitionTaskParams.Cluster cluster : universe.getUniverseDetails().clusters) {
+      result.putAll(
+          KubernetesUtil.getFinalOverrides(
+              cluster, primaryUserIntent.universeOverrides, primaryUserIntent.azOverrides));
+    }
+    return result;
   }
 
   private Metric createUniverseMetric(
@@ -476,6 +536,35 @@ public class UniverseMetricProvider implements MetricsProvider {
     return template;
   }
 
+  /**
+   * The mount points the universe's disk metrics are for, as the patterns YBA's own graphs filter
+   * on: {@code data} for the DB data disks, {@code other} for a provider's monitored mount roots.
+   */
+  @VisibleForTesting
+  List<Metric> mountPointMetrics(Customer customer, Universe universe) {
+    List<Metric> metrics = new ArrayList<>();
+    for (String dataMount : MetricQueryHelper.getDataMountPoints(universe).split("\\|")) {
+      metrics.add(mountPointMetric(customer, universe, dataMount, "data"));
+    }
+    String otherMounts = MetricQueryHelper.getOtherMountPoints(confGetter, universe);
+    // "#" is the placeholder YBA's graphs use when a provider monitors no other mount roots.
+    if (!"#".equals(otherMounts)) {
+      for (String otherMount : otherMounts.split("\\|")) {
+        if (StringUtils.isNotBlank(otherMount)) {
+          metrics.add(mountPointMetric(customer, universe, otherMount.trim(), "other"));
+        }
+      }
+    }
+    return metrics;
+  }
+
+  private Metric mountPointMetric(
+      Customer customer, Universe universe, String mountPoint, String mountType) {
+    return createUniverseMetric(customer, universe, PlatformMetrics.UNIVERSE_MOUNT_POINT, STATUS_OK)
+        .setKeyLabel("mountpoint", mountPoint)
+        .setKeyLabel("mount_type", mountType);
+  }
+
   // Create k8s node metric.
   private Metric createContainerMetric(
       Customer customer,
@@ -496,7 +585,8 @@ public class UniverseMetricProvider implements MetricsProvider {
         .setValue(value);
   }
 
-  private Double getEncryptionKeyExpiryDays(KmsHistory activeKey, Map<UUID, KmsConfig> configMap) {
+  @VisibleForTesting
+  static Double getEncryptionKeyExpiryDays(KmsHistory activeKey, Map<UUID, KmsConfig> configMap) {
     if (activeKey == null) {
       return null;
     }
@@ -512,7 +602,11 @@ public class UniverseMetricProvider implements MetricsProvider {
       // For now only Hashicorp config expires.
       return null;
     }
-    ObjectNode credentials = kmsConfig.getAuthConfig();
+    // The config map is loaded without auth configs, so load this one's explicitly.
+    ObjectNode credentials = KmsConfig.getKMSAuthObj(kmsConfig.getConfigUUID());
+    if (credentials == null) {
+      return null;
+    }
     JsonNode keyTtlNode = credentials.get(HashicorpVaultConfigParams.HC_VAULT_TTL);
     if (keyTtlNode == null || keyTtlNode.asLong() == 0) {
       return null;

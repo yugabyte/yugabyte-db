@@ -170,7 +170,7 @@ SELECT k1, k2, k3, length(v) FROM t1m t WHERE k1 >= 1000 ORDER BY k3;
 --
 
 EXPLAIN (COSTS off, SUMMARY off)
-SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k1 BETWEEN 5000-(200/2 - 1) AND 5000+(200/2);
+SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k1 BETWEEN 5000-(700/2 - 1) AND 5000+(700/2);
 
 EXPLAIN (COSTS off, SUMMARY off)
 SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k2 BETWEEN 5000-(500/2 - 1) AND 5000+(500/2);
@@ -193,6 +193,62 @@ SELECT id, k1, k2, k3, length(v) FROM t1m t ORDER BY id;
 -- the matching row count must stay moderate to keep the gather cost low.
 EXPLAIN (COSTS off, SUMMARY off)
 SELECT k1, k2, k3 FROM t1m t WHERE k3 BETWEEN 5000-(400/2 - 1) AND 5000+(400/2);
+
+
+--
+-- Should not choose a PARALLEL index scan when the rows it reads are in
+-- fewer parallel ranges than it has executors, because an executor left
+-- without a range reads nothing (#37392).
+--
+
+-- 200 values of the first index column are in one or two ranges: SERIAL
+-- index scan.
+EXPLAIN (COSTS off, SUMMARY off)
+SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k1 BETWEEN 5000-(200/2 - 1) AND 5000+(200/2);
+
+-- The planner estimates one range for the 100 adjacent values of this IN
+-- list on the first index column: SERIAL index scan.  The next query has the
+-- other case of an IN list.
+EXPLAIN (COSTS off, SUMMARY off)
+SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k1 IN (
+    5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010,
+    5011, 5012, 5013, 5014, 5015, 5016, 5017, 5018, 5019, 5020,
+    5021, 5022, 5023, 5024, 5025, 5026, 5027, 5028, 5029, 5030,
+    5031, 5032, 5033, 5034, 5035, 5036, 5037, 5038, 5039, 5040,
+    5041, 5042, 5043, 5044, 5045, 5046, 5047, 5048, 5049, 5050,
+    5051, 5052, 5053, 5054, 5055, 5056, 5057, 5058, 5059, 5060,
+    5061, 5062, 5063, 5064, 5065, 5066, 5067, 5068, 5069, 5070,
+    5071, 5072, 5073, 5074, 5075, 5076, 5077, 5078, 5079, 5080,
+    5081, 5082, 5083, 5084, 5085, 5086, 5087, 5088, 5089, 5090,
+    5091, 5092, 5093, 5094, 5095, 5096, 5097, 5098, 5099, 5100);
+
+-- The 100 values of this IN list are spread over every range of the index,
+-- so this one stays a PARALLEL index scan.
+EXPLAIN (COSTS off, SUMMARY off)
+SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k1 IN (
+    50, 150, 250, 350, 450, 550, 650, 750, 850, 950,
+    1050, 1150, 1250, 1350, 1450, 1550, 1650, 1750, 1850, 1950,
+    2050, 2150, 2250, 2350, 2450, 2550, 2650, 2750, 2850, 2950,
+    3050, 3150, 3250, 3350, 3450, 3550, 3650, 3750, 3850, 3950,
+    4050, 4150, 4250, 4350, 4450, 4550, 4650, 4750, 4850, 4950,
+    5050, 5150, 5250, 5350, 5450, 5550, 5650, 5750, 5850, 5950,
+    6050, 6150, 6250, 6350, 6450, 6550, 6650, 6750, 6850, 6950,
+    7050, 7150, 7250, 7350, 7450, 7550, 7650, 7750, 7850, 7950,
+    8050, 8150, 8250, 8350, 8450, 8550, 8650, 8750, 8850, 8950,
+    9050, 9150, 9250, 9350, 9450, 9550, 9650, 9750, 9850, 9950);
+
+-- With yb_parallel_range_size set to 16MB, 1000 values of the first index
+-- column are in one range of the index, and the table has many ranges:
+-- PARALLEL seq scan.
+/*+ Set(yb_parallel_range_size 16MB) */
+EXPLAIN (COSTS off, SUMMARY off)
+SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k1 BETWEEN 5000-(1000/2 - 1) AND 5000+(1000/2);
+
+-- The rows that match a condition on the second index column are in every
+-- range of the index, so this one stays a PARALLEL index scan.
+/*+ Set(yb_parallel_range_size 16MB) */
+EXPLAIN (COSTS off, SUMMARY off)
+SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k2 BETWEEN 5000-(1000/2 - 1) AND 5000+(1000/2);
 
 
 --
@@ -253,32 +309,103 @@ SELECT 0 FROM t1m t;
 
 
 --
--- Should choose SERIAL batched nested loop join.  A parallel BNL divides
--- the outer row estimate, and with it the inner batch count, by the
--- parallel divisor (#32653); at this size that win does not pay for
--- parallel_setup_cost, which #33413 calibrated against the division.
+-- Should choose SERIAL batched nested loop join with the default
+-- parallel_setup_cost, and PARALLEL with the old default of 1700.  The same
+-- query runs twice, once with each value.  A parallel BNL divides the outer
+-- row estimate, and with it the inner batch count, by the parallel divisor
+-- (#32653); at this size that win does not pay for the default
+-- parallel_setup_cost, which #33413 calibrated against the division, but it
+-- pays for the old one.  With yb_parallel_range_size set to 256kB the rows
+-- of the outer index scan are in three parallel ranges, one for each of the
+-- two workers and the leader.
+--
+
+-- Keep the self-join on the primary key from being eliminated.
+SET enable_self_join_elimination = off;
+
+-- With the default parallel_setup_cost: SERIAL.
+/*+ Set(yb_parallel_range_size 256kB) */
+EXPLAIN (COSTS off, SUMMARY off)
+SELECT a.id, b.k2 FROM t1m a JOIN t1m b ON b.id = a.id
+WHERE a.k1 BETWEEN 5000-(160/2-1) AND 5000+(160/2);
+
+-- The same query with the default from before #33413: PARALLEL.
+/*+
+  Set(yb_parallel_range_size 256kB)
+  Set(parallel_setup_cost 1700)
+*/
+EXPLAIN (COSTS off, SUMMARY off)
+SELECT a.id, b.k2 FROM t1m a JOIN t1m b ON b.id = a.id
+WHERE a.k1 BETWEEN 5000-(160/2-1) AND 5000+(160/2);
+
+
+--
+-- Should choose SERIAL plans under a small LIMIT.  A serial scan's first
+-- read request is trimmed to the pushed-down bound, so one small RPC
+-- satisfies the LIMIT, while parallel workers fetch whole parallel ranges
+-- with the fetch limits lifted regardless of any LIMIT
+-- (yb_scan_apply_next_parallel_range), each range costing far more than the
+-- whole serial plan (#33137: 438s parallel vs 2.3s serial for LIMIT 50
+-- OFFSET 100).
 --
 
 EXPLAIN (COSTS off, SUMMARY off)
-SELECT a.id, b.k2 FROM t1m a JOIN t1m b ON b.id = a.id
-WHERE a.k1 BETWEEN 5000-(160/2-1) AND 5000+(160/2);
+SELECT id, k1, k2, k3, length(v) FROM t1m t LIMIT 5000;
 
--- Undercharging the setup cost (the pre-#33413 default of 1700) flips it.
-/*+ Set(parallel_setup_cost 1700) */
+-- The PK provides the requested order: the pushed-down bound satisfies the
+-- query in one RPC; the parallel alternative is Gather Merge over full-range
+-- fetches.
 EXPLAIN (COSTS off, SUMMARY off)
-SELECT a.id, b.k2 FROM t1m a JOIN t1m b ON b.id = a.id
-WHERE a.k1 BETWEEN 5000-(160/2-1) AND 5000+(160/2);
+SELECT id, k1, k2, k3, length(v) FROM t1m t ORDER BY id LIMIT 100;
+
+-- Presorted index plus a storage filter, LIMIT+OFFSET needing a few rows:
+-- the pushed-down bound (count + offset) satisfies the query in one trimmed
+-- RPC.
+EXPLAIN (COSTS off, SUMMARY off)
+SELECT k1, k2, id FROM t1m t WHERE id <= 100000
+ORDER BY k1, k2, k3 OFFSET 100 LIMIT 50;
+
+-- DISTINCT resolved by a Unique over the index order passes the bound
+-- through to the scan (#32804).
+EXPLAIN (COSTS off, SUMMARY off)
+SELECT DISTINCT k1, k2, k3 FROM t1m t WHERE id % 499 = 232
+ORDER BY k1 LIMIT 10;
 
 
 --
 -- Should choose PARALLEL batched nested loop join: with twice the rows the
 -- divided batch work exceeds the setup cost.  Flips serial if the outer
--- row estimate loses its parallel-divisor division.
+-- row estimate loses its parallel-divisor division.  As in the pair above,
+-- yb_parallel_range_size is set to 256kB so that each of the two workers
+-- and the leader gets a parallel range of the outer index scan.  At the
+-- range size of this database the scan is two ranges, the leader and one
+-- worker share its work, and the planner chooses the serial join.
 --
 
+/*+ Set(yb_parallel_range_size 256kB) */
 EXPLAIN (COSTS off, SUMMARY off)
 SELECT a.id, b.k2 FROM t1m a JOIN t1m b ON b.id = a.id
 WHERE a.k1 BETWEEN 5000-(330/2-1) AND 5000+(330/2);
+
+RESET enable_self_join_elimination;
+
+
+--
+-- Should still choose PARALLEL plans when the LIMIT takes most of the table,
+-- or when the consumer needs rows past the pushed-down bound: the first-batch
+-- startup charge must not push scans that gain from parallelism to serial
+-- plans.
+--
+
+EXPLAIN (COSTS off, SUMMARY off)
+SELECT id, k1, k2, k3, length(v) FROM t1m t LIMIT 900000;
+
+-- An Incremental Sort reads past the bound to close its last group, and the
+-- scan's second request is default-sized; with the size-limited fetches
+-- here that request costs more than a parallel range per worker.
+EXPLAIN (COSTS off, SUMMARY off)
+SELECT k1, k2, id FROM t1m t WHERE id % 499 = 232
+ORDER BY k1, id OFFSET 100 LIMIT 50;
 
 
 --
@@ -305,6 +432,7 @@ BEGIN;
 
   SET LOCAL parallel_setup_cost = 0;
   SET LOCAL parallel_tuple_cost = 0;
+  SET LOCAL yb_parallel_setup_cost_per_relation = 0;
   SET LOCAL enable_bitmapscan = off;
 
   SELECT explain_filter_to_json('EXPLAIN (FORMAT json, SUMMARY off) SELECT * FROM t10k WHERE v LIKE ''Value_9'' ORDER BY k2 DESC') #> '{0, "Plan", "Total Cost"}';

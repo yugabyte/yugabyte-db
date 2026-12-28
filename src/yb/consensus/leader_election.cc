@@ -58,7 +58,6 @@ namespace yb {
 namespace consensus {
 
 using std::string;
-using strings::Substitute;
 
 ///////////////////////////////////////////////////
 // VoteCounter
@@ -95,7 +94,7 @@ Status VoteCounter::RegisterVote(const std::string& voter_uuid, ElectionVote vot
   // Sanity check to ensure we did not exceed the allowed number of voters.
   if (PREDICT_FALSE(yes_votes_ + no_votes_ == num_voters_)) {
     // More unique voters than allowed!
-    return STATUS(InvalidArgument, Substitute(
+    return STATUS(InvalidArgument, Format(
         "Vote from peer $0 would cause the number of votes to exceed the expected number of "
         "voters, which is $1. Votes already received from the following peers: {$2}",
         voter_uuid,
@@ -240,6 +239,8 @@ void LeaderElection::CheckForDecision() {
       LOG_WITH_PREFIX(INFO) << "Election decided. Result: candidate "
                 << ((decision == ElectionVote::kGranted) ? "won." : "lost.");
       result_.decision = decision;
+      result_.concurrent_election = decision == ElectionVote::kDenied && !result_.preelection &&
+                           already_voted_denials_ > 0 && other_denials_ == 0;
     }
     // Check whether to respond. This can happen as a result of either getting
     // a majority vote or of something invalidating the election, like
@@ -281,6 +282,7 @@ void LeaderElection::VoteResponseRpcCallback(const std::string& voter_uuid,
       LOG_WITH_PREFIX(WARNING) << "Tablet error from VoteRequest() call to peer "
                    << voter_uuid << ": "
                    << StatusFromPB(state->response.error().status()).ToString();
+      ++other_denials_;
       RecordVoteUnlocked(voter_uuid, ElectionVote::kDenied);
 
     // If the peer changed their IP address, we shouldn't count this vote since
@@ -288,6 +290,7 @@ void LeaderElection::VoteResponseRpcCallback(const std::string& voter_uuid,
     } else if (PREDICT_FALSE(voter_uuid != state->response.responder_uuid())) {
       LOG_WITH_PREFIX(DFATAL) << "Received vote response from peer we thought had UUID "
                   << voter_uuid << ", but its actual UUID is " << state->response.responder_uuid();
+      ++other_denials_;
       RecordVoteUnlocked(voter_uuid, ElectionVote::kDenied);
 
     // Node does not support preelection
@@ -332,9 +335,9 @@ void LeaderElection::HandleHigherTermUnlocked(const string& voter_uuid, const Vo
   DCHECK(lock_.is_locked());
   DCHECK_GT(state.response.responder_term(), consensus_term());
 
-  string msg = Substitute("Vote denied by peer $0 with higher term. Message: $1",
-                          state.response.responder_uuid(),
-                          StatusFromPB(state.response.consensus_error().status()).ToString());
+  string msg = Format("Vote denied by peer $0 with higher term. Message: $1",
+                      state.response.responder_uuid(),
+                      StatusFromPB(state.response.consensus_error().status()).ToString());
   LOG_WITH_PREFIX(WARNING) << msg;
 
   if (!result_.decided()) {
@@ -386,15 +389,21 @@ void LeaderElection::HandleVoteDeniedUnlocked(const string& voter_uuid, const Vo
 
   LOG_WITH_PREFIX(INFO) << "Vote denied by peer " << voter_uuid << ". Message: "
             << StatusFromPB(state.response.consensus_error().status()).ToString();
+  if (state.response.has_consensus_error() &&
+      state.response.consensus_error().code() == ConsensusErrorPB::ALREADY_VOTED) {
+    ++already_voted_denials_;
+  } else {
+    ++other_denials_;
+  }
   RecordVoteUnlocked(voter_uuid, ElectionVote::kDenied);
 }
 
 std::string LeaderElection::LogPrefix() const {
-  return Substitute("T $0 P $1 [CANDIDATE]: Term $2 $3election: ",
-                    request_.tablet_id(),
-                    request_.candidate_uuid(),
-                    request_.candidate_term(),
-                    (result_.preelection ? "pre-" : ""));
+  return Format("T $0 P $1 [CANDIDATE]: Term $2 $3election: ",
+                request_.tablet_id(),
+                request_.candidate_uuid(),
+                request_.candidate_term(),
+                (result_.preelection ? "pre-" : ""));
 }
 
 } // namespace consensus

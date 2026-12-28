@@ -12,6 +12,7 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.inject.StaticInjectorHolder;
 import com.yugabyte.yw.common.password.PasswordPolicyService;
@@ -26,6 +27,7 @@ import com.yugabyte.yw.models.XClusterConfig;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import javax.annotation.Nullable;
 import org.apache.commons.lang3.StringUtils;
@@ -60,8 +62,9 @@ public class ConfigureDBApiParams extends UpgradeTaskParams {
     Cluster primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
     UserIntent userIntent = primaryCluster.userIntent;
     CommunicationPorts universePorts = universe.getUniverseDetails().communicationPorts;
-    if (CommunicationPorts.hasDuplicatePorts(universePorts)) {
-      throw new PlatformServiceException(BAD_REQUEST, "All ports must be different.");
+    // Only on a port change, as on edit. The per-API port checks below still run.
+    if (!Objects.equals(communicationPorts, universePorts)) {
+      CommunicationPorts.validatePorts(communicationPorts);
     }
     boolean changeInYsql =
         (enableYSQL != userIntent.enableYSQL)
@@ -110,6 +113,17 @@ public class ConfigureDBApiParams extends UpgradeTaskParams {
           && !StringUtils.isEmpty(ysqlPassword)) {
         throw new PlatformServiceException(
             BAD_REQUEST, "Cannot set password while YSQL auth is disabled.");
+      } else if (isFirstTry
+          && enableYSQL
+          && userIntent.enableYSQLAuth
+          && !enableYSQLAuth
+          && (GFlagsUtil.hasYsqlHbaGFlags(universe.getUniverseDetails().clusters)
+              || !GFlagsUtil.getYsqlHbaHelmOverrides(
+                      userIntent.universeOverrides, userIntent.azOverrides)
+                  .isEmpty())) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            "Cannot disable YSQL auth while ysql_hba_conf_csv or ysql_hba_conf is set.");
       } else if (communicationPorts.ysqlServerHttpPort == communicationPorts.ysqlServerRpcPort
           || communicationPorts.ysqlServerRpcPort == communicationPorts.internalYsqlServerRpcPort
           || communicationPorts.internalYsqlServerRpcPort
@@ -160,7 +174,8 @@ public class ConfigureDBApiParams extends UpgradeTaskParams {
         throw new PlatformServiceException(
             BAD_REQUEST, "Cannot enable YCQL auth when API is disabled.");
       } else if ((communicationPorts.yqlServerHttpPort != universePorts.yqlServerHttpPort
-          || communicationPorts.yqlServerRpcPort != universePorts.yqlServerRpcPort)) {
+              || communicationPorts.yqlServerRpcPort != universePorts.yqlServerRpcPort)
+          && Util.isKubernetesBased(userIntent)) {
         throw new PlatformServiceException(
             BAD_REQUEST, "Cannot change YCQL ports on k8s universe.");
       } else if ((enableYCQLAuth != userIntent.enableYCQLAuth)

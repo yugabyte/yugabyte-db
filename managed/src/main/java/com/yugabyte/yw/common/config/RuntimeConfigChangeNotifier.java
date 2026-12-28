@@ -40,7 +40,10 @@ public class RuntimeConfigChangeNotifier {
       UseNewRbacAuthzListener useNewRbacAuthzListener,
       BootstrapRequiredRpcPoolMaxThreadListener bootstrapRequiredRpcPoolMaxThreadListener,
       CpuUsageIntervalListener cpuUsageIntervalListener,
-      MetricsScrapeIntervalStandbyListener metricsScrapeIntervalStandbyListener) {
+      MetricsScrapeIntervalStandbyListener metricsScrapeIntervalStandbyListener,
+      NodeExporterEnabledListener nodeExporterEnabledListener,
+      PaActiveTableMetricsListener paActiveTableMetricsListener,
+      PaAdvancedMetricsListener paAdvancedMetricsListener) {
     List<String> refreshableClients = AppConfigHelper.getRefreshableClients();
     for (String wsClientKey : refreshableClients) {
       addListener(new WSClientKeyListener(wsClientKey));
@@ -53,6 +56,9 @@ public class RuntimeConfigChangeNotifier {
     addListener(bootstrapRequiredRpcPoolMaxThreadListener);
     addListener(cpuUsageIntervalListener);
     addListener(metricsScrapeIntervalStandbyListener);
+    addListener(nodeExporterEnabledListener);
+    addListener(paActiveTableMetricsListener);
+    addListener(paAdvancedMetricsListener);
   }
 
   public void notifyListeners(UUID scopeUUID, String path) {

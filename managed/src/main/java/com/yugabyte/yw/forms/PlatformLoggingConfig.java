@@ -20,11 +20,38 @@ public class PlatformLoggingConfig {
   @Enumerated(EnumType.STRING)
   private Level level;
 
-  @Nullable private String rolloverPattern;
+  @ApiModelProperty(value = "Rollover pattern of the application log file.", required = false)
+  @Nullable
+  private String rolloverPattern;
 
+  @ApiModelProperty(value = "Number of rolled-over log files to keep.", required = false)
   @Nullable
   @Min(value = 0)
   private Integer maxHistory;
+
+  @ApiModelProperty(
+      value =
+          "WARNING: This is a preview API that could change. "
+              + "Maximum size of the active application log file before it is rolled over,"
+              + " for example \"1024MB\" or \"1GB\". Minimum 256MB.",
+      example = "1024MB",
+      required = false)
+  @YbaApi(visibility = YbaApiVisibility.PREVIEW, sinceYBAVersion = "2.31.0.0")
+  @Nullable
+  private String maxFileSize;
+
+  @ApiModelProperty(
+      value =
+          "WARNING: This is a preview API that could change. "
+              + "Total size of retained application log archives, for example \"20GB\". Archives"
+              + " are deleted oldest first once this is exceeded, so on a high volume node this"
+              + " binds before maxHistory and retains fewer days than maxHistory allows."
+              + " Minimum 5GB.",
+      example = "20GB",
+      required = false)
+  @YbaApi(visibility = YbaApiVisibility.PREVIEW, sinceYBAVersion = "2.31.0.0")
+  @Nullable
+  private String totalSizeCap;
 
   @ApiModelProperty(
       value =

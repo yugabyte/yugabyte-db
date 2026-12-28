@@ -19,6 +19,7 @@ import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.ConfigHelper.ConfigType;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.models.Audit;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Release;
 import com.yugabyte.yw.models.ReleaseArtifact;
@@ -86,6 +87,10 @@ public class ReleasesControllerTest extends FakeDBApplication {
     assertEquals("sha256:1234asdf", artifacts.get(0).getFormattedSha256());
     assertEquals(ReleaseArtifact.Platform.LINUX, artifacts.get(0).getPlatform());
     assertEquals(Architecture.x86_64, artifacts.get(0).getArchitecture());
+    List<Audit> audits = Audit.getAll(defaultCustomer.getUuid());
+    assertEquals(1, audits.size());
+    assertEquals(Audit.ActionType.Create, audits.get(0).getAction());
+    assertEquals(r1UUID.toString(), audits.get(0).getTargetID());
   }
 
   @Test
@@ -161,7 +166,7 @@ public class ReleasesControllerTest extends FakeDBApplication {
 
   @Test
   public void testListRelease() {
-    when(mockReleasesUtils.versionUniversesMap()).thenReturn(new HashMap<String, List<Universe>>());
+    when(mockReleasesUtils.versionUniverseSummaries()).thenReturn(new HashMap<>());
     Release r1 = Release.create("2.21.0.1", "STS");
     Release r2 = Release.create("2.22.0.2", "LTS");
     String url = String.format("/api/customers/%s/ybdb_release", defaultCustomer.getUuid());
@@ -190,7 +195,7 @@ public class ReleasesControllerTest extends FakeDBApplication {
 
   @Test
   public void testListX86Releases() {
-    when(mockReleasesUtils.versionUniversesMap()).thenReturn(new HashMap<String, List<Universe>>());
+    when(mockReleasesUtils.versionUniverseSummaries()).thenReturn(new HashMap<>());
     Release r1 = Release.create("2.21.0.1", "STS");
     Release r2 = Release.create("2.22.0.2", "LTS");
     ReleaseArtifact art1 =
@@ -249,7 +254,7 @@ public class ReleasesControllerTest extends FakeDBApplication {
 
   @Test
   public void testGetRelease() {
-    when(mockReleasesUtils.versionUniversesMap()).thenReturn(new HashMap<String, List<Universe>>());
+    when(mockReleasesUtils.versionUniverseSummaries()).thenReturn(new HashMap<>());
     Release r1 = Release.create("2.21.0.1", "STS");
     Release.create("2.22.0.2", "LTS");
     String url =
@@ -265,7 +270,7 @@ public class ReleasesControllerTest extends FakeDBApplication {
 
   @Test
   public void testGetReleaseWithArtifacts() {
-    when(mockReleasesUtils.versionUniversesMap()).thenReturn(new HashMap<String, List<Universe>>());
+    when(mockReleasesUtils.versionUniverseSummaries()).thenReturn(new HashMap<>());
     Release r1 = Release.create("2.21.0.1", "STS");
     ReleaseArtifact linuxArtifact =
         ReleaseArtifact.create(
@@ -328,6 +333,76 @@ public class ReleasesControllerTest extends FakeDBApplication {
     assertOk(result);
     Release found = Release.get(r1.getReleaseUUID());
     assertEquals(Release.ReleaseState.DISABLED, found.getState());
+    List<Audit> audits = Audit.getAll(defaultCustomer.getUuid());
+    assertEquals(1, audits.size());
+    assertEquals(Audit.ActionType.Update, audits.get(0).getAction());
+    assertEquals(r1.getReleaseUUID().toString(), audits.get(0).getTargetID());
+  }
+
+  @Test
+  public void testToggleInUseReleaseBetweenActiveAndDisabled() {
+    Release r1 = createInUseRelease();
+    String url = releaseUrl(r1);
+    // Same shape as the CLI's state update: each artifact named by platform and architecture only.
+    ObjectNode artifact = Json.newObject();
+    artifact.put("platform", ReleaseArtifact.Platform.LINUX.toString());
+    artifact.put("architecture", Architecture.x86_64.toString());
+    ObjectNode jsonBody = Json.newObject();
+    jsonBody.set("artifacts", Json.newArray().add(artifact));
+    jsonBody.put("state", "DISABLED");
+    assertOk(doPutRequest(url, jsonBody));
+    Release found = Release.get(r1.getReleaseUUID());
+    assertEquals(Release.ReleaseState.DISABLED, found.getState());
+    assertEquals(1, found.getArtifacts().size());
+    assertEquals("sha256", found.getArtifacts().get(0).getSha256());
+    assertEquals("url", found.getArtifacts().get(0).getPackageURL());
+
+    jsonBody.put("state", "ACTIVE");
+    assertOk(doPutRequest(url, jsonBody));
+    assertEquals(Release.ReleaseState.ACTIVE, Release.get(r1.getReleaseUUID()).getState());
+  }
+
+  @Test
+  public void testInUseReleaseRejectsOtherStateChanges() {
+    Release r1 = createInUseRelease();
+    String url = releaseUrl(r1);
+    for (String state : new String[] {"DELETED", "INCOMPLETE"}) {
+      ObjectNode jsonBody = Json.newObject();
+      jsonBody.put("state", state);
+      Result result = assertPlatformException(() -> doPutRequest(url, jsonBody));
+      assertBadRequest(result, "cannot change state of in-use release");
+      assertEquals(Release.ReleaseState.ACTIVE, Release.get(r1.getReleaseUUID()).getState());
+    }
+  }
+
+  @Test
+  public void testUpdateReleaseRejectsInvalidState() {
+    Release r1 = Release.create("2.21.0.1", "STS");
+    r1.addArtifact(
+        ReleaseArtifact.create(
+            "sha256", ReleaseArtifact.Platform.LINUX, Architecture.x86_64, "url"));
+    assertTrue(r1.getUniverses().isEmpty());
+    String url = releaseUrl(r1);
+    ObjectNode jsonBody = Json.newObject();
+    jsonBody.put("state", "INCOMPLETE");
+    Result result = assertPlatformException(() -> doPutRequest(url, jsonBody));
+    assertBadRequest(result, "Invalid release state: INCOMPLETE");
+    assertEquals(Release.ReleaseState.ACTIVE, Release.get(r1.getReleaseUUID()).getState());
+  }
+
+  @Test
+  public void testDisabledInUseReleaseRejectsDelete() {
+    Release r1 = createInUseRelease();
+    r1.saveState(Release.ReleaseState.DISABLED);
+    String url = releaseUrl(r1);
+    ObjectNode jsonBody = Json.newObject();
+    jsonBody.put("state", "DELETED");
+    Result result = assertPlatformException(() -> doPutRequest(url, jsonBody));
+    assertBadRequest(result, "cannot change state of in-use release");
+
+    result = assertPlatformException(() -> doDeleteRequest(url));
+    assertBadRequest(result, "cannot delete in-use release");
+    assertNotNull(Release.get(r1.getReleaseUUID()));
   }
 
   @Test
@@ -345,6 +420,36 @@ public class ReleasesControllerTest extends FakeDBApplication {
     assertBadRequest(result, null);
     Release found = Release.get(r1.getReleaseUUID());
     assertEquals(Release.ReleaseState.INCOMPLETE, found.getState());
+  }
+
+  @Test
+  public void testInvalidStateUpdate() {
+    Release r1 = Release.create("2.21.0.1", "STS");
+    String url =
+        String.format(
+            "/api/customers/%s/ybdb_release/%s",
+            defaultCustomer.getUuid(), r1.getReleaseUUID().toString());
+    ObjectNode jsonBody = Json.newObject();
+    jsonBody.put("state", "FOO");
+    Result result = assertPlatformException(() -> doPutRequest(url, jsonBody));
+    assertBadRequest(result, "invalid state 'FOO'");
+    assertEquals(r1.getState(), Release.get(r1.getReleaseUUID()).getState());
+  }
+
+  @Test
+  public void testLowerCaseStateUpdate() {
+    Release r1 = Release.create("2.21.0.1", "STS");
+    r1.addArtifact(
+        ReleaseArtifact.create(
+            "sha256", ReleaseArtifact.Platform.LINUX, Architecture.x86_64, "url"));
+    String url =
+        String.format(
+            "/api/customers/%s/ybdb_release/%s",
+            defaultCustomer.getUuid(), r1.getReleaseUUID().toString());
+    ObjectNode jsonBody = Json.newObject();
+    jsonBody.put("state", "disabled");
+    assertOk(doPutRequest(url, jsonBody));
+    assertEquals(Release.ReleaseState.DISABLED, Release.get(r1.getReleaseUUID()).getState());
   }
 
   @Test
@@ -563,6 +668,25 @@ public class ReleasesControllerTest extends FakeDBApplication {
     assertOk(result);
     assertNull(Release.get(r1.getReleaseUUID()));
     assertNull(ReleaseArtifact.get(ra1.getArtifactUUID()));
+  }
+
+  private Release createInUseRelease() {
+    Universe universe = ModelFactory.createUniverse(defaultCustomer.getId());
+    Release release =
+        Release.create(
+            universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion, "STS");
+    release.addArtifact(
+        ReleaseArtifact.create(
+            "sha256", ReleaseArtifact.Platform.LINUX, Architecture.x86_64, "url"));
+    assertEquals(Release.ReleaseState.ACTIVE, release.getState());
+    assertTrue(!release.getUniverses().isEmpty());
+    return release;
+  }
+
+  private String releaseUrl(Release release) {
+    return String.format(
+        "/api/customers/%s/ybdb_release/%s",
+        defaultCustomer.getUuid(), release.getReleaseUUID().toString());
   }
 
   private Result doPostRequest(String url, ObjectNode jsonBody) {

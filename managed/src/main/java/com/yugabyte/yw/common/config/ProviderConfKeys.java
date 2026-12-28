@@ -358,6 +358,17 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
           "Use spot instances instead of On-Demand during universe creation",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> removeStaleLaunchKeyOnVmImageUpgrade =
+      new ConfKeyInfo<>(
+          "yb.provider.vm_image_upgrade_remove_stale_launch_key",
+          ScopeType.PROVIDER,
+          "Remove stale launch key on VM image upgrade",
+          "After a VM image upgrade on AWS or Azure, remove the node's launch key from"
+              + " authorized_keys when it is no longer the universe's access key. The new root"
+              + " volume otherwise brings it back after an access key rotation.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+
   public static final ConfKeyInfo<String> remoteTmpDirectory =
       new ConfKeyInfo<>(
           "yb.filepaths.remoteTmpDirectory",
@@ -366,6 +377,15 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
           "A remote temporary directory should be used for performing operations on nodes within"
               + " the provider scope.",
           ConfDataType.StringType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> skipTmpDirGflagConsistencyCheck =
+      new ConfKeyInfo<>(
+          "yb.filepaths.skip_tmp_dir_gflag_consistency_check",
+          ScopeType.PROVIDER,
+          "Skip tmp_dir gflag consistency check",
+          "When true, skips the on-prem create-universe precheck that requires provider"
+              + " remoteTmpDirectory to match master/tserver tmp_dir gflags.",
+          ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Duration> operationStatusPollingInterval =
       new ConfKeyInfo<>(
@@ -478,6 +498,16 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
           "Enables geo-partitioning for universes created with this provider.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+
+  public static final ConfKeyInfo<Boolean> managedLoadBalancerEnabled =
+      new ConfKeyInfo<>(
+          "yb.universe.managed_load_balancer_enabled",
+          ScopeType.PROVIDER,
+          "Enable managed load balancers",
+          "Lets universes created with this provider ask YBA to create and manage a private load"
+              + " balancer. Preview.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
 
   public static final ConfKeyInfo<Boolean> ybcEnabledForProvider =
       new ConfKeyInfo<>(
@@ -627,6 +657,16 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
               + " purposes",
           ConfDataType.StringType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> allowYnpManagedProviderEdit =
+      new ConfKeyInfo<>(
+          "yb.provider.allow_ynp_managed_provider_edit",
+          ScopeType.PROVIDER,
+          "Allow Editing YNP Managed Provider",
+          "Allow users to change the configuration of an on-prem provider created by YNP. Use only"
+              + " as a workaround when YNP cannot apply a needed change, because changes made here"
+              + " are not applied to the nodes that are already provisioned.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Boolean> nodeAgentUseUniverseCertificatesOnInstall =
       new ConfKeyInfo<>(
           "yb.node_agent.use_universe_certificates_on_install",
@@ -635,6 +675,18 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
           "Use universe certificates in new node agent installation instead of the default"
               + " certificates. Existing node agents will not be affected until they are"
               + " reinstalled during tasks like OS Image Upgrade, Reprovisioning node etc",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> storeInstanceTypeDiskLimits =
+      new ConfKeyInfo<>(
+          "yb.provider.store_instance_type_disk_limits",
+          ScopeType.PROVIDER,
+          "Store Disk Limits of Instance Types",
+          "Store the baseline disk IOPS and throughput of each instance type. They are looked up"
+              + " when instance types are refreshed, and again on universe creation for types that"
+              + " have none. On AWS and Azure this makes extra cloud API calls, which can slow down"
+              + " refresh. On AWS a refresh fails if the lookup fails, turn this off to skip it. On"
+              + " universe creation they run in the background. GCP makes no API calls.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
 }

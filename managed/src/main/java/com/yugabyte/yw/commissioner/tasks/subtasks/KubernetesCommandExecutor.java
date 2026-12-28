@@ -29,7 +29,9 @@ import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.ProviderInitializer;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
@@ -37,6 +39,7 @@ import com.yugabyte.yw.common.certmgmt.CertConfigType;
 import com.yugabyte.yw.common.certmgmt.CertificateDetails;
 import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.certmgmt.EncryptionInTransitUtil;
+import com.yugabyte.yw.common.certmgmt.RpcClientCert;
 import com.yugabyte.yw.common.certmgmt.providers.CertificateProviderInterface;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
@@ -49,6 +52,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ExposingServiceState;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseTaskParams;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.InstanceType;
@@ -63,6 +67,7 @@ import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementAZ;
 import com.yugabyte.yw.models.helpers.UpgradeDetails;
 import com.yugabyte.yw.models.helpers.UpgradeDetails.YsqlMajorVersionUpgradeState;
+import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import com.yugabyte.yw.models.helpers.provider.region.WellKnownIssuerKind;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.Service;
@@ -82,12 +87,16 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.bouncycastle.asn1.x509.GeneralName;
 import org.yaml.snakeyaml.Yaml;
@@ -193,6 +202,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
   private final YbcManager ybcManager;
   private final OtelCollectorConfigGenerator otelCollectorConfigGenerator;
   private final PgDataOwnershipPostRenderer pgDataOwnershipPostRenderer;
+  private final AeonMetricsExport aeonMetricsExport;
 
   @Inject
   protected KubernetesCommandExecutor(
@@ -201,13 +211,15 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       FileHelperService fileHelperService,
       YbcManager ybcManager,
       OtelCollectorConfigGenerator otelCollectorConfigGenerator,
-      PgDataOwnershipPostRenderer pgDataOwnershipPostRenderer) {
+      PgDataOwnershipPostRenderer pgDataOwnershipPostRenderer,
+      AeonMetricsExport aeonMetricsExport) {
     super(baseTaskDependencies);
     this.kubernetesManagerFactory = kubernetesManagerFactory;
     this.fileHelperService = fileHelperService;
     this.ybcManager = ybcManager;
     this.otelCollectorConfigGenerator = otelCollectorConfigGenerator;
     this.pgDataOwnershipPostRenderer = pgDataOwnershipPostRenderer;
+    this.aeonMetricsExport = aeonMetricsExport;
   }
 
   static final Pattern nodeNamePattern = Pattern.compile(".*-n(\\d+)+");
@@ -217,6 +229,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
 
   public static class Params extends UniverseTaskParams {
     public UUID providerUUID;
+    // False makes helm install and upgrade return without waiting for every pod to be Ready.
+    public boolean waitForReady = true;
     public String universeName;
     // universe details from user task params used to generate helm overrides
     public UniverseDefinitionTaskParams universeDetails;
@@ -224,6 +238,10 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     public Map<String, String> universeConfig;
     public CommandType commandType;
     public String helmReleaseName;
+    // VOLUME_DELETE only: the releases whose storage is deleted, in place of helmReleaseName.
+    public Set<String> helmReleaseNames;
+    // VOLUME_DELETE only: a failed delete is logged and skipped.
+    public boolean isForceDelete;
     public String namespace;
     public boolean isReadOnlyCluster;
     public String ybSoftwareVersion = null;
@@ -269,6 +287,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     public String command = null;
     public String azCode = null;
     public String pvcName = null;
+    // VOLUME_DELETE_SHELL_MODE_MASTER: pods of serverType that keep their PVCs.
     public int newPlacementAzMasterCount = 0;
     public Map<ServerType, String> previousGflagsChecksumMap = new HashMap<>();
     public boolean usePreviousGflagsChecksum = false;
@@ -279,7 +298,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     // Telemetry export state to render into the otel collector overrides, populated via
     // KubernetesTaskBase.getDesiredTelemetryConfig: the persisted export_telemetry_config row for
     // regular helm flows, or the desired state while the export-telemetry configure task runs.
-    // When null (no persisted row yet), helm overrides fall back to the userIntent copies.
+    // When null (no persisted row yet), helm overrides render no telemetry export.
     public TelemetryConfig telemetryConfig = null;
     // Only set false for create universe case initially
     public boolean masterJoinExistingCluster = true;
@@ -316,6 +335,15 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       }
       return details;
     }
+  }
+
+  // A full move counts the new StatefulSet's masters. Read replicas never run masters.
+  static boolean releaseHasMasters(
+      boolean isReadOnlyCluster, int masterReplicas, FullMoveParams fullMoveParams) {
+    if (isReadOnlyCluster) {
+      return false;
+    }
+    return masterReplicas > 0 || (fullMoveParams != null && fullMoveParams.masterReplicas > 0);
   }
 
   public static class FullMoveParams {
@@ -413,20 +441,27 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     // TODO: add checks for the shell process handler return values.
     switch (taskParams().commandType) {
       case CREATE_NAMESPACE:
-        kubernetesManagerFactory.getManager().createNamespace(config, taskParams().namespace);
+        kubernetesManagerFactory
+            .getManager()
+            .createNamespace(config, taskParams().namespace, getHelmCommonLabels());
         break;
       case APPLY_SECRET:
         String pullSecret = this.getPullSecret();
         if (pullSecret != null) {
           kubernetesManagerFactory
               .getManager()
-              .applySecret(config, taskParams().namespace, pullSecret);
+              .applySecret(config, taskParams().namespace, pullSecret, getHelmCommonLabels());
         } else {
           log.debug("Pull secret is missing, skipping the pull secret creation.");
         }
         break;
       case HELM_INSTALL:
         overridesFile = this.generateHelmOverride();
+        if (!taskParams().waitForReady) {
+          log.info(
+              "Installing release {} without waiting for its pods to be Ready",
+              taskParams().helmReleaseName);
+        }
         kubernetesManagerFactory
             .getManager()
             .helmInstall(
@@ -436,7 +471,10 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                 taskParams().providerUUID,
                 taskParams().helmReleaseName,
                 taskParams().namespace,
-                overridesFile);
+                overridesFile,
+                null /* postRendererPath */,
+                taskParams().waitForReady);
+        recordAeonPipeline();
         break;
       case HELM_UPGRADE:
         handleHelmUpgradeAutoRecovery();
@@ -444,6 +482,11 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         // Only required for specific upgrade rollback task
         PgDataOwnershipPostRenderer.PostRenderer postRenderer =
             maybeCreatePgDataOwnershipPostRenderer(overridesFile);
+        if (!taskParams().waitForReady) {
+          log.info(
+              "Upgrading release {} without waiting for its pods to be Ready",
+              taskParams().helmReleaseName);
+        }
         try {
           kubernetesManagerFactory
               .getManager()
@@ -454,12 +497,14 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                   taskParams().helmReleaseName,
                   taskParams().namespace,
                   overridesFile,
-                  postRenderer != null ? postRenderer.getScriptPath() : null);
+                  postRenderer != null ? postRenderer.getScriptPath() : null,
+                  taskParams().waitForReady);
         } finally {
           if (postRenderer != null) {
             postRenderer.cleanup();
           }
         }
+        recordAeonPipeline();
         break;
       case UPDATE_NUM_NODES:
         int numNodes = this.getNumNodes();
@@ -484,10 +529,10 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
             .helmDelete(config, taskParams().helmReleaseName, taskParams().namespace);
         break;
       case VOLUME_DELETE_SHELL_MODE_MASTER:
-        // We are deleting only master volumes for now,
-        // perhaps tserver volumes should also be deleted ?
+        // Deletes the PVCs no pod of the server type uses; master unless serverType is TSERVER.
         Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-        String appLabelValue = "yb-master";
+        String appLabelValue =
+            taskParams().serverType == ServerType.TSERVER ? "yb-tserver" : "yb-master";
         kubernetesManagerFactory
             .getManager()
             .deleteUnusedPVCs(
@@ -496,12 +541,31 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                 taskParams().helmReleaseName,
                 appLabelValue,
                 universe.getUniverseDetails().useNewHelmNamingStyle,
-                taskParams().newPlacementAzMasterCount); // ReplicaCount to Assert.
+                taskParams().newPlacementAzMasterCount, // ReplicaCount to Assert.
+                confGetter.getConfForScope(universe, UniverseConfKeys.k8sMasterPvcGcReadyTimeout));
         break;
       case VOLUME_DELETE:
-        kubernetesManagerFactory
-            .getManager()
-            .deleteStorage(config, taskParams().helmReleaseName, taskParams().namespace);
+        try {
+          kubernetesManagerFactory
+              .getManager()
+              .deleteStorage(
+                  taskParams().getUniverseUUID(),
+                  config,
+                  CollectionUtils.isNotEmpty(taskParams().helmReleaseNames)
+                      ? taskParams().helmReleaseNames
+                      : Collections.singleton(taskParams().helmReleaseName),
+                  taskParams().namespace);
+        } catch (CancellationException e) {
+          throw e;
+        } catch (RuntimeException e) {
+          if (!taskParams().isForceDelete) {
+            throw e;
+          }
+          log.warn(
+              "Ignoring error deleting storage in namespace {} due to isForceDelete being set.",
+              taskParams().namespace,
+              e);
+        }
         break;
       case NAMESPACE_DELETE:
         kubernetesManagerFactory.getManager().deleteNamespace(config, taskParams().namespace);
@@ -830,6 +894,19 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     saveUniverseDetails(updater);
   }
 
+  // The labels for the namespace and pull secret. placementInfo holds every AZ that deploys into
+  // the namespace; subtasks queued before it was set have none, and get no labels.
+  private Map<String, String> getHelmCommonLabels() {
+    if (taskParams().placementInfo == null) {
+      return Collections.emptyMap();
+    }
+    Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
+    return KubernetesUtil.getHelmCommonLabels(
+        universe.getUniverseDetails().getPrimaryCluster().userIntent,
+        universe.getConfig(),
+        taskParams().placementInfo.azStream().map(az -> az.uuid).collect(Collectors.toList()));
+  }
+
   private String getPullSecret() {
     // Since the pull secret will always be the same across clusters,
     // it is always at the provider level.
@@ -876,6 +953,48 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
               .getCertChecksum(
                   taskParams().namespace, taskParams().helmReleaseName, taskParams().config);
     }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> getOrCreateMap(Map<String, Object> parent, String key) {
+    Object value = parent.get(key);
+    if (!(value instanceof Map)) {
+      value = new HashMap<String, Object>();
+      parent.put(key, value);
+    }
+    return (Map<String, Object>) value;
+  }
+
+  /**
+   * Records the Aeon ingest key and scrape interval the release now has, once helm has written it.
+   * The key is in the collector's Secret, whose file the pods' collectors reread, so it counts at
+   * once. The interval is in the collector config, which a pod only takes when it is restarted, so
+   * it counts once the release's pods are: on install, or at the last step of a rolling upgrade,
+   * which releases the tserver partition after the masters have rolled. A non-restart upgrade keeps
+   * the tserver partition at the pod count.
+   */
+  private void recordAeonPipeline() {
+    Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
+    Optional<AeonIntegration> integration = aeonMetricsExport.integration(universe);
+    UUID keyId =
+        integration.flatMap(AeonIntegration::currentKey).map(AeonIngestKey::getId).orElse(null);
+    Integer interval = integration.map(AeonIntegration::getMetricsScrapeIntervalSec).orElse(null);
+    boolean podsRestarted =
+        taskParams().commandType == CommandType.HELM_INSTALL || taskParams().tserverPartition == 0;
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+    if (Objects.equals(keyId, details.getAeonIngestKeyId())
+        && (!podsRestarted || Objects.equals(interval, details.getPaMetricsScrapeIntervalSec()))) {
+      return;
+    }
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          u.getUniverseDetails().setAeonIngestKeyId(keyId);
+          if (podsRestarted) {
+            u.getUniverseDetails().setPaMetricsScrapeIntervalSec(interval);
+          }
+        },
+        false);
   }
 
   private String generateHelmOverride() {
@@ -1018,6 +1137,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     if (taskParams().masterAddresses != null && !taskParams().masterAddresses.isEmpty()) {
       overrides.put("masterAddresses", taskParams().masterAddresses);
     }
+    int masterReplicas;
     if (isMultiAz) {
       // Don't want to use the AZ tag on minikube since there are no AZ tags
       if (!environment.isDev()) {
@@ -1025,8 +1145,10 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       }
       overrides.put("isMultiAz", true);
       if (taskParams().isReadOnlyCluster) {
+        masterReplicas = 0;
         overrides.put("replicas", ImmutableMap.of("tserver", numNodes, "master", 0));
       } else {
+        masterReplicas = replicationFactorZone;
         overrides.put(
             "replicas",
             ImmutableMap.of(
@@ -1039,12 +1161,13 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       }
     } else {
       if (taskParams().isReadOnlyCluster) {
+        masterReplicas = 0;
         overrides.put("replicas", ImmutableMap.of("tserver", numNodes, "master", 0));
       } else {
         // When full move is progress, the userIntent.replicationFactor will not reflect the
         // correct replication factor for master, so we need to use replicationFactorZone for
         // master replicas in that case.
-        int masterReplicas =
+        masterReplicas =
             taskParams().fullMoveParams != null ? replicationFactorZone : replicationFactor;
         overrides.put("replicas", ImmutableMap.of("tserver", numNodes, "master", masterReplicas));
       }
@@ -1090,42 +1213,48 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         masterLimit.put("memory", "1Gi");
       }
     } else {
-      // Use defaults in case we don't find anythihng,
-      if (userIntent.masterK8SNodeResourceSpec == null) {
-        log.warn(
-            "master k8s node resources (cpu/memory) passed as null for universe: "
-                + taskUniverseDetails.getUniverseUUID()
-                + " readcluster: "
-                + taskParams().isReadOnlyCluster
-                + " Using default values.");
-        userIntent.masterK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+      ProviderInitializer initializer =
+          Util.providerInitializerForExistingIntent(userIntent, provider.getUuid());
+      UserIntent.K8SNodeResourceSpec tserverK8SNodeResourceSpec =
+          userIntent.getTserverK8SNodeResourceSpec(provider.getUuid());
+      // A read replica runs no masters and has no master spec; with masterResource left empty
+      // no master resource override is passed to helm.
+      if (!taskParams().isReadOnlyCluster) {
+        UserIntent.K8SNodeResourceSpec masterK8SNodeResourceSpec =
+            userIntent.getMasterK8SNodeResourceSpec(provider.getUuid());
+        // Use defaults in case we don't find anythihng,
+        if (masterK8SNodeResourceSpec == null) {
+          log.warn(
+              "master k8s node resources (cpu/memory) passed as null for universe: "
+                  + taskUniverseDetails.getUniverseUUID()
+                  + " Using default values.");
+          masterK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+          initializer.setNodeResourceSpec(masterK8SNodeResourceSpec, ServerType.MASTER);
+        }
+        masterResource.put(
+            "memory", String.format("%.2f%s", masterK8SNodeResourceSpec.memoryGib, "Gi"));
+        masterResource.put("cpu", String.format("%.2f", masterK8SNodeResourceSpec.cpuCoreCount));
+        // We are keeping requests and limits same.
+        masterLimit.put(
+            "memory", String.format("%.2f%s", masterK8SNodeResourceSpec.memoryGib, "Gi"));
+        masterLimit.put("cpu", String.format("%.2f", masterK8SNodeResourceSpec.cpuCoreCount));
       }
-      if (userIntent.tserverK8SNodeResourceSpec == null) {
+      if (tserverK8SNodeResourceSpec == null) {
         log.warn(
             "tserver k8s node resources (cpu/memory) passed as null for universe: "
                 + taskUniverseDetails.getUniverseUUID()
                 + " readcluster: "
                 + taskParams().isReadOnlyCluster
                 + " Using default values.");
-        userIntent.tserverK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+        tserverK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+        initializer.setNodeResourceSpec(tserverK8SNodeResourceSpec, ServerType.TSERVER);
       }
-      masterResource.put(
-          "memory", String.format("%.2f%s", userIntent.masterK8SNodeResourceSpec.memoryGib, "Gi"));
-      masterResource.put(
-          "cpu", String.format("%.2f", userIntent.masterK8SNodeResourceSpec.cpuCoreCount));
       tserverResource.put(
-          "memory", String.format("%.2f%s", userIntent.tserverK8SNodeResourceSpec.memoryGib, "Gi"));
-      tserverResource.put(
-          "cpu", String.format("%.2f", userIntent.tserverK8SNodeResourceSpec.cpuCoreCount));
-      // We are keeping requests and limits same.
-      masterLimit.put(
-          "memory", String.format("%.2f%s", userIntent.masterK8SNodeResourceSpec.memoryGib, "Gi"));
-      masterLimit.put(
-          "cpu", String.format("%.2f", userIntent.masterK8SNodeResourceSpec.cpuCoreCount));
+          "memory", String.format("%.2f%s", tserverK8SNodeResourceSpec.memoryGib, "Gi"));
+      tserverResource.put("cpu", String.format("%.2f", tserverK8SNodeResourceSpec.cpuCoreCount));
       tserverLimit.put(
-          "memory", String.format("%.2f%s", userIntent.tserverK8SNodeResourceSpec.memoryGib, "Gi"));
-      tserverLimit.put(
-          "cpu", String.format("%.2f", userIntent.tserverK8SNodeResourceSpec.cpuCoreCount));
+          "memory", String.format("%.2f%s", tserverK8SNodeResourceSpec.memoryGib, "Gi"));
+      tserverLimit.put("cpu", String.format("%.2f", tserverK8SNodeResourceSpec.cpuCoreCount));
     }
 
     Map<String, Object> resourceOverrides = new HashMap();
@@ -1305,9 +1434,13 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     UUID placementUuid = cluster.uuid;
     UUID azUUID = azByCode != null ? azByCode.getUuid() : null;
     Map<String, Object> gflagOverrides = new HashMap<>();
+    boolean applyNewInstallGFlags = GFlagsUtil.areNewInstallGFlagsApplied(universeFromDB);
     // Go over master flags.
     Map<String, String> masterGFlags =
         GFlagsUtil.getGFlagsForAZ(azUUID, ServerType.MASTER, cluster, taskUniverseDetails.clusters);
+    if (applyNewInstallGFlags) {
+      GFlagsUtil.mergeNewInstallGFlags(masterGFlags, universeFromDB, ServerType.MASTER);
+    }
     if (universeFromDBParams.fipsEnabled) {
       masterGFlags.put(GFlagsUtil.OPENSSL_REQUIRE_FIPS, "true");
     }
@@ -1328,12 +1461,11 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
           XClusterConfigTaskBase.XCLUSTER_ROOT_CERTS_DIR_GFLAG,
           taskUniverseDetails.xClusterInfo.sourceRootCertDirPath);
     }
-    if (taskParams().masterJoinExistingCluster
-        && universeFromDB
-            .getConfig()
-            .getOrDefault(Universe.K8S_SET_MASTER_EXISTING_UNIVERSE_GFLAG, "false")
-            .equals("true")) {
+    if (taskParams().masterJoinExistingCluster) {
       masterGFlags.put(GFlagsUtil.MASTER_JOIN_EXISTING_UNIVERSE, "true");
+    }
+    if (primaryClusterIntent.useNodeToNodeClientCerts) {
+      masterGFlags.put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "true");
     }
     if (primaryClusterIntent.enableYSQL) {
       if (primaryClusterIntent.enableYSQLAuth) {
@@ -1346,7 +1478,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
            * https://docs.google.com/document/d/1SJzZJrAqc0wkXTCuMS7UKi1-5xEuYQKCOOa3QWYpMeM/edit
            */
           GFlagsUtil.processHbaConfFlagIfRequired(
-              null, masterGFlags, confGetter, taskUniverseDetails.getUniverseUUID());
+              null, masterGFlags, confGetter, taskUniverseDetails.getUniverseUUID(), placementUuid);
         }
         GFlagsUtil.mergeCSVs(
             masterGFlags,
@@ -1369,6 +1501,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     Map<String, String> tserverGFlags =
         GFlagsUtil.getGFlagsForAZ(
             azUUID, ServerType.TSERVER, cluster, taskUniverseDetails.clusters);
+    if (applyNewInstallGFlags) {
+      GFlagsUtil.mergeNewInstallGFlags(tserverGFlags, universeFromDB, ServerType.TSERVER);
+    }
     if (!primaryClusterIntent
         .enableYSQL) { // In the UI, we can choose not to show these entries for read replica.
       tserverGFlags.put("enable_ysql", "false");
@@ -1442,6 +1577,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     if (primaryClusterIntent.enableYCQL && primaryClusterIntent.enableYCQLAuth) {
       tserverGFlags.put("use_cassandra_authentication", "true");
     }
+    if (primaryClusterIntent.useNodeToNodeClientCerts) {
+      tserverGFlags.put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "true");
+    }
     if (placementCloud != null && tserverGFlags.get("placement_cloud") == null) {
       tserverGFlags.put("placement_cloud", placementCloud);
     }
@@ -1478,27 +1616,36 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
           tserverGFlags, TIMESTAMP_HISTORY_RETENTION_GFLAG_MAP);
     }
 
+    // The sidecar the pods run, set in the nodeExporter overrides below. The collector's
+    // node_exporter scrape job is built from the same value.
+    OtelCollectorConfigGenerator.K8sNodeExporterSidecar nodeExporterSidecar =
+        KubernetesUtil.isNodeExporterSidecarEnabled(
+                taskParams().ybSoftwareVersion, universeFromDB, confGetter)
+            ? new OtelCollectorConfigGenerator.K8sNodeExporterSidecar(
+                universeFromDBParams.communicationPorts.nodeExporterPort,
+                KubernetesUtil.isNodeExporterSidecarTlsEnabled(
+                    taskParams().ybSoftwareVersion, universeFromDB, confGetter))
+            : null;
+
     // Add overrides for OpenTelemetry. The telemetry state arrives in the subtask params
     // (KubernetesTaskBase.getDesiredTelemetryConfig): the persisted export_telemetry_config row
     // for regular helm flows, or the full desired state while the export-telemetry configure task
     // runs. Null means no telemetry has been configured for the universe yet.
     TelemetryConfig telemetryConfig =
         taskParams().telemetryConfig != null ? taskParams().telemetryConfig : new TelemetryConfig();
-    if (telemetryConfig.hasAnyConfig()) {
+    // The Aeon pipeline alone needs the collector too. It is only allowed on charts that take the
+    // full collector config.
+    boolean aeonPipeline = aeonMetricsExport.isOn(universeFromDB);
+    if (telemetryConfig.hasAnyConfig() || aeonPipeline) {
       // Only audit/query logging contribute PostgreSQL settings; don't touch the gflag for
       // metrics-only or log-only (master/tserver glog) configs.
       if (telemetryConfig.requiresYsqlPgConfCsv()) {
-        String combinedPGConfCSV =
-            GFlagsUtil.mergeCSVs(
-                tserverGFlags.getOrDefault(GFlagsUtil.YSQL_PG_CONF_CSV, ""),
-                GFlagsUtil.getYsqlPgConfCsv(telemetryConfig.getAuditLogConfig()),
-                true);
-        combinedPGConfCSV =
-            GFlagsUtil.mergeCSVs(
-                combinedPGConfCSV,
-                GFlagsUtil.getYsqlPgConfCsv(telemetryConfig.getQueryLogConfig()),
-                true);
-        tserverGFlags.put(GFlagsUtil.YSQL_PG_CONF_CSV, combinedPGConfCSV);
+        tserverGFlags.put(
+            GFlagsUtil.YSQL_PG_CONF_CSV,
+            GFlagsUtil.overrideWithTelemetryYsqlPgConfCsv(
+                tserverGFlags.get(GFlagsUtil.YSQL_PG_CONF_CSV),
+                GFlagsUtil.getYsqlPgConfCsv(
+                    telemetryConfig.getAuditLogConfig(), telemetryConfig.getQueryLogConfig())));
       }
       String logLinePrefix =
           GFlagsUtil.getLogLinePrefix(
@@ -1513,10 +1660,18 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                 placementZone,
                 taskParams().isReadOnlyCluster
                     ? UniverseDefinitionTaskParams.ClusterType.ASYNC
-                    : UniverseDefinitionTaskParams.ClusterType.PRIMARY);
+                    : UniverseDefinitionTaskParams.ClusterType.PRIMARY,
+                releaseHasMasters(
+                    taskParams().isReadOnlyCluster, masterReplicas, taskParams().fullMoveParams));
         OtelCollectorConfigGenerator.K8sOtelConfig otelConfig =
             otelCollectorConfigGenerator.getOtelColConfigK8s(
-                provider, universeFromDB, telemetryConfig, podPlacement, logLinePrefix);
+                provider,
+                universeFromDB,
+                telemetryConfig,
+                podPlacement,
+                logLinePrefix,
+                primaryClusterIntent,
+                nodeExporterSidecar);
         otelOverrides = new HashMap<>();
         otelOverrides.put("enabled", otelConfig.isEnabled());
         otelOverrides.put("config", otelConfig.getConfig());
@@ -1524,8 +1679,10 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         // Metrics are scraped pod-locally and yb-master glog lives in the yb-master pod, so the
         // chart must also inject the collector sidecar into yb-master pods when either metrics
         // export or master log export is active.
+        // The Aeon pipeline scrapes the masters too.
         otelOverrides.put(
-            "runOnMaster", OtelCollectorUtil.isOtelSidecarNeededOnK8sMasterPods(telemetryConfig));
+            "runOnMaster",
+            aeonPipeline || OtelCollectorUtil.isOtelSidecarNeededOnK8sMasterPods(telemetryConfig));
       } else {
         // Older charts assemble the config themselves from structured Helm values.
         otelOverrides =
@@ -1552,6 +1709,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
               (long) Math.ceil(Double.parseDouble(tserverResource.get("cpu").toString())));
       ybcGflags.putAll(
           GFlagsUtil.getCommonYbcGflags(confGetter, universeFromDB, hardwareConcurrencyStr));
+      if (RpcClientCert.isClientCertRequired(universeFromDB)) {
+        ybcGflags.put(GFlagsUtil.YBC_REQUIRE_CLIENT_CERTIFICATES, "true");
+      }
       ybcGflags.putAll(primaryClusterIntent.ybcFlags);
       gflagOverrides.put("ybc", ybcGflags);
     }
@@ -1654,14 +1814,11 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         .universeConfig
         .getOrDefault(Universe.LABEL_K8S_RESOURCES, "false")
         .equals("true")) {
-      String sanitizedUniverseName =
-          Util.sanitizeKubernetesNamespace(
-              taskParams().universeDetails.getPrimaryCluster().userIntent.universeName, 0);
-      Map<String, String> labels = new HashMap<>();
-      labels.put("yugabyte.io/universe-name", sanitizedUniverseName);
-      labels.put("app.kubernetes.io/part-of", sanitizedUniverseName);
-      labels.put("yugabyte.io/zone", placementZone);
-      overrides.put("commonLabels", labels);
+      overrides.put(
+          "commonLabels",
+          KubernetesUtil.getUniverseResourceLabels(
+              taskParams().universeDetails.getPrimaryCluster().userIntent.universeName,
+              placementZone));
     }
 
     // Conditionally enable yugabyteDUI if running in community mode.
@@ -1719,15 +1876,51 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         HelmUtils.mergeYaml(overrides, azOverrides);
       }
     } catch (IOException e) {
-      log.error(
-          String.format(
-              "Error in writing overrides map to string or string to map: "
-                  + "universe overrides: %s, azOverrides: %s",
-              taskParams().universeOverrides, taskParams().azOverrides),
-          e);
+      // The overrides can hold secrets, so they are not logged.
+      log.error("Error in writing overrides map to string or string to map", e);
       throw new RuntimeException("Error in writing overrides map to string.");
     }
-    // TODO gflags which have precedence over helm overrides should be merged here.
+    // The provider, universe and AZ overrides were merged over the generated gflags, so they can
+    // have turned the FIPS gflag off again. The API rejects such overrides, but ones saved before
+    // that check existed are still in the database. Leaves gflags.master.openssl_require_fips and
+    // gflags.tserver.openssl_require_fips at "true" in the rendered values.
+    if (universeFromDBParams.fipsEnabled) {
+      Map<String, Object> gflags = getOrCreateMap(overrides, "gflags");
+      for (String server : List.of("master", "tserver")) {
+        getOrCreateMap(gflags, server).put(GFlagsUtil.OPENSSL_REQUIRE_FIPS, "true");
+      }
+    }
+    // Likewise for client certs, where provider overrides are never validated: the setting decides,
+    // since YBA presents a client cert only when it is on. While on, also drop the identity checks
+    // YBA's client cert can't pass. While off, only an override that set the gflag is changed, so
+    // other universes' gflags checksum, and with it their pods, stay as they were.
+    for (String server : List.of("master", "tserver")) {
+      if (primaryClusterIntent.useNodeToNodeClientCerts) {
+        Map<String, Object> serverGFlags =
+            getOrCreateMap(getOrCreateMap(overrides, "gflags"), server);
+        serverGFlags.put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "true");
+        serverGFlags.remove(GFlagsUtil.NODE_TO_NODE_REQUIRED_UID);
+        serverGFlags.remove(GFlagsUtil.VERIFY_CLIENT_ENDPOINT);
+      } else {
+        // No instanceof patterns: pr-lint runs google-java-format on Java 11.
+        Object gflags = overrides.get("gflags");
+        Object serverGFlags = gflags instanceof Map ? ((Map<?, ?>) gflags).get(server) : null;
+        if (serverGFlags instanceof Map
+            && ((Map<?, ?>) serverGFlags).containsKey(GFlagsUtil.USE_CLIENT_CERTIFICATES)) {
+          ((Map<String, Object>) serverGFlags).put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "false");
+        }
+      }
+    }
+    // Done after all overrides, so none can turn the sidecar or its TLS on or off or move its port.
+    Map<String, Object> nodeExporter = getOrCreateMap(overrides, "nodeExporter");
+    if (nodeExporterSidecar != null) {
+      nodeExporter.put("enabled", true);
+      nodeExporter.put("port", nodeExporterSidecar.getPort());
+      getOrCreateMap(nodeExporter, "tls").put("enabled", nodeExporterSidecar.isHttps());
+    } else {
+      nodeExporter.put("enabled", false);
+      getOrCreateMap(nodeExporter, "tls").put("enabled", false);
+    }
 
     // For single AZ azUUID may be null, use non-null values
     UUID azUuid =
@@ -1740,6 +1933,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     handleFullMoveOverrides(overrides, userIntent, pi, azUuid);
 
     validateOverrides(overrides);
+    // Overrides stored before the API checks existed must not reach the pods either.
+    GFlagsUtil.validateHelmValuesGFlags(
+        HelmUtils.flattenMap(overrides), universeFromDBParams.fipsEnabled, "Kubernetes overrides");
 
     boolean helmLegacy =
         Universe.HelmLegacy.valueOf(taskParams().universeConfig.get(Universe.HELM2_LEGACY))
@@ -2062,7 +2258,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       Map<String, Object> values = defaultValuesYaml.load(defaultValuesStr);
       // apply overrides on the helm chart default values
       HelmUtils.mergeYaml(values, overrides);
-      log.trace("Running validations on merged yaml: {}", values);
+      // The values hold the gflags, overrides and TLS keys, so they are not logged.
+      log.trace("Running validations on merged yaml");
       // run any validations against the final values for helm install/upgrade
       // allow K8SCertManager cert type only with override
       allowK8SCertManagerOnlyWithOverride(values);
@@ -2070,7 +2267,23 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       ensureCertManagerSettings(values);
       // do not allow selfsignedBootstrap to be enabled ever from YBA
       preventBootstrapCA(values);
+      ensureFipsCertManagerKey(values);
     }
+  }
+
+  /** Fails before the helm install rather than when the DB processes fail to load the cert. */
+  @SuppressWarnings("unchecked")
+  private void ensureFipsCertManagerKey(Map<String, Object> values) {
+    Universe u = Universe.getOrBadRequest(taskParams().getUniverseUUID());
+    if (!u.getUniverseDetails().fipsEnabled || !hasCertManagerOverride(values)) {
+      return;
+    }
+    Map<String, Object> tls = (Map<String, Object>) values.get("tls");
+    Map<String, Object> certManager = (Map<String, Object>) tls.get("certManager");
+    Object certificates = certManager.get("certificates");
+    Map<String, Object> certs =
+        certificates instanceof Map ? (Map<String, Object>) certificates : Map.of();
+    CertificateHelper.verifyFipsCertManagerKey(certs.get("algorithm"), certs.get("keySize"));
   }
 
   private Map<String, Object> buildMergedHelmValues(String overridesFile) {

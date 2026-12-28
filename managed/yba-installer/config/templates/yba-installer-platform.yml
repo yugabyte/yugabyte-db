@@ -104,6 +104,11 @@ services:
         devops.home = "{{ installRoot }}/yb-platform/devops"
         swamper.targetPath = "{{ baseInstall }}/data/prometheus/swamper_targets"
         swamper.rulesPath = "{{ baseInstall }}/data/prometheus/swamper_rules"
+        {{ if eq (yamlPath "otelCollector.enabled") "true" }}
+        # Where YBA writes the configuration of the otel-collector service that runs next to it.
+        yba_otel_collector.config_dir = "{{ baseInstall }}/data/otel-collector"
+        yba_otel_collector.metrics_port = {{ yamlPath "otelCollector.metricsPort" }}
+        {{ end }}
         metrics.scrape_interval = "{{ yamlPath "prometheus.scrapeInterval" }}"
         metrics.scrape_interval_standby = "{{ yamlPath "prometheus.scrapeInterval" }}"
         metrics.host = "{{ index (splitInput (yamlPath "host")) 0 }}"
@@ -122,7 +127,7 @@ services:
         {{ end }}
         storage.path = "{{ .DataDir }}"
         seedData = false
-        multiTenant = false
+        multiTenant = {{ if eq (yamlPath "platform.multi_tenant") "true" }}true{{ else }}false{{ end }}
         releases.path = "{{ .DataDir }}/releases"
         releases.artifacts.upload_path = "{{ .DataDir }}/upload/release_artifacts"
         thirdparty.packagePath = "{{ installVersionDir }}/third-party"
@@ -236,7 +241,7 @@ services:
       {{ end}}
       Type=simple
 
-      Environment="JAVA_HOME={{ installVersionDir }}/jdk-17.0.7+7-jre/"
+      Environment="JAVA_HOME={{ installVersionDir }}/jdk-17.0.21.1+2-jre/"
       Environment="YB_OIDC_SECRET={{ yamlPath "platform.ybOidcSecret" }}"
       Environment="PLATFORM_APP_SECRET={{ yamlPath "platform.appSecret" }}"
 
@@ -296,7 +301,7 @@ services:
     fileMode: "755"
     contents: |
       #!/bin/bash
-      export JAVA_HOME="{{ installVersionDir }}/jdk-17.0.7+7-jre/"
+      export JAVA_HOME="{{ installVersionDir }}/jdk-17.0.21.1+2-jre/"
       export YB_OIDC_SECRET="{{ yamlPath "platform.ybOidcSecret" }}"
       export PLATFORM_APP_SECRET="{{ yamlPath "platform.appSecret" }}"
 
@@ -309,5 +314,8 @@ services:
         -Dconfig.file={{ .ConfFileLocation }} \
         -Dhttp.port=disabled \
         -Dhttps.port={{ yamlPath "platform.port" }} \
+        {{- if eq (yamlPath "fips.enabled") "true" }}
+        -Dorg.bouncycastle.fips.approved_only=true \
+        {{- end }}
         -Dyba_upgrade_precheck=true \
         -Dyba_upgrade_precheck_output_dir={{ .UpgradePrecheckDir }}

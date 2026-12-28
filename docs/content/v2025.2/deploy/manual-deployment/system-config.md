@@ -196,7 +196,7 @@ POSIX message queues     (bytes, -q) 819200
 real-time priority              (-r) 0
 stack size              (kbytes, -s) 8192
 cpu time               (seconds, -t) unlimited
-max user processes              (-u) 12000
+max user processes              (-u) 64000
 virtual memory          (kbytes, -v) unlimited
 file locks                      (-x) unlimited
 ```
@@ -209,12 +209,12 @@ You can change values by substituting the `-n` option for any possible value in 
 $ ulimit -n <value>
 ```
 
-```sh
+```output
 -f (file size): unlimited
 -t (cpu time): unlimited
 -v (virtual memory): unlimited [1]
 -l (locked-in-memory size): unlimited
--n (open files): 64000
+-n (open files): 1048576
 -m (memory size): unlimited [1] [2]
 -u (processes/threads): 64000
 ```
@@ -238,14 +238,14 @@ Changes made using ulimit may revert following a system restart depending on the
 *                -       msgqueue        819200
 *                -       stack           8192
 *                -       cpu             unlimited
-*                -       nproc           12000
+*                -       nproc           64000
 *                -       locks           unlimited
 ```
 
 On CentOS, `/etc/security/limits.d/20-nproc.conf` must also be configured to match.
 
 ```conf
-*          soft    nproc     12000
+*          soft    nproc     64000
 ```
 
 After changing a ulimit setting in `/etc/security/limits.conf`, you will need to log out and back in. To update system processes, you may need to restart.
@@ -253,7 +253,7 @@ After changing a ulimit setting in `/etc/security/limits.conf`, you will need to
 {{< note title="Using other distributions" >}}
 If you're using a desktop-distribution, such as ubuntu-desktop, the preceding settings may not suffice. The operating system needs additional steps to change ulimit for GUI login.
 
-In the case of ubuntu-desktop, in `/etc/systemd/user.conf` and `/etc/systemd/system.conf`, add `DefaultLimitNOFILE=64000` at the end of file.
+In the case of ubuntu-desktop, in `/etc/systemd/user.conf` and `/etc/systemd/system.conf`, add `DefaultLimitNOFILE=1048576` at the end of file.
 
 Something similar may be needed for other distributions.
 {{< /note >}}
@@ -287,6 +287,28 @@ If running on a virtual machine, execute the following to tune kernel settings:
     sysctl vm.max_map_count
     ```
 
+On all nodes, including bare metal, configure the parameter `vm.overcommit_memory` as follows:
+
+```sh
+sudo sysctl -w vm.overcommit_memory=1
+sudo bash -c 'sysctl vm.overcommit_memory=1 >> /etc/sysctl.conf'
+```
+
+With `1`, the kernel doesn't refuse memory requests based on its estimate of free memory. If a node runs out of memory, the Linux OOM killer handles it.
+
+{{< warning title="ARM nodes that use 64 KiB memory pages" >}}
+Setting `vm.overcommit_memory=1` is especially important on ARM (aarch64) nodes whose Linux kernel uses 64 KiB memory pages and is older than version 5.2. With the default setting (`0`), these kernels can refuse a memory request while about 8% of the node's memory is still free or in the page cache, and the YugabyteDB process that made the request stops. This happens because, with transparent hugepages enabled, a kernel that uses 64 KiB pages keeps a much larger memory reserve.
+
+This applies to:
+
+- Red Hat Enterprise Linux 8 for ARM and distributions based on it, including AlmaLinux 8, Rocky Linux 8, CentOS Stream 8, and Oracle Linux 8 with the Red Hat Compatible Kernel. Their ARM kernel always uses 64 KiB pages.
+- Any other kernel older than 5.2 that was built with 64 KiB pages.
+
+Kernels 5.2 and later don't refuse requests this way, even with 64 KiB pages. This includes the optional `kernel-64k` kernel for Red Hat Enterprise Linux 9 and distributions based on it, the Unbreakable Enterprise Kernel Release 6 for ARM, and Ubuntu's `-64k` kernels.
+
+To check a node, run `getconf PAGESIZE`, which prints `65536` on a kernel that uses 64 KiB pages, and `uname -r`, which prints the kernel version.
+{{< /warning >}}
+
 ### Using systemd
 
 If you're using [systemd](https://systemd.io/) to start the processes, and the ulimits are not propagated, add the ulimits in the `Service` section of the systemd configuration file:
@@ -318,7 +340,7 @@ LimitCORE=      | ulimit -c            | infinity |
 LimitRSS=       | ulimit -m            | infinity |
 LimitNOFILE=    | ulimit -n            | 1048576  |
 LimitAS=        | ulimit -v            | infinity |
-LimitNPROC=     | ulimit -u            | 12000  |
+LimitNPROC=     | ulimit -u            | 64000  |
 LimitMEMLOCK=   | ulimit -l            | 64 |
 LimitLOCKS=     | ulimit -x            | infinity |
 LimitSIGPENDING=| ulimit -i            | 119934 |

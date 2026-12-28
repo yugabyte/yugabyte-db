@@ -40,6 +40,8 @@
 #include <time.h>
 
 #include <atomic>
+#include <random>
+#include <thread>
 
 #include "yb/util/logging.h"
 
@@ -52,11 +54,14 @@
 #include "yb/gutil/stl_util.h"
 #include "yb/gutil/strings/join.h"
 
+#include "yb/server/hybrid_clock.h"
+
 #include "yb/tablet/local_tablet_writer.h"
 #include "yb/tablet/tablet-test-base.h"
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metrics.h"
 #include "yb/tablet/tablet_bootstrap_if.h"
+#include "yb/tablet/tablet_retention_policy.h"
 
 #include "yb/rocksdb/db/db_impl.h"
 #include "yb/rocksdb/db/write_controller.h"
@@ -75,6 +80,9 @@
 #include "yb/util/flags.h"
 
 DECLARE_bool(TEST_skip_write_stop_check_in_should_apply_write);
+DECLARE_bool(enable_history_cutoff_propagation);
+DECLARE_uint32(history_retention_reader_shards);
+DECLARE_int32(timestamp_history_retention_interval_sec);
 
 using std::string;
 using std::vector;
@@ -219,24 +227,56 @@ TYPED_TEST(TestTablet, TestFlushedOpId) {
   // Insert & flush one row to start index counting.
   ASSERT_OK(this->InsertTestRow(&writer, 0, 333));
   ASSERT_OK(tablet->Flush(FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
-  OpId id = ASSERT_RESULT(tablet->MaxPersistentOpId()).regular;
+  OpId id = ASSERT_RESULT(tablet->GetPersistentState()).regular;
   const int64_t start_index = id.index;
 
   this->InsertTestRows(1, kCount, 555);
-  id = ASSERT_RESULT(tablet->MaxPersistentOpId()).regular;
+  id = ASSERT_RESULT(tablet->GetPersistentState()).regular;
   ASSERT_EQ(id.index, start_index);
 
   ASSERT_OK(tablet->Flush(FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
-  id = ASSERT_RESULT(tablet->MaxPersistentOpId()).regular;
+  id = ASSERT_RESULT(tablet->GetPersistentState()).regular;
   ASSERT_EQ(id.index, start_index + kCount);
 
   this->InsertTestRows(1, kCount, 777);
-  id = ASSERT_RESULT(tablet->MaxPersistentOpId()).regular;
+  id = ASSERT_RESULT(tablet->GetPersistentState()).regular;
   ASSERT_EQ(id.index, start_index + kCount);
 
   ASSERT_OK(tablet->Flush(FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
-  id = ASSERT_RESULT(tablet->MaxPersistentOpId()).regular;
+  id = ASSERT_RESULT(tablet->GetPersistentState()).regular;
   ASSERT_EQ(id.index, start_index + 2*kCount);
+}
+
+// Cold-read experiments need the table readers closed as well as the block cache cleared: a reader
+// keeps the file's footer and filter index in memory for as long as it stays open.
+TYPED_TEST(TestTablet, EvictTableReaders) {
+  auto tablet = this->tablet();
+  this->InsertTestRows(0, 100, 0);
+  ASSERT_OK(tablet->Flush(FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
+  this->InsertTestRows(100, 100, 0);
+  ASSERT_OK(tablet->Flush(FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
+  this->VerifyTestRows(0, 200);
+
+  // Open readers across the DBs EvictTableReaders covers; each table cache charges one unit per
+  // open reader.
+  auto open_readers = [&tablet]() {
+    size_t total = 0;
+    for (auto* db : {tablet->regular_db(), tablet->intents_db()}) {
+      if (db) {
+        total += down_cast<rocksdb::DBImpl*>(db)->TEST_table_cache()->GetUsage();
+      }
+    }
+    return total;
+  };
+  const auto readers_before = open_readers();
+  ASSERT_GT(readers_before, 0);
+
+  ASSERT_EQ(ASSERT_RESULT(tablet->EvictTableReaders()), readers_before);
+  ASSERT_EQ(open_readers(), 0);
+
+  // Files are reopened on demand and the data is intact.
+  this->VerifyTestRows(0, 200);
+  ASSERT_EQ(open_readers(), readers_before);
 }
 
 TYPED_TEST(TestTablet, TestDocKeyMetrics) {
@@ -455,6 +495,115 @@ TEST_F(TabletIteratorShutdownTest, ShutdownWaitsForIteratorTeardown) {
       << "the ~IntentAwareIterator sync point never fired, so the ordering was never checked";
   ASSERT_FALSE(destroyed_during_teardown.load(std::memory_order_acquire))
       << "RocksDB was destroyed while the iterator's RocksDB iterators were still being torn down";
+}
+
+class TabletRetentionPolicyTest : public TabletTestBase<StringKeyTestSetup> {
+ protected:
+  void SetUp() override {
+    TabletTestBase<StringKeyTestSetup>::SetUp();
+    // Makes the clock based cutoff "now", so the provider's cutoff always wins.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
+    ASSERT_OK(hybrid_clock_->Init());
+    now_ = hybrid_clock_->Now();
+  }
+
+  std::unique_ptr<TabletRetentionPolicy> NewPolicy() {
+    return std::make_unique<TabletRetentionPolicy>(
+        hybrid_clock_, [this](RaftGroupMetadata*) { return allowed_cutoff_; },
+        tablet()->metadata(), /*is_transactional_xcluster_target_provider=*/nullptr);
+  }
+
+  void Allow(HybridTime primary) {
+    allowed_cutoff_ = {.cotables_cutoff_ht = HybridTime::kInvalid, .primary_cutoff_ht = primary};
+  }
+
+  // The harness clock is logical, but clock based cutoffs need physical time.
+  server::ClockPtr hybrid_clock_{new server::HybridClock()};
+  HybridTime now_;
+  docdb::HistoryCutoff allowed_cutoff_;
+};
+
+// A provider that lowers its cutoff, as the sequences_data snapshot schedule cap can, must not
+// lower the cutoff handed to compaction (#35445). The tserver cotables cutoff stays invalid.
+TEST_F(TabletRetentionPolicyTest, HistoryCutoffDoesNotMoveBack) {
+  const auto high = now_.AddSeconds(-10);
+  const auto low = now_.AddSeconds(-100);
+  auto policy = NewPolicy();
+  Allow(high);
+  auto cutoff = policy->GetRetentionDirective().history_cutoff;
+  ASSERT_EQ(cutoff.primary_cutoff_ht, high);
+  ASSERT_FALSE(cutoff.cotables_cutoff_ht.is_valid());
+
+  Allow(low);
+  cutoff = policy->GetRetentionDirective().history_cutoff;
+  ASSERT_EQ(cutoff.primary_cutoff_ht, high);
+  ASSERT_FALSE(cutoff.cotables_cutoff_ht.is_valid());
+
+  // A restarted tablet gets the floor from the flushed frontier.
+  policy = NewPolicy();
+  policy->SeedHistoryCutoffFromFlushedFrontier(
+      {.cotables_cutoff_ht = HybridTime::kInvalid, .primary_cutoff_ht = high});
+  cutoff = policy->GetRetentionDirective().history_cutoff;
+  ASSERT_EQ(cutoff.primary_cutoff_ht, high);
+  ASSERT_FALSE(cutoff.cotables_cutoff_ht.is_valid());
+}
+
+// A reader registers in its CPU's shard while GetRetentionDirective scans all shards and raises the
+// cutoff. No cutoff returned while a reader is registered may pass its read time.
+TEST_F(TabletRetentionPolicyTest, ConcurrentReadersHoldCutoff) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_history_retention_reader_shards) = 8;
+  Allow(HybridTime::kMax);
+  auto policy = NewPolicy();
+  std::atomic<uint64_t> max_cutoff{0};
+  std::atomic<size_t> registered{0};
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&policy, &max_cutoff, &stop = thread_holder.stop_flag()] {
+    while (!stop.load()) {
+      auto cutoff = policy->GetRetentionDirective().history_cutoff.primary_cutoff_ht;
+      auto value = cutoff.ToUint64();
+      auto current = max_cutoff.load();
+      while (current < value && !max_cutoff.compare_exchange_weak(current, value)) {}
+    }
+  });
+  for (int i = 0; i != 8; ++i) {
+    thread_holder.AddThreadFunctor(
+        [this, i, &policy, &max_cutoff, &registered, &stop = thread_holder.stop_flag()] {
+      std::minstd_rand rng(i);
+      while (!stop.load()) {
+        auto read_ht = hybrid_clock_->Now().AddMicroseconds(-static_cast<int64_t>(rng() % 2000));
+        auto token = policy->RegisterReaderTimestamp(read_ht);
+        if (!token.ok()) {
+          ASSERT_TRUE(token.status().IsSnapshotTooOld()) << token.status();
+          continue;
+        }
+        ++registered;
+        std::this_thread::yield();
+        // A cutoff above read_ht could only have been published before the registration, which
+        // would then have failed, or after the unregistration below.
+        ASSERT_LE(max_cutoff.load(), read_ht.ToUint64());
+        policy->UnregisterReaderTimestamp(*token);
+      }
+    });
+  }
+  thread_holder.WaitAndStop(3s);
+  LOG(INFO) << "Registered readers: " << registered.load();
+  ASSERT_GT(registered.load(), 0);
+}
+
+// With propagation, the committed cutoff can pass an active local reader. The floor must not
+// follow it there.
+TEST_F(TabletRetentionPolicyTest, PropagatedCutoffDoesNotRaiseFloorPastReader) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_history_cutoff_propagation) = true;
+  Allow(HybridTime::kMax);
+  auto policy = NewPolicy();
+  const auto read_ht = now_.AddSeconds(-50);
+  auto token = ASSERT_RESULT(policy->RegisterReaderTimestamp(read_ht));
+  policy->UpdateCommittedHistoryCutoff(
+      {.cotables_cutoff_ht = HybridTime::kInvalid, .primary_cutoff_ht = now_.AddSeconds(-10)});
+  ASSERT_EQ(policy->GetRetentionDirective().history_cutoff.primary_cutoff_ht, read_ht);
+  policy->UnregisterReaderTimestamp(token);
+  ASSERT_EQ(
+      policy->GetRetentionDirective().history_cutoff.primary_cutoff_ht, now_.AddSeconds(-10));
 }
 
 } // namespace tablet

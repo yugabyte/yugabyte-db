@@ -19,6 +19,7 @@
 #include <set>
 
 #include "yb/client/batcher.h"
+#include "yb/client/client_utils.h"
 #include "yb/client/error.h"
 #include "yb/client/schema.h"
 #include "yb/client/yb_op.h"
@@ -32,6 +33,7 @@
 #include "yb/gutil/map-util.h"
 
 #include "yb/tserver/pg_client.messages.h"
+#include "yb/tserver/tserver_error.h"
 
 #include "yb/util/enums.h"
 #include "yb/util/status_format.h"
@@ -129,7 +131,7 @@ Status AppendTxnErrorCode(const Status& status, const client::CollectedErrors& e
 Status ProcessUsedReadTime(uint64_t session_id,
                            const client::YBPgsqlOp& op,
                            PgPerformResponseMsg* resp,
-                           TabletReadTime* used_read_time) {
+                           client::TabletReadTime* used_read_time) {
   if (op.type() != client::YBOperation::PGSQL_READ) {
     return Status::OK();
   }
@@ -213,6 +215,18 @@ Status CombineNonEmptyErrorsToStatus(
                   /* file_name_len= */ size_t(0));
   }
 
+  // A transaction refused by the persistence gate fails every op with its own status
+  // (Batcher::Abort), so listing the ops' errors would only repeat the message.  Other statuses, or
+  // any op failing with a different status, keep the list.
+  if (TabletServerError(status).value() == TabletServerErrorPB::PERSISTING_BLOCKED &&
+      std::all_of(errors.begin(), errors.end(), [&status](const auto& error) {
+        const auto& op_status = error->status();
+        return op_status.code() == status.code() && op_status.message() == status.message() &&
+               op_status.ErrorCodesSlice() == status.ErrorCodesSlice();
+      })) {
+    return status;
+  }
+
   const auto result = status.ok()
       ? STATUS(InternalError, GetStatusStringSet(errors))
       : status.CloneAndAppend(". Errors from tablet servers: " + GetStatusStringSet(errors));
@@ -226,10 +240,17 @@ Status CombineErrorsToStatus(const client::CollectedErrors& errors, const Status
   return errors.empty() ? status : CombineNonEmptyErrorsToStatus(errors, status);
 }
 
+void SetFollowerReadTime(ConsistentReadPoint& read_point, uint32_t staleness_ms) {
+  read_point.SetReadTime(
+      ReadHybridTime::SingleTime(
+          read_point.Now().AddMilliseconds(-static_cast<int64_t>(staleness_ms))),
+      {});
+}
+
 Status HandleOperationResponse(uint64_t session_id,
                                const client::YBPgsqlOp& op,
                                PgPerformResponseMsg* resp,
-                               TabletReadTime* used_read_time) {
+                               client::TabletReadTime* used_read_time) {
   const auto& response = op.response();
   if (response.status() == PgsqlResponsePB::PGSQL_STATUS_OK) {
     return ProcessUsedReadTime(session_id, op, resp, used_read_time);

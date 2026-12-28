@@ -40,16 +40,22 @@ Index creation in YugabyteDB can happen CONCURRENTLY or NONCONCURRENTLY. If you 
 - The table is partitioned. No notice is issued. See [Partitioned indexes](#partitioned-indexes) for how to build indexes on partitioned tables concurrently.
 - The table is temporary.
 
-A nonconcurrent build does not perform online index backfill. Unless [table-level locks](../../../../../explore/transactions/explicit-locking/#table-level-locks) are enabled, concurrent writes during nonconcurrent index creation can result in an inconsistent index. When table-level locks are enabled, those writes wait until the nonconcurrent CREATE INDEX completes instead.
+A nonconcurrent build does not perform online index backfill. Unless [table-level locks](../../../../../architecture/transactions/concurrency-control/#table-level-locks) are enabled, concurrent writes during nonconcurrent index creation can result in an inconsistent index. When table-level locks are enabled, those writes wait until the nonconcurrent CREATE INDEX completes instead.
+
+A nonconcurrent build reads the table at one read point. If it runs longer than the YB-TServer flag [timestamp_history_retention_interval_sec](../../../../../reference/configuration/yb-tserver/#timestamp-history-retention-interval-sec) (default 900 seconds), it fails with `Snapshot too old`. Before a nonconcurrent build on a large table, set the flag higher than the expected build time on all YB-TServers (it can be changed at runtime), and reset it after the build finishes. A higher value retains more history, which increases storage use.
 
 Specify CONCURRENTLY explicitly whenever possible. With the explicit keyword, a statement that cannot be built concurrently (inside a transaction block or on a partitioned table) fails with an error instead of silently switching to a nonconcurrent build.
 
-Concurrent index creation allows data to be modified in the main table while the index is being built. It is implemented by an online index backfill process, which is a combination of a distributed index backfill process that works on existing data using parallel workers, and an online component that mirrors newer changes to main table rows into the index. Nonconcurrent index builds are not safe to perform while there are ongoing changes to the main table, unless [table-level locks](../../../../../explore/transactions/explicit-locking/#table-level-locks) are enabled. When table-level locks are enabled, concurrent writers are blocked until the index creation completes, to ensure safety. The following table summarizes the differences in these two modes.
+Concurrent index creation allows data to be modified in the main table while the index is being built. It is implemented by an online index backfill process, which is a combination of a distributed index backfill process that works on existing data using parallel workers, and an online component that mirrors newer changes to main table rows into the index. Nonconcurrent index builds are not safe to perform while there are ongoing changes to the main table, unless table-level locks are enabled. When table-level locks are enabled, concurrent writers are blocked until the index creation completes, to ensure safety.
+
+Under [READ COMMITTED](../../../../../architecture/transactions/read-committed/), don't run DDL or [ANALYZE](../cmd_analyze) (including [Auto Analyze](../../../../../additional-features/auto-analyze/)) in the same database during an online index build. A concurrent DDL statement or ANALYZE can fail the build with `relation "<index>" already exists` and leave an invalid index. Drop the invalid index with `DROP INDEX <index_name>;` before you retry the build. To find invalid indexes, query `pg_index` where `indisvalid` is false.
+
+The following table summarizes the differences in these two modes.
 
 | Condition | Concurrent | Nonconcurrent |
 | :-------- | :--------- | :------------ |
-| Safe to do other DMLs during CREATE INDEX? | yes | no (unless [table-level locks](../../../../../explore/transactions/explicit-locking/#table-level-locks) are enabled) |
-| Keeps other transactions alive during CREATE INDEX? | mostly | no (unless [table-level locks](../../../../../explore/transactions/explicit-locking/#table-level-locks) are enabled) |
+| Safe to do other DMLs during CREATE INDEX? | yes | no (unless [table-level locks](../../../../../architecture/transactions/concurrency-control/#table-level-locks) are enabled) |
+| Keeps other transactions alive during CREATE INDEX? | mostly | no (unless table-level locks are enabled) |
 | Parallelizes index loading? | yes | no |
 
 {{< note title="Note" >}}
@@ -165,11 +171,12 @@ ALTER TABLE child0 DROP CONSTRAINT child0_partition_check;
 Repeat steps 1–9 for `child1`, `child2`, and any other partitions as needed.
 
 {{< note title="Note" >}}
-Step 4 and the surrounding `BEGIN`/`COMMIT` block rely on two features, both Early Access and available in YugabyteDB {{<release "2025.2">}} and later:
+Step 4 and the surrounding `BEGIN`/`COMMIT` block rely on two features:
 
-- [Object locking](../../../../../explore/transactions/explicit-locking/#enable-table-level-locks), for the `LOCK` itself: set the YB-TServer flag `enable_object_locking_for_table_locks=true`.
-- [Transactional DDL](../../../../../architecture/transactions/transactional-ddl/), to run the `BEGIN`/`COMMIT` block: set the YB-TServer flag `ysql_yb_ddl_transaction_block_enabled=true`.
-  Object locking depends on this flag as well.
+- {{<tags/feature/tp idea="1114">}}[Object locking](../../../../../architecture/transactions/concurrency-control/#table-level-locks), for the `LOCK` itself: set the YB-TServer flag [enable_object_locking_for_table_locks](../../../../../architecture/transactions/concurrency-control/#enable-table-level-locks) to true.
+- {{<tags/feature/tp idea="1677">}}[Transactional DDL](../../../../../architecture/transactions/transactional-ddl/), to run the `BEGIN`/`COMMIT` block: set the YB-TServer flag [ysql_yb_ddl_transaction_block_enabled](../../../../../architecture/transactions/transactional-ddl/#enable-transactional-ddl) to true. Object locking depends on this flag as well.
+
+Both are preview flags; add them to `allowed_preview_flags_csv` (that is, `allowed_preview_flags_csv=enable_object_locking_for_table_locks,ysql_yb_ddl_transaction_block_enabled`).
 
 Do not enable these flags on a cluster that uses CDC. Transactional DDL currently doesn't support CDC. See [Limitations](../../../../../architecture/transactions/transactional-ddl/#limitations).
 
@@ -209,7 +216,7 @@ Specify a list of columns which will be included in the index as non-key columns
 
 ### TABLESPACE clause
 
-Specify the name of the [tablespace](../../../../../explore/going-beyond-sql/tablespaces/) that describes the placement configuration for this index. By default, indexes are placed in the `pg_default` tablespace, which spreads the tablets of the index evenly across the cluster.
+Specify the name of the [tablespace](../ddl_create_tablespace/) that describes the placement configuration for this index. By default, indexes are placed in the `pg_default` tablespace, which spreads the tablets of the index evenly across the cluster.
 
 ### WHERE clause
 

@@ -11,7 +11,6 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.commissioner.tasks.subtasks.CheckNodeCommandExecution;
 import com.yugabyte.yw.commissioner.tasks.subtasks.CheckServiceLiveness;
 import com.yugabyte.yw.commissioner.tasks.subtasks.DoCapacityReservation;
-import com.yugabyte.yw.commissioner.tasks.subtasks.ManageOtelCollector;
 import com.yugabyte.yw.commissioner.tasks.subtasks.SetNodeState;
 import com.yugabyte.yw.commissioner.tasks.subtasks.UpdateClusterUserIntent;
 import com.yugabyte.yw.commissioner.tasks.upgrade.SoftwareUpgrade;
@@ -21,7 +20,6 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
-import com.yugabyte.yw.common.export.TelemetryConfig;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.kms.util.EncryptionAtRestUtil;
 import com.yugabyte.yw.forms.RollMaxBatchSize;
@@ -172,10 +170,32 @@ public abstract class UpgradeTaskBase extends UniverseDefinitionTaskBase {
     super(baseTaskDependencies);
   }
 
+  /**
+   * True if the upgrade stops or restarts at least one master process. Some tasks (ResizeNode) also
+   * put tserver-only nodes in mastersList, so only nodes with a master count.
+   */
+  public static boolean restartsMasters(
+      UpgradeOption upgradeOption, @Nullable MastersAndTservers nodesToBeRestarted) {
+    return upgradeOption != UpgradeOption.NON_RESTART_UPGRADE
+        && nodesToBeRestarted != null
+        && nodesToBeRestarted.mastersList.stream().anyMatch(n -> n.isMaster);
+  }
+
+  /**
+   * True if the task needs the KMS universe key precheck. A task whose nodesToBeRestarted lists
+   * masters that it never restarts overrides this to return false.
+   */
+  protected boolean needsUniverseKeyCheck() {
+    return restartsMasters(taskParams().upgradeOption, getNodesToBeRestarted());
+  }
+
   @Override
   protected void createPrecheckTasks(Universe universe) {
     MastersAndTservers nodesToBeRestarted = getNodesToBeRestarted();
     log.debug("Nodes to be restarted {}", nodesToBeRestarted);
+    if (needsUniverseKeyCheck() && checksUniverseKeyOnThisTry(universe)) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
     if (taskParams().upgradeOption == UpgradeOption.ROLLING_UPGRADE
         && nodesToBeRestarted != null
         && !nodesToBeRestarted.isEmpty()
@@ -311,6 +331,10 @@ public abstract class UpgradeTaskBase extends UniverseDefinitionTaskBase {
     if (maybeRunOnlyPrechecks()) {
       return;
     }
+    // A first try that finds the placement lock already held is taking it over from a failed task
+    // (a rerun), which may have changed nodes before this run reserves capacity.
+    boolean tookOverFailedLock =
+        isFirstTry() && getUniverse().getUniverseDetails().placementModificationTaskUuid != null;
     checkUniverseVersion();
     lockAndFreezeUniverseForUpdate(taskParams().expectedUniverseVersion, firstRunTxnCallback);
     boolean rollbackPerformed = false;
@@ -369,10 +393,14 @@ public abstract class UpgradeTaskBase extends UniverseDefinitionTaskBase {
       boolean isCapacityFail =
           t instanceof DoCapacityReservation.CapacityReservationException
               || t.getCause() instanceof DoCapacityReservation.CapacityReservationException;
-      if (isCapacityFail && (isFirstTry() || universe.getUniverseDetails().autoRollbackPerformed)) {
+      if (isCapacityFail
+          && ((isFirstTry() && !tookOverFailedLock)
+              || universe.getUniverseDetails().autoRollbackPerformed)) {
         // Capacity reservation is run as a first task, so if we fail we can easily do rollback.
         // If current run is a retry - we need to check if previous run was rolled back
-        // (because in prev run execution could go much further)
+        // (because in prev run execution could go much further). A rerun isn't rolled back
+        // either: the unlock would then clear the failed task's checkpoint and release its lock
+        // while its changes remain.
         rollbackPerformed = true;
       }
       throw t;
@@ -748,7 +776,13 @@ public abstract class UpgradeTaskBase extends UniverseDefinitionTaskBase {
           },
           subGroupType);
 
-      createDisableMasterOnNonMasterNodesTasks(nodeList, subGroupType);
+      // Also a stop, so it tolerates errors on the same nodes as the stops above.
+      createDisableMasterOnNonMasterNodesTasks(
+          nodeList,
+          subGroupType,
+          params ->
+              params.isIgnoreError =
+                  ignoreStopErrorByNodeName.getOrDefault(params.nodeName, false));
 
       if (!context.runBeforeStopping) {
         rollingUpgradeLambda.run(nodeList, processTypes);
@@ -948,8 +982,9 @@ public abstract class UpgradeTaskBase extends UniverseDefinitionTaskBase {
         createWaitForYbcServerTask(new HashSet<NodeDetails>(nodes))
             .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
       }
-      // If there are no universe keys on the universe, it will have no effect.
-      if (EncryptionAtRestUtil.getNumUniverseKeys(taskParams().getUniverseUUID()) > 0) {
+      // Only masters get the key from YBA. A tserver gets it from the master leader at start.
+      if (processType == ServerType.MASTER
+          && EncryptionAtRestUtil.getNumUniverseKeys(taskParams().getUniverseUUID()) > 0) {
         createSetActiveUniverseKeysTask().setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
       }
     }
@@ -1135,42 +1170,6 @@ public abstract class UpgradeTaskBase extends UniverseDefinitionTaskBase {
               userIntent, node, processType, oldGFlags, newGFlags, communicationPorts));
     }
     subTaskGroup.setSubTaskGroupType(SubTaskGroupType.UpdatingGFlags);
-    getRunnableTask().addSubTaskGroup(subTaskGroup);
-  }
-
-  protected void createManageOtelCollectorTasks(
-      UniverseDefinitionTaskParams.UserIntent userIntent,
-      List<NodeDetails> nodes,
-      boolean installOtelCollector,
-      TelemetryConfig telemetryConfig,
-      Function<NodeDetails, Map<String, String>> nodeToGflags) {
-    // If the node list is empty, we don't need to do anything.
-    if (nodes.isEmpty()) {
-      return;
-    }
-    String subGroupDescription =
-        String.format(
-            "AnsibleConfigureServers (%s) for: %s",
-            SubTaskGroupType.ManageOtelCollector, taskParams().nodePrefix);
-    TaskExecutor.SubTaskGroup subTaskGroup = createSubTaskGroup(subGroupDescription);
-    for (NodeDetails node : nodes) {
-      ManageOtelCollector.Params params = new ManageOtelCollector.Params();
-      params.nodeName = node.nodeName;
-      params.setUniverseUUID(taskParams().getUniverseUUID());
-      params.azUuid = node.azUuid;
-      params.installOtelCollector = installOtelCollector;
-      params.otelCollectorEnabled =
-          installOtelCollector || getUniverse().getUniverseDetails().otelCollectorEnabled;
-      params.telemetryConfig = telemetryConfig;
-      params.deviceInfo = userIntent.evaluateDeviceInfoForNode(node);
-      params.gflags = nodeToGflags.apply(node);
-
-      ManageOtelCollector task = createTask(ManageOtelCollector.class);
-      task.initialize(params);
-      task.setUserTaskUUID(getUserTaskUUID());
-      subTaskGroup.addSubTask(task);
-    }
-    subTaskGroup.setSubTaskGroupType(SubTaskGroupType.ManageOtelCollector);
     getRunnableTask().addSubTaskGroup(subTaskGroup);
   }
 

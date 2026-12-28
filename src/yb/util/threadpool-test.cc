@@ -49,6 +49,7 @@
 #include "yb/util/barrier.h"
 #include "yb/util/cgroups.h"
 #include "yb/util/countdown_latch.h"
+#include "yb/util/format.h"
 #include "yb/util/locks.h"
 #include "yb/util/metrics.h"
 #include "yb/util/promise.h"
@@ -66,7 +67,6 @@ using std::thread;
 using std::unique_ptr;
 using std::vector;
 
-using strings::Substitute;
 DECLARE_bool(enable_tracing);
 DECLARE_bool(threadpool_use_current_trace_for_tasks);
 
@@ -144,17 +144,24 @@ static void IssueTraceStatement() {
 // Test that the thread-local trace is propagated to tasks
 // submitted to the threadpool.
 TEST_F(TestThreadPool, TestTracePropagation) {
-  std::unique_ptr<ThreadPool> thread_pool;
-  ASSERT_OK(BuildMinMaxTestPool(1, 1, &thread_pool));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_threadpool_use_current_trace_for_tasks) = true;
 
-  scoped_refptr<Trace> t(new Trace);
-  {
-    ADOPT_TRACE(t.get());
-    ASSERT_OK(thread_pool->SubmitFunc(&IssueTraceStatement));
+  // Submit right after the pool starts its worker, so the task can be queued while the worker is
+  // joining the waiting list. The task sleeps so that Wait() returning early is caught.
+  for (int i = 0; i != 500; ++i) {
+    scoped_refptr<Trace> t(new Trace);
+    std::unique_ptr<ThreadPool> thread_pool;
+    {
+      ADOPT_TRACE(t.get());
+      ASSERT_OK(BuildMinMaxTestPool(1, 1, &thread_pool));
+      ASSERT_OK(thread_pool->SubmitFunc([] {
+        SleepFor(MonoDelta::FromMilliseconds(10));
+        IssueTraceStatement();
+      }));
+    }
+    thread_pool->Wait();
+    ASSERT_STR_CONTAINS(t->DumpToString(true), "hello from task");
   }
-  thread_pool->Wait();
-  ASSERT_STR_CONTAINS(t->DumpToString(true), "hello from task");
 }
 
 TEST_F(TestThreadPool, TestSubmitAfterShutdown) {
@@ -722,12 +729,12 @@ TEST_F(TestThreadPool, TestTokenConcurrency) {
     t.join();
   }
 
-  LOG(INFO) << Substitute("Tokens cycled ($0 threads): $1",
-                          kCycleThreads, total_num_tokens_cycled.load());
-  LOG(INFO) << Substitute("Tokens shutdown ($0 threads): $1",
-                          kShutdownThreads, total_num_tokens_shutdown.load());
-  LOG(INFO) << Substitute("Tokens submitted ($0 threads): $1",
-                          kSubmitThreads, total_num_tokens_submitted.load());
+  LOG(INFO) << Format("Tokens cycled ($0 threads): $1",
+                      kCycleThreads, total_num_tokens_cycled.load());
+  LOG(INFO) << Format("Tokens shutdown ($0 threads): $1",
+                      kShutdownThreads, total_num_tokens_shutdown.load());
+  LOG(INFO) << Format("Tokens submitted ($0 threads): $1",
+                      kSubmitThreads, total_num_tokens_submitted.load());
 }
 
 TEST_F(TestThreadPool, TestTaskRunnerStopWait) {

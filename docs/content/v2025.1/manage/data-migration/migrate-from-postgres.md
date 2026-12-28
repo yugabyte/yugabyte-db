@@ -45,7 +45,7 @@ To verify that the extensions your applications use are available in YugabyteDB,
 
 ## Data distribution schemes
 
-PostgreSQL is a monolithic database that stores your data on a single machine, while YugabyteDB is a distributed SQL database that distributes table rows across nodes in the cluster using two [data distribution](../../../explore/going-beyond-sql/data-sharding/) methods: [Hash](../../../explore/going-beyond-sql/data-sharding/#hash-sharding) sharding and [Range](../../../explore/going-beyond-sql/data-sharding/#range-sharding) sharding. This is a very key difference in modeling your data, as you have to understand how your data is distributed to write optimal queries to store and retrieve data.
+PostgreSQL is a monolithic database that stores your data on a single machine, while YugabyteDB is a distributed SQL database that distributes table rows across nodes in the cluster using two [data distribution](../../../architecture/docdb-sharding/sharding/) methods: [Hash](../../../architecture/docdb-sharding/sharding/#hash-sharding) sharding and [Range](../../../architecture/docdb-sharding/sharding/#range-sharding) sharding. This is a very key difference in modeling your data, as you have to understand how your data is distributed to write optimal queries to store and retrieve data.
 
 In hash sharding, rows are distributed based on a hash of the primary key and stored ordered on the hash of the primary key. This leads to a very good distribution of data but no useful ordering. This is great for point lookups like the following:
 
@@ -304,7 +304,7 @@ To learn more about the various useful metrics that can be monitored, see [Metri
 
 Because of the distributed nature of YugabyteDB, queries are executed quite differently from Postgres. This is because the latency across the nodes are taken into account by the query planner. Adopting the following practices will help improve the performance of your applications.
 
-- **Single-row transactions**: YugabyteDB has optimizations to improve the performance of transactions in certain scenarios where transactions operate on a single row. Consider converting multi-statement transactions to single-statement ones to improve performace. {{<link dest="/stable/develop/learn/transactions/transactions-performance-ysql/#fast-single-row-transactions">}}
+- **Single-row transactions**: YugabyteDB has optimizations to improve the performance of transactions in certain scenarios where transactions operate on a single row. Consider converting multi-statement transactions to single-statement ones to improve performance. {{<link dest="/stable/develop/learn/transactions/transactions-performance-ysql/#fast-single-row-transactions">}}
 
 - **Use On Conflict clause**: Use the optional ON CONFLICT clause in the INSERT statement to circumvent certain errors and avoid multiple round trips. {{<link dest="/stable/develop/learn/transactions/transactions-performance-ysql/#minimize-conflict-errors">}}
 

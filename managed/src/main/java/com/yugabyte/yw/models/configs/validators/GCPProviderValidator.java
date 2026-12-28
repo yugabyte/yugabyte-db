@@ -145,7 +145,7 @@ public class GCPProviderValidator extends ProviderFieldsValidator {
       validateFirewallTags(provider, apiClient, validationErrorsMap, gcpInfoJson);
 
       // Verify NTP server is valid IP/hostname
-      validateNtpServers(provider, detailsJson, validationErrorsMap);
+      validateNtpServers(provider, processedProvider, validationErrorsMap);
     }
 
     if (!validationErrorsMap.isEmpty()) {
@@ -561,38 +561,12 @@ public class GCPProviderValidator extends ProviderFieldsValidator {
     }
   }
 
-  private void validateNtpServers(
-      Provider provider, JsonNode detailsJson, SetMultimap<String, String> validationErrorsMap) {
-    if (provider.getDetails().ntpServers != null) {
-      try {
-        validateNTPServers(provider.getDetails().ntpServers);
-      } catch (PlatformServiceException e) {
-        log.error("Failed to validate GCP NTP Servers", e);
-        validationErrorsMap.put(
-            detailsJson.get("ntpServers").get(0).get("jsonPath").asText(), e.getMessage());
-      }
-    }
-  }
-
   private String getVpcNetwork(Provider provider) {
-    String vpcNetwork = "";
-    GCPCloudInfo gcpCloudInfo = CloudInfoInterface.get(provider);
-    if (gcpCloudInfo.getVpcType() == VPCType.EXISTING) {
-      vpcNetwork = gcpCloudInfo.getDestVpcId();
-    } else if (gcpCloudInfo.getVpcType() == VPCType.HOSTVPC) {
-      vpcNetwork = gcpCloudInfo.getHostVpcId();
-    }
-    return vpcNetwork;
+    return GCPUtil.getVpcNetwork(CloudInfoInterface.get(provider));
   }
 
   private String getVpcProject(Provider provider) {
-    GCPCloudInfo gcpCloudInfo = CloudInfoInterface.get(provider);
-    String project = gcpCloudInfo.getGceProject();
-    // Check for the existence of VPC in the Shared VPC Project if provided
-    if (gcpCloudInfo.getSharedVPCProject() != null) {
-      project = gcpCloudInfo.getSharedVPCProject();
-    }
-    return project;
+    return GCPUtil.getVpcProject(CloudInfoInterface.get(provider));
   }
 
   private List<String> getFirewallTags(Provider provider, boolean addDefaultTags) {

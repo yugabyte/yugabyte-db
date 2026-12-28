@@ -124,7 +124,7 @@ class RestorationState : public StateWithTablets {
     return YB_CLASS_TO_STRING(restoration_id, snapshot_id);
   }
 
-  Status ToPB(RestorationInfoPB* out);
+  Status ToPB(RestorationInfoPB* out) const;
 
   void PrepareOperations(
       TabletRestoreOperations* operations, const std::unordered_set<TabletId>& snapshot_tablets,
@@ -136,9 +136,32 @@ class RestorationState : public StateWithTablets {
 
   Status StoreToKeyValuePair(docdb::KeyValuePairPB* pair);
 
+  // Stores this entry with complete_time set, leaving this object unchanged.
+  Status StoreCompletionToWriteBatch(
+      HybridTime complete_time, docdb::KeyValueWriteBatchPB* write_batch);
+
+  bool CompletionInProgress() const {
+    return completion_in_progress_;
+  }
+
+  uint64_t StartCompletion() {
+    completion_in_progress_ = true;
+    completion_attempt_ = NextCompletionAttempt();
+    return completion_attempt_;
+  }
+
+  void AbortCompletion(uint64_t attempt) {
+    if (completion_attempt_ == attempt) {
+      completion_in_progress_ = false;
+    }
+  }
+
  private:
+  static uint64_t NextCompletionAttempt();
+
   std::optional<SysSnapshotEntryPB::State> GetTerminalStateForStatus(const Status& status) override;
-  Status ToEntryPB(ForClient for_client, SysRestorationEntryPB* out);
+  Status ToEntryPB(ForClient for_client, SysRestorationEntryPB* out) const;
+  Status EntryToKeyValuePair(const SysRestorationEntryPB& entry, docdb::KeyValuePairPB* pair);
 
   SysSnapshotEntryPB::State MigrateInitialStateIfNeeded(SysSnapshotEntryPB::State initial_state);
 
@@ -151,6 +174,8 @@ class RestorationState : public StateWithTablets {
   AsyncTaskThrottler throttler_;
   int64_t version_;
   int64_t leader_term_ = -1; // Set only after the leader has loaded sys catalog.
+  bool completion_in_progress_ = false;
+  uint64_t completion_attempt_ = 0;
   std::unordered_map<std::string, SysRowEntryType> master_metadata_;
 };
 

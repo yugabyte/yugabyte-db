@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include "yb/common/ddl_mode-test-util.h"
 #include "yb/consensus/consensus.h"
 #include "yb/consensus/consensus.pb.h"
 #include "yb/fs/fs_manager.h"
@@ -73,11 +74,8 @@ DECLARE_string(ysql_pg_conf_csv);
 DECLARE_uint64(transaction_heartbeat_usec);
 DECLARE_uint64(ysql_session_max_batch_size);
 DECLARE_bool(TEST_disable_proactive_txn_cleanup_on_abort);
-DECLARE_bool(enable_object_locking_for_table_locks);
-DECLARE_bool(ysql_enable_concurrent_ddl);
 DECLARE_bool(enable_leader_failure_detection);
 DECLARE_int32(leader_lease_duration_ms);
-DECLARE_bool(ysql_enable_write_pipelining);
 
 using namespace std::literals;
 
@@ -150,9 +148,7 @@ class PgWaitQueuesTestWithoutObjectLocking : public PgWaitQueuesTest {
  protected:
   void InitFlags() override {
     PgWaitQueuesTest::InitFlags();
-    // Concurrent DDL requires object locking, so keep the two flags consistent.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_locking_for_table_locks) = false;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_concurrent_ddl) = false;
+    ToggleDDLMode(/* use_legacy = */ true);
   }
 };
 
@@ -815,11 +811,6 @@ class PgLeaderChangeWaitQueuesTest : public PgConcurrentBlockedWaitersTest {
  protected:
   void SetUp() override {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_rpc_connection_timeout_ms) = 60000;
-    // A waiter's UPDATE is acked before replication completes, so its blocked read carries a
-    // pending_async_write_op_id. These tests keep that read in the wait queue while moving the
-    // tablet's leader more than once, which VerifyAsyncWriteReceived cannot validate, so it
-    // aborts the waiter. Make the waiter writes synchronous instead.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_write_pipelining) = false;
     PgConcurrentBlockedWaitersTest::SetUp();
   }
 
@@ -1112,6 +1103,9 @@ TEST_F(PgWaitQueuesProbeForwardingTest, ForwardProbeDuringDetectorShutdown) {
   auto setup_conn = ASSERT_RESULT(Connect());
   ASSERT_OK(setup_conn.Execute("CREATE TABLE foo (k INT PRIMARY KEY, v INT)"));
   ASSERT_OK(setup_conn.Execute("INSERT INTO foo SELECT generate_series(0, 5), 0"));
+  // The LB may still be adding the third replica of a status tablet. Shutting down its leader
+  // before that replica is a voter leaves the tablet without quorum and hangs the final query.
+  ASSERT_OK(cluster_->WaitForLoadBalancerToStabilize(120s * kTimeMultiplier));
 
   // Build a wait-for chain conn1 -> conn2 -> conn3. GetProbesToForward reaches the AddBlocker loop
   // because the probed blocker, conn2, is itself blocked.
@@ -1234,7 +1228,7 @@ class PgWaitQueuesTestWithObjectLocking : public PgWaitQueuesTest {
  protected:
   void InitFlags() override {
     PgWaitQueuesTest::InitFlags();
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_locking_for_table_locks) = true;
+    ToggleDDLMode(/* use_legacy = */ false);
   }
 };
 
@@ -1740,9 +1734,7 @@ class PgWaitQueueRF1TestWithoutObjectLocking : public PgWaitQueueRF1Test {
  protected:
   void InitFlags() override {
     PgWaitQueuesTest::InitFlags();
-    // Concurrent DDL requires object locking, so keep the two flags consistent.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_locking_for_table_locks) = false;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_concurrent_ddl) = false;
+    ToggleDDLMode(/* use_legacy = */ true);
   }
 };
 
@@ -1876,10 +1868,9 @@ TEST_P(PgWaitQueueRF1Test, YB_DISABLE_TEST_IN_TSAN(TestDetectorPreservesBlockerS
                conn2.CommitTransaction().ok());
 }
 
-// When a blocker transaction is aborted by a conflicting DDL or a high pri DML with NOWAIT set,
-// the waiters blocked on this now aborted blocker can be resumed once the participant realizes
-// the abort and signals the wait-queue. The below test asserts that the participant signals the
-// wait-queue once it realizes the abort of a transaction.
+// When a blocker transaction is aborted, the waiters blocked on it can be resumed once the
+// participant realizes the abort and signals the wait-queue. The below test asserts that the
+// participant signals the wait-queue once it realizes the abort of a transaction.
 TEST_P(PgWaitQueueRF1Test, TestAbortSignalDeliveredOnTxnAbort) {
   // Tune the flags so as to prevent other ways of the waiter being resumed from the wait-queue.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_refresh_waiter_timeout_ms) = 600000;
@@ -1889,10 +1880,9 @@ TEST_P(PgWaitQueueRF1Test, TestAbortSignalDeliveredOnTxnAbort) {
   ASSERT_OK(setup_conn.Execute("CREATE TABLE foo (k INT PRIMARY KEY, v INT)"));
   ASSERT_OK(setup_conn.Execute("INSERT INTO foo SELECT generate_series(0, 10), 0"));
 
-  auto low_pri_blocker_conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(low_pri_blocker_conn.Execute("SET yb_transaction_priority_upper_bound=0.5"));
-  ASSERT_OK(low_pri_blocker_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
-  ASSERT_OK(low_pri_blocker_conn.Execute("UPDATE foo SET v=v+1 WHERE k=1"));
+  auto blocker_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(blocker_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(blocker_conn.Execute("UPDATE foo SET v=v+1 WHERE k=1"));
 
   yb::SyncPoint::GetInstance()->LoadDependency({
     {"WaitQueue::Impl::SetupWaiterUnlocked:1", "TestAbortSignalDeliveredOnTxnAbort"}});
@@ -1908,25 +1898,18 @@ TEST_P(PgWaitQueueRF1Test, TestAbortSignalDeliveredOnTxnAbort) {
   });
   // Wait for the blocked request to enter the wait-queue.
   TEST_SYNC_POINT("TestAbortSignalDeliveredOnTxnAbort");
-  auto high_pri_conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(high_pri_conn.Execute("SET yb_transaction_priority_lower_bound=0.6"));
-  ASSERT_OK(high_pri_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
-  // This would abort the low_pri_blocker. If NOWAIT is ever re-worked to error out instead of
-  // aborting conflciting low priority txns, the below assert would fail. Re-work the test then.
-  ASSERT_OK(high_pri_conn.Fetch("SELECT * FROM foo WHERE k=1 FOR UPDATE NOWAIT"));
-  ASSERT_OK(high_pri_conn.CommitTransaction());
+  ASSERT_OK(blocker_conn.RollbackTransaction());
+  // With TEST_disable_proactive_txn_cleanup_on_abort set, the rollback doesn't tell the participant
+  // of the abort. The participant learns of it when the conflict resolution of the NOWAIT statement
+  // looks up the status of the blocker. Whether the statement itself gets the lock doesn't matter.
+  auto probe_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(probe_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  WARN_NOT_OK(
+      probe_conn.Fetch("SELECT * FROM foo WHERE k=1 FOR UPDATE NOWAIT"), "NOWAIT probe failed");
+  ASSERT_OK(probe_conn.RollbackTransaction());
 
   ASSERT_EQ(status_future.wait_for(5s * kTimeMultiplier), std::future_status::ready)
       << "Expected waiter to have been resolved by now.";
-  // Note: The waiter would always go through because of the explicit synchronization in the test
-  // - low pri update goes through
-  // - another update enters the wait-queue blocked on the prior
-  // - a high pri NOWAIT comes in aborts the first update (note that at this point, the high pri
-  //   txn holds the shared in-memory locks. So even if the waiter above is in the process of being
-  //   resumed, it will block re-acquiring the shared in-memory locks).
-  // - high pri txn replicates its op, releases the shared in-memory locks.
-  // - the waiter now re-does conflict resolution, re-enters the wait-queue, and is resumed only
-  //   after the high pri txn commits.
   ASSERT_OK(status_future.get());
 }
 
@@ -2007,10 +1990,6 @@ class PgWaitQueuesWithRetriesTest : public PgMiniTestBase {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_wait_queues) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_read_committed_isolation) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_pg_conf_csv) = "yb_debug_log_internal_restarts=true";
-    // TODO(#24877): Remove the below once we enable query layer retries for object locking.
-    // Concurrent DDL requires object locking, so keep the two flags consistent.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_locking_for_table_locks) = false;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_concurrent_ddl) = false;
     PgMiniTestBase::SetUp();
   }
 };

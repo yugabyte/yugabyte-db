@@ -3,6 +3,7 @@ package com.yugabyte.yw.commissioner.tasks;
 
 import static play.mvc.Http.Status.BAD_REQUEST;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
@@ -13,6 +14,7 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ChangeMasterConfig;
 import com.yugabyte.yw.commissioner.tasks.subtasks.CheckServiceLiveness;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ConfirmEditRollbackMembership;
+import com.yugabyte.yw.commissioner.tasks.subtasks.UpdatePlacementInfo.ModifyUniverseConfig;
 import com.yugabyte.yw.common.DnsManager;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlacementInfoUtil.SelectMastersResult;
@@ -22,16 +24,19 @@ import com.yugabyte.yw.common.TableSpaceUtil;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.gflags.GFlagsUtil;
+import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.ManagedLoadBalancer;
+import com.yugabyte.yw.models.helpers.ManagedLoadBalancerState;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.MasterState;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -45,16 +50,21 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.yb.CommonNet.PlacementInfoPB;
 
 @Slf4j
 public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
 
   protected UniverseDefinitionTaskParams prevState;
+
+  // Whether an editCluster call above queued the placement push, which carries every cluster.
+  protected boolean placementPushQueued;
 
   @Inject
   public EditUniverseTaskBase(BaseTaskDependencies baseTaskDependencies) {
@@ -176,6 +186,13 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
         });
 
     createCheckNodeCommandExecutionTasks(liveNodes);
+  }
+
+  /** YBA pushes the universe key to each master the edit starts, so check it first. */
+  protected void createCheckUniverseKeyForAddedMasters(Universe universe) {
+    if (!getAddedMasters().isEmpty() && checksUniverseKeyOnThisTry(universe)) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
   }
 
   protected Set<NodeDetails> getAddedMasters() {
@@ -379,7 +396,14 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
       // removal.safe.
       createMarkRollbackUnsafeTaskOnce();
       maybeMoveMasters(
-          universe, clusters, liveNodes, newMasters, newTservers, mastersToStop, removeMasters);
+          universe,
+          clusters,
+          liveNodes,
+          newMasters,
+          existingNodesToStartMaster,
+          newTservers,
+          mastersToStop,
+          removeMasters);
     }
     if (!newTservers.isEmpty() || !tserversToBeRemoved.isEmpty()) {
       // Unblacklisting ADDs can allow tablet placement; end the rollback-safe window first.
@@ -391,10 +415,26 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
               false /* isLeaderBlacklist */)
           .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
     }
-    // Placement change remains a checkpoint for edits with no tserver add/remove (idempotent).
-    createMarkRollbackUnsafeTaskOnce();
-    createPlacementInfoTask(null /* additional blacklist */, taskParams().clusters)
-        .setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
+    // The push carries every cluster's target placement, so it ends the rollback-safe window for
+    // all of them. A cluster that changes neither its nodes nor its pushed placement leaves it to
+    // one that does, or to the caller after the cluster loop: the unchanged primary of a read
+    // replica edit would otherwise push before the read replica creates its VMs. A cluster that
+    // changes nodes still pushes here, ahead of its master moves and node destroys.
+    boolean changesNodes =
+        !nodesToProvision.isEmpty()
+            || !nodesToBeRemoved.isEmpty()
+            || !newMasters.isEmpty()
+            || !removeMasters.isEmpty()
+            || !newTservers.isEmpty()
+            || !tserversToBeRemoved.isEmpty();
+    // On a retry, existingCluster is the saved cluster, which reads the same once this cluster's
+    // UpdateUniverseIntent ran. Its push ran before that in the earlier attempt.
+    if (moveMastersFirst || changesNodes || !isPushedPlacementSame(existingCluster, cluster)) {
+      createMarkRollbackUnsafeTaskOnce();
+      createPlacementInfoTask(null /* additional blacklist */, taskParams().clusters)
+          .setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
+      placementPushQueued = true;
+    }
 
     if (cluster.isGeoPartitioned() && cluster.userIntent.enableYSQL) {
       boolean autoTablespaceUpdate =
@@ -418,6 +458,10 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
             toMove.add(partition);
           }
         }
+      }
+      if (!newPartitions.isEmpty() || !toMove.isEmpty()) {
+        // A tablespace change can come without a placement push from this cluster.
+        createMarkRollbackUnsafeTaskOnce();
       }
       if (!newPartitions.isEmpty()) {
         createTablespacesTasks(newPartitions, false);
@@ -448,6 +492,12 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
           .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
     }
 
+    if (ManagedLoadBalancerUtil.isEnabled(cluster)
+        && ManagedLoadBalancerUtil.usesOwnLoadBalancer(cluster)) {
+      // A takeover registers the nodes in the user's load balancer and then clears its names, so
+      // a rollback would treat it as ours and could delete it.
+      createMarkRollbackUnsafeTaskOnce();
+    }
     // Add new nodes to load balancer.
     createManageLoadBalancerTasks(
         createLoadBalancerMap(taskParams(), ImmutableList.of(cluster), null, null));
@@ -458,7 +508,14 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
     if (!moveMastersFirst) {
       // An example task is EditUniverse where multiple nodes are moved including full-move.
       maybeMoveMasters(
-          universe, clusters, liveNodes, newMasters, newTservers, mastersToStop, removeMasters);
+          universe,
+          clusters,
+          liveNodes,
+          newMasters,
+          existingNodesToStartMaster,
+          newTservers,
+          mastersToStop,
+          removeMasters);
     }
     if (!nodesToProvision.isEmpty()) {
       // Set the new nodes' state to live after the processes are running.
@@ -495,6 +552,21 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
           .setSubTaskGroupType(SubTaskGroupType.RemovingUnusedServers);
     }
 
+    // Delete the load balancers of the cluster that the new placement does not call for, after
+    // their nodes are gone. This also cleans up a load balancer left by an edit that was rolled
+    // back.
+    ManagedLoadBalancerState lbState = universe.getUniverseDetails().getManagedLoadBalancerState();
+    List<ManagedLoadBalancer> plannedLbs =
+        ManagedLoadBalancerUtil.planLoadBalancers(cluster, lbState);
+    Predicate<ManagedLoadBalancer> isUnplannedLb =
+        lb ->
+            lb.getClusterUuid().equals(cluster.uuid) && plannedLbs.stream().noneMatch(lb::matches);
+    if (!getManagedLoadBalancersToDelete(isUnplannedLb).isEmpty()) {
+      // Rollback can't recreate a deleted load balancer.
+      createMarkRollbackUnsafeTaskOnce();
+    }
+    createDeleteManagedLoadBalancerTasks(isUnplannedLb, false /* ignoreErrors */);
+
     // Stop scrapping metrics from TServers that is set to be removed
     if (!newTservers.isEmpty()
         || !newMasters.isEmpty()
@@ -506,19 +578,41 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
     }
 
     if (!tserversToBeRemoved.isEmpty()) {
-      Duration sleepBeforeStart =
-          confGetter.getConfForScope(
-              universe, UniverseConfKeys.ybEditWaitDurationBeforeBlacklistClear);
-      if (sleepBeforeStart.compareTo(Duration.ZERO) > 0) {
-        createWaitForDurationSubtask(universe, sleepBeforeStart)
-            .setSubTaskGroupType(SubTaskGroupType.RemovingUnusedServers);
-      }
-      createModifyBlackListTask(
-              null /* addNodes */,
-              tserversToBeRemoved /* removeNodes */,
-              false /* isLeaderBlacklist */)
-          .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+      createClearTserverBlacklistTasks(universe, tserversToBeRemoved);
     }
+  }
+
+  /**
+   * Whether UpdatePlacementInfo would push the same placement for this cluster before and after the
+   * edit: its replicas per zone and replication factor, and for the primary the leader zones.
+   */
+  @VisibleForTesting
+  static boolean isPushedPlacementSame(Cluster before, Cluster after) {
+    PlacementInfoPB.Builder beforePB = PlacementInfoPB.newBuilder();
+    PlacementInfoPB.Builder afterPB = PlacementInfoPB.newBuilder();
+    ModifyUniverseConfig.generatePlacementInfoPB(beforePB, before);
+    ModifyUniverseConfig.generatePlacementInfoPB(afterPB, after);
+    if (!beforePB.build().equals(afterPB.build())) {
+      return false;
+    }
+    return after.clusterType != ClusterType.PRIMARY
+        || leaderZones(before).equals(leaderZones(after));
+  }
+
+  // UpdatePlacementInfo takes the leader ranks from placementInfo and the affinitized zones from
+  // the overall placement.
+  private static List<Map<UUID, List<Object>>> leaderZones(Cluster cluster) {
+    return Stream.of(cluster.placementInfo, cluster.getOverallPlacement())
+        .map(
+            placement ->
+                placement
+                    .azStream()
+                    .collect(
+                        Collectors.toMap(
+                            az -> az.uuid,
+                            az -> List.<Object>of(az.isAffinitized, az.leaderPreference),
+                            (a, b) -> a)))
+        .collect(Collectors.toList());
   }
 
   protected void updateGFlagsForTservers(Cluster cluster, Universe universe) {
@@ -529,8 +623,6 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
             .collect(Collectors.toList());
     UpgradeTaskBase.sortTServersInRestartOrder(universe, tservers);
     removeFromLeaderBlackListIfAvailable(tservers, SubTaskGroupType.UpdatingGFlags);
-    SubTaskGroup subTaskGroup =
-        createSubTaskGroup("AnsibleConfigureServers", SubTaskGroupType.UpdatingGFlags);
     for (NodeDetails nodeDetails : tservers) {
       stopProcessesOnNodes(
           Collections.singletonList(nodeDetails),
@@ -548,7 +640,12 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
               ServerType.TSERVER,
               UpgradeTaskParams.UpgradeTaskType.GFlags,
               UpgradeTaskParams.UpgradeTaskSubType.None);
-      params.gflags = cluster.userIntent.tserverGFlags;
+      // getAnsibleConfigureServerParams reads the DB copy, which does not have this edit's intent.
+      params.gflags =
+          GFlagsUtil.getGFlagsForNode(
+              nodeDetails, ServerType.TSERVER, cluster, universe.getUniverseDetails().clusters);
+      SubTaskGroup subTaskGroup =
+          createSubTaskGroup("AnsibleConfigureServers", SubTaskGroupType.UpdatingGFlags);
       AnsibleConfigureServers task = createTask(AnsibleConfigureServers.class);
       task.initialize(params);
       task.setUserTaskUUID(getUserTaskUUID());
@@ -627,6 +724,7 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
       Collection<Cluster> clusters,
       Set<NodeDetails> liveNodes,
       Set<NodeDetails> newMasters,
+      Set<NodeDetails> existingNodesToStartMaster,
       Set<NodeDetails> newTservers,
       Set<NodeDetails> mastersToStop,
       Set<NodeDetails> removeMasters) {
@@ -650,6 +748,12 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
               .collect(Collectors.toSet());
       Set<NodeDetails> currentLiveMasters =
           liveNodes.stream().filter(n -> n.isMaster).collect(Collectors.toSet());
+      // Task params, since a retry can see removed nodes past ToBeRemoved in the DB.
+      Set<String> leavingNodes =
+          PlacementInfoUtil.getNodesToBeRemoved(taskParams().nodeDetailsSet).stream()
+              .map(n -> n.nodeName)
+              .collect(Collectors.toSet());
+      Set<NodeDetails> demotedStayingNodes = new HashSet<>();
       // Now finalize the master quorum change tasks.
       createMoveMastersTasks(
           SubTaskGroupType.ConfigureUniverse,
@@ -672,6 +776,10 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
             }
             createMasterAddressUpdateTask(
                 universe, currentLiveMasters, allLiveTservers, false /* ignore error */);
+            if (opType == ChangeMasterConfig.OpType.RemoveMaster
+                && !leavingNodes.contains(node.nodeName)) {
+              demotedStayingNodes.add(node);
+            }
           });
       if (!mastersToStop.isEmpty()) {
         createStopServerTasks(
@@ -685,6 +793,9 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
       }
       // Do this once after all the master addresses are frozen as this is expensive.
       createXClusterConfigUpdateMasterAddressesTask();
+      // Existing nodes whose master role changed.
+      queueOtelCollectorConfigRewrite(
+          Sets.union(existingNodesToStartMaster, demotedStayingNodes), false /* ignoreErrors */);
     }
   }
 
@@ -762,18 +873,22 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
 
   /**
    * Nodes present in the current universe but absent from {@code before} (by name) are the ones the
-   * failed edit added. Always enqueue them for force-delete; missing instances are handled by
-   * {@code isForceDelete}. Universe details converge via restore of {@code before}.
+   * failed edit added. Always enqueue them for destroy. On a cloud a missing instance is fine
+   * because destroy succeeds when it is already gone; onprem destroys are forced. Universe details
+   * converge via restore of {@code before}. A checkpoint with no before nodes is refused, since
+   * every node would then count as added. The precheck calls this, so nothing is destroyed.
    */
   protected Set<NodeDetails> collectAddedNodesToDestroy(
       Universe universe, UniverseDefinitionTaskParams before) {
+    if (before == null || before.nodeDetailsSet == null || before.nodeDetailsSet.isEmpty()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "Cannot roll back edit universe: the checkpoint has no before topology");
+    }
     Set<String> beforeNames =
-        before.nodeDetailsSet == null
-            ? Set.of()
-            : before.nodeDetailsSet.stream()
-                .map(NodeDetails::getNodeName)
-                .filter(Objects::nonNull)
-                .collect(Collectors.toSet());
+        before.nodeDetailsSet.stream()
+            .map(NodeDetails::getNodeName)
+            .filter(Objects::nonNull)
+            .collect(Collectors.toSet());
 
     Set<NodeDetails> toDestroy = new HashSet<>();
     for (NodeDetails node : universe.getNodes()) {
@@ -906,8 +1021,7 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
     // Capture ADD IPs before destroy removes nodes from YBA details.
     params.destroyedNodeIps =
         nodesToDestroy.stream()
-            .filter(n -> n.cloudInfo != null && StringUtils.isNotBlank(n.cloudInfo.private_ip))
-            .map(n -> n.cloudInfo.private_ip)
+            .flatMap(n -> Util.getNodeIps(n).stream())
             .collect(Collectors.toSet());
     ConfirmEditRollbackMembership task = createTask(ConfirmEditRollbackMembership.class);
     task.initialize(params);
