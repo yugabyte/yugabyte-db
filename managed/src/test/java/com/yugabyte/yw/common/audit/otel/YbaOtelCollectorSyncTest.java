@@ -16,6 +16,7 @@ import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.AssertHelper;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.aeon.AeonIntegrationService;
 import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
@@ -79,6 +80,10 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
     Config config =
         ConfigFactory.parseMap(ImmutableMap.of(YbaOtelCollectorSync.CONFIG_DIR_KEY, configDir))
             .withFallback(app.config());
+    return sync(config);
+  }
+
+  private YbaOtelCollectorSync sync(Config config) {
     return new YbaOtelCollectorSync(
         config,
         app.injector().instanceOf(RuntimeConfGetter.class),
@@ -87,6 +92,34 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
         app.injector().instanceOf(AeonIntegrationService.class),
         app.injector().instanceOf(AeonMetricsExport.class),
         app.injector().instanceOf(MetricService.class));
+  }
+
+  private YbaOtelCollectorSync logExportSync(String configDir, String password) {
+    Config config =
+        ConfigFactory.parseString(
+                """
+                yb.yba_otel_collector {
+                  config_dir = "%s"
+                  log_export {
+                    enabled = true
+                    endpoint = "https://logs.example.com/v1/logs"
+                    username = "user"
+                    password = "%s"
+                    resource_attributes = {
+                      "deployment.environment.name": "prod", "cloud.provider": "aws"
+                    }
+                    tags = {"region": "us-west-2", "cloud": "aws"}
+                    files = [
+                      { service = "yba-ctl", path = "/opt/yba-ctl/yba-ctl.log", format = "logrus" }
+                      { service = "byoc-api-proxy", path = "/logs/proxy.log", format = "json" }
+                    ]
+                  }
+                }
+                log.override.path = "/opt/yugabyte/data/logs"
+                """
+                    .formatted(configDir, password))
+            .withFallback(app.config());
+    return sync(config);
   }
 
   private AeonIntegration integration(String token) {
@@ -407,10 +440,63 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
   }
 
   @Test
+  public void logsAreExportedWithoutAnyAeonIntegration() throws Exception {
+    logExportSync(dir.toString(), "s3cret").sync(false);
+
+    String config = Files.readString(dir.resolve("config.yml"));
+    assertEquals(
+        TestUtils.readResource("audit/yba_collector_logs_config.yml"),
+        config.replace(dir.toString(), "/opt/yugabyte/data/otel-collector"));
+    assertFalse(config.contains("s3cret"));
+    Path password = dir.resolve("secrets/log_export.password");
+    assertEquals("s3cret", Files.readString(password));
+    assertEquals(
+        "rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(password)));
+    assertExpected(1);
+  }
+
+  @Test
+  public void anHaStandbyExportsItsLogsButNoMetrics() throws Exception {
+    vmUniverse(integration);
+    YbaOtelCollectorSync logs = logExportSync(dir.toString(), "s3cret");
+    logs.sync(false);
+    assertTrue(Files.readString(dir.resolve("config.yml")).contains("metrics/aeon_"));
+
+    logs.sync(true);
+
+    String config = Files.readString(dir.resolve("config.yml"));
+    assertFalse(config.contains("metrics/aeon_"));
+    assertTrue(config.contains("logs/yba_logs"));
+    assertTrue(Files.exists(dir.resolve("secrets/log_export.password")));
+  }
+
+  @Test
+  public void aNewLogExportPasswordReplacesItsFileOnly() throws Exception {
+    logExportSync(dir.toString(), "old").sync(false);
+    String config = Files.readString(dir.resolve("config.yml"));
+
+    logExportSync(dir.toString(), "new").sync(false);
+
+    assertEquals(config, Files.readString(dir.resolve("config.yml")));
+    assertEquals("new", Files.readString(dir.resolve("secrets/log_export.password")));
+  }
+
+  @Test
+  public void turningLogExportOffStopsTheCollector() throws Exception {
+    logExportSync(dir.toString(), "s3cret").sync(false);
+
+    sync.sync(false);
+
+    assertFalse(Files.exists(dir.resolve("config.yml")));
+    assertFalse(Files.exists(dir.resolve("secrets/log_export.password")));
+    assertExpected(0);
+  }
+
+  @Test
   public void withoutAConfigDirNothingIsWritten() {
     vmUniverse(integration);
 
-    sync("").sync(false);
+    logExportSync("", "s3cret").sync(false);
 
     assertFalse(Files.exists(dir));
     // A YBA run from source has no collector next to it: the alert must not fire.

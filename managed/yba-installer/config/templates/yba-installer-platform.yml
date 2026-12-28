@@ -108,6 +108,23 @@ services:
         # Where YBA writes the configuration of the otel-collector service that runs next to it.
         yba_otel_collector.config_dir = "{{ baseInstall }}/data/otel-collector"
         yba_otel_collector.metrics_port = {{ yamlPath "otelCollector.metricsPort" }}
+        {{ if logExportEnabled }}
+        yba_otel_collector.log_export {
+          enabled = true
+          endpoint = {{ yamlPathJson "otelCollector.logExport.endpoint" }}
+          username = {{ yamlPathJson "otelCollector.logExport.username" }}
+          password = {{ yamlPathJson "otelCollector.logExport.password" }}
+          resource_attributes = {{ yamlPathJson "otelCollector.logExport.resourceAttributes" }}
+          tags = {{ yamlPathJson "otelCollector.logExport.tags" }}
+          # YBA adds its own log. A service that logs JSON to a file needs only a line here.
+          files = [
+            { service = "yba-ctl", path = "{{ ybactlLogFile }}", format = "logrus" }
+            {{- if eq (yamlPath "byocApiProxy.enabled") "true" }}
+            { service = "byoc-api-proxy", path = "{{ baseInstall }}/data/logs/byoc-api-proxy.log", format = "json" }
+            {{- end }}
+          ]
+        }
+        {{ end }}
         {{ end }}
         metrics.scrape_interval = "{{ yamlPath "prometheus.scrapeInterval" }}"
         metrics.scrape_interval_standby = "{{ yamlPath "prometheus.scrapeInterval" }}"

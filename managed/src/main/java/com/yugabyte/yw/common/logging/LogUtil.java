@@ -48,8 +48,13 @@ public class LogUtil {
   private static final String LOG_OVERRIDE_PATH_SYS_PROPERTY = "log.override.path";
   private static final String YB_CLOUD_ENABLED_SYS_PROPERTY = "yb.cloud.enabled";
   private static final String APPLICATION_HOME_SYS_PROPERTY = "application.home";
+  private static final String LOG_EXPORT_ENABLED_SYS_PROPERTY =
+      "yb.yba_otel_collector.log_export.enabled";
   private static final String[] fixedLogbackSysProperties = {
-    LOG_OVERRIDE_PATH_SYS_PROPERTY, YB_CLOUD_ENABLED_SYS_PROPERTY, APPLICATION_HOME_SYS_PROPERTY
+    LOG_OVERRIDE_PATH_SYS_PROPERTY,
+    YB_CLOUD_ENABLED_SYS_PROPERTY,
+    APPLICATION_HOME_SYS_PROPERTY,
+    LOG_EXPORT_ENABLED_SYS_PROPERTY
   };
 
   private static final String AUDIT_LOG_OUTPUT_TO_STDOUT_KEY = "yb.audit.log.outputToStdout";

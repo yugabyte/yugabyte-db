@@ -193,6 +193,9 @@ public class OtelCollectorConfigGenerator {
   /** What the memory limiter of the collector next to YBA holds it to. */
   static final int YBA_COLLECTOR_MEMORY_LIMIT_MIB = 400;
 
+  /** Names the components that send the logs of YBA and the services next to it. */
+  private static final String YBA_LOGS = "yba_logs";
+
   private static final String EXPORT_PURPOSE_AEON = "AEON_METRICS_EXPORT";
 
   /**
@@ -1582,9 +1585,15 @@ public class OtelCollectorConfigGenerator {
    * own, whose receiver federates from YBA's Prometheus the series its targets file names: one
    * target per universe and selector, each scraped at the integration's interval. Targets and keys
    * live in files the collector rereads, so only a change in the integrations changes this config.
+   *
+   * @param source may be null when there are no {@code exports}
+   * @param logExport adds a pipeline for logs unless null
    */
   public String generateYbaCollectorConfig(
-      YbaPrometheusSource source, int metricsPort, List<YbaAeonExport> exports) {
+      @Nullable YbaPrometheusSource source,
+      int metricsPort,
+      List<YbaAeonExport> exports,
+      @Nullable YbaLogExport logExport) {
     OtelCollectorConfigFormat cfg = new OtelCollectorConfigFormat();
     OtelCollectorConfigFormat.Service service = new OtelCollectorConfigFormat.Service();
     // YBA's Prometheus, on the same host or in the same pod, scrapes the collector's own metrics,
@@ -1652,11 +1661,200 @@ public class OtelCollectorConfigGenerator {
               cfg.getProcessors().get(PROCESSOR_PREFIX_MEMORY_LIMITER + name))
           .setLimit_mib(YBA_COLLECTOR_MEMORY_LIMIT_MIB);
     }
+    if (logExport != null) {
+      addYbaLogsPipeline(cfg, service, logExport);
+    }
 
     Object plainConfig = Json.mapper().convertValue(cfg, Object.class);
     StringWriter writer = new StringWriter();
     collectorConfigYaml().dump(plainConfig, writer);
     return writer.toString();
+  }
+
+  /** How the lines of a log file the collector next to YBA exports are written. */
+  public enum YbaLogFormat {
+    /** One logstash-style object per line. */
+    JSON(
+        "\"@timestamp\"\\s*:\\s*\"(?P<ts>[^\"]+)\".*?\"level\"\\s*:\\s*\"(?P<level>[A-Za-z]+)\"",
+        null),
+    /** logrus' text formatter without quotes, whose messages can span lines. */
+    LOGRUS("^time=\"?(?P<ts>[^\\s\"]+)\"? level=(?P<level>[a-z]+)", "^time=\\S+ level=");
+
+    private final String regex;
+    private final String lineStartPattern;
+
+    YbaLogFormat(String regex, String lineStartPattern) {
+      this.regex = regex;
+      this.lineStartPattern = lineStartPattern;
+    }
+  }
+
+  /** A log file, or a glob for one and its rolled files, and the service that writes it. */
+  public record YbaLogFile(String service, String path, YbaLogFormat format) {}
+
+  /**
+   * Where the collector next to YBA sends logs, and what it adds to them. {@code storageDir} keeps
+   * how far each file was read and what is still to be sent.
+   */
+  public record YbaLogExport(
+      String endpoint,
+      String username,
+      String passwordFile,
+      String storageDir,
+      Map<String, String> resourceAttributes,
+      Map<String, String> tags,
+      List<YbaLogFile> files) {}
+
+  /**
+   * One pipeline that sends every file of the export. The lines go out as they are: Datadog turns a
+   * JSON body into attributes, as it does for the logs collected from a managed YBA's stdout.
+   */
+  private void addYbaLogsPipeline(
+      OtelCollectorConfigFormat cfg,
+      OtelCollectorConfigFormat.Service service,
+      YbaLogExport export) {
+    String storageName = "file_storage/" + YBA_LOGS;
+    OtelCollectorConfigFormat.StorageExtension storage =
+        new OtelCollectorConfigFormat.StorageExtension();
+    storage.setDirectory(export.storageDir());
+    storage.setCreate_directory(true);
+    cfg.getExtensions().put(storageName, storage);
+
+    String ddtags =
+        export.tags().entrySet().stream()
+            .map(tag -> tag.getKey() + ":" + tag.getValue())
+            .collect(Collectors.joining(","));
+    List<String> receivers = new ArrayList<>();
+    for (YbaLogFile file : export.files()) {
+      Map<String, String> resource = new TreeMap<>(export.resourceAttributes());
+      resource.put("service.name", file.service());
+      Map<String, String> attributes = new TreeMap<>();
+      attributes.put("datadog.log.source", file.service());
+      if (!ddtags.isEmpty()) {
+        attributes.put("ddtags", ddtags);
+      }
+      RetryConfig retry = new RetryConfig();
+      retry.setEnabled(true);
+      // Never gives up, as in the exporter.
+      retry.setMax_elapsed_time("0s");
+
+      OtelCollectorConfigFormat.FileLogReceiver receiver =
+          new OtelCollectorConfigFormat.FileLogReceiver();
+      receiver.setInclude(ImmutableList.of(file.path()));
+      receiver.setStart_at("beginning");
+      receiver.setStorage(storageName);
+      receiver.setRetry_on_failure(retry);
+      receiver.setResource(resource);
+      receiver.setAttributes(attributes);
+      receiver.setOperators(ybaLogOperators(file.format()));
+      if (file.format().lineStartPattern != null) {
+        OtelCollectorConfigFormat.MultilineConfig multiline =
+            new OtelCollectorConfigFormat.MultilineConfig();
+        multiline.setLine_start_pattern(file.format().lineStartPattern);
+        receiver.setMultiline(multiline);
+      }
+      String receiverName = RECEIVER_PREFIX_FILELOG + file.service();
+      cfg.getReceivers().put(receiverName, receiver);
+      receivers.add(receiverName);
+    }
+
+    String memoryLimiterName = PROCESSOR_PREFIX_MEMORY_LIMITER + YBA_LOGS;
+    OtelCollectorConfigFormat.MemoryLimiterProcessor memoryLimiter =
+        new OtelCollectorConfigFormat.MemoryLimiterProcessor();
+    memoryLimiter.setCheck_interval("5s");
+    memoryLimiter.setLimit_mib(YBA_COLLECTOR_MEMORY_LIMIT_MIB);
+    cfg.getProcessors().put(memoryLimiterName, memoryLimiter);
+
+    String authName = "basicauth/" + YBA_LOGS;
+    OtelCollectorConfigFormat.ClientAuth clientAuth = new OtelCollectorConfigFormat.ClientAuth();
+    clientAuth.setUsername(export.username());
+    clientAuth.setPassword_file(export.passwordFile());
+    OtelCollectorConfigFormat.BasicAuthExtension auth =
+        new OtelCollectorConfigFormat.BasicAuthExtension();
+    auth.setClient_auth(clientAuth);
+    cfg.getExtensions().put(authName, auth);
+    service.setExtensions(new ArrayList<>(cfg.getExtensions().keySet()));
+
+    OtelCollectorConfigFormat.AuthConfig authConfig = new OtelCollectorConfigFormat.AuthConfig();
+    authConfig.setAuthenticator(authName);
+    OtelCollectorConfigFormat.OTLPExporter exporter = new OtelCollectorConfigFormat.OTLPExporter();
+    exporter.setLogs_endpoint(export.endpoint());
+    exporter.setCompression("gzip");
+    exporter.setAuth(authConfig);
+    exporter.setSending_queue(ybaLogsQueue(storageName));
+    RetryConfig retry = new RetryConfig();
+    retry.setEnabled(true);
+    retry.setInitial_interval("5s");
+    retry.setMax_interval("5m");
+    // Never gives up. A long outage fills the queue, which then holds back the receivers.
+    retry.setMax_elapsed_time("0s");
+    exporter.setRetry_on_failure(retry);
+    String exporterName = "otlphttp/" + YBA_LOGS;
+    cfg.getExporters().put(exporterName, exporter);
+
+    OtelCollectorConfigFormat.Pipeline pipeline = new OtelCollectorConfigFormat.Pipeline();
+    pipeline.setReceivers(receivers);
+    pipeline.setProcessors(ImmutableList.of(memoryLimiterName));
+    pipeline.setExporters(ImmutableList.of(exporterName));
+    service.getPipelines().put(PIPELINE_PREFIX_LOGS + YBA_LOGS, pipeline);
+  }
+
+  /** On disk, so a collector restart loses nothing, and in batches a log intake accepts. */
+  private static OtelCollectorConfigFormat.QueueConfig ybaLogsQueue(String storageName) {
+    OtelCollectorConfigFormat.QueueBatchConfig batch =
+        new OtelCollectorConfigFormat.QueueBatchConfig();
+    batch.setFlush_timeout("5s");
+    batch.setSizer("bytes");
+    batch.setMin_size(1_000_000L);
+    // Datadog takes at most 5 MB of uncompressed logs in one request.
+    batch.setMax_size(4_000_000L);
+    OtelCollectorConfigFormat.QueueConfig queue = new OtelCollectorConfigFormat.QueueConfig();
+    queue.setEnabled(true);
+    queue.setStorage(storageName);
+    queue.setSizer("bytes");
+    queue.setQueue_size(500_000_000L);
+    queue.setBlock_on_overflow(true);
+    queue.setBatch(batch);
+    return queue;
+  }
+
+  /** Reads a log's time and level from its line, and leaves the line as it is. */
+  private static List<OtelCollectorConfigFormat.Operator> ybaLogOperators(YbaLogFormat format) {
+    OtelCollectorConfigFormat.OperatorTimestamp timestamp =
+        new OtelCollectorConfigFormat.OperatorTimestamp();
+    timestamp.setParse_from("attributes.ts");
+    timestamp.setLayout_type("gotime");
+    timestamp.setLayout("2006-01-02T15:04:05.999999999Z07:00");
+    OtelCollectorConfigFormat.OperatorSeverity severity =
+        new OtelCollectorConfigFormat.OperatorSeverity();
+    severity.setParse_from("attributes.level");
+    OtelCollectorConfigFormat.RegexOperator parser = new OtelCollectorConfigFormat.RegexOperator();
+    parser.setType("regex_parser");
+    parser.setRegex(format.regex);
+    // A line in another form, such as a JVM's own output, is sent without them.
+    parser.setOn_error("send_quiet");
+    parser.setTimestamp(timestamp);
+    parser.setSeverity(severity);
+    List<OtelCollectorConfigFormat.Operator> operators = new ArrayList<>();
+    operators.add(parser);
+    if (format == YbaLogFormat.LOGRUS) {
+      // yba-ctl's debug entries hold the config files it renders, passwords included. Entries
+      // without a level are dropped too, as they can be a part of one.
+      OtelCollectorConfigFormat.FilterOperator filter =
+          new OtelCollectorConfigFormat.FilterOperator();
+      filter.setType("filter");
+      filter.setExpr("attributes.level not in [\"info\", \"warning\", \"error\"]");
+      operators.add(filter);
+    }
+    for (String field : List.of("ts", "level")) {
+      OtelCollectorConfigFormat.RemoveOperator remove =
+          new OtelCollectorConfigFormat.RemoveOperator();
+      remove.setType("remove");
+      remove.setIf("attributes." + field + " != nil");
+      remove.setField("attributes." + field);
+      operators.add(remove);
+    }
+    return operators;
   }
 
   /** Has the receiver's DB server targets leave out HELP and TYPE. */

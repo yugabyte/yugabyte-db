@@ -19,6 +19,10 @@ services:
       # Defaults; values in byoc-api-proxy.env override these when set.
       Environment="JAVA_HOME={{ installVersionDir }}/jdk-17.0.21.1+2-jre/"
       Environment="SPRING_CONFIG_ADDITIONAL_LOCATION=optional:file:{{ .AppConfigFile }}"
+      {{- if logExportEnabled }}
+      # Logs as JSON, which is how the otel-collector service exports them.
+      Environment="YBCLOUD_CONF_ENVIRONMENT=PROD"
+      {{- end }}
       EnvironmentFile=-{{ .EnvFile }}
 
       ExecStart=/bin/sh -c 'exec "${JAVA_HOME}/bin/java" \

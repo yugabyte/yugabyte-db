@@ -67,6 +67,13 @@ func nindent(spaces int, s string) string {
 	return "\n" + i
 }
 
+// GetYamlPathJson reads the key text from the input file and returns its value as JSON, which HOCON
+// reads as it is, whatever characters it holds.
+func GetYamlPathJson(path string) (string, error) {
+	out, err := json.Marshal(viper.Get(path))
+	return string(out), err
+}
+
 // GetYamlPathSliceData reads the key text from the input file and returns it as a slice of string
 func GetYamlPathSliceData(text string) []string {
 	pathString := strings.ReplaceAll(text, " ", "")
@@ -98,6 +105,9 @@ func renderTemplate(templatePath string, data any) ([]byte, error) {
 		// in the template text.
 		"yamlPath":          GetYamlPathData,
 		"yamlPathSlice":     GetYamlPathSliceData,
+		"yamlPathJson":      GetYamlPathJson,
+		"logExportEnabled":  common.IsLogExportEnabled,
+		"ybactlLogFile":     common.YbactlLogFile,
 		"installRoot":       common.GetSoftwareRoot,
 		"installVersionDir": common.GetInstallerSoftwareDir,
 		"baseInstall":       common.GetBaseInstall,

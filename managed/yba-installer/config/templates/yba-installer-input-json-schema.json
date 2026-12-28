@@ -327,6 +327,30 @@
             },
             "metricsPort": {
               "type": "integer"
+            },
+            "logExport": {
+              "description": "Export of the logs of YBA and the services next to it",
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "endpoint": {
+                  "type": "string"
+                },
+                "username": {
+                  "type": "string"
+                },
+                "password": {
+                  "type": "string"
+                },
+                "resourceAttributes": {
+                  "type": "object"
+                },
+                "tags": {
+                  "type": "object"
+                }
+              }
             }
           }
         },
