@@ -669,6 +669,47 @@
         "onlinePrerequisite": "The universe must already be registered on the destination Perf Advisor before connected mode can be enabled.",
         "advancedObservabilityLicenseNotice": "<strong>Advanced Observability is a licensed feature.</strong> Please confirm your organization has an Advanced Observability license. If not, contact your Yugabyte account team."
       },
+      "perfMonitoring": {
+        "feature": {
+          "perfMonitoring": "Performance Monitoring",
+          "advancedObservability": "Advanced Observability"
+        },
+        "capability": {
+          "databases": {
+            "title": "Databases",
+            "description": "View performance data for each database, table, and tablet."
+          },
+          "clusterLoad": {
+            "title": "Cluster Load",
+            "description": "Analyze database load and identify performance bottlenecks."
+          },
+          "advancedMetrics": {
+            "title": "Advanced Metrics",
+            "description": "Build a custom dashboard of the charts you monitor."
+          }
+        },
+        "enable": {
+          "perfMonitoring": {
+            "title": "Enable Performance Monitoring?",
+            "intro": "Performance Monitoring adds this capability to <strong>{{universeName}}</strong>:",
+            "submit": "Enable Performance Monitoring"
+          },
+          "advancedObservability": {
+            "title": "Enable Advanced Observability?",
+            "intro": "Advanced Observability adds the following capabilities to <strong>{{universeName}}</strong>:",
+            "license": "Advanced Observability is a licensed feature. Enable it only if your organization has an Advanced Observability license.",
+            "submit": "Confirm License and Enable"
+          }
+        },
+        "diskSpace": "{{feature}} uses additional disk space.",
+        "changeLaterHint": "To change it later, go to <strong>Actions > Edit Performance Monitoring</strong>.",
+        "toast": {
+          "inProgress": "Updating Performance Monitoring for {{universeName}}...",
+          "perfMonitoringEnabled": "Performance Monitoring enabled for {{universeName}}. Databases is now available.",
+          "advancedObservabilityEnabled": "Advanced Observability enabled for {{universeName}}. Cluster Load and Advanced Metrics are now available.",
+          "failed": "Failed to update Performance Monitoring for {{universeName}}."
+        }
+      },
       "crossCloudFederation": {
         "menuLabel": "Edit Cross-Cloud Federated Access",
         "modalTitle": "Edit Cross-Cloud Federated Access",
@@ -1354,7 +1395,32 @@
         "clusterLoadShort": "Load",
         "databasesShort": "DBs",
         "classicMetrics": "Metrics",
+        "advancedMetrics": "Advanced Metrics",
         "new": "New",
+        "emptyState": {
+          "databases": {
+            "title": "Databases",
+            "description": "Databases shows performance data for all databases, tables, and tablets in this universe."
+          },
+          "clusterLoad": {
+            "title": "Cluster Load",
+            "description": "Analyze database load and identify performance bottlenecks."
+          },
+          "advancedMetrics": {
+            "title": "Advanced Metrics",
+            "description": "Build a custom dashboard by choosing and arranging the charts you monitor."
+          },
+          "perfMonitoring": {
+            "note": "<bold>Note: {{feature}} requires Performance Monitoring on this universe.</bold>",
+            "enable": "Enable Performance Monitoring",
+            "learnMore": "Learn more about Performance Monitoring"
+          },
+          "advancedObservability": {
+            "note": "<bold>Note: {{feature}} requires an Advanced Observability license.</bold><line>If your organization doesn't have one, contact your Yugabyte account team.</line>",
+            "enable": "Confirm License and Enable",
+            "learnMore": "Learn more about Advanced Observability"
+          }
+        },
         "metricsHeader": {
           "currentTimestamp": "Current Timestamp:",
           "allRegions": "All Regions and Clusters",

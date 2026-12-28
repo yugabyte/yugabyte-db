@@ -54,6 +54,10 @@ import {
 } from '../../../redesign/features/universe/universe-actions/support-bundle';
 import { XClusterReplication } from '../../xcluster/XClusterReplication';
 import { EnablePerfAdvisorModal } from '../../../redesign/features/universe/universe-actions/enable-perf-advisor/EnablePerfAdvisorModal';
+import {
+  EnableMonitoringFeatureModal,
+  MonitoringFeature
+} from '../../../redesign/features/universe/universe-actions/perf-monitoring/EnableMonitoringFeatureModal';
 import { PaRegistrationMode } from '../../../redesign/features/PerfAdvisor/api';
 import { EncryptionAtRest } from '../../../redesign/features/universe/universe-actions/encryption-at-rest/EncryptionAtRest';
 import { EncryptionInTransit } from '../../../redesign/features/universe/universe-actions/encryption-in-transit/EncryptionInTransit';
@@ -405,6 +409,12 @@ class UniverseDetail extends Component {
     }
   };
 
+  onPerfMonitoringLevelApplied = () => {
+    const universeUUID = this.props.universe.currentUniverse.data.universeUUID;
+    this.props.getUniversePaRegistrationStatus(universeUUID);
+    this.props.getUniverseInfo(universeUUID);
+  };
+
   isUniverseDeleting = () => {
     const updateInProgress =
       this.props.universe?.currentUniverse?.data?.universeDetails?.updateInProgress;
@@ -496,6 +506,8 @@ class UniverseDetail extends Component {
       showForceDeleteUniverseModal,
       showEnablePerfAdvisorModal,
       showEditPerfAdvisorModal,
+      showEnablePerfMonitoringFeatureModal,
+      showEnableAdvancedObservabilityFeatureModal,
       showToggleUniverseStateModal,
       showToggleBackupModal,
       showEnableYSQLModal,
@@ -651,14 +663,6 @@ class UniverseDetail extends Component {
     // Cluster Load reads Prometheus, which only advanced mode writes.
     const showClusterLoad =
       showPerfAdvisor && universePaRegistrationStatus?.data?.mode === PaRegistrationMode.ADVANCED;
-    // With yb.pa.advanced_metrics.enabled on, Perf Advisor's metrics view replaces Classic for a
-    // universe registered with Perf Advisor. Any other universe keeps Classic.
-    const showAdvancedMetrics =
-      showClassicMetrics &&
-      isEmbeddedPAEnabled &&
-      runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.PA_ADVANCED_METRICS) &&
-      ybaToPaServiceDetails?.data?.length > 0 &&
-      !!universePaRegistrationStatus?.data?.mode;
     const isLoaded = (state) => {
       const promiseState = state && getPromiseState(state);
       return !!promiseState && !promiseState.isInit() && !promiseState.isLoading();
@@ -672,11 +676,7 @@ class UniverseDetail extends Component {
           (ybaToPaServiceDetails?.data?.length > 0 && !isLoaded(universePaRegistrationStatus))));
     const isOnMonitoringPath = isMonitoringPath(location?.pathname);
     const showMonitoringTab =
-      showClassicMetrics ||
-      showQueries ||
-      showPerfAdvisor ||
-      showAdvancedMetrics ||
-      isOnMonitoringPath;
+      showClassicMetrics || showQueries || showPerfAdvisor || isOnMonitoringPath;
 
     const isAuditLogEnabled =
       runtimeConfigs?.data?.configEntries?.find(
@@ -873,6 +873,25 @@ class UniverseDetail extends Component {
     const isEditPerfMonitoringDisabled =
       isUniverseStatusPending ||
       isActionFrozen(allowedTasks, UNIVERSE_TASKS.REGISTER_UNIVERSE_TO_PERF_ADVISOR);
+    // Monitoring lists the Perf Advisor views this universe could turn on, with an empty state
+    // that enables them. Connected mode keeps its data elsewhere, so there is nothing to turn on.
+    const canGatePerfAdvisor =
+      isFeatureShown('universes.details.performance') &&
+      isEmbeddedPAEnabled &&
+      isNonEmptyArray(ybaToPaServiceDetails?.data) &&
+      !universePaused &&
+      universePaRegistrationStatus?.data?.mode !== PaRegistrationMode.ONLINE;
+    const perfMonitoringGate =
+      canGatePerfAdvisor && !universePaRegistrationStatus?.data?.success
+        ? { onEnable: showEnablePerfMonitoringFeatureModal, disabled: isPerfMonitoringDisabled }
+        : undefined;
+    const advancedObservabilityGate =
+      canGatePerfAdvisor && !universePaRegistrationStatus?.data?.advancedObservability
+        ? {
+            onEnable: showEnableAdvancedObservabilityFeatureModal,
+            disabled: isEditPerfMonitoringDisabled
+          }
+        : undefined;
     const isPauseUniverseDisabled =
       (universePaused && isUniverseStatusPending) ||
       this.isUniverseDeleting() ||
@@ -984,11 +1003,12 @@ class UniverseDetail extends Component {
               timezone={currentUser.data.timezone}
               showClassicMetrics={showClassicMetrics}
               showQueries={showQueries}
-              showAdvancedMetrics={showAdvancedMetrics}
               showClusterLoad={showClusterLoad}
               showDatabases={showPerfAdvisor}
               registrationMode={universePaRegistrationStatus?.data?.mode}
               isPerfAdvisorPending={isPerfAdvisorPending}
+              perfMonitoringGate={perfMonitoringGate}
+              advancedObservabilityGate={advancedObservabilityGate}
               classicMetrics={
                 <div className="universe-detail-content-container">
                   <CustomerMetricsPanel
@@ -2331,6 +2351,24 @@ class UniverseDetail extends Component {
           universeData={currentUniverse.data}
           perfAdvisorStatus={universePaRegistrationStatus}
         />
+        {showModal &&
+          ['enablePerfMonitoringFeatureModal', 'enableAdvancedObservabilityFeatureModal'].includes(
+            visibleModal
+          ) && (
+            <EnableMonitoringFeatureModal
+              open
+              feature={
+                visibleModal === 'enableAdvancedObservabilityFeatureModal'
+                  ? MonitoringFeature.ADVANCED_OBSERVABILITY
+                  : MonitoringFeature.PERF_MONITORING
+              }
+              universeUuid={currentUniverse.data.universeUUID}
+              universeName={currentUniverse.data.name}
+              paUuid={ybaToPaServiceDetails?.data?.[0]?.uuid}
+              onClose={closeModal}
+              onLevelApplied={this.onPerfMonitoringLevelApplied}
+            />
+          )}
 
         <EditPGCompatibilityModal
           open={showModal && visibleModal === 'enablePGCompatibility'}
