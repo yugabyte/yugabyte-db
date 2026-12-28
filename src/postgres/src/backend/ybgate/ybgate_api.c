@@ -45,7 +45,6 @@
 #include "nodes/nodeFuncs.h"
 #include "nodes/primnodes.h"
 #include "pg_yb_utils.h"
-#include "port/atomics.h"
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/guc.h"
@@ -60,42 +59,6 @@
 #include "yb/yql/pggate/util/ybc_util.h"
 #include "ybgate/ybgate_api.h"
 
-/*
- * 1 once YbgInit has set up compiled expressions. The server can serve reads
- * while YbgInit runs, so other threads may read this while it is set. The
- * barriers make the setup visible to a thread that sees 1.
- */
-static pg_atomic_uint32 yb_compiled_exprs_ready;
-
-/*
- * Prepares the process for YbgCompileExpr, before any thread compiles.
- * ExecInitExpr checks that the current user may run each function. A DocDB
- * thread has no catalog cache to look up a user, but the bootstrap superuser
- * passes these checks without it. The interpreter also fills a shared table,
- * without a lock, the first time it prepares an expression. Compiling a
- * constant here fills it.
- */
-static void
-YbInitCompiledExprs(void)
-{
-	MemoryContext memctx;
-	MemoryContext oldctx;
-
-	/* A process that hosts more than one server calls YbgInit again. */
-	if (pg_atomic_read_membarrier_u32(&yb_compiled_exprs_ready) == 1)
-		return;
-
-	memctx = CreateThreadLocalCurrentMemoryContext(NULL, "ybgate init");
-	oldctx = SetThreadLocalCurrentMemoryContext(memctx);
-
-	SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, 0);
-	(void) ExecInitExpr((Expr *) makeBoolConst(true, false), NULL);
-
-	SetThreadLocalCurrentMemoryContext(oldctx);
-	MemoryContextDelete(memctx);
-	pg_atomic_write_membarrier_u32(&yb_compiled_exprs_ready, 1);
-}
-
 YbgStatus
 YbgInit(const char *postgres_executable_path)
 {
@@ -108,7 +71,6 @@ YbgInit(const char *postgres_executable_path)
 
 	SetDatabaseEncoding(PG_UTF8);
 	YbgInitDefaultLocale();
-	YbInitCompiledExprs();
 
 	PG_STATUS_OK();
 }
@@ -218,10 +180,9 @@ struct YbgExprContextData
  * Currently assumes the expression has been checked by the planner to only
  * allow immutable functions and the node types handled below.
  * WHERE clauses are compiled with the Postgres interpreter instead, see
- * YbgCompileExpr. This tree walk still evaluates target expressions, and the
- * WHERE clauses that DocDB does not compile, see TSCallExecutor::CanCompile in
- * doc_pg_expr.cc.
- * TODO: compile those too, and then remove this tree walk.
+ * YbgCompileQual. This tree walk still evaluates target expressions, and the
+ * WHERE clauses that DocDB does not compile, see doc_pg_expr.cc.
+ * TODO(#40574): compile those too, and then remove this tree walk.
  */
 static Datum
 evalExpr(YbgExprContext ctx, Expr *expr, bool *is_null)
@@ -609,100 +570,46 @@ YbgEvalExpr(YbgPreparedExpr expr, YbgExprContext expr_ctx, uint64_t *datum, bool
 	PG_STATUS_OK();
 }
 
-struct YbgRowContextData
+struct YbgCompiledQualData
 {
 	TupleTableSlot *slot;
 	ExprContext *econtext;
-	/* The caller's memory context, saved by YbgEvalCompiledQual. */
-	MemoryContext caller_context;
+	ExprState  *qual;
 };
 
+/* The row that a request provides, for YbNotCompilableWalker. */
+typedef struct YbCompileContext
+{
+	int32_t		natts;
+	const uint32_t *typids;
+} YbCompileContext;
+
 /*
- * Builds the tuple descriptor by hand. TupleDescInitEntry looks types up in
- * the catalog cache, which a DocDB thread does not have.
- * TupleDescInitBuiltinEntry needs no catalog, but it knows only a few types.
- * YbTypeDetails gives the length, by-value flag and alignment of each type
- * without the catalog.
+ * Prepares the process for compiling, once, before the first compile.
+ * ExecInitExpr checks that the current user may run each function. A DocDB
+ * thread has no catalog cache to look up a user, but the bootstrap superuser
+ * passes these checks without it. The interpreter also fills a shared table,
+ * without a lock, the first time it prepares an expression. Compiling a
+ * constant here fills it.
  */
-YbgStatus
-YbgRowContextCreate(int32_t natts, const uint32_t *typids, YbgRowContext *ctx)
+static void
+YbInitCompiledExprs(void)
 {
-	PG_SETUP_ERROR_REPORTING();
+	MemoryContext memctx;
+	MemoryContext oldctx;
 
-	YbgRowContext result = palloc0(sizeof(struct YbgRowContextData));
-	TupleDesc	tupdesc = CreateTemplateTupleDesc(natts);
+	memctx = CreateThreadLocalCurrentMemoryContext(NULL, "ybgate init");
+	oldctx = SetThreadLocalCurrentMemoryContext(memctx);
 
-	for (int i = 0; i < natts; i++)
-	{
-		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+	SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, 0);
+	(void) ExecInitExpr((Expr *) makeBoolConst(true, false), NULL);
 
-		memset(att, 0, sizeof(FormData_pg_attribute));
-		att->attnum = i + 1;
-		att->atttypmod = -1;
-		att->attstorage = TYPSTORAGE_PLAIN;
-		if (OidIsValid(typids[i]))
-		{
-			att->atttypid = typids[i];
-
-			/*
-			 * A virtual slot never deforms or copies a row, so the layout
-			 * only has to be consistent. A type that YbTypeDetails does not
-			 * know gets the layout of a variable-length type.
-			 */
-			if (!YbTypeDetails(typids[i], &att->attlen, &att->attbyval,
-							   &att->attalign))
-			{
-				att->attlen = -1;
-				att->attbyval = false;
-				att->attalign = TYPALIGN_INT;
-			}
-			if (att->attlen == -1)
-				att->attstorage = TYPSTORAGE_EXTENDED;
-		}
-		else
-		{
-			/* No clause reads this attribute. It is a dropped placeholder. */
-			att->attisdropped = true;
-			att->attlen = -1;
-			att->attalign = TYPALIGN_CHAR;
-		}
-		populate_compact_attribute(tupdesc, i);
-	}
-	TupleDescFinalize(tupdesc);
-	result->slot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
-
-	/*
-	 * The caller writes every value directly. So the slot always holds a full
-	 * row, and it never has to fetch attributes.
-	 */
-	result->slot->tts_nvalid = natts;
-	result->slot->tts_flags &= ~TTS_FLAG_EMPTY;
-	result->econtext = CreateStandaloneExprContext();
-	result->econtext->ecxt_scantuple = result->slot;
-	*ctx = result;
-	PG_STATUS_OK();
-}
-
-uint64_t *
-YbgRowContextValues(YbgRowContext ctx)
-{
-	return (uint64_t *) ctx->slot->tts_values;
-}
-
-bool *
-YbgRowContextNulls(YbgRowContext ctx)
-{
-	return ctx->slot->tts_isnull;
-}
-
-YbgMemoryContext
-YbgRowContextMemory(YbgRowContext ctx)
-{
-	return ctx->econtext->ecxt_per_tuple_memory;
+	SetThreadLocalCurrentMemoryContext(oldctx);
+	MemoryContextDelete(memctx);
 }
 
 /*
- * Returns true at the first node that YbgCompileExpr must not compile. It
+ * Returns true at the first node that YbgCompileQual must not compile. It
  * accepts a subset of the nodes that evalExpr evaluates, and column references
  * to the scan row only. ExecInitExpr accepts any node, but some nodes read
  * state that a DocDB thread does not have, such as the outer row of a join or
@@ -719,15 +626,31 @@ YbNotCompilableWalker(Node *node, void *context)
 		case T_Var:
 			{
 				Var		   *var = (Var *) node;
+				YbCompileContext *row = (YbCompileContext *) context;
 
-				return var->varattno <= 0 || var->varlevelsup != 0 ||
+				if (var->varattno <= 0 || var->varlevelsup != 0 ||
 					var->varno == INNER_VAR || var->varno == OUTER_VAR ||
-					var->varreturningtype != VAR_RETURNING_DEFAULT;
+					var->varreturningtype != VAR_RETURNING_DEFAULT)
+					return true;
+
+				/*
+				 * The request lists the columns that its clauses read. A
+				 * clause on an index expression can read an index column that
+				 * the list does not have (#22241). The tree walk cannot read
+				 * it either, so report it instead of falling back.
+				 */
+				if (var->varattno > row->natts ||
+					row->typids[var->varattno - 1] != var->vartype)
+					elog(ERROR, "pushed-down expression reads column %d, "
+						 "which the request does not provide",
+						 var->varattno);
+				break;
 			}
 		case T_CaseExpr:
 			/*
-			 * The tree walk rejects CASE x WHEN ..., and ExecInitExpr needs
-			 * the ELSE result that the parser adds.
+			 * YSQL does not push down CASE x WHEN ..., and the tree walk
+			 * reports it. ExecInitExpr needs the ELSE result, which the
+			 * parser always adds.
 			 */
 			if (((CaseExpr *) node)->arg != NULL ||
 				((CaseExpr *) node)->defresult == NULL)
@@ -760,7 +683,6 @@ YbNotCompilableWalker(Node *node, void *context)
 		case T_OpExpr:
 		case T_RelabelType:
 		case T_BoolExpr:
-		case T_CaseWhen:
 			break;
 		default:
 			return true;
@@ -768,57 +690,127 @@ YbNotCompilableWalker(Node *node, void *context)
 	return expression_tree_walker(node, YbNotCompilableWalker, context);
 }
 
-YbgStatus
-YbgExprIsCompilable(YbgPreparedExpr expr, bool *compilable)
+/*
+ * Builds the slot's tuple descriptor by hand. TupleDescInitEntry looks types
+ * up in the catalog cache, which a DocDB thread does not have.
+ * TupleDescInitBuiltinEntry needs no catalog, but it knows only a few types.
+ * YbTypeDetails gives the length, by-value flag and alignment of the types it
+ * knows without the catalog.
+ */
+static TupleDesc
+YbCreateRowTupleDesc(int32_t natts, const uint32_t *typids)
 {
-	PG_SETUP_ERROR_REPORTING();
-	*compilable =
-		pg_atomic_read_membarrier_u32(&yb_compiled_exprs_ready) == 1 &&
-		!YbNotCompilableWalker((Node *) expr, NULL);
-	PG_STATUS_OK();
-}
+	TupleDesc	tupdesc = CreateTemplateTupleDesc(natts);
 
-YbgStatus
-YbgCompileExpr(YbgPreparedExpr expr, YbgCompiledExpr *compiled)
-{
-	PG_SETUP_ERROR_REPORTING();
-	*compiled = ExecInitExpr((Expr *) expr, NULL);
-	PG_STATUS_OK();
-}
-
-YbgStatus
-YbgEvalCompiledQual(YbgRowContext ctx, YbgCompiledExpr *exprs, int nexprs, bool *result)
-{
-	PG_SETUP_ERROR_REPORTING();
-
-	ExprContext *econtext = ctx->econtext;
-	bool		match = true;
-
-	/*
-	 * The caller's context is saved in ctx, not in a local variable. An error
-	 * jumps out of the loop with the per-tuple memory still current. The
-	 * caller then switches back with YbgRowContextRestoreMemory.
-	 */
-	ctx->caller_context = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
-	for (int i = 0; i < nexprs && match; i++)
+	for (int i = 0; i < natts; i++)
 	{
-		bool		isnull;
-		Datum		value = ExecEvalExpr(exprs[i], econtext, &isnull);
+		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
 
-		match = !isnull && DatumGetBool(value);
+		memset(att, 0, sizeof(FormData_pg_attribute));
+		att->attnum = i + 1;
+		att->atttypmod = -1;
+		att->attstorage = TYPSTORAGE_PLAIN;
+		if (OidIsValid(typids[i]))
+		{
+			att->atttypid = typids[i];
+
+			/*
+			 * A virtual slot never deforms or copies a row, so the layout
+			 * only has to be consistent. A type that YbTypeDetails does not
+			 * know gets the layout of a variable-length type.
+			 */
+			if (!YbTypeDetails(typids[i], &att->attlen, &att->attbyval,
+							   &att->attalign))
+			{
+				att->attlen = -1;
+				att->attbyval = false;
+				att->attalign = TYPALIGN_INT;
+			}
+		}
+		else
+		{
+			/*
+			 * The request has no column at this attribute number. No clause
+			 * reads it, see YbNotCompilableWalker.
+			 */
+			att->attisdropped = true;
+			att->attlen = -1;
+			att->attalign = TYPALIGN_CHAR;
+		}
+		populate_compact_attribute(tupdesc, i);
 	}
-	MemoryContextSwitchTo(ctx->caller_context);
+	TupleDescFinalize(tupdesc);
+	return tupdesc;
+}
 
-	/* This also frees the values the caller converted into this memory. */
-	ResetExprContext(econtext);
-	*result = match;
+/*
+ * CreateStandaloneExprContext, with a smaller memory context for the row. A
+ * request creates one, and its first block is 1 kB instead of 8 kB.
+ */
+static ExprContext *
+YbCreateRowExprContext(void)
+{
+	ExprContext *econtext = makeNode(ExprContext);
+
+	econtext->ecxt_per_query_memory = CurrentMemoryContext;
+	econtext->ecxt_per_tuple_memory =
+		AllocSetContextCreate(CurrentMemoryContext, "ExprContext",
+							  ALLOCSET_SMALL_SIZES);
+	econtext->caseValue_isNull = true;
+	econtext->domainValue_isNull = true;
+	return econtext;
+}
+
+YbgStatus
+YbgCompileQual(YbgPreparedExpr *exprs, int nexprs, int32_t natts,
+			   const uint32_t *typids, YbgCompiledQual *qual,
+			   uint64_t **values, bool **nulls, YbgMemoryContext *row_memory)
+{
+	PG_SETUP_ERROR_REPORTING();
+
+	static pthread_once_t init_once = PTHREAD_ONCE_INIT;
+	YbCompileContext row = {natts, typids};
+	bool		compilable = true;
+
+	*qual = NULL;
+	for (int i = 0; i < nexprs && compilable; i++)
+		compilable = !YbNotCompilableWalker((Node *) exprs[i], &row);
+
+	if (compilable)
+	{
+		YbgCompiledQual result = palloc0(sizeof(struct YbgCompiledQualData));
+		List	   *clauses = NIL;
+
+		pthread_once(&init_once, YbInitCompiledExprs);
+		for (int i = 0; i < nexprs; i++)
+			clauses = lappend(clauses, exprs[i]);
+
+		/*
+		 * The caller writes every value directly. So the slot always holds a
+		 * full row, and it never has to fetch attributes.
+		 */
+		result->slot = MakeSingleTupleTableSlot(YbCreateRowTupleDesc(natts,
+																	 typids),
+												&TTSOpsVirtual);
+		ExecStoreVirtualTuple(result->slot);
+		result->econtext = YbCreateRowExprContext();
+		result->econtext->ecxt_scantuple = result->slot;
+		result->qual = ExecInitQual(clauses, NULL);
+
+		*qual = result;
+		*values = (uint64_t *) result->slot->tts_values;
+		*nulls = result->slot->tts_isnull;
+		*row_memory = result->econtext->ecxt_per_tuple_memory;
+	}
 	PG_STATUS_OK();
 }
 
-void
-YbgRowContextRestoreMemory(YbgRowContext ctx)
+YbgStatus
+YbgEvalCompiledQual(YbgCompiledQual qual, bool *result)
 {
-	MemoryContextSwitchTo(ctx->caller_context);
+	PG_SETUP_ERROR_REPORTING();
+	*result = ExecQualAndReset(qual->qual, qual->econtext);
+	PG_STATUS_OK();
 }
 
 /* YB_TODO(Deepthi@yugabyte)

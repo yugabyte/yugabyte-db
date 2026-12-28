@@ -10,6 +10,7 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 //
+
 package org.yb.pgsql;
 
 import java.util.Map;
@@ -19,11 +20,9 @@ import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
 
 /**
- * Runs tests that push down many WHERE clauses, with DocDB walking the expression tree to evaluate
- * them. DocDB does that when ysql_docdb_pg_compiled_exprs is off, and for clauses it can't compile.
- * TestPgRegressDml and TestPgRegressPushdown run the same tests on the compiled path, which is on
- * by default. yb.orig.tree_walk_where checks the results that differ between the two paths.
- * The flag is set on tservers only, so catalog reads on the master still use the compiled path.
+ * Runs pushdown tests with ysql_docdb_pg_compiled_exprs off, so DocDB walks the expression tree
+ * for every pushed-down WHERE clause. With the flag on, it does that only for clauses it can't
+ * compile. yb.orig.pushdown_where_tree_walk checks the results that differ from the compiled path.
  */
 @RunWith(value=YBTestRunner.class)
 public class TestPgRegressPushdownTreeWalk extends BasePgRegressTest {
@@ -39,13 +38,15 @@ public class TestPgRegressPushdownTreeWalk extends BasePgRegressTest {
     return flags;
   }
 
-  @Test
-  public void testPgRegressPushdownTreeWalk() throws Exception {
-    runPgRegressTest("yb_dml_serial_schedule");
+  @Override
+  protected Map<String, String> getMasterFlags() {
+    Map<String, String> flags = super.getMasterFlags();
+    flags.put("ysql_docdb_pg_compiled_exprs", "false");
+    return flags;
   }
 
   @Test
-  public void testPgRegressPushdownTreeWalkWhere() throws Exception {
-    runPgRegressTest("yb_pg_pushdown_tree_walk_schedule");
+  public void schedule() throws Exception {
+    runPgRegressTest("yb_pushdown_tree_walk_schedule");
   }
 }

@@ -188,59 +188,38 @@ extern YbgStatus YbgSplitArrayDatum(uint64_t datum, int type, uint64_t **result_
 									int *nelems);
 
 /*
- * A row context holds one row in a tuple slot, and an expression context to
- * evaluate against that row. The caller writes each value into the slot
- * directly, at index attno - 1. Expressions are compiled once with
- * ExecInitExpr, and the Postgres interpreter runs them.
+ * A compiled qual holds the WHERE clauses of a request, compiled once with
+ * ExecInitQual, and one row in a tuple slot. The caller writes each value of
+ * the row into the slot directly, at index attno - 1. The Postgres interpreter
+ * evaluates the clauses against it.
  */
 #ifdef __cplusplus
-typedef void *YbgRowContext;
-typedef void *YbgCompiledExpr;
+typedef void *YbgCompiledQual;
 #else
-typedef struct YbgRowContextData *YbgRowContext;
-typedef struct ExprState *YbgCompiledExpr;
+typedef struct YbgCompiledQualData *YbgCompiledQual;
 #endif
 
 /*
- * typids[i] is the type of attribute i + 1. It is 0 if no expression reads
- * that attribute. Compiled expressions check column types against it.
+ * Compiles the clauses for rows of natts attributes. typids[i] is the type of
+ * attribute i + 1, or 0 if no clause reads it. *qual is NULL if a clause has a
+ * node that the compiled path does not take. The caller then evaluates the
+ * clauses with YbgEvalExpr. Otherwise *values and *nulls are the row that the
+ * caller fills, and values such as text are converted into *row_memory.
+ * Everything is allocated in the current memory context, which must live as
+ * long as the qual is used.
  */
-extern YbgStatus YbgRowContextCreate(int32_t natts, const uint32_t *typids,
-									 YbgRowContext *ctx);
-
-extern uint64_t *YbgRowContextValues(YbgRowContext ctx);
-extern bool *YbgRowContextNulls(YbgRowContext ctx);
+extern YbgStatus YbgCompileQual(YbgPreparedExpr *exprs, int nexprs,
+								int32_t natts, const uint32_t *typids,
+								YbgCompiledQual *qual, uint64_t **values,
+								bool **nulls,
+								YbgMemoryContext *row_memory);
 
 /*
- * While the caller fills a row, it converts values such as text into this
- * context. A successful call of YbgEvalCompiledQual resets it.
+ * Evaluates the clauses against the row. *result is true only if every
+ * clause returns true. Call it with row_memory current. A successful call
+ * resets that memory. A failed call leaves it as it is.
  */
-extern YbgMemoryContext YbgRowContextMemory(YbgRowContext ctx);
-
-/*
- * Whether YbgCompileExpr can compile expr. It accepts a subset of the node
- * types that YbgEvalExpr evaluates, and column references to the scan row
- * only. It
- * accepts nothing before YbgInit has run. The caller evaluates other
- * expressions with YbgEvalExpr.
- */
-extern YbgStatus YbgExprIsCompilable(YbgPreparedExpr expr, bool *compilable);
-
-extern YbgStatus YbgCompileExpr(YbgPreparedExpr expr, YbgCompiledExpr *compiled);
-
-/*
- * Evaluates boolean expressions against the row in the context. *result is
- * true only if every expression returns true.
- */
-extern YbgStatus YbgEvalCompiledQual(YbgRowContext ctx, YbgCompiledExpr *exprs, int nexprs,
-									 bool *result);
-
-/*
- * Switches back to the memory context that was current when
- * YbgEvalCompiledQual was called. Call it when YbgEvalCompiledQual fails. The
- * error leaves another context current, and that context may be freed later.
- */
-extern void YbgRowContextRestoreMemory(YbgRowContext ctx);
+extern YbgStatus YbgEvalCompiledQual(YbgCompiledQual qual, bool *result);
 
 /*-----------------------------------------------------------------------------
  * Relation sampling

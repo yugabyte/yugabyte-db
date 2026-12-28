@@ -71,6 +71,7 @@ YbChildScanData
 YbColFoldState
 YbColFoldType
 YbCommandInfo
+YbCompileContext
 YbConcurrencyContext
 YbCostModel
 YbCounters
@@ -416,14 +417,13 @@ YbcWaitEventInfoPtr
 YbcXClusterReplicationRole
 YbcYCQLStatementStats
 YbcYsqlBenchMetricEntry
-YbgCompiledExpr
+YbgCompiledQual
 YbgError
 YbgErrorData
 YbgExprContext
 YbgMemoryContext
 YbgPreparedExpr
 YbgReservoirState
-YbgRowContext
 YbgStatus
 YbgStatusData
 YbgTypeDesc

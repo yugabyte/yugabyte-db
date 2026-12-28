@@ -364,11 +364,11 @@ YbDeletePgGateMemoryContext(void *context)
 }
 
 /*
- * YB: the current memory context of a thread in multi-threaded mode. In a
- * backend, YbCurrentMemoryContext plays this role. Only yb-tserver and
- * yb-master run in multi-threaded mode, where DocDB evaluates expressions
- * through ybgate. The *ThreadLocal* functions below manage this context, and
- * ybgate_api.c wraps them for DocDB.
+ * YB: the current memory context of a thread in multi-threaded mode, see
+ * IsMultiThreadedMode(). In a backend, YbCurrentMemoryContext plays this
+ * role. It lives in this file, not with the other thread-locals in pggate,
+ * because DocDB switches it for every row that it evaluates. A call into
+ * pggate for each switch costs too much.
  */
 static YB_THREAD_LOCAL MemoryContext yb_thread_local_memory_context = NULL;
 
