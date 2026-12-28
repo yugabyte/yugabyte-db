@@ -453,6 +453,8 @@ Status HybridScanChoices::InitBloomFilter(
       schema, lower_doc_key_.AsSlice(), shared,
       AllowVariableBloomFilter(can_use_variable_mode && bloom_filter_key_columns_ > shared),
       bloom_filter_policy_groups));
+  // PrepareIterator() needs them.
+  bloom_filter_options_.CollectFilterPolicies();
   return Status::OK();
 }
 

@@ -199,6 +199,10 @@ std::string BlockBasedTableFactory::GetPrintableTableOptions() const {
            table_options_.filter_policy == nullptr ?
              "nullptr" : table_options_.filter_policy->Name());
   ret.append(buffer);
+  snprintf(buffer, kBufferSize, "  filter_policy_selector: %s\n",
+           table_options_.filter_policy_selector ?
+             "set, new SST files don't use filter_policy" : "nullptr");
+  ret.append(buffer);
   snprintf(buffer, kBufferSize, "  whole_key_filtering: %d\n",
            table_options_.whole_key_filtering);
   ret.append(buffer);

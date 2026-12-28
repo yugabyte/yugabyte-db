@@ -131,6 +131,11 @@ class BloomFilterOptions {
     mode_ = BloomFilterMode::kFixed;
   }
 
+  // Makes the iterator collect filter_policies(). Only has effect in variable mode.
+  void CollectFilterPolicies() {
+    collect_filter_policies_ = true;
+  }
+
   // allow_variable should only be set if the caller calls UpdateFilterKey() before reading rows
   // with another bloom filter key, for example for each row of a batched fetch by ybctid or for
   // scan targets of an IN list.
@@ -152,6 +157,10 @@ class BloomFilterOptions {
     return mode_;
   }
 
+  bool collect_filter_policies() const {
+    return collect_filter_policies_;
+  }
+
   // The fixed-mode key, or the variable mode's up-front key.
   Slice common_user_key_for_filter() const {
     return common_user_key_for_filter_;
@@ -169,6 +178,7 @@ class BloomFilterOptions {
   BloomFilterMode mode_;
   Slice common_user_key_for_filter_;
   BloomFilterPolicyGroups policy_groups_;
+  bool collect_filter_policies_ = false;
 };
 
 // The iterator completely ignores SST files that bloom_filter excludes, see UserKeyForFilter for

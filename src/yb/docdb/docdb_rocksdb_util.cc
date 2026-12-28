@@ -296,6 +296,7 @@ void SetupBloomFilter(rocksdb::ReadOptions& read_options, const BloomFilterOptio
       return;
     case BloomFilterMode::kVariable:
       read_options.defer_iterator_filter = true;
+      read_options.collect_filter_policies = bloom_filter.collect_filter_policies();
       [[fallthrough]];
     case BloomFilterMode::kFixed:
       read_options.iterator_filter = file_filter;

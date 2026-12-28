@@ -878,7 +878,7 @@ void Version::AddLevel0Iterators(
             read_options.iterator_filter->Filter(
                 filter_options, read_options.common_user_key_for_filter, &filter_key_cache,
                 /* filter_cache = */ nullptr, trwh.table_reader)) {
-          if (read_options.defer_iterator_filter) {
+          if (read_options.collect_filter_policies) {
             const auto* policy = trwh.table_reader->filter_policy();
             if (policy && !std::ranges::contains(filter_policies, policy)) {
               filter_policies.push_back(policy);

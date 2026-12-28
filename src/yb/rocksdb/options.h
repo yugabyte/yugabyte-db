@@ -1595,6 +1595,10 @@ struct ReadOptions {
   // created.
   bool defer_iterator_filter = false;
 
+  // Collect filter policies for Iterator::filter_policies(). Only has effect if
+  // defer_iterator_filter is set.
+  bool collect_filter_policies = false;
+
   std::shared_ptr<ReadFileFilter> file_filter;
 
   // Statistics object to use instead of the DB statistics object (default).

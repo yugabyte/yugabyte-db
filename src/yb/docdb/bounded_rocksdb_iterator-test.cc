@@ -298,11 +298,14 @@ TEST_F(BoundedRocksDbIteratorFilterKeyTest, CommonUserKey) {
   ASSERT_EQ(Checked() - checked, 3);
 }
 
-// Only collected in variable mode, for SST files that the iterator uses.
+// Only collected on request in variable mode, for SST files that the iterator uses.
 TEST_F(BoundedRocksDbIteratorFilterKeyTest, FilterPolicies) {
   const auto kAll =
       BloomFilterPolicyGroup::kHashOrFirstRange | BloomFilterPolicyGroup::kPrefixColumns;
-  const auto names = [this](const BloomFilterOptions& options) {
+  const auto names = [this](BloomFilterOptions options, bool collect = true) {
+    if (collect) {
+      options.CollectFilterPolicies();
+    }
     std::vector<std::string> result;
     auto iter = Iterator(options);
     for (const auto* policy : iter.filter_policies()) {
@@ -318,6 +321,9 @@ TEST_F(BoundedRocksDbIteratorFilterKeyTest, FilterPolicies) {
   ASSERT_EQ(names(BloomFilterOptions::Variable(
                 kAll, UserKeyForFilter::WholeKey(present.AsSlice()))),
             std::vector<std::string>{"DocKeyV3Filter"});
+  ASSERT_EQ(names(BloomFilterOptions::Variable(
+                kAll, UserKeyForFilter::WholeKey(present.AsSlice())), /* collect= */ false),
+            std::vector<std::string>());
   ASSERT_EQ(names(BloomFilterOptions::Variable(
                 kAll, UserKeyForFilter::WholeKey(absent.AsSlice()))),
             std::vector<std::string>());

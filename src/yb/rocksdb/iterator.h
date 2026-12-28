@@ -201,7 +201,9 @@ class Iterator : public Cleanable {
   }
 
   // Iterator could be created with filter in deferred mode specified via ReadOptions.
-  // In this case child iterators for all sources (SST files and MemTables) are created.
+  // In this case child iterators are created for MemTables and for all SST files that are not
+  // excluded by ReadOptions::file_filter or ReadOptions::common_user_key_for_filter. Excluded SST
+  // files are never read by this iterator, UpdateFilterKey can't add them back.
   //
   // UpdateFilterKey makes iterator only look into sources that may contain user_key_for_filter
   // based on filter (for example, bloom filter). It does not change current entry, but applied
@@ -219,8 +221,8 @@ class Iterator : public Cleanable {
   virtual void UpdateFilterKey(Slice user_key_for_filter, Slice seek_key) = 0;
 
   // Returns the filter policies of level 0 SST files that the iterator uses, each filter policy
-  // once. SST files of other levels are not covered, but DocDB only has level 0. Only collected if
-  // ReadOptions::defer_iterator_filter is set, otherwise empty.
+  // once. SST files of other levels are not covered. Empty if ReadOptions::collect_filter_policies
+  // is not set.
   virtual const FilterPolicies& filter_policies() const;
 };
 
