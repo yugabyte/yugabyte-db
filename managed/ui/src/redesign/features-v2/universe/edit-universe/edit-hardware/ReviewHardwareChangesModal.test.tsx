@@ -9,6 +9,11 @@ import {
   type HardwareReviewSection
 } from './ReviewHardwareChangesModal';
 
+vi.mock('react-redux', () => ({
+  useSelector: (fn: (s: unknown) => unknown) =>
+    fn({ customer: { currentUser: { data: { timezone: 'UTC' } } } })
+}));
+
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string) => key,

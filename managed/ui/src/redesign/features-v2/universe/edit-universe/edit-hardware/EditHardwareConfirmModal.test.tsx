@@ -449,11 +449,19 @@ describe('EditHardwareConfirmModal payloads', () => {
     fireEvent.click(screen.getByText('submitLabel'));
     await waitFor(() => expect(mockState.checkMutate).toHaveBeenCalled());
 
-    const args = mockState.checkMutate.mock.calls[0][0];
+    const args = mockState.checkMutate.mock.calls.at(-1)![0];
     expect(args.uniUUID).toBeTruthy();
     expect(args.data.cluster_uuid).toBe(FIXTURE_PRIMARY_CLUSTER_UUID);
     expect(args.data.node_spec.instance_type).toBe('c5.2xlarge');
     expect(args.data.node_spec.storage_spec).toBeTruthy();
+  });
+
+  it('probes the volume cool-down on open with a +1 GB change (AWS/GCP only)', async () => {
+    renderModal(makeNonGeoUniverse());
+    await waitFor(() => expect(mockState.checkMutate).toHaveBeenCalled());
+    const current = makeNonGeoUniverse().spec?.clusters?.[0]?.node_spec?.storage_spec?.volume_size;
+    const probe = mockState.checkMutate.mock.calls[0][0];
+    expect(probe.data.node_spec.storage_spec.volume_size).toBe((current ?? 0) + 1);
   });
 
   it('keeps geo-partitioned VM hardware edits cluster-level only', async () => {

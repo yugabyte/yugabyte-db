@@ -1,4 +1,4 @@
-import { FC, useEffect } from 'react';
+import { FC, ReactNode, useEffect } from 'react';
 import { useQuery } from 'react-query';
 import { Trans, useTranslation } from 'react-i18next';
 import { Controller, useFormContext } from 'react-hook-form';
@@ -67,6 +67,8 @@ interface VolumeInfoFieldProps {
   provider?: Partial<ProviderType>;
   useDedicatedNodes?: boolean;
   regions?: Region[];
+  /** Rendered directly under the volume count x size row (e.g. a cool-down notice). */
+  volumeInfoNote?: ReactNode;
 }
 
 const menuProps = {
@@ -87,7 +89,8 @@ export const VolumeInfoField: FC<VolumeInfoFieldProps> = ({
   disabled,
   provider,
   useDedicatedNodes,
-  regions
+  regions,
+  volumeInfoNote
 }) => {
   const { t } = useTranslation();
   const dataTag = isMaster ? 'Master' : 'TServer';
@@ -298,6 +301,7 @@ export const VolumeInfoField: FC<VolumeInfoFieldProps> = ({
               : t('createUniverseV2.instanceSettings.volumeSizeUnit')}
           </Box>
         </Box>
+        {volumeInfoNote}
       </Box>
     );
   };

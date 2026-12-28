@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useSelector } from 'react-redux';
 import { Trans, useTranslation } from 'react-i18next';
 import {
   AlertVariant,
@@ -6,10 +7,14 @@ import {
   yba,
   YBAlert,
   YBTag,
+  YBTooltip,
   YBRadio,
   YBInput
 } from '@yugabyte-ui-library/core';
 import { YBLoadingCircleIcon } from '@app/components/common/indicators';
+import InfoIcon from '@app/redesign/assets/approved/info-new.svg';
+import WarningIcon from '@app/redesign/assets/approved/alert-solid.svg';
+import { formatDatetime, YBTimeFormats } from '../../../../helpers/DateUtils';
 import { ResizeUpdateOption } from '../../../../../v2/api/yugabyteDBAnywhereV2APIs.schemas';
 
 const { Box, Typography, styled } = mui;
@@ -195,10 +200,38 @@ const OptionLabel = styled(Typography)(() => ({
   fontSize: '13px',
   lineHeight: '16px',
   fontWeight: 400,
-  color: '#14181C'
+  color: '#14181C',
+  paddingLeft: '8px' // Figma: 16px between radio and label (YBRadio adds 8px)
 }));
 
-const optionDescriptionSx = { marginLeft: '40px', color: '#4C5A6D', lineHeight: '16px' };
+const optionDescriptionSx = {
+  marginLeft: '40px',
+  color: '#4C5A6D',
+  fontSize: '11.5px',
+  lineHeight: '16px'
+};
+
+const warningTagSx = {
+  lineHeight: '16px',
+  height: '24px',
+  padding: '4px 6px',
+  borderRadius: '6px',
+  color: '#9D6C00',
+  backgroundColor: '#FFEEC8',
+  fontSize: '11.5px',
+  fontWeight: 400
+};
+
+const disabledTagSx = {
+  marginBottom: '5px', // YBRadio's row is 5px taller than its 24px radio; recentre on the radio
+  lineHeight: '16px',
+  padding: '4px 6px',
+  borderRadius: '6px',
+  color: '#4E5F6D',
+  backgroundColor: '#E9EEF2',
+  fontSize: '11.5px',
+  fontWeight: 400
+};
 
 const Label = styled(Typography)(({ theme }) => ({
   color: theme.palette.grey[900],
@@ -432,6 +465,7 @@ export const ReviewHardwareChangesModal = ({
         : isRf1
           ? 'restartNodesCta'
           : 'rollingRestartCta';
+  const userTimezone = useSelector((state: any) => state.customer?.currentUser?.data?.timezone);
   const cooldownEnd = useMemo(() => getCooldownEndTime(resizeRestrictions), [resizeRestrictions]);
 
   const sectionBlocks = useMemo(() => {
@@ -585,8 +619,15 @@ export const ReviewHardwareChangesModal = ({
             <Box display="flex" flexDirection="column" gap={2}>
               {nonRestart ? (
                 <OptionCard data-testid="hardware-non-restart-resize">
-                  <OptionLabel>{t('resizeNodes')}</OptionLabel>
-                  <Typography variant="subtitle1" sx={{ color: '#4C5A6D', lineHeight: '16px' }}>
+                  <YBRadio
+                    dataTestId="hardware-resize-nodes"
+                    checked={strategy === 'rolling'}
+                    onChange={() => setStrategy('rolling')}
+                    value="resize"
+                    size="small"
+                    label={<OptionLabel>{t('resizeNodes')}</OptionLabel>}
+                  />
+                  <Typography variant="subtitle1" sx={optionDescriptionSx}>
                     {t('nonRestartDescription')}
                   </Typography>
                 </OptionCard>
@@ -675,7 +716,7 @@ export const ReviewHardwareChangesModal = ({
               ) : null}
               {canMigrate && (onlyFullMove || showOtherOption) ? (
                 <OptionCard>
-                  <Box display="flex" alignItems="center" gap={1}>
+                  <Box display="flex" alignItems="flex-start" gap={1}>
                     <YBRadio
                       dataTestId="hardware-migrate-nodes"
                       checked={strategy === 'migrate'}
@@ -684,8 +725,26 @@ export const ReviewHardwareChangesModal = ({
                       size="small"
                       label={<OptionLabel>{t('migrateNodes')}</OptionLabel>}
                     />
-                    <YBTag size="small" variant="light" color="warning">
-                      {t('takesSeveralHours')}
+                    <YBTooltip title={t('migrateNodesInfo')}>
+                      <Box display="flex" mt="3px">
+                        <InfoIcon width={18} height={18} />
+                      </Box>
+                    </YBTooltip>
+                    <YBTag size="small" customSx={warningTagSx}>
+                      <Box
+                        component="span"
+                        display="inline-flex"
+                        alignItems="center"
+                        gap="2px"
+                        sx={{
+                          // Shared asset is currentColor/white; Figma uses orange with an amber "!".
+                          '& svg path:first-of-type': { fill: '#FFA400' },
+                          '& svg path:last-of-type': { fill: '#FFEEC8' }
+                        }}
+                      >
+                        {t('takesSeveralHours')}
+                        <WarningIcon width={14} height={14} />
+                      </Box>
                     </YBTag>
                   </Box>
                   <Typography variant="subtitle1" sx={optionDescriptionSx}>
@@ -694,27 +753,36 @@ export const ReviewHardwareChangesModal = ({
                 </OptionCard>
               ) : null}
               {onlyFullMove ? (
-                <OptionCard sx={{ flexDirection: 'row', alignItems: 'center', gap: 1 }}>
-                  <YBRadio
-                    dataTestId="hardware-resize-nodes-disabled"
-                    checked={false}
-                    onChange={() => {}}
-                    value="resize"
-                    size="small"
-                    disabled
-                    label={<OptionLabel sx={{ color: '#97A5B0' }}>{t('resizeNodes')}</OptionLabel>}
-                  />
-                  {cooldownEnd ? (
-                    <YBTag size="small" variant="light" disabled>
-                      {t('availableAt', {
-                        time: cooldownEnd.toLocaleTimeString([], {
-                          hour: 'numeric',
-                          minute: '2-digit'
+                <YBTooltip
+                  title={
+                    cooldownEnd && isAws
+                      ? t('resizeDisabledCooldown', {
+                          time: formatDatetime(cooldownEnd, YBTimeFormats.YB_TIME_12H, userTimezone)
                         })
-                      })}
-                    </YBTag>
-                  ) : null}
-                </OptionCard>
+                      : (resizeRestrictions?.[0] ?? t('resizeDisabledGeneric'))
+                  }
+                >
+                  <OptionCard sx={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
+                    <YBRadio
+                      dataTestId="hardware-resize-nodes-disabled"
+                      checked={false}
+                      onChange={() => {}}
+                      value="resize"
+                      size="small"
+                      disabled
+                      label={
+                        <OptionLabel sx={{ color: '#97A5B0' }}>{t('resizeNodes')}</OptionLabel>
+                      }
+                    />
+                    {cooldownEnd ? (
+                      <YBTag size="small" customSx={disabledTagSx}>
+                        {t('availableAt', {
+                          time: formatDatetime(cooldownEnd, YBTimeFormats.YB_TIME_12H, userTimezone)
+                        })}
+                      </YBTag>
+                    ) : null}
+                  </OptionCard>
+                </YBTooltip>
               ) : null}
             </Box>
           </OptionsContainer>

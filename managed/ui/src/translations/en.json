@@ -5085,6 +5085,7 @@
         "editHardwareModal": {
           "title": "Cluster Instance",
           "submitLabel": "Review Changes",
+          "volumeCooldownWarning": "Changing the volume size before {{time}} requires a full move to new nodes.",
           "noHardwareChanges": "Nothing to update - no hardware fields changed.",
           "totalNodes": "Total Nodes",
           "totalPods": "Total Pods",
@@ -5115,6 +5116,9 @@
           "resizeNodes": "Resize the current nodes",
           "showOtherOption": "Show other option",
           "hideOtherOption": "Hide other option",
+          "migrateNodesInfo": "Provisions new nodes, moves the data to them, then removes the current nodes.",
+          "resizeDisabledCooldown": "AWS allows volume resizing once every 6 hours. Because the volume was recently resized, you can resize these nodes again after {{time}}.",
+          "resizeDisabledGeneric": "The current nodes can't be resized in place for these changes.",
           "takesSeveralHours": "Takes several hours",
           "availableAt": "Available at {{time}}",
           "rollingRestartCta": "Rolling restart the current nodes",
@@ -5122,7 +5126,7 @@
           "migrateNodesCta": "Migrate to a new set of nodes",
           "delayBetweenNodes": "Delay between nodes:",
           "seconds": "seconds",
-          "migrateNodes": "Migrate to a new set of nodes.",
+          "migrateNodes": "Migrate to a new set of nodes",
           "migrateNodesDescription": "Other universe operations are blocked until it completes."
         },
         "storageOverrides": {

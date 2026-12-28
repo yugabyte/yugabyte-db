@@ -1,6 +1,9 @@
 import { FC, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { mui, yba, YBCheckbox } from '@yugabyte-ui-library/core';
+import WarningIcon from '@app/redesign/assets/approved/alert-solid.svg';
 import { useTranslation } from 'react-i18next';
+import { useSelector } from 'react-redux';
+import { formatDatetime, YBTimeFormats } from '../../../../helpers/DateUtils';
 import pluralize from 'pluralize';
 import { isEqual } from 'lodash';
 import {
@@ -41,6 +44,7 @@ import { createErrorMessage } from '../../../../../utils/ObjectUtils';
 import {
   canUseFullMove,
   canUseRollingResize,
+  getCooldownEndTime,
   HardwareReviewSection,
   HardwareReviewSummary,
   ReviewHardwareChangesModal,
@@ -57,10 +61,7 @@ import {
   toClusterStorageSpec,
   toResizeStorageSpec
 } from './EditHardwareStorageUtils';
-import {
-  getStorageOverrideZoneChips,
-  hasStorageOverrides
-} from './storageOverridesUtils';
+import { getStorageOverrideZoneChips, hasStorageOverrides } from './storageOverridesUtils';
 import { StorageOverrideNote } from './StorageOverridesModal';
 import {
   CloudType,
@@ -171,6 +172,9 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
   const resizeNodes = useResizeNodes();
   const editUniverse = useEditUniverse();
   const checkResizeOptions = useCheckResizeOptions();
+  const probeCooldown = useCheckResizeOptions();
+  const [volumeCooldownEnd, setVolumeCooldownEnd] = useState<Date | undefined>(undefined);
+  const userTimezone = useSelector((state: any) => state.customer?.currentUser?.data?.timezone);
   const [pendingInstanceSettings, setPendingInstanceSettings] =
     useState<InstanceSettingProps | null>(null);
   const [reviewModalOpen, setReviewModalOpen] = useState(false);
@@ -874,10 +878,6 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
     );
   };
 
-  if (!visible || !universeData || !providerRegions || !targetCluster || !regions) {
-    return null;
-  }
-
   const tserverK8sResourceSpec = getK8sResourceSpecFromNodeSpec(
     targetCluster?.node_spec,
     'tserver'
@@ -964,6 +964,54 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
       ...seedSettings?.masterDeviceInfo
     }
   } as InstanceSettingProps;
+
+  // The disk-resize cool-down is per universe and only reported by check-resize-options when a
+  // volume change is requested, so probe with a +1 GB change to show it before the user edits.
+  useEffect(() => {
+    setVolumeCooldownEnd(undefined);
+    const volumeSize = mergedInstanceSettings.deviceInfo?.volumeSize;
+    if (
+      !visible ||
+      isK8s ||
+      !universeUUID ||
+      !targetCluster?.uuid ||
+      !volumeSize ||
+      (providerCode !== CloudType.aws && providerCode !== CloudType.gcp)
+    ) {
+      return;
+    }
+    let cancelled = false;
+    probeCooldown.mutate(
+      {
+        uniUUID: universeUUID,
+        data: {
+          cluster_uuid: targetCluster.uuid,
+          node_spec: buildEditNodeSpec(
+            {
+              ...mergedInstanceSettings,
+              deviceInfo: { ...mergedInstanceSettings.deviceInfo, volumeSize: volumeSize + 1 }
+            } as InstanceSettingProps,
+            !!useDedicatedNodes
+          )
+        }
+      },
+      {
+        onSuccess: (response) => {
+          if (!cancelled) setVolumeCooldownEnd(getCooldownEndTime(response?.resize_restrictions));
+        }
+        // Best-effort hint: the review step still reports the cool-down, so errors are ignored.
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, universeUUID, targetCluster?.uuid, isK8s, providerCode, useDedicatedNodes]);
+
+  // Must stay below every hook: an early return above the effect changes the hook count.
+  if (!visible || !universeData || !providerRegions || !targetCluster || !regions) {
+    return null;
+  }
 
   // Compute the Total Nodes badge label and count based on the effective edit mode.
   const masterTserverCounts =
@@ -1110,6 +1158,34 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
               viewMode={instanceSettingsViewMode}
               disableTserverFields={isInheritingPrimary}
               ref={instanceSettingsRef}
+              volumeInfoNote={
+                volumeCooldownEnd ? (
+                  <Box mt={1}>
+                    <Box
+                      display="flex"
+                      alignItems="center"
+                      gap="4px"
+                      color="#6D7C88"
+                      fontSize="11.5px"
+                      lineHeight="16px"
+                      sx={{
+                        // Shared asset is currentColor/white; Figma uses orange with a dark "!".
+                        '& svg path:first-of-type': { fill: '#FFA400' },
+                        '& svg path:last-of-type': { fill: '#0B1117' }
+                      }}
+                    >
+                      <WarningIcon width={14} height={14} />
+                      {t('volumeCooldownWarning', {
+                        time: formatDatetime(
+                          volumeCooldownEnd,
+                          YBTimeFormats.YB_TIME_12H,
+                          userTimezone
+                        )
+                      })}
+                    </Box>
+                  </Box>
+                ) : null
+              }
             />
           </CreateUniverseContext.Provider>
           {showStorageOverrideNote && (
