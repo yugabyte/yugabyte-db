@@ -123,6 +123,22 @@ def is_local_nvme_shape(shape):
     return bool(shape) and ("DenseIO" in shape or "HPC" in shape)
 
 
+MIN_FLEX_OCPUS = 1.0
+
+
+def raise_to_min_flex_ocpus(shape, ocpus, memory_gb):
+    """Raises a Flex shape's default size to its minimum OCPUs, keeping its memory per OCPU.
+
+    ListShapes can report a default below what OCI documents as launchable: VM.Standard.A2.Flex
+    has two vCPUs per OCPU and defaults to 0.5 OCPUs, but needs at least 1.
+    """
+    ocpu_options = getattr(shape, "ocpu_options", None)
+    min_ocpus = max(MIN_FLEX_OCPUS, getattr(ocpu_options, "min", None) or 0)
+    if ocpus >= min_ocpus:
+        return ocpus, memory_gb
+    return min_ocpus, memory_gb * min_ocpus / ocpus
+
+
 OCI_TENANCY_ID_ENV = "OCI_TENANCY_ID"
 OCI_USER_ID_ENV = "OCI_USER_ID"
 OCI_FINGERPRINT_ENV = "OCI_FINGERPRINT"
@@ -398,6 +414,8 @@ class OciCloudAdmin:
             memory_gb = getattr(shape, 'memory_in_gbs', 0)
 
             if ocpus and memory_gb:
+                if "Flex" in shape.shape:
+                    ocpus, memory_gb = raise_to_min_flex_ocpus(shape, ocpus, memory_gb)
                 local_disks = getattr(shape, "local_disks", 0) or 0
                 local_disks_in_gbs = getattr(shape, "local_disks_in_gbs", 0) or 0
                 result[shape.shape] = {
