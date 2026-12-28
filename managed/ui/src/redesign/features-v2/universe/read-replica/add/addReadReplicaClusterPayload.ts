@@ -37,18 +37,18 @@ export function sumReadReplicaNodeCounts(regionsAndAZ: RRRegionsAndAZSettings): 
   );
 }
 
-/** Read replicas use T-Server flags only; reuse create-universe `mapGFlags` then drop master. */
+/**
+ * Read replicas use T-Server flags only; reuse create-universe `mapGFlags` then drop master.
+ * Omitted gflags copy the primary's, so customizing down to no flags must send empty maps.
+ */
 function mapReadReplicaGFlags(
   customizeRRFlags: boolean,
   gFlags: { Name: string; MASTER?: string | boolean | number; TSERVER?: string | boolean | number }[]
 ): ClusterGFlags | undefined {
-  if (!customizeRRFlags || !gFlags?.length) {
+  if (!customizeRRFlags) {
     return undefined;
   }
   const { tserver } = mapGFlags(gFlags);
-  if (!Object.keys(tserver).length) {
-    return undefined;
-  }
   return { tserver, master: {} };
 }
 

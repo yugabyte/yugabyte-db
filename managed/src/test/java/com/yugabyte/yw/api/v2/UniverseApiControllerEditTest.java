@@ -1703,6 +1703,88 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
         is(Map.of("azflag", "azval")));
   }
 
+  private SpecificGFlags addReadReplicaAndGetGFlags(ClusterGFlags gflags) throws ApiException {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseConfigureTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+    ClusterAddSpec clusterAddSpec = getReadReplicaClusterAddSpec();
+    clusterAddSpec.setGflags(gflags);
+    YBATask addTask =
+        new UniverseApi().addCluster(customer.getUuid(), universeUuid, clusterAddSpec);
+    ArgumentCaptor<UniverseConfigureTaskParams> paramsCapture =
+        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.ReadOnlyClusterCreate), paramsCapture.capture());
+    return paramsCapture
+        .getValue()
+        .getClusterByUuid(addTask.getResourceUuid())
+        .userIntent
+        .specificGFlags;
+  }
+
+  @Test
+  public void testAddReadReplicaWithoutGFlagsCopiesPrimary() throws ApiException {
+    SpecificGFlags primaryGFlags =
+        Universe.getOrBadRequest(universeUuid)
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent
+            .specificGFlags;
+    assertFalse(SpecificGFlags.isEmpty(primaryGFlags));
+    assertTrue(primaryGFlags.hasPerAZOverrides());
+
+    SpecificGFlags readReplicaGFlags = addReadReplicaAndGetGFlags(null);
+
+    assertFalse(readReplicaGFlags.isInheritFromPrimary());
+    assertEquals(primaryGFlags.getPerProcessFlags(), readReplicaGFlags.getPerProcessFlags());
+    assertEquals(primaryGFlags.getPerAZ(), readReplicaGFlags.getPerAZ());
+  }
+
+  @Test
+  public void testAddReadReplicaWithEmptyGFlagsDoesNotCopyPrimary() throws ApiException {
+    assertTrue(
+        SpecificGFlags.isEmpty(
+            addReadReplicaAndGetGFlags(new ClusterGFlags().master(Map.of()).tserver(Map.of()))));
+  }
+
+  private ClusterGFlags getReadReplicaGFlagsFromApi(SpecificGFlags stored) throws ApiException {
+    UUID rrClusterUuid = addReadReplicaInDB(Region.getByProvider(providerUuid).get(0)).uuid;
+    Universe.saveDetails(
+        universeUuid,
+        u ->
+            u.getUniverseDetails().getReadOnlyClusters().get(0).userIntent.specificGFlags = stored);
+    return new UniverseApi()
+        .getUniverse(customer.getUuid(), universeUuid).getSpec().getClusters().stream()
+            .filter(c -> rrClusterUuid.equals(c.getUuid()))
+            .findAny()
+            .orElseThrow()
+            .getGflags();
+  }
+
+  @Test
+  public void testGetUniverseReturnsPrimaryGFlagsForInheritingReadReplica() throws ApiException {
+    ClusterGFlags readReplicaGFlags =
+        getReadReplicaGFlagsFromApi(SpecificGFlags.constructInherited());
+    ClusterGFlags primaryGFlags =
+        new UniverseApi()
+            .getUniverse(customer.getUuid(), universeUuid).getSpec().getClusters().stream()
+                .filter(c -> c.getClusterType().equals(ClusterTypeEnum.PRIMARY))
+                .findAny()
+                .orElseThrow()
+                .getGflags();
+    assertFalse(primaryGFlags.getTserver().isEmpty());
+    assertFalse(primaryGFlags.getAzGflags().isEmpty());
+    assertEquals(primaryGFlags, readReplicaGFlags);
+  }
+
+  @Test
+  public void testGetUniverseReturnsOwnGFlagsForNonInheritingReadReplica() throws ApiException {
+    ClusterGFlags readReplicaGFlags =
+        getReadReplicaGFlagsFromApi(
+            SpecificGFlags.construct(Map.of(), Map.of("rr-flag", "rr-value")));
+    assertEquals(Map.of("rr-flag", "rr-value"), readReplicaGFlags.getTserver());
+    assertEquals(Map.of(), readReplicaGFlags.getMaster());
+  }
+
   @Test
   public void testAddReadReplicaRejectsRedactedHbaThatDiffersFromPrimary() {
     UniverseApi api = apiWithPrimaryLdapGFlags();

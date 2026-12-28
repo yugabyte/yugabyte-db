@@ -615,7 +615,8 @@ public interface UserIntentMapper {
         userIntent.instanceTags.putAll(instanceTags);
       }
     }
-    if (clusterAddSpec != null) {
+    // userIntent is a copy of the primary's, so omitted gflags keep the primary's, as on create.
+    if (clusterAddSpec.getGflags() != null) {
       userIntent.specificGFlags = clusterAddSpecToSpecificGFlags(clusterAddSpec);
     }
     return userIntent;
