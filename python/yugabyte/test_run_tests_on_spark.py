@@ -2662,7 +2662,7 @@ def test_worker_time_is_summed_per_phase_and_per_worker() -> None:
     ]
     assert rts.summarize_worker_time(results) == dict(
         workers=2, tests=3, setups=1, lock_wait_sec=2.0, download_sec=30.0, extract_sec=20.2,
-        test_sec=75.0,
+        build_check_sec=0.0, test_sec=75.0,
         # a: from 1000 (its first task began 52 sec before its first test) to 1107. b: 25.1 sec.
         worker_span_sec=132.1,
         # a: all of that but the 4.9 sec between its two tests.
@@ -3298,6 +3298,29 @@ def test_a_test_is_dropped_once_its_build_did_not_run_on_enough_workers(
     monkeypatch.setattr(rts, 'initialize_remote_task', fail)
     with pytest.raises(type(error)):
         run_test_on_a_worker(monkeypatch, conf, rts.UNRUNNABLE_BUILD_MAX_TASK_ATTEMPTS - 1)
+
+
+def test_the_time_of_the_build_check_is_part_of_the_setup(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    conf = make_archive_conf(tmp_path, 'a' * 64)
+    conf.check_build_runs = True
+    setup_times = yb_dist_tests.WorkerSetupTimes(extract_sec=20.0)
+    monkeypatch.setattr(rts, 'initialize_remote_task', lambda conf, env_vars: setup_times)
+    monkeypatch.setattr(rts, 'check_build_runs_here', lambda conf: time.sleep(0.05))
+    monkeypatch.setattr(rts, 'wait_for_path_to_exist', lambda path: None)
+    # The test itself is not of interest: it ends where it would be reported to CSI.
+    with pytest.raises(AssertionError, match='reported to CSI'):
+        run_test_on_a_worker(monkeypatch, conf, 0)
+    assert setup_times.build_check_sec >= 0.05
+
+    setup_times.build_check_sec = 30.0
+    result = make_result('tests-x/a-test:::A.B')
+    result.worker_host, result.start_time_sec = 'a-worker', 1000.0
+    result.elapsed_time_sec, result.setup_times = 5.0, setup_times
+    summary = rts.summarize_worker_time([result])
+    assert summary['build_check_sec'] == 30.0
+    # The setup began 50 sec before the test, and the worker was busy all along.
+    assert (summary['worker_span_sec'], summary['worker_busy_sec']) == (55.0, 55.0)
 
 
 def test_giving_up_on_a_build_comes_before_spark_gives_up_on_the_job() -> None:

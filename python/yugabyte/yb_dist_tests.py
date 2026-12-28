@@ -122,6 +122,9 @@ class WorkerSetupTimes:
     # with the tree already in place it only checks it.
     extract_sec: float = 0.0
     extracted: bool = False
+    # Seconds in the check that the build runs on the worker (TestConfig.check_build_runs), with the
+    # install of the build's thirdparty that comes before it.
+    build_check_sec: float = 0.0
 
 
 @dataclasses.dataclass

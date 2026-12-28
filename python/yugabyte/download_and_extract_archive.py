@@ -66,7 +66,7 @@ def run_cmd(args: List[str]) -> None:
 
 
 def validate_sha256sum(checksum_str: str) -> None:
-    if not re.match(r'^[0-9a-f]{64}$', checksum_str):
+    if not re.fullmatch(r'[0-9a-f]{64}', checksum_str):
         raise ValueError("Invalid SHA256 checksum: '%s', expected 64 hex characters", checksum_str)
 
 

@@ -938,7 +938,9 @@ def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: A
     try:
         setup_times = initialize_remote_task(conf, env_vars)
         if conf.check_build_runs:
+            check_start_sec = time.time()
             check_build_runs_here(conf)
+            setup_times.build_check_sec = time.time() - check_start_sec
     except Exception as e:
         if conf.check_build_runs and attempt + 1 >= UNRUNNABLE_BUILD_MAX_TASK_ATTEMPTS:
             logging.exception(
@@ -1472,8 +1474,9 @@ def summarize_worker_time(results: List[yb_dist_tests.TestResult]) -> Dict[str, 
 
     - workers, tests: how many workers ran the tests, and how many tests.
     - setups: how many times a task downloaded or extracted the archive.
-    - lock_wait_sec, download_sec, extract_sec, test_sec: each phase summed over the tests. Tasks
-      that run at the same time on one worker each add their own, so a sum can exceed the span.
+    - lock_wait_sec, download_sec, extract_sec, build_check_sec, test_sec: each phase summed over
+      the tests. Tasks that run at the same time on one worker each add their own, so a sum can
+      exceed the span.
     - worker_span_sec: each worker's time from the start of its first setup to the end of its last
       test, summed.
     - worker_busy_sec: the part of that in which a setup or a test of the job was running on the
@@ -1495,7 +1498,8 @@ def summarize_worker_time(results: List[yb_dist_tests.TestResult]) -> Dict[str, 
     def setup_and_test(result: yb_dist_tests.TestResult) -> Tuple[float, float]:
         times = setup_of(result)
         start_sec = cast(float, result.start_time_sec)
-        return (start_sec - times.lock_wait_sec - times.download_sec - times.extract_sec,
+        return (start_sec - times.lock_wait_sec - times.download_sec - times.extract_sec -
+                times.build_check_sec,
                 start_sec + result.elapsed_time_sec)
 
     span_sec = 0.0
@@ -1518,6 +1522,7 @@ def summarize_worker_time(results: List[yb_dist_tests.TestResult]) -> Dict[str, 
         lock_wait_sec=round(sum(setup_of(result).lock_wait_sec for result in timed), 1),
         download_sec=round(sum(setup_of(result).download_sec for result in timed), 1),
         extract_sec=round(sum(setup_of(result).extract_sec for result in timed), 1),
+        build_check_sec=round(sum(setup_of(result).build_check_sec for result in timed), 1),
         test_sec=round(sum(result.elapsed_time_sec for result in timed), 1),
         worker_span_sec=round(span_sec, 1),
         worker_busy_sec=round(busy_sec, 1),
@@ -2278,7 +2283,8 @@ def get_mvn_local_repo(
     recorded_mvn_local_repo = read_build_root_file(build_root, MVN_REPO_FILE_NAME, recorded_files)
     if recorded_mvn_local_repo is None:
         logging.warning(
-            "No Maven repo record at %s (the build likely skipped its Java build); assuming %s",
+            "No usable Maven repo record at %s (none if the build skipped its Java build); "
+            "assuming %s",
             mvn_repo_file_path, default_mvn_local_repo)
         return default_mvn_local_repo
     if not recorded_mvn_local_repo:
