@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.commissioner;
 
+import com.google.common.base.Throwables;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil;
 import com.yugabyte.yw.common.services.YbcClientService;
@@ -10,6 +11,8 @@ import java.time.Duration;
 import java.util.concurrent.CancellationException;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.yb.client.YbcClient;
 import org.yb.ybc.BackupServiceTaskProgressRequest;
 import org.yb.ybc.BackupServiceTaskProgressResponse;
@@ -24,6 +27,8 @@ public abstract class YbcTaskBase extends AbstractTaskBase {
   // Time to wait (in millisec) between each poll to ybc.
   private final int WAIT_EACH_ATTEMPT_MS = 15000;
 
+  private static final String ABORTED_ON_YBC_MESSAGE = "Task aborted on YB-Controller.";
+
   @Inject
   public YbcTaskBase(
       BaseTaskDependencies baseTaskDependencies,
@@ -37,6 +42,37 @@ public abstract class YbcTaskBase extends AbstractTaskBase {
   @Override
   public UniverseTaskParams taskParams() {
     return (UniverseTaskParams) taskParams;
+  }
+
+  /**
+   * Whether this subtask stopped because it was aborted rather than because it failed: by a user,
+   * by YBA shutting down, or by its parent after a sibling subtask failed. The parent interrupts a
+   * subtask still running when its abort time is reached. YbcClient turns the cancelled RPC into a
+   * null response, so only the interrupt flag shows that.
+   */
+  protected static boolean isCancellation(Throwable t) {
+    return ExceptionUtils.hasCause(t, CancellationException.class)
+        || ExceptionUtils.hasCause(t, InterruptedException.class)
+        || Thread.currentThread().isInterrupted();
+  }
+
+  /** Whether t reports that YB-Controller aborted the task itself, leaving nothing to abort. */
+  protected static boolean isAbortedOnYbc(Throwable t) {
+    return StringUtils.contains(t.getMessage(), ABORTED_ON_YBC_MESSAGE);
+  }
+
+  /**
+   * Rethrows t, as a CancellationException if the subtask was cancelled, so that the parent records
+   * it as aborted rather than failed.
+   */
+  protected static void rethrow(Throwable t, boolean cancelled) {
+    if (cancelled) {
+      CancellationException ce = new CancellationException(t.getMessage());
+      ce.initCause(t);
+      throw ce;
+    }
+    Throwables.throwIfUnchecked(t);
+    throw new RuntimeException(t);
   }
 
   public void pollTaskProgress(YbcClient ybcClient, String taskId, String nodeIp) {
@@ -89,7 +125,7 @@ public abstract class YbcTaskBase extends AbstractTaskBase {
         return;
       case ABORT:
         log.info(String.format("%s Task aborted on YB-Controller.", baseLogMessage));
-        throw new CancellationException("Task aborted on YB-Controller.");
+        throw new CancellationException(ABORTED_ON_YBC_MESSAGE);
       case NOT_FOUND:
         throw new RuntimeException(
             String.format("%s %s", baseLogMessage, "Task not found on YB-Controller"));
