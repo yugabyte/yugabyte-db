@@ -31,6 +31,46 @@ namespace rpc {
 
 using std::shared_ptr;
 
+namespace {
+
+thread_local DeferredLocalCalls* deferred_local_calls = nullptr;
+
+} // namespace
+
+DeferredLocalCalls::DeferredLocalCalls() {
+  DCHECK(!deferred_local_calls);
+  deferred_local_calls = this;
+}
+
+DeferredLocalCalls::~DeferredLocalCalls() {
+  LOG_IF(DFATAL, !tasks_.empty() && !running_) << "Deferred local calls did not run";
+  deferred_local_calls = nullptr;
+}
+
+void DeferredLocalCalls::Run() {
+  DCHECK(!running_);
+  running_ = true;
+  // Unlike a pool worker, does not check the run token, because service pool tasks have none.
+  for (auto* task : tasks_) {
+    dist_trace::ScopedAdoptSpan parent_scope(task->trace_parent());
+    task->Run();
+    task->Done(Status::OK());
+  }
+}
+
+bool DeferredLocalCalls::TryDefer(ThreadPoolTask* task) {
+  if (!deferred_local_calls || deferred_local_calls->running_) {
+    return false;
+  }
+  task->set_trace_parent(dist_trace::GetActiveSpanContext());
+  deferred_local_calls->tasks_.push_back(task);
+  return true;
+}
+
+bool DeferredLocalCalls::IsRunning() {
+  return deferred_local_calls && deferred_local_calls->running_;
+}
+
 LocalOutboundCall::LocalOutboundCall(
     const RemoteMethod& remote_method,
     const shared_ptr<OutboundCallMetrics>& outbound_call_metrics,
@@ -71,6 +111,7 @@ const std::shared_ptr<LocalYBInboundCall>& LocalOutboundCall::CreateLocalInbound
   inbound_call_ = InboundCall::Create<LocalYBInboundCall>(
       &rpc_metrics(), remote_method(), outbound_call, req_, response_, controller_->pool_tag(),
       deadline, std::move(buffers_holder), call_state_listener_factory);
+  inbound_call_->can_defer_ = controller_->allow_deferred_local_call();
   return inbound_call_;
 }
 

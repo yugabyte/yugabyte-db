@@ -17,7 +17,10 @@
 
 #include <set>
 
+#include <boost/container/small_vector.hpp>
+
 #include "yb/gutil/casts.h"
+#include "yb/gutil/macros.h"
 
 #include "yb/rpc/outbound_call.h"
 #include "yb/rpc/rpc_context.h"
@@ -25,11 +28,37 @@
 #include "yb/rpc/yb_rpc.h"
 
 #include "yb/util/dist_trace.h"
+#include "yb/util/thread_pool.h"
 
 namespace yb {
 namespace rpc {
 
 class LocalYBInboundCall;
+
+// Runs the local calls that the current thread makes on this thread, not on the service's thread
+// pool. A call starts only in Run(), so the thread could release its locks before that.
+// Used only by calls with RpcController::allow_deferred_local_call().
+class DeferredLocalCalls {
+ public:
+  DeferredLocalCalls();
+  ~DeferredLocalCalls();
+
+  // Runs the deferred calls. Calls made after it starts go to the thread pool, because the handler
+  // that makes such a call could wait for it.
+  void Run();
+
+  // Returns false if the caller should enqueue the task to the thread pool.
+  static bool TryDefer(ThreadPoolTask* task);
+
+  // Whether the current thread is inside Run().
+  static bool IsRunning();
+
+ private:
+  boost::container::small_vector<ThreadPoolTask*, 1> tasks_;
+  bool running_ = false;
+
+  DISALLOW_COPY_AND_ASSIGN(DeferredLocalCalls);
+};
 
 // A short-circuited outbound call.
 class LocalOutboundCall : public OutboundCall {
@@ -101,6 +130,9 @@ class LocalYBInboundCall : public YBInboundCall, public RpcCallParams {
   // Whether the caller should get TimedOut at the deadline, without waiting for the handler.
   bool can_time_out() const { return can_time_out_; }
 
+  // See RpcController::set_allow_deferred_local_call.
+  bool can_defer() const { return can_defer_; }
+
   // Fails the outbound call with TimedOut, unless this call has already responded.
   void TimeOut();
 
@@ -144,6 +176,7 @@ class LocalYBInboundCall : public YBInboundCall, public RpcCallParams {
   // Keeps request_ and response_ alive after the outbound call has timed out.
   std::shared_ptr<void> buffers_holder_;
   const bool can_time_out_;
+  bool can_defer_ = false;
 
   // Set by whichever comes first: the response or the timeout.
   std::atomic<bool> completed_{false};

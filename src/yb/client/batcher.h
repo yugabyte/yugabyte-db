@@ -59,6 +59,7 @@
 
 #include "yb/util/async_util.h"
 #include "yb/util/status_fwd.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/threadpool.h"
 
 #include "yb/server/clock.h"
@@ -129,6 +130,8 @@ class TxnBatcherIf {
 
   virtual ~TxnBatcherIf() = default;
 };
+
+YB_STRONGLY_TYPED_BOOL(LastGroup);
 
 // Batcher state changes sequentially in the order listed below, with the exception that kAborted
 // could be reached from any state.
@@ -260,6 +263,8 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
 
   bool allow_local_calls_in_curr_thread() const { return allow_local_calls_in_curr_thread_; }
 
+  void set_allow_deferred_local_call(bool flag) { allow_deferred_local_call_ = flag; }
+
   const std::string& proxy_uuid() const;
 
   void SetYsqlLeaseEpoch(uint64_t ysql_lease_epoch) { ysql_lease_epoch_ = ysql_lease_epoch; }
@@ -345,7 +350,7 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
   Status SplitOpsByPartitions();
   Result<std::shared_ptr<AsyncRpc>> CreateRpc(
       const BatcherPtr& self, RemoteTablet* tablet, const InFlightOpsGroup& group,
-      bool allow_local_calls_in_curr_thread, bool need_consistent_read);
+      LastGroup last_group, bool need_consistent_read);
 
   // Calls/Schedules flush_callback_ and resets it to free resources.
   void RunCallback();
@@ -419,6 +424,9 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
 
   // If true, we might allow the local calls to be run in the same IPC thread.
   bool allow_local_calls_in_curr_thread_ = true;
+
+  // See YBSession::set_allow_deferred_local_call.
+  bool allow_deferred_local_call_ = false;
 
   std::shared_ptr<yb::client::internal::AsyncRpcMetrics> async_rpc_metrics_;
 

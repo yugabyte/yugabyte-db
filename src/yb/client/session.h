@@ -220,6 +220,9 @@ class YBSession : public std::enable_shared_from_this<YBSession> {
   void set_allow_local_calls_in_curr_thread(bool flag);
   bool allow_local_calls_in_curr_thread() const;
 
+  // Lets rpc::DeferredLocalCalls of the flushing thread take the last local call of a flush.
+  void set_allow_deferred_local_call(bool flag);
+
   // Sets in transaction read limit for this session.
   void SetInTxnLimit(HybridTime value);
 
@@ -264,6 +267,7 @@ class YBSession : public std::enable_shared_from_this<YBSession> {
     YBTransactionPtr transaction;
     std::shared_ptr<ConsistentReadPoint> non_transactional_read_point;
     bool allow_local_calls_in_curr_thread = true;
+    bool allow_deferred_local_call = false;
     bool force_consistent_read = false;
     RejectionScoreSourcePtr rejection_score_source;
     int64_t leader_term = OpId::kUnknownTerm;

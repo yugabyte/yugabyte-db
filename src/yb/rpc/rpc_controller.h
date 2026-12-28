@@ -131,6 +131,10 @@ class RpcController {
   void set_allow_local_calls_in_curr_thread(bool al) { allow_local_calls_in_curr_thread_ = al; }
   bool allow_local_calls_in_curr_thread() const { return allow_local_calls_in_curr_thread_; }
 
+  // Lets DeferredLocalCalls of the current thread take the call, if it is local.
+  void set_allow_deferred_local_call(bool value) { allow_deferred_local_call_ = value; }
+  bool allow_deferred_local_call() const { return allow_deferred_local_call_; }
+
   // Sets where to invoke callback on receiving response to the async call.
   // For sync calls callback is always executed on reactor thread.
   void set_invoke_callback_mode(InvokeCallbackMode invoke_callback_mode) {
@@ -198,6 +202,7 @@ class RpcController {
   // Once the call is sent, it is tracked here.
   OutboundCallPtr call_;
   bool allow_local_calls_in_curr_thread_ = false;
+  bool allow_deferred_local_call_ = false;
   InvokeCallbackMode invoke_callback_mode_ = InvokeCallbackMode::kThreadPoolNormal;
 
   std::unique_ptr<Sidecars> outbound_sidecars_;

@@ -379,8 +379,9 @@ Status ReadQuery::DoPerform() {
     isolation_level = VERIFY_RESULT(std::move(isolation_level_result));
   }
   if (isolation_level != IsolationLevel::NON_TRANSACTIONAL) {
-    if (PREDICT_FALSE(FLAGS_TEST_transactional_read_delay_ms > 0)) {
-      SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_transactional_read_delay_ms));
+    if (const auto delay_ms = FLAGS_TEST_transactional_read_delay_ms; PREDICT_FALSE(delay_ms > 0)) {
+      LOG(INFO) << "TEST: Delaying transactional read";
+      SleepFor(MonoDelta::FromMilliseconds(delay_ms));
     }
 
 #if defined(DUMP_READ)

@@ -132,6 +132,11 @@ DEFINE_RUNTIME_bool(ysql_ddl_transaction_wait_for_ddl_verification, true,
                     "If set, DDL transactions will wait for DDL verification to complete before "
                     "returning to the client. ");
 
+DEFINE_RUNTIME_bool(pg_client_run_local_reads_on_session_thread, true,
+    "Run a read of a local tablet that arrives through the shared memory exchange on the PG "
+    "session's thread, instead of the tablet service's thread pool. When a request reads several "
+    "tablets, at most one of them is read this way. Locking and serializable reads are not.");
+
 DEFINE_RUNTIME_bool(use_tablespace_based_transaction_placement, false,
                     "Use tablespace-local locality will be used instead of region-local locality.");
 
@@ -1268,6 +1273,16 @@ Result<bool> TEST_HandleSharedQueryMocks(PgClientServiceMockImpl* mock_service,
     return true;
   }
   return false;
+}
+
+// Locking and serializable reads write intents, so they could wait for row locks in the calling
+// thread, like writes.
+bool HasOnlyPlainReads(
+    const LWPgPerformRequestPB& req, const client::YBTransactionPtr& transaction) {
+  return (!transaction || transaction->isolation() != IsolationLevel::SERIALIZABLE_ISOLATION) &&
+         std::ranges::all_of(req.ops(), [](const auto& op) {
+           return op.has_read() && !IsValidRowMarkType(GetRowMarkTypeFromPB(op.read()));
+         });
 }
 
 client::YBSessionPtr CreateSession(
@@ -4042,6 +4057,10 @@ class PgClientSession::Impl {
         data->req.options(), deadline, arena, in_txn_limit, locality));
     auto* session = setup_session_result.session_data.session.get();
     auto& transaction = setup_session_result.session_data.transaction;
+    // Requests without a context run on the session's own exchange thread.
+    session->set_allow_deferred_local_call(
+        FLAGS_pg_client_run_local_reads_on_session_thread && !context &&
+        HasOnlyPlainReads(data->req, transaction));
 
     if (transaction && options.xrepl_origin_id()) {
       transaction->SetOriginId(options.xrepl_origin_id());
@@ -4774,6 +4793,7 @@ class PgClientSession::Impl {
     } else {
       session->SetDeadline(deadline);
       session->ResetArena(arena);
+      session->set_allow_deferred_local_call(false);
     }
 #ifdef __linux__
     if (const auto database_oid = database_oid_.load(std::memory_order_relaxed);
