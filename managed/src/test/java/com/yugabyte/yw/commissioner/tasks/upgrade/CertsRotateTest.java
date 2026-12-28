@@ -64,23 +64,25 @@ import java.util.stream.Collectors;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.RandomStringUtils;
-import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.mockito.InjectMocks;
 import org.mockito.MockitoAnnotations;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
+import play.inject.guice.GuiceApplicationBuilder;
 
 @RunWith(JUnitParamsRunner.class)
 @Slf4j
 public class CertsRotateTest extends UpgradeTaskTest {
 
   @Rule public MockitoRule rule = MockitoJUnit.rule();
+
+  @Rule public TemporaryFolder storage = new TemporaryFolder();
 
   @InjectMocks private CertsRotate certsRotate;
 
@@ -121,6 +123,13 @@ public class CertsRotateTest extends UpgradeTaskTest {
           TaskType.AnsibleClusterServerCtl,
           TaskType.WaitForServer,
           TaskType.SetNodeState);
+
+  /** In the default folder, a parallel test process that migrates its DB deletes the certs. */
+  @Override
+  protected GuiceApplicationBuilder configureApplication(GuiceApplicationBuilder builder) {
+    return super.configureApplication(builder)
+        .configure("yb.storage.path", storage.getRoot().getAbsolutePath());
+  }
 
   @Override
   @Before
@@ -880,13 +889,6 @@ public class CertsRotateTest extends UpgradeTaskTest {
         certsParams.selfSignedClientCertRotate, tlsUpdateParams.selfSignedClientCertRotate);
     assertEquals(
         certsParams.selfSignedServerCertRotate, tlsUpdateParams.selfSignedServerCertRotate);
-  }
-
-  @After
-  public void deleteCertFiles() throws IOException {
-    FileUtils.deleteDirectory(
-        new File(
-            app.config().getString("yb.storage.path") + "/certs/" + defaultCustomer.getUuid()));
   }
 
   private UUID createRootCA(String label) {
