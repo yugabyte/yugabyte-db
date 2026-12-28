@@ -82,6 +82,8 @@ public class TokenAuthenticator extends Action.Simple {
 
   public static final TypedKey<UserWithFeatures> USER = TypedKey.create("user");
 
+  private static final Pattern CUSTOMER_URL_PATTERN = Pattern.compile("/customers/([^/]+)(/.*)?");
+
   // Node agent token claims. Removed before authenticating a request, since a caller that this
   // authenticator does not wrap (for example /register) can leave them on the worker thread.
   private static final Set<TypedKey<?>> JWT_KEYS =
@@ -245,8 +247,7 @@ public class TokenAuthenticator extends Action.Simple {
       String path = request.path();
       String requestType = request.method();
       // find() returns the first match, which is the route's own ":cUUID".
-      Pattern pattern = Pattern.compile("/customers/([^/]+)(/.*)?");
-      Matcher matcher = pattern.matcher(path);
+      Matcher matcher = CUSTOMER_URL_PATTERN.matcher(path);
       UUID custUUID = null;
 
       // Allow for disabling authentication on proxy endpoint so that

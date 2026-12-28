@@ -68,6 +68,7 @@ using PostponedApplyPtr = std::unique_ptr<PostponedApply>;
 class MultiRaftHeartbeatBatcher;
 using MultiRaftHeartbeatBatcherPtr = std::shared_ptr<MultiRaftHeartbeatBatcher>;
 
+using ConsensusPtr = std::shared_ptr<Consensus>;
 using RaftConsensusPtr = std::shared_ptr<RaftConsensus>;
 
 struct LeaderElectionData;

@@ -10,7 +10,6 @@ import static play.libs.Json.toJson;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
@@ -300,10 +299,9 @@ public class YsqlQueryExecutor {
       return response;
     }
     try {
-      ObjectMapper objectMapper = new ObjectMapper();
       if (queryType.equals("SELECT")) {
         JsonNode jsonNode =
-            objectMapper.readTree(CommonUtils.extractJsonisedSqlResponse(shellResponse));
+            Util.OBJECT_MAPPER.readTree(CommonUtils.extractJsonisedSqlResponse(shellResponse));
         response.set("result", jsonNode);
       } else {
         response.put("queryType", queryType);
@@ -714,9 +712,9 @@ public class YsqlQueryExecutor {
       }
     }
     if (response != null && response.has("result")) {
-      ObjectMapper mapper = new ObjectMapper();
       try {
-        return mapper.treeToValue(response.get("result").get(0), ConsistencyInfoResp.class);
+        return Util.OBJECT_MAPPER.treeToValue(
+            response.get("result").get(0), ConsistencyInfoResp.class);
       } catch (JsonProcessingException e) {
         LOG.warn("Error parsing consistency info response: " + e.getMessage());
       }

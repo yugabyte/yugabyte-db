@@ -1682,6 +1682,11 @@ TEST_F(DBCompactionTest, DeleteFileRange) {
     target_size *= options.max_bytes_for_level_multiplier;
   }
 
+  // DeleteFilesInRange skips L0, and up to 2 L0 files (below the compaction trigger) may hold the
+  // newest versions of all keys in the range, so push L0 down first.
+  ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+
   size_t old_num_files = CountFiles();
   std::string begin_string = Key(1000);
   std::string end_string = Key(2000);

@@ -178,9 +178,14 @@ client::PartitionListVersion PgTableDesc::GetPartitionListVersion() const {
 }
 
 void PgTableDesc::SetLatestKnownPartitionListVersion(client::PartitionListVersion version) {
-  DCHECK(version >= latest_known_table_partition_list_version_);
+  // Responses can arrive with an older version than one already seen: with several cursors open
+  // on a table that splits, one cursor's response can predate another's. Keep the newest.
   if (version > latest_known_table_partition_list_version_) {
     latest_known_table_partition_list_version_ = version;
+  } else if (version < latest_known_table_partition_list_version_) {
+    VLOG(1) << "Ignoring partition list version " << version << " of table "
+            << table_name().ToString() << ", already know "
+            << latest_known_table_partition_list_version_;
   }
 }
 

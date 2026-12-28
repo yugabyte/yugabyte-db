@@ -13,7 +13,6 @@ package com.yugabyte.yw.common.kms.util;
 import static play.mvc.Http.Status.BAD_REQUEST;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.common.AppConfigHelper;
@@ -94,11 +93,10 @@ public class EncryptionAtRestUtil {
   public static <N extends JsonNode> ObjectNode maskConfigData(
       UUID customerUUID, N config, KeyProvider keyProvider) {
     try {
-      final ObjectMapper mapper = new ObjectMapper();
       final String salt = generateSalt(customerUUID, keyProvider);
-
       final TextEncryptor encryptor = Encryptors.delux(customerUUID.toString(), salt);
-      final String encryptedConfig = encryptor.encrypt(mapper.writeValueAsString(config));
+      final String encryptedConfig =
+          encryptor.encrypt(Util.OBJECT_MAPPER.writeValueAsString(config));
       return Json.newObject().put("encrypted", encryptedConfig);
     } catch (Exception e) {
       final String errMsg =
@@ -114,12 +112,11 @@ public class EncryptionAtRestUtil {
       UUID customerUUID, ObjectNode config, KeyProvider keyProvider) {
     if (config == null) return null;
     try {
-      final ObjectMapper mapper = new ObjectMapper();
       final String encryptedConfig = config.get("encrypted").asText();
       final String salt = generateSalt(customerUUID, keyProvider);
       final TextEncryptor encryptor = Encryptors.delux(customerUUID.toString(), salt);
       final String decryptedConfig = encryptor.decrypt(encryptedConfig);
-      return mapper.readValue(decryptedConfig, JsonNode.class);
+      return Util.OBJECT_MAPPER.readValue(decryptedConfig, JsonNode.class);
     } catch (Exception e) {
       final String errMsg =
           String.format(

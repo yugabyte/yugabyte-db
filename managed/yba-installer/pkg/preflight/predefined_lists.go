@@ -7,6 +7,7 @@ var InstallChecks = []Check{
 	checks.InstallNotExists,
 	checks.ValidateInstallerConfig,
 	checks.FipsPasswords,
+	checks.FipsKernel,
 	checks.FipsServerCert,
 	checks.ServerCertHostname,
 	checks.User,
@@ -42,6 +43,7 @@ var UpgradeChecks = []Check{
 	checks.InstallExists,
 	checks.ValidateInstallerConfig,
 	checks.FipsPasswords,
+	checks.FipsKernel,
 	checks.HomeDirSpace,
 	checks.DiskAvail,
 	checks.Cpu,
@@ -60,6 +62,7 @@ var UpgradeChecks = []Check{
 // the host and hardware were already validated at install time.
 var ReconfigureChecks = []Check{
 	checks.FipsPasswords,
+	checks.FipsKernel,
 	checks.FipsServerCert,
 	checks.ServerCertHostname,
 }

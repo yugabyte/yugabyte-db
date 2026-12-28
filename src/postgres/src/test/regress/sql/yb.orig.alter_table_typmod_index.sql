@@ -228,12 +228,15 @@ DROP TABLE guc_test;
 
 -- Only indexes that reference the altered column, including through INCLUDE, are checked.
 -- Reuse is turned off to show which.
--- Indexes with whole-row references cannot be built yet (#35808).
 CREATE TABLE dep_test (k int PRIMARY KEY, a varchar(10), b varchar(10));
 CREATE INDEX NONCONCURRENTLY idx_dep_expr_a ON dep_test (lower(a));
 CREATE INDEX NONCONCURRENTLY idx_dep_part_a ON dep_test (k) WHERE a <> '';
 CREATE INDEX NONCONCURRENTLY idx_dep_expr_incl_b ON dep_test (lower(a)) INCLUDE (b);
 CREATE INDEX NONCONCURRENTLY idx_dep_part_incl_b ON dep_test (k) INCLUDE (b) WHERE a <> '';
+-- A whole-row reference depends on no single column, so a typmod change to any
+-- column doesn't rebuild these.
+CREATE INDEX NONCONCURRENTLY idx_dep_row_expr ON dep_test ((dep_test IS NOT NULL));
+CREATE INDEX NONCONCURRENTLY idx_dep_row_part ON dep_test (k) WHERE dep_test IS NOT NULL;
 -- expressions are not allowed in INCLUDE.
 CREATE INDEX NONCONCURRENTLY idx_dep_incl_expr ON dep_test (k) INCLUDE (lower(b));
 INSERT INTO dep_test VALUES (1, 'Abc', 'Def');
@@ -241,6 +244,8 @@ CALL typmod_idx_snapshot('alter b, reuse off', 'idx_dep_expr_a');
 CALL typmod_idx_snapshot('alter b, reuse off', 'idx_dep_part_a');
 CALL typmod_idx_snapshot('alter b, reuse off', 'idx_dep_expr_incl_b');
 CALL typmod_idx_snapshot('alter b, reuse off', 'idx_dep_part_incl_b');
+CALL typmod_idx_snapshot('alter b, reuse off', 'idx_dep_row_expr');
+CALL typmod_idx_snapshot('alter b, reuse off', 'idx_dep_row_part');
 SET yb_alter_type_reuse_expr_and_partial_indexes = off;
 ALTER TABLE dep_test ALTER COLUMN b TYPE varchar(20);
 RESET yb_alter_type_reuse_expr_and_partial_indexes;
@@ -248,15 +253,21 @@ CALL typmod_idx_record('alter b, reuse off', 'idx_dep_expr_a');
 CALL typmod_idx_record('alter b, reuse off', 'idx_dep_part_a');
 CALL typmod_idx_record('alter b, reuse off', 'idx_dep_expr_incl_b');
 CALL typmod_idx_record('alter b, reuse off', 'idx_dep_part_incl_b');
+CALL typmod_idx_record('alter b, reuse off', 'idx_dep_row_expr');
+CALL typmod_idx_record('alter b, reuse off', 'idx_dep_row_part');
 CALL typmod_idx_snapshot('alter b, reuse on', 'idx_dep_expr_a');
 CALL typmod_idx_snapshot('alter b, reuse on', 'idx_dep_part_a');
 CALL typmod_idx_snapshot('alter b, reuse on', 'idx_dep_expr_incl_b');
 CALL typmod_idx_snapshot('alter b, reuse on', 'idx_dep_part_incl_b');
+CALL typmod_idx_snapshot('alter b, reuse on', 'idx_dep_row_expr');
+CALL typmod_idx_snapshot('alter b, reuse on', 'idx_dep_row_part');
 ALTER TABLE dep_test ALTER COLUMN b TYPE varchar(30);
 CALL typmod_idx_record('alter b, reuse on', 'idx_dep_expr_a');
 CALL typmod_idx_record('alter b, reuse on', 'idx_dep_part_a');
 CALL typmod_idx_record('alter b, reuse on', 'idx_dep_expr_incl_b');
 CALL typmod_idx_record('alter b, reuse on', 'idx_dep_part_incl_b');
+CALL typmod_idx_record('alter b, reuse on', 'idx_dep_row_expr');
+CALL typmod_idx_record('alter b, reuse on', 'idx_dep_row_part');
 SELECT * FROM typmod_idx_results ORDER BY description, relname;
 SELECT k, b FROM dep_test WHERE lower(a) = 'abc';
 TRUNCATE typmod_idx_info;

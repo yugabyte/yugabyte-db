@@ -66,8 +66,9 @@ public class WireConn implements AutoCloseable {
   public Pipeline createPipeline() {
     if (tailUnread) {
       throw new IllegalStateException(
-          "The previous pipeline declared allowUnreadTail(), so unread responses are still queued"
-          + " on this connection and would be misread as the new pipeline's");
+          "The previous pipeline left responses unread (allowUnreadTail() or"
+          + " sendWithoutReading()); they are still queued on this connection and would be"
+          + " misread as the new pipeline's");
     }
     return new Pipeline(this);
   }
@@ -194,6 +195,16 @@ public class WireConn implements AutoCloseable {
     }
   }
 
+  /** Closes the socket with a TCP RST instead of a FIN, as a killed client often does. */
+  public void resetAbruptly() {
+    try {
+      socket.setSoLinger(true, 0);
+    } catch (IOException e) {
+      LOG.info("Ignoring error while setting SO_LINGER", e);
+    }
+    closeAbruptly();
+  }
+
   @Override
   public void close() {
     try {
@@ -218,6 +229,7 @@ public class WireConn implements AutoCloseable {
     private ConnectionEndpoint endpoint = ConnectionEndpoint.YSQL_CONN_MGR;
     private int protocolVersion = PgWireProtocol.protocolVersion(3, 0);
     private boolean gssEncRequestFirst = false;
+    private boolean declinedSslRequestFirst = false;
     private boolean ssl;
 
     Builder(MiniYBCluster cluster) {
@@ -233,6 +245,13 @@ public class WireConn implements AutoCloseable {
     // Sends a GSSENCRequest first and expects the server to decline it.
     public Builder gssEncRequestFirst() {
       this.gssEncRequestFirst = true;
+      return this;
+    }
+
+    // Sends an SSLRequest first and expects the server to decline it, as it does with TLS
+    // disabled. The connection stays in plaintext.
+    public Builder declinedSslRequestFirst() {
+      this.declinedSslRequestFirst = true;
       return this;
     }
 
@@ -325,6 +344,9 @@ public class WireConn implements AutoCloseable {
       try {
         if (gssEncRequestFirst) {
           sendRequestCode(conn.socket, PgWireProtocol.GSS_ENC_REQUEST_CODE, 'N');
+        }
+        if (declinedSslRequestFirst) {
+          sendRequestCode(conn.socket, PgWireProtocol.SSL_REQUEST_CODE, 'N');
         }
         if (ssl) {
           conn = conn.startTls();

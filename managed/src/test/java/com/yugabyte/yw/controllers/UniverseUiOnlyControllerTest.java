@@ -48,7 +48,9 @@ import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ProviderInitializer;
+import com.yugabyte.yw.common.TestHelper;
 import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.certmgmt.CertConfigType;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
@@ -2653,6 +2655,119 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
                     "PUT", url, authToken, Json.toJson(u.getUniverseDetails())));
     assertErrorResponse(
         result, "Cannot change node prefix (from yb-tc-Test universe to new_prefix)");
+  }
+
+  @Test
+  public void testUniverseUpdateK8sChangeClientToNodeEncryptFail() {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditKubernetesUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+    Universe u = setUpUniverse(CloudType.kubernetes);
+    u =
+        Universe.saveDetails(
+            u.getUniverseUUID(),
+            universe -> {
+              universe.updateConfig(Map.of(Universe.HELM2_LEGACY, "true"));
+              UserIntent intent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
+              intent.ybSoftwareVersion = "2.7.9.0";
+              intent.enableClientToNodeEncrypt = true;
+              intent.enableNodeToNodeEncrypt = false;
+            });
+    // Without the TLS change, this edit would be submitted.
+    Universe edited = addNode(u);
+    edited.getUniverseDetails().getPrimaryCluster().userIntent.enableClientToNodeEncrypt = false;
+    Result result = assertPlatformException(() -> doUpdateRequest(edited));
+    assertErrorResponse(
+        result,
+        "Cannot change encryption in transit through EditUniverse (enableClientToNodeEncrypt from"
+            + " true to false).");
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
+  }
+
+  @Test
+  public void testUniverseUpdateOnlyNodeToNodeEncryptChangedFail() {
+    Universe u = setUpUniverse();
+    u.getUniverseDetails().getPrimaryCluster().userIntent.enableNodeToNodeEncrypt = true;
+    Result result = assertPlatformException(() -> doUpdateRequest(u));
+    // Not "No changes that could be applied by EditUniverse".
+    assertErrorResponse(
+        result,
+        "Cannot change encryption in transit through EditUniverse (enableNodeToNodeEncrypt from"
+            + " false to true).");
+  }
+
+  @Test
+  public void testUniverseUpdateIgnoresChangedCAs() throws Exception {
+    stubEditSubmit();
+    UUID rootCA = createCA("root_ca.crt");
+    UUID clientRootCA = createCA("client_ca.crt");
+    Universe u = addNode(setUpUniverseWithCAs(rootCA, clientRootCA, false));
+    u.getUniverseDetails().rootCA = UUID.randomUUID();
+    u.getUniverseDetails().setClientRootCA(UUID.randomUUID());
+    u.getUniverseDetails().rootAndClientRootCASame = true;
+    assertOk(doUpdateRequest(u));
+    assertCAs(captureEditParams(), rootCA, clientRootCA);
+  }
+
+  @Test
+  public void testUniverseUpdateWithoutCAFieldsKeepsStoredOnes() throws Exception {
+    stubEditSubmit();
+    UUID rootCA = createCA("root_ca.crt");
+    UUID clientRootCA = createCA("client_ca.crt");
+    Universe u = addNode(setUpUniverseWithCAs(rootCA, clientRootCA, false));
+    // As the CLI sends it. The omitted rootAndClientRootCASame reads as true.
+    assertOk(doUpdateRequest(u, "rootCA", "clientRootCA", "rootAndClientRootCASame"));
+    assertCAs(captureEditParams(), rootCA, clientRootCA);
+  }
+
+  private static void assertCAs(
+      UniverseDefinitionTaskParams params, UUID rootCA, UUID clientRootCA) {
+    assertFalse(params.rootAndClientRootCASame);
+    assertEquals(rootCA, params.rootCA);
+    assertEquals(clientRootCA, params.getClientRootCA());
+  }
+
+  private Result doUpdateRequest(Universe u, String... omittedFields) {
+    ObjectNode body = (ObjectNode) Json.toJson(u.getUniverseDetails());
+    body.remove(Arrays.asList(omittedFields));
+    String url = "/api/customers/" + customer.getUuid() + "/universes/" + u.getUniverseUUID();
+    return doRequestWithAuthTokenAndBody("PUT", url, authToken, body);
+  }
+
+  private void stubEditSubmit() {
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse));
+  }
+
+  private UniverseDefinitionTaskParams captureEditParams() {
+    ArgumentCaptor<UniverseDefinitionTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseDefinitionTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.EditUniverse), captor.capture());
+    return captor.getValue();
+  }
+
+  // The edit response reads the CA's file.
+  private UUID createCA(String fileName) throws Exception {
+    return ModelFactory.createCertificateInfo(
+            customer.getUuid(),
+            TestHelper.createTempFile(fileName, "test content"),
+            CertConfigType.SelfSigned)
+        .getUuid();
+  }
+
+  private Universe setUpUniverseWithCAs(
+      UUID rootCA, UUID clientRootCA, boolean rootAndClientRootCASame) {
+    Universe u = setUpUniverse();
+    return Universe.saveDetails(
+        u.getUniverseUUID(),
+        universe -> {
+          UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+          details.getPrimaryCluster().userIntent.enableNodeToNodeEncrypt = rootCA != null;
+          details.getPrimaryCluster().userIntent.enableClientToNodeEncrypt = true;
+          details.rootAndClientRootCASame = rootAndClientRootCASame;
+          details.rootCA = rootCA;
+          details.setClientRootCA(clientRootCA);
+        });
   }
 
   private Universe addNode(Universe u) {

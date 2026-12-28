@@ -70,6 +70,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
@@ -238,7 +239,8 @@ public class DrConfigHelper {
               createForm.bootstrapParams.backupRequestParams,
               createForm.pitrParams,
               createForm.dbs,
-              isAutomaticDdlMode);
+              isAutomaticDdlMode,
+              shouldSkipSnapshotSchedules(isAutomaticDdlMode, createForm.targetUniverseUUID));
 
       if (createForm.getKubernetesResourceDetails() != null) {
         drConfig.setKubernetesResourceDetails(createForm.getKubernetesResourceDetails());
@@ -303,8 +305,15 @@ public class DrConfigHelper {
     // Parse and validate request.
     Customer customer = Customer.getOrBadRequest(customerUUID);
     DrConfig drConfig = DrConfig.getValidConfigOrBadRequest(customer, drConfigUuid);
+    // The edit task takes over the universe locks. So it must not run after a task that sets up
+    // or changes the replication (create, replace replica, restart, switchover, failover) failed
+    // or did not finish, because that task could not be retried anymore. The DR config state
+    // shows most of those. The xCluster config status shows the ones that fail before they
+    // change the DR config state, like a restart of the whole config.
+    verifyTaskAllowed(drConfig, TaskType.EditDrConfigParams);
 
     XClusterConfig xClusterConfig = drConfig.getActiveXClusterConfig();
+    XClusterConfigController.verifyTaskAllowed(xClusterConfig, TaskType.EditDrConfigParams);
     Universe sourceUniverse =
         Universe.getOrBadRequest(xClusterConfig.getSourceUniverseUUID(), customer);
     Universe targetUniverse =
@@ -458,7 +467,9 @@ public class DrConfigHelper {
             sourceUniverse.getUniverseUUID(),
             newTargetUniverse.getUniverseUUID(),
             xClusterConfig.getType(),
-            xClusterConfig.isAutomaticDdlMode());
+            xClusterConfig.isAutomaticDdlMode(),
+            shouldSkipSnapshotSchedules(
+                xClusterConfig.isAutomaticDdlMode(), newTargetUniverse.getUniverseUUID()));
 
     try {
       if (xClusterConfig.getType() != ConfigType.Db) {
@@ -717,7 +728,9 @@ public class DrConfigHelper {
             xClusterConfig.getTargetUniverseUUID(),
             xClusterConfig.getSourceUniverseUUID(),
             xClusterConfig.getType(),
-            xClusterConfig.isAutomaticDdlMode());
+            xClusterConfig.isAutomaticDdlMode(),
+            // The roles are swapped, but it is the same DR config; it keeps its failover mode.
+            xClusterConfig.isSkipSnapshotSchedules());
     switchoverXClusterConfig.setSecondary(true);
     switchoverXClusterConfig.update();
 
@@ -907,7 +920,9 @@ public class DrConfigHelper {
             xClusterConfig.getTargetUniverseUUID(),
             xClusterConfig.getSourceUniverseUUID(),
             xClusterConfig.getType(),
-            xClusterConfig.isAutomaticDdlMode());
+            xClusterConfig.isAutomaticDdlMode(),
+            // The roles are swapped, but it is the same DR config; it keeps its failover mode.
+            xClusterConfig.isSkipSnapshotSchedules());
 
     try {
       if (xClusterConfig.getType() != ConfigType.Db) {
@@ -1171,9 +1186,10 @@ public class DrConfigHelper {
       Long oldSnapshotIntervalSec = drConfig.getPitrSnapshotIntervalSec();
 
       if (!(oldRetentionPeriodSec != null
-          && oldRetentionPeriodSec.equals(formData.pitrParams.retentionPeriodSec)
-          && oldSnapshotIntervalSec != null
-          && oldSnapshotIntervalSec.equals(formData.pitrParams.snapshotIntervalSec))) {
+              && oldRetentionPeriodSec.equals(formData.pitrParams.retentionPeriodSec)
+              && oldSnapshotIntervalSec != null
+              && oldSnapshotIntervalSec.equals(formData.pitrParams.snapshotIntervalSec))
+          || !arePitrConfigsInSync(drConfig, formData.pitrParams)) {
         changeInParams = true;
       }
     }
@@ -1199,10 +1215,84 @@ public class DrConfigHelper {
     }
   }
 
+  /**
+   * Whether every database in replication has, on both universes, a PITR config with the PITR
+   * parameters attached to the DR config. That is what a PITR parameters edit establishes, so when
+   * it does not hold, applying parameters that are already on the DR config is not a no-op: a PITR
+   * config can be missing or have other parameters when the DR config was set up without it or a
+   * previous edit failed midway. It always holds for a DR config on which a PITR parameters edit
+   * does not touch the PITR configs.
+   */
+  private boolean arePitrConfigsInSync(DrConfig drConfig, PitrParams pitrParams) {
+    if (!drConfig.hasActiveXClusterConfig()) {
+      return true;
+    }
+    XClusterConfig xClusterConfig = drConfig.getActiveXClusterConfig();
+    if (drConfig.isHalted()) {
+      // The edit only stores the parameters on a halted DR config. The PITR configs get them
+      // when the DR config is repaired.
+      return true;
+    }
+    if (xClusterConfig.isSkipSnapshotSchedules()) {
+      // No PITR config is expected.
+      return true;
+    }
+    TableType tableType = xClusterConfig.getTableTypeAsCommonType();
+    Set<String> dbNames =
+        XClusterConfigTaskBase.getReplicatedDbNames(
+            ybService,
+            xClusterConfig,
+            Universe.getOrBadRequest(xClusterConfig.getSourceUniverseUUID()));
+    return Stream.of(xClusterConfig.getSourceUniverseUUID(), xClusterConfig.getTargetUniverseUUID())
+        .allMatch(
+            universeUuid ->
+                dbNames.stream()
+                    .allMatch(
+                        dbName ->
+                            hasPitrConfig(
+                                xClusterConfig, universeUuid, tableType, dbName, pitrParams)));
+  }
+
+  /**
+   * Whether a PITR config with the PITR parameters is attached to the xCluster config for the
+   * database on the universe.
+   */
+  private static boolean hasPitrConfig(
+      XClusterConfig xClusterConfig,
+      UUID universeUuid,
+      TableType tableType,
+      String dbName,
+      PitrParams pitrParams) {
+    return xClusterConfig.getPitrConfigs().stream()
+        .anyMatch(
+            pitrConfig ->
+                pitrConfig.getUniverse().getUniverseUUID().equals(universeUuid)
+                    && pitrConfig.getTableType() == tableType
+                    && pitrConfig.getDbName().equals(dbName)
+                    && pitrConfig.getRetentionPeriod() == pitrParams.retentionPeriodSec
+                    && pitrConfig.getScheduleInterval() == pitrParams.snapshotIntervalSec);
+  }
+
   public void validateBackupRequestParamsForBootstrapping(
       BootstrapBackupParams bootstrapBackupParams, UUID customerUUID) {
     XClusterConfigTaskBase.validateBackupRequestParamsForBootstrapping(
         customerConfigService, backupHelper, bootstrapBackupParams, customerUUID);
+  }
+
+  /**
+   * Whether replication to a universe that becomes a DR replica (on create or replace replica) must
+   * be set up without PITR snapshot schedules. It is decided here, once, and recorded on the
+   * xCluster config, so that a later change to the runtime config does not change how an existing
+   * xCluster config is retried, edited, or failed over. Do not call it for the xCluster config that
+   * a switchover or a failover creates in the opposite direction: that config must take what is
+   * recorded on the config it replaces, because swapping the roles must not change whether the DR
+   * config uses PITR snapshot schedules.
+   */
+  private boolean shouldSkipSnapshotSchedules(boolean automaticDdlMode, UUID targetUniverseUuid) {
+    return automaticDdlMode
+        && confGetter.getConfForScope(
+            Universe.getOrBadRequest(targetUniverseUuid),
+            UniverseConfKeys.skipXClusterSnapshotSchedules);
   }
 
   private void validatePitrParams(PitrParams pitrParams) {

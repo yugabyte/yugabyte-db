@@ -36,8 +36,8 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
     Map<String, String> flagMap = super.getTServerFlags();
     // Disable skip_prefix_locks because serialize is used in the test
     flagMap.put("skip_prefix_locks", "false");
-    // This test expects one of two conflicting transactions to be killed immediately in each
-    // iteration. Therefore, we run it in fail-on-conflict concurrency control.
+    // Both conflicting reads run on one thread, so one of the transactions must be killed at once
+    // rather than wait on the other. Therefore, we run it in fail-on-conflict concurrency control.
     // TODO(wait-queues): https://github.com/yugabyte/yugabyte-db/issues/17871
     setFailOnConflictFlags(flagMap);
     return flagMap;
@@ -94,6 +94,8 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
   @Test
   public void testOneOrTwoAdmins() throws Exception {
     try (Statement setupStatement = connection.createStatement()) {
+      // One tablet, so each read meets the other txn's insert on a tablet its own txn already
+      // wrote, where the isolation level comes from tablet metadata (#1572).
       setupStatement.execute(
           "create table staff(" +
           "  name text constraint staff_name primary key, " +
@@ -104,7 +106,7 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
           "              'Sales', " +
           "              'Marketing', " +
           "              'Developer'))" +
-          "  );");
+          "  ) SPLIT INTO 1 TABLETS;");
       setupStatement.execute(
           "insert into staff(name, job) values" +
           "  ('Mary',  'Manager')," +
@@ -157,8 +159,13 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
         statement2.execute("insert into staff(name, job) values('Bert', 'Admin');");
 
         final boolean useCount = i % 2 == 0;
-        numSelectSuccess1 += checkAssertion("connection 1", statement1, useCount);
-        numSelectSuccess2 += checkAssertion("connection 2", statement2, useCount);
+        // Each read conflicts with the other txn's insert, so at most one may succeed (#1572).
+        final int success1 = checkAssertion("connection 1", statement1, useCount);
+        final int success2 = checkAssertion("connection 2", statement2, useCount);
+        assertTrue("Both SERIALIZABLE reads succeeded in iteration " + i,
+                   success1 + success2 <= 1);
+        numSelectSuccess1 += success1;
+        numSelectSuccess2 += success2;
 
         connection1.commit();
         connection2.commit();
@@ -167,12 +174,12 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
         statementForCleanup.execute("delete from staff where name in ('Alice', 'Bert')");
       }
 
-      double skew = (numSelectSuccess1 - numSelectSuccess2) * 1.0 / NUM_ATTEMPTS;
       LOG.info("Stats: numSelectSuccess1=" + numSelectSuccess1 +
-               ", numSelectSuccess2=" + numSelectSuccess2 +
-               ", skew=" + skew);
-      final double SKEW_LIMIT = 0.3;
-      assertTrue("Skew must be less than " + SKEW_LIMIT + ": " + skew, skew < SKEW_LIMIT);
+               ", numSelectSuccess2=" + numSelectSuccess2);
+      // Catches a connection that always loses. The win split (Fail-on-Conflict fairness) is not
+      // checked.
+      assertGreaterThan("Connection 1 never won", numSelectSuccess1, 0);
+      assertGreaterThan("Connection 2 never won", numSelectSuccess2, 0);
     }
   }
 

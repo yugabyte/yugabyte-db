@@ -1849,6 +1849,10 @@ OpId Log::GetLatestEntryOpId() const {
   return last_synced_entry_op_id_.load(boost::memory_order_acquire);
 }
 
+OpId Log::GetLatestDurableOpId() const {
+  return last_durable_entry_op_id_.load(std::memory_order_acquire);
+}
+
 WalEntryState Log::WalState(const OpId& op_id) {
   if (op_id > GetLatestEntryOpId()) {
     // Still queued, a fsync now would not cover it.
@@ -2062,6 +2066,27 @@ uint64_t Log::OnDiskSize() {
 
   on_disk_size_.store(ret, std::memory_order_release);
   return ret;
+}
+
+uint64_t Log::OnDiskSizeRetainedFor(int64_t earliest_needed_index) const {
+  SegmentSequence segments;
+  {
+    PerCpuRwSharedLock l(state_lock_);
+    if (log_state_ == kLogClosed || !reader_->GetSegmentsSnapshot(&segments).ok()) {
+      return 0;
+    }
+  }
+  // GC removes only a prefix, see LogReader::GetSegmentPrefixNotIncluding.
+  uint64_t result = 0;
+  bool retained = false;
+  for (const auto& segment : segments) {
+    retained = retained || LogReader::SegmentMayHoldIndex(*segment, earliest_needed_index);
+    if (retained) {
+      // The active segment is preallocated, so its file is larger than what was written.
+      result += segment->readable_to_offset();
+    }
+  }
+  return result;
 }
 
 void Log::SetSchemaForNextLogSegment(const Schema& schema,
@@ -2400,6 +2425,7 @@ Status Log::LoadQuiescentMarker(const std::vector<std::string>& wal_dir_files) {
   quiescent_marker_op_id_.store(op_id, boost::memory_order_release);
   last_appended_entry_op_id_ = op_id;
   last_synced_entry_op_id_.store(op_id, boost::memory_order_release);
+  last_durable_entry_op_id_.store(op_id, std::memory_order_release);
   last_appended_entry_hybrid_time_ = HybridTime(marker.hybrid_time());
   last_appended_entry_time_ = marker.entry_time();
   // Segments are numbered after the ones that the marker replaced.
