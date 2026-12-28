@@ -5,6 +5,7 @@
 package client
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -24,6 +25,7 @@ func slowServerClient(t *testing.T, delay, clientTimeout time.Duration) *AuthAPI
 		t.Fatal(err)
 	}
 	return &AuthAPIClient{
+		ctx: context.Background(),
 		RestClient: &RestAPIClient{
 			Client: &http.Client{Timeout: clientTimeout},
 			Host:   u.Host,
@@ -48,5 +50,24 @@ func TestRestAPICallTimeoutOverridesClientTimeout(t *testing.T) {
 	}
 	if got := a.RestClient.Client.Timeout; got != 50*time.Millisecond {
 		t.Errorf("shared client timeout changed to %s", got)
+	}
+}
+
+// The client catches Ctrl-C by cancelling its context, so a long call has to use that context.
+func TestRestAPICallWithTimeoutStopsOnInterrupt(t *testing.T) {
+	a := slowServerClient(t, time.Second, 50*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	a.ctx = ctx
+	time.AfterFunc(50*time.Millisecond, cancel)
+
+	start := time.Now()
+	_, err := a.RestAPICall(RestAPIParameters{
+		method: http.MethodPost, urlRoute: "x", operationString: "test", timeout: time.Minute,
+	})
+	if err == nil {
+		t.Error("got no error, want the call cancelled")
+	}
+	if elapsed := time.Since(start); elapsed > 700*time.Millisecond {
+		t.Errorf("call returned after %s, want it to stop when the context is cancelled", elapsed)
 	}
 }

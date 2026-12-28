@@ -24,7 +24,8 @@ type RestAPIParameters struct {
 	method          string
 	urlRoute        string
 	operationString string
-	// timeout replaces the client's 30 s timeout for this call when it is set.
+	// timeout replaces the client's 30 s timeout for this call when it is set. The call then also
+	// stops on Ctrl-C, which the client otherwise catches and a request without a.ctx ignores.
 	timeout time.Duration
 }
 
@@ -125,6 +126,7 @@ func (a *AuthAPIClient) RestAPICall(
 		withTimeout := *httpClient
 		withTimeout.Timeout = params.timeout
 		httpClient = &withTimeout
+		req = req.WithContext(a.ctx)
 	}
 
 	r, err := httpClient.Do(req)

@@ -59,8 +59,10 @@ func PrintReleaseDate(dateMsecs int64) string {
 
 // KeepReleaseArtifacts lists every artifact of a release so an update leaves them in place. Each
 // carries its platform, architecture and the package_file_id or package_url from the list
-// response, so servers of every version match it to the stored artifact and change nothing. It
-// leaves out sha256, which the list response doesn't include.
+// response, so the server matches it to the stored artifact and changes nothing. It leaves out
+// sha256, which the list response doesn't include. An artifact in S3 or GCS has neither
+// package_file_id nor package_url in the list response, so YBA 2025.2 and earlier can't match it;
+// UpdateNewReleaseRest refuses to send one to those versions.
 func KeepReleaseArtifacts(artifacts []ybaclient.Artifact) []UpdateReleaseArtifact {
 	keep := make([]UpdateReleaseArtifact, 0, len(artifacts))
 	for _, a := range artifacts {

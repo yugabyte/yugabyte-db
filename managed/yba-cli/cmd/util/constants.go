@@ -214,6 +214,13 @@ const (
 	// required to use New Release via YBA CLI
 	YBAAllowNewReleaseMinPreviewVersion = "2.23.1.0-b27"
 
+	// YBAReleaseArtifactMatchMinStableVersion and
+	// YBAReleaseArtifactMatchMinPreviewVersion specify the minimum stable and preview
+	// versions that match the artifacts of a release update by platform and architecture
+	// rather than by file ID or URL
+	YBAReleaseArtifactMatchMinStableVersion  = "2026.1.0.0-b1"
+	YBAReleaseArtifactMatchMinPreviewVersion = "2.29.0.0-b693"
+
 	// YBAAllowNewAttachDetachMinStableVersion and
 	// YBAAllowNewAttachDetachMinPreviewVersion specify the minimum
 	// stable and preview versions for attach/detach feature on YBA CLI
