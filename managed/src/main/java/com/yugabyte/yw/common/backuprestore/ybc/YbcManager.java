@@ -71,7 +71,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.stream.Collectors;
@@ -91,8 +90,11 @@ import org.yb.ybc.BackupServiceTaskDeleteRequest;
 import org.yb.ybc.BackupServiceTaskDeleteResponse;
 import org.yb.ybc.BackupServiceTaskEnabledFeaturesRequest;
 import org.yb.ybc.BackupServiceTaskEnabledFeaturesResponse;
+import org.yb.ybc.BackupServiceTaskProgressRequest;
+import org.yb.ybc.BackupServiceTaskProgressResponse;
 import org.yb.ybc.BackupServiceTaskResultRequest;
 import org.yb.ybc.BackupServiceTaskResultResponse;
+import org.yb.ybc.BackupServiceTaskStage;
 import org.yb.ybc.BackupServiceValidateCloudConfigRequest;
 import org.yb.ybc.BackupServiceValidateCloudConfigResponse;
 import org.yb.ybc.CloudStoreConfig;
@@ -725,7 +727,7 @@ public class YbcManager {
     }
   }
 
-  /** Returns the success marker for a particular backup, returns null if not found. */
+  /** Returns the success marker of a backup. Throws when YB-Controller doesn't return it. */
   public String downloadSuccessMarker(
       BackupServiceTaskCreateRequest downloadSuccessMarkerRequest,
       String taskID,
@@ -749,49 +751,67 @@ public class YbcManager {
                 "Failed to send download success marker request, failure status: %s",
                 createStatus.name()));
       }
-      BackupServiceTaskResultRequest downloadSuccessMarkerResultRequest =
+      BackupServiceTaskProgressRequest progressRequest =
+          BackupServiceTaskProgressRequest.newBuilder().setTaskId(taskID).build();
+      BackupServiceTaskResultRequest resultRequest =
           BackupServiceTaskResultRequest.newBuilder().setTaskId(taskID).build();
       Integer timeoutSecs =
           confGetter.getGlobalConf(GlobalConfKeys.ybcSuccessMarkerDownloadTimeoutSecs);
-      // RetryTaskUntilCondition
-      AtomicReference<BackupServiceTaskResultResponse> lastResult = new AtomicReference<>();
-      Supplier<BackupServiceTaskResultResponse> dsmResponseSupplier =
+      AtomicReference<BackupServiceTaskProgressResponse> lastProgress = new AtomicReference<>();
+      AtomicReference<BackupServiceTaskResultResponse> result = new AtomicReference<>();
+      // YB-Controller can report the status as OK before the task reaches TASK_COMPLETE, and it
+      // returns the marker only from that stage on. So wait for the stage, as
+      // YbcTaskBase.pollTaskProgress does, then read the result. A null response means the RPC
+      // itself failed: keep polling until the timeout.
+      Supplier<BackupServiceTaskResultResponse> resultOnceComplete =
           () -> {
-            BackupServiceTaskResultResponse dsmResponse =
-                ybcClient.backupServiceTaskResult(downloadSuccessMarkerResultRequest);
-            if (dsmResponse != null) {
-              lastResult.set(dsmResponse);
+            BackupServiceTaskProgressResponse progress =
+                ybcClient.backupServiceTaskProgress(progressRequest);
+            if (progress == null) {
+              return null;
             }
-            return dsmResponse;
+            lastProgress.set(progress);
+            if (progress.getStage() != BackupServiceTaskStage.TASK_COMPLETE) {
+              return null;
+            }
+            BackupServiceTaskResultResponse resultResponse =
+                ybcClient.backupServiceTaskResult(resultRequest);
+            result.set(resultResponse);
+            return resultResponse;
           };
-      // A null response means the result RPC itself failed, keep polling until the timeout.
-      Predicate<BackupServiceTaskResultResponse> stopRetries =
-          (dsmResponse) ->
-              dsmResponse != null
-                  && !(dsmResponse.getTaskStatus().equals(ControllerStatus.IN_PROGRESS)
-                      || dsmResponse.getTaskStatus().equals(ControllerStatus.NOT_STARTED));
-      RetryTaskUntilCondition<BackupServiceTaskResultResponse> pollSuccessMarkerDownloadProgress =
-          new RetryTaskUntilCondition<>(dsmResponseSupplier, stopRetries);
       boolean downloadCompleted =
-          pollSuccessMarkerDownloadProgress.retryUntilCond(
-              WAIT_EACH_SHORT_ATTEMPT_MS / 1000, timeoutSecs);
+          new RetryTaskUntilCondition<>(resultOnceComplete, Objects::nonNull)
+              .retryUntilCond(WAIT_EACH_SHORT_ATTEMPT_MS / 1000, timeoutSecs);
       if (!downloadCompleted) {
-        BackupServiceTaskResultResponse lastSeenResponse = lastResult.get();
+        BackupServiceTaskProgressResponse progress = lastProgress.get();
+        String lastState;
+        if (progress == null) {
+          lastState = "no response from YB-Controller";
+        } else if (progress.getStage() == BackupServiceTaskStage.TASK_COMPLETE) {
+          lastState = "task complete, but no response to the result request";
+        } else {
+          lastState =
+              String.format(
+                  "stage %s, status %s",
+                  progress.getStage().name(), progress.getTaskStatus().name());
+        }
         throw new RuntimeException(
             String.format(
                 "Timed out after %d seconds waiting for success marker download, last known"
-                    + " status: %s",
-                timeoutSecs,
-                lastSeenResponse == null
-                    ? "no response from YB-Controller"
-                    : lastSeenResponse.getTaskStatus().name()));
+                    + " state: %s",
+                timeoutSecs, lastState));
       }
-      BackupServiceTaskResultResponse downloadSuccessMarkerResultResponse = lastResult.get();
+      BackupServiceTaskResultResponse downloadSuccessMarkerResultResponse = result.get();
       if (!downloadSuccessMarkerResultResponse.getTaskStatus().equals(ControllerStatus.OK)) {
         throw new RuntimeException(
             String.format(
                 "Failed to download success marker, failure status: %s",
                 downloadSuccessMarkerResultResponse.getTaskStatus().name()));
+      }
+      if (StringUtils.isBlank(downloadSuccessMarkerResultResponse.getMetadataJson())) {
+        throw new RuntimeException(
+            "Success marker download completed with an empty marker, the success marker file in"
+                + " the backup location may be empty");
       }
       LOG.info("Task {} on YB-Controller to fetch success marker is successful", taskID);
       return downloadSuccessMarkerResultResponse.getMetadataJson();
@@ -800,13 +820,13 @@ public class YbcManager {
       // Rethrown with a non-null message, callers inspect the cancellation message.
       throw new CancellationException(
           String.format("Success marker download aborted for task %s", taskID));
-    } catch (Exception e) {
+    } catch (RuntimeException e) {
       LOG.error(
           "Task {} on YB-Controller to fetch success marker failed. Error: {}",
           taskID,
           e.getMessage(),
           e);
-      return null;
+      throw e;
     } finally {
       // A task left registered on YB-Controller makes every subsequent attempt with the same
       // task id fail with EXISTS, so clean up on all paths.
