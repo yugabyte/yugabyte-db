@@ -659,7 +659,8 @@ main() {
     if [ "$FIPS_ENABLED" = "true" ]; then
       NODE_AGENT_CONFIG_ARGS+=(--fips_enabled)
     fi
-    # Detect if the certs are passed explicitly to override existing config.
+    # Passed even when empty, which resets the saved list to the default. Without the flag,
+    # configure keeps the saved list.
     if [ -n "$TLS_CIPHER_SUITES_SET" ]; then
       NODE_AGENT_CONFIG_ARGS+=(--tls_cipher_suites "$TLS_CIPHER_SUITES")
     fi

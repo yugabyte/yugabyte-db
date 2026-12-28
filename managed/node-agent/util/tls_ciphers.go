@@ -91,8 +91,8 @@ func ConfiguredTLSCipherSuites(config *Config) []string {
 
 // ServerTLSCipherSuites returns the IDs of the cipher suites the server accepts. A saved list can
 // go invalid without an edit, after a Go upgrade or in FIPS mode, so invalid names are dropped and
-// logged, and the default is used only when none is left. As long as a valid entry is present, default
-// is not used. This does not loosen the security.
+// logged, and the default is used only when none is left. The server never accepts more than was
+// configured.
 func ServerTLSCipherSuites(ctx context.Context, config *Config) []uint16 {
 	ids, _, errs := usableTLSCipherSuites(config.StringSlice(NodeAgentTLSCipherSuitesKey))
 	for _, err := range errs {
