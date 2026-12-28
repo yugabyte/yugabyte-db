@@ -90,6 +90,12 @@ class FilteringIterator {
 
   static bool NeedFilter(const PgsqlReadRequestMsg& request);
 
+  // Returns the executor of the WHERE clauses of a request that has them, see NeedFilter, over rows
+  // with the specified projection.
+  static Result<DocPgExprExecutor> CreateFilter(
+      const PgsqlReadRequestMsg& request, const Schema& schema,
+      const dockv::ReaderProjection& projection);
+
  private:
   Status InitCommon(
       const PgsqlReadRequestMsg& request, const Schema& schema,

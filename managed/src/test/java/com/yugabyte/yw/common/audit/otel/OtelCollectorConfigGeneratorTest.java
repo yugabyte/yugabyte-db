@@ -41,6 +41,7 @@ import com.yugabyte.yw.common.export.TelemetryConfig;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.common.yaml.SkipNullRepresenter;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.Provider;
@@ -50,6 +51,7 @@ import com.yugabyte.yw.models.Universe.UniverseUpdater;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.MetricCollectionLevel;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.UniverseLogsExporterConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.YCQLAuditConfig;
@@ -82,6 +84,7 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Date;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -315,7 +318,8 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
         "%t | %u%d : ",
         file.toPath(),
         NodeManager.getOtelColMetricsPort(nodeTaskParams),
-        null);
+        null,
+        true);
 
     // The generator dumps typed beans, so SnakeYAML emits "!!<ClassName>" tags. Strip them to
     // parse the structure as a plain map (a default Yaml().load rejects global tags).
@@ -421,7 +425,8 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
         "%t | %u%d : ",
         file.toPath(),
         NodeManager.getOtelColMetricsPort(nodeTaskParams),
-        null);
+        null,
+        true);
     String contents =
         FileUtils.readFileToString(file, Charset.defaultCharset()).replaceAll("!!\\S+", "");
     Map<String, Object> root = new Yaml().load(contents);
@@ -455,7 +460,8 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
         "%t | %u%d : ",
         file.toPath(),
         NodeManager.getOtelColMetricsPort(nodeTaskParams),
-        null);
+        null,
+        true);
     String contents =
         FileUtils.readFileToString(file, Charset.defaultCharset()).replaceAll("!!\\S+", "");
     Map<String, Object> root = new Yaml().load(contents);
@@ -492,7 +498,8 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
         "%t | %u%d : ",
         file.toPath(),
         NodeManager.getOtelColMetricsPort(nodeTaskParams),
-        null);
+        null,
+        true);
 
     String contents =
         FileUtils.readFileToString(file, Charset.defaultCharset()).replaceAll("!!\\S+", "");
@@ -800,7 +807,8 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
           "%t | %u%d : ",
           file.toPath(),
           NodeManager.getOtelColMetricsPort(nodeTaskParams),
-          null);
+          null,
+          true);
       return FileUtils.readFileToString(file, Charset.defaultCharset());
     } catch (IOException e) {
       throw new RuntimeException(e);
@@ -823,7 +831,8 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
           "%t | %u%d : ",
           file.toPath(),
           NodeManager.getOtelColMetricsPort(nodeTaskParams),
-          null);
+          null,
+          true);
 
       String result = FileUtils.readFileToString(file, Charset.defaultCharset());
       String expected = TestUtils.readResource(expectedResource);
@@ -847,7 +856,8 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
           "%t | %u%d : ",
           file.toPath(),
           NodeManager.getOtelColMetricsPort(nodeTaskParams),
-          null);
+          null,
+          true);
 
       String result = FileUtils.readFileToString(file, Charset.defaultCharset());
       String expected = TestUtils.readResource(expectedResource);
@@ -2345,6 +2355,167 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
     assertThat(config, containsString("health_check"));
     // Clean YAML: no SnakeYAML Java class tags leaking into the collector config.
     assertThat(config, not(containsString("!!com.yugabyte")));
+  }
+
+  // --- Aeon pipeline ---
+
+  /** Registers the universe with a new Aeon integration, scraped every 15 s. */
+  private AeonIntegration sendToAeon() {
+    Date now = new Date();
+    AeonIntegration integration = new AeonIntegration();
+    integration.setUuid(UUID.fromString("11111111-1111-1111-1111-111111111111"));
+    integration.setCustomerUUID(customer.getUuid());
+    integration.setName("aeon-prod");
+    integration.setYbmUrl("https://cloud.example.com");
+    integration.setIngestUrl("https://ingest.cloud.example.com");
+    integration.setServiceKey("service-key");
+    integration.setMetricsScrapeIntervalSec(15);
+    integration.setYbmAccountId(UUID.randomUUID());
+    integration.setYbmProjectId(UUID.randomUUID());
+    integration.setYbmIntegrationId(UUID.randomUUID());
+    integration.setCreateTime(now);
+    integration.setUpdateTime(now);
+    integration.setIngestKeys(
+        new ArrayList<>(
+            List.of(
+                new AeonIngestKey()
+                    .setId(UUID.randomUUID())
+                    .setToken("ingest-token")
+                    .setCreateTime(now)
+                    .setExpiryTime(new Date(now.getTime() + 86_400_000L)))));
+    integration.save();
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.setAeonIntegrationUuid(integration.getUuid());
+              u.setUniverseDetails(details);
+            },
+            false);
+    return integration;
+  }
+
+  @Test
+  public void generateOtelColConfigAeonMetrics() {
+    sendToAeon();
+    generateAndAssertConfig(null, null, null, "audit/metrics_aeon_config.yml");
+  }
+
+  @Test
+  public void generateOtelColConfigAeonMetricsBesideTheCustomersExport() {
+    sendToAeon();
+    DataDogConfig config = new DataDogConfig();
+    config.setType(ProviderType.DATA_DOG);
+    config.setSite("ddsite");
+    config.setApiKey("apikey");
+    TelemetryProvider telemetryProvider =
+        createTelemetryProvider(new UUID(0, 0), "DataDog", ImmutableMap.of(), config);
+    MetricsExportConfig metricsExportConfig =
+        createMetricsExportConfig(
+            telemetryProvider.getUuid(), ImmutableMap.of(), 60, 20, MetricCollectionLevel.NORMAL);
+
+    String result = generateConfig(null, null, metricsExportConfig);
+
+    // Each pipeline scrapes on its own schedule, and only Aeon's leaves out HELP and TYPE.
+    assertThat(result, containsString("prometheus/yugabyte:"));
+    assertThat(result, containsString("prometheus/aeon:"));
+    assertThat(result, containsString("scrape_interval: 60s"));
+    assertThat(result, containsString("scrape_interval: 15s"));
+    assertThat(result, containsString("__param_show_help: 'true'"));
+    assertThat(result, containsString("__param_show_help: 'false'"));
+    assertThat(result, containsString("metrics/metrics_" + telemetryProvider.getUuid() + ":"));
+    assertThat(result, containsString("metrics/aeon:"));
+  }
+
+  @Test
+  public void generateOtelColConfigAeonScrapeTimeoutIsTheInterval() {
+    AeonIntegration integration = sendToAeon();
+    integration.setMetricsScrapeIntervalSec(120);
+    integration.update();
+
+    String result = generateConfig(null, null, null);
+
+    assertThat(result, containsString("scrape_interval: 120s, scrape_timeout: 120s"));
+  }
+
+  @Test
+  public void generateOtelColConfigNoAeonMetricsWhileTheIntegrationIsDeleted() {
+    AeonIntegration integration = sendToAeon();
+    integration.setState(AeonIntegration.State.DELETING);
+    integration.update();
+
+    String result = generateConfig(null, null, null);
+
+    assertThat(result, not(containsString("aeon")));
+  }
+
+  // Before the first key is minted, the pipeline would have nothing to send with.
+  @Test
+  public void generateOtelColConfigNoAeonMetricsBeforeTheIntegrationHasAKey() {
+    AeonIntegration integration = sendToAeon();
+    integration.setIngestKeys(new ArrayList<>());
+    integration.update();
+
+    String result = generateConfig(null, null, null);
+
+    assertThat(result, not(containsString("aeon")));
+    assertTrue(generator.aeonSecretEnv(universe).isEmpty());
+  }
+
+  @Test
+  public void generateOtelColConfigAeonKeyIsInTheSecretEnv() {
+    sendToAeon();
+
+    assertEquals(
+        Map.of(OtelCollectorConfigGenerator.AEON_INGEST_TOKEN_ENV, "ingest-token"),
+        generator.aeonSecretEnv(universe));
+  }
+
+  @Test
+  public void generateOtelColConfigNoAeonMetricsWhenYbaCollectsNone() {
+    sendToAeon();
+    mutableConfigFactory.forUniverse(universe).setValue("yb.metrics.collection_level", "off");
+
+    String result = generateConfig(null, null, null);
+
+    assertThat(result, not(containsString("aeon")));
+  }
+
+  @Test
+  public void getOtelColConfigK8sAeonMetrics() {
+    sendToAeon();
+    OtelCollectorConfigGenerator.K8sPodPlacement podPlacement =
+        new OtelCollectorConfigGenerator.K8sPodPlacement(
+            "kubernetes",
+            "us-west1",
+            "us-west1-a",
+            UniverseDefinitionTaskParams.ClusterType.PRIMARY,
+            true /* hasMasters */);
+
+    OtelCollectorConfigGenerator.K8sOtelConfig result =
+        generator.getOtelColConfigK8s(provider, universe, null, podPlacement, "%m [%p] ");
+
+    assertTrue("Aeon alone enables the collector", result.isEnabled());
+    String config = result.getConfig();
+    assertThat(config, containsString("prometheus/aeon:"));
+    assertThat(config, containsString("scrape_interval: 15s"));
+    assertThat(config, containsString("scrape_timeout: 15s"));
+    assertThat(config, containsString("127.0.0.1:7000"));
+    assertThat(config, containsString("127.0.0.1:9000"));
+    assertThat(config, containsString("__param_show_help: 'false'"));
+    assertThat(config, not(containsString("__param_show_help: 'true'")));
+    // Node exporter does not run in the pods.
+    assertThat(config, not(containsString("job_name: node")));
+    assertThat(config, containsString("filename: /etc/yb-otel-secrets/YB_OTEL_AEON_INGEST_TOKEN"));
+    assertThat(
+        config,
+        containsString("metrics_endpoint: https://ingest.cloud.example.com/api/v1/otlp/metrics"));
+    assertThat(config, containsString("AEON_METRICS_EXPORT"));
+    assertThat(config, containsString("${POD_NAME}"));
+    assertThat(config, containsString("metrics/aeon:"));
+    // The key is delivered apart from the config.
+    assertTrue(result.getSecretEnv().isEmpty());
   }
 
   @Test
