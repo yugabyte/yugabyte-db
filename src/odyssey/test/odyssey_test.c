@@ -74,6 +74,7 @@ extern void machinarium_test_tls_read_10mb1(void);
 extern void machinarium_test_tls_read_10mb2(void);
 extern void machinarium_test_tls_read_multithread(void);
 extern void machinarium_test_tls_read_var(void);
+extern void machinarium_test_yb_tls_cache(void); /* YB */
 extern void machinarium_test_wait_list_without_notify(void);
 extern void machinarium_test_wait_list_notify_after_wait(void);
 extern void machinarium_test_wait_list_one_producer_multiple_consumers(void);
@@ -173,6 +174,7 @@ int main(int argc, char *argv[])
 	odyssey_test(machinarium_test_tls_read_multithread);
 	odyssey_test(machinarium_test_tls_read_var);
 	yb_od_unit_enable(); /* YB */
+	odyssey_test(machinarium_test_yb_tls_cache); /* YB */
 	yb_od_unit_suite("OdUnitMmSync"); /* YB */
 	odyssey_test(machinarium_test_wait_list_without_notify);
 	odyssey_test(machinarium_test_wait_list_notify_after_wait);

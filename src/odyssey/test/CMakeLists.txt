@@ -65,6 +65,7 @@ set(od_test_src
     machinarium/test_tls_read_10mb2.c
     machinarium/test_tls_read_multithread.c
     machinarium/test_tls_read_var.c
+    machinarium/yb_test_tls_cache.c # YB
         ../sources/attribute.c
         ../sources/tdigest.c
         ../sources/util.h
@@ -96,6 +97,10 @@ include_directories("${PROJECT_SOURCE_DIR}/sources/")
 include_directories("${PROJECT_BINARY_DIR}/")
 include_directories("${PROJECT_SOURCE_DIR}/test")
 include_directories("${PROJECT_BINARY_DIR}/test")
+
+# YB: machinarium_private.h needs the build.h generated for machinarium
+set_source_files_properties(machinarium/yb_test_tls_cache.c PROPERTIES
+    INCLUDE_DIRECTORIES "${PROJECT_BINARY_DIR}/third_party/machinarium/sources")
 
 add_executable(${od_test_binary} ${od_test_src})
 add_dependencies(${od_test_binary} build_libs ${od_binary})
