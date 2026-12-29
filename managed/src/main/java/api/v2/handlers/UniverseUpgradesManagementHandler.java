@@ -574,8 +574,8 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
     return new YBATask().resourceUuid(uniUUID).taskUuid(taskUUID);
   }
 
-  // The failed or aborted tasks before the first other one, newest first. Each one saved
-  // nothing, so each can have left changes on the nodes.
+  // The failed or aborted tasks before the first other one, newest first. Each can have left
+  // changes on the nodes; one that failed there saved no config.
   private static List<TaskInfo> failedTasksUntilSuccess(List<CustomerTask> tasks) {
     Map<UUID, TaskInfo> taskInfos =
         TaskInfo.find(tasks.stream().map(CustomerTask::getTaskUUID).collect(Collectors.toSet()))

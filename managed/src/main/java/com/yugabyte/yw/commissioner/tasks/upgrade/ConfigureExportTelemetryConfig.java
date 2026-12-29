@@ -188,7 +188,8 @@ public class ConfigureExportTelemetryConfig extends UpgradeTaskBase {
   }
 
   // No collector is expected yet (no saved export, no Aeon pipeline), so one that fails to start
-  // can be torn down. The config is saved only on success, so this covers earlier failed tries.
+  // can be torn down. The config is saved after the node subtasks, so this covers earlier tries
+  // that failed on the nodes.
   private boolean isFirstEnable(Universe universe) {
     return OtelCollectorUtil.isAnyExportEnabledInUniverse(taskParams().getTelemetryConfig())
         && !getInstanceOf(OtelCollectorConfigGenerator.class)
