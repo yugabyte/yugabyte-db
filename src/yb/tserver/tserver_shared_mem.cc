@@ -23,6 +23,7 @@
 #include "yb/gutil/casts.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/debug-util.h"
 #include "yb/util/enums.h"
 #include "yb/util/env.h"
 #include "yb/util/flags.h"
@@ -42,6 +43,10 @@ DEFINE_RUNTIME_uint64(ts_shared_memory_setup_max_wait_ms, 10000,
 
 DEFINE_test_flag(bool, pg_client_crash_on_shared_memory_send, false,
                  "Crash while performing pg client send via shared memory.");
+
+DEFINE_test_flag(bool, pause_shared_exchange_before_post, false,
+                 "Pause sending a response via shared exchange after the exchange state says it "
+                 "is sent, but before the semaphore is posted.");
 
 DEFINE_test_flag(bool, skip_remove_tserver_shared_memory_object, false,
                  "Skip remove tserver shared memory object in tests.");
@@ -175,6 +180,7 @@ class SharedExchangeHeader {
     WARN_NOT_OK(
         TransferState(SharedExchangeState::kProcessingRequest, SharedExchangeState::kResponseSent),
         "Transfer state failed");
+    TEST_PAUSE_IF_FLAG(TEST_pause_shared_exchange_before_post);
     WARN_NOT_OK(response_semaphore_.Post(), "Respond failed");
   }
 
@@ -205,15 +211,20 @@ class SharedExchangeHeader {
       if (state == SharedExchangeState::kShutdown) {
         return STATUS_FORMAT(ShutdownInProgress, "Shutting down shared exchange");
       }
+
       auto wait_status = semaphore->TimedWait(deadline);
-      state = state_.load(std::memory_order_acquire);
-      if (state == expected_state) {
-        return Status::OK();
-      }
       if (wait_status.IsTimedOut()) {
         return STATUS_FORMAT(TimedOut, "Timed out waiting $0, state: $1", expected_state, state);
       }
       RETURN_NOT_OK(wait_status);
+
+      // Only check if we acquired the semaphore (did not error or timeout above), since we
+      // synchronize the shared memory on the semaphore, and expect the semaphore to be acquired at
+      // this point.
+      state = state_.load(std::memory_order_acquire);
+      if (state == expected_state) {
+        return Status::OK();
+      }
     }
   }
 
