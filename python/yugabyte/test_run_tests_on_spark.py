@@ -2996,6 +2996,8 @@ def test_recorded_files_are_not_mixed_with_files_on_this_host(tmp_path: Any) -> 
     (make_record(archive_sha256=None), 'skip-bad-baseline-record'),
     (make_record(files={'mvn_repo': None}), 'skip-bad-baseline-record'),
     (make_record(files=[]), 'skip-bad-baseline-record'),
+    (make_record(files={}), 'skip-bad-baseline-record'),
+    (make_record(files={'thirdparty_path.txt': '\n'}), 'skip-bad-baseline-record'),
     (make_record(build_root=None), 'skip-wrong-baseline-path'),
     (make_record(build_root='relative/build/debug-clang17'), 'skip-wrong-baseline-path'),
     (make_record(build_root="/ws/it's/yugabyte-db/build/debug-clang17"),
@@ -3355,6 +3357,37 @@ def test_a_stuck_thirdparty_download_does_not_keep_its_lock(
             return
         time.sleep(0.05)
     raise AssertionError('the download is still running')
+
+
+def test_a_stopped_thirdparty_install_cleans_up(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """download_and_extract_archive.py removes its temporary directory when it exits."""
+    monkeypatch.setenv('YB_THIRDPARTY_DIR', str(tmp_path / 'not-installed'))
+    conf = make_archive_conf(tmp_path, 'a' * 64)
+    partial_dir = tmp_path / 'thirdparty.tmp.123'
+    make_thirdparty_script(conf, '( %s -c "\n%s" )\n' % (
+        shlex.quote(sys.executable),
+        'import atexit, os, time\n'
+        "os.mkdir('%s')\n"
+        "atexit.register(os.rmdir, '%s')\n"
+        'time.sleep(60)\n' % (partial_dir, partial_dir)))
+    real_wait = subprocess.Popen.wait
+
+    def wait(process: Any, timeout: Optional[float] = None) -> int:
+        # The time limit is over as soon as there is something to clean up.
+        if timeout == 1234:
+            deadline_sec = time.time() + 20
+            while not partial_dir.exists() and time.time() < deadline_sec:
+                time.sleep(0.02)
+            assert partial_dir.exists()
+            time.sleep(0.2)
+            raise subprocess.TimeoutExpired('install', 1234)
+        return real_wait(process, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, 'wait', wait)
+    with pytest.raises(subprocess.TimeoutExpired):
+        rts.install_thirdparty_if_missing(conf, timeout_sec=1234)
+    assert not partial_dir.exists()
 
 
 def test_a_failed_thirdparty_install_is_reported(

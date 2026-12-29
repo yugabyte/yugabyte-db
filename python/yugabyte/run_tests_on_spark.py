@@ -273,6 +273,8 @@ BUILD_CHECK_TIMEOUT_SEC = 30
 # How long a worker may take to install the thirdparty of a build that is checked there. The check
 # runs before the timer that ends a test that takes too long.
 THIRDPARTY_INSTALL_TIMEOUT_SEC = 10 * 60
+# How long an install that is stopped gets to remove what it has downloaded so far.
+THIRDPARTY_INSTALL_CLEANUP_SEC = 30
 
 # The untar script's first command: it waits for the lock on fd 200, which the script opens on the
 # lock file. A caller that already holds that lock (hold_archive_lock) puts the no-op in its place.
@@ -884,7 +886,7 @@ def join_build_root_with(conf: yb_dist_tests.TestConfig, rel_path: str) -> str:
 
 
 # Installs the thirdparty of conf's build where YB_THIRDPARTY_DIR says, unless it is there. Needs
-# BUILD_ROOT in the environment.
+# BUILD_ROOT in the environment: on a worker set_env_on_spark_worker sets it for every task.
 def install_thirdparty_if_missing(
         conf: yb_dist_tests.TestConfig, timeout_sec: Optional[float] = None) -> None:
     if os.path.isdir(os.environ.get('YB_THIRDPARTY_DIR', '')):
@@ -896,8 +898,13 @@ def install_thirdparty_if_missing(
     try:
         return_code = process.wait(timeout=timeout_sec)
     except BaseException:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
+        # An interrupt first: download_and_extract_archive.py then removes its temporary directory,
+        # which nothing else does.
+        for signal_to_send in (signal.SIGINT, signal.SIGKILL):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal_to_send)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=THIRDPARTY_INSTALL_CLEANUP_SEC)
         raise
     if return_code != 0:
         raise subprocess.CalledProcessError(return_code, cmd)
@@ -2480,6 +2487,10 @@ def make_baseline_conf_from_record(
         files = record['files']
         if not isinstance(files, dict) or not all(isinstance(v, str) for v in files.values()):
             raise ValueError("files is not a map of file names to contents")
+        # Without it the tests would run with the diff's thirdparty. Every build that makes a worker
+        # archive has this file (create_archive_for_workers).
+        if not get_thirdparty_env_vars(build_root, files).get('YB_THIRDPARTY_DIR'):
+            raise ValueError("no thirdparty directory in files")
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         raise BaselineSkipped('skip-bad-baseline-record', "unusable record %s: %r" % (
             record_url, error))
