@@ -243,6 +243,10 @@ class PgWrapperTest : public PgWrapperTestHelper<ConnectionStrategy<false, false
         "specifying both host name and CIDR mask is invalid", "", "");
     verify("host all all 0.0.0.0/0", "", "", "end-of-line before authentication method", "", "");
 
+    // PostgreSQL logs a message about these lines, but it loads the file.
+    verify("hostssl all all 0.0.0.0/0 trust", "", "", "", "", "");
+    verify("include_if_exists /nonexistent/hba.conf", "", "", "", "", "");
+
     // Ident validation
     verify("", "", "mymap system_user pg_user", "", "", "");
     verify("", "", "only_one_field", "", "", "missing entry");
@@ -1124,6 +1128,18 @@ TEST_F_EX(PgWrapperTest, ValidateConfViaSql, PgWrapperConfValidationOverrideTest
       "multiple values specified for host address.*specify one address", "", "");
 
   verify("", "= bad_syntax\n= also_bad", "", "", "syntax error[\\s\\S]*syntax error", "");
+
+  // Every error in an HBA or ident file is reported, not only the first one.
+  verify(
+      "host all all 0.0.0.0/0 bad_1\nhost all all 0.0.0.0/0 bad_2", "", "one_field\nanother_field",
+      "bad_1[\\s\\S]*bad_2", "", "missing entry[\\s\\S]*missing entry");
+
+  // The messages do not depend on what the server writes to its log.
+  ASSERT_OK(conn.Execute("SET log_min_messages = fatal"));
+  verify(
+      "host all all 0.0.0.0/0 bogus_method", "work_mem='not_a_number'", "only_one_field",
+      "bogus_method", "work_mem", "missing entry");
+  ASSERT_OK(conn.Execute("RESET log_min_messages"));
 
   // conf includes a non existent file
   verify("", "include '/nonexistent/nowhere.conf'", "", "", "could not open file", "");

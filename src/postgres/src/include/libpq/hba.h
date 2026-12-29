@@ -199,11 +199,12 @@ typedef struct TokenizedAuthLine
 typedef struct Port Port;
 
 /*
- * YB: When yb_validate_conf_file is non-NULL, load_hba/load_ident operate in
- * validation-only mode: they parse the specified file, report errors at ERROR
- * level. No changes are applied on success.
- * When NULL, normal mode: use the default file path, report at LOG level,
- * and apply the configuration on success.
+ * YB: When yb_validate_conf_file is non-NULL, load_hba/load_ident only check
+ * the specified file: no changes are applied on success.
+ * When NULL, normal mode: use the default file path and apply the
+ * configuration on success.
+ * Only the return value says whether the file is valid. Messages are reported
+ * at LOG level in both modes, and some of them are about valid lines.
  */
 extern bool load_hba(const char *yb_validate_conf_file);
 extern bool load_ident(MemoryContext yb_ident_context,
