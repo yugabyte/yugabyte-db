@@ -391,9 +391,9 @@ kiwi_fe_write_prep_stmt(machine_msg_t *msg, char *query, char *param)
  * odyssey.
  */
 typedef enum {
-	YB_LOGICAL_ENCRYPTED_CONN = 'E',
-	YB_LOGICAL_UNENCRYPTED_CONN = 'U',
-	YB_LOGICAL_USD_CONN = 'L'
+	YB_LOGICAL_ENCRYPTED_CONN = YbConnMgr_LogicalConnEncrypted,
+	YB_LOGICAL_UNENCRYPTED_CONN = YbConnMgr_LogicalConnUnencrypted,
+	YB_LOGICAL_USD_CONN = YbConnMgr_LogicalConnUnixSocket
 } yb_logical_conn_type;
 
 KIWI_API static inline machine_msg_t *

@@ -200,6 +200,9 @@ endif()
 set(od_libraries ${od_libraries} ${KIWI_LIBRARIES})
 include_directories(${KIWI_INCLUDE_DIRS})
 
+# YB: yb_conn_mgr_protocol.h, also included by kiwi
+include_directories("${PROJECT_SOURCE_DIR}/include")
+
 message(STATUS "")
 message(STATUS "Odyssey (version: ${OD_VERSION_NUMBER}-${OD_VERSION_GIT}-${OD_VERSION_BUILD})")
 message(STATUS "")

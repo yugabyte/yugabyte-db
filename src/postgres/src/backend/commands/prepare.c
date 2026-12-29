@@ -41,6 +41,7 @@
 
 /* YB includes */
 #include "libpq/pqformat.h"
+#include "odyssey/include/yb_conn_mgr_protocol.h"
 #include "pg_yb_utils.h"
 #include "yb/yql/pggate/ybc_dist_trace.h"
 #include "yb_ysql_conn_mgr_helper.h"
@@ -857,7 +858,8 @@ YbConnMgrSendCloseComplete(PreparedStatement *entry)
 		return;
 
 	if (!entry->from_sql && whereToSendOutput == DestRemote)
-		pq_puttextmessage('5', entry->stmt_name);
+		pq_puttextmessage(YbConnMgr_CloseCompletePrepStmtName,
+						  entry->stmt_name);
 }
 
 static void

@@ -58,6 +58,7 @@
 #include "utils/wait_event.h"
 
 /* YB includes */
+#include "odyssey/include/yb_conn_mgr_protocol.h"
 #include "yb_ysql_conn_mgr_helper.h"
 #include <pg_yb_utils.h>
 
@@ -1003,7 +1004,7 @@ GetUserNameFromId(Oid roleid, bool noerr)
 		 * to only detect when the initial login role is deleted
 		 */
 		if (YbIsClientYsqlConnMgr() && !noerr && roleid == AuthenticatedUserId)
-			YbSendConnMgrObjectDropped('u', roleid);
+			YbSendConnMgrObjectDropped(YbConnMgr_ObjectRole, roleid);
 
 		if (!noerr)
 			ereport(ERROR,

@@ -979,6 +979,8 @@ macro(yb_setup_odyssey)
   set(KIWI_INCLUDE_DIRS "${YB_SRC_ROOT}/src/odyssey/third_party/kiwi")
   set(KIWI_LIBRARIES "kw_library_static")
 
+  set(YB_OD_INCLUDE_DIRS "${YB_SRC_ROOT}/src/odyssey/include")
+
   set(POSTGRESQL_INCLUDE_DIR "${YB_BUILD_ROOT}/postgres_build/src/include")
   set(POSTGRESQL_LIBPGPORT "${PG_PORT_STATIC_LIB}")
   set(POSTGRESQL_LIBRARY "${PG_COMMON_STATIC_LIB}")

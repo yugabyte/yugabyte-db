@@ -76,6 +76,7 @@
 #include "utils/wait_event.h"
 
 /* YB includes */
+#include "odyssey/include/yb_conn_mgr_protocol.h"
 #include "pg_yb_utils.h"
 #include "tcop/tcopprot.h"
 #include "yb/yql/pggate/ybc_dist_trace.h"
@@ -5916,7 +5917,7 @@ TransactionBlockStatusCode(void)
 		case TBLOCK_STARTED:
 			return ((YbIsClientYsqlConnMgr() &&
 					 YbIsStickyConnection(&(s->ybUncommittedStickyObjectCount)))
-					? 'i' : 'I');	/* idle --- not in transaction */
+					? YbConnMgr_StatusIdleSticky : 'I');	/* idle --- not in transaction */
 		case TBLOCK_BEGIN:
 		case TBLOCK_SUBBEGIN:
 		case TBLOCK_INPROGRESS:

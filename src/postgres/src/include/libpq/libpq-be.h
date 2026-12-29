@@ -54,7 +54,7 @@ typedef struct
 #include "libpq/pqcomm.h"
 
 /* YB includes */
-#include "common/pg_yb_conn_mgr_protocol.h"
+#include "odyssey/include/yb_conn_mgr_protocol.h"
 
 
 /*

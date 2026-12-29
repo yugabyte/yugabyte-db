@@ -700,6 +700,7 @@ class PostgresBuilder(YbBuildToolBase):
                 'CMakeLists.txt',
                 'build-support/build_postgres',
                 'python/yugabyte/build_postgres.py',
+                'src/odyssey/include',
                 'src/postgres',
                 'src/yb/yql/pggate',
             ]
