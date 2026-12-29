@@ -90,7 +90,7 @@ TEST_F(PgPartmanV111UpgradeTest, NativeTxnDdlAndLocks) {
   ASSERT_OK(RestartAllTServersInCurrentVersion(kNoDelayBetweenNodes));
 
   // Until the upgrade is finalized, the flag has no effect, and pg_partman refuses to be installed
-  // or updated to 4.7.4-yb-1.0. open_conn stays open across finalize, to check that a session does
+  // or updated to 4.7.4-yb-1.1. open_conn stays open across finalize, to check that a session does
   // not have to reconnect to get the new functions.
   auto open_conn = ASSERT_RESULT(cluster_->ConnectToDB());
   ASSERT_NOK_STR_CONTAINS(
@@ -111,7 +111,7 @@ TEST_F(PgPartmanV111UpgradeTest, NativeTxnDdlAndLocks) {
   ASSERT_OK(FinalizeUpgrade());
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
-    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(kExtensionVersion)), "4.7.4-yb-1.0");
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(kExtensionVersion)), "4.7.4-yb-1.1");
     auto new_db_conn = ASSERT_RESULT(cluster_->ConnectToDB(kNewDatabase));
     ASSERT_OK(new_db_conn.Execute("CREATE EXTENSION pg_partman WITH SCHEMA partman"));
     ASSERT_TRUE(ASSERT_RESULT(new_db_conn.FetchRow<bool>(kUseNative)));
@@ -190,7 +190,7 @@ TEST_F(PgPartmanV111UpgradeTest, TxnDdlOff) {
   ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes));
 
   auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
-  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(kExtensionVersion)), "4.7.4-yb-1.0");
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(kExtensionVersion)), "4.7.4-yb-1.1");
   ASSERT_EQ(ASSERT_RESULT(cluster_->GetFlag(cluster_->tablet_server(0), kNativeFlag)), "true");
   ASSERT_FALSE(ASSERT_RESULT(conn.FetchRow<bool>(kUseNative)));
 
