@@ -28,6 +28,8 @@
 #include "yb/master/master_defaults.h"
 #include "yb/master/sys_catalog.h"
 
+#include "yb/server/clock.h"
+
 #include "yb/tablet/tablet.h"
 #include "yb/tserver/tserver_service.pb.h"
 
@@ -582,14 +584,20 @@ Status ReadPgAttributeWithReadTime(
   *read_restart_ht = VERIFY_RESULT(iter->GetReadRestartData()).restart_time;
   return Status::OK();
 }
+
+// The master's clock: CatalogManager::Clock() is only public through SnapshotCoordinatorContext.
+server::Clock* MasterClock(CatalogManager& catalog_manager) {
+  return static_cast<SnapshotCoordinatorContext&>(catalog_manager).Clock();
+}
 } // namespace
 
 PollTransactionStatusBase::PollTransactionStatusBase(
     const TransactionMetadata& transaction, std::shared_future<client::YBClient*> client_future,
-    const std::string& description)
+    const std::string& description, server::Clock* clock)
     : transaction_(transaction),
       description_(description),
-      client_future_(std::move(client_future)) {
+      client_future_(std::move(client_future)),
+      clock_(clock) {
   sync_.StatusCB(Status::OK());
 }
 
@@ -681,6 +689,9 @@ void PollTransactionStatusBase::TransactionReceived(
                              << ") failed with status " << txn_status;
     TransactionPending();
     return;
+  }
+  if (clock_ && resp.has_propagated_hybrid_time()) {
+    clock_->Update(HybridTime(resp.propagated_hybrid_time()));
   }
   if (resp.has_error()) {
     const Status s = StatusFromPB(resp.error().status());
@@ -938,7 +949,10 @@ PublicationVerificationTask::PublicationVerificationTask(
     : MultiStepCatalogEntityTask(
           catalog_manager.GetValidateEpochFunc(), *catalog_manager.AsyncTaskPool(), messenger,
           *ddl_state, epoch),
-      PollTransactionStatusBase(transaction, std::move(client_future), ddl_state->id()),
+      // The status replies move the clock past the DDL's commit, which the pending cleanups of
+      // the dropped tables rely on.
+      PollTransactionStatusBase(
+          transaction, std::move(client_future), ddl_state->id(), MasterClock(catalog_manager)),
       catalog_manager_(catalog_manager),
       ddl_state_(std::move(ddl_state)),
       sys_catalog_(*sys_catalog) {
@@ -1033,25 +1047,38 @@ Result<bool> PublicationVerificationTask::ReadOutcomeFromCatalog() {
   if (publication == publications.end()) {
     return false;
   }
-  // The RPC refuses a DDL with no tables to add.
-  DCHECK(!pb.table_id_to_add().empty());
-  // Compare relation oids, which a table rewrite keeps, not DocDB ids, which it changes. On this
-  // branch a table in a slot cannot be rewritten (#15576 is not here), except by a TRUNCATE when
-  // enable_truncate_cdcsdk_table is set. That TRUNCATE deletes the old DocDB table at once, so its
-  // id may not be found here, and a committed DDL can be taken as aborted. That is harmless: the
-  // rollback only removes the deleted table from the streams, which its drop does anyway.
-  std::vector<PgOid> relation_oids_to_add;
-  for (const auto& table_id : pb.table_id_to_add()) {
-    if (const auto table = catalog_manager_.GetTableInfo(table_id)) {
-      relation_oids_to_add.push_back(VERIFY_RESULT(table->GetPgTableOid()));
-    }
+  const PgOid publication_oid = publication->first;
+  // The RPC refuses a DDL with no tables to add or drop.
+  DCHECK(!pb.table_id_to_add().empty() || !pb.table_id_to_drop().empty());
+  auto publication_to_tables = VERIFY_RESULT(sys_catalog_.ReadPgPublicationRelInfo(database_oid));
+  std::vector<PgOid> publication_tables;
+  if (auto it = publication_to_tables.find(publication_oid); it != publication_to_tables.end()) {
+    publication_tables = std::move(it->second);
   }
-  const auto members = VERIFY_RESULT(sys_catalog_.ReadPgPublicationRelInfo(database_oid));
-  const auto it = members.find(publication->first);
-  return it != members.end() &&
-         std::ranges::any_of(relation_oids_to_add, [&it](PgOid relation_oid) {
-           return std::ranges::find(it->second, relation_oid) != it->second.end();
-         });
+  // Whether any of 'table_ids' is in the publication or out of it.
+  // The publication lists its tables by relation oid, which a table rewrite keeps, so compare the
+  // relation oids of the added and dropped tables.
+  const auto any_table = [this, &publication_tables](
+                             const auto& table_ids, bool should_be_member) -> Result<bool> {
+    for (const auto& table_id : table_ids) {
+      const auto table = catalog_manager_.GetTableInfo(table_id);
+      if (!table) {
+        continue;
+      }
+      const auto relation_oid = VERIFY_RESULT(table->GetPgTableOid());
+      const bool is_member =
+          std::ranges::find(publication_tables, relation_oid) != publication_tables.end();
+      if (is_member == should_be_member) {
+        return true;
+      }
+    }
+    return false;
+  };
+  // A committed DDL left its added tables in the publication and its dropped tables out of it.
+  if (VERIFY_RESULT(any_table(pb.table_id_to_add(), /* should_be_member= */ true))) {
+    return true;
+  }
+  return any_table(pb.table_id_to_drop(), /* should_be_member= */ false);
 }
 
 void PublicationVerificationTask::TaskCompleted(const Status& status) {
