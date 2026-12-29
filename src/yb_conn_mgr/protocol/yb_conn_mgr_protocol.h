@@ -63,7 +63,10 @@
 #define YbConnMgr_SyncAck 'Y'
 #define YbConnMgr_ParameterStatus 'r'
 
-/* Object kinds in YbConnMgr_OidDetails and YbConnMgr_ObjectDropped */
+/*
+ * Object kinds in YbConnMgr_OidDetails.  YbConnMgr_ObjectDropped carries only
+ * YbConnMgr_ObjectRole today.
+ */
 #define YbConnMgr_ObjectDatabase 'd'
 #define YbConnMgr_ObjectRole 'u'
 
