@@ -555,7 +555,7 @@ export const ApiPermissionMap = {
     },
     ROLLBACK_TASKS: {
         requestType: ApiRequestType.POST,
-        endpoint: '/tasks/$tUUID<[^/]+>/rollback'
+        endpoint: '/api/v2/customers/$cUUID<[^/]+>/tasks/$tUUID<[^/]+>/rollback'
     },
     CONFIGURE_UNIVERSE: {
         requestType: ApiRequestType.POST,
@@ -877,7 +877,7 @@ export const ApiPermissionMap = {
     },
     UPGRADE_UNIVERSE_ROLLBACK: {
         requestType: ApiRequestType.POST,
-        endpoint: '/universes/$uniUUID<[^/]+>/upgrade/rollback'
+        endpoint: '/api/v2/customers/$cUUID<[^/]+>/universes/$uniUUID<[^/]+>/upgrade/software/rollback'
     },
     UPGRADE_UNIVERSE_SOFTWARE: {
         requestType: ApiRequestType.POST,

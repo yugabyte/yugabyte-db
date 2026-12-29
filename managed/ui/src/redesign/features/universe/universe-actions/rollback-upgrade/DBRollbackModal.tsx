@@ -7,7 +7,6 @@ import { useTranslation, Trans } from 'react-i18next';
 import { useForm, FormProvider } from 'react-hook-form';
 import { Box, Typography } from '@material-ui/core';
 import { YBModal, YBCheckboxField, YBInputField, YBLabel } from '../../../../components';
-import { api } from '../../../../utils/api';
 import { fetchUniverseInfo, fetchUniverseInfoResponse } from '../../../../../actions/universe';
 import { useIsTaskNewUIEnabled } from '../../../tasks/TaskUtils';
 import {
@@ -18,9 +17,11 @@ import {
 } from '../../../../../actions/tasks';
 import { createErrorMessage, transitToUniverse } from '../../universe-form/utils/helpers';
 import { getIsKubernetesUniverse } from '@app/utils/UniverseUtils';
+import { rollbackSoftwareUpgrade } from '@app/v2/api/universe/universe';
+import type { UniverseRollbackUpgradeReqBody } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { Universe } from '../../universe-form/utils/dto';
 import { TOAST_AUTO_DISMISS_INTERVAL } from '../../universe-form/utils/constants';
-import { DBRollbackFormFields, UPGRADE_TYPE, DBRollbackPayload } from './utils/types';
+import { DBRollbackFormFields } from './utils/types';
 //Rbac
 import { RBAC_ERR_MSG_NO_PERM } from '../../../rbac/common/validator/ValidatorUtils';
 import { hasNecessaryPerm } from '../../../rbac/common/RbacApiPermValidator';
@@ -59,8 +60,8 @@ export const DBRollbackModal: FC<DBRollbackModalProps> = ({ open, onClose, unive
 
   //rollback upgrade
   const rollingUpgrade = useMutation(
-    (values: DBRollbackPayload) => {
-      return api.rollbackUpgrade(universeUUID, values);
+    (values: UniverseRollbackUpgradeReqBody) => {
+      return rollbackSoftwareUpgrade(universeUUID, values);
     },
     {
       onSuccess: (resp) => {
@@ -79,7 +80,7 @@ export const DBRollbackModal: FC<DBRollbackModalProps> = ({ open, onClose, unive
           });
         }, 2000);
         if (isNewTaskUIEnabled) {
-          dispatch(showTaskInDrawer(resp.taskUUID));
+          dispatch(showTaskInDrawer(resp.task_uuid));
         } else {
           transitToUniverse(universeUUID);
         }
@@ -92,10 +93,10 @@ export const DBRollbackModal: FC<DBRollbackModalProps> = ({ open, onClose, unive
   );
 
   const handleFormSubmit = handleSubmit(async (values) => {
-    const payload: DBRollbackPayload = {
-      sleepAfterMasterRestartMillis: Number(values.timeDelay) * 1000,
-      sleepAfterTServerRestartMillis: Number(values.timeDelay) * 1000,
-      upgradeOption: values.rollingUpgrade ? UPGRADE_TYPE.ROLLING : UPGRADE_TYPE.NON_ROLLING
+    const payload: UniverseRollbackUpgradeReqBody = {
+      rolling_upgrade: values.rollingUpgrade,
+      sleep_after_master_restart_millis: Number(values.timeDelay) * 1000,
+      sleep_after_tserver_restart_millis: Number(values.timeDelay) * 1000
     };
     try {
       await rollingUpgrade.mutateAsync(payload);

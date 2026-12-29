@@ -8,7 +8,6 @@ import {
 } from '../features/universe/universe-actions/edit-ysql-ycql/Helper';
 import {
   DBUpgradePayload,
-  DBRollbackPayload,
   GetInfoPayload,
   GetInfoResponse
 } from '../features/universe/universe-actions/rollback-upgrade/utils/types';
@@ -129,11 +128,6 @@ class ApiService {
   finalizeUpgrade = (universeId: string): Promise<TaskResponse> => {
     const requestUrl = `${ROOT_URL}/customers/${this.getCustomerId()}/universes/${universeId}/upgrade/finalize`;
     return axios.post<TaskResponse>(requestUrl, {}).then((resp) => resp.data);
-  };
-
-  rollbackUpgrade = (universeId: string, data: DBRollbackPayload): Promise<TaskResponse> => {
-    const requestUrl = `${ROOT_URL}/customers/${this.getCustomerId()}/universes/${universeId}/upgrade/rollback`;
-    return axios.post<TaskResponse>(requestUrl, data).then((resp) => resp.data);
   };
 
   getUpgradeDetails = (universeId: string, data: GetInfoPayload): Promise<GetInfoResponse> => {

@@ -20,8 +20,7 @@ import { calculateDuration } from '../../backupv2/common/BackupUtils';
 import { SoftwareUpgradeTaskType } from '../../universes/helpers/universeHelpers';
 import { ybFormatDate } from '../../../redesign/helpers/DateUtils';
 import { handleServerError } from '../../../utils/errorHandlingUtils';
-import { api } from '../../../redesign/helpers/api';
-import { retryTask } from '@app/v2/api/task/task';
+import { retryTask, rollbackTask } from '@app/v2/api/task/task';
 
 class TaskDetail extends Component {
   constructor(props) {
@@ -48,8 +47,7 @@ class TaskDetail extends Component {
   };
 
   rollbackTaskClicked = (currentTaskUUID) => {
-    api
-      .rollbackTask(currentTaskUUID)
+    rollbackTask(currentTaskUUID, {})
       .then(() => {
         browserHistory.push('/tasks');
       })
@@ -146,7 +144,7 @@ class TaskDetail extends Component {
             <RbacValidator
               accessRequiredOn={{
                 onResource: currentTaskData?.targetUUID,
-                ...ApiPermissionMap.RETRY_TASKS
+                ...ApiPermissionMap.ROLLBACK_TASKS
               }}
               isControl
               overrideStyle={{ float: 'right' }}
