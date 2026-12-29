@@ -442,8 +442,8 @@ YbGetProute(EState *estate, Relation pk_root_rel)
 
 	/* Could not find proute for pk_root_rel, create one. */
 	MemoryContext oldcxt = MemoryContextSwitchTo(estate->es_query_cxt);
-	PartitionTupleRouting *proute = ExecSetupPartitionTupleRouting(estate,
-																   pk_root_rel);
+	PartitionTupleRouting *proute = YbExecSetupFKPartitionTupleRouting(estate,
+																	   pk_root_rel);
 
 	estate->yb_es_pk_proutes = lappend(estate->yb_es_pk_proutes, proute);
 	MemoryContextSwitchTo(oldcxt);
@@ -486,6 +486,7 @@ YbFindReferencedPartition(EState *estate, const RI_ConstraintInfo *riinfo,
 	mtstate.rootResultRelInfo = &pk_root_rri;
 
 	Relation	referenced_rel = NULL;
+	Oid			leaf_relid = InvalidOid;
 
 	/* Get current context, will be helpful during error recovery. */
 	MemoryContext cur_context = CurrentMemoryContext;
@@ -500,6 +501,7 @@ YbFindReferencedPartition(EState *estate, const RI_ConstraintInfo *riinfo,
 		*leaf_root_conversion_map = ExecGetChildToRootMap(pk_part_rri);
 		MemoryContextSwitchTo(oldcxt);
 
+		leaf_relid = RelationGetRelid(pk_part_rri->ri_RelationDesc);
 		if (!using_index)
 			referenced_rel = pk_part_rri->ri_RelationDesc;
 		else
@@ -533,6 +535,14 @@ YbFindReferencedPartition(EState *estate, const RI_ConstraintInfo *riinfo,
 		FlushErrorState();
 	}
 	PG_END_TRY();
+
+	/*
+	 * The routing is set up once per statement. Do not use a partition that
+	 * has been detached or marked pending detach since then.
+	 */
+	if (referenced_rel &&
+		!YbPartitionTupleRoutingIsAttached(proute, leaf_relid))
+		return NULL;
 
 	return referenced_rel;
 }
@@ -817,6 +827,17 @@ RI_FKey_check(TriggerData *trigdata)
 		 * tuple.
 		 */
 		Assert(trigdata->estate);
+
+		/*
+		 * The lock on pk_rel does not conflict with DETACH PARTITION
+		 * CONCURRENTLY marking a partition as pending detach, and table_open
+		 * looks for invalidation messages only when it first takes the lock.
+		 * Look for them on every row, so that a row checked after the
+		 * partition was marked does not find its key there.
+		 */
+		if (pk_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+			AcceptInvalidationMessages();
+
 		YbcPgYBTupleIdDescriptor *descr = YBCBuildYBTupleIdDescriptor(riinfo,
 																	  newslot,
 																	  trigdata->estate);

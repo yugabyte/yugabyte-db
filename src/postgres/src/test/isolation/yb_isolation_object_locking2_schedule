@@ -1,2 +1,3 @@
 test: yb.orig.alter_partitioned_table_locks
 test: yb.orig.detach-partition-concurrently-1
+test: yb.orig.fk-detach-partition-concurrently

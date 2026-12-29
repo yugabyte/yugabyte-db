@@ -93,6 +93,11 @@
  *
  * memcxt
  *		Memory context used to allocate subsidiary structs.
+ *
+ * YB: yb_partition_directory
+ *		Directory to look up partition descriptors in, owned by this struct, or
+ *		NULL to share estate->es_partition_directory.  See
+ *		YbExecSetupFKPartitionTupleRouting.
  *-----------------------
  */
 struct PartitionTupleRouting
@@ -107,6 +112,9 @@ struct PartitionTupleRouting
 	int			num_partitions;
 	int			max_partitions;
 	MemoryContext memcxt;
+
+	/* YB fields */
+	PartitionDirectory yb_partition_directory;
 };
 
 /*-----------------------
@@ -1259,10 +1267,13 @@ ExecInitPartitionDispatchInfo(EState *estate,
 	 * concurrently detached.
 	 */
 	bool yb_omit_detached = IsYugaByteEnabled() || !IsolationUsesXactSnapshot();
-	if (estate->es_partition_directory == NULL)
-		estate->es_partition_directory =
-			CreatePartitionDirectory(estate->es_query_cxt,
-				yb_omit_detached);
+	if (proute->yb_partition_directory == NULL)
+	{
+		if (estate->es_partition_directory == NULL)
+			estate->es_partition_directory =
+				CreatePartitionDirectory(estate->es_query_cxt,
+					yb_omit_detached);
+	}
 
 	oldcxt = MemoryContextSwitchTo(proute->memcxt);
 
@@ -1275,7 +1286,10 @@ ExecInitPartitionDispatchInfo(EState *estate,
 		rel = table_open(partoid, RowExclusiveLock);
 	else
 		rel = proute->partition_root;
-	partdesc = PartitionDirectoryLookup(estate->es_partition_directory, rel);
+	if (proute->yb_partition_directory != NULL)
+		partdesc = PartitionDirectoryLookup(proute->yb_partition_directory, rel);
+	else
+		partdesc = PartitionDirectoryLookup(estate->es_partition_directory, rel);
 
 	pd = (PartitionDispatch) palloc(offsetof(PartitionDispatchData, indexes) +
 									partdesc->nparts * sizeof(int));
@@ -1419,6 +1433,9 @@ ExecCleanupTupleRouting(ModifyTableState *mtstate,
 		ExecCloseIndices(resultRelInfo);
 		table_close(resultRelInfo->ri_RelationDesc, NoLock);
 	}
+
+	if (proute->yb_partition_directory != NULL)
+		DestroyPartitionDirectory(proute->yb_partition_directory);
 }
 
 /* ----------------
@@ -2805,4 +2822,60 @@ Oid
 YbPartitionTupleRoutingRootRelid(PartitionTupleRouting *proute)
 {
 	return RelationGetRelid(proute->partition_root);
+}
+
+/*
+ * Like ExecSetupPartitionTupleRouting, but for finding the partition of a
+ * foreign key's referenced table that a key belongs to.
+ *
+ * The routing gets its own partition directory, which omits partitions pending
+ * detach.  The statement's directory may include them: run-time partition
+ * pruning creates it that way, and a foreign key check must not accept a key
+ * from such a partition.
+ */
+PartitionTupleRouting *
+YbExecSetupFKPartitionTupleRouting(EState *estate, Relation pk_root_rel)
+{
+	PartitionTupleRouting *proute = palloc0_object(PartitionTupleRouting);
+
+	proute->partition_root = pk_root_rel;
+	proute->memcxt = CurrentMemoryContext;
+	proute->yb_partition_directory =
+		CreatePartitionDirectory(CurrentMemoryContext, true /* omit_detached */ );
+
+	ExecInitPartitionDispatchInfo(estate, proute, RelationGetRelid(pk_root_rel),
+								  NULL, 0, NULL);
+
+	return proute;
+}
+
+/*
+ * Whether a partition that proute, made by YbExecSetupFKPartitionTupleRouting,
+ * just routed a key to still belongs to the root table, as of the invalidation
+ * messages processed so far.  It does not if it or one of its ancestors below
+ * the root was detached or became pending detach after proute read the
+ * partition descriptors.
+ *
+ * This runs for every checked row, so the pg_inherits lookup, which has to lock
+ * the catalog, is only done once some descriptor has been rebuilt.  The old
+ * descriptors can be compared by address, as proute's partition directory keeps
+ * them allocated.
+ */
+bool
+YbPartitionTupleRoutingIsAttached(PartitionTupleRouting *proute, Oid partoid)
+{
+	bool		is_current = true;
+
+	for (int i = 0; i < proute->num_dispatch && is_current; i++)
+	{
+		PartitionDispatch pd = proute->partition_dispatch_info[i];
+
+		is_current = pd->partdesc ==
+			RelationGetPartitionDesc(pd->reldesc, true /* omit_detached */ );
+	}
+
+	/* The ancestor list ends at a relation that is pending detach. */
+	return is_current ||
+		list_member_oid(get_partition_ancestors(partoid),
+						RelationGetRelid(proute->partition_root));
 }

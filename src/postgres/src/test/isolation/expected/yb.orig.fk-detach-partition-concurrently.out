@@ -1,0 +1,191 @@
+Parsed test spec with 4 sessions
+
+starting permutation: s4_begin s4_read s2_detach s1_ins_stable s4_commit s4_check
+step s4_begin: BEGIN;
+step s4_read: SELECT count(*) FROM customers;
+count
+-----
+   10
+(1 row)
+
+step s2_detach: 
+  ALTER TABLE customers DETACH PARTITION customers_eu CONCURRENTLY;
+ <waiting ...>
+step s1_ins_stable: 
+  INSERT INTO orders
+    SELECT id, region, cust FROM events WHERE ts > now() - interval '1 hour';
+
+ERROR:  insert or update on table "orders_1" violates foreign key constraint "orders_region_cust_fkey"
+step s4_commit: COMMIT;
+step s2_detach: <... completed>
+step s4_check: 
+  SELECT id, region, cust,
+         EXISTS (SELECT 1 FROM customers c
+                 WHERE c.region = o.region AND c.id = o.cust) AS has_customer
+    FROM orders o ORDER BY id;
+
+id|region|cust|has_customer
+--+------+----+------------
+(0 rows)
+
+
+starting permutation: s1_prepare s4_begin s4_read s2_detach s1_ins_generic s4_commit s4_check
+step s1_prepare: 
+  PREPARE ins(timestamptz) AS
+    INSERT INTO orders SELECT id, region, cust FROM events WHERE ts > $1;
+
+step s4_begin: BEGIN;
+step s4_read: SELECT count(*) FROM customers;
+count
+-----
+   10
+(1 row)
+
+step s2_detach: 
+  ALTER TABLE customers DETACH PARTITION customers_eu CONCURRENTLY;
+ <waiting ...>
+step s1_ins_generic: EXECUTE ins('2020-01-01');
+ERROR:  insert or update on table "orders_1" violates foreign key constraint "orders_region_cust_fkey"
+step s4_commit: COMMIT;
+step s2_detach: <... completed>
+step s4_check: 
+  SELECT id, region, cust,
+         EXISTS (SELECT 1 FROM customers c
+                 WHERE c.region = o.region AND c.id = o.cust) AS has_customer
+    FROM orders o ORDER BY id;
+
+id|region|cust|has_customer
+--+------+----+------------
+(0 rows)
+
+
+starting permutation: s3_lock s1_ins_eu s2_detach s4_pending s3_unlock s4_check
+step s3_lock: SELECT pg_advisory_lock(1);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step s1_ins_eu: 
+  INSERT INTO orders_1
+    SELECT g, 'eu', g FROM generate_series(1, 3) g
+    WHERE g = 1 OR pg_advisory_xact_lock_shared(1) IS NOT NULL;
+ <waiting ...>
+step s2_detach: 
+  ALTER TABLE customers DETACH PARTITION customers_eu CONCURRENTLY;
+ <waiting ...>
+step s4_pending: 
+  SELECT inhrelid::regclass FROM pg_inherits WHERE inhdetachpending;
+
+inhrelid    
+------------
+customers_eu
+(1 row)
+
+step s3_unlock: SELECT pg_advisory_unlock(1);
+pg_advisory_unlock
+------------------
+t                 
+(1 row)
+
+step s1_ins_eu: <... completed>
+ERROR:  insert or update on table "orders_1" violates foreign key constraint "orders_region_cust_fkey"
+step s2_detach: <... completed>
+step s4_check: 
+  SELECT id, region, cust,
+         EXISTS (SELECT 1 FROM customers c
+                 WHERE c.region = o.region AND c.id = o.cust) AS has_customer
+    FROM orders o ORDER BY id;
+
+id|region|cust|has_customer
+--+------+----+------------
+(0 rows)
+
+
+starting permutation: s3_lock s1_ins_eu s2_detach_leaf s4_pending s3_unlock s4_check
+step s3_lock: SELECT pg_advisory_lock(1);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step s1_ins_eu: 
+  INSERT INTO orders_1
+    SELECT g, 'eu', g FROM generate_series(1, 3) g
+    WHERE g = 1 OR pg_advisory_xact_lock_shared(1) IS NOT NULL;
+ <waiting ...>
+step s2_detach_leaf: 
+  ALTER TABLE customers_eu DETACH PARTITION customers_eu_1 CONCURRENTLY;
+ <waiting ...>
+step s4_pending: 
+  SELECT inhrelid::regclass FROM pg_inherits WHERE inhdetachpending;
+
+inhrelid      
+--------------
+customers_eu_1
+(1 row)
+
+step s3_unlock: SELECT pg_advisory_unlock(1);
+pg_advisory_unlock
+------------------
+t                 
+(1 row)
+
+step s1_ins_eu: <... completed>
+ERROR:  insert or update on table "orders_1" violates foreign key constraint "orders_region_cust_fkey"
+step s2_detach_leaf: <... completed>
+step s4_check: 
+  SELECT id, region, cust,
+         EXISTS (SELECT 1 FROM customers c
+                 WHERE c.region = o.region AND c.id = o.cust) AS has_customer
+    FROM orders o ORDER BY id;
+
+id|region|cust|has_customer
+--+------+----+------------
+(0 rows)
+
+
+starting permutation: s3_lock s1_ins_us s2_detach s4_pending s3_unlock s4_check
+step s3_lock: SELECT pg_advisory_lock(1);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step s1_ins_us: 
+  INSERT INTO orders_1
+    SELECT g, 'us', g FROM generate_series(1, 3) g
+    WHERE g = 1 OR pg_advisory_xact_lock_shared(1) IS NOT NULL;
+ <waiting ...>
+step s2_detach: 
+  ALTER TABLE customers DETACH PARTITION customers_eu CONCURRENTLY;
+ <waiting ...>
+step s4_pending: 
+  SELECT inhrelid::regclass FROM pg_inherits WHERE inhdetachpending;
+
+inhrelid    
+------------
+customers_eu
+(1 row)
+
+step s3_unlock: SELECT pg_advisory_unlock(1);
+pg_advisory_unlock
+------------------
+t                 
+(1 row)
+
+step s1_ins_us: <... completed>
+step s2_detach: <... completed>
+step s4_check: 
+  SELECT id, region, cust,
+         EXISTS (SELECT 1 FROM customers c
+                 WHERE c.region = o.region AND c.id = o.cust) AS has_customer
+    FROM orders o ORDER BY id;
+
+id|region|cust|has_customer
+--+------+----+------------
+ 1|us    |   1|t           
+ 2|us    |   2|t           
+ 3|us    |   3|t           
+(3 rows)
+
