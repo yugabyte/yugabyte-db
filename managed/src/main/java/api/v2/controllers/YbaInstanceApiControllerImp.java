@@ -10,7 +10,6 @@ import com.google.inject.Inject;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.common.audit.AuditService;
 import com.yugabyte.yw.controllers.handlers.GFlagsAuditHandler;
-import java.util.UUID;
 import play.mvc.Http;
 
 public class YbaInstanceApiControllerImp extends YbaInstanceApiControllerImpInterface {
@@ -35,13 +34,13 @@ public class YbaInstanceApiControllerImp extends YbaInstanceApiControllerImpInte
   }
 
   @Override
-  public YbaTelemetryConfig getYbaTelemetryConfig(Http.Request request, UUID cUUID) {
-    return ybaTelemetryConfigHandler.get(cUUID);
+  public YbaTelemetryConfig getYbaTelemetryConfig(Http.Request request) {
+    return ybaTelemetryConfigHandler.get();
   }
 
   @Override
   public YbaTelemetryConfig setYbaTelemetryConfig(
-      Http.Request request, UUID cUUID, YbaTelemetryConfig ybaTelemetryConfig) {
-    return ybaTelemetryConfigHandler.set(cUUID, ybaTelemetryConfig);
+      Http.Request request, YbaTelemetryConfig ybaTelemetryConfig) {
+    return ybaTelemetryConfigHandler.set(ybaTelemetryConfig);
   }
 }

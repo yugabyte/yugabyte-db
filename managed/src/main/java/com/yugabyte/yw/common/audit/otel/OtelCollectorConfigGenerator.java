@@ -1697,11 +1697,6 @@ public class OtelCollectorConfigGenerator {
               // Its attributes would replace the service and source the receivers set.
               String exporterName =
                   appendExporterConfig(provider, cfg, new ArrayList<>(), null, name, null, null);
-              // Unlike on DB nodes, the endpoint's certificate is checked.
-              if (cfg.getExporters().get(exporterName)
-                  instanceof OtelCollectorConfigFormat.OTLPExporter otlpExporter) {
-                otlpExporter.setTls(null);
-              }
 
               BatchedLogsExporterConfig batching = new BatchedLogsExporterConfig();
               batching.setMemoryLimitMib(YBA_COLLECTOR_MEMORY_LIMIT_MIB);

@@ -43,6 +43,7 @@ processors:
 exporters:
   otlphttp/yba_logs_PROVIDER_UUID:
     retry_on_failure: {enabled: true, initial_interval: 30s, max_interval: 10m, max_elapsed_time: 60m}
+    tls: {insecure_skip_verify: true}
     endpoint: https://logs.example.com
     compression: gzip
     timeout: 5s

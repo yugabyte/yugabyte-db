@@ -10,7 +10,6 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.audit.otel.YbaOtelCollectorSync;
 import com.yugabyte.yw.common.export.YbaLogSource;
 import com.yugabyte.yw.common.export.YbaLogsExportConfig;
-import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.YbaTelemetryConfig;
 import com.yugabyte.yw.models.helpers.TelemetryProviderService;
 import com.yugabyte.yw.models.helpers.exporters.UniverseExporterConfig;
@@ -29,19 +28,16 @@ public class YbaTelemetryConfigHandler {
   @Inject private TelemetryProviderService telemetryProviderService;
   @Inject private YbaOtelCollectorSync ybaOtelCollectorSync;
 
-  public api.v2.models.YbaTelemetryConfig get(UUID cUUID) {
-    Customer.getOrBadRequest(cUUID);
+  public api.v2.models.YbaTelemetryConfig get() {
     return toV2(YbaTelemetryConfig.get());
   }
 
   /** The PA sync writes it to the collector on its next tick, on each instance of an HA pair. */
-  public api.v2.models.YbaTelemetryConfig set(
-      UUID cUUID, api.v2.models.YbaTelemetryConfig request) {
-    Customer.getOrBadRequest(cUUID);
+  public api.v2.models.YbaTelemetryConfig set(api.v2.models.YbaTelemetryConfig request) {
     YbaLogsExportConfig logs =
         YbaTelemetryConfigMapper.INSTANCE.toV1(request.getLogsExportConfig());
     if (logs != null) {
-      validate(cUUID, logs);
+      validate(logs);
     }
     YbaTelemetryConfig config = YbaTelemetryConfig.get();
     config.setLogsExportConfig(logs);
@@ -49,7 +45,7 @@ public class YbaTelemetryConfigHandler {
     return toV2(config);
   }
 
-  private void validate(UUID cUUID, YbaLogsExportConfig logs) {
+  private void validate(YbaLogsExportConfig logs) {
     for (YbaLogSource source : logs.getSources()) {
       if (ybaOtelCollectorSync.logFile(source).isEmpty()) {
         throw new PlatformServiceException(
@@ -59,8 +55,7 @@ public class YbaTelemetryConfigHandler {
     Set<UUID> exporters = new HashSet<>();
     for (UniverseExporterConfig exporter : logs.getExporters()) {
       UUID uuid = exporter.getExporterUuid();
-      ProviderType type =
-          telemetryProviderService.getOrBadRequest(cUUID, uuid).getConfig().getType();
+      ProviderType type = telemetryProviderService.getOrBadRequest(uuid).getConfig().getType();
       if (!LOG_PROVIDERS.contains(type)) {
         throw new PlatformServiceException(
             BAD_REQUEST, "YBA's logs cannot be exported to a provider of type " + type);

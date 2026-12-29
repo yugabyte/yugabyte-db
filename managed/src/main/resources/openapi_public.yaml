@@ -6557,23 +6557,13 @@ paths:
           sourceType: endpoint
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
-  /customers/{cUUID}/yba-telemetry-config:
-    parameters:
-    - name: cUUID
-      in: path
-      description: Customer UUID
-      schema:
-        type: string
-        format: uuid
-      explode: false
-      style: simple
-      required: true
+  /yba-telemetry-config:
     get:
       operationId: getYbaTelemetryConfig
       summary: Get the YBA telemetry config
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
         version 2026.2.0.0 that could change.</b></p>Get what this YBA exports about
-        itself, which is the same for every customer.'
+        itself.'
       tags:
       - YBA Instance
       responses:

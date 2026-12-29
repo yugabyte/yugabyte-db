@@ -52,7 +52,6 @@ public class YbaTelemetryConfigApiTest extends FakeDBApplication {
   public void setUp() {
     customer = ModelFactory.testCustomer();
     api = api(ModelFactory.testUser(customer));
-    when(mockTelemetryProviderService.getOrBadRequest(any(), any())).thenCallRealMethod();
     when(mockTelemetryProviderService.getOrBadRequest(any())).thenCallRealMethod();
     when(mockTelemetryProviderService.get(any())).thenCallRealMethod();
     when(mockTelemetryProviderService.list(any(Set.class))).thenCallRealMethod();
@@ -89,9 +88,7 @@ public class YbaTelemetryConfigApiTest extends FakeDBApplication {
   }
 
   private void assertRejected(int status, String message, YbaTelemetryConfig config) {
-    ApiException e =
-        assertThrows(
-            ApiException.class, () -> api.setYbaTelemetryConfig(customer.getUuid(), config));
+    ApiException e = assertThrows(ApiException.class, () -> api.setYbaTelemetryConfig(config));
     assertEquals(status, e.getCode());
     assertTrue(e.getResponseBody(), e.getResponseBody().contains(message));
     assertNull(com.yugabyte.yw.models.YbaTelemetryConfig.get().getLogsExportConfig());
@@ -100,17 +97,17 @@ public class YbaTelemetryConfigApiTest extends FakeDBApplication {
   @Test
   public void theConfigIsStoredReplacedAndCleared() throws ApiException {
     UUID provider = provider(new DataDogConfig(), ProviderType.DATA_DOG);
-    assertNull(api.getYbaTelemetryConfig(customer.getUuid()).getLogsExportConfig());
+    assertNull(api.getYbaTelemetryConfig().getLogsExportConfig());
 
     for (YbaLogSource source :
         List.of(YbaLogSource.YBA_LOG_SOURCE_YBA, YbaLogSource.YBA_LOG_SOURCE_YBA_CTL)) {
       YbaTelemetryConfig config = config(source, provider);
-      assertEquals(config, api.setYbaTelemetryConfig(customer.getUuid(), config));
-      assertEquals(config, api.getYbaTelemetryConfig(customer.getUuid()));
+      assertEquals(config, api.setYbaTelemetryConfig(config));
+      assertEquals(config, api.getYbaTelemetryConfig());
     }
 
-    api.setYbaTelemetryConfig(customer.getUuid(), new YbaTelemetryConfig());
-    assertNull(api.getYbaTelemetryConfig(customer.getUuid()).getLogsExportConfig());
+    api.setYbaTelemetryConfig(new YbaTelemetryConfig());
+    assertNull(api.getYbaTelemetryConfig().getLogsExportConfig());
   }
 
   @Test
@@ -118,8 +115,7 @@ public class YbaTelemetryConfigApiTest extends FakeDBApplication {
     UUID provider = provider(new DataDogConfig(), ProviderType.DATA_DOG);
     assertFalse(mockTelemetryProviderService.isProviderInUse(customer, provider));
 
-    api.setYbaTelemetryConfig(
-        customer.getUuid(), config(YbaLogSource.YBA_LOG_SOURCE_YBA, provider));
+    api.setYbaTelemetryConfig(config(YbaLogSource.YBA_LOG_SOURCE_YBA, provider));
 
     assertTrue(mockTelemetryProviderService.isProviderInUse(customer, provider));
   }
@@ -143,12 +139,10 @@ public class YbaTelemetryConfigApiTest extends FakeDBApplication {
     YbaInstanceApi admin =
         api(ModelFactory.testUser(customer, "admin@example.com", Users.Role.Admin));
 
-    ApiException get =
-        assertThrows(ApiException.class, () -> admin.getYbaTelemetryConfig(customer.getUuid()));
+    ApiException get = assertThrows(ApiException.class, () -> admin.getYbaTelemetryConfig());
     ApiException set =
         assertThrows(
-            ApiException.class,
-            () -> admin.setYbaTelemetryConfig(customer.getUuid(), new YbaTelemetryConfig()));
+            ApiException.class, () -> admin.setYbaTelemetryConfig(new YbaTelemetryConfig()));
 
     assertEquals(401, get.getCode());
     assertEquals(401, set.getCode());

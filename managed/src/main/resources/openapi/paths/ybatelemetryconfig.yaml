@@ -1,18 +1,8 @@
-'/customers/{cUUID}/yba-telemetry-config':
-  parameters:
-    - name: cUUID
-      in: path
-      description: Customer UUID
-      schema:
-        type: string
-        format: uuid
-      explode: false
-      style: simple
-      required: true
+/yba-telemetry-config:
   get:
     operationId: getYbaTelemetryConfig
     summary: Get the YBA telemetry config
-    description: 'Get what this YBA exports about itself, which is the same for every customer.'
+    description: Get what this YBA exports about itself.
     tags:
       - YBA Instance
     responses:
