@@ -5,11 +5,15 @@
  * the same as in yb_od_unit.cc, which reports through gtest.
  */
 
+#include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 #include <odyssey_test.h>
 
@@ -41,12 +45,28 @@ static void run_in_child(pid_t runner, void (*test_function)(void))
 	exit(0);
 }
 
+/* Tests open ./machinarium/<cert>; the certs are installed next to the binary. */
+static void change_to_binary_dir(void)
+{
+	char path[PATH_MAX];
+	ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);
+	if (len > 0) {
+		path[len] = '\0';
+		*strrchr(path, '/') = '\0';
+		if (chdir(path) == 0)
+			return;
+	}
+	fprintf(stderr, "cannot change to the directory of the binary: %s\n",
+		strerror(errno));
+}
+
 void yb_od_unit_init(int argc, char *argv[])
 {
 	(void)argc;
 	(void)argv;
 	/* stdout may be a pipe or a file; keep what an aborted test printed. */
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	change_to_binary_dir();
 }
 
 void yb_od_unit_suite(const char *suite)

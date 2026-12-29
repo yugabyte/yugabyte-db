@@ -94,9 +94,8 @@ file(COPY machinarium/client.crt DESTINATION machinarium)
 file(COPY machinarium/client.key DESTINATION machinarium)
 file(COPY machinarium/server.crt DESTINATION machinarium)
 file(COPY machinarium/server.key DESTINATION machinarium)
-# YB: The tests open ./machinarium/<cert>. The copies above are for running them
-# from this directory, as ctest does without OD_TEST_COMMAND. yb_od_unit.cc links
-# those next to the binary into any other working directory.
+# YB: The tests open ./machinarium/<cert>. The reporter makes the copies next to
+# the binary reachable, whatever directory the binary is started from.
 file(COPY machinarium/ca.crt machinarium/client.crt machinarium/client.key
           machinarium/server.crt machinarium/server.key
      DESTINATION "${OD_TEST_OUTPUT_DIR}/machinarium")
@@ -123,6 +122,10 @@ if(THREADS_HAVE_PTHREAD_ARG)
     set_property(TARGET ${od_test_binary} PROPERTY COMPILE_OPTIONS "-pthread")
     set_property(TARGET ${od_test_binary} PROPERTY INTERFACE_COMPILE_OPTIONS "-pthread")
 endif()
+# YB: Most of odyssey/test_*.c check only with assert(), which release builds
+# compile out. This has to follow the set_property() above, which replaces the
+# list of options.
+target_compile_options(${od_test_binary} PRIVATE -UNDEBUG)
 
 target_link_libraries(${od_test_binary} ${od_libraries} ${CMAKE_THREAD_LIBS_INIT} m
                       ${OD_TEST_REPORTER_LIBRARIES}) # YB
