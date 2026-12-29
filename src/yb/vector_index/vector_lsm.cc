@@ -14,6 +14,7 @@
 #include "yb/vector_index/vector_lsm.h"
 
 #include <algorithm>
+#include <deque>
 #include <functional>
 #include <queue>
 #include <thread>
@@ -142,6 +143,10 @@ DEFINE_RUNTIME_uint32(vector_index_compaction_size_ratio_max_merge_width, 0,
 
 DEFINE_RUNTIME_bool(vector_index_dump_stats, false,
     "Whether to dump stats related to vector index search.");
+
+DEFINE_RUNTIME_uint64(vector_index_max_manifest_updates, 100,
+    "Once the manifest of a vector index holds this many updates since its last reset, it is "
+    "rewritten as a single reset update in a new file. 0 means never.");
 
 DEFINE_RUNTIME_bool(vector_index_enable_compactions, true,
     "Enable Vector LSM background compactions.");
@@ -384,6 +389,37 @@ VectorFilter ApplyHybridTimeFilter(
   };
 }
 
+// Collapses neighbouring frontiers only chunks, as VectorLSM::MergeFrontiersOnlyChunks does,
+// applying the older frontiers first. Chunks are ordered by order_no.
+template <class Chunks>
+Chunks CollapseFrontiersOnlyChunks(Chunks&& chunks) {
+  Chunks result;
+  result.reserve(chunks.size());
+  for (auto& chunk : chunks) {
+    if (chunk->IsFrontiersOnly() && !result.empty() && result.back()->IsFrontiersOnly()) {
+      auto& previous = result.back();
+      storage::UpdateFrontiers(previous->applied_frontiers, *chunk->applied_frontiers);
+      chunk->applied_frontiers = std::move(previous->applied_frontiers);
+      previous = std::move(chunk);
+    } else {
+      result.push_back(std::move(chunk));
+    }
+  }
+  return result;
+}
+
+// Makes update a reset of the chunks in the manifest, except the excluded ones. Calls exclude on
+// every chunk, in order.
+template <class Chunks, class Exclude>
+void AddManifestChunksToReset(const Chunks& chunks, Exclude&& exclude, VectorLSMUpdatePB& update) {
+  update.set_reset(true);
+  for (const auto& chunk : chunks) {
+    if (!exclude(chunk) && chunk->IsInManifest()) {
+      chunk->AddToUpdate(update);
+    }
+  }
+}
+
 } // namespace
 
 MonoDelta TEST_sleep_after_saving_chunk;
@@ -555,6 +591,7 @@ class VectorLSMInsertTask :
     TEST_SYNC_POINT("VectorLSMInsertTask::Run:Begin");
     insert_callback_(DoInsert());
     insert_callback_ = {};
+    TEST_SYNC_POINT("VectorLSMInsertTask::Run:End");
   }
 
   void Done(const Status&) override {
@@ -927,8 +964,20 @@ struct VectorLSM<Vector, DistanceResult>::MutableChunk {
 
   storage::UserFrontiersPtr applied_frontiers;
 
+  // The frontiers of an insert, applied once its tasks finish.
+  struct PendingFrontiers {
+    storage::UserFrontiersPtr frontiers;
+    size_t tasks_left;
+  };
+  using PendingFrontiersPtr = std::shared_ptr<PendingFrontiers>;
+
+  // Inserts whose frontiers are not applied yet, in registration order. Frontiers are applied in
+  // that order, each once, so a frontier update may depend on the order of the inserts.
+  // Must be accessed under VectorLSM::mutex_.
+  std::deque<PendingFrontiersPtr> pending_frontiers;
+
   // Frontiers of every registered insert, including the ones with running or failed tasks.
-  // Reported as in-memory frontiers only, the saved chunk gets applied_frontiers.
+  // Reported as in-memory frontiers only, the immutable chunk gets applied_frontiers.
   storage::UserFrontiersPtr registered_frontiers;
 
   // Deletions take the capacity of the chunk, counted in vectors, by their memory: each
@@ -963,7 +1012,8 @@ struct VectorLSM<Vector, DistanceResult>::MutableChunk {
   // Invoked when owning VectorLSM holds the mutex.
   bool RegisterInsert(
       const std::vector<InsertEntry>& entries, const Options& options, size_t new_tasks,
-      const VectorLSMInsertContext& context, HybridTime min_deletion_hybrid_time_of_insert) {
+      const VectorLSMInsertContext& context, HybridTime min_deletion_hybrid_time_of_insert,
+      const PendingFrontiersPtr& insert_frontiers) {
     // An empty chunk is not always sized for the batch: empty inserts could have created it.
     if (!entries.empty() && num_entries + entries.size() > index->Capacity()) {
       return false;
@@ -981,25 +1031,26 @@ struct VectorLSM<Vector, DistanceResult>::MutableChunk {
           context.min_vector_hybrid_time.GetValueOr(HybridTime::kMin));
     }
     min_deletion_hybrid_time.MakeAtMost(min_deletion_hybrid_time_of_insert);
-    const auto* frontiers = context.frontiers;
-    if (!frontiers) {
+    if (!insert_frontiers) {
       return true;
     }
     // Published at registration, as a memtable publishes them on write, so the in-memory frontiers
     // cover the inserts with running tasks, e.g. for packing GC and IntentsDbFlushFilter.
-    storage::UpdateFrontiers(registered_frontiers, *frontiers);
-    // An insert without entries has no tasks and applies them here, before Insert adds its
-    // deletions; the task Insert holds for them keeps the chunk from being saved before that.
-    // Non-empty batches apply them on task success so a failed insert does not publish frontiers
-    // for unwritten entries.
-    if (new_tasks == 0) {
-      storage::UpdateFrontiers(applied_frontiers, *frontiers);
-    }
+    storage::UpdateFrontiers(registered_frontiers, *insert_frontiers->frontiers);
+    // Applied once the tasks succeed, so a failed insert does not publish frontiers for unwritten
+    // entries. An insert without entries has no tasks, its frontiers wait only for earlier inserts.
+    // The chunk is saved only after every task finishes, so all of them are applied by then.
+    pending_frontiers.push_back(insert_frontiers);
+    ApplyReadyFrontiers();
     return true;
   }
 
-  void ApplyFrontiers(const storage::UserFrontiers& frontiers) {
-    storage::UpdateFrontiers(applied_frontiers, frontiers);
+  // Applies the frontiers of the inserts at the front of pending_frontiers whose tasks finished.
+  void ApplyReadyFrontiers() {
+    while (!pending_frontiers.empty() && pending_frontiers.front()->tasks_left == 0) {
+      storage::UpdateFrontiers(applied_frontiers, *pending_frontiers.front()->frontiers);
+      pending_frontiers.pop_front();
+    }
   }
 
   void InsertTaskDone() {
@@ -1016,8 +1067,8 @@ struct VectorLSM<Vector, DistanceResult>::MutableChunk {
       size_t order_no, VectorsNormalized vectors_normalized, std::promise<Status>* flush_promise) {
     // Move should not be used for index as the mutable chunk could still be used by other
     // entities, for example by VectorLSMInsertTask.
-    // Clone so later successful Insert()s can still ApplyFrontiers on this MutableChunk;
-    // DoFlush merges those into the immutable copy before save.
+    // Clone so later successful Insert()s can still apply frontiers on this MutableChunk;
+    // DoFlush replaces the immutable copy with the final ones before save.
     // No insert registers on this chunk any more, so registered_frontiers are moved.
     // The index also keeps the deletions, so a chunk without vectors hands it over too.
     return std::make_shared<ImmutableChunk>(
@@ -1123,6 +1174,11 @@ struct VectorLSM<Vector, DistanceResult>::ImmutableChunk {
   // Must be triggered under LSM::mutex_ lock to guarantee thread-safety.
   bool IsInManifest() const {
     return state == ImmutableChunkState::kInManifest;
+  }
+
+  // A chunk that only carries frontiers, e.g. one AdvanceFlushedFrontier adds.
+  bool IsFrontiersOnly() const {
+    return !file && !index;
   }
 
   // Must be triggered under LSM::mutex_ lock to guarantee thread-safety.
@@ -1231,6 +1287,10 @@ class VectorLSM<Vector, DistanceResult>::CompactionScope {
     return chunks_;
   }
 
+  bool HasChunkWithoutFile() const {
+    return std::ranges::any_of(chunks_, [](const auto& chunk) { return !chunk->file; });
+  }
+
   // Returns a stateful predicate matching the scope's chunks by identity.
   // The scope's chunks must form a sublist of the chunks fed to the predicate.
   // Wrap into std::ref for standard algorithms, they may copy predicates.
@@ -1284,7 +1344,7 @@ class VectorLSM<Vector, DistanceResult>::CompactionScope {
 
   void AddToUpdate(VectorLSMUpdatePB& update) {
     for (const auto& chunk : chunks_) {
-      // Empty chunk is possible, for example it could be used to update frontiers.
+      // A chunk without a file has no serial_no to remove it by, DoCompact writes a reset instead.
       if (chunk->file) {
         update.add_remove_chunks(chunk->file->serial_no());
       }
@@ -1344,7 +1404,7 @@ class VectorLSM<Vector, DistanceResult>::CompactionDeletions {
   // The hybrid times of the output chunks.
   VectorLSMChunkHybridTimes output_times;
 
-  // See VectorLSMOptions::compaction_frontier, null when the cutoff is kMin.
+  // See VectorLSMOptions::compaction_frontier, null when no read could miss a removed vector.
   storage::UserFrontierPtr output_frontier;
 };
 
@@ -1685,6 +1745,7 @@ Status VectorLSM<Vector, DistanceResult>::Open(Options options) {
   }
   auto load_result = VERIFY_RESULT(VectorLSMMetadataLoad(env_, options_.storage_dir));
   next_manifest_file_no_ = load_result.next_free_file_no;
+  num_manifest_updates_ = load_result.num_updates;
   for (const auto& chunk_pb : load_result.chunks) {
     VectorLSMFileMetaDataPtr file;
     VectorIndexPtr index;
@@ -1701,11 +1762,6 @@ Status VectorLSM<Vector, DistanceResult>::Open(Options options) {
     auto user_frontiers = options_.frontiers_factory();
     RETURN_NOT_OK(user_frontiers->Smallest().FromPB(chunk_pb.smallest().user_frontier()));
     RETURN_NOT_OK(user_frontiers->Largest().FromPB(chunk_pb.largest().user_frontier()));
-    // Collapse consecutive chunks without a file, as AdvanceFlushedFrontier does when adding them.
-    if (!file && !immutable_chunks_.empty() && !immutable_chunks_.back()->file) {
-      storage::UpdateFrontiers(user_frontiers, *immutable_chunks_.back()->applied_frontiers);
-      immutable_chunks_.pop_back();
-    }
     auto hybrid_times = VectorLSMChunkHybridTimes::FromPB(chunk_pb);
     // A chunk without a file holds no vectors, also when its entry has no hybrid times, e.g. one
     // added by an older release or by VectorLSMMetadataModifyChunkFrontiers.
@@ -1753,6 +1809,7 @@ Status VectorLSM<Vector, DistanceResult>::Open(Options options) {
       immutable_chunks_.begin(), immutable_chunks_.end(), [](const auto& lhs, const auto& rhs) {
     return lhs->order_no < rhs->order_no;
   });
+  immutable_chunks_ = CollapseFrontiersOnlyChunks(std::move(immutable_chunks_));
   LOG_WITH_PREFIX(INFO) << "Loaded " << immutable_chunks_.size() << " chunks, "
                         << "last serial no: " << last_serial_no_ << ", "
                         << "next manifest no: " << next_manifest_file_no_;
@@ -1862,6 +1919,15 @@ Status VectorLSM<Vector, DistanceResult>::Insert(
   });
   const auto min_deletion_hybrid_time = MinDeletionHybridTime(context.deletions);
 
+  // Built before taking mutex_, which searches take.
+  typename MutableChunk::PendingFrontiersPtr pending_frontiers;
+  if (context.frontiers) {
+    pending_frontiers = std::make_shared<typename MutableChunk::PendingFrontiers>(
+        typename MutableChunk::PendingFrontiers {
+          .frontiers = context.frontiers->Clone(),
+          .tasks_left = num_tasks,
+        });
+  }
   MutableChunkPtr chunk;
   {
     std::lock_guard lock(mutex_);
@@ -1873,11 +1939,11 @@ Status VectorLSM<Vector, DistanceResult>::Insert(
       RETURN_NOT_OK(CreateNewMutableChunk(entries.size(), context));
     }
     if (!mutable_chunk_->RegisterInsert(
-            entries, options_, num_tasks, context, min_deletion_hybrid_time)) {
+            entries, options_, num_tasks, context, min_deletion_hybrid_time, pending_frontiers)) {
       RETURN_NOT_OK(RollChunk(entries.size(), context));
       RSTATUS_DCHECK(
           mutable_chunk_->RegisterInsert(
-              entries, options_, num_tasks, context, min_deletion_hybrid_time),
+              entries, options_, num_tasks, context, min_deletion_hybrid_time, pending_frontiers),
           RuntimeError, "Failed to register insert into a new mutable chunk");
     }
     chunk = mutable_chunk_;
@@ -1909,12 +1975,8 @@ Status VectorLSM<Vector, DistanceResult>::Insert(
     });
   }
 
-  std::shared_ptr<storage::UserFrontiers> frontiers_to_apply;
-  if (context.frontiers) {
-    frontiers_to_apply = context.frontiers->Clone();
-  }
   insert_registry_->BindTasks(
-      tasks, chunk->index, [this, chunk, frontiers_to_apply](const Status& status) {
+      tasks, chunk->index, [this, chunk, pending_frontiers](const Status& status) {
         // A chunk missing vectors must not be saved: other inserts into it that succeed can carry
         // later frontiers, so bootstrap would not replay the failed one. Crashing before the save
         // leaves it in the WAL. Skipping the save instead is not an option, an unsaved chunk would
@@ -1923,9 +1985,10 @@ Status VectorLSM<Vector, DistanceResult>::Insert(
         if (!status.ok()) {
           LOG_IF_WITH_PREFIX(FATAL, !insert_registry_->IsCancelled())
               << "VectorLSM insertion failed: " << status;
-        } else if (frontiers_to_apply) {
+        } else if (pending_frontiers) {
           std::lock_guard lock(mutex_);
-          chunk->ApplyFrontiers(*frontiers_to_apply);
+          --pending_frontiers->tasks_left;
+          chunk->ApplyReadyFrontiers();
         }
         chunk->InsertTaskDone();
       });
@@ -2129,6 +2192,19 @@ auto VectorLSM<Vector, DistanceResult>::Search(
       << ", time to search index chunks: " << chunks_search_time.ToPrettyString();
 
   return intermediate_results;
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+HybridTime VectorLSM<Vector, DistanceResult>::MinVectorHybridTime() const {
+  auto result = HybridTime::kInvalid;
+  SharedLock lock(mutex_);
+  for (const auto& chunk : immutable_chunks_) {
+    result.MakeAtMost(chunk->hybrid_times.min_vector);
+  }
+  if (mutable_chunk_) {
+    result.MakeAtMost(mutable_chunk_->min_vector_hybrid_time);
+  }
+  return result;
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
@@ -2407,35 +2483,12 @@ Status VectorLSM<Vector, DistanceResult>::AddChunkToManifest(
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 Status VectorLSM<Vector, DistanceResult>::UpdateManifest(
     WritableFile& manifest_file, ImmutableChunkPtr chunk, bool schedule_compaction) {
-  while (chunk) {
-    DCHECK_ONLY_NOTNULL(chunk.get());
-    auto status = AddChunkToManifest(manifest_file, *chunk);
-    if (!status.ok()) {
-      // Manifest stays acquired on failure, so queued chunks would never flush.
-      std::lock_guard lock(mutex_);
-      RecordFailureUnlocked(status);
-      return status;
-    }
-
-    // Update chunks state and move to the next chunk in the flushing queue if any.
-    {
-      std::lock_guard lock(mutex_);
-      chunk->state = ImmutableChunkState::kInManifest;
-      chunk->Flushed(); // TODO(vector_index): maybe trigger outside the lock.
-
-      auto num_erased = updates_queue_.erase(chunk->order_no);
-      CHECK_EQ(num_erased, 1) << "Failed to remove written chunk from updates queue";
-      if (updates_queue_.empty()) {
-        updates_queue_empty_cv_.notify_all();
-      }
-
-      if (updates_queue_.size() && updates_queue_.begin()->second->IsOnDisk()) {
-        chunk = updates_queue_.begin()->second;
-      } else {
-        chunk = nullptr;
-        ReleaseManifestUnlocked();
-      }
-    }
+  auto status = AddOnDiskChunksToManifest(manifest_file, std::move(chunk));
+  if (!status.ok()) {
+    // Manifest stays acquired on failure, so queued chunks would never flush.
+    std::lock_guard lock(mutex_);
+    RecordFailureUnlocked(status);
+    return status;
   }
 
   if (schedule_compaction) {
@@ -2445,6 +2498,113 @@ Status VectorLSM<Vector, DistanceResult>::UpdateManifest(
   }
 
   return Status::OK();
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+Status VectorLSM<Vector, DistanceResult>::AddOnDiskChunksToManifest(
+    WritableFile& manifest_file, ImmutableChunkPtr chunk) {
+  auto* file = &manifest_file;
+  for (; chunk; chunk = NextChunkToManifest()) {
+    RETURN_NOT_OK(AddChunkToManifest(*file, *chunk));
+    if (MarkChunkInManifest(chunk)) {
+      // A rewrite replaces the manifest file.
+      file = VERIFY_RESULT(RewriteManifest());
+    }
+  }
+  return Status::OK();
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+bool VectorLSM<Vector, DistanceResult>::MarkChunkInManifest(const ImmutableChunkPtr& chunk) {
+  std::lock_guard lock(mutex_);
+  ++num_manifest_updates_;
+  chunk->state = ImmutableChunkState::kInManifest;
+  chunk->Flushed(); // TODO(vector_index): maybe trigger outside the lock.
+
+  auto num_erased = updates_queue_.erase(chunk->order_no);
+  CHECK_EQ(num_erased, 1) << "Failed to remove written chunk from updates queue";
+  if (updates_queue_.empty()) {
+    updates_queue_empty_cv_.notify_all();
+  }
+  MergeFrontiersOnlyChunks(chunk);
+
+  const auto max_updates = FLAGS_vector_index_max_manifest_updates;
+  return max_updates && num_manifest_updates_ >= max_updates;
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+auto VectorLSM<Vector, DistanceResult>::NextChunkToManifest() -> ImmutableChunkPtr {
+  std::lock_guard lock(mutex_);
+  auto chunk = OnDiskChunkToManifest();
+  if (!chunk) {
+    ReleaseManifestUnlocked();
+  }
+  return chunk;
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+auto VectorLSM<Vector, DistanceResult>::OnDiskChunkToManifest() const -> ImmutableChunkPtr {
+  if (updates_queue_.empty() || !updates_queue_.begin()->second->IsOnDisk()) {
+    return nullptr;
+  }
+  return updates_queue_.begin()->second;
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+void VectorLSM<Vector, DistanceResult>::MergeFrontiersOnlyChunks(const ImmutableChunkPtr& chunk) {
+  auto mergeable = [](const ImmutableChunk& c) {
+    return c.IsFrontiersOnly() && c.ReadyForCompaction();
+  };
+  if (!mergeable(*chunk)) {
+    return;
+  }
+  auto it = std::ranges::find(immutable_chunks_, chunk);
+  if (it == immutable_chunks_.begin() || it == immutable_chunks_.end()) {
+    return;
+  }
+  auto& previous = *std::prev(it);
+  if (!mergeable(*previous)) {
+    return;
+  }
+  // Only a compaction removes a frontiers only chunk, and an index without vectors does not
+  // compact, so merge them into one. A new chunk, so a checkpoint that took the two still writes
+  // their own frontiers. The older frontiers are applied first.
+  auto frontiers = previous->applied_frontiers ? previous->applied_frontiers->Clone()
+                                               : storage::UserFrontiersPtr{};
+  if (chunk->applied_frontiers) {
+    storage::UpdateFrontiers(frontiers, *chunk->applied_frontiers);
+  }
+  previous = std::make_shared<ImmutableChunk>(
+      chunk->order_no, chunk->vectors_normalized, VectorLSMFileMetaDataPtr{}, VectorIndexPtr{},
+      std::move(frontiers), ImmutableChunkState::kInManifest, chunk->hybrid_times);
+  immutable_chunks_.erase(it);
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+Result<WritableFile*> VectorLSM<Vector, DistanceResult>::RewriteManifest() {
+  DCHECK(ManifestAcquired());
+  // Searches take mutex_, so open the new file before taking it and close the old one after.
+  // Only the manifest holder rolls the manifest.
+  const auto file_no = next_manifest_file_no_++;
+  auto file = VERIFY_RESULT(VectorLSMMetadataOpenFile(env_, options_.storage_dir, file_no));
+  auto* manifest_file = file.get();
+  VectorLSMUpdatePB update;
+  size_t num_updates;
+  {
+    std::lock_guard lock(mutex_);
+    AddManifestChunksToReset(immutable_chunks_, [](const auto&) { return false; }, update);
+    manifest_file_.swap(file);
+    num_updates = std::exchange(num_manifest_updates_, 1);
+  }
+  file.reset();
+  RETURN_NOT_OK(VectorLSMMetadataAppendUpdate(*env_, *manifest_file, update));
+  WARN_NOT_OK(
+      VectorLSMMetadataDeleteFilesBefore(env_, options_.storage_dir, file_no),
+      LogPrefix() + "Delete outdated manifest files");
+  LOG_WITH_PREFIX(INFO)
+      << "Rewrote manifest of " << num_updates << " updates with "
+      << update.add_chunks_size() << " chunks";
+  return manifest_file;
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
@@ -2494,9 +2654,9 @@ Status VectorLSM<Vector, DistanceResult>::DoFlush(std::promise<Status>* promise)
   mutable_chunk_->save_callback = [this, chunk, mut = mutable_chunk_]() {
     {
       std::lock_guard lock(mutex_);
-      if (mut->applied_frontiers) {
-        storage::UpdateFrontiers(chunk->applied_frontiers, *mut->applied_frontiers);
-      }
+      // Replaced, not merged: a frontier update may remove what the copy still holds.
+      chunk->applied_frontiers =
+          mut->applied_frontiers ? mut->applied_frontiers->Clone() : storage::UserFrontiersPtr{};
     }
     SaveChunk(chunk);
     // The chunk is already in the manifest and Flush(wait = true) may have returned, but this
@@ -2661,8 +2821,7 @@ Status VectorLSM<Vector, DistanceResult>::Flush(bool wait) {
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
-Status VectorLSM<Vector, DistanceResult>::ModifyChunkFrontiers(
-    const std::function<void(storage::UserFrontiers&)>& modify) {
+Status VectorLSM<Vector, DistanceResult>::ModifyChunkFrontiers(const FrontiersModifier& modify) {
   RETURN_NOT_OK(RUNNING_STATUS());
 
   RETURN_NOT_OK(AcquireManifest());
@@ -2678,8 +2837,9 @@ Status VectorLSM<Vector, DistanceResult>::ModifyChunkFrontiers(
     if (!failed_status_.ok()) {
       return failed_status_;
     }
-    SCHECK(!mutable_chunk_ || !mutable_chunk_->HasNewData(), IllegalState,
-           "Cannot modify chunk frontiers of a vector index with unflushed entries");
+    // A frontiers only mutable chunk counts too: modify would not reach it.
+    SCHECK(!MutableChunkHasNewData(storage::IncludeMemTableWithoutEntries::kTrue), IllegalState,
+           "Cannot modify chunk frontiers of a vector index with unflushed entries or frontiers");
     for (const auto& chunk : immutable_chunks_) {
       SCHECK(chunk->IsInManifest(), IllegalState,
              "Cannot modify chunk frontiers of a vector index with unflushed chunks");
@@ -2712,6 +2872,7 @@ Status VectorLSM<Vector, DistanceResult>::ModifyChunkFrontiers(
 
   {
     std::lock_guard lock(mutex_);
+    num_manifest_updates_ = 1;
     for (auto& [chunk, frontiers] : modified) {
       chunk->applied_frontiers = std::move(frontiers);
     }
@@ -2733,7 +2894,8 @@ Result<bool> VectorLSM<Vector, DistanceResult>::AdvanceFlushedFrontier(
     if (!failed_status_.ok()) {
       return failed_status_;
     }
-    if (mutable_chunk_ && mutable_chunk_->HasNewData()) {
+    // A frontiers only mutable chunk counts too: the flushed frontier must not pass it.
+    if (MutableChunkHasNewData(storage::IncludeMemTableWithoutEntries::kTrue)) {
       return false;
     }
     for (const auto& immutable_chunk : immutable_chunks_) {
@@ -2745,21 +2907,8 @@ Result<bool> VectorLSM<Vector, DistanceResult>::AdvanceFlushedFrontier(
     auto user_frontiers = frontiers.Clone();
     const size_t order_no =
         immutable_chunks_.empty() ? 0 : immutable_chunks_.back()->order_no + 1;
-    // Only a compaction removes a chunk without a file, and an index without new rows does not
-    // compact. Fold the previous such chunk into this one, so they do not pile up. Frontiers
-    // merge field by field, so the flushed frontier stays the same.
-    // TODO(vector_index): the manifest still keeps a record per call, and only a compaction writes
-    // the reset that lets them be dropped. Write a reset past some number of records, see #27098.
-    if (!immutable_chunks_.empty()) {
-      const auto& last = immutable_chunks_.back();
-      if (!last->file && !last->index && last->ReadyForCompaction()) {
-        if (last->applied_frontiers) {
-          storage::UpdateFrontiers(user_frontiers, *last->applied_frontiers);
-        }
-        immutable_chunks_.pop_back();
-      }
-    }
-
+    // Once in the manifest, the chunk is merged with a previous frontiers only chunk, see
+    // MergeFrontiersOnlyChunks.
     chunk = std::make_shared<ImmutableChunk>(
         order_no, NormalizesVectors(), VectorIndexPtr{}, std::move(user_frontiers),
         /* registered_frontiers= */ storage::UserFrontiersPtr{}, /* flush_promise= */ nullptr,
@@ -2824,8 +2973,6 @@ storage::FrontierInfo VectorLSM<Vector, DistanceResult>::GetFrontiers(
     }
   }
   // A mutable chunk without entries could still hold the frontiers of empty inserts.
-  // TODO(vector_index): Such a chunk reports kNoNewData, so nothing flushes it, and its frontiers
-  // keep the schema packings they reference until a vector is inserted or the index is flushed.
   if (need_in_memory && mutable_chunk_) {
     update_in_memory(mutable_chunk_->applied_frontiers);
     update_in_memory(mutable_chunk_->registered_frontiers);
@@ -2854,10 +3001,22 @@ storage::FlushAbility VectorLSM<Vector, DistanceResult>::GetFlushAbility(
       return storage::FlushAbility::kAlreadyFlushing;
     }
   }
-  if (mutable_chunk_ && mutable_chunk_->HasNewData()) {
+  if (MutableChunkHasNewData(include_without_entries)) {
     return storage::FlushAbility::kHasNewData;
   }
   return storage::FlushAbility::kNoNewData;
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+bool VectorLSM<Vector, DistanceResult>::MutableChunkHasNewData(
+    storage::IncludeMemTableWithoutEntries include_without_entries) const {
+  if (!mutable_chunk_) {
+    return false;
+  }
+  if (mutable_chunk_->HasNewData()) {
+    return true;
+  }
+  return include_without_entries && mutable_chunk_->applied_frontiers != nullptr;
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
@@ -3320,6 +3479,10 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
     return input_failed_;
   }
 
+  const VectorLSMMergeFilter& filter() const {
+    return filter_;
+  }
+
   // The number of vectors skipped as deleted at or below the cutoff, or written above the hybrid
   // time filter of their chunk.
   size_t num_deleted() const {
@@ -3366,6 +3529,11 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
     std::swap(result, frontiers_);
     if (Valid()) {
       UpdateFrontiers();
+      // The previous output already has the frontiers of the current chunk.
+      const auto& drop_non_idempotent = lsm_.options_.drop_non_idempotent_frontiers;
+      if (result && drop_non_idempotent) {
+        drop_non_idempotent(*frontiers_);
+      }
 
       // Resetting because we need to track the frontiers update state after this call.
       frontiers_updated_ = false;
@@ -3584,6 +3752,9 @@ class VectorLSM<Vector, DistanceResult>::Merger {
         auto output_times = deletions.output_times;
         if (!merged_index || !merged_index->Size()) {
           output_times.min_vector = HybridTime::kInvalid;
+        } else if (output_times.min_vector) {
+          // The filter could drop the vectors written up to some time.
+          output_times.min_vector.MakeAtLeast(input_it.filter().MinKeptVectorHybridTime());
         }
         // Create new immutable chunk and add it to the list of new chunks.
         merged_chunks.push_back(std::make_shared<ImmutableChunk>(
@@ -3829,9 +4000,6 @@ auto VectorLSM<Vector, DistanceResult>::CollectCompactionDeletions(
     for (auto& [index, hybrid_time_filter] : chunks.saved_deletions) {
       result.lookup.Add(std::move(index), hybrid_time_filter);
     }
-    if (options_.compaction_frontier) {
-      result.output_frontier = options_.compaction_frontier(result.cutoff);
-    }
   }
   // Each input removed the vectors deleted at or below its own time already.
   output_times.deletions_applied = chunks.inputs_deletions_applied == HybridTime::kMax
@@ -3898,6 +4066,10 @@ VectorLSM<Vector, DistanceResult>::DoCompactChunks(
     return deletions_result.status();
   }
   auto& deletions = *deletions_result;
+  const auto history_cutoff = std::max(deletions.cutoff, merge_filter->HistoryCutoff());
+  if (options_.compaction_frontier && history_cutoff != HybridTime::kMin) {
+    deletions.output_frontier = options_.compaction_frontier(history_cutoff);
+  }
   const auto num_kept_deletions = deletions.kept.size();
 
   MergingIterator merge_iterator(*this, input_chunks, *merge_filter, deletions);
@@ -3965,10 +4137,11 @@ Status VectorLSM<Vector, DistanceResult>::DoCompact(
   for (const auto& chunk : merged_chunks) {
     chunk->AddToUpdate(update);
   }
-  const bool full_update = context.GetManifestUpdateType() == ManifestUpdateType::kFull;
-  if (full_update) {
-    update.set_reset(true);
-  } else {
+  // Otherwise the record of a compacted chunk without a file would stay, and a reopen would apply
+  // its frontiers again.
+  const bool full_update =
+      context.GetManifestUpdateType() == ManifestUpdateType::kFull || scope.HasChunkWithoutFile();
+  if (!full_update) {
     scope.AddToUpdate(update);
   }
 
@@ -3976,12 +4149,7 @@ Status VectorLSM<Vector, DistanceResult>::DoCompact(
   {
     std::lock_guard lock(mutex_);
     if (full_update) {
-      auto is_compacted = scope.MakeChunkMatcher();
-      for (const auto& chunk : immutable_chunks_) {
-        if (!is_compacted(chunk) && chunk->IsInManifest()) {
-          chunk->AddToUpdate(update);
-        }
-      }
+      AddManifestChunksToReset(immutable_chunks_, scope.MakeChunkMatcher(), update);
     }
 
     // Update manifest file in accordance with the policy.
@@ -4003,6 +4171,7 @@ Status VectorLSM<Vector, DistanceResult>::DoCompact(
   ImmutableChunkPtr writing_chunk;
   {
     std::lock_guard lock(mutex_);
+    num_manifest_updates_ = full_update ? 1 : num_manifest_updates_ + 1;
     for (auto& chunk : merged_chunks) {
       chunk->state = ImmutableChunkState::kInManifest;
     }
@@ -4018,10 +4187,9 @@ Status VectorLSM<Vector, DistanceResult>::DoCompact(
     auto insert_pos = std::ranges::lower_bound(
         immutable_chunks_, merged_chunks.front()->order_no, {}, &ImmutableChunk::order_no);
     immutable_chunks_.insert(insert_pos, merged_chunks.begin(), merged_chunks.end());
-    if (!updates_queue_.empty() && updates_queue_.begin()->second->IsOnDisk()) {
-      writing_chunk = updates_queue_.begin()->second;
-      // Manifest will be released by UpdateManifest
-    } else {
+    writing_chunk = OnDiskChunkToManifest();
+    // Otherwise the manifest is released by UpdateManifest.
+    if (!writing_chunk) {
       ReleaseManifestUnlocked();
     }
   }

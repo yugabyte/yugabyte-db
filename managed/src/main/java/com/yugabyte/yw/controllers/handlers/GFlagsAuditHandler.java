@@ -95,11 +95,18 @@ public class GFlagsAuditHandler {
 
   public JsonNode constructGFlagAuditPayload(GFlagsUpgradeParams requestParams) {
     Universe universe = Universe.getOrBadRequest(requestParams.getUniverseUUID());
+    return constructGFlagAuditPayload(
+        requestParams,
+        universe.getUniverseDetails().clusters.stream()
+            .collect(Collectors.toMap(c -> c.uuid, c -> c)));
+  }
+
+  public JsonNode constructGFlagAuditPayload(
+      GFlagsUpgradeParams requestParams,
+      Map<UUID, UniverseDefinitionTaskParams.Cluster> oldVersionsOfClusters) {
+    Universe universe = Universe.getOrBadRequest(requestParams.getUniverseUUID());
     Map<UUID, UniverseDefinitionTaskParams.Cluster> newVersionsOfClusters =
         requestParams.getNewVersionsOfClusters(universe);
-    Map<UUID, UniverseDefinitionTaskParams.Cluster> oldVersionsOfClusters =
-        universe.getUniverseDetails().clusters.stream()
-            .collect(Collectors.toMap(c -> c.uuid, c -> c));
     String softwareVersion = requestParams.getPrimaryCluster().userIntent.ybSoftwareVersion;
 
     Map<String, GFlagsAuditPayload> auditPayload = new HashMap<>();

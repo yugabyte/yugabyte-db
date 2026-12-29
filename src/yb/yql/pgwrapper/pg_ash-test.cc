@@ -614,6 +614,9 @@ TEST_F_EX(PgWaitEventAuxTest, TableRPCs, PgTableWaitEventAux) {
 
 // Disabled in TSAN until #16055 is fixed
 TEST_F_EX(PgWaitEventAuxTest, YB_DISABLE_TEST_IN_TSAN(IndexRPCs), PgIndexWaitEventAux) {
+  // pg_stat_progress_create_index is node-wide, so it also shows the bootstrap's primary key build.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
+
   ASSERT_OK(conn_->Execute("CREATE TABLE test (k INT, v INT)"));
 
   TestThreadHolder thread_holder;
@@ -950,6 +953,10 @@ TEST_F(PgBgWorkersTest, ValidateBgWorkers) {
     ASSERT_OK(conn.Execute("SET parallel_setup_cost = 0"));
     ASSERT_OK(conn.Execute("SET parallel_tuple_cost = 0"));
     ASSERT_OK(conn.Execute("SET yb_parallel_setup_cost_per_relation = 0"));
+    // The test waits for a parallel worker.  The table is one parallel range, and the planner
+    // does not divide the cost of scanning one range among the workers, so the cost settings
+    // above do not get a parallel plan.  Make the planner take the parallel plan.
+    ASSERT_OK(conn.Execute("SET yb_test_force_parallel to prefer"));
 
     while (!stop) {
       ASSERT_OK(conn.FetchFormat("SELECT * FROM $0", kTableName));

@@ -110,14 +110,28 @@ public interface CloudInfoInterface {
         .orElse(null);
   }
 
-  /** An OCI provider's identity domain URL, or null when unset or not an OCI provider. */
+  /** The identity domain URL of an OCI or on-prem provider, or null when unset. */
   @Nullable
   public static String getOciIdentityDomainUrl(Provider provider) {
     CloudInfoInterface info = get(provider);
     if (info instanceof OCICloudInfo) {
       return StringUtils.trimToNull(((OCICloudInfo) info).ociIdentityDomainUrl);
     }
+    if (info instanceof OnPremCloudInfo) {
+      return StringUtils.trimToNull(((OnPremCloudInfo) info).ociIdentityDomainUrl);
+    }
     return null;
+  }
+
+  /**
+   * Whether the provider's {@code gcp} target is for nodes on OCI: an OCI provider, or an on-prem
+   * one with an identity domain URL. One audience cannot serve OCI and AWS nodes, because their
+   * workload identity providers are of different types.
+   */
+  public static boolean isGcpTargetForOciNodes(Provider provider) {
+    return provider.getCloudCode() == CloudType.oci
+        || (provider.getCloudCode() == CloudType.onprem
+            && getOciIdentityDomainUrl(provider) != null);
   }
 
   public static <T extends CloudInfoInterface> T get(Region region) {

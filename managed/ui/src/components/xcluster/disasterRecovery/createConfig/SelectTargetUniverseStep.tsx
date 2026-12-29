@@ -13,6 +13,7 @@ import { api, universeQueryKey } from '../../../../redesign/helpers/api';
 import { getUniverseStatus } from '../../../universes/helpers/universeHelpers';
 import { DOCS_URL_DR_REPLICA_SELECTION_LIMITATIONS } from '../constants';
 import { CreateDrConfigFormValues } from './CreateConfigModal';
+import { AutomaticDdlModePrerequisitesBanner } from '../AutomaticDdlModePrerequisitesBanner';
 import { getPrimaryCluster } from '../../../../utils/universeUtilsTyped';
 import InfoIcon from '../../../../redesign/assets/info-message.svg?img';
 import { YBInputField, YBTooltip } from '../../../../redesign/components';
@@ -27,6 +28,8 @@ import { useModalStyles } from '../../styles';
 interface SelectTargetUniverseStepProps {
   isFormDisabled: boolean;
   sourceUniverse: Universe;
+  // Whether the DR config will use automatic DDL mode with the DR replica that is currently picked.
+  isAutomaticDdlMode: boolean;
 }
 
 const TRANSLATION_KEY_PREFIX =
@@ -37,7 +40,8 @@ const TRANSLATION_KEY_PREFIX =
  */
 export const SelectTargetUniverseStep = ({
   isFormDisabled,
-  sourceUniverse
+  sourceUniverse,
+  isAutomaticDdlMode
 }: SelectTargetUniverseStepProps) => {
   const { control } = useFormContext<CreateDrConfigFormValues>();
   const theme = useTheme();
@@ -162,6 +166,9 @@ export const SelectTargetUniverseStep = ({
               }}
             />
           </Typography>
+          {isAutomaticDdlMode && (
+            <AutomaticDdlModePrerequisitesBanner className={modalClasses.bannerContainer} />
+          )}
         </li>
       </ol>
     </div>

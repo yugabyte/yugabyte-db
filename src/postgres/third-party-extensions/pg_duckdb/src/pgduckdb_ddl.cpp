@@ -38,6 +38,7 @@ extern "C" {
 
 #include "pgduckdb/vendor/pg_ruleutils.h"
 #include "pgduckdb/pgduckdb_ruleutils.h"
+
 /* YB includes */
 #include "pg_yb_utils.h" // yb_xcluster_automatic_mode_target_ddl
 }

@@ -26,6 +26,9 @@ type ServerOpts struct {
 	GuardedPodNameRegex *regexp.Regexp
 	PodAddressTemplate  string
 	ClusterDomain       string
+	// PodHost, when set, gives a pod's server host instead of PodAddressTemplate. Only the
+	// test pod source (FilePods) sets it.
+	PodHost func(pod *corev1.Pod) string
 	// RequestDeadline bounds one request below the API server's webhook timeout, so the
 	// webhook answers with an explicit denial instead of timing out.
 	RequestDeadline time.Duration

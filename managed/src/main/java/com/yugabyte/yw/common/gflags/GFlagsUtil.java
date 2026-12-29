@@ -106,6 +106,7 @@ public class GFlagsUtil {
 
   public static final String DEFAULT_MEMORY_LIMIT_TO_RAM_RATIO =
       "default_memory_limit_to_ram_ratio";
+  public static final String TRANSACTION_TABLE_NUM_TABLETS = "transaction_table_num_tablets";
   public static final String ENABLE_YSQL = "enable_ysql";
   public static final String YSQL_ENABLE_AUTH = "ysql_enable_auth";
   public static final String ENABLE_YSQL_CONN_MGR = "enable_ysql_conn_mgr";
@@ -234,6 +235,34 @@ public class GFlagsUtil {
 
   public static final Set<String> GFLAGS_ALLOWED_ONLY_IN_NON_ROLLING_UPGRADE =
       ImmutableSet.of("emergency_repair_mode");
+
+  /**
+   * Gflags that the DB still reads after it replaced their default with a computed value at
+   * startup. A running server must not get the default back: num_concurrent_backfills_allowed has
+   * -1, which blocks every index backfill.
+   */
+  public static final Set<String> GFLAGS_WITH_DEFAULT_COMPUTED_AT_STARTUP =
+      ImmutableSet.of(
+          "heap_profile_path",
+          "initial_sys_catalog_snapshot_path",
+          "log_dir",
+          "log_filename",
+          "logbuflevel",
+          "master_max_concurrent_ysql_catalog_prefetches",
+          "num_concurrent_backfills_allowed",
+          "tablet_overhead_size_percentage",
+          "transaction_table_num_tablets_per_tserver",
+          "ysql_enable_auto_analyze");
+
+  /**
+   * Gflags to ignore in a node's server.conf when neither YBA nor the user set them. The local
+   * provider, used in tests, adds the memory ratio to every server.conf.
+   */
+  public static final Set<String> EXTRA_SERVER_CONF_GFLAGS =
+      ImmutableSet.of(TRANSACTION_TABLE_NUM_TABLETS, DEFAULT_MEMORY_LIMIT_TO_RAM_RATIO);
+
+  /** What /varz shows in place of the value of a gflag tagged sensitive_info, even an unset one. */
+  public static final String MASKED_GFLAG_VALUE = "***";
 
   public static final Set<String> YSQL_HBA_GFLAGS =
       ImmutableSet.of(YSQL_HBA_CONF_CSV, YSQL_HBA_CONF);
@@ -1997,6 +2026,70 @@ public class GFlagsUtil {
     return result.get();
   }
 
+  /**
+   * Copies the intent fields {@link #syncGflagsToIntent} writes. Syncing never resets a field whose
+   * flag was removed, so restoring an earlier intent takes this copy.
+   */
+  public static void copyGFlagSyncedIntentFields(
+      UniverseDefinitionTaskParams.UserIntent from, UniverseDefinitionTaskParams.UserIntent to) {
+    GFLAG_TO_INTENT_ACCESSOR
+        .values()
+        .forEach(accessor -> accessor.strSetter().accept(to, accessor.strGetter().apply(from)));
+  }
+
+  /** Canonical names of the gflags in {@code from} that {@code to} doesn't have. */
+  public static Set<String> getDroppedGFlags(Map<String, String> from, Map<String, String> to) {
+    Set<String> dropped =
+        from.keySet().stream().map(GFlagsUtil::canonicalGFlagName).collect(Collectors.toSet());
+    to.keySet().forEach(name -> dropped.remove(canonicalGFlagName(name)));
+    return dropped;
+  }
+
+  /**
+   * The values that take the given gflags back to their defaults in a running server. Throws if one
+   * can't be: the release's metadata leaves out hidden gflags, and the server replaces the default
+   * of {@link #GFLAGS_WITH_DEFAULT_COMPUTED_AT_STARTUP}.
+   */
+  public static Map<String, String> getInMemoryDefaults(
+      GFlagsValidation gFlagsValidation,
+      String version,
+      ServerType serverType,
+      Set<String> gflagNames) {
+    Map<String, String> defaults = new HashMap<>();
+    if (gflagNames.isEmpty()) {
+      return defaults;
+    }
+    try {
+      for (GFlagDetails details :
+          gFlagsValidation.extractGFlags(version, serverType.name(), false /* mostUsedGFlags */)) {
+        if (gflagNames.contains(details.name)
+            && details.defaultValue != null
+            && !GFLAGS_WITH_DEFAULT_COMPUTED_AT_STARTUP.contains(details.name)) {
+          defaults.put(details.name, details.defaultValue);
+        }
+      }
+    } catch (Exception e) {
+      log.error("Failed to read the gflags of version {}", version, e);
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "Cannot remove gflags without a restart: failed to read the default gflag values of"
+              + " version "
+              + version);
+    }
+    Set<String> withoutDefault = new TreeSet<>(gflagNames);
+    withoutDefault.removeAll(defaults.keySet());
+    if (!withoutDefault.isEmpty()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format(
+              "Cannot remove %s gflags %s without a restart. Instead of rolling back, retry the"
+                  + " upgrade, or run it again as a rolling one if that fails. Then remove them"
+                  + " with a rolling upgrade.",
+              serverType, String.join(", ", withoutDefault)));
+    }
+    return defaults;
+  }
+
   public static Map<String, String> getBaseGFlags(
       UniverseTaskBase.ServerType serverType,
       UniverseDefinitionTaskParams.Cluster cluster,
@@ -2821,19 +2914,11 @@ public class GFlagsUtil {
       NodeUniverseManager nodeUniverseManager,
       NodeUIApiHelper nodeUIApiHelper,
       boolean cloudEnabled) {
-    String ip =
-        isUseSecondaryIP(universe, nodeDetails, cloudEnabled)
-            ? nodeDetails.cloudInfo.secondary_private_ip
-            : nodeDetails.cloudInfo.private_ip;
     if (inMemory) {
       try {
-        int port =
-            serverType == UniverseTaskBase.ServerType.MASTER
-                ? nodeDetails.masterHttpPort
-                : nodeDetails.tserverHttpPort;
-        JsonNode varz = nodeUIApiHelper.getRequest("http://" + ip + ":" + port + "/api/v1/varz");
         Map<String, String> result = new HashMap<>();
-        for (JsonNode flag : varz.get("flags")) {
+        for (JsonNode flag :
+            fetchVarz(nodeDetails, serverType, universe, nodeUIApiHelper, cloudEnabled)) {
           result.put(flag.get("name").asText(), flag.get("value").asText());
         }
         if (nodeUniverseManager != null) {
@@ -2865,19 +2950,65 @@ public class GFlagsUtil {
     return null;
   }
 
+  /**
+   * Names of the gflags the process runs with at a non-default value, or null if it can't be read.
+   * Goes by the type in /varz, not the value: values are reformatted and sensitive ones masked.
+   */
+  @Nullable
+  public static Set<String> getGFlagsSetInMemory(
+      NodeDetails nodeDetails,
+      ServerType serverType,
+      Universe universe,
+      NodeUIApiHelper nodeUIApiHelper,
+      boolean cloudEnabled) {
+    try {
+      Set<String> result = new HashSet<>();
+      for (JsonNode flag :
+          fetchVarz(nodeDetails, serverType, universe, nodeUIApiHelper, cloudEnabled)) {
+        // An AutoFlag is reported as Auto while it is at its default.
+        String type = flag.path("type").asText();
+        if (!type.equals("Default") && !type.equals("Auto")) {
+          result.add(flag.get("name").asText());
+        }
+      }
+      return result;
+    } catch (Exception e) {
+      log.error("Failed to fetch in memory gflags", e);
+      return null;
+    }
+  }
+
+  private static JsonNode fetchVarz(
+      NodeDetails nodeDetails,
+      ServerType serverType,
+      Universe universe,
+      NodeUIApiHelper nodeUIApiHelper,
+      boolean cloudEnabled) {
+    String ip =
+        isUseSecondaryIP(universe, nodeDetails, cloudEnabled)
+            ? nodeDetails.cloudInfo.secondary_private_ip
+            : nodeDetails.cloudInfo.private_ip;
+    int port =
+        serverType == UniverseTaskBase.ServerType.MASTER
+            ? nodeDetails.masterHttpPort
+            : nodeDetails.tserverHttpPort;
+    return nodeUIApiHelper.getRequest("http://" + ip + ":" + port + "/api/v1/varz").get("flags");
+  }
+
   public static Map<String, String> parseConfigContents(String contents) {
     Map<String, String> result = new HashMap<>();
     contents
         .lines()
         .forEach(
             line -> {
-              String[] split = line.split("#"); // to ignore comments.
-              String[] split2 = split[0].split("=");
-              if (!split2[0].trim().startsWith("--")) {
+              // Only a line starting with "--" holds a flag, so comment lines are skipped. The DB
+              // reads the value whole, "=" and "#" included, as in ysql_pg_conf_csv=a=b.
+              String[] split = line.split("=", 2);
+              if (!split[0].trim().startsWith("--")) {
                 return;
               }
-              String key = split2[0].trim().substring(2);
-              String val = split2.length == 1 ? "" : split2[1].trim();
+              String key = split[0].trim().substring(2);
+              String val = split.length == 1 ? "" : split[1].trim();
               result.put(key, val);
             });
     return result;

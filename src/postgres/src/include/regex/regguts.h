@@ -43,6 +43,8 @@
 #include "pg_yb_utils.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 
+
+
 /*
  * Things that regcustom.h might override.
  */
@@ -538,7 +540,8 @@ struct fns
 extern YB_THREAD_LOCAL int yb_regex_recursion_depth;
 
 #define STACK_TOO_DEEP(re)	(IsMultiThreadedMode() ? \
-	yb_regex_recursion_depth > *YBCGetGFlags()->yb_max_recursion_depth : \
+	(yb_regex_recursion_depth > *YBCGetGFlags()->yb_max_recursion_depth || \
+	 stack_is_too_deep()) : \
 	(*((struct fns *) (re)->re_fns)->stack_too_deep) ())
 
 /*

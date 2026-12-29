@@ -105,8 +105,8 @@ TEST_P(YsqlMajorUpgradeTestWithRoleProfile, RoleProfile) {
     ASSERT_EQ(user_3_status, std::make_tuple('o', 1));
   };
 
-  ASSERT_NO_FATALS(check_roleprofiles(kMixedModeTserverPg15));
-  ASSERT_NO_FATALS(check_roleprofiles(kMixedModeTserverPg11));
+  ASSERT_NO_FATALS(check_roleprofiles(kMixedModeTserverNew));
+  ASSERT_NO_FATALS(check_roleprofiles(kMixedModeTserverOld));
 
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
 

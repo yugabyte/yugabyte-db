@@ -154,6 +154,9 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
   @Override
   protected void createPrecheckTasks(Universe universe) {
     addBasicPrecheckTasks();
+    if (rollsMasterPods(universe) && checksUniverseKeyOnThisTry(universe)) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
     if (isFirstTry()) {
       createValidateDiskSizeOnEdit(universe);
       validateStorageClassesOnEdit();
@@ -163,6 +166,56 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       Cluster primaryCluster = taskParams().getPrimaryCluster();
       createTablespaceValidationOnRemoveTask(primaryCluster.uuid);
     }
+  }
+
+  // The operator reruns a failed edit as a new task with skipMatchWithUserIntent. Any run with it
+  // skips the KMS check when the key is cached.
+  @Override
+  protected boolean finishesStartedTask() {
+    return super.finishesStartedTask() || taskParams().skipMatchWithUserIntent;
+  }
+
+  /**
+   * Whether the edit rolls the existing master pods, which pushes the universe key after each one.
+   * See restartAllPods in editCluster.
+   */
+  protected boolean rollsMasterPods(Universe universe) {
+    Cluster newCluster = taskParams().getPrimaryCluster();
+    if (newCluster == null) {
+      return false;
+    }
+    // On these versions a master move rolls every pod. Only the plan after the freeze knows if
+    // masters move, so check every primary cluster edit.
+    if (!KubernetesUtil.isNonRestartGflagsUpgradeSupported(
+        newCluster.userIntent.ybSoftwareVersion)) {
+      return true;
+    }
+    return changesMasterResources(
+        universe.getUniverseDetails().getPrimaryCluster().userIntent,
+        newCluster.userIntent,
+        Util.getSingleProvider(newCluster).getUuid(),
+        confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources));
+  }
+
+  /** Whether the intent change gives the masters new resources, which restarts every pod. */
+  static boolean changesMasterResources(
+      UserIntent curIntent, UserIntent newIntent, UUID providerUuid, boolean useCustomResources) {
+    if (!useCustomResources) {
+      // Leaving dev or xsmall changes the master resources too.
+      String curType = curIntent.getBaseInstanceType(providerUuid);
+      return !Objects.equals(curType, newIntent.getBaseInstanceType(providerUuid))
+          && Arrays.asList("dev", "xsmall").contains(curType);
+    }
+    // KubernetesCommandExecutor treats null as new K8SNodeResourceSpec(), so compare effective
+    // values.
+    UserIntent.K8SNodeResourceSpec curSpec =
+        Optional.ofNullable(curIntent.getMasterK8SNodeResourceSpec(providerUuid))
+            .orElse(new UserIntent.K8SNodeResourceSpec());
+    UserIntent.K8SNodeResourceSpec newSpec =
+        Optional.ofNullable(newIntent.getMasterK8SNodeResourceSpec(providerUuid))
+            .orElse(new UserIntent.K8SNodeResourceSpec());
+    return !Objects.equals(curSpec.memoryGib, newSpec.memoryGib)
+        || !Objects.equals(curSpec.cpuCoreCount, newSpec.cpuCoreCount);
   }
 
   /**
@@ -525,21 +578,16 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           fullMoveTserverAZs);
     }
 
-    boolean restartAllPods = false;
+    boolean useCustomResources = confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources);
+    boolean restartAllPods =
+        !isReadOnlyCluster
+            && changesMasterResources(curIntent, newIntent, provider.getUuid(), useCustomResources);
     boolean instanceTypeChanged = false;
     // TODO Support overriden instance types
-    if (!confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources)) {
+    if (!useCustomResources) {
       if (!Objects.equals(
           curIntent.getBaseInstanceType(provider.getUuid()),
           newIntent.getBaseInstanceType(provider.getUuid()))) {
-        List<String> masterResourceChangeInstances = Arrays.asList("dev", "xsmall");
-        // If the instance type changed from dev/xsmall to anything else,
-        // master resources will also change.
-        if (!isReadOnlyCluster
-            && masterResourceChangeInstances.contains(
-                curIntent.getBaseInstanceType(provider.getUuid()))) {
-          restartAllPods = true;
-        }
         instanceTypeChanged = true;
       }
     } else {
@@ -562,33 +610,8 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           !Objects.equals(
               curTserverK8SNodeResourceSpec.memoryGib, newTserverK8SNodeResourceSpec.memoryGib);
 
-      boolean masterMemChanged = false;
-      boolean masterCpuChanged = false;
-
-      // KubernetesCommandExecutor treats null as new K8SNodeResourceSpec()
-      // so comparing effective values
-      UserIntent.K8SNodeResourceSpec curMasterK8SNodeResourceSpec =
-          Optional.ofNullable(curIntent.getMasterK8SNodeResourceSpec(providerUUID))
-              .orElse(new UserIntent.K8SNodeResourceSpec());
-      UserIntent.K8SNodeResourceSpec newMasterK8SNodeResourceSpec =
-          Optional.ofNullable(newIntent.getMasterK8SNodeResourceSpec(providerUUID))
-              .orElse(new UserIntent.K8SNodeResourceSpec());
-      // Skip readonly cluster since it cannot have masters anyway.
-      if (!isReadOnlyCluster) {
-        masterCpuChanged =
-            !Objects.equals(
-                curMasterK8SNodeResourceSpec.cpuCoreCount,
-                newMasterK8SNodeResourceSpec.cpuCoreCount);
-
-        masterMemChanged =
-            !Objects.equals(
-                curMasterK8SNodeResourceSpec.memoryGib, newMasterK8SNodeResourceSpec.memoryGib);
-      }
-      instanceTypeChanged =
-          tserverCpuChanged || masterCpuChanged || tserverMemChanged || masterMemChanged;
-      if (!isReadOnlyCluster && (masterMemChanged || masterCpuChanged)) {
-        restartAllPods = true;
-      }
+      // restartAllPods is the master resource change; a read replica has no masters.
+      instanceTypeChanged = tserverCpuChanged || tserverMemChanged || restartAllPods;
     }
 
     PlacementInfo activeZones = new PlacementInfo();
@@ -962,7 +985,43 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     }
 
     // Bring up new tservers.
+    Set<NodeDetails> newTservers =
+        tserversToAdd.isEmpty()
+            ? Collections.emptySet()
+            : withPodAddresses(
+                universe,
+                newCluster.uuid,
+                newPI,
+                Maps.filterKeys(tserversToAddAzMap, az -> !fullMoveTserverAZs.contains(az)),
+                isMultiAZ,
+                isReadOnlyCluster);
     if (!tserversToAdd.isEmpty()) {
+      // Blacklist the new tservers before they start, as the VM edit does, so no data moves onto
+      // them before the rollback checkpoint. A retry skips the ones already running, which may
+      // hold data: an earlier attempt may have taken them off the blacklist after the checkpoint,
+      // or, on an earlier YBA build, never blacklisted them. They are matched by address because a
+      // pod that started before POD_INFO ran is in no universe. The masters asked are current's,
+      // since universe holds the first attempt's nodes. Past the checkpoint (a disk resize or
+      // master move in this edit, or an earlier attempt) a rollback is no longer possible, so
+      // nothing is blacklisted.
+      Set<NodeDetails> tserversToBlacklist = Collections.emptySet();
+      if (!isPastRollbackCheckpoint(current)) {
+        Set<String> liveTserverHosts =
+            isFirstTry()
+                ? Collections.emptySet()
+                : getLiveTabletServers(current).stream()
+                    .map(ts -> ts.getPrivateAddress().getHost())
+                    .collect(Collectors.toSet());
+        tserversToBlacklist =
+            newTservers.stream()
+                .filter(n -> !liveTserverHosts.contains(n.cloudInfo.private_ip))
+                .collect(Collectors.toSet());
+      }
+      if (!tserversToBlacklist.isEmpty()) {
+        createModifyBlackListTask(
+                tserversToBlacklist, null /* removeNodes */, false /* isLeaderBlacklist */)
+            .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+      }
       startNewPods(
           universe.getName(),
           tserversToAdd,
@@ -999,6 +1058,13 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     // blacklisting of existing tservers (mirrors the VM EditUniverse checkpoint before
     // createPlacementInfoTask). New-pod scale-up above stays in the safe window.
     createMarkRollbackUnsafeTaskOnce();
+    // Runs even when nothing was blacklisted above: an earlier attempt may have stopped between
+    // the checkpoint and this removal.
+    if (!newTservers.isEmpty()) {
+      createModifyBlackListTask(
+              null /* addNodes */, newTservers /* removeNodes */, false /* isLeaderBlacklist */)
+          .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+    }
     // Update the blacklist servers on master leader.
     createPlacementInfoTask(tserversToRemove, taskParams().clusters)
         .setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);

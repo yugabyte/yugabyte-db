@@ -40,10 +40,11 @@ EXPLAIN (COSTS OFF) SELECT * FROM p1 t1 JOIN p2 t2 ON t1.a - 1 = t2.a + 1 WHERE 
    Join Filter: ((t2.a + 1) = (t1.a - 1))
    ->  Seq Scan on p2 t2
          Storage Filter: (a <= 100)
-   ->  Seq Scan on p1 t1
-         Disabled: true
-         Storage Filter: (a <= 100)
-(8 rows)
+   ->  Materialize
+         ->  Seq Scan on p1 t1
+               Disabled: true
+               Storage Filter: (a <= 100)
+(9 rows)
 
 /*+ Leading((t2 t1)) YbBatchedNL(t1 t2) SeqScan(t2) IndexScan(t1 p1_pkey) */
 SELECT * FROM p1 t1 JOIN p2 t2 ON t1.a - 1 = t2.a + 1 WHERE t1.a <= 100 AND t2.a <= 100 ORDER BY t1.a, t2.a;
@@ -134,14 +135,17 @@ explain (costs off) select * from wide_vc1 t1, wide_vc2 t2 where t1.a = t2.a and
 -- so with the primary key scan the join is not batched.
 /*+ Leading((p2 p1)) YbBatchedNL(p1 p2) SeqScan(p2) IndexScan(p1 p1_pkey) */
 EXPLAIN (COSTS OFF) SELECT * FROM p1 JOIN p2 ON p1.a = p2.b AND p1.b < p2.b + 1;
-                      QUERY PLAN                       
--------------------------------------------------------
+                         QUERY PLAN                          
+-------------------------------------------------------------
  Nested Loop
    Disabled: true
    ->  Seq Scan on p2
-   ->  Index Scan using p1_pkey on p1
-         Index Cond: ((a = p2.b) AND (b < (p2.b + 1)))
-(5 rows)
+   ->  Memoize
+         Cache Key: (p2.b + 1), p2.b
+         Cache Mode: binary
+         ->  Index Scan using p1_pkey on p1
+               Index Cond: ((a = p2.b) AND (b < (p2.b + 1)))
+(8 rows)
 
 -- A batched nested loop is never a right join.  Forced in the right join's
 -- orientation, the batched join is built as a left join with the sides
@@ -411,19 +415,21 @@ insert into date_key values (to_date('27 Nov 2100 08:14:30', 'DD MON YYYY')), (t
 -- on, though YbBatchedNL asks for a batched top join (#15156).
 /*+ Leading((s2 (s1 s3))) YbBatchedNL(s1 s3) YbBatchedNL(s1 s2 s3) SeqScan(s1) SeqScan(s2) IndexScan(s3 p5_pkey) */
 explain (costs off) select s3.* from p1 s1, p2 s2, p5 s3 where s3.a = s1.a and s3.b = s2.b and s1.c = s2.c order by s3.a, s3.b;
-                                    QUERY PLAN                                    
-----------------------------------------------------------------------------------
+                               QUERY PLAN                               
+------------------------------------------------------------------------
  Sort
    Sort Key: s3.a, s3.b
    ->  Nested Loop
          Disabled: true
+         Join Filter: ((s2.b = s3.b) AND ((s1.c)::text = (s2.c)::text))
          ->  Seq Scan on p2 s2
-         ->  YB Batched Nested Loop Join
-               Join Filter: (((s1.c)::text = (s2.c)::text) AND (s1.a = s3.a))
-               ->  Seq Scan on p1 s1
-               ->  Index Scan using p5_pkey on p5 s3
-                     Index Cond: ((a = ANY (ARRAY[s1.a, $1, $2])) AND (b = s2.b))
-(10 rows)
+         ->  Materialize
+               ->  YB Batched Nested Loop Join
+                     Join Filter: (s1.a = s3.a)
+                     ->  Seq Scan on p1 s1
+                     ->  Index Scan using p5_pkey on p5 s3
+                           Index Cond: (a = ANY (ARRAY[s1.a, $1, $2]))
+(12 rows)
 
 /*+ Leading((s2 (s1 s3))) YbBatchedNL(s1 s3) YbBatchedNL(s1 s2 s3) SeqScan(s1) SeqScan(s2) IndexScan(s3 p5_pkey) */
 select s3.* from p1 s1, p2 s2, p5 s3 where s3.a = s1.a and s3.b = s2.b and s1.c = s2.c order by s3.a, s3.b;

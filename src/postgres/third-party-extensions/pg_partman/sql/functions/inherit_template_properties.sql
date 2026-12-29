@@ -263,6 +263,13 @@ FOR v_relopt IN
     FROM pg_catalog.pg_class
     WHERE oid = v_template_oid
 LOOP
+
+    IF split_part(v_relopt.value, '=', 1) IN ('colocated', 'colocation') THEN
+        -- YB: SET would only store this option. A backup of a colocated partition that stores
+        -- colocation = false can't be restored.
+        CONTINUE;
+    END IF;
+
     v_sql := format('ALTER TABLE %I.%I SET (%s)'
                     , v_child_schema
                     , v_child_tablename

@@ -22,10 +22,10 @@
 #include "storage/lockdefs.h"
 #include "utils/snapshot.h"
 
-
 /* YB includes */
 #include "nodes/plannodes.h"
 #include "nodes/ybtidbitmap.h"
+
 
 /*
  * forward references in this file
