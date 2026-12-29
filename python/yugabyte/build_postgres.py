@@ -703,6 +703,8 @@ class PostgresBuilder(YbBuildToolBase):
                 'src/postgres',
                 'src/yb/yql/pggate',
             ]
+            if self.build_type == 'cov':
+                pathspec.append('src/yb/common/llvm_profile_hook.*')
             git_version = self.get_git_version()
             if git_version and git_version >= semantic_version.Version('1.9.0'):
                 # Git version 1.8.5 allows specifying glob pathspec, and Git version 1.9.0 allows

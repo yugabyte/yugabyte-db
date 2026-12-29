@@ -164,6 +164,10 @@ TEST_F(PgCoverageReportTest, RunningClusterCoversEveryComponent) {
        }) {
     EXPECT_TRUE(HasFile(covered, file)) << file << " is not covered";
   }
+  // Here only yb-master and yb-tserver load this library. Its source files are not proof: the
+  // postgres executable contains them too.
+  EXPECT_TRUE(std::filesystem::exists(
+      JoinPathSegments(GetTestPath("report"), "report/libyb_pgbackend.so.txt")));
   for (const auto& dir : {working_dir_, pg_data_dir_}) {
     EXPECT_FALSE(std::filesystem::exists(JoinPathSegments(dir, "default.profraw"))) << dir;
   }
