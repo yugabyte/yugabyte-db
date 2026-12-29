@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
@@ -54,6 +55,7 @@ import play.libs.Json;
 @Slf4j
 @Retryable
 @Abortable
+@PrechecksOnly
 public class GFlagsUpgrade extends UpgradeTaskBase {
 
   private final XClusterUniverseService xClusterUniverseService;

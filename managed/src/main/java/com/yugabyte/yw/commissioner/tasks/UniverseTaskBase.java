@@ -1496,13 +1496,10 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
         taskParams().getUniverseUUID(), expectedUniverseVersion, firstRunTxnCallback);
   }
 
-  protected boolean maybeRunOnlyPrechecks() {
-    if (taskParams().isRunOnlyPrechecks()) {
-      initAndAddPrecheckTasks(getUniverse());
-      getRunnableTask().runSubTasks();
-      return true;
-    }
-    return false;
+  @Override
+  public void runOnlyPrechecks() {
+    initAndAddPrecheckTasks(getUniverse());
+    getRunnableTask().runSubTasks();
   }
 
   /**

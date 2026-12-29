@@ -393,7 +393,12 @@ public class UniverseTaskParams extends AbstractTaskParams {
   public Boolean runOnlyPrechecks = false;
 
   public boolean isRunOnlyPrechecks() {
-    return runOnlyPrechecks;
+    return Boolean.TRUE.equals(runOnlyPrechecks);
+  }
+
+  @Override
+  public boolean requestsOnlyPrechecks() {
+    return isRunOnlyPrechecks();
   }
 
   public void setRunOnlyPrechecks(Boolean runOnlyPrechecks) {

@@ -93,10 +93,11 @@ export const DbVersionStep = () => {
 
   const runDbUpgradePrecheck = useMutation(
     (targetDbVersion: string) =>
-      startSoftwareUpgrade(currentUniverseUuid, {
-        version: targetDbVersion,
-        run_only_prechecks: true
-      }),
+      startSoftwareUpgrade(
+        currentUniverseUuid,
+        { version: targetDbVersion },
+        { run_only_prechecks: true }
+      ),
     {
       onSuccess: (response: YBATaskRespResponse) => {
         const handleTaskCompletion = (error: boolean) => {

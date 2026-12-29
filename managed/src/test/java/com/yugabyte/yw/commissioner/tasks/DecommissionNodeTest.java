@@ -10,17 +10,28 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
+import com.yugabyte.yw.commissioner.TaskExecutor.RunnableTask;
+import com.yugabyte.yw.commissioner.TaskExecutor.TaskParams;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.controllers.UniverseControllerRequestBinder;
+import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CustomerTask;
+import com.yugabyte.yw.models.NodeInstance;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
 import org.junit.Before;
@@ -139,5 +150,56 @@ public class DecommissionNodeTest extends UniverseModifyBaseTest {
     assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
     assertKmsCheckFailed(taskInfo);
     verify(mockNodeManager, never()).nodeCommand(eq(NodeManager.NodeCommandType.Control), any());
+  }
+
+  @Test
+  public void testFailedLockKeepsReservationOfOtherTask() throws InterruptedException {
+    AvailabilityZone zone = AvailabilityZone.getByCode(onPremProvider, AZ_CODE);
+    for (int i = 0; i < 3; i++) {
+      createOnpremInstance(zone);
+    }
+    Universe universe = createUniverseForProvider("test-onprem-decommission", onPremProvider, 6);
+    NodeInstance freeInstance = createOnpremInstance(zone);
+    UUID clusterUuid = universe.getUniverseDetails().getPrimaryCluster().uuid;
+    NodeTaskParams taskParams =
+        UniverseControllerRequestBinder.deepCopy(
+            universe.getUniverseDetails(), NodeTaskParams.class);
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.nodeName = universe.getNodes().iterator().next().getNodeName();
+    taskParams.creatingUser = defaultUser;
+
+    // Hold the task between its param validation, which rejects a locked universe, and its run.
+    CountDownLatch universeLocked = new CountDownLatch(1);
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      executor.submit(() -> universeLocked.await(1, TimeUnit.MINUTES));
+      RunnableTask task =
+          taskExecutor.createRunnableTask(
+              TaskParams.builder()
+                  .taskType(TaskType.DecommissionNode)
+                  .taskParams(taskParams)
+                  .build());
+      UUID taskUuid = taskExecutor.submit(task, executor);
+
+      // Another task locks the universe and reserves a node.
+      Universe.saveDetails(
+          universe.getUniverseUUID(), u -> u.getUniverseDetails().updateInProgress = true, false);
+      NodeInstance.reserveNodes(
+          clusterUuid,
+          Map.of(zone.getUuid(), Set.of("other-task-node")),
+          freeInstance.getInstanceTypeCode());
+      universeLocked.countDown();
+
+      TaskInfo taskInfo = waitForTask(taskUuid);
+      assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+      assertTrue(taskInfo.getErrorMessage().contains("is already being updated"));
+
+      Map<String, NodeInstance> committed = NodeInstance.commitReservedNodes(clusterUuid);
+      assertEquals(freeInstance.getNodeUuid(), committed.get("other-task-node").getNodeUuid());
+    } finally {
+      executor.shutdownNow();
+      NodeInstance.releaseReservedNodes(clusterUuid);
+    }
   }
 }

@@ -4,6 +4,7 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.KubernetesUpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
@@ -17,6 +18,7 @@ import javax.inject.Inject;
 
 @Abortable
 @Retryable
+@PrechecksOnly
 public class TlsToggleKubernetes extends KubernetesUpgradeTaskBase {
 
   @Inject
@@ -40,6 +42,11 @@ public class TlsToggleKubernetes extends KubernetesUpgradeTaskBase {
   public void validateParams(boolean isFirstTry) {
     super.validateParams(isFirstTry);
     taskParams().verifyParams(getUniverse(), isFirstTry);
+    // In prechecks-only mode the handler doesn't generate missing CAs; see
+    // UpgradeUniverseHandler.toggleTls.
+    if (taskParams().isRunOnlyPrechecks()) {
+      return;
+    }
 
     if (EncryptionInTransitUtil.isRootCARequired(taskParams()) && taskParams().rootCA == null) {
       throw new IllegalArgumentException("Root certificate is null");

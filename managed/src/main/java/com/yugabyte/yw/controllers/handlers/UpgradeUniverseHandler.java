@@ -671,6 +671,22 @@ public class UpgradeUniverseHandler {
   }
 
   public UUID rotateCerts(CertsRotateParams requestParams, Customer customer, Universe universe) {
+    return rotateCerts(requestParams, customer, universe, false, false);
+  }
+
+  /**
+   * Rotates certs. The newSelfSigned arguments are for callers that resolved a new self-signed CA
+   * themselves in prechecks-only mode; request bodies bind straight into CertsRotateParams, so the
+   * params' own values for these fields are never trusted.
+   */
+  public UUID rotateCerts(
+      CertsRotateParams requestParams,
+      Customer customer,
+      Universe universe,
+      boolean newSelfSignedRootCA,
+      boolean newSelfSignedClientRootCA) {
+    requestParams.newSelfSignedRootCA = newSelfSignedRootCA;
+    requestParams.newSelfSignedClientRootCA = newSelfSignedClientRootCA;
 
     // Restore explicitly set null values for rootCA and clientRootCA
     // This ensures that when a user explicitly sets these to null, they are preserved
@@ -695,46 +711,61 @@ public class UpgradeUniverseHandler {
             : "NULL");
 
     UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
+    // A prechecks-only run must not leave new certificates behind. Instead of generating a CA it
+    // marks it as new, which CertsRotateParams validates as a rotation to a new self-signed CA.
+    // No node check is lost: only user-supplied CustomCertHostPath certs are checked on nodes, and
+    // CertsRotate skips that check for a CA marked as new.
+    boolean createCerts = !requestParams.isRunOnlyPrechecks();
 
     if (userIntent.enableNodeToNodeEncrypt) {
       if (requestParams.rootCA == null) {
-        requestParams.rootCA =
-            certificateHelper.createRootCA(
-                runtimeConfigFactory.staticApplicationConf(),
-                universe.getUniverseDetails().nodePrefix,
-                customer.getUuid());
-        log.info(
-            "Created rootCA: {} for universe {}", requestParams.rootCA, universe.getUniverseUUID());
+        if (createCerts) {
+          requestParams.rootCA =
+              certificateHelper.createRootCA(
+                  runtimeConfigFactory.staticApplicationConf(),
+                  universe.getUniverseDetails().nodePrefix,
+                  customer.getUuid());
+          log.info(
+              "Created rootCA: {} for universe {}",
+              requestParams.rootCA,
+              universe.getUniverseUUID());
+        } else {
+          // The generated CA would differ from the requested clientRootCA. Reject it here, since
+          // rootCA is set to clientRootCA below and CertsRotateParams would find them equal. A
+          // caller that passed newSelfSignedRootCA gets the new CA as its clientRootCA too.
+          if (!newSelfSignedRootCA
+              && requestParams.rootAndClientRootCASame
+              && requestParams.getRawClientRootCA() != null) {
+            throw new PlatformServiceException(
+                BAD_REQUEST,
+                "RootCA and ClientRootCA cannot be different when rootAndClientRootCASame is"
+                    + " true.");
+          }
+          requestParams.newSelfSignedRootCA = true;
+        }
       }
     }
+    boolean hasRootCA = requestParams.rootCA != null || requestParams.newSelfSignedRootCA;
 
     if (userIntent.enableClientToNodeEncrypt) {
       boolean isKubernetes = Util.isKubernetesBasedUniverse(universe);
       // For Kubernetes, clientRootCA must be same as rootCA
       // For non-Kubernetes, check rootAndClientRootCASame flag
       boolean useSameAsRootCA =
-          isKubernetes || (requestParams.rootAndClientRootCASame && requestParams.rootCA != null);
+          isKubernetes || (requestParams.rootAndClientRootCASame && hasRootCA);
 
       if (requestParams.getRawClientRootCA() == null) {
-        if (useSameAsRootCA) {
-          if (requestParams.rootCA == null) {
-            requestParams.setClientRootCA(
-                certificateHelper.createClientRootCA(
-                    runtimeConfigFactory.staticApplicationConf(),
-                    universe.getUniverseDetails().nodePrefix,
-                    customer.getUuid()));
-            log.info(
-                "Created clientRootCA: {} for universe {}",
-                requestParams.getClientRootCA(),
-                universe.getUniverseUUID());
-          } else {
+        if (useSameAsRootCA && hasRootCA) {
+          if (requestParams.rootCA != null) {
             requestParams.setClientRootCA(requestParams.rootCA);
             log.info(
                 "Using clientRootCA is same as rootCA: {} for universe {}",
                 requestParams.getClientRootCA(),
                 universe.getUniverseUUID());
+          } else {
+            requestParams.newSelfSignedClientRootCA = true;
           }
-        } else {
+        } else if (createCerts) {
           requestParams.setClientRootCA(
               certificateHelper.createClientRootCA(
                   runtimeConfigFactory.staticApplicationConf(),
@@ -744,6 +775,8 @@ public class UpgradeUniverseHandler {
               "Created clientRootCA: {} for universe {}",
               requestParams.getClientRootCA(),
               universe.getUniverseUUID());
+        } else {
+          requestParams.newSelfSignedClientRootCA = true;
         }
       }
     }
@@ -755,6 +788,10 @@ public class UpgradeUniverseHandler {
       } else {
         requestParams.rootCA = universe.getUniverseDetails().rootCA;
       }
+    } else if (requestParams.rootCA == null
+        && requestParams.newSelfSignedClientRootCA
+        && requestParams.rootAndClientRootCASame) {
+      requestParams.newSelfSignedRootCA = true;
     }
 
     log.info(
@@ -775,7 +812,9 @@ public class UpgradeUniverseHandler {
 
     // Generate client certs if rootAndClientRootCASame is true and rootCA is self-signed.
     // This is there only for legacy support, no need if rootCA and clientRootCA are different.
-    if (userIntent.enableClientToNodeEncrypt && requestParams.rootAndClientRootCASame) {
+    if (userIntent.enableClientToNodeEncrypt
+        && requestParams.rootAndClientRootCASame
+        && createCerts) {
       CertificateInfo rootCert = CertificateInfo.get(requestParams.getClientRootCA());
       if (rootCert.getCertType() == CertConfigType.SelfSigned
           || rootCert.getCertType() == CertConfigType.HashicorpVault) {
@@ -1057,6 +1096,9 @@ public class UpgradeUniverseHandler {
     requestParams.verifyParams(universe, true);
     requestParams.allowInsecure =
         !(requestParams.enableNodeToNodeEncrypt || requestParams.enableClientToNodeEncrypt);
+    // A prechecks-only run must not leave new certificates behind. Prechecks don't need the CAs
+    // YBA would generate: only user-supplied CustomCertHostPath certs are checked on nodes.
+    boolean createCerts = !requestParams.isRunOnlyPrechecks();
 
     if (requestParams.enableNodeToNodeEncrypt) {
       // Setting the rootCA to the already existing rootCA as we do not
@@ -1064,7 +1106,7 @@ public class UpgradeUniverseHandler {
       // There is a check for different new and existing root cert already.
       if (universeDetails.rootCA == null) {
         // Create self-signed rootCA in case it is not provided by the user
-        if (requestParams.rootCA == null) {
+        if (requestParams.rootCA == null && createCerts) {
           requestParams.rootCA =
               certificateHelper.createRootCA(
                   runtimeConfigFactory.staticApplicationConf(),
@@ -1086,7 +1128,7 @@ public class UpgradeUniverseHandler {
           if (requestParams.rootCA != null && requestParams.rootAndClientRootCASame) {
             // Setting ClientRootCA to RootCA in case rootAndClientRootCA is true
             requestParams.setClientRootCA(requestParams.rootCA);
-          } else {
+          } else if (createCerts) {
             // Create self-signed clientRootCA in case it is not provided by the user
             // and rootCA and clientRootCA needs to be different
             requestParams.setClientRootCA(
@@ -1107,7 +1149,7 @@ public class UpgradeUniverseHandler {
 
       // Generate client certs if rootAndClientRootCASame is true and rootCA is self-signed.
       // This is there only for legacy support, no need if rootCA and clientRootCA are different.
-      if (requestParams.rootAndClientRootCASame) {
+      if (requestParams.rootAndClientRootCASame && createCerts) {
         CertificateInfo cert = CertificateInfo.get(requestParams.rootCA);
         if (cert.getCertType() == CertConfigType.SelfSigned
             || cert.getCertType() == CertConfigType.HashicorpVault) {

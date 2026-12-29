@@ -8,6 +8,7 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
@@ -50,6 +51,7 @@ import lombok.extern.slf4j.Slf4j;
 @Retryable
 @Abortable
 @CanRollback
+@PrechecksOnly
 public class ResizeNode extends UpgradeTaskBase {
 
   @Inject

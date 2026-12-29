@@ -5,6 +5,7 @@ package com.yugabyte.yw.commissioner.tasks;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
@@ -34,6 +35,7 @@ import org.apache.commons.lang3.StringUtils;
 @Abortable
 @Retryable
 @CanRollback(enabled = false)
+@PrechecksOnly
 public class RollbackAddNodeToUniverse extends UniverseDefinitionTaskBase {
 
   private StateTransitionDetails stateTransitionDetails;
@@ -79,10 +81,6 @@ public class RollbackAddNodeToUniverse extends UniverseDefinitionTaskBase {
     Universe universe = null;
     String errorMessage = null;
     try {
-      if (maybeRunOnlyPrechecks()) {
-        return;
-      }
-
       taskParams().expectedUniverseVersion = -1;
       universe =
           lockAndFreezeUniverseForUpdate(

@@ -20,6 +20,7 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
@@ -53,6 +54,7 @@ import lombok.extern.slf4j.Slf4j;
 @Retryable
 @Abortable
 @CanRollback
+@PrechecksOnly
 public class AddNodeToUniverse extends UniverseDefinitionTaskBase {
 
   private boolean addMaster;
@@ -218,9 +220,6 @@ public class AddNodeToUniverse extends UniverseDefinitionTaskBase {
 
   @Override
   public void run() {
-    if (maybeRunOnlyPrechecks()) {
-      return;
-    }
     log.info(
         "Started {} task for node {} in universe {}",
         getName(),

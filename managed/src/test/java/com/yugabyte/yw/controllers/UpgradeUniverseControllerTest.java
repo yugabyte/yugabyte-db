@@ -2191,6 +2191,63 @@ public class UpgradeUniverseControllerTest extends PlatformGuiceApplicationBaseT
   }
 
   @Test
+  public void testTlsConfigUpdatePrechecksOnlyCreatesNoCAs()
+      throws IOException, NoSuchAlgorithmException {
+    CertsRotateParams taskParams = submitNewCAsPrechecksOnly(false /* rootAndClientRootCASame */);
+    assertTrue(taskParams.newSelfSignedRootCA);
+    assertTrue(taskParams.newSelfSignedClientRootCA);
+    assertEquals(CertsRotateParams.CertRotationType.RootCert, taskParams.rootCARotationType);
+    assertEquals(CertsRotateParams.CertRotationType.RootCert, taskParams.clientRootCARotationType);
+  }
+
+  // The bound clientRootCA is the current rootCA here, which must not read as a requested one.
+  @Test
+  public void testTlsConfigUpdatePrechecksOnlyCreatesNoCAsWithSharedCA()
+      throws IOException, NoSuchAlgorithmException {
+    CertsRotateParams taskParams = submitNewCAsPrechecksOnly(true /* rootAndClientRootCASame */);
+    assertTrue(taskParams.newSelfSignedRootCA);
+    assertEquals(CertsRotateParams.CertRotationType.RootCert, taskParams.rootCARotationType);
+  }
+
+  private CertsRotateParams submitNewCAsPrechecksOnly(boolean rootAndClientRootCASame)
+      throws IOException, NoSuchAlgorithmException {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.CertsRotate);
+    when(mockCommissioner.submit(any(), any())).thenReturn(fakeTaskUUID);
+    UUID universeUUID = prepareUniverseForCertsRotate(false);
+    Universe.saveDetails(
+        universeUUID,
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          details.rootAndClientRootCASame = rootAndClientRootCASame;
+          if (rootAndClientRootCASame) {
+            details.setClientRootCA(details.rootCA);
+          }
+        });
+    int certCount = CertificateInfo.getAllNoChecksum().size();
+    ObjectNode bodyJson =
+        Json.newObject()
+            .put("enableNodeToNodeEncrypt", true)
+            .put("enableClientToNodeEncrypt", true)
+            .put("rootAndClientRootCASame", rootAndClientRootCASame)
+            .put("createNewRootCA", true)
+            .put("createNewClientRootCA", !rootAndClientRootCASame)
+            .put("runOnlyPrechecks", true);
+    Result result =
+        doRequestWithAuthTokenAndBody(
+            "POST",
+            "/api/customers/" + customer.getUuid() + "/universes/" + universeUUID + "/update_tls",
+            authToken,
+            bodyJson);
+
+    assertOk(result);
+    assertEquals(certCount, CertificateInfo.getAllNoChecksum().size());
+    ArgumentCaptor<CertsRotateParams> argCaptor = ArgumentCaptor.forClass(CertsRotateParams.class);
+    verify(mockCommissioner, times(1)).submit(eq(TaskType.CertsRotate), argCaptor.capture());
+    assertTrue(argCaptor.getValue().isRunOnlyPrechecks());
+    return argCaptor.getValue();
+  }
+
+  @Test
   public void testCertsRotateByTlsConfigUpdateLogsNoSecrets()
       throws IOException, NoSuchAlgorithmException {
     UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.CertsRotate);

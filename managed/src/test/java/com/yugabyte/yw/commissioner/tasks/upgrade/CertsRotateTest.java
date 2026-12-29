@@ -13,6 +13,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
@@ -20,12 +21,16 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
+import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.TestHelper;
 import com.yugabyte.yw.common.certmgmt.CertConfigType;
 import com.yugabyte.yw.common.certmgmt.EncryptionInTransitUtil;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
+import com.yugabyte.yw.forms.CertificateParams;
 import com.yugabyte.yw.forms.CertsRotateParams;
 import com.yugabyte.yw.forms.TlsConfigUpdateParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -56,6 +61,7 @@ import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.MockitoAnnotations;
 import org.mockito.junit.MockitoJUnit;
@@ -792,6 +798,81 @@ public class CertsRotateTest extends UpgradeTaskTest {
         false,
         isRootCARequired,
         isClientRootCARequired);
+  }
+
+  private UUID createHostPathCert() throws IOException, NoSuchAlgorithmException {
+    createTempFile("cert_rotate_test_ca.crt", "test data");
+    CertificateParams.CustomCertInfo certInfo = new CertificateParams.CustomCertInfo();
+    certInfo.rootCertPath = "rootCertPath";
+    certInfo.nodeCertPath = "nodeCertPath";
+    certInfo.nodeKeyPath = "nodeKeyPath";
+    UUID certUuid = UUID.randomUUID();
+    CertificateInfo.create(
+        certUuid,
+        defaultCustomer.getUuid(),
+        "host-path-" + certUuid,
+        new Date(),
+        new Date(),
+        TestHelper.TMP_PATH + "/cert_rotate_test_ca.crt",
+        certInfo);
+    return certUuid;
+  }
+
+  // The current CAs are host-path certs. Only a CA that isn't rotated to a new self-signed one may
+  // be checked on the nodes.
+  @Test
+  @Parameters({
+    // sameCA, newRootCA, newClientRootCA, checkRootCA, checkClientRootCA
+    "true, true, true, false, false",
+    "true, true, false, false, false",
+    "false, true, true, false, false",
+    "false, true, false, false, true",
+    "false, false, true, true, false"
+  })
+  public void testPrechecksOnlySkipsCertCheckForNewSelfSignedCA(
+      boolean sameCA,
+      boolean newRootCA,
+      boolean newClientRootCA,
+      boolean checkRootCA,
+      boolean checkClientRootCA)
+      throws IOException, NoSuchAlgorithmException {
+    UUID rootCA = createHostPathCert();
+    UUID clientRootCA = sameCA ? rootCA : createHostPathCert();
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            universe -> {
+              UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+              UserIntent userIntent = details.getPrimaryCluster().userIntent;
+              userIntent.providerType = CloudType.onprem;
+              userIntent.enableNodeToNodeEncrypt = true;
+              userIntent.enableClientToNodeEncrypt = true;
+              details.allowInsecure = false;
+              details.rootAndClientRootCASame = sameCA;
+              details.rootCA = rootCA;
+              details.setClientRootCA(clientRootCA);
+              universe.setUniverseDetails(details);
+            },
+            false);
+
+    CertsRotateParams taskParams = new CertsRotateParams();
+    taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+    taskParams.upgradeOption = UpgradeOption.ROLLING_UPGRADE;
+    taskParams.rootAndClientRootCASame = sameCA;
+    taskParams.newSelfSignedRootCA = newRootCA;
+    taskParams.newSelfSignedClientRootCA = newClientRootCA;
+    taskParams.setRunOnlyPrechecks(true);
+
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+
+    ArgumentCaptor<NodeTaskParams> captor = ArgumentCaptor.forClass(NodeTaskParams.class);
+    verify(mockNodeManager, times(checkRootCA || checkClientRootCA ? 3 : 0))
+        .nodeCommand(eq(NodeManager.NodeCommandType.Verify_Certs), captor.capture());
+    for (NodeTaskParams params : captor.getAllValues()) {
+      assertEquals(checkRootCA ? rootCA : null, params.rootCA);
+      assertEquals(checkClientRootCA ? clientRootCA : null, params.getClientRootCA());
+    }
   }
 
   @Test

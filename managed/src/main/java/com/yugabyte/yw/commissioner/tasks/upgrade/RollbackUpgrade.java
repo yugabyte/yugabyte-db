@@ -5,6 +5,7 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ManageCatalogUpgradeSuperUser.Action;
@@ -25,6 +26,7 @@ import org.apache.commons.lang3.StringUtils;
 @Slf4j
 @Abortable
 @Retryable
+@PrechecksOnly
 public class RollbackUpgrade extends SoftwareUpgradeTaskBase {
 
   private final SoftwareUpgradeHelper softwareUpgradeHelper;

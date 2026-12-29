@@ -11,6 +11,7 @@
 package com.yugabyte.yw.commissioner.tasks;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
@@ -31,6 +32,7 @@ import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
 @Retryable
+@PrechecksOnly
 public class StopNodeInUniverse extends UniverseDefinitionTaskBase {
 
   private String replacementMasterName;
@@ -125,9 +127,6 @@ public class StopNodeInUniverse extends UniverseDefinitionTaskBase {
 
   @Override
   public void run() {
-    if (maybeRunOnlyPrechecks()) {
-      return;
-    }
     log.info(
         "Stop Node with name {} from universe uuid={}",
         taskParams().nodeName,
