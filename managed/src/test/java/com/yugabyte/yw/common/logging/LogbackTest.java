@@ -13,7 +13,9 @@ import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
@@ -24,8 +26,9 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.slf4j.Logger;
+import org.slf4j.MarkerFactory;
 
-/** Loads the production logback.xml. Other tests use logback-test.xml. */
+/** Loads the logback configs. Other tests only use logback-test.xml. */
 @RunWith(JUnitParamsRunner.class)
 public class LogbackTest {
 
@@ -59,7 +62,7 @@ public class LogbackTest {
   }
 
   /** Logs an application and an audit entry, and returns what went to stdout. */
-  private String log() throws Exception {
+  private String log(String config) throws Exception {
     PrintStream stdout = System.out;
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     System.setOut(new PrintStream(out, true));
@@ -69,12 +72,12 @@ public class LogbackTest {
       context.setMDCAdapter(mdc);
       JoranConfigurator configurator = new JoranConfigurator();
       configurator.setContext(context);
-      configurator.doConfigure(getClass().getClassLoader().getResource("logback.xml"));
+      configurator.doConfigure(getClass().getClassLoader().getResource(config));
 
       Logger logger = context.getLogger("com.yugabyte.yw.Example");
       logger.info("application entry");
       mdc.put("logType", "audit");
-      logger.info("audit entry");
+      logger.info(MarkerFactory.getMarker("audit"), "audit entry");
       context.stop();
     } finally {
       System.setOut(stdout);
@@ -87,27 +90,44 @@ public class LogbackTest {
     return Files.exists(path) ? Files.readString(path) : "";
   }
 
-  @Test
-  @Parameters({
-    "false, false, false",
-    "false, false, true",
-    "false, true, false",
-    "false, true, true",
-    "true, false, false",
-    "true, false, true",
-    "true, true, false",
-    "true, true, true"
-  })
-  public void auditEntriesGoWhereConfigured(String cloud, boolean toStdout, boolean toFile)
-      throws Exception {
-    System.setProperty("yb.cloud.enabled", cloud);
-    System.setProperty("auditLogOutputToStdout", String.valueOf(toStdout));
-    System.setProperty("auditLogOutputToFile", String.valueOf(toFile));
+  private static Object[] settings() {
+    List<Object[]> settings = new ArrayList<>();
+    for (String config : List.of("logback.xml", "logback-sbt.xml")) {
+      for (boolean cloud : new boolean[] {false, true}) {
+        settings.add(new Object[] {config, cloud, null, null});
+        for (boolean toStdout : new boolean[] {false, true}) {
+          for (boolean toFile : new boolean[] {false, true}) {
+            settings.add(new Object[] {config, cloud, toStdout, toFile});
+          }
+        }
+      }
+    }
+    return settings.toArray();
+  }
 
-    String stdout = log();
+  @Test
+  @Parameters(method = "settings")
+  public void auditEntriesGoWhereConfigured(
+      String config, boolean cloud, Boolean toStdout, Boolean toFile) throws Exception {
+    System.setProperty("yb.cloud.enabled", String.valueOf(cloud));
+    if (toStdout != null) {
+      System.setProperty("auditLogOutputToStdout", String.valueOf(toStdout));
+      System.setProperty("auditLogOutputToFile", String.valueOf(toFile));
+    }
+
+    String stdout = log(config);
 
     assertTrue(stdout.contains("application entry"));
-    assertEquals(toStdout, stdout.contains("audit entry"));
-    assertEquals(toFile, read("audit.log").contains("audit entry"));
+    assertTrue(read("application.log").contains("application entry"));
+    assertEquals(toStdout != null && toStdout, stdout.contains("audit entry"));
+    assertEquals(toFile == null || toFile, read("audit.log").contains("audit entry"));
+  }
+
+  @Test
+  @Parameters({"false", "true"})
+  public void testsPrintTheirLogs(String cloud) throws Exception {
+    System.setProperty("yb.cloud.enabled", cloud);
+
+    assertTrue(log("logback-test.xml").contains("application entry"));
   }
 }
