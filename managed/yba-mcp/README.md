@@ -78,6 +78,8 @@ It ships with the `yba` CLI of the same version. Phase 1 is read-only.
   create reads in the CLI code (`SecretEnvByCommand` in `internal/manifest/scan.go`); a create
   that reads none, such as `universe create`, gets none. Temporary AWS credentials are not
   supported: the CLI does not send `AWS_SESSION_TOKEN`.
+  This server has only read tools, and no read takes a secret flag, so this applies once a
+  write tool is added. `Runner.RunWrite` is kept for it.
 - `internal/classes/classes.yaml` gives the reviewed class of every CLI command. A command with
   no class is denied. Only the commands in `phase1_scope` run: list and describe of the day-0
   resources (providers, storage configs, certs, KMS configs, universes, backups, backup
@@ -117,7 +119,8 @@ A result never goes over `--max-result`, and JSON output stays valid JSON:
 - A search returns fewer hits when 50 do not fit.
 - Help text leaves out the root flags (`--host`, `--apiToken` and others), which the model
   cannot set.
-- Data that the CLI returns (for example user emails in `user list`) goes to the AI provider.
+- Data that the CLI returns (for example node IP addresses in `universe list`) goes to the AI
+  provider.
 
 ## Build
 
