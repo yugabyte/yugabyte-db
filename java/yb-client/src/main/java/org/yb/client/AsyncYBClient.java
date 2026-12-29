@@ -1211,6 +1211,23 @@ public class AsyncYBClient implements AutoCloseable {
   }
 
   /**
+   * Remove a tablet server from the master's registry. The master refuses a tserver that is live,
+   * is not blacklisted, or hosts tablet replicas; newer masters also refuse one that may hold an
+   * xCluster-guarded lease. Masters before 2025.1.0.0-b1 and 2.25.0.0-b87 lack the RPC and fail
+   * the call with a NonRecoverableException, so callers check the version first.
+   *
+   * @param permanentUuid the tablet server's permanent UUID
+   * @return a deferred that fails with a {@link MasterErrorException} when the master refuses,
+   *     including for an unknown tablet server (TABLET_SERVER_NOT_FOUND)
+   */
+  public Deferred<RemoveTabletServerResponse> removeTabletServer(String permanentUuid) {
+    checkIsClosed();
+    RemoveTabletServerRequest rpc = new RemoveTabletServerRequest(this.masterTable, permanentUuid);
+    rpc.setTimeoutMillis(defaultAdminOperationTimeoutMs);
+    return sendRpcToTablet(rpc);
+  }
+
+  /**
    * Get the list of all the masters.
    *
    * @return a deferred object that yields a list of masters

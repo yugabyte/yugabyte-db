@@ -66,6 +66,10 @@ This action does not replace [patching the Linux OS](../upgrade-nodes/) or repla
 
 ## Reprovision nodes
 
+{{< warning title="YugabyteDB Anywhere v2026.1.3.3" >}}
+In v2026.1.3.3, reprovisioning fails at the WaitForServer (YB-Master) step unless the server launcher script is installed on each node (PLAT-23460). Before you reprovision, [install the server launcher](../../upgrade/upgrade-yp-otel-node-exporter/#install-the-server-launcher).
+{{< /warning >}}
+
 To reprovision nodes, do the following:
 
 1. Navigate to your universe.

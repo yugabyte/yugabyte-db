@@ -6,7 +6,7 @@ Register a universe with the YugabyteDB Anywhere Perf Advisor collector
 
 Register a universe with the Perf Advisor collector.
 
-BASIC collects and stores locally. ADVANCED also remote-writes metrics into YBA's Prometheus. ONLINE forwards everything to the endpoint named by --endpoint-name and keeps nothing locally; the endpoint is pushed to the collector before the universe is registered, so an unreachable destination fails the task.
+BASIC collects and stores locally. ADVANCED also remote-writes metrics into YBA's Prometheus. ONLINE (connected mode) forwards everything to the endpoint named by --endpoint-name and keeps nothing locally; the endpoint is pushed to the collector before the universe is registered, so an unreachable destination fails the task.
 
 ```
 yba perf-advisor universe register [flags]
@@ -23,7 +23,7 @@ yba perf-advisor universe register --universe-name <universe> --mode ONLINE \
 
 ```
       --universe-name string   [Required] Name of the universe.
-      --mode string            [Optional] Collection mode. Allowed values: BASIC, ADVANCED, ONLINE. (default "BASIC")
+      --mode string            [Optional] Collection mode. Allowed values: BASIC, ADVANCED, ONLINE (connected mode). (default "BASIC")
       --endpoint-name string   [Optional] Perf Advisor endpoint to forward to. Required for ONLINE mode.
   -h, --help                   help for register
 ```

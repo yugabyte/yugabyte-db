@@ -116,6 +116,13 @@ struct od_client {
 	char yb_ycm_client_port[8];
 
 	/*
+	 * Local ip addr and port of the socket that accepted the logical
+	 * client, sent like yb_ycm_client_addr/port (empty if unknown).
+	 */
+	char yb_ycm_server_addr[64];
+	char yb_ycm_server_port[8];
+
+	/*
 	 * Only set for the authentication flow via the auth backend.
 	 * This refers to the actual client connected to the conn manager.
 	 */
@@ -180,10 +187,10 @@ static inline void od_client_init(od_client_t *client)
 #endif
 
 	kiwi_be_startup_init(&client->startup);
-	kiwi_vars_init(&client->yb_startup_settings, false);
-	kiwi_vars_init(&client->yb_vars_startup, false);
-	kiwi_vars_init(&client->yb_vars_session, true);
-	kiwi_vars_init(&client->yb_vars_reported, false);
+	kiwi_vars_init(&client->yb_startup_settings);
+	kiwi_vars_init(&client->yb_vars_startup);
+	kiwi_vars_init(&client->yb_vars_session);
+	kiwi_vars_init(&client->yb_vars_reported);
 	kiwi_key_init(&client->key);
 
 	od_io_init(&client->io);
@@ -209,6 +216,8 @@ static inline void od_client_init(od_client_t *client)
 	client->yb_client_cert_der_len = 0;
 	client->yb_ycm_client_addr[0] = '\0';
 	client->yb_ycm_client_port[0] = '\0';
+	client->yb_ycm_server_addr[0] = '\0';
+	client->yb_ycm_server_port[0] = '\0';
 }
 
 static inline od_client_t *od_client_allocate(void)

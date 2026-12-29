@@ -69,6 +69,8 @@
 #include "MurmurHash3.h"
 
 /* YB includes */
+#include "utils/inval.h"
+#include "utils/syscache.h"
 #include <stddef.h>
 
 #ifdef PG_MODULE_MAGIC
@@ -155,6 +157,9 @@ static bool HllAggregateOid(Oid aggregateOid);
 void _PG_init(void);
 void _PG_fini(void);
 
+/* YB declarations */
+static void yb_hll_reset_aggregate_oids(Datum arg, int cacheid, uint32 hashvalue);
+
 /* _PG_init is the shared library initialization function */
 void _PG_init(void)
 {
@@ -165,6 +170,10 @@ void _PG_init(void)
 
 	previous_upper_path_hook = create_upper_paths_hook;
 	create_upper_paths_hook = hll_aggregation_restriction_hook;
+
+	/* YB: A pooled backend can outlive an upgrade that recreates the aggregates. */
+	CacheRegisterSyscacheCallback(PROCOID, yb_hll_reset_aggregate_oids,
+								  (Datum) 0);
 }
 
 /*
@@ -440,7 +449,11 @@ RegisterConfigVariables(void)
 		&ForceGroupAgg,
 		false,
 		PGC_USERSET,
-		0,
+		/*
+		 * YB: Only a backend that has loaded hll enforces this, so a
+		 * Connection Manager session that sets it there stays on it.
+		 */
+		GUC_YB_CONN_MGR_STICKY,
 		NULL, NULL, NULL);
 }
 
@@ -448,6 +461,12 @@ RegisterConfigVariables(void)
 void _PG_fini(void)
 {
 	create_upper_paths_hook = previous_upper_path_hook;
+}
+
+static void
+yb_hll_reset_aggregate_oids(Datum arg, int cacheid, uint32 hashvalue)
+{
+	aggregateValuesInitialized = false;
 }
 #endif
 

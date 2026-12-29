@@ -138,7 +138,7 @@ public class CreateUniverse extends UniverseDefinitionTaskBase {
                 provider ->
                     confGetter.getConfForScope(
                         provider, ProviderConfKeys.storeInstanceTypeDiskLimits))
-            .ifPresent(instanceTypeDiskLimitsUpdater::backfillMissing);
+            .ifPresent(instanceTypeDiskLimitsUpdater::backfillMissingInBackground);
       }
     } catch (Exception e) {
       log.warn("Failed to backfill disk limits of instance types", e);

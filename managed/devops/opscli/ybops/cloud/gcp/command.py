@@ -20,7 +20,8 @@ from ybops.cloud.gcp.method import GcpCreateInstancesMethod, GcpProvisionInstanc
     GcpNetworkCleanupMethod, GcpQueryVpcMethod, GcpCreateRootVolumesMethod, \
     GcpReplaceRootVolumeMethod, GcpChangeInstanceTypeMethod, GcpPauseInstancesMethod, \
     GcpResumeInstancesMethod, GcpUpdateMountedDisksMethod, GcpDeleteRootVolumesMethod, \
-    GcpTagsMethod, GcpHardRebootInstancesMethod, GcpQueryDeviceNames, GcpUpdateDiskMethod
+    GcpTagsMethod, GcpHardRebootInstancesMethod, GcpQueryDeviceNames, GcpUpdateDiskMethod, \
+    GcpUpdateMetadataSshKeysMethod
 
 
 class GcpInstanceCommand(InstanceCommand):
@@ -44,6 +45,7 @@ class GcpInstanceCommand(InstanceCommand):
         self.add_method(GcpChangeInstanceTypeMethod(self))
         self.add_method(GcpPauseInstancesMethod(self))
         self.add_method(GcpTagsMethod(self))
+        self.add_method(GcpUpdateMetadataSshKeysMethod(self))
         self.add_method(GcpResumeInstancesMethod(self))
         self.add_method(GcpUpdateMountedDisksMethod(self))
         self.add_method(TransferXClusterCerts(self))

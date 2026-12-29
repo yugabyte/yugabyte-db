@@ -44,7 +44,7 @@ class UniverseLogsComponent implements SupportBundleComponent {
   private final String YNP_LOG_DIR = "%s/node-agent/logs";
   private final String YNP_LOG_FILE = "app.log";
   private final String PG_LOG_FILE_PREFIX = "postgresql-";
-  private final String ZIPPED_LOG_FILE_SUFFIX = ".log.gz";
+  private final String ZIPPED_LOG_FILE_SUFFIX = ".gz";
 
   @Inject
   UniverseLogsComponent(
@@ -237,7 +237,7 @@ class UniverseLogsComponent implements SupportBundleComponent {
     }
   }
 
-  // Gzips filtered log file to preserve source .log.gz format.
+  // Gzips filtered log file to preserve the source .gz format.
   private void gzipFilteredLog(File logFile) {
     try {
       String filteredLogFileName = "filtered_" + logFile.getName();

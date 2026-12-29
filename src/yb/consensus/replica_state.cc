@@ -341,6 +341,10 @@ int64_t ReplicaState::GetCachedCommittedConfigOpIndex() const {
   return cmeta_->GetCachedCommittedConfigOpIndex();
 }
 
+std::pair<PeerRole, int64_t> ReplicaState::GetRoleAndTerm() const {
+  return cmeta_->GetRoleAndTerm();
+}
+
 PeerRole ReplicaState::GetActiveRoleUnlocked() const {
   DCHECK(IsLocked());
   return cmeta_->active_role();

@@ -17,9 +17,11 @@
 
 namespace yb {
 
-class YsqlMajorUpgradeTestBase : public UpgradeTestBase {
+// The parameter is the source version. Instantiate with INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE.
+class YsqlMajorUpgradeTestBase : public UpgradeTestBase,
+                                 public ::testing::WithParamInterface<std::string> {
  public:
-  YsqlMajorUpgradeTestBase() : UpgradeTestBase(kBuild_2026_1_4_0) {}
+  YsqlMajorUpgradeTestBase() : UpgradeTestBase(GetParam()) {}
   virtual ~YsqlMajorUpgradeTestBase() override = default;
 
   void SetUp() override;
@@ -27,11 +29,11 @@ class YsqlMajorUpgradeTestBase : public UpgradeTestBase {
  protected:
   // UpgradeTestBase provides helper functions UpgradeClusterToCurrentVersion, FinalizeUpgrade,
   // and RollbackClusterToOldVersion. These restart all tservers to the current version. The below
-  // helper functions only upgrade one tserver (id=kMixedModeTserverPg15) to the current version and
+  // helper functions only upgrade one tserver (id=kMixedModeTserverNew) to the current version and
   // keep the other tservers in the old version, helping us perform validations while in mixed mode.
 
-  static constexpr size_t kMixedModeTserverPg15 = 0;
-  static constexpr size_t kMixedModeTserverPg11 = 1;
+  static constexpr size_t kMixedModeTserverNew = 0;
+  static constexpr size_t kMixedModeTserverOld = 1;
   static constexpr std::optional<size_t> kAnyTserver = std::nullopt;
   static constexpr auto kPgUpgradeFailedError = "pg_upgrade' terminated with non-zero exit status";
 
@@ -47,7 +49,7 @@ class YsqlMajorUpgradeTestBase : public UpgradeTestBase {
   // Same as above but accepts {error1,error2}
 
   // Restarts all masters in the current version, runs ysql major version upgrade, and restarts
-  // tserver kMixedModeTserverPg15 in the current version. Other tservers are kept in the pg11
+  // tserver kMixedModeTserverNew in the current version. Other tservers are kept in the old
   // version.
   Status UpgradeClusterToMixedMode();
 
@@ -57,7 +59,7 @@ class YsqlMajorUpgradeTestBase : public UpgradeTestBase {
   // Restarts all other tservers in the current version, and finalizes the upgrade.
   Status FinalizeUpgradeFromMixedMode();
 
-  // Restarts tserver kMixedModeTserverPg15 in the old version, rolls backs the ysql major version
+  // Restarts tserver kMixedModeTserverNew in the old version, rolls backs the ysql major version
   // upgrade, and restarts all masters in the old version.
   Status RollbackUpgradeFromMixedMode();
 
@@ -100,5 +102,12 @@ class YsqlMajorUpgradeTestBase : public UpgradeTestBase {
   uint32 simple_tbl_row_count_ = 0;
 
 };
+
+// Runs every test of the fixture once from each PG15 source build.
+#define INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(fixture) \
+  INSTANTIATE_TEST_SUITE_P( \
+      UpgradeFrom_2025_2_9_0, fixture, ::testing::Values(kBuild_2025_2_9_0)); \
+  INSTANTIATE_TEST_SUITE_P( \
+      UpgradeFrom_2026_1_4_0, fixture, ::testing::Values(kBuild_2026_1_4_0))
 
 }  // namespace yb

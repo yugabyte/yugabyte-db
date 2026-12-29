@@ -64,10 +64,10 @@ class PgTerminateBackendTest : public PgMiniTestBase {
 
 // The test checks cleanup procedure of terminated process with conflicting txn/subtxn.
 TEST_F(PgTerminateBackendTest, YB_DISABLE_TEST_ON_MACOS(ConflictingSubTxn)) {
-  auto conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
+  auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
   ASSERT_OK(conn.Execute("CREATE TABLE aux_t (k INT PRIMARY KEY, v INT)"));
-  auto aux_conn = ASSERT_RESULT(SetLowPriTxn(Connect()));
+  auto aux_conn = ASSERT_RESULT(Connect());
   auto aux_backend_pid = ASSERT_RESULT(FetchBackendPid(aux_conn));
   ASSERT_OK(conn.Execute("INSERT INTO t VALUES(1, 1), (2, 2), (3, 3)"));
   ASSERT_OK(conn.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));

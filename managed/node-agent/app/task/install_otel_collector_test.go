@@ -581,6 +581,10 @@ func TestOtelCollectorProcessCheckCmdEscapesPath(t *testing.T) {
 	if _, err := exec.LookPath("pgrep"); err != nil {
 		t.Skip("no pgrep on this host")
 	}
+	// The check reads /proc, which macOS doesn't have.
+	if _, err := os.Stat("/proc/self"); err != nil {
+		t.Skip("no /proc on this host")
+	}
 	// The real pgrep finds a process that runs the binary, and not a sibling that differs only
 	// where the unescaped "." would match.
 	proc := exec.Command("bash", "-c", fmt.Sprintf(`exec -a %s sleep 30`,
