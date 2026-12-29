@@ -25,6 +25,7 @@ import com.yugabyte.yw.common.AccessKeyRotationUtil;
 import com.yugabyte.yw.common.AccessManager;
 import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.KubernetesUtil;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ReleaseContainer;
 import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.Util;
@@ -48,6 +49,7 @@ import com.yugabyte.yw.models.KmsHistory;
 import com.yugabyte.yw.models.KmsHistoryId.TargetType;
 import com.yugabyte.yw.models.Metric;
 import com.yugabyte.yw.models.NodeInstance;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.filters.MetricFilter;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
@@ -87,6 +89,8 @@ public class UniverseMetricProvider implements MetricsProvider {
   @Inject RuntimeConfGetter confGetter;
 
   @Inject ReleaseManager releaseManager;
+
+  @VisibleForTesting static final String INSTANCE_TYPE_LABEL = "instance_type";
 
   private static final List<PlatformMetrics> UNIVERSE_METRICS =
       ImmutableList.of(
@@ -297,6 +301,7 @@ public class UniverseMetricProvider implements MetricsProvider {
             boolean isK8SUniverse = Util.isKubernetesBasedUniverse(universe);
             Map<UUID, Map<String, Object>> finalUniverseOverridesAZMap =
                 isK8SUniverse ? getFinalOverridesForAllZones(universe, primaryUserIntent) : null;
+            Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(universe);
             for (NodeDetails nodeDetails : universe.getUniverseDetails().nodeDetailsSet) {
               if (nodeDetails.cloudInfo == null || nodeDetails.cloudInfo.private_ip == null) {
                 // Node IP is missing - node is being created
@@ -443,6 +448,7 @@ public class UniverseMetricProvider implements MetricsProvider {
                             nodeDetails,
                             nodeInstance,
                             deviceInfo,
+                            providerGetter,
                             instanceTypeMap)
                         .forEach(universeGroup::metric);
                   }
@@ -590,25 +596,26 @@ public class UniverseMetricProvider implements MetricsProvider {
       NodeDetails nodeDetails,
       NodeInstance nodeInstance,
       DeviceInfo deviceInfo,
+      Function<NodeDetails, Provider> providerGetter,
       Map<InstanceTypeKey, InstanceType> instanceTypeMap) {
     String instanceTypeCode = cluster.userIntent.getInstanceTypeForNode(nodeDetails);
-    UUID providerUuid =
-        cluster
-            .searchProviderUUIDByAz(nodeDetails.azUuid)
-            .orElseGet(
-                () ->
-                    cluster.userIntent.provider != null
-                        ? UUID.fromString(cluster.userIntent.provider)
-                        : null);
-    if (instanceTypeCode == null || providerUuid == null || deviceInfo == null) {
+    if (instanceTypeCode == null || deviceInfo == null) {
       return Collections.emptyList();
     }
+    Provider provider;
+    try {
+      provider = providerGetter.apply(nodeDetails);
+    } catch (PlatformServiceException e) {
+      log.warn("Cannot resolve the provider of node {}", nodeDetails.nodeName, e);
+      return Collections.emptyList();
+    }
+    UUID providerUuid = provider.getUuid();
     // Instance-store data disks have no storage type, so the lookup below would fall back to the
     // AWS entry with no storage type, which is the EBS-optimized baseline. That baseline doesn't
     // limit local NVMe, and the alerts sum I/O across every device, so leave these nodes out.
     if (deviceInfo.storageType == null
         && UniverseDefinitionTaskParams.hasEphemeralStorage(
-            cluster.userIntent.providerType, instanceTypeCode, deviceInfo)) {
+            provider.getCloudCode(), instanceTypeCode, deviceInfo)) {
       return Collections.emptyList();
     }
     InstanceTypeKey key = InstanceTypeKey.create(instanceTypeCode, providerUuid);
@@ -636,7 +643,7 @@ public class UniverseMetricProvider implements MetricsProvider {
                   nodeDetails.nodeExporterPort,
                   "node_export",
                   baseline.throughputMBps * 1_000_000)
-              .setLabel(KnownAlertLabels.INSTANCE_TYPE, instanceTypeCode));
+              .setLabel(INSTANCE_TYPE_LABEL, instanceTypeCode));
     }
     if (baseline.iops != null && baseline.iops > 0) {
       metrics.add(
@@ -649,7 +656,7 @@ public class UniverseMetricProvider implements MetricsProvider {
                   nodeDetails.nodeExporterPort,
                   "node_export",
                   baseline.iops)
-              .setLabel(KnownAlertLabels.INSTANCE_TYPE, instanceTypeCode));
+              .setLabel(INSTANCE_TYPE_LABEL, instanceTypeCode));
     }
     return metrics;
   }

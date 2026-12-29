@@ -15,6 +15,7 @@ import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.kms.util.KeyProvider;
 import com.yugabyte.yw.common.kms.util.hashicorpvault.HashicorpVaultConfigParams;
 import com.yugabyte.yw.common.utils.Pair;
@@ -30,9 +31,9 @@ import com.yugabyte.yw.models.KmsHistory;
 import com.yugabyte.yw.models.KmsHistoryId;
 import com.yugabyte.yw.models.Metric;
 import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
-import com.yugabyte.yw.models.helpers.KnownAlertLabels;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
 import java.util.Arrays;
@@ -236,6 +237,7 @@ public class UniverseMetricProviderTest extends FakeDBApplication {
                 node,
                 null,
                 cluster.userIntent.evaluateDeviceInfoForNode(node),
+                Util.getProviderGetter(universe),
                 new HashMap<>())
             .stream()
             .collect(Collectors.toMap(Metric::getName, Function.identity()));
@@ -261,10 +263,10 @@ public class UniverseMetricProviderTest extends FakeDBApplication {
         metrics.get(PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_THROUGHPUT.getMetricName());
     assertEquals(287_500_000.0, throughput.getValue(), 0);
     assertEquals(
-        "m5.2xlarge", throughput.getLabelValue(KnownAlertLabels.INSTANCE_TYPE.labelName()));
+        "m5.2xlarge", throughput.getLabelValue(UniverseMetricProvider.INSTANCE_TYPE_LABEL));
     Metric iops = metrics.get(PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_IOPS.getMetricName());
     assertEquals(12000.0, iops.getValue(), 0);
-    assertEquals("m5.2xlarge", iops.getLabelValue(KnownAlertLabels.INSTANCE_TYPE.labelName()));
+    assertEquals("m5.2xlarge", iops.getLabelValue(UniverseMetricProvider.INSTANCE_TYPE_LABEL));
   }
 
   @Test
@@ -358,6 +360,38 @@ public class UniverseMetricProviderTest extends FakeDBApplication {
   }
 
   @Test
+  public void testBaselineDiskMetricsUseTheNodesProvider() {
+    Customer customer = ModelFactory.testCustomer();
+    Provider gcp = ModelFactory.gcpProvider(customer);
+    Provider aws = ModelFactory.awsProvider(customer);
+    upsertInstanceType(aws, "m5.2xlarge", baseline(null, 287.5, 12000));
+    upsertInstanceType(aws, "i3.2xlarge", baseline(null, 212.5, 12000));
+    Region awsRegion = Region.create(aws, "us-west-2", "us-west-2", "yb-image");
+    AvailabilityZone awsZone =
+        AvailabilityZone.createOrThrow(awsRegion, "us-west-2a", "us-west-2a", "subnet-1");
+
+    // The intent names the GCP provider, but the node sits in an AWS zone, as after an edit that
+    // adds a provider. Its limits and the instance-store check come from AWS.
+    Universe ebs =
+        createUniverse(
+            customer,
+            ApiUtils.getDummyUserIntent(deviceInfo(StorageType.GP3), gcp, "m5.2xlarge"));
+    NodeDetails ebsNode = anyNode(ebs, n -> true);
+    ebsNode.azUuid = awsZone.getUuid();
+    Map<String, Metric> metrics = baselineMetrics(customer, ebs, ebsNode);
+    assertEquals(
+        12000.0,
+        metrics.get(PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_IOPS.getMetricName()).getValue(),
+        0);
+
+    Universe instanceStore =
+        createUniverse(customer, ApiUtils.getDummyUserIntent(deviceInfo(null), gcp, "i3.2xlarge"));
+    NodeDetails instanceStoreNode = anyNode(instanceStore, n -> true);
+    instanceStoreNode.azUuid = awsZone.getUuid();
+    assertTrue(baselineMetrics(customer, instanceStore, instanceStoreNode).isEmpty());
+  }
+
+  @Test
   public void testBaselineDiskMetricsSkipsNonPositiveValues() {
     Customer customer = ModelFactory.testCustomer();
     Provider provider = ModelFactory.awsProvider(customer);
@@ -393,7 +427,7 @@ public class UniverseMetricProviderTest extends FakeDBApplication {
     String iops = PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_IOPS.getMetricName();
     assertEquals(4000.0, master.get(iops).getValue(), 0);
     assertEquals(
-        "c5.large", master.get(iops).getLabelValue(KnownAlertLabels.INSTANCE_TYPE.labelName()));
+        "c5.large", master.get(iops).getLabelValue(UniverseMetricProvider.INSTANCE_TYPE_LABEL));
     assertEquals(12000.0, tserver.get(iops).getValue(), 0);
   }
 
