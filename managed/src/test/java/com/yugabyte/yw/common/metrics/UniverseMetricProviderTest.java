@@ -374,8 +374,7 @@ public class UniverseMetricProviderTest extends FakeDBApplication {
     // adds a provider. Its limits and the instance-store check come from AWS.
     Universe ebs =
         createUniverse(
-            customer,
-            ApiUtils.getDummyUserIntent(deviceInfo(StorageType.GP3), gcp, "m5.2xlarge"));
+            customer, ApiUtils.getDummyUserIntent(deviceInfo(StorageType.GP3), gcp, "m5.2xlarge"));
     NodeDetails ebsNode = anyNode(ebs, n -> true);
     ebsNode.azUuid = awsZone.getUuid();
     Map<String, Metric> metrics = baselineMetrics(customer, ebs, ebsNode);
