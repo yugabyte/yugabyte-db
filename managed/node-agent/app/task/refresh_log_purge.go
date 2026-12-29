@@ -93,7 +93,8 @@ func (h *RefreshLogPurge) writeLogCleanupEnv(ctx context.Context, ybHome string)
 }
 
 // refreshLogPurgeScript renders the script into <yb_home>/bin, so fixes in a newer node-agent
-// reach the node. It replaces a planted symlink, not its target; a directory there fails the task.
+// reach the node. It replaces a planted symlink, not its target. A directory there fails the
+// task before the temp file is written; mv would move the script into it.
 func (h *RefreshLogPurge) refreshLogPurgeScript(ctx context.Context, ybHome string) error {
 	templatePath := logPurgeScriptTemplate
 	if !filepath.IsAbs(templatePath) {
@@ -110,9 +111,9 @@ func (h *RefreshLogPurge) refreshLogPurgeScript(ctx context.Context, ybHome stri
 	tmp := shellSingleQuote(script + ".tmp")
 	dst := shellSingleQuote(script)
 	cmd := fmt.Sprintf(
-		"rm -f %s && printf '%%s' \"$%s\" > %s && chmod 0755 %s"+
-			" && { [ ! -L %s ] || rm -f %s; } && mv -f %s %s && [ -f %s ]",
-		tmp, fileContentEnv, tmp, tmp, dst, dst, tmp, dst, dst)
+		"rm -f %s && { [ ! -L %s ] || rm -f %s; } && [ ! -d %s ]"+
+			" && printf '%%s' \"$%s\" > %s && chmod 0755 %s && mv -f %s %s",
+		tmp, dst, dst, dst, fileContentEnv, tmp, tmp, tmp, dst)
 	return writeAsUser(ctx, h.username, h.logOut, "refresh-log-purge-script", cmd,
 		strings.TrimSpace(content))
 }

@@ -149,6 +149,12 @@ func TestRefreshLogPurgeFailsOnScriptDir(t *testing.T) {
 	if _, err := handler.Handle(context.Background()); err == nil {
 		t.Fatalf("want an error when the script path is a directory")
 	}
+	if entries, err := os.ReadDir(script); err != nil || len(entries) != 0 {
+		t.Fatalf("want the directory left empty, got %v (err %v)", entries, err)
+	}
+	if _, err := os.Lstat(script + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("want no temp file left, got err %v", err)
+	}
 }
 
 func TestRefreshLogPurgeRequiresYbHome(t *testing.T) {

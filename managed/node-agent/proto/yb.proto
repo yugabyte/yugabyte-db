@@ -186,8 +186,8 @@ message InstallOtelCollectorInput {
     uint32 ysqlAuditLogRetentionDays = 11;
     // Days to keep gzipped YCQL audit log archives on the node. 0 = disabled.
     uint32 ycqlAuditLogRetentionDays = 12;
-    // Deprecated: for a node agent not on the YBA version only, which also refreshes the purge
-    // script in an install or disable from fields 4, 11, 12 and 14. Others get RefreshLogPurge.
+    // Set only for a node agent not on the YBA version, which also refreshes the purge script in
+    // an install or disable from fields 4, 11, 12 and 14. Current agents get RefreshLogPurge.
     bool refreshScriptOnly = 13;
     // POSIX-ERE record-start pattern for YSQL logs, derived from the universe's
     // log_line_prefix (the same source the collector's multiline config uses).
