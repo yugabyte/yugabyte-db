@@ -13,11 +13,33 @@ import { DrillLink, OverviewCard } from './OverviewCard';
 
 const useStyles = makeStyles({
   body: { flex: 1, display: 'flex', alignItems: 'stretch', padding: '8px 0' },
-  item: { flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8, height: 136, padding: '0 16px' },
+  item: {
+    flex: 1,
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: 8,
+    height: 136,
+    padding: '0 16px'
+  },
   divider: { width: 1, background: '#E9EEF2' },
-  title: { fontSize: 13, fontWeight: 600, lineHeight: '16px', color: '#0B1117', textAlign: 'center' },
+  title: {
+    fontSize: 13,
+    fontWeight: 600,
+    lineHeight: '16px',
+    color: '#0B1117',
+    textAlign: 'center'
+  },
   result: { display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 12 },
-  status: { display: 'flex', alignItems: 'center', gap: 4, fontSize: 13, fontWeight: 600, lineHeight: '16px', '& svg': { width: 18, height: 18 } },
+  status: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+    fontSize: 13,
+    fontWeight: 600,
+    lineHeight: '16px',
+    '& svg': { width: 18, height: 18 }
+  },
   healthy: { color: '#097345' },
   error: { color: '#DA1515' },
   neutral: { color: '#4E5F6D' },
@@ -30,9 +52,10 @@ interface Props {
   universeUUID: string;
   healthCheck: any;
   lbState: { isEnabled?: boolean; isIdle?: boolean } | undefined;
+  hideDbCheck?: boolean;
 }
 
-export const HealthCheckCard: FC<Props> = ({ universeUUID, healthCheck, lbState }) => {
+export const HealthCheckCard: FC<Props> = ({ universeUUID, healthCheck, lbState, hideDbCheck }) => {
   const classes = useStyles();
   const last = healthCheck?.data?.length ? healthCheck.data[healthCheck.data.length - 1] : null;
   const errors = last?.data?.filter((c: any) => c.has_error).length ?? 0;
@@ -42,27 +65,44 @@ export const HealthCheckCard: FC<Props> = ({ universeUUID, healthCheck, lbState 
   const db: { Heart: FC<any>; Icon: FC<any>; text: string; tone: Tone } = !last
     ? { Heart: NotCompletedIcon, Icon: NoneIcon, text: 'No completed check', tone: 'neutral' }
     : errors
-    ? { Heart: UnhealthyIcon, Icon: ErrorIcon, text: `${errors} ${errors === 1 ? 'Error' : 'Errors'}`, tone: 'error' }
-    : { Heart: HealthyIcon, Icon: CheckIcon, text: 'All checks passed', tone: 'healthy' };
+      ? {
+          Heart: UnhealthyIcon,
+          Icon: ErrorIcon,
+          text: `${errors} ${errors === 1 ? 'Error' : 'Errors'}`,
+          tone: 'error'
+        }
+      : { Heart: HealthyIcon, Icon: CheckIcon, text: 'All checks passed', tone: 'healthy' };
 
-  const lbText = !lbState?.isEnabled ? 'Load balancer disabled' : lbState.isIdle ? 'Balanced' : 'Not balanced';
+  const lbText = !lbState?.isEnabled
+    ? 'Load balancer disabled'
+    : lbState.isIdle
+      ? 'Balanced'
+      : 'Not balanced';
 
   return (
     <OverviewCard title="Health Check" bodyless>
       <div className={classes.body}>
-        <div className={classes.item}>
-          <db.Heart width={40} height={40} />
-          <div className={classes.title}>DB Node Health Check</div>
-          <div className={classes.result}>
-            <span className={`${classes.status} ${classes[db.tone]}`}>
-              <db.Icon />
-              {db.text}
-            </span>
-            {last && <span className={classes.time}>{moment.utc(last.timestamp).local().fromNow()}</span>}
-          </div>
-          <DrillLink to={`/universes/${universeUUID}/health`}>Last Report</DrillLink>
-        </div>
-        <div className={classes.divider} />
+        {!hideDbCheck && (
+          <>
+            <div className={classes.item}>
+              <db.Heart width={40} height={40} />
+              <div className={classes.title}>DB Node Health Check</div>
+              <div className={classes.result}>
+                <span className={`${classes.status} ${classes[db.tone]}`}>
+                  <db.Icon />
+                  {db.text}
+                </span>
+                {last && (
+                  <span className={classes.time}>
+                    {moment.utc(last.timestamp).local().fromNow()}
+                  </span>
+                )}
+              </div>
+              <DrillLink to={`/universes/${universeUUID}/health`}>Last Report</DrillLink>
+            </div>
+            <div className={classes.divider} />
+          </>
+        )}
         <div className={classes.item}>
           {lbOk ? <HealthyIcon width={40} height={40} /> : <UnhealthyIcon width={40} height={40} />}
           <div className={classes.title}>Cluster Load Balancer</div>

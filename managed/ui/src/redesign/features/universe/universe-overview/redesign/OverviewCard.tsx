@@ -16,11 +16,27 @@ const useStyles = makeStyles({
     borderRadius: 8,
     overflow: 'hidden'
   },
-  title: { height: 52, padding: '10px 24px', display: 'flex', alignItems: 'center', fontSize: 15, fontWeight: 600, lineHeight: '20px', color: '#0B1117' },
+  title: {
+    height: 52,
+    padding: '10px 24px',
+    display: 'flex',
+    alignItems: 'center',
+    fontSize: 15,
+    fontWeight: 600,
+    lineHeight: '20px',
+    color: '#0B1117'
+  },
   body: { flex: 1, display: 'flex', flexDirection: 'column', gap: 16, padding: '8px 24px 16px' },
   drill: { display: 'flex', justifyContent: 'flex-end' },
   drillLink: {
-    display: 'flex', alignItems: 'center', gap: 6, padding: '4px 10px 4px 6px', fontSize: 11.5, fontWeight: 600, lineHeight: '16px', color: '#2B59C3',
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    padding: '4px 10px 4px 6px',
+    fontSize: 11.5,
+    fontWeight: 600,
+    lineHeight: '16px',
+    color: '#2B59C3',
     '&:hover, &:focus': { color: '#2B59C3', textDecoration: 'none' },
     '& svg': { width: 16, height: 16 }
   }

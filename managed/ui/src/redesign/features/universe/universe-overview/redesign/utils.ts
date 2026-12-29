@@ -111,16 +111,6 @@ export const getImageBundleUUID = (cluster: ClusterSpec, providerUUID: string) =
   cluster.provider_specs?.find((p) => p.provider === providerUUID)?.image_bundle_uuid ??
   cluster.provider_spec?.image_bundle_uuid;
 
-export const resilience = (cluster: ClusterSpec) => {
-  const rf = cluster.replication_factor ?? 1;
-  const regions = (cluster.placement_spec?.cloud_list ?? []).flatMap((c) => c.region_list);
-  const zones = regions.flatMap((r) => r.az_list);
-  const unit = regions.length >= rf ? 'Region' : zones.length >= rf ? 'Availability Zone' : 'Node';
-  const faults = Math.floor((rf - 1) / 2);
-  if (faults === 0) return 'Not resilient to outages';
-  return `Resilient to ${faults} ${unit} Outage${faults === 1 ? '' : 's'}`;
-};
-
 export interface MapRegionPin {
   key: string;
   providerUUID: string;

@@ -116,7 +116,7 @@ export const PlacementMapCard: FC<{ universe: Universe }> = ({ universe }) => {
     const provider = code ? providerOf(code) : undefined;
     return (
       <MapLegendItem
-        key={label}
+        key={`${label}/${clouds.map((c) => c.providerUUID)}`}
         icon={<MapPin provider={provider} type={pinType({ isReadReplica })} />}
         provider={provider}
         label={label}

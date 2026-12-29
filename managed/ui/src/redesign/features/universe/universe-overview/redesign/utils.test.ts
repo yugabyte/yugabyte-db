@@ -6,8 +6,7 @@ import {
   getPodCounts,
   hasOnPrem,
   isDedicated,
-  isKubernetes,
-  resilience
+  isKubernetes
 } from './utils';
 
 const az = (n: number) => ({ uuid: 'az', name: 'az', replication_factor: 1, num_nodes_in_az: n });
@@ -57,26 +56,6 @@ describe('overview utils', () => {
       { code: 'gcp', providerUUID: 'p-gcp', instanceType: 'n2-standard-4' }
     ]);
     expect(getNodeTypes(universe(), cluster)).toHaveLength(6);
-  });
-
-  it('reports the largest failure domain that survives', () => {
-    expect(resilience(cluster)).toBe('Resilient to 1 Region Outage'); // 3 regions >= RF 3
-    const oneRegion = {
-      ...cluster,
-      placement_spec: {
-        cloud_list: [
-          {
-            code: 'aws',
-            uuid: 'p',
-            region_list: [{ uuid: 'r', code: 'r', az_list: [az(1), az(1), az(1)] }]
-          }
-        ]
-      }
-    } as ClusterSpec;
-    expect(resilience(oneRegion)).toBe('Resilient to 1 Availability Zone Outage');
-    expect(resilience({ ...cluster, replication_factor: 1 } as ClusterSpec)).toBe(
-      'Not resilient to outages'
-    );
   });
 });
 

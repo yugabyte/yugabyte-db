@@ -1,13 +1,17 @@
 // Copyright YugabyteDB, Inc.
 
 import { FC } from 'react';
-import moment from 'moment';
+import { useSelector } from 'react-redux';
+import { useTranslation } from 'react-i18next';
 import { makeStyles, Tooltip } from '@material-ui/core';
 import { Universe } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { CloudIcon, cloudLabel } from './CloudIcon';
 import { DrillLink, OverviewCard } from './OverviewCard';
 import { Metadata, TagList } from './Metadata';
 import { useInstanceSpecs } from './hooks';
+import { Multiplier, YBCost } from '../../../../components/YBCost/YBCost';
+import { getResilientType } from '../../../../features-v2/universe/edit-universe/EditUniverseUtils';
+import { isEnabled } from '../../../../../utils/LayoutUtils';
 import {
   getClouds,
   getNodeTypes,
@@ -17,15 +21,27 @@ import {
   getReadReplicaCluster,
   hasOnPrem,
   isDedicated,
-  isKubernetes,
-  resilience
+  isKubernetes
 } from './utils';
 
 const useStyles = makeStyles({
   inner: { display: 'flex', flexDirection: 'column', gap: 16, padding: '24px 16px 16px 24px' },
-  summary: { display: 'grid', justifyContent: 'space-between', columnGap: 16, rowGap: 24, paddingRight: 8 },
+  summary: {
+    display: 'grid',
+    justifyContent: 'space-between',
+    columnGap: 16,
+    rowGap: 24,
+    paddingRight: 8
+  },
   badges: { display: 'flex', gap: 4 },
-  badge: { border: '1px solid #E9EEF2', borderRadius: 100, padding: 6, display: 'flex', background: '#fff', '& svg': { width: 16, height: 16 } },
+  badge: {
+    border: '1px solid #E9EEF2',
+    borderRadius: 100,
+    padding: 6,
+    display: 'flex',
+    background: '#fff',
+    '& svg': { width: 16, height: 16 }
+  },
   info: { color: '#6D7C88', fontSize: 11.5, marginLeft: 4 }
 });
 
@@ -34,8 +50,15 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const MAX_COLUMNS = 5;
 const WRAP_AT = 7;
 
-export const InfraSummaryCard: FC<{ universe: Universe }> = ({ universe }) => {
+export const InfraSummaryCard: FC<{ universe: Universe; hasSettingsTab: boolean }> = ({
+  universe,
+  hasSettingsTab
+}) => {
   const classes = useStyles();
+  const { t } = useTranslation();
+  const canSeeCosts = useSelector((state: any) =>
+    isEnabled(state.customer.currentCustomer.data.features, 'universes.details.overview.costs')
+  );
   const { spec, info } = universe;
   const universeUUID = info?.universe_uuid;
   const resources = info?.resources;
@@ -66,10 +89,11 @@ export const InfraSummaryCard: FC<{ universe: Universe }> = ({ universe }) => {
   const tserverTags = (cluster: typeof primary, i: number) =>
     k8s ? podTags(cluster, 'TSERVER') : nodeTags(cluster.num_nodes, tserverTypes[i]);
 
-  const codes = Array.from(new Set(clusters.flatMap((c) => getClouds(c).map((cloud) => cloud.code))));
+  const codes = Array.from(
+    new Set(clusters.flatMap((c) => getClouds(c).map((cloud) => cloud.code)))
+  );
   const labels = codes.map(cloudLabel).sort();
-  const perDay = (resources?.price_per_hour ?? 0) * 24;
-  const showCost = !k8s && !!resources?.pricing_known;
+  const showCost = canSeeCosts && !k8s && !!resources?.pricing_known;
 
   const groups = [
     <Metadata key="providers" label="Infrastructure Providers">
@@ -83,10 +107,16 @@ export const InfraSummaryCard: FC<{ universe: Universe }> = ({ universe }) => {
       {labels.join(', ') || '-'}
     </Metadata>,
     <Metadata key="resilience" label="Resilience">
-      {resilience(primary)}
+      {primary.placement_spec
+        ? getResilientType(primary.placement_spec, primary.replication_factor, t)
+        : '-'}
     </Metadata>,
-    <TagList key="primary" label={dedicated ? 'TServers' : 'Primary Cluster'} tags={tserverTags(primary, 0)} />,
-    dedicated && (
+    <TagList
+      key="primary"
+      label={dedicated ? 'TServers' : 'Primary Cluster'}
+      tags={tserverTags(primary, 0)}
+    />,
+    dedicated && (k8s || masterTypes.length > 0) && (
       <TagList
         key="masters"
         label="Master Servers"
@@ -119,7 +149,14 @@ export const InfraSummaryCard: FC<{ universe: Universe }> = ({ universe }) => {
           </>
         }
       >
-        ${perDay.toFixed(2)}/day · ${(perDay * moment().daysInMonth()).toFixed(2)}/mo
+        <YBCost value={resources?.price_per_hour ?? 0} multiplier={Multiplier.DAY} isPricingKnown />
+        /day{', '}
+        <YBCost
+          value={resources?.price_per_hour ?? 0}
+          multiplier={Multiplier.MONTH}
+          isPricingKnown
+        />
+        /mo
       </Metadata>
     )
   ].filter(Boolean);
@@ -129,11 +166,15 @@ export const InfraSummaryCard: FC<{ universe: Universe }> = ({ universe }) => {
       <div className={classes.inner}>
         <div
           className={classes.summary}
-          style={{ gridTemplateColumns: `repeat(${groups.length >= WRAP_AT ? MAX_COLUMNS : groups.length}, max-content)` }}
+          style={{
+            gridTemplateColumns: `repeat(${groups.length >= WRAP_AT ? MAX_COLUMNS : groups.length}, max-content)`
+          }}
         >
           {groups}
         </div>
-        <DrillLink to={`/universes/${universeUUID}/settings`}>View Settings</DrillLink>
+        {hasSettingsTab && (
+          <DrillLink to={`/universes/${universeUUID}/settings`}>View Settings</DrillLink>
+        )}
       </div>
     </OverviewCard>
   );

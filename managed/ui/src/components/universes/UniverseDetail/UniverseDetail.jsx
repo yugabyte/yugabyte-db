@@ -923,11 +923,20 @@ class UniverseDetail extends Component {
             disabled={isDisabled(currentCustomer.data.features, 'universes.details.overview')}
           >
             {runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.ENABLE_MULTI_PROVIDER_UI) ? (
-              <UniverseOverviewRedesign
-                universeUUID={universe.currentUniverse.data.universeUUID}
-                universeLbState={universeLbState}
-                healthCheck={universe.healthCheck}
-              />
+              <>
+                <UniverseOverviewContainerNew
+                  bannersOnly
+                  universe={universe}
+                  updateAvailable={updateAvailable}
+                  showSoftwareUpgradesModal={showSoftwareUpgradesModal}
+                />
+                <UniverseOverviewRedesign
+                  universeUUID={universe.currentUniverse.data.universeUUID}
+                  universeLbState={universeLbState}
+                  healthCheck={universe.healthCheck}
+                  hasSettingsTab={!!isV2EditUniverseUIEnabled}
+                />
+              </>
             ) : (
               <UniverseOverviewContainerNew
                 width={width}

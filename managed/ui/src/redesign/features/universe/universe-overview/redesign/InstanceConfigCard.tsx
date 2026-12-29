@@ -20,8 +20,20 @@ const useStyles = makeStyles({
   group: { display: 'flex', flexDirection: 'column', gap: 4 },
   groupTitle: { fontSize: 11.5, fontWeight: 600, lineHeight: '16px', color: '#4E5F6D' },
   table: {
-    border: '1px solid #E9EEF2', borderRadius: 8, padding: '0 16px', width: '100%', borderCollapse: 'separate', borderSpacing: 0,
-    '& th': { fontSize: 11.5, fontWeight: 600, color: '#0B1117', textAlign: 'left', height: 34, borderBottom: '1px solid #E9EEF2' },
+    border: '1px solid #E9EEF2',
+    borderRadius: 8,
+    padding: '0 16px',
+    width: '100%',
+    borderCollapse: 'separate',
+    borderSpacing: 0,
+    '& th': {
+      fontSize: 11.5,
+      fontWeight: 600,
+      color: '#0B1117',
+      textAlign: 'left',
+      height: 34,
+      borderBottom: '1px solid #E9EEF2'
+    },
     '& td': { fontSize: 13, color: '#0B1117', height: 32 },
     '& tr:not(:last-child) td': { borderBottom: '1px solid #E9EEF2' }
   },
@@ -37,9 +49,14 @@ interface Row {
 }
 
 const podLabel = (spec?: { cpu_core_count?: number; memory_gib?: number }) =>
-  spec && spec?.cpu_core_count !== null ? `${spec.cpu_core_count} vCPU / ${spec.memory_gib} GB pod` : '-';
+  spec?.cpu_core_count != null && spec.memory_gib != null
+    ? `${spec.cpu_core_count} vCPU / ${spec.memory_gib} GB pod`
+    : '-';
 
-export const InstanceConfigCard: FC<{ universe: Universe }> = ({ universe }) => {
+export const InstanceConfigCard: FC<{ universe: Universe; hasSettingsTab: boolean }> = ({
+  universe,
+  hasSettingsTab
+}) => {
   const classes = useStyles();
   const universeUUID = universe.info?.universe_uuid;
   const providers = useProviders();
@@ -63,13 +80,16 @@ export const InstanceConfigCard: FC<{ universe: Universe }> = ({ universe }) => 
     }
     const seen = new Map<string, ReturnType<typeof getNodeTypes>[0]>();
     getNodeTypes(universe, cluster).forEach((n) => seen.set(`${n.code}/${n.instanceType}`, n));
-    const masters = cluster === primary && dedicated ? getNodeTypes(universe, cluster, 'MASTER') : [];
+    const masters =
+      cluster === primary && dedicated ? getNodeTypes(universe, cluster, 'MASTER') : [];
     return Array.from(seen.values()).map((n) => {
       const bundles = providers.find((p) => p.uuid === n.providerUUID)?.imageBundles ?? [];
       const bundle =
         bundles.find((b: any) => b.uuid === getImageBundleUUID(cluster, n.providerUUID)) ??
         bundles.find((b: any) => b.useAsDefault);
-      const master = Array.from(new Set(masters.filter((m) => m.code === n.code).map((m) => m.instanceType))).join(', ');
+      const master = Array.from(
+        new Set(masters.filter((m) => m.code === n.code).map((m) => m.instanceType))
+      ).join(', ');
       return {
         key: `${n.code}/${n.instanceType}`,
         code: n.code,
@@ -81,8 +101,18 @@ export const InstanceConfigCard: FC<{ universe: Universe }> = ({ universe }) => 
   };
 
   const rows = clusters.map(rowsOf);
-  const multiCloud = new Set(rows.flat().map((r) => r.code).filter(Boolean)).size > 1;
-  const instanceHeader = k8s ? 'Tserver Instance Type' : dedicated ? 'TServer Instance' : 'Instance Type';
+  const multiCloud =
+    new Set(
+      rows
+        .flat()
+        .map((r) => r.code)
+        .filter(Boolean)
+    ).size > 1;
+  const instanceHeader = k8s
+    ? 'Tserver Instance Type'
+    : dedicated
+      ? 'TServer Instance'
+      : 'Instance Type';
 
   const renderTable = (clusterRows: Row[], header: boolean) => (
     <table className={classes.table}>
@@ -116,11 +146,19 @@ export const InstanceConfigCard: FC<{ universe: Universe }> = ({ universe }) => 
     <OverviewCard title="Instance Configuration">
       {clusters.map((c, i) => (
         <div key={c.uuid ?? i} className={classes.group}>
-          {clusters.length > 1 && <div className={classes.groupTitle}>{c === primary ? 'Primary Cluster' : 'Read Replica'}</div>}
+          {clusters.length > 1 && (
+            <div className={classes.groupTitle}>
+              {c === primary ? 'Primary Cluster' : 'Read Replica'}
+            </div>
+          )}
           {renderTable(rows[i], c === primary)}
         </div>
       ))}
-      <DrillLink to={`/universes/${universeUUID}/settings/hardware`}>View Instance Details</DrillLink>
+      {hasSettingsTab && (
+        <DrillLink to={`/universes/${universeUUID}/settings/hardware`}>
+          View Instance Details
+        </DrillLink>
+      )}
     </OverviewCard>
   );
 };

@@ -794,7 +794,7 @@ export default class UniverseOverviewNew extends Component {
     const isNewTaskDetailsUIEnabled =
       featureFlags?.test?.newTaskDetailsUI || featureFlags?.released?.newTaskDetailsUI;
 
-    return (
+    const banners = (
       <Fragment>
         {isRollBackFeatureEnabled &&
           !isCanaryUpgradeEnabled &&
@@ -821,11 +821,9 @@ export default class UniverseOverviewNew extends Component {
             <MasterFailover universeData={universeInfo} />
           </Row>
         )}
-        <Row>
-          {isEnabled(currentCustomer.data.features, 'universes.details.overview.costs') &&
-            this.getCostWidget(universeInfo)}
-          <Col lg={4} md={6} sm={8} xs={12}>
-            {getPromiseState(currentUniverse).isSuccess() && (
+      </Fragment>
+    );
+    const versionWidget = getPromiseState(currentUniverse).isSuccess() && (
               <DBVersionWidget
                 universeUuid={universeInfo.universeUUID}
                 universeDataForLegacyDbUpgrade={universeInfo}
@@ -833,7 +831,30 @@ export default class UniverseOverviewNew extends Component {
                 isRollBackFeatureEnabled={isRollBackFeatureEnabled}
                 isCanaryUpgradeEnabled={isCanaryUpgradeEnabled}
               />
-            )}
+            );
+
+    // The redesigned overview has no replacement for these yet.
+    if (this.props.bannersOnly) {
+      return (
+        <Fragment>
+          {banners}
+          <Row>
+            <Col lg={4} md={6} sm={8} xs={12}>
+              {versionWidget}
+            </Col>
+          </Row>
+        </Fragment>
+      );
+    }
+
+    return (
+      <Fragment>
+        {banners}
+        <Row>
+          {isEnabled(currentCustomer.data.features, 'universes.details.overview.costs') &&
+            this.getCostWidget(universeInfo)}
+          <Col lg={4} md={6} sm={8} xs={12}>
+            {versionWidget}
           </Col>
           <Col lg={4} md={6} sm={8} xs={12}>
             <DBLbState
