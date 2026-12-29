@@ -10034,11 +10034,13 @@ YbGetSkipIntentsOptimizationInfo(Relation rel, bool is_write)
 
 	/*
 	 * 1. rd_createSubid: The logical table was created in this txn.
-	 * 2. rd_newRelfilenodeSubid: The physical storage was swapped/created
-	 * in this txn (typical for ALTER TABLE / REINDEX).
+	 * 2. rd_firstRelfilenodeSubid: The physical storage was swapped/created
+	 * in this txn (typical for ALTER TABLE / REINDEX). Do not use
+	 * rd_newRelfilenodeSubid: rolling back a later swap in a savepoint resets
+	 * it even though the storage from the earlier swap is still in use.
 	 */
 	if (rel->rd_createSubid == InvalidSubTransactionId &&
-		rel->rd_newRelfilenodeSubid == InvalidSubTransactionId)
+		rel->rd_firstRelfilenodeSubid == InvalidSubTransactionId)
 	{
 		elog(DEBUG3, "Skip intents not applicable: relation %u was neither created nor swapped in this txn", rel->rd_id);
 		return info;
