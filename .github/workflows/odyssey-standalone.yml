@@ -36,8 +36,10 @@ jobs:
           persist-credentials: false
           # Also makes the build fail if it needs anything from the rest of the repository.
           sparse-checkout: |
-            src/yb_conn_mgr/odyssey
-            src/yb_conn_mgr/protocol
+            /src/yb_conn_mgr/odyssey/
+            /src/yb_conn_mgr/protocol/
+          # Cone mode would also check out the files in the root and in src/.
+          sparse-checkout-cone-mode: false
       - name: Install PostgreSQL
         # The runner image has postgresql-client-common, which ships this script. Ubuntu's own
         # repository only has PostgreSQL 16.
