@@ -2030,7 +2030,7 @@ TEST_F(PgDdlAtomicityMiniClusterTest, CreateTableFailsWhenRolledBack) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_max_missed_heartbeat_periods) = 2;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_disable_heartbeat_in_tests) = true;
   ASSERT_NOK_STR_CONTAINS(
-      conn.Execute("CREATE TABLE test_table (k INT PRIMARY KEY)"), "does not exist");
+      conn.Execute("CREATE TABLE test_table (k INT PRIMARY KEY)"), "failed to be created");
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_disable_heartbeat_in_tests) = false;
 }
 

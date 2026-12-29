@@ -9002,10 +9002,11 @@ TEST_F(XClusterDDLReplicationStuckCreateTablePauseTest, RolledBackCreateTableIsR
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_max_missed_heartbeat_periods) = 0;
   ASSERT_OK(ddl_failed_log.WaitFor(40s * kTimeMultiplier));
 
-  // Let the retry finish.
+  // Let the retry finish, and check that the new table replicates.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_max_missed_heartbeat_periods) = 30;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_ms) = 0;
-  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  InsertRowsIntoProducerTableAndVerifyConsumer(ASSERT_RESULT(
+      GetYsqlTable(&producer_cluster_, namespace_name, /*schema_name=*/"", kStuckTableName)));
 }
 
 // Restarting the target tserver while the source is down leaves it with no source client. Pausing

@@ -645,8 +645,9 @@ Status YBClient::Data::IsCreateTableInProgress(
       &master::MasterDdlProxy::IsCreateTableDoneAsync);
 
   // A YSQL table is dropped if its transaction aborts, so stop waiting for it once it is gone.
-  *create_in_progress = !resp.done() && !(status.IsNotFound() && IsPgsqlId(table_id));
-  return status;
+  const bool table_rolled_back = status.IsNotFound() && IsPgsqlId(table_id);
+  *create_in_progress = !resp.done() && !table_rolled_back;
+  return table_rolled_back ? status.CloneAndPrepend("Table failed to be created") : status;
 }
 
 Status YBClient::Data::WaitForCreateTableToFinish(
