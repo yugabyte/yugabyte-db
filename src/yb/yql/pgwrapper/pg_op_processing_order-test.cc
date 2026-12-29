@@ -87,7 +87,10 @@ TEST_F(PgOpProcessingOrderTest, BackendTerminationTimeWithLostOp) {
     });
     latch.Wait();
     std::this_thread::sleep_for(kDelayBeforeTermination);
+    ASSERT_OK(conn.FetchRow<bool>(Format("SELECT pg_cancel_backend($0)", aux_background_pid)));
+    SleepFor(500ms);
     ASSERT_OK(conn.FetchRow<bool>(Format("SELECT pg_terminate_backend($0)", aux_background_pid)));
+    
   }
   ASSERT_GT(insert_duration, kDelayBeforeTermination)
       << "Expected INSERT do be delayed due to operation lost";
