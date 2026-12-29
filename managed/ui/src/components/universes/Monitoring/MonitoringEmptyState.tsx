@@ -5,7 +5,6 @@ import { ApiPermissionMap } from '@app/redesign/features/rbac/ApiAndUserPermMapp
 import { RbacValidator } from '@app/redesign/features/rbac/common/RbacApiPermValidator';
 import DatabasesIcon from '@app/redesign/assets/monitoring/databases-nav.svg';
 import ClusterLoadIcon from '@app/redesign/assets/monitoring/cluster-load-nav.svg';
-import MetricsIcon from '@app/redesign/assets/monitoring/stats.svg';
 import BookIcon from '@app/redesign/assets/book_open_blue.svg';
 
 const { Box, Link, Typography } = mui;
@@ -26,16 +25,14 @@ export interface MonitoringGate {
 
 export const MonitoringEmptyStateKind = {
   DATABASES: 'databases',
-  CLUSTER_LOAD: 'clusterLoad',
-  ADVANCED_METRICS: 'advancedMetrics'
+  CLUSTER_LOAD: 'clusterLoad'
 } as const;
 export type MonitoringEmptyStateKind =
   (typeof MonitoringEmptyStateKind)[keyof typeof MonitoringEmptyStateKind];
 
 const ICONS: Record<MonitoringEmptyStateKind, FC<SVGProps<SVGSVGElement>>> = {
   [MonitoringEmptyStateKind.DATABASES]: DatabasesIcon,
-  [MonitoringEmptyStateKind.CLUSTER_LOAD]: ClusterLoadIcon,
-  [MonitoringEmptyStateKind.ADVANCED_METRICS]: MetricsIcon
+  [MonitoringEmptyStateKind.CLUSTER_LOAD]: ClusterLoadIcon
 };
 
 interface MonitoringEmptyStateProps {
@@ -52,7 +49,7 @@ export const MonitoringEmptyState: FC<MonitoringEmptyStateProps> = ({
   const { t } = useTranslation('translation', {
     keyPrefix: 'clusterDetail.monitoring.emptyState'
   });
-  // Databases needs Performance Monitoring; the others need Advanced Observability.
+  // Databases needs Performance Monitoring; Cluster Load needs Advanced Observability.
   const requirement =
     kind === MonitoringEmptyStateKind.DATABASES ? 'perfMonitoring' : 'advancedObservability';
   const Icon = ICONS[kind];

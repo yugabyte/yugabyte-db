@@ -7,6 +7,7 @@ import { YBThemeProvider, yba } from '@yugabyte-ui-library/core';
 import { PaRegistrationMode } from '@app/redesign/features/PerfAdvisor/api';
 import en from '@app/translations/en.json';
 import { MonitoringTab } from './MonitoringTab';
+import { MonitoringGate } from './MonitoringEmptyState';
 
 void i18n.use(initReactI18next).init({
   resources: { en },
@@ -35,10 +36,11 @@ const router = { push: vi.fn(), replace: vi.fn() };
 const renderTab = (
   pathname: string,
   props: {
+    showAdvancedMetrics?: boolean;
     showClusterLoad?: boolean;
     registrationMode?: PaRegistrationMode;
     isPerfAdvisorPending?: boolean;
-    advancedObservabilityGate?: { onEnable: () => void; disabled: boolean };
+    advancedObservabilityGate?: MonitoringGate;
   }
 ) =>
   render(
@@ -49,6 +51,7 @@ const renderTab = (
         timezone="UTC"
         showClassicMetrics
         showQueries
+        showAdvancedMetrics={props.showAdvancedMetrics ?? false}
         showClusterLoad={props.showClusterLoad ?? false}
         showDatabases={false}
         registrationMode={props.registrationMode}
@@ -60,82 +63,90 @@ const renderTab = (
     </YBThemeProvider>
   );
 
-const gate = () => ({ onEnable: vi.fn(), disabled: false });
-
 describe('MonitoringTab metrics', () => {
   beforeEach(() => {
     router.push.mockReset();
     router.replace.mockReset();
   });
 
-  it('offers Classic and Advanced Metrics side by side once Advanced Observability is on', () => {
+  it('shows only the Perf Advisor view when it replaces Classic', () => {
     renderTab(metricsPath('metricsNew'), {
-      showClusterLoad: true,
-      registrationMode: PaRegistrationMode.ADVANCED
+      showAdvancedMetrics: true,
+      registrationMode: PaRegistrationMode.OFF
     });
-    expect(screen.getByTestId('MonitoringTab-metrics-classic')).toBeInTheDocument();
-    expect(screen.getByTestId('MonitoringTab-metrics-advanced')).toBeInTheDocument();
-    expect(screen.getByTestId('pa-view')).toHaveAttribute('data-advanced-metrics', 'true');
+    expect(screen.getByTestId('pa-view')).toBeInTheDocument();
     expect(screen.queryByTestId('classic-view')).not.toBeInTheDocument();
+    expect(screen.queryByText('Advanced Metrics')).not.toBeInTheDocument();
     expect(router.replace).not.toHaveBeenCalled();
   });
 
-  it('keeps Classic on its own sub-tab when Advanced Metrics is available', () => {
-    renderTab(metricsPath('classic'), {
-      showClusterLoad: true,
-      registrationMode: PaRegistrationMode.ADVANCED
+  it('tells the Perf Advisor view whether it is the metrics view', () => {
+    const metrics = renderTab(metricsPath('metricsNew'), {
+      showAdvancedMetrics: true,
+      registrationMode: PaRegistrationMode.ONLINE
     });
-    expect(screen.getByTestId('classic-view')).toBeInTheDocument();
-    expect(screen.queryByTestId('pa-view')).not.toBeInTheDocument();
-    expect(router.replace).not.toHaveBeenCalled();
-  });
+    expect(screen.getByTestId('pa-view')).toHaveAttribute('data-advanced-metrics', 'true');
+    metrics.unmount();
 
-  it('tells the Perf Advisor view that Cluster Load is not the metrics view', () => {
     renderTab(`/universes/${UNIVERSE}/monitoring/clusterLoad`, {
+      showAdvancedMetrics: true,
       showClusterLoad: true,
-      registrationMode: PaRegistrationMode.ADVANCED
+      registrationMode: PaRegistrationMode.ONLINE
     });
     expect(screen.getByTestId('pa-view')).toHaveAttribute('data-advanced-metrics', 'false');
     expect(router.replace).not.toHaveBeenCalled();
   });
 
-  it('shows the Advanced Metrics empty state until Advanced Observability is on', () => {
-    renderTab(metricsPath('metricsNew'), {
-      registrationMode: PaRegistrationMode.BASIC,
-      advancedObservabilityGate: gate()
+  it('sends a Classic link to the Perf Advisor view when it replaces Classic', () => {
+    renderTab(metricsPath('classic'), {
+      showAdvancedMetrics: true,
+      registrationMode: PaRegistrationMode.BASIC
     });
-    expect(screen.getByTestId('MonitoringTab-metrics-advanced')).toBeInTheDocument();
-    expect(screen.getByTestId('MonitoringEmptyState-advancedMetrics')).toBeInTheDocument();
+    expect(screen.queryByTestId('classic-view')).not.toBeInTheDocument();
+    expect(router.replace).toHaveBeenCalledWith(metricsPath('metricsNew'));
+  });
+
+  it('shows only Classic when the Perf Advisor view is not available', () => {
+    renderTab(metricsPath('classic'), { registrationMode: PaRegistrationMode.ADVANCED });
+    expect(screen.getByTestId('classic-view')).toBeInTheDocument();
     expect(screen.queryByTestId('pa-view')).not.toBeInTheDocument();
     expect(router.replace).not.toHaveBeenCalled();
   });
 
-  it('shows the Cluster Load empty state until Advanced Observability is on', () => {
-    renderTab(`/universes/${UNIVERSE}/monitoring/clusterLoad`, {
-      advancedObservabilityGate: gate()
-    });
-    expect(screen.getByTestId('MonitoringEmptyState-clusterLoad')).toBeInTheDocument();
-    expect(router.replace).not.toHaveBeenCalled();
-  });
-
-  it('shows only Classic when Advanced Metrics can be neither shown nor enabled', () => {
-    renderTab(metricsPath('classic'), { registrationMode: PaRegistrationMode.BASIC });
-    expect(screen.getByTestId('classic-view')).toBeInTheDocument();
-    expect(screen.queryByTestId('MonitoringTab-metrics-advanced')).not.toBeInTheDocument();
-    expect(router.replace).not.toHaveBeenCalled();
-  });
-
-  it('sends an Advanced Metrics link to Classic when that view is not available', () => {
+  it('sends a Perf Advisor metrics link to Classic when that view is not available', () => {
     renderTab(metricsPath('metricsNew'), {});
     expect(screen.queryByTestId('pa-view')).not.toBeInTheDocument();
     expect(router.replace).toHaveBeenCalledWith(metricsPath('classic'));
   });
 
-  it('waits on an Advanced Metrics link while Perf Advisor state loads', () => {
-    renderTab(metricsPath('metricsNew'), { isPerfAdvisorPending: true });
-    expect(screen.queryByTestId('classic-view')).not.toBeInTheDocument();
+  it.each(['classic', 'metricsNew'])(
+    'shows neither view on %s while Perf Advisor state loads',
+    (subTab) => {
+      renderTab(metricsPath(subTab), { isPerfAdvisorPending: true });
+      expect(screen.queryByTestId('classic-view')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('pa-view')).not.toBeInTheDocument();
+      expect(screen.getByTestId('MonitoringTab-metrics')).toBeInTheDocument();
+      expect(router.replace).not.toHaveBeenCalled();
+    }
+  );
+
+  it('shows the Cluster Load empty state until Advanced Observability is on', () => {
+    renderTab(`/universes/${UNIVERSE}/monitoring/clusterLoad`, {
+      registrationMode: PaRegistrationMode.BASIC,
+      advancedObservabilityGate: { onEnable: vi.fn(), disabled: false }
+    });
+    expect(screen.getByTestId('MonitoringEmptyState-clusterLoad')).toBeInTheDocument();
     expect(screen.queryByTestId('pa-view')).not.toBeInTheDocument();
-    expect(screen.getByTestId('MonitoringTab-metrics')).toBeInTheDocument();
     expect(router.replace).not.toHaveBeenCalled();
+  });
+
+  it('never gates Advanced Metrics behind Advanced Observability', () => {
+    renderTab(metricsPath('metricsNew'), {
+      showAdvancedMetrics: true,
+      registrationMode: PaRegistrationMode.BASIC,
+      advancedObservabilityGate: { onEnable: vi.fn(), disabled: false }
+    });
+    expect(screen.getByTestId('pa-view')).toHaveAttribute('data-advanced-metrics', 'true');
+    expect(screen.queryByTestId(/^MonitoringEmptyState-/)).not.toBeInTheDocument();
   });
 });

@@ -1,7 +1,6 @@
 import { FC, ReactNode } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import { AlertVariant, mui, YBAlert, YBModal } from '@yugabyte-ui-library/core';
-import MetricsIcon from '@app/redesign/assets/monitoring/stats.svg';
 import ClusterLoadIcon from '@app/redesign/assets/monitoring/cluster-load-nav.svg';
 import DatabasesIcon from '@app/redesign/assets/monitoring/databases-nav.svg';
 import { PerfMonitoringLevel } from './perfMonitoringLevel';
@@ -18,10 +17,7 @@ export type MonitoringFeature = (typeof MonitoringFeature)[keyof typeof Monitori
 
 const CAPABILITIES: Record<MonitoringFeature, { key: string; icon: ReactNode }[]> = {
   [MonitoringFeature.PERF_MONITORING]: [{ key: 'databases', icon: <DatabasesIcon /> }],
-  [MonitoringFeature.ADVANCED_OBSERVABILITY]: [
-    { key: 'clusterLoad', icon: <ClusterLoadIcon /> },
-    { key: 'advancedMetrics', icon: <MetricsIcon /> }
-  ]
+  [MonitoringFeature.ADVANCED_OBSERVABILITY]: [{ key: 'clusterLoad', icon: <ClusterLoadIcon /> }]
 };
 
 interface EnableMonitoringFeatureModalProps {
