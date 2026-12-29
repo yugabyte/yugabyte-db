@@ -38,26 +38,27 @@ std::string HeapSnapshotToString() {
       SampleOrder::kEstimatedBytes, HeapSnapshotType::kCurrentHeap, SampleFilter::kAllSamples,
       "\n");
   if (!heap_snapshot_result.ok()) {
-    return Format("Failed to get heap snapshot: $0\n", heap_snapshot_result.status().ToString());
+    return Format("Failed to get heap snapshot: $0\n", heap_snapshot_result.status());
   }
 
   // Keep the wording consistent with the heap snapshot that the tserver logs.
   std::string output = Format(
       "Dumping all the stacks from heap snapshot. Actual heap usage (excluding "
-      "TCMalloc internals): $0\n", GetTCMallocCurrentAllocatedBytes());
+      "TCMalloc internals): $0\n",
+      GetTCMallocCurrentAllocatedBytes());
   int64_t total_estimated_bytes = 0;
   for (const auto& [stack, info] : *heap_snapshot_result) {
     const int64_t estimated_bytes = info.estimated_bytes.value_or(0);
     output += Format(
         "Estimated bytes: $0 ($1KB) , estimated count: $2, sampled bytes: $3, sampled count: $4, "
         "stack: $5\n",
-        estimated_bytes, std::to_string(estimated_bytes / 1024.0), info.estimated_count.value_or(0),
+        estimated_bytes, FixedPoint(estimated_bytes / 1024.0, 6), info.estimated_count.value_or(0),
         info.sampled_allocated_bytes, info.sampled_count, stack);
     total_estimated_bytes += estimated_bytes;
   }
   output += Format(
-      "Total estimated bytes: $0 ($1KB)\n", total_estimated_bytes,
-      std::to_string(total_estimated_bytes / 1024.0));
+      "Total estimated bytes: $0 ($1KB)\n",
+      total_estimated_bytes, FixedPoint(total_estimated_bytes / 1024.0, 6));
   return output;
 }
 
@@ -69,7 +70,7 @@ char* od_host_heap_profile() {
 }
 
 void od_host_set_heap_sample_period(uint64_t period_bytes) {
-  tcmalloc::MallocExtension::SetProfileSamplingRate(period_bytes);
+  yb::SetTCMallocSamplingPeriod(period_bytes);
 }
 
 bool od_host_release_free_memory() {
