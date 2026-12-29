@@ -2328,14 +2328,13 @@ Status Tablet::ApplyOperation(
 
   docdb::ConsensusFrontiers frontiers;
   set_op_id(skip_opid_update ? OpId() : operation.op_id(), &frontiers);
-  // Index backfill and xCluster write records at hybrid times other than the Raft hybrid time.
+  // Index backfill writes records at its read time, which is below the Raft hybrid time.
   // Compactions drop delete markers older than the smallest frontiers of other files, so it must
   // not be above the record times. The largest must be the Raft hybrid time: bootstrap uses it as
   // the last replicated one, and the Raft hybrid times of later operations must be above it.
-  auto min_ht = docdb::GetMinExternalHybridTime(write_batch);
-  min_ht.MakeAtMost(write_hybrid_time);
-  min_ht.MakeAtMost(batch_hybrid_time);
-  SetHybridTimeRange({.min = min_ht, .max = batch_hybrid_time}, frontiers);
+  SetHybridTimeRange(
+      {.min = std::min(write_hybrid_time, batch_hybrid_time), .max = batch_hybrid_time},
+      frontiers);
   auto ttl = write_batch.has_ttl() ? MonoDelta::FromNanoseconds(write_batch.ttl())
                                    : dockv::ValueControlFields::kMaxTtl;
   frontiers.Largest().set_max_value_level_ttl_expiration_time(
@@ -3671,12 +3670,8 @@ Status Tablet::WriteMissingVectorReverseMappings(const TableInfo& table_info, co
       "Unexpected key prefix of colocated table $0: $1", table_info.table_id,
       table_key_prefix.ToDebugHexString());
   docdb::ConsensusFrontiers write_frontiers;
-  set_op_id(op_id, &write_frontiers);
-  // The smallest hybrid time is set below. The largest stays unset, because the scanned rows can be
-  // newer than the operation, and a restore must filter their entries. Unset compares above all
-  // times, but any other write in the memtable replaces it. Such a write is later than the scanned
-  // rows if the clock was propagated.
-  HybridTime min_ht = table_info.hybrid_time;
+  write_frontiers.Smallest().set_op_id(op_id);
+  write_frontiers.Largest().set_op_id(op_id);
   BufferedReverseMappingWriter writer;
   size_t num_scanned = 0;
   size_t num_written = 0;
@@ -3742,8 +3737,6 @@ Status Tablet::WriteMissingVectorReverseMappings(const TableInfo& table_info, co
     if (doc_ht <= table_tombstone_time) {
       continue;
     }
-    min_ht.MakeAtMost(doc_ht.hybrid_time());
-    write_frontiers.Smallest().set_hybrid_time(min_ht);
     RETURN_NOT_OK(updater.Feed(writer, key, iter->value(), doc_ht));
     if (writer.size() >= kEntriesPerWrite) {
       write();
@@ -7591,7 +7584,7 @@ docdb::CompactionHybridTimeConstraints Tablet::CompactionHybridTimeConstraints(
     }
     auto& smallest = down_cast<docdb::ConsensusFrontier&>(*file->smallest.user_frontier);
     // See ConsensusFrontier for the record times that the frontiers cover. Files flushed before
-    // #39904 and files compacted from them can also have older backfill and xCluster records.
+    // #39904 and files compacted from them can also have older backfill records.
     result.input_min = std::min(result.input_min, smallest.hybrid_time());
     auto& largest = down_cast<docdb::ConsensusFrontier&>(*file->largest.user_frontier);
     result.input_max = std::max(result.input_max, largest.hybrid_time());

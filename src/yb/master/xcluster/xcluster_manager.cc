@@ -431,10 +431,7 @@ Status XClusterManager::StopPersisting(
   // before that TServer applied the new map, so before propagation finished, i.e., before now.
   // That clock is at most max_clock_skew_usec ahead of ours, so the op's time is at most now +
   // max_clock_skew_usec; we wait until our clock is strictly past that.  WaitUntil returns once
-  // the clock reaches its target, hence the extra microsecond.  On an xCluster target, the
-  // TServer's clock can follow the source universe's clocks (see
-  // XClusterPoller::HandleGetChangesResponse), so those must also be within max_clock_skew_usec of
-  // ours.
+  // the clock reaches its target, hence the extra microsecond.
   return ResultToStatus(WaitUntil(
       master_.clock(), master_.clock()->Now().AddMicroseconds(FLAGS_max_clock_skew_usec + 1),
       ToCoarse(deadline)));

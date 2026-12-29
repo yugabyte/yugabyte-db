@@ -59,11 +59,11 @@ const size_t kSizePerDbFilter = kSizeDbOid + HybridTime::SizeOfHybridTimeRepr;
 // DocDB implementation of RocksDB UserFrontier. Contains an op id and a hybrid time. The range from
 // the smallest to the largest frontier covers both the Raft hybrid times of the operations and the
 // hybrid times of the records they wrote. They differ when a transaction is applied (its records
-// have the commit time, the "apply intent" Raft log entry a later one), and for index backfill and
-// xCluster writes. The last two must propagate the clock that the record times come from, otherwise
-// records can be above the largest frontier, and then compactions could repack rows incorrectly and
-// a restore could keep records newer than its time. User boundary values cover only the times in
-// the keys.
+// have the commit time, the "apply intent" Raft log entry a later one), and for index backfill. The
+// backfill must propagate the clock that its read time comes from, otherwise records can be above
+// the largest frontier, and then compactions could repack rows incorrectly and a restore could keep
+// records newer than its time. xCluster writes do not follow this yet: their records can be outside
+// the range. User boundary values cover only the times in the keys.
 class ConsensusFrontier : public storage::UserFrontier {
  public:
   std::unique_ptr<UserFrontier> Clone() const override {
