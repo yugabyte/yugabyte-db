@@ -160,6 +160,8 @@ using TabletToTabletServerMap = std::unordered_map<TabletId, TabletServerId>;
 
 using TableToTabletInfos = std::unordered_map<TableId, std::vector<TabletInfoPtr>>;
 
+YB_STRONGLY_TYPED_BOOL(IsLogicalReplicationStream);
+
 YB_DEFINE_ENUM(CDCSDKStreamCreationState,
     // Stream has been initialized but no in-memory data structures or sys-catalog have been
     // modified.
@@ -1902,7 +1904,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // master deletes the replaced table right away.
   Result<PgReplicaIdentity> GetReplicaIdentityForNewTableOfStream(
       const SysCDCStreamEntryPB& stream_pb, const TableInfo& table,
-      bool is_logical_replication_stream) const EXCLUDES(mutex_);
+      IsLogicalReplicationStream is_logical_replication_stream) const EXCLUDES(mutex_);
 
   // PG table OIDs, by namespace, of the tables that are not added to the CDCSDK streams yet.
   std::unordered_map<NamespaceId, std::unordered_set<uint32_t>>

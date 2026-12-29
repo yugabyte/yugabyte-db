@@ -24,6 +24,8 @@ DECLARE_bool(cdc_enable_implicit_checkpointing;)
 namespace yb {
 namespace cdc {
 
+YB_STRONGLY_TYPED_BOOL(RestartMaster);
+
 class CDCSDKReplicaIdentityTest : public CDCSDKYsqlTest {
  public:
   Status SetUpWithParams(
@@ -39,7 +41,7 @@ class CDCSDKReplicaIdentityTest : public CDCSDKYsqlTest {
         replication_factor, num_masters, colocated, cdc_populate_safepoint_record);
   }
 
-  void TestReplacedTableUnneededBeforeNewTableIsAdded(bool restart_master);
+  void TestReplacedTableUnneededBeforeNewTableIsAdded(RestartMaster restart_master);
 
   // Waits until the stream has a replica identity for the table, and returns it.
   Result<PgReplicaIdentity> WaitForReplicaIdentityInStream(
@@ -1459,7 +1461,7 @@ TEST_F(CDCSDKReplicaIdentityTest, StreamKeepsReplicaIdentityWhenTableIsReplaced)
 // client of the slot does not read the table: the virtual WAL waits only for the tables that it
 // reads. The new table must still get the replica identity of the replaced one.
 void CDCSDKReplicaIdentityTest::TestReplacedTableUnneededBeforeNewTableIsAdded(
-    bool restart_master) {
+    RestartMaster restart_master) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_table_rewrite_for_cdcsdk_table) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_truncate_cdcsdk_table) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_consumption) = true;
@@ -1531,12 +1533,12 @@ void CDCSDKReplicaIdentityTest::TestReplacedTableUnneededBeforeNewTableIsAdded(
 
 TEST_F(CDCSDKReplicaIdentityTest, ReplacedTableUnneededBeforeNewTableIsAdded) {
   ASSERT_NO_FATAL_FAILURE(
-      TestReplacedTableUnneededBeforeNewTableIsAdded(false /* restart_master */));
+      TestReplacedTableUnneededBeforeNewTableIsAdded(RestartMaster::kFalse));
 }
 
 TEST_F(CDCSDKReplicaIdentityTest, ReplacedTableUnneededBeforeNewTableIsAddedWithMasterRestart) {
   ASSERT_NO_FATAL_FAILURE(
-      TestReplacedTableUnneededBeforeNewTableIsAdded(true /* restart_master */));
+      TestReplacedTableUnneededBeforeNewTableIsAdded(RestartMaster::kTrue));
 }
 
 // A stream drops a table that its slot does not read (it becomes unqualified), but keeps the

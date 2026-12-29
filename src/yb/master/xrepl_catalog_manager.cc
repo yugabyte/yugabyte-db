@@ -2990,19 +2990,21 @@ std::unordered_set<uint32_t> CatalogManager::GetPgTableOidsOfCDCSDKStreamTables(
 
 Result<PgReplicaIdentity> CatalogManager::GetReplicaIdentityForNewTableOfStream(
     const SysCDCStreamEntryPB& stream_pb, const TableInfo& table,
-    bool is_logical_replication_stream) const {
-  const auto oids = VERIFY_RESULT(table.GetPgTableAllOids());
-  if (is_logical_replication_stream && oids.relfilenode_oid != oids.pg_table_oid) {
-    // This table replaces another one (TRUNCATE or a table rewrite) with the same PG table OID.
-    // Return the replica identity that this stream has stored for that table.
-    for (const auto& [stream_table_id, replica_identity] : stream_pb.replica_identity_map()) {
-      const auto stream_table = GetTableInfo(stream_table_id);
-      if (!stream_table) {
-        continue;
-      }
-      const auto pg_table_oid = stream_table->GetPgTableOid();
-      if (pg_table_oid.ok() && *pg_table_oid == oids.pg_table_oid) {
-        return replica_identity;
+    IsLogicalReplicationStream is_logical_replication_stream) const {
+  if (is_logical_replication_stream) {
+    const auto oids = VERIFY_RESULT(table.GetPgTableAllOids());
+    if (oids.relfilenode_oid != oids.pg_table_oid) {
+      // This table replaces another one (TRUNCATE or a table rewrite) with the same PG table OID.
+      // Return the replica identity that this stream has stored for that table.
+      for (const auto& [stream_table_id, replica_identity] : stream_pb.replica_identity_map()) {
+        const auto stream_table = GetTableInfo(stream_table_id);
+        if (!stream_table) {
+          continue;
+        }
+        const auto pg_table_oid = stream_table->GetPgTableOid();
+        if (pg_table_oid.ok() && *pg_table_oid == oids.pg_table_oid) {
+          return replica_identity;
+        }
       }
     }
   }
@@ -3662,7 +3664,7 @@ Status CatalogManager::ProcessNewTablesForCDCSDKStreams(
         auto table = VERIFY_RESULT(FindTableById(table_id));
         const auto replica_identity =
             VERIFY_RESULT(GetReplicaIdentityForNewTableOfStream(
-                stream_lock->pb, *table, is_logical_replication));
+                stream_lock->pb, *table, IsLogicalReplicationStream(is_logical_replication)));
 
         stream_lock.mutable_data()->pb.mutable_replica_identity_map()->insert(
             {table_id, replica_identity});
