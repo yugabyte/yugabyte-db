@@ -1,39 +1,8 @@
--- Check transaction priority bounds.
-
 set log_error_verbosity = default;
 
--- Values should be in interval [0,1] (inclusive).
--- Invalid values.
-set yb_transaction_priority_upper_bound = 2;
-set yb_transaction_priority_lower_bound = -1;
-
--- Valid values.
-set yb_transaction_priority_upper_bound = 1;
-set yb_transaction_priority_lower_bound = 0;
+-- The transaction priority bounds are deprecated.
 set yb_transaction_priority_lower_bound = 0.3;
-set yb_transaction_priority_upper_bound = 0.7;
-
--- Lower bound should be less or equal to upper bound.
--- Invalid values.
-set yb_transaction_priority_upper_bound = 0.2;
-set yb_transaction_priority_lower_bound = 0.8;
-
--- Valid values.
-set yb_transaction_priority_upper_bound = 0.3;
-set yb_transaction_priority_upper_bound = 0.6;
-set yb_transaction_priority_lower_bound = 0.4;
-set yb_transaction_priority_lower_bound = 0.6;
-
--- Abort restores the GUCs in the reverse order of their first SET in the
--- transaction. Setting the upper bound first makes abort restore the lower
--- bound first, so the pair is briefly inverted.
-begin;
-set yb_transaction_priority_upper_bound = 0.7;
-set yb_transaction_priority_lower_bound = 0.1;
-set yb_transaction_priority_upper_bound = 0.2;
-rollback;
-show yb_transaction_priority_lower_bound;
-show yb_transaction_priority_upper_bound;
+reset yb_transaction_priority_lower_bound;
 
 -- Test yb_fetch_row_limit
 set yb_fetch_row_limit = 100;
@@ -168,12 +137,7 @@ reset yb_prefer_bnl;
 
 DROP FUNCTION get_plan_details;
 
--- Show transaction priority. As it is not possible to have a deterministic
--- yb_transaction_priority, we set yb_transaction_priority_lower_bound and
--- yb_transaction_priority_upper_bound to be the same, which forces
--- yb_transaction_priority to be equal to those two.
-set yb_transaction_priority_lower_bound = 0.4;
-set yb_transaction_priority_upper_bound = 0.4;
+-- Show transaction priority.
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
 INSERT INTO test_scan (i, j) values (1, 1), (2, 2), (3, 3);
 show yb_transaction_priority;
@@ -181,22 +145,6 @@ COMMIT;
 
 -- Trying to set yb_transaction_priority will be an error
 set yb_transaction_priority = 0.3; -- ERROR
-
--- High priority transaction
-set yb_transaction_priority_lower_bound = 0.4;
-set yb_transaction_priority_upper_bound = 0.4;
-BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
-SELECT i, j FROM test_scan WHERE i = 1 FOR UPDATE;
-show yb_transaction_priority;
-COMMIT;
-
--- Highest priority transaction
-set yb_transaction_priority_upper_bound = 1;
-set yb_transaction_priority_lower_bound = 1;
-BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
-SELECT i, j FROM test_scan WHERE i = 1 FOR UPDATE;
-show yb_transaction_priority;
-COMMIT;
 
 -- Showing yb_transaction_priority outside a transaction block
 show yb_transaction_priority;

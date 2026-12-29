@@ -2665,8 +2665,7 @@
 # YB: We don't report this variable to ConnMgr because:
 # - Setting this from startup packet is ignored by the check hook
 # - Setting this using SET makes the connection sticky
-# - Its show hook reports "unavailable", so ConnMgr can't replay it and
-#   replaying it would also be wrong as it would reset RNG state.
+# - Replaying it would be wrong as it would reset RNG state.
 { name => 'seed', type => 'real', context => 'PGC_USERSET', group => 'UNGROUPED',
   short_desc => 'Sets the seed for random-number generation.',
   flags => 'GUC_YB_NO_CONN_MGR_REPORT | GUC_NO_SHOW_ALL | GUC_NO_RESET | GUC_NO_RESET_ALL | GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE',
@@ -4782,7 +4781,7 @@
 },
 
 { name => 'yb_ignore_read_time_in_walsender', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
-  short_desc => 'When set, walsender will fetch the publication as of current time if it encounters any failures while reading the catalog tables as of yb_read_time',
+  short_desc => 'When set, walsender reads the publication as of the current time instead of as of yb_read_time.',
   long_desc => 'This GUC should be set carefully and only till the time the process of upgrading logical replication streams is complete (i.e till the yb_restart_time of all the streams crosses the time of upgrade completion). Moreover this GUC should be set only after ensuring that no more DDLs (including ALTER PUBLICATION) will be encountered by the walsender',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'yb_ignore_read_time_in_walsender',
@@ -5008,6 +5007,24 @@
   min => '0',
   max => 'INT_MAX',
   assign_hook => 'assign_yb_otel_log_throttle_interval_secs',
+},
+
+{ name => 'yb_parallel_fetch_row_limit', type => 'int', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
+  short_desc => 'Maximum number of rows per response in a parallel query. 0 = No limit',
+  flags => 'GUC_EXPLAIN',
+  variable => 'yb_parallel_fetch_row_limit',
+  boot_val => '1024',
+  min => '0',
+  max => 'INT_MAX',
+},
+
+{ name => 'yb_parallel_fetch_size_limit', type => 'int', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
+  short_desc => 'Maximum number of bytes per response in a parallel query. 0 = No limit',
+  flags => 'GUC_UNIT_BYTE | GUC_EXPLAIN',
+  variable => 'yb_parallel_fetch_size_limit',
+  boot_val => '0',
+  min => '0',
+  max => 'INT_MAX',
 },
 
 { name => 'yb_parallel_range_rows', type => 'int', context => 'PGC_USERSET', group => 'QUERY_TUNING_OTHER',
@@ -5687,23 +5704,21 @@
 },
 
 { name => 'yb_transaction_priority_lower_bound', type => 'real', context => 'PGC_USERSET', group => 'CLIENT_CONN_STATEMENT',
-  short_desc => 'Sets lower bound for priority used by transactions of this session',
+  short_desc => '[DEPRECATED - has no effect]. Transactions no longer have user-configurable priorities.',
   variable => 'yb_transaction_priority_lower_bound',
   boot_val => '0.0',
   min => '0.0',
   max => '1.0',
-  check_hook => 'check_transaction_priority_lower_bound',
-  assign_hook => 'YBCAssignTransactionPriorityLowerBound',
+  check_hook => 'check_yb_transaction_priority_bound',
 },
 
 { name => 'yb_transaction_priority_upper_bound', type => 'real', context => 'PGC_USERSET', group => 'CLIENT_CONN_STATEMENT',
-  short_desc => 'Sets upper bound for priority used by transactions of this session',
+  short_desc => '[DEPRECATED - has no effect]. Transactions no longer have user-configurable priorities.',
   variable => 'yb_transaction_priority_upper_bound',
   boot_val => '1.0',
   min => '0.0',
   max => '1.0',
-  check_hook => 'check_transaction_priority_upper_bound',
-  assign_hook => 'YBCAssignTransactionPriorityUpperBound',
+  check_hook => 'check_yb_transaction_priority_bound',
 },
 
 { name => 'yb_update_max_cols_size_to_compare', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',

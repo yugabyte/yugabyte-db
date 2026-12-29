@@ -1879,67 +1879,6 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
     }
   }
 
-  // The transaction priority bounds check each other on SET, but replay skips that check. A's upper
-  // bound starts at 0.5 from a startup parameter, and A then sets lower 0.1, upper 0.8, lower 0.6.
-  // B's query resets the only backend to defaults, so A's next query replays its bounds onto a
-  // backend whose upper bound is the startup 0.5 again. Lower = 0.6 is above that, and both bounds
-  // must still come back.
-  @Test
-  public void testTxnPriorityBoundsDeploy() throws Exception {
-    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
-
-    try (WireConn a = rawConnBuilder()
-             .startupParam("yb_transaction_priority_upper_bound", "0.5").connect();
-         WireConn b = rawConnBuilder().connect()) {
-      a.createPipeline()
-          .query("SET yb_transaction_priority_lower_bound = 0.1")
-          .query("SET yb_transaction_priority_upper_bound = 0.8")
-          .query("SET yb_transaction_priority_lower_bound = 0.6")
-          .run();
-
-      // B must see the reset backend, or A's next query would not have to replay its bounds.
-      b.createPipeline()
-          .query("SHOW yb_transaction_priority_upper_bound").row("1")
-          .run();
-
-      a.createPipeline()
-          .query("SHOW yb_transaction_priority_lower_bound").row("0.6")
-          .query("SHOW yb_transaction_priority_upper_bound").row("0.8")
-          .run();
-    }
-  }
-
-  // The client passes both transaction priority bounds as startup options, and its role's default
-  // upper bound is below the startup lower bound. The startup options must win, as in Postgres,
-  // instead of the lower bound failing its check against the role's upper bound (#39445).
-  @Test
-  public void testStartupTxnPriorityBoundsOverrideRoleDefault() throws Exception {
-    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
-    String role = "cm_txn_priority_role";
-    try (Connection pgConn = getConnectionBuilder()
-             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES)
-             .connect();
-         Statement pgStmt = pgConn.createStatement()) {
-      pgStmt.execute("CREATE ROLE " + role + " LOGIN");
-      pgStmt.execute("ALTER ROLE " + role + " SET yb_transaction_priority_upper_bound = 0.5");
-    }
-
-    for (ConnectionEndpoint endpoint :
-         Arrays.asList(ConnectionEndpoint.POSTGRES, ConnectionEndpoint.YSQL_CONN_MGR)) {
-      try (Connection conn = getConnectionBuilder()
-               .withConnectionEndpoint(endpoint)
-               .withUser(role)
-               .withOptions("-c yb_transaction_priority_lower_bound=0.8" +
-                            " -c yb_transaction_priority_upper_bound=0.9")
-               .connect();
-           Statement stmt = conn.createStatement()) {
-        assertSettingValues(stmt,
-            new String[] {"yb_transaction_priority_lower_bound", "0.8"},
-            new String[] {"yb_transaction_priority_upper_bound", "0.9"});
-      }
-    }
-  }
-
   // Like Postgres, a ParameterStatus is sent only when a GUC_REPORT value differs from the one the
   // client last received, including the value it received at startup.
   @Test

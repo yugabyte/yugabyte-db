@@ -25,14 +25,6 @@ struct od_client_ctl {
 
 #define OD_CLIENT_MAX_PEERLEN 128
 
-/*
- * YB: Largest client certificate (DER) that conn mgr forwards to Postgres.
- * base64 inflates it by roughly 4/3, and the encoded certificate has to share
- * Postgres' 10000 byte startup packet budget (MAX_STARTUP_PACKET_LENGTH) with
- * the user, database and GUC parameters.
- */
-#define YB_CLIENT_CERT_DER_MAX 4096
-
 struct od_client {
 	od_client_state_t state;
 	od_pool_client_type_t type;
@@ -149,6 +141,13 @@ struct od_client {
 	int yb_client_cert_der_len;
 
 	/*
+	 * YB: Set once the client was sent the reason its login failed, by
+	 * yb_check_startup_packet_size() or by forwarding the error from Postgres in
+	 * auth backend mode, so that no further error is sent for the same login.
+	 */
+	bool yb_startup_rejected;
+
+	/*
 	 * YB: The logical client info that Postgres built for this client at
 	 * authentication, kept as opaque bytes to replay on a backend at
 	 * attach. Valid only when yb_has_ycm_logical_client_info is set.
@@ -222,6 +221,7 @@ static inline void od_client_init(od_client_t *client)
 	yb_prepared_statement_init(&client->yb_unnamed_prep_stmt);
 	client->yb_client_cert_der = NULL;
 	client->yb_client_cert_der_len = 0;
+	client->yb_startup_rejected = false;
 	client->yb_ycm_client_addr[0] = '\0';
 	client->yb_ycm_client_port[0] = '\0';
 	client->yb_has_ycm_logical_client_info = false;

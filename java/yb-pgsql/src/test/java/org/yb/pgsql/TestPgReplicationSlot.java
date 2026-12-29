@@ -4951,7 +4951,11 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   @Test
   public void testWalStatusLost() throws Exception {
     Map<String, String> tserverFlags = super.getTServerFlags();
-    tserverFlags.put("cdc_intent_retention_ms", "0");
+    tserverFlags.put("cdc_intent_retention_ms", "1");
+    // cdc_intent_retention_ms must be larger than these intervals.
+    tserverFlags.put("update_min_cdc_indices_interval_secs", "0");
+    tserverFlags.put("update_min_cdc_indices_master_interval_secs", "0");
+    tserverFlags.put("cdcsdk_retention_barrier_no_revision_interval_secs", "0");
     restartClusterWithFlags(Collections.emptyMap(), tserverFlags);
 
     String slotName = "test_logical_replication_slot";
@@ -7482,7 +7486,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
     createSlot(replApi0, slotName, "test_decoding");
 
-    
+
 
     PGReplicationStream stream0 = replApi0.replicationStream()
         .logical()
@@ -8655,9 +8659,9 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   }
 
   /*
-   * Checks that the walsender recovers when the publication does not exist at the read time
-   * InitVirtualWal uses: the failed lookup must be retried at the latest read time and streaming
-   * must proceed. Both the failed lookup and the retry happen inside one START_REPLICATION command.
+   * Checks that the walsender streams when the publication does not exist at the read time
+   * InitVirtualWal uses: with yb_ignore_read_time_in_walsender set, it reads the publication as of
+   * now.
    *
    * This mimics the state the walsender is left in after a YSQL major version upgrade, but reaches
    * it through a different condition: creating the publication after the slot, rather than
@@ -8852,6 +8856,113 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     }
     /* BEGIN, RELATION, INSERT and COMMIT, as the publication change resends RELATION. */
     assertTrue(receiveMessage(stream, 4).contains(PgOutputInsertMessage.Create("2")));
+    stream.close();
+    conn.close();
+  }
+
+  private List<PgOutputMessage> receiveUntilCommitOfInsert(PGReplicationStream stream, String row)
+      throws Exception {
+    PgOutputMessage expectedInsert = PgOutputInsertMessage.Create(row);
+    List<PgOutputMessage> messages = new ArrayList<>();
+    while (true) {
+      PgOutputMessage message = PgOutputMessageDecoder.DecodeBytes(stream.read());
+      LOG.info("Row = {}", message);
+      if (message == null) {
+        continue;
+      }
+      messages.add(message);
+      if (message.messageType() == PgOutputMessageType.COMMIT &&
+          messages.contains(expectedInsert)) {
+        return messages;
+      }
+    }
+  }
+
+  private String receiveUntilError(PGReplicationStream stream) throws Exception {
+    try {
+      while (true) {
+        LOG.info("Row = {}", PgOutputMessageDecoder.DecodeBytes(stream.read()));
+      }
+    } catch (PSQLException e) {
+      LOG.info("Expected exception", e);
+      return e.getMessage();
+    }
+  }
+
+  private void setTServerFlag(String flag, String value) throws Exception {
+    for (HostAndPort tServer : miniCluster.getTabletServers().keySet()) {
+      setServerFlag(tServer, flag, value);
+    }
+  }
+
+  @Test
+  public void testAddingTableRemovedFromStreamToPublication() throws Exception {
+    final String skipFlag = "cdc_skip_unqualified_tables_for_polling";
+    final String slotName = "test_slot";
+    Map<String, String> tserverFlags = getTServerFlags();
+    tserverFlags.put("cdcsdk_tablet_not_of_interest_timeout_secs", "10");
+    tserverFlags.put("update_min_cdc_indices_interval_secs", "1");
+    tserverFlags.put("cdc_state_checkpoint_update_interval_ms", "0");
+    restartClusterWithFlags(getMasterFlags(), tserverFlags);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (id int primary key)");
+      stmt.execute("CREATE TABLE t2 (id int primary key)");
+      stmt.execute("CREATE PUBLICATION pub FOR TABLE t1");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    createSlot(conn.unwrap(PGConnection.class).getReplicationAPI(), slotName,
+        YB_OUTPUT_PLUGIN_NAME);
+    PGReplicationStream stream = openStream(conn, slotName, "pub", 0);
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO t1 VALUES (1)");
+    }
+    receiveUntilCommitOfInsert(stream, "1");
+
+    String streamId;
+    try (Statement stmt = connection.createStatement()) {
+      streamId = getSingleRow(stmt, "SELECT yb_stream_id FROM pg_replication_slots").getString(0);
+    }
+    String t2TableId = getTableUUID("t2");
+    TestUtils.waitFor(
+        () -> miniCluster.getClient().getDBStreamInfo(streamId).getTableInfoList().stream()
+            .noneMatch(table -> table.getTableId().toStringUtf8().equals(t2TableId)),
+        60000);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("ALTER PUBLICATION pub ADD TABLE t2");
+      stmt.execute("INSERT INTO t2 VALUES (101)");
+      stmt.execute("INSERT INTO t1 VALUES (2)");
+    }
+    String error = receiveUntilError(stream);
+    assertTrue(error, error.contains(skipFlag));
+    conn.close();
+
+    setTServerFlag(skipFlag, "true");
+    conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    stream = openStream(conn, slotName, "pub", 0);
+    List<PgOutputMessage> messages = receiveUntilCommitOfInsert(stream, "2");
+    assertFalse(messages.toString(), messages.contains(PgOutputInsertMessage.Create("101")));
+    PgOutputCommitMessage commit = (PgOutputCommitMessage) messages.get(messages.size() - 1);
+    stream.setFlushedLSN(stream.getLastReceiveLSN());
+    stream.forceUpdateStatus();
+    waitForRestartLSN(connection, slotName, commit.commitLSN.asLong());
+    conn.close();
+
+    setTServerFlag(skipFlag, "false");
+    conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    error = receiveUntilError(openStream(conn, slotName, "pub", 0));
+    assertTrue(error, error.contains(skipFlag));
+    conn.close();
+
+    setTServerFlag(skipFlag, "true");
+    conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    stream = openStream(conn, slotName, "pub", 0);
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO t1 VALUES (3)");
+    }
+    receiveUntilCommitOfInsert(stream, "3");
     stream.close();
     conn.close();
   }

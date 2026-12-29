@@ -9,8 +9,10 @@ import com.google.inject.Inject;
 import com.yugabyte.yw.common.pa.PerfAdvisorEndpointService;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.PerfAdvisorEndpoint;
+import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.paendpoint.PaEndpointAuth;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
 
@@ -21,7 +23,13 @@ public class PerfAdvisorEndpointHandler {
 
   public List<api.v2.models.PerfAdvisorEndpoint> list(UUID cUUID) {
     prepare(cUUID);
-    return endpointService.list(cUUID).stream().map(this::toV2).toList();
+    Map<UUID, List<Universe>> universes = endpointService.universesByEndpoint(cUUID);
+    return endpointService.list(cUUID).stream()
+        .map(
+            endpoint ->
+                PerfAdvisorEndpointMapper.INSTANCE.toV2(
+                    endpoint, universes.getOrDefault(endpoint.getUuid(), List.of())))
+        .toList();
   }
 
   public api.v2.models.PerfAdvisorEndpoint get(UUID cUUID, UUID peUUID) {
