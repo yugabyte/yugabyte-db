@@ -749,12 +749,7 @@ static bool yb_is_relay_paused(od_relay_t *relay);
  */
 static bool yb_client_idle_session_timed_out(od_client_t *client)
 {
-	/*
-	 * client->server is NULL once the client is detached. A caller's own
-	 * copy of the pointer is only refreshed on the next client event, so
-	 * after a detach it can point at a server the pool has given to another
-	 * client.
-	 */
+	/* The currently attached server; a caller's pointer can be stale. */
 	od_server_t *server = client->server;
 
 	if (client->yb_idle_session_timeout_us == 0)
