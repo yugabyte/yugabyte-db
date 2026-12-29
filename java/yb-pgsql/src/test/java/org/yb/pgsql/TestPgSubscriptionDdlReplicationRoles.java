@@ -17,6 +17,7 @@ import static org.yb.AssertionWrappers.assertFalse;
 
 import java.sql.Connection;
 import java.sql.Statement;
+import java.util.Collections;
 import java.util.List;
 
 import org.junit.Before;
@@ -24,7 +25,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
 
-/** Replicated DDL of a role that is not a superuser. */
+/** Replicated DDL of a role that is not a superuser, and what the subscriber logs of a DDL. */
 @RunWith(value = YBTestRunner.class)
 public class TestPgSubscriptionDdlReplicationRoles extends BasePgSubscriptionDdlReplicationTest {
   private static final String MANUAL = "yb_xcluster_ddl_replication.enable_manual_ddl_replication";
@@ -90,5 +91,31 @@ public class TestPgSubscriptionDdlReplicationRoles extends BasePgSubscriptionDdl
     waitForLogLine(lines, "the DDL that did not run");
     waitForCatchup();
     assertFalse("the DDL ran", subscriberHasColumn("r", "by_hand"));
+  }
+
+  /** Neither a replayed DDL nor a failing one puts its foreign-data options in the log. */
+  @Test
+  public void testForeignDataOptionsAreNotLogged() throws Exception {
+    execOnBoth("CREATE EXTENSION IF NOT EXISTS postgres_fdw");
+    createAllTablesPubSub("copy_data = false");
+    List<String> kinds = watchLogsFor("CREATE USER MAPPING \\(statement not shown");
+    List<String> options = watchLogsFor(".*not_for_the_log.*");
+
+    exec(pubConn, "CREATE SERVER sv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'localhost')");
+    exec(pubConn, "CREATE USER MAPPING FOR ddl_role SERVER sv"
+                  + " OPTIONS (user 'u', password 'not_for_the_log')");
+    waitForLogLine(kinds, "the replayed DDL");
+    waitForCatchup();
+    assertEquals("user mappings", "1", scalar(subConn, "SELECT count(*) FROM pg_user_mapping"));
+
+    kinds.clear();
+    exec(subConn, "CREATE USER MAPPING FOR CURRENT_USER SERVER sv");
+    exec(pubConn, "CREATE USER MAPPING FOR CURRENT_USER SERVER sv"
+                  + " OPTIONS (user 'u', password 'not_for_the_log')");
+    waitForLogLine(kinds, "the failing DDL");
+    exec(subConn, "DROP USER MAPPING FOR CURRENT_USER SERVER sv");
+    waitForCatchup();
+    assertEquals("user mappings", "2", scalar(subConn, "SELECT count(*) FROM pg_user_mapping"));
+    assertEquals("lines with an option", Collections.emptyList(), options);
   }
 }

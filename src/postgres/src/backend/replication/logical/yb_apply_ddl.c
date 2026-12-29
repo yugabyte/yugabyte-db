@@ -1153,6 +1153,35 @@ YbIsReplayingDdl(void)
 	return yb_replaying_ddl;
 }
 
+/*
+ * The statement as it may appear in the log.  Those that take foreign-data
+ * options can contain a password, so only their kind is logged.
+ */
+static const char *
+yb_ddl_log_text(YbReplicatedDdl *ddl, const char *query)
+{
+	char	   *tag = yb_json_string(&ddl->data->root, "command_tag");
+
+	if (query == NULL)
+		return "(unknown)";
+	switch (tag ? GetCommandTagEnum(tag) : CMDTAG_UNKNOWN)
+	{
+		case CMDTAG_ALTER_FOREIGN_DATA_WRAPPER:
+		case CMDTAG_ALTER_FOREIGN_TABLE:
+		case CMDTAG_ALTER_SERVER:
+		case CMDTAG_ALTER_USER_MAPPING:
+		case CMDTAG_CREATE_FOREIGN_DATA_WRAPPER:
+		case CMDTAG_CREATE_FOREIGN_TABLE:
+		case CMDTAG_CREATE_SERVER:
+		case CMDTAG_CREATE_USER_MAPPING:
+		case CMDTAG_IMPORT_FOREIGN_SCHEMA:
+			return psprintf("%s (statement not shown, its options can contain a password)",
+							tag);
+		default:
+			return query;
+	}
+}
+
 typedef struct YbDdlErrorContext
 {
 	YbReplicatedDdl *ddl;
@@ -1167,7 +1196,7 @@ yb_ddl_error_callback(void *arg)
 	errcontext("replaying replicated DDL (ddl_end_time " INT64_FORMAT
 			   ", query_id " INT64_FORMAT "): %s",
 			   ctx->ddl->ddl_end_time, ctx->ddl->query_id,
-			   ctx->query ? ctx->query : "(unknown)");
+			   yb_ddl_log_text(ctx->ddl, ctx->query));
 }
 
 static bool
@@ -1335,7 +1364,7 @@ YbExecuteReplicatedDdl(YbReplicatedDdl *ddl, Oid subid)
 		ereport(LOG,
 				(errmsg("logical replication skips replicated DDL already recorded in %s",
 						YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME),
-				 errdetail("%s", ctx.query ? ctx.query : "")));
+				 errdetail("%s", yb_ddl_log_text(ddl, ctx.query))));
 		return;
 	}
 
@@ -1375,11 +1404,11 @@ YbExecuteReplicatedDdl(YbReplicatedDdl *ddl, Oid subid)
 	if (ran)
 		ereport(LOG,
 				(errmsg("logical replication replayed replicated DDL"),
-				 errdetail("%s", ctx.query)));
+				 errdetail("%s", yb_ddl_log_text(ddl, ctx.query))));
 	else if (manual)
 		ereport(LOG,
 				(errmsg("logical replication did not run a replicated DDL that is marked for manual replication"),
-				 errdetail("%s", ctx.query ? ctx.query : ""),
+				 errdetail("%s", yb_ddl_log_text(ddl, ctx.query)),
 				 errhint("Make the change on the subscriber by hand if it is still missing.")));
 }
 

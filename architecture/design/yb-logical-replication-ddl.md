@@ -246,6 +246,10 @@ script creates a temporary table, stops the subscriber. The final step of an onl
 only the `role` setting, since it commits several times and a security context must not outlive a
 transaction; `DefineIndex()` restricts itself before it evaluates an expression.
 
+The subscriber logs each DDL it replays, skips or fails on. For statements with foreign-data options,
+which can contain a password, it logs only the kind of statement. The queue and `replicated_ddls`
+hold the full text, and only their owner can read them.
+
 ### Subscription membership
 
 The queue itself is added to `pg_subscription_rel` as `READY` with no copy, whatever `copy_data`
@@ -704,7 +708,8 @@ Java classes, one cluster:
 - `TestPgSubscriptionDdlReplicationFailures`: retry after a fix, `SKIP`, malformed queue rows, a
   local transaction that holds the table, a lock timeout, a deadlock, local DDL at the same time, a
   refresh before the DDL is replayed, a worker killed between and during commits.
-- `TestPgSubscriptionDdlReplicationRoles`: DDL of a role that is not a superuser, and manual DDL.
+- `TestPgSubscriptionDdlReplicationRoles`: DDL of a role that is not a superuser, manual DDL, and
+  foreign-data options in the log.
 - `TestPgSubscriptionDdlOnlineIndex`: online index builds. Local writes during one, kinds of
   indexes, a worker killed during the build and before the entry is recorded, a unique violation, a
   name that a local index holds, two subscriptions that build at once, the index left by a skipped
