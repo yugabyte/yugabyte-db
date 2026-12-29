@@ -121,7 +121,7 @@ func (fb *FullBackupContext) Write() error {
 
 	commonBackupInfo := fbc.Backup.b.GetCommonBackupInfo()
 	// Section 2: Keyspace details subSection 1
-	logrus.Debugf("Number of keyspaces: %d", len(commonBackupInfo.GetResponseList()))
+	logrus.Debugf("Number of keyspaces: %d\n", len(commonBackupInfo.GetResponseList()))
 	fb.subSection("Keyspace Details")
 	for i, v := range commonBackupInfo.GetResponseList() {
 		keyspaceLocationContext := *NewKeyspaceLocationContext()

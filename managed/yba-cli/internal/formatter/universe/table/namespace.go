@@ -64,7 +64,7 @@ func NamespaceWrite(ctx formatter.Context, tables []ybaclient.NamespaceInfoResp)
 		for _, table := range tables {
 			err := format(&NamespaceContext{n: table})
 			if err != nil {
-				logrus.Debugf("Error rendering table: %v", err)
+				logrus.Debugf("Error rendering table: %v\n", err)
 				return err
 			}
 		}

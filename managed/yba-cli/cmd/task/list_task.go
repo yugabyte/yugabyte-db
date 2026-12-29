@@ -271,7 +271,7 @@ func getTaskByUUID(
 	status, err := authAPI.GetTaskStatus(taskUUID, "List - Get Task Status")
 	if errors.Is(err, ybaAuthClient.ErrTaskNotFound) {
 		// As in v1, an unknown UUID is no match, not an error
-		logrus.Debug(err.Error())
+		logrus.Debugf("%s\n", err.Error())
 		logNoTasks("No task with UUID " + taskUUID + " found")
 		return
 	}

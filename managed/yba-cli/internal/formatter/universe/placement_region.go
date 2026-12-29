@@ -76,7 +76,7 @@ func (r *RegionContext) Write(index int) error {
 	r.PostFormat(tmpl, NewRegionContext())
 
 	// Zones Subsection
-	logrus.Debugf("Number of Zones: %d", len(r.r.GetAzList()))
+	logrus.Debugf("Number of Zones: %d\n", len(r.r.GetAzList()))
 	r.subSection("Zones")
 	for i, v := range r.r.GetAzList() {
 		zoneContext := *NewZoneContext()

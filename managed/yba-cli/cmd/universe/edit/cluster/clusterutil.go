@@ -375,7 +375,7 @@ func editUserTags(cmd *cobra.Command, userTags map[string]string) (map[string]st
 		for _, k := range strings.Split(removeUserTags, ",") {
 			if _, exists := userTags[k]; !exists {
 				logrus.Debug(
-					fmt.Sprintf("%s does not exist in user tags to remove, ignoring", k))
+					fmt.Sprintf("%s does not exist in user tags to remove, ignoring\n", k))
 			} else {
 				delete(userTags, k)
 			}

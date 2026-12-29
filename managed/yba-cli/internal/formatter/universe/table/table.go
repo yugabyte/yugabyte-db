@@ -82,7 +82,7 @@ func Write(ctx formatter.Context, tables []ybaclient.TableInfoResp) error {
 		for _, table := range tables {
 			err := format(&Context{t: table})
 			if err != nil {
-				logrus.Debugf("Error rendering table: %v", err)
+				logrus.Debugf("Error rendering table: %v\n", err)
 				return err
 			}
 		}

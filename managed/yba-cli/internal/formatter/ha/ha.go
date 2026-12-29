@@ -177,7 +177,7 @@ func Write(ctx formatter.Context, haConfig *ybaclient.HAConfigGetResp) error {
 
 				err = format(&InstanceContext{instance: instanceMap})
 				if err != nil {
-					logrus.Debugf("Error rendering instance: %v", err)
+					logrus.Debugf("Error rendering instance: %v\n", err)
 					return err
 				}
 			}

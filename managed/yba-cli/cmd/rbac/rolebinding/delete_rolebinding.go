@@ -102,7 +102,7 @@ var deleteRoleBindingCmd = &cobra.Command{
 						roleResourceDefintion,
 					)
 				} else {
-					logrus.Debug("Removing role binding with UUID: ", uuid)
+					logrus.Debugf("Removing role binding with UUID: %v\n", uuid)
 				}
 			}
 		}

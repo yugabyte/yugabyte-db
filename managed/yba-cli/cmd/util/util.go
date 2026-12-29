@@ -435,7 +435,7 @@ func IsYBVersion(v string) (bool, error) {
 
 // YAMLtoString reads yaml file and converts the data into a string
 func YAMLtoString(filePath string) string {
-	logrus.Debug("YAML File Path: ", filePath)
+	logrus.Debugf("YAML File Path: %v\n", filePath)
 	yamlContent, err := os.ReadFile(filePath)
 	if err != nil {
 		Fatal("Error reading YAML file: " + err.Error())
@@ -457,7 +457,7 @@ func YAMLtoString(filePath string) string {
 
 // StringToYAMLFile converts a string to a yaml file
 func StringToYAMLFile(contentString string, filePath string, perms fs.FileMode) (bool, error) {
-	logrus.Debug("YAML File Path: ", filePath)
+	logrus.Debugf("YAML File Path: %v\n", filePath)
 
 	var data yaml.MapSlice
 

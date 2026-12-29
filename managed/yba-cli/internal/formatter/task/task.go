@@ -69,7 +69,7 @@ func Write(ctx formatter.Context, tasks []ybaclient.CustomerTaskData) error {
 		for _, task := range tasks {
 			err := format(&Context{t: task})
 			if err != nil {
-				logrus.Debugf("Error rendering task: %v", err)
+				logrus.Debugf("Error rendering task: %v\n", err)
 				return err
 			}
 		}

@@ -225,7 +225,7 @@ func (c *ClusterContext) Write(index int) error {
 		cloud = cloudList[0]
 	}
 
-	logrus.Debugf("Number of Regions: %d", len(cloud.GetRegionList()))
+	logrus.Debugf("Number of Regions: %d\n", len(cloud.GetRegionList()))
 	c.subSection("Regions")
 	for i, v := range cloud.GetRegionList() {
 		regionContext := NewRegionContext()

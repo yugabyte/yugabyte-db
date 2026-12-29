@@ -190,7 +190,7 @@ func (feit *FullEITContext) Write() error {
 	}
 
 	// Associated universes subSection
-	logrus.Debugf("Number of Associated Universes: %d", len(feit.eit.GetUniverseDetails()))
+	logrus.Debugf("Number of Associated Universes: %d\n", len(feit.eit.GetUniverseDetails()))
 	if len(feit.eit.GetUniverseDetails()) > 0 {
 		feit.subSection("Associated Universes")
 		for i, v := range feit.eit.GetUniverseDetails() {

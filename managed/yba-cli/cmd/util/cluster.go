@@ -23,6 +23,6 @@ func FindClusterByType(
 			return cluster, idx
 		}
 	}
-	logrus.Debug("No cluster found with type: ", clusterType)
+	logrus.Debugf("No cluster found with type: %v\n", clusterType)
 	return ybaclient.Cluster{}, -1
 }

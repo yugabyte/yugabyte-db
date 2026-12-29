@@ -81,7 +81,7 @@ func Write(ctx formatter.Context, restores []ybaclient.RestoreResp) error {
 		for _, restore := range restores {
 			err := format(&Context{r: restore})
 			if err != nil {
-				logrus.Debugf("Error rendering restore: %v", err)
+				logrus.Debugf("Error rendering restore: %v\n", err)
 				return err
 			}
 		}

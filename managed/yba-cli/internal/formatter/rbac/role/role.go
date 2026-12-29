@@ -68,7 +68,7 @@ func Write(ctx formatter.Context, roles []ybaclient.Role) error {
 		for _, role := range roles {
 			err := format(&Context{r: role})
 			if err != nil {
-				logrus.Debugf("Error rendering role: %v", err)
+				logrus.Debugf("Error rendering role: %v\n", err)
 				return err
 			}
 		}

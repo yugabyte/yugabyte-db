@@ -69,7 +69,7 @@ func WriteCollectors(
 	render := func(format func(subContext formatter.SubContext) error) error {
 		for _, collector := range collectors {
 			if err := format(&CollectorContext{c: collector}); err != nil {
-				logrus.Debugf("Error rendering Perf Advisor collector: %v", err)
+				logrus.Debugf("Error rendering Perf Advisor collector: %v\n", err)
 				return err
 			}
 		}

@@ -64,7 +64,7 @@ func Write(ctx formatter.Context, ears []util.KMSConfig) error {
 		for _, ear := range ears {
 			err := format(&Context{ear: ear})
 			if err != nil {
-				logrus.Debugf("Error rendering ear config: %v", err)
+				logrus.Debugf("Error rendering ear config: %v\n", err)
 				return err
 			}
 		}

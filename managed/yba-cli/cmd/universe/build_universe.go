@@ -496,7 +496,7 @@ func buildClusters(
 	}
 	var k8sUniverseOverrides string
 	if len(k8sUniverseOverridesFilePath) > 0 {
-		logrus.Debug("Reading Helm Universe Overrides")
+		logrus.Debug("Reading Helm Universe Overrides\n")
 		k8sUniverseOverrides = util.YAMLtoString(k8sUniverseOverridesFilePath)
 	}
 
@@ -519,7 +519,7 @@ func buildClusters(
 	for _, k := range k8sAZOverridesFilePaths {
 		var k8sAZOverrides string
 		if len(k) > 0 {
-			logrus.Debug("Reading Helm AZ Overrides")
+			logrus.Debug("Reading Helm AZ Overrides\n")
 			k8sAZOverrides = util.YAMLtoString(k)
 		}
 		regionIndex := strings.Index(k8sAZOverrides, "\n")
@@ -548,7 +548,7 @@ func buildClusters(
 	} else {
 		masterGflagsMap := v1.GetStringMapString("master-gflags")
 		if len(masterGflagsMap) != 0 {
-			logrus.Debugf("Master GFlags from config file: %v", masterGflagsMap)
+			logrus.Debugf("Master GFlags from config file: %v\n", masterGflagsMap)
 			masterGFlags = masterGflagsMap
 		}
 	}
@@ -579,7 +579,7 @@ func buildClusters(
 		tserverGflags := v1.GetStringMap("tserver-gflags")
 		if len(tserverGflags) != 0 {
 			tserverGflagsMapOfMaps = universeutil.ProcessTServerGFlagsFromConfig(tserverGflags)
-			logrus.Debugf("TServer GFlags from config file: %v", tserverGflagsMapOfMaps)
+			logrus.Debugf("TServer GFlags from config file: %v\n", tserverGflagsMapOfMaps)
 		}
 	}
 

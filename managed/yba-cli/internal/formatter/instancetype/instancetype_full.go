@@ -89,7 +89,7 @@ func (fiT *FullInstanceTypesContext) Write() error {
 	instanceTypeDetails := fiT.iT.GetInstanceTypeDetails()
 
 	if len(instanceTypeDetails.GetVolumeDetailsList()) != 0 {
-		logrus.Debugf("Number of Volumes: %d", len(instanceTypeDetails.GetVolumeDetailsList()))
+		logrus.Debugf("Number of Volumes: %d\n", len(instanceTypeDetails.GetVolumeDetailsList()))
 		fiT.subSection("Volumes")
 		for i, v := range instanceTypeDetails.GetVolumeDetailsList() {
 			volumeContext := *NewVolumeContext()

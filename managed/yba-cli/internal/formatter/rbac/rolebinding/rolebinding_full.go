@@ -144,7 +144,7 @@ func (fr *FullRoleBindingContext) Write() error {
 
 	// Resource Group section
 	resourceGroups := fr.r.GetResourceGroup()
-	logrus.Debugf("Number of Resource Groups: %d", len(resourceGroups.GetResourceDefinitionSet()))
+	logrus.Debugf("Number of Resource Groups: %d\n", len(resourceGroups.GetResourceDefinitionSet()))
 	fr.subSection("Resource Groups")
 	for i, v := range resourceGroups.GetResourceDefinitionSet() {
 		resourceGroupContext := *NewResourceGroupContext()

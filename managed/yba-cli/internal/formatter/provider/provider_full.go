@@ -253,7 +253,7 @@ func (fp *FullProviderContext) Write() error {
 	}
 
 	// Regions subSection
-	logrus.Debugf("Number of Regions: %d", len(fp.p.GetRegions()))
+	logrus.Debugf("Number of Regions: %d\n", len(fp.p.GetRegions()))
 	fp.subSection("Regions")
 	for i, v := range fp.p.GetRegions() {
 		regionContext := *NewRegionContext()
@@ -265,7 +265,7 @@ func (fp *FullProviderContext) Write() error {
 
 	// ImageBundle subSection
 	if len(fp.p.GetImageBundles()) > 0 {
-		logrus.Debugf("Number of Linux Versions: %d", len(fp.p.GetImageBundles()))
+		logrus.Debugf("Number of Linux Versions: %d\n", len(fp.p.GetImageBundles()))
 		fp.subSection("Linux Version Catalog")
 		for i, v := range fp.p.GetImageBundles() {
 			imageBundleContext := *NewImageBundleContext()

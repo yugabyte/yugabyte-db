@@ -67,7 +67,7 @@ func Write(ctx formatter.Context, keys []Key) error {
 		for _, key := range keys {
 			err := format(&Context{k: key})
 			if err != nil {
-				logrus.Debugf("Error rendering key: %v", err)
+				logrus.Debugf("Error rendering key: %v\n", err)
 				return err
 			}
 		}

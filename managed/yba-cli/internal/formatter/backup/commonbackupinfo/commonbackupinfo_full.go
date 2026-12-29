@@ -98,7 +98,7 @@ func (fcb *FullCommonBackupInfoContext) Write(index int) error {
 	fcb.Output.Write([]byte("\n"))
 
 	// Section 2: Keyspace details subSection 1
-	logrus.Debugf("Number of keyspaces: %d", len(fcbc.CommonBackupInfo.c.GetResponseList()))
+	logrus.Debugf("Number of keyspaces: %d\n", len(fcbc.CommonBackupInfo.c.GetResponseList()))
 	fcb.subSection("Keyspace Details")
 	for i, v := range fcbc.CommonBackupInfo.c.GetResponseList() {
 		keyspaceLocationContext := *backup.NewKeyspaceLocationContext()

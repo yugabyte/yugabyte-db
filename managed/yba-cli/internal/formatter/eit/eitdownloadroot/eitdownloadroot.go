@@ -62,7 +62,7 @@ func Write(ctx formatter.Context, eitDownloadRoots []map[string]interface{}) err
 		for _, eitDownloadRoot := range eitDownloadRoots {
 			err := format(&Context{eitDownloadRoot: eitDownloadRoot})
 			if err != nil {
-				logrus.Debugf("Error rendering eit config: %v", err)
+				logrus.Debugf("Error rendering eit config: %v\n", err)
 				return err
 			}
 		}

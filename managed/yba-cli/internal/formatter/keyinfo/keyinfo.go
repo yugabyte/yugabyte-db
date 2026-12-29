@@ -70,7 +70,7 @@ func Write(ctx formatter.Context, keyInfos []ybaclient.ConfKeyInfo) error {
 		for _, keyInfo := range keyInfos {
 			err := format(&Context{ki: keyInfo})
 			if err != nil {
-				logrus.Debugf("Error rendering key info: %v", err)
+				logrus.Debugf("Error rendering key info: %v\n", err)
 				return err
 			}
 		}

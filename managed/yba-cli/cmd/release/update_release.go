@@ -75,7 +75,7 @@ var updateReleaseCmd = &cobra.Command{
 					state,
 				))
 			}
-			logrus.Debug("Updating state")
+			logrus.Debug("Updating state\n")
 			requestedRelease.SetState(state)
 		}
 
@@ -84,7 +84,7 @@ var updateReleaseCmd = &cobra.Command{
 			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(tag) {
-			logrus.Debug("Updating tag")
+			logrus.Debug("Updating tag\n")
 			requestedRelease.SetReleaseTag(tag)
 		}
 
@@ -99,7 +99,7 @@ var updateReleaseCmd = &cobra.Command{
 					dateMsecs,
 				))
 			}
-			logrus.Debug("Updating date-msecs")
+			logrus.Debug("Updating date-msecs\n")
 			requestedRelease.SetReleaseDateMsecs(dateMsecs)
 		}
 
@@ -108,7 +108,7 @@ var updateReleaseCmd = &cobra.Command{
 			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(notes) {
-			logrus.Debug("Updating notes")
+			logrus.Debug("Updating notes\n")
 			requestedRelease.SetReleaseNotes(notes)
 		}
 

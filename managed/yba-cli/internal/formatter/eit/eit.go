@@ -70,7 +70,7 @@ func Write(ctx formatter.Context, eits []ybaclient.CertificateInfoExt) error {
 		for _, eit := range eits {
 			err := format(&Context{eit: eit})
 			if err != nil {
-				logrus.Debugf("Error rendering eit config: %v", err)
+				logrus.Debugf("Error rendering eit config: %v\n", err)
 				return err
 			}
 		}

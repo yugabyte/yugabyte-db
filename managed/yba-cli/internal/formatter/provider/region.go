@@ -228,7 +228,7 @@ func (r *RegionContext) Write(providerCode string, index int) error {
 	}
 
 	// Zones Subsection
-	logrus.Debugf("Number of Zones: %d", len(r.r.GetZones()))
+	logrus.Debugf("Number of Zones: %d\n", len(r.r.GetZones()))
 	r.subSection("Zones")
 	for i, v := range r.r.GetZones() {
 		zoneContext := *NewZoneContext()

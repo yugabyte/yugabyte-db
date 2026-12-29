@@ -103,7 +103,7 @@ func (fr *FullRoleContext) Write() error {
 	permissionDetails := fr.r.GetPermissionDetails()
 	permissionsPrereqLen := len(permissionDetails.GetPermissionList())
 	if permissionsPrereqLen > 0 {
-		logrus.Debugf("Number of permissions: %d", permissionsPrereqLen)
+		logrus.Debugf("Number of permissions: %d\n", permissionsPrereqLen)
 		fr.subSection("Permissions")
 		for i, v := range permissionDetails.GetPermissionList() {
 			permissionContext := *permissioninfo.NewPermissionContext()

@@ -391,7 +391,7 @@ func buildUniverseLogsParams(
 	)
 
 	// Server-side SupportBundleScriptParamResolver injects regex patterns at execution time.
-	logrus.Debug("UniverseLogs regex patterns will be resolved from runtime config on the server")
+	logrus.Debug("UniverseLogs regex patterns will be resolved from runtime config on the server\n")
 	return params, nil
 }
 
@@ -539,7 +539,7 @@ func buildYbcLogsParams(
 		"--remote_tar_path", remoteTarPath,
 	)
 	// Server-side SupportBundleScriptParamResolver injects --regex-b64 at execution time.
-	logrus.Debug("YbcLogs regex pattern will be resolved from runtime config on the server")
+	logrus.Debug("YbcLogs regex pattern will be resolved from runtime config on the server\n")
 	return params, nil
 }
 
@@ -592,7 +592,7 @@ func buildFileListParams(
 	for _, file := range files {
 		params = append(params, fileFlag, file)
 	}
-	logrus.Debugf("%s %s will be resolved on the server", componentName, dirFlag)
+	logrus.Debugf("%s %s will be resolved on the server\n", componentName, dirFlag)
 	return params, nil
 }
 func buildCoreFilesParams(

@@ -122,7 +122,7 @@ var updateXClusterCmd = &cobra.Command{
 				}
 			}
 			// In case add is empty, this list is sent for xCluster
-			logrus.Debug("Removing tables from XCluster")
+			logrus.Debug("Removing tables from XCluster\n")
 			req.SetTables(formTableUUIDs)
 		} else {
 			formTableUUIDs = xClusterTables
@@ -141,7 +141,7 @@ var updateXClusterCmd = &cobra.Command{
 			addTableUUIDs = strings.Split(addTableUUIDsString, ",")
 			formTableUUIDs = append(formTableUUIDs, addTableUUIDs...)
 
-			logrus.Debug("Adding tables to XCluster")
+			logrus.Debug("Adding tables to XCluster\n")
 			req.SetTables(formTableUUIDs)
 
 			if !skipBootstrap {

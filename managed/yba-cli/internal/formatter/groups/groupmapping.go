@@ -61,7 +61,7 @@ func Write(
 	render := func(format func(subContext formatter.SubContext) error) error {
 		for _, groupMapping := range providers {
 			if err := format(&Context{gm: groupMapping, roleNameMap: roleNamesMap}); err != nil {
-				logrus.Debugf("Error rendering group mapping: %v", err)
+				logrus.Debugf("Error rendering group mapping: %v\n", err)
 				return err
 			}
 		}

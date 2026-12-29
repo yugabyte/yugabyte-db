@@ -71,7 +71,7 @@ func Write(ctx formatter.Context, roleBindings []ybaclient.RoleBinding) error {
 		for _, roleBinding := range roleBindings {
 			err := format(&Context{r: roleBinding})
 			if err != nil {
-				logrus.Debugf("Error rendering roleBinding: %v", err)
+				logrus.Debugf("Error rendering roleBinding: %v\n", err)
 				return err
 			}
 		}

@@ -74,7 +74,7 @@ func Write(ctx formatter.Context, commonBackupInfos []ybaclient.CommonBackupInfo
 		for _, commonBackupInfo := range commonBackupInfos {
 			err := format(&Context{c: commonBackupInfo})
 			if err != nil {
-				logrus.Debugf("Error rendering common backup info: %v", err)
+				logrus.Debugf("Error rendering common backup info: %v\n", err)
 				return err
 			}
 		}

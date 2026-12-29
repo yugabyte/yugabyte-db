@@ -41,7 +41,7 @@ var createSelfSignedEITCmd = &cobra.Command{
 			util.Fatal("Missing root certificate file path")
 		}
 
-		logrus.Debug("Reading contents from root certificate file: ", rootCertFilePath)
+		logrus.Debugf("Reading contents from root certificate file: %v\n", rootCertFilePath)
 		rootCertContent, err := util.ReadFileToString(rootCertFilePath)
 		if err != nil {
 			util.FatalErr(err)
@@ -56,7 +56,7 @@ var createSelfSignedEITCmd = &cobra.Command{
 			util.Fatal("Missing key file path")
 		}
 
-		logrus.Debug("Reading contents from key file: ", keyFilePath)
+		logrus.Debugf("Reading contents from key file: %v\n", keyFilePath)
 		keyContent, err := util.ReadFileToString(keyFilePath)
 		if err != nil {
 			util.FatalErr(err)

@@ -73,7 +73,7 @@ func Write(ctx formatter.Context, nodes []ybaclient.NodeInstance) error {
 		for _, node := range nodes {
 			err := format(&Context{n: node})
 			if err != nil {
-				logrus.Debugf("Error rendering node: %v", err)
+				logrus.Debugf("Error rendering node: %v\n", err)
 				return err
 			}
 		}

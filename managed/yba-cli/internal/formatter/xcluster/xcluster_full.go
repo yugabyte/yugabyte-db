@@ -129,7 +129,7 @@ func (fx *FullXClusterContext) Write() error {
 	fx.Output.Write([]byte("\n"))
 
 	// TableDetailss subSection
-	logrus.Debugf("Number of Tables: %d", len(fx.x.GetTableDetails()))
+	logrus.Debugf("Number of Tables: %d\n", len(fx.x.GetTableDetails()))
 	fx.subSection("Tables")
 	for i, v := range fx.x.GetTableDetails() {
 		tableDetailsContext := *NewTableDetailContext()
@@ -140,7 +140,7 @@ func (fx *FullXClusterContext) Write() error {
 	}
 
 	// PITR Configurations
-	logrus.Debugf("Number of PITR Configs: %d", len(fx.x.GetPitrConfigs()))
+	logrus.Debugf("Number of PITR Configs: %d\n", len(fx.x.GetPitrConfigs()))
 	if len(fx.x.GetPitrConfigs()) > 0 {
 		fx.subSection("PITR Configurations")
 		for i, v := range fx.x.GetPitrConfigs() {
@@ -153,7 +153,7 @@ func (fx *FullXClusterContext) Write() error {
 	}
 
 	// Namespace Configurations
-	logrus.Debugf("Number of Namespace Configs: %d", len(fx.x.GetNamespaceDetails()))
+	logrus.Debugf("Number of Namespace Configs: %d\n", len(fx.x.GetNamespaceDetails()))
 	if len(fx.x.GetNamespaceDetails()) > 0 {
 		fx.subSection("Namespace Configurations")
 		for i, v := range fx.x.GetNamespaceDetails() {

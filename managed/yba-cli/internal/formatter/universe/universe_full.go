@@ -233,7 +233,7 @@ func (fu *FullUniverseContext) Write() error {
 
 	// Clusters subSection
 
-	logrus.Debugf("Number of Clusters: %d", len(details.GetClusters()))
+	logrus.Debugf("Number of Clusters: %d\n", len(details.GetClusters()))
 	fu.subSection("Clusters")
 	for i, v := range details.GetClusters() {
 		clusterContext := *NewClusterContext()

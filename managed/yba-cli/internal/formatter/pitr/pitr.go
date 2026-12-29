@@ -81,7 +81,7 @@ func Write(ctx formatter.Context, pitrs []ybaclient.PitrConfig) error {
 		for _, pitr := range pitrs {
 			err := format(&Context{p: pitr})
 			if err != nil {
-				logrus.Debugf("Error rendering pitr: %v", err)
+				logrus.Debugf("Error rendering pitr: %v\n", err)
 				return err
 			}
 		}

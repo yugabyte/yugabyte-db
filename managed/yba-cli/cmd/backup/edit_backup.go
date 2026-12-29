@@ -48,7 +48,7 @@ var editBackupCmd = &cobra.Command{
 		requestBody := ybaclient.EditBackupParams{}
 
 		if cmd.Flags().Changed("time-before-delete-in-ms") {
-			logrus.Debugf("Updating time-before-delete-in-ms")
+			logrus.Debugf("Updating time-before-delete-in-ms\n")
 			timeBeforeDeleteFromPresentInMillis, err := cmd.Flags().
 				GetInt64("time-before-delete-in-ms")
 			if err != nil {

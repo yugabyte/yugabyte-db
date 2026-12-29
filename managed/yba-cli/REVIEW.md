@@ -215,8 +215,9 @@ the release notes does not make a change safe.
   `MarkFlagRequired`. A flag that is required only in some cases is `[Optional]` and names the
   case in green: `formatter.Colorize("Required when <case>", formatter.GreenColor)`. Flags that
   must be given together use `MarkFlagsRequiredTogether`.
-- **Messages end with `\n`.** Every `logrus.Info` message ends with a newline, or the next output
-  or shell prompt runs onto the same line; `util.Fatal` adds it for you. Errors are red
+- **Messages end with `\n`.** Every `logrus` message (`Info`, `Warn`, `Error`, `Debug`) ends with
+  a newline, or the next output or shell prompt runs onto the same line; `util.Fatal` adds it.
+  `Infoln` and the other `ln` forms do not add one. Errors are red
   (`formatter.RedColor`); the object name in a success message is green
   (`formatter.GreenColor`).
 - **Output goes through `internal/formatter`.** `list`, `describe` and the result of a create or

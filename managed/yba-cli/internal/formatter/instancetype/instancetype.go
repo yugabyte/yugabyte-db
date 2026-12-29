@@ -71,7 +71,7 @@ func Write(ctx formatter.Context, instanceTypes []ybaclient.InstanceTypeResp) er
 		for _, instanceType := range instanceTypes {
 			err := format(&Context{iT: instanceType})
 			if err != nil {
-				logrus.Debugf("Error rendering instanceType: %v", err)
+				logrus.Debugf("Error rendering instanceType: %v\n", err)
 				return err
 			}
 		}

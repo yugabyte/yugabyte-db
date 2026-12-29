@@ -211,7 +211,7 @@ var certEncryptionInTransitCmd = &cobra.Command{
 			rotateSelfSignedClientCert = false
 		}
 		if rotateSelfSignedClientCert {
-			logrus.Debug("Rotating self-signed client certificate")
+			logrus.Debug("Rotating self-signed client certificate\n")
 		}
 		requestBody.SetSelfSignedClientCertRotate(rotateSelfSignedClientCert)
 
@@ -223,7 +223,7 @@ var certEncryptionInTransitCmd = &cobra.Command{
 			rotateSelfSignedServerCert = false
 		}
 		if rotateSelfSignedServerCert {
-			logrus.Debug("Rotating self-signed server certificate")
+			logrus.Debug("Rotating self-signed server certificate\n")
 		}
 		requestBody.SetSelfSignedServerCertRotate(rotateSelfSignedServerCert)
 

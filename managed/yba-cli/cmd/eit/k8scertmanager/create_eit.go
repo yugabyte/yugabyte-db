@@ -41,7 +41,7 @@ var createK8sCertManagerEITCmd = &cobra.Command{
 			util.Fatal("Missing root certificate file path")
 		}
 
-		logrus.Debug("Reading contents from root certificate file: ", rootCertFilePath)
+		logrus.Debugf("Reading contents from root certificate file: %v\n", rootCertFilePath)
 		rootCertContent, err := util.ReadFileToString(rootCertFilePath)
 		if err != nil {
 			util.FatalErr(err)

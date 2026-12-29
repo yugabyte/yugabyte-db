@@ -87,7 +87,7 @@ func (fr *FullRestoreContext) Write() error {
 	fr.Output.Write([]byte("\n"))
 
 	// Section 2: Keyspace details subSection 1
-	logrus.Debugf("Number of keyspaces: %d", len(frc.Restore.r.GetRestoreKeyspaceList()))
+	logrus.Debugf("Number of keyspaces: %d\n", len(frc.Restore.r.GetRestoreKeyspaceList()))
 	if len(frc.Restore.r.GetRestoreKeyspaceList()) > 0 {
 		fr.subSection("Keyspace Details")
 		for i, v := range frc.Restore.r.GetRestoreKeyspaceList() {

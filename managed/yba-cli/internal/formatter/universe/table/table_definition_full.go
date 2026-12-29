@@ -95,7 +95,7 @@ func (ft *FullDefinitionContext) Write() error {
 
 	details := ft.t.GetTableDetails()
 	// Columns subSection
-	logrus.Debugf("Number of Columns: %d", len(details.GetColumns()))
+	logrus.Debugf("Number of Columns: %d\n", len(details.GetColumns()))
 	ft.subSection("Columns")
 	for i, v := range details.GetColumns() {
 		columnContext := *NewColumnContext()

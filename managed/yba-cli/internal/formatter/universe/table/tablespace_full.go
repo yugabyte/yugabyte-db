@@ -69,7 +69,7 @@ func (ft *FullTablespaceContext) Write() error {
 	ft.Output.Write([]byte("\n"))
 
 	// placement blocks
-	logrus.Debugf("Number of Placement Blocks: %d", len(ft.t.GetPlacementBlocks()))
+	logrus.Debugf("Number of Placement Blocks: %d\n", len(ft.t.GetPlacementBlocks()))
 	ft.subSection("Placement Blocks")
 	for i, v := range ft.t.GetPlacementBlocks() {
 		placementBlockContext := *NewPlacementBlockContext()

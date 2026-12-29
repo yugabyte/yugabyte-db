@@ -78,7 +78,7 @@ func Write(ctx formatter.Context, maintenanceWindows []ybaclient.MaintenanceWind
 		for _, maintenanceWindow := range maintenanceWindows {
 			err := format(&Context{mw: maintenanceWindow})
 			if err != nil {
-				logrus.Debugf("Error rendering maintenanceWindow: %v", err)
+				logrus.Debugf("Error rendering maintenanceWindow: %v\n", err)
 				return err
 			}
 		}

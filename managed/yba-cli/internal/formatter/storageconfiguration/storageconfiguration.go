@@ -75,7 +75,7 @@ func Write(ctx formatter.Context, storageConfigs []ybaclient.CustomerConfigUI) e
 		for _, storageConfig := range storageConfigs {
 			err := format(&Context{s: storageConfig})
 			if err != nil {
-				logrus.Debugf("Error rendering storage configuration: %v", err)
+				logrus.Debugf("Error rendering storage configuration: %v\n", err)
 				return err
 			}
 		}

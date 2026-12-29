@@ -101,7 +101,7 @@ var updateConfigurationAlertCmd = &cobra.Command{
 			}
 		}
 		if len(addThresholdString) > 0 {
-			logrus.Debug("Adding alert policy thresholds")
+			logrus.Debug("Adding alert policy thresholds\n")
 			addThresholds := buildThresholdObjectFromString(addThresholdString, "add")
 			for thresholdKey, thresholdValue := range addThresholds {
 				threshold[thresholdKey] = thresholdValue

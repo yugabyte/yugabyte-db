@@ -68,7 +68,7 @@ func (fs *FullScopeContext) Write() error {
 
 	if len(fs.s.GetConfigEntries()) != 0 {
 		// configEntries subSection
-		logrus.Debugf("Number of Config Entries: %d", len(fs.s.GetConfigEntries()))
+		logrus.Debugf("Number of Config Entries: %d\n", len(fs.s.GetConfigEntries()))
 		fs.subSection("Configuration Entries")
 		for i, v := range fs.s.GetConfigEntries() {
 			configEntryContext := *NewConfigEntryContext()

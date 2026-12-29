@@ -105,7 +105,7 @@ func (fr *FullReleaseContext) Write() error {
 	fr.Output.Write([]byte("\n"))
 
 	// Artifacts subSection
-	logrus.Debugf("Number of Artifacts: %d", len(fr.r.GetArtifacts()))
+	logrus.Debugf("Number of Artifacts: %d\n", len(fr.r.GetArtifacts()))
 	fr.subSection("Artifacts")
 	for i, v := range fr.r.GetArtifacts() {
 		artifactContext := *NewArtifactContext()
@@ -118,7 +118,7 @@ func (fr *FullReleaseContext) Write() error {
 	// Universes
 	noOfUniverses := len(fr.r.GetUniverses())
 	if noOfUniverses > 0 {
-		logrus.Debugf("Number of Universes: %d", noOfUniverses)
+		logrus.Debugf("Number of Universes: %d\n", noOfUniverses)
 		fr.subSection("Universes")
 		for i, v := range fr.r.GetUniverses() {
 			universeContext := *NewUniverseContext()

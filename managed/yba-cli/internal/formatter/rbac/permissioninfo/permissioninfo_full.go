@@ -88,7 +88,7 @@ func (fp *FullPermissionInfoContext) Write() error {
 	// Permission subSection
 	permissionsPrereqLen := len(fp.p.GetPrerequisitePermissions())
 	if permissionsPrereqLen > 0 {
-		logrus.Debugf("Number of prerequisite permissions: %d", permissionsPrereqLen)
+		logrus.Debugf("Number of prerequisite permissions: %d\n", permissionsPrereqLen)
 		fp.subSection("Prerequisite Permissions")
 		for i, v := range fp.p.GetPrerequisitePermissions() {
 			permissionContext := *NewPermissionContext()

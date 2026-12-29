@@ -168,7 +168,7 @@ func ProcessGFlagsJSONString(jsonData string, serverType string) map[string]stri
 	if err := json.Unmarshal([]byte(jsonData), &singleMap); err != nil {
 		util.Fatal(fmt.Sprintf("Error parsing JSON: %v", err))
 	}
-	logrus.Debug(serverType+" GFlags from JSON string: ", singleMap)
+	logrus.Debugf("%s GFlags from JSON string: %v\n", serverType, singleMap)
 	return singleMap
 }
 
@@ -179,19 +179,19 @@ func ProcessGFlagsYAMLString(yamlData string, serverType string) map[string]stri
 	if err := yaml.Unmarshal([]byte(yamlData), &singleMap); err != nil {
 		util.Fatal(fmt.Sprintf("Error parsing YAML: %v", err))
 	}
-	logrus.Debug(serverType+" GFlags from YAML string: ", singleMap)
+	logrus.Debugf("%s GFlags from YAML string: %v\n", serverType, singleMap)
 	return singleMap
 }
 
 // ProcessTServerGFlagsFromString takes in a string and returns it as a map
 func ProcessTServerGFlagsFromString(input string, data interface{}) error {
 	if err := json.Unmarshal([]byte(input), data); err == nil {
-		logrus.Debug("Tserver GFlags from JSON string: ", data)
+		logrus.Debugf("Tserver GFlags from JSON string: %v\n", data)
 		return nil
 	}
 
 	if err := yaml.Unmarshal([]byte(input), data); err == nil {
-		logrus.Debug("Tserver GFlags from YAML string: ", data)
+		logrus.Debugf("Tserver GFlags from YAML string: %v\n", data)
 		return nil
 	}
 
