@@ -297,6 +297,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           TaskType.SoftwareKubernetesUpgrade,
           TaskType.SoftwareKubernetesUpgradeYB,
           TaskType.EditKubernetesUniverse,
+          TaskType.MigrateKubernetesNamingStyle,
           TaskType.RestartUniverseKubernetesUpgrade,
           TaskType.CertsRotateKubernetesUpgrade,
           TaskType.GFlagsUpgrade,

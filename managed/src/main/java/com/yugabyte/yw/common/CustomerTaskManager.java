@@ -52,6 +52,7 @@ import com.yugabyte.yw.forms.KubernetesGFlagsUpgradeParams;
 import com.yugabyte.yw.forms.KubernetesOverridesUpgradeParams;
 import com.yugabyte.yw.forms.KubernetesToggleImmutableYbcParams;
 import com.yugabyte.yw.forms.MetricsExportConfigParams;
+import com.yugabyte.yw.forms.MigrateKubernetesNamingStyleParams;
 import com.yugabyte.yw.forms.ProvisionUniverseNodesParams;
 import com.yugabyte.yw.forms.QueryLogConfigParams;
 import com.yugabyte.yw.forms.ResizeNodeParams;
@@ -1047,6 +1048,9 @@ public class CustomerTaskManager {
         break;
       case KubernetesToggleImmutableYbc:
         taskParams = Json.fromJson(oldTaskParams, KubernetesToggleImmutableYbcParams.class);
+        break;
+      case MigrateKubernetesNamingStyle:
+        taskParams = Json.fromJson(oldTaskParams, MigrateKubernetesNamingStyleParams.class);
         break;
       case UpdateK8sYbcThrottleFlags:
       case UpdateYbcThrottleFlags:
