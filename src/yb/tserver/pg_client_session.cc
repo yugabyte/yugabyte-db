@@ -3298,6 +3298,11 @@ class PgClientSession::Impl {
       const auto& pg_session_data = VERIFY_RESULT_REF(BeginPgSessionLevelTxnIfNecessary(
           deadline, /* arena= */ nullptr));
       DCHECK(&pg_session_data == primary_session_data) << "Expected session of kind kPgSession.";
+      if (session_subtxn_rolled_back_) {
+        // A lock tagged to the rolled back subtxn would not be honored.
+        primary_session_data->transaction->IncrementAndGetSubTransactionId();
+        session_subtxn_rolled_back_ = false;
+      }
     } else {
       RETURN_NOT_OK(SetupSession(req.options(), deadline, /* arena= */ nullptr));
     }
@@ -3546,7 +3551,7 @@ class PgClientSession::Impl {
         "Expected the session txn's active subtxn to hold the session object locks");
     if (req.release_all()) {
       // All session object locks as part of a phased DDLs are tagged to the same subtxn id.
-      // When releasing all of them, abort the subtxn and bump up the active subtxn id.
+      // When releasing all of them, abort the subtxn.
       RETURN_NOT_OK(session_data->transaction->RollbackToSubTransaction(
           subtxn_id, context->GetClientDeadline()));
       // Wait for the release. A session lock taken again before the release is applied counts as
@@ -3559,11 +3564,10 @@ class PgClientSession::Impl {
         LOG_AND_RETURN(WARNING, STATUS(InvalidArgument, release_res.status().message()));
       }
       // Not earlier: after a failure, the backend's abort sends the release again.
-      const auto new_subtxn_id = session_data->transaction->IncrementAndGetSubTransactionId();
-      RSTATUS_DCHECK(
-          subtxn_id == new_subtxn_id - 1, IllegalState,
-          "Expected all session object locks to be associated with the same subtxn");
       subtxn_with_session_object_locks_.reset();
+      // Whoever uses the session level txn next bumps the subtxn. A second bump here would leave
+      // gaps between the aborted subtxns, and each release sends all their ranges.
+      session_subtxn_rolled_back_ = true;
       session_has_global_object_locks_ = false;
       TEST_PAUSE_IF_FLAG(TEST_pause_session_lock_after_release);
       return Status::OK();
@@ -5443,6 +5447,8 @@ class PgClientSession::Impl {
   PgResponseCache::FillTokenPtr prefetch_fill_token_;
 
   std::optional<SubTransactionId> subtxn_with_session_object_locks_;
+  // Whether the active subtxn of the session level txn was rolled back by a release-all.
+  bool session_subtxn_rolled_back_ = false;
   // Whether any session object lock taken since the last release-all went through the master.
   bool session_has_global_object_locks_ = false;
 
