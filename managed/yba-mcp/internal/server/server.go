@@ -93,9 +93,11 @@ func (s *Server) MCP() *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{Name: "yba_run_read", Annotations: ro,
 		Description: "Run one read command of the yba CLI on a target and return its JSON " +
 			"output. Pass filter flags to keep the output small, and 'fields' to keep only " +
-			"the paths you need in each item. A result over the size budget comes back as " +
-			"a page with total, truncated, next_offset and output_id; call again with that " +
-			"offset and output_id for more. Leave out output_id for fresh data. For " +
+			"the paths you need in each item. A list over the size budget comes back as a " +
+			"page with total, truncated, next_offset and output_id; call again with that " +
+			"offset and output_id for more. One object over the budget comes back as an " +
+			"outline of its keys; call again with 'fields'. Leave out output_id for fresh " +
+			"data. For " +
 			"backup list, backup restore list, backup schedule list, alert list, and alert " +
 			"policy list, always pass a filter, because the server fetches every page. " +
 			"Examples: " +
@@ -575,8 +577,7 @@ func (s *Server) execWarn(ctx context.Context, tg targets.Target,
 			res.ExitCode, tg.Name, tg.Host, strings.TrimSpace(res.Stderr), hint)
 	}
 	if res.Over {
-		return "", "", errResult("the output is over the %d-byte read limit. Narrow it with "+
-			"filter flags (see yba_get_command_help).", s.run.OutputCap)
+		return "", "", s.overLimit()
 	}
 	if strings.TrimSpace(res.Stdout) == "" {
 		// On no match, list commands log [] to stderr and print nothing to stdout. Text
@@ -594,7 +595,16 @@ func (s *Server) execWarn(ctx context.Context, tg targets.Target,
 	if err != nil {
 		return "", "", errResult("%v", err)
 	}
+	// A short secret grows when masked; the output cache counts on the read limit.
+	if len(out) > s.run.OutputCap {
+		return "", "", s.overLimit()
+	}
 	return out, strings.TrimSpace(res.Stderr), nil
+}
+
+func (s *Server) overLimit() *mcp.CallToolResult {
+	return errResult("the output is over the %d-byte read limit. Narrow it with filter flags "+
+		"(see yba_get_command_help).", s.run.OutputCap)
 }
 
 // NewHelpHome makes the empty HOME for help calls, so they never read a user config.

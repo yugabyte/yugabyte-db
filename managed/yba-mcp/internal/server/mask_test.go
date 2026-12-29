@@ -104,3 +104,26 @@ func TestRunReadMasksSecrets(t *testing.T) {
 		t.Errorf("run_read: %q %t", out, isErr)
 	}
 }
+
+// A number or boolean under a secret field is masked too.
+func TestMaskSecretsEveryScalar(t *testing.T) {
+	in := `{"token": 1234567, "headers": {"X-Key": 98765, "X-On": true, "X-None": null}}`
+	out, err := maskSecrets(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "1234567") || strings.Contains(out, "98765") ||
+		strings.Contains(out, "true") || !strings.Contains(out, `"X-None":null`) {
+		t.Errorf("not every scalar is masked:\n%s", out)
+	}
+}
+
+// Masking makes a short secret longer, and the output cache counts on the read limit.
+func TestMaskedOutputOverReadLimit(t *testing.T) {
+	cs := session(t, `awk 'BEGIN { printf "["; for (i = 0; i < 87000; i++) `+
+		`printf "{\"token\":1},"; print "{}]" }'`)
+	out, isErr := call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"}})
+	if !isErr || !strings.Contains(out, "read limit") {
+		t.Errorf("want the read limit error, got %t %.200q", isErr, out)
+	}
+}

@@ -66,25 +66,31 @@ func Fit(out string, req Request) string {
 	return s
 }
 
-// decodeAll decodes out as JSON. Several top-level values, as a describe prints for several
-// matches, become one array, so fields and paging work on them.
-func decodeAll(out string) (any, bool) {
+// DecodeAll decodes every top-level JSON value of out: a describe that matches several objects
+// prints one value for each.
+func DecodeAll(out string) ([]any, error) {
 	var vals []any
 	dec := json.NewDecoder(strings.NewReader(out))
 	dec.UseNumber()
 	for {
 		var v any
 		if err := dec.Decode(&v); err == io.EOF {
-			break
+			return vals, nil
 		} else if err != nil {
-			return nil, false
+			return nil, err
 		}
 		vals = append(vals, v)
 	}
-	switch len(vals) {
-	case 0:
+}
+
+// decodeAll decodes out as JSON. Several top-level values become one array, so fields and
+// paging work on them.
+func decodeAll(out string) (any, bool) {
+	vals, err := DecodeAll(out)
+	switch {
+	case err != nil || len(vals) == 0:
 		return nil, false
-	case 1:
+	case len(vals) == 1:
 		return vals[0], true
 	}
 	return vals, true
