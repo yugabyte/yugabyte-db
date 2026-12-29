@@ -603,12 +603,15 @@ void DocRowwiseIterator::UpdateFilterKey(Slice user_key_for_filter) {
   db_iter_->UpdateFilterKey(user_key_for_filter);
 }
 
+void DocRowwiseIterator::ResetFetchState() {
+  done_ = false;
+  prev_doc_found_ = DocReaderResult::kNotFound;
+}
+
 void DocRowwiseIterator::Seek(Slice key) {
   VLOG_WITH_FUNC(3) << key << "/" << dockv::DocKey::DebugSliceToString(key);
 
-  DCHECK(!done_);
-
-  prev_doc_found_ = DocReaderResult::kNotFound;
+  ResetFetchState();
 
   // We do not have values before dockv::KeyEntryTypeAsChar::kNullLow, but there is
   // kLowest = 0 that is used to mark -Inf bound.
@@ -632,15 +635,12 @@ void DocRowwiseIterator::Seek(Slice key) {
 
 void DocRowwiseIterator::SeekToDocKeyPrefix(Slice doc_key_prefix) {
   VLOG_WITH_FUNC(3) << "Seeking to " << doc_key_prefix.ToDebugHexString();
-  // A fetch marks the iterator as done once it reaches the upper bound, e.g. the end of the
-  // previous sample block. The seek starts at a new position, so fetching has to resume.
-  done_ = false;
   if (doc_key_prefix.empty()) {
     Seek(Slice());
     row_key_.Clear();
     return;
   }
-  prev_doc_found_ = DocReaderResult::kNotFound;
+  ResetFetchState();
   db_iter_->Seek(doc_key_prefix, SeekFilter::kAll, Full::kFalse);
   row_key_.Clear();
 }

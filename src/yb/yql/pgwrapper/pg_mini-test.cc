@@ -63,6 +63,7 @@
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
+#include "yb/tablet/tablet_metrics.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/transaction_participant.h"
 
@@ -3541,6 +3542,56 @@ TEST_F(PgSysCatalogFullCompactionTest, CompactBasedOnStats) {
   ASSERT_GT(stats.total, 0);
   ASSERT_LT(stats.obsolete_cutoff, kNumColumns);
   ASSERT_EQ(compact_manager->num_scheduled_last_execution(), 0);
+}
+
+// A lookup of a batch of keys reads only the deleted row of each key that has one, not the deleted
+// rows after it.
+TEST_F(PgMiniTest, BatchKeyLookupOfDeletedRows) {
+  constexpr auto kNumRows = 200;
+  constexpr auto kNumDeletedRows = 100;
+  constexpr auto kNumKeys = 20;
+
+  // Keep deleted rows in SST files.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_disable_compactions) = true;
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE range_t (r INT, v TEXT, PRIMARY KEY (r ASC))"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE hash_t (h INT, r INT, v TEXT, PRIMARY KEY (h HASH, r ASC))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO range_t SELECT i, 'x' FROM generate_series(1, $0) i", kNumRows));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO hash_t SELECT 1, i, 'x' FROM generate_series(1, $0) i", kNumRows));
+  ASSERT_OK(conn.ExecuteFormat("DELETE FROM range_t WHERE r <= $0", kNumDeletedRows));
+  ASSERT_OK(conn.ExecuteFormat("DELETE FROM hash_t WHERE h = 1 AND r <= $0", kNumDeletedRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  auto get_obsolete_keys_found = [this](const TableId& table_id) {
+    int64_t result = 0;
+    for (const auto& peer : ListTableActiveTabletLeadersPeers(cluster_.get(), table_id)) {
+      auto tablet = peer->shared_tablet_maybe_null();
+      if (tablet) {
+        result += tablet->metrics()->Get(tablet::TabletCounters::kDocDBObsoleteKeysFound);
+      }
+    }
+    return result;
+  };
+
+  std::string keys;
+  for (auto key : RangeOfSize(1, kNumKeys)) {
+    keys += Format(keys.empty() ? "$0" : ", $0", key);
+  }
+  for (const auto& [table, condition] : {
+           std::pair{"range_t", Format("r IN ($0)", keys)},
+           std::pair{"hash_t", Format("h = 1 AND r IN ($0)", keys)}}) {
+    SCOPED_TRACE(table);
+    const auto table_id = ASSERT_RESULT(GetTableIDFromTableName(table));
+    const auto obsolete_keys_found_before = get_obsolete_keys_found(table_id);
+    const auto rows = ASSERT_RESULT(conn.FetchRows<int32_t>(
+        Format("SELECT r FROM $0 WHERE $1", table, condition)));
+    ASSERT_TRUE(rows.empty());
+    ASSERT_EQ(get_obsolete_keys_found(table_id) - obsolete_keys_found_before, kNumKeys);
+  }
 }
 
 // The test checks that YSQL doesn't wait for sent RPC response in case of process termination.
