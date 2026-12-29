@@ -485,8 +485,7 @@ func IsNodeExporterEnabled() bool {
 	return viper.GetBool("nodeExporter.enabled")
 }
 
-// IsLogExportEnabled reports whether the otel-collector service sends the logs of YBA and the
-// services next to it.
+// IsLogExportEnabled is false when the otel-collector service that sends the logs is disabled.
 func IsLogExportEnabled() bool {
 	return viper.GetBool("otelCollector.enabled") &&
 		viper.GetBool("otelCollector.logExport.enabled")

@@ -8,8 +8,8 @@ import ch.qos.logback.core.spi.FilterReply;
 import lombok.Setter;
 
 /**
- * Keeps audit entries out of an appender unless {@code allow} is set. A class, because logback no
- * longer evaluates Janino expressions in filters: it only warns, and the filter matches nothing.
+ * Denies audit entries unless {@code allow} is set. Not a Janino expression in logback.xml: logback
+ * 1.5.13+ ignores those with only a warning, which lets every entry through.
  */
 @Setter
 public class AuditLogFilter extends Filter<ILoggingEvent> {

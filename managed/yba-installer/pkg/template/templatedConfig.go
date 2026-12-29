@@ -67,8 +67,8 @@ func nindent(spaces int, s string) string {
 	return "\n" + i
 }
 
-// GetYamlPathJson reads the key text from the input file and returns its value as JSON, which HOCON
-// reads as it is, whatever characters it holds.
+// GetYamlPathJson returns the value as JSON, which is valid HOCON whatever characters it holds.
+// Viper lowercases map keys.
 func GetYamlPathJson(path string) (string, error) {
 	out, err := json.Marshal(viper.Get(path))
 	return string(out), err

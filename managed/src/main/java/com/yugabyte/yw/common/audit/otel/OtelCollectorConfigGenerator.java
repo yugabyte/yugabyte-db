@@ -192,7 +192,6 @@ public class OtelCollectorConfigGenerator {
   /** What the memory limiter of the collector next to YBA holds it to. */
   static final int YBA_COLLECTOR_MEMORY_LIMIT_MIB = 400;
 
-  /** Names the components that send the logs of YBA and the services next to it. */
   private static final String YBA_LOGS = "yba_logs";
 
   private static final String EXPORT_PURPOSE_AEON = "AEON_METRICS_EXPORT";
@@ -1584,9 +1583,6 @@ public class OtelCollectorConfigGenerator {
    * own, whose receiver federates from YBA's Prometheus the series its targets file names: one
    * target per universe and selector, each scraped at the integration's interval. Targets and keys
    * live in files the collector rereads, so only a change in the integrations changes this config.
-   *
-   * @param source may be null when there are no {@code exports}
-   * @param logExport adds a pipeline for logs unless null
    */
   public String generateYbaCollectorConfig(
       @Nullable YbaPrometheusSource source,
@@ -1670,13 +1666,12 @@ public class OtelCollectorConfigGenerator {
     return writer.toString();
   }
 
-  /** How the lines of a log file the collector next to YBA exports are written. */
   public enum YbaLogFormat {
     /** One logstash-style object per line. */
     JSON(
         "\"@timestamp\"\\s*:\\s*\"(?P<ts>[^\"]+)\".*?\"level\"\\s*:\\s*\"(?P<level>[A-Za-z]+)\"",
         null),
-    /** logrus' text formatter without quotes, whose messages can span lines. */
+    /** logrus text without quotes. Messages can span lines. */
     LOGRUS("^time=\"?(?P<ts>[^\\s\"]+)\"? level=(?P<level>[a-z]+)", "^time=\\S+ level=");
 
     private final String regex;
@@ -1688,13 +1683,10 @@ public class OtelCollectorConfigGenerator {
     }
   }
 
-  /** A log file, or a glob for one and its rolled files, and the service that writes it. */
+  /** {@code path} may be a glob, to cover rolled files. */
   public record YbaLogFile(String service, String path, YbaLogFormat format) {}
 
-  /**
-   * Where the collector next to YBA sends logs, and what it adds to them. {@code storageDir} keeps
-   * how far each file was read and what is still to be sent.
-   */
+  /** {@code storageDir} keeps read positions and unsent logs. */
   public record YbaLogExport(
       String endpoint,
       String username,
@@ -1704,10 +1696,7 @@ public class OtelCollectorConfigGenerator {
       Map<String, String> tags,
       List<YbaLogFile> files) {}
 
-  /**
-   * One pipeline that sends every file of the export. The lines go out as they are: Datadog turns a
-   * JSON body into attributes, as it does for the logs collected from a managed YBA's stdout.
-   */
+  /** Sends lines unparsed: Datadog turns a JSON body into attributes itself. */
   private void addYbaLogsPipeline(
       OtelCollectorConfigFormat cfg,
       OtelCollectorConfigFormat.Service service,
@@ -1734,7 +1723,7 @@ public class OtelCollectorConfigGenerator {
       }
       RetryConfig retry = new RetryConfig();
       retry.setEnabled(true);
-      // Never gives up, as in the exporter.
+      // 0s: never gives up.
       retry.setMax_elapsed_time("0s");
 
       OtelCollectorConfigFormat.FileLogReceiver receiver =
@@ -1785,7 +1774,7 @@ public class OtelCollectorConfigGenerator {
     retry.setEnabled(true);
     retry.setInitial_interval("5s");
     retry.setMax_interval("5m");
-    // Never gives up. A long outage fills the queue, which then holds back the receivers.
+    // 0s: never gives up. In a long outage the queue fills and holds back the receivers.
     retry.setMax_elapsed_time("0s");
     exporter.setRetry_on_failure(retry);
     String exporterName = "otlphttp/" + YBA_LOGS;
@@ -1798,7 +1787,6 @@ public class OtelCollectorConfigGenerator {
     service.getPipelines().put(PIPELINE_PREFIX_LOGS + YBA_LOGS, pipeline);
   }
 
-  /** On disk, so a collector restart loses nothing, and in batches a log intake accepts. */
   private static OtelCollectorConfigFormat.QueueConfig ybaLogsQueue(String storageName) {
     OtelCollectorConfigFormat.QueueBatchConfig batch =
         new OtelCollectorConfigFormat.QueueBatchConfig();
@@ -1817,7 +1805,6 @@ public class OtelCollectorConfigGenerator {
     return queue;
   }
 
-  /** Reads a log's time and level from its line, and leaves the line as it is. */
   private static List<OtelCollectorConfigFormat.Operator> ybaLogOperators(YbaLogFormat format) {
     OtelCollectorConfigFormat.OperatorTimestamp timestamp =
         new OtelCollectorConfigFormat.OperatorTimestamp();
@@ -1830,15 +1817,15 @@ public class OtelCollectorConfigGenerator {
     OtelCollectorConfigFormat.RegexOperator parser = new OtelCollectorConfigFormat.RegexOperator();
     parser.setType("regex_parser");
     parser.setRegex(format.regex);
-    // A line in another form, such as a JVM's own output, is sent without them.
+    // Still sends lines that don't match, such as a JVM's own output.
     parser.setOn_error("send_quiet");
     parser.setTimestamp(timestamp);
     parser.setSeverity(severity);
     List<OtelCollectorConfigFormat.Operator> operators = new ArrayList<>();
     operators.add(parser);
     if (format == YbaLogFormat.LOGRUS) {
-      // yba-ctl's debug entries hold the config files it renders, passwords included. Entries
-      // without a level are dropped too, as they can be a part of one.
+      // yba-ctl's debug entries hold rendered config files, passwords included. An entry without
+      // a level can be part of one.
       OtelCollectorConfigFormat.FilterOperator filter =
           new OtelCollectorConfigFormat.FilterOperator();
       filter.setType("filter");

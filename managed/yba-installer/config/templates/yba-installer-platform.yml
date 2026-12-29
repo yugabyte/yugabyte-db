@@ -116,7 +116,7 @@ services:
           password = {{ yamlPathJson "otelCollector.logExport.password" }}
           resource_attributes = {{ yamlPathJson "otelCollector.logExport.resourceAttributes" }}
           tags = {{ yamlPathJson "otelCollector.logExport.tags" }}
-          # YBA adds its own log. A service that logs JSON to a file needs only a line here.
+          # YBA adds its own log.
           files = [
             { service = "yba-ctl", path = "{{ ybactlLogFile }}", format = "logrus" }
             {{- if eq (yamlPath "byocApiProxy.enabled") "true" }}

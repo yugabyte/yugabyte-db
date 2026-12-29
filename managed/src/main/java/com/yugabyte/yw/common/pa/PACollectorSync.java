@@ -238,8 +238,8 @@ public class PACollectorSync {
   /**
    * After the customers' integrations are up to date, so a key minted this tick reaches the
    * collector next to YBA in the same tick. Where an old key is revoked in this tick too, the
-   * exporter's retries cover the seconds until the new one is written. Without customers there are
-   * still logs to export: from a YBA nobody has registered with, and from an HA standby.
+   * exporter's retries cover the seconds until the new one is written. Runs without customers too,
+   * to export logs.
    */
   private void syncYbaOtelCollector(boolean isFollower) {
     try {

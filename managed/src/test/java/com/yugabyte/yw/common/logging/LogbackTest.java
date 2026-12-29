@@ -28,7 +28,7 @@ import org.junit.runner.RunWith;
 import org.slf4j.Logger;
 import play.libs.Json;
 
-/** The production logback.xml, which other tests replace with logback-test.xml. */
+/** Loads the production logback.xml. Other tests use logback-test.xml. */
 @RunWith(JUnitParamsRunner.class)
 public class LogbackTest {
 

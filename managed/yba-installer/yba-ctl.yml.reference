@@ -297,7 +297,8 @@ otelCollector:
       # Basic auth
       username: ""
       password: ""
-      # OTLP resource attributes of every log, e.g. deployment.environment.name: prod
+      # OTLP resource attributes of every log, e.g. deployment.environment.name: prod. Keys are
+      # sent in lower case, as are those of tags.
       resourceAttributes: {}
       # Datadog tags of every log, e.g. region: us-west-2
       tags: {}

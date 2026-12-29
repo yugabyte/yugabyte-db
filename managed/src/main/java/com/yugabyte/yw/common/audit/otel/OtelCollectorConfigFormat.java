@@ -36,7 +36,7 @@ public class OtelCollectorConfigFormat {
     private Map<String, String> attributes;
     private Map<String, String> resource;
 
-    /** Without it, the receiver drops what the pipeline refuses, such as over the memory limit. */
+    /** Without it, the receiver drops what the pipeline refuses. */
     private RetryConfig retry_on_failure;
   }
 
@@ -302,7 +302,6 @@ public class OtelCollectorConfigFormat {
     private boolean enabled;
     private String storage;
 
-    /** What queue_size counts: requests, items or bytes. */
     private String sizer;
 
     private Long queue_size;
@@ -452,7 +451,7 @@ public class OtelCollectorConfigFormat {
     private String username;
     private String password;
 
-    /** A file to read the password from instead, which the collector rereads when it changes. */
+    /** Used instead of password. The collector rereads it when it changes. */
     private String password_file;
   }
 

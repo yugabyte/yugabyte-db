@@ -225,10 +225,9 @@
     <appender-ref ref="ASYNCFILE" />
   </root>
 
-  <!-- What the collector next to YBA exports (YbaOtelCollectorSync). The same JSON, level and
-       filters as STDOUT where cloud is true, so that exported logs carry the same attributes as
-       those collected from a managed YBA's stdout. Keep the two in step. Audit entries never
-       leave the host this way, whatever auditLogOutputToStdout says. -->
+  <!-- Read by the collector next to YBA (YbaOtelCollectorSync). Keep the encoder, level and filters
+       in step with the cloud STDOUT appender, so both give the same attributes. Unlike there, audit
+       entries are always left out. -->
   <condition class="ch.qos.logback.core.boolex.PropertyEqualityCondition">
     <key>exportLogs</key>
     <value>true</value>
@@ -237,7 +236,7 @@
     <then>
       <appender name="EXPORT_FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
         <file>${log.override.path:-${application.home:-.}/logs}/yba-export.json</file>
-        <!-- A buffer for the collector, not an archive: application.log keeps the history. -->
+        <!-- Only a buffer: application.log keeps the history. -->
         <rollingPolicy class="ch.qos.logback.core.rolling.FixedWindowRollingPolicy">
           <fileNamePattern>${log.override.path:-${application.home:-.}/logs}/yba-export.json.%i</fileNamePattern>
           <minIndex>1</minIndex>

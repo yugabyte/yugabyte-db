@@ -34,7 +34,6 @@ public class PACollectorSyncNoCustomerTest extends FakeDBApplication {
             "https://logs.example.com/v1/logs"));
   }
 
-  /** An HA standby has no customers, nor does a YBA before anyone registers. */
   @Test
   public void logsAreExportedBeforeThereIsACustomer() {
     assertTrue(Customer.getAll().isEmpty());

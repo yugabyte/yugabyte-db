@@ -79,8 +79,9 @@ import org.apache.commons.lang3.StringUtils;
  * </ul>
  *
  * <p>The PA sync loop calls {@link #sync} once a tick. Only the HA leader exports metrics: a
- * standby's Prometheus holds the same universes' series. Both export their logs, which is why log
- * export is static config and needs no customer.
+ * standby's Prometheus holds the same universes' series. Both export their own logs, with or
+ * without a customer. Log export is static config because a standby's runtime config is the
+ * leader's.
  *
  * <p>The collector serves its own metrics on loopback ({@link #METRICS_PORT_KEY}), which YBA's
  * Prometheus scrapes as the {@code yba-otel-collector} job, so an alert can tell when it is
@@ -103,10 +104,10 @@ public class YbaOtelCollectorSync {
   static final String LOG_EXPORT_PASSWORD_FILE = "log_export.password";
   static final String STORAGE_DIR = "storage";
 
-  /** The service managed YBAs' logs are under in Datadog. */
+  /** Matches the service name of managed YBAs' logs in Datadog. */
   static final String YBA_SERVICE = "yugaware";
 
-  /** What logback.xml writes for export, with its rolled files. */
+  /** Written by EXPORT_FILE in logback.xml. */
   static final String YBA_LOG_FILES = "yba-export.json*";
 
   /** YBA's own series about the universe. xCluster's per-table status is not needed in Aeon. */
@@ -222,7 +223,8 @@ public class YbaOtelCollectorSync {
     Path targetsDir = dir.resolve(TARGETS_DIR);
     Path secretsDir = dir.resolve(SECRETS_DIR);
     if (exports.isEmpty() && logExport == null) {
-      // The collector stops, and nothing it held stays behind.
+      // Stops the collector. Keeps its storage: without the read positions, turning log export back
+      // on would send old logs again.
       if (Files.deleteIfExists(configFile)) {
         log.info("Nothing to export; removed {}", configFile);
       }
@@ -303,7 +305,7 @@ public class YbaOtelCollectorSync {
         files);
   }
 
-  /** The settings in order of their keys, which may contain dots, so that the output is stable. */
+  /** Unwraps the root because keys may contain dots. Sorted, so the config file is stable. */
   private static Map<String, String> strings(Config settings) {
     Map<String, String> strings = new TreeMap<>();
     settings.root().unwrapped().forEach((key, value) -> strings.put(key, String.valueOf(value)));

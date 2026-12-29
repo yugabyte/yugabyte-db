@@ -86,8 +86,6 @@ func renderPlatformConfig(t *testing.T, otelCollectorEnabled bool) string {
 	return conf
 }
 
-// The log export settings reach yb-platform.conf only when they are on, and the BYOC API proxy's
-// log only where the proxy is.
 func TestPlatformConfigLogExport(t *testing.T) {
 	set := func(enabled, proxy bool) {
 		viper.Set("otelCollector.logExport", map[string]any{
