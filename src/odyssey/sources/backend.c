@@ -1159,8 +1159,7 @@ static inline int od_backend_startup(od_server_t *server,
 						&client->yb_external_client
 							 ->yb_vars_startup,
 						name, name_len, value,
-						value_len,
-				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
+						value_len, flags);
 				}
 			} else if ((name_len != sizeof("session_authorization") ||
 				strncmp(name, "session_authorization", name_len))) {
@@ -1172,14 +1171,12 @@ static inline int od_backend_startup(od_server_t *server,
 				     YB_PARAM_STATUS_SOURCE_STARTUP)
 					yb_kiwi_vars_update_reported(
 						&server->yb_vars_default, name,
-						name_len, value, value_len,
-				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
+						name_len, value, value_len, flags);
 				else if (flags &
 					 YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION)
 					yb_kiwi_vars_update_reported(
 						&server->yb_vars_session, name,
-						name_len, value, value_len,
-				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
+						name_len, value, value_len, flags);
 			}
 
 			if ((name_len != sizeof("session_authorization") ||
@@ -1746,16 +1743,14 @@ int od_backend_update_parameter(od_server_t *server, char *context, char *data,
 
 	if (flags & YB_PARAM_STATUS_SOURCE_STARTUP)
 		yb_kiwi_vars_update_reported(&server->yb_vars_default, name, name_len,
-				 value, value_len,
-				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
+				 value, value_len, flags);
 	else if (flags & YB_PARAM_STATUS_DEFAULT_VAL_RESET)
 		yb_kiwi_vars_remove_if_exists(&server->yb_vars_default, name,
 					      name_len);
 
 	if (flags & YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION)
 		yb_kiwi_vars_update_reported(&server->yb_vars_session, name, name_len,
-				 value, value_len,
-				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
+				 value, value_len, flags);
 	else if (flags & YB_PARAM_STATUS_SESSION_VAL_RESET)
 		yb_kiwi_vars_remove_if_exists(&server->yb_vars_session, name,
 					      name_len);
@@ -1763,8 +1758,7 @@ int od_backend_update_parameter(od_server_t *server, char *context, char *data,
 	if (!server_only) {
 		if (flags & YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION)
 			yb_kiwi_vars_update_reported(&client->yb_vars_session, name,
-					 name_len, value, value_len,
-				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
+					 name_len, value, value_len, flags);
 		else if (flags & YB_PARAM_STATUS_SESSION_VAL_RESET)
 			yb_kiwi_vars_remove_if_exists(&client->yb_vars_session,
 						      name, name_len);

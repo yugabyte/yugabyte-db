@@ -54,8 +54,10 @@ DEFINE_test_flag(uint32, ysql_conn_mgr_auth_delay_ms, 0,
     "Add a delay in od_auth_backend to simulate stalls during authentication with connection "
     " manager .");
 
-DEFINE_NON_RUNTIME_bool(ysql_conn_mgr_superuser_sticky, true,
-    "If enabled, make superuser connections sticky in Ysql Connection Manager.");
+DEFINE_NON_RUNTIME_bool(ysql_conn_mgr_superuser_sticky, false,
+    "If enabled, make superuser connections sticky in Ysql Connection Manager. When disabled, a "
+    "session that modifies system tables directly might not see its changes until the catalog "
+    "version is incremented.");
 
 DEFINE_NON_RUNTIME_bool(ysql_conn_mgr_use_auth_backend, false,
     "Enable the use of the auth-backend for authentication of logical connections. "
