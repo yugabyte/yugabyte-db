@@ -129,6 +129,7 @@ import org.postgresql.util.PSQLException;
 import org.postgresql.util.PSQLState;
 import org.postgresql.util.ServerErrorMessage;
 import org.slf4j.MDC;
+import org.yb.util.ServerInfo;
 import play.libs.Json;
 
 @Slf4j
@@ -981,6 +982,16 @@ public class Util {
   }
 
   /**
+   * Whether a tserver registry entry is on one of the given IPs. It checks the private RPC host as
+   * well as the reported host (the broadcast address, if any), because a Kubernetes {@code
+   * serverBroadcastAddress} override broadcasts the host machine's IP, which YBA does not record.
+   */
+  public static boolean isTServerOnIps(ServerInfo server, Set<String> ips) {
+    return ips.contains(server.getHost())
+        || (server.getPrivateRpcHost() != null && ips.contains(server.getPrivateRpcHost()));
+  }
+
+  /**
    * Maps each node's {@code secondary_private_ip} to its {@code private_ip}. Dual-NIC servers
    * advertise their secondary IP, while YBA reaches them by their private IP. Nodes without a
    * secondary IP, or with the same IP for both, are skipped.
@@ -1279,8 +1290,6 @@ public class Util {
     if (userIntent.instanceTags != null) {
       spec.setInstanceTags(new HashMap<>(userIntent.instanceTags));
     }
-    spec.setEnableLoadBalancer(userIntent.enableLB);
-    spec.setExposingServiceState(userIntent.enableExposingService);
     spec.setHelmOverrides(userIntent.universeOverrides);
     if (userIntent.azOverrides != null) {
       spec.setAzHelmOverrides(new HashMap<>(userIntent.azOverrides));
@@ -1403,8 +1412,6 @@ public class Util {
     userIntent.instanceTags =
         spec.getInstanceTags() == null ? new HashMap<>() : new HashMap<>(spec.getInstanceTags());
     userIntent.awsArnString = spec.getAwsInstanceProfile();
-    userIntent.enableLB = spec.isEnableLoadBalancer();
-    userIntent.enableExposingService = spec.getExposingServiceState();
     userIntent.universeOverrides = spec.getHelmOverrides();
 
     userIntent.azOverrides =

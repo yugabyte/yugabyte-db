@@ -248,6 +248,21 @@ public class GCPUtil implements CloudUtil {
     return template.replace("{{ audience }}", audience);
   }
 
+  /**
+   * Whether Google's application default credentials, which {@link #getStorageService()} uses for a
+   * GCP IAM config, resolve on this host. On a YBA that is not on GCP they usually do not.
+   */
+  public boolean hostHasGcpCredentials() {
+    try {
+      GoogleCredentials.getApplicationDefault();
+      return true;
+    } catch (Exception e) {
+      log.info(
+          "Google application default credentials do not resolve on this host: {}", e.getMessage());
+      return false;
+    }
+  }
+
   public static Storage getStorageService() {
     return StorageOptions.getDefaultInstance().getService();
   }

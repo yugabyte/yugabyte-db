@@ -95,11 +95,12 @@ DEFINE_RUNTIME_CONN_MGR_FLAG(string, log_settings, "",
     "in this string will be enabled. Omitted settings will remain disabled. 'log_config' is "
     "accepted for backward compatibility but has no effect, as config logging is always on.");
 
-DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_auth_msg_timeout, 60000,
+DEFINE_RUNTIME_CONN_MGR_FLAG(uint32, auth_msg_timeout, 60000,
     "Maximum time (in milliseconds) a client has to log in, counted from when Connection "
     "Manager accepts its connection. The TLS handshake, startup packet and authentication "
     "messages must all arrive within it, or the connection is closed. Like PostgreSQL's "
-    "authentication_timeout.");
+    "authentication_timeout. A runtime change also applies to logins in progress, from their "
+    "next read on; a read already waiting keeps the old timeout.");
 
 DEFINE_NON_RUNTIME_uint64(ysql_conn_mgr_log_max_size, 0,
     "Max ysql connection manager log size(in bytes) after which the log file gets rolled over");
@@ -222,7 +223,8 @@ DEFINE_NON_RUNTIME_CONN_MGR_FLAG(bool, pool_attach_check, true,
     "When enabled, before attaching a pooled backend connection to a client, Ysql Connection "
     "Manager checks whether the backend has closed its socket (for example after "
     "pg_terminate_backend() or a backend crash). Such a connection is discarded and another "
-    "backend is used, instead of failing the client's query with a broken connection error.");
+    "backend is used, instead of failing the client's query with a broken connection error. "
+    "Also applies to the control connections used for logins.");
 
 DEFINE_NON_RUNTIME_CONN_MGR_FLAG(bool, full_tls_handshake, true,
     "When true, Ysql Connection Manager builds its server SSL_CTX via PostgreSQL's "

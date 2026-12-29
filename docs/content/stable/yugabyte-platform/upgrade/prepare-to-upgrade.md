@@ -23,6 +23,13 @@ YugabyteDB Anywhere v2025.2 has the following prerequisites that, if not satisfi
 
 - Universes must be running node agent. See [Node agent](#node-agent).
 
+## Upgrading YugabyteDB Anywhere to v2026.1.3.3
+
+When you upgrade YugabyteDB Anywhere to v2026.1.3.3, do the following:
+
+- Before you upgrade on x86_64 hosts, review [TA-PLAT-24496](/stable/releases/techadvisories/ta-plat-24496/) and, if necessary, apply the RDSEED workaround.
+- After you upgrade, update the OTel Collector and node_exporter on the nodes of your VM universes. See [Update OTel Collector and node_exporter after upgrade](../upgrade-yp-otel-node-exporter/).
+
 ## High availability
 
 If you are upgrading a YugabyteDB Anywhere installation with high availability enabled, follow the instructions provided in [Upgrade instances](../../administer-yugabyte-platform/high-availability/#upgrade-instances).
@@ -105,9 +112,10 @@ You can configure automatic node agent installation using the following [Runtime
 
 - `yb.node_agent.enabler.run_installer`: Turn automatic node agent installation on or off. Global parameter.
 - `yb.node_agent.enabler.reinstall_cooldown`: If installation fails on a node, YugabyteDB Anywhere tries again after this period expires (default is 24 hours).
-- `yb.node_agent.client.enabled`: Set to false for a provider to prevent automatic installation. Provider parameter.
 
 Note that only a Super Admin user can modify Global configuration settings.
+
+If you previously set the `yb.node_agent.client.enabled` runtime configuration to false for any provider (to prevent automatic node agent installation), you must remove that override (reset it to the default) before you can upgrade.
 
 </details>
 
