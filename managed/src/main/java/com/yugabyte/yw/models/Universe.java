@@ -16,6 +16,7 @@ import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.UniverseDefinitionTaskBase.PortType;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.commissioner.tasks.subtasks.UniverseUpdateRootCert;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.RedactingService.RedactionTarget;
@@ -1496,6 +1497,12 @@ public class Universe extends Model {
     Stream.of(details.rootCA, details.getClientRootCA())
         .filter(Objects::nonNull)
         .forEach(certUuids::add);
+    // A rotation that failed on a YBA older than the checkpoint has none, and a retry doesn't add
+    // one. The temporary cert still names the old CA.
+    CertificateInfo rootCert = details.rootCA == null ? null : CertificateInfo.get(details.rootCA);
+    if (rootCert != null && CertificateInfo.isTemporary(rootCert)) {
+      certUuids.add(UniverseUpdateRootCert.getOriginalRootCA(rootCert));
+    }
     return certUuids;
   }
 

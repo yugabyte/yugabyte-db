@@ -265,6 +265,37 @@ public class CertificateInfoTest extends FakeDBApplication {
     }
   }
 
+  // A rotation that failed on a YBA older than the checkpoint leaves the universe without one.
+  @Test
+  public void testDeleteOldCAOfRotationWithoutCheckpoint() throws Exception {
+    CertificateInfo oldCA = CertificateInfo.get(certIdList.get(0));
+    Universe universe = createUniverse(customer.getId(), oldCA.getUuid());
+    File multiCert =
+        new File(
+            new File(oldCA.getCertificate()).getParentFile(),
+            oldCA.getUuid() + "." + universe.getUniverseUUID() + ".ca.multi.root.crt");
+    FileUtils.write(multiCert, "certs", StandardCharsets.UTF_8);
+    CertificateInfo temporaryCA =
+        CertificateInfo.createCopy(oldCA, "temporary", multiCert.getAbsolutePath());
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.rootCA = temporaryCA.getUuid();
+              u.setUniverseDetails(details);
+            });
+    assertNull(universe.getStateTransitionDetails());
+
+    assertThrows(
+        PlatformServiceException.class,
+        () -> CertificateInfo.delete(oldCA.getUuid(), customer.getUuid()));
+    assertTrue(multiCert.exists());
+    for (CertificateInfo cert : CertificateInfo.getAll(customer.getUuid())) {
+      assertEquals(cert.getUuid().equals(oldCA.getUuid()), cert.getInUse());
+    }
+  }
+
   @Test
   public void testGetAllUniverseDetailsInvocation() {
     createUniverse(
