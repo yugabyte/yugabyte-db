@@ -75,6 +75,14 @@ try:
             logging.info("Rebuilding pex for node agent.")
             build_pex_script = os.path.join(devops_home, "bin", "build_ansible_pex.sh")
             subprocess.check_call([build_pex_script, '--force'])
+    thirdparty_folder = "/opt/third-party/"
+    manifest = os.path.join(args.source_dir, "resources", "ynp", "manifest.yml")
+    # Check every platform first, so a missing package leaves no arch with a new bundle.
+    bundle_files = {}
+    if args.pre_release:
+        for platform in NODE_AGENT_PLATFORMS:
+            bundle_files[platform] = select_files(thirdparty_folder, manifest,
+                                                  platform.replace("/", "-"))
     for platform in NODE_AGENT_PLATFORMS:
         parts = platform.split("/")
         packaged_file = os.path.join(args.source_dir, "build",
@@ -95,9 +103,7 @@ try:
                     for member in tarfile:
                         repackaged_tarfile.addfile(member, tarfile.extractfile(member))
 
-                thirdparty_folder = "/opt/third-party/"
-                manifest = os.path.join(args.source_dir, "resources", "ynp", "manifest.yml")
-                for file in select_files(thirdparty_folder, manifest, "-".join(parts)):
+                for file in bundle_files[platform]:
                     logging.info("Bundling {} for {}".format(file, platform))
                     repackaged_tarfile.add(os.path.join(thirdparty_folder, file),
                                            "{}/thirdparty/{}".format(version, file))

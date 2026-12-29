@@ -29,8 +29,8 @@ def manifest_packages(manifest_path, platform):
     for name, binary in manifest["binaries"].items():
         version = binary["version"]
         for pkg_platform, pkg in binary["packages"].items():
-            # app/managedbinary/manifest.go is the full check; this one keeps the prefix
-            # specific enough that it cannot match other binaries' files.
+            # app/managedbinary/manifest.go is the full check. This one only needs a prefix
+            # before the version, which then skips old versions; it must not match other files.
             prefix = pkg.split(version)[0]
             if prefix == pkg or len(prefix) < 2 or prefix[-1] not in "_-":
                 raise ValueError("{} package {} must have a name prefix and _ or - before "
@@ -49,7 +49,8 @@ def select_files(thirdparty_dir, manifest_path, platform):
                    if os.path.isfile(os.path.join(thirdparty_dir, f)))
     missing = sorted(required - set(files))
     if missing:
-        raise ValueError("{} has no {} packages from {}: {}"
+        raise ValueError("{} has no {} packages from {}: {}. Run `sbt cleanThirdParty "
+                         "downloadThirdPartyDeps` to download them again."
                          .format(thirdparty_dir, platform, manifest_path, ", ".join(missing)))
     arch = platform.split("-")[-1]
     selected = []
