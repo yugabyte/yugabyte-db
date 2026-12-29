@@ -178,6 +178,7 @@ class RemoteBootstrapSession : public RefCountedThreadSafe<RemoteBootstrapSessio
   friend class RefCountedThreadSafe<RemoteBootstrapSession>;
 
   FRIEND_TEST(RemoteBootstrapRocksDBTest, TestCheckpointDirectory);
+  FRIEND_TEST(RemoteBootstrapRocksDBTest, ConcurrentSessionsUseOwnCheckpointDirs);
   FRIEND_TEST(RemoteBootstrapRocksDBTest, CheckSuperBlockHasRocksDBFields);
   FRIEND_TEST(RemoteBootstrapRocksDBTest, CheckSuperBlockHasSnapshotFields);
   FRIEND_TEST(RemoteBootstrapRocksDBTest, TestNonExistentRocksDBFile);

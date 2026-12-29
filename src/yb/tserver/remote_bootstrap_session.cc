@@ -58,6 +58,7 @@
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/stopwatch.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/trace.h"
 
 DECLARE_uint64(rpc_max_message_size);
@@ -169,10 +170,16 @@ Result<OpId> RemoteBootstrapSession::CreateSnapshot(int retry) {
   }
 
   MonoTime now = MonoTime::Now();
+  TEST_SYNC_POINT_CALLBACK("RemoteBootstrapSession::CreateSnapshot:CheckpointTime", &now);
   auto* kv_store = tablet_superblock_.mutable_kv_store();
   const auto checkpoints_dir = JoinPathSegments(kv_store->rocksdb_dir(), kCheckpointsDir);
 
-  auto session_checkpoint_dir = std::to_string(last_logged_opid.index) + "_" + now.ToString();
+  // Sessions of one tablet can start in the same millisecond, e.g. copies to two new peers. The
+  // serial number keeps their checkpoint dirs apart, as a session deletes its dir when it ends or
+  // fails, and must not delete the files that another session serves. See #41409.
+  static std::atomic<uint64_t> checkpoint_dir_serial_no{0};
+  auto session_checkpoint_dir = Format(
+      "$0_$1_$2", last_logged_opid.index, now.ToString(), checkpoint_dir_serial_no.fetch_add(1));
   checkpoint_dir_ = JoinPathSegments(checkpoints_dir, session_checkpoint_dir);
 
   // Clear any previous RocksDB files in the superblock. Each session should create a new list

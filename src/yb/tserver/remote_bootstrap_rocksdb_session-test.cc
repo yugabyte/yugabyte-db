@@ -30,6 +30,7 @@
 #include "yb/util/result.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_log.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
 
@@ -120,6 +121,43 @@ TEST_F(RemoteBootstrapRocksDBTest, TestCheckpointDirectory) {
   }
   // Verify that destructor deleted the checkpoint directory.
   ASSERT_FALSE(env_->FileExists(checkpoint_dir));
+}
+
+// Two sessions of one tablet, e.g. copies to two new peers, can take their checkpoints in the same
+// millisecond. Each session must still use its own checkpoint dir, so that ending one session does
+// not remove the files that the other one serves. See #41409.
+TEST_F(RemoteBootstrapRocksDBTest, ConcurrentSessionsUseOwnCheckpointDirs) {
+  const auto checkpoint_time = MonoTime::Now();
+  SyncPointScope sync_point;
+  sync_point->SetCallBack(
+      "RemoteBootstrapSession::CreateSnapshot:CheckpointTime", [checkpoint_time](void* arg) {
+        *static_cast<MonoTime*>(arg) = checkpoint_time;
+      });
+  sync_point->EnableProcessing();
+
+  auto first_session = make_scoped_refptr<RemoteBootstrapSession>(
+      tablet_peer_, "FirstSession", "FirstPeer", nullptr /* nsessions */);
+  ASSERT_OK(first_session->InitBootstrapSession());
+  auto second_session = make_scoped_refptr<RemoteBootstrapSession>(
+      tablet_peer_, "SecondSession", "SecondPeer", nullptr /* nsessions */);
+  ASSERT_OK(second_session->InitBootstrapSession());
+  ASSERT_NE(first_session->checkpoint_dir_, second_session->checkpoint_dir_);
+
+  first_session.reset();
+
+  const auto& files = second_session->tablet_superblock().kv_store().rocksdb_files();
+  ASSERT_GT(files.size(), 0);
+  for (const auto& file : files) {
+    SCOPED_TRACE(file.name());
+    GetDataPieceInfo info = {
+        .offset = 0,
+        .client_maxlen = 0,
+        .data = std::string(),
+        .data_size = 0,
+        .error_code = RemoteBootstrapErrorPB::UNKNOWN_ERROR,
+    };
+    ASSERT_OK(second_session->GetRocksDBFilePiece(file.name(), &info));
+  }
 }
 
 TEST_F(RemoteBootstrapRocksDBTest, CheckSuperBlockHasRocksDBFields) {
