@@ -26,6 +26,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.yugabyte.PGConnection;
+import com.yugabyte.copy.CopyDual;
 import com.yugabyte.replication.LogSequenceNumber;
 import com.yugabyte.replication.PGReplicationConnection;
 import com.yugabyte.replication.PGReplicationStream;
@@ -9051,7 +9052,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
   /**
    * While the virtual WAL can't read a tablet, for example because its leader is moving, keepalives
-   * stay at the safe time reached so far instead of falling back to sentPtr - 1. A transaction open
+   * stay at the safe time reached so far instead of falling back. A transaction open
    * before that and committed meanwhile is streamed after it, past every keepalive.
    */
   @Test
@@ -9162,6 +9163,156 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       }
     } finally {
       setRetryableErrors(false);
+    }
+  }
+
+  /**
+   * The positions of a HYBRID_TIME slot mean what they mean in PG. A keepalive sent before a
+   * transaction is complete is below its commit LSN, and one sent after it is at the end LSN of its
+   * COMMIT, so confirming it confirms the transaction. While idle, sent_lsn moves with the
+   * keepalives, so a client that confirms them is never ahead of it. Reads the raw messages, as the
+   * driver doesn't tell a keepalive's position from that of a change.
+   */
+  @Test
+  public void testHybridTimePositionsMatchPg() throws Exception {
+    final String table = "t_positions";
+    final String flag = "cdcsdk_update_restart_time_when_nothing_to_stream";
+    createKeepaliveTableAndSlot(table, 1);
+    try (Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+         Connection statConn = getConnectionBuilder().withTServer(0).connect();
+         Statement statStmt = statConn.createStatement()) {
+      int pid;
+      try (Statement stmt = conn.createStatement()) {
+        stmt.execute("SET yb_test_walsender_keepalive_after_each_record = true");
+        try (ResultSet rs = stmt.executeQuery("SELECT pg_backend_pid()")) {
+          assertTrue(rs.next());
+          pid = rs.getInt(1);
+        }
+      }
+      // Without the safe time only records move the position.
+      setFlagOnAllTServers(flag, "false");
+      CopyDual copy = conn.unwrap(PGConnection.class).getCopyAPI().copyDual(String.format(
+          "START_REPLICATION SLOT slot_%s LOGICAL 0/0 "
+          + "(proto_version '1', publication_names 'pub_%s')", table, table));
+
+      // The keepalives after BEGIN and INSERT are sent before the transaction, which goes out once
+      // its COMMIT is read.
+      List<Long> before = new ArrayList<>();
+      StringBuilder changes = new StringBuilder();
+      long commitLsn = 0;
+      long endLsn = 0;
+      while (endLsn == 0) {
+        ByteBuffer message = readRawMessage(copy);
+        char type = (char) message.get();
+        long position = message.getLong();
+        if (type == 'k') {
+          before.add(position);
+          continue;
+        }
+        assertEquals('w', type);
+        message.getLong();  // walEnd
+        message.getLong();  // sendTime
+        char change = (char) message.get();
+        changes.append(change);
+        if (change == 'B') {
+          commitLsn = message.getLong();
+        } else if (change == 'C') {
+          message.get();  // flags
+          assertEquals(commitLsn, message.getLong());
+          endLsn = message.getLong();
+          assertEquals(endLsn, position);
+        }
+      }
+      assertEquals("BRIC", changes.toString());
+      assertEquals(commitLsn + 1, endLsn);
+      assertTrue("keepalives before the transaction: " + before, before.size() >= 2);
+      for (long position : before) {
+        assertTrue(String.format("keepalive at %d before the transaction at %d is not below it",
+                                 position, commitLsn),
+                   position > 0 && position < commitLsn);
+      }
+      assertEquals(endLsn, readKeepalive(copy));
+      confirmAndCheckSentLsn(copy, statStmt, pid, endLsn);
+      // Nothing else moves it.
+      assertEquals(endLsn, readKeepalive(copy));
+
+      setFlagOnAllTServers(flag, "true");
+      long keepalive = endLsn;
+      for (int i = 0; i < 3; i++) {
+        long now = publisherHybridTime();
+        long deadline = System.currentTimeMillis() + 10_000L * kMultiplier;
+        while (keepalive <= now) {
+          assertTrue(String.format("keepalives did not pass %d: at %d", now, keepalive),
+                     System.currentTimeMillis() < deadline);
+          Thread.sleep(100);
+          sendStatusUpdate(copy, keepalive, true /* requestReply */);
+          long position = readKeepalive(copy);
+          assertTrue(String.format("keepalive position went back from %d to %d",
+                                   keepalive, position),
+                     position >= keepalive);
+          keepalive = position;
+        }
+        confirmAndCheckSentLsn(copy, statStmt, pid, keepalive);
+        keepalive = readKeepalive(copy);
+      }
+      copy.endCopy();
+    } finally {
+      setFlagOnAllTServers(flag, "true");
+    }
+  }
+
+  private static ByteBuffer readRawMessage(CopyDual copy) throws Exception {
+    long deadline = System.currentTimeMillis() + 60_000L * kMultiplier;
+    while (System.currentTimeMillis() < deadline) {
+      byte[] message = copy.readFromCopy(false /* block */);
+      if (message != null) {
+        return ByteBuffer.wrap(message);
+      }
+      Thread.sleep(20);
+    }
+    throw new AssertionError("no message within the deadline");
+  }
+
+  // Reads the next message, which must be a keepalive, and returns its position.
+  private static long readKeepalive(CopyDual copy) throws Exception {
+    ByteBuffer message = readRawMessage(copy);
+    assertEquals('k', (char) message.get());
+    return message.getLong();
+  }
+
+  private static void sendStatusUpdate(CopyDual copy, long position, boolean requestReply)
+      throws Exception {
+    ByteBuffer update = ByteBuffer.allocate(34);
+    update.put((byte) 'r');
+    update.putLong(position);  // write
+    update.putLong(position);  // flush
+    update.putLong(position);  // apply
+    update.putLong(0);         // sendTime
+    update.put((byte) (requestReply ? 1 : 0));
+    copy.writeToCopy(update.array(), 0, update.capacity());
+    copy.flushCopy();
+  }
+
+  // Confirms the position, waits until pg_stat_replication shows it and checks that sent_lsn isn't
+  // behind it. The reply it asks for is left to be read.
+  private void confirmAndCheckSentLsn(CopyDual copy, Statement stmt, int pid, long position)
+      throws Exception {
+    sendStatusUpdate(copy, position, true /* requestReply */);
+    long deadline = System.currentTimeMillis() + 10_000L * kMultiplier;
+    long flushed = 0;
+    while (flushed < position) {
+      assertTrue(String.format("flush_lsn did not reach %d: at %d", position, flushed),
+                 System.currentTimeMillis() < deadline);
+      Thread.sleep(100);
+      try (ResultSet rs = stmt.executeQuery(
+               "SELECT sent_lsn - '0/0'::pg_lsn, coalesce(flush_lsn - '0/0'::pg_lsn, 0) "
+               + "FROM pg_stat_replication WHERE pid = " + pid)) {
+        assertTrue(rs.next());
+        long sent = rs.getLong(1);
+        flushed = rs.getLong(2);
+        assertTrue(String.format("flush_lsn %d is ahead of sent_lsn %d", flushed, sent),
+                   sent >= flushed);
+      }
     }
   }
 

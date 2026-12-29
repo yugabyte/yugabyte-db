@@ -359,6 +359,9 @@ static bool TransactionIdInRecentPast(TransactionId xid, uint32 epoch);
 static void WalSndSegmentOpen(XLogReaderState *state, XLogSegNo nextSegNo,
 							  TimeLineID *tli_p);
 
+/* YB declarations */
+static XLogRecPtr YbGetHybridTimeSentPtr(const YbVirtualWalRecord *record);
+
 /* Initialize walsender process before entering the main command loop */
 void
 InitWalSender(void)
@@ -4099,7 +4102,11 @@ XLogSendLogical(void)
 		 */
 		LogicalDecodingProcessRecord(logical_decoding_ctx, logical_decoding_ctx->reader);
 
-		sentPtr = logical_decoding_ctx->reader->EndRecPtr;
+		if (IsYugaByteEnabled() &&
+			MyReplicationSlot->yb_lsn_type == CRS_HYBRID_TIME)
+			sentPtr = YbGetHybridTimeSentPtr(yb_record);
+		else
+			sentPtr = logical_decoding_ctx->reader->EndRecPtr;
 
 		/* YB: test hook to send a keepalive after every record. */
 		if (IsYugaByteEnabled() && yb_test_walsender_keepalive_after_each_record)
@@ -4109,6 +4116,9 @@ XLogSendLogical(void)
 				WalSndShutdown();
 		}
 	}
+	else if (IsYugaByteEnabled() &&
+			 MyReplicationSlot->yb_lsn_type == CRS_HYBRID_TIME)
+		sentPtr = YbGetHybridTimeSentPtr(NULL);
 
 	/*
 	 * If first time through in this session, initialize flushPtr.  Otherwise,
@@ -4920,30 +4930,15 @@ WalSndKeepalive(bool requestReply, XLogRecPtr writePtr)
 
 	XLogRecPtr	yb_keepalive_ptr = XLogRecPtrIsInvalid(writePtr) ? sentPtr : writePtr;
 
+	/*
+	 * YB: Remember a position that the VWAL's safe time vouches for, so that
+	 * YBCReadRecord can check that no record arrives late.
+	 */
 	if (IsYugaByteEnabled() &&
 		MyReplicationSlot != NULL &&
-		MyReplicationSlot->yb_lsn_type == CRS_HYBRID_TIME)
-	{
-		uint64		yb_safe_time;
-
-		if (yb_keepalive_ptr > 0)
-			yb_keepalive_ptr -= 1;
-
-		/*
-		 * sentPtr stays put while the publisher is idle, but the VWAL's safe
-		 * time does not.  Every transaction committing below it has been sent
-		 * and none sent later commits below it, and on a HYBRID_TIME slot an
-		 * LSN is a commit hybrid time, so the safe time less 1 is a position
-		 * as well (a record may still commit exactly at it): report whichever
-		 * is later.
-		 */
-		yb_safe_time = YBCGetVirtualWalSafeTime();
-		if (yb_safe_time > 0 && yb_safe_time - 1 > yb_keepalive_ptr)
-		{
-			yb_keepalive_ptr = yb_safe_time - 1;
-			YBCSetLastKeepalivePosition(yb_keepalive_ptr);
-		}
-	}
+		MyReplicationSlot->yb_lsn_type == CRS_HYBRID_TIME &&
+		yb_keepalive_ptr < YBCGetVirtualWalSafeTime())
+		YBCSetLastKeepalivePosition(yb_keepalive_ptr);
 
 	/* construct the message... */
 	resetStringInfo(&output_message);
@@ -5187,4 +5182,41 @@ bool
 YbIsWalsenderReplicationActive(void)
 {
 	return replication_active;
+}
+
+/*
+ * The new sentPtr of a HYBRID_TIME slot after reading the given record, or NULL
+ * if there was none to read.
+ *
+ * As in PG, every transaction committing before sentPtr has been sent, and
+ * confirming sentPtr doesn't confirm a transaction that hasn't been sent in
+ * full.  All records of a transaction have its commit time as their LSN, so
+ * only its COMMIT moves sentPtr past that, to the end_lsn sent with it.  The
+ * other records move sentPtr to just below it: transactions are read in commit
+ * order.
+ *
+ * With nothing to read, sentPtr follows the VWAL's safe time, as PG's sentPtr
+ * follows WAL that has nothing for the client.  A record may still commit
+ * exactly at the safe time, and confirming an LSN confirms a transaction that
+ * commits at it, hence the safe time less 1.
+ */
+static XLogRecPtr
+YbGetHybridTimeSentPtr(const YbVirtualWalRecord *record)
+{
+	uint64		safe_time;
+
+	if (record == NULL)
+	{
+		safe_time = YBCGetVirtualWalSafeTime();
+		return safe_time > 0 ? Max(sentPtr, safe_time - 1) : sentPtr;
+	}
+
+	/* A DDL record that isn't part of a transaction has no LSN. */
+	if (!XLogRecPtrIsValid(record->lsn))
+		return sentPtr;
+
+	if (record->action == YB_PG_ROW_MESSAGE_ACTION_COMMIT)
+		return record->lsn + 1;
+
+	return record->lsn - 1;
 }
