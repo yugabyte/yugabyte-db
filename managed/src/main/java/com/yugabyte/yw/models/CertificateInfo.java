@@ -40,10 +40,8 @@ import jakarta.persistence.UniqueConstraint;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
-import java.nio.file.Paths;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -53,8 +51,10 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import lombok.Getter;
 import lombok.Setter;
+import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import play.data.validation.Constraints;
@@ -594,29 +594,40 @@ public class CertificateInfo extends Model {
                   "The certificate is still referenced by %s and cannot be deleted.",
                   referencingTable));
     }
-    if (isTemporary(certificate)) {
-      certificate.deleteTemporaryFiles();
-    } else {
-      File certDirectory = new File(certificate.getCertificate()).getParentFile();
+    File certDirectory = new File(certificate.getCertificate()).getParentFile();
+    if (certDirectory.getName().equals(certUUID.toString())) {
       FileData.deleteFiles(certDirectory.getAbsolutePath(), true);
+    } else {
+      certificate.deleteUnsharedFiles();
     }
     LOG.info("Successfully deleted the certificate: {}", certUUID);
   }
 
-  // A temporary cert lives in the directory of the CA it was copied from and may still use that
-  // CA's private key, so only the files made for the temporary cert can go.
-  private void deleteTemporaryFiles() {
-    for (String path : Arrays.asList(getCertificate(), getPrivateKey())) {
-      if (path == null || !new File(path).getName().contains("ca.multi.root")) {
-        continue;
-      }
-      FileData.deleteFileFromDB(path);
-      try {
-        Files.deleteIfExists(Paths.get(path));
-      } catch (IOException e) {
-        LOG.error("Failed to delete temporary cert file {}", path, e);
-      }
-    }
+  // A root CA rotation keeps its temporary copies of a CA in that CA's directory. A copy can use
+  // the same files as the CA or as another copy, so only the files that no other cert uses can go.
+  private void deleteUnsharedFiles() {
+    Set<File> sharedFiles =
+        getAll().stream()
+            .filter(cert -> !cert.getUuid().equals(getUuid()))
+            .flatMap(CertificateInfo::streamFiles)
+            .collect(Collectors.toSet());
+    streamFiles(this)
+        .filter(file -> !sharedFiles.contains(file))
+        .forEach(
+            file -> {
+              FileData.deleteFileFromDB(file.getPath());
+              try {
+                Files.deleteIfExists(file.toPath());
+              } catch (IOException e) {
+                LOG.error("Failed to delete cert file {}", file, e);
+              }
+            });
+  }
+
+  private static Stream<File> streamFiles(CertificateInfo cert) {
+    return Stream.of(cert.getCertificate(), cert.getPrivateKey())
+        .filter(StringUtils::isNotEmpty)
+        .map(File::new);
   }
 
   public void checkEditable(UUID certUUID, UUID customerUUID) {

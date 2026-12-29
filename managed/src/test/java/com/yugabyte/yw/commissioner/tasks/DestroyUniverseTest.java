@@ -60,6 +60,7 @@ import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -72,6 +73,7 @@ import org.jboss.logging.MDC;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
@@ -91,6 +93,8 @@ import play.libs.Json;
 public class DestroyUniverseTest extends UniverseModifyBaseTest {
 
   @Rule public MockitoRule rule = MockitoJUnit.rule();
+
+  @Rule public TemporaryFolder tempFolder = new TemporaryFolder();
 
   private CustomerConfig s3StorageConfig;
 
@@ -122,12 +126,19 @@ public class DestroyUniverseTest extends UniverseModifyBaseTest {
     providerInitializer.setAccessCode("demo-access");
     providerInitializer.setDeviceInfo(ApiUtils.getDummyDeviceInfo(1, 100));
 
-    String caFile = createTempFile("destroy_universe_test", "ca.crt", "test content");
-    certFolder = new File(caFile).getParentFile();
+    UUID certUuid = UUID.randomUUID();
     try {
+      certFolder = tempFolder.newFolder(certUuid.toString());
       certInfo =
-          ModelFactory.createCertificateInfo(
-              defaultCustomer.getUuid(), caFile, CertConfigType.SelfSigned);
+          CertificateInfo.create(
+              certUuid,
+              defaultCustomer.getUuid(),
+              "test-ca",
+              new Date(),
+              new Date(),
+              "",
+              createTempFile(certFolder.getPath(), "ca.crt", "test content"),
+              CertConfigType.SelfSigned);
     } catch (Exception e) {
       fail(e.getMessage());
     }

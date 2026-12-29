@@ -136,6 +136,45 @@ public class CertificateInfoTest extends FakeDBApplication {
     }
   }
 
+  // A Kubernetes rotation copies the old CA before MultiCert gives the copy a file of its own. If
+  // it stops in between, the copy still points at the CA's own file.
+  @Test
+  public void testDeleteLeftoverCopyKeepsCAInUse() throws Exception {
+    CertificateInfo rootCA = CertificateInfo.get(certIdList.get(0));
+    Universe universe = createUniverse(customer.getId(), rootCA.getUuid());
+    UUID copy = CertificateHelper.getTemporaryRootCAUUID(universe);
+    assertNotEquals(rootCA.getUuid(), copy);
+    assertEquals(rootCA.getCertificate(), CertificateInfo.get(copy).getCertificate());
+
+    CertificateInfo.delete(copy, customer.getUuid());
+
+    assertNull(CertificateInfo.get(copy));
+    for (String path : List.of(rootCA.getCertificate(), rootCA.getPrivateKey())) {
+      assertTrue(path, new File(path).exists());
+      assertNotNull(path, FileData.getFromFile(FileData.getRelativePath(path)));
+    }
+  }
+
+  // Before a retry reused the temporary cert, each one made another copy with the same file.
+  @Test
+  public void testDeleteTemporaryKeepsFileOfAnotherTemporary() throws Exception {
+    CertificateInfo oldCA = CertificateInfo.get(certIdList.get(0));
+    File multiCert =
+        new File(new File(oldCA.getCertificate()).getParentFile(), "test.ca.multi.root.crt");
+    FileUtils.write(multiCert, "certs", StandardCharsets.UTF_8);
+    CertificateInfo inUse =
+        CertificateInfo.createCopy(oldCA, "temporary-1", multiCert.getAbsolutePath());
+    CertificateInfo leftover =
+        CertificateInfo.createCopy(inUse, "temporary-2", multiCert.getAbsolutePath());
+
+    CertificateInfo.delete(leftover.getUuid(), customer.getUuid());
+    assertTrue(multiCert.exists());
+
+    CertificateInfo.delete(inUse.getUuid(), customer.getUuid());
+    assertFalse(multiCert.exists());
+    assertTrue(new File(oldCA.getCertificate()).exists());
+  }
+
   @Test
   public void testGetAllWithNoUniverses() {
     List<CertificateInfo> certificateInfoList = CertificateInfo.getAll(customer.getUuid());
