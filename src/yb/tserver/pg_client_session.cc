@@ -1739,11 +1739,16 @@ bool IsTableLockTypeGlobal(TableLockType lock_type) {
   FATAL_INVALID_ENUM_VALUE(TableLockType, lock_type);
 }
 
-Status MergeStatus(Status&& main, Status&& aux) {
-  if (!main.ok() && !aux.ok()) {
-    return main.CloneAndPrepend(aux.message());
-  }
-  return std::move(main.ok() ? aux : main);
+Status MergeStatus(Status&& main, std::same_as<Status> auto&&... aux) {
+  Status result = std::move(main);
+  const auto merge = [&result](Status&& status) {
+    if (status.ok()) {
+      return;
+    }
+    result = result.ok() ? std::move(status) : result.CloneAndPrepend(status.message());
+  };
+  (merge(std::move(aux)), ...);
+  return result;
 }
 
 template <typename Request>
@@ -2643,18 +2648,23 @@ class PgClientSession::Impl {
 
   Status CleanupObjectLocks() {
     // Release session object locks if any.
+    Status session_locks_status;
     if (auto txn = GetSessionData(PgClientSessionKind::kPgSession).transaction; txn) {
       VLOG_WITH_FUNC(1) << "Releasing session object locks of txn " << txn->id().ToString();
       auto release_req = std::make_shared<master::ReleaseObjectLocksGlobalRequestPB>(
           ReleaseRequestFor<master::ReleaseObjectLocksGlobalRequestPB>(
               instance_uuid(), txn->id(), std::nullopt /* subtxn */, lease_epoch_,
               context_.clock.get()));
-      RSTATUS_DCHECK_OK(ReleaseWithRetriesGlobal(
-          client_, ts_lock_manager(), txn->id(), std::nullopt /* subtxn */, release_req));
+      session_locks_status = ReleaseWithRetriesGlobal(
+          client_, ts_lock_manager(), txn->id(), std::nullopt /* subtxn */, release_req);
+      // This should never happen, since we do not return error statuses on requests that do not
+      // wait. Sanity check in case code changes.
+      DCHECK_OK(session_locks_status);
     }
     auto deadline = CoarseMonoClock::Now() +
                     MonoDelta::FromMilliseconds(FLAGS_tserver_yb_client_default_timeout_ms);
     return MergeStatus(
+        std::move(session_locks_status),
         ReleaseObjectLocksIfNecessary(
             GetSessionData(PgClientSessionKind::kPlain).transaction, PgClientSessionKind::kPlain,
             deadline),

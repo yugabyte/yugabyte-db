@@ -660,10 +660,12 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
                                       const SubTransactionId sub_txn_id,
                                       YsqlDdlSubTransactionRollbackState state);
 
-  // Returns true if txn has a DDL verification entry, in which case the caller must not apply its
-  // release request yet. txn's locks are then released when the entry goes away: by the DDL
-  // verifier once txn finishes, or by txn's own release-all if the entry was erased while txn was
-  // running.
+  // Returns true if the caller cannot apply a release request yet due to outstanding DocDB schema
+  // changes.
+  // If subtxn_id = 0, checks for all outstanding schema changes for the transaction.
+  // If subtxn_id != 0, checks only for schema changes of subtransactions with id >= subtxn_id. This
+  // is safe because the caller has already finished the DocDB schema rollback to subtxn_id 
+  // (pg_client_session.cc RollbackToSubTransaction), which removes those tables from the entry. 
   bool DeferObjectLockReleaseToDdlVerifier(
       TransactionId txn, SubTransactionId subtxn_id, bool release_all)
       EXCLUDES(ddl_txn_verifier_mutex_);

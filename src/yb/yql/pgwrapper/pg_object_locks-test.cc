@@ -4578,6 +4578,48 @@ TEST_F(PgObjectLocksTestRF1, TestSubtxnReacquireExclusiveInProgressRelease) {
   ASSERT_OK(conn.Execute("ROLLBACK"));
 }
 
+class PgObjectLocksTestMasterFailover : public PgObjectLocksTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
+    PgObjectLocksTest::UpdateMiniClusterOptions(opts);
+    opts->extra_master_flags.emplace_back("--ysql_yb_enable_ddl_savepoint_support=true");
+    opts->extra_tserver_flags.emplace_back("--ysql_yb_enable_ddl_savepoint_support=true");
+  }
+
+  int GetNumMasters() const override { return 3; }
+};
+
+TEST_F(PgObjectLocksTestMasterFailover, SubtxnReleaseDeferralAfterMasterFailover) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE altered(k INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE locked(k INT PRIMARY KEY)"));
+
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.Execute("SAVEPOINT a"));
+  constexpr auto kAlterSubtxnId = 2;
+  ASSERT_OK(conn.Execute("ALTER TABLE altered ADD COLUMN v INT"));
+  const auto txn_id =
+      ASSERT_RESULT(conn.FetchRow<std::string>("SELECT yb_get_current_transaction()::text"));
+
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader());
+
+  ASSERT_OK(conn.Execute("SAVEPOINT b"));
+  ASSERT_OK(conn.Execute("LOCK TABLE locked IN ACCESS EXCLUSIVE MODE"));
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT b"));
+  auto other_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(other_conn.Execute("SET lock_timeout = '2s'"));
+  ASSERT_OK(other_conn.Fetch("SELECT * FROM locked"));
+
+  // The locks of the subtransaction of the ALTER must not be released before its DocDB schema
+  // change is resolved. yb-admin sends the release without rolling the schema back first.
+  ASSERT_NOK(cluster_->CallYbAdmin(
+      {"unsafe_release_object_locks_global", txn_id, AsString(kAlterSubtxnId)},
+      5s * kTimeMultiplier));
+  ASSERT_NOK_STR_CONTAINS(other_conn.Fetch("SELECT * FROM altered"), "lock timeout");
+
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+}
+
 // Forces a full relcache preload on every new connection.
 class PgObjectLocksTestRF1FullPreload : public PgObjectLocksTestRF1 {
  protected:
