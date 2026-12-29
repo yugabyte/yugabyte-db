@@ -197,14 +197,6 @@ public class CustomerConfKeys extends RuntimeConfigKeysModule {
               + " everything it collects to an external Perf Advisor",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
-  public static final ConfKeyInfo<Boolean> enableUniverseOverviewRedesign =
-      new ConfKeyInfo<>(
-          "yb.ui.feature_flags.universe_overview_redesign",
-          ScopeType.CUSTOMER,
-          "Enable redesigned universe overview page",
-          "Shows the redesigned Overview tab on the universe details page",
-          ConfDataType.BooleanType,
-          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static ConfKeyInfo<Integer> backupGcNumberOfRetries =
       new ConfKeyInfo<>(
           "yb.backupGC.number_of_retries",
