@@ -57,7 +57,8 @@ export const getPodCounts = (universe: Universe, cluster: ClusterSpec) => {
   const isMaster = (n: (typeof nodes)[0]) =>
     n.dedicated_to === 'MASTER' || (n.is_master && !n.is_tserver);
   return {
-    MASTER: nodes.filter(isMaster).length,
+    // Without node data, a dedicated universe still has one master per replica.
+    MASTER: nodes.filter(isMaster).length || (cluster.replication_factor ?? 1),
     TSERVER: nodes.filter((n) => !isMaster(n)).length || cluster.num_nodes
   };
 };

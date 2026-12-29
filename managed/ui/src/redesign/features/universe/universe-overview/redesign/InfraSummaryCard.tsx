@@ -56,6 +56,11 @@ export const InfraSummaryCard: FC<{ universe: Universe; hasSettingsTab: boolean 
 }) => {
   const classes = useStyles();
   const { t } = useTranslation();
+  const isCostShownInUi = useSelector((state: any) =>
+    state.customer.runtimeConfigs?.data?.configEntries?.some(
+      (c: any) => c.key === 'yb.ui.show_cost' && c.value === 'true'
+    )
+  );
   const canSeeCosts = useSelector((state: any) =>
     isEnabled(state.customer.currentCustomer.data.features, 'universes.details.overview.costs')
   );
@@ -93,7 +98,7 @@ export const InfraSummaryCard: FC<{ universe: Universe; hasSettingsTab: boolean 
     new Set(clusters.flatMap((c) => getClouds(c).map((cloud) => cloud.code)))
   );
   const labels = codes.map(cloudLabel).sort();
-  const showCost = canSeeCosts && !k8s && !!resources?.pricing_known;
+  const showCost = isCostShownInUi && canSeeCosts && !k8s && !!resources?.pricing_known;
 
   const groups = [
     <Metadata key="providers" label="Infrastructure Providers">

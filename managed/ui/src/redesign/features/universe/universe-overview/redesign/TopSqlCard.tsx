@@ -7,6 +7,8 @@ import {
   MonitoringItem,
   getMonitoringItemPath
 } from '../../../../../components/universes/Monitoring/monitoringUrlHelpers';
+import { Highlighter } from '../../../../../helpers/Highlighter';
+import { formatQueryTime } from '../../../../../components/metrics/MetricsPanel/QueryDisplayPanel';
 import { DrillLink, OverviewCard } from './OverviewCard';
 
 const useStyles = makeStyles({
@@ -32,6 +34,7 @@ const useStyles = makeStyles({
   },
   snippet: {
     height: 26,
+    margin: 0,
     padding: '0 8px',
     background: '#F5F7F9',
     border: '1px solid #DFE5ED',
@@ -42,22 +45,22 @@ const useStyles = makeStyles({
     whiteSpace: 'nowrap',
     overflow: 'hidden',
     textOverflow: 'ellipsis'
-  },
-  kw: { color: '#D92525' }
+  }
 });
-
-const SQL_KEYWORDS =
-  /\b(create table if not exists|insert into|delete from|select|update|values|where|from|set|on conflict|on)\b/gi;
 
 export const TopSqlCard: FC<{ universeUUID: string; limit?: number }> = ({
   universeUUID,
   limit = 5
 }) => {
   const classes = useStyles();
-  const { ysqlQueries } = useSlowQueriesApi({ universeUUID, enabled: true });
+  // Same opt-in as the old overview and the Slow Queries tab.
+  const enabled = localStorage.getItem('__yb_query_monitoring__') === 'true';
+  const { ysqlQueries } = useSlowQueriesApi({ universeUUID, enabled });
   const top = [...ysqlQueries]
     .sort((a: any, b: any) => b.total_time - a.total_time)
     .slice(0, limit);
+
+  if (!enabled) return null;
 
   return (
     <OverviewCard title="Top SQL Statements">
@@ -71,19 +74,9 @@ export const TopSqlCard: FC<{ universeUUID: string; limit?: number }> = ({
         {top.map((q: any) => (
           <div key={q.queryid} className={classes.row}>
             <div className={classes.query}>
-              <div className={classes.snippet}>
-                {q.query.split(SQL_KEYWORDS).map((part: string, i: number) =>
-                  i % 2 ? (
-                    <span key={i} className={classes.kw}>
-                      {part}
-                    </span>
-                  ) : (
-                    part
-                  )
-                )}
-              </div>
+              <Highlighter type="sql" text={q.query} element="pre" className={classes.snippet} />
             </div>
-            <div className={classes.num}>{(q.total_time / 1000).toFixed(2)} s</div>
+            <div className={classes.num}>{formatQueryTime(q.total_time)}</div>
             <div className={classes.num}>{q.mean_time.toFixed(1)} ms</div>
             <div className={classes.db}>{q.datname}</div>
           </div>

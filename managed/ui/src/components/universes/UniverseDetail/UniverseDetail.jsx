@@ -934,7 +934,11 @@ class UniverseDetail extends Component {
                   universeUUID={universe.currentUniverse.data.universeUUID}
                   universeLbState={universeLbState}
                   healthCheck={universe.healthCheck}
-                  hasSettingsTab={!!isV2EditUniverseUIEnabled}
+                  hasSettingsTab={!!isV2EditUniverseUIEnabled && !isReadOnlyUniverse}
+                  hasHealthTab={
+                    !isReadOnlyUniverse &&
+                    isNotHidden(currentCustomer.data.features, 'universes.details.health')
+                  }
                 />
               </>
             ) : (

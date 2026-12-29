@@ -103,7 +103,10 @@ describe('kubernetes universes', () => {
     expect(isKubernetes(k8s)).toBe(true);
     expect(isDedicated(k8s)).toBe(true);
     expect(getPodCounts(universe(pods as any, k8s), k8s)).toEqual({ MASTER: 3, TSERVER: 6 });
-    expect(getPodCounts(universe([], k8s), k8s)).toEqual({ MASTER: 0, TSERVER: 6 });
+    expect(getPodCounts(universe([], k8s), k8s)).toEqual({
+      MASTER: cluster.replication_factor,
+      TSERVER: 6
+    });
   });
 
   it('flags on-prem placements', () => {

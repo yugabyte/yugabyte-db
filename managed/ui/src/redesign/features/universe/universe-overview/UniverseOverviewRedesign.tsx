@@ -43,13 +43,15 @@ interface Props {
   universeLbState: any;
   healthCheck: any;
   hasSettingsTab: boolean;
+  hasHealthTab: boolean;
 }
 
 export const UniverseOverviewRedesign: FC<Props> = ({
   universeUUID,
   universeLbState,
   healthCheck,
-  hasSettingsTab
+  hasSettingsTab,
+  hasHealthTab
 }) => {
   const classes = useStyles();
   const dispatch = useDispatch<any>();
@@ -59,27 +61,37 @@ export const UniverseOverviewRedesign: FC<Props> = ({
   const { data: universe, refetch } = useGetUniverse(universeUUID);
   const tasks = useSelector((state: any) =>
     (state.tasks.customerTaskList as Task[] | undefined)?.filter(
-      (task) => task.targetUUID === universeUUID && task.target === TargetType.UNIVERSE
+      (task) => task.targetUUID === universeUUID
     )
   );
+  const updateInProgress = useSelector(
+    (state: any) => !!state.universe.currentUniverse?.data?.universeDetails?.updateInProgress
+  );
+  // Read replica tasks target a Cluster, so any target counts as running.
   const isTaskRunning = !!tasks?.some((task) => ACTIVE_TASK_STATES.includes(task.status));
-  const createTaskStatus = tasks?.find((task) => task.type === 'Create')?.status;
+  const createTaskStatus = tasks?.find(
+    (task) => task.target === TargetType.UNIVERSE && task.type === 'Create'
+  )?.status;
   const previous = useRef({ isTaskRunning, createTaskStatus });
 
   // Acts on changes only: the tab remounts on every visit, with old tasks still in the list.
   useEffect(() => {
     const before = previous.current;
     previous.current = { isTaskRunning, createTaskStatus };
-    if (before.isTaskRunning && !isTaskRunning) void refetch();
+    if (before.isTaskRunning && !isTaskRunning) {
+      void refetch().then(({ data }) => {
+        // The LB state API rejects paused universes.
+        if (data?.info?.universe_paused) return;
+        dispatch(fetchUniverseLbState(universeUUID)).then((response: any) =>
+          dispatch(fetchUniverseLbStateResponse(response.payload))
+        );
+      });
+    }
     const justCreated =
       !!before.createTaskStatus &&
       before.createTaskStatus !== TaskState.SUCCESS &&
       createTaskStatus === TaskState.SUCCESS;
-    if (!justCreated) return;
-    dispatch(fetchUniverseLbState(universeUUID)).then((response: any) =>
-      dispatch(fetchUniverseLbStateResponse(response.payload))
-    );
-    if (!isHealthDisabled) {
+    if (justCreated && !isHealthDisabled) {
       dispatch(getHealthCheck(universeUUID)).then((response: any) =>
         dispatch(getHealthCheckResponse(response.payload))
       );
@@ -98,6 +110,8 @@ export const UniverseOverviewRedesign: FC<Props> = ({
           healthCheck={healthCheck}
           lbState={universeLbState?.data}
           hideDbCheck={isHealthDisabled}
+          hasHealthTab={hasHealthTab}
+          updateInProgress={updateInProgress}
         />
         <InstanceConfigCard universe={universe} hasSettingsTab={hasSettingsTab} />
       </div>

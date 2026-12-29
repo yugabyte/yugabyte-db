@@ -53,13 +53,21 @@ interface Props {
   healthCheck: any;
   lbState: { isEnabled?: boolean; isIdle?: boolean } | undefined;
   hideDbCheck?: boolean;
+  hasHealthTab: boolean;
+  updateInProgress: boolean;
 }
 
-export const HealthCheckCard: FC<Props> = ({ universeUUID, healthCheck, lbState, hideDbCheck }) => {
+export const HealthCheckCard: FC<Props> = ({
+  universeUUID,
+  healthCheck,
+  lbState,
+  hideDbCheck,
+  hasHealthTab,
+  updateInProgress
+}) => {
   const classes = useStyles();
   const last = healthCheck?.data?.length ? healthCheck.data[healthCheck.data.length - 1] : null;
   const errors = last?.data?.filter((c: any) => c.has_error).length ?? 0;
-  const lbOk = !!lbState?.isEnabled && !!lbState?.isIdle;
 
   // Same three-state DB check as the design: not completed / unhealthy / healthy.
   const db: { Heart: FC<any>; Icon: FC<any>; text: string; tone: Tone } = !last
@@ -73,11 +81,25 @@ export const HealthCheckCard: FC<Props> = ({ universeUUID, healthCheck, lbState,
         }
       : { Heart: HealthyIcon, Icon: CheckIcon, text: 'All checks passed', tone: 'healthy' };
 
-  const lbText = !lbState?.isEnabled
-    ? 'Load balancer disabled'
-    : lbState.isIdle
-      ? 'Balanced'
-      : 'Not balanced';
+  // An empty state means it was not fetched: paused, task in progress or still loading.
+  const lb: { Heart: FC<any>; Icon: FC<any>; text: string; tone: Tone } =
+    updateInProgress || lbState?.isEnabled === undefined
+      ? {
+          Heart: NotCompletedIcon,
+          Icon: NoneIcon,
+          text: updateInProgress ? 'Universe task in progress' : 'Status unavailable',
+          tone: 'neutral'
+        }
+      : !lbState.isEnabled
+        ? { Heart: UnhealthyIcon, Icon: ErrorIcon, text: 'Load balancer disabled', tone: 'error' }
+        : lbState.isIdle
+          ? { Heart: HealthyIcon, Icon: CheckIcon, text: 'Balanced', tone: 'healthy' }
+          : {
+              Heart: NotCompletedIcon,
+              Icon: NoneIcon,
+              text: 'Load balance in progress',
+              tone: 'neutral'
+            };
 
   return (
     <OverviewCard title="Health Check" bodyless>
@@ -98,18 +120,20 @@ export const HealthCheckCard: FC<Props> = ({ universeUUID, healthCheck, lbState,
                   </span>
                 )}
               </div>
-              <DrillLink to={`/universes/${universeUUID}/health`}>Last Report</DrillLink>
+              {hasHealthTab && (
+                <DrillLink to={`/universes/${universeUUID}/health`}>Last Report</DrillLink>
+              )}
             </div>
             <div className={classes.divider} />
           </>
         )}
         <div className={classes.item}>
-          {lbOk ? <HealthyIcon width={40} height={40} /> : <UnhealthyIcon width={40} height={40} />}
+          <lb.Heart width={40} height={40} />
           <div className={classes.title}>Cluster Load Balancer</div>
           <div className={classes.result}>
-            <span className={`${classes.status} ${lbOk ? classes.healthy : classes.error}`}>
-              {lbOk ? <CheckIcon /> : <ErrorIcon />}
-              {lbText}
+            <span className={`${classes.status} ${classes[lb.tone]}`}>
+              <lb.Icon />
+              {lb.text}
             </span>
           </div>
         </div>

@@ -12,6 +12,20 @@ import {
 import './MetricsPanel.scss';
 
 const GRAPH_COL_WIDTH = 192;
+
+export const formatQueryTime = (num) => {
+  let timeStr = `${num.toFixed(1)} ms`;
+  if (num > 36000000000) {
+    // Ten thousand hours
+    timeStr = `${(num / 3600000.0).toExponential(3)} h`;
+  } else if (num > 3600000) {
+    timeStr = `${(num / 3600000.0).toFixed(2)} h`;
+  } else if (num > 10000) {
+    timeStr = `${(num / 1000.0).toFixed(2)} s`;
+  }
+  return timeStr;
+};
+
 export const QueryDisplayPanel = ({ universeUUID, enabled }) => {
   const { ysqlQueries } = useSlowQueriesApi({
     universeUUID,
@@ -26,15 +40,7 @@ export const QueryDisplayPanel = ({ universeUUID, enabled }) => {
   const highestMaxTime = maxBy(topQueries, 'max_time')?.max_time;
 
   const getTimeBarFormat = (num) => {
-    let timeStr = `${num.toFixed(1)} ms`;
-    if (num > 36000000000) {
-      // Ten thousand hours
-      timeStr = `${(num / 3600000.0).toExponential(3)} h`;
-    } else if (num > 3600000) {
-      timeStr = `${(num / 3600000.0).toFixed(2)} h`;
-    } else if (num > 10000) {
-      timeStr = `${(num / 1000.0).toFixed(2)} s`;
-    }
+    const timeStr = formatQueryTime(num);
     return (
       <div>
         {timeStr}

@@ -79,19 +79,21 @@ export const InstanceConfigCard: FC<{ universe: Universe; hasSettingsTab: boolea
       ];
     }
     const seen = new Map<string, ReturnType<typeof getNodeTypes>[0]>();
-    getNodeTypes(universe, cluster).forEach((n) => seen.set(`${n.code}/${n.instanceType}`, n));
+    getNodeTypes(universe, cluster).forEach((n) =>
+      seen.set(`${n.providerUUID}/${n.instanceType}`, n)
+    );
     const masters =
       cluster === primary && dedicated ? getNodeTypes(universe, cluster, 'MASTER') : [];
     return Array.from(seen.values()).map((n) => {
       const bundles = providers.find((p) => p.uuid === n.providerUUID)?.imageBundles ?? [];
-      const bundle =
-        bundles.find((b: any) => b.uuid === getImageBundleUUID(cluster, n.providerUUID)) ??
-        bundles.find((b: any) => b.useAsDefault);
+      const bundle = bundles.find(
+        (b: any) => b.uuid === getImageBundleUUID(cluster, n.providerUUID)
+      );
       const master = Array.from(
         new Set(masters.filter((m) => m.code === n.code).map((m) => m.instanceType))
       ).join(', ');
       return {
-        key: `${n.code}/${n.instanceType}`,
+        key: `${n.providerUUID}/${n.instanceType}`,
         code: n.code,
         instance: n.instanceType,
         master: cluster === primary ? master || '-' : '',

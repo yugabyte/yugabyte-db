@@ -1,11 +1,11 @@
 // Copyright YugabyteDB, Inc.
 
 import { useQueries, useQuery } from 'react-query';
-import { api, instanceTypeQueryKey } from '../../../../helpers/api';
+import { api, instanceTypeQueryKey, providerQueryKey } from '../../../../helpers/api';
 import { NodeType } from './utils';
 
 export const useProviders = () => {
-  const { data } = useQuery(['overviewProviders'], () => api.fetchProviderList()); // ['providers'] is shared with callers caching the raw axios response
+  const { data } = useQuery(providerQueryKey.ALL, () => api.fetchProviderList());
   return (data ?? []) as any[];
 };
 
