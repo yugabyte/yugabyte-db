@@ -235,6 +235,15 @@ public class YsqlQueryExecutorTest extends PlatformGuiceApplicationBaseTest {
         queries.getAllValues().stream().anyMatch(q -> q.contains("DELETE FROM pg_authid"));
     assertEquals(usesDropRole, dropsRoles);
     assertEquals(!usesDropRole, deletesFromCatalog);
+    // Once the roles are gone, repeating this must not bump the catalog version.
+    boolean bumpsVersionOnlyIfRolesExist =
+        queries.getAllValues().stream()
+            .anyMatch(
+                q ->
+                    q.contains(
+                        "yb_increment_all_db_catalog_versions(true) WHERE EXISTS "
+                            + "(SELECT 1 FROM pg_authid"));
+    assertEquals(!usesDropRole, bumpsVersionOnlyIfRolesExist);
   }
 
   @Test

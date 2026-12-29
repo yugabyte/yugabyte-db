@@ -609,7 +609,7 @@ public class SoftwareUpgradeYB extends SoftwareUpgradeTaskBase {
           ctx.requireYsqlMajorVersionUpgrade,
           ctx.requireAdditionalSuperUserForCatalogUpgrade,
           false /* saveReadyState */,
-          true /* ignorePromoteAutoFlagsErrors */);
+          true /* finalizeInsideUpgrade */);
       endState = UniverseDefinitionTaskParams.SoftwareUpgradeState.Ready;
       isSoftwareRollbackAllowed = false;
     } else if (ctx.upgradeRequireFinalize) {

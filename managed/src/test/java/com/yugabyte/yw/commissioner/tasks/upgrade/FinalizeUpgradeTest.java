@@ -13,6 +13,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -221,6 +222,29 @@ public class FinalizeUpgradeTest extends UpgradeTaskTest {
     assertTrue(deleteRoles > taskTypes.indexOf(TaskType.PromoteAutoFlags));
     assertTrue(deleteRoles < taskTypes.indexOf(TaskType.ManageCatalogUpgradeSuperUser));
     verify(mockYsqlQueryExecutor).deleteServerFileRoles(any(), eq("template1"));
+  }
+
+  @Test
+  public void testFinalizeFailsWhenServerFileRolesDeletionFails() throws Exception {
+    factory.forCustomer(defaultCustomer).setValue(CustomerConfKeys.cloudEnabled.getKey(), "true");
+    when(mockSoftwareUpgradeHelper.isYsqlMajorVersionUpgradeRequired(any(), any(), any()))
+        .thenReturn(true);
+    when(mockClient.getYsqlMajorCatalogUpgradeState())
+        .thenReturn(
+            new GetYsqlMajorCatalogUpgradeStateResponse(
+                0L, null, null, YsqlMajorCatalogUpgradeState.YSQL_MAJOR_CATALOG_UPGRADE_DONE));
+    doThrow(new RuntimeException("ysqlsh failed"))
+        .when(mockYsqlQueryExecutor)
+        .deleteServerFileRoles(any(), any());
+    FinalizeUpgradeParams params = new FinalizeUpgradeParams();
+    params.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    params.upgradeSystemCatalog = true;
+    TaskInfo taskInfo = submitTask(params);
+    assertEquals(Failure, taskInfo.getTaskState());
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertEquals(
+        UniverseDefinitionTaskParams.SoftwareUpgradeState.FinalizeFailed,
+        defaultUniverse.getUniverseDetails().softwareUpgradeState);
   }
 
   @Test

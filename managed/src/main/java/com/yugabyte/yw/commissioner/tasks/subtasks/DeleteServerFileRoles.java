@@ -25,7 +25,10 @@ public class DeleteServerFileRoles extends UniverseTaskBase {
     super(baseTaskDependencies);
   }
 
-  public static class Params extends UniverseTaskParams {}
+  public static class Params extends UniverseTaskParams {
+    // The ignoreErrors of a SubTaskGroup is not enough: the parent task still fails at the end.
+    public boolean ignoreErrors;
+  }
 
   @Override
   protected Params taskParams() {
@@ -42,6 +45,16 @@ public class DeleteServerFileRoles extends UniverseTaskBase {
           universe.getUniverseUUID());
       return;
     }
-    ysqlQueryExecutor.deleteServerFileRoles(universe, DB_NAME);
+    try {
+      ysqlQueryExecutor.deleteServerFileRoles(universe, DB_NAME);
+    } catch (RuntimeException e) {
+      if (!taskParams().ignoreErrors) {
+        throw e;
+      }
+      log.error(
+          "Ignoring failure to delete the server file roles on universe {}",
+          universe.getUniverseUUID(),
+          e);
+    }
   }
 }

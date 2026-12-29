@@ -4399,23 +4399,24 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
         finalizeCatalogUpgrade,
         requireAdditionalSuperUserForCatalogUpgrade,
         true /* saveReadyState */,
-        false /* ignorePromoteAutoFlagsErrors */);
+        false /* finalizeInsideUpgrade */);
   }
 
   /**
    * Finalize subtasks, ending with the Ready state unless {@code saveReadyState} is false; a caller
    * that passes false must save Ready (rollback disallowed) itself, together with the version.
    *
-   * <p>{@code ignorePromoteAutoFlagsErrors} must be true when finalizing inside an upgrade task. A
-   * failure there leaves the universe in UpgradeFailed after rollback was disallowed (and the YSQL
-   * major catalog possibly finalized), and retrying the upgrade re-allows rollback.
+   * <p>{@code finalizeInsideUpgrade} must be true when finalizing inside an upgrade task. It
+   * ignores errors from promoting auto flags and deleting the server file roles: a failure there
+   * leaves the universe in UpgradeFailed after rollback was disallowed (and the YSQL major catalog
+   * possibly finalized), and retrying the upgrade re-allows rollback.
    */
   protected void createFinalizeUpgradeTasks(
       boolean upgradeSystemCatalog,
       boolean finalizeCatalogUpgrade,
       boolean requireAdditionalSuperUserForCatalogUpgrade,
       boolean saveReadyState,
-      boolean ignorePromoteAutoFlagsErrors) {
+      boolean finalizeInsideUpgrade) {
     Universe universe = getUniverse();
 
     createClearSoftwareUpgradeProgressTask();
@@ -4432,7 +4433,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
       // Promote all auto flags upto class External.
       createPromoteAutoFlagTask(
           universe.getUniverseUUID(),
-          ignorePromoteAutoFlagsErrors /* ignoreErrors */,
+          finalizeInsideUpgrade /* ignoreErrors */,
           AutoFlagUtil.EXTERNAL_AUTO_FLAG_CLASS_NAME /* maxClass */);
 
       if (upgradeSystemCatalog) {
@@ -4445,7 +4446,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
               Customer.get(universe.getCustomerId()), CustomerConfKeys.cloudEnabled)) {
         // DB user creation drops these roles; the catalog of the new YSQL major version has
         // them again. The catalog cannot be changed until the upgrade is finalized.
-        createDeleteServerFileRolesTask();
+        createDeleteServerFileRolesTask(finalizeInsideUpgrade /* ignoreErrors */);
       }
 
       if (requireAdditionalSuperUserForCatalogUpgrade) {

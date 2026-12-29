@@ -21,6 +21,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -46,6 +47,7 @@ import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestHelper;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.AutoFlagUtil;
 import com.yugabyte.yw.forms.AZUpgradeState;
@@ -81,6 +83,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.ToIntFunction;
 import java.util.stream.Collectors;
@@ -99,6 +102,7 @@ import org.mockito.junit.MockitoRule;
 import org.yb.CommonTypes;
 import org.yb.WireProtocol.AppStatusPB.ErrorCode;
 import org.yb.client.DeleteSnapshotScheduleResponse;
+import org.yb.client.FinalizeYsqlMajorCatalogUpgradeResponse;
 import org.yb.client.GetYsqlMajorCatalogUpgradeStateResponse;
 import org.yb.client.IsInitDbDoneResponse;
 import org.yb.client.ListSnapshotSchedulesResponse;
@@ -400,6 +404,59 @@ public class SoftwareUpgradeYBTest extends UpgradeTaskTest {
     TaskInfo taskInfo = submitTask(taskParams, defaultUniverse.getVersion());
 
     assertEquals(Success, taskInfo.getTaskState());
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertFalse(defaultUniverse.getUniverseDetails().isSoftwareRollbackAllowed);
+    assertEquals(
+        SoftwareUpgradeState.Ready, defaultUniverse.getUniverseDetails().softwareUpgradeState);
+  }
+
+  @Test
+  public void testAutoFinalizeIgnoresFailedServerFileRolesDeletion() throws Exception {
+    String baseVersion = "2024.2.2.0-b1";
+    String targetVersion = "2025.1.0.0-b1";
+    mockRunYsqlUpgrade();
+    factory.forCustomer(defaultCustomer).setValue(CustomerConfKeys.cloudEnabled.getKey(), "true");
+    TestHelper.updateUniverseVersion(defaultUniverse, baseVersion);
+    when(mockSoftwareUpgradeHelper.isYsqlMajorVersionUpgradeRequired(
+            any(), anyString(), anyString()))
+        .thenReturn(true);
+    when(mockSoftwareUpgradeHelper.checkUpgradeRequireFinalize(anyString(), anyString()))
+        .thenReturn(true);
+    ReleaseManager.ReleaseMetadata rm =
+        ReleaseManager.ReleaseMetadata.create(targetVersion)
+            .withFilePath("yugabyte-" + targetVersion + "-centos-x86_64.tar.gz");
+    when(mockReleaseManager.getReleaseByVersion(anyString()))
+        .thenReturn(new ReleaseContainer(rm, mockCloudUtilFactory, mockConfig, mockReleasesUtils));
+    when(mockClient.setFlag(any(), anyString(), anyString(), anyBoolean())).thenReturn(true);
+    AtomicReference<YsqlMajorCatalogUpgradeState> catalogState =
+        new AtomicReference<>(
+            YsqlMajorCatalogUpgradeState.YSQL_MAJOR_CATALOG_UPGRADE_PENDING_FINALIZE_OR_ROLLBACK);
+    when(mockClient.getYsqlMajorCatalogUpgradeState())
+        .thenAnswer(
+            i -> new GetYsqlMajorCatalogUpgradeStateResponse(0L, null, null, catalogState.get()));
+    when(mockClient.finalizeYsqlMajorCatalogUpgrade())
+        .thenAnswer(
+            i -> {
+              catalogState.set(YsqlMajorCatalogUpgradeState.YSQL_MAJOR_CATALOG_UPGRADE_DONE);
+              return new FinalizeYsqlMajorCatalogUpgradeResponse(0L, null, null);
+            });
+    doThrow(new RuntimeException("ysqlsh failed"))
+        .when(mockYsqlQueryExecutor)
+        .deleteServerFileRoles(any(), any());
+    mockDBServerVersion(
+        baseVersion,
+        targetVersion,
+        defaultUniverse.getMasters().size() + defaultUniverse.getTServers().size());
+
+    SoftwareUpgradeParams taskParams = new SoftwareUpgradeParams();
+    taskParams.ybSoftwareVersion = targetVersion;
+    taskParams.upgradeOption = UpgradeOption.NON_ROLLING_UPGRADE;
+    taskParams.rollbackSupport = false;
+    taskParams.clusters.add(defaultUniverse.getUniverseDetails().getPrimaryCluster());
+    TaskInfo taskInfo = submitTask(taskParams, defaultUniverse.getVersion());
+
+    assertEquals(Success, taskInfo.getTaskState());
+    verify(mockYsqlQueryExecutor).deleteServerFileRoles(any(), any());
     defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
     assertFalse(defaultUniverse.getUniverseDetails().isSoftwareRollbackAllowed);
     assertEquals(
