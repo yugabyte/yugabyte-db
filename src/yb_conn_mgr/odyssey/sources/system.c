@@ -13,7 +13,7 @@
 #include <libpq-fe.h>
 #include <unistd.h>
 
-#include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
+#include <ysql_conn_mgr_stats.h>
 
 /* Max number connection attempts during the warmup process. */
 #define YB_MAX_CONNECTION_ATTEMPTS 10

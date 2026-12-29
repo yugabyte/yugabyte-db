@@ -12,7 +12,7 @@
 #include <stdio.h>
 #include <time.h>
 
-#include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
+#include <ysql_conn_mgr_stats.h>
 
 /*
  * Returns the index in the stats array where the stats for given db_oid and user_oid are
