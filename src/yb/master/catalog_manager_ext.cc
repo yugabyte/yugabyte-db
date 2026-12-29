@@ -3559,8 +3559,7 @@ void CatalogManager::CleanupHiddenTables(
     if (!oids) {
       return false;
     }
-    const auto pg_table_oid = table.GetPgTableOid();
-    if (!pg_table_oid.ok() || !oids->contains(*pg_table_oid)) {
+    if (!IsRewriteOfStreamTable(*oids, table)) {
       return false;
     }
     TEST_SYNC_POINT("CatalogManager::CleanupHiddenTables:RetainedForUnprocessedReplacement");

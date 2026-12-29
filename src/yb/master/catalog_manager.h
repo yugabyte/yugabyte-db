@@ -1896,14 +1896,15 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   std::unordered_set<uint32_t> GetPgTableOidsOfCDCSDKStreamTables(const TableIds& table_ids) const
       REQUIRES_SHARED(mutex_);
 
-  // Returns the replica identity to store for 'table', which is being added to the stream. A stream
-  // keeps the replica identity that a table had when it joined, so a table that replaces another
-  // one of the stream (TRUNCATE or a table rewrite) takes over the one stored for that table. The
-  // walsender has one replica identity per PG table, so it could not handle two different ones.
-  // Only a logical replication stream takes over the replica identity: for a gRPC stream, the
-  // master deletes the replaced table right away.
+  // Returns the replica identity to store for 'table_id', which is being added to the stream. A
+  // stream keeps the replica identity that a table had when it joined, so a table that replaces
+  // another one of the stream (TRUNCATE or a table rewrite) takes over the one stored for that
+  // table. The walsender has one replica identity per PG table, so it could not handle two
+  // different ones. Only a logical replication stream takes over the replica identity: for a gRPC
+  // stream, the master deletes the replaced table right away.
+  // Takes mutex_ and the stream's read lock, never both at once, so the caller must hold neither.
   Result<PgReplicaIdentity> GetReplicaIdentityForNewTableOfStream(
-      const SysCDCStreamEntryPB& stream_pb, const TableInfo& table,
+      const CDCStreamInfo& stream, const TableId& table_id,
       IsLogicalReplicationStream is_logical_replication_stream) const EXCLUDES(mutex_);
 
   // PG table OIDs, by namespace, of the tables that are not added to the CDCSDK streams yet.

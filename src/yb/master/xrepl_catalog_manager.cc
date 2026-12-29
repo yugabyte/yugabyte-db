@@ -2989,15 +2989,18 @@ std::unordered_set<uint32_t> CatalogManager::GetPgTableOidsOfCDCSDKStreamTables(
 }
 
 Result<PgReplicaIdentity> CatalogManager::GetReplicaIdentityForNewTableOfStream(
-    const SysCDCStreamEntryPB& stream_pb, const TableInfo& table,
+    const CDCStreamInfo& stream, const TableId& table_id,
     IsLogicalReplicationStream is_logical_replication_stream) const {
+  const auto table = VERIFY_RESULT(FindTableById(table_id));
   if (is_logical_replication_stream) {
-    const auto oids = VERIFY_RESULT(table.GetPgTableAllOids());
+    const auto oids = VERIFY_RESULT(table->GetPgTableAllOids());
     if (oids.relfilenode_oid != oids.pg_table_oid) {
       // This table replaces another one (TRUNCATE or a table rewrite) with the same PG table OID.
       // Return the replica identity that this stream has stored for that table.
-      for (const auto& [stream_table_id, replica_identity] : stream_pb.replica_identity_map()) {
-        const auto stream_table = GetTableInfo(stream_table_id);
+      const auto replica_identity_map = stream.LockForRead()->pb.replica_identity_map();
+      SharedLock lock(mutex_);
+      for (const auto& [stream_table_id, replica_identity] : replica_identity_map) {
+        const auto stream_table = tables_->FindTableOrNull(stream_table_id);
         if (!stream_table) {
           continue;
         }
@@ -3008,7 +3011,7 @@ Result<PgReplicaIdentity> CatalogManager::GetReplicaIdentityForNewTableOfStream(
       }
     }
   }
-  return VERIFY_RESULT(table.GetSchema()).table_properties().replica_identity();
+  return VERIFY_RESULT(table->GetSchema()).table_properties().replica_identity();
 }
 
 std::unordered_map<NamespaceId, std::unordered_set<uint32_t>>
@@ -3642,6 +3645,13 @@ Status CatalogManager::ProcessNewTablesForCDCSDKStreams(
         }
       }
 
+      // Worked out before the stream's write lock, since it takes mutex_.
+      std::optional<PgReplicaIdentity> replica_identity;
+      if (FLAGS_ysql_yb_enable_replica_identity && requires_replica_identity_map) {
+        replica_identity = VERIFY_RESULT(GetReplicaIdentityForNewTableOfStream(
+            *stream, table_id, IsLogicalReplicationStream(is_logical_replication)));
+      }
+
       auto stream_lock = stream->LockForWrite();
       if (stream_lock->is_deleting()) {
         continue;
@@ -3660,15 +3670,10 @@ Status CatalogManager::ProcessNewTablesForCDCSDKStreams(
 
       stream_lock.mutable_data()->pb.add_table_id(table_id);
 
-      if (FLAGS_ysql_yb_enable_replica_identity && requires_replica_identity_map) {
-        auto table = VERIFY_RESULT(FindTableById(table_id));
-        const auto replica_identity =
-            VERIFY_RESULT(GetReplicaIdentityForNewTableOfStream(
-                stream_lock->pb, *table, IsLogicalReplicationStream(is_logical_replication)));
-
+      if (replica_identity) {
         stream_lock.mutable_data()->pb.mutable_replica_identity_map()->insert(
-            {table_id, replica_identity});
-        VLOG(1) << "Storing replica identity: " << replica_identity
+            {table_id, *replica_identity});
+        VLOG(1) << "Storing replica identity: " << *replica_identity
                 << " for table: " << table_id
                 << " for stream_id: " << stream->StreamId();
       }
