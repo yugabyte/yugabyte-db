@@ -173,6 +173,19 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
    */
   @Test
   public void testDisallowListenWithYbReadTime() throws Exception {
+    // Under Connection Manager, keep LISTEN sticky until disconnect. If UNLISTEN unsticks the
+    // connection, a later backend switch replays yb_read_time together with the other session
+    // GUCs in one multi-statement query, which runs in an implicit transaction block, and the
+    // check against setting yb_read_time inside a transaction block rejects it (GH #35719).
+    setConnMgrReversibleStickinessExclusions("listen");
+    try {
+      runDisallowListenWithYbReadTime();
+    } finally {
+      setConnMgrReversibleStickinessExclusions("");
+    }
+  }
+
+  private void runDisallowListenWithYbReadTime() throws Exception {
     try (Connection conn = getConnectionBuilder().connect();
          Statement stmt = conn.createStatement()) {
       long t1 = getSingleRow(stmt,
@@ -1839,6 +1852,8 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
     final String channel = "relisten_replay";
 
     try {
+      // Keep A on one backend under Connection Manager; UNLISTEN would otherwise unstick it.
+      setConnMgrReversibleStickinessExclusions("listen");
       // The poller now crashes after every queue write, before the CDC ack, so it keeps
       // replaying the same transaction.
       setFatalAfterNotifsQueueWriteFlag(true);
@@ -1864,6 +1879,7 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
       }
     } finally {
       setFatalAfterNotifsQueueWriteFlag(false);
+      setConnMgrReversibleStickinessExclusions("");
     }
 
     verifyListenNotifyWorks();
@@ -2456,6 +2472,32 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
     Set<HostAndPort> tservers = miniCluster.getTabletServers().keySet();
     for (HostAndPort tserver : tservers) {
       miniCluster.getClient().setFlag(tserver, "cdc_max_virtual_wal_per_tserver", value);
+    }
+  }
+
+  private void setConnMgrReversibleStickinessExclusions(String value) throws Exception {
+    if (!isTestRunningWithConnectionManager()) {
+      return;
+    }
+    for (HostAndPort tserver : miniCluster.getTabletServers().keySet()) {
+      setServerFlag(tserver, "ysql_yb_conn_mgr_reversible_stickiness_exclusions", value);
+    }
+    Set<String> expected = new HashSet<>();
+    for (String token : value.split(",")) {
+      if (!token.trim().isEmpty()) {
+        expected.add("yb_conn_mgr_" + token.trim().toLowerCase() + "_permanent_sticky");
+      }
+    }
+    try (Connection conn = getConnectionBuilder().connect();
+         Statement stmt = conn.createStatement()) {
+      TestUtils.waitFor(() -> {
+        Set<String> on = new HashSet<>();
+        for (Row row : getRowList(stmt, "SELECT name FROM pg_settings"
+            + " WHERE name LIKE 'yb_conn_mgr_%_permanent_sticky' AND setting = 'on'")) {
+          on.add(row.getString(0));
+        }
+        return on.equals(expected);
+      }, 30000);
     }
   }
 

@@ -8161,11 +8161,15 @@ bool		yb_ysql_conn_mgr_sticky_nontxn_object = false;
 
 bool		yb_ysql_conn_mgr_sticky_prepare = false;
 
+bool		yb_ysql_conn_mgr_sticky_listen = false;
+
 bool		yb_ysql_conn_mgr_sticky_replication_origin = false;
 
 bool		yb_conn_mgr_replication_origin_permanent_sticky = false;
 
 bool		yb_conn_mgr_prepare_permanent_sticky = false;
+
+bool		yb_conn_mgr_listen_permanent_sticky = false;
 
 bool
 YbIsSuperuserConnSticky()
@@ -8217,7 +8221,13 @@ YbIsStickyConnection(int *change)
 		yb_ysql_conn_mgr_sticky_replication_origin ||
 		YbHasReplicationOriginSetup() ||
 		yb_ysql_conn_mgr_sticky_prepare ||
-		YbHasSqlPreparedStatement();
+		YbHasSqlPreparedStatement() ||
+		yb_ysql_conn_mgr_sticky_listen ||
+		/*
+		 * Unsticking a listener makes it miss its notifications, and the next
+		 * client on this backend receives them.
+		 */
+		YbIsListening();
 }
 
 void	  **
