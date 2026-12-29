@@ -45,8 +45,8 @@
 /* YB includes */
 #include "common/base64.h"
 #include "common/pg_yb_common.h"
-#include "common/pg_yb_conn_mgr_protocol.h"
 #include "pg_yb_utils.h"
+#include "yb_conn_mgr/protocol/yb_conn_mgr_protocol.h"
 #include "yb_internal_conn.h"
 #include "yb_ysql_conn_mgr_helper.h"
 #include <arpa/inet.h>
@@ -593,7 +593,7 @@ ProcessStartupPacket(Port *port, PendingCancelRequest *cancel_req,
 	 * manager to the auth-backend.
 	 */
 	char	   *yb_auth_backend_remote_host = NULL;
-	char		yb_logical_conn_type = 'U'; /* Unencrypted */
+	char		yb_logical_conn_type = YbConnMgr_LogicalConnUnencrypted;
 	bool		yb_logical_conn_type_provided = false;
 	char	   *yb_client_cert = NULL;
 	char	   *yb_server_cert_hash_b64 = NULL;
@@ -972,7 +972,8 @@ retry:
 					 && strcmp(nameptr, YB_YCM_LOGICAL_CONN_TYPE) == 0)
 			{
 				if (strlen(valptr) != 1 ||
-					(valptr[0] != 'U' && valptr[0] != 'E'))
+					(valptr[0] != YbConnMgr_LogicalConnUnencrypted &&
+					 valptr[0] != YbConnMgr_LogicalConnEncrypted))
 					ereport(FATAL,
 							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 							 errmsg("invalid value for parameter \"%s\": \"%s\"",
@@ -1175,7 +1176,7 @@ retry:
 								YB_YCM_LOGICAL_CONN_TYPE)));
 
 			port->yb_is_ssl_enabled_in_logical_conn =
-				yb_logical_conn_type == 'E';
+				yb_logical_conn_type == YbConnMgr_LogicalConnEncrypted;
 		}
 
 		if (yb_server_cert_hash_b64 != NULL)

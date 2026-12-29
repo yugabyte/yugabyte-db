@@ -1,8 +1,10 @@
 /* ----------
- * pg_yb_conn_mgr_protocol.h
+ * yb_conn_mgr_protocol.h
  *
- * Constants shared between Postgres and YB Connection Manager
- * This file is also included by YSQL Connection Manager
+ * The private extension of the Postgres wire protocol spoken between YSQL
+ * Connection Manager and the Postgres backends behind it.  Both sides include
+ * this file, so it must stay self-contained: plain C, usable from C++, and no
+ * Postgres or Odyssey headers.
  *
  * Copyright (c) YugabyteDB, Inc.
  *
@@ -18,13 +20,65 @@
  * License for the specific language governing permissions and limitations
  * under the License.
  *
- * src/common/pg_yb_conn_mgr_protocol.h
+ * src/yb_conn_mgr/protocol/yb_conn_mgr_protocol.h
  * ----------
  */
 
-#ifndef PG_YB_CONN_MGR_PROTOCOL_H
-#define PG_YB_CONN_MGR_PROTOCOL_H
+#ifndef YB_CONN_MGR_PROTOCOL_H
+#define YB_CONN_MGR_PROTOCOL_H
 
+/*
+ * Request codes sent only by YSQL Connection Manager.  Backends reject them
+ * from any other client.
+ *
+ * YbConnMgr_Parse shares its byte with PasswordMessage and friends.  They are
+ * distinguished by the context in which the message is received.
+ */
+#define YbConnMgr_Parse 'p' /* acked by YbConnMgr_ParseComplete */
+#define YbConnMgr_AuthPassthroughRequest 'A'
+#define YbConnMgr_SetSessionParameter 's'
+#define YbConnMgr_GucState 'G'
+#define YbConnMgr_ResetGucDefaults 'g' /* RESET ALL, GUC defaults included */
+#define YbConnMgr_ThrowError 'x'
+
+/* Subtypes of YbConnMgr_GucState */
+#define YbConnMgr_GucStateDefaults 'D' /* defaults from the startup packet */
+#define YbConnMgr_GucStateSession 'S' /* values set in the session */
+
+/* Subtypes of Close, in addition to the standard 'S' and 'P' */
+#define YbConnMgr_CloseNoop 's' /* only return CloseComplete */
+#define YbConnMgr_CloseForce 'F' /* drop without returning CloseComplete */
+
+/*
+ * Response codes sent only to YSQL Connection Manager, which must not forward
+ * them to the client.  Parallel workers also send YbConnMgr_ObjectDropped to
+ * their leader, which relays it.
+ */
+#define YbConnMgr_CloseCompletePrepStmtName '5'
+#define YbConnMgr_ParseComplete '6'
+#define YbConnMgr_ObjectDropped '7'
+#define YbConnMgr_QueryAck '8'
+#define YbConnMgr_FatalForLogicalConnection 'F'
+#define YbConnMgr_OidDetails 'O'
+#define YbConnMgr_SyncAck 'Y'
+#define YbConnMgr_ParameterStatus 'r'
+
+/* Object kinds in YbConnMgr_OidDetails and YbConnMgr_ObjectDropped */
+#define YbConnMgr_ObjectDatabase 'd'
+#define YbConnMgr_ObjectRole 'u'
+
+/*
+ * ReadyForQuery status for a backend that is idle, like 'I', but must stay
+ * attached to its logical client.
+ */
+#define YbConnMgr_StatusIdleSticky 'i'
+
+/* Values of the YB_YCM_LOGICAL_CONN_TYPE startup parameter */
+#define YbConnMgr_LogicalConnEncrypted 'E'
+#define YbConnMgr_LogicalConnUnencrypted 'U'
+#define YbConnMgr_LogicalConnUnixSocket 'L' /* rejected by Postgres */
+
+/* Bits of the flags field of the YbConnMgr_ParameterStatus packet */
 #define YB_PARAM_STATUS_REPORT_ENABLED					(1 << 0)
 #define YB_PARAM_STATUS_SOURCE_STARTUP					(1 << 1)
 #define YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION (1 << 2)
@@ -32,18 +86,16 @@
 #define YB_PARAM_STATUS_SESSION_VAL_RESET				(1 << 4)
 #define YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY			(1 << 5)
 
-/* Constants used by Connection Manager and also required in Postgres */
-
+/* Name reported in YbConnMgr_ParameterStatus for the logical client version */
 #define YB_LOGICAL_CLIENT_VERSION_STR "yb_logical_client_version"
 
-/* Values of the type field of the YbParse packet */
-
+/* Values of the type field of the YbConnMgr_Parse packet */
 typedef enum YbParseType
 {
 	YB_PARSE_NORMAL,		 /* only used for unnamed prep stmts */
 	YB_PARSE_FORCE,			 /* used for both named & unnamed prep stmts */
 	YB_PARSE_REDEPLOY,		 /* only used for named prep stmts */
-	YB_UNNAMED_PARSE_FAILED, /* only used in YbParseComplete packet */
+	YB_UNNAMED_PARSE_FAILED, /* only used in YbConnMgr_ParseComplete */
 } YbParseType;
 
 /*
@@ -111,4 +163,4 @@ typedef enum YbParseType
 /* YB: Upper bound on the size of a tls-server-end-point hash (SHA-512). */
 #define YB_SERVER_CERT_HASH_MAX_LEN 64
 
-#endif							/* PG_YB_CONN_MGR_PROTOCOL_H */
+#endif							/* YB_CONN_MGR_PROTOCOL_H */

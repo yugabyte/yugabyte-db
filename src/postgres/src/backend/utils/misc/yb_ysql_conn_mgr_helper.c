@@ -37,7 +37,6 @@
 #include "catalog/pg_yb_role_profile.h"
 #include "commands/dbcommands.h"
 #include "common/ip.h"
-#include "common/pg_yb_conn_mgr_protocol.h"
 #include "common/string.h"
 #include "libpq/libpq-be.h"
 #include "libpq/libpq.h"
@@ -55,6 +54,7 @@
 #include "utils/guc_hooks.h"
 #include "utils/syscache.h"
 #include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
+#include "yb_conn_mgr/protocol/yb_conn_mgr_protocol.h"
 #include "yb_ysql_conn_mgr_helper.h"
 
 /* Max size of string that can be stored in shared memory */
@@ -837,7 +837,7 @@ send_oid_info(const char oid_type, const int oid)
 
 	CHECK_FOR_INTERRUPTS();
 
-	pq_beginmessage(&buf, 'O');
+	pq_beginmessage(&buf, YbConnMgr_OidDetails);
 	pq_sendint8(&buf, oid_type);
 	pq_sendint32(&buf, oid);
 	pq_endmessage(&buf);
@@ -851,8 +851,8 @@ YbSendDbRoleOidsAndSetupSharedMemory(Oid database_oid, Oid user,
 									 bool is_superuser)
 {
 	/* Send back database and role oids */
-	send_oid_info('d', database_oid);
-	send_oid_info('u', user);
+	send_oid_info(YbConnMgr_ObjectDatabase, database_oid);
+	send_oid_info(YbConnMgr_ObjectRole, user);
 	if (database_oid == InvalidOid)
 	{
 		YbSendFatalForLogicalConnectionPacket();
@@ -1011,7 +1011,7 @@ YbSendFatalForLogicalConnectionPacket()
 								 true /* changeVal */ , 0 /* elevel */ ,
 								 false /* is_reload */ );
 
-	pq_beginmessage(&buf, 'F');
+	pq_beginmessage(&buf, YbConnMgr_FatalForLogicalConnection);
 	pq_endmessage(&buf);
 
 	pq_flush();
@@ -1032,7 +1032,7 @@ YbSendConnMgrObjectDropped(char kind, Oid oid)
 		return;
 	sent = true;
 
-	pq_beginmessage(&buf, '7');
+	pq_beginmessage(&buf, YbConnMgr_ObjectDropped);
 	pq_sendbyte(&buf, kind);
 	pq_sendint32(&buf, oid);
 	pq_endmessage(&buf);
@@ -1104,8 +1104,10 @@ yb_is_client_ysqlconnmgr_assign_hook(bool newval, void *extras)
 	if (yb_is_client_ysqlconnmgr && !yb_is_parallel_worker &&
 		!yb_is_auth_backend)
 	{
-		send_oid_info('d', get_database_oid(MyProcPort->database_name, false));
-		send_oid_info('u', get_role_oid(MyProcPort->user_name, false));
+		send_oid_info(YbConnMgr_ObjectDatabase,
+					  get_database_oid(MyProcPort->database_name, false));
+		send_oid_info(YbConnMgr_ObjectRole,
+					  get_role_oid(MyProcPort->user_name, false));
 		YbSendLogicalClientCacheVersionToFrontend();
 	}
 }
@@ -1482,7 +1484,7 @@ check_yb_conn_mgr_server_port(int *newval, void **extra, GucSource source)
 }
 
 /*
- * Sends a YbParameterStatus ('r') packet with the name and value as they are,
+ * Sends a YbConnMgr_ParameterStatus packet with the name and value as they are,
  * in the server encoding, which is how Connection Manager stores them.
  */
 void
@@ -1490,7 +1492,7 @@ YbSendConnMgrParamStatus(const char *name, const char *val, uint8 flags)
 {
 	StringInfoData msgbuf;
 
-	pq_beginmessage(&msgbuf, 'r');
+	pq_beginmessage(&msgbuf, YbConnMgr_ParameterStatus);
 	pq_sendbytes(&msgbuf, name, strlen(name) + 1);
 	pq_sendbytes(&msgbuf, val, strlen(val) + 1);
 	pq_sendbyte(&msgbuf, flags);
