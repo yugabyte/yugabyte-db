@@ -422,6 +422,38 @@ class GcpTagsMethod(AbstractInstancesMethod):
         self.cloud.modify_tags(args)
 
 
+class GcpUpdateMetadataSshKeysMethod(AbstractInstancesMethod):
+    """Makes the instance's ssh-keys metadata follow an access key rotation."""
+
+    def __init__(self, base_command):
+        super(GcpUpdateMetadataSshKeysMethod, self).__init__(
+            base_command, "update_metadata_ssh_keys")
+
+    def add_extra_args(self):
+        super(GcpUpdateMetadataSshKeysMethod, self).add_extra_args()
+        self.parser.add_argument("--add_public_key", default=None,
+                                 help="Public key to add, for each user that has "
+                                      "--old_public_key, or for --ssh_user if none does.")
+        self.parser.add_argument("--old_public_key", default=None,
+                                 help="Public key being rotated out.")
+        self.parser.add_argument("--remove_public_key", default=None,
+                                 help="Public key to remove for every user.")
+
+    def callback(self, args):
+        if bool(args.add_public_key) == bool(args.remove_public_key):
+            raise YBOpsRuntimeError(
+                "Exactly one of --add_public_key and --remove_public_key is required")
+        if args.add_public_key and not args.ssh_user:
+            raise YBOpsRuntimeError("--ssh_user is required with --add_public_key")
+        admin = self.cloud.get_admin()
+        if args.add_public_key:
+            admin.add_metadata_ssh_key(args.zone, args.search_pattern, args.add_public_key,
+                                       args.ssh_user, args.old_public_key)
+        else:
+            admin.remove_metadata_ssh_key(args.zone, args.search_pattern,
+                                          args.remove_public_key)
+
+
 class GcpQueryDeviceNames(AbstractMethod):
     def __init__(self, base_command):
         super(GcpQueryDeviceNames, self).__init__(base_command, "device_names")

@@ -32,7 +32,7 @@ import org.hibernate.validator.constraints.URL;
 
 /**
  * An external destination a universe's collected data can be sent to when it is registered in
- * online mode.
+ * connected mode.
  *
  * <p>YBA owns this record and pushes it to a Perf Advisor Collector as that collector's {@code
  * ExportConfig}, keyed by this row's own {@link #uuid}: the collector's PUT is an upsert, so one
@@ -89,6 +89,11 @@ public class PerfAdvisorEndpoint extends Model {
   @Encrypted
   @ApiModelProperty(value = "Collection endpoint credentials", accessMode = READ_WRITE)
   private PaEndpointAuth collectionAuth;
+
+  @ApiModelProperty(
+      value = "Whether the collector verifies the endpoints' TLS certificates",
+      accessMode = READ_WRITE)
+  private boolean verifyTls = true;
 
   @ApiModelProperty(value = "YugabyteDB Managed account ID, for a BYOC gateway destination")
   private String ybmAccountId;

@@ -1,0 +1,17 @@
+title: CloudNetworkDetails
+description: |
+  CloudNetworkDetails
+
+  A cloud network with its subnets, security groups and firewall tags, read with the identity of the YBA host. Part of CloudNetworkDetailsResp.
+type: object
+properties:
+  network:
+    $ref: "./CloudNetwork.yaml"
+  subnets:
+    $ref: "./CloudSubnetList.yaml"
+  security_groups:
+    $ref: "./CloudSecurityGroupList.yaml"
+  firewall_tags:
+    $ref: "./CloudFirewallTagList.yaml"
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

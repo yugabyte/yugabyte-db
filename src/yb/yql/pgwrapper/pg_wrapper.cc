@@ -454,7 +454,7 @@ DEFINE_RUNTIME_PG_FLAG(int32, yb_tcmalloc_skip_subrelease_long_interval, 0,
     "instead of returning them to the OS. 0 disables this lookback. Other TCMalloc releases in "
     "YSQL processes keep TCMalloc's own lookback.");
 
-DEFINE_RUNTIME_PG_FLAG(bool, yb_tcmalloc_release_after_statement, true,
+DEFINE_RUNTIME_PG_FLAG(bool, yb_tcmalloc_release_after_statement, false,
     "After each statement, return the free TCMalloc page heap memory of the YSQL backend to the "
     "OS. Free pages in partially used hugepages are returned unless "
     "ysql_yb_tcmalloc_skip_subrelease_short_interval or "

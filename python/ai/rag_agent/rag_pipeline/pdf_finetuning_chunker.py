@@ -21,6 +21,9 @@ from rag_pipeline.md_parser import (
     split_embed_text,
     stream_markdown,
 )
+from rag_pipeline.partition_chunk_pipeline import (
+    is_content_aware_chunking_enabled,
+)
 from observability import meko_observe
 
 PDF_MIME_TYPES = frozenset({"application/pdf"})
@@ -52,6 +55,8 @@ def chunk_pdf_whole_file(
 
     Yields:
         One embedding-ready text block per heading-scoped Markdown section.
+        With ENABLE_CONTENT_AWARE_CHUNKING, a PDF where Docling found no
+        heading is cut into paragraph-sized blocks instead.
     """
     # Imported lazily so non-PDF workers never pull in the heavy Docling stack.
     from pdf_processing.docling_loader import convert_pdf_to_markdown
@@ -59,7 +64,9 @@ def chunk_pdf_whole_file(
     markdown = convert_pdf_to_markdown(file_location)
     markdown_length = len(markdown)
 
-    doc, chunks = stream_markdown(markdown, source_file=file_location)
+    split_headingless = is_content_aware_chunking_enabled()
+    doc, chunks = stream_markdown(markdown, source_file=file_location,
+                                  split_headingless=split_headingless)
     del markdown
 
     # Logged before the walk as well as after it, so a document that fails
@@ -68,7 +75,8 @@ def chunk_pdf_whole_file(
     logging.info(
         f"PDF fine-tuning chunker: file={file_location}, "
         f"markdown_length={markdown_length} chars, "
-        f"title={doc.title!r}, starting"
+        f"title={doc.title!r}, split_headingless={split_headingless}, "
+        f"starting"
     )
 
     chunk_count = 0

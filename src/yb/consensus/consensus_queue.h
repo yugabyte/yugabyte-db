@@ -32,6 +32,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <iosfwd>
 #include <string>
 #include <unordered_map>
@@ -178,6 +179,9 @@ class PeerMessageQueue {
 
     // The ID of the operation last applied by this peer.
     OpId last_applied;
+
+    // The last operation that the peer fsynced, if it is in the leader's log.
+    OpId last_durable;
 
     // Whether the last exchange with this peer was successful.
     bool is_last_exchange_successful = false;
@@ -374,8 +378,11 @@ class PeerMessageQueue {
 
   OpId TEST_GetCommittedIndex() const;
 
-  // Returns the last op replicated to all tracked peers, or OpId::Min() if not in leader mode.
-  OpId GetAllReplicatedOpId() const;
+  // Returns the last operation that all peers, the leader included, fsynced. Outside of leader
+  // mode returns the value most recently sent by a leader.
+  OpId GetAllDurableOpId() const;
+
+  void SetAllDurableOpIdFromLeader(const OpId& op_id);
 
   OpId GetAllAppliedOpId() const;
 
@@ -620,6 +627,8 @@ class PeerMessageQueue {
   // Updates op id replicated on each node.
   void UpdateAllReplicatedOpId(OpId* result) REQUIRES(queue_lock_);
 
+  OpId CalcAllDurableOpIdOnLeaderUnlocked() const REQUIRES(queue_lock_);
+
   // Updates op ID applied on each node.
   void UpdateAllAppliedOpId(OpId* result) REQUIRES(queue_lock_);
 
@@ -685,6 +694,11 @@ class PeerMessageQueue {
   // We assume that we never have multiple threads racing to append to the queue.  This fake mutex
   // adds some extra assurance that this implementation property doesn't change.
   DFAKE_MUTEX(append_fake_lock_);
+
+  const scoped_refptr<log::Log> log_;
+
+  // A value from an earlier leader stays true: an op that every peer fsynced is never overwritten.
+  std::atomic<OpId> all_durable_op_id_from_leader_{OpId()};
 
   LogCache log_cache_;
 

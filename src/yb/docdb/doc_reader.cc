@@ -25,6 +25,7 @@
 #include "yb/common/schema.h"
 #include "yb/common/transaction.h"
 
+#include "yb/docdb/doc_read_context.h"
 #include "yb/docdb/docdb-internal.h"
 #include "yb/docdb/docdb_fwd.h"
 #include "yb/docdb/docdb_rocksdb_util.h"
@@ -51,6 +52,7 @@
 #include "yb/util/result.h"
 #include "yb/util/status.h"
 
+DECLARE_bool(enable_colocated_table_tombstone_cache);
 DECLARE_int32(max_prevs_to_avoid_seek);
 
 namespace yb::docdb {
@@ -234,6 +236,36 @@ Result<DocHybridTime> GetTableTombstoneTime(
   }
 
   return entry_data.write_time.Decode();
+}
+
+Result<DocHybridTime> GetTableTombstoneTime(
+    const DocReadContext& doc_read_context, Slice root_doc_key, const DocDB& doc_db,
+    const TransactionOperationContext& txn_op_context,
+    const ReadOperationData& read_operation_data) {
+  if (!doc_read_context.schema().has_colocation_id() ||
+      !FLAGS_enable_colocated_table_tombstone_cache) {
+    return GetTableTombstoneTime(root_doc_key, doc_db, txn_op_context, read_operation_data);
+  }
+
+  const auto read_ht = read_operation_data.read_time.read;
+  const auto watermark_before = doc_read_context.tombstone_cache_watermark();
+  const auto gen_before = doc_read_context.tombstone_cache_generation();
+  if (auto cached_tombstone_time = doc_read_context.GetCachedTableTombstoneTime(read_ht)) {
+    return *cached_tombstone_time;
+  }
+
+  auto doc_ht = VERIFY_RESULT(GetTableTombstoneTime(
+      root_doc_key, doc_db, txn_op_context, read_operation_data));
+  // Cache doc_ht only if this read is still eligible and watermark/generation did not change
+  // during the DocDB lookup. Stamp with gen_before so a mid-lookup truncate cannot make a
+  // pre-truncate "no tombstone" result look current.
+  const auto watermark_after = doc_read_context.tombstone_cache_watermark();
+  const auto gen_after = doc_read_context.tombstone_cache_generation();
+  if (doc_read_context.IsTombstoneCacheEligible(read_ht) &&
+      watermark_before == watermark_after && gen_before == gen_after) {
+    doc_read_context.set_table_tombstone_time(doc_ht, gen_before);
+  }
+  return doc_ht;
 }
 
   // TODO(dtxn) scan through all involved transactions first to cache statuses in a batch,
