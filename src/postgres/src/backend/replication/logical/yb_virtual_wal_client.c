@@ -744,13 +744,20 @@ YBCReadRecord(List *publication_names)
 		if (yb_vwal_pending_safe_time == 0)
 		{
 			/*
-			 * cdcsdk_update_restart_time_when_nothing_to_stream is off, perhaps
-			 * turned off on this live stream.  The VWAL then doesn't drop late
-			 * records below its safe time, so stop reporting it and stop
-			 * holding records to the positions reported from it.
+			 * With rows, cdcsdk_update_restart_time_when_nothing_to_stream is
+			 * off, perhaps turned off on this live stream.  The VWAL then
+			 * doesn't drop late records below its safe time, so stop reporting
+			 * it and stop holding records to the positions reported from it.
+			 *
+			 * An empty response has no safe time also when the VWAL failed to
+			 * read a tablet and will retry.  It brings no late record either
+			 * way, so what was adopted still holds.
 			 */
-			yb_vwal_safe_time = 0;
-			last_keepalive_position_sent = 0;
+			if (cached_records && cached_records->row_count > 0)
+			{
+				yb_vwal_safe_time = 0;
+				last_keepalive_position_sent = 0;
+			}
 		}
 		else if (cached_records->row_count == 0)
 			yb_vwal_safe_time = Max(yb_vwal_safe_time, yb_vwal_pending_safe_time);
@@ -807,8 +814,8 @@ YBCReadRecord(List *publication_names)
 	/*
 	 * A keepalive position from the safe time told the client that every
 	 * transaction committing at or before it had been sent.  The VWAL keeps
-	 * that true by dropping late records below its safe time; a response
-	 * without a safe time disarms this check.
+	 * that true by dropping late records below its safe time; a response with
+	 * rows but no safe time disarms this check.
 	 */
 	if (last_keepalive_position_sent > 0 &&
 		record &&
@@ -1433,7 +1440,7 @@ ValidateReplicaIdentities(Oid *table_oids, int num_tables)
 
 /*
  * The VWAL's safe time, as of the last response whose rows have all been read,
- * or 0 if the latest response carried none (an older tserver, or
+ * or 0 if the latest response with rows carried none (an older tserver, or
  * cdcsdk_update_restart_time_when_nothing_to_stream off).  Every transaction
  * committing below it has been read, and the VWAL drops any record arriving
  * later that commits below it; a record may still commit exactly at it.  A

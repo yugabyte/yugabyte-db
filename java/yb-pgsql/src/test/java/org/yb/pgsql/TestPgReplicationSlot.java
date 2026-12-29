@@ -8944,9 +8944,9 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
   /**
    * cdcsdk_update_restart_time_when_nothing_to_stream is a runtime flag. Turned off on a live
-   * stream, the virtual WAL stops sending its safe time and stops dropping late records below it,
-   * so keepalives fall back to sentPtr - 1 at once and the walsender keeps streaming. Turned back
-   * on, keepalives follow the safe time again.
+   * stream, the virtual WAL stops sending its safe time, so keepalives stop moving while nothing is
+   * written, and the walsender keeps streaming. Turned back on, keepalives follow the safe time
+   * again.
    */
   @Test
   public void testHybridTimeKeepaliveWithSafeTimeFlagFlipped() throws Exception {
@@ -8979,28 +8979,19 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     try {
       // BEGIN, RELATION, INSERT, COMMIT.
       receiveMessage(stream, 4);
-      long safeTimePosition = waitForKeepalivePast(stream, publisherHybridTime());
+      long keepalive = waitForKeepalivePast(stream, publisherHybridTime());
 
       for (HostAndPort tServer : miniCluster.getTabletServers().keySet()) {
         setServerFlag(tServer, flag, "false");
       }
-      // Nothing was sent after the first transaction, so sentPtr - 1 is below the safe time.
-      long deadline = System.currentTimeMillis() + 10_000L * kMultiplier;
-      while (lastKeepalivePosition(stream) >= safeTimePosition) {
-        assertTrue(String.format("keepalives still at %d, not below the safe time position %d, "
-                                 + "with %s off",
-                                 lastKeepalivePosition(stream), safeTimePosition, flag),
-                   System.currentTimeMillis() < deadline);
-        assertNull("nothing was written", stream.readPending());
-        Thread.sleep(100);
-      }
-      insertAndReadTransaction(stream, 2, "off");
+      checkKeepalivesHold(stream, keepalive);
+      insertAndReadTransaction(stream, "t_keepalive_flip", 2, "off");
 
       for (HostAndPort tServer : miniCluster.getTabletServers().keySet()) {
         setServerFlag(tServer, flag, "true");
       }
-      long keepalive = waitForKeepalivePast(stream, publisherHybridTime());
-      long beginLsn = insertAndReadTransaction(stream, 3, "on again");
+      keepalive = waitForKeepalivePast(stream, publisherHybridTime());
+      long beginLsn = insertAndReadTransaction(stream, "t_keepalive_flip", 3, "on again");
       assertTrue(String.format("BEGIN at %d is not past the keepalive at %d",
                                beginLsn, keepalive),
                  beginLsn > keepalive);
@@ -9010,6 +9001,167 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       }
       stream.close();
       conn.close();
+    }
+  }
+
+  // Makes every tablet read fail with an error the virtual WAL retries: it then answers with an
+  // empty response that has no safe time.
+  private void setRetryableErrors(boolean on) throws Exception {
+    // 2 is TestSimulateErrorCode::PeerNotLeader, and 100 no error at all: yb-ts-cli would take the
+    // default, -1, for a flag of its own.
+    setFlagOnAllTServers("TEST_cdc_simulate_error_for_get_changes", on ? "2" : "100");
+  }
+
+  private void setFlagOnAllTServers(String flag, String value) throws Exception {
+    for (HostAndPort tServer : miniCluster.getTabletServers().keySet()) {
+      setServerFlag(tServer, flag, value);
+    }
+  }
+
+  // Creates a table with one row written after its HYBRID_TIME slot was created.
+  private void createKeepaliveTableAndSlot(String table, int tablets) throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(String.format(
+          "CREATE TABLE %s (a int PRIMARY KEY, b text) SPLIT INTO %d TABLETS", table, tablets));
+      // pgoutput does not support YB's default replica identity, CHANGE.
+      stmt.execute(String.format("ALTER TABLE %s REPLICA IDENTITY DEFAULT", table));
+      stmt.execute(String.format("CREATE PUBLICATION pub_%s FOR TABLE %s", table, table));
+      stmt.execute(String.format("SELECT pg_create_logical_replication_slot("
+          + "'slot_%s', 'pgoutput', false, false, false, 'HYBRID_TIME')", table));
+      stmt.execute(String.format("INSERT INTO %s VALUES (1, 'before')", table));
+    }
+  }
+
+  private static PGReplicationStream startKeepaliveStream(Connection conn, String table,
+                                                          long startPosition) throws Exception {
+    try (Statement stmt = conn.createStatement()) {
+      // The walsender pings every wal_sender_timeout / 2 without a reply from the client.
+      stmt.execute("SET wal_sender_timeout = 2000");
+    }
+    return conn.unwrap(PGConnection.class).getReplicationAPI()
+        .replicationStream()
+        .logical()
+        .withSlotName("slot_" + table)
+        .withStartPosition(LogSequenceNumber.valueOf(startPosition))
+        .withSlotOption("proto_version", 1)
+        .withSlotOption("publication_names", "pub_" + table)
+        .withStatusInterval(60, TimeUnit.SECONDS)
+        .start();
+  }
+
+  /**
+   * While the virtual WAL can't read a tablet, for example because its leader is moving, keepalives
+   * stay at the safe time reached so far instead of falling back to sentPtr - 1. A transaction open
+   * before that and committed meanwhile is streamed after it, past every keepalive.
+   */
+  @Test
+  public void testHybridTimeKeepaliveDuringRetryableError() throws Exception {
+    final String table = "t_keepalive_error";
+    createKeepaliveTableAndSlot(table, 3);
+    try (Connection txnConn = getConnectionBuilder().connect();
+         Statement txnStmt = txnConn.createStatement();
+         Connection conn = getConnectionBuilder().withTServer(0).replicationConnect()) {
+      PGReplicationStream stream = startKeepaliveStream(conn, table, 0);
+      // BEGIN, RELATION, INSERT, COMMIT.
+      receiveMessage(stream, 4);
+      txnStmt.execute("BEGIN");
+      txnStmt.execute("INSERT INTO t_keepalive_error VALUES (2, 'open')");
+      long keepalive = waitForKeepalivePast(stream, publisherHybridTime());
+
+      setRetryableErrors(true);
+      txnStmt.execute("COMMIT");
+      keepalive = checkKeepalivesHold(stream, keepalive);
+
+      setRetryableErrors(false);
+      long beginLsn = readTransaction(stream);
+      assertTrue(String.format("BEGIN at %d is not past the keepalive at %d",
+                               beginLsn, keepalive),
+                 beginLsn > keepalive);
+      waitForKeepalivePast(stream, publisherHybridTime());
+      stream.close();
+    } finally {
+      setRetryableErrors(false);
+    }
+  }
+
+  /**
+   * The same with errors from before the first poll, and again and again after it, while the
+   * virtual WAL needs several GetConsistentChanges calls to poll all tablets: it answers those with
+   * empty responses too.
+   */
+  @Test
+  public void testHybridTimeKeepaliveWithRepeatedErrorsAndPartialPolls() throws Exception {
+    final String table = "t_keepalive_loop";
+    final String batchFlag = "cdcsdk_vwal_tablets_to_poll_batch_size";
+    createKeepaliveTableAndSlot(table, 6);
+    try (Connection conn = getConnectionBuilder().withTServer(0).replicationConnect()) {
+      setFlagOnAllTServers(batchFlag, "1");
+      setRetryableErrors(true);
+      PGReplicationStream stream = startKeepaliveStream(conn, table, 0);
+      long keepalive = checkKeepalivesHold(stream, lastKeepalivePosition(stream));
+
+      setRetryableErrors(false);
+      long beginLsn = readFirstTransaction(stream);
+      assertTrue(String.format("BEGIN at %d is not past the keepalive at %d",
+                               beginLsn, keepalive),
+                 beginLsn > keepalive);
+
+      for (int key = 2; key <= 4; key++) {
+        keepalive = waitForKeepalivePast(stream, publisherHybridTime());
+        setRetryableErrors(true);
+        try (Statement stmt = connection.createStatement()) {
+          stmt.execute(String.format("INSERT INTO %s VALUES (%d, 'during')", table, key));
+        }
+        keepalive = checkKeepalivesHold(stream, keepalive);
+        setRetryableErrors(false);
+        beginLsn = readTransaction(stream);
+        assertTrue(String.format("BEGIN at %d is not past the keepalive at %d",
+                                 beginLsn, keepalive),
+                   beginLsn > keepalive);
+      }
+      stream.close();
+    } finally {
+      setRetryableErrors(false);
+      setFlagOnAllTServers(batchFlag, "200");
+    }
+  }
+
+  /**
+   * A new walsender doesn't know what the last one reported, so its keepalives can start lower. A
+   * client that starts from the last position it got still misses nothing and gets nothing twice,
+   * also when tablets can't be read before and after the restart.
+   */
+  @Test
+  public void testHybridTimeKeepaliveAfterRestart() throws Exception {
+    final String table = "t_keepalive_restart";
+    createKeepaliveTableAndSlot(table, 3);
+    try {
+      long keepalive;
+      try (Connection conn = getConnectionBuilder().withTServer(0).replicationConnect()) {
+        PGReplicationStream stream = startKeepaliveStream(conn, table, 0);
+        readFirstTransaction(stream);
+        keepalive = waitForKeepalivePast(stream, publisherHybridTime());
+        setRetryableErrors(true);
+        try (Statement stmt = connection.createStatement()) {
+          stmt.execute(String.format("INSERT INTO %s VALUES (2, 'during')", table));
+        }
+        keepalive = checkKeepalivesHold(stream, keepalive);
+        stream.close();
+      }
+
+      try (Connection conn = getConnectionBuilder().withTServer(0).replicationConnect()) {
+        PGReplicationStream stream = startKeepaliveStream(conn, table, keepalive);
+        checkKeepalivesHold(stream, lastKeepalivePosition(stream));
+        setRetryableErrors(false);
+        long beginLsn = readFirstTransaction(stream);
+        assertTrue(String.format("BEGIN at %d is not past the last session's keepalive at %d",
+                                 beginLsn, keepalive),
+                   beginLsn > keepalive);
+        assertTrue(waitForKeepalivePast(stream, publisherHybridTime()) > keepalive);
+        stream.close();
+      }
+    } finally {
+      setRetryableErrors(false);
     }
   }
 
@@ -9045,13 +9197,47 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     }
   }
 
-  // Inserts a row into t_keepalive_flip and reads its BEGIN, INSERT and COMMIT; returns the
-  // BEGIN's LSN.
-  private long insertAndReadTransaction(PGReplicationStream stream, int key, String value)
-      throws Exception {
-    try (Statement stmt = connection.createStatement()) {
-      stmt.execute(String.format("INSERT INTO t_keepalive_flip VALUES (%d, '%s')", key, value));
+  // Checks for a few seconds that keepalives don't go back from the given position, nor pass the
+  // time of this call. Returns the last position.
+  private long checkKeepalivesHold(PGReplicationStream stream, long keepalive) throws Exception {
+    long now = publisherHybridTime();
+    long end = System.currentTimeMillis() + 5_000L;
+    while (System.currentTimeMillis() < end) {
+      assertNull("nothing was sent", stream.readPending());
+      long position = lastKeepalivePosition(stream);
+      assertTrue(String.format("keepalive position went back from %d to %d", keepalive, position),
+                 position >= keepalive);
+      assertTrue(String.format("keepalive at %d passed %d", position, now), position < now);
+      keepalive = position;
+      Thread.sleep(100);
     }
+    return keepalive;
+  }
+
+  // Inserts a row into the table and reads its BEGIN, INSERT and COMMIT; returns the BEGIN's LSN.
+  private long insertAndReadTransaction(PGReplicationStream stream, String table, int key,
+                                        String value) throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(String.format("INSERT INTO %s VALUES (%d, '%s')", table, key, value));
+    }
+    return readTransaction(stream);
+  }
+
+  // Reads a session's first transaction: BEGIN, RELATION, one row and COMMIT; returns the BEGIN's
+  // LSN.
+  private static long readFirstTransaction(PGReplicationStream stream) throws Exception {
+    ByteBuffer begin = readReplying(stream);
+    assertEquals('B', (char) begin.array()[begin.arrayOffset()]);
+    long beginLsn = stream.getLastReceiveLSN().asLong();
+    readReplying(stream);
+    readReplying(stream);
+    ByteBuffer commit = readReplying(stream);
+    assertEquals('C', (char) commit.array()[commit.arrayOffset()]);
+    return beginLsn;
+  }
+
+  // Reads a transaction's BEGIN, one row and COMMIT; returns the BEGIN's LSN.
+  private static long readTransaction(PGReplicationStream stream) throws Exception {
     ByteBuffer begin = readReplying(stream);
     assertEquals('B', (char) begin.array()[begin.arrayOffset()]);
     long beginLsn = stream.getLastReceiveLSN().asLong();
