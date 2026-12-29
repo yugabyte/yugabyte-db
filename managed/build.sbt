@@ -255,7 +255,7 @@ libraryDependencies ++= Seq(
   "com.fasterxml.woodstox" % "woodstox-core" % "6.4.0",
   "com.jayway.jsonpath" % "json-path" % "2.9.0",
   "commons-io" % "commons-io" % "2.15.1",
-  "commons-codec" % "commons-codec" % "1.16.0",
+  "commons-codec" % "commons-codec" % "1.23.0",
   "com.google.apis" % "google-api-services-compute" % "v1-rev20241008-2.0.0",
   "com.google.apis" % "google-api-services-iam" % "v1-rev20240918-2.0.0",
   "com.google.cloud" % "google-cloud-compute" % "1.88.0",
@@ -278,7 +278,7 @@ libraryDependencies ++= Seq(
   // Compatible with protoc 33.0 https://protobuf.dev/support/version-support/
   "com.google.protobuf" % "protobuf-java" % "4.33.0",
   "com.google.protobuf" % "protobuf-java-util" % "4.33.0",
-  "org.xerial.snappy" % "snappy-java" % "1.1.10.12",
+  "org.xerial.snappy" % "snappy-java" % "1.1.10.13",
   "io.kamon" %% "kamon-bundle" % "2.7.5",
   "io.kamon" %% "kamon-prometheus" % "2.7.5",
   "org.unix4j" % "unix4j-command" % "0.6",
@@ -1152,8 +1152,8 @@ dependencyOverrides ++= Seq("asm", "asm-analysis", "asm-commons", "asm-tree", "a
   "org.ow2.asm" % _ % asmVersion)
 
 // Play pulls the at.yawk fork of lz4-java transitively; pinned for CVE-2026-59949,
-// CVE-2026-106451 and GHSA-48mj-8f7c-7qfm.
-dependencyOverrides += "at.yawk.lz4" % "lz4-java" % "1.12.1"
+// CVE-2026-106451, GHSA-48mj-8f7c-7qfm and GHSA-7hwq-8cqw-2vx2.
+dependencyOverrides += "at.yawk.lz4" % "lz4-java" % "1.17.1"
 
 // Google Cloud libraries pull Guava and the OpenTelemetry API/SDK transitively. The OpenTelemetry
 // core modules are released in lockstep and must stay on one version.
