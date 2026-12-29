@@ -228,15 +228,17 @@ fips_flag=""
 # validates the names; this check only keeps anything else out of the commands below.
 {% if tls_cipher_suites is defined %}
 tls_cipher_suites=$(printf '%s' "{{ tls_cipher_suites | base64_encode }}" | base64 --decode)
-# The = form keeps an empty value, which resets the saved list to the default.
-tls_cipher_suites_flag="--tls_cipher_suites=$tls_cipher_suites"
 {% else %}
 tls_cipher_suites=""
-tls_cipher_suites_flag=""
 {% endif %}
 if [[ ! "$tls_cipher_suites" =~ ^[A-Z0-9_,]*$ ]]; then
     echo "Error: Invalid tls_cipher_suites $tls_cipher_suites"
     exit 1
+fi
+# Left out when empty: the install then resets the saved list to the default.
+tls_cipher_suites_flag=""
+if [ -n "$tls_cipher_suites" ]; then
+    tls_cipher_suites_flag="--tls_cipher_suites $tls_cipher_suites"
 fi
 
 installer_script="{{ ynp_dir }}/../../bin/node-agent-installer.sh"

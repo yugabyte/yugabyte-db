@@ -81,6 +81,8 @@ func TestStoreTLSCipherSuites(t *testing.T) {
 		},
 		// Empty resets to Go's default suites.
 		{"empty", []string{"--tls_cipher_suites", ""}, []string{}},
+		// The form the installer's install command always passes.
+		{"empty with =", []string{"--tls_cipher_suites="}, []string{}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

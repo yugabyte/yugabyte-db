@@ -486,8 +486,8 @@ public class YNPConfigGenerator {
     // universe's own flag below when there is one.
     ynpNode.put("is_fips_enabled", confGetter.getStaticConf().getBoolean(CommonUtils.FIPS_ENABLED));
 
-    // TLS 1.2 cipher suites the node agent accepts, passed to its installer. Set even when empty,
-    // so a re-provision replaces the list saved on the node.
+    // TLS 1.2 cipher suites the node agent accepts, passed to its installer. Empty means the
+    // default; the flag is then left out and the install resets the list saved on the node.
     ynpNode.put(
         "node_agent_tls_cipher_suites",
         String.join(",", NodeAgentClient.getAllowedTlsCiphers(confGetter)));

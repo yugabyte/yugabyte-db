@@ -19,7 +19,6 @@ SKIP_VERIFY_CERT=""
 # Yugabyte Anywhere is FIPS enabled, so node agent runs in FIPS mode.
 FIPS_ENABLED="false"
 TLS_CIPHER_SUITES=""
-TLS_CIPHER_SUITES_SET=""
 #Disable node to Yugabyte Anywhere connection.
 DISABLE_EGRESS="false"
 SILENT_INSTALL="false"
@@ -503,7 +502,8 @@ Options:
   --fips_enabled (REQUIRED if Yugabyte Anywhere is FIPS enabled)
     Run node agent in FIPS mode.
   --tls_cipher_suites (OPTIONAL for install command)
-    Comma-separated IANA names of the TLS 1.2 cipher suites node agent accepts.
+    Comma-separated IANA names of the TLS 1.2 cipher suites node agent accepts. Omit it for
+    Go's default suites; an install without it replaces any list saved earlier.
   --certificate_name (OPTIONAL for install command)
     YBA certificate config name (label) to use for node-agent TLS.
   --airgap (OPTIONAL)
@@ -659,11 +659,9 @@ main() {
     if [ "$FIPS_ENABLED" = "true" ]; then
       NODE_AGENT_CONFIG_ARGS+=(--fips_enabled)
     fi
-    # Passed even when empty, which resets the saved list to the default. Without the flag,
-    # configure keeps the saved list.
-    if [ -n "$TLS_CIPHER_SUITES_SET" ]; then
-      NODE_AGENT_CONFIG_ARGS+=(--tls_cipher_suites "$TLS_CIPHER_SUITES")
-    fi
+    # Always passed, so an install without the flag resets a list an earlier install saved to
+    # the default. A plain configure without the flag keeps the saved list.
+    NODE_AGENT_CONFIG_ARGS+=("--tls_cipher_suites=$TLS_CIPHER_SUITES")
     node-agent node configure "${NODE_AGENT_CONFIG_ARGS[@]}"
     if [ $? -ne 0 ]; then
       echo "Node agent setup failed."
@@ -728,12 +726,7 @@ while [[ $# -gt 0 ]]; do
     ;;
     --tls_cipher_suites)
       TLS_CIPHER_SUITES="$2"
-      TLS_CIPHER_SUITES_SET="true"
       shift
-    ;;
-    --tls_cipher_suites=*)
-      TLS_CIPHER_SUITES="${1#*=}"
-      TLS_CIPHER_SUITES_SET="true"
     ;;
     --disable_egress)
       DISABLE_EGRESS="true"

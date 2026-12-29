@@ -229,37 +229,33 @@ func runTemplateInstallerArgs(
 func TestRunTemplateTlsCipherSuites(t *testing.T) {
 	ciphers := "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
 	for _, sudo := range []bool{false, true} {
-		t.Run(fmt.Sprintf("sudo=%t/unset", sudo), func(t *testing.T) {
-			_, args, out, err := runTemplateInstallerArgs(t, sudo, nil)
-			if err != nil {
-				t.Fatalf("run.sh failed: %v\n%s", err, out)
-			}
-			// Without the flag, the installer keeps the list saved on the node.
-			if slices.ContainsFunc(args, func(a string) bool {
-				return strings.HasPrefix(a, "--tls_cipher_suites")
-			}) {
-				t.Fatalf("installer args = %q, want no --tls_cipher_suites", args)
-			}
-		})
-		t.Run(fmt.Sprintf("sudo=%t/empty", sudo), func(t *testing.T) {
-			_, args, out, err := runTemplateInstallerArgs(
-				t, sudo, map[string]any{"tls_cipher_suites": ""})
-			if err != nil {
-				t.Fatalf("run.sh failed: %v\n%s", err, out)
-			}
-			// An empty value is passed, so the installer resets the saved list to the default.
-			if !slices.Contains(args, "--tls_cipher_suites=") {
-				t.Fatalf("installer args = %q, want --tls_cipher_suites=", args)
-			}
-		})
+		// Unset and empty both mean the default: the flag is left out and the install resets
+		// the saved list.
+		for name, extra := range map[string]map[string]any{
+			"unset": nil,
+			"empty": {"tls_cipher_suites": ""},
+		} {
+			t.Run(fmt.Sprintf("sudo=%t/%s", sudo, name), func(t *testing.T) {
+				_, args, out, err := runTemplateInstallerArgs(t, sudo, extra)
+				if err != nil {
+					t.Fatalf("run.sh failed: %v\n%s", err, out)
+				}
+				if slices.ContainsFunc(args, func(a string) bool {
+					return strings.HasPrefix(a, "--tls_cipher_suites")
+				}) {
+					t.Fatalf("installer args = %q, want no --tls_cipher_suites", args)
+				}
+			})
+		}
 		t.Run(fmt.Sprintf("sudo=%t/set", sudo), func(t *testing.T) {
 			_, args, out, err := runTemplateInstallerArgs(
 				t, sudo, map[string]any{"tls_cipher_suites": ciphers})
 			if err != nil {
 				t.Fatalf("run.sh failed: %v\n%s", err, out)
 			}
-			if !slices.Contains(args, "--tls_cipher_suites="+ciphers) {
-				t.Fatalf("installer args = %q, want --tls_cipher_suites=%s", args, ciphers)
+			i := slices.Index(args, "--tls_cipher_suites")
+			if i < 0 || i+1 >= len(args) || args[i+1] != ciphers {
+				t.Fatalf("installer args = %q, want --tls_cipher_suites %s", args, ciphers)
 			}
 		})
 		t.Run(fmt.Sprintf("sudo=%t/injection", sudo), func(t *testing.T) {

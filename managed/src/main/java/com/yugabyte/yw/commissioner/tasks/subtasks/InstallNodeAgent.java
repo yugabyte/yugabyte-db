@@ -272,10 +272,12 @@ public class InstallNodeAgent extends NodeTaskBase {
     if (config.getBoolean(CommonUtils.FIPS_ENABLED)) {
       sb.append(" --fips_enabled");
     }
-    // Sent even when empty: without the flag, a reinstall keeps the list saved on the node.
-    sb.append(" --tls_cipher_suites '")
-        .append(String.join(",", NodeAgentClient.getAllowedTlsCiphers(confGetter)))
-        .append("'");
+    // Without the flag, the installer resets the list to the default. Validated names hold only
+    // [A-Z0-9_], so the value needs no quoting.
+    List<String> tlsCiphers = NodeAgentClient.getAllowedTlsCiphers(confGetter);
+    if (!tlsCiphers.isEmpty()) {
+      sb.append(" --tls_cipher_suites ").append(String.join(",", tlsCiphers));
+    }
     command = getCommand("/bin/bash", "-c", sb.toString());
     log.debug("Running node agent installation command: {}", command);
 
