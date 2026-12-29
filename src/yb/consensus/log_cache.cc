@@ -333,6 +333,22 @@ int64_t LogCache::GetActiveSegmentNumber() const {
   return log_->active_segment_sequence_number();
 }
 
+Result<bool> LogCache::IsSegmentGCed(int64_t segment_number) const {
+  // Segment numbers are contiguous and GC removes only a prefix of them, so a segment below the
+  // active one that the log reader doesn't have was GCed. The active segment number is read
+  // first, so that a segment allocated after the lookup isn't taken for a GCed one.
+  const auto active_segment_number = GetActiveSegmentNumber();
+  auto segment =
+      VERIFY_RESULT(log_->GetLogReader())->GetSegmentBySequenceNumber(segment_number);
+  if (segment.ok()) {
+    return false;
+  }
+  if (!segment.status().IsNotFound()) {
+    return segment.status();
+  }
+  return segment_number < active_segment_number;
+}
+
 bool LogCache::HasOpBeenWritten(int64_t index) const {
   std::lock_guard l(lock_);
   return index < next_sequential_op_index_;

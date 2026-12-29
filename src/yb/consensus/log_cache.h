@@ -179,6 +179,9 @@ class LogCache {
 
   int64_t GetActiveSegmentNumber() const;
 
+  // Whether GC has removed the WAL segment. The log index can still map ops to such a segment.
+  Result<bool> IsSegmentGCed(int64_t segment_number) const;
+
   // Dump the current contents of the cache to the log.
   void DumpToLog() const;
 
