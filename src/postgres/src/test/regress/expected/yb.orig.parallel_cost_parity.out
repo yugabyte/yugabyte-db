@@ -8,8 +8,8 @@
 --
 -- The plan that runs faster is determined from the counters that
 -- EXPLAIN (ANALYZE, DIST, DEBUG) prints for the two runs, not from their
--- times, which depend on the machine and on its load.  plan_work() converts
--- the counters of a plan to milliseconds with fixed weights; its comment has
+-- times, which depend on the machine and on its load.  plan_work() computes
+-- the work of a plan from its counters, with fixed weights; its comment has
 -- the weights and how they were measured.  A plan is the faster one when the
 -- other plan's work is more than work_tie_band() times its own.  Otherwise
 -- the two plans tie, and either choice of the planner is right.
@@ -126,7 +126,9 @@ begin
     return j -> 0 -> 'Plan';
 end;
 $$;
--- Work of a plan in milliseconds, as a stand-in for the time of its run.
+-- Work of a plan: a figure without a unit that stands in for the time of
+-- the plan's run.  The test uses it only in the ratio of the work of two
+-- plans of one query.
 --
 -- A scan's work is the weighted sum of five counters of its node:
 --   0.0023   for each seek in DocDB
