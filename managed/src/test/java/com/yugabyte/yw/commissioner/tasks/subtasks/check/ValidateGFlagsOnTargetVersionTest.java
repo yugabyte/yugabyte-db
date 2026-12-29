@@ -13,6 +13,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
@@ -58,6 +60,7 @@ public class ValidateGFlagsOnTargetVersionTest extends CommissionerBaseTest {
   private final List<List<String>> commands = new ArrayList<>();
   private final Set<String> commandNodes = new HashSet<>();
   private ShellResponse probeResponse = output("not-usable");
+  private ShellResponse dfResponse = df(50_000_000);
   private ShellResponse masterResponse = output("version " + VERSION);
   private ShellResponse tserverResponse = output("version " + VERSION);
 
@@ -94,11 +97,18 @@ public class ValidateGFlagsOnTargetVersionTest extends CommissionerBaseTest {
     return ShellResponse.create(0, ShellResponse.RUN_COMMAND_OUTPUT_PREFIX + "\n" + message);
   }
 
+  private static ShellResponse df(long freeKb) {
+    return output(String.valueOf(freeKb));
+  }
+
   private ShellResponse respond(NodeUniverseContext context, List<String> command) {
     commands.add(command);
     commandNodes.add(context.getNode().nodeName);
     if (command.get(0).equals("bash")) {
       return probeResponse;
+    }
+    if (command.get(0).equals("/bin/bash") && command.get(2).startsWith("df ")) {
+      return dfResponse;
     }
     if (command.get(0).endsWith("/yb-master")) {
       return masterResponse;
@@ -156,6 +166,15 @@ public class ValidateGFlagsOnTargetVersionTest extends CommissionerBaseTest {
     return commands.stream().filter(c -> c.get(0).equals(executable)).collect(Collectors.toList());
   }
 
+  // The node agent keeps the downloaded package under releases/<version>.
+  private void assertPackageDeleted() {
+    List<List<String>> finds = commandsOf("find");
+    assertEquals(1, finds.size());
+    assertThat(finds.get(0), hasItem("/home/yugabyte/releases"));
+    assertThat(finds.get(0), hasItem(PACKAGE + ".tar.gz"));
+    assertThat(finds.get(0), hasItem("-delete"));
+  }
+
   @Test
   public void testRejectionFailsWithDbMessage() {
     tserverResponse = ShellResponse.create(134, REJECTION);
@@ -168,6 +187,7 @@ public class ValidateGFlagsOnTargetVersionTest extends CommissionerBaseTest {
     // Removed before the download, and again after the check failed.
     assertEquals(2, commandsOf("rm").size());
     assertThat(commandsOf("rm").get(1), hasItem(VM_INSTALL_DIR));
+    assertPackageDeleted();
   }
 
   @Test
@@ -178,6 +198,7 @@ public class ValidateGFlagsOnTargetVersionTest extends CommissionerBaseTest {
 
     verify(mockNodeAgentClient, times(1)).runDownloadSoftware(any(), any(), any());
     assertEquals("Nodes used", 1, commandNodes.size());
+    assertPackageDeleted();
     assertTrue(!commandsOf(VM_INSTALL_DIR + "/bin/yb-master").isEmpty());
     List<List<String>> tserverCommands = commandsOf(VM_INSTALL_DIR + "/bin/yb-tserver");
     assertTrue(!tserverCommands.isEmpty());
@@ -212,6 +233,7 @@ public class ValidateGFlagsOnTargetVersionTest extends CommissionerBaseTest {
     assertThat(e.getMessage(), containsString("does not accept"));
     verify(mockNodeAgentClient, never()).runDownloadSoftware(any(), any(), any());
     assertTrue(commandsOf("rm").isEmpty());
+    assertTrue(commandsOf("find").isEmpty());
   }
 
   @Test
@@ -224,6 +246,7 @@ public class ValidateGFlagsOnTargetVersionTest extends CommissionerBaseTest {
     assertThat(e.getMessage(), containsString("Could not look for DB software"));
     verify(mockNodeAgentClient, never()).runDownloadSoftware(any(), any(), any());
     assertTrue(commandsOf("rm").isEmpty());
+    assertTrue(commandsOf("find").isEmpty());
   }
 
   @Test
@@ -248,6 +271,43 @@ public class ValidateGFlagsOnTargetVersionTest extends CommissionerBaseTest {
     runCheck(universe);
 
     assertTrue(commands.stream().noneMatch(c -> c.contains("--version")));
+  }
+
+  @Test
+  public void testK8sPodLowOnDiskSpaceGetsNoPackage() {
+    dfResponse = df(4_000_000);
+    Universe universe = createK8sUniverse();
+
+    runCheck(universe);
+
+    verify(mockKubernetesManager, never()).copyFileToPod(any(), any(), any(), any(), any(), any());
+    assertTrue(commands.stream().noneMatch(c -> c.contains("--version")));
+    // A leftover package may be what fills the disk, so it goes even then.
+    verify(mockKubernetesManager, atLeastOnce())
+        .executeCommandInPodContainer(
+            any(),
+            any(),
+            any(),
+            any(),
+            argThat(c -> c.size() == 3 && c.get(2).startsWith("rm -rf ")));
+  }
+
+  // A pod never runs from the package, so one found there is left over from an interrupted check.
+  @Test
+  public void testK8sLeftoverPackageIsReplacedAndRemoved() {
+    probeResponse = output("usable");
+    Universe universe = createK8sUniverse();
+
+    runCheck(universe);
+
+    verify(mockKubernetesManager, times(1)).copyFileToPod(any(), any(), any(), any(), any(), any());
+    verify(mockKubernetesManager, times(2))
+        .executeCommandInPodContainer(
+            any(),
+            any(),
+            any(),
+            any(),
+            argThat(c -> c.size() == 3 && c.get(2).startsWith("rm -rf ")));
   }
 
   @Test

@@ -88,6 +88,7 @@ public class PGUpgradeTServerCheck extends ServerSubTaskBase {
         universe,
         checkNode,
         taskParams().ybSoftwareVersion,
+        0 /* minPodFreeSpaceMb */,
         installDir -> {
           if (isK8sUniverse) {
             runCheckOnPod(universe, checkNode, installDir);

@@ -11,6 +11,7 @@ import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.commissioner.tasks.payload.NodeAgentRpcPayload;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
+import com.yugabyte.yw.commissioner.tasks.subtasks.CheckNodeDataDirDiskSpace;
 import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.LocalNodeManager;
@@ -83,12 +84,19 @@ public class TemporarySoftwareInstaller {
   }
 
   /**
-   * Runs {@code check} with the release installed on the node, passing it the install directory. An
-   * install that already works is used as it is and kept: on a retried upgrade, the node's own
-   * master or tserver may be running from it.
+   * Runs {@code check} with the release installed on the node, passing it the install directory. On
+   * a VM, an install that already works is used as it is and kept: on a retried upgrade, the node's
+   * own master or tserver may be running from it. A pod runs from its image, so an install found on
+   * one is left over from an interrupted check and is replaced.
+   *
+   * @param minPodFreeSpaceMb fail before downloading to a pod whose data disk has less free space
    */
   public void runWithSoftware(
-      Universe universe, NodeDetails node, String ybSoftwareVersion, Consumer<String> check) {
+      Universe universe,
+      NodeDetails node,
+      String ybSoftwareVersion,
+      long minPodFreeSpaceMb,
+      Consumer<String> check) {
     if (getCloudType(universe, node) == CloudType.local) {
       check.accept(
           StringUtils.removeEnd(localNodeManager.getVersionBinPath(ybSoftwareVersion), "/bin"));
@@ -101,34 +109,35 @@ public class TemporarySoftwareInstaller {
       if (release == null) {
         throw new RuntimeException("No release found for DB version " + ybSoftwareVersion);
       }
+      boolean onPod = isKubernetes(universe, node);
       String ybServerPackage =
           release.getFilePath(
-              isKubernetes(universe, node)
-                  ? getPodArchitecture(universe, node)
-                  : universe.getUniverseDetails().arch);
+              onPod ? getPodArchitecture(universe, node) : universe.getUniverseDetails().arch);
       String parentDir =
-          isKubernetes(universe, node)
+          onPod
               ? Util.getDataDirectoryPath(universe, node, config) + "/yw-data"
               : nodeUniverseManager.getYbHomeDir(node, universe) + "/yb-software";
       String packageName = ybServerPackage.substring(ybServerPackage.lastIndexOf('/') + 1);
-      String packagePath = parentDir + "/" + packageName;
       String installDir = parentDir + "/" + packageName.replace(".tar.gz", "");
 
-      if (isUsable(universe, node, installDir)) {
+      if (!onPod && isUsable(universe, node, installDir)) {
         log.info("Using DB version {} already on node {}", ybSoftwareVersion, node.nodeName);
         check.accept(installDir);
         return;
       }
-      try {
-        remove(universe, node, packagePath, installDir);
-        if (isKubernetes(universe, node)) {
-          downloadToPod(universe, node, release, ybServerPackage, packagePath, installDir);
-        } else {
-          downloadToNode(universe, node, ybSoftwareVersion);
-        }
-        check.accept(installDir);
-      } finally {
-        removeQuietly(universe, node, packagePath, installDir);
+      if (onPod) {
+        runOnPod(
+            universe,
+            node,
+            release,
+            ybServerPackage,
+            parentDir,
+            packageName,
+            installDir,
+            minPodFreeSpaceMb,
+            check);
+      } else {
+        runOnVm(universe, node, ybSoftwareVersion, packageName, installDir, check);
       }
     } finally {
       nodeLock.releaseLock(key);
@@ -164,27 +173,90 @@ public class TemporarySoftwareInstaller {
     return output.equals(USABLE);
   }
 
-  private void remove(Universe universe, NodeDetails node, String packagePath, String installDir) {
-    if (isKubernetes(universe, node)) {
-      runInPod(universe, node, String.format("rm -rf %s %s;", packagePath, installDir));
-      return;
+  private void runOnVm(
+      Universe universe,
+      NodeDetails node,
+      String ybSoftwareVersion,
+      String packageName,
+      String installDir,
+      Consumer<String> check) {
+    List<String> removeInstall = ImmutableList.of("rm", "-rf", installDir);
+    try {
+      runOnNode(universe, node, removeInstall);
+      downloadToNode(universe, node, ybSoftwareVersion);
+      check.accept(installDir);
+    } finally {
+      cleanUpQuietly(node, installDir, () -> runOnNode(universe, node, removeInstall));
+      // The download moves the package from TEMPORARY to releases/<version>.
+      String ybHome = nodeUniverseManager.getYbHomeDir(node, universe);
+      cleanUpQuietly(
+          node,
+          packageName,
+          () ->
+              runOnNode(
+                  universe,
+                  node,
+                  ImmutableList.of(
+                      "find",
+                      ybHome + "/releases",
+                      ybHome + "/yb-software/TEMPORARY",
+                      "-name",
+                      packageName,
+                      "-delete")));
     }
+  }
+
+  private void runOnPod(
+      Universe universe,
+      NodeDetails node,
+      ReleaseContainer release,
+      String ybServerPackage,
+      String parentDir,
+      String packageName,
+      String installDir,
+      long minFreeSpaceMb,
+      Consumer<String> check) {
+    String packagePath = parentDir + "/" + packageName;
+    String removeAll = String.format("rm -rf %s %s;", packagePath, installDir);
+    try {
+      runInPod(universe, node, removeAll);
+      if (minFreeSpaceMb > 0) {
+        checkFreeSpace(universe, node, minFreeSpaceMb);
+      }
+      downloadToPod(universe, node, release, ybServerPackage, packagePath, installDir);
+      check.accept(installDir);
+    } finally {
+      cleanUpQuietly(node, installDir, () -> runInPod(universe, node, removeAll));
+    }
+  }
+
+  private void checkFreeSpace(Universe universe, NodeDetails node, long minFreeSpaceMb) {
+    String dataDir = Util.getDataDirectoryPath(universe, node, config);
+    long freeMb =
+        CheckNodeDataDirDiskSpace.getAvailableBytes(nodeUniverseManager, universe, node, dataDir)
+            / (1024 * 1024);
+    if (freeMb < minFreeSpaceMb) {
+      throw new RuntimeException(
+          String.format("%s has %d MB free, needs %d MB", dataDir, freeMb, minFreeSpaceMb));
+    }
+  }
+
+  private void runOnNode(Universe universe, NodeDetails node, List<String> command) {
     nodeUniverseManager
         .runCommand(
             NodeUniverseContext.of(
                 universe, node, ShellProcessContext.builder().logCmdOutput(true).build()),
-            ImmutableList.of("rm", "-rf", packagePath, installDir))
+            command)
         .processErrors();
   }
 
-  // A leftover package only takes disk space, and the upgrade's own download replaces it. So a
-  // failed cleanup neither fails the precheck nor hides the check's own error.
-  private void removeQuietly(
-      Universe universe, NodeDetails node, String packagePath, String installDir) {
+  // Leftovers only take disk space until the next check or upgrade replaces them. So a failed
+  // cleanup neither fails the precheck nor hides the check's own error.
+  private static void cleanUpQuietly(NodeDetails node, String what, Runnable cleanUp) {
     try {
-      remove(universe, node, packagePath, installDir);
+      cleanUp.run();
     } catch (RuntimeException e) {
-      log.warn("Could not remove {} from node {} after the check", installDir, node.nodeName, e);
+      log.warn("Could not remove {} from node {} after the check", what, node.nodeName, e);
     }
   }
 

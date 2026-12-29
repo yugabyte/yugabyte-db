@@ -30,6 +30,10 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class ValidateGFlagsOnTargetVersion extends ValidateGFlags {
 
+  // On a pod the release goes on the running DB's data disk, which must not fill up. It takes about
+  // 2.5 GB, packed and unpacked.
+  private static final long MIN_POD_FREE_SPACE_MB = 5 * 1024;
+
   private final TemporarySoftwareInstaller temporarySoftwareInstaller;
 
   private NodeDetails validatorNode;
@@ -53,6 +57,7 @@ public class ValidateGFlagsOnTargetVersion extends ValidateGFlags {
           universe,
           validatorNode,
           taskParams().ybSoftwareVersion,
+          MIN_POD_FREE_SPACE_MB,
           dir -> {
             installDir = dir;
             super.run();
