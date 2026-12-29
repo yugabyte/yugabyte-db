@@ -54,12 +54,15 @@ import com.yugabyte.yw.common.ReleaseContainer;
 import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.utils.Pair;
+import com.yugabyte.yw.forms.AdditionalServicesStateData;
 import com.yugabyte.yw.forms.NodeInstanceFormData;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseTaskParams;
+import com.yugabyte.yw.forms.UniverseTaskParams.CommunicationPorts;
 import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CustomerTask;
@@ -241,6 +244,83 @@ public abstract class UniverseCreateControllerTestBase extends UniverseControlle
     assertAuditEntry(1, customer.getUuid());
   }
 
+  // A sent otel port is kept. A left-out, 0 or default (8889) one takes the provider config.
+  // An out-of-range port or one that another service uses gives 400, for any port.
+  @Test
+  public void testUniverseCreateOtelPortFromRequestOrProviderConfig() {
+    Provider p = ModelFactory.awsProvider(customer);
+    when(mockRuntimeConfig.getInt("yb.universe.otel_collector_metrics_port")).thenReturn(8899);
+    String accessKeyCode = "someKeyCode";
+    AccessKey.create(p.getUuid(), accessKeyCode, new AccessKey.KeyInfo());
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    AvailabilityZone.createOrThrow(r, "az-2", "PlacementAZ 2", "subnet-2");
+    InstanceType i =
+        InstanceType.upsert(
+            p.getUuid(), "c3.xlarge", 10, 5.5, new InstanceType.InstanceTypeDetails());
+
+    for (Integer requestedPort : new Integer[] {8897, 8889, 0, null, 70000, 9300, -1}) {
+      when(mockCommissioner.submit(
+              ArgumentMatchers.any(TaskType.class),
+              ArgumentMatchers.any(UniverseDefinitionTaskParams.class)))
+          .thenReturn(FakeDBApplication.buildTaskInfo(null, TaskType.CreateUniverse));
+      String name = "OtelPortUniverse" + requestedPort;
+      ObjectNode bodyJson = Json.newObject();
+      ObjectNode userIntentJson =
+          Json.newObject()
+              .put("universeName", name)
+              .put("instanceType", i.getInstanceTypeCode())
+              .put("replicationFactor", 3)
+              .put("numNodes", 3)
+              .put("provider", p.getUuid().toString())
+              .put("enableYSQL", "false")
+              .put("accessKeyCode", accessKeyCode)
+              .put("ybSoftwareVersion", "0.0.0.1-b1");
+      userIntentJson.set("regionList", Json.newArray().add(r.getUuid().toString()));
+      userIntentJson.set("deviceInfo", createValidDeviceInfo(Common.CloudType.aws));
+      setClustersAndNodeDetailsSet(
+          bodyJson, userIntentJson, placement(p, 2), i.getInstanceTypeCode());
+      // Every other port is sent, as a client that copies configure output does.
+      ObjectNode ports = (ObjectNode) Json.toJson(new CommunicationPorts());
+      ports.remove("otelCollectorMetricsPort");
+      if (requestedPort != null) {
+        ports.put("otelCollectorMetricsPort", requestedPort);
+      }
+      bodyJson.set("communicationPorts", ports);
+
+      if (requestedPort != null && requestedPort == -1) {
+        // A non-otel port clash: 7000 is the master HTTP port.
+        ports.remove("otelCollectorMetricsPort");
+        ports.put("tserverHttpPort", 7000);
+        Result bad = assertPlatformException(() -> sendCreateRequest(bodyJson));
+        assertBadRequest(
+            bad, "Invalid communicationPorts: masterHttpPort, tserverHttpPort share port 7000.");
+        continue;
+      }
+      if (requestedPort != null && (requestedPort == 70000 || requestedPort == 9300)) {
+        // 9300 is the node exporter port.
+        Result bad = assertPlatformException(() -> sendCreateRequest(bodyJson));
+        assertBadRequest(
+            bad,
+            requestedPort == 70000
+                ? "Invalid communicationPorts: otelCollectorMetricsPort 70000 must be between 1 and"
+                    + " 65535."
+                : "Invalid communicationPorts: nodeExporterPort, otelCollectorMetricsPort share"
+                    + " port 9300.");
+        continue;
+      }
+      Result result = sendCreateRequest(bodyJson);
+      assertOk(result);
+      int stored =
+          getUniverseJson(result)
+              .get("universeDetails")
+              .get("communicationPorts")
+              .get("otelCollectorMetricsPort")
+              .asInt();
+      assertEquals(requestedPort != null && requestedPort == 8897 ? 8897 : 8899, stored);
+    }
+  }
+
   @Test
   public void testUniverseCreateWithSingleAvailabilityZones() {
     UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.CreateUniverse);
@@ -419,6 +499,108 @@ public abstract class UniverseCreateControllerTestBase extends UniverseControlle
     assertThat(th.getTargetName(), allOf(notNullValue(), equalTo("SingleUserUniverse")));
     assertThat(th.getType(), allOf(notNullValue(), equalTo(CustomerTask.TaskType.Create)));
     assertAuditEntry(1, customer.getUuid());
+  }
+
+  @Test
+  public void testUniverseCreateWithClientEarlyoomDisabled() {
+    ObjectNode services = Json.newObject().put("earlyoomEnabled", false);
+    AdditionalServicesStateData data = createUniverseWithEarlyoomState(services);
+    assertFalse(data.isEarlyoomEnabled());
+    assertTrue(data.isEarlyoomDisabledByUser());
+  }
+
+  @Test
+  public void testUniverseCreateWithClientEarlyoomEnabledNull() {
+    ObjectNode services = Json.newObject().putNull("earlyoomEnabled");
+    AdditionalServicesStateData data = createUniverseWithEarlyoomState(services);
+    assertFalse(data.isEarlyoomEnabled());
+    assertTrue(data.isEarlyoomDisabledByUser());
+  }
+
+  @Test
+  public void testUniverseCreateWithClientEarlyoomEnabledOverwritesDisabledByUser() {
+    ObjectNode services =
+        Json.newObject().put("earlyoomEnabled", true).put("earlyoomDisabledByUser", true);
+    AdditionalServicesStateData data = createUniverseWithEarlyoomState(services);
+    assertTrue(data.isEarlyoomEnabled());
+    assertFalse(data.isEarlyoomDisabledByUser());
+  }
+
+  @Test
+  public void testUniverseCreateWithClientEarlyoomEnabledOmitted() {
+    ObjectNode services = Json.newObject();
+    services.set("earlyoomConfig", Json.newObject().put("availMemoryTermPercent", 10));
+    AdditionalServicesStateData data = createUniverseWithEarlyoomState(services);
+    assertFalse(data.isEarlyoomEnabled());
+    assertFalse(data.isEarlyoomDisabledByUser());
+  }
+
+  @Test
+  public void testUniverseCreateWithDefaultEarlyoomOn() {
+    stubEarlyoomByDefault(true);
+    AdditionalServicesStateData data = createUniverseWithEarlyoomState(null);
+    assertTrue(data.isEarlyoomEnabled());
+    assertFalse(data.isEarlyoomDisabledByUser());
+  }
+
+  @Test
+  public void testUniverseCreateWithDefaultEarlyoomOff() {
+    stubEarlyoomByDefault(false);
+    AdditionalServicesStateData data = createUniverseWithEarlyoomState(null);
+    assertFalse(data.isEarlyoomEnabled());
+    assertFalse(data.isEarlyoomDisabledByUser());
+  }
+
+  // Every scope here reads the mocked config, so the reference.conf default does not apply.
+  private void stubEarlyoomByDefault(boolean enabled) {
+    when(mockRuntimeConfig.getBoolean(ProviderConfKeys.enableEarlyoomByDefaultForProvider.getKey()))
+        .thenReturn(enabled);
+  }
+
+  /**
+   * Creates an AWS universe, sending {@code additionalServicesStateData} when it is not null, and
+   * returns the state that create hands to the CreateUniverse task.
+   */
+  private AdditionalServicesStateData createUniverseWithEarlyoomState(ObjectNode servicesJson) {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.CreateUniverse);
+    ArgumentCaptor<UniverseDefinitionTaskParams> paramsCaptor =
+        ArgumentCaptor.forClass(UniverseDefinitionTaskParams.class);
+    when(mockCommissioner.submit(eq(TaskType.CreateUniverse), paramsCaptor.capture()))
+        .thenReturn(fakeTaskUUID);
+
+    Provider p = ModelFactory.awsProvider(customer);
+    String accessKeyCode = "someKeyCode";
+    AccessKey.create(p.getUuid(), accessKeyCode, new AccessKey.KeyInfo());
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    AvailabilityZone.createOrThrow(r, "az-2", "PlacementAZ 2", "subnet-2");
+    InstanceType i =
+        InstanceType.upsert(
+            p.getUuid(), "c3.xlarge", 10, 5.5, new InstanceType.InstanceTypeDetails());
+
+    ObjectNode bodyJson = Json.newObject();
+    ObjectNode userIntentJson =
+        Json.newObject()
+            .put("universeName", "EarlyoomUniverse")
+            .put("instanceType", i.getInstanceTypeCode())
+            .put("replicationFactor", 3)
+            .put("numNodes", 3)
+            .put("provider", p.getUuid().toString())
+            .put("accessKeyCode", accessKeyCode)
+            .put("enableYCQL", "false")
+            .put("ybSoftwareVersion", "0.0.0.1-b1");
+    userIntentJson.set("regionList", Json.newArray().add(r.getUuid().toString()));
+    userIntentJson.set("deviceInfo", createValidDeviceInfo(Common.CloudType.aws));
+    setClustersAndNodeDetailsSet(
+        bodyJson, userIntentJson, placement(p, 2), i.getInstanceTypeCode());
+    if (servicesJson != null) {
+      bodyJson.set("additionalServicesStateData", servicesJson);
+    }
+
+    assertOk(sendCreateRequest(bodyJson));
+    AdditionalServicesStateData data = paramsCaptor.getValue().additionalServicesStateData;
+    assertNotNull(data);
+    return data;
   }
 
   @Test
@@ -1850,6 +2032,25 @@ public abstract class UniverseCreateControllerTestBase extends UniverseControlle
             ybVersion, false /* createRR */, customer, createValidDeviceInfo(kubernetes));
     Result result = sendCreateRequestWithNodeDetailsSet(pair.getFirst());
     assertOk(result);
+  }
+
+  @Test
+  public void testCreateK8sUniverseRejectsAuditLogRetention() {
+    String ybVersion = "2024.2.0.0-b2";
+    when(mockRuntimeConfig.getBoolean("yb.use_new_helm_naming")).thenReturn(true);
+    Pair<ObjectNode, List<AvailabilityZone>> pair =
+        ModelFactory.addClusterAndNodeDetailsK8s(
+            ybVersion, false /* createRR */, customer, createValidDeviceInfo(kubernetes));
+    ObjectNode userIntent = (ObjectNode) pair.getFirst().get("clusters").get(0).get("userIntent");
+    userIntent.set(
+        "auditLogConfig",
+        Json.parse(
+            "{\"ysqlAuditConfig\": {\"enabled\": true, \"logRetentionDays\": 7},"
+                + " \"universeLogsExporterConfig\": [], \"exportActive\": false}"));
+
+    Result result =
+        assertPlatformException(() -> sendCreateRequestWithNodeDetailsSet(pair.getFirst()));
+    assertBadRequest(result, "Audit log retention is not supported for Kubernetes universes.");
   }
 
   @Test

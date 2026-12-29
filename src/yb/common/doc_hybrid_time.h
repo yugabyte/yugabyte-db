@@ -94,6 +94,39 @@ inline std::strong_ordering operator<=>(
   return rhs.AsSlice() <=> lhs.AsSlice();
 }
 
+// An encoded DocHybridTime stored elsewhere, e.g. at the end of a key. Valid while that storage is.
+class EncodedDocHybridTimeRef {
+ public:
+  EncodedDocHybridTimeRef() = default;
+  explicit EncodedDocHybridTimeRef(Slice encoded) : encoded_(encoded) {}
+  EncodedDocHybridTimeRef(const EncodedDocHybridTime& encoded) // NOLINT
+      : encoded_(encoded.AsSlice()) {}
+
+  Slice AsSlice() const {
+    return encoded_;
+  }
+
+  bool empty() const {
+    return encoded_.empty();
+  }
+
+  Result<DocHybridTime> Decode() const;
+
+  std::string ToString() const;
+
+ private:
+  Slice encoded_;
+};
+
+inline std::ostream& operator<<(std::ostream& out, EncodedDocHybridTimeRef value) {
+  return out << value.ToString();
+}
+
+inline std::strong_ordering operator<=>(EncodedDocHybridTimeRef lhs, EncodedDocHybridTimeRef rhs) {
+  // Reversed, see the operator of EncodedDocHybridTime.
+  return rhs.AsSlice() <=> lhs.AsSlice();
+}
+
 // This is a point in time before any YugaByte clusters are in production that has a round enough
 // decimal representation when expressed as microseconds since the UNIX epoch.
 // CHANGING THIS VALUE MAY INVALIDATE PERSISTENT DATA. This corresponds to approximately

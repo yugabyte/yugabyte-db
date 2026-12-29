@@ -44,6 +44,7 @@ SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b =
 -- merge join is the cheapest plan, and we want to test a partitionwise join)
 BEGIN;
 SET LOCAL enable_mergejoin = false;
+SET LOCAL enable_nestloop = false; -- YB: avoid a non-partitionwise nested loop as well
 EXPLAIN (COSTS OFF)
 SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.a AND t1.a = t2.b ORDER BY t1.a, t2.b;
 SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.a AND t1.a = t2.b ORDER BY t1.a, t2.b;
@@ -597,6 +598,7 @@ where not exists (select 1 from prtx2
                   where prtx2.a=prtx1.a and prtx2.b=prtx1.b and prtx2.c=123)
   and a<20 and c=120;
 
+set enable_partition_pruning = off; -- YB: avoid a non-partitionwise nested loop; no partition is pruned
 explain (costs off)
 select * from prtx1
 where not exists (select 1 from prtx2
@@ -607,6 +609,7 @@ select * from prtx1
 where not exists (select 1 from prtx2
                   where prtx2.a=prtx1.a and (prtx2.b=prtx1.b+1 or prtx2.c=99))
   and a<20 and c=91;
+reset enable_partition_pruning; -- YB
 
 --
 -- Test advanced partition-matching algorithm for partitioned join

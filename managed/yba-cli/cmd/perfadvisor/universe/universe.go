@@ -33,7 +33,7 @@ var registerUniverseCmd = &cobra.Command{
 	Short: "Register a universe with the YugabyteDB Anywhere Perf Advisor collector",
 	Long: "Register a universe with the Perf Advisor collector.\n\n" +
 		"BASIC collects and stores locally. ADVANCED also remote-writes metrics " +
-		"into YBA's Prometheus. ONLINE forwards everything to the endpoint named " +
+		"into YBA's Prometheus. ONLINE (connected mode) forwards everything to the endpoint named " +
 		"by --endpoint-name and keeps nothing locally; the endpoint is pushed to " +
 		"the collector before the universe is registered, so an unreachable " +
 		"destination fails the task.",
@@ -163,7 +163,7 @@ func init() {
 		cmd.MarkFlagRequired("universe-name")
 	}
 	registerUniverseCmd.Flags().String("mode", "BASIC",
-		"[Optional] Collection mode. Allowed values: BASIC, ADVANCED, ONLINE.")
+		"[Optional] Collection mode. Allowed values: BASIC, ADVANCED, ONLINE (connected mode).")
 	registerUniverseCmd.Flags().String("endpoint-name", "",
 		"[Optional] Perf Advisor endpoint to forward to. Required for ONLINE mode.")
 }

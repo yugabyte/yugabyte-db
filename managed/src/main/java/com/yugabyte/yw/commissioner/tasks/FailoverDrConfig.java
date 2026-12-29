@@ -88,11 +88,11 @@ public class FailoverDrConfig extends EditDrConfig {
             targetUniverse.getUniverseUUID(), targetUniverse.getVersion(), null /* Txn callback */);
 
         if (Objects.nonNull(currentXClusterConfig)) {
-          // We rely on the xCluster config state rather than the runtime flag. A config
-          // created with on-demand failover enabled will have no PITR configs.
-          boolean useOnDemandFailover =
-              currentXClusterConfig.isAutomaticDdlMode()
-                  && currentXClusterConfig.getPitrConfigs().isEmpty();
+          // We rely on what was recorded on the xCluster config when it was created rather than
+          // the runtime flag or whether it has PITR configs: a config that is expected to have
+          // PITR configs but has lost them must fail the PITR path, not silently fail over with
+          // on-demand snapshots.
+          boolean useOnDemandFailover = currentXClusterConfig.isSkipSnapshotSchedules();
           if (!currentXClusterConfig.isPaused()) {
             createSetDrStatesTask(
                     currentXClusterConfig,
