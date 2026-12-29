@@ -638,7 +638,6 @@ InitHash(YbBatchedNestLoopState *bnlstate)
 							false);
 	bnlstate->hashiterinit = false;
 	bnlstate->current_hash_entry = NULL;
-	bnlstate->bnl_batchcxt = tablecxt;
 }
 
 bool
@@ -1039,7 +1038,6 @@ InitSortedArray(YbBatchedNestLoopState *bnlstate)
 	}
 
 	bnlstate->bnl_sarray = sa;
-	bnlstate->bnl_batchcxt = sa->batchcxt;
 }
 
 static int
@@ -1301,13 +1299,15 @@ CreateBatch(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
 		}
 
 		/*
-		 * The batch's tuples stay in memory rather than spill: the inner scan
-		 * needs all of their keys at once.  Once they reach work_mem, end the
-		 * batch, keeping at least one tuple; the remaining IN list positions
-		 * get NULLs, as for a LIMIT-trimmed first batch.
+		 * The sorted array keeps the batch's tuples in memory rather than
+		 * spill: the inner scan needs all of their keys at once.  Once they
+		 * reach work_mem, end the batch, keeping at least one tuple; the
+		 * remaining IN list positions get NULLs, as for a LIMIT-trimmed first
+		 * batch.  The hash strategy (bnl_sarray is NULL) limits its batches by
+		 * yb_bnl_batch_size only.
 		 */
-		if (have_outer_tuple &&
-			MemoryContextMemAllocated(bnlstate->bnl_batchcxt, true) >=
+		if (have_outer_tuple && bnlstate->bnl_sarray != NULL &&
+			MemoryContextMemAllocated(bnlstate->bnl_sarray->batchcxt, true) >=
 			(Size) work_mem * 1024)
 			batch_full = true;
 

@@ -2150,8 +2150,9 @@ SELECT count(*) FROM bnl_wo o WHERE EXISTS (SELECT 1 FROM bnl_wi i WHERE i.b = o
 SELECT count(*), count(i.k) FROM bnl_wo o LEFT JOIN bnl_wi i ON o.a = i.b;
 /*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
 SELECT count(*) FROM bnl_wo o WHERE NOT EXISTS (SELECT 1 FROM bnl_wi i WHERE i.b = o.a);
--- A batch ends early once its rows reach work_mem, with either strategy.  The
--- 3000 keyed rows of about 500 bytes need far more than 3 batches.
+-- A sorted array's batch ends early once its rows reach work_mem: the 3000 keyed
+-- rows of about 500 bytes need far more than 3 batches.  The hash strategy has
+-- no such limit and keeps NULL-key rows: 4000 rows take 4 batches.
 SET work_mem = 64;
 SELECT bnl_batches($q$/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
   SELECT count(o.pad) FROM bnl_wo o JOIN bnl_wi i ON o.a = i.b$q$) > 4 AS sorted_array_ends_early;
@@ -2159,7 +2160,7 @@ SELECT bnl_batches($q$/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 
 SELECT count(o.pad) FROM bnl_wo o JOIN bnl_wi i ON o.a = i.b;
 SET yb_bnl_enable_hashing = on;
 SELECT bnl_batches($q$/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
-  SELECT count(o.pad) FROM bnl_wo o JOIN bnl_wi i ON o.a = i.b$q$) > 4 AS hash_ends_early;
+  SELECT count(o.pad) FROM bnl_wo o JOIN bnl_wi i ON o.a = i.b$q$) AS hash_batches;
 /*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
 SELECT count(o.pad) FROM bnl_wo o JOIN bnl_wi i ON o.a = i.b;
 RESET work_mem;

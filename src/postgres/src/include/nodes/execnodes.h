@@ -2449,7 +2449,6 @@ typedef struct YbBatchedNestLoopState
 	bool		is_first_batch_done;
 	int			batch_size;
 	int			first_batch_size;	/* LIMIT-trimmed first batch, 0 = full */
-	MemoryContext bnl_batchcxt;	/* holds the batch's outer tuples */
 
 	bool		bnl_is_sorted;	/* current batch sorted, rows being returned */
 	Tuplesortstate *bnl_tuple_sort;
