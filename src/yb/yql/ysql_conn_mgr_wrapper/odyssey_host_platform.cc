@@ -15,10 +15,10 @@
 // Compiled into the odyssey executable (see yb_setup_odyssey in YugabyteFunctions.cmake), not into
 // the ysql_conn_mgr_wrapper library: the services act on the process that calls them.
 
-#include "odyssey/sources/host_platform.h"
-
 #include <stdlib.h>
 #include <string.h>
+
+#include "odyssey/sources/host_platform.h"
 
 #include "yb/util/logging.h"
 
