@@ -43,7 +43,7 @@ func CreateGroupUtil(cmd *cobra.Command, groupName string, roles []string, authC
 		logrus.Fatal(formatter.Colorize(
 			fmt.Sprintf(
 				"Group %s already exists. Please use update command to update it.\n",
-				groupName,
+				groupList[0].GetGroupIdentifier(),
 			),
 			formatter.RedColor,
 		))
@@ -70,24 +70,13 @@ func CreateGroupUtil(cmd *cobra.Command, groupName string, roles []string, authC
 // UpdateGroupUtil executes the update groupMapping command
 func UpdateGroupUtil(params UpdateParams) {
 	authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
-	groupToUpdate := getGroupList(authAPI, "", params.groupName)
-	if len(groupToUpdate) < 1 {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Group %s not found\n", params.groupName),
-			formatter.RedColor))
-		return
-	}
-	if len(groupToUpdate) > 1 {
-		logrus.Warn(formatter.Colorize(
-			"Multiple groups found with the same name. Only first one will be updated.\n",
-			formatter.YellowColor))
-	}
+	group := mustGetOneGroup(authAPI, params.groupName)
 	if len(params.roleResourceDefinition) > 0 {
-		groupToUpdate[0].SetRoleResourceDefinitions(
+		group.SetRoleResourceDefinitions(
 			rbacutil.BuildNewRoleResourceDefinitionV2(authAPI, params.roleResourceDefinition))
 	} else {
 		if len(params.removeRoles) > 0 {
-			existingRoles := groupToUpdate[0].GetRoleResourceDefinitions()
+			existingRoles := group.GetRoleResourceDefinitions()
 			roleSetToRemove := make(map[string]struct{}, len(params.removeRoles))
 			for _, roleToRemove := range params.removeRoles {
 				roleSetToRemove[roleToRemove] = struct{}{}
@@ -101,21 +90,22 @@ func UpdateGroupUtil(params UpdateParams) {
 					filteredRoles = append(filteredRoles, role)
 				}
 			}
-			groupToUpdate[0].SetRoleResourceDefinitions(filteredRoles)
+			group.SetRoleResourceDefinitions(filteredRoles)
 		}
 		if len(params.addRoleResourceDefinition) > 0 {
-			groupToUpdate[0].SetRoleResourceDefinitions(
+			group.SetRoleResourceDefinitions(
 				rbacutil.ModifyExistingRoleResourceDefinitionV2(
 					authAPI,
 					params.addRoleResourceDefinition,
-					groupToUpdate[0].GetRoleResourceDefinitions(),
+					group.GetRoleResourceDefinitions(),
 				),
 			)
 		}
 	}
 	// Reset the creation date
-	groupToUpdate[0].CreationDate = nil
-	response, err := authAPI.UpdateGroupMappings().AuthGroupToRolesMapping(groupToUpdate).Execute()
+	group.CreationDate = nil
+	response, err := authAPI.UpdateGroupMappings().AuthGroupToRolesMapping(
+		[]ybav2client.AuthGroupToRolesMapping{group}).Execute()
 	if err != nil {
 		errMessage := util.ErrorFromHTTPResponse(response, err, "Group", "Update")
 		logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
@@ -126,29 +116,16 @@ func UpdateGroupUtil(params UpdateParams) {
 			formatter.Colorize(params.groupName, formatter.GreenColor),
 		),
 	)
-	groupList := getGroupList(authAPI, "", params.groupName)
-	printGroupList(authAPI, groupList)
+	printGroupList(authAPI, []ybav2client.AuthGroupToRolesMapping{
+		mustGetOneGroup(authAPI, params.groupName),
+	})
 }
 
 // DeleteGroupUtil executes the delete groupMapping command
 func DeleteGroupUtil(cmd *cobra.Command, groupName string) {
 	authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
-	groupList := getGroupList(authAPI, "", groupName)
-
-	if len(groupList) < 1 {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf("Group %s not found\n", groupName),
-			formatter.RedColor))
-		return
-	}
-	if len(groupList) > 1 {
-		logrus.Warn(formatter.Colorize(
-			"Multiple groups found with the same name. Only first one will be updated.\n",
-			formatter.YellowColor))
-	}
-
-	// Delete the group
-	response, err := authAPI.DeleteGroupMappings(groupList[0].GetUuid()).Execute()
+	group := mustGetOneGroup(authAPI, groupName)
+	response, err := authAPI.DeleteGroupMappings(group.GetUuid()).Execute()
 	if err != nil {
 		errMessage := util.ErrorFromHTTPResponse(response, err, "Group", "Delete")
 		logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
@@ -178,12 +155,23 @@ func getGroupList(
 		util.IsEmptyString(groupMappingCode) {
 		return rList
 	}
-	// Filter by name and/or by groupMapping code
+	return filterGroups(rList, groupMappingCode, groupMappingName)
+}
+
+// filterGroups matches names without case, as YBA does: create with another case
+// would otherwise replace the existing group's roles. Create upper-cases the auth code,
+// so the code match ignores case too.
+func filterGroups(
+	groups []ybav2client.AuthGroupToRolesMapping,
+	groupMappingCode string,
+	groupMappingName string,
+) []ybav2client.AuthGroupToRolesMapping {
 	var r []ybav2client.AuthGroupToRolesMapping
-	for _, groupMapping := range rList {
+	for _, groupMapping := range groups {
 		if (util.IsEmptyString(groupMappingName) ||
-			strings.Compare(groupMapping.GetGroupIdentifier(), groupMappingName) == 0) &&
-			(util.IsEmptyString(groupMappingCode) || strings.Compare(groupMapping.GetType(), groupMappingCode) == 0) {
+			strings.EqualFold(groupMapping.GetGroupIdentifier(), groupMappingName)) &&
+			(util.IsEmptyString(groupMappingCode) ||
+				strings.EqualFold(groupMapping.GetType(), groupMappingCode)) {
 			r = append(r, groupMapping)
 		}
 	}
@@ -217,4 +205,46 @@ func printGroupList(
 		return
 	}
 	groupmapping.Write(groupMappingCtx, groupList, &roleMap)
+}
+
+// mustGetOneGroup exits when the name matches no group or more than one.
+func mustGetOneGroup(
+	authAPI *ybaAuthClient.AuthAPIClient,
+	groupName string,
+) ybav2client.AuthGroupToRolesMapping {
+	group, err := pickOneGroup(getGroupList(authAPI, "", groupName), groupName)
+	if err != nil {
+		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+	}
+	return group
+}
+
+// pickOneGroup returns the only match, or the only exact-case match, so update and
+// delete never act on a group the user did not name.
+func pickOneGroup(
+	matches []ybav2client.AuthGroupToRolesMapping,
+	groupName string,
+) (ybav2client.AuthGroupToRolesMapping, error) {
+	switch len(matches) {
+	case 0:
+		return ybav2client.AuthGroupToRolesMapping{}, fmt.Errorf("Group %s not found", groupName)
+	case 1:
+		return matches[0], nil
+	}
+	var exact []ybav2client.AuthGroupToRolesMapping
+	names := make([]string, 0, len(matches))
+	for _, g := range matches {
+		if g.GetGroupIdentifier() == groupName {
+			exact = append(exact, g)
+		}
+		names = append(names, fmt.Sprintf("%s (%s)", g.GetGroupIdentifier(), g.GetType()))
+	}
+	if len(exact) == 1 {
+		return exact[0], nil
+	}
+	return ybav2client.AuthGroupToRolesMapping{}, fmt.Errorf(
+		"Group name %s matches more than one group: %s",
+		groupName,
+		strings.Join(names, ", "),
+	)
 }
