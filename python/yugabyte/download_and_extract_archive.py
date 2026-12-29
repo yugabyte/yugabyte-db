@@ -28,6 +28,7 @@ import glob
 import logging
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -269,6 +270,9 @@ def download_and_extract(
             run_cmd(['rm', '-rf', tmp_dir])
 
     atexit.register(cleanup)
+    # Python does not run atexit functions when a signal ends it. SIGINT is not an alternative to
+    # SIGTERM for whoever stops us: a process started in the background may have it ignored.
+    signal.signal(signal.SIGTERM, lambda signal_number, frame: sys.exit(128 + signal_number))
 
     for cache_dir in [local_cache_dir, nfs_cache_dir]:
         cached_tar_gz_path = os.path.join(cache_dir, tar_gz_name)

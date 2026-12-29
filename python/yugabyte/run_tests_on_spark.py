@@ -885,6 +885,21 @@ def join_build_root_with(conf: yb_dist_tests.TestConfig, rel_path: str) -> str:
     return os.path.join(conf.build_root, rel_path)
 
 
+# Stops process, started in a session of its own, with everything it started. They get grace_sec to
+# exit by themselves.
+def stop_process_group(process: Any, grace_sec: float) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+        deadline_sec = time.time() + grace_sec
+        while time.time() < deadline_sec:
+            # Reaps the process itself. The group can outlive it: a shell ends at once.
+            process.poll()
+            os.killpg(process.pid, 0)
+            time.sleep(0.1)
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+
+
 # Installs the thirdparty of conf's build where YB_THIRDPARTY_DIR says, unless it is there. Needs
 # BUILD_ROOT in the environment: on a worker set_env_on_spark_worker sets it for every task.
 def install_thirdparty_if_missing(
@@ -898,13 +913,9 @@ def install_thirdparty_if_missing(
     try:
         return_code = process.wait(timeout=timeout_sec)
     except BaseException:
-        # An interrupt first: download_and_extract_archive.py then removes its temporary directory,
-        # which nothing else does.
-        for signal_to_send in (signal.SIGINT, signal.SIGKILL):
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal_to_send)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                process.wait(timeout=THIRDPARTY_INSTALL_CLEANUP_SEC)
+        # download_and_extract_archive.py uses the time to remove its temporary directory, which
+        # nothing else does.
+        stop_process_group(process, THIRDPARTY_INSTALL_CLEANUP_SEC)
         raise
     if return_code != 0:
         raise subprocess.CalledProcessError(return_code, cmd)
