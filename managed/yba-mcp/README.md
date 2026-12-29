@@ -104,8 +104,7 @@ fail the call; the server prints it to stderr once.
   create reads in the CLI code (`SecretEnvByCommand` in `internal/manifest/scan.go`); a create
   that reads none, such as `universe create`, gets none. Temporary AWS credentials are not
   supported: the CLI does not send `AWS_SESSION_TOKEN`.
-  This server has only read tools, and no read takes a secret flag, so this applies once a
-  write tool is added. `Runner.RunWrite` is kept for it.
+  No read takes a secret flag, so this applies to `yba_run_write`.
 - `internal/classes/classes.yaml` gives the reviewed class of every CLI command. A command with
   no class is denied. Only the commands in `phase1_scope` run: list and describe of the day-0
   resources (providers, storage configs, certs, KMS configs, universes, backups, backup
