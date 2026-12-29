@@ -90,6 +90,28 @@ public class ApiControllerUtils {
     return auditService;
   }
 
+  /**
+   * A response as the v2 API returns it, with its secrets redacted the way PlatformResults.withData
+   * redacts v1 responses. The generated controllers serialize responses unredacted, gflags
+   * included.
+   */
+  public JsonNode toRedactedJson(Object response) {
+    return toRedactedJson(response, RedactingService.isGFlagsSensitiveDataApiRedactionEnabled());
+  }
+
+  /**
+   * @param redactGFlags whether sensitive gflag values and Kubernetes overrides are redacted too,
+   *     as API responses are unless yb.api.enable_gflags_sensitive_data_redaction is off
+   */
+  public JsonNode toRedactedJson(Object response, boolean redactGFlags) {
+    return RedactingService.filterSecretFields(
+        mapper.valueToTree(response),
+        RedactionTarget.APIS,
+        /* ybSoftwareVersion */ null,
+        /* gFlagsValidation */ null,
+        redactGFlags);
+  }
+
   /** Pretty print a json serializable object for logging, with secrets redacted. */
   protected String prettyPrint(Object obj) {
     try {

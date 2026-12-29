@@ -18,6 +18,9 @@ interface CurrentFormStepProps {
   currentFormStep: FormStep;
   isFormDisabled: boolean;
   sourceUniverse: Universe;
+  // Whether the DR config will use automatic DDL mode with the DR replica that is currently
+  // picked in the select target universe step.
+  isAutomaticDdlModeForSelectedTarget: boolean;
   tableSelectProps: TableSelectProps;
   categorizedNeedBootstrapPerTableResponse: CategorizedNeedBootstrapPerTableResponse | null;
   skipPitrSnapshotSchedules?: boolean;
@@ -29,6 +32,7 @@ export const CurrentFormStep = ({
   currentFormStep,
   isFormDisabled,
   sourceUniverse,
+  isAutomaticDdlModeForSelectedTarget,
   tableSelectProps,
   categorizedNeedBootstrapPerTableResponse,
   skipPitrSnapshotSchedules = false
@@ -39,7 +43,11 @@ export const CurrentFormStep = ({
   switch (currentFormStep) {
     case FormStep.SELECT_TARGET_UNIVERSE:
       return (
-        <SelectTargetUniverseStep isFormDisabled={isFormDisabled} sourceUniverse={sourceUniverse} />
+        <SelectTargetUniverseStep
+          isFormDisabled={isFormDisabled}
+          sourceUniverse={sourceUniverse}
+          isAutomaticDdlMode={isAutomaticDdlModeForSelectedTarget}
+        />
       );
     case FormStep.SELECT_TABLES:
       return (

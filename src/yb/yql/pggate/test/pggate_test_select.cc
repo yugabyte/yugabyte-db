@@ -774,14 +774,18 @@ TEST_F_EX(PggateTestSelect, GetHashShardedTableKeyRanges, PggateTestSelectWithYs
     return Status::OK();
   };
 
-  // Verify end-to-end parallel query execution. Force a YB parallel scan.
+  // Verify end-to-end parallel query execution. Force a YB parallel scan. The planner estimates
+  // one parallel range for a table of this size and does not divide the cost of scanning one range
+  // among the workers, so the cost settings do not get a parallel plan without
+  // yb_test_force_parallel.
   for (const char* guc : {"SET yb_enable_base_scans_cost_model = true",
                           "SET yb_parallel_range_rows = 100",
                           "SET min_parallel_table_scan_size = 0",
                           "SET parallel_setup_cost = 0",
                           "SET yb_parallel_setup_cost_per_relation = 0",
                           "SET parallel_tuple_cost = 0",
-                          "SET max_parallel_workers_per_gather = 4"}) {
+                          "SET max_parallel_workers_per_gather = 4",
+                          "SET yb_test_force_parallel = prefer"}) {
     ASSERT_OK(conn.Execute(guc));
   }
   ASSERT_OK(check_parallel_query(kForwardQuery, /* is_ordered = */ true));
