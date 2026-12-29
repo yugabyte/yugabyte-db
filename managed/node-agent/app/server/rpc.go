@@ -245,16 +245,18 @@ func (server *RPCServer) Ping(ctx context.Context, in *pb.PingRequest) (*pb.Ping
 	util.FileLogger().Debugf(ctx, "Received ping")
 	config := util.CurrentConfig()
 	_, err := os.Stat(task.RootNodeExporterUnit)
-	return &pb.PingResponse{
-		ServerInfo: &pb.ServerInfo{
-			Version:              config.String(util.PlatformVersionKey),
-			RestartNeeded:        config.Bool(util.NodeAgentRestartKey),
-			Compressor:           gzip.Name,
-			CertExpirySecs:       loadedCertExpirySecs,
-			RootNodeExporterUnit: err == nil,
-			FipsEnabled:          fips140.Enabled(),
-		},
-	}, nil
+	info := &pb.ServerInfo{
+		Version:              config.String(util.PlatformVersionKey),
+		RestartNeeded:        config.Bool(util.NodeAgentRestartKey),
+		Compressor:           gzip.Name,
+		CertExpirySecs:       loadedCertExpirySecs,
+		RootNodeExporterUnit: err == nil,
+		FipsEnabled:          fips140.Enabled(),
+	}
+	if inUse := util.LoadedTLSCipherSuites(); inUse != nil {
+		info.Tls = &pb.TlsInfo{CipherSuites: inUse.Names, IsDefault: inUse.IsDefault}
+	}
+	return &pb.PingResponse{ServerInfo: info}, nil
 }
 
 // ExecuteCommand executes a command on the server.

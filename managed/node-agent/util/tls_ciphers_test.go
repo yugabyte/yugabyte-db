@@ -66,11 +66,16 @@ func TestServerTLSCipherSuites(t *testing.T) {
 	t.Cleanup(func() { config.Update(NodeAgentTLSCipherSuitesKey, []string{}) })
 
 	config.Update(NodeAgentTLSCipherSuitesKey, []string{})
-	if got := ServerTLSCipherSuites(ctx, config); !slices.Equal(got, DefaultTLSCipherSuites()) {
+	defaultIds, defaultNames := DefaultTLSCipherSuites()
+	if got := ServerTLSCipherSuites(ctx, config); !slices.Equal(got, defaultIds) {
 		t.Fatalf("Expected the default suites, found %v", got)
 	}
 	if got := ConfiguredTLSCipherSuites(config); len(got) != 0 {
 		t.Fatalf("Expected no configured suites, found %v", got)
+	}
+	if got := LoadedTLSCipherSuites(); !got.IsDefault ||
+		!slices.Equal(got.Names, defaultNames) {
+		t.Fatalf("Expected the default suites in use, found %+v", got)
 	}
 
 	config.Update(NodeAgentTLSCipherSuitesKey, []string{gcmSuite})
@@ -87,8 +92,28 @@ func TestServerTLSCipherSuites(t *testing.T) {
 	if got := ServerTLSCipherSuites(ctx, config); !slices.Equal(got, want) {
 		t.Fatalf("Expected %v, found %v", want, got)
 	}
+	if got := LoadedTLSCipherSuites(); got.IsDefault ||
+		!slices.Equal(got.Names, []string{gcmSuite}) {
+		t.Fatalf("Expected %s in use, found %+v", gcmSuite, got)
+	}
 	if got := ConfiguredTLSCipherSuites(config); !slices.Equal(got, []string{gcmSuite}) {
 		t.Fatalf("Expected %s, found %v", gcmSuite, got)
+	}
+}
+
+func TestDefaultTLSCipherSuites(t *testing.T) {
+	ids, names := DefaultTLSCipherSuites()
+	if len(ids) != len(names) {
+		t.Fatalf("Expected an ID for each name, found %v and %v", ids, names)
+	}
+	if slices.Contains(names, "TLS_AES_128_GCM_SHA256") {
+		t.Fatalf("Expected no TLS 1.3 suites, found %v", names)
+	}
+	if !slices.Contains(names, gcmSuite) {
+		t.Fatalf("Expected %s, found %v", gcmSuite, names)
+	}
+	if slices.Contains(names, cbcSuite) == fips140.Enabled() {
+		t.Fatalf("Expected %s only outside FIPS mode, found %v", cbcSuite, names)
 	}
 }
 

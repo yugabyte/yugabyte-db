@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 )
 
 // fipsTLS12Suites are the TLS 1.2 suites that are both in tls.CipherSuites() and allowed by Go in
@@ -21,14 +22,32 @@ var fipsTLS12Suites = []uint16{
 	tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
 }
 
-// DefaultTLSCipherSuites returns the cipher suites the server accepts when none are configured: all
-// the suites Go considers secure. In FIPS mode Go narrows them to fipsTLS12Suites.
-func DefaultTLSCipherSuites() []uint16 {
-	ids := []uint16{}
+var loadedTLSCipherSuites atomic.Pointer[TLSCipherSuitesInUse]
+
+// TLSCipherSuitesInUse is what the server accepts, so YBA can compare it with what it configured.
+type TLSCipherSuitesInUse struct {
+	// IANA names of the TLS 1.2 suites.
+	Names []string
+	// IsDefault is true when no saved name is usable.
+	IsDefault bool
+}
+
+// DefaultTLSCipherSuites returns the IDs and names of the TLS 1.2 cipher suites the server accepts
+// when none are configured: all the ones Go considers secure, or in FIPS mode fipsTLS12Suites, as Go
+// narrows them. Go ignores the list for TLS 1.3.
+func DefaultTLSCipherSuites() ([]uint16, []string) {
+	ids, names := []uint16{}, []string{}
 	for _, suite := range tls.CipherSuites() {
+		if !slices.Contains(suite.SupportedVersions, tls.VersionTLS12) {
+			continue
+		}
+		if fips140.Enabled() && !slices.Contains(fipsTLS12Suites, suite.ID) {
+			continue
+		}
 		ids = append(ids, suite.ID)
+		names = append(names, suite.Name)
 	}
-	return ids
+	return ids, names
 }
 
 func parseTLSCipherSuite(name string) (uint16, string, error) {
@@ -94,12 +113,20 @@ func ConfiguredTLSCipherSuites(config *Config) []string {
 // logged, and the default is used only when none is left. The server never accepts more than was
 // configured.
 func ServerTLSCipherSuites(ctx context.Context, config *Config) []uint16 {
-	ids, _, errs := usableTLSCipherSuites(config.StringSlice(NodeAgentTLSCipherSuitesKey))
+	ids, names, errs := usableTLSCipherSuites(config.StringSlice(NodeAgentTLSCipherSuitesKey))
 	for _, err := range errs {
 		FileLogger().Errorf(ctx, "Ignoring %s entry - %s", NodeAgentTLSCipherSuitesKey, err.Error())
 	}
-	if len(ids) == 0 {
-		return DefaultTLSCipherSuites()
+	isDefault := len(ids) == 0
+	if isDefault {
+		ids, names = DefaultTLSCipherSuites()
 	}
+	loadedTLSCipherSuites.Store(&TLSCipherSuitesInUse{Names: names, IsDefault: isDefault})
 	return ids
+}
+
+// LoadedTLSCipherSuites returns the suites from the last ServerTLSCipherSuites call, or nil if
+// the server has not built its TLS config.
+func LoadedTLSCipherSuites() *TLSCipherSuitesInUse {
+	return loadedTLSCipherSuites.Load()
 }

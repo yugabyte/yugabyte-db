@@ -111,6 +111,16 @@ func TestPing(t *testing.T) {
 	if res.ServerInfo.FipsEnabled != fips140.Enabled() {
 		t.Fatalf("FipsEnabled = %t, want the process FIPS mode", res.ServerInfo.FipsEnabled)
 	}
+	// Tls reports the suites the server loaded, and is unset until it loads them.
+	inUse := util.LoadedTLSCipherSuites()
+	if inUse == nil {
+		if res.ServerInfo.Tls != nil {
+			t.Fatalf("Tls = %v, want unset before the TLS config is built", res.ServerInfo.Tls)
+		}
+	} else if !slices.Equal(res.ServerInfo.Tls.GetCipherSuites(), inUse.Names) ||
+		res.ServerInfo.Tls.GetIsDefault() != inUse.IsDefault {
+		t.Fatalf("Tls = %v, want %+v", res.ServerInfo.Tls, inUse)
+	}
 }
 
 func TestUpdateServerConfig(t *testing.T) {

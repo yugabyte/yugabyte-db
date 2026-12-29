@@ -31,6 +31,16 @@ message ServerInfo {
     bool rootNodeExporterUnit = 6;
     // Whether node agent runs in Go FIPS 140-3 mode.
     bool fipsEnabled = 7;
+    // The TLS settings the server uses, set when TLS is enabled. Unset from older node agents.
+    TlsInfo tls = 8;
+}
+
+message TlsInfo {
+    // IANA names of the TLS 1.2 cipher suites the server accepts, after it drops saved names it
+    // cannot use and after Go's FIPS filter.
+    repeated string cipherSuites = 1;
+    // True when no saved name is usable, so the server uses the default suites.
+    bool isDefault = 2;
 }
 
 message PingRequest {
