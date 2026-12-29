@@ -483,6 +483,13 @@ void AsyncDeleteReplica::HandleResponse(int attempt) {
             << " due to a CAS failure. No further retry: " << status.ToString();
         TransitionToCompleteState();
         break;
+      case TabletServerErrorPB::REPLICA_IN_PENDING_RAFT_CONFIG:
+        LOG_WITH_PREFIX(WARNING)
+            << "TS " << permanent_uuid_ << ": delete failed for tablet " << tablet_id_
+            << " because the replica is in pending Raft config. No further retry: "
+            << status.ToString();
+        TransitionToCompleteState();
+        break;
       case TabletServerErrorPB::WRONG_SERVER_UUID:
         LOG_WITH_PREFIX(WARNING)
             << "TS " << permanent_uuid_ << ": delete failed for tablet " << tablet_id_
@@ -530,6 +537,13 @@ bool AsyncDeleteReplica::SendRequest(int attempt) {
   }
   if (cas_config_opid_index_less_or_equal_) {
     req.set_cas_config_opid_index_less_or_equal(*cas_config_opid_index_less_or_equal_);
+  }
+  if (master_last_known_current_term_) {
+    req.set_master_last_known_current_term(*master_last_known_current_term_);
+  }
+  if (master_last_known_committed_config_op_index_) {
+    req.set_master_last_known_committed_config_op_index(
+        *master_last_known_committed_config_op_index_);
   }
   bool should_abort_active_txns = !table() ||
                                   table()->LockForRead()->started_deleting();

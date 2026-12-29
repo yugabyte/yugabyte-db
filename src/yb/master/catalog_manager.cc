@@ -12808,10 +12808,14 @@ std::shared_ptr<AsyncDeleteReplica> CatalogManager::MakeDeleteReplicaTask(
     const TabletServerId& peer_uuid, const TableInfoPtr& table, const TabletId& tablet_id,
     tablet::TabletDataState delete_type,
     std::optional<int64_t> cas_config_opid_index_less_or_equal, LeaderEpoch epoch,
-    const std::string& reason) {
+    const std::string& reason, const consensus::ConsensusStatePB* master_known_cstate) {
   auto task = std::make_shared<AsyncDeleteReplica>(
       master_, AsyncTaskPool(), peer_uuid, table, tablet_id, delete_type,
       cas_config_opid_index_less_or_equal, epoch, GetDeleteReplicaTaskThrottler(peer_uuid), reason);
+  if (master_known_cstate) {
+    task->set_master_known_cstate(
+        master_known_cstate->current_term(), master_known_cstate->config().committed_op_index());
+  }
   if (table) {
     auto exclude_txn_id = table->GetExcludeAbortingTransactionId();
     if (!exclude_txn_id.IsNil()) {

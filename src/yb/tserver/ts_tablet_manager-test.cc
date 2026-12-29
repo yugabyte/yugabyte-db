@@ -442,8 +442,8 @@ TEST_F(TsTabletManagerTest, TestTombstonedTabletsAreUnregistered) {
   std::optional<TabletServerErrorPB::Code> error_code;
   ASSERT_OK(tablet_manager_->DeleteTablet(
       kTabletId1, tablet::TABLET_DATA_TOMBSTONED, tablet::ShouldAbortActiveTransactions::kFalse,
-      cas_config_opid_index_less_or_equal, false /* hide_only */, false /* keep_data */,
-      &error_code));
+      cas_config_opid_index_less_or_equal, /* master_known_cstate = */ std::nullopt,
+      /* hide_only = */ false, /* keep_data = */ false, &error_code));
 
   assert_tablet_assignment_count(kTabletId1, 0);
   assert_tablet_assignment_count(kTabletId2, 1);
@@ -457,6 +457,7 @@ TEST_F(TsTabletManagerTest, TestTombstonedTabletsAreUnregistered) {
                                           tablet::TABLET_DATA_DELETED,
                                           tablet::ShouldAbortActiveTransactions::kFalse,
                                           cas_config_opid_index_less_or_equal,
+                                          /* master_known_cstate = */ std::nullopt,
                                           false /* hide_only */,
                                           false /* keep_data */,
                                           &error_code));
@@ -1873,7 +1874,8 @@ TEST_F(TsTabletManagerTest, FullCompactionManagerCleanup) {
   std::optional<TabletServerErrorPB::Code> error_code;
   ASSERT_OK(tablet_manager_->DeleteTablet(
       kTabletId1, tablet::TABLET_DATA_DELETED, tablet::ShouldAbortActiveTransactions::kFalse,
-      std::optional<int64_t>{}, false /* hide_only */, false /* keep_data */, &error_code));
+      std::optional<int64_t>{}, /* master_known_cstate = */ std::nullopt,
+      /* hide_only = */ false, /* keep_data = */ false, &error_code));
 
   // Run ScheduleFullCompactions again. Cleanup will not be triggered in the stats window map
   // because we only execute cleanup every hour, and the number of extra tablet_ids don't meet the

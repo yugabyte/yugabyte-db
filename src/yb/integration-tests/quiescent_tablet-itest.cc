@@ -228,7 +228,8 @@ void QuiescentTabletTest::TestRemoteBootstrap(const TabletId& tablet_id) {
   std::optional<tserver::TabletServerErrorPB::Code> error_code;
   ASSERT_OK(follower_ts->server()->tablet_manager()->DeleteTablet(
       tablet_id, tablet::TABLET_DATA_TOMBSTONED, tablet::ShouldAbortActiveTransactions::kFalse,
-      /* cas_config_opid_index_less_or_equal= */ std::nullopt, /* hide_only= */ false,
+      /* cas_config_opid_index_less_or_equal= */ std::nullopt,
+      /* master_known_cstate= */ std::nullopt, /* hide_only= */ false,
       /* keep_data= */ false, &error_code));
 
   // The tombstoned replica is remote bootstrapped and becomes quiescent again.

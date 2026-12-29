@@ -952,12 +952,13 @@ bool ShouldDeleteNonMember(
   }
 
   const auto pending_config_op_id = pending_config_op_id_result.get();
-  // An op with an index not higher than a committed op index can't be pending.
   const auto reported_config_may_still_be_pending =
       pending_config_op_id.has_value() &&
-      pending_config_op_id->term >= prev_cstate.current_term() &&
-      (!FLAGS_use_tablet_report_pending_config_op_index ||
-       pending_config_op_id->index > last_known_committed_config_opid_index);
+      consensus::MayConfigOpBePending(
+          *pending_config_op_id, prev_cstate.current_term(),
+          FLAGS_use_tablet_report_pending_config_op_index
+              ? std::optional(last_known_committed_config_opid_index)
+              : std::nullopt);
   return report_opid_index <= last_known_committed_config_opid_index &&
          !reported_config_may_still_be_pending;
 }
@@ -1044,7 +1045,8 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
       // where that might be possible (tablet creation timeout & replacement).
       rpcs->push_back(catalog_manager_->MakeDeleteReplicaTask(
           ts_desc->permanent_uuid(), table, tablet_id, TABLET_DATA_DELETED,
-          std::nullopt /* cas_config_opid_index_less_or_equal */, epoch, msg));
+          /* cas_config_opid_index_less_or_equal = */ std::nullopt, epoch, msg,
+          /* master_known_cstate = */ nullptr));
       continue;
     }
 
@@ -1072,7 +1074,8 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
           last_known_committed_config_opid_index, epoch,
           Format(
               "$0 (current committed config index is $1)", delete_msg,
-              last_known_committed_config_opid_index)));
+              last_known_committed_config_opid_index),
+          &prev_cstate));
       continue;
     }
 
@@ -1096,7 +1099,8 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
                 << " (" << msg << "): Sending hide request for this tablet";
       auto task = catalog_manager_->MakeDeleteReplicaTask(
           ts_desc->permanent_uuid(), table, tablet_id, TABLET_DATA_DELETED,
-          std::nullopt /* cas_config_opid_index_less_or_equal */, epoch, msg);
+          /* cas_config_opid_index_less_or_equal = */ std::nullopt, epoch, msg,
+          /* master_known_cstate = */ nullptr);
       task->set_hide_only(true);
       rpcs->push_back(task);
     }
@@ -1320,7 +1324,8 @@ bool MasterHeartbeatServiceImpl::ProcessCommittedConsensusState(
               peer_uuid, tablet->table(), tablet->tablet_id(), TABLET_DATA_TOMBSTONED,
               prev_cstate.config().committed_op_index(), epoch,
               Format("TS $0 not found in new config with opid_index $1",
-                    peer_uuid, cstate.config().committed_op_index())));
+                    peer_uuid, cstate.config().committed_op_index()),
+              &cstate));
         }
       }
     }

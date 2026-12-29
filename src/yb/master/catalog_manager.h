@@ -747,7 +747,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const TabletServerId& peer_uuid, const TableInfoPtr& table, const TabletId& tablet_id,
       tablet::TabletDataState delete_type,
       std::optional<int64_t> cas_config_opid_index_less_or_equal, LeaderEpoch epoch,
-      const std::string& reason);
+      const std::string& reason, const consensus::ConsensusStatePB* master_known_cstate);
 
   void SetTabletReplicaLocations(
       const TabletInfoPtr& tablet, const std::shared_ptr<TabletReplicaMap>& replica_locations);

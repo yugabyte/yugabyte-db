@@ -162,6 +162,10 @@ message TabletServerErrorPB {
     // its stale path_id (ResolveTargetTierPathId), and re-requesting that tier re-resolves it
     // (SelectPathIdForTier) and fails here.
     STORAGE_TIER_NOT_AVAILABLE = 38;
+
+    // A pending Raft config op may still add the replica, see DeleteTabletRequestPB. The sender
+    // should not retry DeleteTablet, but decide again based on the next tablet report.
+    REPLICA_IN_PENDING_RAFT_CONFIG = 39;
   }
 
   // The error code.

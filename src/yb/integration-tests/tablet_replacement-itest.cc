@@ -49,6 +49,7 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
+#include "yb/util/strongly_typed_bool.h"
 
 using yb::consensus::PeerMemberType;
 using yb::itest::TServerDetails;
@@ -59,6 +60,10 @@ using std::string;
 using std::vector;
 
 namespace yb {
+
+YB_STRONGLY_TYPED_BOOL(PauseNewReplicaUpdates);
+YB_STRONGLY_TYPED_BOOL(ReAddReplica);
+YB_STRONGLY_TYPED_BOOL(RestartAddedTserver);
 
 constexpr auto kTimeout = 30s * kTimeMultiplier;
 constexpr auto kHeartbeatInterval = 1s;
@@ -165,6 +170,26 @@ class TabletReplacementITest : public ExternalMiniClusterITestBase {
     ASSERT_OK(inspect_->WaitForTabletDataStateOnTS(
         kFollowerIndex, tablet_id, tablet::TABLET_DATA_TOMBSTONED, kTimeout));
   }
+
+  // The tserver logs rejected DeleteTablet requests too, so this shows the master's decision.
+  LogWaiter MakeDeleteTabletWaiter(ExternalTabletServer* ts, const TabletId& tablet_id) {
+    return LogWaiter(
+        ts, Format(
+                "T $0 P $1: Processing DeleteTablet with delete_type TABLET_DATA_TOMBSTONED",
+                tablet_id, ts->uuid()));
+  }
+
+  LogWaiter MakeDeleteTabletRejectedWaiter() {
+    return cluster_->GetMasterLogWaiter("because the replica is in pending Raft config");
+  }
+
+  void TestDontDeleteReplicaInPendingConfig(ReAddReplica re_add_replica);
+
+  void TestDontDeleteNewReplicaInPendingConfigAfterRbsFromFollower(
+      PauseNewReplicaUpdates pause_new_replica_updates);
+
+  void TestTombstoneReplicaAfterRejectedDeleteAndAbortedAddServer(
+      RestartAddedTserver restart_added_tserver);
 };
 
 // Test that the Master will tombstone a newly-evicted replica.
@@ -299,13 +324,95 @@ TEST_F(TabletReplacementITest, TombstoneEvictedReplicaAfterAbortedAddServer) {
       kNewFollowerIndex, tablet_id, tablet::TABLET_DATA_TOMBSTONED, kTimeout));
 }
 
+// ADD_SERVER is aborted after DeleteTablet was rejected and RBS ended. The new leader doesn't send
+// updates to the replica, so the tserver should still report the replica to the master.
+void TabletReplacementITest::TestTombstoneReplicaAfterRejectedDeleteAndAbortedAddServer(
+    RestartAddedTserver restart_added_tserver) {
+  std::vector<std::string> ts_flags = {
+      "--enable_leader_failure_detection=false", "--committed_config_change_role_timeout_sec=1"};
+  std::vector<std::string> master_flags = {
+      "--enable_load_balancing=false",
+      "--catalog_manager_wait_for_new_tablets_to_elect_leader=false",
+      "--use_create_table_leader_hint=false",
+  };
+  ASSERT_NO_FATALS(StartCluster(ts_flags, master_flags));
+
+  ASSERT_OK(CreateTestTablet());
+
+  auto* old_leader_ts = cluster_->tablet_server(0);
+  const auto tablet_id = ASSERT_RESULT(
+      ElectAsLeaderAndGetSingleTabletId(ts_map_[old_leader_ts->uuid()].get()));
+
+  ASSERT_OK(cluster_->AddTabletServer());
+  ASSERT_OK(cluster_->WaitForTabletServerCount(4, kTimeout));
+  ts_map_ = ASSERT_RESULT(itest::CreateTabletServerMap(cluster_.get()));
+
+  const auto kAddedTsIndex = 3;
+  auto* added_ts = cluster_->tablet_server(kAddedTsIndex);
+  auto* added_ts_details = ts_map_[added_ts->uuid()].get();
+
+  // Pause old followers, so ADD_SERVER can't be replicated to a majority.
+  const std::vector<ExternalTabletServer*> old_followers = {
+      cluster_->tablet_server(1), cluster_->tablet_server(2)};
+  for (auto* follower_ts : old_followers) {
+    ASSERT_OK(
+        cluster_->SetFlag(follower_ts, "TEST_follower_pause_update_consensus_requests", "true"));
+  }
+
+  // The master sends DeleteTablet only based on tablet reports sent during RBS.
+  ASSERT_OK(cluster_->SetFlag(added_ts, "TEST_pause_rbs_before_download_wal", "true"));
+  auto delete_waiter = MakeDeleteTabletWaiter(added_ts, tablet_id);
+  auto delete_rejected_waiter = MakeDeleteTabletRejectedWaiter();
+
+  LOG(INFO) << "Adding tablet " << tablet_id << " to tserver " << added_ts->uuid();
+  // Timeout is expected because the config change can't be committed without a majority.
+  ASSERT_NOK(itest::AddServer(
+      ts_map_[old_leader_ts->uuid()].get(), tablet_id, added_ts_details, PeerMemberType::PRE_VOTER,
+      std::nullopt, 500ms));
+  ASSERT_OK(delete_waiter.WaitFor(kTimeout));
+  ASSERT_OK(cluster_->SetFlag(added_ts, "TEST_pause_rbs_before_download_wal", "false"));
+  ASSERT_OK(delete_rejected_waiter.WaitFor(kTimeout));
+
+  if (restart_added_tserver) {
+    // If the replica is reported while it is being opened, the master sends DeleteTablet again.
+    added_ts->Shutdown();
+    added_ts->AddExtraFlag("TEST_tserver_disable_heartbeat", "true");
+    ASSERT_OK(added_ts->Restart());
+    ASSERT_OK(itest::WaitUntilTabletRunning(added_ts_details, tablet_id, kTimeout));
+    ASSERT_OK(cluster_->SetFlag(added_ts, "TEST_tserver_disable_heartbeat", "false"));
+  }
+
+  // Let the master process tablet reports while it doesn't know about the new leader.
+  AllowTimeForSpuriousDelete();
+  ASSERT_OK(inspect_->CheckTabletDataStateOnTS(kAddedTsIndex, tablet_id, TABLET_DATA_READY));
+
+  // Change the leader while ADD_SERVER is still pending, so the new leader aborts it.
+  auto* new_leader_ts_details = ts_map_[cluster_->tablet_server(1)->uuid()].get();
+  ASSERT_OK(itest::StartElection(new_leader_ts_details, tablet_id, kTimeout));
+  ASSERT_OK(itest::WaitUntilLeader(new_leader_ts_details, tablet_id, kTimeout));
+  for (auto* follower_ts : old_followers) {
+    ASSERT_OK(
+        cluster_->SetFlag(follower_ts, "TEST_follower_pause_update_consensus_requests", "false"));
+  }
+
+  ASSERT_OK(inspect_->WaitForTabletDataStateOnTS(
+      kAddedTsIndex, tablet_id, tablet::TABLET_DATA_TOMBSTONED, kTimeout));
+}
+
+TEST_F(TabletReplacementITest, TombstoneReplicaAfterRejectedDeleteAndAbortedAddServer) {
+  TestTombstoneReplicaAfterRejectedDeleteAndAbortedAddServer(RestartAddedTserver::kFalse);
+}
+
+TEST_F(TabletReplacementITest, TombstoneReplicaAfterRestartAndAbortedAddServer) {
+  TestTombstoneReplicaAfterRejectedDeleteAndAbortedAddServer(RestartAddedTserver::kTrue);
+}
+
 // A replica that was remote bootstrapped while its ADD_SERVER was pending is removed in the same
 // term before it gets an update from the leader. Master must still tombstone it.
 TEST_F(TabletReplacementITest, TombstoneReplicaRemovedAfterPendingAddServerCommitted) {
-  // The tserver reports the replica only while RBS waits for its promotion, so the wait is long.
+  // RBS doesn't wait for the replica to be promoted, so the tserver accepts DeleteTablet.
   std::vector<std::string> ts_flags = {
-      "--enable_leader_failure_detection=false",
-      "--committed_config_change_role_timeout_sec=3600"};
+      "--enable_leader_failure_detection=false", "--committed_config_change_role_timeout_sec=0"};
   std::vector<std::string> master_flags = {
       "--enable_load_balancing=false",
       "--catalog_manager_wait_for_new_tablets_to_elect_leader=false",
@@ -402,24 +509,19 @@ TEST_F(TabletReplacementITest, TombstoneReplicaRemovedAfterPendingAddServerCommi
         kTimeout, Format("Waiting for REMOVE_SERVER to be applied on $0", ts->uuid())));
   }
 
-  // The tserver logs rejected DeleteTablet requests too, so this shows the master's decision.
-  LogWaiter delete_tablet_waiter(
-      added_ts,
-      Format(
-          "T $0 P $1: Processing DeleteTablet with delete_type TABLET_DATA_TOMBSTONED", tablet_id,
-          added_ts->uuid()));
+  auto delete_tablet_waiter = MakeDeleteTabletWaiter(added_ts, tablet_id);
   for (auto* ts : old_peers) {
     ASSERT_OK(cluster_->SetFlag(ts, "TEST_tserver_disable_heartbeat", "false"));
   }
   ASSERT_OK(delete_tablet_waiter.WaitFor(kTimeout));
-
-  // End the wait for the promotion, so the tserver accepts the retried DeleteTablet.
-  ASSERT_OK(cluster_->SetFlag(added_ts, "committed_config_change_role_timeout_sec", "0"));
   ASSERT_OK(inspect_->WaitForTabletDataStateOnTS(
       kAddedTsIndex, tablet_id, tablet::TABLET_DATA_TOMBSTONED, kTimeout));
+
+  // Otherwise the tserver shutdown waits for the paused request.
+  ASSERT_OK(cluster_->SetFlag(added_ts, "TEST_follower_pause_update_consensus_requests", "false"));
 }
 
-TEST_F(TabletReplacementITest, DontDeleteNewReplicaInPendingConfig) {
+void TabletReplacementITest::TestDontDeleteReplicaInPendingConfig(ReAddReplica re_add_replica) {
   std::vector<std::string> ts_flags = {
       "--enable_leader_failure_detection=false", "--committed_config_change_role_timeout_sec=1"};
   std::vector<std::string> master_flags = {
@@ -449,6 +551,22 @@ TEST_F(TabletReplacementITest, DontDeleteNewReplicaInPendingConfig) {
   auto* added_ts = cluster_->tablet_server(kAddedTsIndex);
   auto* added_ts_details = ts_map_[added_ts->uuid()].get();
 
+  if (re_add_replica) {
+    LOG(INFO) << "Adding tablet " << tablet_id << " to tserver " << added_ts->uuid();
+    ASSERT_OK(itest::AddServer(
+        leader_ts_details, tablet_id, added_ts_details, PeerMemberType::PRE_VOTER, std::nullopt,
+        kTimeout));
+    ASSERT_OK(inspect_->WaitForTabletDataStateOnTS(
+        kAddedTsIndex, tablet_id, tablet::TABLET_DATA_READY, kTimeout));
+
+    LOG(INFO) << "Remove tablet " << tablet_id << " from tserver " << added_ts->uuid();
+    ASSERT_OK(itest::RemoveServer(
+        leader_ts_details, tablet_id, added_ts_details, std::nullopt, kTimeout));
+    ASSERT_OK(inspect_->WaitForTabletDataStateOnTS(
+        kAddedTsIndex, tablet_id, tablet::TABLET_DATA_TOMBSTONED, kTimeout));
+    LOG(INFO) << "Tablet replica has been removed from added node";
+  }
+
   // Turn off part of followers so we don't have a majority and CHANGE_CONFIG remains pending for
   // now.
   for (int i = 1; i <= 2; i++) {
@@ -474,6 +592,10 @@ TEST_F(TabletReplacementITest, DontDeleteNewReplicaInPendingConfig) {
   // Disable next RBS attempts.
   ASSERT_OK(cluster_->SetFlag(leader_ts, "TEST_enable_remote_bootstrap", "false"));
 
+  LOG(INFO) << "Keeping new replica in TABLET_DATA_COPYING state until DeleteTablet is sent";
+  ASSERT_OK(MakeDeleteTabletWaiter(added_ts, tablet_id).WaitFor(kTimeout));
+  auto delete_rejected_waiter = MakeDeleteTabletRejectedWaiter();
+
   // Unpause RBS.
   ASSERT_OK(cluster_->SetFlag(added_ts, "TEST_pause_rbs_before_download_wal", "false"));
 
@@ -482,6 +604,7 @@ TEST_F(TabletReplacementITest, DontDeleteNewReplicaInPendingConfig) {
       kAddedTsIndex, tablet_id, tablet::TABLET_DATA_READY, kTimeout));
   LOG(INFO) << "RBS has been completed on added node";
 
+  ASSERT_OK(delete_rejected_waiter.WaitFor(kTimeout));
   AllowTimeForSpuriousDelete();
 
   LOG(INFO) << "Make sure new replica doesn't get deleted";
@@ -496,7 +619,20 @@ TEST_F(TabletReplacementITest, DontDeleteNewReplicaInPendingConfig) {
   ASSERT_OK(inspect_->CheckTabletDataStateOnTS(kAddedTsIndex, tablet_id, TABLET_DATA_READY));
 }
 
-TEST_F(TabletReplacementITest, DontDeleteNewReplicaInPendingConfigAfterRbsFromFollowerRf5) {
+// The master sends DeleteTablet during RBS, because tablet reports don't have consensus state then.
+// The tserver should reject DeleteTablet that is retried after RBS while ADD_SERVER is pending.
+TEST_F(TabletReplacementITest, DontDeleteNewReplicaInPendingConfig) {
+  TestDontDeleteReplicaInPendingConfig(ReAddReplica::kFalse);
+}
+
+// DeleteTablet left from the removal can also reach the re-added replica, if it is retried late.
+TEST_F(TabletReplacementITest, DontDeleteReAddedReplicaByRetriedDeleteTask) {
+  TestDontDeleteReplicaInPendingConfig(ReAddReplica::kTrue);
+}
+
+// With paused updates the new replica knows about ADD_SERVER only from the RBS request.
+void TabletReplacementITest::TestDontDeleteNewReplicaInPendingConfigAfterRbsFromFollower(
+    PauseNewReplicaUpdates pause_new_replica_updates) {
   constexpr auto kInitialNumTservers = 5;
   std::vector<std::string> ts_flags = {
       "--enable_leader_failure_detection=false", "--committed_config_change_role_timeout_sec=1",
@@ -580,6 +716,15 @@ TEST_F(TabletReplacementITest, DontDeleteNewReplicaInPendingConfigAfterRbsFromFo
   // Disable next RBS attempts.
   ASSERT_OK(cluster_->SetFlag(leader_ts, "TEST_enable_remote_bootstrap", "false"));
 
+  LOG(INFO) << "Keeping new replica in TABLET_DATA_COPYING state until DeleteTablet is sent";
+  ASSERT_OK(MakeDeleteTabletWaiter(added_ts, tablet_id).WaitFor(kTimeout));
+  auto delete_rejected_waiter = MakeDeleteTabletRejectedWaiter();
+
+  if (pause_new_replica_updates) {
+    ASSERT_OK(cluster_->SetFlag(
+        added_ts, "TEST_follower_pause_update_consensus_requests", "true"));
+  }
+
   // Unpause RBS.
   ASSERT_OK(cluster_->SetFlag(added_ts, "TEST_pause_rbs_before_download_wal", "false"));
 
@@ -588,10 +733,16 @@ TEST_F(TabletReplacementITest, DontDeleteNewReplicaInPendingConfigAfterRbsFromFo
       kAddedTsIndex, tablet_id, tablet::TABLET_DATA_READY, kTimeout));
   LOG(INFO) << "RBS has been completed on added node";
 
+  ASSERT_OK(delete_rejected_waiter.WaitFor(kTimeout));
   AllowTimeForSpuriousDelete();
 
   LOG(INFO) << "Make sure new replica doesn't get deleted";
   ASSERT_OK(inspect_->CheckTabletDataStateOnTS(kAddedTsIndex, tablet_id, TABLET_DATA_READY));
+
+  if (pause_new_replica_updates) {
+    ASSERT_OK(cluster_->SetFlag(
+        added_ts, "TEST_follower_pause_update_consensus_requests", "false"));
+  }
 
   for (size_t i = 0; i < cluster_->num_tablet_servers(); i++) {
     auto* ts = cluster_->tablet_server(i);
@@ -607,6 +758,16 @@ TEST_F(TabletReplacementITest, DontDeleteNewReplicaInPendingConfigAfterRbsFromFo
   ASSERT_OK(cluster_->SetFlag(
       cluster_->tablet_server(kRbsSourceFollowerTsIndex),
       "TEST_follower_pause_update_consensus_requests", "false"));
+}
+
+TEST_F(TabletReplacementITest, DontDeleteNewReplicaInPendingConfigAfterRbsFromFollowerRf5) {
+  TestDontDeleteNewReplicaInPendingConfigAfterRbsFromFollower(
+      PauseNewReplicaUpdates::kFalse);
+}
+
+TEST_F(TabletReplacementITest, DontDeleteNotUpdatedReplicaInPendingConfigAfterRbsFromFollowerRf5) {
+  TestDontDeleteNewReplicaInPendingConfigAfterRbsFromFollower(
+      PauseNewReplicaUpdates::kTrue);
 }
 
 // RBS from a follower whose log has a config op it doesn't know is committed, while the leader's

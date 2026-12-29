@@ -244,5 +244,16 @@ Status VerifyConsensusState(const ConsensusStatePB& cstate, RaftConfigState type
   return Status::OK();
 }
 
+bool MayConfigOpBePending(
+    const OpId& config_op_id, int64_t last_known_current_term,
+    std::optional<int64_t> last_known_committed_config_op_index) {
+  // All ops up to a committed index are either committed or overwritten.
+  // We assume that an op of an older term was abandoned. This is not guaranteed: a new leader that
+  // has this op in its log commits it together with its NO_OP.
+  return config_op_id.is_valid_not_empty() && config_op_id.term >= last_known_current_term &&
+         (!last_known_committed_config_op_index ||
+          config_op_id.index > *last_known_committed_config_op_index);
+}
+
 } // namespace consensus
 }  // namespace yb

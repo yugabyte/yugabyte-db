@@ -261,6 +261,13 @@ message DeleteTabletRequestPB {
 
   // Transactions will be aborted except the one with this id which triggered the DeleteTablet.
   optional bytes transaction_id = 9; // 16 byte uuid
+
+  // Values known to the master when it decided to delete a replica that is not in the Raft config.
+  // The tserver rejects the request with REPLICA_IN_PENDING_RAFT_CONFIG if the replica has a
+  // pending config op with a higher index and a term that is not lower, because the op may still
+  // add the replica. Older masters don't set these fields, so this check is not done for them.
+  optional int64 master_last_known_current_term = 10;
+  optional int64 master_last_known_committed_config_op_index = 11;
 }
 
 // Describes a single on-disk directory that DeleteTablet attempted to reclaim.

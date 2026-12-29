@@ -221,6 +221,12 @@ class AsyncDeleteReplica : public RetrySpecificTSRpcTaskWithTable {
     keep_data_ = value;
   }
 
+  // See DeleteTabletRequestPB.master_last_known_current_term.
+  void set_master_known_cstate(int64_t current_term, int64_t committed_config_op_index) {
+    master_last_known_current_term_ = current_term;
+    master_last_known_committed_config_op_index_ = committed_config_op_index;
+  }
+
   void set_exclude_aborting_transaction_id(TransactionId value) {
     exclude_aborting_transaction_id_ = value;
   }
@@ -240,6 +246,8 @@ class AsyncDeleteReplica : public RetrySpecificTSRpcTaskWithTable {
   tserver::DeleteTabletResponsePB resp_;
   bool hide_only_ = false;
   bool keep_data_ = false;
+  std::optional<int64_t> master_last_known_current_term_{std::nullopt};
+  std::optional<int64_t> master_last_known_committed_config_op_index_{std::nullopt};
   std::optional<TransactionId> exclude_aborting_transaction_id_{std::nullopt};
 
  private:

@@ -176,6 +176,13 @@ DEFINE_NON_RUNTIME_int32(cleanup_split_tablets_interval_sec, 60,
              "Interval at which tablet manager tries to cleanup split tablets which are no longer "
              "needed. Setting this to 0 disables cleanup of split tablets.");
 
+DEFINE_RUNTIME_bool(reject_delete_tablet_for_pending_raft_config, true,
+             "Whether the tserver rejects DeleteTablet from the master for a replica that may "
+             "still be added by a pending Raft config change. The change may be pending if its "
+             "term is not lower than the current term known to the master, and its index is higher "
+             "than the committed Raft config op index known to the master.");
+TAG_FLAG(reject_delete_tablet_for_pending_raft_config, hidden);
+
 DEFINE_test_flag(double, fault_crash_after_blocks_deleted, 0.0,
                  "Fraction of the time when the tablet will crash immediately "
                  "after deleting the data blocks during tablet deletion.");
@@ -2386,7 +2393,8 @@ Result<TabletPeerPtr> TSTabletManager::CreateAndRegisterTabletPeer(
 Status TSTabletManager::DeleteTablet(
     const string& tablet_id, TabletDataState delete_type,
     tablet::ShouldAbortActiveTransactions should_abort_active_txns,
-    const std::optional<int64_t>& cas_config_opid_index_less_or_equal, bool hide_only,
+    const std::optional<int64_t>& cas_config_opid_index_less_or_equal,
+    const std::optional<MasterKnownConsensusState>& master_known_cstate, bool hide_only,
     bool keep_data, std::optional<TabletServerErrorPB::Code>* error_code,
     std::optional<TransactionId>&& exclude_aborting_txn_id,
     DeleteTabletResponsePB* resp) {
@@ -2439,32 +2447,58 @@ Status TSTabletManager::DeleteTablet(
   // it's tricky to fix. We could try checking again after the shutdown and
   // restarting the tablet if the local replica committed a higher config
   // change op during that time, or potentially something else more invasive.
-  if (cas_config_opid_index_less_or_equal && !tablet_deleted && !tablet_failed) {
+  if ((cas_config_opid_index_less_or_equal || master_known_cstate) &&
+      !tablet_deleted && !tablet_failed) {
     auto consensus_result = tablet_peer->GetConsensus();
     if (!consensus_result) {
       *error_code = TabletServerErrorPB::TABLET_NOT_RUNNING;
       return consensus_result.status();
     }
-    RaftConfigPB committed_config = consensus_result.get()->CommittedConfig();
-    if (committed_config.committed_op_index() > *cas_config_opid_index_less_or_equal) {
-      *error_code = TabletServerErrorPB::CAS_FAILED;
-      // The master sent DeleteTablet with a stale cas_config_opid_index_less_or_equal: its
-      // in-memory view of this tablet's committed config was behind ours. This happens, for
-      // example, when the master computed the CAS from prev_cstate in its eviction loop but
-      // the target replica had already applied a newer config via WAL replay during remote
-      // bootstrap. Re-mark the tablet dirty so the next heartbeat re-reports our current
-      // consensus state; the master will then re-evaluate eviction with up-to-date data and
-      // (if still warranted) re-issue DeleteTablet with a fresh CAS. Without this, the
-      // master gives up on a single-shot CAS_FAILED and the replica wedges until something
-      // else dirties the tablet.
-      MarkTabletDirty(
-          tablet_id,
-          std::make_shared<consensus::StateChangeContext>(
-              consensus::StateChangeReason::DELETE_TABLET_CAS_FAILED));
-      return STATUS(IllegalState, Format("Request specified cas_config_opid_index_less_or_equal"
-                                         " of $0 but the committed config has opid_index of $1",
-                                         *cas_config_opid_index_less_or_equal,
-                                         committed_config.committed_op_index()));
+
+    // DeleteTablet can be scheduled before the master learned about the op that adds the replica.
+    if (FLAGS_reject_delete_tablet_for_pending_raft_config && master_known_cstate) {
+      const auto pending_config_op_id = consensus_result.get()->GetPendingConfigOpId();
+      if (consensus::MayConfigOpBePending(
+              pending_config_op_id, master_known_cstate->current_term,
+              master_known_cstate->committed_config_op_index)) {
+        *error_code = TabletServerErrorPB::REPLICA_IN_PENDING_RAFT_CONFIG;
+        {
+          std::lock_guard lock(mutex_);
+          InsertOrUpdate(
+              &replicas_in_pending_config_, tablet_id, TabletReportState{next_report_seq_});
+        }
+        return STATUS_FORMAT(
+            IllegalState,
+            "Refusing to delete tablet $0: Raft config change $1 may still be pending "
+            "(master known current term: $2, committed config op index: $3)",
+            tablet_id, pending_config_op_id, master_known_cstate->current_term,
+            master_known_cstate->committed_config_op_index);
+      }
+    }
+
+    if (cas_config_opid_index_less_or_equal) {
+      RaftConfigPB committed_config = consensus_result.get()->CommittedConfig();
+      if (committed_config.committed_op_index() > *cas_config_opid_index_less_or_equal) {
+        *error_code = TabletServerErrorPB::CAS_FAILED;
+        // The master sent DeleteTablet with a stale cas_config_opid_index_less_or_equal: its
+        // in-memory view of this tablet's committed config was behind ours. This happens, for
+        // example, when the master computed the CAS from prev_cstate in its eviction loop but
+        // the target replica had already applied a newer config via WAL replay during remote
+        // bootstrap. Re-mark the tablet dirty so the next heartbeat re-reports our current
+        // consensus state; the master will then re-evaluate eviction with up-to-date data and
+        // (if still warranted) re-issue DeleteTablet with a fresh CAS. Without this, the
+        // master gives up on a single-shot CAS_FAILED and the replica wedges until something
+        // else dirties the tablet.
+        MarkTabletDirty(
+            tablet_id,
+            std::make_shared<consensus::StateChangeContext>(
+                consensus::StateChangeReason::DELETE_TABLET_CAS_FAILED));
+        return STATUS(IllegalState,
+                      Format("Request specified cas_config_opid_index_less_or_equal"
+                             " of $0 but the committed config has opid_index of $1",
+                             *cas_config_opid_index_less_or_equal,
+                             committed_config.committed_op_index()));
+      }
     }
   }
 
@@ -2704,6 +2738,10 @@ void TSTabletManager::OpenTablet(
     tablet_peer->SetFailed(s);
     return;
   }
+  // We don't need to keep reporting other peers with a pending config op, because they get updates
+  // from the leader or can start an election.
+  const auto is_pending_config_from_rbs =
+      cmeta->pending_config_op_id_from_rbs().is_valid_not_empty();
 
   consensus::ConsensusBootstrapInfo bootstrap_info;
   bool bootstrap_retryable_requests = true;
@@ -2992,6 +3030,12 @@ void TSTabletManager::OpenTablet(
   // A restore or a clone leaves files behind a hybrid time filter. The trigger guards its own read
   // of the storages.
   tablet->TriggerHybridTimeFilterCompactionIfNeeded();
+
+  if (is_pending_config_from_rbs) {
+    std::lock_guard lock(mutex_);
+    InsertOrUpdate(
+        &replicas_in_pending_config_, tablet->tablet_id(), TabletReportState{next_report_seq_});
+  }
 
   if (tablet->ShouldDisableLbMove()) {
     std::lock_guard lock(mutex_);
@@ -3729,10 +3773,12 @@ void TSTabletManager::GenerateTabletReport(TabletReportPB* report, bool include_
   // a local copy of the set of replicas.
   vector<std::shared_ptr<TabletPeer>> to_report;
   TabletIdSet tablet_ids;
+  bool has_replicas_in_pending_config = false;
+  uint32_t cur_report_seq;
   size_t dirty_count, report_limit;
   {
     std::lock_guard write_lock(mutex_);
-    uint32_t cur_report_seq = next_report_seq_++;
+    cur_report_seq = next_report_seq_++;
     report->set_sequence_number(cur_report_seq);
 
     TabletIdSet::iterator i = tablets_blocked_from_lb_.begin();
@@ -3773,6 +3819,10 @@ void TSTabletManager::GenerateTabletReport(TabletReportPB* report, bool include_
         VLOG(1) << "Tablet " << tablet_id << " being remote bootstrapped and marked for report";
         InsertOrUpdate(&dirty_tablets_, tablet_id, TabletReportState{cur_report_seq});
       }
+      for (const auto& [tablet_id, _] : replicas_in_pending_config_) {
+        InsertOrUpdate(&dirty_tablets_, tablet_id, TabletReportState{cur_report_seq});
+      }
+      has_replicas_in_pending_config = !replicas_in_pending_config_.empty();
     }
     for (const DirtyMap::value_type& dirty_entry : dirty_tablets_) {
       const TabletId& tablet_id = dirty_entry.first;
@@ -3789,6 +3839,7 @@ void TSTabletManager::GenerateTabletReport(TabletReportPB* report, bool include_
         report->add_removed_tablet_ids(tablet_id);
         // Don't count this as a 'dirty_tablet_' because the Master may not have it either.
         dirty_tablets_.erase(tablet_id);
+        replicas_in_pending_config_.erase(tablet_id);
       }
     }
     dirty_count = dirty_tablets_.size();
@@ -3801,6 +3852,20 @@ void TSTabletManager::GenerateTabletReport(TabletReportPB* report, bool include_
   }
   report->set_remaining_tablet_count(
       narrow_cast<int>(dirty_count - report->updated_tablets_size()));
+
+  if (has_replicas_in_pending_config) {
+    std::lock_guard lock(mutex_);
+    for (const auto& reported_tablet : report->updated_tablets()) {
+      if (reported_tablet.has_pending_config_op_id()) {
+        continue;
+      }
+      const auto it = replicas_in_pending_config_.find(reported_tablet.tablet_id());
+      // The replica could get a pending op id while we were creating the report without mutex_.
+      if (it != replicas_in_pending_config_.end() && it->second.change_seq <= cur_report_seq) {
+        replicas_in_pending_config_.erase(it);
+      }
+    }
+  }
 }
 
 void TSTabletManager::StartFullTabletReport(TabletReportPB* report) {

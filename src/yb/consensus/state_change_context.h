@@ -68,6 +68,8 @@ struct StateChangeContext {
           change_record.ShortDebugString());
       case StateChangeReason::TIER_MIGRATION_STATE_CHANGED:
         return "Tier migration target or state changed";
+      case StateChangeReason::DELETE_TABLET_CAS_FAILED:
+        return "DeleteTablet rejected due to a CAS failure";
       case StateChangeReason::INVALID_REASON: FALLTHROUGH_INTENDED;
       default:
         return "INVALID REASON";
