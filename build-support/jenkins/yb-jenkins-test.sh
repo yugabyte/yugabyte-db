@@ -200,8 +200,7 @@ if [[ ${YB_COMPILE_ONLY} != "1" ]]; then
         log "Using disable list file: $SPARK_DISABLE_FILE"
         run_tests_extra_args+=( "--disable_list" "$SPARK_DISABLE_FILE" )
       fi
-      # The baseline build, from the pipeline: a record that the baseline build uploads when it is
-      # done, or the build root of a tree the pipeline has extracted on this host.
+      # The record may not exist yet, run_tests_on_spark.py reads it after the main test run.
       if [[ -n "${YB_BASELINE_BUILD_RECORD:-}" ]]; then
         log "Will run failed tests on the baseline build recorded at: $YB_BASELINE_BUILD_RECORD"
         run_tests_extra_args+=( "--baseline_build_record" "$YB_BASELINE_BUILD_RECORD" )

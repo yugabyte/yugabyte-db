@@ -2935,8 +2935,7 @@ def make_record(**overrides: Any) -> Dict[str, Any]:
 
 def put_in_storage(monkeypatch: pytest.MonkeyPatch, record: Any,
                    archive_age_sec: Optional[float] = 60.0) -> List[str]:
-    """Makes record (a dict, or the raw text; None for no record) the object at RECORD_URL. Returns
-    the list that the URLs read or looked up are added to."""
+    """Puts record (dict, text or None) at RECORD_URL. Returns list that collects accessed URLs."""
     urls: List[str] = []
 
     def read(url: str) -> Optional[str]:
@@ -2972,7 +2971,7 @@ def test_the_baseline_conf_comes_from_the_record_alone(monkeypatch: pytest.Monke
     assert conf.check_build_runs
     assert rts.get_mvn_local_repo(
         conf.build_root, conf.recorded_files) == BASELINE_ROOT + '/recorded_repo'
-    # The build recorded no checksum URL.
+    # The build didn't record a checksum URL.
     assert rts.get_thirdparty_env_vars(conf.build_root, conf.recorded_files) == {
         'YB_THIRDPARTY_DIR': '/opt/yb-build/thirdparty/baseline',
         'YB_THIRDPARTY_URL': 'https://example.invalid/baseline-tp.tar.gz'}
@@ -3006,7 +3005,7 @@ def test_recorded_files_are_not_mixed_with_files_on_this_host(tmp_path: Any) -> 
      'skip-wrong-baseline-path'),
     (make_record(build_root='/ws/x/../diff-job/yugabyte-db/build/debug-clang17'),
      'skip-wrong-baseline-path'),
-    # Extracting there would remove a directory that is no source tree.
+    # Extracting there would remove a directory that is not a source tree.
     (make_record(build_root='/ws/build/debug-clang17'), 'skip-wrong-baseline-path'),
     # The diff's own tree, a tree inside it, and one around it.
     (make_record(build_root=DIFF_CONF.build_root), 'skip-wrong-baseline-path'),
@@ -3294,7 +3293,7 @@ def test_a_test_is_dropped_once_its_build_did_not_run_on_enough_workers(
     for attempt in range(rts.UNRUNNABLE_BUILD_MAX_TASK_ATTEMPTS - 1):
         with pytest.raises(type(error)):
             run_test_on_a_worker(monkeypatch, conf, attempt)
-    # Skipped, and not attempted and failed: that is caught and shows only in the result.
+    # Make sure the copy was skipped, its failure would be caught and only show in the result.
     assert copies == [rts.artifact_upload.FileTransferResult()] * len(copies)
     [result] = run_test_on_a_worker(
         monkeypatch, conf, rts.UNRUNNABLE_BUILD_MAX_TASK_ATTEMPTS - 1)

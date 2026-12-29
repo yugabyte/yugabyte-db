@@ -270,8 +270,8 @@ def download_and_extract(
             run_cmd(['rm', '-rf', tmp_dir])
 
     atexit.register(cleanup)
-    # Python does not run atexit functions when a signal ends it. SIGINT is not an alternative to
-    # SIGTERM for whoever stops us: a process started in the background may have it ignored.
+    # Python doesn't run atexit functions on SIGTERM. Callers can't rely on SIGINT to stop us,
+    # because background processes may ignore it.
     signal.signal(signal.SIGTERM, lambda signal_number, frame: sys.exit(128 + signal_number))
 
     for cache_dir in [local_cache_dir, nfs_cache_dir]:
