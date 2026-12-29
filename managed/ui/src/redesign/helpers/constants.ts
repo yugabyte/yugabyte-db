@@ -59,8 +59,7 @@ export const RuntimeConfigKey = {
   GEO_PARTITIONING_UI_FEATURE_FLAG: 'yb.universe.geo_partitioning_enabled',
   ENABLE_PA_COLLECTOR: 'yb.ui.feature_flags.enable_pa_collector',
   ENABLE_PA_ONLINE_MODE: 'yb.ui.feature_flags.enable_pa_online_mode',
-  // UNIVERSE_OVERVIEW_REDESIGN: 'yb.ui.feature_flags.universe_overview_redesign',
-  UNIVERSE_OVERVIEW_REDESIGN: 'yb.ui.feature_flags.enable_new_universe_experience',
+  UNIVERSE_OVERVIEW_REDESIGN: 'yb.ui.feature_flags.universe_overview_redesign',
   AWS_COOLDOWN_HOURS: 'yb.aws.disk_resize_cooldown_hours',
   BLOCK_K8_OPERATOR: 'yb.kubernetes.operator.block_api_operator_owned_resources',
   BATCH_ROLLING_UPGRADE_FEATURE_FLAG: 'yb.task.upgrade.batch_roll_enabled',
@@ -102,7 +101,7 @@ export const RuntimeConfigKey = {
   ENABLE_NON_RESTART_GFLAG_UPGRADE_OPTION:
     'yb.ui.feature_flags.enable_non_restart_gflag_upgrade_option',
   ENABLE_AZ_OVERRIDES_K8S: 'yb.ui.feature_flags.enable_az_overrides_k8s',
-  ENABLE_MULTI_PROVIDER_UI: 'yb.ui.feature_flags.provider_redesign',
+  ENABLE_MULTI_PROVIDER_UI: 'yb.ui.feature_flags.enable_multi_provider_ui',
   ENABLE_CANARY_UPGRADE: 'yb.upgrade.enable_canary_upgrade',
   OCI_ALLOW_INPLACE_MARKETPLACE_BASED_IMAGE_UPGRADE:
     'yb.oci.allow_boot_volume_replace_for_marketplace_based_images',
