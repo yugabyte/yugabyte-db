@@ -16,11 +16,18 @@
 --
 -- The report prints the faster plan of each query and whether the planner
 -- chooses it.  The report does not change when a change of the cost model
--- moves the planner's choice between two plans that tie.
+-- moves the planner's choice between two plans that tie.  The report also
+-- prints whether the planner costs the parallel plan too high or too low
+-- against the serial plan, which it can do where its choice is right and
+-- where the two plans tie.
 --
--- The last section checks, without running a query, that the planner divides
--- the work of a parallel index scan among no more executors (the workers and
--- the leader of a Gather) than the scan has parallel ranges.
+-- The 6xx queries check, without being run, that the planner divides the
+-- work of a parallel index scan among no more executors (the workers and the
+-- leader of a Gather) than the scan has parallel ranges.
+--
+-- The 7xx queries compare the parallel plans of one query with each other.
+-- Each is run once for each scan of t1m that a hint gives its parallel plan,
+-- and the report prints the order of those plans by cost and by work.
 
 SET client_min_messages = 'warning';
 
@@ -223,6 +230,16 @@ $$
     select 1.5::float8;
 $$;
 
+-- The costs of two plans are far from their work when the ratio of the costs
+-- is more than this many times the ratio of the work, or less than one part
+-- in this many.  The factor is twice the tie band, so that the report lists
+-- only the pairs whose costs the error of plan_work() cannot explain.
+create function cost_mismatch_factor() returns float8
+language sql immutable as
+$$
+    select 3::float8;
+$$;
+
 -- Number of Gather and Gather Merge nodes of a plan, and of those that
 -- launched fewer workers than planned.
 create function gather_count(node jsonb, short_only boolean default false)
@@ -370,7 +387,8 @@ from (
         plan_work(plan) work,
         gather_count(plan) gathers,
         gather_count(plan, true) short_gathers,
-        (plan ->> 'Actual Rows')::float8 actual_rows
+        (plan ->> 'Actual Rows')::float8 actual_rows,
+        (plan ->> 'Total Cost')::float8 cost
     from parity_queries q,
         (values ('serial', 'Set(max_parallel_workers_per_gather 0)'),
                 ('parallel', 'Set(yb_test_force_parallel prefer)'))
@@ -383,14 +401,23 @@ create temp table parity_runs as
 select *
 from jsonb_to_recordset(:'parity_runs')
     r(qid int, variant text, work float8, gathers int, short_gathers int,
-      actual_rows float8);
+      actual_rows float8, cost float8);
 
 -- faster is the plan that does less work, and chosen the plan that the
--- planner chooses with neither setting.
+-- planner chooses with neither setting.  cost_to_work is the serial plan's
+-- cost divided by the parallel plan's cost, as a multiple of the same ratio
+-- of their work: below 1 the parallel plan is costed too high against the
+-- serial plan, and above 1 too low.  A 5xx query has none: the work of a
+-- parallel plan under a LIMIT differs by up to 11% from run to run, which is
+-- too much for a ratio of two ratios.
 create temp view parity as
 select q.qid, q.descr, s.gathers serial_gathers, p.gathers parallel_gathers,
     p.short_gathers, s.actual_rows serial_rows, p.actual_rows parallel_rows,
     s.work / p.work work_ratio,
+    case
+        when q.qid not between 500 and 599
+            then (s.cost / p.cost) / (s.work / p.work)
+    end cost_to_work,
     case
         when s.work > work_tie_band() * p.work then 'parallel'
         when p.work > work_tie_band() * s.work then 'serial'
@@ -427,15 +454,35 @@ where greatest(work_ratio, 1 / work_ratio)
     between work_tie_band() / 1.1 and work_tie_band() * 1.1
 order by qid;
 
+-- The same for the cost comparison: the pairs whose cost_to_work is within
+-- 10% of cost_mismatch_factor() or of one part in it.  No row is expected.
+select qid, descr, faster
+from parity
+where greatest(cost_to_work, 1 / cost_to_work)
+    between cost_mismatch_factor() / 1.1 and cost_mismatch_factor() * 1.1
+order by qid;
+
 -- The faster plan of each query, and whether the planner chooses it.
+-- parallel_cost is filled where the planner costs the parallel plan too high
+-- or too low against the serial plan, by more than cost_mismatch_factor().
+-- It should be empty except in the rows explained below.
 -- TODO(#41842): expect yes for 402 once the planner chooses its parallel
 -- plan.  The planner chooses its serial plan, which is the slower one.
+-- 109, 201, 205 and 206 are too high.  The Gather of each returns 600,000
+-- rows or more, and parallel_tuple_cost for those rows is most of the
+-- parallel plan's cost.  plan_work() has no work for a row that a Gather
+-- returns: the fit of its weights to the times gave such a row no time.
 select qid, descr, faster,
     case
         when faster = 'tie' then ''
         when faster = chosen then 'yes'
         else 'NO'
-    end chosen
+    end chosen,
+    case
+        when cost_to_work < 1 / cost_mismatch_factor() then 'too high'
+        when cost_to_work > cost_mismatch_factor() then 'too low'
+        else ''
+    end parallel_cost
 from parity
 order by qid;
 
@@ -505,7 +552,130 @@ from divisor_queries d,
     ) r
 order by d.qid;
 
+-- 7xx: the parallel plans of one query against each other.  scans lists the
+--      scans of t1m that the query is run with, each in a plan of its own
+--      that a hint and yb_test_force_parallel = prefer give.
+create temp table variant_queries (qid int primary key, descr text,
+                                   query text, scans text[]);
+insert into variant_queries values
+    (701, 'whole table, key columns',
+     'select k1, k2, k3 from t1m t',
+     '{seq, index only}'),
+    (702, 'k1 range of 500 values, 50,000 rows, all columns',
+     'select id, k1, k2, k3, length(v) from t1m t'
+     ' where k1 between 4751 and 5250',
+     '{seq, index}'),
+    (703, 'k3 range, 10,000 rows, key columns',
+     'select k1, k2, k3 from t1m t where k3 between 4951 and 5050',
+     '{seq, index, index only}'),
+    (704, 'pk range, 100,000 rows, all columns',
+     'select id, k1, k2, k3, length(v) from t1m t'
+     ' where id between 450001 and 550000',
+     '{seq, pk}'),
+    (705, 'k1 range of 500 values, 50,000 rows, key columns, in index order',
+     'select k1, k2, k3 from t1m t where k1 between 4751 and 5250'
+     ' order by k1, k2, k3',
+     '{seq, index only}');
+
+create temp table variant_scans (scan text primary key, hint text,
+                                 node_type text, index_name text);
+insert into variant_scans values
+    ('seq', 'SeqScan(t)', 'Seq Scan', null),
+    ('pk', 'IndexScan(t t1m_pkey)', 'Index Scan', 't1m_pkey'),
+    ('index', 'IndexScan(t t1m_k1k2k3)', 'Index Scan', 't1m_k1k2k3'),
+    ('index only', 'IndexOnlyScan(t t1m_k1k2k3)', 'Index Only Scan',
+     't1m_k1k2k3');
+
+-- Run each query with each of its scans.  scan_found tells whether the plan
+-- has a parallel scan of t1m of the kind that the hint names.
+select jsonb_agg(to_jsonb(r)) variant_runs
+from (
+    select q.qid, v.scan,
+        plan_work(plan) work,
+        (plan ->> 'Total Cost')::float8 cost,
+        gather_count(plan) gathers,
+        gather_count(plan, true) short_gathers,
+        (plan ->> 'Actual Rows')::float8 actual_rows,
+        exists (
+            select
+            from jsonb_path_query(
+                    plan, 'strict $.** ? (@."Parallel Aware" == true)') n
+            where n ->> 'Node Type' = v.node_type
+                and n ->> 'Index Name' is not distinct from v.index_name
+        ) scan_found
+    from variant_queries q
+        join variant_scans v on v.scan = any (q.scans),
+        parity_explain(v.hint || ' Set(yb_test_force_parallel prefer)',
+                       q.query, true) plan
+) r
+\gset
+
+create temp table variant_runs as
+select *
+from jsonb_to_recordset(:'variant_runs')
+    r(qid int, scan text, work float8, cost float8, gathers int,
+      short_gathers int, actual_rows float8, scan_found boolean);
+
+-- The runs that are not a parallel plan with the scan of the hint: a plan
+-- with another scan, with no Gather or with a Gather that launched fewer
+-- workers than planned, or a different number of rows from another run of
+-- the query.  No row is expected.
+select r.qid, r.scan, r.scan_found, r.gathers, r.short_gathers, r.actual_rows
+from variant_runs r
+where not r.scan_found
+    or r.gathers = 0
+    or r.short_gathers > 0
+    or r.actual_rows <> (select min(o.actual_rows) from variant_runs o
+                         where o.qid = r.qid)
+order by r.qid, r.scan;
+
+-- The pairs of plans of one query whose ratio of work is within 10% of the
+-- end of the tie band.  No row is expected: resize the query of a pair that
+-- gets here.
+select a.qid, a.scan, b.scan other_scan
+from variant_runs a
+    join variant_runs b on b.qid = a.qid and b.work > a.work
+where b.work / a.work
+    between work_tie_band() / 1.1 and work_tie_band() * 1.1
+order by a.qid, a.scan, b.scan;
+
+-- The plans of each query in the order of their cost and in the order of
+-- their work, each from the lowest.  In by_work, "=" joins the plans that
+-- tie.  agrees is NO when a plan costs more than another plan of the query
+-- that does clearly more work.
+with ranked as (
+    select r.*,
+        sum(case when r.work > work_tie_band() * r.prev_work then 1 else 0 end)
+            over (partition by r.qid order by r.work) tie_group
+    from (select *, lag(work) over (partition by qid order by work) prev_work
+          from variant_runs) r
+),
+tie_groups as (
+    select qid, tie_group, string_agg(scan, ' = ' order by scan) scans
+    from ranked
+    group by qid, tie_group
+)
+select q.qid, q.descr,
+    (select string_agg(r.scan, ' < ' order by r.cost)
+     from variant_runs r where r.qid = q.qid) by_cost,
+    (select string_agg(g.scans, ' < ' order by g.tie_group)
+     from tie_groups g where g.qid = q.qid) by_work,
+    case
+        when exists (
+            select
+            from variant_runs a
+                join variant_runs b on b.qid = a.qid
+            where a.qid = q.qid
+                and b.work > work_tie_band() * a.work
+                and a.cost > b.cost)
+            then 'NO'
+        else 'yes'
+    end agrees
+from variant_queries q
+order by q.qid;
+
 drop view parity;
 drop function index_scan_cost;
 drop function parity_explain, plan_work, work_tie_band, gather_count;
+drop function cost_mismatch_factor;
 drop table t1m;

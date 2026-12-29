@@ -9,6 +9,12 @@ compares the work of the two plans. The work of a plan is a number of
 milliseconds that `plan_work()` computes, with fixed weights, from what
 `EXPLAIN (ANALYZE, DIST, DEBUG)` prints for a run of the plan.
 
+The test makes two more comparisons with the same work. It reports a query
+whose two plans the planner costs far from their work, which shows a parallel
+plan that is costed too high or too low where the choice is right or the two
+plans tie. And it compares the parallel plans of one query with each other,
+one for each scan that a hint can give the plan.
+
 The weights were fitted to measured times. The test is therefore right only
 as far as the work of a plan follows its time, and only under the conditions
 that "What a verdict depends on" lists.
@@ -51,8 +57,19 @@ plan with a `Gather` when the verdict is `parallel`, a plan without one when
 the verdict is `serial`. For a tie either choice is right, so `chosen` is
 empty.
 
-Before the report, the test prints two lists of the queries whose row in the
-report is not reliable. The expected output has no row in either list.
+The column `parallel_cost` compares the costs of the two plans with their
+work. `cost_to_work` is the serial plan's cost divided by the parallel plan's
+cost, divided by the ratio of work. The column says `too high` when
+`cost_to_work` is below 1/3: against the serial plan, the planner costs the
+parallel plan more than 3 times higher than its work is. It says `too low`
+when `cost_to_work` is above 3. `cost_mismatch_factor()` holds the 3, twice
+the 1.5, so that the error of `plan_work()` alone does not fill the column.
+The queries with a LIMIT (5xx) have no `cost_to_work`, because the work of
+their parallel plans differs too much between runs ("How closely the work
+follows the time").
+
+Before the report, the test prints three lists of the queries whose row in
+the report is not reliable. The expected output has no row in any of them.
 
 1. Queries whose runs do not compare a serial plan with a parallel plan of
    the same result: the serial plan has a `Gather`, the parallel plan has
@@ -62,11 +79,24 @@ report is not reliable. The expected output has no row in either list.
    change of a counter can change the verdict of such a query. The remedy is
    to change the number of rows that the query reads, not to change
    `work_tie_band()`.
+3. Queries whose `cost_to_work` is within 10% of 3 or of 1/3.
 
-The last section of the test runs no query. It checks the costs of a
-parallel index scan: the planner divides the work of the scan among no more
-executors (the workers and the leader of the `Gather`) than the number of
-parallel ranges that it estimates for the scan.
+The 6xx queries are not run. They check the costs of a parallel index scan:
+the planner divides the work of the scan among no more executors (the
+workers and the leader of the `Gather`) than the number of parallel ranges
+that it estimates for the scan.
+
+The 7xx queries compare parallel plans with each other. Each of the five
+queries is run once for each scan of `t1m` in its list: a `Parallel Seq
+Scan`, a `Parallel Index Scan` by the primary key or by the secondary index,
+or a `Parallel Index Only Scan`. A scan hint and
+`yb_test_force_parallel = prefer` give the plan. The report prints the plans
+of each query in the order of their cost and in the order of their work,
+where the plans whose work is within 1.5 times of each other tie. The column
+`agrees` is `NO` when a plan costs more than another plan of the query that
+does more than 1.5 times its work. Two lists precede this report as well:
+the runs whose plan does not have the hinted scan as a parallel scan, and
+the pairs of plans whose ratio of work is within 10% of 1.5.
 
 ## The work of a plan
 
@@ -163,6 +193,22 @@ queries 501, 504 and
 A query with a LIMIT therefore needs a ratio of work further from 1.5 and
 from 1/1.5 than the margin.
 
+The comparison of costs with work and the 7xx queries were checked against
+times in the same way on a newly loaded `t1m`, the 36 queries in three runs
+and the 7xx queries in five.
+
+- `parallel_cost` is `too high` for queries 109, 201, 205 and 206, and the
+  same comparison with the ratio of the times in place of the ratio of work
+  gives `too high` for those four. It also gives `too high` for 108, at
+  0.32 where the work gives 0.38, and for 110, whose serial plan takes about
+  a millisecond.
+- For each 7xx query, the order of the plans by work is their order by time,
+  with the same ties.
+- 705 is not run with a `Parallel Index Scan` by the secondary index, which
+  a `Gather Merge` would merge. That plan took 227 ms at a work of 94, as
+  long as the plan that sorts the rows of a `Parallel Seq Scan`, whose work
+  is 285.
+
 ## What a verdict depends on
 
 The work of a plan follows its time only under the following conditions.
@@ -209,15 +255,34 @@ and the parallel plan 76 ms. At the test's limits the outer scan of the
 serial plan gets its 33,000 rows from DocDB in one response, and the outer
 scan of the parallel plan gets them in 75. #41842 has a repro.
 
+## Known costs that are far from the work
+
+The report prints `too high` for queries 109, 201, 205 and 206. In each, the
+`Gather` returns 600,000 rows or more, and `parallel_tuple_cost` for those
+rows is 71% to 88% of the parallel plan's cost. The work of a `Gather` does
+not grow with its rows ("How the weights were measured"). The planner costs
+the serial plan of each of the four at 0.25 to 0.37 times the parallel plan
+and chooses it; the work of the serial plan is 1.13 to 1.31 times that of
+the parallel plan, and in the timing runs it took 1.15 to 1.85 times as
+long.
+
+With `parallel_tuple_cost` at 0.05 in place of its default of 0.22, the
+column is empty, the planner chooses the parallel plan of query 402, and no
+other row of the report changes. With `parallel_setup_cost` at 1700 in place
+of its default of 4080, the column says `too low` for queries 101 and 102,
+whose parallel plans are costed at little more than the launch of the
+workers. The planner then chooses the parallel plan of query 402 and the
+slower plan of query 501.
+
 ## How to redo the comparison
 
 1. Start a single-node cluster with the tserver flags `memstore_size_mb=1`
    and `ysql_enable_auto_analyze=false`.
 2. Make a copy of `yb.orig.parallel_cost_parity.sql` whose `parity_runs`
-   table also keeps `Actual Total Time` and the plan of each run, and which
-   ends before `drop view parity`.
+   and `variant_runs` tables also keep `Actual Total Time` and the plan of
+   each run, and which ends before `drop view parity`.
 3. Execute the copy at least five times with `ysqlsh`, and save the rows of
-   `parity_runs` each time.
+   the two tables each time.
 4. Take the fastest time of each plan. Compare each plan's time with its
    work, and each query's verdict by time with its verdict by work.
 5. The weights need a new fit when a query has `serial` as one verdict and

@@ -270,9 +270,124 @@ drop table queries;
 
 
 --
--- Row count estimates of the Sort and Aggregate nodes of a parallel plan.
--- Every plan is a chain: each node has one input, and the last one is an
--- index scan.
+-- Seq Scan node row count estimates
+--
+create table queries (qid serial, query text, primary key (qid ASC));
+
+insert into queries values
+    (DEFAULT, $$select pk from r where pk <= 500$$),
+
+    (DEFAULT, $$select pk from r where pk <= 500 and pk % 100 <= 33$$),
+
+    (DEFAULT, $$select pk from r where b <= 500$$),
+
+    (DEFAULT, $$select pk from r where b <= 500 and b % 100 <= 33$$);
+
+select * from queries order by qid;
+
+-- Scan node estimates from each query's plan with each scan method hint,
+-- under the current settings.  workers = Gather's "Workers Planned", or 0 in
+-- a serial plan.
+create view scan_estimates as
+select
+    qid,
+    hint,
+    pln ->> 'Node Type' "Node Type",
+    (pln ->> 'Parallel Aware')::boolean "Parallel Aware",
+    (pln ->> 'Plan Rows')::bigint "Plan Rows",
+    coalesce(
+        (jsonb_path_query_first(
+            js.explain_line::jsonb,
+            'strict $.** ? (@."Node Type" == "Gather" || @."Node Type" == "Gather Merge")'
+        ) ->> 'Workers Planned')::int,
+        0) workers
+from
+  queries,
+  (values ('IndexScan(r)'), ('SeqScan(r)')) hints(hint),
+  lateral explain_query_json('/*+ ' || hint || ' */ ' || query) js,
+  lateral jsonb_path_query(
+    js.explain_line::jsonb,
+    'strict $.** ? (@."Node Type" like_regex "Scan$")'
+  ) pln;
+
+-- Keep the baseline serial: yb_enable_cbo = on dynamically raises
+-- yb_parallel_range_rows.
+set yb_parallel_range_rows = 0;
+
+create table serial_scan_estimates as
+select * from scan_estimates;
+
+-- Repeat with parallel plans forced.
+set yb_test_force_parallel = force;
+set max_parallel_workers_per_gather = 2;
+
+create table parallel_scan_estimates as
+select * from scan_estimates;
+
+reset max_parallel_workers_per_gather;
+reset yb_test_force_parallel;
+reset yb_parallel_range_rows;
+
+-- Scan shapes; also guards the comparisons below from passing vacuously.
+select 'serial' plan, "Node Type", "Parallel Aware", workers, count(*) scans
+from serial_scan_estimates
+group by "Node Type", "Parallel Aware", workers
+union all
+select 'parallel', "Node Type", "Parallel Aware", workers, count(*)
+from parallel_scan_estimates
+group by "Node Type", "Parallel Aware", workers
+order by 1 desc, 2;
+
+-- Row count estimate consistency between the Seq Scan and the Index Scan of
+-- each query, in the serial plans and in the parallel plans.  Expect no rows.
+select
+    'serial' plan,
+    qid,
+    i."Plan Rows" index_scan_rows,
+    s."Plan Rows" seq_scan_rows
+from
+    serial_scan_estimates i
+    join serial_scan_estimates s using (qid)
+where i."Node Type" = 'Index Scan' and s."Node Type" = 'Seq Scan'
+    and i."Plan Rows" <> s."Plan Rows"
+union all
+select 'parallel', qid, i."Plan Rows", s."Plan Rows"
+from
+    parallel_scan_estimates i
+    join parallel_scan_estimates s using (qid)
+where i."Node Type" = 'Index Scan' and s."Node Type" = 'Seq Scan'
+    and i."Plan Rows" <> s."Plan Rows"
+order by 1 desc, 2;
+
+-- Parallel Seq Scan row estimates should be the serial estimates divided by
+-- the parallel divisor per get_parallel_divisor(), allowing 1 row of slack
+-- for rounding.  Expect no rows.
+select
+    qid,
+    s."Plan Rows" serial_rows,
+    p.workers,
+    p."Plan Rows" parallel_rows,
+    round(s."Plan Rows" / d.divisor) expected_rows
+from
+    serial_scan_estimates s
+    join parallel_scan_estimates p using (qid, "Node Type"),
+    lateral (
+        select (p.workers + greatest(0, 1 - 0.3 * p.workers))::numeric divisor
+    ) d
+where "Node Type" = 'Seq Scan'
+    and abs(p."Plan Rows" - round(s."Plan Rows" / d.divisor)) > 1
+order by qid;
+
+drop view scan_estimates;
+drop table serial_scan_estimates;
+drop table parallel_scan_estimates;
+drop table queries;
+
+
+--
+-- Row count estimates of the Sort, Aggregate, Gather and Gather Merge nodes
+-- of a parallel plan.  Every plan is a chain: each node has one input, and
+-- the last one is an index scan.
 --
 create table queries (qid serial, query text, primary key (qid ASC));
 
@@ -290,7 +405,10 @@ insert into queries values
     (DEFAULT, $$select c, count(*) from r where b <= 5000 and b % 100 <= 33 group by c order by c$$),
 
     -- Aggregate with a Sort as its input, several rows for each group
-    (DEFAULT, $$/*+ Set(enable_hashagg off) */ select a, count(*) from r where b <= 5000 group by a order by a$$);
+    (DEFAULT, $$/*+ Set(enable_hashagg off) */ select a, count(*) from r where b <= 5000 group by a order by a$$),
+
+    -- Gather whose input is the scan
+    (DEFAULT, $$select pk, d from r where b <= 5000$$);
 
 select * from queries order by qid;
 
@@ -353,8 +471,8 @@ order by qid;
 -- relations below hold whatever the number that the planner divides the
 -- serial scan's rows by:
 --   1. A Sort has the rows of its input.
---   2. A Gather Merge has the rows of its input times the serial scan's rows
---      divided by the parallel scan's rows.
+--   2. A Gather or a Gather Merge has the rows of its input times the serial
+--      scan's rows divided by the parallel scan's rows.
 --   3. The first node of the parallel plan has the rows of the first node of
 --      the serial plan.
 --   4. An Aggregate has no more rows than its input.
@@ -383,7 +501,8 @@ from
     lateral (
         values
             (1, n.node_name = 'Sort' and n.plan_rows <> n.input_rows),
-            (2, n.plan = 'parallel' and n.node_name = 'Gather Merge' and
+            (2, n.plan = 'parallel' and
+                n.node_name in ('Gather', 'Gather Merge') and
                 abs(n.plan_rows -
                     n.input_rows * s.scan_rows / n.scan_rows) > 2),
             (3, n.plan = 'parallel' and n.lvl = 1 and
