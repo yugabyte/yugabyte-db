@@ -54,7 +54,7 @@ public class OtelCollectorBinaryValidationTest {
   private static final Pattern ENV_REF =
       Pattern.compile("\\$\\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)}");
   private static final Pattern STORAGE_DIR = Pattern.compile("directory: (/[^,}\\s]+)");
-  private static final Pattern OTELCOL_METRIC = Pattern.compile("otelcol_[a-z_]+");
+  private static final Pattern OTELCOL_METRIC = Pattern.compile("otelcol_[a-zA-Z0-9_]+");
   // Matches the ysql audit receiver in loki_config.yml, which uses log_line_prefix "%t | %u%d : ".
   private static final String YSQL_AUDIT_LINE =
       "2026-01-01 00:00:00 UTC | yugabyteyugabyte : LOG:  AUDIT: SESSION,1,1,READ,SELECT,,,"
@@ -248,7 +248,8 @@ public class OtelCollectorBinaryValidationTest {
     String logs = TestUtils.readResource(GOLDEN_DIR + "/loki_config.yml");
     logs = mustReplace(logs, "/home/yugabyte/tserver/logs", logDir.toString());
     logs = mustReplace(logs, "http://loki:3100/otlp/v1/logs", sinkUrl + "/v1/logs");
-    logs = mustReplace(logs, "port: 8889", "port: " + port);
+    // Loopback keeps the CI host's interfaces closed.
+    logs = mustReplace(logs, "host: 0.0.0.0, port: 8889", "host: 127.0.0.1, port: " + port);
     return start(LOGS_CONFIG, logs);
   }
 
@@ -256,7 +257,7 @@ public class OtelCollectorBinaryValidationTest {
   private static Process startMetricsCollector(String sinkUrl, int port) throws IOException {
     String metrics = TestUtils.readResource(GOLDEN_DIR + "/metrics_otlp_config.yml");
     metrics = mustReplace(metrics, "http://otlp:3000/metrics", sinkUrl + "/v1/metrics");
-    metrics = mustReplace(metrics, "port: 8889", "port: " + port);
+    metrics = mustReplace(metrics, "host: 0.0.0.0, port: 8889", "host: 127.0.0.1, port: " + port);
     // The otel-collector scrape job reads the collector's own endpoint.
     metrics = mustReplace(metrics, "127.0.0.1:8889", "127.0.0.1:" + port);
     metrics =
@@ -328,7 +329,7 @@ public class OtelCollectorBinaryValidationTest {
       Path local = Files.createDirectories(root.resolve(dir.substring(1)));
       config = config.replace("directory: " + dir, "directory: " + local);
     }
-    Path collectorLogs = Files.createDirectories(root.resolve("collector-logs"));
+    Path collectorLogs = Files.createDirectories(collectorLogsDir(name));
     config = config.replace("/home/yugabyte/otel-collector/logs", collectorLogs.toString());
     Path file = workDir.resolve(name);
     Files.writeString(file, config);
@@ -385,9 +386,21 @@ public class OtelCollectorBinaryValidationTest {
     }
   }
 
+  private static Path collectorLogsDir(String name) {
+    return workDir.resolve(name + ".d").resolve("collector-logs");
+  }
+
+  // The collector writes its own log, with exporter errors, to collector-logs after startup.
   private static String collectorOutput() throws IOException {
-    return Files.readString(workDir.resolve(LOGS_CONFIG + ".out"))
-        + Files.readString(workDir.resolve(METRICS_CONFIG + ".out"));
+    StringBuilder out = new StringBuilder();
+    for (String name : List.of(LOGS_CONFIG, METRICS_CONFIG)) {
+      out.append(Files.readString(workDir.resolve(name + ".out")));
+      Path log = collectorLogsDir(name).resolve("otel-collector.logs");
+      if (Files.exists(log)) {
+        out.append(Files.readString(log));
+      }
+    }
+    return out.toString();
   }
 
   private static Set<String> scrape(int port) throws InterruptedException {

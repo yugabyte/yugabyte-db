@@ -422,7 +422,9 @@ externalResolvers := {
 // run after the Java tests, and a failure fails `sbt test`. testDependentArtifacts can't carry
 // this: sbt ignores its exit status.
 (Test / test) := {
-  val javaTests = (Test / test).dependsOn(testDependentArtifacts).result.value
+  // The collector binary tests need the third-party archive on a fresh Jenkins agent.
+  val javaTests =
+    (Test / test).dependsOn(testDependentArtifacts, downloadThirdPartyDeps).result.value
   ybLog("Testing support bundle Go helpers...")
   val goStatus = Process("bash devops/supportbundle/run_go_tests.sh", baseDirectory.value).!
   javaTests.toEither.left.foreach(incomplete => throw incomplete)
@@ -584,7 +586,10 @@ downloadThirdPartyDeps := {
   if (downloadThirdPartyDeps.inputFileChanges.hasChanges || !Files.exists(downloadedMarkerPath)) {
     ybLog("Downloading third-party dependencies...")
     val status = Process("wget -Nqi thirdparty-dependencies.txt -P /opt/third-party -c", baseDirectory.value / "support").!
-    Files.write(downloadedMarkerPath, "true".getBytes(StandardCharsets.UTF_8))
+    // A failed download must not mark the deps as present, or later runs skip the retry.
+    if (status == 0) {
+      Files.write(downloadedMarkerPath, "true".getBytes(StandardCharsets.UTF_8))
+    }
     status
   } else {
     ybLog("Thirdparty dependencies already downloaded. Run 'cleanThirdParty' to force download.")
