@@ -364,6 +364,8 @@ public abstract class SoftwareUpgradeTaskBase extends UpgradeTaskBase {
 
     createCheckGlibcTask(new ArrayList<>(universe.getNodes()), newVersion);
 
+    createValidateGFlagsOnTargetVersionTask(newVersion);
+
     String currentVersion =
         universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion;
     // Skip PG Upgrade check on tserver nodes if it is an retry task.

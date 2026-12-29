@@ -7,21 +7,14 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
-import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.Common.CloudType;
-import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.commissioner.tasks.params.ServerSubTaskParams;
-import com.yugabyte.yw.commissioner.tasks.payload.NodeAgentRpcPayload;
-import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ServerSubTaskBase;
 import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.LocalNodeManager;
-import com.yugabyte.yw.common.NodeAgentClient;
-import com.yugabyte.yw.common.NodeManager.NodeCommandType;
 import com.yugabyte.yw.common.NodeUniverseContext;
-import com.yugabyte.yw.common.ReleaseContainer;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.Util;
@@ -29,21 +22,15 @@ import com.yugabyte.yw.common.audit.AuditService;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
-import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeTaskSubType;
-import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeTaskType;
-import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.lang3.StringUtils;
 
 @Slf4j
 public class PGUpgradeTServerCheck extends ServerSubTaskBase {
@@ -51,7 +38,7 @@ public class PGUpgradeTServerCheck extends ServerSubTaskBase {
   private final KubernetesManagerFactory kubernetesManagerFactory;
   private final LocalNodeManager localNodeManager;
   private final AuditService auditService;
-  private final NodeAgentRpcPayload nodeAgentRpcPayload;
+  private final TemporarySoftwareInstaller temporarySoftwareInstaller;
 
   private static final String PG_UPGRADE_CHECK_LOG_FILE = "pg_upgrade_check.log";
 
@@ -70,12 +57,12 @@ public class PGUpgradeTServerCheck extends ServerSubTaskBase {
       KubernetesManagerFactory kubernetesManagerFactory,
       LocalNodeManager localNodeManager,
       AuditService auditService,
-      NodeAgentRpcPayload nodeAgentRpcPayload) {
+      TemporarySoftwareInstaller temporarySoftwareInstaller) {
     super(baseTaskDependencies);
     this.kubernetesManagerFactory = kubernetesManagerFactory;
     this.localNodeManager = localNodeManager;
     this.auditService = auditService;
-    this.nodeAgentRpcPayload = nodeAgentRpcPayload;
+    this.temporarySoftwareInstaller = temporarySoftwareInstaller;
   }
 
   @Override
@@ -96,138 +83,37 @@ public class PGUpgradeTServerCheck extends ServerSubTaskBase {
       node = universe.getLiveTServersInPrimaryCluster().stream().findAny().get();
     }
 
-    try {
-      // Clean up the downloaded package from the node.
-      cleanUpDownloadedPackage(universe, node, isK8sUniverse);
-      // Download the package to the node.
-      downloadPackage(universe, node, isK8sUniverse);
-      // Run check on the node
-      if (isK8sUniverse) {
-        runCheckOnPod(universe, node);
-      } else {
-        runCheckOnNode(universe, node);
-      }
-    } finally {
-      // Clean up the downloaded package from the node.
-      cleanUpDownloadedPackage(universe, node, isK8sUniverse);
-    }
+    NodeDetails checkNode = node;
+    temporarySoftwareInstaller.runWithSoftware(
+        universe,
+        checkNode,
+        taskParams().ybSoftwareVersion,
+        installDir -> {
+          if (isK8sUniverse) {
+            runCheckOnPod(universe, checkNode, installDir);
+            return;
+          }
+          cleanUpCheckLog(universe, checkNode);
+          try {
+            runCheckOnNode(universe, checkNode, installDir);
+          } finally {
+            cleanUpCheckLog(universe, checkNode);
+          }
+        });
   }
 
-  private void cleanUpDownloadedPackage(
-      Universe universe, NodeDetails node, boolean isK8sUniverse) {
-    ReleaseContainer release = releaseManager.getReleaseByVersion(taskParams().ybSoftwareVersion);
-    if (isK8sUniverse) {
-      String ybServerPackage = release.getFilePath(getArchitectureOnK8sPod(universe, node));
-      String packageName = extractPackageName(ybServerPackage);
-      String versionName = extractVersionName(ybServerPackage);
-      Map<String, String> podConfig = KubernetesUtil.getKubernetesConfigPerPod(universe, node);
-      String namespace = node.cloudInfo.kubernetesNamespace;
-      String podName = node.cloudInfo.kubernetesPodName;
-      String dataDirectory = Util.getDataDirectoryPath(universe, node, this.config);
-      List<String> deletePackageCommand =
-          ImmutableList.of(
-              "/bin/bash",
-              "-c",
-              String.format(
-                  "rm -rf %s %s;",
-                  dataDirectory + "/yw-data/" + packageName,
-                  dataDirectory + "/yw-data/" + versionName));
-      kubernetesManagerFactory
-          .getManager()
-          .executeCommandInPodContainer(
-              podConfig, namespace, podName, "yb-tserver", deletePackageCommand);
-    } else {
-      String ybServerPackage = release.getFilePath(universe.getUniverseDetails().arch);
-      String packageName = extractPackageName(ybServerPackage);
-      String versionName = extractVersionName(ybServerPackage);
-      String ybSoftwareDir = nodeUniverseManager.getYbHomeDir(node, universe) + "/yb-software/";
-      String customTmpDirectory = nodeUniverseManager.getRemoteTmpDir(node, universe);
-      nodeUniverseManager
-          .runCommand(
-              NodeUniverseContext.of(
-                  universe, node, ShellProcessContext.builder().logCmdOutput(true).build()),
-              ImmutableList.of(
-                  "rm",
-                  "-rf",
-                  ybSoftwareDir + packageName,
-                  ybSoftwareDir + versionName,
-                  customTmpDirectory + "/" + PG_UPGRADE_CHECK_LOG_FILE))
-          .processErrors();
-    }
-  }
-
-  private void downloadPackage(Universe universe, NodeDetails node, boolean isk8sUniverse) {
-    ReleaseContainer release = releaseManager.getReleaseByVersion(taskParams().ybSoftwareVersion);
-    if (isk8sUniverse) {
-      Map<String, String> podConfig = KubernetesUtil.getKubernetesConfigPerPod(universe, node);
-      String namespace = node.cloudInfo.kubernetesNamespace;
-      String podName = node.cloudInfo.kubernetesPodName;
-      Architecture arch = getArchitectureOnK8sPod(universe, node);
-      String ybServerPackage = release.getFilePath(arch);
-      String packageName = extractPackageName(ybServerPackage);
-      String versionName = extractVersionName(ybServerPackage);
-      String dataDirectory = Util.getDataDirectoryPath(universe, node, this.config);
-      // Copy the package to the node in temp directory
-      if (release.isHttpDownload(ybServerPackage)) {
-        kubernetesManagerFactory
-            .getManager()
-            .executeCommandInPodContainer(
-                podConfig,
-                namespace,
-                podName,
-                "yb-tserver",
-                ImmutableList.of(
-                    "/bin/bash",
-                    "-c",
-                    "curl -o "
-                        + dataDirectory
-                        + "/yw-data/"
-                        + packageName
-                        + " "
-                        + ybServerPackage));
-      } else {
-        kubernetesManagerFactory
-            .getManager()
-            .copyFileToPod(
-                podConfig,
-                namespace,
-                podName,
-                "yb-tserver",
-                ybServerPackage,
-                dataDirectory + "/yw-data");
-      }
-      // Extract the package
-      String command =
-          String.format(
-              "mkdir -p %s; tar -xvzf %s -C %s --strip-components=1",
-              dataDirectory + "/yw-data/" + versionName,
-              dataDirectory + "/yw-data/" + packageName,
-              dataDirectory + "/yw-data/" + versionName);
-      List<String> extractPackageCommand = ImmutableList.of("/bin/bash", "-c", command);
-      kubernetesManagerFactory
-          .getManager()
-          .executeCommandInPodContainer(
-              podConfig, namespace, podName, "yb-tserver", extractPackageCommand);
-    } else {
-      CloudType providerType =
-          universe
-              .getUniverseDetails()
-              .getClusterByUuid(node.placementUuid)
-              .getProviderCloudType(node);
-      boolean isNodeAgentSupported = NodeAgentClient.isCloudTypeSupported(providerType);
-      AnsibleConfigureServers.Params params =
-          getAnsibleConfigureServerParamsToDownloadSoftware(
-              universe, node, taskParams().ybSoftwareVersion);
-      if (isNodeAgentSupported) {
-        NodeAgent nodeAgent = nodeAgentClient.getAndUpgradeOrThrow(node.cloudInfo.private_ip);
-        nodeAgentClient.runDownloadSoftware(
-            nodeAgent,
-            nodeAgentRpcPayload.setupDownloadSoftwareBits(universe, node, params, nodeAgent),
-            NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
-      } else {
-        nodeManager.nodeCommand(NodeCommandType.Configure, params).processErrors();
-      }
-    }
+  private void cleanUpCheckLog(Universe universe, NodeDetails node) {
+    nodeUniverseManager
+        .runCommand(
+            NodeUniverseContext.of(
+                universe, node, ShellProcessContext.builder().logCmdOutput(true).build()),
+            ImmutableList.of(
+                "rm",
+                "-rf",
+                nodeUniverseManager.getRemoteTmpDir(node, universe)
+                    + "/"
+                    + PG_UPGRADE_CHECK_LOG_FILE))
+        .processErrors();
   }
 
   // Newest socket directory holding a live socket for this port; an empty stale dir never matches.
@@ -237,11 +123,7 @@ public class PGUpgradeTServerCheck extends ServerSubTaskBase {
         tmpDirectory, port, port);
   }
 
-  private void runCheckOnPod(Universe universe, NodeDetails node) {
-    ReleaseContainer release = releaseManager.getReleaseByVersion(taskParams().ybSoftwareVersion);
-    Architecture arch = getArchitectureOnK8sPod(universe, node);
-    String ybServerPackage = release.getFilePath(arch);
-    String versionName = extractVersionName(ybServerPackage);
+  private void runCheckOnPod(Universe universe, NodeDetails node, String installDir) {
     String tmpDirectory = nodeUniverseManager.getRemoteTmpDir(node, universe);
     Map<String, String> podConfig = KubernetesUtil.getKubernetesConfigPerPod(universe, node);
     String dataDirectory = Util.getDataDirectoryPath(universe, node, this.config);
@@ -250,8 +132,7 @@ public class PGUpgradeTServerCheck extends ServerSubTaskBase {
     String podName = node.cloudInfo.kubernetesPodName;
     UniverseDefinitionTaskParams.Cluster primaryCluster =
         universe.getUniverseDetails().getPrimaryCluster();
-    String pgUpgradeBinaryLocation =
-        String.format("%s/%s/postgres/bin/pg_upgrade", dataDirectory + "/yw-data", versionName);
+    String pgUpgradeBinaryLocation = installDir + "/postgres/bin/pg_upgrade";
     String oldPort =
         primaryCluster.userIntent.enableConnectionPooling
             ? String.valueOf(node.internalYsqlServerRpcPort)
@@ -272,7 +153,7 @@ public class PGUpgradeTServerCheck extends ServerSubTaskBase {
             podConfig, namespace, podName, "yb-tserver", pgUpgradeCheckCommand);
   }
 
-  private void runCheckOnNode(Universe universe, NodeDetails node) {
+  private void runCheckOnNode(Universe universe, NodeDetails node, String installDir) {
     boolean localProviderTest =
         universe
             .getUniverseDetails()
@@ -281,23 +162,10 @@ public class PGUpgradeTServerCheck extends ServerSubTaskBase {
             .providerType
             .equals(CloudType.local);
     List<String> command = new ArrayList<>();
-    Architecture arch = universe.getUniverseDetails().arch;
-    ReleaseContainer release = releaseManager.getReleaseByVersion(taskParams().ybSoftwareVersion);
-    String ybServerPackage = release.getFilePath(arch);
     String customTmpDirectory = nodeUniverseManager.getRemoteTmpDir(node, universe);
     UniverseDefinitionTaskParams.Cluster primaryCluster =
         universe.getUniverseDetails().getPrimaryCluster();
-    String pgUpgradeBinaryLocation =
-        nodeUniverseManager.getYbHomeDir(node, universe)
-            + "/yb-software/"
-            + extractVersionName(ybServerPackage)
-            + "/postgres/bin/pg_upgrade";
-    if (localProviderTest) {
-      pgUpgradeBinaryLocation =
-          localNodeManager.getVersionBinPath(taskParams().ybSoftwareVersion).replace("/bin", "")
-              + "/postgres/bin/pg_upgrade";
-    }
-    command.add(pgUpgradeBinaryLocation);
+    command.add(installDir + "/postgres/bin/pg_upgrade");
     command.add("-d");
     String pgDataDir = Util.getDataDirectoryPath(universe, node, config) + "/pg_data";
     if (localProviderTest) {
@@ -362,61 +230,6 @@ public class PGUpgradeTServerCheck extends ServerSubTaskBase {
   private void appendAuditDetails(ObjectNode output) {
     log.debug("Adding PG upgrade check output to the software upgrade task audit: {}", output);
     auditService.mergeAdditionalDetails(getUserTaskUUID(), output);
-  }
-
-  private String extractVersionName(String ybServerPackage) {
-    return extractPackageName(ybServerPackage).replace(".tar.gz", "");
-  }
-
-  private String extractPackageName(String ybServerPackage) {
-    String[] parts = ybServerPackage.split("/");
-    return parts[parts.length - 1];
-  }
-
-  private Architecture getArchitectureOnK8sPod(Universe universe, NodeDetails node) {
-    Map<String, String> podConfig = KubernetesUtil.getKubernetesConfigPerPod(universe, node);
-    String architecture =
-        kubernetesManagerFactory
-            .getManager()
-            .executeCommandInPodContainer(
-                podConfig,
-                node.cloudInfo.kubernetesNamespace,
-                node.cloudInfo.kubernetesPodName,
-                "yb-controller",
-                Arrays.asList("uname", "-m"));
-    return Architecture.valueOf(architecture);
-  }
-
-  private AnsibleConfigureServers.Params getAnsibleConfigureServerParamsToDownloadSoftware(
-      Universe universe, NodeDetails node, String ybSoftwareVersion) {
-    AnsibleConfigureServers.Params params = new AnsibleConfigureServers.Params();
-    UserIntent userIntent = universe.getCluster(node.placementUuid).userIntent;
-    params.setUniverseUUID(universe.getUniverseUUID());
-    params.deviceInfo = userIntent.evaluateDeviceInfoForNode(node);
-    params.instanceType = node.cloudInfo.instance_type;
-    params.nodeName = node.nodeName;
-    params.azUuid = node.azUuid;
-    params.placementUuid = node.placementUuid;
-    CloudType providerType =
-        universe
-            .getUniverseDetails()
-            .getClusterByUuid(node.placementUuid)
-            .getProviderCloudType(node);
-    if (providerType.equals(CloudType.onprem)) {
-      params.instanceType = node.cloudInfo.instance_type;
-    }
-
-    params.type = UpgradeTaskType.Software;
-    params.setProperty("processType", ServerType.TSERVER.toString());
-    params.setProperty("taskSubType", UpgradeTaskSubType.Download.toString());
-    // The software package to install for this cluster.
-    params.ybSoftwareVersion = ybSoftwareVersion;
-
-    params.setYbcSoftwareVersion(universe.getUniverseDetails().getYbcSoftwareVersion());
-    if (!StringUtils.isEmpty(params.getYbcSoftwareVersion())) {
-      params.setEnableYbc(true);
-    }
-    return params;
   }
 
   /***

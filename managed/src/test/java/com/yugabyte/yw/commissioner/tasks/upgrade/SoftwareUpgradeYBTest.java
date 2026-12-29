@@ -22,6 +22,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -46,6 +47,7 @@ import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestHelper;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.AutoFlagUtil;
 import com.yugabyte.yw.forms.AZUpgradeState;
@@ -140,6 +142,11 @@ public class SoftwareUpgradeYBTest extends UpgradeTaskTest {
         .thenReturn(shellResponse);
 
     mockLocaleCheckResponse(mockNodeUniverseManager);
+    lenient()
+        .when(
+            mockNodeUniverseManager.runCommand(
+                any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenReturn(ShellResponse.create(0, "Command output:\nusable"));
 
     setCheckNodesAreSafeToTakeDown(mockClient);
 
@@ -319,6 +326,67 @@ public class SoftwareUpgradeYBTest extends UpgradeTaskTest {
     assertFalse(
         taskInfo2.getSubTasks().stream()
             .anyMatch(t -> t.getTaskType() == TaskType.CheckNodeCommandExecution));
+  }
+
+  // A retry has the same gflags, so skipping the check would let it past the failure.
+  @Test
+  public void testTargetVersionGFlagsCheckRunsOnRetry() {
+    TestHelper.updateUniverseVersion(defaultUniverse, "2026.1.0.0-b1");
+    TaskInfo firstTry = submitPrechecks("2026.2.0.0-b1", null);
+    assertTrue(hasTargetVersionGFlagsCheck(firstTry));
+    assertTrue(hasTargetVersionGFlagsCheck(submitPrechecks("2026.2.0.0-b1", firstTry.getUuid())));
+  }
+
+  @Test
+  public void testTargetVersionGFlagsCheckCanBeSkipped() {
+    TestHelper.updateUniverseVersion(defaultUniverse, "2026.1.0.0-b1");
+    factory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.skipRuntimeGflagValidation.getKey(), "true");
+    assertFalse(hasTargetVersionGFlagsCheck(submitPrechecks("2026.2.0.0-b1", null)));
+  }
+
+  @Test
+  public void testRejectedGFlagsFailUpgradeBeforeAnyRestart() {
+    TestHelper.updateUniverseVersion(defaultUniverse, "2026.1.0.0-b1");
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenAnswer(
+            invocation -> {
+              List<String> command = invocation.getArgument(1);
+              return command.contains("--version")
+                  ? ShellResponse.create(134, "F0101 00:00:00.000000 1 flags.cc:700] Bad flag\n")
+                  : ShellResponse.create(0, "Command output:\nusable");
+            });
+    SoftwareUpgradeParams taskParams = new SoftwareUpgradeParams();
+    taskParams.ybSoftwareVersion = "2026.2.0.0-b1";
+    taskParams.clusters.add(defaultUniverse.getUniverseDetails().getPrimaryCluster());
+    TaskInfo taskInfo = submitTask(taskParams, defaultUniverse.getVersion());
+
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .anyMatch(
+                t ->
+                    t.getTaskType() == TaskType.ValidateGFlagsOnTargetVersion
+                        && t.getTaskState() == TaskInfo.State.Failure));
+    verify(mockNodeManager, never()).nodeCommand(any(), any());
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertEquals(
+        SoftwareUpgradeState.Ready, defaultUniverse.getUniverseDetails().softwareUpgradeState);
+  }
+
+  private TaskInfo submitPrechecks(String targetVersion, UUID previousTaskUuid) {
+    SoftwareUpgradeParams taskParams = new SoftwareUpgradeParams();
+    taskParams.ybSoftwareVersion = targetVersion;
+    taskParams.clusters.add(defaultUniverse.getUniverseDetails().getPrimaryCluster());
+    taskParams.setRunOnlyPrechecks(true);
+    taskParams.setPreviousTaskUUID(previousTaskUuid);
+    return submitTask(taskParams, defaultUniverse.getVersion());
+  }
+
+  private static boolean hasTargetVersionGFlagsCheck(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .anyMatch(t -> t.getTaskType() == TaskType.ValidateGFlagsOnTargetVersion);
   }
 
   @Test
@@ -2775,6 +2843,7 @@ public class SoftwareUpgradeYBTest extends UpgradeTaskTest {
             TaskType.CheckLocale,
             TaskType.CheckGlibc));
     if (ysqlMajorUpgrade) {
+      prechecks.add(TaskType.ValidateGFlagsOnTargetVersion);
       prechecks.add(TaskType.PGUpgradeTServerCheck);
     }
     return prechecks.toArray(new TaskType[0]);

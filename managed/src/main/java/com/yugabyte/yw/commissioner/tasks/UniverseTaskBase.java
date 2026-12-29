@@ -48,6 +48,7 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckSoftwareVersion;
 import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckUpgrade;
 import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckXUniverseAutoFlags;
 import com.yugabyte.yw.commissioner.tasks.subtasks.check.PGUpgradeTServerCheck;
+import com.yugabyte.yw.commissioner.tasks.subtasks.check.ValidateGFlagsOnTargetVersion;
 import com.yugabyte.yw.commissioner.tasks.subtasks.nodes.UpdateNodeProcess;
 import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.ChangeXClusterRole;
 import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.DeleteBootstrapIds;
@@ -1934,6 +1935,35 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     return subTaskGroup;
   }
 
+  /**
+   * Creates a precheck that the DB version the universe is being upgraded to accepts its gflags.
+   * Unlike the gflags upgrade check, this also runs on a retry: a retry has the same gflags, so
+   * skipping it would let the user past the failure and take a node down.
+   */
+  protected void createValidateGFlagsOnTargetVersionTask(String targetVersion) {
+    if (confGetter.getGlobalConf(GlobalConfKeys.skipRuntimeGflagValidation)
+        || !isGFlagValidationSupported(targetVersion)) {
+      return;
+    }
+    doInPrecheckSubTaskGroup(
+        "ValidateGFlagsOnTargetVersion",
+        subTaskGroup -> {
+          ValidateGFlagsOnTargetVersion task = createTask(ValidateGFlagsOnTargetVersion.class);
+          ValidateGFlags.Params params = new ValidateGFlags.Params();
+          params.setUniverseUUID(taskParams().getUniverseUUID());
+          params.useCLIBinary = true;
+          params.ybSoftwareVersion = targetVersion;
+          task.initialize(params);
+          subTaskGroup.addSubTask(task);
+        });
+  }
+
+  private static boolean isGFlagValidationSupported(String softwareVersion) {
+    return Util.compareYBVersions(
+            softwareVersion, "2024.2.0.0-b1", "2.27.0.0-b1", true /* suppressFormatError */)
+        >= 0;
+  }
+
   protected void createValidateGFlagsTaskInGFlagsUpgrades(
       List<UniverseDefinitionTaskParams.Cluster> newClusters,
       String softwareVersion,
@@ -1943,9 +1973,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
         || confGetter.getGlobalConf(GlobalConfKeys.skipRuntimeGflagValidation)) {
       return;
     }
-    if (Util.compareYBVersions(
-            softwareVersion, "2024.2.0.0-b1", "2.27.0.0-b1", true /* suppressFormatError */)
-        < 0) {
+    if (!isGFlagValidationSupported(softwareVersion)) {
       return;
     }
     boolean useCLIBinary =

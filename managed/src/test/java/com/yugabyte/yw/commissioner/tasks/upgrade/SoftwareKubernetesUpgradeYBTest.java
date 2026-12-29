@@ -28,8 +28,10 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.net.HostAndPort;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RegexMatcher;
+import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestHelper;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.forms.CreatePitrConfigParams;
@@ -89,6 +91,11 @@ public class SoftwareKubernetesUpgradeYBTest extends KubernetesUpgradeTaskTest {
         .thenReturn(Optional.of(YB_SOFTWARE_VERSION_NEW));
     // Catalog-upgrade subtasks use getClient(timeout) -> getClientWithConfig.
     lenient().when(mockYBClient.getClientWithConfig(any())).thenReturn(mockClient);
+    lenient()
+        .when(
+            mockNodeUniverseManager.runCommand(
+                any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenReturn(ShellResponse.create(0, "Command output:\nusable"));
     when(mockOperatorStatusUpdaterFactory.create()).thenReturn(mockOperatorStatusUpdater);
     try {
       when(mockClient.promoteAutoFlags(anyString(), anyBoolean(), anyBoolean()))
@@ -167,6 +174,20 @@ public class SoftwareKubernetesUpgradeYBTest extends KubernetesUpgradeTaskTest {
     assertEquals(
         UniverseDefinitionTaskParams.SoftwareUpgradeState.PreFinalize,
         defaultUniverse.getUniverseDetails().softwareUpgradeState);
+  }
+
+  @Test
+  public void testPrechecksIncludeTargetVersionGFlagsCheck() {
+    softwareKubernetesUpgrade.setUserTaskUUID(UUID.randomUUID());
+    setupUniverseSingleAZ(false, true);
+    SoftwareUpgradeParams taskParams = new SoftwareUpgradeParams();
+    taskParams.ybSoftwareVersion = "2026.2.0.0-b1";
+    taskParams.setRunOnlyPrechecks(true);
+    TaskInfo taskInfo = submitTask(taskParams);
+
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .anyMatch(t -> t.getTaskType() == TaskType.ValidateGFlagsOnTargetVersion));
   }
 
   @Test
