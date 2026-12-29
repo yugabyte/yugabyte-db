@@ -274,6 +274,19 @@ TEST_F(PgAdvisoryLockTest, SessionLockDeadlockWithRowLocks) {
   ASSERT_OK(conn1.StartTransaction(IsolationLevel::READ_COMMITTED));
   ASSERT_OK(conn1.Execute("UPDATE foo SET v=v+1 WHERE k=2"));
 
+  auto conn3 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn3.Execute("SET yb_locks_min_txn_age='0ms'"));
+
+  const auto conn1_txn_id =
+      ASSERT_RESULT(conn1.FetchRow<std::string>("SELECT yb_get_current_transaction()::text"));
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    auto count = conn3.FetchRow<int64_t>(Format(
+        "SELECT COUNT(*) FROM pg_locks WHERE ybdetails->>'transactionid' = '$0'", conn1_txn_id));
+    if (!count.ok()) {
+      return false;
+    }
+    return *count > 0;
+  }, 10s * kTimeMultiplier, "conn1's transaction start time known to its coordinator"));
   auto conn2 = ASSERT_RESULT(Connect());
   ASSERT_OK(conn2.StartTransaction(IsolationLevel::READ_COMMITTED));
   ASSERT_OK(conn2.Execute("UPDATE foo SET v=v+1 WHERE k=1"));
@@ -283,8 +296,7 @@ TEST_F(PgAdvisoryLockTest, SessionLockDeadlockWithRowLocks) {
   // The coordinator learns a transaction's start time from its heartbeats and treats it as oldest
   // until then. pg_locks lists a transaction only once its coordinator knows the start time.
   // Wait before conn2 blocks, so a timeout cannot leave conn2's request waiting forever.
-  auto conn3 = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn3.Execute("SET yb_locks_min_txn_age='0ms'"));
+ 
   Status last_error;
   const auto wait_status = WaitFor([&]() -> Result<bool> {
     auto count = conn3.FetchRow<int64_t>(Format(
