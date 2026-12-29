@@ -42,6 +42,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent.K8SNodeResourceSpec;
 import com.yugabyte.yw.forms.filters.AlertConfigurationApiFilter;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Alert;
 import com.yugabyte.yw.models.AlertChannel;
 import com.yugabyte.yw.models.AlertConfiguration;
@@ -78,6 +79,7 @@ import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementAZ;
 import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementCloud;
 import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementRegion;
 import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import com.yugabyte.yw.models.rbac.ResourceGroup;
 import com.yugabyte.yw.models.rbac.Role;
 import com.yugabyte.yw.models.rbac.RoleBinding;
@@ -223,6 +225,34 @@ public class ModelFactory {
   /*
    * Universe creation helpers.
    */
+
+  /** A saved Aeon integration with one current ingest key. */
+  public static AeonIntegration createAeonIntegration(UUID customerUuid) {
+    Date now = new Date();
+    AeonIntegration integration = new AeonIntegration();
+    integration.setUuid(UUID.randomUUID());
+    integration.setCustomerUUID(customerUuid);
+    integration.setName("aeon-prod");
+    integration.setYbmUrl("https://cloud.example.com");
+    integration.setIngestUrl("https://ingest.cloud.example.com");
+    integration.setServiceKey("service-key");
+    integration.setMetricsScrapeIntervalSec(15);
+    integration.setYbmAccountId(UUID.randomUUID());
+    integration.setYbmProjectId(UUID.randomUUID());
+    integration.setYbmIntegrationId(UUID.randomUUID());
+    integration.setCreateTime(now);
+    integration.setUpdateTime(now);
+    integration.setIngestKeys(
+        new ArrayList<>(
+            List.of(
+                new AeonIngestKey()
+                    .setId(UUID.randomUUID())
+                    .setToken("ingest-token")
+                    .setCreateTime(now)
+                    .setExpiryTime(new Date(now.getTime() + 86_400_000L)))));
+    integration.save();
+    return integration;
+  }
 
   public static Universe createUniverse() {
     return createUniverse("Test Universe", 1L);

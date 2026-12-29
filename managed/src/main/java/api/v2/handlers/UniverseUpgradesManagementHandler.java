@@ -95,7 +95,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
-import java.util.Optional;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -577,13 +577,17 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
   // The failed or aborted tasks before the first other one, newest first. Each one saved
   // nothing, so each can have left changes on the nodes.
   private static List<TaskInfo> failedTasksUntilSuccess(List<CustomerTask> tasks) {
+    Map<UUID, TaskInfo> taskInfos =
+        TaskInfo.find(tasks.stream().map(CustomerTask::getTaskUUID).collect(Collectors.toSet()))
+            .stream()
+            .collect(Collectors.toMap(TaskInfo::getUuid, t -> t));
     List<TaskInfo> failedTasks = new ArrayList<>();
     for (CustomerTask task : tasks) {
-      Optional<TaskInfo> taskInfo = TaskInfo.maybeGet(task.getTaskUUID());
-      if (taskInfo.isEmpty() || !TaskInfo.ERROR_STATES.contains(taskInfo.get().getTaskState())) {
+      TaskInfo taskInfo = taskInfos.get(task.getTaskUUID());
+      if (taskInfo == null || !TaskInfo.ERROR_STATES.contains(taskInfo.getTaskState())) {
         break;
       }
-      failedTasks.add(taskInfo.get());
+      failedTasks.add(taskInfo);
     }
     return failedTasks;
   }

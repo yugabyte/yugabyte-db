@@ -20,6 +20,7 @@ import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
+import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.export.TelemetryConfig;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
@@ -27,6 +28,7 @@ import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.ExportTelemetryConfigParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.ExportTelemetryConfig;
 import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.TaskInfo;
@@ -268,6 +270,24 @@ public class ConfigureExportTelemetryConfigTest extends UpgradeTaskTest {
         ExportTelemetryConfig.getForUniverse(defaultUniverse.getUniverseUUID()).get();
     row.setTelemetryConfig(dataDogMetricsExport());
     row.save();
+
+    TaskInfo taskInfo = submitTask(dataDogMetricsExport(), UpgradeOption.NON_RESTART_UPGRADE);
+
+    List<Boolean> undo = undoOnStartFailure(taskInfo);
+    assertFalse(undo.isEmpty());
+    assertTrue(undo.stream().noneMatch(b -> b));
+  }
+
+  // The Aeon pipeline already runs a collector with no export saved, so its failed start must not
+  // tear down the Aeon config and key.
+  @Test
+  public void testAeonPipelineDoesNotAskForUndo() {
+    AeonIntegration integration = ModelFactory.createAeonIntegration(defaultCustomer.getUuid());
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> u.getUniverseDetails().setAeonIntegrationUuid(integration.getUuid()),
+            false);
 
     TaskInfo taskInfo = submitTask(dataDogMetricsExport(), UpgradeOption.NON_RESTART_UPGRADE);
 

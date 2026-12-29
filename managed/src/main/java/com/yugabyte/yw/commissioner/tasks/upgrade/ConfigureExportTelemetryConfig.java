@@ -9,6 +9,7 @@ import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.commissioner.tasks.subtasks.SetFlagInMemory;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.forms.ExportTelemetryConfigParams;
@@ -186,12 +187,12 @@ public class ConfigureExportTelemetryConfig extends UpgradeTaskBase {
         undoOnStartFailure);
   }
 
-  // No export config is saved, so a collector that fails to start can be torn down. That also
-  // covers collectors an earlier failed attempt started: the config is saved only on success.
+  // No collector is expected yet (no saved export, no Aeon pipeline), so one that fails to start
+  // can be torn down. The config is saved only on success, so this covers earlier failed tries.
   private boolean isFirstEnable(Universe universe) {
     return OtelCollectorUtil.isAnyExportEnabledInUniverse(taskParams().getTelemetryConfig())
-        && !OtelCollectorUtil.isAnyExportEnabledInUniverse(
-            OtelCollectorUtil.getCurrentTelemetryConfig(universe));
+        && !getInstanceOf(OtelCollectorConfigGenerator.class)
+            .needsCollector(universe, OtelCollectorUtil.getCurrentTelemetryConfig(universe));
   }
 
   protected void createUpdateConfigurationFileTask(
