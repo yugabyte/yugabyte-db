@@ -434,6 +434,11 @@ TEST_F(PgPartmanNativeTest, TablegroupParentIsRefused) {
         conn_->FetchRow<bool>(
             "SELECT partman.create_parent('public.t', 'created', 'native', 'daily')"),
         "is in a tablegroup hence registering it to pg_partman maintenance is not supported");
+    ASSERT_NOK_STR_CONTAINS(
+        conn_->FetchRow<bool>(
+            "SELECT partman.create_sub_parent('public.t', 'id', 'native', '10', "
+            "p_native_check := 'yes')"),
+        "Cannot subpartition a table that is not managed by pg_partman already");
   }
 }
 

@@ -63,12 +63,6 @@ AND c.relname = split_part(p_top_parent, '.', 2)::name;
         RAISE EXCEPTION 'Unable to find given parent table in system catalogs. Please create parent table first: %', p_top_parent;
     END IF;
 
-IF NOT yb_v_use_native_txn_ddl_and_locks AND (SELECT is_colocated FROM yb_table_properties(
-        (quote_ident(v_parent_schema) || '.' || quote_ident(v_parent_tablename))::regclass)) THEN
-    -- create_partition_* refuse this too, but only after the children below are dropped.
-    RAISE EXCEPTION 'Partition table % is a colocated table hence maintaining it with pg_partman requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', p_top_parent;
-END IF; -- NOT yb_v_use_native_txn_ddl_and_locks AND the parent's is_colocated
-
 IF NOT @extschema@.check_partition_type(p_type) THEN
     RAISE EXCEPTION '% is not a valid partitioning type', p_type;
 END IF;
@@ -84,6 +78,12 @@ WHERE parent_table = p_top_parent;
 IF v_parent_type IS NULL THEN
     RAISE EXCEPTION 'Cannot subpartition a table that is not managed by pg_partman already. Given top parent table not found in @extschema@.part_config: %', p_top_parent;
 END IF;
+
+IF NOT yb_v_use_native_txn_ddl_and_locks AND (SELECT is_colocated FROM yb_table_properties(
+        (quote_ident(v_parent_schema) || '.' || quote_ident(v_parent_tablename))::regclass)) THEN
+    -- create_partition_* refuse this too, but only after the children below are dropped.
+    RAISE EXCEPTION 'Partition table % is a colocated table hence maintaining it with pg_partman requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', p_top_parent;
+END IF; -- NOT yb_v_use_native_txn_ddl_and_locks AND the parent's is_colocated
 
 IF p_type = 'native' AND (lower(p_native_check) <> 'yes' OR p_native_check IS NULL) THEN
     RAISE EXCEPTION 'The sub-partitioning of a natively partitioned table is a DESTRUCTIVE process unless all child tables are already natively subpartitioned. All child tables, and therefore ALL DATA, may be destroyed since the parent table must be declared as partitioned on first creation and cannot be altered later. See docs for more info. Set p_native_check parameter to "yes" if you are sure this is ok.';
