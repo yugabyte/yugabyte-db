@@ -988,6 +988,9 @@ macro(yb_setup_odyssey)
   set(od_binary "odyssey")
   set(OD_EXTRA_LIBRARIES ${OPENSSL_CRYPTO_LIBRARY} ${OPENSSL_SSL_LIBRARY})
   set(od_extra_dependencies "postgres")
+  set(OD_PLATFORM_SOURCES
+      "${YB_SRC_ROOT}/src/yb/yql/ysql_conn_mgr_wrapper/odyssey_host_platform.cc")
+  set(OD_PLATFORM_LIBRARIES "yb_util")
 
   set(OD_EXTRA_EXE_LINKER_FLAGS "-L${YB_BUILD_ROOT}/lib")
 
