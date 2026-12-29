@@ -867,8 +867,9 @@ void ReverseMappingBackfiller::Apply(Tablet& tablet, const VectorIndexBackfillCo
 
   docdb::ConsensusFrontiers frontiers;
   set_op_id(op_id_, &frontiers);
-  // The backfill time is the Raft time of the op that created the index.
-  set_hybrid_time(context_->backfill_time().hybrid_time(), &frontiers);
+  // The largest stays unset: the backfill time can be below the times of the entries that
+  // Tablet::WriteMissingVectorReverseMappings added to the same memtable.
+  frontiers.Smallest().set_hybrid_time(context_->backfill_time().hybrid_time());
   rocksdb::WriteBatch write_batch;
   write_batch.SetDirectWriter(this);
   tablet.WriteToRocksDB(frontiers, &write_batch, docdb::StorageDbType::kRegular);

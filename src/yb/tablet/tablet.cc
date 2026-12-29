@@ -3672,8 +3672,10 @@ Status Tablet::WriteMissingVectorReverseMappings(const TableInfo& table_info, co
       table_key_prefix.ToDebugHexString());
   docdb::ConsensusFrontiers write_frontiers;
   set_op_id(op_id, &write_frontiers);
-  // The smallest hybrid time is set below. The largest stays unset, which compares above all times:
-  // the scanned rows can be newer than the operation, and a restore must filter their entries.
+  // The smallest hybrid time is set below. The largest stays unset, because the scanned rows can be
+  // newer than the operation, and a restore must filter their entries. Unset compares above all
+  // times, but any other write in the memtable replaces it. Such a write is later than the scanned
+  // rows if the clock was propagated.
   HybridTime min_ht = table_info.hybrid_time;
   BufferedReverseMappingWriter writer;
   size_t num_scanned = 0;

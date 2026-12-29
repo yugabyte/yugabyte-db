@@ -46,6 +46,8 @@
 #include "yb/dockv/primitive_value.h"
 #include "yb/dockv/schema_packing.h"
 
+#include "yb/gutil/casts.h"
+
 #include "yb/integration-tests/mini_cluster.h"
 #include "yb/integration-tests/yb_mini_cluster_test_base.h"
 
@@ -259,7 +261,7 @@ class XClusterExternalApplyBootstrapTest : public YBMiniClusterTestBase<MiniClus
 
   // Sends a pre-encoded external WriteRequestPB (write_batch + external_hybrid_time) through the
   // TServer Write RPC, so it goes through Raft -> WAL and is replayable on bootstrap.
-  Status SendExternalWrite(const tserver::WriteRequestPB& req, size_t tserver_idx = 0) {
+  Status SendExternalWrite(const tserver::WriteRequestPB& req, size_t tserver_idx) {
     auto proxy = cluster_->mini_tablet_server(tserver_idx)->server()->proxy();
     return LoggedWaitFor(
         [&req, &proxy]() -> Result<bool> {
@@ -395,7 +397,9 @@ class XClusterExternalApplyBootstrapTest : public YBMiniClusterTestBase<MiniClus
 
     // The apply blocks at the sync point, so the RPC must run on its own thread.
     TestThreadHolder threads;
-    threads.AddThreadFunctor([this, w1] { ASSERT_OK(SendExternalWrite(w1)); });
+    threads.AddThreadFunctor([this, w1] {
+      ASSERT_OK(SendExternalWrite(w1, /* tserver_idx= */ 0));
+    });
     // Always release the paused apply and disarm the sync point, even if an assertion below returns
     // early - otherwise the parked apply thread would hang TestThreadHolder's JoinAll().
     auto apply_cleanup = ScopeExit([&go, sync_point] {
@@ -477,7 +481,7 @@ class XClusterExternalApplyBootstrapTest : public YBMiniClusterTestBase<MiniClus
     apply->set_transaction_id(txn_id.AsSlice().cdata(), txn_id.AsSlice().size());
     apply->set_commit_hybrid_time(kCommitHybridTime.ToUint64());
     apply->set_filter_range_encoded(true);  // Empty start/end keys -> apply everything.
-    ASSERT_OK(SendExternalWrite(apply_req));
+    ASSERT_OK(SendExternalWrite(apply_req, /* tserver_idx= */ 0));
     const auto row_value = ASSERT_RESULT(ReadRowValue("row1"));
 
     // THE assertion: bootstrap must have replayed W1's external intents - the durable fact the
@@ -550,7 +554,7 @@ TEST_F(XClusterExternalApplyBootstrapTest, ExternalApplyReplayedAfterRestartShad
     apply->set_commit_hybrid_time(kRowHybridTime.ToUint64());
     apply->set_filter_range_encoded(true);  // empty start/end keys -> apply everything.
 
-    ASSERT_OK(SendExternalWrite(req));
+    ASSERT_OK(SendExternalWrite(req, /* tserver_idx= */ 0));
   }
 
   // ----------------------------------------------------------------------------------------------
@@ -571,7 +575,7 @@ TEST_F(XClusterExternalApplyBootstrapTest, ExternalApplyReplayedAfterRestartShad
     write_pair->set_key(column_key.AsSlice().cdata(), column_key.AsSlice().size());
     write_pair->set_value(column_value);
 
-    ASSERT_OK(SendExternalWrite(req));
+    ASSERT_OK(SendExternalWrite(req, /* tserver_idx= */ 0));
   }
 
   // Flush the regular DB (the intents DB is empty -> stays unflushed -> intents_flushed == 0) and
@@ -704,7 +708,7 @@ Result<tserver::WriteRequestPB> XClusterExternalWriteDeleteMarkerTest::ExternalR
   QLAddStringHashValue(&hash_request, "row1");
   QLSetHashCode(&hash_request);
   const DocKey doc_key(
-      static_cast<dockv::DocKeyHash>(hash_request.hash_code()), MakeKeyEntryValues("row1"));
+      narrow_cast<dockv::DocKeyHash>(hash_request.hash_code()), MakeKeyEntryValues("row1"));
   const auto encoded_doc_key = doc_key.Encode();
 
   QLValuePB source_value;
@@ -754,7 +758,7 @@ void XClusterExternalWriteDeleteMarkerTest::TestOlderExternalWriteStaysDeleted(
       tablet::FlushMode::kSync, tablet::FlushFlags::kRegular, rocksdb::FlushReason::kTestOnly));
 
   const auto request = ASSERT_RESULT(ExternalRow1Write(tablet.get(), source_ht, transactional));
-  ASSERT_OK(SendExternalWrite(request));
+  ASSERT_OK(SendExternalWrite(request, /* tserver_idx= */ 0));
   ASSERT_OK(tablet->Flush(
       tablet::FlushMode::kSync, tablet::FlushFlags::kRegular, rocksdb::FlushReason::kTestOnly));
 
@@ -798,7 +802,7 @@ void XClusterExternalWriteDeleteMarkerTest::TestFutureSourceTimeWithinFrontier(
   const auto source_ht = cluster_->mini_tablet_server(0)->server()->Clock()->Now().AddMicroseconds(
       ANNOTATE_UNPROTECTED_READ(FLAGS_max_clock_skew_usec) * 4 / 5);
   const auto request = ASSERT_RESULT(ExternalRow1Write(tablet.get(), source_ht, transactional));
-  ASSERT_OK(SendExternalWrite(request));
+  ASSERT_OK(SendExternalWrite(request, /* tserver_idx= */ 0));
   ASSERT_OK(tablet->Flush(
       tablet::FlushMode::kSync, tablet::FlushFlags::kRegular, rocksdb::FlushReason::kTestOnly));
 
