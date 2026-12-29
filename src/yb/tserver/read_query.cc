@@ -42,6 +42,7 @@
 #include "yb/tserver/ts_tablet_manager.h"
 #include "yb/tserver/tserver.messages.h"
 
+#include "yb/util/atomic.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/debug-util.h"
 #include "yb/util/debug/trace_event.h"
@@ -379,10 +380,8 @@ Status ReadQuery::DoPerform() {
     isolation_level = VERIFY_RESULT(std::move(isolation_level_result));
   }
   if (isolation_level != IsolationLevel::NON_TRANSACTIONAL) {
-    if (const auto delay_ms = FLAGS_TEST_transactional_read_delay_ms; PREDICT_FALSE(delay_ms > 0)) {
-      LOG(INFO) << "TEST: Delaying transactional read";
-      SleepFor(MonoDelta::FromMilliseconds(delay_ms));
-    }
+    AtomicFlagSleepMs(
+        &FLAGS_TEST_transactional_read_delay_ms, "TEST: Delaying transactional read");
 
 #if defined(DUMP_READ)
     if (req->pgsql_batch().size() > 0) {

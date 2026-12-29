@@ -194,12 +194,12 @@ void Proxy::AsyncLocalCall(
   auto ignored [[maybe_unused]] = call->SetSent();  // NOLINT
   // If current thread is RPC worker thread, it is ok to call the handler in the current thread.
   // Otherwise, enqueue the call to be handled by the service's handler thread, or by
-  // DeferredLocalCalls of the current thread.
+  // DeferredLocalCall of the current thread.
   const shared_ptr<LocalYBInboundCall>& local_call =
       static_cast<LocalOutboundCall*>(call)->CreateLocalInboundCall(
           send_metadata ? context_->call_state_listener_factory() : nullptr,
           std::move(buffers_holder));
-  Queue queue(!controller->allow_local_calls_in_curr_thread());
+  Queue queue(controller->local_call_thread_mode() != LocalCallThreadMode::kCurrentThread);
   context_->HandleLocal(local_call, queue);
 }
 

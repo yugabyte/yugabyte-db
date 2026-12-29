@@ -259,11 +259,9 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
 
   const InFlightOpsGroupsWithMetadata& in_flight_ops() const { return ops_info_; }
 
-  void set_allow_local_calls_in_curr_thread(bool flag) { allow_local_calls_in_curr_thread_ = flag; }
-
-  bool allow_local_calls_in_curr_thread() const { return allow_local_calls_in_curr_thread_; }
-
-  void set_allow_deferred_local_call(bool flag) { allow_deferred_local_call_ = flag; }
+  void set_local_call_thread_mode(rpc::LocalCallThreadMode value) {
+    local_call_thread_mode_ = value;
+  }
 
   const std::string& proxy_uuid() const;
 
@@ -422,11 +420,8 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
   std::atomic<size_t> outstanding_lookups_{0};
   std::atomic<size_t> outstanding_rpcs_{0};
 
-  // If true, we might allow the local calls to be run in the same IPC thread.
-  bool allow_local_calls_in_curr_thread_ = true;
-
-  // See YBSession::set_allow_deferred_local_call.
-  bool allow_deferred_local_call_ = false;
+  // See YBSession::set_local_call_thread_mode.
+  rpc::LocalCallThreadMode local_call_thread_mode_ = rpc::LocalCallThreadMode::kCurrentThread;
 
   std::shared_ptr<yb::client::internal::AsyncRpcMetrics> async_rpc_metrics_;
 

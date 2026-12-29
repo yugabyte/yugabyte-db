@@ -578,7 +578,8 @@ void OutboundCall::InvokeCallback(std::optional<CoarseTimePoint> now_optional) {
       << "Invoking callback on an unfinished OutboundCall: " << DebugString();
 
   const bool run_in_current_thread =
-      is_local() && controller_->allow_deferred_local_call() && DeferredLocalCalls::IsRunning();
+      is_local() && controller_->local_call_thread_mode() == LocalCallThreadMode::kDeferred &&
+      DeferredLocalCall::IsRunning();
   if (callback_thread_pool_ && !run_in_current_thread) {
     callback_task_.SetOutboundCall(shared_from(this));
     if (callback_thread_pool_->Enqueue(&callback_task_)) {

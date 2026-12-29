@@ -821,8 +821,8 @@ Result<std::shared_ptr<AsyncRpc>> Batcher::CreateRpc(
     .batcher = self,
     .tablet = tablet,
     // Only the last group could run in the current thread, so it does not delay the others.
-    .allow_local_calls_in_curr_thread = allow_local_calls_in_curr_thread_ && last_group,
-    .allow_deferred_local_call = allow_deferred_local_call_ && last_group,
+    .local_call_thread_mode =
+        last_group ? local_call_thread_mode_ : rpc::LocalCallThreadMode::kThreadPool,
     .need_consistent_read = need_consistent_read,
     .skip_intents = SkipIntents(),
     // Set per relation and never on colocated ones, so the ops of a group agree.

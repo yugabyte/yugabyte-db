@@ -206,7 +206,7 @@ class ServicePoolImpl final : public InboundCallHandler {
       ScheduleCheckTimeout(call_deadline);
     }
 
-    if (!can_defer || !DeferredLocalCalls::TryDefer(task)) {
+    if (!can_defer || !DeferredLocalCall::TryDefer(task)) {
       thread_pool->Enqueue(task);
     }
   }

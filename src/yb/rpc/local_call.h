@@ -17,10 +17,7 @@
 
 #include <set>
 
-#include <boost/container/small_vector.hpp>
-
 #include "yb/gutil/casts.h"
-#include "yb/gutil/macros.h"
 
 #include "yb/rpc/outbound_call.h"
 #include "yb/rpc/rpc_context.h"
@@ -28,36 +25,35 @@
 #include "yb/rpc/yb_rpc.h"
 
 #include "yb/util/dist_trace.h"
-#include "yb/util/thread_pool.h"
 
 namespace yb {
 namespace rpc {
 
 class LocalYBInboundCall;
 
-// Runs the local calls that the current thread makes on this thread, not on the service's thread
-// pool. A call starts only in Run(), so the thread could release its locks before that.
-// Used only by calls with RpcController::allow_deferred_local_call().
-class DeferredLocalCalls {
+// Runs the first local call with LocalCallThreadMode::kDeferred that the current thread makes on
+// this thread, not on the service's thread pool. The call starts only in the destructor, so the
+// thread could release its locks before that. Other calls go to the thread pool.
+class DeferredLocalCall {
  public:
-  DeferredLocalCalls();
-  ~DeferredLocalCalls();
+  DeferredLocalCall();
 
-  // Runs the deferred calls. Calls made after it starts go to the thread pool, because the handler
-  // that makes such a call could wait for it.
-  void Run();
+  // Runs the deferred call, if any. Calls made after it starts go to the thread pool, because the
+  // handler that makes such a call could wait for it.
+  ~DeferredLocalCall();
+
+  DeferredLocalCall(const DeferredLocalCall&) = delete;
+  void operator=(const DeferredLocalCall&) = delete;
 
   // Returns false if the caller should enqueue the task to the thread pool.
   static bool TryDefer(ThreadPoolTask* task);
 
-  // Whether the current thread is inside Run().
+  // Whether the current thread is running the deferred call.
   static bool IsRunning();
 
  private:
-  boost::container::small_vector<ThreadPoolTask*, 1> tasks_;
+  ThreadPoolTask* task_ = nullptr;
   bool running_ = false;
-
-  DISALLOW_COPY_AND_ASSIGN(DeferredLocalCalls);
 };
 
 // A short-circuited outbound call.
@@ -130,7 +126,7 @@ class LocalYBInboundCall : public YBInboundCall, public RpcCallParams {
   // Whether the caller should get TimedOut at the deadline, without waiting for the handler.
   bool can_time_out() const { return can_time_out_; }
 
-  // See RpcController::set_allow_deferred_local_call.
+  // Whether the call was made with LocalCallThreadMode::kDeferred.
   bool can_defer() const { return can_defer_; }
 
   // Fails the outbound call with TimedOut, unless this call has already responded.

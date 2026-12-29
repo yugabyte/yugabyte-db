@@ -514,7 +514,7 @@ class OutboundCall : public RpcCall {
       std::atomic<CoarseTimePoint>& time, CoarseTimePoint now, const char* callback_action);
 
   // Invokes the user-provided callback. Uses callback_thread_pool_ if set, except for a call that
-  // finishes inside DeferredLocalCalls::Run(), whose callback runs there. This is only invoked
+  // finishes while DeferredLocalCall runs it, whose callback runs there. This is only invoked
   // after a successful transition of the call state to one of the final states, so it should be
   // called exactly once. Can be passed in the clock value as an optimization if the clock has
   // already been read by the caller.

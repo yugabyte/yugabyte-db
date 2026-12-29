@@ -252,10 +252,14 @@ AtomicUniquePtr<T> MakeAtomicUniquePtr(Args&&... args) {
   return AtomicUniquePtr<T>(new T(std::forward<Args>(args)...));
 }
 
+// Logs the message, if any, before the sleep.
 template <class T>
-void AtomicFlagSleepMs(T* flag) {
+void AtomicFlagSleepMs(T* flag, const char* message = nullptr) {
   auto value = *flag;
   if (PREDICT_FALSE(value != 0)) {
+    if (message) {
+      LOG(INFO) << message << ": " << value << "ms";
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(value));
   }
 }

@@ -1290,7 +1290,7 @@ client::YBSessionPtr CreateSession(
     const ThreadSafeArenaPtr& arena) {
   auto result = std::make_shared<client::YBSession>(client, deadline, clock, arena);
   result->SetForceConsistentRead(client::ForceConsistentRead::kTrue);
-  result->set_allow_local_calls_in_curr_thread(false);
+  result->set_local_call_thread_mode(rpc::LocalCallThreadMode::kThreadPool);
   return result;
 }
 
@@ -4058,9 +4058,10 @@ class PgClientSession::Impl {
     auto* session = setup_session_result.session_data.session.get();
     auto& transaction = setup_session_result.session_data.transaction;
     // Requests without a context run on the session's own exchange thread.
-    session->set_allow_deferred_local_call(
+    session->set_local_call_thread_mode(
         FLAGS_pg_client_run_local_reads_on_session_thread && !context &&
-        HasOnlyPlainReads(data->req, transaction));
+        HasOnlyPlainReads(data->req, transaction)
+            ? rpc::LocalCallThreadMode::kDeferred : rpc::LocalCallThreadMode::kThreadPool);
 
     if (transaction && options.xrepl_origin_id()) {
       transaction->SetOriginId(options.xrepl_origin_id());
@@ -4793,7 +4794,7 @@ class PgClientSession::Impl {
     } else {
       session->SetDeadline(deadline);
       session->ResetArena(arena);
-      session->set_allow_deferred_local_call(false);
+      session->set_local_call_thread_mode(rpc::LocalCallThreadMode::kThreadPool);
     }
 #ifdef __linux__
     if (const auto database_oid = database_oid_.load(std::memory_order_relaxed);

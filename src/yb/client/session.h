@@ -216,12 +216,9 @@ class YBSession : public std::enable_shared_from_this<YBSession> {
   // Returns true if this session has not flushed operations.
   bool HasNotFlushedOperations() const;
 
-  // Allow local calls to run in the current thread.
-  void set_allow_local_calls_in_curr_thread(bool flag);
-  bool allow_local_calls_in_curr_thread() const;
-
-  // Lets rpc::DeferredLocalCalls of the flushing thread take the last local call of a flush.
-  void set_allow_deferred_local_call(bool flag);
+  // Applies only to the last call of a flush, the others use kThreadPool.
+  void set_local_call_thread_mode(rpc::LocalCallThreadMode value);
+  rpc::LocalCallThreadMode local_call_thread_mode() const;
 
   // Sets in transaction read limit for this session.
   void SetInTxnLimit(HybridTime value);
@@ -266,8 +263,7 @@ class YBSession : public std::enable_shared_from_this<YBSession> {
     client::YBClient* client;
     YBTransactionPtr transaction;
     std::shared_ptr<ConsistentReadPoint> non_transactional_read_point;
-    bool allow_local_calls_in_curr_thread = true;
-    bool allow_deferred_local_call = false;
+    rpc::LocalCallThreadMode local_call_thread_mode = rpc::LocalCallThreadMode::kCurrentThread;
     bool force_consistent_read = false;
     RejectionScoreSourcePtr rejection_score_source;
     int64_t leader_term = OpId::kUnknownTerm;

@@ -265,26 +265,22 @@ class LockablePgClientSession {
         shared_mem_manager_.exchange(), shared_mem_manager_.session_id(),
         [this](size_t size) {
           Touch();
-          std::optional<rpc::DeferredLocalCalls> local_calls;
+          // Destroyed after the guard, so it runs the read without the session lock, and other
+          // requests of the session do not wait for the read.
+          std::optional<rpc::DeferredLocalCall> local_call;
           if (FLAGS_pg_client_run_local_reads_on_session_thread) {
-            local_calls.emplace();
+            local_call.emplace();
           }
-          {
-            auto guard = Guard();
-            session_.ProcessSharedRequest(
-                size, &exchange_runnable_->exchange(),
-                make_lw_function(
-                    [this, &guard](
-                        const ::yb::tserver::LWPgRequestSequenceNumPB& request_seq_num,
-                        CoarseTimePoint deadline) {
-                      return this->RegisterRequestForProcessing(
-                          guard, RequestSequenceNumFromPB(request_seq_num), deadline);
-                    }));
-          }
-          // Without the session lock, so other requests of the session do not wait for the read.
-          if (local_calls) {
-            local_calls->Run();
-          }
+          auto guard = Guard();
+          session_.ProcessSharedRequest(
+              size, &exchange_runnable_->exchange(),
+              make_lw_function(
+                  [this, &guard](
+                      const ::yb::tserver::LWPgRequestSequenceNumPB& request_seq_num,
+                      CoarseTimePoint deadline) {
+                    return this->RegisterRequestForProcessing(
+                        guard, RequestSequenceNumFromPB(request_seq_num), deadline);
+                  }));
         });
     auto status = exchange_runnable_->Start(thread_pool);
     if (!status.ok()) {
