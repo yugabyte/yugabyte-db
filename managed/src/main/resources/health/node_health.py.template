@@ -87,8 +87,9 @@ CQL_AUTH_FAILURE_MESSAGE = \
 K8S_CERTS_PATH = "/opt/certs/yugabyte/"
 K8S_CERT_FILE_PATH = os.path.join(K8S_CERTS_PATH, "ca.crt")
 
-K8S_CLIENT_CERTS_PATH = "/root/.yugabytedb/"
-K8S_CLIENT_CA_CERT_FILE_PATH = os.path.join(K8S_CLIENT_CERTS_PATH, "root.crt")
+K8S_CLIENT_CA_CERT_FILE_PATH = "/home/yugabyte/.yugabytedb/root.crt"
+# Where charts before 2026.1.3.1 mount the client certs (moved by PLAT-23858).
+K8S_LEGACY_CLIENT_CA_CERT_FILE_PATH = "/root/.yugabytedb/root.crt"
 
 # Postgres puts its socket directory here when the tserver's --tmp_dir is longer than 60 chars.
 PG_DEFAULT_TMP_DIR = "/tmp"
@@ -991,6 +992,9 @@ class NodeChecker():
 
     def get_client_ca_certificate_path(self):
         if self.is_k8s:
+            if (not os.path.isfile(K8S_CLIENT_CA_CERT_FILE_PATH)
+                    and os.path.isfile(K8S_LEGACY_CLIENT_CA_CERT_FILE_PATH)):
+                return K8S_LEGACY_CLIENT_CA_CERT_FILE_PATH
             return K8S_CLIENT_CA_CERT_FILE_PATH
 
         return os.path.join(self.yb_home_dir, ".yugabytedb/root.crt")

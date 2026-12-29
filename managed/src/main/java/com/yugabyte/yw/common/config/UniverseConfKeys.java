@@ -111,6 +111,15 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + "leaders extra time to drain. Defaults to 0 (disabled).",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> ybUpgradeStepDownMasterLeader =
+      new ConfKeyInfo<>(
+          "yb.upgrade.step_down_master_leader",
+          ScopeType.UNIVERSE,
+          "YB Upgrade Step Down Master Leader",
+          "Step the master leader down before its pod is restarted during Kubernetes rolling "
+              + "operations, so leadership moves before the pod goes away",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Integer> ybUpgradeMaxFollowerLagThresholdMs =
       new ConfKeyInfo<>(
           "yb.upgrade.max_follower_lag_threshold_ms",
@@ -1309,6 +1318,16 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Enable xCluster DR Automatic Mode",
           "When this and yb.xcluster.db_scoped.creationEnabled are both enabled, new xCluster DR"
               + " configurations use Automatic mode.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> xClusterAutomaticDdlGlobalObjectsCheckEnabled =
+      new ConfKeyInfo<>(
+          "yb.xcluster.db_scoped.automatic_ddl.global_objects_check.enabled",
+          ScopeType.UNIVERSE,
+          "Enable global objects check for xCluster DR Automatic Mode",
+          "If this flag is true on the source universe, setting up an xCluster DR configuration"
+              + " in Automatic mode fails unless every YSQL role and tablespace of the source"
+              + " universe also exists on the target universe",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> leaderlessTabletsCheckEnabled =

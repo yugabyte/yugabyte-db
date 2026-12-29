@@ -53,15 +53,12 @@ DEFINE_NON_RUNTIME_int32(master_xrepl_get_changes_concurrency, 3,
   "processed on master.");
 TAG_FLAG(master_xrepl_get_changes_concurrency, advanced);
 
-DEFINE_RUNTIME_int32(update_min_cdc_indices_master_interval_secs, 300 /* 5 minutes */,
-  "How often to read cdc_state table on master and move the retention barriers for the sys "
-  "catalog tablet.");
-
 DEFINE_RUNTIME_bool(enable_update_local_peer_min_index_master, false,
     "When false, the master leader updates retention barriers on all master peers (including "
     "followers) for the sys catalog tablet, instead of each peer updating its own.");
 
 DECLARE_bool(create_initial_sys_catalog_snapshot);
+DECLARE_int32(update_min_cdc_indices_master_interval_secs);
 DECLARE_bool(ysql_yb_enable_implicit_dynamic_tables_logical_replication);
 
 namespace yb::master {

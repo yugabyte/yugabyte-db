@@ -1042,6 +1042,7 @@ message AlterPublicationModifyTablesRequestPB {
   repeated string added_table_ids = 3;
   optional TransactionMetadataPB transaction = 4;
   repeated string dropped_table_ids = 5;
+  optional fixed64 propagated_hybrid_time = 6;
 }
 
 message AlterPublicationModifyTablesResponsePB {

@@ -44,8 +44,13 @@ public class RegisterUniverseWithPaCollector extends UniverseTaskBase {
     public UUID paCollectorUuid;
     public PaRegistrationMode mode;
 
-    /** The destination, for ONLINE only. Already pushed to the collector by PushPaExportConfig. */
+    /**
+     * The destination, for ONLINE only: a Perf Advisor Endpoint or an Aeon integration. Already
+     * pushed to the collector by PushPaExportConfig.
+     */
     public UUID paEndpointUuid;
+
+    public UUID aeonIntegrationUuid;
   }
 
   protected Params taskParams() {
@@ -63,6 +68,7 @@ public class RegisterUniverseWithPaCollector extends UniverseTaskBase {
       PACollector collector;
       PaRegistrationMode mode;
       UUID paEndpointUuid = taskParams().paEndpointUuid;
+      UUID aeonIntegrationUuid = taskParams().aeonIntegrationUuid;
 
       if (taskParams().paCollectorUuid != null) {
         collector =
@@ -92,24 +98,31 @@ public class RegisterUniverseWithPaCollector extends UniverseTaskBase {
                 confGetter.getConfForScope(
                     customer, CustomerConfKeys.paAutoRegistrationAdvancedObservability));
         paEndpointUuid = null;
+        aeonIntegrationUuid = null;
       }
 
       log.info(
-          "Registering universe {} with PA Collector {} (mode={}, paEndpointUuid={})",
+          "Registering universe {} with PA Collector {} (mode={}, paEndpointUuid={},"
+              + " aeonIntegrationUuid={})",
           universe.getUniverseUUID(),
           collector.getUuid(),
           mode,
-          paEndpointUuid);
+          paEndpointUuid,
+          aeonIntegrationUuid);
 
+      // The collector knows both kinds of destination as an export config, keyed by its uuid.
+      UUID destination = paEndpointUuid != null ? paEndpointUuid : aeonIntegrationUuid;
       List<UUID> exportConfigIds =
-          paEndpointUuid == null ? null : Collections.singletonList(paEndpointUuid);
+          destination == null ? null : Collections.singletonList(destination);
       perfAdvisorService.putUniverse(collector, universe, mode, exportConfigIds);
       UUID endpointUuidToStore = mode.requiresExportConfig() ? paEndpointUuid : null;
+      UUID integrationUuidToStore = mode.requiresExportConfig() ? aeonIntegrationUuid : null;
       Universe.saveDetails(
           taskParams().getUniverseUUID(),
           u -> {
             u.getUniverseDetails().setPaCollectorUuid(collector.getUuid());
             u.getUniverseDetails().setPaEndpointUuid(endpointUuidToStore);
+            u.getUniverseDetails().setAeonIntegrationUuid(integrationUuidToStore);
           });
 
       log.info("Successfully registered universe {} with PA Collector", universe.getUniverseUUID());

@@ -21,15 +21,26 @@ KIWI_API static inline void yb_kiwi_set_fe_arg(kiwi_fe_arg_t *arg, char *name,
 	arg->len = len;
 }
 
+/*
+ * YB: Size of the startup message body, everything after the length field, that
+ * kiwi_fe_write_startup_message() builds for argv. Postgres compares this to
+ * MAX_STARTUP_PACKET_LENGTH.
+ */
+KIWI_API static inline size_t
+yb_kiwi_fe_startup_message_body_size(int argc, kiwi_fe_arg_t *argv)
+{
+	size_t size = sizeof(uint32_t) + /* version */
+		      sizeof(uint8_t); /* last '\0' */
+	for (int i = 0; i < argc; i++)
+		size += argv[i].len;
+	return size;
+}
+
 KIWI_API static inline machine_msg_t *
 kiwi_fe_write_startup_message(machine_msg_t *msg, int argc, kiwi_fe_arg_t *argv)
 {
 	int size = sizeof(uint32_t) + /* len */
-		   sizeof(uint32_t) + /* version */
-		   sizeof(uint8_t); /* last '\0' */
-	int i = 0;
-	for (; i < argc; i++)
-		size += argv[i].len;
+		   yb_kiwi_fe_startup_message_body_size(argc, argv);
 	int offset = 0;
 	if (msg)
 		offset = machine_msg_size(msg);
@@ -43,7 +54,7 @@ kiwi_fe_write_startup_message(machine_msg_t *msg, int argc, kiwi_fe_arg_t *argv)
 	/* version */
 	kiwi_write32(&pos, 196608);
 	/* arguments */
-	for (i = 0; i < argc; i++)
+	for (int i = 0; i < argc; i++)
 		kiwi_write(&pos, argv[i].name, argv[i].len);
 	/* eof */
 	kiwi_write8(&pos, 0);
@@ -434,11 +445,11 @@ kiwi_fe_write_set_client_id(machine_msg_t *msg, int arg)
 }
 
 /*
- * Write a packet to set or reset custom GUC defaults
+ * YB: Write a GUC state ('G') or reset GUC defaults ('g') packet
  */
 KIWI_API static inline machine_msg_t *
-yb_kiwi_fe_write_guc_defaults(machine_msg_t *msg, char *data, int data_len,
-			      kiwi_fe_type_t type)
+yb_kiwi_fe_write_guc_packet(machine_msg_t *msg, char *data, int data_len,
+			    kiwi_fe_type_t type)
 {
 	int size = sizeof(kiwi_header_t) + data_len;
 	int offset = 0;

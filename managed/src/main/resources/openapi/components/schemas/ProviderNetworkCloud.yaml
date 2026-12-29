@@ -1,0 +1,16 @@
+title: ProviderNetworkCloud
+description: |
+  ProviderNetworkCloud
+
+  Cloud of a provider network: AWS, GCP or Azure. Part of ProviderNetworkSpec.
+type: string
+enum:
+  - AWS
+  - GCP
+  - AZU
+x-enum-varnames:
+  - ProviderNetworkCloudAws
+  - ProviderNetworkCloudGcp
+  - ProviderNetworkCloudAzu
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview
