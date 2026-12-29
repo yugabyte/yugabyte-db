@@ -265,7 +265,7 @@ STORAGE_READ_TIMEOUT_SEC = 120
 STORAGE_NOT_FOUND_MESSAGES = ('matched no objects', 'not found: 404', '(404)', '(NoSuchKey)')
 
 # How many times Spark gets to run a task whose worker cannot set up or run a build that is checked
-# there (TestConfig.check_build_runs) before the task gives up on its test and reports it as not
+# there (TestConfig.check_build_runs) before the task gives up on its tests and reports them as not
 # run. Each retry is a chance of another worker. Has to stay below spark.task.maxFailures (4 by
 # default), at which Spark fails the whole job.
 UNRUNNABLE_BUILD_MAX_TASK_ATTEMPTS = 3
@@ -923,6 +923,16 @@ def check_build_runs_here(conf: yb_dist_tests.TestConfig) -> None:
         timeout=BUILD_CHECK_TIMEOUT_SEC * 2)
 
 
+class BuildUnrunnable(Exception):
+    """A worker could not set up or run the build of its task, on the last attempt that it gets."""
+    def __init__(self, cause: Exception) -> None:
+        super().__init__(str(cause))
+        # Only a command that ran has an exit code: 1 stands for all else. A negative one is the
+        # signal that ended it, which a shell shows as 128 + signal.
+        exit_code = getattr(cause, 'returncode', None) or 1
+        self.exit_code = 128 - exit_code if exit_code < 0 else exit_code
+
+
 # This is executed on a Spark executor.
 def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: Any,
                       rerun: bool,
@@ -950,23 +960,7 @@ def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: A
             setup_times.build_check_sec = time.time() - check_start_sec
     except Exception as e:
         if conf.check_build_runs and attempt + 1 >= UNRUNNABLE_BUILD_MAX_TASK_ATTEMPTS:
-            logging.exception(
-                f"{job_log_prefix}Could not set up or run the build in {conf.build_root} on "
-                f"{socket.gethostname()}, not running {test_descriptor_str}")
-            # Only a command that ran has an exit code: 1 stands for all else. A negative one is the
-            # signal that ended it, which a shell shows as 128 + signal.
-            exit_code = getattr(e, 'returncode', None) or 1
-            test_results.add(yb_dist_tests.TestResult(
-                exit_code=128 - exit_code if exit_code < 0 else exit_code,
-                test_descriptor=yb_dist_tests.TestDescriptor(test_descriptor_str),
-                elapsed_time_sec=0.0,
-                failed_without_output=False,
-                artifact_paths=None,
-                artifact_copy_result=None,
-                spark_error_copy_result=None,
-                build_unrunnable=True,
-                worker_host=socket.gethostname()))
-            return
+            raise BuildUnrunnable(e) from e
         build_host = os.environ.get('YB_BUILD_HOST', None)
         if build_host:
             copy_spark_stderr(conf, test_descriptor_str, '', build_host)
@@ -1186,10 +1180,32 @@ def run_spark_task(test_descriptor_strs: List[str], fail_count: Any, test_result
     attempts that had already finished are dropped with it: those tests run and report once more.
     What a test did before the loss is still in CSI, and a test that had failed stays a failed one
     (TestResult.failed_in_earlier_task_attempt).
+
+    Once the build turns out not to run here (TestConfig.check_build_runs), the tests left are
+    reported as not run, all at once: each would only repeat the same setup, which can take as long
+    as THIRDPARTY_INSTALL_TIMEOUT_SEC.
     """
-    for test_descriptor_str in test_descriptor_strs:
-        parallel_run_test(test_descriptor_str, fail_count, test_results, rerun, conf, env_vars,
-                          job_log_prefix)
+    for i, test_descriptor_str in enumerate(test_descriptor_strs):
+        try:
+            parallel_run_test(test_descriptor_str, fail_count, test_results, rerun, conf, env_vars,
+                              job_log_prefix)
+        except BuildUnrunnable as unrunnable:
+            not_run = test_descriptor_strs[i:]
+            logging.exception(
+                f"{job_log_prefix}Could not set up or run the build in {conf.build_root} on "
+                f"{socket.gethostname()}, not running: {', '.join(not_run)}")
+            for not_run_descriptor_str in not_run:
+                test_results.add(yb_dist_tests.TestResult(
+                    exit_code=unrunnable.exit_code,
+                    test_descriptor=yb_dist_tests.TestDescriptor(not_run_descriptor_str),
+                    elapsed_time_sec=0.0,
+                    failed_without_output=False,
+                    artifact_paths=None,
+                    artifact_copy_result=None,
+                    spark_error_copy_result=None,
+                    build_unrunnable=True,
+                    worker_host=socket.gethostname()))
+            return
 
 
 def get_bash_shebang() -> str:

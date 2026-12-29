@@ -3231,8 +3231,8 @@ class ResultsAccumulator:
         self.results.append(result)
 
 
-def run_test_on_a_worker(monkeypatch: pytest.MonkeyPatch, conf: Any,
-                         attempt: int) -> List[yb_dist_tests.TestResult]:
+def run_task_on_a_worker(monkeypatch: pytest.MonkeyPatch, conf: Any, attempt: int,
+                         tests: List[str]) -> List[yb_dist_tests.TestResult]:
     class FakeTaskContext:
         @staticmethod
         def get() -> Any:
@@ -3250,9 +3250,14 @@ def run_test_on_a_worker(monkeypatch: pytest.MonkeyPatch, conf: Any,
     monkeypatch.setenv('YB_BUILD_HOST', 'a-build-host')
     test_results = ResultsAccumulator()
     fail_count = ResultsAccumulator()
-    rts.parallel_run_test('tests-x/a-test:::A.B', fail_count, test_results, False, conf, {}, '')
+    rts.run_spark_task(tests, fail_count, test_results, False, conf, {}, '')
     assert fail_count.results == []
     return test_results.results
+
+
+def run_test_on_a_worker(monkeypatch: pytest.MonkeyPatch, conf: Any,
+                         attempt: int) -> List[yb_dist_tests.TestResult]:
+    return run_task_on_a_worker(monkeypatch, conf, attempt, ['tests-x/a-test:::A.B'])
 
 
 @pytest.mark.parametrize('failing_step', ['initialize_remote_task', 'check_build_runs_here'])
@@ -3300,6 +3305,28 @@ def test_a_test_is_dropped_once_its_build_did_not_run_on_enough_workers(
     monkeypatch.setattr(rts, 'initialize_remote_task', fail)
     with pytest.raises(type(error)):
         run_test_on_a_worker(monkeypatch, conf, rts.UNRUNNABLE_BUILD_MAX_TASK_ATTEMPTS - 1)
+
+
+def test_a_packed_task_gives_up_on_a_build_once(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """A stuck thirdparty install takes minutes, and a task can hold dozens of tests."""
+    conf = make_archive_conf(tmp_path, 'a' * 64)
+    conf.check_build_runs = True
+    checks: List[Any] = []
+
+    def check(conf: Any) -> None:
+        checks.append(conf)
+        raise subprocess.TimeoutExpired('find_or_download_thirdparty.sh', 600)
+
+    monkeypatch.setattr(
+        rts, 'initialize_remote_task', lambda conf, env_vars: yb_dist_tests.WorkerSetupTimes())
+    monkeypatch.setattr(rts, 'check_build_runs_here', check)
+    tests = ['tests-x/a-test:::A.%s' % name for name in 'BCD']
+    results = run_task_on_a_worker(
+        monkeypatch, conf, rts.UNRUNNABLE_BUILD_MAX_TASK_ATTEMPTS - 1, tests)
+    assert len(checks) == 1
+    assert [result.test_descriptor.descriptor_str for result in results] == tests
+    assert all(result.build_unrunnable and result.exit_code == 1 for result in results)
 
 
 def test_the_time_of_the_build_check_is_part_of_the_setup(
