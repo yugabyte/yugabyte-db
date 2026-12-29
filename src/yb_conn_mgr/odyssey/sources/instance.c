@@ -21,6 +21,8 @@
 
 #include <ysql_conn_mgr_stats.h>
 
+#include "sources/yb_host_platform.h"
+
 void od_instance_init(od_instance_t *instance)
 {
 	od_pid_init(&instance->pid);
@@ -247,9 +249,15 @@ int od_instance_main(od_instance_t *instance, int argc, char **argv)
 		}
 	}
 
-
+	char *yb_password = yb_host_server_password();
+	if (yb_password == NULL) {
+		od_error(&instance->logger, "config", NULL, NULL,
+			 "the host platform returned no server password, refusing to start");
+		goto error;
+	}
 	yb_read_conf_from_env_var(&router.rules, &instance->config,
-				 &instance->logger);
+				 &instance->logger, yb_password);
+	free(yb_password);
 
 #ifdef PROM_FOUND
 	rc = od_prom_metrics_init(cron.metrics);

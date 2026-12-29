@@ -11,6 +11,12 @@
 
 #include <stddef.h>
 
+/* No default can be right for every host, so each one has to choose. */
+char *yb_host_server_password(void)
+{
+	return NULL;
+}
+
 char *yb_host_heap_profile(void)
 {
 	return NULL;
