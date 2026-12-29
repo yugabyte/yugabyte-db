@@ -11,7 +11,12 @@
 // under the License.
 
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -23,6 +28,7 @@
 #include "ybgate/ybgate_api.h"
 #include "ybgate/ybgate_status.h"
 #include "ybgate/ybgate_api-test.h"
+#include "yb/util/countdown_latch.h"
 #include "yb/util/test_thread_holder.h"
 #include "yb/util/test_util.h"
 #include "yb/util/yb_pg_errcodes.h"
@@ -528,6 +534,111 @@ void ExpectError(YbgStatus status, const char* message) {
   YbgStatusDestroy(status);
 }
 
+// A varlena with a 4-byte header, which holds the total length shifted left by 2, then the data.
+std::string Varlena(const std::string& data) {
+  const auto header = static_cast<uint32_t>((4 + data.size()) << 2);
+  std::string bytes(4, '\0');
+  memcpy(bytes.data(), &header, sizeof(header));
+  return bytes + data;
+}
+
+// The same varlena in memory that is aligned as Postgres expects.
+std::vector<uint64_t> AlignedVarlena(const std::string& data) {
+  const std::string bytes = Varlena(data);
+  std::vector<uint64_t> words((bytes.size() + 7) / 8);
+  memcpy(words.data(), bytes.data(), bytes.size());
+  return words;
+}
+
+// A text constant with the C collation (950).
+std::string TextConst(const std::string& value) {
+  const std::string bytes = Varlena(value);
+  std::string list;
+  for (unsigned char c : bytes) {
+    list += std::to_string(c) + " ";
+  }
+  return "{CONST :consttype 25 :consttypmod -1 :constcollid 950 :constlen -1 :constbyval false "
+         ":constisnull false :location -1 :constvalue " + std::to_string(bytes.size()) + " [ " +
+         list + "]}";
+}
+
+// A reference to column attno of a type and collation.
+std::string TypedVar(int attno, int typid, int collid) {
+  return "{VAR :varno 1 :varattno " + std::to_string(attno) + " :vartype " +
+         std::to_string(typid) + " :vartypmod -1 :varcollid " + std::to_string(collid) +
+         " :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 1 :varattnosyn " +
+         std::to_string(attno) + " :location -1}";
+}
+
+// An operator with two arguments.
+std::string Op(int opno, int funcid, int resulttype, int inputcollid, const std::string& left,
+               const std::string& right) {
+  return "{OPEXPR :opno " + std::to_string(opno) + " :opfuncid " + std::to_string(funcid) +
+         " :opresulttype " + std::to_string(resulttype) + " :opretset false :opcollid 0 "
+         ":inputcollid " + std::to_string(inputcollid) + " :args (" + left + " " + right +
+         ") :location -1}";
+}
+
+std::string Int4Gt(const std::string& l, const std::string& r) { return Op(521, 147, 16, 0, l, r); }
+std::string Int4Lt(const std::string& l, const std::string& r) { return Op(97, 66, 16, 0, l, r); }
+std::string Int4Plus(const std::string& l, const std::string& r) {
+  return Op(551, 177, 23, 0, l, r);
+}
+std::string Int4Minus(const std::string& l, const std::string& r) {
+  return Op(555, 181, 23, 0, l, r);
+}
+// text = text with texteq (67) and the C collation.
+std::string TextEq(const std::string& l, const std::string& r) {
+  return Op(98, 67, 16, 950, l, r);
+}
+
+// A function call with one argument that returns int4.
+std::string Int4Func(int funcid, int inputcollid, const std::string& arg) {
+  return "{FUNCEXPR :funcid " + std::to_string(funcid) + " :funcresulttype 23 :funcretset false "
+         ":funcvariadic false :funcformat 0 :funccollid 0 :inputcollid " +
+         std::to_string(inputcollid) + " :args (" + arg + ") :location -1}";
+}
+
+// AND, OR or NOT.
+std::string Bool(const std::string& op, const std::vector<std::string>& args) {
+  std::string list;
+  for (const auto& arg : args) {
+    list += arg + " ";
+  }
+  return "{BOOLEXPR :boolop " + op + " :args (" + list + ") :location -1}";
+}
+
+// CASE WHEN cond THEN then ELSE otherwise END, of type int4.
+std::string Int4Case(const std::string& cond, const std::string& then,
+                     const std::string& otherwise) {
+  return "{CASEEXPR :casetype 23 :casecollid 0 :arg <> :args ({CASEWHEN :expr " + cond +
+         " :result " + then + " :location -1}) :defresult " + otherwise + " :location -1}";
+}
+
+// arg IS NULL, or arg IS NOT NULL.
+std::string NullTest(const std::string& arg, bool is_null) {
+  return "{NULLTEST :arg " + arg + " :nulltesttype " + (is_null ? "0" : "1") +
+         " :argisrow false :location -1}";
+}
+
+// A cast that needs no conversion, such as varchar to text.
+std::string Relabel(const std::string& arg, int resulttype, int resultcollid) {
+  return "{RELABELTYPE :arg " + arg + " :resulttype " + std::to_string(resulttype) +
+         " :resulttypmod -1 :resultcollid " + std::to_string(resultcollid) +
+         " :relabelformat 2 :location -1}";
+}
+
+// arg IN (values), or arg NOT IN (values). A hashed list names hashint4 (450), and NOT IN also
+// names int4eq (65) as the negated function.
+std::string Int4InList(const std::string& arg, const std::vector<int32_t>& values, bool hashed,
+                       bool negated) {
+  return std::string("{SCALARARRAYOPEXPR :opno ") +
+         (negated ? "518 :opfuncid 144" : "96 :opfuncid 65") +
+         " :hashfuncid " + (hashed ? "450" : "0") + " :negfuncid " +
+         (hashed && negated ? "65" : "0") + " :useOr " + (negated ? "false" : "true") +
+         " :inputcollid 0 :args (" + arg + " " + Int4ArrayConst(values) + ") :location -1}";
+}
+
 } // namespace
 
 // A clause reads column 2, and no clause reads column 1. The test checks the values written into
@@ -591,33 +702,153 @@ TEST_F(YbGateTest, CompiledQualEvaluatesClausesInOrder) {
   ExpectError(qual.Eval(&match), "division by zero");
 }
 
-// DocDB threads compile and evaluate at the same time.
+// DocDB threads compile and evaluate at the same time. The threads start together, so when this
+// test runs alone they also race on the first compile in the process. Each thread runs several
+// requests. A request compiles one qual for each clause below, evaluates them all on the same
+// rows, and then fails with a division by zero. The clauses cover every node type that
+// YbNotCompilableWalker accepts. Add a clause here when it accepts a new node type, and run this
+// test with TSAN.
 TEST_F(YbGateTest, CompiledQualManyThreads) {
+  YbgStatus init_status = YbgInit(nullptr);
+  ASSERT_FALSE(YbgStatusIsError(init_status)) << YbgStatusGetMessage(init_status);
+  YbgStatusDestroy(init_status);
+
+  // Column 1 is text, column 2 is int4, and column 3 is varchar. Columns 1 and 3 hold the same
+  // value, with the C collation.
+  const std::vector<uint32_t> typids = {25, 23, 1043};
+  const std::string t = TypedVar(1, 25, 950);
+  const std::string v = Int4Var(2);
+  const std::string vc = TypedVar(3, 1043, 950);
+  struct Row {
+    std::optional<int32_t> v;
+    std::optional<std::string> t;
+  };
+  struct Clause {
+    std::string expr;
+    std::function<bool(const Row&)> match;
+  };
+  const std::vector<int32_t> one_to_ten = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  const std::vector<Clause> clauses = {
+      {Int4Gt(Int4Plus(v, Int4Const(1)), Int4Const(0)),
+       [](const Row& r) { return r.v && *r.v + 1 > 0; }},
+      // abs(v) > 5, with abs(int4) (1397).
+      {Int4Gt(Int4Func(1397, 0, v), Int4Const(5)),
+       [](const Row& r) { return r.v && std::abs(*r.v) > 5; }},
+      {TextEq(t, TextConst("abc")), [](const Row& r) { return r.t && *r.t == "abc"; }},
+      // length(t) > 3, with length(text) (1317).
+      {Int4Gt(Int4Func(1317, 950, t), Int4Const(3)),
+       [](const Row& r) { return r.t && r.t->size() > 3; }},
+      {TextEq(Relabel(vc, 25, 950), TextConst("abc")),
+       [](const Row& r) { return r.t && *r.t == "abc"; }},
+      {Int4Gt(Int4Case(Int4Gt(v, Int4Const(0)), v, Int4Minus(Int4Const(0), v)), Int4Const(5)),
+       [](const Row& r) { return r.v && std::abs(*r.v) > 5; }},
+      {NullTest(v, true), [](const Row& r) { return !r.v; }},
+      // t IS NOT NULL AND (v < 0 OR NOT v > 10).
+      {Bool("and", {NullTest(t, false),
+                    Bool("or", {Int4Lt(v, Int4Const(0)),
+                                Bool("not", {Int4Gt(v, Int4Const(10))})})}),
+       [](const Row& r) { return r.t && r.v && *r.v <= 10; }},
+      {Int4InList(v, one_to_ten, true, false),
+       [](const Row& r) { return r.v && *r.v >= 1 && *r.v <= 10; }},
+      {Int4InList(v, one_to_ten, true, true),
+       [](const Row& r) { return r.v && (*r.v < 1 || *r.v > 10); }},
+      {Int4InList(v, {1, 2, 3}, false, false),
+       [](const Row& r) { return r.v && *r.v >= 1 && *r.v <= 3; }},
+  };
+  const std::vector<std::string> texts = {"abc", "abd", "", "abcd", "xyzzy"};
+
   constexpr int kThreads = 8;
-  constexpr int kRows = 1000;
+  constexpr int kRequests = 10;
+  constexpr int kRows = 100;
   std::atomic<int> failures{0};
+  // Rows on which each clause is true, to check that every clause is both true and false on some
+  // rows.
+  std::vector<std::atomic<int>> matches(clauses.size());
+  std::atomic<int> divisions{0};
+  std::mutex mutex;
+  std::string first_failure;
+  auto fail = [&](const std::string& message) {
+    if (failures++ == 0) {
+      std::lock_guard lock(mutex);
+      first_failure = message;
+    }
+  };
+  yb::CountDownLatch start(kThreads);
   yb::TestThreadHolder threads;
-  for (int t = 0; t < kThreads; ++t) {
-    threads.AddThreadFunctor([&failures] {
-      CompiledQual qual({PlusGreaterThanZero(Int4Var(2), Int4Const(1))}, {0, 23});
-      if (!qual.Prepare()) {
-        ++failures;
-        return;
-      }
-      for (int i = 0; i < kRows; ++i) {
-        qual.values()[1] = static_cast<uint64_t>(i - kRows / 2);
-        qual.nulls()[1] = false;
-        bool match = false;
-        YbgStatus status = qual.Eval(&match);
-        if (YbgStatusIsError(status) || match != (i - kRows / 2 + 1 > 0)) {
-          ++failures;
+  for (int thread = 0; thread < kThreads; ++thread) {
+    threads.AddThreadFunctor([&, thread] {
+      start.CountDown();
+      start.Wait();
+      for (int request = 0; request < kRequests; ++request) {
+        std::vector<std::unique_ptr<CompiledQual>> quals;
+        for (const auto& clause : clauses) {
+          quals.push_back(std::make_unique<CompiledQual>(std::vector{clause.expr}, typids));
+          auto prepared = quals.back()->Prepare();
+          if (!prepared) {
+            fail(clause.expr + ": " + prepared.message());
+            return;
+          }
+        }
+        auto set_row = [](CompiledQual& qual, const Row& row, const std::vector<uint64_t>& text) {
+          qual.values()[0] = reinterpret_cast<uint64_t>(text.data());
+          qual.nulls()[0] = !row.t;
+          qual.values()[1] = static_cast<uint64_t>(row.v.value_or(0));
+          qual.nulls()[1] = !row.v;
+          qual.values()[2] = reinterpret_cast<uint64_t>(text.data());
+          qual.nulls()[2] = !row.t;
+        };
+        for (int i = 0; i < kRows; ++i) {
+          const int n = thread * 1000 + request * kRows + i;
+          Row row;
+          if (n % 11 != 0) {
+            row.v = n % 31 - 15;
+          }
+          if (n % 13 != 0) {
+            row.t = texts[n % texts.size()];
+          }
+          const auto text = AlignedVarlena(row.t.value_or(""));
+          for (size_t c = 0; c < clauses.size(); ++c) {
+            set_row(*quals[c], row, text);
+            bool match = false;
+            YbgStatus status = quals[c]->Eval(&match);
+            if (YbgStatusIsError(status)) {
+              fail(clauses[c].expr + ": " + YbgStatusGetMessage(status));
+            } else if (match != clauses[c].match(row)) {
+              fail(clauses[c].expr + ": wrong result for row " + std::to_string(n));
+            } else if (match) {
+              ++matches[c];
+            }
+            YbgStatusDestroy(status);
+          }
+        }
+
+        CompiledQual divide({Int4Gt(Divide(Int4Const(100), v), Int4Const(0))}, typids);
+        auto prepared = divide.Prepare();
+        if (!prepared) {
+          fail(std::string("division: ") + prepared.message());
+          return;
+        }
+        const auto text = AlignedVarlena("");
+        set_row(divide, Row{0, std::nullopt}, text);
+        bool match = true;
+        YbgStatus status = divide.Eval(&match);
+        if (!YbgStatusIsError(status) ||
+            strcmp(YbgStatusGetMessage(status), "division by zero") != 0) {
+          fail("division: no division by zero error");
+        } else {
+          ++divisions;
         }
         YbgStatusDestroy(status);
       }
     });
   }
   threads.JoinAll();
-  ASSERT_EQ(failures, 0);
+  ASSERT_EQ(failures, 0) << first_failure;
+  ASSERT_EQ(divisions, kThreads * kRequests);
+  for (size_t c = 0; c < clauses.size(); ++c) {
+    EXPECT_GT(matches[c], 0) << clauses[c].expr;
+    EXPECT_LT(matches[c], kThreads * kRequests * kRows) << clauses[c].expr;
+  }
 }
 
 // The interpreter evaluates every argument of a strict function before it checks for NULL, as
@@ -736,4 +967,29 @@ TEST_F(YbGateTest, CompiledQualRejectsUserHashFunction) {
   ASSERT_FALSE(YbgStatusIsError(status)) << YbgStatusGetMessage(status);
   YbgStatusDestroy(status);
   ASSERT_FALSE(qual.compiled());
+}
+
+// The type cache needs the catalog, and its first use creates shared hash tables without a lock.
+// YSQL does not push down a function that uses it today. If one ever is, DocDB threads must fail
+// cleanly instead of racing on those tables. array_eq (744) looks up the element type there.
+TEST_F(YbGateTest, CompiledQualTypeCacheFails) {
+  // '{1,2}'::int4[] = '{1,2}'::int4[], with = (1070).
+  CompiledQual qual(
+      {"{OPEXPR :opno 1070 :opfuncid 744 :opresulttype 16 :opretset false :opcollid 0 "
+       ":inputcollid 0 :args (" + Int4ArrayConst({1, 2}) + " " + Int4ArrayConst({1, 2}) +
+       ") :location -1}"},
+      {23});
+  ASSERT_TRUE(qual.Prepare());
+  bool match = false;
+  ExpectError(qual.Eval(&match), "type cache lookup is not allowed in multithread mode");
+}
+
+// A collation other than the default, C and POSIX needs the catalog, and the collation cache has
+// no lock. YSQL does not push down such a comparison today. If one ever is, DocDB threads must
+// fail cleanly.
+TEST_F(YbGateTest, CompiledQualCollationCacheFails) {
+  CompiledQual qual({Op(98, 67, 16, 12345, TextConst("abc"), TextConst("abc"))}, {23});
+  ASSERT_TRUE(qual.Prepare());
+  bool match = false;
+  ExpectError(qual.Eval(&match), "collation lookup is not allowed in multithread mode");
 }

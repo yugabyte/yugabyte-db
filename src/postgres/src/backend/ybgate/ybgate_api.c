@@ -584,36 +584,60 @@ typedef struct YbCompileContext
 	const uint32_t *typids;
 } YbCompileContext;
 
+/* True once YbInitCompiledExprs has succeeded. Read only after pthread_once. */
+static bool compiled_exprs_ready = false;
+
 /*
  * Prepares the process for compiling, once, before the first compile.
- * ExecInitExpr checks that the current user may run each function. A DocDB
- * thread has no catalog cache to look up a user, but the bootstrap superuser
- * passes these checks without it. The interpreter also fills a shared table,
- * without a lock, the first time it prepares an expression. Compiling a
- * constant here fills it.
+ * ExecInitQual checks that the current user may run each function. DocDB has
+ * no user, and no catalog cache to look one up. The bootstrap superuser is the
+ * one user that passes this check without the catalog. DocDB compiles as that
+ * user. The setting is for the whole process. The interpreter also fills a
+ * shared table, without a lock, the first time it prepares an expression.
+ * Compiling a constant here fills it.
+ *
+ * It runs under pthread_once, which an error must not jump out of. So it
+ * catches any error, such as out of memory. Then compiled_exprs_ready stays
+ * false, and every request uses evalExpr.
  */
 static void
 YbInitCompiledExprs(void)
 {
-	MemoryContext memctx;
-	MemoryContext oldctx;
+	MemoryContext oldctx = GetThreadLocalCurrentMemoryContext();
+	volatile MemoryContext memctx = NULL;
 
-	memctx = CreateThreadLocalCurrentMemoryContext(NULL, "ybgate init");
-	oldctx = SetThreadLocalCurrentMemoryContext(memctx);
-
-	SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, 0);
-	(void) ExecInitExpr((Expr *) makeBoolConst(true, false), NULL);
+	PG_TRY();
+	{
+		memctx = CreateThreadLocalCurrentMemoryContext(NULL, "ybgate init");
+		SetThreadLocalCurrentMemoryContext(memctx);
+		SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, 0);
+		(void) ExecInitExpr((Expr *) makeBoolConst(true, false), NULL);
+		compiled_exprs_ready = true;
+	}
+	PG_CATCH();
+	{
+		/*
+		 * PG_END_TRY drops the error, which is already logged. An elog here
+		 * could jump out of pthread_once.
+		 */
+		YBC_LOG_WARNING("Could not prepare to compile pushed-down expressions. "
+						"DocDB evaluates them with the tree walk.");
+	}
+	PG_END_TRY();
 
 	SetThreadLocalCurrentMemoryContext(oldctx);
-	MemoryContextDelete(memctx);
+	if (memctx != NULL)
+		MemoryContextDelete(memctx);
 }
 
 /*
- * Returns true at the first node that YbgCompileQual must not compile. It
- * accepts a subset of the nodes that evalExpr evaluates, and column references
- * to the scan row only. ExecInitExpr accepts any node, but some nodes read
- * state that a DocDB thread does not have, such as the outer row of a join or
- * executor parameters.
+ * Returns true at the first node that YbgCompileQual must not compile. The
+ * request then evaluates all its clauses with evalExpr instead.
+ *
+ * ExecInitQual can compile any node. Some nodes need state that a DocDB thread
+ * does not have, such as the catalog or the outer row of a join. This walker
+ * accepts only the node types that work without that state. evalExpr also
+ * evaluates each of them. A column reference must read the scan row.
  */
 static bool
 YbNotCompilableWalker(Node *node, void *context)
@@ -649,7 +673,7 @@ YbNotCompilableWalker(Node *node, void *context)
 		case T_CaseExpr:
 			/*
 			 * YSQL does not push down CASE x WHEN ..., and the tree walk
-			 * reports it. ExecInitExpr needs the ELSE result, which the
+			 * reports it. ExecInitQual needs the ELSE result, which the
 			 * parser always adds.
 			 */
 			if (((CaseExpr *) node)->arg != NULL ||
@@ -770,9 +794,11 @@ YbgCompileQual(YbgPreparedExpr *exprs, int nexprs, int32_t natts,
 
 	static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 	YbCompileContext row = {natts, typids};
-	bool		compilable = true;
+	bool		compilable;
 
 	*qual = NULL;
+	pthread_once(&init_once, YbInitCompiledExprs);
+	compilable = compiled_exprs_ready;
 	for (int i = 0; i < nexprs && compilable; i++)
 		compilable = !YbNotCompilableWalker((Node *) exprs[i], &row);
 
@@ -781,7 +807,6 @@ YbgCompileQual(YbgPreparedExpr *exprs, int nexprs, int32_t natts,
 		YbgCompiledQual result = palloc0(sizeof(struct YbgCompiledQualData));
 		List	   *clauses = NIL;
 
-		pthread_once(&init_once, YbInitCompiledExprs);
 		for (int i = 0; i < nexprs; i++)
 			clauses = lappend(clauses, exprs[i]);
 

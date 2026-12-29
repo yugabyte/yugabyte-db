@@ -202,9 +202,10 @@ typedef struct YbgCompiledQualData *YbgCompiledQual;
 /*
  * Compiles the clauses for rows of natts attributes. typids[i] is the type of
  * attribute i + 1, or 0 if no clause reads it. *qual is NULL if a clause has a
- * node that the compiled path does not take. The caller then evaluates the
- * clauses with YbgEvalExpr. Otherwise *values and *nulls are the row that the
- * caller fills, and values such as text are converted into *row_memory.
+ * node that the compiled path does not take, or if the process could not
+ * prepare to compile. The caller then evaluates the clauses with YbgEvalExpr.
+ * Otherwise *values and *nulls are the row that the caller fills, and values
+ * such as text are converted into *row_memory.
  * Everything is allocated in the current memory context, which must live as
  * long as the qual is used.
  */
