@@ -34,8 +34,11 @@ const (
 // start with a dot are free for a caller's staging dirs.
 var versionRegex = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._+-]{0,127}$`)
 
-// ErrPkgNotSymlink means pkg exists but is not a symlink, for example a flat install.
+// ErrPkgNotSymlink means pkg exists but is not a symlink.
 var ErrPkgNotSymlink = errors.New("pkg is not a symlink")
+
+// errNoActiveVersion means there is no pkg. A flat install has none, so Prune refuses to run.
+var errNoActiveVersion = errors.New("no active version")
 
 // Layout is the versioned layout under one root, such as <yb_home>/otel-collector. It has no
 // lock: callers must serialize all operations per binary (PLAT-23543).
@@ -131,7 +134,8 @@ func (l *Layout) Activate(ctx context.Context, version string) (err error) {
 	if !info.IsDir() {
 		return fmt.Errorf("version %s is not staged: %s is not a dir", version, dir)
 	}
-	// ActiveVersion fails on a flat install or a link outside the releases dir.
+	// ActiveVersion fails on a pkg that is not a symlink or points outside the releases dir. A
+	// flat install has no pkg, so the caller must migrate it before the first Activate.
 	active, err := l.ActiveVersion()
 	if err != nil {
 		return err
@@ -142,16 +146,17 @@ func (l *Layout) Activate(ctx context.Context, version string) (err error) {
 	if active != "" {
 		// An unreadable prev protects nothing, so there is nothing to put back.
 		oldPrev, prevErr := l.PreviousVersion()
-		if err := l.swapLink(ctx, prevLinkName, active); err != nil {
-			return err
-		}
+		// Set before the swap: a cancelled ctx can fail it after mv already moved prev.
 		defer func() {
 			if err != nil && prevErr == nil {
 				l.restorePrev(ctx, oldPrev)
 			}
 		}()
+		if err := swapLinkFn(ctx, l, prevLinkName, active); err != nil {
+			return err
+		}
 	}
-	if err := swapPkg(ctx, l, version); err != nil {
+	if err := swapLinkFn(ctx, l, pkgLinkName, version); err != nil {
 		// A cancelled ctx can kill the shell after mv renamed pkg. Then the swap is done, and
 		// prev must keep the old version.
 		if now, readErr := l.ActiveVersion(); readErr == nil && now == version {
@@ -164,9 +169,9 @@ func (l *Layout) Activate(ctx context.Context, version string) (err error) {
 	return nil
 }
 
-// swapPkg is a var so that a test can fail it after the swap, as a cancelled ctx can.
-var swapPkg = func(ctx context.Context, l *Layout, version string) error {
-	return l.swapLink(ctx, pkgLinkName, version)
+// swapLinkFn is a var so that a test can fail a swap after it is done, as a cancelled ctx can.
+var swapLinkFn = func(ctx context.Context, l *Layout, name, version string) error {
+	return l.swapLink(ctx, name, version)
 }
 
 // restorePrev points prev back at version, or removes it if version is "", after a failed
@@ -208,9 +213,7 @@ func (l *Layout) Prune(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := l.removeLeftovers(ctx); err != nil {
-		return nil, err
-	}
+	l.removeLeftovers(ctx)
 	versions, err := l.releases()
 	if err != nil {
 		return nil, err
@@ -221,15 +224,19 @@ func (l *Layout) Prune(ctx context.Context) ([]string, error) {
 		if protected[v] {
 			continue
 		}
-		// Runs as the user; rm -r removes a symlink inside the dir, not what it points at.
 		desc := fmt.Sprintf("prune-%s-%s", filepath.Base(l.root), v)
-		// removeLeftovers already removed any old dir at the trash path, which mv -T needs.
-		cmd := `mv -fT -- "$YB_RELEASE_DIR" "$YB_TRASH" && rm -rf -- "$YB_TRASH"`
-		env := []string{
-			"YB_RELEASE_DIR=" + filepath.Join(releasesDir, v),
-			"YB_TRASH=" + filepath.Join(releasesDir, removingPrefix+v),
+		trash := filepath.Join(releasesDir, removingPrefix+v)
+		// mv -T needs a free trash path. A leftover there that removeLeftovers could not delete
+		// skips only this version.
+		if _, err := os.Lstat(trash); err == nil {
+			util.FileLogger().Warnf(ctx, "Not pruning %s: %s still exists", v, trash)
+			continue
 		}
-		if err := l.run(ctx, desc, cmd, env); err != nil {
+		env := []string{"YB_RELEASE_DIR=" + filepath.Join(releasesDir, v), "YB_TRASH=" + trash}
+		if err := l.run(ctx, desc, `mv -fT -- "$YB_RELEASE_DIR" "$YB_TRASH"`, env); err != nil {
+			return removed, err
+		}
+		if err := removeTree(ctx, l, desc, trash); err != nil {
 			return removed, err
 		}
 		removed = append(removed, v)
@@ -237,40 +244,49 @@ func (l *Layout) Prune(ctx context.Context) ([]string, error) {
 	return removed, nil
 }
 
-// removeLeftovers removes the dirs that an interrupted Prune renamed but did not delete.
-func (l *Layout) removeLeftovers(ctx context.Context) error {
+// removeLeftovers removes the dirs that an interrupted Prune renamed but did not delete. One
+// that fails only warns, so it does not stop every later Prune.
+func (l *Layout) removeLeftovers(ctx context.Context) {
 	releasesDir := filepath.Join(l.root, releasesDirName)
 	entries, err := os.ReadDir(releasesDir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
 	if err != nil {
-		return err
+		if !errors.Is(err, fs.ErrNotExist) {
+			util.FileLogger().Warnf(ctx, "Failed to list %s: %s", releasesDir, err)
+		}
+		return
 	}
 	for _, e := range entries {
 		if !strings.HasPrefix(e.Name(), removingPrefix) {
 			continue
 		}
 		desc := fmt.Sprintf("remove-%s-%s", filepath.Base(l.root), e.Name())
-		env := []string{"YB_TRASH=" + filepath.Join(releasesDir, e.Name())}
-		if err := l.run(ctx, desc, `rm -rf -- "$YB_TRASH"`, env); err != nil {
-			return err
+		if err := removeTree(ctx, l, desc, filepath.Join(releasesDir, e.Name())); err != nil {
+			util.FileLogger().Warnf(ctx, "Failed to remove %s: %s", e.Name(), err)
 		}
 	}
-	return nil
 }
 
-// protectedVersions returns active and prev. A bad prev link protects nothing; any other prev
-// error fails, so Prune never deletes a rollback target it could not read.
+// removeTree deletes dir as the layout user. GNU rm -rf does not chmod, and a package can have
+// read-only dirs. It is a var so that a test can fail it.
+var removeTree = func(ctx context.Context, l *Layout, desc, dir string) error {
+	// rm -r removes a symlink inside the dir, not what it points at. chmod fails on entries of
+	// other owners that rm can still unlink, so only rm decides the result.
+	cmd := `chmod -R u+w -- "$YB_TRASH" 2>/dev/null; rm -rf -- "$YB_TRASH"`
+	return l.run(ctx, desc, cmd, []string{"YB_TRASH=" + dir})
+}
+
+// protectedVersions returns active and prev, and fails with no pkg. A bad prev link protects
+// nothing; any other prev error fails, so Prune never deletes a rollback target it could not
+// read.
 func (l *Layout) protectedVersions(ctx context.Context) (map[string]bool, error) {
 	active, err := l.ActiveVersion()
 	if err != nil {
 		return nil, err
 	}
-	protected := map[string]bool{}
-	if active != "" {
-		protected[active] = true
+	if active == "" {
+		return nil, fmt.Errorf("%s: %w", l.PkgPath(), errNoActiveVersion)
 	}
+	protected := map[string]bool{active: true}
 	prev, err := l.PreviousVersion()
 	if errors.Is(err, errNotSymlink) || errors.Is(err, errNotReleaseDir) {
 		util.FileLogger().Warnf(ctx, "Ignoring prev link in %s: %s", l.root, err)

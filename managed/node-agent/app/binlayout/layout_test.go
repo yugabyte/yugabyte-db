@@ -241,11 +241,6 @@ func TestPrune(t *testing.T) {
 			wantRemoved: []string{"1.0.0", "3.0.0", "4.0.0"},
 		},
 		{
-			name:        "no active version",
-			prev:        "releases/3.0.0",
-			wantRemoved: []string{"1.0.0", "2.0.0", "4.0.0"},
-		},
-		{
 			name:        "prev outside the releases dir is ignored",
 			active:      "2.0.0",
 			prev:        "other/1.0.0",
@@ -278,11 +273,9 @@ func TestPrune(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tt.active != "" {
-				err := os.Symlink(filepath.Join("releases", tt.active), l.PkgPath())
-				if err != nil {
-					t.Fatal(err)
-				}
+			err = os.Symlink(filepath.Join("releases", tt.active), l.PkgPath())
+			if err != nil {
+				t.Fatal(err)
 			}
 			if tt.prev != "" {
 				if err := os.Symlink(tt.prev, filepath.Join(root, prevLinkName)); err != nil {
@@ -344,9 +337,6 @@ func exists(path string) bool {
 // A failed delete must not leave a partial dir under a version name, where Activate accepts it.
 func TestPruneFailureHidesPartialDir(t *testing.T) {
 	skipWithoutGnuMv(t)
-	if os.Geteuid() == 0 {
-		t.Skip("root can delete from a read-only dir")
-	}
 	ctx := context.Background()
 	l, root := newTestLayout(t)
 	for _, v := range []string{"1.0.0", "2.0.0", "3.0.0"} {
@@ -355,14 +345,11 @@ func TestPruneFailureHidesPartialDir(t *testing.T) {
 	if err := os.Symlink("releases/3.0.0", l.PkgPath()); err != nil {
 		t.Fatal(err)
 	}
-	locked := filepath.Join(root, "releases", "1.0.0", "locked")
-	if err := os.MkdirAll(filepath.Join(locked, "sub"), 0o755); err != nil {
-		t.Fatal(err)
+	orig := removeTree
+	t.Cleanup(func() { removeTree = orig })
+	removeTree = func(context.Context, *Layout, string, string) error {
+		return errors.New("rm failed")
 	}
-	if err := os.Chmod(locked, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	defer os.Chmod(filepath.Join(root, "releases", removingPrefix+"1.0.0", "locked"), 0o755)
 	if _, err := l.Prune(ctx); err == nil {
 		t.Fatal("expected an error")
 	}
@@ -374,6 +361,7 @@ func TestPruneFailureHidesPartialDir(t *testing.T) {
 	}
 }
 
+// A package can have read-only dirs, which GNU rm -rf alone cannot delete as the owner.
 func TestPruneRemovesLeftovers(t *testing.T) {
 	l, root := newTestLayout(t)
 	stage(t, l, "1.0.0")
@@ -381,14 +369,48 @@ func TestPruneRemovesLeftovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	leftover := filepath.Join(root, "releases", removingPrefix+"2.0.0")
-	if err := os.MkdirAll(filepath.Join(leftover, "sub"), 0o755); err != nil {
+	locked := filepath.Join(leftover, "locked")
+	if err := os.MkdirAll(filepath.Join(locked, "sub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(locked, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(locked, 0o755)
 	if _, err := l.Prune(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if exists(leftover) {
 		t.Error("leftover of an interrupted prune is still there")
+	}
+}
+
+// A leftover that cannot be deleted only warns, so later Prunes still remove releases.
+func TestPruneLeftoverFailureDoesNotBlock(t *testing.T) {
+	skipWithoutGnuMv(t)
+	l, root := newTestLayout(t)
+	// 0.9.0 was staged again after an interrupted prune left its trash dir.
+	for _, v := range []string{"0.9.0", "1.0.0", "2.0.0"} {
+		stage(t, l, v)
+	}
+	if err := os.Symlink("releases/2.0.0", l.PkgPath()); err != nil {
+		t.Fatal(err)
+	}
+	leftover := filepath.Join(root, "releases", removingPrefix+"0.9.0")
+	if err := os.MkdirAll(filepath.Join(leftover, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orig := removeTree
+	t.Cleanup(func() { removeTree = orig })
+	removeTree = func(ctx context.Context, l *Layout, desc, dir string) error {
+		if dir == leftover {
+			return errors.New("rm failed")
+		}
+		return orig(ctx, l, desc, dir)
+	}
+	removed, err := l.Prune(context.Background())
+	if err != nil || !reflect.DeepEqual(removed, []string{"1.0.0"}) {
+		t.Fatalf("got %v, %v; want [1.0.0]", removed, err)
 	}
 }
 
@@ -451,13 +473,16 @@ func TestActivateSwapDoneDespiteErrorKeepsPrev(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	orig := swapPkg
-	t.Cleanup(func() { swapPkg = orig })
-	swapPkg = func(ctx context.Context, l *Layout, version string) error {
-		if err := orig(ctx, l, version); err != nil {
+	orig := swapLinkFn
+	t.Cleanup(func() { swapLinkFn = orig })
+	swapLinkFn = func(ctx context.Context, l *Layout, name, version string) error {
+		if err := orig(ctx, l, name, version); err != nil {
 			t.Fatal(err)
 		}
-		return context.Canceled
+		if name == pkgLinkName {
+			return context.Canceled
+		}
+		return nil
 	}
 	if err := l.Activate(ctx, "3.0.0"); err != nil {
 		t.Fatalf("got %v, want nil", err)
@@ -470,12 +495,60 @@ func TestActivateSwapDoneDespiteErrorKeepsPrev(t *testing.T) {
 	}
 }
 
+// A swap that fails under a cancelled ctx must still put prev back, also when the prev swap
+// itself was done before the error.
+func TestActivateCancelledRestoresPrev(t *testing.T) {
+	skipWithoutGnuMv(t)
+	for _, failed := range []string{prevLinkName, pkgLinkName} {
+		t.Run(failed, func(t *testing.T) {
+			l, _ := newTestLayout(t)
+			for _, v := range []string{"1.0.0", "2.0.0", "3.0.0"} {
+				stage(t, l, v)
+			}
+			for _, v := range []string{"1.0.0", "2.0.0"} {
+				if err := l.Activate(context.Background(), v); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			orig := swapLinkFn
+			t.Cleanup(func() { swapLinkFn = orig })
+			swapLinkFn = func(ctx context.Context, l *Layout, name, version string) error {
+				if name != failed {
+					return orig(ctx, l, name, version)
+				}
+				// The prev swap is done before the error; the pkg swap is not.
+				if name == prevLinkName {
+					if err := orig(ctx, l, name, version); err != nil {
+						t.Fatal(err)
+					}
+				}
+				cancel()
+				return context.Canceled
+			}
+			if err := l.Activate(ctx, "3.0.0"); err == nil {
+				t.Fatal("expected an error")
+			}
+			if got := readLink(t, l, pkgLinkName); got != "releases/2.0.0" {
+				t.Errorf("got pkg -> %s", got)
+			}
+			if got := readLink(t, l, prevLinkName); got != "releases/1.0.0" {
+				t.Errorf("got prev -> %s, want releases/1.0.0", got)
+			}
+		})
+	}
+}
+
 func TestPruneRefusals(t *testing.T) {
 	ctx := context.Background()
 	l, root := newTestLayout(t)
 	stage(t, l, "1.0.0")
 	stage(t, l, "2.0.0")
 	stage(t, l, "3.0.0")
+	if _, err := l.Prune(ctx); !errors.Is(err, errNoActiveVersion) {
+		t.Errorf("no pkg: got %v, want errNoActiveVersion", err)
+	}
 	if err := os.Mkdir(l.PkgPath(), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -484,6 +557,6 @@ func TestPruneRefusals(t *testing.T) {
 	}
 	entries, err := os.ReadDir(filepath.Join(root, "releases"))
 	if err != nil || len(entries) != 3 {
-		t.Errorf("prune removed dirs with a flat pkg: %v, %v", entries, err)
+		t.Errorf("prune removed dirs without a pkg link: %v, %v", entries, err)
 	}
 }
