@@ -177,7 +177,8 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
 
   Status AcquireObjectLock(
       SetupPerformOptionsAccessorTag tag, const YbcObjectLockId& lock_id, YbcObjectLockMode mode,
-      bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid);
+      bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid,
+      bool for_next_txn = false);
   struct DdlState {
     bool has_docdb_schema_changes = false;
     bool force_catalog_modification = false;
@@ -364,6 +365,9 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   // Object locks known to be held by the current transaction, see HeldObjectLocks in the .cc file.
   class HeldObjectLocks;
   const std::unique_ptr<HeldObjectLocks> held_object_locks_;
+
+  // Whether the tserver may hold object locks for the transaction that follows the current one.
+  bool has_next_txn_object_locks_ = false;
   bool is_read_time_history_cutoff_disabled_{false};
   bool clamp_uncertainty_window_{false};
 

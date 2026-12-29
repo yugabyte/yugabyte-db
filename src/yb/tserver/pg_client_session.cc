@@ -1421,21 +1421,10 @@ class TransactionProvider {
 
   Result<TransactionMetadata> NextTxnMetaForPlain(
       TransactionFullLocality locality, CoarseTimePoint deadline) {
-    client::internal::InFlightOpsGroupsWithMetadata ops_info;
     bool new_txn = false;
     if (!next_plain_) {
       VLOG_WITH_FUNC(1) << "requesting new transaction of locality " << locality;
-      auto txn = Build(locality, deadline, {});
-      // Don't execute txn->GetMetadata() here since the transaction is not iniatialized with
-      // its full metadata yet, like isolation level.
-      Synchronizer synchronizer;
-      if (txn->batcher_if().Prepare(
-          &ops_info, client::ForceConsistentRead::kFalse, deadline, client::Initial::kFalse,
-          synchronizer.AsStdStatusCallback())) {
-        synchronizer.StatusCB(Status::OK());
-      }
-      RETURN_NOT_OK(synchronizer.Wait());
-      next_plain_.swap(txn);
+      next_plain_ = VERIFY_RESULT(BuildReadyPlain(locality, deadline));
       new_txn = true;
     } else {
       VLOG_WITH_FUNC(1) << "trying to reuse existing transaction " << next_plain_->id();
@@ -1445,6 +1434,77 @@ class TransactionProvider {
     next_plain_->SetStartTimeIfNecessary();
 
     if (new_txn) {
+      RegisterNextPlain(metadata);
+    }
+    DEBUG_ONLY_TEST_SYNC_POINT_CALLBACK(
+        "TransactionProvider::NextTxnMetaForPlain", &metadata.transaction_id);
+    return metadata;
+  }
+
+  // The transaction that follows the current plain one. It can already hold object locks while the
+  // current one is still running, see PgAcquireObjectLockRequestPB::for_next_transaction.
+  Result<client::YBTransactionPtr> FollowingPlain(
+      TransactionFullLocality locality, CoarseTimePoint deadline) {
+    if (!following_plain_) {
+      following_plain_ = VERIFY_RESULT(BuildReadyPlain(locality, deadline));
+      following_plain_->SetStartTimeIfNecessary();
+    } else if (locality.IsGlobal()) {
+      RETURN_NOT_OK(following_plain_->EnsureGlobal(deadline));
+    }
+    return following_plain_;
+  }
+
+  client::YBTransactionPtr TakeFollowingPlain() {
+    return std::exchange(following_plain_, nullptr);
+  }
+
+  // Makes the following transaction, if any, the one that the session uses next. On failure it
+  // stays the following one.
+  Status PromoteFollowingPlain() {
+    if (!following_plain_) {
+      return Status::OK();
+    }
+    const auto metadata = VERIFY_RESULT(following_plain_->metadata());
+    ConsumePlainTxn();
+    next_plain_ = TakeFollowingPlain();
+    RegisterNextPlain(metadata);
+    if (object_lock_shared_state_) {
+      // Its locks are in the lock manager, so they can't be released through shared memory alone.
+      ParentProcessGuard g;
+      object_lock_shared_state_->MarkTServerLoaded();
+    }
+    return Status::OK();
+  }
+
+  bool HasNextTxnForPlain() const {
+    return next_plain_ != nullptr;
+  }
+
+ private:
+  struct BuildStrategy {
+    bool is_ddl = false;
+    bool force_create = false;
+  };
+
+  // Builds a plain transaction that has its status tablet picked.
+  Result<client::YBTransactionPtr> BuildReadyPlain(
+      TransactionFullLocality locality, CoarseTimePoint deadline) {
+    client::internal::InFlightOpsGroupsWithMetadata ops_info;
+    auto txn = Build(locality, deadline, {});
+    // Don't execute txn->GetMetadata() here since the transaction is not iniatialized with
+    // its full metadata yet, like isolation level.
+    Synchronizer synchronizer;
+    if (txn->batcher_if().Prepare(
+        &ops_info, client::ForceConsistentRead::kFalse, deadline, client::Initial::kFalse,
+        synchronizer.AsStdStatusCallback())) {
+      synchronizer.StatusCB(Status::OK());
+    }
+    RETURN_NOT_OK(synchronizer.Wait());
+    return txn;
+  }
+
+  void RegisterNextPlain(const TransactionMetadata& metadata) {
+    {
       std::lock_guard lock(object_lock_registration_->mutex);
       if (object_lock_shared_state_ &&
           (!object_lock_registration_->guard ||
@@ -1484,20 +1544,7 @@ class TransactionProvider {
         }
       });
     }
-    DEBUG_ONLY_TEST_SYNC_POINT_CALLBACK(
-        "TransactionProvider::NextTxnMetaForPlain", &metadata.transaction_id);
-    return metadata;
   }
-
-  bool HasNextTxnForPlain() const {
-    return next_plain_ != nullptr;
-  }
-
- private:
-  struct BuildStrategy {
-    bool is_ddl = false;
-    bool force_create = false;
-  };
 
   client::YBTransactionPtr Build(
       TransactionFullLocality locality, CoarseTimePoint deadline, const BuildStrategy& strategy) {
@@ -1532,6 +1579,7 @@ class TransactionProvider {
   docdb::ObjectLockSharedState* object_lock_shared_state_;
   std::shared_ptr<ObjectLockRegistration> object_lock_registration_;
   client::YBTransactionPtr next_plain_;
+  client::YBTransactionPtr following_plain_;
 };
 
 YB_STRONGLY_TYPED_BOOL(IsTxnUsingTableLocks);
@@ -2654,6 +2702,10 @@ class PgClientSession::Impl {
     }
     auto deadline = CoarseMonoClock::Now() +
                     MonoDelta::FromMilliseconds(FLAGS_tserver_yb_client_default_timeout_ms);
+    WARN_NOT_OK(
+        FinishFollowingPlain(
+            PgClientSessionKind::kPlain, /* commit= */ false, deadline, Status::OK()),
+        "Failed to release the object locks of the following transaction");
     return MergeStatus(
         ReleaseObjectLocksIfNecessary(
             GetSessionData(PgClientSessionKind::kPlain).transaction, PgClientSessionKind::kPlain,
@@ -3426,6 +3478,20 @@ class PgClientSession::Impl {
         ? primary_session_data->transaction->GetMetadata(deadline).get()
         : NextObjectLockingTxnMeta(locality, deadline);
     RETURN_NOT_OK(txn_meta_res);
+    auto lock_txn = primary_session_data->transaction;
+    const bool for_next_txn = data->req.for_next_transaction();
+    if (for_next_txn) {
+      RSTATUS_DCHECK(
+          primary_session_kind == PgClientSessionKind::kPlain, IllegalState,
+          "Only a plain transaction can pass on object locks");
+      // The current transaction holds the same lock. Naming it keeps this request from conflicting
+      // with it, and from waiting behind a DDL that waits for it.
+      opt_bg_txn_meta = std::move(*txn_meta_res);
+      lock_txn = VERIFY_RESULT(transaction_provider_.FollowingPlain(locality, deadline));
+      // Not GetMetadata(): it would cache the metadata, which lacks the isolation level for now.
+      txn_meta_res = lock_txn->metadata();
+      RETURN_NOT_OK(txn_meta_res);
+    }
     VLOG_WITH_PREFIX_AND_FUNC(4) << "txn_id " << txn_meta_res->transaction_id << " subtxn_id "
                                  << active_subtxn_id
                                  << " lock_type: " << AsString(lock_type)
@@ -3438,7 +3504,7 @@ class PgClientSession::Impl {
     // created, or because a conflicting exclusive lock was released, etc.). Prefer doing that over
     // locking with ObjectLockManager, since lock release fastpath depends on all lock acquires
     // being done via shared memory.
-    if (TryAcquireObjectLockInSharedMemory(active_subtxn_id, data->req)) {
+    if (!for_next_txn && TryAcquireObjectLockInSharedMemory(active_subtxn_id, data->req)) {
       client::FlushStatus flush_status;
       data->FlushDone(&flush_status);
       return Status::OK();
@@ -3451,7 +3517,8 @@ class PgClientSession::Impl {
     };
     if (IsTableLockTypeGlobal(lock_type)) {
       if (primary_session_kind == PgClientSessionKind::kPlain) {
-        plain_session_has_exclusive_object_locks_.store(true);
+        (for_next_txn ? following_plain_has_exclusive_object_locks_
+                      : plain_session_has_exclusive_object_locks_).store(true);
       }
       ts_lock_manager()->TrackDeadlineForGlobalAcquire(
           txn_meta_res->transaction_id, active_subtxn_id, deadline);
@@ -3461,7 +3528,7 @@ class PgClientSession::Impl {
           deadline, txn_meta_res->status_tablet, opt_bg_txn_meta);
       client_.AcquireObjectLocksGlobalAsync(
           lock_req, std::move(callback), deadline,
-          [txn = primary_session_data->transaction]() -> Status {
+          [txn = lock_txn]() -> Status {
             RETURN_NOT_OK(txn->metadata());
             return Status::OK();
           });
@@ -3473,7 +3540,7 @@ class PgClientSession::Impl {
         deadline, txn_meta_res->status_tablet, opt_bg_txn_meta);
     AcquireObjectLockLocallyWithRetries(
         ts_lock_manager(), std::move(lock_req), deadline, std::move(callback),
-        [session_impl = this, txn = primary_session_data->transaction, locality]
+        [session_impl = this, txn = lock_txn, locality]
             (CoarseTimePoint deadline) -> Status {
           if (txn) {
             RETURN_NOT_OK(txn->metadata());
@@ -4960,9 +5027,11 @@ class PgClientSession::Impl {
       VLOG_WITH_PREFIX_AND_FUNC(2)
           << FinishTxnLogPrefix(req) << (is_commit ? "commit" : "abort");
       if (is_commit || is_ddl_mode || !IsObjectLockingEnabled()) {
-        return ReleaseObjectLocksIfNecessary(
+        auto status = ReleaseObjectLocksIfNecessary(
             txn, kind, deadline, is_ddl_mode, GlobalObjectLocksReleaseMode::kSync);
+        return FinishFollowingPlain(kind, is_commit, deadline, std::move(status));
       }
+      RETURN_NOT_OK(FinishFollowingPlain(kind, is_commit, deadline, Status::OK()));
       // When object locking is enabled, prevent re-use of plain docdb txn is case of abort.
       if (!transaction_provider_.HasNextTxnForPlain()) {
         return Status::OK();
@@ -5038,8 +5107,36 @@ class PgClientSession::Impl {
       VLOG_WITH_PREFIX_AND_FUNC(2) << FinishTxnLogPrefix(req, &*txn_value) << "abort";
       txn_value->Abort();
     }
-    return DdlAtomicityFinishTransaction(
-        txn_value, kind, is_ddl_mode, has_docdb_schema_changes, metadata, is_commit, deadline);
+    return FinishFollowingPlain(kind, /* commit= */ false, deadline, DdlAtomicityFinishTransaction(
+        txn_value, kind, is_ddl_mode, has_docdb_schema_changes, metadata, is_commit, deadline));
+  }
+
+  // Called once the locks of the current transaction are released. Hands the session over to the
+  // following plain transaction, which holds its object locks already, or drops that transaction if
+  // the current one did not commit.
+  Status FinishFollowingPlain(
+      PgClientSessionKind kind, bool commit, CoarseTimePoint deadline, Status status) {
+    if (kind != PgClientSessionKind::kPlain) {
+      return status;
+    }
+    const auto has_exclusive_locks = following_plain_has_exclusive_object_locks_.exchange(false);
+    if (commit && status.ok()) {
+      status = transaction_provider_.PromoteFollowingPlain();
+      if (status.ok()) {
+        if (has_exclusive_locks) {
+          plain_session_has_exclusive_object_locks_.store(true);
+        }
+        return status;
+      }
+    }
+    auto txn = transaction_provider_.TakeFollowingPlain();
+    if (!txn) {
+      return status;
+    }
+    txn->Abort();
+    return MergeStatus(std::move(status), ResultToStatus(DoReleaseObjectLocks(
+        txn->id(), /* subtxn_id= */ std::nullopt, deadline, has_exclusive_locks,
+        GlobalObjectLocksReleaseMode::kSync, /* use_fastpath= */ false)));
   }
 
   Status HandleCommit(
@@ -5070,7 +5167,9 @@ class PgClientSession::Impl {
         // to complete the DDL transaction at the DocDB side.
         LOG(DFATAL) << "DdlAtomicityFinishTransaction failed: " << status;
       }
-      return MergeStatus(std::move(commit_status), std::move(status));
+      return FinishFollowingPlain(
+          kind, /* commit= */ false, deadline,
+          MergeStatus(std::move(commit_status), std::move(status)));
     }
     if (pg_node_level_mutation_counter()) {
       // Gather # of mutated rows for each table (count only the committed sub-transactions).
@@ -5079,8 +5178,8 @@ class PgClientSession::Impl {
                           << AsString(table_mutations) << " for txn: " << txn->id();
       pg_node_level_mutation_counter()->IncreaseBatch(table_mutations);
     }
-    return DdlAtomicityFinishTransaction(
-        txn, kind, is_ddl_mode, has_docdb_schema_changes, metadata, true, deadline);
+    return FinishFollowingPlain(kind, /* commit= */ true, deadline, DdlAtomicityFinishTransaction(
+        txn, kind, is_ddl_mode, has_docdb_schema_changes, metadata, true, deadline));
   }
 
   Status ReleaseObjectLocksIfNecessary(
@@ -5130,7 +5229,7 @@ class PgClientSession::Impl {
   Result<docdb::TxnBlockedTableLockRequests> DoReleaseObjectLocks(
       const TransactionId& txn_id, std::optional<SubTransactionId> subtxn_id,
       CoarseTimePoint deadline, bool use_global_release_path,
-      GlobalObjectLocksReleaseMode release_mode) {
+      GlobalObjectLocksReleaseMode release_mode, bool use_fastpath = true) {
     auto& wait_state = ash::WaitStateInfo::CurrentWaitState();
     VLOG_WITH_PREFIX_AND_FUNC(1)
         << "Requesting release of " << (use_global_release_path ? "global" : "local")
@@ -5139,7 +5238,8 @@ class PgClientSession::Impl {
     if (!use_global_release_path) {
       // The shared memory fastpath can only drop all locks of the session, so it must not be used
       // when releasing locks of a single subtxn (ROLLBACK TO SAVEPOINT).
-      if (!subtxn_id && FLAGS_enable_object_lock_fastpath && object_lock_shared_state_) {
+      if (use_fastpath && !subtxn_id && FLAGS_enable_object_lock_fastpath &&
+          object_lock_shared_state_) {
         ParentProcessGuard g;
         if ((*object_lock_shared_state_)->TServerUnlockAll()) {
           return docdb::TxnBlockedTableLockRequests::kFalse;
@@ -5405,6 +5505,7 @@ class PgClientSession::Impl {
   std::vector<WriteBuffer> pending_data_ GUARDED_BY(pending_data_mutex_);
 
   std::atomic<bool> plain_session_has_exclusive_object_locks_{false};
+  std::atomic<bool> following_plain_has_exclusive_object_locks_{false};
   VectorIndexQueryPtr vector_index_query_data_;
 
   // Written once under the session lock; read lock-free by the heartbeat pin path.

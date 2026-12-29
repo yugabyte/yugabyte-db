@@ -679,7 +679,9 @@ Status PgTxnManager::FinishPlainTransaction(
   }
 
   const auto is_read_only = isolation_level_ == IsolationLevel::NON_TRANSACTIONAL;
-  if (is_read_only &&
+  // The tserver has to see the end of this transaction to pass on the locks of the next one.
+  const auto has_next_txn_object_locks = std::exchange(has_next_txn_object_locks_, false);
+  if (is_read_only && !has_next_txn_object_locks &&
       (!UsingObjectLocksLocally() ||
        client_->TryReleaseAllObjectLocksInSharedMemory())) {
     VLOG_TXN_STATE(2) << "This was a read-only transaction, nothing to commit.";
@@ -1301,7 +1303,8 @@ Status PgTxnManager::AcquireObjectLock(
     SetupPerformOptionsAccessorTag tag,
     const YbcObjectLockId& lock_id, YbcObjectLockMode mode,
     bool is_session_lock,
-    std::optional<PgTablespaceOid> tablespace_oid) {
+    std::optional<PgTablespaceOid> tablespace_oid,
+    bool for_next_txn) {
   RETURN_NOT_OK(CalculateIsolation(
       false /* read_only, doesn't matter */,
       GetTxnPriorityRequirement(RowMarkType::ROW_MARK_ABSENT),
@@ -1310,8 +1313,14 @@ Status PgTxnManager::AcquireObjectLock(
   RETURN_NOT_OK(SetupPerformOptions(
       tag, options, NonTransactionalWrites::kFalse, /* read_time_action= */ {},
       SkipReadTimeOptions::kTrue));
+  if (for_next_txn) {
+    has_next_txn_object_locks_ = true;
+  }
   RETURN_NOT_OK(client_->AcquireObjectLock(
-      &options, lock_id, mode, is_session_lock, tablespace_oid));
+      &options, lock_id, mode, is_session_lock, tablespace_oid, for_next_txn));
+  if (for_next_txn) {
+    return Status::OK();
+  }
   // Session locks are released individually, and locks of a separate DDL transaction are released
   // when that transaction ends, so only track transaction locks of the regular transaction.
   if (!is_session_lock && !(IsDdlMode() && !IsDdlModeWithRegularTransactionBlock())) {

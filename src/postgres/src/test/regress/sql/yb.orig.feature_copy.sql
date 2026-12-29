@@ -660,6 +660,15 @@ copy upsert_guard_part8 from stdin with (format csv);
 4,40
 \.
 
+-- The same in several batches: the partition with the index falls back to a
+-- normal insert in every batch, with one warning for the whole COPY.
+copy upsert_guard_part8 from stdin with (format csv, rows_per_transaction 2);
+5,50
+103,1030
+6,60
+104,1040
+\.
+
 -- A conflicting row in the partition with the index is a duplicate key error.
 copy upsert_guard_part8 from stdin with (format csv);
 1,12

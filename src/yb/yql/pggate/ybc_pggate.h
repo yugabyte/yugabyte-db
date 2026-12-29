@@ -1183,6 +1183,7 @@ void YBCPgClearExportedTxnSnapshots();
 
 YbcStatus YBCAcquireObjectLock(
     YbcObjectLockId lock_id, YbcObjectLockMode mode, bool is_session_lock);
+YbcStatus YBCAcquireObjectLockForNextTxn(YbcObjectLockId lock_id, YbcObjectLockMode mode);
 YbcStatus YBCReleaseSessionObjectLock(YbcObjectLockId lock_id, bool release_all);
 
 YbcStatus YBCWaitForLockersMultiple(

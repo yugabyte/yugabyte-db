@@ -1243,7 +1243,8 @@ class PgClient::Impl : public BigDataFetcher {
 
   Status AcquireObjectLock(
       tserver::PgPerformOptionsPB* options, const YbcObjectLockId& lock_id,
-      YbcObjectLockMode mode, bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid) {
+      YbcObjectLockMode mode, bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid,
+      bool for_next_txn) {
     object_locks_arena_.Reset(ResetMode::kKeepLast);
     tserver::LWPgAcquireObjectLockRequestPB req(&object_locks_arena_);
     req.set_session_id(session_id_);
@@ -1259,6 +1260,7 @@ class PgClient::Impl : public BigDataFetcher {
     const auto lock_type = static_cast<tserver::ObjectLockMode>(mode);
     req.set_lock_type(lock_type);
     req.set_is_session_lock(is_session_lock);
+    req.set_for_next_transaction(for_next_txn);
 
     auto method = [](auto* proxy, const auto& req, auto* resp, auto* controller, auto callback) {
       proxy->AcquireObjectLockAsync(req, resp, controller, std::move(callback));
@@ -2503,8 +2505,9 @@ bool PgClient::IsObjectLockSharedStateEnabled() {
 
 Status PgClient::AcquireObjectLock(
     tserver::PgPerformOptionsPB* options, const YbcObjectLockId& lock_id, YbcObjectLockMode mode,
-    bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid) {
-  return impl_->AcquireObjectLock(options, lock_id, mode, is_session_lock, tablespace_oid);
+    bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid, bool for_next_txn) {
+  return impl_->AcquireObjectLock(
+      options, lock_id, mode, is_session_lock, tablespace_oid, for_next_txn);
 }
 
 Result<bool> PgClient::CheckIfPitrActive() {

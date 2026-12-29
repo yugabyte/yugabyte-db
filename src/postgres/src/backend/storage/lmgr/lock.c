@@ -5465,6 +5465,50 @@ YbLockHeldOnObjectBySession(const LOCKTAG *locktag)
 	return false;
 }
 
+/*
+ * YbAcquireObjectLocksForNextTxn
+ *
+ * Take every object lock that the current YB transaction holds in DocDB for the
+ * YB transaction that follows it, too.  Call it right before a commit that ends
+ * the YB transaction but not the PG transaction (batched COPY, see
+ * YBCommitTransactionIntermediate).  DocDB releases the locks of the committed
+ * transaction, but the following one holds them already, so no DDL can get in
+ * between.  The local lock table stays as it is and matches DocDB throughout.
+ * If the current transaction aborts, the tserver releases both sets.
+ */
+void
+YbAcquireObjectLocksForNextTxn(void)
+{
+	HASH_SEQ_STATUS status;
+	LOCALLOCK  *locallock;
+	List	   *tags = NIL;
+	ListCell   *lc;
+
+	hash_seq_init(&status, LockMethodLocalHash);
+	while ((locallock = (LOCALLOCK *) hash_seq_search(&status)) != NULL)
+	{
+		if (locallock->nLocks > 0 &&
+			LOCALLOCK_LOCKMETHOD(*locallock) == DEFAULT_LOCKMETHOD &&
+			YbIsObjectLockTag(&locallock->tag.lock) &&
+			YbHoldsTransactionalObjectLock(locallock))
+		{
+			LOCALLOCKTAG *tag = palloc(sizeof(LOCALLOCKTAG));
+
+			*tag = locallock->tag;
+			tags = lappend(tags, tag);
+		}
+	}
+
+	foreach(lc, tags)
+	{
+		LOCALLOCKTAG *tag = (LOCALLOCKTAG *) lfirst(lc);
+
+		HandleYBStatus(YBCAcquireObjectLockForNextTxn(GetYbObjectLockId(&tag->lock),
+													  (YbcObjectLockMode) tag->mode));
+	}
+	list_free_deep(tags);
+}
+
 #ifdef USE_ASSERT_CHECKING
 int
 YbGetNumTxnLocks()

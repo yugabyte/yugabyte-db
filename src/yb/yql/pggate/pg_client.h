@@ -333,7 +333,8 @@ class PgClient {
 
   Status AcquireObjectLock(
       tserver::PgPerformOptionsPB* options, const YbcObjectLockId& lock_id, YbcObjectLockMode mode,
-      bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid);
+      bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid,
+      bool for_next_txn = false);
 
   Result<bool> CheckIfPitrActive();
 

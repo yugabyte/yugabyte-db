@@ -3623,6 +3623,11 @@ YbcStatus YBCAcquireObjectLock(
   return ToYBCStatus(pgapi->AcquireObjectLock(lock_id, mode, is_session_lock));
 }
 
+YbcStatus YBCAcquireObjectLockForNextTxn(YbcObjectLockId lock_id, YbcObjectLockMode mode) {
+  return ToYBCStatus(pgapi->AcquireObjectLock(
+      lock_id, mode, /* is_session_lock= */ false, /* for_next_txn= */ true));
+}
+
 YbcStatus YBCReleaseSessionObjectLock(YbcObjectLockId lock_id, bool release_all) {
   return ToYBCStatus(pgapi->ReleaseSessionObjectLock(lock_id, release_all));
 }

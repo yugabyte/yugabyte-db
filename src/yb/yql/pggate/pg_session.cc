@@ -1455,7 +1455,8 @@ Status PgSession::ReleaseAllAdvisoryLocks(uint32_t db_oid) {
 }
 
 Status PgSession::AcquireObjectLock(
-    const YbcObjectLockId& lock_id, YbcObjectLockMode mode, bool is_session_lock) {
+    const YbcObjectLockId& lock_id, YbcObjectLockMode mode, bool is_session_lock,
+    bool for_next_txn) {
   if (!pg_txn_manager_->UsingObjectLocksLocally()) {
     // Object locking feature is not enabled. YB makes best efforts to achieve necessary semantics
     // using mechanisms like catalog version update by DDLs, DDLs aborting on progress DMLs etc.
@@ -1480,7 +1481,7 @@ Status PgSession::AcquireObjectLock(
     return Status::OK();
   }
   auto fastpath_lock_type = docdb::MakeObjectLockFastpathLockType(TableLockType(mode));
-  if (!is_session_lock && fastpath_lock_type &&
+  if (!is_session_lock && !for_next_txn && fastpath_lock_type &&
       pg_txn_manager_->TryAcquireObjectLock(lock_id, *fastpath_lock_type)) {
     return Status::OK();
   }
@@ -1488,7 +1489,7 @@ Status PgSession::AcquireObjectLock(
   return pg_txn_manager_->AcquireObjectLock(
       VERIFY_RESULT(FlushBufferedEntities(PgFlushDebugContext::AcquireLock(lock_id))),
       lock_id, mode, is_session_lock,
-      tablespace_cache_.Get({lock_id.db_oid, lock_id.relation_oid}));
+      tablespace_cache_.Get({lock_id.db_oid, lock_id.relation_oid}), for_next_txn);
 }
 
 Status PgSession::ReleaseSessionObjectLock(const YbcObjectLockId& lock_id, bool release_all) {

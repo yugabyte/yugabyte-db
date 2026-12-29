@@ -968,7 +968,8 @@ class PgApiImpl {
   // Table Locks.
   //----------------------------------------------------------------------------------------------
   Status AcquireObjectLock(
-      const YbcObjectLockId& lock_id, YbcObjectLockMode mode, bool is_session_lock);
+      const YbcObjectLockId& lock_id, YbcObjectLockMode mode, bool is_session_lock,
+      bool for_next_txn = false);
   Status ReleaseSessionObjectLock(const YbcObjectLockId& lock_id, bool release_all);
   Status WaitForLockersMultiple(
       const YbcObjectLockId* lock_ids, YbcObjectLockMode lock_mode, int num_locks);
