@@ -1297,7 +1297,6 @@ typedef struct RangeTblEntry
 	/* unique identifer (across all blocks) for a base rel - starting at '1' */
 	uint32		ybUniqueBaseId pg_node_attr(query_jumble_ignore);
 	char	   *ybScannedObjectName pg_node_attr(query_jumble_ignore);
-	char	   *ybSchemaName pg_node_attr(query_jumble_ignore);
 } RangeTblEntry;
 
 /*

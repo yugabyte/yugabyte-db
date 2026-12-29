@@ -31,7 +31,6 @@
 #include "parser/parsetree.h"
 #include "parser/scansup.h"
 #include "utils/lsyscache.h"
-#include "utils/memutils.h"
 #include "utils/syscache.h"
 #include "utils/yb_jumblefuncs.h"
 
@@ -4500,10 +4499,7 @@ _jumbleHash(YbJumbleState *jstate, Node *node)
 		char	   *skewTableName = expr->ybSkewTableName;
 
 		if (skewTableName == NULL)
-		{
-			skewTableName = YbCopyNameForNode(expr, get_rel_name(expr->skewTable));
-			expr->ybSkewTableName = skewTableName;
-		}
+			skewTableName = get_rel_name(expr->skewTable);
 
 		if (skewTableName != NULL)
 			AppendJumble(jstate, (const unsigned char *) skewTableName,
@@ -5950,19 +5946,6 @@ _jumbleRangeTblEntry_eref(YbJumbleState *jstate,
 }
 
 /*
- * Copy a name to be cached on a node into the node's own memory context.  The
- * node can belong to a cached plan, which outlives CurrentMemoryContext.
- */
-char *
-YbCopyNameForNode(void *node, const char *name)
-{
-	if (name == NULL)
-		return NULL;
-
-	return MemoryContextStrdup(GetMemoryChunkContext(node), name);
-}
-
-/*
  * Jumble the entries in the range table to map RT indexes to relations
  *
  * This ensures jumbled RT indexes (e.g. in a Scan or Modify node), are
@@ -5994,25 +5977,15 @@ YbJumbleRangeTableList(YbJumbleState *jstate, List *rtable)
 						char	   *relName = rte->ybScannedObjectName;
 
 						if (relName == NULL)
-						{
-							relName = YbCopyNameForNode(rte, get_rel_name(rte->relid));
-							rte->ybScannedObjectName = relName;
-						}
+							relName = get_rel_name(rte->relid);
 
 						if (relName != NULL)
 							AppendJumble(jstate, (const unsigned char *) relName, strlen(relName));
 
 						AppendJumble(jstate, (const unsigned char *) &rtIndex, sizeof(int));
 
-						char	   *schemaName = rte->ybSchemaName;
-
-						if (schemaName == NULL)
-						{
-							Oid			schemaOid = get_rel_namespace(rte->relid);
-
-							schemaName = YbCopyNameForNode(rte, get_namespace_name(schemaOid));
-							rte->ybSchemaName = schemaName;
-						}
+						Oid			schemaOid = get_rel_namespace(rte->relid);
+						char	   *schemaName = get_namespace_name(schemaOid);
 
 						if (schemaName != NULL)
 							AppendJumble(jstate, (const unsigned char *) schemaName, strlen(schemaName));
@@ -6033,10 +6006,7 @@ YbJumbleRangeTableList(YbJumbleState *jstate, List *rtable)
 						char	   *relName = rte->ybScannedObjectName;
 
 						if (relName == NULL && OidIsValid(rte->relid))
-						{
-							relName = YbCopyNameForNode(rte, get_rel_name(rte->relid));
-							rte->ybScannedObjectName = relName;
-						}
+							relName = get_rel_name(rte->relid);
 
 						if (relName != NULL)
 							AppendJumble(jstate, (const unsigned char *) relName, strlen(relName));

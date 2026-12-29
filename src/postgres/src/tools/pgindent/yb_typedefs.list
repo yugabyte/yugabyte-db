@@ -209,6 +209,7 @@ YbQueryDiagnosticsPgss
 YbQueryDiagnosticsStatusType
 YbQueryState
 YbRange
+YbRangeTblSortKey
 YbRegisterOuterMatchFn_t
 YbRelationAttrsProcessingState
 YbRemovedAclKind
