@@ -62,6 +62,9 @@ METRIC_DEFINE_event_stats(table, vector_index_filter_accepted,
 METRIC_DEFINE_event_stats(table, vector_index_filter_removed,
     "Removed entries during vector index search", yb::MetricUnit::kEntries,
     "Number of removed entries touched during vector index search.");
+METRIC_DEFINE_event_stats(table, vector_index_filter_read_rows,
+    "Rows read by the filter during vector index search", yb::MetricUnit::kRows,
+    "Number of indexed table rows read to check the entries found during vector index search.");
 METRIC_DEFINE_event_stats(table, vector_index_read_data_us,
     "Time to read data for vector index entries", yb::MetricUnit::kMicroseconds,
     "Time (microseconds) that operations spent reading data for found vectors.");
@@ -99,6 +102,10 @@ DEFINE_test_flag(bool, vector_index_corrupt_inserted_payloads, false,
     "Append a byte to the ybctid in the payload of every vector inserted into vector indexes, so "
     "the payload references a row which does not exist.");
 
+DEFINE_test_flag(bool, vector_index_skip_payload_write_time, false,
+    "Insert vectors without their write times, as the releases before the write time was added to "
+    "the payload.");
+
 DEFINE_test_flag(bool, vector_index_skip_reverse_mapping_write, false,
     "Skip writing vector reverse mapping entries and tombstones.");
 
@@ -123,9 +130,14 @@ namespace {
 
 // Shared by the forced OpId stamps of an open index, DocVectorIndex::ModifyFlushedFrontier, and
 // of one that is not open, ForceVectorIndexStorageOpId, so both write the same frontiers.
+// Also drops the large apply progress: a restore stamps the op id, and the applies the progress
+// describes either finished before the snapshot or are of transactions after the restore point.
 void SetChunkOpId(storage::UserFrontiers& frontiers, const OpId& op_id) {
-  down_cast<ConsensusFrontier&>(frontiers.Smallest()).set_op_id(op_id);
-  down_cast<ConsensusFrontier&>(frontiers.Largest()).set_op_id(op_id);
+  for (auto* frontier : {&frontiers.Smallest(), &frontiers.Largest()}) {
+    auto& consensus_frontier = down_cast<ConsensusFrontier&>(*frontier);
+    consensus_frontier.set_op_id(op_id);
+    consensus_frontier.ClearLargeApplies();
+  }
 }
 
 // The frontiers of the chunk without a file that a stamp adds.
@@ -268,6 +280,9 @@ class DocVectorIndexInsertBatchImpl : public DocVectorIndexInsertBatch {
         skip_zero_vectors_(skip_zero_vectors) {}
 
   Status Add(Slice value, Slice ybctid, DocHybridTime write_time) override {
+    if (FLAGS_TEST_vector_index_skip_payload_write_time) {
+      write_time = DocHybridTime::kInvalid;
+    }
     const auto write_ht = write_time.hybrid_time();
     if (write_ht) {
       min_write_time_.MakeAtMost(write_ht);
@@ -392,12 +407,14 @@ Result<bool> IsPayloadWithinKeyBounds(const KeyBounds& key_bounds, Slice payload
 class VectorMergeFilter : public vector_index::VectorLSMMergeFilter {
  public:
   // reverse_mapping_reader is null when the index has no reverse mapping, see
-  // DocVectorIndex::HasReverseMapping.
+  // DocVectorIndex::HasReverseMapping. The vectors written at or below truncate_time, when valid,
+  // are dropped, see DocVectorIndexContext::IndexedTableTombstoneTime.
   VectorMergeFilter(
       const std::string& log_prefix, const KeyBounds& key_bounds,
-      DocVectorIndexReverseMappingReaderPtr reverse_mapping_reader)
+      DocVectorIndexReverseMappingReaderPtr reverse_mapping_reader, DocHybridTime truncate_time)
       : log_prefix_(log_prefix), key_bounds_(key_bounds),
-        reverse_mapping_reader_(std::move(reverse_mapping_reader)) {
+        reverse_mapping_reader_(std::move(reverse_mapping_reader)),
+        truncate_(truncate_time) {
   }
 
   const std::string& LogPrefix() const {
@@ -406,53 +423,95 @@ class VectorMergeFilter : public vector_index::VectorLSMMergeFilter {
 
   rocksdb::FilterDecision Filter(vector_index::VectorId vector_id, Slice payload) override {
     if (FLAGS_vector_index_skip_filter_check) {
+      kept_unknown_write_time_ = true;
       return rocksdb::FilterDecision::kKeep;
     }
 
-    auto decision = DoFilter(vector_id, payload);
+    auto [decision, unknown_write_time] = DoFilter(vector_id, payload);
+    if (decision == rocksdb::FilterDecision::kKeep && unknown_write_time) {
+      kept_unknown_write_time_ = true;
+    }
     VLOG_WITH_PREFIX(4) << "Filtering " << vector_id << " => " << decision;
     return decision;
   }
 
+  HybridTime MinKeptVectorHybridTime() const override {
+    return truncate_ && !kept_unknown_write_time_
+        ? truncate_.hybrid_time().Incremented() : HybridTime::kMin;
+  }
+
+  HybridTime HistoryCutoff() const override {
+    return truncate_ ? truncate_.hybrid_time() : HybridTime::kMin;
+  }
+
  private:
+  struct FilterResult {
+    rocksdb::FilterDecision decision;
+    // Also set for a vector written at the hybrid time of the truncate, e.g. by an AFTER TRUNCATE
+    // trigger, since MinKeptVectorHybridTime is above it.
+    bool unknown_write_time = true;
+  };
+
   // Keeps the vector in case of error.
-  rocksdb::FilterDecision DoFilter(vector_index::VectorId vector_id, Slice payload) {
+  FilterResult DoFilter(vector_index::VectorId vector_id, Slice payload) {
+    bool unknown_write_time = true;
     if (!payload.empty()) {
       // Vectors of the sibling tablet left by a split are dropped by the key bounds.
       auto within_bounds = IsPayloadWithinKeyBounds(key_bounds_, payload);
       if (!within_bounds.ok()) {
         LOG_WITH_PREFIX(DFATAL)
             << "Failed to decode payload of " << vector_id << ": " << within_bounds.status();
-        return rocksdb::FilterDecision::kKeep;
+        return {rocksdb::FilterDecision::kKeep};
       }
       if (!*within_bounds) {
-        return rocksdb::FilterDecision::kDiscard;
+        return {rocksdb::FilterDecision::kDiscard};
+      }
+      if (truncate_) {
+        auto content = dockv::DecodeDocVectorIndexPayload(payload);
+        if (!content.ok()) {
+          LOG_WITH_PREFIX(DFATAL)
+              << "Failed to decode payload of " << vector_id << ": " << content.status();
+          return {rocksdb::FilterDecision::kKeep};
+        }
+        if (truncate_.Deletes(content->write_time)) {
+          return {rocksdb::FilterDecision::kDiscard};
+        }
+        unknown_write_time = !truncate_.IsBefore(content->write_time);
       }
     }
 
     // Without the reverse mapping compaction cannot tell whether the row of the vector still
     // exists.
     if (!reverse_mapping_reader_) {
-      return rocksdb::FilterDecision::kKeep;
+      return {rocksdb::FilterDecision::kKeep, unknown_write_time};
     }
 
-    // Use Fetch (raw value), not FetchYbctid: we only care whether a reverse-mapping entry
-    // exists. Decoding is unnecessary, and FetchYbctid would treat tombstones as missing
-    // while this filter relies on regular compaction to clean those up. Fetch also drops
-    // live mappings whose ybctid is outside tablet key bounds.
-    auto ybctid = reverse_mapping_reader_->Fetch(vector_id);
-    if (!ybctid.ok()) {
-      LOG_WITH_PREFIX(DFATAL) << "Failed to fetch ybctid, status: " << ybctid.status();
-      return rocksdb::FilterDecision::kKeep;
+    // Use FetchEntry (raw value), not FetchYbctidEntry: only the presence and the time of the
+    // reverse mapping entry matter. Decoding is unnecessary, and FetchYbctidEntry would treat
+    // tombstones as missing while this filter relies on regular compaction to clean those up.
+    // FetchEntry also drops live mappings whose ybctid is outside tablet key bounds.
+    auto entry = reverse_mapping_reader_->FetchEntry(dockv::DocVectorKey(vector_id));
+    if (!entry.ok()) {
+      LOG_WITH_PREFIX(DFATAL) << "Failed to fetch ybctid, status: " << entry.status();
+      return {rocksdb::FilterDecision::kKeep};
     }
-    // Simple filtering by VectorId <=> ybctid presence in the regular db. No need to check if
-    // a vector is tombstoned as regular compactions take care of obsolete entries cleanup.
-    return ybctid->empty() ? rocksdb::FilterDecision::kDiscard : rocksdb::FilterDecision::kKeep;
+    // Drops the vector without a reverse mapping entry, or with one written at or below the
+    // truncate. A tombstone has the deletion time: a vector deleted above the truncate was written
+    // above it too, or by its transaction, see MinKeptVectorHybridTime. Regular compactions clean
+    // up the tombstoned entries.
+    if (!*entry || truncate_.Deletes(entry->write_time)) {
+      return {rocksdb::FilterDecision::kDiscard};
+    }
+    return {
+        rocksdb::FilterDecision::kKeep,
+        /* unknown_write_time= */ !truncate_.IsBefore(entry->write_time)};
   }
 
   const std::string& log_prefix_;
   const KeyBounds& key_bounds_;
   DocVectorIndexReverseMappingReaderPtr reverse_mapping_reader_;
+  const VectorIndexTruncate truncate_;
+  bool kept_unknown_write_time_ = false;
 };
 
 template<vector_index::IndexableVectorType Vector,
@@ -499,6 +558,17 @@ class DocVectorIndexImpl : public DocVectorIndex {
     return table_writes_reverse_mapping_;
   }
 
+  std::optional<vector_index::VectorLSMDeletionsLookup> DeletionsLookup() const override {
+    if (HasReverseMapping()) {
+      return std::nullopt;
+    }
+    return lsm_.DeletionsLookup();
+  }
+
+  HybridTime MinVectorHybridTime() const override {
+    return lsm_.MinVectorHybridTime();
+  }
+
   Result<DocVectorIndexViewPtr> CreateImmutableView() override {
     return std::make_unique<DocVectorIndexViewImpl<Vector, DistanceResult>>(
         VERIFY_RESULT(lsm_.ManifestIndexes()));
@@ -540,16 +610,6 @@ class DocVectorIndexImpl : public DocVectorIndex {
               const std::string& storage_dir,
               uint64_t split_generation,
               const DocVectorIndexThreadPoolProvider& thread_pool_provider) {
-    auto merge_filter_factory = [this]() -> typename LSM::Options::MergeFilterFactory::result_type {
-      DocVectorIndexReverseMappingReaderPtr reader;
-      if (HasReverseMapping()) {
-        reader =
-            VERIFY_RESULT(context_->CreateReverseMappingReader(ReadHybridTime::Max(), nullptr));
-      }
-      return std::make_unique<VectorMergeFilter>(
-          lsm_.LogPrefix(), context_->key_bounds(), std::move(reader));
-    };
-
     name_ = RemoveLogPrefixColon(log_prefix);
     auto thread_pools = thread_pool_provider();
     const auto distance_kind = ConvertDistanceKind(options_.dist_type());
@@ -572,7 +632,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
       .wait_frontier_durable = [this](const storage::UserFrontier& frontier) {
         context_->WaitWalDurable(down_cast<const ConsensusFrontier&>(frontier).op_id());
       },
-      .vector_merge_filter_factory = std::move(merge_filter_factory),
+      .vector_merge_filter_factory = [this] { return CreateMergeFilter(); },
       // Only indexes without the reverse mapping get deletions, see
       // VectorIndexesUpdater::DeleteVectors. A backfill inserts the vectors of the rows it read
       // later than their deletions, so they stay until it is done.
@@ -588,6 +648,9 @@ class DocVectorIndexImpl : public DocVectorIndex {
         return std::make_unique<ConsensusFrontier>(
             OpId(), HybridTime::kInvalid,
             HistoryCutoff { .cotables_cutoff_ht = {}, .primary_cutoff_ht = history_cutoff });
+      },
+      .drop_non_idempotent_frontiers = [](storage::UserFrontiers& frontiers) {
+        down_cast<ConsensusFrontier&>(frontiers.Largest()).ClearLargeApplies();
       },
       .write_time_extractor = StoresPayload() ? &PayloadWriteTime : nullptr,
       .file_extension = GetVectorIndexChunkFileExtension(options_),
@@ -655,7 +718,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
 
   Result<DocVectorIndexSearchResult> Search(
       Slice vector, const vector_index::SearchOptions& options, bool could_have_missing_entries,
-      DocVectorIndexReverseMappingReader& reverse_mapping_reader) override {
+      DocVectorIndexReverseMappingReader* reverse_mapping_reader) override {
     auto query_vector = VERIFY_RESULT(VectorFromYSQL<Vector>(vector));
 
     // The next page skips the vectors of this one by count, which would cut a tie at the end of
@@ -717,7 +780,8 @@ class DocVectorIndexImpl : public DocVectorIndex {
       const auto ybctid_from_payload = !ybctid.empty();
       if (ybctid.empty()) {
         // The index does not store payloads, resolve the ybctid via the reverse mapping.
-        ybctid = VERIFY_RESULT(reverse_mapping_reader.FetchYbctid(entry.vector_id));
+        SCHECK_NOTNULL(reverse_mapping_reader);
+        ybctid = VERIFY_RESULT(reverse_mapping_reader->FetchYbctid(entry.vector_id));
         if (ybctid.empty()) {
           if (could_have_missing_entries) {
             continue;
@@ -803,6 +867,10 @@ class DocVectorIndexImpl : public DocVectorIndex {
   Status ModifyFlushedFrontier(
       const ConsensusFrontier& frontier, rocksdb::FrontierModificationMode mode) override {
     if (mode == rocksdb::FrontierModificationMode::kForce) {
+      // Flushed first, as Tablet::ModifyFlushedFrontier does: unflushed data, frontiers of empty
+      // inserts included, would raise the flushed OpId above the forced one once flushed.
+      RETURN_NOT_OK(Flush());
+      RETURN_NOT_OK(WaitForFlush());
       RETURN_NOT_OK(lsm_.ModifyChunkFrontiers([&frontier](storage::UserFrontiers& frontiers) {
         SetChunkOpId(frontiers, frontier.op_id());
       }));
@@ -923,6 +991,44 @@ class DocVectorIndexImpl : public DocVectorIndex {
     return lsm_.Search(query_vector, search_options);
   }
 
+  Result<vector_index::VectorLSMMergeFilterPtr> CreateMergeFilter() {
+    // Before the reader, which blocks the tablet shutdown while it exists: this could wait for WAL.
+    auto truncate_time = CompactionTruncateTime();
+    if (!truncate_time.ok()) {
+      LOG_WITH_PREFIX(WARNING)
+          << "Compaction keeps the truncated vectors: " << truncate_time.status();
+    }
+    DocVectorIndexReverseMappingReaderPtr reader;
+    if (HasReverseMapping()) {
+      reader = VERIFY_RESULT(context_->CreateReverseMappingReader(ReadHybridTime::Max(), nullptr));
+    }
+    return std::make_unique<VectorMergeFilter>(
+        lsm_.LogPrefix(), context_->key_bounds(), std::move(reader),
+        truncate_time.ok() ? *truncate_time : DocHybridTime::kInvalid);
+  }
+
+  // Returns the time of the in-place truncate whose vectors a compaction drops, invalid when there
+  // is none. No read is below the cutoff, and no write at or below it is still to be applied.
+  // TODO(#40776): on an xCluster target the cutoff is a local hybrid time, while the truncate and
+  // vector write times are source ones.
+  Result<DocHybridTime> CompactionTruncateTime() const {
+    // Taking the cutoff advances the history cutoff of the tablet, so not without a truncate.
+    auto last_truncate_time = VERIFY_RESULT(
+        context_->IndexedTableTombstoneTime(ReadHybridTime::Max()));
+    if (!last_truncate_time.is_valid()) {
+      return last_truncate_time;
+    }
+    auto cutoff = VERIFY_RESULT(context_->DeletionsCutoff());
+    auto truncate_time = VERIFY_RESULT(
+        context_->IndexedTableTombstoneTime(ReadHybridTime::SingleTime(cutoff)));
+    if (truncate_time.is_valid()) {
+      // A power loss could still drop the truncate from the WAL and bring its rows back, while the
+      // vectors dropped by it would stay lost.
+      RETURN_NOT_OK(context_->WaitAppliedWalDurable());
+    }
+    return truncate_time;
+  }
+
   // Detects whether a new split occurred. If so, records the new split generation and
   // split_min_chunk_serial_no so ParentDataCompacted() can check whether all inherited chunks gone.
   Status InitFrontiers(uint64_t split_generation) {
@@ -1032,21 +1138,19 @@ class DocVectorIndexImpl : public DocVectorIndex {
 
 } // namespace
 
-Result<Slice> DocVectorIndexReverseMappingReader::Fetch(
+Result<DocVectorIndexReverseMappingEntry> DocVectorIndexReverseMappingReader::FetchYbctidEntry(
     const vector_index::VectorId& vector_id) {
-  auto key = dockv::DocVectorKey(vector_id);
-  return Fetch(key);
-}
-
-Result<Slice> DocVectorIndexReverseMappingReader::FetchYbctid(
-    const vector_index::VectorId& vector_id) {
-  auto value = VERIFY_RESULT(Fetch(vector_id));
-  if (value.empty()) {
-    return Slice{};
+  auto entry = VERIFY_RESULT(FetchEntry(dockv::DocVectorKey(vector_id)));
+  if (!entry) {
+    return entry;
   }
 
-  auto decoded = VERIFY_RESULT(dockv::EncodedDocVectorMetaValue::Decode(value));
-  return decoded.IsTombstone() ? Slice{} : decoded.ybctid;
+  auto decoded = VERIFY_RESULT(dockv::EncodedDocVectorMetaValue::Decode(entry.value));
+  if (decoded.IsTombstone()) {
+    return DocVectorIndexReverseMappingEntry{};
+  }
+  entry.value = decoded.ybctid;
+  return entry;
 }
 
 ConsensusFrontierPtr DocVectorIndex::GetFlushedFrontier() {
@@ -1162,6 +1266,7 @@ DocVectorIndexMetrics::DocVectorIndexMetrics(const MetricEntityPtr& metric_entit
       filter_checked(METRIC_vector_index_filter_checked.Instantiate(metric_entity)),
       filter_accepted(METRIC_vector_index_filter_accepted.Instantiate(metric_entity)),
       filter_removed(METRIC_vector_index_filter_removed.Instantiate(metric_entity)),
+      filter_read_rows(METRIC_vector_index_filter_read_rows.Instantiate(metric_entity)),
       read_data_us(METRIC_vector_index_read_data_us.Instantiate(metric_entity)),
       read_intents_us(METRIC_vector_index_read_intents_us.Instantiate(metric_entity)),
       merge_us(METRIC_vector_index_merge_us.Instantiate(metric_entity)),

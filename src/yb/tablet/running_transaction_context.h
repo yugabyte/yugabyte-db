@@ -15,6 +15,7 @@
 
 #include <stdint.h>
 
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <span>
@@ -76,8 +77,23 @@ class RunningTransactionContext {
       const TransactionId& id, const TabletId& status_tablet, RemoveReason reason,
       MinRunningNotifier* min_running_notifier, const Status& expected_deadlock_status) = 0;
 
+  // Request ids are serial * kRequestIdRadix + shard_id, where shard_id is the shard of a running
+  // request and 0 otherwise. Each serial is allocated once, so ids compare as their serials do.
+  // kRequestIdRadix is also the maximum number of running request shards.
+  static constexpr int64_t kRequestIdRadix = 64;
+
   int64_t NextRequestIdUnlocked() {
-    return ++request_serial_;
+    return NextRequestId(0);
+  }
+
+  int64_t NextRequestId(int64_t shard_id) {
+    return (request_serial_.fetch_add(1, std::memory_order_seq_cst) + 1) * kRequestIdRadix +
+           shard_id;
+  }
+
+  // Greater than any id allocated so far, and not greater than any id allocated later.
+  int64_t LastRequestId() const {
+    return (request_serial_.load(std::memory_order_seq_cst) + 1) * kRequestIdRadix;
   }
 
   // Used tp signal the wait-queue that the transaction has been aborted.
@@ -104,7 +120,8 @@ class RunningTransactionContext {
   rpc::Rpcs rpcs_;
   TransactionParticipantContext& participant_context_;
   TransactionIntentApplier& applier_;
-  int64_t request_serial_ = 0;
+  // Shared by status requests and running requests, which allocate ids outside mutex_.
+  std::atomic<int64_t> request_serial_{0};
   std::mutex mutex_;
 
   // Used only in tests.

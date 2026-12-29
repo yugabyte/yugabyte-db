@@ -34,6 +34,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
@@ -43,6 +45,36 @@ import org.yb.client.YBClientApi;
 
 @Slf4j
 public class ValidateGFlags extends UniverseDefinitionTaskBase {
+
+  // Start of a glog ERROR or FATAL line: severity letter, MMDD, then hh:mm:ss.uuuuuu (the same
+  // prefix OtelCollectorConfigGenerator's glog parser matches). The DB's flag validators give their
+  // reason on an ERROR line (e.g. "E0101 00:00:00.000000 12345 common_flags.cc:249] Invalid value
+  // '11' for flag 'x': Must be at least 16") before gflags' own "ERROR: failed validation ..."
+  // line, which names only the flag. The DB's own flag checks (preview flags, delayed validators)
+  // abort with a FATAL ("F...") line.
+  private static final Pattern GLOG_ERROR_OR_FATAL_LINE =
+      Pattern.compile("^[EF]\\d{4} \\d{2}:\\d{2}:\\d{2}\\.\\d{6}");
+
+  // Without node agent, run_node_action.py runs the binary over SSH and fails with a Python
+  // traceback ending in ybops' "Remote command '<command>' failed with error code <N>: <stderr>"
+  // (remote_shell.py), so the binary's first stderr line follows the whole command on one line.
+  // N is the binary's exit code on the paramiko transport. With yb.security.ssh2_enabled, ssh.py
+  // raises first, so N is 1 and the stderr starts with that exception's type.
+  private static final Pattern REMOTE_COMMAND_FAILURE =
+      Pattern.compile("Remote command '.*' failed with error code (-?\\d{1,9}): ", Pattern.DOTALL);
+
+  private static final Pattern SSH2_STDERR_PREFIX =
+      Pattern.compile("^(?:Custom exit code exception: )?Runtime error: ");
+
+  // On Kubernetes, run_node_action.py runs the binary through kubectl exec (node_client_utils.py),
+  // whose stderr (the binary's included) comes first, followed by a CalledProcessError traceback
+  // ending in "Command '[<command>]' returned non-zero exit status <N>."
+  private static final Pattern KUBECTL_EXEC_FAILURE =
+      Pattern.compile(
+          "Traceback \\(most recent call last\\):.*returned non-zero exit status (-?\\d{1,9})\\.",
+          Pattern.DOTALL);
+
+  private static final int MAX_BINARY_OUTPUT_IN_ERROR = 1000;
 
   private final YBClientService ybClientService;
 
@@ -132,6 +164,9 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
           INTERNAL_SERVER_ERROR, "Master or tserver node not found for dynamic gflag validation");
     }
 
+    // Rejections and AZ failures are reported together after every cluster, so that an AZ that
+    // can't be validated doesn't hide a flag another AZ or cluster rejected.
+    List<String> clusterFailures = new ArrayList<>();
     for (UniverseDefinitionTaskParams.Cluster cluster : clusters) {
       List<NodeDetails> nodes =
           universe.getNodes().stream()
@@ -154,28 +189,38 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
                 .findFirst()
                 .orElse(null);
       }
-      validateClusterGFlags(
-          cluster,
-          newCluster,
-          universe,
-          nodesGroupedByAZs,
-          validatorMaster,
-          validatorTserver,
-          gFlagsValidationErrors);
-    }
-    for (GFlagsValidation.GFlagsValidationErrorsPerAZ gFlagsValidationErrorsPerAZ :
-        gFlagsValidationErrors.gFlagsValidationErrorsPerAZs) {
-      if (!gFlagsValidationErrorsPerAZ.masterGFlagsErrors.isEmpty()
-          || !gFlagsValidationErrorsPerAZ.tserverGFlagsErrors.isEmpty()) {
-        String errorMsg =
-            String.format("GFlags validation failed %s", gFlagsValidationErrors.toString());
-        log.error(errorMsg);
-        throw new PlatformServiceException(BAD_REQUEST, errorMsg);
+      String clusterFailure =
+          validateClusterGFlags(
+              cluster,
+              newCluster,
+              universe,
+              nodesGroupedByAZs,
+              validatorMaster,
+              validatorTserver,
+              gFlagsValidationErrors);
+      if (clusterFailure != null) {
+        clusterFailures.add(clusterFailure);
       }
+    }
+    List<String> errors = new ArrayList<>();
+    boolean hasRejections =
+        gFlagsValidationErrors.gFlagsValidationErrorsPerAZs.stream()
+            .anyMatch(
+                perAZ ->
+                    !perAZ.masterGFlagsErrors.isEmpty() || !perAZ.tserverGFlagsErrors.isEmpty());
+    if (hasRejections) {
+      errors.add(String.format("GFlags validation failed %s", gFlagsValidationErrors.toString()));
+    }
+    errors.addAll(clusterFailures);
+    if (!errors.isEmpty()) {
+      String errorMsg = String.join("; ", errors);
+      log.error(errorMsg);
+      throw new PlatformServiceException(BAD_REQUEST, errorMsg);
     }
   }
 
-  private void validateClusterGFlags(
+  /** Returns the cluster's AZ failures as one message, or null if every AZ was validated. */
+  private String validateClusterGFlags(
       UniverseDefinitionTaskParams.Cluster cluster,
       UniverseDefinitionTaskParams.Cluster newCluster,
       Universe universe,
@@ -195,7 +240,7 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
       tserverGflagMeta = loadGflagMeta(ServerType.TSERVER);
     }
 
-    boolean hasAnyFailure = false;
+    List<String> azFailures = new ArrayList<>();
 
     for (Map.Entry<UUID, List<NodeDetails>> nodesMappedWithAZ : nodesGroupedByAZs.entrySet()) {
       UUID azUuid = nodesMappedWithAZ.getKey();
@@ -216,17 +261,25 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
         log.info("Completed gflags validation for AZ {}", azUuid);
       } catch (Exception e) {
         log.warn("Failed to validate gflags in AZ {} (going to next AZ)", azUuid, e);
-        hasAnyFailure = true;
+        // Not every path below redacts its message (e.g. the RPC path and CSV parse errors), and
+        // this one ends up in the persisted task error.
+        azFailures.add(
+            String.format(
+                "AZ %s: %s",
+                azUuid,
+                RedactingService.redactSensitiveInfoInString(
+                    e.getMessage(), taskParams().ybSoftwareVersion, gFlagsValidation)));
       }
     }
 
-    // If any AZ failed validation, throw exception
-    if (hasAnyFailure) {
-      throw new PlatformServiceException(
-          BAD_REQUEST, "Failed to validate gflags in one or more AZs in cluster " + cluster.uuid);
+    if (!azFailures.isEmpty()) {
+      return String.format(
+          "Failed to validate gflags in one or more AZs in cluster %s: %s",
+          cluster.uuid, String.join("; ", azFailures));
     }
 
     log.info(String.format("Completed gflags validation for all AZs in cluster %s", cluster.uuid));
+    return null;
   }
 
   private void validateGFlagsForAZ(
@@ -247,9 +300,12 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
         new GFlagsValidation.GFlagsValidationErrorsPerAZ();
     gFlagsValidationErrorsPerAZ.azUuid = azUuid;
     gFlagsValidationErrorsPerAZ.clusterUuid = cluster.uuid;
-
-    Map<String, String> masterGFlagsValidationErrors = new HashMap<>();
-    Map<String, String> tserverGFlagsValidationErrors = new HashMap<>();
+    // Added before validating, so a rejection is kept when a later step in this AZ throws.
+    gFlagsValidationErrors.gFlagsValidationErrorsPerAZs.add(gFlagsValidationErrorsPerAZ);
+    Map<String, String> masterGFlagsValidationErrors =
+        gFlagsValidationErrorsPerAZ.masterGFlagsErrors;
+    Map<String, String> tserverGFlagsValidationErrors =
+        gFlagsValidationErrorsPerAZ.tserverGFlagsErrors;
 
     // Used for building gflags
     NodeDetails masterNode =
@@ -342,15 +398,6 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
     if (masterGFlagsForAZ.isEmpty() && tserverGFlagsForAZ.isEmpty()) {
       log.warn("No gflags collected from any nodes in AZ {}", azUuid);
     }
-
-    if (!masterGFlagsValidationErrors.isEmpty()) {
-      gFlagsValidationErrorsPerAZ.masterGFlagsErrors.putAll(masterGFlagsValidationErrors);
-    }
-    if (!tserverGFlagsValidationErrors.isEmpty()) {
-      gFlagsValidationErrorsPerAZ.tserverGFlagsErrors.putAll(tserverGFlagsValidationErrors);
-    }
-
-    gFlagsValidationErrors.gFlagsValidationErrorsPerAZs.add(gFlagsValidationErrorsPerAZ);
   }
 
   private Map<String, String> buildGFlagsForValidation(
@@ -575,31 +622,12 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
         RedactingService.redactGFlagCommand(
             command, taskParams().ybSoftwareVersion, gFlagsValidation));
 
+    ShellResponse response;
     try {
       // Not using bash since some gflag values may have complicated escaping needed for bash case
-      ShellResponse response =
+      response =
           nodeUniverseManager.runCommand(
               NodeUniverseContext.of(universe, node, shellContext), command, false /* use bash */);
-      if (response.code != 0) {
-        log.warn(
-            "Shell response returned with non-zero exit code with message: {}",
-            RedactingService.redactSensitiveInfoInString(
-                response.message, taskParams().ybSoftwareVersion, gFlagsValidation));
-        // All gflag validation errors from the binary start with "ERROR" prefix.
-        if (response.message.contains("ERROR")) {
-          serverGFlagsValidationErrors.put(
-              serverType.toString(),
-              "Invalid gflags detected. "
-                  + RedactingService.redactSensitiveInfoInString(
-                      response.message, taskParams().ybSoftwareVersion, gFlagsValidation));
-        } else {
-          throw new PlatformServiceException(
-              INTERNAL_SERVER_ERROR,
-              "Command to call RPC failed: "
-                  + RedactingService.redactSensitiveInfoInString(
-                      response.message, taskParams().ybSoftwareVersion, gFlagsValidation));
-        }
-      }
     } catch (Exception e) {
       String fullExceptionString = ExceptionUtils.getStackTrace(e);
       String redactedFullException =
@@ -618,7 +646,88 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
               + RedactingService.redactSensitiveInfoInString(
                   e.getMessage(), taskParams().ybSoftwareVersion, gFlagsValidation));
     }
+    if (response.code != 0) {
+      String message = StringUtils.defaultString(response.message);
+      String fullOutput =
+          RedactingService.redactSensitiveInfoInString(
+              message, taskParams().ybSoftwareVersion, gFlagsValidation);
+      // Over SSH or kubectl, classify and report only the binary's stderr: the command around
+      // it can run past the summary's length cap, and response.code is run_node_action.py's
+      // exit code.
+      String binaryOutput = null;
+      int exitCode = response.code;
+      Matcher remoteFailure = REMOTE_COMMAND_FAILURE.matcher(message);
+      Matcher kubectlFailure = KUBECTL_EXEC_FAILURE.matcher(message);
+      if (remoteFailure.find()) {
+        exitCode = Integer.parseInt(remoteFailure.group(1));
+        binaryOutput =
+            SSH2_STDERR_PREFIX.matcher(message.substring(remoteFailure.end())).replaceFirst("");
+      } else if (kubectlFailure.find()) {
+        exitCode = Integer.parseInt(kubectlFailure.group(1));
+        binaryOutput = message.substring(0, kubectlFailure.start());
+      }
+      String output =
+          binaryOutput == null
+              ? fullOutput
+              : RedactingService.redactSensitiveInfoInString(
+                  binaryOutput, taskParams().ybSoftwareVersion, gFlagsValidation);
+      String summary = summarizeBinaryOutput(output);
+      log.warn(
+          "{} --version on node {} exited with code {}: {}\nFull output:\n{}",
+          cliPath,
+          node.nodeName,
+          exitCode,
+          summary,
+          fullOutput);
+      if (isFlagRejection(output)) {
+        serverGFlagsValidationErrors.put(
+            serverType.toString(),
+            String.format("Invalid gflags detected on node '%s': %s", node.nodeName, summary));
+      } else {
+        throw new PlatformServiceException(
+            INTERNAL_SERVER_ERROR,
+            String.format(
+                "Failed to run %s --version on node '%s' (exit code %d): %s",
+                cliPath, node.nodeName, exitCode, summary));
+      }
+    }
     return serverGFlagsValidationErrors;
+  }
+
+  // gflags prints its errors at the start of a line ("ERROR: failed validation ..."). Anywhere
+  // else, "ERROR" is a Python log level ("... ERROR: Failed to establish SSH connection") or part
+  // of a flag value in a command line, not a rejection.
+  private static boolean isDiagnosticLine(String line) {
+    String trimmed = line.trim();
+    return trimmed.startsWith("ERROR") || GLOG_ERROR_OR_FATAL_LINE.matcher(trimmed).find();
+  }
+
+  /** True if the yb-server binary ran and rejected the flags, as opposed to failing to run. */
+  static boolean isFlagRejection(String output) {
+    return StringUtils.isNotEmpty(output)
+        && output.lines().anyMatch(ValidateGFlags::isDiagnosticLine);
+  }
+
+  /**
+   * The binary's ERROR/FATAL lines, or the whole output if it has none, kept short enough for a
+   * task error. The whole output is cut from the front: a script that failed before the binary ran,
+   * such as run_node_action.py when SSH fails, gives its reason last.
+   */
+  static String summarizeBinaryOutput(String output) {
+    String summary =
+        StringUtils.defaultString(output)
+            .lines()
+            .map(String::trim)
+            .filter(ValidateGFlags::isDiagnosticLine)
+            .collect(Collectors.joining(" "));
+    if (!summary.isEmpty()) {
+      return StringUtils.abbreviate(summary, MAX_BINARY_OUTPUT_IN_ERROR);
+    }
+    summary = StringUtils.defaultIfEmpty(StringUtils.normalizeSpace(output), "(no output)");
+    if (summary.length() <= MAX_BINARY_OUTPUT_IN_ERROR) {
+      return summary;
+    }
+    return "..." + summary.substring(summary.length() - MAX_BINARY_OUTPUT_IN_ERROR + 3);
   }
 
   /**

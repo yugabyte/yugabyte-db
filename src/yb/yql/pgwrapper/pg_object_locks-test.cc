@@ -765,6 +765,43 @@ TEST_F(PgObjectLocksImplicitTablegroupTest, MoveSeesDefaultTablegroupInTablespac
   ASSERT_EQ(ASSERT_RESULT(TablespaceOf(conn, "t2")), "ts2");
 }
 
+// ALTER ... ALL IN TABLESPACE collects the pg_class rows of the tablespace and locks each relation
+// as it goes. While it waits on the lock of an earlier relation, another session can drop a later
+// one; once the move resumes it must skip the dropped relation rather than crash on it (#40460).
+TEST_F(PgObjectLocksTestRF1, MoveAllInTablespaceSkipsConcurrentlyDroppedIndex) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLESPACE ts LOCATION '/data'"));
+  ASSERT_OK(conn.Execute("CREATE TABLESPACE ts2 LOCATION '/data'"));
+  // t1 is created first so that the move reaches it, and blocks, before it reaches t2_v_idx.
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (k INT PRIMARY KEY) TABLESPACE ts"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (k INT PRIMARY KEY, v INT) TABLESPACE ts"));
+  ASSERT_OK(conn.Execute("CREATE INDEX t2_v_idx ON t2 (v) TABLESPACE ts"));
+
+  auto holder = ASSERT_RESULT(Connect());
+  auto mover = ASSERT_RESULT(Connect());
+  auto dropper = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(holder.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(holder.Fetch("SELECT * FROM t1"));
+  auto move_future = std::async(std::launch::async, [&]() {
+    return mover.Execute("ALTER TABLE ALL IN TABLESPACE ts SET TABLESPACE ts2");
+  });
+  ASSERT_OK(WaitFor([&]() {
+    return NumWaitingLocks() >= 1 || NumWaitingLocksOnMaster() >= 1;
+  }, 10s * kTimeMultiplier, "Timed out waiting for the move to wait on t1"));
+
+  ASSERT_OK(dropper.Execute("DROP INDEX t2_v_idx"));
+  ASSERT_OK(holder.CommitTransaction());
+  ASSERT_OK(move_future.get());
+
+  auto checker = ASSERT_RESULT(Connect());
+  for (const auto* table : {"t1", "t2"}) {
+    ASSERT_EQ(ASSERT_RESULT(checker.FetchRow<std::string>(Format(
+        "SELECT s.spcname FROM pg_class c JOIN pg_tablespace s ON s.oid = c.reltablespace "
+        "WHERE c.oid = '$0'::regclass", table))), "ts2");
+  }
+}
+
 // A DDL blocked on a conflicting object lock used to fail with a transport timeout naming neither
 // the lock nor the holder. This only happens with lock_timeout at its default of 0; setting it arms
 // postgres' timer, which already reports the conflict correctly, so the test shortens the fallback
@@ -3303,6 +3340,55 @@ TEST_F(PgObjectLocksTest, YB_DISABLE_TEST_IN_TSAN(SessionLocksAreReleasedOnBacke
   ASSERT_OK(conn2.Execute("ALTER TABLE test ADD COLUMN v2 INT DEFAULT 0"));
 }
 
+// Aborting the session level txn in the background while it holds session object locks terminates
+// the session, which releases its session object locks.
+TEST_F(PgObjectLocksTest, YB_DISABLE_TEST_IN_TSAN(SessionTerminatedOnSessionTxnAbort)) {
+  auto* ts1 = cluster_->tablet_server(1);
+  auto* ts2 = cluster_->tablet_server(2);
+
+  auto conn1 = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+  auto conn2 = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts2));
+
+  ASSERT_OK(conn1.Execute("CREATE TABLE test(k INT)"));
+  ASSERT_OK(conn1.Execute("INSERT INTO test select generate_series(1, 100)"));
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+      "ysql_yb_disable_wait_for_backends_catalog_version", "false"));
+
+  // Stall the create index after it acquires the session lock on the table.
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_pause_wait_for_lockers", "true"));
+  LogWaiter pause_waiter(ts1, "Pausing due to flag TEST_pause_wait_for_lockers");
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&conn1]() {
+    ASSERT_NOK(conn1.Execute("CREATE INDEX test_k ON test(k)"));
+  });
+  // Unpause on early failure so that the thread above finishes before thread_holder joins it.
+  auto unpause = ScopeExit([this] {
+    WARN_NOT_OK(
+        cluster_->SetFlagOnTServers("TEST_pause_wait_for_lockers", "false"),
+        "Failed to unpause CREATE INDEX");
+  });
+  ASSERT_OK(pause_waiter.WaitFor(MonoDelta::FromSeconds(30 * kTimeMultiplier)));
+
+  ASSERT_OK(conn2.Execute("SET yb_locks_min_txn_age='0ms'"));
+  auto txn_ids = ASSERT_RESULT(conn2.FetchRows<std::string>(
+      "SELECT DISTINCT ybdetails->>'transactionid' FROM pg_locks WHERE granted AND "
+      "relation = 'test'::regclass AND mode = 'ShareUpdateExclusiveLock'"));
+  ASSERT_FALSE(txn_ids.empty());
+
+  LogWaiter abort_waiter(ts1, "was aborted, terminating the session");
+  for (const auto& txn_id : txn_ids) {
+    LOG(INFO) << "Cancelling txn " << txn_id << ": " << ASSERT_RESULT(conn2.FetchRow<bool>(
+        Format("SELECT yb_cancel_transaction('$0')", txn_id)));
+  }
+  ASSERT_OK(abort_waiter.WaitFor(MonoDelta::FromSeconds(30 * kTimeMultiplier)));
+
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_pause_wait_for_lockers", "false"));
+  thread_holder.JoinAll();
+  // Alter should go through since the terminated session's locks are released once its backend is
+  // gone.
+  ASSERT_OK(conn2.Execute("ALTER TABLE test ADD COLUMN v1 INT DEFAULT 0"));
+}
+
 TEST_F(PgObjectLocksTest, ReleaseExpiredLocksInvalidatesCatalogCache) {
   const auto ts1_idx = 1;
   const auto ts2_idx = 2;
@@ -3541,7 +3627,12 @@ void PgObjectLocksTest::TestStaleOpRejectedUnderConflictingLock(StaleOpKind kind
           Format("leader_stepdown $0 $1", status_tablet, locker_ts->uuid())));
       ASSERT_OK(WaitFor(
           [&]() -> Result<bool> {
-            return VERIFY_RESULT(cluster_->GetTabletLeaderIndex(status_tablet)) != origin_idx;
+            auto status_leader_idx = cluster_->GetTabletLeaderIndex(status_tablet);
+            // No leader is reported while the new one is being elected.
+            if (!status_leader_idx.ok() && status_leader_idx.status().IsNotFound()) {
+              return false;
+            }
+            return VERIFY_RESULT(std::move(status_leader_idx)) != origin_idx;
           },
           MonoDelta::FromSeconds(30 * kTimeMultiplier),
           Format("Leader of status tablet $0 to move off the origin", status_tablet)));

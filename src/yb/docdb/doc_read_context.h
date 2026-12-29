@@ -20,13 +20,13 @@
 #include "yb/common/schema_pbutil.h"
 #include "yb/common/wire_protocol.h"
 
+#include "yb/docdb/docdb_fwd.h"
+
 #include "yb/dockv/schema_packing.h"
 
 #include "yb/util/locks.h"
 
 namespace yb::docdb {
-
-YB_STRONGLY_TYPED_BOOL(Index);
 
 struct DocReadContext {
   DocReadContext(

@@ -550,12 +550,13 @@ SocketBackend(StringInfo inBuf)
 						 errmsg("invalid frontend message type %d", qtype)));
 			break;
 
-		case YbConnMgr_ResetAll:
+		case YbConnMgr_GucState:
 			maxmsglen = PQ_LARGE_MESSAGE_LIMIT;
 			if (!YbIsClientYsqlConnMgr())
 				ereport(FATAL,
 						(errcode(ERRCODE_PROTOCOL_VIOLATION),
 						 errmsg("invalid frontend message type %d", qtype)));
+			doing_extended_query_message = false;
 			break;
 
 		case YbConnMgr_ResetGucDefaults:
@@ -564,6 +565,7 @@ SocketBackend(StringInfo inBuf)
 				ereport(FATAL,
 						(errcode(ERRCODE_PROTOCOL_VIOLATION),
 						 errmsg("invalid frontend message type %d", qtype)));
+			doing_extended_query_message = false;
 			break;
 
 		case YbConnMgr_ThrowError:
@@ -5449,7 +5451,7 @@ YbRefreshCacheBetweenStatements(uint64_t catalog_master_version, bool is_retry)
 	PG_END_TRY();
 }
 
-static void
+void
 YBCheckSharedCatalogCacheVersion()
 {
 	/*
@@ -6411,6 +6413,8 @@ static void
 yb_prepare_transaction_for_retry(int attempt, bool is_read_restart, YbRetryKind retry_kind)
 {
 	Assert(retry_kind != YB_RETRY_NONE);
+
+	YbClearDdlStateBeforeRetry();
 
 	if (retry_kind == YB_RETRY_STATEMENT)
 	{
@@ -8586,12 +8590,23 @@ PostgresMain(const char *dbname, const char *username)
 				}
 				break;
 
-			case YbConnMgr_ResetAll:
+			case YbConnMgr_GucState:
 				if (YbIsClientYsqlConnMgr())
 				{
+					int			subtype = pq_getmsgbyte(&input_message);
+					const char *data = input_message.data + input_message.cursor;
+					int			len = input_message.len - input_message.cursor;
+
 					start_xact_command();
-					YbSetYsqlConnMgrGucDefaults(input_message.data,
-												input_message.len);
+					if (subtype == 'D')
+						YbSetYsqlConnMgrGucDefaults(data, len);
+					else if (subtype == 'S')
+						YbSetYsqlConnMgrSessionState(data, len);
+					else
+						ereport(FATAL,
+								(errcode(ERRCODE_PROTOCOL_VIOLATION),
+								 errmsg("invalid ConnMgr session state message subtype %d",
+										subtype)));
 					finish_xact_command();
 					send_ready_for_query = true;
 				}

@@ -2324,6 +2324,7 @@ typedef struct Path
 	bool		ybHasHintedUid; /* force this path using UID? */
 	Cardinality yb_startup_rows;	/* rows that startup_cost pays for */
 	Cost		yb_even_run_cost;	/* run cost spread over all rows */
+	bool		ybHasProhibitedJoin;	/* uses a join the hints prohibit? */
 } Path;
 
 /* Macro for extracting a path's parameterization relids; beware double eval */
@@ -2383,6 +2384,11 @@ typedef struct Path
  * possible to determine at a later stage.
  *
  * 'yb_index_path_info' contains info propagated for YugabyteDB.
+ *
+ * 'yb_bitmap_idx_filters' is the list of RestrictInfos that 'indexselectivity'
+ * counts as storage filters of a bitmap index scan.  The plan of the scan can
+ * apply more filters than these.  Only yb_cost_index() sets the list.  A flat
+ * copy of the path that cost_index() costs again keeps the old list.
  *----------
  */
 typedef struct IndexPath
@@ -2401,6 +2407,7 @@ typedef struct IndexPath
 	int			ybctid_width;
 	YbPlanInfo	yb_plan_info;
 	YbIndexPathInfo yb_index_path_info; /* fields used for YugabyteDB */
+	List	   *yb_bitmap_idx_filters;
 } IndexPath;
 
 /*
@@ -4026,6 +4033,13 @@ typedef struct SemiAntiJoinFactors
  * ojrelids are the outer joins computed at this join (sjinfo's own OJ, if
  *		any, plus any pushed-down OJs completed here); input paths must not
  *		be parameterized by any of these
+ *
+ * YB: yb_disabled_pgs_mask holds PGS_NESTLOOP_MATERIALIZE and
+ * PGS_NESTLOOP_MEMOIZE bits whose nested-loop forms are built even though
+ * pgs_mask clears them.  Their cost still reads pgs_mask, so they count as
+ * disabled.  pg_hint_plan sets it on a join whose nested loop a hint denies,
+ * so that a fallback nested loop can keep its Materialize or Memoize as in
+ * PG15 instead of rescanning the inner side for every outer row.
  */
 typedef struct JoinPathExtraData
 {
@@ -4037,6 +4051,9 @@ typedef struct JoinPathExtraData
 	Relids		param_source_rels;
 	uint64		pgs_mask;
 	Relids		ojrelids;
+
+	/* YB fields */
+	uint64		yb_disabled_pgs_mask;	/* forms to build though disabled */
 } JoinPathExtraData;
 
 /*

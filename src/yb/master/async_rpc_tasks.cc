@@ -610,7 +610,11 @@ void AsyncAlterTable::HandleResponse(int attempt) {
             master_->catalog_manager()->PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails(
                 table(), tablet_id(), cdc_sdk_stream_id_, resp_.cdc_sdk_snapshot_safe_op_id(),
                 HybridTime::FromPB(resp_.propagated_hybrid_time()),
-                cdc_sdk_require_history_cutoff_),
+                cdc_sdk_require_history_cutoff_,
+                cdc_alter_batch_tracker_
+                    ? cdc_alter_batch_tracker_->update_existing_tablet_row_only()
+                    : UpdateExistingTabletRowOnly::kFalse,
+                cdc_alter_batch_tracker_ ? cdc_alter_batch_tracker_->active_time() : std::nullopt),
             Format(
               "$0 failed while populating cdc_state table in AsyncAlterTable::HandleResponse. "
               "Response $1", description(),
@@ -1264,8 +1268,15 @@ void AsyncAddTableToTablet::HandleResponse(int attempt) {
     VLOG_WITH_FUNC(1) << "Marking table " << table_->ToString() << " as RUNNING";
     Status s = master_->catalog_manager()->PromoteTableToRunningState(table_, epoch());
     if (!s.ok()) {
-      auto started_hiding_or_deleting = table_->LockForRead()->started_hiding_or_deleting();
-      (started_hiding_or_deleting ? LOG(WARNING) : LOG(DFATAL))
+      // The sys catalog write is expected to fail when the master is shutting down, in shell mode,
+      // no longer the ready leader, or has a new leader epoch; IsEpochValid checks all of these.
+      // The catalog reload resends AddTableToTablet for a PREPARING table.
+      // Release the table lock before IsEpochValid, which takes catalog manager and raft locks.
+      bool expected_failure = table_->LockForRead()->started_hiding_or_deleting();
+      if (!expected_failure) {
+        expected_failure = !master_->catalog_manager()->IsEpochValid(epoch()).ok();
+      }
+      (expected_failure ? LOG(WARNING) : LOG(DFATAL))
           << "Error updating table " << table_->ToString() << ": " << s;
       TransitionToFailedState(MonitoredTaskState::kRunning, s);
       return;

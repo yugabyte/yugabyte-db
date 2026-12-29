@@ -332,6 +332,8 @@ class DocDBRocksDBUtil : public SchemaPackingProvider {
   Result<CompactionSchemaInfo> ColocationPacking(
       ColocationId colocation_id, uint32_t schema_version, HybridTime history_cutoff) override;
 
+  bool MayHaveVectorReverseMapping() override { return true; }
+
  private:
   std::atomic<int64_t> monotonic_counter_{0};
   std::optional<DocWriteBatch> doc_write_batch_;

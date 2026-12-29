@@ -111,13 +111,13 @@ class YsqlMajorUpgradeRpcsTest : public YsqlMajorUpgradeTestBase {
     RETURN_NOT_OK(ValidateYsqlMajorCatalogUpgradeState(
         master::YSQL_MAJOR_CATALOG_UPGRADE_PENDING_FINALIZE_OR_ROLLBACK));
 
-    LOG(INFO) << "Restarting yb-tserver " << kMixedModeTserverPg15 << " in current version";
-    auto mixed_mode_pg15_tserver = cluster_->tablet_server(kMixedModeTserverPg15);
+    LOG(INFO) << "Restarting yb-tserver " << kMixedModeTserverNew << " in current version";
+    auto mixed_mode_new_tserver = cluster_->tablet_server(kMixedModeTserverNew);
     RETURN_NOT_OK(RestartTServerInCurrentVersion(
-        *mixed_mode_pg15_tserver, /*wait_for_cluster_to_stabilize=*/true));
+        *mixed_mode_new_tserver, /*wait_for_cluster_to_stabilize=*/true));
 
-    RETURN_NOT_OK(InsertRowInSimpleTableAndValidate(kMixedModeTserverPg11));
-    RETURN_NOT_OK(InsertRowInSimpleTableAndValidate(kMixedModeTserverPg15));
+    RETURN_NOT_OK(InsertRowInSimpleTableAndValidate(kMixedModeTserverOld));
+    RETURN_NOT_OK(InsertRowInSimpleTableAndValidate(kMixedModeTserverNew));
 
     RETURN_NOT_OK(FinalizeUpgradeFromMixedMode());
 
