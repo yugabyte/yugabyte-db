@@ -439,7 +439,7 @@ public class OtelCollectorBinaryValidationTest {
     try {
       exited = process.waitFor(60, TimeUnit.SECONDS);
     } finally {
-      // Runs on timeout and on interrupt; stopAll re-sets the interrupt flag.
+      // Runs on timeout and on interrupt; the InterruptedException then reaches the caller.
       if (process.isAlive()) {
         stopAll(List.of(process));
       }

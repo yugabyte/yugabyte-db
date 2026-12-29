@@ -422,9 +422,16 @@ externalResolvers := {
 // run after the Java tests, and a failure fails `sbt test`. testDependentArtifacts can't carry
 // this: sbt ignores its exit status.
 (Test / test) := {
-  // The collector binary tests need the third-party archive on a fresh Jenkins agent.
+  // The collector binary tests need the third-party archive on a fresh Jenkins agent. A failed
+  // download only makes them skip, so .result keeps it from stopping the other tests.
+  val download = downloadThirdPartyDeps.result.value
   val javaTests =
-    (Test / test).dependsOn(testDependentArtifacts, downloadThirdPartyDeps).result.value
+    (Test / test).dependsOn(testDependentArtifacts, downloadThirdPartyDeps.result).result.value
+  download match {
+    case Value(0) =>
+    case Value(status) => ybLog(s"WARNING: third-party download failed with status $status")
+    case Inc(cause) => ybLog(s"WARNING: third-party download failed: ${cause.directCause.orNull}")
+  }
   ybLog("Testing support bundle Go helpers...")
   val goStatus = Process("bash devops/supportbundle/run_go_tests.sh", baseDirectory.value).!
   javaTests.toEither.left.foreach(incomplete => throw incomplete)
@@ -585,8 +592,11 @@ downloadThirdPartyDeps := {
   val downloadedMarkerPath = Paths.get("/opt/third-party/downloaded");
   if (downloadThirdPartyDeps.inputFileChanges.hasChanges || !Files.exists(downloadedMarkerPath)) {
     ybLog("Downloading third-party dependencies...")
-    val status = Process("wget -Nqi thirdparty-dependencies.txt -P /opt/third-party -c", baseDirectory.value / "support").!
-    // A failed download must not mark the deps as present, or later runs skip the retry.
+    // sbt records the new inputs even on failure, so only a missing marker makes the next run
+    // retry. A marker from an older download must go too.
+    Files.deleteIfExists(downloadedMarkerPath)
+    val status = Process("wget -Nqi thirdparty-dependencies.txt -P /opt/third-party -c",
+      baseDirectory.value / "support").!
     if (status == 0) {
       Files.write(downloadedMarkerPath, "true".getBytes(StandardCharsets.UTF_8))
     }
