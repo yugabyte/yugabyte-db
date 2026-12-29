@@ -12,7 +12,9 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableMap;
+import com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCommandExecutor.CommandType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.TransferXClusterCerts;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.ModelFactory;
@@ -22,6 +24,7 @@ import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.certmgmt.CertConfigType;
 import com.yugabyte.yw.forms.CertsRotateParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
 import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.CustomerTask;
@@ -34,9 +37,12 @@ import com.yugabyte.yw.models.helpers.TaskType;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
@@ -560,5 +566,61 @@ public class CertsRotateKubernetesUpgradeTest extends KubernetesUpgradeTaskTest 
     assertEquals(taskInfo.getErrorMessage(), State.Success, taskInfo.getTaskState());
     assertTrue(positionsOf(taskInfo.getUuid(), TaskType.TransferXClusterCerts).isEmpty());
     assertTrue(uploadedToPeer.isEmpty());
+  }
+
+  @Test
+  public void testCertHotReloadGivesReadReplicaPodsTheirOwnYbcFlags() throws Exception {
+    enableTls(true /* clientToNode */);
+    // Non-restart rotation needs a version with cert reload.
+    setImmutableYbcUniverseState(
+        false /* useYbdbInbuiltYbc */,
+        "2025.2.0.0-b1",
+        UniverseDefinitionTaskParams.SoftwareUpgradeState.Ready);
+    Cluster readReplica = addReadReplicaCluster();
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.setEnableYbc(true);
+              details.setYbcInstalled(true);
+              details.getPrimaryCluster().userIntent.ybcFlags = new HashMap<>(Map.of("v", "1"));
+              details.getClusterByUuid(readReplica.uuid).userIntent.ybcFlags =
+                  new HashMap<>(Map.of("v", "1", "max_concurrent_uploads", "4"));
+              // The cert hot reload needs masters to reload.
+              details.nodeDetailsSet.stream()
+                  .filter(n -> n.placementUuid.equals(details.getPrimaryCluster().uuid))
+                  .forEach(n -> n.isMaster = true);
+              u.setUniverseDetails(details);
+            },
+            false /* incrementVersion */);
+    CertsRotateParams params = rotationParams(true /* clientToNode */);
+    params.upgradeOption = UpgradeOption.NON_RESTART_UPGRADE;
+    params.clusters = defaultUniverse.getUniverseDetails().clusters;
+    // Adding the read replica bumped the universe version past what submitTask expects.
+    params.expectedUniverseVersion = -1;
+
+    TaskInfo taskInfo =
+        waitForTask(commissioner.submit(TaskType.CertsRotateKubernetesUpgrade, params));
+
+    assertEquals(taskInfo.getErrorMessage(), State.Success, taskInfo.getTaskState());
+    Set<String> readReplicaPods =
+        universe().getTserversInCluster(readReplica.uuid).stream()
+            .map(n -> n.nodeName)
+            .collect(Collectors.toSet());
+    List<JsonNode> copyPackages =
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.KubernetesCommandExecutor)
+            .map(TaskInfo::getTaskParams)
+            .filter(p -> CommandType.COPY_PACKAGE.name().equals(p.path("commandType").asText()))
+            .collect(Collectors.toList());
+    assertTrue(
+        copyPackages.stream()
+            .anyMatch(p -> readReplicaPods.contains(p.path("ybcServerName").asText())));
+    for (JsonNode p : copyPackages) {
+      String pod = p.path("ybcServerName").asText();
+      String uploads = p.path("ybcGflags").path("max_concurrent_uploads").asText(null);
+      assertEquals(pod, readReplicaPods.contains(pod) ? "4" : null, uploads);
+    }
   }
 }
