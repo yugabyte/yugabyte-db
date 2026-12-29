@@ -293,6 +293,7 @@ so we reject these DDLs.
 
 If `enable_manual_ddl_replication` is set, `HandleSourceDDLEnd` skips all
 analysis and replicates the query verbatim with a `manual_replication` marker.
+When the DDL is captured for logical replication, only a superuser may do this.
 
 ## Target flow
 

@@ -1376,6 +1376,11 @@ YbExecuteReplicatedDdl(YbReplicatedDdl *ddl, Oid subid)
 		ereport(LOG,
 				(errmsg("logical replication replayed replicated DDL"),
 				 errdetail("%s", ctx.query)));
+	else if (manual)
+		ereport(LOG,
+				(errmsg("logical replication did not run a replicated DDL that is marked for manual replication"),
+				 errdetail("%s", ctx.query ? ctx.query : ""),
+				 errhint("Make the change on the subscriber by hand if it is still missing.")));
 }
 
 /*

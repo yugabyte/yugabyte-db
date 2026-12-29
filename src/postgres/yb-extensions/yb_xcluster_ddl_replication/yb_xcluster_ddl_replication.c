@@ -28,6 +28,7 @@
 #include "executor/spi.h"
 #include "extension_util.h"
 #include "json_util.h"
+#include "miscadmin.h"
 #include "nodes/queryjumble.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_expr.h"
@@ -635,6 +636,25 @@ QueueUnsupportedDdl(CommandTag tag, Oid userid)
 }
 
 /*
+ * A manual DDL makes a logical replication subscriber differ from the publisher
+ * until somebody runs it there, so that is for a superuser to decide.  Neither
+ * the user a SECURITY DEFINER function runs as nor SET ROLE to an ordinary role
+ * changes the answer.
+ */
+static void
+CheckManualReplicationAllowed(void)
+{
+	if (superuser_arg(GetSessionUserId()) || superuser_arg(GetOuterUserId()))
+		return;
+	ereport(ERROR,
+			(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+			 errmsg("permission denied to run DDL with "
+					"yb_xcluster_ddl_replication.enable_manual_ddl_replication on"),
+			 errdetail("Only a superuser may do this in a database whose DDL is "
+					   "captured for logical replication.")));
+}
+
+/*
  * REASSIGN OWNED fires no event triggers, so the ProcessUtility hook calls
  * this.
  */
@@ -646,13 +666,17 @@ HandleSourceReassignOwned(void)
 	Oid			save_userid;
 	int			save_sec_context;
 
-	if (!capture_for_logical_replication || enable_manual_ddl_replication ||
-		InsideProcessedDdlSubtree() ||
+	if (!capture_for_logical_replication || InsideProcessedDdlSubtree() ||
 		!OidIsValid(get_extension_oid(YB_XCLUSTER_DDL_REPLICATION_NAME, true)))
 		return;
 	FetchReplicationRole();
 	if (!IsLogicalReplicationCapture())
 		return;
+	if (enable_manual_ddl_replication)
+	{
+		CheckManualReplicationAllowed();
+		return;
+	}
 
 	INIT_MEM_CONTEXT_AND_SPI_CONNECT("yb_xcluster_ddl_replication.HandleSourceReassignOwned context");
 
@@ -962,6 +986,9 @@ HandleSourceDDLStart(EventTriggerData *trig_data)
 	ClearUnsupportedDdl();
 	if (enable_manual_ddl_replication)
 	{
+		if (IsLogicalReplicationCapture())
+			CheckManualReplicationAllowed();
+
 		/*
 		 * Always replicate manual DDLs regardless of what they are.
 		 * Will show up on the target with a manual_replication field set.

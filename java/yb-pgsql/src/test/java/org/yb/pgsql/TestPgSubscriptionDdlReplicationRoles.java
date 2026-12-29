@@ -13,8 +13,11 @@
 package org.yb.pgsql;
 
 import static org.yb.AssertionWrappers.assertEquals;
+import static org.yb.AssertionWrappers.assertFalse;
 
 import java.sql.Connection;
+import java.sql.Statement;
+import java.util.List;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -24,6 +27,8 @@ import org.yb.YBTestRunner;
 /** Replicated DDL of a role that is not a superuser. */
 @RunWith(value = YBTestRunner.class)
 public class TestPgSubscriptionDdlReplicationRoles extends BasePgSubscriptionDdlReplicationTest {
+  private static final String MANUAL = "yb_xcluster_ddl_replication.enable_manual_ddl_replication";
+
   @Before
   public void createRole() throws Exception {
     exec(connection, "CREATE ROLE ddl_role LOGIN");
@@ -58,5 +63,32 @@ public class TestPgSubscriptionDdlReplicationRoles extends BasePgSubscriptionDdl
     assertEquals("rows", "2", scalar(subConn, "SELECT count(*) FROM r"));
     assertEquals("owner of the table", "ddl_role",
                  scalar(subConn, "SELECT relowner::regrole FROM pg_class WHERE relname = 'r'"));
+  }
+
+  /** Only a superuser may run a DDL that the subscriber leaves to the operator. */
+  @Test
+  public void testManualReplicationNeedsSuperuser() throws Exception {
+    createAllTablesPubSub("copy_data = false");
+
+    try (Connection conn = connectAsDdlRole(); Statement stmt = conn.createStatement()) {
+      exec(conn, "SET " + MANUAL + " = on");
+      runInvalidQuery(stmt, "CREATE TABLE r (id INT PRIMARY KEY)", "permission denied to run DDL");
+      runInvalidQuery(stmt, "REASSIGN OWNED BY ddl_role TO ddl_role",
+                      "permission denied to run DDL");
+      exec(conn, "SET " + MANUAL + " = off");
+      exec(conn, "CREATE TABLE r (id INT PRIMARY KEY)");
+    }
+    waitForCatchup();
+    assertEquals("table r", "r", scalar(subConn, "SELECT to_regclass('r')"));
+
+    List<String> lines = watchLogsFor("marked for manual replication");
+    exec(pubConn, "SET " + MANUAL + " = on");
+    exec(pubConn, "SET ROLE ddl_role");
+    exec(pubConn, "ALTER TABLE r ADD COLUMN by_hand INT");
+    exec(pubConn, "RESET ROLE");
+    exec(pubConn, "RESET " + MANUAL);
+    waitForLogLine(lines, "the DDL that did not run");
+    waitForCatchup();
+    assertFalse("the DDL ran", subscriberHasColumn("r", "by_hand"));
   }
 }

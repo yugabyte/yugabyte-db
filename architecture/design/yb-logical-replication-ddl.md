@@ -76,7 +76,7 @@ What the subscriber uses from `yb_data`, as xCluster writes it today:
 | `user`, `schema` | Role and `search_path` head for the replay. |
 | `variables` | Applied, except `default_tablespace`. |
 | `new_rel_map` | `rel_name`, `rel_namespace`, `is_index` of created relations: table membership and index names. OIDs and colocation ids are ignored. |
-| `manual_replication` | Entry is not executed. |
+| `manual_replication` | Entry is not executed, and the subscriber logs that. The logical replication capture lets only a superuser run DDL with `enable_manual_ddl_replication` on. |
 | `unsupported` | Written only by the logical replication capture. The subscriber stops on the entry. |
 
 The capture is xCluster's source role (`FetchReplicationRole()` makes the database a source) with
@@ -704,7 +704,7 @@ Java classes, one cluster:
 - `TestPgSubscriptionDdlReplicationFailures`: retry after a fix, `SKIP`, malformed queue rows, a
   local transaction that holds the table, a lock timeout, a deadlock, local DDL at the same time, a
   refresh before the DDL is replayed, a worker killed between and during commits.
-- `TestPgSubscriptionDdlReplicationRoles`: DDL of a role that is not a superuser.
+- `TestPgSubscriptionDdlReplicationRoles`: DDL of a role that is not a superuser, and manual DDL.
 - `TestPgSubscriptionDdlOnlineIndex`: online index builds. Local writes during one, kinds of
   indexes, a worker killed during the build and before the entry is recorded, a unique violation, a
   name that a local index holds, two subscriptions that build at once, the index left by a skipped
