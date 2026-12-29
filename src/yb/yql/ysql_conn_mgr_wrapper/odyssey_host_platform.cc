@@ -13,13 +13,16 @@
 
 
 // Compiled into the odyssey executable (see yb_setup_odyssey in YugabyteFunctions.cmake), not into
-// the ysql_conn_mgr_wrapper library: the services act on the heap of the process that calls them.
+// the ysql_conn_mgr_wrapper library: the services act on the process that calls them.
 
 #include "odyssey/sources/host_platform.h"
 
-#ifdef YB_GOOGLE_TCMALLOC
-
+#include <stdlib.h>
 #include <string.h>
+
+#include "yb/util/logging.h"
+
+#ifdef YB_GOOGLE_TCMALLOC
 
 #include <string>
 #include <vector>
@@ -90,3 +93,14 @@ bool od_host_release_free_memory() {
 }
 
 #endif  // YB_GOOGLE_TCMALLOC
+
+// The tserver key, which Postgres checks with the yb-tserver-key HBA method. YsqlConnMgrWrapper
+// sets the variable when it starts the pooler.
+char* od_host_server_password() {
+  const char* tserver_key = getenv("YB_YSQL_CONN_MGR_PASSWORD");
+  if (!tserver_key) {
+    LOG(ERROR) << "YB_YSQL_CONN_MGR_PASSWORD is not set";
+    return nullptr;
+  }
+  return strdup(tserver_key);
+}

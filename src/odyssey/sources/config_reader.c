@@ -2774,16 +2774,13 @@ int od_config_reader_import(od_config_t *config, od_rules_t *rules,
 }
 
 void yb_read_conf_from_env_var(od_rules_t *rules, od_config_t *config,
-			       od_logger_t *logger)
+			       od_logger_t *logger, const char *yb_password)
 {
 #if YB_POOL_MODE == POOL_PER_DB
 	char *yb_username = ("YB_YSQL_CONN_MGR_USER");
 	const int yb_username_len = strlen(yb_username);
 #endif
 
-	const char *yb_password = getenv("YB_YSQL_CONN_MGR_PASSWORD");
-
-	/* strlen returns 0 if the env var is not set. */
 	const int yb_password_len = strlen(yb_password);
 
 	const char *yb_ctrl_username = getenv("YB_YSQL_CONN_MGR_USER");
@@ -2797,8 +2794,8 @@ void yb_read_conf_from_env_var(od_rules_t *rules, od_config_t *config,
 	}
 
 	/*
-	 * YB: Connections from Ysql Connection Manager will be authenticated
-	 * via yb-tserver-key. Control connections use yb_ctrl_username and
+	 * YB: Connections to the server are authenticated with the password that
+	 * the host platform provides. Control connections use yb_ctrl_username and
 	 * yb_ctrl_dbname. Therefore, all three must be non-null.
 	 */
 	assert(yb_ctrl_username != NULL);
