@@ -19,7 +19,7 @@ import (
 var Postgres = &postgresCheck{
 	"postgres",
 	true,
-	[]int{14}, // supportedMajorVersions
+	[]int{18}, // supportedMajorVersions
 }
 
 type postgresCheck struct {
@@ -143,7 +143,8 @@ func (p postgresCheck) testExistingPostgres() error {
 	pgMajorVersion := -1
 	pgMajorVersion, _ = strconv.Atoi(strings.Split(pgVersion, ".")[0])
 	if !slices.Contains(p.supportedMajorVersions, pgMajorVersion) {
-		return fmt.Errorf("Unsupported postgres major version %d", pgMajorVersion)
+		return fmt.Errorf("Unsupported postgres major version %d, supported major versions: %v",
+			pgMajorVersion, p.supportedMajorVersions)
 	}
 	log.Debug("validated existing postgres version")
 	return nil
