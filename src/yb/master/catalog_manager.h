@@ -3125,6 +3125,14 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // pg catalog tables.
   Result<std::shared_ptr<TablespaceIdToReplicationInfoMap>> GetYsqlTablespaceInfo();
 
+  // Reads the PG schema name of a YSQL table from the PG catalog as of read_time. Returns nullopt
+  // only when the table has no committed pg_class row as of read_time (an orphaned or mid-DDL
+  // DocDB table). Every other error is returned, so that a caller cannot mistake a failed read
+  // for such a table and fall back to the schema name stored with the DocDB table, which
+  // ALTER SCHEMA RENAME leaves stale (#26196).
+  Result<std::optional<std::string>> GetPgSchemaNameIfCommitted(
+      const PgTableAllOids& oids, const ReadHybridTime& read_time) const;
+
   // Look up pg schema name from PG catalog for a YSQL table. Returns nullopt when lookup should
   // be skipped (e.g. system_postgres.sequences_data) or fails.
   std::optional<std::string> LookupPgSchemaNameForTable(

@@ -721,30 +721,24 @@ Status CatalogManager::RepackSnapshotsForBackup(
           // - Orphaned tables: dropped in YSQL but still present in DocDB.
           // - Temporary tables: created during an ongoing DDL operation when the snapshot was
           // taken.
-          const auto res = GetYsqlManager().GetPgSchemaName(
-              VERIFY_RESULT(table_info->GetPgTableAllOids()), snapshot_hybrid_time);
-          if (!res.ok()) {
+          const auto pg_schema_name = VERIFY_RESULT(GetPgSchemaNameIfCommitted(
+              VERIFY_RESULT(table_info->GetPgTableAllOids()), snapshot_hybrid_time));
+          if (!pg_schema_name) {
             // Handle the case where the table was dropped in YSQL but not in DocDB.
             // This can occur in two scenarios:
             // - Before DDL atomicity was implemented, where PG and DocDB drops were not always in
             // sync.
             // - A snapshot is being exported in the middle of a DDL operation.
             // If this occurs don't block the entire backup. Instead, skip exporting this table.
-            if (res.status().IsNotFound() &&
-                MasterError(res.status()) == MasterErrorPB::DOCDB_TABLE_NOT_COMMITTED) {
-              LOG(WARNING) << "Skipping backup of table " << table_info->id() << " : " << res;
-              // Keep track of table so we skip its tablets as well. Note, since tablets
-              // always follow their table in sys_entry, we don't need to check previous
-              // tablet entries.
-              tables_to_skip.insert(table_info->id());
-              continue;
-            }
-
-            // Other errors cannot be skipped.
-            return res.status();
+            LOG(WARNING) << "Skipping backup of table " << table_info->id()
+                         << ": not committed in the PG catalog as of " << snapshot_hybrid_time.read;
+            // Keep track of table so we skip its tablets as well. Note, since tablets
+            // always follow their table in sys_entry, we don't need to check previous
+            // tablet entries.
+            tables_to_skip.insert(table_info->id());
+            continue;
           }
-          const string pg_schema_name = res.get();
-          VLOG(1) << "PG Schema: " << pg_schema_name << " for table " << table_info->ToString();
+          VLOG(1) << "PG Schema: " << *pg_schema_name << " for table " << table_info->ToString();
           // If this DocDB table is an index, check pg_index.indisvalid as of the snapshot time and
           // skip exporting invalid indexes.
           if (table_info->is_index()) {
@@ -760,7 +754,7 @@ Status CatalogManager::RepackSnapshotsForBackup(
               continue;
             }
           }
-          pg_schema_name_to_set = pg_schema_name;
+          pg_schema_name_to_set = *pg_schema_name;
 
           // Repair schema version skew between the snapshotted SysTablesEntryPB and the current
           // in-memory state. The snapshot coordinator may have captured an older schema version
@@ -1703,19 +1697,23 @@ Result<CatalogManager::BackupEntriesAndTabletLimitInfo> CatalogManager::GetBacku
     }
     // The import pairs this table with a table that the schema dump created, by table name and PG
     // schema name. ALTER SCHEMA RENAME leaves the schema name stored with the DocDB table stale
-    // (#26196), so use the PG catalog as of read_time, which is what the dump reads.
-    auto pg_schema_name = GetYsqlManager().GetPgSchemaName(
-        VERIFY_RESULT(table_ptr->GetPgTableAllOids()), ReadHybridTime::SingleTime(read_time));
-    if (pg_schema_name.ok()) {
+    // (#26196), so use the PG catalog as of read_time, which is what the dump reads. A failed
+    // read fails the clone: the stored name could pair the table with another table's rows.
+    auto pg_schema_name = VERIFY_RESULT(GetPgSchemaNameIfCommitted(
+        VERIFY_RESULT(table_ptr->GetPgTableAllOids()), ReadHybridTime::SingleTime(read_time)));
+    if (pg_schema_name) {
       table_with_tablets.pg_schema_name = std::move(*pg_schema_name);
-    } else if (pg_schema_name.status().IsNotFound() &&
-               MasterError(pg_schema_name.status()) == MasterErrorPB::DOCDB_TABLE_NOT_COMMITTED) {
-      // The dump does not create this table. Keep the stored name: with an empty one the import
-      // would pair it with a table of the same name in any schema.
+    } else {
+      // The dump does not create this table, so the import has no table to pair it with. Leaving
+      // such tables out of the clone is #28814. Until then keep the stored name, as before: with
+      // an empty one the import would pair the table with a table of the same name in any
+      // schema. The stored name can itself be stale, so the import may still pair the table with
+      // a same-named table of another schema.
+      LOG(WARNING) << "Table " << table_id << " is not committed in the PG catalog as of "
+                   << read_time << ", cloning it with its stored schema name "
+                   << table_with_tablets.table_entry.schema().deprecated_pgschema_name();
       table_with_tablets.pg_schema_name =
           table_with_tablets.table_entry.schema().deprecated_pgschema_name();
-    } else {
-      return pg_schema_name.status();
     }
   }
   // Populate the backup_entries with SysTablesEntry and SysTabletsEntry.

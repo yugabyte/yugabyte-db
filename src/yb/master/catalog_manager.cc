@@ -9402,6 +9402,19 @@ Result<NamespaceId> CatalogManager::GetTableNamespaceId(TableId table_id) {
   return table->namespace_id();
 }
 
+Result<std::optional<std::string>> CatalogManager::GetPgSchemaNameIfCommitted(
+    const PgTableAllOids& oids, const ReadHybridTime& read_time) const {
+  auto pgschema_name = ysql_manager_->GetPgSchemaName(oids, read_time);
+  if (pgschema_name.ok()) {
+    return std::move(*pgschema_name);
+  }
+  if (pgschema_name.status().IsNotFound() &&
+      MasterError(pgschema_name.status()) == MasterErrorPB::DOCDB_TABLE_NOT_COMMITTED) {
+    return std::nullopt;
+  }
+  return pgschema_name.status();
+}
+
 std::optional<std::string> CatalogManager::LookupPgSchemaNameForTable(
     const TableInfo& table, const ReadHybridTime& read_time) const {
   if (!table.ShouldLookupPgSchemaName()) {
@@ -9416,21 +9429,20 @@ std::optional<std::string> CatalogManager::LookupPgSchemaNameForTable(
     return std::nullopt;
   }
 
-  auto pgschema_name = ysql_manager_->GetPgSchemaName(*pg_tbl_oids, read_time);
-  if (!pgschema_name.ok() || pgschema_name->empty()) {
-    // DOCDB_TABLE_NOT_COMMITTED is expected for orphaned / mid-DDL DocDB tables.
-    const bool expected_not_committed = !pgschema_name.ok()
-        && MasterError(pgschema_name.status()) == MasterErrorPB::DOCDB_TABLE_NOT_COMMITTED;
-    (expected_not_committed ? LOG(INFO) : LOG(WARNING))
-        << "Unable to find schema name for "
-        << (expected_not_committed ? "not committed " : "")
-        << "YSQL table " << table.namespace_name()
-        << "." << table.name() << " id " << table.id()
-        << " due to error: " << pgschema_name;
-    return std::nullopt;
+  auto pgschema_name = GetPgSchemaNameIfCommitted(*pg_tbl_oids, read_time);
+  if (pgschema_name.ok() && *pgschema_name && !(*pgschema_name)->empty()) {
+    return std::move(**pgschema_name);
   }
 
-  return std::move(*pgschema_name);
+  // A table that is not committed is expected: an orphaned or mid-DDL DocDB table.
+  const bool expected_not_committed = pgschema_name.ok() && !*pgschema_name;
+  (expected_not_committed ? LOG(INFO) : LOG(WARNING))
+      << "Unable to find schema name for "
+      << (expected_not_committed ? "not committed " : "")
+      << "YSQL table " << table.namespace_name()
+      << "." << table.name() << " id " << table.id()
+      << (pgschema_name.ok() ? "" : Format(" due to error: $0", pgschema_name.status()));
+  return std::nullopt;
 }
 
 Status CatalogManager::GetTableSchema(const GetTableSchemaRequestPB* req,
