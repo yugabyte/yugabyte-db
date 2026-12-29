@@ -140,6 +140,22 @@ properties:
     description: Whether OpenTelemetry Collector is enabled for universe
     type: boolean
     x-yba-api-visibility: internal
+  aeon_integration_uuid:
+    description: |
+      The Aeon integration the universe's Perf Advisor data is sent to, when it is registered in
+      online mode against one.
+    type: string
+    format: uuid
+    readOnly: true
+    x-yba-api-visibility: internal
+  pa_metrics_scrape_interval_sec:
+    description: |
+      How often the universe's nodes are scraped for its Aeon integration, in seconds, as last
+      applied to them. Absent while the nodes send nothing to an Aeon integration.
+    type: integer
+    format: int32
+    readOnly: true
+    x-yba-api-visibility: internal
   fips_enabled:
     description: Whether FIPS compatibility is enabled for universe
     type: boolean

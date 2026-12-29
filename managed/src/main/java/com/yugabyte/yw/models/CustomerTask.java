@@ -238,6 +238,9 @@ public class CustomerTask extends Model {
     @EnumValue("RollbackResizeNode")
     RollbackResizeNode,
 
+    @EnumValue("RollbackGFlagsUpgrade")
+    RollbackGFlagsUpgrade,
+
     @Deprecated
     @EnumValue("UpdateCert")
     UpdateCert,
@@ -541,6 +544,8 @@ public class CustomerTask extends Model {
           return completed ? "Upgraded to Systemd" : "Upgrading to Systemd";
         case GFlagsUpgrade:
           return completed ? "Upgraded GFlags" : "Upgrading GFlags";
+        case RollbackGFlagsUpgrade:
+          return completed ? "Rolled back gflags upgrade" : "Rolling back gflags upgrade";
         case KubernetesOverridesUpgrade:
           return completed ? "Upgraded Kubernetes Overrides" : "Upgrading Kubernetes Overrides";
         case EditKubernetesUniverse:

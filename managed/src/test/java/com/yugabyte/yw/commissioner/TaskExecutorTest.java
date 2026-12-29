@@ -122,6 +122,7 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
           TaskType.BackupUniverse,
           TaskType.ResizeNode,
           TaskType.RollbackResizeNode,
+          TaskType.RollbackGFlagsUpgrade,
           TaskType.StartNodeInUniverse,
           TaskType.StopNodeInUniverse,
           TaskType.CloudProviderDelete,
