@@ -30,9 +30,6 @@
 
 namespace yb::tserver {
 
-// The expiration of a session after ClientSession::Expire. Touch never moves it forward.
-constexpr CoarseTimePoint kExpiredSessionTime = CoarseTimePoint::min();
-
 // A client session trackable by SessionRegistry.
 class ClientSession {
  public:
@@ -40,10 +37,9 @@ class ClientSession {
 
   virtual uint64_t id() const = 0;
   virtual CoarseTimePoint expiration() const = 0;
-  // Postpones the session expiration, unless the session was expired with Expire.
+  // Postpones the session expiration.
   virtual void Touch() = 0;
-  // Expires the session for good: from now on, Touch does not postpone the expiration.
-  virtual void Expire() = 0;
+  virtual void SetExpiration(CoarseTimePoint value) = 0;
 
   virtual void StartShutdown(bool service_shutting_down) = 0;
   virtual bool ReadyToShutdown() const = 0;
@@ -67,7 +63,7 @@ class ClientSessionBase : public ClientSession {
   }
 
   void Touch() override;
-  void Expire() override;
+  void SetExpiration(CoarseTimePoint value) override;
 
  private:
   CoarseTimePoint NewExpiration() const;
@@ -110,8 +106,7 @@ class SessionRegistryBase {
 
   Status Insert(const ClientSessionPtr& session);
 
-  // Requests expiry of the given session at the next expiration check. Requests that touch the
-  // session after this call do not keep it alive.
+  // Requests expiry of the given session at the next expiration check.
   void Expire(uint64_t session_id);
 
   size_t Count();

@@ -7408,7 +7408,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
       // The transaction coordinator expires the transaction that holds the slot lock after 2
       // missed heartbeats (1s). The walsender's tserver only learns of it from a real heartbeat,
-      // as it would once a partition heals, and then ends the walsender's session.
+      // as it would once a partition heals, and then terminates the walsender.
       setTxnHeartbeatsDisabled(true);
       Thread.sleep(5000 * kMultiplier);
       setTxnHeartbeatsDisabled(false);

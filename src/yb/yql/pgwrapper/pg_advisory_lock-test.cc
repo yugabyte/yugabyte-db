@@ -113,8 +113,8 @@ class PgAdvisoryLockTest : public PgAdvisoryLockTestBase {
 
   // Session expiration / heartbeat interval to configure. Tests that exercise expired-session
   // cleanup use the short default; tests that do not should return a larger value so that a
-  // transient reactor stall under load cannot expire a live session (which would fail its next
-  // query as FATAL).
+  // transient reactor stall under load cannot expire a live session (which would DFATAL from the
+  // next heartbeat in debug builds).
   virtual int GetExpiredSessionCleanupMs() {
     return kExpiredSessionCleanupMs;
   }
