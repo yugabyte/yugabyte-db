@@ -254,3 +254,20 @@ SELECT yb_data FROM yb_xcluster_ddl_replication.replicated_ddls ORDER BY ddl_end
 (2 rows)
 
 DROP TABLE manual_base;
+-- Test 9: DROP ... CASCADE of a PRIMARY KEY column
+CALL TEST_reset();
+CREATE DOMAIN key_domain AS int;
+CREATE TABLE base_table9(a key_domain PRIMARY KEY, b int);
+-- triggers table rewrite
+DROP DOMAIN key_domain CASCADE;
+NOTICE:  drop cascades to column a of table base_table9
+-- verify the table rewrite are captured
+SELECT yb_data FROM TEST_filtered_ddl_queue() ORDER BY ddl_end_time;
+                                                                                                                                                                                                                                                                                                      yb_data                                                                                                                                                                                                                                                                                                       
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"user": "yugabyte", "query": "CREATE DOMAIN key_domain AS int", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE DOMAIN"}
+ {"user": "yugabyte", "query": "CREATE TABLE base_table9(a key_domain PRIMARY KEY, b int)", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE TABLE", "new_rel_map": [{"rel_name": "base_table9", "relfile_oid": "***", "rel_namespace": "public"}]}
+ {"user": "yugabyte", "query": "DROP DOMAIN key_domain CASCADE", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "DROP DOMAIN", "new_rel_map": [{"rel_name": "base_table9", "relfile_oid": "***", "rel_namespace": "public"}]}
+(3 rows)
+
+DROP TABLE base_table9;

@@ -143,3 +143,15 @@ SELECT yb_data FROM yb_xcluster_ddl_replication.replicated_ddls ORDER BY ddl_end
 
 DROP TABLE manual_base;
 
+-- Test 9: DROP ... CASCADE of a PRIMARY KEY column
+CALL TEST_reset();
+CREATE DOMAIN key_domain AS int;
+CREATE TABLE base_table9(a key_domain PRIMARY KEY, b int);
+
+-- triggers table rewrite
+DROP DOMAIN key_domain CASCADE;
+
+-- verify the table rewrite are captured
+SELECT yb_data FROM TEST_filtered_ddl_queue() ORDER BY ddl_end_time;
+
+DROP TABLE base_table9;
