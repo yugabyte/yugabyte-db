@@ -348,17 +348,8 @@ func writePITRConfigs(r []ybaclient.PitrConfig, universeUUID, universeName strin
 		Format:  pitr.NewPITRFormat(viper.GetString("output")),
 	}
 	if len(r) < 1 {
-		if util.IsOutputType(formatter.TableFormatKey) {
-			logrus.Info(
-				fmt.Sprintf(
-					"No pitr config found for the universe %s (%s)\n",
-					universeName,
-					universeUUID,
-				),
-			)
-		} else {
-			logrus.Info("[]\n")
-		}
+		util.LogEmptyList(fmt.Sprintf(
+			"No pitr config found for the universe %s (%s)\n", universeName, universeUUID))
 		return
 	}
 	pitr.Write(pitrCtx, r)

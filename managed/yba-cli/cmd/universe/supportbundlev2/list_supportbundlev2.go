@@ -93,8 +93,45 @@ func listSupportBundlesV2(
 		}
 		return bundles, page.GetHasNext(), nil
 	}
-	return util.ListPages(cmd, "support bundles", false, fetch,
-		func(b ybaclient.SupportBundle) string { return b.GetBundleUUID() })
+	return listBundles(cmd, fetch)
+}
+
+// supportBundleV2PageSize is the maximum page size the paged list API accepts.
+const supportBundleV2PageSize = 500
+
+// listBundles reads the list with the paging flags when PREVIEW is on. With PREVIEW off the
+// command has no paging flags, so it reads every page as before them.
+func listBundles(
+	cmd *cobra.Command,
+	fetch util.FetchPage[ybaclient.SupportBundle],
+) []ybaclient.SupportBundle {
+	if util.IsFeatureFlagEnabled(util.PREVIEW) {
+		return util.ListPages(cmd, "support bundles", false, fetch,
+			func(b ybaclient.SupportBundle) string { return b.GetBundleUUID() })
+	}
+	bundles, err := readAllBundles(fetch)
+	if err != nil {
+		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+	}
+	return bundles
+}
+
+// readAllBundles reads pages of supportBundleV2PageSize until the last page or an empty one.
+func readAllBundles(
+	fetch util.FetchPage[ybaclient.SupportBundle],
+) ([]ybaclient.SupportBundle, error) {
+	bundles := make([]ybaclient.SupportBundle, 0)
+	for offset := int32(0); ; {
+		page, hasNext, err := fetch(offset, supportBundleV2PageSize)
+		if err != nil {
+			return nil, err
+		}
+		bundles = append(bundles, page...)
+		if !hasNext || len(page) == 0 {
+			return bundles, nil
+		}
+		offset += int32(len(page))
+	}
 }
 
 // parseSupportBundlePage decodes one page of the paged-list response. restAPICall turns a non-2xx
@@ -166,20 +203,9 @@ func metricsTypesToStrings(types []ybav2client.PrometheusMetricsType) []string {
 }
 func logNoSupportBundlesFound(target *supportBundleV2Target) {
 	if target.ybaOnly {
-		if util.IsOutputType(formatter.TableFormatKey) {
-			logrus.Infof("No YBA-only support bundles found\n")
-		} else {
-			logrus.Info("[]\n")
-		}
+		util.LogEmptyList("No YBA-only support bundles found\n")
 		return
 	}
-	if util.IsOutputType(formatter.TableFormatKey) {
-		logrus.Infof(
-			"No support bundles found for universe %s (%s)\n",
-			target.targetName,
-			target.targetUUID,
-		)
-	} else {
-		logrus.Info("[]\n")
-	}
+	util.LogEmptyList(fmt.Sprintf("No support bundles found for universe %s (%s)\n",
+		target.targetName, target.targetUUID))
 }

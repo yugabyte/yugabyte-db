@@ -35,11 +35,7 @@ var listUniverseCmd = &cobra.Command{
 			Format:  universe.NewUniverseFormat(viper.GetString("output")),
 		}
 		if len(r) < 1 {
-			if util.IsOutputType(formatter.TableFormatKey) {
-				logrus.Info("No universes found\n")
-			} else {
-				logrus.Info("[]\n")
-			}
+			util.LogEmptyList("No universes found\n")
 			return
 		}
 		universe.Write(universeCtx, r)

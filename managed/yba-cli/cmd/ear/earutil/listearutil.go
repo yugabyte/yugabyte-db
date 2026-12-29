@@ -37,11 +37,7 @@ func ListEARUtil(cmd *cobra.Command, commandCall, earCode string) {
 		Format:  ear.NewEARFormat(viper.GetString("output")),
 	}
 	if len(kmsConfigs) < 1 {
-		if util.IsOutputType(formatter.TableFormatKey) {
-			logrus.Info("No encryption at rest configurations found\n")
-		} else {
-			logrus.Info("[]\n")
-		}
+		util.LogEmptyList("No encryption at rest configurations found\n")
 		return
 	}
 	ear.Write(earCtx, kmsConfigs)
