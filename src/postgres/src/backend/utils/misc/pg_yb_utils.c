@@ -165,6 +165,13 @@
 #include "yb_query_diagnostics.h"
 
 static uint64_t yb_catalog_cache_version = YB_CATCACHE_VERSION_UNINITIALIZED;
+
+/*
+ * Whether the version above is uninitialized because of a reset that is part of
+ * normal operation, so that the refresh it causes isn't worth a log line.
+ */
+static bool yb_catalog_cache_reset_is_routine = false;
+
 static uint64_t yb_last_known_catalog_cache_version = YB_CATCACHE_VERSION_UNINITIALIZED;
 static uint64_t yb_new_catalog_version = YB_CATCACHE_VERSION_UNINITIALIZED;
 
@@ -338,6 +345,7 @@ void
 YbUpdateCatalogCacheVersionNoPgStat(uint64_t catalog_cache_version)
 {
 	yb_catalog_cache_version = catalog_cache_version;
+	yb_catalog_cache_reset_is_routine = false;
 	YbUpdateLastKnownCatalogCacheVersion(yb_catalog_cache_version);
 	if (*YBCGetGFlags()->log_ysql_catalog_versions)
 		ereport(LOG,
@@ -430,7 +438,29 @@ void
 YbResetCatalogCacheVersion()
 {
 	yb_catalog_cache_version = YB_CATCACHE_VERSION_UNINITIALIZED;
+	yb_catalog_cache_reset_is_routine = false;
 	yb_pgstat_set_catalog_version(yb_catalog_cache_version);
+}
+
+/*
+ * Marks the last reset of the catalog cache version as routine.  Any other reset
+ * and any refresh clears the mark.
+ */
+void
+YbMarkCatalogCacheResetRoutine()
+{
+	yb_catalog_cache_reset_is_routine =
+		(yb_catalog_cache_version == YB_CATCACHE_VERSION_UNINITIALIZED);
+}
+
+/* Returns the mark and clears it, so that a refresh that fails is logged next time. */
+bool
+YbConsumeCatalogCacheResetRoutine()
+{
+	bool		is_routine = yb_catalog_cache_reset_is_routine;
+
+	yb_catalog_cache_reset_is_routine = false;
+	return is_routine;
 }
 
 static bool yb_is_historical_catalog_read = false;

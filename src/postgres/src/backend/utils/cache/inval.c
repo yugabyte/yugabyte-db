@@ -1159,8 +1159,13 @@ YbMaybeRefreshCache(void)
 			 * PG logical decoding monitors relcache invalidations to output
 			 * a special relation entry when the corresponding relcache is
 			 * invalidated, which doesn't work well with this full update.
+			 *
+			 * The slot functions reset the version in every call, so that a
+			 * client polling a slot would fill the log.
 			 */
-			elog(LOG,
+			int			elevel = YbConsumeCatalogCacheResetRoutine() ? DEBUG1 : LOG;
+
+			elog(elevel,
 				 "YbMaybeRefreshCache: full invalidation for "
 				 "version %" PRIu64 " -> %" PRIu64
 				 ", subsequent execution may be slow until caches are re-warmed",

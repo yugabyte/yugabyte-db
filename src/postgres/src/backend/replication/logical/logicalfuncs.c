@@ -275,6 +275,7 @@ pg_logical_slot_get_changes_guts(FunctionCallInfo fcinfo, bool confirm, bool bin
 
 		/* invalidate non-timetravel entries */
 		InvalidateSystemCaches();
+		YbMarkCatalogCacheResetRoutine();
 
 		if (IsYugaByteEnabled())
 		{
@@ -390,6 +391,7 @@ pg_logical_slot_get_changes_guts(FunctionCallInfo fcinfo, bool confirm, bool bin
 		if (IsYugaByteEnabled())
 			YBCDestroyVirtualWal();
 		InvalidateSystemCaches();
+		YbMarkCatalogCacheResetRoutine();
 	}
 	PG_CATCH();
 	{
@@ -401,6 +403,7 @@ pg_logical_slot_get_changes_guts(FunctionCallInfo fcinfo, bool confirm, bool bin
 		}
 		/* clear all timetravel entries */
 		InvalidateSystemCaches();
+		YbMarkCatalogCacheResetRoutine();
 
 		PG_RE_THROW();
 	}

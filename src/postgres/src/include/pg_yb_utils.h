@@ -119,6 +119,8 @@ extern void YbSendLogicalClientCacheVersionToFrontend();
 extern void YbSendMasterLogicalClientVersionToFrontend();
 
 extern void YbResetCatalogCacheVersion();
+extern void YbMarkCatalogCacheResetRoutine();
+extern bool YbConsumeCatalogCacheResetRoutine();
 
 extern bool YbIsCatalogPinnedToReadTime();
 
