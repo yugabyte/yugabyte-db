@@ -273,7 +273,7 @@ TEST_F(PgAdvisoryLockTest, SessionLockDeadlockWithRowLocks) {
   // so begin conn1's transaction before conn2's to make conn2 the victim.
   ASSERT_OK(conn1.StartTransaction(IsolationLevel::READ_COMMITTED));
   ASSERT_OK(conn1.Execute("UPDATE foo SET v=v+1 WHERE k=2"));
-
+  # the fix code started from here
   auto conn3 = ASSERT_RESULT(Connect());
   ASSERT_OK(conn3.Execute("SET yb_locks_min_txn_age='0ms'"));
 
