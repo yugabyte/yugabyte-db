@@ -52,6 +52,7 @@ yb_lock_status(PG_FUNCTION_ARGS)
 {
 	FuncCallContext *funcctx;
 	YbFuncCallContext yb_funcctx;
+	uint32		num_omitted_txns;
 
 	if (!yb_enable_pg_locks)
 	{
@@ -186,6 +187,19 @@ yb_lock_status(PG_FUNCTION_ARGS)
 
 		SRF_RETURN_NEXT(funcctx, result);
 	}
+
+	num_omitted_txns = YBCSRFGetNumOmitted(yb_funcctx->handle);
+	if (num_omitted_txns > 0)
+		ereport(NOTICE,
+				(errmsg_plural("locks of at least %u more transaction are not shown",
+							   "locks of at least %u more transactions are not shown",
+							   num_omitted_txns, num_omitted_txns),
+				 errdetail("Only the locks of the oldest transactions are shown, up to "
+						   "yb_locks_max_transactions (%d).",
+						   yb_locks_max_transactions),
+				 errhint("Increase yb_locks_max_transactions, or use "
+						 "yb_lock_status(null, transaction_id) to get the locks "
+						 "of one transaction.")));
 
 	SRF_RETURN_DONE(funcctx);
 }

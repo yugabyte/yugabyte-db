@@ -1885,6 +1885,10 @@ YbcStatus YBCSRFGetNext(YbcPgFunction handle, uint64_t *values, bool *is_nulls, 
   return ToYBCStatus(pgapi->SRFGetNext(handle, values, is_nulls, has_data));
 }
 
+uint32_t YBCSRFGetNumOmitted(YbcPgFunction handle) {
+  return handle->num_omitted();
+}
+
 //--------------------------------------------------------------------------------------------------
 // Expression Operations
 //--------------------------------------------------------------------------------------------------

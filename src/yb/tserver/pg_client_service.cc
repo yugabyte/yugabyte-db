@@ -1253,6 +1253,77 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     });
   }
 
+  // Returns the nil id if session_id is not set, or the session doesn't exist or has no active
+  // transaction.
+  TransactionId GetSessionTransactionId(uint64_t session_id) {
+    if (!session_id) {
+      return TransactionId::Nil();
+    }
+    auto session_info = GetSessionInfo(session_id, TouchSession::kFalse);
+    auto txn = session_info.ok() ? (*session_info)->txn_assignment().Get() : nullptr;
+    return txn ? txn->id() : TransactionId::Nil();
+  }
+
+  // Requests the old transactions of all status tablets from the given tserver. Adds the requested
+  // status tablets to status_tablet_ids.
+  Status RequestOldTransactions(
+      const uint32_t min_txn_age_ms, const uint32_t max_num_txns,
+      const RemoteTabletServerPtr& remote_tserver,
+      std::vector<std::future<Result<OldTxnsRespInfo>>>* futures,
+      std::unordered_set<TabletId>* status_tablet_ids) {
+    auto txn_status_tablets = VERIFY_RESULT(
+        client().GetTransactionStatusTablets(remote_tserver->cloud_info_pb()));
+
+    RETURN_NOT_OK(remote_tserver->InitProxy(&client()));
+    for (const auto* tablets :
+         {&txn_status_tablets.global_tablets, &txn_status_tablets.region_local_tablets}) {
+      for (const auto& tablet : *tablets) {
+        futures->push_back(
+            DoGetOldTransactionsForTablet(min_txn_age_ms, max_num_txns, remote_tserver, tablet));
+        status_tablet_ids->insert(tablet);
+      }
+    }
+    return Status::OK();
+  }
+
+  // Requests the transactions of any age from all status tablets, for PopulateHostNode. Only logs
+  // failures, since the locks of a transaction can be returned without its host node.
+  std::vector<std::future<Result<OldTxnsRespInfo>>> RequestAllOldTransactions(
+      const std::vector<RemoteTabletServerPtr>& remote_tservers) {
+    std::vector<std::future<Result<OldTxnsRespInfo>>> futures;
+    std::unordered_set<TabletId> status_tablet_ids;
+    for (const auto& remote_tserver : remote_tservers) {
+      WARN_NOT_OK(
+          RequestOldTransactions(
+              /* min_txn_age_ms= */ 0, /* max_num_txns= */ std::numeric_limits<uint32_t>::max(),
+              remote_tserver, &futures, &status_tablet_ids),
+          "Failed to request transactions from " + remote_tserver->permanent_uuid());
+    }
+    return futures;
+  }
+
+  // Sets the host node of the given transaction in resp, if a transaction coordinator reports it.
+  void PopulateHostNode(
+      const std::string& txn_id, std::vector<std::future<Result<OldTxnsRespInfo>>>* futures,
+      PgGetLockStatusResponsePB* resp) {
+    for (auto& future : *futures) {
+      auto res = future.get();
+      if (!res.ok()) {
+        LOG(INFO) << res.status();
+        continue;
+      }
+      // The request is broadcast to all tservers, so most of them don't lead the status tablet and
+      // answer with an error.
+      const auto& old_txns_resp = std::get<OldTxnsRespPtr>(res->resp_ptr);
+      for (const auto& txn : old_txns_resp->txn()) {
+        if (txn.transaction_id() == txn_id && !txn.host_node_uuid().empty()) {
+          (*resp->mutable_transactions_by_node())[txn.host_node_uuid()].add_transaction_ids(txn_id);
+          return;
+        }
+      }
+    }
+  }
+
   // Comparator used for maintaining a max heap of old transactions based on their start times.
   struct OldTxnMetadataVariantComparator {
     bool operator()(
@@ -1357,6 +1428,23 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     GetLockStatusRequestPB lock_status_req;
     lock_status_req.set_max_txn_locks_per_tablet(req.max_txn_locks_per_tablet());
     if (!req.transaction_id().empty()) {
+      const auto txn_id = VERIFY_RESULT(FullyDecodeTransactionId(req.transaction_id()));
+      // Send these first, so that they run while the object locks are being fetched.
+      auto host_node_futures = RequestAllOldTransactions(remote_tservers);
+
+      StatusToPB(Status::OK(), resp->mutable_status());
+      std::unordered_map<ObjectLockContext, LockInfoWithCounter> object_lock_info_map;
+      RETURN_NOT_OK(GetObjectLockStatus(remote_tservers, resp, &object_lock_info_map));
+      if (resp->status().code() != AppStatusPB::OK) {
+        return Status::OK();
+      }
+      for (auto& [lock_context, object_lock_info] : object_lock_info_map) {
+        if (lock_context.txn_id == txn_id) {
+          resp->add_object_lock_infos()->Swap(&object_lock_info.first);
+        }
+      }
+      PopulateHostNode(req.transaction_id(), &host_node_futures, resp);
+
       // TODO(pglocks): Forward the request to tservers hosting the involved tablets of the txn,
       // as opposed to broadcasting the request to all live tservers.
       // https://github.com/yugabyte/yugabyte-db/issues/17886.
@@ -1365,9 +1453,6 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       // only one transaction id in PgGetLockStatusRequestPB for now.
       // TODO(pglocks): Once we call GetTransactionStatus for involved tablets, ensure we populate
       // aborted_subtxn_set in the GetLockStatusRequests that we send to involved tablets as well.
-      //
-      // TODO: Support specific transaction id filtering for getting object lock status
-      // https://github.com/yugabyte/yugabyte-db/issues/27331
       lock_status_req.add_transaction_ids(req.transaction_id());
       return DoGetLockStatus(&lock_status_req, resp, context, remote_tservers);
     }
@@ -1398,21 +1483,8 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     std::vector<std::future<Result<OldTxnsRespInfo>>> res_futures;
     std::unordered_set<TabletId> status_tablet_ids;
     for (const auto& remote_tserver : remote_tservers) {
-      auto txn_status_tablets = VERIFY_RESULT(
-            client().GetTransactionStatusTablets(remote_tserver->cloud_info_pb()));
-
-      RETURN_NOT_OK(remote_tserver->InitProxy(&client()));
-      auto proxy = remote_tserver->proxy();
-      for (const auto& tablet : txn_status_tablets.global_tablets) {
-        res_futures.push_back(
-            DoGetOldTransactionsForTablet(min_txn_age_ms, max_num_txns, remote_tserver, tablet));
-        status_tablet_ids.insert(tablet);
-      }
-      for (const auto& tablet : txn_status_tablets.region_local_tablets) {
-        res_futures.push_back(
-            DoGetOldTransactionsForTablet(min_txn_age_ms, max_num_txns, remote_tserver, tablet));
-        status_tablet_ids.insert(tablet);
-      }
+      RETURN_NOT_OK(RequestOldTransactions(
+          min_txn_age_ms, max_num_txns, remote_tserver, &res_futures, &status_tablet_ids));
       // Query for oldest single shard waiting transactions as well.
       res_futures.push_back(
           DoGetOldSingleShardWaiters(min_txn_age_ms, max_num_txns, remote_tserver));
@@ -1425,6 +1497,11 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     std::priority_queue<OldTxnMetadataPtrVariant,
                         std::vector<OldTxnMetadataPtrVariant>,
                         OldTxnMetadataVariantComparator> old_txns_pq;
+    // Transactions dropped because of max_num_txns. Keyed by id, since a transaction can be
+    // reported more than once (see the TODO above).
+    std::unordered_set<TransactionId> omitted_txn_ids;
+    uint32_t num_omitted_single_shard_waiters = 0;
+    const auto caller_txn_id = GetSessionTransactionId(req.session_id());
     StatusToPB(Status::OK(), resp->mutable_status());
     for (auto it = res_futures.begin();
          it != res_futures.end() && resp->status().code() == AppStatusPB::OK; ++it) {
@@ -1465,6 +1542,18 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
                     << std::visit([](auto&& arg) {
                          return arg->ShortDebugString();
                        }, old_txns_pq.top());
+            std::visit(OldTxnMetadataPtrVariantVisitor {
+              [&](const OldSingleShardWaiterMetadataPBPtr& arg) {
+                ++num_omitted_single_shard_waiters;
+              },
+              [&](const OldTransactionMetadataPBPtr& arg) {
+                const auto txn_id = FullyDecodeTransactionId(arg->transaction_id());
+                // See the comment on num_omitted_txns for why the caller can be skipped.
+                if (txn_id.ok() && (*txn_id != caller_txn_id || !arg->tablets().empty())) {
+                  omitted_txn_ids.insert(*txn_id);
+                }
+              }
+            }, old_txns_pq.top());
             old_txns_pq.pop();
           }
         }
@@ -1526,6 +1615,12 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       }, old_txn);
       old_txns_pq.pop();
     }
+
+    std::erase_if(omitted_txn_ids, [&allowed_txn_ids](const auto& txn_id) {
+      return allowed_txn_ids.contains(txn_id);
+    });
+    resp->set_num_omitted_txns(
+        narrow_cast<uint32_t>(omitted_txn_ids.size()) + num_omitted_single_shard_waiters);
 
     // Populate the response with consolidated object locks info.
     for (auto& [context, object_lock_info] : object_lock_info_map) {
@@ -1851,9 +1946,9 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
         seen_transactions.erase(VERIFY_RESULT(FullyDecodeTransactionId(txn)));
       }
     }
-    // TODO(pglocks): We currently don't populate transaction's host node info when the incoming
-    // PgGetLockStatusRequestPB has transaction_id field set. This shouldn't be the case once
-    // https://github.com/yugabyte/yugabyte-db/issues/16913 is addressed. As part of the fix,
+    // When the incoming PgGetLockStatusRequestPB has transaction_id field set, the host node is
+    // missing if no transaction coordinator reported the transaction. This shouldn't be the case
+    // once https://github.com/yugabyte/yugabyte-db/issues/16913 is addressed. As part of the fix,
     // remove !req.transaction_ids().empty() in the below check.
     RSTATUS_DCHECK(
         seen_transactions.empty() || !req->transaction_ids().empty(), IllegalState,

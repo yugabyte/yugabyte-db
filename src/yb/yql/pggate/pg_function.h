@@ -69,7 +69,13 @@ class PgFunctionParams {
       params_by_name_;
 };
 
-using PgFunctionDataProcessor = std::function<Result<std::list<dockv::PgTableRow>>(
+struct PgFunctionData {
+  std::list<dockv::PgTableRow> rows;
+  // Number of items (transactions, for yb_lock_status) whose rows were left out because of a limit.
+  uint32_t num_omitted = 0;
+};
+
+using PgFunctionDataProcessor = std::function<Result<PgFunctionData>(
     const PgFunctionParams&, const Schema&, const dockv::ReaderProjection&, const PgSessionPtr&)>;
 
 class PgFunction : public PgMemctx::Registrable {
@@ -86,6 +92,9 @@ class PgFunction : public PgMemctx::Registrable {
 
   Status GetNext(uint64_t* values, bool* is_nulls, bool* has_data);
 
+  // Valid after the first call to GetNext.
+  uint32_t num_omitted() const { return data_.num_omitted; }
+
  private:
   Status WritePgTuple(const dockv::PgTableRow& table_row, uint64_t* values, bool* is_nulls);
 
@@ -98,11 +107,11 @@ class PgFunction : public PgMemctx::Registrable {
 
   bool executed_ = false;
   dockv::ReaderProjection projection_;
-  std::list<dockv::PgTableRow> data_;
+  PgFunctionData data_;
   std::list<dockv::PgTableRow>::const_iterator current_;
 };
 
-Result<std::list<dockv::PgTableRow>> PgLockStatusRequestor(
+Result<PgFunctionData> PgLockStatusRequestor(
     const PgFunctionParams& params, const Schema& schema,
     const dockv::ReaderProjection& reader_projection, const PgSessionPtr& pg_session);
 

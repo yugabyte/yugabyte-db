@@ -1522,6 +1522,7 @@ class PgClient::Impl : public BigDataFetcher {
     req.set_min_txn_age_ms(yb_locks_min_txn_age);
     req.set_max_num_txns(yb_locks_max_transactions);
     req.set_max_txn_locks_per_tablet(yb_locks_txn_locks_per_tablet);
+    req.set_session_id(session_id_);
 
     RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::GetLockStatus,
         req, resp, PggateRPC::kGetLockStatus));
