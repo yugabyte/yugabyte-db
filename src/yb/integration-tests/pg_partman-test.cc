@@ -423,6 +423,20 @@ TEST_F(PgPartmanNativeTest, TemplateColocationIsNotCopied) {
   ASSERT_EQ(with_option, 0);
 }
 
+TEST_F(PgPartmanNativeTest, TablegroupParentIsRefused) {
+  ASSERT_OK(conn_->Execute("CREATE TABLEGROUP tg"));
+  ASSERT_OK(conn_->Execute(
+      "CREATE TABLE public.t (id int NOT NULL, created timestamptz NOT NULL) "
+      "PARTITION BY RANGE (created) TABLEGROUP tg"));
+  for (const auto* use_native : {"true", "false"}) {
+    ASSERT_OK(RestartTServersWithFlag(kNativeFlag, use_native));
+    ASSERT_NOK_STR_CONTAINS(
+        conn_->FetchRow<bool>(
+            "SELECT partman.create_parent('public.t', 'created', 'native', 'daily')"),
+        "is in a tablegroup hence registering it to pg_partman maintenance is not supported");
+  }
+}
+
 // NOWAIT is ignored for table locks (#33629), so undo_partition bounds each lock try with
 // lock_timeout. Without that, each of its 6 tries waits out the RPC deadline, about 10 minutes.
 TEST_F(PgPartmanNativeTest, UndoPartitionLockWaitIsBounded) {

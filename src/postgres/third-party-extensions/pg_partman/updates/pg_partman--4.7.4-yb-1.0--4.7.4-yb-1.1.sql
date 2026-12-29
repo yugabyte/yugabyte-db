@@ -102,6 +102,11 @@ yb_v_table_name := split_part(p_parent_table, '.', 2);
 EXECUTE format('SELECT is_colocated FROM yb_table_properties(%L::regclass)', quote_ident(yb_v_schema_name) || '.' || quote_ident(yb_v_table_name))
 INTO yb_v_is_colocated_table;
 
+IF yb_v_is_colocated_table AND NOT yb_is_database_colocated() THEN
+    -- The partitions would be created outside the parent's tablegroup.
+    RAISE EXCEPTION 'Partition table % is in a tablegroup hence registering it to pg_partman maintenance is not supported', p_parent_table;
+END IF; -- yb_v_is_colocated_table AND NOT yb_is_database_colocated()
+
 IF yb_v_is_colocated_table AND NOT yb_v_use_native_txn_ddl_and_locks THEN
     -- Without table level locks, ATTACH or DETACH PARTITION on a colocated table aborts all open
     -- transactions that wrote to its tablet, including this one (#24515).
