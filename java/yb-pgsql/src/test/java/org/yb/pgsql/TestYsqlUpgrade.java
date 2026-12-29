@@ -1000,6 +1000,61 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
     }
   }
 
+  /**
+   * V117 updates the yb_xcluster_ddl_replication extension from 1.0 to 1.1, which sets its event
+   * triggers to ENABLE ALWAYS, and leaves other event triggers alone.
+   */
+  @Test
+  public void xClusterDdlReplicationTriggersMigratedToAlways() throws Exception {
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
+    createDbConnections();
+    waitForListenNotifyBootstrap();
+    String dbName = SHARED_ENTITY_PREFIX + "xcluster_ddl_db";
+    try (Connection conn = template1Cb.connect(); Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE DATABASE " + dbName);
+    }
+    String extTriggersSql = "SELECT e.evtname, e.evtenabled FROM pg_event_trigger e"
+        + " JOIN pg_depend d ON d.classid = 'pg_event_trigger'::regclass AND d.objid = e.oid"
+        + " AND d.deptype = 'e'"
+        + " JOIN pg_extension x ON x.oid = d.refobjid"
+        + " WHERE x.extname = 'yb_xcluster_ddl_replication' ORDER BY e.evtname";
+    String userTriggerSql =
+        "SELECT evtenabled FROM pg_event_trigger WHERE evtname = 'user_ddl_start_trigger'";
+    String extVersionSql =
+        "SELECT extversion FROM pg_extension WHERE extname = 'yb_xcluster_ddl_replication'";
+
+    List<String> extTriggerNames;
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE EXTENSION yb_xcluster_ddl_replication VERSION '1.0'");
+      extTriggerNames = getRowList(stmt, extTriggersSql)
+          .stream().map(row -> row.getString(0)).collect(Collectors.toList());
+      assertEquals(6, extTriggerNames.size());
+      stmt.execute("CREATE FUNCTION user_ddl_start() RETURNS event_trigger"
+          + " LANGUAGE plpgsql AS $$ BEGIN END $$");
+      stmt.execute("CREATE EVENT TRIGGER user_ddl_start_trigger ON ddl_command_start"
+          + " EXECUTE FUNCTION user_ddl_start()");
+    }
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      assertQuery(stmt, extVersionSql, new Row("1.0"));
+      assertRows(
+          extTriggerNames.stream().map(name -> new Row(name, "O")).collect(Collectors.toList()),
+          getRowList(stmt, extTriggersSql));
+    }
+
+    runMigrations(false /* useSingleConnection */);
+
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      assertQuery(stmt, extVersionSql, new Row("1.1"));
+      assertRows(
+          extTriggerNames.stream().map(name -> new Row(name, "A")).collect(Collectors.toList()),
+          getRowList(stmt, extTriggersSql));
+      assertQuery(stmt, userTriggerSql, new Row("O"));
+    }
+  }
+
   @Test
   public void insertOnConflictWithOidsWorks() throws Exception {
     try (Connection conn = customDbCb.connect();

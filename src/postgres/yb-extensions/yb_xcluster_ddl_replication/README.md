@@ -224,6 +224,9 @@ this extension:
 | `sql_drop` | `handle_sql_drop` | DDLs that dropped objects |
 | `table_rewrite` | `handle_table_rewrite` | Table-rewriting DDLs |
 
+All of them are `ENABLE ALWAYS`, so they also fire in sessions with
+`session_replication_role = replica`.
+
 - `handle_ddl_start` fetches the replication role and caches it in a global
   for the other entry points to reuse, marks this node as the one being
   processed (see [The processing rule](#the-processing-rule)), and resets the
