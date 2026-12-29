@@ -7373,22 +7373,30 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     }
   }
 
-  private void setTxnHeartbeatsDisabled(boolean disabled) throws Exception {
+  private void setFlagOnAllTServers(String flag, boolean value) throws Exception {
     for (HostAndPort tServer : miniCluster.getTabletServers().keySet()) {
-      assertTrue(miniCluster.getClient().setFlag(
-          tServer, "transaction_disable_heartbeat_in_tests", Boolean.toString(disabled), true));
+      assertTrue(miniCluster.getClient().setFlag(tServer, flag, Boolean.toString(value), true));
     }
   }
 
-  @Test
-  public void testWalsenderStopsAfterSlotLockLost() throws Exception {
+  /**
+   * A walsender's slot lock is held by its session-level transaction. Loses that transaction while
+   * a consumer streams the slot from tserver 0, and checks that the walsender stops and that a
+   * consumer on tserver 1 can then stream the slot.
+   *
+   * @param heartbeatsRecover whether the transaction's heartbeats resume, so that the tserver
+   *     learns of the expiry from a heartbeat response, or keep failing, as during a partition.
+   */
+  private void checkWalsenderStopsAfterSlotLockLost(String slotName, boolean heartbeatsRecover)
+      throws Exception {
     Map<String, String> tserverFlags = getTServerFlagsWithExclusiveLock();
+    // The transaction coordinator expires a transaction after 4 missed heartbeats (2s).
     tserverFlags.put("transaction_heartbeat_usec", Integer.toString(500000 * kMultiplier));
-    tserverFlags.put("transaction_max_missed_heartbeat_periods", "2");
+    tserverFlags.put("transaction_max_missed_heartbeat_periods", "4");
     tserverFlags.put("transaction_check_interval_usec", Integer.toString(200000 * kMultiplier));
+    // Idle expiry of the walsender's PG session also stops it. Keep that out of the wait below.
+    tserverFlags.put("pg_client_session_expiration_ms", "600000");
     restartClusterWithFlags(getMasterFlags(), tserverFlags);
-
-    String slotName = "lock_lost_slot";
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("DROP TABLE IF EXISTS t_lock_lost");
@@ -7406,12 +7414,16 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
           .withStartPosition(LogSequenceNumber.valueOf(0L))
           .start();
 
-      // The transaction coordinator expires the transaction that holds the slot lock after 2
-      // missed heartbeats (1s). The walsender's tserver only learns of it from a real heartbeat,
-      // as it would once a partition heals, and then terminates the walsender.
-      setTxnHeartbeatsDisabled(true);
-      Thread.sleep(5000 * kMultiplier);
-      setTxnHeartbeatsDisabled(false);
+      final String failHeartbeatsFlag = "TEST_simulate_failing_pg_session_txn_heartbeats";
+      if (heartbeatsRecover) {
+        // With this flag heartbeats are not sent but count as successful, so the tserver only
+        // learns of the expiry from the first real heartbeat.
+        setFlagOnAllTServers("transaction_disable_heartbeat_in_tests", true);
+        Thread.sleep(5000 * kMultiplier);
+        setFlagOnAllTServers("transaction_disable_heartbeat_in_tests", false);
+      } else {
+        setFlagOnAllTServers(failHeartbeatsFlag, true);
+      }
 
       TestUtils.waitFor(() -> {
         try {
@@ -7422,17 +7434,38 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
           return true;
         }
       }, 60000 * kMultiplier);
+
+      if (!heartbeatsRecover) {
+        setFlagOnAllTServers(failHeartbeatsFlag, false);
+      }
     }
 
-    try (Connection replConn1 = getConnectionBuilder().withTServer(1).replicationConnect()) {
-      PGReplicationStream stream1 = replConn1.unwrap(PGConnection.class).getReplicationAPI()
-          .replicationStream()
-          .logical()
-          .withSlotName(slotName)
-          .withStartPosition(LogSequenceNumber.valueOf(0L))
-          .start();
-      stream1.close();
-    }
+    // The lock is free once the first walsender's session is cleaned up.
+    TestUtils.waitFor(() -> {
+      try (Connection replConn1 = getConnectionBuilder().withTServer(1).replicationConnect()) {
+        replConn1.unwrap(PGConnection.class).getReplicationAPI()
+            .replicationStream()
+            .logical()
+            .withSlotName(slotName)
+            .withStartPosition(LogSequenceNumber.valueOf(0L))
+            .start()
+            .close();
+        return true;
+      } catch (PSQLException e) {
+        LOG.info("Second consumer could not stream yet: {}", e.getMessage());
+        return false;
+      }
+    }, 60000 * kMultiplier);
+  }
+
+  @Test
+  public void testWalsenderStopsAfterSlotLockLost() throws Exception {
+    checkWalsenderStopsAfterSlotLockLost("lock_lost_slot", true /* heartbeatsRecover */);
+  }
+
+  @Test
+  public void testWalsenderStopsWhileSlotLockHeartbeatsFail() throws Exception {
+    checkWalsenderStopsAfterSlotLockLost("heartbeats_fail_slot", false /* heartbeatsRecover */);
   }
 
   private void waitForAllTabletReplicasToBeVoters() throws Exception {

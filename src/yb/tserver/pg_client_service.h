@@ -172,6 +172,10 @@ class PgClientServiceImpl : public PgClientServiceIf {
 
   Result<PgTxnSnapshot> GetLocalPgTxnSnapshot(const PgTxnSnapshotLocalId& snapshot_id);
 
+  // Runs PgClientSession::CheckSessionTxnNotAborted on the session with this id. An unknown
+  // session passes.
+  Status CheckSessionTxnNotAborted(uint64_t session_id);
+
   // Returns the current per-database read-time pins registered by local PG sessions,
   // map[db_oid] -> read_time.
   // The pin for a database is the oldest read time any live local transaction may still need,

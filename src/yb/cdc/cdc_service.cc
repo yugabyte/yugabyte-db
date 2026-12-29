@@ -5723,6 +5723,9 @@ void CDCServiceImpl::InitVirtualWALForCDC(
       resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
 
   auto session_id = req->session_id();
+  RPC_STATUS_RETURN_ERROR(
+      context_->CheckPgSessionTxnNotAborted(session_id), resp->mutable_error(),
+      CDCErrorPB::INTERNAL_ERROR, context);
   auto stream_id = RPC_VERIFY_STRING_TO_STREAM_ID(req->stream_id());
   std::shared_ptr<CDCSDKVirtualWAL> virtual_wal;
 
@@ -5879,6 +5882,9 @@ void CDCServiceImpl::GetConsistentChanges(
       resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
 
   auto session_id = req->session_id();
+  RPC_STATUS_RETURN_ERROR(
+      context_->CheckPgSessionTxnNotAborted(session_id), resp->mutable_error(),
+      CDCErrorPB::INTERNAL_ERROR, context);
   std::shared_ptr<CDCSDKVirtualWAL> virtual_wal;
   {
     SharedLock l(mutex_);
@@ -6054,6 +6060,9 @@ void CDCServiceImpl::UpdateAndPersistLSN(
       resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
 
   auto session_id = req->session_id();
+  RPC_STATUS_RETURN_ERROR(
+      context_->CheckPgSessionTxnNotAborted(session_id), resp->mutable_error(),
+      CDCErrorPB::INTERNAL_ERROR, context);
   std::shared_ptr<CDCSDKVirtualWAL> virtual_wal;
   {
     SharedLock l(mutex_);
@@ -6124,6 +6133,9 @@ void CDCServiceImpl::UpdatePublicationTableList(
       resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
 
   auto session_id = req->session_id();
+  RPC_STATUS_RETURN_ERROR(
+      context_->CheckPgSessionTxnNotAborted(session_id), resp->mutable_error(),
+      CDCErrorPB::INTERNAL_ERROR, context);
   std::shared_ptr<CDCSDKVirtualWAL> virtual_wal;
   {
     SharedLock l(mutex_);

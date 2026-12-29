@@ -11,7 +11,6 @@
 // under the License.
 //
 
-#include <signal.h>
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
 
 #include "yb/tablet/tablet.h"
@@ -35,9 +34,6 @@ DECLARE_string(ysql_pg_conf_csv);
 DECLARE_uint64(refresh_waiter_timeout_ms);
 DECLARE_int32(pg_client_extra_timeout_ms);
 DECLARE_bool(TEST_simulate_failing_pg_session_txn_heartbeats);
-DECLARE_bool(transaction_disable_heartbeat_in_tests);
-DECLARE_uint64(transaction_heartbeat_usec);
-DECLARE_double(transaction_max_missed_heartbeat_periods);
 
 namespace yb::pgwrapper {
 
@@ -286,30 +282,6 @@ TEST_F(PgAdvisoryLockTest, CleanupSessionAdvisoryLock) {
   ASSERT_OK(conn.Fetch("select pg_advisory_unlock(10)"));
 
   ASSERT_FALSE(ASSERT_RESULT(conn.FetchRow<bool>("select pg_advisory_unlock(10)")));
-}
-
-// A session's advisory locks are held by its session-level transaction. Once the transaction
-// coordinator expires that transaction the locks are gone, so the session must end too.
-TEST_F(PgAdvisoryLockTest, SessionEndsWhenSessionTxnExpires) {
-  auto conn = ASSERT_RESULT(Connect());
-  const auto backend_pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
-  ASSERT_OK(conn.Fetch("SELECT pg_advisory_lock(10)"));
-
-  // Stop heartbeats long enough for the transaction coordinator to expire the session-level
-  // transaction, as in a network partition. The tserver learns of it from its next heartbeat.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_max_missed_heartbeat_periods) = 4;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_disable_heartbeat_in_tests) = true;
-  SleepFor(FLAGS_transaction_heartbeat_usec * 1us * 10);
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_disable_heartbeat_in_tests) = false;
-
-  // The backend is idle, so it exits only because the tserver terminates it.
-  ASSERT_OK(WaitFor([backend_pid]() -> Result<bool> {
-    return kill(backend_pid, 0) != 0 && errno == ESRCH;
-  }, 30s * kTimeMultiplier, "Wait for the backend to exit"));
-  ASSERT_NOK(conn.Fetch("SELECT 1"));
-
-  auto conn2 = ASSERT_RESULT(Connect());
-  ASSERT_TRUE(ASSERT_RESULT(conn2.FetchRow<bool>("SELECT pg_try_advisory_lock(10)")));
 }
 
 // Verify that session-level and transaction-level advisory locks within the same session

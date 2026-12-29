@@ -2223,6 +2223,13 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     return Status::OK();
   }
 
+  Status CheckSessionTxnNotAborted(uint64_t session_id) {
+    auto session_info = GetSessionInfo(session_id, TouchSession::kFalse);
+    // An unknown session has no txn to check. Its virtual WAL is destroyed with the session.
+    return session_info.ok() ? (*session_info)->session().CheckSessionTxnNotAborted()
+                             : Status::OK();
+  }
+
   Result<PgTxnSnapshot> GetLocalPgTxnSnapshot(const PgTxnSnapshotLocalId& snapshot_id) {
     return txn_snapshot_manager_.Get(snapshot_id);
   }
@@ -3245,6 +3252,10 @@ void PgClientServiceImpl::BumpDatabaseSequenceCacheEpoch(PgOid db_oid) {
 Result<PgTxnSnapshot> PgClientServiceImpl::GetLocalPgTxnSnapshot(
     const PgTxnSnapshotLocalId& snapshot_id) {
   return impl_->GetLocalPgTxnSnapshot(snapshot_id);
+}
+
+Status PgClientServiceImpl::CheckSessionTxnNotAborted(uint64_t session_id) {
+  return impl_->CheckSessionTxnNotAborted(session_id);
 }
 
 std::unordered_map<PgOid, HybridTime> PgClientServiceImpl::GetDatabasePins() {

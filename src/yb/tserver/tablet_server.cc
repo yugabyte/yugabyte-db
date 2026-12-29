@@ -434,6 +434,10 @@ class CDCServiceContextImpl : public cdc::CDCServiceContext {
     return HostPortFromPB(DesiredHostPort(reg, tablet_server_.options().MakeCloudInfoPB()));
   }
 
+  Status CheckPgSessionTxnNotAborted(uint64_t session_id) const override {
+    return tablet_server_.CheckPgSessionTxnNotAborted(session_id);
+  }
+
   bool ShouldLocalPeerUpdateOwnBarriers() const override {
     return FLAGS_enable_update_local_peer_min_index;
   }
@@ -3183,6 +3187,12 @@ Result<PgTxnSnapshot> TabletServer::GetLocalPgTxnSnapshot(const PgTxnSnapshotLoc
   auto pg_client_service = pg_client_service_.lock();
   RSTATUS_DCHECK(pg_client_service, InternalError, "Unable to get pg_client_service");
   return pg_client_service->impl.GetLocalPgTxnSnapshot(snapshot_id);
+}
+
+Status TabletServer::CheckPgSessionTxnNotAborted(uint64_t session_id) const {
+  auto pg_client_service = pg_client_service_.lock();
+  return pg_client_service ? pg_client_service->impl.CheckSessionTxnNotAborted(session_id)
+                           : Status::OK();
 }
 
 master::DbOidToHybridTimeMap TabletServer::GetYsqlDbOldestPinnedReadTimes() {

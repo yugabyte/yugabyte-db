@@ -14,7 +14,6 @@
 #include "yb/tserver/pg_client_session.h"
 #include "yb/tserver/pg_client_session_util.h"
 
-#include <signal.h>
 #include <sys/types.h>
 
 #include <algorithm>
@@ -100,7 +99,6 @@
 #include "yb/util/debug-util.h"
 #include "yb/util/dist_trace.h"
 #include "yb/util/enums.h"
-#include "yb/util/errno.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/lw_function.h"
@@ -4365,15 +4363,6 @@ class PgClientSession::Impl {
       txn->SetLogPrefixTag(kTxnLogPrefixTag, id_);
       txn->SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
       txn->InitPgSessionRequestVersion();
-      // This txn holds the session's advisory locks (including a replication slot's lock). If it
-      // expires, those locks are gone, so terminate the backend and make the client reconnect.
-      txn->RemoteAbortCallback([session_id = id_, pid = pid_] {
-        LOG(INFO) << "Session-level txn of session " << session_id
-                  << " was aborted remotely, terminating backend " << pid;
-        if (pid > 0 && kill(pid, SIGTERM) != 0) {
-          LOG(WARNING) << "Failed to terminate backend " << pid << ": " << ErrnoToString(errno);
-        }
-      });
       // Set the start time (epoch microseconds, like pg_txn_start_us) before initializing the
       // transaction to allow start time to be propagated to txn coordinator.
       // Session level txns is only used for advisory locks. These would not touch regular tables.
