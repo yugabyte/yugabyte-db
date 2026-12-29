@@ -146,26 +146,29 @@ public class TimedCallRunner {
       throw new TooManyAbandonedCallsException(abandoned);
     }
     AtomicInteger state = new AtomicInteger(NEW);
-    Callable<T> tracked =
-        () -> {
-          if (!state.compareAndSet(NEW, RUNNING)) {
-            return null;
-          }
-          try {
-            return call.call();
-          } finally {
-            if (!state.compareAndSet(RUNNING, DONE)) {
-              addAbandonedCalls(key, -1);
-            }
-          }
-        };
+    Future<T> future =
+        executor.submit(
+            () -> {
+              if (!state.compareAndSet(NEW, RUNNING)) {
+                return null;
+              }
+              try {
+                return call.call();
+              } finally {
+                if (!state.compareAndSet(RUNNING, DONE)) {
+                  addAbandonedCalls(key, -1);
+                }
+              }
+            });
     try {
-      return call(tracked, timeout);
+      return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
     } catch (TimeoutException | InterruptedException e) {
-      // A call that has not started never runs. A running one is counted until it returns.
+      // Mark the call before the cancel, so that a call that has not started never runs.
+      // A running one is counted until it returns.
       if (!state.compareAndSet(NEW, ABANDONED) && state.compareAndSet(RUNNING, ABANDONED)) {
         addAbandonedCalls(key, 1);
       }
+      future.cancel(true /* mayInterruptIfRunning */);
       throw e;
     }
   }
