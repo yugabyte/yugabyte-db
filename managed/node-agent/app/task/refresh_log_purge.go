@@ -10,7 +10,6 @@ import (
 	pb "node-agent/generated/service"
 	"node-agent/util"
 	"path/filepath"
-	"strings"
 )
 
 // RefreshLogPurge rewrites zip_purge_yb_logs.sh and its log_cleanup_env. It is not part of the
@@ -93,29 +92,13 @@ func (h *RefreshLogPurge) writeLogCleanupEnv(ctx context.Context, ybHome string)
 }
 
 // refreshLogPurgeScript renders the script into <yb_home>/bin, so fixes in a newer node-agent
-// reach the node. It replaces a planted symlink, not its target. A directory there fails the
-// task before the temp file is written; mv would move the script into it.
+// reach the node.
 func (h *RefreshLogPurge) refreshLogPurgeScript(ctx context.Context, ybHome string) error {
-	templatePath := logPurgeScriptTemplate
-	if !filepath.IsAbs(templatePath) {
-		templatePath = filepath.Join(util.TemplateDir(), templatePath)
-	}
-	content, err := module.ResolveTemplate(ctx, map[string]any{
+	script := filepath.Join(ybHome, "bin", "zip_purge_yb_logs.sh")
+	return module.InstallFile(ctx, map[string]any{
 		"yb_home_dir": ybHome,
 		"user_name":   h.username,
-	}, templatePath)
-	if err != nil {
-		return err
-	}
-	script := filepath.Join(ybHome, "bin", "zip_purge_yb_logs.sh")
-	tmp := shellSingleQuote(script + ".tmp")
-	dst := shellSingleQuote(script)
-	cmd := fmt.Sprintf(
-		"rm -f %s && { [ ! -L %s ] || rm -f %s; } && [ ! -d %s ]"+
-			" && printf '%%s' \"$%s\" > %s && chmod 0755 %s && mv -f %s %s",
-		tmp, dst, dst, dst, fileContentEnv, tmp, tmp, tmp, dst)
-	return writeAsUser(ctx, h.username, h.logOut, "refresh-log-purge-script", cmd,
-		strings.TrimSpace(content))
+	}, logPurgeScriptTemplate, script, 0755, h.username)
 }
 
 // logCleanupEnvSteps returns the shell steps that (re)generate the log_cleanup_env file consumed
@@ -129,6 +112,28 @@ func logCleanupEnvSteps(
 	Cmd  string
 } {
 	quotedEnvPath := shellSingleQuote(envPath)
+	writeEnv := fmt.Sprintf(
+		`echo "preserve_audit_logs=true" > %s `+
+			`&& echo "ycql_audit_log_level=%s" >> %s `+
+			`&& echo "ysql_audit_log_retention_days=%d" >> %s `+
+			`&& echo "ycql_audit_log_retention_days=%d" >> %s`,
+		quotedEnvPath,
+		ycqlAuditLogLevel,
+		quotedEnvPath,
+		ysqlAuditLogRetentionDays,
+		quotedEnvPath,
+		ycqlAuditLogRetentionDays,
+		quotedEnvPath,
+	)
+	// An empty regex would replace the script's default, and awk would then match every line.
+	if ysqlAuditLineStartRegex != "" {
+		// Quoted in the file so the sourcing shell reads the regex literally, and quoted again so
+		// the writer shell emits the line verbatim.
+		writeEnv += fmt.Sprintf(" && printf '%%s\\n' %s >> %s",
+			shellSingleQuote("ysql_audit_line_start_regex="+
+				shellSingleQuote(ysqlAuditLineStartRegex)),
+			quotedEnvPath)
+	}
 	return []struct {
 		Desc string
 		Cmd  string
@@ -137,33 +142,7 @@ func logCleanupEnvSteps(
 			"clean-up-otel-log-cleanup-env",
 			fmt.Sprintf("rm -rf %s", quotedEnvPath),
 		},
-		{
-			"write-otel-log-cleanup-env",
-			fmt.Sprintf(
-				`echo "preserve_audit_logs=true" > %s `+
-					`&& echo "ycql_audit_log_level=%s" >> %s `+
-					`&& echo "ysql_audit_log_retention_days=%d" >> %s `+
-					`&& echo "ycql_audit_log_retention_days=%d" >> %s`,
-				quotedEnvPath,
-				ycqlAuditLogLevel,
-				quotedEnvPath,
-				ysqlAuditLogRetentionDays,
-				quotedEnvPath,
-				ycqlAuditLogRetentionDays,
-				quotedEnvPath,
-			),
-		},
-		{
-			"write-otel-log-cleanup-line-start-regex",
-			// Quoted in the file so the sourcing shell reads the regex literally, and quoted
-			// again so the writer shell emits the line verbatim.
-			fmt.Sprintf(
-				"printf '%%s\\n' %s >> %s",
-				shellSingleQuote("ysql_audit_line_start_regex="+
-					shellSingleQuote(ysqlAuditLineStartRegex)),
-				quotedEnvPath,
-			),
-		},
+		{"write-otel-log-cleanup-env", writeEnv},
 		{
 			"set-permission-otel-log-cleanup-env",
 			fmt.Sprintf(`chmod 0440 %s`, quotedEnvPath),

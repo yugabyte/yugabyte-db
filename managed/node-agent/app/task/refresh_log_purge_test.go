@@ -152,8 +152,28 @@ func TestRefreshLogPurgeFailsOnScriptDir(t *testing.T) {
 	if entries, err := os.ReadDir(script); err != nil || len(entries) != 0 {
 		t.Fatalf("want the directory left empty, got %v (err %v)", entries, err)
 	}
-	if _, err := os.Lstat(script + ".tmp"); !os.IsNotExist(err) {
-		t.Fatalf("want no temp file left, got err %v", err)
+	if left, _ := filepath.Glob(script + ".*"); len(left) != 0 {
+		t.Fatalf("want no temp file left, got %v", left)
+	}
+}
+
+// The script sets its own default regex before it sources the env, so an empty one must not
+// be written there.
+func TestRefreshLogPurgeOmitsEmptyLineStartRegex(t *testing.T) {
+	ybHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ybHome, "bin"), 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	handler := newTestRefreshLogPurge(t, &pb.RefreshLogPurgeInput{YbHomeDir: ybHome})
+	if _, err := handler.Handle(context.Background()); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	env, err := os.ReadFile(filepath.Join(ybHome, "otel-collector", "log_cleanup_env"))
+	if err != nil {
+		t.Fatalf("read log_cleanup_env: %v", err)
+	}
+	if strings.Contains(string(env), "ysql_audit_line_start_regex") {
+		t.Fatalf("log_cleanup_env = %q, want no regex line", env)
 	}
 }
 
