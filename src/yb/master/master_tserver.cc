@@ -103,7 +103,6 @@ class MasterCDCServiceContextImpl : public cdc::CDCServiceContext {
     return FLAGS_enable_update_local_peer_min_index_master;
   }
 
-  // Walsenders only connect to tablet servers.
   Status CheckPgSessionTxnNotAborted(uint64_t session_id) const override {
     return Status::OK();
   }

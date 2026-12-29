@@ -7373,19 +7373,11 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     }
   }
 
-  private void setFlagOnAllTServers(String flag, boolean value) throws Exception {
-    for (HostAndPort tServer : miniCluster.getTabletServers().keySet()) {
-      assertTrue(miniCluster.getClient().setFlag(tServer, flag, Boolean.toString(value), true));
-    }
-  }
-
   /**
-   * A walsender's slot lock is held by its session-level transaction. Loses that transaction while
-   * a consumer streams the slot from tserver 0, and checks that the walsender stops and that a
-   * consumer on tserver 1 can then stream the slot.
+   * Loses the session-level transaction that holds a walsender's slot lock, and checks that the
+   * walsender stops and that another consumer can then stream the slot.
    *
-   * @param heartbeatsRecover whether the transaction's heartbeats resume, so that the tserver
-   *     learns of the expiry from a heartbeat response, or keep failing, as during a partition.
+   * @param heartbeatsRecover whether heartbeats resume, or keep failing as during a partition.
    */
   private void checkWalsenderStopsAfterSlotLockLost(String slotName, boolean heartbeatsRecover)
       throws Exception {
@@ -7418,11 +7410,11 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       if (heartbeatsRecover) {
         // With this flag heartbeats are not sent but count as successful, so the tserver only
         // learns of the expiry from the first real heartbeat.
-        setFlagOnAllTServers("transaction_disable_heartbeat_in_tests", true);
+        setTServerFlag("transaction_disable_heartbeat_in_tests", "true");
         Thread.sleep(5000 * kMultiplier);
-        setFlagOnAllTServers("transaction_disable_heartbeat_in_tests", false);
+        setTServerFlag("transaction_disable_heartbeat_in_tests", "false");
       } else {
-        setFlagOnAllTServers(failHeartbeatsFlag, true);
+        setTServerFlag(failHeartbeatsFlag, "true");
       }
 
       TestUtils.waitFor(() -> {
@@ -7436,7 +7428,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       }, 60000 * kMultiplier);
 
       if (!heartbeatsRecover) {
-        setFlagOnAllTServers(failHeartbeatsFlag, false);
+        setTServerFlag(failHeartbeatsFlag, "false");
       }
     }
 
