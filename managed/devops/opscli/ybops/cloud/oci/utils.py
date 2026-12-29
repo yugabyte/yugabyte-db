@@ -1050,11 +1050,11 @@ class OciCloudAdmin:
             return instance
         if not self._reservation_to_join(instance, capacity_reservation_id):
             return instance
-        target_state = instance.lifecycle_state
-        if target_state not in (OCI_INSTANCE_STOPPED, OCI_INSTANCE_RUNNING):
+        # OCI may reboot a running instance to move it.
+        if instance.lifecycle_state != OCI_INSTANCE_STOPPED:
             raise YBOpsRuntimeError(
                 "Instance {} cannot join a capacity reservation from state {}".format(
-                    instance_id, target_state))
+                    instance_id, instance.lifecycle_state))
         logging.info("[app] Moving instance {} into capacity reservation {}".format(
             instance_id, capacity_reservation_id))
         self.compute_client.update_instance(
@@ -1062,7 +1062,7 @@ class OciCloudAdmin:
         # update_instance returns while the instance is still UPDATING.
         return self._wait_for_instance_state(
             instance_id,
-            target_state,
+            OCI_INSTANCE_STOPPED,
             ready_check=lambda current: (
                 getattr(current, "capacity_reservation_id", None) == capacity_reservation_id))
 

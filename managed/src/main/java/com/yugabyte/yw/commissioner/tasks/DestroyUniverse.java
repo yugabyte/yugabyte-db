@@ -159,8 +159,7 @@ public class DestroyUniverse extends UniverseDefinitionTaskBase {
       // OCI reservations left untracked by an interrupted task are found by their tag.
       if ((universe.getUniverseDetails().getCapacityReservationState() != null
               && !universe.getUniverseDetails().getCapacityReservationState().isEmpty())
-          || !CapacityReservationUtil.getOciProvidersWithReservationEnabled(confGetter, universe)
-              .isEmpty()) {
+          || !CapacityReservationUtil.getOciProviders(universe).isEmpty()) {
         createDeleteCapacityReservationTask(
             true /* deleteOnlyIfFullyUtilized */, params().isForceDelete /* ignoreErrors */);
       }

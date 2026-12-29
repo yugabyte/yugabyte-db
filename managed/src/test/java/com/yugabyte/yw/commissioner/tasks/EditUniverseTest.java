@@ -667,6 +667,26 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
   }
 
   @Test
+  public void testRollbackDeletesUntrackedOciReservations() throws InterruptedException {
+    UniverseDefinitionTaskParams taskParams =
+        ociExpandWithReservation(Set.of(ApiUtils.UTIL_INST_TYPE));
+    Universe universe = Universe.getOrBadRequest(taskParams.getUniverseUUID());
+    enableManualEditRollback(universe);
+    doThrow(new RuntimeException("Out of host capacity"))
+        .when(cloudAPI)
+        .createCapacityReservation(any(), any(), any(), any(), any(), any(Integer.class), any());
+    TaskInfo failedEdit = submitTask(taskParams);
+    assertEquals(Failure, failedEdit.getTaskState());
+    clearInvocations(cloudAPI);
+    stubNodeManagerOkWithInstancesPresent();
+
+    assertEquals(Success, submitRollbackEditUniverse(failedEdit, universe).getTaskState());
+
+    verify(cloudAPI, atLeastOnce())
+        .deleteUniverseCapacityReservations(any(), any(), eq(universe.getUniverseUUID()));
+  }
+
+  @Test
   public void testExpandWithCapacityReservationGcpSuccess() throws Exception {
     factory
         .globalRuntimeConf()

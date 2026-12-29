@@ -837,7 +837,12 @@ public class OCICloudImpl implements CloudAPI {
               UpdateInstanceRequest.builder()
                   .instanceId(instance.getId())
                   .updateInstanceDetails(
-                      UpdateInstanceDetails.builder().capacityReservationId("").build())
+                      // These nodes are live, and OCI may reboot them by default.
+                      UpdateInstanceDetails.builder()
+                          .capacityReservationId("")
+                          .updateOperationConstraint(
+                              UpdateInstanceDetails.UpdateOperationConstraint.AvoidDowntime)
+                          .build())
                   .build());
         } catch (BmcException e) {
           if (e.getStatusCode() != NOT_FOUND && e.getStatusCode() != CONFLICT) {

@@ -21,6 +21,7 @@ from ybops.cloud.oci.method import (
     OciResumeInstancesMethod,
 )
 from ybops.cloud.oci.utils import OCI_INSTANCE_RUNNING, OCI_INSTANCE_STOPPED, OciCloudAdmin
+from ybops.common.exceptions import YBOpsRuntimeError
 
 INSTANCE_ID = "ocid1.instance.oc1..node"
 RESERVATION_ID = "ocid1.capacityreservation.oc1..res1"
@@ -145,13 +146,22 @@ class TestStartIntoCapacityReservation(TestCase):
             [c for c in self.admin.mock_calls
              if c[0] in ("set_capacity_reservation", "start_instance")])
 
-    def test_moves_running_instance_into_reservation(self):
+    def test_set_capacity_reservation_refuses_running_instance(self):
+        admin = new_admin()
+        admin._compute_client.get_instance.return_value.data = instance(OCI_INSTANCE_RUNNING)
+
+        with self.assertRaises(YBOpsRuntimeError):
+            admin.set_capacity_reservation(INSTANCE_ID, RESERVATION_ID)
+
+        admin._compute_client.update_instance.assert_not_called()
+
+    def test_running_instance_is_not_moved_into_reservation(self):
         self.admin.get_instance.return_value = SimpleNamespace(
             lifecycle_state=OCI_INSTANCE_RUNNING)
 
         self.cloud.start_instance(self.host_info, [22], RESERVATION_ID)
 
-        self.admin.set_capacity_reservation.assert_called_once_with(INSTANCE_ID, RESERVATION_ID)
+        self.admin.set_capacity_reservation.assert_not_called()
         self.admin.start_instance.assert_not_called()
 
     def test_running_instance_without_reservation_is_left_alone(self):

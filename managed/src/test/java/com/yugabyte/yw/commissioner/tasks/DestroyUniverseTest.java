@@ -24,6 +24,7 @@ import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -57,6 +58,7 @@ import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.helpers.ManagedLoadBalancer;
 import com.yugabyte.yw.models.helpers.ManagedLoadBalancerState;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.io.File;
@@ -582,6 +584,7 @@ public class DestroyUniverseTest extends UniverseModifyBaseTest {
   private Provider useOciProviderWithReservation() {
     Provider ociProvider = ModelFactory.ociProvider(defaultCustomer);
     Region region = Region.create(ociProvider, "us-ashburn-1", "us-ashburn-1", "yb-image");
+    Region.create(ociProvider, "us-phoenix-1", "us-phoenix-1", "yb-image");
     Universe.saveDetails(
         defaultUniverse.getUniverseUUID(),
         u -> {
@@ -590,6 +593,8 @@ public class DestroyUniverseTest extends UniverseModifyBaseTest {
           userIntent.provider = ociProvider.getUuid().toString();
           userIntent.providerType = CloudType.oci;
           userIntent.regionList = List.of(region.getUuid());
+          u.getUniverseDetails().getPrimaryCluster().placementInfo = null;
+          u.getUniverseDetails().nodeDetailsSet.forEach(n -> n.cloudInfo.region = region.getCode());
         });
     factory
         .globalRuntimeConf()
@@ -607,6 +612,52 @@ public class DestroyUniverseTest extends UniverseModifyBaseTest {
     verify(cloudAPI)
         .deleteUniverseCapacityReservations(
             ociProvider, "us-ashburn-1", defaultUniverse.getUniverseUUID());
+    // The universe has no nodes in the provider's other region.
+    verify(cloudAPI, never()).deleteUniverseCapacityReservations(any(), eq("us-phoenix-1"), any());
+  }
+
+  @Test
+  public void testDestroyOciUniverseDeletesReservationsInPlacementRegions() {
+    Provider ociProvider = useOciProviderWithReservation();
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> {
+          PlacementInfo.PlacementRegion region = new PlacementInfo.PlacementRegion();
+          region.code = "us-phoenix-1";
+          PlacementInfo.PlacementCloud cloud = new PlacementInfo.PlacementCloud();
+          cloud.uuid = ociProvider.getUuid();
+          cloud.regionList.add(region);
+          PlacementInfo placementInfo = new PlacementInfo();
+          placementInfo.cloudList.add(cloud);
+          u.getUniverseDetails().getPrimaryCluster().placementInfo = placementInfo;
+        });
+
+    TaskInfo taskInfo = submitTask(destroyParams(false), -1);
+
+    assertEquals(Success, taskInfo.getTaskState());
+    verify(cloudAPI)
+        .deleteUniverseCapacityReservations(
+            ociProvider, "us-phoenix-1", defaultUniverse.getUniverseUUID());
+  }
+
+  @Test
+  public void testDestroyOciUniverseWithReservationDisabledStillCleansUp() {
+    Provider ociProvider = useOciProviderWithReservation();
+    factory
+        .globalRuntimeConf()
+        .setValue(ProviderConfKeys.enableCapacityReservationOci.getKey(), "false");
+    doThrow(new RuntimeException("NotAuthorizedOrNotFound"))
+        .when(cloudAPI)
+        .deleteUniverseCapacityReservations(any(), any(), any());
+
+    TaskInfo taskInfo = submitTask(destroyParams(false), -1);
+
+    // A provider without the reservation permissions must not block the destroy.
+    assertEquals(Success, taskInfo.getTaskState());
+    verify(cloudAPI)
+        .deleteUniverseCapacityReservations(
+            ociProvider, "us-ashburn-1", defaultUniverse.getUniverseUUID());
+    assertFalse(Universe.maybeGet(defaultUniverse.getUniverseUUID()).isPresent());
   }
 
   @Test

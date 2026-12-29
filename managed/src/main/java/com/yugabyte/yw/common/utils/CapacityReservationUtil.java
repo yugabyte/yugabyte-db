@@ -291,14 +291,13 @@ public class CapacityReservationUtil {
     return confGetter.getConfForScope(provider, enabledFlag);
   }
 
-  /** OCI providers of the universe's clusters that have capacity reservation enabled. */
-  public static List<Provider> getOciProvidersWithReservationEnabled(
-      RuntimeConfGetter confGetter, Universe universe) {
+  /** OCI providers of the universe's clusters, whether or not reservation is enabled on them. */
+  public static List<Provider> getOciProviders(Universe universe) {
     return universe.getUniverseDetails().clusters.stream()
         .flatMap(c -> c.userIntent.getAllProviderUUIDs().stream())
         .distinct()
         .map(Provider::getOrBadRequest)
-        .filter(p -> p.getCloudCode() == CloudType.oci && isReservationEnabled(confGetter, p))
+        .filter(p -> p.getCloudCode() == CloudType.oci)
         .collect(Collectors.toList());
   }
 }

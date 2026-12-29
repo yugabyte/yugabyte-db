@@ -21,9 +21,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import lombok.extern.slf4j.Slf4j;
 import play.libs.Json;
 
@@ -254,18 +256,49 @@ public class DeleteCapacityReservation extends ServerSubTaskBase {
   // An OCI reservation ID is recorded only after the reservation becomes Active, so one created
   // before a YBA restart is found only by its universe-uuid tag. OCI reservations never expire.
   private void deleteUntrackedOciReservations(Universe universe) {
-    for (Provider provider :
-        CapacityReservationUtil.getOciProvidersWithReservationEnabled(confGetter, universe)) {
+    Set<String> regionCodes = getRegionCodes(universe);
+    for (Provider provider : CapacityReservationUtil.getOciProviders(universe)) {
       CloudAPI cloudAPI = cloudAPIFactory.get(provider.getCloudCode().name());
       for (Region region : provider.getRegions()) {
-        List<String> deleted =
-            cloudAPI.deleteUniverseCapacityReservations(
-                provider, region.getCode(), universe.getUniverseUUID());
-        if (!deleted.isEmpty()) {
-          log.info(
-              "Deleted untracked capacity reservations {} in region {}", deleted, region.getCode());
+        if (!regionCodes.contains(region.getCode())) {
+          continue;
+        }
+        try {
+          List<String> deleted =
+              cloudAPI.deleteUniverseCapacityReservations(
+                  provider, region.getCode(), universe.getUniverseUUID());
+          if (!deleted.isEmpty()) {
+            log.info(
+                "Deleted untracked capacity reservations {} in region {}",
+                deleted,
+                region.getCode());
+          }
+        } catch (RuntimeException e) {
+          // A provider that never enabled reservations may lack the OCI permissions for them.
+          if (CapacityReservationUtil.isReservationEnabled(confGetter, provider)) {
+            throw e;
+          }
+          log.warn(
+              "Could not check region {} for untracked capacity reservations", region.getCode(), e);
         }
       }
     }
+  }
+
+  // The placement covers regions whose nodes are already gone, as in an edit rollback.
+  private static Set<String> getRegionCodes(Universe universe) {
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+    return Stream.concat(
+            details.nodeDetailsSet.stream()
+                .filter(n -> n.cloudInfo != null)
+                .map(n -> n.cloudInfo.region),
+            details.clusters.stream()
+                .map(UniverseDefinitionTaskParams.Cluster::getOverallPlacement)
+                .filter(Objects::nonNull)
+                .flatMap(p -> p.cloudList.stream())
+                .flatMap(c -> c.regionList.stream())
+                .map(r -> r.code))
+        .filter(Objects::nonNull)
+        .collect(Collectors.toSet());
   }
 }

@@ -234,13 +234,13 @@ class OciCloud(AbstractCloud):
 
     def start_instance(self, host_info, server_ports, capacity_reservation=None):
         instance_id = host_info['id']
-        if capacity_reservation:
-            self.get_admin().set_capacity_reservation(instance_id, capacity_reservation)
         instance = self.get_admin().get_instance(instance_id)
 
         if instance.lifecycle_state == OCI_INSTANCE_RUNNING:
             logging.info("Instance {} is already running".format(host_info['name']))
         elif instance.lifecycle_state == OCI_INSTANCE_STOPPED:
+            if capacity_reservation:
+                self.get_admin().set_capacity_reservation(instance_id, capacity_reservation)
             self.get_admin().start_instance(instance_id)
         else:
             raise YBOpsRuntimeError(

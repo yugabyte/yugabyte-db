@@ -28,6 +28,7 @@ import com.oracle.bmc.core.model.ComputeCapacityReservationInstanceShapeSummary;
 import com.oracle.bmc.core.model.ComputeCapacityReservationSummary;
 import com.oracle.bmc.core.model.InstanceReservationConfig;
 import com.oracle.bmc.core.model.InstanceReservationShapeConfigDetails;
+import com.oracle.bmc.core.model.UpdateInstanceDetails;
 import com.oracle.bmc.core.requests.CreateComputeCapacityReservationRequest;
 import com.oracle.bmc.core.requests.DeleteComputeCapacityReservationRequest;
 import com.oracle.bmc.core.requests.GetComputeCapacityReservationRequest;
@@ -228,7 +229,14 @@ public class OCICloudImplCapacityReservationTest extends FakeDBApplication {
 
     ociCloudImpl.deleteCapacityReservation(provider, REGION, RESERVATION_ID);
 
-    verify(computeClient).updateInstance(any(UpdateInstanceRequest.class));
+    ArgumentCaptor<UpdateInstanceRequest> update =
+        ArgumentCaptor.forClass(UpdateInstanceRequest.class);
+    verify(computeClient).updateInstance(update.capture());
+    UpdateInstanceDetails details = update.getValue().getUpdateInstanceDetails();
+    assertEquals("", details.getCapacityReservationId());
+    assertEquals(
+        UpdateInstanceDetails.UpdateOperationConstraint.AvoidDowntime,
+        details.getUpdateOperationConstraint());
     verify(computeClient)
         .deleteComputeCapacityReservation(any(DeleteComputeCapacityReservationRequest.class));
   }
