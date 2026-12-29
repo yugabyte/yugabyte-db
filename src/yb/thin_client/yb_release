@@ -73,7 +73,7 @@ package_release() {
   local version commit arch system pkg_name stage pkg_dir release_dir tarball
   version=$( tr -d '[:space:]' < "$yb_src_root/version.txt" 2>/dev/null || echo "0.0.0.0" )
   commit=$( cd "$yb_src_root" && git rev-parse --short HEAD 2>/dev/null || echo unknown )
-  arch=$( uname -m )
+  arch=$YB_TARGET_ARCH
   system=$( uname -s | tr '[:upper:]' '[:lower:]' )
   pkg_name="yb_thin_client-${version}-${commit}-${build_type}-${system}-${arch}"
 
@@ -102,7 +102,7 @@ if is_mac; then
   export YB_USE_EXTERNAL_BUILD_ROOT=1
   mkdir -p "$YB_BUILD_EXTERNAL_PARENT_DIR"
   log "Building $cmake_target (dynamic, no tcmalloc, $build_type)"
-  YB_BUILD_TESTS=false "$yb_src_root/yb_build.sh" "$build_type" --no-tcmalloc --skip-java \
+  "$yb_src_root/yb_build.sh" "$build_type" --no-tcmalloc --no-tests --force-run-cmake --skip-java \
     --target "$cmake_target" --write-build-descriptor "$build_descriptor"
   build_root=$( descriptor_build_root )
 
@@ -123,7 +123,7 @@ readonly lib_name="libyb_thin_client.so"
 # a process that owns its own; the code is #ifdef-guarded to fall back to libc malloc/free.
 # --force-run-cmake so --no-tcmalloc is (re)applied to an already-configured tree.
 log "Configuring the full-LTO tree (no tcmalloc, $build_type)"
-YB_LINKING_TYPE=full-lto YB_BUILD_TESTS=false \
+YB_LINKING_TYPE=full-lto \
   "$yb_src_root/yb_build.sh" "$build_type" --no-tcmalloc --force-run-cmake --cmake-only \
   --skip-java --write-build-descriptor "$build_descriptor"
 build_root=$( descriptor_build_root )

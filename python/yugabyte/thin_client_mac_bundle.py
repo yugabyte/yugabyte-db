@@ -10,6 +10,14 @@ copies of protobuf, OpenSSL and the like. The exceptions are symbols looked up t
 namespace (libraries linked with -undefined dynamic_lookup), which dyld binds to the first loaded
 image that defines them. The check below requires each to be defined inside the bundle; a host
 would still win only if it loaded its own YugabyteDB libraries.
+
+Weak definitions (C++ inline functions, template instantiations, typeinfo) are also coalesced
+across images, first loaded wins. The bundle exports a few thousand, from yb, libc++, protobuf,
+absl and boost, so a host carrying its own C++ copies of these libraries may share them with the
+bundle.
+
+Only the shim gets an @rpath install name: dyld hands an @rpath load any loaded image with that
+install name, so the other dylibs get a unique one and load each other through @loader_path.
 """
 
 import argparse
@@ -106,7 +114,8 @@ def collect(seed: str) -> Dict[str, str]:
 def relocate(path: str, install_name_tool: str) -> None:
     """Point path's id and dependencies at its own directory, and drop build-host rpaths."""
     name = os.path.basename(path)
-    args = [install_name_tool, '-id', f'@rpath/{name}']
+    new_id = f'@rpath/{name}' if name == SHIM_LIB else f'/yb_thin_client/{name}'
+    args = [install_name_tool, '-id', new_id]
     for ref in load_commands(path):
         if not ref.startswith(SYSTEM_PREFIXES):
             args += ['-change', ref, f'@loader_path/{os.path.basename(ref)}']
