@@ -25,7 +25,12 @@
 #include "yb/master/catalog_manager.h"
 #include "yb/master/master.h"
 
+#include "yb/server/skewed_clock.h"
+
 #include "yb/tablet/tablet_peer.h"
+
+#include "yb/tserver/mini_tablet_server.h"
+#include "yb/tserver/tablet_server.h"
 
 #include "yb/util/countdown_latch.h"
 #include "yb/util/logging_test_util.h"
@@ -42,6 +47,8 @@ DECLARE_uint32(cdcsdk_publication_dropped_tables_cleanup_interval_secs);
 DECLARE_uint32(cdcsdk_slot_active_time_update_interval_secs);
 DECLARE_bool(report_ysql_ddl_txn_status_to_master);
 DECLARE_int32(ysql_transaction_bg_task_wait_ms);
+DECLARE_bool(TEST_disable_apply_committed_transactions);
+DECLARE_string(time_source);
 
 namespace yb {
 namespace cdc {
@@ -944,6 +951,52 @@ TEST_F(CDCSDKYsqlTest, TestAlterPublicationSavesTableAddAndDropTimes) {
   ASSERT_TRUE(ASSERT_RESULT(GetTimeTableLastAddedToPublication(table3, "pub1")).is_valid());
   ASSERT_TRUE(
       ASSERT_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table1)).is_valid());
+}
+
+// The drop time saved for a table must not be before the DDL's commit, even when the master's clock
+// is behind the clock of the tserver that committed it. Otherwise the table could be cleaned up
+// from the slot before the slot has read all of its rows.
+TEST_F(CDCSDKYsqlTest, TestPublicationDropTimeIsAfterCommitWithClockSkew) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  server::SkewedClock::Register();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_time_source) = server::SkewedClock::kName;
+  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, false));
+
+  ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+  auto table2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1, test2"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+      test_namespace_name, "pgoutput", "pub1"));
+
+  // Below max_clock_skew_usec, which the servers enforce.
+  auto* tserver = test_cluster()->mini_tablet_server(0);
+  auto clock_changer = JumpClock(tserver, std::chrono::milliseconds(300));
+
+  // The apply of the transaction on the sys catalog also moves the master's clock past the commit.
+  // Hold it back, so that only the commit report can.
+  std::atomic<uint64_t> time_after_commit{0};
+  auto* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack(
+      "PgClientSession::DdlAtomicityFinishTransaction:BeforeReportYsqlDdlTxnStatus",
+      [&](void*) { time_after_commit = tserver->server()->clock()->Now().ToUint64(); });
+  sync_point->EnableProcessing();
+  auto cleanup = ScopeExit([&]() {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = false;
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = true;
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 DROP TABLE test2"));
+
+  ASSERT_NE(time_after_commit.load(), 0);
+  const auto drop_time =
+      ASSERT_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table2));
+  ASSERT_TRUE(drop_time.is_valid());
+  // The report is sent after this time was read, so the time it carries is later.
+  ASSERT_GT(drop_time, HybridTime(time_after_commit.load()));
 }
 
 // A table dropped from the publication is cleaned up from the slot once the slot is past the drop,
