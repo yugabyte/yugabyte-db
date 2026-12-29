@@ -310,6 +310,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           TaskType.RollbackEditKubernetesUniverse,
           TaskType.RollbackAddNodeToUniverse,
           TaskType.RollbackResizeNode,
+          TaskType.RollbackGFlagsUpgrade,
           TaskType.RestartUniverse,
           TaskType.RebootNodeInUniverse,
           TaskType.VMImageUpgrade,
@@ -355,6 +356,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           TaskType.DestroyUniverse,
           TaskType.DestroyKubernetesUniverse,
           TaskType.ReinstallNodeAgent,
+          TaskType.UpgradeNodeAgent,
           TaskType.CreateSupportBundle,
           TaskType.CreateSupportBundleV2,
           TaskType.CreateBackupSchedule,
@@ -1772,9 +1774,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
             if (originalCallback != null) {
               originalCallback.accept(univ);
             }
-            UniverseDefinitionTaskParams target = getTargetUniverseDetails();
             // The freeze has already taken the placement lock if this task modifies placement.
-            if (target != null && !isPlacementLockHeldByOtherTask(univ.getUniverseDetails())) {
+            // This check goes first: a getTargetUniverseDetails that loads the universe resets
+            // univ's details to the stored ones, which still have the lock of the failed task that
+            // this one reruns.
+            if (isPlacementLockHeldByOtherTask(univ.getUniverseDetails())) {
+              return;
+            }
+            UniverseDefinitionTaskParams target = getTargetUniverseDetails();
+            if (target != null) {
               captureStateTransitionDelta(univ, beforeDetails, target);
             }
           };
@@ -8863,6 +8871,26 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
    * nodes, such as a removed and released one, are not stopped and may have no instance. Only
    * existence is checked: a stopped VM must still pause.
    */
+  /**
+   * Elsewhere pause stops the DB and then fails. Local covers imported universes, where pause only
+   * stops processes.
+   */
+  public static void checkCloudSupportsPause(Universe universe) {
+    for (Cluster cluster : universe.getUniverseDetails().clusters) {
+      cluster.userIntent.getAllCloudTypes().stream()
+          .filter(cloud -> !cloud.isPublicCloud() && cloud != CloudType.local)
+          .findFirst()
+          .ifPresent(
+              cloud -> {
+                throw new PlatformServiceException(
+                    BAD_REQUEST,
+                    String.format(
+                        "Cannot pause universe %s: pause is not supported for %s providers.",
+                        universe.getName(), cloud));
+              });
+    }
+  }
+
   protected void checkNodeInstancesExistForPause(Universe universe) {
     if (universe.getUniverseDetails().isImportedUniverse()) {
       return;
