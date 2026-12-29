@@ -118,7 +118,9 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
   Status DropIndex(
       const PgObjectId& index_id, bool use_regular_transaction_block,
       client::YBTableName* indexed_table_name, CoarseTimePoint deadline);
-  Result<PgTableDescPtr> LoadTable(const PgObjectId& table_id);
+  Result<PgTableDescPtr> LoadTable(
+      const PgObjectId& table_id,
+      master::IncludeHidden include_hidden = master::IncludeHidden::kFalse);
   void InvalidateTableCache(
       const PgObjectId& table_id, InvalidateOnPgClient invalidate_on_pg_client);
 
