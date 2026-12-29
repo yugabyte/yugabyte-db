@@ -11487,7 +11487,10 @@ ybCalculatePlanId(PlannedStmt *plannedStmt)
 
 	bool duplPresent = false;
 
-	/* See if the list contains duplicate relations. */
+	/*
+	 * See if the list contains duplicate relations.  An entry without a relid,
+	 * such as a join, also counts as a duplicate.
+	 */
 	foreach(lc, plannedStmt->rtable)
 	{
 		RangeTblEntry *rte1 = (RangeTblEntry *) lfirst(lc);
@@ -11534,9 +11537,9 @@ ybCalculatePlanId(PlannedStmt *plannedStmt)
 			key->schemaName = get_namespace_name(get_rel_namespace(rte->relid));
 
 		/*
-		 * If there are no duplicates, compare the actual relation name instead
-		 * of the alias, so a query that is aliased differently but gets the
-		 * same plan gets the same plan id.
+		 * If every entry has a relid and there are no duplicates, compare the
+		 * actual relation name instead of the alias, so that aliases do not
+		 * affect the sort order.
 		 */
 		if (!duplPresent)
 			key->refName = key->relName;
