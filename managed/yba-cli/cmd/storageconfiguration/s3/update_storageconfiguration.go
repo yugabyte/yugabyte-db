@@ -172,7 +172,8 @@ func applyS3Keys(
 				"with IAM instance profile based storage configurations")
 		}
 		if updateCreds {
-			logrus.Warnln("--update-credentials is ignored for IAM based storage configurations")
+			logrus.Warn(
+				"--update-credentials is ignored for IAM based storage configurations\n")
 		}
 		if !wasIAM {
 			delete(data, util.AWSAccessKeyEnv)

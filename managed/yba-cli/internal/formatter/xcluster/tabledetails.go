@@ -73,14 +73,14 @@ func (t *TableDetailContext) Write(index int) error {
 	// Section 1
 	tmpl, err := t.startSubsection(defaultTableDetail)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	t.Output.Write([]byte(formatter.Colorize(
 		fmt.Sprintf("Table %d: Details", index+1), formatter.BlueColor)))
 	t.Output.Write([]byte("\n"))
 	if err := t.ContextFormat(tmpl, rc.TableDetail); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	t.PostFormat(tmpl, NewTableDetailContext())
@@ -88,12 +88,12 @@ func (t *TableDetailContext) Write(index int) error {
 
 	tmpl, err = t.startSubsection(tableDetails2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	t.Output.Write([]byte("\n"))
 	if err := t.ContextFormat(tmpl, rc.TableDetail); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	t.PostFormat(tmpl, NewTableDetailContext())
@@ -101,12 +101,12 @@ func (t *TableDetailContext) Write(index int) error {
 
 	tmpl, err = t.startSubsection(tableDetails3)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	t.Output.Write([]byte("\n"))
 	if err := t.ContextFormat(tmpl, rc.TableDetail); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	t.PostFormat(tmpl, NewTableDetailContext())
@@ -114,12 +114,12 @@ func (t *TableDetailContext) Write(index int) error {
 
 	tmpl, err = t.startSubsection(tableDetails4)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	t.Output.Write([]byte("\n"))
 	if err := t.ContextFormat(tmpl, rc.TableDetail); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	t.PostFormat(tmpl, NewTableDetailContext())

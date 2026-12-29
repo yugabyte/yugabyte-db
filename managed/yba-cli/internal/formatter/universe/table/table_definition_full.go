@@ -56,13 +56,13 @@ func (ft *FullDefinitionContext) Write() error {
 	// Section 1
 	tmpl, err := ft.startSubsection(defaultTableDefinitionListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ft.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	ft.Output.Write([]byte("\n"))
 	if err := ft.ContextFormat(tmpl, ftc.Table); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ft.PostFormat(tmpl, NewDefinitionContext())
@@ -71,11 +71,11 @@ func (ft *FullDefinitionContext) Write() error {
 	// Section 2: Table Details subSection 1
 	tmpl, err = ft.startSubsection(tableDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := ft.ContextFormat(tmpl, ftc.Table); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ft.PostFormat(tmpl, NewDefinitionContext())
@@ -83,11 +83,11 @@ func (ft *FullDefinitionContext) Write() error {
 
 	tmpl, err = ft.startSubsection(tableDetails2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := ft.ContextFormat(tmpl, ftc.Table); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ft.PostFormat(tmpl, NewDefinitionContext())

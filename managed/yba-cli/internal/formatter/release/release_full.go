@@ -65,13 +65,13 @@ func (fr *FullReleaseContext) Write() error {
 	// Section 1
 	tmpl, err := fr.startSubsection(defaultFullReleaseGeneral)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fr.Output.Write([]byte("\n"))
 	if err := fr.ContextFormat(tmpl, frc.Release); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewReleaseContext())
@@ -80,12 +80,12 @@ func (fr *FullReleaseContext) Write() error {
 	// Section 2: Release Details subSection 1
 	tmpl, err = fr.startSubsection(releaseDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.subSection("Release Details")
 	if err := fr.ContextFormat(tmpl, frc.Release); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewReleaseContext())
@@ -94,11 +94,11 @@ func (fr *FullReleaseContext) Write() error {
 	// Section 2: Release Details subSection 2
 	tmpl, err = fr.startSubsection(releaseDetails2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fr.ContextFormat(tmpl, frc.Release); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewReleaseContext())

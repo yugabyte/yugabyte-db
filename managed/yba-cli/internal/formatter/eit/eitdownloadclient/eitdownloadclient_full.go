@@ -54,13 +54,13 @@ func (feit *FullEITDownloadClientContext) Write() error {
 	// Section 1
 	tmpl, err := feit.startSubsection(downloadEIT)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	feit.Output.Write([]byte(formatter.Colorize("Certificate Contents", formatter.GreenColor)))
 	feit.Output.Write([]byte("\n"))
 	if err := feit.ContextFormat(tmpl, feitc.EITDownloadClient); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	feit.PostFormat(tmpl, NewEITDownloadClientContext())
@@ -68,11 +68,11 @@ func (feit *FullEITDownloadClientContext) Write() error {
 
 	tmpl, err = feit.startSubsection(downloadKey)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := feit.ContextFormat(tmpl, feitc.EITDownloadClient); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	feit.PostFormat(tmpl, NewEITDownloadClientContext())

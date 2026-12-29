@@ -70,13 +70,13 @@ func (fr *FullRoleBindingContext) Write() error {
 	// Section 1
 	tmpl, err := fr.startSubsection(defaultRoleBindingFull)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fr.Output.Write([]byte("\n"))
 	if err := fr.ContextFormat(tmpl, frc.RoleBinding); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewRoleBindingContext())
@@ -84,12 +84,12 @@ func (fr *FullRoleBindingContext) Write() error {
 
 	tmpl, err = fr.startSubsection(principalDetails)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.subSection("Principal")
 	if err := fr.ContextFormat(tmpl, frc.Principal); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewPrincipalContext())
@@ -131,12 +131,12 @@ func (fr *FullRoleBindingContext) Write() error {
 	if len(groupInfo.GetGroupUUID()) != 0 {
 		tmpl, err = fr.startSubsection(groupMappingInfoDetails)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fr.subSection("Group Mapping Info")
 		if err := fr.ContextFormat(tmpl, frc.GroupMappingInfo); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fr.PostFormat(tmpl, NewGroupMappingInfoContext())

@@ -56,13 +56,13 @@ func (ft *FullTablespaceContext) Write() error {
 	// Section 1
 	tmpl, err := ft.startSubsection(tablespaceList1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ft.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	ft.Output.Write([]byte("\n"))
 	if err := ft.ContextFormat(tmpl, ftc.Table); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ft.PostFormat(tmpl, NewTablespaceContext())

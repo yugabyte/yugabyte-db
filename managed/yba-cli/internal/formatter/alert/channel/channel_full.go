@@ -54,13 +54,13 @@ func (fa *FullAlertChannelContext) Write() error {
 	// Section 1
 	tmpl, err := fa.startSubsection(defaultAlertChannelListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fa.Output.Write([]byte("\n"))
 	if err := fa.ContextFormat(tmpl, fac.AlertChannel); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertChannelContext())
@@ -71,24 +71,24 @@ func (fa *FullAlertChannelContext) Write() error {
 	case util.SlackAlertChannelType:
 		tmpl, err = fa.startSubsection(slackChannel)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fa.subSection("Slack Alert Channel Details")
 		if err := fa.ContextFormat(tmpl, fac.AlertChannel); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fa.PostFormat(tmpl, NewAlertChannelContext())
 	case util.EmailAlertChannelType:
 		tmpl, err = fa.startSubsection(emailChannel1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fa.subSection("Email Alert Channel Details")
 		if err := fa.ContextFormat(tmpl, fac.AlertChannel); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fa.PostFormat(tmpl, NewAlertChannelContext())
@@ -96,23 +96,23 @@ func (fa *FullAlertChannelContext) Write() error {
 
 		tmpl, err = fa.startSubsection(emailChannel2)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fa.ContextFormat(tmpl, fac.AlertChannel); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fa.PostFormat(tmpl, NewAlertChannelContext())
 	case util.WebhookAlertChannelType:
 		tmpl, err = fa.startSubsection(webhookChannel)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fa.subSection("WebHook Alert Channel Details")
 		if err := fa.ContextFormat(tmpl, fac.AlertChannel); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fa.PostFormat(tmpl, NewAlertChannelContext())
@@ -123,11 +123,11 @@ func (fa *FullAlertChannelContext) Write() error {
 			fa.Output.Write([]byte("\n"))
 			tmpl, err = fa.startSubsection(basicWebhookChannel)
 			if err != nil {
-				logrus.Errorf("%s", err.Error())
+				logrus.Errorf("%s\n", err.Error())
 				return err
 			}
 			if err := fa.ContextFormat(tmpl, fac.AlertChannel); err != nil {
-				logrus.Errorf("%s", err.Error())
+				logrus.Errorf("%s\n", err.Error())
 				return err
 			}
 			fa.PostFormat(tmpl, NewAlertChannelContext())
@@ -135,11 +135,11 @@ func (fa *FullAlertChannelContext) Write() error {
 			fa.Output.Write([]byte("\n"))
 			tmpl, err = fa.startSubsection(tokenWebhookChannel)
 			if err != nil {
-				logrus.Errorf("%s", err.Error())
+				logrus.Errorf("%s\n", err.Error())
 				return err
 			}
 			if err := fa.ContextFormat(tmpl, fac.AlertChannel); err != nil {
-				logrus.Errorf("%s", err.Error())
+				logrus.Errorf("%s\n", err.Error())
 				return err
 			}
 			fa.PostFormat(tmpl, NewAlertChannelContext())
@@ -147,12 +147,12 @@ func (fa *FullAlertChannelContext) Write() error {
 	case util.PagerDutyAlertChannelType:
 		tmpl, err = fa.startSubsection(pagerDutyChannel)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fa.subSection("PagerDuty Alert Channel Details")
 		if err := fa.ContextFormat(tmpl, fac.AlertChannel); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fa.PostFormat(tmpl, NewAlertChannelContext())

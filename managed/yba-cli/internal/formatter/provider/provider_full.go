@@ -100,13 +100,13 @@ func (fp *FullProviderContext) Write() error {
 	// Section 1
 	tmpl, err := fp.startSubsection(defaultFullProviderGeneral)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fp.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fp.Output.Write([]byte("\n"))
 	if err := fp.ContextFormat(tmpl, fpc.Provider); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fp.PostFormat(tmpl, NewProviderContext())
@@ -115,12 +115,12 @@ func (fp *FullProviderContext) Write() error {
 	// Section 2: Provider Details subSection 1
 	tmpl, err = fp.startSubsection(providerDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fp.subSection("Provider Details")
 	if err := fp.ContextFormat(tmpl, fpc.Provider); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fp.PostFormat(tmpl, NewProviderContext())
@@ -129,11 +129,11 @@ func (fp *FullProviderContext) Write() error {
 	// Section 2: Provider Details subSection 2
 	tmpl, err = fp.startSubsection(providerDetails2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fp.ContextFormat(tmpl, fpc.Provider); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fp.PostFormat(tmpl, NewProviderContext())
@@ -145,36 +145,36 @@ func (fp *FullProviderContext) Write() error {
 	case util.AWSProviderType:
 		tmpl, err = fp.startSubsection(aws.Provider)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fp.subSection("AWS Provider Details")
 		if err := fp.ContextFormat(tmpl, fpc.AWSProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fp.PostFormat(tmpl, aws.NewProviderContext())
 	case util.GCPProviderType:
 		tmpl, err = fp.startSubsection(gcp.Provider)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fp.subSection("GCP Provider Details")
 		if err := fp.ContextFormat(tmpl, fpc.GCPProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fp.PostFormat(tmpl, gcp.NewProviderContext())
 	case util.AzureProviderType:
 		tmpl, err = fp.startSubsection(azu.Provider1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fp.subSection("Azure Provider Details")
 		if err := fp.ContextFormat(tmpl, fpc.AzureProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fp.PostFormat(tmpl, azu.NewProviderContext())
@@ -182,23 +182,23 @@ func (fp *FullProviderContext) Write() error {
 
 		tmpl, err = fp.startSubsection(azu.Provider2)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fp.ContextFormat(tmpl, fpc.AzureProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fp.PostFormat(tmpl, azu.NewProviderContext())
 	case util.OCIProviderType:
 		tmpl, err = fp.startSubsection(oci.Provider1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fp.subSection("OCI Provider Details")
 		if err := fp.ContextFormat(tmpl, fpc.OCIProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fp.PostFormat(tmpl, oci.NewProviderContext())
@@ -206,23 +206,23 @@ func (fp *FullProviderContext) Write() error {
 
 		tmpl, err = fp.startSubsection(oci.Provider2)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fp.ContextFormat(tmpl, fpc.OCIProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fp.PostFormat(tmpl, oci.NewProviderContext())
 	case util.K8sProviderType:
 		tmpl, err = fp.startSubsection(kubernetes.Provider1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fp.subSection("Kubernetes Provider Details")
 		if err := fp.ContextFormat(tmpl, fpc.KubeProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fp.PostFormat(tmpl, kubernetes.NewProviderContext())
@@ -230,23 +230,23 @@ func (fp *FullProviderContext) Write() error {
 
 		tmpl, err = fp.startSubsection(kubernetes.Provider2)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fp.ContextFormat(tmpl, fpc.KubeProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fp.PostFormat(tmpl, kubernetes.NewProviderContext())
 	case util.OnpremProviderType:
 		tmpl, err = fp.startSubsection(onprem.Provider)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fp.subSection("On Premises Provider Details")
 		if err := fp.ContextFormat(tmpl, fpc.OnpremProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fp.PostFormat(tmpl, onprem.NewProviderContext())

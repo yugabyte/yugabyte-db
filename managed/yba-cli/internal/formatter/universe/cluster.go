@@ -85,7 +85,7 @@ func (c *ClusterContext) Write(index int) error {
 	// Section 1
 	tmpl, err := c.startSubsection(defaultCluster)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	clusterType := cc.Cluster.c.GetClusterType()
@@ -99,7 +99,7 @@ func (c *ClusterContext) Write(index int) error {
 		formatter.BlueColor)))
 	c.Output.Write([]byte("\n"))
 	if err := c.ContextFormat(tmpl, cc.Cluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	c.PostFormat(tmpl, NewClusterContext())
@@ -107,11 +107,11 @@ func (c *ClusterContext) Write(index int) error {
 
 	tmpl, err = c.startSubsection(cluster1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := c.ContextFormat(tmpl, cc.Cluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	c.PostFormat(tmpl, NewClusterContext())
@@ -119,12 +119,12 @@ func (c *ClusterContext) Write(index int) error {
 
 	tmpl, err = c.startSubsection(instanceTable1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	c.subSection("Instance Type Details")
 	if err := c.ContextFormat(tmpl, cc.Cluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	c.PostFormat(tmpl, NewClusterContext())
@@ -132,11 +132,11 @@ func (c *ClusterContext) Write(index int) error {
 
 	tmpl, err = c.startSubsection(instanceTable2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := c.ContextFormat(tmpl, cc.Cluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	c.PostFormat(tmpl, NewClusterContext())
@@ -146,12 +146,12 @@ func (c *ClusterContext) Write(index int) error {
 	if userIntent.GetDedicatedNodes() {
 		tmpl, err = c.startSubsection(masterInstanceTable1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		c.subSection("Master Instance Type Details")
 		if err := c.ContextFormat(tmpl, cc.Cluster); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		c.PostFormat(tmpl, NewClusterContext())
@@ -159,11 +159,11 @@ func (c *ClusterContext) Write(index int) error {
 
 		tmpl, err = c.startSubsection(masterInstanceTable2)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := c.ContextFormat(tmpl, cc.Cluster); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		c.PostFormat(tmpl, NewClusterContext())
@@ -172,11 +172,11 @@ func (c *ClusterContext) Write(index int) error {
 
 	tmpl, err = c.startSubsection(userTagsTable)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := c.ContextFormat(tmpl, cc.Cluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	c.PostFormat(tmpl, NewClusterContext())
@@ -184,11 +184,11 @@ func (c *ClusterContext) Write(index int) error {
 
 	tmpl, err = c.startSubsection(masterGFlagsTable)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := c.ContextFormat(tmpl, cc.Cluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	c.PostFormat(tmpl, NewClusterContext())
@@ -196,11 +196,11 @@ func (c *ClusterContext) Write(index int) error {
 
 	tmpl, err = c.startSubsection(tserverGFlagsTable)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := c.ContextFormat(tmpl, cc.Cluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	c.PostFormat(tmpl, NewClusterContext())
@@ -208,11 +208,11 @@ func (c *ClusterContext) Write(index int) error {
 
 	tmpl, err = c.startSubsection(specificGFlagsTable)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := c.ContextFormat(tmpl, cc.Cluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	c.PostFormat(tmpl, NewClusterContext())
@@ -362,7 +362,7 @@ func (c *ClusterContext) SpecificGFlags() string {
 	userIntent := c.c.GetUserIntent()
 	jsonBytes, err := json.MarshalIndent(userIntent.GetSpecificGFlags(), "", "  ")
 	if err != nil {
-		logrus.Error("Error converting JSON to string:", err)
+		logrus.Errorf("Error converting JSON to string: %v\n", err)
 		return ""
 	}
 	return string(jsonBytes)

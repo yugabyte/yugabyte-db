@@ -58,7 +58,7 @@ var deleteConfigurationAlertCmd = &cobra.Command{
 		}
 
 		if rDelete.GetSuccess() {
-			logrus.Info(fmt.Sprintf("The alert policy %s (%s) has been deleted",
+			logrus.Info(fmt.Sprintf("The alert policy %s (%s) has been deleted\n",
 				formatter.Colorize(alertName, formatter.GreenColor), alertUUID))
 
 		} else {

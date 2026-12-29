@@ -83,13 +83,13 @@ func (feit *FullEITContext) Write() error {
 	// Section 1
 	tmpl, err := feit.startSubsection(defaultFullEITGeneral)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	feit.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	feit.Output.Write([]byte("\n"))
 	if err := feit.ContextFormat(tmpl, feitc.EIT); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	feit.PostFormat(tmpl, NewEITContext())
@@ -98,12 +98,12 @@ func (feit *FullEITContext) Write() error {
 	// Section 2: EIT Details subSection 1
 	tmpl, err = feit.startSubsection(eitDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	feit.subSection("Certificate Details")
 	if err := feit.ContextFormat(tmpl, feitc.EIT); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	feit.PostFormat(tmpl, NewEITContext())
@@ -113,11 +113,11 @@ func (feit *FullEITContext) Write() error {
 		// Section 2: EIT Details subSection 2
 		tmpl, err = feit.startSubsection(eitDetails2)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := feit.ContextFormat(tmpl, feitc.EIT); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		feit.PostFormat(tmpl, NewEITContext())
@@ -129,12 +129,12 @@ func (feit *FullEITContext) Write() error {
 	case util.CustomCertHostPathCertificateType:
 		tmpl, err = feit.startSubsection(customcertpath.EIT1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		feit.subSection("Custom Certificate Details")
 		if err := feit.ContextFormat(tmpl, feitc.CustomCertPathEIT); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		feit.PostFormat(tmpl, customcertpath.NewEITContext())
@@ -142,11 +142,11 @@ func (feit *FullEITContext) Write() error {
 
 		tmpl, err = feit.startSubsection(customcertpath.EIT2)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := feit.ContextFormat(tmpl, feitc.CustomCertPathEIT); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		feit.PostFormat(tmpl, customcertpath.NewEITContext())
@@ -154,35 +154,35 @@ func (feit *FullEITContext) Write() error {
 
 		tmpl, err = feit.startSubsection(customcertpath.EIT3)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := feit.ContextFormat(tmpl, feitc.CustomCertPathEIT); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		feit.PostFormat(tmpl, customcertpath.NewEITContext())
 	case util.CustomServerCertCertificateType:
 		tmpl, err = feit.startSubsection(customservercert.EIT)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		feit.subSection("Custom Server Certificate Details")
 		if err := feit.ContextFormat(tmpl, feitc.CustomServerCertEIT); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		feit.PostFormat(tmpl, customservercert.NewEITContext())
 	case util.HashicorpVaultCertificateType:
 		tmpl, err = feit.startSubsection(hashicorp.EIT)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		feit.subSection("Hashicorp Vault Details")
 		if err := feit.ContextFormat(tmpl, feitc.HashicorpEIT); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		feit.PostFormat(tmpl, hashicorp.NewEITContext())

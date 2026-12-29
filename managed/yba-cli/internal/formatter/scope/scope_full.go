@@ -54,13 +54,13 @@ func (fs *FullScopeContext) Write() error {
 	// Section 1
 	tmpl, err := fs.startSubsection(defaultScopeListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fs.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fs.Output.Write([]byte("\n"))
 	if err := fs.ContextFormat(tmpl, fpc.Scope); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fs.PostFormat(tmpl, NewScopeContext())

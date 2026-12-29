@@ -54,13 +54,13 @@ func (fa *FullAlertConfigurationContext) Write() error {
 	// Section 1
 	tmpl, err := fa.startSubsection(defaultAlertConfigurationListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fa.Output.Write([]byte("\n"))
 	if err := fa.ContextFormat(tmpl, fpc.AlertConfiguration); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertConfigurationContext())
@@ -69,11 +69,11 @@ func (fa *FullAlertConfigurationContext) Write() error {
 	// Section 2: AlertConfiguration Listing subSection 1
 	tmpl, err = fa.startSubsection(alertConfiguration1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fa.ContextFormat(tmpl, fpc.AlertConfiguration); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertConfigurationContext())
@@ -83,11 +83,11 @@ func (fa *FullAlertConfigurationContext) Write() error {
 
 	tmpl, err = fa.startSubsection(alertConfiguration2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fa.ContextFormat(tmpl, fpc.AlertConfiguration); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertConfigurationContext())
@@ -95,11 +95,11 @@ func (fa *FullAlertConfigurationContext) Write() error {
 
 	tmpl, err = fa.startSubsection(alertConfiguration3)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fa.ContextFormat(tmpl, fpc.AlertConfiguration); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertConfigurationContext())
@@ -107,11 +107,11 @@ func (fa *FullAlertConfigurationContext) Write() error {
 
 	tmpl, err = fa.startSubsection(alertConfiguration4)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fa.ContextFormat(tmpl, fpc.AlertConfiguration); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertConfigurationContext())
@@ -119,11 +119,11 @@ func (fa *FullAlertConfigurationContext) Write() error {
 
 	tmpl, err = fa.startSubsection(alertConfiguration5)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fa.ContextFormat(tmpl, fpc.AlertConfiguration); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertConfigurationContext())
@@ -131,11 +131,11 @@ func (fa *FullAlertConfigurationContext) Write() error {
 
 	tmpl, err = fa.startSubsection(alertConfiguration6)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fa.ContextFormat(tmpl, fpc.AlertConfiguration); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertConfigurationContext())
@@ -143,11 +143,11 @@ func (fa *FullAlertConfigurationContext) Write() error {
 
 	tmpl, err = fa.startSubsection(alertConfiguration7)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fa.ContextFormat(tmpl, fpc.AlertConfiguration); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertConfigurationContext())

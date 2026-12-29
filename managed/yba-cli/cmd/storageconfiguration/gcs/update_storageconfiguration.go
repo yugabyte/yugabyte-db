@@ -166,8 +166,8 @@ func applyGCSCreds(
 				"--credentials-file-path cannot be used with GCP IAM based storage configurations")
 		}
 		if updateCreds {
-			logrus.Warnln(
-				"--update-credentials is ignored for GCP IAM based storage configurations")
+			logrus.Warn(
+				"--update-credentials is ignored for GCP IAM based storage configurations\n")
 		}
 		if !wasIAM {
 			delete(data, util.GCSCredentialsJSON)

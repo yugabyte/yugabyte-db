@@ -155,7 +155,8 @@ func applyAzureSASToken(
 		return nil
 	}
 	if util.IsTrueValue(data[util.UseAzureIAM]) {
-		logrus.Warnln("--update-credentials is ignored for Azure IAM based storage configurations")
+		logrus.Warn(
+			"--update-credentials is ignored for Azure IAM based storage configurations\n")
 		return nil
 	}
 	envToken, err := util.AzureStorageCredentialsFromEnv()

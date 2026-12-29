@@ -51,7 +51,7 @@ func Write(
 			return json.Marshal(providers)
 		}()
 		if err != nil {
-			logrus.Errorf("Error marshaling providers to JSON: %v", err)
+			logrus.Errorf("Error marshaling providers to JSON: %v\n", err)
 			return err
 		}
 		_, err = ctx.Output.Write(output)

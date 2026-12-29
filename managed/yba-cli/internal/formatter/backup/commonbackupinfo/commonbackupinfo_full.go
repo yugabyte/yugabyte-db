@@ -58,7 +58,7 @@ func (fcb *FullCommonBackupInfoContext) Write(index int) error {
 	// Section 1
 	tmpl, err := fcb.startSubsection(defaultCommonBackupInfoListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fcb.Output.Write([]byte(
@@ -67,7 +67,7 @@ func (fcb *FullCommonBackupInfoContext) Write(index int) error {
 			formatter.BlueColor)))
 	fcb.Output.Write([]byte("\n"))
 	if err := fcb.ContextFormat(tmpl, fcbc.CommonBackupInfo); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fcb.PostFormat(tmpl, NewCommonBackupInfoContext())
@@ -75,11 +75,11 @@ func (fcb *FullCommonBackupInfoContext) Write(index int) error {
 
 	tmpl, err = fcb.startSubsection(commonBackupInfoDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fcb.ContextFormat(tmpl, fcbc.CommonBackupInfo); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fcb.PostFormat(tmpl, NewCommonBackupInfoContext())
@@ -87,11 +87,11 @@ func (fcb *FullCommonBackupInfoContext) Write(index int) error {
 
 	tmpl, err = fcb.startSubsection(commonBackupInfoDetails2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fcb.ContextFormat(tmpl, fcbc.CommonBackupInfo); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fcb.PostFormat(tmpl, NewCommonBackupInfoContext())

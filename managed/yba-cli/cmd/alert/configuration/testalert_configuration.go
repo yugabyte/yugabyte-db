@@ -50,7 +50,7 @@ var testAlertConfigurationAlertCmd = &cobra.Command{
 		}
 
 		if rTest.GetSuccess() {
-			logrus.Info(fmt.Sprintf("Successfully sent test alert for alert policy %s (%s)",
+			logrus.Info(fmt.Sprintf("Successfully sent test alert for alert policy %s (%s)\n",
 				formatter.Colorize(alertName, formatter.GreenColor), alertUUID))
 
 		} else {

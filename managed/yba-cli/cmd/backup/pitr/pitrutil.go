@@ -165,7 +165,7 @@ func EditPITRUtil(
 		if taskUUID != "" {
 			logrus.Info(
 				fmt.Sprintf(
-					"Waiting for PITR configuration %s update to complete on universe %s (%s)...",
+					"Waiting for PITR configuration %s update to complete on universe %s (%s)...\n",
 					pitrUUID,
 					universeName,
 					universeUUID,

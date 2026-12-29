@@ -65,13 +65,13 @@ func (fx *FullXClusterContext) Write() error {
 	// Section 1
 	tmpl, err := fx.startSubsection(defaultXClusterListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fx.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fx.Output.Write([]byte("\n"))
 	if err := fx.ContextFormat(tmpl, fxc.XCluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fx.PostFormat(tmpl, NewXClusterContext())
@@ -80,12 +80,12 @@ func (fx *FullXClusterContext) Write() error {
 	// Section 2: XCluster Details subSection 1
 	tmpl, err = fx.startSubsection(xClusterDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fx.subSection("XCluster Details")
 	if err := fx.ContextFormat(tmpl, fxc.XCluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fx.PostFormat(tmpl, NewXClusterContext())
@@ -94,11 +94,11 @@ func (fx *FullXClusterContext) Write() error {
 	// Section 2: XCluster Details subSection 2
 	tmpl, err = fx.startSubsection(xClusterDetails2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fx.ContextFormat(tmpl, fxc.XCluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fx.PostFormat(tmpl, NewXClusterContext())
@@ -106,11 +106,11 @@ func (fx *FullXClusterContext) Write() error {
 
 	tmpl, err = fx.startSubsection(xClusterDetails5)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fx.ContextFormat(tmpl, fxc.XCluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fx.PostFormat(tmpl, NewXClusterContext())
@@ -118,11 +118,11 @@ func (fx *FullXClusterContext) Write() error {
 
 	tmpl, err = fx.startSubsection(xClusterDetails4)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fx.ContextFormat(tmpl, fxc.XCluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fx.PostFormat(tmpl, NewXClusterContext())

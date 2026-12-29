@@ -63,14 +63,14 @@ func (v *VolumeContext) Write(index int) error {
 	// Section 1
 	tmpl, err := v.startSubsection(defaultVolume)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	v.Output.Write([]byte(formatter.Colorize(
 		fmt.Sprintf("Volume %d: Details", index+1), formatter.BlueColor)))
 	v.Output.Write([]byte("\n"))
 	if err := v.ContextFormat(tmpl, rc.Volume); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	v.PostFormat(tmpl, NewVolumeContext())

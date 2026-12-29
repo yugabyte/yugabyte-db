@@ -54,13 +54,13 @@ func (fsb *FullSupportBundleContext) Write() error {
 	// Section 1
 	tmpl, err := fsb.startSubsection(defaultSupportBundleListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fsb.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fsb.Output.Write([]byte("\n"))
 	if err := fsb.ContextFormat(tmpl, fsbc.SupportBundle); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fsb.PostFormat(tmpl, NewSupportBundleContext())
@@ -69,11 +69,11 @@ func (fsb *FullSupportBundleContext) Write() error {
 	// Provider information
 	tmpl, err = fsb.startSubsection(supportBundle1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fsb.ContextFormat(tmpl, fsbc.SupportBundle); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fsb.PostFormat(tmpl, NewSupportBundleContext())
@@ -82,11 +82,11 @@ func (fsb *FullSupportBundleContext) Write() error {
 	// Section 2: SupportBundle Details subSection 1
 	tmpl, err = fsb.startSubsection(supportBundle2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fsb.ContextFormat(tmpl, fsbc.SupportBundle); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fsb.PostFormat(tmpl, NewSupportBundleContext())
@@ -94,12 +94,12 @@ func (fsb *FullSupportBundleContext) Write() error {
 
 	tmpl, err = fsb.startSubsection(details1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fsb.subSection("Support Bundle Details")
 	if err := fsb.ContextFormat(tmpl, fsbc.SupportBundle); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fsb.PostFormat(tmpl, NewSupportBundleContext())
@@ -107,11 +107,11 @@ func (fsb *FullSupportBundleContext) Write() error {
 
 	tmpl, err = fsb.startSubsection(details2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fsb.ContextFormat(tmpl, fsbc.SupportBundle); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fsb.PostFormat(tmpl, NewSupportBundleContext())
@@ -120,11 +120,11 @@ func (fsb *FullSupportBundleContext) Write() error {
 	// Section 3: encryption section
 	tmpl, err = fsb.startSubsection(details3)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fsb.ContextFormat(tmpl, fsbc.SupportBundle); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fsb.PostFormat(tmpl, NewSupportBundleContext())
@@ -132,11 +132,11 @@ func (fsb *FullSupportBundleContext) Write() error {
 
 	tmpl, err = fsb.startSubsection(details4)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fsb.ContextFormat(tmpl, fsbc.SupportBundle); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fsb.PostFormat(tmpl, NewSupportBundleContext())

@@ -58,13 +58,13 @@ func (fu *FullUserContext) Write() error {
 	// Section 1
 	tmpl, err := fu.startSubsection(defaultFullUserGeneral)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fu.Output.Write([]byte("\n"))
 	if err := fu.ContextFormat(tmpl, fuc.User); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.PostFormat(tmpl, NewUserContext())
@@ -73,12 +73,12 @@ func (fu *FullUserContext) Write() error {
 	// Section 2: User Details subSection 1
 	tmpl, err = fu.startSubsection(userDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.subSection("User Details")
 	if err := fu.ContextFormat(tmpl, fuc.User); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.PostFormat(tmpl, NewUserContext())
@@ -86,11 +86,11 @@ func (fu *FullUserContext) Write() error {
 
 	tmpl, err = fu.startSubsection(userDetails2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fu.ContextFormat(tmpl, fuc.User); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.PostFormat(tmpl, NewUserContext())

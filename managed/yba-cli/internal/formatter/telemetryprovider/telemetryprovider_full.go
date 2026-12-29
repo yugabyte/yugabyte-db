@@ -54,37 +54,37 @@ func (ftp *FullTelemetryProviderContext) Write() error {
 	// Section 1
 	tmpl, err := ftp.startSubsection(defaultTelemetryProviderListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ftp.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	ftp.Output.Write([]byte("\n"))
 	if err := ftp.ContextFormat(tmpl, ftpc.TelemetryProvider); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ftp.PostFormat(tmpl, NewTelemetryProviderContext())
 
 	tmpl, err = ftp.startSubsection(telemetryProvider1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ftp.Output.Write([]byte("\n"))
 	if err := ftp.ContextFormat(tmpl, ftpc.TelemetryProvider); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ftp.PostFormat(tmpl, NewTelemetryProviderContext())
 
 	tmpl, err = ftp.startSubsection(telemetryProvider2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ftp.Output.Write([]byte("\n"))
 	if err := ftp.ContextFormat(tmpl, ftpc.TelemetryProvider); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ftp.PostFormat(tmpl, NewTelemetryProviderContext())
@@ -95,12 +95,12 @@ func (ftp *FullTelemetryProviderContext) Write() error {
 	case util.GCPCloudMonitoringTelemetryProviderType:
 		tmpl, err = ftp.startSubsection(gcpType)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.subSection("GCP Cloud Monitoring Telemetry Provider Details")
 		if err := ftp.ContextFormat(tmpl, ftpc.TelemetryProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.PostFormat(tmpl, NewTelemetryProviderContext())
@@ -108,12 +108,12 @@ func (ftp *FullTelemetryProviderContext) Write() error {
 	case util.DataDogTelemetryProviderType:
 		tmpl, err = ftp.startSubsection(dataDogType)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.subSection("DataDog Telemetry Provider Details")
 		if err := ftp.ContextFormat(tmpl, ftpc.TelemetryProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.PostFormat(tmpl, NewTelemetryProviderContext())
@@ -121,24 +121,24 @@ func (ftp *FullTelemetryProviderContext) Write() error {
 	case util.SplunkTelemetryProviderType:
 		tmpl, err = ftp.startSubsection(splunkType1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.subSection("Splunk Telemetry Provider Details")
 		if err := ftp.ContextFormat(tmpl, ftpc.TelemetryProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.PostFormat(tmpl, NewTelemetryProviderContext())
 
 		tmpl, err = ftp.startSubsection(splunkType2)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.Output.Write([]byte("\n"))
 		if err := ftp.ContextFormat(tmpl, ftpc.TelemetryProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.PostFormat(tmpl, NewTelemetryProviderContext())
@@ -146,36 +146,36 @@ func (ftp *FullTelemetryProviderContext) Write() error {
 	case util.AWSCloudWatchTelemetryProviderType:
 		tmpl, err = ftp.startSubsection(awsType1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.subSection("AWS CloudWatch Telemetry Provider Details")
 		if err := ftp.ContextFormat(tmpl, ftpc.TelemetryProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.PostFormat(tmpl, NewTelemetryProviderContext())
 
 		tmpl, err = ftp.startSubsection(awsType2)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.Output.Write([]byte("\n"))
 		if err := ftp.ContextFormat(tmpl, ftpc.TelemetryProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.PostFormat(tmpl, NewTelemetryProviderContext())
 
 		tmpl, err = ftp.startSubsection(awsType3)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.Output.Write([]byte("\n"))
 		if err := ftp.ContextFormat(tmpl, ftpc.TelemetryProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.PostFormat(tmpl, NewTelemetryProviderContext())
@@ -183,12 +183,12 @@ func (ftp *FullTelemetryProviderContext) Write() error {
 	case util.LokiTelemetryProviderType:
 		tmpl, err = ftp.startSubsection(lokiType1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.subSection("Loki Telemetry Provider Details")
 		if err := ftp.ContextFormat(tmpl, ftpc.TelemetryProvider); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		ftp.PostFormat(tmpl, NewTelemetryProviderContext())
@@ -198,12 +198,12 @@ func (ftp *FullTelemetryProviderContext) Write() error {
 		case util.BasicLokiAuthType:
 			tmpl, err = ftp.startSubsection(lokiType2)
 			if err != nil {
-				logrus.Errorf("%s", err.Error())
+				logrus.Errorf("%s\n", err.Error())
 				return err
 			}
 			ftp.Output.Write([]byte("\n"))
 			if err := ftp.ContextFormat(tmpl, ftpc.TelemetryProvider); err != nil {
-				logrus.Errorf("%s", err.Error())
+				logrus.Errorf("%s\n", err.Error())
 				return err
 			}
 			ftp.PostFormat(tmpl, NewTelemetryProviderContext())
@@ -264,7 +264,7 @@ func (ftp *FullTelemetryProviderContext) section(
 ) error {
 	tmpl, err := ftp.startSubsection(tmplStr)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if title != "" {
@@ -273,7 +273,7 @@ func (ftp *FullTelemetryProviderContext) section(
 		ftp.Output.Write([]byte("\n"))
 	}
 	if err := ftp.ContextFormat(tmpl, ftpc.TelemetryProvider); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ftp.PostFormat(tmpl, NewTelemetryProviderContext())

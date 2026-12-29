@@ -94,14 +94,14 @@ func (n *NamespaceConfigContext) Write(index int) error {
 	// Section 1
 	tmpl, err := n.startSubsection(defaultNamespaceConfig)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	n.Output.Write([]byte(formatter.Colorize(
 		fmt.Sprintf("Namespace Configuration %d: Details", index+1), formatter.BlueColor)))
 	n.Output.Write([]byte("\n"))
 	if err := n.ContextFormat(tmpl, nc.NamespaceConfig); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	n.PostFormat(tmpl, NewNamespaceConfigContext())
@@ -109,24 +109,24 @@ func (n *NamespaceConfigContext) Write(index int) error {
 
 	tmpl, err = n.startSubsection(namespaceInfoTable)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	n.subSection("Source Namespace Info")
 	if err := n.ContextFormat(tmpl, nc.SourceNamespaceInfo); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	n.PostFormat(tmpl, NewNamespaceConfigContext())
 
 	tmpl, err = n.startSubsection(namespaceInfoTable)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	n.subSection("Target Namespace Info")
 	if err := n.ContextFormat(tmpl, nc.TargetNamespaceInfo); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	n.PostFormat(tmpl, NewNamespaceConfigContext())

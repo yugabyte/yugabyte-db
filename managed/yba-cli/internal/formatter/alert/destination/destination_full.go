@@ -54,13 +54,13 @@ func (fa *FullAlertDestinationContext) Write() error {
 	// Section 1
 	tmpl, err := fa.startSubsection(defaultAlertDestinationListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fa.Output.Write([]byte("\n"))
 	if err := fa.ContextFormat(tmpl, fpc.AlertDestination); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertDestinationContext())
@@ -69,11 +69,11 @@ func (fa *FullAlertDestinationContext) Write() error {
 	// Section 2: AlertDestination Listing subSection 1
 	tmpl, err = fa.startSubsection(alertDestination1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fa.ContextFormat(tmpl, fpc.AlertDestination); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertDestinationContext())

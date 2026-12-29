@@ -409,7 +409,7 @@ func IsVersionStable(version string) bool {
 	v := strings.Split(version, ".")
 	v1, err := strconv.Atoi(v[1])
 	if err != nil {
-		logrus.Error("Unable to parse YB version strings")
+		logrus.Error("Unable to parse YB version strings\n")
 		return false
 	}
 	return v1%2 == 0 || len(v[0]) == 4

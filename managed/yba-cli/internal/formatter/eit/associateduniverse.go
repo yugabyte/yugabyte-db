@@ -60,14 +60,14 @@ func (u *AssociatedUniverseContext) Write(index int) error {
 	// Section 1
 	tmpl, err := u.startSubsection(defaultUni)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	u.Output.Write([]byte(formatter.Colorize(
 		fmt.Sprintf("Associated Universe %d: Details", index+1), formatter.BlueColor)))
 	u.Output.Write([]byte("\n"))
 	if err := u.ContextFormat(tmpl, rc.AssociatedUniverse); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	u.PostFormat(tmpl, NewAssociatedUniverseContext())

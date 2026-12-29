@@ -61,13 +61,13 @@ func (fr *FullRestoreContext) Write() error {
 	// Section 1
 	tmpl, err := fr.startSubsection(defaultFullRestoreGeneral)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fr.Output.Write([]byte("\n"))
 	if err := fr.ContextFormat(tmpl, frc.Restore); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewRestoreContext())
@@ -76,11 +76,11 @@ func (fr *FullRestoreContext) Write() error {
 	// Restore information
 	tmpl, err = fr.startSubsection(restoreDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fr.ContextFormat(tmpl, frc.Restore); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewRestoreContext())

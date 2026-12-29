@@ -348,7 +348,7 @@ func editUserTags(cmd *cobra.Command, userTags map[string]string) (map[string]st
 	for k, v := range addUserTagsMap {
 		if _, exists := userTags[k]; exists {
 			logrus.Info(
-				fmt.Sprintf("%s already exists in User Tags, ignoring", k),
+				fmt.Sprintf("%s already exists in User Tags, ignoring\n", k),
 			)
 		} else {
 			userTags[k] = v
@@ -361,7 +361,7 @@ func editUserTags(cmd *cobra.Command, userTags map[string]string) (map[string]st
 	for k, v := range editUserTagsMap {
 		if _, exists := userTags[k]; !exists {
 			logrus.Debug(
-				fmt.Sprintf("%s already exists in User Tags, ignoring", k),
+				fmt.Sprintf("%s does not exist in User Tags, ignoring\n", k),
 			)
 		} else {
 			userTags[k] = v

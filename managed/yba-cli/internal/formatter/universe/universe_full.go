@@ -82,13 +82,13 @@ func (fu *FullUniverseContext) Write() error {
 	// Section 1
 	tmpl, err := fu.startSubsection(defaultFullUniverseGeneral)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fu.Output.Write([]byte("\n"))
 	if err := fu.ContextFormat(tmpl, fuc.Universe); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.PostFormat(tmpl, NewUniverseContext())
@@ -99,11 +99,11 @@ func (fu *FullUniverseContext) Write() error {
 	if upgradeDetails.GetSoftwareUpgradeState() != "" {
 		tmpl, err = fu.startSubsection(universeUpgrade)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fu.ContextFormat(tmpl, fuc.Universe); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fu.PostFormat(tmpl, NewUniverseContext())
@@ -113,11 +113,11 @@ func (fu *FullUniverseContext) Write() error {
 	// Provider information
 	tmpl, err = fu.startSubsection(universeGeneral1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fu.ContextFormat(tmpl, fuc.Universe); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.PostFormat(tmpl, NewUniverseContext())
@@ -126,12 +126,12 @@ func (fu *FullUniverseContext) Write() error {
 	// Section 2: Universe Details subSection 1
 	tmpl, err = fu.startSubsection(universeDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.subSection("Universe Details")
 	if err := fu.ContextFormat(tmpl, fuc.Universe); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.PostFormat(tmpl, NewUniverseContext())
@@ -139,11 +139,11 @@ func (fu *FullUniverseContext) Write() error {
 
 	tmpl, err = fu.startSubsection(universeDetails2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fu.ContextFormat(tmpl, fuc.Universe); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.PostFormat(tmpl, NewUniverseContext())
@@ -151,11 +151,11 @@ func (fu *FullUniverseContext) Write() error {
 
 	tmpl, err = fu.startSubsection(universeDetails3)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fu.ContextFormat(tmpl, fuc.Universe); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.PostFormat(tmpl, NewUniverseContext())
@@ -164,12 +164,12 @@ func (fu *FullUniverseContext) Write() error {
 	// Section 3: encryption section
 	tmpl, err = fu.startSubsection(encryptionTransitDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.subSection("Encryption In Transit Details")
 	if err := fu.ContextFormat(tmpl, fuc.Universe); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.PostFormat(tmpl, NewUniverseContext())
@@ -177,11 +177,11 @@ func (fu *FullUniverseContext) Write() error {
 
 	tmpl, err = fu.startSubsection(encryptionTransitDetails2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fu.ContextFormat(tmpl, fuc.Universe); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.PostFormat(tmpl, NewUniverseContext())
@@ -190,12 +190,12 @@ func (fu *FullUniverseContext) Write() error {
 	// Section 4: encryption at rest section
 	tmpl, err = fu.startSubsection(encryptionRestDetails)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.subSection("Encryption At Rest Details")
 	if err := fu.ContextFormat(tmpl, fuc.Universe); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fu.PostFormat(tmpl, NewUniverseContext())
@@ -208,12 +208,12 @@ func (fu *FullUniverseContext) Write() error {
 		// Section 5: Overrides for kubernetes
 		tmpl, err = fu.startSubsection(universeOverridesTable)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fu.subSection("Helm Overrides")
 		if err := fu.ContextFormat(tmpl, fuc.Universe); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fu.PostFormat(tmpl, NewUniverseContext())
@@ -221,11 +221,11 @@ func (fu *FullUniverseContext) Write() error {
 
 		tmpl, err = fu.startSubsection(azOverridesTable)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fu.ContextFormat(tmpl, fuc.Universe); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fu.PostFormat(tmpl, NewUniverseContext())

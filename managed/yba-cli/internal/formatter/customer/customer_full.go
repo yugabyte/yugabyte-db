@@ -58,13 +58,13 @@ func (fc *FullCustomerContext) Write() error {
 	// Section 1
 	tmpl, err := fc.startSubsection(defaultCustomerListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fc.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fc.Output.Write([]byte("\n"))
 	if err := fc.ContextFormat(tmpl, fcc.Customer); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fc.PostFormat(tmpl, NewCustomerContext())
@@ -73,23 +73,23 @@ func (fc *FullCustomerContext) Write() error {
 	// Section 2: Customer Listing subSection 1
 	tmpl, err = fc.startSubsection(customer1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fc.subSection("Customer Details")
 	if err := fc.ContextFormat(tmpl, fcc.Customer); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fc.PostFormat(tmpl, NewCustomerContext())
 	fc.Output.Write([]byte("\n"))
 	tmpl, err = fc.startSubsection(customer2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fc.ContextFormat(tmpl, fcc.Customer); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fc.PostFormat(tmpl, NewCustomerContext())
@@ -97,23 +97,23 @@ func (fc *FullCustomerContext) Write() error {
 
 	tmpl, err = fc.startSubsection(alertingData1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fc.subSection("Alerting Data")
 	if err := fc.ContextFormat(tmpl, fcc.Customer); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fc.PostFormat(tmpl, NewCustomerContext())
 	fc.Output.Write([]byte("\n"))
 	tmpl, err = fc.startSubsection(alertingData2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fc.ContextFormat(tmpl, fcc.Customer); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fc.PostFormat(tmpl, NewCustomerContext())

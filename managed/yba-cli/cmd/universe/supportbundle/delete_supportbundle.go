@@ -69,7 +69,7 @@ var deleteSupportBundleUniverseCmd = &cobra.Command{
 		}
 
 		if rDelete.GetSuccess() {
-			logrus.Info(fmt.Sprintf("The support bundle %s from universe %s (%s) has been deleted",
+			logrus.Info(fmt.Sprintf("The support bundle %s from universe %s (%s) has been deleted\n",
 				formatter.Colorize(uuid, formatter.GreenColor), universeName, universeUUID))
 
 		} else {

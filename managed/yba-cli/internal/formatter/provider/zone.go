@@ -68,14 +68,14 @@ func (z *ZoneContext) Write(providerCode string, index int) error {
 	// Section 1
 	tmpl, err := z.startSubsection(defaultZone)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	z.Output.Write([]byte(formatter.Colorize(fmt.Sprintf(
 		"Zone %d: Details", index+1), formatter.RedColor)))
 	z.Output.Write([]byte("\n"))
 	if err := z.ContextFormat(tmpl, zc.Zone); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	z.PostFormat(tmpl, NewZoneContext())
@@ -83,12 +83,12 @@ func (z *ZoneContext) Write(providerCode string, index int) error {
 	case util.K8sProviderType:
 		tmpl, err = z.startSubsection(kubernetes.Region1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		z.subSection("Kubernetes Zone Details")
 		if err := z.ContextFormat(tmpl, zc.KubeZone); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		z.PostFormat(tmpl, kubernetes.NewZoneContext())
@@ -96,11 +96,11 @@ func (z *ZoneContext) Write(providerCode string, index int) error {
 
 		tmpl, err = z.startSubsection(kubernetes.Region2)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := z.ContextFormat(tmpl, zc.KubeZone); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		z.PostFormat(tmpl, kubernetes.NewZoneContext())
@@ -108,11 +108,11 @@ func (z *ZoneContext) Write(providerCode string, index int) error {
 
 		tmpl, err = z.startSubsection(kubernetes.Region3)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := z.ContextFormat(tmpl, zc.KubeZone); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		z.PostFormat(tmpl, kubernetes.NewZoneContext())
@@ -120,11 +120,11 @@ func (z *ZoneContext) Write(providerCode string, index int) error {
 
 		tmpl, err = z.startSubsection(kubernetes.Region4)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := z.ContextFormat(tmpl, zc.KubeZone); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		z.PostFormat(tmpl, kubernetes.NewZoneContext())
@@ -132,22 +132,22 @@ func (z *ZoneContext) Write(providerCode string, index int) error {
 
 		tmpl, err = z.startSubsection(kubernetes.Region5)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := z.ContextFormat(tmpl, zc.KubeZone); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		z.PostFormat(tmpl, kubernetes.NewZoneContext())
 
 		tmpl, err = z.startSubsection(kubernetes.Region6)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := z.ContextFormat(tmpl, zc.KubeZone); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		z.PostFormat(tmpl, kubernetes.NewZoneContext())

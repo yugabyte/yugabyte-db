@@ -65,13 +65,13 @@ func (fs *FullStorageConfigContext) Write() error {
 	// Section 1
 	tmpl, err := fs.startSubsection(defaultFullStorageConfigGeneral)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fs.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fs.Output.Write([]byte("\n"))
 	if err := fs.ContextFormat(tmpl, fsc.StorageConfig); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fs.PostFormat(tmpl, NewStorageConfigContext())
@@ -83,12 +83,12 @@ func (fs *FullStorageConfigContext) Write() error {
 	case util.S3StorageConfigType:
 		tmpl, err = fs.startSubsection(awsStorageConfig)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fs.subSection("S3 Details")
 		if err := fs.ContextFormat(tmpl, fsc.StorageConfig); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fs.PostFormat(tmpl, NewStorageConfigContext())
@@ -97,12 +97,12 @@ func (fs *FullStorageConfigContext) Write() error {
 	case util.GCSStorageConfigType:
 		tmpl, err = fs.startSubsection(gcsStorageConfig1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fs.subSection("GCS Details")
 		if err := fs.ContextFormat(tmpl, fsc.StorageConfig); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fs.PostFormat(tmpl, NewStorageConfigContext())
@@ -111,12 +111,12 @@ func (fs *FullStorageConfigContext) Write() error {
 	case util.AzureStorageConfigType:
 		tmpl, err = fs.startSubsection(azStorageConfig)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fs.subSection("Azure Storage Details")
 		if err := fs.ContextFormat(tmpl, fsc.StorageConfig); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fs.PostFormat(tmpl, NewStorageConfigContext())
@@ -125,12 +125,12 @@ func (fs *FullStorageConfigContext) Write() error {
 	case util.OCIStorageConfigType:
 		tmpl, err = fs.startSubsection(ociStorageConfig1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fs.subSection("OCI Object Storage Details")
 		if err := fs.ContextFormat(tmpl, fsc.StorageConfig); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fs.PostFormat(tmpl, NewStorageConfigContext())
@@ -139,12 +139,12 @@ func (fs *FullStorageConfigContext) Write() error {
 		if fsc.StorageConfig.UseOCIIAM() != "true" {
 			tmpl, err = fs.startSubsection(ociStorageConfig2)
 			if err != nil {
-				logrus.Errorf("%s", err.Error())
+				logrus.Errorf("%s\n", err.Error())
 				return err
 			}
 			fs.subSection("OCI S3-Compatible Credentials")
 			if err := fs.ContextFormat(tmpl, fsc.StorageConfig); err != nil {
-				logrus.Errorf("%s", err.Error())
+				logrus.Errorf("%s\n", err.Error())
 				return err
 			}
 			fs.PostFormat(tmpl, NewStorageConfigContext())

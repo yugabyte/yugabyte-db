@@ -85,7 +85,7 @@ func DeleteChannelUtil(cmd *cobra.Command, commandCall, channelType string) {
 	}
 
 	if rDelete.GetSuccess() {
-		logrus.Info(fmt.Sprintf("The alert channel %s (%s) has been deleted",
+		logrus.Info(fmt.Sprintf("The alert channel %s (%s) has been deleted\n",
 			formatter.Colorize(channelName, formatter.GreenColor), alertUUID))
 
 	} else {

@@ -93,14 +93,14 @@ func (r *RegionContext) Write(providerCode string, index int) error {
 	// Section 1
 	tmpl, err := r.startSubsection(defaultRegion)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	r.Output.Write([]byte(formatter.Colorize(
 		fmt.Sprintf("Region %d: Details", index+1), formatter.BlueColor)))
 	r.Output.Write([]byte("\n"))
 	if err := r.ContextFormat(tmpl, rc.Region); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	r.PostFormat(tmpl, NewRegionContext())
@@ -109,60 +109,60 @@ func (r *RegionContext) Write(providerCode string, index int) error {
 	case util.AWSProviderType:
 		tmpl, err = r.startSubsection(aws.Region)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		r.subSection("AWS Region Details")
 		if err := r.ContextFormat(tmpl, rc.AWSRegion); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		r.PostFormat(tmpl, aws.NewRegionContext())
 	case util.GCPProviderType:
 		tmpl, err = r.startSubsection(gcp.Region)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		r.subSection("GCP Region Details")
 		if err := r.ContextFormat(tmpl, rc.GCPRegion); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		r.PostFormat(tmpl, gcp.NewRegionContext())
 	case util.AzureProviderType:
 		tmpl, err = r.startSubsection(azu.Region)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		r.subSection("Azure Region Details")
 		if err := r.ContextFormat(tmpl, rc.AzureRegion); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		r.PostFormat(tmpl, azu.NewRegionContext())
 	case util.OCIProviderType:
 		tmpl, err = r.startSubsection(oci.Region)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		r.subSection("OCI Region Details")
 		if err := r.ContextFormat(tmpl, rc.OCIRegion); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		r.PostFormat(tmpl, oci.NewRegionContext())
 	case util.K8sProviderType:
 		tmpl, err = r.startSubsection(kubernetes.Region1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		r.subSection("Kubernetes Region Details")
 		if err := r.ContextFormat(tmpl, rc.KubeRegion); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		r.PostFormat(tmpl, kubernetes.NewRegionContext())
@@ -170,11 +170,11 @@ func (r *RegionContext) Write(providerCode string, index int) error {
 
 		tmpl, err = r.startSubsection(kubernetes.Region2)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := r.ContextFormat(tmpl, rc.KubeRegion); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		r.PostFormat(tmpl, kubernetes.NewRegionContext())
@@ -182,11 +182,11 @@ func (r *RegionContext) Write(providerCode string, index int) error {
 
 		tmpl, err = r.startSubsection(kubernetes.Region3)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := r.ContextFormat(tmpl, rc.KubeRegion); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		r.PostFormat(tmpl, kubernetes.NewRegionContext())
@@ -194,11 +194,11 @@ func (r *RegionContext) Write(providerCode string, index int) error {
 
 		tmpl, err = r.startSubsection(kubernetes.Region4)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := r.ContextFormat(tmpl, rc.KubeRegion); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		r.PostFormat(tmpl, kubernetes.NewRegionContext())
@@ -206,22 +206,22 @@ func (r *RegionContext) Write(providerCode string, index int) error {
 
 		tmpl, err = r.startSubsection(kubernetes.Region5)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := r.ContextFormat(tmpl, rc.KubeRegion); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		r.PostFormat(tmpl, kubernetes.NewRegionContext())
 
 		tmpl, err = r.startSubsection(kubernetes.Region6)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := r.ContextFormat(tmpl, rc.KubeRegion); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		r.PostFormat(tmpl, kubernetes.NewRegionContext())

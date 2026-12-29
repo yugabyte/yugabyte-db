@@ -54,13 +54,13 @@ func (fmw *FullMaintenanceWindowContext) Write() error {
 	// Section 1
 	tmpl, err := fmw.startSubsection(defaultMaintenanceWindowListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fmw.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fmw.Output.Write([]byte("\n"))
 	if err := fmw.ContextFormat(tmpl, fmwc.MaintenanceWindow); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fmw.PostFormat(tmpl, NewMaintenanceWindowContext())
@@ -69,33 +69,33 @@ func (fmw *FullMaintenanceWindowContext) Write() error {
 	// Section 2: MaintenanceWindow Listing subSection 1
 	tmpl, err = fmw.startSubsection(maintenanceWindowListing1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fmw.ContextFormat(tmpl, fmwc.MaintenanceWindow); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fmw.PostFormat(tmpl, NewMaintenanceWindowContext())
 	fmw.Output.Write([]byte("\n"))
 	tmpl, err = fmw.startSubsection(maintenanceWindowListing2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fmw.ContextFormat(tmpl, fmwc.MaintenanceWindow); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fmw.PostFormat(tmpl, NewMaintenanceWindowContext())
 	fmw.Output.Write([]byte("\n"))
 	tmpl, err = fmw.startSubsection(maintenanceWindowListing3)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fmw.ContextFormat(tmpl, fmwc.MaintenanceWindow); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fmw.PostFormat(tmpl, NewMaintenanceWindowContext())

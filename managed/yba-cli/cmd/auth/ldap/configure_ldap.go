@@ -45,7 +45,8 @@ var configureLDAPCmd = &cobra.Command{
 		if ldapSearchAttribute != "" && ldapSearchFilter != "" {
 			logrus.Warn(
 				formatter.Colorize(
-					"Both --ldap-search-attribute and --ldap-search-filter are specified. --ldap-search-attribute will be ignored.",
+					"Both --ldap-search-attribute and --ldap-search-filter are specified. "+
+						"--ldap-search-attribute will be ignored.\n",
 					formatter.YellowColor,
 				),
 			)
@@ -60,7 +61,8 @@ var configureLDAPCmd = &cobra.Command{
 		if useGroupSearchQuery && ldapGroupMemberOfAttrobute != "" {
 			logrus.Warn(
 				formatter.Colorize(
-					"Both --group-use-query and --group-member-attribute are specified. --group-member-attribute will be ignored.",
+					"Both --group-use-query and --group-member-attribute are specified. "+
+						"--group-member-attribute will be ignored.\n",
 					formatter.YellowColor,
 				),
 			)
