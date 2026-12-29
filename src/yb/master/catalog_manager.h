@@ -1898,6 +1898,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // keeps the replica identity that a table had when it joined, so a table that replaces another
   // one of the stream (TRUNCATE or a table rewrite) takes over the one stored for that table. The
   // walsender has one replica identity per PG table, so it could not handle two different ones.
+  // A gRPC stream's new table gets its own replica identity.
   Result<PgReplicaIdentity> GetReplicaIdentityForNewTableOfStream(
       const SysCDCStreamEntryPB& stream_pb, const TableInfo& table) const EXCLUDES(mutex_);
 

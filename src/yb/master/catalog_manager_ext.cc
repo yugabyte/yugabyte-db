@@ -3548,7 +3548,10 @@ void CatalogManager::CleanupHiddenTables(
   // the old table must not be deleted before that. Until then, keep it HIDDEN, which a new master
   // leader also loads.
   std::optional<std::unordered_map<NamespaceId, std::unordered_set<uint32_t>>> unprocessed_oids;
-  auto replacement_not_in_streams = [this, &unprocessed_oids](const TableInfo& table) {
+  auto replacement_is_waiting = [this, &unprocessed_oids](const TableInfo& table) {
+    if (!FLAGS_enable_table_rewrite_for_cdcsdk_table) {
+      return false;
+    }
     if (!unprocessed_oids) {
       unprocessed_oids = GetPgTableOidsOfCDCSDKUnprocessedTables();
     }
@@ -3576,7 +3579,7 @@ void CatalogManager::CleanupHiddenTables(
     if (table->IsHiddenButNotDeleting()) {
       auto tablets_deleted_result = table->AreAllTabletsDeleted();
       if (tablets_deleted_result.ok() && *tablets_deleted_result &&
-          !replacement_not_in_streams(*table)) {
+          !replacement_is_waiting(*table)) {
         expired_table_ids.insert(table->id());
         expired_tables.push_back(std::move(table));
       }

@@ -2991,7 +2991,11 @@ std::unordered_set<uint32_t> CatalogManager::GetPgTableOidsOfCDCSDKStreamTables(
 Result<PgReplicaIdentity> CatalogManager::GetReplicaIdentityForNewTableOfStream(
     const SysCDCStreamEntryPB& stream_pb, const TableInfo& table) const {
   const auto oids = VERIFY_RESULT(table.GetPgTableAllOids());
-  if (oids.relfilenode_oid != oids.pg_table_oid) {
+  // The master keeps a replaced table only for logical replication streams. For a gRPC stream, the
+  // replaced table is deleted right away, so it has no replica identity to take over.
+  const bool is_logical_replication_stream =
+      stream_pb.cdcsdk_ysql_replication_slot_plugin_name() != kYbGrpcStreamIndicator;
+  if (is_logical_replication_stream && oids.relfilenode_oid != oids.pg_table_oid) {
     // This table replaces another one (TRUNCATE or a table rewrite) with the same PG table OID.
     // Return the replica identity that this stream has stored for that table.
     for (const auto& [stream_table_id, replica_identity] : stream_pb.replica_identity_map()) {
@@ -3018,6 +3022,11 @@ CatalogManager::GetPgTableOidsOfCDCSDKUnprocessedTables() const {
   std::unordered_map<NamespaceId, std::unordered_set<uint32_t>> pg_table_oids;
   SharedLock lock(mutex_);
   for (const auto& [namespace_id, table_ids] : unprocessed_tables) {
+    // Every new table is queued, but only a namespace with a CDCSDK stream has a replica identity
+    // for the new table to take over.
+    if (GetAllCDCSDKStreamsForNamespace(namespace_id).empty()) {
+      continue;
+    }
     pg_table_oids[namespace_id] = GetPgTableOidsOfCDCSDKStreamTables(table_ids);
   }
   return pg_table_oids;
