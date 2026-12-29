@@ -209,7 +209,7 @@ GRANT SELECT, INSERT, UPDATE ON invoices TO billing_app;
 COMMIT;
 ```
 
-Savepoints work with DDL. `ROLLBACK TO SAVEPOINT` undoes any DDL that ran after the savepoint. Table locks are kept until the transaction ends, including locks acquired after the savepoint.
+Savepoints work with DDL. `ROLLBACK TO SAVEPOINT` undoes any DDL that ran after the savepoint. Table locks acquired before the savepoint are kept. Locks acquired after it are released at Repeatable Read and Serializable isolation, but at Read Committed they are kept until the transaction ends.
 
 Keep the following in mind:
 
