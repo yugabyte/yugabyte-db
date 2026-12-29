@@ -1890,8 +1890,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       REQUIRES(mutex_);
 
   // Returns the PG table oids of the given tables of a CDCSDK stream.
-  std::unordered_set<uint32_t> GetPgTableOidsOfCDCSDKStreamTables(
-      const google::protobuf::RepeatedPtrField<std::string>& table_ids) const
+  template <class TableIds>
+  std::unordered_set<uint32_t> GetPgTableOidsOfCDCSDKStreamTables(const TableIds& table_ids) const
       REQUIRES_SHARED(mutex_);
 
   // Returns the replica identity to store for 'table', which is being added to the stream. A stream

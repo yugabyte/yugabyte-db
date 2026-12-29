@@ -2970,8 +2970,9 @@ void CatalogManager::FindAllTablesMissingInCDCSDKStream(
   }
 }
 
+template <class TableIds>
 std::unordered_set<uint32_t> CatalogManager::GetPgTableOidsOfCDCSDKStreamTables(
-    const google::protobuf::RepeatedPtrField<std::string>& table_ids) const {
+    const TableIds& table_ids) const {
   std::unordered_set<uint32_t> pg_table_oids;
   for (const auto& table_id : table_ids) {
     auto table = tables_->FindTableOrNull(table_id);
@@ -3015,17 +3016,9 @@ CatalogManager::GetPgTableOidsOfCDCSDKUnprocessedTables() const {
     unprocessed_tables = namespace_to_cdcsdk_unprocessed_table_map_;
   }
   std::unordered_map<NamespaceId, std::unordered_set<uint32_t>> pg_table_oids;
+  SharedLock lock(mutex_);
   for (const auto& [namespace_id, table_ids] : unprocessed_tables) {
-    for (const auto& table_id : table_ids) {
-      const auto table = GetTableInfo(table_id);
-      if (!table) {
-        continue;
-      }
-      const auto pg_table_oid = table->GetPgTableOid();
-      if (pg_table_oid.ok()) {
-        pg_table_oids[namespace_id].insert(*pg_table_oid);
-      }
-    }
+    pg_table_oids[namespace_id] = GetPgTableOidsOfCDCSDKStreamTables(table_ids);
   }
   return pg_table_oids;
 }

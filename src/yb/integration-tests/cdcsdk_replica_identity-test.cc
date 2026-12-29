@@ -41,6 +41,23 @@ class CDCSDKReplicaIdentityTest : public CDCSDKYsqlTest {
 
   void TestReplacedTableUnneededBeforeNewTableIsAdded(bool restart_master);
 
+  // Waits until the stream has a replica identity for the table, and returns it.
+  Result<PgReplicaIdentity> WaitForReplicaIdentityInStream(
+      const xrepl::StreamId& stream_id, const TableId& table_id) {
+    std::optional<PgReplicaIdentity> replica_identity;
+    RETURN_NOT_OK(WaitFor(
+        [&]() -> Result<bool> {
+          auto resp = VERIFY_RESULT(GetCDCStream(stream_id));
+          const auto& map = resp.stream().replica_identity_map();
+          if (auto it = map.find(table_id); it != map.end()) {
+            replica_identity = it->second;
+          }
+          return replica_identity.has_value();
+        },
+        MonoDelta::FromSeconds(60) * kTimeMultiplier, "New table added to the stream"));
+    return *replica_identity;
+  }
+
   void WriteUpdateDelete(std::string table_name = kTableName) {
     ASSERT_OK(WriteRows(1 /* start */, 2 /* end */, &test_cluster_, 2, table_name));
     ASSERT_OK(UpdateRows(1 /* key */, 3 /* value */, &test_cluster_, table_name));
@@ -1431,18 +1448,9 @@ TEST_F(CDCSDKReplicaIdentityTest, StreamKeepsReplicaIdentityWhenTableIsReplaced)
       ASSERT_NE(new_table_id, table_ids[i]);
       table_ids[i] = new_table_id;
 
-      std::optional<PgReplicaIdentity> replica_identity;
-      ASSERT_OK(WaitFor(
-          [&]() -> Result<bool> {
-            auto resp = VERIFY_RESULT(GetCDCStream(stream_id));
-            const auto& map = resp.stream().replica_identity_map();
-            if (auto it = map.find(new_table_id); it != map.end()) {
-              replica_identity = it->second;
-            }
-            return replica_identity.has_value();
-          },
-          MonoDelta::FromSeconds(60) * kTimeMultiplier, "New table added to the stream"));
-      ASSERT_EQ(*replica_identity, identities[i].first);
+      ASSERT_EQ(
+          ASSERT_RESULT(WaitForReplicaIdentityInStream(stream_id, new_table_id)),
+          identities[i].first);
     }
   }
 }
@@ -1512,18 +1520,9 @@ void CDCSDKReplicaIdentityTest::TestReplacedTableUnneededBeforeNewTableIsAdded(
   }
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = false;
-  std::optional<PgReplicaIdentity> replica_identity;
-  ASSERT_OK(WaitFor(
-      [&]() -> Result<bool> {
-        auto resp = VERIFY_RESULT(GetCDCStream(stream_id));
-        const auto& map = resp.stream().replica_identity_map();
-        if (auto it = map.find(new_table.table_id()); it != map.end()) {
-          replica_identity = it->second;
-        }
-        return replica_identity.has_value();
-      },
-      MonoDelta::FromSeconds(60) * kTimeMultiplier, "New table added to the stream"));
-  ASSERT_EQ(*replica_identity, PgReplicaIdentity::FULL);
+  ASSERT_EQ(
+      ASSERT_RESULT(WaitForReplicaIdentityInStream(stream_id, new_table.table_id())),
+      PgReplicaIdentity::FULL);
 
   ASSERT_OK(WaitFor(
       [&]() -> Result<bool> { return !VERIFY_RESULT(stream_has_old_table()); },
@@ -1586,18 +1585,9 @@ TEST_F(CDCSDKReplicaIdentityTest, UnqualifiedTableReplacedWhileAnotherSlotReadsI
   ASSERT_OK(conn.Execute("TRUNCATE t"));
   auto new_table = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t"));
 
-  std::optional<PgReplicaIdentity> replica_identity;
-  ASSERT_OK(WaitFor(
-      [&]() -> Result<bool> {
-        auto resp = VERIFY_RESULT(GetCDCStream(stream_id));
-        const auto& map = resp.stream().replica_identity_map();
-        if (auto it = map.find(new_table.table_id()); it != map.end()) {
-          replica_identity = it->second;
-        }
-        return replica_identity.has_value();
-      },
-      MonoDelta::FromSeconds(60) * kTimeMultiplier, "New table added to the stream"));
-  ASSERT_EQ(*replica_identity, PgReplicaIdentity::FULL);
+  ASSERT_EQ(
+      ASSERT_RESULT(WaitForReplicaIdentityInStream(stream_id, new_table.table_id())),
+      PgReplicaIdentity::FULL);
 }
 
 TEST_F(CDCSDKReplicaIdentityTest, TestBeforeImageForNewlyAddedColumn) {
