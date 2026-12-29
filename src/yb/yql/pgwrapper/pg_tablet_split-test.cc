@@ -85,7 +85,6 @@
 #include "yb/util/size_literals.h"
 #include "yb/util/status_log.h"
 #include "yb/util/string_case.h"
-#include "yb/util/string_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_macros.h"
@@ -1371,10 +1370,6 @@ TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTe
         kColumns)},
   };
 
-  auto fetch = [](PGConn& c, const std::string& query) -> Result<std::vector<std::string>> {
-    auto rows = StringSplit(VERIFY_RESULT(c.FetchAllAsString(query, ",", "\n")), '\n');
-    return rows;
-  };
   auto sorted = [](std::vector<std::string> rows) {
     std::sort(rows.begin(), rows.end());
     return rows;
@@ -1456,11 +1451,11 @@ TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTe
               "WITH s AS MATERIALIZED (SELECT * FROM $0) $1",
               name, Format(query, "s", list_a, list_b, pairs, list_a_rows));
           ASSERT_OK(c->Execute("RESET yb_fetch_row_limit"));
-          const auto expected = ASSERT_RESULT(fetch(*c, reference));
+          const auto expected = ASSERT_RESULT(c->FetchRows<RowAsString>(reference));
           const auto ordered = query.find("ORDER BY") != std::string::npos;
           for (int limit : {1, 2, 3, 7, 1024}) {
             ASSERT_OK(c->ExecuteFormat("SET yb_fetch_row_limit = $0", limit));
-            const auto rows = ASSERT_RESULT(fetch(*c, pushed));
+            const auto rows = ASSERT_RESULT(c->FetchRows<RowAsString>(pushed));
             ASSERT_EQ(ordered ? rows : sorted(rows), ordered ? expected : sorted(expected))
                 << step << ", fetch row limit: " << limit << ", query: " << pushed;
           }
