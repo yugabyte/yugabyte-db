@@ -16,6 +16,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableMap;
+import com.typesafe.config.Config;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
@@ -38,6 +39,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent.ManagedLoadBalancerConfig;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
@@ -2132,6 +2134,77 @@ public class GFlagsUtilTest extends FakeDBApplication {
         Map.of(
             ServerType.MASTER, Map.of(GFlagsUtil.TMP_DIRECTORY, tmpDir),
             ServerType.TSERVER, Map.of(GFlagsUtil.TMP_DIRECTORY, tmpDir)));
+  }
+
+  @Test
+  public void testGetYbcFlagsDropsStoredFlagLeftOutOfPassedFlags() {
+    Customer customer = ModelFactory.testCustomer();
+    Universe universe =
+        createUniverseWithYbcFlags(
+            customer,
+            ModelFactory.awsProvider(customer),
+            Map.of("max_concurrent_uploads", "3", "v", "1"));
+
+    Map<String, String> ybcFlags = getYbcFlags(universe, Map.of("v", "2"));
+
+    assertFalse(ybcFlags.containsKey("max_concurrent_uploads"));
+    assertEquals("2", ybcFlags.get("v"));
+    // Flags YBA computes stay.
+    assertTrue(ybcFlags.containsKey("server_port"));
+    assertTrue(ybcFlags.containsKey("log_dir"));
+  }
+
+  @Test
+  public void testGetYbcFlagsForK8sDropsStoredFlagLeftOutOfPassedFlags() {
+    Customer customer = ModelFactory.testCustomer();
+    Universe universe =
+        createUniverseWithYbcFlags(
+            customer,
+            ModelFactory.kubernetesProvider(customer),
+            Map.of("max_concurrent_uploads", "3", "v", "1"));
+    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
+
+    Map<String, String> ybcFlags =
+        GFlagsUtil.getYbcFlagsForK8s(
+            universe,
+            node.nodeName,
+            false /* listenOnAllInterfaces */,
+            2 /* hardwareConcurrency */,
+            Map.of("v", "2"),
+            app.injector().instanceOf(RuntimeConfGetter.class));
+
+    assertFalse(ybcFlags.containsKey("max_concurrent_uploads"));
+    assertEquals("2", ybcFlags.get("v"));
+    assertTrue(ybcFlags.containsKey("server_port"));
+  }
+
+  private Universe createUniverseWithYbcFlags(
+      Customer customer, Provider provider, Map<String, String> ybcFlags) {
+    Region region = Region.create(provider, "region-1", "Region 1", "yb-image");
+    AvailabilityZone.createOrThrow(region, "az-1", "AZ 1", "subnet-1");
+    InstanceType instanceType =
+        InstanceType.upsert(
+            provider.getUuid(), "c5.large", 2, 4.0, new InstanceType.InstanceTypeDetails());
+    UserIntent userIntent = ApiUtils.getTestUserIntent(region, provider, instanceType, 3);
+    userIntent.ybcFlags = new HashMap<>(ybcFlags);
+    Universe universe = ModelFactory.createUniverse("ybc-flags-universe", customer.getId());
+    return Universe.saveDetails(
+        universe.getUniverseUUID(), ApiUtils.mockUniverseUpdater(userIntent));
+  }
+
+  private Map<String, String> getYbcFlags(Universe universe, Map<String, String> passedYbcFlags) {
+    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
+    AnsibleConfigureServers.Params params = new AnsibleConfigureServers.Params();
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.nodeName = node.nodeName;
+    params.azUuid = node.azUuid;
+    params.placementUuid = node.placementUuid;
+    return GFlagsUtil.getYbcFlags(
+        universe,
+        params,
+        app.injector().instanceOf(RuntimeConfGetter.class),
+        app.injector().instanceOf(Config.class),
+        passedYbcFlags);
   }
 
   private Cluster createOnPremClusterWithTmpGflag(String tmpDir) {

@@ -602,9 +602,6 @@ public class GFlagsUtil {
     if (taskParam.enableNodeToNodeEncrypt) {
       ybcFlags.put(CERT_NODE_FILENAME, node.cloudInfo.private_ip);
     }
-    if (MapUtils.isNotEmpty(userIntent.ybcFlags)) {
-      ybcFlags.putAll(userIntent.ybcFlags);
-    }
     // Append the custom_tmp gflag to the YBC gflag.
     String ybcTempDir = GFlagsUtil.getCustomTmpDirectory(confGetter, node, universe);
     // PLAT-10007 use ybc-data instead of /tmp
@@ -667,9 +664,6 @@ public class GFlagsUtil {
 
     ybcFlags.putAll(
         getCommonYbcGflags(confGetter, universe, Integer.toString(hardwareConcurrency)));
-    if (MapUtils.isNotEmpty(userIntent.ybcFlags)) {
-      ybcFlags.putAll(userIntent.ybcFlags);
-    }
     if (EncryptionInTransitUtil.isRootCARequired(universeDetails)) {
       ybcFlags.put("certs_dir_name", "/opt/certs/yugabyte");
       ybcFlags.put("cert_node_filename", node.cloudInfo.private_ip);
