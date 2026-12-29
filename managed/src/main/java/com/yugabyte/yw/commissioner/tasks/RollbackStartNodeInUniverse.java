@@ -76,7 +76,12 @@ public class RollbackStartNodeInUniverse extends UniverseDefinitionTaskBase {
               nodeName));
     }
     verifyClustersConsistency(Set.of(nodeName));
-    tserverAlive = isTserverAliveOnNode(currentNode, universe.getMasterAddresses());
+    // YBA may be cut off from a tserver that still serves, so also ask the master. It keeps a dead
+    // tserver in its live list for tserver_unresponsive_timeout_ms (60s by default), so a rollback
+    // right after the node goes down may be refused until that passes.
+    tserverAlive =
+        isTserverAliveOnNode(currentNode, universe.getMasterAddresses())
+            || getLiveTserverNodes(universe).stream().anyMatch(n -> n.nodeName.equals(nodeName));
     if (tserverAlive) {
       // Marking the node Stopped would hide a serving tserver that YBA can't stop.
       createCheckNodeCommandExecutionTasks(List.of(currentNode));

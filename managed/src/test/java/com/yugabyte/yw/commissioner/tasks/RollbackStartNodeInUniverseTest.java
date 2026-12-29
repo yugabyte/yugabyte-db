@@ -111,6 +111,15 @@ public class RollbackStartNodeInUniverseTest extends UniverseModifyBaseTest {
 
   private void setServersAlive(boolean alive) {
     when(mockClient.waitForServer(any(), anyLong())).thenReturn(alive);
+    setTserverInLiveList(alive);
+  }
+
+  private void setTserverInLiveList(boolean live) {
+    Universe universe = reload();
+    if (!live) {
+      universe.getUniverseDetails().nodeDetailsSet.removeIf(n -> n.nodeName.equals(NODE_NAME));
+    }
+    setMockLiveTabletServers(mockClient, universe);
   }
 
   private void setNodeCommandsWork(boolean work) {
@@ -387,6 +396,25 @@ public class RollbackStartNodeInUniverseTest extends UniverseModifyBaseTest {
 
     // A refusal leaves the failed start as it was, so it can be rolled back later.
     setNodeCommandsWork(true);
+    assertRolledBack(rollBack(failedStart), nodesBefore);
+  }
+
+  @Test
+  public void testRefusedWhileMasterSeesTserverOfUnreachableNode() throws Exception {
+    JsonNode nodesBefore = nodesByName(stopNode(false /* masterMissing */));
+    TaskInfo failedStart = abortStartBefore(TaskType.SetNodeState);
+    JsonNode nodesAfterStart = nodesByName(reload());
+    setServersAlive(false);
+    setNodeCommandsWork(false);
+    setTserverInLiveList(true);
+    TaskInfo rollback = rollBack(failedStart);
+    assertEquals(Failure, rollback.getTaskState());
+    assertEquals(1, subTasks(rollback, TaskType.CheckNodeCommandExecution).size());
+    assertTrue(stoppedProcesses(rollback).isEmpty());
+    assertEquals(nodesAfterStart, nodesByName(reload()));
+
+    // Once the tserver's heartbeats time out, the node counts as down.
+    setTserverInLiveList(false);
     assertRolledBack(rollBack(failedStart), nodesBefore);
   }
 
