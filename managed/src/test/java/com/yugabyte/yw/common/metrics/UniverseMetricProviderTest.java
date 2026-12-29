@@ -7,14 +7,18 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableSet;
 import com.yugabyte.yw.cloud.PublicCloudConstants.StorageType;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.ApiUtils;
+import com.yugabyte.yw.common.DeltaEvaluator;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.NodeDetailsArrayComparator;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.kms.util.KeyProvider;
 import com.yugabyte.yw.common.kms.util.hashicorpvault.HashicorpVaultConfigParams;
@@ -36,6 +40,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
+import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -228,17 +233,9 @@ public class UniverseMetricProviderTest extends FakeDBApplication {
 
   private static Map<String, Metric> baselineMetrics(
       Customer customer, Universe universe, NodeDetails node) {
-    UniverseDefinitionTaskParams.Cluster cluster = universe.getCluster(node.placementUuid);
     return new UniverseMetricProvider()
             .createBaselineDiskMetrics(
-                customer,
-                universe,
-                cluster,
-                node,
-                null,
-                cluster.userIntent.evaluateDeviceInfoForNode(node),
-                Util.getProviderGetter(universe),
-                new HashMap<>())
+                customer, universe, node, null, Util.getProviderGetter(universe), new HashMap<>())
             .stream()
             .collect(Collectors.toMap(Metric::getName, Function.identity()));
   }
@@ -360,34 +357,41 @@ public class UniverseMetricProviderTest extends FakeDBApplication {
   }
 
   @Test
-  public void testBaselineDiskMetricsUseTheNodesProvider() {
+  public void testBaselineDiskMetricsForNodeAddedByEditUseTheTargetIntent() {
     Customer customer = ModelFactory.testCustomer();
-    Provider gcp = ModelFactory.gcpProvider(customer);
-    Provider aws = ModelFactory.awsProvider(customer);
-    upsertInstanceType(aws, "m5.2xlarge", baseline(null, 287.5, 12000));
-    upsertInstanceType(aws, "i3.2xlarge", baseline(null, 212.5, 12000));
-    Region awsRegion = Region.create(aws, "us-west-2", "us-west-2", "yb-image");
-    AvailabilityZone awsZone =
-        AvailabilityZone.createOrThrow(awsRegion, "us-west-2a", "us-west-2a", "subnet-1");
-
-    // The intent names the GCP provider, but the node sits in an AWS zone, as after an edit that
-    // adds a provider. Its limits and the instance-store check come from AWS.
-    Universe ebs =
+    Provider stored = ModelFactory.awsProvider(customer);
+    Provider added = ModelFactory.newProvider(customer, CloudType.aws, "aws-added");
+    upsertInstanceType(stored, "m5.2xlarge", baseline(null, 287.5, 12000));
+    upsertInstanceType(added, "m5.2xlarge", baseline(null, 287.5, 12000));
+    upsertInstanceType(added, "i3.2xlarge", baseline(null, 212.5, 12000));
+    Region addedRegion = Region.create(added, "us-west-2", "us-west-2", "yb-image");
+    AvailabilityZone addedZone =
+        AvailabilityZone.createOrThrow(addedRegion, "us-west-2a", "us-west-2a", "subnet-1");
+    Universe universe =
         createUniverse(
-            customer, ApiUtils.getDummyUserIntent(deviceInfo(StorageType.GP3), gcp, "m5.2xlarge"));
-    NodeDetails ebsNode = anyNode(ebs, n -> true);
-    ebsNode.azUuid = awsZone.getUuid();
-    Map<String, Metric> metrics = baselineMetrics(customer, ebs, ebsNode);
-    assertEquals(
-        12000.0,
-        metrics.get(PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_IOPS.getMetricName()).getValue(),
-        0);
+            customer,
+            ApiUtils.getDummyUserIntent(deviceInfo(StorageType.GP3), stored, "m5.2xlarge"));
 
-    Universe instanceStore =
-        createUniverse(customer, ApiUtils.getDummyUserIntent(deviceInfo(null), gcp, "i3.2xlarge"));
-    NodeDetails instanceStoreNode = anyNode(instanceStore, n -> true);
-    instanceStoreNode.azUuid = awsZone.getUuid();
-    assertTrue(baselineMetrics(customer, instanceStore, instanceStoreNode).isEmpty());
+    // An edit moves the cluster to instance-store nodes in another AWS provider. Until it
+    // finishes, the stored intent still describes the old nodes.
+    UniverseDefinitionTaskParams before = universe.getUniverseDetails();
+    UniverseDefinitionTaskParams target =
+        Json.fromJson(Json.toJson(before), UniverseDefinitionTaskParams.class);
+    UserIntent targetIntent = target.getPrimaryCluster().userIntent;
+    targetIntent.provider = added.getUuid().toString();
+    targetIntent.instanceType = "i3.2xlarge";
+    targetIntent.deviceInfo = deviceInfo(null);
+    JsonNode delta =
+        DeltaEvaluator.buildDeltaJsonTree(before, target, new NodeDetailsArrayComparator());
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> u.setStateTransitionDetails(new StateTransitionDetails(true, delta)));
+    NodeDetails addedNode = anyNode(universe, n -> true);
+    addedNode.azUuid = addedZone.getUuid();
+
+    // The node is i3.2xlarge on instance store, so it gets no EBS baseline.
+    assertTrue(baselineMetrics(customer, universe, addedNode).isEmpty());
   }
 
   @Test

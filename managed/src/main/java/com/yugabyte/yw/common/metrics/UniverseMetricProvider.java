@@ -444,10 +444,8 @@ public class UniverseMetricProvider implements MetricsProvider {
                     createBaselineDiskMetrics(
                             customer,
                             universe,
-                            cluster,
                             nodeDetails,
                             nodeInstance,
-                            deviceInfo,
                             providerGetter,
                             instanceTypeMap)
                         .forEach(universeGroup::metric);
@@ -592,13 +590,13 @@ public class UniverseMetricProvider implements MetricsProvider {
   List<Metric> createBaselineDiskMetrics(
       Customer customer,
       Universe universe,
-      UniverseDefinitionTaskParams.Cluster cluster,
       NodeDetails nodeDetails,
       NodeInstance nodeInstance,
-      DeviceInfo deviceInfo,
       Function<NodeDetails, Provider> providerGetter,
       Map<InstanceTypeKey, InstanceType> instanceTypeMap) {
-    String instanceTypeCode = cluster.userIntent.getInstanceTypeForNode(nodeDetails);
+    UserIntent userIntent = universe.getUserIntentForNode(nodeDetails);
+    String instanceTypeCode = userIntent.getInstanceTypeForNode(nodeDetails);
+    DeviceInfo deviceInfo = userIntent.evaluateDeviceInfoForNode(nodeDetails);
     if (instanceTypeCode == null || deviceInfo == null) {
       return Collections.emptyList();
     }
