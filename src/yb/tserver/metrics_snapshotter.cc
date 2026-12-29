@@ -41,6 +41,8 @@
 
 #include <rapidjson/document.h>
 
+#include "odyssey/include/ysql_conn_mgr_stats.h"
+
 #include "yb/common/jsonb.h"
 #include "yb/common/ql_protocol.messages.h"
 #include "yb/common/wire_protocol.h"
@@ -88,8 +90,6 @@
 #include "yb/util/thread.h"
 #include "yb/util/tsan_util.h"
 #include "yb/util/varint.h"
-
-#include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
 
 using namespace std::literals;
 

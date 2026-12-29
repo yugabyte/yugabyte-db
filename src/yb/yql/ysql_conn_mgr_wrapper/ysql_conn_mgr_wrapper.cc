@@ -14,6 +14,8 @@
 
 #include <boost/algorithm/string.hpp>
 
+#include "odyssey/include/ysql_conn_mgr_stats.h"
+
 #include "yb/rpc/secure_stream.h"
 
 #include "yb/util/env_util.h"
@@ -26,7 +28,6 @@
 #include "yb/util/pg_util.h"
 
 #include "yb/yql/pgwrapper/pg_wrapper.h"
-#include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
 
 DECLARE_bool(openssl_require_fips);
 DECLARE_bool(enable_ysql_conn_mgr_stats);

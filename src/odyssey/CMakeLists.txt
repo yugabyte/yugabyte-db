@@ -200,7 +200,7 @@ endif()
 set(od_libraries ${od_libraries} ${KIWI_LIBRARIES})
 include_directories(${KIWI_INCLUDE_DIRS})
 
-# YB: yb_conn_mgr_protocol.h, also included by kiwi
+# YB: headers shared with Postgres and the tserver; kiwi includes one of them too
 include_directories("${PROJECT_SOURCE_DIR}/include")
 
 message(STATUS "")

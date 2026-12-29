@@ -7,7 +7,7 @@
  * Scalable PostgreSQL connection pooler.
  */
 
-#include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
+#include <ysql_conn_mgr_stats.h>
 
 typedef struct od_instance od_instance_t;
 typedef struct timeval od_timeval_t;

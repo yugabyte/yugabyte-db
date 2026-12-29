@@ -33,6 +33,8 @@
 
 #include <boost/algorithm/string.hpp>
 
+#include "odyssey/include/ysql_conn_mgr_stats.h"
+
 #include "yb/common/common_flags.h"
 #include "yb/common/version_info.h"
 #include "yb/common/ysql_operation_lease.h"
@@ -71,7 +73,6 @@
 #include "yb/util/to_stream.h"
 
 #include "yb/yql/pgwrapper/libpq_utils.h"
-#include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
 
 DECLARE_bool(enable_ysql_conn_mgr);
 DECLARE_int32(ysql_conn_mgr_max_pools);

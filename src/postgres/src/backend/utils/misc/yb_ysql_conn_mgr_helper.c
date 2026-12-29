@@ -43,6 +43,7 @@
 #include "libpq/pqformat.h"
 #include "miscadmin.h"
 #include "odyssey/include/yb_conn_mgr_protocol.h"
+#include "odyssey/include/ysql_conn_mgr_stats.h"
 #include "pg_yb_utils.h"
 #include "postmaster/postmaster.h"
 #include "storage/dsm_impl.h"
@@ -54,7 +55,6 @@
 #include "utils/guc.h"
 #include "utils/guc_hooks.h"
 #include "utils/syscache.h"
-#include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
 #include "yb_ysql_conn_mgr_helper.h"
 
 /* Max size of string that can be stored in shared memory */

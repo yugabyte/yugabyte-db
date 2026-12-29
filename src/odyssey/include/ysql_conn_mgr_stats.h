@@ -11,7 +11,15 @@
 // under the License.
 //
 
+// The environment variables and the shared memory segment through which YSQL Connection Manager,
+// the tserver and Postgres share configuration and connection statistics. All of them include this
+// file, so it must stay self-contained: plain C, usable from C++, and no Postgres, Odyssey or
+// yb/ headers.
+
 #pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
 
 #define YSQL_CONN_MGR_SHMEM_KEY_ENV_NAME "YSQL_CONN_MGR_STATS_KEY"
 #define YSQL_CONN_MGR_WARMUP_DB "YB_YSQL_CONN_MGR_WARMUP_DB"
