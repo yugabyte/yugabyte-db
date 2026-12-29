@@ -882,7 +882,7 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
       Universe universe, UniverseDefinitionTaskParams before) {
     if (before == null || before.nodeDetailsSet == null || before.nodeDetailsSet.isEmpty()) {
       throw new PlatformServiceException(
-          BAD_REQUEST, "Cannot roll back edit universe: the checkpoint has no before topology");
+          BAD_REQUEST, "Cannot roll back: the checkpoint has no before topology");
     }
     Set<String> beforeNames =
         before.nodeDetailsSet.stream()
@@ -948,8 +948,9 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
     }
 
     log.info(
-        "Clearing server_blacklist for {} node(s) during RollbackEditUniverse for universe {}",
+        "Clearing server_blacklist for {} node(s) during {} for universe {}",
         mblNodes.size(),
+        getName(),
         universe.getUniverseUUID());
     createModifyBlackListTask(
             null /* addNodes */, mblNodes /* removeNodes */, false /* isLeaderBlacklist */)
@@ -999,8 +1000,7 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
     if (nodes == null || nodes.isEmpty()) {
       return;
     }
-    log.info(
-        "Deconfiguring master on {} existing node(s) during RollbackEditUniverse", nodes.size());
+    log.info("Deconfiguring master on {} existing node(s) during {}", nodes.size(), getName());
     createStopServerTasks(
             nodes,
             ServerType.MASTER,

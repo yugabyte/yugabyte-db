@@ -100,7 +100,7 @@ public class ConfirmEditRollbackMembership extends ServerSubTaskBase {
       if (!unexpected.isEmpty()) {
         throw new PlatformServiceException(
             BAD_REQUEST,
-            "Cannot roll back edit universe: master reports unexpected servers "
+            "Cannot roll back: master reports unexpected servers "
                 + Json.toJson(unexpected)
                 + " not in Live-before topology (allowed="
                 + Json.toJson(allowedIps)
@@ -114,8 +114,7 @@ public class ConfirmEditRollbackMembership extends ServerSubTaskBase {
       throw e;
     } catch (Exception e) {
       throw new PlatformServiceException(
-          BAD_REQUEST,
-          "Cannot roll back edit universe: failed to verify master membership - " + e.getMessage());
+          BAD_REQUEST, "Cannot roll back: failed to verify master membership - " + e.getMessage());
     }
   }
 }

@@ -8,6 +8,7 @@ import static com.yugabyte.yw.forms.UniverseConfigureTaskParams.ClusterOperation
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static play.test.Helpers.contentAsString;
 
@@ -18,9 +19,11 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.CreateTableSpaces;
 import com.yugabyte.yw.common.FakeApiHelper;
 import com.yugabyte.yw.common.LocalNodeManager;
 import com.yugabyte.yw.common.NodeActionType;
+import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TableSpaceStructures;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.controllers.UniverseControllerRequestBinder;
 import com.yugabyte.yw.forms.NodeActionFormData;
@@ -35,6 +38,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -225,6 +229,98 @@ public class NodeOperationsLocalTest extends LocalProviderUniverseTestBase {
       assertEquals(NodeDetails.NodeState.Live, details.state);
     }
     verifyUniverseState(universe);
+  }
+
+  @Test
+  public void testReplaceNodeRollback() throws InterruptedException {
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.allowReplaceNodeRollback.getKey(), "true");
+    // Every node hosts a master, so the replace that succeeds at the end has to move one.
+    Universe universe = createUniverse(3, 3);
+    initYSQL(universe);
+    String nodeName = universe.getNodes().iterator().next().nodeName;
+    Set<String> nodesBefore = nodeNames(universe);
+
+    // The new VM can't be created.
+    localNodeManager.setFailureInjection(
+        pair -> pair.getFirst() == NodeManager.NodeCommandType.Create);
+    NodeActionFormData formData = new NodeActionFormData();
+    formData.nodeAction = NodeActionType.REPLACE;
+    TaskInfo failedReplace =
+        checkAndWaitForTask(
+            nodeOperationInUniverse(universe.getUniverseUUID(), nodeName, formData),
+            TaskInfo.State.Failure);
+    localNodeManager.setFailureInjection(null);
+    rollbackReplaceAndVerify(universe, failedReplace, nodesBefore);
+
+    // The new tserver runs and has registered with the masters.
+    failedReplace = abortReplaceBeforeMastersMove(universe, nodeName);
+    rollbackReplaceAndVerify(universe, failedReplace, nodesBefore);
+
+    checkAndWaitForTask(nodeOperationInUniverse(universe.getUniverseUUID(), nodeName, formData));
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    assertEquals(3, universe.getNodes().size());
+    assertNull(universe.getNode(nodeName));
+    verifyUniverseState(universe);
+    verifyYSQL(universe);
+  }
+
+  private Set<String> nodeNames(Universe universe) {
+    return universe.getNodes().stream().map(n -> n.nodeName).collect(Collectors.toSet());
+  }
+
+  private TaskInfo abortReplaceBeforeMastersMove(Universe universe, String nodeName)
+      throws InterruptedException {
+    NodeTaskParams params =
+        UniverseControllerRequestBinder.deepCopy(
+            Universe.getOrBadRequest(universe.getUniverseUUID()).getUniverseDetails(),
+            NodeTaskParams.class);
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.expectedUniverseVersion = -1;
+    params.nodeName = nodeName;
+    params.creatingUser = user;
+    try {
+      setPausePosition(0);
+      UUID taskUuid = commissioner.submit(TaskType.ReplaceNodeInUniverse, params);
+      CustomerTask.create(
+          customer,
+          universe.getUniverseUUID(),
+          taskUuid,
+          CustomerTask.TargetType.Node,
+          CustomerTask.TaskType.Replace,
+          nodeName);
+      waitForTaskPaused(taskUuid);
+      // Subtasks after FreezeUniverse are only created once the freeze has run.
+      setPausePosition(firstSubTaskPosition(taskUuid, TaskType.FreezeUniverse) + 1);
+      commissioner.resumeTask(taskUuid);
+      waitForTaskPaused(taskUuid);
+      setAbortPosition(firstSubTaskPosition(taskUuid, TaskType.MarkRollbackUnsafe));
+      commissioner.resumeTask(taskUuid);
+      TaskInfo taskInfo = waitForTask(taskUuid, 500);
+      assertEquals(TaskInfo.State.Aborted, taskInfo.getTaskState());
+      return taskInfo;
+    } finally {
+      clearAbortOrPausePositions();
+    }
+  }
+
+  private void rollbackReplaceAndVerify(
+      Universe universe, TaskInfo failedReplace, Set<String> nodesBefore)
+      throws InterruptedException {
+    CustomerTask rollback =
+        customerTaskManager.rollbackCustomerTask(customer.getUuid(), failedReplace.getUuid());
+    TaskInfo rollbackInfo = waitForTask(rollback.getTaskUUID(), universe);
+    assertEquals(TaskInfo.State.Success, rollbackInfo.getTaskState());
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    assertEquals(nodesBefore, nodeNames(universe));
+    assertNull(universe.getStateTransitionDetails());
+    for (NodeDetails node : universe.getNodes()) {
+      assertEquals(NodeDetails.NodeState.Live, node.state);
+      assertTrue(node.isMaster && node.isTserver);
+    }
+    verifyUniverseState(universe);
+    verifyYSQL(universe);
   }
 
   @Test

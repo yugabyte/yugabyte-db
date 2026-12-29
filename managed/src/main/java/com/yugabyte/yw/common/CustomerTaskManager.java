@@ -1098,6 +1098,7 @@ public class CustomerTaskManager {
       case ReprovisionNode:
       case MasterFailover:
       case ReplaceNodeInUniverse:
+      case RollbackReplaceNodeInUniverse:
       case DecommissionNode:
         NodeTaskParams nodeTaskParams = Json.fromJson(oldTaskParams, NodeTaskParams.class);
         // Populate the user intent for software upgrades like gFlag upgrades.
