@@ -397,6 +397,13 @@ do_index_check(Oid indexoid, bool multi_snapshot_mode, YbIndexInconsistencyLogSt
 	Assert(indexrel->rd_rel->relkind == RELKIND_INDEX);
 	Assert(indexrel->rd_index);
 
+	if (!indexrel->rd_index->indisready)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot check index \"%s\"",
+						RelationGetRelationName(indexrel)),
+				 errdetail("Index build has not yet completed.")));
+
 	if (indexrel->rd_rel->relam != LSM_AM_OID)
 		elog(ERROR,
 			 "This operation is not supported for index with %s access method",
