@@ -450,6 +450,10 @@ class CDCSDKVirtualWAL {
   // The last slot restart time which was updated in the cdc_state table.
   HybridTime last_persisted_record_id_commit_time_;
 
+  // The last_pub_refresh_time that was last written to the slot's entry in the cdc_state table. It
+  // never decreases.
+  uint64_t last_persisted_pub_refresh_time_ = 0;
+
   // Maintains the mapping between table's PG OID and relfilenode. This is used in detecting DDLs
   // that cause table rewrites.
   std::unordered_map<uint32_t, uint32_t> oid_to_relfilenode_;

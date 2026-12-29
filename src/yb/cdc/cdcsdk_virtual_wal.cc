@@ -684,6 +684,7 @@ Status CDCSDKVirtualWAL::InitLSNAndTxnIDGenerators(
   last_seen_txn_id_ = *entry_opt.xmin;
 
   last_pub_refresh_time = *entry_opt.last_pub_refresh_time;
+  last_persisted_pub_refresh_time_ = last_pub_refresh_time;
 
   pub_refresh_times = ParsePubRefreshTimes(*entry_opt.pub_refresh_times);
 
@@ -1662,9 +1663,13 @@ Status CDCSDKVirtualWAL::UpdateSlotEntryInCDCState(
                                     ? virtual_wal_safe_time_.ToUint64()
                                     : record_metadata.commit_record_unique_id->GetCommitTime();
   entry.cdc_sdk_safe_time = entry.record_id_commit_time;
-  entry.last_pub_refresh_time = (use_vwal_safe_time && last_trimmed_pub_refresh_time > 0)
-                                    ? last_trimmed_pub_refresh_time
-                                    : record_metadata.last_pub_refresh_time;
+  const auto new_pub_refresh_time = (use_vwal_safe_time && last_trimmed_pub_refresh_time > 0)
+                                        ? last_trimmed_pub_refresh_time
+                                        : record_metadata.last_pub_refresh_time;
+  // If no transaction was streamed since the last publication refresh, record_metadata still has
+  // the time of an older refresh. The last refresh may already be removed from pub_refresh_times,
+  // so writing the older time would make a restart use an outdated list of tables.
+  entry.last_pub_refresh_time = std::max(new_pub_refresh_time, last_persisted_pub_refresh_time_);
   entry.pub_refresh_times = GetPubRefreshTimesString();
   // Doing an update instead of upsert since we expect an entry for the slot to already exist in
   // cdc_state.
@@ -1673,14 +1678,16 @@ Status CDCSDKVirtualWAL::UpdateSlotEntryInCDCState(
       << ", restart_lsn: " << record_metadata.commit_lsn
       << ", xmin: " << record_metadata.commit_txn_id
       << ", commit_time: " << record_metadata.commit_record_unique_id->GetCommitTime()
-      << ", last_pub_refresh_time: " << record_metadata.last_pub_refresh_time
+      << ", last_pub_refresh_time: " << *entry.last_pub_refresh_time
       << ", pub_refresh_times: " << GetPubRefreshTimesString();
   YB_CDC_LOG_WITH_PREFIX_EVERY_N_SECS_OR_VLOG(oss, 300, 1);
 
   RETURN_NOT_OK(cdc_service_->cdc_state_table_->UpdateEntries({entry}));
 
-  // Update the local copy of slot restart time after successfully updating the cdc_state entry.
+  // Update the local copies of the slot's restart time and publication refresh time after
+  // successfully updating the cdc_state entry.
   last_persisted_record_id_commit_time_ = HybridTime(*entry.record_id_commit_time);
+  last_persisted_pub_refresh_time_ = *entry.last_pub_refresh_time;
 
   return Status::OK();
 }
