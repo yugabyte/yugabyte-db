@@ -655,7 +655,7 @@ YbNumSessionObjectLocks()
 			if (lockOwners[i].owner == owner)
 			{
 				num_session_locks++;
-				/* We allow at most one session lock on any object immaterial of lockmode. */
+				/* An entry is for one object and lock mode, and has at most one session owner. */
 				break;
 			}
 		}
