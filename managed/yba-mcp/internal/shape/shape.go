@@ -134,8 +134,8 @@ func FitPage(out string, req Request) (string, bool) {
 	return withOutline(Outline(v), req.Budget, func(o any) string {
 		return marshal(map[string]any{
 			"truncated": true,
-			"note": note + "the object is over the response budget. Pass 'fields' with " +
-				"the paths you need. The outline lists the top-level keys and their sizes.",
+			"note": note + "the object does not fit in the response budget. Pass " +
+				"'fields' with the paths you need. The outline lists the top-level keys and their sizes.",
 			"outline": o,
 		})
 	}), false
@@ -194,7 +194,7 @@ func fitArray(arr []any, req Request, note string) (string, bool) {
 		if req.OutputID != "" {
 			how += " and this output_id"
 		}
-		p.Note = note + fmt.Sprintf("item %d alone is over the response budget%s. To get it, "+
+		p.Note = note + fmt.Sprintf("item %d does not fit in the response budget%s. To get it, "+
 			"%s and 'fields' with the paths you need. Outline of the item: %s", req.Offset,
 			skip, how, marshalCompact(o))
 		return marshal(p)
@@ -229,7 +229,7 @@ func withOutline(o any, budget int, build func(any) string) string {
 			return s
 		}
 	}
-	return build("the outline is over the response budget")
+	return build("the outline does not fit in the response budget")
 }
 
 // Project keeps only the given dot paths of v. A path goes through arrays: on an array, the

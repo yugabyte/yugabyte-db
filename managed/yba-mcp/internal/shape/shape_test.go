@@ -312,3 +312,20 @@ func TestTextKeepsNote(t *testing.T) {
 		t.Errorf("short text: %q", s)
 	}
 }
+
+// The note counts against the budget. An item or object that fits alone but not with the
+// note gets an outline, and the note must not say that it alone is over the budget.
+func TestNoteCanPushResultOverBudget(t *testing.T) {
+	big := `{"pad":"` + strings.Repeat("x", 4400) + `"}`
+	note := strings.Repeat("n", 900)
+	for _, src := range []string{"[" + big + "]", big} {
+		if len(Fit(src, Request{Budget: 5000})) > 5000 {
+			t.Fatalf("the input must fit without the note")
+		}
+		out := Fit(src, Request{Budget: 5000, Note: note})
+		if strings.Contains(out, "alone") || strings.Contains(out, "is over the") ||
+			!strings.Contains(out, "does not fit in the response budget") {
+			t.Errorf("%.40s: wrong note:\n%.200s", src, out[len(out)-min(len(out), 400):])
+		}
+	}
+}
