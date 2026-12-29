@@ -1285,6 +1285,8 @@ TEST_F(PgCronCatalogVersionTest, CreateIndexWaitsForJobWorkerAcrossCommits) {
       " FROM pg_stat_activity WHERE pid = $1",
       kCurrentCatalogVersionSql, worker_pid);
   int samples = 0;
+  CoarseTimePoint first_sample_time;
+  CoarseTimePoint last_sample_time;
   const auto deadline = CoarseMonoClock::Now() + kTimeout;
   for (;;) {
     const auto rows = ASSERT_RESULT((cron_conn.FetchRows<std::string, bool>(sample_query)));
@@ -1294,12 +1296,21 @@ TEST_F(PgCronCatalogVersionTest, CreateIndexWaitsForJobWorkerAcrossCommits) {
     ASSERT_TRUE(std::get<1>(rows.front()))
         << "Job worker " << worker_pid << " not lagging in sample " << samples << ", backends:\n"
         << DumpBackends(cron_conn);
-    ++samples;
+    last_sample_time = CoarseMonoClock::Now();
+    if (samples++ == 0) {
+      first_sample_time = last_sample_time;
+    }
     ASSERT_LT(CoarseMonoClock::Now(), deadline) << "Job worker " << worker_pid << " did not exit";
     SleepFor(100ms);
   }
-  LOG(INFO) << "Job worker " << worker_pid << " was lagging in all " << samples << " samples";
-  ASSERT_GT(samples, 20);
+  const auto sampled_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      last_sample_time - first_sample_time).count();
+  LOG(INFO) << "Job worker " << worker_pid << " was lagging in all " << samples
+            << " samples over " << sampled_ms << " ms";
+  // The procedure commits about once a second, so samples 3 s apart span at least two commits.
+  // A sample count would not do: a sample takes 0.1 s in release builds and 0.4 s under ASAN.
+  ASSERT_GT(samples, 0);
+  ASSERT_GE(sampled_ms, 3000);
 }
 
 }  // namespace yb
