@@ -84,6 +84,7 @@ DECLARE_bool(enable_tablet_split_of_xcluster_replicated_tables);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_uint64(master_ysql_operation_lease_ttl_ms);
 DECLARE_uint32(replication_failure_delay_exponent);
+DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_int32(timestamp_history_retention_interval_sec);
 DECLARE_int32(update_min_cdc_indices_interval_secs);
 DECLARE_uint64(vector_index_initial_chunk_size);
@@ -6775,6 +6776,63 @@ TEST_F(XClusterDDLReplicationColocatedVectorTest, UpdatesBeforeTargetCreateTable
       SearchQuery("vec_test", "[0, 0, 0]", 200),
       SearchQuery("vec_test", "[1, 2, 1]", 10),
       SearchQuery("vec_test", "[25, 50, 1]", 10)}));
+}
+
+// The repair writes the entries at the times of their rows, after newer tombstones of replaced
+// vectors could be flushed. A compaction that leaves the repaired file out must keep those
+// tombstones, otherwise the search ranks the rows by their old vectors.
+TEST_F(XClusterDDLReplicationColocatedVectorTest, PartialCompactionAfterRepair) {
+  ASSERT_OK(SetUpColocatedVectorReplication());
+  // CompactFiles fails if a background compaction holds one of its input files.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = -1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_vector_reverse_mapping_repair) = true;
+  HoldConsumerDdls();
+  ASSERT_OK(producer_conn_->Execute(
+      "CREATE TABLE vec_test (id int PRIMARY KEY, embedding vector(3))"));
+  ASSERT_OK(producer_conn_->ExecuteFormat(kInsert, "vec_test", 1, 100));
+  ASSERT_OK(producer_conn_->Execute(
+      "CREATE INDEX vec_test_idx ON vec_test USING ybhnsw (embedding vector_l2_ops)"));
+
+  ASSERT_OK(ReleaseConsumerDdls());
+  // All replicas, so that the search below reads a compacted one whoever leads the tablet.
+  std::vector<tablet::TabletPtr> tablets;
+  ASSERT_OK(WaitFor([this, &tablets] {
+    tablets.clear();
+    for (const auto& peer : ListTabletPeers(consumer_cluster(), ListPeersFilter::kAll)) {
+      auto tablet = peer->shared_tablet_maybe_null();
+      if (tablet && tablet->vector_indexes().List()) {
+        tablets.push_back(std::move(tablet));
+      }
+    }
+    return tablets.size() == consumer_cluster()->num_tablet_servers();
+  }, kTimeout, "Vector index created on all replicas"));
+  // After the time the index backfill reads at, so the backfill still adds the old vectors.
+  ASSERT_OK(producer_conn_->Execute(
+      "UPDATE vec_test SET embedding = ('[' || id * 1000 || ', 0, 0]')::vector WHERE id <= 10"));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNowWithoutDDLQueue());
+  std::vector<std::vector<std::string>> files_before_repair;
+  for (const auto& tablet : tablets) {
+    ASSERT_OK(tablet->Flush(
+        tablet::FlushMode::kSync, tablet::FlushFlags::kRegular, rocksdb::FlushReason::kTestOnly));
+    auto& names = files_before_repair.emplace_back();
+    for (const auto& file : tablet->regular_db()->GetLiveFilesMetaData()) {
+      names.push_back(file.Name());
+    }
+    ASSERT_FALSE(names.empty());
+  }
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_vector_reverse_mapping_repair) = false;
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(WaitForConsumerIndexReady("vec_test_idx"));
+  const auto query = SearchQuery("vec_test", "[1, 2, 1]", 20);
+  ASSERT_NO_FATALS(ExpectSameResults({query}));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
+  for (size_t i = 0; i != tablets.size(); ++i) {
+    ASSERT_OK(tablets[i]->regular_db()->CompactFiles(
+        rocksdb::CompactionOptions(), files_before_repair[i], /* output_level= */ 0));
+  }
+  ASSERT_NO_FATALS(ExpectSameResults({query}));
 }
 
 // Two tables, each repaired and backfilled on the consumer.

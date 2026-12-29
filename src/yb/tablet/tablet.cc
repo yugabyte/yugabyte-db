@@ -3667,8 +3667,10 @@ Status Tablet::WriteMissingVectorReverseMappings(const TableInfo& table_info, co
       "Unexpected key prefix of colocated table $0: $1", table_info.table_id,
       table_key_prefix.ToDebugHexString());
   docdb::ConsensusFrontiers write_frontiers;
-  write_frontiers.Smallest().set_op_id(op_id);
-  write_frontiers.Largest().set_op_id(op_id);
+  set_op_id(op_id, &write_frontiers);
+  // The smallest hybrid time is set below. The largest stays unset, which compares above all times:
+  // the scanned rows can be newer than the operation, and a restore must filter their entries.
+  HybridTime min_ht = table_info.hybrid_time;
   BufferedReverseMappingWriter writer;
   size_t num_scanned = 0;
   size_t num_written = 0;
@@ -3733,6 +3735,8 @@ Status Tablet::WriteMissingVectorReverseMappings(const TableInfo& table_info, co
     if (doc_ht <= table_tombstone_time) {
       continue;
     }
+    min_ht.MakeAtMost(doc_ht.hybrid_time());
+    write_frontiers.Smallest().set_hybrid_time(min_ht);
     RETURN_NOT_OK(updater.Feed(writer, key, iter->value(), doc_ht));
     if (writer.size() >= kEntriesPerWrite) {
       write();

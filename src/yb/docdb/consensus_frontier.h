@@ -42,8 +42,9 @@ const size_t kSizePerDbFilter = kSizeDbOid + HybridTime::SizeOfHybridTimeRepr;
 // hybrid times of the records they wrote. They differ when a transaction is applied (its records
 // have the commit time, the "apply intent" Raft log entry a later one), and for index backfill and
 // xCluster writes. The last two must propagate the clock that the record times come from, otherwise
-// records can be above the largest frontier, and compactions could repack rows incorrectly. User
-// boundary values cover only the times in the keys.
+// records can be above the largest frontier, and then compactions could repack rows incorrectly and
+// a restore could keep records newer than its time. User boundary values cover only the times in
+// the keys.
 class ConsensusFrontier : public storage::UserFrontier {
  public:
   std::unique_ptr<UserFrontier> Clone() const override {
