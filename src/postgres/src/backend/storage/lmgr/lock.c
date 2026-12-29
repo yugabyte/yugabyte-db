@@ -2947,8 +2947,11 @@ LockReleaseAll(LOCKMETHODID lockmethodid, bool allLocks)
 		if (yb_has_active_session_locks)
 		{
 			/*
-			 * YB Note: Any failure on tserver side would lead to FATAL of
-			 * the backend, forcing tserver to release locks of the session.
+			 * YB Note: A failure here raises an ERROR, which does not close
+			 * the connection.  The tserver then keeps the locks until the
+			 * connection closes.
+			 *
+			 * TODO(#41326): Raise FATAL, so that the tserver frees them.
 			 */
 			HandleYBStatus(YBCReleaseSessionObjectLock((YbcObjectLockId){},
 													   true));
