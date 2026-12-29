@@ -13,6 +13,9 @@ import static com.yugabyte.yw.models.ScopedRuntimeConfig.GLOBAL_SCOPE_UUID;
 import static play.mvc.Http.Status.BAD_REQUEST;
 
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.config.impl.BallastDefaultSizePercentValidator;
+import com.yugabyte.yw.common.config.impl.BallastMaxBytesValidator;
+import com.yugabyte.yw.common.config.impl.BallastMinBytesValidator;
 import com.yugabyte.yw.common.config.impl.DbAuditLoggingEnabledValidator;
 import com.yugabyte.yw.common.config.impl.EnablePaOnlineModeValidator;
 import com.yugabyte.yw.common.config.impl.EnableRollbackSupportKeyValidator;
@@ -58,7 +61,10 @@ public class RuntimeConfigPreChangeNotifier {
       QueryLoggingEnabledValidator queryLoggingEnabledValidator,
       MetricsExportEnabledValidator metricsExportEnabledValidator,
       HcvTokenRenewPercentValidator hcvTokenRenewPercentValidator,
-      EnablePaOnlineModeValidator enablePaOnlineModeValidator) {
+      EnablePaOnlineModeValidator enablePaOnlineModeValidator,
+      BallastDefaultSizePercentValidator ballastDefaultSizePercentValidator,
+      BallastMinBytesValidator ballastMinBytesValidator,
+      BallastMaxBytesValidator ballastMaxBytesValidator) {
     addListener(ssh2EnabledKeyValidator);
     addListener(metricCollectionLevelValidator);
     addListener(useNewRbacAuthzValidator);
@@ -69,6 +75,9 @@ public class RuntimeConfigPreChangeNotifier {
     addListener(metricsExportEnabledValidator);
     addListener(hcvTokenRenewPercentValidator);
     addListener(enablePaOnlineModeValidator);
+    addListener(ballastDefaultSizePercentValidator);
+    addListener(ballastMinBytesValidator);
+    addListener(ballastMaxBytesValidator);
   }
 
   public void notifyListenersDeleteConfig(UUID scopeUUID, String path) {

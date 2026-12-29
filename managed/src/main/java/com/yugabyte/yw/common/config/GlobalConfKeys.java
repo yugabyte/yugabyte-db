@@ -2675,4 +2675,22 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " replay. A retry with the same key after this period runs the operation again.",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Long> ballastMinBytes =
+      new ConfKeyInfo<>(
+          "yb.ballast.min_bytes",
+          ScopeType.GLOBAL,
+          "Minimum Ballast Size",
+          "Lower limit of the ballast file size on a data disk. Applied when a ballast is next"
+              + " configured; existing files are not resized",
+          ConfDataType.BytesType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Long> ballastMaxBytes =
+      new ConfKeyInfo<>(
+          "yb.ballast.max_bytes",
+          ScopeType.GLOBAL,
+          "Maximum Ballast Size",
+          "Upper limit of the ballast file size on a data disk. Applied when a ballast is next"
+              + " configured; existing files are not resized",
+          ConfDataType.BytesType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
 }

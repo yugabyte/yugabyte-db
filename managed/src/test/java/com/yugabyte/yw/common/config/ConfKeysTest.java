@@ -162,6 +162,15 @@ public class ConfKeysTest extends FakeDBApplication {
     Set<ConfDataType<?>> includedObjectsType =
         ImmutableSet.of(ConfDataType.KeyValuesSetMultimapType);
 
+    // The loop sets each key on its own, and the minimum ballast size can't exceed the maximum.
+    assertEquals(
+        OK,
+        setKey(
+                GlobalConfKeys.ballastMaxBytes.getKey(),
+                validVals.get(ConfDataType.BytesType),
+                GLOBAL_SCOPE_UUID)
+            .status());
+
     for (Class<?> c : scopes.keySet()) {
       for (Field field : c.getDeclaredFields()) {
         if (Modifier.isStatic(field.getModifiers()) && field.getType().equals(ConfKeyInfo.class)) {
