@@ -58,14 +58,8 @@
             </filter>
 
             <!-- for audit logs do not write to file if auditLogOutputToFile is false -->
-            <filter class="ch.qos.logback.core.filter.EvaluatorFilter">
-              <evaluator>
-                <expression>
-                  (((String) mdc.get("logType")) == "audit") &amp;&amp;
-                  (${auditLogOutputToFile:-true} == false)
-                </expression>
-              </evaluator>
-              <OnMatch>DENY</OnMatch>
+            <filter class="com.yugabyte.yw.common.logging.AuditLogFilter">
+              <allow>${auditLogOutputToFile:-true}</allow>
             </filter>
 
           </appender>
@@ -109,14 +103,8 @@
             </filter>
 
             <!-- for audit logs do not write to file if auditLogOutputToFile is false -->
-            <filter class="ch.qos.logback.core.filter.EvaluatorFilter">
-              <evaluator>
-                <expression>
-                  (((String) mdc.get("logType")) == "audit") &amp;&amp;
-                  (${auditLogOutputToFile:-true} == false)
-                </expression>
-              </evaluator>
-              <OnMatch>DENY</OnMatch>
+            <filter class="com.yugabyte.yw.common.logging.AuditLogFilter">
+              <allow>${auditLogOutputToFile:-true}</allow>
             </filter>
 
           </appender>
@@ -167,14 +155,8 @@
         </filter>
 
         <!-- for audit logs do not write to console if auditLogOutputToStdout is false  -->
-        <filter class="ch.qos.logback.core.filter.EvaluatorFilter">
-          <evaluator>
-            <expression>
-              (((String) mdc.get("logType")) == "audit") &amp;&amp;
-              (${auditLogOutputToStdout:-false} == false)
-            </expression>
-          </evaluator>
-          <OnMatch>DENY</OnMatch>
+        <filter class="com.yugabyte.yw.common.logging.AuditLogFilter">
+          <allow>${auditLogOutputToStdout:-false}</allow>
         </filter>
       </appender>
     </then>
@@ -189,14 +171,8 @@
         </filter>
 
         <!-- for audit logs do not write to console if auditLogOutputToStdout is false  -->
-        <filter class="ch.qos.logback.core.filter.EvaluatorFilter">
-          <evaluator>
-            <expression>
-              (((String) mdc.get("logType")) == "audit") &amp;&amp;
-              (${auditLogOutputToStdout:-false} == false)
-            </expression>
-          </evaluator>
-          <OnMatch>DENY</OnMatch>
+        <filter class="com.yugabyte.yw.common.logging.AuditLogFilter">
+          <allow>${auditLogOutputToStdout:-false}</allow>
         </filter>
       </appender>
     </else>
