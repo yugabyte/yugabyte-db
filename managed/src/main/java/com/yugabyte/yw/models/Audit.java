@@ -154,6 +154,9 @@ public class Audit extends Model {
     @EnumValue("PA Export Config")
     PerfAdvisorEndpoint,
 
+    @EnumValue("Aeon Integration")
+    AeonIntegration,
+
     @EnumValue("GFlags")
     GFlags,
 
@@ -344,6 +347,18 @@ public class Audit extends Model {
 
     @EnumValue("Delete PA Export Config")
     DeletePerfAdvisorEndpoint,
+
+    @EnumValue("Create Aeon Integration")
+    CreateAeonIntegration,
+
+    @EnumValue("Edit Aeon Integration")
+    EditAeonIntegration,
+
+    @EnumValue("Delete Aeon Integration")
+    DeleteAeonIntegration,
+
+    @EnumValue("Rotate Aeon Integration Key")
+    RotateAeonIntegrationKey,
 
     @EnumValue("Upgrade Kubernetes Overrides")
     UpgradeKubernetesOverrides,

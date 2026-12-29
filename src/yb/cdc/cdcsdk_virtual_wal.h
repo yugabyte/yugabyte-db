@@ -73,7 +73,10 @@ class CDCSDKVirtualWAL {
       const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode, const HostPort hostport,
       const CoarseTimePoint deadline);
 
-  xrepl::StreamId GetStreamId();
+  xrepl::StreamId GetStreamId() const;
+
+  // Identifies this instance among all the VirtualWALs ever created for the stream, on any tserver.
+  const std::string& GetInstanceId() const;
 
   std::vector<TabletId> GetTabletIdsFromVirtualWAL();
 
@@ -204,8 +207,21 @@ class CDCSDKVirtualWAL {
 
   std::vector<TabletId> GetTabletsForTable(const TableId& table_id);
 
-  Status ValidateTablesToBeAddedPresentInStream(
+  // Waits till each of tables_to_be_added is in the stream's qualified or unqualified table list,
+  // and returns those that are unqualified, as CheckForUnqualifiedTables does.
+  Result<std::unordered_set<TableId>> ValidateTablesToBeAddedPresentInStream(
       const std::unordered_set<TableId>& tables_to_be_added, const CoarseTimePoint deadline);
+
+  // Fails if any of table_ids is in the stream metadata's unqualified list, unless
+  // FLAGS_cdc_skip_unqualified_tables_for_polling allows leaving it out of the polling list.
+  // Returns the table_ids that are in the unqualified list.
+  Result<std::unordered_set<TableId>> CheckForUnqualifiedTables(
+      const std::unordered_set<TableId>& table_ids, const StreamMetadata& stream_metadata) const;
+
+  // Returns OK iff FLAGS_cdc_skip_unqualified_tables_for_polling allows leaving the unqualified
+  // table or tablet out of the polling list.
+  Status CheckUnqualifiedEntityCanBeSkipped(
+      const std::string& entity_type, const std::string& entity_id) const;
 
   std::string LogPrefix() const;
 
@@ -273,6 +289,8 @@ class CDCSDKVirtualWAL {
   xrepl::StreamId stream_id_;
 
   uint64_t vwal_session_id_;
+
+  const std::string instance_id_;
 
   std::string log_prefix_;
 

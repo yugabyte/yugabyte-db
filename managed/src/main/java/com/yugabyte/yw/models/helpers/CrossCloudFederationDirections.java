@@ -29,7 +29,9 @@ public final class CrossCloudFederationDirections {
           // GCS-on-AWS: the node presents its AWS identity to GCP Workload Identity Federation.
           CloudType.aws, ImmutableSet.of(CloudType.gcp),
           // S3-on-GCP: the node exchanges its GCE token for AWS credentials.
-          CloudType.gcp, ImmutableSet.of(CloudType.aws));
+          CloudType.gcp, ImmutableSet.of(CloudType.aws),
+          // GCS-on-OCI: the node exchanges its instance principal for an identity-domain JWT.
+          CloudType.oci, ImmutableSet.of(CloudType.gcp));
 
   private static final Set<CloudType> ALL_TARGETS =
       DIRECTIONS.values().stream()

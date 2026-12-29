@@ -365,8 +365,8 @@ ybcUpdateFKCache(YbOpaque ybScan, Datum ybctid)
 
 /*
  * Obtain the next parallel range from pscan and apply it to handle.
- * Also sets exec_params for unlimited fetch (parallel ranges are
- * already bounded).
+ * Also sets the configured parallel fetch limits as the fetch limits in
+ * the exec_params.
  *
  * Returns true if a range was applied; false means no more ranges
  * and the worker should stop scanning.
@@ -397,13 +397,11 @@ yb_scan_apply_next_parallel_range(YbcPgStatement handle,
 		pfree((void *) high_bound);
 
 	/*
-	 * Use unlimited fetch.
-	 * Parallel scan range is already of limited size, it is
-	 * unlikely to exceed the message size, but may save some RPCs.
+	 * Parallel scan fetch limits are separately configurable.
 	 */
 	exec_params->plan_limit = 0;
-	exec_params->yb_fetch_row_limit = 0;
-	exec_params->yb_fetch_size_limit = 0;
+	exec_params->yb_fetch_row_limit = yb_parallel_fetch_row_limit;
+	exec_params->yb_fetch_size_limit = yb_parallel_fetch_size_limit;
 	return true;
 }
 
@@ -4024,27 +4022,45 @@ ybcBuildScanPlanForIndexBuild(Relation relation, IndexInfo *indexInfo)
 		TargetEntry *tle;
 		Form_pg_attribute attr;
 
-		/*
-		 * Only non-system columns should be in required_attrs. ybctid is
-		 * handled separately above, and other system columns cannot be indexed.
-		 */
-		Assert(attnum > 0);
+		if (attnum == InvalidAttrNumber)
+		{
+			/*
+			 * A whole-row reference in the index expressions or predicate.
+			 * ybcBuildRequiredAttrs fetches every column for a varattno 0
+			 * target.
+			 */
+			var = makeVar(varno,
+						  InvalidAttrNumber,
+						  RelationGetForm(relation)->reltype,
+						  -1,		/* typmod */
+						  InvalidOid,	/* collation */
+						  0);		/* varlevelsup */
+		}
+		else
+		{
+			/*
+			 * Only non-system columns should be in required_attrs. ybctid is
+			 * handled separately above, and other system columns cannot be
+			 * indexed.
+			 */
+			Assert(attnum > 0);
 
-		/*
-		 * Verify the column exists and is not dropped. The parser should have
-		 * already rejected any attempt to create an index on a dropped or
-		 * non-existent column, so this is just a sanity check.
-		 */
-		Assert(attnum <= tupdesc->natts);
-		attr = TupleDescAttr(tupdesc, attnum - 1);
-		Assert(!attr->attisdropped);
+			/*
+			 * Verify the column exists and is not dropped. The parser should
+			 * have already rejected any attempt to create an index on a
+			 * dropped or non-existent column, so this is just a sanity check.
+			 */
+			Assert(attnum <= tupdesc->natts);
+			attr = TupleDescAttr(tupdesc, attnum - 1);
+			Assert(!attr->attisdropped);
 
-		var = makeVar(varno,
-					  attnum,
-					  attr->atttypid,
-					  attr->atttypmod,
-					  attr->attcollation,
-					  0);	/* varlevelsup */
+			var = makeVar(varno,
+						  attnum,
+						  attr->atttypid,
+						  attr->atttypmod,
+						  attr->attcollation,
+						  0);	/* varlevelsup */
+		}
 
 		tle = makeTargetEntry((Expr *) var,
 							  resno++,

@@ -15,6 +15,7 @@ import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AvailabilityZone;
+import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.helpers.BaseBeanValidator;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
@@ -121,6 +122,32 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
             null);
       }
     }
+    validateOciIdentityDomainUrl(provider);
+  }
+
+  /**
+   * An OCI provider needs a well-formed identity domain URL to federate; an on-prem one may set
+   * one, and it must be well formed.
+   */
+  private void validateOciIdentityDomainUrl(Provider provider) {
+    String url = CloudInfoInterface.getOciIdentityDomainUrl(provider);
+    if (url == null && provider.getCloudCode() != CloudType.oci) {
+      return;
+    }
+    if (url == null) {
+      throwBeanProviderValidatorError(
+          "OCI_IDENTITY_DOMAIN_URL",
+          "Federated IAM is enabled but no OCI identity domain URL is set. Nodes on OCI exchange"
+              + " their identity at that domain to reach other clouds.",
+          null);
+    }
+    if (!CrossCloudFederationTarget.isValidOciIdentityDomainUrl(url)) {
+      throwBeanProviderValidatorError(
+          "OCI_IDENTITY_DOMAIN_URL",
+          "The OCI identity domain URL must be an https URL with only a host, for example"
+              + " https://idcs-<id>.identity.oraclecloud.com, with no path or trailing slash.",
+          null);
+    }
   }
 
   /**
@@ -130,6 +157,39 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
   public void validate(Provider provider, @Nullable Provider existingProvider) {
     validate(provider);
     validateGcpFederationAudience(provider, existingProvider);
+    validateOciUrlOnProviderWithAwsNodes(provider, existingProvider);
+  }
+
+  /**
+   * Setting the OCI identity domain URL declares the gcp audience to be for OCI nodes, which AWS
+   * nodes cannot use, so it is refused while the provider backs a node recorded as running on AWS.
+   * A node's cloud is recorded only once federation or a backup check has run on its universe, so
+   * this is not a complete guard: an AWS node not yet recorded is caught later, when federation is
+   * configured on it.
+   */
+  private void validateOciUrlOnProviderWithAwsNodes(
+      Provider provider, @Nullable Provider existingProvider) {
+    if (existingProvider == null
+        || provider.getCloudCode() != CloudType.onprem
+        || CloudInfoInterface.getOciIdentityDomainUrl(provider) == null
+        || CloudInfoInterface.getOciIdentityDomainUrl(existingProvider) != null) {
+      return;
+    }
+    boolean hasAwsNodes =
+        Customer.get(provider.getCustomerUUID())
+            .getUniversesForProvider(provider.getUuid())
+            .stream()
+            .flatMap(u -> u.getNodes().stream())
+            .anyMatch(
+                n -> n.cloudInfo != null && CloudType.aws.name().equals(n.cloudInfo.physicalCloud));
+    if (hasAwsNodes) {
+      throwBeanProviderValidatorError(
+          "OCI_IDENTITY_DOMAIN_URL",
+          "OCI identity domain URL cannot be set: the provider has nodes running on AWS, which"
+              + " cannot use a gcp target that is for OCI nodes. Use a separate provider for the"
+              + " OCI nodes.",
+          null);
+    }
   }
 
   /**
