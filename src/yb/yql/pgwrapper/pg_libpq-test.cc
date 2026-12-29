@@ -3913,8 +3913,9 @@ TEST_F_EX(
 class PgOidCollisionTestBase : public PgLibPqTest {
  protected:
   void RestartClusterWithOidAllocator(bool per_database) {
-    // A LISTEN/NOTIFY bootstrap cut off by the shutdown runs its CREATE TABLE after the restart.
-    // With the global allocator, that shifts the exact OIDs the tests rely on.
+    // The LISTEN/NOTIFY bootstrap can still be running and conflict with the Shutdown() below.
+    // If cut off, it creates its objects after the restart. With the global allocator, that
+    // shifts the exact OIDs the tests rely on.
     ASSERT_OK(WaitForListenNotifyBootstrap());
     cluster_->Shutdown();
     const string oid_allocator_gflag =
