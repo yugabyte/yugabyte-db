@@ -50,6 +50,7 @@
 /* YB includes */
 #include "catalog/yb_catalog_version.h"
 #include "pg_yb_utils.h"
+#include "yb_conn_mgr/protocol/yb_conn_mgr_protocol.h"
 #include "yb_ysql_conn_mgr_helper.h"
 
 /*
@@ -1305,7 +1306,7 @@ ProcessParallelMessage(ParallelContext *pcxt, int i, StringInfo msg)
 				break;
 			}
 
-		case '7':				/* YB: YbObjectDropped */
+		case YbConnMgr_ObjectDropped:
 			{
 				char		yb_kind = pq_getmsgbyte(msg);
 				Oid			yb_oid = pq_getmsgint(msg, 4);

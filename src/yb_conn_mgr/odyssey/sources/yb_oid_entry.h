@@ -15,7 +15,7 @@
 
 enum yb_oid_status { YB_OID_ACTIVE, YB_OID_DROPPED };
 enum yb_oid_object { YB_USER, YB_DATABASE };
-enum yb_dropped_object_kind { YB_DROPPED_ROLE = 'u' };
+enum yb_dropped_object_kind { YB_DROPPED_ROLE = YbConnMgr_ObjectRole };
 
 typedef struct {
 	volatile int name_len;

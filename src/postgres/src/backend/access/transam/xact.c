@@ -81,6 +81,7 @@
 #include "yb/yql/pggate/ybc_dist_trace.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
+#include "yb_conn_mgr/protocol/yb_conn_mgr_protocol.h"
 
 /*
  *	User-tweakable parameters
@@ -5916,7 +5917,7 @@ TransactionBlockStatusCode(void)
 		case TBLOCK_STARTED:
 			return ((YbIsClientYsqlConnMgr() &&
 					 YbIsStickyConnection(&(s->ybUncommittedStickyObjectCount)))
-					? 'i' : 'I');	/* idle --- not in transaction */
+					? YbConnMgr_StatusIdleSticky : 'I');	/* idle --- not in transaction */
 		case TBLOCK_BEGIN:
 		case TBLOCK_SUBBEGIN:
 		case TBLOCK_INPROGRESS:

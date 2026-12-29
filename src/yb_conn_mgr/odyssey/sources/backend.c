@@ -679,9 +679,9 @@ int od_backend_ready(od_server_t *server, char *data, uint32_t size)
 	// to be absorbed by odyssey, which then in turn makes the connection
 	// sticky, and then assumes the usual code workflow of being outside the 
 	// transaction block.
-	if (status == 'I' || status == 'i') {
+	if (status == 'I' || status == YbConnMgr_StatusIdleSticky) {
 		od_route_t *route = server->route;
-		if (status == 'i') {
+		if (status == YbConnMgr_StatusIdleSticky) {
 			if(!yb_is_control_pool(server->route)) {
 				/* increment only if becoming sticky for the first time */
 				if (!server->yb_sticky_connection) {

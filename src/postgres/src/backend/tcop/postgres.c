@@ -92,7 +92,6 @@
 #include "catalog/yb_catalog_version.h"
 #include "commands/explain.h"
 #include "commands/portalcmds.h"
-#include "common/pg_yb_conn_mgr_protocol.h"
 #include "executor/executor.h"
 #include "executor/spi.h"
 #include "libpq/auth.h"
@@ -112,6 +111,7 @@
 #include "yb/yql/pggate/ybc_gflags.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 #include "yb_ash.h"
+#include "yb_conn_mgr/protocol/yb_conn_mgr_protocol.h"
 #include "yb_dist_trace.h"
 #include "yb_tcmalloc_utils.h"
 #include "yb_ysql_conn_mgr_helper.h"
@@ -1820,7 +1820,7 @@ yb_send_yb_parse_complete(const char *yb_echo, int yb_echo_len)
 {
 	StringInfoData buf;
 
-	pq_beginmessage(&buf, '6');
+	pq_beginmessage(&buf, YbConnMgr_ParseComplete);
 	pq_sendbytes(&buf, yb_echo, yb_echo_len);
 	pq_endmessage(&buf);
 }
@@ -7583,7 +7583,7 @@ PostgresMain(const char *dbname, const char *username)
 					 * track of unnamed prepared statement deallocation
 					 */
 					if (YbIsClientYsqlConnMgr() && whereToSendOutput == DestRemote)
-						pq_putemptymessage('8');
+						pq_putemptymessage(YbConnMgr_QueryAck);
 
 					/* Set statement_timestamp() */
 					SetCurrentStatementStartTimestamp();
@@ -7769,7 +7769,7 @@ PostgresMain(const char *dbname, const char *username)
 						{
 							StringInfoData yb_buf;
 
-							pq_beginmessage(&yb_buf, '6');
+							pq_beginmessage(&yb_buf, YbConnMgr_ParseComplete);
 							pq_sendbyte(&yb_buf, YB_UNNAMED_PARSE_FAILED);
 							pq_sendbytes(&yb_buf, yb_echo + 1, yb_echo_len - 1);
 							pq_endmessage(&yb_buf);
@@ -8054,13 +8054,13 @@ PostgresMain(const char *dbname, const char *username)
 									PortalDrop(portal, false);
 							}
 							break;
-						case 's':
+						case YbConnMgr_CloseNoop:
 							{
 								if (YbIsClientYsqlConnMgr())
 									break;	/* YB: No-op only return CloseComplete. */
 								yb_switch_fallthrough();
 							}
-						case 'F':
+						case YbConnMgr_CloseForce:
 							/* YB: ForceClose, used by ConnMgr only */
 							if (YbIsClientYsqlConnMgr())
 							{
@@ -8166,14 +8166,14 @@ PostgresMain(const char *dbname, const char *username)
 				pq_getmsgend(&input_message);
 
 				/*
-				 * YB: On Sync, tell conn mgr (YB_BE_SYNC_ACK 'Y') so it can
+				 * YB: On Sync, tell conn mgr (YbConnMgr_SyncAck) so it can
 				 * reconcile outstanding parse / prep-stmt bookkeeping at this
 				 * boundary (before finish_xact_command output). Conn mgr only.
 				 */
 				if (YbIsClientYsqlConnMgr() &&
 					whereToSendOutput == DestRemote)
 				{
-					pq_putemptymessage('Y');
+					pq_putemptymessage(YbConnMgr_SyncAck);
 					pq_flush();
 				}
 
@@ -8598,9 +8598,9 @@ PostgresMain(const char *dbname, const char *username)
 					int			len = input_message.len - input_message.cursor;
 
 					start_xact_command();
-					if (subtype == 'D')
+					if (subtype == YbConnMgr_GucStateDefaults)
 						YbSetYsqlConnMgrGucDefaults(data, len);
-					else if (subtype == 'S')
+					else if (subtype == YbConnMgr_GucStateSession)
 						YbSetYsqlConnMgrSessionState(data, len);
 					else
 						ereport(FATAL,

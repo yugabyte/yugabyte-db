@@ -7,6 +7,9 @@
  * postgreSQL protocol interaction library.
  */
 
+/* YB */
+#include <yb_conn_mgr_protocol.h>
+
 typedef struct kiwi_header kiwi_header_t;
 
 typedef enum {
@@ -24,15 +27,15 @@ typedef enum {
 	KIWI_FE_COPY_DONE = 'c',
 	KIWI_FE_COPY_FAIL = 'f',
 	/* YB */
-	KIWI_FE_AUTH = 'A',
-	KIWI_FE_SET_SESSION_PARAMETER = 's',
+	KIWI_FE_AUTH = YbConnMgr_AuthPassthroughRequest,
+	KIWI_FE_SET_SESSION_PARAMETER = YbConnMgr_SetSessionParameter,
 	/* YB: send Parse to server, which always returns YbParseComplete */
-	YB_KIWI_FE_YB_PARSE = 'p',
+	YB_KIWI_FE_YB_PARSE = YbConnMgr_Parse,
 	/* YB: Set GUC startup defaults ('D') or session state ('S') */
-	KIWI_FE_GUC_STATE = 'G',
+	KIWI_FE_GUC_STATE = YbConnMgr_GucState,
 	/* RESET ALL including resetting GUC defaults to original values */
-	KIWI_FE_RESET_ALL_AND_RESET_GUC_DEFAULTS = 'g',
-	YB_KIWI_FE_YB_THROW_ERROR = 'x',
+	KIWI_FE_RESET_ALL_AND_RESET_GUC_DEFAULTS = YbConnMgr_ResetGucDefaults,
+	YB_KIWI_FE_YB_THROW_ERROR = YbConnMgr_ThrowError,
 } kiwi_fe_type_t;
 
 typedef enum {
@@ -40,9 +43,9 @@ typedef enum {
 	KIWI_FE_CLOSE_PORTAL = 'P',
 	/* YB */
 	/* Perform no-op on server, instructing server to return CloseComplete */
-	YB_KIWI_FE_CLOSE_ONLY_CLOSE_COMPLETE = 's',
+	YB_KIWI_FE_CLOSE_ONLY_CLOSE_COMPLETE = YbConnMgr_CloseNoop,
 	/* YB: Unconditionally drop prepared statement (LRU eviction) */
-	YB_KIWI_FE_CLOSE_FORCE = 'F',
+	YB_KIWI_FE_CLOSE_FORCE = YbConnMgr_CloseForce,
 } kiwi_fe_close_type_t;
 
 typedef enum {
@@ -78,15 +81,17 @@ typedef enum {
 	KIWI_BE_ROW_DESCRIPTION = 'T',
 	KIWI_BE_COMPRESSION = 'z',
 	/* YB */
-	YB_KIWI_BE_FATAL_FOR_LOGICAL_CONNECTION = 'F',
-	YB_OID_DETAILS = 'O',
+	YB_KIWI_BE_FATAL_FOR_LOGICAL_CONNECTION =
+		YbConnMgr_FatalForLogicalConnection,
+	YB_OID_DETAILS = YbConnMgr_OidDetails,
 	/* special ParameterStatus, do not forward to client */
-	YB_CONN_MGR_PARAMETER_STATUS = 'r',
-	YB_BE_CLOSE_COMPLETE_PREP_STMT_NAME = '5',
-	YB_BE_YB_PARSE_COMPLETE = '6',
-	YB_BE_SYNC_ACK = 'Y',
-	YB_BE_YB_QUERY_ACK = '8',
-	YB_KIWI_BE_OBJECT_DROPPED = '7',
+	YB_CONN_MGR_PARAMETER_STATUS = YbConnMgr_ParameterStatus,
+	YB_BE_CLOSE_COMPLETE_PREP_STMT_NAME =
+		YbConnMgr_CloseCompletePrepStmtName,
+	YB_BE_YB_PARSE_COMPLETE = YbConnMgr_ParseComplete,
+	YB_BE_SYNC_ACK = YbConnMgr_SyncAck,
+	YB_BE_YB_QUERY_ACK = YbConnMgr_QueryAck,
+	YB_KIWI_BE_OBJECT_DROPPED = YbConnMgr_ObjectDropped,
 } kiwi_be_type_t;
 
 struct kiwi_header {
