@@ -53,6 +53,7 @@ YbBitmapTableScan
 YbBitmapTableScanState
 YbBnlBatchEntry
 YbBnlSortClause
+YbBnlSortKey
 YbBnlSortedArrayState
 YbBound
 YbBucketTupleInfo

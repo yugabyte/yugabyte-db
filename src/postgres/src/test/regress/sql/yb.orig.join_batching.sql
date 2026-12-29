@@ -2129,9 +2129,9 @@ ANALYZE bnl_wo, bnl_wi;
 SET max_parallel_workers_per_gather = 0;
 SET yb_bnl_enable_hashing = off;
 SET work_mem = '4MB';
--- Inner and semi joins leave the 1000 NULL-key rows out of the sorted array's
--- batches: 3000 rows take 3 batches of 1024.  Outer and anti joins keep them
--- to return in the flush: 4000 rows take 4.
+-- The 1000 NULL-key rows take no place in the sorted array's batches, so the
+-- other 3000 rows take 3 batches of 1024.  Outer and anti joins still return
+-- the NULL-key rows.
 SELECT bnl_batches($q$/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
   SELECT count(*) FROM bnl_wo o JOIN bnl_wi i ON o.a = i.b$q$) AS inner_join,
   bnl_batches($q$/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
@@ -2164,7 +2164,52 @@ SELECT bnl_batches($q$/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 
 /*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
 SELECT count(o.pad) FROM bnl_wo o JOIN bnl_wi i ON o.a = i.b;
 RESET work_mem;
-RESET yb_bnl_enable_hashing;
-RESET max_parallel_workers_per_gather;
+SET yb_bnl_enable_hashing = off;
+-- NULL-key rows also end a batch once there are yb_bnl_batch_size of them, so a
+-- LIMIT does not read the 1000 of them.
+/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 8) */
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT i.b FROM bnl_wo o LEFT JOIN bnl_wi i ON o.a = i.b WHERE o.a IS NULL LIMIT 20;
 DROP TABLE bnl_wo, bnl_wi;
 DROP FUNCTION bnl_batches;
+
+-- The sorted array is ordered by every equality of the join, whichever comes
+-- first: c1 has one value, so ordering by it alone would send each inner row
+-- to the join filter with the whole batch.  bnl_removed() returns how many
+-- pairs of rows the join filter rejected.
+CREATE FUNCTION bnl_removed(q text) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE
+  plan json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) '
+          || q INTO plan;
+  RETURN coalesce((plan->0->'Plan'->'Plans'->0->>'Rows Removed by Join Filter')::int, 0);
+END $$;
+CREATE TABLE bnl_ko (k int PRIMARY KEY, c1 int, c2 bigint, c3 text);
+CREATE TABLE bnl_ki (k int PRIMARY KEY, c1 int, c2 int, c3 text);
+CREATE INDEX bnl_ki_idx ON bnl_ki (c1 ASC, c2 ASC);
+INSERT INTO bnl_ko SELECT g, 1, CASE WHEN g % 10 = 0 THEN NULL ELSE g END,
+                          'v' || (g % 3) FROM generate_series(1, 200) g;
+INSERT INTO bnl_ki SELECT g, 1, CASE WHEN g % 15 = 0 THEN NULL ELSE g END,
+                          'v' || (g % 2) FROM generate_series(1, 200) g;
+ANALYZE bnl_ko, bnl_ki;
+SELECT bnl_removed($q$/*+ Leading((o i)) YbBatchedNL(o i) IndexScan(i bnl_ki_idx) */
+  SELECT count(i.k) FROM bnl_ko o JOIN bnl_ki i ON o.c1 = i.c1 AND o.c2 = i.c2$q$) AS c1_first,
+  bnl_removed($q$/*+ Leading((o i)) YbBatchedNL(o i) IndexScan(i bnl_ki_idx) */
+  SELECT count(i.k) FROM bnl_ko o JOIN bnl_ki i ON i.c2 = o.c2 AND i.c1 = o.c1$q$) AS c2_first;
+/*+ Leading((o i)) YbBatchedNL(o i) IndexScan(i bnl_ki_idx) */
+SELECT count(*), count(i.k), sum(o.k) FROM bnl_ko o LEFT JOIN bnl_ki i
+  ON o.c1 = i.c1 AND i.c2 = o.c2 AND o.c3 = i.c3;
+/*+ Leading((o i)) HashJoin(o i) */
+SELECT count(*), count(i.k), sum(o.k) FROM bnl_ko o LEFT JOIN bnl_ki i
+  ON o.c1 = i.c1 AND i.c2 = o.c2 AND o.c3 = i.c3;
+/*+ Leading((o i)) YbBatchedNL(o i) IndexScan(i bnl_ki_idx) */
+SELECT count(*), sum(o.k) FROM bnl_ko o WHERE NOT EXISTS
+  (SELECT 1 FROM bnl_ki i WHERE o.c1 = i.c1 AND i.c2 = o.c2 AND i.c3 < o.c3);
+/*+ Leading((o i)) HashJoin(o i) */
+SELECT count(*), sum(o.k) FROM bnl_ko o WHERE NOT EXISTS
+  (SELECT 1 FROM bnl_ki i WHERE o.c1 = i.c1 AND i.c2 = o.c2 AND i.c3 < o.c3);
+DROP TABLE bnl_ko, bnl_ki;
+DROP FUNCTION bnl_removed;
+RESET yb_bnl_enable_hashing;
+RESET max_parallel_workers_per_gather;
