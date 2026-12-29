@@ -240,6 +240,18 @@ message GetConsistentChangesResponsePB {
   // Aborted subtransactions of the transactions whose BEGIN records the virtual WAL read for this
   // response, keyed by DocDB transaction id.
   map<string, CDCSDKAbortedSubtxnsPB> aborted_subtxns = 8;
+
+  // The virtual WAL's safe time after this response: every transaction committing below it is in
+  // this response or an earlier one, and the virtual WAL drops any record arriving later that
+  // commits below it.  It moves with every poll of the tablets, whether or not anything was
+  // written.  Set only with cdcsdk_update_restart_time_when_nothing_to_stream on, which the
+  // dropping depends on.
+  optional uint64 safe_time = 9;
+
+  // The virtual WAL couldn't read every tablet it had to, and the next request can get past that.
+  // The response has no records and says nothing about whether there are any. It has no safe_time
+  // either: the one from the last response that had one still holds.
+  optional bool retry = 10;
 }
 
 message CDCSDKAbortedSubtxnsPB {
@@ -265,6 +277,9 @@ message UpdateAndPersistLSNRequestPB {
   // and is returned in the response of this RPC.
   optional uint64 restart_lsn = 4;
   reserved 5; // ASH metadata is now passed in RequestHeader PB
+  // Persist the virtual WAL's safe time as the slot's restart time, if everything the session has
+  // shipped is acknowledged. The LSN fields above are not used, and the slot's LSNs don't change.
+  optional bool persist_safe_time = 6;
 }
 
 message UpdateAndPersistLSNResponsePB {

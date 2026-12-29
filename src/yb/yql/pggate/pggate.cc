@@ -2746,6 +2746,10 @@ Result<cdc::UpdateAndPersistLSNResponsePB> PgApiImpl::UpdateAndPersistLSN(
   return pg_client_.UpdateAndPersistLSN(stream_id, restart_lsn, confirmed_flush);
 }
 
+Status PgApiImpl::PersistVirtualWalSafeTime(const std::string& stream_id) {
+  return pg_client_.PersistVirtualWalSafeTime(stream_id);
+}
+
 Status PgApiImpl::NewDropReplicationSlot(const char* slot_name, PgStatement** handle) {
   return AddToCurrentPgMemctx(
       std::make_unique<PgDropReplicationSlot>(pg_session_, slot_name), handle);

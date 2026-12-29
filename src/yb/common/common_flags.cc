@@ -155,6 +155,14 @@ DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_replication_slot_transactional_ddl,
     kLocalPersisted, false, true,
     "When set, logical replication with transactional DDL support is enabled.");
 
+// Clients can check this over SQL, as the GUC of the same name, before relying on a call returning
+// everything committed before it.
+DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_replication_slot_query_api_safe_time,
+    kLocalVolatile, false, true,
+    "When set, a pg_logical_slot_get/peek_changes call that hits no limit returns every "
+    "transaction committed before the call started, and an idle get moves the slot's restart time "
+    "forward.");
+
 DEFINE_NON_RUNTIME_bool(TEST_hide_details_for_pg_regress, false,
     "For pg_regress tests, alter error messages that contain unstable items such as ybctid, oids, "
     "and catalog version numbers to hide such details or omit the message entirely.");

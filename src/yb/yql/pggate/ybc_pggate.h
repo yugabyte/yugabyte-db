@@ -1126,6 +1126,10 @@ YbcStatus YBCPgUpdateAndPersistLSN(
     const char* stream_id, YbcPgXLogRecPtr restart_lsn_hint, YbcPgXLogRecPtr confirmed_flush,
     YbcPgXLogRecPtr* restart_lsn);
 
+// Moves the slot's restart time to its virtual WAL's safe time, if everything shipped in this
+// session is acknowledged.
+YbcStatus YBCPgPersistVirtualWalSafeTime(const char* stream_id);
+
 // Get a new OID from the OID allocator of database db_oid.
 YbcStatus YBCGetNewObjectId(YbcPgOid db_oid, YbcPgOid* new_oid);
 

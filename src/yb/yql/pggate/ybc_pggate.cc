@@ -3264,6 +3264,8 @@ YbcStatus YBCPgGetCDCConsistentChanges(
       .aborted_subtxn_sets = nullptr,
       .aborted_subtxn_sets_count = 0,
       .response = nullptr,
+      .safe_time = resp->has_safe_time() ? resp->safe_time() : 0,
+      .retry = resp->retry(),
   };
   if (!publication_refresh_txn_id.empty()) {
     snprintf(
@@ -3332,6 +3334,10 @@ YbcStatus YBCPgUpdateAndPersistLSN(
 
   *DCHECK_NOTNULL(restart_lsn) = result->restart_lsn();
   return YBCStatusOK();
+}
+
+YbcStatus YBCPgPersistVirtualWalSafeTime(const char* stream_id) {
+  return ToYBCStatus(pgapi->PersistVirtualWalSafeTime(std::string(stream_id)));
 }
 
 YbcStatus YBCLocalTablets(YbcPgLocalTabletsDescriptor** tablets, size_t* count) {

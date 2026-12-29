@@ -156,6 +156,13 @@ extern bool yb_enable_replication_slot_consumption;
 extern bool yb_enable_replication_slot_query_api;
 
 /*
+ * Makes a pg_logical_slot_get/peek_changes call that hits no limit return every
+ * transaction committed before the call started, and an idle get move the
+ * slot's restart time forward.
+ */
+extern bool yb_enable_replication_slot_query_api_safe_time;
+
+/*
  * GUC variable that enables ALTER TABLE rewrite operations.
  */
 extern bool yb_enable_alter_table_rewrite;

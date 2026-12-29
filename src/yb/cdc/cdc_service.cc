@@ -5914,6 +5914,7 @@ void CDCServiceImpl::GetConsistentChanges(
       RPC_STATUS_RETURN_ERROR(s, resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
     } else {
       YB_LOG_EVERY_N_SECS(WARNING, 300) << msg;
+      resp->set_retry(true);
     }
   }
 
@@ -6044,12 +6045,12 @@ void CDCServiceImpl::UpdateAndPersistLSN(
       resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
 
   RPC_CHECK_AND_RETURN_ERROR(
-      req->has_restart_lsn(),
+      req->persist_safe_time() || req->has_restart_lsn(),
       STATUS(InvalidArgument, "Restart LSN is required for UpdateAndPersistLSN RPC"),
       resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
 
   RPC_CHECK_AND_RETURN_ERROR(
-      req->has_confirmed_flush_lsn(),
+      req->persist_safe_time() || req->has_confirmed_flush_lsn(),
       STATUS(InvalidArgument, "Confirmed Flush LSN is required for UpdateAndPersistLSN RPC"),
       resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
 
@@ -6067,6 +6068,15 @@ void CDCServiceImpl::UpdateAndPersistLSN(
   }
 
   auto stream_id = RPC_VERIFY_STRING_TO_STREAM_ID(req->stream_id());
+  if (req->persist_safe_time()) {
+    auto s = virtual_wal->PersistSafeTimeAsRestartTime();
+    RPC_CHECK_AND_RETURN_ERROR(
+        s.ok(), s.CloneAndPrepend(Format("Could not persist safe time for $0", stream_id)),
+        resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
+    context.RespondSuccess();
+    return;
+  }
+
   auto confirmed_flush_lsn = req->confirmed_flush_lsn();
   auto restart_lsn = req->restart_lsn();
   auto res = virtual_wal->UpdateAndPersistLSNInternal(confirmed_flush_lsn, restart_lsn);

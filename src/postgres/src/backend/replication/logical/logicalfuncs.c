@@ -37,8 +37,10 @@
 #include "utils/resowner.h"
 
 /* YB includes */
+#include "commands/yb_cmds.h"
 #include "pg_yb_utils.h"
 #include "replication/yb_virtual_wal_client.h"
+#include "utils/wait_event.h"
 
 /* Private data for writing out data */
 typedef struct DecodingOutputState
@@ -48,6 +50,9 @@ typedef struct DecodingOutputState
 	bool		binary_output;
 	int64		returned_rows;
 } DecodingOutputState;
+
+/* YB declarations */
+static bool yb_read_everything_before(uint64 hybrid_time);
 
 /*
  * Prepare for an output plugin write.
@@ -133,6 +138,8 @@ pg_logical_slot_get_changes_guts(FunctionCallInfo fcinfo, bool confirm, bool bin
 	DecodingOutputState *p;
 
 	int			yb_num_consecutive_empty_records = 0;
+	uint64		yb_read_until_ht = 0;
+	bool		yb_read_all = false;
 
 	CheckSlotPermissions();
 
@@ -214,8 +221,8 @@ pg_logical_slot_get_changes_guts(FunctionCallInfo fcinfo, bool confirm, bool bin
 	 * Compute the current end-of-wal.
 	 *
 	 * YB: Not applicable in YB as the read loop terminates when
-	 * YBCReadRecord returns NULL for 3 consecutive retries or
-	 * upto_lsn/upto_nchanges limits are hit.
+	 * yb_read_everything_before says so or upto_lsn/upto_nchanges limits are
+	 * hit.
 	 */
 	if (!IsYugaByteEnabled())
 	{
@@ -280,6 +287,10 @@ pg_logical_slot_get_changes_guts(FunctionCallInfo fcinfo, bool confirm, bool bin
 		{
 			YBCValidateBoundPublication(ctx->options.yb_publication_names);
 			YBCInitVirtualWal(ctx->options.yb_publication_names);
+			yb_read_until_ht = YBCGetCurrentHybridTimeLsn();
+			if (XLogRecPtrIsValid(upto_lsn) &&
+				MyReplicationSlot->yb_lsn_type == CRS_HYBRID_TIME)
+				yb_read_until_ht = Min(yb_read_until_ht, upto_lsn);
 		}
 
 		/* Decode until we run out of records */
@@ -330,13 +341,21 @@ pg_logical_slot_get_changes_guts(FunctionCallInfo fcinfo, bool confirm, bool bin
 				{
 					yb_num_consecutive_empty_records++;
 
-					/*
-					 * The virtual WAL can return an empty response even when we
-					 * have data to send. To account for that, we retry the
-					 * GetConsistentChanges API 3 times.
-					 */
-					if (yb_num_consecutive_empty_records >= 3)
+					if (yb_enable_replication_slot_query_api_safe_time)
+					{
+						yb_read_all = yb_read_everything_before(yb_read_until_ht);
+						if (yb_read_all)
+							break;
+					}
+					else if (yb_num_consecutive_empty_records >= 3)
+					{
+						/*
+						 * The virtual WAL can return an empty response even when
+						 * we have data to send. To account for that, we retry the
+						 * GetConsistentChanges API 3 times.
+						 */
 						break;
+					}
 				}
 				else
 					yb_num_consecutive_empty_records = 0;
@@ -379,6 +398,8 @@ pg_logical_slot_get_changes_guts(FunctionCallInfo fcinfo, bool confirm, bool bin
 			 */
 			if (!IsYugaByteEnabled())
 				ReplicationSlotMarkDirty();
+			else if (yb_read_all)
+				YBCPersistVirtualWalSafeTime(MyReplicationSlot->data.yb_stream_id);
 		}
 
 		/* free context, call shutdown callback */
@@ -468,4 +489,39 @@ pg_logical_emit_message_text(PG_FUNCTION_ARGS)
 {
 	/* bytea and text are compatible */
 	return pg_logical_emit_message_bytea(fcinfo);
+}
+
+/*
+ * Whether every transaction committed up to the given hybrid time has been
+ * read, called when the virtual WAL has returned an empty response.  Sleeps
+ * before returning false: the virtual WAL client doesn't sleep between fetches
+ * inside a transaction.
+ *
+ * An empty response alone says nothing.  A virtual WAL session starts at the
+ * slot's restart time and returns empty responses until it has polled every
+ * tablet, and while it catches up.  One that asks for a retry may come before
+ * the session's first safe time.
+ */
+static bool
+yb_read_everything_before(uint64 hybrid_time)
+{
+	if (!YBCVirtualWalMustRetry())
+	{
+		uint64		safe_time = YBCGetVirtualWalSafeTime();
+
+		if (safe_time == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("cannot tell whether all logical slot changes have been read"),
+					 errhint("Set the tserver flag cdcsdk_update_restart_time_when_nothing_to_stream to true.")));
+
+		/* A transaction can still commit exactly at the safe time. */
+		if (safe_time > hybrid_time)
+			return true;
+	}
+
+	pgstat_report_wait_start(WAIT_EVENT_YB_IDLE_SLEEP);
+	pg_usleep(1000L * yb_walsender_poll_sleep_duration_empty_ms);
+	pgstat_report_wait_end();
+	return false;
 }

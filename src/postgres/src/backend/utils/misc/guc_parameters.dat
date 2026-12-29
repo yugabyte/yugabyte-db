@@ -4553,6 +4553,13 @@
   boot_val => 'false',
 },
 
+{ name => 'yb_enable_replication_slot_query_api_safe_time', type => 'bool', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Autoflag to make the logical replication query API return everything committed before the call. Not to be touched by users.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_enable_replication_slot_query_api_safe_time',
+  boot_val => 'true',
+},
+
 { name => 'yb_enable_replication_slot_transactional_ddl', type => 'bool', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
   short_desc => 'Autoflag to enable support for logical replication with transactional DDL. Not to be touched by users.',
   flags => 'GUC_NOT_IN_SAMPLE',

@@ -1039,6 +1039,12 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
     LOG_WITH_PREFIX(WARNING) << "Could not update restart time for stream id: " << stream_id_
                  << ", because: " << s.ToString();
   }
+
+  if (FLAGS_cdcsdk_update_restart_time_when_nothing_to_stream &&
+      virtual_wal_safe_time_.is_valid()) {
+    resp->set_safe_time(virtual_wal_safe_time_.ToUint64());
+  }
+
   std::ostringstream oss;
   if (resp->cdc_sdk_proto_records_size() == 0) {
     oss.clear();
@@ -1475,13 +1481,18 @@ Status CDCSDKVirtualWAL::UpdateRestartTimeIfRequired() {
 
   last_restart_lsn_read_time_ = current_time;
 
-  if (last_received_restart_lsn >= last_seen_lsn_) {
-    RETURN_NOT_OK(UpdateAndPersistLSNInternal(
-        last_received_confirmed_flush_lsn_, last_received_restart_lsn,
-        true /* use_vwal_safe_time */));
+  return PersistSafeTimeAsRestartTime();
+}
+
+Status CDCSDKVirtualWAL::PersistSafeTimeAsRestartTime() {
+  if (!FLAGS_cdcsdk_update_restart_time_when_nothing_to_stream ||
+      last_received_restart_lsn < last_seen_lsn_) {
+    return Status::OK();
   }
 
-  return Status::OK();
+  return ResultToStatus(UpdateAndPersistLSNInternal(
+      last_received_confirmed_flush_lsn_, last_received_restart_lsn,
+      true /* use_vwal_safe_time */));
 }
 
 Result<uint64_t> CDCSDKVirtualWAL::GetRecordLSN(
