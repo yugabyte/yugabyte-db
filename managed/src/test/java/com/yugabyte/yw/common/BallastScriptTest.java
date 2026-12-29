@@ -61,7 +61,16 @@ public class BallastScriptTest {
   }
 
   private void stubFallocate(String body) throws IOException {
-    Path stub = stubs.resolve("fallocate");
+    stub("fallocate", body);
+  }
+
+  /** Allocates the given size for real and then fails, like a disk that fills up midway. */
+  private void stubFallocateFailingAfter(long bytes) throws IOException {
+    stubFallocate("PATH=${PATH#*:} fallocate -l " + bytes + " \"$3\"; echo no space >&2; exit 1");
+  }
+
+  private void stub(String command, String body) throws IOException {
+    Path stub = stubs.resolve(command);
     Files.writeString(stub, "#!/bin/bash\n" + body + "\n");
     assertTrue(stub.toFile().setExecutable(true));
   }
@@ -164,12 +173,49 @@ public class BallastScriptTest {
   @Test
   public void testFailedAllocationGivesTheSpaceBack() throws Exception {
     assertEquals(0, run("ensure", disk0 + "=" + 2 * MIB).code);
-    stubFallocate("truncate -s " + 3 * MIB + " \"$3\"; exit 1");
+    long before = allocated(ballast(disk0));
+    stubFallocateFailingAfter(3 * MIB);
 
     assertEquals(1, run("ensure", disk0 + "=" + 4 * MIB, disk1 + "=" + 4 * MIB).code);
 
     assertBallast(disk0, 2 * MIB);
+    assertEquals(before, allocated(ballast(disk0)));
     assertFalse(Files.exists(ballast(disk1)));
+  }
+
+  @Test
+  public void testFailedFillOfSparseFileGivesTheSpaceBack() throws Exception {
+    createSparse(ballast(disk0), 4 * MIB);
+    // Shrunk to the target first, which leaves a sparse file of the right size.
+    createSparse(ballast(disk1), 6 * MIB);
+    stubFallocateFailingAfter(3 * MIB);
+
+    assertEquals(1, run("ensure", disk0 + "=" + 4 * MIB, disk1 + "=" + 4 * MIB).code);
+
+    assertFalse(Files.exists(ballast(disk0)));
+    assertFalse(Files.exists(ballast(disk1)));
+  }
+
+  @Test
+  public void testFailedUndoIsReported() throws Exception {
+    stubFallocateFailingAfter(3 * MIB);
+    stub("rm", "echo read-only >&2; exit 1");
+
+    Result result = run("ensure", disk0 + "=" + 4 * MIB);
+
+    assertEquals(1, result.code);
+    assertTrue(result.output, result.output.contains("no space"));
+    assertTrue(result.output, result.output.contains("cannot undo: read-only"));
+  }
+
+  @Test
+  public void testShrinkOfSparseFileIsReportedAsShrunk() throws Exception {
+    createSparse(ballast(disk0), 6 * MIB);
+
+    Result result = run("ensure", disk0 + "=" + 4 * MIB);
+
+    assertEquals("OK " + disk0 + " shrunk " + 4 * MIB, result.output);
+    assertBallast(disk0, 4 * MIB);
   }
 
   @Test

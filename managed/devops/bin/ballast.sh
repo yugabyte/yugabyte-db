@@ -10,9 +10,12 @@
 #
 #   ballast.sh ensure <mount>=<size_bytes>...
 #       Makes the ballast file on each data disk exactly that size, fully allocated. A file that
-#       already is gets left alone, so a rerun only works on the disks that still need it. Every
+#       already is gets left alone, so a rerun only works on the disks that still need it. Prints
+#       "OK <mount> created|grown|shrunk|unchanged <size_bytes>" for each disk that has it. Every
 #       disk is tried; the exit code is 1 if any of them failed.
 
+# No -e: a failure on one disk must not stop the others, and bash ignores -e in a function called
+# with || anyway. Every command that can fail has to be checked.
 set -uo pipefail
 umask 077
 
@@ -54,7 +57,7 @@ print_disks() {
 ensure_ballast() {
   local mount=$1 target=$2
   local file="$mount/$BALLAST_FILE"
-  local size=0 allocated=0 available existed=false action=unchanged error
+  local size=0 allocated=0 available existed=false action=unchanged error undo undo_error
 
   [[ -d "$mount" ]] || { fail "$mount" "not a directory"; return 1; }
   if [[ -e "$file" || -L "$file" ]]; then
@@ -85,16 +88,24 @@ ensure_ballast() {
       return 1
     fi
     if ! error=$(fallocate -l "$target" "$file" 2>&1); then
-      # Give back what was allocated before the failure, or the disk could be left full.
-      if [[ "$existed" == true ]]; then
-        truncate -s "$size" "$file"
+      # fallocate keeps what it allocated before failing, which could leave the disk full.
+      # Truncating only frees what is past the old size, so a file that had holes before it is
+      # removed instead: it wasn't a working ballast.
+      if [[ "$existed" == true ]] && ((allocated >= size)); then
+        undo=(truncate -s "$size" "$file")
       else
-        rm -f "$file"
+        undo=(rm -f "$file")
       fi
+      undo_error=$("${undo[@]}" 2>&1) \
+        || error+="; $file may still hold the space, cannot undo: $undo_error"
       fail "$mount" "cannot allocate the ballast: $error"
       return 1
     fi
-    if [[ "$existed" == true ]]; then action=grown; else action=created; fi
+    if [[ "$existed" == false ]]; then
+      action=created
+    elif [[ "$action" == unchanged ]]; then
+      action=grown
+    fi
   fi
 
   error=$(chmod 600 "$file" 2>&1) || { fail "$mount" "$error"; return 1; }
