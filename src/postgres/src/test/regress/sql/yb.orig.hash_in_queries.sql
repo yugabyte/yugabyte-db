@@ -382,3 +382,42 @@ set yb_fetch_row_limit = 37;
 :H :Q
 reset yb_fetch_row_limit;
 DROP TABLE test_hash_in_chunks;
+
+-- GHI #41701
+-- DISTINCT on a prefix that includes range columns, with an IN list on the hash
+-- columns and no other condition. The error needs two listed keys in one tablet,
+-- so the indexes have one tablet. Both settings must return the same rows.
+CREATE TABLE test_distinct_hash_in (h1 int, h2 int, r1 int, r2 int, r3 int);
+CREATE INDEX test_distinct_hash_in_h1 ON test_distinct_hash_in (h1 HASH, r1 ASC, r2 DESC, r3 ASC) SPLIT INTO 1 TABLETS;
+CREATE INDEX test_distinct_hash_in_h1_h2 ON test_distinct_hash_in ((h1, h2) HASH, r1 ASC) SPLIT INTO 1 TABLETS;
+INSERT INTO test_distinct_hash_in SELECT i % 4, i % 3, (i / 4) % 2, i % 5, i % 7 FROM generate_series(1, 840) i;
+CREATE TABLE test_distinct_hash_in_outer (k int);
+INSERT INTO test_distinct_hash_in_outer VALUES (1), (2), (9);
+\set H1 '/*+ IndexOnlyScan(test_distinct_hash_in test_distinct_hash_in_h1) */'
+\set H2 '/*+ IndexOnlyScan(test_distinct_hash_in test_distinct_hash_in_h1_h2) */'
+\set BNL '/*+ Leading((o i)) YbBatchedNL(o i) IndexOnlyScan(i test_distinct_hash_in_h1) */'
+\set Q1 'SELECT DISTINCT h1, r1 FROM test_distinct_hash_in WHERE h1 IN (1, 2, 3) ORDER BY h1, r1;'
+\set Q2 'SELECT count(*), sum(h1 * 1000 + r1 * 100 + r2 * 10 + r3) FROM (SELECT DISTINCT h1, r1, r2, r3 FROM test_distinct_hash_in WHERE h1 IN (1, 2, 3)) s;'
+\set Q3 'SELECT DISTINCT h1, h2, r1 FROM test_distinct_hash_in WHERE h1 IN (1, 2) AND h2 IN (0, 1) ORDER BY h1, h2, r1;'
+\set Q4 'SELECT DISTINCT o.k, i.h1, i.r1 FROM test_distinct_hash_in_outer o LEFT JOIN test_distinct_hash_in i ON o.k = i.h1 ORDER BY o.k, i.r1;'
+:H1 EXPLAIN (COSTS OFF) :Q1
+:H1 EXPLAIN (COSTS OFF) :Q2
+:H2 EXPLAIN (COSTS OFF) :Q3
+:BNL EXPLAIN (COSTS OFF) :Q4
+set yb_push_hash_column_lists_to_docdb = false;
+:H1 :Q1
+:H1 :Q2
+:H2 :Q3
+:BNL :Q4
+set yb_push_hash_column_lists_to_docdb = true;
+:H1 :Q1
+:H1 :Q2
+:H2 :Q3
+:BNL :Q4
+-- Later pages resume from a row key instead of the lower bound.
+set yb_fetch_row_limit = 2;
+:H1 :Q1
+:H1 :Q2
+reset yb_fetch_row_limit;
+DROP TABLE test_distinct_hash_in_outer;
+DROP TABLE test_distinct_hash_in;

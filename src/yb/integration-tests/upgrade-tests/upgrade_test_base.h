@@ -136,6 +136,6 @@ static constexpr auto kBuild_2025_1_1_0 = "2025.1.1.0";
 static constexpr auto kBuild_2025_2_9_0 = "2025.2.9.0";
 static constexpr auto kBuild_2026_1_2_0 = "2026.1.2.0";
 static constexpr auto kBuild_2026_1_4_0 = "2026.1.4.0";
-static constexpr auto kBuild_2_31_0_1900 = "2.31.0.1900";
+static constexpr auto kBuild_2_33_0_0 = "2.33.0.0";
 
 }  // namespace yb

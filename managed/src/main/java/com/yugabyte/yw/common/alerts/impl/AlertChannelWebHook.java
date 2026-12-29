@@ -53,7 +53,7 @@ public class AlertChannelWebHook extends AlertChannelWebBase {
     JsonNode body = Json.parse(text);
 
     try {
-      log.debug("Sending WebHook alert notification {} to {}", body, params.getWebhookUrl());
+      log.debug("Sending WebHook alert notification {} to channel {}", body, channel.getName());
 
       WSResponse response =
           sendRequest(WEBHOOK_WS_KEY, params.getWebhookUrl(), body, params.getHttpAuth());

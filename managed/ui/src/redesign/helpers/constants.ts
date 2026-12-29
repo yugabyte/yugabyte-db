@@ -60,6 +60,7 @@ export const RuntimeConfigKey = {
   ENABLE_PA_COLLECTOR: 'yb.ui.feature_flags.enable_pa_collector',
   ENABLE_PA_ONLINE_MODE: 'yb.ui.feature_flags.enable_pa_online_mode',
   UNIVERSE_OVERVIEW_REDESIGN: 'yb.ui.feature_flags.universe_overview_redesign',
+  PA_ADVANCED_METRICS: 'yb.pa.advanced_metrics.enabled',
   AWS_COOLDOWN_HOURS: 'yb.aws.disk_resize_cooldown_hours',
   BLOCK_K8_OPERATOR: 'yb.kubernetes.operator.block_api_operator_owned_resources',
   BATCH_ROLLING_UPGRADE_FEATURE_FLAG: 'yb.task.upgrade.batch_roll_enabled',
@@ -272,6 +273,6 @@ export const MONITORING_PATH = 'monitoring';
 
 export const PerfAdvisorModalIntention = {
   ENABLE_OR_DISABLE_PA_COLLECTOR: 'enableOrDisablePACollector',
-  ENABLE_ADVANCED_OBSERVABILITY_ONLY: 'enableAdvancedObservabilityOnly',
-  DISABLE_ADVANCED_OBSERVABILITY_ONLY: 'disableAdvancedObservabilityOnly'
+  // Change the mode, or the destination, of a universe that is already registered.
+  EDIT_PA_COLLECTOR: 'editPACollector'
 };

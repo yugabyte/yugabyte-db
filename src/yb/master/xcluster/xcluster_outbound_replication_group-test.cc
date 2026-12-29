@@ -385,10 +385,15 @@ class XClusterOutboundReplicationGroupMockedTest : public YBTest {
       .create_xcluster_streams_func =
           [this](const std::vector<TableId>& table_ids, const LeaderEpoch&,
                  bool /*automatic_ddl_mode*/, bool /*allow_hidden_table*/,
-                 bool /*is_wal_anchor*/) {
+                 bool create_wal_anchors) {
             auto create_context = std::make_unique<XClusterCreateStreamsContext>();
             for (const auto& table_id : table_ids) {
               create_context->streams_.emplace_back(CreateXClusterStream(table_id));
+            }
+            if (create_wal_anchors) {
+              for (const auto& table_id : table_ids) {
+                create_context->streams_.emplace_back(CreateXClusterStream(table_id));
+              }
             }
             return create_context;
           },

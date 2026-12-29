@@ -511,9 +511,18 @@ qlexpr::ScanBounds DocPgsqlScanSpec::CalculateBounds(
         single_hash = single_hash && (option.front() == option.back());
       }
     }
+    auto lower_range_components =
+        DoRangeComponents(qlexpr::BoundType::kLower, nullptr, &lower_trivial);
+    if (append_hashed_component && !range_bounds()) {
+      // DoRangeComponents returns no unconstrained columns without a condition, which only
+      // encoded_hash_keys allows here. HybridScanChoices decodes a component of the lower bound for
+      // every column it covers, and prefix_length can make it cover any of the range columns.
+      lower_range_components.resize(
+          schema.num_range_key_columns(), KeyEntryValue(KeyEntryType::kLowest));
+    }
     lower_bound_encoder.
         Hash(hash_code, hashed_components).
-        Range(DoRangeComponents(qlexpr::BoundType::kLower, nullptr, &lower_trivial));
+        Range(lower_range_components);
 
     if (append_hashed_component) {
       hashed_components.clear();

@@ -38,7 +38,6 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.UUID;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
@@ -75,10 +74,9 @@ public class UniversePerfHandler {
       Universe universe) {
     UniverseDefinitionTaskParams.Cluster primaryCluster =
         universe.getUniverseDetails().getPrimaryCluster();
-    List<NodeDetails> liveNodes =
-        universe.getUniverseDetails().getNodesInCluster(primaryCluster.uuid).stream()
-            .filter(nodeDetails -> nodeDetails.state == NodeDetails.NodeState.Live)
-            .collect(Collectors.toList());
+    // Master-only nodes (Kubernetes master pods, dedicated masters) run no YSQL. Leaving them out
+    // here, not skipping them in the loop, keeps them out of the skew average too.
+    List<NodeDetails> liveNodes = universe.getLiveTServersInPrimaryCluster();
 
     final String query =
         "select jsonb_agg(t) from (select calls, query from pg_stat_statements) as t;";
