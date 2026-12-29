@@ -1,0 +1,232 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_snapshot s1_force_index s2_sleep s2_begin s2_truncate s1_indexscan s2_commit s1_explain s1_commit
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step s1_snapshot: SELECT k FROM anchor;
+k
+-
+1
+(1 row)
+
+step s1_force_index: SET LOCAL enable_seqscan = off;
+step s2_sleep: SELECT pg_sleep(1);
+pg_sleep
+--------
+        
+(1 row)
+
+step s2_begin: BEGIN;
+step s2_truncate: TRUNCATE t;
+step s1_indexscan: SELECT k, v FROM t WHERE v = 5; <waiting ...>
+step s2_commit: COMMIT;
+step s1_indexscan: <... completed>
+k|v
+-+-
+(0 rows)
+
+step s1_explain: EXPLAIN (COSTS OFF) SELECT k, v FROM t WHERE v = 5;
+QUERY PLAN                   
+-----------------------------
+Index Scan using t_v_key on t
+  Index Cond: (v = 5)        
+(2 rows)
+
+step s1_commit: COMMIT;
+
+starting permutation: s1_begin s1_snapshot s2_sleep s2_truncate s1_seqscan s1_force_index s1_explain s1_indexscan s1_commit s1_indexscan
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step s1_snapshot: SELECT k FROM anchor;
+k
+-
+1
+(1 row)
+
+step s2_sleep: SELECT pg_sleep(1);
+pg_sleep
+--------
+        
+(1 row)
+
+step s2_truncate: TRUNCATE t;
+step s1_seqscan: SET LOCAL enable_indexscan = off; SELECT k, v FROM t WHERE v = 5; RESET enable_indexscan;
+k|v
+-+-
+(0 rows)
+
+step s1_force_index: SET LOCAL enable_seqscan = off;
+step s1_explain: EXPLAIN (COSTS OFF) SELECT k, v FROM t WHERE v = 5;
+QUERY PLAN                   
+-----------------------------
+Index Scan using t_v_key on t
+  Index Cond: (v = 5)        
+(2 rows)
+
+step s1_indexscan: SELECT k, v FROM t WHERE v = 5;
+k|v
+-+-
+(0 rows)
+
+step s1_commit: COMMIT;
+step s1_indexscan: SELECT k, v FROM t WHERE v = 5;
+k|v
+-+-
+(0 rows)
+
+
+starting permutation: s1_begin s1_snapshot s2_sleep s2_begin s2_truncate s2_insert s2_commit s1_seqscan s1_force_index s1_explain s1_indexscan s1_commit s1_indexscan
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step s1_snapshot: SELECT k FROM anchor;
+k
+-
+1
+(1 row)
+
+step s2_sleep: SELECT pg_sleep(1);
+pg_sleep
+--------
+        
+(1 row)
+
+step s2_begin: BEGIN;
+step s2_truncate: TRUNCATE t;
+step s2_insert: INSERT INTO t VALUES (5, 5, 5);
+step s2_commit: COMMIT;
+step s1_seqscan: SET LOCAL enable_indexscan = off; SELECT k, v FROM t WHERE v = 5; RESET enable_indexscan;
+k|v
+-+-
+(0 rows)
+
+step s1_force_index: SET LOCAL enable_seqscan = off;
+step s1_explain: EXPLAIN (COSTS OFF) SELECT k, v FROM t WHERE v = 5;
+QUERY PLAN                   
+-----------------------------
+Index Scan using t_v_key on t
+  Index Cond: (v = 5)        
+(2 rows)
+
+step s1_indexscan: SELECT k, v FROM t WHERE v = 5;
+k|v
+-+-
+(0 rows)
+
+step s1_commit: COMMIT;
+step s1_indexscan: SELECT k, v FROM t WHERE v = 5;
+k|v
+-+-
+5|5
+(1 row)
+
+
+starting permutation: s1_begin s1_snapshot s2_sleep s2_alter_type s1_seqscan s1_force_index s1_explain s1_indexscan s1_commit s1_indexscan
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step s1_snapshot: SELECT k FROM anchor;
+k
+-
+1
+(1 row)
+
+step s2_sleep: SELECT pg_sleep(1);
+pg_sleep
+--------
+        
+(1 row)
+
+step s2_alter_type: ALTER TABLE t ALTER COLUMN w TYPE BIGINT;
+step s1_seqscan: SET LOCAL enable_indexscan = off; SELECT k, v FROM t WHERE v = 5; RESET enable_indexscan;
+k|v
+-+-
+(0 rows)
+
+step s1_force_index: SET LOCAL enable_seqscan = off;
+step s1_explain: EXPLAIN (COSTS OFF) SELECT k, v FROM t WHERE v = 5;
+QUERY PLAN                   
+-----------------------------
+Index Scan using t_v_key on t
+  Index Cond: (v = 5)        
+(2 rows)
+
+step s1_indexscan: SELECT k, v FROM t WHERE v = 5;
+k|v
+-+-
+(0 rows)
+
+step s1_commit: COMMIT;
+step s1_indexscan: SELECT k, v FROM t WHERE v = 5;
+k|v
+-+-
+5|5
+(1 row)
+
+
+starting permutation: s1_begin s1_snapshot s2_sleep s2_add_pk s1_seqscan s1_force_index s1_explain s1_indexscan s1_commit s1_indexscan
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step s1_snapshot: SELECT k FROM anchor;
+k
+-
+1
+(1 row)
+
+step s2_sleep: SELECT pg_sleep(1);
+pg_sleep
+--------
+        
+(1 row)
+
+step s2_add_pk: ALTER TABLE t ADD PRIMARY KEY (k);
+step s1_seqscan: SET LOCAL enable_indexscan = off; SELECT k, v FROM t WHERE v = 5; RESET enable_indexscan;
+k|v
+-+-
+(0 rows)
+
+step s1_force_index: SET LOCAL enable_seqscan = off;
+step s1_explain: EXPLAIN (COSTS OFF) SELECT k, v FROM t WHERE v = 5;
+QUERY PLAN                   
+-----------------------------
+Index Scan using t_v_key on t
+  Index Cond: (v = 5)        
+(2 rows)
+
+step s1_indexscan: SELECT k, v FROM t WHERE v = 5;
+k|v
+-+-
+(0 rows)
+
+step s1_commit: COMMIT;
+step s1_indexscan: SELECT k, v FROM t WHERE v = 5;
+k|v
+-+-
+5|5
+(1 row)
+
+
+starting permutation: s2_begin s2_truncate s2_insert s1_begin s1_snapshot s2_sleep s2_create_idx s2_commit s1_force_index s1_indexscan_too_old s1_commit
+step s2_begin: BEGIN;
+step s2_truncate: TRUNCATE t;
+step s2_insert: INSERT INTO t VALUES (5, 5, 5);
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step s1_snapshot: SELECT k FROM anchor;
+k
+-
+1
+(1 row)
+
+step s2_sleep: SELECT pg_sleep(1);
+pg_sleep
+--------
+        
+(1 row)
+
+step s2_create_idx: CREATE INDEX NONCONCURRENTLY t_w_idx ON t (w);
+step s2_commit: COMMIT;
+step s1_force_index: SET LOCAL enable_seqscan = off;
+s1: NOTICE:  snapshot too old
+step s1_indexscan_too_old: 
+  DO $$
+  BEGIN
+    PERFORM k FROM t WHERE w = 5;
+    RAISE NOTICE 'index scan succeeded, found: %', FOUND;
+  EXCEPTION WHEN SQLSTATE '72000' THEN
+    RAISE NOTICE 'snapshot too old';
+  END $$;
+
+step s1_commit: COMMIT;

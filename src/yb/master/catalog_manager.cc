@@ -4888,7 +4888,8 @@ Result<bool> VectorIndexStoresPayload(
 // not final yet, and which build path finalizes it. Vector indexes are not covered by the read
 // guard.
 void SetInitialIndexBirthTimeState(
-    const CreateTableRequestPB& req, bool index_backfill_enabled, IndexInfoPB* index_info) {
+    const CreateTableRequestPB& req, const TableInfo& indexed_table, bool index_backfill_enabled,
+    IndexInfoPB* index_info) {
   if (!FLAGS_enable_ysql_index_birth_time_state || index_info->has_vector_idx_options()) {
     return;
   }
@@ -4902,6 +4903,11 @@ void SetInitialIndexBirthTimeState(
     // runs for tables with DDL transaction verification, so without it the index stays FINAL.
     index_info->set_birth_time_state(IndexInfoPB::BIRTH_TIME_PENDING_DDL_COMMIT);
     index_info->set_birth_time_pending_txn_id(req.transaction().transaction_id());
+    auto l = indexed_table.LockForRead();
+    if (l->is_being_created_by_ysql_ddl_txn() &&
+        l->pb_transaction_id() == req.transaction().transaction_id()) {
+      index_info->set_birth_time_check_start(req.transaction().start_hybrid_time());
+    }
   }
 }
 
@@ -5220,7 +5226,7 @@ Status CatalogManager::CreateTable(const CreateTableRequestPB* orig_req,
   }
 
   if (req.has_index_info() && is_pg_table) {
-    SetInitialIndexBirthTimeState(req, index_backfill_enabled, &index_info);
+    SetInitialIndexBirthTimeState(req, *indexed_table.info, index_backfill_enabled, &index_info);
   }
 
   if ((req.has_index_info() || req.has_indexed_table_id()) &&

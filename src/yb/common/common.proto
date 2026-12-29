@@ -381,6 +381,14 @@ message IndexInfoPB {
   // older than the birth time of the index.
   optional bytes birth_time_pending_txn_id = 41;
 
+  // Set if the transaction that created the index also created the storage of the indexed table
+  // (CREATE TABLE, or a rewrite such as TRUNCATE): the start time of that transaction. An older
+  // snapshot finds no rows in the table either, so the index is complete for it, and the docdb read
+  // guard does not reject its reads, whatever birth_time and birth_time_state are. Later snapshots
+  // are still checked: the transaction can write rows straight to the regular db, so a snapshot
+  // taken while it runs can see rows of the table that are missing from the index.
+  optional fixed64 birth_time_check_start = 42;
+
   // When backfill fails, the status it failed with. Unlike backfill_error_message, this
   // preserves error codes such as the PostgreSQL error code.
   optional AppStatusPB backfill_status = 38;

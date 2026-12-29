@@ -945,7 +945,11 @@ Result<ReadQuery::ReadRestartInfo> ReadQuery::DoReadImpl() {
                 << table_info->schema().table_properties().retain_delete_markers()
                 << " birth_time_state=" << IndexInfoPB::BirthTimeState_Name(birth_time_state)
                 << " read_time=" << read_time_.read;
-        if (birth_time && read_time_.read < birth_time &&
+        // The index was created together with the storage of its table, and this snapshot is older
+        // than both: it sees neither's rows (see IndexInfoPB.birth_time_check_start).
+        const auto check_start = table_info->index_info->birth_time_check_start();
+        const auto precedes_table = check_start && read_time_.read < check_start;
+        if (birth_time && !precedes_table && read_time_.read < birth_time &&
             !(table_info->index_info->is_vector_index() &&
               VERIFY_RESULT(IsXClusterAutomaticModeTarget(server_, table_info->table_id)))) {
           return STATUS(
@@ -971,7 +975,7 @@ Result<ReadQuery::ReadRestartInfo> ReadQuery::DoReadImpl() {
             !table_info->index_info->birth_time_pending_txn_id().empty() &&
             req_->transaction().transaction_id() ==
                 table_info->index_info->birth_time_pending_txn_id();
-        if (!birth_time && !read_by_creating_txn &&
+        if (!birth_time && !precedes_table && !read_by_creating_txn &&
             (birth_time_state != IndexInfoPB::BIRTH_TIME_FINAL || retain_delete_markers)) {
           return STATUS_FORMAT(
               LeaderNotReadyToServe,
