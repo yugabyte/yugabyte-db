@@ -53,6 +53,8 @@
 #include "yb/util/metrics.h"
 #include "yb/util/status_log.h"
 
+#include "yb/vector_index/hnsw_options.h"
+
 #include "yb/yql/pgwrapper/pg_test_utils.h"
 
 METRIC_DECLARE_event_stats(vector_index_partitions_queried);
@@ -355,17 +357,9 @@ FloatVector PgVectorIndexTestBase::RandomVector() {
   return result;
 }
 
-unum::usearch::metric_kind_t PgVectorIndexTestBase::UsearchMetricKind() const {
-  using vector_index::DistanceKind;
-  switch (distance_kind_) {
-    case DistanceKind::kL2Squared:
-      return unum::usearch::metric_kind_t::l2sq_k;
-    case DistanceKind::kInnerProduct:
-      return unum::usearch::metric_kind_t::ip_k;
-    case DistanceKind::kCosine:
-      return unum::usearch::metric_kind_t::cos_k;
-  }
-  FATAL_INVALID_ENUM_VALUE(DistanceKind, distance_kind_);
+unum::usearch::metric_punned_t PgVectorIndexTestBase::CreateMetric() const {
+  return vector_index::HNSWOptions{.dimensions = dimensions_, .distance_kind = distance_kind_}
+      .CreateMetric<FloatVector>();
 }
 
 Status PgVectorIndexTestBase::RunSstDump(
@@ -580,6 +574,17 @@ Result<bool> PgVectorIndexTestBase::HasVectorDeletion() {
       cluster_.get(), "test", ListPeersFilter::kLeaders));
   SCHECK_EQ(peers.size(), 1U, IllegalState, "Expected one tablet");
   return VERIFY_RESULT(peers.front()->shared_tablet())->vector_indexes().has_vector_deletion();
+}
+
+Status PgVectorIndexTestBase::CompactVectorIndexes() {
+  for (const auto& peer : ListTabletPeersWithVectorIndexes(cluster_.get())) {
+    auto tablet = VERIFY_RESULT(peer->shared_tablet());
+    for (const auto& vector_index : *tablet->vector_indexes().List()) {
+      RETURN_NOT_OK(vector_index->Compact());
+      RETURN_NOT_OK(vector_index->WaitForCompaction());
+    }
+  }
+  return Status::OK();
 }
 
 Status PgVectorIndexTestBase::RestartAndWaitTransactionsLoaded() {
@@ -908,12 +913,14 @@ bool TestKVFormatter::Entry::LessByHtAndYbctid(const Entry& a, const Entry& b) {
 
 Result<std::string> PgVectorIndexSingleServerDumpTestBase::DumpSingleTabletReverseMapping(
     const std::string& table_name) {
+  const auto table_id = VERIFY_RESULT(yb::FindTableId(cluster_.get(), table_name));
+  // Wait before flushing: after a restart, WAL operations not known to be committed are applied
+  // only once there is a leader.
+  auto table_peers = VERIFY_RESULT(ListTableActiveTabletLeadersPeers(
+      cluster_.get(), table_id, 30s * kTimeMultiplier));
+  SCHECK(!table_peers.empty(), IllegalState, "Expected at least one active tablet leader");
   RETURN_NOT_OK(WaitNoBackgroundInserts(WaitForIntents::kFalse, 30s * kTimeMultiplier));
   RETURN_NOT_OK(cluster_->FlushTablets());
-
-  const auto table_id = VERIFY_RESULT(yb::FindTableId(cluster_.get(), table_name));
-  auto table_peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
-  SCHECK(!table_peers.empty(), IllegalState, "Expected at least one active tablet leader");
 
   TestKVFormatter formatter;
   for (const auto& peer : table_peers) {
@@ -930,7 +937,8 @@ Result<std::string> PgVectorIndexSingleServerDumpTestBase::DumpSingleTabletRever
 
 Status PgVectorIndexSingleServerDumpTestBase::CompactTabletForTable(const std::string& table_name) {
   const auto table_id = VERIFY_RESULT(yb::FindTableId(cluster_.get(), table_name));
-  auto table_peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
+  auto table_peers = VERIFY_RESULT(ListTableActiveTabletLeadersPeers(
+      cluster_.get(), table_id, 30s * kTimeMultiplier));
   SCHECK(!table_peers.empty(), IllegalState, "Expected at least one active tablet leader");
   RETURN_NOT_OK(WaitForAllIntentsApplied(cluster_.get(), 10s * kTimeMultiplier));
 

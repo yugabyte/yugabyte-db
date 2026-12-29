@@ -1,0 +1,6 @@
+# src/test/regress/yb_pg_analyze_schedule
+#
+####################################################################################################
+# This testsuite contains testcases ported from postgres ANALYZE regression tests.
+####################################################################################################
+test: maintain_every

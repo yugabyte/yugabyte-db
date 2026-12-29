@@ -21,13 +21,16 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.inject.Bindings.bind;
+import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 import static play.mvc.Http.Status.OK;
 import static play.test.Helpers.contentAsString;
 
@@ -35,6 +38,8 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.CustomWsClientFactory;
 import com.yugabyte.yw.common.CustomWsClientFactoryProvider;
@@ -50,14 +55,22 @@ import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.controllers.handlers.HashedTimestampColumnFinder;
 import com.yugabyte.yw.controllers.handlers.UniversePerfHandler;
 import com.yugabyte.yw.controllers.handlers.UnusedIndexFinder;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
@@ -500,6 +513,132 @@ public class UniversePerfControllerTest extends FakeDBApplication {
   }
 
   @Test
+  @Parameters({"kubernetes", "vmDedicated"})
+  public void testQueryDistributionSkipsMasterOnlyNodes(String layout) {
+    Universe u = universeWithMasterOnlyNodes(layout, 3);
+    mockQueryDistributionResponses(node -> shellResponses.get(0));
+
+    Result result =
+        universePerfController.getQueryDistributionSuggestions(
+            customer.getUuid(), u.getUniverseUUID());
+
+    assertEquals(OK, result.status());
+    JsonNode json = Json.parse(contentAsString(result));
+    assertEquals(tserverNames(u), detailNodes(json));
+    assertNull(json.get("description"));
+    assertNull(json.get("suggestion"));
+    verify(mockNodeUniverseManager, never())
+        .runYsqlCommand(
+            argThat(node -> !node.isTserver),
+            any(),
+            any(),
+            any(),
+            anyLong(),
+            anyBoolean(),
+            anyBoolean(),
+            anyBoolean());
+  }
+
+  @Test
+  @Parameters({"kubernetes", "vmDedicated"})
+  public void testQueryDistributionSkewCountsOnlyTservers(String layout) {
+    Universe u = universeWithMasterOnlyNodes(layout, 3);
+    String heavyNode = tserverNames(u).iterator().next();
+    mockQueryDistributionResponses(
+        node -> selectCallsResponse(node.nodeName.equals(heavyNode) ? 1000 : 300));
+
+    Result result =
+        universePerfController.getQueryDistributionSuggestions(
+            customer.getUuid(), u.getUniverseUUID());
+
+    assertEquals(OK, result.status());
+    JsonNode json = Json.parse(contentAsString(result));
+    // 1000 against the other two tservers' average of 300. Counting the three master-only nodes
+    // would make it 5 other nodes.
+    assertEquals(
+        "Node " + heavyNode + " processed 233.33% more queries than average of other 2 nodes.",
+        json.get("description").asText());
+    assertEquals(
+        "Redistribute queries to other nodes in the cluster", json.get("suggestion").asText());
+  }
+
+  @Test
+  public void testQueryDistributionNoSkewWithOneTserverAndMasterOnlyNodes() {
+    // RF1 Kubernetes universe: one master pod and one tserver pod.
+    Universe u = universeWithMasterOnlyNodes("kubernetes", 1);
+    mockQueryDistributionResponses(node -> selectCallsResponse(5000));
+
+    Result result =
+        universePerfController.getQueryDistributionSuggestions(
+            customer.getUuid(), u.getUniverseUUID());
+
+    assertEquals(OK, result.status());
+    JsonNode json = Json.parse(contentAsString(result));
+    assertEquals(tserverNames(u), detailNodes(json));
+    assertNull(json.get("description"));
+    assertNull(json.get("suggestion"));
+  }
+
+  @Test
+  public void testQueryDistributionQueriesEveryLiveNodeOfColocatedPrimaryCluster() {
+    UUID readReplicaUuid = UUID.randomUUID();
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.upsertCluster(
+                  details.getPrimaryCluster().userIntent.clone(), null, null, readReplicaUuid);
+              NodeDetails readReplicaNode = ApiUtils.getDummyNodeDetails(4, NodeState.Live);
+              readReplicaNode.placementUuid = readReplicaUuid;
+              details.nodeDetailsSet.add(readReplicaNode);
+              NodeDetails stoppedNode = ApiUtils.getDummyNodeDetails(5, NodeState.Stopped);
+              stoppedNode.placementUuid = details.getPrimaryCluster().uuid;
+              details.nodeDetailsSet.add(stoppedNode);
+              u.setUniverseDetails(details);
+            });
+    Set<String> colocatedNodes =
+        universe.getNodes().stream()
+            .filter(n -> n.isMaster && n.isTserver)
+            .map(n -> n.nodeName)
+            .collect(Collectors.toCollection(TreeSet::new));
+    assertEquals(Set.of("host-n1", "host-n2", "host-n3"), colocatedNodes);
+    mockQueryDistributionResponses(node -> shellResponses.get(0));
+
+    Result result =
+        universePerfController.getQueryDistributionSuggestions(
+            customer.getUuid(), universe.getUniverseUUID());
+
+    assertEquals(OK, result.status());
+    assertEquals(colocatedNodes, detailNodes(Json.parse(contentAsString(result))));
+    verify(mockNodeUniverseManager, never())
+        .runYsqlCommand(
+            argThat(node -> Set.of("host-n4", "host-n5").contains(node.nodeName)),
+            any(),
+            any(),
+            any(),
+            anyLong(),
+            anyBoolean(),
+            anyBoolean(),
+            anyBoolean());
+  }
+
+  @Test
+  @Parameters({"kubernetes", "vmDedicated"})
+  public void testQueryDistributionFailsWhenTserverCannotBeQueried(String layout) {
+    Universe u = universeWithMasterOnlyNodes(layout, 3);
+    String failingNode = tserverNames(u).iterator().next();
+    mockQueryDistributionResponses(
+        node -> node.nodeName.equals(failingNode) ? CONNECTION_REFUSED : shellResponses.get(0));
+
+    Result result =
+        assertPlatformException(() -> universePerfHandler.universeQueryDistributionSuggestion(u));
+
+    assertEquals(INTERNAL_SERVER_ERROR, result.status());
+    assertTrue(contentAsString(result).contains("for node " + failingNode));
+  }
+
+  @Test
   public void testHashedTimestampColumnFinder1() {
     // Base case, no hashed timestamp indexes exist and getRangeHash returns an empty list.
     when(mockNodeUniverseManager.runYsqlCommand(any(), any(), any(), any()))
@@ -713,6 +852,85 @@ public class UniversePerfControllerTest extends FakeDBApplication {
     when(mockNodeUniverseManager.runYsqlCommand(
             any(), any(), any(), any(), anyLong(), anyBoolean(), anyBoolean(), anyBoolean()))
         .thenReturn(first, rest);
+  }
+
+  // What ysqlsh returns against a node that runs no YSQL, such as a master pod.
+  private static final ShellResponse CONNECTION_REFUSED =
+      ShellResponse.create(
+          1,
+          "ysqlsh: error: connection to server at \"yb-master-0\", port 5433 failed:"
+              + " Connection refused");
+
+  // Answers per tserver; master-only nodes refuse the connection, as they do in a real universe.
+  private void mockQueryDistributionResponses(
+      Function<NodeDetails, ShellResponse> tserverResponse) {
+    when(mockNodeUniverseManager.runYsqlCommand(
+            any(), any(), any(), any(), anyLong(), anyBoolean(), anyBoolean(), anyBoolean()))
+        .thenAnswer(
+            invocation -> {
+              NodeDetails node = invocation.getArgument(0);
+              return node.isTserver ? tserverResponse.apply(node) : CONNECTION_REFUSED;
+            });
+  }
+
+  private static ShellResponse selectCallsResponse(int calls) {
+    return ShellResponse.create(
+        ShellResponse.ERROR_CODE_SUCCESS,
+        " jsonb_agg\n-----------\n[{\"calls\": "
+            + calls
+            + ", \"query\": \"select * from tablename;\"}]\n(1 row)");
+  }
+
+  /**
+   * A live primary cluster of {@code numTservers} tserver-only nodes and as many master-only nodes.
+   * "kubernetes" lays them out as KubernetesCommandExecutor does (yb-master-N and yb-tserver-N
+   * pods); "vmDedicated" as a VM universe with dedicated master nodes.
+   */
+  private Universe universeWithMasterOnlyNodes(String layout, int numTservers) {
+    Universe u =
+        layout.equals("kubernetes")
+            ? createUniverse("k8s-universe", customer.getId(), Common.CloudType.kubernetes)
+            : createUniverse("vm-universe", customer.getId());
+    return Universe.saveDetails(
+        u.getUniverseUUID(),
+        univ -> {
+          UniverseDefinitionTaskParams details = univ.getUniverseDetails();
+          UUID primaryUuid = details.getPrimaryCluster().uuid;
+          Set<NodeDetails> nodes;
+          if (layout.equals("kubernetes")) {
+            nodes = ApiUtils.getDummyNodeDetailSet(primaryUuid, numTservers, numTservers);
+          } else {
+            nodes = new HashSet<>();
+            for (int idx = 1; idx <= numTservers; idx++) {
+              NodeDetails tserver = ApiUtils.getDummyNodeDetails(idx);
+              NodeDetails master = ApiUtils.getDummyNodeDetails(numTservers + idx);
+              master.isMaster = true;
+              master.isTserver = false;
+              nodes.add(tserver);
+              nodes.add(master);
+            }
+          }
+          for (NodeDetails node : nodes) {
+            node.placementUuid = primaryUuid;
+            node.state = NodeState.Live;
+            node.dedicatedTo = node.isTserver ? ServerType.TSERVER : ServerType.MASTER;
+          }
+          details.nodeDetailsSet = nodes;
+          univ.setUniverseDetails(details);
+        });
+  }
+
+  private static Set<String> tserverNames(Universe u) {
+    return u.getNodes().stream()
+        .filter(n -> n.isTserver)
+        .map(n -> n.nodeName)
+        .collect(Collectors.toCollection(TreeSet::new));
+  }
+
+  private static Set<String> detailNodes(JsonNode json) {
+    Set<String> nodes = new TreeSet<>();
+    json.get("details").forEach(detail -> nodes.add(detail.get("node").asText()));
+    return nodes;
   }
 
   private class TestUniversePerfHandler extends UniversePerfHandler {

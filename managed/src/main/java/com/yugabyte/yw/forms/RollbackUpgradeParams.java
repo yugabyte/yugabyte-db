@@ -42,6 +42,13 @@ public class RollbackUpgradeParams extends UpgradeTaskParams {
           SoftwareUpgradeState.UpgradeFailed,
           SoftwareUpgradeState.RollbackFailed);
 
+  /** Whether a rollback from this state recovers an upgrade that failed or paused part way. */
+  public static boolean recoversUnfinishedUpgrade(SoftwareUpgradeState state) {
+    return state == SoftwareUpgradeState.UpgradeFailed
+        || state == SoftwareUpgradeState.RollbackFailed
+        || state == SoftwareUpgradeState.Paused;
+  }
+
   @Override
   public boolean isKubernetesUpgradeSupported() {
     return true;
