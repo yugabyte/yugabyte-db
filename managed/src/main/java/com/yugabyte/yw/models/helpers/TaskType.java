@@ -1205,6 +1205,8 @@ public enum TaskType {
   ManageCatalogUpgradeSuperUser(
       com.yugabyte.yw.commissioner.tasks.subtasks.ManageCatalogUpgradeSuperUser.class),
 
+  DeleteServerFileRoles(com.yugabyte.yw.commissioner.tasks.subtasks.DeleteServerFileRoles.class),
+
   UpdatePitrConfigIntermittentMinRecoverTime(
       com.yugabyte.yw.commissioner.tasks.subtasks.UpdatePitrConfigIntermittentMinRecoverTime.class),
 

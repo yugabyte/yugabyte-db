@@ -9,6 +9,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
@@ -37,6 +38,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.stream.Collectors;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
@@ -44,6 +46,7 @@ import kamon.instrumentation.play.GuiceModule;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.pac4j.play.LogoutController;
 import org.slf4j.LoggerFactory;
 import play.Application;
@@ -176,6 +179,62 @@ public class YsqlQueryExecutorTest extends PlatformGuiceApplicationBaseTest {
     } else {
       ysqlQueryExecutor.createRestrictedUser(universe, dbForm);
     }
+  }
+
+  // The built-in roles can be dropped with DROP ROLE only up to YSQL 11.
+  @Test
+  @Parameters({"11, true", "15, false"})
+  public void createUserRemovesServerFileRoles(int ysqlMajorVersion, boolean usesDropRole)
+      throws Exception {
+    mockUniverseOnYsqlMajorVersion(ysqlMajorVersion);
+    ysqlQueryExecutor.createUser(universe, dbForm);
+    assertServerFileRolesRemoval(usesDropRole);
+  }
+
+  @Test
+  @Parameters({"11, true", "15, false"})
+  public void createRestrictedUserRemovesServerFileRoles(int ysqlMajorVersion, boolean usesDropRole)
+      throws Exception {
+    mockUniverseOnYsqlMajorVersion(ysqlMajorVersion);
+    ysqlQueryExecutor.createRestrictedUser(universe, dbForm);
+    assertServerFileRolesRemoval(usesDropRole);
+  }
+
+  @Test
+  public void deleteServerFileRoles() {
+    when(universe.getMasterLeaderNode()).thenReturn(node);
+    when(mockNodeUniverseManager.runYsqlCommand(
+            any(), any(), any(), any(), anyLong(), anyBoolean(), anyBoolean(), anyBoolean()))
+        .thenReturn(new ShellResponse());
+    ysqlQueryExecutor.deleteServerFileRoles(universe, "template1");
+    assertServerFileRolesRemoval(false /* usesDropRole */);
+  }
+
+  private void mockUniverseOnYsqlMajorVersion(int ysqlMajorVersion) throws Exception {
+    when(universe.getMasterLeaderNode()).thenReturn(node);
+    when(mockGFlagsValidation.getYsqlMajorVersion(any())).thenReturn(Optional.of(ysqlMajorVersion));
+    when(mockNodeUniverseManager.runYsqlCommand(
+            any(), any(), any(), any(), anyLong(), anyBoolean(), anyBoolean(), anyBoolean()))
+        .thenReturn(new ShellResponse());
+  }
+
+  private void assertServerFileRolesRemoval(boolean usesDropRole) {
+    ArgumentCaptor<String> queries = ArgumentCaptor.forClass(String.class);
+    verify(mockNodeUniverseManager, atLeastOnce())
+        .runYsqlCommand(
+            any(),
+            any(),
+            any(),
+            queries.capture(),
+            anyLong(),
+            anyBoolean(),
+            anyBoolean(),
+            anyBoolean());
+    boolean dropsRoles = queries.getAllValues().stream().anyMatch(q -> q.contains("DROP ROLE"));
+    boolean deletesFromCatalog =
+        queries.getAllValues().stream().anyMatch(q -> q.contains("DELETE FROM pg_authid"));
+    assertEquals(usesDropRole, dropsRoles);
+    assertEquals(!usesDropRole, deletesFromCatalog);
   }
 
   @Test

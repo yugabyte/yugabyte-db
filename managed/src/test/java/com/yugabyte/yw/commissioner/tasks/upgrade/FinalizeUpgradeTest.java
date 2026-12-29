@@ -13,12 +13,15 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.tasks.subtasks.RunYsqlUpgrade;
 import com.yugabyte.yw.common.TestHelper;
 import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.forms.FinalizeUpgradeParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -26,6 +29,7 @@ import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.TaskType;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -192,6 +196,50 @@ public class FinalizeUpgradeTest extends UpgradeTaskTest {
     assertEquals(
         UniverseDefinitionTaskParams.SoftwareUpgradeState.Ready,
         defaultUniverse.getUniverseDetails().softwareUpgradeState);
+  }
+
+  @Test
+  public void testFinalizeYsqlMajorUpgradeDeletesServerFileRolesOnCloud() throws Exception {
+    factory.forCustomer(defaultCustomer).setValue(CustomerConfKeys.cloudEnabled.getKey(), "true");
+    when(mockSoftwareUpgradeHelper.isYsqlMajorVersionUpgradeRequired(any(), any(), any()))
+        .thenReturn(true);
+    when(mockSoftwareUpgradeHelper.isSuperUserRequiredForCatalogUpgrade(any(), any(), any()))
+        .thenReturn(true);
+    when(mockClient.getYsqlMajorCatalogUpgradeState())
+        .thenReturn(
+            new GetYsqlMajorCatalogUpgradeStateResponse(
+                0L, null, null, YsqlMajorCatalogUpgradeState.YSQL_MAJOR_CATALOG_UPGRADE_DONE));
+    FinalizeUpgradeParams params = new FinalizeUpgradeParams();
+    params.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    params.upgradeSystemCatalog = true;
+    TaskInfo taskInfo = submitTask(params);
+    assertEquals(Success, taskInfo.getTaskState());
+    List<TaskType> taskTypes = subTaskTypesInOrder(taskInfo);
+    int deleteRoles = taskTypes.indexOf(TaskType.DeleteServerFileRoles);
+    // The catalog accepts changes only once the major upgrade is finalized.
+    assertTrue(deleteRoles > taskTypes.indexOf(TaskType.FinalizeYsqlMajorCatalogUpgrade));
+    assertTrue(deleteRoles > taskTypes.indexOf(TaskType.PromoteAutoFlags));
+    assertTrue(deleteRoles < taskTypes.indexOf(TaskType.ManageCatalogUpgradeSuperUser));
+    verify(mockYsqlQueryExecutor).deleteServerFileRoles(any(), eq("template1"));
+  }
+
+  @Test
+  public void testFinalizeWithoutYsqlMajorUpgradeKeepsServerFileRolesOnCloud() throws Exception {
+    factory.forCustomer(defaultCustomer).setValue(CustomerConfKeys.cloudEnabled.getKey(), "true");
+    FinalizeUpgradeParams params = new FinalizeUpgradeParams();
+    params.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    params.upgradeSystemCatalog = true;
+    TaskInfo taskInfo = submitTask(params);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertFalse(subTaskTypesInOrder(taskInfo).contains(TaskType.DeleteServerFileRoles));
+    verify(mockYsqlQueryExecutor, never()).deleteServerFileRoles(any(), any());
+  }
+
+  private List<TaskType> subTaskTypesInOrder(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .sorted(Comparator.comparing(TaskInfo::getPosition))
+        .map(TaskInfo::getTaskType)
+        .collect(Collectors.toList());
   }
 
   @Test

@@ -2441,6 +2441,18 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     return subTaskGroup;
   }
 
+  public SubTaskGroup createDeleteServerFileRolesTask() {
+    SubTaskGroup subTaskGroup =
+        createSubTaskGroup("DeleteServerFileRoles", SubTaskGroupType.ConfigureUniverse);
+    DeleteServerFileRoles task = createTask(DeleteServerFileRoles.class);
+    DeleteServerFileRoles.Params params = new DeleteServerFileRoles.Params();
+    params.setUniverseUUID(taskParams().getUniverseUUID());
+    task.initialize(params);
+    subTaskGroup.addSubTask(task);
+    getRunnableTask().addSubTaskGroup(subTaskGroup);
+    return subTaskGroup;
+  }
+
   public SubTaskGroup createManageCatalogUpgradeSuperUserTask(
       ManageCatalogUpgradeSuperUser.Action action) {
     return createManageCatalogUpgradeSuperUserTask(action, null);

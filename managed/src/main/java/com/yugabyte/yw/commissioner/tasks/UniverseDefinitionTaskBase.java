@@ -4440,6 +4440,14 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
         createRunYsqlUpgradeTask(resolveTargetSoftwareVersion(universe));
       }
 
+      if (finalizeCatalogUpgrade
+          && confGetter.getConfForScope(
+              Customer.get(universe.getCustomerId()), CustomerConfKeys.cloudEnabled)) {
+        // DB user creation drops these roles; the catalog of the new YSQL major version has
+        // them again. The catalog cannot be changed until the upgrade is finalized.
+        createDeleteServerFileRolesTask();
+      }
+
       if (requireAdditionalSuperUserForCatalogUpgrade) {
         // Delete the superuser created for catalog upgrade.
         createManageCatalogUpgradeSuperUserTask(Action.DELETE_USER);
