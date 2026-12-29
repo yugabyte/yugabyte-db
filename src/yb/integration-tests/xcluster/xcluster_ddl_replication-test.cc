@@ -4863,6 +4863,18 @@ TEST_F(XClusterDDLReplicationTest, TruncateTableTriggers) {
   const auto row_counts = "SELECT (SELECT count(*) FROM tbl1), (SELECT count(*) FROM tbl2)";
   ASSERT_EQ(ASSERT_RESULT(producer_conn_->FetchRowAsString(row_counts)), "0, 10");
   ASSERT_EQ(ASSERT_RESULT(consumer_conn_->FetchRowAsString(row_counts)), "0, 10");
+
+  // ENABLE REPLICA triggers fire only when session_replication_role is replica. Only the target
+  // uses that role here, so tbl2 keeps its rows unless the replay fires them.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_cache_connection) = false;
+  ASSERT_OK(consumer_conn_->ExecuteFormat(
+      "ALTER DATABASE $0 SET session_replication_role = replica", namespace_name));
+  ASSERT_OK(producer_conn_->Execute(
+      "ALTER TABLE tbl1 ENABLE REPLICA TRIGGER before_truncate, "
+      "ENABLE REPLICA TRIGGER after_truncate"));
+  ASSERT_OK(producer_conn_->Execute("TRUNCATE TABLE tbl1"));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_EQ(ASSERT_RESULT(consumer_conn_->FetchRowAsString(row_counts)), "0, 10");
 }
 
 // A rewrite of a colocated table writes tombstones for its old indexes. They replicate to the

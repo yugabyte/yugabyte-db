@@ -19,3 +19,8 @@ END $$;
 CREATE TRIGGER drop_v_trigger BEFORE TRUNCATE ON foo
   FOR EACH STATEMENT EXECUTE FUNCTION drop_v();
 TRUNCATE foo;  -- should fail
+CREATE OR REPLACE TRIGGER drop_v_trigger AFTER TRUNCATE ON foo
+  FOR EACH STATEMENT EXECUTE FUNCTION drop_v();
+TRUNCATE foo;  -- should fail
+
+DROP TABLE temp_foo;
