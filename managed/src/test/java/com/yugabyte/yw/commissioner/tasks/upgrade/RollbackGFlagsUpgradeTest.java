@@ -988,7 +988,7 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     assertEquals(tservers, fakeServers.stopped);
   }
 
-  /** The node appends default_memory_limit_to_ram_ratio; the tablet count is the user's own. */
+  /** Only the memory ratio is an extra in server.conf; the tablet count is the user's own. */
   @Test
   public void testRollbackSkipsUnreachedMasterWithAUserSetTabletCount() throws Exception {
     startFakeServers();
@@ -1006,6 +1006,39 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
 
     assertEquals(Success, submitRollback(compute(failed)).getTaskState());
     assertEquals(onTarget, fakeServers.stopped);
+    assertRolledBack();
+  }
+
+  /** An abort before the first stop leaves the flags in a server.conf that no process has read. */
+  @Test
+  public void testRollbackDropsExtraServerConfFlagsThatTheUpgradeAdded() throws Exception {
+    startFakeServers();
+    Map<String, Map<String, String>> confsBefore = new HashMap<>(fakeServers.serverConfs);
+    GFlagsUpgradeParams params =
+        paramsWithPrimaryFlags(
+            SpecificGFlags.construct(
+                Map.of("master_flag", "m0"),
+                Map.of(
+                    "tserver_flag",
+                    "t0",
+                    "default_memory_limit_to_ram_ratio",
+                    "0.5",
+                    "transaction_table_num_tablets",
+                    "3")));
+    params.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    params.expectedUniverseVersion = universe().getVersion();
+    params.creatingUser = defaultUser;
+    TestUtils.setFakeHttpContext(defaultUser);
+    TaskInfo aborted =
+        abortRollbackBeforeFirst(
+            TaskType.AnsibleClusterServerCtl,
+            new RollbackSubmission(
+                TaskType.GFlagsUpgrade, params, CustomerTask.TaskType.GFlagsUpgrade));
+    assertNotEquals(confsBefore, fakeServers.serverConfs);
+    assertEquals(Collections.emptySet(), fakeServers.stopped);
+
+    assertEquals(Success, submitRollback(compute(aborted)).getTaskState());
+    assertEquals(confsBefore, fakeServers.serverConfs);
     assertRolledBack();
   }
 

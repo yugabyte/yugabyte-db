@@ -106,6 +106,7 @@ public class GFlagsUtil {
 
   public static final String DEFAULT_MEMORY_LIMIT_TO_RAM_RATIO =
       "default_memory_limit_to_ram_ratio";
+  public static final String TRANSACTION_TABLE_NUM_TABLETS = "transaction_table_num_tablets";
   public static final String ENABLE_YSQL = "enable_ysql";
   public static final String YSQL_ENABLE_AUTH = "ysql_enable_auth";
   public static final String ENABLE_YSQL_CONN_MGR = "enable_ysql_conn_mgr";
@@ -252,6 +253,13 @@ public class GFlagsUtil {
           "tablet_overhead_size_percentage",
           "transaction_table_num_tablets_per_tserver",
           "ysql_enable_auto_analyze");
+
+  /**
+   * Gflags to ignore in a node's server.conf when neither YBA nor the user set them. The local
+   * provider, used in tests, adds the memory ratio to every server.conf.
+   */
+  public static final Set<String> EXTRA_SERVER_CONF_GFLAGS =
+      ImmutableSet.of(TRANSACTION_TABLE_NUM_TABLETS, DEFAULT_MEMORY_LIMIT_TO_RAM_RATIO);
 
   /** What /varz shows in place of the value of a gflag tagged sensitive_info, even an unset one. */
   public static final String MASKED_GFLAG_VALUE = "***";

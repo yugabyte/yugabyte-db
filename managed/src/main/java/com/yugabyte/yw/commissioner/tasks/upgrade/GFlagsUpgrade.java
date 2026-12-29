@@ -36,7 +36,6 @@ import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -621,6 +620,8 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
       Collection<UniverseDefinitionTaskParams.Cluster> curClusters,
       boolean cloudEnabled) {
     Map<String, String> targetGFlags = getFinalTargetGFlags(universe, node, userIntent, serverType);
+    Map<String, String> curGFlags =
+        GFlagsUtil.getGFlagsForNode(node, serverType, curCluster, curClusters);
     Map<String, String> diskGFlags =
         GFlagsUtil.getActualGFlags(
             node, serverType, universe, false, nodeUniverseManager, nodeUIApiHelper, cloudEnabled);
@@ -646,10 +647,9 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
           redactGFlags(diff2));
 
       Map<String, String> tmpDiskGflags = new HashMap<>(diskGFlags);
-      // Only the appended copy is ignored: a value the user set is still compared.
-      for (String key :
-          Arrays.asList("transaction_table_num_tablets", "default_memory_limit_to_ram_ratio")) {
-        if (!targetGFlags.containsKey(key)) {
+      // A value that the user set, or that this change drops, is still compared.
+      for (String key : GFlagsUtil.EXTRA_SERVER_CONF_GFLAGS) {
+        if (!targetGFlags.containsKey(key) && !curGFlags.containsKey(key)) {
           tmpDiskGflags.remove(key);
         }
       }
@@ -671,8 +671,6 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
     Map<String, String> newGFlags =
         GFlagsUtil.getGFlagsForNode(
             node, serverType, newClusters.get(node.placementUuid), newClusters.values());
-    Map<String, String> curGFlags =
-        GFlagsUtil.getGFlagsForNode(node, serverType, curCluster, curClusters);
     for (Map.Entry<String, String> flagEntry : targetGFlags.entrySet()) {
       String key = flagEntry.getKey();
       String value = flagEntry.getValue();
