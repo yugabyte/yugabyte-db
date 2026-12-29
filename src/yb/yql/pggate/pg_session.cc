@@ -557,7 +557,7 @@ class PgSession::RunHelper {
     read_only = read_only && !IsValidRowMarkType(row_mark_type);
 
     return pg_session_.pg_txn_manager_->CalculateIsolation(
-        read_only, pg_session_.pg_txn_manager_->GetTxnPriorityRequirement(row_mark_type));
+        read_only, pg_session_.pg_txn_manager_->GetTxnPriorityRequirement());
   }
 
   Result<PerformFuture> Flush(
@@ -879,7 +879,7 @@ Result<FlushFuture> PgSession::FlushOperations(
   if (transactional) {
     RETURN_NOT_OK(pg_txn_manager_->CalculateIsolation(
         false /* read_only */,
-        pg_txn_manager_->GetTxnPriorityRequirement(RowMarkType::ROW_MARK_ABSENT)));
+        pg_txn_manager_->GetTxnPriorityRequirement()));
   }
 
   // When YSQL is flushing a pipeline of Perform rpcs asynchronously i.e., without waiting for
@@ -1190,7 +1190,7 @@ Status PgSession::SetupPerformOptionsForDdl(tserver::PgPerformOptionsPB* options
   RETURN_NOT_OK(FlushBufferedEntities(PgFlushDebugContext::ExecuteDdl()));
   RETURN_NOT_OK(pg_txn_manager_->CalculateIsolation(
     false /* read_only */,
-    pg_txn_manager_->GetTxnPriorityRequirement(RowMarkType::ROW_MARK_ABSENT)));
+    pg_txn_manager_->GetTxnPriorityRequirement()));
 
   return SetupPerformOptions(
       *options, NonTransactionalWrites::kFalse, /* read_time_action= */ std::nullopt,
@@ -1428,10 +1428,9 @@ Status PgSession::AcquireAdvisoryLock(
   // Populate the options even in case session level lock requests, as it would set relevant
   // state on pg_client_session necessary for retries on statement rollback.
   auto& options = *req.mutable_options();
-  // If isolation level is READ_COMMITTED, set priority of the transaction to kHighestPriority.
   RETURN_NOT_OK(pg_txn_manager_->CalculateIsolation(
     false /* read_only */,
-    pg_txn_manager_->GetTxnPriorityRequirement(RowMarkType::ROW_MARK_ABSENT)));
+    pg_txn_manager_->GetTxnPriorityRequirement()));
   RETURN_NOT_OK(SetupPerformOptions(options, NonTransactionalWrites::kFalse));
   // TODO(advisory-lock): Fully validate that the optimization of local txn will not be applied,
   // then it should be safe to skip set_force_global_transaction.

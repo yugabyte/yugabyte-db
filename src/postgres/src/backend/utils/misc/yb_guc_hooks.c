@@ -43,13 +43,6 @@
 #include "utils/syscache.h"
 #include "utils/varlena.h"
 
-/*
- * Defined in guc_tables.c next to the generated table; extern'd here because
- * the transaction-priority bound check hooks below cross-read the two bounds.
- */
-extern double yb_transaction_priority_lower_bound;
-extern double yb_transaction_priority_upper_bound;
-
 /* True while InitializeGUCOptions() initializes the GUCs one by one */
 bool		yb_initializing_guc_options = false;
 
@@ -98,46 +91,14 @@ yb_show_maxconnections(void)
 }
 
 bool
-check_transaction_priority_lower_bound(double *newval, void **extra, GucSource source)
+check_yb_transaction_priority_bound(double *newval, void **extra, GucSource source)
 {
-	if (*newval > yb_transaction_priority_upper_bound)
-	{
-		GUC_check_errdetail("must be less than or equal to yb_transaction_priority_upper_bound (%f).",
-							yb_transaction_priority_upper_bound);
-		return false;
-	}
-
-	if (IsYBReadCommitted() || YBIsWaitQueueEnabled())
-	{
-		ereport(NOTICE,
-				(errmsg("priorities don't exist for read committed isolation transations, the "
-						"transaction will wait for conflicting transactions to commit before "
-						"proceeding"),
-				 errdetail("This also applies to other isolation levels if using Wait-on-Conflict "
-						   "concurrency control.")));
-	}
-	return true;
-}
-
-bool
-check_transaction_priority_upper_bound(double *newval, void **extra, GucSource source)
-{
-	if (*newval < yb_transaction_priority_lower_bound)
-	{
-		GUC_check_errdetail("must be greater than or equal to yb_transaction_priority_lower_bound (%f).",
-							yb_transaction_priority_lower_bound);
-		return false;
-	}
-
-	if (IsYBReadCommitted() || YBIsWaitQueueEnabled())
-	{
-		ereport(NOTICE,
-				(errmsg("priorities don't exist for read committed isolation transations, the "
-						"transaction will wait for conflicting transactions to commit before "
-						"proceeding"),
-				 errdetail("This also applies to other isolation levels if using Wait-on-Conflict "
-						   "concurrency control.")));
-	}
+	/* Warn only where a user set it: not at startup, nor again in each parallel worker. */
+	if (source != PGC_S_DEFAULT && !InitializingParallelWorker)
+		ereport(WARNING,
+				(errmsg("the parameters \"yb_transaction_priority_lower_bound\" and "
+						"\"yb_transaction_priority_upper_bound\" are deprecated and "
+						"have no effect")));
 	return true;
 }
 
@@ -474,10 +435,6 @@ check_yb_password_reuse(int *newVal, void **extra, GucSource source)
  *
  * Do not allow users to set yb_read_after_commit_visibility
  * from within a txn block.
- *
- * ConnMgr can't replay a GUC that uses this hook, since the replay runs
- * inside a transaction block. Such a GUC must also be marked
- * GUC_YB_CONN_MGR_STICKY.
  */
 bool
 yb_check_no_txn(int *newVal, void **extra, GucSource source)
@@ -507,9 +464,8 @@ yb_disable_auto_analyze_check_hook(bool *newval, void **extra, GucSource source)
 
 	/*
 	 * YB: This GUC is set by restore scripts generated via ysql_dump. It is used by the auto
-	 * analyze service. However, when using connection manager, the GUC can become part of the
-	 * deploy phase query (SET stmts are executed). So, we throw a warning instead of an error
-	 * if the source is not PGC_S_DATABASE.
+	 * analyze service. It is meant to be set only with ALTER DATABASE ... SET, so warn if the
+	 * source is not PGC_S_DATABASE.
 	 */
 
 	if (source != PGC_S_DATABASE)
@@ -772,13 +728,11 @@ assign_yb_enable_pg_stat_statements_rpc_stats(bool newval, void *extra)
  * optimization takes a snapshot first, so SET to a value (PGC_S_SESSION) is
  * refused once the transaction has taken one, so that it does not appear to
  * take effect when it does not.  A SET before then is accepted, inside a
- * transaction block too, and takes effect for the transaction.  Connection
- * Manager relies on this: it replays a client's SETs as one multi-statement
- * query, which runs in an implicit transaction block.  A function's SET clause
- * is applied with PGC_S_SESSION too, inside the calling statement, so
- * YbValidateFunctionSetItem refuses such a clause up front.  RESET and SET ...
- * TO DEFAULT assign the reset value without calling this hook, so they are
- * accepted at any time.
+ * transaction block too, and takes effect for the transaction.  A function's
+ * SET clause is applied with PGC_S_SESSION too, inside the calling statement,
+ * so YbValidateFunctionSetItem refuses such a clause up front.  RESET and
+ * SET ... TO DEFAULT assign the reset value without calling this hook, so they
+ * are accepted at any time.
  *
  * Other sources are accepted.  None of them is a statement that could appear
  * to take effect, and refusing one would lose the value rather than delay it:

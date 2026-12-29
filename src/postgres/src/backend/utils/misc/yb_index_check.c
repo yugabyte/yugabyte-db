@@ -402,10 +402,6 @@ do_index_check(Oid indexoid, bool multi_snapshot_mode, YbIndexInconsistencyLogSt
 			 "This operation is not supported for index with %s access method",
 			 get_am_name(indexrel->rd_rel->relam));
 
-	if (!indexrel->rd_index->indisvalid)
-		elog(ERROR, "Index '%s' is marked invalid",
-			 RelationGetRelationName(indexrel));
-
 	Relation	baserel = relation_open(indexrel->rd_index->indrelid, NoLock);
 
 	PG_TRY();

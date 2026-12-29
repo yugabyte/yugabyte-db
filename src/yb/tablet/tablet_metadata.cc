@@ -191,11 +191,12 @@ const int64 kNoDurableMemStore = -1;
 
 TableInfo::TableInfo(const std::string& log_prefix_,
                      TableType table_type,
+                     docdb::Index is_index,
                      SkipTableTombstoneCheck skip_table_tombstone_check,
                      PrivateTag)
     : log_prefix(log_prefix_),
       doc_read_context(new docdb::DocReadContext(
-          log_prefix, table_type, docdb::Index::kFalse,
+          log_prefix, table_type, is_index,
           std::make_shared<dockv::SchemaPackingRegistry>(log_prefix_))),
       index_map(std::make_shared<IndexMap>()),
       skip_table_tombstone_check(skip_table_tombstone_check) {
@@ -347,8 +348,11 @@ Result<TableInfoPtr> TableInfo::LoadFromPB(
     const std::string& tablet_log_prefix, const TableId& primary_table_id, const TableInfoPB& pb) {
   Primary primary(primary_table_id == pb.table_id());
   auto log_prefix = MakeTableInfoLogPrefix(tablet_log_prefix, primary, pb.table_id());
+  // is_index is not persisted. Derive it as the creating constructor does. Otherwise a tablet
+  // loaded from disk (restart, split child, remote bootstrap) would skip the unique check on
+  // backfill inserts and use a key prefix that hides NULL index keys.
   auto result = std::make_shared<TableInfo>(log_prefix, pb.table_type(),
-      SkipTableTombstoneCheck::kFalse, PrivateTag());
+      docdb::Index(pb.has_index_info()), SkipTableTombstoneCheck::kFalse, PrivateTag());
   RETURN_NOT_OK(result->DoLoadFromPB(primary, pb));
   result->CompleteInit();
   // Repairs superblocks written by a restore that kept the restored columns as deleted.

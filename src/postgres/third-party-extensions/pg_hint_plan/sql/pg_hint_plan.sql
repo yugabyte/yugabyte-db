@@ -121,6 +121,9 @@ EXPLAIN (COSTS false) SELECT * FROM t1, t3 WHERE t1.val = t3.val;
 /*+NoHashJoin(t1 t3)*/
 EXPLAIN (COSTS false) SELECT * FROM t1, t3 WHERE t1.val = t3.val;
 
+-- YB: YB plans these joins as batched nested loops.  Where the hints leave
+-- the join order open, the planner picks the order that costs least in YB,
+-- which differs from upstream's.
 /*+MergeJoin(t4 t1 t2 t3)*/
 EXPLAIN (COSTS false) SELECT * FROM t1, t2, t3, t4 WHERE t1.id = t2.id AND t1.id = t3.id AND t1.id = t4.id;
 /*+HashJoin(t3 t4 t1 t2)*/
@@ -130,6 +133,9 @@ EXPLAIN (COSTS false) SELECT * FROM t1, t2, t3, t4 WHERE t1.id = t2.id AND t1.id
 /*+NoNestLoop(t4 t1 t3 t2)*/
 EXPLAIN (COSTS false) SELECT * FROM t1, t2, t3, t4 WHERE t1.id = t2.id AND t1.id = t3.id AND t1.id = t4.id;
 
+-- YB: YB plans these joins as batched nested loops.  Where the hints leave
+-- the join order open, the planner picks the order that costs least in YB,
+-- which differs from upstream's.
 /*+Leading( */
 EXPLAIN (COSTS false) SELECT * FROM t1, t2, t3, t4 WHERE t1.id = t2.id AND t1.id = t3.id AND t1.id = t4.id;
 /*+Leading( )*/
@@ -147,6 +153,8 @@ EXPLAIN (COSTS false) SELECT * FROM t1, t2, t3, t4 WHERE t1.id = t2.id AND t1.id
 /*+Leading(t3 t4 t4)*/
 EXPLAIN (COSTS false) SELECT * FROM t1, t2, t3, t4 WHERE t1.id = t2.id AND t1.id = t3.id AND t1.id = t4.id;
 
+-- YB: the batched nested loop rechecks the join clause as a Join Filter,
+-- which upstream's parameterized nested loop does not print.
 EXPLAIN (COSTS false) SELECT * FROM t1, (VALUES(1,1),(2,2),(3,3)) AS t2(id,val) WHERE t1.id = t2.id;
 /*+HashJoin(t1 t2)*/
 EXPLAIN (COSTS false) SELECT * FROM t1, (VALUES(1,1),(2,2),(3,3)) AS t2(id,val) WHERE t1.id = t2.id;
@@ -504,6 +512,8 @@ CREATE TABLE ischk (a text, b tsvector) PARTITION BY LIST(a);
 CREATE TABLE ischk_d1 PARTITION OF ischk FOR VALUES IN (0);
 CREATE TABLE ischk_d2 PARTITION OF ischk FOR VALUES IN (1);
 CREATE INDEX ischk_idx ON ischk USING gin (b);
+-- YB: as upstream, ischk_idx cannot serve b = 'x', so the hint leaves only
+-- disabled seq scans.  YB pushes their filter down as a Storage Filter.
 /*+ IndexScan(ischk ischk_idx) */
 EXPLAIN (COSTS false) SELECT * FROM ischk WHERE b = 'x';
 DROP TABLE ischk;
@@ -521,6 +531,9 @@ EXPLAIN (COSTS false) SELECT * FROM t1, t2 WHERE t1.id = t2.id AND t1.ctid = '(1
 EXPLAIN (COSTS false) SELECT * FROM t1, t2 WHERE t1.id = t2.id;
 
 -- sub query Leading hint test
+-- YB: YB plans these joins as batched nested loops.  Where the hints leave
+-- the join order open, the planner picks the order that costs least in YB,
+-- which differs from upstream's.
 SET from_collapse_limit TO 100;
 SET geqo_threshold TO 100;
 EXPLAIN (COSTS false)
@@ -652,6 +665,9 @@ EXPLAIN (COSTS false) SELECT * FROM t1, s0.t1, t2 WHERE public.t1.id = s0.t1.id 
 EXPLAIN (COSTS false) SELECT * FROM t1, s0.t1, t2 WHERE public.t1.id = s0.t1.id AND public.t1.id = t2.id;
 
 -- identifier length test
+-- YB: YB plans these joins as batched nested loops.  Where the hints leave
+-- the join order open, the planner picks the order that costs least in YB,
+-- which differs from upstream's.
 EXPLAIN (COSTS false) SELECT * FROM t1 "123456789012345678901234567890123456789012345678901234567890123" JOIN t2 ON ("123456789012345678901234567890123456789012345678901234567890123".id = t2.id) JOIN t3 ON (t2.id = t3.id);
 /*+
 Leading(123456789012345678901234567890123456789012345678901234567890123 t2 t3)

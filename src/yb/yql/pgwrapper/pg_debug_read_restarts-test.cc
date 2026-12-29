@@ -130,12 +130,17 @@ TEST_F_EX(
           &conn = conns.back(), &stop = thread_holder.stop_flag(), &latch, &kRowsCount, &read_count,
           &error_detector] {
         auto error_reporter = MakeErrorReporter(error_detector);
+        // The readers need a parallel plan.  The planner estimates one parallel range for a table
+        // of this size and does not divide the cost of scanning one range among the workers, so
+        // the cost settings do not get one.  yb_test_force_parallel makes the planner take the
+        // parallel plan.
         ASSERT_OK(conn.Execute(
             "SET yb_enable_base_scans_cost_model TO true;" \
             "SET yb_parallel_range_rows TO 1;" \
             "SET parallel_setup_cost TO 0;" \
             "SET yb_parallel_setup_cost_per_relation TO 0;" \
-            "SET parallel_tuple_cost TO 0;"));
+            "SET parallel_tuple_cost TO 0;" \
+            "SET yb_test_force_parallel TO prefer;"));
         // Make sure query will use parallel workers
         const std::string query("SELECT * FROM t");
         const auto top_node_type = ASSERT_RESULT(ASSERT_RESULT(conn.FetchRow<JsonDocument>(

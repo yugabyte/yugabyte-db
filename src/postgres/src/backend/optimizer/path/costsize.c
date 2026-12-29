@@ -8168,6 +8168,37 @@ yb_num_executors(Path *path)
 }
 
 /*
+ * Number of parallel ranges an on-disk volume is split into.  The count is
+ * floored at one, because a volume below yb_parallel_range_size, even an
+ * empty one, is still scanned as one range.
+ */
+static Cardinality
+yb_parallel_ranges(Cardinality range_tuples, int32 row_width)
+{
+	return Max(ceil(range_tuples * row_width / yb_parallel_range_size), 1.0);
+}
+
+/*
+ * Parallel divisor for the work of a partial scan path that reads the given
+ * number of parallel ranges.  An executor reads whole ranges, so with fewer
+ * ranges than executors only some of the workers get a range, one fewer
+ * than the ranges when the leader reads too.  The divisor is the one that
+ * get_parallel_divisor computes for those workers.  The divisor of all the
+ * workers of the path would cost the scan at less than the work of the
+ * executors that read.
+ */
+static double
+yb_get_parallel_divisor(Path *path, Cardinality ranges)
+{
+	Path		ranges_path;	/* dummy for get_parallel_divisor */
+
+	ranges_path.parallel_workers =
+		(int) Min((double) path->parallel_workers,
+				  ranges - (parallel_leader_participation ? 1.0 : 0.0));
+	return get_parallel_divisor(&ranges_path);
+}
+
+/*
  * Per-executor (= per-loop) page count for a parallel-range index walk.  The
  * swept on-disk volume is split into ceil(volume / yb_parallel_range_size)
  * parallel ranges (at least one range exists overall), which the executors
@@ -8187,14 +8218,8 @@ yb_parallel_partition_pages(Cardinality range_tuples, int32 row_width,
 							double num_executors,
 							Cardinality saop_floor)
 {
-	Cardinality	total_pages = ceil(range_tuples * row_width /
-									   yb_parallel_range_size);
-
-	/* At least one parallel range exists overall. */
-	if (total_pages < 1.0)
-		total_pages = 1.0;
-
-	Cardinality	pages = total_pages / num_executors;
+	Cardinality	pages = yb_parallel_ranges(range_tuples, row_width) /
+		num_executors;
 
 	if (saop_floor > pages)
 		pages = saop_floor;
@@ -8368,13 +8393,24 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 								(double) yb_parallel_range_size /
 								yb_num_executors(path));
 
+		path->rows = clamp_row_est(path->rows / parallel_divisor);
+
+		/*
+		 * Divide the work of the scan among the executors that get one of
+		 * its parallel ranges, see yb_get_parallel_divisor.  The row
+		 * estimate above keeps the divisor of all the workers, which Gather
+		 * multiplies back.
+		 */
+		parallel_divisor =
+			yb_get_parallel_divisor(path,
+									yb_parallel_ranges(baserel->tuples,
+													   tuple_width));
+
 		remote_filtered_rows = clamp_row_est(remote_filtered_rows /
 											 parallel_divisor);
 
 		adjusted_baserel_tuples = clamp_row_est(baserel->tuples /
 												parallel_divisor);
-
-		path->rows = clamp_row_est(path->rows / parallel_divisor);
 	}
 	else
 	{
@@ -10769,8 +10805,6 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	else
 		num_nexts += num_dir_steps;
 
-	pfree(index_conditions_on_each_column);
-
 	/*
 	 * per_merge_cost is the cost of merging DocDB key-value pairs to form a
 	 * PG tuple.
@@ -10815,34 +10849,6 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	/* Adjust costing for parallelism, if used. */
 	Cardinality	adjusted_index_tuples = index->tuples;
 	double		num_executors = yb_num_executors(&path->path);
-
-	if (path->path.parallel_workers > 0)
-	{
-		parallel_divisor = get_parallel_divisor(&path->path);
-		adjusted_index_tuples = index->tuples / parallel_divisor;
-		num_seeks = ceil(num_seeks / parallel_divisor);
-		num_nexts = ceil(num_nexts / parallel_divisor);
-		num_prevs = ceil(num_prevs / parallel_divisor);
-		path->path.rows = clamp_row_est(path->path.rows / parallel_divisor);
-	}
-
-	/*
-	 * Index tuples that match the index conditions and remote index filters,
-	 * i.e. the rows the index side hands on, and the rows in range the remote
-	 * index filters are evaluated on.  A distinct index scan hands on one row
-	 * per result group, and its filters see the rows the skip loop examines.
-	 */
-	num_index_tuples_matched =
-		clamp_row_est(index_selectivity * adjusted_index_tuples);
-
-	Cardinality	num_index_tuples_examined =
-		clamp_row_est(index_conditions_selectivity * adjusted_index_tuples);
-
-	if (is_distinct_scan)
-	{
-		num_index_tuples_matched = distinct_result_groups;
-		num_index_tuples_examined = distinct_rows_examined;
-	}
 
 	/*
 	 * Index tuples covered by the index conditions alone (the swept
@@ -10904,6 +10910,92 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 
 	/* Finalised below once index_tuple_width is known. */
 	Cardinality	saop_pages_per_worker = 0;
+
+	index_tuple_width = yb_get_index_tuple_width(index, baserel_oid,
+												 is_primary_index);
+
+	ybctid_width = yb_get_ybctid_width(baserel_oid, index, is_primary_index);
+	path->ybctid_width = ybctid_width;
+
+	/*
+	 * Effective per-row width of an on-disk secondary index entry: the
+	 * indexed columns plus the encoded base-table ybctid that DocDB
+	 * stores with each row.  index_tuple_width's HIDDEN_COLUMNS_SIZE
+	 * filler under-approximates the ybctid encoding, so swap it for
+	 * the real encoded width when sizing parallel-range partitions.
+	 *
+	 * For a PK the entry is the whole base row, so the encoded-key
+	 * overhead (which would also be data-type/composite dependent) is a
+	 * small share of the row width; the HIDDEN_COLUMNS_SIZE filler is
+	 * close enough for partition sizing, so leave index_tuple_width as is.
+	 */
+	int32		disk_index_tuple_width =
+		(is_primary_index ?
+		 index_tuple_width :
+		 (index_tuple_width - HIDDEN_COLUMNS_SIZE + ybctid_width));
+
+	if (path->path.parallel_workers > 0)
+	{
+		parallel_divisor = get_parallel_divisor(&path->path);
+		path->path.rows = clamp_row_est(path->path.rows / parallel_divisor);
+
+		/*
+		 * Divide the work of the scan among the executors that get one of
+		 * the parallel ranges it reads, see yb_get_parallel_divisor.  The
+		 * row estimate above keeps the divisor of all the workers, which
+		 * Gather multiplies back.
+		 *
+		 * The scan reads the ranges that hold the tuples its index
+		 * conditions select.  Without a condition on the first index column
+		 * those tuples are spread over every range of the index.  The
+		 * elements of an IN list are spread over the ranges of its bounding
+		 * range, in at most one range for each element unless the selected
+		 * tuples fill more.
+		 */
+		Cardinality	ranges;
+
+		if (index_conditions_on_each_column[0] == NIL)
+			ranges = yb_parallel_ranges(index->tuples, disk_index_tuple_width);
+		else
+		{
+			ranges = yb_parallel_ranges(num_index_tuples_in_range_total,
+										disk_index_tuple_width);
+			if (num_sa_scans > 1.0)
+				ranges =
+					Max(ranges,
+						Min(num_sa_scans,
+							yb_parallel_ranges(saop_bounding_range_selectivity *
+											   index->tuples,
+											   disk_index_tuple_width)));
+		}
+
+		parallel_divisor = yb_get_parallel_divisor(&path->path, ranges);
+
+		adjusted_index_tuples = index->tuples / parallel_divisor;
+		num_seeks = ceil(num_seeks / parallel_divisor);
+		num_nexts = ceil(num_nexts / parallel_divisor);
+		num_prevs = ceil(num_prevs / parallel_divisor);
+	}
+
+	pfree(index_conditions_on_each_column);
+
+	/*
+	 * Index tuples that match the index conditions and remote index filters,
+	 * i.e. the rows the index side hands on, and the rows in range the remote
+	 * index filters are evaluated on.  A distinct index scan hands on one row
+	 * per result group, and its filters see the rows the skip loop examines.
+	 */
+	num_index_tuples_matched =
+		clamp_row_est(index_selectivity * adjusted_index_tuples);
+
+	Cardinality	num_index_tuples_examined =
+		clamp_row_est(index_conditions_selectivity * adjusted_index_tuples);
+
+	if (is_distinct_scan)
+	{
+		num_index_tuples_matched = distinct_result_groups;
+		num_index_tuples_examined = distinct_rows_examined;
+	}
 
 	/*
 	 * Estimate the selectivity of the final result. We already computed
@@ -10975,9 +11067,6 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	first_fetch_limit = yb_first_fetch_limit(root, &path->path,
 											 local_clauses != NIL);
 
-	index_tuple_width = yb_get_index_tuple_width(index, baserel_oid,
-												 is_primary_index);
-
 	/*
 	 * Per-worker SAOP page floor.  A colocated PK SAOP is dispatched by pggate
 	 * as one ybctid batch to the single colocated tablet
@@ -11012,10 +11101,8 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	}
 
 	/*
-	 * Compute ybctid and the final result width.
+	 * Compute the final result width.
 	 */
-	ybctid_width = yb_get_ybctid_width(baserel_oid, index, is_primary_index);
-	path->ybctid_width = ybctid_width;
 
 	docdb_result_width = yb_get_docdb_result_width(&path->path, root,
 												   true,	/* is_index_path */
@@ -11024,23 +11111,6 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 												   index_conditions,
 												   local_clauses,
 												   baserel, baserel_oid);
-
-	/*
-	 * Effective per-row width of an on-disk secondary index entry: the
-	 * indexed columns plus the encoded base-table ybctid that DocDB
-	 * stores with each row.  index_tuple_width's HIDDEN_COLUMNS_SIZE
-	 * filler under-approximates the ybctid encoding, so swap it for
-	 * the real encoded width when sizing parallel-range partitions.
-	 *
-	 * For a PK the entry is the whole base row, so the encoded-key
-	 * overhead (which would also be data-type/composite dependent) is a
-	 * small share of the row width; the HIDDEN_COLUMNS_SIZE filler is
-	 * close enough for partition sizing, so leave index_tuple_width as is.
-	 */
-	int32		disk_index_tuple_width =
-		(is_primary_index ?
-		 index_tuple_width :
-		 (index_tuple_width - HIDDEN_COLUMNS_SIZE + ybctid_width));
 
 	/*
 	 * Compute the cost of transfering ybctids from DocDB.
