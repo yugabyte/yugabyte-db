@@ -152,6 +152,7 @@ The following statements don't take part in this ordering, and can run alongside
 - `REFRESH MATERIALIZED VIEW CONCURRENTLY`.
 - DDL replayed during a backup restore or database clone.
 - `ANALYZE` run by the [Auto Analyze](../../../additional-features/auto-analyze/) service. An `ANALYZE` that you run yourself does wait its turn.
+- Certain internal operations, such as the session cleanup done by `DISCARD`, temporary schema setup, and replication origin setup.
 
 Role and privilege changes do take part, with some differences because roles are shared by all databases. See [Role and password changes](#role-and-password-changes).
 
