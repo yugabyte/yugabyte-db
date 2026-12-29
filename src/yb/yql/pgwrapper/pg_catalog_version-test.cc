@@ -950,6 +950,8 @@ TEST_F(PgCatalogVersionTest, ConnectDuringDropDatabase) {
   {
     auto conn_test = ASSERT_RESULT(ConnectToDB(kTestDatabase));
     ASSERT_OK(conn_test.Execute("CREATE TABLE t (k INT)"));
+    // On this branch a plain CREATE TABLE does not increment the catalog version.
+    ASSERT_OK(conn_test.Execute("ALTER TABLE t ADD COLUMN v INT"));
   }
   WaitForCatalogVersionToPropagate();
 
