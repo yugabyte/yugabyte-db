@@ -92,6 +92,16 @@ public class RemoveLaunchSshKey extends NodeTaskBase {
     AccessKey accessKey =
         AccessKey.getOrBadRequest(
             provider.getUuid(), cluster.userIntent.getAccessKeyCodeForProvider(provider.getUuid()));
+    // YBA keeps only the private key of an uploaded key. Rotation reads the public key of both the
+    // old and the new key, so a universe on such a key was never rotated, and its launch key is
+    // that key.
+    if (StringUtils.isBlank(accessKey.getKeyInfo().publicKey)) {
+      log.info(
+          "Access key {} has no public key, so {} still has its launch key; nothing to remove",
+          accessKey.getKeyCode(),
+          node.nodeName);
+      return;
+    }
     String currentKey = accessKey.getPublicKeyContent();
     // Otherwise every launch key, even the current one, would compare as stale.
     if (keyTypeAndBody(currentKey) == null) {

@@ -58,6 +58,15 @@ public class AeonIntegration extends Model {
   /** Where collectors push to: YBM's ingest endpoint unless set otherwise, as BYOC does. */
   private String ingestUrl;
 
+  /**
+   * How often the DB nodes of the universes sending through this integration are scraped for it, in
+   * seconds. A universe records what its nodes were last given in {@code
+   * paMetricsScrapeIntervalSec}.
+   */
+  private int metricsScrapeIntervalSec = DEFAULT_METRICS_SCRAPE_INTERVAL_SEC;
+
+  public static final int DEFAULT_METRICS_SCRAPE_INTERVAL_SEC = 30;
+
   @Encrypted @ToString.Exclude @JsonIgnore private String serviceKey;
 
   // Read from the service key's token.

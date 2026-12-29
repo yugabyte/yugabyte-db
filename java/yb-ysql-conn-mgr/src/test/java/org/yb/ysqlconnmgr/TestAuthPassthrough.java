@@ -36,6 +36,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
+import org.yb.util.BuildTypeUtil;
 import org.yb.util.RequiresLinux;
 import org.yb.minicluster.LogErrorListener;
 import org.yb.minicluster.MiniYBClusterBuilder;
@@ -882,6 +883,11 @@ public class TestAuthPassthrough extends BaseYsqlConnMgr {
             error.getMessage().contains(testCase[1]));
       }
       serverIds.add(waitForAuthPassthroughServerId(tailer));
+      // The client gets the FATAL while conn mgr still drains the control backend; wait for the
+      // rejection, logged after the backend is back in the pool, so the next login can reuse it.
+      assertNotNull("Expected auth rejection log line for '" + testCase[0] + "'",
+          tailer.waitForLogRegex("host based authentication rejected",
+              BuildTypeUtil.adjustTimeout(10), TimeUnit.SECONDS));
     }
 
     tailer.skipToEnd();

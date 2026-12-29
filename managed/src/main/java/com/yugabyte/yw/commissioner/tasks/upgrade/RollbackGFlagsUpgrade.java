@@ -11,6 +11,7 @@ import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.tasks.subtasks.SetFlagInMemory;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.XClusterUniverseService;
+import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.audit.AuditService;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.controllers.handlers.GFlagsAuditHandler;
@@ -55,8 +56,14 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
       BaseTaskDependencies baseTaskDependencies,
       XClusterUniverseService xClusterUniverseService,
       AuditService auditService,
-      GFlagsAuditHandler gFlagsAuditHandler) {
-    super(baseTaskDependencies, xClusterUniverseService, auditService, gFlagsAuditHandler);
+      GFlagsAuditHandler gFlagsAuditHandler,
+      AeonMetricsExport aeonMetricsExport) {
+    super(
+        baseTaskDependencies,
+        xClusterUniverseService,
+        auditService,
+        gFlagsAuditHandler,
+        aeonMetricsExport);
   }
 
   /** The failed task's checkpoint has the target this rollback diffs against. */
