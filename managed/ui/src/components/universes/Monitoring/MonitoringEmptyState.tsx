@@ -6,21 +6,25 @@ import { RbacValidator } from '@app/redesign/features/rbac/common/RbacApiPermVal
 import DatabasesIcon from '@app/redesign/assets/monitoring/databases-nav.svg';
 import ClusterLoadIcon from '@app/redesign/assets/monitoring/cluster-load-nav.svg';
 import BookIcon from '@app/redesign/assets/book_open_blue.svg';
+import { PerfAdvisorEmptyReason } from './perfAdvisorEmptyReason';
 
 const { Box, Link, Typography } = mui;
 
-const PERF_ADVISOR_DOCS_URL =
-  'https://docs.yugabyte.com/preview/yugabyte-platform/alerts-monitoring/performance-advisor/';
+const DOCS_URL = 'https://docs.yugabyte.com/stable/yugabyte-platform';
 
 const ACCENT = '#2b59c3';
 
 // Set explicitly: legacy stylesheets size paragraphs inside tabs.
 const BODY_TEXT = { fontSize: '13px', lineHeight: '16px', fontWeight: 400 };
 
-/** What a gated Monitoring view needs to offer its enable action. */
-export interface MonitoringGate {
+/** Why a Monitoring view is empty, and the actions its empty state can offer. */
+export interface MonitoringEmptyStateInfo {
+  reason: PerfAdvisorEmptyReason;
+  // Where Connected mode sends the data.
+  destination?: string;
   onEnable: () => void;
-  disabled: boolean;
+  enableDisabled: boolean;
+  onRetry: () => void;
 }
 
 export const MonitoringEmptyStateKind = {
@@ -35,16 +39,30 @@ const ICONS: Record<MonitoringEmptyStateKind, FC<SVGProps<SVGSVGElement>>> = {
   [MonitoringEmptyStateKind.CLUSTER_LOAD]: ClusterLoadIcon
 };
 
+const DOCS: Record<MonitoringEmptyStateKind, string> = {
+  [MonitoringEmptyStateKind.DATABASES]: `${DOCS_URL}/troubleshoot/universe-issues/#perf-advisor-collector`,
+  [MonitoringEmptyStateKind.CLUSTER_LOAD]: `${DOCS_URL}/alerts-monitoring/cluster-load/`
+};
+
+const BUTTON_SX = {
+  height: '32px',
+  padding: '4px 12px',
+  borderRadius: '8px',
+  fontSize: '13px',
+  lineHeight: '16px',
+  fontWeight: 600
+};
+
 interface MonitoringEmptyStateProps {
   kind: MonitoringEmptyStateKind;
   universeUuid: string;
-  gate: MonitoringGate;
+  info: MonitoringEmptyStateInfo;
 }
 
 export const MonitoringEmptyState: FC<MonitoringEmptyStateProps> = ({
   kind,
   universeUuid,
-  gate
+  info
 }) => {
   const { t } = useTranslation('translation', {
     keyPrefix: 'clusterDetail.monitoring.emptyState'
@@ -53,6 +71,19 @@ export const MonitoringEmptyState: FC<MonitoringEmptyStateProps> = ({
   const requirement =
     kind === MonitoringEmptyStateKind.DATABASES ? 'perfMonitoring' : 'advancedObservability';
   const Icon = ICONS[kind];
+  const { reason } = info;
+  const canEnable =
+    reason === PerfAdvisorEmptyReason.ENABLE || reason === PerfAdvisorEmptyReason.PAUSED;
+  const values = {
+    feature: t(`${kind}.title`),
+    requirement: t(`${requirement}.name`),
+    destination: info.destination
+  };
+  const notes = canEnable
+    ? [`${requirement}.note`, ...(reason === PerfAdvisorEmptyReason.PAUSED ? ['paused'] : [])]
+    : reason === PerfAdvisorEmptyReason.CONNECTED && !info.destination
+      ? ['connectedUnnamed']
+      : [reason];
 
   return (
     <Box
@@ -99,25 +130,29 @@ export const MonitoringEmptyState: FC<MonitoringEmptyStateProps> = ({
           <Typography component="p" sx={{ '&&': { ...BODY_TEXT, margin: 0, color: '#4e5f6d' } }}>
             {t(`${kind}.description`)}
           </Typography>
-          <Typography
-            component="p"
-            sx={{
-              '&&': { ...BODY_TEXT, margin: '12px 0 0', color: '#0b1117' },
-              '& strong': { fontSize: 'inherit', fontWeight: 600 }
-            }}
-          >
-            <Trans
-              t={t}
-              i18nKey={`${requirement}.note`}
-              values={{ feature: t(`${kind}.title`) }}
-              components={{
-                bold: <strong />,
-                line: <Box component="span" sx={{ display: 'block', mt: '4px' }} />
+          {notes.map((note) => (
+            <Typography
+              key={note}
+              component="p"
+              data-testid={`MonitoringEmptyState-${kind}-${note.split('.')[0]}`}
+              sx={{
+                '&&': { ...BODY_TEXT, margin: '12px 0 0', color: '#0b1117' },
+                '& strong': { fontSize: 'inherit', fontWeight: 600 }
               }}
-            />
-          </Typography>
+            >
+              <Trans
+                t={t}
+                i18nKey={note}
+                values={values}
+                components={{
+                  bold: <strong />,
+                  line: <Box component="span" sx={{ display: 'block', mt: '4px' }} />
+                }}
+              />
+            </Typography>
+          ))}
         </Box>
-        <Box sx={{ display: 'flex', gap: '7px' }}>
+        {canEnable && (
           <RbacValidator
             isControl
             accessRequiredOn={{
@@ -127,24 +162,27 @@ export const MonitoringEmptyState: FC<MonitoringEmptyStateProps> = ({
           >
             <YBButton
               variant="primary"
-              disabled={gate.disabled}
-              onClick={gate.onEnable}
+              disabled={info.enableDisabled || reason === PerfAdvisorEmptyReason.PAUSED}
+              onClick={info.onEnable}
               dataTestId={`MonitoringEmptyState-${kind}-Enable`}
-              sx={{
-                height: '32px',
-                padding: '4px 12px',
-                borderRadius: '8px',
-                fontSize: '13px',
-                lineHeight: '16px',
-                fontWeight: 600
-              }}
+              sx={BUTTON_SX}
             >
               {t(`${requirement}.enable`)}
             </YBButton>
           </RbacValidator>
-        </Box>
+        )}
+        {reason === PerfAdvisorEmptyReason.STATUS_ERROR && (
+          <YBButton
+            variant="secondary"
+            onClick={info.onRetry}
+            dataTestId={`MonitoringEmptyState-${kind}-Retry`}
+            sx={BUTTON_SX}
+          >
+            {t('retry')}
+          </YBButton>
+        )}
         <Link
-          href={PERF_ADVISOR_DOCS_URL}
+          href={DOCS[kind]}
           target="_blank"
           rel="noopener noreferrer"
           underline="always"
@@ -171,7 +209,7 @@ export const MonitoringEmptyState: FC<MonitoringEmptyStateProps> = ({
           >
             <BookIcon width={16} height={16} />
           </Box>
-          {t(`${requirement}.learnMore`)}
+          {t('learnMore')}
         </Link>
       </Box>
     </Box>

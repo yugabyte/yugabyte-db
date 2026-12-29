@@ -10,8 +10,8 @@ import { usePerfAdvisorRuntimeConfigs } from '../AttachUniverseToPerfAdvisor/use
 import { MetricsContainerWidthContext } from '../../metrics/MetricsContainerWidthContext';
 import {
   MonitoringEmptyState,
-  MonitoringEmptyStateKind,
-  MonitoringGate
+  MonitoringEmptyStateInfo,
+  MonitoringEmptyStateKind
 } from './MonitoringEmptyState';
 import {
   MetricsSubTab,
@@ -76,9 +76,9 @@ interface MonitoringTabProps {
   isPerfAdvisorPending: boolean;
   classicMetrics: ReactNode;
   queries: ReactNode;
-  // When set, the view it unlocks is listed with an empty state while it is off.
-  perfMonitoringGate?: MonitoringGate;
-  advancedObservabilityGate?: MonitoringGate;
+  // When set, the view is listed with an empty state that says why it has no data.
+  databasesEmptyState?: MonitoringEmptyStateInfo;
+  clusterLoadEmptyState?: MonitoringEmptyStateInfo;
 }
 
 const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
@@ -93,8 +93,8 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
   isPerfAdvisorPending,
   classicMetrics,
   queries,
-  perfMonitoringGate,
-  advancedObservabilityGate,
+  databasesEmptyState,
+  clusterLoadEmptyState,
   location,
   router
 }) => {
@@ -133,6 +133,8 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
     showClusterLoad: boolean;
     showDatabases: boolean;
     registrationMode?: PaRegistrationMode;
+    databasesEmptyState?: MonitoringEmptyStateInfo;
+    clusterLoadEmptyState?: MonitoringEmptyStateInfo;
   } | null>(null);
   if (!isPerfAdvisorPending) {
     settledPerfAdvisor.current = {
@@ -140,7 +142,9 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
       showAdvancedMetrics,
       showClusterLoad,
       showDatabases,
-      registrationMode
+      registrationMode,
+      databasesEmptyState,
+      clusterLoadEmptyState
     };
   }
   const settled =
@@ -152,11 +156,21 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
   const showPaDatabases =
     (useSettled ? settled.showDatabases : showDatabases) && !!showDatabasesView;
   const paRegistrationMode = useSettled ? settled.registrationMode : registrationMode;
-  // While Perf Advisor's state loads there is nothing to gate yet.
-  const clusterLoadGate =
-    !isPaPending && !showPaClusterLoad ? advancedObservabilityGate : undefined;
-  const databasesGate =
-    !isPaPending && !showPaDatabases && showDatabasesView ? perfMonitoringGate : undefined;
+  // Kept with the other settled values: while the status reloads its data is empty, which must
+  // not turn into an Enable offer on a universe that is, say, Connected.
+  const clusterLoadEmpty = isPaPending
+    ? undefined
+    : useSettled
+      ? settled.clusterLoadEmptyState
+      : clusterLoadEmptyState;
+  const databasesEmpty =
+    isPaPending || !showDatabasesView
+      ? undefined
+      : useSettled
+        ? settled.databasesEmptyState
+        : databasesEmptyState;
+  const clusterLoadEmptyInfo = showPaClusterLoad ? undefined : clusterLoadEmpty;
+  const databasesEmptyInfo = showPaDatabases ? undefined : databasesEmpty;
 
   // Empty while Perf Advisor's state loads, since either view may be the one shown.
   const metricsSubTabs: MetricsSubTab[] = isPaPending
@@ -171,8 +185,8 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
       ? [MonitoringItem.METRICS]
       : []),
     ...(showQueries ? [MonitoringItem.QUERIES] : []),
-    ...(showPaClusterLoad || clusterLoadGate ? [MonitoringItem.CLUSTER_LOAD] : []),
-    ...(showPaDatabases || databasesGate ? [MonitoringItem.DATABASES] : [])
+    ...(showPaClusterLoad || clusterLoadEmptyInfo ? [MonitoringItem.CLUSTER_LOAD] : []),
+    ...(showPaDatabases || databasesEmptyInfo ? [MonitoringItem.DATABASES] : [])
   ];
   const getItemPath = (target: MonitoringItem) =>
     getMonitoringItemPath(universeUuid, target, metricsSubTabs[0]);
@@ -248,21 +262,21 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
     if (item === MonitoringItem.QUERIES) {
       return queries;
     }
-    if (item === MonitoringItem.CLUSTER_LOAD && clusterLoadGate) {
+    if (item === MonitoringItem.CLUSTER_LOAD && clusterLoadEmptyInfo) {
       return (
         <MonitoringEmptyState
           kind={MonitoringEmptyStateKind.CLUSTER_LOAD}
           universeUuid={universeUuid}
-          gate={clusterLoadGate}
+          info={clusterLoadEmptyInfo}
         />
       );
     }
-    if (item === MonitoringItem.DATABASES && databasesGate) {
+    if (item === MonitoringItem.DATABASES && databasesEmptyInfo) {
       return (
         <MonitoringEmptyState
           kind={MonitoringEmptyStateKind.DATABASES}
           universeUuid={universeUuid}
-          gate={databasesGate}
+          info={databasesEmptyInfo}
         />
       );
     }

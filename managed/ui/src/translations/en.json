@@ -703,7 +703,8 @@
           "inProgress": "Updating Performance Monitoring for {{universeName}}...",
           "perfMonitoringEnabled": "Performance Monitoring enabled for {{universeName}}. Databases is now available.",
           "advancedObservabilityEnabled": "Advanced Observability enabled for {{universeName}}. Cluster Load is now available.",
-          "failed": "Failed to update Performance Monitoring for {{universeName}}."
+          "failed": "Failed to update Performance Monitoring for {{universeName}}.",
+          "stillRunning": "Performance Monitoring is still updating for {{universeName}}. Check the task list for its result."
         }
       },
       "crossCloudFederation": {
@@ -1402,15 +1403,22 @@
             "description": "Analyze database load and identify performance bottlenecks."
           },
           "perfMonitoring": {
+            "name": "Performance Monitoring",
             "note": "<bold>Note: {{feature}} requires Performance Monitoring on this universe.</bold>",
-            "enable": "Enable Performance Monitoring",
-            "learnMore": "Learn more about Performance Monitoring"
+            "enable": "Enable Performance Monitoring"
           },
           "advancedObservability": {
-            "note": "<bold>Note: {{feature}} requires an Advanced Observability license.</bold><line>If your organization doesn't have one, contact your Yugabyte account team.</line>",
-            "enable": "Confirm License and Enable",
-            "learnMore": "Learn more about Advanced Observability"
-          }
+            "name": "Advanced Observability",
+            "note": "<bold>{{feature}} needs Advanced Observability, a licensed feature.</bold><line>If your organization doesn't have a license, contact your Yugabyte account team.</line>",
+            "enable": "Confirm License and Enable"
+          },
+          "paused": "Resume this universe to enable {{requirement}}.",
+          "connected": "<bold>Performance data for this universe is sent to {{destination}}.</bold>",
+          "connectedUnnamed": "<bold>Performance data for this universe is sent to another destination.</bold>",
+          "noCollector": "<bold>Perf Advisor isn't set up for this YugabyteDB Anywhere.</bold><line>Set up a Perf Advisor collector to see {{feature}}.</line>",
+          "statusError": "<bold>Couldn't load the Perf Advisor status for this universe.</bold>",
+          "retry": "Retry",
+          "learnMore": "Learn more"
         },
         "metricsHeader": {
           "currentTimestamp": "Current Timestamp:",

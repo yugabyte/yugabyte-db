@@ -1,22 +1,23 @@
-import { useMutation } from 'react-query';
+import { useMutation, useQueryClient } from 'react-query';
 import { useTranslation } from 'react-i18next';
 import { useYBToast } from '@app/redesign/features-v2/universe/create-universe/helpers/ToastUtils';
-import { fetchTaskUntilItCompletes } from '../../../../../actions/xClusterReplication';
-import { PaRegistrationMode, PerfAdvisorAPI } from '../../../PerfAdvisor/api';
-import { PerfMonitoringLevel } from './perfMonitoringLevel';
+import { PaRegistrationMode, PerfAdvisorAPI, QUERY_KEY } from '../../../PerfAdvisor/api';
+import { waitForTaskEnd } from '../enable-perf-advisor/waitForTaskEnd';
 import { createErrorMessage } from '../../universe-form/utils/helpers';
+
+type EnableMode = PaRegistrationMode.BASIC | PaRegistrationMode.ADVANCED;
 
 interface UsePerfMonitoringLevelParams {
   universeUuid: string;
   universeName: string;
   paUuid: string;
-  // Called once the registration task finishes, so the caller can reload the registration status.
+  // Called once the registration task ends, so the caller can reload the registration status.
   onLevelApplied: () => void;
 }
 
 /**
  * Registers or re-registers the universe with Perf Advisor. The API only submits a task, so the
- * outcome is reported in a toast once the task finishes.
+ * outcome is reported in a toast once the task ends.
  */
 export const usePerfMonitoringLevel = ({
   universeUuid,
@@ -26,35 +27,36 @@ export const usePerfMonitoringLevel = ({
 }: UsePerfMonitoringLevelParams) => {
   const { t } = useTranslation('translation', { keyPrefix: 'universeActions.perfMonitoring' });
   const toast = useYBToast();
+  const queryClient = useQueryClient();
 
-  const getSuccessMessage = (level: PerfMonitoringLevel) =>
-    level === PerfMonitoringLevel.ADVANCED
+  const refresh = () => {
+    queryClient.invalidateQueries(QUERY_KEY.fetchUniverseRegistrationDetails);
+    onLevelApplied();
+  };
+
+  const getSuccessMessage = (mode: EnableMode) =>
+    mode === PaRegistrationMode.ADVANCED
       ? t('toast.advancedObservabilityEnabled', { universeName })
       : t('toast.perfMonitoringEnabled', { universeName });
 
   return useMutation(
-    (level: PerfMonitoringLevel) =>
-      PerfAdvisorAPI.attachUniverseToPerfAdvisor(
-        paUuid,
-        universeUuid,
-        level === PerfMonitoringLevel.ADVANCED
-          ? PaRegistrationMode.ADVANCED
-          : PaRegistrationMode.BASIC
-      ),
+    (mode: EnableMode) => PerfAdvisorAPI.attachUniverseToPerfAdvisor(paUuid, universeUuid, mode),
     {
-      onSuccess: (resp: { taskUUID?: string } | undefined, level) => {
+      onSuccess: (resp: { taskUUID?: string } | undefined, mode) => {
         if (!resp?.taskUUID) {
-          onLevelApplied();
+          refresh();
           return;
         }
         const toastId = toast.inProgress(t('toast.inProgress', { universeName }));
-        fetchTaskUntilItCompletes(resp.taskUUID, (error: boolean) => {
-          if (error) {
-            toast.error(t('toast.failed', { universeName }), toastId);
+        void waitForTaskEnd(resp.taskUUID).then((status) => {
+          if (status === 'Success') {
+            toast.success(getSuccessMessage(mode), toastId);
+          } else if (status === undefined) {
+            toast.info(t('toast.stillRunning', { universeName }), toastId);
           } else {
-            toast.success(getSuccessMessage(level), toastId);
+            toast.error(t('toast.failed', { universeName }), toastId);
           }
-          onLevelApplied();
+          refresh();
         });
       },
       onError: (error) => {

@@ -59,6 +59,7 @@ import {
   MonitoringFeature
 } from '../../../redesign/features/universe/universe-actions/perf-monitoring/EnableMonitoringFeatureModal';
 import { PaRegistrationMode } from '../../../redesign/features/PerfAdvisor/api';
+import { getPerfAdvisorEmptyReasons } from '../Monitoring/perfAdvisorEmptyReason';
 import { EncryptionAtRest } from '../../../redesign/features/universe/universe-actions/encryption-at-rest/EncryptionAtRest';
 import { EncryptionInTransit } from '../../../redesign/features/universe/universe-actions/encryption-in-transit/EncryptionInTransit';
 import { EnableYSQLModal } from '../../../redesign/features/universe/universe-actions/edit-ysql-ycql/EnableYSQLModal';
@@ -675,6 +676,7 @@ class UniverseDetail extends Component {
       const promiseState = state && getPromiseState(state);
       return !!promiseState && !promiseState.isInit() && !promiseState.isLoading();
     };
+    const isError = (state) => !!state && getPromiseState(state).isError();
 
     // Until these load, a Perf Advisor link waits rather than falling back to another view.
     const isPerfAdvisorPending =
@@ -885,25 +887,45 @@ class UniverseDetail extends Component {
     const isEditPerfMonitoringDisabled =
       isUniverseStatusPending ||
       isActionFrozen(allowedTasks, UNIVERSE_TASKS.REGISTER_UNIVERSE_TO_PERF_ADVISOR);
-    // Monitoring lists the Perf Advisor views this universe could turn on, with an empty state
-    // that enables them. Connected mode keeps its data elsewhere, so there is nothing to turn on.
-    const canGatePerfAdvisor =
-      isFeatureShown('universes.details.performance') &&
-      isEmbeddedPAEnabled &&
-      isNonEmptyArray(ybaToPaServiceDetails?.data) &&
-      !universePaused &&
-      universePaRegistrationStatus?.data?.mode !== PaRegistrationMode.ONLINE;
-    const perfMonitoringGate =
-      canGatePerfAdvisor && !universePaRegistrationStatus?.data?.success
-        ? { onEnable: showEnablePerfMonitoringFeatureModal, disabled: isPerfMonitoringDisabled }
-        : undefined;
-    const advancedObservabilityGate =
-      canGatePerfAdvisor && !universePaRegistrationStatus?.data?.advancedObservability
-        ? {
-            onEnable: showEnableAdvancedObservabilityFeatureModal,
-            disabled: isEditPerfMonitoringDisabled
-          }
-        : undefined;
+    // Databases and Cluster Load stay listed whenever the universe could show them, with an empty
+    // state that says why they have no data.
+    const universeUuid = currentUniverse.data.universeUUID;
+    const paEmptyReasons = getPerfAdvisorEmptyReasons({
+      viewsEnabled: isFeatureShown('universes.details.performance') && isEmbeddedPAEnabled,
+      collectors: {
+        loaded: isLoaded(ybaToPaServiceDetails),
+        error: isError(ybaToPaServiceDetails),
+        count: ybaToPaServiceDetails?.data?.length ?? 0
+      },
+      status: {
+        loaded: isLoaded(universePaRegistrationStatus),
+        error: isError(universePaRegistrationStatus),
+        httpStatus: universePaRegistrationStatus?.httpStatus,
+        data: universePaRegistrationStatus?.data
+      },
+      universePaused: !!universePaused
+    });
+    const getEmptyStateInfo = (reason, onEnable, enableDisabled) =>
+      reason && {
+        reason,
+        destination: paEmptyReasons.destination,
+        onEnable,
+        enableDisabled,
+        onRetry: () =>
+          isLoaded(ybaToPaServiceDetails) && !isError(ybaToPaServiceDetails)
+            ? this.props.getUniversePaRegistrationStatus(universeUuid)
+            : this.props.fetchPerfAdvisorList()
+      };
+    const databasesEmptyState = getEmptyStateInfo(
+      paEmptyReasons.databases,
+      showEnablePerfMonitoringFeatureModal,
+      isPerfMonitoringDisabled
+    );
+    const clusterLoadEmptyState = getEmptyStateInfo(
+      paEmptyReasons.clusterLoad,
+      showEnableAdvancedObservabilityFeatureModal,
+      isEditPerfMonitoringDisabled
+    );
     const isPauseUniverseDisabled =
       (universePaused && isUniverseStatusPending) ||
       this.isUniverseDeleting() ||
@@ -1020,8 +1042,8 @@ class UniverseDetail extends Component {
               showDatabases={showPerfAdvisor}
               registrationMode={universePaRegistrationStatus?.data?.mode}
               isPerfAdvisorPending={isPerfAdvisorPending}
-              perfMonitoringGate={perfMonitoringGate}
-              advancedObservabilityGate={advancedObservabilityGate}
+              databasesEmptyState={databasesEmptyState}
+              clusterLoadEmptyState={clusterLoadEmptyState}
               classicMetrics={
                 <div className="universe-detail-content-container">
                   <CustomerMetricsPanel
