@@ -104,6 +104,7 @@ class MasterCDCServiceContextImpl : public cdc::CDCServiceContext {
   }
 
   Status CheckPgSessionTxnNotAborted(uint64_t session_id) const override {
+    // Returns OK: this check only runs for virtual WAL RPCs, which are never sent to master.
     return Status::OK();
   }
 

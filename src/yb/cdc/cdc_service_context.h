@@ -51,9 +51,6 @@ class CDCServiceContext {
   // When false, the leader propagates retention barriers to all peers.
   virtual bool ShouldLocalPeerUpdateOwnBarriers() const = 0;
 
-  // Fails if the PG session with this id exists and its session-level transaction, which holds
-  // the session's advisory locks (including a walsender's replication slot lock), is aborted or
-  // may have expired.
   virtual Status CheckPgSessionTxnNotAborted(uint64_t session_id) const = 0;
 
 #ifdef __linux__
