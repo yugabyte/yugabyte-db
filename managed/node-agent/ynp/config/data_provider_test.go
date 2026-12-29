@@ -61,7 +61,10 @@ func TestFetchNodeAgentTLSCipherSuites(t *testing.T) {
 
 func TestNodeAgentTLSCipherSuitesResolver(t *testing.T) {
 	ctx := context.Background()
-	const ciphers = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+	ciphers := []string{
+		"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+		"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+	}
 	dataProvider := &MockDataProvider{tlsCipherSuites: ciphers}
 	gen := NewYNPConfigGenerator(ctx, &Args{}, dataProvider)
 	if err := gen.registerResolvers(); err != nil {
@@ -71,7 +74,7 @@ func TestNodeAgentTLSCipherSuitesResolver(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
-	if value != ciphers {
+	if got, ok := value.([]string); !ok || !slices.Equal(got, ciphers) {
 		t.Fatalf("Expected %q, got %#v", ciphers, value)
 	}
 }

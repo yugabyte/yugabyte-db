@@ -488,9 +488,8 @@ public class YNPConfigGenerator {
 
     // TLS 1.2 cipher suites the node agent accepts, passed to its installer. Empty means the
     // default; the flag is then left out and the install resets the list saved on the node.
-    ynpNode.put(
-        "node_agent_tls_cipher_suites",
-        String.join(",", NodeAgentClient.getAllowedTlsCiphers(confGetter)));
+    ArrayNode tlsCiphers = ynpNode.putArray("node_agent_tls_cipher_suites");
+    NodeAgentClient.getAllowedTlsCiphers(confGetter).forEach(tlsCiphers::add);
     // Propagate the YNP version check flag so the YNP (Go) code respects it uniformly when
     // comparing versions across all provisioning and precheck paths.
     extraNode.put(

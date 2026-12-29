@@ -7,7 +7,6 @@ import (
 	"node-agent/model"
 	"node-agent/util"
 	"node-agent/ynp/yba"
-	"strings"
 )
 
 // nodeAgentTLSCipherSuitesRuntimeKey is the YBA runtime config with the node agent TLS cipher suites.
@@ -24,7 +23,7 @@ type ResolverDataProvider interface {
 	GetInstanceType(ctx context.Context) (*model.NodeInstanceType, error)
 	GetTmpDirectory(ctx context.Context) (string, error)
 	GetNodeAgentPort(ctx context.Context) (string, error)
-	GetNodeAgentTLSCipherSuites(ctx context.Context) (string, error)
+	GetNodeAgentTLSCipherSuites(ctx context.Context) ([]string, error)
 	GetCertificateName(ctx context.Context) (string, error)
 	GetYBAInfo(ctx context.Context) (*model.YBAInfo, error)
 }
@@ -231,13 +230,15 @@ func (dp *DefaultResolverDataProvider) GetNodeAgentPort(ctx context.Context) (st
 }
 
 func (dp *DefaultResolverDataProvider) GetNodeAgentTLSCipherSuites(
-	ctx context.Context) (string, error) {
-	return strings.Join(dp.tlsCipherSuites, ","), nil
+	ctx context.Context) ([]string, error) {
+	if dp.tlsCipherSuites == nil {
+		return []string{}, nil
+	}
+	return dp.tlsCipherSuites, nil
 }
 
-// fetchNodeAgentTLSCipherSuites returns yb.node_agent.server.tls_cipher_suites from YBA as the
-// node agent installer's comma-separated --tls_cipher_suites value. It validates and returns the
-// list of the parsed cipher names.
+// fetchNodeAgentTLSCipherSuites returns yb.node_agent.server.tls_cipher_suites from YBA,
+// validated, as the list of the parsed cipher names.
 func fetchNodeAgentTLSCipherSuites(
 	ctx context.Context,
 	ybaUrl, apiKey string,

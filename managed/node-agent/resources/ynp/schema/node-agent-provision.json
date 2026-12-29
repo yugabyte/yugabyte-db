@@ -53,8 +53,9 @@
           "description": "Port for node_agent."
         },
         "node_agent_tls_cipher_suites": {
-          "type": "string",
-          "description": "Comma-separated IANA names of the TLS 1.2 cipher suites node_agent accepts. Empty means all of Go's secure suites."
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "IANA names of the TLS 1.2 cipher suites node_agent accepts. Empty means all of Go's secure suites."
         },
         "node_exporter_port": {
           "type": "integer",

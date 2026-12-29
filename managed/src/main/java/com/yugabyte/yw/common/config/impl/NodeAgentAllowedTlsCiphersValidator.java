@@ -87,7 +87,8 @@ public class NodeAgentAllowedTlsCiphersValidator implements RuntimeConfigPreChan
     }
     if (!names.isEmpty() && names.stream().noneMatch(c -> c.startsWith("TLS_ECDHE_RSA_"))) {
       throw new PlatformServiceException(
-          BAD_REQUEST, "Node agent certificates are RSA, so include a TLS_ECDHE_RSA_ suite");
+          BAD_REQUEST,
+          "Node agent certificates that YBA generates are RSA, so include a TLS_ECDHE_RSA_ suite");
     }
     return names;
   }

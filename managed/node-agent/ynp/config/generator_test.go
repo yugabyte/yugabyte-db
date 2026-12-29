@@ -20,7 +20,7 @@ type MockDataProvider struct {
 	instanceType    *model.NodeInstanceType
 	nodeInstance    *model.NodeInstance
 	certificateName string
-	tlsCipherSuites string
+	tlsCipherSuites []string
 }
 
 func (dp *MockDataProvider) Load(ctx context.Context) error {
@@ -106,7 +106,7 @@ func (dp *MockDataProvider) GetNodeAgentPort(ctx context.Context) (string, error
 	return "9070", nil
 }
 
-func (dp *MockDataProvider) GetNodeAgentTLSCipherSuites(ctx context.Context) (string, error) {
+func (dp *MockDataProvider) GetNodeAgentTLSCipherSuites(ctx context.Context) ([]string, error) {
 	return dp.tlsCipherSuites, nil
 }
 
