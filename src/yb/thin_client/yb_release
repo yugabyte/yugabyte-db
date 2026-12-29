@@ -102,7 +102,7 @@ if is_mac; then
   export YB_USE_EXTERNAL_BUILD_ROOT=1
   mkdir -p "$YB_BUILD_EXTERNAL_PARENT_DIR"
   log "Building $cmake_target (dynamic, no tcmalloc, $build_type)"
-  "$yb_src_root/yb_build.sh" "$build_type" --no-tcmalloc --no-tests --force-run-cmake --skip-java \
+  "$yb_src_root/yb_build.sh" "$build_type" --no-tcmalloc --force-run-cmake --skip-java \
     --target "$cmake_target" --write-build-descriptor "$build_descriptor"
   build_root=$( descriptor_build_root )
 
