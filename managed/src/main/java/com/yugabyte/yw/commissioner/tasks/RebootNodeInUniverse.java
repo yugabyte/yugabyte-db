@@ -90,6 +90,10 @@ public class RebootNodeInUniverse extends UniverseDefinitionTaskBase {
     }
 
     addBasicPrecheckTasks();
+    // The master restarts after the reboot and YBA pushes it the key.
+    if (currentNode.isMaster && checksUniverseKeyOnThisTry(universe)) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
     createNodePrecheckTasks(
         currentNode,
         currentNode.getAllProcesses(),

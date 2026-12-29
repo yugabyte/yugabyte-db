@@ -10,6 +10,7 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import com.google.common.collect.ImmutableSet;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.models.ScopedRuntimeConfig;
+import com.yugabyte.yw.models.helpers.CommonUtils;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -55,6 +56,7 @@ public class YBAUpgradePrecheck {
 
     @JsonProperty Map<String, NodeInstanceConfig> nodeInstancesWithoutNodeAgents = new HashMap<>();
     @JsonProperty Map<String, UniverseConfig> ineligibleUniverses = new HashMap<>();
+    @JsonProperty String fipsEntropySourceError;
   }
 
   static class NodeInstanceConfig {
@@ -306,6 +308,15 @@ public class YBAUpgradePrecheck {
           precheckOutput.passed = false;
         }
       }
+    }
+    // The new version refuses to start in FIPS mode where /dev/random cannot seed the FIPS module.
+    if (config.getBoolean(CommonUtils.FIPS_ENABLED)) {
+      EntropySourceConfig.checkFipsEntropySource()
+          .ifPresent(
+              problem -> {
+                precheckOutput.fipsEntropySourceError = problem;
+                precheckOutput.passed = false;
+              });
     }
     try {
       log.info(

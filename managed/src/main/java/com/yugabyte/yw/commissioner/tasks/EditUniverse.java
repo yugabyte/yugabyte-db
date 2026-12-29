@@ -113,6 +113,7 @@ public class EditUniverse extends EditUniverseTaskBase {
         universe,
         PlacementInfoUtil.getNodesToProvision(taskParams().nodeDetailsSet),
         CapacityReservationUtil.OperationType.EDIT);
+    createCheckUniverseKeyForAddedMasters(universe);
     createComprehensivePrecheckTasks(universe);
     if (universe.getUniverseDetails().getPrimaryCluster().isGeoPartitioned()
         && universe.getUniverseDetails().getPrimaryCluster().userIntent.enableYSQL) {

@@ -32,7 +32,7 @@ struct ExtensionUpgradeCase {
   std::string name;
   std::function<void()> setup;
   std::function<void()> check_before_upgrade = [] {};
-  // Runs once yb-tserver kMixedModeTserverPg15 is on the current version and the other yb-tservers
+  // Runs once yb-tserver kMixedModeTserverNew is on the current version and the other yb-tservers
   // are on the old version.
   std::function<void()> check_in_mixed_mode = [] {};
   std::function<void()> check_after_upgrade = [] {};
@@ -116,11 +116,11 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
       },
       .check_before_upgrade = [check_query] { ASSERT_NO_FATALS(check_query(kAnyTserver)); },
       .check_in_mixed_mode = [check_query] {
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg15));
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg11));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverNew));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverOld));
       },
       .check_after_upgrade = [check_query] {
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg11));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverOld));
       },
     };
   }
@@ -148,11 +148,11 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
         ASSERT_NO_FATALS(check_query(kAnyTserver, /*should_fail=*/true));
       },
       .check_in_mixed_mode = [check_query] {
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg15, /*should_fail=*/false));
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg11, /*should_fail=*/true));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverNew, /*should_fail=*/false));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverOld, /*should_fail=*/true));
       },
       .check_after_upgrade = [check_query] {
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg11, /*should_fail=*/false));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverOld, /*should_fail=*/false));
       },
     };
   }
@@ -188,11 +188,11 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
       },
       .check_before_upgrade = [check] { ASSERT_NO_FATALS(check(kAnyTserver, "1.6", 4)); },
       .check_in_mixed_mode = [check] {
-        ASSERT_NO_FATALS(check(kMixedModeTserverPg15, "1.8-yb-1.0", 2));
-        ASSERT_NO_FATALS(check(kMixedModeTserverPg11, "1.6", 4));
+        ASSERT_NO_FATALS(check(kMixedModeTserverNew, "1.8-yb-1.0", 2));
+        ASSERT_NO_FATALS(check(kMixedModeTserverOld, "1.6", 4));
       },
       .check_after_upgrade = [check] {
-        ASSERT_NO_FATALS(check(kMixedModeTserverPg11, "1.8-yb-1.0", 2));
+        ASSERT_NO_FATALS(check(kMixedModeTserverOld, "1.8-yb-1.0", 2));
       },
     };
   }
@@ -252,11 +252,11 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
         ASSERT_NO_FATALS(check_query(kAnyTserver, /*should_fail=*/true));
       },
       .check_in_mixed_mode = [check_query] {
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg15, /*should_fail=*/false));
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg11, /*should_fail=*/true));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverNew, /*should_fail=*/false));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverOld, /*should_fail=*/true));
       },
       .check_after_upgrade = [this, check_query] {
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg11, /*should_fail=*/false));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverOld, /*should_fail=*/false));
         auto conn = ASSERT_RESULT(CreateConnToTs(kAnyTserver));
         auto role_count = ASSERT_RESULT(conn.FetchRow<pgwrapper::PGUint64>(
             "SELECT count(*) FROM pg_roles WHERE rolname = 'orafce_set_umask'"));
@@ -286,12 +286,12 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
       ASSERT_NO_FATALS(check());
     };
     c.check_in_mixed_mode = [check_old_objects, check = c.check_in_mixed_mode] {
-      ASSERT_NO_FATALS(check_old_objects(kMixedModeTserverPg15));
-      ASSERT_NO_FATALS(check_old_objects(kMixedModeTserverPg11));
+      ASSERT_NO_FATALS(check_old_objects(kMixedModeTserverNew));
+      ASSERT_NO_FATALS(check_old_objects(kMixedModeTserverOld));
       ASSERT_NO_FATALS(check());
     };
     c.check_after_upgrade = [check_old_objects, check = c.check_after_upgrade] {
-      ASSERT_NO_FATALS(check_old_objects(kMixedModeTserverPg11));
+      ASSERT_NO_FATALS(check_old_objects(kMixedModeTserverOld));
       ASSERT_NO_FATALS(check());
     };
     return c;
@@ -340,11 +340,11 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
       },
       .check_before_upgrade = [check_query] { ASSERT_NO_FATALS(check_query(kAnyTserver)); },
       .check_in_mixed_mode = [check_query] {
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg15));
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg11));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverNew));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverOld));
       },
       .check_after_upgrade = [this, check_query, test_file_2] {
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg11));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverOld));
         auto conn = ASSERT_RESULT(CreateConnToTs(2));
         ASSERT_OK(conn.ExecuteFormat(
             "CREATE FOREIGN TABLE sample_data_foreign2(id integer, name text) "
@@ -400,22 +400,22 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
         ASSERT_OK(ExecuteStatement(
             "INSERT INTO hint_plan.hints (norm_query_string, application_name, hints)"
             " VALUES ('EXPLAIN SELECT a FROM t_hint', '', 'IndexOnlyScan(t_hint t_hint_a_idx)');"));
-        *hints_table_oid = ASSERT_RESULT(get_hints_table_oid(kMixedModeTserverPg11));
+        *hints_table_oid = ASSERT_RESULT(get_hints_table_oid(kMixedModeTserverOld));
       },
       .check_before_upgrade = [check_query] { ASSERT_NO_FATALS(check_query(kAnyTserver, 1)); },
       .check_in_mixed_mode = [this, check_query] {
         {
-          auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg11));
+          auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverOld));
           ASSERT_OK(conn.Execute(
               "INSERT INTO hint_plan.hints (norm_query_string, application_name, hints) VALUES "
               "('EXPLAIN SELECT a FROM t_hint2', '', 'IndexOnlyScan(t_hint2 t_hint2_a_idx)');"));
-          ASSERT_NO_FATALS(check_query(kMixedModeTserverPg11, 2));
+          ASSERT_NO_FATALS(check_query(kMixedModeTserverOld, 2));
         }
-        auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg15));
+        auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverNew));
         ASSERT_OK(conn.Execute(
             "INSERT INTO hint_plan.hints (norm_query_string, application_name, hints) VALUES "
             "('EXPLAIN SELECT a FROM t_hint3', '', 'IndexOnlyScan(t_hint3 t_hint3_a_idx)');"));
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg11, 3));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverOld, 3));
 
         // Check that the hint cache invalidation trigger exists.
         auto result = ASSERT_RESULT(conn.FetchRow<pgwrapper::PGUint64>(
@@ -424,7 +424,7 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
         ASSERT_EQ(result, 1);
       },
       .check_after_upgrade = [check_query, get_hints_table_oid, hints_table_oid] {
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg11, 3));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverOld, 3));
         ASSERT_EQ(*hints_table_oid, ASSERT_RESULT(get_hints_table_oid(2)));
       },
     };
@@ -460,20 +460,20 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
       .name = "PgStatStatements",
       .setup = [this] {
         ASSERT_OK(ExecuteStatement(Format("CREATE DATABASE $0", kDb)));
-        auto conn = ASSERT_RESULT(ConnectToDb(kDb, kMixedModeTserverPg11));
+        auto conn = ASSERT_RESULT(ConnectToDb(kDb, kMixedModeTserverOld));
         ASSERT_OK(conn.Execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements"));
         ASSERT_OK(conn.Fetch("SELECT pg_stat_statements_reset()"));
         ASSERT_OK(conn.Execute(kCreateTableStmt));
       },
       .check_before_upgrade = [check_query] {
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg11, /*after_upgrade=*/false));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverOld, /*after_upgrade=*/false));
       },
       .check_in_mixed_mode = [check_query] {
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg15, /*after_upgrade=*/true));
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg11, /*after_upgrade=*/false));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverNew, /*after_upgrade=*/true));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverOld, /*after_upgrade=*/false));
       },
       .check_after_upgrade = [check_query] {
-        ASSERT_NO_FATALS(check_query(kMixedModeTserverPg11, /*after_upgrade=*/true));
+        ASSERT_NO_FATALS(check_query(kMixedModeTserverOld, /*after_upgrade=*/true));
       },
     };
   }
@@ -523,7 +523,7 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
       .setup = [this, fetch_acl, expected_acl] {
         const std::string granted_role = "dba_ops";
         const std::string delegated_role = "dba_reader";
-        auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg11));
+        auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverOld));
         const std::string owner = ASSERT_RESULT(conn.FetchRow<std::string>(
             "SELECT pg_get_userbyid(p.proowner) FROM pg_proc p "
             "WHERE p.pronamespace = 'pg_catalog'::regnamespace "
@@ -548,11 +548,11 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
             "GRANT EXECUTE ON FUNCTION pg_stat_statements_reset TO $0", delegated_role)));
         ASSERT_OK(conn.Execute("RESET SESSION AUTHORIZATION"));
 
-        *expected_acl = ASSERT_RESULT(fetch_acl(kMixedModeTserverPg11));
+        *expected_acl = ASSERT_RESULT(fetch_acl(kMixedModeTserverOld));
       },
       .check_in_mixed_mode = [check_acl] {
-        ASSERT_NO_FATALS(check_acl(kMixedModeTserverPg15));
-        ASSERT_NO_FATALS(check_acl(kMixedModeTserverPg11));
+        ASSERT_NO_FATALS(check_acl(kMixedModeTserverNew));
+        ASSERT_NO_FATALS(check_acl(kMixedModeTserverOld));
       },
       .check_after_upgrade = [check_acl] { ASSERT_NO_FATALS(check_acl(kAnyTserver)); },
     };

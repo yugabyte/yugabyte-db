@@ -34,6 +34,7 @@ import com.yugabyte.yw.common.kms.util.KeyProvider;
 import com.yugabyte.yw.common.kms.util.hashicorpvault.HashicorpVaultConfigParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
+import com.yugabyte.yw.metrics.MetricQueryHelper;
 import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AccessKeyId;
 import com.yugabyte.yw.models.Customer;
@@ -97,7 +98,11 @@ public class UniverseMetricProvider implements MetricsProvider {
           PlatformMetrics.UNIVERSE_NODE_PROVISIONED_IOPS,
           PlatformMetrics.UNIVERSE_NODE_PROVISIONED_THROUGHPUT,
           PlatformMetrics.UNIVERSE_RELEASE_FILES_STATUS,
-          PlatformMetrics.UNIVERSE_ACTIVE_TASK_CODE);
+          PlatformMetrics.UNIVERSE_ACTIVE_TASK_CODE,
+          PlatformMetrics.UNIVERSE_MOUNT_POINT,
+          PlatformMetrics.CONTAINER_RESOURCE_REQUESTS_CPU_CORES,
+          PlatformMetrics.CONTAINER_RESOURCE_REQUESTS_MEMORY_BYTES,
+          PlatformMetrics.CONTAINER_RESOURCE_LIMITS_MEMORY_BYTES);
 
   @Override
   public List<MetricSaveGroup> getMetricGroups() throws Exception {
@@ -277,6 +282,7 @@ public class UniverseMetricProvider implements MetricsProvider {
                     PlatformMetrics.UNIVERSE_RELEASE_FILES_STATUS,
                     universeFilepathMetric));
           }
+          universeGroup.metrics(mountPointMetrics(customer, universe));
           if (universe.getUniverseDetails().nodeDetailsSet != null) {
             UserIntent primaryUserIntent =
                 universe.getUniverseDetails().getPrimaryCluster().userIntent;
@@ -432,6 +438,28 @@ public class UniverseMetricProvider implements MetricsProvider {
                             PlatformMetrics.CONTAINER_RESOURCE_REQUESTS_CPU_CORES,
                             nodeDetails,
                             cpuCoreCount));
+                    universeGroup.metric(
+                        createContainerMetric(
+                            customer,
+                            universe,
+                            PlatformMetrics.CONTAINER_RESOURCE_REQUESTS_MEMORY_BYTES,
+                            nodeDetails,
+                            KubernetesUtil.getMemoryBytesForUniverseForServer(
+                                cluster.userIntent,
+                                finalUniverseOverridesAZMap,
+                                nodeDetails,
+                                false)));
+                    universeGroup.metric(
+                        createContainerMetric(
+                            customer,
+                            universe,
+                            PlatformMetrics.CONTAINER_RESOURCE_LIMITS_MEMORY_BYTES,
+                            nodeDetails,
+                            KubernetesUtil.getMemoryBytesForUniverseForServer(
+                                cluster.userIntent,
+                                finalUniverseOverridesAZMap,
+                                nodeDetails,
+                                true)));
                   }
                 }
               }
@@ -506,6 +534,35 @@ public class UniverseMetricProvider implements MetricsProvider {
       template.setLabel(KnownAlertLabels.NODE_IDENTIFIER, nodeInstance.getDetails().instanceName);
     }
     return template;
+  }
+
+  /**
+   * The mount points the universe's disk metrics are for, as the patterns YBA's own graphs filter
+   * on: {@code data} for the DB data disks, {@code other} for a provider's monitored mount roots.
+   */
+  @VisibleForTesting
+  List<Metric> mountPointMetrics(Customer customer, Universe universe) {
+    List<Metric> metrics = new ArrayList<>();
+    for (String dataMount : MetricQueryHelper.getDataMountPoints(universe).split("\\|")) {
+      metrics.add(mountPointMetric(customer, universe, dataMount, "data"));
+    }
+    String otherMounts = MetricQueryHelper.getOtherMountPoints(confGetter, universe);
+    // "#" is the placeholder YBA's graphs use when a provider monitors no other mount roots.
+    if (!"#".equals(otherMounts)) {
+      for (String otherMount : otherMounts.split("\\|")) {
+        if (StringUtils.isNotBlank(otherMount)) {
+          metrics.add(mountPointMetric(customer, universe, otherMount.trim(), "other"));
+        }
+      }
+    }
+    return metrics;
+  }
+
+  private Metric mountPointMetric(
+      Customer customer, Universe universe, String mountPoint, String mountType) {
+    return createUniverseMetric(customer, universe, PlatformMetrics.UNIVERSE_MOUNT_POINT, STATUS_OK)
+        .setKeyLabel("mountpoint", mountPoint)
+        .setKeyLabel("mount_type", mountType);
   }
 
   // Create k8s node metric.

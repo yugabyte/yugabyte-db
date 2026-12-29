@@ -1,0 +1,121 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin_rc s1_lock_parent s2_insert_child s1_commit s1_select
+step s1_begin_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step s1_lock_parent: SELECT * FROM parent WHERE k = 1 FOR UPDATE;
+k
+-
+1
+(1 row)
+
+step s2_insert_child: INSERT INTO child VALUES (2, 1); <waiting ...>
+step s1_commit: COMMIT;
+step s2_insert_child: <... completed>
+step s1_select: SELECT * FROM parent; SELECT * FROM child ORDER BY k;
+k
+-
+1
+(1 row)
+
+k|v
+-+-
+2|1
+(1 row)
+
+
+starting permutation: s1_begin_rr s1_lock_parent s2_insert_child s1_commit s1_select
+step s1_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step s1_lock_parent: SELECT * FROM parent WHERE k = 1 FOR UPDATE;
+k
+-
+1
+(1 row)
+
+step s2_insert_child: INSERT INTO child VALUES (2, 1); <waiting ...>
+step s1_commit: COMMIT;
+step s2_insert_child: <... completed>
+step s1_select: SELECT * FROM parent; SELECT * FROM child ORDER BY k;
+k
+-
+1
+(1 row)
+
+k|v
+-+-
+2|1
+(1 row)
+
+
+starting permutation: s1_begin_sr s1_lock_parent s2_insert_child s1_commit s1_select
+step s1_begin_sr: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step s1_lock_parent: SELECT * FROM parent WHERE k = 1 FOR UPDATE;
+k
+-
+1
+(1 row)
+
+step s2_insert_child: INSERT INTO child VALUES (2, 1); <waiting ...>
+step s1_commit: COMMIT;
+step s2_insert_child: <... completed>
+step s1_select: SELECT * FROM parent; SELECT * FROM child ORDER BY k;
+k
+-
+1
+(1 row)
+
+k|v
+-+-
+2|1
+(1 row)
+
+
+starting permutation: s1_begin_rc s1_insert_child s2_delete_parent s1_commit s1_select
+step s1_begin_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step s1_insert_child: INSERT INTO child VALUES (1, 1);
+step s2_delete_parent: DELETE FROM parent WHERE k = 1; <waiting ...>
+step s1_commit: COMMIT;
+step s2_delete_parent: <... completed>
+step s1_select: SELECT * FROM parent; SELECT * FROM child ORDER BY k;
+k
+-
+(0 rows)
+
+k|v
+-+-
+1| 
+(1 row)
+
+
+starting permutation: s1_begin_rr s1_insert_child s2_delete_parent s1_commit s1_select
+step s1_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step s1_insert_child: INSERT INTO child VALUES (1, 1);
+step s2_delete_parent: DELETE FROM parent WHERE k = 1; <waiting ...>
+step s1_commit: COMMIT;
+step s2_delete_parent: <... completed>
+step s1_select: SELECT * FROM parent; SELECT * FROM child ORDER BY k;
+k
+-
+(0 rows)
+
+k|v
+-+-
+1| 
+(1 row)
+
+
+starting permutation: s1_begin_sr s1_insert_child s2_delete_parent s1_commit s1_select
+step s1_begin_sr: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step s1_insert_child: INSERT INTO child VALUES (1, 1);
+step s2_delete_parent: DELETE FROM parent WHERE k = 1; <waiting ...>
+step s1_commit: COMMIT;
+step s2_delete_parent: <... completed>
+step s1_select: SELECT * FROM parent; SELECT * FROM child ORDER BY k;
+k
+-
+(0 rows)
+
+k|v
+-+-
+1| 
+(1 row)
+

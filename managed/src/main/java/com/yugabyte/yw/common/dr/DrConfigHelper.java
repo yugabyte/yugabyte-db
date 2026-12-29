@@ -19,6 +19,7 @@ import com.yugabyte.yw.commissioner.tasks.XClusterConfigTaskBase;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.SoftwareUpgradeHelper;
 import com.yugabyte.yw.common.XClusterCreatePrecheck;
+import com.yugabyte.yw.common.XClusterGlobalObjectsPrecheck;
 import com.yugabyte.yw.common.XClusterUniverseService;
 import com.yugabyte.yw.common.XClusterUtil;
 import com.yugabyte.yw.common.backuprestore.BackupHelper;
@@ -92,6 +93,7 @@ public class DrConfigHelper {
   private final AutoFlagUtil autoFlagUtil;
   private final SoftwareUpgradeHelper softwareUpgradeHelper;
   private final XClusterCreatePrecheck xClusterCreatePrecheck;
+  private final XClusterGlobalObjectsPrecheck xClusterGlobalObjectsPrecheck;
   private final CustomerConfigService customerConfigService;
   private final BackupHelper backupHelper;
   private final XClusterUniverseService xClusterUniverseService;
@@ -106,6 +108,7 @@ public class DrConfigHelper {
       Commissioner commissioner,
       SoftwareUpgradeHelper softwareUpgradeHelper,
       XClusterCreatePrecheck xClusterCreatePrecheck,
+      XClusterGlobalObjectsPrecheck xClusterGlobalObjectsPrecheck,
       AutoFlagUtil autoFlagUtil,
       YBClientService ybService,
       BackupHelper backupHelper,
@@ -117,6 +120,7 @@ public class DrConfigHelper {
     this.commissioner = commissioner;
     this.softwareUpgradeHelper = softwareUpgradeHelper;
     this.xClusterCreatePrecheck = xClusterCreatePrecheck;
+    this.xClusterGlobalObjectsPrecheck = xClusterGlobalObjectsPrecheck;
     this.autoFlagUtil = autoFlagUtil;
     this.ybService = ybService;
     this.backupHelper = backupHelper;
@@ -222,6 +226,13 @@ public class DrConfigHelper {
         bootstrapParams,
         null /* currentReplicationGroupName */,
         matviewSupported);
+
+    // It runs a query on a node of each universe, so it goes after the checks that are cheaper.
+    // It is done here and not in the task, so that a failure leaves no DR config behind.
+    if (isAutomaticDdlMode) {
+      xClusterGlobalObjectsPrecheck.verifyGlobalObjectsExistOnTarget(
+          sourceUniverse, targetUniverse);
+    }
 
     if (createForm.dryRun) {
       return new DrConfigTaskResult(null, null, "The pre-checks are successful");
@@ -455,6 +466,12 @@ public class DrConfigHelper {
 
     if (confGetter.getGlobalConf(GlobalConfKeys.xclusterEnableAutoFlagValidation)) {
       autoFlagUtil.checkPromotedAutoFlagsEquality(sourceUniverse, newTargetUniverse);
+    }
+    // Like the FIPS check above, it must fail here: a failure of the task marks the DR config and
+    // its working replication as failed.
+    if (Boolean.TRUE.equals(xClusterConfig.isAutomaticDdlMode())) {
+      xClusterGlobalObjectsPrecheck.verifyGlobalObjectsExistOnTarget(
+          sourceUniverse, newTargetUniverse);
     }
     if (replaceReplicaForm.getKubernetesResourceDetails() != null) {
       drConfig.setKubernetesResourceDetails(replaceReplicaForm.getKubernetesResourceDetails());

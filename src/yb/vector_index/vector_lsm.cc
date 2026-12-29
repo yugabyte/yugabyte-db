@@ -1404,7 +1404,7 @@ class VectorLSM<Vector, DistanceResult>::CompactionDeletions {
   // The hybrid times of the output chunks.
   VectorLSMChunkHybridTimes output_times;
 
-  // See VectorLSMOptions::compaction_frontier, null when the cutoff is kMin.
+  // See VectorLSMOptions::compaction_frontier, null when no read could miss a removed vector.
   storage::UserFrontierPtr output_frontier;
 };
 
@@ -2195,6 +2195,19 @@ auto VectorLSM<Vector, DistanceResult>::Search(
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+HybridTime VectorLSM<Vector, DistanceResult>::MinVectorHybridTime() const {
+  auto result = HybridTime::kInvalid;
+  SharedLock lock(mutex_);
+  for (const auto& chunk : immutable_chunks_) {
+    result.MakeAtMost(chunk->hybrid_times.min_vector);
+  }
+  if (mutable_chunk_) {
+    result.MakeAtMost(mutable_chunk_->min_vector_hybrid_time);
+  }
+  return result;
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 VectorLSMDeletionsLookup VectorLSM<Vector, DistanceResult>::DeletionsLookup() const {
   std::vector<ChunkIndex> indexes;
   {
@@ -2808,8 +2821,7 @@ Status VectorLSM<Vector, DistanceResult>::Flush(bool wait) {
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
-Status VectorLSM<Vector, DistanceResult>::ModifyChunkFrontiers(
-    const std::function<void(storage::UserFrontiers&)>& modify) {
+Status VectorLSM<Vector, DistanceResult>::ModifyChunkFrontiers(const FrontiersModifier& modify) {
   RETURN_NOT_OK(RUNNING_STATUS());
 
   RETURN_NOT_OK(AcquireManifest());
@@ -3467,6 +3479,10 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
     return input_failed_;
   }
 
+  const VectorLSMMergeFilter& filter() const {
+    return filter_;
+  }
+
   // The number of vectors skipped as deleted at or below the cutoff, or written above the hybrid
   // time filter of their chunk.
   size_t num_deleted() const {
@@ -3513,6 +3529,11 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
     std::swap(result, frontiers_);
     if (Valid()) {
       UpdateFrontiers();
+      // The previous output already has the frontiers of the current chunk.
+      const auto& drop_non_idempotent = lsm_.options_.drop_non_idempotent_frontiers;
+      if (result && drop_non_idempotent) {
+        drop_non_idempotent(*frontiers_);
+      }
 
       // Resetting because we need to track the frontiers update state after this call.
       frontiers_updated_ = false;
@@ -3731,6 +3752,9 @@ class VectorLSM<Vector, DistanceResult>::Merger {
         auto output_times = deletions.output_times;
         if (!merged_index || !merged_index->Size()) {
           output_times.min_vector = HybridTime::kInvalid;
+        } else if (output_times.min_vector) {
+          // The filter could drop the vectors written up to some time.
+          output_times.min_vector.MakeAtLeast(input_it.filter().MinKeptVectorHybridTime());
         }
         // Create new immutable chunk and add it to the list of new chunks.
         merged_chunks.push_back(std::make_shared<ImmutableChunk>(
@@ -3976,9 +4000,6 @@ auto VectorLSM<Vector, DistanceResult>::CollectCompactionDeletions(
     for (auto& [index, hybrid_time_filter] : chunks.saved_deletions) {
       result.lookup.Add(std::move(index), hybrid_time_filter);
     }
-    if (options_.compaction_frontier) {
-      result.output_frontier = options_.compaction_frontier(result.cutoff);
-    }
   }
   // Each input removed the vectors deleted at or below its own time already.
   output_times.deletions_applied = chunks.inputs_deletions_applied == HybridTime::kMax
@@ -4045,6 +4066,10 @@ VectorLSM<Vector, DistanceResult>::DoCompactChunks(
     return deletions_result.status();
   }
   auto& deletions = *deletions_result;
+  const auto history_cutoff = std::max(deletions.cutoff, merge_filter->HistoryCutoff());
+  if (options_.compaction_frontier && history_cutoff != HybridTime::kMin) {
+    deletions.output_frontier = options_.compaction_frontier(history_cutoff);
+  }
   const auto num_kept_deletions = deletions.kept.size();
 
   MergingIterator merge_iterator(*this, input_chunks, *merge_filter, deletions);

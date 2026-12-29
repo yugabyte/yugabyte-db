@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
@@ -61,9 +62,17 @@ func startServerHandler(cmd *cobra.Command, args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	kube, restCfg, err := kubeClient()
-	if err != nil {
-		return err
+	var (
+		kube    kubernetes.Interface
+		restCfg *rest.Config
+		pods    podSource
+		podHost func(*corev1.Pod) string
+	)
+	if pods, podHost = testPods(cfg); pods == nil {
+		if kube, restCfg, err = kubeClient(); err != nil {
+			return err
+		}
+		pods = webhook.KubePods{Client: kube}
 	}
 
 	// Lock store.
@@ -96,7 +105,6 @@ func startServerHandler(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	pods := webhook.KubePods{Client: kube}
 	masters, err := dbclient.NewMasterAPI(cfg.MasterHTTPAddresses)
 	if err != nil {
 		return err
@@ -130,6 +138,7 @@ func startServerHandler(cmd *cobra.Command, args []string) error {
 		GuardedPodNameRegex: cfg.GuardedPodNameRegex,
 		PodAddressTemplate:  cfg.PodAddressTemplate,
 		ClusterDomain:       cfg.ClusterDomain,
+		PodHost:             podHost,
 		RequestDeadline:     cfg.RequestDeadline,
 	}, g, pods)
 
@@ -182,6 +191,12 @@ func startServerHandler(cmd *cobra.Command, args []string) error {
 	// Give running checks a chance to record their results; otherwise the rows expire.
 	g.Wait(waitCtx)
 	return nil
+}
+
+// podSource reads and lists the universe's pods.
+type podSource interface {
+	webhook.PodResolver
+	guard.PodLister
 }
 
 func kubeClient() (kubernetes.Interface, *rest.Config, error) {
