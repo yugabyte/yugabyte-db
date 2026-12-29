@@ -540,6 +540,38 @@ func TestActivateCancelledRestoresPrev(t *testing.T) {
 	}
 }
 
+func TestActivateReportsLostRollbackTarget(t *testing.T) {
+	skipWithoutGnuMv(t)
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the read-only dir that makes the restore fail")
+	}
+	l, root := newTestLayout(t)
+	for _, v := range []string{"1.0.0", "2.0.0", "3.0.0"} {
+		stage(t, l, v)
+	}
+	for _, v := range []string{"1.0.0", "2.0.0"} {
+		if err := l.Activate(context.Background(), v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orig := swapLinkFn
+	t.Cleanup(func() { swapLinkFn = orig; os.Chmod(root, 0o755) })
+	swapLinkFn = func(ctx context.Context, l *Layout, name, version string) error {
+		if name == prevLinkName {
+			return orig(ctx, l, name, version)
+		}
+		// A read-only root fails the pkg swap and then the prev restore.
+		if err := os.Chmod(root, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		return errors.New("pkg swap failed")
+	}
+	err := l.Activate(context.Background(), "3.0.0")
+	if err == nil || !strings.Contains(err.Error(), "rollback target lost") {
+		t.Fatalf("got %v, want the lost rollback target reported", err)
+	}
+}
+
 func TestPruneRefusals(t *testing.T) {
 	ctx := context.Background()
 	l, root := newTestLayout(t)

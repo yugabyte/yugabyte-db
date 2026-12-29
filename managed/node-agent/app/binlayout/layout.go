@@ -89,6 +89,11 @@ var (
 	errNotReleaseDir = errors.New("not a release dir")
 )
 
+// badLink reports a link that is not a symlink into releases. Such a prev protects nothing.
+func badLink(err error) bool {
+	return errors.Is(err, errNotSymlink) || errors.Is(err, errNotReleaseDir)
+}
+
 // linkVersion returns the version that <root>/<name> points at, or "" if it does not exist.
 func (l *Layout) linkVersion(name string) (string, error) {
 	link := filepath.Join(l.root, name)
@@ -144,12 +149,17 @@ func (l *Layout) Activate(ctx context.Context, version string) (err error) {
 		return nil
 	}
 	if active != "" {
-		// An unreadable prev protects nothing, so there is nothing to put back.
+		// Any read error other than a bad link may hide the rollback target, so keep it.
 		oldPrev, prevErr := l.PreviousVersion()
+		if prevErr != nil && !badLink(prevErr) {
+			return prevErr
+		}
 		// Set before the swap: a cancelled ctx can fail it after mv already moved prev.
 		defer func() {
 			if err != nil && prevErr == nil {
-				l.restorePrev(ctx, oldPrev)
+				if restoreErr := l.restorePrev(ctx, oldPrev); restoreErr != nil {
+					err = errors.Join(err, restoreErr)
+				}
 			}
 		}()
 		if err := swapLinkFn(ctx, l, prevLinkName, active); err != nil {
@@ -175,8 +185,8 @@ var swapLinkFn = func(ctx context.Context, l *Layout, name, version string) erro
 }
 
 // restorePrev points prev back at version, or removes it if version is "", after a failed
-// Activate. Otherwise prev names the still active version and the rollback target is lost.
-func (l *Layout) restorePrev(ctx context.Context, version string) {
+// Activate. If it fails, prev names the still active version and the rollback target is lost.
+func (l *Layout) restorePrev(ctx context.Context, version string) error {
 	// Restore even if ctx was cancelled, which is a common cause of the failure.
 	ctx = context.WithoutCancel(ctx)
 	var err error
@@ -188,8 +198,10 @@ func (l *Layout) restorePrev(ctx context.Context, version string) {
 		err = l.swapLink(ctx, prevLinkName, version)
 	}
 	if err != nil {
-		util.FileLogger().Errorf(ctx, "Failed to restore prev link in %s: %s", l.root, err)
+		return fmt.Errorf("rollback target lost, failed to restore prev link in %s: %w", l.root,
+			err)
 	}
+	return nil
 }
 
 // swapLink points <root>/<name> at version with one rename.
@@ -207,7 +219,8 @@ func (l *Layout) swapLink(ctx context.Context, name, version string) error {
 }
 
 // Prune removes every release that pkg and prev do not point at, as rollback uses only those.
-// Call it after the new version restarts.
+// It skips, with a warning, a version whose trash path an earlier Prune left behind. Call it
+// after the new version restarts.
 func (l *Layout) Prune(ctx context.Context) ([]string, error) {
 	protected, err := l.protectedVersions(ctx)
 	if err != nil {
@@ -288,7 +301,7 @@ func (l *Layout) protectedVersions(ctx context.Context) (map[string]bool, error)
 	}
 	protected := map[string]bool{active: true}
 	prev, err := l.PreviousVersion()
-	if errors.Is(err, errNotSymlink) || errors.Is(err, errNotReleaseDir) {
+	if badLink(err) {
 		util.FileLogger().Warnf(ctx, "Ignoring prev link in %s: %s", l.root, err)
 	} else if err != nil {
 		return nil, err
