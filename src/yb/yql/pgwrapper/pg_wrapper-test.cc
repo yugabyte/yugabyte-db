@@ -1210,6 +1210,12 @@ TEST_F_EX(
   // not an entry in the response errors map (backward compatibility with YBA).
   ASSERT_OK(ValidateFlagLegacyOnTServer(0, "vmodule", "foo=1"));
   ASSERT_NOK(ValidateFlagLegacyOnTServer(0, "vmodule", "foo="));
+
+  // Users can drop the yugabyte database.
+  conn = ASSERT_RESULT(ConnectToDB("template1"));
+  ASSERT_OK(conn.Execute("DROP DATABASE yugabyte"));
+  resp = ASSERT_RESULT(ValidateFlagOnTServer(0, {{"ysql_pg_conf_csv", "work_mem=8MB"}}));
+  ASSERT_EQ(resp.errors_size(), 0) << resp.ShortDebugString();
 }
 
 // The DDL mode flags depend on each other both ways, so no single-flag write can move them out of

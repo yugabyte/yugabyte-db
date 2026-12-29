@@ -851,7 +851,7 @@ std::map<std::string, std::string> TabletServer::ValidateConfCsvViaPg(
   auto paths = std::move(*paths_result);
 
   auto conn_result = CreateInternalPGConn(
-      "yugabyte", kDefaultInternalPgUser, /*simple_query_protocol=*/false, deadline);
+      "template1", kDefaultInternalPgUser, /*simple_query_protocol=*/false, deadline);
   if (!conn_result.ok()) return fail_all(conn_result.status());
   auto conn = std::move(*conn_result);
 
