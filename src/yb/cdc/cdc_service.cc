@@ -45,6 +45,7 @@
 
 #include "yb/common/colocated_util.h"
 #include "yb/common/common_util.h"
+#include "yb/common/pgsql_error.h"
 #include "yb/common/wire_protocol.h"
 #include "yb/common/xcluster_util.h"
 
@@ -5778,7 +5779,8 @@ void CDCServiceImpl::InitVirtualWALForCDC(
             "Failed to create VirtualWAL for stream: $0 & session_id: $1 as max capacity reached "
             "for VirtualWAL "
             "on tserver",
-            stream_id, session_id),
+            stream_id, session_id)
+            .CloneAndAddErrorCode(PgsqlError(YBPgErrorCode::YB_PG_CONFIGURATION_LIMIT_EXCEEDED)),
         resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
 
     virtual_wal = std::make_shared<CDCSDKVirtualWAL>(
