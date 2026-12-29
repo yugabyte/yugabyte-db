@@ -53,6 +53,7 @@ var UpgradeChecks = []Check{
 	checks.Prometheus,
 	checks.NonRootUpgradeCheck,
 	checks.ServicesRunningCheck,
+	checks.NewServicePorts,
 	checks.Glibc,
 	checks.Logrotate,
 }

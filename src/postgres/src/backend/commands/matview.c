@@ -361,8 +361,6 @@ RefreshMatViewByOid(Oid matviewOid, bool is_create, bool skipData,
 	/*
 	 * YB: Required to allow the creation for the temp table since we directly
 	 * call make_new_heap instead of going through DefineRelation.
-	 * For postgres xid cleanup, mark the current transaction as using
-	 * temp tables.
 	 *
 	 * Both concurrent and in-place refresh use temp tables. During a major
 	 * YSQL upgrade, catalog modifications are blocked unless
@@ -371,10 +369,7 @@ RefreshMatViewByOid(Oid matviewOid, bool is_create, bool skipData,
 	 * refresh_by_match_merge are allowed during upgrade.
 	 */
 	if (yb_in_place_refresh)
-	{
 		YBCDdlEnableForceCatalogModification();
-		YbSetTxnUsesTempRel();
-	}
 
 	/*
 	 * YB: for CREATE MATERIALIZED VIEW, write the rows into the view directly.

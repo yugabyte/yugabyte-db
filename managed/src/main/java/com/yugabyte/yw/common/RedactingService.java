@@ -169,6 +169,11 @@ public class RedactingService {
           .add("$..PASSWORD")
           // Dynatrace API token
           .add("$..apiToken")
+          // Alert channel token auth and Slack/webhook URLs
+          .add("$..tokenValue")
+          .add("$..webhookUrl")
+          // OTLP headers: names are user-chosen, so every value
+          .add("$..config.headers.*")
           // YugabyteDB Aeon service key of an Aeon integration
           .add("$..service_key")
           .build();

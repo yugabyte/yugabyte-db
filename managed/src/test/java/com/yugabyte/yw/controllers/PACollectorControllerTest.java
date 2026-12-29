@@ -16,6 +16,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.BAD_REQUEST;
@@ -24,9 +25,12 @@ import static play.test.Helpers.contentAsString;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableList;
+import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.RegisterUniverseWithPACollector;
 import com.yugabyte.yw.commissioner.tasks.UnregisterUniverseFromPACollector;
+import com.yugabyte.yw.commissioner.tasks.upgrade.KubernetesRegisterUniverseWithPACollector;
 import com.yugabyte.yw.common.FakeDBApplication;
+import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
@@ -37,6 +41,7 @@ import com.yugabyte.yw.common.pa.PerfAdvisorServiceTest;
 import com.yugabyte.yw.forms.PACollectorExt;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.PACollector;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
@@ -267,6 +272,7 @@ public class PACollectorControllerTest extends FakeDBApplication {
       UUID unregisterTask = buildTaskInfo(null, TaskType.UnregisterUniverseFromPACollector);
       when(mockCommissioner.submit(eq(TaskType.UnregisterUniverseFromPACollector), any()))
           .thenReturn(unregisterTask);
+      server.enqueue(universeMetadata(universe, "ONLINE"));
 
       Result unregistered =
           doRequestWithAuthToken(
@@ -290,6 +296,94 @@ public class PACollectorControllerTest extends FakeDBApplication {
     }
   }
 
+  /**
+   * A K8s universe's pods roll only when the registration adds, removes or moves the Aeon pipeline:
+   * that takes the K8s task. Any other registration takes the same task as a VM.
+   */
+  @Test
+  public void testKubernetesUniverseTakesTheKubernetesTaskWhenThePipelineChanges()
+      throws IOException {
+    SettableRuntimeConfigFactory configFactory =
+        app.injector().instanceOf(SettableRuntimeConfigFactory.class);
+    configFactory
+        .forCustomer(customer)
+        .setValue(CustomerConfKeys.enablePaOnlineMode.getKey(), "true");
+    // The memory precheck reads the host's free memory, which a test cannot rely on.
+    configFactory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.skipPaMemoryValidation.getKey(), "true");
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      AeonIntegration integration = createIntegration();
+      Universe universe =
+          ModelFactory.createUniverse(
+              "k8s-universe", customer.getId(), Common.CloudType.kubernetes);
+      universe =
+          Universe.saveDetails(
+              universe.getUniverseUUID(),
+              u ->
+                  u.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion =
+                      KubernetesUtil.MIN_VERSION_OTEL_SECRET_FILES_PREVIEW);
+      when(mockCommissioner.submit(eq(TaskType.RegisterUniverseWithPACollector), any()))
+          .thenReturn(buildTaskInfo(null, TaskType.RegisterUniverseWithPACollector));
+      when(mockCommissioner.submit(eq(TaskType.KubernetesRegisterUniverseWithPACollector), any()))
+          .thenReturn(buildTaskInfo(null, TaskType.KubernetesRegisterUniverseWithPACollector));
+      when(mockCommissioner.submit(eq(TaskType.KubernetesUnregisterUniverseFromPACollector), any()))
+          .thenReturn(buildTaskInfo(null, TaskType.KubernetesUnregisterUniverseFromPACollector));
+
+      // BASIC sends nothing to Aeon, so the pods keep their collector config.
+      Result basic =
+          doRequestWithAuthToken(
+              "PUT", registerUrl(universe, collector) + "?mode=BASIC", authToken);
+      assertThat(basic.status(), equalTo(OK));
+      verify(mockCommissioner).submit(eq(TaskType.RegisterUniverseWithPACollector), any());
+      verify(mockCommissioner, never())
+          .submit(eq(TaskType.KubernetesRegisterUniverseWithPACollector), any());
+
+      // Connected mode through an integration adds the pipeline.
+      Result online =
+          doRequestWithAuthToken(
+              "PUT",
+              registerUrl(universe, collector)
+                  + "?mode=ONLINE&aeonIntegrationUUID="
+                  + integration.getUuid(),
+              authToken);
+      assertThat(online.status(), equalTo(OK));
+      ArgumentCaptor<KubernetesRegisterUniverseWithPACollector.Params> params =
+          ArgumentCaptor.forClass(KubernetesRegisterUniverseWithPACollector.Params.class);
+      verify(mockCommissioner)
+          .submit(eq(TaskType.KubernetesRegisterUniverseWithPACollector), params.capture());
+      assertThat(params.getValue().mode, equalTo(PaRegistrationMode.ONLINE));
+      assertThat(params.getValue().aeonIntegrationUuid, equalTo(integration.getUuid()));
+      assertThat(params.getValue().paCollectorUuid, equalTo(collector.getUuid()));
+      assertThat(params.getValue().expectedUniverseVersion, equalTo(universe.getVersion()));
+
+      // What the register task leaves behind: unregistering removes the pipeline again.
+      Universe.saveDetails(
+          universe.getUniverseUUID(),
+          u -> {
+            u.getUniverseDetails().setPaCollectorUuid(collector.getUuid());
+            u.getUniverseDetails().setAeonIntegrationUuid(integration.getUuid());
+          });
+      server.enqueue(universeMetadata(universe, "ONLINE"));
+      Result unregistered =
+          doRequestWithAuthToken(
+              "DELETE",
+              "/api/customers/"
+                  + customer.getUuid()
+                  + "/universes/"
+                  + universe.getUniverseUUID()
+                  + "/pa_collector",
+              authToken);
+      assertThat(unregistered.status(), equalTo(OK));
+      verify(mockCommissioner)
+          .submit(eq(TaskType.KubernetesUnregisterUniverseFromPACollector), any());
+      verify(mockCommissioner, never())
+          .submit(eq(TaskType.UnregisterUniverseFromPACollector), any());
+    }
+  }
+
   @Test
   public void testRegisterUniverseRejectsUnknownMode() throws IOException {
     try (MockWebServer server = new MockWebServer()) {
@@ -305,6 +399,98 @@ public class PACollectorControllerTest extends FakeDBApplication {
       assertThat(result.status(), equalTo(BAD_REQUEST));
       assertThat(contentAsString(result), containsString("Unknown registration mode"));
     }
+  }
+
+  @Test
+  public void testRegisterUniverseRejectsOff() throws IOException {
+    // OFF is what YBA registers on its own for PA metrics; a user asking for it would get a
+    // registration the PA metrics removal deletes.
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      Universe universe = ModelFactory.createUniverse(customer.getId());
+
+      Result result =
+          assertPlatformException(
+              () ->
+                  doRequestWithAuthToken(
+                      "PUT", registerUrl(universe, collector) + "?mode=off", authToken));
+      assertThat(result.status(), equalTo(BAD_REQUEST));
+      assertThat(contentAsString(result), containsString("Unknown registration mode 'off'"));
+      assertThat(contentAsString(result), containsString("[BASIC, ADVANCED, ONLINE]"));
+    }
+  }
+
+  @Test
+  public void testCheckRegisteredReportsOffAsNotCollecting() throws IOException {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      Universe universe = registeredUniverse(collector);
+      server.enqueue(universeMetadata(universe, "OFF"));
+
+      Result result = doRequestWithAuthToken("GET", universeUrl(universe), authToken);
+
+      assertThat(result.status(), equalTo(OK));
+      JsonNode response = Json.parse(contentAsString(result));
+      assertThat(response.get("success").asBoolean(), equalTo(false));
+      assertThat(response.get("mode").asText(), equalTo("OFF"));
+    }
+  }
+
+  @Test
+  public void testUnregisterUniverseInOffStartsNoTask() throws IOException {
+    // Nothing is collected, so there is nothing to disable: no task, and no "Disable PA Collector
+    // For" entry in the universe's task list. The request is still audited, which the test
+    // application checks for every successful DELETE.
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      Universe universe = registeredUniverse(collector);
+      server.enqueue(universeMetadata(universe, "OFF"));
+
+      Result result = doRequestWithAuthToken("DELETE", universeUrl(universe), authToken);
+
+      assertThat(result.status(), equalTo(OK));
+      assertThat(Json.parse(contentAsString(result)).has("taskUUID"), equalTo(false));
+      verify(mockCommissioner, never())
+          .submit(eq(TaskType.UnregisterUniverseFromPACollector), any());
+      assertThat(CustomerTask.getByCustomerUUID(customer.getUuid()), empty());
+      assertThat(
+          Universe.getOrBadRequest(universe.getUniverseUUID())
+              .getUniverseDetails()
+              .getPaCollectorUuid(),
+          equalTo(collector.getUuid()));
+    }
+  }
+
+  private Universe registeredUniverse(PACollector collector) {
+    Universe universe = ModelFactory.createUniverse(customer.getId());
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> u.getUniverseDetails().setPaCollectorUuid(collector.getUuid()));
+  }
+
+  /** The collector's answer to a lookup of the universe, registered in the given mode. */
+  private MockResponse universeMetadata(Universe universe, String collectionMode) {
+    return new MockResponse()
+        .setHeader("Content-Type", "application/json")
+        .setBody(
+            "{\"info\": {\"universe_uuid\": \""
+                + universe.getUniverseUUID()
+                + "\"}, \"spec\": {\"customer_uuid\": \""
+                + customer.getUuid()
+                + "\", \"collection_mode\": \""
+                + collectionMode
+                + "\"}}");
+  }
+
+  private String universeUrl(Universe universe) {
+    return "/api/customers/"
+        + customer.getUuid()
+        + "/universes/"
+        + universe.getUniverseUUID()
+        + "/pa_collector";
   }
 
   private PACollector registerCollector(MockWebServer server) {
