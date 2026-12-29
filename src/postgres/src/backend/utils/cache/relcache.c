@@ -2177,10 +2177,8 @@ YbCompleteAttrProcessingImpl(const YbAttrProcessorState *state)
 		RelationBuildTriggers(relation, state->pg_trigger_cache);
 
 		/*
-		 * relhastriggers stays set after the last trigger is dropped.  Clear
-		 * the local copy, as RelationCacheInitializePhase3 does, so that it
-		 * doesn't reload the triggers with an index scan that pg_trigger rows
-		 * prefetched without the index can't serve.
+		 * relhastriggers could be out of date.  If no triggers were found,
+		 * clear the local copy, as RelationCacheInitializePhase3 does.
 		 */
 		if (relation->trigdesc == NULL)
 			relation->rd_rel->relhastriggers = false;
