@@ -25,20 +25,36 @@
 
 #include <inttypes.h>
 
+#include "access/genam.h"
+#include "access/table.h"
 #include "access/xact.h"
+#include "catalog/pg_index.h"
 #include "catalog/pg_publication.h"
 #include "commands/yb_cmds.h"
+#include "miscadmin.h"
 #include "pg_yb_utils.h"
+#include "pgstat.h"
 #include "replication/slot.h"
 #include "replication/walsender_private.h"
 #include "replication/yb_virtual_wal_client.h"
+#include "replication/yb_virtual_wal_table_reader.h"
+#include "utils/builtins.h"
 #include "utils/catcache.h"
+#include "utils/fmgroids.h"
 #include "utils/inval.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
 #include "utils/varlena.h"
 #include "utils/wait_event.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
+#include "yb/yql/pggate/ybc_gflags.h"
+
+/*
+ * Whether this session reads the changes from public.pg_yb_cdc_changes instead of
+ * the CDC service. Fixed by YBCInitVirtualWal from yb_use_table_based_cdc, so
+ * that changing the GUC afterwards cannot mix the two sources.
+ */
+static bool use_table_reader = false;
 
 static MemoryContext virtual_wal_context = NULL;
 static MemoryContext cached_records_context = NULL;
@@ -54,6 +70,36 @@ static TimestampTz last_getconsistentchanges_response_receipt_time;
 static XLogRecPtr last_txn_begin_lsn = InvalidXLogRecPtr;
 /* Commit LSN of the latest transaction filtered by the decoder. */
 static XLogRecPtr last_filtered_commit_lsn = InvalidXLogRecPtr;
+
+/*
+ * When TrackChangesDroppedByTableReader last tracked changes, and up to where.
+ */
+#define DROPPED_CHANGES_ACK_INTERVAL_MS 10000
+static TimestampTz last_dropped_changes_tracked_time = 0;
+static XLogRecPtr last_dropped_changes_lsn = InvalidXLogRecPtr;
+
+/*
+ * What a walsender that reads the CDC table reports to its tserver, which
+ * publishes the metrics of the slot from it (ReportSlotStats). The counts are
+ * totals over the life of the slot. Until the tserver has answered the first
+ * report with the totals from before this walsender, they hold only what this
+ * walsender has sent.
+ */
+static char slot_stats_stream_id[sizeof(((ReplicationSlotPersistentData *) 0)->yb_stream_id)] = "";
+static bool slot_stats_have_totals = false;
+static uint64_t slot_stats_change_event_count = 0;
+static uint64_t slot_stats_traffic_sent = 0;
+/* Commit time of the last record given to the decoder. */
+static XLogRecPtr slot_stats_last_sent_lsn = InvalidXLogRecPtr;
+static TimestampTz slot_stats_last_report_time = 0;
+static NameData slot_stats_slot_name;
+
+/*
+ * While the client has confirmed everything and there is nothing more to
+ * send, the commit time that the reader reads from next: the client is caught
+ * up to it. Invalid otherwise.
+ */
+static XLogRecPtr caught_up_lsn = InvalidXLogRecPtr;
 
 /*
  * Aborted subtransaction sets (YbcPgAbortedSubtxnSet) of the DocDB
@@ -138,11 +184,13 @@ static List *unacked_transactions = NIL;
 static YbcReplicationSlotHashRange *slot_hash_range = NULL;
 
 static List *YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
+						  bool missing_ok,
 						  bool *skip_setting_yb_read_time);
 static void YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(List **tables);
 
 static void InitVirtualWal(List *publication_names,
 						   const YbcReplicationSlotHashRange *slot_hash_range);
+static void ReportSlotStats(bool exiting);
 static void YbSetVirtualWalCatalogSnapshot(uint64_t read_time_ht,
 										   uint64_t in_txn_limit_ht,
 										   const char *docdb_txn_id);
@@ -152,6 +200,7 @@ static void PreProcessBeforeFetchingNextBatch();
 
 static void TrackUnackedTransaction(YbVirtualWalRecord *record);
 static void AddAbortedSubtxnSets(YbcPgChangeRecordBatch *batch);
+static void TrackChangesDroppedByTableReader(void);
 static void AckFilteredOrSkippedTransactions(void);
 static XLogRecPtr CalculateRestartLSN(XLogRecPtr confirmed_flush);
 static void CleanupAckedTransactions(XLogRecPtr confirmed_flush);
@@ -194,6 +243,59 @@ YBCInitVirtualWal(List *yb_publication_names)
 	MemoryContext caller_context;
 
 	elog(DEBUG1, "YBCInitVirtualWal");
+
+	/*
+	 * The CDC service refuses a virtual WAL while the CDC table is on, so a
+	 * slot is streamed from the table then, whatever yb_use_table_based_cdc
+	 * says. The exception is the notifications poller of LISTEN/NOTIFY, the
+	 * only background worker that reads a slot: the CDC service keeps serving
+	 * its slot from the virtual WAL.
+	 */
+	use_table_reader = !AmBackgroundWorkerProcess() &&
+		(yb_use_table_based_cdc || *YBCGetGFlags()->TEST_cdcsdk_enable_cdc_table);
+	if (use_table_reader)
+	{
+		if (!*YBCGetGFlags()->TEST_cdcsdk_enable_cdc_table)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("yb_use_table_based_cdc requires the CDC table (TEST_cdcsdk_enable_cdc_table)")));
+		if (!am_walsender)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("streaming from the CDC table is only supported on a walsender connection")));
+		if (MyReplicationSlot->yb_lsn_type != CRS_HYBRID_TIME)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("streaming from the CDC table requires a replication slot with LSN type HYBRID_TIME")));
+		if (slot_hash_range != NULL)
+		{
+			/*
+			 * Or the next START_REPLICATION of the connection would be refused
+			 * too: YBCDestroyVirtualWal frees the range but keeps the pointer.
+			 */
+			slot_hash_range = NULL;
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("streaming from the CDC table does not support the hash_range option")));
+		}
+
+		/*
+		 * The CDC table is only supported in this mode, where the DDL of a
+		 * transaction is part of it and the decoder reads the catalog through
+		 * the historical read context.
+		 */
+		if (!yb_ddl_transaction_block_enabled ||
+			YBGetObjectLockMode() != YB_OBJECT_LOCK_ENABLED ||
+			!yb_enable_replication_slot_transactional_ddl)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("streaming from the CDC table requires transactional DDL, table-level locks and transactional DDL replication"),
+					 errdetail("ysql_yb_ddl_transaction_block_enabled is %s, enable_object_locking_for_table_locks is %s, ysql_yb_enable_replication_slot_transactional_ddl is %s.",
+							   yb_ddl_transaction_block_enabled ? "true" : "false",
+							   YBGetObjectLockMode() == YB_OBJECT_LOCK_ENABLED ? "true" : "false",
+							   yb_enable_replication_slot_transactional_ddl ? "true" : "false"),
+					 errhint("Set all three flags to true.")));
+	}
 
 	virtual_wal_context = AllocSetContextCreate(CurrentMemoryContext,
 												"YB virtual WAL context",
@@ -272,6 +374,8 @@ YBCInitVirtualWal(List *yb_publication_names)
 	last_getconsistentchanges_response_receipt_time = 0;
 	last_txn_begin_lsn = InvalidXLogRecPtr;
 	last_filtered_commit_lsn = InvalidXLogRecPtr;
+	last_dropped_changes_tracked_time = 0;
+	last_dropped_changes_lsn = InvalidXLogRecPtr;
 
 	needs_publication_table_list_refresh = false;
 	explicit_alter_publication_detected = false;
@@ -303,7 +407,13 @@ YBCDestroyVirtualWal()
 {
 	MemoryContext caller_context = CurrentMemoryContext;
 
-	YBCDestroyVirtualWalForCDC();
+	if (use_table_reader)
+	{
+		ReportSlotStats(true /* exiting */ );
+		YbTableReaderDestroy();
+	}
+	else
+		YBCDestroyVirtualWalForCDC();
 
 	/*
 	 * On the error path CurrentMemoryContext can be inside the subtree being
@@ -365,7 +475,7 @@ YBCDestroyVirtualWal()
  */
 static List *
 YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
-			 bool *skip_setting_yb_read_time)
+			 bool missing_ok, bool *skip_setting_yb_read_time)
 {
 	List	   *yb_publications;
 	List	   *tables;
@@ -394,7 +504,7 @@ YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
 	if (publication_names != NIL)
 	{
 		yb_publications =
-			YBGetPublicationsByNames(publication_names, false /* missing_ok */ );
+			YBGetPublicationsByNames(publication_names, missing_ok);
 
 		tables = yb_pg_get_publications_tables(yb_publications, yb_is_pub_all_tables,
 											   true /* yb_expand_all_tables_pub */ );
@@ -420,26 +530,57 @@ YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
 	return tables;
 }
 
+/*
+ * A YB table has a primary key exactly when pg_index has a primary key index
+ * for it: the primary key is the table's DocDB key, and a table without one is
+ * keyed on ybrowid. One scan of pg_index, as of the catalog snapshot that the
+ * caller has set, answers for every table. Opening each table instead would
+ * rebuild its relcache entry, which the table reader's refresh at each change
+ * to the catalog of the publication has just invalidated.
+ */
 static void
 YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(List **tables)
 {
-	if (MyReplicationSlot->data.yb_allow_tables_without_primary_key)
-		return;
-
+	Relation	index_rel;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	Oid		   *pk_tables;
+	int			num_pk_tables = 0;
+	int			max_pk_tables = 64;
 	ListCell   *lc;
 
-	foreach (lc, *tables)
-	{
-		Oid table_oid = lfirst_oid(lc);
-		Relation rel = RelationIdGetRelation(table_oid);
-		bool has_pk = false;
+	if (MyReplicationSlot->data.yb_allow_tables_without_primary_key ||
+		*tables == NIL)
+		return;
 
-		Assert(RelationIsValid(rel));
-		has_pk = YBGetTablePrimaryKeyBms(rel) != NULL;
-		RelationClose(rel);
-		if (!has_pk)
+	pk_tables = palloc(sizeof(Oid) * max_pk_tables);
+	index_rel = table_open(IndexRelationId, AccessShareLock);
+	ScanKeyInit(&key, Anum_pg_index_indisprimary, BTEqualStrategyNumber,
+				F_BOOLEQ, BoolGetDatum(true));
+	scan = systable_beginscan(index_rel, InvalidOid, false, NULL, 1, &key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		if (num_pk_tables == max_pk_tables)
+		{
+			max_pk_tables *= 2;
+			pk_tables = repalloc(pk_tables, sizeof(Oid) * max_pk_tables);
+		}
+		pk_tables[num_pk_tables++] = ((Form_pg_index) GETSTRUCT(tuple))->indrelid;
+	}
+	systable_endscan(scan);
+	table_close(index_rel, AccessShareLock);
+
+	qsort(pk_tables, num_pk_tables, sizeof(Oid), oid_cmp);
+	foreach(lc, *tables)
+	{
+		Oid			table_oid = lfirst_oid(lc);
+
+		if (bsearch(&table_oid, pk_tables, num_pk_tables, sizeof(Oid),
+					oid_cmp) == NULL)
 			*tables = foreach_delete_current(*tables, lc);
 	}
+	pfree(pk_tables);
 }
 
 static void
@@ -509,8 +650,39 @@ InitVirtualWal(List *publication_names,
 	Oid		   *yb_publication_oids;
 	bool		yb_is_pub_all_tables = false;
 	bool		skip_setting_yb_read_time = false;
+	XLogRecPtr	resume_commit_time;
 
-	if (MyReplicationSlot->data.yb_detect_publication_changes_implicitly)
+	/*
+	 * A HYBRID_TIME LSN is a commit time. An ack persists as restart_lsn the
+	 * commit time of the last transaction the client flushed plus 1, and as
+	 * record_id_commit_time that transaction's commit time. A slot that was
+	 * never acked has its consistent snapshot time there, and its snapshot has
+	 * the changes that commit at that time. So the table reader starts after
+	 * record_id_commit_time, and at the confirmed flush if that is later: the
+	 * decoder skips only what commits below it.
+	 */
+	resume_commit_time =
+		Max(Max(MyReplicationSlot->data.restart_lsn,
+				MyReplicationSlot->data.confirmed_flush),
+			MyReplicationSlot->data.yb_initial_record_commit_time_ht + 1);
+
+	/*
+	 * The table reader pins the catalog just before where it resumes, and
+	 * moves it to the commit time of each change to the catalog of the
+	 * publication that it reads, through the publication refresh in
+	 * YBCReadRecord. Just before, so that a commit group at
+	 * the resume point with a change to the catalog is refreshed at, as it
+	 * would have been had the walsender not restarted. It reads
+	 * pg_yb_cdc_changes itself as of now.
+	 */
+	if (use_table_reader)
+	{
+		elog(DEBUG2,
+			 "Setting catalog snapshot to just before the table reader's resume point " UINT64_FORMAT,
+			 resume_commit_time);
+		YbSetVirtualWalCatalogSnapshot(resume_commit_time - 1, PG_UINT64_MAX, "");
+	}
+	else if (MyReplicationSlot->data.yb_detect_publication_changes_implicitly)
 	{
 		elog(DEBUG2,
 			 "Setting catalog snapshot to initial_record_commit_time for %" PRIu64,
@@ -549,6 +721,7 @@ InitVirtualWal(List *publication_names,
 	 * should be set and we will fetch the tables in publication as of now.
 	 */
 	tables = YBCGetTables(publication_names, &yb_is_pub_all_tables,
+						  false /* missing_ok */ ,
 						  &skip_setting_yb_read_time);
 
 	yb_publication_oids = YBGetPublicationOidsByNames(publication_names);
@@ -566,18 +739,36 @@ InitVirtualWal(List *publication_names,
 	}
 	table_oids = YBCGetTableOids(tables);
 
-	/*
-	 * Throw an error if the plugin being used is pgoutput and there exist a
-	 * table in publication with YB specific replica identity (CHANGE).
-	 */
-	ValidateReplicaIdentities(table_oids, list_length(tables));
+	if (use_table_reader)
+	{
+		/*
+		 * The reader checks the replica identities for pgoutput as it reads
+		 * changes (YbCacheReplicaIdentity).
+		 */
+		YbTableReaderInit(table_oids, list_length(tables), resume_commit_time);
 
-	YBCInitVirtualWalForCDC(MyReplicationSlot->data.yb_stream_id, table_oids,
-							list_length(tables), slot_hash_range, MyProcPid,
-							yb_publication_oids, list_length(publication_names),
-							yb_is_pub_all_tables);
+		strlcpy(slot_stats_stream_id, MyReplicationSlot->data.yb_stream_id,
+				sizeof(slot_stats_stream_id));
+		slot_stats_have_totals = false;
+		slot_stats_change_event_count = 0;
+		slot_stats_traffic_sent = 0;
+		slot_stats_last_sent_lsn = resume_commit_time - 1;
+		slot_stats_last_report_time = 0;
+		slot_stats_slot_name = MyReplicationSlot->data.name;
+		caught_up_lsn = InvalidXLogRecPtr;
+		ReportSlotStats(false /* exiting */ );
+	}
+	else
+	{
+		ValidateReplicaIdentities(table_oids, list_length(tables));
+		YBCInitVirtualWalForCDC(MyReplicationSlot->data.yb_stream_id, table_oids,
+								list_length(tables), slot_hash_range, MyProcPid,
+								yb_publication_oids, list_length(publication_names),
+								yb_is_pub_all_tables);
+	}
 
-	if (!MyReplicationSlot->data.yb_detect_publication_changes_implicitly &&
+	if (!use_table_reader &&
+		!MyReplicationSlot->data.yb_detect_publication_changes_implicitly &&
 		!skip_setting_yb_read_time)
 	{
 		elog(DEBUG2,
@@ -635,8 +826,7 @@ YBCReadRecord(List *publication_names)
 	caller_context = MemoryContextSwitchTo(cached_records_context);
 
 	/* Fetch a batch of changes from CDC service if needed. */
-	if (cached_records == NULL ||
-		cached_records_last_sent_row_idx >= cached_records->row_count)
+	if (!YBCHasCachedRecord())
 	{
 		/*
 		 * The last GetConsistentChanges response reported an explicit
@@ -691,24 +881,52 @@ YBCReadRecord(List *publication_names)
 			YbSetVirtualWalCatalogSnapshot(publication_refresh_time, in_txn_limit,
 										   docdb_txn_id);
 
-			if (explicit_alter_publication_detected)
+			/*
+			 * The table reader stops at every change to the catalog of the
+			 * publication, explicit or not, and the publication's tables are
+			 * otherwise read from catalog caches filled before the change.
+			 */
+			if (explicit_alter_publication_detected || use_table_reader)
 			{
 				ResetCatalogCaches();
 				CallSystemCacheCallbacks();
 			}
 
+			/*
+			 * For the table reader, a publication dropped at the refresh has
+			 * no tables, as upstream's pgoutput loads publications lazily:
+			 * pgoutput fails only on a change decoded while it is missing,
+			 * and a publication created again before any change streams on.
+			 */
 			tables = YBCGetTables(publication_names, &yb_is_pub_all_tables,
+								  use_table_reader /* missing_ok */ ,
 								  NULL);
 
 			table_oids = YBCGetTableOids(tables);
-			YBCUpdatePublicationTableList(MyReplicationSlot->data.yb_stream_id,
-										  table_oids, list_length(tables));
+			if (use_table_reader)
+				YbTableReaderSetTables(table_oids, list_length(tables));
+			else
+			{
+				YBCUpdatePublicationTableList(MyReplicationSlot->data.yb_stream_id,
+											  table_oids, list_length(tables));
 
-			/* Refresh the replica identities. */
-			YBCRefreshReplicaIdentities(table_oids, list_length(tables));
+				/* Refresh the replica identities. */
+				YBCRefreshReplicaIdentities(table_oids, list_length(tables));
+			}
 
 			pfree(table_oids);
 			list_free(tables);
+
+			/*
+			 * The relations opened above are as of the end of the transaction
+			 * of the catalog change. With transactional DDL, a change of that
+			 * transaction from before its DDL is decoded through its intents
+			 * up to its own write (YBHandleRelcacheRefresh), which does not
+			 * invalidate the relcache: a column that the transaction drops
+			 * would be taken for dropped, and its value for null.
+			 */
+			if (use_table_reader)
+				YBCInvalidateCachesForHistoricalReadContext();
 
 			if (!is_in_txn)
 				AbortCurrentTransaction();
@@ -718,11 +936,18 @@ YBCReadRecord(List *publication_names)
 			explicit_alter_publication_detected = false;
 		}
 
+		if (use_table_reader)
+			TrackChangesDroppedByTableReader();
 		AckFilteredOrSkippedTransactions();
 
 		Assert(CurrentMemoryContext == cached_records_context);
-		YBCGetCDCConsistentChanges(MyReplicationSlot->data.yb_stream_id,
-								   &cached_records);
+		if (use_table_reader)
+			ReportSlotStats(false /* exiting */ );
+		if (use_table_reader)
+			cached_records = YbTableReaderGetChanges();
+		else
+			YBCGetCDCConsistentChanges(MyReplicationSlot->data.yb_stream_id,
+									   &cached_records);
 		AddAbortedSubtxnSets(cached_records);
 
 		cached_records_last_sent_row_idx = 0;
@@ -756,6 +981,21 @@ YBCReadRecord(List *publication_names)
 	}
 
 	/*
+	 * The table reader stopped before a change to the catalog with nothing
+	 * read. The next call refreshes and reads on, without an empty response's
+	 * sleep. Return to the walsender in between: a run of DDLs on other tables
+	 * stops the reader at each of them, and the client must get its replies
+	 * handled and its keepalives meanwhile.
+	 */
+	if (use_table_reader && cached_records->row_count == 0 &&
+		needs_publication_table_list_refresh)
+	{
+		last_getconsistentchanges_response_empty = false;
+		MemoryContextSwitchTo(caller_context);
+		return NULL;
+	}
+
+	/*
 	 * We did not get any records from CDC service, return NULL and retry in the
 	 * next iteration.
 	 */
@@ -778,6 +1018,12 @@ YBCReadRecord(List *publication_names)
 	if (record)
 	{
 		TrackUnackedTransaction(record);
+		if (use_table_reader)
+		{
+			slot_stats_change_event_count++;
+			slot_stats_last_sent_lsn = record->lsn;
+			caught_up_lsn = InvalidXLogRecPtr;
+		}
 	}
 
 	return record;
@@ -1006,6 +1252,54 @@ YBCTrackSkippedTransaction(TransactionId xid)
 }
 
 /*
+ * Tracks the changes that the table reader dropped, to tables outside of the
+ * publication, as a transaction that the client does not get. It is acked once
+ * the client has acked the transactions before it. Without this a slot whose
+ * tables are quiet would stay behind in a busy database: it would keep the
+ * changes to every table, until it is invalidated.
+ *
+ * Each ack writes to cdc_state, so not for every batch.
+ *
+ * Called when every record that the reader has returned is tracked.
+ */
+static void
+TrackChangesDroppedByTableReader(void)
+{
+	const XLogRecPtr dropped_up_to = YbTableReaderDroppedUpTo();
+	const TimestampTz now = GetCurrentTimestamp();
+	YBUnackedTransactionInfo *last_txn = NULL;
+	YBUnackedTransactionInfo *dropped;
+	MemoryContext caller_context;
+
+	if (dropped_up_to <= last_dropped_changes_lsn ||
+		!TimestampDifferenceExceeds(last_dropped_changes_tracked_time, now,
+									DROPPED_CHANGES_ACK_INTERVAL_MS))
+		return;
+
+	last_dropped_changes_tracked_time = now;
+	last_dropped_changes_lsn = dropped_up_to;
+
+	if (unacked_transactions != NIL)
+		last_txn = llast(unacked_transactions);
+	if (last_txn && last_txn->commit_lsn >= dropped_up_to)
+		return;
+	if (last_txn && !TransactionIdIsValid(last_txn->xid))
+	{
+		last_txn->commit_lsn = dropped_up_to;
+		return;
+	}
+
+	caller_context = MemoryContextSwitchTo(unacked_txn_list_context);
+	dropped = palloc(sizeof(YBUnackedTransactionInfo));
+	dropped->xid = InvalidTransactionId;
+	dropped->begin_lsn = dropped_up_to;
+	dropped->commit_lsn = dropped_up_to;
+	dropped->skipped = true;
+	unacked_transactions = lappend(unacked_transactions, dropped);
+	MemoryContextSwitchTo(caller_context);
+}
+
+/*
  * Acknowledge the transactions dropped by the decoder since the last
  * GetConsistentChanges call, and the skipped transactions whose preceding
  * transactions are all acknowledged. Otherwise a skipped transaction is
@@ -1065,6 +1359,17 @@ AckFilteredOrSkippedTransactions(void)
 	SpinLockRelease(&MyReplicationSlot->mutex);
 }
 
+/*
+ * Whether the next YBCReadRecord returns a record that is already in hand,
+ * without fetching a batch from the source.
+ */
+bool
+YBCHasCachedRecord(void)
+{
+	return cached_records != NULL &&
+		cached_records_last_sent_row_idx < cached_records->row_count;
+}
+
 XLogRecPtr
 YBCGetFlushRecPtr(void)
 {
@@ -1102,8 +1407,15 @@ YBCCalculatePersistAndGetRestartLSN(XLogRecPtr confirmed_flush)
 	elog(DEBUG1, "Updating confirmed_flush to " UINT64_FORMAT " and restart_lsn_hint to " UINT64_FORMAT,
 		 confirmed_flush, restart_lsn_hint);
 
+	/*
+	 * Without a virtual WAL, the CDC service does not adjust the hint to a
+	 * record boundary: a HYBRID_TIME LSN is a commit time, so a restarted
+	 * walsender reads the table from it. The slot only moves forward, so what
+	 * is returned is later than the hint if the slot was acked further before.
+	 */
 	YBCUpdateAndPersistLSN(MyReplicationSlot->data.yb_stream_id,
-						   restart_lsn_hint, confirmed_flush, &restart_lsn);
+						   restart_lsn_hint, confirmed_flush, use_table_reader,
+						   &restart_lsn);
 
 	elog(DEBUG1, "The restart_lsn calculated by the virtual wal is %" PRIu64,
 		 restart_lsn);
@@ -1355,6 +1667,20 @@ YBCGetTableHashRange(List **options)
 }
 
 /*
+ * pgoutput cannot decode a change written with replica identity CHANGE.
+ */
+void
+YbCheckReplicaIdentityForPlugin(Oid table_oid, char identity)
+{
+	if (identity == YBC_YB_REPLICA_IDENTITY_CHANGE &&
+		strcmp(MyReplicationSlot->data.plugin.data, PG_OUTPUT_PLUGIN) == 0)
+		ereport(ERROR,
+				(errmsg("replica identity CHANGE (for table: %u) is not supported for output "
+						"plugin pgoutput", table_oid),
+				 errhint("Consider using output plugin yboutput instead. ")));
+}
+
+/*
  * This function validates that none of the tables passed to it have replica
  * identity CHANGE when we are using pgoutput plugin.
  */
@@ -1365,17 +1691,169 @@ ValidateReplicaIdentities(Oid *table_oids, int num_tables)
 		return;
 
 	for (int i = 0; i < num_tables; i++)
-	{
-		YbcPgReplicaIdentityDescriptor *value = hash_search(MyReplicationSlot->data.yb_replica_identities,
-															&table_oids[i],
-															HASH_FIND,
-															NULL);
+		YbCheckReplicaIdentityForPlugin(table_oids[i],
+										YBCGetReplicaIdentityForRelation(table_oids[i]));
+}
 
-		Assert(value);
-		if (value->identity_type == YBC_YB_REPLICA_IDENTITY_CHANGE)
-			ereport(ERROR,
-					(errmsg("replica identity CHANGE (for table: %u) is not supported for output "
-							"plugin pgoutput", table_oids[i]),
-					 errhint("Consider using output plugin yboutput instead. ")));
+void
+YbVirtualWalAddTrafficSent(Size bytes)
+{
+	if (use_table_reader)
+		slot_stats_traffic_sent += bytes;
+}
+
+XLogRecPtr
+YbVirtualWalCaughtUpLsn(void)
+{
+	return use_table_reader ? caught_up_lsn : InvalidXLogRecPtr;
+}
+
+/*
+ * Raises the statistics that this node has of the slot to those kept with the
+ * slot, which are from its walsenders on any node. The node has what earlier
+ * walsenders of the slot counted on it, or nothing.
+ */
+static void
+SeedSlotPgStats(const char *stored)
+{
+	PgStat_StatReplSlotEntry stored_stats;
+	PgStat_StatReplSlotEntry delta = {0};
+	PgStat_StatReplSlotEntry *local;
+
+	if (MyReplicationSlot == NULL || !YbParseReplSlotStats(stored, &stored_stats))
+		return;
+
+	pgstat_clear_snapshot();
+	local = pgstat_fetch_replslot(slot_stats_slot_name);
+#define SEED(fld) \
+	delta.fld = Max(stored_stats.fld - (local ? local->fld : 0), 0)
+	SEED(spill_txns);
+	SEED(spill_count);
+	SEED(spill_bytes);
+	SEED(stream_txns);
+	SEED(stream_count);
+	SEED(stream_bytes);
+	SEED(mem_exceeded_count);
+	SEED(total_txns);
+	SEED(total_bytes);
+#undef SEED
+	pgstat_report_replslot(MyReplicationSlot, &delta);
+}
+
+/*
+ * Moves the slot to the commit time that the reader reads from next, as if the
+ * client had confirmed everything below it. Called only when that is so: the
+ * reader has returned every change below that time, all of them were sent, and
+ * the client has confirmed them. The slot of a database without writes would
+ * otherwise stay at its last transaction: its lag would grow as if its client
+ * were behind, and it would retain what it will never read.
+ */
+static void
+AdvanceCaughtUpSlot(XLogRecPtr next_commit_time)
+{
+	XLogRecPtr	confirmed_flush = next_commit_time - 1;
+	XLogRecPtr	slot_confirmed_flush;
+	YbcPgXLogRecPtr restart_lsn = InvalidXLogRecPtr;
+
+	SpinLockAcquire(&MyReplicationSlot->mutex);
+	slot_confirmed_flush = MyReplicationSlot->data.confirmed_flush;
+	SpinLockRelease(&MyReplicationSlot->mutex);
+
+	if (confirmed_flush <= slot_confirmed_flush)
+		return;
+
+	YBCUpdateAndPersistLSN(MyReplicationSlot->data.yb_stream_id,
+						   next_commit_time /* restart_lsn_hint */ ,
+						   confirmed_flush, true /* table_based */ ,
+						   &restart_lsn);
+
+	SpinLockAcquire(&MyReplicationSlot->mutex);
+	MyReplicationSlot->data.confirmed_flush = confirmed_flush;
+	if (restart_lsn != InvalidXLogRecPtr)
+		MyReplicationSlot->data.restart_lsn = restart_lsn;
+	SpinLockRelease(&MyReplicationSlot->mutex);
+}
+
+/*
+ * Reports the statistics of the slot to the tserver, when
+ * yb_cdc_table_slot_stats_report_interval_ms has passed since the last report,
+ * and always when exiting. Otherwise called between batches, when every
+ * record read has been given to the decoder.
+ */
+static void
+ReportSlotStats(bool exiting)
+{
+	TimestampTz now = GetCurrentTimestamp();
+	XLogRecPtr	last_sent_lsn = slot_stats_last_sent_lsn;
+	uint64_t	change_event_count = slot_stats_change_event_count;
+	uint64_t	traffic_sent = slot_stats_traffic_sent;
+	YbcStatus	status;
+	char	   *pg_stats = NULL;
+	char	   *stored_pg_stats = NULL;
+
+	/* Nothing to report for a reader that never started. */
+	if (slot_stats_stream_id[0] == '\0')
+		return;
+
+	if (!exiting && slot_stats_last_report_time != 0 &&
+		!TimestampDifferenceExceeds(slot_stats_last_report_time, now,
+									yb_cdc_table_slot_stats_report_interval_ms))
+		return;
+	slot_stats_last_report_time = now;
+
+	/*
+	 * With the last batch empty and no change of the publications pending,
+	 * the client has been sent everything below the commit time that the
+	 * reader reads from next.
+	 */
+	if (!exiting && last_getconsistentchanges_response_empty &&
+		!needs_publication_table_list_refresh &&
+		!explicit_alter_publication_detected &&
+		YbTableReaderNextCommitTime() > last_sent_lsn + 1)
+	{
+		last_sent_lsn = slot_stats_last_sent_lsn = YbTableReaderNextCommitTime() - 1;
+		if (unacked_transactions == NIL)
+		{
+			AdvanceCaughtUpSlot(last_sent_lsn + 1);
+			caught_up_lsn = last_sent_lsn + 1;
+		}
 	}
+
+	/*
+	 * The node's statistics of the slot, once they include what is kept with
+	 * the slot. Not from a walsender that fails before it has that: it would
+	 * replace it with less.
+	 */
+	if (slot_stats_have_totals)
+	{
+		PgStat_StatReplSlotEntry *local;
+
+		pgstat_clear_snapshot();
+		local = pgstat_fetch_replslot(slot_stats_slot_name);
+		if (local)
+			pg_stats = YbFormatReplSlotStats(local);
+	}
+
+	status = YBCPgReportCdcTableSlotStats(slot_stats_stream_id, last_sent_lsn,
+										  slot_stats_have_totals,
+										  &change_event_count, &traffic_sent,
+										  MyProcPid, exiting, pg_stats,
+										  &stored_pg_stats);
+	if (pg_stats)
+		pfree(pg_stats);
+	if (status)
+	{
+		/* The metrics of the slot go stale until a report succeeds. */
+		HandleYBStatusAtErrorLevel(status, LOG);
+	}
+	else if (!slot_stats_have_totals)
+	{
+		slot_stats_change_event_count += change_event_count;
+		slot_stats_traffic_sent += traffic_sent;
+		slot_stats_have_totals = true;
+		SeedSlotPgStats(stored_pg_stats);
+	}
+
+	if (exiting)
+		slot_stats_stream_id[0] = '\0';
 }

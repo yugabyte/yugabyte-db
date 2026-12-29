@@ -129,6 +129,10 @@ struct CDCSDKStreamInfo {
   bool allow_tables_without_primary_key;
   bool detect_publication_changes_implicitly;
   std::string bound_publication_name;
+  // Whether a walsender streams the slot from the CDC table of its database.
+  bool cdc_table_user_slot;
+  // Empty unless the slot has been invalidated.
+  std::string invalidation_reason;
   std::unordered_map<std::string, std::string> options;
 
   template <class PB>
@@ -148,6 +152,9 @@ struct CDCSDKStreamInfo {
     pb->set_detect_publication_changes_implicitly(detect_publication_changes_implicitly);
     if (!bound_publication_name.empty()) {
       pb->set_bound_publication_name(bound_publication_name);
+    }
+    if (!invalidation_reason.empty()) {
+      pb->set_invalidation_reason(invalidation_reason);
     }
   }
 
@@ -171,6 +178,8 @@ struct CDCSDKStreamInfo {
         .allow_tables_without_primary_key = pb.allow_tables_without_primary_key(),
         .detect_publication_changes_implicitly = pb.detect_publication_changes_implicitly(),
         .bound_publication_name = pb.cdcsdk_ysql_bound_publication_name(),
+        .cdc_table_user_slot = pb.cdc_table_user_slot(),
+        .invalidation_reason = pb.cdc_table_invalidation_reason(),
         .options = std::move(options)};
 
     return stream_info;
@@ -767,7 +776,11 @@ class YBClient {
       std::shared_ptr<std::vector<TabletId>> xcluster_bootstrap_tablet_ids = nullptr);
 
   // List all the CDCSDK streams skipping the ones which do not have a replication slot name.
-  Result<std::vector<CDCSDKStreamInfo>> ListCDCSDKStreams();
+  // cdc_table_internal_streams, if given, gets the id of the internal stream of the CDC table of
+  // each database that has one, by database oid. Those streams have no slot, and are not in the
+  // result.
+  Result<std::vector<CDCSDKStreamInfo>> ListCDCSDKStreams(
+      std::unordered_map<uint32_t, std::string>* cdc_table_internal_streams = nullptr);
 
   void DeleteNotServingTablet(const TabletId& tablet_id, StdStatusCallback callback);
 

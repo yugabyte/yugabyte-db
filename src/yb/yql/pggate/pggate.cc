@@ -2445,6 +2445,14 @@ void PgApiImpl::ResetHistoricalReadContext() {
   pg_session_->ResetHistoricalReadContext();
 }
 
+void PgApiImpl::SuspendHistoricalReadContext() {
+  pg_session_->SuspendHistoricalReadContext();
+}
+
+void PgApiImpl::ResumeHistoricalReadContext() {
+  pg_session_->ResumeHistoricalReadContext();
+}
+
 ReadHybridTime PgApiImpl::GetCatalogReadTime() const {
   return pg_session_->catalog_read_time();
 }
@@ -2742,8 +2750,21 @@ Result<cdc::GetConsistentChangesResponsePB> PgApiImpl::GetConsistentChangesForCD
 }
 
 Result<cdc::UpdateAndPersistLSNResponsePB> PgApiImpl::UpdateAndPersistLSN(
-    const std::string& stream_id, YbcPgXLogRecPtr restart_lsn, YbcPgXLogRecPtr confirmed_flush) {
-  return pg_client_.UpdateAndPersistLSN(stream_id, restart_lsn, confirmed_flush);
+    const std::string& stream_id, YbcPgXLogRecPtr restart_lsn, YbcPgXLogRecPtr confirmed_flush,
+    bool table_based) {
+  return pg_client_.UpdateAndPersistLSN(stream_id, restart_lsn, confirmed_flush, table_based);
+}
+
+Result<cdc::ReportCdcTableSlotStatsResponsePB> PgApiImpl::ReportCdcTableSlotStats(
+    const std::string& stream_id, uint64_t last_sent_time,
+    const std::optional<std::pair<uint64_t, uint64_t>>& totals, uint64_t active_pid,
+    bool walsender_exiting, const std::optional<std::string>& pg_stats) {
+  return pg_client_.ReportCdcTableSlotStats(
+      stream_id, last_sent_time, totals, active_pid, walsender_exiting, pg_stats);
+}
+
+Result<uint64_t> PgApiImpl::GetCdcSafeTime(PgOid db_oid, const std::string& stream_id) {
+  return pg_client_.GetCdcSafeTime(db_oid, stream_id);
 }
 
 Status PgApiImpl::NewDropReplicationSlot(const char* slot_name, PgStatement** handle) {

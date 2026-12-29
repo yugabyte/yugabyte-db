@@ -277,6 +277,26 @@ uint64_t	YbWalSndTotalTimeInReorderBufferMicros = 0;
  */
 uint64_t	YbWalSndTotalTimeInSendingMicros = 0;
 
+/*
+ * YB: Bytes that WalSndWriteData has put in the output buffer and that no
+ * flush has sent yet, while yb_walsender_records_per_flush holds them back.
+ */
+static int	yb_walsender_unflushed_bytes = 0;
+
+/*
+ * YB: How much output WalSndWriteData holds back at most before it flushes,
+ * and for how long, and how long WalSndLoop reads records between checks for
+ * replies from the client. The times are checked only when output is written
+ * and between records, so output can wait for about twice as long, plus the
+ * decoding of one record.
+ */
+#define YB_WALSND_MAX_UNFLUSHED_BYTES (64 * 1024)
+#define YB_WALSND_MAX_HOLD_US 5000
+
+/* YB: When the oldest unflushed output was written, and when a batch began. */
+static TimestampTz yb_walsender_hold_start = 0;
+static TimestampTz yb_walsender_batch_start = 0;
+
 /* A sample associating a WAL location with the time it was written. */
 typedef struct
 {
@@ -358,6 +378,10 @@ static bool TransactionIdInRecentPast(TransactionId xid, uint32 epoch);
 
 static void WalSndSegmentOpen(XLogReaderState *state, XLogSegNo nextSegNo,
 							  TimeLineID *tli_p);
+
+/* YB declarations */
+static bool YbWalSndSendMoreBeforeFlush(int records_sent);
+static void YbHybridTimeLsnLag(XLogRecPtr lsn, Datum *value, bool *isnull);
 
 /* Initialize walsender process before entering the main command loop */
 void
@@ -1987,6 +2011,31 @@ WalSndWriteData(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid,
 
 	CHECK_FOR_INTERRUPTS();
 
+	if (IsYugaByteEnabled())
+		YbVirtualWalAddTrafficSent(ctx->out->len);
+
+	/*
+	 * YB: With yb_walsender_records_per_flush above 1, WalSndLoop flushes after
+	 * a batch of records. Flushing after every message instead was a send()
+	 * per change, which took half of the time of a walsender streaming 50K
+	 * changes/s. Past a limit of buffered output, flush as usual, which also
+	 * waits for a client that does not keep up.
+	 */
+	if (IsYugaByteEnabled() && yb_walsender_records_per_flush > 1)
+	{
+		if (yb_walsender_unflushed_bytes == 0)
+			yb_walsender_hold_start = now;
+		yb_walsender_unflushed_bytes += ctx->out->len;
+		if (yb_walsender_unflushed_bytes < YB_WALSND_MAX_UNFLUSHED_BYTES &&
+			now - yb_walsender_hold_start < YB_WALSND_MAX_HOLD_US)
+		{
+			YbWalSndTotalTimeInSendingMicros +=
+				YbCalculateTimeDifferenceInMicros(yb_start_time);
+			return;
+		}
+		yb_walsender_unflushed_bytes = 0;
+	}
+
 	/* Try to flush pending output to the client */
 	if (pq_flush_if_writable() != 0)
 		WalSndShutdown();
@@ -3469,9 +3518,27 @@ WalSndLoop(WalSndSendDataCallback send_data)
 		else
 			WalSndCaughtUp = false;
 
+		/*
+		 * YB: Send more records before the flush and the next check for
+		 * replies from the client, see yb_walsender_records_per_flush.
+		 */
+		if (IsYugaByteEnabled() && send_data == XLogSendLogical)
+		{
+			int			records_sent = 1;
+
+			while (YbWalSndSendMoreBeforeFlush(records_sent))
+			{
+				send_data();
+				records_sent++;
+			}
+		}
+
 		/* Try to flush pending output to the client */
 		if (pq_flush_if_writable() != 0)
 			WalSndShutdown();
+
+		/* YB: Nothing is held back any more. */
+		yb_walsender_unflushed_bytes = 0;
 
 		/* If nothing remains to be sent right now ... */
 		if (WalSndCaughtUp && !pq_is_send_pending())
@@ -4108,6 +4175,19 @@ XLogSendLogical(void)
 			if (pq_flush_if_writable() != 0)
 				WalSndShutdown();
 		}
+	}
+
+	/*
+	 * YB: A walsender that reads the CDC table has nothing more to send below
+	 * the commit time that its reader reads from next, also when no change
+	 * commits. Say so to the client in a keepalive, so that the positions it
+	 * confirms, and the lags they give in pg_stat_replication, follow.
+	 */
+	if (IsYugaByteEnabled() && yb_record == NULL &&
+		YbVirtualWalCaughtUpLsn() > sentPtr)
+	{
+		sentPtr = YbVirtualWalCaughtUpLsn();
+		WalSndKeepalive(false, InvalidXLogRecPtr);
 	}
 
 	/*
@@ -4853,6 +4933,20 @@ pg_stat_get_wal_senders(PG_FUNCTION_ARGS)
 					if (slot->active_pid != pid)
 						continue;
 
+					/*
+					 * The walsender of a slot streamed from the CDC table has
+					 * no virtual WAL for the lag to come from. Its LSNs are
+					 * commit times, so each lag is how far behind now the
+					 * client has got to.
+					 */
+					if (slot->cdc_table_slot)
+					{
+						YbHybridTimeLsnLag(write, &values[6], &nulls[6]);
+						YbHybridTimeLsnLag(flush, &values[7], &nulls[7]);
+						YbHybridTimeLsnLag(apply, &values[8], &nulls[8]);
+						break;
+					}
+
 					YBCGetLagMetrics(slot->stream_id, &lag_metric);
 					nulls[6] = true;
 					nulls[7] = true;
@@ -5168,4 +5262,53 @@ bool
 YbIsWalsenderReplicationActive(void)
 {
 	return replication_active;
+}
+
+/*
+ * YB: Whether WalSndLoop reads one more record before it flushes and checks
+ * for replies, after records_sent in this iteration. Output is held back only
+ * while the records come from a batch already in hand: reading a new batch
+ * takes time, and output must not wait for it.
+ */
+static bool
+YbWalSndSendMoreBeforeFlush(int records_sent)
+{
+	if (records_sent >= yb_walsender_records_per_flush || WalSndCaughtUp)
+		return false;
+
+	/* Sending a record can process the client's CopyDone and answer it. */
+	if (streamingDoneSending)
+		return false;
+
+	/* The client's replies are not read while a batch is sent. */
+	if (records_sent == 1)
+		yb_walsender_batch_start = GetCurrentTimestamp();
+	else if (GetCurrentTimestamp() - yb_walsender_batch_start >= YB_WALSND_MAX_HOLD_US)
+		return false;
+
+	/* A flush that left output pending means the client is behind. */
+	if (yb_walsender_unflushed_bytes == 0 && pq_is_send_pending())
+		return false;
+
+	return YBCHasCachedRecord();
+}
+
+/*
+ * YB: How far behind now an LSN that is a commit hybrid time is, as the
+ * interval of a lag column of pg_stat_replication. Null without an LSN.
+ */
+static void
+YbHybridTimeLsnLag(XLogRecPtr lsn, Datum *value, bool *isnull)
+{
+	/* The physical time, in microseconds, is above the 12 logical bits. */
+	const int	logical_bits = 12;
+	int64		lag;
+
+	*isnull = !XLogRecPtrIsValid(lsn);
+	if (*isnull)
+		return;
+
+	lag = (int64) (YBCGetCurrentHybridTimeLsn() >> logical_bits) -
+		(int64) (lsn >> logical_bits);
+	*value = IntervalPGetDatum(offset_to_interval(Max(lag, 0)));
 }

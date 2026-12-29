@@ -106,6 +106,20 @@ struct CDCStateTableEntry {
   // Instance id of the VirtualWAL that set active_pid.
   std::optional<std::string> vwal_instance_id;
 
+  // In the entry of a slot that streams from the CDC table, from the last report of its
+  // walsender. The tserver named here publishes the slot's metrics, also while the slot has no
+  // walsender, until a walsender on another tserver reports.
+  std::optional<std::string> slot_host_tserver;
+  // Commit time up to which the walsender has sent the changes to its client.
+  std::optional<uint64_t> slot_last_sent_time;
+  // Totals over the life of the slot, so that they don't restart with each walsender.
+  std::optional<uint64_t> slot_change_event_count;
+  std::optional<uint64_t> slot_traffic_sent;
+  // The slot's row of pg_stat_replication_slots as its walsender last had it, in a format that
+  // only postgres reads. Kept here so that the statistics are those of the slot, on whichever
+  // node its walsender runs or is asked about.
+  std::optional<std::string> slot_pg_stats;
+
   std::string ToString() const;
 };
 
@@ -169,9 +183,18 @@ class CDCStateTable {
   Status InsertEntries(const std::vector<CDCStateTableEntry>& entries) EXCLUDES(mutex_);
   Status InsertEntriesAsync(
       const std::vector<CDCStateTableEntry>& entries, StdStatusCallback callback) EXCLUDES(mutex_);
+  // Waits for the write until the deadline, after which the write may still apply.
   Status UpdateEntries(
       const std::vector<CDCStateTableEntry>& entries, const bool replace_full_map = false,
-      const std::vector<std::string>& keys_to_delete = {}) EXCLUDES(mutex_);
+      const std::vector<std::string>& keys_to_delete = {},
+      CoarseTimePoint deadline = CoarseTimePoint::max()) EXCLUDES(mutex_);
+  // Moves the position of the entry of a replication slot that a walsender streams from the CDC
+  // table forward to an ack of it, each field on its own and never back: record_id_commit_time to
+  // the commit time that restart_lsn is one past, and confirmed_flush_lsn. Returns the
+  // restart_lsn of the entry after the ack, or the given one if the slot has no entry.
+  Result<uint64_t> AdvanceSlotPosition(
+      const xrepl::StreamId& stream_id, uint64_t restart_lsn, uint64_t confirmed_flush_lsn)
+      EXCLUDES(mutex_);
   Status UpsertEntries(
       const std::vector<CDCStateTableEntry>& entries, const bool replace_full_map = false,
       const std::vector<std::string>& keys_to_delete = {}) EXCLUDES(mutex_);
@@ -207,6 +230,14 @@ class CDCStateTable {
   Status WaitForCreateTableToFinishWithoutCache();
   Result<std::shared_ptr<client::TableHandle>> GetTable() EXCLUDES(mutex_);
   Result<std::shared_ptr<client::TableHandle>> OpenTable();
+  // Flushes the session and waits for it, or for the shutdown of this object.
+  Status FlushAndWait(client::YBSession& session);
+  // Writes the fields of a replication slot's entry only while the stored record_id_commit_time and
+  // confirmed_flush_lsn are still the given ones, as one conditional write. Returns whether it was
+  // written: false also when the entry does not exist.
+  Result<bool> UpdateSlotEntryIfPositionIs(
+      const CDCStateTableEntry& entry, uint64_t record_id_commit_time,
+      uint64_t confirmed_flush_lsn) EXCLUDES(mutex_);
 
   // The write is applied only if condition_op and all data_entry_conditions hold.
   template <class CDCEntry>
@@ -222,8 +253,8 @@ class CDCStateTable {
       const std::vector<CDCEntry>& entries, QLWriteRequestPB::QLStmtType statement_type,
       QLOperator condition_op = QL_OP_NOOP, const bool replace_full_map = false,
       const std::vector<std::string>& keys_to_delete = {},
-      const std::vector<DataEntryCondition>& data_entry_conditions = {})
-      EXCLUDES(mutex_);
+      const std::vector<DataEntryCondition>& data_entry_conditions = {},
+      CoarseTimePoint deadline = CoarseTimePoint::max()) EXCLUDES(mutex_);
 
   std::shared_mutex mutex_;
   std::shared_future<client::YBClient*> client_future_;

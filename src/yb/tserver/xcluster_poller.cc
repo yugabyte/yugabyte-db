@@ -147,7 +147,6 @@ XClusterPoller::XClusterPoller(
       is_stream_paused_(is_stream_paused),
       wait_state_(ash::WaitStateInfo::CreateIfAshIsEnabled<ash::WaitStateInfo>()) {
   DCHECK_NE(GetLeaderTerm(), yb::OpId::kUnknownTerm);
-  DCHECK(source_client_ || is_stream_paused_);
   if (wait_state_) {
     auto status = InitializeWaitState(ts_uuid);
     if (!status.ok()) {
@@ -171,6 +170,7 @@ XClusterPoller::~XClusterPoller() {
 
 void XClusterPoller::Init(
     bool use_local_tserver, rocksdb::RateLimiter* rate_limiter, bool is_ddl_queue_client) {
+  DCHECK(source_client_ || is_stream_paused_);
   ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN;
 
   output_client_ = CreateXClusterOutputClient(
@@ -379,7 +379,8 @@ void XClusterPoller::DoPoll() {
     return;
   }
 
-  if (!source_client_) {
+  auto* get_changes_client = GetChangesClient();
+  if (!get_changes_client) {
     // Pause-only poller whose stream was resumed. The consumer recreates it with a source client.
     MarkFailed("the stream was resumed and this pause-only poller has no source client");
     return;
@@ -399,9 +400,9 @@ void XClusterPoller::DoPoll() {
                                  << ddl_queue_status.ToString();
         StoreDdlQueueReplicationError(ddl_queue_status);
         if (FLAGS_enable_xcluster_stat_collection) {
-          poll_stats_history_.SetError(std::move(ddl_queue_status));
+          poll_stats_history_.SetError(ddl_queue_status);
         }
-        IncrementPollFailures();
+        IncrementPollFailures(ddl_queue_status);
         return SchedulePoll();
       }
       // We can only send a new GetChanges request once we finish processing this batch.
@@ -412,7 +413,12 @@ void XClusterPoller::DoPoll() {
     poll_stats_history_.RecordBeginPoll();
   }
 
-  ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN;
+  // ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN, with a lock that a subclass's send can release.
+  UniqueLock data_mutex_lock(data_mutex_);
+  RETURN_WHEN_OFFLINE;
+  if (!IsLeaderTermValid()) {
+    return;
+  }
 
   if (PREDICT_FALSE(FLAGS_TEST_cdc_skip_replication_poll)) {
     idle_polls_ = FLAGS_async_replication_max_idle_wait;
@@ -457,46 +463,40 @@ void XClusterPoller::DoPoll() {
   }
 
   cdc::GetChangesRequestPB req;
-  req.set_stream_id(producer_tablet_info_.stream_id.ToString());
-  req.set_tablet_id(producer_tablet_info_.tablet_id);
-  req.set_serve_as_proxy(FLAGS_cdc_consumer_use_proxy_forwarding);
-  // If we finished processing a ChangeMetadataOp, then we need to force update the cdc_state
-  // checkpoint. This ensures that if the poller restarts, it will only go back at most 1 schema
-  // version.
-  // If this poller ever restarts while processed_change_metadata_op_in_last_poll_ is still true,
-  // then the next poller will start at the previous checkpoint (before the ChangeMetadataOp).
-  req.set_force_update_cdc_state_checkpoint(processed_change_metadata_op_in_last_poll_);
-
-  if (FLAGS_enable_xcluster_auto_flag_validation && auto_flags_version_) {
-    req.set_auto_flags_config_version(auto_flags_version_->GetCompatibleVersion());
+  auto prepare_status = PrepareGetChangesRequest(&req);
+  if (!prepare_status.ok()) {
+    LOG_WITH_PREFIX(WARNING) << "Failed to prepare GetChanges request: " << prepare_status;
+    if (FLAGS_enable_xcluster_stat_collection) {
+      poll_stats_history_.SetError(prepare_status);
+    }
+    IncrementPollFailures(prepare_status);
+    return SchedulePoll();
   }
 
-  cdc::CDCCheckpointPB checkpoint;
-  *checkpoint.mutable_op_id() = op_id_;
-  if (checkpoint.op_id().index() > 0 || checkpoint.op_id().term() > 0) {
-    // Only send non-zero checkpoints in request.
-    // If we don't know the latest checkpoint, then XClusterProducer can use the checkpoint from
-    // cdc_state table.
-    // This is useful in scenarios where a new tablet peer becomes replication leader for a
-    // producer tablet and is not aware of the last checkpoint.
-    *req.mutable_from_checkpoint() = checkpoint;
+  VLOG_WITH_PREFIX(5) << "Sending GetChangesRequest: " << req.ShortDebugString();
+  auto send_unlocked = SendGetChangesRequest(get_changes_client, &req);
+  if (!send_unlocked) {
+    return;
   }
+  data_mutex_lock.unlock();
+  send_unlocked();
+}
 
+std::function<void()> XClusterPoller::SendGetChangesRequest(
+    client::YBClient* client, cdc::GetChangesRequestPB* req) {
   auto handle = rpcs_->Prepare();
   if (handle == rpcs_->InvalidHandle()) {
     DCHECK(IsOffline());
     MarkFailed("we could not prepare rpc as it is shutting down");
-    return;
+    return nullptr;
   }
-
-  VLOG_WITH_PREFIX(5) << "Sending GetChangesRequest: " << req.ShortDebugString();
 
   // It is safe to pass rpcs_ raw pointer as the call is guaranteed to complete before Rpcs
   // shutdown.
   *handle = rpc::xcluster::CreateGetChangesRpc(
       CoarseMonoClock::now() + MonoDelta::FromMilliseconds(FLAGS_cdc_read_rpc_timeout_ms),
       nullptr, /* RemoteTablet: will get this from 'req' */
-      &source_client_->GetYbClient(), &req,
+      client, req,
       [weak_ptr = weak_from_this(), this, handle, rpcs = rpcs_](
           const Status& status, cdc::GetChangesResponsePB&& resp) {
         RpcCallback(
@@ -508,6 +508,50 @@ void XClusterPoller::DoPoll() {
 
   SET_WAIT_STATUS(XCluster_WaitingForGetChanges);
   SetHandleAndSendRpc(handle);
+  return nullptr;
+}
+
+client::YBClient* XClusterPoller::GetChangesClient() {
+  return source_client_ ? &source_client_->GetYbClient() : nullptr;
+}
+
+Status XClusterPoller::PrepareGetChangesRequest(cdc::GetChangesRequestPB* req) {
+  req->set_stream_id(producer_tablet_info_.stream_id.ToString());
+  req->set_tablet_id(producer_tablet_info_.tablet_id);
+  req->set_serve_as_proxy(FLAGS_cdc_consumer_use_proxy_forwarding);
+  // If we finished processing a ChangeMetadataOp, then we need to force update the cdc_state
+  // checkpoint. This ensures that if the poller restarts, it will only go back at most 1 schema
+  // version.
+  // If this poller ever restarts while processed_change_metadata_op_in_last_poll_ is still true,
+  // then the next poller will start at the previous checkpoint (before the ChangeMetadataOp).
+  req->set_force_update_cdc_state_checkpoint(processed_change_metadata_op_in_last_poll_);
+
+  if (FLAGS_enable_xcluster_auto_flag_validation && auto_flags_version_) {
+    req->set_auto_flags_config_version(auto_flags_version_->GetCompatibleVersion());
+  }
+
+  cdc::CDCCheckpointPB checkpoint;
+  *checkpoint.mutable_op_id() = op_id_;
+  if (checkpoint.op_id().index() > 0 || checkpoint.op_id().term() > 0) {
+    // Only send non-zero checkpoints in request.
+    // If we don't know the latest checkpoint, then XClusterProducer can use the checkpoint from
+    // cdc_state table.
+    // This is useful in scenarios where a new tablet peer becomes replication leader for a
+    // producer tablet and is not aware of the last checkpoint.
+    *req->mutable_from_checkpoint() = checkpoint;
+  }
+  return Status::OK();
+}
+
+void XClusterPoller::ChangesApplied(const XClusterOutputClientResponse& response) {
+  op_id_ = response.last_applied_op_id;
+
+  if (response.get_changes_response->has_safe_hybrid_time()) {
+    // Once all changes have been successfully applied we can update the safe time.
+    UpdateSafeTime(HybridTime(response.get_changes_response->safe_hybrid_time()));
+  }
+
+  processed_change_metadata_op_in_last_poll_ = response.processed_change_metadata_op;
 }
 
 Status XClusterPoller::DoPausePoller() {
@@ -551,6 +595,7 @@ void XClusterPoller::HandleGetChangesResponse(
     poll_stats_history_.RecordEndGetChanges();
   }
 
+  bool skip_apply = false;
   {
     ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN;
 
@@ -568,20 +613,30 @@ void XClusterPoller::HandleGetChangesResponse(
       }
 
       if (FLAGS_enable_xcluster_stat_collection) {
-        poll_stats_history_.SetError(std::move(status));
+        poll_stats_history_.SetError(status);
       }
 
       // In case of errors, try polling again with backoff
-      IncrementPollFailures();
+      IncrementPollFailures(status);
       return SchedulePoll();
     }
     // Recover slowly if we're congested.
     poll_failures_ = static_cast<uint32>(
         std::max(static_cast<int64>(poll_failures_) - 2, static_cast<int64>(0)));
+
+    skip_apply = CanSkipApply(*resp);
   }
 
-  // Success Case.
-  ScheduleApplyChanges(std::move(resp));
+  if (!skip_apply) {
+    ScheduleApplyChanges(std::move(resp));
+    return;
+  }
+
+  XClusterOutputClientResponse response;
+  response.processed_record_count = 0;
+  response.last_applied_op_id = resp->checkpoint().op_id();
+  response.get_changes_response = std::move(resp);
+  HandleApplyChangesResponse(std::move(response));
 }
 
 Status XClusterPoller::ProcessGetChangesResponseError(const cdc::GetChangesResponsePB& resp) {
@@ -653,7 +708,7 @@ void XClusterPoller::VerifyApplyChangesResponse(XClusterOutputClientResponse res
     StoreNOKReplicationError();
 
     if (FLAGS_enable_xcluster_stat_collection) {
-      poll_stats_history_.SetError(std::move(response.status));
+      poll_stats_history_.SetError(response.status);
     }
 
     // We've ack-ed the previous batch to the source, so it will have updated the cdc_state
@@ -663,7 +718,7 @@ void XClusterPoller::VerifyApplyChangesResponse(XClusterOutputClientResponse res
     // Repeat the ApplyChanges step, with exponential backoff.
     apply_failures_ =
         std::min(apply_failures_ + 1, FLAGS_replication_failure_delay_exponent);
-    xcluster_consumer_->IncrementApplyFailureCount();
+    CountApplyFailure(response.status);
     ScheduleApplyChanges(std::move(response.get_changes_response));
     return;
   }
@@ -693,7 +748,7 @@ void XClusterPoller::HandleApplyChangesResponse(XClusterOutputClientResponse res
       }
       StoreDdlQueueReplicationError(s);
       if (FLAGS_enable_xcluster_stat_collection) {
-        poll_stats_history_.SetError(std::move(s));
+        poll_stats_history_.SetError(s);
       }
 
       // If we're paused or failed, then stop processing the DDL queue table.
@@ -711,13 +766,8 @@ void XClusterPoller::HandleApplyChangesResponse(XClusterOutputClientResponse res
   }
 
   if (FLAGS_enable_xcluster_stat_collection) {
-    size_t resp_size = 0;
-    auto received_index = response.last_applied_op_id.index();
-    const auto& num_records = response.get_changes_response->records_size();
-    if (num_records > 0) {
-      resp_size = response.get_changes_response->ByteSizeLong();
-    }
-    poll_stats_history_.RecordEndPoll(num_records, received_index, resp_size);
+    const auto received = GetReceivedChanges(response);
+    poll_stats_history_.RecordEndPoll(received.num_records, received.index, received.bytes);
   }
 
   ClearReplicationError();
@@ -729,19 +779,23 @@ void XClusterPoller::HandleApplyChangesResponse(XClusterOutputClientResponse res
     apply_failures_ = static_cast<uint32>(
         std::max(static_cast<int64>(apply_failures_) - 2, static_cast<int64>(0)));
 
-    op_id_ = response.last_applied_op_id;
-
     idle_polls_ = (response.processed_record_count == 0) ? idle_polls_ + 1 : 0;
 
-    if (response.get_changes_response->has_safe_hybrid_time()) {
-      // Once all changes have been successfully applied we can update the safe time.
-      UpdateSafeTime(HybridTime(response.get_changes_response->safe_hybrid_time()));
-    }
-
-    processed_change_metadata_op_in_last_poll_ = response.processed_change_metadata_op;
+    ChangesApplied(response);
   }
 
   SchedulePoll();
+}
+
+XClusterPoller::ReceivedChanges XClusterPoller::GetReceivedChanges(
+    const XClusterOutputClientResponse& response) const {
+  ReceivedChanges received;
+  received.num_records = response.get_changes_response->records_size();
+  received.index = response.last_applied_op_id.index();
+  if (received.num_records > 0) {
+    received.bytes = response.get_changes_response->ByteSizeLong();
+  }
+  return received;
 }
 
 void XClusterPoller::ScheduleApplyChanges(
@@ -868,10 +922,15 @@ void XClusterPoller::StoreReplicationError(
   if (previous_replication_error_ != error || previous_replication_error_detail_ != error_detail) {
     // Avoid unnecessarily storing same errors since this is used in perf critical master heartbeat
     // path.
-    xcluster_consumer_->StoreReplicationError(GetPollerId(), error, error_detail);
+    ReportReplicationError(error, error_detail);
     previous_replication_error_ = error;
     previous_replication_error_detail_ = error_detail;
   }
+}
+
+void XClusterPoller::ReportReplicationError(
+    ReplicationErrorPb error, const std::string& error_detail) {
+  xcluster_consumer_->StoreReplicationError(GetPollerId(), error, error_detail);
 }
 
 void XClusterPoller::StoreNOKReplicationError() {
@@ -961,10 +1020,18 @@ Status XClusterPoller::InitializeWaitState(const std::string& ts_uuid) {
   return Status::OK();
 }
 
-void XClusterPoller::IncrementPollFailures() {
+void XClusterPoller::IncrementPollFailures(const Status& status) {
   poll_failures_ =
       std::min(poll_failures_ + 1, FLAGS_replication_failure_delay_exponent);
 
+  CountPollFailure(status);
+}
+
+void XClusterPoller::CountApplyFailure(const Status& status) {
+  xcluster_consumer_->IncrementApplyFailureCount();
+}
+
+void XClusterPoller::CountPollFailure(const Status& status) {
   xcluster_consumer_->IncrementPollFailureCount();
 }
 

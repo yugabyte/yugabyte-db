@@ -12,13 +12,18 @@
 //
 
 #include <mutex>
+#include <set>
 
 #include "yb/common/hybrid_time.h"
 
+#include "yb/gutil/walltime.h"
+
 #include "yb/master/master_replication.pb.h"
+#include "yb/master/xcluster/xcluster_consumer_metrics.h"
 #include "yb/master/xcluster/xcluster_safe_time_service.h"
 
 #include "yb/util/format.h"
+#include "yb/util/metrics.h"
 #include "yb/util/status_log.h"
 #include "yb/util/test_util.h"
 
@@ -90,6 +95,12 @@ class XClusterSafeTimeServiceMocked : public XClusterSafeTimeService {
     for (const auto& tablet_info : tablet_infos) {
       ddl_queue_tablet_ids_.insert(tablet_info.tablet_id());
     }
+  }
+
+  // Where the gauges of the namespaces go.
+  void SetUpMetrics(MetricRegistry* metric_registry) {
+    std::lock_guard lock(mutex_);
+    metric_registry_ = metric_registry;
   }
 
   std::map<SafeTimeTablePK, HybridTime> table_entries_;
@@ -406,6 +417,68 @@ TEST_F(XClusterSafeTimeServiceTest, ComputeSafeTimeWithFiltersSingleTablet) {
   db1_ddlqueue = ASSERT_RESULT(GetXClusterSafeTimeFilterOutDdlQueue(safe_time_service, db1));
   ASSERT_EQ(db1_none, ht1);
   ASSERT_EQ(db1_ddlqueue, ht3);
+}
+
+TEST_F(XClusterSafeTimeServiceTest, SafeTimeLagAndSkew) {
+  constexpr uint64_t kNowMicros = 100'000'000;
+  const auto safe_time = HybridTime::FromMicros(kNowMicros - 7'000'000);
+  const auto max_safe_time = HybridTime::FromMicros(kNowMicros - 2'000'000);
+
+  auto lag_and_skew = xcluster::ComputeSafeTimeLagAndSkew(safe_time, max_safe_time, kNowMicros);
+  ASSERT_TRUE(lag_and_skew.has_value());
+  ASSERT_EQ(lag_and_skew->lag_ms, 7000);
+  ASSERT_EQ(lag_and_skew->skew_ms, 5000);
+
+  // A safe time from a clock that is ahead has no lag.
+  lag_and_skew = xcluster::ComputeSafeTimeLagAndSkew(
+      safe_time, max_safe_time, safe_time.GetPhysicalValueMicros() - 1);
+  ASSERT_TRUE(lag_and_skew.has_value());
+  ASSERT_EQ(lag_and_skew->lag_ms, 0);
+  ASSERT_EQ(lag_and_skew->skew_ms, 5000);
+
+  // Nothing to report until every tablet of the namespace has a safe time.
+  ASSERT_FALSE(
+      xcluster::ComputeSafeTimeLagAndSkew(ht_invalid, max_safe_time, kNowMicros).has_value());
+  ASSERT_FALSE(xcluster::ComputeSafeTimeLagAndSkew(safe_time, ht_invalid, kNowMicros).has_value());
+}
+
+// A namespace has the xCluster gauges on the cluster entity named by its id, and loses them when
+// it is no longer replicated. The gauges of a CDC table are CdcsdkManager's.
+TEST_F(XClusterSafeTimeServiceTest, Metrics) {
+  MetricRegistry metric_registry;
+  XClusterSafeTimeServiceMocked safe_time_service;
+  safe_time_service.consumer_registry_ = default_consumer_registry;
+  safe_time_service.SetUpMetrics(&metric_registry);
+
+  const auto now_micros = GetCurrentTimeMicros();
+  const auto seconds_ago = [now_micros](int64_t seconds) {
+    return HybridTime::FromMicros(now_micros - seconds * 1'000'000);
+  };
+  safe_time_service.table_entries_[t1] = seconds_ago(10);
+  safe_time_service.table_entries_[t2] = seconds_ago(20);
+  safe_time_service.table_entries_[t3] = seconds_ago(50);
+  ASSERT_OK(safe_time_service.ComputeSafeTime(dummy_leader_term, /* update_metrics= */ true));
+
+  auto* db1_metrics = safe_time_service.TEST_GetMetricsForNamespace(db1);
+  ASSERT_NE(db1_metrics, nullptr);
+  ASSERT_EQ(db1_metrics->entity()->id(), db1);
+  ASSERT_STREQ(db1_metrics->consumer_safe_time_lag->prototype()->name(), "consumer_safe_time_lag");
+  ASSERT_STREQ(
+      db1_metrics->consumer_safe_time_skew->prototype()->name(), "consumer_safe_time_skew");
+  ASSERT_GE(db1_metrics->consumer_safe_time_lag->value(), 10000);
+  ASSERT_EQ(db1_metrics->consumer_safe_time_skew->value(), 0);
+
+  auto* db2_metrics = safe_time_service.TEST_GetMetricsForNamespace(db2);
+  ASSERT_NE(db2_metrics, nullptr);
+  ASSERT_GE(db2_metrics->consumer_safe_time_lag->value(), 50000);
+  ASSERT_EQ(db2_metrics->consumer_safe_time_skew->value(), 30000);
+
+  // db2 is no longer replicated.
+  safe_time_service.consumer_registry_.erase(t2);
+  safe_time_service.consumer_registry_.erase(t3);
+  ASSERT_OK(safe_time_service.ComputeSafeTime(dummy_leader_term, /* update_metrics= */ true));
+  ASSERT_NE(safe_time_service.TEST_GetMetricsForNamespace(db1), nullptr);
+  ASSERT_EQ(safe_time_service.TEST_GetMetricsForNamespace(db2), nullptr);
 }
 
 using SafeTimeTablePKTest = YBTest;

@@ -187,6 +187,12 @@ extern char* yb_default_replica_identity;
 extern bool yb_enable_consistent_replication_from_hash_range;
 
 /*
+ * GUC variable that makes a walsender read the changes of a HYBRID_TIME replication slot from the
+ * table public.pg_yb_cdc_changes instead of the CDC service.
+ */
+extern bool yb_use_table_based_cdc;
+
+/*
  * GUC variable that enables acquiring a cluster-wide exclusive advisory lock while a replication
  * slot is in use, so that only one consumer can use it at a time across the universe.
  */
@@ -272,11 +278,28 @@ extern int yb_locks_txn_locks_per_tablet;
 extern int yb_walsender_poll_sleep_duration_nonempty_ms;
 
 /*
+ * How many virtual WAL records a walsender sends to the client between one
+ * flush of its output and reply check and the next. 1 flushes after every
+ * record.
+ */
+extern int yb_walsender_records_per_flush;
+
+/*
+ * The rows a walsender reads from public.pg_yb_cdc_changes in one query, 0 for the default. Only
+ * for tests, which make a batch full with a few rows.
+ */
+extern int yb_test_cdc_table_reader_batch_rows;
+
+/*
  * GUC flag:  Time in milliseconds for which Walsender waits before fetching the next batch of
  * changes from the CDC service in case the last received response was empty. The response can be
  * empty in case there are no DMLs happening in the system.
  */
 extern int yb_walsender_poll_sleep_duration_empty_ms;
+
+// Interval at which the walsender of a slot that streams from the CDC table reports the slot's
+// statistics to its tserver, which publishes the slot's metrics from them.
+extern int yb_cdc_table_slot_stats_report_interval_ms;
 
 /*
  * GUC flag: Specifies the maximum memory in kilobytes used by the reorder buffer before logical

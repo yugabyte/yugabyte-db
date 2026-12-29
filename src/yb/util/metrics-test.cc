@@ -747,6 +747,44 @@ TEST_F(MetricsTest, TestStreamLevelAggregation) {
   DoAttributesCheck(expected_attributes, actual_attributes.value());
 }
 
+// The metrics of a CDC table stream are aggregated per table of the stream, not per stream.
+TEST_F(MetricsTest, TestCdcTableStreamAggregation) {
+  static const auto kTestMetricName = "test_metric_name";
+
+  const auto attributes_of = [](const std::string& table_id) {
+    MetricEntity::AttributeMap attributes;
+    attributes["stream_id"] = "stream_id_1";
+    attributes["table_id"] = table_id;
+    attributes["metric_type"] = kCdcTableStreamMetricEntityName;
+    return attributes;
+  };
+
+  std::stringstream output;
+  MetricPrometheusOptions opts;
+  PrometheusWriter writer(&output, opts);
+  // Two tablets of one table, and one of another table of the same stream.
+  for (const auto& [table_id, value] :
+       {std::pair{"table_id_1", 1}, std::pair{"table_id_1", 2}, std::pair{"table_id_2", 5}}) {
+    ASSERT_OK(writer.WriteSingleEntry(
+        attributes_of(table_id), kTestMetricName, value, AggregationFunction::kMax, kStreamLevel,
+        kCdcTableStreamMetricEntityName));
+  }
+
+  for (const auto& [table_id, expected_value] :
+       {std::pair{"table_id_1", 2}, std::pair{"table_id_2", 5}}) {
+    const auto aggregation_id = CdcTableStreamAggregationId("stream_id_1", table_id);
+    ASSERT_EQ(
+        writer.TEST_GetScrapeTimeAggregatedValue(kTestMetricName, aggregation_id).value(),
+        expected_value);
+    auto actual_attributes = writer.TEST_GetAttributesForAggregationId(
+        kCdcTableStreamMetricEntityName, aggregation_id);
+    ASSERT_TRUE(actual_attributes.has_value());
+    DoAttributesCheck(attributes_of(table_id), actual_attributes.value());
+  }
+  // Nothing is aggregated over the whole stream.
+  ASSERT_FALSE(writer.TEST_GetScrapeTimeAggregatedValue(kTestMetricName, "stream_id_1"));
+}
+
 int StringOccurence(const string& s, const string& target) {
   int occurence = 0;
   size_t pos = -1;

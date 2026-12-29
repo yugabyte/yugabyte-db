@@ -126,6 +126,7 @@
 #include "postmaster/interrupt.h"
 #include "replication/origin.h"
 #include "replication/slot.h"
+#include "replication/yb_virtual_wal_table_reader.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/lmgr.h"
@@ -449,11 +450,32 @@ static bool yb_is_historical_catalog_read = false;
 void
 YbSetObjectLockingForCurrTxn()
 {
+	bool		cdc_table_reader;
+
 	yb_is_historical_catalog_read = (yb_read_time != 0 &&
 									 !yb_read_time_skip_catalog);
+
+	/*
+	 * A walsender that reads the changes from a table decodes them in a
+	 * transaction of its own per commit group. It only reads, and what it takes
+	 * object locks for is to hold back concurrent DDLs, which it has no need
+	 * to. The locks cost a synchronous RPC to release at the end of every
+	 * replay subtransaction, a fifth of the walsender's time at 50K
+	 * changes/s. Without a pinned yb_read_time it would otherwise take them.
+	 * The reader is active whether yb_use_table_based_cdc or the CDC table's
+	 * test flag put the walsender on it.
+	 *
+	 * The reader's query of pg_yb_cdc_changes is as of now, not as of a pinned
+	 * time, so nothing protects it from a concurrent DDL on that table. Users
+	 * must not run one.
+	 */
+	cdc_table_reader = YbTableReaderIsActive();
+
 	YBCSetGlobalObjectLockingForCurrTxn(yb_enable_global_object_locking_infra &&
-										!yb_is_historical_catalog_read);
+										!yb_is_historical_catalog_read &&
+										!cdc_table_reader);
 	YBCSetHistoricalCatalogReadForCurrTxn(yb_is_historical_catalog_read);
+	YBCSetCdcTableReaderForCurrTxn(cdc_table_reader);
 }
 
 bool
@@ -6821,6 +6843,29 @@ yb_tablegroup_size(PG_FUNCTION_ARGS)
 	}
 
 	PG_RETURN_INT64(size);
+}
+
+/*
+ * The CDC safe time of the current database: every change that committed at
+ * or before it is in the CDC table of the database. NULL while the database
+ * has none: no replication slot is streamed from its CDC table, or its tablets
+ * have not all been polled yet. As this node last got it from the master, so
+ * a few seconds old.
+ */
+Datum
+yb_cdc_safe_time(PG_FUNCTION_ARGS)
+{
+	/* The physical time, in microseconds, is above the 12 logical bits. */
+	const int	logical_bits = 12;
+	uint64_t	safe_time = 0;
+
+	/* No slot is read for: an invalidated one does not fail the call. */
+	HandleYBStatus(YBCPgGetCdcSafeTime(MyDatabaseId, "" /* stream_id */ ,
+									   &safe_time));
+	if (safe_time == 0)
+		PG_RETURN_NULL();
+
+	PG_RETURN_TIMESTAMPTZ(YbUnixEpochToPostgresEpoch(safe_time >> logical_bits));
 }
 
 /*

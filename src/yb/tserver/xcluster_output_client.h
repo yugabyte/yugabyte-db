@@ -46,11 +46,32 @@ struct XClusterOutputClientResponse {
   std::shared_ptr<cdc::GetChangesResponsePB> get_changes_response;
   std::set<HybridTime> ddl_queue_commit_times;
   bool processed_change_metadata_op = false;
+  // Only set by CdcTableOutputClient: the serialized size of the processed_record_count rows that
+  // it wrote.
+  uint64_t written_bytes = 0;
 };
 
 class XClusterPoller;
 
-class XClusterOutputClient : public XClusterAsyncExecutor {
+// What a poller needs from the component that applies the changes it has polled.
+class XClusterOutputClientIf {
+ public:
+  virtual ~XClusterOutputClientIf() = default;
+
+  virtual void StartShutdown() = 0;
+  virtual void CompleteShutdown() = 0;
+
+  // Applies the changes asynchronously and then invokes XClusterPoller::ApplyChangesCallback,
+  // whether or not they were applied successfully. Not after shutdown, when the poller may already
+  // be destroyed.
+  virtual void ApplyChanges(std::shared_ptr<cdc::GetChangesResponsePB> resp) = 0;
+
+  virtual void UpdateSchemaVersionMappings(
+      const cdc::XClusterSchemaVersionMap& schema_version_map,
+      const cdc::ColocatedSchemaVersionMap& colocated_schema_version_map) = 0;
+};
+
+class XClusterOutputClient : public XClusterAsyncExecutor, public XClusterOutputClientIf {
  public:
   XClusterOutputClient(
       XClusterPoller* xcluster_poller, const xcluster::ConsumerTabletInfo& consumer_tablet_info,
@@ -61,13 +82,11 @@ class XClusterOutputClient : public XClusterAsyncExecutor {
   void StartShutdown() override;
   void CompleteShutdown() override;
 
-  // Async call for applying changes. Will invoke the apply_changes_clbk when the changes are
-  // applied, or when any error occurs.
-  void ApplyChanges(std::shared_ptr<cdc::GetChangesResponsePB> resp);
+  void ApplyChanges(std::shared_ptr<cdc::GetChangesResponsePB> resp) override;
 
   void UpdateSchemaVersionMappings(
       const cdc::XClusterSchemaVersionMap& schema_version_map,
-      const cdc::ColocatedSchemaVersionMap& colocated_schema_version_map);
+      const cdc::ColocatedSchemaVersionMap& colocated_schema_version_map) override;
 
  private:
   std::string LogPrefix() const override {

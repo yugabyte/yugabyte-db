@@ -64,8 +64,6 @@ DEFINE_RUNTIME_uint32(xcluster_safe_time_log_outliers_interval_secs, 600,
 DEFINE_RUNTIME_uint32(xcluster_safe_time_slow_tablet_delta_secs, 600,
     "Lag in seconds at which a tablet is considered an outlier for xcluster safe time.");
 
-METRIC_DECLARE_entity(cluster);
-
 namespace yb {
 using OK = Status::OK;
 
@@ -732,84 +730,53 @@ void XClusterSafeTimeService::UpdateMetrics(
 
   // current_safe_time_map is the source of truth, so loop over it to construct the final mapping.
   for (const auto& [namespace_id, safe_time] : current_safe_time_map) {
-    // Check if the metric exists or not.
-    auto metrics_it = cluster_metrics_per_namespace_.find(namespace_id);
-    if (metrics_it == cluster_metrics_per_namespace_.end()) {
-      // Instantiate the metric.
-      MetricEntity::AttributeMap attrs;
-      attrs["namespace_id"] = namespace_id;
+    const auto lag_and_skew = xcluster::ComputeSafeTimeLagAndSkew(
+        safe_time, FindWithDefault(max_safe_time_map, namespace_id, HybridTime::kInvalid),
+        cur_time_micros);
 
-      scoped_refptr<yb::MetricEntity> entity;
-      entity = METRIC_ENTITY_cluster.Instantiate(metric_registry_, namespace_id, attrs);
-
-      metrics_it =
-          cluster_metrics_per_namespace_
-              .emplace(
-                  namespace_id, std::make_unique<xcluster::XClusterConsumerClusterMetrics>(entity))
-              .first;
-    }
-
-    // In the case that we cannot get valid safe times yet, set the metrics to 0.
-    uint64_t consumer_safe_time_skew_ms = 0;
-    uint64_t consumer_safe_time_lag_ms = 0;
-
-    if (!safe_time.is_special()) {
-      // Fetch the max safe time if it is valid.
-      const auto it = max_safe_time_map.find(namespace_id);
-      if (it != max_safe_time_map.end() && !it->second.is_special()) {
-        DCHECK_GE(it->second, safe_time);
-        const auto& max_safe_time = std::max(it->second, safe_time);
-
-        // Compute the metrics, note conversion to milliseconds.
-        consumer_safe_time_skew_ms = max_safe_time.PhysicalDiff(safe_time).ToMilliseconds();
-        DCHECK_GE(consumer_safe_time_skew_ms, 0);
-
-        const auto log_every_n =
-            static_cast<int>(FLAGS_xcluster_safe_time_log_outliers_interval_secs) * 3 /* 30 mins */;
-        if (cur_time_micros < safe_time.GetPhysicalValueMicros()) {
-          // Source's clock is ahead of the target's clock.
-          consumer_safe_time_lag_ms = 0;
-          YB_LOG_IF_EVERY_N(
-              WARNING,
-              (safe_time.GetPhysicalValueMicros() - cur_time_micros) >
-                  (1000 * MonoTime::kMicrosecondsPerMillisecond) /* 1s */,
-              log_every_n)
-              << "Source's clock is ahead of target's clock."
-              << " Source xCluster safe time: " << safe_time.GetPhysicalValueMicros()
-              << " Target current time: " << cur_time_micros;
-        } else {
-          consumer_safe_time_lag_ms = (cur_time_micros - safe_time.GetPhysicalValueMicros()) /
-                                      MonoTime::kMicrosecondsPerMillisecond;
-          YB_LOG_IF_EVERY_N(
-              WARNING, consumer_safe_time_lag_ms > 30 * 60 * 1000 /* 30 mins */, log_every_n)
-              << "High xCluster Safe time lag detected. xCluster safe time: "
-              << safe_time.GetPhysicalValueMicros()
-              << ", xCluster safe time lag(ms): " << consumer_safe_time_lag_ms
-              << ", xCluster safe time skew(ms): " << consumer_safe_time_skew_ms;
-        }
+    if (lag_and_skew) {
+      const auto safe_time_micros = safe_time.GetPhysicalValueMicros();
+      const auto log_every_n =
+          static_cast<int>(FLAGS_xcluster_safe_time_log_outliers_interval_secs) * 3 /* 30 mins */;
+      if (cur_time_micros < safe_time_micros) {
+        // Source's clock is ahead of the target's clock.
+        YB_LOG_IF_EVERY_N(
+            WARNING,
+            (safe_time_micros - cur_time_micros) >
+                (1000 * MonoTime::kMicrosecondsPerMillisecond) /* 1s */,
+            log_every_n)
+            << "Source's clock is ahead of target's clock."
+            << " Source xCluster safe time: " << safe_time_micros
+            << " Target current time: " << cur_time_micros;
+      } else {
+        YB_LOG_IF_EVERY_N(
+            WARNING, lag_and_skew->lag_ms > 30 * 60 * 1000 /* 30 mins */, log_every_n)
+            << "High xCluster Safe time lag detected. xCluster safe time: " << safe_time_micros
+            << ", xCluster safe time lag(ms): " << lag_and_skew->lag_ms
+            << ", xCluster safe time skew(ms): " << lag_and_skew->skew_ms;
       }
     }
 
+    // In the case that we cannot get valid safe times yet, set the metrics to 0.
+    const auto metric_values = lag_and_skew.value_or(xcluster::SafeTimeLagAndSkew{});
+
     VLOG(4) << "XClusterSafeTimeService::UpdateMetrics for namespace " << namespace_id
             << ", safe_time " << safe_time << ", cur_time_micros " << cur_time_micros
-            << ", consumer_safe_time_skew_ms " << consumer_safe_time_skew_ms
-            << ", consumer_safe_time_lag_ms " << consumer_safe_time_lag_ms;
+            << ", consumer_safe_time_skew_ms " << metric_values.skew_ms
+            << ", consumer_safe_time_lag_ms " << metric_values.lag_ms;
 
-    // Set the metric values.
-    metrics_it->second->consumer_safe_time_skew->set_value(consumer_safe_time_skew_ms);
-    metrics_it->second->consumer_safe_time_lag->set_value(consumer_safe_time_lag_ms);
+    auto& metrics = cluster_metrics_per_namespace_[namespace_id];
+    if (!metrics) {
+      metrics = std::make_unique<xcluster::XClusterConsumerClusterMetrics>(
+          metric_registry_, xcluster::SafeTimeMetricsKind::kXCluster, namespace_id);
+    }
+    metrics->Set(metric_values);
   }
 
   // Delete any non-existant namespaces leftover in the metrics.
-  for (auto it = cluster_metrics_per_namespace_.begin();
-       it != cluster_metrics_per_namespace_.end();) {
-    const auto& namespace_id = it->first;
-    if (!current_safe_time_map.contains(namespace_id)) {
-      it = cluster_metrics_per_namespace_.erase(it);
-    } else {
-      ++it;
-    }
-  }
+  std::erase_if(cluster_metrics_per_namespace_, [&current_safe_time_map](const auto& entry) {
+    return !current_safe_time_map.contains(entry.first);
+  });
 }
 
 void XClusterSafeTimeService::EnterIdleMode(const std::string& reason) {
@@ -822,7 +789,8 @@ void XClusterSafeTimeService::EnterIdleMode(const std::string& reason) {
 xcluster::XClusterConsumerClusterMetrics* XClusterSafeTimeService::TEST_GetMetricsForNamespace(
     const NamespaceId& namespace_id) {
   std::lock_guard lock(mutex_);
-  return cluster_metrics_per_namespace_[namespace_id].get();
+  const auto* metrics = FindOrNull(cluster_metrics_per_namespace_, namespace_id);
+  return metrics ? metrics->get() : nullptr;
 }
 
 }  // namespace master

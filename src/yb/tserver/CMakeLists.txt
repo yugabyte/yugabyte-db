@@ -312,6 +312,9 @@ set(TSERVER_SRCS
   stateful_services/pg_cron_leader_service.cc
   stateful_services/stateful_service_base.cc
   stateful_services/test_echo_service.cc
+  cdc_table_output_client.cc
+  cdc_table_poller.cc
+  cdc_table_unread_scanner.cc
   xcluster_async_executor.cc
   xcluster_safe_time_map.cc
   xcluster_consumer.cc
@@ -482,6 +485,7 @@ ADD_YB_TEST(remote_bootstrap_rocksdb_client-test_ent)
 ADD_YB_TEST(xcluster_consumer_replication_error-test)
 ADD_YB_TEST(xcluster_consumer_auto_flags_info-test)
 ADD_YB_TEST(xcluster_ddl_queue_handler-test)
+ADD_YB_TEST(cdc_table_poller-test)
 
 ADD_YB_TEST(pg_request_sequencer-test)
 ADD_YB_TEST(pg_sequence_cache-test)

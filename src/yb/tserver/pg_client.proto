@@ -59,6 +59,7 @@ service PgClientService {
   rpc GetCatalogMasterVersion(PgGetCatalogMasterVersionRequestPB)
       returns (PgGetCatalogMasterVersionResponsePB);
   rpc GetXClusterRole(PgGetXClusterRoleRequestPB) returns (PgGetXClusterRoleResponsePB);
+  rpc GetCdcSafeTime(PgGetCdcSafeTimeRequestPB) returns (PgGetCdcSafeTimeResponsePB);
   rpc GetDatabaseInfo(PgGetDatabaseInfoRequestPB) returns (PgGetDatabaseInfoResponsePB);
   rpc IsDatabaseColocated(PgIsDatabaseColocatedRequestPB)
       returns (PgIsDatabaseColocatedResponsePB);
@@ -647,6 +648,20 @@ message PgGetXClusterRoleResponsePB {
   uint32 xcluster_role = 2;  // Really XClusterNamespaceInfoPB.XClusterRole.
 }
 
+message PgGetCdcSafeTimeRequestPB {
+  uint32 db_oid = 1;
+  // The stream of the replication slot that pg_yb_cdc_changes is read for. Fails if the slot has
+  // been invalidated, or if this tserver has not heard from the master leader for so long that it
+  // could have been.
+  bytes stream_id = 2;
+}
+
+message PgGetCdcSafeTimeResponsePB {
+  AppStatusPB status = 1;
+  // The CDC safe HybridTime of the database. 0 while it has none.
+  fixed64 safe_time = 2;
+}
+
 message PgGetDatabaseInfoRequestPB {
   uint32 oid = 1;
 }
@@ -784,6 +799,8 @@ message PgSlotEntryInfoPB {
   uint64 record_id_commit_time_ht = 5;
   uint64 last_pub_refresh_time = 6;
   uint64 active_pid = 7;
+  // The slot is streamed from the CDC table: its walsender has reported for it.
+  bool cdc_table_slot = 8;
 }
 
 message PgListSlotEntriesResponsePB {
@@ -817,6 +834,16 @@ message PgReplicationSlotInfoPB {
   // Publication this slot is statically bound to (publication-scoped replication slots).
   // Empty for regular slots.
   string bound_publication_name = 17;
+  // Set only for a slot that has been invalidated, which can only be dropped.
+  string invalidation_reason = 18;
+  // The slot is streamed from the CDC table. replication_slot_status is INACTIVE whatever the
+  // slot is: whether it is streamed is known from its advisory lock, which postgres checks.
+  bool cdc_table_slot = 19;
+  // For such a slot, the internal stream of the CDC table of its database, if it has one yet.
+  bytes cdc_table_internal_stream_id = 20;
+  // For such a slot, its row of pg_stat_replication_slots as its walsender last reported it, in a
+  // format of postgres's own. Empty if none has.
+  string pg_stat_replication_slot = 21;
 }
 
 message PgListReplicationSlotsResponsePB {

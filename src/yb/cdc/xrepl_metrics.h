@@ -48,13 +48,16 @@ class MetricEntity;
 
 namespace xrepl {
 
-// Container for all metrics specific to a single tablet.
-class XClusterTabletMetrics {
+// The metrics of one (stream, tablet) that are computed from its GetChanges calls. An xCluster
+// stream and the internal stream of a CDC table compute them in the same way, each under its own
+// entity type and metric names, so the computation is written once against this class and the
+// two subclasses only pick the prototypes.
+class GetChangesTabletMetrics {
  public:
-  explicit XClusterTabletMetrics(const scoped_refptr<MetricEntity>& metric_entity);
+  virtual ~GetChangesTabletMetrics() = default;
 
   // Reset all the metrics to 0, except for the rpc_* related metrics.
-  void ClearMetrics();
+  virtual void ClearMetrics();
 
   scoped_refptr<EventStats> rpc_payload_bytes_responded;
   scoped_refptr<Counter> rpc_heartbeats_responded;
@@ -77,9 +80,6 @@ class XClusterTabletMetrics {
   // Lag between last record applied on consumer and producer.
   scoped_refptr<AtomicGauge<int64_t>> async_replication_committed_lag_micros;
 
-  // Info about if a tablet has fallen too far behind in replication.
-  scoped_refptr<AtomicGauge<bool>> is_bootstrap_required;
-
   // Info on the received GetChanges requests.
   scoped_refptr<AtomicGauge<uint64_t>> last_getchanges_time;
   scoped_refptr<AtomicGauge<int64_t>> time_since_last_getchanges;
@@ -87,8 +87,38 @@ class XClusterTabletMetrics {
   // Info on the time till which the consumer is caught-up with the producer.
   scoped_refptr<AtomicGauge<uint64_t>> last_caughtup_physicaltime;
 
- private:
+ protected:
+  struct Prototypes;
+
+  GetChangesTabletMetrics(
+      const scoped_refptr<MetricEntity>& metric_entity, const Prototypes& prototypes);
+
   scoped_refptr<MetricEntity> entity_;
+};
+
+// Container for all xCluster metrics specific to a single tablet.
+class XClusterTabletMetrics : public GetChangesTabletMetrics {
+ public:
+  explicit XClusterTabletMetrics(const scoped_refptr<MetricEntity>& metric_entity);
+
+  void ClearMetrics() override;
+
+  // Info about if a tablet has fallen too far behind in replication.
+  scoped_refptr<AtomicGauge<bool>> is_bootstrap_required;
+};
+
+// The metrics of one tablet polled on the internal stream of a CDC table. The metrics shared
+// with xCluster are published with a cdc_ prefix.
+class CdcTableStreamTabletMetrics : public GetChangesTabletMetrics {
+ public:
+  explicit CdcTableStreamTabletMetrics(const scoped_refptr<MetricEntity>& metric_entity);
+
+  // Time a GetChanges call spent reading the WAL, reading intents, and in total.
+  scoped_refptr<EventStats> cdc_wal_read_time;
+  scoped_refptr<EventStats> cdc_intent_read_time;
+  scoped_refptr<EventStats> cdc_getchanges_total_processing_latency;
+
+  Result<std::string> TEST_GetAttribute(const std::string& key) const;
 };
 
 class CDCSDKTabletMetrics {
@@ -116,11 +146,32 @@ class CDCSDKTabletMetrics {
   scoped_refptr<MetricEntity> entity_;
 };
 
+// The metrics of a replication slot that streams from the CDC table. The slot's walsender
+// reports the values, and the tserver that hosts it publishes them. They keep the names of the
+// virtual WAL's slot metrics; cdcsdk_expiry_time_ms has no counterpart, since the lag says the
+// same.
+class CdcTableSlotMetrics {
+ public:
+  explicit CdcTableSlotMetrics(const scoped_refptr<MetricEntity>& metric_entity);
+
+  scoped_refptr<AtomicGauge<int64_t>> cdcsdk_sent_lag_micros;
+  scoped_refptr<AtomicGauge<uint64_t>> cdcsdk_flush_lag;
+  scoped_refptr<Counter> cdcsdk_traffic_sent;
+  scoped_refptr<Counter> cdcsdk_change_event_count;
+
+  Result<std::string> TEST_GetAttribute(const std::string& key) const;
+
+ private:
+  scoped_refptr<MetricEntity> entity_;
+};
+
 class CDCServerMetrics {
  public:
   explicit CDCServerMetrics(const scoped_refptr<MetricEntity>& metric_entity_server);
 
   scoped_refptr<Counter> cdc_rpc_proxy_count;
+  // The part of cdc_rpc_proxy_count that is of the internal streams of CDC tables.
+  scoped_refptr<Counter> cdc_table_rpc_proxy_count;
   // Future Metric: scoped_refptr<Counter> cdc_rpc_error_count;
 
  private:

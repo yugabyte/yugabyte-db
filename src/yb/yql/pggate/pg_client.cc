@@ -1985,18 +1985,59 @@ class PgClient::Impl : public BigDataFetcher {
   }
 
   Result<cdc::UpdateAndPersistLSNResponsePB> UpdateAndPersistLSN(
-    const std::string& stream_id, YbcPgXLogRecPtr restart_lsn, YbcPgXLogRecPtr confirmed_flush) {
+    const std::string& stream_id, YbcPgXLogRecPtr restart_lsn, YbcPgXLogRecPtr confirmed_flush,
+    bool table_based) {
     cdc::UpdateAndPersistLSNRequestPB req;
     req.set_session_id(session_id_);
     req.set_stream_id(stream_id);
     req.set_restart_lsn(restart_lsn);
     req.set_confirmed_flush_lsn(confirmed_flush);
+    if (table_based) {
+      req.set_table_based(true);
+    }
 
     cdc::UpdateAndPersistLSNResponsePB resp;
     RETURN_NOT_OK(DoSyncRPC(&CDCServiceProxy::UpdateAndPersistLSN,
         req, resp, PggateRPC::kUpdateAndPersistLSN));
     RETURN_NOT_OK(ResponseStatus(resp));
     return resp;
+  }
+
+  Result<cdc::ReportCdcTableSlotStatsResponsePB> ReportCdcTableSlotStats(
+      const std::string& stream_id, uint64_t last_sent_time,
+      const std::optional<std::pair<uint64_t, uint64_t>>& totals, uint64_t active_pid,
+      bool walsender_exiting, const std::optional<std::string>& pg_stats) {
+    cdc::ReportCdcTableSlotStatsRequestPB req;
+    req.set_stream_id(stream_id);
+    req.set_last_sent_time(last_sent_time);
+    if (totals) {
+      req.set_change_event_count(totals->first);
+      req.set_traffic_sent(totals->second);
+    }
+    req.set_active_pid(active_pid);
+    if (walsender_exiting) {
+      req.set_walsender_exiting(true);
+    }
+    if (pg_stats) {
+      req.set_pg_stat_replication_slot(*pg_stats);
+    }
+
+    cdc::ReportCdcTableSlotStatsResponsePB resp;
+    RETURN_NOT_OK(
+        local_cdc_service_proxy_.ReportCdcTableSlotStats(req, &resp, PrepareController()));
+    RETURN_NOT_OK(ResponseStatus(resp));
+    return resp;
+  }
+
+  Result<uint64_t> GetCdcSafeTime(PgOid db_oid, const std::string& stream_id) {
+    tserver::PgGetCdcSafeTimeRequestPB req;
+    tserver::PgGetCdcSafeTimeResponsePB resp;
+
+    req.set_db_oid(db_oid);
+    req.set_stream_id(stream_id);
+    RETURN_NOT_OK(proxy_.GetCdcSafeTime(req, &resp, PrepareController()));
+    RETURN_NOT_OK(ResponseStatus(resp));
+    return resp.safe_time();
   }
 
   Result<tserver::PgTabletsMetadataResponsePB> TabletsMetadata(bool local_only) {
@@ -2636,8 +2677,21 @@ Result<cdc::GetConsistentChangesResponsePB> PgClient::GetConsistentChangesForCDC
 }
 
 Result<cdc::UpdateAndPersistLSNResponsePB> PgClient::UpdateAndPersistLSN(
-    const std::string& stream_id, YbcPgXLogRecPtr restart_lsn, YbcPgXLogRecPtr confirmed_flush) {
-  return impl_->UpdateAndPersistLSN(stream_id, restart_lsn, confirmed_flush);
+    const std::string& stream_id, YbcPgXLogRecPtr restart_lsn, YbcPgXLogRecPtr confirmed_flush,
+    bool table_based) {
+  return impl_->UpdateAndPersistLSN(stream_id, restart_lsn, confirmed_flush, table_based);
+}
+
+Result<cdc::ReportCdcTableSlotStatsResponsePB> PgClient::ReportCdcTableSlotStats(
+    const std::string& stream_id, uint64_t last_sent_time,
+    const std::optional<std::pair<uint64_t, uint64_t>>& totals, uint64_t active_pid,
+    bool walsender_exiting, const std::optional<std::string>& pg_stats) {
+  return impl_->ReportCdcTableSlotStats(
+      stream_id, last_sent_time, totals, active_pid, walsender_exiting, pg_stats);
+}
+
+Result<uint64_t> PgClient::GetCdcSafeTime(PgOid db_oid, const std::string& stream_id) {
+  return impl_->GetCdcSafeTime(db_oid, stream_id);
 }
 
 Result<tserver::PgTabletsMetadataResponsePB> PgClient::TabletsMetadata(bool local_only) {

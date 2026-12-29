@@ -104,6 +104,9 @@ class InboundCall : public RpcCall, public MPSCQueueEntry<InboundCall> {
   // Is this a local call?
   virtual bool IsLocalCall() const { return false; }
 
+  // See RpcController::set_force_local_calls_in_curr_thread.
+  virtual bool MustHandleInCurrThread() const { return false; }
+
   // Return the serialized request parameter protobuf.
   Slice serialized_request() const {
     return serialized_request_;

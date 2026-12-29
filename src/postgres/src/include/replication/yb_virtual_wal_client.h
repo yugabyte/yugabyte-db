@@ -44,6 +44,10 @@ extern YbVirtualWalRecord *YBCReadRecord(List *publication_names);
 
 extern XLogRecPtr YBCGetFlushRecPtr(void);
 
+extern bool YBCHasCachedRecord(void);
+
+extern void YbCheckReplicaIdentityForPlugin(Oid table_oid, char identity);
+
 extern XLogRecPtr YBCCalculatePersistAndGetRestartLSN(XLogRecPtr confirmed_flush);
 
 extern void YBCTrackFilteredTransaction(XLogRecPtr commit_lsn);
@@ -52,5 +56,8 @@ extern void YBCTrackSkippedTransaction(TransactionId xid);
 extern const uint32_t *YBCGetAbortedSubtxnSet(const char *docdb_txn_id,
 											  int *size);
 extern void YBCDropAbortedSubtxnSets(uint64_t commit_time_ht);
+
+extern void YbVirtualWalAddTrafficSent(Size bytes);
+extern XLogRecPtr YbVirtualWalCaughtUpLsn(void);
 
 #endif

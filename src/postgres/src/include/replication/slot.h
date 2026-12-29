@@ -457,5 +457,12 @@ extern void YbReplicationSlotCreateForDB(const char *name, bool two_phase,
 										 YbCRSOrderingMode yb_ordering_mode,
 										 Oid database_oid,
 										 const char *yb_publication_name);
+extern bool YbIsReplicationSlotLockHeld(const char *slot_name);
+struct PgStat_StatReplSlotEntry;
+extern char *YbFormatReplSlotStats(const struct PgStat_StatReplSlotEntry *stats);
+extern bool YbParseReplSlotStats(const char *str,
+								 struct PgStat_StatReplSlotEntry *stats);
+extern bool YbGetStoredReplSlotStats(const char *slot_name,
+									 struct PgStat_StatReplSlotEntry *stats);
 
 #endif							/* SLOT_H */

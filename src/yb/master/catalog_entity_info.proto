@@ -855,6 +855,103 @@ message SysCDCStreamEntryPB {
   // For publications bound streams: tables dropped from the bound publication but not yet cleaned
   // up from this stream. Table id -> a time at or after the drop-from-publication's commit.
   map<string, fixed64> cdcsdk_pending_cleanup_of_publication_dropped_tables = 27;
+
+  // With TEST_cdcsdk_enable_cdc_table, a database has one internal stream and any number of
+  // replication slots:
+  // - The internal stream has the tables, their tablets' rows in cdc_state and the retention
+  //   barriers. The CDC table pollers poll it. It has no slot name and is not a replication slot.
+  //   Its tables are those in the scope of at least one slot of the database, where a slot bound
+  //   to a publication has the tables of that publication in its scope and any other slot has
+  //   every table. It is a publications bound stream that is bound to no publication by name:
+  //   cdcsdk_ysql_include_new_tables is kept true while the scope of some slot is every table.
+  // - A replication slot has no tables, no rows of tablets in cdc_state and no retention barriers.
+  //   Its only row in cdc_state is its slot entry.
+  optional bool cdc_table_internal_stream = 28 [default = false];
+  optional bool cdc_table_user_slot = 29 [default = false];
+
+  // Internal stream only. Set while the database has replication slots, which is while the
+  // changes of the stream are written to the CDC table of the database.
+  optional CdcTablePolledTablesPB cdc_table_polled_tables = 34;
+
+  // Internal stream only. It has no replica_identity_map: the replica identity of a table is the
+  // one its relation has in pg_class as of the commit time of a change, see
+  // CdcTablePolledTablePB::replica_identities. These are the tables whose tablets were told to
+  // keep their history for the before images that this takes.
+  repeated CdcTableHistoryRetentionPB cdc_table_history_retention = 30;
+  // The time of the last decision that was sent to tablets, see CdcTableHistoryRetentionPB.
+  // Persisted before a decision is sent, so that the times never go back across master leaders.
+  optional fixed64 cdc_table_last_history_decision_time = 31;
+  // Of an internal stream: when its last replication slot was dropped. Persisted before the
+  // internal slot entry is deleted. No slot created later reads a change that committed before it,
+  // so it is the stream's CDC table garbage collection bound while the stream has no slots.
+  optional fixed64 cdc_table_gc_time = 32;
+  // Of an internal stream: a CDC safe time of its database, persisted every
+  // cdc_table_safe_time_persist_interval_secs. A new master leader hands it out until it has
+  // computed a later one.
+  optional fixed64 cdc_table_safe_time = 33;
+  // Of an internal stream, set with cdc_table_polled_tables: the DocDB table that the changes are
+  // written to. Looked up by its name when the first replication slot is created. A table that
+  // takes the name later does not have the changes, so the database is held then: see
+  // CdcTableDatabaseHealth.
+  optional bytes cdc_table_id = 35;
+
+  // Of a replication slot of a database with a CDC table: when the master leader invalidated it,
+  // and why. The slot can only be dropped then. Never cleared.
+  optional fixed64 cdc_table_invalidated_time = 36;
+  optional string cdc_table_invalidation_reason = 37;
+  // Set cdc_table_slot_invalidation_fence_ms after the slot was invalidated, when no walsender can
+  // read for it any more. From then on it counts as dropped for the CDC table: it is in neither
+  // the scope nor the restart time of the internal stream.
+  optional bool cdc_table_invalidation_fenced = 38 [default = false];
+}
+
+// A table of an internal stream whose tablets keep their history for before images.
+message CdcTableHistoryRetentionPB {
+  enum State {
+    // The tablets were told to keep the history.
+    REQUIRED = 0;
+    // The tablets are being told to stop. The entry is removed once they all have been.
+    RELEASING = 1;
+    // The tablets are being told to keep the history. A master leader that finds this tells
+    // them again, with the same decision time.
+    REQUIRING = 2;
+  }
+  optional bytes table_id = 1;
+  optional State state = 2 [default = REQUIRED];
+  // The time of the decision, which a tablet uses to tell the latest one: see
+  // TableInfoPB::cdc_history_retention_decision_time.
+  optional fixed64 decision_time = 3;
+}
+
+// A table that the CDC table pollers poll, because it is in the scope of some replication slot.
+message CdcTablePolledTablePB {
+  optional bytes table_id = 1;
+  // Hybrid time. Changes that commit at or before it are not polled: the table was not in any
+  // scope then. Not set for a table that was in the scope of a slot when that slot was created:
+  // it is polled from where its tablets' rows in cdc_state start, which is before the slot does.
+  optional fixed64 start_time = 2;
+  // Hybrid time from which the table is in no scope. Set until the changes up to it are in the
+  // CDC table, which is when the table leaves.
+  optional fixed64 stop_time = 3;
+  // The replica identity that the relation of the table has in pg_class, as of each commit time
+  // that its pollers can still ask for changes from. In the order of from_time, which is 0 in
+  // the first entry of a table. A change to it is applied like a change to the tables in scope,
+  // see CdcTablePolledTablesPB::catalog_time, and an entry is removed once the rows in cdc_state
+  // of all tablets of the table are past the next one.
+  repeated PgReplicaIdentityFromTimePB replica_identities = 4;
+}
+
+// The tables that are polled for an internal stream. Persisted, since it cannot be derived from
+// the catalog as of any one time: a table that is no longer in any scope stays until its changes
+// up to stop_time have been read, and a table that was in a scope only for a while has to be
+// polled for that while.
+message CdcTablePolledTablesPB {
+  // Hybrid time that the changes to the catalog of the database have been applied to 'tables' up
+  // to: the commit time of the last change to pg_class, pg_publication or pg_publication_rel that
+  // was applied, whether or not it changed 'tables'. Changes are applied in commit order, each as
+  // of its own commit time.
+  optional fixed64 catalog_time = 1;
+  repeated CdcTablePolledTablePB tables = 2;
 }
 
 message XClusterStreamBootstrapInfoPB {
@@ -1057,6 +1154,8 @@ message SysUniverseReplicationEntryPB {
 message XClusterSafeTimePB {
   // Map[Local NamespaceId]: xCluster safe read HybridTime
   map<string, fixed64> safe_time_map = 1;
+
+  reserved 2;
 }
 
 // The data part of a SysRowEntry in the sys.catalog table for a universe

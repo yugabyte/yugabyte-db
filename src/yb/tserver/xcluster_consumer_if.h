@@ -14,6 +14,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 
 #include "yb/cdc/cdc_consumer.pb.h"
 #include "yb/client/client_fwd.h"
@@ -24,6 +25,7 @@
 
 namespace yb {
 
+struct CdcTableStats;
 class JsonWriter;
 struct XClusterPollerStats;
 
@@ -60,10 +62,29 @@ class XClusterConsumerIf {
   virtual SchemaVersion GetMinXClusterSchemaVersion(
       const TableId& table_id, const ColocationId& colocation_id) = 0;
   virtual int32_t cluster_config_version() const = 0;
+
+  // Replaces the set of tablets that are polled into CDC tables.
+  virtual void HandleCdcTableRegistry(const cdc::CdcTablePollerRegistryPB& registry) = 0;
+  // Version of the last registry applied by HandleCdcTableRegistry. 0 if none.
+  virtual uint64_t cdc_table_registry_version() const = 0;
+  // To be called after HandleCdcTableRegistry for the same heartbeat response.
+  virtual void HandleCdcTableCatalogSafeTimes(
+      const cdc::CdcTableCatalogSafeTimesPB& safe_times) = 0;
+  // Adds a report for each CDC table poller whose tablet has been split.
+  virtual void FillCdcTableSplitReports(
+      google::protobuf::RepeatedPtrField<cdc::CdcTableSplitReportPB>* reports) = 0;
+  // The safe times of the CDC table pollers, for the master to compute the CDC safe times from.
+  virtual void FillCdcTableSafeTimeReport(cdc::CdcTableSafeTimeReportPB* report) = 0;
+  // From the heartbeat response to the last report: the cover_seqno whose tablets the master holds.
+  virtual void HandleCdcTableSafeTimeAck(std::optional<uint64_t> acked_cover_seqno) = 0;
+
   virtual Status ReloadCertificates() = 0;
   virtual void PopulateMasterHeartbeatRequest(
       master::TSHeartbeatRequestPB* req, bool needs_full_tablet_report) = 0;
   virtual std::vector<XClusterPollerStats> GetPollerStats() const = 0;
+  // The streams of the last CDC table registry, each with the statistics of its pollers that this
+  // tserver runs.
+  virtual CdcTableStats GetCdcTableStats() const = 0;
 
   virtual std::vector<TabletId> TEST_producer_tablets_running() const = 0;
   virtual uint32_t TEST_GetNumSuccessfulWriteRpcs() = 0;

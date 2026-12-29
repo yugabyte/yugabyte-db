@@ -301,6 +301,12 @@ class AsyncAlterTable : public AsyncTabletLeaderTask {
 
   TableType table_type() const;
 
+  // See ChangeMetadataRequestPB::cdc_sdk_history_retention_decision_time. To be called before
+  // the task is scheduled.
+  void set_cdc_sdk_history_retention_decision_time(uint64_t decision_time) {
+    cdc_sdk_history_retention_decision_time_ = decision_time;
+  }
+
  protected:
   uint32_t schema_version_;
   tserver::ChangeMetadataResponsePB resp_;
@@ -318,6 +324,7 @@ class AsyncAlterTable : public AsyncTabletLeaderTask {
   TransactionId transaction_id_ = TransactionId::Nil();
   const xrepl::StreamId cdc_sdk_stream_id_ = xrepl::StreamId::Nil();
   const bool cdc_sdk_require_history_cutoff_ = false;
+  std::optional<uint64_t> cdc_sdk_history_retention_decision_time_;
   const ash::WaitStateInfoPtr wait_state_;
   // Tracks completion for a batch of CDC-SDK retention-barrier AlterTable fan-outs. May be
   // null for non-CDC alters (the regular SQL ALTER TABLE path, etc.).
@@ -452,6 +459,29 @@ class AsyncTruncate : public AsyncTabletLeaderTask {
   bool SendRequest(int attempt) override;
 
   tserver::TruncateResponsePB resp_;
+};
+
+// Raises the CDC table garbage collection bound of a tablet of a CDC table. Not an alter: the
+// table's schema and schema version stay as they are, and the tablet does not pause its writes.
+class AsyncSetCdcTableGcBound : public AsyncTabletLeaderTask {
+ public:
+  AsyncSetCdcTableGcBound(
+      Master* master, ThreadPool* callback_pool, const TabletInfoPtr& tablet, LeaderEpoch epoch,
+      HybridTime bound)
+      : AsyncTabletLeaderTask(master, callback_pool, tablet, std::move(epoch)), bound_(bound) {}
+
+  server::MonitoredTaskType type() const override {
+    return server::MonitoredTaskType::kSetCdcTableGcBound;
+  }
+
+  std::string type_name() const override { return "Set CDC table garbage collection bound"; }
+
+ protected:
+  void HandleResponse(int attempt) override;
+  bool SendRequest(int attempt) override;
+
+  const HybridTime bound_;
+  tserver::ChangeMetadataResponsePB resp_;
 };
 
 class CommonInfoForRaftTask : public RetryingTSRpcTaskWithTable {

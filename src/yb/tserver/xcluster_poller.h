@@ -11,6 +11,7 @@
 // under the License.
 //
 
+#include <functional>
 #include <string>
 
 #include "yb/ash/ash_fwd.h"
@@ -106,6 +107,8 @@ class XClusterPoller : public XClusterAsyncExecutor {
 
   XClusterPollerStats GetStats() const;
 
+  uint32 TEST_apply_failures() const { return apply_failures_.load(std::memory_order_acquire); }
+
   int64_t GetLeaderTerm() const { return poller_id_.leader_term; }
 
   void MarkFailed(const std::string& reason, const Status& status = Status::OK()) override;
@@ -160,25 +163,93 @@ class XClusterPoller : public XClusterAsyncExecutor {
   void DoPoll() EXCLUDES(data_mutex_);
 
   Status DoPausePoller();
-  void HandleGetChangesResponse(Status status, std::shared_ptr<cdc::GetChangesResponsePB> resp)
-      EXCLUDES(data_mutex_);
   void ScheduleApplyChanges(std::shared_ptr<cdc::GetChangesResponsePB> get_changes_response);
   void ApplyChanges(std::shared_ptr<cdc::GetChangesResponsePB> get_changes_response)
       EXCLUDES(data_mutex_);
   void VerifyApplyChangesResponse(XClusterOutputClientResponse response);
   void HandleApplyChangesResponse(XClusterOutputClientResponse response) EXCLUDES(data_mutex_);
-  void UpdateSafeTime(HybridTime new_time);
   void InvalidateSafeTime();
   void UpdateSchemaVersionsForApply() EXCLUDES(schema_version_lock_);
   bool IsLeaderTermValid() REQUIRES(data_mutex_);
-  Status ProcessGetChangesResponseError(const cdc::GetChangesResponsePB& resp);
 
   void MarkReplicationPaused();
 
   Status InitializeWaitState(const std::string& ts_uuid);
 
-  void IncrementPollFailures();
+  void IncrementPollFailures(const Status& status);
 
+ protected:
+  // The hooks below let a subclass poll a stream that is not an xCluster stream and apply its
+  // changes differently. The implementations in this class are the xCluster ones. An override of a
+  // hook that requires data_mutex_ must not block, because CompleteShutdown waits for data_mutex_,
+  // and must not call anything that takes it. The xCluster ProcessGetChangesResponseError does
+  // block: it reports a new AutoFlags config version to the master.
+
+  // The client to send GetChanges with. Null only for an xCluster poller created for a paused
+  // stream, which has no source client; DoPoll fails it once the stream is resumed.
+  virtual client::YBClient* GetChangesClient();
+
+  virtual Status PrepareGetChangesRequest(cdc::GetChangesRequestPB* req) REQUIRES(data_mutex_);
+
+  // Sends the GetChanges request, or returns a function that sends it, which DoPoll then calls
+  // with data_mutex_ released and req still in scope. Either way the response must reach
+  // HandleGetChangesResponse on a thread that does not hold data_mutex_. CompleteShutdown neither
+  // waits for the returned function nor aborts it, so it must not use the output client or anything
+  // else that CompleteShutdown tears down.
+  virtual std::function<void()> SendGetChangesRequest(
+      client::YBClient* client, cdc::GetChangesRequestPB* req) REQUIRES(data_mutex_);
+
+  void HandleGetChangesResponse(Status status, std::shared_ptr<cdc::GetChangesResponsePB> resp)
+      EXCLUDES(data_mutex_);
+
+  virtual Status ProcessGetChangesResponseError(const cdc::GetChangesResponsePB& resp)
+      REQUIRES(data_mutex_);
+
+  // Whether the response has nothing to apply, so that the poll ends as an apply of no records
+  // would, without going through the output client.
+  virtual bool CanSkipApply(const cdc::GetChangesResponsePB& resp) const REQUIRES(data_mutex_) {
+    return false;
+  }
+
+  // Called once the changes of a GetChanges response have been applied, to record where the next
+  // GetChanges request continues from.
+  virtual void ChangesApplied(const XClusterOutputClientResponse& response) REQUIRES(data_mutex_);
+
+  // Never lowers the safe time.
+  void UpdateSafeTime(HybridTime new_time);
+
+  // Reports a replication error to the consumer, which sends it to the master. Called by
+  // StoreReplicationError only when the error or its detail has changed, with
+  // replication_error_mutex_ held: an override must not call StoreReplicationError,
+  // StoreNOKReplicationError or ClearReplicationError, which take it.
+  virtual void ReportReplicationError(ReplicationErrorPb error, const std::string& error_detail)
+      REQUIRES(replication_error_mutex_);
+
+  // Count a failed apply and a failed poll in the consumer's xCluster metrics. The status is what
+  // failed, and is OK for an apply that TEST_xcluster_simulate_random_failure_after_apply fails.
+  virtual void CountApplyFailure(const Status& status);
+  virtual void CountPollFailure(const Status& status);
+
+  // What the poll statistics record of a response once it has been applied.
+  struct ReceivedChanges {
+    int num_records = 0;
+    // WAL index that the response got to.
+    int64_t index = 0;
+    size_t bytes = 0;
+  };
+  virtual ReceivedChanges GetReceivedChanges(const XClusterOutputClientResponse& response) const;
+
+  // The consumer is unsafe to use after shutdown.
+  XClusterConsumer* xcluster_consumer() const { return xcluster_consumer_; }
+  client::YBClient& local_client() const { return local_client_; }
+  const std::shared_ptr<XClusterOutputClientIf>& output_client() const { return output_client_; }
+  // For a subclass that does not call Init.
+  void SetOutputClient(std::shared_ptr<XClusterOutputClientIf> output_client)
+      REQUIRES(data_mutex_) {
+    output_client_ = std::move(output_client);
+  }
+
+ private:
   const xcluster::ProducerTabletInfo producer_tablet_info_;
   const xcluster::ConsumerTabletInfo consumer_tablet_info_;
   const NamespaceId consumer_namespace_id_;
@@ -190,8 +261,11 @@ class XClusterPoller : public XClusterAsyncExecutor {
   cdc::XClusterSchemaVersionMap schema_version_map_ GUARDED_BY(schema_version_lock_);
   cdc::ColocatedSchemaVersionMap colocated_schema_version_map_ GUARDED_BY(schema_version_lock_);
 
+ protected:
+  // Protected for the REQUIRES annotations of the hooks above.
   mutable std::mutex data_mutex_;
 
+ private:
   std::atomic<bool> shutdown_ = false;
   std::atomic<bool> shutdown_completed_ = false;
 
@@ -214,7 +288,7 @@ class XClusterPoller : public XClusterAsyncExecutor {
   std::function<int64_t(const TabletId&)> get_leader_term_;
 
   client::YBClient& local_client_;
-  std::shared_ptr<XClusterOutputClient> output_client_;
+  std::shared_ptr<XClusterOutputClientIf> output_client_;
   std::shared_ptr<client::XClusterRemoteClientHolder> source_client_;
   std::shared_ptr<XClusterDDLQueueHandler> ddl_queue_handler_;
 

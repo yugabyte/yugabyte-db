@@ -280,11 +280,15 @@ DECLARE_bool(enable_table_rewrite_for_cdcsdk_table);
 
 DECLARE_bool(ysql_yb_enable_replication_slot_transactional_ddl);
 
+DECLARE_bool(TEST_cdcsdk_enable_cdc_table);
+
 DECLARE_bool(cdc_enable_dynamic_schema_changes);
 
 METRIC_DEFINE_entity(xcluster);
 
 METRIC_DEFINE_entity(cdcsdk);
+
+METRIC_DEFINE_entity(cdc_table_stream);
 
 #define VERIFY_STRING_TO_STREAM_ID(stream_id_str) \
   VERIFY_RESULT_OR_SET_CODE( \
@@ -396,17 +400,23 @@ const std::string GetXreplMetricsKey(const xrepl::StreamId& stream_id) {
   return Format("XreplMetrics::$0", stream_id);
 }
 
+// The internal stream of a CDC table is a CDCSDK stream. Its metrics get a key of their own, so
+// that they are never read as the CDCSDK metrics of the stream.
+const std::string GetCdcTableStreamMetricsKey(const xrepl::StreamId& stream_id) {
+  return Format("CdcTableStreamMetrics::$0", stream_id);
+}
+
 template <typename T>
 Result<std::shared_ptr<T>> GetOrCreateXreplTabletMetrics(
     const tablet::TabletPeer& tablet_peer, const xrepl::StreamId& stream_id,
-    CDCRequestSource source_type, MetricRegistry* metric_registry,
+    const std::string& key, const MetricEntityPrototype& entity_prototype,
+    MetricRegistry* metric_registry,
     std::function<Status(MetricEntity::AttributeMap&)> adjust_attributes_func,
     CreateMetricsEntityIfNotFound create,
     const std::optional<std::string>& slot_name = std::nullopt) {
   const auto tablet_id = tablet_peer.tablet_id();
   auto tablet = VERIFY_RESULT(tablet_peer.shared_tablet());
 
-  const auto key = GetXreplMetricsKey(stream_id);
   auto metrics_raw = tablet->GetAdditionalMetadata(key);
   if (!metrics_raw && create) {
     MetricEntity::AttributeMap attrs;
@@ -425,14 +435,7 @@ Result<std::shared_ptr<T>> GetOrCreateXreplTabletMetrics(
 
     const std::string metric_id = Format("$0:$1", stream_id, tablet_id);
 
-    scoped_refptr<MetricEntity> entity;
-    if (source_type == XCLUSTER) {
-      entity = METRIC_ENTITY_xcluster.Instantiate(
-          metric_registry, metric_id, attrs);
-    } else {
-      entity = METRIC_ENTITY_cdcsdk.Instantiate(
-          metric_registry, metric_id, attrs);
-    }
+    auto entity = entity_prototype.Instantiate(metric_registry, metric_id, attrs);
 
     metrics_raw = tablet->AddAdditionalMetadata(key, std::make_shared<T>(entity));
   }
@@ -440,6 +443,89 @@ Result<std::shared_ptr<T>> GetOrCreateXreplTabletMetrics(
   SCHECK(
       metrics_raw, NotFound, Format("Xrepl Tablet Metric not found for Tablet id $0", tablet_id));
   return std::static_pointer_cast<T>(metrics_raw);
+}
+
+// What the GetChangesTabletMetrics of a (stream, tablet) are computed from after a GetChanges
+// call. An xCluster stream and the internal stream of a CDC table fill it from their own kind of
+// response, and UpdateGetChangesTabletMetrics computes the metrics of both.
+struct GetChangesMetricsInput {
+  // The checkpoint of the response, and the index the consumer asked from.
+  OpId last_read_op_id;
+  int64_t checkpoint_index;
+  int64_t last_readable_index;
+  // The physical time of the last record replicated on the tablet.
+  int64_t last_replicated_micros;
+  HaveMoreMessages have_more_messages;
+  // The times of the first and of the last record of the response. Unset without records.
+  std::optional<std::pair<HybridTime, HybridTime>> record_times;
+  size_t response_bytes;
+};
+
+void UpdateGetChangesTabletMetrics(
+    const GetChangesMetricsInput& input, xrepl::GetChangesTabletMetrics* tablet_metric) {
+  tablet_metric->last_read_opid_term->set_value(input.last_read_op_id.term);
+  tablet_metric->last_read_opid_index->set_value(input.last_read_op_id.index);
+  tablet_metric->last_readable_opid_index->set_value(input.last_readable_index);
+  tablet_metric->last_checkpoint_opid_index->set_value(input.checkpoint_index);
+  tablet_metric->last_getchanges_time->set_value(GetCurrentTimeMicros());
+
+  const auto last_replicated_micros = input.last_replicated_micros;
+  if (!input.record_times) {
+    tablet_metric->rpc_heartbeats_responded->Increment();
+    if (!input.have_more_messages) {
+      // If there are no more entries to be read, that means we're caught up.
+      tablet_metric->last_read_physicaltime->set_value(last_replicated_micros);
+      tablet_metric->last_checkpoint_physicaltime->set_value(last_replicated_micros);
+      tablet_metric->last_caughtup_physicaltime->set_value(GetCurrentTimeMicros());
+      tablet_metric->async_replication_sent_lag_micros->set_value(1);
+      tablet_metric->async_replication_committed_lag_micros->set_value(1);
+    } else {
+      auto replication_lag = std::max<int64_t>(
+          1, last_replicated_micros - tablet_metric->last_read_physicaltime->value());
+      tablet_metric->async_replication_sent_lag_micros->set_value(replication_lag);
+      tablet_metric->async_replication_committed_lag_micros->set_value(replication_lag);
+    }
+    return;
+  }
+
+  const auto& [first_record_time, last_record_time] = *input.record_times;
+
+  tablet_metric->last_read_hybridtime->set_value(last_record_time.ToUint64());
+  auto last_record_micros = last_record_time.GetPhysicalValueMicros();
+  tablet_metric->last_read_physicaltime->set_value(last_record_micros);
+  // Only count bytes responded if we are including a response payload.
+  tablet_metric->rpc_payload_bytes_responded->Increment(input.response_bytes);
+  // Get the physical time of the last committed record on producer.
+  tablet_metric->async_replication_sent_lag_micros->set_value(
+      last_replicated_micros - last_record_micros);
+
+  auto first_record_micros = first_record_time.GetPhysicalValueMicros();
+  tablet_metric->last_checkpoint_physicaltime->set_value(first_record_micros);
+  // When there is lag between consumer and producer, consumer is caught up to either
+  // the previous caught-up time, or to the last committed record time on consumer.
+  tablet_metric->last_caughtup_physicaltime->set_value(
+      std::max(tablet_metric->last_caughtup_physicaltime->value(), first_record_micros));
+  tablet_metric->async_replication_committed_lag_micros->set_value(
+      last_replicated_micros - first_record_micros);
+}
+
+// The commit times of the first and of the last record of a CDCSDK response that has one. The
+// records are in commit order when the request asks for consistent records.
+std::optional<std::pair<HybridTime, HybridTime>> GetCDCSDKRecordTimes(
+    const GetChangesResponsePB& resp) {
+  std::optional<std::pair<HybridTime, HybridTime>> result;
+  for (const auto& record : resp.cdc_sdk_proto_records()) {
+    if (!record.row_message().has_commit_time()) {
+      continue;
+    }
+    const HybridTime commit_time(record.row_message().commit_time());
+    if (!result) {
+      result.emplace(commit_time, commit_time);
+    } else {
+      result->second = commit_time;
+    }
+  }
+  return result;
 }
 
 }  // namespace
@@ -1633,6 +1719,13 @@ bool CDCServiceImpl::IsReplicationPausedForStream(const std::string& stream_id) 
 void CDCServiceImpl::GetChanges(
     const GetChangesRequestPB* req, GetChangesResponsePB* resp, RpcContext context) {
   const auto start_time = MonoTime::Now();
+  if (req->cdc_table_options().has_sys_catalog_poller_ts_uuid()) {
+    if (const auto poller_stream_id = xrepl::StreamId::FromString(req->stream_id());
+        poller_stream_id.ok()) {
+      context_->CdcTableSysCatalogPolled(
+          *poller_stream_id, req->cdc_table_options().sys_catalog_poller_ts_uuid());
+    }
+  }
   RPC_CHECK_AND_RETURN_ERROR(
       get_changes_rpc_sem_.TryAcquire(), STATUS(LeaderNotReadyToServe, "Not ready to serve"),
       resp->mutable_error(), CDCErrorPB::LEADER_NOT_READY, context);
@@ -1938,7 +2031,8 @@ void CDCServiceImpl::GetChanges(
         req->safe_hybrid_time(), consistent_snapshot_time, req->wal_segment_index(),
         req->max_index_in_sort_window(), &last_readable_index,
         tablet_peer->tablet_metadata()->colocated() ? req->table_id() : "",
-        get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics);
+        get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics,
+        req->has_cdc_table_options() ? &req->cdc_table_options() : nullptr);
     // This specific error from the docdb_pgapi layer is used to identify enum cache entry is
     // out of date, hence we need to repopulate.
     if (status.IsCacheMissError()) {
@@ -1975,7 +2069,8 @@ void CDCServiceImpl::GetChanges(
           req->safe_hybrid_time(), consistent_snapshot_time, req->wal_segment_index(),
           req->max_index_in_sort_window(), &last_readable_index,
           tablet_peer->tablet_metadata()->colocated() ? req->table_id() : "",
-          get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics);
+          get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics,
+          req->has_cdc_table_options() ? &req->cdc_table_options() : nullptr);
     }
     // This specific error indicates that a tablet split occured on the tablet.
     if (status.IsTabletSplit()) {
@@ -2030,6 +2125,15 @@ void CDCServiceImpl::GetChanges(
           tablet_peer->LeaderTerm() == original_leader_term,
       STATUS_FORMAT(NotFound, "Not leader for $0", req->tablet_id()), resp->mutable_error(),
       CDCErrorPB::TABLET_NOT_FOUND, context);
+
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table && record.GetSourceType() == CDCSDK &&
+      req->tablet_id() == master::kSysCatalogTabletId) {
+    // Before the caller gets the response: see CdcsdkManager::ProcessSysCatalogChanges for why
+    // the order matters. If this fails, the caller asks for the same changes again.
+    RPC_STATUS_RETURN_ERROR(
+        context_->ProcessCdcTableSysCatalogChanges(stream_id, *resp, deadline),
+        resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
+  }
 
   // Store information about the last server read & remote client ACK.
   uint64_t last_record_hybrid_time =
@@ -2119,11 +2223,18 @@ void CDCServiceImpl::GetChanges(
       }
 
       bool force_update = req->force_update_cdc_state_checkpoint() || snapshot_bootstrap;
+      // A CDC table poller runs this handler in its own thread. A write to a cdc_state tablet that
+      // has lost its majority, as at tserver shutdown, would hold that thread, and the shutdown
+      // that joins it, for the session's timeout, 60 s by default, so the call's deadline bounds
+      // it. Other callers don't wait for the handler past their timeout.
+      const auto checkpoint_write_deadline =
+          req->has_cdc_table_options() ? deadline : CoarseTimePoint::max();
       RPC_STATUS_RETURN_ERROR(
           UpdateCheckpointAndActiveTime(
               producer_tablet, OpId::FromPB(resp->checkpoint().op_id()), commit_op_id,
               last_record_hybrid_time, cdc_sdk_safe_time, record.GetSourceType(), force_update,
-              is_snapshot, snapshot_key, (is_snapshot && is_colocated) ? req->table_id() : ""),
+              is_snapshot, snapshot_key, (is_snapshot && is_colocated) ? req->table_id() : "",
+              checkpoint_write_deadline),
           resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
     }
 
@@ -2145,7 +2256,7 @@ void CDCServiceImpl::GetChanges(
     // Update relevant GetChanges metrics before handing off the Response.
     UpdateTabletMetrics(
         *resp, producer_tablet, tablet_peer, from_op_id, record, last_readable_index,
-        have_more_messages, throughput_metrics);
+        have_more_messages, throughput_metrics, start_time);
   }
 
   if (report_tablet_split) {
@@ -2345,11 +2456,74 @@ Result<StreamIdHybridTimeMap> CDCServiceImpl::GetStreamIdToRestartTimeMap(
   return stream_id_to_restart_time;
 }
 
+void CDCServiceImpl::UpdateGetChangesTabletLagMetrics(
+    const CDCStateTableEntry& entry, const TabletStreamInfo& tablet_info,
+    const std::shared_ptr<tablet::TabletPeer>& tablet_peer, bool is_leader,
+    const std::shared_ptr<xrepl::GetChangesTabletMetrics>& tablet_metric,
+    EmptyChildrenTabletMap* empty_children_tablets) {
+  if (!is_leader) {
+    // If we aren't the leader and have already wiped the metric, can exit early.
+    // Set all tablet level metrics to 0 since we're not the leader anymore.
+    // For certain metrics, such as last_*_physicaltime this leads to us using cdc_state
+    // checkpoint values the next time to become leader.
+    tablet_metric->ClearMetrics();
+    // Also remove this metric metadata so it can be removed by metrics gc.
+    RemoveXReplTabletMetrics(tablet_info.stream_id, tablet_peer);
+    return;
+  }
+
+  // Get the physical time of the last committed record on producer.
+  auto last_replicated_micros = GetLastReplicatedTime(tablet_peer);
+  auto cdc_state_last_replication_time_micros =
+      entry.last_replication_time ? *entry.last_replication_time : 0;
+  auto last_sent_micros = tablet_metric->last_read_physicaltime->value();
+  auto last_committed_micros = tablet_metric->last_checkpoint_physicaltime->value();
+
+  if (cdc_state_last_replication_time_micros == 0 && last_sent_micros == 0 &&
+      last_committed_micros == 0) {
+    auto consensus_res = tablet_peer->GetRaftConsensus();
+    if (consensus_res.ok()) {
+      const auto& parent_tablet_id = (*consensus_res)->split_parent_tablet_id();
+      if (!parent_tablet_id.empty()) {
+        // This is a child tablet which has not yet been polled yet, so it still has an empty
+        // last_replication_time in cdc_state. In order to update metrics, we will use its
+        // parent's last_replication_time.
+        TabletStreamInfo parent_info = {
+            .stream_id = entry.key.stream_id, .tablet_id = parent_tablet_id};
+        empty_children_tablets->insert(
+            {tablet_info,
+             {.parent_tablet_info = parent_info,
+              .last_replication_time = last_replicated_micros,
+              .tablet_metric = tablet_metric}});
+        return;
+      }
+    }
+  }
+
+  ComputeLagMetric(
+      last_replicated_micros, last_sent_micros, cdc_state_last_replication_time_micros,
+      tablet_metric->async_replication_sent_lag_micros);
+  ComputeLagMetric(
+      last_replicated_micros, last_committed_micros, cdc_state_last_replication_time_micros,
+      tablet_metric->async_replication_committed_lag_micros);
+
+  // Time elapsed since last GetChanges, or since stream creation if no GetChanges received.
+  // If no GetChanges received and creation time uninitialized, do not update the metric.
+  auto last_getchanges_time = tablet_metric->last_getchanges_time->value();
+  if (last_getchanges_time || cdc_state_last_replication_time_micros) {
+    last_getchanges_time = last_getchanges_time == 0 ? cdc_state_last_replication_time_micros
+                                                     : last_getchanges_time;
+    tablet_metric->time_since_last_getchanges->set_value(
+        GetCurrentTimeMicros() - last_getchanges_time);
+  }
+}
+
 void CDCServiceImpl::UpdateMetrics() {
   std::unordered_set<TabletStreamInfo> latest_tablet_stream_entries;
   TabletInfoToLastReplicationTimeMap cdc_state_tablets_to_last_replication_time;
   std::unordered_set<TabletStreamInfo> expired_entries;
   EmptyChildrenTabletMap empty_children_tablets;
+  std::vector<CDCStateTableEntry> cdc_table_slot_entries;
 
   Status iteration_status;
   auto range_result = cdc_state_table_->GetTableRange(
@@ -2380,8 +2554,12 @@ void CDCServiceImpl::UpdateMetrics() {
       continue;
     }
 
-    // Ignore the slot entry.
+    // A slot entry has no tablet. That of a slot which streams from the CDC table carries the
+    // slot's metrics.
     if (entry.key.tablet_id == kCDCSDKSlotEntryTabletId) {
+      if (entry.slot_host_tserver) {
+        cdc_table_slot_entries.push_back(entry);
+      }
       continue;
     }
 
@@ -2409,6 +2587,16 @@ void CDCServiceImpl::UpdateMetrics() {
       if (entry.active_time.has_value() &&
           CheckTabletExpiredOrNotOfInterest(tablet_info, *entry.active_time, &slot_active_times)) {
         expired_entries.insert(tablet_info);
+        continue;
+      }
+      if (record.IsCdcTableInternalStream()) {
+        auto tablet_metric_result =
+            GetCdcTableStreamTabletMetrics(*tablet_peer.get(), tablet_info.stream_id);
+        if (tablet_metric_result) {
+          UpdateGetChangesTabletLagMetrics(
+              entry, tablet_info, tablet_peer, is_leader, *tablet_metric_result,
+              &empty_children_tablets);
+        }
         continue;
       }
       auto tablet_metric_result = GetCDCSDKTabletMetrics(
@@ -2469,63 +2657,9 @@ void CDCServiceImpl::UpdateMetrics() {
         // If tablet is not found then continue.
         continue;
       }
-      auto& tablet_metric = tablet_metric_result.get();
-
-      if (!is_leader) {
-        // If we aren't the leader and have already wiped the metric, can exit early.
-        // Set all tablet level metrics to 0 since we're not the leader anymore.
-        // For certain metrics, such as last_*_physicaltime this leads to us using cdc_state
-        // checkpoint values the next time to become leader.
-        tablet_metric->ClearMetrics();
-        // Also remove this metric metadata so it can be removed by metrics gc.
-        RemoveXReplTabletMetrics(tablet_info.stream_id, tablet_peer);
-        continue;
-      } else {
-        // Get the physical time of the last committed record on producer.
-        auto last_replicated_micros = GetLastReplicatedTime(tablet_peer);
-        auto cdc_state_last_replication_time_micros =
-            entry.last_replication_time ? *entry.last_replication_time : 0;
-        auto last_sent_micros = tablet_metric->last_read_physicaltime->value();
-        auto last_committed_micros = tablet_metric->last_checkpoint_physicaltime->value();
-
-        if (cdc_state_last_replication_time_micros == 0 && last_sent_micros == 0 &&
-            last_committed_micros == 0) {
-          auto consensus_res = tablet_peer->GetRaftConsensus();
-          if (consensus_res.ok()) {
-            const auto& parent_tablet_id = (*consensus_res)->split_parent_tablet_id();
-            if (!parent_tablet_id.empty()) {
-              // This is a child tablet which has not yet been polled yet, so it still has an empty
-              // last_replication_time in cdc_state. In order to update metrics, we will use its
-              // parent's last_replication_time.
-              TabletStreamInfo parent_info = {
-                  .stream_id = entry.key.stream_id, .tablet_id = parent_tablet_id};
-              empty_children_tablets.insert(
-                  {tablet_info,
-                   {.parent_tablet_info = parent_info,
-                    .last_replication_time = last_replicated_micros,
-                    .tablet_metric = tablet_metric}});
-              continue;
-            }
-          }
-        }
-
-        ComputeLagMetric(
-            last_replicated_micros, last_sent_micros, cdc_state_last_replication_time_micros,
-            tablet_metric->async_replication_sent_lag_micros);
-        ComputeLagMetric(
-            last_replicated_micros, last_committed_micros, cdc_state_last_replication_time_micros,
-            tablet_metric->async_replication_committed_lag_micros);
-
-        // Time elapsed since last GetChanges, or since stream creation if no GetChanges received.
-        // If no GetChanges received and creation time uninitialized, do not update the metric.
-        auto last_getchanges_time = tablet_metric->last_getchanges_time->value();
-        if (last_getchanges_time || cdc_state_last_replication_time_micros) {
-          last_getchanges_time = last_getchanges_time == 0 ? cdc_state_last_replication_time_micros
-                                                           : last_getchanges_time;
-          tablet_metric->time_since_last_getchanges->set_value(
-              GetCurrentTimeMicros() - last_getchanges_time);
-        }
-      }
+      UpdateGetChangesTabletLagMetrics(
+          entry, tablet_info, tablet_peer, is_leader, *tablet_metric_result,
+          &empty_children_tablets);
     }
   }
 
@@ -2533,6 +2667,8 @@ void CDCServiceImpl::UpdateMetrics() {
     YB_LOG_EVERY_N_SECS(WARNING, 30) << "Could not update metrics: " << iteration_status;
     return;
   }
+
+  UpdateCdcTableSlotMetrics(cdc_table_slot_entries);
 
   // Process metrics for the children tablets that do not have last_replication_time.
   ProcessMetricsForEmptyChildrenTablets(
@@ -2731,8 +2867,15 @@ void CDCServiceImpl::ProcessEntryForCdcsdk(
        tablet_peer->tablet_metadata()->IsSysCatalog())) {
     // For replication slot consumption we can set the cdc_sdk_safe_time to the minimum
     // acknowledged commit time among all the slots on the namespace.
+    //
+    // Not for the internal stream of a CDC table: no slot is consumed through it, and that time
+    // is only for the sys catalog tablet, whose poller retains what the slots still read of it. The
+    // tablet's own row is used, as for a gRPC stream: a CDC table poller that starts on the tablet
+    // reads from it. A slot that a walsender still reads from the WAL, such
+    // as the one of LISTEN/NOTIFY in yb_system, goes by the slots as before.
     if (stream_metadata.IsLogicalReplicationStream() &&
-        FLAGS_ysql_yb_enable_replication_slot_consumption) {
+        FLAGS_ysql_yb_enable_replication_slot_consumption &&
+        !stream_metadata.IsCdcTableInternalStream()) {
       if (slot_entries_to_be_deleted && !slot_entries_to_be_deleted->contains(stream_id)) {
         // This is possible when Update Peers and Metrics thread comes into action before the slot
         // entry is added to the cdc_state table.
@@ -2891,6 +3034,15 @@ void CDCServiceImpl::RemoveTabletEntriesToBeDeletedByAllStreams(
 Result<bool> CDCServiceImpl::CheckBeforeImageActive(
     const TabletId& tablet_id, const StreamMetadata& stream_metadata,
     const tablet::TabletPeerPtr& tablet_peer) {
+  // No replica identity map. The master tells the tablet when the history of one of its tables
+  // has to be kept, and when it no longer has to be: before a replica identity that takes before
+  // images can commit, and after the changes from before one that takes none have been read. A
+  // map that this tserver has cached would be neither.
+  if (stream_metadata.IsCdcTableInternalStream()) {
+    return !tablet_peer->tablet_metadata()->IsSysCatalog() &&
+           tablet_peer->tablet_metadata()->IsCdcHistoryRetentionRequired();
+  }
+
   bool is_before_image_active = false;
   // record_type is set only for gRPC streams without a replica_identity_map (legacy/backfilled/
   // yb-admin). Logical and PG-syntax gRPC streams use replica_identity_map instead.
@@ -3039,7 +3191,7 @@ CDCServiceImpl::GetNamespaceMinRecordIdCommitTimeMap(
     auto stream_metadata = VERIFY_RESULT(GetStream(stream_id));
     auto namespace_id = (*stream_metadata).GetNamespaceId();
 
-    if (bound_slot_active_times && stream_metadata->IsCdcsdkYsqlPublicationsBoundStream()) {
+    if (bound_slot_active_times && stream_metadata->ExpiresByLatestReadOfSlot()) {
       bound_slot_stream_ids.insert(stream_id);
       if (entry.active_time) {
         bound_slot_active_times->existing_active_time[stream_id] = *entry.active_time;
@@ -3722,6 +3874,7 @@ void CDCServiceImpl::CDCMasterBgTask() {
     }
 
     time_since_last_run = MonoTime::Now();
+    TEST_SYNC_POINT_CALLBACK("CDCMasterBgTask::Start", this);
     VLOG(2) << "Running CDCMasterBgTask";
 
     TableIdToStreamIdMap expired_tables_map;
@@ -3974,6 +4127,8 @@ CDCServiceImpl::PopulateSysCatalogTabletCheckPointInfo(TableIdToStreamIdMap* exp
     ++it;
   }
 
+  // Also for the internal stream of a CDC table, whose slot entry the master moves forward as the
+  // slots of its database ack (see ProcessEntryForCdcsdk for the user tablets).
   for (const auto& [stream_id, restart_time] : logical_replication_stream_to_restart_time) {
     if (streams_expired.contains(stream_id) || !streams_not_expired.contains(stream_id)) {
       continue;
@@ -4266,11 +4421,16 @@ void CDCServiceImpl::TabletLeaderGetChanges(
           Format(
               "Could not create valid handle for GetChangesRpc: tablet=$0, peer=$1",
               req->tablet_id(),
-              peer->permanent_uuid())),
+              // Null when this tserver has no replica of the tablet.
+              peer ? peer->permanent_uuid() : std::string("none"))),
       resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, *context.get());
 
   // Increment Proxy Metric.
   server_metrics_->cdc_rpc_proxy_count->Increment();
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table && req->has_cdc_table_options()) {
+    // Only the pollers of a CDC table send these options, on its internal stream.
+    server_metrics_->cdc_table_rpc_proxy_count->Increment();
+  }
 
   // Forward this Request Info to the proper TabletServer.
   GetChangesRequestPB new_req;
@@ -4838,7 +4998,7 @@ bool CDCServiceImpl::CheckTabletExpiredOrNotOfInterest(
 Result<std::optional<uint64_t>> CDCServiceImpl::GetActiveTimeOfBoundSlot(
     const xrepl::StreamId& stream_id, const StreamIdActiveTimeMap* slot_active_times) {
   auto stream_metadata = VERIFY_RESULT(GetStream(stream_id));
-  if (!stream_metadata->IsCdcsdkYsqlPublicationsBoundStream()) {
+  if (!stream_metadata->ExpiresByLatestReadOfSlot()) {
     return std::nullopt;
   }
 
@@ -4971,10 +5131,14 @@ void CDCServiceImpl::UpdateTabletMetrics(
     const std::shared_ptr<tablet::TabletPeer>& tablet_peer, const OpId& op_id,
     const StreamMetadata& stream_metadata, int64_t last_readable_index,
     HaveMoreMessages have_more_messages,
-    const CDCThroughputMetrics& throughput_metrics) {
+    const CDCThroughputMetrics& throughput_metrics, MonoTime start_time) {
   if (stream_metadata.GetSourceType() == XCLUSTER) {
     UpdateTabletXClusterMetrics(resp, producer_tablet, tablet_peer, op_id, last_readable_index,
                                 have_more_messages);
+  } else if (stream_metadata.IsCdcTableInternalStream()) {
+    UpdateTabletCdcTableStreamMetrics(
+        resp, producer_tablet, tablet_peer, op_id, last_readable_index, throughput_metrics,
+        start_time);
   } else {
     UpdateTabletCDCSDKMetrics(
         resp, producer_tablet, tablet_peer, throughput_metrics,
@@ -4993,54 +5157,60 @@ void CDCServiceImpl::UpdateTabletXClusterMetrics(
                         << ": " << tablet_metric_result.status();
     return;
   }
-  auto& tablet_metric = tablet_metric_result.get();
-  auto lid = resp.checkpoint().op_id();
-  tablet_metric->last_read_opid_term->set_value(lid.term());
-  tablet_metric->last_read_opid_index->set_value(lid.index());
-  tablet_metric->last_readable_opid_index->set_value(last_readable_index);
-  tablet_metric->last_checkpoint_opid_index->set_value(op_id.index);
-  tablet_metric->last_getchanges_time->set_value(GetCurrentTimeMicros());
 
-  auto last_replicated_micros = GetLastReplicatedTime(tablet_peer);
+  GetChangesMetricsInput input{
+      .last_read_op_id = OpId::FromPB(resp.checkpoint().op_id()),
+      .checkpoint_index = op_id.index,
+      .last_readable_index = last_readable_index,
+      .last_replicated_micros = static_cast<int64_t>(GetLastReplicatedTime(tablet_peer)),
+      .have_more_messages = have_more_messages,
+      .record_times = std::nullopt,
+      .response_bytes = 0,
+  };
   const auto records_size = resp.records_size();
-  if (records_size <= 0) {
-    tablet_metric->rpc_heartbeats_responded->Increment();
-    if (!have_more_messages) {
-      // If there are no more entries to be read, that means we're caught up.
-      tablet_metric->last_read_physicaltime->set_value(last_replicated_micros);
-      tablet_metric->last_checkpoint_physicaltime->set_value(last_replicated_micros);
-      tablet_metric->last_caughtup_physicaltime->set_value(GetCurrentTimeMicros());
-      tablet_metric->async_replication_sent_lag_micros->set_value(1);
-      tablet_metric->async_replication_committed_lag_micros->set_value(1);
-    } else {
-      auto replication_lag = std::max<int64_t>(
-          1, last_replicated_micros - tablet_metric->last_read_physicaltime->value());
-      tablet_metric->async_replication_sent_lag_micros->set_value(replication_lag);
-      tablet_metric->async_replication_committed_lag_micros->set_value(replication_lag);
-    }
+  if (records_size > 0) {
+    input.record_times.emplace(
+        HybridTime(resp.records(0).time()), HybridTime(resp.records(records_size - 1).time()));
+    input.response_bytes = resp.ByteSize();
+  }
+  UpdateGetChangesTabletMetrics(input, tablet_metric_result->get());
+}
+
+void CDCServiceImpl::UpdateTabletCdcTableStreamMetrics(
+    const GetChangesResponsePB& resp, const TabletStreamInfo& producer_tablet,
+    const std::shared_ptr<tablet::TabletPeer>& tablet_peer, const OpId& op_id,
+    int64_t last_readable_index, const CDCThroughputMetrics& throughput_metrics,
+    MonoTime start_time) {
+  auto tablet_metric_result =
+      GetCdcTableStreamTabletMetrics(*tablet_peer.get(), producer_tablet.stream_id);
+  if (!tablet_metric_result) {
+    LOG_WITH_FUNC(INFO) << "Skipped Updating Tablet metrics for " << producer_tablet.ToString()
+                        << ": " << tablet_metric_result.status();
     return;
   }
+  auto& tablet_metric = *tablet_metric_result;
 
-  uint64 last_record_time = resp.records(records_size - 1).time();
-  uint64 first_record_time = resp.records(0).time();
+  GetChangesMetricsInput input{
+      .last_read_op_id = OpId::FromPB(resp.cdc_sdk_checkpoint()),
+      .checkpoint_index = op_id.index,
+      .last_readable_index = last_readable_index,
+      .last_replicated_micros = static_cast<int64_t>(GetLastReplicatedTime(tablet_peer)),
+      // An empty response means the poller has caught up, unless the request's max_commit_time
+      // held the response back. A CDCSDK response doesn't say whether the WAL has more.
+      .have_more_messages = HaveMoreMessages(throughput_metrics.held_by_max_commit_time),
+      .record_times = GetCDCSDKRecordTimes(resp),
+      .response_bytes = 0,
+  };
+  if (input.record_times) {
+    input.response_bytes = resp.ByteSize();
+  }
+  UpdateGetChangesTabletMetrics(input, tablet_metric.get());
 
-  tablet_metric->last_read_hybridtime->set_value(last_record_time);
-  auto last_record_micros = HybridTime(last_record_time).GetPhysicalValueMicros();
-  tablet_metric->last_read_physicaltime->set_value(last_record_micros);
-  // Only count bytes responded if we are including a response payload.
-  tablet_metric->rpc_payload_bytes_responded->Increment(resp.ByteSize());
-  // Get the physical time of the last committed record on producer.
-  tablet_metric->async_replication_sent_lag_micros->set_value(
-      last_replicated_micros - last_record_micros);
-
-  auto first_record_micros = HybridTime(first_record_time).GetPhysicalValueMicros();
-  tablet_metric->last_checkpoint_physicaltime->set_value(first_record_micros);
-  // When there is lag between consumer and producer, consumer is caught up to either
-  // the previous caught-up time, or to the last committed record time on consumer.
-  tablet_metric->last_caughtup_physicaltime->set_value(
-      std::max(tablet_metric->last_caughtup_physicaltime->value(), first_record_micros));
-  tablet_metric->async_replication_committed_lag_micros->set_value(
-      last_replicated_micros - first_record_micros);
+  tablet_metric->cdc_wal_read_time->Increment(throughput_metrics.wal_read_time.ToMicroseconds());
+  tablet_metric->cdc_intent_read_time->Increment(
+      throughput_metrics.intent_read_time.ToMicroseconds());
+  tablet_metric->cdc_getchanges_total_processing_latency->Increment(
+      (MonoTime::Now() - start_time).ToMicroseconds());
 }
 
 void CDCServiceImpl::UpdateTabletCDCSDKMetrics(
@@ -5118,6 +5288,10 @@ Result<std::vector<TableId>> CDCServiceImpl::GetStreamableCatalogTables(
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationRelOid));
   table_ids.push_back(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationOid));
+  // As the master's GetCatalogTableIdsPolledByLogicalReplication.
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table) {
+    AppendCdcTableCatalogTableIds(pg_database_oid, &table_ids);
+  }
   return table_ids;
 }
 
@@ -5153,10 +5327,41 @@ Status CDCServiceImpl::UpdateCheckpointAndActiveTime(
     const TabletStreamInfo& producer_tablet, const OpId& sent_op_id, const OpId& commit_op_id,
     uint64_t last_record_hybrid_time, const std::optional<HybridTime>& cdc_sdk_safe_time,
     const CDCRequestSource& request_source, bool force_update, bool is_snapshot,
-    const std::string& snapshot_key, const TableId& colocated_table_id) {
+    const std::string& snapshot_key, const TableId& colocated_table_id, CoarseTimePoint deadline) {
   bool update_cdc_state = impl_->UpdateCheckpoint(producer_tablet, sent_op_id, commit_op_id);
   if (!update_cdc_state && !force_update) {
     return Status::OK();
+  }
+
+  // Two tservers can poll the sys catalog tablet for the same internal stream of the CDC table for
+  // a while: the one the master has named, and the one it replaced, until a heartbeat tells that
+  // one. The checkpoint of the one that is behind must not take the row back. The retention
+  // barriers of the tablet only move forward, so the row would then name WAL that can be gone,
+  // which a poller that starts from it could not read. The row then also keeps its safe time and
+  // last replication time, which go with its checkpoint.
+  std::unique_lock<std::mutex> sys_catalog_checkpoint_lock;
+  OpId checkpoint = commit_op_id;
+  bool keep_stored_checkpoint = false;
+  const auto is_cdc_table_internal_stream = [this, &producer_tablet] {
+    auto stream = GetStream(producer_tablet.stream_id);
+    return stream.ok() && (*stream)->IsCdcTableInternalStream();
+  };
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table &&
+      producer_tablet.tablet_id == master::kSysCatalogTabletId && request_source == CDCSDK &&
+      is_cdc_table_internal_stream()) {
+    sys_catalog_checkpoint_lock = std::unique_lock(cdc_table_sys_catalog_checkpoint_mutex_);
+    // The write has to be over before the lock is released: one that is still in flight could
+    // apply after that of a later checkpoint.
+    deadline = CoarseTimePoint::max();
+    const auto stored = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
+        {producer_tablet.tablet_id, producer_tablet.stream_id},
+        CDCStateTableEntrySelector().IncludeCheckpoint()));
+    if (stored && stored->checkpoint && *stored->checkpoint > checkpoint) {
+      VLOG(1) << "Keeping checkpoint " << *stored->checkpoint << " of the sys catalog tablet for "
+              << "stream " << producer_tablet.stream_id << " rather than " << checkpoint;
+      checkpoint = *stored->checkpoint;
+      keep_stored_checkpoint = true;
+    }
   }
 
   bool update_colocated_snapshot_row =
@@ -5175,16 +5380,19 @@ Status CDCServiceImpl::UpdateCheckpointAndActiveTime(
           producer_tablet.tablet_id, producer_tablet.stream_id, colocated_table_id);
     }
     CDCStateTableEntry entry(std::move(key));
-    entry.checkpoint = commit_op_id;
+    entry.checkpoint = checkpoint;
     // If we have a last record hybrid time, use that for physical time. If not, it means we're
-    // caught up, so the current time.
-    entry.last_replication_time = last_record_hybrid_time != 0
-                                      ? HybridTime(last_record_hybrid_time).GetPhysicalValueMicros()
-                                      : GetCurrentTimeMicros();
+    // caught up, so the current time. A field left unset keeps its stored value.
+    if (!keep_stored_checkpoint) {
+      entry.last_replication_time =
+          last_record_hybrid_time != 0
+              ? HybridTime(last_record_hybrid_time).GetPhysicalValueMicros()
+              : GetCurrentTimeMicros();
+    }
 
     if (request_source == CDCSDK) {
       entry.active_time = last_active_time;
-      if (cdc_sdk_safe_time.has_value()) {
+      if (cdc_sdk_safe_time.has_value() && !keep_stored_checkpoint) {
         entry.cdc_sdk_safe_time = cdc_sdk_safe_time->ToUint64();
       }
 
@@ -5197,7 +5405,7 @@ Status CDCServiceImpl::UpdateCheckpointAndActiveTime(
 
       std::string safe_time =
           cdc_sdk_safe_time.has_value() ? Format(", safe time: $0", *cdc_sdk_safe_time) : "";
-      VLOG(2) << "Updating cdc state table with: checkpoint: " << commit_op_id.ToString()
+      VLOG(2) << "Updating cdc state table with: checkpoint: " << checkpoint.ToString()
               << ", last active time: " << last_active_time << safe_time
               << ", for tablet: " << producer_tablet.tablet_id
               << ", and stream: " << producer_tablet.stream_id
@@ -5206,9 +5414,10 @@ Status CDCServiceImpl::UpdateCheckpointAndActiveTime(
 
     if (producer_tablet.tablet_id != FLAGS_TEST_cdc_tablet_id_to_stall_state_table_updates) {
       if (!is_snapshot) {
-        RETURN_NOT_OK(cdc_state_table_->UpdateEntries({entry}, false, {"snapshot_key"}));
+        RETURN_NOT_OK(
+            cdc_state_table_->UpdateEntries({entry}, false, {"snapshot_key"}, deadline));
       } else {
-        RETURN_NOT_OK(cdc_state_table_->UpdateEntries({entry}));
+        RETURN_NOT_OK(cdc_state_table_->UpdateEntries({entry}, false, {}, deadline));
       }
     }
   }
@@ -5223,12 +5432,13 @@ Status CDCServiceImpl::UpdateCheckpointAndActiveTime(
     if (force_update && checkpoint.term() == 0 && checkpoint.index() == 0) {
       RETURN_NOT_OK(UpdateCheckpointAndActiveTime(
           producer_tablet, sent_op_id, commit_op_id, last_record_hybrid_time, cdc_sdk_safe_time,
-          request_source, force_update, is_snapshot, "", ""));
+          request_source, force_update, is_snapshot, "", "", deadline));
     } else {
       CDCStateTableEntry entry(producer_tablet.tablet_id, producer_tablet.stream_id);
       entry.active_time = last_active_time;
       entry.cdc_sdk_safe_time = checkpoint.has_snapshot_time() ? checkpoint.snapshot_time() : 0;
-      RETURN_NOT_OK(cdc_state_table_->UpdateEntries({entry}, false, {"snapshot_key"}));
+      RETURN_NOT_OK(
+          cdc_state_table_->UpdateEntries({entry}, false, {"snapshot_key"}, deadline));
     }
   }
 
@@ -5298,7 +5508,8 @@ Result<std::shared_ptr<xrepl::XClusterTabletMetrics>> CDCServiceImpl::GetXCluste
   };
 
   auto result = GetOrCreateXreplTabletMetrics<xrepl::XClusterTabletMetrics>(
-      tablet_peer, stream_id, XCLUSTER, metric_registry_, adjust_attributes_func, create);
+      tablet_peer, stream_id, GetXreplMetricsKey(stream_id), METRIC_ENTITY_xcluster,
+      metric_registry_, adjust_attributes_func, create);
   return result;
 }
 
@@ -5307,7 +5518,18 @@ Result<std::shared_ptr<xrepl::CDCSDKTabletMetrics>> CDCServiceImpl::GetCDCSDKTab
     CreateMetricsEntityIfNotFound create, const std::optional<std::string>& slot_name) {
   auto adjust_attributes_func = [](MetricEntity::AttributeMap&) { return Status::OK(); };
   return GetOrCreateXreplTabletMetrics<xrepl::CDCSDKTabletMetrics>(
-      tablet_peer, stream_id, CDCSDK, metric_registry_, adjust_attributes_func, create, slot_name);
+      tablet_peer, stream_id, GetXreplMetricsKey(stream_id), METRIC_ENTITY_cdcsdk,
+      metric_registry_, adjust_attributes_func, create, slot_name);
+}
+
+Result<std::shared_ptr<xrepl::CdcTableStreamTabletMetrics>>
+CDCServiceImpl::GetCdcTableStreamTabletMetrics(
+    const tablet::TabletPeer& tablet_peer, const xrepl::StreamId& stream_id,
+    CreateMetricsEntityIfNotFound create) {
+  auto adjust_attributes_func = [](MetricEntity::AttributeMap&) { return Status::OK(); };
+  return GetOrCreateXreplTabletMetrics<xrepl::CdcTableStreamTabletMetrics>(
+      tablet_peer, stream_id, GetCdcTableStreamMetricsKey(stream_id),
+      METRIC_ENTITY_cdc_table_stream, metric_registry_, adjust_attributes_func, create);
 }
 
 void CDCServiceImpl::RemoveXReplTabletMetrics(
@@ -5327,6 +5549,7 @@ void CDCServiceImpl::RemoveXReplTabletMetrics(
   VLOG_WITH_FUNC(2) << "Removing xrepl metrics key: " << GetXreplMetricsKey(stream_id)
                     << " for tablet: " << tablet_peer->tablet_id() << " and stream: " << stream_id;
   tablet->RemoveAdditionalMetadata(GetXreplMetricsKey(stream_id));
+  tablet->RemoveAdditionalMetadata(GetCdcTableStreamMetricsKey(stream_id));
 }
 
 Result<std::shared_ptr<StreamMetadata>> CDCServiceImpl::GetStream(
@@ -5469,6 +5692,13 @@ Status CDCServiceImpl::UpdateChildrenTabletsOnSplitOpForCDCSDK(const TabletStrea
     }
   }
 
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table) {
+    // A CDC table poller keeps polling a tablet while it is split, and can get here before the
+    // tablet list from the master has the children. The poller tries again.
+    SCHECK_EQ(
+        found_children, 2U, TryAgain,
+        Format("The split children of tablet $0 are not known yet", info.tablet_id));
+  }
   RSTATUS_DCHECK(
       found_children == 2, InternalError,
       Format("Could not find the two split children for tablet: $0", info.tablet_id));
@@ -5734,6 +5964,15 @@ void CDCServiceImpl::InitVirtualWALForCDC(
       stream_metadata_result.ok(),
       STATUS_FORMAT(NotFound, "Stream metadata not found for stream id $0", stream_id),
       resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
+
+  // The CDC table pollers call GetChanges on the stream of the slot and own its checkpoints. A
+  // virtual WAL polling the same stream would overwrite them.
+  RPC_CHECK_AND_RETURN_ERROR(
+      !FLAGS_TEST_cdcsdk_enable_cdc_table || stream_metadata_result->get()->IsNotificationSlot(),
+      STATUS(
+          NotSupported,
+          "Replication slots cannot be consumed while TEST_cdcsdk_enable_cdc_table is set"),
+      resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
 
   auto lsn_type = stream_metadata_result->get()->GetReplicationSlotLsnType().value_or(
       ReplicationSlotLsnType_SEQUENCE);
@@ -6023,6 +6262,165 @@ void CDCServiceImpl::DestroyVirtualWALBatchForCDC(
   }
 }
 
+Status CDCServiceImpl::PublishCdcTableSlotMetrics(const CDCStateTableEntry& slot_entry) {
+  const auto& stream_id = slot_entry.key.stream_id;
+  std::shared_ptr<xrepl::CdcTableSlotMetrics> metrics;
+  {
+    std::lock_guard l(cdc_table_slot_metrics_mutex_);
+    metrics = FindPtrOrNull(cdc_table_slot_metrics_, stream_id);
+  }
+  if (!metrics) {
+    const auto stream = VERIFY_RESULT(GetStream(stream_id));
+    master::GetNamespaceInfoResponsePB namespace_info;
+    RETURN_NOT_OK(client()->GetNamespaceInfo(stream->GetNamespaceId(), &namespace_info));
+    MetricEntity::AttributeMap attrs;
+    attrs["namespace_name"] = namespace_info.namespace_().name();
+    attrs["stream_id"] = stream_id.ToString();
+    if (auto slot_name = stream->GetReplicationSlotName()) {
+      attrs["slot_name"] = *slot_name;
+    }
+    // The id that a (stream, tablet) of the virtual WAL would have with the tablet of the slot's
+    // entry, which no real tablet has.
+    auto entity = METRIC_ENTITY_cdcsdk.Instantiate(
+        metric_registry_, Format("$0:$1", stream_id, kCDCSDKSlotEntryTabletId), attrs);
+    std::lock_guard l(cdc_table_slot_metrics_mutex_);
+    metrics = cdc_table_slot_metrics_
+                  .try_emplace(stream_id, std::make_shared<xrepl::CdcTableSlotMetrics>(entity))
+                  .first->second;
+  }
+
+  const auto now_micros = static_cast<int64_t>(GetCurrentTimeMicros());
+  const auto lag_since = [now_micros](uint64_t hybrid_time) {
+    return std::max<int64_t>(
+        0, now_micros - static_cast<int64_t>(HybridTime(hybrid_time).GetPhysicalValueMicros()));
+  };
+  if (slot_entry.slot_last_sent_time) {
+    metrics->cdcsdk_sent_lag_micros->set_value(lag_since(*slot_entry.slot_last_sent_time));
+  }
+  if (slot_entry.record_id_commit_time) {
+    metrics->cdcsdk_flush_lag->set_value(lag_since(*slot_entry.record_id_commit_time));
+  }
+  // The entity can be older than this object: it stays registered for a while after a walsender
+  // moved away, and has its counters when the walsender comes back.
+  const auto raise_to = [](const scoped_refptr<Counter>& counter, uint64_t total) {
+    const auto current = static_cast<uint64_t>(counter->value());
+    if (total > current) {
+      counter->IncrementBy(total - current);
+    }
+  };
+  raise_to(metrics->cdcsdk_change_event_count, slot_entry.slot_change_event_count.value_or(0));
+  raise_to(metrics->cdcsdk_traffic_sent, slot_entry.slot_traffic_sent.value_or(0));
+  return Status::OK();
+}
+
+void CDCServiceImpl::UpdateCdcTableSlotMetrics(
+    const std::vector<CDCStateTableEntry>& slot_entries) {
+  std::unordered_set<xrepl::StreamId> hosted_here;
+  for (const auto& entry : slot_entries) {
+    if (entry.slot_host_tserver != context_->permanent_uuid()) {
+      continue;
+    }
+    hosted_here.insert(entry.key.stream_id);
+    WARN_NOT_OK(
+        PublishCdcTableSlotMetrics(entry),
+        Format("Could not publish the metrics of slot $0", entry.key.stream_id));
+  }
+  std::lock_guard l(cdc_table_slot_metrics_mutex_);
+  std::erase_if(cdc_table_slot_metrics_, [&hosted_here](const auto& stream_and_metrics) {
+    return !hosted_here.contains(stream_and_metrics.first);
+  });
+}
+
+std::shared_ptr<xrepl::CdcTableSlotMetrics> CDCServiceImpl::TEST_GetCdcTableSlotMetrics(
+    const xrepl::StreamId& stream_id) {
+  std::lock_guard l(cdc_table_slot_metrics_mutex_);
+  return FindPtrOrNull(cdc_table_slot_metrics_, stream_id);
+}
+
+void CDCServiceImpl::ReportCdcTableSlotStats(
+    const ReportCdcTableSlotStatsRequestPB* req, ReportCdcTableSlotStatsResponsePB* resp,
+    rpc::RpcContext context) {
+  if (!CheckOnline(req, resp, &context)) {
+    return;
+  }
+
+  RPC_CHECK_AND_RETURN_ERROR(
+      FLAGS_TEST_cdcsdk_enable_cdc_table,
+      STATUS(InvalidArgument, "ReportCdcTableSlotStats needs TEST_cdcsdk_enable_cdc_table"),
+      resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+  RPC_CHECK_AND_RETURN_ERROR(
+      req->has_stream_id() && req->has_last_sent_time(),
+      STATUS(InvalidArgument, "ReportCdcTableSlotStats needs a stream id and a last sent time"),
+      resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+  auto stream_id = RPC_VERIFY_STRING_TO_STREAM_ID(req->stream_id());
+  auto stream_result = GetStream(stream_id);
+  RPC_CHECK_AND_RETURN_ERROR(
+      stream_result.ok(),
+      STATUS_FORMAT(NotFound, "Stream metadata not found for stream id $0", stream_id),
+      resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+  RPC_CHECK_AND_RETURN_ERROR(
+      !(*stream_result)->IsCdcTableInternalStream() &&
+          (*stream_result)->GetReplicationSlotLsnType() == ReplicationSlotLsnType_HYBRID_TIME,
+      STATUS_FORMAT(
+          InvalidArgument, "Stream $0 is not a replication slot with HYBRID_TIME LSNs", stream_id),
+      resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+
+  const CDCStateTableKey key(kCDCSDKSlotEntryTabletId, stream_id);
+  auto stored_result =
+      cdc_state_table_->TryFetchEntry(key, CDCStateTableEntrySelector().IncludeData());
+  RPC_STATUS_RETURN_ERROR(
+      ResultToStatus(stored_result), resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
+  RPC_CHECK_AND_RETURN_ERROR(
+      stored_result->has_value(),
+      STATUS_FORMAT(NotFound, "Slot $0 has no entry in cdc_state: it was dropped", stream_id),
+      resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+  auto& stored = **stored_result;
+
+  // The totals never go down: a walsender that another one replaced can still report, and its
+  // totals are older than those of its successor.
+  CDCStateTableEntry entry(key);
+  entry.slot_change_event_count =
+      std::max(stored.slot_change_event_count.value_or(0), req->change_event_count());
+  entry.slot_traffic_sent = std::max(stored.slot_traffic_sent.value_or(0), req->traffic_sent());
+  // A walsender that exits after one on another tserver has reported leaves the rest of the
+  // entry to that one.
+  const bool superseded = req->walsender_exiting() && stored.slot_host_tserver &&
+                          *stored.slot_host_tserver != context_->permanent_uuid();
+  if (!superseded) {
+    entry.slot_host_tserver = context_->permanent_uuid();
+    entry.slot_last_sent_time = req->last_sent_time();
+    if (!req->walsender_exiting()) {
+      entry.active_pid = req->active_pid();
+    } else if (stored.active_pid == req->active_pid()) {
+      // Not that of a walsender that has taken the slot over on this tserver.
+      entry.active_pid = 0;
+    }
+    if (req->has_pg_stat_replication_slot()) {
+      entry.slot_pg_stats = req->pg_stat_replication_slot();
+    }
+  }
+  RPC_STATUS_RETURN_ERROR(
+      cdc_state_table_->UpdateEntries({entry}), resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR,
+      context);
+
+  if (!superseded) {
+    // The periodic pass keeps the metrics up to date from here on, also if this walsender never
+    // reports again.
+    SetCDCServiceEnabled();
+    entry.record_id_commit_time = stored.record_id_commit_time;
+    WARN_NOT_OK(
+        PublishCdcTableSlotMetrics(entry),
+        Format("Could not publish the metrics of slot $0", stream_id));
+  }
+
+  resp->set_change_event_count(*entry.slot_change_event_count);
+  resp->set_traffic_sent(*entry.slot_traffic_sent);
+  if (stored.slot_pg_stats) {
+    resp->set_pg_stat_replication_slot(*stored.slot_pg_stats);
+  }
+  context.RespondSuccess();
+}
+
 void CDCServiceImpl::UpdateAndPersistLSN(
     const UpdateAndPersistLSNRequestPB* req, UpdateAndPersistLSNResponsePB* resp,
     rpc::RpcContext context) {
@@ -6032,11 +6430,6 @@ void CDCServiceImpl::UpdateAndPersistLSN(
 
   YB_LOG_EVERY_N_SECS_OR_VLOG(INFO, 300, 1)
       << "Received UpdateAndPersistLSN request: " << req->ShortDebugString();
-
-  RPC_CHECK_AND_RETURN_ERROR(
-      req->has_session_id(),
-      STATUS(InvalidArgument, "Session ID is required for UpdateAndPersistLSN RPC"),
-      resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
 
   RPC_CHECK_AND_RETURN_ERROR(
       req->has_stream_id(),
@@ -6051,6 +6444,58 @@ void CDCServiceImpl::UpdateAndPersistLSN(
   RPC_CHECK_AND_RETURN_ERROR(
       req->has_confirmed_flush_lsn(),
       STATUS(InvalidArgument, "Confirmed Flush LSN is required for UpdateAndPersistLSN RPC"),
+      resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+
+  if (req->table_based()) {
+    // A walsender that streams the slot from the CDC table has no virtual WAL. Its LSNs are commit
+    // times, and restart_lsn is one past the commit time of the last transaction that the client
+    // flushed, so the slot restarts there and its history is retained from that commit time.
+    RPC_CHECK_AND_RETURN_ERROR(
+        FLAGS_TEST_cdcsdk_enable_cdc_table,
+        STATUS(InvalidArgument, "A table based ack needs TEST_cdcsdk_enable_cdc_table"),
+        resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+    RPC_CHECK_AND_RETURN_ERROR(
+        req->restart_lsn() > 0,
+        STATUS(InvalidArgument, "A table based slot needs a restart LSN"),
+        resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+    auto stream_id = RPC_VERIFY_STRING_TO_STREAM_ID(req->stream_id());
+    // The ack writes commit times as the slot's LSNs. In a slot with another LSN type that would
+    // corrupt the slot, and in the internal stream it would move the restart time of the CDC table
+    // past slots that have not confirmed up to it.
+    auto stream_result = GetStream(stream_id);
+    if (!stream_result.ok()) {
+      RPC_STATUS_RETURN_ERROR(
+          stream_result.status().CloneAndPrepend(
+              Format("Failed to get the metadata of stream $0", stream_id)),
+          resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
+    }
+    const auto& stream = **stream_result;
+    RPC_CHECK_AND_RETURN_ERROR(
+        !stream.IsCdcTableInternalStream() &&
+            stream.GetReplicationSlotLsnType() == ReplicationSlotLsnType_HYBRID_TIME,
+        STATUS_FORMAT(
+            InvalidArgument, "Stream $0 is not a replication slot with HYBRID_TIME LSNs",
+            stream_id),
+        resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+    if (auto s = context_->CheckCdcTableSlotNotInvalidated(stream_id); !s.ok()) {
+      RPC_STATUS_RETURN_ERROR(s, resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+    }
+    auto restart_lsn = cdc_state_table_->AdvanceSlotPosition(
+        stream_id, req->restart_lsn(), req->confirmed_flush_lsn());
+    if (!restart_lsn.ok()) {
+      RPC_STATUS_RETURN_ERROR(
+          restart_lsn.status().CloneAndPrepend(
+              Format("UpdateAndPersistLSN failed for stream_id: $0", stream_id)),
+          resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
+    }
+    resp->set_restart_lsn(*restart_lsn);
+    context.RespondSuccess();
+    return;
+  }
+
+  RPC_CHECK_AND_RETURN_ERROR(
+      req->has_session_id(),
+      STATUS(InvalidArgument, "Session ID is required for UpdateAndPersistLSN RPC"),
       resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
 
   auto session_id = req->session_id();

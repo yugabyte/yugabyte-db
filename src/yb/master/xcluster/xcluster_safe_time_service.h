@@ -32,6 +32,10 @@
 
 #pragma once
 
+#include <map>
+#include <memory>
+#include <unordered_map>
+
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/strand.hpp>
 
@@ -80,8 +84,9 @@ class XClusterSafeTimeService {
   Result<HybridTime> GetXClusterSafeTimeForNamespace(
       const NamespaceId& namespace_id, const XClusterSafeTimeFilter& filter) const;
 
+  // The xCluster safe time gauges of the namespace, or nullptr if it has none.
   xcluster::XClusterConsumerClusterMetrics* TEST_GetMetricsForNamespace(
-      const NamespaceId& namespace_id);
+      const NamespaceId& namespace_id) EXCLUDES(mutex_);
 
   // Returns true if we need to run again.
   Result<bool> ComputeSafeTime(const int64_t leader_term, bool update_metrics = false)
@@ -94,6 +99,8 @@ class XClusterSafeTimeService {
   void ProcessTaskPeriodically();
 
   typedef std::map<xcluster::SafeTimeTablePK, HybridTime> ProducerTabletToSafeTimeMap;
+  using NamespaceMetricsMap =
+      std::unordered_map<NamespaceId, std::unique_ptr<xcluster::XClusterConsumerClusterMetrics>>;
 
   virtual Result<ProducerTabletToSafeTimeMap> GetSafeTimeFromTable() REQUIRES(mutex_);
 
@@ -152,8 +159,7 @@ class XClusterSafeTimeService {
   XClusterNamespaceToSafeTimeMap safe_time_map_without_ddl_queue_ GUARDED_BY(mutex_);
 
   MetricRegistry* metric_registry_ GUARDED_BY(mutex_);
-  std::unordered_map<NamespaceId, std::unique_ptr<xcluster::XClusterConsumerClusterMetrics>>
-      cluster_metrics_per_namespace_ GUARDED_BY(mutex_);
+  NamespaceMetricsMap cluster_metrics_per_namespace_ GUARDED_BY(mutex_);
 
   DISALLOW_COPY_AND_ASSIGN(XClusterSafeTimeService);
 };

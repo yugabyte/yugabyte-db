@@ -397,6 +397,12 @@ Status HeartbeatPoller::TryHeartbeat() {
 
   req.set_config_index(server_.GetCurrentMasterIndex());
   req.set_cluster_config_version(server_.cluster_config_version());
+  if (const auto version = server_.cdc_table_registry_version()) {
+    req.set_cdc_table_registry_version(version);
+  }
+  server_.FillCdcTableSplitReports(&req);
+  server_.FillCdcTableSafeTimeReport(&req);
+  server_.FillCdcTableOldestUnreadTimes(&req);
   auto result = server_.XClusterConfigVersion();
   if (result.ok()) {
     req.set_xcluster_config_version(*result);
@@ -519,6 +525,7 @@ Status HeartbeatPoller::TryHeartbeat() {
       if (resp.has_xcluster_guarded_info()) {
         server_.ApplyXClusterGuardedInfoIfNewer(resp.xcluster_guarded_info());
       }
+      server_.HandleCdcTableSlotInvalidation(resp, start_time);
       RETURN_NOT_OK(server_.XClusterHandleMasterHeartbeatResponse(resp, lease_expiration_time));
     }
 

@@ -102,6 +102,13 @@ message CDCStreamInfoPB {
 
   // See SysCDCStreamEntryPB.dropped_table_id.
   repeated bytes dropped_table_id = 26;
+
+  // See SysCDCStreamEntryPB.cdc_table_user_slot.
+  optional bool cdc_table_user_slot = 27 [default = false];
+
+  // Set if the replication slot has been invalidated. See
+  // SysCDCStreamEntryPB.cdc_table_invalidation_reason.
+  optional string cdc_table_invalidation_reason = 28;
 }
 
 message ValidateReplicationInfoRequestPB {

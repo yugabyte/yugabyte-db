@@ -85,6 +85,8 @@ set(MASTER_SRCS
   catalog_manager_cdc_bg_tasks.cc
   catalog_manager_ext.cc
   catalog_manager_util.cc
+  cdc_table_safe_time_tracker.cc
+  cdc_table_sys_catalog_pollers.cc
   cdcsdk_manager.cc
   clone/clone_state_entity.cc
   clone/clone_state_manager.cc
@@ -271,6 +273,8 @@ ADD_YB_TEST(online_schema_change-test)
 ADD_YB_TEST(catalog_entity_info-test)
 ADD_YB_TEST(catalog_manager-test)
 ADD_YB_TEST(catalog_manager_mini_cluster_test)
+ADD_YB_TEST(cdc_table_safe_time_tracker-test)
+ADD_YB_TEST(cdc_table_sys_catalog_pollers-test)
 ADD_YB_TEST(clone/clone_state_manager-test)
 ADD_YB_TEST(cluster_balance_activity_info-test)
 ADD_YB_TEST(cluster_balance_preferred_leader-test)

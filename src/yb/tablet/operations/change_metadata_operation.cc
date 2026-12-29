@@ -166,6 +166,11 @@ Status ChangeMetadataOperation::Apply(int64_t leader_term, Status* complete_stat
     }
   }
 
+  if (request()->has_cdc_table_gc_bound()) {
+    // Sent alone, see ChangeMetadataRequestPB::cdc_table_gc_bound.
+    return tablet->metadata()->RaiseCdcTableGcBound(HybridTime(request()->cdc_table_gc_bound()));
+  }
+
   // Only perform one operation.
   enum MetadataChange {
     NONE,
@@ -372,8 +377,22 @@ Status ChangeMetadataOperation::ProcessCDCSDKCreateStreamContext(Status* complet
               << "History retention barrier to be set at most at " << history_cutoff_time;
   }
 
-  return tablet->SetAllInitialCDCSDKRetentionBarriers(
-      log, op_id(), history_cutoff_time, require_history_cutoff);
+  RETURN_NOT_OK(tablet->SetAllInitialCDCSDKRetentionBarriers(
+      log, op_id(), history_cutoff_time, require_history_cutoff));
+
+  // After the barrier, so that the history is held from this operation on by the time something
+  // goes by the table's field to keep moving it.
+  if (request()->has_cdc_sdk_history_retention_decision_time()) {
+    auto s = tablet->metadata()->SetCdcHistoryRetention(
+        request()->has_alter_table_id() ? request()->alter_table_id().ToBuffer() : TableId(),
+        request()->cdc_sdk_require_history_cutoff(),
+        HybridTime(request()->cdc_sdk_history_retention_decision_time()));
+    // The table can have been removed from the tablet by an earlier operation.
+    if (!s.ok() && !s.IsNotFound()) {
+      return s;
+    }
+  }
+  return Status::OK();
 }
 
 Status SyncReplicateChangeMetadataOperation(

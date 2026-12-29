@@ -48,6 +48,7 @@
 
 #include "yb/common/pgsql_error.h"
 #include "yb/common/ql_type.h"
+#include "yb/common/ql_value.h"
 #include "yb/common/schema.h"
 #include "yb/common/schema_pbutil.h"
 #include "yb/common/transaction.h"
@@ -79,7 +80,10 @@
 #include "yb/docdb/redis_operation.h"
 #include "yb/docdb/rocksdb_writer.h"
 
+#include "yb/dockv/doc_key.h"
 #include "yb/dockv/key_bytes.h"
+#include "yb/dockv/key_entry_value.h"
+#include "yb/dockv/partition.h"
 #include "yb/dockv/value.h"
 #include "yb/dockv/value_type.h"
 
@@ -142,6 +146,7 @@
 #include "yb/util/stopwatch.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/trace.h"
+#include "yb/util/yb_partition.h"
 #include "yb/util/yb_pg_errcodes.h"
 
 #include "yb/yql/pggate/util/pg_doc_data.h"
@@ -504,6 +509,31 @@ class ActiveCompactionToken {
 };
 
 namespace {
+
+// The file filter of a tablet whose metadata holds a CDC table garbage collection bound, none on
+// any other. Checks the bound first, since the DocDB factory gets the retention directive of the
+// tablet on each compaction pick.
+class CdcTableGcFileFilterFactory : public rocksdb::CompactionFileFilterFactory {
+ public:
+  CdcTableGcFileFilterFactory(
+      RaftGroupMetadataPtr metadata,
+      std::shared_ptr<rocksdb::CompactionFileFilterFactory> docdb_factory)
+      : metadata_(std::move(metadata)), docdb_factory_(std::move(docdb_factory)) {}
+
+  std::unique_ptr<rocksdb::CompactionFileFilter> CreateCompactionFileFilter(
+      const std::vector<rocksdb::FileMetaData*>& inputs) override {
+    if (!metadata_->cdc_table_gc_bound().is_valid()) {
+      return nullptr;
+    }
+    return docdb_factory_->CreateCompactionFileFilter(inputs);
+  }
+
+  const char* Name() const override { return "CdcTableGcFileFilterFactory"; }
+
+ private:
+  const RaftGroupMetadataPtr metadata_;
+  const std::shared_ptr<rocksdb::CompactionFileFilterFactory> docdb_factory_;
+};
 
 class MetricsScope {
  public:
@@ -1443,6 +1473,18 @@ Status Tablet::OpenRegularDB(const rocksdb::Options& common_options) {
   rocksdb::Options regular_rocksdb_options(common_options);
   docdb::SetLogPrefix(&regular_rocksdb_options, LogPrefix(docdb::StorageDbType::kRegular));
   regular_rocksdb_options.statistics = regulardb_statistics_;
+
+  // CDC table garbage collection drops whole files below its bound through the file filter. The
+  // bound comes by Raft after the tablet opens, and only to tablets of a CDC table, so the factory
+  // goes on every tablet that could get one and acts only once its metadata holds a bound. Not by
+  // the table name, which a user table can have too.
+  if (!regular_rocksdb_options.compaction_file_filter_factory &&
+      table_type_ == TableType::PGSQL_TABLE_TYPE && !metadata()->colocated()) {
+    regular_rocksdb_options.compaction_file_filter_factory =
+        std::make_shared<CdcTableGcFileFilterFactory>(
+            metadata_, std::make_shared<docdb::DocDBCompactionFileFilterFactory>(
+                           retention_policy_, clock()));
+  }
 
   {
     rocksdb::BlockBasedTableOptions table_options;
@@ -6676,6 +6718,53 @@ Result<bool> Tablet::HasExternalIntents() const {
       rocksdb::CacheRestartBlockKeys::kFalse);
   iter.Seek(Slice(&kPrefix, 1));
   return iter.CheckedValid();
+}
+
+Result<std::optional<HybridTime>> Tablet::FirstCdcTableCommitTimeAfter(
+    HybridTime after, int32_t num_buckets) const {
+  auto pending_op = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
+  RETURN_NOT_OK(pending_op);
+
+  if (!regular_db_) {
+    return std::nullopt;
+  }
+  auto iter = docdb::CreateRocksDBIterator(
+      regular_db_.get(), &key_bounds_, docdb::BloomFilterOptions::Inactive(),
+      rocksdb::kDefaultQueryId, /* file_filter= */ nullptr, /* iterate_upper_bound= */ nullptr,
+      rocksdb::CacheRestartBlockKeys::kFalse);
+  const auto partition = metadata_->partition();
+  std::optional<HybridTime> result;
+  for (int32_t bucket_id = 0; bucket_id != num_buckets; ++bucket_id) {
+    // As PartitionSchema::PgsqlHashColumnCompoundValue hashes the only hash column.
+    QLValuePB bucket_id_pb;
+    bucket_id_pb.set_int32_value(bucket_id);
+    std::string encoded_bucket_id;
+    AppendToKey(bucket_id_pb, &encoded_bucket_id);
+    const auto hash = YBPartition::HashColumnCompoundValue(encoded_bucket_id);
+    if (!partition->ContainsKey(dockv::PartitionSchema::EncodeMultiColumnHashValue(hash))) {
+      continue;
+    }
+    auto prefix = dockv::DocKey(hash, {dockv::KeyEntryValue::Int32(bucket_id)}).Encode();
+    // The end of the range components, which commit_time is the first of.
+    prefix.RemoveLastByte();
+    auto seek_key = prefix;
+    dockv::KeyEntryValue::Int64(after.ToUint64() + 1).AppendToKey(&seek_key);
+    iter.Seek(seek_key.AsSlice());
+    if (!VERIFY_RESULT(iter.CheckedValid()) || !iter.key().starts_with(prefix.AsSlice())) {
+      continue;
+    }
+    auto range_components = iter.key().WithoutPrefix(prefix.size());
+    dockv::KeyEntryValue commit_time;
+    RETURN_NOT_OK(commit_time.DecodeFromKey(&range_components));
+    SCHECK_EQ(
+        commit_time.type(), dockv::KeyEntryType::kInt64, Corruption,
+        "Unexpected type of commit_time in a CDC table");
+    const HybridTime time(commit_time.GetInt64());
+    if (!result || time < *result) {
+      result = time;
+    }
+  }
+  return result;
 }
 
 Status Tablet::ReadIntents(std::vector<std::string>* intents) {

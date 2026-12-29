@@ -77,6 +77,8 @@ service CDCService {
   rpc DestroyVirtualWALForCDC (DestroyVirtualWALForCDCRequestPB)
       returns (DestroyVirtualWALForCDCResponsePB);
   rpc UpdateAndPersistLSN (UpdateAndPersistLSNRequestPB) returns (UpdateAndPersistLSNResponsePB);
+  rpc ReportCdcTableSlotStats (ReportCdcTableSlotStatsRequestPB)
+      returns (ReportCdcTableSlotStatsResponsePB);
   rpc UpdatePublicationTableList (UpdatePublicationTableListRequestPB)
       returns (UpdatePublicationTableListResponsePB);
   rpc InvalidateStreamMetadataCache (InvalidateStreamMetadataCacheRequestPB)
@@ -265,6 +267,38 @@ message UpdateAndPersistLSNRequestPB {
   // and is returned in the response of this RPC.
   optional uint64 restart_lsn = 4;
   reserved 5; // ASH metadata is now passed in RequestHeader PB
+  // The walsender streams the slot from the CDC table (yb_use_table_based_cdc) and has no virtual
+  // WAL. Its LSNs are commit times, so restart_lsn is not adjusted to a record boundary. Each of
+  // the two LSNs only moves forward, and the response has the slot's restart_lsn after the call.
+  optional bool table_based = 6;
+}
+
+// Sent periodically by the walsender of a replication slot that streams from the CDC table, to
+// the tserver it runs on. That tserver publishes the slot's metrics from the report, and keeps
+// what must outlive the walsender in the slot's cdc_state entry.
+message ReportCdcTableSlotStatsRequestPB {
+  optional bytes stream_id = 1 [(yb.rpc.trace) = {enabled: true, bytes_as_string: true}];
+  // Commit time up to which the walsender has sent the changes to its client.
+  optional uint64 last_sent_time = 2;
+  // Totals over the life of the slot: what the walsender's first report was answered with, plus
+  // what it has sent since. Absent in that first report.
+  optional uint64 change_event_count = 3;
+  optional uint64 traffic_sent = 4;
+  optional uint64 active_pid = 5;
+  // The last report of the walsender, as it exits.
+  optional bool walsender_exiting = 6;
+  // The slot's row of pg_stat_replication_slots on the walsender's node, in a format of
+  // postgres's own. Kept with the slot as it is.
+  optional string pg_stat_replication_slot = 7;
+}
+
+message ReportCdcTableSlotStatsResponsePB {
+  optional CDCErrorPB error = 1;
+  // The totals of the slot after this report.
+  optional uint64 change_event_count = 2;
+  optional uint64 traffic_sent = 3;
+  // What was kept as pg_stat_replication_slot before this report, if anything.
+  optional string pg_stat_replication_slot = 4;
 }
 
 message UpdateAndPersistLSNResponsePB {
@@ -420,6 +454,29 @@ message GetChangesRequestPB {
   // is >= this value, so that all peers reconstruct an identical sort window regardless of their
   // segment boundaries.
   optional int64 max_index_in_sort_window = 18 [default = 0];
+
+  // Set by a CDC table poller.
+  optional GetChangesCdcTableOptionsPB cdc_table_options = 19;
+}
+
+message GetChangesTableReplicaIdentitiesPB {
+  optional bytes table_id = 1;
+  // In the order of from_time.
+  repeated PgReplicaIdentityFromTimePB replica_identities = 2;
+}
+
+// The stream of the request has no replica identity map. The replica identity of a table is the
+// one in the request as of the commit time of a change, and CHANGE for a table that the request
+// does not have: a catalog table, or a table of a colocated tablet that is not polled.
+message GetChangesCdcTableOptionsPB {
+  // Hybrid time. Changes that commit after it are not returned, and the safe time of the response
+  // does not get past it: the replica identities are only known up to it. Not set for the sys
+  // catalog tablet.
+  optional fixed64 max_commit_time = 1;
+  repeated GetChangesTableReplicaIdentitiesPB tables = 2;
+  // Set for the sys catalog tablet: the tserver of the poller. The master moves the poller to
+  // another tserver when the requests of this one stop.
+  optional string sys_catalog_poller_ts_uuid = 3;
 }
 
 message KeyValuePairPB {

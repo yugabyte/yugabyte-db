@@ -45,6 +45,7 @@
 #include "catalog/index.h"
 #include "pg_yb_utils.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
+#include "yb/yql/pggate/ybc_gflags.h"
 
 /* Records association between publication and published table */
 typedef struct
@@ -56,6 +57,7 @@ typedef struct
 
 static Datum yb_pg_relation_is_publishable(PG_FUNCTION_ARGS, Oid relid);
 static bool yb_is_internal_table_to_be_excluded_from_cdc(Oid relid);
+static bool yb_is_cdc_table(Oid relid);
 
 /*
  * Check if relation can be in given publication and throws appropriate
@@ -127,6 +129,14 @@ check_publication_add_relation(PublicationRelInfo *pri)
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg(errormsg, relname),
 				 errdetail("This operation is not supported for unlogged tables.")));
+
+	/* An EXCEPT clause may name the CDC table, which is left out anyway. */
+	if (IsYugaByteEnabled() && !pri->except &&
+		yb_is_cdc_table(RelationGetRelid(targetrel)))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg(errormsg, relname),
+				 errdetail("This operation is not supported for the CDC table.")));
 
 	if (IsYugaByteEnabled() && !yb_cdcsdk_stream_tables_without_primary_key &&
 		!YBRelationHasPrimaryKey(targetrel))
@@ -1341,7 +1351,8 @@ GetAllSchemaPublicationRelations(Oid pubid, PublicationPartOpt pub_partopt)
 }
 
 /*
- * Gets list of publications by its name.
+ * Gets list of publications by its name. With missing_ok, a publication that
+ * does not exist is left out of the list.
  */
 List *
 YBGetPublicationsByNames(List *pubnames, bool missing_ok)
@@ -1354,7 +1365,8 @@ YBGetPublicationsByNames(List *pubnames, bool missing_ok)
 		char	   *pubname = (char *) lfirst(lc);
 		Publication *pub = GetPublicationByName(pubname, missing_ok);
 
-		result = lappend(result, pub);
+		if (pub)
+			result = lappend(result, pub);
 	}
 
 	return result;
@@ -1660,6 +1672,14 @@ pg_get_publication_tables(FunctionCallInfo fcinfo, ArrayType *pubnames,
 			foreach(lc, pub_elem_tables)
 			{
 				published_rel *table_info = palloc_object(published_rel);
+
+				/*
+				 * YB: A publication can include the schema of the CDC table,
+				 * or have named a table that became the CDC table by a rename
+				 * or by its flag. A subscriber would copy what is listed here.
+				 */
+				if (IsYugaByteEnabled() && yb_is_cdc_table(lfirst_oid(lc)))
+					continue;
 
 				table_info->relid = lfirst_oid(lc);
 				table_info->pubid = pub_elem->oid;
@@ -2027,10 +2047,32 @@ yb_is_internal_table_to_be_excluded_from_cdc(Oid relid)
 	char	   *relname = get_rel_name(relid);
 	char	   *nspname = get_namespace_name(get_rel_namespace(relid));
 
+	if (yb_is_cdc_table(relid))
+		return true;
+
 	return relname != NULL && nspname != NULL &&
 		strcmp(nspname, YB_XCLUSTER_DDL_REPLICATION_NAME) == 0 &&
 		(strcmp(relname, YB_XCLUSTER_DDL_QUEUE_TABLE_NAME) == 0 ||
 		 strcmp(relname, YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME) == 0);
+}
+
+/*
+ * Returns true if the table is the CDC table, which holds the changes of the
+ * published tables. Publishing it would make its own writes show up as
+ * changes. Without the CDC table, a user table of that name is publishable
+ * like any other.
+ */
+static bool
+yb_is_cdc_table(Oid relid)
+{
+	char	   *relname;
+
+	if (!*YBCGetGFlags()->TEST_cdcsdk_enable_cdc_table ||
+		get_rel_namespace(relid) != PG_PUBLIC_NAMESPACE)
+		return false;
+
+	relname = get_rel_name(relid);
+	return relname != NULL && strcmp(relname, YB_CDC_CHANGES_TABLE_NAME) == 0;
 }
 
 /*

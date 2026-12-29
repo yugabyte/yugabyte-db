@@ -1000,6 +1000,11 @@ void YBCPgSetHistoricalReadContext(
 
 void YBCPgResetHistoricalReadContext();
 
+// For reads that must not use the historical read context, such as the table reader's reads of
+// the CDC table, between decoding records that use it.
+void YBCPgSuspendHistoricalReadContext();
+void YBCPgResumeHistoricalReadContext();
+
 YbcReadHybridTime YBCGetPgCatalogReadTime();
 
 YbcStatus YBCNewGetLockStatusDataSRF(YbcPgFunction *handle);
@@ -1122,9 +1127,56 @@ void YBCPgFreeCDCConsistentChangesResponse(void *response);
 YbcStatus YBCQLValueToDatum(const YbcPgTypeEntity *type_entity, const void *ql_value,
                             uint64_t *datum, bool *is_null);
 
+// A table reader of the CDC table gets the values it hands to the decoder from the images of the
+// table, as opaque pointers like those of YBCPgGetCDCConsistentChanges. The images and the values
+// in them are held by an object that the caller frees once the batch is consumed.
+void* YBCPgNewCdcTableValues();
+
+void YBCPgFreeCdcTableValues(void* values);
+
+// Parses the before and after images of a change, serialized CdcTableImagePBs, into one column
+// per attribute with its value before and after the change, as YBCPgGetCDCConsistentChanges does
+// for a change from the CDC service. A NULL image has none of the columns. The images are held by
+// `values`; the columns are allocated with YBCPAlloc, NULL when there are none.
+YbcStatus YBCPgCdcTableImagesToColumns(
+    void* values, const char* before, size_t before_length, const char* after,
+    size_t after_length, YbcPgDatumMessage** columns, int* column_count);
+
+// With table_based, the slot is streamed from the CDC table. restart_lsn_hint is then not adjusted
+// to a record boundary, and the slot never moves back. *restart_lsn is what the slot has after the
+// call, which can be later than the hint.
 YbcStatus YBCPgUpdateAndPersistLSN(
     const char* stream_id, YbcPgXLogRecPtr restart_lsn_hint, YbcPgXLogRecPtr confirmed_flush,
-    YbcPgXLogRecPtr* restart_lsn);
+    bool table_based, YbcPgXLogRecPtr* restart_lsn);
+
+// Reports what the walsender of a slot streamed from the CDC table has sent, to the tserver of
+// this node, which publishes the slot's metrics from it. last_sent_time is the commit time up to
+// which the client has been sent the changes. change_event_count and traffic_sent are totals over
+// the life of the slot: with has_totals false, as in the walsender's first report, they are only
+// returned; otherwise they are what was returned then plus what the walsender has sent since.
+// pg_stats, if not NULL, is the slot's row of pg_stat_replication_slots on this node, in a format
+// of postgres's own, and is kept with the slot. stored_pg_stats, if not NULL, gets what was kept
+// before this report, allocated with YBCPAlloc, or NULL if nothing was.
+YbcStatus YBCPgReportCdcTableSlotStats(
+    const char* stream_id, uint64_t last_sent_time, bool has_totals, uint64_t* change_event_count,
+    uint64_t* traffic_sent, uint64_t active_pid, bool walsender_exiting, const char* pg_stats,
+    char** stored_pg_stats);
+
+// The CDC safe time of a database, as a hybrid time comparable to pg_yb_cdc_changes.commit_time.
+// Every change that commits at or before it is in pg_yb_cdc_changes. 0 while the database has
+// none: no replication slot, or the tablets have not all been polled yet. While the database
+// keeps a slot it only moves forward. It is the value this node last got from the master, so it
+// lags by a few seconds and can be behind the value on another node.
+//
+// stream_id is of the replication slot that the caller reads pg_yb_cdc_changes for. Fails if the
+// slot has been invalidated, or could have been without this node knowing. Until then the rows
+// after the slot's restart time are kept, so what the caller read before a call that succeeds is
+// complete.
+YbcStatus YBCPgGetCdcSafeTime(YbcPgOid db_oid, const char* stream_id, uint64_t *safe_time);
+
+// Whether a change to the catalog table can change the tables of a publication
+// (kPublicationCatalogTableOids).
+bool YBCIsPublicationCatalogTable(YbcPgOid table_oid);
 
 // Get a new OID from the OID allocator of database db_oid.
 YbcStatus YBCGetNewObjectId(YbcPgOid db_oid, YbcPgOid* new_oid);

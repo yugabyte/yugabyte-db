@@ -3865,6 +3865,16 @@
   max => 'INT_MAX',
 },
 
+{ name => 'yb_cdc_table_slot_stats_report_interval_ms', type => 'int', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Interval in milliseconds at which the walsender of a replication slot that streams from the CDC table reports the statistics of the slot to its tserver.',
+  long_desc => 'The tserver publishes the metrics of the slot from the reports, and keeps the totals with the slot.',
+  flags => 'GUC_UNIT_MS',
+  variable => 'yb_cdc_table_slot_stats_report_interval_ms',
+  boot_val => '15000',
+  min => '1',
+  max => 'INT_MAX',
+},
+
 { name => 'yb_cdcsdk_allow_dml_without_pk', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'When set to true, allows UPDATE/DELETE on tables under a publication with REPLICA IDENTITY DEFAULT or CHANGE that do not have a primary key.',
   flags => 'GUC_NOT_IN_SAMPLE',
@@ -5425,6 +5435,15 @@
   assign_hook => 'yb_assign_test_catalog_preload_cache_list',
 },
 
+{ name => 'yb_test_cdc_table_reader_batch_rows', type => 'int', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Rows a walsender reads from pg_yb_cdc_changes in one query. 0 uses the default. Only for tests.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_test_cdc_table_reader_batch_rows',
+  boot_val => '0',
+  min => '0',
+  max => 'INT_MAX',
+},
+
 { name => 'yb_test_collation', type => 'bool', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'When set, inject code to make psql output stable across linux and mac.',
   flags => 'GUC_NOT_IN_SAMPLE',
@@ -5776,6 +5795,13 @@
   boot_val => 'false',
 },
 
+{ name => 'yb_use_table_based_cdc', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Read the changes of a HYBRID_TIME replication slot from the table public.pg_yb_cdc_changes instead of the CDC service.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_use_table_based_cdc',
+  boot_val => 'false',
+},
+
 { name => 'yb_user_ddls_preempt_auto_analyze', type => 'bool', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'If object locking is off (i.e., enable_object_locking_for_table_locks=false), concurrent DDLs might face a conflict error on the catalog version increment at the end after doing all the work. Setting this flag enables a fail-fast strategy by locking the catalog version at the start of DDLs, causing conflict errors to occur before useful work is done. This flag is only applicable without object locking. If object locking is enabled, it ensures that concurrent DDLs block on each other for serialization. Also, this flag is valid only if yb_enable_invalidation_messages is enabled.',
   flags => 'GUC_NOT_IN_SAMPLE',
@@ -5809,6 +5835,15 @@
   boot_val => '1',
   min => '0',
   max => 'INT_MAX',
+},
+
+{ name => 'yb_walsender_records_per_flush', type => 'int', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Number of records a walsender sends between flushes of its output and checks for replies from the client.',
+  long_desc => '1 flushes after every record. A larger value sends the records of a batch in fewer, larger writes.',
+  variable => 'yb_walsender_records_per_flush',
+  boot_val => '1',
+  min => '1',
+  max => '100000',
 },
 
 { name => 'yb_whitelist_extra_statements_for_pl_speculative_execution', type => 'bool', context => 'PGC_SUSET', group => 'CUSTOM_OPTIONS',

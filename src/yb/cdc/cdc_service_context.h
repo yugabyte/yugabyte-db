@@ -13,15 +13,20 @@
 
 #pragma once
 
+#include "yb/cdc/xrepl_types.h"
+
 #include "yb/common/entity_ids_types.h"
 
 #include "yb/tablet/tablet_fwd.h"
 
 #include "yb/util/net/net_util.h"
+#include "yb/util/status.h"
 
 namespace yb {
 class Cgroup;
 namespace cdc {
+
+class GetChangesResponsePB;
 
 class CDCServiceContext {
  public:
@@ -50,6 +55,27 @@ class CDCServiceContext {
   // Whether each local peer should update its own retention barriers independently.
   // When false, the leader propagates retention barriers to all peers.
   virtual bool ShouldLocalPeerUpdateOwnBarriers() const = 0;
+
+  // Called with a GetChanges response for the sys catalog tablet before it is sent, when the
+  // changes of streams are written to CDC tables. The master acts on the changes to the
+  // publications in it, see master::CdcsdkManager::ProcessSysCatalogChanges. A failure fails the
+  // GetChanges call.
+  virtual Status ProcessCdcTableSysCatalogChanges(
+      const xrepl::StreamId& stream_id, const GetChangesResponsePB& resp,
+      CoarseTimePoint deadline) {
+    return Status::OK();
+  }
+
+  // Called when a CDC table poller on the tserver asks for changes of the sys catalog tablet,
+  // before anything can fail the request. See master::CdcsdkManager::SysCatalogPolled.
+  virtual void CdcTableSysCatalogPolled(
+      const xrepl::StreamId& stream_id, const std::string& ts_uuid) {}
+
+  // Fails if this server knows that the replication slot, which is streamed from a CDC table, has
+  // been invalidated.
+  virtual Status CheckCdcTableSlotNotInvalidated(const xrepl::StreamId& stream_id) const {
+    return Status::OK();
+  }
 
 #ifdef __linux__
   // Returns the system-high cgroup for moving latency-sensitive threads into.

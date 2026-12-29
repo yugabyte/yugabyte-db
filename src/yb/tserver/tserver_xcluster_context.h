@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <unordered_map>
@@ -30,6 +31,10 @@ namespace yb {
 class HybridTime;
 class XClusterSafeTimeMap;
 
+namespace master {
+class CdcTableSlotInvalidationPB;
+}
+
 namespace tserver {
 
 class TserverXClusterContext : public TserverXClusterContextIf {
@@ -37,6 +42,13 @@ class TserverXClusterContext : public TserverXClusterContextIf {
   TserverXClusterContext() {}
 
   Result<std::optional<HybridTime>> GetSafeTime(NamespaceIdView namespace_id) const override;
+
+  HybridTime GetCdcSafeTime(NamespaceIdView namespace_id) const override;
+
+  Status CheckCdcTableSlotNotInvalidated(const std::string& stream_id) const override
+      EXCLUDES(cdc_table_slots_mutex_);
+  Status CheckCdcTableReadAllowed(const std::string& stream_id) const override
+      EXCLUDES(cdc_table_slots_mutex_);
 
   XClusterNamespaceInfoPB_XClusterRole GetXClusterRole(
       NamespaceIdView namespace_id) const override EXCLUDES(mutex_);
@@ -62,6 +74,18 @@ class TserverXClusterContext : public TserverXClusterContextIf {
   bool SafeTimeComputationRequired(const NamespaceId& namespace_id) const override;
 
   void UpdateSafeTimeMap(const XClusterNamespaceToSafeTimePBMap& safe_time_map);
+
+  // Never moves the CDC safe time of a database back, and keeps it when safe_time_map has 0 for the
+  // database. One that is not in safe_time_map is dropped.
+  void UpdateCdcSafeTimeMap(const XClusterNamespaceToSafeTimePBMap& safe_time_map)
+      EXCLUDES(cdc_safe_times_mutex_);
+
+  XClusterNamespaceToSafeTimePBMap GetCdcSafeTimes() const EXCLUDES(cdc_safe_times_mutex_);
+
+  // Replaces the invalidated slots, and allows reads of CDC tables until read_lease_expiration.
+  void UpdateCdcTableSlotInvalidation(
+      const master::CdcTableSlotInvalidationPB& invalidation, MonoTime read_lease_expiration)
+      EXCLUDES(cdc_table_slots_mutex_);
 
   void UpdateXClusterGuardedLease(MonoTime lease_expiration_time);
 
@@ -104,6 +128,22 @@ class TserverXClusterContext : public TserverXClusterContextIf {
   bool HasUnexpiredLeaseUnlocked() const REQUIRES_SHARED(mutex_);
 
   XClusterSafeTimeMap safe_time_map_;
+
+  // Kept apart from safe_time_map_, whose databases are xCluster targets: read only, and read at
+  // their safe time.
+  XClusterSafeTimeMap cdc_safe_time_map_;
+  // What cdc_safe_time_map_ was last updated with.
+  mutable std::mutex cdc_safe_times_mutex_;
+  XClusterNamespaceToSafeTimePBMap cdc_safe_times_ GUARDED_BY(cdc_safe_times_mutex_);
+
+  Status CheckCdcTableSlotNotInvalidatedUnlocked(const std::string& stream_id) const
+      REQUIRES_SHARED(cdc_table_slots_mutex_);
+
+  mutable std::shared_mutex cdc_table_slots_mutex_;
+  // By stream id, why the slot was invalidated.
+  std::unordered_map<std::string, std::string> cdc_table_invalidated_slots_
+      GUARDED_BY(cdc_table_slots_mutex_);
+  MonoTime cdc_table_read_lease_expiration_ GUARDED_BY(cdc_table_slots_mutex_);
 
   mutable std::shared_mutex mutex_;
 

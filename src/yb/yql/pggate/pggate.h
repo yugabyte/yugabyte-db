@@ -138,6 +138,8 @@ class PgApiImpl {
       const ReadHybridTime& read_time, const char* transaction_id,
       std::span<const uint32_t> aborted_subtxn_set);
   void ResetHistoricalReadContext();
+  void SuspendHistoricalReadContext();
+  void ResumeHistoricalReadContext();
   [[nodiscard]] ReadHybridTime GetCatalogReadTime() const;
 
   uint64_t GetSessionID() const { return pg_client_.SessionID(); }
@@ -910,7 +912,16 @@ class PgApiImpl {
       const std::string& stream_id, int64_t *lag_metric);
 
   Result<cdc::UpdateAndPersistLSNResponsePB> UpdateAndPersistLSN(
-      const std::string& stream_id, YbcPgXLogRecPtr restart_lsn, YbcPgXLogRecPtr confirmed_flush);
+      const std::string& stream_id, YbcPgXLogRecPtr restart_lsn, YbcPgXLogRecPtr confirmed_flush,
+      bool table_based);
+
+  // totals: the slot's change event count and traffic sent, absent in a walsender's first report.
+  Result<cdc::ReportCdcTableSlotStatsResponsePB> ReportCdcTableSlotStats(
+      const std::string& stream_id, uint64_t last_sent_time,
+      const std::optional<std::pair<uint64_t, uint64_t>>& totals, uint64_t active_pid,
+      bool walsender_exiting, const std::optional<std::string>& pg_stats);
+
+  Result<uint64_t> GetCdcSafeTime(PgOid db_oid, const std::string& stream_id);
 
   // Drop Replication Slot.
   Status NewDropReplicationSlot(const char *slot_name,
