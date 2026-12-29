@@ -93,6 +93,10 @@ def get_file_category(rel_path: str) -> SourceFileCategory:
 
     >>> get_file_category('src/postgres/src/backend/executor/execScan.c').value
     'postgres'
+    >>> get_file_category('src/odyssey/include/yb_conn_mgr_protocol.h').value
+    'postgres'
+    >>> get_file_category('src/odyssey/sources/backend.c').value
+    'c++'
     >>> get_file_category('managed/src/main/resources/ybc_version.conf').value
     'build_scripts'
     >>> get_file_category('managed/src/main/resources/application.common.conf').value
@@ -123,7 +127,8 @@ def get_file_category(rel_path: str) -> SourceFileCategory:
     if basename == 'CMakeLists.txt' or basename.endswith('.cmake'):
         return SourceFileCategory.CMAKE
 
-    if rel_path.startswith('src/postgres'):
+    # Postgres includes the headers in src/odyssey/include, so they are inputs of its build too.
+    if rel_path.startswith(('src/postgres', 'src/odyssey/include/')):
         return SourceFileCategory.POSTGRES
 
     if rel_path.startswith('src/'):
