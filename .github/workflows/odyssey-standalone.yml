@@ -1,0 +1,61 @@
+name: "odyssey-standalone"
+
+# Builds the pooler in src/yb_conn_mgr/odyssey on its own, against a stock PostgreSQL and the
+# distribution's compiler and OpenSSL. The odyssey_standalone_check target runs the same steps
+# against YugabyteDB's PostgreSQL and toolchain, see yb_add_odyssey_standalone_check() in
+# cmake_modules/YugabyteFunctions.cmake.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'src/yb_conn_mgr/odyssey/**'
+      - 'src/yb_conn_mgr/protocol/**'
+      - '.github/workflows/odyssey-standalone.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  odyssey-standalone:
+    # Not ubuntu-latest: a new compiler or OpenSSL should not fail unrelated PRs.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: src/yb_conn_mgr/odyssey
+    env:
+      # The major version that YugabyteDB's PostgreSQL is based on.
+      PG_MAJOR: 19
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          # Also makes the build fail if it needs anything from the rest of the repository.
+          sparse-checkout: |
+            src/yb_conn_mgr/odyssey
+            src/yb_conn_mgr/protocol
+      - name: Install PostgreSQL
+        # The runner image has postgresql-client-common, which ships this script. Ubuntu's own
+        # repository only has PostgreSQL 16.
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends \
+            libpq-dev libssl-dev "postgresql-server-dev-$PG_MAJOR"
+      - name: Build and run the unit tests
+        run: |
+          scripts/build-standalone.sh --pg-config "/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" \
+            --test
+      - name: Check the startup of the default build
+        run: |
+          build/sources/odyssey --version
+          test/yb_check_standalone_startup.sh default build/sources/odyssey
+      - name: Rebuild with the test host platform
+        run: |
+          scripts/build-standalone.sh --pg-config "/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" \
+            "-DOD_PLATFORM_SOURCES=$PWD/test/yb_test_host_platform.c"
+      - name: Check the startup of the build with the test host platform
+        run: test/yb_check_standalone_startup.sh test-host-platform build/sources/odyssey
