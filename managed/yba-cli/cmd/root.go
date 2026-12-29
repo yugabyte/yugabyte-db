@@ -202,7 +202,9 @@ func initConfig() {
 	} else {
 		// Find home directory.
 		home, err := os.UserHomeDir()
-		util.FatalErr(err)
+		if err != nil {
+			util.FatalErr(err)
+		}
 		homeDir, err := os.Stat(home)
 		if err != nil {
 			util.FatalErr(err)
