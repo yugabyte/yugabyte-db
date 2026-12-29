@@ -17,8 +17,12 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.YsqlQueryExecutor;
+import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.controllers.UniverseControllerRequestBinder;
 import com.yugabyte.yw.forms.AZUpgradeState;
@@ -26,6 +30,7 @@ import com.yugabyte.yw.forms.AZUpgradeStatus;
 import com.yugabyte.yw.forms.AZUpgradeStep;
 import com.yugabyte.yw.forms.CanaryPauseState;
 import com.yugabyte.yw.forms.CanaryUpgradeConfig;
+import com.yugabyte.yw.forms.DatabaseUserFormData;
 import com.yugabyte.yw.forms.FinalizeUpgradeParams;
 import com.yugabyte.yw.forms.GFlagsUpgradeParams;
 import com.yugabyte.yw.forms.RollbackUpgradeParams;
@@ -40,7 +45,9 @@ import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.ScopedRuntimeConfig;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -300,6 +307,111 @@ public class SoftwareUpgradeLocalTest extends LocalProviderUniverseTestBase {
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());
     assertEquals(SoftwareUpgradeState.Ready, universe.getUniverseDetails().softwareUpgradeState);
     assertFalse(universe.getUniverseDetails().isSoftwareRollbackAllowed);
+  }
+
+  @Test
+  public void testCreateDbUserDeletesServerFileRolesOnPG15() throws InterruptedException {
+    useDBVersion(PG_15_DB_VERSION);
+    UniverseDefinitionTaskParams.UserIntent userIntent = getDefaultUserIntent();
+    userIntent.specificGFlags =
+        SpecificGFlags.construct(GFLAGS, Map.of(GFlagsUtil.TMP_DIRECTORY, ""));
+    userIntent.ybSoftwareVersion = PG_15_DB_VERSION;
+    userIntent.enableYSQL = true;
+    userIntent.ysqlPassword = "password&123";
+    Universe universe = createUniverse(userIntent);
+    waitForServerFileRoles(universe, 3);
+    settableRuntimeConfigFactory
+        .forCustomer(customer)
+        .setValue(CustomerConfKeys.cloudEnabled.getKey(), "true");
+    YsqlQueryExecutor ysqlQueryExecutor = app.injector().instanceOf(YsqlQueryExecutor.class);
+    ysqlQueryExecutor.createUser(universe, dbUserForm("db_admin"));
+    waitForServerFileRoles(universe, 0);
+    // The roles are already gone here.
+    ysqlQueryExecutor.createRestrictedUser(universe, dbUserForm("db_restricted"));
+    waitForServerFileRoles(universe, 0);
+    initYSQL(universe);
+    verifyYSQL(universe);
+  }
+
+  @Test
+  public void testPG15SoftwareUpgradeFinalizeDeletesServerFileRoles() throws InterruptedException {
+    useDBVersion(PG_11_DB_VERSION);
+    UniverseDefinitionTaskParams.UserIntent userIntent = getDefaultUserIntent();
+    userIntent.specificGFlags =
+        SpecificGFlags.construct(GFLAGS, Map.of(GFlagsUtil.TMP_DIRECTORY, ""));
+    userIntent.ybSoftwareVersion = PG_11_DB_VERSION;
+    userIntent.enableYSQL = true;
+    userIntent.ysqlPassword = "password&123";
+    Universe universe = createUniverse(userIntent);
+    initYSQL(universe);
+    settableRuntimeConfigFactory
+        .forCustomer(customer)
+        .setValue(CustomerConfKeys.cloudEnabled.getKey(), "true");
+    app.injector().instanceOf(YsqlQueryExecutor.class).createUser(universe, dbUserForm("db_admin"));
+    waitForServerFileRoles(universe, 0);
+    settableRuntimeConfigFactory
+        .forUniverse(universe)
+        .setValue(UniverseConfKeys.useNodesAreSafeToTakeDown.getKey(), "false");
+    SoftwareUpgradeParams params = getBaseUpgradeParams();
+    params.ybSoftwareVersion = PG_15_DB_VERSION;
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.clusters = universe.getUniverseDetails().clusters;
+    TaskInfo taskInfo =
+        waitForTask(
+            upgradeUniverseHandler.upgradeDBVersion(
+                params, customer, Universe.getOrBadRequest(universe.getUniverseUUID())));
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    waitForServerFileRoles(universe, 3);
+    FinalizeUpgradeParams finalizeUpgradeParams = new FinalizeUpgradeParams();
+    finalizeUpgradeParams.setUniverseUUID(universe.getUniverseUUID());
+    finalizeUpgradeParams.clusters = universe.getUniverseDetails().clusters;
+    finalizeUpgradeParams.expectedUniverseVersion = -1;
+    taskInfo =
+        waitForTask(
+            upgradeUniverseHandler.finalizeUpgrade(finalizeUpgradeParams, customer, universe));
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    assertEquals(SoftwareUpgradeState.Ready, universe.getUniverseDetails().softwareUpgradeState);
+    waitForServerFileRoles(universe, 0);
+    verifyYSQL(universe);
+  }
+
+  private DatabaseUserFormData dbUserForm(String username) {
+    DatabaseUserFormData form = new DatabaseUserFormData();
+    form.dbName = "yugabyte";
+    form.username = username;
+    form.password = "Password123!";
+    return form;
+  }
+
+  // Other nodes learn of a catalog change from the next master heartbeat, so poll every node.
+  private void waitForServerFileRoles(Universe universe, int expectedCount) {
+    doWithRetry(
+        Duration.ofSeconds(1),
+        Duration.ofSeconds(30),
+        () -> {
+          for (NodeDetails node : universe.getUniverseDetails().nodeDetailsSet) {
+            ShellResponse response =
+                localNodeUniverseManager.runYsqlCommand(
+                    node,
+                    universe,
+                    "yugabyte",
+                    "SELECT 'roles=' || count(*) FROM pg_roles WHERE rolname IN"
+                        + " ('pg_read_server_files', 'pg_write_server_files',"
+                        + " 'pg_execute_server_program')",
+                    10,
+                    universe
+                        .getUniverseDetails()
+                        .getPrimaryCluster()
+                        .userIntent
+                        .isYSQLAuthEnabled());
+            if (!response.isSuccess()
+                || !response.getMessage().contains("roles=" + expectedCount)) {
+              throw new RuntimeException(node.nodeName + ": " + response.getMessage());
+            }
+          }
+        });
   }
 
   /**
