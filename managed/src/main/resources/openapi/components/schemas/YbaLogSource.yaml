@@ -1,0 +1,15 @@
+title: YbaLogSource
+description: |
+  YbaLogSource
+
+  A log to export: YBA's own, that of yba-ctl or that of the BYOC API proxy. Part of
+  YbaLogsExportSpec.
+type: string
+enum:
+  - YBA
+  - YBA_CTL
+  - BYOC_API_PROXY
+x-enum-varnames:
+  - YBA_LOG_SOURCE_YBA
+  - YBA_LOG_SOURCE_YBA_CTL
+  - YBA_LOG_SOURCE_BYOC_API_PROXY

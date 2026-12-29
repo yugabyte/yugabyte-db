@@ -441,12 +441,6 @@ func InitViper() {
 	// OtelCollector defaults (always set, will be overridden by config file if present).
 	viper.SetDefault("otelCollector.enabled", true)
 	viper.SetDefault("otelCollector.metricsPort", 8890)
-	viper.SetDefault("otelCollector.logExport.enabled", false)
-	viper.SetDefault("otelCollector.logExport.endpoint", "")
-	viper.SetDefault("otelCollector.logExport.username", "")
-	viper.SetDefault("otelCollector.logExport.password", "")
-	viper.SetDefault("otelCollector.logExport.resourceAttributes", map[string]interface{}{})
-	viper.SetDefault("otelCollector.logExport.tags", map[string]interface{}{})
 	// ByocApiProxy defaults (always set, will be overridden by config file if present).
 	viper.SetDefault("byocApiProxy.enabled", false)
 	viper.SetDefault("byocApiProxy.version", "latest")
@@ -483,12 +477,6 @@ func IsPerfAdvisorEnabled() bool {
 // Checks if NodeExporter is enabled in config.
 func IsNodeExporterEnabled() bool {
 	return viper.GetBool("nodeExporter.enabled")
-}
-
-// IsLogExportEnabled is false when the otel-collector service that sends the logs is disabled.
-func IsLogExportEnabled() bool {
-	return viper.GetBool("otelCollector.enabled") &&
-		viper.GetBool("otelCollector.logExport.enabled")
 }
 
 // Checks if the BYOC API Proxy is enabled in config.

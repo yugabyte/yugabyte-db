@@ -35,9 +35,6 @@ public class OtelCollectorConfigFormat {
     private List<Operator> operators;
     private Map<String, String> attributes;
     private Map<String, String> resource;
-
-    /** Without it, the receiver drops what the pipeline refuses. */
-    private RetryConfig retry_on_failure;
   }
 
   @Data
@@ -179,12 +176,6 @@ public class OtelCollectorConfigFormat {
   }
 
   @Data
-  @EqualsAndHashCode(callSuper = true)
-  public static class RemoveOperator extends Operator {
-    private String field;
-  }
-
-  @Data
   public static class OperatorTimestamp {
     private String parse_from;
     private String layout_type;
@@ -301,20 +292,6 @@ public class OtelCollectorConfigFormat {
   public static class QueueConfig {
     private boolean enabled;
     private String storage;
-
-    private String sizer;
-
-    private Long queue_size;
-    private Boolean block_on_overflow;
-    private QueueBatchConfig batch;
-  }
-
-  @Data
-  public static class QueueBatchConfig {
-    private String flush_timeout;
-    private String sizer;
-    private Long min_size;
-    private Long max_size;
   }
 
   @Data
@@ -450,9 +427,6 @@ public class OtelCollectorConfigFormat {
   public static class ClientAuth {
     private String username;
     private String password;
-
-    /** Used instead of password. The collector rereads it when it changes. */
-    private String password_file;
   }
 
   @Data

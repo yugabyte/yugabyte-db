@@ -288,20 +288,6 @@ otelCollector:
    # Prometheus scrapes it to alert when the collector should run but doesn't. Not reachable from
    # other hosts, so it needs no TLS or auth.
    metricsPort: 8890
-   # Sends the logs of YBA, yba-ctl and, where it is enabled, the BYOC API proxy to an OTLP/HTTP
-   # endpoint. Both instances of an HA pair send their own. Needs otelCollector.enabled.
-   logExport:
-      enabled: false
-      # Full URL the logs are posted to, e.g. https://otlp.example.com/v1/logs
-      endpoint: ""
-      # Basic auth
-      username: ""
-      password: ""
-      # OTLP resource attributes of every log, e.g. deployment.environment.name: prod. Keys are
-      # sent in lower case, as are those of tags.
-      resourceAttributes: {}
-      # Datadog tags of every log, e.g. region: us-west-2
-      tags: {}
 
 perfAdvisor:
    enabled: true

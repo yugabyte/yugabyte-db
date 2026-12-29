@@ -12,20 +12,24 @@ import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.aeon.AeonIntegrationService;
 import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator.YbaAeonExport;
-import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator.YbaLogExport;
-import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator.YbaLogFile;
-import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator.YbaLogFormat;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator.YbaLogsExport;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator.YbaPrometheusSource;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.export.YbaLogSource;
+import com.yugabyte.yw.common.export.YbaLogsExportConfig;
 import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.metrics.MetricUrlProvider;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.YbaTelemetryConfig;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
+import com.yugabyte.yw.models.helpers.TelemetryProviderService;
 import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
+import com.yugabyte.yw.models.helpers.exporters.UniverseExporterConfig;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
@@ -39,11 +43,12 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -59,8 +64,8 @@ import org.apache.commons.lang3.StringUtils;
  * Keeps the OpenTelemetry collector that runs next to YBA in line with what YBA exports from its
  * own Prometheus: for each universe registered with an Aeon integration, YBA's own series about the
  * universe and, on K8s, the pod CPU, memory and volume series YBA's Prometheus scrapes from the
- * cluster. The DB nodes' own collectors cannot see either. It also exports the logs of YBA and the
- * services next to it where {@link #LOG_EXPORT_KEY} is on.
+ * cluster. The DB nodes' own collectors cannot see either. It also exports the logs {@link
+ * YbaTelemetryConfig} names.
  *
  * <p>The collector runs as a service of its own (the yba-installer otel-collector service, or the
  * yugaware chart's otel-collector container), and everything it needs is in {@link
@@ -71,17 +76,17 @@ import org.apache.commons.lang3.StringUtils;
  *       reloads when it changes. Absent when there is nothing to export, which stops the collector.
  *   <li>{@code targets/<integration>.json}: what the integration's pipeline federates, one target
  *       per universe and selector, which the collector rereads when it changes.
- *   <li>{@code secrets/<integration>.token}, {@code secrets/prometheus.password} and {@code
- *       secrets/log_export.password}: the integration's ingest key and the basic auth passwords of
- *       Prometheus and the logs endpoint, readable by YBA's user only.
- *   <li>{@code storage}: the collector's own, for how far it read each log file and what it has yet
- *       to send.
+ *   <li>{@code secrets/<integration>.token} and {@code secrets/prometheus.password}: the
+ *       integration's ingest key and Prometheus's basic auth password, readable by YBA's user only.
+ *   <li>{@code secrets/collector.env}: the credentials of the telemetry providers that logs are
+ *       exported to, as the environment variables they are on a DB node. The collector restarts
+ *       when it changes.
+ *   <li>{@code storage}: the collector's own, for how far it read each log file.
  * </ul>
  *
  * <p>The PA sync loop calls {@link #sync} once a tick. Only the HA leader exports metrics: a
- * standby's Prometheus holds the same universes' series. Both export their own logs, with or
- * without a customer. Log export is static config because a standby's runtime config is the
- * leader's.
+ * standby's Prometheus holds the same universes' series. Both export their own logs: a standby gets
+ * the config with the leader's database.
  *
  * <p>The collector serves its own metrics on loopback ({@link #METRICS_PORT_KEY}), which YBA's
  * Prometheus scrapes as the {@code yba-otel-collector} job, so an alert can tell when it is
@@ -93,7 +98,7 @@ public class YbaOtelCollectorSync {
 
   public static final String CONFIG_DIR_KEY = "yb.yba_otel_collector.config_dir";
   public static final String METRICS_PORT_KEY = "yb.yba_otel_collector.metrics_port";
-  public static final String LOG_EXPORT_KEY = "yb.yba_otel_collector.log_export";
+  public static final String LOG_FILES_KEY = "yb.yba_otel_collector.log_files";
 
   static final String CONFIG_FILE = "config.yml";
   static final String TARGETS_DIR = "targets";
@@ -101,14 +106,8 @@ public class YbaOtelCollectorSync {
   static final String TOKEN_SUFFIX = ".token";
   static final String TARGETS_SUFFIX = ".json";
   static final String PROMETHEUS_PASSWORD_FILE = "prometheus.password";
-  static final String LOG_EXPORT_PASSWORD_FILE = "log_export.password";
+  static final String ENV_FILE = "collector.env";
   static final String STORAGE_DIR = "storage";
-
-  /** Matches the service name of managed YBAs' logs in Datadog. */
-  static final String YBA_SERVICE = "yugaware";
-
-  /** Written by EXPORT_FILE in logback.xml. */
-  static final String YBA_LOG_FILES = "yba-export.json*";
 
   /** YBA's own series about the universe. xCluster's per-table status is not needed in Aeon. */
   static final String YBA_SERIES =
@@ -130,6 +129,7 @@ public class YbaOtelCollectorSync {
   private final AeonIntegrationService aeonIntegrationService;
   private final AeonMetricsExport aeonMetricsExport;
   private final MetricService metricService;
+  private final TelemetryProviderService telemetryProviderService;
 
   @Inject
   public YbaOtelCollectorSync(
@@ -139,7 +139,8 @@ public class YbaOtelCollectorSync {
       OtelCollectorConfigGenerator configGenerator,
       AeonIntegrationService aeonIntegrationService,
       AeonMetricsExport aeonMetricsExport,
-      MetricService metricService) {
+      MetricService metricService,
+      TelemetryProviderService telemetryProviderService) {
     this.config = config;
     this.confGetter = confGetter;
     this.metricUrlProvider = metricUrlProvider;
@@ -147,6 +148,7 @@ public class YbaOtelCollectorSync {
     this.aeonIntegrationService = aeonIntegrationService;
     this.aeonMetricsExport = aeonMetricsExport;
     this.metricService = metricService;
+    this.telemetryProviderService = telemetryProviderService;
   }
 
   /**
@@ -158,18 +160,13 @@ public class YbaOtelCollectorSync {
     String dir = config.getString(CONFIG_DIR_KEY);
     Map<AeonIntegration, List<Universe>> exports =
         StringUtils.isBlank(dir) || isFollower ? Map.of() : exports();
-    Config logExport = config.getConfig(LOG_EXPORT_KEY);
-    boolean exportLogs = StringUtils.isNotBlank(dir) && logExport.getBoolean("enabled");
-    if (exportLogs && StringUtils.isBlank(logExport.getString("endpoint"))) {
-      log.error("{} is enabled without an endpoint; not exporting logs", LOG_EXPORT_KEY);
-      exportLogs = false;
-    }
-    reportExpected(exports, exportLogs);
+    YbaLogsExport logsExport = StringUtils.isBlank(dir) ? null : logsExport(Paths.get(dir));
+    reportExpected(exports, logsExport != null);
     if (StringUtils.isBlank(dir)) {
       return;
     }
     try {
-      write(Paths.get(dir), exports, exportLogs ? logExport : null);
+      write(Paths.get(dir), exports, logsExport);
     } catch (IOException e) {
       throw new UncheckedIOException("Failed to write the YBA collector config in " + dir, e);
     }
@@ -217,12 +214,12 @@ public class YbaOtelCollectorSync {
   }
 
   private void write(
-      Path dir, Map<AeonIntegration, List<Universe>> exports, @Nullable Config logExport)
+      Path dir, Map<AeonIntegration, List<Universe>> exports, @Nullable YbaLogsExport logsExport)
       throws IOException {
     Path configFile = dir.resolve(CONFIG_FILE);
     Path targetsDir = dir.resolve(TARGETS_DIR);
     Path secretsDir = dir.resolve(SECRETS_DIR);
-    if (exports.isEmpty() && logExport == null) {
+    if (exports.isEmpty() && logsExport == null) {
       // Stops the collector. Keeps its storage: without the read positions, turning log export back
       // on would send old logs again.
       if (Files.deleteIfExists(configFile)) {
@@ -259,57 +256,67 @@ public class YbaOtelCollectorSync {
       targetFiles.add(targetsFile.getFileName().toString());
       pipelines.add(new YbaAeonExport(integration, targetsFile.toString(), tokenFile.toString()));
     }
-    YbaLogExport logs = null;
-    if (logExport != null) {
-      Path password = secretsDir.resolve(LOG_EXPORT_PASSWORD_FILE);
-      writeIfChanged(password, logExport.getString("password"), true);
-      secretFiles.add(LOG_EXPORT_PASSWORD_FILE);
-      logs = logExport(logExport, password, dir.resolve(STORAGE_DIR));
+    if (logsExport != null) {
+      writeIfChanged(
+          secretsDir.resolve(ENV_FILE), env(logsExport.additionalTagsByProvider().keySet()), true);
+      secretFiles.add(ENV_FILE);
     }
     if (writeIfChanged(
         configFile,
         configGenerator.generateYbaCollectorConfig(
-            source, config.getInt(METRICS_PORT_KEY), pipelines, logs),
+            source, config.getInt(METRICS_PORT_KEY), pipelines, logsExport),
         false)) {
       log.info(
           "Wrote {} to export YBA's series to Aeon integrations {} and the logs of {}",
           configFile,
           exports.keySet().stream().map(AeonIntegration::getUuid).toList(),
-          logs == null ? List.of() : logs.files().stream().map(YbaLogFile::service).toList());
+          logsExport == null ? List.of() : logsExport.files().keySet());
     }
     removeAllBut(targetsDir, targetFiles);
     removeAllBut(secretsDir, secretFiles);
   }
 
-  private YbaLogExport logExport(Config logExport, Path passwordFile, Path storageDir) {
-    List<YbaLogFile> files = new ArrayList<>();
-    files.add(
-        new YbaLogFile(
-            YBA_SERVICE,
-            Paths.get(config.getString("log.override.path"), YBA_LOG_FILES).toString(),
-            YbaLogFormat.JSON));
-    for (Config file : logExport.getConfigList("files")) {
-      files.add(
-          new YbaLogFile(
-              file.getString("service"),
-              file.getString("path"),
-              YbaLogFormat.valueOf(file.getString("format").toUpperCase(Locale.ROOT))));
-    }
-    return new YbaLogExport(
-        logExport.getString("endpoint"),
-        logExport.getString("username"),
-        passwordFile.toString(),
-        storageDir.toString(),
-        strings(logExport.getConfig("resource_attributes")),
-        strings(logExport.getConfig("tags")),
-        files);
+  /** The path of the source's log, if the collector can read it. */
+  public Optional<String> logFile(YbaLogSource source) {
+    return Optional.of(config.getString(LOG_FILES_KEY + "." + source))
+        .filter(StringUtils::isNotBlank);
   }
 
-  /** Unwraps the root because keys may contain dots. Sorted, so the config file is stable. */
-  private static Map<String, String> strings(Config settings) {
-    Map<String, String> strings = new TreeMap<>();
-    settings.root().unwrapped().forEach((key, value) -> strings.put(key, String.valueOf(value)));
-    return strings;
+  /** Null when there is nothing to export. */
+  @Nullable
+  private YbaLogsExport logsExport(Path dir) {
+    YbaLogsExportConfig logs = YbaTelemetryConfig.get().getLogsExportConfig();
+    if (logs == null) {
+      return null;
+    }
+    Map<YbaLogSource, String> files = new EnumMap<>(YbaLogSource.class);
+    for (YbaLogSource source : logs.getSources()) {
+      logFile(source).ifPresent(path -> files.put(source, path));
+    }
+    Map<TelemetryProvider, Map<String, String>> tagsByProvider = new LinkedHashMap<>();
+    for (UniverseExporterConfig exporter : logs.getExporters()) {
+      // Deleting a customer deletes its providers.
+      TelemetryProvider provider = telemetryProviderService.get(exporter.getExporterUuid());
+      if (provider != null) {
+        tagsByProvider.put(provider, exporter.getAdditionalTags());
+      }
+    }
+    return files.isEmpty() || tagsByProvider.isEmpty()
+        ? null
+        : new YbaLogsExport(
+            files, tagsByProvider, dir.resolve(STORAGE_DIR).toString(), Util.getHostname());
+  }
+
+  /** A shell script, which run_otel_collector.sh sources. */
+  private static String env(Set<TelemetryProvider> providers) {
+    StringBuilder env = new StringBuilder();
+    for (TelemetryProvider provider : providers) {
+      OtelCollectorConfigGenerator.getCredentialEnv(provider)
+          .forEach(
+              (name, value) ->
+                  env.append(name).append("='").append(value.replace("'", "'\\''")).append("'\n"));
+    }
+    return env.toString();
   }
 
   /** YBA's Prometheus, and the file its basic auth password is written to if it takes one. */

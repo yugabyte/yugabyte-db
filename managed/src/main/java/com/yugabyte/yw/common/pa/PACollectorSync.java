@@ -208,6 +208,9 @@ public class PACollectorSync {
    * thread or a scheduler thread with a shallow queue.
    */
   private void initializeInternal(List<Customer> customers, Duration lockWait) {
+    if (customers.isEmpty()) {
+      return;
+    }
     boolean acquired = false;
     try {
       acquired = syncLock.tryLock(lockWait.toMillis(), TimeUnit.MILLISECONDS);
@@ -221,35 +224,13 @@ public class PACollectorSync {
       return;
     }
     try {
-      // Uses isLocalLeader() (not the switchover-aware HighAvailabilityConfig.isFollower())
-      // so the post-promotion initialize() call from PlatformReplicationManager, which still
-      // runs while isSwitchOverInProgress=true, sees the newly-promoted instance as a leader
-      // and takes the leader path.
-      boolean isFollower = HighAvailabilityConfig.get().map(c -> !c.isLocalLeader()).orElse(false);
-      if (!customers.isEmpty()) {
-        syncCustomers(customers, isFollower);
-      }
-      syncYbaOtelCollector(isFollower);
+      syncCustomers(customers);
     } finally {
       syncLock.unlock();
     }
   }
 
-  /**
-   * After the customers' integrations are up to date, so a key minted this tick reaches the
-   * collector next to YBA in the same tick. Where an old key is revoked in this tick too, the
-   * exporter's retries cover the seconds until the new one is written. Runs without customers too,
-   * to export logs.
-   */
-  private void syncYbaOtelCollector(boolean isFollower) {
-    try {
-      ybaOtelCollectorSync.sync(isFollower);
-    } catch (Exception e) {
-      log.error("Failed to update the collector that exports YBA's own series and logs", e);
-    }
-  }
-
-  private void syncCustomers(List<Customer> customers, boolean isFollower) {
+  private void syncCustomers(List<Customer> customers) {
     String embeddedPaUrl = configFactory.staticApplicationConf().getString("yb.pa.url");
     String embeddedPaToken = configFactory.staticApplicationConf().getString("yb.pa.api_token");
     String platformUrl = configFactory.staticApplicationConf().getString("yb.platform.url");
@@ -276,6 +257,11 @@ public class PACollectorSync {
         configFactory
             .staticApplicationConf()
             .getString(GlobalConfKeys.metricsAuthPassword.getKey());
+    // Uses isLocalLeader() (not the switchover-aware HighAvailabilityConfig.isFollower())
+    // so the post-promotion initialize() call from PlatformReplicationManager, which still
+    // runs while isSwitchOverInProgress=true, sees the newly-promoted instance as a leader
+    // and takes the leader path.
+    boolean isFollower = HighAvailabilityConfig.get().map(c -> !c.isLocalLeader()).orElse(false);
     boolean advancedMetrics = confGetter.getGlobalConf(GlobalConfKeys.paAdvancedMetricsEnabled);
     // Cleared up front, so a flag change during this pass isn't lost; set again if a universe was
     // busy.
@@ -414,6 +400,14 @@ public class PACollectorSync {
         metricService.setFailureStatusMetric(
             buildMetricTemplate(PlatformMetrics.PA_EMBEDDED_COLLECTOR_INIT_STATUS, customer));
       }
+    }
+    // After the customers' integrations are up to date, so a key minted this tick reaches the
+    // collector next to YBA in the same tick. Where an old key is revoked in this tick too, the
+    // exporter's retries cover the seconds until the new one is written.
+    try {
+      ybaOtelCollectorSync.sync(isFollower);
+    } catch (Exception e) {
+      log.error("Failed to update the collector that exports YBA's own series", e);
     }
   }
 

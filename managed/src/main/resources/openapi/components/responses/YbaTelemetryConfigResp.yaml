@@ -1,0 +1,5 @@
+description: YBA telemetry config
+content:
+  application/json:
+    schema:
+      $ref: "../schemas/YbaTelemetryConfig.yaml"
