@@ -28,10 +28,13 @@
 				(tv_stop.tv_usec - tv_start.tv_usec) / 1000); \
 	} while (0);
 #else // YB_SUPPORT_FOUND
-/* YB: OdUnit runner, runs each test as a gtest test in a forked child */
+/*
+ * YB: OdUnit runner, runs each test in a forked child. The implementation is
+ * yb_od_unit_plain.c, or what the CMake variable OD_TEST_REPORTER_SOURCES names.
+ */
 extern void yb_od_unit_init(int argc, char *argv[]);
 extern void yb_od_unit_suite(const char *suite);
-/* Tests between disable and enable are registered as DISABLED_<name>. */
+/* Tests between disable and enable are reported as disabled and not run. */
 extern void yb_od_unit_disable(void);
 extern void yb_od_unit_enable(void);
 extern void yb_od_unit_run(const char *function, void (*test_function)(void));

@@ -966,7 +966,14 @@ macro(yb_setup_odyssey)
         "-Wno-error=extra-semi -Wno-error=gnu-statement-expression-from-macro-expansion")
   endif()
 
-  set(OD_BUILD_TESTS ON)
+  set(OD_BUILD_TESTS ${YB_BUILD_TESTS})
+  # With gtest, run-test.sh can list, run and report each test on its own.
+  set(OD_TEST_REPORTER_SOURCES "${YB_SRC_ROOT}/src/yb_conn_mgr/odyssey/test/yb_od_unit.cc")
+  set(OD_TEST_REPORTER_LIBRARIES "gtest")
+  # Test workers only receive the tests-* directories.
+  set(OD_TEST_OUTPUT_DIR "${YB_BUILD_ROOT}/tests-odyssey")
+  set(OD_TEST_COMMAND "${BUILD_SUPPORT_DIR}/run-test.sh")
+  set(OD_TEST_DEPENDENCIES "run-with-timeout")
 
   set(OD_EXTRA_EXE_LINKER_FLAGS "-L${YB_BUILD_ROOT}/lib")
 
@@ -1013,6 +1020,8 @@ function(yb_add_odyssey_standalone_check)
     COMMAND "${odyssey_dir}/scripts/build-standalone.sh"
             --pg-config "${YB_BUILD_ROOT}/postgres/bin/pg_config"
             --build-dir "${build_dir}"
+            # Safe next to other test runs on this machine: the enabled tests bind no fixed port.
+            --test
             ${cmake_args}
     # Fails if a shared library such as libpq is not found at run time.
     COMMAND "${build_dir}/sources/odyssey" --version

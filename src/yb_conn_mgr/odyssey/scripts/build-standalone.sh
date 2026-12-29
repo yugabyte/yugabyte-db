@@ -31,6 +31,8 @@ Options:
     CMAKE_BUILD_TYPE. Default: release.
   -j <n>
     Number of parallel compile jobs. Default: the number of CPUs.
+  --test
+    Also build the unit tests and the stress tool, and run the unit tests.
   -D<variable>=<value>
     Passed to cmake. See the top of $odyssey_dir/CMakeLists.txt for the variables.
   -h, --help
@@ -43,6 +45,7 @@ build_dir=$odyssey_dir/build
 build_type=release
 jobs=$( getconf _NPROCESSORS_ONLN )
 cmake_args=( -S "$odyssey_dir" )
+run_tests=false
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -58,6 +61,9 @@ while [[ $# -gt 0 ]]; do
         -j) jobs=$2 ;;
       esac
       shift
+    ;;
+    --test)
+      run_tests=true
     ;;
     -D?*)
       cmake_args+=( "$1" )
@@ -86,7 +92,18 @@ cmake_args+=(
   "-DYB_OD_PG_CONFIG=$pg_config_path"
   "-DCMAKE_BUILD_TYPE=$build_type"
 )
+target=odyssey
+if [[ $run_tests == "true" ]]; then
+  cmake_args+=( -DOD_BUILD_TESTS=ON )
+  target=all
+fi
 cmake "${cmake_args[@]}"
-cmake --build "$build_dir" --target odyssey -j "$jobs"
+cmake --build "$build_dir" --target "$target" -j "$jobs"
 
 echo "Built $build_dir/sources/odyssey against $( "$pg_config_path" --version )"
+
+if [[ $run_tests == "true" ]]; then
+  # Not ctest --test-dir, which needs CMake 3.20.
+  cd "$build_dir"
+  ctest --output-on-failure
+fi
