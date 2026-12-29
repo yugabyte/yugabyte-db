@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import time
 import requests
@@ -159,6 +160,10 @@ OCI_WORK_REQUEST_TERMINAL_STATES = ("SUCCEEDED", "FAILED", "CANCELED")
 NODE_TAG_KEYS = ("universe-uuid", "node-uuid")
 # VPUs/GB OCI gives a boot volume when none is set, as on a replacement.
 OCI_DEFAULT_BOOT_VOLUME_VPUS_PER_GB = 10
+
+# Nodes started together join their reservation one at a time, about 95 seconds apart, so the last
+# one waits for the rest. Kept below yb.devops.command_timeout.
+CAPACITY_RESERVATION_JOIN_TIMEOUT_SECONDS = 2 * 60 * 60
 
 AARCH64_ARCHITECTURES = ("aarch64", "arm64")
 
@@ -1044,6 +1049,19 @@ class OciCloudAdmin:
             return None
         return capacity_reservation_id
 
+    def _update_instance_joining_reservation(self, instance_id, details):
+        """OCI answers 409 while another instance is joining or leaving the reservation."""
+        deadline = time.time() + CAPACITY_RESERVATION_JOIN_TIMEOUT_SECONDS
+        while True:
+            try:
+                return self.compute_client.update_instance(instance_id, details)
+            except oci.exceptions.ServiceError as e:
+                if e.status != 409 or time.time() >= deadline:
+                    raise
+                logging.info("[app] Capacity reservation {} or instance {} is busy, retrying: "
+                             "{}".format(details.capacity_reservation_id, instance_id, e.message))
+            time.sleep(random.uniform(5, 15))
+
     def set_capacity_reservation(self, instance_id, capacity_reservation_id):
         instance = self.get_instance(instance_id)
         if getattr(instance, "capacity_reservation_id", None) == capacity_reservation_id:
@@ -1057,7 +1075,7 @@ class OciCloudAdmin:
                     instance_id, instance.lifecycle_state))
         logging.info("[app] Moving instance {} into capacity reservation {}".format(
             instance_id, capacity_reservation_id))
-        self.compute_client.update_instance(
+        self._update_instance_joining_reservation(
             instance_id, UpdateInstanceDetails(capacity_reservation_id=capacity_reservation_id))
         # update_instance returns while the instance is still UPDATING.
         return self._wait_for_instance_state(
@@ -1100,7 +1118,10 @@ class OciCloudAdmin:
             shape_config=shape_config,
             capacity_reservation_id=capacity_reservation_id
         )
-        self.compute_client.update_instance(instance_id, update_details)
+        if capacity_reservation_id:
+            self._update_instance_joining_reservation(instance_id, update_details)
+        else:
+            self.compute_client.update_instance(instance_id, update_details)
 
         def shape_ready(instance):
             if instance.shape != new_shape:

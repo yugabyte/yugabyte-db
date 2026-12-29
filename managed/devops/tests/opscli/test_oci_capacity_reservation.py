@@ -10,9 +10,10 @@
 
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock, call, patch
 
 from oci.core.models import LaunchInstanceDetails
+from oci.exceptions import ServiceError
 
 from ybops.cloud.oci.cloud import OciCloud
 from ybops.cloud.oci.method import (
@@ -46,6 +47,10 @@ def new_admin():
 def instance(lifecycle_state, capacity_reservation_id=None):
     return SimpleNamespace(id=INSTANCE_ID, lifecycle_state=lifecycle_state,
                            capacity_reservation_id=capacity_reservation_id)
+
+
+def service_error(status):
+    return ServiceError(status=status, code="Conflict", headers={}, message="busy")
 
 
 def added_flags(method_cls):
@@ -146,6 +151,40 @@ class TestStartIntoCapacityReservation(TestCase):
             [c for c in self.admin.mock_calls
              if c[0] in ("set_capacity_reservation", "start_instance")])
 
+    @patch("ybops.cloud.oci.utils.time.sleep")
+    def test_set_capacity_reservation_waits_for_other_instances_to_join(self, sleep):
+        admin = new_admin()
+        admin._compute_client.update_instance.side_effect = [
+            service_error(409), service_error(409), MagicMock()]
+
+        admin.set_capacity_reservation(INSTANCE_ID, RESERVATION_ID)
+
+        self.assertEqual(3, admin._compute_client.update_instance.call_count)
+        self.assertEqual(2, sleep.call_count)
+        admin._wait_for_instance_state.assert_called_once()
+
+    @patch("ybops.cloud.oci.utils.CAPACITY_RESERVATION_JOIN_TIMEOUT_SECONDS", 0)
+    @patch("ybops.cloud.oci.utils.time.sleep")
+    def test_set_capacity_reservation_gives_up_at_timeout(self, sleep):
+        admin = new_admin()
+        admin._compute_client.update_instance.side_effect = service_error(409)
+
+        with self.assertRaises(ServiceError):
+            admin.set_capacity_reservation(INSTANCE_ID, RESERVATION_ID)
+
+        sleep.assert_not_called()
+
+    @patch("ybops.cloud.oci.utils.time.sleep")
+    def test_set_capacity_reservation_does_not_retry_other_errors(self, sleep):
+        admin = new_admin()
+        admin._compute_client.update_instance.side_effect = service_error(404)
+
+        with self.assertRaises(ServiceError):
+            admin.set_capacity_reservation(INSTANCE_ID, RESERVATION_ID)
+
+        admin._compute_client.update_instance.assert_called_once()
+        sleep.assert_not_called()
+
     def test_set_capacity_reservation_refuses_running_instance(self):
         admin = new_admin()
         admin._compute_client.get_instance.return_value.data = instance(OCI_INSTANCE_RUNNING)
@@ -222,6 +261,17 @@ class TestResizeIntoCapacityReservation(TestCase):
         self.assertEqual(INSTANCE_ID, instance_id)
         self.assertEqual("VM.Standard2.8", details.shape)
         self.assertEqual(RESERVATION_ID, details.capacity_reservation_id)
+
+    @patch("ybops.cloud.oci.utils.time.sleep")
+    def test_resize_waits_for_other_instances_to_join(self, sleep):
+        admin = new_admin()
+        admin._compute_client.update_instance.side_effect = [service_error(409), MagicMock()]
+
+        admin.change_instance_type(
+            INSTANCE_ID, "VM.Standard2.8", capacity_reservation_id=RESERVATION_ID)
+
+        self.assertEqual(2, admin._compute_client.update_instance.call_count)
+        sleep.assert_called_once()
 
     def test_resize_leaves_instance_in_another_reservation(self):
         admin = new_admin()
