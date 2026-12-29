@@ -120,14 +120,75 @@ public class NodeMemoryAvailableAlertQueryTest extends FakeDBApplication {
     assertQueryResult(leaderQuery, series, Map.of());
   }
 
+  @Test
+  public void testNodeMustStayBelowThresholdForTwoMinutes() throws Exception {
+    assumePromtool();
+    // n1 has been at 4% since 13m, n2 dropped to 4% only at 15m: at 15m only n1 counts.
+    Map<String, String> series = new LinkedHashMap<>();
+    addNode(series, "n1", "50x12 4x7");
+    addNode(series, "n2", "50x14 4x5");
+    assertQueryResult(
+        affectedNodesQuery(),
+        series,
+        Map.of("{node_name=\"n1\",universe_uuid=\"" + uuid() + "\"}", 4));
+    series.clear();
+    addNode(series, "n1", "50x14 4x5");
+    assertQueryResult(query(Severity.SEVERE), series, Map.of());
+  }
+
+  @Test
+  public void testNodeCrossingThresholdDoesNotChangeAffectedNodes() throws Exception {
+    assumePromtool();
+    // n1 stays at 5% while n2 moves between 6% and 8% every minute. The affected node list, a
+    // label of the alert, must stay n1 so that the alert keeps its identity.
+    Map<String, String> series = new LinkedHashMap<>();
+    addNode(series, "n1", "5x20");
+    StringBuilder oscillating = new StringBuilder();
+    for (int i = 0; i <= 20; i++) {
+      oscillating.append(i % 2 == 0 ? 6 : 8).append(' ');
+    }
+    addNode(series, "n2", oscillating.toString().trim());
+    for (String evalTime : List.of("14m", "15m")) {
+      assertQueryResult(
+          affectedNodesQuery(),
+          series,
+          Map.of("{node_name=\"n1\",universe_uuid=\"" + uuid() + "\"}", 5),
+          evalTime);
+      assertQueryResult(
+          query(Severity.SEVERE),
+          series,
+          Map.of("{universe_uuid=\"" + uuid() + "\"}", 5),
+          evalTime);
+    }
+  }
+
   private String query(Severity severity) {
     return description.getQueryWithThreshold(configuration, definition, severity, confGetter);
   }
 
-  // Renders the SEVERE rule the way SwamperHelper.writeAlertDefinition does and returns the
-  // master leader query from its summary.
-  @SuppressWarnings("unchecked")
   private String masterLeaderQuery() throws IOException {
+    @SuppressWarnings("unchecked")
+    String summary = ((Map<String, String>) severeRule().get("annotations")).get("summary");
+    return queryAfter("Master leader among affected nodes: ", summary);
+  }
+
+  private String affectedNodesQuery() throws IOException {
+    @SuppressWarnings("unchecked")
+    String label = ((Map<String, String>) severeRule().get("labels")).get("affected_node_names");
+    return queryAfter("", label);
+  }
+
+  private static String queryAfter(String prefix, String text) {
+    Matcher matcher =
+        Pattern.compile(Pattern.quote(prefix) + ".*?query \"(.*?)\" }}", Pattern.DOTALL)
+            .matcher(text);
+    assertTrue(text, matcher.find());
+    return matcher.group(1);
+  }
+
+  // Renders the SEVERE rule the way SwamperHelper.writeAlertDefinition does.
+  @SuppressWarnings("unchecked")
+  private Map<String, Object> severeRule() throws IOException {
     AlertRuleTemplateSubstitutor substitutor =
         new AlertRuleTemplateSubstitutor(
             confGetter, description, configuration, definition, Severity.SEVERE, null);
@@ -135,13 +196,7 @@ public class NodeMemoryAvailableAlertQueryTest extends FakeDBApplication {
     file += substitutor.replace(resource("alert/alert_definition_rule.yml"));
     Map<String, Object> doc = new Yaml().load(file);
     Map<String, Object> group = ((List<Map<String, Object>>) doc.get("groups")).get(0);
-    Map<String, Object> rule = ((List<Map<String, Object>>) group.get("rules")).get(0);
-    String summary = ((Map<String, String>) rule.get("annotations")).get("summary");
-    Matcher matcher =
-        Pattern.compile("Master leader among affected nodes: .*?query \"(.*?)\" }}", Pattern.DOTALL)
-            .matcher(summary);
-    assertTrue(summary, matcher.find());
-    return matcher.group(1);
+    return ((List<Map<String, Object>>) group.get("rules")).get(0);
   }
 
   private String resource(String path) throws IOException {
@@ -164,10 +219,23 @@ public class NodeMemoryAvailableAlertQueryTest extends FakeDBApplication {
 
   // Node exporter series carry saved_name, which the query must aggregate away.
   private void addNode(Map<String, String> series, String node, int availablePercent) {
+    addNode(series, node, availablePercent + "x20");
+  }
+
+  // availablePercents is in promtool's series notation, in percent of MemTotal: "50x12 4x7".
+  private void addNode(Map<String, String> series, String node, String availablePercents) {
     series.put(nodeMemorySeries("node_memory_MemTotal_bytes", node), TOTAL_BYTES + "x20");
+    StringBuilder available = new StringBuilder();
+    for (String token : availablePercents.split(" ")) {
+      String[] parts = token.split("x");
+      available.append(TOTAL_BYTES * Long.parseLong(parts[0]) / 100);
+      if (parts.length > 1) {
+        available.append('x').append(parts[1]);
+      }
+      available.append(' ');
+    }
     series.put(
-        nodeMemorySeries("node_memory_MemAvailable_bytes", node),
-        (TOTAL_BYTES * availablePercent / 100) + "x20");
+        nodeMemorySeries("node_memory_MemAvailable_bytes", node), available.toString().trim());
   }
 
   private String nodeMemorySeries(String metric, String node) {
@@ -185,14 +253,20 @@ public class NodeMemoryAvailableAlertQueryTest extends FakeDBApplication {
     return "yb_node_is_master_leader{universe_uuid=\"" + uuid() + "\",node_name=\"" + node + "\"}";
   }
 
-  // Checks the result of expr at 15m with promtool against the expected labels and values.
   private void assertQueryResult(
       String expr, Map<String, String> series, Map<String, Integer> expected) throws Exception {
+    assertQueryResult(expr, series, expected, "15m");
+  }
+
+  // Checks the result of expr at evalTime with promtool against the expected labels and values.
+  private void assertQueryResult(
+      String expr, Map<String, String> series, Map<String, Integer> expected, String evalTime)
+      throws Exception {
     ObjectNode test = Json.newObject().put("interval", "1m");
     ArrayNode input = test.putArray("input_series");
     series.forEach((name, values) -> input.addObject().put("series", name).put("values", values));
     ObjectNode exprTest = test.putArray("promql_expr_test").addObject();
-    exprTest.put("expr", expr).put("eval_time", "15m");
+    exprTest.put("expr", expr).put("eval_time", evalTime);
     ArrayNode samples = exprTest.putArray("exp_samples");
     expected.forEach(
         (labels, value) -> samples.addObject().put("labels", labels).put("value", value));

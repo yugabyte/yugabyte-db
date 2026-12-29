@@ -16,7 +16,7 @@ select
   '{"WARNING":{"condition":"LESS_THAN","threshold":15.0},"SEVERE":{"condition":"LESS_THAN","threshold":7.0}}',
   'PERCENT',
   'NODE_MEMORY_AVAILABLE_LOW',
-  120,
+  0,
   true,
   true
 from customer;

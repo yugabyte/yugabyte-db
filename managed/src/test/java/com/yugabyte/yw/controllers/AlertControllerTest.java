@@ -266,8 +266,8 @@ public class AlertControllerTest extends FakeDBApplication {
                   + "\nTop lagging tables: db1.table1,db1.table2")
           .put(
               NODE_MEMORY_AVAILABLE_LOW,
-              "Available memory on DB node(s) of universe 'Test Universe' is below 7%."
-                  + " Lowest value is 6%."
+              "Available memory on DB node(s) of universe 'Test Universe' has stayed below 7%"
+                  + " for 2 minutes, peaking at 6% on the lowest node."
                   + "\nAffected nodes: node1 node2 node3"
                   + "\nMaster leader among affected nodes: node1")
           .put(

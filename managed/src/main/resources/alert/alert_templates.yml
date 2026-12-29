@@ -1112,11 +1112,13 @@ templates:
     description: Available memory on a DB node stays below threshold, so the kernel OOM killer
       or earlyoom may soon kill DB processes
     queryTemplate: min by (universe_uuid) (max by (universe_uuid, node_name)
-      (node_memory_MemAvailable_bytes{universe_uuid="__universeUuid__"})
+      (max_over_time(node_memory_MemAvailable_bytes{universe_uuid="__universeUuid__"}[2m]))
       / max by (universe_uuid, node_name)
       (node_memory_MemTotal_bytes{universe_uuid="__universeUuid__"}) * 100) {{ query_condition }} {{ query_threshold }}
     createForNewCustomer: true
-    defaultDurationSec: 120
+    # The query's 2-minute max_over_time stands in for a pending duration. Prometheus keys
+    # alerts by their labels, so with a duration, a change in affected_node_names would start a
+    # new alert and reset the timer.
     # SEVERE stays above earlyoom's default kill threshold of 5% available memory.
     defaultThresholdMap:
       WARNING:
@@ -1131,31 +1133,33 @@ templates:
     labels:
       affected_node_names: >-
         {{ range $index, $element := query "(max by (universe_uuid, node_name)
-        (node_memory_MemAvailable_bytes{universe_uuid='{{ $labels.universe_uuid }}'})
+        (max_over_time(node_memory_MemAvailable_bytes{universe_uuid='{{ $labels.universe_uuid }}'}[2m]))
         / max by (universe_uuid, node_name)
         (node_memory_MemTotal_bytes{universe_uuid='{{ $labels.universe_uuid }}'}) * 100)
         {{ query_condition }} {{ query_threshold }}" }}{{if $index}},{{end}}{{
         $element.Labels.node_name }}{{ end }}
-    # The master leader line is in the summary, not in a label: labels are the alert identity,
-    # and a leader change would restart the pending duration. Keep customMessage in sync with
-    # the summary; it replaces only the master leader query with a sample node.
+    # The master leader line is in the summary, not in a label, so a leader change doesn't start
+    # a new alert. Keep customMessage in sync with the summary; it replaces only the master
+    # leader query with a sample node.
     testAlertSettings:
       customMessage: >-
-        Available memory on DB node(s) of universe '{{ $labels.source_name }}' is below
-        {{ $labels.threshold }}%. Lowest value is {{ $value | printf "%.1f" }}%.
+        Available memory on DB node(s) of universe '{{ $labels.source_name }}' has stayed
+        below {{ $labels.threshold }}% for 2 minutes, peaking at {{ $value | printf "%.1f" }}% on the
+        lowest node.
 
         Affected nodes: {{ $labels.affected_node_names }}
 
         Master leader among affected nodes: node1
     annotations:
       summary: >-
-        Available memory on DB node(s) of universe '{{ $labels.source_name }}' is below
-        {{ $labels.threshold }}%. Lowest value is {{ $value | printf "%.1f" }}%.
+        Available memory on DB node(s) of universe '{{ $labels.source_name }}' has stayed
+        below {{ $labels.threshold }}% for 2 minutes, peaking at {{ $value | printf "%.1f" }}% on the
+        lowest node.
 
         Affected nodes: {{ $labels.affected_node_names }}
 
         Master leader among affected nodes: {{ range $index, $element := query "(max by (universe_uuid, node_name)
-        (node_memory_MemAvailable_bytes{universe_uuid='{{ $labels.universe_uuid }}'})
+        (max_over_time(node_memory_MemAvailable_bytes{universe_uuid='{{ $labels.universe_uuid }}'}[2m]))
         / max by (universe_uuid, node_name)
         (node_memory_MemTotal_bytes{universe_uuid='{{ $labels.universe_uuid }}'}) * 100)
         {{ query_condition }} {{ query_threshold }}

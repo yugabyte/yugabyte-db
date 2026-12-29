@@ -50,7 +50,7 @@ public class V494__Node_Memory_Available_Low_AlertTest extends FakeDBApplication
     assertEquals(1, configurations.size());
     AlertConfiguration configuration = configurations.get(0);
     assertTrue(configuration.isActive());
-    assertEquals(Integer.valueOf(120), configuration.getDurationSec());
+    assertEquals(Integer.valueOf(0), configuration.getDurationSec());
     assertEquals(Unit.PERCENT, configuration.getThresholdUnit());
     assertEquals(Set.of(Severity.WARNING, Severity.SEVERE), configuration.getThresholds().keySet());
     AlertConfigurationThreshold warning = configuration.getThresholds().get(Severity.WARNING);
