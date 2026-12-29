@@ -48,6 +48,7 @@ DECLARE_uint32(cdcsdk_slot_active_time_update_interval_secs);
 DECLARE_bool(report_ysql_ddl_txn_status_to_master);
 DECLARE_int32(ysql_transaction_bg_task_wait_ms);
 DECLARE_bool(TEST_disable_apply_committed_transactions);
+DECLARE_uint64(TEST_inject_txn_get_status_delay_ms);
 DECLARE_string(time_source);
 
 namespace yb {
@@ -975,8 +976,9 @@ TEST_F(CDCSDKYsqlTest, TestPublicationDropTimeIsAfterCommitWithClockSkew) {
   auto* tserver = test_cluster()->mini_tablet_server(0);
   auto clock_changer = JumpClock(tserver, std::chrono::milliseconds(300));
 
-  // The apply of the transaction on the sys catalog also moves the master's clock past the commit.
-  // Hold it back, so that only the commit report can.
+  // The apply of the transaction on the sys catalog, and the replies to the master's requests for
+  // its status, also move the master's clock past the commit. Hold back both, so that only the
+  // commit report can.
   std::atomic<uint64_t> time_after_commit{0};
   auto* sync_point = SyncPoint::GetInstance();
   sync_point->SetCallBack(
@@ -985,10 +987,12 @@ TEST_F(CDCSDKYsqlTest, TestPublicationDropTimeIsAfterCommitWithClockSkew) {
   sync_point->EnableProcessing();
   auto cleanup = ScopeExit([&]() {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_txn_get_status_delay_ms) = 0;
     sync_point->DisableProcessing();
     sync_point->ClearAllCallBacks();
   });
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_txn_get_status_delay_ms) = 3000 * kTimeMultiplier;
   ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 DROP TABLE test2"));
 
   ASSERT_NE(time_after_commit.load(), 0);
