@@ -117,10 +117,11 @@ public class TestPgSubscriptionDdlReplicationFailures extends BasePgSubscription
     execOnBoth("GRANT CREATE ON SCHEMA public TO ddl_role");
     createAllTablesPubSub("copy_data = false, password_required = false");
     exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " OWNER TO sub_owner");
-    List<String> lines = watchLogsFor("permission denied to set role \"ddl_role\"");
+    List<String> lines =
+        watchLogsFor("role \"sub_owner\" cannot SET ROLE to \"ddl_role\"");
 
     execInTransaction("SET LOCAL ROLE ddl_role", "CREATE TABLE r (id INT PRIMARY KEY)");
-    waitForLogLine(lines, "permission denied");
+    waitForLogLine(lines, "cannot SET ROLE");
     assertEquals("DDLs run", 0, replicatedDdlCount());
 
     exec(connection, "GRANT ddl_role TO sub_owner");

@@ -55,6 +55,7 @@
 #include "utils/numeric.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "utils/usercontext.h"
 
 /* The only yb_data layout this code understands. */
 #define YB_DDL_QUEUE_VERSION 1
@@ -74,6 +75,14 @@ static bool yb_replaying_ddl = false;
  * change that, and replaying one clears it.
  */
 static bool yb_publishes_all_tables = false;
+
+/* What yb_leave_publisher_session() has to undo. */
+typedef struct YbPublisherSession
+{
+	int			nestlevel;
+	bool		switched_user;
+	UserContext user;
+} YbPublisherSession;
 
 static List *yb_attached_leaves(Node *stmt);
 static void yb_check_attached_leaves(List *leaves, Oid subid);
@@ -686,16 +695,40 @@ yb_parse_replicated_ddl(JsonbContainer *root, const char *query)
 	return raw;
 }
 
+/* The role that ran the DDL, or InvalidOid if the entry names none. */
+static Oid
+yb_publisher_role(JsonbContainer *root)
+{
+	char	   *user = yb_json_string(root, "user");
+	Oid			roleid;
+
+	if (user == NULL)
+		return InvalidOid;
+
+	/*
+	 * No fallback to the subscription owner: the object would get another
+	 * owner than on the publisher, and a later GRANT or ALTER ... OWNER naming
+	 * the role would fail anyway.
+	 */
+	roleid = get_role_oid(user, true);
+	if (!OidIsValid(roleid))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("role \"%s\" does not exist", user),
+				 errdetail("The publisher ran this statement as that role."),
+				 errhint("Create the role on the subscriber.")));
+	return roleid;
+}
+
 /*
- * Takes on the publisher session's schema, the settings it captured and its
- * role, until the returned GUC nest level or the transaction ends.
+ * Takes on the publisher session's schema and the settings it captured, until
+ * the returned GUC nest level or the transaction ends.
  */
 static int
-yb_adopt_publisher_session(JsonbContainer *root)
+yb_adopt_publisher_settings(JsonbContainer *root)
 {
 	JsonbContainer *variables = yb_json_container(root, "variables");
 	char	   *schema = yb_json_string(root, "schema");
-	char	   *user = yb_json_string(root, "user");
 	int			nestlevel = NewGUCNestLevel();
 
 	if (schema != NULL)
@@ -712,22 +745,32 @@ yb_adopt_publisher_session(JsonbContainer *root)
 				yb_set_for_ddl(name, value);
 		}
 	}
-	if (user != NULL)
-	{
-		/*
-		 * No fallback to the subscription owner: the object would get another
-		 * owner than on the publisher, and a later GRANT or ALTER ... OWNER
-		 * naming the role would fail anyway.
-		 */
-		if (!OidIsValid(get_role_oid(user, true)))
-			ereport(ERROR,
-					(errcode(ERRCODE_UNDEFINED_OBJECT),
-					 errmsg("role \"%s\" does not exist", user),
-					 errdetail("The publisher ran this statement as that role."),
-					 errhint("Create the role on the subscriber.")));
-		yb_set_for_ddl("role", user);
-	}
 	return nestlevel;
+}
+
+/*
+ * The same, and its role.  Nothing the statement calls can change the role
+ * again, as when row changes are applied with a table owner's rights.
+ */
+static void
+yb_adopt_publisher_session(JsonbContainer *root, YbPublisherSession *session)
+{
+	Oid			roleid;
+
+	session->nestlevel = yb_adopt_publisher_settings(root);
+	roleid = yb_publisher_role(root);
+	session->switched_user = OidIsValid(roleid);
+	if (session->switched_user)
+		SwitchToUntrustedUser(roleid, &session->user);
+}
+
+/* Settings the statement changed go too. */
+static void
+yb_leave_publisher_session(YbPublisherSession *session)
+{
+	if (session->switched_user)
+		RestoreUserContext(&session->user);
+	AtEOXact_GUC(false, session->nestlevel);
 }
 
 static void
@@ -849,8 +892,10 @@ yb_run_replicated_ddl(YbReplicatedDdl *ddl, const char *query, Oid subid)
 {
 	JsonbContainer *root = &ddl->data->root;
 	RawStmt    *raw = yb_parse_replicated_ddl(root, query);
-	int			nestlevel = yb_adopt_publisher_session(root);
+	YbPublisherSession session;
 	List	   *attached;
+
+	yb_adopt_publisher_session(root, &session);
 
 	/* Resolved with the publisher's search_path, but not run. */
 	if (yb_is_publication_stmt(raw->stmt))
@@ -858,14 +903,14 @@ yb_run_replicated_ddl(YbReplicatedDdl *ddl, const char *query, Oid subid)
 		yb_publishes_all_tables = false;
 		if (IsA(raw->stmt, AlterPublicationStmt))
 			yb_follow_publication((AlterPublicationStmt *) raw->stmt, subid);
-		AtEOXact_GUC(true, nestlevel);
+		yb_leave_publisher_session(&session);
 		return;
 	}
 
 	if (IsA(raw->stmt, IndexStmt) &&
 		yb_adopt_online_index(ddl, ((IndexStmt *) raw->stmt)->idxname))
 	{
-		AtEOXact_GUC(true, nestlevel);
+		yb_leave_publisher_session(&session);
 		return;
 	}
 
@@ -877,7 +922,7 @@ yb_run_replicated_ddl(YbReplicatedDdl *ddl, const char *query, Oid subid)
 	CommandCounterIncrement();
 	attached = yb_attached_leaves(raw->stmt);
 
-	AtEOXact_GUC(true, nestlevel);
+	yb_leave_publisher_session(&session);
 	yb_check_attached_leaves(attached, subid);
 }
 
@@ -1154,9 +1199,10 @@ YbBuildReplicatedIndexOnline(YbReplicatedDdl *ddl)
 	RawStmt    *raw;
 	IndexStmt  *stmt;
 	Oid			heapid;
+	Oid			roleid;
 	bool		valid = false;
 	bool		recorded;
-	int			nestlevel;
+	YbPublisherSession session;
 
 	if (!yb_subscription_online_index_builds || !yb_is_create_index_entry(ddl) ||
 		!yb_ddl_version_known(root) || ctx.query == NULL ||
@@ -1177,7 +1223,7 @@ YbBuildReplicatedIndexOnline(YbReplicatedDdl *ddl)
 	stmt = (IndexStmt *) raw->stmt;
 	/* As the subscription owner: the publisher's role may not read it. */
 	recorded = yb_ddl_is_recorded(ddl);
-	nestlevel = yb_adopt_publisher_session(root);
+	yb_adopt_publisher_session(root, &session);
 	heapid = IsA(stmt, IndexStmt) ?
 		RangeVarGetRelid(stmt->relation, NoLock, true) : InvalidOid;
 
@@ -1190,7 +1236,7 @@ YbBuildReplicatedIndexOnline(YbReplicatedDdl *ddl)
 		recorded ||
 		(yb_find_online_index(ddl, &valid) != NULL && valid))
 	{
-		AtEOXact_GUC(true, nestlevel);
+		yb_leave_publisher_session(&session);
 		PopActiveSnapshot();
 		error_context_stack = errcallback.previous;
 		return;
@@ -1211,14 +1257,24 @@ YbBuildReplicatedIndexOnline(YbReplicatedDdl *ddl)
 	/* What an interrupted build left cannot be continued. */
 	StartTransactionCommand();
 	PushActiveSnapshot(GetTransactionSnapshot());
-	(void) yb_adopt_publisher_session(root);
+	yb_adopt_publisher_session(root, &session);
 	yb_adopt_online_index(ddl, NULL);
+	yb_leave_publisher_session(&session);
 	PopActiveSnapshot();
 	CommitTransactionCommand();
 
-	/* The build's first commit ends the settings; the rest needs none. */
+	/*
+	 * The build's first commit ends the settings; the rest needs none.  The
+	 * role is one of them here, because a security context must not outlive a
+	 * transaction.  It only decides whether the build is allowed: DefineIndex()
+	 * switches to the table's owner, in a restricted context, before it
+	 * evaluates anything.
+	 */
 	StartTransactionCommand();
-	(void) yb_adopt_publisher_session(root);
+	(void) yb_adopt_publisher_settings(root);
+	roleid = yb_publisher_role(root);
+	if (OidIsValid(roleid))
+		yb_set_for_ddl("role", GetUserNameFromId(roleid, false));
 	PushActiveSnapshot(GetTransactionSnapshot());
 	MemoryContextSwitchTo(ApplyMessageContext);
 	stmt->idxname = yb_online_index_name(ddl);
@@ -1267,12 +1323,13 @@ YbExecuteReplicatedDdl(YbReplicatedDdl *ddl, Oid subid)
 		if (yb_is_create_index_entry(ddl) &&
 			yb_find_online_index(ddl, &valid) != NULL)
 		{
-			int			nestlevel = yb_adopt_publisher_session(root);
+			YbPublisherSession session;
 
+			yb_adopt_publisher_session(root, &session);
 			yb_replaying_ddl = true;
 			yb_adopt_online_index(ddl, NULL);
 			yb_replaying_ddl = false;
-			AtEOXact_GUC(true, nestlevel);
+			yb_leave_publisher_session(&session);
 		}
 		error_context_stack = errcallback.previous;
 		ereport(LOG,

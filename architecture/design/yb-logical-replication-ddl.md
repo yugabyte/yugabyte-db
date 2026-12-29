@@ -231,11 +231,20 @@ The apply worker runs as the subscription owner. Replaying DDL lets the publishe
 with that role's rights on the subscriber, where without it the publisher can only write rows into
 subscribed tables. Hence off by default, and only single statements of supported types run.
 
-The statement runs under `SET ROLE` to the captured role, as xCluster does, so ownership matches
-the publisher. The owner gets no rights it does not have: the replay fails if it may not
-`SET ROLE` to that role or change a captured setting. It also fails if the role does not exist.
+The statement runs as the captured role, so ownership matches the publisher. The owner gets no
+rights it does not have: the replay fails if it may not `SET ROLE` to that role or change a captured
+setting. It also fails if the role does not exist.
 Falling back to the subscription owner would leave the object with another owner than on the
 publisher and break later `GRANT` and `ALTER ... OWNER` replays that name the role.
+
+The switch is `SwitchToUntrustedUser()`, as when rows are applied with a table owner's rights, but
+whatever `run_as_owner` says. Unless the captured role may itself `SET ROLE` to the subscription
+owner, the statement runs in a security-restricted operation. Functions it calls, for example in a
+`CHECK` constraint, then cannot change the role, create temporary tables or queue deferred triggers,
+and settings they change are undone. A DDL that depends on one of these, such as an extension whose
+script creates a temporary table, stops the subscriber. The final step of an online index build sets
+only the `role` setting, since it commits several times and a security context must not outlive a
+transaction; `DefineIndex()` restricts itself before it evaluates an expression.
 
 ### Subscription membership
 
@@ -695,6 +704,7 @@ Java classes, one cluster:
 - `TestPgSubscriptionDdlReplicationFailures`: retry after a fix, `SKIP`, malformed queue rows, a
   local transaction that holds the table, a lock timeout, a deadlock, local DDL at the same time, a
   refresh before the DDL is replayed, a worker killed between and during commits.
+- `TestPgSubscriptionDdlReplicationRoles`: DDL of a role that is not a superuser.
 - `TestPgSubscriptionDdlOnlineIndex`: online index builds. Local writes during one, kinds of
   indexes, a worker killed during the build and before the entry is recorded, a unique violation, a
   name that a local index holds, two subscriptions that build at once, the index left by a skipped
