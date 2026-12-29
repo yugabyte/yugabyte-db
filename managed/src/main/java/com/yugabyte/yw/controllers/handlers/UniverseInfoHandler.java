@@ -396,7 +396,9 @@ public class UniverseInfoHandler {
 
   // The postmaster can hang while the tserver and the YSQL metrics endpoint stay up, so YSQL
   // liveness comes from the health check's ysqlsh results rather than from the 'up' metric.
-  // A node counts as unavailable only if every result in the window failed.
+  // A node counts as unavailable if any of its ysqlsh checks (client port or internal port)
+  // failed every time in the window: with connection pooling, a failing client port makes YSQL
+  // unusable even if the internal port answers.
   private Set<String> getYsqlUnavailableNodes(
       Universe universe, MetricQueryHelper metricQueryHelper) {
     Duration window =
@@ -468,7 +470,8 @@ public class UniverseInfoHandler {
           Json.newObject()
               .put("tserver_alive", tserverStatus)
               .put("master_alive", masterStatus)
-              // true when the health check has no failing ysqlsh results for the node
+              // false only when a ysqlsh check failed for the whole window; true also when there
+              // are no results, the window is 0, or the query fails
               .put("ysql_alive", !ysqlUnavailableNodes.contains(nodeDetails.nodeName))
               .put("node_status", nodeDetails.state.toString());
       result.set(nodeDetails.nodeName, nodeJson);

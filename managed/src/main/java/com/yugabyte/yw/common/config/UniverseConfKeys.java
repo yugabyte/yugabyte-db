@@ -80,8 +80,8 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "yb.health.ysql_unavailable_node_status_window",
           ScopeType.UNIVERSE,
           "YSQL Unavailable Node Status Window",
-          "A node is shown as YSQL Unavailable when every ysqlsh connectivity health check in this"
-              + " window failed. Set to 0 to turn off.",
+          "A node is shown as YSQL Unavailable when a ysqlsh connectivity health check failed"
+              + " every time in this window. Set to 0 to turn off.",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
 
