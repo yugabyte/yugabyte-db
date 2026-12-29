@@ -5,6 +5,7 @@
 package group
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -49,17 +50,20 @@ func TestFilterGroups(t *testing.T) {
 
 func TestPickOneGroup(t *testing.T) {
 	tests := []struct {
-		name, wantID string
-		wantErr      bool
+		name, wantID    string
+		preferExactCase bool
+		wantErr         bool
 	}{
-		{"DBA-TEAM", "dba-team", false},
-		{"admins", "admins", false},
-		{"ADMINS", "", true},
-		{"nope", "", true},
+		{name: "DBA-TEAM", wantID: "dba-team"},
+		{name: "admins", wantID: "admins", preferExactCase: true},
+		{name: "admins", wantErr: true},
+		{name: "ADMINS", preferExactCase: true, wantErr: true},
+		{name: "nope", preferExactCase: true, wantErr: true},
 	}
 	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := pickOneGroup(filterGroups(testGroups, "", tc.name), tc.name)
+		t.Run(fmt.Sprintf("%s/prefer=%t", tc.name, tc.preferExactCase), func(t *testing.T) {
+			got, err := pickOneGroup(
+				filterGroups(testGroups, "", tc.name), tc.name, tc.preferExactCase)
 			if (err != nil) != tc.wantErr || (err == nil && got.GetGroupIdentifier() != tc.wantID) {
 				t.Errorf("got %q, %v; want %q, error %v",
 					got.GetGroupIdentifier(), err, tc.wantID, tc.wantErr)

@@ -70,7 +70,7 @@ func CreateGroupUtil(cmd *cobra.Command, groupName string, roles []string, authC
 // UpdateGroupUtil executes the update groupMapping command
 func UpdateGroupUtil(params UpdateParams) {
 	authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
-	group := mustGetOneGroup(authAPI, params.groupName)
+	group := mustGetOneGroup(authAPI, params.groupName, false)
 	if len(params.roleResourceDefinition) > 0 {
 		group.SetRoleResourceDefinitions(
 			rbacutil.BuildNewRoleResourceDefinitionV2(authAPI, params.roleResourceDefinition))
@@ -113,18 +113,18 @@ func UpdateGroupUtil(params UpdateParams) {
 	logrus.Info(
 		fmt.Sprintf(
 			"Group %s updated successfully\n",
-			formatter.Colorize(params.groupName, formatter.GreenColor),
+			formatter.Colorize(group.GetGroupIdentifier(), formatter.GreenColor),
 		),
 	)
 	printGroupList(authAPI, []ybav2client.AuthGroupToRolesMapping{
-		mustGetOneGroup(authAPI, params.groupName),
+		mustGetOneGroup(authAPI, group.GetGroupIdentifier(), false),
 	})
 }
 
 // DeleteGroupUtil executes the delete groupMapping command
 func DeleteGroupUtil(cmd *cobra.Command, groupName string) {
 	authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
-	group := mustGetOneGroup(authAPI, groupName)
+	group := mustGetOneGroup(authAPI, groupName, true)
 	response, err := authAPI.DeleteGroupMappings(group.GetUuid()).Execute()
 	if err != nil {
 		errMessage := util.ErrorFromHTTPResponse(response, err, "Group", "Delete")
@@ -133,7 +133,7 @@ func DeleteGroupUtil(cmd *cobra.Command, groupName string) {
 	logrus.Info(
 		fmt.Sprintf(
 			"Group %s deleted successfully\n",
-			formatter.Colorize(groupName, formatter.GreenColor),
+			formatter.Colorize(group.GetGroupIdentifier(), formatter.GreenColor),
 		),
 	)
 }
@@ -207,23 +207,25 @@ func printGroupList(
 	groupmapping.Write(groupMappingCtx, groupList, &roleMap)
 }
 
-// mustGetOneGroup exits when the name matches no group or more than one.
+// mustGetOneGroup exits unless pickOneGroup finds exactly one group.
 func mustGetOneGroup(
 	authAPI *ybaAuthClient.AuthAPIClient,
 	groupName string,
+	preferExactCase bool,
 ) ybav2client.AuthGroupToRolesMapping {
-	group, err := pickOneGroup(getGroupList(authAPI, "", groupName), groupName)
+	group, err := pickOneGroup(getGroupList(authAPI, "", groupName), groupName, preferExactCase)
 	if err != nil {
 		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 	}
 	return group
 }
 
-// pickOneGroup returns the only match, or the only exact-case match, so update and
-// delete never act on a group the user did not name.
+// pickOneGroup returns the only match, or with preferExactCase the only exact-case one.
+// Only delete allows it: it goes by UUID, but update finds the group by name without case.
 func pickOneGroup(
 	matches []ybav2client.AuthGroupToRolesMapping,
 	groupName string,
+	preferExactCase bool,
 ) (ybav2client.AuthGroupToRolesMapping, error) {
 	switch len(matches) {
 	case 0:
@@ -239,7 +241,7 @@ func pickOneGroup(
 		}
 		names = append(names, fmt.Sprintf("%s (%s)", g.GetGroupIdentifier(), g.GetType()))
 	}
-	if len(exact) == 1 {
+	if preferExactCase && len(exact) == 1 {
 		return exact[0], nil
 	}
 	return ybav2client.AuthGroupToRolesMapping{}, fmt.Errorf(
