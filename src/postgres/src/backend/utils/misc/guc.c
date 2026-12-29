@@ -82,6 +82,7 @@
 #include "yb_tcmalloc_utils.h"
 #include <netdb.h>
 
+
 #define CONFIG_FILENAME "postgresql.conf"
 #define HBA_FILENAME	"pg_hba.conf"
 #define IDENT_FILENAME	"pg_ident.conf"
@@ -109,6 +110,16 @@ uint64_t	yb_conn_mgr_sighup_logical_client_version = 0;
 bool		yb_conn_mgr_sighup_had_backend_guc_change = false;
 
 extern bool yb_conn_mgr_modifying_defaults;
+static const char *yb_conn_mgr_skip_check_name = NULL;
+
+/*
+ * YB: Whether GUC_REPORT values are also reported for the client, in its
+ * encoding. Set to false while processing ConnMgr's 'G' and 'g' packets and
+ * back to true once their GUC reports are sent. ConnMgr never forwards those
+ * reports to the client, and the conversion may fail because client_encoding
+ * may have changed since the value was set.
+ */
+static bool yb_conn_mgr_client_guc_report_enabled = true;
 
 /*
  * YB: GUC storage variables for CM logical-client metadata.
@@ -118,6 +129,8 @@ extern bool yb_conn_mgr_modifying_defaults;
 char	   *yb_ycm_internal_client_addr;
 int			yb_ycm_internal_client_port;
 char	   *yb_conn_mgr_client_hostname;
+char	   *yb_ycm_internal_server_addr;
+int			yb_ycm_internal_server_port;
 
 static int	GUC_check_errcode_value;
 
@@ -131,8 +144,6 @@ char	   *GUC_check_errhint_string;
 /* YB functions */
 extern YbcTxnPriorityRequirement YBCGetTransactionPriorityType();
 extern double YBCGetTransactionPriority();
-extern void YBCAssignTransactionPriorityLowerBound(double newval, void *extra);
-extern void YBCAssignTransactionPriorityUpperBound(double newval, void *extra);
 static bool call_oid_check_hook(const struct config_generic *conf, Oid *newval,
 								void **extra, GucSource source, int elevel);
 static void check_reserved_prefixes(const char *varName);
@@ -334,6 +345,11 @@ static const char *YbFormatConfigValue(const struct config_generic *record,
 									   const union config_var_val *val,
 									   char *buffer, size_t bufsize);
 static void YbSaveConfigFileValues(ConfigVariable *head);
+static bool yb_conn_mgr_skip_check_hook(const struct config_generic *gconf);
+static bool yb_conn_mgr_next_guc_entry(const char **ptr, const char *end,
+									   const char **name, const char **value,
+									   bool *skip_check);
+static char *YbShowOptionRaw(struct config_generic *record);
 
 /*
  * This function handles both actual config file (re)loads and execution of
@@ -2339,28 +2355,14 @@ YbSetYsqlConnMgrGucDefaults(const char *data, int len)
 {
 	const char *ptr = data;
 	const char *end = data + len;
+	const char *name;
+	const char *value;
+	bool		skip_check;
 
-	while (ptr < end)
+	yb_conn_mgr_client_guc_report_enabled = false;
+
+	while (yb_conn_mgr_next_guc_entry(&ptr, end, &name, &value, &skip_check))
 	{
-		const char *name;
-		const char *value;
-
-		/* Get the key (GUC name) */
-		name = ptr;
-		while (ptr < end && *ptr != '\0')
-			ptr++;
-		if (ptr >= end)
-			break;
-		ptr++;					/* skip null terminator */
-
-		/* Get the value */
-		value = ptr;
-		while (ptr < end && *ptr != '\0')
-			ptr++;
-		if (ptr >= end)
-			break;
-		ptr++;					/* skip null terminator */
-
 		GucContext	gucctx = superuser() ? PGC_SU_BACKEND : PGC_BACKEND;
 
 		/*
@@ -2370,11 +2372,13 @@ YbSetYsqlConnMgrGucDefaults(const char *data, int len)
 		PG_TRY();
 		{
 			yb_conn_mgr_modifying_defaults = true;
+			yb_conn_mgr_skip_check_name = skip_check ? name : NULL;
 			SetConfigOption(name, value, gucctx, PGC_S_CLIENT);
 		}
 		PG_FINALLY();
 		{
 			yb_conn_mgr_modifying_defaults = false;
+			yb_conn_mgr_skip_check_name = NULL;
 		}
 		PG_END_TRY();
 	}
@@ -2394,12 +2398,46 @@ YbResetYsqlConnMgrGucDefaults(void)
 	 */
 	PG_TRY();
 	{
+		yb_conn_mgr_client_guc_report_enabled = false;
 		yb_conn_mgr_modifying_defaults = true;
 		ResetAllOptions();
 	}
 	PG_FINALLY();
 	{
 		yb_conn_mgr_modifying_defaults = false;
+	}
+	PG_END_TRY();
+}
+
+void
+YbSetYsqlConnMgrSessionState(const char *data, int len)
+{
+	const char *ptr = data;
+	const char *end = data + len;
+
+	yb_conn_mgr_client_guc_report_enabled = false;
+
+	PG_TRY();
+	{
+		const char *name;
+		const char *value;
+		bool		skip_check;
+
+		while (yb_conn_mgr_next_guc_entry(&ptr, end, &name, &value,
+										  &skip_check))
+		{
+			yb_conn_mgr_skip_check_name = skip_check ? name : NULL;
+			(void) set_config_option(name, value,
+									 (superuser() ||
+									  YbDbAdminCanSetVariable(name) ?
+									  PGC_SUSET : PGC_USERSET),
+									 PGC_S_SESSION, GUC_ACTION_SET, true, 0,
+									 false);
+		}
+	}
+	PG_FINALLY();
+	{
+		yb_conn_mgr_skip_check_name = NULL;
 	}
 	PG_END_TRY();
 }
@@ -2994,6 +3032,8 @@ ReportChangedGUCOptions(void)
 		if (YbIsClientYsqlConnMgr())
 			conf->status &= ~(YB_GUC_VALUE_RESET | YB_GUC_DEFAULT_RESET);
 	}
+
+	yb_conn_mgr_client_guc_report_enabled = true;
 }
 
 /*
@@ -3026,9 +3066,27 @@ ReportGUCOption(struct config_generic *record)
 		if (YbIsClientYsqlConnMgr())
 		{
 			uint8		flags = 0;
+			char	   *raw_val;
 
-			if (record->flags & GUC_REPORT)
+			if ((record->flags & GUC_REPORT) &&
+				yb_conn_mgr_client_guc_report_enabled)
 				flags |= YB_PARAM_STATUS_REPORT_ENABLED;
+
+			/*
+			 * YB: A check hook validates the value, rewrites it into its
+			 * standard form, and may build extra. This value was already
+			 * validated here and is reported in its standard form, so replay
+			 * only needs the check to rebuild extra. With extra NULL, the
+			 * assign hook gets (newval, NULL) either way, so ConnMgr may skip
+			 * the check on replay. GUC_YB_CONN_MGR_REPLAY_CHECK_HOOK marks a
+			 * check that must run on replay anyway. A placeholder has no
+			 * check hook here but may have one on a backend that has loaded
+			 * the extension, so it is always checked.
+			 */
+			if (record->extra == NULL &&
+				!(record->flags & (GUC_YB_CONN_MGR_REPLAY_CHECK_HOOK |
+								   GUC_CUSTOM_PLACEHOLDER)))
+				flags |= YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY;
 
 			if (record->status & YB_GUC_VALUE_RESET)
 				flags |= YB_PARAM_STATUS_SESSION_VAL_RESET;
@@ -3067,11 +3125,43 @@ ReportGUCOption(struct config_generic *record)
 					break;
 			}
 
-			pq_beginmessage(&msgbuf, 'r');
-			pq_sendstring(&msgbuf, record->name);
-			pq_sendstring(&msgbuf, val);
-			pq_sendbyte(&msgbuf, flags);
-			pq_endmessage(&msgbuf);
+			/*
+			 * Connection Manager replays the stored value through
+			 * set_config_option, so it gets the raw value: show hook
+			 * output need not be valid input.  The client is still
+			 * reported the show hook output.
+			 */
+			raw_val = YbShowOptionRaw(record);
+			if (!(flags & YB_PARAM_STATUS_REPORT_ENABLED))
+				YbSendConnMgrParamStatus(record->name, raw_val, flags);
+			else
+			{
+				char	   *client_val = pg_server_to_client(val,
+															 strlen(val));
+
+				if (strcmp(client_val, raw_val) == 0)
+					YbSendConnMgrParamStatus(record->name, raw_val, flags);
+				else
+				{
+					/*
+					 * YB: Send raw_val for ConnMgr to store and replay, then
+					 * client_val for it to forward to the client.
+					 */
+					if (flags & (YB_PARAM_STATUS_SOURCE_STARTUP |
+								 YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION |
+								 YB_PARAM_STATUS_SESSION_VAL_RESET |
+								 YB_PARAM_STATUS_DEFAULT_VAL_RESET))
+						YbSendConnMgrParamStatus(record->name, raw_val,
+												 flags & ~YB_PARAM_STATUS_REPORT_ENABLED);
+					YbSendConnMgrParamStatus(record->name, client_val,
+											 YB_PARAM_STATUS_REPORT_ENABLED);
+				}
+
+				if (client_val != val)
+					pfree(client_val);
+			}
+
+			pfree(raw_val);
 		}
 		else
 		{
@@ -7725,6 +7815,10 @@ call_bool_check_hook(const struct config_generic *conf, bool *newval, void **ext
 	if (!conf->_bool.check_hook)
 		return true;
 
+	/* YB */
+	if (yb_conn_mgr_skip_check_hook(conf))
+		return true;
+
 	/* Reset variables that might be set by hook */
 	GUC_check_errcode_value = ERRCODE_INVALID_PARAMETER_VALUE;
 	GUC_check_errmsg_string = NULL;
@@ -7757,6 +7851,10 @@ call_int_check_hook(const struct config_generic *conf, int *newval, void **extra
 {
 	/* Quick success if no hook */
 	if (!conf->_int.check_hook)
+		return true;
+
+	/* YB */
+	if (yb_conn_mgr_skip_check_hook(conf))
 		return true;
 
 	/* Reset variables that might be set by hook */
@@ -7794,6 +7892,10 @@ call_oid_check_hook(const struct config_generic *conf, Oid *newval, void **extra
 	if (!conf->_oid.check_hook)
 		return true;
 
+	/* YB */
+	if (yb_conn_mgr_skip_check_hook(conf))
+		return true;
+
 	/* Reset variables that might be set by hook */
 	GUC_check_errcode_value = ERRCODE_INVALID_PARAMETER_VALUE;
 	GUC_check_errmsg_string = NULL;
@@ -7826,6 +7928,10 @@ call_real_check_hook(const struct config_generic *conf, double *newval, void **e
 {
 	/* Quick success if no hook */
 	if (!conf->_real.check_hook)
+		return true;
+
+	/* YB */
+	if (yb_conn_mgr_skip_check_hook(conf))
 		return true;
 
 	/* Reset variables that might be set by hook */
@@ -7862,6 +7968,10 @@ call_string_check_hook(const struct config_generic *conf, char **newval, void **
 
 	/* Quick success if no hook */
 	if (!conf->_string.check_hook)
+		return true;
+
+	/* YB */
+	if (yb_conn_mgr_skip_check_hook(conf))
 		return true;
 
 	/*
@@ -7910,6 +8020,10 @@ call_enum_check_hook(const struct config_generic *conf, int *newval, void **extr
 {
 	/* Quick success if no hook */
 	if (!conf->_enum.check_hook)
+		return true;
+
+	/* YB */
+	if (yb_conn_mgr_skip_check_hook(conf))
 		return true;
 
 	/* Reset variables that might be set by hook */
@@ -8070,6 +8184,54 @@ YbIsValidConfigFileName(const char *name)
 }
 
 /*
+ * YB: Match by name so that a GUC set from inside the replayed GUC's hooks
+ * still runs its own check hook; its assign hook may need the extra.
+ */
+static bool
+yb_conn_mgr_skip_check_hook(const struct config_generic *gconf)
+{
+	return yb_conn_mgr_skip_check_name != NULL &&
+		guc_name_compare(gconf->name, yb_conn_mgr_skip_check_name) == 0;
+}
+
+/*
+ * YB: Read the next name\0value\0<skip> entry of a ConnMgr 'G' packet.
+ * Returns false at the end of the data. A truncated entry is a protocol
+ * violation, so that a partly applied state is never acknowledged.
+ */
+static bool
+yb_conn_mgr_next_guc_entry(const char **ptr, const char *end,
+						   const char **name, const char **value,
+						   bool *skip_check)
+{
+	const char *p = *ptr;
+	const char *nul;
+
+	if (p >= end)
+		return false;
+	nul = memchr(p, '\0', end - p);
+	if (nul == NULL)
+		goto truncated;
+	*name = p;
+
+	p = nul + 1;
+	nul = memchr(p, '\0', end - p);
+	if (nul == NULL || nul + 1 >= end)
+		goto truncated;
+	*value = p;
+
+	*skip_check = nul[1] != 0;
+	*ptr = nul + 2;
+	return true;
+
+truncated:
+	ereport(FATAL,
+			(errcode(ERRCODE_PROTOCOL_VIOLATION),
+			 errmsg("truncated ConnMgr GUC state entry")));
+	pg_unreachable();
+}
+
+/*
  * Given the name of a parameter, return the source of this session's value
  * of it, e.g. PGC_S_FILE when the value came from the config file.
  */
@@ -8147,4 +8309,17 @@ YbGetConfigFileIntValue(const char *name)
 	}
 	elog(ERROR, "no saved configuration file value for parameter \"%s\"", name);
 	return 0;					/* keep compiler quiet */
+}
+
+/*
+ * Same as ShowGUCOption(record, false), minus the show hook.
+ */
+static char *
+YbShowOptionRaw(struct config_generic *record)
+{
+	char		buffer[256];
+	const char *val = YbFormatConfigValue(record, NULL /* val */ , buffer,
+										  sizeof(buffer));
+
+	return pstrdup(val ? val : "");
 }

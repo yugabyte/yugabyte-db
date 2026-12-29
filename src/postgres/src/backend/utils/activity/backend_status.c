@@ -321,6 +321,15 @@ pgstat_bestart_initial(void)
 		lbeentry.yb_st_allocated_mem_bytes = PgMemTracker.backend_cur_allocated_mem_bytes;
 
 	/*
+	 * YB: The slot still holds the previous process's catalog version status.
+	 * No process holds a catalog snapshot yet: a client backend sets
+	 * has_version per message in PostgresMain, and a pg_cron job worker for
+	 * the duration of its job.
+	 */
+	if (YBIsEnabledInPostgresEnvVar())
+		lbeentry.yb_st_catalog_version.has_version = false;
+
+	/*
 	 * We may not have a MyProcPort (eg, if this is the autovacuum process).
 	 * If so, use all-zeroes client address, which is dealt with specially in
 	 * pg_stat_get_backend_client_addr and pg_stat_get_backend_client_port.

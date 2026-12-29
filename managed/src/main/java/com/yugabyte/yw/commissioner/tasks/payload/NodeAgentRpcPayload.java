@@ -678,20 +678,21 @@ public class NodeAgentRpcPayload {
     Map<String, String> gflags = inputs.gflags();
     QueryLogConfig queryLogConfig =
         telemetryConfig != null ? telemetryConfig.getQueryLogConfig() : null;
-    // With no export enabled universe-wide, skip the package so a broken one cannot block the
-    // disable. An older agent fails the install before any change; the retry upgrades it first.
+    // The Aeon pipeline alone also needs the collector. With none needed, skip the package so a
+    // broken one cannot block the disable. An older agent fails the install before any change;
+    // the retry upgrades it first.
+    boolean installsConfig = otelCollectorConfigGenerator.needsCollector(universe, telemetryConfig);
     boolean disableCollector =
         taskParams instanceof ManageOtelCollector.Params
-            && !OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig)
+            && !installsConfig
             && confGetter.getConfForScope(universe, UniverseConfKeys.otelCollectorFastDisable);
-
-    boolean installsConfig = OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig);
     List<TelemetryProvider> exporters =
         installsConfig ? getVmExporters(telemetryConfig) : List.of();
     if (installsConfig) {
       // Checked before any upload, so a failure leaves nothing on the node.
       Map<String, String> secretEnv = new HashMap<>();
       exporters.forEach(e -> secretEnv.putAll(OtelCollectorConfigGenerator.getCredentialEnv(e)));
+      secretEnv.putAll(otelCollectorConfigGenerator.aeonSecretEnv(universe));
       checkNodeAgentReadsSecretEnv(nodeAgent, secretEnv);
       installOtelCollectorInputBuilder.putAllOtelColSecretEnv(secretEnv);
     }
@@ -747,7 +748,8 @@ public class NodeAgentRpcPayload {
                   GFlagsUtil.getLogLinePrefix(
                       queryLogConfig, gflags.get(GFlagsUtil.YSQL_PG_CONF_CSV)),
                   NodeManager.getOtelColMetricsPort(taskParams),
-                  nodeAgent)
+                  nodeAgent,
+                  true /* withAeonPipeline */)
               .toAbsolutePath()
               .toString();
       nodeAgentClient.uploadFile(

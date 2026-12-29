@@ -1509,6 +1509,52 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
     conn.close();
   }
 
+  // On a slot bound to the publication too, ALTER PUBLICATION DROP TABLE inside a transaction stops
+  // the rows of the table written after it in the same transaction, but not the ones before it.
+  @Test
+  public void alterPublicationDropTableInsideTransactionOnPublicationBoundSlot() throws Exception {
+    Map<String, String> flags = new HashMap<>();
+    flags.put("TEST_cdcsdk_enable_publication_scoped_replication_slots", "true");
+    restartClusterWithFlags(flags, flags);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
+      stmt.execute("CREATE TABLE t2 (a int primary key, b text)");
+      stmt.execute("CREATE PUBLICATION pub FOR TABLE t1, t2");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE_REPLICATION_SLOT test_slot LOGICAL " + YB_OUTPUT_PLUGIN_NAME
+          + " (yb_publication 'pub')");
+    }
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("BEGIN");
+      stmt.execute("INSERT INTO t1 VALUES (1, 't1_before_drop')");
+      stmt.execute("ALTER PUBLICATION pub DROP TABLE t1");
+      stmt.execute("INSERT INTO t1 VALUES (2, 't1_after_drop')");
+      stmt.execute("INSERT INTO t2 VALUES (1, 't2_after_drop')");
+      stmt.execute("COMMIT");
+    }
+
+    PGReplicationStream stream = startStream(replConnection, "test_slot", "pub");
+    List<PgOutputMessage> result = receiveMessage(stream, 6);
+
+    List<PgOutputMessage> expectedResult = Arrays.asList(
+        beginMessage(2),
+        relation("t1", column("a", INT4_OID), column("b", TEXT_OID)),
+        insert("1", "t1_before_drop"),
+        relation("t2", column("a", INT4_OID), column("b", TEXT_OID)),
+        insert("1", "t2_after_drop"),
+        commitMessage());
+    assertMessages(expectedResult, result);
+
+    stream.close();
+    conn.close();
+  }
+
   // A table added by ALTER PUBLICATION and then altered in the same transaction: each row is
   // decoded with the schema it was written with.
   @Test

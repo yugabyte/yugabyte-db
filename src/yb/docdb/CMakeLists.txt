@@ -95,9 +95,11 @@ set(DOCDB_SRCS
         lock_batch.cc
         object_lock_manager.cc
         object_lock_shared_state_manager.cc
+        pgsql_filtering_iterator.cc
         pgsql_operation.cc
         pgsql_read_request_ybctid_provider.cc
         pgsql_read_result.cc
+        pgsql_vector_filter.cc
         ql_rocksdb_storage.cc
         ql_rowwise_iterator_interface.cc
         redis_operation.cc

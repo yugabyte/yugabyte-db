@@ -14,8 +14,8 @@
 package org.yb.minicluster;
 
 public enum YsqlSnapshotVersion {
-  /** Snapshot captured during PG15.12 merge. */
-  PG15_12,
+  /** Snapshot of the first PG19 build, 2.33.0.0-b129. */
+  OLDEST,
 
   /** Latest (current) snapshot. */
   LATEST

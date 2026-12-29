@@ -818,7 +818,7 @@ static inline int od_backend_startup(od_server_t *server,
 
 	od_client_t *external_client = client->yb_external_client;
 	int argc = 0;
-	const int max_default_args = 28;
+	const int max_default_args = 32;
 	int num_startup_args =
 		external_client ? external_client->yb_startup_settings.size : 0;
 	char *yb_client_cert = NULL;
@@ -910,6 +910,22 @@ static inline int od_backend_startup(od_server_t *server,
 			yb_kiwi_set_fe_arg(
 				&argv[argc++], external_client->yb_ycm_client_port,
 				strlen(external_client->yb_ycm_client_port) + 1);
+		}
+
+		/* send the addr/port the logical client connected to. */
+		if (external_client->yb_ycm_server_addr[0] != '\0') {
+			yb_kiwi_set_fe_arg(
+				&argv[argc++],
+				YB_NAME_AND_SIZEOF(YB_YCM_SERVER_ADDR));
+			yb_kiwi_set_fe_arg(
+				&argv[argc++], external_client->yb_ycm_server_addr,
+				strlen(external_client->yb_ycm_server_addr) + 1);
+			yb_kiwi_set_fe_arg(
+				&argv[argc++],
+				YB_NAME_AND_SIZEOF(YB_YCM_SERVER_PORT));
+			yb_kiwi_set_fe_arg(
+				&argv[argc++], external_client->yb_ycm_server_port,
+				strlen(external_client->yb_ycm_server_port) + 1);
 		}
 	}
 
@@ -1097,11 +1113,12 @@ static inline int od_backend_startup(od_server_t *server,
 					 * startup packet.
 					 * See od_frontend_setup_params() for more details.
 					 */
-					kiwi_vars_update(
+					yb_kiwi_vars_update_reported(
 						&client->yb_external_client
 							 ->yb_vars_startup,
 						name, name_len, value,
-						value_len);
+						value_len,
+				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
 				}
 			} else if ((name_len != sizeof("session_authorization") ||
 				strncmp(name, "session_authorization", name_len))) {
@@ -1111,14 +1128,16 @@ static inline int od_backend_startup(od_server_t *server,
 				if (flags &
 
 				     YB_PARAM_STATUS_SOURCE_STARTUP)
-					kiwi_vars_update(
+					yb_kiwi_vars_update_reported(
 						&server->yb_vars_default, name,
-						name_len, value, value_len);
+						name_len, value, value_len,
+				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
 				else if (flags &
 					 YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION)
-					kiwi_vars_update(
+					yb_kiwi_vars_update_reported(
 						&server->yb_vars_session, name,
-						name_len, value, value_len);
+						name_len, value, value_len,
+				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
 			}
 
 			if ((name_len != sizeof("session_authorization") ||
@@ -1684,23 +1703,26 @@ int od_backend_update_parameter(od_server_t *server, char *context, char *data,
 	 */
 
 	if (flags & YB_PARAM_STATUS_SOURCE_STARTUP)
-		kiwi_vars_update(&server->yb_vars_default, name, name_len,
-				 value, value_len);
+		yb_kiwi_vars_update_reported(&server->yb_vars_default, name, name_len,
+				 value, value_len,
+				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
 	else if (flags & YB_PARAM_STATUS_DEFAULT_VAL_RESET)
 		yb_kiwi_vars_remove_if_exists(&server->yb_vars_default, name,
 					      name_len);
 
 	if (flags & YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION)
-		kiwi_vars_update(&server->yb_vars_session, name, name_len,
-				 value, value_len);
+		yb_kiwi_vars_update_reported(&server->yb_vars_session, name, name_len,
+				 value, value_len,
+				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
 	else if (flags & YB_PARAM_STATUS_SESSION_VAL_RESET)
 		yb_kiwi_vars_remove_if_exists(&server->yb_vars_session, name,
 					      name_len);
 
 	if (!server_only) {
 		if (flags & YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION)
-			kiwi_vars_update(&client->yb_vars_session, name,
-					 name_len, value, value_len);
+			yb_kiwi_vars_update_reported(&client->yb_vars_session, name,
+					 name_len, value, value_len,
+				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
 		else if (flags & YB_PARAM_STATUS_SESSION_VAL_RESET)
 			yb_kiwi_vars_remove_if_exists(&client->yb_vars_session,
 						      name, name_len);

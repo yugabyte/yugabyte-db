@@ -4,6 +4,7 @@ import { useQuery } from 'react-query';
 import { useTranslation } from 'react-i18next';
 
 import { EditConfigTargetFormValues } from './EditConfigTargetModal';
+import { AutomaticDdlModePrerequisitesBanner } from '../AutomaticDdlModePrerequisitesBanner';
 import { UnavailableUniverseStates } from '../../../../redesign/helpers/constants';
 import { YBErrorIndicator, YBLoading } from '../../../common/indicators';
 import { YBReactSelectField } from '../../../configRedesign/providerRedesign/components/YBReactSelect/YBReactSelectField';
@@ -19,11 +20,16 @@ interface SelectTargetUniverseStepProps {
   isFormDisabled: boolean;
   sourceUniverseUuid: string;
   targetUniverseUuid: string;
+  // Whether the DR config, and so the replication to the new DR replica, uses automatic DDL mode.
+  isAutomaticDdlMode: boolean;
 }
 
 const useStyles = makeStyles((theme) => ({
   fieldLabel: {
     marginBottom: theme.spacing(1)
+  },
+  bannerContainer: {
+    marginTop: theme.spacing(2)
   }
 }));
 
@@ -37,7 +43,8 @@ const TRANSLATION_KEY_PREFIX =
 export const SelectTargetUniverseStep = ({
   isFormDisabled,
   sourceUniverseUuid,
-  targetUniverseUuid
+  targetUniverseUuid,
+  isAutomaticDdlMode
 }: SelectTargetUniverseStepProps) => {
   const { control } = useFormContext<EditConfigTargetFormValues>();
   const classes = useStyles();
@@ -93,6 +100,9 @@ export const SelectTargetUniverseStep = ({
         autoSizeMinWidth={INPUT_FIELD_WIDTH_PX}
         maxWidth="100%"
       />
+      {isAutomaticDdlMode && (
+        <AutomaticDdlModePrerequisitesBanner className={classes.bannerContainer} />
+      )}
     </>
   );
 };
