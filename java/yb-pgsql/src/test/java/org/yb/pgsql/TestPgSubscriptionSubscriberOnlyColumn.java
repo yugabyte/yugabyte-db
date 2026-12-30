@@ -22,10 +22,9 @@ import org.yb.YBParameterizedTestRunner;
  * Applying an UPDATE to a table with a column that exists only on the
  * subscriber.
  *
- * The apply worker builds updatedCols from the columns the publisher actually
- * sent, excluding those with no remote counterpart, and YBCExecuteUpdate writes
- * only that set - so DocDB performs a partial update and the subscriber-only
- * column keeps its stored value, unless something local computes one for it.
+ * The apply worker writes only the columns that the publisher sent, so the
+ * subscriber-only column must keep its value, unless a trigger or a generated
+ * column changes it.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionSubscriberOnlyColumn
@@ -49,8 +48,8 @@ public class TestPgSubscriptionSubscriberOnlyColumn
                       + "c int GENERATED ALWAYS AS (b * 10) STORED)");
         exec(subConn, "INSERT INTO " + table + " VALUES (1, 1)");
       } else {
-        // c's default is deliberately not the value stored, so filling the
-        // default is distinguishable from preserving the row.
+        // c's default differs from the stored value, to tell whether the UPDATE
+        // kept the value or set the default.
         exec(subConn, "CREATE TABLE " + table + " (a int PRIMARY KEY, b int, c int DEFAULT 0)");
         exec(subConn, "INSERT INTO " + table + " VALUES (1, 1, 42)");
       }

@@ -43,13 +43,11 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
   }
 
   /**
-   * Under REPLICA IDENTITY DEFAULT a DELETE carries only the key columns, and
-   * an UPDATE that leaves the key alone comes without an old tuple, so the
-   * apply worker binds columns from the changed-column bitmap that
-   * apply_handle_update builds.  That bitmap is indexed from the relation's own
-   * attribute base; updating the columns of a wide table one at a time catches
-   * an off-by-one, which would write a neighbour and leave the intended column
-   * stale.
+   * Under REPLICA IDENTITY DEFAULT, a DELETE has only the key columns, and an
+   * UPDATE has no old row.  The apply worker then relies on its bitmap of
+   * changed columns.  Updating the columns one at a time checks that the bitmap
+   * uses the right offset: a wrong one would write the column next to the
+   * changed one.
    */
   @Test
   public void testBasicDml() throws Exception {
@@ -96,11 +94,9 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
   }
 
   /**
-   * Tables without a primary key cannot be addressed by a ybctid derived from
-   * the replicated tuple; the apply worker finds the row with a sequential
-   * scan (RelationFindReplTupleSeq) and uses the storage ybctid it returns.
-   * Under DEFAULT such a table has no replica identity, so the publisher
-   * refuses UPDATE and DELETE, as on PG.
+   * Without a primary key, the apply worker finds the row with a sequential
+   * scan (RelationFindReplTupleSeq).  Under DEFAULT, such a table has no
+   * replica identity, so the publisher rejects UPDATE and DELETE, as on PG.
    */
   @Test
   public void testTableWithoutPrimaryKey() throws Exception {
@@ -122,10 +118,10 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
       return;
     }
 
-    // Several changes in a row, each needing its own lookup: every one restarts
-    // the underlying DocDB scan, and a scan that instead resumed where the
-    // previous one stopped would fail to find the later targets.  Duplicate
-    // values in b keep the match dependent on comparing the whole tuple.
+    // Several changes in a row.  Each one must scan the table from the start: a
+    // scan that continued from the previous one would miss rows.  b has
+    // duplicate values, so the whole row must be compared to find the right
+    // one.
     execOnPublisher("UPDATE t SET b = 'z' WHERE a = 2");
     waitForRows("SELECT a, b FROM t ORDER BY a",
                 Arrays.asList(row("1", "x"), row("2", "z"), row("3", "y"),
@@ -143,9 +139,9 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
   }
 
   /**
-   * Without a primary key, a REPLICA IDENTITY FULL change is located through
-   * a usable secondary index when there is one, and a NULL in its column has
-   * to be searched as IS NULL.
+   * Without a primary key, under REPLICA IDENTITY FULL, the apply worker finds
+   * the row with a secondary index if there is a usable one.  A NULL in the
+   * indexed column must be searched for with IS NULL.
    */
   @Test
   public void testFullIdentityLookupBySecondaryIndexWithNull() throws Exception {
@@ -157,9 +153,9 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
     execOnPublisher("INSERT INTO t VALUES (NULL, 'x'), (1, 'y')");
     waitForRowCount("t", 2);
 
-    // A sequential scan finds the same rows, since tuples_equal matches NULLs,
-    // so the rows alone can't tell the index was used: its idx_scan must move.
-    // Keep this session's own reads off the index so only the worker counts.
+    // A sequential scan would find the same rows, so check the index's idx_scan
+    // to see that the index was used.  Keep this session's own reads off the
+    // index, so that only the worker's scans are counted.
     exec(subConn, "SET enable_indexscan = off");
     exec(subConn, "SET enable_indexonlyscan = off");
     exec(subConn, "SET enable_bitmapscan = off");

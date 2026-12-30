@@ -16,9 +16,9 @@ import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
 
 /**
- * TestPgSubscriptionApplyReadTime under read committed, as yugabyted and YugabyteDB Anywhere
- * configure clusters.  Taking a snapshot there resets the read time request, so the fix must come
- * after it.
+ * Runs TestPgSubscriptionApplyReadTime under read committed, which yugabyted and YugabyteDB
+ * Anywhere use.  There, taking a snapshot resets the read time, so the worker must pick it after
+ * the snapshot.
  */
 @RunWith(value = YBTestRunner.class)
 public class TestPgSubscriptionApplyReadTimeReadCommitted extends TestPgSubscriptionApplyReadTime {

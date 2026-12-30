@@ -790,9 +790,9 @@ extern bool yb_enable_new_relation_fastpath_write_in_txn_blocks;
 extern bool yb_debug_log_docdb_error_backtrace;
 
 /*
- * Keep the PG error context on errors received from DocDB, which hide it by
- * default.  Not a GUC: set by a process whose context is the only report of
- * what it was doing, such as a logical replication worker.
+ * Keep the PG error context in errors received from DocDB.  It is hidden by
+ * default.  Not a GUC: logical replication workers set it, because their
+ * context is the only way to see which change failed.
  */
 extern bool yb_keep_docdb_error_context;
 

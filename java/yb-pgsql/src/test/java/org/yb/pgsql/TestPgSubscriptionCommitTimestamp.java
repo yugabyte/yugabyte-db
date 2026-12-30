@@ -30,19 +30,18 @@ import org.yb.client.TestUtils;
 /**
  * Applying UPDATEs and DELETEs with track_commit_timestamp on.
  *
- * Before applying an UPDATE or DELETE to a row it found, the apply worker asks
- * GetTupleTransactionInfo for the origin of the transaction that wrote the
- * local row, and reports update_origin_differs or delete_origin_differs when it
- * is not the subscription's.  A DocDB row has no xmin: what reads as one is the
- * length header of the tuple the row was formed into, shifted left by two.
- * Looked up as a transaction, that finds whatever local transaction happens to
- * have that number.
+ * Before an UPDATE or DELETE, the apply worker checks which origin wrote the
+ * local row (GetTupleTransactionInfo), and reports update_origin_differs or
+ * delete_origin_differs if it is not the subscription's.  It looks this up by
+ * the row's xmin, which a DocDB row doesn't have.  Reading it anyway returns a
+ * number that depends on the row's length, and that number can match an
+ * unrelated local transaction.
  *
- * The test commits local transactions, which have no origin, up to a chosen
- * number T, and sizes the replicated rows so the tuple formed from each local
- * row reads as T.  The worker must not report a conflict for them.
+ * The test creates such a match: it commits local transactions up to number T,
+ * and uses rows whose length makes their xmin read as T.  The worker must not
+ * report a conflict for them.
  *
- * In a class of its own because the setting can only be changed at server
+ * This is a separate class because the setting can only be changed at server
  * start.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
@@ -55,10 +54,10 @@ public class TestPgSubscriptionCommitTimestamp extends BasePgSubscriptionApplyTe
   }
 
   /**
-   * Smallest transaction number this test aims at: the tuple of an (int, text)
-   * row whose text needs a 4-byte varlena header, that is longer than 126
-   * bytes, is 24 bytes of header, 4 of int, 4 of varlena header and the text,
-   * and 4 * (32 + 127) = 636.
+   * Smallest transaction number this test can use.  The number is 4 times the
+   * length of an (int, text) row: 24 bytes of row header, 4 for the int, 4 for
+   * the varlena header, and the text.  The text must be longer than 126 bytes
+   * to have a 4-byte varlena header, so 4 * (32 + 127) = 636.
    */
   private static final long MIN_TARGET_XID = 636;
 

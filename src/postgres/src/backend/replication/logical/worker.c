@@ -759,13 +759,11 @@ begin_replication_step(void)
 	PushActiveSnapshot(GetTransactionSnapshot());
 
 	/*
-	 * YB: left to the tablet, a transaction's read time is the tablet's safe
-	 * time, which an operation still in flight there can hold below this
-	 * worker's previous commit; a write to a row that commit wrote then fails
-	 * as a serialization conflict.  Take it from this node's clock instead,
-	 * which is past that commit.  After the snapshot, because under READ
-	 * COMMITTED taking one resets the read point.  SERIALIZABLE always lets
-	 * the tablet pick it.
+	 * YB: Pick the read time on this node, so that it is after this worker's
+	 * previous commit.  A tablet can pick an earlier one, and then a write to a
+	 * row changed by that commit fails.  Do this after taking the snapshot,
+	 * because that resets the read point under READ COMMITTED.  SERIALIZABLE has
+	 * no read time.
 	 */
 	if (IsYugaByteEnabled() && !IsolationIsSerializable())
 		HandleYBStatus(YBCPgEnsureReadPoint());
@@ -2931,9 +2929,8 @@ apply_handle_update(StringInfo s)
 	target_perminfo = list_nth(estate->es_rteperminfos, 0);
 
 	/*
-	 * YB: YB relations index updatedCols from YBFirstLowInvalidAttributeNumber,
-	 * not FirstLowInvalidHeapAttributeNumber (see analyze.c), so use the
-	 * relation's own base.
+	 * YB: the column bitmaps of YB relations use a different offset than PG's,
+	 * so get it from the relation.
 	 */
 	yb_minattr = YBGetFirstLowInvalidAttributeNumber(rel->localrel);
 
@@ -3849,10 +3846,8 @@ apply_handle_truncate(StringInfo s)
 	}
 
 	/*
-	 * YB: TRUNCATE is a DDL here.  It runs in the surrounding transaction, so
-	 * it applies atomically with the transaction's DML, and an error aborts
-	 * both.  That needs transactional DDL, which CREATE SUBSCRIPTION and
-	 * yb_acquire_subscription_lock check.
+	 * YB: Run TRUNCATE as a DDL inside the apply transaction, so that it commits
+	 * or aborts together with the transaction's other changes.
 	 */
 	if (IsYugaByteEnabled())
 		YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
@@ -6139,9 +6134,9 @@ SetupApplyOrSyncWorker(int worker_slot)
 	Assert(am_tablesync_worker() || am_sequencesync_worker() || am_leader_apply_worker());
 
 	/*
-	 * YB: the context names the failing change and carries the finish LSN that
-	 * ALTER SUBSCRIPTION ... SKIP needs.  Without it a conflict raised by
-	 * storage, such as a duplicate key, could not be skipped.
+	 * YB: keep the error context in DocDB errors, such as a duplicate key.  It
+	 * shows which change failed and has the LSN for ALTER SUBSCRIPTION ...
+	 * SKIP.
 	 */
 	yb_keep_docdb_error_context = true;
 
@@ -6682,11 +6677,10 @@ yb_acquire_subscription_lock(void)
 	 * invalidation messages applied by AcceptInvalidationMessages, which
 	 * needs cluster-wide object locking and invalidation messages.  Without
 	 * them a cross-node DISABLE or DROP would go unnoticed.  The worker's
-	 * catalog writes, and a replicated TRUNCATE, which joins the apply
-	 * transaction, need transactional DDL.  CREATE SUBSCRIPTION checks the
-	 * same, but the settings can change after it.  The launcher starts the
-	 * worker again every wal_retrieve_retry_interval, so it starts once they
-	 * are on.
+	 * catalog writes and TRUNCATE need transactional DDL.  CREATE SUBSCRIPTION
+	 * checks the same, but the settings can change after it.  The launcher
+	 * starts the worker again every wal_retrieve_retry_interval, so it starts
+	 * once they are on.
 	 */
 	StartTransactionCommand();
 	supported = YbSubscriptionsSupported();
@@ -6755,10 +6749,10 @@ yb_acquire_subscription_lock(void)
 }
 
 /*
- * Discard an origin's in-memory progress before a worker resumes from it.
- * A drop clears it only on the node that ran the drop, and origin IDs are
- * reused, so another node may hold a dropped origin's stale progress.  With no
- * durable progress yet, the worker starts from the slot's confirmed position.
+ * Reset an origin's progress on this node before a worker uses it.  The
+ * progress is only in memory, and it can belong to a dropped origin with the
+ * same ID, because a drop clears it only on the node that runs the drop.
+ * After the reset, the worker starts from the slot's confirmed position.
  */
 void
 yb_reset_origin_progress(ReplOriginId originid)

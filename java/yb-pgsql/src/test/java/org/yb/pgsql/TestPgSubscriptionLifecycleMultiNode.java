@@ -889,16 +889,14 @@ public class TestPgSubscriptionLifecycleMultiNode
   }
 
   /**
-   * The apply worker clears subskiplsn once it has skipped the transaction,
-   * and bumps the catalog version doing so.  Without the bump, a session on
-   * another node that has the row cached writes the old subskiplsn back with
-   * its next ALTER SUBSCRIPTION.
+   * After skipping a transaction, the apply worker clears subskiplsn and bumps the catalog version.
+   * Without the bump, a session on another node that has the old row cached would write the old
+   * subskiplsn back with its next ALTER SUBSCRIPTION.
    *
-   * Any other version bump between that session caching the row and its
-   * ALTER would refresh the row by itself.  So the session runs SKIP while
-   * the worker is down between retries, then caches the row with a statement
-   * that reads it and fails; only after that does the worker restart and
-   * clear subskiplsn.
+   * No other version bump may happen between the session caching the row and running ALTER, because
+   * that would refresh the row too.  So the session runs SKIP while the worker waits to restart,
+   * and then caches the row with a statement that reads it and fails.  Only then does the worker
+   * restart and clear subskiplsn.
    */
   @Test
   public void testSkipLsnClearReachesOtherNodes() throws Exception {

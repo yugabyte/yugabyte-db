@@ -321,10 +321,9 @@ parse_subscription_options(ParseState *pstate, List *stmt_options,
 			opts->twophase = defGetBoolean(defel);
 
 			/*
-			 * YB: applying a PREPARE prepares the transaction here, and YB
-			 * does not support PREPARE TRANSACTION.  Without two_phase, a
-			 * publisher's prepared transaction arrives as an ordinary one
-			 * when it commits.
+			 * YB: two_phase needs PREPARE TRANSACTION, which YB doesn't
+			 * support.  Without two_phase, a prepared transaction is
+			 * replicated as an ordinary one when it commits.
 			 */
 			if (IsYugaByteEnabled() && opts->twophase)
 				ereport(ERROR,
@@ -2384,8 +2383,8 @@ AlterSubscription(ParseState *pstate, AlterSubscriptionStmt *stmt,
 				 * If the user sets subskiplsn, we do a sanity check to make
 				 * sure that the specified LSN is a probable value.
 				 *
-				 * YB: origin progress is node-local, and the apply worker may
-				 * have last run on another node, so it cannot bound the LSN.
+				 * YB: skip this check.  Each node has its own origin progress,
+				 * and the apply worker may have last run on another node.
 				 */
 				if (XLogRecPtrIsValid(opts.lsn) && !IsYugaByteEnabled())
 				{
