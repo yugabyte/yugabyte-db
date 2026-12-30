@@ -2,7 +2,93 @@ cmake_minimum_required(VERSION 3.10)
 
 project(odyssey C)
 
-add_extra_yb_flags_in_odyssey()
+# YB: The interface between the pooler and whoever builds it. A project that
+# embeds this directory sets these before its add_subdirectory(), see
+# yb_setup_odyssey() in yugabyte-db's cmake_modules/YugabyteFunctions.cmake.
+#
+# The headers shared with PostgreSQL and the tserver always come from the sibling
+# directory ../protocol, which therefore has to be there in a standalone build too.
+#
+# PostgreSQL:
+#   POSTGRESQL_LIBRARY         libpgcommon
+#   POSTGRESQL_LIBPGPORT       libpgport
+#   POSTGRESQL_INCLUDE_DIR     server headers
+#   PQ_LIBRARY                 libpq
+#
+# Host product's implementation of sources/yb_host_platform.h:
+#   YB_OD_PLATFORM_SOURCES     Has to define every function of that header, most
+#                              importantly yb_host_server_password(), which provides
+#                              the password for logging in to the server.
+#                              Default: yb_host_platform.c. It provides no password, so
+#                              a pooler built with it refuses to start.
+#   YB_OD_PLATFORM_LIBRARIES   libraries these sources need
+#
+# Linking and targets:
+#   OD_EXTRA_EXE_LINKER_FLAGS  linker flags (a string)
+#   OD_EXTRA_LIBRARIES         libraries to link the pooler with
+#   OD_EXTRA_DEPENDENCIES      targets to build before any pooler source
+#   OD_BUILD_TESTS             ON builds test/ and stress/. Default: OFF. Works only
+#                              inside yugabyte-db's build: it needs YB_BUILD_ROOT,
+#                              a gtest target and C++.
+#   OD_SKIP_PAM                ON leaves out PAM. By default PAM, LDAP and
+#                              Prometheus support is built if the library is found.
+
+if(OD_BUILD_TESTS AND NOT YB_BUILD_ROOT)
+    message(FATAL_ERROR "OD_BUILD_TESTS needs YB_BUILD_ROOT, the tests are built only as part of yugabyte-db")
+endif()
+
+# YB: Compiler flags of the pooler, machinarium and kiwi, whoever builds them. An
+# embedding project's own flags, such as yugabyte-db's -Werror, apply as well.
+#
+# Flags common to C and C++.
+# TODO: Add -Werror=strict-prototypes
+add_compile_options(
+    -Werror=enum-conversion
+    -Wformat-nonliteral
+    -Wno-missing-field-initializers
+    -Wno-unused-but-set-variable
+    -Wno-unused-function
+    -Wno-unused-parameter
+    -Wno-unused-variable
+    # This is needed to e.g. have access to pthread_setname_np when including pthread.h.
+    -D_GNU_SOURCE)
+string(APPEND CMAKE_C_FLAGS " -Wno-strict-prototypes")
+
+if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    add_compile_options(
+        -Wno-language-extension-token
+        -Wno-shorten-64-to-32
+        -Wno-static-in-inline
+        -Wno-pointer-bool-conversion
+        -Wno-newline-eof)
+else()
+    # https://gist.githubusercontent.com/mbautin/323dd6fe9c6685377288397d4adf826c/raw
+    string(APPEND CMAKE_C_FLAGS " -Wno-incompatible-pointer-types")
+endif()
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    add_compile_options(-Wno-pedantic)
+    if(CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 12)
+        # To work around:
+        # https://gist.github.com/mbautin/c4d4193ff1c2c310ff6ed4d8a01bd385
+        add_compile_options(-Wno-address)
+    endif()
+endif()
+
+set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${OD_EXTRA_EXE_LINKER_FLAGS}")
+
+set(od_binary "odyssey")
+
+# YB: Part of this build, instead of the nested cmake runs of BuildMachinarium
+# and BuildKiwi. They come first because subdirectories inherit the flags,
+# definitions and include directories set so far, and the ones below are for
+# odyssey only.
+set(MACHINARIUM_INCLUDE_DIRS "${PROJECT_SOURCE_DIR}/third_party/machinarium/sources")
+set(MACHINARIUM_LIBRARIES "machine_library_static")
+set(KIWI_INCLUDE_DIRS "${PROJECT_SOURCE_DIR}/third_party/kiwi")
+set(KIWI_LIBRARIES "kw_library_static")
+set(YB_OD_INCLUDE_DIRS "${PROJECT_SOURCE_DIR}/../protocol")
+add_subdirectory(third_party/machinarium)
+add_subdirectory(third_party/kiwi)
 
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH}
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
@@ -202,7 +288,7 @@ set(od_libraries ${od_libraries} ${KIWI_LIBRARIES})
 include_directories(${KIWI_INCLUDE_DIRS})
 
 # YB: headers shared with Postgres and the tserver; kiwi includes one of them too
-include_directories("${PROJECT_SOURCE_DIR}/../protocol")
+include_directories("${YB_OD_INCLUDE_DIRS}")
 
 message(STATUS "")
 message(STATUS "Odyssey (version: ${OD_VERSION_NUMBER}-${OD_VERSION_GIT}-${OD_VERSION_BUILD})")
@@ -250,5 +336,7 @@ if (LDAP_FOUND)
 endif()
 
 add_subdirectory(sources)
-add_subdirectory(test)
-add_subdirectory(stress)
+if(OD_BUILD_TESTS) # YB
+    add_subdirectory(test)
+    add_subdirectory(stress)
+endif()
