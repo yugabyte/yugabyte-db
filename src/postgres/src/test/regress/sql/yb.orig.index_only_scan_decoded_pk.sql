@@ -418,7 +418,8 @@ INSERT INTO t_gin SELECT i, ('["tag_' || i || '"]')::jsonb FROM generate_series(
 CREATE INDEX t_gin_tags ON t_gin USING gin(tags);
 ANALYZE t_gin;
 
-:explain SELECT id FROM t_gin WHERE tags @> '"tag_5"';
+-- Without the hint, the planner chooses a sequential scan of the 80 rows.
+/*+ NoSeqScan(t_gin) */ :explain SELECT id FROM t_gin WHERE tags @> '"tag_5"';
 
 -- Test: vector index should not use decoded PK
 CREATE EXTENSION IF NOT EXISTS vector;

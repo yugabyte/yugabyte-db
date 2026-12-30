@@ -36,3 +36,9 @@ test: yb.orig.scan_cost_consistency
 test: yb.orig.join_cost_skip_rows_setup
 
 test: yb.orig.join_cost_skip_rows
+
+# Dependency for the ybgin cost parity tests
+test: yb.orig.ybgin_cost_parity_setup
+
+test: yb.orig.ybgin_cost_parity
+test: yb.orig.ybgin_join_cost_parity
