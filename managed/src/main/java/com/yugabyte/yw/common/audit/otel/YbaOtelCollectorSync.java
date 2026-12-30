@@ -305,7 +305,7 @@ public class YbaOtelCollectorSync {
     return files.isEmpty() || tagsByProvider.isEmpty()
         ? null
         : new YbaLogsExport(
-            files, tagsByProvider, dir.resolve(STORAGE_DIR).toString(), Util.getHostname());
+            files, tagsByProvider, dir.resolve(STORAGE_DIR).toString(), Util.getYwHostnameOrIP());
   }
 
   /** A shell script, which run_otel_collector.sh sources. */

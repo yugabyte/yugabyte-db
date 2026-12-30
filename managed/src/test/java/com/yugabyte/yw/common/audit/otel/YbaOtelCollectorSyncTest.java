@@ -487,7 +487,7 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
             .replace(dir.toString(), "/opt/yugabyte/data/otel-collector")
             .replace(envName, "PASSWORD_ENV")
             .replace(provider.toString(), "PROVIDER_UUID")
-            .replace("host.name: " + Util.getHostname(), "host.name: HOST"));
+            .replace("host.name: " + Util.getYwHostnameOrIP(), "host.name: HOST"));
     Path env = dir.resolve("secrets/collector.env");
     assertEquals(envName + "='p'\\''a$s'\n", Files.readString(env));
     assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(env)));

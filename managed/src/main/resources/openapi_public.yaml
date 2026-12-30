@@ -6603,6 +6603,8 @@ paths:
           $ref: '#/components/responses/YbaTelemetryConfigResp'
         '400':
           description: Invalid input
+        '404':
+          description: Not found
         '500':
           description: Server error
       security:
@@ -17374,7 +17376,8 @@ components:
       x-yba-api-visibility: preview
     YbaLogSource:
       title: YbaLogSource
-      description: 'YbaLogSource
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>YbaLogSource
 
 
         A log to export: YBA''s own, that of yba-ctl or that of the BYOC API proxy.
@@ -17392,10 +17395,13 @@ components:
       - YBA_LOG_SOURCE_YBA
       - YBA_LOG_SOURCE_YBA_CTL
       - YBA_LOG_SOURCE_BYOC_API_PROXY
+      x-yba-api-visibility: preview
+      x-yba-api-since: 2026.2.0.0
     YbaLogsExportSpec:
       title: YbaLogsExportSpec
       type: object
-      description: 'YbaLogsExportSpec
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>YbaLogsExportSpec
 
 
         Export of the logs of YBA and the services next to it. YBA''s audit log is
@@ -17423,10 +17429,13 @@ components:
           items:
             $ref: '#/components/schemas/UniverseExporterConfig'
           minItems: 1
+      x-yba-api-visibility: preview
+      x-yba-api-since: 2026.2.0.0
     YbaTelemetryConfig:
       title: YbaTelemetryConfig
       type: object
-      description: 'YbaTelemetryConfig
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>YbaTelemetryConfig
 
 
         What YBA exports about itself. An omitted property turns its export off. Part
@@ -17438,6 +17447,8 @@ components:
       properties:
         logs_export_config:
           $ref: '#/components/schemas/YbaLogsExportSpec'
+      x-yba-api-visibility: preview
+      x-yba-api-since: 2026.2.0.0
   responses:
     AeonIntegrationListResp:
       description: List of Aeon integrations

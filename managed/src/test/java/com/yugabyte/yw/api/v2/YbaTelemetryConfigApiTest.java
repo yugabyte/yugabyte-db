@@ -52,7 +52,6 @@ public class YbaTelemetryConfigApiTest extends FakeDBApplication {
   public void setUp() {
     customer = ModelFactory.testCustomer();
     api = api(ModelFactory.testUser(customer));
-    when(mockTelemetryProviderService.getOrBadRequest(any())).thenCallRealMethod();
     when(mockTelemetryProviderService.get(any())).thenCallRealMethod();
     when(mockTelemetryProviderService.list(any(Set.class))).thenCallRealMethod();
     when(mockTelemetryProviderService.isProviderInUse(any(), any())).thenCallRealMethod();
@@ -129,9 +128,18 @@ public class YbaTelemetryConfigApiTest extends FakeDBApplication {
         400, "BYOC_API_PROXY", config(YbaLogSource.YBA_LOG_SOURCE_BYOC_API_PROXY, provider));
     assertRejected(400, "DYNATRACE", config(YbaLogSource.YBA_LOG_SOURCE_YBA, dynatrace));
     assertRejected(400, "Duplicate", config(YbaLogSource.YBA_LOG_SOURCE_YBA, provider, provider));
-    assertRejected(
-        400, "Invalid Telemetry", config(YbaLogSource.YBA_LOG_SOURCE_YBA, UUID.randomUUID()));
     assertRejected(400, "exporters", config(YbaLogSource.YBA_LOG_SOURCE_YBA));
+    assertRejected(400, "null", config(null, provider));
+    YbaTelemetryConfig nullExporter = config(YbaLogSource.YBA_LOG_SOURCE_YBA);
+    nullExporter.getLogsExportConfig().addExportersItem(null);
+    assertRejected(400, "null", nullExporter);
+  }
+
+  @Test
+  public void aMissingProviderIsNotFound() {
+    UUID missing = UUID.randomUUID();
+
+    assertRejected(404, missing.toString(), config(YbaLogSource.YBA_LOG_SOURCE_YBA, missing));
   }
 
   @Test

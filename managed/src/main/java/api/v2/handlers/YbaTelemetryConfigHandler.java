@@ -3,6 +3,7 @@
 package api.v2.handlers;
 
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.NOT_FOUND;
 
 import api.v2.mappers.YbaTelemetryConfigMapper;
 import com.google.inject.Inject;
@@ -10,6 +11,7 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.audit.otel.YbaOtelCollectorSync;
 import com.yugabyte.yw.common.export.YbaLogSource;
 import com.yugabyte.yw.common.export.YbaLogsExportConfig;
+import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.YbaTelemetryConfig;
 import com.yugabyte.yw.models.helpers.TelemetryProviderService;
 import com.yugabyte.yw.models.helpers.exporters.UniverseExporterConfig;
@@ -47,15 +49,22 @@ public class YbaTelemetryConfigHandler {
 
   private void validate(YbaLogsExportConfig logs) {
     for (YbaLogSource source : logs.getSources()) {
-      if (ybaOtelCollectorSync.logFile(source).isEmpty()) {
+      if (source == null || ybaOtelCollectorSync.logFile(source).isEmpty()) {
         throw new PlatformServiceException(
             BAD_REQUEST, "This YBA cannot export the logs of " + source);
       }
     }
     Set<UUID> exporters = new HashSet<>();
     for (UniverseExporterConfig exporter : logs.getExporters()) {
+      if (exporter == null) {
+        throw new PlatformServiceException(BAD_REQUEST, "An exporter cannot be null");
+      }
       UUID uuid = exporter.getExporterUuid();
-      ProviderType type = telemetryProviderService.getOrBadRequest(uuid).getConfig().getType();
+      TelemetryProvider provider = telemetryProviderService.get(uuid);
+      if (provider == null) {
+        throw new PlatformServiceException(NOT_FOUND, "No telemetry provider with UUID " + uuid);
+      }
+      ProviderType type = provider.getConfig().getType();
       if (!LOG_PROVIDERS.contains(type)) {
         throw new PlatformServiceException(
             BAD_REQUEST, "YBA's logs cannot be exported to a provider of type " + type);

@@ -13,3 +13,5 @@ x-enum-varnames:
   - YBA_LOG_SOURCE_YBA
   - YBA_LOG_SOURCE_YBA_CTL
   - YBA_LOG_SOURCE_BYOC_API_PROXY
+x-yba-api-visibility: preview
+x-yba-api-since: 2026.2.0.0

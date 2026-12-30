@@ -22,3 +22,5 @@ properties:
     items:
       $ref: "./UniverseExporterConfig.yaml"
     minItems: 1
+x-yba-api-visibility: preview
+x-yba-api-since: 2026.2.0.0

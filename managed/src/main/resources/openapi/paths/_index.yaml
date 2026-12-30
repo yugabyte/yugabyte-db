@@ -6220,6 +6220,8 @@
         $ref: "../components/responses/YbaTelemetryConfigResp.yaml"
       '400':
         description: Invalid input
+      '404':
+        description: Not found
       '500':
         description: Server error
     security:
