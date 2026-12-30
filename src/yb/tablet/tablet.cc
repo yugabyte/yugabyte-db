@@ -4551,8 +4551,9 @@ Result<std::shared_ptr<YBSession>> Tablet::GetSessionForVerifyOrBackfill(
     return STATUS_FORMAT(IllegalState, "Client future is not set up for $0", tablet_id());
   }
 
-  // With a clock, writes to the index propagate it, so their Raft hybrid times are not below the
-  // backfill time that the records are written at.
+  // Pass the clock so that each index write carries our current time. The index tablet's leader
+  // then picks a Raft hybrid time above the backfill time stored in the records, even if its own
+  // clock is behind.
   return std::make_shared<YBSession>(client_future_.get(), deadline, clock_);
 }
 
