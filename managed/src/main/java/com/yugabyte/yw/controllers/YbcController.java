@@ -144,11 +144,6 @@ public class YbcController extends AuthenticatedController {
   /**
    * API that upgrades ybc gflags
    *
-   * <p>Always restarts YB-Controller, so upgradeOption Non-Restart is rejected. On VM and on
-   * Kubernetes without YBDB inbuilt YBC, Rolling and Non-Rolling both restart every YB-Controller
-   * at once. With YBDB inbuilt YBC, the tserver pods are restarted by a Helm upgrade: one at a time
-   * for Rolling, all at once for Non-Rolling.
-   *
    * @param customerUUID
    * @param universeUUID
    * @param request
