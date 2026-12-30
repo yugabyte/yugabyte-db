@@ -70,6 +70,26 @@ func CreateGroupUtil(cmd *cobra.Command, groupName string, roles []string, authC
 // UpdateGroupUtil executes the update groupMapping command
 func UpdateGroupUtil(params UpdateParams) {
 	authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
+	group := updateGroup(authAPI, params)
+	logrus.Info(
+		fmt.Sprintf(
+			"Group %s updated successfully\n",
+			formatter.Colorize(group.GetGroupIdentifier(), formatter.GreenColor),
+		),
+	)
+	// Print the group by UUID: a name lookup could match a group added since the update.
+	for _, g := range getGroupList(authAPI, "", group.GetGroupIdentifier()) {
+		if g.GetUuid() == group.GetUuid() {
+			printGroupList(authAPI, []ybav2client.AuthGroupToRolesMapping{g})
+		}
+	}
+}
+
+// updateGroup sends the role changes for the one group that params names, and returns it.
+func updateGroup(
+	authAPI *ybaAuthClient.AuthAPIClient,
+	params UpdateParams,
+) ybav2client.AuthGroupToRolesMapping {
 	group := mustGetOneGroup(authAPI, params.groupName, false)
 	if len(params.roleResourceDefinition) > 0 {
 		group.SetRoleResourceDefinitions(
@@ -110,15 +130,7 @@ func UpdateGroupUtil(params UpdateParams) {
 		errMessage := util.ErrorFromHTTPResponse(response, err, "Group", "Update")
 		logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
 	}
-	logrus.Info(
-		fmt.Sprintf(
-			"Group %s updated successfully\n",
-			formatter.Colorize(group.GetGroupIdentifier(), formatter.GreenColor),
-		),
-	)
-	printGroupList(authAPI, []ybav2client.AuthGroupToRolesMapping{
-		mustGetOneGroup(authAPI, group.GetGroupIdentifier(), false),
-	})
+	return group
 }
 
 // DeleteGroupUtil executes the delete groupMapping command
