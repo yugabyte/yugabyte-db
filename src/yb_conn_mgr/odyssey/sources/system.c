@@ -15,8 +15,6 @@
 
 #include <ysql_conn_mgr_stats.h>
 
-#include "sources/yb_host_platform.h"
-
 /* Max number connection attempts during the warmup process. */
 #define YB_MAX_CONNECTION_ATTEMPTS 10
 
@@ -680,14 +678,6 @@ void od_system_config_reload(od_system_t *system)
 	od_log(&instance->logger, "config", NULL, NULL,
 	       "importing changes from '%s'", instance->config_file);
 
-	/* YB: Before anything of the running configuration is touched. */
-	char *yb_password = yb_host_server_password();
-	if (yb_password == NULL) {
-		od_error(&instance->logger, "config", NULL, NULL,
-			 "the host platform returned no server password, keeping the running configuration");
-		return;
-	}
-
 	pthread_mutex_lock(&router->rules.mu);
 
 	od_rules_cleanup(&router->rules);
@@ -714,7 +704,6 @@ void od_system_config_reload(od_system_t *system)
 		pthread_mutex_unlock(&router->rules.mu);
 		od_config_free(&config);
 		od_rules_free(&rules);
-		free(yb_password);
 		return;
 	}
 
@@ -723,7 +712,6 @@ void od_system_config_reload(od_system_t *system)
 		pthread_mutex_unlock(&router->rules.mu);
 		od_config_free(&config);
 		od_rules_free(&rules);
-		free(yb_password);
 		return;
 	}
 
@@ -732,14 +720,12 @@ void od_system_config_reload(od_system_t *system)
 		pthread_mutex_unlock(&router->rules.mu);
 		od_config_free(&config);
 		od_rules_free(&rules);
-		free(yb_password);
 		return;
 	}
 
 	/* YB: Set the server password on all rules on config reload */
 	yb_read_conf_from_env_var(&rules, &config, &instance->logger,
-				  yb_password);
-	free(yb_password);
+				  instance->yb_server_password);
 
 	od_config_reload(&instance->config, &config);
 	/* YB: Update log_debug variable in logger as well */

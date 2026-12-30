@@ -13,7 +13,7 @@ extern int od_config_reader_import(od_config_t *, od_rules_t *, od_error_t *,
 				   od_extention_t *, od_global_t *,
 				   od_hba_rules_t *, char *);
 
-/* YB: The last argument is the result of yb_host_server_password(), not NULL. */
+/* YB: The last argument is od_instance_t.yb_server_password, not NULL. */
 extern void yb_read_conf_from_env_var(od_rules_t *, od_config_t *,
 		      od_logger_t *, const char *);
 

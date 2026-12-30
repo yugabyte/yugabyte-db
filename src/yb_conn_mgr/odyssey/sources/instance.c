@@ -33,6 +33,7 @@ void od_instance_init(od_instance_t *instance)
 	instance->config_file = NULL;
 	instance->shutdown_worker_id = INVALID_COROUTINE_ID;
 	instance->yb_stats = NULL;
+	instance->yb_server_password = NULL;
 
 	sigset_t mask;
 	sigemptyset(&mask);
@@ -54,6 +55,7 @@ void od_instance_free(od_instance_t *instance)
 	// as mallocd on start
 	free(instance->config_file);
 	free(instance->exec_path);
+	free(instance->yb_server_password);
 	od_logger_close(&instance->logger);
 	machinarium_free();
 }
@@ -249,15 +251,14 @@ int od_instance_main(od_instance_t *instance, int argc, char **argv)
 		}
 	}
 
-	char *yb_password = yb_host_server_password();
-	if (yb_password == NULL) {
+	instance->yb_server_password = yb_host_server_password();
+	if (instance->yb_server_password == NULL) {
 		od_error(&instance->logger, "config", NULL, NULL,
 			 "the host platform returned no server password, refusing to start");
 		goto error;
 	}
 	yb_read_conf_from_env_var(&router.rules, &instance->config,
-				 &instance->logger, yb_password);
-	free(yb_password);
+				 &instance->logger, instance->yb_server_password);
 
 #ifdef PROM_FOUND
 	rc = od_prom_metrics_init(cron.metrics);

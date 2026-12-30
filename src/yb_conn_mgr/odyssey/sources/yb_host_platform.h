@@ -25,14 +25,11 @@ extern "C" {
 
 /*
  * Returns the password that the pooler logs in to the server with, or NULL when
- * the host provides none: the pooler then refuses to start, and a running one
- * ignores the config reload. An empty string counts as a password. The caller
- * releases the result with free().
+ * the host provides none: the pooler then refuses to start. An empty string
+ * counts as a password. The caller releases the result with free().
  *
- * Called at startup and on each config reload. A changed password applies to
- * clients that connect after the reload. Clients that are already connected
- * keep the old one until they disconnect, also for new server connections
- * opened to run their queries, so the server has to accept both meanwhile.
+ * Called once, at startup. The pooler uses the result for its whole lifetime,
+ * so a host that changes the password has to restart the pooler.
  */
 char *yb_host_server_password(void);
 
