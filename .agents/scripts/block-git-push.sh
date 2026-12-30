@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
-# block-git-push: refuse a raw `git push` and name the helper instead.
+# block-git-push: refuse a raw `git push` of yugabyte-db and name the helper
+# instead. Pushes of other repos go through.
 #
 # One script, three registrations. Neither harness filters precisely enough to
 # be trusted, so the script reads the command off stdin and decides for itself:
 #
 #   PreToolUse            Claude. `matcher` sees the tool name only, so this
 #                         runs on every Bash call.
-#   beforeShellExecution  Cursor, from .cursor/hooks.json. This one is also the
-#                         enforcement on that side -- Cursor has no equivalent
-#                         of `permissions.deny` -- so its matcher deliberately
-#                         over-includes (any word "push") and the check below
-#                         narrows. A tighter matcher there would mean a push
-#                         spelling it missed ran unblocked.
+#   beforeShellExecution  Cursor, from .cursor/hooks.json. Its matcher
+#                         deliberately over-includes (any word "push") and the
+#                         check below narrows. A tighter matcher there would
+#                         mean a push spelling it missed ran unblocked.
 #   preToolUse            Cursor's *import* of the Claude hook above. Cursor
 #                         reads .claude/settings.json, maps PreToolUse/Bash to
 #                         preToolUse/Shell, and drops the `if` condition, so
@@ -24,11 +23,10 @@
 # hook, but Cursor's own entry is failClosed, where no output blocks the
 # command -- so that one gets an explicit neutral answer instead.
 #
-# Enforcement never rests here: `permissions.deny` refuses the push on the
-# Claude side and failClosed covers a crash on the Cursor side, so a miss in
-# this script costs the message, never the block.
+# On the Claude side this script is the only block: a `permissions.deny` rule
+# cannot tell repos apart, so it would refuse pushes of every repo.
 
-msg='Blocked: raw git push is disabled. Use .agents/scripts/git-push.sh instead. '
+msg='Blocked: raw git push is disabled for yugabyte-db. Use .agents/scripts/git-push.sh instead. '
 msg+='It pushes to your fork, or to upstream when the branch is a '
 msg+='feature-stack/<feature>/<change> stack branch.'
 
@@ -88,5 +86,57 @@ print(t.get("command") or d.get("command") or "")' 2>/dev/null)
 printf '%s' "$command" \
   | grep -Eq '(^|[[:space:];&|(])git([[:space:]]+-[^[:space:];&|]*([[:space:]]+[^-[:space:];&|][^[:space:];&|]*)?)*[[:space:]]+push([[:space:];&|)]|$)' \
   || no_opinion
+
+# Succeeds only if every push in the command is surely of another repo. Anything
+# it cannot follow, such as a variable or a subshell, counts as yugabyte-db.
+pushes_other_repo() {
+  printf '%s' "$payload" | python3 -c 'import json, os, re, shlex, subprocess, sys
+
+PUSH = r"(?:^|[\s;&|(])git(?:\s+-[^\s;&|]*(?:\s+[^-\s;&|][^\s;&|]*)?)*\s+push(?=[\s;&|)]|$)"
+YB_DB = r"yugabyte-db(\.git)?/?(\s|$)"
+
+d = json.load(sys.stdin)
+command = (d.get("tool_input") or {}).get("command") or d["command"]
+if re.search(r"[`$(){}]|\bGIT_|\bpushd\b|\bpopd\b", command):
+    sys.exit(1)
+
+lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
+lexer.commenters = ""
+segments, operators = [[]], [";"]
+for token in lexer:
+    if re.fullmatch(r"[;&|]+", token):
+        segments.append([])
+        operators.append(token)
+    else:
+        segments[-1].append(token)
+operators.append(";")
+
+def enter(cwd, path):
+    path = os.path.join(cwd, os.path.expanduser(path))
+    if not os.path.isdir(path):
+        sys.exit(1)
+    return path
+
+cwd = enter("/", d["cwd"])
+pushes = 0
+for i, words in enumerate(segments):
+    if words[:1] == ["cd"]:
+        if len(words) != 2 or not {operators[i], operators[i + 1]} <= {";", "&&"}:
+            sys.exit(1)
+        cwd = enter(cwd, words[1])
+    elif words[:1] == ["git"]:
+        repo, args = cwd, words[1:]
+        while args[:1] == ["-C"] and len(args) > 1:
+            repo, args = enter(repo, args[1]), args[2:]
+        if args[:1] != ["push"]:
+            continue
+        pushes += 1
+        remotes = subprocess.check_output(["git", "-C", repo, "remote", "-v"], text=True)
+        if not remotes or re.search(YB_DB, remotes) or any(re.search(YB_DB, a) for a in args):
+            sys.exit(1)
+sys.exit(pushes == 0 or pushes != len(re.findall(PUSH, command)))' 2>/dev/null
+}
+
+pushes_other_repo && no_opinion
 
 deny
