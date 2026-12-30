@@ -30,9 +30,9 @@ struct BufferingSettings;
 
 class PgFKReferenceCache {
  public:
-  struct IntentOptions {
+  struct TableInfo {
     YbcPgTableLocalityInfo locality_info;
-    bool is_deferred;
+    bool is_private_to_txn;
   };
 
   PgFKReferenceCache(
@@ -43,9 +43,10 @@ class PgFKReferenceCache {
   void DeleteReference(const LightweightTableYbctid& key);
   void AddReference(const LightweightTableYbctid& key);
   Result<bool> IsReferenceExists(
-      PgOid database_id, const LightweightTableYbctid& key, YbcPgTableLocalityInfo locality_info);
+      PgOid database_id, const LightweightTableYbctid& key, const TableInfo& table_info);
   Status AddIntent(
-      PgOid database_id, const LightweightTableYbctid& key, const IntentOptions& options);
+      PgOid database_id, const LightweightTableYbctid& key, const TableInfo& table_info,
+      bool is_deferred);
   void OnDeferredTriggersProcessingStarted();
 
  private:

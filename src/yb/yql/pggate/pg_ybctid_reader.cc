@@ -217,10 +217,15 @@ class YbctidReader::Impl {
       auto read_op = SharedField(read_op_with_table, &read_op_with_table->read_op);
       auto* expr_pb = read_op->read_request().add_targets();
       expr_pb->set_column_id(std::to_underlying(PgSystemAttrNum::kYBTupleId));
+      auto table_options = options;
+      if (options.private_tables && options.private_tables->contains(table_id)) {
+        read_op->read_request().set_read_at_in_txn_limit(true);
+        table_options.rowmark.reset();
+      }
       doc_ops_.push_back(std::make_unique<PgDocReadOp>(
           shared_session, &read_op_with_table->table, std::move(read_op), request_sender));
       auto& doc_op = *doc_ops_.back();
-      RETURN_NOT_OK(ExecuteInit(doc_op, options));
+      RETURN_NOT_OK(ExecuteInit(doc_op, table_options));
       const auto ybctid_start = it++;
       if (!is_skip_locked) {
         for (const auto table_id = ybctid_start->table_id; it != end && it->table_id == table_id;) {

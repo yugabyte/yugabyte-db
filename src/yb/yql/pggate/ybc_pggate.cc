@@ -2248,7 +2248,8 @@ YbcStatus YBCForeignKeyReferenceExists(
     *source,
     [res, source, &locality_info](auto table_id, const auto& ybctid) -> Status {
     *res = VERIFY_RESULT(pgapi->ForeignKeyReferenceExists(
-        PgObjectId{source->database_oid, table_id}, ybctid, locality_info));
+        PgObjectId{source->database_oid, table_id}, ybctid,
+        {.locality_info = locality_info, .is_private_to_txn = source->is_private_to_txn}));
     return Status::OK();
   });
 }
@@ -2261,7 +2262,8 @@ YbcStatus YBCAddForeignKeyReferenceIntent(
       [source, &locality_info, is_deferred_trigger](auto table_id, const auto& ybctid) {
         return pgapi->AddForeignKeyReferenceIntent(
             PgObjectId{source->database_oid, table_id}, ybctid,
-            {.locality_info = locality_info, .is_deferred = is_deferred_trigger});
+            {.locality_info = locality_info, .is_private_to_txn = source->is_private_to_txn},
+            is_deferred_trigger);
       });
 }
 

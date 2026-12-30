@@ -5549,6 +5549,7 @@ YBCCreateYBTupleIdDescriptor(Oid db_oid, Oid table_relfilenode_oid, int nattrs)
 	result->attrs = mem + sizeof(YbcPgYBTupleIdDescriptor);
 	result->database_oid = db_oid;
 	result->table_relfilenode_oid = table_relfilenode_oid;
+	result->is_private_to_txn = false;
 	return result;
 }
 
@@ -11217,27 +11218,21 @@ YbIsIndexedTableNewInTxn(Relation index)
 }
 
 /*
- * Decides both halves of the skip intents optimization for one operation on rel. See
- * YbcPgSkipIntentsOptimizationInfo: the relation-static checks below decide
- * read_at_in_txn_limit and hold for the whole transaction, while the transaction-state checks
- * after them gate skip_intents alone and may disable the optimization for the rest of the
- * transaction.
+ * Whether operations on rel must read at in_txn_limit. Holds for the whole transaction.
  */
-static YbcPgSkipIntentsOptimizationInfo
-YbGetSkipIntentsOptimizationInfo(Relation rel, bool is_write)
+static bool
+YbReadsAtInTxnLimit(Relation rel)
 {
-	YbcPgSkipIntentsOptimizationInfo info = {0};
-
 	if (!YbIsRelationNewInTxn(rel))
 	{
 		elog(DEBUG3, "Skip intents not applicable: relation %u was neither created nor swapped in this txn", rel->rd_id);
-		return info;
+		return false;
 	}
 
 	if (rel->rd_id < FirstNormalObjectId)
 	{
 		elog(DEBUG3, "Skip intents not applicable: relation %u is a system catalog", rel->rd_id);
-		return info;
+		return false;
 	}
 
 	/*
@@ -11246,18 +11241,18 @@ YbGetSkipIntentsOptimizationInfo(Relation rel, bool is_write)
 	 */
 	YbFixSkipIntentsGucs();
 	if (!skip_intents_txn_state.enabled)
-		return info;
+		return false;
 
 	if (YbIsTempRelation(rel))
 	{
 		elog(DEBUG2, "Skip intents not applicable: relation %u is a temporary relation", rel->rd_id);
-		return info;
+		return false;
 	}
 
 	if (YbGetTableDistribution(rel) == YB_COLOCATED)
 	{
 		elog(DEBUG2, "Skip intents not applicable: relation %u is colocated", rel->rd_id);
-		return info;
+		return false;
 	}
 
 	/*
@@ -11271,7 +11266,7 @@ YbGetSkipIntentsOptimizationInfo(Relation rel, bool is_write)
 	if (rel->rd_rel->relkind == RELKIND_INDEX && !YbIsIndexedTableNewInTxn(rel))
 	{
 		elog(DEBUG2, "Skip intents not applicable: the table of index %u was neither created nor swapped in this txn", rel->rd_id);
-		return info;
+		return false;
 	}
 
 	/*
@@ -11279,7 +11274,37 @@ YbGetSkipIntentsOptimizationInfo(Relation rel, bool is_write)
 	 * regular db, so the read time has to account for them regardless of what the checks below
 	 * decide about this particular operation.
 	 */
-	info.read_at_in_txn_limit = true;
+	return true;
+}
+
+/*
+ * Whether no other session can see the storage of rel until this transaction commits, so its rows
+ * need no locks. A lock left in the intents db would also block this transaction's own fastpath
+ * writes, which do not carry its transaction id.
+ *
+ * Without transactional DDL other sessions see a relation as soon as it is created.
+ */
+bool
+YbIsRelationPrivateToTxn(Relation rel)
+{
+	return YBIsDdlTransactionBlockEnabled() && YbReadsAtInTxnLimit(rel);
+}
+
+/*
+ * Decides both halves of the skip intents optimization for one operation on rel. See
+ * YbcPgSkipIntentsOptimizationInfo: the relation-static checks below decide
+ * read_at_in_txn_limit and hold for the whole transaction, while the transaction-state checks
+ * after them gate skip_intents alone and may disable the optimization for the rest of the
+ * transaction.
+ */
+static YbcPgSkipIntentsOptimizationInfo
+YbGetSkipIntentsOptimizationInfo(Relation rel, bool is_write)
+{
+	YbcPgSkipIntentsOptimizationInfo info = {0};
+
+	info.read_at_in_txn_limit = YbReadsAtInTxnLimit(rel);
+	if (!info.read_at_in_txn_limit)
+		return info;
 
 	if (skip_intents_txn_state.disabled)
 		return info;

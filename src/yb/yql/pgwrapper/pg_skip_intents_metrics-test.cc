@@ -2785,5 +2785,202 @@ TEST_F(SkipIntentsMetricTest, RollbackToSavepointRestoresOriginalStorage) {
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), kNumRows + 1);
 }
 
+// A foreign key check must find a parent row that the same transaction wrote on the fastpath, and
+// must not leave a lock that blocks later fastpath writes to that row (#39809).
+// 1. Take the transaction's snapshot, then create the parent table and fill it on the fastpath.
+// 2. Insert a child row whose check cannot be answered from the foreign key reference cache.
+// 3. Delete both rows in the same transaction.
+// 4. Check that a child row without a parent is still rejected.
+TEST_P(SkipIntentsIsolationTest, ForeignKeyToNewTable) {
+  constexpr auto kNumRows = 10;
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
+  // Fail instead of hanging if a statement waits for a lock of its own transaction.
+  ASSERT_OK(conn.ExecuteFormat("SET statement_timeout = '$0s'", 15 * kTimeMultiplier));
+
+  struct TestCase {
+    std::string parent_key;
+    std::string before_begin;
+    std::string before_child_insert;
+  };
+  for (const auto& test_case : {
+      // The cache has no entries for the rows of a unique index.
+      TestCase{"UNIQUE", "", ""},
+      // The cache is full.
+      TestCase{"PRIMARY KEY", "SET yb_fk_references_cache_limit = 0", ""},
+      // ROLLBACK TO clears the cache.
+      TestCase{"PRIMARY KEY", "", "SAVEPOINT sp; ROLLBACK TO SAVEPOINT sp"}}) {
+    SCOPED_TRACE(Format(
+        "$0 $1 $2", test_case.parent_key, test_case.before_begin, test_case.before_child_insert));
+    ASSERT_OK(conn.Execute("RESET yb_fk_references_cache_limit"));
+    if (!test_case.before_begin.empty()) {
+      ASSERT_OK(conn.Execute(test_case.before_begin));
+    }
+
+    // Step 1
+    ASSERT_OK(conn.Execute("BEGIN"));
+    ASSERT_OK(conn.Fetch("SELECT count(*) FROM pg_class"));
+    ASSERT_OK(conn.ExecuteFormat(
+        "CREATE TABLE parent (id INT $0, v INT)", test_case.parent_key));
+    const auto writes_before = ASSERT_RESULT(GetSkipIntentsCount());
+    ASSERT_OK(conn.ExecuteFormat(
+        "INSERT INTO parent SELECT g, g FROM generate_series(1, $0) g", kNumRows));
+    ASSERT_GT(ASSERT_RESULT(GetSkipIntentsCount()), writes_before);
+    ASSERT_OK(conn.Execute(
+        "CREATE TABLE child (id INT PRIMARY KEY, parent_id INT REFERENCES parent (id))"));
+
+    // Step 2
+    if (!test_case.before_child_insert.empty()) {
+      ASSERT_OK(conn.Execute(test_case.before_child_insert));
+    }
+    ASSERT_OK(conn.Execute("INSERT INTO child VALUES (1, 5), (2, 6)"));
+
+    // Step 3
+    ASSERT_OK(conn.Execute("DELETE FROM child WHERE id = 1"));
+    ASSERT_OK(conn.Execute("DELETE FROM parent WHERE id = 5"));
+
+    // Step 4
+    const auto status = conn.Execute("INSERT INTO child VALUES (3, 5)");
+    ASSERT_NOK(status);
+    ASSERT_STR_CONTAINS(status.ToString(), "violates foreign key constraint");
+    ASSERT_OK(conn.Execute("ROLLBACK"));
+  }
+}
+
+// A foreign key check skips the row lock only for a table that is new in the transaction, even when
+// it checks rows of other tables in the same batch.
+// 1. Create a new parent table in a transaction and fill it on the fastpath.
+// 2. Insert a child row that references the new parent table and an existing one.
+// 3. Check that the row of the existing table is locked if the check is not deferred.
+// 4. Commit and check the child row.
+// 5. Reference the new parent table from another transaction and check that its row is locked.
+TEST_P(SkipIntentsIsolationTest, ForeignKeyToNewAndExistingTables) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
+  auto other_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(other_conn.ExecuteFormat("SET statement_timeout = '$0s'", 2 * kTimeMultiplier));
+
+  for (const std::string fk_options : {"", "DEFERRABLE INITIALLY DEFERRED"}) {
+    SCOPED_TRACE(fk_options);
+    ASSERT_OK(conn.Execute("DROP TABLE IF EXISTS child, new_parent, old_parent"));
+    ASSERT_OK(conn.Execute("CREATE TABLE old_parent (id INT PRIMARY KEY)"));
+    ASSERT_OK(conn.Execute("INSERT INTO old_parent SELECT generate_series(1, 10)"));
+
+    // Step 1
+    ASSERT_OK(conn.Execute("BEGIN"));
+    ASSERT_OK(conn.Fetch("SELECT count(*) FROM old_parent"));
+    ASSERT_OK(conn.Execute("CREATE TABLE new_parent (id INT UNIQUE)"));
+    const auto writes_before = ASSERT_RESULT(GetSkipIntentsCount());
+    ASSERT_OK(conn.Execute("INSERT INTO new_parent SELECT generate_series(1, 10)"));
+    ASSERT_GT(ASSERT_RESULT(GetSkipIntentsCount()), writes_before);
+    ASSERT_OK(conn.ExecuteFormat(
+        "CREATE TABLE child (id INT PRIMARY KEY, new_id INT REFERENCES new_parent (id) $0, "
+        "old_id INT REFERENCES old_parent (id) $0)", fk_options));
+
+    // Step 2
+    ASSERT_OK(conn.Execute("INSERT INTO child VALUES (1, 5, 5)"));
+
+    // Step 3
+    if (fk_options.empty()) {
+      const auto status = other_conn.Fetch(
+          "SELECT * FROM old_parent WHERE id = 5 FOR UPDATE NOWAIT");
+      ASSERT_NOK(status);
+      ASSERT_STR_CONTAINS(status.status().ToString(), "could not obtain lock");
+    }
+
+    // Step 4
+    ASSERT_OK(conn.Execute("COMMIT"));
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM child")), 1);
+
+    // Step 5
+    if (fk_options.empty()) {
+      ASSERT_OK(conn.Execute("BEGIN"));
+      ASSERT_OK(conn.Execute("INSERT INTO child VALUES (2, 5, 5)"));
+      // The check locks the row of the unique index, which only a DELETE conflicts with.
+      const auto status = other_conn.Execute("DELETE FROM new_parent WHERE id = 5");
+      ASSERT_NOK(status);
+      ASSERT_STR_CONTAINS(status.ToString(), "statement timeout");
+      ASSERT_OK(conn.Execute("ROLLBACK"));
+    }
+  }
+}
+
+// Locking a row that the same transaction wrote on the fastpath must work after a savepoint, which
+// turns the fastpath off for the rest of the transaction (#39809).
+// 1. Take the transaction's snapshot, then create a table and fill it on the fastpath.
+// 2. Lock rows with every kind of row lock in a savepoint.
+// 3. Commit and check the rows.
+TEST_P(SkipIntentsIsolationTest, LockRowsOfNewTableInSavepoint) {
+  constexpr auto kNumRows = 10;
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
+
+  // Step 1
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Fetch("SELECT count(*) FROM pg_class"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  const auto writes_before = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t SELECT g, g FROM generate_series(1, $0) g", kNumRows));
+  ASSERT_GT(ASSERT_RESULT(GetSkipIntentsCount()), writes_before);
+
+  // Step 2
+  ASSERT_OK(conn.Execute("SAVEPOINT sp"));
+  for (const std::string lock : {
+      "FOR KEY SHARE", "FOR SHARE", "FOR NO KEY UPDATE", "FOR UPDATE", "FOR UPDATE NOWAIT",
+      "FOR UPDATE SKIP LOCKED"}) {
+    SCOPED_TRACE(lock);
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>(
+        Format("SELECT v FROM t WHERE k = 5 $0", lock))), 5);
+  }
+  ASSERT_OK(conn.Execute("UPDATE t SET v = -5 WHERE k = 5"));
+
+  // Step 3
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), kNumRows);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT v FROM t WHERE k = 5")), -5);
+}
+
+// Without transactional DDL, other sessions see a table before the transaction that created it
+// commits, so its rows still have to be locked.
+// 1. Create a table in a transaction.
+// 2. Insert a row from another session.
+// 3. Lock the row in the first transaction, explicitly or with a foreign key check.
+// 4. Check that the other session cannot lock the row until the first transaction ends.
+TEST_F(SkipIntentsNoDdlTxnBlockTest, RowsOfNewTableAreLocked) {
+  auto conn = ASSERT_RESULT(Connect());
+  auto other_conn = ASSERT_RESULT(Connect());
+
+  for (const std::string lock : {
+      "SELECT * FROM parent WHERE id = 1 FOR UPDATE", "INSERT INTO child VALUES (1, 1)"}) {
+    SCOPED_TRACE(lock);
+    ASSERT_OK(conn.Execute("DROP TABLE IF EXISTS child, parent"));
+    ASSERT_OK(conn.Execute("CREATE TABLE child (id INT PRIMARY KEY, parent_id INT)"));
+
+    // Step 1
+    ASSERT_OK(conn.Execute("BEGIN ISOLATION LEVEL READ COMMITTED"));
+    ASSERT_OK(conn.Execute("CREATE TABLE parent (id INT PRIMARY KEY)"));
+    ASSERT_OK(conn.Execute(
+        "ALTER TABLE child ADD FOREIGN KEY (parent_id) REFERENCES parent (id)"));
+
+    // Step 2
+    ASSERT_OK(other_conn.Execute("INSERT INTO parent VALUES (1)"));
+
+    // Step 3
+    if (lock.starts_with("SELECT")) {
+      ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>(lock)), 1);
+    } else {
+      ASSERT_OK(conn.Execute(lock));
+    }
+
+    // Step 4
+    ASSERT_OK(other_conn.Execute("BEGIN ISOLATION LEVEL READ COMMITTED"));
+    const auto status = other_conn.Fetch(
+        "SELECT * FROM parent WHERE id = 1 FOR UPDATE NOWAIT");
+    ASSERT_NOK(status);
+    ASSERT_STR_CONTAINS(status.status().ToString(), "could not obtain lock");
+    ASSERT_OK(other_conn.Execute("ROLLBACK"));
+    ASSERT_OK(conn.Execute("ROLLBACK"));
+    ASSERT_OK(other_conn.Fetch("SELECT * FROM parent WHERE id = 1 FOR UPDATE NOWAIT"));
+  }
+}
+
 } // namespace pgwrapper
 } // namespace yb

@@ -780,10 +780,11 @@ class PgApiImpl {
   void DeleteForeignKeyReference(PgOid table_id, const Slice& ybctid);
   void AddForeignKeyReference(PgOid table_id, const Slice& ybctid);
   Result<bool> ForeignKeyReferenceExists(
-      const PgObjectId& table_id, const Slice& ybctid, YbcPgTableLocalityInfo locality_info);
+      const PgObjectId& table_id, const Slice& ybctid,
+      const PgFKReferenceCache::TableInfo& table_info);
   Status AddForeignKeyReferenceIntent(
-    const PgObjectId& table_id, const Slice& ybctid,
-    const PgFKReferenceCache::IntentOptions& options);
+      const PgObjectId& table_id, const Slice& ybctid,
+      const PgFKReferenceCache::TableInfo& table_info, bool is_deferred);
   void NotifyDeferredTriggersProcessingStarted();
 
   Status AddExplicitRowLockIntent(

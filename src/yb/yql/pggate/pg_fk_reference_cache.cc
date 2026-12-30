@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "nodes/lockoptions.h"
@@ -56,6 +57,7 @@ class PgFKReferenceCache::Impl {
     regular_intents_.clear();
     deferred_intents_.clear();
     table_locality_map_.Clear();
+    private_tables_.clear();
     intents_ = &regular_intents_;
     references_cache_limit_.reset();
   }
@@ -75,7 +77,7 @@ class PgFKReferenceCache::Impl {
   }
 
   Result<bool> IsReferenceExists(
-      PgOid database_id, const LightweightTableYbctid& key, YbcPgTableLocalityInfo locality_info) {
+      PgOid database_id, const LightweightTableYbctid& key, const TableInfo& table_info) {
     if (references_.contains(key)) {
       return true;
     }
@@ -91,14 +93,15 @@ class PgFKReferenceCache::Impl {
       // In case of processing deferred intents absence of intent could be caused by
       // subtransaction rollback. In this case we have to make a read attempt.
       requested_key_intent_it = intents_->emplace(key.table_id, key.ybctid).first;
-      table_locality_map_.Add(key.table_id, locality_info);
+      AddTableInfo(key.table_id, table_info);
     }
     RETURN_NOT_OK(ReadBatch(database_id, requested_key_intent_it));
     return references_.contains(key);
   }
 
   Status AddIntent(
-      PgOid database_id, const LightweightTableYbctid& key, const IntentOptions& options) {
+      PgOid database_id, const LightweightTableYbctid& key, const TableInfo& table_info,
+      bool is_deferred) {
     LOG_IF(DFATAL, IsDeferredTriggersProcessingStarted())
         << "AddIntent is not expected after deferred trigger processing start";
 
@@ -106,8 +109,8 @@ class PgFKReferenceCache::Impl {
         return Status::OK();
     }
 
-    table_locality_map_.Add(key.table_id, options.locality_info);
-    if (!options.is_deferred) {
+    AddTableInfo(key.table_id, table_info);
+    if (!is_deferred) {
       regular_intents_.emplace(key.table_id, key.ybctid);
       if (intents_->size() >= buffering_settings_.max_batch_size) {
         return ReadBatch(database_id, intents_->begin());
@@ -127,6 +130,13 @@ class PgFKReferenceCache::Impl {
   }
 
  private:
+  void AddTableInfo(PgOid table_id, const TableInfo& info) {
+    table_locality_map_.Add(table_id, info.locality_info);
+    if (info.is_private_to_txn) {
+      private_tables_.insert(table_id);
+    }
+  }
+
   Status ReadBatch(
       PgOid database_id, const MemoryOptimizedTableYbctidSet::iterator& mandatory_intent_it) {
     DCHECK(!intents_->empty() && mandatory_intent_it != intents_->end());
@@ -158,7 +168,8 @@ class PgFKReferenceCache::Impl {
         database_id, table_locality_map_,
         {.rowmark = ROW_MARK_KEYSHARE,
          .pg_wait_policy = LockWaitBlock,
-         .docdb_wait_policy = FLAGS_enable_wait_queues ? WAIT_BLOCK : WAIT_ERROR
+         .docdb_wait_policy = FLAGS_enable_wait_queues ? WAIT_BLOCK : WAIT_ERROR,
+         .private_tables = &private_tables_
         }));
     // In case all FK has been read successfully it is reasonable to move requested intents into
     // references instead of cleanup intents and create new elements in references.
@@ -189,6 +200,7 @@ class PgFKReferenceCache::Impl {
   MemoryOptimizedTableYbctidSet deferred_intents_;
   MemoryOptimizedTableYbctidSet* intents_ = &regular_intents_;
   TableLocalityMap table_locality_map_;
+  std::unordered_set<PgOid> private_tables_;
   std::optional<size_t> references_cache_limit_;
 };
 
@@ -211,13 +223,14 @@ void PgFKReferenceCache::AddReference(const LightweightTableYbctid& key) {
 }
 
 Result<bool> PgFKReferenceCache::IsReferenceExists(
-    PgOid database_id, const LightweightTableYbctid& key, YbcPgTableLocalityInfo locality_info) {
-  return impl_->IsReferenceExists(database_id, key, locality_info);
+    PgOid database_id, const LightweightTableYbctid& key, const TableInfo& table_info) {
+  return impl_->IsReferenceExists(database_id, key, table_info);
 }
 
 Status PgFKReferenceCache::AddIntent(
-    PgOid database_id, const LightweightTableYbctid& key, const IntentOptions& options) {
-  return impl_->AddIntent(database_id, key, options);
+    PgOid database_id, const LightweightTableYbctid& key, const TableInfo& table_info,
+    bool is_deferred) {
+  return impl_->AddIntent(database_id, key, table_info, is_deferred);
 }
 
 void PgFKReferenceCache::OnDeferredTriggersProcessingStarted() {

@@ -2450,16 +2450,18 @@ ReadHybridTime PgApiImpl::GetCatalogReadTime() const {
 }
 
 Result<bool> PgApiImpl::ForeignKeyReferenceExists(
-    const PgObjectId& table_id, const Slice& ybctid, YbcPgTableLocalityInfo locality_info) {
+    const PgObjectId& table_id, const Slice& ybctid,
+    const PgFKReferenceCache::TableInfo& table_info) {
   return fk_reference_cache_.IsReferenceExists(
-      table_id.database_oid, LightweightTableYbctid{table_id.object_oid, ybctid}, locality_info);
+      table_id.database_oid, LightweightTableYbctid{table_id.object_oid, ybctid}, table_info);
 }
 
 Status PgApiImpl::AddForeignKeyReferenceIntent(
     const PgObjectId& table_id, const Slice& ybctid,
-    const PgFKReferenceCache::IntentOptions& options) {
+    const PgFKReferenceCache::TableInfo& table_info, bool is_deferred) {
   return fk_reference_cache_.AddIntent(
-      table_id.database_oid, LightweightTableYbctid{table_id.object_oid, ybctid}, options);
+      table_id.database_oid, LightweightTableYbctid{table_id.object_oid, ybctid}, table_info,
+      is_deferred);
 }
 
 void PgApiImpl::DeleteForeignKeyReference(PgOid table_id, const Slice& ybctid) {
