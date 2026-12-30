@@ -116,7 +116,7 @@ public class TestPgSubscriptionPartitionUpdate
     exec(subConn, "CREATE TABLE " + TABLE
                   + " (a int NOT NULL, b int, PRIMARY KEY (a)) PARTITION BY LIST (a)");
     exec(subConn, "CREATE TABLE " + LEAF + " PARTITION OF " + TABLE + " DEFAULT");
-    List<String> reports = collectPgLogLines("conflict=update_missing");
+    List<String> reports = watchLogsFor("conflict=update_missing");
     createPubSub(TABLE);
 
     exec(pubConn, "INSERT INTO " + TABLE + " VALUES (1, 1), (2, 2)");
@@ -136,13 +136,37 @@ public class TestPgSubscriptionPartitionUpdate
   }
 
   /**
-   * The root has no primary key, but its partitions do.  An UPDATE can then
-   * change the partition's primary key, or move the row to another partition,
-   * and both are applied as a delete and an insert.  If the row is missing, the
-   * UPDATE must be reported as update_missing and not insert the row, as on PG.
+   * An UPDATE of the partition key moves the row to another partition, and the
+   * indexes of both partitions must follow.  A DELETE then finds the row there.
    */
   @Test
-  public void testKeyChangeOfMissingRowUnderPkLessRoot() throws Exception {
+  public void testUpdateMovesRowToAnotherPartition() throws Exception {
+    runForOneReplicaIdentity();
+    createPkLessPartitionedTable();
+    exec(subConn, "CREATE INDEX ON " + TABLE + " (pk)");
+    createPubSub(TABLE);
+
+    exec(pubConn, "INSERT INTO " + TABLE + " VALUES (1, 1, 1), (2, 2, 2)");
+    waitForRowCount(TABLE, 2);
+
+    exec(pubConn, "UPDATE " + TABLE + " SET k = 11 WHERE pk = 1");
+    waitForRows("SELECT tableoid::regclass, pk, id, k FROM " + TABLE,
+                Arrays.asList(row(TABLE + "_1", "2", "2", "2"),
+                              row(TABLE + "_2", "1", "1", "11")));
+    checkIndexes(TABLE + "_1_pk_idx", TABLE + "_2_pk_idx");
+
+    exec(pubConn, "DELETE FROM " + TABLE + " WHERE pk = 1");
+    waitForRows("SELECT tableoid::regclass, pk, id, k FROM " + TABLE,
+                Arrays.asList(row(TABLE + "_1", "2", "2", "2")));
+    checkIndexes(TABLE + "_1_pk_idx", TABLE + "_2_pk_idx");
+    assertEquals("apply errors", 0L, applyErrorCount());
+  }
+
+  /**
+   * On the subscriber, partitions by k with a primary key on id, under a root
+   * without one.  The publisher's table is not partitioned.
+   */
+  private void createPkLessPartitionedTable() throws Exception {
     exec(pubConn, "CREATE TABLE " + TABLE + " (pk int PRIMARY KEY, id int, k int)");
     exec(pubConn, "ALTER TABLE " + TABLE + " REPLICA IDENTITY FULL");
     exec(subConn, "CREATE TABLE " + TABLE + " (pk int, id int, k int) "
@@ -152,6 +176,18 @@ public class TestPgSubscriptionPartitionUpdate
                   + " (PRIMARY KEY (id)) FOR VALUES FROM (0) TO (10)");
     exec(subConn, "CREATE TABLE " + TABLE + "_2 PARTITION OF " + TABLE
                   + " (PRIMARY KEY (id)) FOR VALUES FROM (10) TO (20)");
+  }
+
+  /**
+   * The root has no primary key, but its partitions do.  An UPDATE can then
+   * change the partition's primary key, or move the row to another partition,
+   * and both are applied as a delete and an insert.  If the row is missing, the
+   * UPDATE must be reported as update_missing and not insert the row, as on PG.
+   */
+  @Test
+  public void testKeyChangeOfMissingRowUnderPkLessRoot() throws Exception {
+    runForOneReplicaIdentity();
+    createPkLessPartitionedTable();
     createPubSub(TABLE);
 
     exec(pubConn, "INSERT INTO " + TABLE + " VALUES (1, 1, 1), (2, 2, 2)");

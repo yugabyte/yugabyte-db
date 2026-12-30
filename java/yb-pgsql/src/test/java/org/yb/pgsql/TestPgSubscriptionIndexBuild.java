@@ -14,6 +14,7 @@ package org.yb.pgsql;
 
 import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertTrue;
+import static org.yb.AssertionWrappers.fail;
 
 import java.sql.Connection;
 import java.sql.Statement;
@@ -25,10 +26,9 @@ import java.util.concurrent.TimeoutException;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.yb.YBParameterizedTestRunner;
 import org.yb.client.TestUtils;
+import org.yb.util.BuildTypeUtil;
 
 /**
  * CREATE INDEX on a subscribed table while a worker has a transaction open on
@@ -36,7 +36,6 @@ import org.yb.client.TestUtils;
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionIndexBuild extends BasePgSubscriptionApplyTest {
-  private static final Logger LOG = LoggerFactory.getLogger(TestPgSubscriptionIndexBuild.class);
   private static final int NUM_ROWS = 100;
   private static final int LOCK_KEY = 4242;
 
@@ -55,7 +54,7 @@ public class TestPgSubscriptionIndexBuild extends BasePgSubscriptionApplyTest {
   @Test
   public void testCreateIndexBeforeApplyWrites() throws Exception {
     createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val INT)");
+      stmt.execute("CREATE TABLE t (id INT, val INT, PRIMARY KEY (id ASC))");
     });
     createHoldTrigger("BEFORE", 1);
     createIndexWhileWorkerHeld(() -> execOnPublisher(
@@ -70,7 +69,7 @@ public class TestPgSubscriptionIndexBuild extends BasePgSubscriptionApplyTest {
   @Test
   public void testCreateIndexAfterApplyWrites() throws Exception {
     createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val INT)");
+      stmt.execute("CREATE TABLE t (id INT, val INT, PRIMARY KEY (id ASC))");
     });
     createHoldTrigger("AFTER", NUM_ROWS);
     createIndexWhileWorkerHeld(() -> execOnPublisher(
@@ -81,11 +80,12 @@ public class TestPgSubscriptionIndexBuild extends BasePgSubscriptionApplyTest {
   /** As above, for a tablesync worker that has copied all its rows. */
   @Test
   public void testCreateIndexAfterCopyWrites() throws Exception {
+    runForOneReplicaIdentity();
     try (Statement pub = pubConn.createStatement();
          Statement sub = subConn.createStatement()) {
       for (Statement stmt : new Statement[] {pub, sub}) {
-        stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val INT)");
-        stmt.execute("ALTER TABLE t REPLICA IDENTITY FULL");
+        stmt.execute("CREATE TABLE t (id INT, val INT, PRIMARY KEY (id ASC))");
+        stmt.execute("ALTER TABLE t REPLICA IDENTITY " + replicaIdentity);
       }
       pub.execute("INSERT INTO t SELECT g, g FROM generate_series(1, " + NUM_ROWS + ") g");
     }
@@ -107,7 +107,7 @@ public class TestPgSubscriptionIndexBuild extends BasePgSubscriptionApplyTest {
     try (Statement pub = pubConn.createStatement();
          Statement sub = subConn.createStatement()) {
       for (Statement stmt : new Statement[] {pub, sub}) {
-        stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val INT)");
+        stmt.execute("CREATE TABLE t (id INT, val INT, PRIMARY KEY (id ASC))");
         stmt.execute("ALTER TABLE t REPLICA IDENTITY " + replicaIdentity);
       }
       pub.execute("INSERT INTO t SELECT g, g FROM generate_series(1, " + NUM_ROWS + ") g");
@@ -118,8 +118,8 @@ public class TestPgSubscriptionIndexBuild extends BasePgSubscriptionApplyTest {
       exec(lockConn, "LOCK TABLE t IN SHARE MODE");
       exec(subConn, createSubscriptionSql(SUB_NAME, PUB_NAME, "copy_data = true"));
       TestUtils.waitFor(() -> "1".equals(scalar(subConn,
-          "SELECT count(*) FROM pg_stat_subscription WHERE subname = '" + SUB_NAME
-          + "' AND relid = 't'::regclass")), TIMEOUT_MS, POLL_INTERVAL_MS);
+          "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = 't'::regclass")),
+          TIMEOUT_MS, POLL_INTERVAL_MS);
       assertEquals("the copy must wait for the lock", "0", scalar(subConn,
           "SELECT count(*) FROM t"));
       exec(lockConn, "CREATE INDEX NONCONCURRENTLY t_val_idx ON t (val)");
@@ -131,8 +131,9 @@ public class TestPgSubscriptionIndexBuild extends BasePgSubscriptionApplyTest {
 
   /**
    * Creates a trigger that makes the worker wait for an advisory lock at the
-   * row with the given id.  The AFTER trigger reads t first, to flush the
-   * buffered rows.  The trigger is ENABLE ALWAYS because workers run with
+   * row with the given id.  The key of t is ASC, so that the worker gets the
+   * rows in the order of their ids.  The AFTER trigger reads t first, to flush
+   * the buffered rows.  The trigger is ENABLE ALWAYS because workers run with
    * session_replication_role = replica.
    */
   private void createHoldTrigger(String when, int holdId) throws Exception {
@@ -152,36 +153,43 @@ public class TestPgSubscriptionIndexBuild extends BasePgSubscriptionApplyTest {
          Connection ddlConn = getConnectionBuilder().withDatabase(SUB_DB).connect()) {
       exec(lockConn, "SELECT pg_advisory_lock(" + LOCK_KEY + ")");
       startWrites.run();
-      // Wait until the worker waits for the advisory lock.  Fail on a worker
-      // error, since the worker would just restart and hide it.
+      // Wait until the worker waits for the advisory lock.
       TestUtils.waitFor(() -> {
-        assertEquals("0", scalar(subConn,
-            "SELECT coalesce(sum(apply_error_count + sync_table_error_count), 0) "
-            + "FROM pg_stat_subscription_stats WHERE subname = '" + SUB_NAME + "'"));
+        assertNoWorkerErrors();
         return "1".equals(scalar(subConn,
             "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"));
       }, TIMEOUT_MS, POLL_INTERVAL_MS);
 
-      // CREATE INDEX can wait for the worker, so run it on another thread.
+      // CREATE INDEX must wait for the worker's transaction, so run it on
+      // another thread.
       Future<?> createIndex = ddlThread.submit(() -> {
         exec(ddlConn, "CREATE INDEX t_val_idx ON t (val)");
         return null;
       });
       try {
         createIndex.get(10, TimeUnit.SECONDS);
-        LOG.info("CREATE INDEX finished while the worker's transaction was open");
+        fail("CREATE INDEX must not finish while the worker's transaction is open");
       } catch (TimeoutException e) {
-        LOG.info("CREATE INDEX is waiting for the worker's transaction");
+        // Expected.
       }
       exec(lockConn, "SELECT pg_advisory_unlock(" + LOCK_KEY + ")");
-      createIndex.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+      createIndex.get(BuildTypeUtil.adjustTimeout(TIMEOUT_MS), TimeUnit.MILLISECONDS);
     } finally {
       ddlThread.shutdownNow();
     }
   }
 
+  /** A worker restarts after an error, and that could hide the case under test. */
+  private void assertNoWorkerErrors() throws Exception {
+    assertEquals("worker errors", "0", scalar(subConn,
+        "SELECT coalesce(sum(apply_error_count + sync_table_error_count), 0) "
+        + "FROM pg_stat_subscription_stats WHERE subname = '" + SUB_NAME + "'"));
+  }
+
   private void checkIndexComplete() throws Exception {
     waitForRowCount("t", NUM_ROWS);
+    assertNoWorkerErrors();
+    checkIndexes("t_val_idx");
 
     exec(subConn, "SET enable_seqscan = off");
     exec(subConn, "SET enable_bitmapscan = off");
