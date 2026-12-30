@@ -114,6 +114,7 @@
 #include "access/sysattr.h"
 #include "access/table.h"
 #include "access/yb_scan_plan.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_statistic.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_type_d.h"
@@ -290,6 +291,8 @@ static double get_parallel_divisor(Path *path);
 
 /* YB declarations */
 static List *yb_get_bnl_extra_quals(JoinPath *joinpath);
+static void yb_cost_index(IndexPath *path, PlannerInfo *root,
+						  double loop_count, bool partial_path);
 static Cost yb_get_lsm_seek_cost(Cardinality num_tuples,
 								 int num_key_value_pairs_per_tuple,
 								 int num_sst_files);
@@ -787,6 +790,14 @@ cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	double		rand_heap_pages;
 	double		index_pages;
 	uint64		enable_mask;
+
+	if (IsYugaByteEnabled() &&
+		yb_enable_base_scans_cost_model &&
+		index->relam == LSM_AM_OID)
+	{
+		yb_cost_index(path, root, loop_count, partial_path);
+		return;
+	}
 
 	/* Should only be applied to base relations */
 	Assert(IsA(baserel, RelOptInfo) &&
@@ -10401,7 +10412,7 @@ yb_estimate_distinct_index_scan(PlannerInfo *root,
  * filter evaluation, the first-response share and the path's row estimate.
  * Block reads count one block per group visited once the skips seek.
  */
-void
+static void
 yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 			  bool partial_path)
 {
