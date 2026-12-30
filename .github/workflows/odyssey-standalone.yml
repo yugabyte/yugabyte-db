@@ -58,6 +58,6 @@ jobs:
       - name: Rebuild with the test host platform
         run: |
           scripts/build-standalone.sh --pg-config "/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" \
-            "-DOD_PLATFORM_SOURCES=$PWD/test/yb_test_host_platform.c"
+            "-DYB_OD_PLATFORM_SOURCES=$PWD/test/yb_test_host_platform.c"
       - name: Check the startup of the build with the test host platform
         run: test/yb_check_standalone_startup.sh test-host-platform build/sources/odyssey
