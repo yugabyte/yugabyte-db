@@ -36,7 +36,7 @@ describe('HA overlay', () => {
     let component = setup({ config: fakeStandbyConfig }, '/admin/ha/any-other-text-here');
     expect(component.container).toBeEmptyDOMElement();
 
-    component = setup({ config: fakeStandbyConfig }, '/logs');
+    component = setup({ config: fakeStandbyConfig }, '/admin/platform-logs');
     expect(component.container).toBeEmptyDOMElement();
   });
 
