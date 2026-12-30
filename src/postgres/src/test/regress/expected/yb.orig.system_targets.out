@@ -79,6 +79,23 @@ explain (costs off)
  t_range
 (1 row)
 
+-- count(tableoid) is the query in #18621. From PG 19, the planner turns it
+-- into count(*), which is pushed down.
+explain (costs off)
+/*+ SeqScan(t_normal) */ SELECT count(tableoid) FROM t_normal;
+           QUERY PLAN            
+---------------------------------
+ Finalize Aggregate
+   ->  Seq Scan on t_normal
+         Partial Aggregate: true
+(3 rows)
+
+/*+ SeqScan(t_normal) */ SELECT count(tableoid) FROM t_normal;
+ count 
+-------
+     1
+(1 row)
+
 -- an aggregate of a user column is still pushed down
 explain (costs off)
 /*+ IndexScan(t_range t_range_pkey) */ SELECT max(v) FROM t_range WHERE k > 0;

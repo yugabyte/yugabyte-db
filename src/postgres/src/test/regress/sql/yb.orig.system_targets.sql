@@ -26,6 +26,11 @@ explain (costs off)
 explain (costs off)
 /*+ IndexScan(t_range t_range_pkey) */ SELECT max(tableoid) FROM t_range WHERE k > 0;
 /*+ IndexScan(t_range t_range_pkey) */ SELECT max(tableoid)::regclass FROM t_range WHERE k > 0;
+-- count(tableoid) is the query in #18621. From PG 19, the planner turns it
+-- into count(*), which is pushed down.
+explain (costs off)
+/*+ SeqScan(t_normal) */ SELECT count(tableoid) FROM t_normal;
+/*+ SeqScan(t_normal) */ SELECT count(tableoid) FROM t_normal;
 -- an aggregate of a user column is still pushed down
 explain (costs off)
 /*+ IndexScan(t_range t_range_pkey) */ SELECT max(v) FROM t_range WHERE k > 0;
