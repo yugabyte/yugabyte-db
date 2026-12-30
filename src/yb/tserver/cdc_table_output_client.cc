@@ -60,7 +60,9 @@ namespace yb::tserver {
 
 namespace {
 
-// The CDC table spreads the changes over this many values of its hash column.
+// The CDC table spreads the changes over this many values of its hash column. The walsender's
+// reader lists them all (YB_TABLE_READER_NUM_BUCKETS in yb_virtual_wal_table_reader.c), and loses
+// the rows of any bucket it doesn't list.
 constexpr uint32_t kNumBuckets = 256;
 
 // The columns of the tuple as a serialized image, in the form described in the header. nullopt if
