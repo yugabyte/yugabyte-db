@@ -41,30 +41,9 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
 
   /**
    * A replicated INSERT that collides with a diverged local row reports the
-   * duplicate key, as on PG, rather than overwriting the row.
-   */
-  @Test
-  public void testConflictingInsertIsReported() throws Exception {
-    createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
-    });
-
-    // Diverge the subscriber: the row the publisher is about to send is already
-    // here with a different value.
-    try (Statement stmt = subConn.createStatement()) {
-      stmt.execute("INSERT INTO t VALUES (1, 'local')");
-    }
-
-    execOnPublisher("INSERT INTO t VALUES (1, 'from_pub')");
-
-    waitForApplyError();
-    assertEquals(Arrays.asList(row("1", "local")),
-                 fetchRows(subConn, "SELECT id, val FROM t"));
-  }
-
-  /**
-   * The same conflict on a relation with secondary indexes: the indexes must
-   * come through the rejected insert consistent.
+   * duplicate key, as on PG, rather than overwriting the row, and leaves the
+   * indexes consistent.  TestPgSubscriptionSkipTransaction has the same conflict
+   * on a table without secondary indexes.
    */
   @Test
   public void testConflictingInsertOnIndexedTableIsReported() throws Exception {
@@ -183,7 +162,6 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
   }
 
   /**
-  /**
    * Row triggers on DELETE and AFTER UPDATE get the stored row as OLD, not the
    * publisher's.  The subscriber's val differs from the publisher's on purpose,
    * and DEFAULT identity keeps the lookup on the key alone.
@@ -272,6 +250,12 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
     execOnPublisher("INSERT INTO t VALUES (2, 'b')");
     waitForRowCount("t", 2);
     waitForOriginProgressAbove(first);
+
+    // PG rejects a skip LSN below the origin's progress, as 0/1 is here.  On YB
+    // that progress is held in the memory of whichever node last ran the apply
+    // worker, so it bounds nothing and the check is skipped.
+    exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " SKIP (lsn = '0/1')");
+    exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " SKIP (lsn = NONE)");
   }
 
   /**

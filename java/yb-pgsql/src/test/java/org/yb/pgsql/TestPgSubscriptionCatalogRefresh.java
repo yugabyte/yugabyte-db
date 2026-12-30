@@ -31,38 +31,32 @@ public class TestPgSubscriptionCatalogRefresh extends BasePgSubscriptionApplyTes
     super(replicaIdentity);
   }
 
-  /** A subscriber-local TRUNCATE rewrites the table under a new DocDB id. */
   @Test
-  public void testApplyAfterLocalTableRewrite() throws Exception {
-    checkApplyAfterLocalDdl("TRUNCATE t");
-  }
-
-  /** ADD COLUMN keeps the DocDB table but bumps its schema version. */
-  @Test
-  public void testApplyAfterLocalAlterTable() throws Exception {
-    checkApplyAfterLocalDdl("ALTER TABLE t ADD COLUMN extra int");
-  }
-
-  private void checkApplyAfterLocalDdl(String localDdl) throws Exception {
+  public void testApplyAfterLocalDdl() throws Exception {
     createReplicatedTable("t", stmt -> {
       stmt.execute("CREATE TABLE t (k int PRIMARY KEY, v text)");
     });
 
     // Apply one row first, so the worker has the table open and cached.
-    insertOnPublisherAndWait(1);
+    int k = 1;
+    insertOnPublisherAndWait(k);
     int pid = applyWorkerPid(subConn, SUB_NAME);
     long errorsBefore = applyErrorCount();
 
-    exec(subConn, localDdl);
-    // Let the tserver learn the new catalog version, so the worker's next
-    // transaction can see that it moved.
-    waitForTServerHeartbeat();
+    // TRUNCATE rewrites the table under a new DocDB id; ADD COLUMN keeps the
+    // DocDB table but bumps its schema version.
+    for (String localDdl : new String[] {"TRUNCATE t", "ALTER TABLE t ADD COLUMN extra int"}) {
+      exec(subConn, localDdl);
+      // Let the tserver learn the new catalog version, so the worker's next
+      // transaction can see that it moved.
+      waitForTServerHeartbeat();
 
-    insertOnPublisherAndWait(2);
-    assertEquals("the apply worker must not error on its stale catalog",
-                 errorsBefore, applyErrorCount());
-    assertEquals("the apply worker must not have restarted",
-                 pid, applyWorkerPid(subConn, SUB_NAME));
+      insertOnPublisherAndWait(++k);
+      assertEquals("the apply worker must not error on its stale catalog after " + localDdl,
+                   errorsBefore, applyErrorCount());
+      assertEquals("the apply worker must not have restarted after " + localDdl,
+                   pid, applyWorkerPid(subConn, SUB_NAME));
+    }
   }
 
   private void insertOnPublisherAndWait(int k) throws Exception {

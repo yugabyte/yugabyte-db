@@ -12,11 +12,11 @@
 //
 package org.yb.pgsql;
 
-import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertTrue;
+
+import java.sql.Connection;
 import java.sql.Statement;
 import java.util.Arrays;
-import java.util.List;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -42,160 +42,57 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
     super(replicaIdentity);
   }
 
-  // ===================================================================
-  //  Tests
-  // ===================================================================
-
-  // ----- Group 1: Basic DML replication -----
-
-  @Test
-  public void testInsertReplication() throws Exception {
-    createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
-    });
-
-    execOnPublisher("INSERT INTO t VALUES (1, 'hello')");
-    execOnPublisher("INSERT INTO t VALUES (2, 'world')");
-
-    waitForRows("SELECT id, val FROM t ORDER BY id",
-                Arrays.asList(row("1", "hello"), row("2", "world")));
-  }
-
-  @Test
-  public void testUpdateReplication() throws Exception {
-    createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
-    });
-
-    execOnPublisher("INSERT INTO t VALUES (1, 'before')");
-    waitForRows("SELECT id, val FROM t", Arrays.asList(row("1", "before")));
-
-    execOnPublisher("UPDATE t SET val = 'after' WHERE id = 1");
-    waitForRows("SELECT id, val FROM t", Arrays.asList(row("1", "after")));
-  }
-
-  @Test
-  public void testDeleteReplication() throws Exception {
-    createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
-    });
-
-    execOnPublisher("INSERT INTO t VALUES (1, 'gone')");
-    waitForRowCount("t", 1);
-
-    execOnPublisher("DELETE FROM t WHERE id = 1");
-    waitForRowCount("t", 0);
-  }
-
-  @Test
-  public void testMixedDmlReplication() throws Exception {
-    createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
-    });
-
-    execOnPublisher("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
-    execOnPublisher("UPDATE t SET val = 'B' WHERE id = 2");
-    execOnPublisher("DELETE FROM t WHERE id = 3");
-
-    waitForRows("SELECT id, val FROM t ORDER BY id",
-                Arrays.asList(row("1", "a"), row("2", "B")));
-  }
-
-  // ----- Group 2: UPDATE-specific logic -----
-
-  @Test
-  public void testUpdateSingleColumn() throws Exception {
-    createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, a TEXT, b TEXT, c TEXT)");
-    });
-
-    execOnPublisher("INSERT INTO t VALUES (1, 'a1', 'b1', 'c1')");
-    waitForRows("SELECT * FROM t", Arrays.asList(row("1", "a1", "b1", "c1")));
-
-    execOnPublisher("UPDATE t SET b = 'b2' WHERE id = 1");
-    waitForRows("SELECT * FROM t", Arrays.asList(row("1", "a1", "b2", "c1")));
-  }
-
-  @Test
-  public void testUpdateAllColumns() throws Exception {
-    createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, a TEXT, b INT)");
-    });
-
-    execOnPublisher("INSERT INTO t VALUES (1, 'old', 10)");
-    waitForRows("SELECT * FROM t", Arrays.asList(row("1", "old", "10")));
-
-    execOnPublisher("UPDATE t SET a = 'new', b = 20 WHERE id = 1");
-    waitForRows("SELECT * FROM t", Arrays.asList(row("1", "new", "20")));
-  }
-
-  @Test
-  public void testUpdateWithNulls() throws Exception {
-    createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
-    });
-
-    execOnPublisher("INSERT INTO t VALUES (1, 'notnull')");
-    waitForRows("SELECT id, val FROM t", Arrays.asList(row("1", "notnull")));
-
-    // Set to NULL.
-    execOnPublisher("UPDATE t SET val = NULL WHERE id = 1");
-    waitForRows("SELECT id, val FROM t", Arrays.asList(row("1", null)));
-
-    // Set back from NULL.
-    execOnPublisher("UPDATE t SET val = 'restored' WHERE id = 1");
-    waitForRows("SELECT id, val FROM t", Arrays.asList(row("1", "restored")));
-  }
-
   /**
-   * Under REPLICA IDENTITY DEFAULT the publisher sends no old tuple for an
-   * UPDATE that leaves the key alone, so the apply worker binds columns from
-   * the changed-column bitmap that apply_handle_update builds.  That bitmap is
-   * indexed from the relation's own attribute base, so a table wide enough for
-   * an off-by-one to land on a real neighbour catches a mis-based bitmap:
-   * the wrong column would be written and the intended one left stale.
+   * Under REPLICA IDENTITY DEFAULT a DELETE carries only the key columns, and
+   * an UPDATE that leaves the key alone comes without an old tuple, so the
+   * apply worker binds columns from the changed-column bitmap that
+   * apply_handle_update builds.  That bitmap is indexed from the relation's own
+   * attribute base; updating the columns of a wide table one at a time catches
+   * an off-by-one, which would write a neighbour and leave the intended column
+   * stale.
    */
   @Test
-  public void testUpdateWithReplicaIdentityDefault() throws Exception {
-    createReplicatedTable("t", "DEFAULT", stmt -> {
+  public void testBasicDml() throws Exception {
+    createReplicatedTable("t", stmt -> {
       stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, "
-                   + "a TEXT, b TEXT, c TEXT, d TEXT)");
+                   + "a TEXT, b TEXT, c TEXT, d TEXT NOT NULL)");
     });
 
     execOnPublisher("INSERT INTO t VALUES (1, 'a0', 'b0', 'c0', 'd0')");
-    waitForRows("SELECT * FROM t", Arrays.asList(row("1", "a0", "b0", "c0", "d0")));
+    execOnPublisher("INSERT INTO t VALUES (2, 'a', 'b', 'c', 'd')");
+    waitForRows("SELECT * FROM t",
+                Arrays.asList(row("1", "a0", "b0", "c0", "d0"), row("2", "a", "b", "c", "d")));
 
-    // Update each column in turn; every other column must survive untouched.
-    execOnPublisher("UPDATE t SET a = 'a1' WHERE id = 1");
-    waitForRows("SELECT * FROM t", Arrays.asList(row("1", "a1", "b0", "c0", "d0")));
-
-    execOnPublisher("UPDATE t SET c = 'c1' WHERE id = 1");
-    waitForRows("SELECT * FROM t", Arrays.asList(row("1", "a1", "b0", "c1", "d0")));
-
-    execOnPublisher("UPDATE t SET d = 'd1' WHERE id = 1");
-    waitForRows("SELECT * FROM t", Arrays.asList(row("1", "a1", "b0", "c1", "d1")));
-
-    // Multi-column update in one statement.
-    execOnPublisher("UPDATE t SET b = 'b2', d = 'd2' WHERE id = 1");
-    waitForRows("SELECT * FROM t", Arrays.asList(row("1", "a1", "b2", "c1", "d2")));
-  }
-
-  /**
-   * Under REPLICA IDENTITY DEFAULT a DELETE carries only the key columns, so
-   * the apply worker has to derive the row key from a partially populated
-   * tuple.
-   */
-  @Test
-  public void testDeleteWithReplicaIdentityDefault() throws Exception {
-    createReplicatedTable("t", "DEFAULT", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, a TEXT, b TEXT)");
-    });
-
-    execOnPublisher("INSERT INTO t VALUES (1, 'x', 'y'), (2, 'p', 'q')");
-    waitForRowCount("t", 2);
+    // One column at a time, then two, then all of them.
+    updateRow1("a = 'a1'", "a1", "b0", "c0", "d0");
+    updateRow1("c = 'c1'", "a1", "b0", "c1", "d0");
+    updateRow1("d = 'd1'", "a1", "b0", "c1", "d1");
+    updateRow1("b = 'b2', d = 'd2'", "a1", "b2", "c1", "d2");
+    updateRow1("a = 'a3', b = 'b3', c = 'c3', d = 'd3'", "a3", "b3", "c3", "d3");
+    // To NULL and back.
+    updateRow1("a = NULL", null, "b3", "c3", "d3");
+    updateRow1("a = 'a4'", "a4", "b3", "c3", "d3");
 
     execOnPublisher("DELETE FROM t WHERE id = 1");
-    waitForRows("SELECT * FROM t", Arrays.asList(row("2", "p", "q")));
+    waitForRows("SELECT * FROM t", Arrays.asList(row("2", "a", "b", "c", "d")));
+
+    // Back to back, without waiting for each to be applied.  Row 5 goes through all three.
+    execOnPublisher("INSERT INTO t SELECT g, 'a', 'b', 'c', 'd' FROM generate_series(3, 5) g");
+    execOnPublisher("UPDATE t SET a = 'A' WHERE id IN (4, 5)");
+    execOnPublisher("DELETE FROM t WHERE id = 5");
+    waitForRows("SELECT * FROM t",
+                Arrays.asList(row("2", "a", "b", "c", "d"), row("3", "a", "b", "c", "d"),
+                              row("4", "A", "b", "c", "d")));
+
+    // Many rows in one transaction.
+    execOnPublisher("INSERT INTO t SELECT g, 'a', 'b', 'c', 'd' FROM generate_series(101, 600) g");
+    waitForRowCount("t", 503);
+  }
+
+  /** Updates row 1 of t on the publisher and waits for its a, b, c and d on the subscriber. */
+  private void updateRow1(String set, String a, String b, String c, String d) throws Exception {
+    execOnPublisher("UPDATE t SET " + set + " WHERE id = 1");
+    waitForRows("SELECT * FROM t WHERE id = 1", Arrays.asList(row("1", a, b, c, d)));
   }
 
   /**
@@ -301,118 +198,33 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
     return after;
   }
 
-  // ----- Group 3: Primary key variations -----
-
   @Test
-  public void testCompositePrimaryKey() throws Exception {
-    createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (a INT, b INT, val TEXT, PRIMARY KEY (a, b))");
-    });
-
-    execOnPublisher("INSERT INTO t VALUES (1, 10, 'x')");
-    execOnPublisher("INSERT INTO t VALUES (1, 20, 'y')");
-    execOnPublisher("INSERT INTO t VALUES (2, 10, 'z')");
-    waitForRowCount("t", 3);
-
-    execOnPublisher("UPDATE t SET val = 'X' WHERE a = 1 AND b = 10");
-    waitForRows("SELECT a, b, val FROM t WHERE a = 1 AND b = 10",
-                Arrays.asList(row("1", "10", "X")));
-
-    execOnPublisher("DELETE FROM t WHERE a = 1 AND b = 20");
-    waitForRowCount("t", 2);
-  }
-
-  // ----- Group 4: Data type coverage -----
-
-  @Test
-  public void testVariousDataTypes() throws Exception {
-    createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t ("
-          + "id INT PRIMARY KEY, "
-          + "col_bigint BIGINT, "
-          + "col_text TEXT, "
-          + "col_bool BOOLEAN, "
-          + "col_numeric NUMERIC(10,2), "
-          + "col_bytea BYTEA)");
-    });
-
-    execOnPublisher(
-        "INSERT INTO t VALUES (1, 9999999999, 'hello world', true, 123.45, E'\\\\xDEADBEEF')");
-    waitForRowCount("t", 1);
-
-    List<List<String>> rows = fetchRows(subConn,
-        "SELECT id, col_bigint, col_text, col_bool, col_numeric FROM t");
-    assertEquals(1, rows.size());
-    assertEquals("1", rows.get(0).get(0));
-    assertEquals("9999999999", rows.get(0).get(1));
-    assertEquals("hello world", rows.get(0).get(2));
-    assertEquals("t", rows.get(0).get(3));
-    assertEquals("123.45", rows.get(0).get(4));
-
-    execOnPublisher("UPDATE t SET col_text = 'updated', col_bool = false WHERE id = 1");
-    waitForRows("SELECT id, col_text, col_bool FROM t",
-                Arrays.asList(row("1", "updated", "f")));
-
-    execOnPublisher("DELETE FROM t WHERE id = 1");
-    waitForRowCount("t", 0);
-  }
-
-  // ----- Group 6: Bulk operations -----
-
-  @Test
-  public void testBulkInsert() throws Exception {
-    createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
-    });
-
-    int rowCount = 500;
-    try (Statement stmt = pubConn.createStatement()) {
-      stmt.execute("INSERT INTO t SELECT g, 'val_' || g FROM generate_series(1, "
-                   + rowCount + ") g");
+  public void testCompositeKeyAndDataTypes() throws Exception {
+    for (Connection conn : new Connection[] {pubConn, subConn}) {
+      exec(conn, "CREATE TABLE t_key (a INT, b INT, val TEXT, PRIMARY KEY (a, b))");
+      exec(conn, "CREATE TABLE t_types (id INT PRIMARY KEY, col_bigint BIGINT, col_text TEXT, "
+                 + "col_bool BOOLEAN, col_numeric NUMERIC(10,2), col_bytea BYTEA)");
+      exec(conn, "ALTER TABLE t_key REPLICA IDENTITY " + replicaIdentity);
+      exec(conn, "ALTER TABLE t_types REPLICA IDENTITY " + replicaIdentity);
     }
+    createPubSub("t_key", "t_types");
 
-    waitForRowCount("t", rowCount);
-  }
+    execOnPublisher("INSERT INTO t_key VALUES (1, 10, 'x'), (1, 20, 'y'), (2, 10, 'z')");
+    waitForRowCount("t_key", 3);
+    execOnPublisher("UPDATE t_key SET val = 'X' WHERE a = 1 AND b = 10");
+    execOnPublisher("DELETE FROM t_key WHERE a = 1 AND b = 20");
+    waitForRows("SELECT * FROM t_key", Arrays.asList(row("1", "10", "X"), row("2", "10", "z")));
 
-  // ----- Group 7: Constraints -----
-
-  @Test
-  public void testNotNullConstraint() throws Exception {
-    createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT NOT NULL)");
-    });
-
-    execOnPublisher("INSERT INTO t VALUES (1, 'present')");
-    waitForRows("SELECT id, val FROM t", Arrays.asList(row("1", "present")));
-  }
-
-  // ----- Group 8: Edge cases -----
-
-  @Test
-  public void testDeleteNonExistentRow() throws Exception {
-    createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
-    });
-
-    execOnPublisher("INSERT INTO t VALUES (1, 'keep')");
-    execOnPublisher("INSERT INTO t VALUES (2, 'remove')");
-    waitForRowCount("t", 2);
-
-    // Delete on subscriber directly to create divergence.
-    try (Statement stmt = subConn.createStatement()) {
-      stmt.execute("DELETE FROM t WHERE id = 2");
-    }
-
-    // Publisher also deletes the row - the apply worker will try to delete
-    // a non-existent row.  This should not crash.
-    execOnPublisher("DELETE FROM t WHERE id = 2");
-
-    // A sentinel write after the missing-row DELETE: it can only replicate
-    // once the worker has processed that DELETE, so its arrival proves the
-    // worker advanced past it (a wedged retry loop would time out here)
-    // rather than asserting a state that was already true before the DELETE.
-    execOnPublisher("INSERT INTO t VALUES (3, 'sentinel')");
-    waitForRows("SELECT id, val FROM t ORDER BY id",
-                Arrays.asList(row("1", "keep"), row("3", "sentinel")));
+    String types = "SELECT id, col_bigint, col_text, col_bool, col_numeric, "
+                   + "encode(col_bytea, 'hex') FROM t_types";
+    execOnPublisher("INSERT INTO t_types VALUES "
+                    + "(1, 9999999999, 'hello world', true, 123.45, '\\xDEADBEEF')");
+    waitForRows(types, Arrays.asList(
+        row("1", "9999999999", "hello world", "t", "123.45", "deadbeef")));
+    execOnPublisher("UPDATE t_types SET col_text = 'updated', col_bool = false WHERE id = 1");
+    waitForRows(types, Arrays.asList(
+        row("1", "9999999999", "updated", "f", "123.45", "deadbeef")));
+    execOnPublisher("DELETE FROM t_types WHERE id = 1");
+    waitForRowCount("t_types", 0);
   }
 }

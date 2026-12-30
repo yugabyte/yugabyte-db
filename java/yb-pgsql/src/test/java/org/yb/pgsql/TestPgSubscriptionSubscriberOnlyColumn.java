@@ -16,139 +16,67 @@ import static org.yb.AssertionWrappers.assertEquals;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.yb.YBParameterizedTestRunner;
 
 /**
- * A column that exists only on the subscriber must keep its stored value when
- * an UPDATE is applied.
+ * Applying an UPDATE to a table with a column that exists only on the
+ * subscriber.
  *
  * The apply worker builds updatedCols from the columns the publisher actually
  * sent, excluding those with no remote counterpart, and YBCExecuteUpdate writes
  * only that set - so DocDB performs a partial update and the subscriber-only
- * column is never touched.
- *
- * The second table adds a secondary index, which also sends the UPDATE through
- * the index maintenance that compares the old and new rows.
+ * column keeps its stored value, unless something local computes one for it.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionSubscriberOnlyColumn
     extends BasePgSubscriptionApplyTest {
-  private static final Logger LOG =
-      LoggerFactory.getLogger(TestPgSubscriptionSubscriberOnlyColumn.class);
-
   public TestPgSubscriptionSubscriberOnlyColumn(String replicaIdentity) {
     super(replicaIdentity);
   }
 
-  /** No secondary index. */
-  private static final String PLAIN = "t_plain";
-  /** Secondary index on the subscriber. */
-  private static final String INDEXED = "t_indexed";
-
-  private String abc(String table) throws Exception {
-    return scalar(subConn, "SELECT a || '/' || coalesce(b::text, 'NULL') "
-                           + "|| '/' || coalesce(c::text, 'NULL') FROM "
-                           + table + " ORDER BY a LIMIT 1");
-  }
-
   @Test
-  public void testUpdatePreservesSubscriberOnlyColumn() throws Exception {
-    for (String table : new String[] {PLAIN, INDEXED}) {
+  public void testUpdateOfTableWithSubscriberOnlyColumn() throws Exception {
+    // t_indexed's secondary index also sends the UPDATE through the index
+    // maintenance that compares the old and new rows.
+    String[] tables = {"t_plain", "t_indexed", "t_trigger", "t_generated"};
+    for (String table : tables) {
       exec(pubConn, "CREATE TABLE " + table + " (a int PRIMARY KEY, b int)");
       exec(pubConn, "ALTER TABLE " + table + " REPLICA IDENTITY " + replicaIdentity);
       exec(pubConn, "INSERT INTO " + table + " VALUES (1, 1)");
 
-      // c has no counterpart on the publisher.  Its default is deliberately
-      // not the value stored below, so filling the default is distinguishable
-      // from preserving the row.
-      exec(subConn, "CREATE TABLE " + table
-                    + " (a int PRIMARY KEY, b int, c int DEFAULT 0)");
-      exec(subConn, "INSERT INTO " + table + " VALUES (1, 1, 42)");
+      if (table.equals("t_generated")) {
+        exec(subConn, "CREATE TABLE " + table + " (a int PRIMARY KEY, b int, "
+                      + "c int GENERATED ALWAYS AS (b * 10) STORED)");
+        exec(subConn, "INSERT INTO " + table + " VALUES (1, 1)");
+      } else {
+        // c's default is deliberately not the value stored, so filling the
+        // default is distinguishable from preserving the row.
+        exec(subConn, "CREATE TABLE " + table + " (a int PRIMARY KEY, b int, c int DEFAULT 0)");
+        exec(subConn, "INSERT INTO " + table + " VALUES (1, 1, 42)");
+      }
     }
-    exec(subConn, "CREATE INDEX " + INDEXED + "_b_idx ON " + INDEXED + " (b)");
-
-    createPubSub(PLAIN, INDEXED);
-
-    for (String table : new String[] {PLAIN, INDEXED}) {
-      exec(pubConn, "UPDATE " + table + " SET b = 7 WHERE a = 1");
-      waitForSubscriberValue("SELECT b::text FROM " + table + " WHERE a = 1", "7");
-      LOG.info("{} after replicated UPDATE (a/b/c): {}", table, abc(table));
-      assertEquals("an applied UPDATE must not touch a column the publisher "
-                   + "never sent (" + table + ")",
-                   "42",
-                   scalar(subConn, "SELECT c::text FROM " + table
-                                   + " WHERE a = 1"));
-    }
-  }
-
-  /**
-   * The mirror of the above: a column with no remote counterpart is left alone
-   * only as long as nothing local has a value for it.  A BEFORE ROW UPDATE
-   * trigger does, and its assignment must reach storage - the column is absent
-   * from updatedCols, so a partial write would silently drop it.
-   */
-  @Test
-  public void testBeforeUpdateTriggerWritesSubscriberOnlyColumn()
-      throws Exception {
-    final String table = "t_trig";
-
-    exec(pubConn, "CREATE TABLE " + table + " (a int PRIMARY KEY, b int)");
-    exec(pubConn, "ALTER TABLE " + table + " REPLICA IDENTITY " + replicaIdentity);
-    exec(pubConn, "INSERT INTO " + table + " VALUES (1, 1)");
-
-    exec(subConn, "CREATE TABLE " + table
-                  + " (a int PRIMARY KEY, b int, c int DEFAULT 0)");
-    exec(subConn, "INSERT INTO " + table + " VALUES (1, 1, 42)");
+    exec(subConn, "CREATE INDEX ON t_indexed (b)");
     exec(subConn, "CREATE FUNCTION set_c() RETURNS trigger LANGUAGE plpgsql "
                   + "AS $$ BEGIN NEW.c := NEW.b * 10; RETURN NEW; END $$");
-    exec(subConn, "CREATE TRIGGER trg BEFORE UPDATE ON " + table
-                  + " FOR EACH ROW EXECUTE FUNCTION set_c()");
+    exec(subConn, "CREATE TRIGGER trg BEFORE UPDATE ON t_trigger "
+                  + "FOR EACH ROW EXECUTE FUNCTION set_c()");
     // Apply workers run with session_replication_role = replica, where only
     // REPLICA and ALWAYS triggers fire.
-    exec(subConn, "ALTER TABLE " + table + " ENABLE REPLICA TRIGGER trg");
+    exec(subConn, "ALTER TABLE t_trigger ENABLE REPLICA TRIGGER trg");
+    createPubSub(tables);
 
-    createPubSub(table);
-
-    exec(pubConn, "UPDATE " + table + " SET b = 7 WHERE a = 1");
-    waitForSubscriberValue("SELECT b::text FROM " + table + " WHERE a = 1", "7");
-
-    assertEquals("a BEFORE UPDATE trigger's assignment must be written even "
-                 + "though the publisher never sent that column",
-                 "70",
-                 scalar(subConn, "SELECT c::text FROM " + table
-                                 + " WHERE a = 1"));
+    for (String table : tables) {
+      exec(pubConn, "UPDATE " + table + " SET b = 7 WHERE a = 1");
+      waitForSubscriberValue("SELECT b::text FROM " + table + " WHERE a = 1", "7");
+    }
+    checkC("t_plain", "42", "a column the publisher never sent must not be touched");
+    checkC("t_indexed", "42", "a column the publisher never sent must not be touched");
+    checkC("t_trigger", "70", "a BEFORE UPDATE trigger's assignment must be written");
+    checkC("t_generated", "70", "a stored generated column must be recomputed and written");
   }
 
-  /**
-   * Same shape, with a stored generated column instead of a trigger:
-   * ExecComputeStoredGenerated recomputes it from the new row, and that value
-   * has to be written for the column to stay consistent with its expression.
-   */
-  @Test
-  public void testStoredGeneratedColumnRecomputedOnUpdate() throws Exception {
-    final String table = "t_gen";
-
-    exec(pubConn, "CREATE TABLE " + table + " (a int PRIMARY KEY, b int)");
-    exec(pubConn, "ALTER TABLE " + table + " REPLICA IDENTITY " + replicaIdentity);
-    exec(pubConn, "INSERT INTO " + table + " VALUES (1, 1)");
-
-    exec(subConn, "CREATE TABLE " + table + " (a int PRIMARY KEY, b int, "
-                  + "c int GENERATED ALWAYS AS (b * 10) STORED)");
-    exec(subConn, "INSERT INTO " + table + " VALUES (1, 1)");
-    assertEquals("10", scalar(subConn, "SELECT c::text FROM " + table
-                                       + " WHERE a = 1"));
-
-    createPubSub(table);
-
-    exec(pubConn, "UPDATE " + table + " SET b = 7 WHERE a = 1");
-    waitForSubscriberValue("SELECT b::text FROM " + table + " WHERE a = 1", "7");
-
-    assertEquals("a stored generated column must be recomputed and written "
-                 + "when the column it derives from is updated",
-                 "70",
-                 scalar(subConn, "SELECT c::text FROM " + table
-                                 + " WHERE a = 1"));
+  private void checkC(String table, String want, String why) throws Exception {
+    assertEquals(table + ": " + why, want,
+                 scalar(subConn, "SELECT c::text FROM " + table + " WHERE a = 1"));
   }
 }

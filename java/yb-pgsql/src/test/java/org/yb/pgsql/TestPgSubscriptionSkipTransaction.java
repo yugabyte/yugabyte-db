@@ -161,30 +161,4 @@ public class TestPgSubscriptionSkipTransaction
              scalar(subConn, "SELECT string_agg(i || '=' || t, ' ' ORDER BY i) "
                              + "FROM " + TABLE));
   }
-
-  /**
-   * PG rejects a skip LSN below the origin's progress.  On YB that progress is
-   * held in the memory of whichever node last ran the apply worker, so it
-   * bounds nothing and the check is skipped.
-   */
-  @Test
-  public void testSkipLsnNotCheckedAgainstNodeLocalProgress() throws Exception {
-    exec(pubConn, "CREATE TABLE " + TABLE + " (i int PRIMARY KEY, t text)");
-    exec(pubConn, "ALTER TABLE " + TABLE + " REPLICA IDENTITY " + replicaIdentity);
-    exec(subConn, "CREATE TABLE " + TABLE + " (i int PRIMARY KEY, t text)");
-    createPubSubWith("copy_data = false", TABLE);
-
-    // Two transactions, so the origin's progress is above 0/1 and SKIP at 0/1
-    // is below it, which PG rejects.
-    exec(pubConn, "INSERT INTO " + TABLE + " VALUES (1, 'a')");
-    exec(pubConn, "INSERT INTO " + TABLE + " VALUES (2, 'b')");
-    waitForSubscriberValue("SELECT count(*) FROM " + TABLE, "2");
-    waitForSubscriberValue("SELECT count(*) FROM pg_replication_origin_status s "
-                           + "JOIN pg_subscription sub ON s.external_id = 'pg_' || sub.oid "
-                           + "WHERE sub.subname = '" + SUB_NAME + "' "
-                           + "AND s.remote_lsn > '0/1'", "1");
-
-    exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " SKIP (lsn = '0/1')");
-    exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " SKIP (lsn = NONE)");
-  }
 }
