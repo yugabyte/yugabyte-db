@@ -333,7 +333,12 @@ ybc_systable_begin_default_scan(Relation relation,
 			 * - When selecting using INDEX, the key values are bound to the IndexTable, so index attnum
 			 *   must be used for bindings.
 			 *
-			 * - Convert a copy: callers such as SearchCatCacheList reuse their keys to retry the scan.
+			 * - Convert a copy: since upstream 811af9786b919d7acb22ea00ecb63f47de7942cd,
+			 *   systable_beginscan() does not change the caller's keys, and any caller may rely on that.
+			 *   Unlike upstream, keep the copy until the scan ends: YbBeginScan() keeps pointers to it.
+			 *
+			 * TODO(#36174): remove this duplicate of the idxkey code in systable_beginscan(), needed only
+			 * because YB catalog scans bypass that code.
 			 */
 			index_keys = palloc_array(ScanKeyData, nkeys);
 			for (int i = 0; i < nkeys; ++i)
