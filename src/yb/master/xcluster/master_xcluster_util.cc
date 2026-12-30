@@ -13,11 +13,13 @@
 
 #include "yb/master/xcluster/master_xcluster_util.h"
 
+#include "yb/common/common_flags.h"
 #include "yb/common/common_types.pb.h"
 #include "yb/common/xcluster_util.h"
 #include "yb/master/catalog_entity_info.h"
 #include "yb/master/catalog_manager.h"
 #include "yb/master/catalog_manager_util.h"
+#include "yb/master/master_defaults.h"
 #include "yb/master/xcluster/xcluster_manager.h"
 
 #include "yb/util/async_util.h"
@@ -71,6 +73,13 @@ bool IsTableEligibleForXClusterReplication(
 
   if (table.IsXClusterDDLReplicationReplicatedDDLsTable()) {
     // replicated_ddls is only used on the target, so we do not want to replicate it.
+    return false;
+  }
+
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table && table.name() == kPgYbCdcChangesTableName &&
+      table.pgschema_name() == "public") {
+    // The CDC table pollers of each universe write the changes of that universe to its own CDC
+    // table.
     return false;
   }
 
