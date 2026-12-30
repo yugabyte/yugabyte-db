@@ -465,6 +465,17 @@ func (server *RPCServer) SubmitTask(
 		res.TaskId = taskID
 		return res, nil
 	}
+	configureBallastInput := req.GetConfigureBallastInput()
+	if configureBallastInput != nil {
+		configureBallastHandler := task.NewConfigureBallastHandler(configureBallastInput, username)
+		err := task.GetTaskManager().Submit(ctx, taskID, configureBallastHandler)
+		if err != nil {
+			util.FileLogger().Errorf(ctx, "Error in running configure ballast - %s", err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
+		}
+		res.TaskId = taskID
+		return res, nil
+	}
 	setupCGroupInput := req.GetSetupCGroupInput()
 	if setupCGroupInput != nil {
 		setupCgroupHandler := task.NewSetupCgroupHandler(

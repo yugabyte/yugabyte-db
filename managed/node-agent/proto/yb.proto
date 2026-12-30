@@ -296,6 +296,34 @@ message ConfigureNodeExporterOutput {
     bool restarted = 2;
 }
 
+// Input to create or resize the ballast file, which reserves space on each data disk that can be
+// freed when the disk is full.
+message ConfigureBallastInput {
+    repeated BallastTarget targets = 1;
+    // Only report the space on the disks. sizeBytes and minFreeBytes are ignored.
+    bool describeOnly = 2;
+}
+
+message BallastTarget {
+    string mountPoint = 1;
+    int64 sizeBytes = 2;
+    // Space that must stay available on the disk after the ballast is allocated, so that creating
+    // it doesn't start write rejection. If any disk would end up with less, none is changed.
+    int64 minFreeBytes = 3;
+}
+
+message ConfigureBallastOutput {
+    repeated BallastDisk disks = 1;
+}
+
+// Space on a data disk when the task returns.
+message BallastDisk {
+    string mountPoint = 1;
+    int64 totalBytes = 2;
+    // Available to a non-root user, as the database sees it.
+    int64 availableBytes = 3;
+}
+
 message SetupCGroupInput {
     string ybHomeDir = 1;
     uint32 pgMaxMemMb = 2;
