@@ -29,6 +29,9 @@ activate_virtualenv
 # PEX virtual env build for other deployments.
 cd "$yb_devops_home/pex"
 # build_pex.sh keeps an existing pexEnv, which CI restores from a cache. Skip the docker image too.
+# pexEnv has our own code as well as third-party wheels. The CI cache key must cover all its inputs:
+# pex/, opscli/, bin/common.sh, python3_requirements_frozen.txt, and build.sh, proto/ and ybops/ in
+# ../node-agent, which generate opscli/ybops/node_agent.
 if [[ ! -d pexEnv ]]; then
   docker build -t "$DOCKER_PEX_IMAGE_NAME" .
   # Execute the build_pex.sh script inside the built docker image
