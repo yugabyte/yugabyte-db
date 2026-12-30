@@ -43,6 +43,7 @@ import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.NodeStatus;
+import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -247,6 +248,8 @@ public class VMImageUpgrade extends UpgradeTaskBase {
 
   @Override
   public void run() {
+    // Read before the freeze takes the lock over.
+    boolean rerun = isPlacementLockHeldBy(getUniverse(), TaskType.VMImageUpgrade);
     runUpgrade(
         () -> {
           MastersAndTservers allNodes = getNodesToBeRestarted();
@@ -413,6 +416,21 @@ public class VMImageUpgrade extends UpgradeTaskBase {
           }
 
           createMarkUniverseForHealthScriptReUploadTask();
+        },
+        universe -> {
+          if (!rerun) {
+            // Left by an earlier upgrade that succeeded on a rerun with fewer clusters than the
+            // failed attempt.
+            for (NodeDetails node : universe.getNodes()) {
+              if (node.cloudInfo.previous_root_volume != null) {
+                log.info(
+                    "Forgetting root volume {} of node {} from an earlier upgrade",
+                    node.cloudInfo.previous_root_volume,
+                    node.nodeName);
+                node.cloudInfo.previous_root_volume = null;
+              }
+            }
+          }
         });
   }
 

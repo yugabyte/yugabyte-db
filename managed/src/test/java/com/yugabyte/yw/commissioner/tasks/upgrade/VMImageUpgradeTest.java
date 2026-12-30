@@ -95,6 +95,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.commons.lang3.ArrayUtils;
@@ -1222,6 +1225,232 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
       throw new IllegalStateException(
           "Task failed " + LocalProviderUniverseTestBase.getAllErrorsStr(taskInfo));
     }
+  }
+
+  @Test
+  public void testVMImageUpgradeRecordsPreviousRootVolumeAcrossRerun() {
+    Map<String, String> attached = mockRootVolumes();
+    // What the cloud reports wins over what YBA recorded.
+    updateNodes(n -> n.cloudInfo.root_volume = "recorded-" + n.nodeName);
+    Map<String, String> recordedAtSwap = new ConcurrentHashMap<>();
+    AtomicReference<String> failedNode = new AtomicReference<>();
+    mockReplaceRootVolume(
+        attached,
+        recordedAtSwap,
+        nodeName -> recordedAtSwap.size() == 2 && failedNode.compareAndSet(null, nodeName));
+
+    TaskInfo failedTask = submitAwsUpgrade();
+    assertEquals(TaskInfo.State.Failure, failedTask.getTaskState());
+    assertEquals(2, recordedAtSwap.size());
+    recordedAtSwap.forEach((nodeName, volume) -> assertEquals("old-root-" + nodeName, volume));
+    // One node finished the upgrade, and its original root is still known.
+    assertEquals(recordedAtSwap, getPreviousRootVolumes());
+
+    // The rerun swaps the failed node again, and the node it hasn't reached for the first time.
+    recordedAtSwap.clear();
+    assertSucceeded(submitAwsUpgrade());
+    assertTrue(recordedAtSwap.containsKey(failedNode.get()));
+    recordedAtSwap.forEach((nodeName, volume) -> assertEquals("old-root-" + nodeName, volume));
+    assertEquals(Collections.emptyMap(), getPreviousRootVolumes());
+  }
+
+  @Test
+  public void testVMImageUpgradeRerunKeepsPreviousRootVolumeOfSwappedNode() {
+    Map<String, String> attached = mockRootVolumes();
+    Map<String, String> recordedAtSwap = new ConcurrentHashMap<>();
+    AtomicReference<String> failedNode = new AtomicReference<>();
+    // The swap went through in the cloud, but was reported as failed.
+    mockReplaceRootVolume(
+        attached,
+        recordedAtSwap,
+        nodeName -> {
+          if (failedNode.compareAndSet(null, nodeName)) {
+            attached.put(nodeName, "replacement-" + nodeName);
+            return true;
+          }
+          return false;
+        });
+    assertEquals(TaskInfo.State.Failure, submitAwsUpgrade().getTaskState());
+
+    recordedAtSwap.clear();
+    assertSucceeded(submitAwsUpgrade());
+    assertEquals("old-root-" + failedNode.get(), recordedAtSwap.get(failedNode.get()));
+  }
+
+  @Test
+  public void testVMImageUpgradeUsesRecordedRootVolumeWhenInstanceHasNone() {
+    Map<String, String> attached = mockRootVolumes();
+    List<String> nodeNames = new ArrayList<>(attached.keySet());
+    attached.keySet().removeAll(nodeNames.subList(0, 2));
+    updateNodes(
+        n ->
+            n.cloudInfo.root_volume =
+                n.nodeName.equals(nodeNames.get(0)) ? "recorded-" + n.nodeName : null);
+    Map<String, String> recordedAtSwap = new ConcurrentHashMap<>();
+    mockReplaceRootVolume(attached, recordedAtSwap, nodeName -> false);
+
+    assertSucceeded(submitAwsUpgrade());
+    assertEquals(3, recordedAtSwap.size());
+    assertEquals("recorded-" + nodeNames.get(0), recordedAtSwap.get(nodeNames.get(0)));
+    // Unknown, which doesn't fail the upgrade.
+    assertEquals("", recordedAtSwap.get(nodeNames.get(1)));
+    assertEquals("old-root-" + nodeNames.get(2), recordedAtSwap.get(nodeNames.get(2)));
+  }
+
+  @Test
+  public void testVMImageUpgradeDoesNotRecordReplacementAsPreviousRootVolume() {
+    assertReplacementIsNotRecorded(
+        "projects/project-1/zones/zone-1/disks/",
+        volume -> "https://www.googleapis.com/compute/v1/" + volume);
+  }
+
+  @Test
+  public void testVMImageUpgradeIgnoresCaseOfAzureResourceGroupInReplacement() {
+    assertReplacementIsNotRecorded(
+        "/subscriptions/sub-1/resourceGroups/yb-projects/providers/Microsoft.Compute/disks/",
+        volume -> volume.replace("yb-projects", "YB-PROJECTS"));
+  }
+
+  /** An older YBA's attempt already swapped the nodes, and recorded nothing. */
+  private void assertReplacementIsNotRecorded(String diskPath, UnaryOperator<String> otherForm) {
+    Map<String, String> attached = mockRootVolumes();
+    List<String> nodeNames = new ArrayList<>(attached.keySet());
+    updateNodes(
+        n -> {
+          String replacement = diskPath + "root-volume-" + getAzCode(n);
+          attached.put(
+              n.nodeName,
+              n.nodeName.equals(nodeNames.get(0)) ? otherForm.apply(replacement) : replacement);
+          n.cloudInfo.root_volume =
+              n.nodeName.equals(nodeNames.get(2)) ? replacement : "recorded-" + n.nodeName;
+        });
+    Map<String, String> recordedAtSwap = new ConcurrentHashMap<>();
+    mockReplaceRootVolume(attached, recordedAtSwap, nodeName -> false);
+
+    assertSucceeded(submitAwsUpgrade(diskPath));
+    assertEquals(3, recordedAtSwap.size());
+    assertEquals("recorded-" + nodeNames.get(0), recordedAtSwap.get(nodeNames.get(0)));
+    assertEquals("recorded-" + nodeNames.get(1), recordedAtSwap.get(nodeNames.get(1)));
+    assertEquals("", recordedAtSwap.get(nodeNames.get(2)));
+  }
+
+  @Test
+  public void testVMImageUpgradeDropsPreviousRootVolumeLeftByEarlierUpgrade() {
+    Map<String, String> attached = mockRootVolumes();
+    updateNodes(n -> n.cloudInfo.previous_root_volume = "stale-" + n.nodeName);
+    Map<String, String> recordedAtSwap = new ConcurrentHashMap<>();
+    mockReplaceRootVolume(attached, recordedAtSwap, nodeName -> false);
+
+    assertSucceeded(submitAwsUpgrade());
+    assertEquals(3, recordedAtSwap.size());
+    recordedAtSwap.forEach((nodeName, volume) -> assertEquals("old-root-" + nodeName, volume));
+  }
+
+  @Test
+  public void testVMImageUpgradeClearsPreviousRootVolumeWhenDeletionFails() {
+    mockReplaceRootVolume(mockRootVolumes(), new ConcurrentHashMap<>(), nodeName -> false);
+    AtomicReference<Map<String, String>> atDeletion = new AtomicReference<>();
+    doAnswer(
+            inv -> {
+              atDeletion.compareAndSet(null, getPreviousRootVolumes());
+              return ShellResponse.create(1, "Failed to delete the volume");
+            })
+        .when(mockNodeManager)
+        .nodeCommand(eq(NodeCommandType.Delete_Root_Volumes), any());
+
+    assertSucceeded(submitAwsUpgrade());
+    assertFalse(atDeletion.get().isEmpty());
+    assertEquals(Collections.emptyMap(), getPreviousRootVolumes());
+  }
+
+  @Test
+  public void testVMImageUpgradeOciDoesNotRecordPreviousRootVolume() {
+    ImageBundle ociBundle = addOciNodes();
+    Map<String, String> recordedAtSwap = new ConcurrentHashMap<>();
+    mockReplaceRootVolume(mockRootVolumes(), recordedAtSwap, nodeName -> false);
+
+    submitOciOnlyUpgrade(ociBundle, false);
+    assertEquals(ImmutableMap.of("host-n4", "", "host-n5", ""), recordedAtSwap);
+  }
+
+  /** Makes List report each node's root volume, and returns the volumes by node name. */
+  private Map<String, String> mockRootVolumes() {
+    Map<String, String> attached = new ConcurrentHashMap<>();
+    updateNodes(n -> attached.put(n.nodeName, "old-root-" + n.nodeName));
+    doAnswer(
+            inv -> {
+              String nodeName = ((NodeTaskParams) inv.getArgument(1)).nodeName;
+              ObjectNode instance = Json.newObject().put("name", nodeName);
+              instance.put("root_volume", attached.get(nodeName));
+              return ShellResponse.create(0, Json.newArray().add(instance).toString());
+            })
+        .when(mockNodeManager)
+        .nodeCommand(eq(NodeCommandType.List), any());
+    return attached;
+  }
+
+  /**
+   * Notes the previous root volume each node has recorded when its swap starts, or "" for none, and
+   * fails the swaps that shouldFail picks.
+   */
+  private void mockReplaceRootVolume(
+      Map<String, String> attached,
+      Map<String, String> recordedAtSwap,
+      Predicate<String> shouldFail) {
+    doAnswer(
+            inv -> {
+              ReplaceRootVolume.Params params = inv.getArgument(1);
+              recordedAtSwap.put(
+                  params.nodeName, getPreviousRootVolumes().getOrDefault(params.nodeName, ""));
+              if (shouldFail.test(params.nodeName)) {
+                return ShellResponse.create(1, "Failed to swap the root volume");
+              }
+              attached.put(params.nodeName, params.replacementDisk);
+              return new ShellResponse();
+            })
+        .when(mockNodeManager)
+        .nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any());
+  }
+
+  private Map<String, String> getPreviousRootVolumes() {
+    return Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getNodes().stream()
+        .filter(n -> n.cloudInfo.previous_root_volume != null)
+        .collect(Collectors.toMap(n -> n.nodeName, n -> n.cloudInfo.previous_root_volume));
+  }
+
+  private void updateNodes(Consumer<NodeDetails> update) {
+    defaultUniverse =
+        Universe.saveDetails(defaultUniverse.getUniverseUUID(), u -> u.getNodes().forEach(update));
+  }
+
+  /** Upgrades the default universe, which has one node in each of three AZs. */
+  private TaskInfo submitAwsUpgrade() {
+    return submitAwsUpgrade("" /* diskPath */);
+  }
+
+  /** As above, with diskPath in front of the replacement root volumes' names. */
+  private TaskInfo submitAwsUpgrade(String diskPath) {
+    for (AvailabilityZone az : List.of(az1, az2, az3)) {
+      when(mockNodeManager.nodeCommand(
+              eq(NodeCommandType.Create_Root_Volumes),
+              argThat(new CreateRootVolumesMatcher(az.getUuid()))))
+          .thenReturn(
+              ShellResponse.create(
+                  0,
+                  String.format(
+                      "{\"boot_disks_per_zone\":[\"%sroot-volume-%s\"], "
+                          + "\"root_device_name\":\"/dev/sda1\"}",
+                      diskPath, az.getCode())));
+    }
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
+    taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+    taskParams.machineImages.put(region.getUuid(), "test-vm-image-1");
+    return submitTask(taskParams, defaultUniverse.getVersion());
+  }
+
+  private static String getAzCode(NodeDetails node) {
+    return AvailabilityZone.getOrBadRequest(node.azUuid).getCode();
   }
 
   private void failFstabReads(Set<String> nodeNames) {

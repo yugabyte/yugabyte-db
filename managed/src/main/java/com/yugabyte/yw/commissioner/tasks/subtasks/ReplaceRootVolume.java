@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.commissioner.tasks.subtasks;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
@@ -11,11 +12,15 @@ import com.yugabyte.yw.common.utils.CapacityReservationUtil;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Stream;
 import javax.inject.Inject;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
+@Slf4j
 public class ReplaceRootVolume extends NodeTaskBase {
 
   @Inject
@@ -69,6 +74,11 @@ public class ReplaceRootVolume extends NodeTaskBase {
     taskParams().capacityReservation =
         CapacityReservationUtil.getReservationIfPresent(
             getTaskCache(), provider, taskParams().nodeName);
+    // Before anything changes, so a failure here leaves the node as it was. OCI doesn't report the
+    // boot volume yet.
+    if (!isOci) {
+      recordPreviousRootVolume(nodeDetails);
+    }
     // Delete node agent record as the image is going to be replaced.
     deleteNodeAgent(nodeDetails);
     if (taskParams().rootDevicePerZone != null) {
@@ -87,5 +97,52 @@ public class ReplaceRootVolume extends NodeTaskBase {
             node.cloudInfo.root_volume = taskParams().replacementDisk;
           });
     }
+  }
+
+  /**
+   * Records the root volume to go back to if the upgrade is rolled back. Only the first swap of a
+   * node does: on a retry or rerun, the current root may already be a replacement.
+   */
+  private void recordPreviousRootVolume(NodeDetails nodeDetails) {
+    if (StringUtils.isNotBlank(nodeDetails.cloudInfo.previous_root_volume)) {
+      return;
+    }
+    // The cloud's answer comes first, as the root volume may have been changed outside YBA. An
+    // instance that an earlier failed swap left with no root volume reports none.
+    String attachedVolume =
+        maybeGetInstancesDetails(taskParams(), true /* ensureSingleInstance */)
+            .map(details -> details.get(0).get("root_volume"))
+            .filter(volume -> !volume.isNull())
+            .map(JsonNode::asText)
+            .orElse(null);
+    // The swap may already be done with nothing recorded, on a retry of an upgrade that an older
+    // YBA started. The replacement is never the volume to go back to.
+    String rootVolume =
+        Stream.of(attachedVolume, nodeDetails.cloudInfo.root_volume)
+            .filter(StringUtils::isNotBlank)
+            .filter(volume -> !isSameDisk(volume, taskParams().replacementDisk))
+            .findFirst()
+            .orElse(null);
+    if (rootVolume == null) {
+      log.warn("The current root volume of node {} is unknown", nodeDetails.nodeName);
+      return;
+    }
+    log.info("Root volume of node {} before the swap is {}", nodeDetails.nodeName, rootVolume);
+    saveUniverseDetails(
+        u -> u.getNode(taskParams().nodeName).cloudInfo.previous_root_volume = rootVolume);
+  }
+
+  /**
+   * GCP disk URLs come both full and as a path from "projects/". Azure can return a resource
+   * group's name in a different case.
+   */
+  private static boolean isSameDisk(String volume, String otherVolume) {
+    return getDiskPath(volume).equals(getDiskPath(otherVolume));
+  }
+
+  private static String getDiskPath(String volume) {
+    String path = volume.toLowerCase(Locale.ROOT);
+    int index = path.indexOf("projects/");
+    return index < 0 ? path : path.substring(index);
   }
 }
