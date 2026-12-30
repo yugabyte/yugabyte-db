@@ -1769,13 +1769,16 @@ public class OtelCollectorConfigGenerator {
 
     MultilineConfig multiline = null;
     switch (source) {
-      case YBA -> {
-        // The pattern of the FILE appender in logback.xml.
+      case YBA, PERF_ADVISOR -> {
+        String prefix = source == YbaLogSource.YBA ? "YW" : "PA";
+        // The pattern of the FILE appender in logback.xml, which Perf Advisor's follows.
         parser.setRegex(
-            "(?s)^YW (?P<log_time_full>\\S+) \\[(?P<log_level>[A-Z]+)\\] (?P<correlation_id>\\S*)"
+            "(?s)^"
+                + prefix
+                + " (?P<log_time_full>\\S+) \\[(?P<log_level>[A-Z]+)\\] (?P<correlation_id>\\S*)"
                 + " from (?P<logger>\\S+) in (?P<thread>.+?) - (?P<message>.*)$");
         multiline = new MultilineConfig();
-        multiline.setLine_start_pattern("^YW \\d{4}-");
+        multiline.setLine_start_pattern("^" + prefix + " \\d{4}-");
         // The name in YBA's JSON logs, which a regex group can't have.
         OtelCollectorConfigFormat.MoveOperator correlationId =
             new OtelCollectorConfigFormat.MoveOperator();
@@ -1805,6 +1808,8 @@ public class OtelCollectorConfigGenerator {
 
     OtelCollectorConfigFormat.FileLogReceiver receiver =
         createFileLogReceiver(source.getServiceName(), operators, null);
+    // Skips only what the files hold before their first read, up to 1 GB of application.log.
+    receiver.setStart_at("end");
     receiver.setInclude(ImmutableList.of(path));
     receiver.setMultiline(multiline);
     receiver.setAttributes(ImmutableMap.of("datadog.log.source", source.getServiceName()));

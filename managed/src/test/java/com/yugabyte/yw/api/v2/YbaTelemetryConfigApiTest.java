@@ -120,6 +120,20 @@ public class YbaTelemetryConfigApiTest extends FakeDBApplication {
   }
 
   @Test
+  public void aDeletedProviderIsNotReturned() throws ApiException {
+    UUID deleted = provider(new DataDogConfig(), ProviderType.DATA_DOG);
+    UUID kept = provider(new DataDogConfig(), ProviderType.DATA_DOG);
+    api.setYbaTelemetryConfig(config(YbaLogSource.YBA_LOG_SOURCE_YBA, deleted, kept));
+
+    // Deleting a customer does this, without a check that the provider is in use.
+    TelemetryProvider.createQuery().eq("uuid", deleted).delete();
+    assertEquals(config(YbaLogSource.YBA_LOG_SOURCE_YBA, kept), api.getYbaTelemetryConfig());
+
+    TelemetryProvider.createQuery().eq("uuid", kept).delete();
+    assertNull(api.getYbaTelemetryConfig().getLogsExportConfig());
+  }
+
+  @Test
   public void configsThatCannotWorkAreRejected() {
     UUID provider = provider(new DataDogConfig(), ProviderType.DATA_DOG);
     UUID dynatrace = provider(new DynatraceConfig(), ProviderType.DYNATRACE);

@@ -1,7 +1,7 @@
 receivers:
   filelog/yugaware_yba_logs_PROVIDER_UUID:
     include: [/opt/yugabyte/data/logs/*application.log]
-    start_at: beginning
+    start_at: end
     storage: file_storage/queue
     multiline: {line_start_pattern: '^YW \d{4}-'}
     operators:
@@ -14,7 +14,7 @@ receivers:
     resource: {service.name: yugaware, host.name: HOST}
   filelog/yba-ctl_yba_logs_PROVIDER_UUID:
     include: [/opt/yba-ctl/yba-ctl.log]
-    start_at: beginning
+    start_at: end
     storage: file_storage/queue
     multiline: {line_start_pattern: ^time=\S+ level=}
     operators:
@@ -26,7 +26,7 @@ receivers:
     resource: {service.name: yba-ctl, host.name: HOST}
   filelog/byoc-api-proxy_yba_logs_PROVIDER_UUID:
     include: [/opt/yugabyte/data/logs/byoc-api-proxy.log]
-    start_at: beginning
+    start_at: end
     storage: file_storage/queue
     operators:
     - {type: regex_parser, regex: '"@timestamp"\s*:\s*"(?P<log_time_full>[^"]+)".*?"level"\s*:\s*"(?P<log_level>[A-Za-z]+)"', on_error: send_quiet}
@@ -34,6 +34,19 @@ receivers:
     - {type: severity_parser, parse_from: attributes.log_level, if: attributes.log_level != nil}
     attributes: {datadog.log.source: byoc-api-proxy}
     resource: {service.name: byoc-api-proxy, host.name: HOST}
+  filelog/perf-advisor_yba_logs_PROVIDER_UUID:
+    include: [/opt/yugabyte/data/logs/perf-advisor.log]
+    start_at: end
+    storage: file_storage/queue
+    multiline: {line_start_pattern: '^PA \d{4}-'}
+    operators:
+    - {type: regex_parser, regex: '(?s)^PA (?P<log_time_full>\S+) \[(?P<log_level>[A-Z]+)\] (?P<correlation_id>\S*) from (?P<logger>\S+) in (?P<thread>.+?) - (?P<message>.*)$', on_error: send_quiet}
+    - {type: time_parser, parse_from: attributes.log_time_full, layout_type: gotime, layout: '2006-01-02T15:04:05.999999999Z07:00', if: attributes.log_time_full != nil}
+    - {type: severity_parser, parse_from: attributes.log_level, if: attributes.log_level != nil}
+    - {type: move, from: attributes.correlation_id, to: 'attributes["correlation-id"]', if: attributes.correlation_id != nil}
+    - {type: move, from: attributes.message, to: body, if: attributes.message != nil}
+    attributes: {datadog.log.source: perf-advisor}
+    resource: {service.name: perf-advisor, host.name: HOST}
 processors:
   attributes/yba_logs_PROVIDER_UUID:
     actions:
@@ -62,7 +75,7 @@ service:
   extensions: [file_storage/queue, basicauth/yba_logs_PROVIDER_UUID]
   pipelines:
     logs/yba_logs_PROVIDER_UUID:
-      receivers: [filelog/yugaware_yba_logs_PROVIDER_UUID, filelog/yba-ctl_yba_logs_PROVIDER_UUID, filelog/byoc-api-proxy_yba_logs_PROVIDER_UUID]
+      receivers: [filelog/yugaware_yba_logs_PROVIDER_UUID, filelog/yba-ctl_yba_logs_PROVIDER_UUID, filelog/byoc-api-proxy_yba_logs_PROVIDER_UUID, filelog/perf-advisor_yba_logs_PROVIDER_UUID]
       processors: [attributes/yba_logs_PROVIDER_UUID]
       exporters: [otlphttp/yba_logs_PROVIDER_UUID]
   telemetry:

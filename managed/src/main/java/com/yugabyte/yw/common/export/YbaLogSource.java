@@ -11,7 +11,8 @@ import lombok.Getter;
 public enum YbaLogSource {
   YBA("yugaware"),
   YBA_CTL("yba-ctl"),
-  BYOC_API_PROXY("byoc-api-proxy");
+  BYOC_API_PROXY("byoc-api-proxy"),
+  PERF_ADVISOR("perf-advisor");
 
   /** The service.name of the exported logs. */
   private final String serviceName;

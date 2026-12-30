@@ -31,7 +31,17 @@ public class YbaTelemetryConfigHandler {
   @Inject private YbaOtelCollectorSync ybaOtelCollectorSync;
 
   public api.v2.models.YbaTelemetryConfig get() {
-    return toV2(YbaTelemetryConfig.get());
+    YbaTelemetryConfig config = YbaTelemetryConfig.get();
+    YbaLogsExportConfig logs = config.getLogsExportConfig();
+    if (logs != null) {
+      // Deleting a customer deletes its providers, which the sync then skips.
+      logs.getExporters()
+          .removeIf(exporter -> telemetryProviderService.get(exporter.getExporterUuid()) == null);
+      if (logs.getExporters().isEmpty()) {
+        config.setLogsExportConfig(null);
+      }
+    }
+    return toV2(config);
   }
 
   /** The PA sync writes it to the collector on its next tick, on each instance of an HA pair. */

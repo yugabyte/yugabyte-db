@@ -115,6 +115,9 @@ services:
           {{- if eq (yamlPath "byocApiProxy.enabled") "true" }}
           BYOC_API_PROXY = "{{ baseInstall }}/data/logs/byoc-api-proxy.log"
           {{- end }}
+          {{- if eq (yamlPath "perfAdvisor.enabled") "true" }}
+          PERF_ADVISOR = "{{ baseInstall }}/data/logs/perf-advisor.log"
+          {{- end }}
         }
         {{ end }}
         metrics.scrape_interval = "{{ yamlPath "prometheus.scrapeInterval" }}"

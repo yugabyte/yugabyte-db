@@ -117,7 +117,8 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
                     Map.of(
                         "YBA", "/opt/yugabyte/data/logs/*application.log",
                         "YBA_CTL", "/opt/yba-ctl/yba-ctl.log",
-                        "BYOC_API_PROXY", "/opt/yugabyte/data/logs/byoc-api-proxy.log")))
+                        "BYOC_API_PROXY", "/opt/yugabyte/data/logs/byoc-api-proxy.log",
+                        "PERF_ADVISOR", "/opt/yugabyte/data/logs/perf-advisor.log")))
             .withFallback(app.config());
     return sync(config);
   }

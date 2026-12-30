@@ -17380,7 +17380,7 @@ components:
         version 2026.2.0.0 that could change.</b></p>YbaLogSource
 
 
-        A log to export: YBA''s own, that of yba-ctl or that of the BYOC API proxy.
+        A log to export: that of YBA, yba-ctl, the BYOC API proxy or Perf Advisor.
         Part of
 
         YbaLogsExportSpec.
@@ -17391,10 +17391,12 @@ components:
       - YBA
       - YBA_CTL
       - BYOC_API_PROXY
+      - PERF_ADVISOR
       x-enum-varnames:
       - YBA_LOG_SOURCE_YBA
       - YBA_LOG_SOURCE_YBA_CTL
       - YBA_LOG_SOURCE_BYOC_API_PROXY
+      - YBA_LOG_SOURCE_PERF_ADVISOR
       x-yba-api-visibility: preview
       x-yba-api-since: 2026.2.0.0
     YbaLogsExportSpec:

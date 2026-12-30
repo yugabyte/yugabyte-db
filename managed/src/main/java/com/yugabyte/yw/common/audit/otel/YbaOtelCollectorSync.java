@@ -221,8 +221,8 @@ public class YbaOtelCollectorSync {
     Path targetsDir = dir.resolve(TARGETS_DIR);
     Path secretsDir = dir.resolve(SECRETS_DIR);
     if (exports.isEmpty() && logsExport == null) {
-      // Stops the collector. Keeps its storage: without the read positions, turning log export back
-      // on would send old logs again.
+      // Stops the collector. Keeps its storage, so that log export continues where it stopped when
+      // it is turned back on.
       if (Files.deleteIfExists(configFile)) {
         log.info("Nothing to export; removed {}", configFile);
       }
