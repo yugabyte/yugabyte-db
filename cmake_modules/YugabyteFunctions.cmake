@@ -1023,7 +1023,7 @@ function(yb_add_odyssey_standalone_check)
     COMMAND "${odyssey_dir}/scripts/build-standalone.sh"
             --pg-config "${YB_BUILD_ROOT}/postgres/bin/pg_config"
             --build-dir "${build_dir}"
-            "-DOD_PLATFORM_SOURCES=${odyssey_dir}/test/yb_test_host_platform.c"
+            "-DYB_OD_PLATFORM_SOURCES=${odyssey_dir}/test/yb_test_host_platform.c"
             ${cmake_args}
     COMMAND "${odyssey_dir}/test/yb_check_standalone_startup.sh"
             test-host-platform "${build_dir}/sources/odyssey"

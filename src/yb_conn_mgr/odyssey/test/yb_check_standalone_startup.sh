@@ -13,7 +13,7 @@
 # the License.
 
 # Checks that a standalone build of the pooler refuses to start when it has to:
-# - default: built with the default host_platform.c, which provides no server password.
+# - default: built with the default yb_host_platform.c, which provides no server password.
 # - test-host-platform: built with yb_test_host_platform.c, and without Postgres' TLS backend. TLS
 #   settings that it cannot honour. The password is checked first, so a default build does not get
 #   this far.
