@@ -121,6 +121,10 @@ class DependencyGraphBuilder:
 
         num_parsed = 0
         for root, dirs, files in os.walk(self.conf.build_root):
+            if root == self.conf.build_root and 'odyssey_standalone' in dirs:
+                # The odyssey_standalone_check target runs a separate CMake build there. Its
+                # targets have the same names as those of the main build.
+                dirs.remove('odyssey_standalone')
             for file_name in files:
                 file_path = os.path.join(root, file_name)
                 if file_name == 'depend.make':

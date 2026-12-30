@@ -2,18 +2,25 @@ cmake_minimum_required(VERSION 3.10)
 
 project(odyssey C)
 
-# YB: The interface between the pooler and whoever builds it. A project that
-# embeds this directory sets these before its add_subdirectory(), see
+# YB: The interface between the pooler and whoever builds it.
+#
+# With none of these set, as when this directory is the top-level project, the
+# pooler is built standalone against the PostgreSQL of PG_CONFIG. A project that
+# embeds this directory sets them before its add_subdirectory(), see
 # yb_setup_odyssey() in yugabyte-db's cmake_modules/YugabyteFunctions.cmake.
 #
 # The headers shared with PostgreSQL and the tserver always come from the sibling
 # directory ../protocol, which therefore has to be there in a standalone build too.
 #
 # PostgreSQL:
-#   POSTGRESQL_LIBRARY         libpgcommon
+#   PG_CONFIG                  pg_config of the install that provides the headers
+#                              and libraries. Default: pg_config from PATH.
+#   POSTGRESQL_LIBRARY         libpgcommon. If set, pg_config is not used, and the
+#                              next three have to be set as well.
 #   POSTGRESQL_LIBPGPORT       libpgport
 #   POSTGRESQL_INCLUDE_DIR     server headers
 #   PQ_LIBRARY                 libpq
+#   PQ_INCLUDE_DIR             directory of libpq-fe.h, if not already searched
 #
 # Host product's implementation of sources/yb_host_platform.h:
 #   YB_OD_PLATFORM_SOURCES     Has to define every function of that header, most
@@ -207,7 +214,7 @@ if("${POSTGRESQL_LIBRARY}" STREQUAL "")
 endif()
 
 set(od_libraries ${od_libraries} ${POSTGRESQL_LIBRARY} ${POSTGRESQL_LIBPGPORT} ${PQ_LIBRARY})
-include_directories(${POSTGRESQL_INCLUDE_DIR})
+include_directories(${POSTGRESQL_INCLUDE_DIR} ${PQ_INCLUDE_DIR})
 
 # use BoringSSL or OpenSSL
 option(USE_BORINGSSL "Use BoringSSL" OFF)

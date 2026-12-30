@@ -1,63 +1,60 @@
 
 # - Try to find the PostgreSQL libraries
 #
-#  POSTGRESQL_INCLUDE_DIR - PostgreSQL include directory
+#  PG_CONFIG              - pg_config of the PostgreSQL to use
+#
+#  POSTGRESQL_INCLUDE_DIR - PostgreSQL server include directory
 #  POSTGRESQL_LIBRARY     - PostgreSQL library
+#  POSTGRESQL_LIBPGPORT   - PostgreSQL port library
+#  PQ_INCLUDE_DIR         - PostgreSQL PQ include directory
 #  PQ_LIBRARY             - PostgreSQL PQ library
-#  PQ_LIBRARY             - PostgreSQL version
+#  PG_VERSION_NUM         - PostgreSQL version
+#
+# YB: Everything comes from the one pg_config, so that headers and libraries of
+# different installs cannot be mixed. The results are not cached: a second
+# configure would skip this module because POSTGRESQL_LIBRARY is set, and with
+# another PG_CONFIG it would use the old install.
 
-if("${POSTGRESQL_INCLUDE_DIR}" STREQUAL "" OR "${POSTGRESQL_INCLUDE_DIR}" STREQUAL "POSTGRESQL_INCLUDE_DIR-NOTFOUND") 
-    find_path(
-        POSTGRESQL_INCLUDE_DIR
-        NAMES common/base64.h common/saslprep.h common/scram-common.h common/sha2.h
-        PATH_SUFFIXES PG_INCLUDE_SERVER
-    )
-    execute_process (
-        COMMAND pg_config --includedir-server
-        OUTPUT_VARIABLE PG_INCLUDE_SERVER
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
-    
-    execute_process (
-        COMMAND pg_config --version
-        OUTPUT_VARIABLE PG_VERSION_NUM
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
+include(FindPackageHandleStandardArgs)
 
-    set(POSTGRESQL_INCLUDE_DIR ${PG_INCLUDE_SERVER})
-
+# Creating a cache entry drops a normal variable of the same name (CMP0126), which
+# is how an embedding project may have set it.
+if(NOT DEFINED PG_CONFIG)
+    set(PG_CONFIG "pg_config" CACHE STRING "pg_config of the PostgreSQL to build against")
 endif()
 
-
-execute_process (
-        COMMAND pg_config --libdir
-        OUTPUT_VARIABLE PG_LIBDIR
+function(yb_od_pg_config option out_var)
+    execute_process (
+        COMMAND "${PG_CONFIG}" "${option}"
+        OUTPUT_VARIABLE value
+        RESULT_VARIABLE result
         OUTPUT_STRIP_TRAILING_WHITESPACE
-)
+    )
+    if(NOT "${result}" STREQUAL "0")
+        message(FATAL_ERROR "'${PG_CONFIG} ${option}' failed: ${result}. Set PG_CONFIG to the path of pg_config.")
+    endif()
+    set(${out_var} "${value}" PARENT_SCOPE)
+endfunction()
 
-execute_process (
-        COMMAND pg_config --pkglibdir
-        OUTPUT_VARIABLE PG_PKGLIBDIR
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-)
+yb_od_pg_config(--version PG_VERSION_NUM)
+yb_od_pg_config(--includedir PQ_INCLUDE_DIR)
+yb_od_pg_config(--includedir-server POSTGRESQL_INCLUDE_DIR)
+yb_od_pg_config(--libdir PG_LIBDIR)
+yb_od_pg_config(--pkglibdir PG_PKGLIBDIR)
 
-find_library(
-    POSTGRESQL_LIBRARY
-    NAMES pgcommon
-    HINTS ${PG_PKGLIBDIR} ${PG_LIBDIR}
-)
+# Some distributions package the static libraries in pkglibdir.
+foreach(dir "${PG_PKGLIBDIR}" "${PG_LIBDIR}")
+    if(EXISTS "${dir}/libpgcommon.a")
+        set(POSTGRESQL_LIBRARY "${dir}/libpgcommon.a")
+        set(POSTGRESQL_LIBPGPORT "${dir}/libpgport.a")
+        break()
+    endif()
+endforeach()
 
-find_library(
-    POSTGRESQL_LIBPGPORT
-    NAMES pgport
-    HINTS ${PG_PKGLIBDIR} ${PG_LIBDIR}
-)
-
-find_library(
-    PQ_LIBRARY
-    NAMES libpq.a libpq.so
-    HINTS ${PG_LIBDIR}
-)
+# Not libpq.a, which needs the libraries that this libpq was configured with.
+if(EXISTS "${PG_LIBDIR}/libpq${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    set(PQ_LIBRARY "${PG_LIBDIR}/libpq${CMAKE_SHARED_LIBRARY_SUFFIX}")
+endif()
 
 find_package_handle_standard_args(
     PostgreSQL

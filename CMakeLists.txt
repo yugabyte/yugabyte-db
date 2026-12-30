@@ -944,6 +944,7 @@ endif()
 
 if(YB_BUILD_ODYSSEY)
   yb_setup_odyssey()
+  yb_add_odyssey_standalone_check()
 endif()
 
 # Note "yb-server", without the "t" -- this is not a typo. "yb-server" is the unified LTO executable
