@@ -2806,12 +2806,13 @@ CommitTransaction(void)
 		latestXid = RecordTransactionCommit();
 
 		/*
-		 * YB: RecordTransactionCommit() advances the session's origin only
-		 * for a transaction with an XID, which a DocDB one does not have.
-		 * DocDB has already committed, so advance it here.  In memory only:
-		 * no local WAL, and on YB it is never checkpointed.  Workers discard
-		 * it at start (yb_reset_origin_progress) and resume from the slot's
-		 * confirmed position.
+		 * YB: RecordTransactionCommit() advances the origin only for a
+		 * transaction with an XID, and a DocDB transaction has none.  Advance
+		 * it here, after DocDB has committed.
+		 *
+		 * The progress is kept only in memory.  A worker resets it at start
+		 * (yb_reset_origin_progress) and continues from the slot's confirmed
+		 * position.
 		 */
 		if (IsYugaByteEnabled() &&
 			replorigin_xact_state.origin != InvalidReplOriginId &&

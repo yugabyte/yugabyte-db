@@ -26,16 +26,15 @@ import org.yb.YBParameterizedTestRunner;
 import org.yb.client.TestUtils;
 
 /**
- * Secondary index maintenance on the apply path.
+ * Secondary index maintenance in the apply worker.
  *
- * A DocDB row write does not touch index entries, so the apply worker writes
- * them itself; these tests check them from the outside, by looking rows up
- * through the index, and by counting the index tablets' writes where an
- * index must be left alone.
+ * In DocDB, writing a row doesn't update its index entries, so the apply worker
+ * writes them itself.  These tests look up rows through the index, and count
+ * the writes to the index tablets where an index must not be written.
  *
- * Split out of {@link TestPgSubscription} for runtime: every test method
- * recreates the mini-cluster, so a single class holding all of them runs up
- * against the per-class fork timeout.
+ * Split out of {@link TestPgSubscription} because every test method recreates
+ * the mini-cluster, and one class with all of them would exceed the per-class
+ * fork timeout.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTest {
@@ -64,10 +63,10 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
   }
 
   /**
-   * Under REPLICA IDENTITY DEFAULT the publisher omits the old tuple, so the
-   * apply worker must fetch the local row to learn the old values of indexed
-   * columns; deleting the old index entries with values taken from the new
-   * tuple leaves the real old entries behind (stale index entries).
+   * Under REPLICA IDENTITY DEFAULT, the publisher doesn't send the old row.
+   * The apply worker must read the local row to get the old values of the
+   * indexed columns.  If it used the new values instead, the old index entries
+   * would stay in the index.
    */
   @Test
   public void testDmlMaintainsSecondaryIndexes() throws Exception {
@@ -92,10 +91,8 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
     assertLookup("b = 100");
     assertLookup("b = 300", "1");
 
-    // A YB publisher streams a key change as DELETE+INSERT.  The apply path's
-    // own key-change branch, YBCExecuteUpdateReplace, is reached by a single
-    // key-changing UPDATE from a PostgreSQL publisher, or by a subscriber
-    // trigger that changes the key: see testTriggerKeyChangeMovesRow.
+    // A YB publisher sends a key change as a DELETE and an INSERT.  See
+    // testTriggerKeyChangeMovesRow for a key change in a single UPDATE.
     execOnPublisher("UPDATE t SET id = 3 WHERE id = 1");
     waitForRows("SELECT id FROM t", Arrays.asList(row("2"), row("3")));
     assertLookup("a = 'baz'", "3");
@@ -135,15 +132,14 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
   }
 
   /**
-   * A replicated UPDATE that read its old row writes only the indexes whose
-   * columns changed, as an SQL UPDATE does.  REPLICA IDENTITY FULL makes a
-   * YugabyteDB publisher send every column, not only the changed ones, so an
-   * unchanged one has to be recognised by comparing values; the text column
-   * checks that the comparison isn't thrown off by the message's 4-byte
-   * varlena headers, where the stored row has 1-byte ones.
+   * A replicated UPDATE writes only the indexes whose columns changed, as an
+   * SQL UPDATE does.  Under REPLICA IDENTITY FULL, a YugabyteDB publisher sends
+   * every column, so the worker must compare the values to find the changed
+   * ones.  The text column checks that this ignores the varlena header, which
+   * is 4 bytes in the message and 1 byte in the stored row.
    *
-   * The indexes exist on the subscriber only, under names of their own, so the
-   * tablet metrics count the apply worker's writes and nothing else.
+   * The indexes exist only on the subscriber, so the tablet metrics count only
+   * the apply worker's writes.
    */
   @Test
   public void testUpdateWritesOnlyChangedIndexes() throws Exception {
@@ -201,10 +197,10 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
   }
 
   /**
-   * An UPDATE that keeps a text key is applied in place.  The stored key has a
-   * 1-byte varlena header where the replicated one has 4; taken for a key
-   * change, the UPDATE would delete and re-insert the row and every index
-   * entry, writing the index on n.
+   * An UPDATE that doesn't change a text key must be applied in place.  The key
+   * has a 1-byte varlena header in the stored row and a 4-byte one in the
+   * message.  If the worker took that for a key change, it would delete and
+   * insert the row again and write the index on n.
    */
   @Test
   public void testUnchangedTextKeyUpdatesInPlace() throws Exception {
@@ -229,12 +225,11 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
   }
 
   /**
-   * A subscriber BEFORE UPDATE trigger that changes the key turns a replicated
-   * UPDATE into a key change, which YB applies as a delete of the old key plus
-   * an insert of the new one: the ybctid is the row's DocDB key.  A YB
-   * publisher never sends a key-changing UPDATE itself, so this is how one
-   * reaches the apply path.  The new row must keep the subscriber-only column,
-   * and the index must move with it.
+   * A BEFORE UPDATE trigger on the subscriber can change the key, and then the
+   * worker applies the UPDATE as a delete and an insert.  A YB publisher never
+   * sends such an UPDATE itself, so the test needs a trigger.  The new row must
+   * keep the value of the subscriber-only column, and the index must point to
+   * the new row.
    */
   @Test
   public void testTriggerKeyChangeMovesRow() throws Exception {

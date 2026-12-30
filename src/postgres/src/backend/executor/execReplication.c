@@ -145,8 +145,8 @@ build_replindex_scan_key(ScanKey skey, Relation rel, Relation idxrel,
 			skey[skey_attoff].sk_flags |= (SK_ISNULL | SK_SEARCHNULL);
 
 		/*
-		 * YB: a YB scan pushes a NULL search down as IS NULL, which has no
-		 * operator, so build the key as the executor builds IS NULL.
+		 * YB: in a YB scan, a NULL key needs an IS NULL condition, which has
+		 * no operator.  Build the key as the executor does for IS NULL.
 		 */
 		if (IsYBRelation(rel) && searchslot->tts_isnull[table_attno - 1])
 			ScanKeyEntryInitialize(&skey[skey_attoff],
@@ -494,9 +494,9 @@ retry:
 	found = false;
 
 	/*
-	 * YB: no rescan of a YB scan.  table_rescan reaches heap_rescan, which
-	 * resets a heap read stream a YB scan doesn't have, and crashes.  The scan
-	 * was just begun and is never retried (see below).
+	 * YB: don't rescan.  table_rescan() calls heap_rescan(), which crashes on
+	 * a YB scan.  It isn't needed either, because the scan was just started
+	 * and is never retried.
 	 */
 	if (!IsYBRelation(rel))
 		table_rescan(scan, NULL);
@@ -511,8 +511,9 @@ retry:
 		ExecCopySlot(outslot, scanslot);
 
 		/*
-		 * YB: nothing fills the dirty snapshot, so there is no locker to wait
-		 * for; same as check_exclusion_or_unique_constraint's YB branch.
+		 * YB: don't wait for other transactions.  A YB scan doesn't fill in
+		 * the dirty snapshot, so there is nothing to wait for.
+		 * check_exclusion_or_unique_constraint() does the same.
 		 */
 		if (IsYBRelation(rel))
 			break;
@@ -535,9 +536,9 @@ retry:
 	}
 
 	/*
-	 * YB: no lock for a YB relation.  YB slots carry the row already and
-	 * identify it by ybctid, while table_tuple_lock expects a buffer heap
-	 * tuple addressed by ctid.
+	 * YB: no lock for a YB relation, as in a regular UPDATE or DELETE.  The
+	 * write locks the row, and fails if another transaction changed the row
+	 * after this read.
 	 */
 	/* Found tuple, try to lock it in the lockmode. */
 	if (found && !IsYBRelation(rel))
@@ -1085,9 +1086,8 @@ ExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo,
 	CheckCmdReplicaIdentity(rel, CMD_UPDATE);
 
 	/*
-	 * YB: triggers need an old tuple, and there is no ctid to fetch it by;
-	 * materialize it from the slot, as the normal YB executor path does via
-	 * the wholerow junk attribute.
+	 * YB: triggers need an old tuple; materialize it from the slot, as the
+	 * normal YB executor path does via the wholerow junk attribute.
 	 */
 	if (IsYBRelation(rel) &&
 		resultRelInfo->ri_TrigDesc &&
@@ -1192,10 +1192,7 @@ ExecSimpleRelationDelete(ResultRelInfo *resultRelInfo,
 
 	CheckCmdReplicaIdentity(rel, CMD_DELETE);
 
-	/*
-	 * YB: triggers need an old tuple, and there is no ctid to fetch it by;
-	 * materialize it from the slot.  See ExecSimpleRelationUpdate.
-	 */
+	/* YB: triggers need an old tuple; see ExecSimpleRelationUpdate. */
 	if (IsYBRelation(rel) &&
 		resultRelInfo->ri_TrigDesc &&
 		(resultRelInfo->ri_TrigDesc->trig_delete_before_row ||
@@ -1432,10 +1429,10 @@ CheckSubscriptionTargetRel(Oid relid, char remoterelkind,
 }
 
 /*
- * Materialize a slot into a HeapTuple for the trigger functions.  They
- * assert exactly one of (tupleid, fdw_trigtuple) is valid and a YB slot has no
- * ctid, so t_self is left invalid and carries the ybctid, as in the normal YB
- * executor path.  *tid points at that t_self; free the tuple if *shouldFree.
+ * Build a HeapTuple from the slot, to pass to the trigger functions as the old
+ * tuple.  They require that exactly one of the tuple and its ctid is valid, so
+ * t_self is left invalid, as in the normal YB executor path.  *tid is set to
+ * point to it.  The caller must free the tuple if *shouldFree is set.
  */
 static HeapTuple
 YbBuildTriggerTupleFromSlot(TupleTableSlot *searchslot,
@@ -1454,11 +1451,13 @@ YbBuildTriggerTupleFromSlot(TupleTableSlot *searchslot,
 }
 
 /*
- * Return true if any primary key column differs between the old and new
- * tuples of a replicated UPDATE.  updatedCols cannot answer it: on this path it
- * holds every column the publisher sent, which always includes the key.
- * datum_image_eq sizes a varlena by toast_raw_datum_size, which ignores whether
- * the header is the stored value's 1 byte or the replicated value's 4.
+ * Return true if a replicated UPDATE changes the primary key.  updatedCols
+ * can't tell, because it has every column the publisher sent, which always
+ * includes the key.
+ *
+ * The values are compared with datum_image_eq() because it ignores the size of
+ * the varlena header, which can be 1 byte in the stored value and 4 bytes in
+ * the replicated one.
  */
 static bool
 YbReplPrimaryKeyChanged(Relation rel,
@@ -1490,10 +1489,10 @@ YbReplPrimaryKeyChanged(Relation rel,
 }
 
 /*
- * Remove the row's secondary index entries - a DocDB row write does not.
- * oldYbctid must be the storage ybctid of the row read: it is a key column of
- * every non-unique index, so a zero would write tombstones keyed on 0 and leave
- * the real entries behind.
+ * Delete the row's secondary index entries, because deleting the row itself
+ * doesn't delete them.  oldYbctid must come from the row that was read.  It is
+ * part of the entry's key in a non-unique index, so with a wrong value the
+ * delete silently misses the entry and leaves it in the index.
  */
 static void
 YbReplDeleteIndexTuples(ResultRelInfo *resultRelInfo, Datum oldYbctid,
@@ -1512,11 +1511,11 @@ YbReplDeleteIndexTuples(ResultRelInfo *resultRelInfo, Datum oldYbctid,
 }
 
 /*
- * Apply a replicated INSERT, returning the indexes needing recheck.
- * Separate from ExecSimpleRelationInsert so that body stays a one-line branch
- * and merges textually.  All three leaves rely on worker.c building a fresh
- * EState per change (create_edata_for_relation / finish_edata), which makes the
- * per-tuple allocations safe without pfrees.
+ * Apply a replicated INSERT.  The YbExecSimpleRelation* functions are separate
+ * from the upstream ones to keep upstream merges easy.
+ *
+ * They don't free the memory they allocate, because it belongs to the EState,
+ * which worker.c creates and frees for each change.
  */
 static List *
 YbExecSimpleRelationInsert(ResultRelInfo *resultRelInfo, EState *estate,
@@ -1530,13 +1529,14 @@ YbExecSimpleRelationInsert(ResultRelInfo *resultRelInfo, EState *estate,
 	slot->tts_tableOid = RelationGetRelid(rel);
 
 	/*
-	 * A conflicting row raises DocDB's duplicate-key error, so the apply
-	 * fails and retries as on PG, but without upstream's insert_exists report
-	 * and conflict counter (#34102).  That includes a transaction resent after
-	 * a worker restart: no durable apply progress is recorded yet, so a
-	 * restarted worker starts from the slot's confirmed position (see
-	 * ApplyWorkerMain).  TODO: a follow-up diff records progress durably so
-	 * replayed transactions are skipped.
+	 * If the row already exists, DocDB raises a duplicate key error.  The
+	 * apply fails and is retried, as on PG, but the conflict is not reported
+	 * as insert_exists and not counted (#34102).
+	 *
+	 * This also happens if a transaction is sent again after a worker restart,
+	 * because the apply progress is not durable yet (see
+	 * yb_reset_origin_progress).  TODO: make the progress durable and skip
+	 * such transactions.
 	 */
 	YBCExecuteInsert(rel, slot, ONCONFLICT_NONE);
 
@@ -1549,9 +1549,9 @@ YbExecSimpleRelationInsert(ResultRelInfo *resultRelInfo, EState *estate,
 }
 
 /*
- * Apply has no ModifyTable plan; an empty one makes every plan-derived
- * step in YBCExecuteUpdate a no-op.  Read-only - unconstify at the call site
- * rather than handing out a mutable process-wide plan.
+ * YBCExecuteUpdate needs a ModifyTable plan, and apply doesn't have one.  Pass
+ * this empty plan, so that the steps that depend on the plan do nothing.  It
+ * must not be modified.
  */
 static const ModifyTable yb_repl_mt_plan = {
 	.plan.type = T_ModifyTable,
@@ -1559,12 +1559,13 @@ static const ModifyTable yb_repl_mt_plan = {
 };
 
 /*
- * The columns YBCExecuteUpdate may write for a replicated UPDATE.  Key
- * columns are excluded - bound via ybctid, and YBCExecuteUpdate asserts
- * updatedCols names none.  whole_row is the trigger / stored-generated case;
- * spelling the set out beats the InvalidAttrNumber sentinel, which would bind
- * every column including the key.  updatedCols must already be in rel's
- * attribute numbers.
+ * Return the columns to write for a replicated UPDATE: all columns if
+ * whole_row is set, otherwise updatedCols, which must use rel's attribute
+ * numbers.
+ *
+ * The key columns are left out, because YBCExecuteUpdate doesn't accept them.
+ * That is why whole_row lists the columns instead of using InvalidAttrNumber,
+ * which would include the key.
  */
 static Bitmapset *
 YbReplUpdatedCols(Relation rel, Bitmapset *updatedCols, bool whole_row)
@@ -1588,11 +1589,13 @@ YbReplUpdatedCols(Relation rel, Bitmapset *updatedCols, bool whole_row)
 }
 
 /*
- * Update the secondary indexes for a replicated UPDATE of a row that was
- * read, as an SQL UPDATE does: the planner's affected-entity map, built here
- * per row since apply has no plan, and the old and new values decide which
- * indexes it touches, so one none of whose columns changed is skipped.  The
- * skip list is cleared before the AFTER triggers, which keep their own checks.
+ * Update the secondary indexes for a replicated UPDATE.  As in an SQL UPDATE,
+ * an index is skipped if none of its columns changed.  An SQL UPDATE gets the
+ * map of columns to indexes from its plan.  Apply has no plan, so the map is
+ * built here for each row.
+ *
+ * The skip list is cleared at the end, so that the foreign key triggers do
+ * their own checks instead of using it.
  */
 static List *
 YbReplUpdateIndexTuples(ResultRelInfo *resultRelInfo, EState *estate,
@@ -1617,9 +1620,9 @@ YbReplUpdateIndexTuples(ResultRelInfo *resultRelInfo, EState *estate,
 		YbIsUpdateOptimizationEnabled();
 
 	/*
-	 * The comparison is bytewise, and the message's values carry 4-byte
-	 * varlena headers where the stored row has 1-byte ones: compare the new
-	 * row formed as a stored one is.
+	 * The old and new rows are compared byte by byte.  A short varlena has a
+	 * 1-byte header in the stored row but a 4-byte header in the message, so
+	 * form the new row like a stored one first.
 	 */
 	cmpslot = MakeSingleTupleTableSlot(RelationGetDescr(rel), &TTSOpsHeapTuple);
 	ExecStoreHeapTuple(ExecCopySlotHeapTuple(slot), cmpslot, true);
@@ -1643,9 +1646,8 @@ YbReplUpdateIndexTuples(ResultRelInfo *resultRelInfo, EState *estate,
 }
 
 /*
- * Apply a replicated UPDATE to a DocDB-backed relation, returning the
- * indexes needing recheck.  See YbExecSimpleRelationInsert on why this is a
- * separate function.
+ * Apply a replicated UPDATE to a DocDB-backed relation.  See
+ * YbExecSimpleRelationInsert on why this is a separate function.
  */
 static List *
 YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
@@ -1664,23 +1666,24 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
 	searchslot->tts_tableOid = RelationGetRelid(rel);
 	slot->tts_tableOid = RelationGetRelid(rel);
 	/*
-	 * For a routed partition this maps the root's columns to the leaf's
-	 * attribute numbers (PG16+), which matters for a leaf that had a column
-	 * dropped.
+	 * For a partition, this maps the root's columns to the partition's
+	 * attribute numbers.  They can differ, for example if the partition had a
+	 * column dropped.
 	 */
 	updatedCols = ExecGetUpdatedCols(resultRelInfo, estate);
 
 	/*
-	 * The old index entries are keyed by the read row's ybctid, so capture it
-	 * from searchslot before the write, never from the new tuple.
+	 * The keys of the old index entries have the ybctid of the row that was
+	 * read, so save it before the write.
 	 */
 	oldYbctid = TABLETUPLE_YBCTID(searchslot);
 	Assert(oldYbctid != 0);
 
 	/*
-	 * The bitmap was fixed from the message, but a BEFORE ROW UPDATE trigger or
-	 * ExecComputeStoredGenerated can have changed the slot since.  The slot was
-	 * filled from the row read, so every value in it is the row's true one.
+	 * updatedCols has only the columns the publisher sent.  A BEFORE trigger
+	 * or a stored generated column can change others, so write the whole row
+	 * in that case.  This is safe, because the slot has the row's current
+	 * values for the columns that were not sent.
 	 */
 	whole_row = ((resultRelInfo->ri_TrigDesc &&
 				  resultRelInfo->ri_TrigDesc->trig_update_before_row) ||
@@ -1692,9 +1695,10 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
 	if (pk_changed)
 	{
 		/*
-		 * The ybctid is the row's DocDB key, so a key change cannot be applied
-		 * in place - delete plus insert, as ExecUpdateAct routes it.  Neither
-		 * half checks that the row exists; the caller read it, so it does.
+		 * The primary key is the row's key in DocDB, so it can't be changed in
+		 * place.  Delete the row and insert the new one, as ExecUpdateAct
+		 * does.  This doesn't check that the old row exists, but the caller
+		 * has just read it.
 		 */
 		YBCExecuteUpdateReplace(rel, searchslot, slot, estate);
 	}

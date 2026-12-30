@@ -25,9 +25,8 @@ import org.yb.YBParameterizedTestRunner;
 import org.yb.client.TestUtils;
 
 /**
- * Apply-path cases that turn on the shape of the target relation rather than on
- * the DML itself: that a conflicting INSERT is reported, the privilege needed
- * to look the row up at all, and the missing-row reports.
+ * Tests of apply behavior other than plain DML: conflicts, missing rows,
+ * privileges, triggers and origin progress.
  *
  * Separate from TestPgSubscription because that class already runs close to the
  * per-class fork timeout.
@@ -75,9 +74,8 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
   }
 
   /**
-   * Locating the local row is a read, so it needs SELECT on the target.  UPDATE
-   * is granted and SELECT is not, so a permission failure here can only come
-   * from the read.
+   * Finding the local row is a read, so it needs SELECT on the table.  Only
+   * UPDATE is granted here, so a permission error can only come from the read.
    */
   @Test
   public void testApplyRequiresSelectPrivilegeOnTarget() throws Exception {
@@ -195,11 +193,10 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
   }
 
   /**
-   * An UPDATE and a DELETE of a row missing here are found missing by the read
-   * that locates the local row, and reported as upstream reports them: at LOG,
-   * and counted at any log level, so this runs at the default level.  The table
-   * has only a primary key, the shape where a write could address the row
-   * without reading it, but the apply reads first for every table.
+   * An UPDATE or DELETE of a row that is missing on the subscriber is logged
+   * and counted as a conflict, as on PG.  The table has only a primary key, so
+   * a write could address the row without reading it first.  This checks that
+   * the worker still reads it.
    */
   @Test
   public void testUpdateAndDeleteOfMissingRowAreReported() throws Exception {
@@ -233,9 +230,8 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
   }
 
   /**
-   * YB writes no commit record to carry origin progress, so it is advanced in
-   * memory at commit instead; pg_replication_origin_status must follow each
-   * applied transaction.
+   * On YB, the origin progress is advanced in memory at commit.
+   * pg_replication_origin_status must show it after each applied transaction.
    */
   @Test
   public void testOriginProgressAdvancesOnApply() throws Exception {
@@ -251,18 +247,17 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
     waitForRowCount("t", 2);
     waitForOriginProgressAbove(first);
 
-    // PG rejects a skip LSN below the origin's progress, as 0/1 is here.  On YB
-    // that progress is held in the memory of whichever node last ran the apply
-    // worker, so it bounds nothing and the check is skipped.
+    // PG rejects a skip LSN that is below the origin's progress, as 0/1 is
+    // here.  YB skips this check, because each node has its own progress.
     exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " SKIP (lsn = '0/1')");
     exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " SKIP (lsn = NONE)");
   }
 
   /**
-   * A table the tests update on the publisher to flush the worker's stats (see
-   * syncOnReadControl).  The tables these tests count reads on use REPLICA
-   * IDENTITY DEFAULT, so a read is a lookup through the primary key, which
-   * idx_scan of the key counts.
+   * A table that the tests update on the publisher to make the worker flush its
+   * stats (see syncOnReadControl).  The tables these tests count reads on use
+   * REPLICA IDENTITY DEFAULT, so each read is a primary key lookup, which
+   * idx_scan of the primary key counts.
    */
   private static final String READ_CONTROL = "read_ctl";
 

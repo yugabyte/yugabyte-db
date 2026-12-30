@@ -23,18 +23,19 @@ import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
 
 /**
- * An apply transaction's read time is never earlier than the commit of the worker's previous one.
+ * The read time of an apply transaction must be after the commit of the worker's previous
+ * transaction.
  *
- * Left to DocDB, the read time of a statement whose first request is a read is the safe time of the
- * tablet it reads, and a Raft operation in flight on that tablet holds the safe time below the
- * operation's hybrid time.  TEST_inject_sleep_before_applying_intents_ms keeps the APPLY of a
- * committed transaction's intents in flight, so the next transactions can commit elsewhere
- * meanwhile.  Without the fix, the third transaction below reads its row at a time before the
- * second transaction's commit, and its write of the unique index entry the second one deleted
- * fails with a serialization conflict or a read restart.
+ * If the tablet picks the read time, it uses its safe time, which can be earlier than that commit
+ * while the tablet still has an operation in progress.
+ * TEST_inject_sleep_before_applying_intents_ms creates this situation: it delays applying the first
+ * transaction's intents, while the next transactions commit.  Without the fix, the third
+ * transaction reads its row as of a time before the second one's commit, and then fails with a
+ * serialization conflict or a read restart.
  *
- * Repeatable read here; TestPgSubscriptionApplyReadTimeReadCommitted runs the same under read
- * committed.  yb_enable_read_committed_isolation is fixed at server start, hence a class each.
+ * This class runs under repeatable read, and TestPgSubscriptionApplyReadTimeReadCommitted under
+ * read committed.  They are separate classes because yb_enable_read_committed_isolation can only be
+ * set at server start.
  */
 @RunWith(value = YBTestRunner.class)
 public class TestPgSubscriptionApplyReadTime extends BasePgSubscriptionApplyTest {

@@ -20,21 +20,16 @@ import org.yb.YBTestRunner;
 import org.yb.client.TestUtils;
 
 /**
- * Applying an UPDATE that omits columns, under REPLICA IDENTITY CHANGE decoded
- * by the yboutput plugin.
+ * Applying an UPDATE that omits columns, under REPLICA IDENTITY CHANGE with the
+ * yboutput plugin.
  *
- * This is the only configuration in which a column can reach the apply worker
- * marked unchanged ('u') from a YB publisher.  CHANGE sends just the columns an
- * UPDATE touched; the decoder records the rest in yb_is_omitted, and
- * logicalrep_write_tuple forwards those as 'u' - but only in yboutput mode
- * (pgoutput rejects CHANGE outright).  The subscriber always creates pgoutput
- * slots, so the slot is created here by hand and attached with
- * create_slot = false.
+ * Under CHANGE, the publisher sends only the columns that the UPDATE changed,
+ * and yboutput marks the others as unchanged ('u').  This is the only way the
+ * apply worker can get such a column from a YB publisher.  pgoutput rejects
+ * CHANGE, and the subscriber always creates pgoutput slots, so the test creates
+ * the slot itself and uses create_slot = false.
  *
- * An omitted column must keep its stored value.  The apply worker excludes it
- * from updatedCols, so YBCExecuteUpdate should leave it out of the DocDB write.
- * A secondary index also sends the UPDATE through the index maintenance that
- * compares the old and new rows.
+ * An omitted column must keep its stored value.
  */
 @RunWith(value = YBTestRunner.class)
 public class TestPgSubscriptionYbOutputChange
@@ -50,9 +45,7 @@ public class TestPgSubscriptionYbOutputChange
 
   /**
    * Publishes tables under REPLICA IDENTITY CHANGE and subscribes to them
-   * through a yboutput slot made by hand: the subscriber hardcodes "LOGICAL
-   * pgoutput" when it creates a slot (libpqwalreceiver.c), and pgoutput refuses
-   * to decode CHANGE.
+   * through a yboutput slot (see the class comment).
    */
   private void subscribeUnderChange(String options, String... tables) throws Exception {
     for (String table : tables) {
@@ -82,8 +75,8 @@ public class TestPgSubscriptionYbOutputChange
   }
 
   /**
-   * For the NOT NULL column the row must be read, or the slot's NULL for it
-   * fails the NOT NULL check, though the write would have kept the stored value.
+   * The omitted column of t_not_null is NOT NULL.  The worker must read the
+   * stored row, or it would check the constraint against a NULL and fail.
    */
   @Test
   public void testOmittedColumnKeepsStoredValue() throws Exception {
@@ -93,10 +86,9 @@ public class TestPgSubscriptionYbOutputChange
       exec(pubConn, "INSERT INTO " + table + " VALUES (1, 1, 42)");
       exec(subConn, "CREATE TABLE " + table + " (a int PRIMARY KEY, b int, c int"
                     + (table.equals(NOT_NULL) ? " NOT NULL)" : ")"));
-      // Deliberately diverges from the publisher's 42, which makes the outcome
-      // a three-way discriminator: 99 means c was omitted and left out of the
-      // write, 42 means it was sent after all, NULL means it arrived as a NULL
-      // rather than as an omission.
+      // The publisher has 42 here.  After the UPDATE, 99 means that c was
+      // omitted and kept its value, 42 means that it was sent, and NULL means
+      // that it was applied as a NULL.
       exec(subConn, "INSERT INTO " + table + " VALUES (1, 1, 99)");
     }
     exec(subConn, "CREATE INDEX ON " + INDEXED + " (b)");
@@ -112,9 +104,9 @@ public class TestPgSubscriptionYbOutputChange
   }
 
   /**
-   * A subscriber CHECK over an omitted column must see the stored value, so the
-   * row must be read.  Here it fails the UPDATE, as it would on PG; checked
-   * against the slot's NULL it would pass.
+   * A CHECK on an omitted column must see the stored value, so the worker must
+   * read the row.  Here the stored value fails the CHECK, as it would on PG.  A
+   * NULL would pass it.
    */
   @Test
   public void testCheckSeesStoredValueOfOmittedColumn() throws Exception {

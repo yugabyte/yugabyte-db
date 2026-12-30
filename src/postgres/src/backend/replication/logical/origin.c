@@ -679,13 +679,13 @@ CheckPointReplicationOrigin(void)
 		return;
 
 	/*
-	 * YB: keep origin progress in memory only.  It is advanced without WAL
-	 * (see RecordTransactionCommit), and a persisted copy would outlive its
-	 * origin: a drop clears it only on the node that runs the drop, and origin
-	 * IDs are reused.  That holds for progress set with
-	 * pg_replication_origin_advance() too, so it does not survive a restart
-	 * either, with or without subscriptions: an origin is cluster-wide, but
-	 * its progress was only ever this node's.
+	 * YB: don't save the progress to disk.  Each node has its own progress,
+	 * and dropping an origin clears it only on the node that runs the drop.
+	 * Origin IDs are reused, so another node could load the progress of a
+	 * dropped origin for a new one.
+	 *
+	 * This includes progress set with pg_replication_origin_advance(), so that
+	 * is lost on a restart too.
 	 */
 	if (YBIsEnabledInPostgresEnvVar())
 		return;
@@ -823,9 +823,9 @@ StartupReplicationOrigin(void)
 #endif
 
 	/*
-	 * YB: nothing to recover; see CheckPointReplicationOrigin.  Remove a file
-	 * an older binary wrote, so a rollback to it cannot load stale progress
-	 * into origin IDs reused since.
+	 * YB: there is nothing to load, see CheckPointReplicationOrigin().  Delete
+	 * the file if an older version wrote one, so that a rollback to that
+	 * version doesn't load old progress.
 	 */
 	if (YBIsEnabledInPostgresEnvVar())
 	{

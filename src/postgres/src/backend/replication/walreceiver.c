@@ -97,9 +97,10 @@ static WalReceiverConn *wrconn = NULL;
 WalReceiverFunctionsType *WalReceiverFunctions = NULL;
 
 /*
- * YB: whether the publisher of this process's last logical connection is
- * YugabyteDB, as libpqwalreceiver detected it on connect.  A logical
- * replication worker has one connection, so for it this is its publisher.
+ * YB: true if this process's last logical connection was to a YugabyteDB
+ * publisher.  Set by libpqwalreceiver on connect.  A logical replication
+ * worker has only one connection, so there it always describes the worker's
+ * publisher.
  */
 bool		yb_walrcv_publisher_is_yb = false;
 

@@ -29,16 +29,13 @@ import org.yb.client.TestUtils;
 /**
  * Tests ALTER SUBSCRIPTION ... SKIP (lsn = ...) end to end.
  *
- * The rest of the suite covers SKIP only as DDL - regress/sql/subscription.sql
- * sets subskiplsn to a made-up value and reads it back, which says nothing about
- * whether a transaction is actually skipped.  This test makes a replicated
- * transaction fail on the subscriber, skips it by the LSN the server reported,
- * and then checks the data.
+ * A replicated transaction fails on the subscriber, the test skips it with the
+ * LSN from the server log, and then checks the data.  Other tests only check
+ * that SKIP sets subskiplsn (regress/sql/subscription.sql).
  *
- * The skipped transaction carries a second row that conflicts with nothing.  If
- * SKIP discarded only the offending change, that row would still land; requiring
- * it to be absent is what makes this a test of skipping a transaction rather than
- * of swallowing an error.
+ * The skipped transaction has a second row without a conflict.  That row must
+ * be missing too, which shows that the whole transaction was skipped, and not
+ * only the failing change.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionSkipTransaction
@@ -110,10 +107,9 @@ public class TestPgSubscriptionSkipTransaction
     exec(pubConn, "INSERT INTO " + TABLE + " VALUES (2, 'collateral')");
     exec(pubConn, "COMMIT");
 
-    // Wait for the reported finish LSN rather than for the subscription to go
-    // disabled: any apply error disables it, so waiting on subenabled alone
-    // would pass on an unrelated failure and then time out looking for an LSN
-    // that was never going to appear.
+    // Wait for the finish LSN in the log, not for the subscription to be
+    // disabled: any apply error disables it, so an unrelated one would pass
+    // that check.
     LOG.info("Waiting for the apply worker to report the failed transaction");
     TestUtils.waitFor(() -> finishLsn(contexts) != null, TIMEOUT_MS, POLL_INTERVAL_MS);
     waitForSubscriptionColumn("subenabled", "false");
