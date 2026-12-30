@@ -71,6 +71,7 @@ void od_config_init(od_config_t *config)
 	config->yb_tcmalloc_gc_interval = 300;
 	config->yb_wait_for_rfq_on_sync = true;
 	config->yb_backend_drain_timeout_ms = 100;
+	config->yb_max_client_cert_size = 4096;
 	config->yb_data_directory = NULL;
 
 	od_list_init(&config->listen);
@@ -78,7 +79,7 @@ void od_config_init(od_config_t *config)
 
 void od_config_reload(od_config_t *current_config, od_config_t *new_config)
 {
-	/* YB: These are not thread safe, just kept here for ease of merge */
+	/* YB: Every field copied here must be _Atomic in od_config_t */
 	current_config->client_max_set = new_config->client_max_set;
 	current_config->client_max = new_config->client_max;
 	current_config->client_max_routing = new_config->client_max_routing;
@@ -98,6 +99,10 @@ void od_config_reload(od_config_t *current_config, od_config_t *new_config)
 		new_config->yb_tcmalloc_gc_interval;
 	current_config->yb_backend_drain_timeout_ms =
 		new_config->yb_backend_drain_timeout_ms;
+	current_config->yb_max_client_cert_size =
+		new_config->yb_max_client_cert_size;
+	current_config->yb_alter_guc_stale_backend_ttl_ms =
+		new_config->yb_alter_guc_stale_backend_ttl_ms;
 }
 
 static void od_config_listen_free(od_config_listen_t *);
@@ -145,6 +150,7 @@ od_config_listen_t *od_config_listen_add(od_config_t *config)
 
 	listen->tls_opts = od_tls_opts_alloc();
 	if (listen->tls_opts == NULL) {
+		free(listen);
 		return NULL;
 	}
 
@@ -400,6 +406,9 @@ void od_config_print(od_config_t *config, od_logger_t *logger)
 
 	od_log(logger, "config", NULL, NULL, "yb_backend_drain_timeout_ms %d",
 	       config->yb_backend_drain_timeout_ms);
+
+	od_log(logger, "config", NULL, NULL, "yb_max_client_cert_size %d",
+	       config->yb_max_client_cert_size);
 
 	od_log(logger, "config", NULL, NULL, "TEST_yb_auth_delay_ms     %d",
 	       config->TEST_yb_auth_delay_ms);

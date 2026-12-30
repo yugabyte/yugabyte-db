@@ -1,0 +1,21 @@
+title: ProviderValidationError
+description: |
+  ProviderValidationError
+
+  A failed check of a provider validation. Part of ProviderValidationInfo.
+type: object
+required:
+  - field
+  - check
+  - message
+properties:
+  field:
+    description: 'Path of the field of the spec that the error is about, e.g. network.regions[0].zones[1].subnet_id or ports.ysql. Empty for an error about the whole provider, such as missing permissions.'
+    type: string
+  check:
+    $ref: "./ProviderValidationCheck.yaml"
+  message:
+    description: What is wrong
+    type: string
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

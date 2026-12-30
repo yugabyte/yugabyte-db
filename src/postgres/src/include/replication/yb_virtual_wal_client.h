@@ -47,8 +47,10 @@ extern XLogRecPtr YBCGetFlushRecPtr(void);
 extern XLogRecPtr YBCCalculatePersistAndGetRestartLSN(XLogRecPtr confirmed_flush);
 
 extern void YBCTrackFilteredTransaction(XLogRecPtr commit_lsn);
+extern void YBCTrackSkippedTransaction(TransactionId xid);
 
 extern const uint32_t *YBCGetAbortedSubtxnSet(const char *docdb_txn_id,
 											  int *size);
+extern void YBCDropAbortedSubtxnSets(uint64_t commit_time_ht);
 
 #endif

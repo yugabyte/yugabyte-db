@@ -157,6 +157,7 @@ class TabletPeerTest : public YBTabletTest {
         &metric_registry_,
         /*tablet_splitter=*/nullptr,
         /*persistence_gate=*/nullptr,
+        /*ysql_lease_check=*/nullptr,
         std::shared_future<client::YBClient*>()
     ));
 

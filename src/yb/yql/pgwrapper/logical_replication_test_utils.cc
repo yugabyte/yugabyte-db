@@ -28,7 +28,8 @@ namespace yb::pgwrapper {
 
 Status StreamSlotAndAcknowledge(
     const std::string& conn_str, const std::string& slot_name, const std::string& publication_name,
-    const std::string& needle, MonoDelta timeout, std::vector<std::string>* inserted_rows) {
+    const std::string& needle, MonoDelta timeout, std::vector<std::string>* inserted_rows,
+    uint64_t* acknowledged_lsn) {
   const auto replication_conn_str = conn_str + " replication=database";
   PGConnPtr conn(PQconnectdb(replication_conn_str.c_str()));
   SCHECK_EQ(PQstatus(conn.get()), CONNECTION_OK, IllegalState, PQerrorMessage(conn.get()));
@@ -83,6 +84,63 @@ Status StreamSlotAndAcknowledge(
   SCHECK_FORMAT(
       ack_lsn, TimedOut, "Slot $0 did not stream a committed change containing $1", slot_name,
       needle);
+  if (acknowledged_lsn) {
+    *acknowledged_lsn = *ack_lsn;
+  }
+  return Status::OK();
+}
+
+Status StreamWal2JsonAndAcknowledge(
+    const std::string& conn_str, const std::string& slot_name, const std::string& needle,
+    MonoDelta timeout, std::vector<std::string>* transactions) {
+  const auto replication_conn_str = conn_str + " replication=database";
+  PGConnPtr conn(PQconnectdb(replication_conn_str.c_str()));
+  SCHECK_EQ(PQstatus(conn.get()), CONNECTION_OK, IllegalState, PQerrorMessage(conn.get()));
+  PGResultPtr result(PQexec(
+      conn.get(), Format("START_REPLICATION SLOT $0 LOGICAL 0/0", slot_name).c_str()));
+  SCHECK_EQ(
+      PQresultStatus(result.get()), PGRES_COPY_BOTH, IllegalState, PQerrorMessage(conn.get()));
+
+  // XLogData: 'w', start LSN, end LSN, send time, message. A message written at commit starts at
+  // the transaction's end LSN.
+  constexpr size_t kXLogDataHeaderSize = 25;
+  constexpr size_t kStartLsnOffset = 1;
+  std::optional<uint64_t> ack_lsn;
+  auto deadline = CoarseMonoClock::now() + timeout;
+  auto next_ack_time = CoarseMonoClock::now();
+  while (CoarseMonoClock::now() < deadline) {
+    char* buffer = nullptr;
+    auto length = PQgetCopyData(conn.get(), &buffer, /*async=*/1);
+    std::unique_ptr<char, decltype(&PQfreemem)> buffer_holder(buffer, &PQfreemem);
+    if (length > 0) {
+      std::string_view message(buffer, length);
+      if (message[0] == 'w' && message.size() > kXLogDataHeaderSize) {
+        auto payload = message.substr(kXLogDataHeaderSize);
+        if (transactions) {
+          transactions->emplace_back(payload);
+        }
+        if (!ack_lsn && payload.find(needle) != std::string_view::npos) {
+          ack_lsn = BigEndian::Load64(message.data() + kStartLsnOffset);
+          deadline = CoarseMonoClock::now() + 3s;
+        }
+      }
+    } else if (length == 0) {
+      SCHECK_GE(PQconsumeInput(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
+      SleepFor(10ms);
+    } else {
+      // Virtual WAL init errors arrive after COPY BOTH mode is entered.
+      if (length == -1) {
+        result.reset(PQgetResult(conn.get()));
+      }
+      return STATUS(IllegalState, PQerrorMessage(conn.get()));
+    }
+    if (ack_lsn && CoarseMonoClock::now() >= next_ack_time) {
+      RETURN_NOT_OK(SendStandbyStatusUpdate(conn.get(), *ack_lsn));
+      next_ack_time = CoarseMonoClock::now() + 200ms;
+    }
+  }
+  SCHECK_FORMAT(
+      ack_lsn, TimedOut, "Slot $0 did not stream a transaction containing $1", slot_name, needle);
   return Status::OK();
 }
 

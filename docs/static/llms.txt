@@ -62,7 +62,9 @@ Full list: https://docs.yugabyte.com/stable/develop/drivers-orms/
 ## AI & Vector Search
 
 - [pgvector Support](https://docs.yugabyte.com/stable/explore/ysql-language-features/pg-extensions/extension-pgvector/): Distributed vector indexes across cluster nodes. HNSW indexing. Benchmarked to 1 billion vectors.
+- [MCP servers](https://docs.yugabyte.com/stable/reference/mcp/): YugabyteDB MCP servers, how AI clients connect, skills, and how to handle read-only tools, write tools, and credentials.
 - [YugabyteDB MCP Server](https://docs.yugabyte.com/stable/develop/tutorials/ai/mcp-server/): Connect AI agents (Claude, Cursor, VS Code) to your YugabyteDB database via natural language.
+- [AMP MCP Server](https://docs.yugabyte.com/stable/yugabyte-cloud/serverless/mcp-server-amp/): Manage Serverless Postgres clusters, branches, and endpoints in YugabyteDB Aeon from an AI client. Tech Preview.
 - [Docs MCP Server](https://docs.yugabyte.com/stable/reference/docs-mcp-server/): Query YugabyteDB documentation from your IDE via MCP.
 - [RAG Tutorial (LangChain + OpenAI)](https://docs.yugabyte.com/stable/develop/ai/ai-langchain-openai/): Build a retrieval-augmented generation pipeline.
 - [RAG Tutorial (LlamaIndex)](https://docs.yugabyte.com/stable/develop/ai/ai-llamaindex-openai/): Alternative RAG implementation with LlamaIndex.

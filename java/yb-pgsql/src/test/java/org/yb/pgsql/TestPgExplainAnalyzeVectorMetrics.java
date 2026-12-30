@@ -23,7 +23,6 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
-import org.yb.pgsql.ExplainAnalyzeUtils.PlanCheckerBuilder;
 import org.yb.util.json.Checker;
 import org.yb.util.json.Checkers;
 import org.yb.util.json.JsonUtil;
@@ -69,8 +68,8 @@ public class TestPgExplainAnalyzeVectorMetrics extends BasePgExplainAnalyzeTest 
       makePlanBuilder()
           .nodeType(NODE_INDEX_SCAN)
           .readMetrics(makeMetricsBuilder()
-                  .metric("rocksdb_number_db_seek", Checkers.greaterOrEqual(2))
-                  .metric("rocksdb_number_db_next", Checkers.greater(0))
+                  .metric("rocksdb_number_db_seek", Checkers.equal(4))
+                  .metric("rocksdb_number_db_next", Checkers.equal(2))
                   .metric("docdb_keys_found", Checkers.equal(2))
                   .build());
 
@@ -78,20 +77,24 @@ public class TestPgExplainAnalyzeVectorMetrics extends BasePgExplainAnalyzeTest 
       makePlanBuilder()
           .nodeType(NODE_INDEX_SCAN)
           .readMetrics(makeMetricsBuilder()
-                  .metric("rocksdb_number_db_seek", Checkers.equal(3))
-                  .metric("rocksdb_number_db_next", Checkers.greater(0))
-                  .metric("docdb_keys_found", Checkers.equal(4))
+                  .metric("rocksdb_number_db_seek", Checkers.equal(2))
+                  .metric("rocksdb_number_db_next", Checkers.equal(2))
+                  .metric("docdb_keys_found", Checkers.equal(2))
                   .build());
 
   @Before
   public void setUp() throws Exception {
+    // In tests, Connection Manager can send each query to a different backend. Turn warmup off
+    // so that every query in a test runs on the same backend.
+    setConnMgrWarmupModeAndRestartCluster(ConnectionManagerWarmupMode.NONE);
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("CREATE EXTENSION IF NOT EXISTS vector");
       stmt.execute("DROP TABLE IF EXISTS " + VECTOR_TABLE);
       stmt.execute("DROP TABLE IF EXISTS " + META_TABLE);
       stmt.execute("DROP INDEX IF EXISTS " + VECTOR_INDEX);
       stmt.execute(String.format(
-          "CREATE TABLE %s (id BIGINT PRIMARY KEY, embedding vector(3))", VECTOR_TABLE));
+          "CREATE TABLE %s (id BIGINT PRIMARY KEY, embedding vector(3)) SPLIT INTO 1 TABLETS",
+          VECTOR_TABLE));
       stmt.execute(String.format("CREATE INDEX %s ON %s USING hnsw (embedding vector_l2_ops)",
           VECTOR_INDEX, VECTOR_TABLE));
       stmt.execute(String.format("INSERT INTO %s VALUES "
@@ -100,8 +103,9 @@ public class TestPgExplainAnalyzeVectorMetrics extends BasePgExplainAnalyzeTest 
               + "(3, '[0.2,0.2,0.2]'), "
               + "(4, '[0.9,0.9,0.9]')",
           VECTOR_TABLE));
-      stmt.execute(
-          String.format("CREATE TABLE %s (id BIGINT PRIMARY KEY, payload TEXT)", META_TABLE));
+      stmt.execute(String.format(
+          "CREATE TABLE %s (id BIGINT PRIMARY KEY, payload TEXT) SPLIT INTO 1 TABLETS",
+          META_TABLE));
       stmt.execute(String.format("INSERT INTO %s VALUES "
               + "(1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
           META_TABLE));
@@ -112,6 +116,12 @@ public class TestPgExplainAnalyzeVectorMetrics extends BasePgExplainAnalyzeTest 
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
     flagMap.put("ysql_analyze_dump_metrics", "true");
+    // Vector ids are random, so the reverse mapping entries a scan reads sort differently on each
+    // run. A positioning that tries Next() calls before seeking would then split between seeks
+    // and nexts differently each time.
+    flagMap.put("max_nexts_to_avoid_seek", "0");
+    // Debug builds turn packed row off by default, which changes how many entries a row takes.
+    flagMap.put("ysql_enable_packed_row", "true");
     return flagMap;
   }
 
@@ -123,8 +133,8 @@ public class TestPgExplainAnalyzeVectorMetrics extends BasePgExplainAnalyzeTest 
 
     Checker checker = makeTopLevelBuilder()
                           .readMetrics(makeMetricsBuilder()
-                                  .metric("rocksdb_number_db_seek", Checkers.greaterOrEqual(2))
-                                  .metric("rocksdb_number_db_next", Checkers.greater(0))
+                                  .metric("rocksdb_number_db_seek", Checkers.equal(4))
+                                  .metric("rocksdb_number_db_next", Checkers.equal(2))
                                   .metric("docdb_keys_found", Checkers.equal(2))
                                   .build())
                           .plan(makePlanBuilder()
@@ -145,8 +155,8 @@ public class TestPgExplainAnalyzeVectorMetrics extends BasePgExplainAnalyzeTest 
 
     Checker checker = makeTopLevelBuilder()
                           .readMetrics(makeMetricsBuilder()
-                                  .metric("rocksdb_number_db_seek", Checkers.greaterOrEqual(4))
-                                  .metric("rocksdb_number_db_next", Checkers.greater(0))
+                                  .metric("rocksdb_number_db_seek", Checkers.equal(8))
+                                  .metric("rocksdb_number_db_next", Checkers.equal(4))
                                   .metric("docdb_keys_found", Checkers.equal(4))
                                   .build())
                           .plan(makePlanBuilder()
@@ -177,12 +187,18 @@ public class TestPgExplainAnalyzeVectorMetrics extends BasePgExplainAnalyzeTest 
             + "FROM %s v JOIN %s m ON v.id = m.id "
             + "ORDER BY v.embedding <-> '[0.15,0.15,0.15]'::vector LIMIT 2",
         VECTOR_TABLE, META_TABLE);
+    // Run the query once before measuring it. The first run on a backend reads the catalog, and
+    // EXPLAIN adds those reads to the inner scan's Read Metrics. The second run finds everything
+    // in the catalog cache, so its metrics cover only the scan.
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(joinQuery);
+    }
 
     Checker checker = makeTopLevelBuilder()
                           .readMetrics(makeMetricsBuilder()
-                                  .metric("rocksdb_number_db_seek", Checkers.greaterOrEqual(5))
-                                  .metric("rocksdb_number_db_next", Checkers.greater(0))
-                                  .metric("docdb_keys_found", Checkers.equal(6))
+                                  .metric("rocksdb_number_db_seek", Checkers.equal(6))
+                                  .metric("rocksdb_number_db_next", Checkers.equal(4))
+                                  .metric("docdb_keys_found", Checkers.equal(4))
                                   .build())
                           .plan(makePlanBuilder()
                                   .nodeType(NODE_LIMIT)

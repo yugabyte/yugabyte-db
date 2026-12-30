@@ -56,8 +56,8 @@ class PgSessionGuard;
 
 #define PG_CLIENT_SESSION_METHODS \
     (AlterDatabase) \
+    (AlterPublicationModifyTables) \
     (AlterTable) \
-    (BackfillIndex) \
     (StartTableBackfill) \
     (CreateDatabase) \
     (CreateReplicationSlot) \
@@ -69,6 +69,7 @@ class PgSessionGuard;
     (DropTablegroup) \
     (FetchData) \
     (RollbackToSubTransaction) \
+    (RestartTransactionForRetry) \
     (TruncateTable) \
     (WaitForBackendsCatalogVersion) \
     (AcquireAdvisoryLock) \
@@ -91,6 +92,7 @@ class PgSessionGuard;
 // If such method responds with error Status, it will be handled by the upper layer that will fill
 // response with error status and call context.RespondSuccess.
 #define PG_CLIENT_SESSION_ASYNC_METHODS \
+    (BackfillIndex) \
     (FinishTransaction) \
     /**/
 
@@ -132,6 +134,7 @@ struct PgClientSessionContext {
   const std::string& instance_uuid;
   docdb::ObjectLockOwnerRegistry* lock_owner_registry;
   const TransactionManagerProvider transaction_manager_provider;
+  const TabletServerIf& tablet_server;
 #ifdef __linux__
   TServerCgroupManager* cgroup_manager;
 #endif
@@ -147,6 +150,7 @@ class PgClientSession final {
   using SharedThisSource = std::shared_ptr<void>;
 
  public:
+  class Impl;
   using TransactionBuilder = std::function<client::YBTransactionPtr(
       IsDDL, TransactionFullLocality, CoarseTimePoint, client::ForceCreateTransaction)>;
 
@@ -183,6 +187,10 @@ class PgClientSession final {
   size_t SaveData(const RefCntBuffer& buffer, WriteBuffer&& sidecars);
 
   std::pair<uint64_t, std::byte*> ObtainBigSharedMemorySegment(size_t size);
+
+  // Fails with an error that terminates the pg backend once the session level transaction got
+  // aborted in the background.
+  Status CheckSessionTxnNotAborted() const;
 
   void StartShutdown(bool pg_service_shutting_down);
   bool ReadyToShutdown() const;
@@ -237,7 +245,6 @@ BOOST_PP_SEQ_FOR_EACH(
   #undef PG_CLIENT_SESSION_METHOD_DECLARE_IMPL
 
  private:
-  class Impl;
   std::unique_ptr<Impl> impl_;
 };
 

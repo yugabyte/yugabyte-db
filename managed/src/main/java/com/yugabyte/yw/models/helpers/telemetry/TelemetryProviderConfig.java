@@ -78,6 +78,16 @@ public class TelemetryProviderConfig {
     return Collections.emptyList();
   }
 
+  /** Masks the secrets that name-based masking can't find. Called on a masked copy. */
+  public void maskFreeFormSecrets() {
+    // Child classes override as needed.
+  }
+
+  /** Removes line breaks that a paste adds to a single-line credential. */
+  public static String removeLineBreaks(String value) {
+    return StringUtils.replaceChars(value, "\r\n", "");
+  }
+
   protected static List<String> nonEmpty(String... values) {
     return Arrays.stream(values).filter(StringUtils::isNotEmpty).collect(Collectors.toList());
   }

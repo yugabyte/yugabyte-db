@@ -11,9 +11,13 @@ import com.yugabyte.yw.common.NodeDetailsArrayComparator;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
+import java.util.Comparator;
+import javax.annotation.Nullable;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import lombok.ToString;
 import play.libs.Json;
 
 /** Captures a before-to-target state transition for an in-flight universe task. */
@@ -22,7 +26,32 @@ import play.libs.Json;
 @AllArgsConstructor
 public class StateTransitionDetails {
   private boolean rollbackSafe;
-  private JsonNode delta;
+
+  // Holds the universe's sensitive gflags, such as LDAP bind passwords, in clear, so a log line
+  // that prints these details must not print it.
+  @ToString.Exclude private JsonNode delta;
+
+  // Whether the build that captured this checkpoint had a rollback for the task that restores it
+  // (its TaskRollbackComputer requires state_transition_details). Each such task is expected to
+  // mark its checkpoint unsafe where rolling back stops being safe. Null on checkpoints written
+  // before this field existed, which Phase 1 rollbacks still accept.
+  @Nullable private Boolean rollbackSupported;
+
+  public StateTransitionDetails(boolean rollbackSafe, JsonNode delta) {
+    this(rollbackSafe, delta, null);
+  }
+
+  /**
+   * For task types whose rollback is newer than the checkpoints they wrote: an older build froze
+   * them without ending the rollback-safe window, so their rollbackSafe can't be trusted.
+   */
+  public void requireRollbackSupported() {
+    if (!Boolean.TRUE.equals(rollbackSupported)) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "Cannot roll back: the task was started by a YBA version that can't roll it back");
+    }
+  }
 
   /**
    * Validates that this transition can be rolled back (delta present and still within the safe
@@ -65,7 +94,11 @@ public class StateTransitionDetails {
     return beforePrimary.userIntent.dedicatedNodes != targetPrimary.userIntent.dedicatedNodes;
   }
 
-  /** Reconstructs pre-task universe details from {@code delta}. */
+  /**
+   * Reconstructs pre-task universe details from {@code delta}. The delta keeps the target's cluster
+   * order, and a checkpoint written by an older build can have the primary after the read replica,
+   * so the primary is moved back to the front.
+   */
   @JsonIgnore
   public UniverseDefinitionTaskParams getBeforeUniverseDetails() {
     JsonNode beforeJson = DeltaEvaluator.generateOldValue(requireDelta());
@@ -73,7 +106,12 @@ public class StateTransitionDetails {
       throw new PlatformServiceException(
           BAD_REQUEST, "Cannot roll back: generateOldValue returned null");
     }
-    return Json.fromJson(beforeJson, UniverseDefinitionTaskParams.class);
+    UniverseDefinitionTaskParams before =
+        Json.fromJson(beforeJson, UniverseDefinitionTaskParams.class);
+    if (before.clusters != null) {
+      before.clusters.sort(Comparator.comparing(c -> c.clusterType != ClusterType.PRIMARY));
+    }
+    return before;
   }
 
   /** Reconstructs the failed task's target universe details from {@code delta}. */

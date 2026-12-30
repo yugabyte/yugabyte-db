@@ -20,13 +20,13 @@
 #include "yb/common/schema_pbutil.h"
 #include "yb/common/wire_protocol.h"
 
+#include "yb/docdb/docdb_fwd.h"
+
 #include "yb/dockv/schema_packing.h"
 
 #include "yb/util/locks.h"
 
 namespace yb::docdb {
-
-YB_STRONGLY_TYPED_BOOL(Index);
 
 struct DocReadContext {
   DocReadContext(
@@ -196,7 +196,7 @@ struct DocReadContext {
            lhs.schema_packing_storage.TEST_Equals(rhs.schema_packing_storage);
   }
 
-  static DocReadContext TEST_Create(const Schema& schema);
+  static DocReadContext TEST_Create(const Schema& schema, Index is_index = Index::kFalse);
 
   const Index is_index;
 

@@ -115,6 +115,9 @@ class YBSession : public std::enable_shared_from_this<YBSession> {
   // will be used for local limit of this tablet.
   void SetReadPoint(const ReadHybridTime& read_time, const TabletId& tablet_id = TabletId());
 
+  // Clears the read point, so the read time is picked when the request is served.
+  void ResetReadPoint();
+
   // Returns true if our current read point requires restart.
   bool IsRestartRequired();
 
@@ -241,6 +244,12 @@ class YBSession : public std::enable_shared_from_this<YBSession> {
 
   void SetLeaderTerm(int64_t leader_term) { batcher_config_.leader_term = leader_term; }
 
+  // Stamps every read and write this session sends with the local TServer and the given YSQL
+  // lease epoch (see YsqlLeaseStampPB).  0 (the default) sends no stamp.
+  void SetYsqlLeaseEpoch(uint64_t ysql_lease_epoch) {
+    batcher_config_.ysql_lease_epoch = ysql_lease_epoch;
+  }
+
   void SetBatcherBackgroundTransactionMeta(const TransactionMetadata& background_transaction_meta);
 
   void SetObjectLockingTxnMeta(const TransactionMetadata& object_locking_txn_meta);
@@ -258,6 +267,7 @@ class YBSession : public std::enable_shared_from_this<YBSession> {
     bool force_consistent_read = false;
     RejectionScoreSourcePtr rejection_score_source;
     int64_t leader_term = OpId::kUnknownTerm;
+    uint64_t ysql_lease_epoch = 0;
     ThreadSafeArenaPtr arena;
 
     ConsistentReadPoint* read_point() const;

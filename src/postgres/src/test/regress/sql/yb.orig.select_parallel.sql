@@ -11,11 +11,19 @@ create function sp_parallel_restricted(int) returns int as
 
 -- enable parallel query for YB tables
 set yb_parallel_range_rows  to 1;
+/* YB: The tests below need parallel scans of small tables.  Upstream gets
+ * them from min_parallel_table_scan_size = 0, which has no effect on YB
+ * tables.  At the default yb_parallel_range_size the planner estimates one
+ * parallel range for each test table, and does not divide the cost of
+ * scanning one range among the workers.
+ */
+set yb_parallel_range_size to '32kB';
 set yb_enable_base_scans_cost_model to true;
 
 -- encourage use of parallel plans
 set parallel_setup_cost=0;
 set parallel_tuple_cost=0;
+set yb_parallel_setup_cost_per_relation=0;
 set min_parallel_table_scan_size=0;
 set max_parallel_workers_per_gather=4;
 
@@ -250,7 +258,7 @@ BEGIN
 END;
 $$;
 SAVEPOINT settings;
-SET LOCAL force_parallel_mode = 1;
+SET LOCAL debug_parallel_query = 1;
 SELECT make_record(x) FROM (SELECT generate_series(1, 5) x) ss ORDER BY x;
 ROLLBACK TO SAVEPOINT settings;
 DROP function make_record(n int);
@@ -261,9 +269,9 @@ create role regress_parallel_worker;
 set role regress_parallel_worker;
 reset session authorization;
 drop role regress_parallel_worker;
-set force_parallel_mode = 1;
+set debug_parallel_query = 1;
 select count(*) from tenk1;
-reset force_parallel_mode;
+reset debug_parallel_query;
 reset role;
 
 -- Window function calculation can't be pushed to workers.
@@ -279,14 +287,14 @@ explain (costs off)
 
 -- to increase the parallel query test coverage
 SAVEPOINT settings;
-SET LOCAL force_parallel_mode = 1;
+SET LOCAL debug_parallel_query = 1;
 EXPLAIN (analyze, timing off, summary off, costs off) SELECT * FROM tenk1;
 ROLLBACK TO SAVEPOINT settings;
 
 -- provoke error in worker
 -- (make the error message long enough to require multiple bufferloads)
 SAVEPOINT settings;
-SET LOCAL force_parallel_mode = 1;
+SET LOCAL debug_parallel_query = 1;
 -- YB: keep leader participation off so the error surfaces from a worker (YB may otherwise cost-pick a leader-participating parallel plan for this lookup)
 SET LOCAL parallel_leader_participation = off;
 select (stringu1 || repeat('abcd', 5000))::int2 from tenk1 where unique1 = 1;

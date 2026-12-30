@@ -821,9 +821,11 @@ class PgClient::Impl : public BigDataFetcher {
           // the next user activity will trigger a FATAL anyway. This is done specifically to avoid
           // log spew of the warning message below in cases where the session is idle (ie. no other
           // RPCs are being sent to the tserver).
-          LOG(DFATAL) << "Heartbeat failed. Connection needs to be reset. "
-                      << "Shutting down heartbeating mechanism due to unknown session "
-                      << session_id_;
+          // Not a DFATAL, as the tserver deliberately fails the requests of a session whose session
+          // level transaction got aborted in the background.
+          LOG(WARNING) << "Heartbeat failed. Connection needs to be reset. "
+                       << "Shutting down heartbeating mechanism due to unknown session "
+                       << session_id_ << ": " << status;
           heartbeat_poller_.Shutdown();
           return;
         }
@@ -1000,6 +1002,21 @@ class PgClient::Impl : public BigDataFetcher {
     RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::RollbackToSubTransaction,
         req, resp, ash::WaitStateCode::kTransactionRollbackToSavepoint));
     return ResponseStatus(resp);
+  }
+
+  Result<tserver::PgRestartTransactionForRetryResponsePB> RestartTransactionForRetry(
+      tserver::PgPerformOptionsPB* options,
+      tserver::PgRestartTransactionForRetryRequestPB::Kind kind) {
+    tserver::PgRestartTransactionForRetryRequestPB req;
+    req.set_session_id(session_id_);
+    options->Swap(req.mutable_options());
+    req.set_kind(kind);
+
+    tserver::PgRestartTransactionForRetryResponsePB resp;
+    RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::RestartTransactionForRetry,
+        req, resp, PggateRPC::kRestartTransactionForRetry));
+    RETURN_NOT_OK(ResponseStatus(resp));
+    return resp;
   }
 
   Status InsertSequenceTuple(int64_t db_oid,
@@ -1248,6 +1265,10 @@ class PgClient::Impl : public BigDataFetcher {
     auto method = [](auto* proxy, const auto& req, auto* resp, auto* controller, auto callback) {
       proxy->AcquireObjectLockAsync(req, resp, controller, std::move(callback));
     };
+    // The backend stays blocked until the lock is granted. Report it as waiting on the TServer,
+    // which breaks the wait down further (ObjectLock_WaitInQueue / ObjectLock_WaitOnMaster).
+    auto watcher = wait_event_watcher_(
+        ash::WaitStateCode::kWaitingOnTServer, PggateRPC::kAcquireObjectLock, 0 /* aux */);
     return VERIFY_RESULT(
         PrepareAndSend<AcquireObjectLockData>(method, req, &object_locks_arena_).Get()).status;
   }
@@ -1270,6 +1291,13 @@ class PgClient::Impl : public BigDataFetcher {
   bool TryReleaseAllObjectLocksInSharedMemory() {
     if (auto lock_shared = GetObjectLockSharedState()) {
       return (*lock_shared)->UnlockAll();
+    }
+    return false;
+  }
+
+  bool IsObjectLockSharedStateEnabled() {
+    if (auto lock_shared = GetObjectLockSharedState()) {
+      return (*lock_shared)->IsEnabled();
     }
     return false;
   }
@@ -2384,6 +2412,12 @@ Status PgClient::RollbackToSubTransaction(
   return impl_->RollbackToSubTransaction(id, options);
 }
 
+Result<tserver::PgRestartTransactionForRetryResponsePB> PgClient::RestartTransactionForRetry(
+    tserver::PgPerformOptionsPB* options,
+    tserver::PgRestartTransactionForRetryRequestPB::Kind kind) {
+  return impl_->RestartTransactionForRetry(options, kind);
+}
+
 Status PgClient::ValidatePlacement(tserver::PgValidatePlacementRequestPB* req) {
   return impl_->ValidatePlacement(req);
 }
@@ -2463,6 +2497,10 @@ bool PgClient::TryAcquireObjectLockInSharedMemory(
 
 bool PgClient::TryReleaseAllObjectLocksInSharedMemory() {
   return impl_->TryReleaseAllObjectLocksInSharedMemory();
+}
+
+bool PgClient::IsObjectLockSharedStateEnabled() {
+  return impl_->IsObjectLockSharedStateEnabled();
 }
 
 Status PgClient::AcquireObjectLock(

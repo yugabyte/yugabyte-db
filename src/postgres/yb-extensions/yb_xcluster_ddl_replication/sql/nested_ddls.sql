@@ -58,3 +58,82 @@ DROP EXTENSION pgcrypto;
 
 SELECT yb_data FROM public.TEST_filtered_ddl_queue() ORDER BY ddl_end_time;
 select * from TEST_verify_replicated_ddls();
+
+CALL TEST_reset();
+
+-- CREATE TABLE AS that references PL/pgSQL variables is rejected: the target
+-- re-parses the query text without the variable values.
+CREATE TABLE ctas_base (k INT, v TEXT);
+DO $$
+#variable_conflict use_variable
+DECLARE
+  v BIGINT := 1;
+BEGIN
+  CREATE TABLE ctas_shadow AS SELECT k, v FROM ctas_base;
+END $$;
+
+DO $$
+DECLARE
+  x INT := 1;
+BEGIN
+  CREATE TABLE ctas_var AS SELECT k, x AS v FROM ctas_base;
+END $$;
+
+DO $$
+DECLARE
+  x INT := 1;
+BEGIN
+  EXECUTE 'CREATE TABLE ctas_using AS SELECT k, $1 AS v FROM ctas_base' USING x;
+END $$;
+
+-- So are $n function parameters, also in the SELECT INTO form.
+CREATE FUNCTION ctas_sql_fn(INT) RETURNS VOID LANGUAGE SQL AS
+  'CREATE TABLE ctas_sql_param AS SELECT k, $1 AS v FROM ctas_base';
+SELECT ctas_sql_fn(1);
+CREATE FUNCTION ctas_sql_into_fn(INT) RETURNS VOID LANGUAGE SQL AS
+  'SELECT k, $1 AS v INTO ctas_sql_into FROM ctas_base';
+SELECT ctas_sql_into_fn(1);
+CREATE FUNCTION ctas_plpgsql_fn(INT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  CREATE TABLE ctas_plpgsql_param AS SELECT k, $1 AS v FROM ctas_base;
+END $$;
+SELECT ctas_plpgsql_fn(1);
+
+-- SQL prepared statements are rejected: the target has no CREATE TABLE AS
+-- EXECUTE's prepared statement, and an EXECUTE of a prepared SELECT INTO
+-- captures the PREPARE text.
+PREPARE ctas_select AS SELECT k, v FROM ctas_base;
+CREATE TABLE IF NOT EXISTS ctas_execute AS EXECUTE ctas_select;
+PREPARE ctas_select_into AS SELECT k, v INTO ctas_prepared_into FROM ctas_base;
+EXECUTE ctas_select_into;
+
+-- With a temporary target table, CREATE TABLE AS with variables or a prepared
+-- statement is allowed: temporary tables are not replicated.
+DO $$
+DECLARE
+  x INT := 1;
+BEGIN
+  CREATE TEMP TABLE ctas_temp AS SELECT k, x AS v FROM ctas_base;
+  CREATE TABLE pg_temp.ctas_pg_temp AS SELECT k, x AS v FROM ctas_base;
+  PERFORM set_config('search_path', 'pg_temp, public', true);
+  CREATE TABLE ctas_temp_path AS SELECT k, x AS v FROM ctas_base;
+END $$;
+CREATE TEMP TABLE IF NOT EXISTS ctas_execute_temp AS EXECUTE ctas_select;
+PREPARE ctas_select_into_temp AS
+  SELECT k, v INTO TEMP ctas_prepared_into_temp FROM ctas_base;
+EXECUTE ctas_select_into_temp;
+DEALLOCATE ALL;
+
+-- Without parameters, CREATE TABLE AS in a DO block is still replicated, and
+-- so is one whose values are inlined with EXECUTE format().
+DO $$
+DECLARE
+  x BIGINT := 1;
+BEGIN
+  CREATE TABLE ctas_noparam AS SELECT k, v FROM ctas_base;
+  EXECUTE format('CREATE TABLE ctas_format AS SELECT k, %L::BIGINT AS v '
+                 'FROM ctas_base', x);
+END $$;
+
+SELECT yb_data FROM public.TEST_filtered_ddl_queue() ORDER BY ddl_end_time;
+select * from TEST_verify_replicated_ddls();

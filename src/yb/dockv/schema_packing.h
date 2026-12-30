@@ -227,6 +227,9 @@ class SchemaPackingStorage {
 
   bool HasVersion(SchemaVersion version) const;
 
+  // Whether any of the stored packings has a vector column.
+  bool HasVectorColumns() const;
+
   TableType table_type() const {
     return table_type_;
   }
@@ -469,6 +472,11 @@ class PackedRowDecoder {
 };
 
 using PackedRowDecoderVariant = std::variant<PackedRowDecoderV1, PackedRowDecoderV2>;
+
+// Returns the decoder for a packed row of the given version, data points after its schema version.
+PackedRowDecoderVariant MakePackedRowDecoder(
+    PackedRowVersion version, std::reference_wrapper<const SchemaPacking> packing,
+    const uint8_t* data);
 
 template <bool kCheckNull, bool kLast, bool kIncrementProjectionIndex = true>
 UnsafeStatus CallNextDecoderV2(

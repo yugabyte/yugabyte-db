@@ -25,10 +25,13 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
+import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.XClusterConfig;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.Collections;
-import java.util.Objects;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -64,6 +67,9 @@ public class CertsRotateKubernetesUpgrade extends KubernetesUpgradeTaskBase {
         || taskParams().rootCARotationType == CertsRotateParams.CertRotationType.None) {
       throw new RuntimeException("RootCA rotation type is not set");
     }
+    if (taskParams().rootCARotationType == CertsRotateParams.CertRotationType.RootCert) {
+      checkXClusterPeersCanTakeRootCert(universe);
+    }
     // Steps 1 to 2a present the current root CA's client cert. If YBA has none, its issuer
     // already signs with another CA, and every server would refuse YBA. A retry after Reset is
     // already on the new CA and waits for its cert instead.
@@ -72,8 +78,7 @@ public class CertsRotateKubernetesUpgrade extends KubernetesUpgradeTaskBase {
       try {
         getInstanceOf(RpcClientCert.class).load(universe);
       } catch (RuntimeException e) {
-        boolean afterReset =
-            Objects.equals(taskParams().rootCA, universe.getUniverseDetails().rootCA);
+        boolean afterReset = isOnRequestedRootCA(universe);
         throw new PlatformServiceException(
             BAD_REQUEST,
             "YugabyteDB Anywhere has no client certificate issued by the universe's current root"
@@ -126,25 +131,51 @@ public class CertsRotateKubernetesUpgrade extends KubernetesUpgradeTaskBase {
         });
   }
 
+  private boolean isOnRequestedRootCA(Universe universe) {
+    return taskParams().rootCA != null
+        && taskParams().rootCA.equals(universe.getUniverseDetails().rootCA);
+  }
+
+  // A retry after MultiCert must reuse the universe's bundle, not copy it: MultiCertReverse gives
+  // only that record the new CA's key, and Reset deletes only that record.
+  private UUID getOrCreateTemporaryRootCA(Universe universe) {
+    UUID currentRootCA = universe.getUniverseDetails().rootCA;
+    CertificateInfo current = currentRootCA == null ? null : CertificateInfo.get(currentRootCA);
+    if (current != null && CertificateInfo.isTemporary(current)) {
+      return currentRootCA;
+    }
+    return CertificateHelper.getTemporaryRootCAUUID(universe);
+  }
+
   private void createRootCertRotationTask(Universe universe) {
-    // Step 1: Create temporary multi-cert with old cert first, new cert later
-    // This ensures node certs are still generated with old rootCA
-    UUID temporaryRootCAUUID = CertificateHelper.getTemporaryRootCAUUID(universe);
-    createUniverseUpdateRootCertTask(UpdateRootCertAction.MultiCert, temporaryRootCAUUID);
+    // xCluster peers verify this universe's servers against their own copy of its root CA.
+    Map<UUID, List<XClusterConfig>> xClusterPeers = lockXClusterPeersHoldingRootCert(universe);
 
-    // Step 1a: Update pods with temporary multi-cert
-    createRotateCertTask(universe, temporaryRootCAUUID, true /* useExistingServerCert */);
+    // A retry after Reset is already on the requested CA, we can skip steps 1 to 3
+    if (!isOnRequestedRootCA(universe)) {
+      // Step 1: Create temporary multi-cert with old cert first, new cert later
+      // This ensures node certs are still generated with old rootCA
+      UUID temporaryRootCAUUID = getOrCreateTemporaryRootCA(universe);
+      createUniverseUpdateRootCertTask(UpdateRootCertAction.MultiCert, temporaryRootCAUUID);
 
-    // Step 2: Reverse the cert order - new cert first, old cert later
-    // This ensures node certs are generated with new rootCA and not old rootCA
-    createUniverseUpdateRootCertTask(
-        UpdateRootCertAction.MultiCertReverse, null /* temporaryRootCAUUID */);
+      // The universe's root CA is now the old and new CAs together. Peers must trust both before
+      // step 2a, which brings up servers with certs of the new CA while the rest still use the old.
+      createTransferRootCertToXClusterPeersTasks(universe, xClusterPeers, getTaskSubGroupType());
 
-    // Step 2a: Update pods with reversed multi-cert
-    createRotateCertTask(universe, temporaryRootCAUUID);
+      // Step 1a: Update pods with temporary multi-cert
+      createRotateCertTask(universe, temporaryRootCAUUID, true /* useExistingServerCert */);
 
-    // Step 3: Reset to use only the new rootCA
-    createUniverseUpdateRootCertTask(UpdateRootCertAction.Reset, null /* temporaryRootCAUUID */);
+      // Step 2: Reverse the cert order - new cert first, old cert later
+      // This ensures node certs are generated with new rootCA and not old rootCA
+      createUniverseUpdateRootCertTask(
+          UpdateRootCertAction.MultiCertReverse, null /* temporaryRootCAUUID */);
+
+      // Step 2a: Update pods with reversed multi-cert
+      createRotateCertTask(universe, temporaryRootCAUUID);
+
+      // Step 3: Reset to use only the new rootCA
+      createUniverseUpdateRootCertTask(UpdateRootCertAction.Reset, null /* temporaryRootCAUUID */);
+    }
 
     // YBA presents the new CA's client cert from here on; step 3a's pods stop trusting the old one.
     createWaitForRpcClientCertTask(universe);
@@ -154,6 +185,9 @@ public class CertsRotateKubernetesUpgrade extends KubernetesUpgradeTaskBase {
 
     // Update TLS parameters in the universe
     createUniverseSetTlsParamsTask(getTaskSubGroupType());
+
+    // Peers drop the old CA.
+    createTransferRootCertToXClusterPeersTasks(universe, xClusterPeers, getTaskSubGroupType());
   }
 
   private void createServerCertRotationTask(Universe universe) {

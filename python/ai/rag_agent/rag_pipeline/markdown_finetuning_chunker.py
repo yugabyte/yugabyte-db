@@ -2,8 +2,13 @@ import logging
 import os
 from typing import Any, Dict, Generator, Optional
 
-from rag_pipeline.md_parser import split_embed_text, stream_markdown
+from rag_pipeline.md_parser import (
+    MAX_EMBED_TOKENS,
+    split_embed_text,
+    stream_markdown,
+)
 from rag_pipeline.partition_chunk_pipeline import (
+    is_content_aware_chunking_enabled,
     max_file_size_bytes,
     read_whole_file,
 )
@@ -24,6 +29,7 @@ def is_markdown_finetuning_enabled(file_type: Optional[str]) -> bool:
 def chunk_markdown_whole_file(
     file_location: str,
     chunk_args: Optional[Dict[str, Any]] = None,
+    max_tokens: Optional[float] = MAX_EMBED_TOKENS,
 ) -> Generator[str, None, None]:
 
     full_text = read_whole_file(
@@ -33,7 +39,9 @@ def chunk_markdown_whole_file(
     )
     text_length = len(full_text)
 
-    doc, chunks = stream_markdown(full_text, source_file=file_location)
+    split_headingless = is_content_aware_chunking_enabled()
+    doc, chunks = stream_markdown(full_text, source_file=file_location,
+                                  split_headingless=split_headingless)
     # stream_markdown holds the body it needs; dropping this reference frees
     # the other copy of the file while the chunks are still being produced.
     del full_text
@@ -43,13 +51,16 @@ def chunk_markdown_whole_file(
     # missing for exactly the documents that failed part way through.
     logging.info(
         f"Markdown fine-tuning chunker: file={file_location}, "
-        f"length={text_length} chars, title={doc.title!r}, starting"
+        f"length={text_length} chars, title={doc.title!r}, "
+        f"split_headingless={split_headingless}, starting"
     )
 
     chunk_count = 0
     for chunk in chunks:
         chunk_count += 1
-        yield from split_embed_text(chunk.to_embed_text(doc.title))
+        yield from split_embed_text(chunk.to_embed_text(doc.title),
+                                    max_tokens=max_tokens,
+                                    header=chunk.embed_header(doc.title))
 
     logging.info(
         f"Markdown fine-tuning chunker: file={file_location}, "

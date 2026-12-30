@@ -5,15 +5,14 @@ package com.yugabyte.yw.models.helpers;
 import static java.util.Map.entry;
 import static play.mvc.Http.Status.BAD_REQUEST;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableMultiset;
 import com.google.common.collect.Iterables;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.controllers.RequestContext;
 import com.yugabyte.yw.controllers.TokenAuthenticator;
@@ -89,7 +88,9 @@ public class CommonUtils {
           "PASSWORD");
   // Sensitive field exact names (case-insensitive). Used when a substring match would be too broad.
   // For example, "token" should be masked but "authTokenIssueDate" should not.
-  private static final List<String> sensitiveFieldExactNames = Arrays.asList("TOKEN");
+  // Slack and webhook channel URLs carry the posting credential in the URL itself.
+  private static final List<String> sensitiveFieldExactNames =
+      Arrays.asList("TOKEN", "TOKENVALUE", "WEBHOOKURL");
   // Exclude following strings from being sensitive fields
   private static final List<String> excludedFieldNames =
       Arrays.asList(
@@ -536,10 +537,10 @@ public class CommonUtils {
       Map<String, String> config, UUID customerUUID, String providerCode) {
     if (MapUtils.isNotEmpty(config)) {
       try {
-        final ObjectMapper mapper = new ObjectMapper();
         final String salt = generateSalt(customerUUID, providerCode);
         final TextEncryptor encryptor = Encryptors.delux(customerUUID.toString(), salt);
-        final String encryptedConfig = encryptor.encrypt(mapper.writeValueAsString(config));
+        final String encryptedConfig =
+            encryptor.encrypt(Util.OBJECT_MAPPER.writeValueAsString(config));
         Map<String, String> encryptMap = new HashMap<>();
         encryptMap.put("encrypted", encryptedConfig);
         return encryptMap;
@@ -558,12 +559,11 @@ public class CommonUtils {
       Map<String, String> config, UUID customerUUID, String providerCode) {
     if (MapUtils.isNotEmpty(config)) {
       try {
-        final ObjectMapper mapper = new ObjectMapper();
         final String encryptedConfig = config.get("encrypted");
         final String salt = generateSalt(customerUUID, providerCode);
         final TextEncryptor encryptor = Encryptors.delux(customerUUID.toString(), salt);
         final String decryptedConfig = encryptor.decrypt(encryptedConfig);
-        return mapper.readValue(decryptedConfig, new TypeReference<Map<String, String>>() {});
+        return Util.OBJECT_MAPPER.readValue(decryptedConfig, Util.MAP_STRING_STRING_JSON_TYPE);
       } catch (Exception e) {
         final String errMsg =
             String.format(

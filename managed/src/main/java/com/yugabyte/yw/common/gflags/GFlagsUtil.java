@@ -22,7 +22,9 @@ import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.commissioner.tasks.XClusterConfigTaskBase;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.common.CallHomeManager;
+import com.yugabyte.yw.common.KubernetesOverridesRedactor;
 import com.yugabyte.yw.common.NodeUIApiHelper;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
@@ -63,6 +65,7 @@ import com.yugabyte.yw.models.helpers.exporters.query.YSQLQueryLogConfig;
 import java.io.IOException;
 import java.io.StringReader;
 import java.io.StringWriter;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.file.Files;
@@ -103,6 +106,7 @@ public class GFlagsUtil {
 
   public static final String DEFAULT_MEMORY_LIMIT_TO_RAM_RATIO =
       "default_memory_limit_to_ram_ratio";
+  public static final String TRANSACTION_TABLE_NUM_TABLETS = "transaction_table_num_tablets";
   public static final String ENABLE_YSQL = "enable_ysql";
   public static final String YSQL_ENABLE_AUTH = "ysql_enable_auth";
   public static final String ENABLE_YSQL_CONN_MGR = "enable_ysql_conn_mgr";
@@ -232,14 +236,45 @@ public class GFlagsUtil {
   public static final Set<String> GFLAGS_ALLOWED_ONLY_IN_NON_ROLLING_UPGRADE =
       ImmutableSet.of("emergency_repair_mode");
 
+  /**
+   * Gflags that the DB still reads after it replaced their default with a computed value at
+   * startup. A running server must not get the default back: num_concurrent_backfills_allowed has
+   * -1, which blocks every index backfill.
+   */
+  public static final Set<String> GFLAGS_WITH_DEFAULT_COMPUTED_AT_STARTUP =
+      ImmutableSet.of(
+          "heap_profile_path",
+          "initial_sys_catalog_snapshot_path",
+          "log_dir",
+          "log_filename",
+          "logbuflevel",
+          "master_max_concurrent_ysql_catalog_prefetches",
+          "num_concurrent_backfills_allowed",
+          "tablet_overhead_size_percentage",
+          "transaction_table_num_tablets_per_tserver",
+          "ysql_enable_auto_analyze");
+
+  /**
+   * Gflags to ignore in a node's server.conf when neither YBA nor the user set them. The local
+   * provider, used in tests, adds the memory ratio to every server.conf.
+   */
+  public static final Set<String> EXTRA_SERVER_CONF_GFLAGS =
+      ImmutableSet.of(TRANSACTION_TABLE_NUM_TABLETS, DEFAULT_MEMORY_LIMIT_TO_RAM_RATIO);
+
+  /** What /varz shows in place of the value of a gflag tagged sensitive_info, even an unset one. */
+  public static final String MASKED_GFLAG_VALUE = "***";
+
   public static final Set<String> YSQL_HBA_GFLAGS =
       ImmutableSet.of(YSQL_HBA_CONF_CSV, YSQL_HBA_CONF);
 
   public static final String YSQL_HBA_REQUIRES_AUTH_ERROR =
       "Cannot set ysql_hba_conf_csv or ysql_hba_conf while YSQL auth is disabled";
 
+  private static final CSVFormat CSV_FORMAT =
+      CSVFormat.DEFAULT.builder().setRecordSeparator("").build();
   private static final Pattern LOG_LINE_PREFIX_PATTERN =
-      Pattern.compile("^\"?\\s*log_line_prefix\\s*=\\s*'?([^']+)'?\\s*\"?$");
+      Pattern.compile(
+          "^\"?\\s*log_line_prefix\\s*=\\s*'?([^']+)'?\\s*\"?$", Pattern.CASE_INSENSITIVE);
   private static final String DEFAULT_LOG_LINE_PREFIX = "%m [%p] ";
 
   public static final Set<String> GFLAGS_FORBIDDEN_TO_OVERRIDE =
@@ -437,7 +472,17 @@ public class GFlagsUtil {
       }
     }
 
-    extra_gflags.putAll(getYSQLGFlags(taskParam, universe, useHostname, useSecondaryIp));
+    Map<String, String> ysqlGFlags =
+        getYSQLGFlags(taskParam, universe, useHostname, useSecondaryIp);
+    // Merge, don't replace: the tserver defaults above can carry new install ysql_pg_conf_csv
+    // entries (e.g. yb_enable_cbo=on).
+    if (ysqlGFlags.containsKey(YSQL_PG_CONF_CSV)) {
+      ysqlGFlags.put(
+          YSQL_PG_CONF_CSV,
+          overrideWithTelemetryYsqlPgConfCsv(
+              extra_gflags.get(YSQL_PG_CONF_CSV), ysqlGFlags.get(YSQL_PG_CONF_CSV)));
+    }
+    extra_gflags.putAll(ysqlGFlags);
     extra_gflags.putAll(getYCQLGFlags(taskParam, universe, useHostname, useSecondaryIp));
     extra_gflags.putAll(getCertsAndTlsGFlags(taskParam, universe));
 
@@ -521,8 +566,11 @@ public class GFlagsUtil {
 
     UniverseDefinitionTaskParams universeDetails = universe.getUniverseDetails();
     Cluster cluster = universeDetails.getClusterByUuid(node.placementUuid);
-    UserIntent userIntent = cluster.userIntent;
-    Provider provider = Util.getProviderForNode(node, cluster);
+    UserIntent userIntent = taskParam.userIntent;
+    if (userIntent == null) {
+      userIntent = cluster.userIntent;
+    }
+    Provider provider = Util.getProviderByAz(node.azUuid);
     String ybHomeDir = provider.getYbHome();
     Map<String, String> ybcFlags = new TreeMap<>();
     ybcFlags.put("v", "1");
@@ -590,7 +638,7 @@ public class GFlagsUtil {
     String ybcTempDir = GFlagsUtil.getCustomTmpDirectory(confGetter, node, universe);
     // PLAT-10007 use ybc-data instead of /tmp
     if (ybcTempDir.equals("/tmp")) {
-      ybcTempDir = getDataDirectoryPath(universe, node, config) + "/ybc-data";
+      ybcTempDir = getDataDirectoryPath(provider, userIntent, node, config) + "/ybc-data";
     }
     ybcFlags.put(TMP_DIRECTORY, ybcTempDir);
     if (EncryptionInTransitUtil.isRootCARequired(taskParam)) {
@@ -1007,9 +1055,13 @@ public class GFlagsUtil {
   }
 
   public static String getYsqlPgConfCsv(AnsibleConfigureServers.Params taskParams) {
-    String auditLogYsqlPgConfCsv = getYsqlPgConfCsv(taskParams.getAuditLogConfig());
-    String queryLogYsqlPgConfCsv = getYsqlPgConfCsv(taskParams.getQueryLogConfig());
-    return GFlagsUtil.mergeCSVs(auditLogYsqlPgConfCsv, queryLogYsqlPgConfCsv, true);
+    return getYsqlPgConfCsv(taskParams.getAuditLogConfig(), taskParams.getQueryLogConfig());
+  }
+
+  public static String getYsqlPgConfCsv(
+      AuditLogConfig auditLogConfig, QueryLogConfig queryLogConfig) {
+    return GFlagsUtil.mergeCSVs(
+        getYsqlPgConfCsv(auditLogConfig), getYsqlPgConfCsv(queryLogConfig), true);
   }
 
   public static String getYsqlPgConfCsv(AuditLogConfig auditLogConfig) {
@@ -1516,11 +1568,21 @@ public class GFlagsUtil {
   }
 
   /**
+   * gflags reads a dash in a flag name as an underscore, and YBA passes names to the DB as typed,
+   * so {@code ycql-ldap-bind-passwd} sets {@code ycql_ldap_bind_passwd}. Compare gflag names, such
+   * as against the sensitive gflags, by this spelling.
+   */
+  public static String canonicalGFlagName(String name) {
+    return name.replace('-', '_');
+  }
+
+  /**
    * A new cluster, in a new universe or added to one, has no stored value to put back in place of
    * REDACTED, so a gflag copied from an API response would otherwise be applied and stored as the
    * literal token. Checks the same gflags as mergeSensitiveGFlags: the version's sensitive gflags,
    * which must not contain REDACTED, and ysql_hba_conf_csv, which must not contain it anywhere.
-   * Other gflags may contain the word.
+   * Other gflags may contain the word. Kubernetes overrides get the same check from
+   * KubernetesOverridesRedactor.restore with nothing stored.
    */
   public static void checkNoRedactedGFlagsOnCreate(
       UniverseDefinitionTaskParams.UserIntent userIntent,
@@ -1538,7 +1600,7 @@ public class GFlagsUtil {
         continue;
       }
       for (Map.Entry<String, String> gflag : gflags.getValue().entrySet()) {
-        if (redactedGFlags.contains(gflag.getKey())
+        if (redactedGFlags.contains(canonicalGFlagName(gflag.getKey()))
             && RedactingService.isGFlagRedacted(gflag.getValue())) {
           throw new PlatformServiceException(
               BAD_REQUEST,
@@ -1548,6 +1610,48 @@ public class GFlagsUtil {
                   gflag.getKey(), gflags.getKey(), RedactingService.SECRET_REPLACEMENT));
         }
       }
+    }
+    KubernetesOverridesRedactor.restore(
+        null, userIntent.universeOverrides, "Kubernetes universe overrides");
+    KubernetesOverridesRedactor.restoreAz(null, userIntent.azOverrides);
+  }
+
+  /**
+   * Replaces the gflags of each cluster the universe already has with its stored gflags. Only the
+   * gflags and resize APIs apply gflags to the nodes; any other API that stored request gflags
+   * would leave YBA's record out of step with the nodes, or apply them only to the nodes it
+   * touches. Clusters not stored yet, such as a read replica being added, keep the request's
+   * gflags.
+   */
+  public static void keepStoredGFlags(List<Cluster> clusters, Universe universe) {
+    if (clusters == null || universe == null || universe.getUniverseDetails() == null) {
+      return;
+    }
+    for (Cluster cluster : clusters) {
+      Cluster stored = universe.getUniverseDetails().getClusterByUuid(cluster.uuid);
+      if (cluster.userIntent == null
+          || stored == null
+          || stored.userIntent == null
+          || cluster == stored) {
+        continue;
+      }
+      UserIntent src = stored.userIntent;
+      UserIntent dst = cluster.userIntent;
+      if (!Objects.equals(
+              MapUtils.emptyIfNull(dst.masterGFlags), MapUtils.emptyIfNull(src.masterGFlags))
+          || !Objects.equals(
+              MapUtils.emptyIfNull(dst.tserverGFlags), MapUtils.emptyIfNull(src.tserverGFlags))
+          || !Objects.equals(dst.specificGFlags, src.specificGFlags)) {
+        // No values: they may be secrets.
+        log.warn(
+            "Ignoring gflags in the request for cluster {} of universe {}: change gflags through"
+                + " the gflags upgrade API",
+            cluster.uuid,
+            universe.getUniverseUUID());
+      }
+      dst.masterGFlags = src.masterGFlags == null ? null : new HashMap<>(src.masterGFlags);
+      dst.tserverGFlags = src.tserverGFlags == null ? null : new HashMap<>(src.tserverGFlags);
+      dst.specificGFlags = src.specificGFlags == null ? null : src.specificGFlags.clone();
     }
   }
 
@@ -1827,6 +1931,14 @@ public class GFlagsUtil {
     // Merge the `ysql_hba_conf_csv` post pre-processing the hba conf for jwt if required.
     mergeCSVs(userGFlags, platformGFlags, YSQL_HBA_CONF_CSV, false);
     mergeCSVs(userGFlags, platformGFlags, YSQL_PG_CONF_CSV, true);
+    // User entries win over platform defaults, but telemetry entries win over user entries.
+    // getYSQLGFlags adds telemetry only with YSQL enabled, so do the same here.
+    if (userGFlags.containsKey(YSQL_PG_CONF_CSV) && taskParams.enableYSQL) {
+      userGFlags.put(
+          YSQL_PG_CONF_CSV,
+          overrideWithTelemetryYsqlPgConfCsv(
+              userGFlags.get(YSQL_PG_CONF_CSV), getYsqlPgConfCsv(taskParams)));
+    }
     mergeCSVs(userGFlags, platformGFlags, ALLOWED_PREVIEW_FLAGS_CSV, true);
 
     // timestamp_hitory_retention_sec gflag should be max of platform and user values
@@ -1912,6 +2024,70 @@ public class GFlagsUtil {
           }
         });
     return result.get();
+  }
+
+  /**
+   * Copies the intent fields {@link #syncGflagsToIntent} writes. Syncing never resets a field whose
+   * flag was removed, so restoring an earlier intent takes this copy.
+   */
+  public static void copyGFlagSyncedIntentFields(
+      UniverseDefinitionTaskParams.UserIntent from, UniverseDefinitionTaskParams.UserIntent to) {
+    GFLAG_TO_INTENT_ACCESSOR
+        .values()
+        .forEach(accessor -> accessor.strSetter().accept(to, accessor.strGetter().apply(from)));
+  }
+
+  /** Canonical names of the gflags in {@code from} that {@code to} doesn't have. */
+  public static Set<String> getDroppedGFlags(Map<String, String> from, Map<String, String> to) {
+    Set<String> dropped =
+        from.keySet().stream().map(GFlagsUtil::canonicalGFlagName).collect(Collectors.toSet());
+    to.keySet().forEach(name -> dropped.remove(canonicalGFlagName(name)));
+    return dropped;
+  }
+
+  /**
+   * The values that take the given gflags back to their defaults in a running server. Throws if one
+   * can't be: the release's metadata leaves out hidden gflags, and the server replaces the default
+   * of {@link #GFLAGS_WITH_DEFAULT_COMPUTED_AT_STARTUP}.
+   */
+  public static Map<String, String> getInMemoryDefaults(
+      GFlagsValidation gFlagsValidation,
+      String version,
+      ServerType serverType,
+      Set<String> gflagNames) {
+    Map<String, String> defaults = new HashMap<>();
+    if (gflagNames.isEmpty()) {
+      return defaults;
+    }
+    try {
+      for (GFlagDetails details :
+          gFlagsValidation.extractGFlags(version, serverType.name(), false /* mostUsedGFlags */)) {
+        if (gflagNames.contains(details.name)
+            && details.defaultValue != null
+            && !GFLAGS_WITH_DEFAULT_COMPUTED_AT_STARTUP.contains(details.name)) {
+          defaults.put(details.name, details.defaultValue);
+        }
+      }
+    } catch (Exception e) {
+      log.error("Failed to read the gflags of version {}", version, e);
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "Cannot remove gflags without a restart: failed to read the default gflag values of"
+              + " version "
+              + version);
+    }
+    Set<String> withoutDefault = new TreeSet<>(gflagNames);
+    withoutDefault.removeAll(defaults.keySet());
+    if (!withoutDefault.isEmpty()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format(
+              "Cannot remove %s gflags %s without a restart. Instead of rolling back, retry the"
+                  + " upgrade, or run it again as a rolling one if that fails. Then remove them"
+                  + " with a rolling upgrade.",
+              serverType, String.join(", ", withoutDefault)));
+    }
+    return defaults;
   }
 
   public static Map<String, String> getBaseGFlags(
@@ -2129,46 +2305,23 @@ public class GFlagsUtil {
   }
 
   public static String mergeCSVs(String csv1, String csv2, boolean mergeKeyValues) {
-    StringWriter writer = new StringWriter();
-    try {
-      CSVFormat csvFormat = CSVFormat.DEFAULT.builder().setRecordSeparator("").build();
-      try (CSVPrinter csvPrinter = new CSVPrinter(writer, csvFormat)) {
-        Set<String> existingKeys = new HashSet<>();
-        Set<String> records = new LinkedHashSet<>();
-        CSVParser parser = new CSVParser(new StringReader(csv1), csvFormat);
-        for (CSVRecord record : parser) {
-          appendEntries(record, records, existingKeys, mergeKeyValues);
+    Set<String> existingKeys = new HashSet<>();
+    Set<String> records = new LinkedHashSet<>();
+    for (String csv : Arrays.asList(csv1, csv2)) {
+      for (String entry : parseCSVEntries(csv)) {
+        if (mergeKeyValues) {
+          Optional<String> key = getKey(entry);
+          if (key.isPresent()) {
+            if (existingKeys.contains(key.get())) {
+              continue;
+            }
+            existingKeys.add(key.get());
+          }
         }
-        parser = new CSVParser(new StringReader(csv2), csvFormat);
-        for (CSVRecord record : parser) {
-          appendEntries(record, records, existingKeys, mergeKeyValues);
-        }
-        csvPrinter.printRecord(records);
-        csvPrinter.flush();
+        records.add(entry);
       }
-    } catch (IOException ignored) {
-      // can't really happen
     }
-    return writer.toString();
-  }
-
-  private static void appendEntries(
-      CSVRecord record, Set<String> result, Set<String> existingKeys, boolean mergeKeyValues) {
-    record
-        .toList()
-        .forEach(
-            entry -> {
-              if (mergeKeyValues) {
-                Optional<String> key = getKey(entry);
-                if (key.isPresent()) {
-                  if (existingKeys.contains(key.get())) {
-                    return;
-                  }
-                  existingKeys.add(key.get());
-                }
-              }
-              result.add(entry);
-            });
+    return printCSVEntries(records);
   }
 
   private static Optional<String> getKey(String keyValue) {
@@ -2180,6 +2333,68 @@ public class GFlagsUtil {
       return Optional.of(keyValue.substring(0, equalIndex).trim());
     }
     return Optional.empty();
+  }
+
+  /**
+   * Overrides base ysql_pg_conf_csv entries with telemetry ones in place (keys match in any case,
+   * as in PostgreSQL) and appends the rest, so an unchanged base keeps its order.
+   */
+  public static String overrideWithTelemetryYsqlPgConfCsv(String baseCsv, String telemetryCsv) {
+    if (StringUtils.isEmpty(telemetryCsv)) {
+      return mergeCSVs(StringUtils.defaultString(baseCsv), "", true);
+    }
+    Map<String, String> telemetryEntries = new LinkedHashMap<>();
+    for (String entry : parseCSVEntries(telemetryCsv)) {
+      telemetryEntries.putIfAbsent(getCaseInsensitiveKey(entry), entry);
+    }
+    Set<String> baseKeys = new HashSet<>();
+    Set<String> appliedTelemetryKeys = new HashSet<>();
+    Set<String> result = new LinkedHashSet<>();
+    for (String entry : parseCSVEntries(StringUtils.defaultString(baseCsv))) {
+      String telemetryKey = getCaseInsensitiveKey(entry);
+      if (telemetryEntries.containsKey(telemetryKey)) {
+        if (appliedTelemetryKeys.add(telemetryKey)) {
+          result.add(telemetryEntries.get(telemetryKey));
+        }
+      } else if (baseKeys.add(getKey(entry).orElse(entry))) {
+        result.add(entry);
+      }
+    }
+    telemetryEntries.forEach(
+        (key, entry) -> {
+          if (!appliedTelemetryKeys.contains(key)) {
+            result.add(entry);
+          }
+        });
+    return printCSVEntries(result);
+  }
+
+  private static String getCaseInsensitiveKey(String entry) {
+    return getKey(entry).orElse(entry).toLowerCase(Locale.ROOT);
+  }
+
+  private static List<String> parseCSVEntries(String csv) {
+    List<String> entries = new ArrayList<>();
+    try (CSVParser parser =
+        new CSVParser(new StringReader(StringUtils.defaultString(csv)), CSV_FORMAT)) {
+      for (CSVRecord record : parser) {
+        entries.addAll(record.toList());
+      }
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed to parse CSV", e);
+    }
+    return entries;
+  }
+
+  private static String printCSVEntries(Collection<String> entries) {
+    StringWriter writer = new StringWriter();
+    try (CSVPrinter csvPrinter = new CSVPrinter(writer, CSV_FORMAT)) {
+      csvPrinter.printRecord(entries);
+      csvPrinter.flush();
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed to print CSV", e);
+    }
+    return writer.toString();
   }
 
   public static void mergeCSVs(
@@ -2659,37 +2874,22 @@ public class GFlagsUtil {
   }
 
   public static String getLogLinePrefix(QueryLogConfig queryLogConfig, String ysqlPgConfCsv) {
-    // Priority 1: User specificGFlags take precedence when explicitly set
-    String userLogLinePrefix = extractLogLinePrefixFromCsv(ysqlPgConfCsv);
-    if (!DEFAULT_LOG_LINE_PREFIX.equals(userLogLinePrefix)) {
-      return userLogLinePrefix;
-    }
-    // Priority 2: Fall back to query log API's log_line_prefix if available
+    // Telemetry over user, as in the ysql_pg_conf_csv merge, so the collector uses PG's prefix.
     if (queryLogConfig != null
         && queryLogConfig.getYsqlQueryLogConfig() != null
+        && queryLogConfig.getYsqlQueryLogConfig().isEnabled()
         && StringUtils.isNotEmpty(queryLogConfig.getYsqlQueryLogConfig().getLogLinePrefix())) {
       return queryLogConfig.getYsqlQueryLogConfig().getLogLinePrefix();
     }
-    // Priority 3: Return default
-    return DEFAULT_LOG_LINE_PREFIX;
+    return extractLogLinePrefixFromCsv(ysqlPgConfCsv);
   }
 
   private static String extractLogLinePrefixFromCsv(String pgConfCsv) {
-    if (StringUtils.isEmpty(pgConfCsv)) {
-      return DEFAULT_LOG_LINE_PREFIX;
-    }
-    try {
-      CSVParser parser = new CSVParser(new StringReader(pgConfCsv), CSVFormat.DEFAULT);
-      for (CSVRecord record : parser) {
-        for (String entry : record.toList()) {
-          Matcher matcher = LOG_LINE_PREFIX_PATTERN.matcher(entry);
-          if (matcher.matches()) {
-            return matcher.group(1);
-          }
-        }
+    for (String entry : parseCSVEntries(pgConfCsv)) {
+      Matcher matcher = LOG_LINE_PREFIX_PATTERN.matcher(entry);
+      if (matcher.matches()) {
+        return matcher.group(1);
       }
-    } catch (IOException e) {
-      throw new RuntimeException("Failed to parse CSV", e);
     }
     return DEFAULT_LOG_LINE_PREFIX;
   }
@@ -2714,19 +2914,11 @@ public class GFlagsUtil {
       NodeUniverseManager nodeUniverseManager,
       NodeUIApiHelper nodeUIApiHelper,
       boolean cloudEnabled) {
-    String ip =
-        isUseSecondaryIP(universe, nodeDetails, cloudEnabled)
-            ? nodeDetails.cloudInfo.secondary_private_ip
-            : nodeDetails.cloudInfo.private_ip;
     if (inMemory) {
       try {
-        int port =
-            serverType == UniverseTaskBase.ServerType.MASTER
-                ? nodeDetails.masterHttpPort
-                : nodeDetails.tserverHttpPort;
-        JsonNode varz = nodeUIApiHelper.getRequest("http://" + ip + ":" + port + "/api/v1/varz");
         Map<String, String> result = new HashMap<>();
-        for (JsonNode flag : varz.get("flags")) {
+        for (JsonNode flag :
+            fetchVarz(nodeDetails, serverType, universe, nodeUIApiHelper, cloudEnabled)) {
           result.put(flag.get("name").asText(), flag.get("value").asText());
         }
         if (nodeUniverseManager != null) {
@@ -2741,15 +2933,14 @@ public class GFlagsUtil {
       try {
         ShellResponse response =
             nodeUniverseManager.runCommand(
-                nodeDetails,
-                universe,
+                NodeUniverseContext.of(
+                    universe, nodeDetails, ShellProcessContext.builder().build()),
                 Arrays.asList(
                     "cat",
                     provider.getYbHome()
                         + "/"
                         + serverType.name().toLowerCase()
-                        + "/conf/server.conf"),
-                ShellProcessContext.builder().build());
+                        + "/conf/server.conf"));
         String contents = response.extractRunCommandOutput();
         return parseConfigContents(contents);
       } catch (Exception ignored) {
@@ -2759,19 +2950,65 @@ public class GFlagsUtil {
     return null;
   }
 
+  /**
+   * Names of the gflags the process runs with at a non-default value, or null if it can't be read.
+   * Goes by the type in /varz, not the value: values are reformatted and sensitive ones masked.
+   */
+  @Nullable
+  public static Set<String> getGFlagsSetInMemory(
+      NodeDetails nodeDetails,
+      ServerType serverType,
+      Universe universe,
+      NodeUIApiHelper nodeUIApiHelper,
+      boolean cloudEnabled) {
+    try {
+      Set<String> result = new HashSet<>();
+      for (JsonNode flag :
+          fetchVarz(nodeDetails, serverType, universe, nodeUIApiHelper, cloudEnabled)) {
+        // An AutoFlag is reported as Auto while it is at its default.
+        String type = flag.path("type").asText();
+        if (!type.equals("Default") && !type.equals("Auto")) {
+          result.add(flag.get("name").asText());
+        }
+      }
+      return result;
+    } catch (Exception e) {
+      log.error("Failed to fetch in memory gflags", e);
+      return null;
+    }
+  }
+
+  private static JsonNode fetchVarz(
+      NodeDetails nodeDetails,
+      ServerType serverType,
+      Universe universe,
+      NodeUIApiHelper nodeUIApiHelper,
+      boolean cloudEnabled) {
+    String ip =
+        isUseSecondaryIP(universe, nodeDetails, cloudEnabled)
+            ? nodeDetails.cloudInfo.secondary_private_ip
+            : nodeDetails.cloudInfo.private_ip;
+    int port =
+        serverType == UniverseTaskBase.ServerType.MASTER
+            ? nodeDetails.masterHttpPort
+            : nodeDetails.tserverHttpPort;
+    return nodeUIApiHelper.getRequest("http://" + ip + ":" + port + "/api/v1/varz").get("flags");
+  }
+
   public static Map<String, String> parseConfigContents(String contents) {
     Map<String, String> result = new HashMap<>();
     contents
         .lines()
         .forEach(
             line -> {
-              String[] split = line.split("#"); // to ignore comments.
-              String[] split2 = split[0].split("=");
-              if (!split2[0].trim().startsWith("--")) {
+              // Only a line starting with "--" holds a flag, so comment lines are skipped. The DB
+              // reads the value whole, "=" and "#" included, as in ysql_pg_conf_csv=a=b.
+              String[] split = line.split("=", 2);
+              if (!split[0].trim().startsWith("--")) {
                 return;
               }
-              String key = split2[0].trim().substring(2);
-              String val = split2.length == 1 ? "" : split2[1].trim();
+              String key = split[0].trim().substring(2);
+              String val = split.length == 1 ? "" : split[1].trim();
               result.put(key, val);
             });
     return result;
@@ -2816,15 +3053,21 @@ public class GFlagsUtil {
       return "None (Empty gflags map in request)";
     }
     LinkedHashSet<String> found = new LinkedHashSet<>();
-    for (String name : sensitiveGFlagNames) {
-      if (RedactingService.SECRET_REPLACEMENT.equals(newFlags.get(name))) {
-        found.add(name);
-      }
-    }
-    String hbaCsv = newFlags.get("ysql_hba_conf_csv");
-    if (hbaCsv != null && hbaCsv.contains(RedactingService.SECRET_REPLACEMENT)) {
-      found.add("ysql_hba_conf_csv");
-    }
+    newFlags.forEach(
+        (name, value) -> {
+          if (value == null) {
+            return;
+          }
+          String canonicalName = canonicalGFlagName(name);
+          boolean redacted =
+              canonicalName.equals(YSQL_HBA_CONF_CSV)
+                  ? value.contains(RedactingService.SECRET_REPLACEMENT)
+                  : sensitiveGFlagNames.contains(canonicalName)
+                      && value.equals(RedactingService.SECRET_REPLACEMENT);
+          if (redacted) {
+            found.add(name);
+          }
+        });
     return found.isEmpty() ? String.join(", ", sensitiveGFlagNames) : String.join(", ", found);
   }
 
@@ -2847,12 +3090,19 @@ public class GFlagsUtil {
       Set<String> sensitiveGFlagFields =
           RedactingService.getSensitiveGflagsForRedaction(ybSoftwareVersion, gFlagsValidation);
 
-      for (String sensitiveFlag : sensitiveGFlagFields) {
-        if (sensitiveFlag.equals(YSQL_HBA_CONF_CSV)) {
+      for (Map.Entry<String, String> newGFlag : newGFlags.entrySet()) {
+        String sensitiveFlag = newGFlag.getKey();
+        String canonicalName = canonicalGFlagName(sensitiveFlag);
+        if (canonicalName.equals(YSQL_HBA_CONF_CSV)) {
+          mergeRedactedYsqlHbaConf(
+              existingGFlags, sensitiveFlag, newGFlag.getValue(), mergedGFlags);
           continue;
         }
-        String newValue = newGFlags.get(sensitiveFlag);
-        String existingValue = existingGFlags.get(sensitiveFlag);
+        if (!sensitiveGFlagFields.contains(canonicalName)) {
+          continue;
+        }
+        String newValue = newGFlag.getValue();
+        String existingValue = storedGFlagValue(existingGFlags, sensitiveFlag);
 
         if (RedactingService.isGFlagRedacted(newValue)) {
           if (existingValue == null) {
@@ -2879,42 +3129,6 @@ public class GFlagsUtil {
           LOG.debug(
               "Merged sensitive gflag {}: REDACTED -> preserved existing value", sensitiveFlag);
         }
-      }
-
-      String newYsqlHbaConf = newGFlags.get(YSQL_HBA_CONF_CSV);
-      String existingYsqlHbaConf = existingGFlags.get(YSQL_HBA_CONF_CSV);
-
-      if (RedactingService.isGFlagRedacted(newYsqlHbaConf)) {
-        if (existingYsqlHbaConf == null) {
-          throw new PlatformServiceException(
-              BAD_REQUEST,
-              "ysql_hba_conf_csv cannot be submitted with "
-                  + RedactingService.SECRET_REPLACEMENT
-                  + " in ldapbindpasswd: the universe stores no value for it in the same place"
-                  + " (server type, and AZ for an AZ override) to restore the password from."
-                  + " Submit the full ysql_hba_conf_csv with the actual ldapbindpasswd.");
-        }
-        if (existingYsqlHbaConf.contains(RedactingService.SECRET_REPLACEMENT)) {
-          throw new PlatformServiceException(
-              BAD_REQUEST,
-              "The stored ysql_hba_conf_csv already contains "
-                  + RedactingService.SECRET_REPLACEMENT
-                  + " in ldapbindpasswd; the real password cannot be recovered."
-                  + " Submit ysql_hba_conf_csv with the actual ldapbindpasswd.");
-        }
-        // Redact the YBA metadata's ysql_hba_conf_csv value and compare with user input
-        String existingRedacted =
-            RedactingService.redactAllLdapBindPasswdHbaFormattedValues(existingYsqlHbaConf);
-        if (!existingRedacted.equals(newYsqlHbaConf)) {
-          throw new PlatformServiceException(
-              BAD_REQUEST,
-              "ysql_hba_conf_csv contains "
-                  + RedactingService.SECRET_REPLACEMENT
-                  + " in ldapbindpasswd but differs from the stored value in other fields."
-                  + " To apply HBA changes alongside a new password, submit the full"
-                  + " ysql_hba_conf_csv with the actual ldapbindpasswd.");
-        }
-        mergedGFlags.put(YSQL_HBA_CONF_CSV, existingYsqlHbaConf);
       }
     } catch (PlatformServiceException e) {
       throw e;
@@ -2948,6 +3162,68 @@ public class GFlagsUtil {
     }
 
     return mergedGFlags;
+  }
+
+  /** Restores ldapbindpasswd in a ysql_hba_conf_csv that came back with it REDACTED. */
+  private static void mergeRedactedYsqlHbaConf(
+      Map<String, String> existingGFlags,
+      String hbaFlag,
+      String newYsqlHbaConf,
+      Map<String, String> mergedGFlags) {
+    if (!RedactingService.isGFlagRedacted(newYsqlHbaConf)) {
+      return;
+    }
+    String existingYsqlHbaConf = storedGFlagValue(existingGFlags, hbaFlag);
+    if (existingYsqlHbaConf == null) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "ysql_hba_conf_csv cannot be submitted with "
+              + RedactingService.SECRET_REPLACEMENT
+              + " in ldapbindpasswd: the universe stores no value for it in the same place"
+              + " (server type, and AZ for an AZ override) to restore the password from."
+              + " Submit the full ysql_hba_conf_csv with the actual ldapbindpasswd.");
+    }
+    if (existingYsqlHbaConf.contains(RedactingService.SECRET_REPLACEMENT)) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "The stored ysql_hba_conf_csv already contains "
+              + RedactingService.SECRET_REPLACEMENT
+              + " in ldapbindpasswd; the real password cannot be recovered."
+              + " Submit ysql_hba_conf_csv with the actual ldapbindpasswd.");
+    }
+    // API responses redact the whole value when the per-password redaction fails, so a value that
+    // is only REDACTED stands for the stored one.
+    if (newYsqlHbaConf.trim().equals(RedactingService.SECRET_REPLACEMENT)) {
+      mergedGFlags.put(hbaFlag, existingYsqlHbaConf);
+      return;
+    }
+    // Redact the YBA metadata's ysql_hba_conf_csv value and compare with user input. Gflags
+    // upgrades trim the values they receive, and the stored value may be untrimmed.
+    String existingRedacted =
+        RedactingService.redactAllLdapBindPasswdHbaFormattedValues(existingYsqlHbaConf);
+    if (!existingRedacted.trim().equals(newYsqlHbaConf.trim())) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "ysql_hba_conf_csv contains "
+              + RedactingService.SECRET_REPLACEMENT
+              + " in ldapbindpasswd but differs from the stored value in other fields."
+              + " To apply HBA changes alongside a new password, submit the full"
+              + " ysql_hba_conf_csv with the actual ldapbindpasswd.");
+    }
+    mergedGFlags.put(hbaFlag, existingYsqlHbaConf);
+  }
+
+  /** The stored value of a gflag, under the request's spelling of its name or another spelling. */
+  private static String storedGFlagValue(Map<String, String> storedGFlags, String name) {
+    if (storedGFlags.containsKey(name)) {
+      return storedGFlags.get(name);
+    }
+    String canonicalName = canonicalGFlagName(name);
+    return storedGFlags.entrySet().stream()
+        .filter(stored -> canonicalGFlagName(stored.getKey()).equals(canonicalName))
+        .findFirst()
+        .map(Map.Entry::getValue)
+        .orElse(null);
   }
 
   // Merges sensitive SpecificGFlags, preserving actual values when REDACTED is received.
@@ -3024,5 +3300,34 @@ public class GFlagsUtil {
     }
 
     return mergedSpecificGFlags;
+  }
+
+  /** Returns a copy with the sensitive values of its per-process and per-AZ gflags redacted. */
+  public static SpecificGFlags redactSensitiveSpecificGFlags(
+      SpecificGFlags specificGFlags, GFlagsValidation gFlagsValidation, String ybSoftwareVersion) {
+    if (specificGFlags == null) {
+      return null;
+    }
+    SpecificGFlags redacted = specificGFlags.clone();
+    redactPerProcessFlags(redacted.getPerProcessFlags(), gFlagsValidation, ybSoftwareVersion);
+    if (redacted.getPerAZ() != null) {
+      redacted
+          .getPerAZ()
+          .values()
+          .forEach(azFlags -> redactPerProcessFlags(azFlags, gFlagsValidation, ybSoftwareVersion));
+    }
+    return redacted;
+  }
+
+  private static void redactPerProcessFlags(
+      SpecificGFlags.PerProcessFlags flags,
+      GFlagsValidation gFlagsValidation,
+      String ybSoftwareVersion) {
+    if (flags == null || flags.value == null) {
+      return;
+    }
+    flags.value.replaceAll(
+        (serverType, gflags) ->
+            RedactingService.redactGFlags(gflags, ybSoftwareVersion, gFlagsValidation));
   }
 }

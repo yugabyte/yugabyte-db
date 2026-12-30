@@ -136,6 +136,7 @@
 #include "yb/util/net/net_util.h"
 #include "yb/util/random_util.h"
 #include "yb/util/scope_exit.h"
+#include "yb/util/size_literals.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/stopwatch.h"
@@ -171,6 +172,10 @@ DEFINE_UNKNOWN_int32(num_raft_ops_to_force_idle_intents_db_to_flush, 1000,
     "When writes to intents RocksDB are stopped and the number of Raft operations after "
     "the last write to the intents RocksDB "
     "is greater than this value, the intents RocksDB would be requested to flush.");
+
+DEFINE_RUNTIME_uint64(intents_db_wal_size_mb_to_force_flush, 1024,
+    "When the WAL retained for the oldest unflushed write of the intents RocksDB is larger than "
+    "this many MB, the intents RocksDB is requested to flush. 0 disables it.");
 
 DEFINE_RUNTIME_bool(delete_intents_sst_files, true,
     "Delete whole intents .SST files when possible.");
@@ -237,6 +242,10 @@ DEFINE_UNKNOWN_int32(ysql_transaction_abort_timeout_ms, 15 * 60 * 1000,  // 15 m
     "after DDL (eg. DROP TABLE) is executed. This deadline is same as "
     "unresponsive_ts_rpc_timeout_ms");
 
+DEFINE_test_flag(bool, fail_tier_target_db_update, false,
+    "Fail the regular DB's target_path_id update in SetTierMigrationTarget, after the target is "
+    "persisted.");
+
 DEFINE_test_flag(int32, backfill_sabotage_frequency, 0,
     "If set to value greater than 0, every nth row will be corrupted in the backfill process "
     "to create an inconsistency between the index and the indexed tables where n is the "
@@ -290,6 +299,9 @@ DEFINE_test_flag(bool, disable_adding_user_frontier_to_sst, false,
 DEFINE_test_flag(bool, skip_post_split_compaction, false,
     "Skip processing post split compaction.");
 
+DEFINE_test_flag(uint64, sleep_before_hybrid_time_filter_compaction_ms, 0,
+    "Sleep at the start of the compaction of the hybrid time filtered files.");
+
 DEFINE_RUNTIME_uint64(post_split_compaction_input_size_threshold_bytes, 256_MB,
     "Max size of a files to be compacted within one iteration. "
     "Set to 0 to compact all files at once during post split compaction.");
@@ -301,6 +313,11 @@ DEFINE_RUNTIME_bool(tablet_exclusive_post_split_compaction, false,
     "Enables exclusive mode for post-split compaction for a tablet: all scheduled and "
     "unscheduled compactions are run before post-split compaction and no other compaction "
     "will get scheduled during post-split compaction.");
+
+DEFINE_RUNTIME_bool(compact_hybrid_time_filtered_files, true,
+    "Whether to compact the regular DB files that a restore to a time or a clone as of a time "
+    "leaves behind a hybrid time filter. Until a compaction drops the entries the filter hides, a "
+    "lookup of a key with a hidden version steps over them.");
 
 DEFINE_RUNTIME_bool(tablet_exclusive_full_compaction, false,
     "Enables exclusive mode for any non-post-split full compaction for a tablet: all "
@@ -316,9 +333,7 @@ DEFINE_RUNTIME_bool(use_cross_split_key_detection_algorithm, true,
     "space (hash-partitioned tables only).");
 TAG_FLAG(use_cross_split_key_detection_algorithm, advanced);
 
-DEFINE_RUNTIME_uint32(cdcsdk_retention_barrier_no_revision_interval_secs, 120,
-    "Duration for which CDCSDK retention barriers cannot be revised from the "
-    "cdcsdk_block_barrier_revision_start_time");
+DECLARE_uint32(cdcsdk_retention_barrier_no_revision_interval_secs);
 
 DEFINE_RUNTIME_bool(ycql_rocksdb_use_delta_encoding, true,
     "Whether to use delta encoding to compress keys inside data blocks for YCQL.");
@@ -437,6 +452,7 @@ using std::unordered_set;
 using std::vector;
 using std::unique_ptr;
 using namespace std::literals;  // NOLINT
+using namespace yb::size_literals;
 
 using rocksdb::SequenceNumber;
 
@@ -469,6 +485,23 @@ bool IsSortedAscendingEncoded(
 ////////////////////////////////////////////////////////////
 // Tablet
 ////////////////////////////////////////////////////////////
+
+class ActiveCompactionToken {
+ public:
+  explicit ActiveCompactionToken(std::atomic<size_t>& counter) : counter_(counter) {
+    ++counter;
+  }
+
+  ~ActiveCompactionToken() {
+    --counter_;
+  }
+
+  ActiveCompactionToken(const ActiveCompactionToken&) = delete;
+  void operator=(const ActiveCompactionToken&) = delete;
+
+ private:
+  std::atomic<size_t>& counter_;
+};
 
 namespace {
 
@@ -572,17 +605,12 @@ std::string MakeTabletLogPrefix(
 // log_ht - apply raft operation hybrid time.
 // commit_ht - transaction commit hybrid time.
 // So frontiers should cover range of those times.
+// log_ht is invalid for an apply resumed from a state written by a version that did not store it,
+// so their frontiers cover commit_ht only.
 void InitFrontiers(
     OpId op_id, HybridTime log_ht, HybridTime commit_ht, docdb::ConsensusFrontiers& frontiers) {
   set_op_id(op_id, &frontiers);
-  HybridTime min_ht = log_ht;
-  HybridTime max_ht = log_ht;
-  if (commit_ht) {
-    min_ht = std::min(min_ht, commit_ht);
-    max_ht = std::max(max_ht, commit_ht);
-  }
-  frontiers.Smallest().set_hybrid_time(min_ht);
-  frontiers.Largest().set_hybrid_time(max_ht);
+  SetHybridTimeRange(HybridTimeRange().Extend(log_ht).Extend(commit_ht), frontiers);
 }
 
 void InitFrontiers(const TransactionApplyData& data, docdb::ConsensusFrontiers& frontiers) {
@@ -594,31 +622,14 @@ void InitFrontiers(const RemoveIntentsData& data, docdb::ConsensusFrontiers& fro
 }
 
 storage::UserFrontierPtr GetMutableMemTableFrontierFromDb(
-    rocksdb::DB* db,
-    storage::UpdateUserValueType type) {
+    rocksdb::DB* db, storage::UpdateUserValueType type,
+    rocksdb::IncludeMemTableWithoutEntries include_without_entries) {
   if (FLAGS_TEST_disable_getting_user_frontier_from_mem_table) {
     return nullptr;
   }
-  return db->GetMutableMemTableFrontier(type);
+  return db->GetMutableMemTableFrontier(type, include_without_entries);
 }
 
-
-class ActiveCompactionToken {
- public:
-  explicit ActiveCompactionToken(std::atomic<size_t>& counter) : counter_(counter) {
-    ++counter;
-  }
-
-  ~ActiveCompactionToken() {
-    --counter_;
-  }
-
-  ActiveCompactionToken(const ActiveCompactionToken&) = delete;
-  void operator=(const ActiveCompactionToken&) = delete;
-
- private:
-  std::atomic<size_t>& counter_;
-};
 
 // Returns how many live SST files are numbered below file_number, and how many of those are being
 // compacted. Files numbered below post_split_compaction_file_number_upper_bound are inherited from
@@ -715,6 +726,11 @@ class Tablet::RegularRocksDbListener : public Tablet::RocksDbListener {
 
     if (FLAGS_enable_schema_packing_gc) {
       OldSchemaGC();
+    }
+
+    if (tablet_.hybrid_time_filter_compaction_retry_.exchange(false) &&
+        !tablet_.IsShutdownRequested()) {
+      tablet_.TriggerHybridTimeFilterCompactionIfNeeded();
     }
   }
 
@@ -853,9 +869,11 @@ Tablet::Tablet(const TabletInitData& data)
       tablet_context_(DCHECK_NOTNULL(data.tablet_context)),
       is_sys_catalog_(data.is_sys_catalog),
       txns_enabled_(data.txns_enabled),
+      is_transactional_table_(data.metadata->schema()->table_properties().is_transactional()),
       allowed_history_cutoff_provider_(data.allowed_history_cutoff_provider),
       retention_policy_(std::make_shared<TabletRetentionPolicy>(
-          clock_, [this](const auto&) { return AllowedHistoryCutoff(); }, metadata_.get())),
+          clock_, [this](const auto&) { return AllowedHistoryCutoff(); }, metadata_.get(),
+          data.is_transactional_xcluster_target_provider)),
       full_compaction_pool_(data.full_compaction_pool),
       tier_migration_hooks_(std::move(data.tier_migration_hooks)),
       admin_triggered_compaction_pool_(data.admin_triggered_compaction_pool),
@@ -891,13 +909,12 @@ Tablet::Tablet(const TabletInitData& data)
 
   auto table_info = metadata_->primary_table_info();
   bool has_index = !table_info->index_map->empty();
-  bool transactional = data.metadata->schema()->table_properties().is_transactional();
-  if (transactional) {
+  if (is_transactional_table_) {
     server::HybridClock::EnableClockSkewControl();
   }
   if (txns_enabled_ &&
       data.transaction_participant_context &&
-      (is_sys_catalog_ || transactional)) {
+      (is_sys_catalog_ || is_transactional_table_)) {
     transaction_participant_ = std::make_unique<TransactionParticipant>(
         data.transaction_participant_context, this, DCHECK_NOTNULL(tablet_metrics_entity_),
         data.parent_mem_tracker);
@@ -1202,10 +1219,13 @@ Result<bool> Tablet::IntentsDbFlushFilter(
 
   bool initial = state->flush_ability.empty();
   if (initial) {
-    state->flush_ability.push_back(regular_db_->GetFlushAbility());
+    // Frontiers alone, e.g. of applies that only took row locks, do not bound the intents flush.
+    state->flush_ability.push_back(
+        regular_db_->GetFlushAbility(rocksdb::IncludeMemTableWithoutEntries::kFalse));
     if (state->vector_indexes) {
       for (const auto& index : *state->vector_indexes) {
-        state->flush_ability.push_back(index->GetFlushAbility());
+        state->flush_ability.push_back(
+            index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue));
       }
     }
     VLOG_WITH_PREFIX_AND_FUNC(4) << "Flush ability: " << AsString(state->flush_ability);
@@ -1319,6 +1339,7 @@ std::string Tablet::LogPrefix(docdb::StorageDbType db_type) const {
 }
 
 Status Tablet::OpenKeyValueTablet() {
+  compactions_enabled_ = false;
   auto common_options = VERIFY_RESULT(CommonRocksDBOptions());
 
   key_bounds_ = metadata()->MakeKeyBounds();
@@ -1340,16 +1361,26 @@ Status Tablet::OpenKeyValueTablet() {
     db->SetAllowCompactionFailures(allow_compaction_failures);
   }
 
-  // Don't allow reads at timestamps lower than the highest history cutoff of a past compaction.
   auto regular_flushed_frontier = regular_db_->GetFlushedFrontier();
   const docdb::ConsensusFrontier* consensus_frontier = nullptr;
+  docdb::HistoryCutoff history_cutoff;
   if (regular_flushed_frontier) {
     consensus_frontier = down_cast<const docdb::ConsensusFrontier*>(regular_flushed_frontier.get());
-    retention_policy_->SeedHistoryCutoffFromFlushedFrontier(
-        consensus_frontier->history_cutoff());
+    history_cutoff = consensus_frontier->history_cutoff();
   }
 
   RETURN_NOT_OK(vector_indexes_->Open(consensus_frontier));
+
+  // Don't allow reads at timestamps lower than the highest history cutoff of a past compaction,
+  // of the regular DB or of a vector index.
+  if (auto vector_indexes = vector_indexes_->List()) {
+    for (const auto& vector_index : *vector_indexes) {
+      if (auto frontier = vector_index->GetFlushedFrontier()) {
+        history_cutoff.MakeAtLeast(frontier->history_cutoff());
+      }
+    }
+  }
+  retention_policy_->SeedHistoryCutoffFromFlushedFrontier(history_cutoff);
 
   LOG_WITH_PREFIX(INFO)
       << "Successfully opened a RocksDB database at " << metadata()->rocksdb_dir();
@@ -1641,6 +1672,16 @@ void Tablet::CleanupIntentFiles() {
       "Submit cleanup intent files failed");
 }
 
+Result<HybridTime> Tablet::SafeTimeBelowRunningTransactions() {
+  auto result = VERIFY_RESULT(SafeTime(RequireLease::kFalse));
+  if (auto* participant = transaction_participant()) {
+    auto min_running_ht = participant->MinRunningHybridTime();
+    SCHECK_NE(min_running_ht, HybridTime::kInvalid, TryAgain, "Transactions are not loaded yet");
+    result.MakeAtMost(min_running_ht.Decremented());
+  }
+  return result;
+}
+
 HybridTime Tablet::GetMinStartHTRunningTxnsForCDCProducer() const {
   HybridTime min_start_ht_running_txns = HybridTime::kInvalid;
   if (PREDICT_FALSE(FLAGS_TEST_simulate_load_txn_for_cdc)) {
@@ -1878,6 +1919,8 @@ Status Tablet::EnableCompactions(
 }
 
 Status Tablet::DoEnableCompactions() {
+  // Set even if enabling auto compactions fails below, since manual compactions do not need them.
+  compactions_enabled_ = true;
   vector_indexes().List().EnableAutoCompactions();
 
   Status regular_db_status;
@@ -2284,11 +2327,14 @@ Status Tablet::ApplyOperation(
   auto batch_hybrid_time = operation.hybrid_time();
 
   docdb::ConsensusFrontiers frontiers;
-  // Even if we have an external hybrid time, use the local commit hybrid time in the consensus
-  // frontier.
-  InitFrontiers(
-    skip_opid_update ? OpId() : operation.op_id(), batch_hybrid_time,
-      /* commit_ht= */ HybridTime::kInvalid, frontiers);
+  set_op_id(skip_opid_update ? OpId() : operation.op_id(), &frontiers);
+  // Index backfill writes records at its read time, which is below the Raft hybrid time.
+  // Compactions drop delete markers older than the smallest frontiers of other files, so it must
+  // not be above the record times. The largest must be the Raft hybrid time: bootstrap uses it as
+  // the last replicated one, and the Raft hybrid times of later operations must be above it.
+  SetHybridTimeRange(
+      {.min = std::min(write_hybrid_time, batch_hybrid_time), .max = batch_hybrid_time},
+      frontiers);
   auto ttl = write_batch.has_ttl() ? MonoDelta::FromNanoseconds(write_batch.ttl())
                                    : dockv::ValueControlFields::kMaxTtl;
   frontiers.Largest().set_max_value_level_ttl_expiration_time(
@@ -2414,8 +2460,9 @@ Status Tablet::ApplyKeyValueRowOperations(
     rocksdb::WriteBatch intents_write_batch;
     docdb::NonTransactionalBatchWriter batcher(
         put_batch, write_hybrid_time, batch_hybrid_time, intents_db_.get(), &intents_write_batch,
-        GetSchemaPackingProvider(), frontiers, vector_indexes_->List().impl(), apply_to_storages,
-        table_type(), &can_advance_intents_flush_op_id_, xcluster_target_applied);
+        key_bounds_, GetSchemaPackingProvider(), frontiers, vector_indexes_->List().impl(),
+        apply_to_storages, table_type(), &can_advance_intents_flush_op_id_,
+        xcluster_target_applied);
 
     rocksdb::WriteBatch regular_write_batch;
     regular_write_batch.SetDirectWriter(&batcher);
@@ -2644,6 +2691,7 @@ Status Tablet::CreatePagingStateForRead(const QLReadRequestMsg& ql_read_request,
 Status Tablet::HandlePgsqlReadRequest(
     const docdb::ReadOperationData& read_operation_data,
     bool is_explicit_request_read_time,
+    const TableInfoPtr& table_info,
     const PgsqlReadRequestMsg& pgsql_read_request,
     const TransactionMetadataMsg& transaction_metadata,
     const SubTransactionMetadataMsg& subtransaction_metadata,
@@ -2661,7 +2709,7 @@ Status Tablet::HandlePgsqlReadRequest(
   return DoHandlePgsqlReadRequest(
       &scoped_read_operation, metrics_scope.metrics(),
       read_operation_data.WithStatistics(metrics_scope.statistics()),
-      is_explicit_request_read_time, pgsql_read_request, transaction_metadata,
+      is_explicit_request_read_time, *table_info, pgsql_read_request, transaction_metadata,
       subtransaction_metadata, result);
 }
 
@@ -2670,6 +2718,7 @@ Status Tablet::DoHandlePgsqlReadRequest(
     TabletMetrics* metrics,
     const docdb::ReadOperationData& read_operation_data,
     bool is_explicit_request_read_time,
+    const TableInfo& table_info,
     const PgsqlReadRequestMsg& pgsql_read_request,
     const TransactionMetadataMsg& transaction_metadata,
     const SubTransactionMetadataMsg& subtransaction_metadata,
@@ -2678,8 +2727,6 @@ Status Tablet::DoHandlePgsqlReadRequest(
       metrics, TabletEventStats::kQlReadLatency);
 
   docdb::QLRocksDBStorage storage{LogPrefix(), doc_db(metrics), encoded_partition_bounds_};
-
-  const auto table_info = VERIFY_RESULT(metadata_->GetTableInfo(pgsql_read_request.table_id()));
 
   if (pgsql_read_request.is_aggregate()) {
     TEST_SYNC_POINT("Tablet::DoHandlePgsqlReadRequest::Aggregate");
@@ -2691,7 +2738,7 @@ Status Tablet::DoHandlePgsqlReadRequest(
   } else {
     auto txn_op_ctx = VERIFY_RESULT(CreateTransactionOperationContext(
         transaction_metadata,
-        table_info->schema().table_properties().is_ysql_catalog_table(),
+        table_info.schema().table_properties().is_ysql_catalog_table(),
         &subtransaction_metadata));
 
     docdb::DocVectorIndexPtr vector_index;
@@ -2709,32 +2756,36 @@ Status Tablet::DoHandlePgsqlReadRequest(
     }
     auto index_doc_read_context = !index_table_id.empty()
         ? VERIFY_RESULT(GetDocReadContext(index_table_id)) : nullptr;
+    // partition() locks data_mutex_ and copies a shared_ptr: skip it for reads that don't need it.
+    const auto& scan_request =
+        index_doc_read_context ? pgsql_read_request.index_request() : pgsql_read_request;
 
     docdb::PgsqlReadOperationData data = {
       .read_operation_data = read_operation_data,
       .is_explicit_request_read_time = is_explicit_request_read_time,
       .request = pgsql_read_request,
-      .doc_read_context = *table_info->doc_read_context,
+      .doc_read_context = *table_info.doc_read_context,
       .index_doc_read_context = index_doc_read_context.get(),
       .txn_op_context = txn_op_ctx,
       .ql_storage = storage,
       .pending_op = *scoped_read_operation,
       .vector_index = vector_index,
       .table_has_vector_deletion = vector_indexes().has_vector_deletion(),
+      .partition = scan_request.has_column_lists() ? metadata_->partition() : nullptr,
     };
 
     status = ProcessPgsqlReadRequest(data, result);
   }
 
   // Assert the table is a Postgres table.
-  DCHECK_EQ(table_info->table_type, TableType::PGSQL_TABLE_TYPE);
-  if (table_info->schema_version != pgsql_read_request.schema_version()) {
+  DCHECK_EQ(table_info.table_type, TableType::PGSQL_TABLE_TYPE);
+  if (table_info.schema_version != pgsql_read_request.schema_version()) {
     result->response->Clear();
     result->response->set_status(PgsqlResponsePB::PGSQL_STATUS_SCHEMA_VERSION_MISMATCH);
     result->response->dup_error_message(
         Format("schema version mismatch for table $0: expected $1, got $2",
-               table_info->table_id,
-               table_info->schema_version,
+               table_info.table_id,
+               table_info.schema_version,
                pgsql_read_request.schema_version()));
     return Status::OK();
   }
@@ -2831,6 +2882,16 @@ const std::string* Tablet::NextReadPartitionKey(
   return &partition_key;
 }
 
+bool Tablet::SwitchToNextTablet(
+    const PgsqlReadRequestMsg& pgsql_read_request, const PgsqlResponseMsg& response) const {
+  if (response.has_paging_state()) {
+    const auto& paging_state = response.paging_state();
+    VLOG_WITH_FUNC(3) << "Paging state: " << paging_state.ShortDebugString();
+    return !paging_state.has_next_partition_key();
+  }
+  return true;
+}
+
 namespace {
 
 void SetBackfillSpecForYsqlBackfill(
@@ -2875,12 +2936,19 @@ Status Tablet::CreatePagingStateForRead(const PgsqlReadRequestMsg& pgsql_read_re
   if (MayTargetMultipleTablets(pgsql_read_request, row_count)) {
     const auto* next_partition_key = NextReadPartitionKey(pgsql_read_request);
     if (next_partition_key) {
-      if (!response->has_paging_state()) {
-        // DocDB has done with the current tablet, time to switch to the next one
+      if (SwitchToNextTablet(pgsql_read_request, *response)) {
         response->mutable_paging_state()->dup_next_partition_key(*next_partition_key);
       }
       response->mutable_paging_state()->dup_next_tablet_bound(*next_partition_key);
     }
+  }
+
+  // Next partition/row key hasn't been added, neither by the DocDB nor by the above logic, remove
+  // the paging state to prevent further pagination.
+  if (response->has_paging_state() &&
+      !response->paging_state().has_next_partition_key() &&
+      !response->paging_state().has_next_row_key()) {
+    response->clear_paging_state();
   }
 
   // If there is a paging state, update the total number of rows read so far.
@@ -3020,8 +3088,8 @@ docdb::ApplyTransactionState Tablet::ApplyIntents(const TransactionApplyData& da
 
   HybridTime min_running_ht = transaction_participant_->MinRunningHybridTime();
 
-  if (TEST_sleep_before_apply_intents_) {
-    std::this_thread::sleep_for(TEST_sleep_before_apply_intents_.ToSteadyDuration());
+  if (auto sleep = TEST_sleep_before_apply_intents_.load(std::memory_order_relaxed)) {
+    std::this_thread::sleep_for(sleep.ToSteadyDuration());
   }
   // This flag enables tests to induce a situation where a transaction has committed but its intents
   // haven't yet moved to regular db for a sufficiently long period. For example, it can help a test
@@ -3043,7 +3111,8 @@ docdb::ApplyTransactionState Tablet::ApplyIntents(const TransactionApplyData& da
   docdb::ApplyIntentsContext context(
       tablet_id(), data.transaction_id, data.apply_state, data.aborted, data.commit_ht, data.log_ht,
       min_running_ht, data.op_id, &key_bounds_, *metadata_, frontiers, intents_db_.get(),
-      vector_indexes, data.apply_to_storages, table_type(), std::move(complete_listener));
+      vector_indexes, data.apply_to_storages, data.resume_states.get(), table_type(),
+      std::move(complete_listener));
   docdb::IntentsWriter intents_writer(
       data.apply_state ? data.apply_state->key : Slice(), min_running_ht,
       intents_db_.get(), &context);
@@ -3053,6 +3122,11 @@ docdb::ApplyTransactionState Tablet::ApplyIntents(const TransactionApplyData& da
   // We don't set transaction field of put_batch, otherwise we would write another bunch of intents.
   WriteToRocksDB(frontiers, &regular_write_batch, StorageDbType::kRegular);
   return context.apply_state();
+}
+
+docdb::ApplyResumeStatesPtr Tablet::ResumeStatesFromStorages(
+    const docdb::StorageSet& storages, const SubtxnSet& aborted) {
+  return vector_indexes_->ResumeStatesFromStorages(storages, aborted);
 }
 
 template <class Ids>
@@ -3171,21 +3245,19 @@ Status Tablet::WritePostApplyMetadata(std::span<const PostApplyTransactionMetada
 
   OpId min_op_id = OpId::Max();
   OpId max_op_id = OpId::Min();
-  HybridTime min_ht = HybridTime::kMax;
-  HybridTime max_ht = HybridTime::kMin;
+  HybridTimeRange ht_range;
 
   for (const auto& metadata : metadatas) {
     min_op_id = std::min(min_op_id, metadata.apply_op_id);
     max_op_id = std::max(max_op_id, metadata.apply_op_id);
-    min_ht = std::min({min_ht, metadata.commit_ht, metadata.log_ht});
-    max_ht = std::max({max_ht, metadata.commit_ht, metadata.log_ht});
+    DCHECK(metadata.commit_ht) << metadata.ToString();
+    ht_range.Extend(metadata.commit_ht).Extend(metadata.log_ht);
   }
 
   docdb::ConsensusFrontiers frontiers;
   frontiers.Smallest().set_op_id(min_op_id);
-  frontiers.Smallest().set_hybrid_time(min_ht);
   frontiers.Largest().set_op_id(max_op_id);
-  frontiers.Largest().set_hybrid_time(max_ht);
+  SetHybridTimeRange(ht_range, frontiers);
 
   rocksdb::WriteBatch write_batch;
   docdb::PostApplyMetadataWriter writer(metadatas);
@@ -3416,7 +3488,14 @@ Status Tablet::AddTableInMemory(const TableInfoPB& table_info, const OpId& op_id
 
   std::optional<qlexpr::IndexInfo> index_info;
   if (table_info.has_index_info()) {
-    index_info.emplace(table_info.index_info());
+    index_info.emplace(table_info.index_info(), ht);
+  }
+
+  // A restore can add back a vector index whose storage is still being destroyed, or was left by a
+  // crash during its removal. The metadata must not list the index before the storage is gone, see
+  // RemoveTable. Blocks the apply, but only in that case.
+  if (index_info && index_info->is_vector_index()) {
+    RETURN_NOT_OK(vector_indexes_->PrepareAddIndex(table_info.table_id(), *index_info));
   }
 
   // Decided before the table is added, so that the mark goes into the superblock together with the
@@ -3439,7 +3518,9 @@ Status Tablet::AddTableInMemory(const TableInfoPB& table_info, const OpId& op_id
     auto indexed_table_info = VERIFY_RESULT(metadata_->GetTableInfo(
         index_info->indexed_table_id()));
     VLOG_WITH_PREFIX_AND_FUNC(3) << table_info_ptr->ToString();
-    RETURN_NOT_OK(vector_indexes_->CreateIndex(
+    // AddTable above keeps the existing table info for a repeated add, so an existing index stays
+    // as it is.
+    RETURN_NOT_OK(vector_indexes_->CreateIndexIfMissing(
         *table_info_ptr, indexed_table_info, state_ == State::kBootstrapping));
   }
 
@@ -3638,8 +3719,9 @@ Status Tablet::WriteMissingVectorReverseMappings(const TableInfo& table_info, co
 
   docdb::ConsensusFrontiers frontiers;
   vector_index::VectorLSMChunkHolds chunk_holds;
+  const auto apply_to_storages = docdb::StorageSet::All();
   docdb::VectorIndexesUpdater updater(
-      /* indexes= */ nullptr, *metadata_, frontiers, docdb::StorageSet::All(), chunk_holds);
+      /* indexes= */ nullptr, *metadata_, frontiers, apply_to_storages, chunk_holds);
   for (iter->Seek(table_key_prefix);
        iter->Valid() && iter->key().starts_with(table_key_prefix); iter->Next()) {
     if (++num_scanned % kEntriesPerWrite == 0) {
@@ -3693,9 +3775,11 @@ Status Tablet::AddMultipleTables(
 }
 
 Status Tablet::RemoveTable(const std::string& table_id, const OpId& op_id) {
-  RETURN_NOT_OK(vector_indexes_->Remove(table_id));
+  auto complete_remove_vector_index = VERIFY_RESULT(vector_indexes_->Remove(table_id));
   metadata_->RemoveTable(table_id, op_id);
   RETURN_NOT_OK(metadata_->Flush());
+  // Not before the flush: bootstrap fails to open a listed index from partly deleted storage.
+  complete_remove_vector_index();
   return Status::OK();
 }
 
@@ -3705,6 +3789,17 @@ Status Tablet::MarkBackfillDone(
   auto status = metadata_->OnBackfillDone(op_id, table_id, birth_time);
   if (!status.ok()) {
     LOG_WITH_PREFIX(WARNING) << "Triggering backfill done failed: " << status;
+    return status;
+  }
+  return metadata_->Flush();
+}
+
+Status Tablet::MarkNonConcurrentIndexDone(
+    const OpId& op_id, const TableId& table_id, uint64_t birth_time) {
+  LOG_WITH_PREFIX(INFO) << "Setting non-concurrent index as done";
+  auto status = metadata_->OnNonConcurrentIndexDone(op_id, table_id, birth_time);
+  if (!status.ok()) {
+    LOG_WITH_PREFIX(WARNING) << "Triggering non-concurrent index done failed: " << status;
     return status;
   }
   return metadata_->Flush();
@@ -4456,8 +4551,10 @@ Result<std::shared_ptr<YBSession>> Tablet::GetSessionForVerifyOrBackfill(
     return STATUS_FORMAT(IllegalState, "Client future is not set up for $0", tablet_id());
   }
 
-  auto client = client_future_.get();
-  return client->NewSession(deadline);
+  // Pass the clock so that each index write carries our current time. The index tablet's leader
+  // then picks a Raft hybrid time above the backfill time stored in the records, even if its own
+  // clock is behind.
+  return std::make_shared<YBSession>(client_future_.get(), deadline, clock_);
 }
 
 Status Tablet::FlushWriteIndexBatchIfRequired(
@@ -5036,15 +5133,20 @@ Result<DocDbPersistentState> Tablet::GetPersistentState(bool invalid_if_no_new_d
   RETURN_NOT_OK(scoped_read_operation);
 
   DocDbPersistentState result;
-  result.regular = docdb::MaxPersistentOpIdForDb(regular_db_.get(), invalid_if_no_new_data);
-  result.intents = docdb::MaxPersistentOpIdForDb(intents_db_.get(), invalid_if_no_new_data);
+  // Frontiers alone, e.g. of applies that only took row locks, need no WAL kept for the regular DB.
+  // Otherwise WAL would grow on a tablet with only such applies, since nothing flushes them.
+  result.regular = docdb::MaxPersistentOpIdForDb(
+      regular_db_.get(), invalid_if_no_new_data, storage::IncludeMemTableWithoutEntries::kFalse);
+  result.intents = docdb::MaxPersistentOpIdForDb(
+      intents_db_.get(), invalid_if_no_new_data, storage::IncludeMemTableWithoutEntries::kTrue);
   vector_indexes_->FillPersistentStates(result.vector_indexes, invalid_if_no_new_data);
   return result;
 }
 
 Result<int64_t> Tablet::EarliestNeededLogIndex(
-    const yb::OpId& latest_log_entry_op_id, const LogIndexFactorCallback& add_factor) {
-  FlushIntentsDbIfNecessary(latest_log_entry_op_id);
+    const yb::OpId& latest_log_entry_op_id, const LogIndexFactorCallback& add_factor,
+    const LogSizeRetainedCallback& log_size_retained) {
+  FlushIntentsDbIfNecessary(latest_log_entry_op_id, log_size_retained);
   auto persistent_state = VERIFY_RESULT(GetPersistentState(true /* invalid_if_no_new_data */));
   int64_t min_index = std::numeric_limits<int64_t>::max();
   auto add_storage = [&min_index, &add_factor](const char* name, const OpId& op_id) {
@@ -5076,7 +5178,8 @@ Result<int64_t> Tablet::EarliestNeededLogIndexForVectorIndexes(
   // with several of them does not emit a row per index with no way to tell them apart.
   std::string details;
   for (const auto& vector_index : *vector_indexes) {
-    auto flush_ability = vector_index->GetFlushAbility();
+    auto flush_ability =
+        vector_index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue);
     if (flush_ability == rocksdb::FlushAbility::kNoNewData) {
       continue;
     }
@@ -5115,33 +5218,60 @@ Result<int64_t> Tablet::EarliestNeededLogIndexForVectorIndexes(
   return min_index;
 }
 
-void Tablet::FlushIntentsDbIfNecessary(const yb::OpId& lastest_log_entry_op_id) {
+void Tablet::FlushIntentsDbIfNecessary(
+    const yb::OpId& lastest_log_entry_op_id, const LogSizeRetainedCallback& log_size_retained) {
   auto scoped_read_operation = CreateScopedRWOperationBlockingRocksDbShutdownStart();
-  if (!scoped_read_operation.ok()) {
+  if (!scoped_read_operation.ok() || !intents_db_) {
     return;
   }
 
-  auto intents_frontier = intents_db_
-                              ? GetMutableMemTableFrontierFromDb(
-                                    intents_db_.get(), storage::UpdateUserValueType::kLargest)
-                              : nullptr;
-  if (intents_frontier) {
-    auto index_delta =
-        lastest_log_entry_op_id.index -
-        down_cast<docdb::ConsensusFrontier*>(intents_frontier.get())->op_id().index;
-    if (index_delta > FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush) {
-      auto intents_flush_ability = intents_db_->GetFlushAbility();
-      if (intents_flush_ability == rocksdb::FlushAbility::kHasNewData) {
-        LOG_WITH_PREFIX(INFO)
-            << "Force flushing intents DB since it was not flushed for " << index_delta
-            << " operations, while only "
-            << FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush << " is allowed";
-        rocksdb::FlushOptions options(rocksdb::FlushReason::kIdleIntents);
-        options.wait = false;
-        WARN_NOT_OK(intents_db_->Flush(options), "Flush intents db failed");
-      }
+  // Frontiers without entries, e.g. of an intents removal that found nothing, need a flush too.
+  auto frontier_op_id = [this](storage::UpdateUserValueType type) -> std::optional<OpId> {
+    auto frontier = GetMutableMemTableFrontierFromDb(
+        intents_db_.get(), type, rocksdb::IncludeMemTableWithoutEntries::kTrue);
+    if (!frontier) {
+      return std::nullopt;
     }
+    return down_cast<const docdb::ConsensusFrontier&>(*frontier).op_id();
+  };
+  auto flush = [this](rocksdb::FlushReason reason) {
+    rocksdb::FlushOptions options(reason);
+    options.wait = false;
+    WARN_NOT_OK(intents_db_->Flush(options), "Flush intents db failed");
+  };
+
+  auto newest_op_id = frontier_op_id(storage::UpdateUserValueType::kLargest);
+  if (!newest_op_id) {
+    return;
   }
+  auto index_delta = lastest_log_entry_op_id.index - newest_op_id->index;
+  if (index_delta > FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush) {
+    LOG_WITH_PREFIX(INFO)
+        << "Force flushing intents DB since it was not flushed for " << index_delta
+        << " operations, while only " << FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush
+        << " is allowed";
+    flush(rocksdb::FlushReason::kIdleIntents);
+    return;
+  }
+
+  // Steady writes keep the newest op recent, so also bound the WAL retained for the oldest one.
+  auto max_log_size = FLAGS_intents_db_wal_size_mb_to_force_flush * 1_MB;
+  if (max_log_size == 0) {
+    return;
+  }
+  auto oldest_op_id = frontier_op_id(storage::UpdateUserValueType::kSmallest);
+  if (!oldest_op_id) {
+    return;
+  }
+  auto log_size = log_size_retained(oldest_op_id->index);
+  if (log_size <= max_log_size) {
+    return;
+  }
+  LOG_WITH_PREFIX(INFO)
+      << "Force flushing intents DB since the WAL retained for its oldest unflushed operation "
+      << *oldest_op_id << " is " << log_size << " bytes, while only " << max_log_size
+      << " is allowed";
+  flush(rocksdb::FlushReason::kLogRetention);
 }
 
 Status Tablet::MayAdvanceDeactivatedVectorIndexesFlushedOpId() {
@@ -5158,7 +5288,8 @@ Status Tablet::MayAdvanceDeactivatedVectorIndexesFlushedOpId() {
   // applied, so an index that took rows from an operation up to this OpId still has them
   // unflushed, or already in the manifest.
   auto regular_op_id = docdb::MaxPersistentOpIdForDb(
-      regular_db_.get(), /* invalid_if_no_new_data= */ false);
+      regular_db_.get(), /* invalid_if_no_new_data= */ false,
+      storage::IncludeMemTableWithoutEntries::kTrue);
   if (!regular_op_id.is_valid_not_empty()) {
     return Status::OK();
   }
@@ -5173,10 +5304,12 @@ Status Tablet::MayModifyIntentsDbFlushedOpId() {
     return Status::OK();
   }
 
-  OpId regular_op_id = docdb::MaxPersistentOpIdForDb(regular_db_.get(),
-                                                     /*invalid_if_no_new_data*/ false);
-  OpId intents_op_id = docdb::MaxPersistentOpIdForDb(intents_db_.get(),
-                                                     /*invalid_if_no_new_data*/ false);
+  OpId regular_op_id = docdb::MaxPersistentOpIdForDb(
+      regular_db_.get(), /*invalid_if_no_new_data*/ false,
+      storage::IncludeMemTableWithoutEntries::kTrue);
+  OpId intents_op_id = docdb::MaxPersistentOpIdForDb(
+      intents_db_.get(), /*invalid_if_no_new_data*/ false,
+      storage::IncludeMemTableWithoutEntries::kTrue);
 
   // Read the flag AFTER 'regular_op_id', never before. An external batch goes through these steps,
   // in this order:
@@ -5197,7 +5330,9 @@ Status Tablet::MayModifyIntentsDbFlushedOpId() {
     return Status::OK();
   }
 
-  auto intents_flush_ability = intents_db_->GetFlushAbility();
+  // Frontiers alone count: advancing the flushed op id past them would lose them on restart.
+  auto intents_flush_ability =
+      intents_db_->GetFlushAbility(rocksdb::IncludeMemTableWithoutEntries::kTrue);
   VLOG_WITH_PREFIX(4) << "regular_op_id: " << regular_op_id << ", intents_op_id: " << intents_op_id
                       << ", intents_flush_ability: " << intents_flush_ability;
 
@@ -5224,7 +5359,8 @@ Status Tablet::MayModifyIntentsDbFlushedOpId() {
         storage::FrontierKind::kFlushed, storage::FrontierKind::kInMemorySmallest};
     for (const auto& vector_index : *vector_indexes) {
       auto frontiers = vector_index->GetFrontiers(frontier_kinds);
-      if (vector_index->GetFlushAbility() == rocksdb::FlushAbility::kNoNewData) {
+      if (vector_index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue) ==
+              rocksdb::FlushAbility::kNoNewData) {
         continue;
       }
       // A clamped index has no term, so only the flushed OpId itself can bound the advance.
@@ -5259,9 +5395,7 @@ Status Tablet::MayModifyIntentsDbFlushedOpId() {
 
 bool Tablet::IsTransactionalRequest(bool is_ysql_request) const {
   // We consider all YSQL tables within the sys catalog transactional.
-  return txns_enabled_ && (
-      schema()->table_properties().is_transactional() ||
-          (is_sys_catalog_ && is_ysql_request));
+  return txns_enabled_ && (is_transactional_table_ || (is_sys_catalog_ && is_ysql_request));
 }
 
 Result<HybridTime> Tablet::MaxPersistentHybridTime() const {
@@ -5293,8 +5427,10 @@ Result<HybridTime> Tablet::OldestMutableMemtableWriteHybridTime() const {
   HybridTime result = HybridTime::kMax;
   for (auto* db : { regular_db_.get(), intents_db_.get() }) {
     if (db) {
-      auto mem_frontier =
-          GetMutableMemTableFrontierFromDb(db, storage::UpdateUserValueType::kSmallest);
+      // A memtable without entries holds no memory to free.
+      auto mem_frontier = GetMutableMemTableFrontierFromDb(
+          db, storage::UpdateUserValueType::kSmallest,
+          rocksdb::IncludeMemTableWithoutEntries::kFalse);
       if (mem_frontier) {
         const auto hybrid_time =
             static_cast<const docdb::ConsensusFrontier&>(*mem_frontier).hybrid_time();
@@ -5396,16 +5532,16 @@ Result<bool> Tablet::StillHasOrphanedPostSplitData() {
   return StillHasOrphanedPostSplitDataAbortable();
 }
 
+bool Tablet::HasUncompactedRocksDbParentData() const {
+  return key_bounds().IsInitialized() && !metadata()->rocksdb_parent_data_compacted();
+}
+
 bool Tablet::NeedPostSplitCompaction() {
   if (!key_bounds().IsInitialized()) {
     return false;
   }
 
-  if (!metadata()->rocksdb_parent_data_compacted()) {
-    return true;
-  }
-
-  return vector_indexes().PostSplitCompactionRequired();
+  return HasUncompactedRocksDbParentData() || vector_indexes().PostSplitCompactionRequired();
 }
 
 bool Tablet::StillHasOrphanedPostSplitDataAbortable() {
@@ -5420,7 +5556,7 @@ bool Tablet::StillHasOrphanedPostSplitDataAbortable() {
   }
 
   VLOG_WITH_PREFIX(1) << "Vector index parent data compaction is not required before split";
-  return !metadata()->rocksdb_parent_data_compacted();
+  return HasUncompactedRocksDbParentData();
 }
 
 bool Tablet::MayHaveOrphanedPostSplitData() {
@@ -5534,6 +5670,7 @@ Status Tablet::ForceRocksDBCompact(
     const rocksdb::CompactRangeOptions& intents_options) {
   auto scoped_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
   RETURN_NOT_OK(scoped_operation);
+  RETURN_NOT_OK(CheckCompactionsEnabled());
   if (regular_db_) {
     RETURN_NOT_OK(docdb::ForceRocksDBCompact(regular_db_.get(), regular_options));
   }
@@ -5615,12 +5752,21 @@ Result<ScopedRWOperation> Tablet::CheckTierTargetUsable(
 
 Status Tablet::SetTierMigrationTarget(const std::string& target_tier, uint32_t target_path_id) {
   auto scoped_operation = VERIFY_RESULT(CheckTierTargetUsable(target_tier, target_path_id));
-  std::lock_guard lock(tier_target_mutex_);
-  return SetTierMigrationTargetUnlocked(target_tier, target_path_id);
+  bool changed = false;
+  Status write_status;
+  {
+    std::lock_guard lock(tier_target_mutex_);
+    write_status = SetTierMigrationTargetUnlocked(target_tier, target_path_id, &changed);
+  }
+  if (changed) {
+    NotifyTierStateChanged();
+  }
+  return write_status;
 }
 
 Status Tablet::SetTierMigrationTargetUnlocked(
-    const std::string& target_tier, uint32_t target_path_id) {
+    const std::string& target_tier, uint32_t target_path_id, bool* changed) {
+  *changed = false;
   const bool same_target = IsPersistedTierTarget(target_tier, target_path_id);
   {
     std::lock_guard lock(tier_migration_mutex_);
@@ -5637,19 +5783,24 @@ Status Tablet::SetTierMigrationTargetUnlocked(
   if (!same_target) {
     RETURN_NOT_OK(metadata()->SetTargetTier(target_tier, target_path_id));
   }
-  RETURN_NOT_OK_PREPEND(
-      regular_db_->SetOptions({{"target_path_id", std::to_string(target_path_id)}}),
-      "Failed to set target_path_id on regular DB");
-
-  std::lock_guard lock(tier_migration_mutex_);
-  ReassertTierIntentUnlocked();
+  const auto db_status = FLAGS_TEST_fail_tier_target_db_update
+      ? STATUS(IOError, "Injected target_path_id update failure")
+      : regular_db_->SetOptions({{"target_path_id", std::to_string(target_path_id)}});
+  {
+    std::lock_guard lock(tier_migration_mutex_);
+    const bool state_changed = ReassertTierIntentUnlocked();
+    *changed = state_changed || !same_target;
+  }
+  RETURN_NOT_OK_PREPEND(db_status, "Failed to set target_path_id on regular DB");
   return Status::OK();
 }
 
-void Tablet::ReassertTierIntentUnlocked() {
+bool Tablet::ReassertTierIntentUnlocked() {
+  const bool changed = tier_migration_status_.state != TierMigrationStatus::State::kInProgress;
   tier_migration_status_.state = TierMigrationStatus::State::kInProgress;
   tier_migration_status_.consecutive_failed_passes = 0;
   tier_migration_status_.last_error = Status::OK();
+  return changed;
 }
 
 bool Tablet::IsPersistedTierTarget(
@@ -5673,6 +5824,16 @@ Status Tablet::CheckTierTargetStillPersisted(
 Result<TierReconcileResult> Tablet::RunTierMigrationPass(
     const TierReconcileOptions& options, ReconcilerPass reconciler_pass,
     const std::optional<TierTarget>& expected_target) {
+  auto result = DoRunTierMigrationPass(options, reconciler_pass, expected_target);
+  if (result.ok() && result->state_changed) {
+    NotifyTierStateChanged();
+  }
+  return result;
+}
+
+Result<TierReconcileResult> Tablet::DoRunTierMigrationPass(
+    const TierReconcileOptions& options, ReconcilerPass reconciler_pass,
+    const std::optional<TierTarget>& expected_target) {
   using State = TierMigrationStatus::State;
 
   auto scoped_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
@@ -5684,7 +5845,6 @@ Result<TierReconcileResult> Tablet::RunTierMigrationPass(
   TierReconcileResult result;
   uint32_t target_path_id = 0;
   std::string target_dir;
-  auto state_before = State::kNone;
   {
     // Held from reading the target to claiming the pass, so the pass is toward the persisted
     // target and AlterTabletTier cannot swap it for another until the pass ends. Not held across
@@ -5702,7 +5862,13 @@ Result<TierReconcileResult> Tablet::RunTierMigrationPass(
     target_path_id = metadata()->target_tier_path_id();
     target_dir = VERIFY_RESULT(LookupTierDir(target_path_id));
 
-    if (NeedPostSplitCompaction()) {
+    // A move writes the copy under a new file number, above
+    // post_split_compaction_file_number_upper_bound, so the post-split compaction, which only
+    // takes files below that bound, would skip it and its parent data would never be compacted
+    // away. Only RocksDB parent data holds the pass: a pending vector-index post-split compaction
+    // does not touch RocksDB file numbers, which is why this is narrower than
+    // NeedPostSplitCompaction().
+    if (HasUncompactedRocksDbParentData()) {
       result.awaiting_post_split_compaction = true;
       result.status = tier_migration_status();
       VLOG_WITH_PREFIX(1) << "Tier migration pass deferred until the post-split compaction has run";
@@ -5721,7 +5887,6 @@ Result<TierReconcileResult> Tablet::RunTierMigrationPass(
       return result;
     }
     status.migration_pass_in_flight = true;
-    state_before = status.state;
   }
 
   auto candidates = CollectTierMigrationCandidates(target_path_id);
@@ -5732,6 +5897,10 @@ Result<TierReconcileResult> Tablet::RunTierMigrationPass(
   {
     std::lock_guard lock(tier_migration_mutex_);
     auto& status = tier_migration_status_;
+    // state_changed is measured against the state the verdict replaces, not the one the pass
+    // started from: a same-target AlterTabletTier during the scan sets kInProgress and reports
+    // it, and the verdict that restores kDone has to be reported too.
+    const auto state_before = status.state;
     if (candidates.empty()) {
       status.migration_pass_in_flight = false;
       status.files_total = 0;
@@ -5819,15 +5988,27 @@ Result<TierMigrationStatus> Tablet::AlterTabletTier(
     const std::string& target_tier, uint32_t target_path_id) {
   auto scoped_operation = VERIFY_RESULT(CheckTierTargetUsable(target_tier, target_path_id));
 
+  bool changed = false;
+  std::optional<TierMigrationStatus> in_flight;
+  Status write_status;
   {
     std::lock_guard target_lock(tier_target_mutex_);
-    RETURN_NOT_OK(SetTierMigrationTargetUnlocked(target_tier, target_path_id));
-    std::lock_guard lock(tier_migration_mutex_);
-    if (tier_migration_status_.migration_pass_in_flight) {
-      // Only the same target gets past the write with a pass in flight: that pass already serves
-      // this request, re-asserted just now like any accepted one, so report it.
-      return tier_migration_status_;
+    write_status = SetTierMigrationTargetUnlocked(target_tier, target_path_id, &changed);
+    if (write_status.ok()) {
+      std::lock_guard lock(tier_migration_mutex_);
+      if (tier_migration_status_.migration_pass_in_flight) {
+        in_flight = tier_migration_status_;
+      }
     }
+  }
+  if (changed) {
+    NotifyTierStateChanged();
+  }
+  RETURN_NOT_OK(write_status);
+  if (in_flight) {
+    // Only the same target gets past the write with a pass in flight: that pass already serves
+    // this request, re-asserted just now like any accepted one, so report it.
+    return *in_flight;
   }
 
   // Lets a test slip another target in after the write, before the pass starts.
@@ -5961,6 +6142,12 @@ void Tablet::WakeTierMigrationReconciler() {
   }
 }
 
+void Tablet::NotifyTierStateChanged() {
+  if (tier_migration_hooks_ && tier_migration_hooks_->tier_state_changed) {
+    tier_migration_hooks_->tier_state_changed(tablet_id());
+  }
+}
+
 Result<TabletTierInfo> Tablet::GetTierInfo() const {
   // Keeps regular_db_ alive for the GetLiveFilesMetaData scan below: a concurrent tablet
   // shutdown/delete waits for this to be released before destroying the DB.
@@ -5986,12 +6173,14 @@ Result<TabletTierInfo> Tablet::GetTierInfo() const {
     info.tier_paths.push_back(stats);
   }
 
-  // Home tier (path_id 0) is where the first flush will land absent any migration, so an empty
-  // tablet (no live SSTs yet, e.g. still bootstrapping or just created and never flushed) is
-  // trivially "on" its home tier rather than "none". Overwritten below once there is at
-  // least one live SST to derive current_tier from directly.
+  // An empty tablet (no live SSTs yet: still bootstrapping, or never flushed) is trivially "on"
+  // the tier its next flush lands on rather than "none": the target's disk when a target is set,
+  // the home disk (path_id 0) otherwise. This agrees with the reconciler, which declares such a
+  // tablet converged. Overwritten below once there is at least one live SST to derive
+  // current_tier from directly.
+  const uint32_t next_flush_path_id = info.target_tier.empty() ? 0 : info.target_tier_path_id;
   for (const auto& stats : info.tier_paths) {
-    if (stats.is_home) {
+    if (stats.path_id == next_flush_path_id) {
       info.current_tier = stats.tier;
       break;
     }
@@ -6028,11 +6217,28 @@ Result<TabletTierInfo> Tablet::GetTierInfo() const {
   if (tiers_seen.size() == 1) {
     info.current_tier = *tiers_seen.begin();
   } else if (tiers_seen.size() > 1) {
-    // Straddling more than one tier (e.g. mid-migration): neither the home-tier default set
+    // Straddling more than one tier (e.g. mid-migration): neither the next-flush default set
     // above nor a single derived tier is accurate, so leave it unset rather than pick one.
     info.current_tier.clear();
   }
   return info;
+}
+
+Result<std::string> Tablet::CurrentStorageTier() const {
+  auto scoped_read_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
+  RETURN_NOT_OK(scoped_read_operation);
+  const auto target_path_id = metadata()->target_tier_path_id();
+  if (!metadata()->target_storage_tier().empty() && regular_db_ &&
+      CollectTierMigrationCandidates(target_path_id).empty()) {
+    // Every live SST is under the target's disk, or there is none yet: GetTierInfo would derive
+    // that disk's tier, after building a LiveFileMetaData per SST under the DB mutex.
+    for (const auto& tier_path : metadata()->tier_paths()) {
+      if (tier_path.path_id == target_path_id) {
+        return tier_path.tier;
+      }
+    }
+  }
+  return VERIFY_RESULT(GetTierInfo()).current_tier;
 }
 
 std::string Tablet::TEST_DocDBDumpStr(
@@ -6264,7 +6470,7 @@ Result<TransactionOperationContext> Tablet::DoCreateTransactionOperationContext(
 
   if (transaction_id.has_value()) {
     txn_id = &transaction_id.value();
-  } else if (metadata_->schema()->table_properties().is_transactional() || is_ysql_catalog_table) {
+  } else if (is_transactional_table_ || is_ysql_catalog_table) {
     // deadbeef-dead-beef-dead-beef00000075
     static const TransactionId kArbitraryTxnIdForNonTxnReads(
         17275436393656397278ULL, 8430738506459819486ULL);
@@ -6440,6 +6646,29 @@ Result<int64_t> Tablet::CountIntents() {
   }
   RETURN_NOT_OK(intent_iter->status());
   return num_intents;
+}
+
+Result<bool> Tablet::HasExternalIntents() const {
+  // Set before the first external intents write, never reset, and inherited by split children.
+  if (!metadata_->IsUnderXClusterReplication()) {
+    return false;
+  }
+
+  auto pending_op = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
+  RETURN_NOT_OK(pending_op);
+
+  if (!intents_db_) {
+    return false;
+  }
+  static constexpr char kPrefix = dockv::KeyEntryTypeAsChar::kExternalTransactionId;
+  static constexpr char kUpperBound = kPrefix + 1;
+  Slice upper_bound(&kUpperBound, 1);
+  auto iter = docdb::CreateRocksDBIterator(
+      intents_db_.get(), &docdb::KeyBounds::kNoBounds, docdb::BloomFilterOptions::Inactive(),
+      rocksdb::kDefaultQueryId, /* file_filter= */ nullptr, &upper_bound,
+      rocksdb::CacheRestartBlockKeys::kFalse);
+  iter.Seek(Slice(&kPrefix, 1));
+  return iter.CheckedValid();
 }
 
 Status Tablet::ReadIntents(std::vector<std::string>* intents) {
@@ -6848,6 +7077,121 @@ void Tablet::TriggerPostSplitCompactionIfNeeded() {
   }
 }
 
+std::vector<std::string> Tablet::HybridTimeFilteredFiles() {
+  std::vector<std::string> result;
+  for (const auto& file : regular_db_->GetLiveFilesMetaData()) {
+    if (file.largest.user_frontier &&
+        down_cast<const docdb::ConsensusFrontier&>(*file.largest.user_frontier).HasFilter()) {
+      result.push_back(file.Name());
+    }
+  }
+  return result;
+}
+
+bool Tablet::HybridTimeFilterCompactionAllowed() {
+  // A compaction would merge the files kept apart for TTL file expiration, like the other
+  // non-admin full compactions it is skipped for (see IsEligibleForFullCompaction).
+  return FLAGS_compact_hybrid_time_filtered_files && !HasActiveTTLFileExpiration();
+}
+
+bool Tablet::NeedHybridTimeFilterCompaction() {
+  if (!HybridTimeFilterCompactionAllowed()) {
+    return false;
+  }
+  auto scoped_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
+  return scoped_operation.ok() && regular_db_ && !HybridTimeFilteredFiles().empty();
+}
+
+Status Tablet::CompactHybridTimeFilteredFiles() {
+  if (!HybridTimeFilterCompactionAllowed()) {
+    return Status::OK();
+  }
+  if (FLAGS_TEST_sleep_before_hybrid_time_filter_compaction_ms) {
+    SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_sleep_before_hybrid_time_filter_compaction_ms));
+  }
+  auto scoped_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
+  RETURN_NOT_OK(scoped_operation);
+  if (!regular_db_) {
+    return Status::OK();
+  }
+  auto files = HybridTimeFilteredFiles();
+  if (files.empty()) {
+    return Status::OK();
+  }
+  // CompactFiles fails with Aborted while a background compaction holds one of the files. The
+  // listener triggers this compaction again when a compaction completes, so the flag is set before
+  // the attempt, to cover a background compaction that completes before CompactFiles returns.
+  hybrid_time_filter_compaction_retry_ = true;
+  // RocksDB adds the files between the filtered ones, so the compaction takes one contiguous run of
+  // files: usually the files written after the restore time, while the older files stay hard
+  // linked with the snapshot or the clone source.
+  rocksdb::CompactionOptions options;
+  options.compression = regular_db_->GetOptions().compression;
+  auto status = regular_db_->CompactFiles(
+      options, files, /* output_level= */ 0, static_cast<int>(metadata()->target_tier_path_id()));
+  if (status.IsAborted()) {
+    LOG_WITH_PREFIX(INFO) << "Compaction of hybrid time filtered files postponed until a running "
+                          << "compaction completes: " << status;
+    return Status::OK();
+  }
+  hybrid_time_filter_compaction_retry_ = false;
+  return status;
+}
+
+void Tablet::TriggerHybridTimeFilterCompactionIfNeeded() {
+  // Until a compaction drops the filtered out entries, a lookup of a key with a filtered out
+  // version steps over them to the next visible entry, which in a file written after the restore
+  // time is the end of the file. So e.g. an UPDATE of every row, or a vector index search, which
+  // looks up every candidate, slows down with the square of the filtered out rows. The vector
+  // indexes keep the rolled back vectors until their own compactions, but checking one costs a
+  // single lookup then.
+  if (!NeedHybridTimeFilterCompaction() || !full_compaction_pool_ || state_ != State::kOpen) {
+    return;
+  }
+
+  std::lock_guard lock(full_compaction_token_mutex_);
+  if (HasActiveFullCompactionUnlocked()) {
+    // That compaction can leave filtered files, e.g. compact only the vector indexes, or compact
+    // the regular DB before a restore applied, so it submits this compaction when it finishes.
+    hybrid_time_filter_compaction_pending_ = true;
+    return;
+  }
+  SubmitHybridTimeFilterCompactionUnlocked();
+}
+
+void Tablet::SubmitHybridTimeFilterCompactionUnlocked() {
+  if (!full_compaction_task_pool_token_) {
+    full_compaction_task_pool_token_ =
+        full_compaction_pool_->NewToken(ThreadPool::ExecutionMode::SERIAL);
+  }
+  auto token = std::make_shared<ActiveCompactionToken>(num_active_full_compactions_);
+  auto status = full_compaction_task_pool_token_->SubmitFunc([this, token]() mutable {
+    WARN_WITH_PREFIX_NOT_OK(
+        CompactHybridTimeFilteredFiles(), "Compaction of hybrid time filtered files failed");
+    FinishFullCompaction(std::move(token));
+  });
+  if (!status.ok()) {
+    LOG_WITH_PREFIX(WARNING) << "Failed to submit compaction of hybrid time filtered files: "
+                             << status;
+  }
+}
+
+void Tablet::FinishFullCompaction(std::shared_ptr<ActiveCompactionToken> token) {
+  // CompleteShutdown holds the mutex while it waits for the full compaction tasks to finish, so a
+  // task must not block on it. StartShutdown sets the flag before.
+  std::unique_lock lock(full_compaction_token_mutex_, std::defer_lock);
+  while (!lock.try_lock()) {
+    if (IsShutdownRequested()) {
+      return;
+    }
+    std::this_thread::yield();
+  }
+  token.reset();
+  if (std::exchange(hybrid_time_filter_compaction_pending_, false) && !IsShutdownRequested()) {
+    SubmitHybridTimeFilterCompactionUnlocked();
+  }
+}
+
 Status Tablet::TriggerManualCompactionIfNeeded(
     rocksdb::CompactionReason compaction_reason,
     IncludeVectorIndexes include_vector_indexes) {
@@ -6855,6 +7199,7 @@ Status Tablet::TriggerManualCompactionIfNeeded(
   if (!full_compaction_pool_ || state_ != State::kOpen) {
     return STATUS(ServiceUnavailable, "Full compaction thread pool unavailable.");
   }
+  RETURN_NOT_OK(CheckCompactionsEnabled());
 
   std::lock_guard lock(full_compaction_token_mutex_);
   if (HasActiveFullCompactionUnlocked()) {
@@ -6893,8 +7238,9 @@ Status Tablet::TriggerManualCompactionIfNeeded(
   };
 
   auto token = std::make_shared<ActiveCompactionToken>(num_active_full_compactions_);
-  RETURN_NOT_OK(full_compaction_task_pool_token_->SubmitFunc([this, token, options] {
+  RETURN_NOT_OK(full_compaction_task_pool_token_->SubmitFunc([this, token, options]() mutable {
     WARN_NOT_OK(TriggerManualCompactionSync(options), "Trigger manual compaction failed");
+    FinishFullCompaction(std::move(token));
   }));
 
   if (compaction_reason == rocksdb::CompactionReason::kPostSplitCompaction) {
@@ -6908,6 +7254,7 @@ Status Tablet::TriggerAdminFullCompactionIfNeeded(const ManualCompactionOptions&
   if (!admin_triggered_compaction_pool_ || state_ != State::kOpen) {
     return STATUS(ServiceUnavailable, "Admin triggered compaction thread pool unavailable.");
   }
+  RETURN_NOT_OK(CheckCompactionsEnabled());
 
   std::lock_guard lock(full_compaction_token_mutex_);
   if (!admin_full_compaction_task_pool_token_) {
@@ -6916,8 +7263,9 @@ Status Tablet::TriggerAdminFullCompactionIfNeeded(const ManualCompactionOptions&
   }
 
   auto token = std::make_shared<ActiveCompactionToken>(num_active_full_compactions_);
-  return admin_full_compaction_task_pool_token_->SubmitFunc([this, token, options]() {
+  return admin_full_compaction_task_pool_token_->SubmitFunc([this, token, options]() mutable {
     WARN_NOT_OK(TriggerManualCompactionSyncUnsafe(options), "Trigger admin compaction failed");
+    FinishFullCompaction(std::move(token));
   });
 }
 
@@ -6988,8 +7336,31 @@ bool Tablet::HasActiveTTLFileExpiration() {
             dockv::ValueControlFields::kMaxTtl;
 }
 
+Status Tablet::WaitCompactionsEnabled(CoarseTimePoint deadline) const {
+  if (compactions_enabled_) {
+    return Status::OK();
+  }
+  TEST_SYNC_POINT("Tablet::WaitCompactionsEnabled");
+  return Wait(
+      [this]() -> Result<bool> {
+        if (compactions_enabled_) {
+          return true;
+        }
+        SCHECK(!IsShutdownRequested(), ShutdownInProgress, "Tablet is shutting down");
+        SCHECK(!tablet_context_->Failed(), IllegalState, "Tablet peer failed");
+        return false;
+      },
+      deadline, Format("$0Compactions enabled", LogPrefix()));
+}
+
+Status Tablet::CheckCompactionsEnabled() const {
+  SCHECK(compactions_enabled_, ServiceUnavailable, "Compactions are not enabled yet");
+  return Status::OK();
+}
+
 bool Tablet::IsEligibleForFullCompaction() {
-  return !HasActiveFullCompaction()
+  return compactions_enabled_
+      && !HasActiveFullCompaction()
       && !HasActiveTTLFileExpiration()
       && GetCurrentVersionNumSSTFiles() != 0;
 }
@@ -7213,7 +7584,8 @@ docdb::CompactionHybridTimeConstraints Tablet::CompactionHybridTimeConstraints(
       continue;
     }
     auto& smallest = down_cast<docdb::ConsensusFrontier&>(*file->smallest.user_frontier);
-    // Hybrid time is defined by Raft hybrid time and commit hybrid time of all records.
+    // See ConsensusFrontier for the record times that the frontiers cover. Files flushed before
+    // #39904 and files compacted from them can also have older backfill records.
     result.input_min = std::min(result.input_min, smallest.hybrid_time());
     auto& largest = down_cast<docdb::ConsensusFrontier&>(*file->largest.user_frontier);
     result.input_max = std::max(result.input_max, largest.hybrid_time());
@@ -7934,6 +8306,12 @@ Status Tablet::GetTabletKeyRanges(
 }
 
 docdb::HistoryCutoff Tablet::AllowedHistoryCutoff() {
+  // MVCC operations this replica has not applied yet are above its safe time, and some read the
+  // history at their hybrid time, e.g. a vector index backfill (ChangeMetadataRequestPB::use_mvcc).
+  // Read before the caps below: an operation applied before this read already registered what they
+  // check, e.g. its vector index, and one applied after it is above this safe time.
+  // SafeTimeForFollower returns at once for min_allowed kMin.
+  auto safe_time = mvcc_.SafeTimeForFollower(HybridTime::kMin, CoarseTimePoint::max());
   docdb::HistoryCutoff result = {
     .cotables_cutoff_ht = HybridTime::kInvalid,
     .primary_cutoff_ht = HybridTime::kMax,
@@ -7943,6 +8321,16 @@ docdb::HistoryCutoff Tablet::AllowedHistoryCutoff() {
   }
   result.primary_cutoff_ht.MakeAtMost(snapshots_->AllowedHistoryCutoff());
   result.primary_cutoff_ht.MakeAtMost(vector_indexes_->AllowedHistoryCutoff());
+  if (!safe_time.ok()) {
+    YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 10)
+        << "Failed to get safe time, not moving history cutoff: " << safe_time.status();
+  }
+  auto safe_time_cap = safe_time.ok() ? *safe_time : HybridTime::kMin;
+  result.primary_cutoff_ht.MakeAtMost(safe_time_cap);
+  // An invalid cotables cutoff means that the tablet has none, and MakeAtMost would set one.
+  if (result.cotables_cutoff_ht) {
+    result.cotables_cutoff_ht.MakeAtMost(safe_time_cap);
+  }
   return result;
 }
 
@@ -7992,46 +8380,6 @@ Status Tablet::GetSafeTimeReadOperationData(
 }
 
 // ------------------------------------------------------------------------------------------------
-
-Result<ScopedReadOperation> ScopedReadOperation::Create(
-    AbstractTablet* tablet,
-    RequireLease require_lease,
-    ReadHybridTime read_time) {
-  if (!read_time) {
-    read_time = ReadHybridTime::SingleTime(VERIFY_RESULT(tablet->SafeTime(require_lease)));
-  }
-  auto* retention_policy = tablet->RetentionPolicy();
-  if (retention_policy) {
-    RETURN_NOT_OK(retention_policy->RegisterReaderTimestamp(read_time.read));
-  }
-  return ScopedReadOperation(tablet, read_time);
-}
-
-ScopedReadOperation::ScopedReadOperation(
-    AbstractTablet* tablet, const ReadHybridTime& read_time)
-    : tablet_(tablet), read_time_(read_time) {
-}
-
-ScopedReadOperation::~ScopedReadOperation() {
-  Reset();
-}
-
-void ScopedReadOperation::operator=(ScopedReadOperation&& rhs) {
-  Reset();
-  tablet_ = rhs.tablet_;
-  read_time_ = rhs.read_time_;
-  rhs.tablet_ = nullptr;
-}
-
-void ScopedReadOperation::Reset() {
-  if (tablet_) {
-    auto* retention_policy = tablet_->RetentionPolicy();
-    if (retention_policy) {
-      retention_policy->UnregisterReaderTimestamp(read_time_.read);
-    }
-    tablet_ = nullptr;
-  }
-}
 
 Result<google::protobuf::RepeatedPtrField<tablet::FilePB>> ListFiles(const std::string& dir) {
   std::vector<std::string> files;

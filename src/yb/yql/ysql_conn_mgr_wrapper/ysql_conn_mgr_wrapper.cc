@@ -95,12 +95,12 @@ DEFINE_RUNTIME_CONN_MGR_FLAG(string, log_settings, "",
     "in this string will be enabled. Omitted settings will remain disabled. 'log_config' is "
     "accepted for backward compatibility but has no effect, as config logging is always on.");
 
-DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_auth_msg_timeout, 15000,
-    "Maximum time (in milliseconds) to wait for each startup & auth message from client. "
-    "If the client does not send a startup or auth packet/response within this timeout, the "
-    "connection is closed. Note that this is a per-message timeout, not a total timeout for the "
-    "entire auth process. This timeout applies individually to the TLS handshake, startup packet, "
-    "and each auth packet received from the client.");
+DEFINE_RUNTIME_CONN_MGR_FLAG(uint32, auth_msg_timeout, 60000,
+    "Maximum time (in milliseconds) a client has to log in, counted from when Connection "
+    "Manager accepts its connection. The TLS handshake, startup packet and authentication "
+    "messages must all arrive within it, or the connection is closed. Like PostgreSQL's "
+    "authentication_timeout. A runtime change also applies to logins in progress, from their "
+    "next read on; a read already waiting keeps the old timeout.");
 
 DEFINE_NON_RUNTIME_uint64(ysql_conn_mgr_log_max_size, 0,
     "Max ysql connection manager log size(in bytes) after which the log file gets rolled over");
@@ -223,7 +223,8 @@ DEFINE_NON_RUNTIME_CONN_MGR_FLAG(bool, pool_attach_check, true,
     "When enabled, before attaching a pooled backend connection to a client, Ysql Connection "
     "Manager checks whether the backend has closed its socket (for example after "
     "pg_terminate_backend() or a backend crash). Such a connection is discarded and another "
-    "backend is used, instead of failing the client's query with a broken connection error.");
+    "backend is used, instead of failing the client's query with a broken connection error. "
+    "Also applies to the control connections used for logins.");
 
 DEFINE_NON_RUNTIME_CONN_MGR_FLAG(bool, full_tls_handshake, true,
     "When true, Ysql Connection Manager builds its server SSL_CTX via PostgreSQL's "
@@ -241,6 +242,17 @@ DEFINE_NON_RUNTIME_CONN_MGR_FLAG(bool, cert_auth, true,
     "such rules see a client that presented none. Requires ysql_conn_mgr_full_tls_handshake, "
     "which is what makes the connection manager verify the client certificate the same way "
     "PostgreSQL would.");
+
+DEFINE_RUNTIME_CONN_MGR_FLAG(int32, max_client_cert_size, 4096,
+    "Largest client certificate, as the size in bytes of its binary (DER) encoding, that Ysql "
+    "Connection Manager forwards to Postgres when ysql_conn_mgr_cert_auth is enabled. The "
+    "certificate travels base64 encoded, about 4/3 of this size, inside the startup packet, "
+    "which shares Postgres' 10000 byte limit with the user, database and the client's own "
+    "startup parameters. A larger certificate is not forwarded: Postgres then sees a client "
+    "that presented none, and the connection manager log states the certificate size. Values "
+    "above about 7000 have no further effect: a certificate that large cannot fit in the "
+    "10000 byte limit once encoded, and the login is rejected with 'startup packet too "
+    "large'. Only applies to connections made after the change.");
 
 DEFINE_test_flag(uint32, ysql_conn_mgr_shutdown_delay_ms, 0,
     "Time (in ms) that Ysql Connection Manager waits during SIGINT/SIGTERM shutdown before the "
@@ -286,6 +298,8 @@ DEFINE_validator(ysql_conn_mgr_log_settings, &ValidateLogSettings);
 
 DEFINE_validator(ysql_conn_mgr_cert_auth,
     FLAG_REQUIRES_FLAG_VALIDATOR(ysql_conn_mgr_full_tls_handshake));
+
+DEFINE_validator(ysql_conn_mgr_max_client_cert_size, FLAG_GE_VALUE_VALIDATOR(0));
 
 namespace yb {
 namespace ysql_conn_mgr_wrapper {

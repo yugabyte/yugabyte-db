@@ -17,6 +17,7 @@
 
 #include "yb/docdb/deadline_info.h"
 
+#include "yb/integration-tests/cluster_verifier.h"
 #include "yb/integration-tests/external_mini_cluster.h"
 #include "yb/integration-tests/external_mini_cluster_validator.h"
 #include "yb/integration-tests/mini_cluster_utils.h"
@@ -32,12 +33,15 @@
 #include "yb/tablet/transaction_participant.h"
 #include "yb/tablet/write_query.h"
 
+#include "yb/tserver/tserver.messages.h"
+
 #include "yb/util/atomic.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/logging.h"
 #include "yb/util/random_util.h"
 #include "yb/util/status_log.h"
 #include "yb/util/stopwatch.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
 #include "yb/util/test_util.h"
 #include "yb/util/tsan_util.h"
@@ -121,6 +125,46 @@ TEST_F(CqlIndexTest, EmptyIndex) {
   CHECK_EQ(perm, IndexPermissions::INDEX_PERM_READ_WRITE_AND_DELETE);
   auto index = ASSERT_RESULT(client_->GetYBTableInfo(index_table_name));
   ASSERT_FALSE(index.schema.table_properties().retain_delete_markers());
+}
+
+// Backfill writes to the index must propagate the clock, so that their Raft hybrid times are not
+// below the hybrid times of the records they write.
+TEST_F(CqlIndexTest, YB_DEBUG_ONLY_TEST(BackfillPropagatesClock)) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_disable_index_backfill) = false;
+  constexpr int kNumRows = 20;
+  auto session = ASSERT_RESULT(EstablishSession(driver_.get()));
+  ASSERT_OK(session.ExecuteQuery(
+      "CREATE TABLE t (key INT PRIMARY KEY, value INT) WITH transactions = { 'enabled' : true }"));
+  for (int i = 0; i != kNumRows; ++i) {
+    ASSERT_OK(session.ExecuteQueryFormat("INSERT INTO t (key, value) VALUES ($0, $0)", i));
+  }
+
+  std::atomic<size_t> num_backfill_writes{0};
+  std::atomic<size_t> num_bad_writes{0};
+  SyncPointScope sync_point;
+  sync_point->SetCallBack("TabletServiceImpl::PerformWrite", [&](void* arg) {
+    const auto& req = *static_cast<tserver::WriteRequestMsg*>(arg);
+    if (!req.has_external_hybrid_time()) {
+      return;
+    }
+    ++num_backfill_writes;
+    if (req.propagated_hybrid_time() < req.external_hybrid_time()) {
+      ++num_bad_writes;
+      LOG(WARNING) << "Clock is not propagated: " << req.ShortDebugString();
+    }
+  });
+  sync_point->EnableProcessing();
+
+  ASSERT_OK(session.ExecuteQuery("CREATE INDEX idx ON t (value)"));
+  const client::YBTableName table_name(YQL_DATABASE_CQL, "test", "t");
+  const client::YBTableName index_table_name(YQL_DATABASE_CQL, "test", "idx");
+  ASSERT_EQ(
+      ASSERT_RESULT(client_->WaitUntilIndexPermissionsAtLeast(
+          table_name, index_table_name, IndexPermissions::INDEX_PERM_READ_WRITE_AND_DELETE)),
+      IndexPermissions::INDEX_PERM_READ_WRITE_AND_DELETE);
+
+  ASSERT_GT(num_backfill_writes.load(), 0);
+  ASSERT_EQ(num_bad_writes.load(), 0);
 }
 
 TEST_F(CqlIndexTest, EmptyIndexRecovery) {
@@ -404,6 +448,13 @@ TEST_F_EX(CqlIndexTest, ConcurrentIndexUpdate, CqlIndexSmallWorkersTest) {
   thread_holder.Stop();
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_txn_get_status_delay_ms) = 0;
+
+  // ysck Checksum RPCs block an rpc worker while resolving intents via a local
+  // GetTransactionStatus queued on the same pool, so they must not take all 4 rpc workers.
+  ClusterVerifier verifier(cluster_.get());
+  verifier.SetScanConcurrency(1);
+  ASSERT_NO_FATALS(verifier.CheckCluster());
+  DontVerifyClusterBeforeNextTearDown();
 }
 
 int64_t GetFailedBatchLockNum(MiniCluster* cluster)  {
@@ -668,6 +719,63 @@ TEST_F(CqlIndexTest, ConcurrentInsert2Columns) {
 
 TEST_F(CqlIndexTest, ConcurrentUpdate2Columns) {
   TestConcurrentModify2Columns("UPDATE t SET $0 = ? WHERE key = ?");
+}
+
+// A delete that gives the hash key but no range key removes every row of the partition in one
+// write operation, which has to produce one index delete per row for each index. Primary-key-only
+// indexes are maintained by the tablet server too in this case, so one of them is checked as well.
+TEST_F(CqlIndexTest, RangeDeleteWithIndex) {
+  constexpr auto kNumRows = 16;
+  constexpr auto kNamespace = "test";
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_allow_index_table_read_write) = true;
+
+  auto session = ASSERT_RESULT(EstablishSession(driver_.get()));
+  ASSERT_OK(session.ExecuteQuery(
+      "CREATE TABLE t (h INT, r INT, value INT, PRIMARY KEY ((h), r)) WITH "
+      "transactions = { 'enabled' : true }"));
+  const std::vector<std::string> indexes = {"value_idx", "pk_only_idx"};
+  ASSERT_OK(session.ExecuteQuery("CREATE INDEX value_idx ON t (value)"));
+  ASSERT_OK(session.ExecuteQuery("CREATE INDEX pk_only_idx ON t (r)"));
+  for (const auto& index : indexes) {
+    ASSERT_OK(client_->WaitUntilIndexPermissionsAtLeast(
+        client::YBTableName(YQL_DATABASE_CQL, kNamespace, "t"),
+        client::YBTableName(YQL_DATABASE_CQL, kNamespace, index),
+        IndexPermissions::INDEX_PERM_READ_WRITE_AND_DELETE));
+  }
+
+  // A second partition that must be left alone.
+  for (int h = 1; h <= 2; ++h) {
+    for (int r = 1; r <= kNumRows; ++r) {
+      ASSERT_OK(session.ExecuteQuery(
+          Format("INSERT INTO t (h, r, value) VALUES ($0, $1, $2)", h, r, h * 100 + r)));
+    }
+  }
+  for (const auto& index : indexes) {
+    ASSERT_EQ(
+        ASSERT_RESULT(session.FetchValue<int64_t>(Format("SELECT COUNT(*) FROM $0", index))),
+        2 * kNumRows);
+  }
+
+  ASSERT_OK(session.ExecuteQuery("DELETE FROM t WHERE h = 1"));
+
+  // Exactly the rows of the other partition must remain, in the table and in both indexes.
+  auto fetch_rows = [&session](const std::string& query) -> Result<std::vector<std::string>> {
+    auto rows = StringSplit(VERIFY_RESULT(session.ExecuteAndRenderToString(query)), ';');
+    std::sort(rows.begin(), rows.end());
+    return rows;
+  };
+  // An index table lists the columns it stores in the order of the indexed table.
+  std::vector<std::string> table_rows, pk_only_idx_rows;
+  for (int r = 1; r <= kNumRows; ++r) {
+    table_rows.push_back(Format("2,$0,$1", r, 200 + r));
+    pk_only_idx_rows.push_back(Format("2,$0", r));
+  }
+  std::sort(table_rows.begin(), table_rows.end());
+  std::sort(pk_only_idx_rows.begin(), pk_only_idx_rows.end());
+  ASSERT_EQ(ASSERT_RESULT(fetch_rows("SELECT h, r, value FROM t")), table_rows);
+  ASSERT_EQ(ASSERT_RESULT(fetch_rows("SELECT * FROM value_idx")), table_rows);
+  ASSERT_EQ(ASSERT_RESULT(fetch_rows("SELECT * FROM pk_only_idx")), pk_only_idx_rows);
 }
 
 TEST_F(CqlIndexTest, SlowIndexResponse) {

@@ -407,3 +407,86 @@ CREATE OR REPLACE FUNCTION f_34485_b() RETURNS int LANGUAGE plpgsql AS $$ BEGIN 
 SELECT f_34485_b();
 ROLLBACK;
 SELECT f_34485_b();
+
+-- Rolling back a subtransaction that created a temp table removes the table
+-- and its file.  Temp DDL that writes no tuples assigns no PG xid, so this
+-- must not depend on one.
+-- ROLLBACK TO a savepoint
+BEGIN;
+SAVEPOINT a;
+CREATE TEMP TABLE sp_t (k int);
+SELECT pg_relation_filepath('sp_t') AS sp_path \gset
+SELECT (pg_stat_file(:'sp_path', true)).size IS NOT NULL AS file_exists;
+ROLLBACK TO a;
+COMMIT;
+SELECT to_regclass('pg_temp.sp_t') IS NULL AS table_gone,
+       (pg_stat_file(:'sp_path', true)).size IS NULL AS file_removed;
+
+-- PL/pgSQL exception block
+DO $$
+BEGIN
+  CREATE TEMP TABLE exc_t (k int);
+  INSERT INTO exc_t VALUES (1);
+  RAISE EXCEPTION 'boom';
+EXCEPTION WHEN others THEN
+  NULL;
+END $$;
+SELECT to_regclass('pg_temp.exc_t') IS NULL AS table_gone;
+CREATE TEMP TABLE exc_t (k int);
+INSERT INTO exc_t VALUES (2);
+SELECT * FROM exc_t;
+DROP TABLE exc_t;
+
+-- #39406: ROLLBACK TO SAVEPOINT over a DDL that alters the DocDB table outside
+-- ALTER TABLE's own path (a rename, SET SCHEMA, creating a partition next to
+-- a default partition, or a column dropped with its type) must invalidate the
+-- table cache entry. The FOR ALL TABLES publication, created in this session,
+-- makes it process a relcache-wide invalidation, after which it no longer
+-- drops a table cache entry when it processes that table's relcache
+-- invalidation.
+CREATE TABLE t_39406 (k int PRIMARY KEY, a int);
+CREATE SCHEMA s_39406;
+CREATE TYPE ty_39406 AS (x int);
+CREATE TABLE td_39406 (k int PRIMARY KEY, c ty_39406, v int);
+CREATE TABLE tp_39406 (k int, v int) PARTITION BY RANGE (k);
+CREATE TABLE tp_39406_def PARTITION OF tp_39406 DEFAULT;
+CREATE PUBLICATION pub_39406 FOR ALL TABLES;
+BEGIN;
+SAVEPOINT s1;
+ALTER TABLE t_39406 RENAME COLUMN a TO a2;
+INSERT INTO t_39406 VALUES (1, 1);
+ROLLBACK TO SAVEPOINT s1;
+INSERT INTO t_39406 VALUES (2, 2);
+COMMIT;
+BEGIN;
+SAVEPOINT s1;
+ALTER TABLE t_39406 RENAME TO t2_39406;
+INSERT INTO t2_39406 VALUES (3, 3);
+ROLLBACK TO SAVEPOINT s1;
+UPDATE t_39406 SET a = 20 WHERE k = 2;
+COMMIT;
+BEGIN;
+SAVEPOINT s1;
+ALTER TABLE t_39406 SET SCHEMA s_39406;
+INSERT INTO s_39406.t_39406 VALUES (4, 4);
+ROLLBACK TO SAVEPOINT s1;
+INSERT INTO t_39406 VALUES (5, 5);
+COMMIT;
+SELECT * FROM t_39406 ORDER BY k;
+BEGIN;
+SAVEPOINT s1;
+CREATE TABLE tp_39406_1 PARTITION OF tp_39406 FOR VALUES FROM (0) TO (10);
+INSERT INTO tp_39406 VALUES (100, 1);
+ROLLBACK TO SAVEPOINT s1;
+INSERT INTO tp_39406 VALUES (5, 1);
+COMMIT;
+SELECT tableoid::regclass, * FROM tp_39406 ORDER BY k;
+BEGIN;
+SAVEPOINT s1;
+DROP TYPE ty_39406 CASCADE;
+INSERT INTO td_39406 VALUES (1, 1);
+ROLLBACK TO SAVEPOINT s1;
+INSERT INTO td_39406 VALUES (2, ROW(2), 2);
+COMMIT;
+SELECT * FROM td_39406 ORDER BY k;
+DROP PUBLICATION pub_39406;

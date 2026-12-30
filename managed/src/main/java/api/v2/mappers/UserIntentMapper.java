@@ -63,10 +63,12 @@ import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
 import com.yugabyte.yw.models.helpers.exporters.query.QueryLogConfig;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import org.mapstruct.InheritInverseConfiguration;
@@ -331,8 +333,7 @@ public interface UserIntentMapper {
             clusterPerProviderSpecToProviderSpecification(providerSpec);
         Provider provider = Provider.getOrBadRequest(providerSpec.getProvider());
         providerSpecification.setProviderType(provider.getCloudCode());
-        fillProviderSpecificationFromSpecs(
-            providerSpec.getNodesSpecs(), providerSpec.getNetworkingSpec(), providerSpecification);
+        fillProviderSpecificationFromSpecs(providerSpec.getNodesSpecs(), providerSpecification);
         userIntent.providerSpecifications.add(providerSpecification);
       }
     }
@@ -375,17 +376,50 @@ public interface UserIntentMapper {
           providerSpecification = clusterPerProviderSpecToProviderSpecification(providerSpec);
           Provider provider = Provider.getOrBadRequest(providerSpec.getProvider());
           providerSpecification.setProviderType(provider.getCloudCode());
-          fillProviderSpecificationFromSpecs(
-              providerSpec.getNodesSpecs(),
-              providerSpec.getNetworkingSpec(),
-              providerSpecification);
+          fillProviderSpecificationFromSpecs(providerSpec.getNodesSpecs(), providerSpecification);
           userIntent.providerSpecifications.add(providerSpecification);
         } else {
           applyClusterPerProviderSpecToProviderSpecification(providerSpec, providerSpecification);
         }
       }
     }
+    removeProviderSpecifications(clusterEditSpec, userIntent);
     return userIntent;
+  }
+
+  default void removeProviderSpecifications(
+      ClusterEditSpec clusterEditSpec, UserIntent userIntent) {
+    List<UUID> toRemove = clusterEditSpec.getRemoveProviderSpecs();
+    if (toRemove == null || toRemove.isEmpty()) {
+      return;
+    }
+    if (!userIntent.isMulticloudSupport()) {
+      throw new PlatformServiceException(
+          Http.Status.BAD_REQUEST,
+          "remove_provider_specs applies only to clusters with provider specs");
+    }
+    Set<UUID> edited = new HashSet<>();
+    if (clusterEditSpec.getProviderSpecs() != null) {
+      clusterEditSpec.getProviderSpecs().forEach(spec -> edited.add(spec.getProvider()));
+    }
+    for (UUID providerUUID : toRemove) {
+      if (providerUUID == null) {
+        throw new PlatformServiceException(
+            Http.Status.BAD_REQUEST, "Null provider in remove_provider_specs");
+      }
+      if (edited.contains(providerUUID)) {
+        throw new PlatformServiceException(
+            Http.Status.BAD_REQUEST,
+            "Provider " + providerUUID + " is both in provider_specs and remove_provider_specs");
+      }
+      // A provider without a spec is skipped: the edit handler rejects unknown providers before
+      // mapping, and may map the same edit spec onto the same intent twice.
+      userIntent.providerSpecifications.removeIf(p -> providerUUID.equals(p.getProviderUUID()));
+    }
+    if (userIntent.providerSpecifications.isEmpty()) {
+      throw new PlatformServiceException(
+          Http.Status.BAD_REQUEST, "Cannot remove every provider spec of a cluster");
+    }
   }
 
   default UserIntent toV1UserIntentFromUniverseResizeNodesCluster(
@@ -612,13 +646,25 @@ public interface UserIntentMapper {
     if (clusterNodeSpec == null) {
       return userIntent;
     }
-    userIntent.instanceType = clusterNodeSpec.getInstanceType();
-    userIntent.deviceInfo = storageSpecToDeviceInfo(clusterNodeSpec.getStorageSpec());
-    userIntent.setCgroupSize(clusterNodeSpec.getCgroupSize());
-    userIntent.masterK8SNodeResourceSpec =
-        toV1K8SNodeResourceSpec(clusterNodeSpec.getK8sMasterResourceSpec());
-    userIntent.tserverK8SNodeResourceSpec =
-        toV1K8SNodeResourceSpec(clusterNodeSpec.getK8sTserverResourceSpec());
+    // An omitted instance type, storage spec, cgroup size or k8s resource spec keeps the stored
+    // one, so a partial node_spec edit doesn't reset it.
+    if (clusterNodeSpec.getInstanceType() != null) {
+      userIntent.instanceType = clusterNodeSpec.getInstanceType();
+    }
+    if (clusterNodeSpec.getStorageSpec() != null) {
+      userIntent.deviceInfo = storageSpecToDeviceInfo(clusterNodeSpec.getStorageSpec());
+    }
+    if (clusterNodeSpec.getCgroupSize() != null) {
+      userIntent.setCgroupSize(clusterNodeSpec.getCgroupSize());
+    }
+    if (clusterNodeSpec.getK8sMasterResourceSpec() != null) {
+      userIntent.masterK8SNodeResourceSpec =
+          toV1K8SNodeResourceSpec(clusterNodeSpec.getK8sMasterResourceSpec());
+    }
+    if (clusterNodeSpec.getK8sTserverResourceSpec() != null) {
+      userIntent.tserverK8SNodeResourceSpec =
+          toV1K8SNodeResourceSpec(clusterNodeSpec.getK8sTserverResourceSpec());
+    }
 
     // fill user intent overrides
     if (clusterNodeSpec.getMaster() != null
@@ -956,17 +1002,6 @@ public interface UserIntentMapper {
     return userIntent;
   }
 
-  // Used by ClusterMapper.deepCopyInheritableClusterEditSpec when inheriting
-  // primary ClusterSpec networking into ClusterEditSpec.
-  default ClusterNetworkingEditSpec toClusterNetworkingEditSpec(ClusterNetworkingSpec source) {
-    if (source == null) {
-      return null;
-    }
-    ClusterNetworkingEditSpec editSpec = new ClusterNetworkingEditSpec();
-    editSpec.setEnableExposingService(source.getEnableExposingService());
-    return editSpec;
-  }
-
   default UserIntent fillUserIntentFromUpdateProxyConfigSpec(
       UpdateProxyConfigSpec updateProxyConfigSpec, UserIntent userIntent) {
     if (updateProxyConfigSpec == null) {
@@ -1130,33 +1165,25 @@ public interface UserIntentMapper {
   @Mapping(target = "imageBundleUUID", source = "imageBundleUuid")
   @Mapping(target = "nodesSpecs", ignore = true)
   @Mapping(target = "providerType", ignore = true)
-  @Mapping(target = "enableLoadBalancer", ignore = true)
-  @Mapping(target = "exposingServiceState", ignore = true)
   UniverseDefinitionTaskParams.ProviderSpecification clusterPerProviderSpecToProviderSpecification(
       ClusterPerProviderSpec clusterPerProviderSpec);
 
   @InheritInverseConfiguration(name = "clusterPerProviderSpecToProviderSpecification")
   @Mapping(target = "nodesSpecs", source = "nodesSpecs")
-  @Mapping(target = "networkingSpec", source = ".")
+  @Mapping(target = "networkingSpec", ignore = true)
   ClusterPerProviderSpec providerSpecificationToClusterPerProviderSpec(
       UniverseDefinitionTaskParams.ProviderSpecification providerSpec);
 
   default void fillProviderSpecificationFromSpecs(
       ProviderRootNodesSpec nodesSpecs,
-      ClusterNetworkingSpec clusterNetworkingSpec,
       UniverseDefinitionTaskParams.ProviderSpecification providerSpecification) {
     if (nodesSpecs != null) {
       providerSpecification.setNodesSpecs(providerRootNodesSpecToRootNodesSpec(nodesSpecs));
-    }
-    if (clusterNetworkingSpec != null) {
-      if (clusterNetworkingSpec.getEnableLb() != null) {
-        providerSpecification.setEnableLoadBalancer(clusterNetworkingSpec.getEnableLb());
-      }
-      if (clusterNetworkingSpec.getEnableExposingService() != null) {
-        providerSpecification.setExposingServiceState(
-            UniverseDefinitionTaskParams.ExposingServiceState.valueOf(
-                clusterNetworkingSpec.getEnableExposingService().name()));
-      }
+    } else if (providerSpecification.getNodesSpecs() == null) {
+      // A provider can be added before it is placed. Its node settings are required only once it is
+      // placed (see Cluster.validate for create and UniverseCRUDHandler.checkTaskParamsForUpdate
+      // for edit), but the intent's getters expect the root to exist.
+      providerSpecification.setNodesSpecs(new HierarchicalNodesSpec.RootNodesSpec());
     }
   }
 
@@ -1180,8 +1207,6 @@ public interface UserIntentMapper {
     }
     applyProviderRootNodesSpecToProviderSpecification(
         providerSpec.getNodesSpecs(), providerSpecification);
-    fillProviderSpecificationFromSpecs(
-        null, providerSpec.getNetworkingSpec(), providerSpecification);
   }
 
   default void applyProviderRootNodesSpecToProviderSpecification(
@@ -1323,11 +1348,6 @@ public interface UserIntentMapper {
         .map(this::providerSpecificationToClusterPerProviderSpec)
         .collect(Collectors.toList());
   }
-
-  @Mapping(target = "enableLb", source = "enableLoadBalancer")
-  @Mapping(target = "enableExposingService", source = "exposingServiceState")
-  ClusterNetworkingSpec providerSpecificationToClusterNetworkingSpec(
-      UniverseDefinitionTaskParams.ProviderSpecification providerSpec);
 
   default void applyResizeProviderRootNodesSpecToProviderSpecification(
       ResizeProviderRootNodesSpec nodesSpec,

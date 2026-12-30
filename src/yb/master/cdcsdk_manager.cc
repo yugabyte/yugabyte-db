@@ -19,6 +19,7 @@
 #include "yb/master/catalog_manager.h"
 
 #include "yb/util/flags/flag_tags.h"
+#include "yb/util/status_log.h"
 
 DEFINE_test_flag(bool, cdcsdk_skip_processing_dynamic_table_addition, false,
     "Skip finding unprocessed tables for cdcsdk streams");
@@ -114,6 +115,19 @@ void CdcsdkManager::RunBgTasks(const LeaderEpoch& epoch) {
                                      "ineligible tables from cdc_state table: "
                                   << s.ToString();
     }
+  }
+
+  // Roll back publication DDLs that will not commit. A record is ABORTED only once its RPC has
+  // stopped adding tables, so the rollback cannot interleave with them.
+  Status s = catalog_manager_.CleanUpAbortedPublicationDdlStates(epoch);
+  if (!s.ok()) {
+    YB_LOG_EVERY_N(WARNING, 10) << "Failed to roll back aborted publication DDLs: " << s.ToString();
+  }
+
+  s = catalog_manager_.CleanUpPublicationDroppedTables(epoch);
+  if (!s.ok()) {
+    YB_LOG_EVERY_N(WARNING, 10) << "Failed to clean up tables dropped from publications: "
+                                << s.ToString();
   }
 }
 

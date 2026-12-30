@@ -13,7 +13,13 @@
 
 package org.yb.ysqlconnmgr;
 
+import com.yugabyte.util.PSQLException;
+import java.io.EOFException;
+import java.net.SocketException;
 import java.sql.Connection;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
@@ -21,6 +27,8 @@ import org.yb.minicluster.MiniYBClusterBuilder;
 import org.yb.util.RequiresLinux;
 import org.yb.pgsql.ConnectionBuilder;
 import org.yb.pgsql.ConnectionEndpoint;
+import org.yb.ysqlconnmgr.PgWireProtocol.PgMessage;
+import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.fail;
 
@@ -106,9 +114,11 @@ public class TestCorrectErrorMessage extends BaseYsqlConnMgr {
                               .withDatabase("wrong_db")
                               .connect()) {
       fail("Did not expected to login with a wrong db");
-    } catch (Exception e) {
-      // Match error message
-      assertTrue("Wrong error message", e.getMessage().contains(WRONG_DB_ERR_STRING));
+    } catch (PSQLException e) {
+      // The whole message, so an internal error that merely mentions the database fails.
+      assertEquals("Wrong error message",
+                   WRONG_DB_ERR_STRING, e.getServerErrorMessage().getMessage());
+      assertEquals("Wrong SQLSTATE", "3D000" /* undefined_database */, e.getSQLState());
     }
 
     checkBrokenControlConnection();
@@ -129,6 +139,32 @@ public class TestCorrectErrorMessage extends BaseYsqlConnMgr {
       assertTrue("Got wrong error message: " + e.getMessage(),
                  e.getMessage().contains("role \"" + user + "\" does not exist"));
     }
+
+    checkBrokenControlConnection();
+  }
+
+  // In auth backend mode, the error Postgres rejects a login with used to be followed by a generic
+  // "failed to connect to remote server". Drivers stop at the first error, so this reads the raw
+  // protocol.
+  @Test
+  public void testSingleErrorInAuthBackendMode() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(),
+        Collections.singletonMap("ysql_conn_mgr_use_auth_backend", "true"));
+
+    List<ErrorResponse> errors = new ArrayList<>();
+    try (WireConn conn = rawConnBuilder().open()) {
+      conn.sendRaw(PgWireProtocol.buildStartupMessage("wrong_user", "yugabyte", null));
+      for (;;) {
+        PgMessage msg = conn.readMessage();
+        if (msg.type == PgWireProtocol.BE_ERROR_RESPONSE) {
+          errors.add(ErrorResponse.parse(msg.body));
+        }
+      }
+    } catch (EOFException | SocketException expected) {
+    }
+    assertEquals("Expected exactly one error, got " + errors, 1, errors.size());
+    assertTrue("Got wrong error message: " + errors,
+               errors.get(0).message().contains(WRONG_USER_ERR_STRING));
 
     checkBrokenControlConnection();
   }

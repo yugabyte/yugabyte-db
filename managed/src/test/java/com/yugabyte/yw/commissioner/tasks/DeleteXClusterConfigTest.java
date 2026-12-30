@@ -20,6 +20,8 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
@@ -38,6 +40,7 @@ import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.XClusterConfig;
+import com.yugabyte.yw.models.XClusterConfig.ConfigType;
 import com.yugabyte.yw.models.XClusterConfig.XClusterConfigStatusType;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.ArrayList;
@@ -48,6 +51,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import org.apache.commons.lang3.tuple.ImmutablePair;
 import org.junit.Before;
 import org.junit.Test;
@@ -59,6 +63,7 @@ import org.yb.cdc.CdcConsumer;
 import org.yb.client.DeleteUniverseReplicationResponse;
 import org.yb.client.GetMasterClusterConfigResponse;
 import org.yb.client.PromoteAutoFlagsResponse;
+import org.yb.client.XClusterDeleteOutboundReplicationGroupResponse;
 import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
 import org.yb.master.MasterClusterOuterClass;
@@ -392,5 +397,74 @@ public class DeleteXClusterConfigTest extends CommissionerBaseTest {
     assertFalse("update failed", targetUniverse.getUniverseDetails().updateSucceeded);
 
     xClusterConfig.delete();
+  }
+
+  @Test
+  public void testDeleteDbScopedWithDestroyedSourceUniverse() throws Exception {
+    // Destroying the source universe leaves the config in DeletedUniverse with a null source.
+    XClusterConfig xClusterConfig =
+        XClusterConfig.create(configName, sourceUniverseUUID, targetUniverseUUID, ConfigType.Db);
+    // The create method does not set the Db type.
+    xClusterConfig.setType(ConfigType.Db);
+    xClusterConfig.setStatus(XClusterConfigStatusType.DeletedUniverse);
+    xClusterConfig.setSourceUniverseUUID(null);
+    xClusterConfig.update();
+
+    when(mockClient.deleteUniverseReplication(
+            xClusterConfig.getReplicationGroupName(), true /* ignoreErrors */))
+        .thenReturn(new DeleteUniverseReplicationResponse(0, "", null, null));
+
+    TaskInfo taskInfo = submitTask(xClusterConfig);
+    assertNotNull(taskInfo);
+    assertEquals(getTaskErrors(taskInfo), Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .anyMatch(subtask -> subtask.getTaskType() == TaskType.DeleteReplicationOnSource));
+
+    // There is no source universe to delete the outbound replication group from.
+    verify(mockYBClient, never()).getClientWithConfig(any());
+    assertFalse(XClusterConfig.maybeGet(xClusterConfig.getUuid()).isPresent());
+
+    targetUniverse = Universe.getOrBadRequest(targetUniverseUUID);
+    assertFalse("universe unlocked", targetUniverse.universeIsLocked());
+    assertTrue("update successful", targetUniverse.getUniverseDetails().updateSucceeded);
+  }
+
+  @Test
+  public void testDeleteDbScopedWithDestroyedTargetUniverse() throws Exception {
+    XClusterConfig xClusterConfig =
+        XClusterConfig.create(configName, sourceUniverseUUID, targetUniverseUUID, ConfigType.Db);
+    // The create method does not set the Db type.
+    xClusterConfig.setType(ConfigType.Db);
+    xClusterConfig.setStatus(XClusterConfigStatusType.DeletedUniverse);
+    xClusterConfig.setTargetUniverseUUID(null);
+    xClusterConfig.update();
+
+    when(mockYBClient.getClientWithConfig(any())).thenReturn(mockClient);
+    when(mockClient.xClusterDeleteOutboundReplicationGroup(
+            xClusterConfig.getReplicationGroupName()))
+        .thenReturn(new XClusterDeleteOutboundReplicationGroupResponse(0, "", null));
+
+    TaskInfo taskInfo = submitTask(xClusterConfig);
+    assertNotNull(taskInfo);
+    assertEquals(getTaskErrors(taskInfo), Success, taskInfo.getTaskState());
+
+    // The outbound replication group is still deleted on the source universe, without the
+    // master addresses of the destroyed target universe.
+    verify(mockClient)
+        .xClusterDeleteOutboundReplicationGroup(xClusterConfig.getReplicationGroupName());
+    verify(mockClient, never()).xClusterDeleteOutboundReplicationGroup(anyString(), any());
+    assertFalse(XClusterConfig.maybeGet(xClusterConfig.getUuid()).isPresent());
+
+    sourceUniverse = Universe.getOrBadRequest(sourceUniverseUUID);
+    assertFalse("universe unlocked", sourceUniverse.universeIsLocked());
+    assertTrue("update successful", sourceUniverse.getUniverseDetails().updateSucceeded);
+  }
+
+  private static String getTaskErrors(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .filter(subtask -> subtask.getTaskState() != Success)
+        .map(subtask -> subtask.getTaskType() + ": " + subtask.getErrorMessage())
+        .collect(Collectors.joining("; "));
   }
 }

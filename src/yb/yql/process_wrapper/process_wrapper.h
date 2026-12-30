@@ -16,7 +16,6 @@
 
 #include "yb/util/status.h"
 #include "yb/util/subprocess.h"
-#include "yb/util/timestamp.h"
 #include "yb/util/thread.h"
 
 namespace yb {
@@ -129,13 +128,9 @@ class ProcessSupervisor {
   // Current state of the process.
   YbSubProcessState state_ GUARDED_BY(mtx_) = YbSubProcessState::kNotStarted;
 
-  // The time at which the process was last started successfully
-  Timestamp last_process_start_time_ GUARDED_BY(mtx_);
-
-  // The time at which the last restart request was made for this process.
-  // This is used to ensure if the last restart request was successful by comparing
-  // it with last_process_start_time_
-  Timestamp last_restart_request_time_ GUARDED_BY(mtx_);
+  // True once the process has started after the latest restart request (or at all, if there has
+  // been none). Each restart request clears it.
+  bool started_after_last_restart_request_ GUARDED_BY(mtx_) = false;
 
   scoped_refptr<Thread> supervisor_thread_;
 

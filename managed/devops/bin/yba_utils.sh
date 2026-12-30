@@ -103,7 +103,7 @@ create_application_logs_bundle() {
 
   if [ -z "$application_logs_regex" ]
   then
-    application_logs_regex='application-log-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.gz)?'
+    application_logs_regex='application-log-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?(\.gz)?'
   fi
   if [ -z "$application_logs_sdf" ]
   then
@@ -178,6 +178,12 @@ def parse_end_bound(raw: str) -> dt.datetime:
 def truncate_to_day(value: dt.datetime) -> dt.datetime:
     return value.replace(hour=0, minute=0, second=0, microsecond=0)
 
+def to_host_local(value: dt.datetime, raw: str) -> dt.datetime:
+    # A trailing Z marks a UTC instant; file names carry host-local dates, as v1 reads them.
+    if raw.strip().endswith("Z"):
+        return value.replace(tzinfo=dt.timezone.utc).astimezone().replace(tzinfo=None)
+    return value
+
 def java_simple_date_format_to_strptime(pattern: str) -> str:
     # Minimal mapping for application log SDF patterns used by YBA.
     mapping = {
@@ -210,41 +216,54 @@ def java_simple_date_format_to_strptime(pattern: str) -> str:
             i += 1
     return "".join(result)
 
-start_date = truncate_to_day(parse_bound(start_raw))
-end_date = parse_end_bound(end_raw)
-# UTC, because --start_date and --end_date are UTC instants: YBA formats them with
-# UNIVERSE_LOGS_INSTANT_FORMAT, which is withZone(ZoneOffset.UTC). Reading the local clock here
-# compared two different clocks, and on a host east of UTC local midnight arrives first -- so
-# between local midnight and UTC midnight this marker landed past end_date and application.log,
-# the live log an operator most wants, was silently left out of the bundle. tzinfo is dropped so
-# the value stays naive like the parsed bounds it is compared against.
-today = truncate_to_day(dt.datetime.now(dt.timezone.utc).replace(tzinfo=None))
+# Selection matches v1's ApplicationLogsComponent; every value below is in the host's local time.
+start_date = truncate_to_day(to_host_local(parse_bound(start_raw), start_raw))
+end_date = to_host_local(parse_end_bound(end_raw), end_raw)
+today = truncate_to_day(dt.datetime.now())
 
 def is_between(check: dt.datetime, start: dt.datetime, end: dt.datetime) -> bool:
     return start <= check <= end
 
 selected = []
-if (log_dir / "application.log").is_file() and is_between(today, start_date, end_date):
+# application.log holds everything since the last rollover, so it belongs whenever the window
+# reaches today.
+if (log_dir / "application.log").is_file() and end_date >= today:
     selected.append(log_dir / "application.log")
 
 compiled = re.compile(regex_pattern)
 strptime_pattern = java_simple_date_format_to_strptime(sdf_pattern)
+rollover_index = re.compile(r"\.(\d+)(\.gz)?$")
 
-for entry in sorted(log_dir.iterdir()):
-    if not entry.is_file():
-        continue
-    name = entry.name
-    if name == "application.log":
-        continue
-    if not compiled.fullmatch(name):
-        continue
+def parse_file_date(name: str):
     stem = name[:-3] if name.endswith(".gz") else name
-    try:
-        file_date = dt.datetime.strptime(stem, strptime_pattern)
-    except ValueError:
+    # Archives carry logback's %i rollover index (application-log-2026-08-20.0.gz).
+    for candidate in (stem, re.sub(r"\.\d+$", "", stem)):
+        try:
+            return dt.datetime.strptime(candidate, strptime_pattern)
+        except ValueError:
+            continue
+    return None
+
+rolled = []
+for entry in log_dir.iterdir():
+    name = entry.name
+    if not entry.is_file() or name == "application.log" or not compiled.fullmatch(name):
         continue
+    file_date = parse_file_date(name)
+    if file_date is None:
+        continue
+    index = rollover_index.search(name)
+    rolled.append((file_date, int(index.group(1)) if index else -1, entry))
+
+# Newest first: every archive dated in the window, then the newest archive before it as a margin
+# against skew between the requested dates and the dates in the file names.
+rolled.sort(key=lambda item: (item[0], item[1]), reverse=True)
+for file_date, _, entry in rolled:
     if is_between(file_date, start_date, end_date):
         selected.append(entry)
+    elif file_date < start_date:
+        selected.append(entry)
+        break
 
 with output_path.open("w", encoding="utf-8") as handle:
     for path in selected:

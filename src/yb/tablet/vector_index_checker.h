@@ -23,8 +23,9 @@
 namespace yb::tablet {
 
 // Checks that the vector index agrees with the indexed table and the reverse mapping: every row
-// with a vector has its vector in the index and a live reverse mapping entry, and every live
-// reverse mapping entry points to a row which references its vector. Invisible vectors, see
+// with a vector has a live reverse mapping entry and, when the vector is eligible (see
+// DocVectorIndex::IsEligibleVector), its vector in the index, and every live reverse mapping entry
+// points to a row which references its vector. Invisible vectors, see
 // VectorIndexCheckResultPB::num_invisible_vectors, are not inconsistencies. Works on any replica.
 // Flushes the vector index first. Reports at most max_inconsistencies entries, a default when it
 // is 0.

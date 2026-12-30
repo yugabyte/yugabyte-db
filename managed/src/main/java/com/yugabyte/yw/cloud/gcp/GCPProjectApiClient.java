@@ -55,8 +55,14 @@ import com.google.api.services.compute.model.Reservation;
 import com.google.api.services.compute.model.ReservationAggregatedList;
 import com.google.api.services.compute.model.ReservationList;
 import com.google.api.services.compute.model.ReservationsScopedList;
+import com.google.api.services.compute.model.RouteList;
+import com.google.api.services.compute.model.Router;
+import com.google.api.services.compute.model.RouterAggregatedList;
+import com.google.api.services.compute.model.RoutersScopedList;
+import com.google.api.services.compute.model.Subnetwork;
 import com.google.api.services.compute.model.SubnetworkList;
 import com.google.api.services.compute.model.TCPHealthCheck;
+import com.google.auth.http.HttpCredentialsAdapter;
 import com.google.auth.oauth2.ComputeEngineCredentials;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.cloud.kms.v1.CryptoKey;
@@ -420,6 +426,25 @@ public class GCPProjectApiClient {
           BAD_REQUEST, "Failed to fetch health check for name: " + healthCheckName);
     }
     return healthCheck;
+  }
+
+  /**
+   * Compute client with the identity of the YBA host: the service account of its VM. For lookups in
+   * a request, so each HTTP call has 20-second connect and read timeouts.
+   */
+  public static Compute buildHostComputeClient() {
+    HttpCredentialsAdapter credentials =
+        new HttpCredentialsAdapter(ComputeEngineCredentials.create());
+    HttpRequestInitializer initializer =
+        request -> {
+          credentials.initialize(request);
+          request.setConnectTimeout(20_000);
+          request.setReadTimeout(20_000);
+        };
+    return new Compute.Builder(
+            new NetHttpTransport(), GsonFactory.getDefaultInstance(), initializer)
+        .setApplicationName("")
+        .build();
   }
 
   public Compute buildComputeClient(GCPCloudInfo cloudInfo)
@@ -979,6 +1004,52 @@ public class GCPProjectApiClient {
       errorMsg = "Error in retrieving subnets [check logs for more info]";
       throw new PlatformServiceException(BAD_REQUEST, errorMsg);
     }
+  }
+
+  /** The subnet, for its CIDR. Throws the SDK's exception, such as a 404 for a missing subnet. */
+  public Subnetwork getSubnetwork(String vpcProject, String regionCode, String subnet)
+      throws IOException {
+    return compute.subnetworks().get(vpcProject, regionCode, subnet).execute();
+  }
+
+  /** The VPC network, for its peerings. Throws the SDK's exception. */
+  public Network getNetwork(String vpcProject, String vpcNetwork) throws IOException {
+    return compute.networks().get(vpcProject, vpcNetwork).execute();
+  }
+
+  /** The routes of the project that match {@code filter}, all pages. Throws the SDK's exception. */
+  public List<com.google.api.services.compute.model.Route> getRoutes(
+      String filter, String vpcProject) throws IOException {
+    List<com.google.api.services.compute.model.Route> routes = new ArrayList<>();
+    Compute.Routes.List request = compute.routes().list(vpcProject).setFilter(filter);
+    RouteList response;
+    do {
+      response = request.execute();
+      if (response.getItems() != null) {
+        routes.addAll(response.getItems());
+      }
+      request.setPageToken(response.getNextPageToken());
+    } while (response.getNextPageToken() != null);
+    return routes;
+  }
+
+  /** The Cloud Routers of the project in every region, all pages. Throws the SDK's exception. */
+  public List<Router> getRouters(String vpcProject) throws IOException {
+    List<Router> routers = new ArrayList<>();
+    Compute.Routers.AggregatedList request = compute.routers().aggregatedList(vpcProject);
+    RouterAggregatedList response;
+    do {
+      response = request.execute();
+      if (response.getItems() != null) {
+        for (RoutersScopedList scoped : response.getItems().values()) {
+          if (scoped.getRouters() != null) {
+            routers.addAll(scoped.getRouters());
+          }
+        }
+      }
+      request.setPageToken(response.getNextPageToken());
+    } while (response.getNextPageToken() != null);
+    return routers;
   }
 
   public List<Firewall> getFirewallRules(String filter, String vpcProject) {

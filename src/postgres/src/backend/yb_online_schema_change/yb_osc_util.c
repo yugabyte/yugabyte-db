@@ -50,7 +50,7 @@ YbOscQuoteQualifiedRelName(Relation rel)
 List *
 YbOscGetPrimaryKeyAttnums(Relation rel)
 {
-	Oid			pkeyIndexOid = RelationGetPrimaryKeyIndex(rel);
+	Oid			pkeyIndexOid = RelationGetPrimaryKeyIndex(rel, false /* deferrable_ok */ );
 
 	if (!OidIsValid(pkeyIndexOid))
 		ereport(ERROR,
@@ -401,8 +401,7 @@ UniqueIndexAllowed(Relation rel, List *attnums)
  * each unique index there is and spelling out the indexes that would fix it.
  * dstNeeded is from SourceKeyOnTarget, and onTarget says whether it succeeded.
  */
-static void
-pg_attribute_noreturn()
+pg_noreturn static void
 NoKeyWitness(Relation srcRel, Relation dstRel, List *dstPk, List *dstNeeded,
 			 bool onTarget, List *reasons)
 {
@@ -534,7 +533,7 @@ YbOscGetKeyWitnessAttnums(Relation srcRel, Relation dstRel)
 	 * ybrowid that the target cannot reproduce.
 	 */
 	srcPk = YbOscGetPrimaryKeyAttnums(srcRel);
-	srcPkIdx = RelationGetPrimaryKeyIndex(srcRel);
+	srcPkIdx = RelationGetPrimaryKeyIndex(srcRel, false /* deferrable_ok */ );
 
 	candidates = list_make1_oid(srcPkIdx);
 	foreach(lc, RelationGetIndexList(srcRel))

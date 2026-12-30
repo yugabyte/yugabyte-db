@@ -15,8 +15,6 @@ CREATE EXTENSION "uuid-ossp";
 
 CREATE EXTENSION hypopg;
 
-CREATE EXTENSION pg_stat_monitor;
-
 CREATE EXTENSION pgaudit;
 
 

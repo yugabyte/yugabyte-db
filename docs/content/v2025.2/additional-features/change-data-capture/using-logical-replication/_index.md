@@ -12,10 +12,11 @@ menu:
     identifier: explore-change-data-capture-logical-replication
     parent: explore-change-data-capture
     weight: 240
-type: indexpage
+showRightNav: true
 rightNav:
   hideH3: true
   hideH4: true
+type: indexpage
 ---
 
 ## Overview
@@ -98,7 +99,6 @@ Because LSNs aren't comparable across replication slots, avoid re-using Kafka to
   - `pg_wal_lsn_diff`
   - `IDENTIFY SYSTEM`
   - `txid_current`
-  - `pg_stat_replication`
 
   Additionally, the functions responsible for pulling changes instead of the server streaming it are unsupported as well. They are described in [Replication Functions](https://www.postgresql.org/docs/15/functions-admin.html#FUNCTIONS-REPLICATION) in the PostgreSQL documentation.
 
@@ -122,7 +122,7 @@ Because LSNs aren't comparable across replication slots, avoid re-using Kafka to
 
 - Support for enabling CDC on Read Replicas is tracked in issue {{<issue 11116>}}.
 
-- A replication slot should be consumed by at most one consumer at a time. However, there is currently no locking mechanism to enforce this. As a result, you should ensure that multiple consumers do not consume from a slot simultaneously. Tracked in issue {{<issue 20755>}}.
+- A replication slot should be consumed by at most one consumer at a time. However, there is currently no locking mechanism to enforce this. As a result, you should ensure that multiple consumers do not consume from a slot simultaneously. To see which consumer is attached, query [pg_stat_replication](./monitor/#pg-stat-replication) on each node. Tracked in issue {{<issue 20755>}}.
 
 - If a row is updated or deleted in the same transaction in which it was inserted, CDC cannot retrieve the before-image values for the UPDATE / DELETE event unless the YB-TServer flag [cdc_enable_intra_transactional_before_image](../../../reference/configuration/yb-tserver/#cdc-enable-intra-transactional-before-image) is enabled (v2025.2.4.0+). With that flag enabled, CDC returns the row state immediately before each intra-transactional operation. If the replica identity is not CHANGE and a before image still cannot be found, CDC throws an error while processing the event.
 
@@ -130,7 +130,7 @@ Because LSNs aren't comparable across replication slots, avoid re-using Kafka to
 
 - Currently, to use [replication origins](./advanced-topic/#replication-origins), you must create the replication origin before you start streaming changes from a replication slot. Tracked in issue {{<issue 30068>}}.
 
-- Adding an expired or not-of-interest (unqualified) table to a publication being polled causes streaming errors. To have CDC proceed by skipping unqualified tables, set the the [cdc_skip_unqualified_tables_for_polling](../../../reference/configuration/yb-tserver/#cdc-skip-unqualified-tables-for-polling) YB-TServer flag to `true`.
+- Adding an expired or not-of-interest (unqualified) table to a publication being polled causes streaming errors. To have CDC proceed by skipping unqualified tables, set the [cdc_skip_unqualified_tables_for_polling](../../../reference/configuration/yb-tserver/#cdc-skip-unqualified-tables-for-polling) YB-TServer flag to `true`.
 
     When the flag is set to `true`, the virtual WAL skips unqualified tables and keeps streaming the qualified ones. A skipped table is not polled again, so its changes are never streamed by this slot.
 

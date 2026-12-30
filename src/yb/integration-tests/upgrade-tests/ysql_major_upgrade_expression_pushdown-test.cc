@@ -45,8 +45,8 @@ static constexpr auto kExplainArgs = "(ANALYZE, COSTS OFF, TIMING OFF)";
 
 /*
  * Behaviour Enum
- * This is used by the Expression class, to provide a behavior for PG11 nodes and a separate
- * behavior for PG15 nodes. Meanings:
+ * This is used by the Expression class, to provide a behavior for old-version nodes and a
+ * separate behavior for new-version nodes. Meanings:
  * - kPushable: The expression is pushable, but not in mixed mode.
  * - kNotPushable: The expression is not pushable.
  * - kMMPushable: The expression is pushable in mixed mode and before / after upgrade.
@@ -55,12 +55,12 @@ static constexpr auto kExplainArgs = "(ANALYZE, COSTS OFF, TIMING OFF)";
  * - kOutOfRangeError: The expression fails because of a bad cast, e.g. smallint out of range
  * - kBadCastError: The expression fails because the two types are incompatible
  *
- * For example, setting pg11_behaviour_ to kPushable and pg15_behaviour_ to kMMPushable means that
+ * For example, setting old_behaviour_ to kPushable and new_behaviour_ to kMMPushable means that
  * the expression is:
- * - pushable in PG11
- * - not pushable in mixed mode on PG11 backends
- * - pushable in mixed mode on PG15 backends
- * - pushable in PG15
+ * - pushable in the old version
+ * - not pushable in mixed mode on old-version backends
+ * - pushable in mixed mode on new-version backends
+ * - pushable in the new version
  */
 YB_DEFINE_ENUM(Behaviour, (kNotPushable)(kPushable)(kMMPushable)
                           (kOperatorError)(kFunctionError)(kOutOfRangeError)(kBadCastError));
@@ -128,30 +128,31 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
   }
 
   /*
-   * Expression is a class designed to hold a condition and its expected behaviour in PG11 and PG15.
-   * There's an optional parameter match_regex that can be used to match the filter in the explain
-   * plan, for cases where the filter is difficult to get to exactly match the expression. If
-   * match_regex is unspecified, the filter in the explain plan must exactly match the expression.
+   * Expression is a class designed to hold a condition and its expected behaviour in the old and
+   * the new version. There's an optional parameter match_regex that can be used to match the filter
+   * in the explain plan, for cases where the filter is difficult to get to exactly match the
+   * expression. If match_regex is unspecified, the filter in the explain plan must exactly match
+   * the expression.
    */
   class Expression {
    public:
-    Expression(std::string expr, Behaviour pg11, Behaviour pg15,
+    Expression(std::string expr, Behaviour old_behaviour, Behaviour new_behaviour,
                std::optional<std::string> match_regex = std::nullopt)
     : expr_(std::move(expr)), match_regex_(match_regex),
-      pg11_behaviour_(pg11), pg15_behaviour_(pg15) {}
+      old_behaviour_(old_behaviour), new_behaviour_(new_behaviour) {}
 
-    /* Constructor for cases where the pg11 and pg15 behaviour are the same */
-    Expression(std::string expr, Behaviour pg11_pg15_behaviour,
+    /* Constructor for cases where the old and new behaviour are the same */
+    Expression(std::string expr, Behaviour behaviour,
                std::optional<std::string> match_regex = std::nullopt)
     : expr_(std::move(expr)), match_regex_(match_regex),
-      pg11_behaviour_(pg11_pg15_behaviour), pg15_behaviour_(pg11_pg15_behaviour) {}
+      old_behaviour_(behaviour), new_behaviour_(behaviour) {}
 
     std::string expr_;
     std::optional<std::string> match_regex_;
 
 #define CREATE_CHECK_FUNCTION(type) bool Is##type(size_t ts_id) const { \
-  return (ts_id == kMixedModeTserverPg15 ? pg15_behaviour_ == Behaviour::k##type \
-                                         : pg11_behaviour_ == Behaviour::k##type); \
+  return (ts_id == kMixedModeTserverNew ? new_behaviour_ == Behaviour::k##type \
+                                        : old_behaviour_ == Behaviour::k##type); \
   }
     CREATE_CHECK_FUNCTION(Pushable)
     CREATE_CHECK_FUNCTION(NotPushable)
@@ -162,16 +163,16 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
     CREATE_CHECK_FUNCTION(BadCastError)
 
     bool IsError(size_t ts_id) const {
-      if (ts_id == kMixedModeTserverPg15) {
-        return pg15_behaviour_ == Behaviour::kFunctionError
-            || pg15_behaviour_ == Behaviour::kOperatorError
-            || pg15_behaviour_ == Behaviour::kOutOfRangeError
-            || pg15_behaviour_ == Behaviour::kBadCastError;
+      if (ts_id == kMixedModeTserverNew) {
+        return new_behaviour_ == Behaviour::kFunctionError
+            || new_behaviour_ == Behaviour::kOperatorError
+            || new_behaviour_ == Behaviour::kOutOfRangeError
+            || new_behaviour_ == Behaviour::kBadCastError;
       } else {
-        return pg11_behaviour_ == Behaviour::kFunctionError
-            || pg11_behaviour_ == Behaviour::kOperatorError
-            || pg11_behaviour_ == Behaviour::kOutOfRangeError
-            || pg11_behaviour_ == Behaviour::kBadCastError;
+        return old_behaviour_ == Behaviour::kFunctionError
+            || old_behaviour_ == Behaviour::kOperatorError
+            || old_behaviour_ == Behaviour::kOutOfRangeError
+            || old_behaviour_ == Behaviour::kBadCastError;
       }
     }
 
@@ -193,8 +194,8 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
     }
 
    private:
-    Behaviour pg11_behaviour_;
-    Behaviour pg15_behaviour_;
+    Behaviour old_behaviour_;
+    Behaviour new_behaviour_;
   };
 
   // Expressions to check in the WHERE clause of a query that starts with prefix.
@@ -210,13 +211,13 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
       auto status = conn.Execute(Format("$0 $1", prefix, expr.expr_));
 
       SCHECK_FORMAT(!status.ok(), InternalError,
-                    "Expected $0 to not be a viable PG11 expression: $1",
+                    "Expected $0 to not be a viable expression in this version: $1",
                     expr.expr_, status.ToString());
 
       auto expected_err = VERIFY_RESULT(expr.GetExpectedError(ts_id));
       SCHECK_NE(status.ToString().find(expected_err), std::string::npos, InternalError,
-                Format("Expected $0 to fail with in $1: $2",
-                       expr.expr_, ts_id == kMixedModeTserverPg11 ? "PG11" : "PG15",
+                Format("Expected $0 to fail in $1: $2", expr.expr_,
+                       ts_id == kMixedModeTserverOld ? "the old version" : "the new version",
                        status.ToString()));
 
       return Status::OK();
@@ -229,7 +230,7 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
                                       std::optional<size_t> ts_id = kAnyTserver) -> Status {
       LOG(INFO) << "Running " << Format("$0 $1", prefix, expr.expr_) << " on "
                 << (ts_id == std::nullopt ? "any"
-                                          : (*ts_id == kMixedModeTserverPg11 ? "pg11" : "pg15"))
+                                          : (*ts_id == kMixedModeTserverOld ? "old" : "new"))
                 << " with mixed_mode_expression_pushdown: " << mixed_mode_expression_pushdown_
                 << " and mixed_mode_saop_pushdown: " << mixed_mode_saop_pushdown_;
       auto explain_result = VERIFY_RESULT(
@@ -261,7 +262,7 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
 
     const auto check = [this, &cases, &check_filters, &check_failure](size_t ts_id) -> Status {
       auto upgrade_compat = VERIFY_RESULT(ReadUpgradeCompatibilityGuc());
-      LOG(INFO) << "Running checks on " << (ts_id == kMixedModeTserverPg11 ? "pg11" : "pg15")
+      LOG(INFO) << "Running checks on " << (ts_id == kMixedModeTserverOld ? "old" : "new")
                 << " with mixed_mode_expression_pushdown: " << mixed_mode_expression_pushdown_
                 << " and upgrade compatibility: " << upgrade_compat;
       auto conn = VERIFY_RESULT(CreateConnToTs(ts_id));
@@ -297,17 +298,17 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
       return Status::OK();
     };
 
-    // All expressions should be pushable in PG11
+    // All expressions should be pushable in the old version
     mixed_mode_ = false;
     RETURN_NOT_OK(SetMixedModeSaopPushdown(true));
-    RETURN_NOT_OK(check(kMixedModeTserverPg11));
+    RETURN_NOT_OK(check(kMixedModeTserverOld));
 
     RETURN_NOT_OK(
       SetMajorUpgradeCompatibilityIfNeeded(MajorUpgradeCompatibilityType::kBackwardsCompatible));
 
     for (auto mixed_mode_expression_pushdown : {true, false}) {
       RETURN_NOT_OK(SetMixedModePushdown(mixed_mode_expression_pushdown));
-      RETURN_NOT_OK(check(kMixedModeTserverPg11));
+      RETURN_NOT_OK(check(kMixedModeTserverOld));
     }
 
     RETURN_NOT_OK(UpgradeClusterToMixedMode());
@@ -315,15 +316,15 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
 
     for (auto mixed_mode_expression_pushdown : {true, false}) {
       RETURN_NOT_OK(SetMixedModePushdown(mixed_mode_expression_pushdown));
-      RETURN_NOT_OK(check(kMixedModeTserverPg11));
-      RETURN_NOT_OK(check(kMixedModeTserverPg15));
+      RETURN_NOT_OK(check(kMixedModeTserverOld));
+      RETURN_NOT_OK(check(kMixedModeTserverNew));
     }
 
     RETURN_NOT_OK(UpgradeAllTserversFromMixedMode());
-    RETURN_NOT_OK(check(kMixedModeTserverPg15));
+    RETURN_NOT_OK(check(kMixedModeTserverNew));
 
     RETURN_NOT_OK(FinalizeUpgrade());
-    RETURN_NOT_OK(check(kMixedModeTserverPg15));
+    RETURN_NOT_OK(check(kMixedModeTserverNew));
 
     return Status::OK();
   }
@@ -620,7 +621,7 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
     const auto kIndexName = "idx";
 
     {
-      auto conn = VERIFY_RESULT(CreateConnToTs(kMixedModeTserverPg11));
+      auto conn = VERIFY_RESULT(CreateConnToTs(kMixedModeTserverOld));
       RETURN_NOT_OK(CreateTable(conn, kIndexTable));
       RETURN_NOT_OK(conn.ExecuteFormat(
           "CREATE INDEX $0 ON $1 ($2 ASC) " \
@@ -659,23 +660,18 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
     }};
   }
 
-  Result<PushdownCase> NewPg15FunctionsCase() {
+  Result<PushdownCase> NewPg19FunctionsCase() {
     return PushdownCase{Format("EXPLAIN $0 SELECT * FROM $1 WHERE", kExplainArgs, kTableName), {
-      Expression(Format("(('[(1,1),(1,1)]'::lseg <-> $0) < '1'::double precision)", kBoxColumn),
-                 Behaviour::kPushable), // lseg <-> box existed in PG11
-      Expression(Format("(($0 <-> '[(1,1),(1,1)]'::lseg) < '1'::double precision)", kBoxColumn),
-                 Behaviour::kFunctionError, Behaviour::kPushable), // box <-> lseg was added in PG15
-      Expression(Format("(hashtid($0) = 1)", kTidColumn),
+      Expression(Format("(to_bin($0) = '1'::text)", kInt4Column),
                  Behaviour::kFunctionError, Behaviour::kPushable),
-      Expression(Format("(log10(($0)::double precision) < '10'::double precision)", kInt4Column),
+      Expression(Format("(uuid_extract_version($0) = 5)", kUuidColumn),
                  Behaviour::kFunctionError, Behaviour::kPushable),
-      Expression(Format("($0 |>> '(1,1)'::point)", kPointColumn),
-                 Behaviour::kOperatorError, Behaviour::kPushable),
-      Expression(Format("($0 <<| '(1,1)'::point)", kPointColumn),
-                 Behaviour::kOperatorError, Behaviour::kPushable),
-      Expression(Format("(('((1,0),(1,1),(1,1))'::polygon <-> $0) < '10'::double precision)",
-                        kCircleColumn),
-                 Behaviour::kOperatorError, Behaviour::kPushable),
+      Expression(Format("(tid_block($0) = 42)", kTidColumn),
+                 Behaviour::kFunctionError, Behaviour::kPushable),
+      Expression(Format("(erf($0) < '1'::double precision)", kFloat8Column),
+                 Behaviour::kFunctionError, Behaviour::kPushable),
+      Expression(Format("(gamma($0) < '1000'::double precision)", kFloat8Column),
+                 Behaviour::kFunctionError, Behaviour::kPushable),
     }};
   }
 
@@ -724,16 +720,9 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
     exprs.push_back(Expression(Format("notlike($0, 'h%'::text)", kTextColumn),
                                Behaviour::kMMPushable, ".*notlike.*"));  // F_NOTLIKE_TEXT_TEXT
 
-    // these functions don't exist in PG11, so they can't be pushed
-    exprs.push_back(Expression(Format("regexp_like($0, 'h.*'::text)", kTextColumn),
-                               Behaviour::kFunctionError, Behaviour::kPushable, ".*regexp_like.*"));
-
-    for (const auto& cond : {
-      Format("(regexp_substr($0, 'h.'::text) = 'he'::text)", kTextColumn),
-      Format("(regexp_substr($0, 'h.'::text, 1) = 'he'::text)", kTextColumn),
-    }) {
-      exprs.push_back(Expression(cond, Behaviour::kFunctionError, Behaviour::kPushable));
-    }
+    // casefold was added in PG18, so it doesn't exist in PG15
+    exprs.push_back(Expression(Format("(casefold($0) = 'hello'::text)", kTextColumn),
+                               Behaviour::kFunctionError, Behaviour::kPushable));
 
     const auto prefix = Format("EXPLAIN $0 SELECT * FROM $1 WHERE", kExplainArgs, kTable);
     return PushdownCase{prefix, exprs};
@@ -834,15 +823,17 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
   }
 };
 
+INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(YsqlMajorUpgradeExpressionPushdownTest);
 
-TEST_F(YsqlMajorUpgradeExpressionPushdownTest, Pushdowns) {
+
+TEST_P(YsqlMajorUpgradeExpressionPushdownTest, Pushdowns) {
   ASSERT_OK(TestPushdowns({
       ASSERT_RESULT(ScalarArrayOpExprsCase()),
       ASSERT_RESULT(TableFiltersCase()),
       ASSERT_RESULT(OutOfBoundsConversionsCase()),
       ASSERT_RESULT(IndexFiltersCase()),
       ASSERT_RESULT(SystemTablesCase()),
-      ASSERT_RESULT(NewPg15FunctionsCase()),
+      ASSERT_RESULT(NewPg19FunctionsCase()),
       ASSERT_RESULT(StringOperationsCase()),
       ASSERT_RESULT(TimePushdownsCase()),
   }));

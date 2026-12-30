@@ -145,6 +145,15 @@ public class VMImageUpgradeParams extends UpgradeTaskParams {
           Status.BAD_REQUEST, "machineImages/imageBundle param is required.");
     }
 
+    // VMImageUpgrade takes images from imageBundles whenever it has entries, imageBundleUUID
+    // included since it is added there below, so machineImages is validated only without them.
+    // Decided before the loop, which fills imageBundles.
+    boolean useMachineImages =
+        machineImages != null
+            && !machineImages.isEmpty()
+            && imageBundleUUID == null
+            && (imageBundles == null || imageBundles.isEmpty());
+
     nodeToRegion.clear();
     Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(universe);
     Set<UUID> clustersAffected = new HashSet<>();
@@ -164,7 +173,7 @@ public class VMImageUpgradeParams extends UpgradeTaskParams {
         Provider provider = providerGetter.apply(node);
         boolean bundleAdded = false;
         // Old route. The v2 API leaves machineImages as the default empty map.
-        if (machineImages != null && !machineImages.isEmpty()) {
+        if (useMachineImages) {
           if (userIntent.isMulticloudSupport()) {
             throw new PlatformServiceException(
                 Status.FORBIDDEN, "Use list of ImageBundleUpgradeInfo for multicloud case");
@@ -303,6 +312,11 @@ public class VMImageUpgradeParams extends UpgradeTaskParams {
   public static class ImageBundleUpgradeInfo {
     private UUID clusterUuid;
     private UUID imageBundleUuid;
-    @Nullable private UUID providerUuid; // For multiprovider case.
+
+    @ApiModelProperty(
+        value = "Provider of the cluster, for multi-provider clusters.",
+        required = false)
+    @Nullable
+    private UUID providerUuid;
   }
 }

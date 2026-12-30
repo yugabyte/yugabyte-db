@@ -82,6 +82,7 @@ constexpr auto kDatabase2 = 2;
 constexpr auto kObject1 = 1;
 constexpr auto kObject2 = 2;
 constexpr auto kObject3 = 3;
+constexpr auto kObject4 = 4;
 constexpr uint32_t kDefaultObjectId = 0;
 constexpr uint32_t kDefaultObjectSubId = 0;
 constexpr auto kDefaultTestStatusTabletId = "test_status_tablet";
@@ -190,6 +191,31 @@ class TSLocalLockManagerTest : public TabletServerTestBase {
     auto& state = *shared_state.get();
     shared_mem_states_.try_emplace(txn_id, std::move(shared_state));
     return lock_owner_registry_->Register(state, txn_id, TabletId());
+  }
+
+  struct TransactionRegistrator {
+    std::promise<Result<TransactionMetadata>> promise;
+    TransactionId txn_id;
+
+    void resolve() {
+      promise.set_value(TransactionMetadata(txn_id));
+    }
+    void fail() {
+      promise.set_value(STATUS(RuntimeError, "Simulating failure to get metadata"));
+    }
+  };
+
+  Result<std::pair<docdb::ObjectLockOwnerRegistry::RegistrationGuard, TransactionRegistrator>>
+  RegisterTransactionDeferred(TransactionId txn_id) {
+    ParentProcessGuard g;
+    auto shared_state = VERIFY_RESULT(shared_manager_->AllocateShared());
+    auto& state = *shared_state.get();
+    shared_mem_states_.try_emplace(txn_id, std::move(shared_state));
+    std::promise<Result<TransactionMetadata>> promise;
+    std::shared_future future = promise.get_future();
+    return std::make_pair(
+      lock_owner_registry_->Register(state, std::move(future)),
+      TransactionRegistrator(std::move(promise), txn_id));
   }
 
   bool LockRelationPgFastpath(
@@ -331,6 +357,60 @@ TEST_F(TSLocalLockManagerTest, TestAcquireAppliesLeaseEpochFloorsBeforeValidatio
       accepted_req, CoarseMonoClock::Now() + 5s, accepted_sync.AsStdStatusCallback());
   ASSERT_OK(accepted_sync.Wait());
   ASSERT_OK(ReleaseLocksForOwner(accepted_owner));
+}
+
+// CheckRequestorLeaseEpoch is what the YSQL read, write and commit paths use to refuse ops from a
+// session whose lease epoch master has revoked.
+//
+// Three tservers are involved:
+// - S, whose lock manager is lm_: it serves the ops and checks them.
+// - R (kSessionHostUuid): hosts the session the ops come from. The CheckRequestorLeaseEpoch calls
+//   below check an op from R stamped with the given lease epoch.
+// - O (kOtherHostUuid): any other tserver. Its global lock request, as master fans it out to S,
+//   carries master's lease epoch floor for R; that is how S learns R's floor here. Its other
+//   fields are just what an acquire needs.
+TEST_F(TSLocalLockManagerTest, TestCheckRequestorLeaseEpoch) {
+  constexpr auto kSessionHostUuid = "origin-ts";
+  constexpr auto kOtherHostUuid = "other-ts";
+
+  // No floor recorded for the host yet: any epoch passes.
+  ASSERT_OK(lm_->CheckRequestorLeaseEpoch(kSessionHostUuid, 1));
+
+  // Has S acquire, and release, a lock for O with master's floor for R attached.
+  auto apply_floor = [&](uint64_t ignore_lease_epochs_before) -> Status {
+    auto owner = ObjectLockOwner{TransactionId::GenerateRandom(), 1};
+    tserver::AcquireObjectLockRequestPB req;
+    owner.PopulateLockRequest(&req);
+    req.set_status_tablet(kDefaultTestStatusTabletId);
+    req.set_session_host_uuid(kOtherHostUuid);
+    req.set_lease_epoch(1);
+    req.set_propagated_hybrid_time(MonoTime::Now().ToUint64());
+    auto* lock = req.add_object_locks();
+    lock->set_database_oid(kDatabase1);
+    lock->set_relation_oid(kObject1);
+    lock->set_object_oid(kDefaultObjectId);
+    lock->set_object_sub_oid(kDefaultObjectSubId);
+    lock->set_lock_type(TableLockType::ACCESS_SHARE);
+    auto* floor = req.add_lease_epoch_floors();
+    floor->set_session_host_uuid(kSessionHostUuid);
+    floor->set_ignore_lease_epochs_before(ignore_lease_epochs_before);
+    Synchronizer sync;
+    lm_->AcquireObjectLocksAsync(req, CoarseMonoClock::Now() + 5s, sync.AsStdStatusCallback());
+    RETURN_NOT_OK(sync.Wait());
+    return ReleaseLocksForOwner(owner);
+  };
+
+  ASSERT_OK(apply_floor(3));
+  ASSERT_NOK_STR_CONTAINS(
+      lm_->CheckRequestorLeaseEpoch(kSessionHostUuid, 2), "latest valid lease epoch");
+  ASSERT_OK(lm_->CheckRequestorLeaseEpoch(kSessionHostUuid, 3));
+  ASSERT_OK(lm_->CheckRequestorLeaseEpoch(kSessionHostUuid, 4));
+  // Floors are per host.
+  ASSERT_OK(lm_->CheckRequestorLeaseEpoch(kOtherHostUuid, 1));
+
+  // Floors only move forward: a stale, lower floor does not readmit epoch 2.
+  ASSERT_OK(apply_floor(1));
+  ASSERT_NOK(lm_->CheckRequestorLeaseEpoch(kSessionHostUuid, 2));
 }
 
 TEST_F(TSLocalLockManagerTest, TestFastpathLockAndRelease) {
@@ -1392,6 +1472,17 @@ TEST_F(TSLocalLockManagerTest, TestFastpathOverflow) {
   ASSERT_TRUE(LockRelationTServerFastpath(
       kTxn1.txn_id, kTxn1.subtxn_id, kDatabase1, kObject3,
       ObjectLockFastpathLockType::kRowShare));
+  ASSERT_FALSE(LockRelationTServerFastpath(
+      kTxn1.txn_id, kTxn1.subtxn_id, kDatabase1, kObject4,
+      ObjectLockFastpathLockType::kRowShare));
+
+  // kObject1 is already held in the lock manager, so this acquire is redundant. It should still
+  // consume the buffer for txn1.
+  ASSERT_OK(LockRelation(
+      kTxn1, kDatabase1, kObject1, TableLockType::ROW_SHARE, /*deadline=*/{}));
+  ASSERT_TRUE(LockRelationTServerFastpath(
+      kTxn1.txn_id, kTxn1.subtxn_id, kDatabase1, kObject4,
+      ObjectLockFastpathLockType::kRowShare));
 
   // Locks were consumed for txn1, fastpath release blocked.
   ASSERT_FALSE(ReleaseLocksPgFastpath(kTxn1.txn_id));
@@ -1401,6 +1492,51 @@ TEST_F(TSLocalLockManagerTest, TestFastpathOverflow) {
   ASSERT_OK(ReleaseLocksForOwner(kTxn1));
 }
 
+TEST_F(TSLocalLockManagerTest, TestFastpathDeferredTransaction) {
+  {
+    auto [txn1, register_txn1] = ASSERT_RESULT(RegisterTransactionDeferred(kTxn1.txn_id));
+    // Typical fastpath, transaction id/status tablet never checked.
+    ASSERT_TRUE(LockRelationTServerFastpath(
+        kTxn1.txn_id, kTxn1.subtxn_id, kDatabase1, kObject1,
+        ObjectLockFastpathLockType::kRowShare));
+    ASSERT_TRUE(ReleaseLocksPgFastpath(kTxn1.txn_id));
+
+    ASSERT_TRUE(LockRelationTServerFastpath(
+        kTxn1.txn_id, kTxn1.subtxn_id, kDatabase1, kObject1,
+        ObjectLockFastpathLockType::kAccessShare));
+    register_txn1.fail();
+    // Case where registration fails (e.g., because transaction was aborted, so metadata not
+    // available). Fastpath is disabled if locks are consumed.
+    ASSERT_OK(LockRelation(kTxn2, kDatabase1, kObject1, TableLockType::EXCLUSIVE));
+    ASSERT_FALSE(LockRelationTServerFastpath(
+        kTxn1.txn_id, kTxn1.subtxn_id, kDatabase1, kObject2,
+        ObjectLockFastpathLockType::kRowShare));
+    ASSERT_OK(ReleaseLocksForOwner(kTxn1));
+    ASSERT_OK(ReleaseLocksForOwner(kTxn2));
+  }
+
+  auto [txn2, register_txn2] = ASSERT_RESULT(RegisterTransactionDeferred(kTxn2.txn_id));
+  ASSERT_TRUE(LockRelationTServerFastpath(
+      kTxn2.txn_id, kTxn2.subtxn_id, kDatabase1, kObject1,
+      ObjectLockFastpathLockType::kRowShare));
+  // Acquire via slow path should resolve the registration.
+  register_txn2.resolve();
+  ASSERT_OK(LockRelation(
+      kTxn2, kDatabase1, kObject2, TableLockType::ROW_SHARE, /*deadline=*/{}));
+
+  auto [txn3, register_txn3] = ASSERT_RESULT(RegisterTransactionDeferred(kTxn3.txn_id));
+  ASSERT_TRUE(LockRelationTServerFastpath(
+      kTxn3.txn_id, kTxn3.subtxn_id, kDatabase1, kObject3,
+      ObjectLockFastpathLockType::kAccessShare));
+  // Consumption by unrelated process should wait for registration to resolve.
+  std::jthread t([&register_txn3] {
+    std::this_thread::sleep_for(1s);
+    register_txn3.resolve();
+  });
+  ASSERT_OK(LockRelation(kTxn2, kDatabase1, kObject3, TableLockType::EXCLUSIVE));
+  ASSERT_OK(ReleaseLocksForOwner(kTxn3));
+  ASSERT_OK(ReleaseLocksForOwner(kTxn2));
+}
 
 // A release naming specific objects leaves the subtxn's other locks held, so it must keep the
 // subtxn's tracked acquire deadline. Otherwise the later release-all of the subtxn finds no
