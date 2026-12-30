@@ -265,6 +265,8 @@ public class TestReserveYsqlInternalConns extends BaseYsqlConnMgr {
         // can gurantee that last RESERVED_CONNS_FOR_NON_REPLICATION_SUPERUSER will be superuser or
         // non-superuser connections.
 
+        // The bootstrap's backend would take one of the slots this test budgets exactly.
+        waitForListenNotifyBootstrap();
         createUser("us1");
         createConnections();
     }

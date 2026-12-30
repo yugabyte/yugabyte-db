@@ -24,7 +24,6 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.Transient;
-import java.io.File;
 import java.io.InputStream;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -167,7 +166,17 @@ public class SupportBundle extends Model {
       new Finder<UUID, SupportBundle>(SupportBundle.class) {};
 
   public static SupportBundle getOrBadRequest(UUID bundleUUID) {
-    SupportBundle bundle = get(bundleUUID);
+    return orBadRequest(get(bundleUUID), bundleUUID);
+  }
+
+  /** Same error as an unknown UUID when the bundle belongs to another universe. */
+  public static SupportBundle getInUniverseOrBadRequest(UUID universeUUID, UUID bundleUUID) {
+    return orBadRequest(
+        find.query().where().eq("bundle_uuid", bundleUUID).eq("scope_uuid", universeUUID).findOne(),
+        bundleUUID);
+  }
+
+  private static SupportBundle orBadRequest(SupportBundle bundle, UUID bundleUUID) {
     if (bundle == null) {
       throw new PlatformServiceException(BAD_REQUEST, "Invalid Bundle UUID:" + bundleUUID);
     }
@@ -183,11 +192,8 @@ public class SupportBundle extends Model {
     return supportBundleList;
   }
 
-  public static InputStream getAsInputStream(UUID bundleUUID) {
-    SupportBundle supportBundle = getOrBadRequest(bundleUUID);
-    Path bundlePath = supportBundle.getPathObject();
-    File file = bundlePath.toFile();
-    return FileUtils.getInputStreamOrFail(file);
+  public InputStream openInputStream() {
+    return FileUtils.getInputStreamOrFail(getPathObject().toFile());
   }
 
   @JsonIgnore

@@ -18,13 +18,17 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.net.HostAndPort;
+import com.yugabyte.yw.cloud.InstanceTypeDiskLimitsUpdater;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
+import com.yugabyte.yw.cloud.aws.AWSCloudImpl;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleCreateServer;
 import com.yugabyte.yw.commissioner.tasks.subtasks.DoCapacityReservation;
 import com.yugabyte.yw.common.ApiUtils;
@@ -43,6 +47,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CustomerTask;
+import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
@@ -74,7 +79,6 @@ import org.mockito.junit.MockitoJUnitRunner;
 import org.yb.client.ChangeMasterClusterConfigResponse;
 import org.yb.client.GetMasterClusterConfigResponse;
 import org.yb.client.IsServerReadyResponse;
-import org.yb.client.ListTabletServersResponse;
 import org.yb.master.CatalogEntityInfo;
 import play.libs.Json;
 
@@ -172,6 +176,8 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
   @Before
   public void setUp() {
     super.setUp();
+    // Create runs no cluster state check, so this only makes the heartbeat wait match by address.
+    factory.globalRuntimeConf().setValue("yb.task.verify_cluster_state", "true");
 
     CatalogEntityInfo.SysClusterConfigEntryPB.Builder configBuilder =
         CatalogEntityInfo.SysClusterConfigEntryPB.newBuilder().setVersion(1);
@@ -180,14 +186,12 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
     ChangeMasterClusterConfigResponse mockMasterChangeConfigResponse =
         new ChangeMasterClusterConfigResponse(1111, "", null);
     // ChangeConfigResponse mockChangeConfigResponse = mock(ChangeConfigResponse.class);
-    ListTabletServersResponse mockListTabletServersResponse = mock(ListTabletServersResponse.class);
-    when(mockListTabletServersResponse.getTabletServersCount()).thenReturn(10);
 
     try {
       when(mockClient.waitForMaster(any(), anyLong())).thenReturn(true);
       when(mockClient.getMasterClusterConfig()).thenReturn(mockConfigResponse);
       when(mockClient.changeMasterClusterConfig(any())).thenReturn(mockMasterChangeConfigResponse);
-      when(mockClient.listTabletServers()).thenReturn(mockListTabletServersResponse);
+      mockTabletServersFromUniverses(mockClient);
       IsServerReadyResponse mockServerReadyResponse = mock(IsServerReadyResponse.class);
       when(mockServerReadyResponse.getNumNotRunningTablets()).thenReturn(0);
       when(mockClient.isServerReady(any(HostAndPort.class), anyBoolean()))
@@ -298,6 +302,65 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
             .filter(t -> t.getTaskType() == TaskType.ManageOtelCollector)
             .collect(Collectors.toList());
     assertEquals(List.of(), otelTasks);
+  }
+
+  @Test
+  public void testCreateUniverseBackfillsInstanceTypeDiskLimits() throws Exception {
+    factory
+        .forProvider(defaultProvider)
+        .setValue(ProviderConfKeys.storeInstanceTypeDiskLimits.getKey(), "true");
+    InstanceType.upsert(
+        defaultProvider.getUuid(), "c5.large", 2, 4.0, new InstanceType.InstanceTypeDetails());
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("region-1"), any()))
+        .thenReturn(ImmutableMap.of("c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000)));
+
+    TaskInfo taskInfo = submitTask(getTaskParams(true));
+    assertEquals(Success, taskInfo.getTaskState());
+    app.injector().instanceOf(InstanceTypeDiskLimitsUpdater.class).awaitBackgroundUpdates();
+
+    List<InstanceType.BaselineDiskLimit> limits =
+        InstanceType.get(defaultProvider.getUuid(), "c5.large")
+            .getInstanceTypeDetails()
+            .baselineDiskLimits;
+    assertEquals(1, limits.size());
+    assertNull(limits.get(0).storageType);
+    assertEquals(81.25, limits.get(0).throughputMBps, 0);
+    assertEquals(4000, limits.get(0).iops.intValue());
+  }
+
+  @Test
+  public void testCreateUniverseSucceedsWhenDiskLimitsFetchFails() throws Exception {
+    factory
+        .forProvider(defaultProvider)
+        .setValue(ProviderConfKeys.storeInstanceTypeDiskLimits.getKey(), "true");
+    InstanceType.upsert(
+        defaultProvider.getUuid(), "c5.large", 2, 4.0, new InstanceType.InstanceTypeDetails());
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
+        .thenThrow(new RuntimeException("DescribeInstanceTypes failed"));
+
+    TaskInfo taskInfo = submitTask(getTaskParams(true));
+    assertEquals(Success, taskInfo.getTaskState());
+    app.injector().instanceOf(InstanceTypeDiskLimitsUpdater.class).awaitBackgroundUpdates();
+    assertNull(
+        InstanceType.get(defaultProvider.getUuid(), "c5.large")
+            .getInstanceTypeDetails()
+            .baselineDiskLimits);
+  }
+
+  @Test
+  public void testCreateUniverseSkipsDiskLimitsWhenDisabled() throws Exception {
+    InstanceType.upsert(
+        defaultProvider.getUuid(), "c5.large", 2, 4.0, new InstanceType.InstanceTypeDetails());
+
+    TaskInfo taskInfo = submitTask(getTaskParams(true));
+    assertEquals(Success, taskInfo.getTaskState());
+    app.injector().instanceOf(InstanceTypeDiskLimitsUpdater.class).awaitBackgroundUpdates();
+
+    verify(mockAWSCloudImpl, never()).getInstanceTypeDiskLimits(any(), any(), any());
+    assertNull(
+        InstanceType.get(defaultProvider.getUuid(), "c5.large")
+            .getInstanceTypeDetails()
+            .baselineDiskLimits);
   }
 
   private UniverseDefinitionTaskParams getManagedLbTaskParams() {

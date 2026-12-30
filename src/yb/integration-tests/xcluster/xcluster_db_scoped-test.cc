@@ -26,6 +26,7 @@
 #include "yb/common/ddl_mode-test-util.h"
 #include "yb/common/xcluster_util.h"
 #include "yb/docdb/consensus_frontier.h"
+#include "yb/dockv/value_type.h"
 #include "yb/gutil/strings/join.h"
 #include "yb/integration-tests/cdc_test_util.h"
 #include "yb/integration-tests/xcluster/xcluster_test_utils.h"
@@ -59,6 +60,7 @@ DECLARE_string(certs_dir);
 DECLARE_string(certs_for_cdc_dir);
 DECLARE_bool(use_client_to_server_encryption);
 DECLARE_bool(use_node_to_node_encryption);
+DECLARE_bool(TEST_cdc_inject_replication_index_update_failure);
 DECLARE_bool(TEST_force_automatic_ddl_replication_mode);
 DECLARE_bool(TEST_return_legacy_universe_replication_info);
 DECLARE_bool(TEST_vector_index_exact);
@@ -310,7 +312,18 @@ class XClusterDBScopedTest : public XClusterYsqlTestBase {
     return result;
   }
 
+  // Waits until searches of the target see the deletions of the vectors replaced on the source.
+  // TODO(#40776): the deletions are at the hybrid times the target applied them at, which the safe
+  // time the first wait reaches may precede.
+  Status WaitForVectorDeletionsVisible() {
+    RETURN_NOT_OK(WaitForSafeTimeToAdvanceToNow());
+    return WaitForSafeTimeToAdvanceToNow();
+  }
+
   void TestNonTransactionalVectorUpdates();
+
+  // Checks that the target wrote nothing to the vector reverse mapping of vec_tbl.
+  void CheckNoReverseMappingOnTarget();
   void TestColocationParentCreatedAfterSetup();
 };
 
@@ -1261,7 +1274,7 @@ void XClusterDBScopedAutomaticModeTest::TestVectorIndexUpdatesWithDifferentTable
   for (int id = 142; id < kNumRows; id += 2) {
     ASSERT_OK(p_conn.ExecuteFormat("$0 WHERE id = $1", kMove, id));
   }
-  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(WaitForVectorDeletionsVisible());
 
   ASSERT_EQ(AsString(ASSERT_RESULT(WrongVectorSearches(p_conn, kNumRows))), "[]");
   auto stale_ids = ASSERT_RESULT(WrongVectorSearches(c_conn, kNumRows));
@@ -1285,13 +1298,30 @@ TEST_F_EX(XClusterDBScopedTest, VectorIndexUpdatesWithDifferentTabletLayouts,
   TestVectorIndexUpdatesWithDifferentTabletLayouts();
 }
 
-// A table which writes no reverse mapping sends empty delete_vector_ids, which only mark the
-// vector deletion. Every target tablet holding rows of the batch has to mark it too, or its
-// searches skip the row check and return rows at the vectors left in the index.
+void XClusterDBScopedTest::CheckNoReverseMappingOnTarget() {
+  for (const auto& peer :
+       ASSERT_RESULT(ListTabletPeersForTableName(consumer_cluster(), "vec_tbl"))) {
+    auto tablet = ASSERT_RESULT(peer->shared_tablet());
+    std::unique_ptr<rocksdb::Iterator> iter(
+        tablet->regular_db()->NewIterator(rocksdb::ReadOptions()));
+    const Slice prefix(&dockv::KeyEntryTypeAsChar::kVectorIndexMetadata, 1);
+    size_t num_entries = 0;
+    for (iter->Seek(prefix); iter->Valid() && iter->key().starts_with(prefix); iter->Next()) {
+      ++num_entries;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(num_entries, 0) << peer->LogPrefix();
+  }
+}
+
+// A table which writes no reverse mapping sends the replaced vector ids in delete_vector_ids too.
+// Every target tablet holding rows of the batch has to mark the vector deletion, or its searches
+// skip the filter and return rows at the vectors left in the index.
 TEST_F_EX(XClusterDBScopedTest, VectorIndexStoredPayloadUpdatesWithDifferentTabletLayouts,
           XClusterDBScopedAutomaticModeTest) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
-  TestVectorIndexUpdatesWithDifferentTabletLayouts();
+  ASSERT_NO_FATALS(TestVectorIndexUpdatesWithDifferentTabletLayouts());
+  CheckNoReverseMappingOnTarget();
 }
 
 // A single-row autocommit update of a table without secondary indexes takes the fast path, so the
@@ -1337,7 +1367,7 @@ void XClusterDBScopedTest::TestNonTransactionalVectorUpdates() {
         "UPDATE vec_tbl SET embedding = '[$0, $1, $1]' WHERE id = $1", id + 1000, id));
   }
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_ms) = 0;
-  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(WaitForVectorDeletionsVisible());
 
   // Returns the even rows whose search for [id + shift, id, id] does not find them first.
   auto rows_not_found = [&c_conn](int32_t shift) -> Result<std::vector<int32_t>> {
@@ -1397,7 +1427,8 @@ TEST_F(XClusterDBScopedTest, VectorIndexNonTransactionalUpdates) {
 
 TEST_F(XClusterDBScopedTest, VectorIndexStoredPayloadNonTransactionalUpdates) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
-  TestNonTransactionalVectorUpdates();
+  ASSERT_NO_FATALS(TestNonTransactionalVectorUpdates());
+  CheckNoReverseMappingOnTarget();
 }
 
 // The source deletes a row or updates its vector while the transaction that inserted it is
@@ -1726,6 +1757,19 @@ TEST_F(XClusterDBScopedTest, CreateTable) {
 
   // Make sure the other table remains unchanged.
   ASSERT_OK(VerifyWrittenRecords(new_producer_table, new_consumer_table));
+}
+
+// Tests that a table can still be created in a database whose checkpoint failed.
+TEST_F(XClusterDBScopedTest, CreateTableAfterFailedCheckpoint) {
+  MiniClusterOptions opts;
+  opts.num_tablet_servers = 1;
+  ASSERT_OK(InitProducerClusterOnly(opts));
+  ASSERT_OK(CreateYsqlTable(/*idx=*/0, /*num_tablets=*/3, &producer_cluster_));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdc_inject_replication_index_update_failure) = true;
+  ASSERT_NOK_STR_CONTAINS(
+      CheckpointReplicationGroup(), "Simulated error when setting the replication index");
+
+  ASSERT_OK(CreateYsqlTable(/*idx=*/1, /*num_tablets=*/3, &producer_cluster_));
 }
 
 TEST_F(XClusterDBScopedTest, DropTableOnProducerThenConsumer) {

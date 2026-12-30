@@ -12,7 +12,7 @@ description: >-
 
 Review a YugabyteDB backport by comparing it to the original commit and identifying any differences.
 
-For the review *policy* (what counts as a backport, what to flag vs. ignore, byte-identical-hunk handling, and the `## Merge conflicts` convention), see the **Backport PRs** section of `@../../../REVIEW.md`. This skill covers the *mechanics* of fetching and comparing the diffs and tracing unexplained code back to its origin on master.
+For the review *policy* (what counts as a backport, what to flag vs. ignore, byte-identical-hunk handling, and the `## Merge conflicts` comment convention), see the **Backport PRs** section of `@../../../REVIEW.md`. This skill covers the *mechanics* of fetching and comparing the diffs and tracing unexplained code back to its origin on master.
 
 The original is a commit on master, so compare against `git show <sha>` and trace history with `git`, whether the original landed as a PR or via Phorge. Which tools you need depends on where the backport lives and on what the additional references in its description point at.
 
@@ -45,12 +45,12 @@ Run `git fetch <upstream>` first, where `<upstream>` is the remote pointing at `
 
 ### Step 1: Fetch the backport
 
-Confirm the title starts with `[BACKPORT <version>]`, and save the title, description, target branch, and diff.
+Confirm the title starts with `[BACKPORT <version>]`, and save the title, description, `## Merge conflicts` comment (if any), target branch, and diff.
 
 **GitHub PR** (`#12345` or a PR URL):
 
 ```
-gh pr view <n> --repo yugabyte/yugabyte-db --json title,body,baseRefName,state,commits
+gh pr view <n> --repo yugabyte/yugabyte-db --json title,body,author,baseRefName,state,commits,comments
 gh pr diff <n> --repo yugabyte/yugabyte-db > /tmp/claude/backport-<n>.diff
 ```
 
@@ -93,7 +93,7 @@ Either way, check that the version in the title matches the target branch (e.g. 
 
    Collect them all, then drop every reference that also appears in the original commit's body (`git log -1 --format=%b <original_sha>`): `/backport-commit` copies that body into the backport verbatim, so its issue number and regression references are not changes the backport author added.
 
-3. **Documented conflict resolutions**: the `## Merge conflicts` section of a PR body, or the `Merge conflicts:` block in a Phorge summary.
+3. **Documented conflict resolutions**: the PR comment headed `## Merge conflicts` posted by the PR's author, ignoring one by anyone else (older PRs have that section in the body instead), or the `Merge conflicts:` block in a Phorge summary.
 
 ### Step 3: Get the original and any additional changes
 
@@ -126,13 +126,13 @@ Focus on differences in the actual `+`/`-` lines within hunks.
 For each difference found, classify it as:
 
 1. **From an additional referenced change** — changes that match a change mentioned in the description (e.g., D51357 or #34567). These are expected.
-2. **Explained in the description** — a documented merge-conflict entry, or a sentence that describes and justifies the difference (e.g., "removed function X because it doesn't exist on 2024.1", "adapted call to use older API"). These are expected and do not need to be flagged, unless the resolution looks logically wrong.
+2. **Explained in the description** — an entry in the documented conflict resolutions from Step 2, item 3, or a sentence in the description that describes and justifies the difference (e.g., "removed function X because it doesn't exist on 2024.1", "adapted call to use older API"). These are expected and do not need to be flagged, unless the resolution looks logically wrong.
 3. **Conflict resolution** — changes that look like manual conflict resolution during cherry-pick/backport but are not documented. Flag for review.
-4. **Unexplained difference** — changes that don't match any referenced change, aren't explained in the description, and don't look like conflict resolution. Flag as potentially problematic.
+4. **Unexplained difference** — changes that don't match any referenced change, aren't explained in the description or the documented conflict resolutions, and don't look like conflict resolution. Flag as potentially problematic.
 
 ### Step 5: Trace unexplained differences back to their origin on master
 
-Skip this step for differences that are already classified as "explained in the description" — those do not need origin tracing.
+Skip this step for differences that are already classified as "explained in the description" (category 2) — those do not need origin tracing.
 
 When the backport contains added code that is NOT in the original diff, NOT from any referenced additional change, and NOT explained in the description, it was most likely pulled in accidentally during the cherry-pick. This happens when the original commit on master has trailing context (functions defined nearby in the same file) that doesn't exist on the target release branch. Git's conflict resolution during cherry-pick can drag in these unrelated functions.
 

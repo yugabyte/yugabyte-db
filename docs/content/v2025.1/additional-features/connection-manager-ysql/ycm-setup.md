@@ -232,10 +232,11 @@ When using YSQL Connection Manager, sticky connections can form in the following
 - Creating TEMP tables.
 - Declaring a CURSOR using the WITH HOLD attribute.
 - Using a PREPARE query (not to be confused with protocol-level preparation of statements).
+- Calling the `hll_set_max_sparse()` function of the `hll` extension (v2025.1.3.0 and later).
 - Superuser connections; if you want superuser connections to not be sticky, set the `ysql_conn_mgr_superuser_sticky` flag to false.
 - Using a SEQUENCE with `ysql_conn_mgr_sequence_support_mode` set to `session`. (Other values for this flag provide lesser support without stickiness.)
 - Replication connections.
-- Setting the following configuration parameters during the session:
+- Setting the following configuration parameters during the session or in the connection's startup parameters:
   - `session_authorization`
   - `role`
   - `default_tablespace`
@@ -249,6 +250,7 @@ When using YSQL Connection Manager, sticky connections can form in the following
 - YSQL Connection Manager can route up to 10,000 connection pools. This includes pools corresponding to dropped users and databases.
 - After a role is dropped, the first statement in any of its existing sessions that looks up the role (for example, `SELECT current_user`) fails with `invalid role OID`, and YSQL Connection Manager then disconnects all sessions of that role connected through the same node. It also disconnects them if it needs to open a new backend for the role, for example, when concurrent queries exceed the number of open backends. Until one of these happens, the sessions keep working. Disconnected sessions fail with errors such as `remote server read/write error` or `failed to get remote server connection`. In PostgreSQL, such sessions stay connected and only statements that look up the role fail. To avoid these errors, disconnect clients using a role before dropping it. {{<issue 35643>}}
 - Prepared statements may be visible to other sessions in the same connection pool. {{<issue 24652>}}
+- A named protocol-level prepared statement can run with a cached generic plan that was built with another client's planner settings, such as `enable_seqscan` or `max_parallel_workers_per_gather`. See [Avoid relying on planner settings in prepared statements](../ycm-best-practices/#avoid-relying-on-planner-settings-in-prepared-statements). {{<issue 30406>}}
 - Attempting to use DEALLOCATE/DEALLOCATE ALL queries can result in unexpected behavior. {{<issue 24653>}}
 - Currently, you can't apply custom configurations to individual pools. The YSQL Connection Manager configuration applies to all pools.
 - When YSQL Connection Manager is enabled, the backend PID stored using JDBC drivers may not be accurate. This does not affect backend-specific functionalities (for example, cancel queries), but this PID should not be used to identify the backend process.

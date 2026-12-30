@@ -126,6 +126,30 @@ public class ReleasesUtilsTest extends FakeDBApplication {
         () -> releasesUtils.validateVersionAgainstCurrentYBA("2025.1.0.0-b1"));
   }
 
+  @Test
+  public void testReleaseToReleaseMetadataCarriesState() {
+    Release release = Release.create("2.21.0.1", "STS");
+    release.addArtifact(
+        ReleaseArtifact.create(
+            "sha256", ReleaseArtifact.Platform.LINUX, Architecture.x86_64, "http://url"));
+    assertEquals(
+        ReleaseManager.ReleaseState.ACTIVE, releasesUtils.releaseToReleaseMetadata(release).state);
+    release.saveState(Release.ReleaseState.DISABLED);
+    assertEquals(
+        ReleaseManager.ReleaseState.DISABLED,
+        releasesUtils.releaseToReleaseMetadata(release).state);
+    release.saveState(Release.ReleaseState.DELETED);
+    assertEquals(
+        ReleaseManager.ReleaseState.DELETED, releasesUtils.releaseToReleaseMetadata(release).state);
+
+    Release helmOnly = Release.create("2.21.0.2", "STS");
+    helmOnly.addArtifact(
+        ReleaseArtifact.create("sha256", ReleaseArtifact.Platform.KUBERNETES, null, "http://helm"));
+    assertEquals(Release.ReleaseState.INCOMPLETE, helmOnly.getState());
+    assertEquals(
+        ReleaseManager.ReleaseState.ACTIVE, releasesUtils.releaseToReleaseMetadata(helmOnly).state);
+  }
+
   // PLAT-22914: continuous backup restore downloads every release to releases/<version>/, but the
   // restored DB still tracks uploaded releases under upload/release_artifacts/<uuid>/.
   @Test

@@ -306,7 +306,9 @@ export const K8sProviderCreateForm = ({
       regions
     } = adaptSuggestedKubernetesConfig(suggestedKubernetesConfig);
 
-    formMethods.setValue('kubernetesPullSecretContent', kubernetesPullSecretContent);
+    if (kubernetesPullSecretContent) {
+      formMethods.setValue('kubernetesPullSecretContent', kubernetesPullSecretContent);
+    }
     formMethods.setValue('kubernetesImageRegistry', kubernetesImageRegistry);
     formMethods.setValue('kubernetesProvider', kubernetesProvider);
     formMethods.setValue('providerName', providerName);

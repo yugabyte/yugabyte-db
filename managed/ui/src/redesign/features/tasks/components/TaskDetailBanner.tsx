@@ -39,6 +39,7 @@ import {
   getIsDbUpgradeTask,
   getIsEditUniverseRollbackTask,
   getIsEditUniverseTask,
+  getIsLinuxUpgradePrecheckTask,
   getIsSoftwareUpgradeLockingTask,
   getLatestSoftwareUpgradeLockingTaskForUniverse,
   isSoftwareUpgradeFailed,
@@ -52,6 +53,7 @@ import {
 import { Task, TaskState, TaskType } from '../dtos';
 import { DbUpgradeFinalizeTaskBanner } from './clusterBanner/DbUpgradeFinalizeTaskBanner';
 import { DbUpgradePrecheckTaskBanner } from './clusterBanner/DbUpgradePrecheckTaskBanner';
+import { LinuxUpgradePrecheckTaskBanner } from './clusterBanner/LinuxUpgradePrecheckTaskBanner';
 import { DbUpgradeRollbackTaskBanner } from './clusterBanner/DbUpgradeRollbackTaskBanner';
 import { DbUpgradeTaskBanner } from './clusterBanner/DbUpgradeTaskBanner';
 import { EditUniverseRollbackTaskBanner } from './clusterBanner/EditUniverseRollbackTaskBanner';
@@ -292,6 +294,18 @@ export const TaskDetailBanner: FC<TaskDetailBannerProps> = ({ universeUUID }) =>
 
     if (isBannerDismissedForTask(bannerTask.id)) {
       return null;
+    }
+
+    if (getIsLinuxUpgradePrecheckTask(bannerTask) && bannerTask.status === TaskState.SUCCESS) {
+      return (
+        <div className={classes.bannerContainer}>
+          <LinuxUpgradePrecheckTaskBanner
+            task={bannerTask}
+            universeData={universeData}
+            onDismiss={() => hideBanner(bannerTask.id)}
+          />
+        </div>
+      );
     }
 
     if (getIsEditUniverseRollbackTask(bannerTask)) {

@@ -41,6 +41,7 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.CallHome;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.DefaultExecutorServiceProvider;
 import com.yugabyte.yw.commissioner.ExecutorServiceProvider;
 import com.yugabyte.yw.commissioner.TaskExecutor;
@@ -67,6 +68,7 @@ import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeAgentManager;
 import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.NodeUIApiHelper;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
 import com.yugabyte.yw.common.PlatformGuiceApplicationBaseTest;
@@ -99,6 +101,9 @@ import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.gflags.AutoFlagUtil;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.common.kms.EncryptionAtRestManager;
+import com.yugabyte.yw.common.kms.services.EncryptionAtRestService;
+import com.yugabyte.yw.common.kms.util.EncryptionAtRestUtil;
+import com.yugabyte.yw.common.kms.util.KeyProvider;
 import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.common.nodeui.DumpEntitiesResponse;
 import com.yugabyte.yw.common.nodeui.DumpEntitiesResponse.Replica;
@@ -119,8 +124,10 @@ import com.yugabyte.yw.metrics.MetricQueryHelper;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.CustomerTask.TargetType;
+import com.yugabyte.yw.models.KmsConfig;
 import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.TaskInfo;
@@ -128,12 +135,14 @@ import com.yugabyte.yw.models.TaskInfo.State;
 import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.YugawareProperty;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.KnownAlertLabels;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
 import com.yugabyte.yw.models.helpers.exporters.metrics.UniverseMetricsExporterConfig;
+import com.yugabyte.yw.models.helpers.provider.AWSCloudInfo;
 import com.yugabyte.yw.models.helpers.telemetry.DataDogConfig;
 import com.yugabyte.yw.models.helpers.telemetry.ProviderType;
 import io.prometheus.metrics.core.metrics.Gauge;
@@ -160,6 +169,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import kamon.instrumentation.play.GuiceModule;
@@ -178,12 +188,15 @@ import org.yb.WireProtocol.AppStatusPB;
 import org.yb.WireProtocol.AppStatusPB.ErrorCode;
 import org.yb.client.AreNodesSafeToTakeDownResponse;
 import org.yb.client.GetMasterClusterConfigResponse;
+import org.yb.client.LeaderStepDownResponse;
 import org.yb.client.ListLiveTabletServersResponse;
+import org.yb.client.ListTabletServersResponse;
 import org.yb.client.PromoteAutoFlagsResponse;
 import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
 import org.yb.master.MasterClusterOuterClass.PromoteAutoFlagsResponsePB;
 import org.yb.master.MasterTypes.MasterErrorPB;
+import org.yb.util.ServerInfo;
 import org.yb.util.TabletServerInfo;
 import play.Application;
 import play.Environment;
@@ -295,6 +308,41 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     nodeAgent.setIp(ip);
     nodeAgent.setVersion(Util.getYbaVersion());
     return nodeAgent;
+  }
+
+  /** Gives defaultProvider (AWS) a GCS federation target and marks the universe configured. */
+  protected Universe enableFederatedIam(Universe universe) {
+    if (defaultProvider.getDetails().getCloudInfo() == null) {
+      defaultProvider.getDetails().setCloudInfo(new ProviderDetails.CloudInfo());
+    }
+    if (defaultProvider.getDetails().getCloudInfo().aws == null) {
+      defaultProvider.getDetails().getCloudInfo().aws = new AWSCloudInfo();
+    }
+    defaultProvider.getDetails().getCloudInfo().aws.enableFederatedIam = true;
+    defaultProvider.getDetails().getCloudInfo().aws.crossCloudFederationTargets =
+        Collections.singletonList(
+            CrossCloudFederationTarget.of(
+                CloudType.gcp,
+                "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p"
+                    + "/providers/aws",
+                null));
+    defaultProvider.save();
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> u.getUniverseDetails().getPrimaryCluster().userIntent.setFederationConfigured(true));
+  }
+
+  /** The sorted names of the nodes a task ran ManageCloudFederation on. */
+  protected static List<String> federatedNodeNames(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .filter(t -> t.getTaskType() == TaskType.ManageCloudFederation)
+        .map(t -> t.getTaskParams().get("nodeName").asText())
+        .sorted()
+        .collect(Collectors.toList());
+  }
+
+  protected static List<String> sortedNodeNames(Collection<NodeDetails> nodes) {
+    return nodes.stream().map(n -> n.nodeName).sorted().collect(Collectors.toList());
   }
 
   @Before
@@ -433,10 +481,12 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
         .thenReturn(ybcReleaseMetadata);
     ShellResponse response = ShellResponse.create(0, "Command output: Linux x86_64");
     lenient()
-        .when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any()))
+        .when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
         .thenReturn(response);
     lenient()
-        .when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any(), anyBoolean()))
+        .when(
+            mockNodeUniverseManager.runCommand(
+                any(NodeUniverseContext.class), anyList(), anyBoolean()))
         .thenReturn(response);
     lenient().when(mockNodeAgentManager.getSoftwareVersion()).thenReturn("2.25.1.0-PRE_RELEASE");
     NodeAgentManager.InstallerFiles.InstallerFilesBuilder builder =
@@ -1056,6 +1106,75 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     }
   }
 
+  /**
+   * The multi-AZ Kubernetes test universes prefer only az-2, which holds one master, so a master
+   * roll steps the leader down before the az-1 and az-3 masters only. Masters roll in no fixed AZ
+   * order, so sequence checks drop the stepdowns (see the overloads below) and this checks them.
+   */
+  protected static void assertMultiAzMasterStepdowns(Collection<TaskInfo> subTasks) {
+    assertEquals(
+        Set.of("yb-master-0_az-1", "yb-master-0_az-3"),
+        subTasks.stream()
+            .filter(t -> t.getTaskType() == TaskType.MasterLeaderStepdown)
+            .map(t -> t.getTaskParams().path("nodeName").asText())
+            .collect(Collectors.toSet()));
+  }
+
+  /** Subtasks by position, renumbered without the MasterLeaderStepdown positions. */
+  protected static Map<Integer, List<TaskInfo>> withoutMasterLeaderStepdowns(
+      Map<Integer, List<TaskInfo>> subTasksByPosition) {
+    Map<Integer, List<TaskInfo>> result = new TreeMap<>();
+    new TreeMap<>(subTasksByPosition)
+        .values().stream()
+            .filter(
+                tasks ->
+                    tasks.stream().noneMatch(t -> t.getTaskType() == TaskType.MasterLeaderStepdown))
+            .forEach(tasks -> result.put(result.size(), tasks));
+    return result;
+  }
+
+  /** A list aligned by position with sequence, without the MasterLeaderStepdown positions. */
+  protected static <T> List<T> withoutMasterLeaderStepdowns(
+      List<TaskType> sequence, List<T> aligned) {
+    List<T> result = new ArrayList<>();
+    for (int i = 0; i < aligned.size(); i++) {
+      if (i >= sequence.size() || sequence.get(i) != TaskType.MasterLeaderStepdown) {
+        result.add(aligned.get(i));
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Mocks the master leader of a Kubernetes test universe as {@code leader}, a yb-master-0 pod
+   * address. A master leader stepdown moves leadership to another master pod and back again, so a
+   * stepdown in a master roll completes.
+   */
+  protected void setK8sMasterLeaderMock(YBClientApi mockClient, HostAndPort leader) {
+    String otherHost =
+        leader.getHost().contains("-az-2.")
+            ? leader.getHost().replace("-az-2.", "-az-1.")
+            : leader.getHost().replace("yb-master-0.", "yb-master-1.");
+    HostAndPort other =
+        leader.hasPort()
+            ? HostAndPort.fromParts(otherHost, leader.getPort())
+            : HostAndPort.fromHost(otherHost);
+    AtomicReference<HostAndPort> masterLeader = new AtomicReference<>(leader);
+    try {
+      when(mockClient.getLeaderMasterHostAndPort()).thenAnswer(inv -> masterLeader.get());
+      LeaderStepDownResponse stepDownResponse = mock(LeaderStepDownResponse.class);
+      lenient()
+          .when(mockClient.masterLeaderStepDown())
+          .thenAnswer(
+              inv -> {
+                masterLeader.set(masterLeader.get().equals(leader) ? other : leader);
+                return stepDownResponse;
+              });
+    } catch (Exception e) {
+      throw new RuntimeException(e);
+    }
+  }
+
   public void setLeaderlessTabletsMock() {
     ObjectMapper mapper = new ObjectMapper();
     ObjectNode resultJson = mapper.createObjectNode();
@@ -1169,7 +1288,7 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     shellResponse2.message = "Command output:\\nLocale is present";
     shellResponse2.code = 0;
     lenient()
-        .when(mockNodeUniverseManager.runCommand(any(), any(), eq(command), any()))
+        .when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), eq(command)))
         .thenReturn(shellResponse2);
   }
 
@@ -1183,40 +1302,84 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     lenient()
         .when(
             mockNodeUniverseManager.runCommand(
-                any(),
-                any(),
+                any(NodeUniverseContext.class),
                 ArgumentMatchers.<List<String>>argThat(
                     cmd ->
                         cmd != null
                             && !cmd.isEmpty()
                             && "bash".equals(cmd.get(0))
                             && cmd.stream()
-                                .anyMatch(arg -> arg != null && arg.contains("python3"))),
-                any()))
+                                .anyMatch(arg -> arg != null && arg.contains("python3")))))
         .thenReturn(response);
   }
 
   protected void mockClockSyncResponse(NodeUniverseManager nodeUniverseManager) {
-    when(mockNodeUniverseManager.runCommand(any(), any(), any()))
-        .thenReturn(
-            ShellResponse.create(0, ShellResponse.RUN_COMMAND_OUTPUT_PREFIX + "/usr/bin/chronyc"))
-        .thenReturn(
-            ShellResponse.create(
-                ShellResponse.ERROR_CODE_SUCCESS,
-                ShellResponse.RUN_COMMAND_OUTPUT_PREFIX
-                    + "Reference ID    : A9FEA9FE (metadata.google.internal)\n"
-                    + "    Stratum         : 3\n"
-                    + "    Ref time (UTC)  : Mon Jun 12 16:18:24 2023\n"
-                    + "    System time     : 0.000000003 seconds slow of NTP time\n"
-                    + "    Last offset     : +0.000019514 seconds\n"
-                    + "    RMS offset      : 0.000011283 seconds\n"
-                    + "    Frequency       : 99.154 ppm slow\n"
-                    + "    Residual freq   : +0.009 ppm\n"
-                    + "    Skew            : 0.106 ppm\n"
-                    + "    Root delay      : 0.000162946 seconds\n"
-                    + "    Root dispersion : 0.000101734 seconds\n"
-                    + "    Update interval : 32.3 seconds\n"
-                    + "    Leap status     : Normal"));
+    ShellResponse chronycPresent =
+        ShellResponse.create(0, ShellResponse.RUN_COMMAND_OUTPUT_PREFIX + "/usr/bin/chronyc");
+    ShellResponse chronycTracking =
+        ShellResponse.create(
+            ShellResponse.ERROR_CODE_SUCCESS,
+            ShellResponse.RUN_COMMAND_OUTPUT_PREFIX
+                + "Reference ID    : A9FEA9FE (metadata.google.internal)\n"
+                + "    Stratum         : 3\n"
+                + "    Ref time (UTC)  : Mon Jun 12 16:18:24 2023\n"
+                + "    System time     : 0.000000003 seconds slow of NTP time\n"
+                + "    Last offset     : +0.000019514 seconds\n"
+                + "    RMS offset      : 0.000011283 seconds\n"
+                + "    Frequency       : 99.154 ppm slow\n"
+                + "    Residual freq   : +0.009 ppm\n"
+                + "    Skew            : 0.106 ppm\n"
+                + "    Root delay      : 0.000162946 seconds\n"
+                + "    Root dispersion : 0.000101734 seconds\n"
+                + "    Update interval : 32.3 seconds\n"
+                + "    Leap status     : Normal");
+    // Only chronyc commands. A blanket stub would also answer uname -sm, which SetupYNP parses
+    // as the node OS.
+    lenient()
+        .when(
+            nodeUniverseManager.runCommand(
+                any(NodeUniverseContext.class),
+                ArgumentMatchers.<List<String>>argThat(
+                    cmd -> cmd != null && cmd.stream().anyMatch(arg -> "chronyc".equals(arg)))))
+        .thenAnswer(
+            inv -> {
+              List<String> cmd = inv.getArgument(1);
+              if (cmd.contains("tracking")) {
+                return chronycTracking;
+              }
+              return chronycPresent;
+            });
+  }
+
+  /**
+   * Reports every tserver node with an IP, in every universe, as registered with the master leader,
+   * read when the call is made. For tasks whose heartbeat wait checks nodes that get their IPs
+   * during the task.
+   */
+  protected void mockTabletServersFromUniverses(YBClientApi mockClient) throws Exception {
+    ListTabletServersResponse response = mock(ListTabletServersResponse.class);
+    lenient()
+        .when(response.getTabletServersList())
+        .thenAnswer(
+            invocation -> {
+              List<ServerInfo> servers = new ArrayList<>();
+              for (Universe universe : Universe.getAllWithoutResources()) {
+                for (NodeDetails node : universe.getTServers()) {
+                  servers.add(
+                      new ServerInfo(
+                          node.getNodeName(),
+                          node.cloudInfo.private_ip,
+                          node.tserverRpcPort,
+                          false,
+                          ""));
+                }
+              }
+              return servers;
+            });
+    lenient()
+        .when(response.getTabletServersCount())
+        .thenAnswer(invocation -> response.getTabletServersList().size());
+    lenient().when(mockClient.listTabletServers()).thenReturn(response);
   }
 
   protected void setMockLiveTabletServers(YBClientApi mockClient, Universe universe) {
@@ -1713,5 +1876,76 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
                     .setCode(MasterErrorPB.Code.UNKNOWN_ERROR)
                     .build())
             .build());
+  }
+
+  /** Gives the universe an active EAR key and makes KMS return it, or fail if kmsWorks is false. */
+  protected EncryptionAtRestService<?> setUpUniverseKeyInKms(UUID universeUUID, boolean kmsWorks) {
+    return setUpUniverseKeyInKms(universeUUID, kmsWorks, true);
+  }
+
+  protected EncryptionAtRestService<?> setUpUniverseKeyInKms(
+      UUID universeUUID, boolean kmsWorks, boolean activateKey) {
+    KmsConfig kmsConfig =
+        KmsConfig.createKMSConfig(
+            defaultCustomer.getUuid(), KeyProvider.AWS, Json.newObject(), "test-kms-config");
+    byte[] keyRef = "some_key_ref".getBytes();
+    EncryptionAtRestUtil.addKeyRef(universeUUID, kmsConfig.getConfigUUID(), keyRef);
+    if (activateKey) {
+      EncryptionAtRestUtil.activateKeyRef(universeUUID, kmsConfig.getConfigUUID(), keyRef);
+    }
+    EncryptionAtRestService<?> keyService = mock(EncryptionAtRestService.class);
+    lenient().doReturn(keyService).when(mockEARManager).getServiceInstance(anyString());
+    if (kmsWorks) {
+      lenient()
+          .when(keyService.retrieveKeyFromKms(any(), any(), any(), any()))
+          .thenReturn("some_key_val".getBytes());
+    } else {
+      lenient()
+          .when(keyService.retrieveKeyFromKms(any(), any(), any(), any()))
+          .thenThrow(new RuntimeException("KMS key disabled"));
+    }
+    return keyService;
+  }
+
+  /** Puts the key from setUpUniverseKeyInKms in the YBA cache, as a key push does. */
+  protected void cacheUniverseKey(UUID universeUUID) {
+    EncryptionAtRestUtil.setUniverseKeyCacheEntry(
+        universeUUID, "some_key_ref".getBytes(), "some_key_val".getBytes());
+  }
+
+  /** The KMS precheck subtask of the task. */
+  protected TaskInfo getKmsCheck(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .filter(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms)
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("CheckUniverseKeyInKms did not run"));
+  }
+
+  protected void assertNoKmsCheck(TaskInfo taskInfo) {
+    assertTrue(
+        "CheckUniverseKeyInKms ran",
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+  }
+
+  /** Saves a failed task of the type, to be the previous task of a retry. */
+  protected UUID createFailedTask(TaskType taskType) {
+    UUID taskUUID = UUID.randomUUID();
+    TaskInfo task = new TaskInfo(taskType, taskUUID);
+    task.setTaskParams(Json.newObject());
+    task.setOwner("");
+    task.setTaskState(TaskInfo.State.Failure);
+    task.save();
+    return taskUUID;
+  }
+
+  /** Asserts that the KMS precheck ran and failed with the KMS error. */
+  protected void assertKmsCheckFailed(TaskInfo taskInfo) {
+    TaskInfo check = getKmsCheck(taskInfo);
+    assertEquals(TaskInfo.State.Failure, check.getTaskState());
+    assertTrue(check.getErrorMessage(), check.getErrorMessage().contains("KMS key disabled"));
+    assertTrue(
+        check.getErrorMessage(),
+        check.getErrorMessage().contains("yb.checks.kms_universe_key.enabled"));
   }
 }

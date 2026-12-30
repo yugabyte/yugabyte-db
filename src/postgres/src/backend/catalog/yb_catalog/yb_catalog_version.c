@@ -477,13 +477,15 @@ static Oid
 YbGetSQLIncrementCatalogVersionFunctionOidHelper(char *fname)
 {
 	List	   *names = list_make2(makeString("pg_catalog"), makeString(fname));
+	int			fgc_flags;
 	FuncCandidateList clist = FuncnameGetCandidates(names,
 													-1 /* nargs */ ,
 													NIL /* argnames */ ,
 													false /* expand_variadic */ ,
 													false /* expand_defaults */ ,
 													false /* include_out_arguments */ ,
-													false /* missing_ok */ );
+													false /* missing_ok */ ,
+													&fgc_flags);
 
 	/* We expect exactly one candidate. */
 	if (clist && clist->next == NULL)
@@ -853,7 +855,7 @@ YbDeleteMasterDBInvalidationMessagesTableEntries(Oid db_oid)
 		if (spirc != SPI_OK_DELETE)
 			elog(ERROR, "SPI_execute_plan failed for \"%s\"", query);
 		ereport((*YBCGetGFlags()->log_ysql_catalog_versions ? LOG : DEBUG1),
-				(errmsg("%s: deleted %lu invalidation messages for database %u",
+				(errmsg("%s: deleted " UINT64_FORMAT " invalidation messages for database %u",
 						__func__, SPI_processed, db_oid)));
 	}
 	PG_CATCH();

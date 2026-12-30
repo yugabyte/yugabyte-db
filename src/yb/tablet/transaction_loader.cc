@@ -101,7 +101,9 @@ class TransactionLoader::Executor {
         docdb::CreateIntentHybridTimeFileFilter(min_replay_txn_first_write_ht));
     // The loader starts at tablet open, before WAL replay, and the regular DB has no RocksDB WAL,
     // so every apply state it reads comes from a flushed file. LoadPendingApplies relies on that.
-    DCHECK_EQ(db.regular->GetFlushAbility(), storage::FlushAbility::kNoNewData);
+    DCHECK_EQ(
+        db.regular->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kFalse),
+        storage::FlushAbility::kNoNewData);
     regular_db_ = db.regular;
     loader_.state_.store(TransactionLoaderState::kLoading, std::memory_order_release);
     CHECK_OK(yb::Thread::Create(
@@ -165,8 +167,12 @@ class TransactionLoader::Executor {
       current_key_.Clear();
       docdb::AppendTransactionKeyPrefix(id, &current_key_);
       if (key.empty()) { // The key only contains a transaction id - it is metadata record.
-        if (FLAGS_TEST_inject_load_transaction_delay_ms > 0) {
-          std::this_thread::sleep_for(FLAGS_TEST_inject_load_transaction_delay_ms * 1ms);
+        // Re-reads the flag, so a test can change the delay while the loader waits.
+        for (auto start = std::chrono::steady_clock::now();
+             std::chrono::steady_clock::now() <
+                 start + FLAGS_TEST_inject_load_transaction_delay_ms * 1ms;) {
+          RETURN_NOT_OK(CheckForShutdown());
+          std::this_thread::sleep_for(10ms);
         }
         RETURN_NOT_OK(LoadTransaction(id));
         ++loaded_transactions;
@@ -228,7 +234,9 @@ class TransactionLoader::Executor {
 
         FillMissingApplyOpId(*txn_id, state.get_ptr());
 
-        auto it = loader_.pending_applies_.emplace(*txn_id, *state).first;
+        // TODO(#40921): Set resume_states from the progress of the vector indexes.
+        auto it = loader_.pending_applies_.emplace(
+            *txn_id, docdb::PendingApplyState { *state, nullptr }).first;
 
         VLOG_WITH_PREFIX(4) << "Loaded pending apply for " << *txn_id << ": "
                             << it->second.ToString();
@@ -255,7 +263,8 @@ class TransactionLoader::Executor {
     }
     if (!regular_flushed_op_id_) {
       regular_flushed_op_id_ = docdb::MaxPersistentOpIdForDb(
-          regular_db_, /* invalid_if_no_new_data= */ false);
+          regular_db_, /* invalid_if_no_new_data= */ false,
+          storage::IncludeMemTableWithoutEntries::kTrue);
     }
     if (regular_flushed_op_id_->empty()) {
       // Not expected: the file holding the state has a frontier. Without an op id the remaining
@@ -508,7 +517,7 @@ Status TransactionLoader::WaitAllLoaded(CoarseTimePoint deadline) {
   return WaitLoaded(TransactionId::Max(), deadline);
 }
 
-std::optional<docdb::ApplyStateWithCommitInfo> TransactionLoader::GetPendingApply(
+std::optional<docdb::PendingApplyState> TransactionLoader::GetPendingApply(
     const TransactionId& id) const {
   if (pending_applies_removed_.load(std::memory_order_acquire)) {
     return std::nullopt;
@@ -521,7 +530,7 @@ std::optional<docdb::ApplyStateWithCommitInfo> TransactionLoader::GetPendingAppl
   return it->second;
 }
 
-std::optional<docdb::ApplyStateWithCommitInfo> TransactionLoader::TakePendingApply(
+std::optional<docdb::PendingApplyState> TransactionLoader::TakePendingApply(
     const TransactionId& id) {
   DCHECK_EQ(state_.load(std::memory_order_acquire), TransactionLoaderState::kCompleted);
   if (pending_applies_removed_.load(std::memory_order_acquire)) {
@@ -536,7 +545,7 @@ std::optional<docdb::ApplyStateWithCommitInfo> TransactionLoader::TakePendingApp
 }
 
 void TransactionLoader::AddPendingApply(
-    const TransactionId& id, const docdb::ApplyStateWithCommitInfo& apply) {
+    const TransactionId& id, const docdb::PendingApplyState& apply) {
   LOG_IF(DFATAL, pending_applies_removed_.load(std::memory_order_acquire))
       << "Pending apply added after pending applies were taken: " << id;
   std::lock_guard lock(pending_applies_mtx_);

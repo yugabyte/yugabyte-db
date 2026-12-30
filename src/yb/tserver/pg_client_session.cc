@@ -34,6 +34,7 @@
 
 #include "yb/client/batcher.h"
 #include "yb/client/client.h"
+#include "yb/client/client_utils.h"
 #include "yb/client/error.h"
 #include "yb/client/namespace_alterer.h"
 #include "yb/client/session.h"
@@ -71,6 +72,8 @@
 #include "yb/rpc/serialization.h"
 #include "yb/rpc/sidecars.h"
 #include "yb/rpc/scheduler.h"
+
+#include "yb/tablet/transaction_coordinator.h"
 
 #include "yb/tserver/pg_client.messages.h"
 #include "yb/tserver/pg_create_table.h"
@@ -183,6 +186,10 @@ DEFINE_test_flag(bool, pause_perform_with_paging_state, false,
     "Pause Perform requests that contain a read operation with a "
     "paging state, until the flag is reset.");
 
+DEFINE_test_flag(bool, pause_perform_with_packed_rows, false,
+    "Pause Perform requests that contain a write operation with packed rows, until the flag is "
+    "reset.");
+
 DEFINE_test_flag(bool, pause_session_lock_after_release, false,
     "Pause after releasing session object lock.");
 
@@ -206,6 +213,7 @@ DECLARE_bool(ysql_yb_enable_ddl_atomicity_infra);
 DECLARE_bool(ysql_yb_allow_replication_slot_lsn_types);
 DECLARE_bool(ysql_yb_allow_replication_slot_ordering_modes);
 DECLARE_bool(ysql_yb_enable_advisory_locks);
+DECLARE_bool(ysql_lease_reject_stale_ops);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
@@ -213,6 +221,7 @@ DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
 DECLARE_string(ysql_sequence_cache_method);
 
 DECLARE_uint64(rpc_max_message_size);
+DECLARE_uint64(transaction_heartbeat_usec);
 
 DECLARE_int32(tserver_yb_client_default_timeout_ms);
 DECLARE_int32(txn_print_trace_every_n);
@@ -246,11 +255,11 @@ constexpr const size_t kPgSequenceIsCalledColIdx = 3;
 const std::string kTxnLogPrefixTagSource("Session ");
 client::LogPrefixName kTxnLogPrefixTag = client::LogPrefixName::Build<&kTxnLogPrefixTagSource>();
 
-using UsedReadTimeApplier = std::function<void(TabletReadTime&&)>;
+using UsedReadTimeApplier = std::function<void(client::TabletReadTime&&)>;
 
 struct UsedReadTime {
   simple_spinlock lock;
-  std::optional<TabletReadTime> data GUARDED_BY(lock);
+  std::optional<client::TabletReadTime> data GUARDED_BY(lock);
   size_t signature GUARDED_BY(lock) = 0;
 };
 
@@ -293,7 +302,9 @@ Status TryAppendTxnConflictOpIndex(
         const auto ops_end = ops.end();
         const auto op_it = std::find_if(
             ops.begin(), ops_end,
-            [failed_op = &error->failed_op()](const auto& op) {return op.op.get() == failed_op; });
+            [failed_op = error->failed_op().SplitOrigin()](const auto& op) {
+              return op.op.get() == failed_op;
+            });
 
         if (PREDICT_FALSE(op_it == ops_end)) {
           LOG(DFATAL) << "Unknown operation failed with conflict";
@@ -336,6 +347,19 @@ void MaybePauseReadWithPagingStateForTesting(const PgPerformRequestMsg& req) {
     }
     if (read->has_paging_state()) {
       TEST_PAUSE_IF_FLAG(TEST_pause_perform_with_paging_state);
+      return;
+    }
+  }
+}
+
+void MaybePauseWriteWithPackedRowsForTesting(const PgPerformRequestMsg& req) {
+  if (PREDICT_TRUE(!ANNOTATE_UNPROTECTED_READ(FLAGS_TEST_pause_perform_with_packed_rows))) {
+    return;
+  }
+
+  for (const auto& op : req.ops()) {
+    if (op.has_write() && !op.write().packed_rows().empty()) {
+      TEST_PAUSE_IF_FLAG(TEST_pause_perform_with_packed_rows);
       return;
     }
   }
@@ -436,7 +460,7 @@ class VectorIndexQuery {
   }
 
   Status ProcessResponse(
-      const PgClientSessionOperations& ops, TabletReadTime* used_read_time,
+      const PgClientSessionOperations& ops, client::TabletReadTime* used_read_time,
       PgPerformResponseMsg& resp, rpc::Sidecars& sidecars) {
     VLOG_WITH_FUNC(4) << "Resp: " << resp.ShortDebugString();
     active_ = false;
@@ -647,7 +671,7 @@ class VectorIndexQuery {
   }
 
   void ProcessOperationsResponse(
-      const PgClientSessionOperations& ops, TabletReadTime* used_read_time) {
+      const PgClientSessionOperations& ops, client::TabletReadTime* used_read_time) {
     for (const auto& op : ops) {
       auto op_sidecars = sidecars_->Extract(*op.op->sidecar_index());
       auto& op_resp = op.op->response();
@@ -677,7 +701,9 @@ class VectorIndexQuery {
       // may find rows the earlier one missed, so a skipped row may be returned again. Keep only
       // the rows farther than all fetched before. Rows the re-run newly finds within that distance
       // are lost, as approximate search allows, and so are ties past
-      // vector_index_max_extra_tied_results.
+      // vector_index_max_extra_tied_results. A compaction that moves a cosine vector between
+      // chunks with and without VectorLSMChunkPB::vectors_normalized can change its distance in
+      // the last bits, so a row at the page boundary may be returned twice.
       const auto skip_distances_up_to = partition_state.max_fetched_distance;
       const auto dropped_before = partition_state.number_of_vectors_dropped;
       size_t sidecar_offset = 8;
@@ -751,6 +777,8 @@ concept QueryTraitsType = requires {
   typename T::RespPB;
   { T::kMethodName } -> std::convertible_to<const char*>;
   { T::kReqType } -> std::convertible_to<PgSharedExchangeReqType>;
+  { T::kTrackWaitStateUntilResponse } -> std::convertible_to<bool>;
+  { T::AshTracker() } -> std::same_as<ash::WaitStateTracker&>;
 };
 
 struct PerformQueryTraits {
@@ -758,6 +786,10 @@ struct PerformQueryTraits {
   using RespPB = PgPerformResponseMsg;
   static constexpr const char* kMethodName = "Perform";
   static constexpr auto kReqType = PgSharedExchangeReqType::PERFORM;
+  // Work done after the handler returns is sampled via the downstream tablet RPCs, so the Perform
+  // itself is only sampled while the handler runs.
+  static constexpr bool kTrackWaitStateUntilResponse = false;
+  static ash::WaitStateTracker& AshTracker() { return ash::SharedMemoryPgPerformTracker(); }
 };
 
 struct ObjectLockQueryTraits {
@@ -765,6 +797,12 @@ struct ObjectLockQueryTraits {
   using RespPB = PgAcquireObjectLockResponseMsg;
   static constexpr const char* kMethodName = "AcquireObjectLock";
   static constexpr auto kReqType = PgSharedExchangeReqType::ACQUIRE_OBJECT_LOCK;
+  // The lock may be granted asynchronously after the handler returns (wait queue, global lock via
+  // master), and that wait is only visible through this request's wait state.
+  static constexpr bool kTrackWaitStateUntilResponse = true;
+  static ash::WaitStateTracker& AshTracker() {
+    return ash::SharedMemoryPgAcquireObjectLockTracker();
+  }
 };
 
 using ResponseSender = std::function<void()>;
@@ -855,7 +893,7 @@ struct QueryData<PerformQueryTraits> final : public QueryDataBase<PerformQueryTr
         table_cache(table_cache_) {}
 
   void FlushDone(client::FlushStatus* flush_status) {
-    TabletReadTime used_read_time;
+    client::TabletReadTime used_read_time;
     if (VLOG_IS_ON(3)) {
       std::vector<std::string> status_strings;
       for (const auto& error : flush_status->errors) {
@@ -905,7 +943,7 @@ struct QueryData<PerformQueryTraits> final : public QueryDataBase<PerformQueryTr
   }
 
  private:
-  Status ProcessResponse(TabletReadTime* used_read_time) {
+  Status ProcessResponse(client::TabletReadTime* used_read_time) {
     RETURN_NOT_OK(HandleResponse(used_read_time));
     if (used_in_txn_limit) {
       resp.set_used_in_txn_limit_ht(used_in_txn_limit.ToUint64());
@@ -953,7 +991,7 @@ struct QueryData<PerformQueryTraits> final : public QueryDataBase<PerformQueryTr
     return Status::OK();
   }
 
-  Status HandleResponse(TabletReadTime* used_read_time) {
+  Status HandleResponse(client::TabletReadTime* used_read_time) {
     int idx = -1;
     for (const auto& op : ops) {
       ++idx;
@@ -968,19 +1006,21 @@ struct QueryData<PerformQueryTraits> final : public QueryDataBase<PerformQueryTr
       }
       // In case of write operations, increase mutation counters for non-index relations.
       if (!op.op->read_only() && !op.op->table()->IsIndex() && pg_node_level_mutation_counter) {
-        const auto& table_id = down_cast<const client::YBPgsqlWriteOp&>(*op.op).table()->id();
+        const auto& write_op = down_cast<const client::YBPgsqlWriteOp&>(*op.op);
+        const auto& table_id = write_op.table()->id();
+        const auto num_rows = write_op.NumRows();
 
         VLOG_WITH_PREFIX(4)
             << "Increasing "
             << (transaction ? "transaction's mutation counters" : "pg_node_level_mutation_counter")
-            << " by 1 for table_id: " << table_id;
+            << " by " << num_rows << " for table_id: " << table_id;
 
         // If there is no distributed transaction, it means we can directly update the TServer
         // level aggregate. Otherwise increase the transaction level aggregate.
         if (!transaction) {
-          pg_node_level_mutation_counter->Increase(table_id, 1);
+          pg_node_level_mutation_counter->Increase(table_id, num_rows);
         } else {
-          transaction->IncreaseMutationCounts(subtxn_id, table_id, 1);
+          transaction->IncreaseMutationCounts(subtxn_id, table_id, num_rows);
         }
       }
       if (op.op->response().is_backfill_batch_done() &&
@@ -1112,6 +1152,14 @@ class SharedExchangeQuery : public std::enable_shared_from_this<SharedExchangeQu
   }
 
   const AshMetadataPB& ash_metadata() const { return ash_metadata_; }
+
+  // Keeps the wait state sampled by ASH until the response is sent. Must be called before the
+  // request is handed off for processing.
+  void TrackWaitStateUntilResponse(const ash::WaitStateInfoPtr& wait_state) {
+    DCHECK(!ash_tracking_);
+    ash_tracking_.emplace(T::AshTracker(), wait_state);
+  }
+
   const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& trace_span() const {
     return trace_span_;
   }
@@ -1120,6 +1168,7 @@ class SharedExchangeQuery : public std::enable_shared_from_this<SharedExchangeQu
   void SendResponse() {
     EndSharedMemSpan(
         &trace_span_, resp_.has_status() ? StatusFromPB(resp_.status()) : Status::OK());
+    ash_tracking_.reset();
     responded_ = true;
   }
 
@@ -1193,6 +1242,8 @@ class SharedExchangeQuery : public std::enable_shared_from_this<SharedExchangeQu
   AshMetadataPB ash_metadata_;
   // Started only when the request carried a valid trace context; ended by SendResponse.
   opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> trace_span_;
+  // Set by TrackWaitStateUntilResponse; reset by SendResponse.
+  std::optional<ash::ScopedWaitStateTracking> ash_tracking_;
   rpc::Sidecars sidecars_;
   std::weak_ptr<PgClientSession> session_;
   SharedExchange& exchange_;
@@ -1257,7 +1308,7 @@ PgClientSessionKind GetSessionKindBasedOnDDLOptions(const PgFinishTransactionReq
 UsedReadTimeApplier BuildUsedReadTimeApplier(
     std::weak_ptr<UsedReadTime> used_read_time, size_t signature) {
   return [used_read_time_weak = std::move(used_read_time), signature](
-      TabletReadTime&& read_time_data) {
+      client::TabletReadTime&& read_time_data) {
     const auto used_read_time_ptr = used_read_time_weak.lock();
     if (!used_read_time_ptr) {
       return;
@@ -1362,6 +1413,13 @@ class TransactionProvider {
   void ResetObjectLockRegistration() {
     std::lock_guard lock(object_lock_registration_->mutex);
     object_lock_registration_->guard.reset();
+  }
+
+  void ResolveObjectLockRegistration() {
+    std::lock_guard lock(object_lock_registration_->mutex);
+    if (object_lock_registration_->guard) {
+      object_lock_registration_->guard->ResolveOwnerInfo();
+    }
   }
 
   Result<TransactionMetadata> NextTxnMetaForPlain(
@@ -1747,24 +1805,13 @@ bool IsReadPointResetRequested(const ReadTimeOptionsPB& read_time_options) {
   return read_time_options.has_read_time() && !read_time_options.read_time().has_read_ht();
 }
 
-[[nodiscard]] auto DoTrackSharedMemoryPgMethodExecution(
-    const std::shared_ptr<yb::ash::WaitStateInfo>& wait_state, const AshMetadataPB& metadata,
-    const char* method_name) {
+void InitSharedMemoryPgWaitState(
+    ash::WaitStateInfo& wait_state, const AshMetadataPB& metadata, const char* method_name) {
   static std::atomic<int64_t> next_rpc_id{0};
-  DCHECK(wait_state);
-  wait_state->UpdateMetadataFromPB(metadata);
-  wait_state->UpdateMetadata(
+  wait_state.UpdateMetadataFromPB(metadata);
+  wait_state.UpdateMetadata(
     {.rpc_request_id = next_rpc_id.fetch_add(1, std::memory_order_relaxed)});
-  wait_state->UpdateAuxInfo({.method = method_name});
-  ash::SharedMemoryPgPerformTracker().Track(wait_state);
-  return MakeOptionalScopeExit(
-      [wait_state] { ash::SharedMemoryPgPerformTracker().Untrack(wait_state); });
-}
-
-template <QueryTraitsType T>
-[[nodiscard]] auto TrackSharedMemoryPgMethodExecution(
-    const std::shared_ptr<yb::ash::WaitStateInfo>& wait_state, const AshMetadataPB& metadata) {
-  return DoTrackSharedMemoryPgMethodExecution(wait_state, metadata, T::kMethodName);
+  wait_state.UpdateAuxInfo({.method = method_name});
 }
 
 struct GetOpTablespaceOid {
@@ -2100,6 +2147,9 @@ class PgClientSession::Impl {
       alterer->part_of_transaction(txn);
     }
     alterer->part_of_sub_transaction(req.options().active_sub_transaction_id());
+    if (req.innermost_savepoint_sub_transaction_id()) {
+      alterer->innermost_savepoint_sub_transaction(req.innermost_savepoint_sub_transaction_id());
+    }
     if (req.increment_schema_version()) {
       alterer->set_increment_schema_version();
     }
@@ -2166,6 +2216,27 @@ class PgClientSession::Impl {
       const PgTruncateTableRequestPB& req, PgTruncateTableResponsePB* resp,
       rpc::RpcContext* context) {
     return client_.TruncateTable(PgObjectId::GetYbTableIdFromPB(req.table_id()));
+  }
+
+  Status AlterPublicationModifyTables(
+      const PgAlterPublicationModifyTablesRequestPB& req,
+      PgAlterPublicationModifyTablesResponsePB* resp, rpc::RpcContext* context) {
+    RETURN_NOT_OK(SetupSessionForDdl(
+        req.use_regular_transaction_block(), req.options(), context->GetClientDeadline()));
+    const auto* metadata = VERIFY_RESULT(GetDdlTransactionMetadata(
+        true /* use_transaction */, req.use_regular_transaction_block(),
+        context->GetClientDeadline(),
+        IsTxnUsingTableLocks(req.options().using_table_locks_globally()),
+        GetDeferReadPoint(req)));
+    TableIds tables_to_add(req.added_table_ids().begin(), req.added_table_ids().end());
+    TableIds tables_to_drop(req.dropped_table_ids().begin(), req.dropped_table_ids().end());
+    const auto master_time = VERIFY_RESULT(client_.AlterPublicationModifyTables(
+        GetPgsqlNamespaceId(req.database_oid()), req.publication_name(), tables_to_add,
+        tables_to_drop, *metadata, clock()->Now(), context->GetClientDeadline()));
+    if (master_time.is_valid()) {
+      clock()->Update(master_time);
+    }
+    return Status::OK();
   }
 
   Status CreateReplicationSlot(
@@ -3099,9 +3170,15 @@ class PgClientSession::Impl {
     auto wait_state = yb::ash::WaitStateInfo::CreateIfAshIsEnabled<yb::ash::WaitStateInfo>();
     ADOPT_WAIT_STATE(wait_state);
     SCOPED_WAIT_STATUS(OnCpu_Active);
-    auto track_guard = wait_state
-        ? TrackSharedMemoryPgMethodExecution<T>(wait_state, query.ash_metadata())
-        : std::nullopt;
+    std::optional<ash::ScopedWaitStateTracking> track_guard;
+    if (wait_state) {
+      InitSharedMemoryPgWaitState(*wait_state, query.ash_metadata(), T::kMethodName);
+      if constexpr (T::kTrackWaitStateUntilResponse) {
+        query.TrackWaitStateUntilResponse(wait_state);
+      } else {
+        track_guard.emplace(T::AshTracker(), wait_state);
+      }
+    }
     if (PREDICT_FALSE(context_.TEST_mock_service != nullptr) &&
         VERIFY_RESULT(TEST_HandleSharedQueryMocks(
             context_.TEST_mock_service, *data, deadline))) {
@@ -3119,8 +3196,11 @@ class PgClientSession::Impl {
     auto query = SharedExchangeQuery<T>::MakeShared(
         SharedSessionFromThis(), exchange, stats_exchange_response_size(),
         shared_exchange_queries_);
-    const auto status = DoHandleSharedExchangeQuery(
-        precondition_waiter, *query, input, size, id(), pid_, std::forward<Args>(args)...);
+    auto status = CheckSessionTxnNotAborted();
+    if (status.ok()) {
+      status = DoHandleSharedExchangeQuery(
+          precondition_waiter, *query, input, size, id(), pid_, std::forward<Args>(args)...);
+    }
     if (!status.ok()) {
       query->SendErrorResponse(status);
     }
@@ -3309,6 +3389,8 @@ class PgClientSession::Impl {
     RSTATUS_DCHECK(
         options.read_time_options().read_time_serial_no() == kInvalidReadTimeSerialNo,
         IllegalState, "Object lock RPCs must not carry a read time serial no");
+
+    transaction_provider_.ResolveObjectLockRegistration();
 
     auto primary_session_kind = GetSessionKindBasedOnDDLOptions(
         options.ddl_mode(), options.ddl_use_regular_transaction_block());
@@ -3570,6 +3652,67 @@ class PgClientSession::Impl {
       }
     }
     big_shared_mem_expiration_task_.StartShutdown();
+  }
+
+  // The session level txn holds the session's advisory locks and session object locks. Once it got
+  // aborted in the background (e.g. yb_cancel_transaction, or expired for missed heartbeats), the
+  // advisory locks are released and deadlock detection no longer accounts for the session object
+  // locks, so it isn't safe for the session to continue. Fail the session's requests, which
+  // terminates the pg backend. The session is then cleaned up as usual once the backend is gone.
+  //
+  // Heartbeat errors other than the txn being expired/aborted are retried without bound, so while
+  // the status tablet is unreachable the txn doesn't learn that it expired. Fail the requests once
+  // the txn could have expired instead.
+  Status CheckSessionTxnNotAborted() const {
+    const auto* txn = session_txn_.load(std::memory_order_acquire);
+    if (!txn) {
+      return Status::OK();
+    }
+    const auto last_heartbeat_send_time = txn->LastSuccessfulHeartbeatSendTime();
+    if (!last_heartbeat_send_time.ok()) {
+      if (!session_txn_termination_logged_.test_and_set(std::memory_order_relaxed)) {
+        LOG(WARNING) << "Session level transaction " << txn->id() << " of session " << id_
+                     << " was aborted, terminating the session";
+      }
+    } else {
+      // The txn can't expire before its first heartbeat creates it at the status tablet, and no
+      // lock is granted to it before that either.
+      if (*last_heartbeat_send_time == CoarseTimePoint::max()) {
+        return Status::OK();
+      }
+      const auto since_heartbeat = CoarseMonoClock::now() - *last_heartbeat_send_time;
+      if (since_heartbeat < SessionTxnHeartbeatTimeout()) {
+        return Status::OK();
+      }
+      if (!session_txn_termination_logged_.test_and_set(std::memory_order_relaxed)) {
+        LOG(WARNING) << "Session level transaction " << txn->id() << " of session " << id_
+                     << " had no successful heartbeat for " << MonoDelta(since_heartbeat)
+                     << ", terminating the session";
+      }
+    }
+    // Same error as for an unknown session, so that the pg backend terminates.
+    return STATUS(
+        InvalidArgument,
+        Format("Connection terminated as the session level transaction of session $0 was aborted",
+               id_),
+        Slice(), PgsqlError(YBPgErrorCode::YB_PG_CONNECTION_DOES_NOT_EXIST));
+  }
+
+  // The coordinator expires a txn that it has not heard from for the transaction timeout. A
+  // heartbeat reaches the coordinator after it is sent, so the session level txn can't expire
+  // before the send time of its latest successful heartbeat plus the timeout. Stop up to a
+  // heartbeat period short of that, for clock drift and for flag values differing between nodes,
+  // while staying above the heartbeat period so that healthy heartbeats keep the session alive.
+  static CoarseDuration SessionTxnHeartbeatTimeout() {
+    using std::chrono::microseconds;
+    const auto timeout = tablet::GetTransactionTimeout();
+    if (timeout >= std::chrono::duration_cast<microseconds>(CoarseDuration::max())) {
+      return CoarseDuration::max();
+    }
+    const microseconds heartbeat_period(FLAGS_transaction_heartbeat_usec);
+    const auto margin =
+        std::clamp((timeout - heartbeat_period) / 2, microseconds::zero(), heartbeat_period);
+    return std::chrono::duration_cast<CoarseDuration>(timeout - margin);
   }
 
   bool ReadyToShutdown() {
@@ -3895,8 +4038,10 @@ class PgClientSession::Impl {
     VLOG(5) << "Perform request: " << data->req.ShortDebugString();
 
     RETURN_NOT_OK(ValidateRequestForXCluster(options, data));
+    RETURN_NOT_OK(CheckYsqlLease());
 
     MaybePauseReadWithPagingStateForTesting(data->req);
+    MaybePauseWriteWithPackedRowsForTesting(data->req);
 
     const auto database_oid = EnsureSessionDatabase(options);
     // Only the session's own exchange thread may be moved into the database's cgroup, never an RPC
@@ -4033,7 +4178,7 @@ class PgClientSession::Impl {
     // request on this session. An empty read time is its "request has finished with error" case.
     CancelableScopeExit applier_se{[data] {
       if (data->used_read_time_applier) {
-        data->used_read_time_applier(TabletReadTime{});
+        data->used_read_time_applier(client::TabletReadTime{});
       }
     }};
     data->used_in_txn_limit = in_txn_limit;
@@ -4212,7 +4357,11 @@ class PgClientSession::Impl {
     auto& txn = session_data.transaction;
     if (!txn) {
       txn = transaction_provider_.Take<kSessionKind>(deadline);
+      DCHECK(!session_txn_holder_) << "Session level transaction is created once per session";
+      session_txn_holder_ = txn;
+      session_txn_.store(txn.get(), std::memory_order_release);
       txn->SetLogPrefixTag(kTxnLogPrefixTag, id_);
+      txn->SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
       txn->InitPgSessionRequestVersion();
       // Set the start time (epoch microseconds, like pg_txn_start_us) before initializing the
       // transaction to allow start time to be propagated to txn coordinator.
@@ -4534,13 +4683,6 @@ class PgClientSession::Impl {
       txn = nullptr;
     }
 
-    // TODO(advisory-locks): The session level transaction could get aborted in the background, for
-    // instance, it could happen if the heartbeats get delayed due to load etc. If we decide to
-    // honor the assumption that all session advisory locks taken in the past are active till the
-    // ysql session ends, then we need to explicitly check status of pg_session_transaction_, if
-    // exists, and fail all read/write ops if pg_session_transaction_ has failed.
-    //
-    // Refer https://github.com/yugabyte/yugabyte-db/issues/25566 for details.
     if (isolation == IsolationLevel::NON_TRANSACTIONAL) {
       return Status::OK();
     }
@@ -4691,6 +4833,7 @@ class PgClientSession::Impl {
     auto& session = Session(kind);
     if (!session) {
       session = CreateSession(&client_, deadline, clock(), arena);
+      session->SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
     } else {
       session->SetDeadline(deadline);
       session->ResetArena(arena);
@@ -4745,7 +4888,7 @@ class PgClientSession::Impl {
     if (!plain_session_used_read_time_.pending_update) {
       return Status::OK();
     }
-    TabletReadTime read_time_data;
+    client::TabletReadTime read_time_data;
     {
       auto& used_read_time = plain_session_used_read_time_.value;
       std::lock_guard guard(used_read_time.lock);
@@ -4890,6 +5033,12 @@ class PgClientSession::Impl {
       txn = transaction_provider_.Take<PgClientSessionKind::kPlain>(
           TransactionFullLocality::RegionLocal(), deadline);
       VLOG_WITH_PREFIX_AND_FUNC(1) << "Consuming re-usable kPlain txn " << txn->id();
+    }
+
+    // Checked while the transaction is still attached to the session, so that the abort PG sends
+    // after a refused commit cleans it up.
+    if (is_commit) {
+      RETURN_NOT_OK(CheckYsqlLease());
     }
 
     // If this transaction executed a DDL statement, then cleanup the ddl_txn_metadata_ post
@@ -5206,6 +5355,39 @@ class PgClientSession::Impl {
     if (auto origination_info = MakeOriginationInfo(origination_ht); origination_info.IsSet()) {
       txn.SetOriginationInfo(origination_info);
     }
+    txn.SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
+  }
+
+  // The lease epoch this session stamps its work with, 0 for none.  Lease epoch floors, and so the
+  // checks on the stamp, only exist with object locking.
+  uint64_t YsqlLeaseEpochToStamp() const {
+    return IsObjectLockingEnabled() ? lease_epoch_ : 0;
+  }
+
+  // Refuses to send this session's work once the YSQL lease epoch the session was created under
+  // is no longer this TServer's live lease epoch.  Such a session is about to be killed, but that
+  // can lag; meanwhile master may have granted conflicting DDL locks, whose holders would not see
+  // this session's work.  The TServers serving the work check its stamp too (see
+  // YsqlLeaseStampPB), since the lease can be lost after this check passes.
+  Status CheckYsqlLease() const {
+    if (!FLAGS_ysql_lease_reject_stale_ops || !IsObjectLockingEnabled()) {
+      return Status::OK();
+    }
+    // Fails only when there is no YSQL lease at all: on master, and with the lease disabled.
+    auto lease_info = context_.tablet_server.GetYSQLLeaseInfo();
+    if (!lease_info.ok()) {
+      return Status::OK();
+    }
+    if (!lease_info->IsLiveNow() || lease_info->lease_epoch != lease_epoch_) {
+      return STATUS_EC_FORMAT(
+          IllegalState, TabletServerError(TabletServerErrorPB::INVALID_YSQL_LEASE),
+          "PG session was created under YSQL lease epoch $0, but this tablet server's YSQL "
+          "lease $1",
+          lease_epoch_,
+          lease_info->IsLiveNow() ? Format("epoch is now $0", lease_info->lease_epoch)
+                                  : std::string("is not live"));
+    }
+    return Status::OK();
   }
 
   template <class Req>
@@ -5260,6 +5442,12 @@ class PgClientSession::Impl {
   client::YBClient& client_;
   const PgClientSessionContext& context_;
   const std::weak_ptr<PgClientSession> shared_this_;
+  // The session level txn, for CheckSessionTxnNotAborted(), which runs without the session lock
+  // and so can't read session_data.transaction. Published once the txn is created, and kept alive
+  // by session_txn_holder_ until the session is destroyed.
+  std::atomic<const client::YBTransaction*> session_txn_{nullptr};
+  client::YBTransactionPtr session_txn_holder_;
+  mutable std::atomic_flag session_txn_termination_logged_;
   const uint64_t id_;
   const pid_t pid_;
   const uint64_t lease_epoch_;
@@ -5385,6 +5573,10 @@ std::pair<uint64_t, std::byte*> PgClientSession::ObtainBigSharedMemorySegment(si
 
 void PgClientSession::StartShutdown(bool pg_service_shutting_down) {
   return impl_->StartShutdown(pg_service_shutting_down);
+}
+
+Status PgClientSession::CheckSessionTxnNotAborted() const {
+  return impl_->CheckSessionTxnNotAborted();
 }
 
 bool PgClientSession::ReadyToShutdown() const {

@@ -151,6 +151,18 @@ export const supportBundleQueryKey = {
     universeUuid,
     useV2Api,
     page
+  ],
+  estimate: (universeUuid: string, spec: unknown) => [
+    ...supportBundleQueryKey.ALL,
+    'estimate',
+    universeUuid,
+    spec
+  ],
+  detail: (universeUuid: string, bundleUuid: string) => [
+    ...supportBundleQueryKey.ALL,
+    'detail',
+    universeUuid,
+    bundleUuid
   ]
 };
 

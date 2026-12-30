@@ -1029,7 +1029,7 @@ class PgReadIndexInCreatingTxnTest
         "SET yb_enable_new_relation_fastpath_write_in_txn_blocks = $0",
         std::get<1>(GetParam()) ? "on" : "off"));
     if (std::get<2>(GetParam())) {
-      RETURN_NOT_OK(conn.Execute("SET force_parallel_mode = on"));
+      RETURN_NOT_OK(conn.Execute("SET debug_parallel_query = on"));
     }
     RETURN_NOT_OK(conn.ExecuteFormat(
         "SET statement_timeout = '$0s'", 30 * kTimeMultiplier));

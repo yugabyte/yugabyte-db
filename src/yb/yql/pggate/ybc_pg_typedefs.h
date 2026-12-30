@@ -413,6 +413,7 @@ typedef struct {
   bool (*HasProcessableAbortInterrupt)();
   /* xact.h */
   bool (*IsInParallelMode)();
+  uint32_t (*GetInnermostSavepointSubTransactionId)();
 } YbcPgCallbacks;
 
 typedef struct {
@@ -902,6 +903,10 @@ typedef struct {
   unsigned char top_level_node_id[16];
   // length of host should be equal to INET6_ADDRSTRLEN
   char host[46];
+  // With Ysql Connection Manager the client address changes with the logical client, so host,
+  // which is set once at backend startup, is not used. This is a pointer because postgres sets the
+  // value from a startup packet GUC, after pggate is initialized.
+  const bool* is_conn_mgr_client;
 } YbcPgAshConfig;
 
 typedef struct {
@@ -1032,12 +1037,12 @@ typedef struct {
   const char* tgt_owner;
 } YbcCloneInfo;
 
-// A thread-safe way to cache compiled regexes.
-typedef struct {
-  void* array;
-} YbcPgThreadLocalRegexpCache;
-
-typedef void (*YbcPgThreadLocalRegexpCacheCleanup)(YbcPgThreadLocalRegexpCache*);
+/*
+ * Compiled regexes live in a __thread array in regexp.c. __thread has no
+ * destructor, so the tserver thread-local that owns this callback deletes the
+ * cache memory context when the thread exits.
+ */
+typedef void (*YbcPgThreadLocalRegexpCacheCleanup)(void);
 
 
 typedef struct {

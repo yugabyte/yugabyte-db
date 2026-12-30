@@ -249,6 +249,8 @@ extern bool IsYBRelation(Relation relation);
  */
 extern bool IsYBBackedRelation(Relation relation);
 
+extern void YbRejectPageAccess(Relation relation);
+
 /*
  * Returns whether a relation is TEMP table
  */
@@ -492,6 +494,15 @@ bool		YBShouldRestartAllChildrenIfOneCrashes();
  */
 void		YbSetConnectedToTemplateDb();
 bool		YbIsConnectedToTemplateDb();
+
+/*
+ * errhint() for an unsupported-feature error, for use inside ereport().
+ *
+ *     issue > 0:   GitHub issue # issue tracks the feature.
+ *     issue == -1: No GitHub issue has been assigned yet.
+ *     issue == -2: Use extra_hint (e.g. the feature is turned off by a flag).
+ */
+extern int	YbErrhintForNotSupported(int issue, const char *extra_hint);
 
 /*
  * Get the database name for a relation id (accounts for system databases and
@@ -863,10 +874,13 @@ extern bool yb_test_invalidate_relcache_in_planner;
 extern bool yb_test_fail_next_inc_catalog_version;
 
 /*
- * This number times disable_cost is added to the cost for some unsupported
- * ybgin index scans.
+ * Number of disabled nodes that a ybgin index scan adds to its path when cost
+ * estimation finds that ybgin cannot execute the scan (#7850).  The default of
+ * 2 ranks such a path below any path with only one disabled node, such as a
+ * seq scan with enable_seqscan off, whatever the costs.  Tests set 0 to force
+ * such scans.
  */
-extern double yb_test_ybgin_disable_cost_factor;
+extern int	yb_test_ybgin_unsupported_disabled_nodes;
 
 /*
  * Block the given index creation phase.
@@ -966,6 +980,8 @@ extern bool yb_test_walsender_keepalive_after_each_record;
 */
 extern bool yb_enable_ddl_atomicity_infra;
 
+extern bool yb_enable_alter_table_rewrite;
+
 /* Enable shared replication origin write tagging. */
 extern bool yb_enable_replication_origin_shared;
 
@@ -1063,6 +1079,12 @@ extern bool yb_always_increment_catalog_version_on_ddl;
  * caching behavior.
  */
 extern bool yb_enable_negative_catcache_entries;
+
+/*
+ * Fetch limits for parallel scans.
+ */
+extern int yb_parallel_fetch_row_limit;
+extern int yb_parallel_fetch_size_limit;
 
 typedef struct YBUpdateOptimizationOptions
 {
@@ -1201,6 +1223,7 @@ typedef enum YbDdlMode
 
 void		YBIncrementDdlNestingLevel(YbDdlMode mode);
 void		YBDecrementDdlNestingLevel();
+extern void YbClearDdlStateBeforeRetry();
 
 extern void YBAddDdlTxnState(YbDdlMode mode);
 extern void YBAddDdlTxnStateExtended(YbDdlMode mode, bool block_ddl_concurrency_in_db);
@@ -1341,6 +1364,12 @@ extern bool YBIsCollationValidNonC(Oid collation_id);
  * Check whether the DB collation is UTF-8.
  */
 extern bool YBIsDbLocaleDefault();
+
+/*
+ * OID of the "POSIX" collation in pg_collation.dat, which has no oid_symbol.
+ * It behaves exactly like C, so DocDB can evaluate it without the catalog.
+ */
+#define YB_POSIX_COLLATION_OID 951
 
 extern bool YBRequiresCacheToCheckLocale(Oid collation_id);
 
@@ -1660,7 +1689,7 @@ extern void HandleYBStatusAtErrorLevelImpl(YbcStatus status, int elevel, const c
 		AssertMacro(!IsMultiThreadedMode()); \
 		YbcStatus _status = (status); \
 		if (_status) \
-			HandleYBStatusAtErrorLevelImpl(_status, elevel, TEXTDOMAIN, __FILE__, __LINE__, PG_FUNCNAME_MACRO); \
+			HandleYBStatusAtErrorLevelImpl(_status, elevel, TEXTDOMAIN, __FILE__, __LINE__, __func__); \
 	} while (0)
 
 /*
@@ -1705,9 +1734,9 @@ extern void YbATCopyPrimaryKeyToCreateStmt(Relation rel,
 										   Relation pg_constraint,
 										   CreateStmt *create_stmt);
 
-extern void YbIndexSetNewRelfileNode(Relation indexRel, Oid relfileNodeId,
-									 bool yb_copy_split_options,
-									 YbOptSplit *preserved_index_split_options);
+extern void YbIndexSetNewRelfileNumber(Relation indexRel, Oid newRelfileNumber,
+									   bool yb_copy_split_options,
+									   YbOptSplit *preserved_index_split_options);
 
 /*
  * Returns the ordering type for a primary key. By default, the first element of
@@ -1723,9 +1752,9 @@ extern bool YbIsUpdateOptimizationEnabled();
 
 extern bool YbIsIocPushdownEnabled(OnConflictAction action);
 
-extern void YbRelationSetNewRelfileNode(Relation rel, Oid relfileNodeId,
-										bool yb_copy_split_options,
-										bool is_truncate);
+extern void YbRelationSetNewRelfileNumber(Relation rel, Oid newRelfileNumber,
+										  bool yb_copy_split_options,
+										  bool is_truncate);
 
 extern Relation YbGetRelationWithOverwrittenReplicaIdentity(Oid relid,
 															char replident);

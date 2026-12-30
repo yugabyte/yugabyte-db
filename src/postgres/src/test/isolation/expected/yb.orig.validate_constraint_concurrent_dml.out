@@ -42,13 +42,15 @@ step s2_show:
   SELECT id, v FROM t WHERE id >= 100 ORDER BY id;
   SELECT id, v FROM tb ORDER BY id;
 
-conname |convalidated
---------+------------
-t_pkey  |t           
-t_v_pos |t           
-tb_pkey |t           
-tb_v_pos|f           
-(4 rows)
+conname       |convalidated
+--------------+------------
+t_id_not_null |t           
+t_pkey        |t           
+t_v_pos       |t           
+tb_id_not_null|t           
+tb_pkey       |t           
+tb_v_pos      |f           
+(6 rows)
 
 id|v
 --+-
@@ -75,13 +77,15 @@ step s2_show:
   SELECT id, v FROM t WHERE id >= 100 ORDER BY id;
   SELECT id, v FROM tb ORDER BY id;
 
-conname |convalidated
---------+------------
-t_pkey  |t           
-t_v_pos |f           
-tb_pkey |t           
-tb_v_pos|f           
-(4 rows)
+conname       |convalidated
+--------------+------------
+t_id_not_null |t           
+t_pkey        |t           
+t_v_pos       |f           
+tb_id_not_null|t           
+tb_pkey       |t           
+tb_v_pos      |f           
+(6 rows)
 
 id|v
 --+-
@@ -111,11 +115,12 @@ step s2_show_tc:
   WHERE conrelid = 'tc'::regclass ORDER BY conname;
   SELECT id, v FROM tc WHERE id >= 100 ORDER BY id;
 
-conname |convalidated
---------+------------
-tc_pkey |t           
-tc_v_pos|t           
-(2 rows)
+conname       |convalidated
+--------------+------------
+tc_id_not_null|t           
+tc_pkey       |t           
+tc_v_pos      |t           
+(3 rows)
 
  id|  v
 ---+---

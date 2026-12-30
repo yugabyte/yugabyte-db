@@ -106,6 +106,11 @@ fi
 umask 0002
 
 echo "Test is running on host $HOSTNAME, arguments: $*"
+# What kind of machine the host is: set by run_tests_on_spark.py (python/yugabyte/worker_shape.py).
+# The line's format is fixed, for tools that read test logs.
+if [[ -n ${YB_TEST_WORKER_SHAPE:-} ]]; then
+  echo "Worker shape: $YB_TEST_WORKER_SHAPE"
+fi
 
 set_java_home
 set_test_invocation_id

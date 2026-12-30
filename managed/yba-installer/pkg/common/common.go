@@ -55,6 +55,11 @@ func Install(version string) error {
 		if err := Chown(YbactlLogFile(), user, user, false); err != nil {
 			return fmt.Errorf("could not set ownership of %s: %v", YbactlLogFile(), err)
 		}
+		// Root installs run system services, but the service user can still log in. Non-root
+		// installs enable linger below and need it to succeed.
+		if err := systemd.EnableLingerIfRemoveIPC(); err != nil {
+			return err
+		}
 	}
 
 	if err := createSoftwareInstallDirs(); err != nil {
@@ -274,6 +279,11 @@ func PreUpgrade(version string) error {
 		if err := Chown(YbactlLogFile(), user, user, false); err != nil {
 			return fmt.Errorf("could not set ownership of %s: %v", YbactlLogFile(), err)
 		}
+		// Installs from before linger was enabled for root installs get it here, before the upgrade
+		// restarts postgres.
+		if err := systemd.EnableLingerIfRemoveIPC(); err != nil {
+			return err
+		}
 	}
 	if err := createUpgradeDirs(); err != nil {
 		return err
@@ -298,11 +308,15 @@ func PreUpgrade(version string) error {
 
 }
 
-// PostUpgrade will update the active install symlink and remove old versions if needed
+// PostUpgrade updates the active symlink and data version file, and removes old versions if needed
 func PostUpgrade() {
 	if err := SetActiveInstallSymlink(); err != nil {
 		log.Warn("Error setting active symlink. " +
 			"Upgrade has completed but backups with version metadata may be affected.")
+	}
+	if err := CheckOrCreateDataVersionFile(); err != nil {
+		log.Warn(fmt.Sprintf("Upgrade has completed but recording version %s in %s failed: %s",
+			Version, DataVersionFile(), err.Error()))
 	}
 	PrunePastInstalls()
 }

@@ -116,6 +116,18 @@ public class NodeUniverseManagerTransportTest extends FakeDBApplication {
   }
 
   @Test
+  public void testTarToleratingFileChangedSurvivesAllTransports() {
+    // downloadRootFiles' shape, with a path the bash joins must quote.
+    List<String> command = new ArrayList<>(List.of("sudo"));
+    command.addAll(
+        NodeUniverseManager.tarToleratingFileChanged(
+            List.of("-czhf", "/tmp/root_files.tar.gz", "/var/log/messages", "/var/log/a b.log")));
+
+    assertSurvivesAllTransports(command, true);
+    assertSurvivesAllTransports(command, false);
+  }
+
+  @Test
   public void testYbAdminCommandSurvivesAllTransports() {
     List<String> command =
         Arrays.asList(
@@ -382,13 +394,14 @@ public class NodeUniverseManagerTransportTest extends FakeDBApplication {
     expected.code = 0;
     doReturn(expected)
         .when(nodeUniverseManager)
-        .runCommand(eq(node), eq(universe), anyList(), any(), eq(false));
+        .runCommand(NodeUniverseContextMatchers.forNode(node, universe), anyList(), eq(false));
 
     ShellResponse response =
         nodeUniverseManager.runYsqlBatchCommands(
             node, universe, "yugabyte", List.of("SELECT 1;"), 300L, false, false);
 
     assertEquals(expected, response);
-    verify(nodeUniverseManager).runCommand(eq(node), eq(universe), anyList(), any(), eq(false));
+    verify(nodeUniverseManager)
+        .runCommand(NodeUniverseContextMatchers.forNode(node, universe), anyList(), eq(false));
   }
 }

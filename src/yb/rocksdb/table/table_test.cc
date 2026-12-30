@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -62,6 +63,7 @@
 #include "yb/rocksdb/table/scoped_arena_iterator.h"
 #include "yb/rocksdb/util/coding.h"
 #include "yb/rocksdb/util/compression.h"
+#include "yb/rocksdb/util/crc32c.h"
 #include "yb/rocksdb/util/file_reader_writer.h"
 #include "yb/rocksdb/util/logging.h"
 #include "yb/rocksdb/util/random.h"
@@ -73,6 +75,7 @@
 #include "yb/util/enums.h"
 #include "yb/util/status_log.h"
 #include "yb/util/string_util.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/test_macros.h"
 
 using std::unique_ptr;
@@ -81,6 +84,8 @@ using namespace std::literals;
 
 DECLARE_double(cache_single_touch_ratio);
 DECLARE_bool(rocksdb_multi_level_index_range_cache_enabled);
+DECLARE_bool(rocksdb_write_cumulative_index_entry_counts);
+DECLARE_double(find_target_key_max_deviation_ratio);
 
 namespace rocksdb {
 
@@ -3197,6 +3202,57 @@ TEST_F(HarnessTest, SimpleSpecialKey) {
   }
 }
 
+TEST_F(HarnessTest, IndexValueEncoding) {
+  constexpr uint64_t kOffset = 1234;
+  constexpr uint64_t kSize = 5678;
+  // Fits in one varint byte, so dropping the value's last byte leaves the tag without its varint.
+  constexpr uint64_t kCumulativeEntryCount = 42;
+  // A tag IndexValue::DecodeFrom doesn't know.
+  constexpr char kUnknownTag = 2;
+
+  const BlockHandle handle(kOffset, kSize);
+  std::string handle_encoded;
+  handle.AppendEncodedTo(&handle_encoded);
+
+  const IndexValue plain(handle);
+  std::string plain_value;
+  plain.EncodeTo(&plain_value);
+  ASSERT_EQ(plain_value, handle_encoded);
+
+  const IndexValue with_count(handle, kCumulativeEntryCount);
+  std::string with_count_value;
+  with_count.EncodeTo(&with_count_value);
+
+  IndexValue decoded;
+  Slice input(with_count_value);
+  ASSERT_OK(decoded.DecodeFrom(&input));
+  ASSERT_TRUE(input.empty());
+  ASSERT_TRUE(decoded.handle == handle);
+  ASSERT_EQ(decoded.cumulative_entry_count, kCumulativeEntryCount);
+
+  // Older binaries read index values with BlockHandle::DecodeFrom, which leaves the count unread.
+  BlockHandle old_decoded;
+  input = Slice(with_count_value);
+  ASSERT_OK(old_decoded.DecodeFrom(&input));
+  ASSERT_TRUE(old_decoded == handle);
+
+  input = Slice(plain_value);
+  ASSERT_OK(decoded.DecodeFrom(&input));
+  ASSERT_TRUE(decoded.handle == handle);
+  ASSERT_FALSE(decoded.cumulative_entry_count);
+
+  const auto unknown_tag_value = plain_value + kUnknownTag;
+  input = Slice(unknown_tag_value);
+  ASSERT_OK(decoded.DecodeFrom(&input));
+  ASSERT_TRUE(decoded.handle == handle);
+  ASSERT_FALSE(decoded.cumulative_entry_count);
+  ASSERT_EQ(input.size(), 1U);
+
+  // Tag without its varint.
+  input = Slice(with_count_value.data(), with_count_value.size() - 1);
+  ASSERT_TRUE(decoded.DecodeFrom(&input).IsCorruption());
+}
+
 TEST_F(HarnessTest, FooterTests) {
   {
     // upconvert legacy block based
@@ -3475,17 +3531,26 @@ void GenerateSSTFile(rocksdb::DB* db, int start_index, int num_records) {
   ASSERT_OK(db->Flush(FlushOptions()));
 }
 
-} // namespace
-
-TEST_F(TableTest, MiddleOfMiddleKey) {
+// No compactions, so each flush stays its own SST at the single level Cross() supports.
+rocksdb::Options SingleLevelDbOptions() {
   rocksdb::Options options;
   options.compaction_style = rocksdb::kCompactionStyleNone;
   options.num_levels = 1;
   options.create_if_missing = true;
-  const std::string kDBPath = test::TmpDir() + "/mid_key";
-  ASSERT_OK(DestroyDB(kDBPath, options));
-  rocksdb::DB* db;
-  ASSERT_OK(rocksdb::DB::Open(options, kDBPath, &db));
+  return options;
+}
+
+void OpenFreshDb(const rocksdb::Options& options, const std::string& name, rocksdb::DB** db) {
+  const std::string path = test::TmpDir() + "/" + name;
+  ASSERT_OK(DestroyDB(path, options));
+  ASSERT_OK(rocksdb::DB::Open(options, path, db));
+}
+
+} // namespace
+
+TEST_F(TableTest, MiddleOfMiddleKey) {
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenFreshDb(SingleLevelDbOptions(), "mid_key", &db));
 
   // Create two files with 200 and 300 records.
   GenerateSSTFile(db, 0, 200);
@@ -3509,15 +3574,10 @@ TEST_F(TableTest, MiddleOfMiddleKey) {
 }
 
 TEST_F(TableTest, Cross) {
-  rocksdb::Options options;
-  options.compaction_style = rocksdb::kCompactionStyleNone;
-  options.num_levels = 1;
-  options.create_if_missing = true;
+  auto options = SingleLevelDbOptions();
   options.compression = kNoCompression;
-  const std::string kDBPath = test::TmpDir() + "/cross";
-  ASSERT_OK(DestroyDB(kDBPath, options));
-  rocksdb::DB* db;
-  ASSERT_OK(rocksdb::DB::Open(options, kDBPath, &db));
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenFreshDb(options, "cross", &db));
 
   const int kNumKeys = 500;
   const int kMidpointKey = kNumKeys / 2;
@@ -3592,20 +3652,15 @@ yb::Result<std::vector<std::string>> GetSplitKeysCrossForTest(
 //   SST_3 size 500  keys: a..z with ~31-unit spacing; n sits at ~250 (half of SST_3)
 // 2-way GetSplitKeysCross cut settles on user key "n".
 TEST_F(TableTest, GetSplitKeysCrossHalfOfUnevenSsts) {
-  rocksdb::Options options;
-  options.compaction_style = rocksdb::kCompactionStyleNone;
-  options.num_levels = 1;
-  options.create_if_missing = true;
+  auto options = SingleLevelDbOptions();
   options.compression = kNoCompression;
   // One key per block so index midpoints land on real keys (letters).
   BlockBasedTableOptions table_options;
   table_options.block_size = 64;
   options.table_factory.reset(NewBlockBasedTableFactory(table_options));
 
-  const std::string kDBPath = test::TmpDir() + "/find_target_uneven_ssts";
-  ASSERT_OK(DestroyDB(kDBPath, options));
-  rocksdb::DB* db;
-  ASSERT_OK(rocksdb::DB::Open(options, kDBPath, &db));
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenFreshDb(options, "find_target_uneven_ssts", &db));
 
   // Scale unit so on-disk Cross offsets track the scenario's 50/60/31 spacing.
   constexpr size_t kScale = 256;
@@ -3652,19 +3707,14 @@ TEST_F(TableTest, GetSplitKeysCrossHalfOfUnevenSsts) {
 // occupies its own data block, so no block has a middle record and the only candidates the search
 // can see are the single-record fallbacks (see BlockBasedTable::GetFirstDataBlockMiddleKey).
 TEST_F(TableTest, GetSplitKeysCrossHalfOfDisjointUnevenSsts) {
-  rocksdb::Options options;
-  options.compaction_style = rocksdb::kCompactionStyleNone;
-  options.num_levels = 1;
-  options.create_if_missing = true;
+  auto options = SingleLevelDbOptions();
   options.compression = kNoCompression;
   BlockBasedTableOptions table_options;
   table_options.block_size = 64;
   options.table_factory.reset(NewBlockBasedTableFactory(table_options));
 
-  const std::string kDBPath = test::TmpDir() + "/find_target_disjoint_uneven_ssts";
-  ASSERT_OK(DestroyDB(kDBPath, options));
-  rocksdb::DB* db;
-  ASSERT_OK(rocksdb::DB::Open(options, kDBPath, &db));
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenFreshDb(options, "find_target_disjoint_uneven_ssts", &db));
 
   constexpr size_t kScale = 256;
   auto put_keys = [&](std::initializer_list<char> keys, size_t chunk) {
@@ -3708,19 +3758,14 @@ TEST_F(TableTest, GetSplitKeysCrossHalfOfDisjointUnevenSsts) {
 // 3-way cuts at total/3 and 2*total/3. Max key "z" has Cross ~= total, so the 2/3 cut
 // must be a strictly smaller key - catches end-biased regressions.
 TEST_F(TableTest, GetSplitKeysCrossThreeWayUnevenSsts) {
-  rocksdb::Options options;
-  options.compaction_style = rocksdb::kCompactionStyleNone;
-  options.num_levels = 1;
-  options.create_if_missing = true;
+  auto options = SingleLevelDbOptions();
   options.compression = kNoCompression;
   BlockBasedTableOptions table_options;
   table_options.block_size = 64;
   options.table_factory.reset(NewBlockBasedTableFactory(table_options));
 
-  const std::string kDBPath = test::TmpDir() + "/find_target_three_way_uneven_ssts";
-  ASSERT_OK(DestroyDB(kDBPath, options));
-  rocksdb::DB* db;
-  ASSERT_OK(rocksdb::DB::Open(options, kDBPath, &db));
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenFreshDb(options, "find_target_three_way_uneven_ssts", &db));
 
   constexpr size_t kScale = 256;
   auto put_keys = [&](std::initializer_list<char> keys, size_t chunk) {
@@ -3768,6 +3813,213 @@ TEST_F(TableTest, GetSplitKeysCrossThreeWayUnevenSsts) {
       << "k1=" << k1 << " Cross=" << c1 << " 2*total/3=" << (2 * total / 3);
 
   pinned_version.reset();
+  delete db;
+}
+
+namespace {
+
+// A row is a key prefix with several entries under it, like a DocDB row.
+std::string RowPrefix(int row) {
+  char buf[16];
+  snprintf(buf, sizeof(buf), "r%05d", row);
+  return std::string(buf);
+}
+
+constexpr int kMultiLevelIndexRows = 1000;
+
+struct MultiLevelIndexLayout {
+  const char* name;
+  size_t index_block_size;
+  size_t min_keys_per_index_block;
+  CompressionType compression;
+  uint32_t num_index_levels;
+};
+
+void PrintTo(const MultiLevelIndexLayout& layout, std::ostream* os) {
+  *os << layout.name;
+}
+
+// Three levels put an aux block at an intermediate index level, which two levels never do. Snappy
+// matches DocDB: SeekOffsetOf scales in-block offsets by the compression ratio, so adjacent keys
+// can measure the same Cross.
+const MultiLevelIndexLayout kMultiLevelIndexLayouts[] = {
+  {"TwoLevels", 4_KB, 16, kNoCompression, 2},
+  {"ThreeLevels", 512, 4, kNoCompression, 3},
+  {"TwoLevelsSnappy", 4_KB, 16, kSnappyCompression, 2},
+  {"ThreeLevelsSnappy", 512, 4, kSnappyCompression, 3},
+};
+
+} // namespace
+
+class MultiLevelIndexTableTest
+    : public TableTest,
+      public ::testing::WithParamInterface<MultiLevelIndexLayout> {
+ protected:
+  // Opens a fresh DB and flushes kMultiLevelIndexRows rows into one SST, with blocks small enough
+  // that its index has the layout's number of levels.
+  void OpenDb(const std::string& name, rocksdb::DB** db) {
+    const auto& layout = GetParam();
+    auto options = SingleLevelDbOptions();
+    options.compression = layout.compression;
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 256;
+    table_options.index_block_size = layout.index_block_size;
+    table_options.min_keys_per_index_block = layout.min_keys_per_index_block;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    ASSERT_NO_FATALS(OpenFreshDb(options, name + "_" + layout.name, db));
+
+    const std::string value(24, 'v');
+    for (int row = 0; row < kMultiLevelIndexRows; ++row) {
+      for (const char* column : {"/a", "/b", "/c"}) {
+        ASSERT_OK((*db)->Put(rocksdb::WriteOptions(), RowPrefix(row) + column, value));
+      }
+    }
+    ASSERT_OK((*db)->Flush(FlushOptions()));
+
+    TablePropertiesCollection props;
+    ASSERT_OK((*db)->GetPropertiesOfAllTables(&props));
+    ASSERT_EQ(props.size(), 1U);
+    const auto& user_props = props.begin()->second->user_collected_properties;
+    const auto levels = user_props.find(BlockBasedTablePropertyNames::kNumIndexLevels);
+    ASSERT_NE(levels, user_props.end());
+    ASSERT_EQ(DecodeFixed32(levels->second.c_str()), layout.num_index_levels);
+  }
+};
+
+INSTANTIATE_TEST_CASE_P(
+    MultiLevelIndexTableTest, MultiLevelIndexTableTest,
+    ::testing::ValuesIn(kMultiLevelIndexLayouts),
+    [](const ::testing::TestParamInfo<MultiLevelIndexLayout>& param_info) {
+      return std::string(param_info.param.name);
+    });
+
+// The lower bound is a row prefix rather than an existing key, as Tablet::ValidateAndEncodeSplitKey
+// produces by truncating a split key, and it runs through the second half of the file, including
+// the last top-level index entry. Every such search must still yield a key near its target
+// (#35171).
+TEST_P(MultiLevelIndexTableTest, FindTargetKeyFromKeyPrefixLowerBound) {
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenDb("find_target_key_prefix_last_top_level_entry", &db));
+
+  auto pinned_version = db->PinCurrentVersion();
+  const uint64_t total = ASSERT_RESULT(pinned_version->TotalDataSize());
+  for (int row = kMultiLevelIndexRows / 2; row < kMultiLevelIndexRows - 10; ++row) {
+    const auto lower = RowPrefix(row);
+    const uint64_t lower_cross = ASSERT_RESULT(pinned_version->Cross(lower));
+    const uint64_t target = lower_cross + (total - lower_cross) / 2;
+    auto key = pinned_version->FindTargetKey(lower, Slice(), target);
+    ASSERT_TRUE(key.ok()) << key.status() << ", lower bound: " << lower << ", target: " << target
+                          << ", total: " << total;
+    ASSERT_GT(*key, lower);
+  }
+
+  pinned_version.reset();
+  delete db;
+}
+
+// A window a few rows wide, bounded on both sides as a split child's search is. The index has too
+// few entries in the window to offer a middle, so the first candidate is often the first key above
+// the lower bound, which shares the lower bound's Cross; the search must keep going from there.
+TEST_P(MultiLevelIndexTableTest, FindTargetKeyInSmallWindow) {
+  // A window this narrow holds only a few keys, so the default deviation can be tighter than the
+  // gap between them. Stopping at either bound is a whole child's share off, so 0.6 still fails it.
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_find_target_key_max_deviation_ratio) = 0.6;
+
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenDb("find_target_key_small_window", &db));
+
+  constexpr int kWindowRows = 3;
+  auto pinned_version = db->PinCurrentVersion();
+  for (int row = 0; row + kWindowRows < kMultiLevelIndexRows; ++row) {
+    const auto lower = RowPrefix(row);
+    const auto upper = RowPrefix(row + kWindowRows);
+    const uint64_t lower_cross = ASSERT_RESULT(pinned_version->Cross(lower));
+    const uint64_t upper_cross = ASSERT_RESULT(pinned_version->Cross(upper));
+    const uint64_t target = lower_cross + (upper_cross - lower_cross) / 2;
+    auto key = pinned_version->FindTargetKey(lower, upper, target);
+    ASSERT_TRUE(key.ok()) << key.status() << ", window: [" << lower << ", " << upper
+                          << "), target: " << target;
+    ASSERT_GT(*key, lower);
+    ASSERT_LT(*key, upper);
+  }
+
+  pinned_version.reset();
+  delete db;
+}
+
+// Both bounds lie under the last top-level index entry, as they do once FindTargetKey has narrowed
+// its upper bound to a key in that entry. The index search must still pick a key well inside the
+// window, not fall back to the data block holding the lower bound: from there, FindTargetKey
+// can only advance its lower bound a few keys per step (#35171).
+TEST_P(MultiLevelIndexTableTest, GetMiddleKeyWithinBoundsInsideLastTopLevelIndexEntry) {
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenDb("middle_key_within_last_top_level_entry", &db));
+
+  auto* table_reader =
+      down_cast<BlockBasedTable*>(ASSERT_RESULT(db->TEST_GetLargestSstTableReader()));
+  auto index_reader = ASSERT_RESULT(table_reader->TEST_GetIndexReader());
+  const auto& top_level_block =
+      down_cast<MultiLevelIndexReader*>(index_reader.get())->TEST_GetTopLevelBlock();
+
+  // Every key above the second-to-last top-level separator is under the last top-level entry.
+  std::string last_entry_start;
+  {
+    // The iterator reads the index reader's block, so it must go before index_reader does.
+    const InternalKeyComparator icmp(BytewiseComparator());
+    std::unique_ptr<BlockIter> top_level_iter(top_level_block.NewIndexBlockIterator(&icmp));
+    top_level_iter->SeekToLast();
+    top_level_iter->Prev();
+    ASSERT_TRUE(top_level_iter->Valid());
+    last_entry_start = ExtractUserKey(top_level_iter->key()).ToBuffer();
+  }
+
+  int first_row = 0;
+  while (first_row < kMultiLevelIndexRows &&
+         Slice(RowPrefix(first_row)).compare(last_entry_start) <= 0) {
+    ++first_row;
+  }
+  const int rows_in_last_entry = kMultiLevelIndexRows - first_row;
+  ASSERT_GE(rows_in_last_entry, 30)
+      << "The last top-level index entry is too small for the windows below; change "
+      << "kMultiLevelIndexRows so that it covers more rows";
+
+  // Each window covers half the entry, so a data-block-granular middle has room to land clear of
+  // the lower bound.
+  const int window_rows = rows_in_last_entry / 2;
+  auto pinned_version = db->PinCurrentVersion();
+  for (int row = first_row; row + window_rows < kMultiLevelIndexRows; ++row) {
+    const auto lower = RowPrefix(row);
+    const auto upper = RowPrefix(row + window_rows) + "/b";
+    const uint64_t lower_cross = ASSERT_RESULT(pinned_version->Cross(lower));
+    const uint64_t upper_cross = ASSERT_RESULT(pinned_version->Cross(upper));
+    const uint64_t width = upper_cross - lower_cross;
+
+    // The same internal bounds PinnedVersion::FindTargetKey builds from user keys.
+    auto middle = table_reader->GetMiddleKeyWithinBounds(
+        InternalKey::MinPossibleForUserKey(lower).Encode(),
+        InternalKey::MaxPossibleForUserKey(upper).Encode());
+    ASSERT_TRUE(middle.ok()) << middle.status() << ", window: (" << lower << ", " << upper << "]";
+    const auto middle_user_key = ExtractUserKey(*middle).ToBuffer();
+    const uint64_t middle_cross = ASSERT_RESULT(pinned_version->Cross(middle_user_key));
+    // Falling back to the lower bound's data block lands near the lower bound. With two levels the
+    // midpoint is a data block, so it stays near the center. Above two levels, only require the
+    // key to be inside the window: a midpoint is then an entry covering a whole lower-level index
+    // block, so it can sit well past the center.
+    const uint64_t high_limit =
+        GetParam().num_index_levels == 2 ? lower_cross + width * 3 / 4 : upper_cross;
+    ASSERT_GE(middle_cross, lower_cross + width / 4)
+        << "window: (" << lower << ", " << upper << "], middle: " << middle_user_key
+        << ", Cross of lower: " << lower_cross << ", middle: " << middle_cross
+        << ", upper: " << upper_cross;
+    ASSERT_LT(middle_cross, high_limit)
+        << "window: (" << lower << ", " << upper << "], middle: " << middle_user_key
+        << ", Cross of lower: " << lower_cross << ", middle: " << middle_cross
+        << ", upper: " << upper_cross << ", limit: " << high_limit;
+  }
+
+  pinned_version.reset();
+  index_reader.reset();
   delete db;
 }
 
@@ -3983,6 +4235,573 @@ TEST_F(BlockBasedTableTest, SplitKeyTwoLevelIndex) {
   // 66% when 3 out of 8 entries qualify in the top-level block.
   // 50% when 4 out of 8 entries qualify in the top-level block.
   // 60% when 5 out of 8 entries qualify in the top-level block.
+}
+
+namespace {
+
+YB_STRONGLY_TYPED_BOOL(SplitDataFile);
+YB_STRONGLY_TYPED_BOOL(WriteCounts);
+
+// Returns the base file, which holds the index. With `split`, data blocks go to a separate data
+// file, as DocDB writes them; TableConstructor only builds single-file SSTs.
+yb::Result<std::string> BuildTestTable(
+    const ImmutableCFOptions& ioptions, const InternalKeyComparatorPtr& icmp,
+    const stl_wrappers::KVMap& kvs, SplitDataFile split) {
+  std::unique_ptr<WritableFileWriter> writer(test::GetWritableFileWriter(new test::StringSink()));
+  std::unique_ptr<WritableFileWriter> data_writer;
+  if (split) {
+    data_writer.reset(test::GetWritableFileWriter(new test::StringSink()));
+  }
+  IntTblPropCollectorFactories factories;
+  auto builder = ioptions.table_factory->NewTableBuilder(
+      TableBuilderOptions(ioptions, icmp, factories, kNoCompression, CompressionOptions(),
+                          /* skip_filters */ false),
+      TablePropertiesCollectorFactory::Context::kUnknownColumnFamily, writer.get(),
+      data_writer.get());
+  for (const auto& kv : kvs) {
+    builder->Add(kv.first, kv.second);
+  }
+  RETURN_NOT_OK(builder->Finish());
+  RETURN_NOT_OK(writer->Flush());
+  if (data_writer) {
+    RETURN_NOT_OK(data_writer->Flush());
+  }
+  return static_cast<test::StringSink*>(writer->writable_file())->contents();
+}
+
+// Returns the number of bottom-level entries under `handle`, checking the count in every
+// upper-level entry, or its absence when `expect_counts` is false.
+yb::Result<uint64_t> CheckCumulativeEntryCounts(
+    RandomAccessFileReader* file, const Footer& footer, const BlockHandle& handle,
+    int levels_below, uint64_t entries_before, WriteCounts expect_counts, const Comparator* cmp) {
+  BlockContents block_contents;
+  RETURN_NOT_OK(ReadBlockContents(file, footer, ReadOptions(), handle, &block_contents,
+                                  Env::Default(), yb::MemTrackerPtr(), /* do_uncompress */ true));
+  Block block(std::move(block_contents));
+  std::unique_ptr<BlockIter> it(block.NewIndexBlockIterator(cmp));
+  uint64_t total = 0;
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    Slice value = it->value();
+    IndexValue child;
+    RETURN_NOT_OK(child.DecodeFrom(&value));
+    EXPECT_TRUE(value.empty());
+    if (levels_below == 0) {
+      EXPECT_FALSE(child.cumulative_entry_count);
+      ++total;
+      continue;
+    }
+    total += VERIFY_RESULT(CheckCumulativeEntryCounts(
+        file, footer, child.handle, levels_below - 1, entries_before + total, expect_counts, cmp));
+    if (expect_counts) {
+      EXPECT_EQ(child.cumulative_entry_count, entries_before + total);
+    } else {
+      EXPECT_FALSE(child.cumulative_entry_count);
+    }
+  }
+  RETURN_NOT_OK(it->status());
+  return total;
+}
+
+// A few keys give a single-level index, which has no upper-level entries.
+constexpr int kSingleLevelNumKeys = 2;
+// With the block sizes in BuildAndOpenTestTable, enough keys for at least kMinMultiLevelNumLevels
+// index levels.
+constexpr int kMultiLevelNumKeys = 3000;
+constexpr int kMinMultiLevelNumLevels = 3;
+
+struct TestTable {
+  stl_wrappers::KVMap kvs;
+  Options options;
+  std::unique_ptr<ImmutableCFOptions> ioptions;
+  InternalKeyComparatorPtr icmp = std::make_shared<InternalKeyComparator>(BytewiseComparator());
+  std::string contents;
+  std::unique_ptr<TableReader> reader;
+};
+
+// Opens a reader on `table->contents`, the base file.
+void OpenTestTable(TestTable* table) {
+  table->reader.reset();
+  ASSERT_OK(table->ioptions->table_factory->NewTableReader(
+      TableReaderOptions(*table->ioptions, EnvOptions(), table->icmp),
+      std::unique_ptr<RandomAccessFileReader>(
+          test::GetRandomAccessFileReader(new test::StringSource(table->contents))),
+      table->contents.size(), &table->reader));
+}
+
+// Builds an SST from `num_keys` keys, with blocks small enough for a multi-level index, and opens
+// a reader on its base file.
+void BuildAndOpenTestTable(
+    int num_keys, WriteCounts write_counts, SplitDataFile split, int index_block_restart_interval,
+    TestTable* table) {
+  // Added to the key index so every key has the same number of digits and sorts numerically.
+  constexpr int kFirstKeySuffix = 100000;
+  constexpr int kValueSize = 20;
+  constexpr int kNumValueChars = 26;
+  // Tiny blocks, so a few thousand keys give many data blocks and several index levels.
+  constexpr size_t kBlockSize = 64;
+  constexpr int kMinKeysPerIndexBlock = 2;
+  for (int i = 0; i < num_keys; ++i) {
+    std::string key;
+    AppendInternalKey(
+        &key, ParsedInternalKey(yb::Format("key$0", kFirstKeySuffix + i), 1, kTypeValue));
+    table->kvs[key] = std::string(kValueSize, 'a' + i % kNumValueChars);
+  }
+  // The table builder reads the flag when it starts the file.
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_write_cumulative_index_entry_counts) = write_counts;
+  BlockBasedTableOptions table_options;
+  table_options.index_type = IndexType::kMultiLevelBinarySearch;
+  table_options.block_size = kBlockSize;
+  table_options.index_block_size = kBlockSize;
+  table_options.min_keys_per_index_block = kMinKeysPerIndexBlock;
+  table_options.index_block_restart_interval = index_block_restart_interval;
+  table->options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  table->options.compression = kNoCompression;
+  table->ioptions = std::make_unique<ImmutableCFOptions>(table->options);
+  table->contents = ASSERT_RESULT(BuildTestTable(*table->ioptions, table->icmp, table->kvs, split));
+  ASSERT_NO_FATALS(OpenTestTable(table));
+}
+
+// Returns the values of the entries in the index block at `handle`.
+yb::Result<std::vector<std::string>> ReadIndexBlockValues(
+    RandomAccessFileReader* file, const Footer& footer, const BlockHandle& handle,
+    const Comparator* cmp) {
+  BlockContents block_contents;
+  RETURN_NOT_OK(ReadBlockContents(file, footer, ReadOptions(), handle, &block_contents,
+                                  Env::Default(), yb::MemTrackerPtr(), /* do_uncompress */ true));
+  Block block(std::move(block_contents));
+  std::unique_ptr<BlockIter> it(block.NewIndexBlockIterator(cmp));
+  std::vector<std::string> values;
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    values.push_back(it->value().ToBuffer());
+  }
+  RETURN_NOT_OK(it->status());
+  return values;
+}
+
+// In the first index block whose entries point to bottom-level index blocks, sets the cumulative
+// entry count of entry `entry_index` to `new_count(entries_before, count)`, where entries_before
+// is the previous entry's count, fixes the block's checksum and reopens the reader. The new count
+// must take as many bytes as the old one, so that the block keeps its layout. Call it before
+// reading through the reader: the reopened reader shares the table factory's block cache and the
+// file's cache key prefix, so it would get blocks cached from before the change.
+void SetLeafParentCount(
+    TestTable* table, size_t entry_index,
+    const std::function<uint64_t(uint64_t, uint64_t)>& new_count,
+    uint64_t* entries_before) {
+  auto& contents = table->contents;
+  std::unique_ptr<RandomAccessFileReader> file(
+      test::GetRandomAccessFileReader(new test::StringSource(contents)));
+  Footer footer;
+  ASSERT_OK(ReadFooterFromFile(file.get(), contents.size(), &footer));
+  ASSERT_EQ(footer.checksum(), kCRC32c);
+
+  // Bottom-level entries, which point to data blocks, have no counts.
+  auto handle = footer.index_handle();
+  std::vector<std::string> values;
+  for (;;) {
+    values = ASSERT_RESULT(ReadIndexBlockValues(file.get(), footer, handle, table->icmp.get()));
+    ASSERT_GT(values.size(), entry_index);
+    IndexValue first_child;
+    Slice input(values[0]);
+    ASSERT_OK(first_child.DecodeFrom(&input));
+    ASSERT_TRUE(first_child.cumulative_entry_count);
+    const auto grandchild_values = ASSERT_RESULT(
+        ReadIndexBlockValues(file.get(), footer, first_child.handle, table->icmp.get()));
+    ASSERT_FALSE(grandchild_values.empty());
+    IndexValue grandchild;
+    input = Slice(grandchild_values[0]);
+    ASSERT_OK(grandchild.DecodeFrom(&input));
+    if (!grandchild.cumulative_entry_count) {
+      break;
+    }
+    handle = first_child.handle;
+  }
+
+  uint64_t before = 0;
+  if (entry_index > 0) {
+    IndexValue previous;
+    Slice input(values[entry_index - 1]);
+    ASSERT_OK(previous.DecodeFrom(&input));
+    before = *previous.cumulative_entry_count;
+  }
+  if (entries_before) {
+    *entries_before = before;
+  }
+  const auto& old_value = values[entry_index];
+  IndexValue index_value;
+  Slice input(old_value);
+  ASSERT_OK(index_value.DecodeFrom(&input));
+  index_value.cumulative_entry_count =
+      new_count(before, *index_value.cumulative_entry_count);
+  std::string new_value;
+  index_value.EncodeTo(&new_value);
+  ASSERT_EQ(new_value.size(), old_value.size());
+
+  const auto block_end = handle.offset() + handle.size();
+  const auto pos = contents.find(old_value, handle.offset());
+  ASSERT_NE(pos, std::string::npos);
+  ASSERT_LE(pos + old_value.size(), block_end);
+  contents.replace(pos, old_value.size(), new_value);
+  // The trailer is the block type, then the masked CRC32C of the block and its type.
+  auto crc = crc32c::Value(contents.data() + handle.offset(), handle.size());
+  crc = crc32c::Extend(crc, contents.data() + block_end, 1);
+  EncodeFixed32(contents.data() + block_end + 1, crc32c::Mask(crc));
+  ASSERT_NO_FATALS(OpenTestTable(table));
+  file.reset(test::GetRandomAccessFileReader(new test::StringSource(contents)));
+  const auto new_values =
+      ASSERT_RESULT(ReadIndexBlockValues(file.get(), footer, handle, table->icmp.get()));
+  ASSERT_GT(new_values.size(), entry_index);
+  ASSERT_EQ(new_values[entry_index], new_value);
+}
+
+void TestCumulativeEntryCounts(int num_keys, WriteCounts write_counts, SplitDataFile split) {
+  TestTable table;
+  ASSERT_NO_FATALS(BuildAndOpenTestTable(
+      num_keys, write_counts, split, /* index_block_restart_interval */ 1, &table));
+  const auto& contents = table.contents;
+
+  std::unique_ptr<RandomAccessFileReader> file(
+      test::GetRandomAccessFileReader(new test::StringSource(contents)));
+  TableProperties* props_ptr = nullptr;
+  ASSERT_OK(ReadTableProperties(file.get(), contents.size(), kBlockBasedTableMagicNumber,
+                                Env::Default(), nullptr, &props_ptr));
+  std::unique_ptr<TableProperties> props(props_ptr);
+  const auto& user_props = props->user_collected_properties;
+  const auto levels_pos = user_props.find(BlockBasedTablePropertyNames::kNumIndexLevels);
+  ASSERT_NE(levels_pos, user_props.end());
+  const int num_levels = DecodeFixed32(levels_pos->second.c_str());
+  if (num_keys == kSingleLevelNumKeys) {
+    ASSERT_EQ(num_levels, 1);
+  } else {
+    ASSERT_GE(num_levels, kMinMultiLevelNumLevels);
+  }
+
+  Footer footer;
+  ASSERT_OK(ReadFooterFromFile(file.get(), contents.size(), &footer));
+  const auto num_entries = ASSERT_RESULT(CheckCumulativeEntryCounts(
+      file.get(), footer, footer.index_handle(), num_levels - 1, /* entries_before */ 0,
+      write_counts, table.icmp.get()));
+  ASSERT_EQ(num_entries, props->num_data_blocks);
+
+  std::unique_ptr<DataBlockAwareIndexInternalIterator> iter(
+      table.reader->NewDataBlockAwareIndexIterator(ReadOptions()));
+  // Without counts, only a multi-level index fails SeekToPosition(): in a single-level index, a
+  // position is a restart index of its only block.
+  if (num_levels > 1 && !write_counts) {
+    const auto result = iter->SeekToPosition(0);
+    ASSERT_TRUE(!result.ok() && result.status().IsNotSupported());
+    const auto position = iter->PositionOf(table.kvs.begin()->first);
+    ASSERT_TRUE(!position.ok() && position.status().IsNotSupported()) << position.status();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_OK(iter->status());
+    return;
+  }
+
+  std::vector<std::pair<std::string, std::string>> entries;
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    entries.emplace_back(iter->key().ToBuffer(), iter->value().ToBuffer());
+  }
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(entries.size(), props->num_data_blocks);
+
+  // Backwards, so most seeks move to an earlier bottom-level block; Next() and Prev() check the
+  // upper levels followed.
+  const KeyValueEntry& past_end = ASSERT_RESULT(iter->SeekToPosition(entries.size()));
+  ASSERT_FALSE(past_end.Valid());
+  for (auto position = entries.size(); position-- > 0;) {
+    const KeyValueEntry& entry = ASSERT_RESULT(iter->SeekToPosition(position));
+    ASSERT_TRUE(entry.Valid());
+    ASSERT_EQ(entry.key.ToBuffer(), entries[position].first) << "position " << position;
+    ASSERT_EQ(entry.value.ToBuffer(), entries[position].second) << "position " << position;
+    iter->Next();
+    ASSERT_OK(iter->status());
+    if (position + 1 < entries.size()) {
+      ASSERT_EQ(iter->key().ToBuffer(), entries[position + 1].first) << "position " << position;
+    } else {
+      ASSERT_FALSE(iter->Valid());
+    }
+    const KeyValueEntry& entry_again = ASSERT_RESULT(iter->SeekToPosition(position));
+    ASSERT_EQ(entry_again.key.ToBuffer(), entries[position].first) << "position " << position;
+    iter->Prev();
+    ASSERT_OK(iter->status());
+    if (position > 0) {
+      ASSERT_EQ(iter->key().ToBuffer(), entries[position - 1].first) << "position " << position;
+    } else {
+      ASSERT_FALSE(iter->Valid());
+    }
+  }
+
+  const auto make_key = [](const char* user_key) {
+    std::string key;
+    AppendInternalKey(&key, ParsedInternalKey(user_key, 1, kTypeValue));
+    return key;
+  };
+  // The past-the-end key goes first, so every later call starts from the state the past-the-end
+  // path leaves behind. Data keys mostly fall between index keys.
+  std::vector<std::string> targets = {make_key("kez")};
+  for (const auto& entry : entries) {
+    targets.push_back(entry.first);
+  }
+  for (const auto& kv : table.kvs) {
+    targets.push_back(kv.first);
+  }
+  targets.push_back(make_key("a"));
+  const auto& icmp = *table.icmp;
+  for (const auto& target : targets) {
+    SCOPED_TRACE("target " + Slice(target).ToDebugHexString());
+    const auto expected = static_cast<uint64_t>(
+        std::lower_bound(
+            entries.begin(), entries.end(), target,
+            [&icmp](const auto& entry, const std::string& key) {
+              return icmp.Compare(entry.first, key) < 0;
+            }) -
+        entries.begin());
+    const auto position = ASSERT_RESULT(iter->PositionOf(target));
+    ASSERT_EQ(position, expected);
+    if (expected == entries.size()) {
+      ASSERT_FALSE(iter->Valid());
+      continue;
+    }
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(iter->key().ToBuffer(), entries[expected].first);
+    // PositionOf steps upper levels back and forward again; Next() and Prev() go wrong if one was
+    // left elsewhere.
+    iter->Next();
+    ASSERT_OK(iter->status());
+    if (expected + 1 < entries.size()) {
+      ASSERT_EQ(iter->key().ToBuffer(), entries[expected + 1].first);
+    } else {
+      ASSERT_FALSE(iter->Valid());
+    }
+    const auto position_again = ASSERT_RESULT(iter->PositionOf(target));
+    ASSERT_EQ(position_again, expected);
+    iter->Prev();
+    ASSERT_OK(iter->status());
+    if (expected > 0) {
+      ASSERT_EQ(iter->key().ToBuffer(), entries[expected - 1].first);
+    } else {
+      ASSERT_FALSE(iter->Valid());
+    }
+  }
+}
+
+}  // namespace
+
+// A file with index_block_restart_interval > 1 gets no counts, so SeekToPosition() and PositionOf()
+// return NotSupported.
+TEST_F(GeneralTableTest, SeekToPositionRestartInterval) {
+  constexpr int kRestartInterval = 2;
+  // Any position inside the file.
+  constexpr uint64_t kPosition = 1;
+  TestTable table;
+  ASSERT_NO_FATALS(BuildAndOpenTestTable(
+      kMultiLevelNumKeys, WriteCounts::kTrue, SplitDataFile::kTrue, kRestartInterval, &table));
+  std::unique_ptr<DataBlockAwareIndexInternalIterator> iter(
+      table.reader->NewDataBlockAwareIndexIterator(ReadOptions()));
+  const auto result = iter->SeekToPosition(kPosition);
+  ASSERT_NOK(result);
+  ASSERT_TRUE(result.status().IsNotSupported()) << result.status();
+  ASSERT_STR_CONTAINS(result.status().ToString(), "no cumulative entry count");
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+  const auto position = iter->PositionOf(table.kvs.begin()->first);
+  ASSERT_TRUE(!position.ok() && position.status().IsNotSupported()) << position.status();
+  ASSERT_OK(iter->status());
+
+  // The iterator still works for Seek after NotSupported.
+  std::unique_ptr<DataBlockAwareIndexInternalIterator> expected(
+      table.reader->NewDataBlockAwareIndexIterator(ReadOptions()));
+  expected->SeekToFirst();
+  ASSERT_TRUE(expected->Valid());
+  iter->Seek(table.kvs.begin()->first);
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(iter->key().ToBuffer(), expected->key().ToBuffer());
+}
+
+// An upper-level count that doesn't match the bottom-level block under it is Corruption from both
+// SeekToPosition and PositionOf, and status() keeps reporting it.
+TEST_F(GeneralTableTest, CumulativeEntryCountMismatch) {
+  {
+    SCOPED_TRACE("Count below the number of entries in the block");
+    TestTable table;
+    ASSERT_NO_FATALS(BuildAndOpenTestTable(
+        kMultiLevelNumKeys, WriteCounts::kTrue, SplitDataFile::kFalse,
+        /* index_block_restart_interval */ 1, &table));
+    ASSERT_NO_FATALS(SetLeafParentCount(
+        &table, /* entry_index */ 0,
+        [](uint64_t /* entries_before */, uint64_t count) { return count - 1; },
+        /* entries_before = */ nullptr));
+
+    std::unique_ptr<DataBlockAwareIndexInternalIterator> iter(
+        table.reader->NewDataBlockAwareIndexIterator(ReadOptions()));
+    const auto result = iter->SeekToPosition(0);
+    ASSERT_NOK(result);
+    ASSERT_TRUE(result.status().IsCorruption()) << result.status();
+    ASSERT_TRUE(iter->status().IsCorruption()) << iter->status();
+
+    iter.reset(table.reader->NewDataBlockAwareIndexIterator(ReadOptions()));
+    const auto position = iter->PositionOf(table.kvs.begin()->first);
+    ASSERT_NOK(position);
+    ASSERT_TRUE(position.status().IsCorruption()) << position.status();
+    ASSERT_TRUE(iter->status().IsCorruption()) << iter->status();
+  }
+  {
+    // Fewer restart points than entries would also come from a restart interval above 1, which is
+    // NotSupported, but here every entry is a restart point.
+    SCOPED_TRACE("Count above the number of entries in the block");
+    TestTable table;
+    ASSERT_NO_FATALS(BuildAndOpenTestTable(
+        kMultiLevelNumKeys, WriteCounts::kTrue, SplitDataFile::kFalse,
+        /* index_block_restart_interval */ 1, &table));
+    ASSERT_NO_FATALS(SetLeafParentCount(
+        &table, /* entry_index */ 0,
+        [](uint64_t /* entries_before */, uint64_t count) { return count + 1; },
+        /* entries_before = */ nullptr));
+
+    std::unique_ptr<DataBlockAwareIndexInternalIterator> iter(
+        table.reader->NewDataBlockAwareIndexIterator(ReadOptions()));
+    const auto result = iter->SeekToPosition(0);
+    ASSERT_NOK(result);
+    ASSERT_TRUE(result.status().IsCorruption()) << result.status();
+    ASSERT_TRUE(iter->status().IsCorruption()) << iter->status();
+
+    iter.reset(table.reader->NewDataBlockAwareIndexIterator(ReadOptions()));
+    const auto position = iter->PositionOf(table.kvs.begin()->first);
+    ASSERT_NOK(position);
+    ASSERT_TRUE(position.status().IsCorruption()) << position.status();
+    ASSERT_TRUE(iter->status().IsCorruption()) << iter->status();
+  }
+  {
+    SCOPED_TRACE("Count below the count before the block");
+    TestTable table;
+    ASSERT_NO_FATALS(BuildAndOpenTestTable(
+        kMultiLevelNumKeys, WriteCounts::kTrue, SplitDataFile::kFalse,
+        /* index_block_restart_interval */ 1, &table));
+    uint64_t entries_before = 0;
+    ASSERT_NO_FATALS(SetLeafParentCount(
+        &table, /* entry_index */ 1,
+        [](uint64_t before, uint64_t /* count */) { return before - 1; },
+        &entries_before));
+
+    // Walking the index doesn't read the counts.
+    std::unique_ptr<DataBlockAwareIndexInternalIterator> iter(
+        table.reader->NewDataBlockAwareIndexIterator(ReadOptions()));
+    std::vector<std::string> keys;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      keys.push_back(iter->key().ToBuffer());
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_LT(entries_before, keys.size());
+    const auto position = iter->PositionOf(keys[entries_before]);
+    ASSERT_NOK(position);
+    ASSERT_TRUE(position.status().IsCorruption()) << position.status();
+    ASSERT_TRUE(iter->status().IsCorruption()) << iter->status();
+  }
+}
+
+TEST_F(GeneralTableTest, CumulativeEntryCounts) {
+  for (int num_keys : {kSingleLevelNumKeys, kMultiLevelNumKeys}) {
+    for (auto write_counts : WriteCounts::kValues) {
+      for (auto split : SplitDataFile::kValues) {
+        SCOPED_TRACE(yb::Format(
+            "num_keys: $0, write_counts: $1, split: $2", num_keys, write_counts.get(),
+            split.get()));
+        ASSERT_NO_FATALS(TestCumulativeEntryCounts(num_keys, write_counts, split));
+      }
+    }
+  }
+}
+
+// A single-level index supports positions without counts, as long as every entry is a restart
+// point.
+TEST_F(GeneralTableTest, SingleLevelIndexPositions) {
+  // Few enough keys for a single-level index, with more than one data block for most of them.
+  constexpr int kMaxNumKeys = 12;
+  constexpr int kRestartIntervals[] = {1, 2};
+  // Keyed by restart interval.
+  std::map<int, int> num_checked_tables;
+  for (int num_keys = 1; num_keys <= kMaxNumKeys; ++num_keys) {
+    for (int restart_interval : kRestartIntervals) {
+      SCOPED_TRACE(yb::Format("num_keys: $0, restart_interval: $1", num_keys, restart_interval));
+      TestTable table;
+      ASSERT_NO_FATALS(BuildAndOpenTestTable(
+          num_keys, WriteCounts::kFalse, SplitDataFile::kTrue, restart_interval, &table));
+      const auto props = table.reader->GetTableProperties();
+      const auto& user_props = props->user_collected_properties;
+      const auto levels_pos = user_props.find(BlockBasedTablePropertyNames::kNumIndexLevels);
+      ASSERT_NE(levels_pos, user_props.end());
+      // A single entry can't show whether entries share restart points.
+      if (DecodeFixed32(levels_pos->second.c_str()) != 1 ||
+          (restart_interval > 1 && props->num_data_blocks < 2)) {
+        continue;
+      }
+      ++num_checked_tables[restart_interval];
+
+      std::unique_ptr<DataBlockAwareIndexInternalIterator> iter(
+          table.reader->NewDataBlockAwareIndexIterator(ReadOptions()));
+      std::vector<std::string> keys;
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        keys.push_back(iter->key().ToBuffer());
+      }
+      ASSERT_OK(iter->status());
+      ASSERT_EQ(keys.size(), props->num_data_blocks);
+
+      if (restart_interval > 1) {
+        const auto result = iter->SeekToPosition(1);
+        ASSERT_TRUE(!result.ok() && result.status().IsNotSupported()) << result.status();
+        const auto position = iter->PositionOf(keys.back());
+        ASSERT_TRUE(!position.ok() && position.status().IsNotSupported()) << position.status();
+        // PositionOf leaves the iterator where Seek puts it.
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ(iter->key().ToBuffer(), keys.back());
+        ASSERT_OK(iter->status());
+        continue;
+      }
+
+      const KeyValueEntry& past_end = ASSERT_RESULT(iter->SeekToPosition(keys.size()));
+      ASSERT_FALSE(past_end.Valid());
+      for (size_t position = 0; position < keys.size(); ++position) {
+        const KeyValueEntry& entry = ASSERT_RESULT(iter->SeekToPosition(position));
+        ASSERT_TRUE(entry.Valid());
+        ASSERT_EQ(entry.key.ToBuffer(), keys[position]);
+        ASSERT_EQ(ASSERT_RESULT(iter->PositionOf(keys[position])), position);
+        ASSERT_EQ(iter->key().ToBuffer(), keys[position]);
+      }
+      // Past the last index key, which is a short successor of the last data key (e.g. "l" for
+      // "key100002"), so a key past the last data key alone may still be in the last block.
+      std::string past_last_key;
+      AppendInternalKey(
+          &past_last_key,
+          ParsedInternalKey(ExtractUserKey(keys.back()).ToBuffer() + "z", 1, kTypeValue));
+      ASSERT_EQ(ASSERT_RESULT(iter->PositionOf(past_last_key)), keys.size());
+      ASSERT_FALSE(iter->Valid());
+    }
+  }
+  // Key counts that don't give a single-level index with enough blocks are skipped, so a change to
+  // the block sizes could otherwise skip every table of an interval unnoticed.
+  for (int restart_interval : kRestartIntervals) {
+    ASSERT_GE(num_checked_tables[restart_interval], 1) << "restart_interval: " << restart_interval;
+  }
+
+  // An empty index block still has one restart point, which is not an entry.
+  for (int restart_interval : kRestartIntervals) {
+    SCOPED_TRACE(yb::Format("empty table, restart_interval: $0", restart_interval));
+    TestTable table;
+    ASSERT_NO_FATALS(BuildAndOpenTestTable(
+        /* num_keys */ 0, WriteCounts::kFalse, SplitDataFile::kTrue, restart_interval, &table));
+    ASSERT_EQ(table.reader->GetTableProperties()->num_data_blocks, 0);
+    std::unique_ptr<DataBlockAwareIndexInternalIterator> iter(
+        table.reader->NewDataBlockAwareIndexIterator(ReadOptions()));
+    const KeyValueEntry& past_end = ASSERT_RESULT(iter->SeekToPosition(0));
+    ASSERT_FALSE(past_end.Valid());
+    ASSERT_OK(iter->status());
+    std::string key;
+    AppendInternalKey(&key, ParsedInternalKey("key", 1, kTypeValue));
+    ASSERT_EQ(ASSERT_RESULT(iter->PositionOf(key)), 0);
+    ASSERT_FALSE(iter->Valid());
+  }
 }
 
 }  // namespace rocksdb

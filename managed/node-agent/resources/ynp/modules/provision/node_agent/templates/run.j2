@@ -4,6 +4,16 @@ customer_uuid={{ customer_uuid }}
 token={{ api_key }}
 provider_id={{ provider_id }}
 
+function cleanup() {
+    # The staging directory is per user running YNP and holds only the payload files.
+    rm -rf "{{ yba_payload_dir }}"
+    rm -rf "{{ yb_home_dir }}/.install"
+}
+
+# Register the cleanup before any step that can exit, so that a failed run doesn't leave the
+# payload files behind.
+trap cleanup EXIT
+
 _create_provider_url() {
     local yba_url=$1
     local customer_uuid=$2
@@ -370,25 +380,3 @@ if test -f "{{ yba_payload_dir }}/add_node_to_provider.json"; then
         fi
     fi
 fi
-
-function cleanup() {
-    if test -f "{{ yba_payload_dir }}/create_provider.json"; then
-        rm "{{ yba_payload_dir }}/create_provider.json"
-    fi
-
-    if test -f "{{ yba_payload_dir }}/update_provider.json"; then
-        rm "{{ yba_payload_dir }}/update_provider.json"
-    fi
-
-    if test -f "{{ yba_payload_dir }}/create_instance.json"; then
-        rm "{{ yba_payload_dir }}/create_instance.json"
-    fi
-
-    if test -f "{{ yba_payload_dir }}/add_node_to_provider.json"; then
-        rm "{{ yba_payload_dir }}/add_node_to_provider.json"
-    fi
-
-    rm -rf "{{ yb_home_dir }}/.install"
-}
-
-trap cleanup EXIT

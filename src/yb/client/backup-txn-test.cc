@@ -34,6 +34,7 @@
 #include "yb/tserver/tablet_server.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/debug.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
@@ -176,7 +177,8 @@ TEST_F(BackupTxnTest, PointInTimeRestore) {
 // Then takes snapshot and restores it to time before the write.
 // So we test how filtering iterator works in case where a lot of record should be skipped.
 TEST_F(BackupTxnTest, PointInTimeBigSkipRestore) {
-  constexpr int kNumWrites = RegularBuildVsSanitizers(100000, 100);
+  // Slower builds and mac CI hosts cannot drain the write backlog before the snapshot wait ends.
+  constexpr int kNumWrites = RegularBuildVsDebugVsSanitizers(kIsMac ? 20000 : 100000, 20000, 100);
   constexpr int kKey = 123;
 
   std::vector<std::future<FlushStatus>> futures;
@@ -654,8 +656,10 @@ void BackupTxnTest::TestCommittedTransactionNotLoadedAfterRestart(UsePitr use_pi
   // So that participants get the transaction from the loader, not from WAL replay.
   ASSERT_OK(cluster_->FlushTablets());
 
+  // Hold the loaders until the leaders are checked, since elections can outlast kLoadDelay.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_load_transaction_delay_ms) =
-      narrow_cast<int32_t>(ToMilliseconds(kLoadDelay));
+      std::numeric_limits<int32_t>::max();
+  const auto restart_start = CoarseMonoClock::Now();
   ShutdownAllTServers(cluster_.get());
   for (size_t i = 0; i != cluster_->num_tablet_servers(); ++i) {
     ASSERT_OK(cluster_->mini_tablet_server(i)->Start(tserver::WaitTabletsBootstrapped::kFalse));
@@ -670,6 +674,9 @@ void BackupTxnTest::TestCommittedTransactionNotLoadedAfterRestart(UsePitr use_pi
     }
   }
   ASSERT_GT(loading_leaders, 0) << "Transactions loaded before the snapshot";
+  // The loaders finish kLoadDelay from now.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_load_transaction_delay_ms) = narrow_cast<int32_t>(
+      ToMilliseconds(CoarseMonoClock::Now() - restart_start + kLoadDelay));
 
   // The coordinator resends APPLY within a second after the leader gets the snapshot request, so
   // without the fix the leader submits the snapshot operation first.

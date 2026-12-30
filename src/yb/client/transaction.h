@@ -210,6 +210,10 @@ class YBTransaction : public std::enable_shared_from_this<YBTransaction> {
   OriginationInfo GetOriginationInfo() const;
   void SetOriginationInfo(const OriginationInfo& origination_info);
 
+  // YSQL lease epoch of the PG client session that owns this transaction, stamped with the local
+  // TServer on the transaction's commit (see YsqlLeaseStampPB).  0 (the default) sends no stamp.
+  void SetYsqlLeaseEpoch(uint64_t ysql_lease_epoch);
+
   Status RollbackToSubTransaction(
       SubTransactionId id, CoarseTimePoint deadline,
       bool* is_heartbeat_aborted_or_expired = nullptr);
@@ -257,6 +261,13 @@ class YBTransaction : public std::enable_shared_from_this<YBTransaction> {
   // Set callback for when the transaction is aborted remotely (as opposed to being aborted during
   // a method call on this YBTransaction).
   void RemoteAbortCallback(std::function<void(void)> callback);
+
+  // Send time of the latest heartbeat that succeeded, or CoarseTimePoint::max() before the first
+  // one, while the status tablet doesn't know about the transaction yet. The status tablet receives
+  // a heartbeat after it is sent, so the transaction can't expire before this plus the transaction
+  // timeout. Fails once the transaction got aborted, locally or as learned by its heartbeats.
+  // Doesn't take the transaction's lock.
+  Result<CoarseTimePoint> LastSuccessfulHeartbeatSendTime() const;
 
   // Set callback for when the transaction is promoted.
   void PromotionCallback(std::function<void(TabletId)> callback);

@@ -147,7 +147,9 @@ TEST_P(PgVectorIndexCloneTest, CloneKeepsUnflushedVectorIndexRows) {
   auto indexes = ListTableVectorIndexes(ASSERT_RESULT(FindTableId(kSourceDb, "test")));
   ASSERT_FALSE(indexes.empty());
   for (const auto& index : indexes) {
-    ASSERT_EQ(index->GetFlushAbility(), storage::FlushAbility::kHasNewData) << index->ToString();
+    ASSERT_EQ(
+        index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue),
+        storage::FlushAbility::kHasNewData) << index->ToString();
   }
   indexes.clear();
 
@@ -635,7 +637,9 @@ TEST_P(PgVectorIndexBackupRestoreTest, BackupKeepsUnflushedVectorIndexRows) {
   auto indexes = ListVectorIndexes(cluster_.get());
   ASSERT_FALSE(indexes.empty());
   for (const auto& index : indexes) {
-    ASSERT_EQ(index->GetFlushAbility(), storage::FlushAbility::kHasNewData) << index->ToString();
+    ASSERT_EQ(
+        index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue),
+        storage::FlushAbility::kHasNewData) << index->ToString();
   }
   indexes.clear();
 

@@ -8,6 +8,7 @@ import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThat;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 
@@ -28,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import org.hamcrest.core.IsInstanceOf;
 import org.junit.Test;
+import org.yaml.snakeyaml.Yaml;
 import play.libs.Json;
 
 public class MetricConfigTest extends FakeDBApplication {
@@ -189,6 +191,19 @@ public class MetricConfigTest extends FakeDBApplication {
                 "sum(quantile_over_time(0.99, rpc_latency{export_type=\"tserver_export\", "
                     + "service_type=\"TabletServerService\", service_method=~\"Read|Write\"}[60s]))"
                     + " by (service_method)")));
+  }
+
+  // rpc_latency carries every quantile as a label value; without the filter the P99 chart
+  // plotted quantile="max".
+  @Test
+  public void testTserverLatencyP99SelectsTheP99Quantile() {
+    MetricConfig.loadConfig(
+        new Yaml().load(getClass().getClassLoader().getResourceAsStream("metric/metrics.yml")));
+    String query =
+        MetricConfig.get("tserver_ops_latency_p99")
+            .getConfig()
+            .getQuery(new HashMap<>(), DEFAULT_RANGE_SECS);
+    assertTrue(query, query.contains("quantile=\"p99\""));
   }
 
   @Test

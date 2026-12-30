@@ -2040,6 +2040,8 @@ TEST_F_EX(QLTransactionTest, TransactionsEarlyLoadedTest, QLTransactionTestSingl
 
 TEST_F_EX(QLTransactionTest, YB_DEBUG_ONLY_TEST(WriteBatchDuringShutdown),
           QLTransactionTestSingleTablet) {
+  // Load balancer moves leaders to the restarted tserver, so the leader check can see none.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
   tablet::TabletPeer* follower;
   {
     auto peers = ASSERT_RESULT(ListTabletPeersForTableName(
@@ -2064,12 +2066,13 @@ TEST_F_EX(QLTransactionTest, YB_DEBUG_ONLY_TEST(WriteBatchDuringShutdown),
       start_shutdown_latch.CountDown();
     }
   });
+  // Capture ids by value: other tservers hit this callback after the follower peer is freed.
   sync_point->SetCallBack(
       "RaftConsensus::UpdateReplica",
-      [follower, &write_batch_latch, &start_shutdown_latch, &apply_op_id](void* arg) {
+      [follower_uuid, tablet_id, &write_batch_latch, &start_shutdown_latch,
+       &apply_op_id](void* arg) {
     auto* request = static_cast<consensus::LWConsensusRequestPB*>(arg);
-    if (request->dest_uuid() != follower->permanent_uuid() ||
-        request->tablet_id() != follower->tablet_id()) {
+    if (request->dest_uuid() != follower_uuid || request->tablet_id() != tablet_id) {
       return;
     }
     LOG(INFO) << "RaftConsensus::UpdateReplica: " << request->ShortDebugString();
@@ -2501,7 +2504,10 @@ TEST_F(IntentsFlushDeadlockTest, YB_DEBUG_ONLY_TEST(ForceFlushBehindStalledWrite
   ASSERT_OK(WaitFor(
       [&] { return regular_flushes.load() >= 2; }, kTimeout, "requested regular DB flush"));
   ASSERT_OK(WaitFor(
-      [&] { return intents_db->GetFlushAbility() == rocksdb::FlushAbility::kNoNewData; },
+      [&] {
+        return intents_db->GetFlushAbility(rocksdb::IncludeMemTableWithoutEntries::kTrue) ==
+               rocksdb::FlushAbility::kNoNewData;
+      },
       kTimeout, "intents DB flush"));
 }
 

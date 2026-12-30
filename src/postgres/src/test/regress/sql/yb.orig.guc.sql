@@ -1,28 +1,8 @@
--- Check transaction priority bounds.
-
 set log_error_verbosity = default;
 
--- Values should be in interval [0,1] (inclusive).
--- Invalid values.
-set yb_transaction_priority_upper_bound = 2;
-set yb_transaction_priority_lower_bound = -1;
-
--- Valid values.
-set yb_transaction_priority_upper_bound = 1;
-set yb_transaction_priority_lower_bound = 0;
+-- The transaction priority bounds are deprecated.
 set yb_transaction_priority_lower_bound = 0.3;
-set yb_transaction_priority_upper_bound = 0.7;
-
--- Lower bound should be less or equal to upper bound.
--- Invalid values.
-set yb_transaction_priority_upper_bound = 0.2;
-set yb_transaction_priority_lower_bound = 0.8;
-
--- Valid values.
-set yb_transaction_priority_upper_bound = 0.3;
-set yb_transaction_priority_upper_bound = 0.6;
-set yb_transaction_priority_lower_bound = 0.4;
-set yb_transaction_priority_lower_bound = 0.6;
+reset yb_transaction_priority_lower_bound;
 
 -- Test yb_fetch_row_limit
 set yb_fetch_row_limit = 100;
@@ -44,23 +24,31 @@ set yb_fetch_size_limit = -1;  -- ERROR since yb_fetch_size_limit must be non-ne
 CREATE TABLE test_scan (i int, j int);
 CREATE INDEX NONCONCURRENTLY ON test_scan (j);
 
--- We want to know when disable_cost is added, but we don't want to depend on
--- the exact cost value.
+-- Report the top scan node and whether any node was disabled during planning.
+-- A disabled node shows up on its own "Disabled: true" line, so scan all lines.
 CREATE OR REPLACE FUNCTION get_plan_details(stmt text) RETURNS TABLE (
     scan_type text,
     disabled boolean
 ) AS
 $_$
 DECLARE
-    ret text;
-    first_line text;
+    line text;
+    first_line text := NULL;
+    is_disabled boolean := false;
 BEGIN
-    EXECUTE format('EXPLAIN (FORMAT text) %s', stmt) INTO ret;
-    first_line := split_part(ret, E'\n', 1); -- Extract the first line
-    -- return (first two words of the line, is_disabled)
+    FOR line IN EXECUTE format('EXPLAIN (FORMAT text) %s', stmt)
+    LOOP
+        IF first_line IS NULL THEN
+            first_line := line; -- top plan node
+        END IF;
+        IF line LIKE '%Disabled: true%' THEN
+            is_disabled := true;
+        END IF;
+    END LOOP;
+    -- return (first two words of the top line, is_disabled)
     RETURN QUERY
       SELECT trim(split_part(first_line, ' ', 1) || ' ' || split_part(first_line, ' ', 2)) AS scan_type,
-      first_line SIMILAR TO '%cost=1[0-9]{10}%' AS disabled;
+      is_disabled AS disabled;
 END;
 $_$
 LANGUAGE plpgsql;
@@ -100,14 +88,56 @@ SELECT * FROM get_plan_details('SELECT j FROM test_scan;');
 set enable_indexonlyscan = off;
 SELECT * FROM get_plan_details('SELECT j FROM test_scan;');
 
+-- Check yb_enable_batchednl, yb_prefer_bnl and enable_nestloop for YB joins.
+-- A batched nested loop is available when yb_enable_batchednl is on, or when
+-- yb_prefer_bnl is on and plain nestloops are allowed. enable_nestloop governs
+-- the plain nestloop only.
+CREATE TABLE test_join_outer (a int, b int);
+CREATE TABLE test_join_inner (a int PRIMARY KEY, b int);
+INSERT INTO test_join_outer SELECT i, i FROM generate_series(1, 100) i;
+INSERT INTO test_join_inner SELECT i, i FROM generate_series(1, 100) i;
+ANALYZE test_join_outer, test_join_inner;
+set enable_seqscan = on;
+set enable_indexscan = on;
+set enable_indexonlyscan = on;
+set enable_bitmapscan = off;
+set enable_mergejoin = off;
+set enable_material = off;
+set enable_memoize = off;
+
+-- Only the nestloop family is left, so the top node names the chosen variant.
+set enable_hashjoin = off;
+set enable_nestloop = on;
+set yb_enable_batchednl = on;
+set yb_prefer_bnl = on;
+SELECT * FROM get_plan_details('SELECT * FROM test_join_outer o, test_join_inner i WHERE o.a = i.a;');
+-- yb_prefer_bnl keeps the batched nested loop available on its own.
+set yb_enable_batchednl = off;
+SELECT * FROM get_plan_details('SELECT * FROM test_join_outer o, test_join_inner i WHERE o.a = i.a;');
+-- Neither GUC allows it now, so the plain nestloop is used.
+set yb_prefer_bnl = off;
+SELECT * FROM get_plan_details('SELECT * FROM test_join_outer o, test_join_inner i WHERE o.a = i.a;');
+-- yb_enable_batchednl is independent of enable_nestloop.
+set yb_enable_batchednl = on;
+set enable_nestloop = off;
+SELECT * FROM get_plan_details('SELECT * FROM test_join_outer o, test_join_inner i WHERE o.a = i.a;');
+-- yb_prefer_bnl does not apply when plain nestloops are disabled, so the join
+-- falls back to the hash join.
+set enable_hashjoin = on;
+set yb_enable_batchednl = off;
+set yb_prefer_bnl = on;
+SELECT * FROM get_plan_details('SELECT * FROM test_join_outer o, test_join_inner i WHERE o.a = i.a;');
+reset enable_hashjoin;
+reset enable_mergejoin;
+reset enable_nestloop;
+reset enable_material;
+reset enable_memoize;
+reset yb_enable_batchednl;
+reset yb_prefer_bnl;
+
 DROP FUNCTION get_plan_details;
 
--- Show transaction priority. As it is not possible to have a deterministic
--- yb_transaction_priority, we set yb_transaction_priority_lower_bound and
--- yb_transaction_priority_upper_bound to be the same, which forces
--- yb_transaction_priority to be equal to those two.
-set yb_transaction_priority_lower_bound = 0.4;
-set yb_transaction_priority_upper_bound = 0.4;
+-- Show transaction priority.
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
 INSERT INTO test_scan (i, j) values (1, 1), (2, 2), (3, 3);
 show yb_transaction_priority;
@@ -115,22 +145,6 @@ COMMIT;
 
 -- Trying to set yb_transaction_priority will be an error
 set yb_transaction_priority = 0.3; -- ERROR
-
--- High priority transaction
-set yb_transaction_priority_lower_bound = 0.4;
-set yb_transaction_priority_upper_bound = 0.4;
-BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
-SELECT i, j FROM test_scan WHERE i = 1 FOR UPDATE;
-show yb_transaction_priority;
-COMMIT;
-
--- Highest priority transaction
-set yb_transaction_priority_upper_bound = 1;
-set yb_transaction_priority_lower_bound = 1;
-BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
-SELECT i, j FROM test_scan WHERE i = 1 FOR UPDATE;
-show yb_transaction_priority;
-COMMIT;
 
 -- Showing yb_transaction_priority outside a transaction block
 show yb_transaction_priority;
@@ -201,6 +215,19 @@ SET yb_extra_commands_to_retry_in_proc = 'ANALYZE';             -- ERROR
 SET yb_extra_commands_to_retry = 'COPY FROM, ALTER TABLE';      -- ERROR
 RESET yb_extra_commands_to_retry;
 RESET yb_extra_commands_to_retry_in_proc;
+
+-- Test replacing and resetting yb_xcluster_consistency_level, which frees the
+-- extra data allocated by its check hook.
+SET yb_xcluster_consistency_level = 'database';
+SET yb_xcluster_consistency_level = 'tablet';
+SHOW yb_xcluster_consistency_level;
+RESET yb_xcluster_consistency_level;
+SHOW yb_xcluster_consistency_level;
+BEGIN;
+SET LOCAL yb_xcluster_consistency_level = 'tablet';
+SHOW yb_xcluster_consistency_level;
+COMMIT;
+SHOW yb_xcluster_consistency_level;
 
 -- cleanup
 RESET foo;

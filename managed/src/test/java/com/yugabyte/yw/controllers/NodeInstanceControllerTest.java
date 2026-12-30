@@ -505,7 +505,7 @@ public class NodeInstanceControllerTest extends FakeDBApplication {
     Result r =
         assertPlatformException(
             () -> deleteInstance(customer.getUuid(), invalidProviderUUID, FAKE_IP));
-    assertBadRequest(r, "Cannot find provider " + invalidProviderUUID);
+    assertBadRequest(r, "Invalid Provider UUID: " + invalidProviderUUID);
     assertAuditEntry(0, customer.getUuid());
   }
 

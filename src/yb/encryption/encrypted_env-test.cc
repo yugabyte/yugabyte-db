@@ -12,10 +12,13 @@
 //
 
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "yb/util/logging.h"
 #include <gtest/gtest.h>
 
+#include "yb/encryption/encrypted_file.h"
 #include "yb/encryption/encrypted_file_factory.h"
 #include "yb/encryption/encryption_test_util.h"
 #include "yb/encryption/encryption_util.h"
@@ -35,7 +38,71 @@ namespace encryption {
 
 constexpr uint32_t kDataSize = 1000;
 
-class TestEncryptedEnv : public YBTest {};
+namespace {
+
+class RecordingRandomAccessFile : public RandomAccessFileWrapper {
+ public:
+  using Calls = std::vector<std::pair<size_t, size_t>>;
+
+  RecordingRandomAccessFile(
+      std::unique_ptr<RandomAccessFile> target, Calls* readahead_calls,
+      Calls* invalidate_cache_calls)
+      : RandomAccessFileWrapper(std::move(target)), readahead_calls_(readahead_calls),
+        invalidate_cache_calls_(invalidate_cache_calls) {}
+
+  void Readahead(size_t offset, size_t length) override {
+    readahead_calls_->emplace_back(offset, length);
+    RandomAccessFileWrapper::Readahead(offset, length);
+  }
+
+  Status InvalidateCache(size_t offset, size_t length) override {
+    invalidate_cache_calls_->emplace_back(offset, length);
+    return RandomAccessFileWrapper::InvalidateCache(offset, length);
+  }
+
+ private:
+  Calls* readahead_calls_;
+  Calls* invalidate_cache_calls_;
+};
+
+} // namespace
+
+class TestEncryptedEnv : public YBTest {
+ protected:
+  static constexpr size_t kOffset = 100;
+  static constexpr size_t kLength = 200;
+
+  void OpenEncryptedFileOverRecordingFile() {
+    auto header_manager = GetMockHeaderManager();
+    HeaderManager* hm_ptr = header_manager.get();
+    down_cast<HeaderManagerMockImpl*>(hm_ptr)->SetFileEncryption(true);
+
+    env_ = NewEncryptedEnv(std::move(header_manager));
+    auto bytes = RandomBytes(kDataSize);
+
+    std::unique_ptr<WritableFile> writable_file;
+    ASSERT_OK(env_->NewTempWritableFile(
+        WritableFileOptions(), "test-fileXXXXXX", &fname_, &writable_file));
+    ASSERT_OK(writable_file->Append(Slice(bytes.data(), kDataSize)));
+    ASSERT_OK(writable_file->Close());
+
+    std::unique_ptr<yb::RandomAccessFile> underlying;
+    ASSERT_OK(Env::Default()->NewRandomAccessFile(fname_, &underlying));
+    ASSERT_OK(EncryptedRandomAccessFile::Create(
+        &file_, hm_ptr,
+        std::make_unique<RecordingRandomAccessFile>(
+            std::move(underlying), &readahead_calls_, &invalidate_cache_calls_)));
+    header_size_ = file_->GetEncryptionHeaderSize();
+    ASSERT_GT(header_size_, 0);
+  }
+
+  std::unique_ptr<Env> env_;
+  string fname_;
+  RecordingRandomAccessFile::Calls readahead_calls_;
+  RecordingRandomAccessFile::Calls invalidate_cache_calls_;
+  std::unique_ptr<yb::RandomAccessFile> file_;
+  uint64_t header_size_ = 0;
+};
 
 TEST_F(TestEncryptedEnv, FileOps) {
   auto header_manager = GetMockHeaderManager();
@@ -72,6 +139,28 @@ TEST_F(TestEncryptedEnv, FileOps) {
 
     ASSERT_OK(env->DeleteFile(fname));
   }
+}
+
+TEST_F(TestEncryptedEnv, Readahead) {
+  ASSERT_NO_FATALS(OpenEncryptedFileOverRecordingFile());
+
+  file_->Readahead(kOffset, kLength);
+  ASSERT_EQ(readahead_calls_.size(), 1);
+  ASSERT_EQ(readahead_calls_[0].first, kOffset + header_size_);
+  ASSERT_EQ(readahead_calls_[0].second, kLength);
+
+  ASSERT_OK(env_->DeleteFile(fname_));
+}
+
+TEST_F(TestEncryptedEnv, InvalidateCache) {
+  ASSERT_NO_FATALS(OpenEncryptedFileOverRecordingFile());
+
+  ASSERT_OK(file_->InvalidateCache(kOffset, kLength));
+  ASSERT_EQ(invalidate_cache_calls_.size(), 1);
+  ASSERT_EQ(invalidate_cache_calls_[0].first, kOffset + header_size_);
+  ASSERT_EQ(invalidate_cache_calls_[0].second, kLength);
+
+  ASSERT_OK(env_->DeleteFile(fname_));
 }
 
 } // namespace encryption

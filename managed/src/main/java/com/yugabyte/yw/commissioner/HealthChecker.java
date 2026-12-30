@@ -31,6 +31,7 @@ import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.subtasks.CheckClusterConsistency;
 import com.yugabyte.yw.common.*;
 import com.yugabyte.yw.common.ConfigHelper;
+import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.alerts.MaintenanceService;
 import com.yugabyte.yw.common.alerts.SmtpData;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
@@ -206,6 +207,7 @@ public class HealthChecker {
   private final ConfigHelper configHelper;
 
   private final NodeAgentClient nodeAgentClient;
+  private final AeonMetricsExport aeonMetricsExport;
 
   // Cached health check interval in milliseconds.
   private volatile long healthCheckIntervalMs = 0L;
@@ -227,7 +229,8 @@ public class HealthChecker {
       MaintenanceService maintenanceService,
       YBClientService ybClientService,
       ConfigHelper configHelper,
-      NodeAgentClient nodeAgentClient) {
+      NodeAgentClient nodeAgentClient,
+      AeonMetricsExport aeonMetricsExport) {
     this(
         environment,
         config,
@@ -247,7 +250,8 @@ public class HealthChecker {
         maintenanceService,
         ybClientService,
         configHelper,
-        nodeAgentClient);
+        nodeAgentClient,
+        aeonMetricsExport);
   }
 
   HealthChecker(
@@ -269,7 +273,8 @@ public class HealthChecker {
       MaintenanceService maintenanceService,
       YBClientService ybClientService,
       ConfigHelper configHelper,
-      NodeAgentClient nodeAgentClient) {
+      NodeAgentClient nodeAgentClient,
+      AeonMetricsExport aeonMetricsExport) {
     this.environment = environment;
     this.config = config;
     this.platformScheduler = platformScheduler;
@@ -291,6 +296,7 @@ public class HealthChecker {
             connectivityCheckExecutor, confGetter, ybClientService, metricService);
     this.configHelper = configHelper;
     this.nodeAgentClient = nodeAgentClient;
+    this.aeonMetricsExport = aeonMetricsExport;
   }
 
   public void initialize() {
@@ -480,7 +486,7 @@ public class HealthChecker {
       }
       metricService.setMetric(
           buildMetricTemplate(
-              PlatformMetrics.HEALTH_CHECK_INTERVAL, HEALTH_CHECK_PROGRESS_METRIC_EXPIRY_SEC),
+              PlatformMetrics.HEALTH_CHECK_INTERVAL_SEC, HEALTH_CHECK_PROGRESS_METRIC_EXPIRY_SEC),
           TimeUnit.MILLISECONDS.toSeconds(healthCheckIntervalMs()));
       // Read the universes and alert configs of all customers at once, rather than querying them
       // for each customer. Only the universe identities are read here: each check loads its
@@ -923,6 +929,9 @@ public class HealthChecker {
       int topKMemThresholdPercent =
           confGetter.getConfForScope(
               params.universe, UniverseConfKeys.healthCollectTopKOtherProcessesMemThreshold);
+      int postgresPssCollectionIntervalSecs =
+          confGetter.getConfForScope(
+              params.universe, UniverseConfKeys.healthPostgresPssCollectionIntervalSecs);
       Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(params.universe);
       for (NodeDetails nodeDetails : sortedDetails) {
         Provider provider = providerGetter.apply(nodeDetails);
@@ -967,6 +976,7 @@ public class HealthChecker {
                 .setEarlyoomEnabled(earlyoomEnabled)
                 .setTopKOtherProcesses(topKOtherProcesses)
                 .setTopKMemThresholdPercent(topKMemThresholdPercent)
+                .setPostgresPssCollectionIntervalSecs(postgresPssCollectionIntervalSecs)
                 .setCheckTHP(checkTHP)
                 .setNodeDetails(nodeDetails);
         if (nodeDetails.isMaster) {
@@ -1039,14 +1049,16 @@ public class HealthChecker {
                               confGetter, nodeDetails, params.universe))
                       : nodeInfo.getYbHomeDir());
         }
-        // Check if any export is currently enabled in the universe.
+        // Check if any export is currently enabled in the universe, or the Aeon pipeline, which
+        // only VM collectors run so far.
         if (params.universe.getUniverseDetails().otelCollectorEnabled) {
           AuditLogConfig auditLogConfig = cluster.userIntent.auditLogConfig;
           QueryLogConfig queryLogConfig = cluster.userIntent.queryLogConfig;
           MetricsExportConfig metricsExportConfig = cluster.userIntent.metricsExportConfig;
           if (OtelCollectorUtil.isAuditLogExportEnabledInUniverse(auditLogConfig)
               || OtelCollectorUtil.isQueryLogExportEnabledInUniverse(queryLogConfig)
-              || OtelCollectorUtil.isMetricsExportEnabledInUniverse(metricsExportConfig)) {
+              || OtelCollectorUtil.isMetricsExportEnabledInUniverse(metricsExportConfig)
+              || (!nodeInfo.isK8s() && aeonMetricsExport.isOn(params.universe))) {
             nodeInfo.setOtelCollectorEnabled(true);
             nodeInfo.setOtelCollectorInstalled(
                 nodeInfo.isK8s()
@@ -1393,7 +1405,9 @@ public class HealthChecker {
     if (nodeInfo.isK8s() || nodeCheckContext.isDisableNodeAgentHealthChecker()) {
       ShellResponse response =
           nodeUniverseManager
-              .runCommand(nodeInfo.getNodeDetails(), universe, commandToRun, context)
+              .runCommand(
+                  NodeUniverseContext.of(universe, nodeInfo.getNodeDetails(), context),
+                  commandToRun)
               .processErrors();
 
       return parseNodeReport(universe, nodeInfo, response.extractRunCommandOutput());
@@ -1507,28 +1521,24 @@ public class HealthChecker {
     if (!nodeInfo.isK8s()) {
       log.info("Uploading metrics collection script to node {}", nodeInfo.getNodeName());
       nodeUniverseManager.uploadFileToNode(
-          nodeInfo.nodeDetails,
-          universe,
+          NodeUniverseContext.of(universe, nodeInfo.nodeDetails, context),
           writeScript(
               "collect_metrics_" + universe.getUniverseUUID() + "_" + nodeInfo.nodeUuid,
               ".sh",
               collectMetricsScript),
           nodeInfo.getYbHomeDir() + "/bin/collect_metrics.sh",
-          SCRIPT_PERMISSIONS,
-          context);
+          SCRIPT_PERMISSIONS);
     }
 
     log.info("Uploading health check script to node {}", nodeInfo.getNodeName());
     nodeUniverseManager.uploadFileToNode(
-        nodeInfo.nodeDetails,
-        universe,
+        NodeUniverseContext.of(universe, nodeInfo.nodeDetails, context),
         writeScript(
             "node_health_" + universe.getUniverseUUID() + "_" + nodeInfo.nodeUuid,
             ".py",
             nodeHealthScript.replace("{{SCRIPT_FINGERPRINT}}", fingerprint)),
         getNodeHealthScriptPath(nodeInfo),
-        SCRIPT_PERMISSIONS,
-        context);
+        SCRIPT_PERMISSIONS);
 
     // Only record the node as up to date after both uploads succeeded, so a failed upload is
     // retried on the next cycle.
@@ -1579,7 +1589,7 @@ public class HealthChecker {
 
   private static Metric lastCompletedTimeMetric(CheckSingleUniverseParams params) {
     return buildMetricTemplate(
-        PlatformMetrics.HEALTH_CHECK_LAST_COMPLETED_TIME,
+        PlatformMetrics.HEALTH_CHECK_LAST_COMPLETED_TIME_SEC,
         params.customer,
         params.universe,
         HEALTH_CHECK_PROGRESS_METRIC_EXPIRY_SEC);
@@ -1590,7 +1600,7 @@ public class HealthChecker {
   private static Metric lastCompletedTimeMetric(
       Customer customer, UUID universeUuid, String universeName) {
     return buildMetricTemplate(
-            PlatformMetrics.HEALTH_CHECK_LAST_COMPLETED_TIME,
+            PlatformMetrics.HEALTH_CHECK_LAST_COMPLETED_TIME_SEC,
             customer,
             HEALTH_CHECK_PROGRESS_METRIC_EXPIRY_SEC)
         .setSourceUuid(universeUuid)
@@ -1724,6 +1734,7 @@ public class HealthChecker {
 
     private int topKOtherProcesses;
     private int topKMemThresholdPercent;
+    private int postgresPssCollectionIntervalSecs;
     private boolean checkTHP;
     private boolean ybdbInbuiltYbc = false;
     @JsonIgnore @EqualsAndHashCode.Exclude private NodeDetails nodeDetails;

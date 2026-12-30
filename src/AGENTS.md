@@ -38,7 +38,7 @@ When the source material is a customer report:
 
 ### Scrub checklist before any public publish
 
-Before running `create-pr.sh`, `arc diff`, `gh pr comment`, `gh issue create`, or any push of a branch that has an open PR, scan the new content (diffs, message files, comments) for:
+Before running `create-pr.sh`, `arc diff`, `gh pr comment` (or posting a comment via `gh api`), `gh issue create`, or any push of a branch that has an open PR, scan the new content (diffs, message files, comments) for:
 
 - [ ] No customer company names, account IDs, universe/cluster names or UUIDs, support case numbers, environment names, region/zone names.
 - [ ] No real email addresses, names, phone numbers, postal addresses, or IPs (public or private).
@@ -68,6 +68,13 @@ For every tier:
 - **The merged commit message stays as plain as the PR.** Fuller wording goes into the release notes and the disclosure page after fixed builds ship.
 - **Open release-branch PRs together with the master PR** so they can merge the same day. A fix that sits on master alone shows what the released branches lack.
 - **Review discussion that needs the sensitive context goes in the ticket**, with a pointer from the PR.
+
+A `public-cve` or `embargoed` fix goes to every maintained release; a dependency version bump made for a CVE counts the same as a code change. Propose these targets even when the user names fewer, and say which ones they left out:
+
+- Every series whose `endOfMaintenance` in `docs/data/currentVersions.json` is at least a month away, not only the one whose scan or report prompted the fix. For a series closer to that date or past it, ask.
+- Each point-release branch (`2025.2.10`) of such a series cut for a release that has not shipped yet: the fix on the series branch alone misses that release. One cut within the last two weeks is a target by default; for an older one, ask. `/backport-commit` shows how to find them.
+
+Leave out a branch that does not carry the affected code or dependency version, and record that in the ticket.
 
 `create-pr.sh -s <tier>` checks the title, body, commit messages and branch name against the tier before it pushes. The `/sensitive-change` skill walks through the whole flow.
 

@@ -248,8 +248,33 @@ class TabletServer : public DbServerBase, public TabletServerIf {
     return object_lock_shared_state_manager_.get();
   }
 
-  Status PopulateLiveTServers(const master::TSHeartbeatResponsePB& heartbeat_resp)
+  void PopulateLiveTServers(const master::TSHeartbeatResponsePB& heartbeat_resp)
       EXCLUDES(live_tservers_mutex_);
+
+  // The master's view of a tserver, as last sent to this one.
+  struct KnownTServer {
+    master::TSInformationPB info;
+    bool alive = false;
+  };
+
+  // Applies the tserver list delta from a TSHeartbeat response.
+  void ApplyTServerListUpdate(const master::TServerListUpdatePB& update)
+      EXCLUDES(live_tservers_mutex_);
+  uint64_t tserver_list_version() const EXCLUDES(live_tservers_mutex_);
+  std::vector<KnownTServer> GetKnownTServers() const EXCLUDES(live_tservers_mutex_);
+
+  // The master leader as of the last successful heartbeat and the outcome of the last attempt;
+  // the connectivity poller reports them.
+  struct MasterHeartbeatInfo {
+    std::string uuid;
+    HostPort host_port;
+    MonoTime time;
+    MonoDelta rtt;
+    Status last_failure;
+  };
+  void SetMasterHeartbeatInfo(MasterHeartbeatInfo info) EXCLUDES(live_tservers_mutex_);
+  void SetMasterHeartbeatFailure(Status status) EXCLUDES(live_tservers_mutex_);
+  MasterHeartbeatInfo GetMasterHeartbeatInfo() const EXCLUDES(live_tservers_mutex_);
   Result<YSQLLeaseInfo> GetYSQLLeaseInfo() const override;
 
   // Conditionally restart PG: while the persistence gate is enforced and this TServer holds no
@@ -487,6 +512,10 @@ class TabletServer : public DbServerBase, public TabletServerIf {
 
   PgClientServiceImpl* TEST_GetPgClientService();
 
+  TabletServiceImplPtr TEST_GetTabletServerService() const {
+    return tablet_server_service_.lock();
+  }
+
   PgClientServiceMockImpl* TEST_GetPgClientServiceMock();
 
   RemoteBootstrapServiceImpl* GetRemoteBootstrapService() {
@@ -624,19 +653,19 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   // Index at which master sent us the last config
   int64_t master_config_index_;
 
-  // Map of tserver connection info, keyed by the tserver uuid, that are alive from the master's
-  // perspective. It is refreshed on every successfull heartbeat exchange between the current
-  // tserver and the master leader.
-  std::unordered_map<std::string, master::TSInformationPB> live_tservers_
-      GUARDED_BY(live_tservers_mutex_);
+  // Tservers the master knows, keyed by uuid, at tserver_list_version_. The heartbeater sends
+  // the version and applies the delta; the connectivity poller reads the result.
+  std::unordered_map<std::string, KnownTServer> known_tservers_ GUARDED_BY(live_tservers_mutex_);
+  uint64_t tserver_list_version_ GUARDED_BY(live_tservers_mutex_) = 0;
+  MasterHeartbeatInfo master_heartbeat_info_ GUARDED_BY(live_tservers_mutex_);
 
   // Map of 'RemoteTablerServer' shared ptrs keyed by the corresponding tsever uuid. This is used
-  // to obtain a proxy handle to the local/remote tserver. It is updated synchronously with
-  // 'live_tservers_'.
+  // to obtain a proxy handle to the local/remote tserver. It holds the alive entries of
+  // 'known_tservers_' and is updated with it.
   std::unordered_map<std::string, client::internal::RemoteTabletServerPtr>
       remote_tservers_ GUARDED_BY(live_tservers_mutex_);
 
-  // Protects live_tservers_ and remote_tservers_.
+  // Protects known_tservers_, tserver_list_version_, master_heartbeat_info_ and remote_tservers_.
   mutable RWMutex live_tservers_mutex_{RWMutex::Priority::PREFER_WRITING};
 
   // Protects the members marked GUARDED_BY(lock_).

@@ -36,12 +36,7 @@
 #include <stdint.h>
 
 #include <functional>
-
-#if defined(__APPLE__)
 #include <thread>
-#else
-#include <sched.h>
-#endif
 
 #include <boost/container/stable_vector.hpp>
 #include <boost/lockfree/stack.hpp>
@@ -238,14 +233,7 @@ class ThreadSafeObjectPool {
 
  private:
   size_t GetCPU() const {
-#if defined(__APPLE__)
-    // OSX doesn't have a way to get the CPU, so we'll pick a random one.
-    return std::hash<std::thread::id>()(std::this_thread::get_id()) % pools_.size();
-#else
-    size_t cpu = sched_getcpu();
-    DCHECK_LT(cpu, pools_.size());
-    return cpu;
-#endif // defined(__APPLE__)
+    return base::CurrentCpuShardIndex(pools_.size());
   }
 
   typedef boost::lockfree::stack<T*> Pool;

@@ -7,26 +7,34 @@ on:
     paths:
       - '.agents/**'
       - '.arc*'
+      - '.clang-format'
+      - '.clang-tidy'
       - '.claude/**'
       - '.cursor/**'
-      - '.git/**'
+      - '.editorconfig'
+      - '.fossa-*.yml'
+      - '.git-blame-ignore-revs'
       - '.github/**'
       - '.gitignore'
+      - '.lint'
       - 'architecture/**'
-      - 'arcanist/**'
+      - build-support/lint.py
       - CONTRIBUTORS.md
       - 'cloud/**'
-      - code_style
+      - code_style.xml
       - 'community/**'
-      - java/yb-client
+      - Doxyfile
       - LICENSE.md
-      - 'license/**'
+      - 'licenses/**'
       - NOTICE.txt
       - '**/*.md'
-      - '!docs/**'
       - '**/README*'
+      - '**/*typedefs.list'
       - 'sample/**'
       - 'src/lint/**'
+      # Keep this last: GitHub applies these patterns in order, and the last match wins, so this
+      # takes out docs/ files that the patterns above match.  bld-docs.yml covers docs/.
+      - '!docs/**'
 
 jobs:
   bld-none:

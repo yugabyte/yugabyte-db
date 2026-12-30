@@ -25,14 +25,6 @@ struct od_client_ctl {
 
 #define OD_CLIENT_MAX_PEERLEN 128
 
-/*
- * YB: Largest client certificate (DER) that conn mgr forwards to Postgres.
- * base64 inflates it by roughly 4/3, and the encoded certificate has to share
- * Postgres' 10000 byte startup packet budget (MAX_STARTUP_PACKET_LENGTH) with
- * the user, database and GUC parameters.
- */
-#define YB_CLIENT_CERT_DER_MAX 4096
-
 struct od_client {
 	od_client_state_t state;
 	od_pool_client_type_t type;
@@ -50,6 +42,11 @@ struct od_client {
 	uint64_t time_accept;
 	uint64_t time_setup;
 	uint64_t time_last_active;
+	/* YB: the client's idle_session_timeout in microseconds, 0 if disabled */
+	uint64_t yb_idle_session_timeout_us;
+
+	bool physical_rep;
+	bool logical_rep;
 
 	kiwi_be_startup_t startup;
 	/*
@@ -66,6 +63,8 @@ struct od_client {
 	kiwi_vars_t yb_vars_startup;
 	/* YB: vars set through SET statements */
 	kiwi_vars_t yb_vars_session;
+	/* YB: last ParameterStatus value sent to the client, per GUC */
+	kiwi_vars_t yb_vars_reported;
 	kiwi_key_t key;
 
 	od_server_t *server;
@@ -111,6 +110,13 @@ struct od_client {
 	char yb_ycm_client_port[8];
 
 	/*
+	 * Local ip addr and port of the socket that accepted the logical
+	 * client, sent like yb_ycm_client_addr/port (empty if unknown).
+	 */
+	char yb_ycm_server_addr[64];
+	char yb_ycm_server_port[8];
+
+	/*
 	 * Only set for the authentication flow via the auth backend.
 	 * This refers to the actual client connected to the conn manager.
 	 */
@@ -135,6 +141,13 @@ struct od_client {
 	 */
 	unsigned char *yb_client_cert_der;
 	int yb_client_cert_der_len;
+
+	/*
+	 * YB: Set once the client was sent the reason its login failed, by
+	 * yb_check_startup_packet_size() or by forwarding the error from Postgres in
+	 * auth backend mode, so that no further error is sent for the same login.
+	 */
+	bool yb_startup_rejected;
 };
 
 static const size_t OD_CLIENT_DEFAULT_HASHMAP_SZ = 420;
@@ -162,8 +175,12 @@ static inline void od_client_init(od_client_t *client)
 	client->global = NULL;
 	client->time_accept = 0;
 	client->time_setup = 0;
+	client->time_last_active = 0;
+	client->yb_idle_session_timeout_us = 0;
 	client->notify_io = NULL;
 	client->ctl.op = OD_CLIENT_OP_NONE;
+	client->physical_rep = false;
+	client->logical_rep = false;
 #ifdef LDAP_FOUND
 	client->ldap_storage_username = NULL;
 	client->ldap_storage_username_len = 0;
@@ -173,9 +190,10 @@ static inline void od_client_init(od_client_t *client)
 #endif
 
 	kiwi_be_startup_init(&client->startup);
-	kiwi_vars_init(&client->yb_startup_settings, false);
-	kiwi_vars_init(&client->yb_vars_startup, false);
-	kiwi_vars_init(&client->yb_vars_session, true);
+	kiwi_vars_init(&client->yb_startup_settings);
+	kiwi_vars_init(&client->yb_vars_startup);
+	kiwi_vars_init(&client->yb_vars_session);
+	kiwi_vars_init(&client->yb_vars_reported);
 	kiwi_key_init(&client->key);
 
 	od_io_init(&client->io);
@@ -199,8 +217,11 @@ static inline void od_client_init(od_client_t *client)
 	yb_prepared_statement_init(&client->yb_unnamed_prep_stmt);
 	client->yb_client_cert_der = NULL;
 	client->yb_client_cert_der_len = 0;
+	client->yb_startup_rejected = false;
 	client->yb_ycm_client_addr[0] = '\0';
 	client->yb_ycm_client_port[0] = '\0';
+	client->yb_ycm_server_addr[0] = '\0';
+	client->yb_ycm_server_port[0] = '\0';
 }
 
 static inline od_client_t *od_client_allocate(void)
@@ -226,6 +247,7 @@ static inline void od_client_free(od_client_t *client)
 	kiwi_be_startup_free(&client->startup);
 	yb_kiwi_vars_free(&client->yb_vars_startup);
 	yb_kiwi_vars_free(&client->yb_vars_session);
+	yb_kiwi_vars_free(&client->yb_vars_reported);
 	yb_kiwi_vars_free(&client->yb_startup_settings);
 	if (client->deploy_err) {
 		free(client->deploy_err);
@@ -257,6 +279,93 @@ static inline void od_client_free(od_client_t *client)
 	}
 	od_client_free(client);
  }
+
+static inline bool yb_client_param_status_seen(od_client_t *client, char *name,
+					       char *value, int value_len)
+{
+	kiwi_var_t *var = yb_kiwi_vars_get(&client->yb_vars_reported, name);
+	return var != NULL && var->value_len == value_len &&
+	       memcmp(var->value, value, value_len) == 0;
+}
+
+static inline void yb_client_param_status_sent(od_client_t *client, char *name,
+					       int name_len, char *value,
+					       int value_len)
+{
+	kiwi_var_t *var = yb_kiwi_vars_get(&client->yb_vars_reported, name);
+	if (var == NULL)
+		yb_kiwi_var_push(&client->yb_vars_reported, name, name_len,
+				 value, value_len);
+	else if (yb_kiwi_var_set(var, value, value_len) == -1)
+		yb_kiwi_vars_remove_if_exists(&client->yb_vars_reported, name,
+					      name_len);
+}
+
+/*
+ * YB: Convert a millisecond GUC value as reported to Connection Manager to
+ * microseconds. Postgres reports it as a plain integer, without a unit (see
+ * ReportGUCOption()). Returns -1 if the value is malformed.
+ */
+static inline int64_t yb_parse_ms_guc_us(const char *value)
+{
+	char *end;
+	errno = 0;
+	unsigned long long ms = strtoull(value, &end, 10);
+	if (*value == '\0' || *end != '\0' || errno != 0 || *value == '-' ||
+	    ms > INT64_MAX / 1000)
+		return -1;
+	return (int64_t)(ms * 1000);
+}
+
+/*
+ * YB: Set the client's idle_session_timeout from the value Postgres reported
+ * for it.
+ */
+static inline void yb_client_set_idle_session_timeout(od_client_t *client,
+						      const char *value)
+{
+	client->yb_idle_session_timeout_us = 0;
+
+	int64_t timeout_us = yb_parse_ms_guc_us(value);
+	if (timeout_us > 0)
+		client->yb_idle_session_timeout_us = (uint64_t)timeout_us;
+}
+
+/*
+ * YB: machine_time_us() is cached per loop step, and time_accept comes from the
+ * acceptor thread's clock. A worker still on a step that began before the
+ * accept can read an earlier time, which must not wrap around.
+ */
+static inline uint64_t yb_od_client_login_elapsed_ms(od_client_t *client)
+{
+	uint64_t now_us = machine_time_us();
+	return now_us > client->time_accept ?
+		       (now_us - client->time_accept) / 1000 :
+		       0;
+}
+
+/* YB */
+static inline uint32_t yb_od_client_login_time_left_ms(od_client_t *client)
+{
+	uint32_t timeout_ms = client->config_listen->client_login_timeout;
+	if (timeout_ms == UINT32_MAX)
+		return timeout_ms;
+	uint64_t elapsed_ms = yb_od_client_login_elapsed_ms(client);
+	return elapsed_ms >= timeout_ms ? 0 : timeout_ms - (uint32_t)elapsed_ms;
+}
+
+/*
+ * YB: Call right after a login read. A read with no login time left still
+ * returns a message whose bytes were already buffered, so a client that keeps
+ * the buffer full of packets the login loop skips is caught by the time check,
+ * not by the read.
+ */
+static inline bool yb_od_client_login_timed_out(od_client_t *client,
+						machine_msg_t *msg)
+{
+	return (msg == NULL && machine_timedout()) ||
+	       yb_od_client_login_time_left_ms(client) == 0;
+}
 
 static inline od_retcode_t od_client_notify_read(od_client_t *client)
 {

@@ -318,6 +318,18 @@
             }
           }
         },
+        "otelCollector": {
+          "description": "OpenTelemetry Collector Config Parameters",
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "metricsPort": {
+              "type": "integer"
+            }
+          }
+        },
         "byocApiProxy": {
           "description": "BYOC API Proxy Config Parameters",
           "type": "object",

@@ -1,0 +1,52 @@
+title: ProviderValidationPorts
+description: |
+  ProviderValidationPorts
+
+  Ports that the universes of the provider will use, which the validation checks are open. Each
+  defaults to the YugabyteDB default. Part of ProviderValidationSpec.
+type: object
+properties:
+  ssh:
+    description: SSH port of the nodes
+    type: integer
+    format: int32
+    default: 22
+    maximum: 65535
+    minimum: 1
+  node_agent:
+    description: Port of the node agent on the nodes
+    type: integer
+    format: int32
+    default: 9070
+    maximum: 65535
+    minimum: 1
+  master_rpc:
+    description: RPC port of the YB-Master
+    type: integer
+    format: int32
+    default: 7100
+    maximum: 65535
+    minimum: 1
+  tserver_rpc:
+    description: RPC port of the YB-TServer
+    type: integer
+    format: int32
+    default: 9100
+    maximum: 65535
+    minimum: 1
+  ysql:
+    description: YSQL port
+    type: integer
+    format: int32
+    default: 5433
+    maximum: 65535
+    minimum: 1
+  ycql:
+    description: YCQL port
+    type: integer
+    format: int32
+    default: 9042
+    maximum: 65535
+    minimum: 1
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

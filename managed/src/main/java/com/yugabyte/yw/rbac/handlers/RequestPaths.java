@@ -39,12 +39,27 @@ public final class RequestPaths {
     return null;
   }
 
+  /**
+   * Decodes an undecoded path segment the way play.core.routing.PathPattern decodes a ":param"
+   * value, or returns null if it is malformed.
+   */
+  public static String decodeSegment(String rawSegment) {
+    try {
+      return new URI("/" + rawSegment).getPath().substring(1);
+    } catch (URISyntaxException e) {
+      return null;
+    }
+  }
+
   /** Parses an undecoded path segment as a UUID, or returns null if it is not one. */
   public static UUID parseUuid(String rawSegment) {
+    String segment = decodeSegment(rawSegment);
+    if (segment == null) {
+      return null;
+    }
     try {
-      // The decoding play.core.routing.PathPattern applies to a ":param" value.
-      return UUID.fromString(new URI("/" + rawSegment).getPath().substring(1));
-    } catch (URISyntaxException | IllegalArgumentException e) {
+      return UUID.fromString(segment);
+    } catch (IllegalArgumentException e) {
       return null;
     }
   }

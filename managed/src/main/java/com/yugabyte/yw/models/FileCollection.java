@@ -8,8 +8,8 @@ import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.Util;
 import io.ebean.Finder;
 import io.ebean.Model;
 import io.ebean.annotation.DbEnumValue;
@@ -35,8 +35,6 @@ import lombok.extern.slf4j.Slf4j;
 @Entity
 @Table(name = "file_collection")
 public class FileCollection extends Model {
-
-  private static final ObjectMapper MAPPER = new ObjectMapper();
 
   /** Status of a file collection */
   public enum Status {
@@ -163,7 +161,8 @@ public class FileCollection extends Model {
       return new HashMap<>();
     }
     try {
-      return MAPPER.readValue(nodeTarPathsJson, new TypeReference<Map<String, String>>() {});
+      return Util.OBJECT_MAPPER.readValue(
+          nodeTarPathsJson, new TypeReference<Map<String, String>>() {});
     } catch (JsonProcessingException e) {
       log.error("Failed to parse nodeTarPaths JSON", e);
       return new HashMap<>();
@@ -174,7 +173,7 @@ public class FileCollection extends Model {
   @JsonIgnore
   public void setNodeTarPaths(Map<String, String> nodeTarPaths) {
     try {
-      this.nodeTarPathsJson = MAPPER.writeValueAsString(nodeTarPaths);
+      this.nodeTarPathsJson = Util.OBJECT_MAPPER.writeValueAsString(nodeTarPaths);
     } catch (JsonProcessingException e) {
       log.error("Failed to serialize nodeTarPaths", e);
       this.nodeTarPathsJson = "{}";
@@ -188,7 +187,8 @@ public class FileCollection extends Model {
       return new HashMap<>();
     }
     try {
-      return MAPPER.readValue(nodeAddressesJson, new TypeReference<Map<String, String>>() {});
+      return Util.OBJECT_MAPPER.readValue(
+          nodeAddressesJson, new TypeReference<Map<String, String>>() {});
     } catch (JsonProcessingException e) {
       log.error("Failed to parse nodeAddresses JSON", e);
       return new HashMap<>();
@@ -199,7 +199,7 @@ public class FileCollection extends Model {
   @JsonIgnore
   public void setNodeAddresses(Map<String, String> nodeAddresses) {
     try {
-      this.nodeAddressesJson = MAPPER.writeValueAsString(nodeAddresses);
+      this.nodeAddressesJson = Util.OBJECT_MAPPER.writeValueAsString(nodeAddresses);
     } catch (JsonProcessingException e) {
       log.error("Failed to serialize nodeAddresses", e);
       this.nodeAddressesJson = "{}";

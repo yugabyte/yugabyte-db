@@ -21,6 +21,8 @@
 #include "yb/consensus/log.h"
 #include "yb/consensus/raft_consensus.h"
 
+#include "yb/gutil/walltime.h"
+
 #include "yb/integration-tests/mini_cluster.h"
 
 #include "yb/master/master_client.pb.h"
@@ -43,6 +45,7 @@
 #include "yb/util/hdr_histogram.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/metrics.h"
+#include "yb/util/random_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
@@ -54,12 +57,12 @@ DECLARE_bool(TEST_skip_election_when_fail_detected);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(flush_rocksdb_on_shutdown);
-DECLARE_bool(quick_leader_election_on_create);
 DECLARE_bool(ysql_enable_packed_row);
 DECLARE_bool(use_create_table_leader_hint);
 DECLARE_bool(yb_enable_read_committed_isolation);
 DECLARE_bool(ysql_enable_write_pipelining);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
+DECLARE_uint64(TEST_pg_auth_key);
 DECLARE_double(leader_failure_max_missed_heartbeat_periods);
 DECLARE_double(transaction_max_missed_heartbeat_periods);
 DECLARE_int32(ht_lease_duration_ms);
@@ -84,8 +87,14 @@ class YSqlAsyncWriteTest : public pgwrapper::PgMiniTestBase {
  public:
   void SetUp() override {
     SetTestFlags();
+    // All tservers share the one PG, so the LISTEN/NOTIFY bootstrap completes whichever master
+    // leads. Each tserver overwrites the "postgres" auth key as it starts, so force one key.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pg_auth_key) =
+        RandomUniformInt<uint64_t>(1, std::numeric_limits<uint64_t>::max());
 
     TEST_SETUP_SUPER(pgwrapper::PgMiniTestBase);
+    // Tests count async-write log lines process-wide, and the bootstrap's DDL adds its own.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
 
     // Tablets created while tservers are still registering start under-replicated; let the LB
     // repair them before disabling it.
@@ -109,15 +118,17 @@ class YSqlAsyncWriteTest : public pgwrapper::PgMiniTestBase {
 
   Result<TabletId> GetTabletId(const std::string& table_name = kTableName) {
     // Right after CREATE TABLE the tablet's leader may not be elected yet, so the leader-peer list
-    // can briefly be empty. Wait for the single leader to settle.
+    // can briefly be empty. Wait for the single leader to settle. A leader that replaced another
+    // is not ready (as GetLeaderIdx requires) until the old leader's lease expires.
     std::vector<tablet::TabletPeerPtr> tablets;
     RETURN_NOT_OK(LoggedWaitFor(
         [this, &table_name, &tablets]() -> Result<bool> {
           tablets = VERIFY_RESULT(
               ListTabletPeersForTableName(cluster_.get(), table_name, ListPeersFilter::kLeaders));
-          return tablets.size() == 1;
+          return tablets.size() == 1 && tablets[0]->IsLeaderAndReady();
         },
-        30s, Format("Wait for a single leader for table $0", table_name)));
+        MonoDelta(30s) * kTimeMultiplier + FLAGS_leader_lease_duration_ms * 1ms,
+        Format("Wait for a single ready leader for table $0", table_name)));
     return tablets.front()->tablet_id();
   }
 
@@ -949,6 +960,42 @@ TEST_F(YSqlAsyncWriteTest, SelectForUpdateAsyncWrite) {
   ASSERT_EQ(rows, "1, a; 2, x; 3, c");
 }
 
+// A pipelined write's row locks are released once the leader applies its intents, so the same
+// transaction can keep writing those rows without waiting for quorum commit.
+TEST_F(YSqlAsyncWriteTest, RowLocksReleasedBeforeQuorumCommit) {
+  ASSERT_OK(conn_->ExecuteFormat(
+      "CREATE TABLE $0 (key INT PRIMARY KEY, value TEXT) SPLIT INTO 1 TABLETS", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 VALUES (1, 'a'), (2, 'b'), (3, 'c')", kTableName));
+  auto other_conn = ASSERT_RESULT(Connect());
+
+  // Nothing replicates while the followers are delayed, so a statement that waits for an earlier
+  // statement's locks to be released at quorum commit hits the statement timeout.
+  const auto follower_delay = MonoDelta(30s);
+  const auto statement_timeout = MonoDelta(5s);
+  for (auto* conn : {conn_.get(), &other_conn}) {
+    ASSERT_OK(conn->ExecuteFormat(
+        "SET statement_timeout = $0", statement_timeout.ToMilliseconds()));
+  }
+  auto follower_peers = ASSERT_RESULT(DelayFollowers(kTableName, follower_delay));
+
+  ASSERT_OK(conn_->Execute("BEGIN"));
+  ASSERT_OK(conn_->FetchFormat("SELECT * FROM $0 WHERE key = 2 FOR UPDATE", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("UPDATE $0 SET value = 'x' WHERE key = 2", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("UPDATE $0 SET value = 'y' WHERE key = 2", kTableName));
+
+  // Another transaction still conflicts with the row, through the intents.
+  auto status = ResultToStatus(
+      other_conn.FetchFormat("SELECT * FROM $0 WHERE key = 2 FOR UPDATE NOWAIT", kTableName));
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "could not obtain lock");
+
+  ResumeFollowersAndWait(follower_peers, follower_delay);
+  ASSERT_OK(conn_->CommitTransaction());
+  ASSERT_EQ(
+      ASSERT_RESULT(conn_->FetchAllAsString(Format("SELECT * FROM $0 ORDER BY key", kTableName))),
+      "1, a; 2, y; 3, c");
+}
+
 // The ack (async_write_op_id) of the read path's internal lock write (SELECT ... FOR UPDATE,
 // FK checks, serializable reads) must reach the client, which gates COMMIT on the lock write's
 // quorum fate.
@@ -1324,12 +1371,14 @@ TEST_F(YSqlAsyncWriteTest, ForeignKeyAsyncWrite) {
 // This test validates this scenario and ensures that write_ids continue advancing on the replay.
 TEST_F(YSqlAsyncWriteTest, RestartAfterFlushInMiddleOfTransaction) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_flush_rocksdb_on_shutdown) = false;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_failure_max_missed_heartbeat_periods) = 100;
   google::SetVLOGLevel("running_transaction", 4);
 
   ASSERT_OK(conn_->ExecuteFormat(
       "CREATE TABLE $0 (key INT PRIMARY KEY, value TEXT) SPLIT INTO 1 TABLETS", kTableName));
   auto tablet_id = ASSERT_RESULT(GetTabletId());
+  // Raise only once the leader exists; earlier it would delay a failed first election by 100
+  // heartbeat periods.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_failure_max_missed_heartbeat_periods) = 100;
   const size_t leader_idx = ASSERT_RESULT(PrepareToBreakConnectivity(tablet_id));
 
   // Delay followers so that we delay the Raft commit of the async writes.
@@ -1417,7 +1466,6 @@ class AsyncWritesExternalTest : public pgwrapper::LibPqTestBase {
         "--allowed_preview_flags_csv=ysql_enable_write_pipelining");
     options->extra_tserver_flags.push_back("--ysql_enable_write_pipelining=true");
     options->extra_tserver_flags.push_back("--flush_rocksdb_on_shutdown=false");
-    options->extra_tserver_flags.push_back("--leader_failure_max_missed_heartbeat_periods=100");
     options->extra_master_flags.push_back("--use_create_table_leader_hint=false");
   }
 
@@ -1476,6 +1524,9 @@ TEST_F(AsyncWritesExternalTest, IntentsFrontierInflationCausesDataLoss) {
   ASSERT_OK(conn.ExecuteFormat(
       "INSERT INTO $0 SELECT g, 'v' || g FROM generate_series(0, 9) g", kTableName));
   auto leader_idx = ASSERT_RESULT(cluster_->GetTabletLeaderIndex(tablet_id));
+  // Keep the leader while the followers are delayed. Raised only once the tablet has a leader, so a
+  // failed first election is not delayed by 100 heartbeat periods.
+  ASSERT_OK(cluster_->SetFlagOnTServers("leader_failure_max_missed_heartbeat_periods", "100"));
   ASSERT_OK(cluster_->FlushTabletsOnSingleTServer(leader_idx, {tablet_id}));
 
   auto follower_indexes = ASSERT_RESULT(cluster_->GetTabletFollowerIndexes(tablet_id));
@@ -1533,6 +1584,9 @@ TEST_F(AsyncWritesExternalTest, IntentsFrontierInflationCausesDataLoss) {
   auto result =
       ASSERT_RESULT(conn.FetchRow<int64_t>(Format("SELECT COUNT(*) FROM $0", kTableName)));
   ASSERT_EQ(result, 20);
+  // A dump without a read time reads at the leader's propagated safe time, which can trail the
+  // commit.
+  const auto read_ht = HybridTime::FromMicros(GetCurrentTimeMicros());
 
   // Now restart the old leader.
   // If the frontier was inflated, then it will report an incorrect committed index and will miss
@@ -1541,11 +1595,11 @@ TEST_F(AsyncWritesExternalTest, IntentsFrontierInflationCausesDataLoss) {
   ASSERT_OK(cluster_->tablet_server(leader_idx)->Start());
 
   // Wait for the restarted node to rejoin as a follower and fully catch up.
-  auto healthy_dump = ASSERT_RESULT(DumpTabletData(new_leader_idx, tablet_id));
+  auto healthy_dump = ASSERT_RESULT(DumpTabletData(new_leader_idx, tablet_id, read_ht));
   tserver::DumpTabletDataResponsePB restarted_dump;
   EXPECT_OK(LoggedWaitFor(
-      [this, &tablet_id, leader_idx, &healthy_dump, &restarted_dump]() -> Result<bool> {
-        auto result = DumpTabletData(leader_idx, tablet_id);
+      [this, &tablet_id, leader_idx, read_ht, &healthy_dump, &restarted_dump]() -> Result<bool> {
+        auto result = DumpTabletData(leader_idx, tablet_id, read_ht);
         if (!result.ok()) {
           return false;
         }
@@ -1667,20 +1721,55 @@ class AsyncWritesPausedLeaderTest : public AsyncWritesSingleTabletTest {
   // Resumes the old leader and checks that the new leader has `expected_rows`, and that the old
   // leader catches up with it without crashing.
   void ResumeLeaderAndCheck(uint64_t expected_rows) {
+    // Callers have ended their transaction, so this is past its commit. A dump without a read time
+    // reads at the leader's propagated safe time, which can trail the commit.
+    const auto read_ht = HybridTime::FromMicros(GetCurrentTimeMicros());
     ASSERT_OK(leader_->Resume());
-    ASSERT_OK(cluster_->SetFlag(leader_, delay_flag_, "0"));
-    ASSERT_OK(cluster_->SetFlag(leader_, "vmodule", ""));
+    // The client connection to the old leader read nothing during the pause, so the first RPC on it
+    // can fail with a connection timeout.
+    ASSERT_OK(LoggedWaitFor(
+        [this]() -> Result<bool> {
+          SCHECK(leader_->IsProcessAlive(), IllegalState, "Old leader crashed after resuming");
+          auto status = cluster_->SetFlag(leader_, delay_flag_, "0");
+          if (status.ok()) {
+            status = cluster_->SetFlag(leader_, "vmodule", "");
+          }
+          if (status.IsNetworkError() || status.IsTimedOut()) {
+            LOG(WARNING) << "Failed to reset flags on old leader, retrying: " << status;
+            return false;
+          }
+          RETURN_NOT_OK(status);
+          return true;
+        },
+        120s * kTimeMultiplier, "Reset flags on old leader"));
 
-    auto new_leader_idx = ASSERT_RESULT(cluster_->GetTabletLeaderIndex(tablet_id_));
-    auto healthy_dump = ASSERT_RESULT(DumpTabletData(new_leader_idx, tablet_id_));
+    // The old leader reports itself as the leader until it learns about the new term.
+    size_t new_leader_idx = leader_idx_;
+    ASSERT_OK(LoggedWaitFor(
+        [this, &new_leader_idx]() -> Result<bool> {
+          auto leader_idx = cluster_->GetTabletLeaderIndex(tablet_id_, /* require_lease= */ true);
+          if (!leader_idx.ok()) {
+            const auto& s = leader_idx.status();
+            LOG(WARNING) << "Leader lookup failed: " << s;
+            if (s.IsNotFound() || s.IsNetworkError() || s.IsTimedOut()) {
+              return false;
+            }
+            return s;
+          }
+          new_leader_idx = *leader_idx;
+          return new_leader_idx != leader_idx_;
+        },
+        30s * kTimeMultiplier, "Wait for a leader other than the old one"));
+
+    auto healthy_dump = ASSERT_RESULT(DumpTabletData(new_leader_idx, tablet_id_, read_ht));
     ASSERT_EQ(healthy_dump.row_count(), expected_rows);
 
     ASSERT_OK(LoggedWaitFor(
-        [this, &healthy_dump]() -> Result<bool> {
+        [this, &healthy_dump, read_ht]() -> Result<bool> {
           if (!leader_->IsProcessAlive()) {
             return true;
           }
-          auto dump = DumpTabletData(leader_idx_, tablet_id_);
+          auto dump = DumpTabletData(leader_idx_, tablet_id_, read_ht);
           return dump.ok() && dump->row_count() == healthy_dump.row_count() &&
                  dump->xor_hash() == healthy_dump.xor_hash();
         },
@@ -2278,9 +2367,6 @@ class YSqlAsyncWriteLongLeaseTest : public YSqlAsyncWriteTest {
     // Bump up leader leases so we can pause followers for an extended period of time.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_lease_duration_ms) = 30000;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ht_lease_duration_ms) = 30000;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_failure_max_missed_heartbeat_periods) = 100;
-    // Speed up test start up.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_quick_leader_election_on_create) = true;
   }
 };
 
@@ -2301,6 +2387,11 @@ TEST_F(YSqlAsyncWriteLongLeaseTest, GracefulStepDownWithExtendedProtegeSyncWait)
   const size_t protege_idx = (leader_idx + 1) % NumTabletServers();
   const auto& protege_uuid = cluster_->mini_tablet_server(protege_idx)->server()->permanent_uuid();
 
+  // Keep the paused followers from electing; a protege that lost an election rejects the stepdown.
+  // This skips failure-driven elections cluster-wide until the stepdown completes. Set only now:
+  // a raised leader_failure_max_missed_heartbeat_periods would also stall elections that fail
+  // while tablets are created. The stepdown elects the protege directly.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_election_when_fail_detected) = true;
   ASSERT_OK(PauseFollowers(kTableName));
 
   ASSERT_OK(conn_->Execute("BEGIN"));
@@ -2339,6 +2430,8 @@ TEST_F(YSqlAsyncWriteLongLeaseTest, GracefulStepDownWithExtendedProtegeSyncWait)
         return current_leader_idx.ok() && *current_leader_idx != leader_idx;
       },
       10s, "Wait for stepdown to complete"));
+  // The flag is process-wide; restore failure-driven elections for the rest of the test.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_election_when_fail_detected) = false;
 
   // Validate that the second write completed.
   extra_write.join();
@@ -2372,7 +2465,13 @@ class YSqlAsyncWriteSplitTest : public YSqlAsyncWriteTest {
   void SetTestFlags() override {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_write_pipelining) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_use_create_table_leader_hint) = true;
-    // Bump the heartbeat threshold so terms stay stable.
+  }
+
+  void SetUp() override {
+    TEST_SETUP_SUPER(YSqlAsyncWriteTest);
+    // Bump the heartbeat threshold so terms stay stable. Raised only after the masters and system
+    // tablets have leaders; the leader hint gives the test's new tablets, split children included,
+    // a single election candidate.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_failure_max_missed_heartbeat_periods) = 100;
   }
 

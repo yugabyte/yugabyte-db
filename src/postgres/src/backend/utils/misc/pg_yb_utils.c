@@ -29,18 +29,21 @@
 #include <arpa/inet.h>
 #include <assert.h>
 #include <inttypes.h>
-#ifdef HAVE_SYS_RESOURCE_H
 #include <sys/resource.h>
-#endif
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#ifdef USE_ICU
+#include <unicode/ucol.h>
+#endif
 #include <unistd.h>
 
+#include "access/attmap.h"
 #include "access/genam.h"
 #include "access/heaptoast.h"
 #include "access/htup.h"
 #include "access/htup_details.h"
+#include "access/parallel.h"
 #include "access/relation.h"
 #include "access/sysattr.h"
 #include "access/table.h"
@@ -92,7 +95,6 @@
 #include "commands/defrem.h"
 #include "commands/prepare.h"
 #include "commands/trigger.h"
-#include "commands/variable.h"
 #include "commands/yb_cmds.h"
 #include "commands/yb_tablegroup.h"
 #include "common/ip.h"
@@ -124,9 +126,7 @@
 #include "postmaster/interrupt.h"
 #include "replication/origin.h"
 #include "replication/slot.h"
-#ifndef HAVE_GETRUSAGE
-#include "rusagestub.h"
-#endif
+#include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/lmgr.h"
 #include "storage/procarray.h"
@@ -137,6 +137,7 @@
 #include "utils/builtins.h"
 #include "utils/datum.h"
 #include "utils/fmgroids.h"
+#include "utils/guc_hooks.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
 #include "utils/jsonb.h"
@@ -152,6 +153,7 @@
 #include "utils/timestamp.h"
 #include "utils/typcache.h"
 #include "utils/uuid.h"
+#include "utils/wait_event.h"
 #include "yb/yql/pggate/util/ybc_util.h"
 #include "yb/yql/pggate/ybc_dist_trace.h"
 #include "yb/yql/pggate/ybc_gflags.h"
@@ -564,6 +566,22 @@ IsYBBackedRelation(Relation relation)
 			 relation->rd_rel->relpersistence != RELPERSISTENCE_TEMP));
 }
 
+/*
+ * Raise an error if the relation is a YB relation.  Called by code that reads
+ * PostgreSQL pages or heap scan state, which YB relations do not have.
+ */
+void
+YbRejectPageAccess(Relation relation)
+{
+	if (IsYBRelation(relation))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot access pages of YugabyteDB relation \"%s\"",
+						RelationGetRelationName(relation)),
+				 errdetail("YugabyteDB relations are stored in DocDB, "
+						   "not in PostgreSQL pages.")));
+}
+
 bool
 YbIsTempRelation(Relation relation)
 {
@@ -950,7 +968,7 @@ FetchUniqueConstraintName(Oid relation_id)
 	const char *name = NULL;
 	Relation	rel = RelationIdGetRelation(relation_id);
 	Oid			pkindex = OidIsValid(rel->rd_pkindex) ? rel->rd_pkindex :
-		RelationGetPrimaryKeyIndex(rel);
+		RelationGetPrimaryKeyIndex(rel, false /* deferrable_ok */ );
 
 	if (!rel->rd_index && OidIsValid(pkindex))
 	{
@@ -1127,7 +1145,7 @@ IpAddressToBytes(YbcPgAshConfig *ash_config)
 static uint16_t
 YbGetSessionReplicationOriginId(void)
 {
-	return replorigin_session_origin;
+	return replorigin_xact_state.origin;
 }
 
 /*
@@ -1169,7 +1187,7 @@ yb_pg_partman_check_native_txn_ddl_and_locks(PG_FUNCTION_ARGS)
 static int64_t
 YbGetSessionReplicationOriginTimestamp(void)
 {
-	TimestampTz ts = replorigin_session_origin_timestamp;
+	TimestampTz ts = replorigin_xact_state.origin_timestamp;
 
 	const int64_t unix_epoch_offset = ((POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) *
 									   USECS_PER_DAY);
@@ -1185,7 +1203,7 @@ YbGetSessionReplicationOriginTimestamp(void)
 bool
 YbHasReplicationOriginSetup(void)
 {
-	return replorigin_session_origin != InvalidRepOriginId;
+	return replorigin_xact_state.origin != InvalidReplOriginId;
 }
 
 void
@@ -1219,9 +1237,11 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 			.GetSessionReplicationOriginTimestamp = &YbGetSessionReplicationOriginTimestamp,
 			.HasProcessableAbortInterrupt = &YBHasProcessableAbortInterrupt,
 			.IsInParallelMode = &IsInParallelMode,
+			.GetInnermostSavepointSubTransactionId = &YbGetInnermostSavepointSubTransactionId,
 		};
 
 		ash_config.metadata = &MyProc->yb_ash_metadata;
+		ash_config.is_conn_mgr_client = &yb_is_client_ysqlconnmgr;
 
 		IpAddressToBytes(&ash_config);
 		const YbcPgInitPostgresInfo default_init_info = {
@@ -1534,6 +1554,7 @@ typedef struct
 static YbDdlTransactionState ddl_transaction_state = {0};
 
 static void YBResetEnableSpecialDDLMode();
+static void YBClearDdlTransactionState();
 static void YBResetDdlState();
 
 void
@@ -1590,6 +1611,17 @@ YBCAbortTransaction()
 
 	if (ddl_transaction_state.use_regular_txn_block)
 		YBResetDdlState();
+	/*
+	 * An error after YBIncrementDdlNestingLevel outside YBTxnDdlProcessUtility,
+	 * including one in the DDL commit (at nesting level 0), leaves the state
+	 * set.  Its mem_context may already be freed, so do not use
+	 * YBResetDdlState.
+	 */
+	else if (ddl_transaction_state.mem_context)
+	{
+		YBClearDdlTransactionState();
+		YBResetEnableSpecialDDLMode();
+	}
 
 	/*
 	 * If a DDL operation during a DDL txn fails, the txn will be aborted before
@@ -1713,6 +1745,30 @@ bool
 YbIsConnectedToTemplateDb()
 {
 	return yb_connected_to_template_db;
+}
+
+int
+YbErrhintForNotSupported(int issue, const char *extra_hint)
+{
+	if (issue > 0)
+	{
+		errhint("See https://github.com/yugabyte/yugabyte-db/issues/%d. "
+				"React with thumbs up to raise its priority",
+				issue);
+	}
+	else if (issue == -2)
+	{
+		if (extra_hint)
+		{
+			errhint("%s", extra_hint);
+		}
+	}
+	else
+	{
+		errhint("Please report the issue on "
+				"https://github.com/YugaByte/yugabyte-db/issues");
+	}
+	return 0;					/* return value does not matter */
 }
 
 Oid
@@ -2412,7 +2468,7 @@ YbWholeRowAttrRequired(Relation relation, Relation root_relation,
  */
 
 bool		yb_enable_create_with_table_oid = false;
-int			yb_index_state_flags_update_delay = 1000;
+int			yb_index_state_flags_update_delay = 0;
 bool		yb_enable_expression_pushdown = true;
 bool		yb_enable_ioc_do_nothing_pushdown = false;
 bool		yb_enable_distinct_pushdown = true;
@@ -2437,8 +2493,10 @@ bool		yb_allow_prehashed_passwords = true;
 int			yb_password_reuse_history = 0;
 int			yb_password_reuse_interval = 0;
 int			yb_catcache_list_from_preloaded_limit = 100000;
-int			yb_parallel_range_size = 1024 * 1024;
+int			yb_parallel_range_size = 16 * 1024 * 1024;
 bool		yb_disable_parallel_query_in_ddl = true;
+bool		yb_enable_advanced_index_cond_fold = true;
+bool		yb_enable_pg_subscription = false;
 int			yb_insert_on_conflict_read_batch_size = 1024;
 bool		yb_enable_fkey_catcache = true;
 bool		yb_enable_fkey_batched_docdb_lookup_when_types_mismatch = true;
@@ -2534,7 +2592,7 @@ bool		yb_test_invalidate_relcache_in_planner = false;
 
 bool		yb_test_fail_next_inc_catalog_version = false;
 
-double		yb_test_ybgin_disable_cost_factor = 2.0;
+int			yb_test_ybgin_unsupported_disabled_nodes = 2;
 
 char	   *yb_test_block_index_phase = "";
 
@@ -2587,6 +2645,9 @@ bool		yb_enable_pg_stat_statements_docdb_metrics = true;
 
 bool		yb_enable_global_views = false;
 
+int			yb_parallel_fetch_row_limit = 1024;
+int			yb_parallel_fetch_size_limit = 0;
+
 bool
 yb_is_federated_yb_foreign_table(Oid relid)
 {
@@ -2629,7 +2690,7 @@ YbHeapTupleToStringWithIsOmitted(HeapTuple tuple, TupleDesc tupleDesc,
 	Assert(tuple != NULL);
 
 	const char *result;
-	TupleTableSlot *slot = MakeTupleTableSlot(tupleDesc, &TTSOpsHeapTuple);
+	TupleTableSlot *slot = MakeTupleTableSlot(tupleDesc, &TTSOpsHeapTuple, 0);
 
 	ExecStoreHeapTuple(tuple, slot, false);
 	result = YbSlotToStringWithIsOmitted(slot, is_omitted);
@@ -2745,7 +2806,7 @@ YBResetEnableSpecialDDLMode()
 static YbcStatus
 YbMemCtxReset(MemoryContext context)
 {
-	AssertArg(MemoryContextIsValid(context));
+	Assert(MemoryContextIsValid(context));
 	for (MemoryContext child = context->firstchild;
 		 child != NULL;
 		 child = child->nextchild)
@@ -2816,6 +2877,26 @@ YBResetDdlState()
 	if (!use_regular_txn_block)
 		HandleYBStatus(YBCPgClearSeparateDdlTxnMode());
 	HandleYBStatus(status);
+}
+
+/*
+ * A query layer retry does not abort the transaction, so it must drop the DDL
+ * state left by an error after YBIncrementDdlNestingLevel outside
+ * YBTxnDdlProcessUtility.  As in YBCAbortTransaction, mem_context may already
+ * be freed.  A failed commit RPC leaves only the pggate state.
+ */
+void
+YbClearDdlStateBeforeRetry()
+{
+	if (YBIsDdlTransactionBlockEnabled())
+		return;
+
+	if (ddl_transaction_state.mem_context)
+	{
+		YBClearDdlTransactionState();
+		YBResetEnableSpecialDDLMode();
+	}
+	HandleYBStatus(YBCPgClearSeparateDdlTxnMode());
 }
 
 bool
@@ -2986,6 +3067,15 @@ YbTrackAlteredTableId(Oid relid)
  *   catalog and increments the catalog version of every database, takes the
  *   lock only in the database it runs in, so it does not wait for the DDLs in
  *   other databases.
+ * - CREATE DATABASE. It changes no object in the database it runs in.
+ *   CREATE DATABASE ... TEMPLATE <db> waits for the master to clone, and the
+ *   clone replays the source schema, then allows connections to the new
+ *   database, through ysqlsh sessions connected to the default database
+ *   (yugabyte), each running a DDL there. Had the outer statement held the
+ *   lock, a clone issued from that database would wait for itself until it
+ *   timed out.
+ * - A DDL in a yb_binary_restore session, which replays a ysql_dump or
+ *   ysql_dumpall script, as a clone or a backup restore does.
  */
 void
 YbLockDatabaseToBlockDdlConcurrency(YbDdlMode mode)
@@ -2993,7 +3083,9 @@ YbLockDatabaseToBlockDdlConcurrency(YbDdlMode mode)
 	if (!*YBCGetGFlags()->ysql_enable_concurrent_ddl &&
 		YBCUsingObjectLocksGloballyForCurrentTxn() &&
 		(mode & YB_SYS_CAT_MOD_ASPECT_VERSION_INCREMENT) &&
-		!(yb_use_internal_auto_analyze_service_conn && CheckIsAnalyzeDDL()))
+		!(yb_use_internal_auto_analyze_service_conn && CheckIsAnalyzeDDL()) &&
+		ddl_transaction_state.current_stmt_node_tag != T_CreatedbStmt &&
+		!yb_binary_restore)
 		LockDatabaseObject(YbDdlConcurrencyLockOid, InvalidOid, 0,
 						   ExclusiveLock);
 }
@@ -3299,7 +3391,7 @@ YbTrackPgTxnInvalMessagesForAnalyze()
 		memcpy(currentInvalMessages + numCatCacheMsgs,
 			   relCacheInvalMessages,
 			   numRelCacheMsgs * sizeof(SharedInvalidationMessage));
-	if (log_min_messages <= DEBUG1 || yb_debug_log_catcache_events)
+	if (log_min_messages[MyBackendType] <= DEBUG1 || yb_debug_log_catcache_events)
 		YbLogInvalidationMessages(currentInvalMessages, nmsgs);
 	YbCatalogMessageList *current = (YbCatalogMessageList *)
 		MemoryContextAlloc(ddl_transaction_state.mem_context,
@@ -3607,6 +3699,38 @@ YbCopyCommittedPgTxnMessages(SharedInvalidationMessage *currentInvalMessages)
 	}
 }
 
+/*
+ * Whether connection manager authenticates against copies of the shared auth
+ * catalogs (pg_authid, ...) that only a catalog version increment refreshes:
+ * the catalog caches of the long-lived auth passthrough control backends, or
+ * the tserver response cache, whose entries are keyed by catalog version.
+ */
+static bool
+YbConnMgrAuthMayBeStale()
+{
+	return YbIsYsqlConnMgrEnabled() &&
+		(!*YBCGetGFlags()->ysql_conn_mgr_use_auth_backend ||
+		 YbCheckTserverResponseCacheForAuthGflags());
+}
+
+/*
+ * Gives every tserver two heartbeats to hear of the new catalog version.
+ *
+ * TODO(#33073): replace this sleep with an equivalent of
+ * WaitForYsqlBackendsCatalogVersions.
+ */
+static void
+YbSleepForCatalogVersionPropagation()
+{
+	int32_t		sleep = 1000 * 2 * YBGetHeartbeatIntervalMs();
+
+	elog(LOG_SERVER_ONLY,
+		 "connection manager: adding sleep of %d microseconds "
+		 "after global impact DDL commit",
+		 sleep);
+	pg_usleep(sleep);
+}
+
 void
 YBCommitTransactionContainingDDL()
 {
@@ -3759,7 +3883,7 @@ YBCommitTransactionContainingDDL()
 
 				msg->yb_header.yb_sender_pid = 0;
 			}
-		if (currentInvalMessages && log_min_messages <= DEBUG1)
+		if (currentInvalMessages && log_min_messages[MyBackendType] <= DEBUG1)
 			YbLogInvalidationMessages(currentInvalMessages, nmsgs);
 
 		/*
@@ -3823,10 +3947,10 @@ YBCommitTransactionContainingDDL()
 
 	ddl_txn_block_commit_in_progress = use_regular_txn_block;
 	YBClearDdlTransactionState();
+	yb_maybe_test_fail_ddl(true /* before_commit_rpc */ );
 
 	if (use_regular_txn_block)
 	{
-		yb_maybe_test_fail_ddl(true /* before_commit_rpc */ );
 		HandleYBStatus(YBCPgCommitPlainTransactionContainingDDL(MyDatabaseId, is_silent_altering));
 		ddl_txn_block_commit_in_progress = false;
 		/*
@@ -3897,56 +4021,42 @@ YBCommitTransactionContainingDDL()
 			YbGetCatalogCacheVersion() == prev_local_catalog_version + 1)
 			--function_cache_generation;
 
-		if (YbIsClientYsqlConnMgr() ||
-			(YbIsYsqlConnMgrEnabled() &&
-			 YbCheckTserverResponseCacheForAuthGflags()))
+		/*
+		 * These waits are for conn mgr only: #32063 left regular backends that
+		 * use the tserver response cache for auth without one.
+		 */
+		if (YbIsYsqlConnMgrEnabled())
 		{
-			/*
-			 * A conn mgr logical connection may run its next statement on a
-			 * different physical backend, so we want to make sure that the new
-			 * catalog version is available in local shared mem, so that the next
-			 * physical backend is aware of this DDL.
-			 *
-			 * If a ROLE DDL was run against a direct PG conn, we also want to try
-			 * and ensure that the conn mgr auth backends see it across all nodes.
-			 * That is why we also check for conn mgr being enabled, not just a conn
-			 * mgr client active.
-			 */
-			uint64_t	target_version = YbGetNewCatalogVersion();
-
-			bool		auth_may_be_stale =
-				!*YBCGetGFlags()->ysql_conn_mgr_use_auth_backend ||
-				YbCheckTserverResponseCacheForAuthGflags();
-
-			if (!(is_global_ddl && auth_may_be_stale) &&
-				target_version != YB_CATCACHE_VERSION_UNINITIALIZED)
-			{
-				YbWaitForSharedCatalogVersionToCatchup(target_version);
-			}
-			else
+			if (is_global_ddl && YbConnMgrAuthMayBeStale())
 			{
 				/*
-				 * For a ROLE DDL like DROP ROLE, regular YSQL
-				 * usually guarantees that a new physical backend will fail to connect
-				 * to this role. In conn mgr case, this may not be guaranteed in two
-				 * cases
-				 * 1. Auth passthrough, where auth is performed against a pool of
-				 * control backends
-				 * 2. Auth backend, but using the tserver response cache for auth
-				 * In these, cases, given we are using cached auth, maintaining this
-				 * guarantee requires that we ensure this catalog version is propagated
-				 * to all other nodes.
-				 *
-				 * TODO(#33073): Note: The sleep below is a hack that ideally needs to
-				 * be replaced with an equivalent of WaitForYsqlBackendsCatalogVersions check.
+				 * This wait is only done in auth passthrough mode, or in auth
+				 * backend mode with the tserver response cache for auth:
+				 * there conn mgr authenticates against cached copies of the
+				 * auth catalogs (see YbConnMgrAuthMayBeStale). A global DDL,
+				 * such as a role DDL, must then reach the other nodes before
+				 * it returns, whether or not it ran through conn mgr, or a
+				 * login there could still pass with a dropped role or an old
+				 * password.
 				 */
-				int32_t		sleep = 1000 * 2 * YBGetHeartbeatIntervalMs();
+				YbSleepForCatalogVersionPropagation();
+			}
+			else if (YbIsClientYsqlConnMgr() ||
+					 YbCheckTserverResponseCacheForAuthGflags())
+			{
+				/*
+				 * A conn mgr logical connection may run its next statement on
+				 * another physical backend, and conn mgr logins on this node
+				 * may read auth from the tserver response cache, which is
+				 * keyed by catalog version: this node's shared memory must
+				 * have the new version before the DDL returns.
+				 */
+				uint64_t	target_version = YbGetNewCatalogVersion();
 
-				elog(LOG_SERVER_ONLY,
-					 "connection manager: adding sleep of %d microseconds "
-					 "after global impact DDL commit",
-					 sleep);
-				pg_usleep(sleep);
+				if (target_version != YB_CATCACHE_VERSION_UNINITIALIZED)
+					YbWaitForSharedCatalogVersionToCatchup(target_version);
+				else
+					YbSleepForCatalogVersionPropagation();
 			}
 		}
 	}
@@ -4433,7 +4543,6 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 				{
 					is_version_increment = false;
 					is_altering_existing_data = true;
-					YBMarkTxnUsesTempRelAndSetTxnId();
 				}
 				else
 				{
@@ -4463,7 +4572,6 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 				{
 					is_version_increment = false;
 					is_altering_existing_data = true;
-					YBMarkTxnUsesTempRelAndSetTxnId();
 				}
 				else
 				{
@@ -4530,11 +4638,8 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 
 						if (!YbIsRangeVarTempRelation(rel))
 							is_version_increment = true;
-						else if (!marked_temp)
-						{
+						else
 							marked_temp = true;
-							YBMarkTxnUsesTempRelAndSetTxnId();
-						}
 						if (is_version_increment && marked_temp)
 							break;
 					}
@@ -4613,6 +4718,14 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 				 * is only used for authentication at connection setup time.
 				 * A new password does not affect existing connections that
 				 * were authenticated using the old password.
+				 *
+				 * Unless connection manager may authenticate against a cached
+				 * pg_authid row: the long-lived auth passthrough control
+				 * backends drop theirs only on a catalog version increment.
+				 * The other exempt auth DDLs need no such exception: CREATE
+				 * ROLE only adds rows, which a control backend reads afresh,
+				 * and the control backends look pg_database up afresh for
+				 * every login.
 				 */
 				AlterRoleStmt *stmt = castNode(AlterRoleStmt, parsetree);
 
@@ -4623,7 +4736,8 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 					if (strcmp(def->defname, "password") == 0)
 					{
 						is_breaking_change = false;
-						is_version_increment = should_increment_version_by_default;
+						is_version_increment = should_increment_version_by_default ||
+							YbConnMgrAuthMayBeStale();
 					}
 				}
 				break;
@@ -4643,7 +4757,6 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 				{
 					is_version_increment = false;
 					is_altering_existing_data = true;
-					YBMarkTxnUsesTempRelAndSetTxnId();
 					break;
 				}
 
@@ -4689,7 +4802,6 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 					is_breaking_change = false;
 					is_version_increment = false;
 					is_altering_existing_data = true;
-					YBMarkTxnUsesTempRelAndSetTxnId();
 				}
 				break;
 			}
@@ -4719,7 +4831,6 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 				{
 					is_version_increment = false;
 					is_altering_existing_data = true;
-					YBMarkTxnUsesTempRelAndSetTxnId();
 				}
 				is_breaking_change = false;
 				should_run_in_autonomous_transaction = !IsInTransactionBlock(is_top_level) &&
@@ -4811,12 +4922,6 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 					 * similar way.
 					 */
 					is_version_increment = false;
-					/*
-					 * REFRESH MATERIALIZED VIEW CONCURRENTLY uses temp tables
-					 * which generates a PostgreSQL XID. Mark the transaction
-					 * as such, so that it can be handled at commit time.
-					 */
-					YbSetTxnUsesTempRel();
 				}
 				else
 					/*
@@ -5640,6 +5745,7 @@ yb_servers(PG_FUNCTION_ARGS)
 		if (ncols >= YB_SERVERS_COLS_V3)
 			TupleDescInitEntry(tupdesc, (AttrNumber) 10,
 							   "universe_uuid", TEXTOID, -1, 0);
+		TupleDescFinalize(tupdesc);
 		funcctx->tuple_desc = BlessTupleDesc(tupdesc);
 
 		YbcServerDescriptor *servers = NULL;
@@ -5950,6 +6056,7 @@ yb_table_properties(PG_FUNCTION_ARGS)
 		TupleDescInitEntry(tupdesc, (AttrNumber) 5,
 						   "colocation_id", OIDOID, -1, 0);
 	}
+	TupleDescFinalize(tupdesc);
 	BlessTupleDesc(tupdesc);
 
 	if (!not_found)
@@ -6067,9 +6174,6 @@ yb_database_clones(PG_FUNCTION_ARGS)
 	}
 
 #undef YB_DATABASE_CLONES_COLS
-
-	/* clean up and return the tuplestore */
-	tuplestore_donestoring(tupstore);
 
 	MemoryContextSwitchTo(oldcontext);
 
@@ -6290,7 +6394,7 @@ getSplitPointsInfo(Oid relid, YbcPgTableDesc yb_tabledesc,
 	bool		is_table = rel->rd_rel->relkind == RELKIND_RELATION ||
 		rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE;
 	Relation	index_rel = (is_table ?
-							 relation_open(RelationGetPrimaryKeyIndex(rel),
+							 relation_open(RelationGetPrimaryKeyIndex(rel, false),
 										   AccessShareLock) :
 							 rel);
 	Form_pg_index rd_index = index_rel->rd_index;
@@ -6939,9 +7043,6 @@ yb_local_tablets(PG_FUNCTION_ARGS)
 #undef YB_TABLET_INFO_COLS_V1
 #undef YB_TABLET_INFO_COLS_V2
 
-	/* clean up and return the tuplestore */
-	tuplestore_donestoring(tupstore);
-
 	MemoryContextSwitchTo(oldcontext);
 
 	return (Datum) 0;
@@ -6950,8 +7051,7 @@ yb_local_tablets(PG_FUNCTION_ARGS)
 static Datum
 GetMetricsAsJsonbDatum(YbcMetricsInfo *metrics, size_t metricsCount)
 {
-	JsonbParseState *state = NULL;
-	JsonbValue	result;
+	JsonbInState state = {0};
 	JsonbValue	key;
 	JsonbValue	value;
 
@@ -6968,8 +7068,8 @@ GetMetricsAsJsonbDatum(YbcMetricsInfo *metrics, size_t metricsCount)
 		value.val.string.len = strlen(metrics[j].value);
 		pushJsonbValue(&state, WJB_VALUE, &value);
 	}
-	result = *pushJsonbValue(&state, WJB_END_OBJECT, NULL);
-	Jsonb	   *jsonb = JsonbValueToJsonb(&result);
+	pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+	Jsonb	   *jsonb = JsonbValueToJsonb(state.result);
 
 	return JsonbPGetDatum(jsonb);
 }
@@ -7043,9 +7143,6 @@ yb_servers_metrics(PG_FUNCTION_ARGS)
 	}
 
 #undef YB_SERVERS_METRICS_COLS
-
-	/* clean up and return the tuplestore */
-	tuplestore_donestoring(tupstore);
 
 	MemoryContextSwitchTo(oldcontext);
 
@@ -7171,98 +7268,29 @@ YBComputeNonCSortKey(Oid collation_id, const char *value, int64_t bytes)
 	/*
 	 * We expect collation_id is a valid non-C collation.
 	 */
-	pg_locale_t locale = 0;
+	pg_locale_t locale = pg_newlocale_from_collation(collation_id);
 
-	if (collation_id != DEFAULT_COLLATION_OID)
-	{
-		locale = pg_newlocale_from_collation(collation_id);
-		Assert(locale);
-	}
-	static const int kTextBufLen = 1024;
+	Assert(locale);
+	Assert(!locale->collate_is_c);
+
 	Size		bsize = -1;
-	bool		is_icu_provider = false;
-	const int	buflen1 = bytes;
-	char	   *buf1 = palloc(buflen1 + 1);
-	char	   *buf2 = palloc(kTextBufLen);
-	int			buflen2 = kTextBufLen;
-
-	memcpy(buf1, value, bytes);
-	buf1[buflen1] = '\0';
-
-#ifdef USE_ICU
-	int32_t		ulen = -1;
-	UChar	   *uchar = NULL;
-#endif
-
-#ifdef USE_ICU
-	/* When using ICU, convert string to UChar. */
-	if (locale && locale->provider == COLLPROVIDER_ICU)
-	{
-		is_icu_provider = true;
-		ulen = icu_to_uchar(&uchar, buf1, buflen1);
-	}
-#endif
+	Size		rsize = -1;
+	char	   *buf = NULL;
 
 	/*
-	 * Loop: Call strxfrm() or ucol_getSortKey(), possibly enlarge buffer,
-	 * and try again. Both of these functions have the result buffer
-	 * content undefined if the result did not fit, so we need to retry
-	 * until everything fits.
+	 * Call pg_strnxfrm to get the required buffer size.
 	 */
-	for (;;)
-	{
-#ifdef USE_ICU
-		if (locale && locale->provider == COLLPROVIDER_ICU)
-		{
-			bsize = ucol_getSortKey(locale->info.icu.ucol,
-									uchar, ulen,
-									(uint8_t *) buf2, buflen2);
-		}
-		else
-#endif
-#ifdef HAVE_LOCALE_T
-		if (locale && locale->provider == COLLPROVIDER_LIBC)
-			bsize = strxfrm_l(buf2, buf1, buflen2, locale->info.lt);
-		else
-#endif
-			bsize = strxfrm(buf2, buf1, buflen2);
+	bsize = pg_strnxfrm(NULL, 0, value, bytes, locale);
+	buf = palloc(bsize + 1);
 
-		if (bsize < buflen2)
-			break;
+	rsize = pg_strnxfrm(buf, bsize + 1, value, bytes, locale);
 
-		/*
-		 * Grow buffer and retry.
-		 */
-		pfree(buf2);
-		buflen2 = Max(bsize + 1, Min(buflen2 * 2, MaxAllocSize));
-		buf2 = palloc(buflen2);
-	}
+	if (rsize > bsize)
+		elog(ERROR, "pg_strnxfrm() returned unexpected result");
 
-#ifdef USE_ICU
-	if (uchar)
-		pfree(uchar);
-#endif
-
-	pfree(buf1);
-	if (is_icu_provider)
-	{
-		Assert(bsize > 0);
-		/*
-		 * Each sort key ends with one \0 byte and does not contain any
-		 * other \0 byte. The terminating \0 byte is included in bsize.
-		 */
-		Assert(buf2[bsize - 1] == '\0');
-	}
-	else
-	{
-		Assert((ptrdiff_t) bsize >= 0);
-		/*
-		 * Both strxfrm and strxfrm_l return the length of the transformed
-		 * string not including the terminating \0 byte.
-		 */
-		Assert(buf2[bsize] == '\0');
-	}
-	return buf2;
+	Assert((ptrdiff_t) bsize >= 0);
+	Assert(buf[rsize] == '\0');
+	return buf;
 }
 
 void
@@ -7381,8 +7409,7 @@ YBIsCollationValidNonC(Oid collation_id)
 
 	bool		is_valid_non_c = (YBIsCollationEnabled() &&
 								  OidIsValid(collation_id) &&
-								  !lc_collate_is_c(collation_id));
-
+								  !pg_newlocale_from_collation(collation_id)->collate_is_c);
 	return is_valid_non_c;
 }
 
@@ -7390,14 +7417,16 @@ bool
 YBRequiresCacheToCheckLocale(Oid collation)
 {
 	/*
-	 * lc_collate_is_c and lc_ctype_is_c have some basic checks for C locale.
-	 * If those checks fail to give an answer, then these functions check the
-	 * catalog cache. In DocDB, we cannot use the catalog cache - so we should
-	 * not push down collations where DocDB would need to access the cache to
-	 * get information about the locale.
+	 * pg_newlocale_from_collation has fast-paths for C_COLLATION_OID and
+	 * DEFAULT_COLLATION_OID, and in DocDB also for YB_POSIX_COLLATION_OID, but
+	 * for any other valid collation OID, it checks the catalog cache. In
+	 * DocDB, we cannot use the catalog cache - so we should not push down
+	 * collations where DocDB would need to access the cache to get
+	 * information about the locale.
 	 */
 	return OidIsValid(collation) && collation != DEFAULT_COLLATION_OID
-		&& collation != C_COLLATION_OID && collation != POSIX_COLLATION_OID;
+		&& collation != C_COLLATION_OID
+		&& collation != YB_POSIX_COLLATION_OID;
 }
 
 bool
@@ -7408,15 +7437,28 @@ YBIsDbLocaleDefault()
 	 * LC_COLLATE. If a database changes its locale to a non-UTF-8 locale, then
 	 * DocDB may have different semantics and return different results.
 	 * (See CheckMyDatabase in postinit.c and setlocales in initdb.c)
+	 *
+	 * DocDB evaluates ctype-dependent functions with a libc UTF-8 ctype (see
+	 * YbgInitDefaultLocale), so also require the libc provider. A database
+	 * using the builtin provider can have C collate and a non-C ctype too,
+	 * but its case mapping differs from libc.
 	 */
-	char	   *locale;
+	pg_locale_t locale = pg_database_locale();
+	HeapTuple	tup;
+	char		datlocprovider;
 
-	if ((locale = setlocale(LC_CTYPE, NULL)) && !YbIsUtf8Locale(locale))
-		return false;
-	if ((locale = setlocale(LC_COLLATE, NULL)) && !YbIsCLocale(locale))
+	Assert(locale != NULL);
+	if (!(locale->collate_is_c && !locale->ctype_is_c &&
+		  GetDatabaseEncoding() == PG_UTF8))
 		return false;
 
-	return true;
+	tup = SearchSysCache1(DATABASEOID, ObjectIdGetDatum(MyDatabaseId));
+	if (!HeapTupleIsValid(tup))
+		elog(ERROR, "cache lookup failed for database %u", MyDatabaseId);
+	datlocprovider = ((Form_pg_database) GETSTRUCT(tup))->datlocprovider;
+	ReleaseSysCache(tup);
+
+	return datlocprovider == COLLPROVIDER_LIBC;
 }
 
 Oid
@@ -7709,7 +7751,7 @@ check_yb_xcluster_consistency_level(char **newval, void **extra, GucSource sourc
 	else
 		return false;
 
-	*extra = malloc(sizeof(int));
+	*extra = guc_malloc(LOG, sizeof(int));
 	if (!*extra)
 		return false;
 	*((int *) *extra) = newConsistency;
@@ -7830,6 +7872,10 @@ YbCanResetYbReadTime(const char *reset_val, int elevel)
 bool
 check_yb_read_time(char **newval, void **extra, GucSource source)
 {
+	/* Just accept the value when restoring state in a parallel worker */
+	if (InitializingParallelWorker)
+		return true;
+
 	/*
 	 * Disallow setting yb_read_time as a persistent default via
 	 * ALTER DATABASE SET, ALTER ROLE SET, or CREATE FUNCTION SET.
@@ -7979,7 +8025,7 @@ yb_check_origination_time_override(char **newval, void **extra,
 		return false;
 	}
 
-	myextra = (uint64_t *) malloc(sizeof(uint64_t));
+	myextra = (uint64_t *) guc_malloc(LOG, sizeof(uint64_t));
 	if (!myextra)
 		return false;
 	*myextra = value;
@@ -8090,11 +8136,14 @@ assign_yb_read_time_skip_catalog(bool newval, void *extra)
 		YbResetCatalogCacheVersion();
 }
 
+/* SQLSTATE 72000, which DocDB returns for a "Snapshot too old" read */
+#define YB_ERRCODE_SNAPSHOT_TOO_OLD MAKE_SQLSTATE('7','2','0','0','0')
+
 static void
 YbRaiseReadTimeTooOldError(void)
 {
 	ereport(ERROR,
-			(errcode(ERRCODE_SNAPSHOT_TOO_OLD),
+			(errcode(YB_ERRCODE_SNAPSHOT_TOO_OLD),
 			 errmsg("cannot read the system catalog as of yb_read_time %s",
 					GetConfigOption("yb_read_time", false, false)),
 			 errdetail("%s", yb_read_time_too_old_detail),
@@ -8124,7 +8173,7 @@ YbHandleReadTimeSnapshotTooOld(void)
 		return;
 
 	edata = CopyErrorData();
-	if (edata->sqlerrcode != ERRCODE_SNAPSHOT_TOO_OLD)
+	if (edata->sqlerrcode != YB_ERRCODE_SNAPSHOT_TOO_OLD)
 	{
 		FreeErrorData(edata);
 		return;
@@ -8606,7 +8655,7 @@ YbGetSplitOptions(Relation rel)
 		rel->yb_table_properties->num_hash_key_columns > 0 ||
 		((rel->rd_rel->relkind == RELKIND_RELATION ||
 		  rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE) &&
-		 RelationGetPrimaryKeyIndex(rel) == InvalidOid) ? NUM_TABLETS :
+		 RelationGetPrimaryKeyIndex(rel, false) == InvalidOid) ? NUM_TABLETS :
 		SPLIT_POINTS;
 	split_options->num_tablets = rel->yb_table_properties->num_tablets;
 
@@ -8899,7 +8948,7 @@ YbRelationIsHashPartitioned(Relation rel)
 		case RELKIND_MATVIEW:
 		case RELKIND_PARTITIONED_TABLE:
 		{
-			Oid			pkidx = RelationGetPrimaryKeyIndex(rel);
+			Oid			pkidx = RelationGetPrimaryKeyIndex(rel, false /* deferrable_ok */ );
 			bool		hash;
 
 			if (!OidIsValid(pkidx))
@@ -9161,8 +9210,8 @@ bool		yb_ysql_conn_mgr_sticky_guc = false;
 bool		yb_ysql_conn_mgr_superuser_existed = false;
 
 /*
- * `yb_ysql_conn_mgr_sticky_locks` denotes whether any session-scoped locks
- * are/were held by the current session.
+ * `yb_ysql_conn_mgr_sticky_locks` permanently latches the session as sticky.
+ * See yb_ysql_conn_mgr_helper.h for its setters.
  */
 bool		yb_ysql_conn_mgr_sticky_locks = false;
 
@@ -9180,6 +9229,8 @@ bool		yb_ysql_conn_mgr_sticky_replication_origin = false;
 
 bool		yb_ysql_conn_mgr_sticky_cursor = false;
 
+int			yb_ysql_conn_mgr_sticky_lock_count = 0;
+
 bool		yb_conn_mgr_replication_origin_permanent_sticky = false;
 
 bool		yb_conn_mgr_prepare_permanent_sticky = false;
@@ -9187,6 +9238,8 @@ bool		yb_conn_mgr_prepare_permanent_sticky = false;
 bool		yb_conn_mgr_listen_permanent_sticky = false;
 
 bool		yb_conn_mgr_cursor_permanent_sticky = false;
+
+bool		yb_conn_mgr_advisory_lock_permanent_sticky = false;
 
 bool		yb_enable_mage = false;
 
@@ -9214,7 +9267,7 @@ YbIsConnectionMadeStickyUsingGUC()
 	 * priority.
 	 */
 	yb_ysql_conn_mgr_superuser_existed = yb_ysql_conn_mgr_superuser_existed ||
-		session_auth_is_superuser;
+		current_role_is_superuser;
 	return yb_ysql_conn_mgr_sticky_guc = yb_ysql_conn_mgr_sticky_guc ||
 		(YbIsSuperuserConnSticky() && yb_ysql_conn_mgr_superuser_existed);
 }
@@ -9248,7 +9301,8 @@ YbIsStickyConnection(int *change)
 		 */
 		YbIsListening() ||
 		yb_ysql_conn_mgr_sticky_cursor ||
-		YbHasHoldablePortal();
+		YbHasHoldablePortal() ||
+		yb_ysql_conn_mgr_sticky_lock_count > 0;
 }
 
 void	  **
@@ -9402,6 +9456,7 @@ YbATCopyPrimaryKeyToCreateStmt(Relation rel, Relation pg_constraint,
 					 */
 					AttrMap    *att_map = build_attrmap_by_name(RelationGetDescr(rel),
 																RelationGetDescr(rel),
+																false,
 																false /* yb_ignore_type_mismatch */ );
 
 					Relation	idx_rel =
@@ -9439,6 +9494,7 @@ YbATCopyPrimaryKeyToCreateStmt(Relation rel, Relation pg_constraint,
 			case CONSTRAINT_UNIQUE:
 			case CONSTRAINT_TRIGGER:
 			case CONSTRAINT_EXCLUSION:
+			case CONSTRAINT_NOTNULL:
 				break;
 			default:
 				elog(ERROR, "invalid constraint type \"%c\"",
@@ -9452,13 +9508,13 @@ YbATCopyPrimaryKeyToCreateStmt(Relation rel, Relation pg_constraint,
 /*
  * In YB, a "relfilenode" corresponds to a DocDB table.
  * This function creates a new DocDB table for the given index,
- * with UUID corresponding to the given relfileNodeId. It is used when a
+ * with UUID corresponding to the given newRelfileNumber. It is used when a
  * user index is re-indexed.
  */
 void
-YbIndexSetNewRelfileNode(Relation indexRel, Oid newRelfileNodeId,
-						 bool yb_copy_split_options,
-						 YbOptSplit *preserved_index_split_options)
+YbIndexSetNewRelfileNumber(Relation indexRel, Oid newRelfileNumber,
+						   bool yb_copy_split_options,
+						   YbOptSplit *preserved_index_split_options)
 {
 	bool		isNull;
 	HeapTuple	indexTuple;
@@ -9527,7 +9583,7 @@ YbIndexSetNewRelfileNode(Relation indexRel, Oid newRelfileNodeId,
 				   indexedRel->yb_table_properties->tablegroup_oid,
 				   InvalidOid /* colocation ID */ ,
 				   indexRel->rd_rel->reltablespace,
-				   newRelfileNodeId,
+				   newRelfileNumber,
 				   !indexRel->yb_table_properties ?
 					   InvalidOid : YbGetRelfileNodeId(indexRel) /* oldRelfileNodeId */ ,
 				   indclass ? indclass->values : NULL);
@@ -9632,11 +9688,11 @@ YbIsIocPushdownEnabled(OnConflictAction action)
 /*
  * In YB, a "relfilenode" corresponds to a DocDB table.
  * This function creates a new DocDB table for the given table,
- * with UUID corresponding to the given relfileNodeId.
+ * with UUID corresponding to the given newRelfileNumber.
  */
 void
-YbRelationSetNewRelfileNode(Relation rel, Oid newRelfileNodeId,
-							bool yb_copy_split_options, bool is_truncate)
+YbRelationSetNewRelfileNumber(Relation rel, Oid newRelfileNumber,
+							  bool yb_copy_split_options, bool is_truncate)
 {
 	CreateStmt *dummyStmt = makeNode(CreateStmt);
 
@@ -9681,7 +9737,7 @@ YbRelationSetNewRelfileNode(Relation rel, Oid newRelfileNodeId,
 				   RelationGetNamespace(rel),
 				   YbGetTableProperties(rel)->tablegroup_oid,
 				   InvalidOid, rel->rd_rel->reltablespace,
-				   newRelfileNodeId,
+				   newRelfileNumber,
 				   rel->rd_rel->relfilenode,
 				   is_truncate);
 
@@ -10058,7 +10114,7 @@ YbCanApplyInvalidationMessages(YbcCatalogMessageLists *message_lists)
 
 		size_t		nmsgs = msglist->num_bytes / sizeof(SharedInvalidationMessage);
 
-		if (log_min_messages <= DEBUG1 || yb_debug_log_catcache_events)
+		if (log_min_messages[MyBackendType] <= DEBUG1 || yb_debug_log_catcache_events)
 			YbLogInvalidationMessages(invalMessages, nmsgs);
 		for (size_t i = 0; i < nmsgs; ++i)
 			/*
@@ -10216,9 +10272,9 @@ YbIsAnyDependentGeneratedColPK(Relation rel, AttrNumber attnum)
 										target_cols,
 										NULL /* yb_generated_cols_source */ ,
 										rel);
-	int			bms_index;
+	int			bms_index = -1;
 
-	while ((bms_index = bms_first_member(dependent_generated_cols)) >= 0)
+	while ((bms_index = bms_next_member(dependent_generated_cols, bms_index)) >= 0)
 	{
 		AttrNumber	dependent_attnum = bms_index + offset;
 
@@ -10481,12 +10537,12 @@ yb_get_tablet_metadata(PG_FUNCTION_ARGS)
 		if (tablet->is_hash_partitioned)
 		{
 			values[6] =
-				UInt16GetDatum(YBCDecodeMultiColumnHashLeftBound(tablet_descriptor->partition_key_start,
-																 tablet_descriptor->partition_key_start_len));	/* start_hash is
+				Int32GetDatum(YBCDecodeMultiColumnHashLeftBound(tablet_descriptor->partition_key_start,
+																tablet_descriptor->partition_key_start_len));	/* start_hash is
 																												 * inclusive */
 			values[7] =
-				UInt16GetDatum(YBCDecodeMultiColumnHashRightBound(tablet_descriptor->partition_key_end,
-																  tablet_descriptor->partition_key_end_len) + 1);	/* end_hash is exclusive */
+				Int32GetDatum(YBCDecodeMultiColumnHashRightBound(tablet_descriptor->partition_key_end,
+																 tablet_descriptor->partition_key_end_len) + 1);	/* end_hash is exclusive */
 			nulls[10] = true;
 			nulls[11] = true;
 		}
@@ -10614,9 +10670,6 @@ yb_get_tablet_metadata(PG_FUNCTION_ARGS)
 
 		tuplestore_putvalues(tupstore, tupdesc, values, nulls);
 	}
-
-	/* clean up and return the tuplestore */
-	tuplestore_donestoring(tupstore);
 
 	MemoryContextSwitchTo(oldcontext);
 	return (Datum) 0;
@@ -10922,9 +10975,7 @@ YbNewTruncateColocatedIgnoreNotFound(Relation rel, YbcPgTransactionSetting trans
  * 0 = disabled, 1 = ERROR, 2 = FATAL, 3 = PANIC, 4 = crash, 5 = conflict,
  * 6 = deadlock, all raised at the start of YBCommitTransactionContainingDDL.
  * 7 = conflict and 8 = deadlock are raised just before the commit RPC
- * (before_commit_rpc), standing in for an error from that RPC.  That point is
- * reached only when a transaction with DDL transaction state commits through a
- * regular transaction block (transactional DDL); until then they stay set.
+ * (before_commit_rpc), standing in for an error from that RPC.
  * Resets to 0 after triggering.
  */
 static void
@@ -11154,14 +11205,16 @@ YBHasSkippedIntentsWrite()
 /*
  * Whether the relation is new in this transaction:
  * 1. rd_createSubid: The logical table was created in this txn.
- * 2. rd_newRelfilenodeSubid: The physical storage was swapped/created
- * in this txn (typical for ALTER TABLE / REINDEX).
+ * 2. rd_firstRelfilelocatorSubid: The physical storage was swapped/created
+ * in this txn (typical for ALTER TABLE / REINDEX). Do not use
+ * rd_newRelfilelocatorSubid: rolling back a later swap in a savepoint resets it
+ * even though the storage from the earlier swap is still in use.
  */
 static bool
 YbIsRelationNewInTxn(Relation rel)
 {
 	return rel->rd_createSubid != InvalidSubTransactionId ||
-		rel->rd_newRelfilenodeSubid != InvalidSubTransactionId;
+		rel->rd_firstRelfilelocatorSubid != InvalidSubTransactionId;
 }
 
 static bool

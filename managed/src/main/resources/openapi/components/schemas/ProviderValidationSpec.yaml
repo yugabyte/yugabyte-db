@@ -1,0 +1,16 @@
+title: ProviderValidationSpec
+description: |
+  ProviderValidationSpec
+
+  The network of a provider to validate, and the ports its universes will use. Part of
+  ProviderValidateReq and ProviderValidation.
+type: object
+required:
+  - network
+properties:
+  network:
+    $ref: "./ProviderNetworkSpec.yaml"
+  ports:
+    $ref: "./ProviderValidationPorts.yaml"
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

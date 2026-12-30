@@ -17,7 +17,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <utility>
 
 #include "yb/rocksdb/util/heap.h"
@@ -90,10 +89,6 @@ class IndexWrapperBase : public VectorIndexIf<Vector, DistanceResult> {
     if (immutable_) {
       return STATUS_FORMAT(IllegalState, "Attempt to insert value to immutable vector");
     }
-    if (PREDICT_FALSE(FLAGS_TEST_vector_index_exact)) {
-      std::unique_lock lock(TEST_search_exact_mutex_);
-      return impl().DoInsert(vector_id, v, payload);
-    }
     // Take the write side: concurrent inserts run together (the backend coordinates them via its
     // own per-node locks) but exclude searches, whose lock-free traversal must not observe a
     // half-applied insert.
@@ -103,39 +98,67 @@ class IndexWrapperBase : public VectorIndexIf<Vector, DistanceResult> {
 
   Result<VectorIndexIfPtr<Vector, DistanceResult>> SaveToFile(const std::string& path) override {
     immutable_ = true;
-    if (impl().Size() == 0) {
+    std::span<const VectorLSMDeletion> deletions = sorted_deletions_;
+    VectorLSMDeletionList inserted_deletions;
+    ScopedTrackedConsumption inserted_deletions_consumption;
+    if (auto* map = deletions_.get()) {
+      inserted_deletions = map->SortedList();
+      inserted_deletions_consumption = TrackDeletions(inserted_deletions);
+      deletions = inserted_deletions;
+    }
+    if (impl().Size() == 0 && deletions.empty()) {
       return STATUS_FORMAT(IllegalState, "Attempt to save empty index: $0", path);
     }
     // TODO(vector_index) Reload via memory mapped file
-    // TODO(vector_index): save the deletions, #37982.
-    return impl().DoSaveToFile(path);
+    return impl().DoSaveToFile(path, deletions);
   }
 
   void InsertDeletions(std::span<const VectorLSMDeletion> deletions) override {
     DCHECK(!immutable());
+    DCHECK(sorted_deletions_.empty());
     auto* map = deletions_.get();
     if (!map) {
       // Created with the first deletion, since most indexes get none.
       std::lock_guard lock(deletions_mutex_);
       map = deletions_.get(std::memory_order_relaxed);
       if (!map) {
-        map = new VectorLSMDeletionMap(
-            mem_tracker_ ? MemTracker::FindOrCreateTracker("deletions", mem_tracker_)
-                         : MemTrackerPtr());
+        map = new VectorLSMDeletionMap(DeletionsMemTracker());
         deletions_.reset(map);
       }
     }
     map->Insert(deletions);
   }
 
-  size_t NumDeletions() const override {
-    auto* map = deletions_.get();
-    return map ? map->size() : 0;
+  Status SetSortedDeletions(VectorLSMDeletionList deletions) override {
+    SCHECK(!immutable(), IllegalState, "Attempt to set deletions of immutable index");
+    SCHECK(!deletions_.get() && sorted_deletions_.empty(), IllegalState,
+           "The index already has deletions");
+    sorted_deletions_ = std::move(deletions);
+    sorted_deletions_consumption_ = TrackDeletions(sorted_deletions_);
+    return Status::OK();
   }
 
-  Result<HybridTime> FindDeletion(const VectorId& vector_id) const override {
+  size_t NumDeletions() const override {
     auto* map = deletions_.get();
-    return map ? map->Find(vector_id) : HybridTime::kInvalid;
+    return map ? map->size() : sorted_deletions_.size();
+  }
+
+  VectorDeletionsLookupPtr CreateDeletionsLookup() const override {
+    if (auto* map = deletions_.get()) {
+      return map->CreateLookup();
+    }
+    if (sorted_deletions_.empty()) {
+      return nullptr;
+    }
+    return std::make_unique<VectorLSMSortedDeletionsLookup>(sorted_deletions_);
+  }
+
+  Status ForEachDeletion(const VectorLSMDeletionCallback& f) const override {
+    SCHECK(!deletions_.get(), NotSupported, "Listing of the inserted deletions");
+    for (const auto& deletion : sorted_deletions_) {
+      RETURN_NOT_OK(f(deletion));
+    }
+    return Status::OK();
   }
 
   Status LoadFromFile(const std::string& path, size_t max_concurrent_reads) override {
@@ -147,15 +170,16 @@ class IndexWrapperBase : public VectorIndexIf<Vector, DistanceResult> {
   Result<std::vector<VectorWithDistance<DistanceResult>>> Search(
       const Vector& query_vector, const SearchOptions& options)
       const override {
-    if (PREDICT_FALSE(FLAGS_TEST_vector_index_exact)) {
-      std::shared_lock lock(TEST_search_exact_mutex_);
-      return SearchExact(query_vector, options);
-    }
     // Take the read side while the index is still mutable, so searches never overlap an insert.
     // Immutable (flushed/loaded) indexes have no writers and are searched lock-free.
     std::optional<TwoGroupMutex::ReadLock> lock;
     if (!immutable()) {
       lock.emplace(search_insert_mutex_);
+    }
+    // Exact search shares this lock rather than using a std::shared_mutex, which prefers readers on
+    // glibc, so back-to-back exact scans could starve inserts indefinitely.
+    if (PREDICT_FALSE(FLAGS_TEST_vector_index_exact)) {
+      return SearchExact(query_vector, options);
     }
     return impl().DoSearch(query_vector, options);
   }
@@ -218,6 +242,20 @@ class IndexWrapperBase : public VectorIndexIf<Vector, DistanceResult> {
   }
 
  private:
+  MemTrackerPtr DeletionsMemTracker() const {
+    return mem_tracker_ ? MemTracker::FindOrCreateTracker("deletions", mem_tracker_)
+                        : MemTrackerPtr();
+  }
+
+  ScopedTrackedConsumption TrackDeletions(const VectorLSMDeletionList& deletions) const {
+    auto mem_tracker = DeletionsMemTracker();
+    if (!mem_tracker || deletions.empty()) {
+      return {};
+    }
+    return ScopedTrackedConsumption(
+        std::move(mem_tracker), deletions.capacity() * sizeof(VectorLSMDeletion));
+  }
+
   std::atomic<bool> immutable_{false};
   std::shared_ptr<void> attached_;
   const MemTrackerPtr mem_tracker_;
@@ -225,7 +263,9 @@ class IndexWrapperBase : public VectorIndexIf<Vector, DistanceResult> {
   // Serializes the creation of deletions_.
   std::mutex deletions_mutex_;
   AtomicUniquePtr<VectorLSMDeletionMap> deletions_;
-  mutable std::shared_mutex TEST_search_exact_mutex_;
+  // See SetSortedDeletions. An index has either these or deletions_.
+  VectorLSMDeletionList sorted_deletions_;
+  ScopedTrackedConsumption sorted_deletions_consumption_;
 
   // Block cache space reserved for this index's footprint (#32357). Held for the index's lifetime
   // and released on destruction. Empty when no block cache is set or the feature is disabled.
@@ -298,11 +338,16 @@ class IndexWrapperWithExternalPayload : public IndexWrapperBase<Impl, Vector, Di
     return Status::OK();
   }
 
-  Result<VectorIndexIfPtr<Vector, DistanceResult>> DoSaveToFile(const std::string& path) {
-    auto new_index = VERIFY_RESULT(this->impl().DoSaveIndex(path));
-    // When the index was converted to a different implementation, it also stores the payloads.
-    if (!new_index && payloads_) {
-      RETURN_NOT_OK(payloads_->SaveToFile(path, this->impl().Size()));
+  Result<VectorIndexIfPtr<Vector, DistanceResult>> DoSaveToFile(
+      const std::string& path, std::span<const VectorLSMDeletion> deletions) {
+    auto new_index = VERIFY_RESULT(this->impl().DoSaveIndex(path, deletions));
+    // When the index was converted to a different implementation, it also stores the payloads and
+    // the deletions.
+    if (!new_index) {
+      SCHECK(deletions.empty(), NotSupported, "The index format does not store deletions");
+      if (payloads_) {
+        RETURN_NOT_OK(payloads_->SaveToFile(path, this->impl().Size()));
+      }
     }
     return new_index;
   }

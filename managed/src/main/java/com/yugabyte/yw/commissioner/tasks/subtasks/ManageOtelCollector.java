@@ -10,6 +10,7 @@ import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.payload.NodeAgentRpcPayload;
 import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeManager.NodeCommandType;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.Util;
@@ -35,7 +36,8 @@ public class ManageOtelCollector extends NodeTaskBase {
 
   // Version of the YugabyteDB unified otel collector build consumed from ybm-package-store. This
   // feeds the artifact filename built in NodeAgentRpcPayload#getOtelCollectorPackagePath, so it
-  // must stay in step with the URLs in support/thirdparty-dependencies.txt.
+  // must stay in step with the URLs in support/thirdparty-dependencies.txt and with the otelcol
+  // version in node-agent/resources/ynp/manifest.yml.
   //
   // The -fips suffix selects the build made with GOFIPS140=v1.0.0, the FIPS 140-3 validated Go
   // Cryptographic Module (CMVP certificate #5247), which also defaults the binary to
@@ -186,7 +188,8 @@ public class ManageOtelCollector extends NodeTaskBase {
         String.format("if [ -f \"%s\" ]; then echo present; else echo absent; fi", serviceFilePath);
     ShellResponse result =
         nodeUniverseManager.runCommand(
-            node, universe, Arrays.asList("bash", "-c", checkCmd), shellContext);
+            NodeUniverseContext.of(universe, node, shellContext),
+            Arrays.asList("bash", "-c", checkCmd));
     // result.isSuccess() means the command executed, not the file exists.
     if (!result.isSuccess()) {
       throw new RuntimeException(

@@ -394,6 +394,44 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   @DeltaRetainLatest
   private UUID paEndpointUuid = null;
 
+  /**
+   * The Aeon integration this universe's collected data is forwarded to, set only for an ONLINE
+   * registration, and never together with {@link #paEndpointUuid}. Kept here for the same reasons.
+   */
+  @Getter
+  @Setter
+  @ApiModelProperty(value = "YbaApi Internal. Aeon integration UUID", required = false)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.33.0.0")
+  @DeltaRetainLatest
+  private UUID aeonIntegrationUuid = null;
+
+  /**
+   * How often the universe's nodes are scraped for its Aeon integration, as last written to their
+   * collectors; null while no Aeon pipeline is on them. The integration's interval is what the
+   * nodes should get. This is what they have, so it is what Perf Advisor's rate windows must use.
+   */
+  @Getter
+  @Setter
+  @ApiModelProperty(
+      value = "YbaApi Internal. Perf Advisor metrics scrape interval, in seconds",
+      required = false)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.33.0.0")
+  @DeltaRetainLatest
+  private Integer paMetricsScrapeIntervalSec = null;
+
+  /**
+   * The id of the Aeon integration's ingest key last written to the universe's collectors, or null
+   * while no Aeon pipeline is on them. The key itself is only on the integration. After a rotation,
+   * a universe whose id differs from the integration's current key has its collectors rewritten,
+   * and the old key is revoked only once no universe has it.
+   */
+  @Getter
+  @Setter
+  @ApiModelProperty(value = "YbaApi Internal. Aeon ingest key on the nodes", required = false)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.33.0.0")
+  @DeltaRetainLatest
+  private UUID aeonIngestKeyId = null;
+
   @Data
   public static class UniverseSettings {
     @ApiModelProperty public boolean expertMode = false;
@@ -621,9 +659,27 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
       return searchProviderUUIDByAz(azUuid).orElseGet(() -> Util.getProviderByAz(azUuid).getUuid());
     }
 
+    /**
+     * Provider of a node whose AZ is not in this cluster's placement, looked up by the AZ. A stored
+     * intent without provider specifications names one provider, but an edit that adds a provider
+     * creates nodes in that provider's AZs before the intent is saved. Empty when the AZ is in the
+     * placement, so the intent's single provider applies, or when the AZ cannot be found.
+     */
+    @JsonIgnore
+    public Optional<Provider> getProviderOfNodeOutsidePlacement(NodeDetails nodeDetails) {
+      if (nodeDetails == null
+          || nodeDetails.azUuid == null
+          || searchProviderUUIDByAz(nodeDetails.azUuid).isPresent()) {
+        return Optional.empty();
+      }
+      return AvailabilityZone.maybeGet(nodeDetails.azUuid).map(AvailabilityZone::getProvider);
+    }
+
     public CloudType getProviderCloudType(NodeDetails nodeDetails) {
       if (!userIntent.isMulticloudSupport()) {
-        return userIntent.providerType;
+        return getProviderOfNodeOutsidePlacement(nodeDetails)
+            .map(Provider::getCloudCode)
+            .orElse(userIntent.providerType);
       }
       Optional<ProviderSpecification> providerOpt =
           searchProviderUUIDByAz(nodeDetails.azUuid)
@@ -738,8 +794,23 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
               ? Collections.emptySet()
               : nodes.stream().filter(n -> n.isInPlacement(uuid)).collect(Collectors.toSet());
       if (userIntent.isMulticloudSupport()) {
-        Util.validateSpecificationsIfPresent(
-            userIntent.dedicatedNodes, userIntent.providerSpecifications, false);
+        // A provider without zones in the placement has no nodes yet, so its node settings are
+        // optional until it is placed.
+        PlacementInfo overallPlacement = getOverallPlacement();
+        Set<UUID> placedProviders =
+            overallPlacement == null
+                ? Collections.emptySet()
+                : overallPlacement
+                    .azInfoStream()
+                    .map(az -> az.cloud.uuid)
+                    .collect(Collectors.toSet());
+        for (ProviderSpecification spec : userIntent.providerSpecifications) {
+          if (spec == null) {
+            throw new PlatformServiceException(BAD_REQUEST, "Found null specification");
+          }
+          spec.validate(
+              userIntent.dedicatedNodes, !placedProviders.contains(spec.getProviderUUID()));
+        }
         Map<UUID, List<NodeDetails>> byAzUUID =
             clusterNodes.stream().collect(Collectors.groupingBy(n -> n.getAzUuid()));
         byAzUUID.forEach(
@@ -1219,12 +1290,8 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   }
 
   @Data
+  @JsonIgnoreProperties({"enableLoadBalancer", "exposingServiceState"})
   public static class K8sProviderSpecification {
-    @ApiModelProperty protected boolean enableLoadBalancer;
-
-    @ApiModelProperty
-    protected ExposingServiceState exposingServiceState = ExposingServiceState.UNEXPOSED;
-
     @ApiModelProperty protected String helmOverrides;
     @ApiModelProperty protected Map<String, String> azHelmOverrides;
   }
@@ -1907,6 +1974,17 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     public String getAwsInstanceProfileForProvider(UUID providerUUID) {
       return getProviderSpecProperty(
           providerUUID, spec -> spec.awsInstanceProfile, u -> u.awsArnString);
+    }
+
+    public K8SNodeResourceSpec getMasterK8SNodeResourceSpec(UUID providerUUID) {
+      return getProviderSpecProperty(
+          providerUUID,
+          spec -> {
+            HierarchicalNodesSpec.NodeSpec masterSpec =
+                spec.getNodesSpecs().getNodesSpec().getMasterSpecification();
+            return masterSpec != null ? masterSpec.getK8SNodeResourceSpec() : null;
+          },
+          u -> u.masterK8SNodeResourceSpec);
     }
 
     public void setProviderInstanceTags(UUID providerUUID, Map<String, String> instanceTags) {
