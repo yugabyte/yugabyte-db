@@ -25,6 +25,7 @@
 #include "yb/util/atomic.h"
 #include "yb/util/format.h"
 #include "yb/util/status_format.h"
+#include "yb/util/strongly_typed_bool.h"
 
 using std::string;
 using std::vector;
@@ -638,37 +639,46 @@ bool PerTableLoadState::HasInboundRemoteBootstrapCapacity(
 
 Result<bool> PerTableLoadState::CanHostTabletOnTabletServer(
     const TabletId& tablet_id, const TabletServerId& to_ts, const TabletServerId& from_ts) {
+  return VERIFY_RESULT(CheckHostTabletOnTabletServer(tablet_id, to_ts, from_ts)) ==
+         HostCheck::kYes;
+}
+
+Result<HostCheck> PerTableLoadState::CheckHostTabletOnTabletServer(
+    const TabletId& tablet_id, const TabletServerId& to_ts, const TabletServerId& from_ts) {
   const auto& ts_meta = per_ts_meta_[to_ts];
 
   // If this server is deemed DEAD then don't add it.
   if (check_ts_liveness_ && !ts_meta.descriptor->IsLiveAndHasReported()) {
     VLOG(4) << "TS " << to_ts << " is DEAD so cannot add tablet " << tablet_id;
-    return false;
+    return HostCheck::kNo;
   }
 
   // If this tablet has already been added to a new tablet server, don't add it again.
   if (tablets_added_.count(tablet_id)) {
     VLOG(4) << "Tablet " << tablet_id << " has already been added once skipping another ADD";
-    return false;
+    return HostCheck::kNo;
   }
 
   // We do not add load to blacklisted servers.
   if (global_state_->blacklisted_servers_.count(to_ts)) {
     VLOG(4) << "TS " << to_ts << " is blacklisted, so cannot add tablet " << tablet_id;
-    return false;
+    return HostCheck::kNo;
   }
 
   // We cannot add a tablet to a tablet server if it is already serving it.
   if (ts_meta.running_tablets.count(tablet_id) || ts_meta.starting_tablets.count(tablet_id)) {
     VLOG(4) << "TS " << to_ts << " already has one replica either starting or running of tablet "
             << tablet_id;
-    return false;
+    return HostCheck::kNo;
   }
 
+  // A pending remove or delete of the tablet's replica on to_ts clears on its own, so the caller
+  // may wait for it rather than pick a worse destination.
+  bool later = false;
   if (per_tablet_meta_.at(tablet_id).removal_pending_tablet_servers.count(to_ts)) {
     VLOG(4) << "TS " << to_ts << " has a pending remove of tablet " << tablet_id
-            << ", so cannot add a replica back to it";
-    return false;
+            << ", so cannot add a replica back to it yet";
+    later = true;
   }
 
   // If we ask to use placement information, check against it.
@@ -676,7 +686,7 @@ Result<bool> PerTableLoadState::CanHostTabletOnTabletServer(
   if (placement_.placement_blocks_size() > 0 && !to_placement.has_value()) {
     YB_LOG_EVERY_N_SECS_OR_VLOG(INFO, 30, 4) << "tablet server " << to_ts << " has placement info "
         << "incompatible with tablet " << tablet_id << ". Not allowing it to host this tablet.";
-    return false;
+    return HostCheck::kNo;
   }
 
   // A placement that names a storage tier only gets load on servers with a disk on it, while
@@ -690,7 +700,7 @@ Result<bool> PerTableLoadState::CanHostTabletOnTabletServer(
     if (!tiers.empty() && !tiers.contains(placement_.storage_tier())) {
       VLOG(4) << "TS " << to_ts << " has no " << placement_.storage_tier()
               << " disk, so cannot add tablet " << tablet_id;
-      return false;
+      return HostCheck::kNo;
     }
   }
 
@@ -710,7 +720,7 @@ Result<bool> PerTableLoadState::CanHostTabletOnTabletServer(
     if (projected_count >= PlacementBlockMaxReplicas(*to_placement)) {
       VLOG(4) << "Placement " << to_placement->ShortDebugString()
               << " is at its maximum for tablet " << tablet_id;
-      return false;
+      return HostCheck::kNo;
     }
   }
 
@@ -724,19 +734,18 @@ Result<bool> PerTableLoadState::CanHostTabletOnTabletServer(
         "tablet $3 with size $4 bytes, which would leave less than $5% of its capacity free.",
         to_ts, global_state_->GetEstimatedDiskUsedBytes(to_ts), ts_global_meta.disk_capacity_bytes,
         tablet_id, tablet_meta.GetSizeOrDefault(), FLAGS_load_balancer_min_free_disk_space_pct);
-    return false;
+    return HostCheck::kNo;
   }
 
-  // If this server has a pending tablet delete for this tablet, don't use it.
+  // If this server has a pending tablet delete for this tablet, don't use it yet.
   auto ts_it = global_state_->pending_deletes_.find(to_ts);
   if (ts_it != global_state_->pending_deletes_.end() && ts_it->second.contains(tablet_id)) {
     YB_LOG_EVERY_N_SECS(INFO, 20) << "tablet server " << to_ts
                                   << " has a pending delete for tablet " << tablet_id
                                   << ". Not allowing it to take another replica.";
-    return false;
+    later = true;
   }
-  // If all checks pass, return true.
-  return true;
+  return later ? HostCheck::kLater : HostCheck::kYes;
 }
 
 void PerTableLoadState::CachePlacementBlockMaxReplicas() {
@@ -811,6 +820,9 @@ std::optional<CloudInfoPB> PerTableLoadState::GetValidPlacement(const TabletServ
 
 namespace {
 
+YB_STRONGLY_TYPED_BOOL(WithinBound);
+YB_STRONGLY_TYPED_BOOL(HasCapacity);
+
 // The per-table load of the tservers in each placement block that can take a replica moved off a
 // blacklisted or wrongly placed tserver: not blacklisted and, when liveness is checked, alive.
 // Load counts in-flight adds, so placement is balanced when a move is scheduled, not when its
@@ -821,18 +833,19 @@ class DrainLoadBound {
 
   // Whether adding a replica keeps ts_uuid within kMaxDrainLoadAboveAverage of the average load of
   // its placement block.
-  bool IsWithinBound(const TabletServerId& ts_uuid) {
+  WithinBound IsWithinBound(const TabletServerId& ts_uuid) {
     const auto block = state_.GetValidPlacement(ts_uuid);
     if (!block) {
-      return true;
+      return WithinBound::kTrue;
     }
     const auto& [sum, count] = BlockLoad(*block);
     if (count == 0) {
-      return true;
+      return WithinBound::kTrue;
     }
     // load + 1 <= sum / count + delta, kept in integers.
-    return count * (state_.GetLoad(ts_uuid) + 1) <=
-           sum + count * state_.options_->kMaxDrainLoadAboveAverage;
+    return WithinBound(
+        count * (state_.GetLoad(ts_uuid) + 1) <=
+        sum + count * state_.options_->kMaxDrainLoadAboveAverage);
   }
 
  private:
@@ -866,12 +879,13 @@ class DrainLoadBound {
       block_loads_;
 };
 
-// Collects the tservers that can host a moved replica, offered in ascending per-table load, and
-// picks its destination. A tserver past the DrainLoadBound is used only when no tserver within it
-// can host the replica: waiting for a slot there would never bring the table closer to balance.
+// Collects the tservers that can host a moved replica, offered in order of preference (ascending
+// per-table load), and picks its destination. A tserver past the DrainLoadBound is used only when
+// no tserver within it can host the replica, now or once a pending remove or delete clears:
+// waiting would not bring the table closer to balance.
 class DrainDestination {
  public:
-  void Offer(const TabletServerId& ts_uuid, bool within_bound, bool has_capacity) {
+  void Offer(const TabletServerId& ts_uuid, WithinBound within_bound, HasCapacity has_capacity) {
     can_host_ = true;
     if (within_bound) {
       any_within_bound_ = true;
@@ -883,10 +897,18 @@ class DrainDestination {
     }
   }
 
+  // A tserver that can host the replica once a pending remove or delete of it clears.
+  void OfferLater(WithinBound within_bound) {
+    can_host_ = true;
+    if (within_bound) {
+      any_within_bound_ = true;
+    }
+  }
+
   // Empty if the replica has no destination this run.
   const TabletServerId& Get() const { return any_within_bound_ ? within_bound_ : over_bound_; }
 
-  // Whether any offered tserver could host the replica, with or without room for it this run.
+  // Whether any offered tserver can host the replica, now or in a later run.
   bool CanHost() const { return can_host_; }
 
  private:
@@ -898,17 +920,29 @@ class DrainDestination {
 
 } // namespace
 
-Result<bool> PerTableLoadState::CanSelectWrongPlacementReplicaToMove(
+Result<WrongPlacementMove> PerTableLoadState::CanSelectWrongPlacementReplicaToMove(
     const TabletId& tablet_id, TabletServerId* out_from_ts, TabletServerId* out_to_ts) {
   // We consider both invalid placements (potentially due to config or schema changes) and
   // blacklisted servers as wrong placement.
   const auto& tablet_meta = per_tablet_meta_[tablet_id];
   DrainLoadBound bound(*this);
-  const auto offer = [&](DrainDestination& destination, const TabletServerId& to_uuid) {
-    destination.Offer(
-        to_uuid, bound.IsWithinBound(to_uuid),
-        HasInboundRemoteBootstrapCapacity(tablet_id, to_uuid));
+  const auto offer = [&](DrainDestination& destination, const TabletServerId& to_uuid,
+                         const TabletServerId& from_uuid) -> Status {
+    switch (VERIFY_RESULT(CheckHostTabletOnTabletServer(tablet_id, to_uuid, from_uuid))) {
+      case HostCheck::kNo:
+        break;
+      case HostCheck::kLater:
+        destination.OfferLater(bound.IsWithinBound(to_uuid));
+        break;
+      case HostCheck::kYes:
+        destination.Offer(
+            to_uuid, bound.IsWithinBound(to_uuid),
+            HasCapacity(HasInboundRemoteBootstrapCapacity(tablet_id, to_uuid)));
+        break;
+    }
+    return Status::OK();
   };
+  bool waiting = false;
   // Prioritize taking away load from blacklisted servers, then from wrong placements.
   // Use these to do a fallback move, if placement id is the only thing that does not match.
   TabletServerId fallback_to_uuid;
@@ -917,63 +951,59 @@ Result<bool> PerTableLoadState::CanSelectWrongPlacementReplicaToMove(
     bool invalid_placement = tablet_meta.wrong_placement_tablet_servers.count(from_uuid);
     VLOG(3) << "Attempting to move replica of tablet " << tablet_id << " because TS "
             << from_uuid << " is blacklisted";
+    // TODO(bogdan): this could be made smarter if we kept track of per-placement numbers and
+    // allowed to remove one from one placement, as long as it is still above the minimum.
+    //
+    // If this is a blacklisted server, we should aim to still respect placement and for now,
+    // just try to move the load to the same placement. However, if the from_uuid was
+    // previously invalidly placed, then we should ignore its placement.
+    //
+    // If we have placement information, we want to only pick the tablet if it's moving
+    // to the same placement, so we guarantee we're keeping the same type of distribution.
+    // Since we allow prefixes as well, we can still respect the placement of this tablet
+    // even if their placement ids aren't the same. An e.g.
+    // placement info of tablet: C.R1.*
+    // placement info of from_ts: C.R1.Z1
+    // placement info of to_ts: C.R2.Z2
+    // Note that we've assumed that for every TS there is a unique placement block
+    // to which it can be mapped (see the validation rules in yb_admin-client).
+    // If there is no unique placement block then it is simply the C.R.Z of the TS itself.
+    const auto ci_from_ts = GetValidPlacement(from_uuid);
+    const auto in_same_placement = [&](const TabletServerId& to_uuid) {
+      const auto ci_to_ts = GetValidPlacement(to_uuid);
+      return invalid_placement ||
+             (ci_to_ts.has_value() && ci_from_ts.has_value() &&
+              TSDescriptor::generate_placement_id(*ci_from_ts) ==
+                  TSDescriptor::generate_placement_id(*ci_to_ts));
+    };
     DrainDestination same_placement;
     DrainDestination other_placement;
     for (const auto& to_uuid : sorted_load_) {
-      if (!VERIFY_RESULT(CanHostTabletOnTabletServer(tablet_id, to_uuid, from_uuid))) {
-        continue;
-      }
-      // TODO(bogdan): this could be made smarter if we kept track of per-placement numbers and
-      // allowed to remove one from one placement, as long as it is still above the minimum.
-      //
-      // If this is a blacklisted server, we should aim to still respect placement and for now,
-      // just try to move the load to the same placement. However, if the from_uuid was
-      // previously invalidly placed, then we should ignore its placement.
-      //
-      // If we have placement information, we want to only pick the tablet if it's moving
-      // to the same placement, so we guarantee we're keeping the same type of distribution.
-      // Since we allow prefixes as well, we can still respect the placement of this tablet
-      // even if their placement ids aren't the same. An e.g.
-      // placement info of tablet: C.R1.*
-      // placement info of from_ts: C.R1.Z1
-      // placement info of to_ts: C.R2.Z2
-      // Note that we've assumed that for every TS there is a unique placement block
-      // to which it can be mapped (see the validation rules in yb_admin-client).
-      // If there is no unique placement block then it is simply the C.R.Z of the TS itself.
-      if (invalid_placement) {
-        offer(same_placement, to_uuid);
-        continue;
-      }
-      auto ci_from_ts = GetValidPlacement(from_uuid);
-      auto ci_to_ts = GetValidPlacement(to_uuid);
-      if (ci_to_ts.has_value() && ci_from_ts.has_value() &&
-          TSDescriptor::generate_placement_id(*ci_from_ts) ==
-              TSDescriptor::generate_placement_id(*ci_to_ts)) {
-        offer(same_placement, to_uuid);
-      } else {
-        // ENG-500 : Placement does not match, but we can still use this combo as a fallback.
-        offer(other_placement, to_uuid);
-      }
+      // ENG-500 : Placement does not match, but we can still use this combo as a fallback.
+      RETURN_NOT_OK(offer(
+          in_same_placement(to_uuid) ? same_placement : other_placement, to_uuid, from_uuid));
     }
     if (const auto& to_uuid = same_placement.Get(); !to_uuid.empty()) {
       VLOG(3) << "Found destination " << to_uuid << " where replica of tablet " << tablet_id
               << " from blacklisted tserver " << from_uuid << " can be added";
       *out_from_ts = from_uuid;
       *out_to_ts = to_uuid;
-      return true;
+      return WrongPlacementMove::kSelected;
     }
     // Fall back to another placement only when none of the source's placement can host the
-    // replica. A replica that waits for a slot in its own placement must not leave it, since that
-    // can break the placement's minimum and cost more moves to repair.
+    // replica, now or once a pending remove or delete clears. A replica that waits for a slot in
+    // its own placement must not leave it, since that can break the placement's minimum and cost
+    // more moves to repair.
     if (const auto& to_uuid = other_placement.Get();
         !to_uuid.empty() && !same_placement.CanHost()) {
       VLOG(3) << "Destination tserver " << to_uuid << " is a fallback";
       fallback_to_uuid = to_uuid;
       fallback_from_uuid = from_uuid;
     } else if (same_placement.CanHost() || other_placement.CanHost()) {
+      waiting = true;
       VLOG(3) << Format(
           "Replica of tablet $0 on blacklisted tablet server $1 waits for a destination with room "
-          "for another remote bootstrap", tablet_id, from_uuid);
+          "for another remote bootstrap within the drain load bound", tablet_id, from_uuid);
     } else if (fallback_to_uuid.empty()) {
       const auto from_placement = GetValidPlacement(from_uuid);
       const bool blocked_by_max = tablet_meta.is_under_replicated && from_placement &&
@@ -993,7 +1023,7 @@ Result<bool> PerTableLoadState::CanSelectWrongPlacementReplicaToMove(
   if (!fallback_to_uuid.empty()) {
     *out_from_ts = fallback_from_uuid;
     *out_to_ts = fallback_to_uuid;
-    return true;
+    return WrongPlacementMove::kSelected;
   }
 
   // TODO(bogdan): sort and pick the highest load as source.
@@ -1015,40 +1045,54 @@ Result<bool> PerTableLoadState::CanSelectWrongPlacementReplicaToMove(
     const auto& from_uuid = *tablet_meta.wrong_placement_tablet_servers.begin();
     DrainDestination destination;
     for (const auto& to_uuid : sorted_load_) {
-      if (VERIFY_RESULT(CanHostTabletOnTabletServer(tablet_id, to_uuid, from_uuid))) {
-        offer(destination, to_uuid);
-      }
+      RETURN_NOT_OK(offer(destination, to_uuid, from_uuid));
     }
     if (const auto& to_uuid = destination.Get(); !to_uuid.empty()) {
       *out_from_ts = from_uuid;
       *out_to_ts = to_uuid;
       VLOG(3) << "Found " << to_uuid << " for tablet " << tablet_id << " source " << *out_from_ts;
-      return true;
+      return WrongPlacementMove::kSelected;
     }
+    waiting = waiting || destination.CanHost();
   }
 
-  return false;
+  return waiting ? WrongPlacementMove::kWaiting : WrongPlacementMove::kNoDestination;
 }
 
-TabletServerId PerTableLoadState::BlacklistedReplicaToRemove(const TabletId& tablet_id) {
+Result<TabletServerId> PerTableLoadState::BlacklistedReplicaToRemove(const TabletId& tablet_id) {
   const auto& tablet_meta = per_tablet_meta_.at(tablet_id);
   for (const auto& ts_uuid : tablet_meta.blacklisted_tablet_servers) {
-    const auto block = GetValidPlacement(ts_uuid);
-    if (!block || placement_.placement_blocks().empty()) {
+    if (tablet_meta.wrong_placement_tablet_servers.contains(ts_uuid) ||
+        tablet_meta.over_replicated_tablet_servers.contains(ts_uuid)) {
       return ts_uuid;
     }
-    size_t min_num_replicas = 0;
-    for (const auto& pb : placement_.placement_blocks()) {
-      if (cloud_equal_to()(pb.cloud_info(), *block)) {
-        min_num_replicas = pb.min_num_replicas();
+  }
+  // A replica whose block has no other tserver that can host the tablet, now or later, is taken to
+  // have been replaced in another block: that is when CanSelectWrongPlacementReplicaToMove falls
+  // back to one, within its maximum. Removing it is the only way to drain it, even though its block
+  // drops below its minimum; keeping it would make the fallback add again on every run. This is
+  // judged from the current state, as the add path judged it, so it can be wrong if a tserver of
+  // the block became unavailable (the replica is removed anyway) or available again (the other
+  // block's replica is removed and the drain moves it once more) between the add and the remove.
+  for (const auto& ts_uuid : tablet_meta.blacklisted_tablet_servers) {
+    const auto block = GetValidPlacement(ts_uuid);
+    bool replaceable_in_block = false;
+    for (const auto& to_uuid : sorted_load_) {
+      const auto to_block = GetValidPlacement(to_uuid);
+      if (!block || !to_block || !cloud_equal_to()(*block, *to_block)) {
+        continue;
+      }
+      if (VERIFY_RESULT(CheckHostTabletOnTabletServer(tablet_id, to_uuid, ts_uuid)) !=
+          HostCheck::kNo) {
+        replaceable_in_block = true;
         break;
       }
     }
-    if (FindWithDefault(tablet_meta.placement_replica_counts, *block, 0uz) > min_num_replicas) {
+    if (!replaceable_in_block) {
       return ts_uuid;
     }
   }
-  return *tablet_meta.blacklisted_tablet_servers.begin();
+  return TabletServerId();
 }
 
 Status PerTableLoadState::AddReplica(const TabletId& tablet_id, const TabletServerId& to_ts) {

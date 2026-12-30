@@ -29,6 +29,7 @@ YB_DEFINE_ENUM(ClusterBalancerWarningType,
     (kTableLeaderMoves)
     (kTabletUnderReplicated)
     (kTabletWrongPlacement)
+    (kTabletWaitingForDestination)
     (kTableTierMigrations));
 
 // Information representing the activity in one iteration of the cluster balancer.

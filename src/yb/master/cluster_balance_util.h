@@ -444,6 +444,15 @@ class GlobalLoadState {
   friend class PerTableLoadState;
 };
 
+// Whether a tserver can host a replica of a tablet. kLater: it could, once a pending remove or
+// delete of the tablet's replica on it clears.
+enum class HostCheck { kNo, kLater, kYes };
+
+// Outcome of looking for a destination for a replica on a blacklisted or wrongly placed tserver.
+// kWaiting: a tserver can host it, but none can take it this run without exceeding its inbound
+// remote bootstrap limits or the drain load bound.
+enum class WrongPlacementMove { kSelected, kWaiting, kNoDestination };
+
 class PerTableLoadState {
  public:
   TableId table_id_;
@@ -536,6 +545,8 @@ class PerTableLoadState {
   // host the replica once it has room for another remote bootstrap.
   Result<bool> CanHostTabletOnTabletServer(
       const TabletId& tablet_id, const TabletServerId& to_ts, const TabletServerId& from_ts);
+  Result<HostCheck> CheckHostTabletOnTabletServer(
+      const TabletId& tablet_id, const TabletServerId& to_ts, const TabletServerId& from_ts);
 
   // The inbound remote bootstrap limits of CanAddTabletToTabletServer.
   bool HasInboundRemoteBootstrapCapacity(const TabletId& tablet_id, const TabletServerId& to_ts);
@@ -565,14 +576,16 @@ class PerTableLoadState {
   // it returns the cloud info of the TS itself.
   std::optional<CloudInfoPB> GetValidPlacement(const TabletServerId& ts_uuid);
 
-  Result<bool> CanSelectWrongPlacementReplicaToMove(
+  Result<WrongPlacementMove> CanSelectWrongPlacementReplicaToMove(
     const TabletId& tablet_id, TabletServerId* out_from_ts, TabletServerId* out_to_ts);
 
-  // Which of an over-replicated tablet's replicas on blacklisted tservers to remove. A tablet can
-  // have several, e.g. when a tserver is blacklisted in each zone, and only one of them has been
-  // replaced: prefer one whose placement block keeps its minimum without it, so the remove does
-  // not leave a block short and force a repair.
-  TabletServerId BlacklistedReplicaToRemove(const TabletId& tablet_id);
+  // Which of an over-replicated tablet's replicas on blacklisted tservers to remove, or empty if
+  // none should go. Prefers a removal candidate (over_replicated_tablet_servers, or wrongly
+  // placed): a tablet can have several blacklisted replicas, e.g. when a tserver is blacklisted in
+  // each zone and only one of them has been replaced, and removing the wrong one would leave its
+  // placement block below its minimum or another block above its maximum. Otherwise picks one no
+  // other tserver of its block can replace, presumed replaced in another block.
+  Result<TabletServerId> BlacklistedReplicaToRemove(const TabletId& tablet_id);
 
   Status AddReplica(const TabletId& tablet_id, const TabletServerId& to_ts);
 

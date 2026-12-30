@@ -1212,23 +1212,36 @@ Result<bool> ClusterLoadBalancer::HandleAddIfWrongPlacement(
     if (state_->tablets_over_replicated_.count(tablet_id)) {
       continue;
     }
-    if (VERIFY_RESULT(state_->CanSelectWrongPlacementReplicaToMove(
-            tablet_id, out_from_ts, out_to_ts))) {
-      *out_tablet_id = tablet_id;
-      VLOG(3) << "Found destination server " << *out_to_ts << " to move tablet replica "
-              << tablet_id << " from " << *out_from_ts;
-      RETURN_NOT_OK(AddOrMoveReplica(tablet_id, *out_from_ts, *out_to_ts,
-          Format("Add replica to replace replica on blacklisted or wrong-placement tserver $0",
-                 *out_from_ts)));
-      return true;
-    } else {
-      LOG_AND_COUNT_WARNING(
-          3 /* vlog_level */,
-          ClusterBalancerWarningType::kTabletWrongPlacement,
-          Format("Could not find a valid tserver to host tablet $0, which has replicas on "
-              "blacklisted / wrong-placement tservers. A valid tserver is one that matches the "
-              "placement information, is not blacklisted, and does not already host a copy of the "
-              "tablet.", tablet_id));
+    switch (VERIFY_RESULT(state_->CanSelectWrongPlacementReplicaToMove(
+                tablet_id, out_from_ts, out_to_ts))) {
+      case WrongPlacementMove::kSelected:
+        *out_tablet_id = tablet_id;
+        VLOG(3) << "Found destination server " << *out_to_ts << " to move tablet replica "
+                << tablet_id << " from " << *out_from_ts;
+        RETURN_NOT_OK(AddOrMoveReplica(tablet_id, *out_from_ts, *out_to_ts,
+            Format("Add replica to replace replica on blacklisted or wrong-placement tserver $0",
+                   *out_from_ts)));
+        return true;
+      case WrongPlacementMove::kWaiting:
+        // Counted so the balancer does not report idle while a replica still waits to drain.
+        LOG_AND_COUNT_WARNING(
+            3 /* vlog_level */,
+            ClusterBalancerWarningType::kTabletWaitingForDestination,
+            Format("Tablet $0 has a replica on a blacklisted or wrongly placed tserver that waits "
+                "for a destination: one with room for another remote bootstrap, within $1 "
+                "replicas of the average load (--load_balancer_drain_max_load_above_average), or "
+                "whose pending remove or delete of the tablet has cleared.",
+                tablet_id, state_->options_->kMaxDrainLoadAboveAverage));
+        break;
+      case WrongPlacementMove::kNoDestination:
+        LOG_AND_COUNT_WARNING(
+            3 /* vlog_level */,
+            ClusterBalancerWarningType::kTabletWrongPlacement,
+            Format("Could not find a valid tserver to host tablet $0, which has replicas on "
+                "blacklisted / wrong-placement tservers. A valid tserver is one that matches the "
+                "placement information, is not blacklisted, and does not already host a copy of "
+                "the tablet.", tablet_id));
+        break;
     }
   }
   return false;
@@ -1813,8 +1826,10 @@ Result<bool> ClusterLoadBalancer::HandleRemoveIfWrongPlacement(
     TabletServerId target_uuid;
     // Prioritize blacklisted servers, if any.
     if (!tablet_meta.blacklisted_tablet_servers.empty()) {
-      target_uuid = state_->BlacklistedReplicaToRemove(tablet_id);
-      VLOG(3) << "TS " << target_uuid << " is blacklisted, removing it now";
+      target_uuid = VERIFY_RESULT(state_->BlacklistedReplicaToRemove(tablet_id));
+      if (!target_uuid.empty()) {
+        VLOG(3) << "TS " << target_uuid << " is blacklisted, removing it now";
+      }
     }
     // If no blacklisted server could be chosen, try the wrong placement ones.
     if (target_uuid.empty()) {
