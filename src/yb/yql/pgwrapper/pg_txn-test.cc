@@ -47,7 +47,7 @@ DECLARE_bool(enable_load_balancing);
 DECLARE_bool(enable_wait_queues);
 DECLARE_bool(pg_client_use_shared_memory);
 DECLARE_bool(TEST_fail_in_apply_if_no_metadata);
-DECLARE_bool(TEST_request_unknown_tables_during_perform);
+DECLARE_bool(TEST_fail_perform_before_session_ops);
 DECLARE_bool(TEST_running_test);
 DECLARE_bool(yb_enable_read_committed_isolation);
 DECLARE_bool(ysql_enable_packed_row);
@@ -1367,8 +1367,8 @@ class PgSessionOpsTest : public PgTxnTest {
   }
 };
 
-// The session is told once about a transaction, its DocDB transaction and its read point. Statements
-// that bring nothing new send no session op.
+// The session is told once about a transaction, its DocDB transaction and its read point.
+// Statements that bring nothing new send no session op.
 TEST_F_EX(PgTxnTest, SessionOpsAreSentOnce, PgSessionOpsTest) {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
@@ -1410,8 +1410,8 @@ TEST_F_EX(PgTxnTest, SessionOpsAreSentOnce, PgSessionOpsTest) {
   sync_point.ClearAllCallBacks();
 }
 
-// In READ COMMITTED each statement has read points of its own. They are closed when it ends, and not
-// only at the end of the transaction.
+// In READ COMMITTED each statement has read points of its own. They are closed when it ends, and
+// not only at the end of the transaction.
 TEST_F_EX(PgTxnTest, ReadPointsAreClosed, PgSessionOpsTest) {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
@@ -1435,31 +1435,60 @@ TEST_F_EX(PgTxnTest, ReadPointsAreClosed, PgSessionOpsTest) {
   ASSERT_LT(max_read_points.load(), 10);
 }
 
-// A request can fail before the session runs its ops, here because a table is not found. The
-// transaction goes on after ROLLBACK TO, so the next request has to send the ops again.
+// A cursor continues with its read point after later statements used other ones. It reads in small
+// pages, so that FETCH ALL still has to read.
+TEST_F_EX(PgTxnTest, ReadPointOfOpenCursor, PgSessionOpsTest) {
+  constexpr auto kNumRows = 100;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t SELECT i, 0 FROM generate_series(1, $0) i", kNumRows));
+  auto writer = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("SET yb_fetch_row_limit = 5"));
+
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::READ_COMMITTED));
+  ASSERT_OK(conn.Execute("DECLARE c CURSOR FOR SELECT v FROM t"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("FETCH 1 FROM c")), 0);
+  ASSERT_OK(writer.Execute("UPDATE t SET v = 1"));
+  for (int i = 0; i != 3; ++i) {
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT COUNT(*) FROM t WHERE v = 1")),
+              kNumRows);
+  }
+  const auto values = ASSERT_RESULT(conn.FetchRows<int32_t>("FETCH ALL FROM c"));
+  ASSERT_EQ(values, std::vector<int32_t>(kNumRows - 1, 0));
+  ASSERT_OK(conn.CommitTransaction());
+}
+
+// A request can fail before the session runs its ops. The transaction goes on after ROLLBACK TO, so
+// the next request has to send the ops again.
 TEST_F_EX(PgTxnTest, SessionOpsOfFailedRequest, PgSessionOpsTest) {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
   ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 0)"));
   const auto read = [&conn] { return conn.FetchRow<int32_t>("SELECT v FROM t WHERE k = 1"); };
+  const auto update = [&conn] { return conn.Execute("UPDATE t SET v = v + 1 WHERE k = 1"); };
   // Loads the catalog cache.
   ASSERT_OK(read());
-  ASSERT_OK(conn.Execute("UPDATE t SET v = 1 WHERE k = 1"));
+  ASSERT_OK(update());
 
   for (const auto isolation :
        {IsolationLevel::READ_COMMITTED, IsolationLevel::SNAPSHOT_ISOLATION,
         IsolationLevel::SERIALIZABLE_ISOLATION}) {
-    SCOPED_TRACE(IsolationLevel_Name(isolation));
-    ASSERT_OK(conn.StartTransaction(isolation));
-    ASSERT_OK(conn.Execute("SAVEPOINT a"));
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_request_unknown_tables_during_perform) = true;
-    ASSERT_NOK(read());
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_request_unknown_tables_during_perform) = false;
-    ASSERT_OK(conn.Execute("ROLLBACK TO a"));
-    const auto value = ASSERT_RESULT(read());
-    ASSERT_OK(conn.Execute("UPDATE t SET v = v + 1 WHERE k = 1"));
-    ASSERT_OK(conn.CommitTransaction());
-    ASSERT_EQ(ASSERT_RESULT(read()), value + 1);
+    // The first UPDATE begins the DocDB transaction, so its request always has an op.
+    for (const auto fail_update : {false, true}) {
+      SCOPED_TRACE(Format("$0, fail update: $1", IsolationLevel_Name(isolation), fail_update));
+      ASSERT_OK(conn.StartTransaction(isolation));
+      ASSERT_OK(conn.Execute("SAVEPOINT a"));
+      ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_fail_perform_before_session_ops) = true;
+      const auto status = fail_update ? update() : ResultToStatus(read());
+      ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_fail_perform_before_session_ops) = false;
+      ASSERT_NOK(status);
+      ASSERT_OK(conn.Execute("ROLLBACK TO a"));
+      const auto value = ASSERT_RESULT(read());
+      ASSERT_OK(update());
+      ASSERT_OK(conn.CommitTransaction());
+      ASSERT_EQ(ASSERT_RESULT(read()), value + 1);
+    }
   }
 }
 

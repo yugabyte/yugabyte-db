@@ -151,6 +151,9 @@ DEFINE_RUNTIME_bool(xcluster_target_manual_override, false,
     "YugabyteDB support before using.");
 TAG_FLAG(xcluster_target_manual_override, hidden);
 
+DEFINE_test_flag(bool, fail_perform_before_session_ops, false,
+    "Fail each Perform before the session runs the ops that change the transaction.");
+
 DEFINE_test_flag(bool, request_unknown_tables_during_perform, false,
     "Add several unknown tables while processing perfrom request. "
     "It is expected that opening of such tables will fail");
@@ -3924,6 +3927,9 @@ class PgClientSession::Impl {
 
     RETURN_NOT_OK(ValidateRequestForXCluster(options, data));
     RETURN_NOT_OK(CheckYsqlLease());
+    if (PREDICT_FALSE(FLAGS_TEST_fail_perform_before_session_ops)) {
+      return STATUS(InternalError, "Injected failure before the session ops");
+    }
 
     MaybePauseReadWithPagingStateForTesting(data->req);
     MaybePauseWriteWithPackedRowsForTesting(data->req);
