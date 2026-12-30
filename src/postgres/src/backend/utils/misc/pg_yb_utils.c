@@ -7319,7 +7319,14 @@ YbRegisterSysTableForPrefetching(int sys_table_id)
 			sys_only_filter_attr = Anum_pg_statistic_ext_data_stxoid;
 			break;
 		case TriggerRelationId: /* pg_trigger */
-			index_id = TriggerRelidNameIndexId;
+			/*
+			 * pg_trigger needs an index scan to answer relcache build queries
+			 * if ysql_use_optimized_relcache_update is false, see #34172.
+			 */
+			if (*YBCGetGFlags()->ysql_use_optimized_relcache_update)
+				index_id = TriggerRelidNameIndexId;
+			else
+				mandatory_index_id = TriggerRelidNameIndexId;
 			sys_only_filter_attr = Anum_pg_trigger_oid;
 			break;
 		case TypeRelationId:	/* pg_type */
