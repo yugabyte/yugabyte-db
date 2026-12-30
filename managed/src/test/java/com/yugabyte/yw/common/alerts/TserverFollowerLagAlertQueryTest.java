@@ -2,12 +2,14 @@
 
 package com.yugabyte.yw.common.alerts;
 
-import static org.junit.Assert.assertEquals;
+import static com.yugabyte.yw.common.alerts.AlertQueryTestUtil.annotation;
+import static com.yugabyte.yw.common.alerts.AlertQueryTestUtil.assertQueryResult;
+import static com.yugabyte.yw.common.alerts.AlertQueryTestUtil.assumePromtool;
+import static com.yugabyte.yw.common.alerts.AlertQueryTestUtil.labels;
+import static com.yugabyte.yw.common.alerts.AlertQueryTestUtil.renderRule;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.common.AlertTemplate;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
@@ -21,24 +23,14 @@ import com.yugabyte.yw.models.AlertDefinition;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.common.Condition;
-import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import org.apache.commons.io.FileUtils;
-import org.apache.commons.io.IOUtils;
-import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
-import org.yaml.snakeyaml.Yaml;
 import play.Environment;
-import play.libs.Json;
 
 public class TserverFollowerLagAlertQueryTest extends FakeDBApplication {
 
@@ -126,41 +118,14 @@ public class TserverFollowerLagAlertQueryTest extends FakeDBApplication {
     assertQueryResult(tableQuery, series, expected);
   }
 
-  // Renders the rule file the way SwamperHelper.writeAlertDefinition does.
-  @SuppressWarnings("unchecked")
   private Map<String, Object> renderedRule() throws IOException {
-    AlertRuleTemplateSubstitutor substitutor =
-        new AlertRuleTemplateSubstitutor(
-            confGetter, description, configuration, definition, Severity.SEVERE, null);
-    String file = resource("alert/alert_definition_header.yml");
-    file += substitutor.replace(resource("alert/alert_definition_rule.yml"));
-    Map<String, Object> doc = new Yaml().load(file);
-    Map<String, Object> group = ((List<Map<String, Object>>) doc.get("groups")).get(0);
-    return ((List<Map<String, Object>>) group.get("rules")).get(0);
-  }
-
-  @SuppressWarnings("unchecked")
-  private static Map<String, String> labels(Map<String, Object> rule) {
-    return (Map<String, String>) rule.get("labels");
-  }
-
-  @SuppressWarnings("unchecked")
-  private static String annotation(Map<String, Object> rule, String name) {
-    return ((Map<String, String>) rule.get("annotations")).get(name);
-  }
-
-  private String resource(String path) throws IOException {
-    try (InputStream in = app.injector().instanceOf(Environment.class).resourceAsStream(path)) {
-      return IOUtils.toString(in, StandardCharsets.UTF_8);
-    }
-  }
-
-  private static void assumePromtool() throws InterruptedException {
-    try {
-      new ProcessBuilder("promtool", "--version").start().waitFor();
-    } catch (IOException e) {
-      Assume.assumeNoException("promtool is not on PATH", e);
-    }
+    return renderRule(
+        app.injector().instanceOf(Environment.class),
+        confGetter,
+        description,
+        configuration,
+        definition,
+        Severity.SEVERE);
   }
 
   private String uuid() {
@@ -175,34 +140,5 @@ public class TserverFollowerLagAlertQueryTest extends FakeDBApplication {
         + "\",namespace_name=\"db\",table_name=\""
         + table
         + "\"}";
-  }
-
-  // Checks the result of expr at 15m with promtool against the expected labels and values.
-  private void assertQueryResult(
-      String expr, Map<String, String> series, Map<String, Integer> expected) throws Exception {
-    ObjectNode test = Json.newObject().put("interval", "1m");
-    ArrayNode input = test.putArray("input_series");
-    series.forEach((name, values) -> input.addObject().put("series", name).put("values", values));
-    ObjectNode exprTest = test.putArray("promql_expr_test").addObject();
-    exprTest.put("expr", expr).put("eval_time", "15m");
-    ArrayNode samples = exprTest.putArray("exp_samples");
-    expected.forEach(
-        (labels, value) -> samples.addObject().put("labels", labels).put("value", value));
-    ObjectNode doc = Json.newObject();
-    doc.putArray("tests").add(test);
-    File dir = Files.createTempDirectory("follower-lag-alert-query").toFile();
-    try {
-      File testFile = new File(dir, "alert_query_test.yml");
-      Files.writeString(testFile.toPath(), Json.prettyPrint(doc), StandardCharsets.UTF_8);
-      Process process =
-          new ProcessBuilder("promtool", "test", "rules", testFile.getName())
-              .directory(dir)
-              .redirectErrorStream(true)
-              .start();
-      String output = IOUtils.toString(process.getInputStream(), StandardCharsets.UTF_8);
-      assertEquals(output, 0, process.waitFor());
-    } finally {
-      FileUtils.deleteDirectory(dir);
-    }
   }
 }

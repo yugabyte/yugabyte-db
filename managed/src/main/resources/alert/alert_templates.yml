@@ -1114,11 +1114,15 @@ templates:
     queryTemplate: min by (universe_uuid) (max by (universe_uuid, node_name)
       (max_over_time(node_memory_MemAvailable_bytes{universe_uuid="__universeUuid__"}[2m]))
       / max by (universe_uuid, node_name)
-      (node_memory_MemTotal_bytes{universe_uuid="__universeUuid__"}) * 100) {{ query_condition }} {{ query_threshold }}
+      (max_over_time(node_memory_MemTotal_bytes{universe_uuid="__universeUuid__"}[2m])) * 100
+      and on (universe_uuid, node_name) max by (universe_uuid, node_name)
+      (count_over_time(node_memory_MemAvailable_bytes{universe_uuid="__universeUuid__"}[1m] offset 1m)) > 0) {{ query_condition }} {{ query_threshold }}
     createForNewCustomer: true
     # The query's 2-minute max_over_time stands in for a pending duration. Prometheus keys
     # alerts by their labels, so with a duration, a change in affected_node_names would start a
-    # new alert and reset the timer.
+    # new alert and reset the timer. MemTotal is read over the same window so that one failed
+    # scrape doesn't resolve the alert, and a node needs a sample from at least 1 minute ago so
+    # that a new series can't fire on one sample.
     # SEVERE stays above earlyoom's default kill threshold of 5% available memory.
     defaultThresholdMap:
       WARNING:
@@ -1135,7 +1139,9 @@ templates:
         {{ range $index, $element := query "(max by (universe_uuid, node_name)
         (max_over_time(node_memory_MemAvailable_bytes{universe_uuid='{{ $labels.universe_uuid }}'}[2m]))
         / max by (universe_uuid, node_name)
-        (node_memory_MemTotal_bytes{universe_uuid='{{ $labels.universe_uuid }}'}) * 100)
+        (max_over_time(node_memory_MemTotal_bytes{universe_uuid='{{ $labels.universe_uuid }}'}[2m])) * 100
+        and on (universe_uuid, node_name) max by (universe_uuid, node_name)
+        (count_over_time(node_memory_MemAvailable_bytes{universe_uuid='{{ $labels.universe_uuid }}'}[1m] offset 1m)) > 0)
         {{ query_condition }} {{ query_threshold }}" }}{{if $index}},{{end}}{{
         $element.Labels.node_name }}{{ end }}
     # The master leader line is in the summary, not in a label, so a leader change doesn't start
@@ -1161,7 +1167,9 @@ templates:
         Master leader among affected nodes: {{ range $index, $element := query "(max by (universe_uuid, node_name)
         (max_over_time(node_memory_MemAvailable_bytes{universe_uuid='{{ $labels.universe_uuid }}'}[2m]))
         / max by (universe_uuid, node_name)
-        (node_memory_MemTotal_bytes{universe_uuid='{{ $labels.universe_uuid }}'}) * 100)
+        (max_over_time(node_memory_MemTotal_bytes{universe_uuid='{{ $labels.universe_uuid }}'}[2m])) * 100
+        and on (universe_uuid, node_name) max by (universe_uuid, node_name)
+        (count_over_time(node_memory_MemAvailable_bytes{universe_uuid='{{ $labels.universe_uuid }}'}[1m] offset 1m)) > 0)
         {{ query_condition }} {{ query_threshold }}
         and on (universe_uuid, node_name) max by (universe_uuid, node_name)
         (yb_node_is_master_leader{universe_uuid='{{ $labels.universe_uuid }}'}) == 1" }}{{

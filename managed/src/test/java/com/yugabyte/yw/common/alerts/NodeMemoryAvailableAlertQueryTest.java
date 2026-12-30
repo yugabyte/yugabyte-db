@@ -2,11 +2,14 @@
 
 package com.yugabyte.yw.common.alerts;
 
-import static org.junit.Assert.assertEquals;
+import static com.yugabyte.yw.common.alerts.AlertQueryTestUtil.annotation;
+import static com.yugabyte.yw.common.alerts.AlertQueryTestUtil.assertQueryResult;
+import static com.yugabyte.yw.common.alerts.AlertQueryTestUtil.assumePromtool;
+import static com.yugabyte.yw.common.alerts.AlertQueryTestUtil.labels;
+import static com.yugabyte.yw.common.alerts.AlertQueryTestUtil.queryAfter;
+import static com.yugabyte.yw.common.alerts.AlertQueryTestUtil.renderRule;
 import static org.junit.Assert.assertTrue;
 
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.common.AlertTemplate;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
@@ -20,24 +23,13 @@ import com.yugabyte.yw.models.AlertDefinition;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.common.Condition;
-import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-import org.apache.commons.io.FileUtils;
-import org.apache.commons.io.IOUtils;
-import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
-import org.yaml.snakeyaml.Yaml;
 import play.Environment;
-import play.libs.Json;
 
 public class NodeMemoryAvailableAlertQueryTest extends FakeDBApplication {
 
@@ -162,55 +154,55 @@ public class NodeMemoryAvailableAlertQueryTest extends FakeDBApplication {
     }
   }
 
+  @Test
+  public void testFailedScrapeDoesNotResolveTheAlert() throws Exception {
+    assumePromtool();
+    // n1 stays at 4%, but the 15m scrape failed: both memory series get a stale marker.
+    Map<String, String> series = new LinkedHashMap<>();
+    addNode(series, "n1", "4x14 stale 4x4");
+    assertQueryResult(
+        query(Severity.SEVERE), series, Map.of("{universe_uuid=\"" + uuid() + "\"}", 4));
+    assertQueryResult(
+        affectedNodesQuery(),
+        series,
+        Map.of("{node_name=\"n1\",universe_uuid=\"" + uuid() + "\"}", 4));
+  }
+
+  @Test
+  public void testNewSeriesNeedsAMinuteOfHistory() throws Exception {
+    assumePromtool();
+    // After a Prometheus restart or a node add, n1's first sample at 15m is low: not enough to
+    // fire. From 13m on, it is.
+    Map<String, String> series = new LinkedHashMap<>();
+    addNode(series, "n1", "_x15 4x4");
+    assertQueryResult(query(Severity.SEVERE), series, Map.of());
+    assertQueryResult(affectedNodesQuery(), series, Map.of());
+    series.clear();
+    addNode(series, "n1", "_x13 4x6");
+    assertQueryResult(
+        query(Severity.SEVERE), series, Map.of("{universe_uuid=\"" + uuid() + "\"}", 4));
+  }
+
   private String query(Severity severity) {
     return description.getQueryWithThreshold(configuration, definition, severity, confGetter);
   }
 
   private String masterLeaderQuery() throws IOException {
-    @SuppressWarnings("unchecked")
-    String summary = ((Map<String, String>) severeRule().get("annotations")).get("summary");
-    return queryAfter("Master leader among affected nodes: ", summary);
+    return queryAfter("Master leader among affected nodes: ", annotation(severeRule(), "summary"));
   }
 
   private String affectedNodesQuery() throws IOException {
-    @SuppressWarnings("unchecked")
-    String label = ((Map<String, String>) severeRule().get("labels")).get("affected_node_names");
-    return queryAfter("", label);
+    return queryAfter("", labels(severeRule()).get("affected_node_names"));
   }
 
-  private static String queryAfter(String prefix, String text) {
-    Matcher matcher =
-        Pattern.compile(Pattern.quote(prefix) + ".*?query \"(.*?)\" }}", Pattern.DOTALL)
-            .matcher(text);
-    assertTrue(text, matcher.find());
-    return matcher.group(1);
-  }
-
-  // Renders the SEVERE rule the way SwamperHelper.writeAlertDefinition does.
-  @SuppressWarnings("unchecked")
   private Map<String, Object> severeRule() throws IOException {
-    AlertRuleTemplateSubstitutor substitutor =
-        new AlertRuleTemplateSubstitutor(
-            confGetter, description, configuration, definition, Severity.SEVERE, null);
-    String file = resource("alert/alert_definition_header.yml");
-    file += substitutor.replace(resource("alert/alert_definition_rule.yml"));
-    Map<String, Object> doc = new Yaml().load(file);
-    Map<String, Object> group = ((List<Map<String, Object>>) doc.get("groups")).get(0);
-    return ((List<Map<String, Object>>) group.get("rules")).get(0);
-  }
-
-  private String resource(String path) throws IOException {
-    try (InputStream in = app.injector().instanceOf(Environment.class).resourceAsStream(path)) {
-      return IOUtils.toString(in, StandardCharsets.UTF_8);
-    }
-  }
-
-  private static void assumePromtool() throws InterruptedException {
-    try {
-      new ProcessBuilder("promtool", "--version").start().waitFor();
-    } catch (IOException e) {
-      Assume.assumeNoException("promtool is not on PATH", e);
-    }
+    return renderRule(
+        app.injector().instanceOf(Environment.class),
+        confGetter,
+        description,
+        configuration,
+        definition,
+        Severity.SEVERE);
   }
 
   private String uuid() {
@@ -223,17 +215,27 @@ public class NodeMemoryAvailableAlertQueryTest extends FakeDBApplication {
   }
 
   // availablePercents is in promtool's series notation, in percent of MemTotal: "50x12 4x7".
+  // A missing sample (_) or a failed scrape (stale) applies to both memory series.
   private void addNode(Map<String, String> series, String node, String availablePercents) {
-    series.put(nodeMemorySeries("node_memory_MemTotal_bytes", node), TOTAL_BYTES + "x20");
+    StringBuilder total = new StringBuilder();
     StringBuilder available = new StringBuilder();
     for (String token : availablePercents.split(" ")) {
       String[] parts = token.split("x");
-      available.append(TOTAL_BYTES * Long.parseLong(parts[0]) / 100);
+      if (parts[0].equals("_") || parts[0].equals("stale")) {
+        total.append(parts[0]);
+        available.append(parts[0]);
+      } else {
+        total.append(TOTAL_BYTES);
+        available.append(TOTAL_BYTES * Long.parseLong(parts[0]) / 100);
+      }
       if (parts.length > 1) {
+        total.append('x').append(parts[1]);
         available.append('x').append(parts[1]);
       }
+      total.append(' ');
       available.append(' ');
     }
+    series.put(nodeMemorySeries("node_memory_MemTotal_bytes", node), total.toString().trim());
     series.put(
         nodeMemorySeries("node_memory_MemAvailable_bytes", node), available.toString().trim());
   }
@@ -251,40 +253,5 @@ public class NodeMemoryAvailableAlertQueryTest extends FakeDBApplication {
 
   private String masterLeaderSeries(String node) {
     return "yb_node_is_master_leader{universe_uuid=\"" + uuid() + "\",node_name=\"" + node + "\"}";
-  }
-
-  private void assertQueryResult(
-      String expr, Map<String, String> series, Map<String, Integer> expected) throws Exception {
-    assertQueryResult(expr, series, expected, "15m");
-  }
-
-  // Checks the result of expr at evalTime with promtool against the expected labels and values.
-  private void assertQueryResult(
-      String expr, Map<String, String> series, Map<String, Integer> expected, String evalTime)
-      throws Exception {
-    ObjectNode test = Json.newObject().put("interval", "1m");
-    ArrayNode input = test.putArray("input_series");
-    series.forEach((name, values) -> input.addObject().put("series", name).put("values", values));
-    ObjectNode exprTest = test.putArray("promql_expr_test").addObject();
-    exprTest.put("expr", expr).put("eval_time", evalTime);
-    ArrayNode samples = exprTest.putArray("exp_samples");
-    expected.forEach(
-        (labels, value) -> samples.addObject().put("labels", labels).put("value", value));
-    ObjectNode doc = Json.newObject();
-    doc.putArray("tests").add(test);
-    File dir = Files.createTempDirectory("node-memory-alert-query").toFile();
-    try {
-      File testFile = new File(dir, "alert_query_test.yml");
-      Files.writeString(testFile.toPath(), Json.prettyPrint(doc), StandardCharsets.UTF_8);
-      Process process =
-          new ProcessBuilder("promtool", "test", "rules", testFile.getName())
-              .directory(dir)
-              .redirectErrorStream(true)
-              .start();
-      String output = IOUtils.toString(process.getInputStream(), StandardCharsets.UTF_8);
-      assertEquals(output, 0, process.waitFor());
-    } finally {
-      FileUtils.deleteDirectory(dir);
-    }
   }
 }
