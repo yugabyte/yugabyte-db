@@ -76,9 +76,6 @@ struct PlannerInfo;
 extern bool YbIocPushdownPossible(struct PlannerInfo *root,
 								  ModifyTable *node);
 
-extern Bitmapset *yb_expand_whole_row_attrs(Bitmapset *attrs,
-											AttrNumber minattr, Oid relid);
-
 extern List *YbComputeColumnsToFetchAfterWrite(Relation rel, Index rt_index,
 											   List *returningList,
 											   List *withCheckOptionList);
