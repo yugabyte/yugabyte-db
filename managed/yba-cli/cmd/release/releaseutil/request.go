@@ -17,7 +17,10 @@ import (
 
 // The request builders below send only the fields the user named. The server leaves every release
 // field it doesn't receive unchanged, so sending a value from the earlier list call would revert a
-// concurrent change to it.
+// concurrent change to it. The exception is the package_file_id or package_url of each kept
+// artifact, which comes from the list call because YBA 2025.2 and earlier match artifacts by it.
+// YBA 2026.1 and later save a value that differs, so a change to it between the list call and the
+// update is still reverted.
 
 // UpdateReleaseFieldsRequest builds the update for "yb-db-version update". A blank string or a nil
 // date is a flag that wasn't given; dateMsecs is at least 1000 when set.
