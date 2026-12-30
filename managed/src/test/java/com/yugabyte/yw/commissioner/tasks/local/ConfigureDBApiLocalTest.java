@@ -9,10 +9,8 @@ import static org.junit.Assert.assertTrue;
 import static play.test.Helpers.contentAsString;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.common.FakeApiHelper;
-import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.gflags.SpecificGFlags.PerProcessFlags;
@@ -20,14 +18,10 @@ import com.yugabyte.yw.forms.ConfigureYCQLFormData;
 import com.yugabyte.yw.forms.ConfigureYSQLFormData;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
-import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.ScopedRuntimeConfig;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
-import com.yugabyte.yw.models.YugawareProperty;
-import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.NodeDetails;
-import com.yugabyte.yw.models.helpers.provider.LocalCloudInfo;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -175,31 +169,6 @@ public class ConfigureDBApiLocalTest extends LocalProviderUniverseTestBase {
     }
   }
 
-  private void addRelease(String dbVersion, String dbVersionUrl) {
-    String downloadURL = String.format(dbVersionUrl, os, arch);
-    downloadAndSetUpYBSoftware(os, arch, downloadURL, dbVersion);
-    ObjectNode releases =
-        (ObjectNode) YugawareProperty.get(ReleaseManager.CONFIG_TYPE.name()).getValue();
-    releases.set(dbVersion, getMetadataJson(dbVersion, false).get(dbVersion));
-    YugawareProperty.addConfigProperty(ReleaseManager.CONFIG_TYPE.name(), releases, "release");
-  }
-
-  private void updateProviderDetailsForCreateUniverse(String dbVersion) {
-    ybVersion = dbVersion;
-    ybBinPath = deriveYBBinPath(dbVersion);
-    LocalCloudInfo localCloudInfo = new LocalCloudInfo();
-    localCloudInfo.setDataHomeDir(
-        ((LocalCloudInfo) CloudInfoInterface.get(provider)).getDataHomeDir());
-    localCloudInfo.setYugabyteBinDir(ybBinPath);
-    localCloudInfo.setYbcBinDir(ybcBinPath);
-    ProviderDetails.CloudInfo cloudInfo = new ProviderDetails.CloudInfo();
-    cloudInfo.setLocal(localCloudInfo);
-    ProviderDetails providerDetails = new ProviderDetails();
-    providerDetails.setCloudInfo(cloudInfo);
-    provider.setDetails(providerDetails);
-    provider.update();
-  }
-
   @Test
   public void testEnableConnectionPooling() throws InterruptedException {
     // Set the connection pooling flag to true.
@@ -210,8 +179,8 @@ public class ConfigureDBApiLocalTest extends LocalProviderUniverseTestBase {
         "true",
         true);
 
-    addRelease(CP_STABLE_VERSION, CP_STABLE_VERSION_URL);
-    updateProviderDetailsForCreateUniverse(CP_STABLE_VERSION);
+    addDBRelease(CP_STABLE_VERSION, CP_STABLE_VERSION_URL);
+    useDBVersion(CP_STABLE_VERSION);
 
     UniverseDefinitionTaskParams.UserIntent userIntent = getDefaultUserIntent();
     userIntent.specificGFlags = SpecificGFlags.construct(GFLAGS, GFLAGS);

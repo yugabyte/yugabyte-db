@@ -49,6 +49,13 @@ EXPLAIN (COSTS FALSE) DELETE FROM single_row WHERE k = 1 RETURNING v1;
    ->  Result single_row
 (2 rows)
 
+EXPLAIN (COSTS FALSE) DELETE FROM single_row WHERE k = 1 RETURNING old.v1, new.v1;
+       QUERY PLAN        
+-------------------------
+ Delete on single_row
+   ->  Result single_row
+(2 rows)
+
 EXPLAIN (COSTS FALSE) DELETE FROM single_row WHERE k IN (1);
        QUERY PLAN        
 -------------------------
@@ -170,6 +177,13 @@ EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 1 WHERE k = 1 RETURNING v2;
 (2 rows)
 
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 1 WHERE k = 1 RETURNING *;
+       QUERY PLAN        
+-------------------------
+ Update on single_row
+   ->  Result single_row
+(2 rows)
+
+EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 1 WHERE k = 1 RETURNING new.v1;
        QUERY PLAN        
 -------------------------
  Update on single_row
@@ -320,6 +334,36 @@ EXPLAIN (COSTS FALSE) UPDATE single_row SET v2 = CASE v1 WHEN 1 THEN v2 * 2 ELSE
          Index Cond: (k = 1)
 (3 rows)
 
+EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 1 WHERE k = 1 RETURNING old.v1;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Update on single_row
+   ->  Index Scan using single_row_pkey on single_row
+         Index Cond: (k = 1)
+(3 rows)
+
+EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 1 WHERE k = 1 RETURNING (SELECT old.v1);
+                      QUERY PLAN                      
+------------------------------------------------------
+ Update on single_row
+   ->  Index Scan using single_row_pkey on single_row
+         Index Cond: (k = 1)
+   SubPlan expr_1
+     ->  Result *RESULT*
+(5 rows)
+
+CREATE VIEW single_row_view AS SELECT k, v1, 1 AS one FROM single_row;
+SET yb_pg_stat_plans_track TO none; -- plan ID hashing does not support old/new of a view expression yet
+EXPLAIN (COSTS FALSE) UPDATE single_row_view SET v1 = 1 WHERE k = 1 RETURNING old.one;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Update on single_row
+   ->  Index Scan using single_row_pkey on single_row
+         Index Cond: (k = 1)
+(3 rows)
+
+RESET yb_pg_stat_plans_track;
+DROP VIEW single_row_view;
 -- Nullable identity SET must not corrupt the identity column (GH-33845).
 -- With pushdown disabled, the identity target falls back to the non-single-row path.
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 2, v2 = v2 WHERE k = 1;
@@ -505,6 +549,18 @@ SELECT * FROM single_row;
  1 |  5 |  4
 (1 row)
 
+UPDATE single_row SET v1 = 6 WHERE k = 1 RETURNING old.v1, new.v1;
+ v1 | v1 
+----+----
+  5 |  6
+(1 row)
+
+SELECT * FROM single_row;
+ k | v1 | v2 
+---+----+----
+ 1 |  6 |  4
+(1 row)
+
 DELETE FROM single_row WHERE k = 1 RETURNING k;
  k 
 ---
@@ -579,10 +635,10 @@ SELECT * FROM single_row;
 
 -- Test for case when leftop is non-Var (GH#26536)
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE single_row SET v1 = 1 WHERE yb_hash_code(k) = yb_hash_code(1); -- not single row path
-                                  QUERY PLAN                                  
-------------------------------------------------------------------------------
- Update on single_row (actual rows=0 loops=1)
-   ->  Index Scan using single_row_pkey on single_row (actual rows=1 loops=1)
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Update on single_row (actual rows=0.00 loops=1)
+   ->  Index Scan using single_row_pkey on single_row (actual rows=1.00 loops=1)
          Index Cond: (yb_hash_code(k) = 4624)
          Storage Table Read Requests: 1
          Storage Table Read Ops: 1
@@ -596,10 +652,10 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE single_row SET v1 = 1 WHERE yb_hash_co
 (12 rows)
 
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE single_row SET v1 = 1 WHERE k = 1 AND yb_hash_code(k) = yb_hash_code(1); -- not single row path
-                                  QUERY PLAN                                  
-------------------------------------------------------------------------------
- Update on single_row (actual rows=0 loops=1)
-   ->  Index Scan using single_row_pkey on single_row (actual rows=1 loops=1)
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Update on single_row (actual rows=0.00 loops=1)
+   ->  Index Scan using single_row_pkey on single_row (actual rows=1.00 loops=1)
          Index Cond: ((k = 1) AND (yb_hash_code(k) = 4624))
          Storage Table Read Requests: 1
          Storage Table Read Ops: 1
@@ -613,10 +669,10 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE single_row SET v1 = 1 WHERE k = 1 AND 
 (12 rows)
 
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE single_row SET v1 = 1 WHERE 1 = k; -- single row path
-                   QUERY PLAN                    
--------------------------------------------------
- Update on single_row (actual rows=0 loops=1)
-   ->  Result single_row (actual rows=1 loops=1)
+                     QUERY PLAN                     
+----------------------------------------------------
+ Update on single_row (actual rows=0.00 loops=1)
+   ->  Result single_row (actual rows=1.00 loops=1)
          Storage Table Write Requests: 1
          Storage Flush Requests: 1
  Storage Read Requests: 0
@@ -1251,7 +1307,7 @@ EXPLAIN (COSTS FALSE) UPDATE single_row_complex_returning SET v1 = 11 WHERE k = 
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
  Update on single_row_complex_returning
-   InitPlan 1 (returns $0)
+   InitPlan expr_1
      ->  Finalize Aggregate
            ->  Seq Scan on single_row_complex_returning single_row_complex_returning_1
                  Partial Aggregate: true
@@ -3009,6 +3065,102 @@ SELECT * FROM pk_nn_drop ORDER BY k;
  5 | 11 | 20
 (1 row)
 
+-- Test NOT NULL constraint enforcement on a stored generated column in
+-- single-row UPDATE: the column is not in the SET list, but it is recomputed
+-- from columns that are, so it must still be checked.
+CREATE TABLE gen_nn (k int PRIMARY KEY, a int, b int,
+    g int GENERATED ALWAYS AS (a + b) STORED NOT NULL);
+-- The dropped column makes the leaf's attribute numbers differ from the root's.
+CREATE TABLE gen_nn_part (k int, dropme int, a int, b int,
+    g int GENERATED ALWAYS AS (a + b) STORED NOT NULL, PRIMARY KEY (k))
+    PARTITION BY RANGE (k);
+ALTER TABLE gen_nn_part DROP COLUMN dropme;
+CREATE TABLE gen_nn_part1 PARTITION OF gen_nn_part FOR VALUES FROM (1) TO (100);
+INSERT INTO gen_nn VALUES (5, 1, 2);
+INSERT INTO gen_nn_part VALUES (5, 1, 2);
+-- All plans should USE single-row.  The first two updates should fail because
+-- g becomes NULL; the third should succeed.
+\set Q1 'a = NULL, b = 5'
+\set Q2 'a = 1, b = NULL'
+\set Q3 'a = 3, b = 4'
+\set R1 'gen_nn'
+\set R2 'gen_nn_part'
+\set query ':P UPDATE :R SET :Q WHERE k = 5;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) UPDATE gen_nn SET a = NULL, b = 5 WHERE k = 5;
+     QUERY PLAN      
+---------------------
+ Update on gen_nn
+   ->  Result gen_nn
+(2 rows)
+
+EXPLAIN (COSTS OFF) UPDATE gen_nn_part SET a = NULL, b = 5 WHERE k = 5;
+              QUERY PLAN              
+--------------------------------------
+ Update on gen_nn_part
+   Update on gen_nn_part1 gen_nn_part
+   ->  Result gen_nn_part
+(3 rows)
+
+EXPLAIN (COSTS OFF) UPDATE gen_nn SET a = 1, b = NULL WHERE k = 5;
+     QUERY PLAN      
+---------------------
+ Update on gen_nn
+   ->  Result gen_nn
+(2 rows)
+
+EXPLAIN (COSTS OFF) UPDATE gen_nn_part SET a = 1, b = NULL WHERE k = 5;
+              QUERY PLAN              
+--------------------------------------
+ Update on gen_nn_part
+   Update on gen_nn_part1 gen_nn_part
+   ->  Result gen_nn_part
+(3 rows)
+
+EXPLAIN (COSTS OFF) UPDATE gen_nn SET a = 3, b = 4 WHERE k = 5;
+     QUERY PLAN      
+---------------------
+ Update on gen_nn
+   ->  Result gen_nn
+(2 rows)
+
+EXPLAIN (COSTS OFF) UPDATE gen_nn_part SET a = 3, b = 4 WHERE k = 5;
+              QUERY PLAN              
+--------------------------------------
+ Update on gen_nn_part
+   Update on gen_nn_part1 gen_nn_part
+   ->  Result gen_nn_part
+(3 rows)
+
+UPDATE gen_nn SET a = NULL, b = 5 WHERE k = 5;
+ERROR:  null value in column "g" of relation "gen_nn" violates not-null constraint
+DETAIL:  Failing row contains (5, null, 5, null).
+UPDATE gen_nn_part SET a = NULL, b = 5 WHERE k = 5;
+ERROR:  null value in column "g" of relation "gen_nn_part1" violates not-null constraint
+DETAIL:  Failing row contains (5, null, 5, null).
+UPDATE gen_nn SET a = 1, b = NULL WHERE k = 5;
+ERROR:  null value in column "g" of relation "gen_nn" violates not-null constraint
+DETAIL:  Failing row contains (5, 1, null, null).
+UPDATE gen_nn_part SET a = 1, b = NULL WHERE k = 5;
+ERROR:  null value in column "g" of relation "gen_nn_part1" violates not-null constraint
+DETAIL:  Failing row contains (5, 1, null, null).
+UPDATE gen_nn SET a = 3, b = 4 WHERE k = 5;
+UPDATE gen_nn_part SET a = 3, b = 4 WHERE k = 5;
+\unset Q3
+SELECT * FROM gen_nn ORDER BY k;
+ k | a | b | g 
+---+---+---+---
+ 5 | 3 | 4 | 7
+(1 row)
+
+SELECT * FROM gen_nn_part ORDER BY k;
+ k | a | b | g 
+---+---+---+---
+ 5 | 3 | 4 | 7
+(1 row)
+
 -- Test single-shard transactions in a partition table.
 -- The absence of flushes and storage scans in the EXPLAIN plan indicate the use
 -- of single-shard transactions.
@@ -3022,10 +3174,10 @@ CREATE INDEX NONCONCURRENTLY ON p_test_3 (v);
 -- Inserting a single row into a single partition (without indexes) should be
 -- eligible for single-shard.
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test VALUES (1, 1);
-                  QUERY PLAN                   
------------------------------------------------
- Insert on p_test (actual rows=0 loops=1)
-   ->  Result *RESULT* (actual rows=1 loops=1)
+                    QUERY PLAN                    
+--------------------------------------------------
+ Insert on p_test (actual rows=0.00 loops=1)
+   ->  Result *RESULT* (actual rows=1.00 loops=1)
          Storage Table Write Requests: 1
          Storage Flush Requests: 1
  Storage Read Requests: 0
@@ -3039,10 +3191,10 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test VALUES (1, 1);
 -- Inserting multiple rows should not be eligible for single-shard, even if all
 -- inserts may end up in the same partition.
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test VALUES (11, 11), (12, 12);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on p_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on p_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 2
  Storage Read Requests: 0
  Storage Read Ops: 0
@@ -3052,10 +3204,10 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test VALUES (11, 11), (12, 12);
 (8 rows)
 
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test_1 VALUES (2, 2), (3, 3);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on p_test_1 (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on p_test_1 (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 2
  Storage Read Requests: 0
  Storage Read Ops: 0
@@ -3066,10 +3218,10 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test_1 VALUES (2, 2), (3, 3);
 
 -- Inserts spanning multiple partitions should be ineligible for single-shard.
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test VALUES (4, 4), (13, 13);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on p_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on p_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 2
  Storage Read Requests: 0
  Storage Read Ops: 0
@@ -3079,10 +3231,10 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test VALUES (4, 4), (13, 13);
 (8 rows)
 
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test VALUES (14, 14), (5, 5);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on p_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on p_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 2
  Storage Read Requests: 0
  Storage Read Ops: 0
@@ -3093,10 +3245,10 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test VALUES (14, 14), (5, 5);
 
 -- Inserts involving p_test_3 should be ineligible for single-shard.
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test VALUES (21, 21);
-                  QUERY PLAN                   
------------------------------------------------
- Insert on p_test (actual rows=0 loops=1)
-   ->  Result *RESULT* (actual rows=1 loops=1)
+                    QUERY PLAN                    
+--------------------------------------------------
+ Insert on p_test (actual rows=0.00 loops=1)
+   ->  Result *RESULT* (actual rows=1.00 loops=1)
          Storage Table Write Requests: 1
          Storage Index Write Requests: 1
  Storage Read Requests: 0
@@ -3107,10 +3259,10 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test VALUES (21, 21);
 (9 rows)
 
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test VALUES (15, 15), (22, 22);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on p_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on p_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 2
          Storage Index Write Requests: 1
  Storage Read Requests: 0
@@ -3121,10 +3273,10 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test VALUES (15, 15), (22, 22);
 (9 rows)
 
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test VALUES (23, 23), (16, 16);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on p_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on p_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 2
          Storage Index Write Requests: 1
  Storage Read Requests: 0
@@ -3138,15 +3290,15 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO p_test VALUES (23, 23), (16, 16);
 EXPLAIN (ANALYZE, DIST, COSTS OFF)
 WITH cte AS (INSERT INTO p_test VALUES (6, 6) RETURNING k)
 INSERT INTO p_test (SELECT cte.k + 1, cte.k + 1 FROM cte);
-                        QUERY PLAN                         
------------------------------------------------------------
- Insert on p_test (actual rows=0 loops=1)
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Insert on p_test (actual rows=0.00 loops=1)
    CTE cte
-     ->  Insert on p_test p_test_1 (actual rows=1 loops=1)
+     ->  Insert on p_test p_test_1 (actual rows=1.00 loops=1)
            Storage Table Write Requests: 1
-           ->  Result *RESULT* (actual rows=1 loops=1)
+           ->  Result *RESULT* (actual rows=1.00 loops=1)
                  Storage Table Write Requests: 1
-   ->  CTE Scan on cte (actual rows=1 loops=1)
+   ->  CTE Scan on cte (actual rows=1.00 loops=1)
  Storage Read Requests: 0
  Storage Read Ops: 0
  Storage Rows Scanned: 0
@@ -3157,15 +3309,15 @@ INSERT INTO p_test (SELECT cte.k + 1, cte.k + 1 FROM cte);
 EXPLAIN (ANALYZE, DIST, COSTS OFF)
 WITH cte AS (INSERT INTO p_test_2 VALUES (17, 17) RETURNING k)
 INSERT INTO p_test (SELECT cte.k + 1, cte.k + 1 FROM cte);
-                      QUERY PLAN                       
--------------------------------------------------------
- Insert on p_test (actual rows=0 loops=1)
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Insert on p_test (actual rows=0.00 loops=1)
    CTE cte
-     ->  Insert on p_test_2 (actual rows=1 loops=1)
+     ->  Insert on p_test_2 (actual rows=1.00 loops=1)
            Storage Table Write Requests: 1
-           ->  Result *RESULT* (actual rows=1 loops=1)
+           ->  Result *RESULT* (actual rows=1.00 loops=1)
                  Storage Table Write Requests: 1
-   ->  CTE Scan on cte (actual rows=1 loops=1)
+   ->  CTE Scan on cte (actual rows=1.00 loops=1)
  Storage Read Requests: 0
  Storage Read Ops: 0
  Storage Rows Scanned: 0
@@ -3176,15 +3328,15 @@ INSERT INTO p_test (SELECT cte.k + 1, cte.k + 1 FROM cte);
 EXPLAIN (ANALYZE, DIST, COSTS OFF)
 WITH cte AS (INSERT INTO p_test VALUES (9, 9) RETURNING k)
 INSERT INTO p_test (SELECT cte.k + 10, cte.k + 10 FROM cte);
-                        QUERY PLAN                         
------------------------------------------------------------
- Insert on p_test (actual rows=0 loops=1)
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Insert on p_test (actual rows=0.00 loops=1)
    CTE cte
-     ->  Insert on p_test p_test_1 (actual rows=1 loops=1)
+     ->  Insert on p_test p_test_1 (actual rows=1.00 loops=1)
            Storage Table Write Requests: 1
-           ->  Result *RESULT* (actual rows=1 loops=1)
+           ->  Result *RESULT* (actual rows=1.00 loops=1)
                  Storage Table Write Requests: 1
-   ->  CTE Scan on cte (actual rows=1 loops=1)
+   ->  CTE Scan on cte (actual rows=1.00 loops=1)
  Storage Read Requests: 0
  Storage Read Ops: 0
  Storage Rows Scanned: 0
@@ -3195,16 +3347,16 @@ INSERT INTO p_test (SELECT cte.k + 10, cte.k + 10 FROM cte);
 EXPLAIN (ANALYZE, DIST, COSTS OFF)
 WITH cte AS (INSERT INTO p_test VALUES (8, 8) RETURNING k)
 INSERT INTO p_test (SELECT cte.k + 20, cte.k + 20 FROM cte);
-                        QUERY PLAN                         
------------------------------------------------------------
- Insert on p_test (actual rows=0 loops=1)
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Insert on p_test (actual rows=0.00 loops=1)
    CTE cte
-     ->  Insert on p_test p_test_1 (actual rows=1 loops=1)
+     ->  Insert on p_test p_test_1 (actual rows=1.00 loops=1)
            Storage Table Write Requests: 1
-           ->  Result *RESULT* (actual rows=1 loops=1)
+           ->  Result *RESULT* (actual rows=1.00 loops=1)
                  Storage Table Write Requests: 1
                  Storage Index Write Requests: 1
-   ->  CTE Scan on cte (actual rows=1 loops=1)
+   ->  CTE Scan on cte (actual rows=1.00 loops=1)
  Storage Read Requests: 0
  Storage Read Ops: 0
  Storage Rows Scanned: 0
@@ -3243,11 +3395,11 @@ DELETE FROM p_test WHERE k % 10 >= 5;
 -- Cross partition updates should never be eligible for single-shard.
 -- Row movement between partitions that have no indexes or triggers.
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE p_test SET k = k + 15 WHERE k = 1;
-                                QUERY PLAN                                
---------------------------------------------------------------------------
- Update on p_test (actual rows=0 loops=1)
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Update on p_test (actual rows=0.00 loops=1)
    Update on p_test_1
-   ->  Index Scan using p_test_1_pkey on p_test_1 (actual rows=1 loops=1)
+   ->  Index Scan using p_test_1_pkey on p_test_1 (actual rows=1.00 loops=1)
          Index Cond: (k = 1)
          Storage Table Read Requests: 1
          Storage Table Read Ops: 1
@@ -3262,11 +3414,11 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE p_test SET k = k + 15 WHERE k = 1;
 (14 rows)
 
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE p_test SET k = k + 15 WHERE k IN (2, 3);
-                                QUERY PLAN                                
---------------------------------------------------------------------------
- Update on p_test (actual rows=0 loops=1)
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Update on p_test (actual rows=0.00 loops=1)
    Update on p_test_1
-   ->  Index Scan using p_test_1_pkey on p_test_1 (actual rows=2 loops=1)
+   ->  Index Scan using p_test_1_pkey on p_test_1 (actual rows=2.00 loops=1)
          Index Cond: (k = ANY ('{2,3}'::integer[]))
          Storage Table Read Requests: 1
          Storage Table Read Ops: 1
@@ -3281,20 +3433,20 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE p_test SET k = k + 15 WHERE k IN (2, 3
 (14 rows)
 
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE p_test SET k = (k + 15) % 20 WHERE k IN (4, 14);
-                                   QUERY PLAN                                   
---------------------------------------------------------------------------------
- Update on p_test (actual rows=0 loops=1)
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Update on p_test (actual rows=0.00 loops=1)
    Update on p_test_1
    Update on p_test_2
-   ->  Append (actual rows=2 loops=1)
-         ->  Index Scan using p_test_1_pkey on p_test_1 (actual rows=1 loops=1)
+   ->  Append (actual rows=2.00 loops=1)
+         ->  Index Scan using p_test_1_pkey on p_test_1 (actual rows=1.00 loops=1)
                Index Cond: (k = ANY ('{4,14}'::integer[]))
                Storage Table Read Requests: 1
                Storage Table Read Ops: 2
                Storage Table Rows Scanned: 1
                Storage Table Write Requests: 2
                Storage Flush Requests: 1
-         ->  Index Scan using p_test_2_pkey on p_test_2 (actual rows=1 loops=1)
+         ->  Index Scan using p_test_2_pkey on p_test_2 (actual rows=1.00 loops=1)
                Index Cond: (k = ANY ('{4,14}'::integer[]))
                Storage Table Read Requests: 1
                Storage Table Read Ops: 2
@@ -3310,13 +3462,13 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE p_test SET k = (k + 15) % 20 WHERE k I
 
 -- Row movement between partitions, one of which has indexes or triggers.
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE p_test SET k = (k + 11) % 30 WHERE k IN (13, 23);
-                                       QUERY PLAN                                        
------------------------------------------------------------------------------------------
- Update on p_test (actual rows=0 loops=1)
+                                         QUERY PLAN                                         
+--------------------------------------------------------------------------------------------
+ Update on p_test (actual rows=0.00 loops=1)
    Update on p_test_2 p_test_1
    Update on p_test_3 p_test_2
-   ->  Append (actual rows=2 loops=1)
-         ->  Index Scan using p_test_2_pkey on p_test_2 p_test_1 (actual rows=1 loops=1)
+   ->  Append (actual rows=2.00 loops=1)
+         ->  Index Scan using p_test_2_pkey on p_test_2 p_test_1 (actual rows=1.00 loops=1)
                Index Cond: (k = ANY ('{13,23}'::integer[]))
                Storage Table Read Requests: 1
                Storage Table Read Ops: 2
@@ -3324,7 +3476,7 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE p_test SET k = (k + 11) % 30 WHERE k I
                Storage Table Write Requests: 2
                Storage Index Write Requests: 1
                Storage Flush Requests: 1
-         ->  Index Scan using p_test_3_pkey on p_test_3 p_test_2 (actual rows=1 loops=1)
+         ->  Index Scan using p_test_3_pkey on p_test_3 p_test_2 (actual rows=1.00 loops=1)
                Index Cond: (k = ANY ('{13,23}'::integer[]))
                Storage Table Read Requests: 1
                Storage Table Read Ops: 2
@@ -3342,21 +3494,21 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE p_test SET k = (k + 11) % 30 WHERE k I
 INSERT INTO p_test VALUES (1, 1);
 DELETE FROM p_test WHERE k % 10 = 2;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE p_test SET k = (k + 11) % 30 WHERE k IN (21, 1, 11);
-                                   QUERY PLAN                                   
---------------------------------------------------------------------------------
- Update on p_test (actual rows=0 loops=1)
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Update on p_test (actual rows=0.00 loops=1)
    Update on p_test_1
    Update on p_test_2
    Update on p_test_3
-   ->  Append (actual rows=3 loops=1)
-         ->  Index Scan using p_test_1_pkey on p_test_1 (actual rows=1 loops=1)
+   ->  Append (actual rows=3.00 loops=1)
+         ->  Index Scan using p_test_1_pkey on p_test_1 (actual rows=1.00 loops=1)
                Index Cond: (k = ANY ('{21,1,11}'::integer[]))
                Storage Table Read Requests: 1
                Storage Table Read Ops: 1
                Storage Table Rows Scanned: 1
                Storage Table Write Requests: 2
                Storage Flush Requests: 1
-         ->  Index Scan using p_test_2_pkey on p_test_2 (actual rows=1 loops=1)
+         ->  Index Scan using p_test_2_pkey on p_test_2 (actual rows=1.00 loops=1)
                Index Cond: (k = ANY ('{21,1,11}'::integer[]))
                Storage Table Read Requests: 1
                Storage Table Read Ops: 1
@@ -3364,7 +3516,7 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE p_test SET k = (k + 11) % 30 WHERE k I
                Storage Table Write Requests: 2
                Storage Index Write Requests: 1
                Storage Flush Requests: 2
-         ->  Index Scan using p_test_3_pkey on p_test_3 (actual rows=1 loops=1)
+         ->  Index Scan using p_test_3_pkey on p_test_3 (actual rows=1.00 loops=1)
                Index Cond: (k = ANY ('{21,1,11}'::integer[]))
                Storage Table Read Requests: 1
                Storage Table Read Ops: 1
@@ -3458,6 +3610,118 @@ SELECT * FROM t_temp ORDER BY k;
  10 | 10
 (9 rows)
 
+--
+-- Test that a failing AFTER STATEMENT trigger rolls back a single-row UPDATE
+-- (GH#35828).  The trigger keeps the single-row plan, but the update must not
+-- use the fast path.
+--
+CREATE TABLE sr_stmt_trig (k int PRIMARY KEY, v int);
+INSERT INTO sr_stmt_trig VALUES (1, 1), (2, 2);
+CREATE FUNCTION sr_stmt_trig_fail() RETURNS trigger LANGUAGE plpgsql AS
+  $$ BEGIN RAISE EXCEPTION 'statement trigger failed'; END $$;
+CREATE TRIGGER sr_stmt_trig_after AFTER UPDATE ON sr_stmt_trig
+  FOR EACH STATEMENT EXECUTE FUNCTION sr_stmt_trig_fail();
+EXPLAIN (COSTS OFF) UPDATE sr_stmt_trig SET v = 100 WHERE k = 1;
+        QUERY PLAN         
+---------------------------
+ Update on sr_stmt_trig
+   ->  Result sr_stmt_trig
+(2 rows)
+
+UPDATE sr_stmt_trig SET v = 100 WHERE k = 1;
+ERROR:  statement trigger failed
+CONTEXT:  PL/pgSQL function sr_stmt_trig_fail() line 1 at RAISE
+SELECT * FROM sr_stmt_trig ORDER BY k;
+ k | v 
+---+---
+ 1 | 1
+ 2 | 2
+(2 rows)
+
+DROP TRIGGER sr_stmt_trig_after ON sr_stmt_trig;
+-- Statement triggers of a partitioned table are on the root, not on the
+-- partition that the update goes to.
+CREATE TABLE sr_stmt_trig_part (k int PRIMARY KEY, v int) PARTITION BY RANGE (k);
+CREATE TABLE sr_stmt_trig_part1 PARTITION OF sr_stmt_trig_part
+  FOR VALUES FROM (0) TO (100);
+INSERT INTO sr_stmt_trig_part VALUES (1, 1);
+CREATE TRIGGER sr_stmt_trig_part_after AFTER UPDATE ON sr_stmt_trig_part
+  FOR EACH STATEMENT EXECUTE FUNCTION sr_stmt_trig_fail();
+EXPLAIN (COSTS OFF) UPDATE sr_stmt_trig_part SET v = 100 WHERE k = 1;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Update on sr_stmt_trig_part
+   Update on sr_stmt_trig_part1 sr_stmt_trig_part
+   ->  Result sr_stmt_trig_part
+(3 rows)
+
+UPDATE sr_stmt_trig_part SET v = 100 WHERE k = 1;
+ERROR:  statement trigger failed
+CONTEXT:  PL/pgSQL function sr_stmt_trig_fail() line 1 at RAISE
+SELECT * FROM sr_stmt_trig_part;
+ k | v 
+---+---
+ 1 | 1
+(1 row)
+
+-- An AFTER STATEMENT UPDATE trigger that succeeds keeps the UPDATE off the fast
+-- path too, also for a statement planned before the trigger was created.
+CREATE FUNCTION sr_stmt_trig_noop() RETURNS trigger LANGUAGE plpgsql AS
+  $$ BEGIN RETURN NULL; END $$;
+PREPARE sr_stmt_trig_upd AS UPDATE sr_stmt_trig SET v = 3 WHERE k = 1;
+EXECUTE sr_stmt_trig_upd;
+CREATE TRIGGER sr_stmt_trig_after_noop AFTER UPDATE ON sr_stmt_trig
+  FOR EACH STATEMENT EXECUTE FUNCTION sr_stmt_trig_noop();
+CALL check_fast_path_txn('EXECUTE sr_stmt_trig_upd', false);
+DEALLOCATE sr_stmt_trig_upd;
+DROP TRIGGER sr_stmt_trig_after_noop ON sr_stmt_trig;
+-- A BEFORE STATEMENT UPDATE trigger keeps the UPDATE off the fast path too.
+CREATE TRIGGER sr_stmt_trig_before BEFORE UPDATE ON sr_stmt_trig
+  FOR EACH STATEMENT EXECUTE FUNCTION sr_stmt_trig_noop();
+CALL check_fast_path_txn('UPDATE sr_stmt_trig SET v = 4 WHERE k = 1', false);
+DROP TRIGGER sr_stmt_trig_before ON sr_stmt_trig;
+-- Statement triggers for other events, such as AFTER INSERT, keep the fast
+-- path.
+CREATE TRIGGER sr_stmt_trig_insert AFTER INSERT ON sr_stmt_trig
+  FOR EACH STATEMENT EXECUTE FUNCTION sr_stmt_trig_noop();
+CALL check_fast_path_txn('UPDATE sr_stmt_trig SET v = 5 WHERE k = 1', true);
+-- A BEFORE STATEMENT trigger's write and the update's write commit or roll
+-- back together, also when the update fails after its write.
+CREATE TABLE sr_stmt_trig_log (op text);
+CREATE FUNCTION sr_stmt_trig_insert_log() RETURNS trigger LANGUAGE plpgsql AS
+  $$ BEGIN INSERT INTO sr_stmt_trig_log VALUES (TG_OP); RETURN NULL; END $$;
+CREATE TABLE sr_stmt_trig_notnull (k int PRIMARY KEY, v int NOT NULL);
+INSERT INTO sr_stmt_trig_notnull VALUES (1, 1);
+CREATE TRIGGER sr_stmt_trig_notnull_before BEFORE UPDATE ON sr_stmt_trig_notnull
+  FOR EACH STATEMENT EXECUTE FUNCTION sr_stmt_trig_insert_log();
+EXPLAIN (COSTS OFF) UPDATE sr_stmt_trig_notnull SET v = 2 WHERE k = 1;
+            QUERY PLAN             
+-----------------------------------
+ Update on sr_stmt_trig_notnull
+   ->  Result sr_stmt_trig_notnull
+(2 rows)
+
+CALL check_fast_path_txn('UPDATE sr_stmt_trig_notnull SET v = 2 WHERE k = 1', false);
+UPDATE sr_stmt_trig_notnull SET v = NULL WHERE k = 1;
+ERROR:  null value in column "v" of relation "sr_stmt_trig_notnull" violates not-null constraint
+DETAIL:  Failing row contains (1, null).
+UPDATE sr_stmt_trig_notnull SET v = 3 WHERE k = 1 RETURNING 1 / (v - 3);
+ERROR:  division by zero
+SELECT * FROM sr_stmt_trig_notnull;
+ k | v 
+---+---
+ 1 | 2
+(1 row)
+
+SELECT * FROM sr_stmt_trig_log;
+   op   
+--------
+ UPDATE
+(1 row)
+
+DROP TABLE sr_stmt_trig, sr_stmt_trig_part, sr_stmt_trig_notnull,
+  sr_stmt_trig_log;
+DROP FUNCTION sr_stmt_trig_fail, sr_stmt_trig_noop, sr_stmt_trig_insert_log;
 -- Test to validate that NOT NULL constraints are enforced for partitioned tables.
 CREATE TABLE single_row_not_null_constraints_partitioned (k int PRIMARY KEY, v1 int NOT NULL, v2 int NOT NULL) PARTITION BY RANGE (k);
 CREATE TABLE not_null_constraints_partitioned_1 PARTITION OF single_row_not_null_constraints_partitioned FOR VALUES FROM (1) TO (10);
@@ -3566,6 +3830,8 @@ DROP TABLE p_test;
 DROP TABLE pk;
 DROP TABLE pk_nn;
 DROP TABLE pk_nn_drop;
+DROP TABLE gen_nn;
+DROP TABLE gen_nn_part;
 DROP TABLE t_simple;
 DROP TABLE t_temp;
 DROP TYPE rt;

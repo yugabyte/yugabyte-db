@@ -40,6 +40,9 @@ export const useRuntimeConfigValues = (providerUUID?: string) => {
 
   const enableAzOverridesK8s = getConfigValue(RuntimeConfigKey.ENABLE_AZ_OVERRIDES_K8S) === 'true';
 
+  const enableMultiProviderUi =
+    getConfigValue(RuntimeConfigKey.ENABLE_MULTI_PROVIDER_UI) === 'true';
+
   const enablePrimaryRf9 = getConfigValue(RuntimeConfigKey.ENABLE_PRIMARY_RF_9) === 'true';
 
   // Memoized so effects depending on it run only when the config changes.
@@ -64,6 +67,7 @@ export const useRuntimeConfigValues = (providerUUID?: string) => {
     ebsVolumeEnabled,
     enableAzOverridesK8s,
     enablePrimaryRf9,
+    enableMultiProviderUi,
     devUserTags
   };
 };

@@ -15,7 +15,8 @@ import {
   InstanceTags,
   MasterPlacementMode,
   NodeDetails,
-  CommunicationPorts
+  CommunicationPorts,
+  K8sEncryptionOption
 } from './dto';
 import { UniverseFormContextState } from '../UniverseFormContainer';
 import { showTaskInDrawer } from '../../../../../actions/tasks';
@@ -77,6 +78,20 @@ export const getPrimaryFormData = (universeData: UniverseDetails, providerConfig
 
 export const getAsyncFormData = (universeData: UniverseDetails, providerConfig?: YBProvider) =>
   getFormData(universeData, ClusterType.ASYNC, providerConfig);
+
+// A read replica's TLS must match the primary's (the backend rejects a mismatch), so the RR intent
+// takes both flags from the primary intent instead of deriving them from the RR form (PLAT-24292).
+export const withPrimaryTlsSettings = <T extends Partial<UserIntent>>(
+  asyncIntent: T,
+  primaryIntent?: Partial<UserIntent> | null
+): T =>
+  primaryIntent
+    ? {
+        ...asyncIntent,
+        enableNodeToNodeEncrypt: primaryIntent.enableNodeToNodeEncrypt,
+        enableClientToNodeEncrypt: primaryIntent.enableClientToNodeEncrypt
+      }
+    : asyncIntent;
 
 //returns fields needs to be copied from Primary to Async in Create+RR flow
 export const getPrimaryInheritedValues = (formData: UniverseFormData) =>
@@ -237,6 +252,24 @@ export const getFormData = (
 
   const { userIntent } = cluster;
 
+  // From the universe itself, so the K8s fields don't depend on the provider fetch succeeding.
+  const isK8s = userIntent.providerType === CloudType.kubernetes;
+  const isNodeToNodeEnabled = !!userIntent?.enableNodeToNodeEncrypt;
+  const isClientToNodeEnabled = !!userIntent?.enableClientToNodeEncrypt;
+  // K8s has no "same CA" toggle; derive it from both encryptions sharing one CA. VMs keep the
+  // stored rootAndClientRootCASame.
+  const isRootAndClientCASame = isK8s
+    ? isNodeToNodeEnabled && isClientToNodeEnabled && rootCA === clientRootCA
+    : rootAndClientRootCASame;
+  // Both encryptions on maps to EnableBoth even with separate CAs: the K8s options cannot show
+  // that case, and the field is read-only in edit mode, so the stored CAs are kept as loaded.
+  const k8sEncryptionType =
+    isClientToNodeEnabled && !isNodeToNodeEnabled
+      ? K8sEncryptionOption.ClienToNode
+      : isNodeToNodeEnabled && !isClientToNodeEnabled
+        ? K8sEncryptionOption.NodeToNode
+        : K8sEncryptionOption.EnableBoth;
+
   const data: UniverseFormData = {
     cloudConfig: {
       universeName: userIntent.universeName,
@@ -278,8 +311,11 @@ export const getFormData = (
       arch: universeData.arch,
       imageBundleUUID: userIntent.imageBundleUUID,
       rootCA,
-      clientRootCA: rootAndClientRootCASame ? '' : clientRootCA,
-      rootAndClientRootCASame: rootAndClientRootCASame
+      clientRootCA: isRootAndClientCASame ? '' : clientRootCA,
+      rootAndClientRootCASame: isRootAndClientCASame,
+      ...(isK8s
+        ? { enableTLS: isNodeToNodeEnabled || isClientToNodeEnabled, k8sEncryptionType }
+        : {})
     },
     advancedConfig: {
       useSystemd: userIntent.useSystemd,
@@ -343,7 +379,9 @@ export const getFormData = (
 export const getUserIntent = (
   { formData }: { formData: UniverseFormData },
   clusterType: ClusterType = ClusterType.PRIMARY,
-  featureFlags: Record<string, any>
+  featureFlags: Record<string, any>,
+  // Defaults to edit: an edit must send the universe's TLS settings unchanged.
+  isCreateMode = false
 ) => {
   const enableRRGflags = featureFlags.test.enableRRGflags || featureFlags.released.enableRRGflags;
   const {
@@ -373,9 +411,15 @@ export const getUserIntent = (
     deviceInfo: instanceConfig.deviceInfo,
     assignPublicIP: instanceConfig.assignPublicIP,
     enableNodeToNodeEncrypt: instanceConfig.enableNodeToNodeEncrypt,
-    enableClientToNodeEncrypt: instanceConfig.rootAndClientRootCASame
-      ? instanceConfig.enableNodeToNodeEncrypt
-      : instanceConfig.enableClientToNodeEncrypt,
+    // On a new universe, VMs hide the client-to-node toggle when the CAs are the same; the
+    // node-to-node toggle then controls both. The K8s encryption field sets both values itself.
+    // Edit and Add Read Replica never derive TLS: they send the loaded value (PLAT-24292).
+    enableClientToNodeEncrypt:
+      isCreateMode &&
+      cloudConfig.provider?.code !== CloudType.kubernetes &&
+      instanceConfig.rootAndClientRootCASame
+        ? instanceConfig.enableNodeToNodeEncrypt
+        : instanceConfig.enableClientToNodeEncrypt,
     enableYSQL: instanceConfig.enableYSQL,
     enableYSQLAuth: instanceConfig.enableYSQLAuth,
     enableYCQL: instanceConfig.enableYCQL,
@@ -434,7 +478,8 @@ export const getUserIntent = (
   if (!_.isEmpty(advancedConfig.awsArnString)) intent.awsArnString = advancedConfig.awsArnString;
   if (!_.isEmpty(instanceTags)) intent.instanceTags = transformTagsArrayToObject(instanceTags);
   // Helm: userIntent.azOverrides (YAML strings per AZ)
-  if (!_.isEmpty(azOverrides)) (intent as unknown as Record<string, unknown>).azOverrides = azOverrides;
+  if (!_.isEmpty(azOverrides))
+    (intent as unknown as Record<string, unknown>).azOverrides = azOverrides;
   // K8s: userIntent.userIntentOverrides.azOverrides
   if (!_.isEmpty(k8sAzOverrides)) intent.userIntentOverrides = { azOverrides: k8sAzOverrides };
   if (!_.isEmpty(proxyConfig)) intent.proxyConfig = proxyConfig;

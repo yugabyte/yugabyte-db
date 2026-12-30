@@ -459,6 +459,13 @@ string PartitionSchema::EncodeMultiColumnHashValue(uint16_t hash_value) {
   return std::string(value_bytes, kPartitionKeySize);
 }
 
+Result<std::string> PartitionSchema::PartitionKeyFromYbctid(const Schema& schema, Slice ybctid) {
+  if (schema.num_hash_key_columns() == 0) {
+    return ybctid.ToBuffer();
+  }
+  return EncodeMultiColumnHashValue(VERIFY_RESULT(DocKey::DecodeHash(ybctid)));
+}
+
 uint16_t PartitionSchema::DecodeMultiColumnHashValue(Slice partition_key) {
   DCHECK_GE(partition_key.size(), kPartitionKeySize);
   return BigEndian::Load16(partition_key.data());

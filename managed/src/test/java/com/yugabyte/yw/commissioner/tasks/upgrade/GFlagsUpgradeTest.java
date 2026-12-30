@@ -19,8 +19,10 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -42,6 +44,7 @@ import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.subtasks.SetFlagInMemory;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
@@ -50,6 +53,7 @@ import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
+import com.yugabyte.yw.common.gflags.GFlagsUtilTest;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.GFlagsUpgradeParams;
@@ -63,6 +67,8 @@ import com.yugabyte.yw.models.XClusterConfig;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.models.helpers.exporters.query.QueryLogConfig;
+import com.yugabyte.yw.models.helpers.exporters.query.YSQLQueryLogConfig;
 import com.yugabyte.yw.nodeagent.ServerControlInput;
 import com.yugabyte.yw.nodeagent.ServerControlOutput;
 import com.yugabyte.yw.nodeagent.ServerControlType;
@@ -77,6 +83,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
 import junitparams.naming.TestCaseName;
@@ -114,13 +121,14 @@ public class GFlagsUpgradeTest extends UpgradeTaskTest {
       when(mockYBClient.getClientWithConfig(any())).thenReturn(mockClient);
       when(mockClient.setFlag(any(), anyString(), anyString(), anyBoolean())).thenReturn(true);
       setCheckNodesAreSafeToTakeDown(mockClient);
-      when(mockGFlagsAuditHandler.constructGFlagAuditPayload(any()))
+      when(mockGFlagsAuditHandler.constructGFlagAuditPayload(
+              any(GFlagsUpgradeParams.class), anyMap()))
           .thenReturn(new ObjectMapper().createObjectNode());
       // CheckNodeDataDirDiskSpace precheck runs df; return sufficient KB so it passes.
       // CheckNodeCommandExecution runs echo "command-execution-test"; return that output.
       org.mockito.stubbing.Answer<ShellResponse> runCommandAnswer =
           inv -> {
-            List<String> cmd = inv.getArgument(2);
+            List<String> cmd = inv.getArgument(1);
             if (cmd != null && cmd.toString().contains("df")) {
               return ShellResponse.create(0, "104004792");
             }
@@ -132,9 +140,10 @@ public class GFlagsUpgradeTest extends UpgradeTaskTest {
             }
             return ShellResponse.create(0, "Command output: Linux x86_64");
           };
-      when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any()))
+      when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
           .thenAnswer(runCommandAnswer);
-      when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any(), anyBoolean()))
+      when(mockNodeUniverseManager.runCommand(
+              any(NodeUniverseContext.class), anyList(), anyBoolean()))
           .thenAnswer(runCommandAnswer);
     } catch (Exception e) {
       throw new RuntimeException(e);
@@ -468,6 +477,54 @@ public class GFlagsUpgradeTest extends UpgradeTaskTest {
         .applyToTservers()
         .addTasks(TaskType.UpdateAndPersistGFlags)
         .verifyTasks(taskInfo.getSubTasks());
+  }
+
+  // Tservers get the key from the master leader, so a tserver-only change needs no KMS.
+  @Test
+  public void testRollingTserverOnlyGFlagsSkipsKmsCheckAndKeyPush() {
+    assertTserverOnlyGFlagsSkipsKms(UpgradeOption.ROLLING_UPGRADE);
+  }
+
+  @Test
+  public void testNonRollingTserverOnlyGFlagsSkipsKmsCheckAndKeyPush() {
+    assertTserverOnlyGFlagsSkipsKms(UpgradeOption.NON_ROLLING_UPGRADE);
+  }
+
+  private void assertTserverOnlyGFlagsSkipsKms(UpgradeOption option) {
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    GFlagsUpgradeParams taskParams = new GFlagsUpgradeParams();
+    taskParams.tserverGFlags = ImmutableMap.of("tserver-flag", "t1");
+    taskParams.upgradeOption = option;
+    TaskInfo taskInfo = submitTask(taskParams);
+    String failed =
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskState() == Failure)
+            .map(t -> t.getTaskType() + ": " + t.getErrorMessage())
+            .collect(Collectors.joining("; "));
+    assertEquals(failed, Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(
+                t ->
+                    t.getTaskType() == TaskType.CheckUniverseKeyInKms
+                        || t.getTaskType() == TaskType.SetActiveUniverseKeys));
+  }
+
+  // The non-rolling flow pushes the key once, after the master pass.
+  @Test
+  public void testNonRollingPushesKeyOnlyAfterMasterPass() {
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), true /* kmsWorks */);
+    GFlagsUpgradeParams taskParams = new GFlagsUpgradeParams();
+    taskParams.masterGFlags = ImmutableMap.of("master-flag", "m1");
+    taskParams.tserverGFlags = ImmutableMap.of("tserver-flag", "t1");
+    taskParams.upgradeOption = UpgradeOption.NON_ROLLING_UPGRADE;
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertEquals(
+        1,
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.SetActiveUniverseKeys)
+            .count());
   }
 
   @Test
@@ -1407,9 +1464,74 @@ public class GFlagsUpgradeTest extends UpgradeTaskTest {
             eq(GFlagsUtil.YSQL_PG_CONF_CSV),
             eq("log_statement=DDL,yb_enable_cbo=on"),
             anyBoolean());
-    // Masters have no user ysql_pg_conf_csv, so it is not set on them at all.
-    verify(mockClient, times(numTservers))
+    // Masters have no user ysql_pg_conf_csv, so they get only the new install entries, as in
+    // their gflags file.
+    int numMasters = defaultUniverse.getMasters().size();
+    verify(mockClient, times(numMasters))
+        .setFlag(any(), eq(GFlagsUtil.YSQL_PG_CONF_CSV), eq("yb_enable_cbo=on"), anyBoolean());
+    verify(mockClient, times(numTservers + numMasters))
         .setFlag(any(), eq(GFlagsUtil.YSQL_PG_CONF_CSV), anyString(), anyBoolean());
+  }
+
+  @Test
+  public void testGFlagsUpgradeNonRestartTelemetryPgConfWinsOverUserPgConf() throws Exception {
+    verifyNonRestartTelemetryPgConfWinsOverUserPgConf("log_statement=DDL");
+  }
+
+  @Test
+  public void testGFlagsUpgradeNonRestartTelemetryPgConfWinsOverUserPgConfCaseVariant()
+      throws Exception {
+    verifyNonRestartTelemetryPgConfWinsOverUserPgConf("Log_Statement=all");
+  }
+
+  private void verifyNonRestartTelemetryPgConfWinsOverUserPgConf(String userPgConfCsv)
+      throws Exception {
+    Map<String, String> userTserverGFlags =
+        ImmutableMap.of(GFlagsUtil.YSQL_PG_CONF_CSV, userPgConfCsv);
+    YSQLQueryLogConfig ysqlQueryLogConfig = new YSQLQueryLogConfig();
+    ysqlQueryLogConfig.setEnabled(true);
+    ysqlQueryLogConfig.setLogStatement(YSQLQueryLogConfig.YSQLLogStatement.MOD);
+    QueryLogConfig queryLogConfig = new QueryLogConfig();
+    queryLogConfig.setYsqlQueryLogConfig(ysqlQueryLogConfig);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            universe -> {
+              UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
+              userIntent.specificGFlags =
+                  SpecificGFlags.construct(ImmutableMap.of(), userTserverGFlags);
+              userIntent.queryLogConfig = queryLogConfig;
+              SpecificGFlags.PerProcessFlags newInstallGFlags =
+                  new SpecificGFlags.PerProcessFlags();
+              newInstallGFlags.value.put(
+                  TSERVER, ImmutableMap.of(GFlagsUtil.YSQL_PG_CONF_CSV, "yb_enable_cbo=on"));
+              universe.setNewInstallGFlags(newInstallGFlags);
+            });
+    expectedUniverseVersion++;
+
+    GFlagsUpgradeParams taskParams = new GFlagsUpgradeParams();
+    taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+    Map<String, String> tserverGFlags = new HashMap<>(userTserverGFlags);
+    tserverGFlags.put("enable_automatic_tablet_splitting", "false");
+    taskParams.getPrimaryCluster().userIntent.specificGFlags =
+        SpecificGFlags.construct(
+            ImmutableMap.of("enable_automatic_tablet_splitting", "false"), tserverGFlags);
+    taskParams.upgradeOption = UpgradeOption.NON_RESTART_UPGRADE;
+
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(Success, taskInfo.getTaskState());
+
+    // Same order as the server's gflags file: the user entries, with the query log value
+    // replacing the user one in place, then the new install entry, then the other query log keys.
+    int numTservers = defaultUniverse.getTServers().size();
+    verify(mockClient, times(numTservers))
+        .setFlag(
+            any(),
+            eq(GFlagsUtil.YSQL_PG_CONF_CSV),
+            eq(GFlagsUtilTest.USER_DDL_CBO_AND_QUERY_LOG_MOD_PG_CONF_CSV),
+            anyBoolean());
+    verify(mockClient, never())
+        .setFlag(any(), eq(GFlagsUtil.YSQL_PG_CONF_CSV), contains(userPgConfCsv), anyBoolean());
   }
 
   @Test
@@ -1687,5 +1809,20 @@ public class GFlagsUpgradeTest extends UpgradeTaskTest {
                     .equals(process.toString()))
         .findFirst()
         .get();
+  }
+
+  // A non-restart upgrade stops no master, so a KMS failure must not block it.
+  @Test
+  public void testGFlagsNonRestartSkipsKmsCheck() {
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    GFlagsUpgradeParams taskParams = new GFlagsUpgradeParams();
+    taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+    taskParams.getPrimaryCluster().userIntent.specificGFlags =
+        SpecificGFlags.construct(
+            ImmutableMap.of("master-flag", "m1111"), ImmutableMap.of("tserver-flag", "t1111"));
+    taskParams.upgradeOption = UpgradeOption.NON_RESTART_UPGRADE;
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    assertNoKmsCheck(taskInfo);
   }
 }

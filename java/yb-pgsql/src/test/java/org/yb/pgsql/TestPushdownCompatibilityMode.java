@@ -209,6 +209,8 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
     CheckExprs(prefix, expressions, "0");
     CheckExprs(prefix, expressions, "11");
     CheckExprs(prefix, expressions, "15");
+    // PG19 as the source of the next major upgrade.
+    CheckExprs(prefix, expressions, "19");
   }
 
   /* CheckFailure

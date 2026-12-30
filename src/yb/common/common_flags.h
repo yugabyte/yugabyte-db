@@ -25,6 +25,7 @@ static constexpr uint32_t kDumpTabletDataMaxReadTimeWaitMsDefault = 5000;
 
 DECLARE_int32(yb_num_shards_per_tserver);
 DECLARE_int32(ysql_num_shards_per_tserver);
+DECLARE_bool(ysql_use_packed_row_v2);
 DECLARE_bool(enable_ysql);
 DECLARE_bool(ysql_disable_index_backfill);
 DECLARE_bool(log_ysql_catalog_versions);
@@ -37,6 +38,7 @@ DECLARE_bool(TEST_check_catalog_version_overflow);
 DECLARE_int32(ysql_clone_pg_schema_rpc_timeout_ms);
 DECLARE_int32(master_ts_rpc_timeout_ms);
 DECLARE_bool(enable_object_locking_for_table_locks);
+DECLARE_bool(ysql_enable_concurrent_ddl);
 DECLARE_bool(ysql_yb_enable_invalidation_messages);
 DECLARE_bool(enable_qos);
 DECLARE_bool(is_yb_managed);

@@ -106,8 +106,7 @@ public class ReleaseReconciler implements ResourceEventHandler<Release>, Runnabl
         return;
       }
       try (Transaction transaction = DB.beginTransaction()) {
-        releaseMetadata.setFinalizers(Collections.singletonList(OperatorUtils.YB_FINALIZER));
-        resourceClient.inNamespace(namespace).withName(releaseMetadata.getName()).patch(release);
+        addFinalizer(release);
         ybRelease = com.yugabyte.yw.models.Release.create(version, "LTS");
         List<ReleaseArtifact> artifacts = createReleaseArtifacts(release, localInstanceUuid);
         for (ReleaseArtifact artifact : artifacts) {
@@ -125,8 +124,7 @@ public class ReleaseReconciler implements ResourceEventHandler<Release>, Runnabl
     } else {
       Pair<String, ReleaseMetadata> releasePair = crToReleaseMetadata(release);
       try {
-        releaseMetadata.setFinalizers(Collections.singletonList(OperatorUtils.YB_FINALIZER));
-        resourceClient.inNamespace(namespace).withName(releaseMetadata.getName()).patch(release);
+        addFinalizer(release);
         releaseManager.addReleaseWithMetadata(releasePair.getFirst(), releasePair.getSecond());
         gFlagsValidation.addDBMetadataFiles(releasePair.getFirst());
         releaseManager.updateCurrentReleases();
@@ -252,6 +250,14 @@ public class ReleaseReconciler implements ResourceEventHandler<Release>, Runnabl
   public void run() {
     informer.addEventHandler(HaAwareResourceEventHandler.wrap(operatorUtils, this));
     informer.run();
+  }
+
+  // Use the CR's namespace, not the operator's: the operator namespace is empty when it watches
+  // all namespaces, and a withName() patch doesn't fall back to the item's namespace.
+  private void addFinalizer(Release release) {
+    ObjectMeta metadata = release.getMetadata();
+    metadata.setFinalizers(Collections.singletonList(OperatorUtils.YB_FINALIZER));
+    resourceClient.inNamespace(metadata.getNamespace()).withName(metadata.getName()).patch(release);
   }
 
   private void updateStatus(Release release, String status, Boolean success) {

@@ -188,6 +188,16 @@ public class GCPUtil implements CloudUtil {
     return gcsData != null && gcsData.useCrossCloudFederation;
   }
 
+  /**
+   * A federation config with no audience yet, as at config create or edit. YBA cannot check its
+   * bucket: getStorageService would fall back to YBA's own credentials, the wrong identity.
+   */
+  public static boolean isUnresolvedFederationConfig(CustomerConfigStorageGCSData gcsData) {
+    return gcsData.useGcpIam
+        && isCrossCloudFederationConfig(gcsData)
+        && StringUtils.isBlank(gcsData.crossCloudFederationAudience);
+  }
+
   public static Storage getStorageService(CustomerConfigStorageGCSData gcsData) throws IOException {
     if (gcsData.useGcpIam) {
       if (isCrossCloudFederationConfig(gcsData)
@@ -236,6 +246,21 @@ public class GCPUtil implements CloudUtil {
     // plain
     // substitution matches node-agent's gonja rendering of the same file byte for byte.
     return template.replace("{{ audience }}", audience);
+  }
+
+  /**
+   * Whether Google's application default credentials, which {@link #getStorageService()} uses for a
+   * GCP IAM config, resolve on this host. On a YBA that is not on GCP they usually do not.
+   */
+  public boolean hostHasGcpCredentials() {
+    try {
+      GoogleCredentials.getApplicationDefault();
+      return true;
+    } catch (Exception e) {
+      log.info(
+          "Google application default credentials do not resolve on this host: {}", e.getMessage());
+      return false;
+    }
   }
 
   public static Storage getStorageService() {
@@ -317,11 +342,8 @@ public class GCPUtil implements CloudUtil {
     boolean isGcsIam =
         configData instanceof CustomerConfigStorageGCSData
             && ((CustomerConfigStorageGCSData) configData).useGcpIam;
-    if (isGcsIam
-        && StringUtils.isBlank(
-            ((CustomerConfigStorageGCSData) configData).crossCloudFederationAudience)) {
-      // useGcpIam config with no resolvable federation audience (config-level validation, or
-      // same-cloud GKE): YBA cannot list the bucket. Skip; the node/YBC does the real check.
+    if (isGcsIam && isUnresolvedFederationConfig((CustomerConfigStorageGCSData) configData)) {
+      // YBC checks the bucket on the node.
       return true;
     }
     if (MapUtils.isEmpty(regionLocationsMap)) {
@@ -376,11 +398,8 @@ public class GCPUtil implements CloudUtil {
     boolean isGcsIam =
         configData instanceof CustomerConfigStorageGCSData
             && ((CustomerConfigStorageGCSData) configData).useGcpIam;
-    if (isGcsIam
-        && StringUtils.isBlank(
-            ((CustomerConfigStorageGCSData) configData).crossCloudFederationAudience)) {
-      // useGcpIam with no resolvable audience: YBA can't list the bucket; node-side YBC validation
-      // covers it. Skip.
+    if (isGcsIam && isUnresolvedFederationConfig((CustomerConfigStorageGCSData) configData)) {
+      // YBC checks the bucket on the node.
       return;
     }
     Map<String, ResponseCloudStoreSpec.BucketLocation> regionPrefixesMap =
@@ -585,11 +604,8 @@ public class GCPUtil implements CloudUtil {
     boolean isGcsIam =
         configData instanceof CustomerConfigStorageGCSData
             && ((CustomerConfigStorageGCSData) configData).useGcpIam;
-    if (isGcsIam
-        && StringUtils.isBlank(
-            ((CustomerConfigStorageGCSData) configData).crossCloudFederationAudience)) {
-      // useGcpIam with no resolvable audience: YBA can't reach the bucket. Federation backups are
-      // always YBC, so report present and let the node-side YBC path do the authoritative check.
+    if (isGcsIam && isUnresolvedFederationConfig((CustomerConfigStorageGCSData) configData)) {
+      // Federation backups are always YBC, so report present and let YBC on the node check.
       return true;
     }
     try {

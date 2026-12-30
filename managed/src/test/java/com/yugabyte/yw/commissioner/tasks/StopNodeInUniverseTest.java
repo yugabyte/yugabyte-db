@@ -18,6 +18,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -31,6 +32,7 @@ import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.NodeManager;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
@@ -137,7 +139,8 @@ public class StopNodeInUniverseTest extends CommissionerBaseTest {
     lenient()
         .when(
             mockNodeUniverseManager.runCommand(
-                any(), any(), eq(Arrays.asList("echo", "command-execution-test")), any()))
+                any(NodeUniverseContext.class),
+                eq(Arrays.asList("echo", "command-execution-test"))))
         .thenReturn(ShellResponse.create(0, "Command output:\ncommand-execution-test"));
     try {
       doNothing().when(mockClient).waitForMasterLeader(anyLong());
@@ -898,5 +901,20 @@ public class StopNodeInUniverseTest extends CommissionerBaseTest {
         universe.getUniverseUUID(),
         TaskType.StopNodeInUniverse,
         taskParams);
+  }
+
+  // Stopping a master node starts a replacement master, which gets the universe key from YBA.
+  @Test
+  public void testStopMasterNodeFailsKmsCheckBeforeStop() {
+    mockListMastersForChangeConfig();
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    NodeTaskParams taskParams =
+        UniverseControllerRequestBinder.deepCopy(
+            defaultUniverse.getUniverseDetails(), NodeTaskParams.class);
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+    verify(mockNodeManager, never()).nodeCommand(eq(NodeManager.NodeCommandType.Control), any());
   }
 }

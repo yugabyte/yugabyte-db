@@ -33,6 +33,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Stream;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
@@ -124,7 +125,8 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
     APPLICATION_NAME,   // Overriden by JDBC driver
     EXTRA_FLOAT_DIGITS, // Overriden by JDBC driver
     YB_CACHE_MAPPING,   // YB stores (maps) certain parameters differently
-    INVALID_STARTUP     // Skip while testing startup parameters
+    INVALID_STARTUP,    // Skip while testing startup parameters
+    NO_RESET            // Parameters flagged GUC_NO_RESET, which RESET rejects outright
   }
 
   private final SessionParameter[] SessionParameters = {
@@ -152,7 +154,7 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
     new SessionParameter("transaction_isolation", "read committed",
       "read committed", "serializable",
       new ExceptionType[] { ExceptionType.YB_CACHE_MAPPING, ExceptionType.TRANSACTION_SKIP,
-        ExceptionType.SET_UNIQUE, ExceptionType.INVALID_STARTUP }),
+        ExceptionType.SET_UNIQUE, ExceptionType.INVALID_STARTUP, ExceptionType.NO_RESET }),
     new SessionParameter("geqo", "on", "off",
       new ExceptionType[] {}),
     new SessionParameter("statement_timeout", "0", "999",
@@ -166,7 +168,9 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
       new ExceptionType[] { ExceptionType.EXTRA_FLOAT_DIGITS, ExceptionType.INVALID_STARTUP }),
     new SessionParameter("default_statistics_target", "100", "200",
       new ExceptionType[] {}),
-    new SessionParameter("standard_conforming_strings", "on", "off",
+    // A plain GUC_REPORT variable, in place of standard_conforming_strings, which PG19 only
+    // allows to be on.
+    new SessionParameter("scram_iterations", "4096", "1024",
       new ExceptionType[] {}),
     new SessionParameter("check_function_bodies", "on", "off",
       new ExceptionType[] {}),
@@ -175,7 +179,9 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
     new SessionParameter("default_transaction_deferrable", "off", "on",
       new ExceptionType[] {}),
     new SessionParameter("transaction_read_only", "off", "off", "on",
-      new ExceptionType[] { ExceptionType.TRANSACTION_ONLY }),
+      new ExceptionType[] { ExceptionType.TRANSACTION_ONLY, ExceptionType.NO_RESET }),
+    new SessionParameter("default_tablespace", "", "pg_default",
+      new ExceptionType[] {}),
 
     // Sticky GUC variables make the primary connection sticky, test at the end.
 
@@ -185,8 +191,6 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
     new SessionParameter("role", "none", "test2",
       new ExceptionType[] { ExceptionType.AUTH_PARAM, ExceptionType.INVALID_STARTUP,
         ExceptionType.STICKY_PARAM }),
-    new SessionParameter("default_tablespace", "", "pg_default",
-      new ExceptionType[] { ExceptionType.STICKY_PARAM }),
     new SessionParameter("temp_tablespaces", "", "pg_default",
       new ExceptionType[] { ExceptionType.STICKY_PARAM }),
   };
@@ -416,6 +420,21 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
   private void checkResetStatements(Statement stmt, SessionParameter sp) {
     final String expectedValue = sp.defaultValue;
     final String parameterName = sp.parameterName;
+
+    if (sp.exceptionSet.contains(ExceptionType.NO_RESET)) {
+      // RESET must be rejected and leave the value alone.
+      final String valueBefore = fetchParameterValue(stmt, sp);
+      try {
+        stmt.execute(String.format("RESET %s", parameterName));
+        fail(String.format("RESET of %s unexpectedly succeeded", parameterName));
+      } catch (Exception e) {
+        assertTrue(String.format("unexpected error for RESET of %s: %s", parameterName,
+            e.getMessage()), e.getMessage().contains("cannot be reset"));
+      }
+      assertEquals(String.format("RESET of %s changed its value", parameterName),
+          valueBefore, fetchParameterValue(stmt, sp));
+      return;
+    }
 
     modifyParameterValue(stmt, sp, QueryType.RESET);
     final String fetchedValue = fetchParameterValue(stmt, sp);
@@ -698,6 +717,15 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
   }
 
   @Test
+  public void testStartupParameterReportedOnce() throws Exception {
+    // A GUC_REPORT variable set in the StartupMessage is reported exactly once during startup.
+    final String appName = "startup_report_check";
+    try (WireConn conn = rawConnBuilder().startupParam("application_name", appName).connect()) {
+      assertEquals(Arrays.asList(appName), conn.startupParameterValues("application_name"));
+    }
+  }
+
+  @Test
   public void testStartupParameterPrecedence() throws Exception {
     // Test the precedence between guc setting specified through "options" key and one specified
     // directly in the startup packet. pgJDBC driver only allows us to use the former method.
@@ -749,6 +777,169 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
       assertTrue(String.format("expected value %s for %s, but fetched %s instead", expectedValue,
                      parameterName, fetchedValue),
           expectedValue.equals(fetchedValue));
+    }
+  }
+
+  // A placeholder GUC keeps, on each backend, the spelling that created it there. Conn mgr replays
+  // names unquoted, so "g3.Tenant" is created as g3.tenant on a second backend, which then reports
+  // the client's SET under that spelling. Conn mgr must match the two spellings as one variable,
+  // as PG does, or it replays the old value kept under the first spelling over the new one.
+  @Test
+  public void testMixedCaseCustomGucName() throws Exception {
+    SessionParameter sp = new SessionParameter("g3.Tenant", "", "b", new ExceptionType[] {});
+    String actualValue;
+    ResultSet rs;
+
+    try (Connection conn = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect();
+        Connection newConn1 = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect();
+        Connection newConn2 = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect();
+        Connection newConn3 = isTestRunningInWarmupRandomMode() ?
+            getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect() :
+            null;
+        Statement stmt = conn.createStatement();
+        Statement newStmt1 = newConn1.createStatement();
+        Statement newStmt2 = newConn2.createStatement();
+        Statement newStmt3 = isTestRunningInWarmupRandomMode() ?
+            newConn3.createStatement() :
+            null;) {
+
+      // Latch onto every physical connection in the pool.
+      newStmt1.execute("BEGIN");
+      newStmt1.execute("SELECT 1");
+      newStmt2.execute("BEGIN");
+      newStmt2.execute("SELECT 1");
+      if (isTestRunningInWarmupRandomMode()) {
+        newStmt3.execute("BEGIN");
+        newStmt3.execute("SELECT 1");
+      }
+
+      // Detach newStmt1, so that the test's connection creates the placeholder as g3.Tenant on
+      // the first physical connection.
+      newStmt1.execute("COMMIT");
+      stmt.execute("SET \"g3.Tenant\" = 'a'");
+      rs = stmt.executeQuery("SELECT pg_backend_pid()");
+      assertTrue("backend pid should be non-null", rs.next());
+      int backendPID = rs.getInt(1);
+
+      // Lock the first physical connection, and unlock the second one. Replaying 'a' there creates
+      // the placeholder as g3.tenant, so the SET of 'b' is reported under that spelling.
+      newStmt1.execute("BEGIN");
+      newStmt1.execute("SELECT 1");
+      newStmt2.execute("COMMIT");
+      stmt.execute("SET \"g3.Tenant\" = 'b'");
+
+      // Read the value first: only this reattach replays the stale 'a' alone. Once it has, the
+      // backend no longer matches g3.tenant = 'b', so later deploys replay both values.
+      actualValue = fetchParameterValue(stmt, sp);
+      assertEquals("value on the second physical connection", sp.expectedValue, actualValue);
+      rs = stmt.executeQuery("SELECT pg_backend_pid()");
+      assertTrue("backend pid should be non-null", rs.next());
+      assertFalse("primary connection should have attached onto the second physical connection",
+          backendPID == rs.getInt(1));
+
+      // Lock the second physical connection, and unlock the first one.
+      newStmt2.execute("BEGIN");
+      newStmt2.execute("SELECT 1");
+      newStmt1.execute("COMMIT");
+      actualValue = fetchParameterValue(stmt, sp);
+      assertEquals("value on the first physical connection", sp.expectedValue, actualValue);
+      rs = stmt.executeQuery("SELECT pg_backend_pid()");
+      assertTrue("backend pid should be non-null", rs.next());
+      assertEquals("primary connection should have attached onto the first physical connection",
+          backendPID, rs.getInt(1));
+
+      newStmt2.execute("COMMIT");
+      if (isTestRunningInWarmupRandomMode())
+        newStmt3.execute("COMMIT");
+    }
+  }
+
+  // When an extension's library loads, its GUC replaces a placeholder of the same name, and PG
+  // then reports the value under the extension's spelling. Conn mgr must match that spelling to
+  // the placeholder's, or a RESET removes only the extension's spelling, and the next physical
+  // connection is replayed the old value kept under the placeholder's spelling.
+  @Test
+  public void testMixedCaseExtensionGucName() throws Exception {
+    SessionParameter sp = new SessionParameter("pg_trgm.similarity_threshold", "0.3", "0.5",
+        new ExceptionType[] {});
+    String actualValue;
+    ResultSet rs;
+
+    try (Connection conn = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect();
+        Connection newConn1 = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect();
+        Connection newConn2 = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect();
+        Connection newConn3 = isTestRunningInWarmupRandomMode() ?
+            getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect() :
+            null;
+        Statement stmt = conn.createStatement();
+        Statement newStmt1 = newConn1.createStatement();
+        Statement newStmt2 = newConn2.createStatement();
+        Statement newStmt3 = isTestRunningInWarmupRandomMode() ?
+            newConn3.createStatement() :
+            null;) {
+
+      // Latch onto every physical connection in the pool.
+      newStmt1.execute("BEGIN");
+      newStmt1.execute("SELECT 1");
+      newStmt2.execute("BEGIN");
+      newStmt2.execute("SELECT 1");
+      if (isTestRunningInWarmupRandomMode()) {
+        newStmt3.execute("BEGIN");
+        newStmt3.execute("SELECT 1");
+      }
+
+      // Detach newStmt2, so that pg_trgm's library is loaded only on the second physical
+      // connection.
+      newStmt2.execute("COMMIT");
+      stmt.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm");
+      stmt.execute("SELECT similarity('a', 'b')");
+      newStmt2.execute("BEGIN");
+      newStmt2.execute("SELECT 1");
+
+      // Detach newStmt1. The library isn't loaded on the first physical connection, so the SET
+      // creates a placeholder spelled Pg_Trgm.Similarity_Threshold. Calling similarity() then loads
+      // the library, which reports the value as pg_trgm.similarity_threshold.
+      newStmt1.execute("COMMIT");
+      stmt.execute("SET \"Pg_Trgm.Similarity_Threshold\" = '0.5'");
+      stmt.execute("SELECT similarity('a', 'b')");
+      actualValue = fetchParameterValue(stmt, sp);
+      assertEquals("value after the library loads", sp.expectedValue, actualValue);
+      stmt.execute("RESET pg_trgm.similarity_threshold");
+      rs = stmt.executeQuery("SELECT pg_backend_pid()");
+      assertTrue("backend pid should be non-null", rs.next());
+      int backendPID = rs.getInt(1);
+
+      // Lock the first physical connection, and unlock the second one.
+      newStmt1.execute("BEGIN");
+      newStmt1.execute("SELECT 1");
+      newStmt2.execute("COMMIT");
+      actualValue = fetchParameterValue(stmt, sp);
+      assertEquals("value on the second physical connection after the RESET", sp.defaultValue,
+          actualValue);
+      rs = stmt.executeQuery("SELECT pg_backend_pid()");
+      assertTrue("backend pid should be non-null", rs.next());
+      assertFalse("primary connection should have attached onto the second physical connection",
+          backendPID == rs.getInt(1));
+
+      newStmt1.execute("COMMIT");
+      if (isTestRunningInWarmupRandomMode())
+        newStmt3.execute("COMMIT");
     }
   }
 
@@ -1163,7 +1354,7 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
         stmt.execute(setSeed);
         assertEquals(first, fetchRandomValues(stmt, 5));
 
-        stmt.execute("RESET seed");
+        // PG16+ rejects RESET seed (GUC_NO_RESET); DISCARD ALL still runs.
         stmt.execute("DISCARD ALL");
         assertConnectionStickyState(stmt, true);
       }
@@ -1200,14 +1391,407 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
     }
   }
 
+  // The client sets default_table_access_method by SET or in the startup packet, then another
+  // session drops the access method. The client doesn't hold the only backend, so a second client
+  // takes it. The client's next query replays the value on that backend, and only CREATE TABLE
+  // fails, as in Postgres.
   @Test
-  public void testTableAccessMethodMakesConnectionSticky() throws Exception {
+  public void testTableAccessMethodReplaysAfterDrop() throws Exception {
     restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
-    checkStickyAfterObjectChange("default_table_access_method", "cm_am_set",
-        false /* startupPacket */,
-        "CREATE ACCESS METHOD cm_am_set TYPE TABLE HANDLER heap_tableam_handler",
-        "DROP ACCESS METHOD cm_am_set",
-        "DROP ACCESS METHOD IF EXISTS cm_am_set");
+    try (Connection pg = connectToPostgres();
+         Statement pgStmt = pg.createStatement()) {
+      for (boolean startupPacket : new boolean[] {false, true}) {
+        String am = "cm_am_" + (startupPacket ? "startup" : "set");
+        pgStmt.execute("CREATE ACCESS METHOD " + am + " TYPE TABLE HANDLER heap_tableam_handler");
+        try {
+          ConnectionBuilder builder = getConnectionBuilder()
+              .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR);
+          if (startupPacket) {
+            builder = builder.withOptions("-c default_table_access_method=" + am);
+          }
+          try (Connection conn = builder.connect();
+               Statement stmt = conn.createStatement()) {
+            if (!startupPacket) {
+              stmt.execute("SET default_table_access_method = '" + am + "'");
+            }
+            pgStmt.execute("DROP ACCESS METHOD " + am);
+
+            startQueuedClient().assertServed();
+            assertSettingValues(stmt, new String[] {"default_table_access_method", am});
+            try {
+              stmt.execute("CREATE TABLE cm_am_tbl (a int)");
+              fail("CREATE TABLE should have failed");
+            } catch (Exception e) {
+              assertTrue(e.getMessage(),
+                  e.getMessage().contains("access method \"" + am + "\" does not exist"));
+            }
+          }
+        } finally {
+          pgStmt.execute("DROP ACCESS METHOD IF EXISTS " + am);
+        }
+      }
+    }
+  }
+
+  // The client sets default_tablespace by SET or in the startup packet, then another session
+  // drops the tablespace. A second client takes the only backend, then the client's next query
+  // replays the value on it. As in Postgres, CREATE TABLE then uses the database's tablespace.
+  @Test
+  public void testDefaultTablespaceReplaysAfterDrop() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+    try (Connection pg = connectToPostgres();
+         Statement pgStmt = pg.createStatement()) {
+      for (boolean startupPacket : new boolean[] {false, true}) {
+        String ts = "cm_ts_" + (startupPacket ? "startup" : "set");
+        String table = ts + "_tbl";
+        pgStmt.execute("CREATE TABLESPACE " + ts + " LOCATION '/invalid'");
+        try {
+          ConnectionBuilder builder = getConnectionBuilder()
+              .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR);
+          if (startupPacket) {
+            builder = builder.withOptions("-c default_tablespace=" + ts);
+          }
+          try (Connection conn = builder.connect();
+               Statement stmt = conn.createStatement()) {
+            if (!startupPacket) {
+              stmt.execute("SET default_tablespace = '" + ts + "'");
+            }
+            pgStmt.execute("DROP TABLESPACE " + ts);
+
+            startQueuedClient().assertServed();
+            assertSettingValues(stmt, new String[] {"default_tablespace", ts});
+            stmt.execute("CREATE TABLE " + table + " (a int)");
+            ResultSet rs = stmt.executeQuery(
+                "SELECT reltablespace FROM pg_class WHERE relname = '" + table + "'");
+            assertTrue(rs.next());
+            assertEquals(0L, rs.getLong(1));
+          }
+        } finally {
+          pgStmt.execute("DROP TABLE IF EXISTS " + table);
+          pgStmt.execute("DROP TABLESPACE IF EXISTS " + ts);
+        }
+      }
+    }
+  }
+
+  // The client sets yb_read_time and another setting, so its next deploy carries more than one
+  // value. A second client takes the only backend, then the client's next query replays both on
+  // it, and both must come back. yb_read_time's check hook, which rejects a transaction block, is
+  // skipped on replay, so this doesn't show that the replay runs outside one.
+  @Test
+  public void testReadTimeReplaysWithOtherSettings() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+    try (Connection conn = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+             .connect();
+         Statement stmt = conn.createStatement()) {
+      ResultSet rs = stmt.executeQuery(
+          "SELECT (extract(epoch from now()) * 1000000)::bigint::text");
+      assertTrue(rs.next());
+      String readTime = rs.getString(1);
+      stmt.execute("SET TimeZone = 'Asia/Kolkata'");
+      stmt.execute("SET yb_read_time = '" + readTime + "'");
+
+      startQueuedClient().assertServed();
+      assertSettingValues(stmt,
+          new String[] {"TimeZone", "Asia/Kolkata"},
+          new String[] {"yb_read_time", readTime});
+    }
+  }
+
+  // Client B sets temp_buffers. Client A then writes to a temp table on the only backend and rolls
+  // back, so the backend keeps its local buffers but A isn't sticky. B's next query replays
+  // temp_buffers on that backend and must still succeed.
+  @Test
+  public void testTempBuffersReplayAfterRolledBackTempTable() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+    ConnectionBuilder builder = getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR);
+    try (Connection connB = builder.connect();
+         Statement stmtB = connB.createStatement();
+         Connection connA = builder.connect();
+         Statement stmtA = connA.createStatement()) {
+      stmtB.execute("SET temp_buffers = 2000");
+
+      stmtA.execute("BEGIN");
+      stmtA.execute("CREATE TEMP TABLE cm_temp_buffers_tbl (a int)");
+      stmtA.execute("INSERT INTO cm_temp_buffers_tbl VALUES (1)");
+      stmtA.execute("ROLLBACK");
+
+      assertSettingValues(stmtB, new String[] {"temp_buffers", "16000kB"});
+    }
+  }
+
+  // Client B sets plpgsql GUCs before the only backend has loaded plpgsql. Client A then runs a
+  // DO block, which loads plpgsql there. B's next query replays the values on that backend and
+  // must get them back.
+  @Test
+  public void testPlaceholderReplayAfterExtensionLoad() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+    ConnectionBuilder builder = getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR);
+    try (Connection connB = builder.connect();
+         Statement stmtB = connB.createStatement();
+         Connection connA = builder.connect();
+         Statement stmtA = connA.createStatement()) {
+      stmtB.execute("SET plpgsql.extra_warnings = 'all'");
+      stmtB.execute("SET plpgsql.extra_errors = 'shadowed_variables'");
+
+      stmtA.execute("DO $$ BEGIN END $$");
+
+      assertSettingValues(stmtB,
+          new String[] {"plpgsql.extra_warnings", "all"},
+          new String[] {"plpgsql.extra_errors", "shadowed_variables"});
+    }
+  }
+
+  // The client sets values that SQL would need to quote or escape. A second client takes the only
+  // backend, then the client's next query replays them on it. They must come back unchanged.
+  @Test
+  public void testSessionValuesNeedingQuotesReplay() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+    String[][] settings = {
+        {"application_name", "it's a \\ test; SET work_mem = 1"},
+        {"search_path", "\"a,b\", \"it's\", \"x;y\", public"},
+        {"cm_test.value", "quote ' backslash \\ semicolon ; E'x'"},
+        {"DateStyle", "ISO, DMY"},
+    };
+    try (Connection conn = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+             .connect();
+         Statement stmt = conn.createStatement()) {
+      for (String[] setting : settings) {
+        ResultSet rs = stmt.executeQuery(
+            "SELECT set_config('" + setting[0] + "', " +
+            "'" + setting[1].replace("'", "''") + "', false)");
+        assertTrue(rs.next());
+      }
+      assertSettingValues(stmt, settings);
+
+      startQueuedClient().assertServed();
+      assertSettingValues(stmt, settings);
+    }
+  }
+
+  // The client sets custom settings whose names SQL would need to quote: a reserved word as the
+  // second part. A second client takes the only backend, then the client's next query replays
+  // them on it. The client must stay connected and get them back.
+  @Test
+  public void testCustomSettingNamesNeedingQuotesReplay() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+    String[][] settings = {
+        {"app.user", "alice"},
+        {"app.select", "s"},
+        {"app.table", "t"},
+        {"app.from", "f"}
+    };
+    try (Connection conn = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+             .connect();
+         Statement stmt = conn.createStatement()) {
+      for (String[] setting : settings) {
+        stmt.execute("SET \"" + setting[0] + "\" = '" + setting[1] + "'");
+      }
+      assertCustomSettingValues(stmt, settings);
+
+      startQueuedClient().assertServed();
+      assertCustomSettingValues(stmt, settings);
+    }
+  }
+
+  private static void assertCustomSettingValues(Statement stmt, String[]... settings)
+      throws Exception {
+    for (String[] setting : settings) {
+      ResultSet rs = stmt.executeQuery("SELECT current_setting('" + setting[0] + "')");
+      assertTrue(rs.next());
+      assertEquals(setting[0], setting[1], rs.getString(1));
+    }
+  }
+
+  // A SET of these GUCs makes the connection sticky. A value from ALTER ROLE/DATABASE ... SET or
+  // from the config file (ysql_pg_conf_csv), at startup or on SIGHUP, is applied by every backend
+  // of the pool, so it must not.
+  private static final String[][] STICKY_ON_SET_SETTINGS = {
+      {"temp_tablespaces", "pg_default"},
+      {"yb_read_after_commit_visibility", "relaxed"},
+  };
+
+  // Not in STICKY_ON_SET_SETTINGS: a role override applied by every backend of the pool would
+  // change how the DDL in those tests is handled.
+  private static final String[][] XCLUSTER_STICKY_ON_SET_SETTINGS = {
+      {"yb_xcluster_ddl_replication.enable_manual_ddl_replication", "on"},
+      {"yb_xcluster_ddl_replication.TEST_replication_role_override", "SOURCE"},
+  };
+
+  private static final String[][] ALL_STICKY_ON_SET_SETTINGS =
+      Stream.concat(Arrays.stream(STICKY_ON_SET_SETTINGS),
+                    Arrays.stream(XCLUSTER_STICKY_ON_SET_SETTINGS))
+          .toArray(String[][]::new);
+
+  // Each case uses a new role or database, so its pool starts a backend after the ALTER.
+  @Test
+  public void testRoleAndDatabaseSettingsDontMakeConnectionSticky() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+    try (Connection pg = connectToPostgres();
+         Statement pgStmt = pg.createStatement()) {
+      pgStmt.execute("CREATE ROLE cm_settings_role LOGIN");
+      pgStmt.execute("CREATE DATABASE cm_settings_db");
+      try {
+        checkAlterSettingsDontMakeConnectionSticky(pgStmt, "ROLE cm_settings_role",
+            getConnectionBuilder()
+                .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                .withUser("cm_settings_role"));
+        checkAlterSettingsDontMakeConnectionSticky(pgStmt, "DATABASE cm_settings_db",
+            getConnectionBuilder()
+                .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                .withDatabase("cm_settings_db"));
+      } finally {
+        pgStmt.execute("DROP DATABASE IF EXISTS cm_settings_db");
+        pgStmt.execute("DROP ROLE IF EXISTS cm_settings_role");
+      }
+    }
+  }
+
+  private void checkAlterSettingsDontMakeConnectionSticky(Statement pgStmt, String target,
+      ConnectionBuilder builder) throws Exception {
+    for (String[] setting : STICKY_ON_SET_SETTINGS) {
+      pgStmt.execute("ALTER " + target + " SET " + setting[0] + " = '" + setting[1] + "'");
+    }
+    try (Connection conn = builder.connect();
+         Statement stmt = conn.createStatement()) {
+      assertSettingValues(stmt, STICKY_ON_SET_SETTINGS);
+      // Both clients connect after the ALTERs, so they get the same LCV and can share the backend.
+      startQueuedClient(builder).assertServed();
+    }
+    assertSetMakesConnectionSticky(builder);
+  }
+
+  // The backend applies a reloaded ysql_pg_conf_csv while serving the client, so the check hooks
+  // run on a Connection Manager backend.
+  @Test
+  public void testSighupSettingsDontMakeConnectionSticky() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+    ConnectionBuilder builder = getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR);
+    List<String> confEntries = new ArrayList<>();
+    for (String[] setting : STICKY_ON_SET_SETTINGS) {
+      confEntries.add(setting[0] + "=" + setting[1]);
+    }
+    try (Connection conn = builder.connect();
+         Statement stmt = conn.createStatement()) {
+      int pid = queryInt(stmt, "SELECT pg_backend_pid()");
+      for (HostAndPort tServer : miniCluster.getTabletServers().keySet()) {
+        setServerFlag(tServer, "ysql_pg_conf_csv", String.join(",", confEntries));
+      }
+      TestUtils.waitFor(() -> {
+        ResultSet rs = stmt.executeQuery("SHOW " + STICKY_ON_SET_SETTINGS[0][0]);
+        return rs.next() && rs.getString(1).equals(STICKY_ON_SET_SETTINGS[0][1]);
+      }, 30000);
+      assertEquals(pid, queryInt(stmt, "SELECT pg_backend_pid()"));
+      assertSettingValues(stmt, STICKY_ON_SET_SETTINGS);
+      // The reload doesn't bump the LCV, since only PGC_BACKEND GUCs do, so the second client can
+      // share the client's backend. With a single backend, it is served only if the client isn't
+      // sticky.
+      startQueuedClient(builder).assertServed();
+    }
+    assertSetMakesConnectionSticky(builder);
+  }
+
+  // A startup-packet value is replayed by Connection Manager on any backend the client moves to,
+  // like a SET, so it makes the connection sticky.
+  @Test
+  public void testStartupSettingsMakeConnectionSticky() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+    for (String[] setting : ALL_STICKY_ON_SET_SETTINGS) {
+      QueuedClient queued;
+      try (Connection conn = getConnectionBuilder()
+               .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+               .withOptions("-c " + setting[0] + "=" + setting[1])
+               .connect();
+           Statement stmt = conn.createStatement()) {
+        assertSettingValues(stmt, setting);
+        queued = startQueuedClient();
+        queued.assertBlocked();
+      }
+      queued.assertServed();
+    }
+  }
+
+  // SET LOCAL, a function's SET clause and RESET leave nothing for Connection Manager to replay on
+  // another backend, so they don't make the connection sticky. Neither does the end-of-transaction
+  // restore of a SET LOCAL.
+  @Test
+  public void testScopedSettingsAndResetDontMakeConnectionSticky() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+    try (Connection pg = connectToPostgres();
+         Statement pgStmt = pg.createStatement()) {
+      for (String[] setting : ALL_STICKY_ON_SET_SETTINGS) {
+        // The check hook of yb_read_after_commit_visibility rejects SET LOCAL.
+        if (!setting[0].equals("yb_read_after_commit_visibility")) {
+          for (String end : new String[] {"COMMIT", "ROLLBACK"}) {
+            assertNotSticky(stmt -> {
+              stmt.execute("BEGIN");
+              stmt.execute("SET LOCAL " + setting[0] + " = '" + setting[1] + "'");
+              assertSettingValues(stmt, setting);
+              stmt.execute(end);
+            });
+          }
+        }
+
+        pgStmt.execute("CREATE FUNCTION cm_scoped_setting_fn() RETURNS text LANGUAGE sql " +
+            "SET " + setting[0] + " = '" + setting[1] + "' " +
+            "AS $$ SELECT current_setting('" + setting[0] + "') $$");
+        try {
+          assertNotSticky(stmt -> {
+            ResultSet rs = stmt.executeQuery("SELECT cm_scoped_setting_fn()");
+            assertTrue(rs.next());
+            assertEquals(setting[1], rs.getString(1));
+          });
+        } finally {
+          pgStmt.execute("DROP FUNCTION cm_scoped_setting_fn()");
+        }
+
+        assertNotSticky(stmt -> stmt.execute("RESET " + setting[0]));
+      }
+    }
+  }
+
+  private interface StatementAction {
+    void run(Statement stmt) throws Exception;
+  }
+
+  // With a single backend per pool, a second client is served while the first one stays connected
+  // only if the first one isn't sticky.
+  private void assertNotSticky(StatementAction action) throws Exception {
+    ConnectionBuilder builder = getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR);
+    try (Connection conn = builder.connect();
+         Statement stmt = conn.createStatement()) {
+      action.run(stmt);
+      startQueuedClient(builder).assertServed();
+    }
+  }
+
+  private void assertSettingValues(Statement stmt, String[]... settings) throws Exception {
+    for (String[] setting : settings) {
+      ResultSet rs = stmt.executeQuery("SHOW " + setting[0]);
+      assertTrue(rs.next());
+      assertEquals(setting[1], rs.getString(1));
+    }
+  }
+
+  // With a single backend per pool, a second client is queued while the first one is sticky.
+  private void assertSetMakesConnectionSticky(ConnectionBuilder builder) throws Exception {
+    for (String[] setting : STICKY_ON_SET_SETTINGS) {
+      QueuedClient queued;
+      try (Connection conn = builder.connect();
+           Statement stmt = conn.createStatement()) {
+        stmt.execute("SET " + setting[0] + " = '" + setting[1] + "'");
+        queued = startQueuedClient(builder);
+        queued.assertBlocked();
+      }
+      queued.assertServed();
+    }
   }
 
   // The client sets guc to value, then another session changes the object it names. With a single
@@ -1277,10 +1861,107 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
           .run();
       assertEquals(Collections.emptyList(), r.parameterStatuses());
 
+      r = b.createPipeline()
+          .query("SHOW TimeZone").rowCount(1)
+          .run();
+      assertEquals(Collections.emptyList(), r.parameterStatuses());
+
+      r = a.createPipeline()
+          .query("SET TimeZone = 'America/Sao_Paulo'")
+          .query("SET application_name = 'deploy_a'")
+          .run();
+      assertEquals(Collections.emptyList(), r.parameterStatuses());
+
       r = a.createPipeline()
           .query("SET TimeZone = 'UTC'")
           .run();
       assertEquals(Arrays.asList(new Pair<>("TimeZone", "UTC")), r.parameterStatuses());
     }
+  }
+
+  // Like Postgres, a ParameterStatus is sent only when a GUC_REPORT value differs from the one the
+  // client last received, including the value it received at startup.
+  @Test
+  public void testNoParameterStatusForUnchangedValueAuthPassthrough() throws Exception {
+    noParameterStatusForUnchangedValue(false);
+  }
+
+  @Test
+  public void testNoParameterStatusForUnchangedValueAuthBackend() throws Exception {
+    noParameterStatusForUnchangedValue(true);
+  }
+
+  private void noParameterStatusForUnchangedValue(boolean useAuthBackend) throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(),
+        Collections.singletonMap("ysql_conn_mgr_use_auth_backend",
+            Boolean.toString(useAuthBackend)));
+
+    try (WireConn a = rawConnBuilder().startupParam("application_name", "dedup_a").connect()) {
+      PipelineResult r = a.createPipeline()
+          .query("SET application_name = 'dedup_a'")
+          .run();
+      assertEquals(Collections.emptyList(), r.parameterStatuses());
+
+      r = a.createPipeline()
+          .query("SET TimeZone = 'America/Sao_Paulo'")
+          .query("SET TimeZone = 'America/Sao_Paulo'")
+          .run();
+      assertEquals(Arrays.asList(new Pair<>("TimeZone", "America/Sao_Paulo")),
+          r.parameterStatuses());
+
+      r = a.createPipeline()
+          .query("SET TimeZone = 'America/Sao_Paulo'")
+          .query("SET application_name = 'dedup_a'")
+          .run();
+      assertEquals(Collections.emptyList(), r.parameterStatuses());
+    }
+  }
+
+  // Values reverted by COMMIT of a SET LOCAL, by ROLLBACK and by RESET differ from the last
+  // reported value, so they are still reported, exactly as Postgres reports them.
+  @Test
+  public void testParameterStatusForRevertedValue() throws Exception {
+    List<List<Pair<String, String>>> connMgr =
+        revertedValueStatuses(ConnectionEndpoint.YSQL_CONN_MGR);
+    List<List<Pair<String, String>>> postgres =
+        revertedValueStatuses(ConnectionEndpoint.POSTGRES);
+    assertEquals(postgres, connMgr);
+
+    assertEquals(Arrays.asList(new Pair<>("TimeZone", "America/Sao_Paulo")), connMgr.get(0));
+    assertEquals(Arrays.asList(new Pair<>("TimeZone", "Asia/Kolkata"),
+                               new Pair<>("TimeZone", "America/Sao_Paulo")),
+        connMgr.get(1));
+    assertEquals(Arrays.asList(new Pair<>("TimeZone", "Asia/Tokyo"),
+                               new Pair<>("TimeZone", "America/Sao_Paulo")),
+        connMgr.get(2));
+    assertEquals(1, connMgr.get(3).size());
+    assertEquals(Collections.emptyList(), connMgr.get(4));
+  }
+
+  private List<List<Pair<String, String>>> revertedValueStatuses(ConnectionEndpoint endpoint)
+      throws Exception {
+    List<List<Pair<String, String>>> statuses = new ArrayList<>();
+    try (WireConn c = rawConnBuilder().endpoint(endpoint).connect()) {
+      statuses.add(c.createPipeline()
+          .query("SET TimeZone = 'America/Sao_Paulo'")
+          .run().parameterStatuses());
+      statuses.add(c.createPipeline()
+          .query("BEGIN")
+          .query("SET LOCAL TimeZone = 'Asia/Kolkata'")
+          .query("COMMIT")
+          .run().parameterStatuses());
+      statuses.add(c.createPipeline()
+          .query("BEGIN")
+          .query("SET TimeZone = 'Asia/Tokyo'")
+          .query("ROLLBACK")
+          .run().parameterStatuses());
+      statuses.add(c.createPipeline()
+          .query("RESET TimeZone")
+          .run().parameterStatuses());
+      statuses.add(c.createPipeline()
+          .query("RESET TimeZone")
+          .run().parameterStatuses());
+    }
+    return statuses;
   }
 }

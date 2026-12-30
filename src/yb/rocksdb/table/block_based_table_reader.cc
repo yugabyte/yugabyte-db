@@ -1580,7 +1580,12 @@ yb::Result<BlockBasedTable::CachableEntry<Block>> BlockBasedTable::RetrieveBlock
   RETURN_NOT_OK(GetBlockRetrievalInfo(index_value, block_type, &block_info));
   auto block_res = GetBlockFromCache(ro, block_info);
   if (block_res.ok() && !block_res->value) {
-    return ReadBlockFromFileAndMaybePutToCache(ro, block_info);
+    block_res = ReadBlockFromFileAndMaybePutToCache(ro, block_info);
+  }
+  // A block that did not end up in the cache belongs to the caller, so Release() must free it.
+  // NewBlockIterator() frees such a block by its missing cache handle and never reads owns.
+  if (block_res.ok() && !block_res->cache_handle) {
+    block_res->owns = true;
   }
   return block_res;
 }
@@ -2394,11 +2399,7 @@ yb::Result<std::string> BlockBasedTable::GetFirstDataBlockMiddleKey(
       MiddlePointPolicy::kMiddleHigh);
   // TODO: consider porting https://github.com/facebook/rocksdb/pull/5252 and then
   // https://github.com/facebook/rocksdb/pull/12694
-  if (data_block.cache_handle) {
-    data_block.Release(rep_->table_options.block_cache.get());
-  } else {
-    delete data_block.value;
-  }
+  data_block.Release(rep_->table_options.block_cache.get());
   return middle_key_res;
 }
 
@@ -2452,9 +2453,24 @@ yb::Result<std::string> BlockBasedTable::GetMiddleKeyWithinBounds(
     return STATUS(Incomplete, "No data key above the lower bound");
   }
 
+  // index_middle_key (used as seek_target), an index separator, is at or above every key in its
+  // block, so the seek can land in the next block, at or above upper_bound_key.
+  // The key before it is then the last key of index_middle_key's block, and we consider it instead
+  // of the seek result.
+  // A key equal to upper_bound_key would also be in bounds, but would give FindTargetKey no
+  // progress.
+  if (index_middle_key.ok() && icmp.Compare(iter->key(), upper_bound_key) >= 0) {
+    iter->Prev();
+    if (VERIFY_RESULT(iter->CheckedValid()) && icmp.Compare(iter->key(), lower_bound_key) > 0 &&
+        icmp.Compare(iter->key(), upper_bound_key) <= 0) {
+      return iter->key().ToBuffer();
+    }
+    return STATUS(Incomplete, "No data key within the bounds");
+  }
+
   // Nothing can pull a key back under the upper bound, so decline rather than return one outside
   // the range this promised to search.
-  if (!upper_bound_key.empty() && icmp.Compare(iter->key(), upper_bound_key) > 0) {
+  if (icmp.Compare(iter->key(), upper_bound_key) > 0) {
     return STATUS(Incomplete, "No data key within the bounds");
   }
   return iter->key().ToBuffer();
@@ -2465,12 +2481,9 @@ yb::Result<IndexReaderCleanablePtr> BlockBasedTable::TEST_GetIndexReader() {
   auto cache = rep_->table_options.block_cache;
   IndexReaderCleanablePtr index_reader_ptr(index_reader.value, [=](IndexReader* value) mutable {
     CHECK_EQ(index_reader.value, value);
-    if (index_reader.cache_handle) {
-      index_reader.Release(cache.get());
-    } else {
-      delete index_reader.value;
-      index_reader.value = nullptr;
-    }
+    // Release frees only what this call took: a cache handle, or a reader made just for it. A
+    // reader kept in rep_ belongs to the table, which frees it.
+    index_reader.Release(cache.get());
   });
   return index_reader_ptr;
 }
@@ -2479,11 +2492,7 @@ yb::Result<uint32_t> BlockBasedTable::TEST_GetBlockNumRestarts(
     const ReadOptions& ro, const Slice index_value, BlockType block_type) {
   auto data_block = VERIFY_RESULT(RetrieveBlock(ro, index_value, block_type));
   auto num_restarts = data_block.value->NumRestarts();
-  if (data_block.cache_handle) {
-    data_block.Release(rep_->table_options.block_cache.get());
-  } else {
-    delete data_block.value;
-  }
+  data_block.Release(rep_->table_options.block_cache.get());
   return num_restarts;
 }
 

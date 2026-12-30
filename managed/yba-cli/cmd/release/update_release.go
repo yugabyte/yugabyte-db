@@ -101,6 +101,16 @@ var updateReleaseCmd = &cobra.Command{
 			if err != nil {
 				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 			}
+			if dateMsecs < 1000 {
+				logrus.Fatal(
+					formatter.Colorize(
+						fmt.Sprintf(
+							"--date-msecs must be at least 1000 (1 Jan 1970 00:00:01 UTC), got %d\n",
+							dateMsecs,
+						),
+						formatter.RedColor,
+					))
+			}
 			logrus.Debug("Updating date-msecs")
 			requestedRelease.SetReleaseDateMsecs(dateMsecs)
 		}
@@ -118,7 +128,7 @@ var updateReleaseCmd = &cobra.Command{
 			Artifacts:    util.KeepReleaseArtifacts(requestedRelease.GetArtifacts()),
 			State:        requestedRelease.GetState(),
 			ReleaseTag:   requestedRelease.GetReleaseTag(),
-			ReleaseDate:  requestedRelease.GetReleaseDateMsecs() / 1000,
+			ReleaseDate:  util.ReleaseDateSecs(requestedRelease.GetReleaseDateMsecs()),
 			ReleaseNotes: requestedRelease.GetReleaseNotes(),
 		}
 

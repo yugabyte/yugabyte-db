@@ -252,6 +252,12 @@ MACHINE_API int machine_errno(void)
 	return mm_errno_get();
 }
 
+/* YB */
+MACHINE_API void yb_machine_errno_set(int value)
+{
+	mm_errno_set(value);
+}
+
 MACHINE_API uint64_t machine_time_ms(void)
 {
 	mm_clock_update(&mm_self->loop.clock);

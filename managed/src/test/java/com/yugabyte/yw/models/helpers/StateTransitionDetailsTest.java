@@ -3,11 +3,15 @@
 package com.yugabyte.yw.models.helpers;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.yugabyte.yw.common.DeltaEvaluator;
 import com.yugabyte.yw.common.DeltaEvaluator.DeltaRetainLatest;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
@@ -15,14 +19,49 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseTaskParams;
 import java.lang.reflect.Field;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.junit.Test;
+import play.libs.Json;
 
 public class StateTransitionDetailsTest {
+
+  @Test
+  public void toStringLeavesOutTheDelta() {
+    JsonNode delta =
+        DeltaEvaluator.buildDeltaJsonTree(
+            Json.newObject(), Json.newObject().put("ycql_ldap_bind_passwd", "ycql-ldap-secret"));
+    String text = new StateTransitionDetails(true, delta).toString();
+    assertFalse(text, text.contains("ycql-ldap-secret"));
+    assertTrue(text, text.contains("rollbackSafe=true"));
+  }
+
+  @Test
+  public void checkpointFromOlderBuildHasNoRollbackSupportedMarker() {
+    StateTransitionDetails details =
+        Json.fromJson(
+            Json.parse("{\"rollbackSafe\": true, \"delta\": {}}"), StateTransitionDetails.class);
+    assertNull(details.getRollbackSupported());
+    assertThrows(PlatformServiceException.class, details::requireRollbackSupported);
+  }
+
+  @Test
+  public void requireRollbackSupportedAcceptsOnlyAMarkedCheckpoint() {
+    JsonNode delta = Json.newObject();
+    assertThrows(
+        PlatformServiceException.class,
+        new StateTransitionDetails(true, delta, false)::requireRollbackSupported);
+    new StateTransitionDetails(true, delta, true).requireRollbackSupported();
+    StateTransitionDetails roundTrip =
+        Json.fromJson(
+            Json.toJson(new StateTransitionDetails(true, delta, true)),
+            StateTransitionDetails.class);
+    assertEquals(Boolean.TRUE, roundTrip.getRollbackSupported());
+  }
 
   @Test
   public void applyBeforeToPreservesCurrentYbcFields() {
@@ -80,6 +119,7 @@ public class StateTransitionDetailsTest {
 
     UUID paCollectorUuid = UUID.randomUUID();
     UUID paEndpointUuid = UUID.randomUUID();
+    UUID aeonIntegrationUuid = UUID.randomUUID();
     UniverseDefinitionTaskParams current = new UniverseDefinitionTaskParams();
     current.clusters.add(cluster(primaryUuid, ClusterType.PRIMARY, "8"));
     current.nodePrefix = "after-prefix";
@@ -87,6 +127,7 @@ public class StateTransitionDetailsTest {
     current.nodeAgentMissing = true;
     current.setPaCollectorUuid(paCollectorUuid);
     current.setPaEndpointUuid(paEndpointUuid);
+    current.setAeonIntegrationUuid(aeonIntegrationUuid);
 
     UniverseDefinitionTaskParams restored = details.applyBeforeTo(current);
 
@@ -98,6 +139,7 @@ public class StateTransitionDetailsTest {
     assertTrue(restored.nodeAgentMissing);
     assertEquals(paCollectorUuid, restored.getPaCollectorUuid());
     assertEquals(paEndpointUuid, restored.getPaEndpointUuid());
+    assertEquals(aeonIntegrationUuid, restored.getAeonIntegrationUuid());
   }
 
   @Test
@@ -154,11 +196,38 @@ public class StateTransitionDetailsTest {
             "nodeAgentMissing",
             "paCollectorUuid",
             "paEndpointUuid",
+            "aeonIntegrationUuid",
+            "paMetricsScrapeIntervalSec",
+            "aeonIngestKeyId",
             "enableYbc",
             "ybcSoftwareVersion",
             "ybcInstalled",
             "ybcFlags"),
         fields);
+  }
+
+  @Test
+  public void getBeforeUniverseDetailsPutsPrimaryFirst() {
+    UUID primaryUuid = UUID.randomUUID();
+    UUID readReplicaUuid = UUID.randomUUID();
+    UniverseDefinitionTaskParams before = new UniverseDefinitionTaskParams();
+    before.clusters.add(cluster(primaryUuid, ClusterType.PRIMARY, "2"));
+    before.clusters.add(cluster(readReplicaUuid, ClusterType.ASYNC, "2"));
+    UniverseDefinitionTaskParams target = new UniverseDefinitionTaskParams();
+    target.clusters.add(cluster(primaryUuid, ClusterType.PRIMARY, "2"));
+    target.clusters.add(cluster(readReplicaUuid, ClusterType.ASYNC, "2"));
+    target.getClusterByUuid(readReplicaUuid).userIntent.numNodes = 2;
+    // An older read-replica-only edit wrote its target with the primary last.
+    Collections.reverse(target.clusters);
+    StateTransitionDetails details =
+        new StateTransitionDetails(
+            true /* rollbackSafe */, DeltaEvaluator.buildDeltaJsonTree(before, target));
+
+    UniverseDefinitionTaskParams restored = details.getBeforeUniverseDetails();
+
+    assertEquals(primaryUuid, restored.clusters.get(0).uuid);
+    assertEquals(readReplicaUuid, restored.clusters.get(1).uuid);
+    assertEquals(0, restored.getClusterByUuid(readReplicaUuid).userIntent.numNodes);
   }
 
   private static Cluster cluster(UUID uuid, ClusterType clusterType, String maxUploads) {

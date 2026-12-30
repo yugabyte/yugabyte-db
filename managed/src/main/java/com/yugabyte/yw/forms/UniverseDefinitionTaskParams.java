@@ -394,6 +394,44 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   @DeltaRetainLatest
   private UUID paEndpointUuid = null;
 
+  /**
+   * The Aeon integration this universe's collected data is forwarded to, set only for an ONLINE
+   * registration, and never together with {@link #paEndpointUuid}. Kept here for the same reasons.
+   */
+  @Getter
+  @Setter
+  @ApiModelProperty(value = "YbaApi Internal. Aeon integration UUID", required = false)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.33.0.0")
+  @DeltaRetainLatest
+  private UUID aeonIntegrationUuid = null;
+
+  /**
+   * How often the universe's nodes are scraped for its Aeon integration, as last written to their
+   * collectors; null while no Aeon pipeline is on them. The integration's interval is what the
+   * nodes should get. This is what they have, so it is what Perf Advisor's rate windows must use.
+   */
+  @Getter
+  @Setter
+  @ApiModelProperty(
+      value = "YbaApi Internal. Perf Advisor metrics scrape interval, in seconds",
+      required = false)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.33.0.0")
+  @DeltaRetainLatest
+  private Integer paMetricsScrapeIntervalSec = null;
+
+  /**
+   * The id of the Aeon integration's ingest key last written to the universe's collectors, or null
+   * while no Aeon pipeline is on them. The key itself is only on the integration. After a rotation,
+   * a universe whose id differs from the integration's current key has its collectors rewritten,
+   * and the old key is revoked only once no universe has it.
+   */
+  @Getter
+  @Setter
+  @ApiModelProperty(value = "YbaApi Internal. Aeon ingest key on the nodes", required = false)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.33.0.0")
+  @DeltaRetainLatest
+  private UUID aeonIngestKeyId = null;
+
   @Data
   public static class UniverseSettings {
     @ApiModelProperty public boolean expertMode = false;
@@ -472,6 +510,22 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     }
   }
 
+  /** How far a K8s edit's master move got, in order. A retry reads it to pick master lists. */
+  public enum MasterMoveStage {
+    STARTED,
+    // The masters the edit adds outside a master full move run, and may be in the Raft config.
+    ADDED_MASTERS_RUNNING,
+    // Those masters are in the Raft config. Recorded only before a master full move, which then
+    // creates its pods.
+    ADDED_MASTERS_JOINED,
+    // The master full move's new masters run too, and may be in the Raft config.
+    FULL_MOVE_MASTERS_RUNNING,
+    OLD_MASTERS_REMOVED,
+    // Every master step is over. From here tserver pods change, so a retry renders and pushes no
+    // master list: one at the pre-edit pod counts would undo those changes.
+    MASTERS_SETTLED
+  }
+
   /** A wrapper for all the clusters that will make up the universe. */
   @JsonInclude(value = JsonInclude.Include.NON_NULL)
   @Slf4j
@@ -544,6 +598,11 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
         value = "YbaApi Internal. Saved full move batch index for Master")
     private int currentMasterFullMoveBatchIndex = -1;
 
+    @Setter
+    @Getter
+    @ApiModelProperty(hidden = true, value = "YbaApi Internal. How far a K8s master move got")
+    private MasterMoveStage masterMoveStage;
+
     @YbaApi(visibility = YbaApiVisibility.PREVIEW, sinceYBAVersion = "2.27.0.0")
     @Getter
     @Setter
@@ -600,9 +659,27 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
       return searchProviderUUIDByAz(azUuid).orElseGet(() -> Util.getProviderByAz(azUuid).getUuid());
     }
 
+    /**
+     * Provider of a node whose AZ is not in this cluster's placement, looked up by the AZ. A stored
+     * intent without provider specifications names one provider, but an edit that adds a provider
+     * creates nodes in that provider's AZs before the intent is saved. Empty when the AZ is in the
+     * placement, so the intent's single provider applies, or when the AZ cannot be found.
+     */
+    @JsonIgnore
+    public Optional<Provider> getProviderOfNodeOutsidePlacement(NodeDetails nodeDetails) {
+      if (nodeDetails == null
+          || nodeDetails.azUuid == null
+          || searchProviderUUIDByAz(nodeDetails.azUuid).isPresent()) {
+        return Optional.empty();
+      }
+      return AvailabilityZone.maybeGet(nodeDetails.azUuid).map(AvailabilityZone::getProvider);
+    }
+
     public CloudType getProviderCloudType(NodeDetails nodeDetails) {
       if (!userIntent.isMulticloudSupport()) {
-        return userIntent.providerType;
+        return getProviderOfNodeOutsidePlacement(nodeDetails)
+            .map(Provider::getCloudCode)
+            .orElse(userIntent.providerType);
       }
       Optional<ProviderSpecification> providerOpt =
           searchProviderUUIDByAz(nodeDetails.azUuid)
@@ -687,6 +764,52 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
       }
     }
 
+    /**
+     * Checks the device info that the provider specs give to the zones of these nodes. Only for
+     * clusters with provider specs.
+     */
+    public void validateProviderDeviceInfo(Collection<NodeDetails> nodes) {
+      Map<UUID, List<NodeDetails>> byAzUUID =
+          nodes.stream().collect(Collectors.groupingBy(NodeDetails::getAzUuid));
+      byAzUUID.forEach(
+          (azUUID, nds) -> {
+            UUID providerUUID =
+                searchProviderUUIDByAz(azUUID)
+                    .orElseThrow(
+                        () ->
+                            new PlatformServiceException(
+                                BAD_REQUEST,
+                                "Zone " + azUUID + " has nodes but is not in the placement"));
+            ProviderSpecification providerSpecification =
+                userIntent.getProviderSpecification(providerUUID);
+            if (providerSpecification == null) {
+              throw new PlatformServiceException(
+                  BAD_REQUEST, "No provider spec for provider " + providerUUID);
+            }
+
+            HierarchicalNodesSpec.NodeSpec tserverSpecification =
+                providerSpecification
+                    .calculateNodesSpecification(ServerType.TSERVER, azUUID)
+                    .getNodeSpec();
+            DeviceInfo masterDeviceInfo = null;
+            if (userIntent.dedicatedNodes) {
+              HierarchicalNodesSpec.NodeSpec masterSpecification =
+                  providerSpecification
+                      .calculateNodesSpecification(ServerType.MASTER, azUUID)
+                      .getNodeSpec();
+              if (masterSpecification.getDeviceInfo() != null
+                  && !masterSpecification.getDeviceInfo().allNull()) {
+                masterDeviceInfo = masterSpecification.getDeviceInfo();
+              }
+            }
+            validateDeviceInfo(
+                providerSpecification.providerType,
+                tserverSpecification.getDeviceInfo(),
+                masterDeviceInfo,
+                nds);
+          });
+    }
+
     public void validate(
         boolean validateGFlagsConsistency,
         boolean isAuthEnforced,
@@ -717,38 +840,24 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
               ? Collections.emptySet()
               : nodes.stream().filter(n -> n.isInPlacement(uuid)).collect(Collectors.toSet());
       if (userIntent.isMulticloudSupport()) {
-        Util.validateSpecificationsIfPresent(
-            userIntent.dedicatedNodes, userIntent.providerSpecifications, false);
-        Map<UUID, List<NodeDetails>> byAzUUID =
-            clusterNodes.stream().collect(Collectors.groupingBy(n -> n.getAzUuid()));
-        byAzUUID.forEach(
-            (azUUID, nds) -> {
-              UUID providerUUID = searchProviderUUIDByAz(azUUID).orElseThrow();
-
-              ProviderSpecification providerSpecification =
-                  userIntent.getProviderSpecification(providerUUID);
-
-              HierarchicalNodesSpec.NodeSpec tserverSpecification =
-                  providerSpecification
-                      .calculateNodesSpecification(ServerType.TSERVER, azUUID)
-                      .getNodeSpec();
-              DeviceInfo masterDeviceInfo = null;
-              if (userIntent.dedicatedNodes) {
-                HierarchicalNodesSpec.NodeSpec masterSpecification =
-                    providerSpecification
-                        .calculateNodesSpecification(ServerType.MASTER, azUUID)
-                        .getNodeSpec();
-                if (masterSpecification.getDeviceInfo() != null
-                    && !masterSpecification.getDeviceInfo().allNull()) {
-                  masterDeviceInfo = masterSpecification.getDeviceInfo();
-                }
-              }
-              validateDeviceInfo(
-                  providerSpecification.providerType,
-                  tserverSpecification.getDeviceInfo(),
-                  masterDeviceInfo,
-                  nds);
-            });
+        // A provider without zones in the placement has no nodes yet, so its node settings are
+        // optional until it is placed.
+        PlacementInfo overallPlacement = getOverallPlacement();
+        Set<UUID> placedProviders =
+            overallPlacement == null
+                ? Collections.emptySet()
+                : overallPlacement
+                    .azInfoStream()
+                    .map(az -> az.cloud.uuid)
+                    .collect(Collectors.toSet());
+        for (ProviderSpecification spec : userIntent.providerSpecifications) {
+          if (spec == null) {
+            throw new PlatformServiceException(BAD_REQUEST, "Found null specification");
+          }
+          spec.validate(
+              userIntent.dedicatedNodes, !placedProviders.contains(spec.getProviderUUID()));
+        }
+        validateProviderDeviceInfo(clusterNodes);
       } else if ((userIntent.masterDeviceInfo != null || userIntent.masterInstanceType != null)
           && !userIntent.dedicatedNodes) {
         throw new IllegalStateException(
@@ -899,32 +1008,39 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     }
 
     @JsonIgnore
+    public Set<UUID> getAllRegionUUIDs() {
+      PlacementInfo overallPlacement = getOverallPlacement();
+      if (overallPlacement != null) {
+        return overallPlacement
+            .azInfoStream()
+            .map(azInfo -> azInfo.region.uuid)
+            .collect(Collectors.toCollection(LinkedHashSet::new)); // keep the order.
+      }
+      return Collections.emptySet();
+    }
+
+    @JsonIgnore
     public PlacementInfo getOverallPlacement() {
       if (!CollectionUtils.isEmpty(partitions)) {
-        PlacementInfo result = new PlacementInfo();
-        // TODO Sort?
+        Collection<PlacementInfo> allPlacements = new ArrayList<>();
+        Set<UUID> defaultPartitionAzs = new HashSet<>();
         for (PartitionInfo partition : partitions) {
-          partition
-              .getPlacement()
-              .azStream()
-              .forEach(
-                  az -> {
-                    int rf = partition.isDefaultPartition() ? az.replicationFactor : 0;
-                    PlacementInfo.PlacementAZ mergedAz =
-                        PlacementInfoUtil.addPlacementZone(
-                            az.uuid, result, rf, az.numNodesInAZ, az.isAffinitized);
-                    // AZs are disjoint across partitions, so each AZ is added exactly once
-                    // and it is safe to copy the K8s statefulset indices directly. These
-                    // indices must be preserved: master addresses and pod names computed
-                    // from the overall placement (e.g. during a K8s full move) rely on them,
-                    // and dropping them would generate stale/incorrect master addresses.
-                    mergedAz.masterStsIndex = az.masterStsIndex;
-                    mergedAz.tsStsIndex = az.tsStsIndex;
-                    // addPlacementZone does not set leaderPreference, so rankings would
-                    // otherwise reset to 0.
-                    mergedAz.leaderPreference = az.leaderPreference;
-                  });
+          allPlacements.add(partition.placement);
+          if (partition.defaultPartition && partition.placement != null) {
+            defaultPartitionAzs.addAll(partition.placement.getAllAZUUIDs());
+          }
         }
+        PlacementInfo result = PlacementInfoUtil.mergePlacements(allPlacements);
+        result
+            .azStream()
+            .forEach(
+                az -> {
+                  // AZs are disjoint across partitions.
+                  if (!defaultPartitionAzs.contains(az.uuid)) {
+                    // For non-default partition RF should be zero.
+                    az.replicationFactor = 0;
+                  }
+                });
         return result;
       }
       return placementInfo;
@@ -1203,12 +1319,8 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   }
 
   @Data
+  @JsonIgnoreProperties({"enableLoadBalancer", "exposingServiceState"})
   public static class K8sProviderSpecification {
-    @ApiModelProperty protected boolean enableLoadBalancer;
-
-    @ApiModelProperty
-    protected ExposingServiceState exposingServiceState = ExposingServiceState.UNEXPOSED;
-
     @ApiModelProperty protected String helmOverrides;
     @ApiModelProperty protected Map<String, String> azHelmOverrides;
   }
@@ -1301,6 +1413,12 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
         }
       }
       nodesSpecs.validate();
+      if (!isDedicated && nodesSpecs.hasMasterOverrides()) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            "nodesSpecs.regionNodesSpecs cannot have a masterSpecification for non-dedicated"
+                + " masters mode");
+      }
     }
   }
 
@@ -1637,11 +1755,23 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
                   + " Must be false.")
       private boolean enablePublic = false;
 
+      @ApiModelProperty(
+          value =
+              "DNS names that clients use to reach the load balancers, for example"
+                  + " db.example.com or *.db.example.com. YBA adds them, and the load balancer"
+                  + " address, to the server certs that its self-signed CA signs for the nodes"
+                  + " behind the load balancers. IP addresses are rejected. In an edit, leaving"
+                  + " this out keeps the current names, and an empty list clears them. To"
+                  + " change the names, the setting must also set enablePrivate to true.")
+      @Nullable
+      private List<String> dnsNames;
+
       @Override
       public ManagedLoadBalancerConfig clone() {
         ManagedLoadBalancerConfig newConfig = new ManagedLoadBalancerConfig();
         newConfig.enablePrivate = enablePrivate;
         newConfig.enablePublic = enablePublic;
+        newConfig.dnsNames = dnsNames == null ? null : new ArrayList<>(dnsNames);
         return newConfig;
       }
     }
@@ -1813,6 +1943,22 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
       return !CollectionUtils.isEmpty(providerSpecifications);
     }
 
+    /**
+     * Drops the master settings of the provider specs. {@link ProviderSpecification#validate}
+     * rejects them on a non-dedicated cluster, and leftover ones would apply again if dedicated
+     * mode is turned back on.
+     */
+    public void clearProviderMasterSpecifications() {
+      if (!isMulticloudSupport()) {
+        return;
+      }
+      for (ProviderSpecification spec : providerSpecifications) {
+        if (spec.getNodesSpecs() != null) {
+          spec.getNodesSpecs().clearMasterSpecifications();
+        }
+      }
+    }
+
     public ProviderSpecification getProviderSpecification(UUID providerUUID) {
       if (providerSpecifications == null) {
         throw new IllegalStateException("Provider specifications is null");
@@ -1874,6 +2020,22 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
             return tserverSpec != null ? tserverSpec.getK8SNodeResourceSpec() : null;
           },
           u -> u.tserverK8SNodeResourceSpec);
+    }
+
+    public String getAwsInstanceProfileForProvider(UUID providerUUID) {
+      return getProviderSpecProperty(
+          providerUUID, spec -> spec.awsInstanceProfile, u -> u.awsArnString);
+    }
+
+    public K8SNodeResourceSpec getMasterK8SNodeResourceSpec(UUID providerUUID) {
+      return getProviderSpecProperty(
+          providerUUID,
+          spec -> {
+            HierarchicalNodesSpec.NodeSpec masterSpec =
+                spec.getNodesSpecs().getNodesSpec().getMasterSpecification();
+            return masterSpec != null ? masterSpec.getK8SNodeResourceSpec() : null;
+          },
+          u -> u.masterK8SNodeResourceSpec);
     }
 
     public void setProviderInstanceTags(UUID providerUUID, Map<String, String> instanceTags) {
@@ -2540,6 +2702,16 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     }
 
     clusters.remove(cluster);
+  }
+
+  /** Changes the managed load balancer state; an empty state is saved as null. */
+  public void updateManagedLoadBalancerState(Consumer<ManagedLoadBalancerState> updater) {
+    ManagedLoadBalancerState state =
+        managedLoadBalancerState == null
+            ? new ManagedLoadBalancerState()
+            : managedLoadBalancerState;
+    updater.accept(state);
+    managedLoadBalancerState = state.isEmpty() ? null : state;
   }
 
   /**

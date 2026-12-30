@@ -1,4 +1,6 @@
 import { useContext } from 'react';
+import { getAzRankGetter, getClusterAzs, placementAzs } from '../leaderPreference';
+import { ExistingAz } from '../../create-universe/utils/placementAndAvailability';
 import { EditPlacementContext, EditPlacementContextMethods } from './EditPlacementContext';
 import {
   ClusterSpec,
@@ -166,11 +168,43 @@ const buildPlacementSpecFromRegionList = (
     cloud_list: [
       {
         ...cloud,
-        default_region: regionList[0]?.uuid ?? cloud.default_region,
+        // Only keep a default region the universe already has; never invent one.
+        default_region: regionList.some((r) => r.uuid === cloud.default_region)
+          ? cloud.default_region
+          : undefined,
         region_list: regionList
       }
     ]
   };
+};
+
+export const getExistingAzs = (
+  placementSpec: ClusterPlacementSpec,
+  cluster: ClusterSpec
+): Map<string, ExistingAz> => {
+  const rankOf = getAzRankGetter(getClusterAzs(cluster));
+  const azs = placementSpec.cloud_list
+    .flatMap((cloud) => cloud.region_list ?? [])
+    .flatMap((region) => region.az_list ?? []);
+  return new Map(
+    azs.map((az) => [
+      az.uuid,
+      {
+        leader_affinity: az.leader_affinity !== false,
+        leader_preference: az.leader_preference ?? 0,
+        rank: rankOf(az)
+      }
+    ])
+  );
+};
+
+/** True if an AZ of the cluster outside `placementSpec` (e.g. another geo partition) is excluded from leader affinity. */
+const hasExcludedAzOutside = (
+  cluster: ClusterSpec,
+  placementSpec: ClusterPlacementSpec
+): boolean => {
+  const edited = new Set(placementAzs(placementSpec).map((az) => az.uuid));
+  return getClusterAzs(cluster).some((az) => !edited.has(az.uuid) && az.leader_affinity === false);
 };
 
 export const buildPrimaryPlacementEditPayload = (
@@ -186,7 +220,9 @@ export const buildPrimaryPlacementEditPayload = (
   const regionList = getPlacementRegions(
     resilience,
     nodesAndAvailability?.availabilityZones,
-    nodesAndAvailability
+    nodesAndAvailability,
+    getExistingAzs(primaryCluster.placement_spec, primaryCluster),
+    hasExcludedAzOutside(primaryCluster, primaryCluster.placement_spec)
   );
 
   return {
@@ -239,7 +275,9 @@ export const buildGeoPartitionPlacementEditPayload = (
   const regionList = getPlacementRegions(
     resilience,
     nodesAndAvailability?.availabilityZones,
-    nodesAndAvailability
+    nodesAndAvailability,
+    getExistingAzs(selectedPartition.placement, primaryCluster),
+    hasExcludedAzOutside(primaryCluster, selectedPartition.placement)
   );
   const updatedPlacement = buildPlacementSpecFromRegionList(selectedPartition.placement, regionList);
   const effectiveReplicationFactor = getEffectiveReplicationFactorForResilience(

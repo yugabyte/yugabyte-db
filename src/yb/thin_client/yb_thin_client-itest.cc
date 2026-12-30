@@ -26,6 +26,7 @@
 #include <atomic>
 #include <future>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <thread>
@@ -119,8 +120,29 @@ struct ReadOutcome {
   std::vector<DecodedCell> cells;
   std::vector<uint8_t> paging_state;
   uint64_t used_read_time_ht = 0;
+  // Every op of the batch, in op order.
+  std::vector<ReadOutcome> ops;
 };
 
+void DecodeReadOp(const ybthin_read_op_result& op, ReadOutcome* out) {
+  out->n_rows = op.n_rows;
+  out->n_cols = op.n_cols;
+  out->cells.resize(op.n_rows * op.n_cols);
+  for (size_t idx = 0; idx < out->cells.size(); ++idx) {
+    const ybthin_cell& src = op.cells[idx];
+    DecodedCell& dst = out->cells[idx];
+    dst.tag = src.tag;
+    dst.int_value = src.int_value;
+    if (src.bytes && src.bytes_len) {
+      dst.bytes.assign(reinterpret_cast<const char*>(src.bytes), src.bytes_len);
+    }
+  }
+  if (op.paging_state) {
+    out->paging_state.assign(op.paging_state, op.paging_state + op.paging_state_len);
+  }
+}
+
+// Decodes every op of a batch into `ops`; `out` itself carries op 0, for single-op callers.
 void OnReadDone(void* ctx, ybthin_status status, ybthin_read_result* result) {
   auto* promise = static_cast<std::promise<ReadOutcome>*>(ctx);
   ReadOutcome out;
@@ -131,24 +153,12 @@ void OnReadDone(void* ctx, ybthin_status status, ybthin_read_result* result) {
   }
   if (result) {
     out.used_read_time_ht = result->used_read_time_ht;
-    // This test drives a single-op batch, so read results[0].
     if (result->n_ops > 0) {
-      const ybthin_read_op_result& op = result->results[0];
-      out.n_rows = op.n_rows;
-      out.n_cols = op.n_cols;
-      out.cells.resize(op.n_rows * op.n_cols);
-      for (size_t idx = 0; idx < out.cells.size(); ++idx) {
-        const ybthin_cell& src = op.cells[idx];
-        DecodedCell& dst = out.cells[idx];
-        dst.tag = src.tag;
-        dst.int_value = src.int_value;
-        if (src.bytes && src.bytes_len) {
-          dst.bytes.assign(reinterpret_cast<const char*>(src.bytes), src.bytes_len);
-        }
-      }
-      if (op.paging_state) {
-        out.paging_state.assign(op.paging_state, op.paging_state + op.paging_state_len);
-      }
+      DecodeReadOp(result->results[0], &out);
+    }
+    out.ops.resize(result->n_ops);
+    for (size_t op_idx = 0; op_idx < result->n_ops; ++op_idx) {
+      DecodeReadOp(result->results[op_idx], &out.ops[op_idx]);
     }
     ybthin_read_result_free(result);
   }
@@ -1446,6 +1456,90 @@ TEST_F(PgThinClientTest, RangeScanStopsAtTheEndOfItsKeyRange) {
   ybthin_client_destroy(client);
 }
 
+// Two scans batched into one Perform must be able to continue together. Both start in the first
+// tablet, so no batch-wide read time is picked and that tablet picks its own: the scan that stops
+// at its row limit reports it in its paging state, but the one that runs off the end of the tablet
+// gets a paging state with no read time. Its continuation must still carry the batch's time, or
+// the next batch mixes two read times and the shim refuses it.
+TEST_F(PgThinClientTest, BatchedScansContinueAcrossATabletBoundary) {
+  constexpr int kRows = 20;
+  constexpr int kSplitAt = 10;
+  constexpr int kRowAfter = 25;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE TABLE rs (r int, v int, PRIMARY KEY(r ASC)) SPLIT AT VALUES (($0))", kSplitAt));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO rs SELECT r, r FROM generate_series(0, $0) r", kRows - 1));
+  const TableOids oids{
+      ASSERT_RESULT(FetchOid(&conn, kDbOidQuery)),
+      ASSERT_RESULT(FetchOid(&conn, "SELECT 'rs'::regclass::oid"))};
+
+  auto client = ASSERT_RESULT(CreateThinClient({TServerAddr()}, nullptr, 60000));
+  auto table = ASSERT_RESULT(ThinTable::Open(client.get(), oids));
+  int32_t target_ids[] = {table.ColumnId(0)};
+
+  // The first scan reads the whole first tablet and stops at its end; the second stops at its row
+  // limit inside it.
+  constexpr uint64_t kLimits[] = {100, 3};
+  constexpr size_t kNumOps = std::size(kLimits);
+  std::vector<std::vector<uint8_t>> paging_states(kNumOps);
+  std::vector<std::vector<int64_t>> seen(kNumOps);
+  std::vector<size_t> active(kNumOps);
+  std::iota(active.begin(), active.end(), 0);
+  for (int round = 1; !active.empty(); ++round) {
+    SCOPED_TRACE(Format("round $0", round));
+    ASSERT_LT(round, 100) << "paging did not terminate";
+    std::vector<ybthin_read_op> ops;
+    for (auto op_idx : active) {
+      ybthin_read_op op = {};
+      op.table = table.get();
+      op.spec.target_ids = target_ids;
+      op.spec.n_targets = 1;
+      op.spec.limit = kLimits[op_idx];
+      op.spec.is_forward_scan = 1;
+      const auto& paging_state = paging_states[op_idx];
+      op.paging_state_in = paging_state.empty() ? nullptr : paging_state.data();
+      op.paging_state_in_len = paging_state.size();
+      ops.push_back(op);
+    }
+    std::promise<ReadOutcome> promise;
+    auto future = promise.get_future();
+    ybthin_read_async(
+        client.get(), ops.data(), ops.size(), /* options= */ nullptr, &OnReadDone, &promise);
+    auto out = future.get();
+    ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
+    ASSERT_EQ(out.ops.size(), active.size());
+    if (round == 1) {
+      ASSERT_EQ(out.ops[0].n_rows, static_cast<size_t>(kSplitAt))
+          << "the first scan should end at the tablet boundary";
+      ASSERT_EQ(out.ops[1].n_rows, kLimits[1]);
+      ASSERT_FALSE(out.ops[0].paging_state.empty());
+      ASSERT_FALSE(out.ops[1].paging_state.empty());
+      // Written after the batch's snapshot, so neither scan may see it.
+      ASSERT_OK(conn.ExecuteFormat("INSERT INTO rs VALUES ($0, $0)", kRowAfter));
+    }
+    std::vector<size_t> next;
+    for (size_t slot = 0; slot < active.size(); ++slot) {
+      const auto op_idx = active[slot];
+      auto& op_out = out.ops[slot];
+      for (const auto& cell : op_out.cells) {
+        seen[op_idx].push_back(cell.int_value);
+      }
+      paging_states[op_idx] = std::move(op_out.paging_state);
+      if (!paging_states[op_idx].empty()) {
+        next.push_back(op_idx);
+      }
+    }
+    active = std::move(next);
+  }
+
+  std::vector<int64_t> expected(kRows);
+  std::iota(expected.begin(), expected.end(), 0);
+  for (size_t op_idx = 0; op_idx < kNumOps; ++op_idx) {
+    ASSERT_EQ(seen[op_idx], expected) << "op " << op_idx;
+  }
+}
+
 // A write the server has ALREADY replicated must report success, not failure.
 //
 // DocDB dedupes writes on (client_id, request_id) and rejects a replay of an id it has already
@@ -2339,6 +2433,8 @@ TEST_F(PgThinClientFollowerReadTest, StaleReadIsServedByAFollower) {
 TEST_F(PgThinClientFollowerReadTest, LaggingFollowerHandsTheReadOver) {
   constexpr int kRows = 20;
   constexpr uint64_t kPageLimit = kRows / 2;
+  // Otherwise the load balancer can move the leader onto the frozen follower.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
   const auto oids = ASSERT_RESULT(CreateSingleTabletKeyTable());
   const auto replicas = ASSERT_RESULT(FindReplicas());
   const size_t lagging_idx = replicas.follower_idxs[0];
@@ -3241,22 +3337,6 @@ TEST_F(PgThinClientExternalTlsTest, UpsertAndReadOverTls) {
 class PgThinClientExternalFailoverTest : public PgThinClientExternalTest {
  protected:
   PgThinClientExternalFailoverTest() : PgThinClientExternalTest(/* encrypted= */ false) {}
-
-  // SIGSTOP lands asynchronously, so a tserver just paused may still answer the next RPC. Waits
-  // until all its threads have stopped.
-  static Status Freeze(ExternalDaemon* daemon) {
-    RETURN_NOT_OK(daemon->Pause());
-    return WaitFor(
-        [daemon]() -> Result<bool> {
-          siginfo_t info = {};
-          // WNOWAIT leaves the stop unreaped.
-          if (waitid(P_PID, daemon->pid(), &info, WSTOPPED | WNOHANG | WNOWAIT) != 0) {
-            return STATUS_FROM_ERRNO("waitid", errno);
-          }
-          return info.si_pid != 0;
-        },
-        10s * kTimeMultiplier, "tserver stops");
-  }
 };
 
 // A frozen tserver, like a partitioned pod, accepts connections but never answers, so every RPC to
@@ -3283,7 +3363,7 @@ TEST_F(PgThinClientExternalFailoverTest, WritesMoveOffAFrozenTserver) {
   }
 
   ScopedResumeExternalDaemon resume_frozen_ts(frozen_ts);
-  ASSERT_OK(Freeze(frozen_ts));
+  ASSERT_OK(frozen_ts->Pause());
   const auto frozen_at = CoarseMonoClock::Now();
 
   ASSERT_OK(UpsertKeysWithRetries(
@@ -3327,7 +3407,7 @@ TEST_F(PgThinClientExternalFailoverTest, PagedScanAcrossAFrozenTserver) {
   ASSERT_FALSE(first_page.paging_state.empty());
 
   ScopedResumeExternalDaemon resume_frozen_ts(frozen_ts);
-  ASSERT_OK(Freeze(frozen_ts));
+  ASSERT_OK(frozen_ts->Pause());
 
   {
     auto out = ReadKeys(
@@ -3378,7 +3458,7 @@ TEST_F(PgThinClientExternalFailoverTest, PageInFlightWhenItsTserverDies) {
   // Frozen, the tserver holds the page unanswered until it is killed. The guard resumes it if the
   // test fails first, so teardown can stop it.
   ScopedResumeExternalDaemon resume_dying_ts(dying_ts);
-  ASSERT_OK(Freeze(dying_ts));
+  ASSERT_OK(dying_ts->Pause());
   auto in_flight = StartReadKeys(
       client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state,
       /* options= */ nullptr);

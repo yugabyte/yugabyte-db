@@ -1,0 +1,45 @@
+title: AeonIntegrationSpec
+description: |
+  AeonIntegrationSpec
+
+  What a user sets on an Aeon integration: a connection to a YugabyteDB Anywhere integration in
+  YugabyteDB Aeon. Paste the service key YugabyteDB Aeon showed when the integration or the key was
+  created; YugabyteDB Anywhere reads the account, project and integration from it. Part of
+  AeonIntegration and AeonIntegrationReq.
+type: object
+required:
+  - name
+  - ybm_url
+properties:
+  name:
+    description: 'Name of the integration, unique per customer.'
+    type: string
+    example: aeon-prod
+    maxLength: 255
+  ybm_url:
+    description: URL of YugabyteDB Aeon.
+    type: string
+    example: 'https://cloud.yugabyte.com'
+  ingest_url:
+    description: |
+      URL collectors push data to. Defaults to YugabyteDB Aeon's ingest endpoint, the host of
+      ybm_url with "ingest." in front, which is also what it reads back as. Set it to reach
+      YugabyteDB Aeon some other way, such as through a private endpoint.
+    type: string
+    example: 'https://ingest.cloud.yugabyte.com'
+  metrics_scrape_interval_sec:
+    description: |
+      How often the DB nodes of the universes sending through this integration are scraped for it,
+      in seconds. Defaults to 30 on create; omit it on an edit to keep the stored value.
+    type: integer
+    format: int32
+    example: 30
+    maximum: 300
+    minimum: 10
+  service_key:
+    description: |
+      The integration's service key. Required on create. Omit it on an edit to keep the stored key;
+      a new key must belong to the same integration. Never returned.
+    type: string
+    format: password
+    writeOnly: true

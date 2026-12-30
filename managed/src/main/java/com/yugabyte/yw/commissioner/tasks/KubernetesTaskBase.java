@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.commissioner.tasks;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
@@ -20,6 +21,7 @@ import com.yugabyte.yw.common.KubernetesPartitions;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
@@ -32,9 +34,9 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AvailabilityZone;
-import com.yugabyte.yw.models.ExportTelemetryConfig;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.MetricSourceState;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -75,6 +77,8 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
 
   protected int leaderBacklistWaitTimeMs;
   protected boolean reconcilePgDataOwnershipToRoot = false;
+  // Set when upgradePodsTask queues a tserver roll that adds tservers to the leader blacklist.
+  private boolean leaderBlacklistQueued = false;
   public static final String K8S_NODE_YW_DATA_DIR = "/mnt/disk0/yw-data";
   protected final KubernetesManagerFactory kubernetesManagerFactory;
 
@@ -96,25 +100,28 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     return false; // TODO: Modify blacklist is disabled by default for k8s now for some reason.
   }
 
+  protected boolean isLeaderBlacklistQueued() {
+    return leaderBlacklistQueued;
+  }
+
   protected boolean isSkipPrechecks() {
     return false;
   }
 
   protected TelemetryConfig getDesiredTelemetryConfig() {
-    return ExportTelemetryConfig.getForUniverse(taskParams().getUniverseUUID())
-        .map(ExportTelemetryConfig::getTelemetryConfig)
-        .orElse(null);
+    return OtelCollectorUtil.getPersistedTelemetryConfig(taskParams().getUniverseUUID());
   }
 
   /**
    * A read-replica-only edit carries no primary cluster, and the primary is not edited by it. Adds
-   * a copy of the pre-edit primary to {@code target} when it has none.
+   * a copy of the pre-edit primary to {@code target} when it has none, first in the list: the
+   * checkpoint delta keeps the target's cluster order, so a rollback restores that order.
    */
   protected static void addPrimaryClusterIfMissing(
       UniverseDefinitionTaskParams target, UniverseDefinitionTaskParams before) {
     Cluster beforePrimary = before.getPrimaryCluster();
     if (target.getPrimaryCluster() == null && beforePrimary != null) {
-      target.clusters.add(Json.fromJson(Json.toJson(beforePrimary), Cluster.class));
+      target.clusters.add(0, Json.fromJson(Json.toJson(beforePrimary), Cluster.class));
     }
   }
 
@@ -199,11 +206,34 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
         universeName,
         placement,
         masterAddresses,
+        isReadOnlyCluster,
+        enableYbc,
+        true /* waitForReady */);
+  }
+
+  /**
+   * @param waitForReady false makes helm install return without waiting for every pod to be Ready;
+   *     the pods' containers are then waited for to run before the steps that use them.
+   */
+  public void createPodsTask(
+      String universeName,
+      KubernetesPlacement placement,
+      String masterAddresses,
+      boolean isReadOnlyCluster,
+      boolean enableYbc,
+      boolean waitForReady) {
+    createPodsTask(
+        universeName,
+        placement,
+        masterAddresses,
         null,
         null,
         new PlacementInfo(),
         isReadOnlyCluster,
-        enableYbc);
+        enableYbc,
+        false /* usePreviousGflagsChecksum */,
+        null /* skipAZs */,
+        waitForReady);
   }
 
   public void createPodsTask(
@@ -390,6 +420,13 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
         });
   }
 
+  /**
+   * @param skipAZs AZs this call does not touch.
+   *     <p>Used by an edit that fully moves serverType in those AZs. The full move builds their new
+   *     pods itself, so this call must not add pods to their old StatefulSets.
+   *     <p>Example: an edit changes the tserver storage class, which K8s cannot change on an
+   *     existing StatefulSet. The AZs are fully moved for tservers and passed here.
+   */
   public void createPodsTask(
       String universeName,
       KubernetesPlacement newPlacement,
@@ -401,6 +438,32 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       boolean enableYbc,
       boolean usePreviousGflagsChecksum,
       @Nullable Set<UUID> skipAZs) {
+    createPodsTask(
+        universeName,
+        newPlacement,
+        masterAddresses,
+        currPlacement,
+        serverType,
+        activeZones,
+        isReadOnlyCluster,
+        enableYbc,
+        usePreviousGflagsChecksum,
+        skipAZs,
+        true /* waitForReady */);
+  }
+
+  private void createPodsTask(
+      String universeName,
+      KubernetesPlacement newPlacement,
+      String masterAddresses,
+      KubernetesPlacement currPlacement,
+      ServerType serverType,
+      PlacementInfo activeZones,
+      boolean isReadOnlyCluster,
+      boolean enableYbc,
+      boolean usePreviousGflagsChecksum,
+      @Nullable Set<UUID> skipAZs,
+      boolean waitForReady) {
     String ybSoftwareVersion;
     Cluster primaryCluster;
 
@@ -470,6 +533,27 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
               isReadOnlyCluster ? ClusterType.ASYNC : ClusterType.PRIMARY);
     } catch (IOException e) {
       throw new RuntimeException("Parsing overrides failed!", e.getCause());
+    }
+
+    // The AZs that deploy into each AZ's namespace, which the AZs in one Kubernetes cluster share
+    // with the new naming style. The namespace and pull secret subtasks of all of them then apply
+    // the same labels. AZs in other clusters have their own namespace of the same name.
+    Map<String, PlacementInfo> placementPerNamespace = new HashMap<>();
+    Map<UUID, PlacementInfo> namespacePlacementPerAZ = new HashMap<>();
+    for (Entry<UUID, Map<String, String>> entry : newPlacement.configs.entrySet()) {
+      String clusterNamespace =
+          KubernetesUtil.getKubernetesNamespace(
+              isMultiAz,
+              taskParams().nodePrefix,
+              isMultiAz ? AvailabilityZone.get(entry.getKey()).getCode() : null,
+              entry.getValue(),
+              taskParams().useNewHelmNamingStyle,
+              isReadOnlyCluster,
+              true /* addKubeClusterPrefix */);
+      PlacementInfo namespacePlacement =
+          placementPerNamespace.computeIfAbsent(clusterNamespace, ns -> new PlacementInfo());
+      PlacementInfoUtil.addPlacementZone(entry.getKey(), namespacePlacement);
+      namespacePlacementPerAZ.put(entry.getKey(), namespacePlacement);
     }
 
     for (Entry<UUID, Map<String, String>> entry : newPlacement.configs.entrySet()) {
@@ -542,6 +626,10 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
         //    unchanged when only tservers are added).
         int tserverPartition = currNumTservers;
         int masterPartition = serverType == ServerType.MASTER ? currNumMasters : newNumMasters;
+        // Tservers are added after every master step, so the master StatefulSets already have the
+        // target disk spec, which can differ from the saved one after a full move of masters. An
+        // AZ that had no masters has no master StatefulSet yet, so its masters start with the
+        // target spec too.
         helmInstalls.addSubTask(
             createKubernetesExecutorTaskForServerType(
                 universeName,
@@ -558,7 +646,15 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
                 azOverrides,
                 isReadOnlyCluster,
                 enableYbc,
-                usePreviousGflagsChecksum));
+                usePreviousGflagsChecksum,
+                false /* namespacedServiceReleaseOwner */,
+                null /* ysqlMajorVersionUpgradeState */,
+                null /* moveParams */,
+                null /* oldMasterDiskSize */,
+                null /* oldTserverDiskSize */,
+                serverType == ServerType.TSERVER
+                    || currNumMasters == 0 /* useNewMasterDeviceInfo */,
+                false /* useNewTserverDeviceInfo */));
 
         // When adding masters, the number of tservers will be still the same as before.
         // They get added later.
@@ -584,6 +680,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
               createKubernetesExecutorTask(
                   universeName,
                   KubernetesCommandExecutor.CommandType.CREATE_NAMESPACE,
+                  namespacePlacementPerAZ.get(azUUID),
                   azCode,
                   config,
                   isReadOnlyCluster));
@@ -594,6 +691,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
             createKubernetesExecutorTask(
                 universeName,
                 KubernetesCommandExecutor.CommandType.APPLY_SECRET,
+                namespacePlacementPerAZ.get(azUUID),
                 azCode,
                 config,
                 isReadOnlyCluster));
@@ -605,7 +703,11 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
                 KubernetesCommandExecutor.CommandType.HELM_INSTALL,
                 tempPI,
                 azCode,
-                masterAddresses,
+                // A helm install with a master list starts masters that create a new universe
+                // (master_join_existing_universe=false). The masters an edit adds must join the
+                // existing one. The new AZ has no tservers yet, so the chart's own list reaches
+                // none.
+                edit && serverType == ServerType.MASTER ? "" : masterAddresses,
                 ybSoftwareVersion,
                 config,
                 universeOverrides,
@@ -613,7 +715,20 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
                 isReadOnlyCluster,
                 enableYbc,
                 false /* usePreviousGflagsChecksum */,
-                namespacedServiceReleaseOwner));
+                namespacedServiceReleaseOwner,
+                waitForReady));
+        // Without helm's wait, the steps after the install would read and copy into pods that may
+        // not exist or run yet.
+        if (!waitForReady) {
+          podsWait.addSubTask(
+              createKubernetesCheckPodNumTask(
+                  universeName,
+                  KubernetesCheckNumPod.CommandType.WAIT_FOR_RUNNING_PODS,
+                  azCode,
+                  config,
+                  newNumMasters + newNumTservers,
+                  isReadOnlyCluster));
+        }
 
         // Add zone to active configs.
         PlacementInfoUtil.addPlacementZone(azUUID, activeZones);
@@ -931,6 +1046,44 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     }
   }
 
+  /**
+   * @param waitForReady false makes the helm upgrades skip waiting for the pods to be Ready, as
+   *     universe create needs while a tserver readiness probe can't pass yet.
+   */
+  public void upgradePodsNonRestart(
+      String universeName,
+      KubernetesPlacement placement,
+      String masterAddresses,
+      ServerType serverType,
+      String softwareVersion,
+      String universeOverridesStr,
+      Map<String, String> azsOverrides,
+      boolean newNamingStyle,
+      boolean isReadOnlyCluster,
+      boolean enableYbc,
+      String ybcSoftwareVersion,
+      boolean waitForReady) {
+    upgradePodsNonRestart(
+        universeName,
+        placement,
+        masterAddresses,
+        serverType,
+        softwareVersion,
+        universeOverridesStr,
+        azsOverrides,
+        newNamingStyle,
+        isReadOnlyCluster,
+        enableYbc,
+        ybcSoftwareVersion,
+        null /* ysqlMajorVersionUpgradeState */,
+        null /* rootCAUUID */,
+        new HashSet<>() /* skipMasterAZs */,
+        new HashSet<>() /* skipTserverAZs */,
+        Collections.emptyMap() /* keepDiskSpecAZs */,
+        Collections.emptySet() /* newMasterSpecAZs */,
+        waitForReady);
+  }
+
   public void upgradePodsNonRestart(
       String universeName,
       KubernetesPlacement placement,
@@ -1035,6 +1188,108 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       UUID rootCAUUID,
       Set<UUID> skipMasterAZs,
       Set<UUID> skipTserverAZs) {
+    upgradePodsNonRestart(
+        universeName,
+        placement,
+        masterAddresses,
+        serverType,
+        softwareVersion,
+        universeOverridesStr,
+        azsOverrides,
+        newNamingStyle,
+        isReadOnlyCluster,
+        enableYbc,
+        ybcSoftwareVersion,
+        ysqlMajorVersionUpgradeState,
+        rootCAUUID,
+        skipMasterAZs,
+        skipTserverAZs,
+        Collections.emptyMap() /* keepDiskSpecAZs */,
+        Collections.emptySet() /* newMasterSpecAZs */);
+  }
+
+  /**
+   * @param skipMasterAZs AZs this call does not render. Read when serverType is MASTER or EITHER.
+   *     Each AZ is one helm release holding both its master and tserver StatefulSets, so a skipped
+   *     AZ is not rendered at all.
+   *     <p>Callers pass the AZs that another step of the edit renders. Example: in an edit that
+   *     changes the master storage class, the full move renders the AZs it moves, so the other
+   *     renders of that edit skip them.
+   * @param skipTserverAZs AZs this call does not render. Read instead of skipMasterAZs when
+   *     serverType is TSERVER, as for a read replica.
+   * @param keepDiskSpecAZs AZs to render with the disk spec their StatefulSets run with now, not
+   *     the edit's new spec. Pass the AZs whose StatefulSets the edit has not resized or replaced
+   *     yet when this render runs: K8s rejects a render that changes their volumeClaimTemplates.
+   *     <p>Storage class and volume count then come from the universe, and so does disk size by
+   *     default. If a disk resize earlier in the edit has already saved the new size there, the map
+   *     value holds the original size per server type; otherwise it is empty.
+   *     <p>Example: an edit replaces az-3 with az-4 and changes the storage class. The render
+   *     before the master removes still updates az-3, which the edit never moves, so az-3 is passed
+   *     here and keeps its current storage class.
+   * @param newMasterSpecAZs AZs of keepDiskSpecAZs that render the edit's master disk spec: AZs
+   *     that had no masters, whose master StatefulSet the edit creates with that spec.
+   */
+  public void upgradePodsNonRestart(
+      String universeName,
+      KubernetesPlacement placement,
+      String masterAddresses,
+      ServerType serverType,
+      String softwareVersion,
+      String universeOverridesStr,
+      Map<String, String> azsOverrides,
+      boolean newNamingStyle,
+      boolean isReadOnlyCluster,
+      boolean enableYbc,
+      String ybcSoftwareVersion,
+      YsqlMajorVersionUpgradeState ysqlMajorVersionUpgradeState,
+      UUID rootCAUUID,
+      Set<UUID> skipMasterAZs,
+      Set<UUID> skipTserverAZs,
+      Map<UUID, Map<ServerType, Integer>> keepDiskSpecAZs,
+      Set<UUID> newMasterSpecAZs) {
+    upgradePodsNonRestart(
+        universeName,
+        placement,
+        masterAddresses,
+        serverType,
+        softwareVersion,
+        universeOverridesStr,
+        azsOverrides,
+        newNamingStyle,
+        isReadOnlyCluster,
+        enableYbc,
+        ybcSoftwareVersion,
+        ysqlMajorVersionUpgradeState,
+        rootCAUUID,
+        skipMasterAZs,
+        skipTserverAZs,
+        keepDiskSpecAZs,
+        newMasterSpecAZs,
+        true /* waitForReady */);
+  }
+
+  /**
+   * @param waitForReady false makes the helm upgrades skip waiting for the pods to be Ready.
+   */
+  public void upgradePodsNonRestart(
+      String universeName,
+      KubernetesPlacement placement,
+      String masterAddresses,
+      ServerType serverType,
+      String softwareVersion,
+      String universeOverridesStr,
+      Map<String, String> azsOverrides,
+      boolean newNamingStyle,
+      boolean isReadOnlyCluster,
+      boolean enableYbc,
+      String ybcSoftwareVersion,
+      YsqlMajorVersionUpgradeState ysqlMajorVersionUpgradeState,
+      UUID rootCAUUID,
+      Set<UUID> skipMasterAZs,
+      Set<UUID> skipTserverAZs,
+      Map<UUID, Map<ServerType, Integer>> keepDiskSpecAZs,
+      Set<UUID> newMasterSpecAZs,
+      boolean waitForReady) {
     Cluster primaryCluster = taskParams().getPrimaryCluster();
     if (primaryCluster == null) {
       primaryCluster =
@@ -1042,9 +1297,13 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
               .getUniverseDetails()
               .getPrimaryCluster();
     }
+    // An edit of the primary alone also renders the read replica's Secrets, and its task params
+    // have no read replica cluster.
+    List<Cluster> readOnlyClusters =
+        readOnlyClustersOrUniverse(Universe.getOrBadRequest(taskParams().getUniverseUUID()));
     Provider provider =
         isReadOnlyCluster
-            ? Util.getSingleProvider(taskParams().getReadOnlyClusters().get(0))
+            ? Util.getSingleProvider(readOnlyClusters.get(0))
             : Util.getSingleProvider(primaryCluster);
     boolean isMultiAz = PlacementInfoUtil.isMultiAZ(provider);
 
@@ -1101,14 +1360,29 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
                       isReadOnlyCluster,
                       enableYbc,
                       ysqlMajorVersionUpgradeState,
-                      rootCAUUID));
+                      rootCAUUID,
+                      keepDiskSpecAZs.get(azUUID),
+                      newMasterSpecAZs.contains(azUUID),
+                      waitForReady));
             });
     getRunnableTask().addSubTaskGroup(helmUpgrade);
-    // Wait for gflags change to be reflected on mounted locations
+    createGflagsSyncWaitTask();
+  }
+
+  /** Waits for kubelet to sync the rendered gflags Secrets into the running pods. */
+  protected void createGflagsSyncWaitTask() {
     createWaitForDurationSubtask(
             taskParams().getUniverseUUID(),
             Duration.ofSeconds(confGetter.getGlobalConf(GlobalConfKeys.waitForK8sGFlagSyncSec)))
         .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+  }
+
+  /** The task params' read-only clusters, or the universe's when the params have none. */
+  private List<Cluster> readOnlyClustersOrUniverse(Universe universe) {
+    List<Cluster> readOnlyClusters = taskParams().getReadOnlyClusters();
+    return readOnlyClusters.isEmpty()
+        ? universe.getUniverseDetails().getReadOnlyClusters()
+        : readOnlyClusters;
   }
 
   private Map<UUID, ServerType> getServersToUpdateAzMap(
@@ -1134,6 +1408,35 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
           .forEach(azUUID -> serversToUpdate.put(azUUID, ServerType.TSERVER));
     }
     return serversToUpdate;
+  }
+
+  /**
+   * For releases installed without helm's Ready wait, waits for what helm would have checked: the
+   * master and tserver StatefulSets reporting all replicas ready, and every LoadBalancer service
+   * addressed.
+   */
+  public void createWaitForReadyReleasesTask(
+      String universeName, KubernetesPlacement placement, boolean isReadOnlyCluster) {
+    Cluster cluster =
+        isReadOnlyCluster
+            ? taskParams().getReadOnlyClusters().get(0)
+            : taskParams().getPrimaryCluster();
+    boolean isMultiAz = PlacementInfoUtil.isMultiAZ(Util.getSingleProvider(cluster));
+    SubTaskGroup waitForReleases =
+        createSubTaskGroup(
+            KubernetesCheckNumPod.CommandType.WAIT_FOR_READY_RELEASE.getSubTaskGroupName(),
+            SubTaskGroupType.ConfigureUniverse);
+    placement.configs.forEach(
+        (azUUID, config) ->
+            waitForReleases.addSubTask(
+                createKubernetesReadyReleaseTask(
+                    universeName,
+                    isMultiAz ? AvailabilityZone.getOrBadRequest(azUUID).getCode() : null,
+                    config,
+                    placement.masters.getOrDefault(azUUID, 0),
+                    placement.tservers.getOrDefault(azUUID, 0),
+                    isReadOnlyCluster)));
+    getRunnableTask().addSubTaskGroup(waitForReleases);
   }
 
   private void waitForAllServerTypePodsTask(
@@ -1270,6 +1573,43 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
         useNewTserverDeviceInfo);
   }
 
+  /**
+   * The AZ whose single master is the only one in the zone the DB prefers most for master
+   * leadership, or null. The DB's sys catalog affinity pass hands leadership back to such a master
+   * within seconds, so a stepdown off it never sticks.
+   */
+  @VisibleForTesting
+  @Nullable
+  static UUID onlyMasterInBestLeaderZone(PlacementInfo placementInfo, Map<UUID, Integer> masters) {
+    boolean ranked = placementInfo.hasRankOrdering();
+    Map<UUID, Integer> scores =
+        masters.entrySet().stream()
+            .filter(e -> e.getValue() > 0)
+            .collect(
+                Collectors.toMap(
+                    Entry::getKey,
+                    e -> leaderZoneScore(placementInfo.findByAZUUID(e.getKey()), ranked)));
+    if (scores.isEmpty()) {
+      return null;
+    }
+    int best = Collections.min(scores.values());
+    List<UUID> bestAZs =
+        scores.keySet().stream().filter(az -> scores.get(az) == best).collect(Collectors.toList());
+    return bestAZs.size() == 1 && masters.get(bestAZs.get(0)) == 1 ? bestAZs.get(0) : null;
+  }
+
+  /**
+   * Lower is preferred, as in the DB's GetMoreEligibleSysCatalogLeaders. Scores zones the way YBA
+   * configures them: by leaderPreference rank when any zone has one, otherwise preferred
+   * (isAffinitized) ahead of the rest.
+   */
+  private static int leaderZoneScore(@Nullable PlacementAZ az, boolean ranked) {
+    if (ranked) {
+      return az != null && az.leaderPreference > 0 ? az.leaderPreference : Integer.MAX_VALUE;
+    }
+    return az != null && az.isAffinitized ? 0 : 1;
+  }
+
   public void upgradePodsTask(
       String universeName,
       KubernetesPlacement newPlacement,
@@ -1327,10 +1667,22 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
                       Function.identity(), serversToUpdate::get, (a, b) -> a, LinkedHashMap::new));
     }
 
-    if (serverType == ServerType.TSERVER && !edit) {
+    if (serverType == ServerType.TSERVER) {
       // clear blacklist
       clearLeaderBlacklistIfAvailable(SubTaskGroupType.ConfigureUniverse);
     }
+
+    // With a single master there is nowhere to move leadership.
+    boolean stepDownMasterLeader =
+        serverType == ServerType.MASTER
+            && !isReadOnlyCluster
+            && newPlacement.masters.values().stream().mapToInt(Integer::intValue).sum() > 1
+            && confGetter.getConfForScope(
+                getUniverse(), UniverseConfKeys.ybUpgradeStepDownMasterLeader);
+    UUID noStepDownAz =
+        stepDownMasterLeader
+            ? onlyMasterInBestLeaderZone(newPlacement.placementInfo, newPlacement.masters)
+            : null;
 
     Map<String, Object> universeOverrides = HelmUtils.convertYamlToMap(universeOverridesStr);
     for (Entry<UUID, Integer> entry : serversToUpdate.entrySet()) {
@@ -1340,6 +1692,11 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       if (CollectionUtils.isNotEmpty(skipAZs) && skipAZs.contains(azUUID)) {
         log.debug("Skipping upgrade pods task for AZ {}", azUUID);
         continue;
+      }
+
+      boolean stepDownInAz = stepDownMasterLeader && !azUUID.equals(noStepDownAz);
+      if (stepDownMasterLeader && !stepDownInAz) {
+        log.info("Skipping master leader stepdown in AZ {}: leadership would return", azUUID);
       }
 
       PlacementInfo tempPI = new PlacementInfo();
@@ -1412,6 +1769,14 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
                 node, serverTypes, SubTaskGroupType.ConfigureUniverse, true, softwareVersion);
           }
         }
+        if (stepDownInAz) {
+          // Not a check, so it runs even when prechecks are skipped. Without it the pod restart
+          // takes the leader down and the other masters wait out failure detection to elect one.
+          for (NodeDetails node : nodeList) {
+            createMasterLeaderStepdownTask(node.nodeName)
+                .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+          }
+        }
         if (!isReadOnlyCluster && !isSkipPrechecks()) {
           createCheckNodesAreSafeToTakeDownTask(
               Collections.singletonList(
@@ -1419,8 +1784,9 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
               softwareVersion,
               false);
         }
-        if (serverType == ServerType.TSERVER && !edit) {
-          addLeaderBlackListIfAvailable(nodeList, SubTaskGroupType.ConfigureUniverse);
+        if (serverType == ServerType.TSERVER) {
+          leaderBlacklistQueued |=
+              addLeaderBlackListIfAvailable(nodeList, SubTaskGroupType.ConfigureUniverse);
         }
         if (commandType == CommandType.POD_DELETE) {
           addParallelTasks(
@@ -1551,7 +1917,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
           createSetActiveUniverseKeysTask().setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
         }
 
-        if (serverType == ServerType.TSERVER && !edit) {
+        if (serverType == ServerType.TSERVER) {
           removeFromLeaderBlackListIfAvailable(nodeList, SubTaskGroupType.ConfigureUniverse);
         }
         // Create post upgrade subtasks
@@ -1586,8 +1952,6 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
         null /* skipAZs */);
   }
 
-  // Pod deletion subtasks for non-full move edit oprations
-  // Note: Pods delete for K8s full move case is handled separately in its own set of subtasks
   public void deletePodsTask(
       String universeName,
       KubernetesPlacement currPlacement,
@@ -1601,6 +1965,81 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       boolean enableYbc,
       boolean usePreviousGflagsChecksum,
       Set<UUID> skipAZs) {
+    deletePodsTask(
+        universeName,
+        currPlacement,
+        masterAddresses,
+        newPlacement,
+        instanceTypeChanged,
+        isMultiAz,
+        provider,
+        isReadOnlyCluster,
+        newNamingStyle,
+        enableYbc,
+        usePreviousGflagsChecksum,
+        skipAZs,
+        false /* useNewMasterDeviceInfo */);
+  }
+
+  /**
+   * Deletes the PVCs of the tservers a scale-down of the AZ removes. K8s keeps them, those tservers
+   * are drained, and a later scale-up would reattach a PVC with the removed tserver's data and
+   * UUID. The cleanup waits for the AZ's tservers to be ready, so it runs only where tservers drop.
+   */
+  private void addTserverPvcDeletes(
+      SubTaskGroup tserverPvcDeletes,
+      String universeName,
+      String azCode,
+      Map<String, String> config,
+      KubernetesPlacement currPlacement,
+      KubernetesPlacement newPlacement,
+      UUID azUUID,
+      boolean isReadOnlyCluster) {
+    int newNumTservers = newPlacement.tservers.getOrDefault(azUUID, 0);
+    if (newNumTservers >= currPlacement.tservers.getOrDefault(azUUID, 0)) {
+      return;
+    }
+    tserverPvcDeletes.addSubTask(
+        garbageCollectVolumes(
+            universeName,
+            taskParams().nodePrefix,
+            azCode,
+            config,
+            ServerType.TSERVER,
+            newNumTservers,
+            isReadOnlyCluster,
+            taskParams().useNewHelmNamingStyle,
+            taskParams().getUniverseUUID()));
+  }
+
+  // Pod deletion subtasks for non-full move edit oprations
+  // Note: Pods delete for K8s full move case is handled separately in its own set of subtasks
+  /**
+   * @param skipAZs AZs this call does not touch.
+   *     <p>Used by an edit that fully moves tservers in those AZs. The full move deletes their old
+   *     StatefulSets itself.
+   * @param useNewMasterDeviceInfo true to render the master disk spec from the edit, false to
+   *     render the saved one.
+   *     <p>Pass true only where the edit's master disk spec is what every master StatefulSet runs.
+   *     That holds after any edit: a size change is resized in place and saved, and any other
+   *     master disk change fully moves every AZ that keeps masters. K8s rejects changing a
+   *     StatefulSet's disk spec.
+   *     <p>Example: an edit changes the master storage class and removes tservers.
+   */
+  public void deletePodsTask(
+      String universeName,
+      KubernetesPlacement currPlacement,
+      String masterAddresses,
+      KubernetesPlacement newPlacement,
+      boolean instanceTypeChanged,
+      boolean isMultiAz,
+      Provider provider,
+      boolean isReadOnlyCluster,
+      boolean newNamingStyle,
+      boolean enableYbc,
+      boolean usePreviousGflagsChecksum,
+      Set<UUID> skipAZs,
+      boolean useNewMasterDeviceInfo) {
     Cluster primaryCluster = taskParams().getPrimaryCluster();
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     if (primaryCluster == null) {
@@ -1631,6 +2070,11 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
             KubernetesCommandExecutor.CommandType.VOLUME_DELETE_SHELL_MODE_MASTER
                 .getSubTaskGroupName());
     pvcDeletes.setSubTaskGroupType(SubTaskGroupType.RemovingUnusedServers);
+    SubTaskGroup tserverPvcDeletes =
+        createSubTaskGroup(
+            KubernetesCommandExecutor.CommandType.VOLUME_DELETE_SHELL_MODE_MASTER
+                .getSubTaskGroupName());
+    tserverPvcDeletes.setSubTaskGroupType(SubTaskGroupType.RemovingUnusedServers);
     SubTaskGroup podsWait =
         createSubTaskGroup(KubernetesCheckNumPod.CommandType.WAIT_FOR_PODS.getSubTaskGroupName());
     podsWait.setSubTaskGroupType(SubTaskGroupType.RemovingUnusedServers);
@@ -1659,6 +2103,17 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       if (edit) {
         keepDeployment = newPlacement.configs.containsKey(azUUID);
         if (keepDeployment && instanceTypeChanged) {
+          // With a resource change, the rolling upgrade has already scaled this AZ down. Only the
+          // PVC cleanup is left.
+          addTserverPvcDeletes(
+              tserverPvcDeletes,
+              universeName,
+              azCode,
+              config,
+              currPlacement,
+              newPlacement,
+              azUUID,
+              isReadOnlyCluster);
           continue;
         }
       }
@@ -1703,7 +2158,13 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
                 isReadOnlyCluster,
                 enableYbc,
                 usePreviousGflagsChecksum,
-                false /* namespacedServiceReleaseOwner */));
+                false /* namespacedServiceReleaseOwner */,
+                null /* ysqlMajorVersionUpgradeState */,
+                null /* moveParams */,
+                null /* oldMasterDiskSize */,
+                null /* oldTserverDiskSize */,
+                useNewMasterDeviceInfo,
+                false /* useNewTserverDeviceInfo */));
 
         podsWait.addSubTask(
             createKubernetesCheckPodNumTask(
@@ -1713,6 +2174,15 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
                 config,
                 newPlacement.tservers.get(azUUID) + newPlacement.masters.getOrDefault(azUUID, 0),
                 isReadOnlyCluster));
+        addTserverPvcDeletes(
+            tserverPvcDeletes,
+            universeName,
+            azCode,
+            config,
+            currPlacement,
+            newPlacement,
+            azUUID,
+            isReadOnlyCluster);
         // New Masters are up, garbage colllect the extra master volumes now.
         // Read-only clusters have no master StatefulSets/PVCs, so skip master volume GC there.
         if (!isReadOnlyCluster) {
@@ -1767,6 +2237,66 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     getRunnableTask().addSubTaskGroup(namespaceDeletes);
     getRunnableTask().addSubTaskGroup(podsWait);
     getRunnableTask().addSubTaskGroup(pvcDeletes);
+    getRunnableTask().addSubTaskGroup(tserverPvcDeletes);
+  }
+
+  /**
+   * The given tservers to add (named as {@link #getPodsToAdd} names them), each with the address
+   * and RPC port its pod will have, as POD_INFO records them. The server blacklist needs addresses,
+   * and these pods may not exist yet.
+   */
+  protected Set<NodeDetails> withPodAddresses(
+      Universe universe,
+      UUID clusterUuid,
+      PlacementInfo pi,
+      Map<UUID, Set<NodeDetails>> tserversToAddAzMap,
+      boolean isMultiAz,
+      boolean isReadOnlyCluster) {
+    // The namespace comes from the config the pods are created with, which can be set above the
+    // zone. The zone's own config is not enough.
+    Map<UUID, Map<String, String>> azToConfig = KubernetesUtil.getConfigPerAZ(pi);
+    Map<UUID, String> azToDomain = KubernetesUtil.getDomainPerAZ(pi);
+    int tserverRpcPort = universe.getUniverseDetails().communicationPorts.tserverRpcPort;
+    Set<NodeDetails> tservers = new HashSet<>();
+    tserversToAddAzMap.forEach(
+        (azUuid, pods) -> {
+          AvailabilityZone az = AvailabilityZone.getOrBadRequest(azUuid);
+          String namespace =
+              KubernetesUtil.getKubernetesNamespace(
+                  isMultiAz,
+                  taskParams().nodePrefix,
+                  az.getCode(),
+                  azToConfig.get(azUuid),
+                  taskParams().useNewHelmNamingStyle,
+                  isReadOnlyCluster);
+          String helmFullName =
+              KubernetesUtil.getHelmFullNameWithSuffix(
+                  isMultiAz,
+                  taskParams().nodePrefix,
+                  universe.getName(),
+                  az.getCode(),
+                  taskParams().useNewHelmNamingStyle,
+                  isReadOnlyCluster);
+          for (NodeDetails pod : pods) {
+            String hostname = KubernetesUtil.getPodHostname(pod.nodeName, helmFullName);
+            NodeDetails tserver = new NodeDetails();
+            tserver.nodeName = pod.nodeName;
+            tserver.azUuid = azUuid;
+            tserver.placementUuid = clusterUuid;
+            tserver.tserverRpcPort = tserverRpcPort;
+            tserver.cloudInfo = new CloudSpecificInfo();
+            tserver.cloudInfo.private_ip =
+                KubernetesUtil.getPodAddress(
+                    az,
+                    hostname,
+                    helmFullName,
+                    ServerType.TSERVER,
+                    namespace,
+                    azToDomain.get(azUuid));
+            tservers.add(tserver);
+          }
+        });
+    return tservers;
   }
 
   /*
@@ -1888,7 +2418,6 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     return podsToRemove;
   }
 
-  // Create Kubernetes Executor task for creating the namespaces and pull secrets.
   public KubernetesCommandExecutor createKubernetesExecutorTask(
       String universeName,
       KubernetesCommandExecutor.CommandType commandType,
@@ -1896,7 +2425,20 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       Map<String, String> config,
       boolean isReadOnlyCluster) {
     return createKubernetesExecutorTask(
-        universeName, commandType, null, az, null, null, config, null, null, isReadOnlyCluster);
+        universeName, commandType, null, az, config, isReadOnlyCluster);
+  }
+
+  // Create Kubernetes Executor task for creating the namespaces and pull secrets. pi holds the AZs
+  // that deploy into the namespace, whose helm commonLabels the namespace and pull secret get.
+  public KubernetesCommandExecutor createKubernetesExecutorTask(
+      String universeName,
+      KubernetesCommandExecutor.CommandType commandType,
+      PlacementInfo pi,
+      String az,
+      Map<String, String> config,
+      boolean isReadOnlyCluster) {
+    return createKubernetesExecutorTask(
+        universeName, commandType, pi, az, null, null, config, null, null, isReadOnlyCluster);
   }
 
   public KubernetesCommandExecutor createKubernetesExecutorTask(
@@ -1967,6 +2509,38 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       boolean enableYbc,
       boolean usePreviousGflagsChecksum,
       boolean namespacedServiceReleaseOwner) {
+    return createKubernetesExecutorTask(
+        universeName,
+        commandType,
+        pi,
+        az,
+        masterAddresses,
+        ybSoftwareVersion,
+        config,
+        universeOverrides,
+        azOverrides,
+        isReadOnlyCluster,
+        enableYbc,
+        usePreviousGflagsChecksum,
+        namespacedServiceReleaseOwner,
+        true /* waitForReady */);
+  }
+
+  public KubernetesCommandExecutor createKubernetesExecutorTask(
+      String universeName,
+      CommandType commandType,
+      PlacementInfo pi,
+      String az,
+      String masterAddresses,
+      String ybSoftwareVersion,
+      Map<String, String> config,
+      Map<String, Object> universeOverrides,
+      Map<String, Object> azOverrides,
+      boolean isReadOnlyCluster,
+      boolean enableYbc,
+      boolean usePreviousGflagsChecksum,
+      boolean namespacedServiceReleaseOwner,
+      boolean waitForReady) {
     return createKubernetesExecutorTaskForServerType(
         universeName,
         commandType,
@@ -1983,7 +2557,14 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
         isReadOnlyCluster,
         enableYbc,
         usePreviousGflagsChecksum,
-        namespacedServiceReleaseOwner);
+        namespacedServiceReleaseOwner,
+        null /* ysqlMajorVersionUpgradeState */,
+        null /* moveParams */,
+        null /* oldMasterDiskSize */,
+        null /* oldTserverDiskSize */,
+        false /* useNewMasterDeviceInfo */,
+        false /* useNewTserverDeviceInfo */,
+        waitForReady);
   }
 
   public void installYbcOnThePods(
@@ -2137,9 +2718,43 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       boolean isReadOnlyCluster,
       boolean useNewHelmNamingStyle,
       UUID universeUUID) {
+    return garbageCollectVolumes(
+        universeName,
+        nodePrefix,
+        azCode,
+        config,
+        ServerType.MASTER,
+        newPlacementAzMasterCount,
+        isReadOnlyCluster,
+        useNewHelmNamingStyle,
+        universeUUID);
+  }
+
+  /**
+   * Deletes the PVCs of serverType in the AZ that no running pod uses.
+   *
+   * @param serverType the server type whose PVCs to delete.
+   *     <p>TSERVER is used after tservers are removed. K8s keeps a removed pod's PVC, and a later
+   *     scale-up reuses it.
+   *     <p>Example: az-1 goes from 3 tservers to 2. If az-1 later goes back to 3, the new pod
+   *     mounts the removed tserver's PVC and comes up with its old data and UUID.
+   * @param podCount how many pods of serverType the AZ has after the edit. The task first waits for
+   *     that many pods, so a pod that is still starting cannot make its PVC look unused.
+   */
+  public KubernetesCommandExecutor garbageCollectVolumes(
+      String universeName,
+      String nodePrefix,
+      String azCode,
+      Map<String, String> config,
+      ServerType serverType,
+      int podCount,
+      boolean isReadOnlyCluster,
+      boolean useNewHelmNamingStyle,
+      UUID universeUUID) {
     KubernetesCommandExecutor.Params params = new KubernetesCommandExecutor.Params();
     params.universeName = universeName;
     params.commandType = KubernetesCommandExecutor.CommandType.VOLUME_DELETE_SHELL_MODE_MASTER;
+    params.serverType = serverType;
     params.azCode = azCode;
     params.helmReleaseName =
         KubernetesUtil.getHelmReleaseName(
@@ -2149,7 +2764,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
             isReadOnlyCluster,
             useNewHelmNamingStyle);
     params.config = config;
-    params.newPlacementAzMasterCount = newPlacementAzMasterCount;
+    params.newPlacementAzMasterCount = podCount;
     String namespace =
         KubernetesUtil.getKubernetesNamespace(
             nodePrefix, azCode, config, useNewHelmNamingStyle, isReadOnlyCluster);
@@ -2288,16 +2903,66 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       @Nullable Integer oldTserverDiskSize,
       boolean useNewMasterDeviceInfo,
       boolean useNewTserverDeviceInfo) {
+    return createKubernetesExecutorTaskForServerType(
+        universeName,
+        commandType,
+        pi,
+        az,
+        masterAddresses,
+        ybSoftwareVersion,
+        serverType,
+        config,
+        masterPartition,
+        tserverPartition,
+        universeOverrides,
+        azOverrides,
+        isReadOnlyCluster,
+        enableYbc,
+        usePreviousGflagsChecksum,
+        namespacedServiceReleaseOwner,
+        ysqlMajorVersionUpgradeState,
+        moveParams,
+        oldMasterDiskSize,
+        oldTserverDiskSize,
+        useNewMasterDeviceInfo,
+        useNewTserverDeviceInfo,
+        true /* waitForReady */);
+  }
+
+  /**
+   * @param waitForReady false makes a helm install or upgrade skip waiting for pods to be Ready.
+   */
+  public KubernetesCommandExecutor createKubernetesExecutorTaskForServerType(
+      String universeName,
+      KubernetesCommandExecutor.CommandType commandType,
+      PlacementInfo pi,
+      String az,
+      String masterAddresses,
+      String ybSoftwareVersion,
+      ServerType serverType,
+      Map<String, String> config,
+      int masterPartition,
+      int tserverPartition,
+      Map<String, Object> universeOverrides,
+      Map<String, Object> azOverrides,
+      boolean isReadOnlyCluster,
+      boolean enableYbc,
+      boolean usePreviousGflagsChecksum,
+      boolean namespacedServiceReleaseOwner,
+      YsqlMajorVersionUpgradeState ysqlMajorVersionUpgradeState,
+      FullMoveParams moveParams,
+      @Nullable Integer oldMasterDiskSize,
+      @Nullable Integer oldTserverDiskSize,
+      boolean useNewMasterDeviceInfo,
+      boolean useNewTserverDeviceInfo,
+      boolean waitForReady) {
     KubernetesCommandExecutor.Params params = new KubernetesCommandExecutor.Params();
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     Cluster primaryCluster = taskParams().getPrimaryCluster();
     if (primaryCluster == null) {
       primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
     }
-    List<Cluster> readonlyClusters = taskParams().getReadOnlyClusters();
-    if (readonlyClusters.isEmpty()) {
-      readonlyClusters = universe.getUniverseDetails().getReadOnlyClusters();
-    }
+    List<Cluster> readonlyClusters = readOnlyClustersOrUniverse(universe);
     params.providerUUID =
         isReadOnlyCluster
             ? Util.getSingleProviderUUID(readonlyClusters.get(0))
@@ -2306,6 +2971,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     params.commandType = commandType;
     params.setUniverseUUID(taskParams().getUniverseUUID());
     params.azCode = az;
+    params.waitForReady = waitForReady;
     params.helmReleaseName =
         KubernetesUtil.getHelmReleaseName(
             taskParams().nodePrefix,
@@ -2915,10 +3581,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     if (primaryCluster == null) {
       primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
     }
-    List<Cluster> readonlyClusters = taskParams().getReadOnlyClusters();
-    if (readonlyClusters.isEmpty()) {
-      readonlyClusters = universe.getUniverseDetails().getReadOnlyClusters();
-    }
+    List<Cluster> readonlyClusters = readOnlyClustersOrUniverse(universe);
     params.providerUUID =
         isReadOnlyCluster
             ? Util.getSingleProviderUUID(readonlyClusters.get(0))
@@ -3079,10 +3742,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     if (primaryCluster == null) {
       primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
     }
-    List<Cluster> readonlyClusters = taskParams().getReadOnlyClusters();
-    if (readonlyClusters.isEmpty()) {
-      readonlyClusters = universe.getUniverseDetails().getReadOnlyClusters();
-    }
+    List<Cluster> readonlyClusters = readOnlyClustersOrUniverse(universe);
     params.providerUUID =
         isReadOnlyCluster
             ? Util.getSingleProviderUUID(readonlyClusters.get(0))
@@ -3160,16 +3820,61 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       boolean enableYbc,
       YsqlMajorVersionUpgradeState ysqlMajorVersionUpgradeState,
       UUID rootCAUUID) {
+    return getSingleNonRestartKubernetesExecutorTaskForServerTypeTask(
+        universeName,
+        pi,
+        az,
+        masterAddresses,
+        ybSoftwareVersion,
+        serverType,
+        masterPartition,
+        tserverPartition,
+        config,
+        universeOverrides,
+        azOverrides,
+        isReadOnlyCluster,
+        enableYbc,
+        ysqlMajorVersionUpgradeState,
+        rootCAUUID,
+        null /* keptDiskSizes */,
+        false /* newMasterSpec */,
+        true /* waitForReady */);
+  }
+
+  /**
+   * @param keptDiskSizes null to render the edit's new disk spec. Non-null to render the spec the
+   *     StatefulSets run with now: storage class and volume count from the universe, and disk size
+   *     from this map per server type, or from the universe when the map has none. See
+   *     keepDiskSpecAZs in upgradePodsNonRestart.
+   * @param newMasterSpec with keptDiskSizes, render the edit's master disk spec and keep only the
+   *     tserver's. See newMasterSpecAZs in upgradePodsNonRestart.
+   */
+  public KubernetesCommandExecutor getSingleNonRestartKubernetesExecutorTaskForServerTypeTask(
+      String universeName,
+      PlacementInfo pi,
+      String az,
+      String masterAddresses,
+      String ybSoftwareVersion,
+      ServerType serverType,
+      int masterPartition,
+      int tserverPartition,
+      Map<String, String> config,
+      Map<String, Object> universeOverrides,
+      Map<String, Object> azOverrides,
+      boolean isReadOnlyCluster,
+      boolean enableYbc,
+      YsqlMajorVersionUpgradeState ysqlMajorVersionUpgradeState,
+      UUID rootCAUUID,
+      @Nullable Map<ServerType, Integer> keptDiskSizes,
+      boolean newMasterSpec,
+      boolean waitForReady) {
     KubernetesCommandExecutor.Params params = new KubernetesCommandExecutor.Params();
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     Cluster primaryCluster = taskParams().getPrimaryCluster();
     if (primaryCluster == null) {
       primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
     }
-    List<Cluster> readonlyClusters = taskParams().getReadOnlyClusters();
-    if (readonlyClusters.isEmpty()) {
-      readonlyClusters = universe.getUniverseDetails().getReadOnlyClusters();
-    }
+    List<Cluster> readonlyClusters = readOnlyClustersOrUniverse(universe);
     params.providerUUID =
         isReadOnlyCluster
             ? Util.getSingleProviderUUID(readonlyClusters.get(0))
@@ -3177,6 +3882,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     params.commandType = CommandType.HELM_UPGRADE;
     params.setUniverseUUID(taskParams().getUniverseUUID());
     params.azCode = az;
+    params.waitForReady = waitForReady;
     params.helmReleaseName =
         KubernetesUtil.getHelmReleaseName(
             taskParams().nodePrefix,
@@ -3188,6 +3894,20 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     params.azOverrides = azOverrides;
     params.universeName = universeName;
     params.universeDetails = taskParams();
+    if (isReadOnlyCluster && taskParams().getReadOnlyClusters().isEmpty()) {
+      // The executor reads the read replica from these details. An edit of the primary alone
+      // renders the read replica's Secrets too, and its params lack the read replica.
+      UniverseDefinitionTaskParams details =
+          Json.fromJson(Json.toJson(taskParams()), UniverseDefinitionTaskParams.class);
+      Cluster readReplica = readonlyClusters.get(0);
+      details.upsertCluster(
+          readReplica.userIntent,
+          readReplica.getPartitions(),
+          readReplica.placementInfo,
+          readReplica.uuid,
+          readReplica.clusterType);
+      params.universeDetails = details;
+    }
     params.universeConfig = universe.getConfig();
     params.telemetryConfig = getDesiredTelemetryConfig();
     if (masterAddresses != null) {
@@ -3225,6 +3945,12 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     params.useNewTserverDeviceInfo = true;
     params.useNewTserverDeviceInfo = true;
     params.useNewMasterDeviceInfo = true;
+    if (keptDiskSizes != null) {
+      params.useNewMasterDeviceInfo = newMasterSpec;
+      params.useNewTserverDeviceInfo = false;
+      params.oldMasterDiskSize = keptDiskSizes.get(ServerType.MASTER);
+      params.oldTsDiskSize = keptDiskSizes.get(ServerType.TSERVER);
+    }
     params.rootCA = rootCAUUID;
     KubernetesCommandExecutor task = createTask(KubernetesCommandExecutor.class);
     task.initialize(params);
@@ -3289,7 +4015,45 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     subTaskGroup.setSubTaskGroupType(UserTaskDetails.SubTaskGroupType.KubernetesWaitForPod);
   }
 
+  /** Waits for the release's StatefulSets to be ready and its LoadBalancers addressed. */
+  private KubernetesCheckNumPod createKubernetesReadyReleaseTask(
+      String universeName,
+      String az,
+      Map<String, String> config,
+      int numMasters,
+      int numTservers,
+      boolean isReadOnlyCluster) {
+    KubernetesCheckNumPod.Params params =
+        getKubernetesCheckPodNumParams(
+            universeName,
+            KubernetesCheckNumPod.CommandType.WAIT_FOR_READY_RELEASE,
+            az,
+            config,
+            numMasters + numTservers,
+            isReadOnlyCluster);
+    params.masterNum = numMasters;
+    params.tserverNum = numTservers;
+    params.newNamingStyle = taskParams().useNewHelmNamingStyle;
+    KubernetesCheckNumPod task = createTask(KubernetesCheckNumPod.class);
+    task.initialize(params);
+    return task;
+  }
+
   public KubernetesCheckNumPod createKubernetesCheckPodNumTask(
+      String universeName,
+      KubernetesCheckNumPod.CommandType commandType,
+      String az,
+      Map<String, String> config,
+      int numPods,
+      boolean isReadOnlyCluster) {
+    KubernetesCheckNumPod task = createTask(KubernetesCheckNumPod.class);
+    task.initialize(
+        getKubernetesCheckPodNumParams(
+            universeName, commandType, az, config, numPods, isReadOnlyCluster));
+    return task;
+  }
+
+  private KubernetesCheckNumPod.Params getKubernetesCheckPodNumParams(
       String universeName,
       KubernetesCheckNumPod.CommandType commandType,
       String az,
@@ -3328,9 +4092,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     }
     params.universeUUID = taskParams().getUniverseUUID();
     params.podNum = numPods;
-    KubernetesCheckNumPod task = createTask(KubernetesCheckNumPod.class);
-    task.initialize(params);
-    return task;
+    return params;
   }
 
   protected void createPostUpgradeChecks(

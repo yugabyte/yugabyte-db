@@ -6,27 +6,34 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import api.v2.mappers.UserIntentMapper;
 import api.v2.models.AvailabilityZoneNodeSpec;
+import api.v2.models.ClusterAddSpec;
 import api.v2.models.ClusterEditSpec;
 import api.v2.models.ClusterGFlags;
 import api.v2.models.ClusterNodeSpec;
 import api.v2.models.ClusterPerProcessNodeSpec;
 import api.v2.models.ClusterResizeNodeSpec;
 import api.v2.models.ClusterSpec;
+import api.v2.models.K8SNodeResourceSpec;
 import api.v2.models.UniverseResizeNodesCluster;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.ApiUtils;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.AZOverrides;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.PerProcessDetails;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ProviderSpecification;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntentOverrides;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.Test;
@@ -274,6 +281,101 @@ public class UserIntentMapperTest {
     assertEquals("c5.large", userIntent.instanceType);
   }
 
+  @Test
+  public void testEditOmittingK8sResourceSpecsKeepsExisting() {
+    UserIntent userIntent = new UserIntent();
+    userIntent.instanceType = "large";
+    userIntent.masterK8SNodeResourceSpec = resourceSpec(2.5, 8.0);
+    userIntent.tserverK8SNodeResourceSpec = resourceSpec(8.0, 32.0);
+
+    ClusterNodeSpec nodeSpec = new ClusterNodeSpec().instanceType("xlarge");
+    UserIntentMapper.INSTANCE.toV1UserIntentFromClusterEditSpec(
+        new ClusterEditSpec().uuid(UUID.randomUUID()).nodeSpec(nodeSpec), userIntent);
+
+    // The handler decides whether kept specs are still valid for the new instance type.
+    assertEquals("xlarge", userIntent.instanceType);
+    assertEquals(2.5, userIntent.masterK8SNodeResourceSpec.cpuCoreCount, 0.001);
+    assertEquals(8.0, userIntent.masterK8SNodeResourceSpec.memoryGib, 0.001);
+    assertEquals(8.0, userIntent.tserverK8SNodeResourceSpec.cpuCoreCount, 0.001);
+    assertEquals(32.0, userIntent.tserverK8SNodeResourceSpec.memoryGib, 0.001);
+  }
+
+  @Test
+  public void testEditOmittingCgroupSizeKeepsExisting() {
+    UserIntent userIntent = new UserIntent();
+    userIntent.setCgroupSize(4096);
+
+    ClusterNodeSpec nodeSpec = new ClusterNodeSpec().instanceType("xlarge");
+    UserIntentMapper.INSTANCE.toV1UserIntentFromClusterEditSpec(
+        new ClusterEditSpec().uuid(UUID.randomUUID()).nodeSpec(nodeSpec), userIntent);
+
+    assertEquals(Integer.valueOf(4096), userIntent.getCgroupSize());
+  }
+
+  @Test
+  public void testEditK8sResourceSpecsReplaceExisting() {
+    UserIntent userIntent = new UserIntent();
+    userIntent.masterK8SNodeResourceSpec = resourceSpec(2.5, 8.0);
+    userIntent.tserverK8SNodeResourceSpec = resourceSpec(8.0, 32.0);
+
+    K8SNodeResourceSpec master = new K8SNodeResourceSpec().cpuCoreCount(3.0).memoryGib(6.0);
+    K8SNodeResourceSpec tserver = new K8SNodeResourceSpec().cpuCoreCount(1.0).memoryGib(2.0);
+    ClusterNodeSpec nodeSpec =
+        new ClusterNodeSpec()
+            .instanceType("xlarge")
+            .k8sMasterResourceSpec(master)
+            .k8sTserverResourceSpec(tserver);
+    UserIntentMapper.INSTANCE.toV1UserIntentFromClusterEditSpec(
+        new ClusterEditSpec().uuid(UUID.randomUUID()).nodeSpec(nodeSpec), userIntent);
+
+    assertEquals(3.0, userIntent.masterK8SNodeResourceSpec.cpuCoreCount, 0.001);
+    assertEquals(6.0, userIntent.masterK8SNodeResourceSpec.memoryGib, 0.001);
+    assertEquals(1.0, userIntent.tserverK8SNodeResourceSpec.cpuCoreCount, 0.001);
+    assertEquals(2.0, userIntent.tserverK8SNodeResourceSpec.memoryGib, 0.001);
+  }
+
+  @Test
+  public void testAddReadReplicaOmittingK8sResourceSpecsKeepsExisting() {
+    UserIntent userIntent = new UserIntent();
+    userIntent.instanceType = "large";
+    userIntent.masterK8SNodeResourceSpec = resourceSpec(2.5, 8.0);
+    userIntent.tserverK8SNodeResourceSpec = resourceSpec(8.0, 32.0);
+
+    ClusterAddSpec addSpec =
+        new ClusterAddSpec().nodeSpec(new ClusterNodeSpec().instanceType("xlarge"));
+    UserIntentMapper.INSTANCE.overwriteUserIntentFromClusterAddSpec(addSpec, userIntent);
+
+    //  With addCluster always clears the master spec (since read replica cannot have masters)
+    //  The tserver spec is cleared after mapping when the instance type differs.
+    assertEquals("xlarge", userIntent.instanceType);
+    assertEquals(2.5, userIntent.masterK8SNodeResourceSpec.cpuCoreCount, 0.001);
+    assertEquals(8.0, userIntent.tserverK8SNodeResourceSpec.cpuCoreCount, 0.001);
+  }
+
+  @Test
+  public void testAddReadReplicaK8sResourceSpecsReplacePrimary() {
+    UserIntent userIntent = new UserIntent();
+    userIntent.masterK8SNodeResourceSpec = resourceSpec(2.5, 8.0);
+    userIntent.tserverK8SNodeResourceSpec = resourceSpec(8.0, 32.0);
+
+    K8SNodeResourceSpec tserver = new K8SNodeResourceSpec().cpuCoreCount(1.0).memoryGib(2.0);
+    ClusterAddSpec addSpec =
+        new ClusterAddSpec()
+            .nodeSpec(new ClusterNodeSpec().instanceType("xlarge").k8sTserverResourceSpec(tserver));
+    UserIntentMapper.INSTANCE.overwriteUserIntentFromClusterAddSpec(addSpec, userIntent);
+
+    assertEquals(2.5, userIntent.masterK8SNodeResourceSpec.cpuCoreCount, 0.001);
+    assertEquals(1.0, userIntent.tserverK8SNodeResourceSpec.cpuCoreCount, 0.001);
+    assertEquals(2.0, userIntent.tserverK8SNodeResourceSpec.memoryGib, 0.001);
+  }
+
+  private static UserIntent.K8SNodeResourceSpec resourceSpec(double cpu, double memoryGib) {
+    UserIntent.K8SNodeResourceSpec spec = new UserIntent.K8SNodeResourceSpec();
+    spec.cpuCoreCount = cpu;
+    spec.memoryGib = memoryGib;
+    return spec;
+  }
+
   private static UserIntent userIntentWithAzOverrides(
       UUID az1, String az1InstanceType, UUID az2, String az2InstanceType) {
     UserIntent userIntent = new UserIntent();
@@ -289,5 +391,46 @@ public class UserIntentMapperTest {
     overrides.setAzOverrides(existing);
     userIntent.setUserIntentOverrides(overrides);
     return userIntent;
+  }
+
+  private static UserIntent intentWithProviderSpecs(UUID... providerUUIDs) {
+    UserIntent userIntent = new UserIntent();
+    userIntent.providerSpecifications = new ArrayList<>();
+    for (UUID providerUUID : providerUUIDs) {
+      ProviderSpecification spec = new ProviderSpecification();
+      spec.setProviderUUID(providerUUID);
+      userIntent.providerSpecifications.add(spec);
+    }
+    return userIntent;
+  }
+
+  @Test
+  public void testRemoveProviderSpecs() {
+    UUID kept = UUID.randomUUID();
+    UUID removed = UUID.randomUUID();
+    UserIntent userIntent = intentWithProviderSpecs(kept, removed);
+    ClusterEditSpec editSpec =
+        new ClusterEditSpec().uuid(UUID.randomUUID()).removeProviderSpecs(List.of(removed));
+
+    UserIntentMapper.INSTANCE.toV1UserIntentFromClusterEditSpec(editSpec, userIntent);
+    assertEquals(1, userIntent.providerSpecifications.size());
+    assertNotNull(userIntent.getProviderSpecification(kept));
+
+    // The edit handler can map the same edit spec twice.
+    UserIntentMapper.INSTANCE.toV1UserIntentFromClusterEditSpec(editSpec, userIntent);
+    assertEquals(1, userIntent.providerSpecifications.size());
+  }
+
+  @Test
+  public void testRemoveProviderSpecsFromSingleProviderCluster() {
+    UserIntent userIntent = new UserIntent();
+    userIntent.provider = UUID.randomUUID().toString();
+    ClusterEditSpec editSpec =
+        new ClusterEditSpec()
+            .uuid(UUID.randomUUID())
+            .removeProviderSpecs(List.of(UUID.fromString(userIntent.provider)));
+    assertThrows(
+        PlatformServiceException.class,
+        () -> UserIntentMapper.INSTANCE.toV1UserIntentFromClusterEditSpec(editSpec, userIntent));
   }
 }

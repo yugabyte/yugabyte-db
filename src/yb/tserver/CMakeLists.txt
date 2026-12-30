@@ -463,11 +463,13 @@ ADD_YB_TEST(tablet_server-test)
 ADD_YB_TEST(tablet_server-stress-test RUN_SERIAL true)
 ADD_YB_TEST(ts_local_lock_manager-test)
 ADD_YB_TEST(ts_tablet_manager-test)
+ADD_YB_TEST(tserver_shared_mem-test)
 if (NOT APPLE)
   # We disable this test when running on Apple platform as it does not support cgroups.
   ADD_YB_TEST(tserver_cgroup_manager-test)
 endif()
 ADD_YB_TEST(header_manager_impl-test)
+ADD_YB_TEST(encryption_key_report-test)
 ADD_YB_TEST(backup_service-test)
 ADD_YB_TEST(clone_operation-test)
 
@@ -483,3 +485,4 @@ ADD_YB_TEST(xcluster_consumer_auto_flags_info-test)
 ADD_YB_TEST(xcluster_ddl_queue_handler-test)
 
 ADD_YB_TEST(pg_request_sequencer-test)
+ADD_YB_TEST(pg_sequence_cache-test)

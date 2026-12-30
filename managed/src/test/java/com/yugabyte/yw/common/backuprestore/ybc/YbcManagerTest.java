@@ -3,6 +3,7 @@
 package com.yugabyte.yw.common.backuprestore.ybc;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -17,6 +18,7 @@ import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -24,18 +26,28 @@ import static org.mockito.Mockito.when;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.PlacementInfoUtil;
+import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.customer.config.CustomerConfigService;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.utils.Pair;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.YbcThrottleParameters;
+import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.InstanceType;
+import com.yugabyte.yw.models.InstanceType.InstanceTypeDetails;
 import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -43,6 +55,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
@@ -51,8 +66,10 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.client.YbcClient;
+import org.yb.ybc.BackupServiceTaskAbortResponse;
 import org.yb.ybc.BackupServiceTaskCreateRequest;
 import org.yb.ybc.BackupServiceTaskCreateResponse;
+import org.yb.ybc.BackupServiceTaskDeleteResponse;
 import org.yb.ybc.BackupServiceTaskResultResponse;
 import org.yb.ybc.BackupServiceValidateCloudConfigRequest;
 import org.yb.ybc.BackupServiceValidateCloudConfigResponse;
@@ -65,6 +82,7 @@ import org.yb.ybc.RpcControllerStatus;
 public class YbcManagerTest extends FakeDBApplication {
 
   private static final String DSM_TASK_ID = "backup-uuid_YQL_TABLE_TYPE_foo_success_marker";
+  private static final String YBC_TASK_ID = "backup-uuid_YQL_TABLE_TYPE_foo";
   private static final String SUCCESS_MARKER_JSON = "{\"snapshot_url\":\"s3://foo/bar\"}";
 
   private CustomerConfigService mockCustomerConfigService;
@@ -204,6 +222,58 @@ public class YbcManagerTest extends FakeDBApplication {
     int hardwareConcurrency =
         spyYbcManager.getCoreCountForTserver(u, u.getTServersInPrimaryCluster().get(0));
     assertEquals(Math.ceil(cores), hardwareConcurrency, 0.00);
+  }
+
+  @Test
+  public void testGetNumCoresMulticloudVm() {
+    // Same instance type code in both providers with different core counts, so a lookup in the
+    // wrong provider returns the wrong count.
+    String instanceType = "c5.large";
+    Provider aws = ModelFactory.awsProvider(testCustomer);
+    Provider gcp = ModelFactory.gcpProvider(testCustomer);
+    InstanceType.upsert(aws.getUuid(), instanceType, 4, 8.0, new InstanceTypeDetails());
+    InstanceType.upsert(gcp.getUuid(), instanceType, 8, 16.0, new InstanceTypeDetails());
+    AvailabilityZone awsAz =
+        AvailabilityZone.createOrThrow(
+            Region.create(aws, "us-west-1", "US West 1", "yb-image"), "az-1", "AZ 1", "subnet-1");
+    AvailabilityZone gcpAz =
+        AvailabilityZone.createOrThrow(
+            Region.create(gcp, "us-west1", "US West 1", "yb-image"), "az-2", "AZ 2", "subnet-2");
+
+    Universe u =
+        Universe.saveDetails(
+            testUniverse.getUniverseUUID(),
+            universe -> {
+              UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+              Cluster cluster = details.getPrimaryCluster();
+              for (Provider p : List.of(aws, gcp)) {
+                TestUtils.specificationProviderInitializer(cluster.userIntent, p.getUuid())
+                    .setProviderType(p.getCloudCode())
+                    .setInstanceType(instanceType);
+              }
+              cluster.placementInfo = new PlacementInfo();
+              PlacementInfoUtil.addPlacementZone(awsAz.getUuid(), cluster.placementInfo);
+              PlacementInfoUtil.addPlacementZone(gcpAz.getUuid(), cluster.placementInfo);
+              details.nodeDetailsSet = new HashSet<>();
+              for (AvailabilityZone az : List.of(awsAz, gcpAz)) {
+                NodeDetails node = new NodeDetails();
+                node.nodeName = "node-" + az.getCode();
+                node.cloudInfo = new CloudSpecificInfo();
+                node.cloudInfo.instance_type = instanceType;
+                node.isTserver = true;
+                node.azUuid = az.getUuid();
+                node.placementUuid = cluster.uuid;
+                details.nodeDetailsSet.add(node);
+              }
+              universe.setUniverseDetails(details);
+            });
+    assertTrue(Util.isMulticloud(u));
+
+    Map<UUID, Integer> coresByAz =
+        u.getUniverseDetails().nodeDetailsSet.stream()
+            .collect(
+                Collectors.toMap(n -> n.azUuid, n -> spyYbcManager.getCoreCountForTserver(u, n)));
+    assertEquals(Map.of(awsAz.getUuid(), 4, gcpAz.getUuid(), 8), coresByAz);
   }
 
   @Test
@@ -445,5 +515,161 @@ public class YbcManagerTest extends FakeDBApplication {
         assertThrows(CancellationException.class, () -> downloadSuccessMarker(mockYbcClient));
     assertTrue(ce.getMessage().contains(DSM_TASK_ID));
     verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
+  }
+
+  private YbcClient mockCleanupClient() {
+    when(mockConfGetter.getGlobalConf(GlobalConfKeys.ybcClientCleanupDeadlineMs)).thenReturn(60000);
+    YbcClient mockYbcClient = mock(YbcClient.class);
+    when(mockYbcClientService.getNewCleanupClient(eq("127.0.0.1"), anyInt(), any()))
+        .thenReturn(mockYbcClient);
+    doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
+    return mockYbcClient;
+  }
+
+  private void stopYbcTask(boolean abort) {
+    spyYbcManager.stopYbcTask(testUniverse.getUniverseUUID(), "127.0.0.1", YBC_TASK_ID, abort);
+  }
+
+  @Test
+  public void testStopYbcTaskFromInterruptedThread() {
+    YbcClient mockYbcClient = mockCleanupClient();
+    AtomicBoolean interruptedDuringAbort = new AtomicBoolean(true);
+    when(mockYbcClient.backupServiceTaskAbort(any()))
+        .thenAnswer(
+            invocation -> {
+              interruptedDuringAbort.set(Thread.currentThread().isInterrupted());
+              return BackupServiceTaskAbortResponse.newBuilder()
+                  .setStatus(RpcControllerStatus.newBuilder().setCode(ControllerStatus.OK))
+                  .build();
+            });
+    when(mockYbcClient.backupServiceTaskResult(any()))
+        .thenReturn(dsmResultResponse(ControllerStatus.ABORT, ""));
+
+    // The parent task interrupts a subtask still running at its abort time.
+    Thread.currentThread().interrupt();
+    boolean interruptedAfter;
+    try {
+      stopYbcTask(true);
+    } finally {
+      interruptedAfter = Thread.interrupted();
+    }
+
+    assertFalse(interruptedDuringAbort.get());
+    assertTrue(interruptedAfter);
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(YBC_TASK_ID), eq(mockYbcClient));
+    verify(mockYbcClientService, times(1)).closeClient(mockYbcClient);
+  }
+
+  @Test
+  public void testStopYbcTaskDeletesWhenAbortGetsNoResponse() {
+    YbcClient mockYbcClient = mockCleanupClient();
+    // YbcClient returns null when the RPC fails, e.g. on DEADLINE_EXCEEDED.
+    when(mockYbcClient.backupServiceTaskAbort(any())).thenReturn(null);
+
+    stopYbcTask(true);
+
+    verify(mockYbcClient, never()).backupServiceTaskResult(any());
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(YBC_TASK_ID), eq(mockYbcClient));
+  }
+
+  @Test
+  public void testStopYbcTaskWithoutAbortOnlyDeletes() {
+    YbcClient mockYbcClient = mockCleanupClient();
+
+    stopYbcTask(false);
+
+    verify(mockYbcClient, never()).backupServiceTaskAbort(any());
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(YBC_TASK_ID), eq(mockYbcClient));
+  }
+
+  @Test
+  public void testStopYbcTaskSurvivesInterruptDuringCleanup() throws Exception {
+    YbcClient mockYbcClient = mockCleanupClient();
+    CountDownLatch abortSent = new CountDownLatch(1);
+    CountDownLatch callerInterrupted = new CountDownLatch(1);
+    AtomicBoolean abortInterrupted = new AtomicBoolean(true);
+    when(mockYbcClient.backupServiceTaskAbort(any()))
+        .thenAnswer(
+            invocation -> {
+              abortSent.countDown();
+              callerInterrupted.await(10, TimeUnit.SECONDS);
+              abortInterrupted.set(Thread.currentThread().isInterrupted());
+              return BackupServiceTaskAbortResponse.newBuilder()
+                  .setStatus(RpcControllerStatus.newBuilder().setCode(ControllerStatus.OK))
+                  .build();
+            });
+    when(mockYbcClient.backupServiceTaskResult(any()))
+        .thenReturn(dsmResultResponse(ControllerStatus.ABORT, ""));
+    AtomicBoolean interruptedAfter = new AtomicBoolean();
+    Thread subtask =
+        new Thread(
+            () -> {
+              stopYbcTask(true);
+              interruptedAfter.set(Thread.currentThread().isInterrupted());
+            });
+
+    subtask.start();
+    assertTrue(abortSent.await(10, TimeUnit.SECONDS));
+    // The parent's interrupt at the abort time, while the abort RPC is in flight.
+    subtask.interrupt();
+    callerInterrupted.countDown();
+    subtask.join(10000);
+
+    assertFalse(subtask.isAlive());
+    assertFalse(abortInterrupted.get());
+    assertTrue(interruptedAfter.get());
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(YBC_TASK_ID), eq(mockYbcClient));
+  }
+
+  @Test
+  public void testStopYbcTaskSkipsDeleteWhenAbortOutlivesDeadline() {
+    YbcClient mockYbcClient = mockCleanupClient();
+    when(mockConfGetter.getGlobalConf(GlobalConfKeys.ybcClientCleanupDeadlineMs)).thenReturn(1000);
+    // As YbcClient does when the interrupt lands while it waits to retry: it swallows the
+    // interrupt and returns null.
+    when(mockYbcClient.backupServiceTaskAbort(any()))
+        .thenAnswer(
+            invocation -> {
+              try {
+                Thread.sleep(10000);
+              } catch (InterruptedException e) {
+              }
+              return null;
+            });
+
+    stopYbcTask(true);
+
+    verify(mockYbcClientService, timeout(5000)).closeClient(mockYbcClient);
+    verify(spyYbcManager, never()).deleteYbcBackupTask(anyString(), any(YbcClient.class));
+  }
+
+  @Test
+  public void testStopYbcTaskIsCutAtDeadline() {
+    when(mockConfGetter.getGlobalConf(GlobalConfKeys.ybcClientCleanupDeadlineMs)).thenReturn(1000);
+    YbcClient mockYbcClient = mock(YbcClient.class);
+    when(mockYbcClientService.getNewCleanupClient(eq("127.0.0.1"), anyInt(), any()))
+        .thenReturn(mockYbcClient);
+    when(mockYbcClient.backupServiceTaskAbort(any()))
+        .thenReturn(
+            BackupServiceTaskAbortResponse.newBuilder()
+                .setStatus(RpcControllerStatus.newBuilder().setCode(ControllerStatus.OK))
+                .build());
+    when(mockYbcClient.backupServiceTaskResult(any()))
+        .thenReturn(dsmResultResponse(ControllerStatus.IN_PROGRESS, ""));
+    // The task never stops, so the delete would be retried every 5s for 50s.
+    when(mockYbcClient.backupServiceTaskDelete(any()))
+        .thenReturn(
+            BackupServiceTaskDeleteResponse.newBuilder()
+                .setStatus(RpcControllerStatus.newBuilder().setCode(ControllerStatus.IN_PROGRESS))
+                .build());
+
+    long startNanos = System.nanoTime();
+    ybcManager.stopYbcTask(testUniverse.getUniverseUUID(), "127.0.0.1", YBC_TASK_ID, true);
+    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+    // Returned at the deadline, before the first retry, and the cleanup stopped there too.
+    assertTrue("took " + elapsedMs + "ms", elapsedMs >= 1000 && elapsedMs < 5000);
+    verify(mockYbcClientService, timeout(5000)).closeClient(mockYbcClient);
+    verify(mockYbcClient, times(1)).backupServiceTaskDelete(any());
   }
 }

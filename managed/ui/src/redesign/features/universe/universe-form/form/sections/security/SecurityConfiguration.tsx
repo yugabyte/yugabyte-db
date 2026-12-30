@@ -167,7 +167,7 @@ export const SecurityConfiguration = ({ runtimeConfigs }: UniverseFormConfigurat
                 {t('universeForm.securityConfig.encryptionSettings.title')}
               </Typography>
               <Box className={helperClasses.settingsContainerBorder}>
-                {provider?.code !== CloudType.kubernetes || !isCreateMode ? (
+                {provider?.code !== CloudType.kubernetes ? (
                   <>
                     <Box mt={3} ml={2}>
                       <ClientCaAndRootCASameField
@@ -210,7 +210,7 @@ export const SecurityConfiguration = ({ runtimeConfigs }: UniverseFormConfigurat
                 ) : (
                   <>
                     <Box mt={3} ml={2}>
-                      <K8EncryptionTypeField disabled={false} />
+                      <K8EncryptionTypeField disabled={!isCreateMode} />
                     </Box>
                     {k8EnableTLSVal && (
                       <Box mt={2} ml={2}>

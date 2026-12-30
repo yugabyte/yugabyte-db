@@ -21,11 +21,11 @@ SET yb_enable_distinct_pushdown TO off;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM t;
-                   QUERY PLAN                   
-------------------------------------------------
- HashAggregate (actual rows=2 loops=1)
+                    QUERY PLAN                     
+---------------------------------------------------
+ HashAggregate (actual rows=2.00 loops=1)
    Group Key: r1
-   ->  Seq Scan on t (actual rows=2000 loops=1)
+   ->  Seq Scan on t (actual rows=2000.00 loops=1)
 (3 rows)
 
 SELECT DISTINCT r1 FROM t;
@@ -43,10 +43,10 @@ SET yb_enable_distinct_pushdown TO on;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM t;
-                             QUERY PLAN                              
----------------------------------------------------------------------
- Unique (actual rows=2 loops=1)
-   ->  Distinct Index Scan using t_pkey on t (actual rows=3 loops=1)
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Unique (actual rows=2.00 loops=1)
+   ->  Distinct Index Scan using t_pkey on t (actual rows=3.00 loops=1)
          Distinct Keys: r1
 (3 rows)
 
@@ -63,10 +63,10 @@ SELECT DISTINCT r1 FROM t;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1, r2 FROM t;
-                             QUERY PLAN                              
----------------------------------------------------------------------
- Unique (actual rows=6 loops=1)
-   ->  Distinct Index Scan using t_pkey on t (actual rows=7 loops=1)
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Unique (actual rows=6.00 loops=1)
+   ->  Distinct Index Scan using t_pkey on t (actual rows=7.00 loops=1)
          Distinct Keys: r1, r2
 (3 rows)
 
@@ -90,11 +90,11 @@ SELECT DISTINCT r1, r2 FROM t;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r2 FROM t;
-                             QUERY PLAN                              
----------------------------------------------------------------------
- HashAggregate (actual rows=3 loops=1)
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ HashAggregate (actual rows=3.00 loops=1)
    Group Key: r2
-   ->  Distinct Index Scan using t_pkey on t (actual rows=7 loops=1)
+   ->  Distinct Index Scan using t_pkey on t (actual rows=7.00 loops=1)
          Distinct Keys: r1, r2
 (4 rows)
 
@@ -113,11 +113,11 @@ SELECT DISTINCT r2 FROM t;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM t LIMIT 2;
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
- Limit (actual rows=2 loops=1)
-   ->  Unique (actual rows=2 loops=1)
-         ->  Distinct Index Scan using t_pkey on t (actual rows=3 loops=1)
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Limit (actual rows=2.00 loops=1)
+   ->  Unique (actual rows=2.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t (actual rows=3.00 loops=1)
                Distinct Keys: r1
 (4 rows)
 
@@ -137,10 +137,10 @@ INSERT INTO tr (SELECT 0.5, i FROM GENERATE_SERIES(1, 1000) AS i);
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM tr;
-                              QUERY PLAN                               
------------------------------------------------------------------------
- Unique (actual rows=1 loops=1)
-   ->  Distinct Index Scan using tr_pkey on tr (actual rows=1 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Unique (actual rows=1.00 loops=1)
+   ->  Distinct Index Scan using tr_pkey on tr (actual rows=1.00 loops=1)
          Distinct Keys: r1
 (3 rows)
 
@@ -159,10 +159,10 @@ INSERT INTO ts (SELECT 'uniq', i::TEXT, 'value' FROM GENERATE_SERIES(1, 1000) AS
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM ts;
-                              QUERY PLAN                               
------------------------------------------------------------------------
- Unique (actual rows=1 loops=1)
-   ->  Distinct Index Scan using ts_pkey on ts (actual rows=1 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Unique (actual rows=1.00 loops=1)
+   ->  Distinct Index Scan using ts_pkey on ts (actual rows=1.00 loops=1)
          Distinct Keys: r1
 (3 rows)
 
@@ -185,13 +185,13 @@ CREATE INDEX NONCONCURRENTLY igin ON vectors USING ybgin (v);
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT v FROM vectors;
-                        QUERY PLAN                        
-----------------------------------------------------------
- Unique (actual rows=1 loops=1)
-   ->  Sort (actual rows=10 loops=1)
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Unique (actual rows=1.00 loops=1)
+   ->  Sort (actual rows=10.00 loops=1)
          Sort Key: v
          Sort Method: quicksort
-         ->  Seq Scan on vectors (actual rows=10 loops=1)
+         ->  Seq Scan on vectors (actual rows=10.00 loops=1)
 (5 rows)
 
 SELECT DISTINCT v FROM vectors;
@@ -209,10 +209,10 @@ DROP TABLE vectors;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM t ORDER BY r1;
-                             QUERY PLAN                              
----------------------------------------------------------------------
- Unique (actual rows=2 loops=1)
-   ->  Distinct Index Scan using t_pkey on t (actual rows=3 loops=1)
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Unique (actual rows=2.00 loops=1)
+   ->  Distinct Index Scan using t_pkey on t (actual rows=3.00 loops=1)
          Distinct Keys: r1
 (3 rows)
 
@@ -228,10 +228,10 @@ SELECT DISTINCT r1 FROM t ORDER BY r1;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM t ORDER BY r1 DESC;
-                                  QUERY PLAN                                  
-------------------------------------------------------------------------------
- Unique (actual rows=2 loops=1)
-   ->  Distinct Index Scan Backward using t_pkey on t (actual rows=3 loops=1)
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Unique (actual rows=2.00 loops=1)
+   ->  Distinct Index Scan Backward using t_pkey on t (actual rows=3.00 loops=1)
          Distinct Keys: r1
 (3 rows)
 
@@ -248,10 +248,10 @@ SELECT DISTINCT r1 FROM t ORDER BY r1 DESC;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1, r2 FROM t ORDER BY r1, r2;
-                             QUERY PLAN                              
----------------------------------------------------------------------
- Unique (actual rows=6 loops=1)
-   ->  Distinct Index Scan using t_pkey on t (actual rows=7 loops=1)
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Unique (actual rows=6.00 loops=1)
+   ->  Distinct Index Scan using t_pkey on t (actual rows=7.00 loops=1)
          Distinct Keys: r1, r2
 (3 rows)
 
@@ -271,10 +271,10 @@ SELECT DISTINCT r1, r2 FROM t ORDER BY r1, r2;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1, r2 FROM t ORDER BY r1 DESC, r2 DESC;
-                                  QUERY PLAN                                  
-------------------------------------------------------------------------------
- Unique (actual rows=6 loops=1)
-   ->  Distinct Index Scan Backward using t_pkey on t (actual rows=7 loops=1)
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Unique (actual rows=6.00 loops=1)
+   ->  Distinct Index Scan Backward using t_pkey on t (actual rows=7.00 loops=1)
          Distinct Keys: r1, r2
 (3 rows)
 
@@ -297,13 +297,13 @@ SELECT DISTINCT r1, r2 FROM t ORDER BY r1 DESC, r2 DESC;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1, r2 FROM t ORDER BY r2;
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
- Sort (actual rows=6 loops=1)
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Sort (actual rows=6.00 loops=1)
    Sort Key: r2
    Sort Method: quicksort
-   ->  Unique (actual rows=6 loops=1)
-         ->  Distinct Index Scan using t_pkey on t (actual rows=7 loops=1)
+   ->  Unique (actual rows=6.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t (actual rows=7.00 loops=1)
                Distinct Keys: r1, r2
 (6 rows)
 
@@ -330,10 +330,10 @@ INSERT INTO tm (SELECT i%3, 2-i%3, i, i/3 FROM GENERATE_SERIES(1, 1000) AS i);
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1, r2 FROM tm;
-                              QUERY PLAN                               
------------------------------------------------------------------------
- Unique (actual rows=3 loops=1)
-   ->  Distinct Index Scan using tm_pkey on tm (actual rows=3 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Unique (actual rows=3.00 loops=1)
+   ->  Distinct Index Scan using tm_pkey on tm (actual rows=3.00 loops=1)
          Distinct Keys: r1, r2
 (3 rows)
 
@@ -351,10 +351,10 @@ SELECT DISTINCT r1, r2 FROM tm;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1, r2 FROM tm ORDER BY r1, r2 DESC;
-                                   QUERY PLAN                                   
---------------------------------------------------------------------------------
- Unique (actual rows=3 loops=1)
-   ->  Distinct Index Scan Backward using tm_pkey on tm (actual rows=3 loops=1)
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Unique (actual rows=3.00 loops=1)
+   ->  Distinct Index Scan Backward using tm_pkey on tm (actual rows=3.00 loops=1)
          Distinct Keys: r1, r2
 (3 rows)
 
@@ -375,13 +375,13 @@ DROP TABLE tm;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1, COUNT(r1) FROM t GROUP BY r1;
-                      QUERY PLAN                      
-------------------------------------------------------
- HashAggregate (actual rows=2 loops=1)
-   Group Key: r1, count(r1)
-   ->  HashAggregate (actual rows=2 loops=1)
+                       QUERY PLAN                        
+---------------------------------------------------------
+ HashAggregate (actual rows=2.00 loops=1)
+   Group Key: r1, count(*)
+   ->  HashAggregate (actual rows=2.00 loops=1)
          Group Key: r1
-         ->  Seq Scan on t (actual rows=2000 loops=1)
+         ->  Seq Scan on t (actual rows=2000.00 loops=1)
 (5 rows)
 
 SELECT DISTINCT r1, COUNT(r1) FROM t GROUP BY r1;
@@ -398,13 +398,14 @@ SELECT DISTINCT r1, COUNT(r1) FROM t GROUP BY r1;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1, COUNT(r1) OVER (PARTITION BY r1) FROM t;
-                             QUERY PLAN                              
----------------------------------------------------------------------
- HashAggregate (actual rows=2 loops=1)
-   Group Key: r1, count(r1) OVER (?)
-   ->  WindowAgg (actual rows=2000 loops=1)
-         ->  Index Scan using t_pkey on t (actual rows=2000 loops=1)
-(4 rows)
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ HashAggregate (actual rows=2.00 loops=1)
+   Group Key: r1, count(r1) OVER w1
+   ->  WindowAgg (actual rows=2000.00 loops=1)
+         Window: w1 AS (PARTITION BY r1)
+         ->  Index Scan using t_pkey on t (actual rows=2000.00 loops=1)
+(5 rows)
 
 SELECT DISTINCT r1, COUNT(r1) OVER (PARTITION BY r1) FROM t;
  r1 | count 
@@ -434,11 +435,11 @@ CREATE INDEX kv_idx ON kv (k ASC) INCLUDE (v1, v2);
 INSERT INTO kv (SELECT i%10, i%10, i%10 FROM GENERATE_SERIES(1, 100) AS i);
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT DISTINCT k, v1, v2 FROM kv;
-                   QUERY PLAN                   
-------------------------------------------------
- HashAggregate (actual rows=10 loops=1)
+                    QUERY PLAN                     
+---------------------------------------------------
+ HashAggregate (actual rows=10.00 loops=1)
    Group Key: k, v1, v2
-   ->  Seq Scan on kv (actual rows=100 loops=1)
+   ->  Seq Scan on kv (actual rows=100.00 loops=1)
 (3 rows)
 
 SELECT DISTINCT k, v1, v2 FROM kv ORDER BY k;

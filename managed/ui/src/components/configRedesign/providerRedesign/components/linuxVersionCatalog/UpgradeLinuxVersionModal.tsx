@@ -54,6 +54,8 @@ import {
   getOciImageBundleUpgradeMode,
   type OciBundleRegionCheck
 } from './ociImageBundleUpgrade';
+import { isMultiProviderUniverse } from './multiProviderUpgrade';
+import { UpgradeMultiProviderLinuxVersionModal } from './UpgradeMultiProviderLinuxVersionModal';
 import { upgradeVM } from './VersionCatalogApi';
 
 interface UpgradeLinuxVersionModalProps {
@@ -108,7 +110,7 @@ const useStyles = makeStyles((theme) => ({
   }
 }));
 
-export const UpgradeLinuxVersionModal: FC<UpgradeLinuxVersionModalProps> = ({
+const UpgradeSingleProviderLinuxVersionModal: FC<UpgradeLinuxVersionModalProps> = ({
   visible,
   onHide,
   universeData
@@ -519,3 +521,13 @@ export const UpgradeLinuxVersionModal: FC<UpgradeLinuxVersionModalProps> = ({
     </YBModal>
   );
 };
+
+export const UpgradeLinuxVersionModal: FC<UpgradeLinuxVersionModalProps> = (props) =>
+  isMultiProviderUniverse(props.universeData?.universeDetails.clusters) ? (
+    // Mounted only while open so each open starts at step 1 with a fresh form.
+    props.visible ? (
+      <UpgradeMultiProviderLinuxVersionModal {...props} />
+    ) : null
+  ) : (
+    <UpgradeSingleProviderLinuxVersionModal {...props} />
+  );

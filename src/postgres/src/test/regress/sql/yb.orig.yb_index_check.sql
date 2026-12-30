@@ -84,6 +84,14 @@ SELECT yb_index_check('abcd_b_c_d_idx'::regclass::oid);
 DELETE FROM abcd WHERE a = 11; -- Reset
 SELECT yb_index_check('abcd_b_c_d_idx'::regclass::oid);
 
+-- Consistent index marked invalid
+UPDATE pg_index SET indisvalid = FALSE WHERE indexrelid = 'abcd_b_c_d_idx'::regclass;
+:force_cache_refresh
+SELECT yb_index_check('abcd_b_c_d_idx'::regclass::oid);
+SELECT indisvalid FROM pg_index WHERE indexrelid = 'abcd_b_c_d_idx'::regclass;
+UPDATE pg_index SET indisvalid = TRUE WHERE indexrelid = 'abcd_b_c_d_idx'::regclass;
+:force_cache_refresh
+
 -- Spurious Index Row
 UPDATE pg_index SET indisready = FALSE, indisvalid = FALSE, indislive = FALSE WHERE indexrelid = 'abcd_b_c_d_idx'::regclass;
 :force_cache_refresh
@@ -429,12 +437,12 @@ DROP ROLE rls_part_user;
 
 -- In multi-snapshot mode, yb_index_check() takes a new snapshot for each batch,
 -- which parallel mode does not allow, so the function is PARALLEL UNSAFE: with
--- force_parallel_mode on, the plan has no Gather and the check succeeds.
+-- debug_parallel_query on, the plan has no Gather and the check succeeds.
 CREATE TABLE idxcheck_parallel (k int PRIMARY KEY, v int);
 CREATE INDEX idxcheck_parallel_v_idx ON idxcheck_parallel (v);
 INSERT INTO idxcheck_parallel SELECT i, i FROM generate_series(1, 10) i;
-SET force_parallel_mode = on;
+SET debug_parallel_query = on;
 EXPLAIN (COSTS OFF) SELECT yb_index_check('idxcheck_parallel_v_idx'::regclass);
 SELECT yb_index_check('idxcheck_parallel_v_idx'::regclass);
-RESET force_parallel_mode;
+RESET debug_parallel_query;
 DROP TABLE idxcheck_parallel;

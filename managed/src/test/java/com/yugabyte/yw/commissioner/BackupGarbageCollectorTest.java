@@ -6,9 +6,12 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -29,6 +32,8 @@ import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.customer.config.CustomerConfigService;
+import com.yugabyte.yw.common.operator.OperatorStatusUpdater;
+import com.yugabyte.yw.common.operator.OperatorStatusUpdaterFactory;
 import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.Backup;
@@ -67,6 +72,7 @@ public class BackupGarbageCollectorTest extends FakeDBApplication {
   private CustomerConfig s3StorageConfig;
   private Users defaultUser;
   private PlatformExecutorFactory platformExecutorFactory;
+  private OperatorStatusUpdater mockOperatorStatusUpdater;
 
   @Before
   public void setUp() {
@@ -78,6 +84,10 @@ public class BackupGarbageCollectorTest extends FakeDBApplication {
     s3StorageConfig = ModelFactory.createS3StorageConfig(defaultCustomer, "TEST0");
     defaultUser = ModelFactory.testUser(defaultCustomer);
     platformExecutorFactory = app.injector().instanceOf(PlatformExecutorFactory.class);
+    OperatorStatusUpdaterFactory mockOperatorStatusUpdaterFactory =
+        mock(OperatorStatusUpdaterFactory.class);
+    mockOperatorStatusUpdater = mock(OperatorStatusUpdater.class);
+    lenient().when(mockOperatorStatusUpdaterFactory.create()).thenReturn(mockOperatorStatusUpdater);
     backupGC =
         new BackupGarbageCollector(
             mockPlatformScheduler,
@@ -89,7 +99,8 @@ public class BackupGarbageCollectorTest extends FakeDBApplication {
             mockTaskManager,
             mockCommissioner,
             mockStorageUtilFactory,
-            platformExecutorFactory);
+            platformExecutorFactory,
+            mockOperatorStatusUpdaterFactory);
     when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.deleteExpiredBackupMaxGCSize)))
         .thenReturn(10);
     when(mockConfGetter.getConfForScope(defaultCustomer, CustomerConfKeys.backupGcNumberOfRetries))
@@ -113,6 +124,8 @@ public class BackupGarbageCollectorTest extends FakeDBApplication {
     assertThrows(
         PlatformServiceException.class,
         () -> Backup.getOrBadRequest(defaultCustomer.getUuid(), backup.getBackupUUID()));
+    verify(mockOperatorStatusUpdater)
+        .markBackupDeleted(argThat(b -> b.getBackupUUID().equals(backup.getBackupUUID())));
   }
 
   @Test
@@ -219,6 +232,7 @@ public class BackupGarbageCollectorTest extends FakeDBApplication {
     backupGC.scheduleRunner();
     backup = Backup.getOrBadRequest(defaultCustomer.getUuid(), backup.getBackupUUID());
     assertEquals(BackupState.FailedToDelete, backup.getState());
+    verify(mockOperatorStatusUpdater, never()).markBackupDeleted(any());
   }
 
   @Test
@@ -357,7 +371,7 @@ public class BackupGarbageCollectorTest extends FakeDBApplication {
   }
 
   @Test
-  public void testDeleteCustomerConfigSuccessWithBackupsError() {
+  public void testQueuedCustomerConfigKeptWhileABackupFailedToDelete() {
     CustomerConfig customerConfig = ModelFactory.createS3StorageConfig(defaultCustomer, "TEST11");
     BackupTableParams bp = new BackupTableParams();
     bp.storageConfigUUID = customerConfig.getConfigUUID();
@@ -369,13 +383,28 @@ public class BackupGarbageCollectorTest extends FakeDBApplication {
         .validateStorageConfig(any());
     customerConfig.updateState(ConfigState.QueuedForDeletion);
     backupGC.scheduleRunner();
+    backup.refresh();
+    assertEquals(BackupState.FailedToDelete, backup.getState());
+    // The backup's files are still in the storage: the config stays, so that a later delete of
+    // the backup can remove them.
+    assertEquals(
+        ConfigState.QueuedForDeletion,
+        customerConfigService
+            .getOrBadRequest(defaultCustomer.getUuid(), customerConfig.getConfigUUID())
+            .getState());
+
+    // Once the backup is gone (here, deleted by force), the config goes with the next run.
+    backup.transitionState(BackupState.QueuedForDeletion);
+    backup.transitionState(BackupState.QueuedForForcedDeletion);
+    backupGC.scheduleRunner();
+    assertThrows(
+        PlatformServiceException.class,
+        () -> Backup.getOrBadRequest(defaultCustomer.getUuid(), backup.getBackupUUID()));
     assertThrows(
         PlatformServiceException.class,
         () ->
             customerConfigService.getOrBadRequest(
                 defaultCustomer.getUuid(), customerConfig.getConfigUUID()));
-    backup.refresh();
-    assertEquals(BackupState.FailedToDelete, backup.getState());
   }
 
   @Test

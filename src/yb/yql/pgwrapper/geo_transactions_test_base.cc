@@ -92,6 +92,8 @@ void GeoTransactionsTestBase::SetUp() {
   InitTransactionManagerAndPool();
   // Wait for system.transactions to be created.
   WaitForStatusTabletsVersionForCreate(0);
+  // Its transactions run on the PG tserver and would overwrite TEST_GetLastTransaction.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
 }
 
 void GeoTransactionsTestBase::InitTransactionManagerAndPool() {

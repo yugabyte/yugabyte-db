@@ -51,8 +51,8 @@ class TserverXClusterContextIf;
 #define YB_PG_CLIENT_METHODS \
     (ActiveSessionHistory) \
     (AlterDatabase) \
+    (AlterPublicationModifyTables) \
     (AlterTable) \
-    (BackfillIndex) \
     (StartTableBackfill) \
     (CancelTransaction) \
     (CheckIfPitrActive) \
@@ -92,6 +92,7 @@ class TserverXClusterContextIf;
     (ReserveOids) \
     (GetNewObjectId) \
     (RollbackToSubTransaction) \
+    (RestartTransactionForRetry) \
     (ServersMetrics) \
     (TabletsMetadata) \
     (GetTabletForKey) \
@@ -131,6 +132,7 @@ class TserverXClusterContextIf;
 // Forwards call to corresponding PgClientSession async method (see
 // PG_CLIENT_SESSION_ASYNC_METHODS).
 #define YB_PG_CLIENT_ASYNC_METHODS \
+    (BackfillIndex) \
     (FinishTransaction) \
     (IsDatabaseColocated) \
     (OpenTable) \
@@ -165,6 +167,9 @@ class PgClientServiceImpl : public PgClientServiceIf {
 
   void InvalidateTableCache(const std::optional<PgTableCacheInvalidationFilter>& filter);
 
+  // Advance the per-database sequence-cache epoch.
+  void BumpDatabaseSequenceCacheEpoch(PgOid db_oid);
+
   Result<PgTxnSnapshot> GetLocalPgTxnSnapshot(const PgTxnSnapshotLocalId& snapshot_id);
 
   // Returns the current per-database read-time pins registered by local PG sessions,
@@ -179,6 +184,8 @@ class PgClientServiceImpl : public PgClientServiceIf {
   // The database recorded by the session of the backend with the given pid: kInvalidOid if the
   // session has recorded none yet, nullopt if no session belongs to that pid.
   std::optional<PgOid> TEST_SessionDatabaseOid(pid_t pid);
+
+  std::optional<uint64_t> TEST_SessionId(pid_t pid);
 
   // Cumulative number of worker threads ever created by the shared memory exchange thread pool.
   // Used to verify that the pool reuses threads across postgres connections.
@@ -314,6 +321,14 @@ class PgClientServiceMockImpl : public PgClientServiceIf {
   rw_spinlock mutex_;
 
   Handle SetMock(const std::string& method, SharedFunctor&& mock);
+};
+
+struct PgClientServiceHolder {
+  template <class... Args>
+  explicit PgClientServiceHolder(Args&&... args) : impl(std::forward<Args>(args)...) {}
+
+  std::optional<PgClientServiceMockImpl> mock;
+  PgClientServiceImpl impl;
 };
 
 }  // namespace tserver

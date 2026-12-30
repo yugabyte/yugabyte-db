@@ -728,27 +728,46 @@ $$ AS query \gset
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT MIN(created_at) AS earliest, MAX(created_at) AS latest
 FROM "gv$node_metrics";
-                                                   QUERY PLAN                                                   
-----------------------------------------------------------------------------------------------------------------
- Finalize Aggregate
-   Output: min("gv$node_metrics_1".created_at), max("gv$node_metrics_1".created_at)
-   ->  Append
-         ->  Partial Aggregate
-               Output: PARTIAL min("gv$node_metrics_1".created_at), PARTIAL max("gv$node_metrics_1".created_at)
-               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
-                     Output: "gv$node_metrics_1".created_at
-                     Remote SQL: SELECT created_at FROM public.local_node_metrics
-         ->  Partial Aggregate
-               Output: PARTIAL min("gv$node_metrics_2".created_at), PARTIAL max("gv$node_metrics_2".created_at)
-               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
-                     Output: "gv$node_metrics_2".created_at
-                     Remote SQL: SELECT created_at FROM public.local_node_metrics
-         ->  Partial Aggregate
-               Output: PARTIAL min("gv$node_metrics_3".created_at), PARTIAL max("gv$node_metrics_3".created_at)
-               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
-                     Output: "gv$node_metrics_3".created_at
-                     Remote SQL: SELECT created_at FROM public.local_node_metrics
-(18 rows)
+                                                                        QUERY PLAN                                                                        
+----------------------------------------------------------------------------------------------------------------------------------------------------------
+ Result
+   Output: (InitPlan minmax_1).col1, (InitPlan minmax_2).col1
+   Replaces: MinMaxAggregate
+   InitPlan minmax_1
+     ->  Limit
+           Output: "gv$node_metrics".created_at
+           ->  Merge Append
+                 Sort Key: "gv$node_metrics".created_at
+                 ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
+                       Output: "gv$node_metrics_1".created_at
+                       Remote Filter: ("gv$node_metrics_1".created_at IS NOT NULL)
+                       Remote SQL: SELECT created_at FROM public.local_node_metrics WHERE ((created_at IS NOT NULL)) ORDER BY created_at ASC NULLS LAST
+                 ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
+                       Output: "gv$node_metrics_2".created_at
+                       Remote Filter: ("gv$node_metrics_2".created_at IS NOT NULL)
+                       Remote SQL: SELECT created_at FROM public.local_node_metrics WHERE ((created_at IS NOT NULL)) ORDER BY created_at ASC NULLS LAST
+                 ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
+                       Output: "gv$node_metrics_3".created_at
+                       Remote Filter: ("gv$node_metrics_3".created_at IS NOT NULL)
+                       Remote SQL: SELECT created_at FROM public.local_node_metrics WHERE ((created_at IS NOT NULL)) ORDER BY created_at ASC NULLS LAST
+   InitPlan minmax_2
+     ->  Limit
+           Output: "gv$node_metrics_4".created_at
+           ->  Merge Append
+                 Sort Key: "gv$node_metrics_4".created_at DESC
+                 ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1_1"
+                       Output: "gv$node_metrics_1_1".created_at
+                       Remote Filter: ("gv$node_metrics_1_1".created_at IS NOT NULL)
+                       Remote SQL: SELECT created_at FROM public.local_node_metrics WHERE ((created_at IS NOT NULL)) ORDER BY created_at DESC NULLS FIRST
+                 ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2_1"
+                       Output: "gv$node_metrics_2_1".created_at
+                       Remote Filter: ("gv$node_metrics_2_1".created_at IS NOT NULL)
+                       Remote SQL: SELECT created_at FROM public.local_node_metrics WHERE ((created_at IS NOT NULL)) ORDER BY created_at DESC NULLS FIRST
+                 ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3_1"
+                       Output: "gv$node_metrics_3_1".created_at
+                       Remote Filter: ("gv$node_metrics_3_1".created_at IS NOT NULL)
+                       Remote SQL: SELECT created_at FROM public.local_node_metrics WHERE ((created_at IS NOT NULL)) ORDER BY created_at DESC NULLS FIRST
+(37 rows)
 
 SELECT MIN(created_at) AS earliest, MAX(created_at) AS latest
 FROM "gv$node_metrics";
@@ -869,34 +888,32 @@ EXPLAIN (VERBOSE, COSTS OFF)
 SELECT node_id, COUNT(*) FROM "gv$node_metrics"
 GROUP BY node_id
 ORDER BY node_id;
-                                      QUERY PLAN                                      
---------------------------------------------------------------------------------------
- Sort
-   Output: "gv$node_metrics_1".node_id, (count(*))
-   Sort Key: "gv$node_metrics_1".node_id
-   ->  Finalize HashAggregate
-         Output: "gv$node_metrics_1".node_id, count(*)
-         Group Key: "gv$node_metrics_1".node_id
-         ->  Append
-               ->  Partial HashAggregate
-                     Output: "gv$node_metrics_1".node_id, PARTIAL count(*)
-                     Group Key: "gv$node_metrics_1".node_id
-                     ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
-                           Output: "gv$node_metrics_1".node_id
-                           Remote SQL: SELECT node_id FROM public.local_node_metrics
-               ->  Partial HashAggregate
-                     Output: "gv$node_metrics_2".node_id, PARTIAL count(*)
-                     Group Key: "gv$node_metrics_2".node_id
-                     ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
-                           Output: "gv$node_metrics_2".node_id
-                           Remote SQL: SELECT node_id FROM public.local_node_metrics
-               ->  Partial HashAggregate
-                     Output: "gv$node_metrics_3".node_id, PARTIAL count(*)
-                     Group Key: "gv$node_metrics_3".node_id
-                     ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
-                           Output: "gv$node_metrics_3".node_id
-                           Remote SQL: SELECT node_id FROM public.local_node_metrics
-(25 rows)
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
+ Finalize GroupAggregate
+   Output: "gv$node_metrics_1".node_id, count(*)
+   Group Key: "gv$node_metrics_1".node_id
+   ->  Merge Append
+         Sort Key: "gv$node_metrics_1".node_id
+         ->  Partial GroupAggregate
+               Output: "gv$node_metrics_1".node_id, PARTIAL count(*)
+               Group Key: "gv$node_metrics_1".node_id
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
+                     Output: "gv$node_metrics_1".node_id
+                     Remote SQL: SELECT node_id FROM public.local_node_metrics ORDER BY node_id ASC NULLS LAST
+         ->  Partial GroupAggregate
+               Output: "gv$node_metrics_2".node_id, PARTIAL count(*)
+               Group Key: "gv$node_metrics_2".node_id
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
+                     Output: "gv$node_metrics_2".node_id
+                     Remote SQL: SELECT node_id FROM public.local_node_metrics ORDER BY node_id ASC NULLS LAST
+         ->  Partial GroupAggregate
+               Output: "gv$node_metrics_3".node_id, PARTIAL count(*)
+               Group Key: "gv$node_metrics_3".node_id
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
+                     Output: "gv$node_metrics_3".node_id
+                     Remote SQL: SELECT node_id FROM public.local_node_metrics ORDER BY node_id ASC NULLS LAST
+(23 rows)
 
 SELECT node_id, COUNT(*) FROM "gv$node_metrics"
 GROUP BY node_id
@@ -1453,7 +1470,7 @@ ORDER BY node_id, metric_name;
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Merge Append
    Sort Key: "gv$node_metrics_4".node_id, "gv$node_metrics_4".metric_name
-   InitPlan 1 (returns $0)
+   InitPlan expr_1
      ->  Finalize Aggregate
            Output: avg("gv$node_metrics_1".metric_value)
            ->  Append
@@ -1474,15 +1491,15 @@ ORDER BY node_id, metric_name;
                              Remote SQL: SELECT metric_value FROM public.local_node_metrics
    ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_5"
          Output: "gv$node_metrics_5".node_id, "gv$node_metrics_5".metric_name, "gv$node_metrics_5".metric_value
-         Remote Filter: ("gv$node_metrics_5".metric_value > $0)
+         Remote Filter: ("gv$node_metrics_5".metric_value > (InitPlan expr_1).col1)
          Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
    ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_6"
          Output: "gv$node_metrics_6".node_id, "gv$node_metrics_6".metric_name, "gv$node_metrics_6".metric_value
-         Remote Filter: ("gv$node_metrics_6".metric_value > $0)
+         Remote Filter: ("gv$node_metrics_6".metric_value > (InitPlan expr_1).col1)
          Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
    ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_7"
          Output: "gv$node_metrics_7".node_id, "gv$node_metrics_7".metric_name, "gv$node_metrics_7".metric_value
-         Remote Filter: ("gv$node_metrics_7".metric_value > $0)
+         Remote Filter: ("gv$node_metrics_7".metric_value > (InitPlan expr_1).col1)
          Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
 (33 rows)
 
@@ -1491,12 +1508,11 @@ SELECT node_id, metric_name, metric_value
 FROM "gv$node_metrics"
 WHERE metric_value > (SELECT AVG(metric_value) FROM "gv$node_metrics") AND event_count > (SELECT MIN(event_count) FROM "gv$node_metrics")
 ORDER BY node_id, metric_name;
-                                                                                     QUERY PLAN                                                                                     
-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Output: "gv$node_metrics_8".node_id, "gv$node_metrics_8".metric_name, "gv$node_metrics_8".metric_value
+                                                                                                                QUERY PLAN                                                                                                                
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Merge Append
    Sort Key: "gv$node_metrics_8".node_id, "gv$node_metrics_8".metric_name
-   InitPlan 1 (returns $0)
+   InitPlan expr_1
      ->  Finalize Aggregate
            Output: avg("gv$node_metrics_1".metric_value)
            ->  Append
@@ -1515,10 +1531,11 @@ ORDER BY node_id, metric_name;
                        ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
                              Output: "gv$node_metrics_3".metric_value
                              Remote SQL: SELECT metric_value FROM public.local_node_metrics
-   InitPlan 3 (returns $2)
+   InitPlan expr_2
      ->  Result
-           Output: $1
-           InitPlan 2 (returns $1)
+           Output: (InitPlan minmax_1).col1
+           Replaces: MinMaxAggregate
+           InitPlan minmax_1
              ->  Limit
                    Output: "gv$node_metrics".event_count
                    ->  Merge Append
@@ -1535,20 +1552,19 @@ ORDER BY node_id, metric_name;
                                Output: "gv$node_metrics_3_1".event_count
                                Remote Filter: ("gv$node_metrics_3_1".event_count IS NOT NULL)
                                Remote SQL: SELECT event_count FROM public.local_node_metrics WHERE ((event_count IS NOT NULL)) ORDER BY event_count ASC NULLS LAST
-   ->  Append
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_9"
-               Output: "gv$node_metrics_9".node_id, "gv$node_metrics_9".metric_name, "gv$node_metrics_9".metric_value
-               Remote Filter: (("gv$node_metrics_9".metric_value > $0) AND ("gv$node_metrics_9".event_count > $2))
-               Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_10"
-               Output: "gv$node_metrics_10".node_id, "gv$node_metrics_10".metric_name, "gv$node_metrics_10".metric_value
-               Remote Filter: (("gv$node_metrics_10".metric_value > $0) AND ("gv$node_metrics_10".event_count > $2))
-               Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_11"
-               Output: "gv$node_metrics_11".node_id, "gv$node_metrics_11".metric_name, "gv$node_metrics_11".metric_value
-               Remote Filter: (("gv$node_metrics_11".metric_value > $0) AND ("gv$node_metrics_11".event_count > $2))
-               Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer))
-(55 rows)
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_9"
+         Output: "gv$node_metrics_9".node_id, "gv$node_metrics_9".metric_name, "gv$node_metrics_9".metric_value
+         Remote Filter: (("gv$node_metrics_9".metric_value > (InitPlan expr_1).col1) AND ("gv$node_metrics_9".event_count > (InitPlan expr_2).col1))
+         Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_10"
+         Output: "gv$node_metrics_10".node_id, "gv$node_metrics_10".metric_name, "gv$node_metrics_10".metric_value
+         Remote Filter: (("gv$node_metrics_10".metric_value > (InitPlan expr_1).col1) AND ("gv$node_metrics_10".event_count > (InitPlan expr_2).col1))
+         Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_11"
+         Output: "gv$node_metrics_11".node_id, "gv$node_metrics_11".metric_name, "gv$node_metrics_11".metric_value
+         Remote Filter: (("gv$node_metrics_11".metric_value > (InitPlan expr_1).col1) AND ("gv$node_metrics_11".event_count > (InitPlan expr_2).col1))
+         Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+(54 rows)
 
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT node_id, metric_name, metric_value
@@ -1559,7 +1575,7 @@ ORDER BY node_id, metric_name;
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Merge Append
    Sort Key: "gv$node_metrics_4".node_id, "gv$node_metrics_4".metric_name
-   InitPlan 1 (returns $0)
+   InitPlan expr_1
      ->  Finalize Aggregate
            Output: avg("gv$node_metrics_1".metric_value)
            ->  Append
@@ -1583,15 +1599,15 @@ ORDER BY node_id, metric_name;
                              Remote SQL: SELECT metric_value FROM public.local_node_metrics WHERE ((node_id = 999))
    ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_5"
          Output: "gv$node_metrics_5".node_id, "gv$node_metrics_5".metric_name, "gv$node_metrics_5".metric_value
-         Remote Filter: ("gv$node_metrics_5".metric_value > $0)
+         Remote Filter: ("gv$node_metrics_5".metric_value > (InitPlan expr_1).col1)
          Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
    ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_6"
          Output: "gv$node_metrics_6".node_id, "gv$node_metrics_6".metric_name, "gv$node_metrics_6".metric_value
-         Remote Filter: ("gv$node_metrics_6".metric_value > $0)
+         Remote Filter: ("gv$node_metrics_6".metric_value > (InitPlan expr_1).col1)
          Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
    ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_7"
          Output: "gv$node_metrics_7".node_id, "gv$node_metrics_7".metric_name, "gv$node_metrics_7".metric_value
-         Remote Filter: ("gv$node_metrics_7".metric_value > $0)
+         Remote Filter: ("gv$node_metrics_7".metric_value > (InitPlan expr_1).col1)
          Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
 (36 rows)
 
@@ -1600,12 +1616,11 @@ SELECT node_id, metric_name, metric_value
 FROM "gv$node_metrics"
 WHERE metric_value > (SELECT AVG(metric_value) FROM "gv$node_metrics") AND event_count > (SELECT MIN(event_count) FROM "gv$node_metrics" WHERE node_id = 999)
 ORDER BY node_id, metric_name;
-                                                                                       QUERY PLAN                                                                                        
------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Output: "gv$node_metrics_8".node_id, "gv$node_metrics_8".metric_name, "gv$node_metrics_8".metric_value
+                                                                                                                QUERY PLAN                                                                                                                
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Merge Append
    Sort Key: "gv$node_metrics_8".node_id, "gv$node_metrics_8".metric_name
-   InitPlan 1 (returns $0)
+   InitPlan expr_1
      ->  Finalize Aggregate
            Output: avg("gv$node_metrics_1".metric_value)
            ->  Append
@@ -1624,10 +1639,11 @@ ORDER BY node_id, metric_name;
                        ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
                              Output: "gv$node_metrics_3".metric_value
                              Remote SQL: SELECT metric_value FROM public.local_node_metrics
-   InitPlan 3 (returns $2)
+   InitPlan expr_2
      ->  Result
-           Output: $1
-           InitPlan 2 (returns $1)
+           Output: (InitPlan minmax_1).col1
+           Replaces: MinMaxAggregate
+           InitPlan minmax_1
              ->  Limit
                    Output: "gv$node_metrics".event_count
                    ->  Merge Append
@@ -1644,20 +1660,19 @@ ORDER BY node_id, metric_name;
                                Output: "gv$node_metrics_3_1".event_count
                                Remote Filter: (("gv$node_metrics_3_1".event_count IS NOT NULL) AND ("gv$node_metrics_3_1".node_id = 999))
                                Remote SQL: SELECT event_count FROM public.local_node_metrics WHERE ((event_count IS NOT NULL)) AND ((node_id = 999)) ORDER BY event_count ASC NULLS LAST
-   ->  Append
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_9"
-               Output: "gv$node_metrics_9".node_id, "gv$node_metrics_9".metric_name, "gv$node_metrics_9".metric_value
-               Remote Filter: (("gv$node_metrics_9".metric_value > $0) AND ("gv$node_metrics_9".event_count > $2))
-               Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_10"
-               Output: "gv$node_metrics_10".node_id, "gv$node_metrics_10".metric_name, "gv$node_metrics_10".metric_value
-               Remote Filter: (("gv$node_metrics_10".metric_value > $0) AND ("gv$node_metrics_10".event_count > $2))
-               Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_11"
-               Output: "gv$node_metrics_11".node_id, "gv$node_metrics_11".metric_name, "gv$node_metrics_11".metric_value
-               Remote Filter: (("gv$node_metrics_11".metric_value > $0) AND ("gv$node_metrics_11".event_count > $2))
-               Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer))
-(55 rows)
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_9"
+         Output: "gv$node_metrics_9".node_id, "gv$node_metrics_9".metric_name, "gv$node_metrics_9".metric_value
+         Remote Filter: (("gv$node_metrics_9".metric_value > (InitPlan expr_1).col1) AND ("gv$node_metrics_9".event_count > (InitPlan expr_2).col1))
+         Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_10"
+         Output: "gv$node_metrics_10".node_id, "gv$node_metrics_10".metric_name, "gv$node_metrics_10".metric_value
+         Remote Filter: (("gv$node_metrics_10".metric_value > (InitPlan expr_1).col1) AND ("gv$node_metrics_10".event_count > (InitPlan expr_2).col1))
+         Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_11"
+         Output: "gv$node_metrics_11".node_id, "gv$node_metrics_11".metric_name, "gv$node_metrics_11".metric_value
+         Remote Filter: (("gv$node_metrics_11".metric_value > (InitPlan expr_1).col1) AND ("gv$node_metrics_11".event_count > (InitPlan expr_2).col1))
+         Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+(54 rows)
 
 SELECT node_id, metric_name, metric_value
 FROM "gv$node_metrics"
@@ -1789,21 +1804,21 @@ ORDER BY node_id, metric_name;
  Sort
    Output: "gv$node_metrics".node_id, "gv$node_metrics".metric_name, "gv$node_metrics".tag
    Sort Key: "gv$node_metrics".node_id
-   InitPlan 1 (returns $0)
+   InitPlan expr_1
      ->  Result *RESULT*
            Output: ''::character varying
    ->  Append
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
                Output: "gv$node_metrics_1".node_id, "gv$node_metrics_1".metric_name, "gv$node_metrics_1".tag
-               Remote Filter: (("gv$node_metrics_1".metric_name)::text = ($0)::text)
+               Remote Filter: (("gv$node_metrics_1".metric_name)::text = ((InitPlan expr_1).col1)::text)
                Remote SQL: SELECT node_id, metric_name, tag FROM public.local_node_metrics WHERE ((metric_name = $1::character varying))
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
                Output: "gv$node_metrics_2".node_id, "gv$node_metrics_2".metric_name, "gv$node_metrics_2".tag
-               Remote Filter: (("gv$node_metrics_2".metric_name)::text = ($0)::text)
+               Remote Filter: (("gv$node_metrics_2".metric_name)::text = ((InitPlan expr_1).col1)::text)
                Remote SQL: SELECT node_id, metric_name, tag FROM public.local_node_metrics WHERE ((metric_name = $1::character varying))
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
                Output: "gv$node_metrics_3".node_id, "gv$node_metrics_3".metric_name, "gv$node_metrics_3".tag
-               Remote Filter: (("gv$node_metrics_3".metric_name)::text = ($0)::text)
+               Remote Filter: (("gv$node_metrics_3".metric_name)::text = ((InitPlan expr_1).col1)::text)
                Remote SQL: SELECT node_id, metric_name, tag FROM public.local_node_metrics WHERE ((metric_name = $1::character varying))
 (19 rows)
 
@@ -1817,21 +1832,21 @@ ORDER BY node_id, metric_name;
  Sort
    Output: "gv$node_metrics".node_id, "gv$node_metrics".metric_name, "gv$node_metrics".tag
    Sort Key: "gv$node_metrics".node_id, "gv$node_metrics".metric_name
-   InitPlan 1 (returns $0)
+   InitPlan expr_1
      ->  Result *RESULT*
            Output: NULL::character(5)
    ->  Append
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
                Output: "gv$node_metrics_1".node_id, "gv$node_metrics_1".metric_name, "gv$node_metrics_1".tag
-               Remote Filter: (NOT ("gv$node_metrics_1".tag IS DISTINCT FROM $0))
+               Remote Filter: (NOT ("gv$node_metrics_1".tag IS DISTINCT FROM (InitPlan expr_1).col1))
                Remote SQL: SELECT node_id, metric_name, tag FROM public.local_node_metrics WHERE ((NOT (tag IS DISTINCT FROM $1::character(5))))
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
                Output: "gv$node_metrics_2".node_id, "gv$node_metrics_2".metric_name, "gv$node_metrics_2".tag
-               Remote Filter: (NOT ("gv$node_metrics_2".tag IS DISTINCT FROM $0))
+               Remote Filter: (NOT ("gv$node_metrics_2".tag IS DISTINCT FROM (InitPlan expr_1).col1))
                Remote SQL: SELECT node_id, metric_name, tag FROM public.local_node_metrics WHERE ((NOT (tag IS DISTINCT FROM $1::character(5))))
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
                Output: "gv$node_metrics_3".node_id, "gv$node_metrics_3".metric_name, "gv$node_metrics_3".tag
-               Remote Filter: (NOT ("gv$node_metrics_3".tag IS DISTINCT FROM $0))
+               Remote Filter: (NOT ("gv$node_metrics_3".tag IS DISTINCT FROM (InitPlan expr_1).col1))
                Remote SQL: SELECT node_id, metric_name, tag FROM public.local_node_metrics WHERE ((NOT (tag IS DISTINCT FROM $1::character(5))))
 (19 rows)
 
@@ -2343,8 +2358,8 @@ LIMIT 3;
 --
 -- Function pushdown behavior
 --
--- Stable function (NOW()) in predicate: not pushed down because
--- contain_mutable_functions() rejects non-immutable expressions.
+-- NOW() in predicate: pushed down because the deparser emits it as a
+-- remote param that is re-evaluated on every EXECUTE.
 SELECT $$
 :P
 SELECT node_id, metric_name, updated_at FROM "gv$node_metrics"
@@ -2358,22 +2373,22 @@ EXPLAIN (VERBOSE, COSTS OFF)
 SELECT node_id, metric_name, updated_at FROM "gv$node_metrics"
 WHERE updated_at < NOW()
 ORDER BY node_id, metric_name;
-                                                                       QUERY PLAN                                                                       
---------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                 QUERY PLAN                                                                                                 
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Merge Append
    Sort Key: "gv$node_metrics".node_id, "gv$node_metrics".metric_name
    ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
          Output: "gv$node_metrics_1".node_id, "gv$node_metrics_1".metric_name, "gv$node_metrics_1".updated_at
-         Filter: ("gv$node_metrics_1".updated_at < now())
-         Remote SQL: SELECT node_id, metric_name, updated_at FROM public.local_node_metrics ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+         Remote Filter: ("gv$node_metrics_1".updated_at < now())
+         Remote SQL: SELECT node_id, metric_name, updated_at FROM public.local_node_metrics WHERE ((updated_at < $1::timestamp with time zone)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
    ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
          Output: "gv$node_metrics_2".node_id, "gv$node_metrics_2".metric_name, "gv$node_metrics_2".updated_at
-         Filter: ("gv$node_metrics_2".updated_at < now())
-         Remote SQL: SELECT node_id, metric_name, updated_at FROM public.local_node_metrics ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+         Remote Filter: ("gv$node_metrics_2".updated_at < now())
+         Remote SQL: SELECT node_id, metric_name, updated_at FROM public.local_node_metrics WHERE ((updated_at < $1::timestamp with time zone)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
    ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
          Output: "gv$node_metrics_3".node_id, "gv$node_metrics_3".metric_name, "gv$node_metrics_3".updated_at
-         Filter: ("gv$node_metrics_3".updated_at < now())
-         Remote SQL: SELECT node_id, metric_name, updated_at FROM public.local_node_metrics ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+         Remote Filter: ("gv$node_metrics_3".updated_at < now())
+         Remote SQL: SELECT node_id, metric_name, updated_at FROM public.local_node_metrics WHERE ((updated_at < $1::timestamp with time zone)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
 (14 rows)
 
 SELECT node_id, metric_name, updated_at FROM "gv$node_metrics"
@@ -2394,6 +2409,86 @@ ORDER BY node_id, metric_name;
        3 | memory_usage | Sun Mar 09 21:00:00 2025 PDT
 (11 rows)
 
+-- LOCALTIMESTAMP: not pushed down because the timestamptz vs timestamp
+-- comparison operator is stable (timezone-dependent).
+-- CURRENT_TIMESTAMP: pushed down because no cross-type comparison is needed.
+\set Q1 LOCALTIMESTAMP
+\set Q2 CURRENT_TIMESTAMP
+SELECT $$
+:P
+SELECT node_id, metric_name, updated_at FROM "gv$node_metrics"
+WHERE updated_at < :Q
+ORDER BY node_id, metric_name;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT node_id, metric_name, updated_at FROM "gv$node_metrics"
+WHERE updated_at < LOCALTIMESTAMP
+ORDER BY node_id, metric_name;
+                                                                       QUERY PLAN                                                                       
+--------------------------------------------------------------------------------------------------------------------------------------------------------
+ Merge Append
+   Sort Key: "gv$node_metrics".node_id, "gv$node_metrics".metric_name
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
+         Output: "gv$node_metrics_1".node_id, "gv$node_metrics_1".metric_name, "gv$node_metrics_1".updated_at
+         Filter: ("gv$node_metrics_1".updated_at < LOCALTIMESTAMP)
+         Remote SQL: SELECT node_id, metric_name, updated_at FROM public.local_node_metrics ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
+         Output: "gv$node_metrics_2".node_id, "gv$node_metrics_2".metric_name, "gv$node_metrics_2".updated_at
+         Filter: ("gv$node_metrics_2".updated_at < LOCALTIMESTAMP)
+         Remote SQL: SELECT node_id, metric_name, updated_at FROM public.local_node_metrics ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
+         Output: "gv$node_metrics_3".node_id, "gv$node_metrics_3".metric_name, "gv$node_metrics_3".updated_at
+         Filter: ("gv$node_metrics_3".updated_at < LOCALTIMESTAMP)
+         Remote SQL: SELECT node_id, metric_name, updated_at FROM public.local_node_metrics ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+(14 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT node_id, metric_name, updated_at FROM "gv$node_metrics"
+WHERE updated_at < CURRENT_TIMESTAMP
+ORDER BY node_id, metric_name;
+                                                                                                 QUERY PLAN                                                                                                 
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Merge Append
+   Sort Key: "gv$node_metrics".node_id, "gv$node_metrics".metric_name
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
+         Output: "gv$node_metrics_1".node_id, "gv$node_metrics_1".metric_name, "gv$node_metrics_1".updated_at
+         Remote Filter: ("gv$node_metrics_1".updated_at < CURRENT_TIMESTAMP)
+         Remote SQL: SELECT node_id, metric_name, updated_at FROM public.local_node_metrics WHERE ((updated_at < $1::timestamp with time zone)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
+         Output: "gv$node_metrics_2".node_id, "gv$node_metrics_2".metric_name, "gv$node_metrics_2".updated_at
+         Remote Filter: ("gv$node_metrics_2".updated_at < CURRENT_TIMESTAMP)
+         Remote SQL: SELECT node_id, metric_name, updated_at FROM public.local_node_metrics WHERE ((updated_at < $1::timestamp with time zone)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
+         Output: "gv$node_metrics_3".node_id, "gv$node_metrics_3".metric_name, "gv$node_metrics_3".updated_at
+         Remote Filter: ("gv$node_metrics_3".updated_at < CURRENT_TIMESTAMP)
+         Remote SQL: SELECT node_id, metric_name, updated_at FROM public.local_node_metrics WHERE ((updated_at < $1::timestamp with time zone)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+(14 rows)
+
+SELECT node_id, metric_name, updated_at FROM "gv$node_metrics"
+WHERE updated_at < LOCALTIMESTAMP
+ORDER BY node_id, metric_name;
+ node_id | metric_name  |          updated_at          
+---------+--------------+------------------------------
+       1 |              | Wed Jan 15 04:00:00 2025 PST
+       1 | cpu_usage    | Wed Jan 15 02:30:00 2025 PST
+       1 | disk_io      | Wed Jan 15 08:30:00 2025 PST
+       1 | memory_usage | Tue Jan 14 21:30:00 2025 PST
+       2 | cpu_usage    | Thu Feb 20 06:00:00 2025 PST
+       2 | disk_io      | Thu Feb 20 15:00:00 2025 PST
+       2 | memory_usage | Wed Feb 19 21:30:00 2025 PST
+       2 |              | Thu Feb 20 08:00:00 2025 PST
+       3 | cpu_usage    | Mon Mar 10 02:00:00 2025 PDT
+       3 | disk_io      | Mon Mar 10 08:00:00 2025 PDT
+       3 | memory_usage | Sun Mar 09 21:00:00 2025 PDT
+(11 rows)
+
+SELECT node_id, metric_name, updated_at FROM "gv$node_metrics"
+WHERE updated_at < CURRENT_TIMESTAMP
+ORDER BY node_id, metric_name;
+(output identical to previous)
 -- Immutable built-in function (ABS) in predicate: pushed down because
 -- the function is built-in and immutable.
 SELECT $$
@@ -2490,6 +2585,583 @@ ORDER BY node_id, metric_name;
        3 | memory_usage |         91.5
 (4 rows)
 
+-- SQL value functions in predicates are pushed down as remote params: the
+-- coordinator evaluates them and ships the value.  CURRENT_SCHEMA is the
+-- exception and is filtered locally.  The view returns one row of known values
+-- per node, so each query also checks the value that was shipped.
+SELECT current_user AS test_user, current_database() AS test_db \gset
+CREATE VIEW sqlvalue_function_test AS
+    SELECT
+        yb_get_local_tserver_uuid() AS server_uuid,
+        '2000-01-01'::TIMESTAMPTZ AS timestamptz_value,
+        '2000-01-01'::DATE AS date_value,
+        '2000-01-01'::TIMESTAMP AS timestamp_value,
+        '00:00:00'::TIME AS time_value,
+        '00:00:00+00'::TIMETZ AS timetz_value,
+        :'test_user'::NAME AS role_value,
+        :'test_db'::NAME AS catalog_value,
+        'public'::NAME AS schema_value;
+-- Global-view reads execute as the non-superuser yb_global_views_user role
+-- (a member of pg_read_all_stats), so grant it read access to the view.
+GRANT SELECT ON sqlvalue_function_test TO pg_read_all_stats;
+CREATE FOREIGN TABLE "gv$sqlvalue_function_test" (
+    server_uuid       UUID,
+    timestamptz_value TIMESTAMPTZ,
+    date_value        DATE,
+    timestamp_value   TIMESTAMP,
+    time_value        TIME,
+    timetz_value      TIMETZ,
+    role_value        NAME,
+    catalog_value     NAME,
+    schema_value      NAME
+) SERVER gv_server
+OPTIONS (schema_name 'public', table_name 'sqlvalue_function_test');
+\set Q1 'timestamptz_value < CURRENT_TIMESTAMP'
+\set Q2 'timestamptz_value < CURRENT_TIMESTAMP(3)'
+\set Q3 'date_value < CURRENT_DATE'
+\set Q4 'timetz_value < CURRENT_TIME'
+\set Q5 'timetz_value < CURRENT_TIME(3)'
+SELECT $$
+:P
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE :Q;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timestamptz_value < CURRENT_TIMESTAMP;
+                                                          QUERY PLAN                                                           
+-------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".timestamptz_value < CURRENT_TIMESTAMP)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamptz_value < $1::timestamp with time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".timestamptz_value < CURRENT_TIMESTAMP)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamptz_value < $1::timestamp with time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".timestamptz_value < CURRENT_TIMESTAMP)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamptz_value < $1::timestamp with time zone))
+(13 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timestamptz_value < CURRENT_TIMESTAMP(3);
+                                                            QUERY PLAN                                                            
+----------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".timestamptz_value < CURRENT_TIMESTAMP(3))
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamptz_value < $1::timestamp(3) with time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".timestamptz_value < CURRENT_TIMESTAMP(3))
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamptz_value < $1::timestamp(3) with time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".timestamptz_value < CURRENT_TIMESTAMP(3))
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamptz_value < $1::timestamp(3) with time zone))
+(13 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE date_value < CURRENT_DATE;
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".date_value < CURRENT_DATE)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((date_value < $1::date))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".date_value < CURRENT_DATE)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((date_value < $1::date))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".date_value < CURRENT_DATE)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((date_value < $1::date))
+(13 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timetz_value < CURRENT_TIME;
+                                                     QUERY PLAN                                                      
+---------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".timetz_value < CURRENT_TIME)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timetz_value < $1::time with time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".timetz_value < CURRENT_TIME)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timetz_value < $1::time with time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".timetz_value < CURRENT_TIME)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timetz_value < $1::time with time zone))
+(13 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timetz_value < CURRENT_TIME(3);
+                                                       QUERY PLAN                                                       
+------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".timetz_value < CURRENT_TIME(3))
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timetz_value < $1::time(3) with time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".timetz_value < CURRENT_TIME(3))
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timetz_value < $1::time(3) with time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".timetz_value < CURRENT_TIME(3))
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timetz_value < $1::time(3) with time zone))
+(13 rows)
+
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timestamptz_value < CURRENT_TIMESTAMP;
+ ?column? 
+----------
+        1
+        1
+        1
+(3 rows)
+
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timestamptz_value < CURRENT_TIMESTAMP(3);
+(output identical to previous)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE date_value < CURRENT_DATE;
+(output identical to previous)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timetz_value < CURRENT_TIME;
+(output identical to previous)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timetz_value < CURRENT_TIME(3);
+(output identical to previous)
+\set Q1 'timestamp_value < LOCALTIMESTAMP'
+\set Q2 'timestamp_value < LOCALTIMESTAMP(3)'
+\set Q3 'time_value < LOCALTIME'
+\set Q4 'time_value < LOCALTIME(3)'
+\unset Q5
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timestamp_value < LOCALTIMESTAMP;
+                                                           QUERY PLAN                                                           
+--------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".timestamp_value < LOCALTIMESTAMP)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamp_value < $1::timestamp without time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".timestamp_value < LOCALTIMESTAMP)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamp_value < $1::timestamp without time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".timestamp_value < LOCALTIMESTAMP)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamp_value < $1::timestamp without time zone))
+(13 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timestamp_value < LOCALTIMESTAMP(3);
+                                                            QUERY PLAN                                                             
+-----------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".timestamp_value < LOCALTIMESTAMP(3))
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamp_value < $1::timestamp(3) without time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".timestamp_value < LOCALTIMESTAMP(3))
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamp_value < $1::timestamp(3) without time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".timestamp_value < LOCALTIMESTAMP(3))
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamp_value < $1::timestamp(3) without time zone))
+(13 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE time_value < LOCALTIME;
+                                                      QUERY PLAN                                                      
+----------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".time_value < LOCALTIME)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((time_value < $1::time without time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".time_value < LOCALTIME)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((time_value < $1::time without time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".time_value < LOCALTIME)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((time_value < $1::time without time zone))
+(13 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE time_value < LOCALTIME(3);
+                                                       QUERY PLAN                                                        
+-------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".time_value < LOCALTIME(3))
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((time_value < $1::time(3) without time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".time_value < LOCALTIME(3))
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((time_value < $1::time(3) without time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".time_value < LOCALTIME(3))
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((time_value < $1::time(3) without time zone))
+(13 rows)
+
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timestamp_value < LOCALTIMESTAMP;
+ ?column? 
+----------
+        1
+        1
+        1
+(3 rows)
+
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timestamp_value < LOCALTIMESTAMP(3);
+(output identical to previous)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE time_value < LOCALTIME;
+(output identical to previous)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE time_value < LOCALTIME(3);
+(output identical to previous)
+\set Q1 'role_value = CURRENT_ROLE'
+\set Q2 'role_value = CURRENT_USER'
+\set Q3 'role_value = USER'
+\set Q4 'role_value = SESSION_USER'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE role_value = CURRENT_ROLE;
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".role_value = CURRENT_ROLE)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((role_value = $1::name))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".role_value = CURRENT_ROLE)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((role_value = $1::name))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".role_value = CURRENT_ROLE)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((role_value = $1::name))
+(13 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE role_value = CURRENT_USER;
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".role_value = CURRENT_USER)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((role_value = $1::name))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".role_value = CURRENT_USER)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((role_value = $1::name))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".role_value = CURRENT_USER)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((role_value = $1::name))
+(13 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE role_value = USER;
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".role_value = USER)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((role_value = $1::name))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".role_value = USER)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((role_value = $1::name))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".role_value = USER)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((role_value = $1::name))
+(13 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE role_value = SESSION_USER;
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".role_value = SESSION_USER)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((role_value = $1::name))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".role_value = SESSION_USER)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((role_value = $1::name))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".role_value = SESSION_USER)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((role_value = $1::name))
+(13 rows)
+
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE role_value = CURRENT_ROLE;
+ ?column? 
+----------
+        1
+        1
+        1
+(3 rows)
+
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE role_value = CURRENT_USER;
+(output identical to previous)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE role_value = USER;
+(output identical to previous)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE role_value = SESSION_USER;
+(output identical to previous)
+\set Q1 'catalog_value = CURRENT_CATALOG'
+\set Q2 'schema_value = CURRENT_SCHEMA'
+\unset Q3
+\unset Q4
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE catalog_value = CURRENT_CATALOG;
+                                              QUERY PLAN                                               
+-------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".catalog_value = CURRENT_CATALOG)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((catalog_value = $1::name))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".catalog_value = CURRENT_CATALOG)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((catalog_value = $1::name))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".catalog_value = CURRENT_CATALOG)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((catalog_value = $1::name))
+(13 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE schema_value = CURRENT_SCHEMA;
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Filter: ("gv$sqlvalue_function_test_1".schema_value = CURRENT_SCHEMA)
+         Remote SQL: SELECT schema_value FROM public.sqlvalue_function_test
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Filter: ("gv$sqlvalue_function_test_2".schema_value = CURRENT_SCHEMA)
+         Remote SQL: SELECT schema_value FROM public.sqlvalue_function_test
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Filter: ("gv$sqlvalue_function_test_3".schema_value = CURRENT_SCHEMA)
+         Remote SQL: SELECT schema_value FROM public.sqlvalue_function_test
+(13 rows)
+
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE catalog_value = CURRENT_CATALOG;
+ ?column? 
+----------
+        1
+        1
+        1
+(3 rows)
+
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE schema_value = CURRENT_SCHEMA;
+(output identical to previous)
+--
+-- GUC: postgres_fdw.yb_enable_global_views_stable_func_pushdown
+-- When disabled, stable functions and SQLValueFunctions fall back to
+-- upstream behavior (not pushed down); RESET restores pushdown.
+--
+\set Q1 'timestamptz_value < NOW()'
+\set Q2 'timestamptz_value < CURRENT_TIMESTAMP'
+\set Q3 'role_value = CURRENT_USER'
+SELECT $$
+:explain
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE :Q;
+$$ AS query \gset
+SET postgres_fdw.yb_enable_global_views_stable_func_pushdown = false;
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timestamptz_value < NOW();
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Filter: ("gv$sqlvalue_function_test_1".timestamptz_value < now())
+         Remote SQL: SELECT timestamptz_value FROM public.sqlvalue_function_test
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Filter: ("gv$sqlvalue_function_test_2".timestamptz_value < now())
+         Remote SQL: SELECT timestamptz_value FROM public.sqlvalue_function_test
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Filter: ("gv$sqlvalue_function_test_3".timestamptz_value < now())
+         Remote SQL: SELECT timestamptz_value FROM public.sqlvalue_function_test
+(13 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timestamptz_value < CURRENT_TIMESTAMP;
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Filter: ("gv$sqlvalue_function_test_1".timestamptz_value < CURRENT_TIMESTAMP)
+         Remote SQL: SELECT timestamptz_value FROM public.sqlvalue_function_test
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Filter: ("gv$sqlvalue_function_test_2".timestamptz_value < CURRENT_TIMESTAMP)
+         Remote SQL: SELECT timestamptz_value FROM public.sqlvalue_function_test
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Filter: ("gv$sqlvalue_function_test_3".timestamptz_value < CURRENT_TIMESTAMP)
+         Remote SQL: SELECT timestamptz_value FROM public.sqlvalue_function_test
+(13 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE role_value = CURRENT_USER;
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Filter: ("gv$sqlvalue_function_test_1".role_value = CURRENT_USER)
+         Remote SQL: SELECT role_value FROM public.sqlvalue_function_test
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Filter: ("gv$sqlvalue_function_test_2".role_value = CURRENT_USER)
+         Remote SQL: SELECT role_value FROM public.sqlvalue_function_test
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Filter: ("gv$sqlvalue_function_test_3".role_value = CURRENT_USER)
+         Remote SQL: SELECT role_value FROM public.sqlvalue_function_test
+(13 rows)
+
+RESET postgres_fdw.yb_enable_global_views_stable_func_pushdown;
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timestamptz_value < NOW();
+                                                          QUERY PLAN                                                           
+-------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".timestamptz_value < now())
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamptz_value < $1::timestamp with time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".timestamptz_value < now())
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamptz_value < $1::timestamp with time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".timestamptz_value < now())
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamptz_value < $1::timestamp with time zone))
+(13 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE timestamptz_value < CURRENT_TIMESTAMP;
+                                                          QUERY PLAN                                                           
+-------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".timestamptz_value < CURRENT_TIMESTAMP)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamptz_value < $1::timestamp with time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".timestamptz_value < CURRENT_TIMESTAMP)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamptz_value < $1::timestamp with time zone))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".timestamptz_value < CURRENT_TIMESTAMP)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((timestamptz_value < $1::timestamp with time zone))
+(13 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 FROM "gv$sqlvalue_function_test"
+WHERE role_value = CURRENT_USER;
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_1"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_1".role_value = CURRENT_USER)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((role_value = $1::name))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_2"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_2".role_value = CURRENT_USER)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((role_value = $1::name))
+   ->  Foreign Scan on public."gv$sqlvalue_function_test" "gv$sqlvalue_function_test_3"
+         Output: 1
+         Remote Filter: ("gv$sqlvalue_function_test_3".role_value = CURRENT_USER)
+         Remote SQL: SELECT NULL FROM public.sqlvalue_function_test WHERE ((role_value = $1::name))
+(13 rows)
+
+\unset Q3
 --
 -- Global views for yb_active_session_history and pg_stat_statements.
 -- These tests only verify EXPLAIN plans (no data verification).
@@ -3237,71 +3909,80 @@ WHERE node_id = 1;
 ------------------------------------------------------------------------------------------------------------------------
  Aggregate
    Output: string_agg(("gv$node_metrics".metric_name)::text, ', '::text ORDER BY ("gv$node_metrics".metric_name)::text)
-   ->  Append
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
-               Output: "gv$node_metrics_1".metric_name
-               Remote Filter: ("gv$node_metrics_1".node_id = 1)
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
-               Output: "gv$node_metrics_2".metric_name
-               Remote Filter: ("gv$node_metrics_2".node_id = 1)
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
-               Output: "gv$node_metrics_3".metric_name
-               Remote Filter: ("gv$node_metrics_3".node_id = 1)
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
-(15 rows)
+   ->  Sort
+         Output: "gv$node_metrics".metric_name
+         Sort Key: "gv$node_metrics".metric_name
+         ->  Append
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
+                     Output: "gv$node_metrics_1".metric_name
+                     Remote Filter: ("gv$node_metrics_1".node_id = 1)
+                     Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
+                     Output: "gv$node_metrics_2".metric_name
+                     Remote Filter: ("gv$node_metrics_2".node_id = 1)
+                     Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
+                     Output: "gv$node_metrics_3".metric_name
+                     Remote Filter: ("gv$node_metrics_3".node_id = 1)
+                     Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
+(18 rows)
 
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT array_agg(DISTINCT metric_name ORDER BY metric_name)
 FROM "gv$node_metrics"
 WHERE node_id = 1;
-                                             QUERY PLAN                                             
-----------------------------------------------------------------------------------------------------
+                                               QUERY PLAN                                                
+---------------------------------------------------------------------------------------------------------
  Aggregate
    Output: array_agg(DISTINCT "gv$node_metrics".metric_name ORDER BY "gv$node_metrics".metric_name)
-   ->  Append
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
-               Output: "gv$node_metrics_1".metric_name
-               Remote Filter: ("gv$node_metrics_1".node_id = 1)
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
-               Output: "gv$node_metrics_2".metric_name
-               Remote Filter: ("gv$node_metrics_2".node_id = 1)
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
-               Output: "gv$node_metrics_3".metric_name
-               Remote Filter: ("gv$node_metrics_3".node_id = 1)
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
-(15 rows)
+   ->  Sort
+         Output: "gv$node_metrics".metric_name
+         Sort Key: "gv$node_metrics".metric_name
+         ->  Append
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
+                     Output: "gv$node_metrics_1".metric_name
+                     Remote Filter: ("gv$node_metrics_1".node_id = 1)
+                     Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
+                     Output: "gv$node_metrics_2".metric_name
+                     Remote Filter: ("gv$node_metrics_2".node_id = 1)
+                     Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
+                     Output: "gv$node_metrics_3".metric_name
+                     Remote Filter: ("gv$node_metrics_3".node_id = 1)
+                     Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
+(18 rows)
 
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT COUNT(DISTINCT metric_name)
 FROM "gv$node_metrics";
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
+                                                   QUERY PLAN                                                    
+-----------------------------------------------------------------------------------------------------------------
  Aggregate
    Output: count(DISTINCT "gv$node_metrics".metric_name)
-   ->  Append
+   ->  Merge Append
+         Sort Key: "gv$node_metrics".metric_name
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
                Output: "gv$node_metrics_1".metric_name
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics
+               Remote SQL: SELECT metric_name FROM public.local_node_metrics ORDER BY metric_name ASC NULLS LAST
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
                Output: "gv$node_metrics_2".metric_name
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics
+               Remote SQL: SELECT metric_name FROM public.local_node_metrics ORDER BY metric_name ASC NULLS LAST
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
                Output: "gv$node_metrics_3".metric_name
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics
-(12 rows)
+               Remote SQL: SELECT metric_name FROM public.local_node_metrics ORDER BY metric_name ASC NULLS LAST
+(13 rows)
 
 --
 -- Cleanup
 --
+DROP FOREIGN TABLE "gv$sqlvalue_function_test";
 DROP FOREIGN TABLE "gv$pg_stat_statements";
 DROP FOREIGN TABLE "gv$yb_active_session_history";
 DROP VIEW pg_stat_statements_with_server_uuid;
 DROP VIEW yb_active_session_history_with_server_uuid;
 DROP FOREIGN TABLE "gv$node_metrics";
+DROP VIEW sqlvalue_function_test;
 DROP VIEW local_node_metrics;
 DROP FOREIGN TABLE local_node_metrics_csv;
 DROP SERVER gv_server CASCADE;
