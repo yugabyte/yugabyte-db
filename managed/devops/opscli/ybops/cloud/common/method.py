@@ -39,6 +39,9 @@ REBOOT_ID_WAIT_TIMEOUT_SEC = 300
 
 # Time to wait for a node to go into stopped state after reboot command is issued.
 REBOOT_SLEEP_TIME_SEC = 10
+SETTLE_POLLS = 60
+SETTLE_POLL_SECONDS = 5
+CHECK_ATTEMPTS = 3
 
 
 class ConsoleLoggingErrorHandler(object):
@@ -408,17 +411,22 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
                                  help="The new boot disk to attach to the instance")
         self.parser.add_argument("--capacity_reservation", default=None,
                                  help="Capacity reservation to use when starting the instance.")
+        self.parser.add_argument("--original_root_volume", default=None,
+                                 help="The recorded root volume, to attach back after a failed "
+                                      "swap if an earlier one left the instance with none or with "
+                                      "the replacement.")
 
+    # These raise if the disk can't be read. What that means is up to the caller: see _check and
+    # _wait_while.
     def _is_disk_mounted(self, host_info, volume_id, args):
         disk = self.cloud.get_disk(host_info, volume_id, args)
         if disk is not None:
             if self.cloud.name == "aws":
-                if disk.get('State').lower() in ['in-use']:
-                    return True
-            elif self.cloud.name == "gcp":
-                users = len(disk.get("users", []))
-                if disk.get("status").lower() in ['ready'] and users > 0:
-                    return True
+                # In use alone could mean attached to another instance.
+                for attachment in disk.get("Attachments", []):
+                    if (attachment.get("InstanceId") == host_info.get("id")
+                            and attachment["State"].lower() == 'attached'):
+                        return True
         return False
 
     def _is_disk_unmounting(self, host_info, volume_id, args):
@@ -445,82 +453,151 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
             if self.cloud.name == "aws":
                 if disk.get('State').lower() in ['available']:
                     return True
-            elif self.cloud.name == "gcp":
-                users = len(disk.get("users", []))
-                if disk.get("status").lower() in ['ready'] and users == 0:
-                    return True
         return False
+
+    def _check(self, check, *args):
+        """A check that can't be made is repeated, then counts as False. It must not stop the swap:
+        that would leave the instance with no root over a failed read."""
+        for attempt in range(1, CHECK_ATTEMPTS + 1):
+            try:
+                return check(*args)
+            except Exception as e:
+                logging.warning("Could not check the root volume: {}".format(e))
+                if attempt < CHECK_ATTEMPTS:
+                    time.sleep(SETTLE_POLL_SECONDS)
+        return False
+
+    def _is_swap_done(self, args, host_info, current_root_volume):
+        """Whether an earlier run already made the replacement the root volume. Azure and OCI
+        replace the root in one call, which is safe to repeat."""
+        return False
+
+    def _original_root_volume(self, args, current_root_volume):
+        """The volume to attach back as root when the swap fails, or None if unknown. When a swap is
+        repeated, the current root is the replacement, so the recorded one goes first."""
+        recorded = getattr(args, "original_root_volume", None)
+        if current_root_volume == args.replacement_disk:
+            return recorded or current_root_volume
+        return current_root_volume or recorded
+
+    def _detach_failed_replacement(self, args, host_info):
+        """Detaches the replacement if a failed attach still left it on the instance."""
+        pass
+
+    def _wait_while(self, check, *args):
+        """Returns whether the check stopped being true in time. One that can't be made tells
+        nothing, so the wait goes on."""
+        for _ in range(SETTLE_POLLS):
+            try:
+                if not check(*args):
+                    return True
+            except Exception as e:
+                logging.warning("Could not check the root volume: {}".format(e))
+            time.sleep(SETTLE_POLL_SECONDS)
+        return False
+
+    def _root_left_after_failed_detach(self, host_info, volume, args):
+        """Whether a root whose detach failed left the instance anyway, or still can. The detach
+        request may have gone through before the error, so this waits for one still in flight.
+        A root that can't be told to be attached counts as gone: the instance must not be started
+        while its root may be leaving. Attaching it back is skipped if it then shows as attached,
+        and otherwise fails, which leaves the instance stopped."""
+        settled = self._wait_while(self._is_disk_unmounting, host_info, volume, args)
+        return not settled or not self._check(self._is_root_attached, host_info, volume, args)
+
+    def _is_root_attached(self, host_info, current_root_volume, args):
+        return self._is_disk_mounted(host_info, current_root_volume, args)
+
+    def _mount_with_checks(self, host_info, volume, args, operation_name):
+        if self.cloud.name == "azu":
+            # One API call swaps the disk, and there is nothing to poll.
+            self._mount_root_volume(host_info, volume)
+            return
+        retry_operation_for_timeout(
+            self._mount_root_volume, host_info, volume,
+            operation_name=operation_name,
+            precondition_check=lambda: self._check(
+                self._is_disk_mounting, host_info, volume, args),
+            postcondition_check=lambda: self._check(
+                self._is_disk_mounted, host_info, volume, args)
+        )
 
     def _replace_root_volume(self, args, host_info, current_root_volume):
         unmounted = False
-
-        def __is_disk_unmounting():
-            return self._is_disk_unmounting(host_info, current_root_volume, args)
-
-        def __is_disk_unmounted():
-            return self._is_disk_unmounted(host_info, current_root_volume, args)
-
-        def __is_disk_mounting():
-            # Azure does not require unmounting because replacement is done in one API call.
-            if self.cloud.name != "azu":
-                return self._is_disk_mounting(host_info, current_root_volume, args)
-            else:
-                return False
-
-        def __is_disk_mounted():
-            # Azure does not require unmounting because replacement is done in one API call.
-            if self.cloud.name != "azu":
-                return self._is_disk_mounted(host_info, current_root_volume, args)
-            else:
-                return True
-
+        # The instance is started on the way out only while it has a root volume. An earlier swap
+        # can have left it with none. Azure and OCI replace the root in one call, and the instance
+        # is started whatever comes of it.
+        has_root = bool(current_root_volume) or self.cloud.name in ("azu", "oci")
+        id = args.search_pattern
         try:
-            id = args.search_pattern
             logging.info("==> Stopping instance {}".format(id))
             self.cloud.stop_instance(host_info)
+            if self._is_swap_done(args, host_info, current_root_volume):
+                logging.info("==> {} is already the root volume of {}".format(
+                    args.replacement_disk, id))
+                has_root = True
+                return
             # Azure does not require unmounting because replacement is done in one API call.
             if current_root_volume and self.cloud.name != "azu":
+                # From the detach request on, the old root may be gone.
+                has_root = False
                 retry_operation_for_timeout(
                     self.cloud.unmount_disk, host_info, current_root_volume,
                     operation_name=f"unmounting disk {current_root_volume}",
-                    precondition_check=__is_disk_unmounting,
-                    postcondition_check=__is_disk_unmounted
+                    precondition_check=lambda: self._check(
+                        self._is_disk_unmounting, host_info, current_root_volume, args),
+                    postcondition_check=lambda: self._check(
+                        self._is_disk_unmounted, host_info, current_root_volume, args)
                 )
                 unmounted = True
                 logging.info("==> Root volume {} unmounted from {}".format(
                     current_root_volume, id))
             logging.info("==> Mounting {} as the new root volume on {}".format(
                 args.replacement_disk, id))
-            # Mount the replacement disk
-            retry_operation_for_timeout(
-                self._mount_root_volume, host_info, args.replacement_disk,
-                operation_name=f"mounting {args.replacement_disk} as root volume",
-                precondition_check=__is_disk_mounting,
-                postcondition_check=__is_disk_mounted
-            )
+            self._mount_with_checks(host_info, args.replacement_disk, args,
+                                    f"mounting {args.replacement_disk} as root volume")
+            has_root = True
         except Exception as e:
             logging.exception(e)
-            if unmounted:
-                # Note: This doesn't work if VM image upgrade has already been done successfully
-                # at least once before. The boot disk name will no longer correlate directly with
-                # the instance name(id).
-                old_disk_url = os.path.join(
-                    args.replacement_disk[:args.replacement_disk.rfind('/')], id)
-                retry_operation_for_timeout(
-                    self._mount_root_volume, host_info, old_disk_url,
-                    operation_name=f"re-mounting original volume {old_disk_url}",
-                    precondition_check=__is_disk_mounting,
-                    postcondition_check=__is_disk_mounted
-                )
-                logging.warning("Mounted the original volume {} on {} before failing".format(
-                                old_disk_url, id))
-            raise e
+            if current_root_volume and not unmounted and not has_root:
+                has_root = not self._root_left_after_failed_detach(
+                    host_info, current_root_volume, args)
+            if has_root:
+                raise
+            old_disk_url = self._original_root_volume(args, current_root_volume)
+            if not old_disk_url:
+                logging.error("{} has no root volume, and its original one is unknown. The"
+                              " instance is left stopped.".format(id))
+                raise
+            try:
+                # An attach that failed late may still have put the replacement on the root
+                # device, which the original root then can't take.
+                self._detach_failed_replacement(args, host_info)
+                self._mount_with_checks(host_info, old_disk_url, args,
+                                        f"re-mounting original volume {old_disk_url}")
+            except Exception as reattach_error:
+                logging.exception(reattach_error)
+                # The root can be back all the same: setting it to be deleted with the instance
+                # comes after the attach.
+                if not (self._wait_while(self._is_disk_mounting, host_info, old_disk_url, args)
+                        and self._check(self._is_disk_mounted, host_info, old_disk_url, args)):
+                    raise YBOpsRuntimeError(
+                        "Swapping the root volume of {} to {} failed ({}), and re-attaching the"
+                        " original root {} also failed ({}). The instance is left stopped."
+                        .format(id, args.replacement_disk, e, old_disk_url, reattach_error)) from e
+            has_root = True
+            logging.warning("Mounted the original volume {} on {} before failing".format(
+                            old_disk_url, id))
+            raise
         finally:
-            if args.boot_script is not None:
-                self.cloud.update_user_data(args)
-            server_ports = self.get_server_ports_to_check(args)
-            self.cloud.start_instance(
-                host_info, server_ports, getattr(args, "capacity_reservation", None))
+            # Starting an instance with no root volume fails, and that error would hide the one
+            # that left it without one.
+            if has_root:
+                if args.boot_script is not None:
+                    self.cloud.update_user_data(args)
+                server_ports = self.get_server_ports_to_check(args)
+                self.cloud.start_instance(
+                    host_info, server_ports, getattr(args, "capacity_reservation", None))
 
     def callback(self, args):
         host_info = self.cloud.get_host_info(args)

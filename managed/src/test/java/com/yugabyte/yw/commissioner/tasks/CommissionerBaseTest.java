@@ -903,7 +903,7 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
   }
 
   /** This method returns all the subtasks of a task. */
-  private Map<Integer, List<TaskInfo>> getSubtasks(UUID taskUuid) throws Exception {
+  protected Map<Integer, List<TaskInfo>> getSubtasks(UUID taskUuid) throws Exception {
     // Pause at the beginning to capture the sub-tasks to be executed.
     waitForTaskPaused(taskUuid);
     TaskInfo taskInfo = TaskInfo.getOrBadRequest(taskUuid);

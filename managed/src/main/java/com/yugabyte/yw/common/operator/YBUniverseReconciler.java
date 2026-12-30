@@ -1973,7 +1973,7 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
     newParams.perDownloadNumObjects = specParams.getPerDownloadNumObjects();
     newParams.perUploadNumObjects = specParams.getPerUploadNumObjects();
     newParams.diskReadBytesPerSecond = specParams.getDiskReadBytesPerSec();
-    newParams.diskReadBytesPerSecond = specParams.getDiskWriteBytesPerSec();
+    newParams.diskWriteBytesPerSecond = specParams.getDiskWriteBytesPerSec();
     ybcManager.setThrottleParams(universe.getUniverseUUID(), newParams);
   }
 

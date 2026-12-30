@@ -16,11 +16,17 @@
 
 #include "yb/dockv/value_type.h"
 
+#include "yb/rocksdb/db.h"
+
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/countdown_latch.h"
+#include "yb/util/scope_exit.h"
+#include "yb/util/sync_point.h"
+#include "yb/util/test_thread_holder.h"
 
 #include "yb/yql/pgwrapper/pg_test_utils.h"
 #include "yb/yql/pgwrapper/pg_vector_index_test_base.h"
@@ -485,6 +491,65 @@ TEST_P(PgVectorIndexReverseMappingTest, BackfillReverseMapping_MultipleIndexes) 
         )#",
         output);
   }
+}
+
+// The backfill writes the reverse mapping entries at its read time, after newer tombstones could be
+// flushed. A compaction that leaves the backfilled file out must keep those tombstones, otherwise
+// the search ranks an updated row by its old vector.
+TEST_P(PgVectorIndexReverseMappingTest, UpdateDuringBackfillThenPartialCompaction) {
+  if (TableOwnsVectorReverseMapping()) {
+    GTEST_SKIP() << "The backfill does not write a table-owned reverse mapping";
+  }
+  auto conn = ASSERT_RESULT(MakeTable());
+  ASSERT_OK(InsertRows(conn, 1, 3));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  CountDownLatch backfill_parked{1};
+  CountDownLatch release_backfill{1};
+  TestThreadHolder threads;
+  auto* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack("TabletVectorIndexes::Backfill:Start", [&](void*) {
+    backfill_parked.CountDown();
+    release_backfill.Wait();
+  });
+  sync_point->EnableProcessing();
+  // Declared after threads, so a failed assertion releases the backfill before joining them.
+  auto sync_point_cleanup = ScopeExit([sync_point, &release_backfill] {
+    release_backfill.CountDown();
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
+  threads.AddThreadFunctor([this] {
+    auto index_conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(CreateIndex(index_conn));
+  });
+  ASSERT_TRUE(backfill_parked.WaitFor(30s * kTimeMultiplier));
+
+  // The new connection knows the schema version with the index.
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(UpdateInTransaction(conn, 1, AsString(Vector(10))));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  // An intents DB flush would wait for the vector index.
+  ASSERT_OK(cluster_->FlushTablets(tablet::FlushMode::kSync, tablet::FlushFlags::kRegular));
+
+  release_backfill.CountDown();
+  threads.JoinAll();
+  ASSERT_OK(WaitForVectorIndexBackfills(1, "Backfill"));
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, 3)), "[2, 3, 1]");
+
+  const auto table_id = ASSERT_RESULT(yb::FindTableId(cluster_.get(), "test"));
+  auto peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
+  ASSERT_EQ(peers.size(), 1);
+  auto tablet = ASSERT_RESULT(peers.front()->shared_tablet());
+  auto* db = tablet->regular_db();
+  auto files = db->GetLiveFilesMetaData();
+  std::ranges::sort(files, {}, [](const auto& file) { return file.smallest.seqno; });
+  ASSERT_EQ(files.size(), 2);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
+  ASSERT_OK(db->CompactFiles(
+      rocksdb::CompactionOptions(), {files[0].Name()}, /* output_level= */ 0));
+
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, 3)), "[2, 3, 1]");
 }
 
 TEST_P(PgVectorIndexReverseMappingTest, UpdateReverseMapping_NoIndex) {
