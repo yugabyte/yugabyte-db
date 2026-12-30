@@ -95,7 +95,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import org.apache.commons.lang3.ArrayUtils;
 import org.jetbrains.annotations.NotNull;
@@ -700,18 +703,7 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
                 clusterUuid, awsBundle.getUuid(), defaultProvider.getUuid()),
             new VMImageUpgradeParams.ImageBundleUpgradeInfo(
                 clusterUuid, ociBundle.getUuid(), ociBundle.getProvider().getUuid()));
-    for (AvailabilityZone az : Arrays.asList(az1, az2, az3)) {
-      when(mockNodeManager.nodeCommand(
-              eq(NodeCommandType.Create_Root_Volumes),
-              argThat(new CreateRootVolumesMatcher(az.getUuid()))))
-          .thenReturn(
-              ShellResponse.create(
-                  0,
-                  String.format(
-                      "{\"boot_disks_per_zone\":[\"root-volume-%s\"], "
-                          + "\"root_device_name\":\"/dev/sda1\"}",
-                      az.getCode())));
-    }
+    stubAwsRootVolumeCreation();
 
     TaskInfo taskInfo = submitTask(taskParams, defaultUniverse.getVersion());
     if (taskInfo.getTaskState() == TaskInfo.State.Failure) {
@@ -769,6 +761,443 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
     }
     for (String nodeName : Arrays.asList("host-n1", "host-n2", "host-n3")) {
       assertEquals("old-root-" + nodeName, replaced.get(nodeName).originalRootVolume);
+    }
+  }
+
+  @Test
+  public void testVMImageUpgradeMulticloudRetryRecordsBundleOfFinishedProvider() {
+    checkBundleOfFinishedProviderRecorded(false /* rerun */);
+  }
+
+  @Test
+  public void testVMImageUpgradeMulticloudRerunRecordsBundleOfFinishedProvider() {
+    checkBundleOfFinishedProviderRecorded(true /* rerun */);
+  }
+
+  /** Fails the upgrade once one provider has finished, then retries or reruns it. */
+  private void checkBundleOfFinishedProviderRecorded(boolean rerun) {
+    ImageBundle awsBundle =
+        ImageBundle.create(defaultProvider, "ib-1", getImageBundleDetails(1), true);
+    ImageBundle ociBundle = addOciNodes();
+    Supplier<TaskInfo> submit =
+        () -> {
+          defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+          UUID clusterUuid = defaultUniverse.getUniverseDetails().getPrimaryCluster().uuid;
+          VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
+          taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+          taskParams.machineImages = null;
+          taskParams.imageBundles =
+              Arrays.asList(
+                  new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                      clusterUuid, awsBundle.getUuid(), defaultProvider.getUuid()),
+                  new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                      clusterUuid, ociBundle.getUuid(), ociBundle.getProvider().getUuid()));
+          return submitTask(taskParams, defaultUniverse.getVersion());
+        };
+    stubAwsRootVolumeCreation();
+    Set<String> awsNodes = ImmutableSet.of("host-n1", "host-n2", "host-n3");
+    Set<String> ociNodes = ImmutableSet.of("host-n4", "host-n5");
+    // Fails one replacement, the first that comes after every node of the other provider was
+    // replaced, so that provider finishes before the failure whichever order the nodes go in.
+    Set<String> replacedNodes = ConcurrentHashMap.newKeySet();
+    AtomicReference<String> failedNode = new AtomicReference<>();
+    doAnswer(
+            inv -> {
+              String nodeName = ((ReplaceRootVolume.Params) inv.getArgument(1)).nodeName;
+              Set<String> otherProviderNodes = awsNodes.contains(nodeName) ? ociNodes : awsNodes;
+              if (replacedNodes.containsAll(otherProviderNodes)
+                  && failedNode.compareAndSet(null, nodeName)) {
+                return ShellResponse.create(1, "Failed to update the boot volume");
+              }
+              replacedNodes.add(nodeName);
+              return new ShellResponse();
+            })
+        .when(mockNodeManager)
+        .nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any());
+
+    TaskInfo failedTask = submit.get();
+    assertEquals(TaskInfo.State.Failure, failedTask.getTaskState());
+    assertNotNull(failedNode.get());
+    boolean awsFinished = ociNodes.contains(failedNode.get());
+    String finishedImage = awsFinished ? "region-1-yb-image" : "oci-target-image";
+    Universe failedUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    // The finished provider's nodes have the target image saved, so a rerun skips them.
+    for (String nodeName : awsFinished ? awsNodes : ociNodes) {
+      assertEquals(nodeName, finishedImage, failedUniverse.getNode(nodeName).machineImage);
+    }
+    assertSucceeded(rerun ? submit.get() : retryUpgrade(failedTask));
+
+    UserIntent intent =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent;
+    assertEquals(
+        awsBundle.getUuid(), intent.getImageBundleUUIDForProvider(defaultProvider.getUuid()));
+    assertEquals(
+        ociBundle.getUuid(),
+        intent.getImageBundleUUIDForProvider(ociBundle.getProvider().getUuid()));
+  }
+
+  @Test
+  public void testVMImageUpgradeRerunMustCoverProvidersOfFailedUpgrade() {
+    ImageBundle awsBundle =
+        ImageBundle.create(defaultProvider, "ib-1", getImageBundleDetails(1), true);
+    ImageBundle ociBundle = addOciNodes();
+    ImageBundle otherAwsBundle =
+        ImageBundle.create(defaultProvider, "ib-other", getImageBundleDetails(1), false);
+    stubAwsRootVolumeCreation();
+    when(mockNodeManager.nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any()))
+        .thenReturn(ShellResponse.create(1, "Failed to update the boot volume"));
+    UUID clusterUuid = defaultUniverse.getUniverseDetails().getPrimaryCluster().uuid;
+    // No provider UUID: it comes from the bundle.
+    VMImageUpgradeParams.ImageBundleUpgradeInfo awsInfo =
+        new VMImageUpgradeParams.ImageBundleUpgradeInfo(clusterUuid, awsBundle.getUuid(), null);
+    VMImageUpgradeParams.ImageBundleUpgradeInfo ociInfo =
+        new VMImageUpgradeParams.ImageBundleUpgradeInfo(clusterUuid, ociBundle.getUuid(), null);
+    Function<List<VMImageUpgradeParams.ImageBundleUpgradeInfo>, VMImageUpgradeParams> getParams =
+        infos -> {
+          defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+          VMImageUpgradeParams params = new VMImageUpgradeParams();
+          params.clusters = defaultUniverse.getUniverseDetails().clusters;
+          params.machineImages = null;
+          params.imageBundles = new ArrayList<>(infos);
+          return params;
+        };
+    TaskInfo failedTask =
+        submitTask(getParams.apply(Arrays.asList(awsInfo, ociInfo)), defaultUniverse.getVersion());
+    assertEquals(TaskInfo.State.Failure, failedTask.getTaskState());
+
+    assertRerunRefused(
+        getParams.apply(Collections.singletonList(ociInfo)),
+        clusterUuid,
+        defaultProvider.getUuid());
+    // machineImages records no bundle for the clusters.
+    VMImageUpgradeParams machineImages = getParams.apply(Collections.emptyList());
+    machineImages.machineImages = ImmutableMap.of(region.getUuid(), "machine-image");
+    assertRerunRefused(machineImages, clusterUuid, defaultProvider.getUuid());
+
+    // Another bundle of the same provider covers it, so the rerun gets to the replacement.
+    VMImageUpgradeParams.ImageBundleUpgradeInfo otherAwsInfo =
+        new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+            clusterUuid, otherAwsBundle.getUuid(), defaultProvider.getUuid());
+    assertRerunReplacesVolumes(getParams.apply(Arrays.asList(otherAwsInfo, ociInfo)));
+  }
+
+  @Test
+  public void testVMImageUpgradeRerunAfterFailedUpgradesBundleIsDeleted() {
+    ImageBundle deletedBundle =
+        ImageBundle.create(defaultProvider, "ib-1", getImageBundleDetails(1), false);
+    ImageBundle ociBundle = addOciNodes();
+    ImageBundle otherAwsBundle =
+        ImageBundle.create(defaultProvider, "ib-other", getImageBundleDetails(1), true);
+    stubAwsRootVolumeCreation();
+    when(mockNodeManager.nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any()))
+        .thenReturn(ShellResponse.create(1, "Failed to update the boot volume"));
+    Function<ImageBundle, VMImageUpgradeParams> getParams =
+        awsBundle -> {
+          defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+          VMImageUpgradeParams params = new VMImageUpgradeParams();
+          params.clusters = defaultUniverse.getUniverseDetails().clusters;
+          params.machineImages = null;
+          params.imageBundles =
+              Stream.of(awsBundle, ociBundle)
+                  .map(
+                      b ->
+                          new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                              params.clusters.get(0).uuid, b.getUuid(), null))
+                  .collect(Collectors.toList());
+          return params;
+        };
+    TaskInfo failedTask = submitTask(getParams.apply(deletedBundle), defaultUniverse.getVersion());
+    assertEquals(TaskInfo.State.Failure, failedTask.getTaskState());
+
+    deletedBundle.delete();
+    // The deleted bundle's provider is unknown, so all of the cluster's providers must be covered.
+    UUID clusterUuid = defaultUniverse.getUniverseDetails().getPrimaryCluster().uuid;
+    VMImageUpgradeParams ociOnly = getParams.apply(otherAwsBundle);
+    ociOnly.imageBundles.remove(0);
+    assertRerunRefused(ociOnly, clusterUuid, defaultProvider.getUuid());
+    // In the rerun itself, such an entry covers nothing.
+    assertRerunRefused(getParams.apply(deletedBundle), clusterUuid, defaultProvider.getUuid());
+
+    assertRerunReplacesVolumes(getParams.apply(otherAwsBundle));
+  }
+
+  @Test
+  public void testVMImageUpgradeRerunMustCoverClustersOfFailedUpgrade() {
+    ImageBundle bundle =
+        ImageBundle.create(defaultProvider, "ib-1", getImageBundleDetails(1), true);
+    addAwsReadReplica(bundle);
+    stubAwsRootVolumeCreation();
+    when(mockNodeManager.nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any()))
+        .thenReturn(ShellResponse.create(1, "Failed to update the boot volume"));
+    UUID primaryUuid = defaultUniverse.getUniverseDetails().getPrimaryCluster().uuid;
+    UUID rrUuid = defaultUniverse.getUniverseDetails().getReadOnlyClusters().get(0).uuid;
+    // Has entries for the given clusters only, but all clusters in params.
+    Function<List<UUID>, VMImageUpgradeParams> getParams =
+        clusterUuids -> {
+          defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+          VMImageUpgradeParams params = new VMImageUpgradeParams();
+          params.clusters = defaultUniverse.getUniverseDetails().clusters;
+          params.machineImages = null;
+          params.forceVMImageUpgrade = true;
+          params.imageBundles =
+              clusterUuids.stream()
+                  .map(
+                      uuid ->
+                          new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                              uuid, bundle.getUuid(), null))
+                  .collect(Collectors.toList());
+          return params;
+        };
+    // Fails with the read replica left out, so a rerun may leave it out too.
+    VMImageUpgradeParams primaryOnly = getParams.apply(Arrays.asList(primaryUuid, rrUuid));
+    primaryOnly.clusters =
+        Collections.singletonList(defaultUniverse.getUniverseDetails().getPrimaryCluster());
+    assertEquals(
+        TaskInfo.State.Failure,
+        submitTask(primaryOnly, defaultUniverse.getVersion()).getTaskState());
+    assertRerunReplacesVolumes(getParams.apply(Collections.singletonList(primaryUuid)));
+
+    // Once a rerun covers the read replica, the next ones must too.
+    assertRerunReplacesVolumes(getParams.apply(Arrays.asList(primaryUuid, rrUuid)));
+    assertRerunRefused(
+        getParams.apply(Collections.singletonList(primaryUuid)), rrUuid, defaultProvider.getUuid());
+    // An entry doesn't upgrade a cluster that is not in params.
+    VMImageUpgradeParams rrNotInParams = getParams.apply(Arrays.asList(primaryUuid, rrUuid));
+    rrNotInParams.clusters =
+        Collections.singletonList(defaultUniverse.getUniverseDetails().getPrimaryCluster());
+    assertRerunRefused(rrNotInParams, rrUuid, defaultProvider.getUuid());
+  }
+
+  @Test
+  public void testVMImageUpgradeRerunMustCoverClustersOfFailedMachineImagesUpgrade() {
+    ImageBundle bundle =
+        ImageBundle.create(defaultProvider, "ib-1", getImageBundleDetails(1), true);
+    addAwsReadReplica(bundle);
+    stubAwsRootVolumeCreation();
+    when(mockNodeManager.nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any()))
+        .thenReturn(ShellResponse.create(1, "Failed to update the boot volume"));
+    UUID primaryUuid = defaultUniverse.getUniverseDetails().getPrimaryCluster().uuid;
+    UUID rrUuid = defaultUniverse.getUniverseDetails().getReadOnlyClusters().get(0).uuid;
+    Supplier<VMImageUpgradeParams> getMachineImagesParams =
+        () -> {
+          defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+          VMImageUpgradeParams params = new VMImageUpgradeParams();
+          params.clusters = defaultUniverse.getUniverseDetails().clusters;
+          params.machineImages = ImmutableMap.of(region.getUuid(), "machine-image");
+          return params;
+        };
+    Function<List<UUID>, VMImageUpgradeParams> getBundleParams =
+        clusterUuids -> {
+          VMImageUpgradeParams params = getMachineImagesParams.get();
+          params.machineImages = null;
+          params.forceVMImageUpgrade = true;
+          params.imageBundles =
+              clusterUuids.stream()
+                  .map(
+                      uuid ->
+                          new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                              uuid, bundle.getUuid(), null))
+                  .collect(Collectors.toList());
+          return params;
+        };
+    assertEquals(
+        TaskInfo.State.Failure,
+        submitTask(getMachineImagesParams.get(), defaultUniverse.getVersion()).getTaskState());
+
+    assertRerunRefused(
+        getBundleParams.apply(Collections.singletonList(primaryUuid)),
+        rrUuid,
+        defaultProvider.getUuid());
+    VMImageUpgradeParams primaryOnly = getMachineImagesParams.get();
+    primaryOnly.clusters =
+        Collections.singletonList(defaultUniverse.getUniverseDetails().getPrimaryCluster());
+    assertRerunRefused(primaryOnly, rrUuid, defaultProvider.getUuid());
+
+    // The same request again covers it, and so do bundles for both clusters.
+    assertRerunReplacesVolumes(getMachineImagesParams.get());
+    assertRerunReplacesVolumes(getBundleParams.apply(Arrays.asList(primaryUuid, rrUuid)));
+    // The last failed upgrade used bundles, so machineImages no longer covers it.
+    assertRerunRefused(getMachineImagesParams.get(), primaryUuid, defaultProvider.getUuid());
+  }
+
+  private void assertRerunRefused(
+      VMImageUpgradeParams params, UUID missingClusterUuid, UUID missingProviderUuid) {
+    PlatformServiceException ex =
+        assertThrows(
+            PlatformServiceException.class, () -> submitTask(params, defaultUniverse.getVersion()));
+    assertEquals(400, ex.getHttpStatus());
+    assertTrue(
+        ex.getMessage(),
+        ex.getMessage()
+            .contains("cluster " + missingClusterUuid + " provider " + missingProviderUuid));
+  }
+
+  /** The rerun is accepted and runs until the replacement, which the caller makes fail. */
+  private void assertRerunReplacesVolumes(VMImageUpgradeParams params) {
+    TaskInfo rerun = submitTask(params, defaultUniverse.getVersion());
+    assertEquals(TaskInfo.State.Failure, rerun.getTaskState());
+    assertTrue(
+        LocalProviderUniverseTestBase.getAllErrorsStr(rerun),
+        rerun.getSubTasks().stream()
+            .anyMatch(
+                t ->
+                    t.getTaskType() == TaskType.ReplaceRootVolume
+                        && t.getTaskState() == TaskInfo.State.Failure));
+  }
+
+  @Test
+  public void testVMImageUpgradeLeavesBundleOfClusterNotInParams() {
+    ImageBundle oldBundle =
+        ImageBundle.create(defaultProvider, "ib-old", getImageBundleDetails(1), true);
+    ImageBundle newBundle =
+        ImageBundle.create(defaultProvider, "ib-new", getImageBundleDetails(1), false);
+    addAwsReadReplica(oldBundle);
+    UniverseDefinitionTaskParams details = defaultUniverse.getUniverseDetails();
+    Cluster primary = details.getPrimaryCluster();
+    Cluster rr = details.getReadOnlyClusters().get(0);
+
+    VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
+    taskParams.clusters = Collections.singletonList(primary);
+    taskParams.machineImages = null;
+    taskParams.imageBundles =
+        Arrays.asList(
+            new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                primary.uuid, newBundle.getUuid(), defaultProvider.getUuid()),
+            new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                rr.uuid, newBundle.getUuid(), defaultProvider.getUuid()));
+    stubAwsRootVolumeCreation();
+
+    assertSucceeded(submitTask(taskParams, defaultUniverse.getVersion()));
+
+    assertEquals(
+        ImmutableSet.of("host-n1", "host-n2", "host-n3"), getReplaceRootVolumeParams().keySet());
+    details = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getUniverseDetails();
+    assertEquals(
+        newBundle.getUuid(),
+        details
+            .getPrimaryCluster()
+            .userIntent
+            .getImageBundleUUIDForProvider(defaultProvider.getUuid()));
+    assertEquals(
+        oldBundle.getUuid(),
+        details
+            .getClusterByUuid(rr.uuid)
+            .userIntent
+            .getImageBundleUUIDForProvider(defaultProvider.getUuid()));
+  }
+
+  /** Adds read replica node host-n4 in region-1, and moves the primary's nodes there. */
+  private void addAwsReadReplica(ImageBundle rrBundle) {
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              UserIntent primaryIntent = details.getPrimaryCluster().userIntent;
+              DeviceInfo deviceInfo = new DeviceInfo();
+              deviceInfo.storageType = StorageType.Persistent;
+              deviceInfo.numVolumes = 1;
+              TestUtils.existingProviderInitializer(primaryIntent)
+                  .setProviderType(CloudType.aws)
+                  .setDeviceInfo(deviceInfo);
+              for (NodeDetails node : details.nodeDetailsSet) {
+                node.cloudInfo.region = "region-1";
+                node.cloudInfo.cloud = CloudType.aws.toString();
+              }
+              UserIntent rrIntent = primaryIntent.clone();
+              rrIntent.numNodes = 1;
+              rrIntent.replicationFactor = 1;
+              rrIntent.setProviderImageBundleUUID(defaultProvider.getUuid(), rrBundle.getUuid());
+              Cluster rr = new Cluster(UniverseDefinitionTaskParams.ClusterType.ASYNC, rrIntent);
+              rr.placementInfo = new PlacementInfo();
+              PlacementInfoUtil.addPlacementZone(az1.getUuid(), rr.placementInfo, 1, 1, false);
+              details.clusters.add(rr);
+              NodeDetails node = new NodeDetails();
+              node.nodeIdx = 4;
+              node.placementUuid = rr.uuid;
+              node.nodeName = "host-n4";
+              node.nodeUuid = UUID.randomUUID();
+              node.isTserver = true;
+              node.cloudInfo = new CloudSpecificInfo();
+              node.cloudInfo.private_ip = "10.0.0.4";
+              node.cloudInfo.az = az1.getCode();
+              node.cloudInfo.region = "region-1";
+              node.cloudInfo.cloud = CloudType.aws.toString();
+              node.azUuid = az1.getUuid();
+              node.state = NodeDetails.NodeState.Live;
+              details.nodeDetailsSet.add(node);
+            });
+  }
+
+  @Test
+  public void testVMImageUpgradeRecordsOnlyBundleNodesUsedForSingleProviderCluster() {
+    ImageBundle bundle =
+        ImageBundle.create(defaultProvider, "ib-1", getImageBundleDetails(1), true);
+    // Nodes of a single-provider cluster take the first entry for it, so the second is never
+    // used or validated, even with a bundle of a provider outside the cluster.
+    ImageBundle otherProviderBundle =
+        ImageBundle.create(
+            ModelFactory.ociProvider(defaultCustomer), "ib-oci", getImageBundleDetails(1), true);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              DeviceInfo deviceInfo = new DeviceInfo();
+              deviceInfo.storageType = StorageType.Persistent;
+              deviceInfo.numVolumes = 1;
+              TestUtils.existingProviderInitializer(details.getPrimaryCluster().userIntent)
+                  .setProviderType(CloudType.aws)
+                  .setDeviceInfo(deviceInfo);
+              for (NodeDetails node : details.nodeDetailsSet) {
+                node.cloudInfo.region = "region-1";
+                node.cloudInfo.cloud = CloudType.aws.toString();
+              }
+            });
+    UUID clusterUuid = defaultUniverse.getUniverseDetails().getPrimaryCluster().uuid;
+
+    VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
+    taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+    taskParams.machineImages = null;
+    taskParams.imageBundles =
+        Arrays.asList(
+            new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                clusterUuid, bundle.getUuid(), defaultProvider.getUuid()),
+            new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                clusterUuid, otherProviderBundle.getUuid(), null));
+    stubAwsRootVolumeCreation();
+
+    assertSucceeded(submitTask(taskParams, defaultUniverse.getVersion()));
+
+    UserIntent intent =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent;
+    assertEquals(bundle.getUuid(), intent.getImageBundleUUIDForProvider(defaultProvider.getUuid()));
+  }
+
+  private void stubAwsRootVolumeCreation() {
+    for (AvailabilityZone az : Arrays.asList(az1, az2, az3)) {
+      when(mockNodeManager.nodeCommand(
+              eq(NodeCommandType.Create_Root_Volumes),
+              argThat(new CreateRootVolumesMatcher(az.getUuid()))))
+          .thenAnswer(
+              inv -> {
+                int numVolumes = ((CreateRootVolumes.Params) inv.getArgument(1)).numVolumes;
+                String volumes =
+                    IntStream.range(0, numVolumes)
+                        .mapToObj(i -> "\"root-volume-" + az.getCode() + "-" + i + "\"")
+                        .collect(Collectors.joining(","));
+                return ShellResponse.create(
+                    0,
+                    String.format(
+                        "{\"boot_disks_per_zone\":[%s], \"root_device_name\":\"/dev/sda1\"}",
+                        volumes));
+              });
     }
   }
 
@@ -860,6 +1289,120 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
     assertEquals("abc", getYnpMount(rerun, failedNode.get()));
     assertNoSavedMappings();
     checkUniverseNodesStates(defaultUniverse.getUniverseUUID());
+  }
+
+  @Test
+  public void testVMImageUpgradeOciRerunToOldImageAfterFailedProvisioning() {
+    ImageBundle ociBundle = addOciNodes();
+    AtomicBoolean failProvisioning = new AtomicBoolean(true);
+    lenient()
+        .when(
+            mockNodeUniverseManager.runCommand(
+                any(NodeUniverseContext.class),
+                argThat(
+                    (List<String> command) ->
+                        command != null
+                            && command.stream().anyMatch(s -> s.contains("node-agent-provision")))))
+        .thenAnswer(
+            inv ->
+                failProvisioning.get()
+                    ? ShellResponse.create(1, "Installation failed")
+                    : ShellResponse.create(0, ""));
+    TaskInfo failedTask = submitOciOnlyUpgradeTask(ociBundle, false);
+    assertEquals(TaskInfo.State.Failure, failedTask.getTaskState());
+    failProvisioning.set(false);
+
+    checkRerunToOldImageReplacesUnfinishedNode(NodeDetails.NodeState.VMImageUpgrade);
+  }
+
+  @Test
+  public void testVMImageUpgradeOciRerunToOldImageAfterAbortOnLiveNode() throws Exception {
+    ImageBundle ociBundle = addOciNodes();
+    VMImageUpgradeParams taskParams = getOciOnlyUpgradeParams(ociBundle, false);
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.sleepAfterMasterRestartMillis = 5;
+    taskParams.sleepAfterTServerRestartMillis = 5;
+    taskParams.creatingUser = defaultUser;
+    try {
+      setPausePosition(0);
+      UUID taskUuid = commissioner.submit(TaskType.VMImageUpgrade, taskParams);
+      int livePosition =
+          getSubtasks(taskUuid).values().stream()
+              .flatMap(List::stream)
+              .filter(t -> t.getTaskType() == TaskType.SetNodeState)
+              .filter(t -> "Live".equals(t.getTaskParams().path("state").asText()))
+              .mapToInt(TaskInfo::getPosition)
+              .min()
+              .getAsInt();
+      // Stops after the first node is set Live, before its new image is recorded.
+      clearAbortOrPausePositions();
+      setAbortPosition(livePosition + 1);
+      commissioner.resumeTask(taskUuid);
+      assertEquals(TaskInfo.State.Aborted, waitForTask(taskUuid).getTaskState());
+    } finally {
+      clearAbortOrPausePositions();
+    }
+
+    checkRerunToOldImageReplacesUnfinishedNode(NodeDetails.NodeState.Live);
+  }
+
+  @Test
+  public void testVMImageUpgradeOciRerunToOldImageAfterFailureWithoutSavedMapping() {
+    addOciNodes();
+    // As an attempt on an older YBA that doesn't save the mapping leaves nodes it had provisioned.
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              u.getNode("host-n4").state = NodeDetails.NodeState.ServerSetup;
+              u.getNode("host-n5").state = NodeDetails.NodeState.SoftwareInstalled;
+            });
+    assertNoSavedMappings();
+    Cluster cluster = defaultUniverse.getUniverseDetails().getPrimaryCluster();
+    ImageBundle oldBundle =
+        ImageBundle.getOrBadRequest(
+            cluster.userIntent.getImageBundleUUIDForProvider(
+                cluster.getProviderUUIDForNode(defaultUniverse.getNode("host-n4"))));
+
+    submitOciOnlyUpgrade(oldBundle, false);
+
+    assertEquals(ImmutableSet.of("host-n4", "host-n5"), getReplaceRootVolumeParams().keySet());
+    checkUniverseNodesStates(defaultUniverse.getUniverseUUID());
+  }
+
+  /**
+   * An earlier attempt swapped one OCI node's root volume, but the node's recorded image is still
+   * the old one. A rerun to that old image must replace it again, and leave the other nodes alone.
+   */
+  private void checkRerunToOldImageReplacesUnfinishedNode(NodeDetails.NodeState expectedState) {
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    List<NodeDetails> unfinishedNodes =
+        universe.getNodes().stream()
+            .filter(n -> n.pathToUUIDMapping != null)
+            .collect(Collectors.toList());
+    assertEquals(1, unfinishedNodes.size());
+    NodeDetails unfinishedNode = unfinishedNodes.get(0);
+    assertEquals(expectedState, unfinishedNode.state);
+    assertNull(unfinishedNode.machineImage);
+    assertEquals(ImmutableSet.of(unfinishedNode.nodeName), getReplaceRootVolumeParams().keySet());
+    Cluster cluster = universe.getUniverseDetails().getPrimaryCluster();
+    ImageBundle oldBundle =
+        ImageBundle.getOrBadRequest(
+            cluster.userIntent.getImageBundleUUIDForProvider(
+                cluster.getProviderUUIDForNode(unfinishedNode)));
+    Mockito.clearInvocations(mockNodeManager);
+
+    submitOciOnlyUpgrade(oldBundle, false);
+
+    assertEquals(ImmutableSet.of(unfinishedNode.nodeName), getReplaceRootVolumeParams().keySet());
+    assertEquals(
+        "oci-current-image",
+        Universe.getOrBadRequest(universe.getUniverseUUID())
+            .getNode(unfinishedNode.nodeName)
+            .machineImage);
+    assertNoSavedMappings();
+    checkUniverseNodesStates(universe.getUniverseUUID());
   }
 
   @Test
@@ -1377,6 +1920,11 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
   }
 
   private TaskInfo submitOciOnlyUpgradeTask(ImageBundle ociBundle, boolean force) {
+    VMImageUpgradeParams taskParams = getOciOnlyUpgradeParams(ociBundle, force);
+    return submitTask(taskParams, defaultUniverse.getVersion());
+  }
+
+  private VMImageUpgradeParams getOciOnlyUpgradeParams(ImageBundle ociBundle, boolean force) {
     defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
     VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
     taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
@@ -1388,7 +1936,7 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
                 taskParams.clusters.get(0).uuid,
                 ociBundle.getUuid(),
                 ociBundle.getProvider().getUuid()));
-    return submitTask(taskParams, defaultUniverse.getVersion());
+    return taskParams;
   }
 
   /**

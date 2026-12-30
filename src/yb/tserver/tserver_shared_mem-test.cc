@@ -13,11 +13,19 @@
 
 #include "yb/tserver/tserver_shared_mem.h"
 
+#include <pthread.h>
+#include <signal.h>
+
+#include <atomic>
 #include <chrono>
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/flags.h"
+#include "yb/util/monotime.h"
 #include "yb/util/result.h"
+#include "yb/util/scope_exit.h"
+#include "yb/util/signal_util.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
 #include "yb/util/test_util.h"
 #include "yb/util/tsan_util.h"
@@ -131,6 +139,45 @@ TEST_F(SharedExchangeTest, FetchResponseTimedOutBeforePost) {
   });
   auto response = ASSERT_RESULT(client().FetchResponse(CoarseMonoClock::now() + kTimeout));
   ASSERT_EQ(response.size(), kResponseSize + 1);
+}
+
+TEST_F(SharedExchangeTest, YB_LINUX_DEBUG_ONLY_TEST(PollInterruptedBySignal)) {
+  ASSERT_OK(InstallSignalHandler(SIGUSR1, [](int) {}));
+  ScopeExit restore_handler([] { CHECK_OK(InstallSignalHandler(SIGUSR1, SIG_DFL)); });
+
+  std::atomic<bool> interrupted{false};
+  SyncPointScope sync_point;
+  sync_point->SetCallBack(
+      "InterprocessSemaphore::TimedWait:Interrupted",
+      [&interrupted](void*) { interrupted.store(true); });
+  sync_point->EnableProcessing();
+
+  SetPauseBeforePost(true);
+  threads_.AddThread([this] {
+    ASSERT_NE(client().Obtain(kRequestSize), nullptr);
+    ASSERT_OK(client().SendRequest());
+  });
+  ASSERT_OK(WaitFor(
+      [this] { return !server().ReadyToSend(); }, kTimeout,
+      "Sender to pause before posting the request semaphore"));
+
+  TestThreadHolder signaler;
+  signaler.AddThread([this, &interrupted, &stop = signaler.stop_flag(), poller = pthread_self()] {
+    // Signals before we get to the semaphore wait do nothing, so keep sending them.
+    while (!interrupted.load() && !stop.load()) {
+      ASSERT_EQ(pthread_kill(poller, SIGUSR1), 0);
+      SleepFor(1ms);
+    }
+    SetPauseBeforePost(false);
+  });
+
+  ASSERT_EQ(ASSERT_RESULT(server().Poll()), kRequestSize);
+  signaler.JoinAll();
+  threads_.JoinAll();
+
+  server().Respond(kResponseSize);
+  auto response = ASSERT_RESULT(client().FetchResponse(CoarseMonoClock::now() + kTimeout));
+  ASSERT_EQ(response.size(), kResponseSize);
 }
 
 } // namespace yb::tserver
