@@ -239,6 +239,7 @@ class LockablePgClientSession {
  public:
   auto id() const { return session_.id(); }
   pid_t pid() const { return session_.pid(); }
+  Status CheckSessionTxnNotAborted() const { return session_.CheckSessionTxnNotAborted(); }
   PgOid TEST_database_oid() const { return session_.TEST_database_oid(); }
 
   template <class... Args>
@@ -1920,9 +1921,6 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       RSTATUS_DCHECK(
           entry.last_pub_refresh_time.has_value(), IllegalState,
           "Slot entry for stream $0 does not have last pub refresh time", entry.key.stream_id);
-      RSTATUS_DCHECK(
-          entry.active_pid.has_value(), IllegalState,
-          "Slot entry for stream $0 does not have active pid", entry.key.stream_id);
 
       auto slot_entry = resp->add_slot_entries();
       slot_entry->set_stream_id(entry.key.stream_id.ToString());
@@ -1931,7 +1929,8 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       slot_entry->set_xmin(entry.xmin.value());
       slot_entry->set_record_id_commit_time_ht(entry.record_id_commit_time.value());
       slot_entry->set_last_pub_refresh_time(entry.last_pub_refresh_time.value());
-      slot_entry->set_active_pid(entry.active_pid.value());
+      // Unset until the slot is streamed for the first time.
+      slot_entry->set_active_pid(entry.active_pid.value_or(0));
     }
 
     return Status::OK();
@@ -2985,6 +2984,15 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     return std::nullopt;
   }
 
+  std::optional<uint64_t> TEST_SessionId(pid_t pid) {
+    for (const auto& session_info : session_registry_.Snapshot()) {
+      if (session_info->session().pid() == pid) {
+        return session_info->session().id();
+      }
+    }
+    return std::nullopt;
+  }
+
   std::unordered_map<PgOid, HybridTime> GetDatabasePins() {
     const uint64_t min_txn_age_micros =
         static_cast<uint64_t>(FLAGS_db_history_retention_pin_min_txn_age_sec) * 1000000;
@@ -3095,6 +3103,7 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
   Result<LockablePgClientSessionPtr> DoGetSession(uint64_t session_id) {
     auto session_info = VERIFY_RESULT(GetSessionInfo(session_id));
     auto* session = &session_info->session();
+    RETURN_NOT_OK(session->CheckSessionTxnNotAborted());
     return SharedField(std::move(session_info), session);
   }
 
@@ -3255,6 +3264,10 @@ size_t PgClientServiceImpl::TEST_SessionsCount() { return impl_->TEST_SessionsCo
 
 std::optional<PgOid> PgClientServiceImpl::TEST_SessionDatabaseOid(pid_t pid) {
   return impl_->TEST_SessionDatabaseOid(pid);
+}
+
+std::optional<uint64_t> PgClientServiceImpl::TEST_SessionId(pid_t pid) {
+  return impl_->TEST_SessionId(pid);
 }
 
 size_t PgClientServiceImpl::TEST_ExchangeThreadPoolWorkersCreated() {

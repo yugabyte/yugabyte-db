@@ -8,15 +8,18 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.CanRollback;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.commissioner.tasks.subtasks.CheckNodeDataDirDiskSpace;
+import com.yugabyte.yw.commissioner.tasks.subtasks.SetFlagInMemory;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.RedactingService.RedactionTarget;
 import com.yugabyte.yw.common.XClusterUniverseService;
+import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.audit.AuditService;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
@@ -53,22 +56,26 @@ import play.libs.Json;
 @Slf4j
 @Retryable
 @Abortable
+@CanRollback
 public class GFlagsUpgrade extends UpgradeTaskBase {
 
   private final XClusterUniverseService xClusterUniverseService;
   private final AuditService auditService;
   private final GFlagsAuditHandler gFlagsAuditHandler;
+  private final AeonMetricsExport aeonMetricsExport;
 
   @Inject
   protected GFlagsUpgrade(
       BaseTaskDependencies baseTaskDependencies,
       XClusterUniverseService xClusterUniverseService,
       AuditService auditService,
-      GFlagsAuditHandler gFlagsAuditHandler) {
+      GFlagsAuditHandler gFlagsAuditHandler,
+      AeonMetricsExport aeonMetricsExport) {
     super(baseTaskDependencies);
     this.xClusterUniverseService = xClusterUniverseService;
     this.auditService = auditService;
     this.gFlagsAuditHandler = gFlagsAuditHandler;
+    this.aeonMetricsExport = aeonMetricsExport;
   }
 
   @Override
@@ -89,8 +96,49 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
   @Override
   public void validateParams(boolean isFirstTry) {
     super.validateParams(isFirstTry);
+    verifyGFlagsParams(isFirstTry);
+  }
+
+  protected void verifyGFlagsParams(boolean isFirstTry) {
     taskParams().verifyParams(getUniverse(), isFirstTry);
   }
+
+  /**
+   * Starts from the universe, not the default target: a v1 request may carry only the legacy
+   * top-level maps and no clusters or nodes, and those maps are params fields the default drops.
+   */
+  @Override
+  protected UniverseDefinitionTaskParams getTargetUniverseDetails() {
+    Universe universe = getUniverse();
+    UniverseDefinitionTaskParams target =
+        Json.fromJson(
+            Json.toJson(universe.getUniverseDetails()), UniverseDefinitionTaskParams.class);
+    Map<UUID, UniverseDefinitionTaskParams.Cluster> newClusters =
+        taskParams().getNewVersionsOfClusters(universe);
+    target.clusters.forEach(c -> copyGFlags(newClusters.get(c.uuid), c));
+    target.updateInProgress = false;
+    return target;
+  }
+
+  /**
+   * Whether to skip nodes whose server.conf and in-memory flags already hold the target flags.
+   * Forward upgrades read the global setting.
+   */
+  protected boolean verifyGFlagsOnNodes() {
+    return confGetter.getGlobalConf(GlobalConfKeys.verifyGFlagsOnNodeDuringUpgrade);
+  }
+
+  /** Runs after the flags are persisted to the universe. */
+  protected void createPostPersistTasks(Universe universe) {}
+
+  /** For a NON_RESTART upgrade. A forward one can't remove flags, so it has none to reset. */
+  protected void customizeSetFlagInMemory(
+      Universe universe,
+      NodeDetails node,
+      UniverseDefinitionTaskParams.UserIntent userIntent,
+      UniverseDefinitionTaskParams.Cluster curCluster,
+      Collection<UniverseDefinitionTaskParams.Cluster> curClusters,
+      SetFlagInMemory.Params params) {}
 
   @Override
   protected boolean checkSafeToRunOnRestriction(
@@ -170,7 +218,8 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
   @Override
   protected MastersAndTservers calculateNodesToBeRestarted() {
     Universe universe = getUniverse();
-    List<UniverseDefinitionTaskParams.Cluster> curClusters = universe.getUniverseDetails().clusters;
+    List<UniverseDefinitionTaskParams.Cluster> curClusters =
+        new ArrayList<>(getGFlagsBaselineClusters(universe).values());
     Map<UUID, UniverseDefinitionTaskParams.Cluster> newClusters =
         taskParams().getNewVersionsOfClusters(universe);
 
@@ -178,8 +227,7 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
     List<NodeDetails> masterNodes = fetchMasterNodes(taskParams().upgradeOption);
     List<NodeDetails> tServerNodes = fetchTServerNodes(taskParams().upgradeOption);
 
-    boolean checkActualState =
-        confGetter.getGlobalConf(GlobalConfKeys.verifyGFlagsOnNodeDuringUpgrade);
+    boolean checkActualState = verifyGFlagsOnNodes();
     boolean cloudEnabled =
         confGetter.getConfForScope(
             Customer.get(universe.getCustomerId()), CustomerConfKeys.cloudEnabled);
@@ -213,7 +261,7 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
 
       boolean applyToAllNodes =
           (changedByMasterFlags || changedByTserverFlags)
-              && verifyIntentReallyChanged(curCluster.uuid, universe, prevIntent, userIntent);
+              && verifyIntentReallyChanged(curCluster, curClusters, prevIntent, userIntent);
 
       masterNodes.removeIf(
           n -> {
@@ -227,7 +275,13 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
                       newClusters.values())
                   || checkActualState
                       && !hasChangesOnNode(
-                          universe, n, userIntent, ServerType.MASTER, cloudEnabled));
+                          universe,
+                          n,
+                          userIntent,
+                          ServerType.MASTER,
+                          curCluster,
+                          curClusters,
+                          cloudEnabled));
             }
             return false;
           });
@@ -243,7 +297,13 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
                       newClusters.values())
                   || checkActualState
                       && !hasChangesOnNode(
-                          universe, n, userIntent, ServerType.TSERVER, cloudEnabled));
+                          universe,
+                          n,
+                          userIntent,
+                          ServerType.TSERVER,
+                          curCluster,
+                          curClusters,
+                          cloudEnabled));
             }
             return false;
           });
@@ -323,37 +383,40 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
     taskParams().verifyPreviewGFlagsSettings(universe);
 
     if (!isSkipPrechecks()) {
-      doInPrecheckSubTaskGroup(
-          "CheckNodeDataDirDiskSpace",
-          subTaskGroup -> {
-            mastersAndTservers.getAllNodes().stream()
-                .forEach(
-                    node -> {
-                      CheckNodeDataDirDiskSpace.Params params =
-                          new CheckNodeDataDirDiskSpace.Params();
-                      params.setUniverseUUID(taskParams().getUniverseUUID());
-                      params.nodeName = node.nodeName;
-                      CheckNodeDataDirDiskSpace checkNodeDataDirDiskSpace =
-                          createTask(CheckNodeDataDirDiskSpace.class);
-                      checkNodeDataDirDiskSpace.initialize(params);
-                      subTaskGroup.addSubTask(checkNodeDataDirDiskSpace);
-                    });
-          });
+      createCheckNodeDataDirDiskSpaceTasks(mastersAndTservers.getAllNodes());
     }
 
     addBasicPrecheckTasks();
+  }
+
+  protected void createCheckNodeDataDirDiskSpaceTasks(Collection<NodeDetails> nodes) {
+    doInPrecheckSubTaskGroup(
+        "CheckNodeDataDirDiskSpace",
+        subTaskGroup -> {
+          for (NodeDetails node : nodes) {
+            CheckNodeDataDirDiskSpace.Params params = new CheckNodeDataDirDiskSpace.Params();
+            params.setUniverseUUID(taskParams().getUniverseUUID());
+            params.nodeName = node.nodeName;
+            CheckNodeDataDirDiskSpace checkNodeDataDirDiskSpace =
+                createTask(CheckNodeDataDirDiskSpace.class);
+            checkNodeDataDirDiskSpace.initialize(params);
+            subTaskGroup.addSubTask(checkNodeDataDirDiskSpace);
+          }
+        });
   }
 
   @Override
   public void run() {
     runUpgrade(
         () -> {
-          JsonNode additionalDetails = gFlagsAuditHandler.constructGFlagAuditPayload(taskParams());
+          Universe universe = getUniverse();
+          JsonNode additionalDetails =
+              gFlagsAuditHandler.constructGFlagAuditPayload(
+                  taskParams(), getGFlagsBaselineClusters(universe));
           auditService.updateAdditionalDetails(getTaskUUID(), additionalDetails);
 
-          Universe universe = getUniverse();
           List<UniverseDefinitionTaskParams.Cluster> curClusters =
-              universe.getUniverseDetails().clusters;
+              new ArrayList<>(getGFlagsBaselineClusters(universe).values());
           Map<UUID, UniverseDefinitionTaskParams.Cluster> newClusters =
               taskParams().getNewVersionsOfClusters(universe);
           MastersAndTservers mastersAndTservers = getNodesToBeRestarted();
@@ -386,26 +449,21 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
                   .setSubTaskGroupType(getTaskSubGroupType());
             }
           }
+          createPostPersistTasks(universe);
         });
   }
 
   private boolean verifyIntentReallyChanged(
-      UUID clusterUUID,
-      Universe universe,
+      UniverseDefinitionTaskParams.Cluster curCluster,
+      Collection<UniverseDefinitionTaskParams.Cluster> curClusters,
       UniverseDefinitionTaskParams.UserIntent oldIntent,
       UniverseDefinitionTaskParams.UserIntent newIntent) {
     // In ybm while creating universe userIntent and gflags are not synchronized.
     // So it could look like new gflags are changing userIntent, but in fact - they don't.
     Map<String, String> oldMasterGFlags =
-        GFlagsUtil.getBaseGFlags(
-            ServerType.MASTER,
-            universe.getCluster(clusterUUID),
-            universe.getUniverseDetails().clusters);
+        GFlagsUtil.getBaseGFlags(ServerType.MASTER, curCluster, curClusters);
     Map<String, String> oldTserverGFlags =
-        GFlagsUtil.getBaseGFlags(
-            ServerType.TSERVER,
-            universe.getCluster(clusterUUID),
-            universe.getUniverseDetails().clusters);
+        GFlagsUtil.getBaseGFlags(ServerType.TSERVER, curCluster, curClusters);
     GFlagsUtil.syncGflagsToIntent(oldMasterGFlags, oldIntent);
     GFlagsUtil.syncGflagsToIntent(oldTserverGFlags, oldIntent);
     return GFlagsUtil.checkGFlagsByIntentChange(oldIntent, newIntent);
@@ -491,6 +549,8 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
                         params.force = true;
                         params.gflags =
                             GFlagsUtil.getGFlagsForNode(node, processType, newCluster, newClusters);
+                        customizeSetFlagInMemory(
+                            universe, node, userIntent, curCluster, curClusters, params);
                       })
                   .setSubTaskGroupType(getTaskSubGroupType());
             },
@@ -515,10 +575,12 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
         userIntent, nodes, processTypes, curCluster, curClusters, newCluster, newClusters);
 
     // In case audit or query log or metrics export is set up - need to re-configure otel collector.
+    // With the Aeon pipeline alone too: a rewrite that left it out would stop the collector.
     if (universe.getUniverseDetails().otelCollectorEnabled) {
       if (curCluster.userIntent.auditLogConfig != null
           || curCluster.userIntent.queryLogConfig != null
-          || curCluster.userIntent.metricsExportConfig != null) {
+          || curCluster.userIntent.metricsExportConfig != null
+          || aeonMetricsExport.isOn(universe)) {
         createManageOtelCollectorTasks(
             userIntent,
             nodes,
@@ -531,7 +593,7 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
     }
   }
 
-  private Map<String, String> getFinalTargetGFlags(
+  protected Map<String, String> getFinalTargetGFlags(
       Universe universe,
       NodeDetails node,
       UniverseDefinitionTaskParams.UserIntent userIntent,
@@ -560,8 +622,12 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
       NodeDetails node,
       UniverseDefinitionTaskParams.UserIntent userIntent,
       ServerType serverType,
+      UniverseDefinitionTaskParams.Cluster curCluster,
+      Collection<UniverseDefinitionTaskParams.Cluster> curClusters,
       boolean cloudEnabled) {
     Map<String, String> targetGFlags = getFinalTargetGFlags(universe, node, userIntent, serverType);
+    Map<String, String> curGFlags =
+        GFlagsUtil.getGFlagsForNode(node, serverType, curCluster, curClusters);
     Map<String, String> diskGFlags =
         GFlagsUtil.getActualGFlags(
             node, serverType, universe, false, nodeUniverseManager, nodeUIApiHelper, cloudEnabled);
@@ -587,8 +653,12 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
           redactGFlags(diff2));
 
       Map<String, String> tmpDiskGflags = new HashMap<>(diskGFlags);
-      tmpDiskGflags.remove("transaction_table_num_tablets");
-      tmpDiskGflags.remove("default_memory_limit_to_ram_ratio");
+      // A value that the user set, or that this change drops, is still compared.
+      for (String key : GFlagsUtil.EXTRA_SERVER_CONF_GFLAGS) {
+        if (!targetGFlags.containsKey(key) && !curGFlags.containsKey(key)) {
+          tmpDiskGflags.remove(key);
+        }
+      }
       if (!tmpDiskGflags.equals(targetGFlags)) {
         return true;
       } else {
@@ -602,9 +672,22 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
       log.debug("No in memory gflags for node {}, assuming needs upgrade", node.nodeName);
       inMemoryGFlags = new HashMap<>();
     }
+    Map<UUID, UniverseDefinitionTaskParams.Cluster> newClusters =
+        taskParams().getNewVersionsOfClusters(universe);
+    Map<String, String> newGFlags =
+        GFlagsUtil.getGFlagsForNode(
+            node, serverType, newClusters.get(node.placementUuid), newClusters.values());
     for (Map.Entry<String, String> flagEntry : targetGFlags.entrySet()) {
       String key = flagEntry.getKey();
       String value = flagEntry.getValue();
+      // A masked value can't be compared. The process can only run with another one if this change
+      // touches the flag, or if an earlier attempt left the node mid-update: the node leaves Live
+      // before its server.conf is rewritten.
+      if (GFlagsUtil.MASKED_GFLAG_VALUE.equals(inMemoryGFlags.get(key))
+          && node.state == NodeState.Live
+          && Objects.equals(newGFlags.get(key), curGFlags.get(key))) {
+        continue;
+      }
       if (!Objects.equals(value, inMemoryGFlags.get(key))) {
         log.debug(
             "In memory gflag {} differs for node {} {}: desired {} vs current {}",
@@ -617,6 +700,24 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
       }
     }
 
+    // server.conf is rewritten before the process stops, so an attempt aborted in between leaves
+    // the process on a flag that the target drops and server.conf no longer has.
+    Set<String> droppedGFlags = GFlagsUtil.getDroppedGFlags(curGFlags, targetGFlags);
+    if (droppedGFlags.isEmpty()) {
+      return false;
+    }
+    Set<String> setGFlags =
+        GFlagsUtil.getGFlagsSetInMemory(node, serverType, universe, nodeUIApiHelper, cloudEnabled);
+    if (setGFlags == null) {
+      log.debug("No in memory gflags for node {}, assuming needs upgrade", node.nodeName);
+      return true;
+    }
+    droppedGFlags.retainAll(setGFlags);
+    if (!droppedGFlags.isEmpty()) {
+      log.debug(
+          "Node {} {} still runs with dropped gflags {}", node.nodeName, serverType, droppedGFlags);
+      return true;
+    }
     return false;
   }
 

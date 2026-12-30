@@ -124,6 +124,10 @@ DEFINE_test_flag(bool, simulate_failing_heartbeats_to_old_status_tablet, false,
                  "the early abort of the old status tablet after promotion, and fail sub-txn "
                  "rollback heartbeats to it with TimedOut without sending an rpc.");
 
+DEFINE_test_flag(bool, simulate_failing_pg_session_txn_heartbeats, false,
+                 "Fail the PENDING heartbeats of session level transactions with TimedOut after "
+                 "transaction_heartbeat_usec, without sending an rpc.");
+
 DEFINE_test_flag(int32, delay_rollback_heartbeat_response_ms, 0,
                  "Inject delay before delivering a sub-txn rollback heartbeat response, keeping "
                  "the rpc registered for that long.");
@@ -1562,6 +1566,13 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     remote_abort_callback_ = std::move(callback);
   }
 
+  Result<CoarseTimePoint> LastSuccessfulHeartbeatSendTime() const {
+    if (state_.load(std::memory_order_acquire) == TransactionState::kAborted) {
+      return STATUS(Aborted, "Transaction aborted");
+    }
+    return last_successful_heartbeat_send_time_.load(std::memory_order_acquire);
+  }
+
   void PromotionCallback(std::function<void(TabletId)> callback) {
     std::lock_guard lock(mutex_);
     promotion_callback_ = std::move(callback);
@@ -2303,14 +2314,27 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       return;
     }
 
+    const auto send_time = CoarseMonoClock::now();
     MonoDelta timeout;
     if (status != TransactionStatus::CREATED && status != TransactionStatus::PROMOTED) {
       if (FLAGS_transaction_disable_heartbeat_in_tests) {
         HeartbeatDone(Status::OK(), /* request= */ {}, /* response= */ {}, status, transaction,
-                      send_to_new_tablet);
+                      send_to_new_tablet, send_time);
         return;
       }
       timeout = std::chrono::microseconds(FLAGS_transaction_heartbeat_usec);
+      if (PREDICT_FALSE(FLAGS_TEST_simulate_failing_pg_session_txn_heartbeats) &&
+          pg_session_req_version_ && status == TransactionStatus::PENDING) {
+        manager_->client()->messenger()->scheduler().Schedule(
+            [this, status, transaction, send_to_new_tablet, send_time](const Status&) {
+              HeartbeatDone(
+                  STATUS(TimedOut, "Simulated session level transaction heartbeat failure"),
+                  /* request= */ {}, /* response= */ {}, status, transaction, send_to_new_tablet,
+                  send_time);
+            },
+            std::chrono::microseconds(FLAGS_transaction_heartbeat_usec));
+        return;
+      }
     } else {
       timeout = TransactionRpcTimeout();
     }
@@ -2340,7 +2364,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       rpc = PrepareHeartbeatRPC(
           CoarseMonoClock::now() + timeout, status_tablet, status, origination_info_,
           std::bind(
-              &Impl::HeartbeatDone, this, _1, _2, _3, status, transaction, send_to_new_tablet),
+              &Impl::HeartbeatDone, this, _1, _2, _3, status, transaction, send_to_new_tablet,
+              send_time),
           std::nullopt, tablets_, background_transaction);
     }
 
@@ -2396,7 +2421,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
                      const tserver::UpdateTransactionResponsePB& response,
                      TransactionStatus transaction_status,
                      const YBTransactionPtr& transaction,
-                     SendHeartbeatToNewTablet send_to_new_tablet) {
+                     SendHeartbeatToNewTablet send_to_new_tablet,
+                     CoarseTimePoint send_time) {
     ADOPT_WAIT_STATE(wait_state_);
     SCOPED_WAIT_STATUS(OnCpu_Active);
     UpdateClock(response, manager_);
@@ -2441,6 +2467,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     }
 
     if (status.ok()) {
+      last_successful_heartbeat_send_time_.store(send_time, std::memory_order_release);
       std::weak_ptr<YBTransaction> weak_transaction(transaction);
       switch (transaction_status) {
         case TransactionStatus::PROMOTED:
@@ -2897,6 +2924,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
   internal::RemoteTabletPtr status_tablet_ GUARDED_BY(mutex_);
   internal::RemoteTabletPtr old_status_tablet_ GUARDED_BY(mutex_);
   std::atomic<TransactionState> state_{TransactionState::kRunning};
+  std::atomic<CoarseTimePoint> last_successful_heartbeat_send_time_{CoarseTimePoint::max()};
   std::atomic<bool> last_old_heartbeat_failed_{false};
 
   // Transaction is successfully initialized and ready to process intents.
@@ -3263,6 +3291,10 @@ void YBTransaction::SetOriginId(uint32_t origin_id) { impl_->SetOriginId(origin_
 
 void YBTransaction::RemoteAbortCallback(std::function<void(void)> callback) {
   impl_->RemoteAbortCallback(std::move(callback));
+}
+
+Result<CoarseTimePoint> YBTransaction::LastSuccessfulHeartbeatSendTime() const {
+  return impl_->LastSuccessfulHeartbeatSendTime();
 }
 
 void YBTransaction::PromotionCallback(std::function<void(TabletId)> callback) {

@@ -175,8 +175,6 @@ class DocRowwiseIterator final : public YQLRowwiseIteratorIf {
   template <class Row>
   Status DoCopyKeyColumnsToRow(const dockv::ReaderProjection& projection, Row* row);
 
-  Result<DocHybridTime> GetTableTombstoneTime(Slice root_doc_key) const;
-
   // Increments statistics for total keys found, obsolete keys (past cutoff or no) if applicable.
   //
   // Obsolete keys include keys that are tombstoned, TTL expired, and read-time filtered.
