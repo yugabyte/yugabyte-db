@@ -232,6 +232,11 @@ Subprocess::Subprocess(string program, vector<string> argv)
   child_fds_[STDIN_FILENO] = -1;
   child_fds_[STDOUT_FILENO] = -1;
   child_fds_[STDERR_FILENO] = -1;
+#if defined(YB_COVERAGE)
+  if (!getenv("LLVM_PROFILE_FILE")) {
+    env_["LLVM_PROFILE_FILE"] = kDefaultLlvmProfileFile;
+  }
+#endif
 }
 
 Subprocess::~Subprocess() {

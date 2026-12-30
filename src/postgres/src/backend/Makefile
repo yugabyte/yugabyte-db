@@ -101,6 +101,13 @@ LIBS += $(YB_PG_EXE_LD_FLAGS_AFTER_YB_LIBS)
 
 SHLIB_EXPORTS = exports.txt
 
+ifeq ($(YB_BUILD_TYPE), cov)
+# Not in OBJS: they also go into the postgres executable, whose counters
+# YbDumpCoverage() already writes.
+YB_PROFILE_HOOK_OBJ = yb_llvm_profile_hook.o
+SHLIB_LINK += $(YB_PROFILE_HOOK_OBJ)
+endif
+
 # Shared libs must not inherit LDFLAGS_EX's -Wl,--no-undefined: sanitizer -shared
 # links leave __asan_*/__tsan_* undefined in the .so (resolved at runtime), so
 # filter it out (build_postgres.py strips it from LDFLAGS for the same reason).
@@ -118,12 +125,26 @@ exports.txt: exports-common.txt exports-test.txt
 ifneq ($(YB_DO_NOT_BUILD_TESTS), 1)
 	cat exports-test.txt >> $@
 endif
+ifeq ($(YB_BUILD_TYPE), cov)
+	echo yb_llvm_profile_modules >> $@
+
+exports.txt: Makefile
+endif
 
 # Shared-library target all-lib.
 # Depends on postgres build, and Makefile_ybpostgres.shlib will add the other
 # deps (e.g. all-shared-lib and/or all-static-lib).
 all-lib: postgres all-lib exports.txt
 include $(top_srcdir)/src/Makefile_ybpostgres.shlib
+
+ifeq ($(YB_BUILD_TYPE), cov)
+yb_hook_src = $(YB_SRC_ROOT)/src/yb/common/llvm_profile_hook
+
+$(YB_PROFILE_HOOK_OBJ): $(yb_hook_src).cc $(yb_hook_src).h
+	$(COMPILE.cc) -o $@ $<
+
+$(shlib): $(YB_PROFILE_HOOK_OBJ)
+endif
 
 
 ifneq ($(PORTNAME), cygwin)

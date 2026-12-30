@@ -212,6 +212,7 @@ readonly -a VALID_BUILD_TYPES=(
   tsan_slow
   pvs
   prof_gen
+  cov
 )
 make_regex_from_list VALID_BUILD_TYPES "${VALID_BUILD_TYPES[@]}"
 
@@ -696,7 +697,7 @@ set_cmake_build_type_and_compiler_type() {
     tsan_slow)
       cmake_build_type=debug
     ;;
-    prof_gen)
+    prof_gen|cov)
       cmake_build_type=release
     ;;
     *)
@@ -719,6 +720,11 @@ set_cmake_build_type_and_compiler_type() {
   if [[ $build_type == prof_gen && $YB_COMPILER_TYPE == gcc* ]]; then
     fatal "Build type $build_type not supported with compiler type $YB_COMPILER_TYPE." \
           "PGO works only with Clang for now."
+  fi
+
+  if [[ $build_type == cov && $YB_COMPILER_TYPE == gcc* ]]; then
+    fatal "Build type $build_type not supported with compiler type $YB_COMPILER_TYPE." \
+          "Source-based coverage requires Clang."
   fi
 
   # We need to set CMAKE_C_COMPILER and CMAKE_CXX_COMPILER outside of CMake. We used to do that from

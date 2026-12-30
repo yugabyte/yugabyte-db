@@ -86,8 +86,23 @@ static std::string getTCMallocStatsToPrintOnCron() {
 }
 #endif // YB_GOOGLE_TCMALLOC
 
+#ifdef YB_COVERAGE
+#include "yb/common/llvm_profile_hook.h"
+#endif
+
 extern "C" {
 int odyssey_main(int argc, char *argv[]);
+#ifdef YB_COVERAGE
+int __llvm_profile_write_file(void);
+void __llvm_profile_reset_counters(void);
+
+void yb_coverage_write_and_reset(void)
+{
+  __llvm_profile_write_file();
+  __llvm_profile_reset_counters();
+  yb_llvm_profile_write_and_reset_libraries();
+}
+#endif // YB_COVERAGE
 #ifdef YB_GOOGLE_TCMALLOC
 char *getTCMallocStats()
 {

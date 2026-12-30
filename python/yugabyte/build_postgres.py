@@ -630,7 +630,7 @@ class PostgresBuilder(YbBuildToolBase):
             configure_cmd_line += ['--without-readline']
 
         if self.build_type not in \
-                ['asan_release', 'tsan_release', 'release', 'prof_gen']:
+                ['asan_release', 'tsan_release', 'release', 'prof_gen', 'cov']:
             configure_cmd_line += ['--enable-cassert']
         # Unset YB_SHOW_COMPILER_COMMAND_LINE when configuring postgres to avoid unintended side
         # effects from additional compiler output.
@@ -703,6 +703,8 @@ class PostgresBuilder(YbBuildToolBase):
                 'src/postgres',
                 'src/yb/yql/pggate',
             ]
+            if self.build_type == 'cov':
+                pathspec.append('src/yb/common/llvm_profile_hook.*')
             git_version = self.get_git_version()
             if git_version and git_version >= semantic_version.Version('1.9.0'):
                 # Git version 1.8.5 allows specifying glob pathspec, and Git version 1.9.0 allows

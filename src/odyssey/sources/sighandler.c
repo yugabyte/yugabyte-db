@@ -144,6 +144,10 @@ od_attribute_noreturn() void od_system_shutdown(od_system_t *system,
 	/* YB: Give the logger thread a chance to flush queued log lines */
 	machine_sleep(1);
 
+#ifdef YB_COVERAGE
+	yb_coverage_write_and_reset();
+#endif
+
 	/*
 	 * YB: Call _exit instead of exit(0) to avoid running atexit handlers.
 	 * This is because cleanup of OpenSSL races against new client conns
