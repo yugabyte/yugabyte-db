@@ -306,10 +306,12 @@
 #include "access/transam.h"
 #include "catalog/pg_type.h"
 #include "executor/ybModifyTable.h"
+#include "mb/pg_wchar.h"
 #include "nodes/miscnodes.h"
 #include "pg_yb_utils.h"
 #include "replication/yb_apply_prefetch.h"
 #include "utils/datum.h"
+#include "utils/uuid.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 #include "yb/yql/pggate/ybc_pggate.h"
@@ -7370,6 +7372,37 @@ yb_prefetch_note_partition(Relation partrel)
 }
 
 /*
+ * YB: whether a binary key value of this type decodes without its receive
+ * function raising an error: a fixed-length type sent at exactly its length,
+ * or text whose bytes are valid in the database encoding, which is what
+ * textrecv checks while the worker's client encoding is the database's.  A
+ * key of any other type ends the window, and its row is looked up alone.
+ */
+static bool
+yb_prefetch_binary_key_safe(Oid typid, StringInfo value)
+{
+	switch (typid)
+	{
+		case INT2OID:
+			return value->len == sizeof(int16);
+		case INT4OID:
+		case OIDOID:
+			return value->len == sizeof(int32);
+		case INT8OID:
+			return value->len == sizeof(int64);
+		case UUIDOID:
+			return value->len == UUID_LEN;
+		case TEXTOID:
+		case VARCHAROID:
+			return pg_get_client_encoding() == GetDatabaseEncoding() &&
+				pg_verify_mbstr(GetDatabaseEncoding(), value->data, value->len,
+								true);
+		default:
+			return false;
+	}
+}
+
+/*
  * YB: the ybctid of a replicated tuple of a table, or 0 if a key column is
  * missing, NULL or does not decode, which ends the window.  slot has the local
  * relation's descriptor; only its key columns are filled in.
@@ -7377,9 +7410,12 @@ yb_prefetch_note_partition(Relation partrel)
  * The change may belong to a later remote transaction than the one being
  * applied, whose error context is still set, so a bad value must not raise
  * here: ALTER SUBSCRIPTION ... SKIP would then skip the wrong transaction.
- * Text values go through soft-error input; a binary one is decoded only if
- * the publisher sent it as the local column's type.  The value raises its
- * error when its own change is applied.
+ * Text values go through soft-error input.  A receive function has no
+ * soft-error path, so a binary value is decoded only if the publisher sent it
+ * as the local column's type, that column has no type modifier, which the
+ * receive function would check it against, and the receive function cannot
+ * fail on it (yb_prefetch_binary_key_safe).  Any other value ends the window,
+ * and raises its error when its own change is applied.
  */
 static Datum
 yb_prefetch_key(LogicalRepRelMapEntry *entry, Relation localrel,
@@ -7425,15 +7461,12 @@ yb_prefetch_key(LogicalRepRelMapEntry *entry, Relation localrel,
 		}
 		else if (tupdata->colstatus[remoteattnum] == LOGICALREP_COLUMN_BINARY &&
 				 entry->remoterel.atttyps[remoteattnum] == att->atttypid &&
-				 att->atttypmod < 0)
+				 att->atttypmod < 0 &&
+				 yb_prefetch_binary_key_safe(att->atttypid, colvalue))
 		{
 			Oid			typreceive;
 			Oid			typioparam;
 
-			/*
-			 * A receive function has no soft errors, and it would check the
-			 * value against a local typmod that may be the tighter one.
-			 */
 			colvalue->cursor = 0;
 			getTypeBinaryInputInfo(att->atttypid, &typreceive, &typioparam);
 			*value = OidReceiveFunctionCall(typreceive, colvalue, typioparam,

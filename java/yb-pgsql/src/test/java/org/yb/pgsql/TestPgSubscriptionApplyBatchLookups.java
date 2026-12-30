@@ -16,8 +16,10 @@ import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertTrue;
 
 import java.sql.Connection;
+import java.sql.Statement;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -230,5 +232,98 @@ public class TestPgSubscriptionApplyBatchLookups extends BasePgSubscriptionApply
         "SELECT subenabled FROM pg_subscription WHERE subname = '" + SUB_NAME + "'", "f");
     waitForRows("SELECT id, v FROM vk", Arrays.asList(row("a", "1"), row("b", "1")));
     assertEquals("apply errors", 1L, applyErrorCount());
+  }
+
+  /** The finish LSN of an apply error, from the worker's CONTEXT line. */
+  private static final String FINISH_LSN =
+      "in transaction \\d+, finished at ([0-9A-Fa-f]+/[0-9A-Fa-f]+)";
+
+  /**
+   * A binary text key that textrecv rejects: the subscription owner's client_encoding in the
+   * subscriber database is SJIS, so textrecv converts the UTF-8 bytes the publisher sends from
+   * SJIS, and U+0101 (C4 81) ends in an incomplete SJIS character.  A window over the first
+   * transaction of a batch must not decode the second transaction's key: the error must name the
+   * second transaction, which SKIP then skips, after the first is applied.
+   */
+  @Test
+  public void testInvalidBinaryTextKeyFailsItsOwnTransaction() throws Exception {
+    for (Connection conn : new Connection[] {pubConn, subConn}) {
+      exec(conn, "CREATE TABLE tk (id TEXT PRIMARY KEY, v INT)");
+      exec(conn, "ALTER TABLE tk REPLICA IDENTITY DEFAULT");
+    }
+    // Read by the workers when they connect; this session's own setting comes from JDBC.
+    exec(subConn, "ALTER ROLE CURRENT_USER IN DATABASE " + SUB_DB
+                  + " SET client_encoding = 'SJIS'");
+    createGate();
+    createPubSubWith("copy_data = false, binary = true, disable_on_error = true", "tk", "gate");
+    warmUp(2);
+    List<String> contexts = watchLogsFor(FINISH_LSN);
+
+    // The gate is inside the first transaction, after a change to tk, so the window opened at
+    // its next change is in the batch's first transaction and covers the second one.
+    try (Connection lockConn = getConnectionBuilder().withDatabase(SUB_DB).connect()) {
+      exec(lockConn, "SELECT pg_advisory_lock(" + GATE_LOCK_KEY + ")");
+      execOnPublisher("BEGIN; INSERT INTO tk VALUES ('a', 1); INSERT INTO gate VALUES (1); "
+                      + "INSERT INTO tk VALUES ('b', 1); COMMIT");
+      waitForGateHeld();
+      execOnPublisher("INSERT INTO tk VALUES ('\u0101', 1)");
+      // A window reads only what the worker has received.
+      Thread.sleep(2000);
+    }
+
+    waitForSubscriberValue(
+        "SELECT subenabled FROM pg_subscription WHERE subname = '" + SUB_NAME + "'", "f");
+    waitForRows("SELECT id, v FROM tk", Arrays.asList(row("a", "1"), row("b", "1")));
+    assertEquals("apply errors", 1L, applyErrorCount());
+
+    waitForLogLine(contexts, "the failed transaction's finish LSN");
+    String lsn = contexts.get(contexts.size() - 1);
+    exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " SKIP (lsn = '" + lsn + "')");
+    exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " ENABLE");
+    execOnPublisher("INSERT INTO tk VALUES ('c', 1)");
+    waitForRows("SELECT id, v FROM tk",
+                Arrays.asList(row("a", "1"), row("b", "1"), row("c", "1")));
+  }
+
+  /**
+   * With binary = true, text and integer keys that decode are still read through one window: the
+   * second and later UPDATEs of each table here.
+   */
+  @Test
+  public void testBinaryTextAndIntegerKeysReadThroughAWindow() throws Exception {
+    for (Connection conn : new Connection[] {pubConn, subConn}) {
+      exec(conn, "CREATE TABLE kt (id TEXT PRIMARY KEY, v INT)");
+      exec(conn, "CREATE TABLE ki (id INT PRIMARY KEY, v INT)");
+      exec(conn, "ALTER TABLE kt REPLICA IDENTITY DEFAULT");
+      exec(conn, "ALTER TABLE ki REPLICA IDENTITY DEFAULT");
+      // Written on both sides rather than replicated: only the UPDATEs are under test.
+      exec(conn, "INSERT INTO kt SELECT 'k' || g, 0 FROM generate_series(1, 20) g");
+      exec(conn, "INSERT INTO ki SELECT g, 0 FROM generate_series(1, 20) g");
+    }
+    // yb_window_read reports each batched read at DEBUG2.
+    try (Statement stmt = subConn.createStatement()) {
+      stmt.execute("ALTER DATABASE " + SUB_DB + " SET log_min_messages = 'debug2'");
+    }
+    createGate();
+    createPubSubWith("copy_data = false, binary = true", "kt", "ki", "gate");
+    warmUp(2);
+    List<String> reads = watchLogsFor("batched lookup of .*");
+
+    StringBuilder txn = new StringBuilder("BEGIN; ");
+    for (int i = 1; i <= 20; i++) {
+      txn.append("UPDATE kt SET v = 1 WHERE id = 'k").append(i).append("'; ");
+      txn.append("UPDATE ki SET v = 1 WHERE id = ").append(i).append("; ");
+    }
+    execOnPublisher(txn.append("COMMIT").toString());
+
+    waitForSubscriberValue("SELECT (SELECT sum(v) FROM kt) + (SELECT sum(v) FROM ki)", "40");
+    assertEquals("apply errors", 0L, applyErrorCount());
+    boolean bothTables = false;
+    synchronized (reads) {
+      for (String line : reads) {
+        bothTables |= line.matches("batched lookup of [1-9][0-9]* rows of 2 tables.*");
+      }
+    }
+    assertTrue("a window read rows of both tables: " + reads, bothTables);
   }
 }

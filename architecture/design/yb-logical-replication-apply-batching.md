@@ -292,10 +292,14 @@ handler, so before the switch to the table owner, while the error context still 
 transaction being applied. A user-defined input function or domain CHECK would run there as the
 subscription owner, defeating `run_as_owner = false`, so key columns must be of built-in,
 non-domain types. A value that fails to convert would be reported with the wrong finish LSN, and
-SKIP would skip the wrong transaction, so text values go through soft-error input. A binary value
-has no soft-error path, so it is converted only if the publisher sent it as the local column's
-type and that column has no type modifier, such as a length, to check it against. A key that does
-not convert ends the window, and its change raises the error when it is applied.
+SKIP would skip the wrong transaction, so text values go through soft-error input. A receive
+function has no soft-error path, so a binary value is converted only if the publisher sent it as
+the local column's type, that column has no type modifier, such as a length, to check it against,
+and the receive function cannot fail on it (`yb_prefetch_binary_key_safe`): `int2`, `int4`,
+`int8`, `oid` and `uuid` at exactly their length, and `text` and `varchar` whose bytes are valid in
+the database encoding, which is what `textrecv` checks while the worker's client encoding is the
+database's. Keys of other types are looked up one row at a time. A key that does not convert ends
+the window, and its change raises the error when it is applied.
 
 **The read.** At the window's first lookup, one scan per table with the window's `ybctid`s
 bound to it (the path a TID scan uses, `yb_scan_desc_bind_ybctids`). Every scan is executed
