@@ -318,6 +318,8 @@ extern Relids yb_get_unbatched_relids(NestPath *nest);
 extern bool yb_is_outer_inner_batched(Path *outer, Path *inner);
 extern bool yb_is_nestloop_batched(NestPath *nest);
 extern bool yb_reject_distinct_pushdown(Node *expr);
+extern Bitmapset *yb_get_target_colrefs(IndexOptInfo *index);
+extern bool yb_is_index_expr_referenced(Node *expr, Bitmapset *colrefs);
 extern List *yb_get_uniqkeys(IndexOptInfo *index, int prefixlen);
 extern int	yb_calculate_distinct_prefixlen(PlannerInfo *root,
 											IndexOptInfo *index,

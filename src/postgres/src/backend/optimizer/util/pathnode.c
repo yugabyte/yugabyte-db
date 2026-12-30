@@ -5865,6 +5865,10 @@ yb_create_distinct_index_path(PlannerInfo *root,
 	 * 	 At least one key missing from prefix => No unique node necessary
 	 * 	 because the keys are not sufficiently distinct for the query anyway.
 	 * 	 i.e. Unique Node => yb_distinct_nkeys >= 0.
+	 * 	 The same holds when the prefix has a SAOP column that is picked for
+	 * 	 merge scan and that the target list references (see
+	 * 	 build_index_pathkeys): a Unique node would drop rows that differ only
+	 * 	 in that column.
 	 * Hence, a unique node is unnecessary when there are hash columns or
 	 * when some keys are missing from the prefix. For simplicity, the above
 	 * argument excluded the degenerate case where all the referenced columns

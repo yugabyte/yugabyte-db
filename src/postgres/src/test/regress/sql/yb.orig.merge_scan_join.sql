@@ -26,6 +26,22 @@
 \unset Q4
 \unset Q5
 
+-- DISTINCT on the SAOP column
+-- The result has the rows that differ only in a.r1 (#40820).
+\set query ':P :Q SELECT DISTINCT a.r2, a.r3, a.r1 FROM r5n a JOIN r5n b ON b.r1 = a.r1 WHERE a.r1 IN (0, 1, 2, 3) ORDER BY a.r2, a.r3, a.r1 LIMIT 5;'
+\i :run_query
+
+-- DISTINCT without the SAOP column
+-- Only rows with a.r1 = 3 join, so the scan must return every a.r1 of each
+-- (r2, r3) (#40820).
+\set query ':P :Q SELECT DISTINCT a.r2, a.r3 FROM r5n a JOIN r5n b ON b.r1 = a.r1 WHERE a.r1 IN (0, 1, 2, 3) AND b.r1 >= 3 ORDER BY a.r2, a.r3 LIMIT 5;'
+\i :run_query
+
+-- DISTINCT on a stream key column with an equality condition
+-- a.r1 has one value, so the merge scan keeps its Unique (#40820).
+\set query ':P :Q SELECT DISTINCT a.r1, a.r3 FROM r5n a JOIN r5n b ON b.r1 = a.r3 WHERE a.r1 = 1 AND a.r2 IN (1, 2, 3) ORDER BY a.r3 LIMIT 5;'
+\i :run_query
+
 -- Non-const equivalence prefix
 -- Merge scan should not be used.
 \set query ':explain :Q SELECT DISTINCT ON (r5n.r3, r5n.r4) r5n.r3, r5n.r4, r5n.r5, r5n.r2, r5n.r1, h3r2n.r1 FROM r5n JOIN h3r2n ON r5n.r1 = h3r2n.r1 WHERE r5n.r2 IN (3, 4, 5) ORDER BY r5n.r3, r5n.r4, r5n.r5 LIMIT 5;'
