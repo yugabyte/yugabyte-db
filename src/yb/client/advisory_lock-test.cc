@@ -43,6 +43,7 @@
 #include "yb/util/std_util.h"
 #include "yb/util/test_thread_holder.h"
 
+DECLARE_bool(enable_load_balancing);
 DECLARE_int32(catalog_manager_bg_task_wait_ms);
 DECLARE_uint32(num_advisory_locks_tablets);
 
@@ -286,6 +287,12 @@ TEST_F(AdvisoryLockTest, WaitOnConflict) {
 }
 
 TEST_F(AdvisoryLockTest, LeaderChange) {
+  // The tablet may be created before all tservers register, and its leader refuses to step down
+  // while the load balancer is adding the missing replica.
+  ASSERT_OK(cluster_->WaitForLoadBalancerToStabilize(60s * kTimeMultiplier));
+  // Only the stepdown below should move the leader.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+
   // Acquired locks should be found after leader change.
   auto session = NewSession();
   session->SetTransaction(ASSERT_RESULT(StartTransaction()));
