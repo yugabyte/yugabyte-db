@@ -25,6 +25,7 @@ import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil.YbcBackupResponse;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageS3Data;
+import com.yugabyte.yw.models.configs.data.CustomerConfigStorageS3Data.RegionLocations;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1038,6 +1039,32 @@ public class AWSUtilTest extends FakeDBApplication {
         mockAWSUtil.createCloudStoreSpec(
             YbcBackupUtil.DEFAULT_REGION_STRING, "commonDir", null, s3Data, null);
     assertEquals(expectedRegion, spec.getCredsMap().get(AWSUtil.YBC_AWS_DEFAULT_REGION_FIELDNAME));
+  }
+
+  @Test
+  @Parameters({
+    // The region location's signing region, then its host base, beat the config's.
+    "none, eu-west-1, eu-west-1",
+    "s3.ap-south-1.amazonaws.com, none, ap-south-1",
+    // A region location naming neither takes the config's.
+    "none, none, us-west-2"
+  })
+  public void testFederationCredsMapResolvesRegionPerRegionLocation(
+      String hostBase, String signingRegion, String expectedRegion) {
+    RegionLocations location = new RegionLocations();
+    location.region = "region-2";
+    location.location = "s3://other-bucket/backup";
+    location.awsHostBase = "none".equals(hostBase) ? null : hostBase;
+    location.fallbackRegion = "none".equals(signingRegion) ? null : signingRegion;
+    CustomerConfigStorageS3Data s3Data = federationS3Data();
+    s3Data.fallbackRegion = "us-west-2";
+    s3Data.regionLocations = List.of(location);
+    CloudStoreSpec spec =
+        mockAWSUtil.createCloudStoreSpec(location.region, "commonDir", null, s3Data, null);
+    assertEquals(expectedRegion, spec.getCredsMap().get(AWSUtil.YBC_AWS_DEFAULT_REGION_FIELDNAME));
+    assertEquals(
+        "s3." + expectedRegion + ".amazonaws.com",
+        spec.getCredsMap().get(AWSUtil.YBC_AWS_ENDPOINT_FIELDNAME));
   }
 
   /**

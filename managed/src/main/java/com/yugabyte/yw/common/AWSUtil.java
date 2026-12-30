@@ -1709,17 +1709,21 @@ public class AWSUtil implements CloudUtil {
     if (isFederation) {
       // getBucketRegion needs a signed client, which a federation config has no credentials for, so
       // take the signing region and otherwise read it off the host base, which already carries the
-      // region for standard endpoints. YBC gets this verbatim and has no cross-region redirect
-      // handling, so the wrong region here surfaces as an opaque HTTP 301.
+      // region for standard endpoints: the region location's own first, then the config's. YBC gets
+      // this verbatim and has no cross-region redirect handling, so the wrong region here surfaces
+      // as an opaque HTTP 301.
+      AWSHostBase location = getRegionHostBaseMap(s3Data).get(region);
       bucketRegion =
-          StringUtils.isNotBlank(s3Data.fallbackRegion)
-              ? s3Data.fallbackRegion
-              : extractRegionFromHostBase(s3Data.awsHostBase);
-      if (StringUtils.isBlank(bucketRegion)) {
+          StringUtils.firstNonBlank(
+              location.signingRegion,
+              extractRegionFromHostBase(location.awsHostBase),
+              s3Data.fallbackRegion,
+              extractRegionFromHostBase(s3Data.awsHostBase));
+      if (bucketRegion == null) {
         log.warn(
-            "Host base '{}' names no region; defaulting to {}. Set SIGNING_REGION if the bucket"
-                + " is elsewhere.",
-            s3Data.awsHostBase,
+            "No S3 region set for config region '{}'; defaulting to {}. Set SIGNING_REGION if the"
+                + " bucket is elsewhere.",
+            region,
             AWS_DEFAULT_REGION);
         bucketRegion = AWS_DEFAULT_REGION;
       }
