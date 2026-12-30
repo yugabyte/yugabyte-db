@@ -11,11 +11,13 @@
 // under the License.
 
 #include <algorithm>
+#include <atomic>
 #include <optional>
 
 #include "yb/cdc/cdc_service.h"
 #include "yb/cdc/cdc_service.pb.h"
 #include "yb/cdc/cdc_state_table.h"
+#include "yb/client/table_info.h"
 #include "yb/common/common_flags.h"
 #include "yb/common/ddl_mode-test-util.h"
 #include "yb/common/entity_ids.h"
@@ -28,6 +30,7 @@
 #include "yb/tserver/ts_tablet_manager.h"
 #include "yb/util/flags.h"
 #include "yb/util/scope_exit.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
 #include "yb/yql/pgwrapper/logical_replication_test_utils.h"
@@ -4381,10 +4384,11 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestHiddenTabletDeletionOfUnpolle
   }
 }
 
-// The lookup of a slot by name skips a table that the master has deleted but that the stream does
-// not list in dropped_table_id. Without dropped_table_id, and without the background cleanup of
-// the stream metadata, such a table stays in replica_identity_map.
-TEST_F(CDCSDKConsumptionConsistentChangesTest, TestSlotLookupSkipsDeletedTableNotInDroppedList) {
+// The lookup of a slot by name asks for a retry, instead of reporting a missing slot, when a table
+// in replica_identity_map is deleted but not in dropped_table_id. Without dropped_table_id, and
+// without the background cleanup of the stream metadata, such a table stays in
+// replica_identity_map.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestSlotLookupRetriesDeletedTableNotInDroppedList) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_use_dropped_table_list_for_cleanup) = false;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_disable_drop_table_cleanup) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_update_restart_time_interval_secs) = 0;
@@ -4420,8 +4424,82 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestSlotLookupSkipsDeletedTableNo
   ASSERT_TRUE(stream.dropped_table_id().empty());
 
   std::unordered_map<uint32_t, PgReplicaIdentity> replica_identities;
-  ASSERT_OK(test_client()->GetCDCStream(ReplicationSlotName(slot_name), &replica_identities));
-  ASSERT_EQ(replica_identities.size(), NumberOfCatalogTablesBeingPolledByCDC());
+  auto status = ResultToStatus(
+      test_client()->GetCDCStream(ReplicationSlotName(slot_name), &replica_identities));
+  ASSERT_TRUE(status.IsTryAgain()) << status;
+}
+
+// The lookup of a slot by name reads the stream, then looks up each table of it. If, in between,
+// the table that replaces another one is added to the stream and the replaced table is deleted,
+// the stream read has only the deleted table for the PG table. The lookup asks for a retry, and
+// the retry gets the replica identity from the new table.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestSlotLookupWhileReplacedTableIsDeleted) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_table_rewrite_for_cdcsdk_table) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_truncate_cdcsdk_table) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_consumption) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_parent_tablet_deletion_task_retry_secs) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_snapshot_coordinator_poll_interval_ms) = 100;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_update_restart_time_interval_secs) = 0;
+  ASSERT_OK(SetUpWithParams(1, 1, false, true));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  auto read_table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
+  ASSERT_OK(conn.Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)"));
+  const auto slot_name = "test_slot";
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(slot_name));
+  auto old_table = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t"));
+  const auto pg_table_oid = ASSERT_RESULT(GetPgsqlTableOid(old_table.table_id()));
+
+  // The new table waits to be added to the stream, so the master keeps the old one HIDDEN.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = true;
+  ASSERT_OK(conn.Execute("TRUNCATE t"));
+  ASSERT_OK(InitVirtualWAL(
+      stream_id, {read_table.table_id()}, kVWALSessionId1, nullptr /* slot_hash_range */,
+      true /* include_oid_to_relfilenode */));
+  ASSERT_OK(PollTillRestartTimeExceedsTableHideTime(stream_id, old_table));
+
+  // After the lookup reads the stream, add the new table to it and let the master delete the old
+  // one.
+  std::atomic<bool> paused{false};
+  Status between_reads_status;
+  SyncPointScope sync_point;
+  sync_point->SetCallBack(
+      "YBClient::GetCDCStream:AfterStreamRead", [&](void*) {
+        if (paused.exchange(true)) {
+          return;
+        }
+        ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) =
+            false;
+        between_reads_status = WaitFor(
+            [&]() -> Result<bool> {
+              auto table_info = test_client()->GetYBTableInfoById(
+                  old_table.table_id(), true /* include_hidden */);
+              return !table_info.ok() && table_info.status().IsNotFound();
+            },
+            MonoDelta::FromSeconds(60) * kTimeMultiplier, "Replaced table deleted");
+      });
+  sync_point->EnableProcessing();
+
+  std::unordered_map<uint32_t, PgReplicaIdentity> replica_identities;
+  auto status = ResultToStatus(
+      test_client()->GetCDCStream(ReplicationSlotName(slot_name), &replica_identities));
+  ASSERT_TRUE(paused);
+  ASSERT_OK(between_reads_status);
+  ASSERT_TRUE(status.IsTryAgain()) << status;
+
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        replica_identities.clear();
+        auto retry_status = ResultToStatus(
+            test_client()->GetCDCStream(ReplicationSlotName(slot_name), &replica_identities));
+        if (retry_status.IsTryAgain()) {
+          return false;
+        }
+        RETURN_NOT_OK(retry_status);
+        return true;
+      },
+      MonoDelta::FromSeconds(30) * kTimeMultiplier, "Slot lookup succeeds on retry"));
+  ASSERT_TRUE(replica_identities.contains(pg_table_oid));
 }
 
 // TODO(cdc): https://github.com/yugabyte/yugabyte-db/issues/31970
