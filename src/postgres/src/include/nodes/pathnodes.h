@@ -2802,9 +2802,10 @@ typedef struct JoinPath
  * YB: yb_first_batch_size is the number of outer rows the BNL pulls for
  * its first batch: yb_bnl_batch_size unless the LIMIT-driven first-batch
  * trimming shrinks it.  yb_startup_outer_rows is the number of outer rows
- * whose run cost the BNL's startup cost holds (initial_cost_nestloop).  A
- * BNL also stores the yb_startup_rows and the yb_even_run_cost of its Path
- * (final_cost_nestloop).
+ * whose run cost the BNL's startup cost holds (initial_cost_nestloop), and
+ * yb_startup_outer_extra_cost is the part of that run cost that
+ * yb_first_rows_extra_cost() gives for those rows.  A BNL also stores the
+ * yb_startup_rows and the yb_even_run_cost of its Path (final_cost_nestloop).
  */
 
 typedef struct NestPath
@@ -2814,6 +2815,7 @@ typedef struct NestPath
 	/* YB fields */
 	int			yb_first_batch_size;	/* BNL first-batch outer rows */
 	Cardinality yb_startup_outer_rows;	/* outer rows paid by startup */
+	Cost		yb_startup_outer_extra_cost;	/* extra cost of those rows */
 } NestPath;
 
 /*

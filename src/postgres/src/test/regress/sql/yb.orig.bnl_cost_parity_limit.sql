@@ -30,6 +30,11 @@
 -- from a Unique node.  NL/m reads the inner for every outer row that the
 -- LIMIT takes, as in ...902.
 --
+-- ...916 has a LIMIT of 41 and a batch size of 40, so the batched nested
+-- loop that reads the compared join's rows reads a second batch of them for
+-- the LIMIT's last row.  NL/m reads the inner for the keys of both batches
+-- and must be costed above the hash join, which takes fewer requests.
+--
 -- ...921 joins ce.s5 on its primary key with yb_fetch_row_limit = 16, so
 -- that a scan of all of its 1024 rows takes a request for every 16 rows.
 -- NL must scan ce.s5 with the join condition, which takes one request for
@@ -58,11 +63,12 @@ insert into ce.f
     from generate_series(1, 20480) i;
 analyze ce.f;
 
--- ...901-...908 join ce.f to the inner alone.  ...911-...915 join ce.s as
+-- ...901-...908 join ce.f to the inner alone.  ...911-...916 join ce.s as
 -- well, so the LIMIT does not read the compared join itself.  The compared
 -- join is the outer side of a nested loop (...911), of a batched nested loop
--- (...912), of a hash join (...913) and of a merge join (...914), and the
--- inner side of a merge join (...915).
+-- (...912 and ...916), of a hash join (...913) and of a merge join (...914),
+-- and the inner side of a merge join (...915).  The hint of ...916 sets the
+-- batch size for that query alone.
 --
 -- ...908 needs a Unique node that reads the join's rows in the order of t.
 -- With hash aggregation on, the planner removes the duplicates with a
@@ -114,7 +120,10 @@ base(qid, descr, tmpl, leading_hint, join_path) as (
         'Leading(((s r) t)) MergeJoin(s r t)', 'o'),
     (915, 'k as MJ inner limit 500',
         'select s.id from ce.s t join ce.f s on t.id = s.t join @R@ r on r.pk = s.k order by s.t limit 500',
-        'Leading((t (s r))) MergeJoin(t s r)', 'i')
+        'Leading((t (s r))) MergeJoin(t s r)', 'i'),
+    (916, 'h as BNL outer batch 40 limit 41',
+        'select s.id from ce.f s join @R@ r on r.pk = s.h join ce.s t on t.id = s.k limit 41',
+        'Leading(((s r) t)) YbBatchedNL(s r t) Set(yb_bnl_batch_size 40)', 'o')
 )
 select b.qid + r.qoff, b.descr || ' [' || r.rel || ']',
        replace(b.tmpl, '@R@', r.rel), b.leading_hint, true, b.join_path
@@ -157,7 +166,7 @@ with m as (
     from join_costs
     where label in ('BNL', 'NL', 'NL/m')
        or (label = 'MJ' and qid % 1000 in (904, 906))
-       or (label = 'HJ' and qid % 1000 in (906, 913, 914, 915))
+       or (label = 'HJ' and qid % 1000 in (906, 913, 914, 915, 916))
 )
 select qid, descr,
        rank_labels(array_agg(label order by cost_rank, label),
@@ -194,6 +203,11 @@ order by qid;
 -- BNL is costed lower with the LIMIT.  For the compared join without the
 -- LIMIT, BNL is costed lowest neither on startup, where NL/m is, nor in
 -- total, where HJ is, as HJ's 33 requests against BNL's 40 warrant.
+--
+-- ...916: chosen is HJ, which takes 18 requests against BNL's 6, although
+-- BNL is costed lower with the LIMIT.  For the compared join without the
+-- LIMIT, BNL is costed lowest neither on startup, where NL/m is, nor in
+-- total, where HJ is, as HJ's 33 requests against BNL's 532 warrant.
 select qid, descr, chosen
 from join_choice join queries using (qid)
 order by qid;

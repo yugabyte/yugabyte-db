@@ -3891,11 +3891,11 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 	 * yb_outer_startup_run_cost is the outer run cost of the outer rows
 	 * pulled before the first output tuple; yb_inner_startup_run_cost is the
 	 * inner probe work, which for the first productive batch counts only when
-	 * the BNL sorts its output (see there); yb_first_probe_saving is what a
-	 * first batch that the LIMIT trims takes off the inner path's startup
-	 * cost, and yb_first_probe_request_cost is the second request that the
-	 * probe of such a batch can take.  Gated on modern BNL costing via
-	 * yb_costing_bnl.
+	 * the BNL sorts its output (see there); yb_first_probe_saving is the part
+	 * of the inner path's startup cost that the probe of a first batch trimmed
+	 * by the LIMIT leaves to the later probes, and
+	 * yb_first_probe_request_cost is the second request that the probe of
+	 * such a batch can take.  Gated on modern BNL costing via yb_costing_bnl.
 	 */
 	Cost		yb_outer_startup_run_cost = 0.0;
 	Cost		yb_inner_startup_run_cost = 0.0;
@@ -4106,10 +4106,9 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 	startup_cost += yb_outer_startup_run_cost;
 	run_cost += (outer_path->total_cost - outer_path->startup_cost) -
 		yb_outer_startup_run_cost;
-	/* YB: later probes read the rows that a trimmed first probe leaves */
+
 	startup_cost -= yb_first_probe_saving;
 	run_cost += yb_first_probe_saving;
-	/* YB: the second request of a trimmed first probe */
 	startup_cost += yb_first_probe_request_cost;
 	if (outer_path_rows > yb_batch_size)
 		run_cost += (outer_path_rows - yb_batch_size) * inner_rescan_start_cost
@@ -4394,8 +4393,7 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
 	 * YB: the startup cost of a BNL pays for the storage work of the join
 	 * rows of its first batch (initial_cost_nestloop), so the storage work in
 	 * its run cost is for the join rows after those.  What the join does for
-	 * each row is spread over all rows.  A plan node that stops reading the
-	 * BNL early is charged by these two (yb_path_run_cost_for_rows).
+	 * each row is spread over all rows.
 	 */
 	if (yb_batch_size > 1 && !yb_legacy_bnl_cost)
 	{
@@ -4404,6 +4402,9 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
 		path->jpath.path.yb_even_run_cost = cpu_per_tuple * ntuples +
 			path->jpath.path.pathtarget->cost.per_tuple *
 			path->jpath.path.rows;
+		path->yb_startup_outer_extra_cost =
+			yb_first_rows_extra_cost(outer_path,
+									 path->yb_startup_outer_rows);
 	}
 }
 
@@ -4995,11 +4996,6 @@ final_cost_mergejoin(PlannerInfo *root, MergePath *path,
 	path->jpath.path.startup_cost = startup_cost;
 	path->jpath.path.total_cost = startup_cost + run_cost;
 
-	/*
-	 * YB: A Limit is charged, on top of its share of this path's run cost,
-	 * for what the nested loops of each side cost more for their first rows
-	 * (yb_first_rows_extra_cost), which needs the rows read of each side.
-	 */
 	path->yb_outer_rows = outer_rows;
 	path->yb_outer_skip_rows = outer_skip_rows;
 	path->yb_inner_rows = inner_rows;
@@ -12256,8 +12252,8 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
 	 * (yb_plan_keeps_limit_bound).  The join path is not built yet, so no
 	 * path is passed for its uniqkeys.  Those count only for a query with a
 	 * DISTINCT, and no trimmed first batch is costed for such a query
-	 * (root->limit_tuples below).  An Incremental Sort keeps the bound, and
-	 * the first probe is then costed as that of a full batch all the same.
+	 * (root->limit_tuples below).  An Incremental Sort keeps the bound, but
+	 * the first probe is then costed as that of a full batch.
 	 */
 	workspace->yb_limit_bound_kept =
 		yb_plan_keeps_limit_bound(root, pathkeys, NULL);
@@ -12979,17 +12975,45 @@ yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
 }
 
 /*
+ * yb_bnl_later_batch_rows
+ *	  Of the rows of a batched nested loop after those that its startup cost
+ *	  pays for (yb_startup_rows), the number in the batches that the loop
+ *	  has read when it has returned its first 'rows' rows.
+ *
+ * The loop reads a batch of outer rows and probes the inner side with the
+ * batch before returning the batch's first join row.  Those later rows come
+ * in batches of yb_bnl_batch_size outer rows, so the number runs to the end
+ * of the batch that holds the last of 'rows'.
+ */
+static double
+yb_bnl_later_batch_rows(NestPath *nest, double rows)
+{
+	Path	   *path = &nest->jpath.path;
+	Path	   *outer_path = nest->jpath.outerjoinpath;
+	double		later_rows = path->rows - path->yb_startup_rows;
+	double		batch_rows;
+	double		nbatches;
+
+	if (later_rows <= 0 || outer_path->rows <= 0)
+		return 0.0;
+
+	/*
+	 * A row that a rounding error puts past the end of a batch does not count
+	 * as a row of the next batch.
+	 */
+	batch_rows = path->rows * yb_bnl_batch_size / outer_path->rows;
+	nbatches = ceil((rows - path->yb_startup_rows) / batch_rows - 1.0e-6);
+	if (nbatches <= 0)
+		return 0.0;
+	return fmin(nbatches * batch_rows, later_rows);
+}
+
+/*
  * yb_path_storage_rows
  *	  The number of the path's rows whose storage work is done when the path
  *	  has returned its first 'rows' rows.  A path with a subpath that it
  *	  gets its rows from (yb_path_rows_subpath) passes on the number of the
  *	  subpath.
- *
- * A batched nested loop reads a batch of outer rows and probes the inner
- * side with it before it returns the first join row of the batch.  The rows
- * after those that its startup cost pays for come in batches of
- * yb_bnl_batch_size outer rows, so the number runs to the end of the batch
- * that holds the last of 'rows'.
  */
 static double
 yb_path_storage_rows(Path *path, double rows)
@@ -12998,23 +13022,12 @@ yb_path_storage_rows(Path *path, double rows)
 
 	if (IsA(path, NestPath) && subpath == NULL)
 	{
-		Path	   *outer_path = ((NestPath *) path)->jpath.outerjoinpath;
-		double		batch_rows;
-		double		nbatches;
+		double		batch_rows = yb_bnl_later_batch_rows((NestPath *) path,
+														 rows);
 
-		if (path->rows <= 0 || outer_path->rows <= 0)
+		if (batch_rows <= 0)
 			return rows;
-
-		/*
-		 * A row that a rounding error puts past the end of a batch does not
-		 * count as a row of the next batch.
-		 */
-		batch_rows = path->rows * yb_bnl_batch_size / outer_path->rows;
-		nbatches = ceil((rows - path->yb_startup_rows) / batch_rows - 1.0e-6);
-		if (nbatches <= 0)
-			return rows;
-		return fmin(path->yb_startup_rows + nbatches * batch_rows,
-					path->rows);
+		return path->yb_startup_rows + batch_rows;
 	}
 
 	/* The rows of the subpath's rows whose storage work is done. */
@@ -13122,8 +13135,6 @@ yb_memoize_first_calls_cost(MemoizePath *mpath, Path *outer_path,
  * (yb_path_even_run_cost).  The loop makes the first scan for its first
  * outer row, though, so the first rows pay the whole difference, or the part
  * of it that 'calls' gives when the rows come from less than one outer row.
- * Without this cost, a LIMIT of a few rows is charged almost nothing for the
- * read of the whole input, however many read requests the read takes.
  *
  * As in final_cost_nestloop(), a loop that leaves the inner scan at an outer
  * row's first match (a semi or anti join, or a unique inner side) pays for
@@ -13168,9 +13179,14 @@ yb_inner_first_scan_cost(NestPath *nest, double calls, double rows)
  *	  of an inner side of another kind can cost more than a rescan
  *	  (yb_inner_first_scan_cost).
  *
- * The startup cost of a batched nested loop holds this cost of its outer
- * side for yb_startup_outer_rows outer rows (initial_cost_nestloop), so only
- * the outer rows after those count for it.
+ * A batched nested loop reads its outer side a batch at a time, so the outer
+ * side has this cost for the outer rows up to the end of the batch that
+ * holds the last of the loop's first 'rows' rows (yb_bnl_later_batch_rows).
+ * The loop's startup cost holds this cost of the outer side for
+ * yb_startup_outer_rows outer rows, and the loop's run cost is lower by as
+ * much (initial_cost_nestloop), so the rows' share of the run cost is lower
+ * by a like share of that amount.  What the rows are charged of that amount
+ * already, the amount less that share, is taken off.
  *
  * A path that only passes on the rows of a subpath (yb_path_rows_subpath)
  * has this cost for the subpath's rows that its first 'rows' rows come from.
@@ -13181,9 +13197,6 @@ yb_inner_first_scan_cost(NestPath *nest, double calls, double rows)
  * side of a hash join and a side that a merge join sorts are read whole
  * before the join's first row.  The nested loops of such a side produce all
  * of their rows, which the path's cost holds, so the side adds nothing here.
- *
- * Like the rows that a path's startup cost pays for, this cost is part of
- * the YB cost model, and is 0 without yb_enable_base_scans_cost_model.
  */
 Cost
 yb_first_rows_extra_cost(Path *path, double rows)
@@ -13206,22 +13219,27 @@ yb_first_rows_extra_cost(Path *path, double rows)
 				if (path->rows <= 0)
 					return 0.0;
 
+				if (yb_is_nestloop_batched(nest))
+				{
+					double		batch_rows = yb_bnl_later_batch_rows(nest,
+																	 rows);
+					double		later_rows;
+
+					if (batch_rows <= 0)
+						return 0.0;
+					later_rows = path->rows - path->yb_startup_rows;
+					calls = fmin(nest->yb_startup_outer_rows +
+								 batch_rows * outer_path->rows / path->rows,
+								 outer_path->rows);
+					cost = yb_first_rows_extra_cost(outer_path, calls) -
+						nest->yb_startup_outer_extra_cost *
+						(1.0 - batch_rows / later_rows);
+					return fmax(cost, 0.0);
+				}
+
 				/* The outer rows that the join's rows come from. */
 				calls = fmin(rows, path->rows) * outer_path->rows / path->rows;
 				cost = yb_first_rows_extra_cost(outer_path, calls);
-
-				if (yb_is_nestloop_batched(nest))
-				{
-					double		startup_calls = nest->yb_startup_outer_rows;
-
-					if (calls <= startup_calls)
-						return 0.0;
-					return fmax(cost -
-								yb_first_rows_extra_cost(outer_path,
-														 startup_calls),
-								0.0);
-				}
-
 				if (IsA(inner_path, MemoizePath))
 					cost +=
 						yb_memoize_first_calls_cost((MemoizePath *) inner_path,
