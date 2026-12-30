@@ -70,7 +70,8 @@ public class UpgradeKubernetesYbcGFlags extends KubernetesUpgradeTaskBase {
 
     // K8s universes with immmutable YBC enabled need rolling/non-rolling helm upgrade
     // to modify YBC gflags. For non-immutable YBC, we perform configure by copying package
-    // and placing gflags file.
+    // and placing gflags file, restarting every YB-Controller together for both Rolling and
+    // Non-Rolling, as UpgradeYbcGFlags does on VM. Non-Restart is rejected in YbcGflagsTaskParams.
     boolean immutableYbc =
         universe.getUniverseDetails().getPrimaryCluster().userIntent.isUseYbdbInbuiltYbc();
     runUpgrade(

@@ -7,10 +7,12 @@ import static com.yugabyte.yw.common.AssertHelper.assertBadRequest;
 import static com.yugabyte.yw.common.AssertHelper.assertOk;
 import static com.yugabyte.yw.common.AssertHelper.assertPlatformException;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.FakeDBApplication;
@@ -32,6 +34,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import play.libs.Json;
 import play.mvc.Result;
 
 @RunWith(JUnitParamsRunner.class)
@@ -171,6 +174,31 @@ public class YbcControllerTest extends FakeDBApplication {
   }
 
   @Test
+  @Parameters({"false", "true"})
+  public void testUpgradeYbcGflagsRejectsNonRestart(boolean inbuiltYbc) {
+    if (inbuiltYbc) {
+      defaultYbcUniverse = setUseYbdbInbuiltYbc(defaultYbcUniverse);
+    }
+    Result result =
+        assertPlatformException(
+            () -> upgradeYbcGflags(defaultYbcUniverse.getUniverseUUID(), "Non-Restart"));
+    assertBadRequest(
+        result,
+        "YBC gflags upgrade restarts YB-Controller and does not support Non-Restart upgrades");
+    verify(mockCommissioner, times(0)).submit(any(), any());
+  }
+
+  @Test
+  @Parameters({"Rolling", "Non-Rolling", ""})
+  public void testUpgradeYbcGflagsAcceptsRestartOptions(String upgradeOption) {
+    UUID fakeTaskUUID = buildTaskInfo(null, TaskType.UpgradeYbcGFlags);
+    when(mockCommissioner.submit(any(), any())).thenReturn(fakeTaskUUID);
+    Result result = upgradeYbcGflags(defaultYbcUniverse.getUniverseUUID(), upgradeOption);
+    assertOk(result);
+    verify(mockCommissioner, times(1)).submit(eq(TaskType.UpgradeYbcGFlags), any());
+  }
+
+  @Test
   @Parameters({"", "1.0.0-b2"})
   public void testInstallYbcSuccess(String ybcVersion) {
     UUID fakeTaskUUID = buildTaskInfo(null, TaskType.InstallYbcSoftware);
@@ -249,6 +277,31 @@ public class YbcControllerTest extends FakeDBApplication {
       url += "?ybcVersion=" + ybcVersion;
     }
     return doRequestWithAuthToken("PUT", url, defaultUser.createAuthToken());
+  }
+
+  private Universe setUseYbdbInbuiltYbc(Universe universe) {
+    UniverseUpdater updater =
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          details.getPrimaryCluster().userIntent.setUseYbdbInbuiltYbc(true);
+          u.setUniverseDetails(details);
+        };
+    return Universe.saveDetails(universe.getUniverseUUID(), updater);
+  }
+
+  private Result upgradeYbcGflags(UUID universeUUID, String upgradeOption) {
+    String url =
+        "/api/customers/"
+            + defaultCustomer.getUuid()
+            + "/universes/"
+            + universeUUID
+            + "/ybc/upgrade/gflags";
+    ObjectNode body = Json.newObject();
+    if (!StringUtils.isEmpty(upgradeOption)) {
+      body.put("upgradeOption", upgradeOption);
+    }
+    body.put("v", 1);
+    return doRequestWithAuthTokenAndBody("PUT", url, defaultUser.createAuthToken(), body);
   }
 
   private Result installYbc(UUID universeUUID, String ybcVersion) {
