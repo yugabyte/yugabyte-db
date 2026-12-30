@@ -13,9 +13,11 @@
 
 #include "yb/docdb/doc_pg_expr.h"
 
+#include <algorithm>
 #include <map>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include <boost/container/small_vector.hpp>
 
@@ -26,8 +28,13 @@
 #include "yb/docdb/docdb_pgapi.h"
 #include "yb/docdb/docdb_pgapi_private.h"
 
+#include "yb/dockv/pg_row.h"
 #include "yb/dockv/reader_projection.h"
 
+#include "yb/gutil/casts.h"
+
+#include "yb/util/debug.h"
+#include "yb/util/flags.h"
 #include "yb/util/logging.h"
 #include "yb/util/status_log.h"
 
@@ -35,6 +42,13 @@
 
 #include "ybgate/ybgate_api.h"
 #include "ybgate/ybgate_cpp_util.h"
+
+#include "catalog/pg_type_d.h"
+
+DEFINE_RUNTIME_bool(ysql_docdb_pg_compiled_exprs, true,
+    "Compile each pushed-down WHERE clause once per request with the Postgres expression "
+    "interpreter, instead of walking its expression tree for every row. A request reads the flag "
+    "when it evaluates its first row.");
 
 namespace yb::docdb {
 namespace {
@@ -108,6 +122,64 @@ class ColumnIdxResolver {
 // Deserialized Postgres expression paired with type information to convert results to DocDB format
 using DocPgEvalExprData = std::pair<YbgPreparedExpr, DocPgVarRef>;
 
+// How a stored value becomes its Postgres datum without a conversion call. PgTableRow stores 2- and
+// 4-byte values zero-extended, but Int16GetDatum, Int32GetDatum, DateADTGetDatum and Float4GetDatum
+// sign-extend them. Shifting the stored value left by sign_shift, then arithmetically right by the
+// same amount, gives the same datum. storage is the type of the value in PgTableRow.
+struct DirectDatum {
+  YbcPgDataType storage;
+  int sign_shift;
+};
+
+// The types are listed here, not taken from the type entity's direct_datum flag. That flag is false
+// for int4, and true for xid8, whose conversion truncates. A type added here must give the same
+// datum as its conversion in yb_type.c. Debug builds check this for every value.
+std::optional<DirectDatum> GetDirectDatum(uint32_t type_oid) {
+  switch (type_oid) {
+    case BOOLOID:
+      return DirectDatum{YB_YQL_DATA_TYPE_BOOL, 0};
+    case INT2OID:
+      return DirectDatum{YB_YQL_DATA_TYPE_INT16, 48};
+    case INT4OID: [[fallthrough]];
+    case DATEOID:
+      return DirectDatum{YB_YQL_DATA_TYPE_INT32, 32};
+    case FLOAT4OID:
+      return DirectDatum{YB_YQL_DATA_TYPE_FLOAT, 32};
+    case OIDOID:
+      return DirectDatum{YB_YQL_DATA_TYPE_UINT32, 0};
+    case INT8OID: [[fallthrough]];
+    case TIMEOID: [[fallthrough]];
+    case TIMESTAMPOID: [[fallthrough]];
+    case TIMESTAMPTZOID:
+      return DirectDatum{YB_YQL_DATA_TYPE_INT64, 0};
+    case FLOAT8OID:
+      return DirectDatum{YB_YQL_DATA_TYPE_DOUBLE, 0};
+    default:
+      return std::nullopt;
+  }
+}
+
+// How FillCompiledRow writes one column of the DocDB row into the slot. A column is copied directly
+// when GetDirectDatum allows it. Otherwise it is converted with PgValueToDatumHelper.
+struct CompiledVar {
+  size_t slot_idx;
+  const DocPgVarRef* var_ref;
+  bool direct;
+  int sign_shift;
+};
+
+CompiledVar MakeCompiledVar(int32_t attno, const DocPgVarRef& var_ref) {
+  const auto direct = GetDirectDatum(var_ref.var_type->type_oid);
+  // The type entity is found by its type OID, so it has the storage type listed above.
+  DCHECK(!direct || direct->storage == var_ref.var_type->yb_type);
+  return CompiledVar{
+      .slot_idx = static_cast<size_t>(attno - 1),
+      .var_ref = &var_ref,
+      .direct = direct.has_value(),
+      .sign_shift = direct ? direct->sign_shift : 0,
+  };
+}
+
 class TSCallExecutor {
  public:
   explicit TSCallExecutor(std::reference_wrapper<const ColumnIdxResolver> resolver)
@@ -168,6 +240,14 @@ class TSCallExecutor {
       return true;
     }
 
+    if (!path_decided_) {
+      RETURN_NOT_OK(PrepareCompiled());
+      path_decided_ = true;
+    }
+    if (compiled_) {
+      return ExecCompiled(row);
+    }
+
     auto mem_context_reset_required = true;
     if (!row_ctx_) {
       // The first row, prepare memory context for per row allocations
@@ -196,9 +276,8 @@ class TSCallExecutor {
       const CallPB& tscall,
       const std::optional<int> version,
       DocPgVarRef* expr_type = nullptr) {
-    // Presence of row_ctx_ indicates that execution was started we do not allow to modify
-    // the executor dynamically.
-    RSTATUS_DCHECK(!row_ctx_, InternalError, "Can not add expression, execution has started");
+    // Expressions can't be added after execution starts. The first row decides the path.
+    RSTATUS_DCHECK(!path_decided_, InternalError, "Can not add expression, execution has started");
     DCHECK(!tscall.operands().empty());
     // Retrieve string representing the expression
     const auto& expr_str = AsString(tscall.operands().begin()->value().string_value());
@@ -247,6 +326,93 @@ class TSCallExecutor {
     return DocPgCreateExprCtx(var_map_, &expr_ctx_);
   }
 
+  // Compiles the WHERE clauses with ExecInitQual, once per request, if DocDB can. compiled_ is set
+  // only then. Its state is allocated in mem_ctx_, so it is freed with the executor.
+  Status PrepareCompiled() {
+    // The compiled path evaluates WHERE clauses only, so a request with target expressions keeps
+    // the tree walk. The slot holds only user columns, whose attribute numbers start at 1.
+    if (!FLAGS_ysql_docdb_pg_compiled_exprs || !targets_.empty() ||
+        (!var_map_.empty() && var_map_.begin()->first <= 0)) {
+      return Status::OK();
+    }
+
+    // The slot has one attribute per attno, up to the largest attno that a clause reads.
+    const int32_t natts = var_map_.empty() ? 0 : var_map_.rbegin()->first;
+    std::vector<uint32_t> typids(natts, 0);
+    std::vector<CompiledVar> vars;
+    vars.reserve(var_map_.size());
+    for (const auto& [attno, var_ref] : var_map_) {
+      // YSQL pushes down only columns of types that DocDB knows. The tree walk could not convert
+      // a value of another type either, so this is an error, not a reason to fall back.
+      SCHECK(var_ref.var_type != nullptr, InternalError,
+             Format("Column $0 has a type that DocDB does not know", attno));
+      typids[attno - 1] = var_ref.var_type->type_oid;
+      vars.push_back(MakeCompiledVar(attno, var_ref));
+    }
+
+    MemoryContextGuard mem_guard(YbgSetCurrentMemoryContext(mem_ctx_));
+    CompiledState state;
+    PG_RETURN_NOT_OK(YbgCompileQual(
+        where_clause_.data(), narrow_cast<int>(where_clause_.size()), natts, typids.data(),
+        &state.qual, &state.values, &state.nulls, &state.row_memory));
+    // A clause with a node that the compiled path does not take keeps the tree walk.
+    if (state.qual) {
+      state.vars = std::move(vars);
+      compiled_ = std::move(state);
+    }
+    return Status::OK();
+  }
+
+  Result<bool> ExecCompiled(const dockv::PgTableRow& row) {
+    const auto& state = *compiled_;
+    // Converted values and the evaluation use the row memory. The guard switches back also after a
+    // Postgres error, which leaves the row memory current.
+    MemoryContextGuard mem_guard(YbgSetCurrentMemoryContext(state.row_memory));
+    RETURN_NOT_OK(FillCompiledRow(row));
+
+    bool match = false;
+    auto* status = YbgEvalCompiledQual(state.qual, &match);
+    if (status && YbgStatusIsError(status)) {
+      // A failed call does not reset the row memory. Free this row's values here.
+      WARN_NOT_OK(ResetMemoryContext(), "Failed to reset the row memory");
+    }
+    PG_RETURN_NOT_OK(status);
+    return match;
+  }
+
+  // Writes the columns that the clauses read into the slot. Values that are not datums themselves,
+  // such as text, are converted into the row memory, which is current.
+  Status FillCompiledRow(const dockv::PgTableRow& row) {
+    const auto& state = *compiled_;
+    auto* values = state.values;
+    auto* nulls = state.nulls;
+    for (const auto& var : state.vars) {
+      const auto col_idx = var.var_ref->var_col_idx;
+      auto& value = values[var.slot_idx];
+      nulls[var.slot_idx] = row.IsNull(col_idx);
+      if (nulls[var.slot_idx]) {
+        value = 0;
+      } else if (var.direct) {
+        const uint64_t stored = row.GetPrimitiveDatum(col_idx);
+        value = static_cast<uint64_t>(
+            static_cast<int64_t>(stored << var.sign_shift) >> var.sign_shift);
+        if constexpr (kIsDebug) {
+          // The direct copy must give the same datum as the conversion.
+          uint64_t converted = 0;
+          PG_RETURN_NOT_OK(PgValueToDatumHelper(
+              var.var_ref->var_type, var.var_ref->var_type_attrs, *row.GetValueByIndex(col_idx),
+              &converted));
+          DCHECK_EQ(value, converted);
+        }
+      } else {
+        PG_RETURN_NOT_OK(PgValueToDatumHelper(
+            var.var_ref->var_type, var.var_ref->var_type_attrs, *row.GetValueByIndex(col_idx),
+            &value));
+      }
+    }
+    return Status::OK();
+  }
+
   Result<bool> EvalWhereExprCalls() {
     for (const auto& expr : where_clause_) {
       auto [datum, is_null] = VERIFY_RESULT(DocPgEvalExpr(expr, expr_ctx_));
@@ -286,6 +452,19 @@ class TSCallExecutor {
   // Storage for column references.
   // Key is the attribute number, value is basically DocDB column id and type info.
   std::map<int, const DocPgVarRef> var_map_;
+
+  // State of the compiled path. PrepareCompiled sets it on the first row.
+  struct CompiledState {
+    YbgCompiledQual qual = nullptr;
+    // The slot's arrays and the row memory never move. So they are looked up once, not per row.
+    uint64_t* values = nullptr;
+    bool* nulls = nullptr;
+    YbgMemoryContext row_memory = nullptr;
+    std::vector<CompiledVar> vars;
+  };
+  // Whether the first row has chosen between the compiled path and the tree walk.
+  bool path_decided_ = false;
+  std::optional<CompiledState> compiled_;
 
   DISALLOW_COPY_AND_ASSIGN(TSCallExecutor);
 };

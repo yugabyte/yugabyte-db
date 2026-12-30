@@ -45,11 +45,13 @@
  * It is possible to define more custom codes to send around with a status.
  * They should be handled on the Postgres side, see the HandleYBStatusAtErrorLevel macro in the
  * pg_yb_utils.h for details.
+ * A successful call usually returns a NULL status. The macro then makes no call into the Postgres
+ * library, which matters for calls made once per row.
  */
 #define PG_RETURN_NOT_OK(status) \
 	do { \
 		YbgStatus status_ = status; \
-		if (YbgStatusIsError(status_)) \
+		if (status_ && YbgStatusIsError(status_)) \
 		{ \
 			const char *filename = YbgStatusGetFilename(status_); \
 			int lineno = YbgStatusGetLineNumber(status_); \
@@ -74,5 +76,6 @@
 					s : \
 					s.CloneAndAddErrorCode(PgsqlMessageArgs(args))); \
 		} \
-		YbgStatusDestroy(status_); \
+		if (status_) \
+			YbgStatusDestroy(status_); \
 	} while(0)

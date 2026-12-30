@@ -693,7 +693,11 @@ yb_pushdown_walker(Node *node, List **colrefs)
  *	  To add support for another expression node type it should be added to the
  *	  yb_pushdown_walker where it should check node attributes that may affect
  *	  pushability, and implement evaluation of that node type instance in the
- *	  evalExpr() function.
+ *	  evalExpr() function. DocDB compiles all the WHERE clauses of a request
+ *	  together with ExecInitQual. It compiles them only when
+ *	  YbNotCompilableWalker in ybgate_api.c accepts every node of every
+ *	  clause. Add a node type there only if ExecInitQual handles it without
+ *	  the catalog.
  */
 bool
 YbCanPushdownExpr(Expr *pg_expr, List **colrefs, Oid relid)

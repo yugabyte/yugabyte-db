@@ -250,7 +250,7 @@ Status SetValueFromQLBinary(
 }
 
 void DeleteMemoryContextIfSet() {
-  if (YBCPgGetThreadLocalCurrentMemoryContext() != nullptr) {
+  if (YbgGetCurrentMemoryContext() != nullptr) {
     YbgDeleteMemoryContext();
   }
 }

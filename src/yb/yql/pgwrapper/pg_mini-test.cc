@@ -3900,6 +3900,93 @@ TEST_F_EX(PgMiniTest, RegexPushdown, PgMiniTestSingleNode) {
   }
 }
 
+// Many sessions run pushed-down WHERE clauses at the same time against one tserver. DocDB compiles
+// the clauses of each request in its RPC thread, so threads compile and evaluate at the same time.
+// Each result must match the one Postgres computes without pushdown. Run this test with TSAN to
+// find races.
+TEST_F_EX(PgMiniTest, CompiledWhereManySessions, PgMiniTestSingleNode) {
+  constexpr int kRows = 2000;
+  constexpr int kSessions = 8;
+  constexpr int kPasses = 3;
+  const std::vector<std::string> clauses = {
+      "i + 1 > 0",
+      "abs(i) > 5",
+      "t = 'abc'",
+      "length(t) > 3",
+      "vc = 'abc'",
+      "CASE WHEN i > 0 THEN i ELSE -i END > 5",
+      "i IS NULL",
+      "t IS NOT NULL AND (i < 0 OR NOT i > 10)",
+      "i IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)",
+      "i NOT IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)",
+      "i IN (1, 2, 3)",
+      "t IN ('abc', 'abd', 'x1', 'x2', 'x3', 'x4', 'x5', 'x6', 'x7')",
+      "n > 1.5",
+      "abs(n) BETWEEN 0.5 AND 2",
+      "n::int > 1",
+      "t LIKE 'ab%'",
+      "t ~ '^ab'",
+      "lower(t) = 'abc'",
+      "b",
+      "NOT b",
+      "i::bigint * 1000000000 > 5000000000",
+      "CASE WHEN i IS NULL THEN 0 ELSE i END > 0",
+      "t || vc = 'abcabc'",
+      "substr(t, 2, 2) = 'bc'",
+      "i % 2 = 0 OR t IS NULL",
+  };
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t (k INT PRIMARY KEY, i INT, t TEXT, vc VARCHAR(10), n NUMERIC, b BOOL) "
+      "SPLIT INTO 8 TABLETS"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t SELECT g, "
+      "CASE WHEN g % 11 = 0 THEN NULL ELSE g % 31 - 15 END, "
+      "CASE WHEN g % 13 = 0 THEN NULL "
+      "ELSE (ARRAY['abc', 'abd', '', 'abcd', 'xyzzy', 'ABC'])[g % 6 + 1] END, "
+      "CASE WHEN g % 13 = 0 THEN NULL "
+      "ELSE (ARRAY['abc', 'abd', '', 'abcd', 'xyzzy', 'ABC'])[g % 6 + 1] END, "
+      "CASE WHEN g % 17 = 0 THEN NULL ELSE (g % 7) / 2.0 END, "
+      "CASE WHEN g % 19 = 0 THEN NULL ELSE g % 3 = 0 END "
+      "FROM generate_series(1, $0) g", kRows));
+
+  // The expected rows, from Postgres without pushdown.
+  ASSERT_OK(conn.Execute("SET yb_enable_expression_pushdown = false"));
+  std::vector<std::vector<int32_t>> expected;
+  for (const auto& clause : clauses) {
+    expected.push_back(ASSERT_RESULT(
+        conn.FetchRows<int32_t>(Format("SELECT k FROM t WHERE $0 ORDER BY k", clause))));
+  }
+  ASSERT_OK(conn.Execute("RESET yb_enable_expression_pushdown"));
+  // Every clause must be pushed down, or the test would compare Postgres with itself.
+  for (const auto& clause : clauses) {
+    const auto plan = ASSERT_RESULT(
+        conn.FetchAllAsString(Format("EXPLAIN (COSTS OFF) SELECT k FROM t WHERE $0", clause)));
+    ASSERT_STR_CONTAINS(plan, "Storage Filter");
+    ASSERT_STR_NOT_CONTAINS(plan, "  Filter");
+  }
+
+  TestThreadHolder threads;
+  for (int s = 0; s < kSessions; ++s) {
+    threads.AddThreadFunctor([this, s, &clauses, &expected] {
+      auto session = ASSERT_RESULT(Connect());
+      for (int pass = 0; pass < kPasses; ++pass) {
+        for (size_t j = 0; j < clauses.size(); ++j) {
+          const auto c = (j + s) % clauses.size();
+          const auto rows = ASSERT_RESULT(session.FetchRows<int32_t>(
+              Format("SELECT k FROM t WHERE $0 ORDER BY k", clauses[c])));
+          ASSERT_EQ(rows, expected[c]) << clauses[c];
+        }
+        ASSERT_NOK_STR_CONTAINS(
+            ResultToStatus(session.Fetch("SELECT k FROM t WHERE 100 / (i - i) > 0")),
+            "division by zero");
+      }
+    });
+  }
+  threads.JoinAll();
+}
+
 TEST_F_EX(PgMiniTest, RegexRecursionLimit, PgMiniTestSingleNode) {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.ExecuteFormat(

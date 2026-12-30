@@ -1256,6 +1256,16 @@ pg_newlocale_from_collation(Oid collid)
 	if (!OidIsValid(collid))
 		elog(ERROR, "cache lookup failed for collation %u", collid);
 
+	/*
+	 * YB: Any other collation needs the catalog, which DocDB threads do not
+	 * have. The collation cache below also has no lock.
+	 */
+	if (IsMultiThreadedMode())
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("collation lookup is not allowed in multithread mode"),
+				 errhint("Try to set yb_enable_expression_pushdown to false.")));
+
 	AssertCouldGetRelation();
 
 	if (last_collation_cache_oid == collid)

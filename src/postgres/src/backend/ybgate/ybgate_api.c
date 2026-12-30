@@ -29,6 +29,7 @@
 #include <pthread.h>
 
 #include "access/htup_details.h"
+#include "catalog/pg_authid.h"
 #include "catalog/pg_type.h"
 #include "catalog/pg_type_d.h"
 #include "catalog/yb_type.h"
@@ -38,6 +39,7 @@
 #include "funcapi.h"
 #include "libpq/hba.h"
 #include "mb/pg_wchar.h"
+#include "miscadmin.h"
 #include "nodes/execnodes.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -177,8 +179,10 @@ struct YbgExprContextData
  * Evaluate an expression against an expression context.
  * Currently assumes the expression has been checked by the planner to only
  * allow immutable functions and the node types handled below.
- * TODO: this should use the general YSQL/PG expression evaluation framework, but
- * that requires syscaches and other dependencies to be fully initialized.
+ * WHERE clauses are compiled with the Postgres interpreter instead, see
+ * YbgCompileQual. This tree walk still evaluates target expressions, and the
+ * WHERE clauses that DocDB does not compile, see doc_pg_expr.cc.
+ * TODO(#40574): compile those too, and then remove this tree walk.
  */
 static Datum
 evalExpr(YbgExprContext ctx, Expr *expr, bool *is_null)
@@ -563,6 +567,274 @@ YbgEvalExpr(YbgPreparedExpr expr, YbgExprContext expr_ctx, uint64_t *datum, bool
 {
 	PG_SETUP_ERROR_REPORTING();
 	*datum = (uint64_t) evalExpr(expr_ctx, expr, is_null);
+	PG_STATUS_OK();
+}
+
+struct YbgCompiledQualData
+{
+	TupleTableSlot *slot;
+	ExprContext *econtext;
+	ExprState  *qual;
+};
+
+/* The row that a request provides, for YbNotCompilableWalker. */
+typedef struct YbCompileContext
+{
+	int32_t		natts;
+	const uint32_t *typids;
+} YbCompileContext;
+
+/* True once YbInitCompiledExprs has succeeded. Read only after pthread_once. */
+static bool compiled_exprs_ready = false;
+
+/*
+ * Prepares the process for compiling, once, before the first compile.
+ * ExecInitQual checks that the current user may run each function. DocDB has
+ * no user, and no catalog cache to look one up. The bootstrap superuser is the
+ * one user that passes this check without the catalog. DocDB compiles as that
+ * user. The setting is for the whole process. The interpreter also fills a
+ * shared table, without a lock, the first time it prepares an expression.
+ * Compiling a constant here fills it.
+ *
+ * It runs under pthread_once, which an error must not jump out of. So it
+ * catches any error, such as out of memory. Then compiled_exprs_ready stays
+ * false, and every request uses evalExpr.
+ */
+static void
+YbInitCompiledExprs(void)
+{
+	MemoryContext oldctx = GetThreadLocalCurrentMemoryContext();
+	volatile MemoryContext memctx = NULL;
+
+	PG_TRY();
+	{
+		memctx = CreateThreadLocalCurrentMemoryContext(NULL, "ybgate init");
+		SetThreadLocalCurrentMemoryContext(memctx);
+		SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, 0);
+		(void) ExecInitExpr((Expr *) makeBoolConst(true, false), NULL);
+		compiled_exprs_ready = true;
+	}
+	PG_CATCH();
+	{
+		/*
+		 * PG_END_TRY drops the error, which is already logged. An elog here
+		 * could jump out of pthread_once.
+		 */
+		YBC_LOG_WARNING("Could not prepare to compile pushed-down expressions. "
+						"DocDB evaluates them with the tree walk.");
+	}
+	PG_END_TRY();
+
+	SetThreadLocalCurrentMemoryContext(oldctx);
+	if (memctx != NULL)
+		MemoryContextDelete(memctx);
+}
+
+/*
+ * Returns true at the first node that YbgCompileQual must not compile. The
+ * request then evaluates all its clauses with evalExpr instead.
+ *
+ * ExecInitQual can compile any node. Some nodes need state that a DocDB thread
+ * does not have, such as the catalog or the outer row of a join. This walker
+ * accepts only the node types that work without that state. evalExpr also
+ * evaluates each of them. A column reference must read the scan row.
+ */
+static bool
+YbNotCompilableWalker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+
+	switch (nodeTag(node))
+	{
+		case T_Var:
+			{
+				Var		   *var = (Var *) node;
+				YbCompileContext *row = (YbCompileContext *) context;
+
+				if (var->varattno <= 0 || var->varlevelsup != 0 ||
+					var->varno == INNER_VAR || var->varno == OUTER_VAR ||
+					var->varreturningtype != VAR_RETURNING_DEFAULT)
+					return true;
+
+				/*
+				 * The request lists the columns that its clauses read. A
+				 * clause on an index expression can read an index column that
+				 * the list does not have (#22241). The tree walk cannot read
+				 * it either, so report it instead of falling back.
+				 */
+				if (var->varattno > row->natts ||
+					row->typids[var->varattno - 1] != var->vartype)
+					elog(ERROR, "pushed-down expression reads column %d, "
+						 "which the request does not provide",
+						 var->varattno);
+				break;
+			}
+		case T_CaseExpr:
+			/*
+			 * YSQL does not push down CASE x WHEN ..., and the tree walk
+			 * reports it. ExecInitQual needs the ELSE result, which the
+			 * parser always adds.
+			 */
+			if (((CaseExpr *) node)->arg != NULL ||
+				((CaseExpr *) node)->defresult == NULL)
+				return true;
+			break;
+		case T_NullTest:
+			/* A row-valued test needs the type cache. */
+			if (((NullTest *) node)->argisrow)
+				return true;
+			break;
+		case T_ScalarArrayOpExpr:
+			{
+				ScalarArrayOpExpr *saop = (ScalarArrayOpExpr *) node;
+
+				/*
+				 * The planner can hash a long IN list with functions from any
+				 * hash operator family, including a user-defined one. Calling
+				 * such a function needs the catalog. So the tree walk, which
+				 * never hashes, evaluates such a list.
+				 */
+				if ((OidIsValid(saop->hashfuncid) &&
+					 !is_builtin_func(saop->hashfuncid)) ||
+					(OidIsValid(saop->negfuncid) &&
+					 !is_builtin_func(saop->negfuncid)))
+					return true;
+				break;
+			}
+		case T_Const:
+		case T_FuncExpr:
+		case T_OpExpr:
+		case T_RelabelType:
+		case T_BoolExpr:
+			break;
+		default:
+			return true;
+	}
+	return expression_tree_walker(node, YbNotCompilableWalker, context);
+}
+
+/*
+ * Builds the slot's tuple descriptor by hand. TupleDescInitEntry looks types
+ * up in the catalog cache, which a DocDB thread does not have.
+ * TupleDescInitBuiltinEntry needs no catalog, but it knows only a few types.
+ * YbTypeDetails gives the length, by-value flag and alignment of the types it
+ * knows without the catalog.
+ */
+static TupleDesc
+YbCreateRowTupleDesc(int32_t natts, const uint32_t *typids)
+{
+	TupleDesc	tupdesc = CreateTemplateTupleDesc(natts);
+
+	for (int i = 0; i < natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+		memset(att, 0, sizeof(FormData_pg_attribute));
+		att->attnum = i + 1;
+		att->atttypmod = -1;
+		att->attstorage = TYPSTORAGE_PLAIN;
+		if (OidIsValid(typids[i]))
+		{
+			att->atttypid = typids[i];
+
+			/*
+			 * A virtual slot never deforms or copies a row, so the layout
+			 * only has to be consistent. A type that YbTypeDetails does not
+			 * know gets the layout of a variable-length type.
+			 */
+			if (!YbTypeDetails(typids[i], &att->attlen, &att->attbyval,
+							   &att->attalign))
+			{
+				att->attlen = -1;
+				att->attbyval = false;
+				att->attalign = TYPALIGN_INT;
+			}
+		}
+		else
+		{
+			/*
+			 * The request has no column at this attribute number. No clause
+			 * reads it, see YbNotCompilableWalker.
+			 */
+			att->attisdropped = true;
+			att->attlen = -1;
+			att->attalign = TYPALIGN_CHAR;
+		}
+		populate_compact_attribute(tupdesc, i);
+	}
+	TupleDescFinalize(tupdesc);
+	return tupdesc;
+}
+
+/*
+ * CreateStandaloneExprContext, with a smaller memory context for the row. A
+ * request creates one, and its first block is 1 kB instead of 8 kB.
+ */
+static ExprContext *
+YbCreateRowExprContext(void)
+{
+	ExprContext *econtext = makeNode(ExprContext);
+
+	econtext->ecxt_per_query_memory = CurrentMemoryContext;
+	econtext->ecxt_per_tuple_memory =
+		AllocSetContextCreate(CurrentMemoryContext, "ExprContext",
+							  ALLOCSET_SMALL_SIZES);
+	econtext->caseValue_isNull = true;
+	econtext->domainValue_isNull = true;
+	return econtext;
+}
+
+YbgStatus
+YbgCompileQual(YbgPreparedExpr *exprs, int nexprs, int32_t natts,
+			   const uint32_t *typids, YbgCompiledQual *qual,
+			   uint64_t **values, bool **nulls, YbgMemoryContext *row_memory)
+{
+	PG_SETUP_ERROR_REPORTING();
+
+	static pthread_once_t init_once = PTHREAD_ONCE_INIT;
+	YbCompileContext row = {natts, typids};
+	bool		compilable;
+
+	*qual = NULL;
+	pthread_once(&init_once, YbInitCompiledExprs);
+	compilable = compiled_exprs_ready;
+	for (int i = 0; i < nexprs && compilable; i++)
+		compilable = !YbNotCompilableWalker((Node *) exprs[i], &row);
+
+	if (compilable)
+	{
+		YbgCompiledQual result = palloc0(sizeof(struct YbgCompiledQualData));
+		List	   *clauses = NIL;
+
+		for (int i = 0; i < nexprs; i++)
+			clauses = lappend(clauses, exprs[i]);
+
+		/*
+		 * The caller writes every value directly. So the slot always holds a
+		 * full row, and it never has to fetch attributes.
+		 */
+		result->slot = MakeSingleTupleTableSlot(YbCreateRowTupleDesc(natts,
+																	 typids),
+												&TTSOpsVirtual);
+		ExecStoreVirtualTuple(result->slot);
+		result->econtext = YbCreateRowExprContext();
+		result->econtext->ecxt_scantuple = result->slot;
+		result->qual = ExecInitQual(clauses, NULL);
+
+		*qual = result;
+		*values = (uint64_t *) result->slot->tts_values;
+		*nulls = result->slot->tts_isnull;
+		*row_memory = result->econtext->ecxt_per_tuple_memory;
+	}
+	PG_STATUS_OK();
+}
+
+YbgStatus
+YbgEvalCompiledQual(YbgCompiledQual qual, bool *result)
+{
+	PG_SETUP_ERROR_REPORTING();
+	*result = ExecQualAndReset(qual->qual, qual->econtext);
 	PG_STATUS_OK();
 }
 

@@ -38,6 +38,8 @@ YbgExprTypmod
 YbgExprCollation
 YbgEvalExpr
 YbgSplitArrayDatum
+YbgCompileQual
+YbgEvalCompiledQual
 
 # Relation sampling
 YbgSamplerCreate

@@ -68,4 +68,10 @@ Status DocPgPrepareExprCtx(const dockv::PgTableRow& table_row,
 Result<std::pair<uint64_t, bool>> DocPgEvalExpr(
     YbgPreparedExpr expr, YbgExprContext expr_ctx);
 
+// Converts a column's non-NULL value to a Postgres datum. Values that need memory, such as text,
+// are allocated in the current memory context.
+YbgStatus PgValueToDatumHelper(
+    const YbcPgTypeEntity* type_entity, YbcPgTypeAttrs type_attrs, const dockv::PgValue& value,
+    uint64_t* datum);
+
 } // namespace yb::docdb

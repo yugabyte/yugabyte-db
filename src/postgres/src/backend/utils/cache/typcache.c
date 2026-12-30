@@ -390,6 +390,16 @@ lookup_type_cache(Oid type_id, int flags)
 	TypeCacheEntry *typentry;
 	bool		found;
 
+	/*
+	 * YB: DocDB threads have no catalog. The first call also creates the hash
+	 * tables below without a lock, so DocDB threads must not reach them.
+	 */
+	if (IsMultiThreadedMode())
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("type cache lookup is not allowed in multithread mode"),
+				 errhint("Try to set yb_enable_expression_pushdown to false.")));
+
 	if (RelIdToTypeIdCacheHash == NULL)
 	{
 		/* First time through: initialize the hash table */

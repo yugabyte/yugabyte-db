@@ -28,10 +28,6 @@ namespace yb::pggate {
 // Memory context.
 //-----------------------------------------------------------------------------
 
-/* CurrentMemoryContext (from palloc.h/mcxt.c) */
-void* PgGetThreadLocalCurrentMemoryContext();
-void* PgSetThreadLocalCurrentMemoryContext(void *memctx);
-
 /*
  * Reset all variables that would be allocated within the CurrentMemoryContext.
  * These should not be used anyway, but just keeping things tidy.
