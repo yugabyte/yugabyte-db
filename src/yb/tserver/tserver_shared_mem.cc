@@ -48,8 +48,8 @@ DEFINE_test_flag(bool, pg_client_crash_on_shared_memory_send, false,
                  "Crash while performing pg client send via shared memory.");
 
 DEFINE_test_flag(bool, pause_shared_exchange_before_post, false,
-                 "Pause sending a response via shared exchange after the exchange state says it "
-                 "is sent, but before the semaphore is posted.");
+                 "Pause sending a request or a response via shared exchange after the exchange "
+                 "state says it is sent, but before the semaphore is posted.");
 
 DEFINE_test_flag(bool, skip_remove_tserver_shared_memory_object, false,
                  "Skip remove tserver shared memory object in tests.");
@@ -146,6 +146,7 @@ class SharedExchangeHeader {
       LOG(FATAL) << "For test: crashing while sending request";
     }
     RETURN_NOT_OK(TransferState(state, SharedExchangeState::kRequestSent));
+    TEST_PAUSE_IF_FLAG(TEST_pause_shared_exchange_before_post);
     data_size_ = size;
     return request_semaphore_.Post();
   }
