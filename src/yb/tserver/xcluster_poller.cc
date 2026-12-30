@@ -27,6 +27,7 @@
 #include "yb/client/client.h"
 
 #include "yb/consensus/opid_util.h"
+#include "yb/server/clock.h"
 
 #include "yb/gutil/dynamic_annotations.h"
 #include "yb/util/callsite_profiling.h"
@@ -581,6 +582,9 @@ void XClusterPoller::HandleGetChangesResponse(
   }
 
   // Success Case.
+  // The target writes records at source hybrid times. Keep the clock not older than them, so later
+  // operations on the target are ordered after them.
+  server::UpdateClock(*resp, local_client_.Clock());
   ScheduleApplyChanges(std::move(resp));
 }
 
