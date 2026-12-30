@@ -19,7 +19,7 @@ const zone = (r: ReturnType<typeof region>, i: number) => ({
 });
 
 describe('constructPlacements with providers sharing a region code', () => {
-  it('keeps each provider’s zones in its own region and cloud', () => {
+  it('keeps each provider zones in its own region and cloud', () => {
     const aws = region('aws', 'r-aws', ['a', 'b']);
     const onprem = region('op', 'r-op', ['c']);
     const form = {

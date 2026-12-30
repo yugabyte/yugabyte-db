@@ -12,3 +12,11 @@ const MAP_PROVIDER_BY_CLOUD: Partial<Record<string, MapProvider>> = {
 
 export const toMapProvider = (code?: string): MapProvider | undefined =>
   code ? MAP_PROVIDER_BY_CLOUD[code] : undefined;
+
+export const regionMapProvider = (
+  region: object,
+  providers: { uuid?: string; code?: string }[]
+): MapProvider | undefined =>
+  toMapProvider(
+    providers.find((p) => p.uuid === (region as { providerUuid?: string }).providerUuid)?.code
+  );

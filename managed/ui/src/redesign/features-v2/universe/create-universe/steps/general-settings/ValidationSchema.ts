@@ -2,7 +2,10 @@ import * as Yup from 'yup';
 import { TFunction } from 'i18next';
 import { GeneralSettingsProps } from './dtos';
 import { api } from '../../../../../helpers/api';
-import { MAX_PROVIDER_CONFIGURATIONS } from '../../helpers/providerConfigurations';
+import {
+  MAX_PROVIDER_CONFIGURATIONS,
+  isSpanWithMissingProviderConfig
+} from '../../helpers/providerConfigurations';
 import { CloudType } from '../../../../../features/universe/universe-form/utils/dto';
 import {
   LOWERCASE_ONLY_NAME_CLOUDS,
@@ -64,11 +67,10 @@ export const GeneralSettingsValidationSchema = (t: TFunction) => {
         'configPerSelectedCloud',
         t('errMsg.providerConfigurationRequired'),
         function (this: Yup.TestContext, value: any) {
-          const cloud = this.parent?.cloud;
-          if (!Array.isArray(cloud)) return true;
-          return cloud
-            .filter(Boolean)
-            .every((code: string) => value?.some((p: { code: string }) => p?.code === code));
+          return !isSpanWithMissingProviderConfig({
+            cloud: this.parent?.cloud,
+            providerConfigurations: value
+          });
         }
       ) as any,
     cloud: Yup.lazy((value) =>

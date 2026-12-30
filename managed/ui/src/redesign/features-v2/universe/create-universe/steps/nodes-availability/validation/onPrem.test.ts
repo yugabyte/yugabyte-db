@@ -107,6 +107,28 @@ describe('findFirstOnPremNodeViolation', () => {
     expect(findFirstOnPremNodeViolation(zones, { 'az-1': 2 }, { masterCount: 1 })).toBeNull();
   });
 
+  it('reports the full need when a single AZ must host every master', () => {
+    const zones = { r0: [{ name: 'Z0', uuid: 'az-1', nodeCount: 3, preffered: 1 }] };
+    expect(findFirstOnPremNodeViolation(zones, { 'az-1': 3 }, { masterCount: 3 })).toMatchObject({
+      requested_count: 6,
+      free_count: 3
+    });
+    expect(findFirstOnPremNodeViolation(zones, { 'az-1': 6 }, { masterCount: 3 })).toBeNull();
+  });
+
+  it('reports the pooled shortfall when leftover masters do not fit across AZs', () => {
+    const zones = {
+      r0: [
+        { name: 'Z0', uuid: 'az-1', nodeCount: 1, preffered: 1 },
+        { name: 'Z1', uuid: 'az-2', nodeCount: 1, preffered: 1 }
+      ]
+    };
+    // 2 AZs, 5 masters: 1 each guaranteed, 3 leftover; slack is 0 + 1, so 2 short.
+    expect(
+      findFirstOnPremNodeViolation(zones, { 'az-1': 2, 'az-2': 3 }, { masterCount: 5 })
+    ).toMatchObject({ az_name: 'Z0', requested_count: 4, free_count: 2 });
+  });
+
   it('skips zones without uuid or with zero nodeCount', () => {
     expect(
       findFirstOnPremNodeViolation(

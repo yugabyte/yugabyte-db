@@ -1,17 +1,15 @@
-import { useTranslation } from 'react-i18next';
 import {
   YBMaps,
   YBMapMarker,
   MarkerType,
   MapLegend,
   MapLegendItem,
-  MapPin,
   mui,
   type useGetMapIcons
 } from '@yugabyte-ui-library/core';
 import { Region } from '../../../../../helpers/dtos';
-import { toMapProvider } from '../../helpers/mapProvider';
-import { BASE_CLOUD_OPTIONS } from '../../helpers/generalSettingsDefaults';
+import { regionMapProvider } from '../../helpers/mapProvider';
+import { ProviderMapLegend } from '../../helpers/ProviderMapLegend';
 
 type MapIcon = ReturnType<typeof useGetMapIcons>;
 
@@ -32,9 +30,6 @@ export function NodesAvailabilityMapSection({
   mapHeight?: number;
   sx?: mui.SxProps<mui.Theme>;
 }) {
-  const { t } = useTranslation('translation', {
-    keyPrefix: 'createUniverseV2.resilienceAndRegions'
-  });
   const multiProvider = providers.length >= 2;
   const map = (
     <YBMaps
@@ -57,15 +52,11 @@ export function NodesAvailabilityMapSection({
         regions?.map((region: Region) => {
           return (
             <YBMapMarker
-              key={region.code}
+              key={`${(region as any).providerUuid ?? ''}-${region.code}`}
               position={[region.latitude, region.longitude]}
               type={MarkerType.REGION_SELECTED}
               provider={
-                multiProvider
-                  ? toMapProvider(
-                      providers.find((p) => p.uuid === (region as any).providerUuid)?.code
-                    )
-                  : undefined
+multiProvider ? regionMapProvider(region, providers) : undefined
               }
               tooltip={<>{region.name}</>}
             />
@@ -73,23 +64,7 @@ export function NodesAvailabilityMapSection({
         }) as any
       }
       {regions?.length > 0 && multiProvider ? (
-        <MapLegend
-          mapLegendItems={providers.map((provider) => {
-            const mapProvider = toMapProvider(provider.code);
-            const cloudLabel =
-              BASE_CLOUD_OPTIONS.find((option) => option.value === provider.code)?.label ??
-              provider.code?.toUpperCase() ??
-              '';
-            return (
-              <MapLegendItem
-                key={provider.uuid}
-                icon={<MapPin provider={mapProvider} type={MarkerType.REGION_SELECTED} />}
-                provider={mapProvider}
-                label={t('providerRegionLegend', { provider: cloudLabel })}
-              />
-            );
-          })}
-        />
+        <ProviderMapLegend providers={providers} />
       ) : regions?.length > 0 ? (
         <MapLegend
           mapLegendItems={[

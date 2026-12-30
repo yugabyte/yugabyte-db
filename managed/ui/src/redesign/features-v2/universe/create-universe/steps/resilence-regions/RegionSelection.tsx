@@ -17,7 +17,6 @@ import {
   YBMaps,
   MapLegend,
   MapLegendItem,
-  MapPin,
   useGetMapIcons,
   YBInputField,
   YBLabel,
@@ -55,7 +54,8 @@ import {
   stampRegionProviderUuid
 } from '../../helpers/placementsByProvider';
 import { BASE_CLOUD_OPTIONS } from '../../helpers/generalSettingsDefaults';
-import { toMapProvider } from '../../helpers/mapProvider';
+import { regionMapProvider } from '../../helpers/mapProvider';
+import { ProviderMapLegend } from '../../helpers/ProviderMapLegend';
 
 const { Box, MenuItem, styled, Typography } = mui;
 
@@ -408,11 +408,7 @@ export const RegionSelection = ({ showErrorsAfterSubmit = true }: RegionSelectio
                     position={[region.latitude, region.longitude]}
                     type={MarkerType.REGION_SELECTED}
                     provider={
-                      multiPlacement
-                        ? toMapProvider(
-                            providers.find((p) => p.uuid === region.providerUuid)?.code
-                          )
-                        : undefined
+multiPlacement ? regionMapProvider(region, providers) : undefined
                     }
                     tooltip={<>{region.name}</>}
                   />
@@ -438,27 +434,7 @@ export const RegionSelection = ({ showErrorsAfterSubmit = true }: RegionSelectio
                 ))}
             </>
             {multiPlacement ? (
-              <MapLegend
-                mapLegendItems={providers.map((provider) => {
-                  const cloudLabel =
-                    cloudOptionForCode(provider.code)?.label ??
-                    provider.code?.toUpperCase?.() ??
-                    provider.uuid;
-                  return (
-                    <MapLegendItem
-                      key={provider.uuid}
-                      icon={
-                        <MapPin
-                          provider={toMapProvider(provider.code)}
-                          type={MarkerType.REGION_SELECTED}
-                        />
-                      }
-                      provider={toMapProvider(provider.code)}
-                      label={t('providerRegionLegend', { provider: cloudLabel })}
-                    />
-                  );
-                })}
-              />
+              <ProviderMapLegend providers={providers} />
             ) : regions?.length > 0 ? (
               <MapLegend
                 mapLegendItems={[<MapLegendItem icon={<>{icon.normal}</>} label={'Region'} />]}

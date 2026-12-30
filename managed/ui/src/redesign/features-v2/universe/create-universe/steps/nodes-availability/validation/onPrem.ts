@@ -78,21 +78,25 @@ export function findFirstOnPremNodeViolation(
     zone_index: c.index
   });
 
+  const leftoverMasters = masterCount - guaranteedPerAz * azCount;
+  // With a single AZ the leftover masters can only land there, so they are part of its need.
+  const singleAzExtra = azCount === 1 && checked.length === 1 ? Math.max(leftoverMasters, 0) : 0;
+
   for (const c of checked) {
-    const needed = c.zone.nodeCount + guaranteedPerAz;
+    const needed = c.zone.nodeCount + guaranteedPerAz + singleAzExtra;
     if (needed > c.free) return violation(c, needed);
   }
 
-  const leftoverMasters = masterCount - guaranteedPerAz * azCount;
   if (leftoverMasters > 0 && checked.length === azCount) {
     const slack = checked.map((c) => c.free - c.zone.nodeCount - guaranteedPerAz);
-    if (slack.reduce((a, b) => a + b, 0) < leftoverMasters) {
-      // Report the AZ with the least room, as needing one more node than it has.
+    const totalSlack = slack.reduce((a, b) => a + b, 0);
+    if (totalSlack < leftoverMasters) {
+      // Report the AZ with the least room, as needing the whole shortfall on top of what it has.
       const tightest = checked.reduce((m, c, i) => (slack[i] < slack[m.i] ? { c, i } : m), {
         c: checked[0],
         i: 0
       }).c;
-      return violation(tightest, tightest.free + 1);
+      return violation(tightest, tightest.free + (leftoverMasters - totalSlack));
     }
   }
   return null;

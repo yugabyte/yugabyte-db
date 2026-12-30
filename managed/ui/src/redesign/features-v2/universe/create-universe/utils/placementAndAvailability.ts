@@ -14,7 +14,7 @@ import {
   RESILIENCE_FORM_MODE,
   RESILIENCE_TYPE
 } from '../fields/FieldNames';
-import { getFaultToleranceNeeded, getEffectiveReplicationFactorForResilience } from './resilienceReplication';
+import { getFaultToleranceNeeded, getEffectiveReplicationFactorForResilience, getDedicatedMasterCount } from './resilienceReplication';
 import { PlacementRegion } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { AZ_NOT_PREFERRED } from '../helpers/constants';
 import { getEffectiveAvailabilityZones, parseScopedRegionKey } from '../helpers/nodesByProvider';
@@ -68,10 +68,7 @@ export const getDedicatedTserverMasterCounts = (
     resilienceAndRegionsSettings.resilienceType === ResilienceType.SINGLE_NODE
       ? 1
       : getNodeCount(availabilityZones);
-  const master = getEffectiveReplicationFactorForResilience(
-    resilienceAndRegionsSettings,
-    nodesAvailabilitySettings
-  );
+  const master = getDedicatedMasterCount(resilienceAndRegionsSettings, nodesAvailabilitySettings);
 
   return { tserver, master, total: tserver + master };
 };

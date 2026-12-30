@@ -175,7 +175,12 @@ export function partitionProviderScopedZones(
   regions: Region[],
   providers: ProviderType[]
 ): AvailabilityZonesByProvider {
-  const next = unflattenAvailabilityZonesByProvider(scopedZones, providers);
+  const unflattened = unflattenAvailabilityZonesByProvider(scopedZones, providers);
+  // Drop zones of providers outside the selection.
+  const next: AvailabilityZonesByProvider = {};
+  for (const provider of providers) {
+    if (provider?.uuid) next[provider.uuid] = unflattened[provider.uuid] ?? {};
+  }
   for (const region of regions) {
     if (!region.providerUuid || !next[region.providerUuid]) continue;
     next[region.providerUuid][region.code] ??= [];

@@ -14,7 +14,7 @@ import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { useForm, type UseFormReturn } from 'react-hook-form';
 import { yupResolver } from '@hookform/resolvers/yup';
-import { getEffectiveReplicationFactorForResilience } from '../../utils/resilienceReplication';
+import { getDedicatedMasterCount } from '../../utils/resilienceReplication';
 import { useQueries } from 'react-query';
 import { MarkerType, useGetMapIcons } from '@yugabyte-ui-library/core';
 import {
@@ -440,13 +440,10 @@ export function useNodesAvailabilityStep(
     isOnPrem && isOnPremNodesLoaded && !isOnPremNodesError
       ? findFirstOnPremNodeViolation(effectiveAvailabilityZones ?? {}, freeNodesByAzUuid, {
           onPremProviderUuids: onPremContext.onPremProviderUuids,
-          // Same master count as the schema (ValidationSchema.ts), or the banner drifts from the error.
-          masterCount:
-            watchedUseDedicatedNodes && resilienceForPlacement
-              ? getEffectiveReplicationFactorForResilience(resilienceForPlacement, {
-                  [REPLICATION_FACTOR]: watchedReplicationFactor
-                })
-              : 0
+          masterCount: getDedicatedMasterCount(resilienceForPlacement, {
+            useDedicatedNodes: watchedUseDedicatedNodes,
+            [REPLICATION_FACTOR]: watchedReplicationFactor
+          })
         })
       : null;
   const lesserNodesTransValues = {
