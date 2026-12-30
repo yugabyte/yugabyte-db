@@ -99,7 +99,8 @@ Status GetChangesForCDCSDK(
     const TableId& colocated_table_id = "",
     CoarseTimePoint deadline = CoarseTimePoint::max(),
     std::optional<uint64> getchanges_resp_max_size_bytes = std::nullopt,
-    CDCThroughputMetrics* throughput_metrics = nullptr);
+    CDCThroughputMetrics* throughput_metrics = nullptr,
+    const GetChangesCdcTableOptionsPB* cdc_table_options = nullptr);
 
 Status GetChangesForXCluster(const XClusterGetChangesContext& context);
 }  // namespace cdc
