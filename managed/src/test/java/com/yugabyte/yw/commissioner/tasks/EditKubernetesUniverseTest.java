@@ -5834,13 +5834,18 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     partition.setReplicationFactor(c.userIntent.replicationFactor);
     partition.setPlacement(c.placementInfo);
     c.setPartitions(new ArrayList<>(List.of(partition)));
+    c.setGeoPartitioned(true);
   }
 
   @Test
   public void testPrimaryNewPartitionNextToReadReplicaKeepsCheckpoint()
       throws InterruptedException {
     setupReadReplicaScaleOut();
-    assertPrimaryChangeKeepsCheckpoint(EditKubernetesUniverseTest::addDefaultPartition);
+    List<TaskInfo> plan =
+        assertPrimaryChangeKeepsCheckpoint(EditKubernetesUniverseTest::addDefaultPartition);
+    int createTablespaces = onlyPosition(plan, TaskType.CreateTableSpaces);
+    assertTrue(createTablespaces > onlyPosition(plan, TaskType.MarkRollbackUnsafe));
+    assertTrue(createTablespaces < newReadReplicaPodsPosition(plan));
   }
 
   @Test
@@ -5855,5 +5860,9 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     addDefaultPartition(taskParams.getPrimaryCluster());
     List<TaskInfo> plan = plan(queueAndAbortEdit(taskParams));
     assertCheckpointAfterReadReplicaPods(plan);
+    // It creates the primary's tablespaces that are missing.
+    assertTrue(
+        onlyPosition(plan, TaskType.CreateTableSpaces)
+            > onlyPosition(plan, TaskType.MarkRollbackUnsafe));
   }
 }

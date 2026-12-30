@@ -107,6 +107,9 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
   private final OperatorStatusUpdater kubernetesStatus;
   private final YbcManager ybcManager;
 
+  /** Whether the primary's step left the rollback checkpoint to the read replica's step. */
+  private boolean primaryLeftCheckpoint = false;
+
   /** Task runtime info, inherited by a retry of this task. */
   public static class RuntimeInfo {
     /**
@@ -1057,9 +1060,10 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     }
 
     // The placement push and the namespaced services step cover every cluster, so they end the
-    // rollback-safe window for all of them. A primary this edit doesn't change leaves them and the
-    // checkpoint to the read replica's step, which runs next, always does them, and creates its new
-    // pods first.
+    // rollback-safe window for all of them. A primary this edit doesn't change leaves them, its
+    // tablespaces and the checkpoint to the read replica's step, which runs next and always does
+    // them. That step starts its new pods before the checkpoint, unless it resizes disks or fully
+    // moves pods, which need the checkpoint first.
     boolean leaveCheckpointToReadReplica =
         !isReadOnlyCluster
             && CollectionUtils.isNotEmpty(taskParams().getReadOnlyClusters())
@@ -1072,7 +1076,9 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
             && !instanceTypeChanged
             && !masterAddressesChanged
             && !changesCheckpointedSettings(curCluster, newCluster);
-    if (!leaveCheckpointToReadReplica) {
+    if (leaveCheckpointToReadReplica) {
+      primaryLeftCheckpoint = true;
+    } else {
       // Rollback checkpoint: the placement update on the master leader starts data migration /
       // blacklisting of existing tservers (mirrors the VM EditUniverse checkpoint before
       // createPlacementInfoTask). New-pod scale-up above stays in the safe window.
@@ -1100,13 +1106,14 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       createWaitForLoadBalanceTask().setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
     }
 
-    if (newCluster.isGeoPartitioned() && newCluster.userIntent.enableYSQL) {
-      // Currently we rely on user to modify partitions correctly after doing edit.
-      // So we don't check tablespace placement, only the existence.
-      createTablespacesTasks(newCluster.getPartitions(), true);
-    }
-
     if (!leaveCheckpointToReadReplica) {
+      Cluster partitionedCluster = primaryLeftCheckpoint ? primaryCluster : newCluster;
+      if (partitionedCluster.isGeoPartitioned() && partitionedCluster.userIntent.enableYSQL) {
+        // Currently we rely on user to modify partitions correctly after doing edit.
+        // So we don't check tablespace placement, only the existence.
+        createTablespacesTasks(partitionedCluster.getPartitions(), true);
+      }
+
       // Handle Namespaced services ownership change/delete
       addHandleKubernetesNamespacedServices(
               false /* readReplicaDelete */,
