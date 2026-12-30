@@ -399,14 +399,15 @@ class AbstractCloud(AbstractCommandParser):
             remote_shell.check_exec_command('chmod 400 {}/*'.format(certs_dir))
 
     def __verify_certs_hostname(self, node_crt_path, connect_options,
-                                require_san_match=False):
+                                require_san_match=False, cmd_prefix=""):
         host_port_user = get_host_port_user(connect_options)
         host = host_port_user["host"]
         remote_shell = RemoteShell(connect_options)
         logging.info("Verifying Subject for certs {}".format(node_crt_path))
 
         # Get readable text version of cert
-        cert_text = remote_shell.check_exec_command("cat {}".format(node_crt_path)).encode('utf-8')
+        cert_text = remote_shell.check_exec_command(
+            "{}cat {}".format(cmd_prefix, node_crt_path)).encode('utf-8')
         # Extract commonName and subjectAltName from the cert text output
         cert = x509.load_pem_x509_certificate(cert_text)
         # Extract commonName (CN) and Subject Alternative Name (SAN) from the certificate
@@ -448,7 +449,13 @@ class AbstractCloud(AbstractCommandParser):
         try:
             remote_shell = RemoteShell(connect_options)
             cmd = "openssl x509 -in {} -fingerprint -noout -sha256".format(root_crt_path)
-            out = remote_shell.check_exec_command(cmd)
+            out = remote_shell.run_command_raw(cmd)
+            if out.exited != 0:
+                # The root cert may be readable only by yugabyte, see verify_certs.
+                out = remote_shell.run_command_raw("sudo -n -u yugabyte " + cmd)
+            if out.exited != 0:
+                raise YBOpsRuntimeError(out.stderr)
+            out = out.stdout
             # Extract the fingerprint from the output
             match = re.search(r'Fingerprint=([A-F0-9:]+)', out)
             if not match:
@@ -471,30 +478,23 @@ class AbstractCloud(AbstractCommandParser):
                 "Path to root cert: {}, server cert: {} or key: {} is empty."
                 .format(root_crt_path, server_crt_path, server_key_path))
 
+        # The configure step copies the certs as yugabyte (ConfigureInstancesMethod.get_ssh_user),
+        # but this check connects as the provider's ssh user. The certs and the key only have to be
+        # readable by yugabyte, so if the ssh user can't read them all, read them as yugabyte.
+        paths = (root_crt_path, server_crt_path, server_key_path)
+        prefix = ""
+        if remote_shell.run_command_raw(
+                "test -r {}".format(" -a -r ".join(paths))).exited != 0:
+            prefix = "sudo -n -u yugabyte "
+
         # Verify that both cert and the key are present in FS and have read rights
-        root_file_verify = remote_shell.run_command_raw("test -r {}".format(root_crt_path))
-        if root_file_verify.exited == 1:
-            raise YBOpsRuntimeError(
-                "Root cert: {} is absent or is not readable.".format(root_crt_path))
-
-        cert_file_verify = remote_shell.run_command_raw("test -r {}".format(server_crt_path))
-        if cert_file_verify.exited == 1:
-            raise YBOpsRuntimeError(
-                "Server cert: {} is absent or is not readable.".format(server_crt_path))
-
-        # The key only has to be readable by the yugabyte user, so a key owned by yugabyte with
-        # mode 600 is not readable by a different ssh user. In that case read the key as yugabyte.
-        key_cmd_prefix = ""
-        key_file_verify = remote_shell.run_command_raw("test -r {}".format(server_key_path))
-        if key_file_verify.exited != 0:
-            as_yugabyte = "sudo -n -u yugabyte "
-            key_file_verify = remote_shell.run_command_raw(
-                "{}test -r {}".format(as_yugabyte, server_key_path))
-            if key_file_verify.exited == 0:
-                key_cmd_prefix = as_yugabyte
-        if key_file_verify.exited != 0:
-            raise YBOpsRuntimeError(
-                "Key file: {} is absent or is not readable.".format(server_key_path))
+        for name, path in (("Root cert", root_crt_path), ("Server cert", server_crt_path),
+                           ("Key file", server_key_path)):
+            file_verify = remote_shell.run_command_raw("{}test -r {}".format(prefix, path))
+            if file_verify.exited != 0:
+                raise YBOpsRuntimeError(
+                    "{}: {} is absent or is not readable. {}".format(
+                        name, path, file_verify.stderr).strip())
 
         # Verify OpenSSL is installed
         try:
@@ -505,9 +505,9 @@ class AbstractCloud(AbstractCommandParser):
 
         # Verify if root and node certs are valid
         cert_verify = remote_shell.run_command_raw(
-            ("openssl crl2pkcs7 -nocrl -certfile {} -certfile {} "
+            ("{}openssl crl2pkcs7 -nocrl -certfile {} -certfile {} "
                 "| openssl pkcs7 -print_certs -text -noout")
-            .format(root_crt_path, server_crt_path))
+            .format(prefix, root_crt_path, server_crt_path))
         if cert_verify.exited == 1:
             raise YBOpsRuntimeError(
                 "Provided certs ({}, {}) are not valid."
@@ -515,14 +515,15 @@ class AbstractCloud(AbstractCommandParser):
 
         # Verify if the server cert is not expired
         validity_verify = remote_shell.run_command_raw(
-            "openssl x509 -noout -checkend 86400 -in {}".format(server_crt_path))
+            "{}openssl x509 -noout -checkend 86400 -in {}".format(prefix, server_crt_path))
         if validity_verify.exited == 1:
             raise YBOpsRuntimeError(
                 "Node cert: {} is expired or will expire in one day.".format(server_crt_path))
 
         # Verify if node cert has valid signature and the certificate chain is valid
         signature_verify = remote_shell.run_command_raw(
-            "openssl verify -CAfile {} {} | egrep error".format(root_crt_path, server_crt_path))
+            "{}openssl verify -CAfile {} {} | egrep error".format(
+                prefix, root_crt_path, server_crt_path))
         if signature_verify.exited != 1:
             raise YBOpsRuntimeError(
                 "Node cert: {} is not signed by the provided root cert: {}.".format(server_crt_path,
@@ -531,7 +532,8 @@ class AbstractCloud(AbstractCommandParser):
             # Verify both certificates are RSA
             for crt_path, cert_name in [(root_crt_path, "Root"), (server_crt_path, "Server")]:
                 output = remote_shell.run_command_raw(
-                    f"openssl x509 -in {crt_path} -noout -text | grep -i 'Signature Algorithm'")
+                    f"{prefix}openssl x509 -in {crt_path} -noout -text "
+                    "| grep -i 'Signature Algorithm'")
                 if output.exited != 0:
                     raise YBOpsRuntimeError(
                         f"Failed to read {cert_name.lower()} certificate - {crt_path}.")
@@ -541,7 +543,7 @@ class AbstractCloud(AbstractCommandParser):
 
             # Verify server key is RSA and at least 2048 bits
             key_info = remote_shell.run_command_raw(
-                f"{key_cmd_prefix}openssl rsa -in {server_key_path} -noout -text")
+                f"{prefix}openssl rsa -in {server_key_path} -noout -text")
             if key_info.exited != 0:
                 raise YBOpsRuntimeError(f"Key file: {server_key_path} is not using RSA algorithm.")
 
@@ -552,15 +554,13 @@ class AbstractCloud(AbstractCommandParser):
                 raise YBOpsRuntimeError(
                     f"RSA key size in server cert at {server_key_path} is less than 2048 bits.")
 
-            # Verify key signs the certificate. This only compares the two moduli, so the digest
-            # is interchangeable - it is sha256 rather than md5 because a node in FIPS mode has no
-            # md5 in its OpenSSL and the command would fail outright.
+            # Verify key signs the certificate. This only compares the two moduli. They are
+            # compared as printed, without piping them into a digest, so that a failed openssl
+            # command is not hidden by the exit code of the command after the pipe.
             cert_result = remote_shell.run_command_raw(
-                "openssl x509 -noout -modulus -in {} | openssl sha256".format(
-                    server_crt_path))
+                "{}openssl x509 -noout -modulus -in {}".format(prefix, server_crt_path))
             key_result = remote_shell.run_command_raw(
-                "{}openssl rsa -noout -modulus -in {} | openssl sha256".format(
-                    key_cmd_prefix, server_key_path))
+                "{}openssl rsa -noout -modulus -in {}".format(prefix, server_key_path))
             # Checked before comparing: run_command_raw does not raise, and a failed command
             # leaves stdout empty on both sides, so an unchecked comparison would read as a match
             # and pass a cert/key pair nothing had actually verified.
@@ -574,7 +574,7 @@ class AbstractCloud(AbstractCommandParser):
 
         if verify_hostname:
             self.__verify_certs_hostname(server_crt_path, connect_options,
-                                         require_san_match)
+                                         require_san_match, prefix)
 
     def copy_server_certs(
             self,
