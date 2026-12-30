@@ -1241,6 +1241,7 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 		};
 
 		ash_config.metadata = &MyProc->yb_ash_metadata;
+		ash_config.is_conn_mgr_client = &yb_is_client_ysqlconnmgr;
 
 		IpAddressToBytes(&ash_config);
 		const YbcPgInitPostgresInfo default_init_info = {
@@ -1533,6 +1534,7 @@ typedef struct
 static YbDdlTransactionState ddl_transaction_state = {0};
 
 static void YBResetEnableSpecialDDLMode();
+static void YBClearDdlTransactionState();
 static void YBResetDdlState();
 
 void
@@ -1589,6 +1591,17 @@ YBCAbortTransaction()
 
 	if (ddl_transaction_state.use_regular_txn_block)
 		YBResetDdlState();
+	/*
+	 * An error after YBIncrementDdlNestingLevel outside YBTxnDdlProcessUtility,
+	 * including one in the DDL commit (at nesting level 0), leaves the state
+	 * set.  Its mem_context may already be freed, so do not use
+	 * YBResetDdlState.
+	 */
+	else if (ddl_transaction_state.mem_context)
+	{
+		YBClearDdlTransactionState();
+		YBResetEnableSpecialDDLMode();
+	}
 
 	/*
 	 * If a DDL operation during a DDL txn fails, the txn will be aborted before
@@ -2845,6 +2858,26 @@ YBResetDdlState()
 	HandleYBStatus(status);
 }
 
+/*
+ * A query layer retry does not abort the transaction, so it must drop the DDL
+ * state left by an error after YBIncrementDdlNestingLevel outside
+ * YBTxnDdlProcessUtility.  As in YBCAbortTransaction, mem_context may already
+ * be freed.  A failed commit RPC leaves only the pggate state.
+ */
+void
+YbClearDdlStateBeforeRetry()
+{
+	if (YBIsDdlTransactionBlockEnabled())
+		return;
+
+	if (ddl_transaction_state.mem_context)
+	{
+		YBClearDdlTransactionState();
+		YBResetEnableSpecialDDLMode();
+	}
+	HandleYBStatus(YBCPgClearSeparateDdlTxnMode());
+}
+
 bool
 YBIsDdlTransactionBlockEnabled()
 {
@@ -3645,6 +3678,38 @@ YbCopyCommittedPgTxnMessages(SharedInvalidationMessage *currentInvalMessages)
 	}
 }
 
+/*
+ * Whether connection manager authenticates against copies of the shared auth
+ * catalogs (pg_authid, ...) that only a catalog version increment refreshes:
+ * the catalog caches of the long-lived auth passthrough control backends, or
+ * the tserver response cache, whose entries are keyed by catalog version.
+ */
+static bool
+YbConnMgrAuthMayBeStale()
+{
+	return YbIsYsqlConnMgrEnabled() &&
+		(!*YBCGetGFlags()->ysql_conn_mgr_use_auth_backend ||
+		 YbCheckTserverResponseCacheForAuthGflags());
+}
+
+/*
+ * Gives every tserver two heartbeats to hear of the new catalog version.
+ *
+ * TODO(#33073): replace this sleep with an equivalent of
+ * WaitForYsqlBackendsCatalogVersions.
+ */
+static void
+YbSleepForCatalogVersionPropagation()
+{
+	int32_t		sleep = 1000 * 2 * YBGetHeartbeatIntervalMs();
+
+	elog(LOG_SERVER_ONLY,
+		 "connection manager: adding sleep of %d microseconds "
+		 "after global impact DDL commit",
+		 sleep);
+	pg_usleep(sleep);
+}
+
 void
 YBCommitTransactionContainingDDL()
 {
@@ -3861,10 +3926,10 @@ YBCommitTransactionContainingDDL()
 
 	ddl_txn_block_commit_in_progress = use_regular_txn_block;
 	YBClearDdlTransactionState();
+	yb_maybe_test_fail_ddl(true /* before_commit_rpc */ );
 
 	if (use_regular_txn_block)
 	{
-		yb_maybe_test_fail_ddl(true /* before_commit_rpc */ );
 		HandleYBStatus(YBCPgCommitPlainTransactionContainingDDL(MyDatabaseId, is_silent_altering));
 		ddl_txn_block_commit_in_progress = false;
 		/*
@@ -3935,56 +4000,42 @@ YBCommitTransactionContainingDDL()
 			YbGetCatalogCacheVersion() == prev_local_catalog_version + 1)
 			--function_cache_generation;
 
-		if (YbIsClientYsqlConnMgr() ||
-			(YbIsYsqlConnMgrEnabled() &&
-			 YbCheckTserverResponseCacheForAuthGflags()))
+		/*
+		 * These waits are for conn mgr only: #32063 left regular backends that
+		 * use the tserver response cache for auth without one.
+		 */
+		if (YbIsYsqlConnMgrEnabled())
 		{
-			/*
-			 * A conn mgr logical connection may run its next statement on a
-			 * different physical backend, so we want to make sure that the new
-			 * catalog version is available in local shared mem, so that the next
-			 * physical backend is aware of this DDL.
-			 *
-			 * If a ROLE DDL was run against a direct PG conn, we also want to try
-			 * and ensure that the conn mgr auth backends see it across all nodes.
-			 * That is why we also check for conn mgr being enabled, not just a conn
-			 * mgr client active.
-			 */
-			uint64_t	target_version = YbGetNewCatalogVersion();
-
-			bool		auth_may_be_stale =
-				!*YBCGetGFlags()->ysql_conn_mgr_use_auth_backend ||
-				YbCheckTserverResponseCacheForAuthGflags();
-
-			if (!(is_global_ddl && auth_may_be_stale) &&
-				target_version != YB_CATCACHE_VERSION_UNINITIALIZED)
-			{
-				YbWaitForSharedCatalogVersionToCatchup(target_version);
-			}
-			else
+			if (is_global_ddl && YbConnMgrAuthMayBeStale())
 			{
 				/*
-				 * For a ROLE DDL like DROP ROLE, regular YSQL
-				 * usually guarantees that a new physical backend will fail to connect
-				 * to this role. In conn mgr case, this may not be guaranteed in two
-				 * cases
-				 * 1. Auth passthrough, where auth is performed against a pool of
-				 * control backends
-				 * 2. Auth backend, but using the tserver response cache for auth
-				 * In these, cases, given we are using cached auth, maintaining this
-				 * guarantee requires that we ensure this catalog version is propagated
-				 * to all other nodes.
-				 *
-				 * TODO(#33073): Note: The sleep below is a hack that ideally needs to
-				 * be replaced with an equivalent of WaitForYsqlBackendsCatalogVersions check.
+				 * This wait is only done in auth passthrough mode, or in auth
+				 * backend mode with the tserver response cache for auth:
+				 * there conn mgr authenticates against cached copies of the
+				 * auth catalogs (see YbConnMgrAuthMayBeStale). A global DDL,
+				 * such as a role DDL, must then reach the other nodes before
+				 * it returns, whether or not it ran through conn mgr, or a
+				 * login there could still pass with a dropped role or an old
+				 * password.
 				 */
-				int32_t		sleep = 1000 * 2 * YBGetHeartbeatIntervalMs();
+				YbSleepForCatalogVersionPropagation();
+			}
+			else if (YbIsClientYsqlConnMgr() ||
+					 YbCheckTserverResponseCacheForAuthGflags())
+			{
+				/*
+				 * A conn mgr logical connection may run its next statement on
+				 * another physical backend, and conn mgr logins on this node
+				 * may read auth from the tserver response cache, which is
+				 * keyed by catalog version: this node's shared memory must
+				 * have the new version before the DDL returns.
+				 */
+				uint64_t	target_version = YbGetNewCatalogVersion();
 
-				elog(LOG_SERVER_ONLY,
-					 "connection manager: adding sleep of %d microseconds "
-					 "after global impact DDL commit",
-					 sleep);
-				pg_usleep(sleep);
+				if (target_version != YB_CATCACHE_VERSION_UNINITIALIZED)
+					YbWaitForSharedCatalogVersionToCatchup(target_version);
+				else
+					YbSleepForCatalogVersionPropagation();
 			}
 		}
 	}
@@ -4471,7 +4522,6 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 				{
 					is_version_increment = false;
 					is_altering_existing_data = true;
-					YBMarkTxnUsesTempRelAndSetTxnId();
 				}
 				else
 				{
@@ -4501,7 +4551,6 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 				{
 					is_version_increment = false;
 					is_altering_existing_data = true;
-					YBMarkTxnUsesTempRelAndSetTxnId();
 				}
 				else
 				{
@@ -4568,11 +4617,8 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 
 						if (!YbIsRangeVarTempRelation(rel))
 							is_version_increment = true;
-						else if (!marked_temp)
-						{
+						else
 							marked_temp = true;
-							YBMarkTxnUsesTempRelAndSetTxnId();
-						}
 						if (is_version_increment && marked_temp)
 							break;
 					}
@@ -4651,6 +4697,14 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 				 * is only used for authentication at connection setup time.
 				 * A new password does not affect existing connections that
 				 * were authenticated using the old password.
+				 *
+				 * Unless connection manager may authenticate against a cached
+				 * pg_authid row: the long-lived auth passthrough control
+				 * backends drop theirs only on a catalog version increment.
+				 * The other exempt auth DDLs need no such exception: CREATE
+				 * ROLE only adds rows, which a control backend reads afresh,
+				 * and the control backends look pg_database up afresh for
+				 * every login.
 				 */
 				AlterRoleStmt *stmt = castNode(AlterRoleStmt, parsetree);
 
@@ -4661,7 +4715,8 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 					if (strcmp(def->defname, "password") == 0)
 					{
 						is_breaking_change = false;
-						is_version_increment = should_increment_version_by_default;
+						is_version_increment = should_increment_version_by_default ||
+							YbConnMgrAuthMayBeStale();
 					}
 				}
 				break;
@@ -4681,7 +4736,6 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 				{
 					is_version_increment = false;
 					is_altering_existing_data = true;
-					YBMarkTxnUsesTempRelAndSetTxnId();
 					break;
 				}
 
@@ -4727,7 +4781,6 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 					is_breaking_change = false;
 					is_version_increment = false;
 					is_altering_existing_data = true;
-					YBMarkTxnUsesTempRelAndSetTxnId();
 				}
 				break;
 			}
@@ -4757,7 +4810,6 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 				{
 					is_version_increment = false;
 					is_altering_existing_data = true;
-					YBMarkTxnUsesTempRelAndSetTxnId();
 				}
 				is_breaking_change = false;
 				should_run_in_autonomous_transaction = !IsInTransactionBlock(is_top_level) &&
@@ -4849,12 +4901,6 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 					 * similar way.
 					 */
 					is_version_increment = false;
-					/*
-					 * REFRESH MATERIALIZED VIEW CONCURRENTLY uses temp tables
-					 * which generates a PostgreSQL XID. Mark the transaction
-					 * as such, so that it can be handled at commit time.
-					 */
-					YbSetTxnUsesTempRel();
 				}
 				else
 					/*
@@ -10908,9 +10954,7 @@ YbNewTruncateColocatedIgnoreNotFound(Relation rel, YbcPgTransactionSetting trans
  * 0 = disabled, 1 = ERROR, 2 = FATAL, 3 = PANIC, 4 = crash, 5 = conflict,
  * 6 = deadlock, all raised at the start of YBCommitTransactionContainingDDL.
  * 7 = conflict and 8 = deadlock are raised just before the commit RPC
- * (before_commit_rpc), standing in for an error from that RPC.  That point is
- * reached only when a transaction with DDL transaction state commits through a
- * regular transaction block (transactional DDL); until then they stay set.
+ * (before_commit_rpc), standing in for an error from that RPC.
  * Resets to 0 after triggering.
  */
 static void
@@ -11140,14 +11184,16 @@ YBHasSkippedIntentsWrite()
 /*
  * Whether the relation is new in this transaction:
  * 1. rd_createSubid: The logical table was created in this txn.
- * 2. rd_newRelfilelocatorSubid: The physical storage was swapped/created
- * in this txn (typical for ALTER TABLE / REINDEX).
+ * 2. rd_firstRelfilelocatorSubid: The physical storage was swapped/created
+ * in this txn (typical for ALTER TABLE / REINDEX). Do not use
+ * rd_newRelfilelocatorSubid: rolling back a later swap in a savepoint resets it
+ * even though the storage from the earlier swap is still in use.
  */
 static bool
 YbIsRelationNewInTxn(Relation rel)
 {
 	return rel->rd_createSubid != InvalidSubTransactionId ||
-		rel->rd_newRelfilelocatorSubid != InvalidSubTransactionId;
+		rel->rd_firstRelfilelocatorSubid != InvalidSubTransactionId;
 }
 
 static bool

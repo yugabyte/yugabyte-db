@@ -1,0 +1,18 @@
+title: ProviderValidationState
+description: |
+  ProviderValidationState
+
+  State of a provider validation: running, passed (every check passed) or failed (a check
+  failed, or the validation could not run). Part of ProviderValidationInfo.
+type: string
+readOnly: true
+enum:
+  - RUNNING
+  - PASSED
+  - FAILED
+x-enum-varnames:
+  - ProviderValidationStateRunning
+  - ProviderValidationStatePassed
+  - ProviderValidationStateFailed
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

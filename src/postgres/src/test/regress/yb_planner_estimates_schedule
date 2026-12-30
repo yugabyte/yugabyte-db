@@ -22,7 +22,7 @@ test: yb.orig.roundtrip_estimate_limit
 test: yb.orig.parallel_launch_estimate
 
 # Dependency for the BNL inner scan estimate, BNL cost parity, Append rescan
-# estimate and scan cost parity tests
+# estimate, scan cost consistency and scan cost parity tests
 test: yb.orig.bnl_cost_parity_setup
 
 test: yb.orig.bnl_inner_estimate
@@ -30,6 +30,7 @@ test: yb.orig.bnl_cost_parity
 test: yb.orig.bnl_cost_parity_partitioned
 test: yb.orig.bnl_cost_parity_join_inner
 test: yb.orig.append_rescan_estimate
+test: yb.orig.scan_cost_consistency
 test: yb.orig.scan_cost_parity
 
 # Dependency for the join skip-rows cost tests

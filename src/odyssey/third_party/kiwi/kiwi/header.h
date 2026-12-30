@@ -28,8 +28,8 @@ typedef enum {
 	KIWI_FE_SET_SESSION_PARAMETER = 's',
 	/* YB: send Parse to server, which always returns YbParseComplete */
 	YB_KIWI_FE_YB_PARSE = 'p',
-	/* Set custom GUC defaults from YSQL Connection Manager */
-	KIWI_FE_SET_GUC_DEFAULTS = 'G',
+	/* YB: Set GUC startup defaults ('D') or session state ('S') */
+	KIWI_FE_GUC_STATE = 'G',
 	/* RESET ALL including resetting GUC defaults to original values */
 	KIWI_FE_RESET_ALL_AND_RESET_GUC_DEFAULTS = 'g',
 	YB_KIWI_FE_YB_THROW_ERROR = 'x',
@@ -138,7 +138,7 @@ static inline bool yb_kiwi_fe_is_internal_type(int type)
 	case KIWI_FE_AUTH:
 	case KIWI_FE_SET_SESSION_PARAMETER:
 	case YB_KIWI_FE_YB_PARSE:
-	case KIWI_FE_SET_GUC_DEFAULTS:
+	case KIWI_FE_GUC_STATE:
 	case KIWI_FE_RESET_ALL_AND_RESET_GUC_DEFAULTS:
 	case YB_KIWI_FE_YB_THROW_ERROR:
 		return true;

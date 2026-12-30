@@ -1267,8 +1267,9 @@ TEST_F(PgBuiltinGlobalViewsTest, TestGvPgStatReplication) {
   ASSERT_OK(conn_->Execute("CREATE TABLE gv_repl_tbl (k INT PRIMARY KEY)"));
   ASSERT_OK(conn_->Execute("INSERT INTO gv_repl_tbl VALUES (1)"));
 
+  // The last slot is never streamed, so it has no active_pid. The view must tolerate that.
   std::vector<std::string> slot_names;
-  for (int i = 0; i < num_tservers; ++i) {
+  for (int i = 0; i <= num_tservers; ++i) {
     slot_names.push_back(Format("gv_repl_slot_$0", i));
     ASSERT_OK(conn_->FetchFormat(
         "SELECT * FROM pg_create_logical_replication_slot('$0', 'test_decoding')",
@@ -1299,17 +1300,6 @@ TEST_F(PgBuiltinGlobalViewsTest, TestGvPgStatReplication) {
     ASSERT_OK(proc->Start());
     recv_procs.push_back(std::move(proc));
   }
-
-  // pg_stat_replication reads every slot's active_pid, which is persisted only
-  // once a walsender attaches. Wait for all slots to go active first (via
-  // pg_replication_slots, which does not read active_pid) so the subsequent
-  // global-view query sees a fully populated active_pid for every slot.
-  ASSERT_OK(LoggedWaitFor([this, num_tservers]() -> Result<bool> {
-    auto active_slots = VERIFY_RESULT(conn_->FetchRow<int64_t>(
-        "SELECT count(*) FROM pg_replication_slots WHERE active"));
-    return active_slots == static_cast<int64_t>(num_tservers);
-  }, 30s * kTimeMultiplier,
-     "Waiting for all replication slots to become active"));
 
   ASSERT_OK(LoggedWaitFor([this]() -> Result<bool> {
     return VerifyTserverUuidsInView("pg_stat_replication").ok();

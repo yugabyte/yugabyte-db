@@ -310,6 +310,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           TaskType.RollbackEditKubernetesUniverse,
           TaskType.RollbackAddNodeToUniverse,
           TaskType.RollbackResizeNode,
+          TaskType.RollbackGFlagsUpgrade,
           TaskType.RestartUniverse,
           TaskType.RebootNodeInUniverse,
           TaskType.VMImageUpgrade,
@@ -355,6 +356,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           TaskType.DestroyUniverse,
           TaskType.DestroyKubernetesUniverse,
           TaskType.ReinstallNodeAgent,
+          TaskType.UpgradeNodeAgent,
           TaskType.CreateSupportBundle,
           TaskType.CreateSupportBundleV2,
           TaskType.CreateBackupSchedule,
@@ -1772,9 +1774,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
             if (originalCallback != null) {
               originalCallback.accept(univ);
             }
-            UniverseDefinitionTaskParams target = getTargetUniverseDetails();
             // The freeze has already taken the placement lock if this task modifies placement.
-            if (target != null && !isPlacementLockHeldByOtherTask(univ.getUniverseDetails())) {
+            // This check goes first: a getTargetUniverseDetails that loads the universe resets
+            // univ's details to the stored ones, which still have the lock of the failed task that
+            // this one reruns.
+            if (isPlacementLockHeldByOtherTask(univ.getUniverseDetails())) {
+              return;
+            }
+            UniverseDefinitionTaskParams target = getTargetUniverseDetails();
+            if (target != null) {
               captureStateTransitionDelta(univ, beforeDetails, target);
             }
           };
@@ -1973,6 +1981,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     }
     createMarkRollbackUnsafeTask().setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
     markRollbackUnsafeAdded = true;
+  }
+
+  /**
+   * Whether the subtasks queued from here on run past the rollback checkpoint: this build already
+   * queued it, or an earlier attempt of this task crossed it.
+   */
+  protected boolean isPastRollbackCheckpoint(Universe universe) {
+    StateTransitionDetails details = universe.getStateTransitionDetails();
+    return markRollbackUnsafeAdded || (details != null && !details.isRollbackSafe());
   }
 
   protected SubTaskGroup createRestoreUniverseDetailsFromDeltaTask(
@@ -3897,13 +3914,17 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     getRunnableTask().addSubTaskGroup(subTaskGroup);
   }
 
-  /** Unregisters the universe from its Perf Advisor collector. */
-  protected void createPaUnregistrationTasks(UUID universeUuid) {
+  /**
+   * Unregisters the universe from its Perf Advisor collector, or with {@code
+   * keepForAdvancedMetrics} switches its collection OFF where PA metrics are on.
+   */
+  protected void createPaUnregistrationTasks(UUID universeUuid, boolean keepForAdvancedMetrics) {
     SubTaskGroup subTaskGroup =
         createSubTaskGroup("UnregisterUniverseFromPaCollector", SubTaskGroupType.ConfigureUniverse);
     UnregisterUniverseFromPaCollector.Params subtaskParams =
         new UnregisterUniverseFromPaCollector.Params();
     subtaskParams.setUniverseUUID(universeUuid);
+    subtaskParams.keepForAdvancedMetrics = keepForAdvancedMetrics;
     UnregisterUniverseFromPaCollector task = createTask(UnregisterUniverseFromPaCollector.class);
     task.initialize(subtaskParams);
     task.setUserTaskUUID(getUserTaskUUID());
@@ -6649,7 +6670,8 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   }
 
   /**
-   * Creates a task list to wait for a minimum number of tservers to heartbeat to the master leader.
+   * Creates a task list to wait until every tserver of the universe has registered with the master
+   * leader (see WaitForTServerHeartBeats).
    */
   public SubTaskGroup createWaitForTServerHeartBeatsTask() {
     SubTaskGroup subTaskGroup = createSubTaskGroup("WaitForTServerHeartBeats");
@@ -6663,10 +6685,19 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   }
 
   public SubTaskGroup createMasterLeaderStepdownTask() {
+    return createMasterLeaderStepdownTask(null);
+  }
+
+  /**
+   * Steps the master leader down. With a node name, it does so only if the master on that node is
+   * the leader when the subtask runs.
+   */
+  public SubTaskGroup createMasterLeaderStepdownTask(@Nullable String nodeName) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("MasterLeaderStepdown");
     MasterLeaderStepdown task = createTask(MasterLeaderStepdown.class);
     MasterLeaderStepdown.Params params = new MasterLeaderStepdown.Params();
     params.setUniverseUUID(taskParams().getUniverseUUID());
+    params.nodeName = nodeName;
     task.initialize(params);
     subTaskGroup.addSubTask(task);
     getRunnableTask().addSubTaskGroup(subTaskGroup);
@@ -8840,6 +8871,26 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
    * nodes, such as a removed and released one, are not stopped and may have no instance. Only
    * existence is checked: a stopped VM must still pause.
    */
+  /**
+   * Elsewhere pause stops the DB and then fails. Local covers imported universes, where pause only
+   * stops processes.
+   */
+  public static void checkCloudSupportsPause(Universe universe) {
+    for (Cluster cluster : universe.getUniverseDetails().clusters) {
+      cluster.userIntent.getAllCloudTypes().stream()
+          .filter(cloud -> !cloud.isPublicCloud() && cloud != CloudType.local)
+          .findFirst()
+          .ifPresent(
+              cloud -> {
+                throw new PlatformServiceException(
+                    BAD_REQUEST,
+                    String.format(
+                        "Cannot pause universe %s: pause is not supported for %s providers.",
+                        universe.getName(), cloud));
+              });
+    }
+  }
+
   protected void checkNodeInstancesExistForPause(Universe universe) {
     if (universe.getUniverseDetails().isImportedUniverse()) {
       return;

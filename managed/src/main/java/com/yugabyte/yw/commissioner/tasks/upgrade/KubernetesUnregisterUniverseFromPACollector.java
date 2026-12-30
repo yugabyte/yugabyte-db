@@ -52,7 +52,7 @@ public class KubernetesUnregisterUniverseFromPACollector extends KubernetesUpgra
     runUpgrade(
         () -> {
           Universe universe = getUniverse();
-          createPaUnregistrationTasks(taskParams().getUniverseUUID());
+          createPaUnregistrationTasks(taskParams().getUniverseUUID(), true);
           createUpgradeTask(
               universe,
               universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion,

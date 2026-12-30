@@ -554,7 +554,7 @@ public class PerfAdvisorClient {
         .setCustomerId(spec.getCustomerUuid())
         .setActiveTableMetricsEnabled(Boolean.TRUE.equals(spec.getActiveTableMetricsEnabled()));
     if (spec.getCollectionMode() != null) {
-      metadata.setCollectionMode(CollectionMode.valueOf(spec.getCollectionMode().getValue()));
+      metadata.setCollectionMode(toCollectionMode(metadata.getId(), spec.getCollectionMode()));
     }
     UniverseMetricsExportSpec export = spec.getMetricsExport();
     if (export != null) {
@@ -564,6 +564,18 @@ public class PerfAdvisorClient {
           .setExportConfigIds(export.getExportConfigIds());
     }
     return metadata;
+  }
+
+  // A mode added to Perf Advisor after this YBA is read as unset, so that one such universe
+  // doesn't fail the whole list.
+  private static CollectionMode toCollectionMode(
+      UUID universeUuid, UniverseSpec.CollectionModeEnum mode) {
+    try {
+      return CollectionMode.valueOf(mode.getValue());
+    } catch (IllegalArgumentException e) {
+      log.warn("Universe {} has collection mode {} unknown to YBA", universeUuid, mode);
+      return null;
+    }
   }
 
   private static ExportConfigSpec toSpec(ExportConfig config) {
@@ -766,7 +778,8 @@ public class PerfAdvisorClient {
     LOCAL,
     ONLINE,
     EXTERNAL,
-    NONE
+    NONE,
+    OFF
   }
 
   /** An external Perf Advisor that an ONLINE universe's collected data is sent to. */

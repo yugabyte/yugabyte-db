@@ -15,7 +15,11 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.operator.utils.KubernetesEnvironmentVariables;
+import com.yugabyte.yw.forms.paging.PaUniversePagedApiQuery;
+import com.yugabyte.yw.forms.paging.PaUniversePagedApiResponse;
 import com.yugabyte.yw.metrics.MetricQueryResponse;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.PACollector;
@@ -255,6 +259,86 @@ public class PerfAdvisorServiceTest extends FakeDBApplication {
   @Test
   public void testSyncActiveTableMetricsIgnoresUnregisteredUniverses() {
     perfAdvisorService.syncActiveTableMetrics(ModelFactory.createUniverse());
+  }
+
+  @Test
+  public void testPagedListHidesOffRegistrations() throws Exception {
+    // OFF universes are registered by YBA for PA metrics; the list is of the opted-in ones.
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      Universe off = registeredUniverse(server);
+      Universe basic =
+          ModelFactory.createUniverse("basic", Customer.get(defaultCustomerUuid).getId());
+      PACollector collector =
+          perfAdvisorService.get(
+              defaultCustomerUuid, off.getUniverseDetails().getPaCollectorUuid());
+      server.enqueue(
+          new MockResponse()
+              .setHeader("Content-Type", "application/json")
+              .setBody(
+                  "{\"entities\": ["
+                      + universeJson(off, "OFF")
+                      + ", "
+                      + universeJson(basic, "LOCAL")
+                      + "], \"has_next\": false}"));
+
+      PaUniversePagedApiResponse response =
+          perfAdvisorService.pagedListRegisteredUniverses(collector, new PaUniversePagedApiQuery());
+
+      assertThat(response.getTotalCount(), equalTo(1));
+      assertThat(response.getEntities(), hasSize(1));
+      assertThat(response.getEntities().get(0).getUniverseUuid(), equalTo(basic.getUniverseUUID()));
+      assertThat(response.getEntities().get(0).getMode(), equalTo(PaRegistrationMode.BASIC));
+    }
+  }
+
+  @Test
+  public void testPutUniverseInOffLeavesTheDbQueryApiOff() throws Exception {
+    // Collection is what needs the DB query API; OFF only keeps universe details for PA metrics.
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      Universe universe = registeredUniverse(server);
+      PACollector collector =
+          perfAdvisorService.get(
+              defaultCustomerUuid, universe.getUniverseDetails().getPaCollectorUuid());
+      server.enqueue(
+          new MockResponse()
+              .setHeader("Content-Type", "application/json")
+              .setBody(universeJson(universe, "OFF")));
+
+      perfAdvisorService.putUniverse(collector, universe, PaRegistrationMode.OFF, null);
+
+      server.takeRequest(); // registering the collector
+      RecordedRequest put = server.takeRequest();
+      assertThat(put.getMethod(), equalTo("PUT"));
+      assertThat(
+          Json.parse(put.getBody().readUtf8()).get("collection_mode").asText(), equalTo("OFF"));
+      assertThat(
+          app.injector()
+              .instanceOf(SettableRuntimeConfigFactory.class)
+              .forUniverse(universe)
+              .getBoolean(UniverseConfKeys.enableDbQueryApi.getKey()),
+          equalTo(false));
+    }
+  }
+
+  @Test
+  public void testOffNeedsNoPerfAdvisorMemory() {
+    // So switching a universe from OFF to a collecting mode is checked for its full budget.
+    assertThat(
+        PerfAdvisorService.toMemoryMode(PaRegistrationMode.OFF),
+        equalTo(PerfAdvisorService.PaMemoryMode.NONE));
+  }
+
+  /** The universe as the collector's v2 API returns it, registered in the given mode. */
+  private String universeJson(Universe universe, String collectionMode) {
+    ObjectNode universeJson = Json.newObject();
+    universeJson.putObject("info").put("universe_uuid", universe.getUniverseUUID().toString());
+    universeJson
+        .putObject("spec")
+        .put("customer_uuid", defaultCustomerUuid.toString())
+        .put("collection_mode", collectionMode);
+    return Json.stringify(universeJson);
   }
 
   /** A universe registered with a collector served by {@code server}. */
