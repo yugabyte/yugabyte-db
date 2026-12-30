@@ -277,6 +277,18 @@ describe('Platform Log Bundles', () => {
     expect(screen.queryByText(READY)).not.toBeInTheDocument();
   });
 
+  it("doesn't list redaction, which platform logs don't get", async () => {
+    api.pageListYbaSupportBundles.mockResolvedValue({
+      entities: [createSupportBundleMock('bundle-1', SupportBundleStatus.Success)],
+      total_count: 1
+    });
+    renderApp();
+    act(openPlatformLogBundles);
+
+    expect(await screen.findByTestId('SupportBundleRow-bundle-1')).toBeInTheDocument();
+    expect(screen.queryByText('Redaction')).not.toBeInTheDocument();
+  });
+
   it('closes the list when the user goes to another page', async () => {
     renderApp();
     act(openPlatformLogBundles);

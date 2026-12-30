@@ -10,10 +10,9 @@ import {
 import IdeaIcon from '@app/redesign/assets/approved/idea.svg';
 import InfoIcon from '@app/redesign/assets/approved/info.svg';
 
-import { useSupportBundleList } from '../hooks/useSupportBundles';
+import { SUPPORT_BUNDLE_LIST_PAGE_SIZE, useSupportBundleList } from '../hooks/useSupportBundles';
 import { isSupportBundleRunning } from '../model/bundleDisplay';
 import { getSupportBundleAccess } from '../supportBundleAccess';
-import { SUPPORT_BUNDLE_PAGE_SIZE } from '../supportBundleApi';
 import { DeleteSupportBundleModal } from './DeleteSupportBundleModal';
 import { SupportBundlesEmptyState } from './SupportBundlesEmptyState';
 import { SupportBundlesTable } from './SupportBundlesTable';
@@ -51,7 +50,7 @@ export const SupportBundlesModal = ({
 
   const bundles = listQuery.data?.entities ?? [];
   const totalCount = listQuery.data?.total_count ?? 0;
-  const pageCount = Math.ceil(totalCount / SUPPORT_BUNDLE_PAGE_SIZE);
+  const pageCount = Math.ceil(totalCount / SUPPORT_BUNDLE_LIST_PAGE_SIZE);
   // Deletes and expiry shrink the list under the user, possibly past the page they were on.
   const lastPage = Math.max(0, pageCount - 1);
   useEffect(() => {

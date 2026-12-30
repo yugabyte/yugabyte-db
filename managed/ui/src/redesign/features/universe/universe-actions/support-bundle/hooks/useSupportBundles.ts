@@ -18,10 +18,12 @@ import {
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 
 import { isSupportBundleRunning } from '../model/bundleDisplay';
-import { SUPPORT_BUNDLE_PAGE_SIZE } from '../supportBundleApi';
 
 export const RUNNING_BUNDLE_POLL_INTERVAL_MS = 10_000;
 const ESTIMATE_DEBOUNCE_MS = 500;
+
+/** Smaller than the legacy list's page, to keep the modal short. */
+export const SUPPORT_BUNDLE_LIST_PAGE_SIZE = 10;
 
 /** The hooks below take a null universe for YBA platform log bundles, which belong to no universe. */
 const getScopeKey = (universeUuid: string | null) => universeUuid ?? 'yba';
@@ -39,8 +41,8 @@ export const useSupportBundleList = (
     [...supportBundleQueryKey.list(getScopeKey(universeUuid), true, page), direction],
     () => {
       const query = {
-        limit: SUPPORT_BUNDLE_PAGE_SIZE,
-        offset: page * SUPPORT_BUNDLE_PAGE_SIZE,
+        limit: SUPPORT_BUNDLE_LIST_PAGE_SIZE,
+        offset: page * SUPPORT_BUNDLE_LIST_PAGE_SIZE,
         direction
       };
       return universeUuid

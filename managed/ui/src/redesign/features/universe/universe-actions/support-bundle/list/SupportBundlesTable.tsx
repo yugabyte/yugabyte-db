@@ -88,6 +88,25 @@ export const SupportBundlesTable = ({
     { id: NAME_COLUMN_ID, desc: direction === PaginationSpecDirection.DESC }
   ];
 
+  const redactionColumn = {
+    id: 'redaction',
+    size: 110,
+    header: t('column.redaction'),
+    enableSorting: false,
+    Header: () => (
+      <Box display="flex" alignItems="center" gap={0.5}>
+        {t('column.redaction')}
+        <YBTooltip title={t('redactionTooltip')}>
+          <Box display="flex" color="grey.500">
+            <InfoIcon width={14} height={14} />
+          </Box>
+        </YBTooltip>
+      </Box>
+    ),
+    // Bundles don't report their redaction outcome yet.
+    Cell: () => '-'
+  };
+
   const columns = [
     {
       id: NAME_COLUMN_ID,
@@ -100,24 +119,8 @@ export const SupportBundlesTable = ({
         </span>
       )
     },
-    {
-      id: 'redaction',
-      size: 110,
-      header: t('column.redaction'),
-      enableSorting: false,
-      Header: () => (
-        <Box display="flex" alignItems="center" gap={0.5}>
-          {t('column.redaction')}
-          <YBTooltip title={t('redactionTooltip')}>
-            <Box display="flex" color="grey.500">
-              <InfoIcon width={14} height={14} />
-            </Box>
-          </YBTooltip>
-        </Box>
-      ),
-      // Bundles don't report their redaction outcome yet.
-      Cell: () => '-'
-    },
+    // Platform bundles hold only YBA's application logs, which are collected without redaction.
+    ...(universeUuid ? [redactionColumn] : []),
     {
       id: 'size',
       size: 80,
