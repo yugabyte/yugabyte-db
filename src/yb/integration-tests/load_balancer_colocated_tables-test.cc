@@ -50,8 +50,9 @@ namespace integration_tests {
 
 const auto kDefaultTimeout = 30000ms;
 // Each test table and the LISTEN/NOTIFY notifications table has one tablet. kNumTables + 1 must be
-// divisible by three: otherwise a globally balanced zone can still have a tserver with no test
-// tablet.
+// a multiple of three, so that a balanced zone has an equal number of these tablets on each
+// tserver. kNumTables must be at least 3, so that each tserver can have a test tablet.
+// With 5 test tables and the notifications table, the test tablets always end 2/2/1.
 constexpr int kNumTables = 5;
 constexpr int kMovesPerTable = 1;
 constexpr int kNumSystemTablets = 6;
