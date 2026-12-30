@@ -3591,6 +3591,10 @@ YbPredetermineNeedsRecheck(Scan *scan,
  *     - "index" if index (only) scan
  *     Easy way to tell between the two cases is whether index is NULL.
  *     Note: ybc_systable_beginscan can call for either case.
+ *   - The scan keeps pointers to "keys" and does not modify them.  The caller
+ *     must keep them valid until the scan ends.
+ *     TODO(#42097): ybcinrescan does not ensure this when called through
+ *     systable_beginscan_ordered, which frees its keys right after the rescan.
  * - If "xs_want_itup" is true, Postgres layer is expecting an IndexTuple.
  * - "rel_pushdown" defines expressions to push down to the targeted relation.
  *   - sequential scan: table.
