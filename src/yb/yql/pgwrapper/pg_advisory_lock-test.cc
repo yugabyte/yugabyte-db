@@ -248,6 +248,9 @@ TEST_F(PgAdvisoryLockTest, SessionTerminatedOnSessionTxnHeartbeatFailures) {
   auto conn1 = ASSERT_RESULT(Connect());
   auto conn2 = ASSERT_RESULT(Connect());
   ASSERT_OK(conn1.Execute("CREATE TABLE foo (k INT PRIMARY KEY)"));
+  // The backend symbolizes a FATAL's backtrace before reporting the error. In TSAN that can use up
+  // the heartbeat period between the session's termination and the txn timeout.
+  ASSERT_OK(conn1.Execute("SET yb_log_min_backtraces = 'panic'"));
   ASSERT_OK(conn1.Fetch("select pg_advisory_lock(10)"));
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_failing_pg_session_txn_heartbeats) = true;
