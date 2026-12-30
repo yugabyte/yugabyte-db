@@ -4405,6 +4405,225 @@ TEST_P(PgIndexBackfillPartialIndexTest, RowCountsChunkRetry) {
   ASSERT_NO_FATALS(CheckRowCounts("idx_concurrent", kNumRows, kMatchingRows));
 }
 
+// Backfills of a partial index that few rows match, where the scan of a tablet takes longer than
+// the time the master waits for a backfill request.  DocDB evaluates the predicate, so a request
+// has to make progress even if it finds no matching rows.
+class PgIndexBackfillSlowScanTest : public PgIndexBackfillTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgIndexBackfillTest::UpdateMiniClusterOptions(options);
+    options->extra_master_flags.push_back(
+        Format("--ysql_index_backfill_rpc_timeout_ms=$0", kBackfillRpcTimeoutMs));
+    options->extra_tserver_flags.push_back(
+        Format("--backfill_index_timeout_grace_margin_ms=$0", kBackfillRpcTimeoutMs * 2 / 3));
+    // Only slow down the scan of the base table.
+    options->extra_tserver_flags.push_back("--TEST_fetch_next_delay_column=padding");
+    AppendCsvFlagValue(
+        options->extra_tserver_flags, "ysql_pg_conf_csv",
+        "yb_enable_index_backfill_scan_optimization=true");
+  }
+
+  Status CreateTableWithRows(int num_rows) {
+    RETURN_NOT_OK(conn_->ExecuteFormat(
+        "CREATE TABLE $0 (id INT, val INT, padding TEXT, PRIMARY KEY (id ASC))", kTableName));
+    return conn_->ExecuteFormat(
+        "INSERT INTO $0 SELECT i, i, 'x' FROM generate_series(1, $1) AS i", kTableName, num_rows);
+  }
+
+  // The index only has the last row of the table.
+  Status CreateIndexOnLastRow(PGConn* conn, int num_rows) {
+    return conn->ExecuteFormat(
+        "CREATE INDEX $0 ON $1 (val) WHERE id = $2", kIndexName, kTableName, num_rows);
+  }
+
+  void CheckIndex(int num_rows) {
+    ASSERT_OK(cluster_->SetFlagOnTServers("TEST_fetch_next_delay_ms", "0"));
+    const auto query = Format("SELECT val FROM $0 WHERE id = $1", kTableName, num_rows);
+    ASSERT_OK(conn_->Execute("SET enable_seqscan = off"));
+    ASSERT_OK(conn_->FetchFormat("SELECT yb_index_check('$0'::regclass)", kIndexName));
+    ASSERT_EQ(ASSERT_RESULT(conn_->FetchRow<int32_t>(query)), num_rows);
+  }
+
+  static constexpr int kBackfillRpcTimeoutMs = 60000;
+};
+
+INSTANTIATE_TEST_CASE_P(, PgIndexBackfillSlowScanTest, ::testing::Bool());
+
+// The scan of the tablet takes 80s, more than the 60s the master waits for a request.
+TEST_P(PgIndexBackfillSlowScanTest, FewMatchingRows) {
+  constexpr int kNumRows = 800;
+  ASSERT_OK(CreateTableWithRows(kNumRows));
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_fetch_next_delay_ms", "100"));
+  ASSERT_OK(CreateIndexOnLastRow(conn_.get(), kNumRows));
+  ASSERT_GT(ASSERT_RESULT(TotalBackfillRpcCalls(cluster_.get())), 1);
+  ASSERT_NO_FATALS(CheckIndex(kNumRows));
+}
+
+// The scan ends pages and batches because of the time, in between matching rows.  No row may be
+// missing or be in the index twice because of that.
+TEST_P(PgIndexBackfillSlowScanTest, MatchingRowsInAllPages) {
+  constexpr int kNumRows = 700;
+  ASSERT_OK(CreateTableWithRows(kNumRows));
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_fetch_next_delay_ms", "100"));
+  ASSERT_OK(conn_->ExecuteFormat(
+      "CREATE INDEX $0 ON $1 (val) WHERE id % 7 = 0", kIndexName, kTableName));
+  ASSERT_GT(ASSERT_RESULT(TotalBackfillRpcCalls(cluster_.get())), 1);
+
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_fetch_next_delay_ms", "0"));
+  ASSERT_OK(conn_->FetchFormat("SELECT yb_index_check('$0'::regclass)", kIndexName));
+  ASSERT_OK(conn_->Execute("SET enable_seqscan = off"));
+  const auto query = Format("SELECT count(*) FROM $0 WHERE id % 7 = 0 AND val > 0", kTableName);
+  ASSERT_TRUE(ASSERT_RESULT(conn_->HasIndexScan(query)));
+  ASSERT_EQ(ASSERT_RESULT(conn_->FetchRow<PGUint64>(query)), kNumRows / 7);
+}
+
+// A request can start so late that little or no time is left for its reads, because it waited for
+// its turn.  It has to scan for a while anyway, so that the backfill makes progress.
+TEST_P(PgIndexBackfillSlowScanTest, LateRequest) {
+  constexpr int kNumRows = 300;
+  ASSERT_OK(CreateTableWithRows(kNumRows));
+  // Leave 8s, less than the minimum of 10s.  The backfill also has to connect to postgres in this
+  // time, which is slow in sanitizer builds.
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+      "backfill_index_timeout_grace_margin_ms", Format("$0", kBackfillRpcTimeoutMs - 8000)));
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_fetch_next_delay_ms", "100"));
+  ASSERT_OK(CreateIndexOnLastRow(conn_.get(), kNumRows));
+  // The scan of the tablet takes 30s, and a request scans for 10s.
+  ASSERT_GE(ASSERT_RESULT(TotalBackfillRpcCalls(cluster_.get())), 3);
+  ASSERT_NO_FATALS(CheckIndex(kNumRows));
+}
+
+// During an upgrade, the leader of the tablet can move between a node that knows the deadline of a
+// batch and an old one that does not, in the middle of a backfill.  An old node also has the
+// pushdown of the predicate off.  The build has to finish anyway.
+class PgIndexBackfillSlowScanUpgradeTest : public PgIndexBackfillSlowScanTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgIndexBackfillSlowScanTest::UpdateMiniClusterOptions(options);
+    // The leader has to stay where the test moves it.
+    options->extra_master_flags.push_back("--enable_load_balancing=false");
+    AppendCsvFlagValue(
+        options->extra_tserver_flags, "ysql_pg_conf_csv",
+        Format("yb_fetch_row_limit=$0", kRowsPerPage));
+  }
+
+  void TestLeaderMove(bool to_old_node) {
+    constexpr size_t kOldNode = 0;
+    constexpr size_t kNewNode = 1;
+    constexpr int kNumRows = 800;
+
+    // Turn one node into an old one.  All nodes run the same binary, so use a flag to make this one
+    // act like a version without the deadline.  It does not send the deadline with its own
+    // backfills, and ignores the one in a read that another node sends to it.  Its own backfills do
+    // not push down the predicate either.
+    conn_.reset();
+    auto* old_node = cluster_->tablet_server(kOldNode);
+    old_node->Shutdown();
+    old_node->AddExtraFlag("TEST_ignore_backfill_deadline", "true");
+    AppendCsvFlagValue(
+        *old_node->mutable_flags(), "ysql_pg_conf_csv",
+        "yb_enable_index_backfill_scan_optimization=false");
+    ASSERT_OK(old_node->Restart());
+    ASSERT_OK(cluster_->WaitForTabletServerCount(
+        cluster_->num_tablet_servers(), 60s * kTimeMultiplier));
+    conn_ = std::make_unique<PGConn>(ASSERT_RESULT(ConnectToTs(*cluster_->tablet_server(2))));
+
+    // Put the leader of the tablet on the node that it moves away from later.  The master sends the
+    // backfill request to the leader, so this node starts the backfill.
+    ASSERT_OK(CreateTableWithRows(kNumRows));
+    const auto tablet_id = ASSERT_RESULT(GetSingleTabletId(kTableName));
+    const auto from = to_old_node ? kNewNode : kOldNode;
+    const auto to = to_old_node ? kOldNode : kNewNode;
+    if (ASSERT_RESULT(cluster_->GetTabletLeaderIndex(tablet_id)) != from) {
+      ASSERT_OK(cluster_->MoveTabletLeader(tablet_id, from));
+    }
+    ASSERT_OK(cluster_->SetFlagOnTServers("TEST_fetch_next_delay_ms", "100"));
+
+    // Start the backfill.
+    LogWaiter from_waiter(cluster_->tablet_server(from), "Begin BackfillIndexesForYsql");
+    LogWaiter to_waiter(cluster_->tablet_server(to), "Begin BackfillIndexesForYsql");
+    LogWaiter timeout_waiter(cluster_->GetLeaderMaster(), "Backfill Index Table RPC failed");
+    thread_holder_.AddThreadFunctor([this, kNumRows] {
+      auto create_conn = ASSERT_RESULT(ConnectToTs(*cluster_->tablet_server(2)));
+      // The first kRowsPerPage rows match, so the first page ends after them, which takes 10s.
+      ASSERT_OK(create_conn.ExecuteFormat(
+          "CREATE INDEX $0 ON $1 (val) WHERE id <= $2 OR id = $3",
+          kIndexName, kTableName, kRowsPerPage, kNumRows));
+    });
+    ASSERT_OK(from_waiter.WaitFor(60s * kTimeMultiplier));
+
+    // Move the leader during the first page.  The page does not have enough rows to end the batch,
+    // so the backfill that runs on the first node then reads the second page from the other node.
+    SleepFor(1s);
+    ASSERT_OK(cluster_->MoveTabletLeader(tablet_id, to));
+    if (to_old_node) {
+      // The old node evaluates the predicate for the second page, but ignores the deadline.  It
+      // scans the remaining 70s, so the request times out at the master after 60s.
+      ASSERT_OK(timeout_waiter.WaitFor(120s * kTimeMultiplier));
+    }
+
+    // The master sends the next request to the new leader, which finishes the backfill.
+    ASSERT_OK(to_waiter.WaitFor(180s * kTimeMultiplier));
+    thread_holder_.JoinAll();
+    ASSERT_NO_FATALS(CheckIndex(kNumRows));
+  }
+
+  // Less than backfill_index_write_batch_size, and few enough for a page to fit into a request
+  // without the pushdown.
+  static constexpr int kRowsPerPage = 100;
+};
+
+INSTANTIATE_TEST_CASE_P(, PgIndexBackfillSlowScanUpgradeTest, ::testing::Bool());
+
+TEST_P(PgIndexBackfillSlowScanUpgradeTest, LeaderMovesToOldNode) {
+  TestLeaderMove(true /* to_old_node */);
+}
+
+TEST_P(PgIndexBackfillSlowScanUpgradeTest, LeaderMovesToNewNode) {
+  TestLeaderMove(false /* to_old_node */);
+}
+
+class PgIndexBackfillSlowScanRateLimitTest : public PgIndexBackfillSlowScanTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgIndexBackfillSlowScanTest::UpdateMiniClusterOptions(options);
+    options->extra_master_flags.push_back("--index_backfill_rpc_max_retries=1");
+    options->extra_tserver_flags.push_back(
+        Format("--backfill_index_rate_rows_per_sec=$0", kRateRowsPerSec));
+    AppendCsvFlagValue(
+        options->extra_tserver_flags, "ysql_pg_conf_csv", "yb_fetch_row_limit=100");
+  }
+
+  static constexpr int kRateRowsPerSec = 100;
+};
+
+INSTANTIATE_TEST_CASE_P(, PgIndexBackfillSlowScanRateLimitTest, ::testing::Bool());
+
+// The rate limit counts the scanned rows and sleeps between batches.  At this rate the tablet takes
+// 70s, more than the 60s the master waits for a request, so no batch may scan all of it.
+TEST_P(PgIndexBackfillSlowScanRateLimitTest, FewMatchingRows) {
+  constexpr int kNumRows = 70 * kRateRowsPerSec;
+  ASSERT_OK(CreateTableWithRows(kNumRows));
+  const auto start = CoarseMonoClock::Now();
+  ASSERT_OK(CreateIndexOnLastRow(conn_.get(), kNumRows));
+  ASSERT_GE(CoarseMonoClock::Now() - start, 1s * kNumRows / kRateRowsPerSec);
+  ASSERT_GT(ASSERT_RESULT(TotalBackfillRpcCalls(cluster_.get())), 1);
+  ASSERT_NO_FATALS(CheckIndex(kNumRows));
+}
+
+// A statement timeout that is set for the database is meant for its users.  It must not cancel the
+// backfill statements, which can take longer.
+TEST_P(PgIndexBackfillSlowScanTest, IgnoreDatabaseStatementTimeout) {
+  constexpr int kNumRows = 100;
+  ASSERT_OK(CreateTableWithRows(kNumRows));
+  // This only applies to new connections, so to the one of the backfill, but not to conn_.
+  ASSERT_OK(conn_->ExecuteFormat("ALTER DATABASE $0 SET statement_timeout = '5s'", kDatabaseName));
+  // The scan of the tablet takes 10s.
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_fetch_next_delay_ms", "100"));
+  ASSERT_OK(CreateIndexOnLastRow(conn_.get(), kNumRows));
+  ASSERT_NO_FATALS(CheckIndex(kNumRows));
+}
+
 class PgIndexBackfillReadPointHistoryTest : public PgIndexBackfillColumnProjectionTest {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {

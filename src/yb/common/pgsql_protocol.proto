@@ -493,6 +493,9 @@ message PgsqlBackfillSpecPB {
   //   - postgres <--page-- tserver: next_row_key = QUX; PgsqlPagingStatePB.next_row_key = QUX
   // - tserver <--batch-- postgres: next_row_key = QUX
   optional bytes next_row_key = 3;
+
+  // [batch] End the backfill batch when this absolute time is reached.
+  optional fixed64 deadline_ht = 4;
 }
 
 // Why a read is prefetching whole catalog tables. Every prefetch sends a wave of these to the

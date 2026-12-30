@@ -204,6 +204,9 @@ struct PgsqlReadOperationData {
   // Partition of the tablet serving the read. A column_lists page that ends between chunks names
   // this tablet as the next partition, so the follow-up resumes here even after a split.
   std::shared_ptr<const dockv::Partition> partition = nullptr;
+  // When to stop the scan and return the rows found so far.  Unlike with the deadline in
+  // read_operation_data, it is not an error to be late.
+  CoarseTimePoint scan_deadline = CoarseTimePoint::max();
 };
 
 class PgsqlReadOperation {

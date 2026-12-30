@@ -267,6 +267,10 @@ DEFINE_RUNTIME_bool(batch_tablet_metrics_update, true,
     "Batch update of rocksdb and tablet metrics to once per request rather than "
     "updating immediately.");
 
+DEFINE_test_flag(bool, ignore_backfill_deadline, false,
+    "Act like a tserver that does not know the deadline of an index backfill batch, to test "
+    "upgrades.");
+
 DEFINE_test_flag(int32, slowdown_backfill_by_ms, 0,
     "If set > 0, slows down the backfill process by this amount.");
 
@@ -2692,6 +2696,21 @@ Status Tablet::CreatePagingStateForRead(const QLReadRequestMsg& ql_read_request,
 //--------------------------------------------------------------------------------------------------
 // PGSQL Request Processing.
 //--------------------------------------------------------------------------------------------------
+namespace {
+
+// Returns when to end the backfill batch that the request belongs to, or an invalid time.
+HybridTime GetBackfillDeadline(const PgsqlReadRequestMsg& pgsql_read_request) {
+  if (!pgsql_read_request.is_for_backfill() ||
+      PREDICT_FALSE(FLAGS_TEST_ignore_backfill_deadline)) {
+    return HybridTime();
+  }
+  PgsqlBackfillSpecPB spec;
+  spec.ParseFromString(a2b_hex(pgsql_read_request.backfill_spec()));
+  return spec.has_deadline_ht() ? HybridTime(spec.deadline_ht()) : HybridTime();
+}
+
+}  // namespace
+
 Status Tablet::HandlePgsqlReadRequest(
     const docdb::ReadOperationData& read_operation_data,
     bool is_explicit_request_read_time,
@@ -2777,6 +2796,11 @@ Status Tablet::DoHandlePgsqlReadRequest(
       .table_has_vector_deletion = vector_indexes().has_vector_deletion(),
       .partition = scan_request.has_column_lists() ? metadata_->partition() : nullptr,
     };
+    const auto backfill_deadline = GetBackfillDeadline(pgsql_read_request);
+    if (backfill_deadline) {
+      data.scan_deadline =
+          CoarseMonoClock::Now() + backfill_deadline.PhysicalDiff(clock_->Now());
+    }
 
     status = ProcessPgsqlReadRequest(data, result);
   }
@@ -2901,6 +2925,7 @@ namespace {
 void SetBackfillSpecForYsqlBackfill(
     const PgsqlReadRequestMsg& pgsql_read_request,
     const size_t& row_count,
+    HybridTime now,
     PgsqlResponseMsg* response) {
   PgsqlBackfillSpecPB in_spec;
   in_spec.ParseFromString(a2b_hex(pgsql_read_request.backfill_spec()));
@@ -2908,9 +2933,13 @@ void SetBackfillSpecForYsqlBackfill(
   auto limit = in_spec.limit();
   PgsqlBackfillSpecPB out_spec;
   out_spec.set_limit(limit);
+  const auto deadline = GetBackfillDeadline(pgsql_read_request);
+  if (deadline) {
+    out_spec.set_deadline_ht(deadline.ToUint64());
+  }
   out_spec.set_count(in_spec.count() + static_cast<uint64_t>(row_count));
   response->set_is_backfill_batch_done(!response->has_paging_state());
-  if (out_spec.count() >= limit) {
+  if (out_spec.count() >= limit || (deadline && now >= deadline)) {
     // Hint postgres to stop scanning now. And set up the
     // next_row_key based on the paging state.
     if (response->has_paging_state()) {
@@ -2964,7 +2993,7 @@ Status Tablet::CreatePagingStateForRead(const PgsqlReadRequestMsg& pgsql_read_re
   if (pgsql_read_request.is_for_backfill()) {
     // BackfillSpec is used to implement "paging" across multiple BackfillIndex
     // rpcs from the master.
-    SetBackfillSpecForYsqlBackfill(pgsql_read_request, row_count, response);
+    SetBackfillSpecForYsqlBackfill(pgsql_read_request, row_count, clock_->Now(), response);
   }
   return Status::OK();
 }
@@ -3971,7 +4000,8 @@ Status Tablet::AlterWalRetentionSecs(ChangeMetadataOperation* operation) {
 
 namespace {
 
-string GenerateSerializedBackfillSpec(uint64_t batch_size, const string& next_row_to_backfill) {
+string GenerateSerializedBackfillSpec(
+    uint64_t batch_size, HybridTime deadline, const string& next_row_to_backfill) {
   PgsqlBackfillSpecPB backfill_spec;
   std::string serialized_backfill_spec;
   // Note that although we set the desired batch_size as the limit, postgres
@@ -3979,6 +4009,9 @@ string GenerateSerializedBackfillSpec(uint64_t batch_size, const string& next_ro
   // rows processed could be larger than the limit set here; unless it happens
   // to be a multiple of FLAGS_ysql_prefetch_limit
   backfill_spec.set_limit(batch_size);
+  if (deadline && PREDICT_TRUE(!FLAGS_TEST_ignore_backfill_deadline)) {
+    backfill_spec.set_deadline_ht(deadline.ToUint64());
+  }
   backfill_spec.set_next_row_key(next_row_to_backfill);
   backfill_spec.SerializeToString(&serialized_backfill_spec);
   VLOG(2) << "Generating backfill_spec { " << yb::ToString(backfill_spec)
@@ -4077,8 +4110,12 @@ Result<pgwrapper::PGConn> CreateBackfillPGConn(
                          pgwrapper::PGConnSettings::kDefaultUser, postgres_auth_key, deadline,
                          yb_internal_conn_kind)
                          .Connect();
-  return pgwrapper::SetDefaultTransactionIsolation(
-      std::move(conn_result), IsolationLevel::SNAPSHOT_ISOLATION);
+  auto conn = VERIFY_RESULT(pgwrapper::SetDefaultTransactionIsolation(
+      std::move(conn_result), IsolationLevel::SNAPSHOT_ISOLATION));
+  // A statement_timeout set for the cluster, the database or the role is not meant for a backfill.
+  // It would cancel the backfill statement and so fail the index build.
+  RETURN_NOT_OK(conn.Execute("SET statement_timeout = 0"));
+  return conn;
 }
 
 struct BackfillParams {
@@ -4171,17 +4208,19 @@ struct YsqlBackfillPage {
 
 // Runs YSQL backfill pages over one PG connection until the tablet is done, the deadline is near,
 // or max_rows rows are processed (0 means no row limit). run_page runs the page described by a
-// serialized backfill spec.
+// serialized backfill spec, which ends at batch_deadline if that is valid.
 template <class RunPage>
 Status RunYsqlBackfillPages(
-    const BackfillParams& backfill_params, uint64_t max_rows, const RunPage& run_page,
+    const BackfillParams& backfill_params, HybridTime batch_deadline, uint64_t max_rows,
+    const RunPage& run_page,
     uint64_t* number_of_rows_processed, std::string* backfilled_until) {
   do {
     // Rebuild the spec from the resume key rather than reuse the returned one: the returned
     // spec's `count` accumulates across pages, so reusing it would put `count` past `limit` from
     // the second page on.
     const auto page = VERIFY_RESULT(run_page(
-        GenerateSerializedBackfillSpec(backfill_params.batch_size, *backfilled_until)));
+        GenerateSerializedBackfillSpec(
+            backfill_params.batch_size, batch_deadline, *backfilled_until)));
     *backfilled_until = page.backfilled_until;
     *number_of_rows_processed += page.num_rows;
 
@@ -4247,9 +4286,19 @@ Status Tablet::BackfillIndexesForYsql(
   DCHECK_EQ(*number_of_rows_processed, 0);
   DCHECK_EQ(*num_rows_backfilled_in_index, 0.0);
 
+  // The rate limit sleeps after a batch, for all rows that the batch scanned.  With the predicate
+  // of a partial index pushed down, a batch could scan so many rows that the request times out.
+  if (backfill_params.rate_per_sec > 0) {
+    RETURN_NOT_OK(conn.Execute("SET yb_enable_index_backfill_scan_optimization = off"));
+  }
+
+  constexpr auto kMinScanTime = 10s;
+  const auto batch_deadline = clock_->Now().AddDelta(std::max<MonoDelta>(
+      backfill_params.modified_deadline - CoarseMonoClock::Now(), kMinScanTime));
+
   SCOPED_WAIT_STATUS(BackfillIndex_WaitToBackfillTablet);
   RETURN_NOT_OK(RunYsqlBackfillPages(
-      backfill_params, 0 /* max_rows */,
+      backfill_params, batch_deadline, 0 /* max_rows */,
       [&](const std::string& serialized_backfill_spec) -> Result<YsqlBackfillPage> {
         // This should be safe from injection attacks because the parameters only consist of
         // characters [-,0-9a-f].
@@ -4302,7 +4351,8 @@ Status Tablet::BackfillTableForYsql(
   // Also bound the chunk by rows, so the master gets resume points, progress and a chance to
   // cancel at a tunable interval.
   RETURN_NOT_OK(RunYsqlBackfillPages(
-      backfill_params, FLAGS_online_schema_change_backfill_rows_per_chunk,
+      backfill_params, HybridTime() /* batch_deadline */,
+      FLAGS_online_schema_change_backfill_rows_per_chunk,
       [&](const std::string& bfinstr) -> Result<YsqlBackfillPage> {
         // A NULL next_bfinstr becomes an empty spec, which has no next_row_key and so also means
         // done.

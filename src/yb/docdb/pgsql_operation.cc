@@ -2740,7 +2740,8 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
   // The more rows we do per request, the less RPCs will be needed, but if client times out,
   // efforts are wasted.
   bool scan_time_exceeded = false;
-  auto stop_scan = StopScanTime(data_.read_operation_data);
+  const auto stop_scan = std::min(
+      StopScanTime(data_.read_operation_data), data_.scan_deadline);
   size_t match_count = 0;
   auto fetch_limit = FetchLimit::kNotReached;
   dockv::PgTableRow row(doc_projection);
