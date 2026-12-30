@@ -112,6 +112,7 @@ export const UniverseOverviewRedesign: FC<Props> = ({
           hideDbCheck={isHealthDisabled}
           hasHealthTab={hasHealthTab}
           updateInProgress={updateInProgress}
+          universePaused={!!universe.info?.universe_paused}
         />
         <InstanceConfigCard universe={universe} hasSettingsTab={hasSettingsTab} />
       </div>

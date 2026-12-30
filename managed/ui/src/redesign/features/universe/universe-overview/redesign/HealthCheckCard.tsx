@@ -56,6 +56,7 @@ interface Props {
   hideDbCheck?: boolean;
   hasHealthTab: boolean;
   updateInProgress: boolean;
+  universePaused: boolean;
 }
 
 export const HealthCheckCard: FC<Props> = ({
@@ -64,7 +65,8 @@ export const HealthCheckCard: FC<Props> = ({
   lbState,
   hideDbCheck,
   hasHealthTab,
-  updateInProgress
+  updateInProgress,
+  universePaused
 }) => {
   const classes = useStyles();
   const report = healthCheck?.data?.length ? healthCheck.data[healthCheck.data.length - 1] : null;
@@ -98,9 +100,9 @@ export const HealthCheckCard: FC<Props> = ({
         }
       : { Heart: HealthyIcon, Icon: CheckIcon, text: 'No active alerts', tone: 'healthy' };
 
-  // An empty state means it was not fetched: paused, task in progress or still loading.
+  // The LB state is never cleared, so a paused universe may still hold an earlier one.
   const lb: { Heart: FC<any>; Icon: FC<any>; text: string; tone: Tone } =
-    updateInProgress || lbState?.isEnabled === undefined
+    universePaused || updateInProgress || lbState?.isEnabled === undefined
       ? {
           Heart: NotCompletedIcon,
           Icon: NoneIcon,

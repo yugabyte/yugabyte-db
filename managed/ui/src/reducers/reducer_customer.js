@@ -399,7 +399,8 @@ export default function (state = INITIAL_STATE, action) {
         ...state,
         alerts: {
           alertsList: [],
-          updated: Date.now()
+          // Null so a failed fetch doesn't read as "no alerts".
+          updated: null
         }
       };
     case GET_ALERT_CHANNELS:

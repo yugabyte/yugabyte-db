@@ -11,7 +11,10 @@ import { DrillLink, OverviewCard } from './OverviewCard';
 import { Metadata, TagList } from './Metadata';
 import { useInstanceSpecs } from './hooks';
 import { Multiplier, YBCost } from '../../../../components/YBCost/YBCost';
-import { getResilientType } from '../../../../features-v2/universe/edit-universe/EditUniverseUtils';
+import {
+  getPlacementSpecForCluster,
+  getResilientType
+} from '../../../../features-v2/universe/edit-universe/EditUniverseUtils';
 import { isEnabled } from '../../../../../utils/LayoutUtils';
 import {
   getClouds,
@@ -73,6 +76,8 @@ export const InfraSummaryCard: FC<{ universe: Universe; hasSettingsTab: boolean 
   const clusters = [primary, readReplica].filter(Boolean) as (typeof primary)[];
   const dedicated = isDedicated(primary);
   const k8s = isKubernetes(primary);
+  // The default partition's placement is the one that goes with the cluster's RF.
+  const placement = getPlacementSpecForCluster(primary);
 
   const tserverTypes = clusters.map((c) => getNodeTypes(universe, c));
   const masterTypes = dedicated && !k8s ? getNodeTypes(universe, primary, 'MASTER') : [];
@@ -113,9 +118,7 @@ export const InfraSummaryCard: FC<{ universe: Universe; hasSettingsTab: boolean 
       {labels.join(', ') || '-'}
     </Metadata>,
     <Metadata key="resilience" label="Resilience">
-      {primary.placement_spec
-        ? getResilientType(primary.placement_spec, primary.replication_factor, t)
-        : '-'}
+      {placement ? getResilientType(placement, primary.replication_factor, t) : '-'}
     </Metadata>,
     <TagList
       key="primary"

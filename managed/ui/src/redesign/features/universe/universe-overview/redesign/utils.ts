@@ -1,6 +1,14 @@
 // Copyright YugabyteDB, Inc.
 
-import { ClusterSpec, Universe } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
+import {
+  ClusterSpec,
+  ClusterSpecClusterType,
+  Universe
+} from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
+import {
+  getClusterByType,
+  isKubernetesCluster
+} from '../../../../features-v2/universe/edit-universe/EditUniverseUtils';
 import {
   getAzRankGetter,
   getClusterAzs
@@ -21,10 +29,10 @@ export interface NodeType {
 }
 
 export const getPrimaryCluster = (universe: Universe) =>
-  universe.spec?.clusters.find((c) => c.cluster_type === 'PRIMARY');
+  getClusterByType(universe, ClusterSpecClusterType.PRIMARY);
 
 export const getReadReplicaCluster = (universe: Universe) =>
-  universe.spec?.clusters.find((c) => c.cluster_type === 'ASYNC');
+  getClusterByType(universe, ClusterSpecClusterType.ASYNC);
 
 export const getClouds = (cluster?: ClusterSpec): CloudPlacement[] =>
   (cluster?.placement_spec?.cloud_list ?? []).map((cloud) => {
@@ -38,8 +46,7 @@ export const getClouds = (cluster?: ClusterSpec): CloudPlacement[] =>
     };
   });
 
-export const isKubernetes = (cluster?: ClusterSpec) =>
-  getClouds(cluster).some((c) => c.code === 'kubernetes');
+export const isKubernetes = isKubernetesCluster;
 
 // Kubernetes always runs masters in their own pods, so it is laid out like a dedicated universe.
 export const isDedicated = (cluster?: ClusterSpec) =>

@@ -16,7 +16,8 @@ import { OVERVIEW_METRICS_INTERVAL_MS } from '../../../../../components/metrics/
 import { getFeatureState } from '../../../../../utils/LayoutUtils';
 import { DrillLink, OverviewCard } from './OverviewCard';
 
-const { MenuItem } = mui;
+const { MenuItem, FormControlLabel, Switch } = mui;
+const AUTO_REFRESH_KEY = '__yb_refresh_metrics__';
 
 const PERIODS = [
   { label: 'Last 1 hour', seconds: 3600 },
@@ -24,7 +25,7 @@ const PERIODS = [
   { label: 'Last 24 hours', seconds: 24 * 3600 },
   { label: 'Last 7 days', seconds: 7 * 24 * 3600 }
 ];
-const WORKLOAD_METRICS = ['total_ysql_ycql_ops_per_sec', 'ysql_sql_latency'];
+const WORKLOAD_METRICS = ['total_ysql_ycql_ops_per_sec', 'total_ysql_ycql_ops_latency'];
 const VM_METRICS = ['cpu_usage', 'disk_usage'];
 // Node-level metrics have no data for pods.
 const K8S_METRICS = ['container_cpu_usage', 'container_volume_stats', 'container_volume_max_usage'];
@@ -109,7 +110,10 @@ export const KeyMetricsCard: FC<{
     )
   );
   // Same opt-in as the old overview's metrics.
-  const autoRefresh = localStorage.getItem('__yb_refresh_metrics__');
+  const [autoRefresh, setAutoRefresh] = useState(() => {
+    const stored = localStorage.getItem(AUTO_REFRESH_KEY);
+    return !!stored && stored !== 'false';
+  });
 
   const { data, refetch, isFetching } = useQuery(
     ['overviewKeyMetrics', nodePrefix, period, isKubernetes, hasMasterNodes],
@@ -137,7 +141,7 @@ export const KeyMetricsCard: FC<{
     },
     {
       enabled: !!nodePrefix,
-      refetchInterval: !!autoRefresh && autoRefresh !== 'false' && pollingInterval
+      refetchInterval: autoRefresh && pollingInterval
     }
   );
 
@@ -170,7 +174,7 @@ export const KeyMetricsCard: FC<{
     ...traces(isKubernetes ? 'container_cpu_usage' : 'cpu_usage'),
     ...traces('master_cpu_usage').map((t) => ({ ...t, name: `Master ${t.name}` }))
   ];
-  const usedPct = used !== undefined && size ? Math.round((used / size) * 100) : 0;
+  const usedPct = used !== undefined && size ? Math.round((used / size) * 100) : undefined;
 
   const lineChart = (
     series: Trace[],
@@ -214,6 +218,19 @@ export const KeyMetricsCard: FC<{
             </MenuItem>
           ))}
         </YBSelect>
+        <FormControlLabel
+          label="Auto-refresh"
+          control={
+            <Switch
+              size="small"
+              checked={autoRefresh}
+              onChange={(_, checked) => {
+                localStorage.setItem(AUTO_REFRESH_KEY, String(checked));
+                setAutoRefresh(checked);
+              }}
+            />
+          }
+        />
         <YBButton
           variant="secondary"
           size="medium"
@@ -228,7 +245,14 @@ export const KeyMetricsCard: FC<{
           <div className={classes.groupTitle}>Workload</div>
           <div className={classes.charts}>
             {lineChart(traces('total_ysql_ycql_ops_per_sec'), 'Operations/Sec')}
-            {lineChart(traces('ysql_sql_latency'), 'Average Latency (ms)')}
+            {lineChart(
+              // The metric is in microseconds.
+              traces('total_ysql_ycql_ops_latency').map((t) => ({
+                ...t,
+                y: t.y.map((v) => Number(v) / 1000)
+              })),
+              'Average Latency (ms)'
+            )}
           </div>
         </div>
         <div className={classes.group}>
@@ -242,10 +266,10 @@ export const KeyMetricsCard: FC<{
                 <span>GB of {size !== undefined ? `${Math.round(size)} GB` : '-'}</span>
               </div>
               <div className={classes.bar}>
-                <div className={classes.barFill} style={{ width: `${usedPct}%` }} />
+                <div className={classes.barFill} style={{ width: `${usedPct ?? 0}%` }} />
               </div>
               <div className={classes.labels}>
-                <span>{usedPct}% used</span>
+                <span>{usedPct === undefined ? 'No Data' : `${usedPct}% used`}</span>
                 <span>{free !== undefined ? `${Math.round(free)} GB free` : ''}</span>
               </div>
             </div>
