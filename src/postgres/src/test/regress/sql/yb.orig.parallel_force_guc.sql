@@ -499,9 +499,53 @@ SELECT * FROM pctest_h1 WHERE yb_hash_code(k) >= 512 AND yb_hash_code(k) < 1024;
 EXPLAIN (costs off) SELECT * FROM pctest_h1 WHERE yb_hash_code(c) >= 1024 AND yb_hash_code(c) < 2048;
 SELECT * FROM pctest_h1 WHERE yb_hash_code(c) >= 1024 AND yb_hash_code(c) < 2048;
 
+---
+--- partitioned tables
+---
+-- Each partition is one parallel range.
+set yb_parallel_range_size to '1MB';
+
+CREATE TABLE pctest_p(k int, a int, b int, PRIMARY KEY (k ASC))
+    PARTITION BY RANGE (k);
+CREATE TABLE pctest_p1 PARTITION OF pctest_p FOR VALUES FROM (1) TO (101);
+CREATE TABLE pctest_p2 PARTITION OF pctest_p FOR VALUES FROM (101) TO (201);
+CREATE TABLE pctest_p3 PARTITION OF pctest_p FOR VALUES FROM (201) TO (301);
+INSERT INTO pctest_p SELECT i, i % 10, i * 2 FROM generate_series(1, 300) i;
+ANALYZE pctest_p;
+
+-- Parallel sequential scan of each partition
+EXPLAIN (costs off)
+SELECT * FROM pctest_p WHERE b = 300;
+SELECT * FROM pctest_p WHERE b = 300;
+
+-- Parallel index scan of each partition
+set enable_seqscan = off;
+EXPLAIN (costs off)
+SELECT * FROM pctest_p WHERE k > 50 AND b = 300;
+SELECT * FROM pctest_p WHERE k > 50 AND b = 300;
+reset enable_seqscan;
+
+-- without parallel append
+set yb_enable_parallel_append = off;
+EXPLAIN (costs off)
+SELECT * FROM pctest_p WHERE b = 300;
+SELECT * FROM pctest_p WHERE b = 300;
+reset yb_enable_parallel_append;
+
+-- Serial scan of each partition.  With prefer, because force ignores
+-- yb_enable_parallel_scan_colocated.
+set yb_test_force_parallel = prefer;
+set yb_enable_parallel_scan_colocated = off;
+EXPLAIN (costs off)
+SELECT * FROM pctest_p WHERE b = 300;
+SELECT * FROM pctest_p WHERE b = 300;
+set yb_test_force_parallel = force;
+set yb_enable_parallel_scan_colocated = on;
+
 DROP TABLE pctest1;
 DROP TABLE pctest2;
 DROP TABLE pctest3;
 DROP TABLE pctest_h1;
 DROP TABLE pctest_h2;
 DROP TABLE pctest_h3;
+DROP TABLE pctest_p;

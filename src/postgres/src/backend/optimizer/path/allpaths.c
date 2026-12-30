@@ -1650,6 +1650,18 @@ add_paths_to_append_rel(PlannerInfo *root, RelOptInfo *rel,
 			nppath =
 				get_cheapest_parallel_safe_total_inner(childrel->pathlist);
 
+			/*
+			 * YB: With yb_test_force_parallel = force, take the child's
+			 * partial path also when its non-partial path costs no more,
+			 * unless the partial path has more disabled nodes.
+			 */
+			if (IsYugaByteEnabled() &&
+				yb_test_force_parallel == YB_FORCE_PARALLEL_FORCE &&
+				cheapest_partial_path != NULL && nppath != NULL &&
+				cheapest_partial_path->disabled_nodes <=
+				nppath->disabled_nodes)
+				nppath = NULL;
+
 			if (cheapest_partial_path == NULL && nppath == NULL)
 			{
 				/* Neither a partial nor a parallel-safe path?  Forget it. */
