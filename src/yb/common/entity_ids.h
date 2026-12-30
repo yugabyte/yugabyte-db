@@ -76,8 +76,9 @@ static const uint32_t kPgReplicationOriginOid = 6000;
 
 // Catalog tables that logical replication also polls when
 // ysql_yb_enable_replication_slot_transactional_ddl is on.
-inline constexpr std::array<uint32_t, 3> kTxnDdlCatalogTableOids = {
-    kPgAttributeTableOid, kPgNamespaceTableOid, kPgPublicationRelPrpubidIndexOid};
+inline constexpr std::array<uint32_t, 4> kTxnDdlCatalogTableOids = {
+    kPgAttributeTableOid, kPgNamespaceTableOid, kPgPublicationRelPrpubidIndexOid,
+    kPgPublicationOid};
 
 extern const TableId kPgProcTableId;
 extern const TableId kPgYbCatalogVersionTableId;

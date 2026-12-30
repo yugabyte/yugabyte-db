@@ -686,7 +686,7 @@ std::string CDCStreamInfosAsString(const std::vector<CDCStreamInfoPointer>& cdc_
 
 bool IsCatalogTableEligibleForCDC(uint32_t table_oid) {
   return table_oid == kPgClassTableOid || table_oid == kPgPublicationRelOid ||
-         table_oid == kPgReplicationOriginOid || table_oid == kPgPublicationOid ||
+         table_oid == kPgReplicationOriginOid ||
          (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
           std::ranges::find(kTxnDdlCatalogTableOids, table_oid) != kTxnDdlCatalogTableOids.end());
 }
@@ -739,7 +739,6 @@ Result<std::vector<TableId>> GetCatalogTableIdsPolledByLogicalReplication(
   }
   table_ids.push_back(GetPgsqlTableId(database_oid, kPgPublicationRelOid));
   table_ids.push_back(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
-  table_ids.push_back(GetPgsqlTableId(database_oid, kPgPublicationOid));
   return table_ids;
 }
 
@@ -1407,10 +1406,11 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
     table_ids.insert(table_ids.end(), catalog_table_ids.begin(), catalog_table_ids.end());
     VLOG_WITH_FUNC(1) << "Added the catalog tables pg_class"
                       << (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl
-                              ? ", pg_attribute, pg_namespace, pg_publication_rel_prpubid_index"
+                              ? ", pg_attribute, pg_namespace, pg_publication_rel_prpubid_index, "
+                                "pg_publication"
                               : "")
-                      << ", pg_publication_rel, pg_replication_origin and pg_publication to the "
-                      << "stream metadata tables list.";
+                      << ", pg_publication_rel and pg_replication_origin to the stream metadata "
+                      << "tables list.";
   }
 
   VLOG_WITH_FUNC(1) << Format("Creating CDCSDK stream for $0 tables", table_ids.size());
