@@ -4448,11 +4448,24 @@ send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 	get_flush_position(&writepos, &flushpos, &have_pending_txes);
 
 	/*
-	 * No outstanding transactions to flush, we can report the latest received
-	 * position. This is important for synchronous replication.
+	 * YB: With a YugabyteDB publisher, report only what has committed here.
+	 * Every record of a transaction carries the LSN of its commit, so
+	 * reporting the received position mid-transaction would confirm the whole
+	 * transaction.  If this worker then died, the publisher would not resend
+	 * it.
+	 *
+	 * TODO: Remove this once the publisher resends a transaction whose commit
+	 * LSN equals the confirmed position, as PG does.
 	 */
-	if (!have_pending_txes)
-		flushpos = writepos = recvpos;
+	if (!yb_walrcv_publisher_is_yb)
+	{
+		/*
+		 * No outstanding transactions to flush, we can report the latest received
+		 * position. This is important for synchronous replication.
+		 */
+		if (!have_pending_txes)
+			flushpos = writepos = recvpos;
+	}							/* YB */
 
 	if (writepos < last_writepos)
 		writepos = last_writepos;
