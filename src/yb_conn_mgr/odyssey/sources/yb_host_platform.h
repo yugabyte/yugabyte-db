@@ -28,6 +28,11 @@ extern "C" {
  * the host provides none: the pooler then refuses to start, and a running one
  * ignores the config reload. An empty string counts as a password. The caller
  * releases the result with free().
+ *
+ * Called at startup and on each config reload. A changed password applies to
+ * clients that connect after the reload. Clients that are already connected
+ * keep the old one until they disconnect, also for new server connections
+ * opened to run their queries, so the server has to accept both meanwhile.
  */
 char *yb_host_server_password(void);
 
