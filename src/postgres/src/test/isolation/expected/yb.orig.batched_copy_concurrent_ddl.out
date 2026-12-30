@@ -294,7 +294,7 @@ count|max
 (1 row)
 
 
-starting permutation: s3_create_p s3_create_pf s3_lock s1_copy_pf s2_add_fk_pf s3_pf_fk s3_unlock s2_pf_result
+starting permutation: s3_create_p s3_create_pf s3_lock s1_copy_pf s2_add_fk_pf s3_pf_fk s3_unlock s2_count_pf1 s2_count_pf2 s3_pf_fk
 step s3_create_p: CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1);
 step s3_create_pf: CREATE TABLE pf (k int PRIMARY KEY, w int, CONSTRAINT gate CHECK (copy_gate(k))) PARTITION BY RANGE (k);
 						  CREATE TABLE pf1 PARTITION OF pf FOR VALUES FROM (1) TO (1000);
@@ -322,10 +322,22 @@ t
 step s1_copy_pf: <... completed>
 step s2_add_fk_pf: <... completed>
 ERROR:  insert or update on table "pf1" violates foreign key constraint "pf_fk"
-step s2_pf_result: SELECT count(*) AS loaded, count(*) FILTER (WHERE w NOT IN (SELECT id FROM p)) AS orphans, (SELECT count(*) FROM pg_constraint WHERE conrelid = 'pf'::regclass AND contype = 'f' AND convalidated) AS valid_fks FROM pf;
-loaded|orphans|valid_fks
-------+-------+---------
-    41|     15|        0
+step s2_count_pf1: SELECT count(*) AS loaded, count(*) FILTER (WHERE w = 999) AS orphans FROM pf1;
+loaded|orphans
+------+-------
+    40|     15
+(1 row)
+
+step s2_count_pf2: SELECT count(*) AS loaded FROM pf2;
+loaded
+------
+     1
+(1 row)
+
+step s3_pf_fk: SELECT count(*) FROM pg_constraint WHERE conrelid = 'pf'::regclass AND contype = 'f';
+count
+-----
+    0
 (1 row)
 
 

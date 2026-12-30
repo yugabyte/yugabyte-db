@@ -78,7 +78,8 @@ step s2_alter_fk_parent	{ ALTER TABLE p ADD COLUMN note text; }
 step s2_count_c			{ SELECT count(*) FROM c; }
 step s2_counts_t		{ SELECT b, count(*) FROM t GROUP BY b ORDER BY b; }
 step s2_count_pt		{ SELECT count(*) FROM pt; }
-step s2_pf_result		{ SELECT count(*) AS loaded, count(*) FILTER (WHERE w NOT IN (SELECT id FROM p)) AS orphans, (SELECT count(*) FROM pg_constraint WHERE conrelid = 'pf'::regclass AND contype = 'f' AND convalidated) AS valid_fks FROM pf; }
+step s2_count_pf1		{ SELECT count(*) AS loaded, count(*) FILTER (WHERE w = 999) AS orphans FROM pf1; }
+step s2_count_pf2		{ SELECT count(*) AS loaded FROM pf2; }
 step s2_count_t2		{ SELECT count(*), max(b) FROM t2; }
 step s2_where_pt1		{ SELECT (SELECT count(*) FROM pt) AS via_parent, (SELECT count(*) FROM pt1) AS in_pt1; }
 step s2_count_ts		{ SELECT count(*) FROM ts; }
@@ -147,8 +148,11 @@ permutation s3_create_t2 s3_lock s1_copy_t2 s2_drop_check(s1_copy_t2) s3_ck_a s3
 
 # A foreign key added to a partitioned target: rows 26-40 reference no row
 # of p, so ADD FOREIGN KEY must fail once COPY has loaded them. Row 1500 goes
-# to a partition that COPY opens only after the DDL.
-permutation s3_create_p s3_create_pf s3_lock s1_copy_pf s2_add_fk_pf(s1_copy_pf) s3_pf_fk s3_unlock s2_pf_result
+# to a partition that COPY opens only after the DDL. The failed DDL raises the
+# schema version of p and of every partition without a catalog version change,
+# and a statement is retried for only one table with a stale version. So each
+# check reads one table.
+permutation s3_create_p s3_create_pf s3_lock s1_copy_pf s2_add_fk_pf(s1_copy_pf) s3_pf_fk s3_unlock s2_count_pf1 s2_count_pf2 s3_pf_fk
 
 # A partition of the target table.
 permutation s3_create_pt s3_lock s1_copy_pt s2_index_partition(s1_copy_pt) s3_indexes s3_unlock s2_count_pt
