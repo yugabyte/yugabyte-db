@@ -326,4 +326,67 @@ public class TestPgSubscriptionApplyBatchLookups extends BasePgSubscriptionApply
     }
     assertTrue("a window read rows of both tables: " + reads, bothTables);
   }
+
+  /**
+   * A catalog version change while a window's changes are applied, after the window has passed
+   * the next BEGIN.  The batch's catalog caches are refreshed only when a local transaction starts,
+   * so that BEGIN must close the batch: the second transaction is applied in a local transaction
+   * of its own, and the rows come out right.  The worker stops in the middle of the window on a
+   * subscriber-only generated column, which unlike a trigger does not end the window.
+   */
+  @Test
+  public void testCatalogChangeInAWindowClosesTheBatchAtTheNextBegin() throws Exception {
+    final int blockKey = GATE_LOCK_KEY + 1;
+    exec(pubConn, "CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    exec(subConn, "CREATE FUNCTION block_at(id INT) RETURNS INT LANGUAGE plpgsql IMMUTABLE AS $$ "
+                  + "BEGIN IF id = 3 THEN PERFORM pg_advisory_xact_lock(" + blockKey + "); "
+                  + "END IF; RETURN 0; END $$");
+    exec(subConn, "CREATE TABLE t (id INT PRIMARY KEY, v INT, "
+                  + "g INT GENERATED ALWAYS AS (public.block_at(id)) STORED, "
+                  + "applied_at TIMESTAMPTZ DEFAULT now())");
+    exec(subConn, "CREATE TABLE unrelated (id INT)");
+    for (Connection conn : new Connection[] {pubConn, subConn}) {
+      exec(conn, "ALTER TABLE t REPLICA IDENTITY DEFAULT");
+      exec(conn, "INSERT INTO t (id, v) VALUES (100, 0), (101, 0)");
+    }
+    createGate();
+    createPubSub("t", "gate");
+    // So that the gate's transaction and the next two can share a batch.
+    warmUp(3);
+    int pid = applyWorkerPid(subConn, SUB_NAME);
+
+    try (Connection gate = holdGate(1);
+         Connection block = getConnectionBuilder().withDatabase(SUB_DB).connect()) {
+      exec(block, "SELECT pg_advisory_lock(" + blockKey + ")");
+      waitForGateHeld();
+      // The window opened at INSERT 2 reads rows 100 and 101 at the UPDATE, and covers the
+      // second transaction's BEGIN; the worker then waits at INSERT 3.
+      execOnPublisher("BEGIN; INSERT INTO t (id, v) VALUES (1, 1); "
+                      + "INSERT INTO t (id, v) VALUES (2, 1); UPDATE t SET v = 1 WHERE id = 101; "
+                      + "INSERT INTO t (id, v) VALUES (3, 1); COMMIT");
+      execOnPublisher("BEGIN; UPDATE t SET v = 2 WHERE id = 100; "
+                      + "INSERT INTO t (id, v) VALUES (4, 2); COMMIT");
+      // A window reads only what the worker has received.
+      Thread.sleep(2000);
+      gate.close();
+      waitForSubscriberValue("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' "
+                             + "AND NOT granted AND objid = " + blockKey, "1");
+
+      String before = scalar(subConn, "SELECT max(current_version) FROM pg_yb_catalog_version");
+      exec(subConn, "ANALYZE unrelated");
+      assertTrue("ANALYZE changed the catalog version",
+                 Long.parseLong(scalar(subConn, "SELECT max(current_version) "
+                                                + "FROM pg_yb_catalog_version"))
+                 > Long.parseLong(before));
+    }
+
+    String all = "SELECT id, v FROM t";
+    waitForRows(all, fetchRows(pubConn, all));
+    assertEquals("the same apply worker", pid, applyWorkerPid(subConn, SUB_NAME));
+    assertEquals("apply errors", 0L, applyErrorCount());
+    assertEquals("the first transaction's rows in one local transaction", 1,
+                 localTxnCount("t", "id IN (1, 2, 3)"));
+    assertEquals("the second transaction in another", 2,
+                 localTxnCount("t", "id IN (1, 4)"));
+  }
 }

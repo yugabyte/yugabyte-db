@@ -278,9 +278,10 @@ key columns; the old key for a key-changing UPDATE), up to about one pggate buff
 - a BEGIN that would not join the open batch: the checks phase 2 makes at BEGIN, and at COMMIT
   those the messages show (the transaction count, a table not READY, a tablesync worker).
 
-Phase 2 decides once: a BEGIN inside a window is not checked again when it is applied. Close
-points the messages do not show (deferred trigger events, the batch's age) commit the batch at
-a COMMIT, and the window closes with the local transaction. Changes to tables a window cannot
+A BEGIN inside a window is checked again when it is applied, since a DDL or ANALYZE can change
+the catalog version while the window's earlier changes are applied. Close points the messages do
+not show (deferred trigger events, the batch's age) commit the batch at a COMMIT, and such a
+catalog change at the BEGIN; either way the window closes with the local transaction. Changes to tables a window cannot
 read by key (`yb_prefetch_table_eligible`: partitioned tables and partitions, tables without a
 primary key or with another replica identity, or with a key column of a user-defined or domain
 type) pass through it uncached and look their rows up one at a time. A change routed to a

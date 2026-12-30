@@ -1380,11 +1380,12 @@ apply_handle_begin(StringInfo s)
 	logicalrep_read_begin(s, &begin_data);
 
 	/*
-	 * YB: before anything below is set for the new transaction.  A lookup
-	 * window that covers this BEGIN has decided already (yb_batch_may_take).
+	 * YB: before anything below is set for the new transaction.  Also when a
+	 * lookup window covers this BEGIN: the catalog version may have changed
+	 * since the window was formed (yb_batch_may_take).  Closing the batch
+	 * commits the local transaction, which closes the window.
 	 */
-	if (yb_batch_xacts > 0 && !yb_window_covers_current() &&
-		!yb_batch_takes_xact(&begin_data))
+	if (yb_batch_xacts > 0 && !yb_batch_takes_xact(&begin_data))
 		yb_close_batch();
 
 	set_apply_error_context_xact(begin_data.xid, begin_data.final_lsn);
@@ -7487,8 +7488,10 @@ yb_prefetch_key(LogicalRepRelMapEntry *entry, Relation localrel,
  * the open batch: the close points of yb_batch_takes_xact, and those of
  * yb_batch_add_xact that the messages show.  commits_ahead COMMITs come
  * before it in the window.  Close points the messages do not show (pending
- * deferred checks, the batch's age) commit the batch at a COMMIT, and the
- * window closes with the local transaction.
+ * deferred checks, the batch's age) commit the batch at a COMMIT, and a
+ * catalog version change after this check does at the BEGIN, which
+ * apply_handle_begin checks again; the window closes with the local
+ * transaction.
  */
 static bool
 yb_batch_may_take(LogicalRepBeginData *begin_data, int commits_ahead)
