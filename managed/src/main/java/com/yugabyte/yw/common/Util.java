@@ -52,6 +52,8 @@ import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.extended.UserWithFeatures;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementRegion;
 import io.ebean.DB;
 import io.ebean.DataIntegrityException;
 import io.swagger.annotations.ApiModel;
@@ -85,12 +87,14 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -109,6 +113,7 @@ import java.util.stream.Stream;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 import javax.annotation.Nullable;
+import javax.validation.constraints.NotNull;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Value;
@@ -129,6 +134,7 @@ import org.postgresql.util.PSQLException;
 import org.postgresql.util.PSQLState;
 import org.postgresql.util.ServerErrorMessage;
 import org.slf4j.MDC;
+import org.yb.util.ServerInfo;
 import play.libs.Json;
 
 @Slf4j
@@ -981,6 +987,16 @@ public class Util {
   }
 
   /**
+   * Whether a tserver registry entry is on one of the given IPs. It checks the private RPC host as
+   * well as the reported host (the broadcast address, if any), because a Kubernetes {@code
+   * serverBroadcastAddress} override broadcasts the host machine's IP, which YBA does not record.
+   */
+  public static boolean isTServerOnIps(ServerInfo server, Set<String> ips) {
+    return ips.contains(server.getHost())
+        || (server.getPrivateRpcHost() != null && ips.contains(server.getPrivateRpcHost()));
+  }
+
+  /**
    * Maps each node's {@code secondary_private_ip} to its {@code private_ip}. Dual-NIC servers
    * advertise their secondary IP, while YBA reaches them by their private IP. Nodes without a
    * secondary IP, or with the same IP for both, are skipped.
@@ -1279,8 +1295,6 @@ public class Util {
     if (userIntent.instanceTags != null) {
       spec.setInstanceTags(new HashMap<>(userIntent.instanceTags));
     }
-    spec.setEnableLoadBalancer(userIntent.enableLB);
-    spec.setExposingServiceState(userIntent.enableExposingService);
     spec.setHelmOverrides(userIntent.universeOverrides);
     if (userIntent.azOverrides != null) {
       spec.setAzHelmOverrides(new HashMap<>(userIntent.azOverrides));
@@ -1403,8 +1417,6 @@ public class Util {
     userIntent.instanceTags =
         spec.getInstanceTags() == null ? new HashMap<>() : new HashMap<>(spec.getInstanceTags());
     userIntent.awsArnString = spec.getAwsInstanceProfile();
-    userIntent.enableLB = spec.isEnableLoadBalancer();
-    userIntent.enableExposingService = spec.getExposingServiceState();
     userIntent.universeOverrides = spec.getHelmOverrides();
 
     userIntent.azOverrides =
@@ -2715,7 +2727,52 @@ public class Util {
   }
 
   // For backward compatibility we need to choose single provider deterministically.
+  // Prefers providers that have at least one AZ in the overall placement; a provider listed in
+  // the user intent but unused by the placement has no regions to pick from.
   public static UUID getDefaultProviderUUID(Cluster cluster) {
-    return cluster.userIntent.getAllProviderUUIDs().stream().sorted().findFirst().get();
+    List<UUID> providerUUIDs =
+        cluster.userIntent.getAllProviderUUIDs().stream().sorted().collect(Collectors.toList());
+    if (CollectionUtils.isEmpty(providerUUIDs)) {
+      throw new IllegalStateException("No providers for cluster " + cluster.uuid);
+    }
+    PlacementInfo placementInfo = cluster.getOverallPlacement();
+    if (placementInfo != null) {
+      Set<UUID> placedProviders =
+          placementInfo.azInfoStream().map(az -> az.cloud.uuid).collect(Collectors.toSet());
+      Optional<UUID> placed = providerUUIDs.stream().filter(placedProviders::contains).findFirst();
+      if (placed.isPresent()) {
+        return placed.get();
+      }
+    }
+    return providerUUIDs.get(0);
+  }
+
+  public static UUID getFirstRegionUUID(@NotNull Cluster cluster) {
+    if (!CollectionUtils.isEmpty(cluster.userIntent.regionList)) {
+      // Keeping old behavior for compatibility.
+      return cluster.userIntent.regionList.get(0);
+    }
+    // For V2 the regionList may be absent since it is not needed anymore.
+    // Placement order isn't stable and a multicloud cluster spans several providers, so pick the
+    // region of the default provider with the lowest code.
+    UUID providerUUID = getDefaultProviderUUID(cluster);
+    PlacementInfo placementInfo = cluster.getOverallPlacement();
+    if (placementInfo == null) {
+      throw new NoSuchElementException("No placement for cluster " + cluster.uuid);
+    }
+    return placementInfo.cloudList.stream()
+        .filter(cloud -> providerUUID.equals(cloud.uuid))
+        .flatMap(cloud -> cloud.regionList.stream())
+        .min(
+            Comparator.comparing(
+                (PlacementRegion r) -> r.code, Comparator.nullsLast(Comparator.naturalOrder())))
+        .map(r -> r.uuid)
+        .orElseThrow(
+            () ->
+                new NoSuchElementException(
+                    "No regions of provider "
+                        + providerUUID
+                        + " in placement for cluster "
+                        + cluster.uuid));
   }
 }

@@ -252,6 +252,12 @@ typedef enum
 												 * Manager connection sticky */
 #define GUC_YB_NO_CONN_MGR_REPORT	0x00020000	/* YB: never report to
 												 * Connection Manager */
+#define GUC_YB_CONN_MGR_REPLAY_CHECK_HOOK	0x00040000	/* YB: run the check hook
+													 * on Connection Manager
+													 * replay even when it
+													 * builds no extra; needed
+													 * if the check depends on
+													 * the backend's state */
 
 
 /* GUC vars that are actually defined in guc_tables.c, rather than elsewhere */
@@ -575,10 +581,12 @@ extern void YbValidateConfigFile(const char *config_file);
 extern int	YbGetConfigFileIntValue(const char *name);
 extern void YbSetYsqlConnMgrGucDefaults(const char *data, int len);
 extern void YbResetYsqlConnMgrGucDefaults(void);
+extern void YbSetYsqlConnMgrSessionState(const char *data, int len);
 extern void YbSetParallelWorker();
 extern char *YbResolveGucValue(const char *name, const char *value);
 extern bool YbIsValidConfigFileName(const char *name);
 extern bool YbDbAdminCanSetRoleSetting(const char *name);
+extern bool YbDbAdminCanSetVariable(const char *name);
 extern GucSource YbGetConfigOptionSource(const char *name);
 
 #endif							/* GUC_H */

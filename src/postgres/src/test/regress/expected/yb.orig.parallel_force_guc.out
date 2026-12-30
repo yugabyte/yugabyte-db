@@ -1,8 +1,8 @@
 --
 -- Planner's plan choices with yb_test_force_parallel = 'force'
 --
-CREATE DATABASE pctest colocation = true;
-\c pctest
+CREATE DATABASE pctest_force_guc colocation = true;
+\c pctest_force_guc
 set yb_enable_cbo = on;
 -- This file checks the shape of parallel plans, not the planner's choice
 -- between them, so the worker launch cost per relation is left out.

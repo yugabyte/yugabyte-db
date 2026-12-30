@@ -507,12 +507,13 @@ char *yb_encode_client_cert(od_client_t *client, int *arg_len)
 
 	logger = &instance->logger;
 
-	if (client->yb_client_cert_der_len > YB_CLIENT_CERT_DER_MAX) {
+	/* Runtime settable, so read it once. */
+	int max_cert_size = instance->config.yb_max_client_cert_size;
+	if (client->yb_client_cert_der_len > max_cert_size) {
 		od_error(logger, "client cert", client, NULL,
 			 "client certificate is %d bytes, above the %d byte limit "
-			 "that fits in a startup packet, not forwarding it",
-			 client->yb_client_cert_der_len,
-			 YB_CLIENT_CERT_DER_MAX);
+			 "set by ysql_conn_mgr_max_client_cert_size, not forwarding it",
+			 client->yb_client_cert_der_len, max_cert_size);
 		return NULL;
 	}
 
@@ -538,6 +539,39 @@ char *yb_encode_client_cert(od_client_t *client, int *arg_len)
 
 	*arg_len = encoded_len + 1;
 	return encoded;
+}
+
+/*
+ * YB: Check that the startup packet built from argv fits in the
+ * MAX_STARTUP_PACKET_LENGTH that Postgres accepts. Postgres drops a larger one
+ * without a reply, which the client sees as a bare EOF, so reject it here and
+ * tell the logical client why. Returns -1 if it does not fit.
+ *
+ * The client's own packet is already capped at that limit, but conn mgr adds
+ * its reserved parameters and the base64 client certificate to it.
+ */
+int yb_check_startup_packet_size(od_client_t *client, int argc,
+				 kiwi_fe_arg_t *argv, int cert_len)
+{
+	size_t size = yb_kiwi_fe_startup_message_body_size(argc, argv);
+	if (size <= PQ_SMALL_MESSAGE_LIMIT)
+		return 0;
+
+	od_instance_t *instance = client->global->instance;
+	od_error(&instance->logger, "startup", client, NULL,
+		 "startup packet for postgres is %zu bytes, above its limit of %d "
+		 "bytes (client certificate in the packet, base64 encoded: %d "
+		 "bytes), rejecting the client",
+		 size, PQ_SMALL_MESSAGE_LIMIT, cert_len);
+	od_frontend_fatal(
+		client, KIWI_PROGRAM_LIMIT_EXCEEDED,
+		"startup packet too large: %zu bytes with the parameters Connection Manager "
+		"adds, above the limit of %d bytes. Send fewer or shorter startup "
+		"parameters%s",
+		size, PQ_SMALL_MESSAGE_LIMIT,
+		cert_len > 0 ? ", or a smaller client certificate" : "");
+	client->yb_startup_rejected = true;
+	return -1;
 }
 
 /*
@@ -955,7 +989,15 @@ static inline int od_backend_startup(od_server_t *server,
 		}
 	}
 
-	machine_msg_t *msg = kiwi_fe_write_startup_message(NULL, argc, argv);
+	/*
+	 * Only the auth backend startup carries the logical client's settings and
+	 * certificate, the packet of a regular backend is small and bounded.
+	 */
+	machine_msg_t *msg = NULL;
+	if (!is_authenticating ||
+	    yb_check_startup_packet_size(external_client, argc, argv,
+					 yb_client_cert_len) == 0)
+		msg = kiwi_fe_write_startup_message(NULL, argc, argv);
 	free(argv);
 	if (yb_client_cert != NULL)
 		free(yb_client_cert);
@@ -1113,12 +1155,22 @@ static inline int od_backend_startup(od_server_t *server,
 					 * startup packet.
 					 * See od_frontend_setup_params() for more details.
 					 */
-					kiwi_vars_update(
+					yb_kiwi_vars_update_reported(
 						&client->yb_external_client
 							 ->yb_vars_startup,
 						name, name_len, value,
-						value_len);
+						value_len,
+				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
 				}
+
+				/*
+				 * A startup value, or with no flags a default of the
+				 * role, database or server.
+				 */
+				if (strcmp("idle_session_timeout", name) == 0)
+					yb_client_set_idle_session_timeout(
+						client->yb_external_client,
+						value);
 			} else if ((name_len != sizeof("session_authorization") ||
 				strncmp(name, "session_authorization", name_len))) {
 				// set server parameters, ignore startup session_authorization
@@ -1127,14 +1179,16 @@ static inline int od_backend_startup(od_server_t *server,
 				if (flags &
 
 				     YB_PARAM_STATUS_SOURCE_STARTUP)
-					kiwi_vars_update(
+					yb_kiwi_vars_update_reported(
 						&server->yb_vars_default, name,
-						name_len, value, value_len);
+						name_len, value, value_len,
+				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
 				else if (flags &
 					 YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION)
-					kiwi_vars_update(
+					yb_kiwi_vars_update_reported(
 						&server->yb_vars_session, name,
-						name_len, value, value_len);
+						name_len, value, value_len,
+				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
 			}
 
 			if ((name_len != sizeof("session_authorization") ||
@@ -1700,26 +1754,41 @@ int od_backend_update_parameter(od_server_t *server, char *context, char *data,
 	 */
 
 	if (flags & YB_PARAM_STATUS_SOURCE_STARTUP)
-		kiwi_vars_update(&server->yb_vars_default, name, name_len,
-				 value, value_len);
+		yb_kiwi_vars_update_reported(&server->yb_vars_default, name, name_len,
+				 value, value_len,
+				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
 	else if (flags & YB_PARAM_STATUS_DEFAULT_VAL_RESET)
 		yb_kiwi_vars_remove_if_exists(&server->yb_vars_default, name,
 					      name_len);
 
 	if (flags & YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION)
-		kiwi_vars_update(&server->yb_vars_session, name, name_len,
-				 value, value_len);
+		yb_kiwi_vars_update_reported(&server->yb_vars_session, name, name_len,
+				 value, value_len,
+				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
 	else if (flags & YB_PARAM_STATUS_SESSION_VAL_RESET)
 		yb_kiwi_vars_remove_if_exists(&server->yb_vars_session, name,
 					      name_len);
 
 	if (!server_only) {
-		if (flags & YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION)
-			kiwi_vars_update(&client->yb_vars_session, name,
-					 name_len, value, value_len);
-		else if (flags & YB_PARAM_STATUS_SESSION_VAL_RESET)
+		bool is_idle_session_timeout =
+			strcmp("idle_session_timeout", name) == 0;
+
+		if (flags & YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION) {
+			yb_kiwi_vars_update_reported(
+				&client->yb_vars_session, name, name_len, value,
+				value_len,
+				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
+			if (is_idle_session_timeout)
+				yb_client_set_idle_session_timeout(client,
+								   value);
+		} else if (flags & YB_PARAM_STATUS_SESSION_VAL_RESET) {
 			yb_kiwi_vars_remove_if_exists(&client->yb_vars_session,
 						      name, name_len);
+			/* The reported value is the one restored */
+			if (is_idle_session_timeout)
+				yb_client_set_idle_session_timeout(client,
+								   value);
+		}
 	}
 
 	return 0;

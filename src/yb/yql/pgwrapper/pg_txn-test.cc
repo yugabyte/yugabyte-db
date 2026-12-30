@@ -323,14 +323,11 @@ class PgTxnTestFailOnConflict : public PgTxnTest {
 TEST_F_EX(PgTxnTest, SerializableReadWriteConflicts, PgTxnTestFailOnConflict) {
   auto conn1 = ASSERT_RESULT(Connect());
   auto conn2 = ASSERT_RESULT(Connect());
-  constexpr double kPriorityBound = 0.5;
 
-  ASSERT_OK(conn1.ExecuteFormat("SET yb_transaction_priority_lower_bound = $0", kPriorityBound));
   ASSERT_OK(conn1.Execute("CREATE TABLE test (key INT, value INT, PRIMARY KEY((key) HASH))"));
   ASSERT_OK(conn1.Execute("CREATE INDEX idx ON test (value)"));
   ASSERT_OK(conn1.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
   ASSERT_OK(conn1.Execute("INSERT INTO test VALUES (1, 1)"));
-  ASSERT_OK(conn2.ExecuteFormat("SET yb_transaction_priority_upper_bound = $0", kPriorityBound));
   ASSERT_OK(conn2.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
   ASSERT_NOK(conn2.Fetch("SELECT key FROM test WHERE value = 1"));
   ASSERT_OK(conn1.Execute("COMMIT"));

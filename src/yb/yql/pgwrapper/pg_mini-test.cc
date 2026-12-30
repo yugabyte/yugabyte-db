@@ -126,7 +126,6 @@ DECLARE_bool(ysql_allow_duplicating_repeatable_read_queries);
 DECLARE_bool(ysql_disable_index_backfill);
 DECLARE_bool(ysql_enable_packed_row);
 DECLARE_bool(ysql_yb_enable_ash);
-DECLARE_bool(ysql_yb_enable_listen_notify);
 DECLARE_bool(ysql_yb_enable_replica_identity);
 DECLARE_bool(ysql_enable_auto_analyze);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
@@ -1035,25 +1034,13 @@ TEST_F_EX(PgMiniTest, SerializableReadOnly, PgMiniTestFailOnConflict) {
   ASSERT_OK(write_conn.Execute("BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE"));
   ASSERT_OK(read_conn.Execute("SET TRANSACTION READ WRITE"));
   ASSERT_OK(write_conn.Execute("UPDATE t SET i = i + 1"));
-  // The result of the following statement is probabilistic.  If it does not fail now, then it
-  // should fail during COMMIT.
+  // The read conflicts with the pending UPDATE, and fails since it came second.
   auto s = ResultToStatus(read_conn.Fetch("SELECT * FROM t"));
-  if (s.ok()) {
-    ASSERT_OK(read_conn.Execute("COMMIT"));
-    Status status = write_conn.Execute("COMMIT");
-    ASSERT_NOK(status);
-    ASSERT_TRUE(status.IsNetworkError()) << status;
-    ASSERT_EQ(PgsqlError(status), YBPgErrorCode::YB_PG_T_R_SERIALIZATION_FAILURE) << status;
-  } else {
-    ASSERT_TRUE(s.IsNetworkError()) << s;
-    ASSERT_TRUE(IsSerializeAccessError(s) || IsAbortError(s)) << s;
-    ASSERT_STR_CONTAINS(s.ToString(), "conflicts with higher priority transaction");
-  }
-}
-
-void AssertAborted(const Status& status) {
-  ASSERT_NOK(status);
-  ASSERT_STR_CONTAINS(status.ToString(), "aborted");
+  ASSERT_NOK(s);
+  ASSERT_TRUE(s.IsNetworkError()) << s;
+  ASSERT_TRUE(IsSerializeAccessError(s)) << s;
+  ASSERT_OK(read_conn.Execute("ROLLBACK"));
+  ASSERT_OK(write_conn.Execute("COMMIT"));
 }
 
 TEST_F_EX(PgMiniTest, SelectModifySelect, PgMiniTestFailOnConflict) {
@@ -1064,8 +1051,9 @@ TEST_F_EX(PgMiniTest, SelectModifySelect, PgMiniTestFailOnConflict) {
     ASSERT_OK(read_conn.Execute("CREATE TABLE t (i INT)"));
     ASSERT_OK(read_conn.Execute("BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE"));
     ASSERT_RESULT(read_conn.FetchMatrix("SELECT * FROM t", 0, 1));
-    ASSERT_OK(write_conn.Execute("INSERT INTO t VALUES (1)"));
-    ASSERT_NO_FATALS(AssertAborted(ResultToStatus(read_conn.Fetch("SELECT * FROM t"))));
+    // The write conflicts with the read's lock, and fails since it came second.
+    ASSERT_NOK(write_conn.Execute("INSERT INTO t VALUES (1)"));
+    ASSERT_RESULT(read_conn.FetchMatrix("SELECT * FROM t", 0, 1));
   }
   {
     auto read_conn = ASSERT_RESULT(Connect());
@@ -1076,8 +1064,8 @@ TEST_F_EX(PgMiniTest, SelectModifySelect, PgMiniTestFailOnConflict) {
 
     ASSERT_OK(read_conn.Execute("BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE"));
     ASSERT_RESULT(read_conn.FetchMatrix("SELECT * FROM t2", 1, 1));
-    ASSERT_OK(write_conn.Execute("DELETE FROM t2 WHERE i = 1"));
-    ASSERT_NO_FATALS(AssertAborted(ResultToStatus(read_conn.Fetch("SELECT * FROM t2"))));
+    ASSERT_NOK(write_conn.Execute("DELETE FROM t2 WHERE i = 1"));
+    ASSERT_RESULT(read_conn.FetchMatrix("SELECT * FROM t2", 1, 1));
   }
 }
 
@@ -4241,27 +4229,21 @@ TEST_F(PgMiniTest, TestAppliedTransactionsStateInFlight) {
   }
 }
 
-Status MockAbortFailure(
-    const yb::tserver::PgFinishTransactionRequestPB* req,
-    yb::tserver::PgFinishTransactionResponsePB* resp, tserver::PgClientMockCallContext* context) {
-  // ASH collector takes session id 1.
-  // If --ysql_enable_relcache_init_optimization=false, then the subsequent connections
-  // take 2 and 3.
-  // If --ysql_enable_relcache_init_optimization=true, we will have an additional
-  // internal relcache init connection as 2, so the subsequent connections take 3 and 4.
-  uint64_t intended_session_id = FLAGS_ysql_enable_relcache_init_optimization ? 4 : 3;
-  LOG(INFO) << "FinishTransaction called for session: " << req->session_id()
-            << ", intended_session_id: " << intended_session_id;
-  if (req->session_id() < intended_session_id) {
+// A FinishTransaction "before" mock that drops the connection of the given PG session, as a lost
+// tserver would. Other sessions proceed: internal backends, such as the LISTEN/NOTIFY bootstrap,
+// finish their own transactions while the mock is set.
+auto MockAbortFailure(uint64_t session_id) {
+  return [session_id](
+      const tserver::PgFinishTransactionRequestPB* req, tserver::PgFinishTransactionResponsePB*,
+      tserver::PgClientMockCallContext* context) -> Status {
+    if (req->session_id() != session_id) {
+      return Status::OK();
+    }
+    LOG(INFO) << "Closing the connection on FinishTransaction of session " << session_id;
     context->CloseConnection();
-    // The return status should not matter here.
-    return Status::OK();
-  }
-  if (req->session_id() == intended_session_id) {
+    // The connection is gone, so the status reaches nobody. It only stops the real call.
     return STATUS(NetworkError, "Mocking network failure on FinishTransaction");
-  }
-
-  LOG(FATAL) << "Unexpected session id: " << req->session_id();
+  };
 }
 
 Status MockRollbackToSubtransactionFailure(
@@ -4279,8 +4261,6 @@ class PgRecursiveAbortTest : public PgMiniTestSingleNode,
   void SetUp() override {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_pg_client_mock) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_relcache_init_optimization) = GetParam();
-    // MockAbortFailure hard-codes PG session ids, and the bootstrap's backend takes one.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_listen_notify) = false;
     PgMiniTest::SetUp();
   }
 
@@ -4288,10 +4268,12 @@ class PgRecursiveAbortTest : public PgMiniTestSingleNode,
     return ANNOTATE_UNPROTECTED_READ(FLAGS_ysql_yb_ddl_transaction_block_enabled);
   }
 
-  template <class F>
-  tserver::PgClientServiceMockImpl::Handle MockFinishTransaction(const F& mock) {
-    auto* client = cluster_->mini_tablet_server(0)->server()->TEST_GetPgClientServiceMock();
-    return client->MockFinishTransaction(mock);
+  Result<tserver::PgClientServiceMockImpl::Handle> MockAbortFailureFor(const PGConn& conn) {
+    auto* server = cluster_->mini_tablet_server(0)->server();
+    const auto session_id = server->TEST_GetPgClientService()->TEST_SessionId(conn.BackendPID());
+    SCHECK(session_id.has_value(), NotFound, "The connection's backend has no PG session");
+    return server->TEST_GetPgClientServiceMock()->MockFinishTransactionBefore(
+        MockAbortFailure(*session_id));
   }
 
   template <class F>
@@ -4313,7 +4295,7 @@ TEST_P(PgRecursiveAbortTest, AbortOnTserverFailure) {
   // Run a command to ensure that the transaction is created in the backend.
   ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1)"));
   {
-    auto handle = MockFinishTransaction(MockAbortFailure);
+    auto handle = ASSERT_RESULT(MockAbortFailureFor(conn));
     auto status = conn.Execute("CREATE TABLE t2 (k INT)");
     // With transactional DDL enabled, "CREATE TABLE t2" won't auto-commit. So we need to explicitly
     // commit to trigger our expected failure.
@@ -4339,7 +4321,7 @@ TEST_P(PgRecursiveAbortTest, MockAbortFailure) {
   ASSERT_OK(conn.StartTransaction(SNAPSHOT_ISOLATION));
   ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1)"));
   // Validate that aborting a transaction does not produce a PANIC.
-  auto handle = MockFinishTransaction(MockAbortFailure);
+  auto handle = ASSERT_RESULT(MockAbortFailureFor(conn));
   auto status = conn.Execute("ABORT");
   ASSERT_TRUE(status.IsNetworkError());
   ASSERT_EQ(conn.ConnStatus(), CONNECTION_BAD);

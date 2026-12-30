@@ -25,14 +25,6 @@ struct od_client_ctl {
 
 #define OD_CLIENT_MAX_PEERLEN 128
 
-/*
- * YB: Largest client certificate (DER) that conn mgr forwards to Postgres.
- * base64 inflates it by roughly 4/3, and the encoded certificate has to share
- * Postgres' 10000 byte startup packet budget (MAX_STARTUP_PACKET_LENGTH) with
- * the user, database and GUC parameters.
- */
-#define YB_CLIENT_CERT_DER_MAX 4096
-
 struct od_client {
 	od_client_state_t state;
 	od_pool_client_type_t type;
@@ -50,6 +42,8 @@ struct od_client {
 	uint64_t time_accept;
 	uint64_t time_setup;
 	uint64_t time_last_active;
+	/* YB: the client's idle_session_timeout in microseconds, 0 if disabled */
+	uint64_t yb_idle_session_timeout_us;
 
 	bool physical_rep;
 	bool logical_rep;
@@ -147,6 +141,13 @@ struct od_client {
 	 */
 	unsigned char *yb_client_cert_der;
 	int yb_client_cert_der_len;
+
+	/*
+	 * YB: Set once the client was sent the reason its login failed, by
+	 * yb_check_startup_packet_size() or by forwarding the error from Postgres in
+	 * auth backend mode, so that no further error is sent for the same login.
+	 */
+	bool yb_startup_rejected;
 };
 
 static const size_t OD_CLIENT_DEFAULT_HASHMAP_SZ = 420;
@@ -174,6 +175,8 @@ static inline void od_client_init(od_client_t *client)
 	client->global = NULL;
 	client->time_accept = 0;
 	client->time_setup = 0;
+	client->time_last_active = 0;
+	client->yb_idle_session_timeout_us = 0;
 	client->notify_io = NULL;
 	client->ctl.op = OD_CLIENT_OP_NONE;
 	client->physical_rep = false;
@@ -187,10 +190,10 @@ static inline void od_client_init(od_client_t *client)
 #endif
 
 	kiwi_be_startup_init(&client->startup);
-	kiwi_vars_init(&client->yb_startup_settings, false);
-	kiwi_vars_init(&client->yb_vars_startup, false);
-	kiwi_vars_init(&client->yb_vars_session, true);
-	kiwi_vars_init(&client->yb_vars_reported, false);
+	kiwi_vars_init(&client->yb_startup_settings);
+	kiwi_vars_init(&client->yb_vars_startup);
+	kiwi_vars_init(&client->yb_vars_session);
+	kiwi_vars_init(&client->yb_vars_reported);
 	kiwi_key_init(&client->key);
 
 	od_io_init(&client->io);
@@ -214,6 +217,7 @@ static inline void od_client_init(od_client_t *client)
 	yb_prepared_statement_init(&client->yb_unnamed_prep_stmt);
 	client->yb_client_cert_der = NULL;
 	client->yb_client_cert_der_len = 0;
+	client->yb_startup_rejected = false;
 	client->yb_ycm_client_addr[0] = '\0';
 	client->yb_ycm_client_port[0] = '\0';
 	client->yb_ycm_server_addr[0] = '\0';
@@ -295,6 +299,36 @@ static inline void yb_client_param_status_sent(od_client_t *client, char *name,
 	else if (yb_kiwi_var_set(var, value, value_len) == -1)
 		yb_kiwi_vars_remove_if_exists(&client->yb_vars_reported, name,
 					      name_len);
+}
+
+/*
+ * YB: Convert a millisecond GUC value as reported to Connection Manager to
+ * microseconds. Postgres reports it as a plain integer, without a unit (see
+ * ReportGUCOption()). Returns -1 if the value is malformed.
+ */
+static inline int64_t yb_parse_ms_guc_us(const char *value)
+{
+	char *end;
+	errno = 0;
+	unsigned long long ms = strtoull(value, &end, 10);
+	if (*value == '\0' || *end != '\0' || errno != 0 || *value == '-' ||
+	    ms > INT64_MAX / 1000)
+		return -1;
+	return (int64_t)(ms * 1000);
+}
+
+/*
+ * YB: Set the client's idle_session_timeout from the value Postgres reported
+ * for it.
+ */
+static inline void yb_client_set_idle_session_timeout(od_client_t *client,
+						      const char *value)
+{
+	client->yb_idle_session_timeout_us = 0;
+
+	int64_t timeout_us = yb_parse_ms_guc_us(value);
+	if (timeout_us > 0)
+		client->yb_idle_session_timeout_us = (uint64_t)timeout_us;
 }
 
 /*
