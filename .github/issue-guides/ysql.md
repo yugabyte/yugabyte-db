@@ -9,8 +9,8 @@ Where to file, how to handle duplicates, links, the body layout and the
 label are the same for every core DB component; see filing-issues.md. This
 guide adds what a YSQL issue covers within that layout. A comment on an
 existing issue (a duplicate with a materially different repro) covers the
-same. For a correctness bug, the reference in Expected / Actual is one of
-those listed under "Correctness" below.
+same. For a correctness bug, name the reference listed under "Correctness"
+below: in the result comment, or in Expected / Actual if there is one.
 
 ## Reduce first
 
@@ -33,12 +33,15 @@ minimized"). A bloated issue is better than an unfiled one.
   JDBC, psycopg or `ysqlsh`). Omit everything that doesn't change the outcome.
 - **Repro.** SQL or steps that run as written against a fresh cluster, using
   generic names (`t1`, `id`, `v`). Put all of the SQL in one code block:
-  schema setup, seed data and the statements that trigger the issue. Start
+  schema setup, seed data and the statements that trigger the issue. If
+  separate sessions have to interleave by hand, the block holds the setup
+  and the step table under "Concurrency" holds the rest. Start
   each part with one short `--` comment that someone outside the component
   understands. Next to each statement that shows the bug, or on the line
   below when the statement is long, put its actual result and the expected
-  one. No other comments: don't restate the SQL or explain internals; the
-  cause goes under "Where the fault is":
+  one. After an error message, put the expected result on its own line, so
+  that searches match the message. No other comments: don't restate the SQL
+  or explain internals; the cause goes under "Where the fault is":
 
   ```sql
   -- Setup: a table with one indexed row
@@ -48,11 +51,12 @@ minimized"). A bloated issue is better than an unfiled one.
 
   -- Bug: the updated row is missing from the result
   UPDATE t1 SET v = 20 WHERE id = 1;
-  SELECT * FROM t1 WHERE v = 20;  -- 0 rows, expected (1, 20)
+  SELECT * FROM t1 WHERE v = 20;  -- 0 rows, expected (1, 20) as in PG 15.12
   ```
 
-  Output too long for a comment goes in Expected / Actual. Optionally show
-  `\d` (or equivalent) output for the objects involved, in a separate block.
+  Only output too long for a comment goes in Expected / Actual; otherwise
+  the issue has no such section. Optionally show `\d` (or equivalent)
+  output for the objects involved, in a separate block.
 - **Actual vs expected output.** Show both, each result once. For `EXPLAIN`
   output, leave out values that change from run to run unless they are the
   point, for example with `COSTS OFF, TIMING OFF, SUMMARY OFF`.
@@ -81,10 +85,12 @@ it when they're relevant. Name the crashing process: the postmaster, a
 postgres backend, a tserver or a master. Say whether it is an assertion in a
 debug build or a crash in a release build.
 
-**Concurrency.** If the interleaving is known, show it as a step table: one
-column per session, one numbered row per step, with the isolation level in
-each column header. Mark blocking with ⋯ and resumption with ↳ (plain
-Unicode, not emoji), and put the expected result next to the actual one.
+**Concurrency.** If the SQL block in Repro runs all the sessions itself, for
+example through `dblink`, add no step table. Otherwise, if the interleaving
+is known, show it as a step table: one column per session, one numbered row
+per step, with the isolation level in each column header. Mark blocking
+with ⋯ and resumption with ↳ (plain Unicode, not emoji), and put the
+expected result next to the actual one.
 
 | # | S1 (READ COMMITTED) | S2 (READ COMMITTED) |
 |---|---|---|
