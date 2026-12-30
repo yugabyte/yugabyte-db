@@ -143,6 +143,20 @@ public class ProvisionUniverseNodesTest extends CommissionerBaseTest {
   }
 
   @Test
+  public void testOnpremYugabyteSshUserRejected() {
+    setupOnPremUniverse(false /* skipProvisioning */);
+    onPremProvider.getDetails().sshUser = "yugabyte";
+    onPremProvider.save();
+    ProvisionUniverseNodesParams params = createTaskParams();
+    params.expectedUniverseVersion = -1;
+    TaskInfo taskInfo = submitTask(params);
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getErrorMessage(),
+        taskInfo.getErrorMessage().contains("SSH user cannot be 'yugabyte'"));
+  }
+
+  @Test
   public void testValidateParamsAwsProviderAllowed() {
     ProvisionUniverseNodesParams params = createTaskParams();
     TaskInfo taskInfo = submitTask(params);

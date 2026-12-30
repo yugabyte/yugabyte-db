@@ -610,6 +610,18 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
   }
 
   @Test
+  public void testAddNodeOnPremYugabyteSshUserRejected() {
+    onPremProvider.getDetails().sshUser = "yugabyte";
+    onPremProvider.save();
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                submitTask(onPremUniverse.getUniverseUUID(), onPremProvider, DEFAULT_NODE_NAME, 3));
+    assertThat(e.getMessage(), containsString("SSH user cannot be 'yugabyte'"));
+  }
+
+  @Test
   public void testAddNodeOnPremSuccessForDecommissionedNode() throws Exception {
     mockWaits(mockClient, 4);
     decomissionOnPremNode(DEFAULT_NODE_NAME);

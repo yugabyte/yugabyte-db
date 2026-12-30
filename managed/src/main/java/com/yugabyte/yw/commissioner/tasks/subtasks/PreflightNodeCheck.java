@@ -150,6 +150,7 @@ public class PreflightNodeCheck extends NodeTaskBase {
         runYnpPreflightChecks(provider, instance, nodeAgent, getUniverse());
       }
     } else {
+      provider.checkProvisioningSshUser();
       // Purge node agent to avoid interference with preflight checks.
       NodeAgent.maybeGetByIp(instance.getDetails().ip).ifPresent(n -> nodeAgentManager.purge(n));
       // Sudo access is available, and YNP is not set up yet.

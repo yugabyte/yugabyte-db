@@ -15,6 +15,7 @@ import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.CloudBootstrap;
 import com.yugabyte.yw.commissioner.tasks.CloudBootstrap.Params.PerRegionMetadata;
+import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.RuntimeConfigCacheInvalidator;
@@ -657,6 +658,20 @@ public class Provider extends Model {
   @JsonIgnore
   public boolean isNonManualOnprem() {
     return getCloudCode() == CloudType.onprem && !getDetails().skipProvisioning;
+  }
+
+  // Provisioning copies the SSH user's authorized_keys to the yugabyte user, which empties the file
+  // when both are the same user.
+  public void checkProvisioningSshUser() {
+    if (isNonManualOnprem() && NodeManager.YUGABYTE_USER.equals(getDetails().sshUser)) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format(
+              "Provider %s: the SSH user cannot be '%s' when YugabyteDB Anywhere provisions the"
+                  + " nodes. It must be another user with passwordless sudo. To change it on a"
+                  + " provider that is in use, contact Yugabyte Support.",
+              getName(), NodeManager.YUGABYTE_USER));
+    }
   }
 
   /**
