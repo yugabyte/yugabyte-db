@@ -309,3 +309,10 @@ SELECT $$
 :P /*+IndexScan(vectors)*/ SELECT v FROM vectors WHERE v @@ '''c-'':*' ORDER BY i;
 $$ AS query \gset
 \i :run_query
+
+-- With yb_enable_cbo on and statistics, the planner also asks for the range of
+-- the prefix, to estimate the rows that the scan fetches.  Test that planning
+-- does not fail: only the scan raises the error.
+SET yb_enable_cbo = on;
+ANALYZE vectors;
+EXPLAIN (COSTS OFF) /*+IndexScan(vectors)*/ SELECT v FROM vectors WHERE v @@ '''c-'':*' ORDER BY i;
