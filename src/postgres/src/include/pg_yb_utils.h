@@ -418,18 +418,6 @@ extern void YBInitPostgresBackend(const char *program_name, const YbcPgInitPostg
 extern void YBOnPostgresBackendShutdown();
 
 /*
- * Signals PgTxnManager to recreate the transaction. This is used when we need
- * to restart a transaction that failed due to a transaction conflict error.
- */
-extern void YBCRecreateTransaction();
-
-/*
- * Signals PgTxnManager to restart current transaction - pick a new read point, etc.
- * This relies on transaction/session read time already being marked for restart by YB layer.
- */
-extern void YBCRestartTransaction();
-
-/*
  * Commits the current YugaByte-level transaction (if any).
  */
 extern void YBCCommitTransaction();
@@ -1790,6 +1778,7 @@ extern Oid	YbGetSQLIncrementCatalogVersionsFunctionOid();
 extern bool YbIsReadCommittedTxn();
 extern bool YbSkipPgSnapshotManagement();
 
+extern YbOptionalReadPointHandle YbMakeReadPointHandle(YbcReadPointHandle read_point);
 extern YbOptionalReadPointHandle YbBuildCurrentReadPointHandle();
 extern void YbUseSnapshotReadTime(uint64_t read_time);
 extern YbOptionalReadPointHandle YbRegisterSnapshotReadTime(uint64_t read_time);

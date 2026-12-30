@@ -26,6 +26,7 @@
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
 
+#include "yb/util/atomic.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/metrics.h"
 #include "yb/util/scope_exit.h"
@@ -46,6 +47,7 @@ DECLARE_bool(enable_load_balancing);
 DECLARE_bool(enable_wait_queues);
 DECLARE_bool(pg_client_use_shared_memory);
 DECLARE_bool(TEST_fail_in_apply_if_no_metadata);
+DECLARE_bool(TEST_request_unknown_tables_during_perform);
 DECLARE_bool(TEST_running_test);
 DECLARE_bool(yb_enable_read_committed_isolation);
 DECLARE_bool(ysql_enable_packed_row);
@@ -1357,7 +1359,7 @@ TEST_F(PgTxnTest, ColumnTombstoneCollectedByPartialCompaction) {
       "1, NULL");
 }
 
-class PgExplicitSessionCommandsTest : public PgTxnTest {
+class PgSessionOpsTest : public PgTxnTest {
  protected:
   void SetUp() override {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_read_committed_isolation) = true;
@@ -1365,25 +1367,20 @@ class PgExplicitSessionCommandsTest : public PgTxnTest {
   }
 };
 
-// The transaction and the read point of each request come from the commands in it:
-// - a catalog read is the first request of a SERIALIZABLE transaction, so the read point is used by
-//   a distributed transaction that starts with the same request;
-// - a cursor keeps its read point while later statements use newer ones, and after the transaction;
-// - two SERIALIZABLE transactions must conflict, and a REPEATABLE READ snapshot must not move.
 // The session is told once about a transaction, its DocDB transaction and its read point. Statements
-// that bring nothing new send no command.
-TEST_F_EX(PgTxnTest, SessionCommandsAreSentOnce, PgExplicitSessionCommandsTest) {
+// that bring nothing new send no session op.
+TEST_F_EX(PgTxnTest, SessionOpsAreSentOnce, PgSessionOpsTest) {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
   ASSERT_OK(conn.Execute("INSERT INTO t SELECT i, 0 FROM generate_series(1, 100) i"));
 
-  // Background sessions use READ COMMITTED, so the isolation level tells which commands are ours.
+  // Background sessions use READ COMMITTED, so the isolation level tells which ops are ours.
   std::atomic<IsolationLevel> isolation_of_test{IsolationLevel::NON_TRANSACTIONAL};
-  std::atomic<int> commands{0};
+  std::atomic<int> num_ops{0};
   auto& sync_point = *SyncPoint::GetInstance();
-  sync_point.SetCallBack("PgClientSession::ExecuteSessionCommand", [&](void* isolation) {
+  sync_point.SetCallBack("PgClientSession::ExecuteSessionOp", [&](void* isolation) {
     if (*static_cast<IsolationLevel*>(isolation) == isolation_of_test) {
-      ++commands;
+      ++num_ops;
     }
   });
   sync_point.EnableProcessing();
@@ -1396,24 +1393,82 @@ TEST_F_EX(PgTxnTest, SessionCommandsAreSentOnce, PgExplicitSessionCommandsTest) 
        {IsolationLevel::SNAPSHOT_ISOLATION, IsolationLevel::SERIALIZABLE_ISOLATION}) {
     SCOPED_TRACE(IsolationLevel_Name(isolation));
     isolation_of_test = isolation;
-    commands = 0;
+    num_ops = 0;
     ASSERT_OK(conn.StartTransaction(isolation));
     // Loads the catalog cache, which uses read points of its own, and begins everything.
     ASSERT_NO_FATALS(run(1));
     ASSERT_NO_FATALS(run(2));
-    ASSERT_GT(commands.load(), 0);
-    commands = 0;
+    ASSERT_GT(num_ops.load(), 0);
+    num_ops = 0;
     for (int k = 3; k != 13; ++k) {
       ASSERT_NO_FATALS(run(k));
     }
-    ASSERT_EQ(commands.load(), 0);
+    ASSERT_EQ(num_ops.load(), 0);
     ASSERT_OK(conn.RollbackTransaction());
   }
   sync_point.DisableProcessing();
   sync_point.ClearAllCallBacks();
 }
 
-TEST_F_EX(PgTxnTest, ExplicitSessionCommands, PgExplicitSessionCommandsTest) {
+// In READ COMMITTED each statement has read points of its own. They are closed when it ends, and not
+// only at the end of the transaction.
+TEST_F_EX(PgTxnTest, ReadPointsAreClosed, PgSessionOpsTest) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 0)"));
+  std::atomic<size_t> max_read_points{0};
+  auto& sync_point = *SyncPoint::GetInstance();
+  sync_point.SetCallBack("PgClientSession::UseReadPoint", [&](void* num_read_points) {
+    UpdateAtomicMax(&max_read_points, *static_cast<size_t*>(num_read_points));
+  });
+  sync_point.EnableProcessing();
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::READ_COMMITTED));
+  constexpr auto kNumStatements = 100;
+  for (int i = 0; i != kNumStatements; ++i) {
+    ASSERT_OK(conn.Execute("UPDATE t SET v = v + 1 WHERE k = 1"));
+  }
+  ASSERT_OK(conn.CommitTransaction());
+  sync_point.DisableProcessing();
+  sync_point.ClearAllCallBacks();
+  LOG(INFO) << "Read points: " << max_read_points.load();
+  ASSERT_GT(max_read_points.load(), 0);
+  ASSERT_LT(max_read_points.load(), 10);
+}
+
+// A request can fail before the session runs its ops, here because a table is not found. The
+// transaction goes on after ROLLBACK TO, so the next request has to send the ops again.
+TEST_F_EX(PgTxnTest, SessionOpsOfFailedRequest, PgSessionOpsTest) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 0)"));
+  const auto read = [&conn] { return conn.FetchRow<int32_t>("SELECT v FROM t WHERE k = 1"); };
+  // Loads the catalog cache.
+  ASSERT_OK(read());
+  ASSERT_OK(conn.Execute("UPDATE t SET v = 1 WHERE k = 1"));
+
+  for (const auto isolation :
+       {IsolationLevel::READ_COMMITTED, IsolationLevel::SNAPSHOT_ISOLATION,
+        IsolationLevel::SERIALIZABLE_ISOLATION}) {
+    SCOPED_TRACE(IsolationLevel_Name(isolation));
+    ASSERT_OK(conn.StartTransaction(isolation));
+    ASSERT_OK(conn.Execute("SAVEPOINT a"));
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_request_unknown_tables_during_perform) = true;
+    ASSERT_NOK(read());
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_request_unknown_tables_during_perform) = false;
+    ASSERT_OK(conn.Execute("ROLLBACK TO a"));
+    const auto value = ASSERT_RESULT(read());
+    ASSERT_OK(conn.Execute("UPDATE t SET v = v + 1 WHERE k = 1"));
+    ASSERT_OK(conn.CommitTransaction());
+    ASSERT_EQ(ASSERT_RESULT(read()), value + 1);
+  }
+}
+
+// The transaction and the read point of each request come from the ops before it:
+// - a catalog read is the first request of a SERIALIZABLE transaction, so the read point is used by
+//   a distributed transaction that starts with the same request;
+// - a cursor keeps its read point while later statements use newer ones, and after the transaction;
+// - two SERIALIZABLE transactions must conflict, and a REPEATABLE READ snapshot must not move.
+TEST_F_EX(PgTxnTest, SessionOps, PgSessionOpsTest) {
   auto setup_conn = ASSERT_RESULT(Connect());
   ASSERT_OK(setup_conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
   ASSERT_OK(setup_conn.Execute("INSERT INTO t SELECT i, 0 FROM generate_series(1, 10) i"));

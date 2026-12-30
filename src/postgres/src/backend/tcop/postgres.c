@@ -6343,18 +6343,14 @@ yb_restart_current_stmt(int attempt, bool is_read_restart)
 	/* TODO(read committed): remove this once the feature is GA */
 	Assert(!strcmp(GetCurrentTransactionName(),
 				   YB_READ_COMMITTED_INTERNAL_SUB_TXN_NAME));
+	if (is_read_restart)
+		YbXactStateStartReadRestartRetry();
 	RollbackAndReleaseCurrentSubTransaction();
 	YbBeginInternalSubTransactionForReadCommittedStatement();
 
-	if (is_read_restart)
-	{
-		HandleYBStatus(YBCPgRestartReadPoint());
-	}
-	else
-	{
-		YbXactStateNewReadPoint(false /* is_catalog_snapshot */ );
+	YbXactStateNewReadPoint(false /* is_catalog_snapshot */ );
+	if (!is_read_restart)
 		yb_maybe_sleep_on_txn_conflict(attempt);
-	}
 }
 
 static void
@@ -6371,6 +6367,9 @@ yb_restart_transaction(int attempt, bool is_read_restart)
 	 */
 	smgrDoPendingDeletes(false);
 
+	if (is_read_restart)
+		YbXactStateStartReadRestartRetry();
+
 	/*
 	 * The txn might or might not have performed writes. Reset the state in
 	 * either case to avoid checking/tracking if a write could have been
@@ -6382,7 +6381,7 @@ yb_restart_transaction(int attempt, bool is_read_restart)
 
 	if (is_read_restart)
 	{
-		YBCRestartTransaction();
+		YbXactStateRetry(true /* is_read_restart */ );
 	}
 	else
 	{
@@ -6392,7 +6391,7 @@ yb_restart_transaction(int attempt, bool is_read_restart)
 		 * YB transaction so that when we retry, we re-use the same priority for the new YB transaction.
 		 * Note that priorities are only used for Fail-on-Conflict concurrency control mode.
 		 */
-		YBCRecreateTransaction();
+		YbXactStateRetry(false /* is_read_restart */ );
 
 		/*
 		 * YBCRestartWriteTransaction() above already rolled back any open
@@ -6601,7 +6600,7 @@ yb_exec_query_wrapper(MemoryContext exec_context,
 	YbResetRetryCounts();
 
 	if (IsYugaByteEnabled())
-		YBCPgEndReadRestartRetry();
+		YbXactStateEndReadRestartRetry();
 
 	/*
 	 * Reset the flag that tracks whether a non-atomic (in-procedure) COMMIT

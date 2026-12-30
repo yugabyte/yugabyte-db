@@ -417,6 +417,8 @@ typedef struct {
   // The read point in use, and the oldest one that a snapshot had when the transaction started.
   uint64_t read_point;
   uint64_t oldest_read_point;
+  // The query is retried after a read restart, which this read point faced. Otherwise invalid.
+  uint64_t restarted_read_point;
   // Applies only while read_only is set.
   bool follower_reads;
   int32_t follower_read_staleness_ms;
@@ -604,6 +606,7 @@ typedef struct {
   uint64_t session_id;
   uint64_t txn_serial_no;
   uint64_t read_time_serial_no;
+  uint64_t oldest_read_time_serial_no;
   uint32_t active_sub_transaction_id;
 } YbcPgSessionState;
 

@@ -46,10 +46,9 @@ Status PatchStatus(const Status& status, const PgObjectIds& relations) {
 } // namespace
 
 PerformFuture::PerformFuture(
-    PerformResultFuture&& future, PgObjectIds&& relations,
-    std::optional<SessionKnowledge> knowledge_after_request)
+    PerformResultFuture&& future, PgObjectIds&& relations, PgSessionOps::Sent&& session_ops)
     : future_(std::move(future)), relations_(std::move(relations)),
-      knowledge_after_request_(knowledge_after_request) {
+      session_ops_(std::move(session_ops)) {
 }
 
 PerformFuture::~PerformFuture() {
@@ -58,6 +57,9 @@ PerformFuture::~PerformFuture() {
     // This is possible in case of error handling. Transaction will be rolled back in this case.
     // We have to be sure that all requests are completed before performing rollback.
     future_.Wait();
+    if (const auto result = future_.Get(); !result.ok() || !result->status.ok()) {
+      session_ops_.PutBack();
+    }
   }
 }
 
@@ -73,9 +75,12 @@ Result<PerformFuture::Data> PerformFuture::Get(PgSession& session) {
   // Make sure Valid method will return false before thread will be blocked on call future.get()
   // This requirement is not necessary after fixing of #12884.
   auto future = std::move(future_);
-  auto result = VERIFY_RESULT(future.Get());
+  auto future_result = future.Get();
+  if (!future_result.ok() || !future_result->status.ok()) {
+    session_ops_.PutBack();
+  }
+  auto result = VERIFY_RESULT(std::move(future_result));
   RETURN_NOT_OK(PatchStatus(result.status, relations_));
-  session.ConfirmSessionKnowledge(knowledge_after_request_);
   session.TrySetCatalogReadPoint(result.catalog_read_time);
   auto& metrics = session.metrics();
   for (const auto& op : result.operations) {

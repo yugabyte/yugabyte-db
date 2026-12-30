@@ -40,7 +40,7 @@
 #include "yb/yql/pggate/pg_callbacks.h"
 #include "yb/yql/pggate/pg_gate_fwd.h"
 #include "yb/yql/pggate/pg_setup_perform_options_accessor_tag.h"
-#include "yb/yql/pggate/pg_session_knowledge.h"
+#include "yb/yql/pggate/pg_session_ops.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
 
@@ -80,11 +80,21 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   Status CalculateIsolation(
       bool read_only_op, YbcTxnPriorityRequirement txn_priority_requirement,
       IsLocalObjectLockOp is_local_object_lock_op = IsLocalObjectLockOp::kFalse);
-  // Used by query layer retries. Both apply the change on the tserver before returning.
-  Status RecreateTransaction(SetupPerformOptionsAccessorTag tag);
-  Status RestartTransaction(SetupPerformOptionsAccessorTag tag);
-  void SetReadRestartRetry(bool value) { is_read_restart_retry_ = value; }
-  bool IsReadRestartRetryInProgress() const { return is_read_restart_retry_; }
+  // For the retry of the whole transaction. The abort is not buffered, because others wait for the
+  // locks, and Postgres can sleep before the retry.
+  Status AbortTransactionForRetry(bool is_read_restart);
+  // Postgres started a new transaction, see YbcPgTxnState.
+  void AddBeginTransaction();
+  // A parallel worker continues with the transaction of its leader.
+  void JoinTransaction();
+  void CreateReadPoint(YbcReadPointHandle read_point, IsCatalogSnapshot is_catalog_snapshot);
+  // To the one in YbcPgTxnState.
+  void SwitchReadPoint();
+
+  PgSessionOps& session_ops() { return *session_ops_; }
+  PgSessionOps::Sent TakeSessionOps() { return session_ops_->Take(); }
+  // For a request that cannot take the session ops along. Uses the options of the request.
+  Status SendSessionOps(const tserver::PgPerformOptionsPB& options);
   Status SetDdlStateInPlainTransaction();
   Status CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info);
   Status AbortPlainTransaction();
@@ -137,14 +147,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
       std::optional<ReadTimeAction> read_time_action = {},
       SkipReadTimeOptions skip_read_time_options = SkipReadTimeOptions::kFalse,
       IsCatalogSnapshot is_catalog_snapshot = IsCatalogSnapshot::kFalse);
-
-  // What the session will know after it executed the request that SetupPerformOptions was called for.
-  // Pass it to ConfirmSessionKnowledge after a successful response. Not for a request that the
-  // session can answer without executing the commands.
-  std::optional<SessionKnowledge> TakeKnowledgeAfterRequest() {
-    return std::exchange(knowledge_after_request_, std::nullopt);
-  }
-  void ConfirmSessionKnowledge(const std::optional<SessionKnowledge>& knowledge);
 
   double GetTransactionPriority() const;
   YbcTxnPriorityRequirement GetTransactionPriorityType() const;
@@ -208,9 +210,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
       const YbcObjectLockId& lock_id, docdb::ObjectLockFastpathLockType lock_type);
   void ClearHeldObjectLocks();
   void StartNewSession();
-  using RetryRequestPB = tserver::PgRestartTransactionForRetryRequestPB;
-  Status RestartTransactionForRetry(
-      SetupPerformOptionsAccessorTag tag, RetryRequestPB::Kind kind);
   Status SetupSeparateDdlReadTimeOptions(
       tserver::PgPerformOptionsPB::ReadTimeOptionsPB& read_time_options,
       SkipReadTimeOptions skip_read_time_options, IsCatalogSnapshot is_catalog_snapshot) const;
@@ -218,6 +217,9 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   bool ShouldClamp() const;
   void ClampCatalogReadTime(
       tserver::PgPerformOptionsPB::ReadTimeOptionsPB& read_time_options) const;
+  bool IsReadRestartRetry() const {
+    return txn_state().restarted_read_point != YbcInvalidReadPointHandle;
+  }
   Status CheckConflictsAcrossReadTimeOptions(
       std::optional<ReadTimeAction> read_time_action,
       NonTransactionalWrites ops_has_non_transactional_writes, bool has_read_time) const;
@@ -233,19 +235,19 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
 
   Status FinishPlainTransaction(
       Commit commit, const std::optional<PgDdlCommitInfo>& ddl_commit_info);
+  Status SendFinishPlainTransaction(
+      Commit commit, const std::optional<PgDdlCommitInfo>& ddl_commit_info);
 
+  tserver::PgReadTimePB MakeReadTime(tserver::ReadTimeSource source) const;
   tserver::ReadTimeSource GetReadTimeSource(
       IsCatalogSnapshot is_catalog_snapshot, std::optional<ReadTimeAction> read_time_action) const;
-  // Names the transaction and read point of the request, and adds a command for each thing that the
-  // session does not know yet.
-  Status AddSessionCommands(
+  // Names the transaction and read point of the request, and says how the read point gets its read
+  // time.
+  Status SetupPlainSessionOptions(
       tserver::PgPerformOptionsPB& options,
       NonTransactionalWrites ops_has_non_transactional_writes,
       std::optional<ReadTimeAction> read_time_action, SkipReadTimeOptions skip_read_time_options,
       IsCatalogSnapshot is_catalog_snapshot);
-
-  // The session forgets its transaction, for example at the end.
-  void ForgetSessionKnowledge();
 
   Status ExitSeparateDdlTxnMode(const std::optional<PgDdlCommitInfo>& commit_info);
 
@@ -268,11 +270,8 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
 
   std::optional<YbcReadPointHandle> catalog_read_point_;
 
-  // What the session knows for sure, and what it will know after the last request was executed.
-  SessionKnowledge session_knowledge_;
-  std::optional<SessionKnowledge> knowledge_after_request_;
-  // The query is retried after a read restart, see PgSessionCommandPB::UseReadPointPB.
-  bool is_read_restart_retry_ = false;
+  // Shared with the Performs that are on their way, which put their ops back if they fail.
+  const std::shared_ptr<PgSessionOps> session_ops_ = std::make_shared<PgSessionOps>();
   bool in_txn_blk_ = false;
   bool read_only_stmt_ = false;
 

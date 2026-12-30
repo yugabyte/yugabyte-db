@@ -55,6 +55,7 @@
 
 #include "yb/yql/pggate/pg_doc_metrics.h"
 #include "yb/yql/pggate/pg_gate_fwd.h"
+#include "yb/yql/pggate/pg_session_ops.h"
 #include "yb/yql/pggate/pg_tools.h"
 
 namespace yb::pggate {
@@ -275,10 +276,6 @@ class PgClient {
 
   Status RollbackToSubTransaction(SubTransactionId id, tserver::PgPerformOptionsPB* options);
 
-  Result<tserver::PgRestartTransactionForRetryResponsePB> RestartTransactionForRetry(
-      tserver::PgPerformOptionsPB* options,
-      tserver::PgRestartTransactionForRetryRequestPB::Kind kind);
-
   Status ValidatePlacement(tserver::PgValidatePlacementRequestPB* req);
 
   Result<client::TableSizeInfo> GetTableDiskSize(const PgObjectId& table_oid);
@@ -319,8 +316,10 @@ class PgClient {
 
   Status DeleteDBSequences(int64_t db_oid);
 
+  // The session ops go first.
   PerformResultFuture PerformAsync(
-      tserver::PgPerformOptionsPB* options, PgsqlOps&& operations, PgDocMetrics& metrics);
+      tserver::PgPerformOptionsPB* options, const PgSessionOps::Ops& session_ops,
+      PgsqlOps&& operations);
 
   bool TryAcquireObjectLockInSharedMemory(
       SubTransactionId subtxn_id, const YbcObjectLockId& lock_id,
@@ -333,7 +332,8 @@ class PgClient {
 
   Status AcquireObjectLock(
       tserver::PgPerformOptionsPB* options, const YbcObjectLockId& lock_id, YbcObjectLockMode mode,
-      bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid);
+      bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid,
+      const PgSessionOps::Ops& session_ops);
 
   Result<bool> CheckIfPitrActive();
 

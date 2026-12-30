@@ -634,11 +634,12 @@ LaunchParallelWorkers(ParallelContext *pcxt)
 	if (IsYugaByteEnabled())
 	{
 		/*
-		 * Workers don't get the read limit caps of a read restart retry, so
-		 * their reads would get fresh uncertainty windows and could keep
-		 * restarting. Hence, while retrying, proceed without parallel workers.
+		 * The read points that a worker creates don't inherit the read limits
+		 * of a read restart retry, so their reads would get fresh uncertainty
+		 * windows and could keep restarting. Hence, while retrying, proceed
+		 * without parallel workers.
 		 */
-		if (YBCPgIsReadRestartRetryInProgress())
+		if (YbGetXactState()->restarted_read_point != YbcInvalidReadPointHandle)
 			return;
 		YBFlushBufferedOperations(YBCMakeFlushDebugContextParallelWorkers());
 		YbXactStateEnsureReadPoint();
@@ -1592,8 +1593,8 @@ ParallelWorkerMain(Datum main_arg)
 
 	if (fps->parallel_master_is_yb_session)
 	{
-		YBCRestorePgSessionState(&fps->parallel_master_yb_session_state);
 		YbXactStateRestore(&fps->parallel_master_yb_session_state);
+		YBCRestorePgSessionState(&fps->parallel_master_yb_session_state);
 	}
 
 	/*

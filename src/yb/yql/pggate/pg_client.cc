@@ -565,12 +565,10 @@ struct PerformData : public PgClientData<tserver::LWPgPerformRequestPB,
                                          PerformResult,
                                          tserver::PgSharedExchangeReqType::PERFORM> {
   PgsqlOps operations;
-  PgDocMetrics& metrics;
 
   PerformData(
-      const tserver::LWPgPerformRequestPB& req_, ThreadSafeArena* arena, PgsqlOps&& operations_,
-      PgDocMetrics& metrics_)
-      : PgClientData(req_, arena), operations(std::move(operations_)), metrics(metrics_) {}
+      const tserver::LWPgPerformRequestPB& req_, ThreadSafeArena* arena, PgsqlOps&& operations_)
+      : PgClientData(req_, arena), operations(std::move(operations_)) {}
 
   Status Process() {
     auto& responses = *resp.mutable_responses();
@@ -1002,21 +1000,6 @@ class PgClient::Impl : public BigDataFetcher {
     return ResponseStatus(resp);
   }
 
-  Result<tserver::PgRestartTransactionForRetryResponsePB> RestartTransactionForRetry(
-      tserver::PgPerformOptionsPB* options,
-      tserver::PgRestartTransactionForRetryRequestPB::Kind kind) {
-    tserver::PgRestartTransactionForRetryRequestPB req;
-    req.set_session_id(session_id_);
-    options->Swap(req.mutable_options());
-    req.set_kind(kind);
-
-    tserver::PgRestartTransactionForRetryResponsePB resp;
-    RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::RestartTransactionForRetry,
-        req, resp, PggateRPC::kRestartTransactionForRetry));
-    RETURN_NOT_OK(ResponseStatus(resp));
-    return resp;
-  }
-
   Status InsertSequenceTuple(int64_t db_oid,
                              int64_t seq_oid,
                              uint64_t ysql_catalog_version,
@@ -1219,8 +1202,13 @@ class PgClient::Impl : public BigDataFetcher {
   }
 
   PerformResultFuture PerformAsync(
-      tserver::PgPerformOptionsPB* options, PgsqlOps&& operations, PgDocMetrics& metrics) {
-    auto& arena = operations.front()->arena();
+      tserver::PgPerformOptionsPB* options, const PgSessionOps::Ops& session_ops,
+      PgsqlOps&& operations) {
+    // pggate waits for a Perform that has session ops only, so its arena can be used again.
+    if (operations.empty()) {
+      session_ops_arena_.Reset(ResetMode::kKeepLast);
+    }
+    auto& arena = operations.empty() ? session_ops_arena_ : operations.front()->arena();
     tserver::LWPgPerformRequestPB req(&arena);
     req.set_session_id(session_id_);
     *req.mutable_options() = std::move(*options);
@@ -1234,16 +1222,18 @@ class PgClient::Impl : public BigDataFetcher {
       LOG(INFO) << "Emulating lost of operation with serial_no=" << lost_serial_no;
     }
 
+    AddSessionOps(session_ops, *req.mutable_ops());
     PrepareOperations(&req, operations);
     auto method = [](auto* proxy, const auto& req, auto* resp, auto* controller, auto callback) {
       proxy->PerformAsync(req, resp, controller, std::move(callback));
     };
-    return PrepareAndSend<PerformData>(method, req, &arena, std::move(operations), metrics);
+    return PrepareAndSend<PerformData>(method, req, &arena, std::move(operations));
   }
 
   Status AcquireObjectLock(
       tserver::PgPerformOptionsPB* options, const YbcObjectLockId& lock_id,
-      YbcObjectLockMode mode, bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid) {
+      YbcObjectLockMode mode, bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid,
+      const PgSessionOps::Ops& session_ops) {
     object_locks_arena_.Reset(ResetMode::kKeepLast);
     tserver::LWPgAcquireObjectLockRequestPB req(&object_locks_arena_);
     req.set_session_id(session_id_);
@@ -1259,6 +1249,7 @@ class PgClient::Impl : public BigDataFetcher {
     const auto lock_type = static_cast<tserver::ObjectLockMode>(mode);
     req.set_lock_type(lock_type);
     req.set_is_session_lock(is_session_lock);
+    AddSessionOps(session_ops, *req.mutable_session_ops());
 
     auto method = [](auto* proxy, const auto& req, auto* resp, auto* controller, auto callback) {
       proxy->AcquireObjectLockAsync(req, resp, controller, std::move(callback));
@@ -1336,6 +1327,12 @@ class PgClient::Impl : public BigDataFetcher {
 
   void SetBigSharedMemoryResponsePending(bool pending) override {
     big_shared_memory_response_pending_ = pending;
+  }
+
+  static void AddSessionOps(const PgSessionOps::Ops& session_ops, auto& ops) {
+    for (const auto& op : session_ops) {
+      ops.emplace_back() = op.pb;
+    }
   }
 
   void PrepareOperations(tserver::LWPgPerformRequestPB* req, const PgsqlOps& operations) {
@@ -2238,6 +2235,7 @@ class PgClient::Impl : public BigDataFetcher {
   std::optional<BigSharedMemoryDescriptor> big_shared_memory_;
   bool big_shared_memory_response_pending_ = false;
   ThreadSafeArena object_locks_arena_;
+  ThreadSafeArena session_ops_arena_;
   RequestSequenceNum request_sequence_num_;
   ClusterConfig cluster_config_;
 };
@@ -2410,12 +2408,6 @@ Status PgClient::RollbackToSubTransaction(
   return impl_->RollbackToSubTransaction(id, options);
 }
 
-Result<tserver::PgRestartTransactionForRetryResponsePB> PgClient::RestartTransactionForRetry(
-    tserver::PgPerformOptionsPB* options,
-    tserver::PgRestartTransactionForRetryRequestPB::Kind kind) {
-  return impl_->RestartTransactionForRetry(options, kind);
-}
-
 Status PgClient::ValidatePlacement(tserver::PgValidatePlacementRequestPB* req) {
   return impl_->ValidatePlacement(req);
 }
@@ -2483,8 +2475,9 @@ Status PgClient::DeleteDBSequences(int64_t db_oid) {
 }
 
 PerformResultFuture PgClient::PerformAsync(
-    tserver::PgPerformOptionsPB* options, PgsqlOps&& operations, PgDocMetrics& metrics) {
-  return impl_->PerformAsync(options, std::move(operations), metrics);
+    tserver::PgPerformOptionsPB* options, const PgSessionOps::Ops& session_ops,
+    PgsqlOps&& operations) {
+  return impl_->PerformAsync(options, session_ops, std::move(operations));
 }
 
 bool PgClient::TryAcquireObjectLockInSharedMemory(
@@ -2503,8 +2496,9 @@ bool PgClient::IsObjectLockSharedStateEnabled() {
 
 Status PgClient::AcquireObjectLock(
     tserver::PgPerformOptionsPB* options, const YbcObjectLockId& lock_id, YbcObjectLockMode mode,
-    bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid) {
-  return impl_->AcquireObjectLock(options, lock_id, mode, is_session_lock, tablespace_oid);
+    bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid,
+    const PgSessionOps::Ops& session_ops) {
+  return impl_->AcquireObjectLock(options, lock_id, mode, is_session_lock, tablespace_oid, session_ops);
 }
 
 Result<bool> PgClient::CheckIfPitrActive() {

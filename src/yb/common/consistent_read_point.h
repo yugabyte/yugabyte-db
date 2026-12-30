@@ -108,6 +108,8 @@ class ConsistentReadPoint {
   class Momento {
    public:
     const ReadHybridTime& read_time() const { return read_time_; }
+    // Per tablet local limits for a restart. Empty if no restart is required.
+    const HybridTimeMap& restarts() const { return restarts_; }
 
    private:
     Momento(const ReadHybridTime& read_time,

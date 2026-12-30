@@ -2020,12 +2020,12 @@ YbcStatus YBCPgBeginTransaction(int64_t start_time, uint64_t origination_time) {
   return ToYBCStatus(pgapi->BeginTransaction(start_time, origination_time));
 }
 
-YbcStatus YBCPgRecreateTransaction() {
-  return ToYBCStatus(pgapi->RecreateTransaction());
+YbcStatus YBCPgAbortTransactionForRetry(bool is_read_restart) {
+  return ToYBCStatus(pgapi->AbortTransactionForRetry(is_read_restart));
 }
 
-YbcStatus YBCPgRestartTransaction() {
-  return ToYBCStatus(pgapi->RestartTransaction());
+void YBCPgBeginRetriedTransaction() {
+  pgapi->BeginRetriedTransaction();
 }
 
 double YBCGetTransactionPriority() {
@@ -2041,16 +2041,20 @@ uint64_t YBCGetMaxRpcResponseSize() {
       FLAGS_rpc_max_message_size * FLAGS_max_buffer_size_to_rpc_limit_ratio);
 }
 
-YbcStatus YBCPgRestartReadPoint() {
-  return ToYBCStatus(pgapi->RestartReadPoint());
+void YBCPgCreateReadPoint(YbcReadPointHandle read_point, bool is_catalog_snapshot) {
+  pgapi->CreateReadPoint(read_point, is_catalog_snapshot);
 }
 
-void YBCPgEndReadRestartRetry() {
-  pgapi->EndReadRestartRetry();
+void YBCPgSwitchReadPoint() {
+  pgapi->SwitchReadPoint();
 }
 
-bool YBCPgIsReadRestartRetryInProgress() {
-  return pgapi->IsReadRestartRetryInProgress();
+void YBCPgCloseReadPoint(YbcReadPointHandle read_point) {
+  pgapi->CloseReadPoint(read_point);
+}
+
+void YBCPgInheritReadLimits(YbcReadPointHandle read_point, YbcReadPointHandle from) {
+  pgapi->InheritReadLimits(read_point, from);
 }
 
 YbcStatus YBCPgPrepareToCommitPlainTransaction(const YbcPgDdlCommitInfo *ddl_commit_info) {

@@ -50,6 +50,12 @@ static YbcReadPointHandle ensured_read_point = YbcInvalidReadPointHandle;
 /* NULL means the counter of this backend */
 static pg_atomic_uint64 *leader_last_read_point = NULL;
 
+/* The last snapshot of the read point in use was freed. */
+static bool read_point_was_freed = false;
+
+/* A parallel worker does not close the read points up to this one. */
+static YbcReadPointHandle last_read_point_of_leader = YbcInvalidReadPointHandle;
+
 const YbcPgTxnState *
 YbGetXactState(void)
 {
@@ -125,18 +131,22 @@ start_xact_state(void)
 {
 	YbcReadPointHandle oldest = YbGetOldestReadPointHandle();
 
-	reset_xact_state();
 	xact_state.in_progress = true;
 	/* The tserver tells transactions apart by the serial number */
 	++xact_state.txn_serial_no;
 	xact_state.read_point = next_read_point();
+	read_point_was_freed = false;
 
 	/*
-	 * Snapshots can outlive a transaction: the catalog snapshot, and those of a
-	 * COPY that commits after each batch.
+	 * Some read points outlive a transaction: that of the catalog snapshot,
+	 * those of a COPY that commits after each batch, and the one that the retry
+	 * inherits its read limits from.
 	 */
-	xact_state.oldest_read_point =
-		oldest != YbcInvalidReadPointHandle ? oldest : xact_state.read_point;
+	if (oldest == YbcInvalidReadPointHandle)
+		oldest = xact_state.read_point;
+	if (xact_state.restarted_read_point != YbcInvalidReadPointHandle)
+		oldest = Min(oldest, xact_state.restarted_read_point);
+	xact_state.oldest_read_point = oldest;
 	YbXactStateUpdateReadTimeSource();
 }
 
@@ -150,20 +160,61 @@ YbXactStateBegin(void)
 	if (YBCIsInitDbModeEnvVarSet() || xact_state.in_progress)
 		return false;
 
+	reset_xact_state();
 	start_xact_state();
 	return true;
 }
 
-/* The whole transaction is retried. */
+/*
+ * The whole transaction is retried.  After a read restart, its characteristics
+ * stay as they are.
+ */
 void
-YbXactStateRetry(void)
+YbXactStateRetry(bool is_read_restart)
 {
+	HandleYBStatus(YBCPgAbortTransactionForRetry(is_read_restart));
+	if (!is_read_restart)
+		reset_xact_state();
 	start_xact_state();
+	YBCPgBeginRetriedTransaction();
+	if (xact_state.restarted_read_point != YbcInvalidReadPointHandle)
+		YBCPgInheritReadLimits(xact_state.read_point, xact_state.restarted_read_point);
 }
 
+/*
+ * The query faced a read restart and is about to be retried.  The new read
+ * points of the retry inherit the limits of the one in use, so that it
+ * converges.  Must be called before the rollback switches to another one.
+ */
+void
+YbXactStateStartReadRestartRetry(void)
+{
+	YbcReadPointHandle previous = xact_state.restarted_read_point;
+
+	xact_state.restarted_read_point = xact_state.read_point;
+	if (previous != YbcInvalidReadPointHandle)
+		YbCloseReadPointIfUnused(YbMakeReadPointHandle(previous));
+}
+
+/* The retry is over.  Later queries get full uncertainty windows. */
+void
+YbXactStateEndReadRestartRetry(void)
+{
+	YbcReadPointHandle restarted = xact_state.restarted_read_point;
+
+	xact_state.restarted_read_point = YbcInvalidReadPointHandle;
+	if (restarted != YbcInvalidReadPointHandle)
+		YbCloseReadPointIfUnused(YbMakeReadPointHandle(restarted));
+}
+
+/*
+ * A query can end the transaction its retried statement ran in (a procedure's
+ * COMMIT) and start another, whose reads must get full uncertainty windows.
+ */
 static void
 end_xact_state(void)
 {
+	xact_state.restarted_read_point = YbcInvalidReadPointHandle;
 	if (xact_state.in_progress)
 		reset_xact_state();
 }
@@ -259,6 +310,40 @@ YbXactStateEnsureReadPoint(void)
 }
 
 /*
+ * Called when the last snapshot of a read point was freed.  The one in use is
+ * closed when the next one takes over, because buffered writes can still use it.
+ */
+void
+YbXactStateCloseReadPoint(YbcReadPointHandle read_point)
+{
+	if (read_point == xact_state.read_point)
+	{
+		read_point_was_freed = true;
+		return;
+	}
+	if (read_point == xact_state.restarted_read_point ||
+		read_point <= last_read_point_of_leader)
+		return;
+
+	YBCPgCloseReadPoint(read_point);
+}
+
+/*
+ * A read point that never had a snapshot is not closed: SET TRANSACTION SNAPSHOT
+ * gets the read time of the exported snapshot for the read point in use, takes a
+ * new snapshot, and only then gives the first read point to that snapshot.
+ */
+static void
+leave_read_point(YbcReadPointHandle previous)
+{
+	bool		was_freed = read_point_was_freed;
+
+	read_point_was_freed = false;
+	if (was_freed)
+		YbCloseReadPointIfUnused(YbMakeReadPointHandle(previous));
+}
+
+/*
  * A new read point, for a new snapshot.  Catalog operations switch to the read
  * point of the catalog snapshot themselves, others continue with the new one.
  */
@@ -266,15 +351,23 @@ YbcReadPointHandle
 YbXactStateNewReadPoint(bool is_catalog_snapshot)
 {
 	YbcReadPointHandle read_point = next_read_point();
+	YbcReadPointHandle previous = xact_state.read_point;
 
 	if (is_catalog_snapshot)
+	{
+		YBCPgCreateReadPoint(read_point, is_catalog_snapshot);
 		return read_point;
+	}
 
 	xact_state.read_point = read_point;
 	if (xact_state.pg_isolation_level == XACT_READ_COMMITTED &&
 		*YBCGetGFlags()->ysql_rc_force_pick_read_time_on_pg_client)
 		ensured_read_point = read_point;
 	YbXactStateUpdateReadTimeSource();
+	YBCPgCreateReadPoint(read_point, is_catalog_snapshot);
+	if (xact_state.restarted_read_point != YbcInvalidReadPointHandle)
+		YBCPgInheritReadLimits(read_point, xact_state.restarted_read_point);
+	leave_read_point(previous);
 	return read_point;
 }
 
@@ -282,6 +375,8 @@ YbXactStateNewReadPoint(bool is_catalog_snapshot)
 void
 YbXactStateSwitchReadPoint(YbcReadPointHandle read_point)
 {
+	YbcReadPointHandle previous = xact_state.read_point;
+
 	/* The tserver session has forgotten the read times of older ones */
 	if (read_point < xact_state.oldest_read_point)
 		elog(ERROR, "read point " UINT64_FORMAT " is older than the oldest one, " UINT64_FORMAT,
@@ -290,6 +385,8 @@ YbXactStateSwitchReadPoint(YbcReadPointHandle read_point)
 	HandleYBStatus(YBCPgFlushBeforeReadPointChange(read_point));
 	xact_state.read_point = read_point;
 	YbXactStateUpdateReadTimeSource();
+	YBCPgSwitchReadPoint();
+	leave_read_point(previous);
 }
 
 void
@@ -298,6 +395,7 @@ YbXactStateDump(YbcPgSessionState *session_state)
 	session_state->txn_serial_no = xact_state.txn_serial_no;
 	session_state->active_sub_transaction_id = xact_state.active_sub_transaction_id;
 	session_state->read_time_serial_no = xact_state.read_point;
+	session_state->oldest_read_time_serial_no = xact_state.oldest_read_point;
 }
 
 void
@@ -306,6 +404,7 @@ YbXactStateRestore(const YbcPgSessionState *session_state)
 	xact_state.txn_serial_no = session_state->txn_serial_no;
 	xact_state.active_sub_transaction_id = session_state->active_sub_transaction_id;
 	xact_state.read_point = session_state->read_time_serial_no;
-	xact_state.oldest_read_point = session_state->read_time_serial_no;
+	xact_state.oldest_read_point = session_state->oldest_read_time_serial_no;
+	last_read_point_of_leader = pg_atomic_read_u64(leader_last_read_point);
 	YbXactStateUpdateReadTimeSource();
 }

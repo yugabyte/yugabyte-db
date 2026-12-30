@@ -2230,6 +2230,8 @@ void CheckFastPathWriteDeadlockIsDetected(
   auto writer_future = std::async(std::launch::async, [&writer_conn]() -> Status {
     RETURN_NOT_OK(writer_conn.ExecuteFormat(
         "SET statement_timeout = '$0s'", 60 * kTimeMultiplier));
+    // A retry after the deadlock would succeed.
+    RETURN_NOT_OK(writer_conn.Execute("SET yb_max_query_layer_retries = 0"));
     return writer_conn.Execute("UPDATE test SET v = v + 1 WHERE k = 1");
   });
   ASSERT_OK(waiter_log.WaitFor(30s * kTimeMultiplier));
@@ -4743,6 +4745,33 @@ TEST_F(PgObjectLocksFastpathTest, TestReadOnlyTransaction) {
   }
 }
 
+// A lock request takes the waiting session ops along, also create_read_point. The statement must
+// still read what was committed while it waited for the lock, so the read time is picked later.
+TEST_F(PgObjectLocksTestRF1, ReadTimeIsPickedAfterLockWait) {
+  auto holder = ASSERT_RESULT(Connect());
+  ASSERT_OK(holder.Execute("CREATE TABLE test (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(holder.Execute("INSERT INTO test VALUES (1, 0)"));
+  auto reader = ASSERT_RESULT(Connect());
+  // The session picks the read time, not the tablet that serves the read.
+  ASSERT_OK(reader.Execute("SET yb_read_after_commit_visibility = 'relaxed'"));
+  const auto read = [&reader] {
+    return reader.FetchRow<int32_t>("SELECT v FROM test WHERE k = 1");
+  };
+  // Loads the catalog cache.
+  ASSERT_EQ(ASSERT_RESULT(read()), 0);
+
+  ASSERT_OK(holder.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(holder.Execute("LOCK TABLE test IN ACCESS EXCLUSIVE MODE"));
+  ASSERT_OK(holder.Execute("UPDATE test SET v = 1 WHERE k = 1"));
+  ASSERT_OK(reader.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  auto value = std::async(std::launch::async, read);
+  ASSERT_OK(WaitFor(
+      [this] { return NumWaitingLocks() > 0; }, 30s * kTimeMultiplier, "Reader waits"));
+  ASSERT_OK(holder.CommitTransaction());
+  ASSERT_EQ(ASSERT_RESULT(value.get()), 1);
+  ASSERT_OK(reader.CommitTransaction());
+}
+
 // GH #35007, #36262: a statement that is transparently retried must still hold its table locks
 // afterwards, so a conflicting DDL waits for it. Applying a txn restart on the tserver releases all
 // of the session's fastpath locks, so it must happen before the retry re-acquires them.
@@ -4880,7 +4909,7 @@ class PgObjectLocksRetryTest : public PgObjectLocksTestRF1,
 TEST_P(PgObjectLocksRetryTest, TableLocksSurviveReadRestartRetry) {
   auto writer = ASSERT_RESULT(ConnectWriter());
   std::atomic<int> restarts{0};
-  SyncPoint::GetInstance()->SetCallBack("PgClientSession::KeepRestartLimits", [&](void*) {
+  SyncPoint::GetInstance()->SetCallBack("PgClientSession::SaveRestartedReadPoint", [&](void*) {
     ++restarts;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_read_restart_with_probability) = 0;
   });
@@ -4932,7 +4961,7 @@ TEST_P(PgObjectLocksRetryTest, ReadRestartRetryConvergesWithInjectionOn) {
 
   std::atomic<int> restarts{0};
   SyncPoint::GetInstance()->SetCallBack(
-      "PgClientSession::KeepRestartLimits", [&](void*) { ++restarts; });
+      "PgClientSession::SaveRestartedReadPoint", [&](void*) { ++restarts; });
   SyncPoint::GetInstance()->EnableProcessing();
 
   for (const auto isolation :
@@ -4964,7 +4993,7 @@ TEST_P(PgObjectLocksRetryTest, ReadRestartRetryKeepsLocalLimits) {
 
   std::atomic<int> restarts{0};
   SyncPoint::GetInstance()->SetCallBack(
-      "PgClientSession::KeepRestartLimits", [&](void*) { ++restarts; });
+      "PgClientSession::SaveRestartedReadPoint", [&](void*) { ++restarts; });
   // Each tablet's read of the statement first commits a write to every tablet of lim. The write
   // lands after the statement's read time was picked and before this tablet is read.
   std::mutex mutex;
@@ -5014,7 +5043,7 @@ TEST_P(PgObjectLocksRetryTest, ReadRestartRetryLimitsEndWithTheTransaction) {
 
   std::atomic<int> retries{0};
   SyncPoint::GetInstance()->SetCallBack(
-      "PgClientSession::KeepRestartLimits", [&](void*) { ++retries; });
+      "PgClientSession::SaveRestartedReadPoint", [&](void*) { ++retries; });
   SyncPoint::GetInstance()->EnableProcessing();
 
   auto call_with_injection = [&](const std::string& proc) {
@@ -5047,7 +5076,7 @@ TEST_P(PgObjectLocksRetryTest, IndexStaysConsistentUnderRetriedWrites) {
 
   std::atomic<int> retries{0};
   SyncPoint::GetInstance()->SetCallBack(
-      "PgClientSession::KeepRestartLimits", [&retries](void*) { ++retries; });
+      "PgClientSession::SaveRestartedReadPoint", [&retries](void*) { ++retries; });
   SyncPoint::GetInstance()->EnableProcessing();
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_read_restart_with_probability) = 0.02;
 
@@ -5127,7 +5156,7 @@ class PgObjectLocksRetryReadTimeTest : public PgObjectLocksRetryTest {
   Status RunWithInjection(PGConn& writer, const std::string& stmt, int* retries) {
     std::atomic<int> count{0};
     SyncPoint::GetInstance()->SetCallBack(
-        "PgClientSession::KeepRestartLimits", [&count](void*) { ++count; });
+        "PgClientSession::SaveRestartedReadPoint", [&count](void*) { ++count; });
     SyncPoint::GetInstance()->EnableProcessing();
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_read_restart_with_probability) = 1.0;
     auto status =

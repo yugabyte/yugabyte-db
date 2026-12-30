@@ -21,7 +21,7 @@
 #include "yb/util/status_fwd.h"
 
 #include "yb/yql/pggate/pg_client.h"
-#include "yb/yql/pggate/pg_session_knowledge.h"
+#include "yb/yql/pggate/pg_session_ops.h"
 
 namespace yb::pggate {
 
@@ -36,8 +36,7 @@ class PerformFuture {
 
   PerformFuture() = default;
   PerformFuture(
-      PerformResultFuture&& future, PgObjectIds&& relations,
-      std::optional<SessionKnowledge> knowledge_after_request);
+      PerformResultFuture&& future, PgObjectIds&& relations, PgSessionOps::Sent&& session_ops);
   PerformFuture(PerformFuture&&) = default;
   PerformFuture& operator=(PerformFuture&&) = default;
   ~PerformFuture();
@@ -49,7 +48,7 @@ class PerformFuture {
  private:
   PerformResultFuture future_;
   PgObjectIds relations_;
-  std::optional<SessionKnowledge> knowledge_after_request_;
+  PgSessionOps::Sent session_ops_;
 };
 
 } // namespace yb::pggate

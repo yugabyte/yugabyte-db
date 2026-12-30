@@ -1537,23 +1537,6 @@ static void YBResetEnableSpecialDDLMode();
 static void YBResetDdlState();
 
 void
-YBCRecreateTransaction()
-{
-	if (!IsYugaByteEnabled())
-		return;
-	YbXactStateRetry();
-	HandleYBStatus(YBCPgRecreateTransaction());
-}
-
-void
-YBCRestartTransaction()
-{
-	if (!IsYugaByteEnabled())
-		return;
-	HandleYBStatus(YBCPgRestartTransaction());
-}
-
-void
 YBCCommitTransaction()
 {
 	if (!IsYugaByteEnabled())
@@ -9822,7 +9805,7 @@ YbSkipPgSnapshotManagement()
 	return YbIsSeparateDDLOrInitDBMode() || IsolationIsSerializable();
 }
 
-static YbOptionalReadPointHandle
+YbOptionalReadPointHandle
 YbMakeReadPointHandle(YbcReadPointHandle read_point)
 {
 	return (YbOptionalReadPointHandle)

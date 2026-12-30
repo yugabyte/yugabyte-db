@@ -55,6 +55,7 @@ set(PGGATE_SRCS
     pg_select.cc
     pg_select_index.cc
     pg_session.cc
+    pg_session_ops.cc
     pg_shared_mem.cc
     pg_sys_table_prefetcher.cc
     pg_table.cc
@@ -98,6 +99,7 @@ yb_use_pch(yb_pggate pggate)
 # Unit tests (no postgres dependency).
 set(YB_TEST_LINK_LIBS yb_pggate ${YB_MIN_TEST_LIBS})
 ADD_YB_TEST(pg_read_range-test)
+ADD_YB_TEST(pg_session_ops-test)
 ADD_YB_TEST(pg_global_view_read-test)
 
 # Integration tests (depend on postgres).

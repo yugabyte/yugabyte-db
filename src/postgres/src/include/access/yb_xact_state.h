@@ -32,7 +32,9 @@ extern const YbcPgTxnState *YbGetXactState(void);
 
 /* Transitions */
 extern bool YbXactStateBegin(void);
-extern void YbXactStateRetry(void);
+extern void YbXactStateRetry(bool is_read_restart);
+extern void YbXactStateStartReadRestartRetry(void);
+extern void YbXactStateEndReadRestartRetry(void);
 extern YbcStatus YbCommitPlainTransaction(const YbcPgDdlCommitInfo *ddl_commit_info);
 extern YbcStatus YbAbortPlainTransaction(void);
 extern void YbXactStateSetActiveSubTransaction(SubTransactionId id);
@@ -49,6 +51,7 @@ extern void YbXactStateUpdateReadTimeSource(void);
 extern void YbXactStateEnsureReadPoint(void);
 extern YbcReadPointHandle YbXactStateNewReadPoint(bool is_catalog_snapshot);
 extern void YbXactStateSwitchReadPoint(YbcReadPointHandle read_point);
+extern void YbXactStateCloseReadPoint(YbcReadPointHandle read_point);
 
 /* Parallel workers */
 extern void YbXactStateSetParallelLeader(PGPROC *leader);

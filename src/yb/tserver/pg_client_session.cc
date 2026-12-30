@@ -326,6 +326,14 @@ Status CombineErrorsToStatus(
       : TryAppendTxnConflictOpIndex(tserver::CombineErrorsToStatus(errors, status), errors, ops);
 }
 
+// Does the op run on a tablet, and not in the session?
+template <class PB>
+bool IsTabletOp(const PB& op) {
+  return op.has_read() || op.has_write();
+}
+
+constexpr auto kIsTabletOp = [](const auto& op) { return IsTabletOp(op); };
+
 // Pauses a request which fetches a continuation page of a previous request. Allows tests to
 // control the interleaving of the requests of a single catalog prefetching chain.
 void MaybePauseReadWithPagingStateForTesting(const PgPerformRequestMsg& req) {
@@ -1580,6 +1588,9 @@ Result<std::pair<PgClientSessionOperations, VectorIndexQueryPtr>> PrepareOperati
   // TODO(vector_index): it is unexpected to have a mix of vector index read ops and
   // non-vector index read ops. A sanity DCHECK is required.
   for (auto& op : *req->mutable_ops()) {
+    if (!IsTabletOp(op)) {
+      continue;
+    }
     if (op.has_read()) {
       auto& read = *op.mutable_read();
       RETURN_NOT_OK(GetTable(read.table_id(), tables, &table));
@@ -1591,10 +1602,11 @@ Result<std::pair<PgClientSessionOperations, VectorIndexQueryPtr>> PrepareOperati
         read.set_using_table_locks_globally(true);
       }
       if (read.index_request().has_vector_idx_options()) {
-        if (req->ops_size() != 1) {
+        const auto num_ops = std::ranges::count_if(req->ops(), kIsTabletOp);
+        if (num_ops != 1) {
           auto status = STATUS_FORMAT(
               NotSupported, "Only single vector index query is supported, while $0 provided",
-              req->ops_size());
+              num_ops);
           LOG(DFATAL) << status << ": " << req->ShortDebugString();
           return status;
         }
@@ -2440,44 +2452,6 @@ class PgClientSession::Impl {
       return Status::OK();
     }
     return status;
-  }
-
-  Status RestartTransactionForRetry(
-      const PgRestartTransactionForRetryRequestPB& req,
-      PgRestartTransactionForRetryResponsePB* resp, rpc::RpcContext* context) {
-    VLOG_WITH_PREFIX_AND_FUNC(2) << req.ShortDebugString();
-    switch (req.kind()) {
-      case PgRestartTransactionForRetryRequestPB::REPLACE_DIST_TRANSACTION_ONLY:
-        return ReplacePlainTransaction(context->GetClientDeadline());
-      case PgRestartTransactionForRetryRequestPB::DEFAULT:
-        return ResultToStatus(
-            SetupSession(req.options(), context->GetClientDeadline(), /* arena= */ nullptr));
-      default:
-        break;
-    }
-    return STATUS_FORMAT(InvalidArgument, "Unexpected retry kind: $0", req.kind());
-  }
-
-  // The retry's next request starts a new distributed transaction for the same txn_serial_no, with
-  // the priority that Postgres kept. The read point is reset so the new transaction does not
-  // take the failed attempt's read time as its own (StartDistributedTransaction keeps a read time
-  // the session already has), whether the retry reads or writes first. A non-transactional session
-  // only releases the failed attempt's object locks: the retry's new read_time_serial_no resets its
-  // read point.
-  Status ReplacePlainTransaction(CoarseTimePoint deadline) {
-    constexpr auto kKind = PgClientSessionKind::kPlain;
-    auto& session_data = GetSessionData(kKind);
-    auto& txn = session_data.transaction;
-    RETURN_NOT_OK(ReleaseObjectLocksIfNecessary(txn, kKind, deadline));
-    if (!txn) {
-      return Status::OK();
-    }
-    KeepRestartLimits();
-    txn->Abort();
-    session_data.session->SetTransaction(nullptr);
-    txn = nullptr;
-    ResetReadPoint(kKind);
-    return Status::OK();
   }
 
   Status RollbackToSubTransaction(
@@ -3381,6 +3355,8 @@ class PgClientSession::Impl {
       }
       active_subtxn_id = *subtxn_with_session_object_locks_;
     } else {
+      RETURN_NOT_OK(ExecuteSessionOps(
+          data->req.session_ops(), options, deadline, /* arena= */ nullptr, locality));
       RETURN_NOT_OK(SetupSession(
           options, deadline, /* arena= */ nullptr, /* in_txn_limit */ {}, locality));
       active_subtxn_id = options.active_sub_transaction_id();
@@ -3934,8 +3910,10 @@ class PgClientSession::Impl {
       for (const auto& op : data->req.ops()) {
         if (op.has_read()) {
           ss << "Read op: " << op.read().table_id();
-        } else {
+        } else if (op.has_write()) {
           ss << "Write op: " << op.write().table_id();
+        } else {
+          ss << "Session op: " << op.ShortDebugString();
         }
         ss << ";";
       }
@@ -3978,6 +3956,13 @@ class PgClientSession::Impl {
       prefetch_fill_token_.reset();
     }
 
+    // Before anything that can answer the request without the session, because pggate sends an op
+    // only once.
+    TransactionFullLocality locality = GetTargetTransactionLocality(data->req);
+    auto arena = DCHECK_NOTNULL(data->arena);
+    const auto has_tablet_ops = VERIFY_RESULT(
+        ExecuteSessionOps(data->req.ops(), options, deadline, arena, locality));
+
     if (options.has_caching_info()) {
       VLOG_WITH_PREFIX(3)
           << "Executing read from response cache for session " << data->req.session_id();
@@ -4010,10 +3995,12 @@ class PgClientSession::Impl {
     const auto in_txn_limit = GetInTxnLimit(options, clock().get());
     VLOG_WITH_PREFIX(5) << "using in_txn_limit_ht: " << in_txn_limit;
 
-    TransactionFullLocality locality = GetTargetTransactionLocality(data->req);
-    auto arena = DCHECK_NOTNULL(data->arena);
     auto setup_session_result = VERIFY_RESULT(SetupSession(
         data->req.options(), deadline, arena, in_txn_limit, locality));
+    if (!has_tablet_ops) {
+      data->SendResponse();
+      return Status::OK();
+    }
     auto* session = setup_session_result.session_data.session.get();
     auto& transaction = setup_session_result.session_data.transaction;
 
@@ -4323,7 +4310,7 @@ class PgClientSession::Impl {
     } else {
       DCHECK(kind == PgClientSessionKind::kPlain);
       EnsureSession(kind, deadline, arena);
-      RETURN_NOT_OK(ExecuteSessionCommands(options, deadline, in_txn_limit, locality));
+      RETURN_NOT_OK(SetupPlainSession(options, deadline, in_txn_limit, locality));
     }
 
     auto& session_data = GetSessionData(kind);
@@ -4358,46 +4345,66 @@ class PgClientSession::Impl {
     return SetupSessionResult{.session_data = session_data, .kind = kind};
   }
 
-  // Sets up the plain session from what Postgres says, see PgSessionCommandPB. Nothing here depends
-  // on the previous request. txn_serial_no_ and read_time_serial_no_ are the numbers of the open
-  // transaction and of the read point that the session holds.
+  // Runs the ops at the front that change the transaction, and returns whether reads or writes
+  // follow. txn_serial_no_ and read_time_serial_no_ are the numbers of the open transaction and of
+  // the read point in use.
   template <class OptionsPB>
-  Status ExecuteSessionCommands(
+  Result<bool> ExecuteSessionOps(
+      const auto& ops, const OptionsPB& options, CoarseTimePoint deadline,
+      const ThreadSafeArenaPtr& arena, TransactionFullLocality locality) {
+    auto has_tablet_ops = false;
+    for (const auto& op : ops) {
+      if (IsTabletOp(op)) {
+        has_tablet_ops = true;
+        continue;
+      }
+      // Postgres sends the buffered writes before it takes a snapshot, so this does not happen. The
+      // session would have to wait for the ops before this one.
+      SCHECK(!has_tablet_ops, NotSupported, "Session op after a read or a write");
+      EnsureSession(PgClientSessionKind::kPlain, deadline, arena);
+      [[maybe_unused]] auto isolation_level = static_cast<IsolationLevel>(options.isolation());
+      TEST_SYNC_POINT_CALLBACK("PgClientSession::ExecuteSessionOp", &isolation_level);
+      if (op.has_begin_transaction()) {
+        RETURN_NOT_OK(BeginTransaction(op.begin_transaction(), deadline));
+      } else if (op.has_begin_distributed_transaction()) {
+        RETURN_NOT_OK(BeginDistributedTransaction(
+            op.begin_distributed_transaction(), options, deadline, locality));
+      } else if (op.has_create_read_point()) {
+        SetReadTimeSource(op.create_read_point());
+      } else if (op.has_switch_read_point()) {
+        RETURN_NOT_OK(CheckReadPointExists(op.switch_read_point().number()));
+        SetReadTimeSource(op.switch_read_point());
+      } else if (op.has_close_read_point()) {
+        CloseReadPoint(op.close_read_point().number());
+      } else if (op.has_inherit_read_limits()) {
+        RETURN_NOT_OK(InheritReadLimits(op.inherit_read_limits()));
+      } else {
+        return STATUS(NotSupported, "Unknown op");
+      }
+    }
+    return has_tablet_ops;
+  }
+
+  // Each request names its transaction and read point, because parallel workers and their leader
+  // use the session at the same time.
+  template <class OptionsPB>
+  Status SetupPlainSession(
       const OptionsPB& options, CoarseTimePoint deadline, HybridTime in_txn_limit,
       TransactionFullLocality locality) {
     auto& data = GetSessionData(PgClientSessionKind::kPlain);
-    auto started_distributed_txn = false;
-    auto used_read_point = false;
-    for (const auto& command : options.commands()) {
-      [[maybe_unused]] auto isolation_level = static_cast<IsolationLevel>(options.isolation());
-      TEST_SYNC_POINT_CALLBACK("PgClientSession::ExecuteSessionCommand", &isolation_level);
-      if (command.has_begin_transaction()) {
-        RETURN_NOT_OK(BeginTransaction(command.begin_transaction(), deadline));
-      } else if (command.has_use_read_point()) {
-        used_read_point = true;
-        RETURN_NOT_OK(UseReadPoint(command.use_read_point(), options, deadline));
-      } else if (command.has_start_distributed_transaction()) {
-        started_distributed_txn = true;
-        RETURN_NOT_OK(StartDistributedTransaction(
-            command.start_distributed_transaction(), options, deadline, locality));
-      } else {
-        return STATUS(NotSupported, "Unknown session command");
-      }
-    }
-
     const auto open_txn = txn_ended_ ? 0 : txn_serial_no_;
     SCHECK_EQ(
         options.txn_serial_no(), open_txn, IllegalState,
         "Request names another transaction than the open one");
-    const auto isolation = static_cast<IsolationLevel>(options.isolation());
-    if (isolation != IsolationLevel::NON_TRANSACTIONAL && !started_distributed_txn) {
+    if (const auto isolation = static_cast<IsolationLevel>(options.isolation());
+        isolation != IsolationLevel::NON_TRANSACTIONAL) {
       SCHECK(data.transaction, IllegalState, "Request needs a distributed transaction");
       RETURN_NOT_OK(
           ContinuePlainTransaction(*data.transaction, isolation, options, deadline, locality));
     }
-    if (const auto read_point = options.read_time_options().read_time_serial_no();
-        read_point != kInvalidReadTimeSerialNo && !used_read_point) {
-      RETURN_NOT_OK(UseKnownReadPoint(read_point));
+    // Locks and DDL do not read.
+    if (options.has_read_time_options()) {
+      RETURN_NOT_OK(UseReadPoint(options.read_time_options().read_time_serial_no()));
       RETURN_NOT_OK(UpdateReadPointForXClusterConsistentReads(
           options, deadline, data.session->read_point()));
     }
@@ -4408,8 +4415,7 @@ class PgClientSession::Impl {
     return Status::OK();
   }
 
-  template <class BeginTransactionPB>
-  Status BeginTransaction(const BeginTransactionPB& begin, CoarseTimePoint deadline) {
+  Status BeginTransaction(const auto& begin, CoarseTimePoint deadline) {
     const auto in_transaction = begin.number() != 0;
     if (in_transaction) {
       const auto is_open = begin.number() == txn_serial_no_ && !txn_ended_;
@@ -4430,11 +4436,11 @@ class PgClientSession::Impl {
       ClearTransaction(*session);
       txn = nullptr;
     }
-    if (!TakeReadTimePickedByTablet()) {
-      DropReadTimePickedByTablet();
-    }
-    SwitchReadPoint(kInvalidReadTimeSerialNo);
+    LeaveReadPoint();
     read_point_history_.Cleanup(begin.oldest_read_point());
+    std::erase_if(read_point_setups_, [oldest = begin.oldest_read_point()](const auto& entry) {
+      return entry.first < oldest;
+    });
     txn_ended_ = !in_transaction;
     if (in_transaction) {
       txn_serial_no_ = begin.number();
@@ -4442,31 +4448,44 @@ class PgClientSession::Impl {
     return Status::OK();
   }
 
-  Status UseKnownReadPoint(uint64_t number) {
+  Status CheckReadPointExists(uint64_t number) const {
+    SCHECK_FORMAT(
+        read_point_setups_.contains(number), IllegalState, "Read point $0 does not exist", number);
+    return Status::OK();
+  }
+
+  // For create_read_point and switch_read_point. Only remembers how to pick the read time: a lock
+  // can be granted between this op and the first read, which must see what was committed before
+  // that.
+  void SetReadTimeSource(const auto& op) {
+    const auto& read_time = op.read_time();
+    auto& setup = read_point_setups_[op.number()];
+    setup.source = read_time.source();
+    setup.follower_staleness_ms = read_time.follower_staleness_ms();
+    setup.fixed_read_time = read_time.has_fixed_read_time()
+        ? ReadHybridTime::FromPB(read_time.fixed_read_time()) : ReadHybridTime();
+  }
+
+  // The request uses this read point. Picks its read time at the first use.
+  Status UseReadPoint(uint64_t number) {
+    RETURN_NOT_OK(CheckReadPointExists(number));
+    [[maybe_unused]] auto num_read_points = read_point_setups_.size();
+    TEST_SYNC_POINT_CALLBACK("PgClientSession::UseReadPoint", &num_read_points);
+    const auto& setup = read_point_setups_[number];
+    if (setup.source == ReadTimeSource::PICKED_AGAIN_BY_TABLET) {
+      DropReadTimePickedByTablet();
+    }
     SCHECK(
         TakeReadTimePickedByTablet(), IllegalState,
         "The read time is not known until the response to the previous request");
     if (number != read_time_serial_no_) {
       SwitchReadPoint(number);
     }
-    return Status::OK();
-  }
 
-  template <class UseReadPointPB, class OptionsPB>
-  Status UseReadPoint(
-      const UseReadPointPB& use, const OptionsPB& options, CoarseTimePoint deadline) {
     auto& session = *Session(PgClientSessionKind::kPlain);
-    if (!use.is_read_restart_retry()) {
-      restart_limits_.reset();
-    }
-    if (use.read_time_source() == ReadTimeSource::PICKED_AGAIN_BY_TABLET) {
-      DropReadTimePickedByTablet();
-    }
-    RETURN_NOT_OK(UseKnownReadPoint(use.number()));
-
     auto& read_point = *session.read_point();
     const auto has_read_time = static_cast<bool>(read_point.GetReadTime());
-    switch (use.read_time_source()) {
+    switch (setup.source) {
       case ReadTimeSource::PICKED_BY_TABLET:
         break;
       case ReadTimeSource::PICKED_NOW:
@@ -4484,76 +4503,92 @@ class PgClientSession::Impl {
         break;
       case ReadTimeSource::PICKED_FOR_FOLLOWERS:
         if (!has_read_time) {
-          SetFollowerReadTime(read_point, use.follower_staleness_ms());
+          SetFollowerReadTime(read_point, setup.follower_staleness_ms);
         }
         break;
       case ReadTimeSource::PICKED_AGAIN_BY_TABLET:
         session.ResetReadPoint();
         break;
       case ReadTimeSource::FIXED_BY_POSTGRES:
-        session.SetReadPoint(ReadHybridTime::FromPB(use.fixed_read_time()));
+        session.SetReadPoint(setup.fixed_read_time);
         break;
       default:
         return STATUS_FORMAT(
             NotSupported, "Unknown read time source: $0",
-            std::to_underlying(use.read_time_source()));
+            std::to_underlying(setup.source));
     }
-    RETURN_NOT_OK(UpdateReadPointForXClusterConsistentReads(options, deadline, &read_point));
-    if (use.is_read_restart_retry() &&
-        use.read_time_source() != ReadTimeSource::PICKED_AGAIN_BY_TABLET) {
-      CapReadLimits(read_point);
+    if (setup.global_limit && setup.source != ReadTimeSource::PICKED_AGAIN_BY_TABLET) {
+      // A read time picked by DocDB would get an uncapped global limit.
+      if (!read_point.GetReadTime()) {
+        read_point.SetCurrentReadTime();
+      }
+      read_point.CapGlobalLimit(setup.global_limit);
+      for (const auto& [tablet, local_limit] : setup.local_limits) {
+        read_point.CapLocalLimit(tablet, local_limit);
+      }
     }
     return Status::OK();
   }
 
-  // Keeps the current read point under its number, and continues with the given one, or with a new
+  // Keeps the read point in use under its number, and continues with the given one, or with a new
   // one if there is none with this number.
   void SwitchReadPoint(uint64_t number) {
     auto& session = *Session(PgClientSessionKind::kPlain);
-    auto& read_point = *session.read_point();
-    KeepRestartLimits();
-    if (read_point.GetReadTime() && read_time_serial_no_ != kInvalidReadTimeSerialNo) {
-      read_point_history_.Save(read_point, read_time_serial_no_);
-    }
+    SaveReadPoint();
     if (number == kInvalidReadTimeSerialNo ||
-        !read_point_history_.Restore(&read_point, number)) {
+        !read_point_history_.Restore(session.read_point(), number)) {
       session.ResetReadPoint();
     }
     read_time_serial_no_ = number;
   }
 
-  // Must be called before the session leaves the read point in use, because only that read point
-  // knows the limits. If it faced a read restart, the retry of the statement needs them. Those of
-  // an earlier restart of the statement are not lower, because they capped this read point.
-  void KeepRestartLimits() {
-    const auto& read_point = *Session(PgClientSessionKind::kPlain)->read_point();
-    if (!read_point.IsRestartRequired()) {
-      return;
+  void LeaveReadPoint() {
+    if (!TakeReadTimePickedByTablet()) {
+      DropReadTimePickedByTablet();
     }
-    TEST_SYNC_POINT("PgClientSession::KeepRestartLimits");
-    // The retry reads at the current time, so it must already be past the restart time, which
-    // the restarting read's response propagated to this clock.
-    const auto restart_read_ht = read_point.GetRestartReadHt();
-    LOG_IF_WITH_PREFIX(DFATAL, read_point.Now() <= restart_read_ht)
-        << "Clock is not past the restart time " << restart_read_ht;
-    restart_limits_ = RestartLimits{
-        .global_limit = read_point.GetReadTime().global_limit,
-        .local_limits = read_point.RestartLocalLimits()};
+    SwitchReadPoint(kInvalidReadTimeSerialNo);
   }
 
-  void CapReadLimits(ConsistentReadPoint& read_point) const {
-    // Without limits the retry gets full uncertainty windows.
-    if (!restart_limits_ || !restart_limits_->global_limit.is_valid()) {
+  // Must be called before the session leaves the read point in use, also when it leaves the DocDB
+  // transaction that the read point belongs to.
+  void SaveReadPoint() {
+    const auto& read_point = *Session(PgClientSessionKind::kPlain)->read_point();
+    if (!read_point.GetReadTime() || read_time_serial_no_ == kInvalidReadTimeSerialNo) {
       return;
     }
-    // A read time picked by DocDB would get an uncapped global limit.
-    if (!read_point.GetReadTime()) {
-      read_point.SetCurrentReadTime();
+    if (read_point.IsRestartRequired()) {
+      TEST_SYNC_POINT("PgClientSession::SaveRestartedReadPoint");
+      // The retry reads at the current time, so it must already be past the restart time, which
+      // the restarting read's response propagated to this clock.
+      const auto restart_read_ht = read_point.GetRestartReadHt();
+      LOG_IF_WITH_PREFIX(DFATAL, read_point.Now() <= restart_read_ht)
+          << "Clock is not past the restart time " << restart_read_ht;
     }
-    read_point.CapGlobalLimit(restart_limits_->global_limit);
-    for (const auto& [tablet, local_limit] : restart_limits_->local_limits) {
-      read_point.CapLocalLimit(tablet, local_limit);
+    read_point_history_.Save(read_point, read_time_serial_no_);
+  }
+
+  void CloseReadPoint(uint64_t number) {
+    if (number == read_time_serial_no_) {
+      LeaveReadPoint();
     }
+    read_point_history_.Erase(number);
+    read_point_setups_.erase(number);
+  }
+
+  Status InheritReadLimits(const auto& op) {
+    RETURN_NOT_OK(CheckReadPointExists(op.number()));
+    if (op.from() == read_time_serial_no_) {
+      LeaveReadPoint();
+    }
+    // Without limits the retry gets full uncertainty windows. That happens if another read point
+    // faced the restart.
+    if (const auto* from = read_point_history_.Find(op.from());
+        from && !from->restarts().empty() && from->read_time().global_limit.is_valid()) {
+      auto& setup = read_point_setups_[op.number()];
+      setup.global_limit = from->read_time().global_limit;
+      setup.local_limits = from->restarts();
+    }
+    return Status::OK();
   }
 
   // Returns false if the response with the read time did not arrive yet.
@@ -4591,9 +4626,9 @@ class PgClientSession::Impl {
   // exists, and fail all read/write ops if pg_session_transaction_ has failed.
   //
   // Refer https://github.com/yugabyte/yugabyte-db/issues/25566 for details.
-  template <class StartDistributedTransactionPB, class OptionsPB>
-  Status StartDistributedTransaction(
-      const StartDistributedTransactionPB& start, const OptionsPB& options,
+  template <class OptionsPB>
+  Status BeginDistributedTransaction(
+      const auto& start, const OptionsPB& options,
       CoarseTimePoint deadline, TransactionFullLocality locality) {
     const auto isolation = static_cast<IsolationLevel>(start.isolation());
     if (const auto& txn = Transaction(PgClientSessionKind::kPlain); txn) {
@@ -4973,6 +5008,10 @@ class PgClientSession::Impl {
     // finishing. This is applicable to both separate DDL transactions or regular transactions with
     // txn ddl enabled.
     client::YBTransactionPtr txn_value;
+    if (kind == PgClientSessionKind::kPlain) {
+      SaveReadPoint();
+      read_time_serial_no_ = kInvalidReadTimeSerialNo;
+    }
     txn.swap(txn_value);
     ClearTransaction(*Session(kind));
 
@@ -5185,12 +5224,16 @@ class PgClientSession::Impl {
 
   TransactionFullLocality GetTargetTransactionLocality(const PgPerformRequestPB& request) const {
     return GetTargetTransactionLocality(
-        request.options(), request.ops() | std::views::transform(GetOpTablespaceOid()));
+        request.options(),
+        request.ops() | std::views::filter(kIsTabletOp) |
+            std::views::transform(GetOpTablespaceOid()));
   }
 
   TransactionFullLocality GetTargetTransactionLocality(const LWPgPerformRequestPB& request) const {
     return GetTargetTransactionLocality(
-        request.options(), request.ops() | std::views::transform(GetOpTablespaceOid()));
+        request.options(),
+        request.ops() | std::views::filter(kIsTabletOp) |
+            std::views::transform(GetOpTablespaceOid()));
   }
 
   TransactionFullLocality GetTargetTransactionLocality(
@@ -5389,13 +5432,17 @@ class PgClientSession::Impl {
   // Whether Postgres ended that transaction. Used only by BeginTransaction.
   bool txn_ended_ = false;
 
-  // The limits of the last read point that faced a read restart, until a request comes that is not
-  // part of the retry.
-  struct RestartLimits {
+  // The read points of the plain session that Postgres created and did not close. Their read times
+  // are in read_point_history_, or in the session for the one in use.
+  struct ReadPointSetup {
+    ReadTimeSource source = ReadTimeSource::PICKED_BY_TABLET;
+    uint32_t follower_staleness_ms = 0;
+    ReadHybridTime fixed_read_time;
+    // Inherited, see PgInheritReadLimitsOpPB. Invalid if there are none.
     HybridTime global_limit;
     ConsistentReadPoint::HybridTimeMap local_limits;
   };
-  std::optional<RestartLimits> restart_limits_;
+  std::unordered_map<uint64_t, ReadPointSetup> read_point_setups_;
   uint64_t read_time_serial_no_ = 0;
   ReadPointHistory read_point_history_;
   TransactionMetadata ddl_txn_metadata_;
@@ -5556,7 +5603,9 @@ BOOST_PP_SEQ_FOR_EACH(
 void PreparePgTablesQuery(
     const LWPgPerformRequestPB& req, boost::container::small_vector_base<TableId>& table_ids) {
   for (const auto& op : req.ops()) {
-    AddIfMissing(table_ids, op.has_read() ? op.read().table_id() : op.write().table_id());
+    if (IsTabletOp(op)) {
+      AddIfMissing(table_ids, op.has_read() ? op.read().table_id() : op.write().table_id());
+    }
   }
   if (PREDICT_FALSE(FLAGS_TEST_request_unknown_tables_during_perform)) {
     table_ids.insert(

@@ -4577,11 +4577,14 @@ void DoServerSideSleep(
 }
 
 Result<bool> IsPerformOpOnCatalogTable(const yb::tserver::PgPerformRequestMsg* req) {
-  if (req->ops().empty()) {
+  // The ops that run in the session go first.
+  const auto it = std::ranges::find_if(
+      req->ops(), [](const auto& op) { return op.has_read() || op.has_write(); });
+  if (it == req->ops().end()) {
     return STATUS(IllegalState, "No operations in Perform request");
   }
 
-  const auto& first_op = req->ops().front();
+  const auto& first_op = *it;
   string table_id = first_op.has_read() ? first_op.read().table_id().ToBuffer()
                                         : first_op.write().table_id().ToBuffer();
 

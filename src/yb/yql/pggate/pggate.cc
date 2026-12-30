@@ -2224,26 +2224,29 @@ Status PgApiImpl::BeginTransaction(int64_t start_time, uint64_t origination_time
   return pg_txn_manager_->BeginTransaction(start_time, origination_time);
 }
 
-Status PgApiImpl::RecreateTransaction() {
-  return pg_txn_manager_->RecreateTransaction(ClearSessionState());
-}
-
-Status PgApiImpl::RestartTransaction() {
-  return pg_txn_manager_->RestartTransaction(ClearSessionState());
-}
-
-Status PgApiImpl::RestartReadPoint() {
+Status PgApiImpl::AbortTransactionForRetry(bool is_read_restart) {
   ClearSessionState();
-  pg_txn_manager_->SetReadRestartRetry(true);
-  return Status::OK();
+  return pg_txn_manager_->AbortTransactionForRetry(is_read_restart);
 }
 
-void PgApiImpl::EndReadRestartRetry() {
-  pg_txn_manager_->SetReadRestartRetry(false);
+void PgApiImpl::BeginRetriedTransaction() {
+  pg_txn_manager_->AddBeginTransaction();
 }
 
-bool PgApiImpl::IsReadRestartRetryInProgress() const {
-  return pg_txn_manager_->IsReadRestartRetryInProgress();
+void PgApiImpl::CreateReadPoint(YbcReadPointHandle read_point, bool is_catalog_snapshot) {
+  pg_txn_manager_->CreateReadPoint(read_point, IsCatalogSnapshot(is_catalog_snapshot));
+}
+
+void PgApiImpl::SwitchReadPoint() {
+  pg_txn_manager_->SwitchReadPoint();
+}
+
+void PgApiImpl::CloseReadPoint(YbcReadPointHandle read_point) {
+  pg_txn_manager_->session_ops().CloseReadPoint(read_point);
+}
+
+void PgApiImpl::InheritReadLimits(YbcReadPointHandle read_point, YbcReadPointHandle from) {
+  pg_txn_manager_->session_ops().InheritReadLimits(read_point, from);
 }
 
 void PgApiImpl::ClearForeignKeyReferenceCache() {
@@ -2621,6 +2624,7 @@ void PgApiImpl::DumpSessionState(YbcPgSessionState* session_data) {
 
 void PgApiImpl::RestoreSessionState(const YbcPgSessionState& session_data) {
   DCHECK_EQ(GetSessionID(), session_data.session_id);
+  pg_txn_manager_->JoinTransaction();
 }
 
 //--------------------------------------------------------------------------------------------------

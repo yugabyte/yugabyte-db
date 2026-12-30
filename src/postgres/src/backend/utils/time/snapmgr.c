@@ -600,6 +600,7 @@ InvalidateCatalogSnapshot(void)
 		SnapshotResetXmin();
 		YbNoteReadPointRemoved(yb_read_point);
 		YbPublishOldestReadPointIfChanged();
+		YbCloseReadPointIfUnused(yb_read_point);
 		INJECTION_POINT("invalidate-catalog-snapshot-end", NULL);
 	}
 }
@@ -957,6 +958,7 @@ PopActiveSnapshot(void)
 	YbLogActiveSnapshot("Active snapshot after pop: ", ActiveSnapshot, false /* log_stack_trace */ );
 
 	SnapshotResetXmin();
+	YbCloseReadPointIfUnused(yb_read_point);
 	YBCOnActiveSnapshotChange();
 	YbNoteReadPointRemoved(yb_read_point);
 	YbPublishOldestReadPointIfChanged();
@@ -1084,6 +1086,7 @@ UnregisterSnapshotNoOwner(Snapshot snapshot)
 		pairingheap_remove(&RegisteredSnapshots, &snapshot->ph_node);
 		YbNoteReadPointRemoved(snapshot->yb_read_point_handle);
 		YbPublishOldestReadPointIfChanged();
+		YbCloseReadPointIfUnused(snapshot->yb_read_point_handle);
 	}
 
 	if (snapshot->regd_count == 0 && snapshot->active_count == 0)
@@ -1177,9 +1180,12 @@ AtSubAbort_Snapshot(int level)
 	{
 		ActiveSnapshotElt *next;
 
+		/* YB declarations */
+		YbOptionalReadPointHandle yb_read_point = ActiveSnapshot->as_snap->yb_read_point_handle;
+
 		next = ActiveSnapshot->as_next;
 
-		YbNoteReadPointRemoved(ActiveSnapshot->as_snap->yb_read_point_handle);
+		YbNoteReadPointRemoved(yb_read_point);
 
 		/*
 		 * Decrement the snapshot's active count.  If it's still registered or
@@ -1199,6 +1205,7 @@ AtSubAbort_Snapshot(int level)
 		pfree(ActiveSnapshot);
 
 		ActiveSnapshot = next;
+		YbCloseReadPointIfUnused(yb_read_point);
 		YbLogActiveSnapshot("Active after pop for subtransaction abort",
 							ActiveSnapshot, false /* log_stack_trace */ );
 	}
@@ -2334,6 +2341,44 @@ YbComputeOldestReadPointHandle(void)
 		oldest = YbMinReadPointInSnapshotHeap(RegisteredSnapshots.ph_root, oldest);
 
 	return oldest;
+}
+
+static bool
+YbIsReadPointInSnapshotHeap(pairingheap_node *node, YbcReadPointHandle read_point)
+{
+	for (; node != NULL; node = node->next_sibling)
+	{
+		SnapshotData *snap = pairingheap_container(SnapshotData, ph_node, node);
+
+		if ((snap->yb_read_point_handle.has_value &&
+			 snap->yb_read_point_handle.value == read_point) ||
+			YbIsReadPointInSnapshotHeap(node->first_child, read_point))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Copies of a snapshot share its read point, but each copy counts only its own
+ * users.  So close the read point when the last copy is gone.  Not called at the
+ * end of a transaction, which drops the snapshots without freeing each one: the
+ * next transaction tells which read points are left.
+ */
+void
+YbCloseReadPointIfUnused(YbOptionalReadPointHandle handle)
+{
+	if (!handle.has_value)
+		return;
+
+	for (ActiveSnapshotElt *elt = ActiveSnapshot; elt != NULL; elt = elt->as_next)
+	{
+		if (elt->as_snap->yb_read_point_handle.has_value &&
+			elt->as_snap->yb_read_point_handle.value == handle.value)
+			return;
+	}
+
+	if (!YbIsReadPointInSnapshotHeap(RegisteredSnapshots.ph_root, handle.value))
+		YbXactStateCloseReadPoint(handle.value);
 }
 
 /*

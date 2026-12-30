@@ -210,7 +210,6 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
   void SetupPerformOptionsForSeparateDdlTxn(tserver::PgPerformOptionsPB* options) const;
 
   void SetTransactionHasWrites();
-  void ConfirmSessionKnowledge(const std::optional<SessionKnowledge>& knowledge);
   Result<bool> CurrentTransactionUsesFastPath() const;
 
   void ResetHasCatalogWriteOperationsInDdlMode();

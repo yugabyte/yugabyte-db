@@ -1105,15 +1105,14 @@ Result<PerformFuture> PgSession::Perform(BufferableOperations&& ops, PerformOpti
   PgObjectIds relations;
   std::move(ops).MoveTo(operations, relations);
   PublishPendingRpcTableInfo(operations, table_cache_);
-  // The response cache and the session of historical reads do not execute the commands.
-  std::optional<SessionKnowledge> knowledge_after_request;
-  if (!ops_options.use_legacy_catalog_session && !ops_options.cache_options &&
-      !historical_read_context_) {
-    knowledge_after_request = pg_txn_manager_->TakeKnowledgeAfterRequest();
-  }
-  return PerformFuture(
-      pg_client_.PerformAsync(&options, std::move(operations), metrics_),
-      std::move(relations), knowledge_after_request);
+  // The other sessions of the tserver do not follow the transaction.
+  const auto uses_plain_session =
+      !ops_options.use_legacy_catalog_session && !historical_read_context_ &&
+      !pg_txn_manager_->IsDdlModeWithSeparateTransaction();
+  auto session_ops = uses_plain_session
+      ? pg_txn_manager_->TakeSessionOps() : PgSessionOps::Sent();
+  auto future = pg_client_.PerformAsync(&options, session_ops.ops(), std::move(operations));
+  return PerformFuture(std::move(future), std::move(relations), std::move(session_ops));
 }
 
 InsertOnConflictBuffer& PgSession::GetInsertOnConflictBuffer(void* plan) {
@@ -1197,9 +1196,10 @@ Status PgSession::SetupPerformOptionsForDdl(tserver::PgPerformOptionsPB* options
     false /* read_only */,
     pg_txn_manager_->GetTxnPriorityRequirement(RowMarkType::ROW_MARK_ABSENT)));
 
-  return SetupPerformOptions(
+  RETURN_NOT_OK(SetupPerformOptions(
       *options, NonTransactionalWrites::kFalse, /* read_time_action= */ std::nullopt,
-      SkipReadTimeOptions::kTrue);
+      SkipReadTimeOptions::kTrue));
+  return pg_txn_manager_->SendSessionOps(*options);
 }
 
 void PgSession::SetupPerformOptionsForSeparateDdlTxn(
@@ -1210,10 +1210,6 @@ void PgSession::SetupPerformOptionsForSeparateDdlTxn(
   options->set_connected_database_oid(pg_txn_manager_->connected_database_oid());
   // The RPC may be what creates the separate DDL transaction.
   options->set_origination_ht(pg_txn_manager_->GetOriginationHt());
-}
-
-void PgSession::ConfirmSessionKnowledge(const std::optional<SessionKnowledge>& knowledge) {
-  pg_txn_manager_->ConfirmSessionKnowledge(knowledge);
 }
 
 void PgSession::SetTransactionHasWrites() {
@@ -1443,6 +1439,10 @@ Status PgSession::AcquireAdvisoryLock(
   // TODO(advisory-lock): Fully validate that the optimization of local txn will not be applied,
   // then it should be safe to skip set_force_global_transaction.
   options.set_force_global_transaction(true);
+  // A session level lock belongs to another transaction, and must not begin this one.
+  if (!session) {
+    RETURN_NOT_OK(pg_txn_manager_->SendSessionOps(options));
+  }
   return pg_client_.AcquireAdvisoryLock(&req, CoarseTimePoint());
 }
 

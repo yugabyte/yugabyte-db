@@ -295,19 +295,67 @@ Status PgTxnManager::BeginTransaction(int64_t start_time, uint64_t origination_t
   origination_time_ = origination_time;
   client_->SetOriginationHt(GetOriginationHt());
   // NOTE: Do not reset in_txn_blk_ when restarting txns internally
-  // (i.e., via PgTxnManager::RecreateTransaction).
+  // (i.e., via PgTxnManager::AbortTransactionForRetry).
   in_txn_blk_ = false;
   ResetSession();
+  AddBeginTransaction();
   return Status::OK();
 }
 
-Status PgTxnManager::RecreateTransaction(SetupPerformOptionsAccessorTag tag) {
+void PgTxnManager::AddBeginTransaction() {
+  session_ops_->BeginTransaction(txn_state().txn_serial_no, txn_state().oldest_read_point);
+  CreateReadPoint(txn_state().read_point, IsCatalogSnapshot::kFalse);
+}
+
+void PgTxnManager::JoinTransaction() {
+  session_ops_->JoinTransaction(txn_state().txn_serial_no, txn_state().oldest_read_point);
+}
+
+void PgTxnManager::CreateReadPoint(
+    YbcReadPointHandle read_point, IsCatalogSnapshot is_catalog_snapshot) {
+  session_ops_->CreateReadPoint(
+      read_point, MakeReadTime(GetReadTimeSource(is_catalog_snapshot, std::nullopt)),
+      is_catalog_snapshot);
+}
+
+void PgTxnManager::SwitchReadPoint() {
+  session_ops_->SwitchReadPoint(
+      txn_state().read_point,
+      MakeReadTime(GetReadTimeSource(IsCatalogSnapshot::kFalse, std::nullopt)));
+}
+
+Status PgTxnManager::AbortTransactionForRetry(bool is_read_restart) {
   VLOG_TXN_STATE(2);
   // The retry must not win over the transaction that it conflicted with.
   const auto priority = priority_;
-  ResetSession();
+  const auto status = SendFinishPlainTransaction(Commit::kFalse, /* ddl_commit_info= */ {});
+  if (is_read_restart) {
+    // Settings of the transaction stay, and an imported snapshot still prevents the retry.
+    ClearHeldObjectLocks();
+    session_ops_->EndTransaction();
+    isolation_level_ = IsolationLevel::NON_TRANSACTIONAL;
+    has_writes_ = false;
+  } else {
+    ResetSession();
+  }
   priority_ = priority;
-  return RestartTransactionForRetry(tag, RetryRequestPB::DEFAULT);
+  return status;
+}
+
+Status PgTxnManager::SendSessionOps(const tserver::PgPerformOptionsPB& options) {
+  // A separate DDL transaction has a session of its own.
+  if (session_ops_->empty() || IsDdlModeWithSeparateTransaction()) {
+    return Status::OK();
+  }
+  auto ops_options = options;
+  ops_options.clear_read_time_options();
+  auto ops = TakeSessionOps();
+  auto result = client_->PerformAsync(&ops_options, ops.ops(), PgsqlOps()).Get();
+  const auto status = result.ok() ? result->status : result.status();
+  if (!status.ok()) {
+    ops.PutBack();
+  }
+  return status;
 }
 
 PgIsolationLevel PgTxnManager::GetPgIsolationLevel() const {
@@ -441,6 +489,7 @@ Status PgTxnManager::CalculateIsolation(
       priority_ = NewPriority(txn_priority_requirement);
     }
     isolation_level_ = docdb_isolation;
+    session_ops_->BeginDistributedTransaction(isolation_level_, *priority_);
 
     VLOG_TXN_STATE(2) << "effective isolation level: " << IsolationLevel_Name(docdb_isolation)
                       << " priority_: " << (priority_ ? std::to_string(*priority_) : "nullopt")
@@ -448,25 +497,6 @@ Status PgTxnManager::CalculateIsolation(
   }
   // Else, preserve isolation_level_ as NON_TRANSACTIONAL.
   return Status::OK();
-}
-
-Status PgTxnManager::RestartTransaction(SetupPerformOptionsAccessorTag tag) {
-  // The tserver releases all object locks of the transaction when it restarts it.
-  ClearHeldObjectLocks();
-  is_read_restart_retry_ = true;
-  return RestartTransactionForRetry(tag, RetryRequestPB::REPLACE_DIST_TRANSACTION_ONLY);
-}
-
-Status PgTxnManager::RestartTransactionForRetry(
-    SetupPerformOptionsAccessorTag tag, RetryRequestPB::Kind kind) {
-  ForgetSessionKnowledge();
-  tserver::PgPerformOptionsPB options;
-  if (kind == RetryRequestPB::DEFAULT) {
-    RETURN_NOT_OK(SetupPerformOptions(
-        tag, options, NonTransactionalWrites::kFalse, /* read_time_action= */ {},
-        SkipReadTimeOptions::kTrue));
-  }
-  return ResultToStatus(client_->RestartTransactionForRetry(&options, kind));
 }
 
 Status PgTxnManager::CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info) {
@@ -491,9 +521,6 @@ DdlMode PgTxnManager::GetDdlModeFromDdlState(
 
 Status PgTxnManager::FinishPlainTransaction(
     Commit commit, const std::optional<PgDdlCommitInfo>& ddl_commit_info) {
-  // A query can end the transaction its retried statement ran in (a procedure's COMMIT) and start
-  // another, whose reads must get full uncertainty windows.
-  is_read_restart_retry_ = false;
   if (PREDICT_FALSE(IsDdlMode() && IsDdlModeWithSeparateTransaction())) {
     // GH #22353 - A DML txn must be aborted or committed only when there is no active DDL txn
     // (ie. after any active DDL txn has itself committed or aborted). Silently ignoring this
@@ -507,13 +534,18 @@ Status PgTxnManager::FinishPlainTransaction(
     VLOG_TXN_STATE(2) << "No transaction in progress, nothing to commit.";
     return Status::OK();
   }
+  const auto status = SendFinishPlainTransaction(commit, ddl_commit_info);
+  ResetSession();
+  return status;
+}
 
+Status PgTxnManager::SendFinishPlainTransaction(
+    Commit commit, const std::optional<PgDdlCommitInfo>& ddl_commit_info) {
   const auto is_read_only = GetIsolationLevel() == IsolationLevel::NON_TRANSACTIONAL;
   if (is_read_only &&
       (!UsingObjectLocksLocally() ||
        client_->TryReleaseAllObjectLocksInSharedMemory())) {
     VLOG_TXN_STATE(2) << "This was a read-only transaction, nothing to commit.";
-    ResetSession();
     return Status::OK();
   }
 
@@ -538,7 +570,6 @@ Status PgTxnManager::FinishPlainTransaction(
                     << (ddl_mode ? ddl_mode->ToString() : "NULL");
   Status status = client_->FinishTransaction(commit, ddl_mode);
   VLOG_TXN_STATE(2) << "Transaction " << (commit ? "commit" : "abort") << " status: " << status;
-  ResetSession();
   return status;
 }
 
@@ -546,7 +577,7 @@ Status PgTxnManager::FinishPlainTransaction(
 // to YbcPgTxnState in yb_xact_state.c.
 void PgTxnManager::ResetSession() {
   ClearHeldObjectLocks();
-  ForgetSessionKnowledge();
+  session_ops_->EndTransaction();
   isolation_level_ = IsolationLevel::NON_TRANSACTIONAL;
   priority_.reset();
   has_writes_ = false;
@@ -671,7 +702,7 @@ bool PgTxnManager::ShouldClamp() const {
 Status PgTxnManager::CheckConflictsAcrossReadTimeOptions(
     std::optional<ReadTimeAction> read_time_action,
     NonTransactionalWrites ops_has_non_transactional_writes, bool has_read_time) const {
-  if (is_read_restart_retry_) {
+  if (IsReadRestartRetry()) {
     RSTATUS_DCHECK(
         !IsSerializableIsolation(), IllegalState,
         "Serializable transactions do not face read restart errors.");
@@ -729,7 +760,7 @@ void PgTxnManager::ClampCatalogReadTime(
   read_time_options.set_clamp_uncertainty_window(true);
 }
 
-// A separate DDL transaction has a session of its own in the tserver, which gets no commands.
+// A separate DDL transaction has a session of its own in the tserver, which gets no session ops.
 Status PgTxnManager::SetupSeparateDdlReadTimeOptions(
     tserver::PgPerformOptionsPB::ReadTimeOptionsPB& read_time_options,
     SkipReadTimeOptions skip_read_time_options, IsCatalogSnapshot is_catalog_snapshot) const {
@@ -772,91 +803,64 @@ tserver::ReadTimeSource PgTxnManager::GetReadTimeSource(
       ? tserver::PICKED_NOW : source;
 }
 
-Status PgTxnManager::AddSessionCommands(
+tserver::PgReadTimePB PgTxnManager::MakeReadTime(tserver::ReadTimeSource source) const {
+  tserver::PgReadTimePB result;
+  result.set_source(source);
+  if (source == tserver::PICKED_FOR_FOLLOWERS) {
+    result.set_follower_staleness_ms(static_cast<uint32_t>(txn_state().follower_read_staleness_ms));
+  }
+  return result;
+}
+
+Status PgTxnManager::SetupPlainSessionOptions(
     tserver::PgPerformOptionsPB& options, NonTransactionalWrites ops_has_non_transactional_writes,
     std::optional<ReadTimeAction> read_time_action, SkipReadTimeOptions skip_read_time_options,
     IsCatalogSnapshot is_catalog_snapshot) {
-  auto knowledge = session_knowledge_;
-  const auto txn = IsTxnInProgress() ? txn_state().txn_serial_no : 0;
-  options.set_txn_serial_no(txn);
-  // Each request outside of a transaction is on its own.
-  if (!txn || knowledge.txn != txn) {
-    knowledge = {.generation = knowledge.generation, .txn = txn};
-    auto& begin = *options.add_commands()->mutable_begin_transaction();
-    begin.set_number(txn);
-    begin.set_oldest_read_point(txn_state().oldest_read_point);
+  if (!IsTxnInProgress()) {
+    // Each request outside of a transaction is on its own.
+    options.set_txn_serial_no(0);
+    session_ops_->BeginTransaction(0, txn_state().oldest_read_point);
+  }
+  if (skip_read_time_options) {
+    return Status::OK();
   }
 
-  if (GetIsolationLevel() != IsolationLevel::NON_TRANSACTIONAL && !knowledge.has_docdb_txn) {
-    knowledge.has_docdb_txn = true;
-    auto& start = *options.add_commands()->mutable_start_distributed_transaction();
-    start.set_isolation(GetIsolationLevel());
-    start.set_priority(priority_.value_or(0));
+  ReadHybridTime fixed_read_time;
+  if (options.read_time_options().has_read_time()) {
+    fixed_read_time = ReadHybridTime::FromPB(options.read_time_options().read_time());
   }
-
-  if (!skip_read_time_options) {
-    ReadHybridTime fixed_read_time;
-    if (options.read_time_options().has_read_time()) {
-      fixed_read_time = ReadHybridTime::FromPB(options.read_time_options().read_time());
-    }
-    RETURN_NOT_OK(CheckConflictsAcrossReadTimeOptions(
+  RETURN_NOT_OK(CheckConflictsAcrossReadTimeOptions(
+      read_time_action, ops_has_non_transactional_writes, static_cast<bool>(fixed_read_time)));
+  if (crosstxn_snapshot_read_time_is_used_ && !is_catalog_snapshot) {
+    RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime(
         read_time_action, ops_has_non_transactional_writes, static_cast<bool>(fixed_read_time)));
-    if (crosstxn_snapshot_read_time_is_used_ && !is_catalog_snapshot) {
-      RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime(
-          read_time_action, ops_has_non_transactional_writes, static_cast<bool>(fixed_read_time)));
-      // The "USE SNAPSHOT" option of the CREATE REPLICATION SLOT command.
-      if (const auto it = crosstxn_explicit_snapshot_read_time_.find(GetCurrentReadPoint());
-          it != crosstxn_explicit_snapshot_read_time_.end()) {
-        fixed_read_time = ReadHybridTime::FromUint64(it->second);
-      }
-    }
-    const auto read_point = GetCurrentReadPoint();
-    options.mutable_read_time_options()->set_read_time_serial_no(read_point);
-    tserver::PgSessionCommandPB command;
-    auto& use = *command.mutable_use_read_point();
-    use.set_number(read_point);
-    if (ShouldResetReadTime(read_time_action)) {
-      use.set_read_time_source(tserver::PICKED_AGAIN_BY_TABLET);
-    } else if (fixed_read_time) {
-      use.set_read_time_source(tserver::FIXED_BY_POSTGRES);
-      fixed_read_time.ToPB(use.mutable_fixed_read_time());
-    } else if (ops_has_non_transactional_writes) {
-      use.set_read_time_source(tserver::PICKED_BY_TABLET);
-    } else {
-      use.set_read_time_source(GetReadTimeSource(is_catalog_snapshot, read_time_action));
-    }
-    if (use.read_time_source() == tserver::PICKED_FOR_FOLLOWERS) {
-      use.set_follower_staleness_ms(static_cast<uint32_t>(txn_state().follower_read_staleness_ms));
-    }
-    use.set_is_read_restart_retry(is_read_restart_retry_);
-
-    const auto is_for_this_request_only =
-        read_point == 0 || use.read_time_source() == tserver::PICKED_AGAIN_BY_TABLET ||
-        use.read_time_source() == tserver::FIXED_BY_POSTGRES;
-    const auto needs_no_read_time_yet = use.read_time_source() == tserver::PICKED_BY_TABLET;
-    const auto is_known =
-        !is_for_this_request_only && knowledge.read_point == read_point &&
-        knowledge.is_read_restart_retry == is_read_restart_retry_ &&
-        (knowledge.has_read_time || needs_no_read_time_yet);
-    if (!is_known) {
-      *options.add_commands() = std::move(command);
-      knowledge.read_point = is_for_this_request_only ? 0 : read_point;
-      knowledge.has_read_time = !needs_no_read_time_yet;
-      knowledge.is_read_restart_retry = is_read_restart_retry_;
+    // The "USE SNAPSHOT" option of the CREATE REPLICATION SLOT command.
+    if (const auto it = crosstxn_explicit_snapshot_read_time_.find(GetCurrentReadPoint());
+        it != crosstxn_explicit_snapshot_read_time_.end()) {
+      fixed_read_time = ReadHybridTime::FromUint64(it->second);
     }
   }
-  knowledge_after_request_ = knowledge;
+  const auto read_point = GetCurrentReadPoint();
+  options.mutable_read_time_options()->set_read_time_serial_no(read_point);
+
+  tserver::PgReadTimePB read_time;
+  if (ShouldResetReadTime(read_time_action)) {
+    read_time.set_source(tserver::PICKED_AGAIN_BY_TABLET);
+  } else if (fixed_read_time) {
+    read_time.set_source(tserver::FIXED_BY_POSTGRES);
+    fixed_read_time.ToPB(read_time.mutable_fixed_read_time());
+  } else if (ops_has_non_transactional_writes) {
+    read_time.set_source(tserver::PICKED_BY_TABLET);
+  } else if (is_catalog_snapshot && catalog_read_point_) {
+    // As it was created
+    return Status::OK();
+  } else {
+    read_time = MakeReadTime(GetReadTimeSource(is_catalog_snapshot, read_time_action));
+  }
+  // The way can change after the read point was created. A strong object lock or a parallel query
+  // changes it, and so do buffered writes.
+  session_ops_->SwitchReadPoint(read_point, read_time);
   return Status::OK();
-}
-
-void PgTxnManager::ConfirmSessionKnowledge(const std::optional<SessionKnowledge>& knowledge) {
-  if (knowledge && knowledge->generation == session_knowledge_.generation) {
-    session_knowledge_ = *knowledge;
-  }
-}
-
-void PgTxnManager::ForgetSessionKnowledge() {
-  session_knowledge_ = {.generation = session_knowledge_.generation + 1};
 }
 
 Status PgTxnManager::SetupPerformOptions(
@@ -864,7 +868,6 @@ Status PgTxnManager::SetupPerformOptions(
     NonTransactionalWrites ops_has_non_transactional_writes,
     std::optional<ReadTimeAction> read_time_action,
     SkipReadTimeOptions skip_read_time_options, IsCatalogSnapshot is_catalog_snapshot) {
-  knowledge_after_request_.reset();
   const auto& state = txn_state();
   options.set_isolation(GetIsolationLevel());
   options.set_ddl_mode(IsDdlMode());
@@ -888,7 +891,7 @@ Status PgTxnManager::SetupPerformOptions(
   }
 
   if (!IsDdlModeWithSeparateTransaction()) {
-    RETURN_NOT_OK(AddSessionCommands(
+    RETURN_NOT_OK(SetupPlainSessionOptions(
         options, ops_has_non_transactional_writes, read_time_action, skip_read_time_options,
         is_catalog_snapshot));
   } else {
@@ -972,6 +975,7 @@ Result<std::string> PgTxnManager::ExportSnapshot(
   }
   RETURN_NOT_OK(
       SetupPerformOptions(tag, options, NonTransactionalWrites::kFalse, read_time_action));
+  RETURN_NOT_OK(SendSessionOps(options));
   auto res = client_->ExportTxnSnapshot(&req);
   if (res.ok()) {
     has_exported_snapshots_ = true;
@@ -984,6 +988,7 @@ Result<YbcPgTxnSnapshot> PgTxnManager::ImportSnapshot(
   RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime());
   tserver::PgPerformOptionsPB options;
   RETURN_NOT_OK(SetupPerformOptions(tag, options, NonTransactionalWrites::kFalse));
+  RETURN_NOT_OK(SendSessionOps(options));
   const auto snapshot = VERIFY_RESULT(client_->ImportTxnSnapshot(snapshot_id, std::move(options)));
   crosstxn_snapshot_read_time_is_used_ = true;
 
@@ -1015,7 +1020,7 @@ Status PgTxnManager::CheckConflictWithCrossTxnSnapshotTime(
       !txn_state().deferrable,
       NotSupported, "Deferred read point can't be used with exported/imported snapshot.");
   RSTATUS_DCHECK(
-      !is_read_restart_retry_, IllegalState,
+      !IsReadRestartRetry(), IllegalState,
       "Exported/imported snapshots must not be retried at a different read point.");
   SCHECK(
       !ShouldResetReadTime(read_time_action) && !ops_has_non_transactional_writes, NotSupported,
@@ -1047,7 +1052,11 @@ Status PgTxnManager::RollbackToSubTransaction(
     return Status::OK();
   }
   tserver::PgPerformOptionsPB options;
-  RETURN_NOT_OK(SetupPerformOptions(tag, options, NonTransactionalWrites::kFalse));
+  // Does not take the session ops along: if the session did not begin the DocDB transaction yet,
+  // there is nothing to roll back.
+  RETURN_NOT_OK(SetupPerformOptions(
+      tag, options, NonTransactionalWrites::kFalse, /* read_time_action= */ {},
+      SkipReadTimeOptions::kTrue));
   return client_->RollbackToSubTransaction(id, &options);
 }
 
@@ -1090,12 +1099,14 @@ Status PgTxnManager::AcquireObjectLock(
   RETURN_NOT_OK(SetupPerformOptions(
       tag, options, NonTransactionalWrites::kFalse, /* read_time_action= */ {},
       SkipReadTimeOptions::kTrue));
-  const auto knowledge = TakeKnowledgeAfterRequest();
-  RETURN_NOT_OK(client_->AcquireObjectLock(
-      &options, lock_id, mode, is_session_lock, tablespace_oid));
-  // A session lock belongs to another transaction, so the session does not execute the commands.
-  if (!is_session_lock) {
-    ConfirmSessionKnowledge(knowledge);
+  // A session lock belongs to another transaction.
+  auto session_ops = is_session_lock || IsDdlModeWithSeparateTransaction()
+      ? PgSessionOps::Sent() : TakeSessionOps();
+  if (auto status = client_->AcquireObjectLock(
+          &options, lock_id, mode, is_session_lock, tablespace_oid, session_ops.ops());
+      !status.ok()) {
+    session_ops.PutBack();
+    return status;
   }
   // Session locks are released individually, and locks of a separate DDL transaction are released
   // when that transaction ends, so only track transaction locks of the regular transaction.

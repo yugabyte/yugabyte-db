@@ -157,6 +157,16 @@ class ReadPointHistory {
     }
   }
 
+  // Returns nullptr if there is none.
+  const ConsistentReadPoint::Momento* Find(uint64_t read_time_serial_no) const {
+    const auto i = read_points_.find(read_time_serial_no);
+    return i != read_points_.end() && read_time_serial_no >= min_ ? &i->second : nullptr;
+  }
+
+  void Erase(uint64_t read_time_serial_no) {
+    read_points_.erase(read_time_serial_no);
+  }
+
   void Cleanup(uint64_t min) {
     VLOG_WITH_PREFIX(4) << "ReadTimeHistory::Cleanup " << min;
     if (read_points_.empty()) {

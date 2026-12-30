@@ -88,8 +88,6 @@ service PgClientService {
   rpc ReserveOids(PgReserveOidsRequestPB) returns (PgReserveOidsResponsePB);
   rpc RollbackToSubTransaction(PgRollbackToSubTransactionRequestPB)
       returns (PgRollbackToSubTransactionResponsePB);
-  rpc RestartTransactionForRetry(PgRestartTransactionForRetryRequestPB)
-      returns (PgRestartTransactionForRetryResponsePB);
 
   rpc TabletServerCount(PgTabletServerCountRequestPB) returns (PgTabletServerCountResponsePB);
   rpc TruncateTable(PgTruncateTableRequestPB) returns (PgTruncateTableResponsePB);
@@ -871,14 +869,6 @@ message PgPollVectorIndexReadyResponsePB {
   bool ready = 2;
 }
 
-message PgPerformOpPB {
-  oneof op {
-    PgsqlWriteRequestPB write = 1;
-    PgsqlReadRequestPB read = 2;
-  }
-  bool read_from_followers = 3;
-}
-
 // How a read point gets its read time. Except for the last two, a source is used only while the
 // read point has no read time.
 enum ReadTimeSource {
@@ -898,50 +888,77 @@ enum ReadTimeSource {
   FIXED_BY_POSTGRES = 6;
 }
 
-// What Postgres says about the transaction and the read point of a request. The session executes
-// the commands in order, before the operations of the request.
-//
-// Every request repeats the commands that define what it uses, because an earlier request can fail
-// before the session gets it, and parallel workers can send theirs first. So executing a command
-// again has no effect. A number only names an object.
-// Tells the plain session about something new. Each command is sent once, in front of the operations
-// of the next request. A request that is sent before the response to the previous one repeats its
-// commands, so executing a command again must change nothing.
-//
-// Every request also names its transaction (txn_serial_no) and read point (read_time_serial_no),
-// because parallel workers and their leader use one session at the same time.
-message PgSessionCommandPB {
-  // Ends the transaction before it, if Postgres did not end that explicitly.
-  message BeginTransactionPB {
-    // 0 for a request outside of a transaction. It uses read point 0, which is never kept.
-    uint64 number = 1;
-    // Postgres does not use read points with lower numbers anymore.
-    uint64 oldest_read_point = 2;
-  }
+// The ops below run in the plain session, not on a tablet. Each does what one step in Postgres does.
+// pggate adds an op when it happens, and it is sent once, in front of the reads and writes of the
+// next Perform. pggate sends the ops of a failed Perform again, so running an op again must change
+// nothing.
 
-  message UseReadPointPB {
-    uint64 number = 1;
-    ReadTimeSource read_time_source = 2;
-    uint32 follower_staleness_ms = 3;
-    ReadHybridTimePB fixed_read_time = 4;
-    // The statement is retried after a read restart. A read time that is picked for it gets limits
-    // no later than those of the read point that faced the restart. So the uncertainty windows of
-    // the retry shrink and it converges.
-    bool is_read_restart_retry = 5;
-  }
+// StartTransaction. Also cleans up what the transaction before it left: the transaction itself, if
+// its commit or abort failed, and the read points that Postgres does not use anymore. Postgres drops
+// its snapshots at the end of a transaction without closing each one.
+message PgBeginTransactionOpPB {
+  // 0 for a request outside of a transaction. It uses read point 0, which is never kept.
+  uint64 number = 1;
+  // Some read points outlive the transaction: that of the catalog snapshot, and those of a COPY that
+  // commits after each batch.
+  uint64 oldest_read_point = 2;
+}
 
-  // The operation writes, locks rows or needs SERIALIZABLE reads. Comes before UseReadPoint,
-  // because a distributed transaction has its own read point.
-  message StartDistributedTransactionPB {
-    uint32 isolation = 1;
-    fixed64 priority = 2;
-  }
+// AssignTransactionId. Like Postgres, only when an operation writes, locks rows or needs
+// SERIALIZABLE reads.
+message PgBeginDistributedTransactionOpPB {
+  uint32 isolation = 1;
+  fixed64 priority = 2;
+}
 
-  oneof command {
-    BeginTransactionPB begin_transaction = 1;
-    UseReadPointPB use_read_point = 2;
-    StartDistributedTransactionPB start_distributed_transaction = 3;
+message PgReadTimePB {
+  ReadTimeSource source = 1;
+  uint32 follower_staleness_ms = 2;
+  ReadHybridTimePB fixed_read_time = 3;
+}
+
+// GetSnapshotData. The first request that uses the read point picks the read time. Parallel workers
+// also send it for the read points of their leader, whose op can still be on its way.
+message PgCreateReadPointOpPB {
+  uint64 number = 1;
+  PgReadTimePB read_time = 2;
+}
+
+// Another snapshot is in use, or the read point gets its read time in another way. Has no
+// counterpart in Postgres, which gives each scan its snapshot.
+message PgSwitchReadPointOpPB {
+  uint64 number = 1;
+  PgReadTimePB read_time = 2;
+}
+
+// FreeSnapshot, when no other copy of the snapshot is left.
+message PgCloseReadPointOpPB {
+  uint64 number = 1;
+}
+
+// Only in the retry of a query after a read restart, which Postgres does not have. The uncertainty
+// window of the read point ends no later than that of the one that faced the restart. So the windows
+// shrink with each retry, and it converges.
+message PgInheritReadLimitsOpPB {
+  uint64 number = 1;
+  uint64 from = 2;
+}
+
+message PgPerformOpPB {
+  oneof op {
+    // On a tablet
+    PgsqlWriteRequestPB write = 1;
+    PgsqlReadRequestPB read = 2;
+
+    // In the session
+    PgBeginTransactionOpPB begin_transaction = 4;
+    PgBeginDistributedTransactionOpPB begin_distributed_transaction = 5;
+    PgCreateReadPointOpPB create_read_point = 6;
+    PgSwitchReadPointOpPB switch_read_point = 7;
+    PgCloseReadPointOpPB close_read_point = 8;
+    PgInheritReadLimitsOpPB inherit_read_limits = 9;
   }
+  bool read_from_followers = 3;
 }
 
 message PgPerformOptionsPB {
@@ -1098,9 +1115,6 @@ message PgPerformOptionsPB {
   // preload -- do not carry it, so no version is recorded from them.
   bool completes_connection_prefetch = 44;
 
-  // The transaction and the read point of the plain session. The other sessions use txn_serial_no,
-  // isolation, priority and read_time_options instead.
-  repeated PgSessionCommandPB commands = 46;
 }
 
 message PgRequestSequenceNumPB {
@@ -1146,25 +1160,6 @@ message PgRollbackToSubTransactionRequestPB {
 
 message PgRollbackToSubTransactionResponsePB {
   AppStatusPB status = 1;
-}
-
-message PgRestartTransactionForRetryRequestPB {
-  enum Kind {
-    // Retries of errors other than read restarts (conflicts, deadlocks, aborts): set up the session
-    // as the options dictate, where pggate's bumped txn_serial_no replaces the transaction.
-    DEFAULT = 0;
-    // Replace the distributed transaction with a new one, keeping the txn_serial_no.
-    REPLACE_DIST_TRANSACTION_ONLY = 1;
-    reserved 2;
-  }
-  uint64 session_id = 1;
-  PgPerformOptionsPB options = 2;
-  Kind kind = 3;
-}
-
-message PgRestartTransactionForRetryResponsePB {
-  AppStatusPB status = 1;
-  reserved 2, 3;
 }
 
 message PgTabletServerCountRequestPB {
@@ -1718,6 +1713,9 @@ message PgAcquireObjectLockRequestPB {
   reserved 5; // ASH metadata is now passed in RequestHeader PB
 
   bool is_session_lock = 6 [(yb.rpc.trace) = {enabled: true}];
+
+  // Ops of the session that wait for the next Perform. The lock does not wait, so it takes them.
+  repeated PgPerformOpPB session_ops = 7;
 }
 
 message PgAcquireObjectLockResponsePB {

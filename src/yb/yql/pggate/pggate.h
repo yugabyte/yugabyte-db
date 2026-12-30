@@ -702,11 +702,12 @@ class PgApiImpl {
   //------------------------------------------------------------------------------------------------
   // Transaction control.
   Status BeginTransaction(int64_t start_time, uint64_t origination_time);
-  Status RecreateTransaction();
-  Status RestartTransaction();
-  Status RestartReadPoint();
-  void EndReadRestartRetry();
-  bool IsReadRestartRetryInProgress() const;
+  Status AbortTransactionForRetry(bool is_read_restart);
+  void BeginRetriedTransaction();
+  void CreateReadPoint(YbcReadPointHandle read_point, bool is_catalog_snapshot);
+  void SwitchReadPoint();
+  void CloseReadPoint(YbcReadPointHandle read_point);
+  void InheritReadLimits(YbcReadPointHandle read_point, YbcReadPointHandle from);
   void ClearForeignKeyReferenceCache();
   Status PrepareToCommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info);
   Status CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info);

@@ -801,11 +801,16 @@ YbcStatus YBCFinalizeFunctionTargets(YbcPgFunction handle);
 
 // Transaction control -----------------------------------------------------------------------------
 YbcStatus YBCPgBeginTransaction(int64_t start_time, uint64_t origination_time);
-YbcStatus YBCPgRecreateTransaction();
-YbcStatus YBCPgRestartTransaction();
-YbcStatus YBCPgRestartReadPoint();
-void YBCPgEndReadRestartRetry();
-bool YBCPgIsReadRestartRetryInProgress();
+// The retry of a transaction: aborts it, and begins the new one after Postgres changed
+// YbcPgTxnState.
+YbcStatus YBCPgAbortTransactionForRetry(bool is_read_restart);
+void YBCPgBeginRetriedTransaction();
+// These put an op into the operation buffer, see PgPerformOpPB in pg_client.proto.
+void YBCPgCreateReadPoint(YbcReadPointHandle read_point, bool is_catalog_snapshot);
+// To the one in YbcPgTxnState.
+void YBCPgSwitchReadPoint();
+void YBCPgCloseReadPoint(YbcReadPointHandle read_point);
+void YBCPgInheritReadLimits(YbcReadPointHandle read_point, YbcReadPointHandle from);
 // Flushes the buffered operations. ddl_commit_info is NULL when the transaction contains no DDL.
 YbcStatus YBCPgPrepareToCommitPlainTransaction(const YbcPgDdlCommitInfo *ddl_commit_info);
 YbcStatus YBCPgCommitPlainTransaction(const YbcPgDdlCommitInfo *ddl_commit_info);
