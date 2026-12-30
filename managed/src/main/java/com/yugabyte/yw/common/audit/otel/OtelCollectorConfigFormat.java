@@ -292,6 +292,18 @@ public class OtelCollectorConfigFormat {
   public static class QueueConfig {
     private boolean enabled;
     private String storage;
+    private String sizer;
+    private Integer queue_size;
+    private Boolean block_on_overflow;
+    private QueueBatchConfig batch;
+  }
+
+  @Data
+  public static class QueueBatchConfig {
+    private String sizer;
+    private int min_size;
+    private int max_size;
+    private String flush_timeout;
   }
 
   @Data

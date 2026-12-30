@@ -1679,30 +1679,30 @@ public class OtelCollectorConfigGenerator {
     storage.setCreate_directory(true);
     cfg.getExtensions().put("file_storage/queue", storage);
 
-    List<String> receivers = new ArrayList<>();
-    export
-        .files()
-        .forEach(
-            (source, path) -> {
-              String name = RECEIVER_PREFIX_FILELOG + source.getServiceName();
-              cfg.getReceivers().put(name, createYbaLogReceiver(source, path, export.hostName()));
-              receivers.add(name);
-            });
-
     export
         .additionalTagsByProvider()
         .forEach(
             (provider, additionalTags) -> {
               String name = "yba_logs_" + provider.getUuid();
+              // Not shared, so that a provider that is down does not hold up the others.
+              List<String> receivers = new ArrayList<>();
+              export
+                  .files()
+                  .forEach(
+                      (source, path) -> {
+                        String receiver =
+                            RECEIVER_PREFIX_FILELOG + source.getServiceName() + "_" + name;
+                        cfg.getReceivers()
+                            .put(receiver, createYbaLogReceiver(source, path, export.hostName()));
+                        receivers.add(receiver);
+                      });
+
               // Its attributes would replace the service and source the receivers set.
               String exporterName =
                   appendExporterConfig(provider, cfg, new ArrayList<>(), null, name, null, null);
+              cfg.getExporters().get(exporterName).setSending_queue(ybaLogsQueue());
 
-              BatchedLogsExporterConfig batching = new BatchedLogsExporterConfig();
-              batching.setMemoryLimitMib(YBA_COLLECTOR_MEMORY_LIMIT_MIB);
-              addBatchProcessors(cfg, name, batching);
               List<String> processors = new ArrayList<>();
-              processors.add(PROCESSOR_PREFIX_MEMORY_LIMITER + name);
               List<OtelCollectorConfigFormat.AttributeAction> tags = new ArrayList<>();
               addCommonAdditionalAttributes(tags, provider, additionalTags);
               // The collector rejects a processor without actions.
@@ -1713,7 +1713,6 @@ public class OtelCollectorConfigGenerator {
                 cfg.getProcessors().put(PROCESSOR_PREFIX_ATTRIBUTES + name, attributes);
                 processors.add(PROCESSOR_PREFIX_ATTRIBUTES + name);
               }
-              processors.add(PROCESSOR_PREFIX_BATCH + name);
 
               OtelCollectorConfigFormat.Pipeline pipeline =
                   new OtelCollectorConfigFormat.Pipeline();
@@ -1723,6 +1722,29 @@ public class OtelCollectorConfigGenerator {
               cfg.getService().getPipelines().put(PIPELINE_PREFIX_LOGS + name, pipeline);
             });
     cfg.getService().setExtensions(new ArrayList<>(cfg.getExtensions().keySet()));
+  }
+
+  /**
+   * Holds little and then stops the reading of the log files, so that a provider that is down does
+   * not use up the memory the Aeon metrics share. On disk, so that a reload does not wait for it.
+   */
+  private static OtelCollectorConfigFormat.QueueConfig ybaLogsQueue() {
+    // Not a batch processor: one that waits for the queue keeps the collector from reloading.
+    BatchedLogsExporterConfig defaults = new BatchedLogsExporterConfig();
+    OtelCollectorConfigFormat.QueueBatchConfig batch =
+        new OtelCollectorConfigFormat.QueueBatchConfig();
+    batch.setSizer("items");
+    batch.setMin_size(defaults.getSendBatchSize());
+    batch.setMax_size(defaults.getSendBatchMaxSize());
+    batch.setFlush_timeout(defaults.getSendBatchTimeoutSeconds() + "s");
+    OtelCollectorConfigFormat.QueueConfig queue = new OtelCollectorConfigFormat.QueueConfig();
+    queue.setEnabled(true);
+    queue.setStorage("file_storage/queue");
+    queue.setSizer("bytes");
+    queue.setQueue_size(10_000_000);
+    queue.setBlock_on_overflow(true);
+    queue.setBatch(batch);
+    return queue;
   }
 
   private OtelCollectorConfigFormat.FileLogReceiver createYbaLogReceiver(
@@ -3329,8 +3351,24 @@ public class OtelCollectorConfigGenerator {
     // Batch + memory-limiter processors apply to high-volume log types (query, server) whose
     // exporter config carries the tuning fields; audit logs do not.
     if (logsExporterConfig instanceof BatchedLogsExporterConfig) {
-      addBatchProcessors(
-          collectorConfig, exportTypeAndUUIDString, (BatchedLogsExporterConfig) logsExporterConfig);
+      BatchedLogsExporterConfig batched = (BatchedLogsExporterConfig) logsExporterConfig;
+      OtelCollectorConfigFormat.BatchProcessor batchProcessor =
+          new OtelCollectorConfigFormat.BatchProcessor();
+      batchProcessor.setSend_batch_max_size(batched.getSendBatchMaxSize());
+      batchProcessor.setSend_batch_size(batched.getSendBatchSize());
+      batchProcessor.setTimeout(batched.getSendBatchTimeoutSeconds().toString() + "s");
+      collectorConfig
+          .getProcessors()
+          .put(PROCESSOR_PREFIX_BATCH + exportTypeAndUUIDString, batchProcessor);
+
+      OtelCollectorConfigFormat.MemoryLimiterProcessor memoryLimiterProcessor =
+          new OtelCollectorConfigFormat.MemoryLimiterProcessor();
+      memoryLimiterProcessor.setCheck_interval(
+          batched.getMemoryLimitCheckIntervalSeconds().toString() + "s");
+      memoryLimiterProcessor.setLimit_mib(batched.getMemoryLimitMib());
+      collectorConfig
+          .getProcessors()
+          .put(PROCESSOR_PREFIX_MEMORY_LIMITER + exportTypeAndUUIDString, memoryLimiterProcessor);
     }
 
     // Add common transform processor
@@ -3354,25 +3392,6 @@ public class OtelCollectorConfigGenerator {
         .getService()
         .getPipelines()
         .put(PIPELINE_PREFIX_LOGS + exportTypeAndUUIDString, pipeline);
-  }
-
-  private static void addBatchProcessors(
-      OtelCollectorConfigFormat collectorConfig, String name, BatchedLogsExporterConfig batched) {
-    OtelCollectorConfigFormat.BatchProcessor batchProcessor =
-        new OtelCollectorConfigFormat.BatchProcessor();
-    batchProcessor.setSend_batch_max_size(batched.getSendBatchMaxSize());
-    batchProcessor.setSend_batch_size(batched.getSendBatchSize());
-    batchProcessor.setTimeout(batched.getSendBatchTimeoutSeconds().toString() + "s");
-    collectorConfig.getProcessors().put(PROCESSOR_PREFIX_BATCH + name, batchProcessor);
-
-    OtelCollectorConfigFormat.MemoryLimiterProcessor memoryLimiterProcessor =
-        new OtelCollectorConfigFormat.MemoryLimiterProcessor();
-    memoryLimiterProcessor.setCheck_interval(
-        batched.getMemoryLimitCheckIntervalSeconds().toString() + "s");
-    memoryLimiterProcessor.setLimit_mib(batched.getMemoryLimitMib());
-    collectorConfig
-        .getProcessors()
-        .put(PROCESSOR_PREFIX_MEMORY_LIMITER + name, memoryLimiterProcessor);
   }
 
   private List<OtelCollectorConfigFormat.AttributeAction> getTagsToAttributeActions(

@@ -1,5 +1,5 @@
 receivers:
-  filelog/yugaware:
+  filelog/yugaware_yba_logs_PROVIDER_UUID:
     include: [/opt/yugabyte/data/logs/*application.log]
     start_at: beginning
     storage: file_storage/queue
@@ -12,7 +12,7 @@ receivers:
     - {type: move, from: attributes.message, to: body, if: attributes.message != nil}
     attributes: {datadog.log.source: yugaware}
     resource: {service.name: yugaware, host.name: HOST}
-  filelog/yba-ctl:
+  filelog/yba-ctl_yba_logs_PROVIDER_UUID:
     include: [/opt/yba-ctl/yba-ctl.log]
     start_at: beginning
     storage: file_storage/queue
@@ -24,7 +24,7 @@ receivers:
     - {type: filter, expr: 'attributes.log_level not in ["info", "warning", "error"]'}
     attributes: {datadog.log.source: yba-ctl}
     resource: {service.name: yba-ctl, host.name: HOST}
-  filelog/byoc-api-proxy:
+  filelog/byoc-api-proxy_yba_logs_PROVIDER_UUID:
     include: [/opt/yugabyte/data/logs/byoc-api-proxy.log]
     start_at: beginning
     storage: file_storage/queue
@@ -35,14 +35,19 @@ receivers:
     attributes: {datadog.log.source: byoc-api-proxy}
     resource: {service.name: byoc-api-proxy, host.name: HOST}
 processors:
-  batch/yba_logs_PROVIDER_UUID: {send_batch_max_size: 1000, send_batch_size: 100, timeout: 10s}
-  memory_limiter/yba_logs_PROVIDER_UUID: {check_interval: 10s, limit_mib: 400}
   attributes/yba_logs_PROVIDER_UUID:
     actions:
     - {key: ddtags, value: 'cloud:aws,region:us-west-2', action: upsert}
 exporters:
   otlphttp/yba_logs_PROVIDER_UUID:
     retry_on_failure: {enabled: true, initial_interval: 30s, max_interval: 10m, max_elapsed_time: 60m}
+    sending_queue:
+      enabled: true
+      storage: file_storage/queue
+      sizer: bytes
+      queue_size: 10000000
+      block_on_overflow: true
+      batch: {sizer: items, min_size: 100, max_size: 1000, flush_timeout: 10s}
     tls: {insecure_skip_verify: true}
     endpoint: https://logs.example.com
     compression: gzip
@@ -57,8 +62,8 @@ service:
   extensions: [file_storage/queue, basicauth/yba_logs_PROVIDER_UUID]
   pipelines:
     logs/yba_logs_PROVIDER_UUID:
-      receivers: [filelog/yugaware, filelog/yba-ctl, filelog/byoc-api-proxy]
-      processors: [memory_limiter/yba_logs_PROVIDER_UUID, attributes/yba_logs_PROVIDER_UUID, batch/yba_logs_PROVIDER_UUID]
+      receivers: [filelog/yugaware_yba_logs_PROVIDER_UUID, filelog/yba-ctl_yba_logs_PROVIDER_UUID, filelog/byoc-api-proxy_yba_logs_PROVIDER_UUID]
+      processors: [attributes/yba_logs_PROVIDER_UUID]
       exporters: [otlphttp/yba_logs_PROVIDER_UUID]
   telemetry:
     metrics:

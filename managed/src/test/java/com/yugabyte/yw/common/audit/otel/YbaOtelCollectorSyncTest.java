@@ -500,7 +500,9 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
 
     logsSync().sync(false);
 
-    assertEquals(Set.of("filelog/yba-ctl"), keys(config(), "receivers"));
+    Set<String> receivers = keys(config(), "receivers");
+    assertEquals(1, receivers.size());
+    assertTrue(receivers.iterator().next().startsWith("filelog/yba-ctl_yba_logs_"));
   }
 
   @Test

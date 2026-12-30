@@ -81,7 +81,8 @@ import org.apache.commons.lang3.StringUtils;
  *   <li>{@code secrets/collector.env}: the credentials of the telemetry providers that logs are
  *       exported to, as the environment variables they are on a DB node. The collector restarts
  *       when it changes.
- *   <li>{@code storage}: the collector's own, for how far it read each log file.
+ *   <li>{@code storage}: the collector's own, for how far it read each log file and the few logs it
+ *       read but has not sent.
  * </ul>
  *
  * <p>The PA sync loop calls {@link #sync} once a tick. Only the HA leader exports metrics: a
