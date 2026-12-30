@@ -329,6 +329,107 @@ public class UniverseClustersControllerTest extends UniverseCreateControllerTest
         sendVersion ? staleVersion : -1, (int) taskParams.getValue().expectedUniverseVersion);
   }
 
+  private Universe setUpUniverseWithReadReplicaGFlags(boolean redaction) {
+    when(mockRuntimeConfig.getBoolean(
+            GlobalConfKeys.enableGFlagsSensitiveDataApiRedaction.getKey()))
+        .thenReturn(redaction);
+    Universe universe =
+        ModelFactory.createFromConfig(ModelFactory.awsProvider(customer), "ahaha", "r1-az1-1-1");
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              TestUtils.existingProviderInitializer(
+                      u.getUniverseDetails().getPrimaryCluster().userIntent)
+                  .setDeviceInfo(ApiUtils.getDummyDeviceInfo(1, 1));
+            });
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            ApiUtils.mockUniverseUpdaterWithReadReplica(
+                universe.getUniverseDetails().getPrimaryCluster().userIntent,
+                universe.getUniverseDetails().getPrimaryCluster().placementInfo));
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          UserIntent intent = u.getUniverseDetails().getReadOnlyClusters().get(0).userIntent;
+          intent.specificGFlags =
+              SpecificGFlags.construct(
+                  new HashMap<>(Map.of("max_log_size", "100")),
+                  new HashMap<>(Map.of("log_min_seconds_to_retain", "3600")));
+          intent.masterGFlags = new HashMap<>(Map.of("max_log_size", "100"));
+          intent.tserverGFlags = new HashMap<>(Map.of("log_min_seconds_to_retain", "3600"));
+        });
+  }
+
+  /** A copy of the stored read replica, so changing it leaves the stored one as it is. */
+  private static UniverseDefinitionTaskParams.Cluster copyOfReadReplica(Universe universe) {
+    return Json.fromJson(
+        Json.toJson(universe.getUniverseDetails().getReadOnlyClusters().get(0)),
+        UniverseDefinitionTaskParams.Cluster.class);
+  }
+
+  private Result sendReadOnlyClusterEdit(
+      Universe universe, UniverseDefinitionTaskParams.Cluster readReplica) {
+    ObjectNode bodyJson = Json.newObject();
+    bodyJson.set("clusters", Json.newArray().add(Json.toJson(readReplica)));
+    bodyJson.put("universeUUID", universe.getUniverseUUID().toString());
+    bodyJson.set("nodeDetailsSet", Json.toJson(universe.getUniverseDetails().nodeDetailsSet));
+    return doRequestWithAuthTokenAndBody(
+        "PUT",
+        "/api/customers/"
+            + customer.getUuid()
+            + "/universes/"
+            + universe.getUniverseUUID()
+            + "/clusters/read_only",
+        authToken,
+        bodyJson);
+  }
+
+  @Test
+  @Parameters({"true", "false"})
+  public void updateReadOnlyClusterFullMoveRejectsGFlagsChange(boolean redaction) {
+    Universe universe = setUpUniverseWithReadReplicaGFlags(redaction);
+    UniverseDefinitionTaskParams.Cluster readReplica = copyOfReadReplica(universe);
+    // The device change makes configure replace every node, so no existing node is left.
+    TestUtils.existingProviderInitializer(readReplica.userIntent)
+        .updateDeviceInfo(deviceInfo -> deviceInfo.volumeSize += 50);
+    readReplica.userIntent.specificGFlags =
+        SpecificGFlags.construct(
+            new HashMap<>(Map.of("max_log_size", "100")),
+            new HashMap<>(Map.of("log_min_seconds_to_retain", "60")));
+
+    Result result = assertPlatformException(() -> sendReadOnlyClusterEdit(universe, readReplica));
+
+    assertBadRequest(result, "Cannot change tserver gflags for new node");
+    verify(mockCommissioner, never())
+        .submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class));
+  }
+
+  @Test
+  @Parameters({"true", "false"})
+  public void updateReadOnlyClusterKeepsStoredLegacyGFlags(boolean redaction) {
+    Universe universe = setUpUniverseWithReadReplicaGFlags(redaction);
+    UserIntent stored = copyOfReadReplica(universe).userIntent;
+    UniverseDefinitionTaskParams.Cluster readReplica = copyOfReadReplica(universe);
+    readReplica.userIntent.numNodes++;
+    // The nodes get their gflags from specificGFlags, so a change to these maps reaches no node
+    // and passes the per-node check.
+    readReplica.userIntent.masterGFlags = new HashMap<>(Map.of("max_log_size", "200"));
+    readReplica.userIntent.tserverGFlags = new HashMap<>(Map.of("log_min_seconds_to_retain", "60"));
+
+    assertOk(sendReadOnlyClusterEdit(universe, readReplica));
+
+    ArgumentCaptor<UniverseDefinitionTaskParams> taskParams =
+        ArgumentCaptor.forClass(UniverseDefinitionTaskParams.class);
+    verify(mockCommissioner).submit(any(TaskType.class), taskParams.capture());
+    UserIntent submitted = taskParams.getValue().getReadOnlyClusters().get(0).userIntent;
+    assertEquals(stored.numNodes + 1, submitted.numNodes);
+    assertEquals(stored.specificGFlags, submitted.specificGFlags);
+    assertEquals(stored.masterGFlags, submitted.masterGFlags);
+    assertEquals(stored.tserverGFlags, submitted.tserverGFlags);
+  }
+
   @Test
   public void createReadonlyClusterDeprecatedApiFipsGFlagDisabledFailTest() {
     Universe universe = ModelFactory.createUniverse(customer.getId());

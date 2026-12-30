@@ -2175,6 +2175,13 @@ YbCompleteAttrProcessingImpl(const YbAttrProcessorState *state)
 	{
 		Assert(state->pg_trigger_cache != NULL);
 		RelationBuildTriggers(relation, state->pg_trigger_cache);
+
+		/*
+		 * relhastriggers could be out of date.  If no triggers were found,
+		 * clear the local copy, as RelationCacheInitializePhase3 does.
+		 */
+		if (relation->trigdesc == NULL)
+			relation->rd_rel->relhastriggers = false;
 	}
 	else
 		relation->trigdesc = NULL;
@@ -4188,6 +4195,9 @@ YbPreloadRelCacheImpl(YbRunWithPrefetcherContext *ctx)
 		 *(YBCGetGFlags()->ysql_enable_relcache_init_optimization)) ? LOG : DEBUG1;
 	elog(log_level, "Preloading relcache for database %u, session user id: %u, yb_read_time: %" PRIu64,
 		 MyDatabaseId, GetSessionUserId(), yb_read_time);
+
+	/* A cache that this preload leaves out must not keep an earlier count. */
+	YbResetCatalogCachePreloadedCounts();
 
 	/*
 	 * During relcache loading postgres reads the data from multiple sys tables.

@@ -384,6 +384,101 @@ INSERT INTO pk_comp VALUES ('q', -5, 'a'), ('p', -1, 'b'), ('p', 5, 'b'), ('a', 
 \i :run_query
 DROP TABLE pk_comp;
 
+-- Row comparison on a range primary key whose columns are not at the same
+-- positions in the table as in the index (#39289).  The leading column's
+-- IS NOT NULL must be bound to that column, not to table column 1.  One
+-- table goes through column drops/adds and primary key changes, and the row
+-- comparisons are rerun after each step.
+CREATE TABLE pk_alter (c1 INT, k1 INT, c2 INT, k2 INT, v INT, PRIMARY KEY (k1 ASC, k2 DESC));
+INSERT INTO pk_alter SELECT NULL, i % 3, i % 6, i % 7, i FROM generate_series(0, 11) i;
+-- Column 1 is a live, all-NULL non-key column: rows must not be filtered on it.
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;'
+\i :run_query
+-- Drop the column before the key.
+ALTER TABLE pk_alter DROP COLUMN c1;
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) >= (2, 1) ORDER BY v;'
+\i :run_query
+-- Drop the column between the key columns.
+ALTER TABLE pk_alter DROP COLUMN c2;
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) >= (2, 1) ORDER BY v;'
+\i :run_query
+-- Add a column and put it in the middle of a new all-DESC key; its index
+-- column order (k1, k3, k2) no longer follows table order.
+ALTER TABLE pk_alter ADD COLUMN k3 INT;
+UPDATE pk_alter SET k3 = v % 2;
+ALTER TABLE pk_alter DROP CONSTRAINT pk_alter_pkey;
+ALTER TABLE pk_alter ADD PRIMARY KEY (k1 DESC, k3 DESC, k2 DESC);
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k3, k2) < (1, 1, 2) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k3) >= (2, 1) ORDER BY v;'
+\i :run_query
+-- Dropping a key column drops the primary key.
+ALTER TABLE pk_alter ADD COLUMN c3 INT;
+ALTER TABLE pk_alter DROP COLUMN k3;
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;'
+\i :run_query
+-- New key led by the last table column.
+UPDATE pk_alter SET c3 = 90 + (v * 5) % 12;
+ALTER TABLE pk_alter ADD PRIMARY KEY (c3 ASC, k1 ASC);
+\set query ':P SELECT * FROM pk_alter WHERE (c3, k1) < (93, 0) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE (c3, k1) >= (99, 2) ORDER BY v;'
+\i :run_query
+-- Mixed-direction key (ASC, DESC, ASC).
+ALTER TABLE pk_alter DROP CONSTRAINT pk_alter_pkey;
+ALTER TABLE pk_alter ADD PRIMARY KEY (k1 ASC, k2 DESC, v ASC);
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2, v) <= (1, 3, 10) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2, v) > (1, 3, 10) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) < (2, 0) AND (k1, k2) >= (1, 1) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE k2 > 1 AND (k1, k2, v) <= (1, 3, 10) ORDER BY v;'
+\i :run_query
+-- A row comparison that does not start at the first key column is not
+-- pushed down; the condition on the first key column is.
+\set query ':P SELECT * FROM pk_alter WHERE k1 = 1 AND (k2, v) < (3, 10) ORDER BY v;'
+\i :run_query
+ALTER TABLE pk_alter DROP CONSTRAINT pk_alter_pkey;
+ALTER TABLE pk_alter ADD PRIMARY KEY (k1 DESC, k2 ASC, v DESC);
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2, v) <= (1, 3, 10) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2, v) > (1, 3, 10) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE k1 = 1 AND (k2, v) < (3, 10) ORDER BY v;'
+\i :run_query
+-- Single-column key.
+ALTER TABLE pk_alter DROP CONSTRAINT pk_alter_pkey;
+ALTER TABLE pk_alter ADD PRIMARY KEY (v ASC);
+\set query ':P SELECT * FROM pk_alter WHERE (v, v) < (3, 3) ORDER BY v;'
+\i :run_query
+DROP TABLE pk_alter;
+-- Partition with a dropped column, attached to a parent.
+CREATE TABLE pk_alter (x INT, y INT, z INT, PRIMARY KEY (x ASC, y ASC)) PARTITION BY RANGE (x);
+CREATE TABLE pk_alter_1 (junk INT, x INT, y INT, z INT, PRIMARY KEY (x ASC, y ASC));
+ALTER TABLE pk_alter_1 DROP COLUMN junk;
+ALTER TABLE pk_alter ATTACH PARTITION pk_alter_1 FOR VALUES FROM (0) TO (100);
+INSERT INTO pk_alter SELECT i % 10, i, i FROM generate_series(1, 50) i;
+\set query ':P SELECT * FROM pk_alter WHERE (x, y) < (3, 3) ORDER BY x, y;'
+\i :run_query
+DROP TABLE pk_alter;
+-- Secondary index on a table with a dropped column, in a different column
+-- order than the table.  Binds use index attnums, so the leading column's
+-- IS NOT NULL is on c and must filter the rows where c is NULL.
+CREATE TABLE sec_alter (junk INT, a INT, b INT, c INT, v INT PRIMARY KEY);
+ALTER TABLE sec_alter DROP COLUMN junk;
+CREATE INDEX sec_alter_cb ON sec_alter (c ASC, b DESC);
+INSERT INTO sec_alter SELECT i % 5, i % 3, NULLIF(i % 4, 0), i FROM generate_series(0, 11) i;
+\set query ':P /*+ IndexScan(sec_alter sec_alter_cb) */ SELECT * FROM sec_alter WHERE (c, b) < (2, 1) ORDER BY v;'
+\i :run_query
+\set query ':P /*+ IndexOnlyScan(sec_alter sec_alter_cb) */ SELECT c, b FROM sec_alter WHERE (c, b) >= (2, 1) ORDER BY c, b;'
+\i :run_query
+DROP TABLE sec_alter;
+
 -- test row comparison expressions where we have differing column orderings
 CREATE TABLE pk_range_asc_desc_asc (r1 BIGINT, r2 INT, r3 INT, v INT, PRIMARY KEY(r1 asc, r2 desc, r3 asc));
 INSERT INTO pk_range_asc_desc_asc SELECT i/25, (i/5) % 5, i % 5, i FROM generate_series(1, 125) AS i;

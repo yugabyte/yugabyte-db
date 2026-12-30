@@ -8,6 +8,8 @@ import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.FileHelperService;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.aeon.AeonIntegrationService;
+import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigFormat.MultilineConfig;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigFormat.RetryConfig;
 import com.yugabyte.yw.common.config.ConfKeyInfo;
@@ -15,10 +17,12 @@ import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.export.TelemetryConfig;
+import com.yugabyte.yw.common.export.YbaLogSource;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.common.yaml.SkipNullRepresenter;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseTaskParams;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.NodeInstance;
 import com.yugabyte.yw.models.Provider;
@@ -66,6 +70,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import lombok.AllArgsConstructor;
@@ -120,7 +125,6 @@ public class OtelCollectorConfigGenerator {
   private static final String PARAM_SHOW_HELP = "__param_show_help";
   private static final String PARAM_PRIORITY_REGEX = "__param_priority_regex";
   private static final String PARAM_METRICS = "__param_metrics";
-  private static final String DEFAULT_SHOW_HELP = "true";
 
   // Receiver prefixes
   private static final String RECEIVER_PREFIX_FILELOG = "filelog/";
@@ -135,9 +139,6 @@ public class OtelCollectorConfigGenerator {
   private static final String K8S_OTEL_DIR = "/mnt/disk0/otel-collector";
   // The otel sidecar shares the pod network namespace, so all scrape targets are pod-local.
   private static final String K8S_POD_LOCAL_ADDRESS = "127.0.0.1";
-  // Fallback only, for universes created before the port was tracked in communicationPorts.
-  private static final int K8S_OTEL_METRICS_PORT_DEFAULT = 8889;
-
   // Bind address for the collector's own internal-telemetry metrics endpoint.
   private static final String ALL_INTERFACES_ADDRESS = "0.0.0.0";
 
@@ -181,6 +182,37 @@ public class OtelCollectorConfigGenerator {
   // Common attribute strings
   private static final String ATTR_PREFIX_YUGABYTE = "yugabyte.";
   private static final String PURPOSE_SUFFIX_METRICS_EXPORT = "_METRICS_EXPORT";
+
+  // The Aeon pipeline sends the DB nodes' metrics to the ingest endpoint of the universe's Aeon
+  // integration. Its receiver scrapes them on the integration's schedule, apart from the metrics
+  // export config, which belongs to the customer's own exporters.
+  private static final String AEON = "aeon";
+
+  private static final String LOOPBACK_ADDRESS = "127.0.0.1";
+
+  /** What the memory limiter of the collector next to YBA holds it to. */
+  static final int YBA_COLLECTOR_MEMORY_LIMIT_MIB = 400;
+
+  private static final String EXPORT_PURPOSE_AEON = "AEON_METRICS_EXPORT";
+
+  /**
+   * The ingest key, in the collector's secret env: on a VM the environment of its unit, and on K8s
+   * an entry of its Secret, which the chart mounts as a file.
+   */
+  public static final String AEON_INGEST_TOKEN_ENV = "YB_OTEL_AEON_INGEST_TOKEN";
+
+  private static final String K8S_OTEL_SECRETS_DIR = "/etc/yb-otel-secrets";
+
+  // What YBA's own Prometheus scrapes on a node, which is what Perf Advisor reads.
+  private static final Set<ScrapeConfigTargetType> AEON_SCRAPE_TARGETS =
+      Collections.unmodifiableSet(
+          EnumSet.of(
+              ScrapeConfigTargetType.MASTER_EXPORT,
+              ScrapeConfigTargetType.TSERVER_EXPORT,
+              ScrapeConfigTargetType.YSQL_EXPORT,
+              ScrapeConfigTargetType.CQL_EXPORT,
+              ScrapeConfigTargetType.NODE_EXPORT));
+
   private static final String PURPOSE_SUFFIX_AUDIT_LOG_EXPORT = "_LOG_EXPORT";
   private static final String PURPOSE_SUFFIX_QUERY_LOG_EXPORT = "_QUERY_LOG_EXPORT";
   private static final String PURPOSE_SUFFIX_MASTER_LOG_EXPORT = "_MASTER_LOG_EXPORT";
@@ -206,6 +238,7 @@ public class OtelCollectorConfigGenerator {
   private final AuditLogRegexGenerator auditLogRegexGenerator;
   private final QueryLogRegexGenerator queryLogRegexGenerator;
   private final Environment environment;
+  private final AeonMetricsExport aeonMetricsExport;
 
   @Inject
   public OtelCollectorConfigGenerator(
@@ -214,13 +247,15 @@ public class OtelCollectorConfigGenerator {
       TelemetryProviderService telemetryProviderService,
       AuditLogRegexGenerator auditLogRegexGenerator,
       QueryLogRegexGenerator queryLogRegexGenerator,
-      RuntimeConfGetter confGetter) {
+      RuntimeConfGetter confGetter,
+      AeonMetricsExport aeonMetricsExport) {
     this.environment = environment;
     this.fileHelperService = fileHelperService;
     this.telemetryProviderService = telemetryProviderService;
     this.auditLogRegexGenerator = auditLogRegexGenerator;
     this.queryLogRegexGenerator = queryLogRegexGenerator;
     this.confGetter = confGetter;
+    this.aeonMetricsExport = aeonMetricsExport;
   }
 
   public Path generateConfigFile(
@@ -230,7 +265,8 @@ public class OtelCollectorConfigGenerator {
       TelemetryConfig telemetryConfig,
       String logLinePrefix,
       int otelColMetricsPort,
-      NodeAgent nodeAgent) {
+      NodeAgent nodeAgent,
+      boolean withAeonPipeline) {
     Path path =
         fileHelperService.createTempFile(
             "otel_collector_config_" + nodeParams.getUniverseUUID() + "_" + nodeParams.nodeUuid,
@@ -243,7 +279,8 @@ public class OtelCollectorConfigGenerator {
         logLinePrefix,
         path,
         otelColMetricsPort,
-        nodeAgent);
+        nodeAgent,
+        withAeonPipeline);
     return path;
   }
 
@@ -255,7 +292,8 @@ public class OtelCollectorConfigGenerator {
       String logLinePrefix,
       Path path,
       int otelColMetricsPort,
-      NodeAgent nodeAgent) {
+      NodeAgent nodeAgent,
+      boolean withAeonPipeline) {
     try (BufferedWriter writer = new BufferedWriter(new FileWriter(path.toFile()))) {
       Yaml yaml = collectorConfigYaml();
       OtelCollectorConfigFormat collectorConfigFormat = new OtelCollectorConfigFormat();
@@ -291,6 +329,19 @@ public class OtelCollectorConfigGenerator {
             otelColMetricsPort,
             nodeAgent);
       }
+      Universe universe = Universe.getOrBadRequest(nodeParams.getUniverseUUID());
+      Optional<AeonIntegration> aeon =
+          withAeonPipeline ? aeonMetricsExport.integration(universe) : Optional.empty();
+      if (aeon.isPresent()) {
+        addAeonMetricsPipeline(
+            collectorConfigFormat,
+            nodeParams,
+            provider,
+            universe,
+            aeon.get(),
+            otelColMetricsPort,
+            nodeAgent);
+      }
 
       yaml.dump(collectorConfigFormat, writer);
     } catch (Exception e) {
@@ -323,7 +374,8 @@ public class OtelCollectorConfigGenerator {
     telemetryConfig.setLogs(logsConfig);
 
     // Add internal otel metrics config
-    telemetryConfig.setMetrics(createInternalMetricsConfig(otelColMetricsPort));
+    telemetryConfig.setMetrics(
+        createInternalMetricsConfig(ALL_INTERFACES_ADDRESS, otelColMetricsPort));
 
     // Add service to collector config
     collectorConfigFormat.setService(service);
@@ -331,15 +383,16 @@ public class OtelCollectorConfigGenerator {
 
   /**
    * Builds the {@code service::telemetry::metrics} section exposing the collector's own metrics for
-   * scraping on {@code 0.0.0.0:<port>}. Replaces the flat {@code address} field, which was removed
+   * scraping on {@code <host>:<port>}. Replaces the flat {@code address} field, which was removed
    * from otel-collector in 0.120.0 in favour of the declarative-config {@code readers} list. The
    * {@code without_*} flags preserve the pre-0.120.0 metric names - see {@link
    * OtelCollectorConfigFormat.PrometheusMetricExporter}.
    */
-  private OtelCollectorConfigFormat.MetricsConfig createInternalMetricsConfig(int metricsPort) {
+  private OtelCollectorConfigFormat.MetricsConfig createInternalMetricsConfig(
+      String host, int metricsPort) {
     OtelCollectorConfigFormat.PrometheusMetricExporter prometheusExporter =
         new OtelCollectorConfigFormat.PrometheusMetricExporter();
-    prometheusExporter.setHost(ALL_INTERFACES_ADDRESS);
+    prometheusExporter.setHost(host);
     prometheusExporter.setPort(metricsPort);
     prometheusExporter.setWithout_scope_info(true);
     prometheusExporter.setWithout_type_suffix(true);
@@ -888,21 +941,32 @@ public class OtelCollectorConfigGenerator {
     private boolean hasMasters;
   }
 
+  /** The node_exporter sidecar that a helm release's pods run. */
+  @Data
+  @AllArgsConstructor
+  public static class K8sNodeExporterSidecar {
+    private int port;
+    private boolean https;
+  }
+
   /**
    * Port the collector sidecar serves its own metrics on inside a K8s pod. Read from the universe's
-   * communication ports (seeded from the provider conf key otelCollectorMetricsPort at create time)
-   * rather than hardcoded, so that the port the sidecar listens on is the same one SwamperHelper
-   * writes into the Prometheus target file for that pod.
+   * communication ports (set at create time from the request or the provider conf key
+   * otelCollectorMetricsPort) rather than hardcoded, so that the port the sidecar listens on is the
+   * same one SwamperHelper writes into the Prometheus target file for that pod. The default is a
+   * fallback for universes created before the port was tracked in communicationPorts.
    */
   private static int getK8sOtelMetricsPort(Universe universe) {
     int port = universe.getUniverseDetails().communicationPorts.otelCollectorMetricsPort;
-    return port > 0 ? port : K8S_OTEL_METRICS_PORT_DEFAULT;
+    return port > 0 ? port : NodeDetails.DEFAULT_OTEL_COLLECTOR_METRICS_PORT;
   }
 
   /**
    * Builds the complete OpenTelemetry collector config for a K8s universe and returns it as a YAML
    * string (for the chart's spec.config passthrough) plus the secret env entries the chart wires
-   * into the sidecar.
+   * into the sidecar. It assumes the pods run no node_exporter sidecar, so it renders a
+   * node_exporter scrape job only when NODE_EXPORT is the only target, and that job's target is
+   * down; a helm render that knows the release's sidecar uses the overload below.
    */
   public K8sOtelConfig getOtelColConfigK8s(
       Provider provider,
@@ -916,17 +980,22 @@ public class OtelCollectorConfigGenerator {
         telemetryConfig,
         podPlacement,
         logLinePrefix,
-        universe.getUniverseDetails().getPrimaryCluster().userIntent);
+        universe.getUniverseDetails().getPrimaryCluster().userIntent,
+        null /* nodeExporterSidecar */);
   }
 
-  /** Same as above, with API flags from {@code apiIntent}, the target intent of a helm upgrade. */
+  /**
+   * Same as above, with API flags from {@code apiIntent}, the target intent of a helm upgrade, and
+   * the node_exporter sidecar the release's pods run, null when they run none.
+   */
   public K8sOtelConfig getOtelColConfigK8s(
       Provider provider,
       Universe universe,
       TelemetryConfig telemetryConfig,
       K8sPodPlacement podPlacement,
       String logLinePrefix,
-      UniverseDefinitionTaskParams.UserIntent apiIntent) {
+      UniverseDefinitionTaskParams.UserIntent apiIntent,
+      @Nullable K8sNodeExporterSidecar nodeExporterSidecar) {
     AuditLogConfig auditLogConfig =
         telemetryConfig != null ? telemetryConfig.getAuditLogConfig() : null;
     QueryLogConfig queryLogConfig =
@@ -947,6 +1016,7 @@ public class OtelCollectorConfigGenerator {
     boolean auditActive = OtelCollectorUtil.isAuditLogExportEnabledInUniverse(auditLogConfig);
     boolean queryActive = OtelCollectorUtil.isQueryLogExportEnabledInUniverse(queryLogConfig);
     boolean metricsActive = OtelCollectorUtil.isMetricsExportEnabledInUniverse(metricsExportConfig);
+    Optional<AeonIntegration> aeon = aeonMetricsExport.integration(universe);
     boolean masterActive = OtelCollectorUtil.isMasterLogExportEnabledInUniverse(masterLogConfig);
     boolean tserverActive = OtelCollectorUtil.isTserverLogExportEnabledInUniverse(tserverLogConfig);
     boolean connMgrActive =
@@ -956,6 +1026,7 @@ public class OtelCollectorConfigGenerator {
     if (!auditActive
         && !queryActive
         && !metricsActive
+        && aeon.isEmpty()
         && !masterActive
         && !tserverActive
         && !connMgrActive
@@ -1079,7 +1150,8 @@ public class OtelCollectorConfigGenerator {
     OtelCollectorConfigFormat.LogsConfig logsConfig = new OtelCollectorConfigFormat.LogsConfig();
     logsConfig.setOutput_paths(ImmutableList.of(K8S_OTEL_DIR + "/logs/otel-collector.logs"));
     telemetry.setLogs(logsConfig);
-    telemetry.setMetrics(createInternalMetricsConfig(getK8sOtelMetricsPort(universe)));
+    telemetry.setMetrics(
+        createInternalMetricsConfig(ALL_INTERFACES_ADDRESS, getK8sOtelMetricsPort(universe)));
     service.setTelemetry(telemetry);
 
     if (auditActive) {
@@ -1126,8 +1198,12 @@ public class OtelCollectorConfigGenerator {
           metricsExportConfig,
           podPlacement,
           apiIntent,
+          nodeExporterSidecar,
           secretEnv,
           secretEnvProviderUuids);
+    }
+    if (aeon.isPresent()) {
+      addK8sAeonMetricsPipeline(cfg, service, universe, aeon.get(), podPlacement, apiIntent);
     }
     if (masterActive) {
       for (UniverseServerLogsExporterConfig ec : masterLogConfig.getUniverseLogsExporterConfig()) {
@@ -1294,6 +1370,472 @@ public class OtelCollectorConfigGenerator {
     appendSecretEnv(tp, secretEnv, secretEnvProviderUuids);
   }
 
+  /**
+   * Whether the universe's DB-node collectors have anything to do: an active export, or the Aeon
+   * pipeline. With neither, a collector is stopped.
+   */
+  public boolean needsCollector(Universe universe, TelemetryConfig telemetryConfig) {
+    return OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig)
+        || aeonMetricsExport.isOn(universe);
+  }
+
+  /** The secret env the Aeon pipeline of the universe's collectors reads its key from. */
+  public Map<String, String> aeonSecretEnv(Universe universe) {
+    return aeonMetricsExport
+        .integration(universe)
+        .flatMap(AeonIntegration::currentKey)
+        .map(key -> Map.of(AEON_INGEST_TOKEN_ENV, key.getToken()))
+        .orElse(Map.of());
+  }
+
+  /** What the Aeon receiver scrapes, in the form the metrics export receivers are built from. */
+  private MetricsExportConfig aeonScrapeConfig(Universe universe, AeonIntegration integration) {
+    int interval = integration.getMetricsScrapeIntervalSec();
+    MetricsExportConfig config = new MetricsExportConfig();
+    config.setScrapeIntervalSeconds(interval);
+    config.setScrapeTimeoutSeconds(interval);
+    config.setCollectionLevel(aeonMetricsExport.collectionLevel(universe));
+    config.setScrapeConfigTargets(EnumSet.copyOf(AEON_SCRAPE_TARGETS));
+    config.setUniverseMetricsExporterConfig(Collections.emptyList());
+    return config;
+  }
+
+  private void addAeonMetricsPipeline(
+      OtelCollectorConfigFormat collectorConfigFormat,
+      NodeTaskParams nodeParams,
+      Provider provider,
+      Universe universe,
+      AeonIntegration integration,
+      int otelColMetricsPort,
+      NodeAgent nodeAgent) {
+    NodeDetails nodeDetails = universe.getNode(nodeParams.getNodeName());
+    OtelCollectorConfigFormat.PrometheusReceiver receiver =
+        createPrometheusReceiver(
+            aeonScrapeConfig(universe, integration),
+            nodeDetails.cloudInfo.private_ip,
+            universe,
+            otelColMetricsPort,
+            nodeDetails,
+            nodeAgent);
+    List<OtelCollectorConfigFormat.AttributeAction> identity = new ArrayList<>();
+    addCommonRequiredAttributes(
+        identity, nodeParams.nodeName, nodeDetails, universe, EXPORT_PURPOSE_AEON);
+    addAeonPipeline(
+        collectorConfigFormat,
+        collectorConfigFormat.getService(),
+        integration,
+        receiver,
+        identity,
+        aeonTokenFromEnv());
+  }
+
+  private void addK8sAeonMetricsPipeline(
+      OtelCollectorConfigFormat cfg,
+      OtelCollectorConfigFormat.Service service,
+      Universe universe,
+      AeonIntegration integration,
+      K8sPodPlacement podPlacement,
+      UniverseDefinitionTaskParams.UserIntent apiIntent) {
+    MetricsExportConfig scrape = aeonScrapeConfig(universe, integration);
+    // Node exporter does not run in the pods.
+    Set<ScrapeConfigTargetType> targets =
+        getYugabyteScrapeTargetsForK8s(
+            apiIntent,
+            podPlacement == null || podPlacement.isHasMasters(),
+            scrape.getScrapeConfigTargets());
+    targets.removeAll(NON_YUGABYTE_SCRAPE_TARGETS);
+    UniverseTaskParams.CommunicationPorts ports = universe.getUniverseDetails().communicationPorts;
+    OtelCollectorConfigFormat.PrometheusConfig prometheusConfig =
+        new OtelCollectorConfigFormat.PrometheusConfig();
+    OtelCollectorConfigFormat.GlobalConfig globalConfig =
+        new OtelCollectorConfigFormat.GlobalConfig();
+    globalConfig.setScrape_interval(scrape.getScrapeIntervalSeconds() + "s");
+    globalConfig.setScrape_timeout(scrape.getScrapeTimeoutSeconds() + "s");
+    prometheusConfig.setGlobal(globalConfig);
+    prometheusConfig.setScrape_configs(
+        ImmutableList.of(
+            createYugabyteScrapeConfig(
+                K8S_POD_LOCAL_ADDRESS,
+                scrape,
+                targets,
+                ports.masterHttpPort,
+                ports.tserverHttpPort,
+                ports.ysqlServerHttpPort,
+                ports.yqlServerHttpPort)));
+    OtelCollectorConfigFormat.PrometheusReceiver receiver =
+        new OtelCollectorConfigFormat.PrometheusReceiver();
+    receiver.setConfig(prometheusConfig);
+    List<OtelCollectorConfigFormat.AttributeAction> identity = new ArrayList<>();
+    addK8sCommonRequiredAttributes(identity, universe, podPlacement, EXPORT_PURPOSE_AEON);
+    addAeonPipeline(
+        cfg,
+        service,
+        integration,
+        receiver,
+        identity,
+        aeonTokenFromFile(K8S_OTEL_SECRETS_DIR + "/" + AEON_INGEST_TOKEN_ENV));
+  }
+
+  /**
+   * The Aeon pipeline: its own receiver, the node's identity, and an OTLP exporter to the
+   * integration's ingest endpoint that presents the ingest key read from {@code tokenFile}. The DB
+   * servers are scraped without HELP and TYPE lines, so their counters arrive as gauges named as
+   * scraped, the names Perf Advisor queries.
+   */
+  /** On a VM, the unit's secret env holds the key, which a collector restart picks up. */
+  private static OtelCollectorConfigFormat.BearerTokenAuthExtension aeonTokenFromEnv() {
+    OtelCollectorConfigFormat.BearerTokenAuthExtension auth =
+        new OtelCollectorConfigFormat.BearerTokenAuthExtension();
+    auth.setToken("${env:" + AEON_INGEST_TOKEN_ENV + "}");
+    return auth;
+  }
+
+  /** On K8s, the mounted Secret holds the key, which the collector rereads when it changes. */
+  private static OtelCollectorConfigFormat.BearerTokenAuthExtension aeonTokenFromFile(String file) {
+    OtelCollectorConfigFormat.BearerTokenAuthExtension auth =
+        new OtelCollectorConfigFormat.BearerTokenAuthExtension();
+    auth.setFilename(file);
+    return auth;
+  }
+
+  private void addAeonPipeline(
+      OtelCollectorConfigFormat cfg,
+      OtelCollectorConfigFormat.Service service,
+      AeonIntegration integration,
+      OtelCollectorConfigFormat.PrometheusReceiver receiver,
+      List<OtelCollectorConfigFormat.AttributeAction> identity,
+      OtelCollectorConfigFormat.BearerTokenAuthExtension auth) {
+    addAeonPipeline(cfg, service, AEON, integration, receiver, identity, auth);
+  }
+
+  /** The Aeon pipeline, its components named {@code name} after their type. */
+  private void addAeonPipeline(
+      OtelCollectorConfigFormat cfg,
+      OtelCollectorConfigFormat.Service service,
+      String name,
+      AeonIntegration integration,
+      OtelCollectorConfigFormat.PrometheusReceiver receiver,
+      List<OtelCollectorConfigFormat.AttributeAction> identity,
+      OtelCollectorConfigFormat.BearerTokenAuthExtension auth) {
+    withoutHelp(receiver);
+    String receiverName = RECEIVER_PREFIX_PROMETHEUS + name;
+    cfg.getReceivers().put(receiverName, receiver);
+
+    UniverseMetricsExporterConfig defaults = new UniverseMetricsExporterConfig();
+    OtelCollectorConfigFormat.MemoryLimiterProcessor memoryLimiter =
+        new OtelCollectorConfigFormat.MemoryLimiterProcessor();
+    memoryLimiter.setCheck_interval(defaults.getMemoryLimitCheckIntervalSeconds() + "s");
+    memoryLimiter.setLimit_mib(defaults.getMemoryLimitMib());
+    OtelCollectorConfigFormat.AttributesProcessor attributes =
+        new OtelCollectorConfigFormat.AttributesProcessor();
+    attributes.setActions(identity);
+    OtelCollectorConfigFormat.BatchProcessor batch = new OtelCollectorConfigFormat.BatchProcessor();
+    batch.setSend_batch_size(defaults.getSendBatchSize());
+    batch.setSend_batch_max_size(defaults.getSendBatchMaxSize());
+    batch.setTimeout(defaults.getSendBatchTimeoutSeconds() + "s");
+    List<String> processors =
+        ImmutableList.of(
+            PROCESSOR_PREFIX_MEMORY_LIMITER + name,
+            PROCESSOR_PREFIX_ATTRIBUTES + name,
+            PROCESSOR_PREFIX_BATCH + name);
+    cfg.getProcessors().put(processors.get(0), memoryLimiter);
+    cfg.getProcessors().put(processors.get(1), attributes);
+    cfg.getProcessors().put(processors.get(2), batch);
+
+    String authName = "bearertokenauth/" + name;
+    cfg.getExtensions().put(authName, auth);
+    service.setExtensions(new ArrayList<>(cfg.getExtensions().keySet()));
+
+    OtelCollectorConfigFormat.OTLPExporter exporter = new OtelCollectorConfigFormat.OTLPExporter();
+    exporter.setMetrics_endpoint(integration.getIngestUrl() + AeonIntegrationService.METRICS_PATH);
+    // The ingest endpoint takes gzip only.
+    exporter.setCompression("gzip");
+    OtelCollectorConfigFormat.AuthConfig authConfig = new OtelCollectorConfigFormat.AuthConfig();
+    authConfig.setAuthenticator(authName);
+    exporter.setAuth(authConfig);
+    String exporterName = "otlphttp/" + name;
+    cfg.getExporters()
+        .put(exporterName, setExporterCommonConfig(exporter, false, true, ExportType.METRICS));
+
+    OtelCollectorConfigFormat.Pipeline pipeline = new OtelCollectorConfigFormat.Pipeline();
+    pipeline.setReceivers(ImmutableList.of(receiverName));
+    pipeline.setProcessors(processors);
+    pipeline.setExporters(ImmutableList.of(exporterName));
+    service.getPipelines().put(PIPELINE_PREFIX_METRICS + name, pipeline);
+  }
+
+  /**
+   * Where the collector next to YBA reads YBA's metrics: YBA's Prometheus, through its federation
+   * endpoint. {@code passwordFile} is null when Prometheus takes no basic auth.
+   */
+  public record YbaPrometheusSource(
+      String scheme, String address, String federatePath, String username, String passwordFile) {}
+
+  /**
+   * What the collector next to YBA sends to one Aeon integration: the series its file_sd {@code
+   * targetsFile} selects, with the key in {@code tokenFile}.
+   */
+  public record YbaAeonExport(AeonIntegration integration, String targetsFile, String tokenFile) {}
+
+  /**
+   * The config of the collector that runs next to YBA. Each Aeon integration gets a pipeline of its
+   * own, whose receiver federates from YBA's Prometheus the series its targets file names: one
+   * target per universe and selector, each scraped at the integration's interval. Targets and keys
+   * live in files the collector rereads, so only a change in the integrations changes this config.
+   */
+  public String generateYbaCollectorConfig(
+      @Nullable YbaPrometheusSource source,
+      int metricsPort,
+      List<YbaAeonExport> exports,
+      @Nullable YbaLogsExport logsExport) {
+    OtelCollectorConfigFormat cfg = new OtelCollectorConfigFormat();
+    OtelCollectorConfigFormat.Service service = new OtelCollectorConfigFormat.Service();
+    // YBA's Prometheus, on the same host or in the same pod, scrapes the collector's own metrics,
+    // which tell whether it runs and sends. On loopback only, so nothing else can reach them.
+    OtelCollectorConfigFormat.TelemetryConfig telemetry =
+        new OtelCollectorConfigFormat.TelemetryConfig();
+    telemetry.setMetrics(createInternalMetricsConfig(LOOPBACK_ADDRESS, metricsPort));
+    service.setTelemetry(telemetry);
+    cfg.setService(service);
+
+    for (YbaAeonExport export : exports) {
+      String name = AEON + "_" + export.integration().getUuid();
+      OtelCollectorConfigFormat.ScrapeConfig scrapeConfig =
+          new OtelCollectorConfigFormat.ScrapeConfig();
+      scrapeConfig.setJob_name(name);
+      scrapeConfig.setScheme(source.scheme());
+      scrapeConfig.setMetrics_path(source.federatePath());
+      scrapeConfig.setHonor_labels(true);
+      if ("https".equals(source.scheme())) {
+        // YBA's own Prometheus, which YBA reaches the same way.
+        OtelCollectorConfigFormat.TlsConfig tls = new OtelCollectorConfigFormat.TlsConfig();
+        tls.setInsecure_skip_verify(true);
+        scrapeConfig.setTls_config(tls);
+      }
+      if (source.passwordFile() != null) {
+        OtelCollectorConfigFormat.ScrapeBasicAuth basicAuth =
+            new OtelCollectorConfigFormat.ScrapeBasicAuth();
+        basicAuth.setUsername(source.username());
+        basicAuth.setPassword_file(source.passwordFile());
+        scrapeConfig.setBasic_auth(basicAuth);
+      }
+      OtelCollectorConfigFormat.FileSdConfig fileSd = new OtelCollectorConfigFormat.FileSdConfig();
+      fileSd.setFiles(ImmutableList.of(export.targetsFile()));
+      scrapeConfig.setFile_sd_configs(ImmutableList.of(fileSd));
+
+      OtelCollectorConfigFormat.PrometheusConfig prometheusConfig =
+          new OtelCollectorConfigFormat.PrometheusConfig();
+      OtelCollectorConfigFormat.GlobalConfig globalConfig =
+          new OtelCollectorConfigFormat.GlobalConfig();
+      // Each target carries its own interval; this applies to none.
+      int interval = export.integration().getMetricsScrapeIntervalSec();
+      globalConfig.setScrape_interval(interval + "s");
+      globalConfig.setScrape_timeout(interval + "s");
+      prometheusConfig.setGlobal(globalConfig);
+      prometheusConfig.setScrape_configs(ImmutableList.of(scrapeConfig));
+      OtelCollectorConfigFormat.PrometheusReceiver receiver =
+          new OtelCollectorConfigFormat.PrometheusReceiver();
+      receiver.setConfig(prometheusConfig);
+
+      // The series carry their universe already; only what they are for is added.
+      List<OtelCollectorConfigFormat.AttributeAction> identity = new ArrayList<>();
+      identity.add(
+          new OtelCollectorConfigFormat.AttributeAction(
+              ExportLabel.EXPORT_PURPOSE.getAttributeName(), EXPORT_PURPOSE_AEON, "upsert", null));
+      addAeonPipeline(
+          cfg,
+          service,
+          name,
+          export.integration(),
+          receiver,
+          identity,
+          aeonTokenFromFile(export.tokenFile()));
+      // Below the yugaware chart's 512Mi for the container, so the limiter acts before the kernel.
+      ((OtelCollectorConfigFormat.MemoryLimiterProcessor)
+              cfg.getProcessors().get(PROCESSOR_PREFIX_MEMORY_LIMITER + name))
+          .setLimit_mib(YBA_COLLECTOR_MEMORY_LIMIT_MIB);
+    }
+    if (logsExport != null) {
+      addYbaLogsPipelines(cfg, logsExport);
+    }
+
+    Object plainConfig = Json.mapper().convertValue(cfg, Object.class);
+    StringWriter writer = new StringWriter();
+    collectorConfigYaml().dump(plainConfig, writer);
+    return writer.toString();
+  }
+
+  /** {@code files} has the path of each source, {@code storageDir} the read positions. */
+  public record YbaLogsExport(
+      Map<YbaLogSource, String> files,
+      Map<TelemetryProvider, Map<String, String>> additionalTagsByProvider,
+      String storageDir,
+      String hostName) {}
+
+  private void addYbaLogsPipelines(OtelCollectorConfigFormat cfg, YbaLogsExport export) {
+    OtelCollectorConfigFormat.StorageExtension storage =
+        new OtelCollectorConfigFormat.StorageExtension();
+    storage.setDirectory(export.storageDir());
+    storage.setCreate_directory(true);
+    cfg.getExtensions().put("file_storage/queue", storage);
+
+    export
+        .additionalTagsByProvider()
+        .forEach(
+            (provider, additionalTags) -> {
+              String name = "yba_logs_" + provider.getUuid();
+              // Not shared, so that a provider that is down does not hold up the others.
+              List<String> receivers = new ArrayList<>();
+              export
+                  .files()
+                  .forEach(
+                      (source, path) -> {
+                        String receiver =
+                            RECEIVER_PREFIX_FILELOG + source.getServiceName() + "_" + name;
+                        cfg.getReceivers()
+                            .put(receiver, createYbaLogReceiver(source, path, export.hostName()));
+                        receivers.add(receiver);
+                      });
+
+              // Its attributes would replace the service and source the receivers set.
+              String exporterName =
+                  appendExporterConfig(provider, cfg, new ArrayList<>(), null, name, null, null);
+              cfg.getExporters().get(exporterName).setSending_queue(ybaLogsQueue());
+
+              List<String> processors = new ArrayList<>();
+              List<OtelCollectorConfigFormat.AttributeAction> tags = new ArrayList<>();
+              addCommonAdditionalAttributes(tags, provider, additionalTags);
+              // The collector rejects a processor without actions.
+              if (!tags.isEmpty()) {
+                OtelCollectorConfigFormat.AttributesProcessor attributes =
+                    new OtelCollectorConfigFormat.AttributesProcessor();
+                attributes.setActions(tags);
+                cfg.getProcessors().put(PROCESSOR_PREFIX_ATTRIBUTES + name, attributes);
+                processors.add(PROCESSOR_PREFIX_ATTRIBUTES + name);
+              }
+
+              OtelCollectorConfigFormat.Pipeline pipeline =
+                  new OtelCollectorConfigFormat.Pipeline();
+              pipeline.setReceivers(receivers);
+              pipeline.setProcessors(processors);
+              pipeline.setExporters(ImmutableList.of(exporterName));
+              cfg.getService().getPipelines().put(PIPELINE_PREFIX_LOGS + name, pipeline);
+            });
+    cfg.getService().setExtensions(new ArrayList<>(cfg.getExtensions().keySet()));
+  }
+
+  /**
+   * Holds little and then stops the reading of the log files, so that a provider that is down does
+   * not use up the memory the Aeon metrics share. On disk, so that a reload does not wait for it.
+   */
+  private static OtelCollectorConfigFormat.QueueConfig ybaLogsQueue() {
+    // Not a batch processor: one that waits for the queue keeps the collector from reloading.
+    BatchedLogsExporterConfig defaults = new BatchedLogsExporterConfig();
+    OtelCollectorConfigFormat.QueueBatchConfig batch =
+        new OtelCollectorConfigFormat.QueueBatchConfig();
+    batch.setSizer("items");
+    batch.setMin_size(defaults.getSendBatchSize());
+    batch.setMax_size(defaults.getSendBatchMaxSize());
+    batch.setFlush_timeout(defaults.getSendBatchTimeoutSeconds() + "s");
+    OtelCollectorConfigFormat.QueueConfig queue = new OtelCollectorConfigFormat.QueueConfig();
+    queue.setEnabled(true);
+    queue.setStorage("file_storage/queue");
+    queue.setSizer("bytes");
+    queue.setQueue_size(10_000_000);
+    queue.setBlock_on_overflow(true);
+    queue.setBatch(batch);
+    return queue;
+  }
+
+  private OtelCollectorConfigFormat.FileLogReceiver createYbaLogReceiver(
+      YbaLogSource source, String path, String hostName) {
+    List<OtelCollectorConfigFormat.Operator> operators = new ArrayList<>();
+    OtelCollectorConfigFormat.RegexOperator parser = new OtelCollectorConfigFormat.RegexOperator();
+    parser.setType("regex_parser");
+    parser.setOn_error("send_quiet");
+    operators.add(parser);
+
+    OtelCollectorConfigFormat.TimeParserOperator timeParser =
+        new OtelCollectorConfigFormat.TimeParserOperator();
+    timeParser.setType("time_parser");
+    timeParser.setParse_from("attributes.log_time_full");
+    timeParser.setLayout_type("gotime");
+    timeParser.setLayout("2006-01-02T15:04:05.999999999Z07:00");
+    timeParser.setIf("attributes.log_time_full != nil");
+    operators.add(timeParser);
+    OtelCollectorConfigFormat.SeverityParserOperator severityParser = buildPlainSeverityParser();
+    severityParser.setIf("attributes.log_level != nil");
+    operators.add(severityParser);
+
+    MultilineConfig multiline = null;
+    switch (source) {
+      case YBA, PERF_ADVISOR -> {
+        String prefix = source == YbaLogSource.YBA ? "YW" : "PA";
+        // The pattern of the FILE appender in logback.xml, which Perf Advisor's follows.
+        parser.setRegex(
+            "(?s)^"
+                + prefix
+                + " (?P<log_time_full>\\S+) \\[(?P<log_level>[A-Z]+)\\] (?P<correlation_id>\\S*)"
+                + " from (?P<logger>\\S+) in (?P<thread>.+?) - (?P<message>.*)$");
+        multiline = new MultilineConfig();
+        multiline.setLine_start_pattern("^" + prefix + " \\d{4}-");
+        // The name in YBA's JSON logs, which a regex group can't have.
+        OtelCollectorConfigFormat.MoveOperator correlationId =
+            new OtelCollectorConfigFormat.MoveOperator();
+        correlationId.setType("move");
+        correlationId.setFrom("attributes.correlation_id");
+        correlationId.setTo("attributes[\"correlation-id\"]");
+        correlationId.setIf("attributes.correlation_id != nil");
+        operators.add(correlationId);
+        operators.add(buildMessageToBodyMove());
+      }
+      case YBA_CTL -> {
+        parser.setRegex("^time=\"?(?P<log_time_full>[^\\s\"]+)\"? level=(?P<log_level>[a-z]+)");
+        multiline = new MultilineConfig();
+        multiline.setLine_start_pattern("^time=\\S+ level=");
+        // yba-ctl's debug entries hold rendered config files, passwords included. An entry without
+        // a level can be part of one.
+        OtelCollectorConfigFormat.FilterOperator filter =
+            new OtelCollectorConfigFormat.FilterOperator();
+        filter.setType("filter");
+        filter.setExpr("attributes.log_level not in [\"info\", \"warning\", \"error\"]");
+        operators.add(filter);
+      }
+      case BYOC_API_PROXY -> parser.setRegex(
+          "\"@timestamp\"\\s*:\\s*\"(?P<log_time_full>[^\"]+)\".*?"
+              + "\"level\"\\s*:\\s*\"(?P<log_level>[A-Za-z]+)\"");
+    }
+
+    OtelCollectorConfigFormat.FileLogReceiver receiver =
+        createFileLogReceiver(source.getServiceName(), operators, null);
+    // Skips only what the files hold before their first read, up to 1 GB of application.log.
+    receiver.setStart_at("end");
+    receiver.setInclude(ImmutableList.of(path));
+    receiver.setMultiline(multiline);
+    receiver.setAttributes(ImmutableMap.of("datadog.log.source", source.getServiceName()));
+    receiver.setResource(
+        ImmutableMap.of("service.name", source.getServiceName(), "host.name", hostName));
+    return receiver;
+  }
+
+  /** Has the receiver's DB server targets leave out HELP and TYPE. */
+  private static void withoutHelp(OtelCollectorConfigFormat.PrometheusReceiver receiver) {
+    for (OtelCollectorConfigFormat.ScrapeConfig scrapeConfig :
+        receiver.getConfig().getScrape_configs()) {
+      if (scrapeConfig.getStatic_configs() == null) {
+        continue;
+      }
+      for (OtelCollectorConfigFormat.StaticConfig staticConfig : scrapeConfig.getStatic_configs()) {
+        if (staticConfig.getLabels() != null
+            && staticConfig.getLabels().containsKey(PARAM_SHOW_HELP)) {
+          Map<String, String> labels = new HashMap<>(staticConfig.getLabels());
+          labels.put(PARAM_SHOW_HELP, "false");
+          staticConfig.setLabels(ImmutableMap.copyOf(labels));
+        }
+      }
+    }
+  }
+
   private void addK8sMetricsPipelines(
       OtelCollectorConfigFormat cfg,
       OtelCollectorConfigFormat.Service service,
@@ -1301,6 +1843,7 @@ public class OtelCollectorConfigGenerator {
       MetricsExportConfig metricsExportConfig,
       K8sPodPlacement podPlacement,
       UniverseDefinitionTaskParams.UserIntent apiIntent,
+      @Nullable K8sNodeExporterSidecar nodeExporterSidecar,
       List<Object> secretEnv,
       Set<UUID> secretEnvProviderUuids) {
     Set<ScrapeConfigTargetType> scrapeTargets =
@@ -1308,10 +1851,18 @@ public class OtelCollectorConfigGenerator {
             apiIntent,
             podPlacement == null || podPlacement.isHasMasters(),
             metricsExportConfig.getScrapeConfigTargets());
-    // A receiver needs at least one job, and K8s builds only the yugabyte and otel jobs.
+    boolean scrapeNodeExporter =
+        nodeExporterSidecar != null && scrapeTargets.contains(ScrapeConfigTargetType.NODE_EXPORT);
+    // A receiver needs at least one job, so fall back to the unfiltered targets. Without the
+    // sidecar, the node job is kept only when no yugabyte job is left, so that NODE_EXPORT alone
+    // still gives the receiver a job, whose target is down.
     if (!OtelCollectorUtil.yugabyteJobScrapeConfigEnabled(scrapeTargets)
-        && !scrapeTargets.contains(ScrapeConfigTargetType.OTEL_EXPORT)) {
+        && !scrapeTargets.contains(ScrapeConfigTargetType.OTEL_EXPORT)
+        && !scrapeNodeExporter) {
       scrapeTargets = metricsExportConfig.getScrapeConfigTargets();
+      scrapeNodeExporter =
+          !OtelCollectorUtil.yugabyteJobScrapeConfigEnabled(scrapeTargets)
+              && scrapeTargets.contains(ScrapeConfigTargetType.NODE_EXPORT);
     }
 
     // Shared prometheus receiver scraping pod-local endpoints.
@@ -1338,6 +1889,23 @@ public class OtelCollectorConfigGenerator {
               ports.tserverHttpPort,
               ports.ysqlServerHttpPort,
               ports.yqlServerHttpPort));
+    }
+    if (scrapeNodeExporter) {
+      OtelCollectorConfigFormat.ScrapeConfig nodeExporterScrapeConfig =
+          createNodeExporterScrapeConfig(
+              K8S_POD_LOCAL_ADDRESS,
+              nodeExporterSidecar != null
+                  ? nodeExporterSidecar.getPort()
+                  : universe.getUniverseDetails().communicationPorts.nodeExporterPort,
+              nodeExporterSidecar != null && nodeExporterSidecar.isHttps());
+      // The sidecar mounts the data volumes read-only, so this series would read 1 for volumes
+      // the database writes to.
+      OtelCollectorConfigFormat.MetricRelabelConfig dropReadonly =
+          createMetricRelabelConfig(
+              ImmutableList.of("__name__"), "node_filesystem_readonly", null, null);
+      dropReadonly.setAction("drop");
+      nodeExporterScrapeConfig.getMetric_relabel_configs().add(dropReadonly);
+      scrapeConfigs.add(nodeExporterScrapeConfig);
     }
     if (scrapeTargets.contains(ScrapeConfigTargetType.OTEL_EXPORT)) {
       scrapeConfigs.add(
@@ -1403,6 +1971,18 @@ public class OtelCollectorConfigGenerator {
       K8sPodPlacement podPlacement,
       TelemetryProvider telemetryProvider,
       String purposeSuffix) {
+    addK8sCommonRequiredAttributes(
+        attributeActions,
+        universe,
+        podPlacement,
+        telemetryProvider.getConfig().getType().toString() + purposeSuffix);
+  }
+
+  private void addK8sCommonRequiredAttributes(
+      List<OtelCollectorConfigFormat.AttributeAction> attributeActions,
+      Universe universe,
+      K8sPodPlacement podPlacement,
+      String exportPurpose) {
     attributeActions.add(
         new OtelCollectorConfigFormat.AttributeAction("host", "${POD_NAME}", "upsert", null));
 
@@ -1421,9 +2001,7 @@ public class OtelCollectorConfigGenerator {
       }
       values.put(ExportLabel.NODE_CLOUD, StringUtils.defaultString(podPlacement.getCloud(), ""));
     }
-    values.put(
-        ExportLabel.EXPORT_PURPOSE,
-        telemetryProvider.getConfig().getType().toString() + purposeSuffix);
+    values.put(ExportLabel.EXPORT_PURPOSE, exportPurpose);
 
     addIdentityAttributes(attributeActions, values, universe);
   }
@@ -2100,7 +2678,9 @@ public class OtelCollectorConfigGenerator {
 
     // Add node exporter scrape config if the scrape config target is enabled.
     if (metricsExportConfig.getScrapeConfigTargets().contains(ScrapeConfigTargetType.NODE_EXPORT)) {
-      scrapeConfigs.add(createNodeExporterScrapeConfig(nodeAddress, universe, nodeDetails));
+      scrapeConfigs.add(
+          createNodeExporterScrapeConfig(
+              nodeAddress, nodeDetails.nodeExporterPort, universe.isNodeExporterHttps()));
     }
 
     // Add node-agent scrape config if the scrape config target is enabled.
@@ -2153,7 +2733,7 @@ public class OtelCollectorConfigGenerator {
       labels.put(PARAM_METRICS, metrics);
     }
 
-    labels.put(PARAM_SHOW_HELP, DEFAULT_SHOW_HELP);
+    labels.put(PARAM_SHOW_HELP, String.valueOf(metricsExportConfig.isShowHelpEnabled()));
 
     // Set all labels at once
     staticConfig.setLabels(ImmutableMap.copyOf(labels));
@@ -2184,7 +2764,7 @@ public class OtelCollectorConfigGenerator {
       labels.put(PARAM_METRICS, metrics);
     }
 
-    labels.put(PARAM_SHOW_HELP, DEFAULT_SHOW_HELP);
+    labels.put(PARAM_SHOW_HELP, String.valueOf(metricsExportConfig.isShowHelpEnabled()));
 
     // Set all labels at once
     staticConfig.setLabels(ImmutableMap.copyOf(labels));
@@ -2192,7 +2772,7 @@ public class OtelCollectorConfigGenerator {
   }
 
   private OtelCollectorConfigFormat.StaticConfig createYsqlStaticConfig(
-      String nodeAddress, int ysqlServerHttpPort) {
+      String nodeAddress, int ysqlServerHttpPort, MetricsExportConfig metricsExportConfig) {
     OtelCollectorConfigFormat.StaticConfig staticConfig =
         new OtelCollectorConfigFormat.StaticConfig();
     staticConfig.setTargets(ImmutableList.of(nodeAddress + ":" + ysqlServerHttpPort));
@@ -2201,7 +2781,7 @@ public class OtelCollectorConfigGenerator {
     Map<String, String> labels = new HashMap<>();
     labels.put("export_type", EXPORT_TYPE_YSQL);
     labels.put("service", SERVICE_TSERVER);
-    labels.put(PARAM_SHOW_HELP, DEFAULT_SHOW_HELP);
+    labels.put(PARAM_SHOW_HELP, String.valueOf(metricsExportConfig.isShowHelpEnabled()));
 
     // Set all labels at once
     staticConfig.setLabels(ImmutableMap.copyOf(labels));
@@ -2209,7 +2789,7 @@ public class OtelCollectorConfigGenerator {
   }
 
   private OtelCollectorConfigFormat.StaticConfig createCqlStaticConfig(
-      String nodeAddress, int yqlServerHttpPort) {
+      String nodeAddress, int yqlServerHttpPort, MetricsExportConfig metricsExportConfig) {
     OtelCollectorConfigFormat.StaticConfig staticConfig =
         new OtelCollectorConfigFormat.StaticConfig();
     staticConfig.setTargets(ImmutableList.of(nodeAddress + ":" + yqlServerHttpPort));
@@ -2218,7 +2798,7 @@ public class OtelCollectorConfigGenerator {
     Map<String, String> labels = new HashMap<>();
     labels.put("export_type", EXPORT_TYPE_CQL);
     labels.put("service", SERVICE_TSERVER);
-    labels.put(PARAM_SHOW_HELP, DEFAULT_SHOW_HELP);
+    labels.put(PARAM_SHOW_HELP, String.valueOf(metricsExportConfig.isShowHelpEnabled()));
 
     // Set all labels at once
     staticConfig.setLabels(ImmutableMap.copyOf(labels));
@@ -2363,10 +2943,11 @@ public class OtelCollectorConfigGenerator {
           createTserverStaticConfig(nodeAddress, tserverHttpPort, metricsExportConfig));
     }
     if (scrapeConfigTargets.contains(ScrapeConfigTargetType.YSQL_EXPORT)) {
-      staticConfigs.add(createYsqlStaticConfig(nodeAddress, ysqlServerHttpPort));
+      staticConfigs.add(
+          createYsqlStaticConfig(nodeAddress, ysqlServerHttpPort, metricsExportConfig));
     }
     if (scrapeConfigTargets.contains(ScrapeConfigTargetType.CQL_EXPORT)) {
-      staticConfigs.add(createCqlStaticConfig(nodeAddress, yqlServerHttpPort));
+      staticConfigs.add(createCqlStaticConfig(nodeAddress, yqlServerHttpPort, metricsExportConfig));
     }
 
     scrapeConfig.setStatic_configs(staticConfigs);
@@ -2494,11 +3075,11 @@ public class OtelCollectorConfigGenerator {
   }
 
   private OtelCollectorConfigFormat.ScrapeConfig createNodeExporterScrapeConfig(
-      String nodeAddress, Universe universe, NodeDetails nodeDetails) {
+      String nodeAddress, int nodeExporterPort, boolean https) {
     OtelCollectorConfigFormat.ScrapeConfig scrapeConfig =
         new OtelCollectorConfigFormat.ScrapeConfig();
     scrapeConfig.setJob_name(JOB_NAME_NODE);
-    scrapeConfig.setScheme(universe.isNodeExporterHttps() ? "https" : "http");
+    scrapeConfig.setScheme(https ? "https" : "http");
     scrapeConfig.setMetrics_path("/metrics");
 
     // Add TLS config
@@ -2509,8 +3090,6 @@ public class OtelCollectorConfigGenerator {
     OtelCollectorConfigFormat.StaticConfig staticConfig =
         new OtelCollectorConfigFormat.StaticConfig();
 
-    // Get the node exporter port from node details
-    int nodeExporterPort = nodeDetails.nodeExporterPort;
     staticConfig.setTargets(ImmutableList.of(nodeAddress + ":" + nodeExporterPort));
 
     // Build up all labels
@@ -2837,6 +3416,20 @@ public class OtelCollectorConfigGenerator {
       Universe universe,
       TelemetryProvider telemetryProvider,
       String purposeSuffix) {
+    addCommonRequiredAttributes(
+        attributeActions,
+        nodeName,
+        nodeDetails,
+        universe,
+        telemetryProvider.getConfig().getType().toString() + purposeSuffix);
+  }
+
+  private void addCommonRequiredAttributes(
+      List<OtelCollectorConfigFormat.AttributeAction> attributeActions,
+      String nodeName,
+      NodeDetails nodeDetails,
+      Universe universe,
+      String exportPurpose) {
     // "host" is a vendor convention (Datadog, Splunk key off it), not a swamper label.
     attributeActions.add(
         new OtelCollectorConfigFormat.AttributeAction("host", nodeName, "upsert", null));
@@ -2862,9 +3455,7 @@ public class OtelCollectorConfigGenerator {
         ExportLabel.NODE_CLUSTER_TYPE,
         universe.getCluster(nodeDetails.placementUuid).clusterType.toString());
     values.put(ExportLabel.NODE_CLOUD, StringUtils.defaultString(nodeDetails.cloudInfo.cloud, ""));
-    values.put(
-        ExportLabel.EXPORT_PURPOSE,
-        telemetryProvider.getConfig().getType().toString() + purposeSuffix);
+    values.put(ExportLabel.EXPORT_PURPOSE, exportPurpose);
 
     addIdentityAttributes(attributeActions, values, universe);
   }
@@ -2990,8 +3581,26 @@ public class OtelCollectorConfigGenerator {
       ExportType exportType,
       UUID universeUUID,
       String nodeName) {
+    return appendExporterConfig(
+        telemetryProvider,
+        collectorConfig,
+        attributeActions,
+        exportType,
+        exportTypeAndUUID(telemetryProvider.getUuid(), exportType),
+        universeUUID,
+        nodeName);
+  }
+
+  /** {@code exportType} is null for what YBA exports about itself. */
+  private String appendExporterConfig(
+      TelemetryProvider telemetryProvider,
+      OtelCollectorConfigFormat collectorConfig,
+      List<OtelCollectorConfigFormat.AttributeAction> attributeActions,
+      @Nullable ExportType exportType,
+      String exportTypeAndUUIDString,
+      UUID universeUUID,
+      String nodeName) {
     String exporterName;
-    String exportTypeAndUUIDString = exportTypeAndUUID(telemetryProvider.getUuid(), exportType);
     Map<String, OtelCollectorConfigFormat.Exporter> exporters = collectorConfig.getExporters();
     Map<String, OtelCollectorConfigFormat.Extension> extensions = collectorConfig.getExtensions();
     boolean setExtension = false;
@@ -3323,17 +3932,14 @@ public class OtelCollectorConfigGenerator {
 
     // Apply YBA set defaults.
     retryConfig.setEnabled(true);
-    switch (exportType) {
-      case AUDIT_LOGS:
-        retryConfig.setInitial_interval("1m");
-        retryConfig.setMax_interval("1800m");
-        retryConfig.setMax_elapsed_time("1800m");
-        break;
-      default:
-        retryConfig.setInitial_interval("30s");
-        retryConfig.setMax_interval("10m");
-        retryConfig.setMax_elapsed_time("60m");
-        break;
+    if (exportType == ExportType.AUDIT_LOGS) {
+      retryConfig.setInitial_interval("1m");
+      retryConfig.setMax_interval("1800m");
+      retryConfig.setMax_elapsed_time("1800m");
+    } else {
+      retryConfig.setInitial_interval("30s");
+      retryConfig.setMax_interval("10m");
+      retryConfig.setMax_elapsed_time("60m");
     }
 
     // Override with API-provided values if present.

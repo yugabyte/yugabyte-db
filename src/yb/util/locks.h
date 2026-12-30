@@ -235,15 +235,7 @@ class CAPABILITY("mutex") PerCpuRwMutex {
   };
 
   PaddedLock& get_lock() {
-#if defined(__APPLE__)
-    // OSX doesn't have a way to get the CPU, so we'll pick a random one.
-    auto cpu = reinterpret_cast<uintptr_t>(this) % n_cpus_;
-#else
-    auto cpu = sched_getcpu();
-    LOG_IF(FATAL, cpu < 0) << ErrnoToString(errno);
-    CHECK_LT(cpu, n_cpus_);
-#endif  // defined(__APPLE__)
-    return locks_[cpu];
+    return locks_[base::CurrentCpuShardIndex(n_cpus_)];
   }
 
   size_t n_cpus_;

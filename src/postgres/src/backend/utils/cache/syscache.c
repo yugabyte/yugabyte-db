@@ -251,6 +251,15 @@ static int	SysCacheSupportingRelOidSize;
 
 static int	oid_compare(const void *a, const void *b);
 
+/* YB declarations */
+
+/*
+ * The rows and the lists that this backend's last preload put in each catalog
+ * cache.  A cache and the index cache preloaded with it have the same counts.
+ */
+static long yb_preloaded_rows[SysCacheSize];
+static long yb_preloaded_lists[SysCacheSize];
+
 /*
  * Utility function for YugaByte mode. Is used to automatically add entries
  * from common catalog tables to the cache immediately after they are inserted.
@@ -548,6 +557,14 @@ YbPreloadCatalogCache(int cache_id, int idx_cache_id)
 	systable_endscan(scandesc);
 
 	table_close(relation, AccessShareLock);
+
+	yb_preloaded_rows[cache_id] = scanned;
+	yb_preloaded_lists[cache_id] = list_length(list_of_lists);
+	if (idx_cache_id != -1)
+	{
+		yb_preloaded_rows[idx_cache_id] = scanned;
+		yb_preloaded_lists[idx_cache_id] = list_length(list_of_lists);
+	}
 
 	if (list_of_lists)
 	{
@@ -1505,4 +1522,38 @@ YbCheckCatalogCacheIds()
 				  "The cache ID " #name " has changed from " #id ". You need to increment YbSharedInvalCatcacheMsgVersion");
 	YB_CATCACHE_LIST
 #undef YB_CATCACHE_ENTRY
+}
+
+/*
+ * Forget what the last preload put in the catalog caches.  A preload of all
+ * the caches calls this first, so that a cache which that preload leaves out
+ * has a count of 0.
+ */
+void
+YbResetCatalogCachePreloadedCounts(void)
+{
+	memset(yb_preloaded_rows, 0, sizeof(yb_preloaded_rows));
+	memset(yb_preloaded_lists, 0, sizeof(yb_preloaded_lists));
+}
+
+/*
+ * The number of rows that this backend's last preload put in the given
+ * catalog cache, 0 if the cache has not been preloaded.
+ */
+long
+YbGetCatalogCachePreloadedRows(int cache_id)
+{
+	Assert(cache_id >= 0 && cache_id < SysCacheSize);
+	return yb_preloaded_rows[cache_id];
+}
+
+/*
+ * The number of lists that this backend's last preload of the given catalog
+ * cache made.  For pg_proc that is the number of distinct function names.
+ */
+long
+YbGetCatalogCachePreloadedLists(int cache_id)
+{
+	Assert(cache_id >= 0 && cache_id < SysCacheSize);
+	return yb_preloaded_lists[cache_id];
 }

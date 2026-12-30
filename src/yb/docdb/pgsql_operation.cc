@@ -43,9 +43,12 @@
 #include "yb/docdb/docdb_debug.h"
 #include "yb/docdb/docdb_rocksdb_util.h"
 #include "yb/docdb/docdb_statistics.h"
+#include "yb/docdb/hash_column_list_scan.h"
 #include "yb/docdb/intent_aware_iterator.h"
+#include "yb/docdb/pgsql_filtering_iterator.h"
 #include "yb/docdb/pgsql_read_request_ybctid_provider.h"
 #include "yb/docdb/pgsql_read_result.h"
+#include "yb/docdb/pgsql_vector_filter.h"
 #include "yb/docdb/ql_storage_interface.h"
 
 #include "yb/dockv/doc_path.h"
@@ -132,13 +135,6 @@ DEFINE_RUNTIME_AUTO_bool(ysql_skip_row_lock_for_update, kExternal, true, false,
     "take finer column-level locks instead of locking the whole row. This may cause issues with "
     "data integrity for operations with implicit dependencies between columns.");
 
-DEFINE_RUNTIME_bool(vector_index_skip_filter_check, false,
-    "Whether to skip filter check during vector index search.");
-
-DEFINE_RUNTIME_bool(vector_index_no_deletions_skip_filter_check, true,
-    "Whether to skip filter check during vector index search if table does not have "
-    "updates/deletions.");
-
 DEFINE_RUNTIME_AUTO_bool(legacy_ybctid_batch_pagination, kLocalVolatile, true, false,
     "Whether ybctid batch returns batch_arg_count to paginate. "
     "In legacy mode batch_arg_count is returned when it is tablet split safe: the scan bound is "
@@ -150,8 +146,6 @@ DECLARE_bool(vector_index_dump_stats);
 namespace yb::docdb {
 
 bool TEST_vector_index_clear_result_entries_once = false;
-bool TEST_vector_index_filter_allowed = true;
-size_t TEST_vector_index_max_checked_entries = std::numeric_limits<size_t>::max();
 
 using dockv::DocKey;
 using dockv::DocPath;
@@ -163,6 +157,10 @@ using qlexpr::QLTableRow;
 bool ShouldYsqlPackRow(bool is_colocated) {
   return FLAGS_ysql_enable_packed_row &&
          (!is_colocated || FLAGS_ysql_enable_packed_row_for_colocated_table);
+}
+
+CoarseTimePoint StopScanTime(const ReadOperationData& data) {
+  return data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
 }
 
 namespace {
@@ -443,57 +441,6 @@ class DocKeyAccessor {
   bool pk_is_known_ = false;
 };
 
-Result<YQLRowwiseIteratorIf::UniPtr> CreateIterator(
-    const PgsqlReadOperationData& data,
-    const PgsqlReadRequestMsg& request,
-    const dockv::ReaderProjection& projection,
-    std::reference_wrapper<const DocReadContext> doc_read_context,
-    SkipSeek skip_seek = SkipSeek::kFalse) {
-  VLOG_IF(2, request.is_for_backfill()) << "Creating iterator for " << AsString(request);
-
-  YQLRowwiseIteratorIf::UniPtr result;
-  // TODO(neil) Remove the following IF block when it is completely obsolete.
-  // The following IF block gets used in the CREATE INDEX codepath.
-  if (request.has_ybctid_column_value()) {
-    Slice value = request.ybctid_column_value().value().binary_value();
-    result = VERIFY_RESULT(data.ql_storage.GetIteratorForYbctid(
-        request.stmt_id(), projection, doc_read_context, data.txn_op_context,
-        data.read_operation_data, {value, value}, data.pending_op));
-  } else {
-    SubDocKey start_sub_doc_key;
-    auto actual_read_time = data.read_operation_data.read_time;
-    // Decode the start SubDocKey from the paging state and set scan start key.
-    if (request.has_paging_state() &&
-        request.paging_state().has_next_row_key() &&
-        !request.paging_state().next_row_key().empty()) {
-      dockv::KeyBytes start_key_bytes(request.paging_state().next_row_key());
-      RETURN_NOT_OK(start_sub_doc_key.FullyDecodeFrom(start_key_bytes.AsSlice()));
-      // TODO(dmitry) Remove backward compatibility block when obsolete.
-      if (!data.is_explicit_request_read_time) {
-        if (request.paging_state().has_read_time()) {
-          actual_read_time = ReadHybridTime::FromPB(request.paging_state().read_time());
-        } else {
-          actual_read_time.read = start_sub_doc_key.hybrid_time();
-        }
-      }
-    } else if (request.is_for_backfill()) {
-      RSTATUS_DCHECK(data.is_explicit_request_read_time, InvalidArgument,
-                     "Backfill request should already be using explicit read times.");
-      PgsqlBackfillSpecPB spec;
-      spec.ParseFromString(a2b_hex(request.backfill_spec()));
-      if (!spec.next_row_key().empty()) {
-        dockv::KeyBytes start_key_bytes(spec.next_row_key());
-        RETURN_NOT_OK(start_sub_doc_key.FullyDecodeFrom(start_key_bytes.AsSlice()));
-      }
-    }
-    RETURN_NOT_OK(data.ql_storage.GetIterator(
-        request, projection, doc_read_context, data.txn_op_context, data.read_operation_data,
-        start_sub_doc_key.doc_key(), data.pending_op, skip_seek, &result));
-  }
-
-  return std::move(result);
-}
-
 template <class ColumnIds>
 Status VerifyNoColsMarkedForDeletion(TableIdView table_id,
                                      const Schema& schema,
@@ -550,125 +497,6 @@ dockv::ReaderProjection CreateProjection(const Schema& schema, const PB& request
   InitProjection(schema, request, &result);
   return result;
 }
-
-YB_DEFINE_ENUM(FetchResult, (NotFound)(FilteredOut)(Found));
-
-Result<std::unique_ptr<YQLRowwiseIteratorIf>> CreateYbctidIterator(
-    const PgsqlReadOperationData& data, const dockv::ReaderProjection& projection,
-      std::reference_wrapper<const DocReadContext> read_context, const YbctidBounds& bounds,
-      SkipSeek skip_seek) {
-  return data.ql_storage.GetIteratorForYbctid(
-      data.request.stmt_id(), projection, read_context, data.txn_op_context,
-      data.read_operation_data, bounds, data.pending_op, skip_seek);
-}
-
-class FilteringIterator {
- public:
-  explicit FilteringIterator(std::unique_ptr<YQLRowwiseIteratorIf>* iterator_holder)
-      : iterator_holder_(*iterator_holder) {}
-
-  Status Init(
-      const PgsqlReadOperationData& data,
-      const PgsqlReadRequestMsg& request,
-      const dockv::ReaderProjection& projection,
-      std::reference_wrapper<const DocReadContext> read_context) {
-    RETURN_NOT_OK(InitCommon(request, read_context.get().schema(), projection));
-    // For an index request the table iterator is positioned by tuple id, see FetchTuple.
-    iterator_holder_ = VERIFY_RESULT(CreateIterator(
-        data, request, projection, read_context, SkipSeek(request.has_index_request())));
-    return Status::OK();
-  }
-
-  Status InitForYbctid(
-      const PgsqlReadOperationData& data,
-      const dockv::ReaderProjection& projection,
-      std::reference_wrapper<const DocReadContext> read_context,
-      const YbctidBounds& bounds) {
-    RETURN_NOT_OK(InitCommon(data.request, read_context.get().schema(), projection));
-    if (!iterator_holder_) {
-      iterator_holder_ = VERIFY_RESULT(CreateYbctidIterator(
-          data, projection, read_context, bounds, SkipSeek::kTrue));
-    } else {
-      Refresh();
-    }
-    return Status::OK();
-  }
-
-  void Refresh() {
-    down_cast<DocRowwiseIterator&>(*iterator_holder_).Refresh(SeekFilter::kAll);
-  }
-
-  Result<FetchResult> FetchNext(dockv::PgTableRow* table_row) {
-    if (!VERIFY_RESULT(iterator_holder_->PgFetchNext(table_row))) {
-      return FetchResult::NotFound;
-    }
-    return CheckFilter(*table_row);
-  }
-
-  Result<bool> FetchNextMatch(dockv::PgTableRow* table_row) {
-    for (;;) {
-      if (!VERIFY_RESULT(iterator_holder_->PgFetchNext(table_row))) {
-        return false;
-      }
-      if (VERIFY_RESULT(MatchFilter(*table_row))) {
-        return true;
-      }
-    }
-  }
-
-  Result<FetchResult> FetchTuple(Slice tuple_id, dockv::PgTableRow* row) {
-    iterator_holder_->SeekTuple(tuple_id);
-    if (!VERIFY_RESULT(iterator_holder_->PgFetchNext(row)) ||
-        iterator_holder_->GetTupleId() != tuple_id) {
-      return FetchResult::NotFound;
-    }
-    return CheckFilter(*row);
-  }
-
-  YQLRowwiseIteratorIf& impl() const {
-    return *iterator_holder_;
-  }
-
-  bool has_filter() const {
-    DCHECK(iterator_holder_ != nullptr);
-    return filter_.has_value();
-  }
-
-  static bool NeedFilter(const PgsqlReadRequestMsg& request) {
-    return !request.where_clauses().empty();
-  }
-
- private:
-  Status InitCommon(
-      const PgsqlReadRequestMsg& request, const Schema& schema,
-      const dockv::ReaderProjection& projection) {
-    if (!NeedFilter(request)) {
-      return Status::OK();
-    }
-
-    std::optional<int> version = request.has_expression_serialization_version()
-      ? std::optional<int>(request.expression_serialization_version())
-      : std::nullopt;
-
-    DocPgExprExecutorBuilder builder(schema, projection);
-    for (const auto& exp : request.where_clauses()) {
-      RETURN_NOT_OK(builder.AddWhere(exp, version));
-    }
-    filter_.emplace(VERIFY_RESULT(builder.Build(request.col_refs())));
-    return Status::OK();
-  }
-
-  Result<bool> MatchFilter(const dockv::PgTableRow& row) {
-    return !filter_ || VERIFY_RESULT(filter_->Exec(row));
-  }
-
-  Result<FetchResult> CheckFilter(const dockv::PgTableRow& row) {
-    return VERIFY_RESULT(MatchFilter(row)) ? FetchResult::Found : FetchResult::FilteredOut;
-  }
-
-  std::unique_ptr<YQLRowwiseIteratorIf>& iterator_holder_;
-  std::optional<DocPgExprExecutor> filter_;
-};
 
 template <typename T>
 concept Prefetcher = requires(
@@ -742,7 +570,8 @@ Result<TableRowFetch> FetchTableRow(
   }
 
   const auto fetch_result = VERIFY_RESULT(
-      index ? table_iter->FetchTuple(tuple_id, row) : table_iter->FetchNext(row));
+      index ? table_iter->FetchTuple(tuple_id, row, BoundToTuple::kFalse)
+            : table_iter->FetchNext(row));
   switch(fetch_result) {
     case FetchResult::NotFound: {
       if (index && index->delayed_failure.ok()) {
@@ -886,7 +715,7 @@ std::string DocDbStatsToString(const DocDBStatistics* doc_db_stats) {
 }
 
 // Returns the keys of the rows with intents visible at the read time, in key order.
-Result<std::vector<std::string>> ReadIntentRowKeys(
+Result<IntentRowKeys> ReadIntentRowKeys(
     const PgsqlReadOperationData& data, ReadRestartData& read_restart_data) {
   std::unique_ptr<YQLRowwiseIteratorIf> iterator_holder;
   FilteringIterator iterator(&iterator_holder);
@@ -895,7 +724,7 @@ Result<std::vector<std::string>> ReadIntentRowKeys(
   auto& iterator_impl = down_cast<DocRowwiseIterator&>(iterator.impl());
   iterator_impl.Refresh(SeekFilter::kIntentsOnly);
   iterator_impl.Seek(Slice());
-  std::vector<std::string> result;
+  IntentRowKeys result;
   dockv::PgTableRow row(projection);
   // TODO(vector_index) Use limit during prefetch.
   while (VERIFY_RESULT(iterator_impl.PgFetchNext(&row))) {
@@ -905,17 +734,11 @@ Result<std::vector<std::string>> ReadIntentRowKeys(
   return result;
 }
 
-// Whether key is among intent_keys, see ReadIntentRowKeys.
-bool IsIntentRow(const std::vector<std::string>& intent_keys, Slice key) {
-  return std::binary_search(
-      intent_keys.begin(), intent_keys.end(), key, [](Slice lhs, Slice rhs) { return lhs < rhs; });
-}
-
 class VectorIndexKeyProvider {
  public:
   VectorIndexKeyProvider(
       DocVectorIndexSearchResult& search_result, PgsqlResponseMsg& response,
-      DocVectorIndex& vector_index, Slice vector_slice, const std::vector<std::string>& intent_keys,
+      DocVectorIndex& vector_index, Slice vector_slice, const IntentRowKeys& intent_keys,
       size_t num_top_vectors_to_remove, size_t max_results, WriteBuffer& result_buffer)
       : could_have_more_data_(search_result.could_have_more_data),
         result_entries_(search_result.entries), response_(response), vector_index_(vector_index),
@@ -1007,14 +830,15 @@ class VectorIndexKeyProvider {
                    vector_index_.column_id(), projection);
     // Unless vector_index_skip_filter_check is set, the filter already left them out.
     std::erase_if(result_entries_, [this](const auto& entry) {
-      return IsIntentRow(intent_keys_, entry.key.AsSlice());
+      return std::ranges::binary_search(intent_keys_, entry.key.AsStringView());
     });
     dockv::PgTableRow table_row(projection);
     size_t old_size = result_entries_.size();
     for (const auto& key : intent_keys_) {
       // A miss leaves the iterator done.
       iterator.Refresh();
-      if (VERIFY_RESULT(iterator.FetchTuple(key, &table_row)) != FetchResult::Found) {
+      if (VERIFY_RESULT(iterator.FetchTuple(key, &table_row, BoundToTuple::kTrue)) !=
+              FetchResult::Found) {
         continue;
       }
       auto vector_value = table_row.GetValueByIndex(indexed_column_index);
@@ -1041,7 +865,7 @@ class VectorIndexKeyProvider {
   PgsqlResponseMsg& response_;
   DocVectorIndex& vector_index_;
   Slice vector_slice_;
-  const std::vector<std::string>& intent_keys_;
+  const IntentRowKeys& intent_keys_;
   const size_t num_top_vectors_to_remove_;
   // Please note that max_results_ includes vectors that should be removed.
   const size_t max_results_;
@@ -1050,209 +874,6 @@ class VectorIndexKeyProvider {
   size_t found_intents_ = 0;
   MonoTime prefetch_done_time_;
   MonoTime merge_done_time_;
-};
-
-class PgsqlVectorFilter {
- public:
-  PgsqlVectorFilter(
-      std::reference_wrapper<const docdb::DocVectorIndexMetrics> metrics,
-      const std::vector<std::string>& intent_keys)
-      : metrics_(metrics), iter_(&iter_holder_), intent_keys_(intent_keys) {
-  }
-
-  ~PgsqlVectorFilter() {
-    if (reverse_mapping_reader_) {
-      metrics_.filter_checked->Increment(num_checked_entries_);
-      metrics_.filter_accepted->Increment(num_accepted_entries_);
-      metrics_.filter_removed->Increment(num_removed_);
-      LOG_IF(INFO, FLAGS_vector_index_dump_stats)
-          << "VI_STATS: PgsqlVectorFilter, checked: " << num_checked_entries_ << ", accepted: "
-          << num_accepted_entries_ << ", num removed: " << num_removed_
-          << (row_ && iter_.has_filter() ? Format(", found: $0", num_found_entries_) : "");
-    }
-    DCHECK_LE(num_checked_entries_, TEST_vector_index_max_checked_entries);
-  }
-
-  Result<bool> Init(const PgsqlReadOperationData& data) {
-    if (FLAGS_vector_index_skip_filter_check) {
-      return false;
-    }
-    // Deleted and replaced vectors are detected by fetching the row they point to, which is needed
-    // only once the tablet has vector deletions.
-    auto check_rows = data.table_has_vector_deletion ||
-                      FilteringIterator::NeedFilter(data.request) ||
-                      !FLAGS_vector_index_no_deletions_skip_filter_check;
-    if (!check_rows && intent_keys_.empty()) {
-      LOG_IF(INFO, FLAGS_vector_index_dump_stats)
-          << "VI_STATS: PgsqlVectorFilter, "
-             "skip because filter not specified and table does not have deletions";
-      return false;
-    }
-    reverse_mapping_reader_ = VERIFY_RESULT(
-        data.vector_index->context().CreateReverseMappingReader(
-            data.read_operation_data.read_time, data.read_operation_data.statistics));
-    if (!check_rows) {
-      return true;
-    }
-    CHECK(TEST_vector_index_filter_allowed);
-    std::vector<ColumnId> columns;
-    ColumnId index_column = data.vector_index->column_id();
-    for (const auto& col_ref : data.request.col_refs()) {
-      if (col_ref.column_id() == index_column) {
-        index_column_index_ = columns.size();
-      }
-      columns.push_back(ColumnId(col_ref.column_id()));
-    }
-    if (index_column_index_ == std::numeric_limits<size_t>::max()) {
-      index_column_index_ = columns.size();
-      columns.push_back(index_column);
-    }
-    dockv::ReaderProjection projection;
-    projection_.Init(data.doc_read_context.schema(), columns);
-    row_.emplace(projection_);
-    RETURN_NOT_OK(iter_.InitForYbctid(data, projection_, data.doc_read_context, {}));
-    return true;
-  }
-
-  bool operator()(const vector_index::VectorId& vector_id, Slice payload) {
-    if (!reverse_mapping_reader_) {
-      return true;
-    }
-    if (!status_.ok()) {
-      return false;
-    }
-    ++num_checked_entries_;
-
-    Slice ybctid;
-    if (!payload.empty()) {
-      auto extracted_ybctid = dockv::DocVectorIndexPayloadYbctid(payload);
-      if (!extracted_ybctid.ok()) {
-        status_ = std::move(extracted_ybctid.status());
-        return false;
-      }
-      ybctid = *extracted_ybctid;
-    }
-    // Resolving the ybctid via the reverse mapping also proves the row exists and still
-    // references this vector, since the entry is tombstoned when the row is deleted or its
-    // vector is replaced. A ybctid from the vector payload proves neither: such vectors have no
-    // reverse mapping entries, so the row has to be fetched to detect deleted rows and vectors
-    // left behind by an update. An index either stores a payload for all its vectors or for
-    // none of them, so the two cases never mix within an index.
-    bool resolved_via_reverse_mapping = false;
-    if (ybctid.empty()) {
-      // The vector does not store its ybctid, resolve it via the reverse mapping. Missing entry
-      // or tombstone means the vector was removed.
-      auto fetched_ybctid = reverse_mapping_reader_->FetchYbctid(vector_id);
-      if (!fetched_ybctid.ok()) {
-        status_ = std::move(fetched_ybctid.status());
-        return false;
-      }
-      if (fetched_ybctid->empty()) {
-        ++num_removed_;
-        return false;
-      }
-      ybctid = *fetched_ybctid;
-      resolved_via_reverse_mapping = true;
-    }
-    // Such a row is added at its current version, see VectorIndexKeyProvider::Prefetch.
-    if (IsIntentRow(intent_keys_, ybctid)) {
-      return false;
-    }
-    if (!row_ || (resolved_via_reverse_mapping && !iter_.has_filter())) {
-      ++num_accepted_entries_;
-      return true;
-    }
-    if (need_refresh_) {
-      iter_.Refresh();
-    }
-    auto fetch_result = iter_.FetchTuple(ybctid, &*row_);
-    if (!fetch_result.ok()) {
-      status_ = std::move(fetch_result.status());
-      return false;
-    }
-    // TODO(vector_index) Actually we already have all necessary info to generate response,
-    // but we don't know whether this row will be in top or not.
-    // So need to extend usearch interface to also provide us ability to store fetched row.
-
-    need_refresh_ = *fetch_result == FetchResult::NotFound;
-    if (*fetch_result != FetchResult::Found) {
-      if (*fetch_result == FetchResult::NotFound) {
-        // The row is gone, so the vector belongs to a deleted row.
-        ++num_removed_;
-      }
-      return false;
-    }
-    ++num_found_entries_;
-    auto vector_value = row_->GetValueByIndex(index_column_index_);
-    if (!vector_value) {
-      return false;
-    }
-    auto encoded_value = dockv::EncodedDocVectorValue::FromSlice(vector_value->binary_value());
-    if (vector_id.AsSlice() != encoded_value.id) {
-      // The row no longer references this vector, i.e. the vector was replaced by an update.
-      // Such a vector is filtered out above when the reverse mapping is used, unless the update
-      // is in the uncertainty window: the row then reads at a later version than the read time,
-      // e.g. from the intents of a transaction committed after ReadIntentRowKeys. The read is
-      // restarted in that case, otherwise the reverse mapping and the row disagree.
-      if (resolved_via_reverse_mapping) {
-        auto read_restart_data = GetReadRestartData();
-        if (!read_restart_data.ok()) {
-          status_ = std::move(read_restart_data.status());
-          return false;
-        }
-        LOG_IF(DFATAL, !read_restart_data->is_valid())
-            << "Referenced row with wrong vector id: " << encoded_value.DecodeId()
-            << ", expected: " << vector_id;
-      }
-      ++num_removed_;
-      return false;
-    }
-    ++num_accepted_entries_;
-    return true;
-  }
-
-  const Status& status() const {
-    return status_;
-  }
-
-  // The reader used to resolve candidates, or nullptr when the filter is inactive; Search reuses it
-  // to resolve ybctids on the same snapshot.
-  docdb::DocVectorIndexReverseMappingReader* reverse_mapping_reader() const {
-    return reverse_mapping_reader_.get();
-  }
-
-  // The rows and reverse mapping entries the filter reads decide which vectors are search results,
-  // so the read has to be restarted when they are in the uncertainty window, even though
-  // ExecuteBatchKeys does not fetch the rows of the vectors left out.
-  Result<ReadRestartData> GetReadRestartData() const {
-    ReadRestartData result;
-    if (iter_holder_) {
-      result = VERIFY_RESULT(iter_holder_->GetReadRestartData());
-    }
-    if (reverse_mapping_reader_) {
-      result.MakeAtLeast(VERIFY_RESULT(reverse_mapping_reader_->GetReadRestartData()));
-    }
-    return result;
-  }
-
- private:
-  const docdb::DocVectorIndexMetrics& metrics_;
-  // Not table_iter_ of the read operation: ExecuteBatchKeys replaces that one, discarding its read
-  // restart data.
-  YQLRowwiseIteratorIf::UniPtr iter_holder_;
-  FilteringIterator iter_;
-  // Keys of the rows with intents, in key order.
-  const std::vector<std::string>& intent_keys_;
-  dockv::ReaderProjection projection_;
-  docdb::DocVectorIndexReverseMappingReaderPtr reverse_mapping_reader_;
-  Status status_;
-  size_t index_column_index_ = std::numeric_limits<size_t>::max();
-  std::optional<dockv::PgTableRow> row_;
-  bool need_refresh_ = false;
-  size_t num_checked_entries_ = 0;
-  size_t num_found_entries_ = 0;
-  size_t num_accepted_entries_ = 0;
-  size_t num_removed_ = 0;
 };
 
 std::string DebugKeySliceToString(Slice key) {
@@ -2495,12 +2116,9 @@ Status PgsqlWriteOperation::FillRemovedVectorId(
   if (!old_vector_value) {
     return Status::OK();
   }
-  // A table which writes no reverse mapping has nothing to tombstone: its indexes store the ybctid
-  // with every vector, so search detects the deletion by fetching the row it points to.
-  if (!doc_read_context_->schema().table_properties().writes_vector_reverse_mapping()) {
-    data.doc_write_batch->MarkVectorDeletion();
-    return Status::OK();
-  }
+  // The apply tombstones the reverse mapping entry of the vector, or for a table which writes no
+  // reverse mapping adds the deletion to its vector indexes, see
+  // VectorIndexesUpdater::DeleteVectors.
   auto vector_value = dockv::EncodedDocVectorValue::FromSlice(old_vector_value->binary_value());
   VLOG_WITH_FUNC(4) << "Old vector id: " << AsString(vector_value.DecodeId());
   data.doc_write_batch->DeleteVectorId(VERIFY_RESULT(vector_value.DecodeId()));
@@ -2568,6 +2186,7 @@ Result<size_t> PgsqlReadOperation::Execute() {
     read_restart_data_->MakeAtLeast(VERIFY_RESULT(index_iter_->GetReadRestartData()));
   }
   read_restart_data_->MakeAtLeast(std::move(vector_search_read_restart_data_));
+  read_restart_data_->MakeAtLeast(std::move(replaced_iter_read_restart_data_));
   if (!read_restart_data_->is_valid()) {
     RETURN_NOT_OK(delayed_failure_);
   }
@@ -2637,7 +2256,7 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteSample() {
   auto projection = CreateProjection(data_.doc_read_context.schema(), request_);
   table_iter_ = VERIFY_RESULT(CreateIterator(data_, request_, projection, data_.doc_read_context));
   bool scan_time_exceeded = false;
-  auto stop_scan = data_.read_operation_data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
+  auto stop_scan = StopScanTime(data_.read_operation_data);
   while (VERIFY_RESULT(table_iter_->FetchNext(nullptr))) {
     samplerows++;
     if (numrows < targrows) {
@@ -2891,8 +2510,7 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::DEPRECATED_ExecuteSampleBlo
   table_iter_ = VERIFY_RESULT(CreateIterator(
       data_, request_, projection, data_.doc_read_context, SkipSeek::kTrue));
 
-  const auto stop_scan_time =
-      data_.read_operation_data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
+  const auto stop_scan_time = StopScanTime(data_.read_operation_data);
 
   RETURN_NOT_OK(SampleRowsFromBlocks(
       table_iter_.get(), sample_blocks, data_.doc_read_context.upperbound(), stop_scan_time,
@@ -2976,8 +2594,7 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteSampleBlockBased() {
     table_iter_ = VERIFY_RESULT(CreateIterator(
         data_, request_, projection, data_.doc_read_context, SkipSeek::kTrue));
 
-    const auto stop_scan_time =
-        data_.read_operation_data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
+    const auto stop_scan_time = StopScanTime(data_.read_operation_data);
 
     RETURN_NOT_OK(SampleRowsFromBlocks(
         table_iter_.get(), request_.sample_blocks(), data_.doc_read_context.upperbound(),
@@ -3010,40 +2627,32 @@ Result<size_t> PgsqlReadOperation::ExecuteVectorLSMSearch(const PgVectorReadOpti
 
   auto intent_keys = VERIFY_RESULT(ReadIntentRowKeys(data_, vector_search_read_restart_data_));
   PgsqlVectorFilter filter(data_.vector_index->metrics(), intent_keys);
-  auto could_have_missing_entries = !VERIFY_RESULT(filter.Init(data_));
+  auto filter_active = VERIFY_RESULT(filter.Init(data_));
+  auto could_have_missing_entries = !filter_active;
   auto backfill_done = VERIFY_RESULT(data_.vector_index->BackfillDone());
   RSTATUS_DCHECK(
       backfill_done, IllegalState, "Vector index query on non ready index: $0",
       *data_.vector_index);
-
-  // Resolve ybctids with the filter's reader so Search sees the same snapshot the filter used
-  // (avoids a spurious "Vector not found" when a DELETE applies between the two reads). When the
-  // filter is inactive it has no reader, so create one here.
-  auto* reverse_mapping_reader = filter.reverse_mapping_reader();
-  DocVectorIndexReverseMappingReaderPtr owned_reader;
-  if (reverse_mapping_reader == nullptr) {
-    owned_reader = VERIFY_RESULT(data_.vector_index->context().CreateReverseMappingReader(
-        data_.read_operation_data.read_time, data_.read_operation_data.statistics));
-    reverse_mapping_reader = owned_reader.get();
-  }
 
   auto result = VERIFY_RESULT(data_.vector_index->Search(
       vector_slice,
       vector_index::SearchOptions {
         .max_num_results = max_results,
         .ef = options.hnsw_options().ef_search(),
-        .filter = std::ref(filter),
+        // An inactive filter accepts every vector, which indexes do faster without a filter.
+        .filter = filter_active ? vector_index::VectorFilter(std::ref(filter))
+                                : vector_index::VectorFilter(),
         .tenant = options.tenant(),
       },
       could_have_missing_entries,
-      *reverse_mapping_reader
+      VERIFY_RESULT(filter.GetReverseMappingReader())
   ));
   RETURN_NOT_OK(filter.status());
   VLOG_WITH_FUNC(2) << "Search results: " << result.ToString();
+  // What the filter read decides which vectors are results, so a read restart is due when it is in
+  // the uncertainty window: the rows and reverse mapping entries it read, and the write and
+  // deletion times it compared. ExecuteBatchKeys does not fetch the rows of the vectors left out.
   vector_search_read_restart_data_.MakeAtLeast(VERIFY_RESULT(filter.GetReadRestartData()));
-  if (owned_reader) {
-    vector_search_read_restart_data_.MakeAtLeast(VERIFY_RESULT(owned_reader->GetReadRestartData()));
-  }
 
   // TODO(vector_index) Order keys by ybctid for fetching.
   auto dump_stats = FLAGS_vector_index_dump_stats;
@@ -3071,17 +2680,21 @@ Result<size_t> PgsqlReadOperation::ExecuteVectorLSMSearch(const PgVectorReadOpti
   return result_size;
 }
 
-void PgsqlReadOperation::BindReadTimeToPagingState(const ReadHybridTime& read_time) {
-  auto paging_state = response_.mutable_paging_state();
-  if (FLAGS_pgsql_consistent_transactional_paging) {
-    read_time.AddToPB(paging_state);
-  } else {
-    // Using SingleTime will help avoid read restarts on second page and later but will
-    // potentially produce stale results on those pages.
-    auto per_row_consistent_read_time = ReadHybridTime::SingleTime(read_time.read);
-    per_row_consistent_read_time.AddToPB(paging_state);
-  }
+namespace {
+
+ReadHybridTime PagingStateReadTime(const ReadHybridTime& read_time) {
+  // Using SingleTime will help avoid read restarts on second page and later but will
+  // potentially produce stale results on those pages.
+  return FLAGS_pgsql_consistent_transactional_paging
+      ? read_time : ReadHybridTime::SingleTime(read_time.read);
 }
+
+} // namespace
+
+void PgsqlReadOperation::BindReadTimeToPagingState(const ReadHybridTime& read_time) {
+  PagingStateReadTime(read_time).AddToPB(response_.mutable_paging_state());
+}
+
 
 template <class Processor>
 Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
@@ -3101,10 +2714,21 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
     SCHECK_NE(idx, Schema::kColumnNotFound, Corruption, "ybidxbasectid not found in index schema");
     index_state.emplace(
         index_schema, request_.index_request(), &index_iter_, index_schema.column_id(idx));
-    RETURN_NOT_OK(index_state->iter.Init(
-        data_, request_.index_request(), index_state->projection, *data_.index_doc_read_context));
-  } else {
-    RETURN_NOT_OK(table_iter.Init(data_, request_, doc_projection, data_.doc_read_context));
+  }
+
+  // Hash-column IN lists live on the request that walks the hash keys. An index scan walks
+  // index_request; the base table is then fetched by ybctid.
+  const PgsqlReadRequestMsg& scan_request = index_state ? request_.index_request() : request_;
+  std::optional<HashColumnListScan> column_list_scan;
+  if (scan_request.has_column_lists()) {
+    column_list_scan.emplace(
+        scan_request,
+        index_state ? data_.index_doc_read_context->schema() : data_.doc_read_context.schema(),
+        data_.partition.get(), request_.return_paging_state(),
+        PagingStateReadTime(data_.read_operation_data.read_time));
+    if (!VERIFY_RESULT(column_list_scan->Start(response_))) {
+      return std::tuple<size_t, bool>{0, true};
+    }
   }
 
   Processor processor(request_, result_buffer_, &table_iter_);
@@ -3116,20 +2740,56 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
   // The more rows we do per request, the less RPCs will be needed, but if client times out,
   // efforts are wasted.
   bool scan_time_exceeded = false;
-  auto stop_scan = data_.read_operation_data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
+  auto stop_scan = StopScanTime(data_.read_operation_data);
   size_t match_count = 0;
   auto fetch_limit = FetchLimit::kNotReached;
   dockv::PgTableRow row(doc_projection);
   const auto& table_id = request_.index_request().table_id();
+  bool first_chunk = true;
+  // Set when an index row's base-table row is missing. That ends the request, not just the chunk.
+  bool stop_for_missing_row = false;
+  // The scan stopped on the deadline after a chunk was fully read, so there is no next row key.
+  bool stopped_between_chunks = false;
+  // One chunk of column_lists per iteration. A chunk that returns fewer rows than the limit is
+  // followed by the next chunk in this same request.
+  do {
+    // Null when the chunk has no permutation in this tablet's hash range: nothing to scan.
+    const PgsqlReadRequestMsg* iterator_request = &scan_request;
+    if (column_list_scan) {
+      const size_t row_count_limit = processor.emitted_row_count_limit();
+      iterator_request = VERIFY_RESULT(column_list_scan->NextChunk(
+          row_count_limit == std::numeric_limits<size_t>::max()
+              ? std::nullopt
+              : std::make_optional(row_count_limit - processor.emitted_rows())));
+    }
+    if (iterator_request) {
+    // Init below replaces the previous chunk's iterator. Keep its read restart, or a write it saw
+    // in the uncertainty window would be lost and the read would return a stale result.
+    if (!first_chunk) {
+      auto& replaced_iter = index_state ? index_iter_ : table_iter_;
+      if (replaced_iter) {
+        replaced_iter_read_restart_data_.MakeAtLeast(
+            VERIFY_RESULT(replaced_iter->GetReadRestartData()));
+      }
+    }
+    if (index_state) {
+      RETURN_NOT_OK(index_state->iter.Init(
+          data_, *iterator_request, index_state->projection, *data_.index_doc_read_context));
+    } else {
+      RETURN_NOT_OK(
+          table_iter.Init(data_, *iterator_request, doc_projection, data_.doc_read_context));
+    }
+
   do {
     const auto fetch = VERIFY_RESULT(FetchTableRow(
         table_id, &table_iter, index_state ? &*index_state : nullptr, &row));
     // If changing this code, see also PgsqlReadOperation::ExecuteBatchKeys.
     if (fetch.result == FetchResult::NotFound) {
-      // The scan ends here.  An index row that points at a row missing from the table was read
-      // all the same, so account for it before leaving.
+      // Index-iterator exhaustion ends this chunk. A base-table row missing for an index row is
+      // corruption and ends the request; continuing would scan later chunks past it.
       if (fetch.read_index_row) {
         ++index_state->scanned_rows;
+        stop_for_missing_row = true;
       }
       break;
     }
@@ -3156,6 +2816,24 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
       fetch_limit = FetchLimit::kReached;
     }
   } while (fetch_limit == FetchLimit::kNotReached);
+    }
+    first_chunk = false;
+
+    if (stop_for_missing_row || !column_list_scan || fetch_limit != FetchLimit::kNotReached ||
+        column_list_scan->exhausted()) {
+      break;
+    }
+    RETURN_NOT_OK(column_list_scan->Advance());
+    // A chunk with no rows ends on iterator exhaustion, before the row loop checks the deadline,
+    // so check it between chunks too. The paging state then starts the next page at the next
+    // chunk, as when a chunk ends on the row limit.
+    if (CoarseMonoClock::now() >= stop_scan) {
+      scan_time_exceeded = true;
+      stopped_between_chunks = true;
+      fetch_limit = FetchLimit::kReached;
+      break;
+    }
+  } while (true);
 
   const size_t emitted_rows = VERIFY_RESULT(processor.Finish());
 
@@ -3173,7 +2851,8 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
   bool has_paging_state = false;
   // Unless iterated to the end, pack current iterator position into response, so follow up request
   // can seek to correct position and continue
-  if (request_.return_paging_state() && fetch_limit != FetchLimit::kNotReached) {
+  const bool stopped = request_.return_paging_state() && fetch_limit != FetchLimit::kNotReached;
+  if (stopped && !stopped_between_chunks) {
     auto* iterator = table_iter_.get();
     const auto* read_context = &data_.doc_read_context;
     if (index_state) {
@@ -3184,6 +2863,9 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
     has_paging_state = VERIFY_RESULT(SetPagingState(
         iterator, read_context->schema(), data_.read_operation_data.read_time,
         fetch_limit == FetchLimit::kExceeded ? ReadKey::kCurrent : ReadKey::kNext));
+  }
+  if (column_list_scan) {
+    has_paging_state = column_list_scan->FillPagingState(stopped, has_paging_state, response_);
   }
 
   if (index_state) {
@@ -3239,7 +2921,7 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteBatchKeys(KeyProvide
     }
 
     // If changing this code, see also PgsqlReadOperation::ExecuteScalar.
-    const auto fetch_result = VERIFY_RESULT(iter->FetchTuple(key, &row));
+    const auto fetch_result = VERIFY_RESULT(iter->FetchTuple(key, &row, BoundToTuple::kFalse));
     switch (fetch_result) {
       case FetchResult::NotFound:
         ++not_found_rows;

@@ -1667,26 +1667,6 @@ is_running_on_gcp() {
   return "$is_running_on_gcp_exit_code"
 }
 
-# Detect if we're running on AWS EC2, lazily like detect_gcp: EC2's instance metadata service hands
-# out a session token at this link-local address.
-detect_aws() {
-  if [[ -n ${YB_PRETEND_WE_ARE_ON_AWS:-} ]] || \
-     curl http://169.254.169.254/latest/api/token --request PUT \
-       --header "X-aws-ec2-metadata-token-ttl-seconds: 60" \
-       --silent --fail --output /dev/null --connect-timeout 1 --max-time 3; then
-    readonly is_running_on_aws_exit_code=0  # "true" exit code
-  else
-    readonly is_running_on_aws_exit_code=1  # "false" exit code
-  fi
-}
-
-is_running_on_aws() {
-  if [[ -z ${is_running_on_aws_exit_code:-} ]]; then
-    detect_aws
-  fi
-  return "$is_running_on_aws_exit_code"
-}
-
 is_jenkins_user() {
   [[ $USER == "jenkins" ]]
 }
@@ -1981,7 +1961,7 @@ find_or_download_ysql_snapshots() {
   # Just one snapshot for now.
   # (disabling a code checker error about a singular loop iteration)
   # shellcheck disable=SC2043
-  for ver in "2025.1.0.0-pg15-12-5"; do
+  for ver in "2.33.0.0-b129"; do
     for bt in "release" "sanitizers" "mac"; do
       local name="${prefix}_${ver}_${bt}"
       if [[ ! -d "$YSQL_SNAPSHOTS_DIR_PARENT/$name" ]]; then

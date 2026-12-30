@@ -43,6 +43,7 @@
 // under the License.
 //
 
+#include <stddef.h>
 #include <stdint.h>
 
 #pragma once
@@ -64,6 +65,10 @@ extern int RawNumCPUs();
 // Return the maximum CPU index that may be returned by sched_getcpu(). For example, on
 // an 8-core machine, this will return '7' even if some of the CPUs have been disabled.
 extern int MaxCPUIndex();
+
+// Index, below num_shards, of the shard for the CPU the calling thread runs on. Falls back to a
+// hash of the thread id where the CPU is unknown.
+size_t CurrentCpuShardIndex(size_t num_shards);
 
 void SleepForNanoseconds(int64_t nanoseconds);
 void SleepForMilliseconds(int64_t milliseconds);

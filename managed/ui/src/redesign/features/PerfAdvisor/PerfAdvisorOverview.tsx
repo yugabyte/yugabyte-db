@@ -9,6 +9,7 @@ import { PerfAdvisorUniverseConfig } from './PerfAdvisorUniverseConfig';
 import { PerfAdvisorRegistration } from './PerfAdvisorRegistration';
 import { PerfAdvisorUniverseList } from './PerfAdvisorUniverseList';
 import { EndpointList } from './Endpoint/EndpointList';
+import { AeonIntegrationList } from './AeonIntegration/AeonIntegrationList';
 import { QUERY_KEY, PerfAdvisorAPI } from './api';
 
 interface PerfAdvisorOverviewProps {
@@ -22,7 +23,8 @@ export const ROUTE_PREFIX = 'troubleshoot';
 export const ConfigTabKey = {
   COLLECTOR: 'collector',
   UNIVERSES: 'universes',
-  ENDPOINTS: 'endpoints'
+  ENDPOINTS: 'endpoints',
+  AEON: 'aeon'
 } as const;
 export type ConfigTabKey = (typeof ConfigTabKey)[keyof typeof ConfigTabKey];
 
@@ -106,6 +108,16 @@ export const PerfAdvisorOverview = ({
             {/* Not gated on a collector existing: an endpoint is a customer-level record, and
                 configuring one before the collector is up is a reasonable order to work in. */}
             <EndpointList />
+          </Tab>
+        )}
+        {isPaOnlineModeEnabled && (
+          <Tab
+            eventKey={ConfigTabKey.AEON}
+            title={t('clusterDetail.aeonIntegration.tabTitle')}
+            key={ConfigTabKey.AEON}
+            unmountOnExit={true}
+          >
+            <AeonIntegrationList />
           </Tab>
         )}
         {paData?.length > 0 && (

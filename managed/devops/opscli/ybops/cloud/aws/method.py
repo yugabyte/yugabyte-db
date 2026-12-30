@@ -45,6 +45,27 @@ class AwsReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
     def _host_info_with_current_root_volume(self, args, host_info):
         return (host_info, host_info.get("root_volume"))
 
+    def _is_swap_done(self, args, host_info, current_root_volume):
+        if current_root_volume != args.replacement_disk:
+            return False
+        disk = self._check(self.cloud.get_disk, host_info, current_root_volume, args)
+        # Setting DeleteOnTermination is the last step of mount_disk.
+        return bool(disk) and any(
+            attachment.get("InstanceId") == host_info["id"]
+            and attachment["State"].lower() == "attached"
+            and attachment.get("DeleteOnTermination")
+            for attachment in disk.get("Attachments", []))
+
+    def _detach_failed_replacement(self, args, host_info):
+        volume = args.replacement_disk
+        # AWS doesn't document whether a volume that is still attaching can be detached.
+        self._wait_while(self._is_disk_mounting, host_info, volume, args)
+        if (self._check(self._is_disk_mounted, host_info, volume, args)
+                or self._check(self._is_disk_mounting, host_info, volume, args)):
+            logging.warning("Detaching {} from {}: the failed attach left it there".format(
+                volume, host_info["id"]))
+            self.cloud.unmount_disk(host_info, volume)
+
 
 class AwsListInstancesMethod(ListInstancesMethod):
     """Subclass for listing instances in AWS. Currently doesn't provide any extra functionality.
@@ -159,7 +180,21 @@ class AwsCreateRootVolumesMethod(CreateRootVolumesMethod):
 
         self.create_method.run_create_instance(args)
         host_info = self.cloud.get_host_info(args)
-
+        if not host_info:
+            raise YBOpsRuntimeError(
+                "Could not find AWS instance {} created for the master volume.".format(
+                    args.search_pattern))
+        try:
+            self.wait_for_master_instance_boot(args, host_info)
+        except Exception:
+            # The volume is left detached and tagged; the next successful DeleteRootVolumes
+            # removes it. A cleanup error must not hide why the boot check failed.
+            try:
+                self.delete_instance(args, host_info["id"])
+            except Exception as cleanup_error:
+                logging.warning("Could not clean up AWS instance {}. Failed with error {}."
+                                .format(host_info["id"], cleanup_error))
+            raise
         self.delete_instance(args, host_info["id"])
         return host_info["root_volume"]
 

@@ -73,6 +73,8 @@
 #include "yb/rpc/sidecars.h"
 #include "yb/rpc/scheduler.h"
 
+#include "yb/tablet/transaction_coordinator.h"
+
 #include "yb/tserver/pg_client.messages.h"
 #include "yb/tserver/pg_create_table.h"
 #include "yb/tserver/pg_mutation_counter.h"
@@ -211,6 +213,7 @@ DECLARE_bool(ysql_yb_enable_ddl_atomicity_infra);
 DECLARE_bool(ysql_yb_allow_replication_slot_lsn_types);
 DECLARE_bool(ysql_yb_allow_replication_slot_ordering_modes);
 DECLARE_bool(ysql_yb_enable_advisory_locks);
+DECLARE_bool(ysql_lease_reject_stale_ops);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
@@ -218,6 +221,7 @@ DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
 DECLARE_string(ysql_sequence_cache_method);
 
 DECLARE_uint64(rpc_max_message_size);
+DECLARE_uint64(transaction_heartbeat_usec);
 
 DECLARE_int32(tserver_yb_client_default_timeout_ms);
 DECLARE_int32(txn_print_trace_every_n);
@@ -2214,9 +2218,9 @@ class PgClientSession::Impl {
     return client_.TruncateTable(PgObjectId::GetYbTableIdFromPB(req.table_id()));
   }
 
-  Status AlterPublicationAddTables(
-      const PgAlterPublicationAddTablesRequestPB& req,
-      PgAlterPublicationAddTablesResponsePB* resp, rpc::RpcContext* context) {
+  Status AlterPublicationModifyTables(
+      const PgAlterPublicationModifyTablesRequestPB& req,
+      PgAlterPublicationModifyTablesResponsePB* resp, rpc::RpcContext* context) {
     RETURN_NOT_OK(SetupSessionForDdl(
         req.use_regular_transaction_block(), req.options(), context->GetClientDeadline()));
     const auto* metadata = VERIFY_RESULT(GetDdlTransactionMetadata(
@@ -2224,10 +2228,11 @@ class PgClientSession::Impl {
         context->GetClientDeadline(),
         IsTxnUsingTableLocks(req.options().using_table_locks_globally()),
         GetDeferReadPoint(req)));
-    TableIds table_ids(req.added_table_ids().begin(), req.added_table_ids().end());
-    const auto master_time = VERIFY_RESULT(client_.AlterPublicationAddTables(
-        GetPgsqlNamespaceId(req.database_oid()), req.publication_name(), table_ids, *metadata,
-        context->GetClientDeadline()));
+    TableIds tables_to_add(req.added_table_ids().begin(), req.added_table_ids().end());
+    TableIds tables_to_drop(req.dropped_table_ids().begin(), req.dropped_table_ids().end());
+    const auto master_time = VERIFY_RESULT(client_.AlterPublicationModifyTables(
+        GetPgsqlNamespaceId(req.database_oid()), req.publication_name(), tables_to_add,
+        tables_to_drop, *metadata, clock()->Now(), context->GetClientDeadline()));
     if (master_time.is_valid()) {
       clock()->Update(master_time);
     }
@@ -3191,8 +3196,11 @@ class PgClientSession::Impl {
     auto query = SharedExchangeQuery<T>::MakeShared(
         SharedSessionFromThis(), exchange, stats_exchange_response_size(),
         shared_exchange_queries_);
-    const auto status = DoHandleSharedExchangeQuery(
-        precondition_waiter, *query, input, size, id(), pid_, std::forward<Args>(args)...);
+    auto status = CheckSessionTxnNotAborted();
+    if (status.ok()) {
+      status = DoHandleSharedExchangeQuery(
+          precondition_waiter, *query, input, size, id(), pid_, std::forward<Args>(args)...);
+    }
     if (!status.ok()) {
       query->SendErrorResponse(status);
     }
@@ -3646,6 +3654,67 @@ class PgClientSession::Impl {
     big_shared_mem_expiration_task_.StartShutdown();
   }
 
+  // The session level txn holds the session's advisory locks and session object locks. Once it got
+  // aborted in the background (e.g. yb_cancel_transaction, or expired for missed heartbeats), the
+  // advisory locks are released and deadlock detection no longer accounts for the session object
+  // locks, so it isn't safe for the session to continue. Fail the session's requests, which
+  // terminates the pg backend. The session is then cleaned up as usual once the backend is gone.
+  //
+  // Heartbeat errors other than the txn being expired/aborted are retried without bound, so while
+  // the status tablet is unreachable the txn doesn't learn that it expired. Fail the requests once
+  // the txn could have expired instead.
+  Status CheckSessionTxnNotAborted() const {
+    const auto* txn = session_txn_.load(std::memory_order_acquire);
+    if (!txn) {
+      return Status::OK();
+    }
+    const auto last_heartbeat_send_time = txn->LastSuccessfulHeartbeatSendTime();
+    if (!last_heartbeat_send_time.ok()) {
+      if (!session_txn_termination_logged_.test_and_set(std::memory_order_relaxed)) {
+        LOG(WARNING) << "Session level transaction " << txn->id() << " of session " << id_
+                     << " was aborted, terminating the session";
+      }
+    } else {
+      // The txn can't expire before its first heartbeat creates it at the status tablet, and no
+      // lock is granted to it before that either.
+      if (*last_heartbeat_send_time == CoarseTimePoint::max()) {
+        return Status::OK();
+      }
+      const auto since_heartbeat = CoarseMonoClock::now() - *last_heartbeat_send_time;
+      if (since_heartbeat < SessionTxnHeartbeatTimeout()) {
+        return Status::OK();
+      }
+      if (!session_txn_termination_logged_.test_and_set(std::memory_order_relaxed)) {
+        LOG(WARNING) << "Session level transaction " << txn->id() << " of session " << id_
+                     << " had no successful heartbeat for " << MonoDelta(since_heartbeat)
+                     << ", terminating the session";
+      }
+    }
+    // Same error as for an unknown session, so that the pg backend terminates.
+    return STATUS(
+        InvalidArgument,
+        Format("Connection terminated as the session level transaction of session $0 was aborted",
+               id_),
+        Slice(), PgsqlError(YBPgErrorCode::YB_PG_CONNECTION_DOES_NOT_EXIST));
+  }
+
+  // The coordinator expires a txn that it has not heard from for the transaction timeout. A
+  // heartbeat reaches the coordinator after it is sent, so the session level txn can't expire
+  // before the send time of its latest successful heartbeat plus the timeout. Stop up to a
+  // heartbeat period short of that, for clock drift and for flag values differing between nodes,
+  // while staying above the heartbeat period so that healthy heartbeats keep the session alive.
+  static CoarseDuration SessionTxnHeartbeatTimeout() {
+    using std::chrono::microseconds;
+    const auto timeout = tablet::GetTransactionTimeout();
+    if (timeout >= std::chrono::duration_cast<microseconds>(CoarseDuration::max())) {
+      return CoarseDuration::max();
+    }
+    const microseconds heartbeat_period(FLAGS_transaction_heartbeat_usec);
+    const auto margin =
+        std::clamp((timeout - heartbeat_period) / 2, microseconds::zero(), heartbeat_period);
+    return std::chrono::duration_cast<CoarseDuration>(timeout - margin);
+  }
+
   bool ReadyToShutdown() {
     return big_shared_mem_expiration_task_.ReadyToShutdown() &&
            shared_exchange_queries_.ReadyToShutdown();
@@ -3969,6 +4038,7 @@ class PgClientSession::Impl {
     VLOG(5) << "Perform request: " << data->req.ShortDebugString();
 
     RETURN_NOT_OK(ValidateRequestForXCluster(options, data));
+    RETURN_NOT_OK(CheckYsqlLease());
 
     MaybePauseReadWithPagingStateForTesting(data->req);
     MaybePauseWriteWithPackedRowsForTesting(data->req);
@@ -4287,7 +4357,11 @@ class PgClientSession::Impl {
     auto& txn = session_data.transaction;
     if (!txn) {
       txn = transaction_provider_.Take<kSessionKind>(deadline);
+      DCHECK(!session_txn_holder_) << "Session level transaction is created once per session";
+      session_txn_holder_ = txn;
+      session_txn_.store(txn.get(), std::memory_order_release);
       txn->SetLogPrefixTag(kTxnLogPrefixTag, id_);
+      txn->SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
       txn->InitPgSessionRequestVersion();
       // Set the start time (epoch microseconds, like pg_txn_start_us) before initializing the
       // transaction to allow start time to be propagated to txn coordinator.
@@ -4609,13 +4683,6 @@ class PgClientSession::Impl {
       txn = nullptr;
     }
 
-    // TODO(advisory-locks): The session level transaction could get aborted in the background, for
-    // instance, it could happen if the heartbeats get delayed due to load etc. If we decide to
-    // honor the assumption that all session advisory locks taken in the past are active till the
-    // ysql session ends, then we need to explicitly check status of pg_session_transaction_, if
-    // exists, and fail all read/write ops if pg_session_transaction_ has failed.
-    //
-    // Refer https://github.com/yugabyte/yugabyte-db/issues/25566 for details.
     if (isolation == IsolationLevel::NON_TRANSACTIONAL) {
       return Status::OK();
     }
@@ -4766,6 +4833,7 @@ class PgClientSession::Impl {
     auto& session = Session(kind);
     if (!session) {
       session = CreateSession(&client_, deadline, clock(), arena);
+      session->SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
     } else {
       session->SetDeadline(deadline);
       session->ResetArena(arena);
@@ -4965,6 +5033,12 @@ class PgClientSession::Impl {
       txn = transaction_provider_.Take<PgClientSessionKind::kPlain>(
           TransactionFullLocality::RegionLocal(), deadline);
       VLOG_WITH_PREFIX_AND_FUNC(1) << "Consuming re-usable kPlain txn " << txn->id();
+    }
+
+    // Checked while the transaction is still attached to the session, so that the abort PG sends
+    // after a refused commit cleans it up.
+    if (is_commit) {
+      RETURN_NOT_OK(CheckYsqlLease());
     }
 
     // If this transaction executed a DDL statement, then cleanup the ddl_txn_metadata_ post
@@ -5281,6 +5355,39 @@ class PgClientSession::Impl {
     if (auto origination_info = MakeOriginationInfo(origination_ht); origination_info.IsSet()) {
       txn.SetOriginationInfo(origination_info);
     }
+    txn.SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
+  }
+
+  // The lease epoch this session stamps its work with, 0 for none.  Lease epoch floors, and so the
+  // checks on the stamp, only exist with object locking.
+  uint64_t YsqlLeaseEpochToStamp() const {
+    return IsObjectLockingEnabled() ? lease_epoch_ : 0;
+  }
+
+  // Refuses to send this session's work once the YSQL lease epoch the session was created under
+  // is no longer this TServer's live lease epoch.  Such a session is about to be killed, but that
+  // can lag; meanwhile master may have granted conflicting DDL locks, whose holders would not see
+  // this session's work.  The TServers serving the work check its stamp too (see
+  // YsqlLeaseStampPB), since the lease can be lost after this check passes.
+  Status CheckYsqlLease() const {
+    if (!FLAGS_ysql_lease_reject_stale_ops || !IsObjectLockingEnabled()) {
+      return Status::OK();
+    }
+    // Fails only when there is no YSQL lease at all: on master, and with the lease disabled.
+    auto lease_info = context_.tablet_server.GetYSQLLeaseInfo();
+    if (!lease_info.ok()) {
+      return Status::OK();
+    }
+    if (!lease_info->IsLiveNow() || lease_info->lease_epoch != lease_epoch_) {
+      return STATUS_EC_FORMAT(
+          IllegalState, TabletServerError(TabletServerErrorPB::INVALID_YSQL_LEASE),
+          "PG session was created under YSQL lease epoch $0, but this tablet server's YSQL "
+          "lease $1",
+          lease_epoch_,
+          lease_info->IsLiveNow() ? Format("epoch is now $0", lease_info->lease_epoch)
+                                  : std::string("is not live"));
+    }
+    return Status::OK();
   }
 
   template <class Req>
@@ -5335,6 +5442,12 @@ class PgClientSession::Impl {
   client::YBClient& client_;
   const PgClientSessionContext& context_;
   const std::weak_ptr<PgClientSession> shared_this_;
+  // The session level txn, for CheckSessionTxnNotAborted(), which runs without the session lock
+  // and so can't read session_data.transaction. Published once the txn is created, and kept alive
+  // by session_txn_holder_ until the session is destroyed.
+  std::atomic<const client::YBTransaction*> session_txn_{nullptr};
+  client::YBTransactionPtr session_txn_holder_;
+  mutable std::atomic_flag session_txn_termination_logged_;
   const uint64_t id_;
   const pid_t pid_;
   const uint64_t lease_epoch_;
@@ -5460,6 +5573,10 @@ std::pair<uint64_t, std::byte*> PgClientSession::ObtainBigSharedMemorySegment(si
 
 void PgClientSession::StartShutdown(bool pg_service_shutting_down) {
   return impl_->StartShutdown(pg_service_shutting_down);
+}
+
+Status PgClientSession::CheckSessionTxnNotAborted() const {
+  return impl_->CheckSessionTxnNotAborted();
 }
 
 bool PgClientSession::ReadyToShutdown() const {

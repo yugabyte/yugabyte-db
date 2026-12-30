@@ -220,7 +220,8 @@ public class ShellKubernetesManager extends KubernetesManager {
             "json",
             "-l",
             "release=" + helmReleaseName);
-    ShellResponse response = execCommand(config, commandList).processErrors();
+    ShellResponse response =
+        execCommand(config, commandList, false /*logCmdOutput*/).processErrors();
     return deserialize(response.message, ServiceList.class).getItems();
   }
 

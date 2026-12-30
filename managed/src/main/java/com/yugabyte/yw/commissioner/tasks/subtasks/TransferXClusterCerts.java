@@ -24,6 +24,7 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.io.File;
 import java.nio.file.Paths;
 import java.util.Optional;
+import java.util.UUID;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -45,6 +46,10 @@ public class TransferXClusterCerts extends NodeTaskBase {
     // The name of the node to copy the certificate to must be stored in nodeName field.
     // The path to the root certificate to copy on the Platform host.
     public File rootCertPath;
+    // If set, rootCertPath is ignored and the node-to-node root CA of this universe is copied, as
+    // it is when the subtask runs. A root CA rotation needs this: between its MultiCert and Reset
+    // steps the universe's CA is a temporary bundle of the old and new CAs, which Reset deletes.
+    public UUID rootCertUniverseUuid;
     // The replication group name used in the coreDB. It must have
     // <srcUniverseUuid>_<configName> format.
     public String replicationGroupName;
@@ -77,12 +82,13 @@ public class TransferXClusterCerts extends NodeTaskBase {
   @Override
   public String getName() {
     return String.format(
-        "%s(action=%s,replicationGroupName=%s,rootCertPath=%s,destinationCertsDir=%s,"
-            + "ignoreErrors=%b)",
+        "%s(action=%s,replicationGroupName=%s,rootCertPath=%s,rootCertUniverseUuid=%s,"
+            + "destinationCertsDir=%s,ignoreErrors=%b)",
         super.getName(),
         taskParams().action,
         taskParams().replicationGroupName,
         taskParams().rootCertPath,
+        taskParams().rootCertUniverseUuid,
         taskParams().destinationCertsDir,
         taskParams().ignoreErrors);
   }
@@ -94,6 +100,18 @@ public class TransferXClusterCerts extends NodeTaskBase {
     try {
       // Check that task parameters are valid.
       if (taskParams().action == Params.Action.COPY) {
+        if (taskParams().rootCertUniverseUuid != null) {
+          String rootCertPath =
+              Universe.getOrBadRequest(taskParams().rootCertUniverseUuid)
+                  .getCertificateNodetoNode();
+          if (rootCertPath == null) {
+            throw new IllegalStateException(
+                String.format(
+                    "Universe %s has no node-to-node root certificate",
+                    taskParams().rootCertUniverseUuid));
+          }
+          taskParams().rootCertPath = new File(rootCertPath);
+        }
         if (taskParams().rootCertPath == null) {
           throw new IllegalArgumentException("taskParams().rootCertPath must not be null");
         }

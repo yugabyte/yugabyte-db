@@ -40,6 +40,8 @@
 #include <time.h>
 
 #include <atomic>
+#include <random>
+#include <thread>
 
 #include "yb/util/logging.h"
 
@@ -79,6 +81,7 @@
 
 DECLARE_bool(TEST_skip_write_stop_check_in_should_apply_write);
 DECLARE_bool(enable_history_cutoff_propagation);
+DECLARE_uint32(history_retention_reader_shards);
 DECLARE_int32(timestamp_history_retention_interval_sec);
 
 using std::string;
@@ -545,6 +548,48 @@ TEST_F(TabletRetentionPolicyTest, HistoryCutoffDoesNotMoveBack) {
   ASSERT_FALSE(cutoff.cotables_cutoff_ht.is_valid());
 }
 
+// A reader registers in its CPU's shard while GetRetentionDirective scans all shards and raises the
+// cutoff. No cutoff returned while a reader is registered may pass its read time.
+TEST_F(TabletRetentionPolicyTest, ConcurrentReadersHoldCutoff) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_history_retention_reader_shards) = 8;
+  Allow(HybridTime::kMax);
+  auto policy = NewPolicy();
+  std::atomic<uint64_t> max_cutoff{0};
+  std::atomic<size_t> registered{0};
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&policy, &max_cutoff, &stop = thread_holder.stop_flag()] {
+    while (!stop.load()) {
+      auto cutoff = policy->GetRetentionDirective().history_cutoff.primary_cutoff_ht;
+      auto value = cutoff.ToUint64();
+      auto current = max_cutoff.load();
+      while (current < value && !max_cutoff.compare_exchange_weak(current, value)) {}
+    }
+  });
+  for (int i = 0; i != 8; ++i) {
+    thread_holder.AddThreadFunctor(
+        [this, i, &policy, &max_cutoff, &registered, &stop = thread_holder.stop_flag()] {
+      std::minstd_rand rng(i);
+      while (!stop.load()) {
+        auto read_ht = hybrid_clock_->Now().AddMicroseconds(-static_cast<int64_t>(rng() % 2000));
+        auto token = policy->RegisterReaderTimestamp(read_ht);
+        if (!token.ok()) {
+          ASSERT_TRUE(token.status().IsSnapshotTooOld()) << token.status();
+          continue;
+        }
+        ++registered;
+        std::this_thread::yield();
+        // A cutoff above read_ht could only have been published before the registration, which
+        // would then have failed, or after the unregistration below.
+        ASSERT_LE(max_cutoff.load(), read_ht.ToUint64());
+        policy->UnregisterReaderTimestamp(*token);
+      }
+    });
+  }
+  thread_holder.WaitAndStop(3s);
+  LOG(INFO) << "Registered readers: " << registered.load();
+  ASSERT_GT(registered.load(), 0);
+}
+
 // With propagation, the committed cutoff can pass an active local reader. The floor must not
 // follow it there.
 TEST_F(TabletRetentionPolicyTest, PropagatedCutoffDoesNotRaiseFloorPastReader) {
@@ -552,11 +597,11 @@ TEST_F(TabletRetentionPolicyTest, PropagatedCutoffDoesNotRaiseFloorPastReader) {
   Allow(HybridTime::kMax);
   auto policy = NewPolicy();
   const auto read_ht = now_.AddSeconds(-50);
-  ASSERT_OK(policy->RegisterReaderTimestamp(read_ht));
+  auto token = ASSERT_RESULT(policy->RegisterReaderTimestamp(read_ht));
   policy->UpdateCommittedHistoryCutoff(
       {.cotables_cutoff_ht = HybridTime::kInvalid, .primary_cutoff_ht = now_.AddSeconds(-10)});
   ASSERT_EQ(policy->GetRetentionDirective().history_cutoff.primary_cutoff_ht, read_ht);
-  policy->UnregisterReaderTimestamp(read_ht);
+  policy->UnregisterReaderTimestamp(token);
   ASSERT_EQ(
       policy->GetRetentionDirective().history_cutoff.primary_cutoff_ht, now_.AddSeconds(-10));
 }

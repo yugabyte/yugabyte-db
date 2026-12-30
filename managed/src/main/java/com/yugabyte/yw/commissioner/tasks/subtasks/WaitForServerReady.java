@@ -11,6 +11,7 @@
 package com.yugabyte.yw.commissioner.tasks.subtasks;
 
 import com.google.api.client.util.Throwables;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Stopwatch;
 import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
@@ -39,8 +40,58 @@ public class WaitForServerReady extends ServerSubTaskBase {
 
   // Parameters for wait task.
   public static class Params extends ServerSubTaskParams {
-    // Time to wait (as a backup) in case the server does not support is-ready check rpc.
+    // Hard cap on the wait, even while tablets are still coming up.
     public long waitTimeMs;
+    // Fail if neither the number of running tablets has reached a new high nor the number of
+    // tablets not running a new low for this long. Zero disables the check.
+    public long stallTimeoutMs;
+  }
+
+  /**
+   * Progress is a new high in running tablets or a new low in tablets not running: added tablets
+   * hide it from the low, dropped running tablets from the high. Both move one way, so restarts,
+   * flapping and churn don't fake it. The tserver's INT_MAX reply before its tablet manager runs is
+   * ignored.
+   */
+  @VisibleForTesting
+  static class ReadinessProgress {
+    private final Duration stallTimeout;
+    private long maxRunning;
+    private long minNotRunning;
+    private Duration lastProgress;
+    private Stopwatch stopwatch;
+
+    ReadinessProgress(Stopwatch stopwatch, Duration stallTimeout) {
+      this.stallTimeout = stallTimeout;
+      this.stopwatch = stopwatch;
+      this.lastProgress = this.stopwatch.elapsed();
+      this.maxRunning = -1;
+      this.minNotRunning = Long.MAX_VALUE;
+    }
+
+    void record(long notRunning, long total) {
+      if (total == Integer.MAX_VALUE) return;
+      long running = total - notRunning;
+      if (running > maxRunning || notRunning < minNotRunning) {
+        maxRunning = Math.max(maxRunning, running);
+        minNotRunning = Math.min(minNotRunning, notRunning);
+        lastProgress = stopwatch.elapsed();
+      }
+    }
+
+    boolean isStalled() {
+      return stallTimeout.compareTo(Duration.ZERO) > 0
+          && sinceProgress().compareTo(stallTimeout) > 0;
+    }
+
+    Duration sinceProgress() {
+      return stopwatch.elapsed().minus(lastProgress);
+    }
+
+    // -1 until a real count has been reported.
+    long getMaxRunning() {
+      return maxRunning;
+    }
   }
 
   @Override
@@ -66,16 +117,33 @@ public class WaitForServerReady extends ServerSubTaskBase {
     // Max timeout to wait for check to complete.
     Stopwatch stopwatch = Stopwatch.createStarted();
     Duration maxSubtaskTimeout = Duration.ofMillis(taskParams().waitTimeMs);
+    ReadinessProgress progress =
+        new ReadinessProgress(stopwatch, Duration.ofMillis(taskParams().stallTimeoutMs));
     try (YBClientApi client = getClient()) {
       while (true) {
         shouldLog = (numIters % LOG_EVERY_NUM_ITERS) == 0;
-        if (stopwatch.elapsed().compareTo(maxSubtaskTimeout) > 0) {
+        Duration elapsed = stopwatch.elapsed();
+        if (elapsed.compareTo(maxSubtaskTimeout) > 0) {
           log.info("Timing out after iters={}. error '{}'.", numIters, errorMessage);
           throw new RuntimeException(
               String.format(
                   "WaitForServerReady, timing out after retrying %d times for a duration of %dms,"
-                      + " greater than max time out of %dms. Failing...",
-                  numIters, stopwatch.elapsed().toMillis(), maxSubtaskTimeout.toMillis()));
+                      + " greater than max time out of %dms. Last error: %s Failing...",
+                  numIters, elapsed.toMillis(), maxSubtaskTimeout.toMillis(), errorMessage));
+        }
+        if (progress.isStalled()) {
+          log.info("No progress after iters={}. error '{}'.", numIters, errorMessage);
+          throw new RuntimeException(
+              String.format(
+                  "WaitForServerReady, no progress for %dms (stall timeout %dms) after retrying %d"
+                      + " times. Last error: %s Most tablets running: %s. Failing...",
+                  progress.sinceProgress().toMillis(),
+                  taskParams().stallTimeoutMs,
+                  numIters,
+                  errorMessage,
+                  progress.getMaxRunning() < 0
+                      ? "none reported"
+                      : String.valueOf(progress.getMaxRunning())));
         }
         errorMessage = null;
 
@@ -92,6 +160,7 @@ public class WaitForServerReady extends ServerSubTaskBase {
             break;
           } else {
             // At least one tablet is not in running state.
+            progress.record(response.getNumNotRunningTablets(), response.getTotalTablets());
             errorMessage =
                 String.format(
                     "%d tablets not running out of %d.",

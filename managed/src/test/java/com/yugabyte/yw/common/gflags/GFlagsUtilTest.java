@@ -692,12 +692,27 @@ public class GFlagsUtilTest extends FakeDBApplication {
   public void testConfigParsing() {
     StringBuilder sb = new StringBuilder();
     sb.append("#some comment\n")
+        .append("  # --commented=out\n")
         .append("--key=true\n")
         .append("--key2\n")
         .append("some=rrr\n") // will be ignored
-        .append("--key3 = val3 #TODO");
+        .append("--key3 = val3\n")
+        .append("--ysql_pg_conf_csv=yb_enable_cbo=on,timezone=UTC\n")
+        .append("--ysql_hba_conf_csv=host all all 192.0.2.0/24 ldap ldapbindpasswd=pa#ss");
     Map<String, String> gflags = GFlagsUtil.parseConfigContents(sb.toString());
-    assertEquals(Map.of("key", "true", "key2", "", "key3", "val3"), gflags);
+    assertEquals(
+        Map.of(
+            "key",
+            "true",
+            "key2",
+            "",
+            "key3",
+            "val3",
+            "ysql_pg_conf_csv",
+            "yb_enable_cbo=on,timezone=UTC",
+            "ysql_hba_conf_csv",
+            "host all all 192.0.2.0/24 ldap ldapbindpasswd=pa#ss"),
+        gflags);
   }
 
   @Test
@@ -919,6 +934,42 @@ public class GFlagsUtilTest extends FakeDBApplication {
           new HashMap<>(Map.of("ycql_ldap_bind_passwd", SECRET_REPLACEMENT));
       GFlagsUtil.checkNoRedactedGFlagsOnCreate(copiedFromGet, "2.25.0.0", null);
     }
+  }
+
+  @Test
+  public void testKeepStoredGFlags() {
+    Universe universe =
+        Universe.saveDetails(
+            ModelFactory.createUniverse(ModelFactory.testCustomer().getId()).getUniverseUUID(),
+            u -> {
+              UserIntent intent = u.getUniverseDetails().getPrimaryCluster().userIntent;
+              intent.specificGFlags =
+                  SpecificGFlags.construct(Map.of("max_log_size", "100"), Map.of());
+              intent.masterGFlags = new HashMap<>(Map.of("max_log_size", "100"));
+              intent.tserverGFlags = null;
+            });
+    UserIntent stored = universe.getUniverseDetails().getPrimaryCluster().userIntent;
+
+    Cluster existing =
+        Json.fromJson(
+            Json.toJson(universe.getUniverseDetails().getPrimaryCluster()), Cluster.class);
+    existing.userIntent.specificGFlags =
+        SpecificGFlags.construct(Map.of("max_log_size", "200"), Map.of());
+    existing.userIntent.masterGFlags = new HashMap<>(Map.of("max_log_size", "200"));
+    existing.userIntent.tserverGFlags = new HashMap<>(Map.of("log_min_seconds_to_retain", "60"));
+    UserIntent newIntent = new UserIntent();
+    SpecificGFlags newGFlags = SpecificGFlags.construct(Map.of(), Map.of("max_log_size", "300"));
+    newIntent.specificGFlags = newGFlags;
+    Cluster added = new Cluster(ClusterType.ASYNC, newIntent);
+
+    GFlagsUtil.keepStoredGFlags(List.of(existing, added), universe);
+
+    assertEquals(stored.specificGFlags, existing.userIntent.specificGFlags);
+    assertNotSame(stored.specificGFlags, existing.userIntent.specificGFlags);
+    assertEquals(stored.masterGFlags, existing.userIntent.masterGFlags);
+    assertNotSame(stored.masterGFlags, existing.userIntent.masterGFlags);
+    assertNull(existing.userIntent.tserverGFlags);
+    assertSame(newGFlags, added.userIntent.specificGFlags);
   }
 
   @Test

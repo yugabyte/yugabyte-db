@@ -14,7 +14,6 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.util.DefaultIndenter;
 import com.fasterxml.jackson.core.util.DefaultPrettyPrinter;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.common.Util;
@@ -479,8 +478,6 @@ public class HealthCheckerReport {
   }
 
   private static String prettyPrint(JsonNode obj) {
-    ObjectMapper mapper = new ObjectMapper();
-
     // Setup a pretty printer with an indenter (2 spaces)
     DefaultPrettyPrinter.Indenter indenter = new DefaultIndenter("  ", DefaultIndenter.SYS_LF);
     DefaultPrettyPrinter printer = new DefaultPrettyPrinter();
@@ -488,7 +485,7 @@ public class HealthCheckerReport {
     printer.indentArraysWith(indenter);
 
     try {
-      return mapper.writer(printer).writeValueAsString(obj);
+      return Util.OBJECT_MAPPER.writer(printer).writeValueAsString(obj);
     } catch (JsonProcessingException e) {
       throw new RuntimeException("Can not pretty print a Json object.");
     }

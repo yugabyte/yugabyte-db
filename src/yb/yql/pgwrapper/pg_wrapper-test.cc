@@ -34,6 +34,7 @@
 #include "yb/util/pg_util.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
+#include "yb/util/subprocess.h"
 #include "yb/util/test_util.h"
 #include "yb/util/to_stream.h"
 #include "yb/util/tsan_util.h"
@@ -574,6 +575,34 @@ TEST_F(PgWrapperOneNodeClusterTest, TestPgStatUserTablesPersistence) {
       last_analyze_time_after_restart.ToMicroseconds());
 }
 
+class PgWrapperLocalhostTest : public PgWrapperOneNodeClusterTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgWrapperOneNodeClusterTest::UpdateMiniClusterOptions(options);
+    // Bind to 127.0.0.1, which is what "localhost" resolves to.
+    options->bind_to_unique_loopback_addresses = false;
+    options->wait_for_tservers_to_accept_ysql_connections = true;
+  }
+};
+
+// With no host given, YB's libpq must connect to localhost over TCP rather than to a Unix socket in
+// DEFAULT_PGSOCKET_DIR: the tserver puts its socket in a per-tserver directory instead.
+TEST_F(PgWrapperLocalhostTest, ConnectWithoutHost) {
+  ASSERT_EQ(pg_ts->bind_host(), "127.0.0.1");
+  // Go through env so that PGHOST and PGHOSTADDR from the test's environment can't supply a host.
+  const std::vector<std::string> argv{
+      "/usr/bin/env", "-u", "PGHOST", "-u", "PGHOSTADDR",
+      GetPostgresInstallRoot() + "/bin/ysqlsh",
+      "-p", std::to_string(pg_ts->ysql_port()),
+      "-U", "yugabyte",
+      "-X", "-A", "-t",
+      "-c", "SELECT 1"};
+  Subprocess proc(argv.front(), argv);
+  std::string out, err;
+  ASSERT_OK_PREPEND(proc.Call(&out, &err), Format("ysqlsh stderr: $0", err));
+  ASSERT_EQ(boost::trim_copy(out), "1");
+}
+
 class PgWrapperSingleNodeLongTxnTest : public PgWrapperOneNodeClusterTest {
  public:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
@@ -768,6 +797,9 @@ class PgWrapperConfValidationOverrideTest : public PgWrapperConfValidationTest {
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     PgWrapperConfValidationTest::UpdateMiniClusterOptions(options);
     options->extra_tserver_flags.emplace_back("--ysql_max_connections=150");
+    // A setting that only takes effect at startup, and that initdb leaves commented out. A new
+    // ysql_pg_conf_csv value without it therefore removes it from the conf file.
+    options->extra_tserver_flags.emplace_back("--ysql_pg_conf_csv=max_wal_senders=12");
   }
 };
 
@@ -1047,19 +1079,11 @@ TEST_F_EX(PgWrapperTest, ValidateConfViaSql, PgWrapperConfValidationOverrideTest
   auto tmp_dir = GetTestDataDirectory();
   using OptStr = std::optional<std::string>;
 
-  // A GUC file is checked the way a reload would check it, so it has to be a complete
-  // configuration rather than a fragment: anything the server currently takes from its config
-  // file would otherwise look like it had been removed. Pull those in with an include.
-  auto running_conf = ASSERT_RESULT(conn.FetchRow<std::string>("SHOW config_file"));
-
   int file_counter = 0;
   auto write_tmp_file = [&](const string& content) {
     auto path = JoinPathSegments(tmp_dir, Format("test_conf_$0.conf", file_counter++));
     CHECK_OK(WriteStringToFile(Env::Default(), content + "\n", path));
     return path;
-  };
-  auto write_tmp_guc_file = [&](const string& content) {
-    return write_tmp_file(Format("include '$0'\n$1", running_conf, content));
   };
 
   auto check_error = [](const OptStr& actual, const string& expected, const string& label,
@@ -1078,7 +1102,7 @@ TEST_F_EX(PgWrapperTest, ValidateConfViaSql, PgWrapperConfValidationOverrideTest
                     const string& hba_err_expected, const string& guc_err_expected,
                     const string& ident_err_expected) {
     auto hba_arg = hba.empty() ? "NULL" : Format("'$0'", write_tmp_file(hba));
-    auto guc_arg = guc.empty() ? "NULL" : Format("'$0'", write_tmp_guc_file(guc));
+    auto guc_arg = guc.empty() ? "NULL" : Format("'$0'", write_tmp_file(guc));
     auto ident_arg = ident.empty() ? "NULL" : Format("'$0'", write_tmp_file(ident));
 
     auto start = MonoTime::Now();
@@ -1149,6 +1173,10 @@ TEST_F_EX(
     if (!ident.empty()) check_flag_error(resp, "ysql_ident_conf_csv", ident, ident_err);
   };
 
+  // No ysql_pg_conf_csv value below contains max_wal_senders, so each one removes it. That has to
+  // validate, and it must not hide the error of an invalid entry.
+  ASSERT_EQ(
+      ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT current_setting('max_wal_senders')::int")), 12);
   RunConfValidationCases(verify);
 
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_max_connections", "150"));
@@ -1289,6 +1317,59 @@ TEST_F(PgWrapperCoDependentFlagsTest, ValidateCoDependentFlags) {
       {"cdc_intent_retention_ms", nine_hour_ms},
       {"cdc_wal_retention_time_secs", std::to_string(9 * 3600)},
   }));
+
+  // FLAG_DELAYED_COND_VALIDATOR (cdc intent retention vs the barrier refresh intervals and the
+  // interval in which a new barrier cannot be revised)
+  const string thirty_secs_ms = std::to_string(30 * 1000);
+  ASSERT_NO_FATALS(expect_err({{"cdc_intent_retention_ms", thirty_secs_ms}},
+                              "cdc_intent_retention_ms"));
+  ASSERT_NO_FATALS(expect_err({
+      {"cdc_intent_retention_ms", thirty_secs_ms},
+      {"update_min_cdc_indices_master_interval_secs", "30"},
+      {"cdcsdk_retention_barrier_no_revision_interval_secs", "30"},
+  }, "cdc_intent_retention_ms"));
+  ASSERT_NO_FATALS(expect_err({
+      {"cdc_intent_retention_ms", thirty_secs_ms},
+      {"update_min_cdc_indices_interval_secs", "30"},
+      {"cdcsdk_retention_barrier_no_revision_interval_secs", "30"},
+  }, "cdc_intent_retention_ms"));
+  ASSERT_NO_FATALS(expect_err({
+      {"cdc_intent_retention_ms", thirty_secs_ms},
+      {"update_min_cdc_indices_interval_secs", "30"},
+      {"update_min_cdc_indices_master_interval_secs", "30"},
+  }, "cdc_intent_retention_ms"));
+  ASSERT_NO_FATALS(expect_err({
+      {"cdc_intent_retention_ms", thirty_secs_ms},
+      {"update_min_cdc_indices_interval_secs", "30"},
+      {"update_min_cdc_indices_master_interval_secs", "30"},
+      {"cdcsdk_retention_barrier_no_revision_interval_secs", "30"},
+  }, "cdc_intent_retention_ms"));
+  ASSERT_NO_FATALS(expect_ok({
+      {"cdc_intent_retention_ms", std::to_string(30 * 1000 + 1)},
+      {"update_min_cdc_indices_interval_secs", "30"},
+      {"update_min_cdc_indices_master_interval_secs", "30"},
+      {"cdcsdk_retention_barrier_no_revision_interval_secs", "30"},
+  }));
+  const string nine_hour_secs = std::to_string(9 * 3600);
+  ASSERT_NO_FATALS(expect_err({{"update_min_cdc_indices_interval_secs", nine_hour_secs}},
+                              "update_min_cdc_indices_interval_secs"));
+  ASSERT_NO_FATALS(expect_err({{"update_min_cdc_indices_master_interval_secs", nine_hour_secs}},
+                              "update_min_cdc_indices_master_interval_secs"));
+  ASSERT_NO_FATALS(expect_err(
+      {{"cdcsdk_retention_barrier_no_revision_interval_secs", nine_hour_secs}},
+      "cdcsdk_retention_barrier_no_revision_interval_secs"));
+
+  // FLAG_DELAYED_COND_VALIDATOR (stale time of the cdc barriers vs their refresh intervals)
+  ASSERT_NO_FATALS(expect_err({{"cdc_min_replicated_index_considered_stale_secs", "60"}},
+                              "cdc_min_replicated_index_considered_stale_secs"));
+  ASSERT_NO_FATALS(expect_ok({{"cdc_min_replicated_index_considered_stale_secs", "61"}}));
+  ASSERT_NO_FATALS(expect_err({{"update_min_cdc_indices_interval_secs", "1800"}},
+                              "update_min_cdc_indices_interval_secs"));
+  ASSERT_NO_FATALS(expect_err({{"cdc_min_replicated_index_considered_stale_secs_master", "300"}},
+                              "cdc_min_replicated_index_considered_stale_secs_master"));
+  ASSERT_NO_FATALS(expect_ok({{"cdc_min_replicated_index_considered_stale_secs_master", "301"}}));
+  ASSERT_NO_FATALS(expect_err({{"update_min_cdc_indices_master_interval_secs", "14400"}},
+                              "update_min_cdc_indices_master_interval_secs"));
 
   // FLAG_DELAYED_COND_VALIDATOR (follower unavailability vs heartbeat)
   ASSERT_NO_FATALS(expect_err({{"follower_unavailable_considered_failed_sec", "1"}},

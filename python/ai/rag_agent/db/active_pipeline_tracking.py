@@ -343,6 +343,39 @@ class PipelineTracking:
             if conn:
                 self._return_connection(conn)
 
+    def earlier_attempt_stored_rows(self, pipeline_id: str) -> bool:
+        """Whether an earlier attempt at this pipeline's document stored embeddings.
+
+        Only then can the vector table hold rows this attempt did not write:
+        chunk ids are positional, so a chunker change between attempts gives
+        every row after the first changed chunk a new id. Looked up through
+        pipeline_details' document_id index, so the first attempt at a
+        document, the common case, costs no scan of the vector table.
+        """
+        conn = None
+        try:
+            conn = self._get_connection()
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM dist_rag.pipeline_details AS earlier
+                    WHERE earlier.document_id = this.document_id
+                      AND earlier.pipeline_id <> this.pipeline_id
+                      AND earlier.embeddings_persisted > 0)
+                FROM dist_rag.pipeline_details AS this
+                WHERE this.pipeline_id = %s
+                """,
+                (pipeline_id,)
+            )
+            row = cur.fetchone()
+            cur.close()
+            return bool(row and row[0])
+        finally:
+            if conn:
+                self._return_connection(conn)
+
     @meko_observe(name="Update Chunks Processed / Active Pipeline Tracking", as_type="span")
     def update_chunks_processed(self, pipeline_id: str, chunks_count: int) -> bool:
         """

@@ -34,7 +34,9 @@
 #include "utils/lsyscache.h"
 
 /* YB includes */
+#include "access/yb_scan_plan.h"
 #include "catalog/pg_opfamily.h"
+#include "parser/parse_coerce.h"
 
 
 static EquivalenceMember *make_eq_member(EquivalenceClass *ec,
@@ -4083,10 +4085,142 @@ ec_search_derived_clause_for_ems(PlannerInfo *root, EquivalenceClass *ec,
 }
 
 /*
+ * yb_is_integer_type
+ *	  True for int2, int4 and int8.
+ */
+static bool
+yb_is_integer_type(Oid typid)
+{
+	return typid == INT2OID || typid == INT4OID || typid == INT8OID;
+}
+
+/*
+ * yb_make_integer_const
+ *	  Make a non-null int4 or int8 Const holding value.
+ */
+static Const *
+yb_make_integer_const(Oid typid, int64 value)
+{
+	if (typid == INT8OID)
+		return makeConst(INT8OID, -1, InvalidOid, sizeof(int64),
+						 Int64GetDatum(value), false, FLOAT8PASSBYVAL);
+	Assert(typid == INT4OID);
+	return makeConst(INT4OID, -1, InvalidOid, sizeof(int32),
+					 Int32GetDatum((int32) value), false, true);
+}
+
+/*
+ * yb_expr_as_var_type
+ *	  Return expr, which yb_safe_to_substitute_for_var accepted for var, in the
+ *	  form to substitute for var.
+ *
+ * A binary-coercible expr is returned as is, keeping its own type (a text
+ * constant for a varchar var).  An integer of another width is cast to var's
+ * type, the value the cross-type integer equality compares against: the
+ * generation expression must see the stored value, and yb_hash_code, for one,
+ * hashes 5::int4 and 5::int8 differently.  Widening never fails.  Narrowing
+ * fails for a value outside var's range, which equals no row: a constant was
+ * range-checked already, and anything else becomes
+ *
+ *	  CASE WHEN expr BETWEEN <var type min> AND <var type max>
+ *		   THEN expr::<var type> END
+ *
+ * whose NULL is harmless, because the original equality stays in the plan and
+ * matches no row for such a value.  That holds even where the NULL reaches a
+ * non-strict function such as yb_hash_code and the derived condition matches
+ * some rows.
+ */
+Expr *
+yb_expr_as_var_type(Expr *expr, Var *var)
+{
+	Oid			exprtype = exprType((Node *) expr);
+	Node	   *cast;
+	int64		min;
+	int64		max;
+	Expr	   *ge;
+	Expr	   *le;
+	CaseWhen   *when;
+	CaseExpr   *caseexpr;
+
+	if (IsBinaryCoercible(exprtype, var->vartype))
+		return expr;
+
+	Assert(yb_is_integer_type(exprtype) && yb_is_integer_type(var->vartype));
+	cast = coerce_to_target_type(NULL, (Node *) copyObject(expr), exprtype,
+								 var->vartype, -1, COERCION_EXPLICIT,
+								 COERCE_IMPLICIT_CAST, -1);
+	Assert(cast != NULL);
+
+	if (IsA(expr, Const) || get_typlen(var->vartype) > get_typlen(exprtype))
+		return (Expr *) cast;
+
+	min = var->vartype == INT2OID ? SHRT_MIN : INT_MIN;
+	max = var->vartype == INT2OID ? SHRT_MAX : INT_MAX;
+	ge = make_opclause(get_opfamily_member(INTEGER_BTREE_FAM_OID, exprtype,
+										   exprtype,
+										   BTGreaterEqualStrategyNumber),
+					   BOOLOID, false, (Expr *) copyObject(expr),
+					   (Expr *) yb_make_integer_const(exprtype, min),
+					   InvalidOid, InvalidOid);
+	le = make_opclause(get_opfamily_member(INTEGER_BTREE_FAM_OID, exprtype,
+										   exprtype,
+										   BTLessEqualStrategyNumber),
+					   BOOLOID, false, (Expr *) copyObject(expr),
+					   (Expr *) yb_make_integer_const(exprtype, max),
+					   InvalidOid, InvalidOid);
+	set_opfuncid((OpExpr *) ge);
+	set_opfuncid((OpExpr *) le);
+
+	when = makeNode(CaseWhen);
+	when->expr = make_andclause(list_make2(ge, le));
+	when->result = (Expr *) cast;
+	when->location = -1;
+
+	caseexpr = makeNode(CaseExpr);
+	caseexpr->casetype = var->vartype;
+	caseexpr->casecollid = InvalidOid;
+	caseexpr->arg = NULL;
+	caseexpr->args = list_make1(when);
+	caseexpr->defresult = (Expr *) makeNullConst(var->vartype, -1, InvalidOid);
+	caseexpr->location = -1;
+	return (Expr *) caseexpr;
+}
+
+/*
+ * yb_safe_to_substitute_for_var
+ *	  True if a clause "var = expr" lets expr stand in for var inside an index
+ *	  generation expression.
+ *
+ * The caller substitutes yb_expr_as_var_type(expr, var).  expr must be
+ * binary-coercible to var's type, or the generation expression reads its
+ * datum as the wrong type (a float8 const where a float4 var sat).  The one
+ * exception is an integer of another width, which yb_expr_as_var_type
+ * converts; a constant outside var's range is rejected instead, since it
+ * equals no row.
+ */
+bool
+yb_safe_to_substitute_for_var(Expr *expr, Var *var)
+{
+	Oid			exprtype = exprType((Node *) expr);
+
+	if (IsBinaryCoercible(exprtype, var->vartype))
+		return true;
+
+	if (!yb_is_integer_type(exprtype) || !yb_is_integer_type(var->vartype))
+		return false;
+
+	return !(IsA(expr, Const) && !((Const *) expr)->constisnull &&
+			 YbIsValueOutOfRange(var->vartype, exprtype,
+								 ((Const *) expr)->constvalue));
+}
+
+/*
  * yb_find_ec_member_for_var
  *   Find an EC member that can substitute for the given Var.
  *   When target_rti == 0: looks for a constant in the same EC as var
  *   When target_rti != 0: looks for a var from target_rti in the same EC as var
+ *   Prefers a member of var's type over an integer of another width, which
+ *   yb_expr_as_var_type has to convert (and guard, when narrowing).
  *   Returns NULL if no suitable substitution is found.
  */
 EquivalenceMember *
@@ -4097,8 +4231,9 @@ yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_r
 	foreach(lc, root->eq_classes)
 	{
 		EquivalenceClass *ec = (EquivalenceClass *) lfirst(lc);
-		EquivalenceMember *var_member = NULL;
-		EquivalenceMember *other_member = NULL;
+		bool		found_var = false;
+		EquivalenceMember *same_type_member = NULL;
+		EquivalenceMember *other_width_member = NULL;
 		ListCell   *mem_lc;
 
 		/* skip volatile ECs - we can't use them for substitution */
@@ -4108,6 +4243,7 @@ yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_r
 		foreach(mem_lc, ec->ec_members)
 		{
 			EquivalenceMember *em = (EquivalenceMember *) lfirst(mem_lc);
+			bool		candidate;
 
 			/* skip child members */
 			if (em->em_is_child)
@@ -4116,32 +4252,30 @@ yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_r
 			if (IsA(em->em_expr, Var) &&
 				((Var *) em->em_expr)->varno == rti &&
 				((Var *) em->em_expr)->varattno == var->varattno)
-			{
-				if (other_member)
-					return other_member;
-				var_member = em;
-			}
+				found_var = true;
 
 			if (target_rti != 0)
-			{
-				if (IsA(em->em_expr, Var) &&
-					((Var *) em->em_expr)->varno == target_rti)
-				{
-					if (var_member)
-						return em;
-					other_member = em;
-				}
-			}
+				candidate = (IsA(em->em_expr, Var) &&
+							 ((Var *) em->em_expr)->varno == target_rti);
 			else
+				candidate = em->em_is_const;
+
+			if (!candidate || !yb_safe_to_substitute_for_var(em->em_expr, var))
+				continue;
+
+			if (IsBinaryCoercible(exprType((Node *) em->em_expr), var->vartype))
 			{
-				if (em->em_is_const)
-				{
-					if (var_member)
-						return em;
-					other_member = em;
-				}
+				if (same_type_member == NULL)
+					same_type_member = em;
 			}
+			else if (other_width_member == NULL)
+				other_width_member = em;
 		}
+
+		if (found_var && same_type_member)
+			return same_type_member;
+		if (found_var && other_width_member)
+			return other_width_member;
 	}
 
 	return NULL;
