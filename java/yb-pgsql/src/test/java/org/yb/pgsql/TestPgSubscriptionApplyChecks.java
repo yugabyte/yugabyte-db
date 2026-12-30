@@ -21,6 +21,8 @@ import java.util.List;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.yb.YBParameterizedTestRunner;
 import org.yb.client.TestUtils;
 
@@ -30,6 +32,7 @@ import org.yb.client.TestUtils;
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
+  private static final Logger LOG = LoggerFactory.getLogger(TestPgSubscriptionApplyChecks.class);
 
   public TestPgSubscriptionApplyChecks(String replicaIdentity) {
     super(replicaIdentity);
@@ -68,21 +71,18 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
       stmt.execute("INSERT INTO t VALUES (1, 'local', 'local_tag')");
     }
 
+    List<String> errors = watchLogsFor("duplicate key value violates unique constraint \"t_pkey\"");
     execOnPublisher("INSERT INTO t VALUES (1, 'from_pub', 'pub_tag')");
 
     // The apply worker cannot get past the duplicate key, so it retries and
     // records the failure rather than silently replacing the row.
+    waitForLogLine(errors, "the duplicate key error");
     waitForApplyError();
 
     assertEquals(Arrays.asList(row("1", "local", "local_tag")),
                  fetchRows(subConn, "SELECT id, val, tag FROM t"));
 
-    // An orphaned entry is invisible to a query that filters on it, so compare
-    // each index against the table itself.
-    try (Statement stmt = subConn.createStatement()) {
-      stmt.execute("SELECT yb_index_check('idx_val'::regclass::oid)");
-      stmt.execute("SELECT yb_index_check('idx_tag'::regclass::oid)");
-    }
+    checkIndexes("idx_val", "idx_tag");
   }
 
   /**
@@ -100,7 +100,10 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
 
     // A subscription can only be owned by a superuser, so grant it, hand over
     // the subscription, and take it away again - the worker then applies as an
-    // unprivileged role.
+    // unprivileged role.  The worker is stopped meanwhile, so the new one
+    // starts with all of this in place.
+    exec(subConn, "ALTER SUBSCRIPTION test_sub DISABLE");
+    TestUtils.waitFor(() -> !workerAlive(subConn, SUB_NAME), TIMEOUT_MS, POLL_INTERVAL_MS);
     try (Statement stmt = subConn.createStatement()) {
       stmt.execute("CREATE ROLE sub_owner SUPERUSER LOGIN");
       // A non-superuser owner's connection needs a password unless the
@@ -111,16 +114,15 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
       stmt.execute("ALTER SUBSCRIPTION test_sub OWNER TO sub_owner");
       stmt.execute("ALTER ROLE sub_owner NOSUPERUSER");
       stmt.execute("GRANT UPDATE ON t TO sub_owner");
-      // Restart the worker so it reconnects as the new owner.
-      stmt.execute("ALTER SUBSCRIPTION test_sub DISABLE");
-      stmt.execute("ALTER SUBSCRIPTION test_sub ENABLE");
     }
-    Thread.sleep(2000);
+    List<String> errors = watchLogsFor("permission denied for table t$");
+    exec(subConn, "ALTER SUBSCRIPTION test_sub ENABLE");
 
     execOnPublisher("UPDATE t SET val = 'must_not_apply' WHERE id = 1");
 
     // The apply must fail rather than proceed; the worker retries, so the error
     // count keeps climbing while the row stays put.
+    waitForLogLine(errors, "the permission error");
     waitForApplyError();
 
     assertEquals(Arrays.asList(row("1", "seed")),
@@ -134,6 +136,7 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
    */
   @Test
   public void testApplyOnTableWithInsertOnlyTrigger() throws Exception {
+    runForOneReplicaIdentity();
     for (Connection conn : new Connection[] {pubConn, subConn}) {
       exec(conn, "CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
       exec(conn, "CREATE TABLE t_audit (id INT, val TEXT)");
@@ -178,6 +181,7 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
    */
   @Test
   public void testDeleteAndUpdateTriggersSeeStoredOldRow() throws Exception {
+    runForOneReplicaIdentity();
     for (Connection conn : new Connection[] {pubConn, subConn}) {
       exec(conn, "CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
       exec(conn, "ALTER TABLE t REPLICA IDENTITY DEFAULT");
@@ -216,8 +220,8 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
       stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
     });
 
-    List<String> updateReports = collectPgLogLines("conflict=update_missing");
-    List<String> deleteReports = collectPgLogLines("conflict=delete_missing");
+    List<String> updateReports = watchLogsFor("conflict=update_missing");
+    List<String> deleteReports = watchLogsFor("conflict=delete_missing");
 
     execOnPublisher("INSERT INTO t VALUES (1, 'keep'), (2, 'gone'), (3, 'gone')");
     waitForRowCount("t", 3);
@@ -266,6 +270,29 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
   }
 
   /**
+   * On YB, a node's origin progress can be left over from a dropped origin that
+   * had the same ID.  A new worker must not start from it: here it is ahead of
+   * the publisher, so the worker would never receive the new row.
+   */
+  @Test
+  public void testWorkerIgnoresOldOriginProgress() throws Exception {
+    runForOneReplicaIdentity();
+    createReplicatedTable("t", stmt -> {
+      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
+    });
+    execOnPublisher("INSERT INTO t VALUES (1, 'a')");
+    waitForRowCount("t", 1);
+
+    exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " DISABLE");
+    TestUtils.waitFor(() -> !workerAlive(subConn, SUB_NAME), TIMEOUT_MS, POLL_INTERVAL_MS);
+    exec(subConn, "SELECT pg_replication_origin_advance('pg_' || oid, '70000000/0') "
+                  + "FROM pg_subscription WHERE subname = '" + SUB_NAME + "'");
+    execOnPublisher("INSERT INTO t VALUES (2, 'b')");
+    exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " ENABLE");
+    waitForRowCount("t", 2);
+  }
+
+  /**
    * A table that the tests update on the publisher to make the worker flush its
    * stats (see syncOnReadControl).  The tables these tests count reads on use
    * REPLICA IDENTITY DEFAULT, so each read is a primary key lookup, which
@@ -304,14 +331,8 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
     }
     long before = pkeyScans(READ_CONTROL);
     execOnPublisher("UPDATE " + READ_CONTROL + " SET val = '" + when + "' WHERE id = 1");
-    long deadline = System.currentTimeMillis() + 30000;
-    long after = before;
-    while (after <= before && System.currentTimeMillis() < deadline) {
-      Thread.sleep(POLL_INTERVAL_MS);
-      after = pkeyScans(READ_CONTROL);
-    }
-    assertTrue("the read control's UPDATE (" + when + ") must be looked up through "
-               + READ_CONTROL + "_pkey: idx_scan stayed at " + before, after > before);
+    LOG.info("Waiting for the read control's UPDATE ({}) to be looked up", when);
+    TestUtils.waitFor(() -> pkeyScans(READ_CONTROL) > before, TIMEOUT_MS, POLL_INTERVAL_MS);
   }
 
   /** Waits until the subscription's origin reports a remote_lsn above lsn. */

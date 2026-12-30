@@ -24,6 +24,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBParameterizedTestRunner;
 import org.yb.client.TestUtils;
+import org.yb.util.BuildTypeUtil;
 
 /**
  * Secondary index maintenance in the apply worker.
@@ -40,6 +41,7 @@ import org.yb.client.TestUtils;
 public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTest {
   /** Per-tablet count of IntentsDB writes; one or more for each index touched. */
   private static final String INDEX_WRITES_METRIC = "intentsdb_rocksdb_write_self";
+  private static final int QUIET_MS = (int) BuildTypeUtil.adjustTimeout(3000);
 
   public TestPgSubscriptionSecondaryIndex(String replicaIdentity) {
     super(replicaIdentity);
@@ -90,6 +92,7 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
     assertLookup("a = 'baz'", "1");
     assertLookup("b = 100");
     assertLookup("b = 300", "1");
+    checkIndexes("idx_a", "idx_b", "t_email_key");
 
     // A YB publisher sends a key change as a DELETE and an INSERT.  See
     // testTriggerKeyChangeMovesRow for a key change in a single UPDATE.
@@ -98,6 +101,7 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
     assertLookup("a = 'baz'", "3");
     assertLookup("b = 300", "3");
     assertLookup("email = 'alice@example.com'", "3");
+    checkIndexes("idx_a", "idx_b", "t_email_key");
 
     execOnPublisher("DELETE FROM t WHERE id = 3");
     waitForRowCount("t", 1);
@@ -105,6 +109,7 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
     assertLookup("b = 300");
     assertLookup("email = 'alice@example.com'");
     assertLookup("a = 'bar'", "2");
+    checkIndexes("idx_a", "idx_b", "t_email_key");
   }
 
   private Map<String, Long> indexWrites(String... indexes) throws Exception {
@@ -116,8 +121,9 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
   }
 
   /**
-   * Index writes once they stop changing.  Applying a transaction's intents
-   * happens after its commit, so the counts can trail the row by a moment.
+   * Index writes once two readings QUIET_MS apart are the same.  Applying a
+   * transaction's intents happens after its commit, so the counts can trail the
+   * row by a moment.
    */
   private Map<String, Long> settledIndexWrites(String... indexes) throws Exception {
     Map<String, Long> last = new HashMap<>();
@@ -127,7 +133,7 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
       last.clear();
       last.putAll(now);
       return settled;
-    }, TIMEOUT_MS, 1000);
+    }, TIMEOUT_MS, QUIET_MS);
     return last;
   }
 
@@ -143,6 +149,7 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
    */
   @Test
   public void testUpdateWritesOnlyChangedIndexes() throws Exception {
+    runForOneReplicaIdentity();
     exec(pubConn, "CREATE TABLE t (id INT PRIMARY KEY, n INT, s TEXT, other INT)");
     exec(pubConn, "ALTER TABLE t REPLICA IDENTITY FULL");
     exec(subConn, "CREATE TABLE t (id INT PRIMARY KEY, n INT, s TEXT, other INT)");
@@ -194,6 +201,7 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
     assertEquals(Arrays.asList(row("1")),
                  fetchRows(subConn, "SELECT id FROM t WHERE s = 'abd'"));
     assertEquals(0, fetchRows(subConn, "SELECT id FROM t WHERE s = 'abc'").size());
+    checkIndexes("sub_idx_n", "sub_idx_s");
   }
 
   /**
@@ -222,6 +230,7 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
     exec(subConn, "SET enable_seqscan = off");
     assertEquals(Arrays.asList(row("k1")),
                  fetchRows(subConn, "SELECT k FROM t WHERE n = 10"));
+    checkIndexes("sub_idx_kn");
   }
 
   /**
@@ -233,6 +242,7 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
    */
   @Test
   public void testTriggerKeyChangeMovesRow() throws Exception {
+    runForOneReplicaIdentity();
     exec(pubConn, "CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
     exec(pubConn, "ALTER TABLE t REPLICA IDENTITY DEFAULT");
     exec(subConn, "CREATE TABLE t (id INT PRIMARY KEY, val TEXT, extra INT DEFAULT 7)");
@@ -257,5 +267,6 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
     assertEquals(Arrays.asList(row("101")),
                  fetchRows(subConn, "SELECT id FROM t WHERE val = 'b'"));
     assertEquals(0, fetchRows(subConn, "SELECT id FROM t WHERE val = 'a'").size());
+    checkIndexes("t_val");
   }
 }

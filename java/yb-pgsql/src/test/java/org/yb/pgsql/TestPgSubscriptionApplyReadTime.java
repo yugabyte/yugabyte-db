@@ -78,7 +78,7 @@ public class TestPgSubscriptionApplyReadTime extends BasePgSubscriptionApplyTest
     // Reads k = 1 on the first tablet, then takes v = 5 in the index.
     execOnPublisher("UPDATE t SET v = 5 WHERE k = 1");
 
-    List<String> applyErrors = collectPgLogLines("processing remote data for replication origin");
+    List<String> applyErrors = watchLogsFor("processing remote data for replication origin");
     setApplySleep(APPLY_SLEEP_MS);
     try {
       exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " ENABLE");

@@ -112,8 +112,8 @@ public class TestPgSubscriptionCommitTimestamp extends BasePgSubscriptionApplyTe
                   + "PARTITION BY LIST (a)");
     exec(subConn, "CREATE TABLE pt_1 PARTITION OF pt DEFAULT");
 
-    List<String> conflicts = collectPgLogLines("conflict=");
-    List<String> sentinel = collectPgLogLines("commit-timestamp test sentinel");
+    List<String> conflicts = watchLogsFor("conflict=.*");
+    List<String> sentinel = watchLogsFor("commit-timestamp test sentinel");
     createPubSub("t", "pt");
 
     execOnPublisher("INSERT INTO t VALUES (1, " + text + "), (2, " + text + ")");

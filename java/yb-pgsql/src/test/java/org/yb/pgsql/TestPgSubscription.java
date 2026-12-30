@@ -12,15 +12,16 @@
 //
 package org.yb.pgsql;
 
-import static org.yb.AssertionWrappers.assertTrue;
-
 import java.sql.Connection;
 import java.sql.Statement;
 import java.util.Arrays;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.yb.YBParameterizedTestRunner;
+import org.yb.client.TestUtils;
 
 /**
  * End-to-end tests for YugabyteDB logical replication (pg_subscription).
@@ -30,14 +31,16 @@ import org.yb.YBParameterizedTestRunner;
  *   - YBCExecuteUpdate (with an empty ModifyTable plan, yb_repl_mt_plan)
  *   - YBCExecuteDelete
  *
- * Index maintenance lives in {@link TestPgSubscriptionSecondaryIndex} and the
- * cases that turn on the shape of the target relation in
+ * Index maintenance lives in {@link TestPgSubscriptionSecondaryIndex}, and
+ * conflicts, privileges, triggers and origin progress in
  * {@link TestPgSubscriptionApplyChecks}; every test method here recreates the
  * mini-cluster, so one class holding all of them would exceed the per-class
  * fork timeout.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscription extends BasePgSubscriptionApplyTest {
+  private static final Logger LOG = LoggerFactory.getLogger(TestPgSubscription.class);
+
   public TestPgSubscription(String replicaIdentity) {
     super(replicaIdentity);
   }
@@ -145,6 +148,7 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
    */
   @Test
   public void testFullIdentityLookupBySecondaryIndexWithNull() throws Exception {
+    runForOneReplicaIdentity();
     createReplicatedTable("t", "FULL", stmt -> {
       stmt.execute("CREATE TABLE t (a INT, b TEXT)");
       stmt.execute("CREATE INDEX t_a ON t (a)");
@@ -183,15 +187,9 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
    */
   private long waitForIndexScansAbove(String index, long before, String change)
       throws Exception {
-    long deadline = System.currentTimeMillis() + 30000;
-    long after = indexScans(index);
-    while (after <= before && System.currentTimeMillis() < deadline) {
-      Thread.sleep(POLL_INTERVAL_MS);
-      after = indexScans(index);
-    }
-    assertTrue("the apply worker must look up the row of " + change + " through "
-               + index + ": idx_scan stayed at " + before, after > before);
-    return after;
+    LOG.info("Waiting for the apply worker to look up the row of {} through {}", change, index);
+    TestUtils.waitFor(() -> indexScans(index) > before, TIMEOUT_MS, POLL_INTERVAL_MS);
+    return indexScans(index);
   }
 
   @Test

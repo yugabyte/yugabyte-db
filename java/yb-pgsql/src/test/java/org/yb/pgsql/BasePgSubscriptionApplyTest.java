@@ -12,6 +12,7 @@
 //
 package org.yb.pgsql;
 
+import static org.junit.Assume.assumeTrue;
 import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertTrue;
 import java.sql.Connection;
@@ -19,7 +20,6 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -29,9 +29,6 @@ import org.junit.runners.Parameterized;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yb.client.TestUtils;
-import org.yb.minicluster.LogErrorListener;
-import org.yb.minicluster.MiniYBDaemon;
-import org.yb.util.BuildTypeUtil;
 
 /**
  * Harness shared by the tests that exercise the apply worker's DML path: a
@@ -50,7 +47,8 @@ import org.yb.util.BuildTypeUtil;
 public abstract class BasePgSubscriptionApplyTest extends BasePgSubscriptionLifecycleTest {
   private static final Logger LOG = LoggerFactory.getLogger(BasePgSubscriptionApplyTest.class);
 
-  protected static final long TIMEOUT_MS = BuildTypeUtil.adjustTimeout(120000);
+  /** For TestUtils.waitFor, which adjusts it to the build type. */
+  protected static final long TIMEOUT_MS = 120000;
 
   protected Connection pubConn;
   protected Connection subConn;
@@ -120,6 +118,11 @@ public abstract class BasePgSubscriptionApplyTest extends BasePgSubscriptionLife
     }
     pubConn.close();
     subConn.close();
+  }
+
+  /** Skips the second run of a test that doesn't use the replica identity parameter. */
+  protected void runForOneReplicaIdentity() {
+    assumeTrue(replicaIdentity.equals("DEFAULT"));
   }
 
   // ---------------------------------------------------------------------------
@@ -232,34 +235,7 @@ public abstract class BasePgSubscriptionApplyTest extends BasePgSubscriptionLife
                       TIMEOUT_MS, POLL_INTERVAL_MS);
   }
 
-  /**
-   * Collect apply worker log lines containing 'needle'.
-   *
-   * The apply worker logs to the tserver's stderr, which the harness is already
-   * tailing, so attach to that rather than locating the log file.  Registered
-   * per test because the cluster is recreated for each one.
-   */
-  protected List<String> collectPgLogLines(String needle) throws Exception {
-    List<String> matched = Collections.synchronizedList(new ArrayList<>());
-
-    for (MiniYBDaemon tserver : miniCluster.getTabletServers().values()) {
-      tserver.getLogPrinter().addErrorListener(new LogErrorListener() {
-        @Override
-        public void handleLine(String line) {
-          if (line.contains(needle))
-            matched.add(line);
-        }
-
-        @Override
-        public void reportErrorsAtEnd() {
-          // Nothing: the lines are the result, not a failure.
-        }
-      });
-    }
-    return matched;
-  }
-
-  /** Waits until a line collected by collectPgLogLines shows up. */
+  /** Waits until watchLogsFor has collected something. */
   protected void waitForLogLine(List<String> collected, String what) throws Exception {
     TestUtils.waitFor(() -> !collected.isEmpty(),
                       TIMEOUT_MS, POLL_INTERVAL_MS);
@@ -281,6 +257,16 @@ public abstract class BasePgSubscriptionApplyTest extends BasePgSubscriptionLife
     String count = scalar(subConn, "SELECT apply_error_count FROM pg_stat_subscription_stats "
                                    + "WHERE subname = '" + SUB_NAME + "'");
     return count == null ? 0 : Long.parseLong(count);
+  }
+
+  /**
+   * Checks each index of the subscriber against its table.  A query through an index doesn't
+   * show an entry that is left over from an old row.
+   */
+  protected void checkIndexes(String... indexes) throws Exception {
+    for (String index : indexes) {
+      exec(subConn, "SELECT yb_index_check('" + index + "'::regclass::oid)");
+    }
   }
 
   /** Fetches all rows from a query as lists of strings. */

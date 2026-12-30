@@ -27,8 +27,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import org.junit.After;
 import org.junit.Before;
@@ -38,8 +36,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yb.YBTestRunner;
 import org.yb.client.TestUtils;
-import org.yb.minicluster.LogErrorListener;
-import org.yb.minicluster.MiniYBDaemon;
 import org.yb.util.BuildTypeUtil;
 
 /**
@@ -82,14 +78,16 @@ public class TestPgSubscriptionLifecycleMultiNode
   // Five subscriptions must launch, take their locks, and connect; launches
   // are paced by wal_retrieve_retry_interval and probe cycles.
   private static final long SLOT_PRESSURE_TIMEOUT_MS = 240000;
-  // A failed worker is restarted only after wal_retrieve_retry_interval,
-  // which testSkipLsnClearReachesOtherNodes sets to a minute.
-  private static final long SKIP_TIMEOUT_MS = 180000;
+  // testSkipLsnClearReachesOtherNodes: the time from a worker's start until the
+  // launcher may start the next one, if it fails.  The test must run SKIP
+  // within it, and then waits for the rest of it.
+  private static final long SKIP_RESTART_INTERVAL_MS = BuildTypeUtil.adjustTimeout(90000);
+  private static final long SKIP_TIMEOUT_MS = 240000;
   // The apply worker reports a failed transaction's finish LSN only in its
   // error CONTEXT.
-  private static final Pattern FINISH_LSN = Pattern.compile(
+  private static final String FINISH_LSN =
       "for replication target relation \"public\\.t\" in transaction \\d+, "
-      + "finished at ([0-9A-Fa-f]+/[0-9A-Fa-f]+)");
+      + "finished at ([0-9A-Fa-f]+/[0-9A-Fa-f]+)";
 
   private Connection pubConn;
   private Connection subConn;
@@ -899,11 +897,11 @@ public class TestPgSubscriptionLifecycleMultiNode
    */
   @Test
   public void testSkipLsnClearReachesOtherNodes() throws Exception {
-    // A failed worker restarts a minute later, on its own node: the other
-    // launchers probe once, find the subscription owned, and leave it.
+    // The failed worker restarts on its own node: the other launchers probe
+    // once, find the subscription owned, and leave it.
     restartWithPgConf("yb_subscription_takeover_probe_interval_ms=3600000",
-                      "wal_retrieve_retry_interval=60s");
-    List<String> finished = collectFinishLsnLines();
+                      "wal_retrieve_retry_interval=" + SKIP_RESTART_INTERVAL_MS + "ms");
+    List<String> finishLsns = watchLogsFor(FINISH_LSN);
     createSingleTableSubscription(false /* copyData */);
     TestUtils.waitFor(() -> nodesStreamingForSubscription() == 1,
                       CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
@@ -929,9 +927,8 @@ public class TestPgSubscriptionLifecycleMultiNode
     }
     pubConn.commit();
     pubConn.setAutoCommit(true);
-    TestUtils.waitFor(() -> finishLsn(finished) != null, CROSS_NODE_TIMEOUT_MS,
-                      POLL_INTERVAL_MS);
-    String lsn = finishLsn(finished);
+    TestUtils.waitFor(() -> !finishLsns.isEmpty(), CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    String lsn = finishLsns.get(0);
     LOG.info("Skipping {} from node {}; the worker runs on node {}", lsn, other,
              owner);
 
@@ -973,39 +970,6 @@ public class TestPgSubscriptionLifecycleMultiNode
              "SELECT string_agg(id || '=' || val, ' ' ORDER BY id) FROM t")) {
       return rs.next() ? rs.getString(1) : null;
     }
-  }
-
-  /** Collects the apply worker's finish-LSN CONTEXT lines from every node. */
-  private List<String> collectFinishLsnLines() {
-    List<String> lines = Collections.synchronizedList(new ArrayList<>());
-    for (MiniYBDaemon tserver : miniCluster.getTabletServers().values()) {
-      tserver.getLogPrinter().addErrorListener(new LogErrorListener() {
-        @Override
-        public void handleLine(String line) {
-          if (FINISH_LSN.matcher(line).find()) {
-            lines.add(line);
-          }
-        }
-
-        @Override
-        public void reportErrorsAtEnd() {
-        }
-      });
-    }
-    return lines;
-  }
-
-  /** The finish LSN in the first collected line, or null. */
-  private static String finishLsn(List<String> lines) {
-    synchronized (lines) {
-      for (String line : lines) {
-        Matcher m = FINISH_LSN.matcher(line);
-        if (m.find()) {
-          return m.group(1);
-        }
-      }
-    }
-    return null;
   }
 
   /** subskiplsn of SUB_NAME as conn reads it from pg_subscription. */

@@ -55,7 +55,7 @@ public class TestPgSubscriptionYbOutputChange
     }
     exec(pubConn, "CREATE PUBLICATION " + PUB_NAME + " FOR TABLE " + String.join(", ", tables));
     scalar(pubConn, "SELECT slot_name FROM pg_create_logical_replication_slot('"
-                    + SLOT + "', 'yboutput')");
+                    + SLOT + "', 'yboutput', yb_lsn_type => 'HYBRID_TIME')");
     assertEquals("the slot must be using the yboutput plugin", "yboutput",
                  scalar(pubConn, "SELECT plugin FROM pg_replication_slots "
                                  + "WHERE slot_name = '" + SLOT + "'"));

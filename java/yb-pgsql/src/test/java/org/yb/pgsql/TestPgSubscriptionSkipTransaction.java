@@ -13,11 +13,8 @@
 package org.yb.pgsql;
 
 import static org.yb.AssertionWrappers.assertEquals;
-import static org.yb.AssertionWrappers.assertNotNull;
 
 import java.util.List;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -54,23 +51,9 @@ public class TestPgSubscriptionSkipTransaction
    * worker's error CONTEXT, so the test has to read the server log - the same
    * thing an operator does before choosing an LSN to skip.
    */
-  private static final Pattern FINISH_LSN = Pattern.compile(
+  private static final String FINISH_LSN =
       "for replication target relation \"public\\." + TABLE
-      + "\" in transaction \\d+, finished at ([0-9A-Fa-f]+/[0-9A-Fa-f]+)");
-
-  /** The finish LSN in the most recent of the collected CONTEXT lines, or null. */
-  private static String finishLsn(List<String> lines) {
-    String lsn = null;
-    synchronized (lines) {
-      for (String line : lines) {
-        Matcher m = FINISH_LSN.matcher(line);
-        if (m.find()) {
-          lsn = m.group(1);
-        }
-      }
-    }
-    return lsn;
-  }
+      + "\" in transaction \\d+, finished at ([0-9A-Fa-f]+/[0-9A-Fa-f]+)";
 
   private String subscriptionColumn(String column) throws Exception {
     return scalar(subConn, "SELECT " + column + "::text FROM pg_subscription "
@@ -100,7 +83,7 @@ public class TestPgSubscriptionSkipTransaction
     // the initial copy.
     exec(subConn, "INSERT INTO " + TABLE + " VALUES (1, 'local')");
 
-    List<String> contexts = collectPgLogLines("finished at");
+    List<String> finishLsns = watchLogsFor(FINISH_LSN);
 
     exec(pubConn, "BEGIN");
     exec(pubConn, "INSERT INTO " + TABLE + " VALUES (1, 'from-pub')");
@@ -111,14 +94,12 @@ public class TestPgSubscriptionSkipTransaction
     // disabled: any apply error disables it, so an unrelated one would pass
     // that check.
     LOG.info("Waiting for the apply worker to report the failed transaction");
-    TestUtils.waitFor(() -> finishLsn(contexts) != null, TIMEOUT_MS, POLL_INTERVAL_MS);
+    TestUtils.waitFor(() -> !finishLsns.isEmpty(), TIMEOUT_MS, POLL_INTERVAL_MS);
     waitForSubscriptionColumn("subenabled", "false");
 
     // Take the most recent one: the worker may have retried before
     // disable_on_error took effect.
-    String lsn = finishLsn(contexts);
-    assertNotNull("apply worker did not report a finish LSN for the failed "
-                  + "transaction", lsn);
+    String lsn = finishLsns.get(finishLsns.size() - 1);
     LOG.info("Skipping transaction that finished at {}", lsn);
 
     exec(subConn,

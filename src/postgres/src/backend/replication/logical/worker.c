@@ -4444,11 +4444,10 @@ send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 
 	/*
 	 * YB: With a YugabyteDB publisher, report only what has committed here.
-	 * On a HYBRID_TIME slot, every record of a transaction carries the LSN of
-	 * its commit, so reporting the received position mid-transaction would
-	 * confirm the whole transaction.  If this worker then died, the publisher
-	 * would not resend it.  A SEQUENCE slot doesn't need this, but it does no
-	 * harm there.
+	 * Every record of a transaction carries the LSN of its commit, so
+	 * reporting the received position mid-transaction would confirm the whole
+	 * transaction.  If this worker then died, the publisher would not resend
+	 * it.
 	 *
 	 * TODO: Remove this once the publisher resends a transaction whose commit
 	 * LSN equals the confirmed position, as PG does.
