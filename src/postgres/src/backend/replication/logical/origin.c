@@ -684,8 +684,8 @@ CheckPointReplicationOrigin(void)
 	 * Origin IDs are reused, so another node could load the progress of a
 	 * dropped origin for a new one.
 	 *
-	 * This includes progress set with pg_replication_origin_advance(), so that
-	 * is lost on a restart too.
+	 * This includes progress set with pg_replication_origin_advance().  A
+	 * restart loses that too, unless WAL replay after a crash restores it.
 	 */
 	if (YBIsEnabledInPostgresEnvVar())
 		return;
@@ -823,18 +823,11 @@ StartupReplicationOrigin(void)
 #endif
 
 	/*
-	 * YB: there is nothing to load, see CheckPointReplicationOrigin().  Delete
-	 * the file if an older version wrote one, so that a rollback to that
-	 * version doesn't load old progress.
+	 * YB: don't load the progress, see CheckPointReplicationOrigin().  Leave a
+	 * file written by an older version in place, for a rollback to that version.
 	 */
 	if (YBIsEnabledInPostgresEnvVar())
-	{
-		if (unlink(path) < 0 && errno != ENOENT)
-			ereport(LOG,
-					(errcode_for_file_access(),
-					 errmsg("could not remove file \"%s\": %m", path)));
 		return;
-	}
 
 	if (max_active_replication_origins == 0)
 		return;

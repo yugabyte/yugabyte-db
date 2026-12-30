@@ -27,15 +27,27 @@ import org.yb.client.TestUtils;
 /**
  * Tests of apply behavior other than plain DML: conflicts, missing rows,
  * privileges, triggers and origin progress.
- *
- * Separate from TestPgSubscription because that class already runs close to the
- * per-class fork timeout.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
 
   public TestPgSubscriptionApplyChecks(String replicaIdentity) {
     super(replicaIdentity);
+  }
+
+  /** yb_disable_transactional_writes set for the database must not affect the worker. */
+  @Test
+  public void testDisableTransactionalWritesIsIgnored() throws Exception {
+    exec(subConn, "ALTER DATABASE " + SUB_DB + " SET yb_disable_transactional_writes = on");
+    createReplicatedTable("t", stmt -> {
+      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val INT)");
+    });
+    exec(pubConn, "INSERT INTO t VALUES (1, 1), (2, 2)");
+    exec(pubConn, "UPDATE t SET val = 10 WHERE id = 1");
+    exec(pubConn, "DELETE FROM t WHERE id = 2");
+    exec(pubConn, "INSERT INTO t VALUES (3, 3)");
+    waitForRows("SELECT id, val FROM t ORDER BY id",
+                Arrays.asList(row("1", "10"), row("3", "3")));
   }
 
   /**

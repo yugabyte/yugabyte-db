@@ -4444,10 +4444,11 @@ send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 
 	/*
 	 * YB: With a YugabyteDB publisher, report only what has committed here.
-	 * Every record of a transaction carries the LSN of its commit, so
-	 * reporting the received position mid-transaction would confirm the whole
-	 * transaction.  If this worker then died, the publisher would not resend
-	 * it.
+	 * On a HYBRID_TIME slot, every record of a transaction carries the LSN of
+	 * its commit, so reporting the received position mid-transaction would
+	 * confirm the whole transaction.  If this worker then died, the publisher
+	 * would not resend it.  A SEQUENCE slot doesn't need this, but it does no
+	 * harm there.
 	 *
 	 * TODO: Remove this once the publisher resends a transaction whose commit
 	 * LSN equals the confirmed position, as PG does.
@@ -5965,6 +5966,11 @@ InitializeLogRepWorker(void)
 	 * code (e.g. pg_index.indexprs).
 	 */
 	SetConfigOption("search_path", "", PGC_SUSET, PGC_S_OVERRIDE);
+
+	/* YB: a remote transaction must be applied as one transaction */
+	if (IsYugaByteEnabled())
+		SetConfigOption("yb_disable_transactional_writes", "off", PGC_SUSET,
+						PGC_S_OVERRIDE);
 
 	ApplyContext = AllocSetContextCreate(TopMemoryContext,
 										 "ApplyContext",

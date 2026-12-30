@@ -30,8 +30,8 @@ import org.yb.client.TestUtils;
  * Tests ALTER SUBSCRIPTION ... SKIP (lsn = ...) end to end.
  *
  * A replicated transaction fails on the subscriber, the test skips it with the
- * LSN from the server log, and then checks the data.  Other tests only check
- * that SKIP sets subskiplsn (regress/sql/subscription.sql).
+ * LSN from the server log, and then checks the data.  Covers disable_on_error
+ * and both replica identities.
  *
  * The skipped transaction has a second row without a conflict.  That row must
  * be missing too, which shows that the whole transaction was skipped, and not

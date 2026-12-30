@@ -2806,9 +2806,9 @@ CommitTransaction(void)
 		latestXid = RecordTransactionCommit();
 
 		/*
-		 * YB: RecordTransactionCommit() advances the origin only for a
-		 * transaction with an XID, and a DocDB transaction has none.  Advance
-		 * it here, after DocDB has committed.
+		 * YB: RecordTransactionCommit() returns before advancing the origin,
+		 * unless the transaction uses a temporary table.  Advance it here,
+		 * after DocDB has committed.  Advancing it twice does no harm.
 		 *
 		 * The progress is kept only in memory.  A worker resets it at start
 		 * (yb_reset_origin_progress) and continues from the slot's confirmed
