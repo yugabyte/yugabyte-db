@@ -81,7 +81,9 @@ NOBODY_UID=65534
 RESTART_PROCESSES=true
 # When true, we will ignore the pgrestore_path and use pg_restore found on the system
 USE_SYSTEM_PG=false
-K8S_BACKUP_DIR="/opt/yugabyte"
+# On Kubernetes the root filesystem may be read-only; only the mounted volumes are writable.
+K8S_SCRATCH_DIR="/opt/yugabyte/yugaware/data"
+K8S_BACKUP_DIR="${K8S_SCRATCH_DIR}/yb_platform_backup"
 
 set +e
 # Check whether the script is being run from a VM running replicated-based Yugabyte Platform.
@@ -129,6 +131,16 @@ INSIDE_K8S_POD=false
 if env | grep -q 'KUBERNETES_SERVICE_HOST' && [[ "$DOCKER_BASED" = false ]]; then
   INSIDE_K8S_POD=true
 fi
+
+# Directory for an invocation's staging files and the backup lock: the given data directory,
+# or the mounted volume inside a Kubernetes pod.
+scratch_dir_for() {
+  if [[ "$INSIDE_K8S_POD" = true ]] && [[ -d "${K8S_SCRATCH_DIR}" ]]; then
+    echo "${K8S_SCRATCH_DIR}"
+  else
+    echo "$1"
+  fi
+}
 
 run_sudo_cmd() {
   if sudo -n true 2>/dev/null; then
@@ -811,7 +823,7 @@ create_backup() {
   # fixed names directly in the data directory, so an HA backup and a yba-ctl upgrade backup
   # running at the same time overwrote each other's dumps and then deleted them from under each
   # other, leaving an archive with a truncated or missing dump and no error.
-  staging_dir="$(mktemp -d "${data_dir}/${BACKUP_STAGING_PREFIX}XXXXXX")"
+  staging_dir="$(mktemp -d "$(scratch_dir_for "${data_dir}")/${BACKUP_STAGING_PREFIX}XXXXXX")"
   # EXIT as well as RETURN: several of the steps below exit outright on bad input, and a leaked
   # staging directory would sit in the data directory holding a dump-sized file forever.
   trap 'run_sudo_cmd "rm -rf ${staging_dir}"' RETURN EXIT
@@ -1020,6 +1032,7 @@ restore_backup() {
 
     # Copy backup archive to container.
     echo "Copying backup to container"
+    kubectl -n "${k8s_namespace}" exec "${k8s_pod}" -c yugaware -- mkdir -p "${K8S_BACKUP_DIR}"
     kubectl -n "${k8s_namespace}" -c yugaware cp --request-timeout="${k8s_timeout}" \
       "${input_path}" "${k8s_pod}:${K8S_BACKUP_DIR}"
     echo "Done"
@@ -1061,6 +1074,12 @@ restore_backup() {
       /bin/bash -c "rm ${K8S_BACKUP_DIR}/backup*.tgz"
     return
   fi
+
+  # The archive's top-level files (dumps, markers, version metadata, Prometheus snapshot) are
+  # extracted here rather than into ${destination}, which may be read-only on Kubernetes.
+  restore_staging_dir="$(mktemp -d \
+    "$(scratch_dir_for "${destination}")/${BACKUP_STAGING_PREFIX}XXXXXX")"
+  trap 'run_sudo_cmd "rm -rf ${restore_staging_dir}"' RETURN EXIT
 
   if [ "$disable_version_check" != true ]; then
 
@@ -1106,9 +1125,9 @@ restore_backup() {
       ${VERSION_METADATA_BACKUP}"
       exit 1
     fi
-    tar -xzf ${input_path} -C ${destination} ${backup_metadata_path}
+    tar -xzf ${input_path} -C ${restore_staging_dir} ${backup_metadata_path}
     set +e
-    backup_metadata_path=$(find ${destination} -name ${VERSION_METADATA_BACKUP} | head -1)
+    backup_metadata_path=$(find ${restore_staging_dir} -name ${VERSION_METADATA_BACKUP} | head -1)
     set -e
     if [ ! -f ${backup_metadata_path} ] || [ -z ${backup_metadata_path} ]; then
       echo "could not find untarred ${VERSION_METADATA_BACKUP}"
@@ -1186,13 +1205,33 @@ restore_backup() {
       run_sudo_cmd "rm -f ${destination}/prometheus/targets/* ${destination}/prometheus/targets/*"
     fi
 
-    rm -f "${destination}/${PA_DUMP_FNAME}" "${destination}/${INCLUDE_PA_CONFIG_ONLY_MARKER_FNAME}"
-
-    $tar_cmd "${input_path}" --directory "${destination}" "${skip_old_files}"
+    untar_dir="${restore_staging_dir}"
+    staged_fnames=( "${PLATFORM_DUMP_FNAME}" "${VERSION_METADATA_BACKUP}" "${PA_DUMP_FNAME}" \
+                    "${INCLUDE_PA_CONFIG_ONLY_MARKER_FNAME}" "${FIPS_MARKER_FNAME}" \
+                    "${PROMETHEUS_SNAPSHOT_DIR}" )
+    staged_excludes=()
+    for staged in "${staged_fnames[@]}"; do
+      staged_excludes+=( --exclude="./${staged}" )
+    done
+    $tar_cmd "${input_path}" --directory "${destination}" --anchored "${staged_excludes[@]}" \
+      "${skip_old_files}"
+    staged_list="${restore_staging_dir}/.staged_members"
+    : > "${staged_list}"
+    while IFS= read -r member; do
+      for staged in "${staged_fnames[@]}"; do
+        if [[ "${member}" == "./${staged}" ]] || [[ "${member}" == "./${staged}/"* ]]; then
+          echo "${member}" >> "${staged_list}"
+          break
+        fi
+      done
+    done < <(tar -tzf "${input_path}")
+    if [[ -s "${staged_list}" ]]; then
+      $tar_cmd "${input_path}" --directory "${untar_dir}" --no-recursion -T "${staged_list}"
+    fi
   fi
 
   db_backup_path="${untar_dir}"/"${PLATFORM_DUMP_FNAME}"
-  trap 'delete_db_backup ${db_backup_path}' RETURN
+  trap 'delete_db_backup ${db_backup_path}; run_sudo_cmd "rm -rf ${restore_staging_dir}"' RETURN
   # When --skip_dump_check is set, bypass the COPY sanity check by passing an empty table name.
   # When --skip_dump_file_delete is set, stage the platform dump for deferred restore on restart.
   platform_dump_check_table="customer"
@@ -1349,7 +1388,7 @@ restore_backup() {
     fi
   fi
   # Create following directory if it wasn't created yet so restore will succeed.
-  if [[ "${yba_installer}" = false ]]; then
+  if [[ "${yba_installer}" = false ]] && [[ "$INSIDE_K8S_POD" = false ]]; then
     mkdir -p "${destination}/release"
   fi
 
@@ -1674,7 +1713,7 @@ case $command in
     if [[ "${pgpass_path}" != "" ]]; then
       export PGPASSFILE=${pgpass_path}
     fi
-    acquire_backup_lock "${data_dir}" "backup create"
+    acquire_backup_lock "$(scratch_dir_for "${data_dir}")" "backup create"
 
     create_backup "$output_path" "$data_dir" "$exclude_prometheus" "$exclude_releases" \
     "$db_username" "$db_host" "$db_port" "$verbose" "$prometheus_host" "$prometheus_port" \
@@ -1861,7 +1900,7 @@ case $command in
       export PGPASSFILE=${pgpass_path}
     fi
 
-    acquire_backup_lock "${data_dir}" "backup restore"
+    acquire_backup_lock "$(scratch_dir_for "${data_dir}")" "backup restore"
 
     restore_backup "$input_path" "$destination" "$db_host" "$db_port" "$db_username" "$verbose" \
     "$prometheus_host" "$prometheus_port" "$data_dir" "$k8s_namespace" "$k8s_pod" \
