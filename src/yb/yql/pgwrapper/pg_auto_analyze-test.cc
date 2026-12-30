@@ -2194,7 +2194,8 @@ class PgAnalyzeReadBufferLimitTest : public LibPqTestBase {
   void SetUp() override {
     LibPqTestBase::SetUp();
     // The LISTEN/NOTIFY bootstrap's relcache preload (~4.4MB) nearly fills the read buffer, so
-    // no YSQL connection may open until it is over. Ask the master first: it needs no connection.
+    // no YSQL connection may open until it is over. The bootstrap creates its table after the
+    // preload, so ask the master for the table first: that needs no connection.
     ASSERT_OK(WaitForListenNotifyTableOnMaster());
     ASSERT_OK(WaitForListenNotifyBootstrap());
   }
