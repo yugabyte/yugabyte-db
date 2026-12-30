@@ -11,8 +11,9 @@ interface UsePerfMonitoringLevelParams {
   universeUuid: string;
   universeName: string;
   paUuid: string;
-  // Called once the registration task ends, so the caller can reload the registration status.
-  onLevelApplied: () => void;
+  // Called with the submitted universe once its registration task ends, which can be after the
+  // modal and the page have gone: the caller must check it still shows that universe.
+  onLevelApplied: (universeUuid: string) => void;
 }
 
 /**
@@ -29,9 +30,9 @@ export const usePerfMonitoringLevel = ({
   const toast = useYBToast();
   const queryClient = useQueryClient();
 
-  const refresh = () => {
+  const refresh = (appliedUniverseUuid: string) => {
     queryClient.invalidateQueries(QUERY_KEY.fetchUniverseRegistrationDetails);
-    onLevelApplied();
+    onLevelApplied(appliedUniverseUuid);
   };
 
   const getSuccessMessage = (mode: EnableMode) =>
@@ -43,8 +44,9 @@ export const usePerfMonitoringLevel = ({
     (mode: EnableMode) => PerfAdvisorAPI.attachUniverseToPerfAdvisor(paUuid, universeUuid, mode),
     {
       onSuccess: (resp: { taskUUID?: string } | undefined, mode) => {
+        const appliedUniverseUuid = universeUuid;
         if (!resp?.taskUUID) {
-          refresh();
+          refresh(appliedUniverseUuid);
           return;
         }
         const toastId = toast.inProgress(t('toast.inProgress', { universeName }));
@@ -56,7 +58,7 @@ export const usePerfMonitoringLevel = ({
           } else {
             toast.error(t('toast.failed', { universeName }), toastId);
           }
-          refresh();
+          refresh(appliedUniverseUuid);
         });
       },
       onError: (error) => {

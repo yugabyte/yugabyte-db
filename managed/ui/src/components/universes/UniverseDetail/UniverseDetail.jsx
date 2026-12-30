@@ -231,6 +231,7 @@ class UniverseDetail extends Component {
   };
 
   componentWillUnmount() {
+    this.isUnmounted = true;
     this.unsubscribeOnboardingExperience?.();
     this.props.resetUniverseInfo();
     this.props.resetTablesList();
@@ -410,8 +411,15 @@ class UniverseDetail extends Component {
     }
   };
 
-  onPerfMonitoringLevelApplied = () => {
-    const universeUUID = this.props.universe.currentUniverse.data.universeUUID;
+  onPerfMonitoringLevelApplied = (universeUUID) => {
+    // The task can end after the user left this page or opened another universe; reloading then
+    // would write this universe into the shared currentUniverse and registration-status state.
+    if (
+      this.isUnmounted ||
+      this.props.universe?.currentUniverse?.data?.universeUUID !== universeUUID
+    ) {
+      return;
+    }
     this.props.getUniversePaRegistrationStatus(universeUUID);
     this.props.getUniverseInfo(universeUUID);
   };

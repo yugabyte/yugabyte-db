@@ -27,7 +27,7 @@ interface EnableMonitoringFeatureModalProps {
   universeName: string;
   paUuid: string;
   onClose: () => void;
-  onLevelApplied: () => void;
+  onLevelApplied: (universeUuid: string) => void;
 }
 
 /** Confirms turning on the Monitoring views behind an empty state. */
