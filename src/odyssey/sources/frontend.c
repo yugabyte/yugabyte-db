@@ -738,10 +738,51 @@ static inline bool od_eject_conn_with_timeout(od_client_t *client,
 	return false;
 }
 
+/* YB declarations */
+static bool yb_is_relay_paused(od_relay_t *relay);
+
+/*
+ * YB: Like Postgres, idle_session_timeout only applies to a client that is
+ * idle outside a transaction block. Unlike pool_client_idle_timeout, it also
+ * covers clients without a server attached, which is the usual idle state with
+ * transaction pooling.
+ */
+static bool yb_client_idle_session_timed_out(od_client_t *client)
+{
+	/* The currently attached server; a caller's pointer can be stale. */
+	od_server_t *server = client->server;
+
+	if (client->yb_idle_session_timeout_us == 0)
+		return false;
+
+	if (yb_is_relay_paused(&client->relay))
+		return false;
+
+	if (server != NULL &&
+	    (!server->is_allocated || server->is_transaction ||
+	     !od_server_synchronized(server)))
+		return false;
+
+	return client->time_last_active + client->yb_idle_session_timeout_us <
+	       machine_time_us();
+}
+
 static inline bool od_should_drop_connection(od_client_t *client,
 					     od_server_t *server)
 {
 	od_instance_t *instance = client->global->instance;
+
+	/* YB */
+	if (yb_client_idle_session_timed_out(client)) {
+		od_log(&instance->logger, "shutdown", client, client->server,
+		       "drop client connection on idle_session_timeout %" PRIu64
+		       " us",
+		       client->yb_idle_session_timeout_us);
+		od_frontend_fatal_forward(
+			client, KIWI_IDLE_SESSION_TIMEOUT,
+			"terminating connection due to idle-session timeout");
+		return true;
+	}
 
 	switch (client->rule->pool->pool) {
 	case OD_RULE_POOL_SESSION: {
@@ -1213,6 +1254,8 @@ static od_frontend_status_t od_frontend_remote_server(od_relay_t *relay,
 	case KIWI_BE_READY_FOR_QUERY: {
 		is_ready_for_query = 1;
 		od_backend_ready(server, data, size);
+		/* YB: The client is idle from the end of its command. */
+		client->time_last_active = machine_time_us();
 
 		if (is_deploy)
 			server->deploy_sync--;
@@ -2579,6 +2622,7 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 	od_instance_t *instance = client->global->instance;
 	/* YB */
 	uint64_t yb_last_poll_ms = 0;
+	client->time_last_active = machine_time_us();
 
 	for (;;) {
 		for (;;) {
@@ -3279,6 +3323,28 @@ void od_frontend(void *arg)
 				 client->yb_ycm_client_addr, client->yb_ycm_client_port);
 	}
 
+	/*
+	 * YB: The address and port the logical client connected to, for
+	 * inet_server_addr() and inet_server_port(), sent the same way as the
+	 * client's. The port always equals the ysql_conn_mgr_port flag, and so
+	 * does the address when pgsql_proxy_bind_address names a single one, so
+	 * Postgres could read both from the tserver. But a wildcard or
+	 * multi-address bind accepts on several addresses, and only this socket
+	 * knows which one the client used. Take both from it, the source of
+	 * truth, rather than keep a second path for the port.
+	 */
+	char server_ip[64];
+	od_getsockname(client->io.io, server_ip, sizeof(server_ip), 1, 0);
+	if (server_ip[0] != '\0' && server_ip[0] != '<') {
+		snprintf(client->yb_ycm_server_addr,
+			 sizeof(client->yb_ycm_server_addr), "%s", server_ip);
+		od_getsockname(client->io.io, client->yb_ycm_server_port,
+			       sizeof(client->yb_ycm_server_port), 0, 1);
+		od_debug(&instance->logger, "startup", client, NULL,
+				 "client " YB_YCM_SERVER_ADDR " = %s, " YB_YCM_SERVER_PORT " = %s",
+				 client->yb_ycm_server_addr, client->yb_ycm_server_port);
+	}
+
 	/* client authentication */
 	if (rc == OK_RESPONSE)
 		rc = od_auth_frontend(client);
@@ -3811,7 +3877,8 @@ cleanup:
 	if (server->error_connect)
 	{
 		client->server = server;
-		yb_od_frontend_error_fwd(client);
+		if (yb_od_frontend_error_fwd(client) == 0)
+			client->yb_startup_rejected = true;
 		client->server = NULL;
 	}
 
@@ -3825,8 +3892,10 @@ cleanup:
 	od_client_free_extended(control_conn_client);
 
 	if (rc == NOT_OK_RESPONSE) {
-		od_frontend_fatal(client, KIWI_CONNECTION_FAILURE,
-				"failed to connect to remote server");
+		/* Skip the generic error if the client already got the actual one. */
+		if (!client->yb_startup_rejected)
+			od_frontend_fatal(client, KIWI_CONNECTION_FAILURE,
+					  "failed to connect to remote server");
 		return NOT_OK_RESPONSE;
 	}
 

@@ -581,9 +581,13 @@ void PgVectorIndexBootstrapTest::TestLaggingReplicaBackfill(
 
   num_pre_split_tablets_ = 1;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
+  // Reject mode holds back only a follower, so the lagging replica must not get the leadership.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
 
   auto conn = ASSERT_RESULT(MakeTable());
   ASSERT_OK(InsertBatch(conn, 1, kNumRows));
+  // The tablet has a leader now. Also keep a failure-detected election from moving it.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_election_when_fail_detected) = true;
   ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
   ASSERT_OK(WaitAllReplicasAppliedLeaderCommitted(cluster_.get(), 30s * kTimeMultiplier));
 

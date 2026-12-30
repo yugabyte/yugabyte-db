@@ -3,9 +3,7 @@
 ```
 migrations/bootstrap.sql                     once per universe, by YBA, as a superuser
 migrations/000001_create_drain_lock.up.sql   lock table
-migrations/000001_create_drain_lock.down.sql
 migrations/000002_grant_drain_guard.up.sql   access for the drain_guard role
-migrations/000002_grant_drain_guard.down.sql
 ```
 
 ## Order
@@ -146,5 +144,6 @@ to acquire it, so it holds the lease once the database is back.
 
 - Each migration file holds a single statement, so a failure never leaves a file half applied.
 - `SPLIT INTO 1 TABLETS` is YugabyteDB syntax. The table only ever holds one row per universe.
-- `down` for 000001 drops the lock table. Only run it when drain-guard is disabled for the
-  universe, since without the table every eviction is denied.
+- Migrations are forward-only, so each one must keep working with the previous drain-guard
+  release, which runs against it after a YBA rollback. To remove drain-guard from a universe,
+  drop the `yb_drain_guard` database and the `drain_guard` role.

@@ -7,10 +7,7 @@ import static org.junit.Assert.assertEquals;
 import static play.test.Helpers.contentAsString;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.common.ModelFactory;
-import com.yugabyte.yw.common.ReleaseManager;
-import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.DrConfigCreateForm;
@@ -18,13 +15,10 @@ import com.yugabyte.yw.forms.TableInfoForm;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.XClusterConfigCreateFormData;
 import com.yugabyte.yw.forms.XClusterConfigRestartFormData;
-import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.ScopedRuntimeConfig;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
-import com.yugabyte.yw.models.YugawareProperty;
 import com.yugabyte.yw.models.configs.CustomerConfig;
-import com.yugabyte.yw.models.helpers.provider.LocalCloudInfo;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -64,17 +58,10 @@ public abstract class DRDbScopedLocalTestBase extends DRLocalTestBase {
         "false",
         true);
 
-    downloadAndSetUpYBSoftware(
-        os, arch, String.format(DB_SCOPED_STABLE_VERSION_URL, os, arch), DB_SCOPED_STABLE_VERSION);
+    addDBRelease(DB_SCOPED_STABLE_VERSION, DB_SCOPED_STABLE_VERSION_URL);
     ybVersion = DB_SCOPED_STABLE_VERSION;
     ybBinPath = deriveYBBinPath(ybVersion);
     log.debug("YB version {} bin path new {}", ybVersion, ybBinPath);
-    ObjectNode releases =
-        (ObjectNode) YugawareProperty.get(ReleaseManager.CONFIG_TYPE.name()).getValue();
-    releases.set(
-        DB_SCOPED_STABLE_VERSION,
-        getMetadataJson(DB_SCOPED_STABLE_VERSION, false).get(DB_SCOPED_STABLE_VERSION));
-    YugawareProperty.addConfigProperty(ReleaseManager.CONFIG_TYPE.name(), releases, "release");
   }
 
   public Universe createDRUniverse(String DBVersion, String universeName, boolean disableTls)
@@ -89,19 +76,13 @@ public abstract class DRDbScopedLocalTestBase extends DRLocalTestBase {
       int numNodes,
       int replicationFactor)
       throws InterruptedException {
-    ybVersion = DBVersion;
-    ybBinPath = deriveYBBinPath(DBVersion);
+    // Set to use new db version for master/tserver.
+    useDBVersion(DBVersion);
     UniverseDefinitionTaskParams.UserIntent userIntent =
         getDefaultUserIntent(universeName, disableTls);
     userIntent.specificGFlags = SpecificGFlags.construct(dbScopedMasterGFlags, GFLAGS);
     userIntent.numNodes = numNodes;
     userIntent.replicationFactor = replicationFactor;
-
-    // Set to use new db version for master/tserver.
-    Provider provider = Util.getSingleProvider(userIntent);
-    LocalCloudInfo localCloudInfo = provider.getDetails().getCloudInfo().getLocal();
-    localCloudInfo.setYugabyteBinDir(ybBinPath);
-    provider.update();
 
     userIntent.ybcFlags = getYbcGFlags(userIntent);
     return createUniverseWithYbc(userIntent);

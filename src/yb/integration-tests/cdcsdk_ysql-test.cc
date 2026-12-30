@@ -13677,18 +13677,15 @@ TEST_F(CDCSDKYsqlTest, TestUPAMMovesRetentionBarriersOnDBDropAndMasterRestart) {
   auto stream_id2 = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
       "slot_2", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false, kNamespaceName2));
 
-  ASSERT_OK(DropDB(&test_cluster_));
-
-  auto master = test_cluster()->mini_master();
-  ASSERT_OK(master->Restart());
-  ASSERT_OK(test_cluster()->mini_tablet_server(0)->Restart());
-  SleepFor(MonoDelta::FromSeconds(5));
-
-  // Keep polling table2 using a thread to ensure that the stream_id2 doesn't expire.
-  std::atomic<bool> stop_get_changes_thread{false};
-  std::thread get_changes_thread([&stream_id2, &table2_tablets, &stop_get_changes_thread, this]() {
-    GetChangesResponsePB change_resp;
-    const CDCSDKCheckpointPB* explicit_checkpoint = &CDCSDKCheckpointPB::default_instance();
+  // Keep polling table2 using a thread to ensure that the stream_id2 doesn't expire. Polling starts
+  // before the DB drop, which can outlast cdc_intent_retention_ms in TSAN builds, and pauses only
+  // while the master and tserver restart. On resume, GetChanges retries until the tablet leader is
+  // ready.
+  GetChangesResponsePB change_resp;
+  const CDCSDKCheckpointPB* explicit_checkpoint = &CDCSDKCheckpointPB::default_instance();
+  TestThreadHolder thread_holder;
+  auto& stop_get_changes_thread = thread_holder.stop_flag();
+  auto poll_table2 = [&]() {
     while (!stop_get_changes_thread.load()) {
       change_resp = ASSERT_RESULT(GetChangesFromCDCWithExplictCheckpoint(
           stream_id2, table2_tablets, explicit_checkpoint, explicit_checkpoint));
@@ -13696,7 +13693,17 @@ TEST_F(CDCSDKYsqlTest, TestUPAMMovesRetentionBarriersOnDBDropAndMasterRestart) {
       explicit_checkpoint = &change_resp.cdc_sdk_checkpoint();
       SleepFor(MonoDelta::FromSeconds(1));
     }
-  });
+  };
+  thread_holder.AddThread(poll_table2);
+  ASSERT_OK(DropDB(&test_cluster_));
+  thread_holder.Stop();
+
+  auto master = test_cluster()->mini_master();
+  ASSERT_OK(master->Restart());
+  ASSERT_OK(test_cluster()->mini_tablet_server(0)->Restart());
+
+  stop_get_changes_thread = false;
+  thread_holder.AddThread(poll_table2);
 
   // Checking that the stream is still present.
   auto& cm = master->catalog_manager_impl();
@@ -13721,8 +13728,7 @@ TEST_F(CDCSDKYsqlTest, TestUPAMMovesRetentionBarriersOnDBDropAndMasterRestart) {
       MonoDelta::FromSeconds(30), "Timed out waiting for stream ID 1 to be deleted"));
 
   SleepFor(MonoDelta::FromMilliseconds(FLAGS_cdc_intent_retention_ms));
-  stop_get_changes_thread.store(true);
-  get_changes_thread.join();
+  thread_holder.Stop();
 
   // Since table2 was continuously getting polled, UPAM, in the meantime, should have kept moving
   // forward the cdc_sdk_min_checkpoint_op_id_expiration time for tablets of table2. So, tablet

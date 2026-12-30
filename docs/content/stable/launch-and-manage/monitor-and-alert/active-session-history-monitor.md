@@ -56,7 +56,7 @@ This view provides a list of wait events and their metadata. The columns of the 
 | wait_event_class | text | Class of the wait event, such as TabletWait, RocksDB, and so on.  |
 | wait_event | text | Name of the wait event. |
 | wait_event_type | text | Type of the wait event such as CPU, WaitOnCondition, RPCWait, Disk IO, and so on. |
-| wait_event_aux | text | Additional information for the wait event, when available. For TServer events tied to a tablet, the first 15 characters of the tablet ID; for YCQL read/write events with table context, the first 15 characters of the table ID; for YSQL `WaitingOnTServer` events, the RPC name. Null for most other events. |
+| wait_event_aux | text | Additional information for the wait event, when available. For TServer events tied to a tablet, the first 15 characters of the tablet ID; for YCQL read/write events with table context, the first 15 characters of the table ID; for YSQL `WaitingOnTServer` events, the RPC name; for YSQL read and write events, the OID of the relation the request is sent to. Null for most other events. |
 | wait_event_code | bigint | Code of the wait event. |
 | top_level_node_id | UUID | 16-byte TServer UUID of the YSQL/YCQL node where the query is being executed. |
 | query_id | bigint | Query ID as seen on the `/statements` endpoint. This can be used to join with [pg_stat_statements](../../../launch-and-manage/monitor-and-alert/query-tuning/pg-stat-statements/)/[ycql_stat_statements](../../../launch-and-manage/monitor-and-alert/query-tuning/ycql-stat-statements/). See [Constant query identifiers](#constant-query-identifiers). |
@@ -79,7 +79,7 @@ This view displays the class, type, name, and description of each wait event. Th
 | wait_event | text | Name of the wait event. |
 | wait_event_code | bigint | Code of the wait event. |
 | wait_event_description | text | Description of the wait event. |
-| wait_event_aux_description | text | Information about what type of auxiliary data the wait event contains. For example, if the wait event contains a tablet ID (first 15 characters), table ID (first 15 characters), or RPC name. |
+| wait_event_aux_description | text | Information about what type of auxiliary data the wait event contains. For example, if the wait event contains a tablet ID (first 15 characters), table ID (first 15 characters), RPC name, or relation OID. |
 
 
 ## Constant query identifiers
@@ -115,7 +115,7 @@ SELECT * FROM pg_catalog.yb_servers() WHERE uuid = <top_level_node_id>;
 
 ## Wait events
 
-The following describes the wait events available in the [active session history](#yb-active-session-history), along with their type and, where applicable, the auxiliary information (`wait_event_aux`) provided with that type. The events are categorized by wait event class. In the **Aux** column, **Tablet ID** and **Table ID** refer to the first 15 characters of the respective ID.
+The following describes the wait events available in the [active session history](#yb-active-session-history), along with their type and, where applicable, the auxiliary information (`wait_event_aux`) provided with that type. The events are categorized by wait event class. In the **Aux** column, **Tablet ID** and **Table ID** refer to the first 15 characters of the respective ID, and **Relation OID** refers to the OID of the relation the request is sent to. A YSQL read or write whose request covers more than one relation, such as the catalog prefetching done when a connection starts or a flush of buffered writes to a table and its indexes, has no relation OID.
 
 ### YSQL
 
@@ -125,18 +125,20 @@ These are the wait events introduced by YugabyteDB. Some of the following [wait 
 
 | Wait Event | Type | <div style="width:100px">Aux</div> | Description |
 | :--------- | :--- |:--- | :---------- |
-| TableRead | RPCWait |  | A YSQL backend is waiting for a table read from DocDB. |
-| CatalogRead | RPCWait |   | A YSQL backend is waiting for a catalog read from master. |
-| IndexRead | RPCWait |   | A YSQL backend is waiting for a secondary index read from DocDB.  |
-| StorageFlush  | RPCWait |  | A YSQL backend is waiting for a table/index read/write from DocDB. |
-| TableWrite  | RPCWait |  | A YSQL backend is waiting for a table write from DocDB. |
-| CatalogWrite  | RPCWait |  | A YSQL backend is waiting for a catalog write from master. |
-| IndexWrite | RPCWait |   | A YSQL backend is waiting for a secondary index write from DocDB.  |
+| TableRead | RPCWait | Relation OID | A YSQL backend is waiting for a table read from DocDB. |
+| CatalogRead | RPCWait | Relation OID | A YSQL backend is waiting for a catalog read from master. |
+| IndexRead | RPCWait | Relation OID | A YSQL backend is waiting for a secondary index read from DocDB.  |
+| StorageFlush  | RPCWait | Relation OID | A YSQL backend is waiting for a table/index read/write from DocDB. |
+| TableWrite  | RPCWait | Relation OID | A YSQL backend is waiting for a table write from DocDB. |
+| CatalogWrite  | RPCWait | Relation OID | A YSQL backend is waiting for a catalog write from master. |
+| IndexWrite | RPCWait | Relation OID | A YSQL backend is waiting for a secondary index write from DocDB.  |
 | WaitingOnTServer | RPCWait | RPC name | A YSQL backend is waiting on TServer for an RPC. The RPC name is present on the wait event aux column.|
 | TransactionCommit | RPCWait | | A YSQL backend is committing a transaction. |
 | TransactionTerminate | RPCWait | | A YSQL backend is terminating/rolling back a transaction. |
 | TransactionRollbackToSavepoint | RPCWait | | A YSQL backend is rolling back to a savepoint. |
 | TransactionCancel | RPCWait | | A YSQL backend is canceling a transaction. |
+
+For read and write events, `wait_event_aux` holds the relation OID as text. To get the relation name, cast it with `wait_event_aux::oid::regclass` while connected to the database that the sample's `ysql_dbid` column identifies, because an OID names a relation only in its own database. A secondary index read on a [colocated](../../../additional-features/colocation/) table is sent to the base table, so its sample reports the OID of the base table instead of the index. For an example, see [Find the catalog tables behind catalog reads](../../../explore/observability/active-session-history/#find-the-catalog-tables-behind-catalog-reads).
 
 #### YSQLQuery class
 
