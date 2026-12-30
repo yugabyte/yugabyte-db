@@ -571,8 +571,10 @@ public class OperatorUtils {
       log.info("Removing finalizer for resource:{}", resource.getMetadata().getName());
       ObjectMeta objectMeta = resource.getMetadata();
       List<String> finalizers = objectMeta.getFinalizers();
-      if (CollectionUtils.isNotEmpty(finalizers)) {
-        finalizers.remove(YB_FINALIZER);
+      // Patch only when ours was there. The patch is a diff against the server's current object,
+      // so with nothing of ours to remove it could only undo what others changed since this copy
+      // was read, such as the garbage collector removing its orphan finalizer.
+      if (CollectionUtils.isNotEmpty(finalizers) && finalizers.remove(YB_FINALIZER)) {
         client
             .inNamespace(objectMeta.getNamespace())
             .withName(objectMeta.getName())
@@ -1711,30 +1713,35 @@ public class OperatorUtils {
         if (currentParam.getPresetValues().getDefaultValue() != currentParam.getCurrentValue())
           return true;
       } else {
-        Long value = (long) currentParam.getCurrentValue();
+        Long specValue;
         switch (key) {
           case GFlagsUtil.YBC_MAX_CONCURRENT_DOWNLOADS:
-            if (value != specParams.getMaxConcurrentDownloads()) return true;
+            specValue = specParams.getMaxConcurrentDownloads();
             break;
           case GFlagsUtil.YBC_MAX_CONCURRENT_UPLOADS:
-            if (value != specParams.getMaxConcurrentUploads()) return true;
+            specValue = specParams.getMaxConcurrentUploads();
             break;
           case GFlagsUtil.YBC_PER_DOWNLOAD_OBJECTS:
-            if (value != specParams.getPerDownloadNumObjects()) return true;
+            specValue = specParams.getPerDownloadNumObjects();
             break;
           case GFlagsUtil.YBC_PER_UPLOAD_OBJECTS:
-            if (value != specParams.getPerUploadNumObjects()) return true;
+            specValue = specParams.getPerUploadNumObjects();
             break;
           case GFlagsUtil.YBC_DISK_READ_BYTES_PER_SECOND:
-            if (value != specParams.getDiskReadBytesPerSec()) return true;
+            specValue = specParams.getDiskReadBytesPerSec();
             break;
           case GFlagsUtil.YBC_DISK_WRITE_BYTES_PER_SECOND:
-            if (value != specParams.getDiskWriteBytesPerSec()) return true;
+            specValue = specParams.getDiskWriteBytesPerSec();
             break;
           default:
             // This should only happen if a new throttle parameter is introduced and not added here.
             throw new RuntimeException("Unknown throttle parameter: " + key);
         }
+        // YBUniverseReconciler.updateThrottleParams applies the preset default for any parameter
+        // the spec leaves unset, so that is the value to compare against.
+        long desiredValue =
+            specValue != null ? specValue : currentParam.getPresetValues().getDefaultValue();
+        if (currentParam.getCurrentValue() != desiredValue) return true;
       }
     }
     return false;

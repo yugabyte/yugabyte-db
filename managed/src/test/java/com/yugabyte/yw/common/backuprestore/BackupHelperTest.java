@@ -154,6 +154,7 @@ public class BackupHelperTest extends FakeDBApplication {
                 mockValidateReplicationInfo,
                 mockNodeUniverseManager,
                 mockYbcBackupUtil,
+                mockGCPUtil,
                 mockSoftwareUpgradeHelper,
                 mockHostCloudDetector,
                 mockNodeCloudDetector,
@@ -165,7 +166,7 @@ public class BackupHelperTest extends FakeDBApplication {
     doReturn(false)
         .when(spyBackupHelper)
         .hostHasAwsCredentials(any(CustomerConfigStorageS3Data.class));
-    doReturn(false).when(spyBackupHelper).hostHasGcpCredentials();
+    when(mockGCPUtil.hostHasGcpCredentials()).thenReturn(false);
   }
 
   private TableInfo getTableInfoYCQL(UUID tableUUID, String tableName, String keyspace) {
@@ -1957,7 +1958,7 @@ public class BackupHelperTest extends FakeDBApplication {
   @Test
   public void testGcsSnapshotIsNotStampedWithoutFederation() {
     hostCloud(CloudType.aws);
-    doReturn(true).when(spyBackupHelper).hostHasGcpCredentials();
+    when(mockGCPUtil.hostHasGcpCredentials()).thenReturn(true);
     CustomerConfigStorageGCSData gcsData = new CustomerConfigStorageGCSData();
     gcsData.useGcpIam = true;
     gcsData.useCrossCloudFederation = false;
@@ -2195,7 +2196,7 @@ public class BackupHelperTest extends FakeDBApplication {
     assertFalse(withKey.useCrossCloudFederation);
     assertNull(withKey.crossCloudFederationAudience);
 
-    doReturn(true).when(spyBackupHelper).hostHasGcpCredentials();
+    when(mockGCPUtil.hostHasGcpCredentials()).thenReturn(true);
     CustomerConfigStorageGCSData withHostCredentials = gcpIamGcs();
     assertTrue(
         spyBackupHelper.applyYbaFederatedIdentity(
@@ -2359,7 +2360,7 @@ public class BackupHelperTest extends FakeDBApplication {
         spyBackupHelper.applyYbaFederatedIdentity(withoutKey, testCustomer.getUuid(), null));
     assertNull(withoutKey.crossCloudFederationAudience);
 
-    doReturn(true).when(spyBackupHelper).hostHasGcpCredentials();
+    when(mockGCPUtil.hostHasGcpCredentials()).thenReturn(true);
     assertTrue(spyBackupHelper.applyYbaFederatedIdentity(gcsData, testCustomer.getUuid(), null));
     assertNull(gcsData.crossCloudFederationAudience);
   }
@@ -2528,6 +2529,7 @@ public class BackupHelperTest extends FakeDBApplication {
             mockValidateReplicationInfo,
             mockNodeUniverseManager,
             mockYbcBackupUtil,
+            mockGCPUtil,
             mockSoftwareUpgradeHelper,
             mockHostCloudDetector,
             mockNodeCloudDetector,
@@ -2618,7 +2620,7 @@ public class BackupHelperTest extends FakeDBApplication {
   public void testYbaIdentityKeepsTheHostsGcpCredentialsOverTheProvidersEntry() {
     hostCloud(CloudType.aws);
     federatedAwsProvider(CrossCloudFederationTarget.of(CloudType.gcp, GCS_AUDIENCE, null));
-    doReturn(true).when(spyBackupHelper).hostHasGcpCredentials();
+    when(mockGCPUtil.hostHasGcpCredentials()).thenReturn(true);
     CustomerConfigStorageGCSData gcsData = federatedGcs();
 
     assertTrue(spyBackupHelper.applyYbaFederatedIdentity(gcsData, testCustomer.getUuid(), null));

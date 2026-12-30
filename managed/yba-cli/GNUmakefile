@@ -42,7 +42,8 @@ echo:
 yba: test ${BIN_DIR}/${OS_ARCH}/${BIN_NAME}
 ${BIN_DIR}/${OS_ARCH}/${BIN_NAME}: ${GO_SOURCE_FILES}
 	@mkdir -p ${BIN_DIR}/${OS_ARCH}
-	CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} GOFIPS140=${GOFIPS140} go build -a -o $@ -tags ${BUILD_TAGS} -ldflags=" \
+	CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} GOFIPS140=${GOFIPS140} go build -a -o $@ \
+	-tags "${BUILD_TAGS}" -ldflags=" \
 	-X 'github.com/yugabyte/yugabyte-db/managed/yba-cli/pkg/components/yba.Version=${VERSION}' \
 	-X 'github.com/yugabyte/yugabyte-db/managed/yba-cli/pkg/components/yba.BuildID=${BUILD_ID}' \
 	-X 'main.Version=${VERSION}'"

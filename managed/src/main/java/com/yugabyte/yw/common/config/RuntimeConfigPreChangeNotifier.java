@@ -14,6 +14,7 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.config.impl.DbAuditLoggingEnabledValidator;
+import com.yugabyte.yw.common.config.impl.EnablePaOnlineModeValidator;
 import com.yugabyte.yw.common.config.impl.EnableRollbackSupportKeyValidator;
 import com.yugabyte.yw.common.config.impl.HcvTokenRenewPercentValidator;
 import com.yugabyte.yw.common.config.impl.MetricCollectionLevelValidator;
@@ -56,7 +57,8 @@ public class RuntimeConfigPreChangeNotifier {
       DbAuditLoggingEnabledValidator dbAuditLoggingEnabledValidator,
       QueryLoggingEnabledValidator queryLoggingEnabledValidator,
       MetricsExportEnabledValidator metricsExportEnabledValidator,
-      HcvTokenRenewPercentValidator hcvTokenRenewPercentValidator) {
+      HcvTokenRenewPercentValidator hcvTokenRenewPercentValidator,
+      EnablePaOnlineModeValidator enablePaOnlineModeValidator) {
     addListener(ssh2EnabledKeyValidator);
     addListener(metricCollectionLevelValidator);
     addListener(useNewRbacAuthzValidator);
@@ -66,6 +68,7 @@ public class RuntimeConfigPreChangeNotifier {
     addListener(queryLoggingEnabledValidator);
     addListener(metricsExportEnabledValidator);
     addListener(hcvTokenRenewPercentValidator);
+    addListener(enablePaOnlineModeValidator);
   }
 
   public void notifyListenersDeleteConfig(UUID scopeUUID, String path) {

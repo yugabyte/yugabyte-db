@@ -225,6 +225,9 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // committed_op_index of the cached committed config. Thread safe and lock free.
   int64_t GetCachedCommittedConfigOpIndex() const;
 
+  // Lock-free read of this peer's role with the current term.
+  std::pair<PeerRole, int64_t> GetRoleAndTerm() const;
+
   RaftConfigPB CommittedConfig() const override;
   RaftConfigPB CommittedConfigUnlocked() const;
 
@@ -316,6 +319,10 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   void TEST_PauseUpdateConsensus(bool paused) {
     TEST_pause_update_consensus_.store(paused, std::memory_order_release);
+  }
+
+  bool TEST_CanPeerBecomeLeader(const std::string& peer_uuid) const {
+    return queue_->CanPeerBecomeLeader(peer_uuid);
   }
 
   Result<XClusterReadOpsResult> ReadReplicatedMessagesForXCluster(

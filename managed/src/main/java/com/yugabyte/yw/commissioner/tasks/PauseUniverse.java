@@ -45,9 +45,10 @@ public class PauseUniverse extends UniverseTaskBase {
   @Override
   public void validateParams(boolean isFirstTry) {
     super.validateParams(isFirstTry);
+    Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
+    // Also on retry, so retrying an old failed pause does not stop the DB again.
+    checkCloudSupportsPause(universe);
     if (isFirstTry) {
-      // Verify the task params.
-      Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
       if (UniverseDefinitionTaskParams.hasEphemeralStorage(universe.getUniverseDetails())) {
         throw new PlatformServiceException(
             BAD_REQUEST, "Cannot pause universe with ephemeral storage");
@@ -73,6 +74,10 @@ public class PauseUniverse extends UniverseTaskBase {
       checkNodeInstancesExistForPause(universe);
     }
     super.createPrecheckTasks(universe);
+    // A retry only finishes stopping processes, which needs no key.
+    if (isFirstTry()) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
   }
 
   @Override

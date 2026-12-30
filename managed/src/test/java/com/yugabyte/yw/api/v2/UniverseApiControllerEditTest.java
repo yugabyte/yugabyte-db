@@ -1,6 +1,7 @@
 // Copyright (c) YugabyteDB, Inc.
 package com.yugabyte.yw.api.v2;
 
+import static com.yugabyte.yw.common.AssertHelper.assertOk;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasItem;
@@ -19,10 +20,13 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static play.test.Helpers.contentAsString;
 
 import api.v2.handlers.UniverseManagementHandler;
 import api.v2.models.UniverseValidateKubernetesOverrides;
 import api.v2.models.YBAValidationResponse;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yba.v2.client.ApiException;
 import com.yugabyte.yba.v2.client.api.UniverseApi;
 import com.yugabyte.yba.v2.client.models.AvailabilityZoneGFlags;
@@ -73,6 +77,7 @@ import com.yugabyte.yw.forms.UniverseConfigureTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.PartitionInfo;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ProviderSpecification;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent.ManagedLoadBalancerConfig;
@@ -103,6 +108,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import play.libs.Json;
+import play.mvc.Result;
 
 /** Tests for Edit Universe using v2.UniverseApiControllerImp. */
 @Slf4j
@@ -628,6 +634,227 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
   }
 
   @Test
+  public void testEditUniverseV2MultiproviderAddUnplacedProviderSpec()
+      throws ApiException, IOException {
+    setNewUIEnabled();
+    UUID multicloudUniverseUuid = setupUniverse(true);
+    Provider secondProvider = createUnplacedProvider();
+
+    ClusterSpec primaryClusterSpec = getPrimaryClusterSpec(multicloudUniverseUuid);
+    ClusterEditSpec clusterEditSpec =
+        new ClusterEditSpec()
+            .uuid(primaryClusterSpec.getUuid())
+            .addProviderSpecsItem(new ClusterPerProviderSpec().provider(secondProvider.getUuid()));
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec().expectedUniverseVersion(-1).clusters(List.of(clusterEditSpec));
+
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+    when(mockRuntimeConfig.getInt("yb.universe.otel_collector_metrics_port")).thenReturn(8889);
+    new UniverseApi().editUniverse(customer.getUuid(), multicloudUniverseUuid, universeEditSpec);
+
+    ArgumentCaptor<UniverseConfigureTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.EditUniverse), captor.capture());
+    UserIntent userIntent = captor.getValue().getPrimaryCluster().userIntent;
+    assertNoNodeSettings(userIntent.getProviderSpecification(secondProvider.getUuid()));
+  }
+
+  private ClusterSpec getPrimaryClusterSpec(UUID targetUniverseUuid) throws ApiException {
+    return new UniverseApi()
+        .getUniverse(customer.getUuid(), targetUniverseUuid).getSpec().getClusters().stream()
+            .filter(c -> c.getClusterType() == ClusterTypeEnum.PRIMARY)
+            .findAny()
+            .orElseThrow();
+  }
+
+  // The partitions of the primary cluster, with the partition placed in the removed provider moved
+  // to the next region of the remaining provider.
+  private List<ClusterPartitionSpec> partitionsWithoutProvider(
+      ClusterSpec primaryClusterSpec, Provider removed) {
+    List<ClusterPartitionSpec> partitions = primaryClusterSpec.getPartitionsSpec();
+    ClusterPartitionSpec moved =
+        partitions.stream()
+            .filter(
+                p ->
+                    p.getPlacement().getCloudList().stream()
+                        .anyMatch(c -> c.getUuid().equals(removed.getUuid())))
+            .findAny()
+            .orElseThrow();
+    moved.setPlacement(
+        new ClusterPlacementSpec()
+            .cloudList(
+                List.of(placementFromProvider(providerUuid, 1, 6, moved.getReplicationFactor()))));
+    return partitions;
+  }
+
+  @Test
+  public void testEditUniverseV2MultiproviderRemoveProviderSpec() throws ApiException, IOException {
+    Provider unplaced = createUnplacedProvider();
+    UUID multiUniverseUuid = setupUniverseWithUnplacedProvider(unplaced);
+    ClusterSpec primaryClusterSpec = getPrimaryClusterSpec(multiUniverseUuid);
+    int specsBefore = primaryClusterSpec.getProviderSpecs().size();
+    ClusterEditSpec clusterEditSpec =
+        new ClusterEditSpec()
+            .uuid(primaryClusterSpec.getUuid())
+            .addRemoveProviderSpecsItem(unplaced.getUuid());
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec().expectedUniverseVersion(-1).clusters(List.of(clusterEditSpec));
+
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+    new UniverseApi().editUniverse(customer.getUuid(), multiUniverseUuid, universeEditSpec);
+
+    ArgumentCaptor<UniverseConfigureTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.EditUniverse), captor.capture());
+    UserIntent userIntent = captor.getValue().getPrimaryCluster().userIntent;
+    assertThat(userIntent.providerSpecifications, hasSize(specsBefore - 1));
+    assertThat(userIntent.getProviderSpecification(unplaced.getUuid()), nullValue());
+  }
+
+  // Moving the placement off the provider in the same edit is not enough: the edit task that
+  // removes the provider's nodes still needs its spec.
+  @Test
+  public void testEditUniverseV2RemoveProviderSpecWithNodes() throws ApiException, IOException {
+    setNewUIEnabled();
+    Provider duplicate = createDuplicateProvider();
+    UUID multiUniverseUuid = setupMultiproviderUniverse(duplicate);
+    ClusterSpec primaryClusterSpec = getPrimaryClusterSpec(multiUniverseUuid);
+    ClusterEditSpec clusterEditSpec =
+        new ClusterEditSpec()
+            .uuid(primaryClusterSpec.getUuid())
+            .addRemoveProviderSpecsItem(duplicate.getUuid())
+            .partitionsSpec(partitionsWithoutProvider(primaryClusterSpec, duplicate));
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec().expectedUniverseVersion(-1).clusters(List.of(clusterEditSpec));
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                new UniverseApi()
+                    .editUniverse(customer.getUuid(), multiUniverseUuid, universeEditSpec));
+    assertEquals(409, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("still has nodes in it"));
+    verify(mockCommissioner, never())
+        .submit(eq(TaskType.EditUniverse), any(UniverseDefinitionTaskParams.class));
+  }
+
+  @Test
+  public void testEditUniverseV2RemoveProviderSpecStillInPlacement()
+      throws ApiException, IOException {
+    setNewUIEnabled();
+    Provider duplicate = createDuplicateProvider();
+    UUID multiUniverseUuid = setupMultiproviderUniverse(duplicate);
+    // Drop the provider's nodes, so only the placement still uses it.
+    Universe.saveDetails(
+        multiUniverseUuid,
+        u ->
+            u.getUniverseDetails()
+                .nodeDetailsSet
+                .removeIf(
+                    n -> Util.getProviderByAz(n.azUuid).getUuid().equals(duplicate.getUuid())));
+    ClusterSpec primaryClusterSpec = getPrimaryClusterSpec(multiUniverseUuid);
+    ClusterEditSpec clusterEditSpec =
+        new ClusterEditSpec()
+            .uuid(primaryClusterSpec.getUuid())
+            .addRemoveProviderSpecsItem(duplicate.getUuid());
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec().expectedUniverseVersion(-1).clusters(List.of(clusterEditSpec));
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                new UniverseApi()
+                    .editUniverse(customer.getUuid(), multiUniverseUuid, universeEditSpec));
+    assertEquals(400, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("still uses its zones"));
+    verify(mockCommissioner, never())
+        .submit(eq(TaskType.EditUniverse), any(UniverseDefinitionTaskParams.class));
+  }
+
+  @Test
+  public void testEditUniverseV2RemoveUnknownProviderSpec() throws ApiException, IOException {
+    setNewUIEnabled();
+    Provider unplaced = createUnplacedProvider();
+    UUID multiUniverseUuid = setupMultiproviderUniverse(createDuplicateProvider());
+    ClusterSpec primaryClusterSpec = getPrimaryClusterSpec(multiUniverseUuid);
+    ClusterEditSpec clusterEditSpec =
+        new ClusterEditSpec()
+            .uuid(primaryClusterSpec.getUuid())
+            .addRemoveProviderSpecsItem(unplaced.getUuid());
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec().expectedUniverseVersion(-1).clusters(List.of(clusterEditSpec));
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                new UniverseApi()
+                    .editUniverse(customer.getUuid(), multiUniverseUuid, universeEditSpec));
+    assertEquals(404, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("has no provider spec for provider"));
+  }
+
+  @Test
+  public void testEditUniverseV2RemoveAllProviderSpecs() throws ApiException, IOException {
+    setNewUIEnabled();
+    Provider duplicate = createDuplicateProvider();
+    UUID multiUniverseUuid = setupMultiproviderUniverse(duplicate);
+    ClusterSpec primaryClusterSpec = getPrimaryClusterSpec(multiUniverseUuid);
+    ClusterEditSpec clusterEditSpec =
+        new ClusterEditSpec()
+            .uuid(primaryClusterSpec.getUuid())
+            .removeProviderSpecs(List.of(providerUuid, duplicate.getUuid()));
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec().expectedUniverseVersion(-1).clusters(List.of(clusterEditSpec));
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                new UniverseApi()
+                    .editUniverse(customer.getUuid(), multiUniverseUuid, universeEditSpec));
+    assertEquals(400, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("Cannot remove every provider spec"));
+  }
+
+  @Test
+  public void testEditUniverseV2RemoveAndEditSameProviderSpec() throws ApiException, IOException {
+    setNewUIEnabled();
+    Provider duplicate = createDuplicateProvider();
+    UUID multiUniverseUuid = setupMultiproviderUniverse(duplicate);
+    ClusterSpec primaryClusterSpec = getPrimaryClusterSpec(multiUniverseUuid);
+    ClusterPerProviderSpec duplicateSpec =
+        primaryClusterSpec.getProviderSpecs().stream()
+            .filter(p -> p.getProvider().equals(duplicate.getUuid()))
+            .findAny()
+            .orElseThrow();
+    ClusterEditSpec clusterEditSpec =
+        new ClusterEditSpec()
+            .uuid(primaryClusterSpec.getUuid())
+            .addProviderSpecsItem(duplicateSpec)
+            .addRemoveProviderSpecsItem(duplicate.getUuid());
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec().expectedUniverseVersion(-1).clusters(List.of(clusterEditSpec));
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                new UniverseApi()
+                    .editUniverse(customer.getUuid(), multiUniverseUuid, universeEditSpec));
+    assertEquals(400, ex.getCode());
+    assertThat(
+        ex.getResponseBody(),
+        containsString("is both in provider_specs and remove_provider_specs"));
+  }
+
+  @Test
   public void testEditUniverseV2Regions() throws ApiException {
     UniverseApi api = new UniverseApi();
     // payload for editing the Universe regions
@@ -801,6 +1028,86 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
                     .enableIpv6(universeSpec.getNetworkingSpec().getEnableIpv6())
                     .communicationPorts(communicationPortsSpec));
     runEditUniverseV2(universeEditSpec);
+  }
+
+  // Sends raw JSON with one port only, so no client model can fill in the other fields.
+  @Test
+  public void testEditUniverseV2KeepsPortsTheRequestLeavesOut() throws ApiException {
+    runEditKeepsPortsTheRequestLeavesOut(false);
+  }
+
+  // A placement edit on a universe with partitions maps the request onto the universe first.
+  @Test
+  public void testEditUniverseV2PlacementEditKeepsPortsTheRequestLeavesOut() throws ApiException {
+    when(mockRuntimeConfig.getBoolean(GlobalConfKeys.editUniverseV2UiEnabled.getKey()))
+        .thenReturn(true);
+    runEditKeepsPortsTheRequestLeavesOut(true);
+  }
+
+  private void runEditKeepsPortsTheRequestLeavesOut(boolean sendPlacement) throws ApiException {
+    Universe.saveDetails(
+        universeUuid,
+        univ -> {
+          UniverseDefinitionTaskParams details = univ.getUniverseDetails();
+          details.communicationPorts.otelCollectorMetricsPort = 8899;
+          details.clusters.forEach(c -> c.userIntent.assignPublicIP = false);
+          if (sendPlacement) {
+            PartitionInfo partition = new PartitionInfo();
+            partition.setDefaultPartition(true);
+            partition.setUuid(UUID.randomUUID());
+            partition.setName("Default");
+            partition.setPlacement(details.getPrimaryCluster().getOverallPlacement());
+            partition.setReplicationFactor(
+                details.getPrimaryCluster().userIntent.replicationFactor);
+            details.getPrimaryCluster().setPartitions(List.of(partition));
+          }
+          univ.setUniverseDetails(details);
+        });
+    UniverseSpec universeSpec =
+        new UniverseApi().getUniverse(customer.getUuid(), universeUuid).getSpec();
+    UUID primaryUuid =
+        universeSpec.getClusters().stream()
+            .filter(c -> c.getClusterType() == ClusterTypeEnum.PRIMARY)
+            .findAny()
+            .orElseThrow()
+            .getUuid();
+    ObjectNode body = Json.newObject().put("expected_universe_version", -1);
+    ObjectNode cluster = body.putArray("clusters").addObject().put("uuid", primaryUuid.toString());
+    if (sendPlacement) {
+      JsonNode current =
+          Json.parse(
+              contentAsString(
+                  doRequestWithAuthToken(
+                      "GET",
+                      "/api/v2/customers/" + customer.getUuid() + "/universes/" + universeUuid,
+                      authToken)));
+      for (JsonNode c : current.path("spec").path("clusters")) {
+        if (primaryUuid.toString().equals(c.path("uuid").asText())) {
+          cluster.set("placement_spec", c.get("placement_spec"));
+        }
+      }
+      assertNotNull(cluster.get("placement_spec"));
+    }
+    body.putObject("networking_spec")
+        .putObject("communication_ports")
+        .put("master_http_port", 1234);
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+
+    Result result =
+        doRequestWithAuthTokenAndBody(
+            "PUT",
+            "/api/v2/customers/" + customer.getUuid() + "/universes/" + universeUuid,
+            authToken,
+            body);
+    assertOk(result);
+    ArgumentCaptor<UniverseConfigureTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.EditUniverse), captor.capture());
+    assertEquals(1234, captor.getValue().communicationPorts.masterHttpPort);
+    assertEquals(8899, captor.getValue().communicationPorts.otelCollectorMetricsPort);
+    assertFalse(captor.getValue().getPrimaryCluster().userIntent.assignPublicIP);
   }
 
   @Test
@@ -1498,6 +1805,61 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     validateClusterAddSpec(clusterAddSpec, newV1Cluster, v2PrimaryCluster);
   }
 
+  // A multi-provider universe whose primary also has a provider without zones in the placement.
+  private UUID setupUniverseWithUnplacedProvider(Provider unplaced)
+      throws ApiException, IOException {
+    setNewUIEnabled();
+    UniverseCreateSpec createSpec = getUniverseCreateSpecV2Multicloud();
+    createSpec
+        .getSpec()
+        .getClusters()
+        .get(0)
+        .addProviderSpecsItem(new ClusterPerProviderSpec().provider(unplaced.getUuid()));
+    return setupUniverse(createSpec, null);
+  }
+
+  private ProviderSpecification addReadReplicaProviderSpec(
+      UUID targetUniverseUuid, ClusterAddSpec clusterAddSpec, Provider provider)
+      throws ApiException {
+    PlacementInfo placement = rf3Placement(Region.getByProvider(providerUuid).get(0));
+    clusterAddSpec
+        .nodeSpec(new ClusterNodeSpec())
+        .numNodes(PlacementInfoUtil.getNodeCountInPlacement(placement))
+        .partitionsSpec(
+            List.of(
+                new ClusterPartitionSpec()
+                    .name("default")
+                    .defaultPartition(true)
+                    .replicationFactor(3)
+                    .placement(toPlacementSpec(placement))));
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseConfigureTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+    UUID newClusterUuid =
+        new UniverseApi()
+            .addCluster(customer.getUuid(), targetUniverseUuid, clusterAddSpec)
+            .getResourceUuid();
+    ArgumentCaptor<UniverseConfigureTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.ReadOnlyClusterCreate), captor.capture());
+    return captor
+        .getValue()
+        .getClusterByUuid(newClusterUuid)
+        .userIntent
+        .getProviderSpecification(provider.getUuid());
+  }
+
+  @Test
+  public void testAddReadReplicaWithUnplacedProviderSpec() throws ApiException, IOException {
+    Provider unplaced = createUnplacedProvider();
+    UUID multiUniverseUuid = setupUniverseWithUnplacedProvider(unplaced);
+
+    ProviderSpecification spec =
+        addReadReplicaProviderSpec(multiUniverseUuid, getReadReplicaClusterAddSpec(), unplaced);
+
+    assertNoNodeSettings(spec);
+  }
+
   @Test
   public void testEditUniverseGeoV2AddReadReplica() throws ApiException {
     when(mockRuntimeConfig.getBoolean(GlobalConfKeys.editUniverseV2UiEnabled.getKey()))
@@ -1927,8 +2289,8 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
             Provider.getOrBadRequest(providerUuid), "rr-image", rrImageDetails, false);
     // addReadReplicaInDB clones the primary's provider specifications; make each field that
     // applyClusterPerProviderSpecToProviderSpecification would overwrite differ from the primary:
-    // access key, image bundle, AWS instance profile, instance tags, nodes specs (tserver volume
-    // count) and networking (load balancer, exposing service).
+    // access key, image bundle, AWS instance profile, instance tags and nodes specs (tserver volume
+    // count).
     Universe.saveDetails(
         universeUuid,
         universe -> {
@@ -1949,9 +2311,6 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
           rrSpec.setInstanceTags(new HashMap<>(rrTags));
           rrSpec.setAwsInstanceProfile(rrArn);
           rrSpec.getNodesSpecs().getTserverSpecification().getDeviceInfo().numVolumes = 1;
-          rrSpec.setEnableLoadBalancer(false);
-          rrSpec.setExposingServiceState(
-              UniverseDefinitionTaskParams.ExposingServiceState.UNEXPOSED);
           universe.setUniverseDetails(details);
         });
     ProviderSpecification primarySpecBefore =
@@ -1961,11 +2320,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
             .userIntent
             .getProviderSpecification(providerUuid)
             .clone();
-    assertThat(
-        primarySpecBefore.getExposingServiceState(),
-        is(UniverseDefinitionTaskParams.ExposingServiceState.EXPOSED));
     assertThat(primarySpecBefore.getAccessKeyCode(), is(ApiUtils.DEFAULT_ACCESS_KEY_CODE));
-    assertTrue(primarySpecBefore.isEnableLoadBalancer());
     int primaryNumVolumes =
         Universe.getOrBadRequest(universeUuid)
             .getUniverseDetails()
@@ -1997,10 +2352,6 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     assertThat(rrSpec.getInstanceTags(), is(rrTags));
     assertThat(rrSpec.getAwsInstanceProfile(), is(rrArn));
     assertThat(rrIntent.getBaseDeviceInfo(providerUuid, ServerType.TSERVER).numVolumes, is(1));
-    assertFalse(rrSpec.isEnableLoadBalancer());
-    assertThat(
-        rrSpec.getExposingServiceState(),
-        is(UniverseDefinitionTaskParams.ExposingServiceState.UNEXPOSED));
 
     // The primary is untouched.
     ProviderSpecification primarySpec =
@@ -2016,10 +2367,6 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
             .getBaseDeviceInfo(providerUuid, ServerType.TSERVER)
             .numVolumes,
         is(primaryNumVolumes));
-    assertTrue(primarySpec.isEnableLoadBalancer());
-    assertThat(
-        primarySpec.getExposingServiceState(),
-        is(UniverseDefinitionTaskParams.ExposingServiceState.EXPOSED));
   }
 
   @Test

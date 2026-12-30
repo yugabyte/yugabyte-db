@@ -74,7 +74,7 @@ When registering YugabyteDB Anywhere as a client application with your IdP, you 
 
     `https://<YBA_IP_Address>/api/v1/callback/OidcClient`
 
-    Note that Path is only available in v2024.2.9.1 and later.
+    Note that Path is only available in v2024.2.9.1, and v2024.2.12.0 and later.
 
 Only one format is supported at a time. To change the URI format, set the **OIDC Callback Mode** Global Runtime Configuration option (config key `yb.security.oidc_callback_mode`). Refer to [Manage runtime configuration settings](../manage-runtime-config/). You must be a Super Admin to set global runtime configuration flags.
 

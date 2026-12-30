@@ -654,21 +654,19 @@
       "paUniverseStatus": {
         "enableTitle": "Enable Performance Monitoring",
         "disableTitle": "Disable Performance Monitoring",
+        "editTitle": "Edit Performance Monitoring",
         "enablePaUniverseFailure": "Failed to enable Performance Monitoring for the universe",
         "disablePaUniverseFailure": "Failed to disable Performance Monitoring for the universe",
         "subText": "Are you sure you want to {{action}} Performance Monitoring for the universe <strong>{{universeName}}</strong>?",
-        "enableAdvancedObservability": "Enable Advanced Observability",
-        "enableAdvancedObservabilitySubText": "Enable Advanced Observability for universe <strong>{{universeName}}</strong>? This adds Cluster Load and Advanced Metrics to the Monitoring tab.",
-        "enableAdvancedObservabilityFailure": "Failed to enable Advanced Observability for the universe",
-        "disableAdvancedObservabilityTitle": "Disable Advanced Observability",
-        "disableAdvancedObservabilitySubText": "Disable Advanced Observability for universe <strong>{{universeName}}</strong>? Cluster Load and Advanced Metrics are removed from the Monitoring tab. Databases stays available.",
-        "disableAdvancedObservabilityFailure": "Failed to disable Advanced Observability for the universe",
+        "editSubText": "Choose how Performance Monitoring collects universe <strong>{{universeName}}</strong>. Changing the mode re-registers the universe.",
         "modeLabel": "Collection mode",
         "modeBasic": "Basic - shows Databases in the Monitoring tab and exports performance data with Support Bundle",
-        "modeAdvanced": "Advanced observability - adds Cluster Load and Advanced Metrics to the Monitoring tab",
-        "modeOnline": "Online - collect here and send everything to an external Perf Advisor",
+        "modeAdvanced": "Advanced observability - adds Cluster Load to the Monitoring tab",
+        "modeOnline": "Connected - collect here and send everything to an external Perf Advisor",
         "onlineDestinationLabel": "Destination",
-        "onlinePrerequisite": "The universe must already be registered on the destination Perf Advisor before online mode can be enabled.",
+        "destinationAeon": "{{name}} (YugabyteDB Aeon integration)",
+        "destinationEndpoint": "{{name}} (Perf Advisor endpoint)",
+        "onlinePrerequisite": "The universe must already be registered on the destination Perf Advisor before connected mode can be enabled.",
         "advancedObservabilityLicenseNotice": "<strong>Advanced Observability is a licensed feature.</strong> Please confirm your organization has an Advanced Observability license. If not, contact your Yugabyte account team."
       },
       "crossCloudFederation": {
@@ -936,7 +934,7 @@
           "ybAdminCommands": "yb-admin Commands"
         },
         "sensitiveTooltip": {
-          "coreFiles": "Process core dumps are memory dumps and cannot be redacted. They may contain application data, credentials, or other sensitive information that was present in memory when the dump was created.\n\nUse customize bundle if you want to exclude core dumps.",
+          "coreFiles": "Process core dumps are memory dumps and cannot be redacted. They may contain application data, credentials, or other sensitive information that was present in memory when the dump was created.\n\nTo exclude core dumps, select <bold>Customize</bold>.",
           "pgAuditLogs": "PG audit logs can include SQL statement text and, depending on your audit configuration, parameter values. They are collected without filtering or redaction, so they may contain sensitive application or customer data. Review them before sharing."
         },
         "share": {
@@ -1356,7 +1354,6 @@
         "clusterLoadShort": "Load",
         "databasesShort": "DBs",
         "classicMetrics": "Metrics",
-        "advancedMetrics": "Advanced Metrics",
         "new": "New",
         "metricsHeader": {
           "currentTimestamp": "Current Timestamp:",
@@ -1383,7 +1380,7 @@
         }
       },
       "troubleshoot": {
-        "onlineModeTitle": "This universe is collected in online mode",
+        "onlineModeTitle": "This universe is collected in connected mode",
         "onlineModeSubText": "Performance data for this universe is collected here and sent to an external Perf Advisor. Open that Perf Advisor to analyze it.",
         "Troubleshoot": "Troubleshoot",
         "resolved": "Resolved",
@@ -1545,6 +1542,16 @@
         "breadcrumb": {
           "undefinedUniverse": "Undefined Universe",
           "xClusterDisasterRecovery": "xCluster Disaster Recovery"
+        },
+        "automaticDdlModePrerequisites": {
+          "title": "Automatic DDL mode: check the following on both universes before you continue",
+          "prerequisite": {
+            "globalObjects": "<bold>Global objects are not replicated.</bold> Make sure all global objects, such as roles (users), role memberships, and tablespaces, are the same on the DR primary and the DR replica. YugabyteDB Anywhere rejects the request if a role or tablespace of the DR primary is missing on the DR replica.",
+            "extensions": "<bold>Create extensions first.</bold> Only some extensions can be created, altered, or dropped while automatic DDL mode is active. Create any other extension your databases need before you set up DR.",
+            "universeConfiguration": "<bold>Keep the universes alike.</bold> Run the same YugabyteDB version and use the same YB-Master and YB-TServer flag values on both universes.",
+            "schemaChanges": "<bold>Pause schema changes during setup.</bold> Don't make schema changes (DDLs) to the databases in this DR configuration until setup completes. After that, make them on the DR primary only; they are replicated to the DR replica."
+          },
+          "learnMore": "Learn more about automatic DDL mode limitations"
         },
         "heading": "xCluster Disaster Recovery",
         "actionButton": {
@@ -2117,13 +2124,17 @@
         "shared": {
           "tablesOfConcernExist": "Some tables need attention",
           "banner": {
-            "mismatchedTables": "<bold>Warning!</bold> Database schema does not match across {{sourceUniverseTerm}} and the {{targetUniverseTerm}}. See the Tables tab for the list of problematic tables. DDL operations must be performed in a <ddlChangeStepsDocsLink>specified order</ddlChangeStepsDocsLink>.",
-            "unableToFetchTableStatus": "<bold>Warning!</bold> YugabyteDB Anywhere could not gather statuses for some tables on the {{targetUniverseTerm}}. See the Tables tab for the list of problematic tables.",
-            "autoFlagMismatch": "<bold>Warning!</bold> There is a mismatch in database version between the {{sourceUniverseTerm}} and the {{targetUniverseTerm}}. As a result, replication is paused for the affected tables. See the Tables tab for the list of problematic tables.",
-            "tableFailedReplicationSetup": "<bold>Warning!</bold> YugabyteDB Anywhere could not set up replication for some tables. See the Tables tab for the list of problematic tables.",
-            "tableUnknownError": "<bold>Warning!</bold> There are some tables in error status. See the Tables tab for the list of problematic tables.",
-            "tableReplicationLagAlertThresholdExceeded": "<bold>Warning!</bold> There are some tables which have replication lag above the lowest replication lag alert threshold. See the Tables tab for the list of problematic tables.",
-            "tableMissingOperation": "<bold>Warning!</bold> There are some tables which are severely out of sync and require a replication restart."
+            "warningTitle": "Warning!",
+            "tablesNeedAttention": "Some relevant tables may require your attention. Check the <statusLink>status of tables</statusLink> in replication.",
+            "replicationLagAboveThreshold": {
+              "xClusterReplication": "xCluster replication lag is above the alert threshold.",
+              "dr": "DR replication lag is above the alert threshold."
+            },
+            "restartRequiredStep": "For tables with a status of <bold>Missing Op ID</bold>, restart replication to fix the issue.",
+            "otherStatusesStep": "For information on how to fix other problem statuses, refer to <docsLink>documentation</docsLink>.",
+            "tableStatusDocs": "For information on the table statuses and how to resolve them, refer to <docsLink>documentation</docsLink>.",
+            "restartReplication": "Restart Replication",
+            "viewTables": "View Tables"
           },
           "confirmAlert": {
             "instruction": "Confirm alert threshold for acceptable replication lag",
@@ -2392,7 +2403,7 @@
       },
       "perfAdvisorEndpoint": {
         "tabTitle": "Endpoints",
-        "listSubText": "External Perf Advisors that universes registered in online mode send their collected data to.",
+        "listSubText": "External Perf Advisors that universes registered in connected mode send their collected data to.",
         "addButton": "Add Endpoint",
         "addTitle": "Add Perf Advisor Endpoint",
         "editTitle": "Edit Perf Advisor Endpoint",
@@ -2414,6 +2425,8 @@
         "password": "Password",
         "ybmAccountId": "YugabyteDB Managed account ID",
         "ybmProjectId": "YugabyteDB Managed project ID",
+        "verifyTls": "Verify TLS certificates",
+        "verifyTlsHelper": "Check that both endpoints present a trusted certificate for their host name. Turn off only for a destination reached by IP address or Kubernetes service name, or one with a self-signed certificate.",
         "universesUsing": "Universes",
         "actions": "Actions",
         "fieldRequired": "This field is required",
@@ -2425,13 +2438,54 @@
         "deleteFailed": "Failed to delete the Perf Advisor endpoint",
         "deleteTitle": "Delete Perf Advisor Endpoint",
         "deleteConfirm": "Delete endpoint \"{{name}}\"? Nothing is sending to it.",
-        "deleteBlocked": "Endpoint \"{{name}}\" is used by {{count}} universe(s). Disable Perf Advisor online mode on those universes first.",
+        "deleteBlocked": "Endpoint \"{{name}}\" is used by {{count}} universe(s). Disable Perf Advisor connected mode on those universes first.",
         "heading": "Perf Advisor Endpoints",
         "inUse": "In use",
         "notInUse": "Not in use",
         "editEndpoint": "Edit Endpoint",
         "deleteEndpoint": "Delete Endpoint",
         "andMoreUniverses": "and {{count}} more"
+      },
+      "aeonIntegration": {
+        "tabTitle": "Aeon Integrations",
+        "heading": "YugabyteDB Aeon Integrations",
+        "listSubText": "Send Perf Advisor data to YugabyteDB Aeon. Register a universe in connected mode against an integration to send its data there; the integration replaces its integration keys before they expire.",
+        "addButton": "Add Aeon Integration",
+        "addTitle": "Add YugabyteDB Aeon Integration",
+        "editTitle": "Edit YugabyteDB Aeon Integration",
+        "emptyList": "No YugabyteDB Aeon integrations configured yet.",
+        "name": "Name",
+        "ybmUrl": "YugabyteDB Aeon URL",
+        "serviceKey": "Service key",
+        "serviceKeyHelp": "The service key YugabyteDB Aeon showed when you created the YugabyteDB Anywhere integration or a new key for it.",
+        "serviceKeyKeepHelp": "Leave empty to keep the stored key. A new key must belong to the same integration.",
+        "ingestUrl": "Ingest URL",
+        "ingestUrlHelp": "Filled in from the YugabyteDB Aeon URL. Change it only to reach YugabyteDB Aeon another way, such as through a private endpoint.",
+        "project": "Project",
+        "keyExpires": "Key expires",
+        "status": "Status",
+        "statusOk": "OK",
+        "statusError": "Error",
+        "statusRotating": "Replacing key",
+        "statusDeleting": "Deleting",
+        "statusDeleteFailed": "Delete stuck",
+        "universesUsing": "Universes",
+        "fieldRequired": "This field is required",
+        "created": "YugabyteDB Aeon integration added",
+        "updated": "YugabyteDB Aeon integration updated",
+        "deleteRequested": "Deleting the YugabyteDB Aeon integration",
+        "rotated": "New integration key created. The collectors get it within a minute, and the old key is revoked once they all have it",
+        "forceDelete": "Delete even if YugabyteDB Aeon refuses to revoke the integration keys, for instance because the service key was revoked. The keys expire on their own",
+        "saveFailed": "Failed to save the YugabyteDB Aeon integration",
+        "fetchFailed": "Failed to fetch YugabyteDB Aeon integrations",
+        "deleteFailed": "Failed to delete the YugabyteDB Aeon integration",
+        "rotateFailed": "Failed to replace the integration key",
+        "editIntegration": "Edit Integration",
+        "rotateKey": "Replace Integration Key",
+        "deleteIntegration": "Delete Integration",
+        "deleteTitle": "Delete YugabyteDB Aeon Integration",
+        "deleteConfirm": "Delete integration \"{{name}}\"? Its integration keys are revoked, and it is removed from the Perf Advisor collectors.",
+        "deleteBlocked": "Integration \"{{name}}\" is used by {{count}} universe(s). Disable Perf Advisor connected mode on those universes first."
       }
     },
     "cdc": {
@@ -3477,6 +3531,10 @@
             "redHatOpenShift": "Red Hat OpenShift",
             "managedK8s": "Managed Kubernetes Service",
             "onPrem": "On-Premises Datacenters"
+          },
+          "onPrem": {
+            "ynpManagedProviderTitle": "On-Premises Configuration Details",
+            "ynpManagedProviderInfoBanner": "This provider is created and managed by the On-premises Node Provisioning Script, so its configuration is read-only."
           }
         },
         "backup": {
@@ -5700,10 +5758,9 @@
         "performanceMetrics": "Performance / Metrics",
         "performanceDatabases": "Performance / Databases",
         "monitoring": "Monitoring",
-        "nowClassicMetrics": "Metrics / Metrics",
+        "nowMetrics": "Metrics",
         "nowQueries": "Queries",
         "nowClusterLoad": "Cluster Load",
-        "nowAdvancedMetrics": "Metrics / Advanced Metrics",
         "nowDatabases": "Databases",
         "close": "Close",
         "findOutMore": "Find Out More"

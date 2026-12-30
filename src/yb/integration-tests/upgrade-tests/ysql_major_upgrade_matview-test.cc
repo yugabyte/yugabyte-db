@@ -97,13 +97,15 @@ class YsqlMajorUpgradeMatviewTest : public YsqlMajorUpgradeTestBase {
   uint32 num_rows_ = 0;
 };
 
-TEST_F(YsqlMajorUpgradeMatviewTest, TestMatView) {
+INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(YsqlMajorUpgradeMatviewTest);
+
+TEST_P(YsqlMajorUpgradeMatviewTest, TestMatView) {
   ASSERT_OK(CheckUpgradeCompatibilityGuc(MajorUpgradeCompatibilityType::kNone));
   ASSERT_OK(UpgradeClusterToMixedMode());
 
   ASSERT_OK(CheckUpgradeCompatibilityGuc(MajorUpgradeCompatibilityType::kBackwardsCompatible));
-  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverPg11));
-  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverPg15));
+  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverOld));
+  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverNew));
 
   ASSERT_OK(UpgradeAllTserversFromMixedMode());
 
@@ -117,13 +119,13 @@ TEST_F(YsqlMajorUpgradeMatviewTest, TestMatView) {
   ASSERT_OK(InsertDataRefreshAndValidate());
 }
 
-TEST_F(YsqlMajorUpgradeMatviewTest, RollbackWithMatView) {
+TEST_P(YsqlMajorUpgradeMatviewTest, RollbackWithMatView) {
   ASSERT_OK(CheckUpgradeCompatibilityGuc(MajorUpgradeCompatibilityType::kNone));
   ASSERT_OK(UpgradeClusterToMixedMode());
 
   ASSERT_OK(CheckUpgradeCompatibilityGuc(MajorUpgradeCompatibilityType::kBackwardsCompatible));
-  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverPg11));
-  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverPg15));
+  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverOld));
+  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverNew));
 
   ASSERT_OK(RollbackUpgradeFromMixedMode());
 
