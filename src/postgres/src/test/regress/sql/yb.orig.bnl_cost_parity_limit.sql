@@ -30,10 +30,21 @@
 -- from a Unique node.  NL/m reads the inner for every outer row that the
 -- LIMIT takes, as in ...902.
 --
+-- ...909 is ...902 with GROUP BY s.t, and ...910 is ...904 in a UNION ALL
+-- with a scan of ce.s5, so that the Limit reads the join's rows from a
+-- GroupAggregate node and from an Append node.  NL/m reads the inner for
+-- every outer row that the LIMIT takes, as in ...902.
+--
 -- ...916 has a LIMIT of 41 and a batch size of 40, so the batched nested
 -- loop that reads the compared join's rows reads a second batch of them for
 -- the LIMIT's last row.  NL/m reads the inner for the keys of both batches
 -- and must be costed above the hash join, which takes fewer requests.
+--
+-- ...917 joins ce.s to ce.f on k, so that an outer row with a match has 40
+-- inner rows.  BNL takes the 210 rows of the LIMIT from the first probe of
+-- its first batch, in fewer requests than NL and NL/m take for the outer
+-- rows of the LIMIT.  A merge join stops as early as BNL does and is ranked
+-- as well.
 --
 -- ...921 joins ce.s5 on its primary key with yb_fetch_row_limit = 16, so
 -- that a scan of all of its 1024 rows takes a request for every 16 rows.
@@ -63,7 +74,7 @@ insert into ce.f
     from generate_series(1, 20480) i;
 analyze ce.f;
 
--- ...901-...908 join ce.f to the inner alone.  ...911-...916 join ce.s as
+-- ...901-...910 join ce.f to the inner alone.  ...911-...916 join ce.s as
 -- well, so the LIMIT does not read the compared join itself.  The compared
 -- join is the outer side of a nested loop (...911), of a batched nested loop
 -- (...912 and ...916), of a hash join (...913) and of a merge join (...914),
@@ -73,7 +84,10 @@ analyze ce.f;
 -- ...908 needs a Unique node that reads the join's rows in the order of t.
 -- With hash aggregation on, the planner removes the duplicates with a
 -- HashAggregate, which reads the whole join whatever the LIMIT, so the hint
--- turns hash aggregation off.
+-- turns hash aggregation off.  ...909 needs a GroupAggregate node in the
+-- same way.
+--
+-- ...917 has no twin, because its inner is ce.f.
 delete from queries;
 delete from query_method_hints;
 insert into queries (qid, descr, query, leading_hint, memoize_inner, join_path)
@@ -106,6 +120,12 @@ base(qid, descr, tmpl, leading_hint, join_path) as (
     (908, 'k distinct limit 200',
         'select distinct s.t from ce.f s join @R@ r on r.pk = s.k order by s.t limit 200',
         'Leading((s r)) Set(enable_hashagg off)', ''),
+    (909, 'k group by t limit 200',
+        'select s.t, count(*) from ce.f s join @R@ r on r.pk = s.k group by s.t order by s.t limit 200',
+        'Leading((s r)) Set(enable_hashagg off)', ''),
+    (910, 'k union all limit 200',
+        'select s.id from ce.f s join @R@ r on r.pk = s.k union all select id from ce.s5 limit 200',
+        'Leading((s r))', ''),
     (911, 'k as NL outer limit 200',
         'select s.id from ce.f s join @R@ r on r.pk = s.k join ce.s t on t.id = s.k order by s.t limit 200',
         'Leading(((s r) t)) NestLoop(s r t) NoMemoize(s r t)', 'o'),
@@ -128,6 +148,11 @@ base(qid, descr, tmpl, leading_hint, join_path) as (
 select b.qid + r.qoff, b.descr || ' [' || r.rel || ']',
        replace(b.tmpl, '@R@', r.rel), b.leading_hint, true, b.join_path
 from base b cross join rels r;
+insert into queries (qid, descr, query, leading_hint, memoize_inner, join_path)
+values
+    (917, 'ce.s to ce.f on k limit 210',
+     'select r.id from ce.s s join ce.f r on r.k = s.id limit 210',
+     'Leading((s r))', true, '');
 
 -- With the nested loop hint alone, NL takes the Memoize node wherever NL/m
 -- is costed lower.
@@ -145,8 +170,8 @@ where label in ('BNL', 'NL', 'NL/m')
            and (inner_shape like 'Memoize %') = (label = 'NL/m'))
 order by qid, label;
 
--- The outer must be the same scan of ce.f for every method.  Expect one
--- shape for each query.
+-- The outer must be the same scan of ce.f, or of ce.s in ...917, for every
+-- method.  Expect one shape for each query.
 select qid, count(distinct outer_shape) shapes, min(outer_shape) outer_shape
 from join_plans
 where label in ('BNL', 'NL', 'NL/m')
@@ -165,7 +190,7 @@ with m as (
            rank() over (partition by qid order by read_reqs, rows_scanned)  rt_rank
     from join_costs
     where label in ('BNL', 'NL', 'NL/m')
-       or (label = 'MJ' and qid % 1000 in (904, 906))
+       or (label = 'MJ' and qid % 1000 in (904, 906, 917))
        or (label = 'HJ' and qid % 1000 in (906, 913, 914, 915, 916))
 )
 select qid, descr,
@@ -199,6 +224,11 @@ order by qid;
 -- without the LIMIT, MJ is costed below BNL on startup and in total, as its
 -- 21 requests against BNL's 40 warrant.
 --
+-- ...910: chosen is HJ, which takes 14 requests against BNL's 2, although
+-- BNL is costed lower with the LIMIT.  For the join without the LIMIT, BNL
+-- is costed lowest neither on startup, where NL is, nor in total, where HJ
+-- is, as HJ's 33 requests against BNL's 40 warrant.
+--
 -- ...913: chosen is HJ, which takes 20 requests against BNL's 8, although
 -- BNL is costed lower with the LIMIT.  For the compared join without the
 -- LIMIT, BNL is costed lowest neither on startup, where NL/m is, nor in
@@ -208,6 +238,9 @@ order by qid;
 -- BNL is costed lower with the LIMIT.  For the compared join without the
 -- LIMIT, BNL is costed lowest neither on startup, where NL/m is, nor in
 -- total, where HJ is, as HJ's 33 requests against BNL's 532 warrant.
+--
+-- ...917: chosen is MJ, which is costed lowest with the LIMIT, as its 2
+-- requests against BNL's 3 warrant.
 select qid, descr, chosen
 from join_choice join queries using (qid)
 order by qid;

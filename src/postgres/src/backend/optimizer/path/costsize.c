@@ -4091,8 +4091,23 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 		if (!workspace->yb_sorted_batches)
 			first_response_frac = (first_probe_rows > 0) ?
 				fmin(inner_startup_rows / first_probe_rows, 1.0) : 0.0;
-		workspace->yb_startup_rows_frac = first_response_frac *
+		workspace->yb_first_batch_join_rows_frac =
 			first_batch_rows / outer_path_rows;
+		workspace->yb_startup_rows_frac = first_response_frac *
+			workspace->yb_first_batch_join_rows_frac;
+
+		/*
+		 * The rows of that batch after those of the startup cost come in
+		 * the later responses of the batch's probe.  The inner path's run
+		 * cost is the cost of the later responses of a probe with batch_keys
+		 * keys.  Scale that cost by the rows that the batch's probe returns
+		 * after the first response, relative to the rows that a probe with
+		 * batch_keys keys returns after the first response.
+		 */
+		if (first_response_frac < 1.0 && inner_path->rows > inner_startup_rows)
+			workspace->yb_first_batch_run_cost = rescan_run_cost *
+				(first_probe_rows - inner_startup_rows) /
+				(inner_path->rows - inner_startup_rows);
 	}
 
 	/*
@@ -4397,11 +4412,21 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
 	 */
 	if (yb_batch_size > 1 && !yb_legacy_bnl_cost)
 	{
+		Cost		later_rows_cost;
+
 		path->jpath.path.yb_startup_rows = workspace->yb_startup_rows_frac *
 			path->jpath.path.rows;
 		path->jpath.path.yb_even_run_cost = cpu_per_tuple * ntuples +
 			path->jpath.path.pathtarget->cost.per_tuple *
 			path->jpath.path.rows;
+		path->yb_first_batch_join_rows =
+			workspace->yb_first_batch_join_rows_frac * path->jpath.path.rows;
+		later_rows_cost = run_cost - path->jpath.path.yb_even_run_cost;
+		path->yb_first_batch_run_cost_frac = 0.0;
+		if (later_rows_cost > 0)
+			path->yb_first_batch_run_cost_frac =
+				fmin(workspace->yb_first_batch_run_cost / later_rows_cost,
+					 1.0);
 		path->yb_startup_outer_extra_cost =
 			yb_first_rows_extra_cost(outer_path,
 									 path->yb_startup_outer_rows);
@@ -12221,6 +12246,8 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
 	workspace->yb_sorted_batches = false;
 	workspace->yb_limit_bound_kept = false;
 	workspace->yb_startup_rows_frac = 0.0;
+	workspace->yb_first_batch_join_rows_frac = 0.0;
+	workspace->yb_first_batch_run_cost = 0.0;
 	workspace->yb_startup_outer_rows = 0.0;
 
 	if (!IsYugaByteEnabled())
@@ -12876,12 +12903,18 @@ yb_worker_rows_before_leader_reads(PlannerInfo *root, Path *gather_path,
  *	  path that stores no yb_startup_rows and yb_even_run_cost of its own,
  *	  or NULL for a path that stores them.
  *
- * Such a path returns the rows of one subpath row before it reads the next
- * one, so its first rows take a like share of the subpath's rows.  The
- * subpath of a nested loop is its outer side: the loop returns the join rows
- * of an outer row before it reads the next outer row.  A batched nested loop
- * reads a batch of outer rows before it returns a row, and stores its own
- * numbers (final_cost_nestloop).
+ * Such a path returns its rows as it reads the rows of the subpath, so its
+ * first rows take a like share of the subpath's rows, and its run cost is
+ * the run cost of the subpath and the work that the path does for each row.
+ * The subpath of a nested loop or a hash join is the outer side.  A nested
+ * loop returns the join rows of an outer row before it reads the next outer
+ * row, and a hash join reads its inner side whole before its first row.
+ *
+ * A path that reads more of the subpath before it returns a row is not such
+ * a path.  A batched nested loop reads a batch of outer rows first, and
+ * stores its own numbers (final_cost_nestloop).  An aggregate that does not
+ * group sorted rows, and a hash join that returns only the inner rows
+ * without a match, read the whole subpath first.
  */
 static Path *
 yb_path_rows_subpath(Path *path)
@@ -12890,12 +12923,32 @@ yb_path_rows_subpath(Path *path)
 	{
 		case T_ProjectionPath:
 			return ((ProjectionPath *) path)->subpath;
+		case T_ProjectSetPath:
+			return ((ProjectSetPath *) path)->subpath;
+		case T_SubqueryScanPath:
+			return ((SubqueryScanPath *) path)->subpath;
+		case T_LockRowsPath:
+			return ((LockRowsPath *) path)->subpath;
+		case T_IncrementalSortPath:
+			return ((IncrementalSortPath *) path)->spath.subpath;
+		case T_UniquePath:
+			return ((UniquePath *) path)->subpath;
+		case T_GroupPath:
+			return ((GroupPath *) path)->subpath;
+		case T_AggPath:
+			if (((AggPath *) path)->aggstrategy != AGG_SORTED)
+				return NULL;
+			return ((AggPath *) path)->subpath;
+		case T_WindowAggPath:
+			return ((WindowAggPath *) path)->subpath;
 		case T_NestPath:
 			if (yb_is_nestloop_batched((NestPath *) path))
 				return NULL;
 			return ((NestPath *) path)->jpath.outerjoinpath;
-		case T_UniquePath:
-			return ((UniquePath *) path)->subpath;
+		case T_HashPath:
+			if (((HashPath *) path)->jpath.jointype == JOIN_RIGHT_ANTI)
+				return NULL;
+			return ((HashPath *) path)->jpath.outerjoinpath;
 		default:
 			return NULL;
 	}
@@ -12975,17 +13028,55 @@ yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
 }
 
 /*
+ * yb_bnl_later_batches
+ *	  The number of batches that a batched nested loop reads after the first
+ *	  batch that gives join rows (yb_first_batch_join_rows), up to the batch
+ *	  that holds the last of the loop's first 'rows' rows.  It is 0 when that
+ *	  first batch holds all of those rows.
+ */
+static double
+yb_bnl_later_batches(NestPath *nest, double rows)
+{
+	Path	   *path = &nest->jpath.path;
+	Path	   *outer_path = nest->jpath.outerjoinpath;
+	double		batch_rows;
+
+	if (rows <= nest->yb_first_batch_join_rows ||
+		path->rows <= 0 || outer_path->rows <= 0)
+		return 0.0;
+
+	/*
+	 * A row that a rounding error puts past the end of a batch does not
+	 * count as a row of the next batch.
+	 */
+	batch_rows = path->rows * yb_bnl_batch_size / outer_path->rows;
+	return ceil((rows - nest->yb_first_batch_join_rows) / batch_rows -
+				1.0e-6);
+}
+
+/*
  * yb_path_storage_rows
  *	  The number of the path's rows whose storage work is done when the path
  *	  has returned its first 'rows' rows.  A path with a subpath that it
  *	  gets its rows from (yb_path_rows_subpath) passes on the number of the
  *	  subpath.
  *
- * A batched nested loop reads a batch of outer rows and probes the inner
- * side with it before it returns the first join row of the batch.  The rows
- * after those that its startup cost pays for come in batches of
- * yb_bnl_batch_size outer rows, so the number runs to the end of the batch
- * that holds the last of 'rows'.
+ * yb_run_cost_for_rows() spreads the storage work evenly over the rows after
+ * those of the startup cost.  That is right for a scan.  A batched nested
+ * loop reads a batch of outer rows and probes the inner side with the batch
+ * before it returns the first join row of the batch, so its rows do not cost
+ * the same.  The number for a batched nested loop is therefore the number of
+ * evenly costed rows whose storage work equals that of the loop's first
+ * 'rows' rows:
+ *
+ * - The rows of the first batch that gives join rows, after those of the
+ *   startup cost, take the later responses of that batch's probe as they
+ *   come.  Together they cost yb_first_batch_run_cost_frac of the storage
+ *   work, and each of them an equal part of that share.
+ * - A later batch costs its outer rows and its probe, and the batch's first
+ *   row pays for both.  The later batches share the rest of the storage work
+ *   equally, so the number runs to the end of the batch that holds the last
+ *   of 'rows' (yb_bnl_later_batches).
  */
 static double
 yb_path_storage_rows(Path *path, double rows)
@@ -12994,23 +13085,30 @@ yb_path_storage_rows(Path *path, double rows)
 
 	if (IsA(path, NestPath) && subpath == NULL)
 	{
-		Path	   *outer_path = ((NestPath *) path)->jpath.outerjoinpath;
-		double		batch_rows;
+		NestPath   *nest = (NestPath *) path;
+		Path	   *outer_path = nest->jpath.outerjoinpath;
+		double		startup_rows = path->yb_startup_rows;
+		double		first_batch_join_rows = nest->yb_first_batch_join_rows;
+		double		later_rows = path->rows - startup_rows;
+		double		cost_frac = nest->yb_first_batch_run_cost_frac;
 		double		nbatches;
 
-		if (path->rows <= 0 || outer_path->rows <= 0)
+		if (rows <= startup_rows || later_rows <= 0 || outer_path->rows <= 0)
 			return rows;
+		if (path->rows <= first_batch_join_rows)
+			return fmin(rows, path->rows);
 
-		/*
-		 * A row that a rounding error puts past the end of a batch does not
-		 * count as a row of the next batch.
-		 */
-		batch_rows = path->rows * yb_bnl_batch_size / outer_path->rows;
-		nbatches = ceil((rows - path->yb_startup_rows) / batch_rows - 1.0e-6);
-		if (nbatches <= 0)
-			return rows;
-		return fmin(path->yb_startup_rows + nbatches * batch_rows,
-					path->rows);
+		if (rows <= first_batch_join_rows)
+			return startup_rows + later_rows * cost_frac *
+				(rows - startup_rows) /
+				(first_batch_join_rows - startup_rows);
+
+		nbatches = yb_bnl_later_batches(nest, rows);
+		return startup_rows + later_rows *
+			(cost_frac + (1.0 - cost_frac) *
+			 fmin(nbatches * path->rows * yb_bnl_batch_size /
+				  outer_path->rows /
+				  (path->rows - first_batch_join_rows), 1.0));
 	}
 
 	/* The rows of the subpath's rows whose storage work is done. */
@@ -13164,23 +13262,30 @@ yb_inner_first_scan_cost(NestPath *nest, double calls, double rows)
  *
  * A batched nested loop reads its outer side a batch at a time, so the outer
  * side has this cost for the outer rows up to the end of the batch that
- * holds the outer row of the last of the loop's first 'rows' rows.  The
- * loop's startup cost holds this cost of the outer side for
- * yb_startup_outer_rows outer rows, and the loop's run cost is lower by as
- * much (initial_cost_nestloop), so the rows' share of the run cost
- * (yb_path_storage_rows) is lower by a like share of that amount.  What the
- * rows are charged of that amount already, the amount less that share, is
- * taken off.
+ * holds the outer row of the last of the loop's first 'rows' rows
+ * (yb_bnl_later_batches).  The loop's startup cost holds this cost of the
+ * outer side for yb_startup_outer_rows outer rows, and the loop's run cost is
+ * lower by as much (initial_cost_nestloop), so the rows' share of the run
+ * cost (yb_path_storage_rows) is lower by a like share of that amount.  What
+ * the rows are charged of that amount already, the amount less that share,
+ * is taken off.
  *
  * A path that only passes on the rows of a subpath (yb_path_rows_subpath)
  * has this cost for the subpath's rows that its first 'rows' rows come from.
+ * The inner side of a hash join is read whole before the join's first row.
+ * Its nested loops produce all of their rows, which the path's cost holds,
+ * so the inner side adds nothing here.
  *
- * A hash join reads its outer side, and a merge join each side that it does
- * not sort, only as far as the join's first 'rows' rows take, so the nested
- * loops of such a side count for the side's rows up to there.  The inner
- * side of a hash join and a side that a merge join sorts are read whole
- * before the join's first row.  The nested loops of such a side produce all
- * of their rows, which the path's cost holds, so the side adds nothing here.
+ * A merge join reads each side that it does not sort only as far as the
+ * join's first 'rows' rows take, so the nested loops of such a side count
+ * for the side's rows up to there.  A side that the join sorts is read whole
+ * and adds nothing, as the inner side of a hash join does.
+ *
+ * An Append reads its children one after another, so only the child that
+ * holds the last of the first 'rows' rows is read in part and has this cost.
+ * A Merge Append reads all of its children at once, each in proportion to
+ * its rows.  The workers of a Parallel Append read several children at
+ * once, and its children are not followed.
  */
 Cost
 yb_first_rows_extra_cost(Path *path, double rows)
@@ -13203,35 +13308,31 @@ yb_first_rows_extra_cost(Path *path, double rows)
 				if (path->rows <= 0)
 					return 0.0;
 
-				/* The outer rows that the join's rows come from. */
-				calls = fmin(rows, path->rows) * outer_path->rows / path->rows;
-
 				if (yb_is_nestloop_batched(nest))
 				{
 					double		later_rows;
-					double		nbatches;
-					double		share;
+					double		share = 1.0;
 
 					/*
-					 * The batches after yb_startup_outer_rows.  An outer row
-					 * that a rounding error puts past the end of a batch does
-					 * not count as a row of the next batch.
+					 * The outer rows that the loop has read: those of its
+					 * startup cost and the batches after them.
 					 */
-					nbatches = ceil((calls - nest->yb_startup_outer_rows) /
-									yb_bnl_batch_size - 1.0e-6);
-					later_rows = path->rows - path->yb_startup_rows;
-					if (nbatches <= 0 || later_rows <= 0)
-						return 0.0;
 					calls = fmin(nest->yb_startup_outer_rows +
-								 nbatches * yb_bnl_batch_size,
+								 yb_bnl_later_batches(nest, rows) *
+								 yb_bnl_batch_size,
 								 outer_path->rows);
-					share = (yb_path_storage_rows(path, rows) -
-							 path->yb_startup_rows) / later_rows;
+					later_rows = path->rows - path->yb_startup_rows;
+					if (later_rows > 0)
+						share = (yb_path_storage_rows(path, rows) -
+								 path->yb_startup_rows) / later_rows;
+					share = fmax(fmin(share, 1.0), 0.0);
 					cost = yb_first_rows_extra_cost(outer_path, calls) -
 						nest->yb_startup_outer_extra_cost * (1.0 - share);
 					return fmax(cost, 0.0);
 				}
 
+				/* The outer rows that the join's rows come from. */
+				calls = fmin(rows, path->rows) * outer_path->rows / path->rows;
 				cost = yb_first_rows_extra_cost(outer_path, calls);
 				if (IsA(inner_path, MemoizePath))
 					cost +=
@@ -13241,19 +13342,44 @@ yb_first_rows_extra_cost(Path *path, double rows)
 					cost += yb_inner_first_scan_cost(nest, calls, rows);
 				return cost;
 			}
-		case T_HashPath:
+		case T_AppendPath:
 			{
-				JoinPath   *join = &((HashPath *) path)->jpath;
-				Path	   *outer_path = join->outerjoinpath;
-				double		outer_rows;
+				AppendPath *append = (AppendPath *) path;
+				double		rows_left = fmin(rows, path->rows);
+				ListCell   *lc;
+
+				if (path->parallel_aware)
+					return 0.0;
+
+				foreach(lc, append->subpaths)
+				{
+					Path	   *child = (Path *) lfirst(lc);
+
+					if (rows_left < child->rows)
+						return yb_first_rows_extra_cost(child, rows_left);
+					rows_left -= child->rows;
+				}
+				return 0.0;
+			}
+		case T_MergeAppendPath:
+			{
+				MergeAppendPath *mappend = (MergeAppendPath *) path;
+				double		rows_frac;
+				Cost		cost = 0.0;
+				ListCell   *lc;
 
 				if (path->rows <= 0)
 					return 0.0;
 
-				/* The outer rows that the join's rows come from. */
-				outer_rows = fmin(rows, path->rows) *
-					outer_path->rows / path->rows;
-				return yb_first_rows_extra_cost(outer_path, outer_rows);
+				rows_frac = fmin(rows, path->rows) / path->rows;
+				foreach(lc, mappend->subpaths)
+				{
+					Path	   *child = (Path *) lfirst(lc);
+
+					cost += yb_first_rows_extra_cost(child,
+													 child->rows * rows_frac);
+				}
+				return cost;
 			}
 		case T_MergePath:
 			{

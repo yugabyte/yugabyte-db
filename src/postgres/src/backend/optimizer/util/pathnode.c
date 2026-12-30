@@ -5998,9 +5998,12 @@ yb_get_partitioned_parampathinfo(PlannerInfo *root, RelOptInfo *rel,
  * The rest is the cost of the rows after the ones the startup cost pays for,
  * so its share is taken of those later rows (yb_path_run_cost_for_rows).  A
  * Limit whose offset and count the startup cost's rows cover reads none of
- * the later rows and is charged none of that part.  That share stays as
+ * the later rows and is charged none of that part.  For an input whose
+ * startup cost pays for none of its rows, the later rows are all of the
+ * rows, so the share is that of adjust_limit_rows_costs() unless the input
+ * reads its rows in batches (yb_path_storage_rows).  The share also stays as
  * adjust_limit_rows_costs() has it for an input whose startup cost pays for
- * none of its rows, or for all of them.
+ * all of its rows.
  *
  * Neither share holds what the inner sides of the input's nested loops cost
  * more for the loops' first rows than for all of their rows, so that cost is
@@ -6016,6 +6019,9 @@ yb_adjust_limit_costs_for_startup_rows(Path *subpath,
 	Cardinality startup_rows = yb_path_startup_rows(subpath);
 	double		offset_rows = 0;
 	double		count_rows;
+
+	if (!yb_enable_base_scans_cost_model)
+		return;
 
 	if (offset_est != 0)
 	{
@@ -6049,27 +6055,29 @@ yb_adjust_limit_costs_for_startup_rows(Path *subpath,
 		offset_rows + count_rows < input_rows)
 		count_rows += 1;
 
-	if (startup_rows <= 0 || startup_rows >= input_rows)
+	if (startup_rows >= input_rows)
 	{
 		*startup_cost += yb_first_rows_extra_cost(subpath, offset_rows);
 		*total_cost += yb_first_rows_extra_cost(subpath,
 												offset_rows + count_rows);
-		return;
 	}
-
-	/*
-	 * As in adjust_limit_rows_costs(), the startup cost is charged for the
-	 * rows that the Limit skips and not for the first row that the Limit
-	 * returns.  A nested loop's startup cost already includes the startup
-	 * cost of its first inner scan, and a row's share of the nested loop's
-	 * run cost holds a share of the startup costs of the later inner scans,
-	 * so charging the first returned row as well would add the startup cost
-	 * of an inner scan that the row does not need.
-	 */
-	*startup_cost = subpath->startup_cost +
-		yb_path_run_cost_for_rows(subpath, offset_rows);
-	*total_cost = subpath->startup_cost +
-		yb_path_run_cost_for_rows(subpath, offset_rows + count_rows);
+	else
+	{
+		/*
+		 * As in adjust_limit_rows_costs(), the startup cost is charged for
+		 * the rows that the Limit skips and not for the first row that the
+		 * Limit returns.  A nested loop's startup cost already includes the
+		 * startup cost of its first inner scan, and a row's share of the
+		 * nested loop's run cost holds a share of the startup costs of the
+		 * later inner scans, so charging the first returned row as well
+		 * would add the startup cost of an inner scan that the row does not
+		 * need.
+		 */
+		*startup_cost = subpath->startup_cost +
+			yb_path_run_cost_for_rows(subpath, offset_rows);
+		*total_cost = subpath->startup_cost +
+			yb_path_run_cost_for_rows(subpath, offset_rows + count_rows);
+	}
 }
 
 /*
