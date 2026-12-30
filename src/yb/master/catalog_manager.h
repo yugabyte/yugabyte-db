@@ -664,8 +664,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // changes.
   // If subtxn_id = 0, checks for all outstanding schema changes for the transaction.
   // If subtxn_id != 0, checks only for schema changes of subtransactions with id >= subtxn_id. This
-  // is safe because the caller has already finished the DocDB schema rollback to subtxn_id 
-  // (pg_client_session.cc RollbackToSubTransaction), which removes those tables from the entry. 
+  // is safe because the caller has already finished the DocDB schema rollback to subtxn_id
+  // (pg_client_session.cc RollbackToSubTransaction), which removes those tables from the entry.
   bool DeferObjectLockReleaseToDdlVerifier(
       TransactionId txn, SubTransactionId subtxn_id, bool release_all)
       EXCLUDES(ddl_txn_verifier_mutex_);
