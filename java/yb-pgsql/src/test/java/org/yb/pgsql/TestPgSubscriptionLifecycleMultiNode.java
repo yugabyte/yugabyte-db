@@ -528,14 +528,15 @@ public class TestPgSubscriptionLifecycleMultiNode
     createSingleTableSubscription(false /* copyData */);
 
     LOG.info("Waiting for the apply worker to start");
-    TestUtils.waitFor(() -> workerAliveOnNode(0),
+    TestUtils.waitFor(() -> nodesRunningApplyWorker() == 1,
                       CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
 
     // Let the worker settle into its idle loop.
     Thread.sleep(3000);
 
-    LOG.info("Issuing DISABLE from node 1");
-    try (Connection other = nodeConn(1, SUB_DB);
+    int node = otherNode(findApplyWorkerNode());
+    LOG.info("Issuing DISABLE from node {}", node);
+    try (Connection other = nodeConn(node, SUB_DB);
          Statement stmt = other.createStatement()) {
       stmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " DISABLE");
     }
@@ -556,8 +557,9 @@ public class TestPgSubscriptionLifecycleMultiNode
                       CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
     Thread.sleep(3000);
 
-    LOG.info("Issuing DROP SUBSCRIPTION from node 2");
-    try (Connection other = nodeConn(2, SUB_DB);
+    int node = otherNode(findApplyWorkerNode());
+    LOG.info("Issuing DROP SUBSCRIPTION from node {}", node);
+    try (Connection other = nodeConn(node, SUB_DB);
          Statement stmt = other.createStatement()) {
       stmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " DISABLE");
       stmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " SET (slot_name = NONE)");
