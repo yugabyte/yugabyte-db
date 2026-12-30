@@ -248,7 +248,7 @@ class LockablePgClientSession {
       Args&&... args)
       : shared_this_{SharedField(shared_this_source, this)},
         messenger_(messenger),
-        guard_state_{mutex_, [this](auto arg) { OnBeforeReleasingSessionLock(arg); }},
+        guard_state_{mutex_, [this](auto arg) { return OnBeforeReleasingSessionLock(arg); }},
         session_(std::move(shared_this_source), messenger.scheduler(), std::forward<Args>(args)...),
         lifetime_(lifetime), expiration_(NewExpiration()),
         request_sequencer_{lifetime, PgRequestSequencer::LogPrefix{session_.id()}} {}
@@ -338,8 +338,7 @@ class LockablePgClientSession {
   // updated within a reasonable window as long as the transaction is active.
   PgClientSessionDbHistoryRetentionPin GetDbHistoryRetentionPin() {
     if (!session_.ClearNonPublishedOldestReadPointSerial()) {
-      std::unique_lock lock(mutex_, std::try_to_lock);
-      if (lock.owns_lock()) {
+      if (auto guard = TryGuardPerfCritical(); guard.OwnsLock()) {
         session_.RefreshHistoryRetentionPinFromSharedMemory();
       }
     }
@@ -362,7 +361,7 @@ class LockablePgClientSession {
   }
 
   void Heartbeat() {
-    if (request_sequencer_.IsProcessingRequiredRegularCheck()) {
+    if (!request_sequencer_.IsEmptyAtomic()) {
       TriggerDeferredProcessPendingRequests();
     }
   }
@@ -370,45 +369,27 @@ class LockablePgClientSession {
  private:
   friend class SessionAccessor;
 
-  void OnBeforeReleasingSessionLock(PgSessionGuardState::IsCrossThreadLock is_cross_thread) {
-    if (!is_cross_thread) {
-      ProcessPendingRequests();
+  PgSessionGuardState::AfterReleaseFunctor
+  OnBeforeReleasingSessionLock(PgSessionGuardState::IsPerfCritical is_perf_critical) {
+    if (!is_perf_critical) {
+      request_sequencer_.ProcessPending(session_);
     } else if (request_sequencer_.IsProcessingRequired()) {
-      TriggerDeferredProcessPendingRequests();
+      return [this]() { TriggerDeferredProcessPendingRequests(); };
     }
-  }
-
-  void ProcessPendingRequests() {
-    request_sequencer_.ProcessPending(session_);
+    return {};
   }
 
   void HandleDeferredProcessPendingRequests() {
-    // It is not critical to skip the call of ProcessPendingRequests() because of the following:
-    // - In case session is locked with the guard object, the ProcessPendingRequests() will be
-    //   called before from guard destructor
-    // - The case when session's mutex is locked only is rare and this kind of lock time is commonly
-    //   short
-    // - Deferred process pending requests is scheduled periodically
-    //
-    // Based on the above it is reasonable not to block current thread for too long and let it
-    // process other requests.
-    DCHECK(process_pending_requests_scheduled_);
-    constexpr auto kMaxAttempts = 3;
-    constexpr auto kDelayBetweenAttempts = 50ms;
-    auto attempt = 0;
-    // TODO(dmitry): Consider using std::timed_mutex instead of std::mutex to avoid
-    //               waiting in a loop
-    while (true) {
-      if (auto guard = TryGuard(); guard.OwnsLock()) {
-        // Guard's destructor calls ProcessPendingRequests(), no need to call it explicitly.
-        break;
-      }
-      if (++attempt >= kMaxAttempts) {
-        break;
-      }
-      std::this_thread::sleep_for(kDelayBetweenAttempts);
+    auto expected = true;
+    if (!process_pending_requests_scheduled_.compare_exchange_strong(
+          expected, false, std::memory_order_acq_rel)) {
+      LOG_WITH_FUNC(DFATAL) << "process_pending_requests_scheduled_ expected to be true";
     }
-    process_pending_requests_scheduled_.store(false, std::memory_order_release);
+    // TryGuard() call is enough to be sure pending requests processing will not be missed because
+    // of the following:
+    // - guard's destructor triggers pending request processing (in case it owns the lock)
+    // - in case new guard object will not own lock, this means another guard owns it
+    auto guard = TryGuard();
   }
 
   void TriggerDeferredProcessPendingRequests() {
@@ -425,7 +406,9 @@ class LockablePgClientSession {
     };
 
     if (!messenger_.ThreadPool().EnqueueFunctor(std::move(functor))) {
-      process_pending_requests_scheduled_.store(false, std::memory_order_release);
+      LOG_WITH_FUNC(WARNING)
+          << "Failed to enqueue deferred pending request processing, run in-place";
+      HandleDeferredProcessPendingRequests();
     }
   }
 
@@ -435,6 +418,10 @@ class LockablePgClientSession {
 
   [[nodiscard]] PgSessionGuard TryGuard() {
     return DoGuard(std::try_to_lock);
+  }
+
+  [[nodiscard]] PgSessionGuard TryGuardPerfCritical() {
+    return DoGuard(std::try_to_lock, PgSessionGuard::IsPerfCritical::kTrue);
   }
 
   template<class... Args>
@@ -3005,7 +2992,7 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     std::unordered_map<PgOid, DbPin> db_pins;
 
     // Per-session pin HT is an atomic; we best-effort refresh it from the PG-published SHMEM
-    // serial under a session try_lock. The snapshot may be slightly stale if a session is busy.
+    // serial under a session guard. The snapshot may be slightly stale if a session is busy.
     for (const auto& session_info : session_registry_.Snapshot()) {
       const auto pin = session_info->session().GetDbHistoryRetentionPin();
       if (!pin.read_time.is_valid() || pin.db_oid == kPgInvalidOid) {

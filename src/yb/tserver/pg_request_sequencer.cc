@@ -211,45 +211,50 @@ class PgRequestSequencer::Impl {
   void ProcessPending(PgClientSession& session) {
     VLOG_WITH_PREFIX_AND_FUNC(3) << "pending request count=" << pending_.size();
     const auto now = CoarseMonoClock::Now();
+    min_placeholder_expiration_.reset();
     for (auto it = pending_.begin(); it != pending_.end();) {
       if (it->second.TryProcess(session, now, it->first)) {
         VLOG_WITH_PREFIX(5) << "request with serial_no=" << it->first << " processed";
         it = DropCompleted(it);
         continue;
       }
+      if (!min_placeholder_expiration_) {
+        min_placeholder_expiration_ = it->second.PlaceholderExpiration();
+      }
       ++it;
     }
     UpdatePendingRequestsState();
   }
 
-  [[nodiscard]] bool DoIsProcessingRequired(bool is_regular_check) const {
+  [[nodiscard]] bool IsProcessingRequired() const {
     const auto value = pending_requests_state_.load(std::memory_order_acquire);
     VLOG_WITH_PREFIX_AND_FUNC(3)
         << "pending_requests_state=" << AsString(value)
-        << " is_regular_check=" << AsString(is_regular_check);
-    switch(value) {
-      case PendingRequestsState::kEmpty:
-        return false;
-      case PendingRequestsState::kNonEmpty:
-        return is_regular_check;
-      case PendingRequestsState::kHasReadyToProcess:
-        return true;
-    }
-    FATAL_INVALID_ENUM_VALUE(PendingRequestsState, value);
+        << " min_placeholder_expiration=" << AsString(min_placeholder_expiration_);
+    return value == PendingRequestsState::kHasReadyToProcess ||
+           (min_placeholder_expiration_ && *min_placeholder_expiration_ <= CoarseMonoClock::Now());
   }
 
   void Shutdown() {
     VLOG_WITH_PREFIX_AND_FUNC(3);
     is_active_ = false;
     pending_requests_state_changed_ = true;
+    min_placeholder_expiration_.reset();
     for (auto it = pending_.begin(); it != pending_.end();) {
       if (it->second.TryCompleteOnShutdown()) {
         it = DropCompleted(it);
       } else {
+        DCHECK(!it->second.PlaceholderExpiration());
         ++it;
       }
     }
     UpdatePendingRequestsState();
+  }
+
+  [[nodiscard]] bool IsEmptyAtomic() const {
+    const auto value = pending_requests_state_.load(std::memory_order_acquire);
+    VLOG_WITH_PREFIX_AND_FUNC(3) << "pending_requests_state=" << AsString(value);
+    return value == PendingRequestsState::kEmpty;
   }
 
  private:
@@ -299,10 +304,16 @@ class PgRequestSequencer::Impl {
     const auto deadline = CoarseMonoClock::Now() + wait_duration_;
     auto it = pending_.end();
     if (!last_seen_ || *last_seen_ < serial_no) {
-      for (auto i : std::views::iota(last_seen_ ? (*last_seen_ + 1) : 0, serial_no + 1)) {
+      const auto new_placeholders =
+          std::views::iota(last_seen_ ? (*last_seen_ + 1) : 0, serial_no + 1);
+      for (auto i : new_placeholders) {
         it = AddRequestPlaceholder(i, deadline);
       }
       last_seen_ = serial_no;
+      // Last placeholder will be converted into request, so it doesn't affect the expiration.
+      if (new_placeholders.size() > 1 && !min_placeholder_expiration_) {
+        min_placeholder_expiration_ = deadline;
+      }
     } else {
       it = pending_.find(serial_no);
     }
@@ -316,7 +327,7 @@ class PgRequestSequencer::Impl {
   [[nodiscard]] PendingRequests::iterator AddRequestPlaceholder(
       SerialNo serial_no, CoarseTimePoint deadline) {
     VLOG_WITH_PREFIX_AND_FUNC(3)
-        << "serial_no: " << serial_no << ", deadline: " << ToString(deadline);
+        << "serial_no: " << serial_no << ", deadline: " << AsString(deadline);
     auto ipair = pending_.emplace(
         std::piecewise_construct,
         std::forward_as_tuple(serial_no), std::forward_as_tuple(deadline));
@@ -385,9 +396,9 @@ class PgRequestSequencer::Impl {
 
   void DropExpiredPlaceholders() {
     VLOG_WITH_PREFIX_AND_FUNC(5)
-        << "min_placeholder_expiration_=" << ToString(min_placeholder_expiration_);
+        << "min_placeholder_expiration_=" << AsString(min_placeholder_expiration_);
     const auto now = CoarseMonoClock::Now();
-    if (min_placeholder_expiration_ && *min_placeholder_expiration_ > now) {
+    if (!min_placeholder_expiration_ || *min_placeholder_expiration_ > now) {
       return;
     }
     min_placeholder_expiration_.reset();
@@ -451,10 +462,6 @@ void PgRequestSequencer::ProcessPending(PgClientSession& session) {
   impl_->ProcessPending(session);
 }
 
-bool PgRequestSequencer::DoIsProcessingRequired(bool is_regular_check) const {
-  return impl_->DoIsProcessingRequired(is_regular_check);
-}
-
 Result<bool> PgRequestSequencer::TryRegisterForProcessing(SequenceNum req) {
   return impl_->TryRegisterForProcessing(req);
 }
@@ -470,6 +477,14 @@ Status PgRequestSequencer::Enqueue(SequenceNum req, Executor&& executor, CoarseT
 
 void PgRequestSequencer::Shutdown() {
   impl_->Shutdown();
+}
+
+bool PgRequestSequencer::IsProcessingRequired() const {
+  return impl_->IsProcessingRequired();
+}
+
+bool PgRequestSequencer::IsEmptyAtomic() const {
+  return impl_->IsEmptyAtomic();
 }
 
 } // namespace yb::tserver
