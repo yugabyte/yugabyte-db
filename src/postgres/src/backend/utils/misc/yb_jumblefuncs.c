@@ -4499,11 +4499,9 @@ _jumbleHash(YbJumbleState *jstate, Node *node)
 	{
 		char	   *skewTableName = expr->ybSkewTableName;
 
+		/* Don't store it on the node: the executor must not modify the plan. */
 		if (skewTableName == NULL)
-		{
 			skewTableName = get_rel_name(expr->skewTable);
-			expr->ybSkewTableName = skewTableName;
-		}
 
 		if (skewTableName != NULL)
 			AppendJumble(jstate, (const unsigned char *) skewTableName,
