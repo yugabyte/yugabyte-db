@@ -97,6 +97,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.commons.lang3.ArrayUtils;
@@ -1298,16 +1299,28 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
 
   @Test
   public void testVMImageUpgradeDoesNotRecordReplacementAsPreviousRootVolume() {
-    // An older YBA's attempt already swapped the nodes, and recorded nothing.
-    String diskPath = "projects/project-1/zones/zone-1/disks/";
+    assertReplacementIsNotRecorded(
+        "projects/project-1/zones/zone-1/disks/",
+        volume -> "https://www.googleapis.com/compute/v1/" + volume);
+  }
+
+  @Test
+  public void testVMImageUpgradeIgnoresCaseOfAzureResourceGroupInReplacement() {
+    assertReplacementIsNotRecorded(
+        "/subscriptions/sub-1/resourceGroups/yb-projects/providers/Microsoft.Compute/disks/",
+        volume -> volume.replace("yb-projects", "YB-PROJECTS"));
+  }
+
+  /** An older YBA's attempt already swapped the nodes, and recorded nothing. */
+  private void assertReplacementIsNotRecorded(String diskPath, UnaryOperator<String> otherForm) {
     Map<String, String> attached = mockRootVolumes();
     List<String> nodeNames = new ArrayList<>(attached.keySet());
     updateNodes(
         n -> {
           String replacement = diskPath + "root-volume-" + getAzCode(n);
-          boolean fullUrl = n.nodeName.equals(nodeNames.get(0));
           attached.put(
-              n.nodeName, (fullUrl ? "https://www.googleapis.com/compute/v1/" : "") + replacement);
+              n.nodeName,
+              n.nodeName.equals(nodeNames.get(0)) ? otherForm.apply(replacement) : replacement);
           n.cloudInfo.root_volume =
               n.nodeName.equals(nodeNames.get(2)) ? replacement : "recorded-" + n.nodeName;
         });

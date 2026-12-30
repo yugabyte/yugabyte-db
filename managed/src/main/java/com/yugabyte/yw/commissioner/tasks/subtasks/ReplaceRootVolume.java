@@ -12,6 +12,7 @@ import com.yugabyte.yw.common.utils.CapacityReservationUtil;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Stream;
@@ -131,13 +132,17 @@ public class ReplaceRootVolume extends NodeTaskBase {
         u -> u.getNode(taskParams().nodeName).cloudInfo.previous_root_volume = rootVolume);
   }
 
-  /** GCP disk URLs come both full and as a path from "projects/". */
+  /**
+   * GCP disk URLs come both full and as a path from "projects/". Azure can return a resource
+   * group's name in a different case.
+   */
   private static boolean isSameDisk(String volume, String otherVolume) {
     return getDiskPath(volume).equals(getDiskPath(otherVolume));
   }
 
   private static String getDiskPath(String volume) {
-    int index = volume.indexOf("projects/");
-    return index < 0 ? volume : volume.substring(index);
+    String path = volume.toLowerCase(Locale.ROOT);
+    int index = path.indexOf("projects/");
+    return index < 0 ? path : path.substring(index);
   }
 }
