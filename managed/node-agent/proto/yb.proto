@@ -308,7 +308,8 @@ message BallastTarget {
     string mountPoint = 1;
     int64 sizeBytes = 2;
     // Space that must stay available on the disk after the ballast is allocated, so that creating
-    // it doesn't start write rejection. If any disk would end up with less, none is changed.
+    // it doesn't start write rejection. If any disk would end up with less, none is changed. Mount
+    // points on one filesystem are checked together, against the largest of their values.
     int64 minFreeBytes = 3;
 }
 

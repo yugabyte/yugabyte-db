@@ -137,14 +137,13 @@ func (h *ConfigureBallast) ensureAll(ctx context.Context) error {
 	var errs []error
 	for _, target := range h.param.GetTargets() {
 		disk, err := openBallastDisk(target, user)
-		if err == nil {
-			disks = append(disks, disk)
-			err = disk.checkSpace()
-		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", target.GetMountPoint(), err))
+			continue
 		}
+		disks = append(disks, disk)
 	}
+	errs = append(errs, checkTotalSpace(disks)...)
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
@@ -163,12 +162,32 @@ func (h *ConfigureBallast) ensureAll(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// checkTotalSpace checks the disks together, because on-prem mount points can be directories on one
+// filesystem and then draw on the same free space.
+func checkTotalSpace(disks []*ballastDisk) []error {
+	minFree, reserved := map[uint64]int64{}, map[uint64]int64{}
+	for _, disk := range disks {
+		minFree[disk.device] = max(minFree[disk.device], disk.target.GetMinFreeBytes())
+	}
+	var errs []error
+	for _, disk := range disks {
+		if err := disk.checkSpace(reserved[disk.device], minFree[disk.device]); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", disk.target.GetMountPoint(), err))
+			continue
+		}
+		reserved[disk.device] += max(disk.missing(), 0)
+	}
+	return errs
+}
+
 // ballastDisk works on the ballast through descriptors. Node agent can run as root while the DB
 // user owns the mount point, so a path could be swapped for a link between a check and its use.
 type ballastDisk struct {
 	target *pb.BallastTarget
 	user   *util.UserDetail
 	dirFd  int
+	// Identifies the filesystem.
+	device uint64
 	// -1 if the file doesn't exist yet.
 	fd        int
 	size      int64
@@ -182,6 +201,12 @@ func openBallastDisk(target *pb.BallastTarget, user *util.UserDetail) (*ballastD
 		return nil, fmt.Errorf("cannot open the mount point: %w", err)
 	}
 	disk := &ballastDisk{target: target, user: user, dirFd: dirFd, fd: -1}
+	dirStat := &unix.Stat_t{}
+	if err := unix.Fstat(dirFd, dirStat); err != nil {
+		disk.close()
+		return nil, fmt.Errorf("cannot stat the mount point: %w", err)
+	}
+	disk.device = uint64(dirStat.Dev)
 	// O_NONBLOCK keeps the open from hanging on a FIFO.
 	fd, err := unix.Openat(dirFd, ballastFileName,
 		unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
@@ -227,9 +252,15 @@ func (d *ballastDisk) refresh() (*unix.Stat_t, error) {
 	return stat, nil
 }
 
-// checkSpace fails if allocating the rest of the ballast would leave too little space.
-func (d *ballastDisk) checkSpace() error {
-	missing := d.target.GetSizeBytes() - d.allocated
+// missing returns the bytes still to allocate, negative if the file has more than it needs.
+func (d *ballastDisk) missing() int64 {
+	return d.target.GetSizeBytes() - d.allocated
+}
+
+// checkSpace fails if allocating the rest of the ballast would leave less than minFree. The reserved
+// bytes are the ones other ballasts on the same filesystem are about to take.
+func (d *ballastDisk) checkSpace(reserved, minFree int64) error {
+	missing := d.missing()
 	if missing <= 0 {
 		return nil
 	}
@@ -237,10 +268,12 @@ func (d *ballastDisk) checkSpace() error {
 	if err != nil {
 		return err
 	}
-	if missing > available-d.target.GetMinFreeBytes() {
+	available -= reserved
+	if missing > available-minFree {
 		return fmt.Errorf(
-			"the ballast needs %d more bytes and must leave %d free, but only %d are available",
-			missing, d.target.GetMinFreeBytes(), available)
+			"the ballast needs %d more bytes and must leave %d free, but only %d are available"+
+				" (%d set aside for other ballasts on the same filesystem)",
+			missing, minFree, available, reserved)
 	}
 	return nil
 }
@@ -261,7 +294,7 @@ func (d *ballastDisk) ensure(ctx context.Context) (string, error) {
 	if d.size < target || d.allocated < target {
 		// The free space can have changed since the first check, and shrinking a file with holes can
 		// leave more to allocate.
-		if err := d.checkSpace(); err != nil {
+		if err := d.checkSpace(0, d.target.GetMinFreeBytes()); err != nil {
 			return "", err
 		}
 		existed := d.fd >= 0

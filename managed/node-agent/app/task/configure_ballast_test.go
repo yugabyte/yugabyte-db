@@ -283,6 +283,32 @@ func TestBallastLowSpaceChangesNoDisk(t *testing.T) {
 	}
 }
 
+// On-prem mount points can be directories on one filesystem.
+func TestBallastSharedFilesystemIsCheckedAsAWhole(t *testing.T) {
+	stubBallastAllocate(t, func(int, int64) error {
+		t.Error("nothing should be allocated")
+		return unix.ENOSPC
+	})
+	_, available, err := diskSpace(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct{ size, firstFloor int64 }{
+		"sizes":                  {available / 3 * 2, 0},
+		"floor of another mount": {available / 3, available / 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			disk0, disk1 := t.TempDir(), t.TempDir()
+			_, _, err := runBallast(
+				&pb.BallastTarget{MountPoint: disk0, SizeBytes: tc.size, MinFreeBytes: tc.firstFloor},
+				ballastTarget(disk1, tc.size))
+			wantBallastError(t, err, disk1, "set aside for other ballasts")
+			assertNoBallast(t, disk0)
+			assertNoBallast(t, disk1)
+		})
+	}
+}
+
 func TestBallastFloorDoesNotBlockFinishedDisk(t *testing.T) {
 	stubBallastAllocate(t, testAllocate)
 	disk := t.TempDir()
