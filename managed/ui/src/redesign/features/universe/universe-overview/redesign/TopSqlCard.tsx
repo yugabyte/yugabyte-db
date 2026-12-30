@@ -21,6 +21,7 @@ const useStyles = makeStyles({
     borderBottom: '1px solid #E5E9EF',
     '&:last-child': { borderBottom: 'none' }
   },
+  status: { fontSize: 13, color: '#4E5F6D' },
   head: { height: 38, '& > div': { fontSize: 11, fontWeight: 600, color: '#15191E' } },
   query: { flex: 1, minWidth: 1 },
   num: { width: 100, textAlign: 'right', fontSize: 13, color: '#15191E' },
@@ -55,12 +56,17 @@ export const TopSqlCard: FC<{ universeUUID: string; limit?: number }> = ({
   const classes = useStyles();
   // Same opt-in as the old overview and the Slow Queries tab.
   const enabled = localStorage.getItem('__yb_query_monitoring__') === 'true';
-  const { ysqlQueries } = useSlowQueriesApi({ universeUUID, enabled });
+  const { ysqlQueries, errors, isError, loading } = useSlowQueriesApi({ universeUUID, enabled });
   const top = [...ysqlQueries]
     .sort((a: any, b: any) => b.total_time - a.total_time)
     .slice(0, limit);
 
   if (!enabled) return null;
+
+  const failed = isError || Object.keys(errors).length > 0;
+  const status = failed
+    ? 'Could not load queries'
+    : !top.length && (loading ? 'Loading...' : 'No queries');
 
   return (
     <OverviewCard title="Top SQL Statements">
@@ -71,6 +77,11 @@ export const TopSqlCard: FC<{ universeUUID: string; limit?: number }> = ({
           <div className={classes.num}>Mean Latency</div>
           <div className={classes.db}>Database</div>
         </div>
+        {status && (
+          <div className={classes.row}>
+            <div className={classes.status}>{status}</div>
+          </div>
+        )}
         {top.map((q: any) => (
           <div key={`${q.queryid}/${q.datname}`} className={classes.row}>
             <div className={classes.query}>

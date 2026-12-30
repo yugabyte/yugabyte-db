@@ -10,18 +10,17 @@ export const useProviders = () => {
 };
 
 // Looks up numCores/memSizeGB for each node's instance type; react-query dedupes per provider.
-export const useInstanceSpecs = (nodeTypes: NodeType[]) => {
+export const useInstanceSpecs = (nodeTypes: NodeType[], arch?: string) => {
   const providerUUIDs = Array.from(new Set(nodeTypes.map((n) => n.providerUUID)));
   const results = useQueries(
     providerUUIDs.map((uuid) => ({
-      queryKey: instanceTypeQueryKey.provider(uuid),
-      queryFn: () => api.fetchInstanceTypes(uuid)
+      queryKey: [...instanceTypeQueryKey.provider(uuid), arch],
+      queryFn: () => api.fetchInstanceTypes(uuid, arch)
     }))
   );
   const specOf = (n: NodeType) =>
     results[providerUUIDs.indexOf(n.providerUUID)]?.data?.find(
       (t) => t.instanceTypeCode === n.instanceType
     );
-  const loaded = results.every((r) => r.data);
-  return { specOf, loaded };
+  return { specOf };
 };

@@ -21,11 +21,13 @@ import {
   getNodeTypes,
   getPodCounts,
   getPodSpec,
+  getPodType,
   getPrimaryCluster,
   getReadReplicaCluster,
   hasOnPrem,
   isDedicated,
-  isKubernetes
+  isKubernetes,
+  plural
 } from './utils';
 
 const useStyles = makeStyles({
@@ -49,7 +51,6 @@ const useStyles = makeStyles({
   info: { color: '#6D7C88', fontSize: 11.5, marginLeft: 4 }
 });
 
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 // Seven or more groups no longer fit one row in the designs, which wrap after five.
 const MAX_COLUMNS = 5;
 const WRAP_AT = 7;
@@ -81,20 +82,29 @@ export const InfraSummaryCard: FC<{ universe: Universe; hasSettingsTab: boolean 
 
   const tserverTypes = clusters.map((c) => getNodeTypes(universe, c));
   const masterTypes = dedicated && !k8s ? getNodeTypes(universe, primary, 'MASTER') : [];
-  const { specOf, loaded } = useInstanceSpecs([...tserverTypes.flat(), ...masterTypes]);
+  const podTypes = k8s
+    ? clusters.flatMap((c) => [getPodType(c, 'TSERVER'), getPodType(c, 'MASTER')])
+    : [];
+  const { specOf } = useInstanceSpecs(
+    [...tserverTypes.flat(), ...masterTypes, ...podTypes],
+    info?.arch
+  );
 
   const nodeTags = (n: number, types: typeof masterTypes) => {
     const tags = [plural(n, 'node')];
-    if (loaded) {
-      tags.push(`${types.reduce((s, t) => s + (specOf(t)?.numCores ?? 0), 0)} vCPU`);
-      tags.push(`${types.reduce((s, t) => s + (specOf(t)?.memSizeGB ?? 0), 0)} GB RAM`);
+    const specs = types.map(specOf);
+    // A partial total would look real, so show none if any type is unknown.
+    if (specs.length && specs.every(Boolean)) {
+      tags.push(`${specs.reduce((s, t) => s + t!.numCores, 0)} vCPU`);
+      tags.push(`${specs.reduce((s, t) => s + t!.memSizeGB, 0)} GB RAM`);
     }
     return tags;
   };
   // Pods are sized by a per-pod spec rather than an instance type, and the designs omit RAM for them.
   const podTags = (cluster: typeof primary, role: 'TSERVER' | 'MASTER') => {
     const n = getPodCounts(universe, cluster)[role];
-    const cpu = getPodSpec(cluster, role)?.cpu_core_count;
+    const cpu =
+      getPodSpec(cluster, role)?.cpuCoreCount ?? specOf(getPodType(cluster, role))?.numCores;
     return [plural(n, 'pod'), ...(cpu != null ? [`${n * cpu} vCPU`] : [])];
   };
   const tserverTags = (cluster: typeof primary, i: number) =>

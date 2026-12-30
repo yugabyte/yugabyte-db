@@ -4,6 +4,7 @@ import { FC } from 'react';
 import { useSelector } from 'react-redux';
 import { makeStyles } from '@material-ui/core';
 import moment from 'moment';
+import { getPromiseState } from '../../../../../utils/PromiseUtils';
 import HealthyIcon from '../../../../assets/overview/health-healthy.svg';
 import UnhealthyIcon from '../../../../assets/overview/health-unhealthy.svg';
 import NotCompletedIcon from '../../../../assets/overview/health-not-completed.svg';
@@ -69,7 +70,10 @@ export const HealthCheckCard: FC<Props> = ({
   universePaused
 }) => {
   const classes = useStyles();
-  const report = healthCheck?.data?.length ? healthCheck.data[healthCheck.data.length - 1] : null;
+  // Not loaded yet, or the request failed.
+  const fetched = !!healthCheck && getPromiseState(healthCheck).isSuccess();
+  const report =
+    fetched && healthCheck.data?.length ? healthCheck.data[healthCheck.data.length - 1] : null;
   // A report with no node entries checked nothing.
   const last = report?.data?.length ? report : null;
   // Fetched instead of the health check when the health feature is disabled.
@@ -79,7 +83,12 @@ export const HealthCheckCard: FC<Props> = ({
 
   // Same three-state DB check as the design: not completed / unhealthy / healthy.
   const db: { Heart: FC<any>; Icon: FC<any>; text: string; tone: Tone } = !last
-    ? { Heart: NotCompletedIcon, Icon: NoneIcon, text: 'No completed check', tone: 'neutral' }
+    ? {
+        Heart: NotCompletedIcon,
+        Icon: NoneIcon,
+        text: fetched ? 'No completed check' : 'Status unavailable',
+        tone: 'neutral'
+      }
     : errors
       ? {
           Heart: UnhealthyIcon,

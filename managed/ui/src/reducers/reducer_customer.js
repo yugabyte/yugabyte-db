@@ -399,7 +399,7 @@ export default function (state = INITIAL_STATE, action) {
         ...state,
         alerts: {
           alertsList: [],
-          // Null so a failed fetch doesn't read as "no alerts".
+          // Null lets the redesigned Health Check card tell a failed fetch from "no alerts".
           updated: null
         }
       };

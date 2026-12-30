@@ -321,6 +321,10 @@ class UniverseDetail extends Component {
       !isUpdateInProgress &&
         !universePaused &&
         this.props.getUniverseLbState(this.props.params.uuid);
+      const { features } = this.props.customer.currentCustomer.data;
+      if (!isDisabled(features, 'universes.details.health')) {
+        this.props.getHealthCheck(this.props.params.uuid);
+      }
     }
     if (
       getPromiseState(currentUniverse).isSuccess() &&

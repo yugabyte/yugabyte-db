@@ -167,7 +167,8 @@ export const KeyMetricsCard: FC<{
   const sum = (f: 'used' | 'size' | 'free') => {
     const value = tserverDisk[f];
     if (!masterDisk || value === undefined) return value;
-    return value + (masterDisk[f] ?? 0);
+    const master = masterDisk[f];
+    return master === undefined ? undefined : value + master;
   };
   const [used, size, free] = [sum('used'), sum('size'), sum('free')];
   const cpuTraces = [

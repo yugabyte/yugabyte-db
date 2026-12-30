@@ -53,7 +53,7 @@ export const useLiveQueriesApi = ({ universeUUID }) => {
 };
 
 export const useSlowQueriesApi = ({ universeUUID, enabled, defaultStaleTime = 60000 }) => {
-  const { refetch, isFetching, data } = useQuery(
+  const { refetch, isFetching, isError, data } = useQuery(
     ['getSlowQueries', universeUUID],
     () => fetchSlowQueries(universeUUID),
     {
@@ -85,6 +85,7 @@ export const useSlowQueriesApi = ({ universeUUID, enabled, defaultStaleTime = 60
     lastStatsResetTimestamp,
     errors,
     loading: isFetching,
+    isError,
     getSlowQueries: refetch
   };
 };

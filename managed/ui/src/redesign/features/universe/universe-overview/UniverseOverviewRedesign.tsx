@@ -10,6 +10,7 @@ import {
   getHealthCheck,
   getHealthCheckResponse
 } from '../../../../actions/universe';
+import { YBErrorIndicator, YBLoading } from '../../../../components/common/indicators';
 import { isDisabled } from '../../../../utils/LayoutUtils';
 import { TargetType, Task, TaskState } from '../../tasks/dtos';
 import { InfraSummaryCard } from './redesign/InfraSummaryCard';
@@ -58,7 +59,7 @@ export const UniverseOverviewRedesign: FC<Props> = ({
   const isHealthDisabled = useSelector((state: any) =>
     isDisabled(state.customer.currentCustomer.data.features, 'universes.details.health')
   );
-  const { data: universe, refetch } = useGetUniverse(universeUUID);
+  const { data: universe, isLoading, refetch } = useGetUniverse(universeUUID);
   const tasks = useSelector((state: any) =>
     (state.tasks.customerTaskList as Task[] | undefined)?.filter(
       (task) => task.targetUUID === universeUUID
@@ -98,7 +99,10 @@ export const UniverseOverviewRedesign: FC<Props> = ({
     }
   }, [isTaskRunning, createTaskStatus, refetch, dispatch, universeUUID, isHealthDisabled]);
 
-  if (!universe) return null;
+  if (isLoading) return <YBLoading />;
+  if (!universe) {
+    return <YBErrorIndicator customErrorMessage="Could not load the universe overview." />;
+  }
   const primary = getPrimaryCluster(universe);
 
   return (

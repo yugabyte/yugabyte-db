@@ -25,7 +25,8 @@ import {
   getMapRegionPins,
   getPrimaryCluster,
   getReadReplicaCluster,
-  isDedicated
+  isDedicated,
+  plural
 } from './utils';
 
 const useStyles = makeStyles({
@@ -68,8 +69,6 @@ const MAP_CONTAINER_PROPS = {
 // the select opens on mousedown, which has to keep bubbling to React.
 const isolateFromMap = (el: HTMLDivElement | null) =>
   el?.addEventListener('dblclick', (e) => e.stopPropagation());
-
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 const stats = (clouds: CloudPlacement[]) => {
   const sum = (f: 'regions' | 'azs' | 'nodes') => clouds.reduce((n, c) => n + c[f], 0);

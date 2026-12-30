@@ -1,7 +1,13 @@
 // Copyright YugabyteDB, Inc.
 
 import { FC } from 'react';
+import { useDispatch } from 'react-redux';
+import { useTranslation } from 'react-i18next';
 import { makeStyles } from '@material-ui/core';
+import { YBButton } from '@yugabyte-ui-library/core';
+import { openDialog } from '../../../../../actions/modal';
+import { ImageBundleDefaultTag } from '../../../../features-v2/universe/create-universe/fields';
+import { ImageBundleType } from '../../universe-form/utils/dto';
 import { ClusterSpec, Universe } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { CloudIcon } from './CloudIcon';
 import { DrillLink, OverviewCard } from './OverviewCard';
@@ -10,6 +16,7 @@ import {
   getImageBundleUUID,
   getNodeTypes,
   getPodSpec,
+  getPodType,
   getPrimaryCluster,
   getReadReplicaCluster,
   isDedicated,
@@ -46,18 +53,23 @@ interface Row {
   instance: string;
   master: string;
   linux?: string;
+  linuxRetired?: boolean;
 }
 
-const podLabel = (spec?: { cpu_core_count?: number; memory_gib?: number }) =>
-  spec?.cpu_core_count != null && spec.memory_gib != null
-    ? `${spec.cpu_core_count} vCPU / ${spec.memory_gib} GB pod`
-    : '-';
+const podLabel = (cluster: ClusterSpec, role: 'TSERVER' | 'MASTER') => {
+  const spec = getPodSpec(cluster, role);
+  return spec
+    ? `${spec.cpuCoreCount} vCPU / ${spec.memoryGib} GB pod`
+    : getPodType(cluster, role).instanceType || '-';
+};
 
 export const InstanceConfigCard: FC<{ universe: Universe; hasSettingsTab: boolean }> = ({
   universe,
   hasSettingsTab
 }) => {
   const classes = useStyles();
+  const dispatch = useDispatch();
+  const { t } = useTranslation();
   const universeUUID = universe.info?.universe_uuid;
   const providers = useProviders();
   const primary = getPrimaryCluster(universe)!;
@@ -73,8 +85,8 @@ export const InstanceConfigCard: FC<{ universe: Universe; hasSettingsTab: boolea
       return [
         {
           key: cluster.uuid ?? 'k8s',
-          instance: podLabel(getPodSpec(cluster, 'TSERVER')),
-          master: isPrimary ? podLabel(getPodSpec(cluster, 'MASTER')) : ''
+          instance: podLabel(cluster, 'TSERVER'),
+          master: isPrimary ? podLabel(cluster, 'MASTER') : ''
         }
       ];
     }
@@ -97,7 +109,8 @@ export const InstanceConfigCard: FC<{ universe: Universe; hasSettingsTab: boolea
         code: n.code,
         instance: n.instanceType,
         master: cluster === primary ? master || '-' : '',
-        linux: bundle?.name ?? '-'
+        linux: bundle?.name ?? '-',
+        linuxRetired: bundle?.metadata?.type === ImageBundleType.YBA_DEPRECATED
       };
     });
   };
@@ -137,7 +150,29 @@ export const InstanceConfigCard: FC<{ universe: Universe; hasSettingsTab: boolea
               </span>
             </td>
             {dedicated && <td>{r.master}</td>}
-            {!k8s && <td>{r.linux}</td>}
+            {!k8s && (
+              <td>
+                <span className={classes.type}>
+                  {r.linux}
+                  {r.linuxRetired && (
+                    <>
+                      <ImageBundleDefaultTag
+                        text={t('retired', { keyPrefix: 'linuxVersion.upgradeModal' })}
+                        icon={<></>}
+                        tooltip={t('retiredTooltip', { keyPrefix: 'linuxVersion.upgradeModal' })}
+                      />
+                      <YBButton
+                        variant="ghost"
+                        dataTestId="InstanceConfigCard-UpgradeLinux"
+                        onClick={() => dispatch(openDialog('linuxVersionUpgradeModal'))}
+                      >
+                        {t('upgrade', { keyPrefix: 'common' })}
+                      </YBButton>
+                    </>
+                  )}
+                </span>
+              </td>
+            )}
           </tr>
         ))}
       </tbody>

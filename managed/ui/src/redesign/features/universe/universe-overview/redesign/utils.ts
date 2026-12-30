@@ -6,7 +6,9 @@ import {
   Universe
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import {
+  countNodesInCloud,
   getClusterByType,
+  getK8sResourceSpecFromNodeSpec,
   isKubernetesCluster
 } from '../../../../features-v2/universe/edit-universe/EditUniverseUtils';
 import {
@@ -42,7 +44,7 @@ export const getClouds = (cluster?: ClusterSpec): CloudPlacement[] =>
       providerUUID: cloud.uuid,
       regions: cloud.region_list.length,
       azs: azs.length,
-      nodes: azs.reduce((n, az) => n + az.num_nodes_in_az, 0)
+      nodes: countNodesInCloud(cloud)
     };
   });
 
@@ -52,10 +54,22 @@ export const isKubernetes = isKubernetesCluster;
 export const isDedicated = (cluster?: ClusterSpec) =>
   !!(cluster?.dedicated_nodes ?? cluster?.node_spec?.dedicated_nodes) || isKubernetes(cluster);
 
+// The master falls back to the tserver spec, as on the Settings page.
 export const getPodSpec = (cluster: ClusterSpec, role: 'TSERVER' | 'MASTER') =>
-  role === 'MASTER'
-    ? cluster.node_spec?.k8s_master_resource_spec
-    : cluster.node_spec?.k8s_tserver_resource_spec;
+  (role === 'MASTER' ? getK8sResourceSpecFromNodeSpec(cluster.node_spec, 'master') : null) ??
+  getK8sResourceSpecFromNodeSpec(cluster.node_spec, 'tserver');
+
+// Pods without a resource spec are sized by instance type.
+export const getPodType = (cluster: ClusterSpec, role: 'TSERVER' | 'MASTER'): NodeType => ({
+  code: 'kubernetes',
+  providerUUID: getClouds(cluster)[0]?.providerUUID ?? '',
+  instanceType:
+    (role === 'MASTER' ? cluster.node_spec?.master : cluster.node_spec?.tserver)?.instance_type ??
+    cluster.node_spec?.instance_type ??
+    ''
+});
+
+export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 export const getPodCounts = (universe: Universe, cluster: ClusterSpec) => {
   const nodes = (universe.info?.node_details_set ?? []).filter(
