@@ -37,12 +37,14 @@ if(OD_BUILD_TESTS AND NOT YB_BUILD_ROOT)
     message(FATAL_ERROR "OD_BUILD_TESTS needs YB_BUILD_ROOT, the tests are built only as part of yugabyte-db")
 endif()
 
-# YB: Compiler flags of the pooler, machinarium and kiwi, whoever builds them. An
-# embedding project's own flags, such as yugabyte-db's -Werror, apply as well.
+# YB: Compiler flags of the pooler, machinarium and kiwi, whoever builds them.
+# Warnings are errors in every build, standalone or embedded. An embedding
+# project's own flags apply as well.
 #
 # Flags common to C and C++.
 # TODO: Add -Werror=strict-prototypes
 add_compile_options(
+    -Werror
     -Werror=enum-conversion
     -Wformat-nonliteral
     -Wno-missing-field-initializers
@@ -72,6 +74,14 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         # https://gist.github.com/mbautin/c4d4193ff1c2c310ff6ed4d8a01bd385
         add_compile_options(-Wno-address)
     endif()
+    # TODO: Fix the code and make these two errors again. GCC (seen with 13, -O2)
+    # reports them for the memcpy() in od_hba_reload() (sources/hba.c) and for
+    # route_oid in yb_handle_oid_pkt_server() (sources/yb_oid_entry.c).
+    # yugabyte-db's own GCC build turns both warnings off globally (the second only
+    # in fastdebug and release).
+    add_compile_options(
+        -Wno-error=array-bounds
+        -Wno-error=maybe-uninitialized)
 endif()
 
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${OD_EXTRA_EXE_LINKER_FLAGS}")
