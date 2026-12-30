@@ -108,7 +108,8 @@ only bind under backlog.
   sent is confirmed, so from a live publisher they come between almost every pair of
   transactions. Their reply confirms only what is committed locally (below);
 - before any message but BEGIN, COMMIT, INSERT, UPDATE, DELETE, RELATION, TYPE and MESSAGE.
-  Stream and two-phase messages then run as in phase 1, on a closed batch. ORIGIN, which a
+  Streamed and two-phase transactions then run on a closed batch, unbuffered, each in its own
+  local transaction at the session default isolation, as without batching. ORIGIN, which a
   cascading PostgreSQL publisher sends after BEGIN, closes it too: upstream's
   `apply_handle_origin` refuses one inside an open local transaction;
 - at a BEGIN after any change of the shared catalog version (`YbGetSharedCatalogVersion()`
@@ -364,8 +365,10 @@ one read saved per table per batch.
 - **Tablesync.** No batch forms while any table is not READY. State changes run in
   `ProcessSyncingRelations()`, between batches. A tablesync worker buffers its catch-up
   transactions but never groups them.
-- **Streamed and two-phase transactions.** They close the open batch first and run as in phase
-  1. `apply_handle_stream_stop()` commits a transaction of its own, so stream chunks cannot sit
+- **Streamed and two-phase transactions.** They close the open batch first and run unbuffered,
+  each in its own local transaction, as without batching: only `apply_handle_begin()` turns
+  buffering on. That includes a large transaction a publisher streams with `streaming` on.
+  `apply_handle_stream_stop()` commits a transaction of its own, so stream chunks cannot sit
   inside a batch.
 - **Locks.** The batch holds its table locks and row intents until it commits, so local DDL on
   a replicated table waits up to one batch.

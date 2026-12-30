@@ -6,7 +6,8 @@ under upstream PostgreSQL apply? Upstream commits one local transaction per remo
 each change at READ COMMITTED with a new snapshot, and finds the row to change with a
 dirty-snapshot index scan followed by a lock taken with the latest snapshot
 (`RelationFindReplTupleByIndex`). Phase 1 runs each remote transaction's local transaction at
-REPEATABLE READ with buffered writes.
+REPEATABLE READ with buffered writes, except streamed and two-phase transactions, which run
+unbuffered as without batching.
 Phase 2 applies several remote transactions in one such local transaction.
 Phase 3 reads the rows of a window of changes at once.
 
