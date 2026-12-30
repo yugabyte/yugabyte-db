@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+
+#ifdef YB_HAVE_PG_TLS_BACKEND
 #include "yb_pg_tls_link_support.h"
 
 /* YB: Defined in be-secure-openssl.c when built under YB_CONN_MGR. */
@@ -29,6 +31,65 @@ static bool yb_full_tls_handshake(void)
 	}
 	return cached != 0;
 }
+
+/*
+ * YB: Build the server context with Postgres's be_tls_init(). Returns NULL on
+ * failure, with the reason recorded on io.
+ *
+ * be_tls_init() reads process-wide Postgres GUC globals and installs the
+ * context it builds into the process-wide SSL_context, but contexts are cached
+ * per worker thread, so several workers can reach this point at once.  Hold the
+ * lock across bind -> init -> take so a second worker cannot overwrite the
+ * globals mid-init or free a context another worker is about to claim.
+ */
+static SSL_CTX *yb_pg_tls_create_server_context(mm_io_t *io)
+{
+	SSL_CTX *ctx = NULL;
+	int rc;
+
+	pthread_mutex_lock(&yb_pg_tls_link_support_lock);
+	if (io->tls)
+		yb_mm_tls_bind_pg_ssl_globals(io->tls);
+	yb_pg_tls_set_current_io(io);
+	rc = be_tls_init(true);
+	if (rc == 0) {
+		ctx = yb_be_tls_take_context();
+		if (ctx == NULL)
+			yb_pg_tls_report_error(
+				"be_tls_init() produced no SSL_CTX");
+	} else if (!io->tls_error) {
+		yb_pg_tls_report_error("be_tls_init() failed");
+	}
+	yb_pg_tls_set_current_io(NULL);
+	pthread_mutex_unlock(&yb_pg_tls_link_support_lock);
+
+	if (ctx == NULL)
+		return NULL;
+	SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
+	SSL_CTX_set_mode(ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+	SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS);
+	/*
+	 * No SSL_CTX_set_session_id_context() or
+	 * SSL_OP_CIPHER_SERVER_PREFERENCE here: be_tls_init() already sets
+	 * SSL_SESS_CACHE_OFF and SSL_OP_NO_TICKET, and re-applies
+	 * SSL_OP_CIPHER_SERVER_PREFERENCE itself when
+	 * ssl_prefer_server_ciphers is on.  Do not re-add them.
+	 */
+	return ctx;
+}
+#else
+/* YB: Without Postgres's TLS backend, machinarium builds the server context. */
+static bool yb_full_tls_handshake(void)
+{
+	return false;
+}
+
+static SSL_CTX *yb_pg_tls_create_server_context(mm_io_t *io)
+{
+	(void)io;
+	return NULL;
+}
+#endif
 
 #if !USE_BORINGSSL && (OPENSSL_VERSION_NUMBER < 0x10100000L)
 
@@ -151,7 +212,12 @@ static inline void mm_tls_error(mm_io_t *io, int ssl_rc, char *fmt, ...)
 {
 	/* get error description */
 	unsigned int error;
-	error = SSL_get_error(io->tls_ssl, ssl_rc);
+	/*
+	 * YB: There is no SSL object yet if building the SSL_CTX failed. Some
+	 * OpenSSL versions dereference it when the error queue is empty.
+	 */
+	error = io->tls_ssl ? SSL_get_error(io->tls_ssl, ssl_rc) :
+			      SSL_ERROR_SSL;
 	switch (error) {
 	case SSL_ERROR_NONE:
 	case SSL_ERROR_ZERO_RETURN:
@@ -247,49 +313,15 @@ SSL_CTX *mm_tls_get_context(mm_io_t *io, int is_client)
 	/*
 	 * YB: From Client to conn mgr: Postgres be_tls_init() owns the SSL_CTX.
 	 * From conn mgr to Postgres: unchanged machinarium client setup.
-	 *
-	 * be_tls_init() reads process-wide Postgres GUC globals and installs the
-	 * context it builds into the process-wide SSL_context, but the cache
-	 * above is per worker thread, so several workers can reach this point at
-	 * once.  Hold the lock across bind -> init -> take so a second worker
-	 * cannot overwrite the globals mid-init or free a context another worker
-	 * is about to claim.
 	 */
 	if (is_client) {
 		ssl_method = (SSL_METHOD *)SSLv23_client_method();
 	}
 	else {
 		if (yb_full_tls_handshake()) {
-			int rc;
-
-			pthread_mutex_lock(&yb_pg_tls_link_support_lock);
-			if (io->tls)
-				yb_mm_tls_bind_pg_ssl_globals(io->tls);
-			yb_pg_tls_set_current_io(io);
-			rc = be_tls_init(true);
-			if (rc == 0) {
-				ctx = yb_be_tls_take_context();
-				if (ctx == NULL)
-					yb_pg_tls_report_error(
-						"be_tls_init() produced no SSL_CTX");
-			} else if (!io->tls_error) {
-				yb_pg_tls_report_error("be_tls_init() failed");
-			}
-			yb_pg_tls_set_current_io(NULL);
-			pthread_mutex_unlock(&yb_pg_tls_link_support_lock);
-
+			ctx = yb_pg_tls_create_server_context(io);
 			if (ctx == NULL)
 				goto error;
-			SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
-			SSL_CTX_set_mode(ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-			SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS);
-			/*
-			* No SSL_CTX_set_session_id_context() or
-			* SSL_OP_CIPHER_SERVER_PREFERENCE here: be_tls_init() already sets
-			* SSL_SESS_CACHE_OFF and SSL_OP_NO_TICKET, and re-applies
-			* SSL_OP_CIPHER_SERVER_PREFERENCE itself when
-			* ssl_prefer_server_ciphers is on.  Do not re-add them.
-			*/
 			goto cache;
 		}
 		ssl_method = (SSL_METHOD *)SSLv23_server_method();
@@ -946,8 +978,22 @@ int mm_tls_read(mm_io_t *io, char *buf, int size)
 }
 
 /*
+ * YB: Whether this build has Postgres's TLS backend. Without it, machinarium
+ * builds every server context and does not read the protocol, cipher, ECDH, DH,
+ * CRL and passphrase settings.
+ */
+MACHINE_API int yb_machine_tls_has_pg_backend(void)
+{
+#ifdef YB_HAVE_PG_TLS_BACKEND
+	return 1;
+#else
+	return 0;
+#endif
+}
+
+/*
  * YB: build the server context once at startup, as the postmaster does, so
- * settings be_tls_init() rejects stop conn mgr from starting rather than fail
+ * settings that cannot work stop conn mgr from starting rather than fail
  * every client handshake. Worker threads still build their own lazily.
  */
 MACHINE_API int yb_machine_tls_validate_server_context(machine_tls_t *obj,
@@ -955,8 +1001,8 @@ MACHINE_API int yb_machine_tls_validate_server_context(machine_tls_t *obj,
 {
 	mm_io_t io;
 
-	/* The machinarium-managed path's errors need an SSL object; skip it. */
-	if (!yb_full_tls_handshake())
+	/* Builds that can opt out of be_tls_init() skip the check when they do. */
+	if (yb_machine_tls_has_pg_backend() && !yb_full_tls_handshake())
 		return 0;
 
 	memset(&io, 0, sizeof(io));

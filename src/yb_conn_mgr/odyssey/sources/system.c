@@ -472,8 +472,8 @@ static inline od_retcode_t od_system_server_start(od_system_t *system,
 		}
 
 		/*
-		 * YB: like the postmaster, refuse to start conn mgr if be_tls_init()
-		 * rejects the TLS settings.
+		 * YB: like the postmaster, refuse to start conn mgr if no SSL_CTX can
+		 * be built from the TLS settings.
 		 * od_error() only queues to the logger thread; sleep so it can write
 		 * the error before exit().
 		 */

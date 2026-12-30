@@ -23,6 +23,18 @@ project(odyssey C)
 #                              a pooler built with it refuses to start.
 #   YB_OD_PLATFORM_LIBRARIES   libraries these sources need
 #
+# PostgreSQL's TLS backend, for building the client-facing SSL_CTX the way
+# PostgreSQL does. It takes a be-secure-openssl.c that supports YB_CONN_MGR,
+# which only YugabyteDB's has. Default: machinarium builds the SSL_CTX. It has no
+# CRLs, protocol limits, cipher list, ECDH curve, DH parameters or passphrase
+# command, so the pooler then refuses to start if a listen section with TLS sets
+# one of these. It always prefers the server's cipher order, whatever
+# yb_tls_prefer_server_ciphers says.
+#   OD_PG_TLS_BACKEND_SOURCE        path of be-secure-openssl.c
+#   OD_PG_TLS_BACKEND_DEFINITIONS   compile definitions, for this file only
+#   OD_PG_TLS_BACKEND_COMPILE_FLAGS compiler flags (a string), likewise
+#   OD_PG_TLS_BACKEND_INCLUDE_DIRS  include directories, likewise
+#
 # Linking and targets:
 #   OD_EXTRA_EXE_LINKER_FLAGS  linker flags (a string)
 #   OD_EXTRA_LIBRARIES         libraries to link the pooler with
@@ -314,6 +326,7 @@ message(STATUS "POSTGRESQL_LIBRARY:     ${POSTGRESQL_LIBRARY}")
 message(STATUS "POSTGRESQL_LIBPGPORT:   ${POSTGRESQL_LIBPGPORT}")
 message(STATUS "PG_VERSION_NUM:         ${PG_VERSION_NUM}")
 message(STATUS "PQ_LIBRARY:             ${PQ_LIBRARY}")
+message(STATUS "PG_TLS_BACKEND_SOURCE:  ${OD_PG_TLS_BACKEND_SOURCE}")
 message(STATUS "USE_BORINGSSL:          ${USE_BORINGSSL}")
 message(STATUS "BORINGSSL_ROOT_DIR:     ${BORINGSSL_ROOT_DIR}")
 message(STATUS "BORINGSSL_INCLUDE_DIR:  ${BORINGSSL_INCLUDE_DIR}")
