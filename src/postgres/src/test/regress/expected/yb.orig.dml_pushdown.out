@@ -1756,16 +1756,15 @@ EXPLAIN (COSTS FALSE) UPDATE single_row_not_null_constraints SET v2 = v2 + null 
    ->  Result single_row_not_null_constraints
 (2 rows)
 
+EXPLAIN (COSTS FALSE) UPDATE single_row_check_constraints SET v2 = 2 WHERE k = 1;
+                QUERY PLAN                 
+-------------------------------------------
+ Update on single_row_check_constraints
+   ->  Result single_row_check_constraints
+(2 rows)
+
 -- Below statements should all NOT USE single-row.
 EXPLAIN (COSTS FALSE) UPDATE single_row_check_constraints SET v1 = 2 WHERE k = 1;
-                                        QUERY PLAN                                        
-------------------------------------------------------------------------------------------
- Update on single_row_check_constraints
-   ->  Index Scan using single_row_check_constraints_pkey on single_row_check_constraints
-         Index Cond: (k = 1)
-(3 rows)
-
-EXPLAIN (COSTS FALSE) UPDATE single_row_check_constraints SET v2 = 2 WHERE k = 1;
                                         QUERY PLAN                                        
 ------------------------------------------------------------------------------------------
  Update on single_row_check_constraints
@@ -1828,7 +1827,7 @@ SELECT * FROM single_row_not_null_constraints ORDER BY k;
 -- Should fail constraint check.
 UPDATE single_row_not_null_constraints SET v2 = v2 + null WHERE k = 1;
 ERROR:  null value in column "v2" of relation "single_row_not_null_constraints" violates not-null constraint
-DETAIL:  Failing row contains (1, null, null).
+DETAIL:  Failing row contains (1, 2, null).
 -- Should update 0 rows (non-existent key).
 UPDATE single_row_not_null_constraints SET v2 = v2 + 2 WHERE k = 4;
 SELECT * FROM single_row_not_null_constraints ORDER BY k;
@@ -2494,7 +2493,7 @@ SELECT * FROM single_row_default_col ORDER BY k;
 -- Setting b to null should not be allowed.
 UPDATE single_row_default_col SET b = NULL, c = 5 WHERE k = 3;
 ERROR:  null value in column "b" of relation "single_row_default_col" violates not-null constraint
-DETAIL:  Failing row contains (3, null, null, 5).
+DETAIL:  Failing row contains (3, 4, null, 5).
 SELECT * FROM single_row_default_col ORDER BY k;
  k | a | b  | c 
 ---+---+----+---
@@ -2554,7 +2553,7 @@ SELECT * FROM single_row_default_col ORDER BY k;
 -- Setting b to null should not be allowed.
 UPDATE single_row_default_col SET b = NULL, c = 5 WHERE k = 3;
 ERROR:  null value in column "b" of relation "single_row_default_col" violates not-null constraint
-DETAIL:  Failing row contains (3, null, null, 5).
+DETAIL:  Failing row contains (3, 4, null, 5).
 SELECT * FROM single_row_default_col ORDER BY k;
  k | a | b  | c 
 ---+---+----+---

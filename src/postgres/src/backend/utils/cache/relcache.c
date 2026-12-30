@@ -1905,6 +1905,7 @@ YbCheckNNConstraintFetch(Relation relation, const YbTupleCache *pg_constraint_ca
 			check[found].ccname =
 				MemoryContextStrdup(CacheMemoryContext, NameStr(conform->conname));
 			check[found].ccbin = MemoryContextStrdup(CacheMemoryContext, s);
+			check[found].yb_ccoid = conform->oid;
 			pfree(s);
 			found++;
 		}
@@ -8671,6 +8672,7 @@ CheckNNConstraintFetch(Relation relation)
 			check[found].ccname = MemoryContextStrdup(CacheMemoryContext,
 													  NameStr(conform->conname));
 			check[found].ccbin = MemoryContextStrdup(CacheMemoryContext, s);
+			check[found].yb_ccoid = conform->oid;
 
 			pfree(s);
 			found++;

@@ -23,18 +23,27 @@
 
 #include "access/htup_details.h"
 #include "access/relation.h"
+#include "access/sysattr.h"
+#include "access/tupdesc.h"
+#include "catalog/partition.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
+#include "catalog/pg_yb_catalog_version.h"
 #include "catalog/yb_catalog_version.h"
 #include "executor/ybExpr.h"
+#include "nodes/bitmapset.h"
 #include "nodes/execnodes.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodes.h"
+#include "nodes/parsenodes.h"
 #include "nodes/pathnodes.h"
 #include "nodes/plannodes.h"
 #include "nodes/primnodes.h"
 #include "nodes/print.h"
+#include "optimizer/clauses.h"
+#include "optimizer/optimizer.h"
+#include "optimizer/plancat.h"
 #include "optimizer/ybplan.h"
 #include "parser/parsetree.h"
 #include "pg_yb_utils.h"
@@ -1176,4 +1185,458 @@ yb_get_federated_tserver_uuid_attno(Oid relid)
 						get_rel_name(relid))));
 
 	return attno;
+}
+
+/*
+ * What one row check of a write that doesn't read the stored row needs.
+ */
+typedef enum YbRowCheckResult
+{
+	YB_ROW_CHECK_SKIP,			/* still holds: reads only unchanged columns */
+	YB_ROW_CHECK_IN_PG,			/* reads only values PG holds: test it in PG
+								 * before the write */
+	YB_ROW_CHECK_READ_FIRST,	/* needs the stored row */
+} YbRowCheckResult;
+
+/*
+ * Function to classify whether a NOT NULL constraint on the given table
+ * column can be skipped entirely, or can skip reading the original row.
+ */
+static YbRowCheckResult
+yb_classify_not_null(Relation rel, AttrNumber attnum,
+					 const Bitmapset *changed_attrs,
+					 const Bitmapset *new_value_attrs)
+{
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	Form_pg_attribute att PG_USED_FOR_ASSERTS_ONLY = TupleDescAttr(tupdesc, attnum - 1);
+	CompactAttribute *compact_att = TupleDescCompactAttr(tupdesc, attnum - 1);
+	int			attr = attnum - YBGetFirstLowInvalidAttributeNumber(rel);
+
+	Assert(att->attnotnull && !att->attisdropped);
+
+	/*
+	 * The UPDATE that increments the catalog version on a DDL must not read the
+	 * row, or concurrent DDLs in different databases conflict.  The planner
+	 * pushes down its expressions for the same reason, and they can't be NULL.
+	 */
+	if (RelationGetRelid(rel) == YBCatalogVersionRelationId &&
+		yb_is_calling_internal_sql_for_ddl)
+		return YB_ROW_CHECK_SKIP;
+
+	/*
+	 * PG can test an updated column only if it holds the new value.
+	 * If the value is computed in DocDB or the column is a virtual generated
+	 * column (which always counts as changed), the check requires the original
+	 * row to be scanned first.
+	 */
+	if (bms_is_member(attr, changed_attrs))
+		return bms_is_member(attr, new_value_attrs) ? YB_ROW_CHECK_IN_PG : YB_ROW_CHECK_READ_FIRST;
+
+	/*
+	 * An unchanged column keeps its stored value. If the constraint is valid,
+	 * it is guaranteed that the stored value isn't NULL, so there is nothing to
+	 * test.
+	 *
+	 * ALTER TABLE ... ADD CONSTRAINT ... NOT NULL ... NOT VALID doesn't check
+	 * the rows already in the table, so the stored value may be NULL.
+	 * PostgreSQL still enforces the constraint on every row written from then
+	 * on, and rejects an UPDATE of such a row even if it SETs only other
+	 * columns.
+	 */
+	return (compact_att->attnullability == ATTNULLABLE_VALID ?
+			YB_ROW_CHECK_SKIP : YB_ROW_CHECK_READ_FIRST);
+}
+
+/*
+ * Function to classify whether the given CHECK constraint can skip reading the
+ * original row in UPDATE or INSERT ... ON CONFLICT ... DO UPDATE query.
+ */
+static YbRowCheckResult
+yb_classify_check(ConstrCheck *check, Relation rel, bool is_upsert,
+				  const Bitmapset *known_attrs,
+				  const Bitmapset *changed_attrs)
+{
+	Node	   *expr = stringToNode(check->ccbin);
+	AttrNumber	attr_offset = YBGetFirstLowInvalidAttributeNumber(rel);
+	Bitmapset  *attrs = NULL;
+	bool		reads_changed;
+
+	pull_varattnos_min_attr(expr, 1 /* varno */ , &attrs, attr_offset + 1);
+
+	/* CHECK (t IS NOT NULL) reads the whole row, so also what changes. */
+	reads_changed = (bms_overlap(attrs, changed_attrs) ||
+					 bms_is_member(InvalidAttrNumber - attr_offset, attrs));
+
+	/*
+	 * PostgreSQL runs every enforced CHECK on each updated row, whichever
+	 * columns changed.  As a YB optimization, an upsert skips one that must
+	 * give the same answer as it did for the stored row:
+	 * - it reads only unchanged columns;
+	 * - it is validated, so the stored row passed it;
+	 * - it is immutable, so the same values give the same answer.
+	 * A single-row UPDATE doesn't have this optimization yet, and reads the row
+	 * first instead.
+	 */
+	if (is_upsert && !reads_changed && check->ccvalid &&
+		!contain_mutable_functions(expr))
+		return YB_ROW_CHECK_SKIP;
+
+	/*
+	 * Testing it before the write also tests it for a row that may not exist,
+	 * for which PostgreSQL never would.  So it must have no side effects, and
+	 * must not raise an error that depends on the values, such as a division
+	 * by zero.  Leakproof functions promise the latter.
+	 */
+	if (bms_is_subset(attrs, known_attrs) &&
+		!contain_volatile_functions(expr) && !contain_leaked_vars(expr))
+		return YB_ROW_CHECK_IN_PG;
+
+	return YB_ROW_CHECK_READ_FIRST;
+}
+
+/*
+ * yb_update_modifies_partition_key
+ *
+ * Returns true if any column in the input bitmapset is a partition key column
+ * of any ancestor partitioned table.
+ * Note that ancestor partitioned tables may have non-overlapping partition keys
+ * as well as different column orderings. An update that modifies the partition
+ * key at any level counts as a cross-partition update and must be handled as a
+ * distributed transaction.
+ * For example:
+ * Root table: (k1 INT, k2 INT, v INT) PARTITION BY RANGE (k1)
+ * Mid-level table: (k2 INT, k1 INT, v INT) PARTITION BY RANGE (k2)
+ * Leaf table: (v INT, k1 INT, k2 INT)
+ * UPDATE leaf SET k1 = 10 WHERE k2 = 1;
+ */
+static bool
+yb_update_modifies_partition_key(Relation leaf_rel, Bitmapset *update_attrs)
+{
+	List	   *ancestors = get_partition_ancestors(RelationGetRelid(leaf_rel));
+	ListCell   *lc;
+	bool		result = false;
+
+	foreach(lc, ancestors)
+	{
+		Oid			ancestor_relid = lfirst_oid(lc);
+		Relation	ancestor_rel = RelationIdGetRelation(ancestor_relid);
+
+		result = yb_has_ancestor_partition_attrs(leaf_rel, ancestor_rel,
+												 update_attrs);
+
+		RelationClose(ancestor_rel);
+
+		if (result)
+			break;
+	}
+
+	list_free(ancestors);
+	return result;
+}
+
+/*
+ * Function to classify whether the partition constraint of the given leaf can
+ * be skipped.
+ */
+static YbRowCheckResult
+yb_classify_partition(Relation rel, Bitmapset *changed_attrs)
+{
+	/*
+	 * In most cases, the primary key of a leaf partition is a superset of the
+	 * partition key. However, it is possible that the two are non-overlapping
+	 * and in such cases, the primary key functions purely as a clustering key.
+	 * An example of this is when the root partition has no primary key while
+	 * leaf partition declare a partition level primary key:
+	 * CREATE TABLE root (part_key INT, cluster_key INT, v INT) PARTITION BY RANGE (part_key);
+	 * CREATE TABLE leaf PARTITION OF root (PRIMARY KEY (cluster_key)) FOR VALUES ...;
+	 *
+	 * In such cases, an update that modifies a partitioning key column could
+	 * result in the row being moved to a different partition. Disallow single
+	 * shard updates in such scenarios.
+	 */
+	if (yb_update_modifies_partition_key(rel, changed_attrs))
+		return YB_ROW_CHECK_READ_FIRST;
+
+	/*
+	 * The stored row satisfies the constraint, which has no NOT VALID form, so
+	 * it still holds.
+	 */
+	return YB_ROW_CHECK_SKIP;
+}
+
+static YbRowCheckResult
+yb_classify_wco(WithCheckOption *wco, Relation rel, Index varno,
+				bool is_upsert, const Bitmapset *key_attrs,
+				const Bitmapset *changed_attrs)
+{
+	Bitmapset  *attrs = NULL;
+
+	/*
+	 * TODO(kramanathan): Default to a scan for all checks that are not view
+	 * checks. Optimize this in the future.
+	 */
+	if (wco->kind != WCO_VIEW_CHECK)
+		return YB_ROW_CHECK_READ_FIRST;
+
+	/*
+	 * INSERT ... ON CONFLICT ... DO UPDATE works by pushing down the conflict
+	 * check. Since we can't push down the view check, default to scanning the
+	 * row first.
+	 */
+	if (is_upsert)
+		return YB_ROW_CHECK_READ_FIRST;
+
+	if (contain_volatile_functions(wco->qual))
+		return YB_ROW_CHECK_READ_FIRST;
+
+	/*
+	 * Skip the view check if the check only reads key columns. Single shard
+	 * updates guarantee that key columns are not modified.
+	 */
+	pull_varattnos_min_attr(wco->qual, varno, &attrs, YBGetFirstLowInvalidAttributeNumber(rel) + 1);
+	if (bms_is_subset(attrs, key_attrs) && !bms_overlap(attrs, changed_attrs))
+		return YB_ROW_CHECK_SKIP;
+
+	/* In all other cases, scan the row first. There are multiple optimization opportunities here */
+	return YB_ROW_CHECK_READ_FIRST;
+}
+
+/*
+ * YbClassifyRowChecks
+ *
+ * A row check is one that can be evaluated by looking at just one row. Row
+ * checks in PostgreSQL come in many flavors: NOT NULL constraints,
+ * CHECK constraints, partition constraints, row-level security policy, views
+ * with CHECK OPTION.
+ *
+ * Given a relation, this function determines if an UPDATE (or INSERT ... ON
+ * CONFLICT ... DO UPDATE) query can be executed without scanning the existing
+ * row(s) first, while preserving the guarantees provided by the row-level
+ * checks.
+ *
+ * Decide, for each row check of a write that doesn't read the stored row,
+ * whether it still holds, can be tested in PG before the write, or needs the
+ * stored row.  One check that needs the stored row makes the whole write read
+ * it first.  Only a check proven to hold goes on a skip list: see YbRowChecks.
+ *
+ * rel: the relation written: an ordinary table or a leaf partition, with a
+ * primary key.
+ * operation, on_conflict_action: the statement, either an UPDATE or an INSERT
+ * ... ON CONFLICT DO UPDATE.  For the latter, this is about the row DO UPDATE
+ * produces.  The proposed row is whole, so none of its checks may be skipped.
+ * update_attrs: the columns the write SETs.
+ * pushdown_attrs: the subset of update_attrs whose new value PG doesn't know,
+ * because DocDB computes it from the stored row.
+ * wcos: rel's WithCheckOptions, whose Vars use wco_varno.
+ *
+ * Assumptions about update_attrs and pushdown_attrs:
+ * - They hold user columns only, in rel's own numbering and not that of a
+ *   partition root (not checked).
+ * - They are complete: nothing else changes a column.  In particular, no BEFORE
+ *   ROW trigger fires, as it could change any column (not checked).
+ * - PG has the final value of each column in update_attrs but not in
+ *   pushdown_attrs before the write, converted to the column's type (not
+ *   checked).
+ * - No primary key column changes, either because it is SET or because it is
+ *   generated from a SET column (an error if one does).
+ *
+ * Assumptions about generated columns:
+ * - It doesn't matter which of them update_attrs has.  Those that change are
+ *   worked out here from the columns they read.  One that only appears in
+ *   SET g = DEFAULT doesn't change.
+ * - If a stored one changes, PG knows every column it reads, and the caller
+ *   computes it and puts it in the new row (an error if PG doesn't know them, or
+ *   for an upsert, whose request has no place for the value).  Its NOT NULL is
+ *   tested there, but a CHECK that reads it needs the stored row.
+ * - A virtual one always counts as changed, with an unknown value.
+ *
+ * Every column set here and in the result is offset by
+ * YBGetFirstLowInvalidAttributeNumber, as in ExecGetUpdatedCols.  So find the
+ * columns an expression reads with pull_varattnos_min_attr: pull_varattnos uses
+ * another offset.
+ *
+ * An UPDATE's caller must also make sure that the WHERE clause fixes the whole
+ * primary key.
+ *
+ * The planner calls this for a single-row UPDATE.  An upsert decides at
+ * executor startup, for the leaf relation it writes.
+ */
+YbRowChecks *
+YbClassifyRowChecks(Relation rel,
+					CmdType operation, OnConflictAction on_conflict_action,
+					Bitmapset *update_attrs, const Bitmapset *pushdown_attrs,
+					List *wcos, Index wco_varno)
+{
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	TupleConstr *constr = tupdesc->constr;
+	bool		is_upsert = (operation == CMD_INSERT && on_conflict_action == ONCONFLICT_UPDATE);
+	YbRowChecks *result = makeNode(YbRowChecks);
+	AttrNumber	attr_offset = YBGetFirstLowInvalidAttributeNumber(rel);
+	Bitmapset  *key_attrs = YBGetTablePrimaryKeyBms(rel);
+
+	/* SET clause attributes */
+	Bitmapset  *set_attrs;		/* all columns in the SET clause */
+	Bitmapset  *pg_set_attrs;	/* columns whose values are computed in PG (ie. not pushed down) */
+	Bitmapset  *known_attrs;	/* columns whose values are read by a check before the write */
+	Bitmapset  *changed_attrs;	/* columns whose value may be changed */
+
+	/* Generated column handling */
+	Bitmapset  *generated_attrs = NULL; 	/* All generated columns in the relation */
+	Bitmapset  *virtual_attrs = NULL;		/* Just the virtual ones */
+	Bitmapset  *dependent_attrs;			/* Generated columns whose value may be changed */
+	Bitmapset  *dependent_sources = NULL;	/* Columns that dependent_attrs depend upon */
+
+	ListCell   *lc;
+
+	/* Skipping a check is right only for a row that replaces a stored one. */
+	Assert(operation == CMD_UPDATE || is_upsert);
+
+	/*
+	 * The supplied relation must be a YB backed table with a primary key.
+	 * It cannot be a non-leaf partition, a temp table or a foreign table.
+	 */
+	Assert(IsYBRelation(rel) && rel->rd_rel->relkind == RELKIND_RELATION &&
+		   !bms_is_empty(key_attrs));
+
+	Assert(bms_is_subset(pushdown_attrs, update_attrs));
+
+
+	/* Compute all generated columns (stored and virtual) */
+	for (AttrNumber attnum = 1; attnum <= tupdesc->natts; attnum++)
+	{
+		char		kind = TupleDescAttr(tupdesc, attnum - 1)->attgenerated;
+
+		if (kind)
+			generated_attrs = bms_add_member(generated_attrs, attnum - attr_offset);
+		if (kind == ATTRIBUTE_GENERATED_VIRTUAL)
+			virtual_attrs = bms_add_member(virtual_attrs, attnum - attr_offset);
+	}
+
+	set_attrs = bms_difference(update_attrs, generated_attrs);
+	pg_set_attrs = bms_difference(set_attrs, pushdown_attrs);
+	dependent_attrs = get_dependent_generated_columns(NULL /* root */ ,
+													  0 /* rti */ ,
+													  update_attrs,
+													  &dependent_sources, rel);
+
+	/*
+	 * TODO(kramanathan): Treat every virtual column in the relation as changed
+	 * and with unknown value, so that a CHECK that reads one always needs the
+	 * stored row. This can be optimized in the future.
+	 */
+	changed_attrs = bms_union(set_attrs, dependent_attrs);
+	changed_attrs = bms_add_members(changed_attrs, virtual_attrs);
+
+	result->relid = RelationGetRelid(rel);
+	result->new_value_attrs = bms_union(pg_set_attrs,
+										bms_difference(dependent_attrs,
+													   virtual_attrs));
+
+	/* The caller's part, see above. */
+	if (bms_overlap(changed_attrs, key_attrs))
+		elog(ERROR, "can't skip row checks for an update of the primary key of relation \"%s\"",
+			 RelationGetRelationName(rel));
+	if (!bms_is_subset(dependent_attrs, virtual_attrs) &&
+		(is_upsert || !bms_is_subset(dependent_sources, pg_set_attrs)))
+		elog(ERROR, "can't compute the stored generated columns of relation \"%s\" without the stored row",
+			 RelationGetRelationName(rel));
+
+	/*
+	 * Computing "known" columns: This is a list of columns whose value is known
+	 * at the time of the check:
+	 *  - A stored generated column's value isn't known, although PG computes
+	 *    it. The slot of a single-row UPDATE holds a placeholder's type, so a
+	 *    check can't read it there.
+	 *  - An UPDATE's key columns are treated as unknown for the same reason:
+	 *    its value comes from the WHERE clause and may keep the literal's type.
+	 *  - An upsert's key comes from the proposed row and so is known.
+	 *  - tableoid is always known, and is the only system column a constraint
+	 *    may read.
+	 */
+	known_attrs = bms_copy(pg_set_attrs);
+	known_attrs = bms_add_member(known_attrs, TableOidAttributeNumber - attr_offset);
+	if (is_upsert)
+		known_attrs = bms_add_members(known_attrs, key_attrs);
+
+	/* Handle WITH CHECK OPTION (WCO) */
+	foreach(lc, wcos)
+	{
+		WithCheckOption *wco = lfirst_node(WithCheckOption, lc);
+		if (yb_classify_wco(wco, rel, wco_varno, is_upsert, key_attrs, changed_attrs) ==
+			YB_ROW_CHECK_READ_FIRST)
+		{
+			result->needs_stored_row = true;
+			return result;
+		}
+
+		/* Only view checks are ever skipped, and only if all of them are. */
+		result->skip_view_checks = true;
+	}
+
+	/* Handle the partition constraint */
+	if (rel->rd_rel->relispartition)
+	{
+		if (yb_classify_partition(rel, changed_attrs) == YB_ROW_CHECK_READ_FIRST)
+		{
+			result->needs_stored_row = true;
+			return result;
+		}
+		result->skip_partition_check = true;
+	}
+
+	/* The table has no constraints. We're done here. */
+	if (constr == NULL)
+		return result;
+
+	/* Handle NOT NULL constraints */
+	if (constr->has_not_null)
+	{
+		for (AttrNumber attnum = 1; attnum <= tupdesc->natts; attnum++)
+		{
+			Form_pg_attribute att = TupleDescAttr(tupdesc, attnum - 1);
+
+			if (!att->attnotnull || att->attisdropped)
+				continue;
+
+			switch (yb_classify_not_null(rel, attnum, changed_attrs, result->new_value_attrs))
+			{
+				case YB_ROW_CHECK_READ_FIRST:
+					result->needs_stored_row = true;
+					return result;
+
+				case YB_ROW_CHECK_SKIP:
+					result->skip_notnull_attrs =
+						bms_add_member(result->skip_notnull_attrs, attnum - attr_offset);
+					break;
+
+				case YB_ROW_CHECK_IN_PG:
+					break;
+			}
+		}
+	}
+
+	/* Handle CHECK constraints */
+	for (int i = 0; i < constr->num_check; i++)
+	{
+		/* Skip the constraints that aren't enforced. */
+		if (!constr->check[i].ccenforced)
+			continue;
+
+		switch (yb_classify_check(&constr->check[i], rel, is_upsert, known_attrs, changed_attrs))
+		{
+			case YB_ROW_CHECK_READ_FIRST:
+				result->needs_stored_row = true;
+				return result;
+
+			case YB_ROW_CHECK_SKIP:
+				result->skip_check_oids = lappend_oid(result->skip_check_oids,
+													  constr->check[i].yb_ccoid);
+				break;
+
+			case YB_ROW_CHECK_IN_PG:
+				break;
+		}
+	}
+
+	return result;
 }

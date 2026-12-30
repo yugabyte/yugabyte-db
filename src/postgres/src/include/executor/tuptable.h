@@ -116,6 +116,15 @@
  */
 #define			TTS_FLAGS_TRANSIENT (TTS_FLAG_EMPTY|TTS_FLAG_SHOULDFREE)
 
+/*
+ * YB: true = slot holds the new row of a write that didn't read the stored one,
+ * so the columns it doesn't know are placeholders.  No error may be raised for
+ * such a row, see YbGetWholeRowForError.  Uses the highest bit to stay clear of
+ * upstream's flags.
+ */
+#define			TTS_FLAG_YB_PARTIAL_ROW		(1 << 15)
+#define TTS_YB_PARTIAL_ROW(slot) (((slot)->tts_flags & TTS_FLAG_YB_PARTIAL_ROW) != 0)
+
 struct TupleTableSlotOps;
 typedef struct TupleTableSlotOps TupleTableSlotOps;
 

@@ -75,3 +75,9 @@ struct PlannerInfo;
 
 extern bool YbIocPushdownPossible(struct PlannerInfo *root,
 								  ModifyTable *node);
+
+extern YbRowChecks *YbClassifyRowChecks(Relation rel, CmdType operation,
+										OnConflictAction on_conflict_action,
+										Bitmapset *update_attrs,
+										const Bitmapset *pushdown_attrs,
+										List *wcos, Index wco_varno);

@@ -215,6 +215,8 @@ YbRemovedAclKind
 YbResetBatchFn_t
 YbRetryKind
 YbRowBounds
+YbRowCheckResult
+YbRowChecks
 YbRunWithPrefetcherContext
 YbSample
 YbSampleData

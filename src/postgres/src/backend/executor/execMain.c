@@ -67,6 +67,7 @@
 
 /* YB includes */
 #include "commands/extension.h"
+#include "executor/ybModifyTable.h"
 #include "pg_yb_utils.h"
 
 
@@ -1968,10 +1969,13 @@ ExecutePlan(QueryDesc *queryDesc,
  * ExecRelCheck --- check that tuple meets check constraints for result relation
  *
  * Returns NULL if OK, else name of failed check constraint
+ *
+ * YB: skip the constraints yb_row_checks lists, if given.
  */
 static const char *
 ExecRelCheck(ResultRelInfo *resultRelInfo,
-			 TupleTableSlot *slot, EState *estate)
+			 TupleTableSlot *slot, EState *estate,
+			 const YbRowChecks *yb_row_checks)
 {
 	Relation	rel = resultRelInfo->ri_RelationDesc;
 	int			ncheck = rel->rd_att->constr->num_check;
@@ -2026,6 +2030,11 @@ ExecRelCheck(ResultRelInfo *resultRelInfo,
 	for (int i = 0; i < ncheck; i++)
 	{
 		ExprState  *checkconstr = resultRelInfo->ri_CheckConstraintExprs[i];
+
+		/* YB: the constraint is known to hold */
+		if (yb_row_checks &&
+			list_member_oid(yb_row_checks->skip_check_oids, check[i].yb_ccoid))
+			continue;
 
 		/*
 		 * NOTE: SQL specifies that a NULL result from a constraint expression
@@ -2111,6 +2120,12 @@ ExecPartitionCheckEmitError(ResultRelInfo *resultRelInfo,
 	Bitmapset  *modifiedCols;
 
 	/*
+	 * YB: a row that fails the partition constraint may have to move, so
+	 * YbClassifyRowChecks never lets it be tested on a partial row.
+	 */
+	Assert(!TTS_YB_PARTIAL_ROW(slot));
+
+	/*
 	 * If the tuple has been routed, it's been converted to the partition's
 	 * rowtype, which might differ from the root table's.  We must convert it
 	 * back to the root table's rowtype so that val_desc in the error message
@@ -2170,11 +2185,19 @@ ExecPartitionCheckEmitError(ResultRelInfo *resultRelInfo,
  * Note: 'slot' contains the tuple to check the constraints of, which may
  * have been converted from the original input tuple after tuple routing.
  * 'resultRelInfo' is the final result relation, after tuple routing.
+ *
+ * YB: 'yb_row_checks' lists the checks to skip, for a write that doesn't read
+ * the stored row.  NULL skips none.  Get it from YbGetRowChecks, which verifies
+ * it.  Any new check added here must be classified in YbClassifyRowChecks, and
+ * any new error needs a call to YbGetWholeRowForError before it.
+ *
+ * Returns false if a check failed but the row to update doesn't exist, so there
+ * is nothing to update and no violation.
  */
-void
+bool							/* YB: void in upstream */
 ExecConstraints(ResultRelInfo *resultRelInfo,
 				TupleTableSlot *slot, EState *estate,
-				ModifyTableState *mtstate)
+				const YbRowChecks *yb_row_checks)
 {
 	Relation	rel = resultRelInfo->ri_RelationDesc;
 	TupleDesc	tupdesc = RelationGetDescr(rel);
@@ -2192,49 +2215,25 @@ ExecConstraints(ResultRelInfo *resultRelInfo,
 	 */
 	if (constr->has_not_null)
 	{
-		/*
-		 * YB: When the plan does not fetch the target tuple (e.g. the
-		 * single-row UPDATE path), unmodified columns are absent from the
-		 * slot, so the NOT NULL check below must skip them.  Skip only for
-		 * UPDATE and DELETE: an INSERT has no target tuple to fetch, and the
-		 * inserted tuple is always complete.  Any future operation (e.g.
-		 * MERGE) must opt in deliberately.
-		 */
-		bool		yb_skip_unmodified = (mtstate &&
-										  (mtstate->operation == CMD_UPDATE ||
-										   mtstate->operation == CMD_DELETE) &&
-										  mtstate->yb_skip_fetch_target_tuple);
-		Bitmapset  *yb_modifiedCols = NULL;
-
-		if (yb_skip_unmodified)
-			yb_modifiedCols = bms_union(ExecGetInsertedCols(resultRelInfo,
-															estate),
-										ExecGetAllUpdatedCols(resultRelInfo,
-															  estate));
-
 		for (AttrNumber attnum = 1; attnum <= tupdesc->natts; attnum++)
 		{
 			Form_pg_attribute att = TupleDescAttr(tupdesc, attnum - 1);
 
-			if (yb_skip_unmodified &&
-				!bms_is_member(att->attnum -
-							   YBGetFirstLowInvalidAttributeNumber(rel),
-							   yb_modifiedCols))
-			{
-				/*
-				 * Without a target tuple, we only know the values of the
-				 * modified columns. But in this case it is safe to skip the
-				 * unmodified columns anyway.
-				 */
+			/* YB: the constraint, if any, is known to hold */
+			if (yb_row_checks &&
+				bms_is_member(attnum - YBGetFirstLowInvalidAttributeNumber(rel),
+							  yb_row_checks->skip_notnull_attrs))
 				continue;
-			}
+
 			if (att->attnotnull && att->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
 				notnull_virtual_attrs = lappend_int(notnull_virtual_attrs, attnum);
 			else if (att->attnotnull && slot_attisnull(slot, attnum))
+			{
+				if (!YbGetWholeRowForError(resultRelInfo, &slot))
+					return false;
 				ReportNotNullViolationError(resultRelInfo, slot, estate, attnum);
+			}
 		}
-
-		bms_free(yb_modifiedCols);
 	}
 
 	/*
@@ -2247,7 +2246,11 @@ ExecConstraints(ResultRelInfo *resultRelInfo,
 		attnum = ExecRelGenVirtualNotNull(resultRelInfo, slot, estate,
 										  notnull_virtual_attrs);
 		if (attnum != InvalidAttrNumber)
+		{
+			if (!YbGetWholeRowForError(resultRelInfo, &slot))
+				return false;
 			ReportNotNullViolationError(resultRelInfo, slot, estate, attnum);
+		}
 	}
 
 	/*
@@ -2257,10 +2260,14 @@ ExecConstraints(ResultRelInfo *resultRelInfo,
 	{
 		const char *failed;
 
-		if ((failed = ExecRelCheck(resultRelInfo, slot, estate)) != NULL)
+		if ((failed = ExecRelCheck(resultRelInfo, slot, estate,
+								   yb_row_checks)) != NULL)
 		{
 			char	   *val_desc;
 			Relation	orig_rel = rel;
+
+			if (!YbGetWholeRowForError(resultRelInfo, &slot))
+				return false;
 
 			/*
 			 * If the tuple has been routed, it's been converted to the
@@ -2307,6 +2314,8 @@ ExecConstraints(ResultRelInfo *resultRelInfo,
 					 errtableconstraint(orig_rel, failed)));
 		}
 	}
+
+	return true;				/* YB */
 }
 
 /*
@@ -2453,8 +2462,11 @@ ReportNotNullViolationError(ResultRelInfo *resultRelInfo, TupleTableSlot *slot,
  * WITH CHECK OPTIONs are handled (both those from views which have the WITH
  * CHECK OPTION set and from row-level security policies).  See ExecInsert()
  * and ExecUpdate().
+ *
+ * YB: returns false if a check failed but the row to update doesn't exist, as
+ * ExecConstraints does.
  */
-void
+bool							/* YB: void in upstream */
 ExecWithCheckOptions(WCOKind kind, ResultRelInfo *resultRelInfo,
 					 TupleTableSlot *slot, EState *estate)
 {
@@ -2498,6 +2510,9 @@ ExecWithCheckOptions(WCOKind kind, ResultRelInfo *resultRelInfo,
 		{
 			char	   *val_desc;
 			Bitmapset  *modifiedCols;
+
+			if (!YbGetWholeRowForError(resultRelInfo, &slot))
+				return false;
 
 			switch (wco->kind)
 			{
@@ -2602,6 +2617,8 @@ ExecWithCheckOptions(WCOKind kind, ResultRelInfo *resultRelInfo,
 			}
 		}
 	}
+
+	return true;				/* YB */
 }
 
 /*
@@ -2638,6 +2655,11 @@ ExecBuildSlotValueDescription(Oid reloid,
 	AclResult	aclresult;
 	bool		table_perm = false;
 	bool		any_perm = false;
+
+	/* YB: placeholders must never be shown, see YbGetWholeRowForError. */
+	if (TTS_YB_PARTIAL_ROW(slot))
+		elog(ERROR, "error raised for a row of relation %u that was not read",
+			 reloid);
 
 	/*
 	 * Check if RLS is enabled and should be active for the relation; if so,

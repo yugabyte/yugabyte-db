@@ -29,6 +29,7 @@
 #include "access/sysattr.h"
 #include "access/xact.h"
 #include "access/yb_scan_plan.h"
+#include "access/yb_special_scans.h"
 #include "access/yb_target.h"
 #include "catalog/catalog.h"
 #include "catalog/heap.h"
@@ -107,6 +108,33 @@ YBCIsSingleRowTxnCapableRel(ResultRelInfo *resultRelInfo)
 }
 
 /*
+ * Whether an INSERT may run its views' checks before the write.  It can't
+ * when a conflicting row skips the write and so raises no view error.
+ */
+bool
+YbViewCheckCanPrecedeWrite(OnConflictAction action)
+{
+	return action == ONCONFLICT_NONE || action == ONCONFLICT_YB_REPLACE;
+}
+
+static bool
+YbHasViewCheck(ModifyTable *plan)
+{
+	ListCell   *lc1;
+	ListCell   *lc2;
+
+	foreach(lc1, plan->withCheckOptionLists)
+	{
+		foreach(lc2, (List *) lfirst(lc1))
+		{
+			if (lfirst_node(WithCheckOption, lc2)->kind == WCO_VIEW_CHECK)
+				return true;
+		}
+	}
+	return false;
+}
+
+/*
  * Returns whether the planned statement may use the single-shard transaction
  * fast path.
  */
@@ -150,6 +178,16 @@ YbIsSingleRowModifyTxnPlanned(PlannedStmt *pstmt, EState *estate)
 	 */
 	if (castNode(ModifyTable, pstmt->planTree)->onConflictAction == ONCONFLICT_NOTHING &&
 		!resultRelInfo->ri_ybUseIocPushdown)
+		return false;
+
+	/*
+	 * A view's check runs after the write, and a conflicting row raises no
+	 * view error, so it can't move before the write as it does for a plain
+	 * INSERT.  Use a distributed transaction, which a failed check rolls back.
+	 */
+	if (!YbViewCheckCanPrecedeWrite(castNode(ModifyTable,
+											 pstmt->planTree)->onConflictAction) &&
+		YbHasViewCheck(castNode(ModifyTable, pstmt->planTree)))
 		return false;
 
 	return true;
@@ -1295,7 +1333,7 @@ YbExecInsertRow(ResultRelInfo *resultRelInfo, TupleTableSlot *slot,
 	Relation	rel = resultRelInfo->ri_RelationDesc;
 
 	if (RelationGetDescr(rel)->constr)
-		ExecConstraints(resultRelInfo, slot, estate, NULL /* mtstate */ );
+		ExecConstraints(resultRelInfo, slot, estate, NULL /* yb_row_checks */ );
 
 	YBCExecuteInsert(rel, slot, ONCONFLICT_NONE);
 
@@ -1973,4 +2011,130 @@ YbIsPartialIndexPredicateSatisfied(IndexInfo *indexInfo, EState *estate)
 
 	/* Skip this index-update if the predicate isn't satisfied */
 	return ExecQual(predicate, GetPerTupleExprContext(estate));
+}
+
+/*
+ * YbGetRowChecks
+ *
+ * The row checks to pass to ExecConstraints for a new row built without
+ * reading the stored one, whose slot holds placeholders for the columns the
+ * write doesn't know.
+ *
+ * Use this rather than ri_ybRowChecks.  Without row checks, ExecConstraints
+ * would treat the slot as a whole row, and a CHECK that reads a NULL
+ * placeholder would pass.  Row checks of another relation, such as the root or
+ * another partition, would skip the wrong checks.  So both are errors here.
+ */
+const YbRowChecks *
+YbGetRowChecks(ResultRelInfo *resultRelInfo)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+	const YbRowChecks *checks = resultRelInfo->ri_ybRowChecks;
+
+	if (checks == NULL)
+		elog(ERROR, "no row checks for a write to relation \"%s\" that doesn't read the row",
+			 RelationGetRelationName(rel));
+	if (checks->relid != RelationGetRelid(rel))
+		elog(ERROR, "row checks for relation %u used on relation %u",
+			 checks->relid, RelationGetRelid(rel));
+	if (checks->needs_stored_row)
+		elog(ERROR, "a write to relation \"%s\" must read the row first",
+			 RelationGetRelationName(rel));
+
+	/*
+	 * An UPDATE checks views after the write, which is too late for a row that
+	 * wasn't read: see YbGetWholeRowForError.
+	 */
+	if (!checks->skip_view_checks)
+	{
+		ListCell   *lc;
+
+		foreach(lc, resultRelInfo->ri_WithCheckOptions)
+		{
+			if (lfirst_node(WithCheckOption, lc)->kind == WCO_VIEW_CHECK)
+				elog(ERROR, "view checks on relation \"%s\" must run before a write that doesn't read the row",
+					 RelationGetRelationName(rel));
+		}
+	}
+
+	return checks;
+}
+
+/*
+ * YbFetchUpdatedRow
+ *
+ * Build the whole new row of a single-row UPDATE that didn't read the stored
+ * one: read it now, and lay the values PG computed, which 'slot' holds, over
+ * it.  Returns NULL if the row doesn't exist.
+ *
+ * Columns DocDB computes keep their stored values: the planner keeps this path
+ * only when no constraint reads them.
+ */
+static TupleTableSlot *
+YbFetchUpdatedRow(ResultRelInfo *resultRelInfo, TupleTableSlot *slot)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	Bitmapset  *new_value_attrs = YbGetRowChecks(resultRelInfo)->new_value_attrs;
+	Datum		ybctid = YBCComputeYBTupleIdFromSlot(rel, slot);
+	HeapTuple	tuple;
+	TupleTableSlot *result;
+	int			i = -1;
+
+	if (ybctid == 0 || !YbFetchHeapTuple(rel, ybctid, &tuple))
+		return NULL;
+
+	result = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
+	heap_deform_tuple(tuple, tupdesc, result->tts_values, result->tts_isnull);
+	slot_getallattrs(slot);
+	while ((i = bms_next_member(new_value_attrs, i)) >= 0)
+	{
+		AttrNumber	attnum = i + YBGetFirstLowInvalidAttributeNumber(rel);
+
+		result->tts_values[attnum - 1] = slot->tts_values[attnum - 1];
+		result->tts_isnull[attnum - 1] = slot->tts_isnull[attnum - 1];
+	}
+	ExecStoreVirtualTuple(result);
+	result->tts_tableOid = RelationGetRelid(rel);
+
+	/* The values still point into the tuple. */
+	ExecMaterializeSlot(result);
+	heap_freetuple(tuple);
+	return result;
+}
+
+/*
+ * YbGetWholeRowForError
+ *
+ * Every function that raises an error for a row that fails a row check must
+ * call this first, and return without raising if it returns false.
+ *
+ * PostgreSQL checks only rows it found.  A write that doesn't read the stored
+ * row checks a partial one (see TTS_FLAG_YB_PARTIAL_ROW), which may not exist.
+ * If it doesn't, return false: there is no violation.  If it does, replace
+ * *slot with the whole new row, so that the error shows no placeholders.  Does
+ * nothing for a row that is whole.  The checks that failed read only values PG
+ * knows, so they fail for the whole row too.
+ *
+ * This must run before the write: a single-shard write commits by itself, so an
+ * error raised after it can't undo it.
+ *
+ * An RLS USING policy may hide a row that exists, which then counts as missing.
+ * That can't happen here, because the planner doesn't skip the scan if there is
+ * any filter besides the primary key.  If that changes, test the policy here.
+ */
+bool
+YbGetWholeRowForError(ResultRelInfo *resultRelInfo, TupleTableSlot **slot)
+{
+	TupleTableSlot *whole_row;
+
+	if (!TTS_YB_PARTIAL_ROW(*slot))
+		return true;
+
+	whole_row = YbFetchUpdatedRow(resultRelInfo, *slot);
+	if (whole_row == NULL)
+		return false;
+
+	*slot = whole_row;
+	return true;
 }
