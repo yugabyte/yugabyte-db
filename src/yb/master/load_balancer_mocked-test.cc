@@ -1610,6 +1610,38 @@ TEST_F(LoadBalancerMaxReplicasBlacklistMockedTest, KeepBlacklistedReplicaAtBlock
   ASSERT_TRUE(from_ts == "b000" || from_ts == "b001") << from_ts;
 }
 
+TEST_F(LoadBalancerMaxReplicasBlacklistMockedTest, KeepBlacklistedReplicaWhileTabletIsAdded) {
+  TSDescriptorVector tservers = {
+      SetupTS("a000", "a"), SetupTS("a001", "a"), SetupTS("b000", "b"), SetupTS("b001", "b"),
+      SetupTS("c000", "c")};
+  PrepareTestState(tservers);
+  SetupClusterConfig({"a", "b", "c"}, &replication_info_, /* num_replicas */ 3);
+  KeepOnlyReplicasOn(tablets_[0].get(), {"a000", "b000", "b001", "c000"});
+  blacklist_.add_hosts()->set_host("a000");
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  // An add of the tablet already made this run does not mean a001 cannot replace a000, so the
+  // surplus zone b replica is the one removed.
+  MarkTabletAddedForTest(tablets_[0]->tablet_id());
+  std::string tablet_id, from_ts;
+  ASSERT_TRUE(ASSERT_RESULT(HandleRemoveReplicas(&tablet_id, &from_ts)));
+  ASSERT_TRUE(from_ts == "b000" || from_ts == "b001") << from_ts;
+}
+
+TEST_F(LoadBalancerMaxReplicasBlacklistMockedTest, RemoveFromBlockOverMaximumFirst) {
+  TSDescriptorVector tservers = {
+      SetupTS("a000", "a"), SetupTS("a001", "a"), SetupTS("b000", "b"), SetupTS("c000", "c")};
+  PrepareTestState(tservers);
+  SetupClusterConfig({"a", "b", "c"}, &replication_info_, /* num_replicas */ 3);
+  replication_info_.mutable_live_replicas()->mutable_placement_blocks(0)->set_max_num_replicas(1);
+  // Zone a is over its maximum. b000 is blacklisted and nothing in zone b can replace it, but it
+  // was not replaced in another block either, so a zone a replica goes first.
+  blacklist_.add_hosts()->set_host("b000");
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  std::string tablet_id, from_ts;
+  ASSERT_TRUE(ASSERT_RESULT(HandleRemoveReplicas(&tablet_id, &from_ts)));
+  ASSERT_TRUE(from_ts == "a000" || from_ts == "a001") << from_ts;
+}
+
 TEST_F(LoadBalancerMaxReplicasBlacklistMockedTest, DrainFallsBackToAnotherBlockWithinMaximum) {
   TSDescriptorVector tservers = {
       SetupTS("a000", "a"), SetupTS("b000", "b"), SetupTS("b001", "b"), SetupTS("c000", "c")};
@@ -2488,6 +2520,60 @@ TEST_F(LoadBalancerRF1DrainMockedTest, SplitParentOnBlacklistedTserverIsDrained)
     drained.insert(tablet_id);
   }
   ASSERT_TRUE(drained.contains(tablets_[0]->tablet_id()));
+}
+
+TEST_F(LoadBalancerRF1DrainMockedTest, SkippedTableDoesNotPauseNormalBalancing) {
+  PrepareDrain();
+  // A replica on a tserver the master does not know fails the table's analysis, after its other
+  // tablets' replicas on ts0 have been looked at.
+  auto unknown_ts = SetupTS("9999", "a");
+  AddRunningReplica(tablets_.back().get(), unknown_ts);
+  ASSERT_NOK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(NumBlacklistedReplicas(), 0);
+}
+
+TEST_F(LoadBalancerRF1DrainMockedTest, GlobalMovesWaitForPerTableMovesAfterPause) {
+  PrepareDrain();
+  MoveTablets(1, 11, 1);
+  MoveTablets(11, 16, 2);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+
+  // A paused run with nothing in flight can allow global moves while tables are unbalanced.
+  SetCanPerformGlobalOperations(true);
+  UpdateNormalBalancingPause();
+  ASSERT_TRUE(CanPerformGlobalOperations());
+
+  // Once the pause ends, global moves wait until per-table moves are done again.
+  MoveTablets(0, 1, 3);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  UpdateNormalBalancingPause();
+  ASSERT_FALSE(CanPerformGlobalOperations());
+
+  // Runs after that leave the flag to the usual rules.
+  SetCanPerformGlobalOperations(true);
+  UpdateNormalBalancingPause();
+  ASSERT_TRUE(CanPerformGlobalOperations());
+}
+
+TEST_F(LoadBalancerRF1DrainMockedTest, ReadReplicaRunsLeaveGlobalMovesFlag) {
+  PrepareDrain();
+  MoveTablets(1, 16, 1);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  // The live placement is paused.
+  UpdateNormalBalancingPause();
+
+  // A read replica run that is not paused neither resets the flag nor ends the live pause.
+  MoveTablets(0, 1, 2);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  SetCanPerformGlobalOperations(true);
+  GetOptions()->type = ReplicaType::kReadOnly;
+  UpdateNormalBalancingPause();
+  GetOptions()->type = ReplicaType::kLive;
+  ASSERT_TRUE(CanPerformGlobalOperations());
+
+  // The next live run sees its pause end.
+  UpdateNormalBalancingPause();
+  ASSERT_FALSE(CanPerformGlobalOperations());
 }
 
 TEST_F(LoadBalancerRF1DrainMockedTest, DrainWaitsRatherThanUnbalanceTable) {

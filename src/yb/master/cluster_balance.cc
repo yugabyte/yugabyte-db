@@ -615,14 +615,7 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
 
   VLOG(1) << "Global state after analyzing all tablets: " << global_state_->ToString();
 
-  if (global_state_->num_blacklisted_replicas_ > 0 &&
-      !options->kAllowNormalBalancingDuringDrain) {
-    YB_LOG_EVERY_N_SECS(INFO, 60) << Format(
-        "Normal cluster balancing is paused while $0 tablet replicas remain on blacklisted tablet "
-        "servers. Leader balancing continues. Set "
-        "--load_balancer_allow_normal_balancing_during_drain to balance before the drain finishes.",
-        global_state_->num_blacklisted_replicas_);
-  }
+  UpdateNormalBalancingPause(*options);
 
   bool task_added = false;
   // Output parameters are unused in the cluster balancer, but useful in testing.
@@ -1075,7 +1068,31 @@ Status ClusterLoadBalancer::AnalyzeTablets(const TableInfoPtr& table) {
     }
   }
 
+  global_state_->num_blacklisted_replicas_ += state_->num_blacklisted_replicas_;
   return Status::OK();
+}
+
+void ClusterLoadBalancer::UpdateNormalBalancingPause(const Options& options) {
+  const bool paused =
+      global_state_->num_blacklisted_replicas_ > 0 && !options.kAllowNormalBalancingDuringDrain;
+  if (paused) {
+    YB_LOG_EVERY_N_SECS(INFO, 60) << Format(
+        "Normal cluster balancing is paused while $0 tablet replicas remain on blacklisted tablet "
+        "servers. Leader balancing continues. Set "
+        "--load_balancer_allow_normal_balancing_during_drain to balance before the drain finishes.",
+        global_state_->num_blacklisted_replicas_);
+  }
+  // Tracked for the live placement only: the flag is shared by all placements, and read replica
+  // runs would otherwise reset it on every run while another placement is paused. So after a read
+  // replica drain, its global moves may start before its per-table moves are done.
+  if (options.type != ReplicaType::kLive) {
+    return;
+  }
+  if (!paused && normal_balancing_paused_last_run_) {
+    // Per-table moves resume this run; global moves wait until they are done again.
+    can_perform_global_operations_ = false;
+  }
+  normal_balancing_paused_last_run_ = paused;
 }
 
 Result<bool> ClusterLoadBalancer::HandleAddIfMissingPlacement(

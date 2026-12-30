@@ -445,12 +445,13 @@ class GlobalLoadState {
 };
 
 // Whether a tserver can host a replica of a tablet. kLater: it could, once a pending remove or
-// delete of the tablet's replica on it clears.
+// delete of the tablet's replica on it clears, or once this run's add of the tablet completes.
 enum class HostCheck { kNo, kLater, kYes };
 
 // Outcome of looking for a destination for a replica on a blacklisted or wrongly placed tserver.
 // kWaiting: a tserver can host it, but none can take it this run without exceeding its inbound
-// remote bootstrap limits or the drain load bound.
+// remote bootstrap limits or the drain load bound, or before a pending remove or delete of the
+// tablet on it clears.
 enum class WrongPlacementMove { kSelected, kWaiting, kNoDestination };
 
 class PerTableLoadState {
@@ -787,6 +788,10 @@ class PerTableLoadState {
   // Running split parents about to be deleted, which are left out of the load (see
   // MarkAsSplitParent). Included in num_running_tablets_.
   int num_split_parents_ = 0;
+
+  // This table's part of GlobalLoadState::num_blacklisted_replicas_, added to it only once the
+  // table's analysis succeeds, so a table the run skips does not pause normal balancing.
+  size_t num_blacklisted_replicas_ = 0;
 
   // Average size of a running tablet in the table.
   uint64_t average_tablet_size_ = 0;

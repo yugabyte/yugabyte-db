@@ -367,7 +367,7 @@ Status PerTableLoadState::UpdateTablet(TabletInfo *tablet) {
       VLOG(3) << "Replica " << ts_uuid << " is blacklisted, so need to move it out";
       if (tablet_meta.blacklisted_tablet_servers.insert(ts_uuid).second &&
           !global_state_->faulty_drive_servers_.contains(ts_uuid)) {
-        ++global_state_->num_blacklisted_replicas_;
+        ++num_blacklisted_replicas_;
       }
     }
 
@@ -653,10 +653,15 @@ Result<HostCheck> PerTableLoadState::CheckHostTabletOnTabletServer(
     return HostCheck::kNo;
   }
 
+  // A pending remove or delete of the tablet's replica on to_ts, or an add of the tablet already
+  // made this run, clears on its own, so the caller may wait for it rather than pick a worse
+  // destination.
+  bool later = false;
+
   // If this tablet has already been added to a new tablet server, don't add it again.
   if (tablets_added_.count(tablet_id)) {
     VLOG(4) << "Tablet " << tablet_id << " has already been added once skipping another ADD";
-    return HostCheck::kNo;
+    later = true;
   }
 
   // We do not add load to blacklisted servers.
@@ -672,9 +677,6 @@ Result<HostCheck> PerTableLoadState::CheckHostTabletOnTabletServer(
     return HostCheck::kNo;
   }
 
-  // A pending remove or delete of the tablet's replica on to_ts clears on its own, so the caller
-  // may wait for it rather than pick a worse destination.
-  bool later = false;
   if (per_tablet_meta_.at(tablet_id).removal_pending_tablet_servers.count(to_ts)) {
     VLOG(4) << "TS " << to_ts << " has a pending remove of tablet " << tablet_id
             << ", so cannot add a replica back to it yet";
@@ -1003,7 +1005,8 @@ Result<WrongPlacementMove> PerTableLoadState::CanSelectWrongPlacementReplicaToMo
       waiting = true;
       VLOG(3) << Format(
           "Replica of tablet $0 on blacklisted tablet server $1 waits for a destination with room "
-          "for another remote bootstrap within the drain load bound", tablet_id, from_uuid);
+          "for another remote bootstrap within the drain load bound, or for a pending remove or "
+          "delete of the tablet to clear", tablet_id, from_uuid);
     } else if (fallback_to_uuid.empty()) {
       const auto from_placement = GetValidPlacement(from_uuid);
       const bool blocked_by_max = tablet_meta.is_under_replicated && from_placement &&
@@ -1066,6 +1069,11 @@ Result<TabletServerId> PerTableLoadState::BlacklistedReplicaToRemove(const Table
         tablet_meta.over_replicated_tablet_servers.contains(ts_uuid)) {
       return ts_uuid;
     }
+  }
+  // The drain's fallback never pushes a block over its maximum, so with a block over its maximum
+  // the surplus is not a blacklisted replica's replacement: let the generic remove take it there.
+  if (!tablet_meta.over_max_placements.empty()) {
+    return TabletServerId();
   }
   // A replica whose block has no other tserver that can host the tablet, now or later, is taken to
   // have been replaced in another block: that is when CanSelectWrongPlacementReplicaToMove falls

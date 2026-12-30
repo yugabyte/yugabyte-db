@@ -153,6 +153,18 @@ class LoadBalancerMockedBase : public YBTest {
     cb_.can_perform_global_operations_ = can_perform;
   }
 
+  bool CanPerformGlobalOperations() const { return cb_.can_perform_global_operations_; }
+
+  size_t NumBlacklistedReplicas() const { return cb_.global_state_->num_blacklisted_replicas_; }
+
+  void UpdateNormalBalancingPause() NO_THREAD_SAFETY_ANALYSIS {
+    cb_.UpdateNormalBalancingPause(*cb_.state_->options_);
+  }
+
+  void MarkTabletAddedForTest(const TabletId& tablet_id) {
+    cb_.state_->tablets_added_.insert(tablet_id);
+  }
+
   void SetNumTabletsInSkippedTables(size_t num_tablets) {
     cb_.global_state_->num_tablets_in_skipped_tables_ = num_tablets;
   }
