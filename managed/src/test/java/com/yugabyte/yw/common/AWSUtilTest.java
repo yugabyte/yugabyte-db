@@ -22,6 +22,7 @@ import static play.mvc.Http.Status.PRECONDITION_FAILED;
 
 import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil.YbcBackupResponse;
+import com.yugabyte.yw.common.certmgmt.castore.CustomCAStoreManager;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageS3Data;
@@ -53,6 +54,7 @@ import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketLocationRequest;
@@ -71,6 +73,7 @@ public class AWSUtilTest extends FakeDBApplication {
 
   S3Client mockS3Client = mock(S3Client.class);
   @Mock RuntimeConfGetter mockConfGetter;
+  @Mock CustomCAStoreManager mockCAStoreManager;
   @Spy @InjectMocks AWSUtil mockAWSUtil;
 
   @Before
@@ -1065,6 +1068,25 @@ public class AWSUtilTest extends FakeDBApplication {
     assertEquals(
         "s3." + expectedRegion + ".amazonaws.com",
         spec.getCredsMap().get(AWSUtil.YBC_AWS_ENDPOINT_FIELDNAME));
+
+    // YBA's own client signs for the same region. Dummy keys stand in for the federated ones.
+    location.globalBucketAccess = false;
+    s3Data.awsAccessKeyId = "AKIAIOSFODNN7EXAMPLE";
+    s3Data.awsSecretAccessKey = "example";
+    try (S3Client client = mockAWSUtil.createS3Client(s3Data, location.region)) {
+      assertEquals(Region.of(expectedRegion), client.serviceClientConfiguration().region());
+    }
+  }
+
+  @Test
+  public void testRestoreOfRegionMissingFromConfigNamesIt() {
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                mockAWSUtil.createRestoreCloudStoreSpec(
+                    "region-2", "commonDir/", federationS3Data(), false, null));
+    assertEquals("Storage config does not contain region-2 region", e.getMessage());
   }
 
   /**
