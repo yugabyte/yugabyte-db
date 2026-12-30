@@ -17,6 +17,7 @@ import {
   YBMaps,
   MapLegend,
   MapLegendItem,
+  MapPin,
   useGetMapIcons,
   YBInputField,
   YBLabel,
@@ -54,16 +55,9 @@ import {
   stampRegionProviderUuid
 } from '../../helpers/placementsByProvider';
 import { BASE_CLOUD_OPTIONS } from '../../helpers/generalSettingsDefaults';
+import { toMapProvider } from '../../helpers/mapProvider';
 
 const { Box, MenuItem, styled, Typography } = mui;
-
-/** Figma Multi-Provider map legend pin colors (node 3830:146432). */
-const CLOUD_LEGEND_COLOR: Partial<Record<CloudType, string>> = {
-  [CloudType.aws]: '#F5A623',
-  [CloudType.azu]: '#0891B2',
-  [CloudType.gcp]: '#34A853',
-  [CloudType.oci]: '#F80000'
-};
 
 function cloudOptionForCode(code?: string) {
   return BASE_CLOUD_OPTIONS.find((option) => option.value === code);
@@ -74,25 +68,6 @@ function CloudRegionLabel({ code, text }: { code?: string; text: string }) {
     <Box sx={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
       <CloudIconBox code={code} size={16} />
       <span>{text}</span>
-    </Box>
-  );
-}
-
-function ProviderLegendIcon({ code }: { code?: string }) {
-  const color = (code && CLOUD_LEGEND_COLOR[code as CloudType]) ?? '#6D7C88';
-  return (
-    <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-      <Box
-        aria-hidden
-        sx={{
-          width: 10,
-          height: 10,
-          borderRadius: '50%',
-          backgroundColor: color,
-          flexShrink: 0
-        }}
-      />
-      <CloudIconBox code={code} size={14} />
     </Box>
   );
 }
@@ -432,6 +407,13 @@ export const RegionSelection = ({ showErrorsAfterSubmit = true }: RegionSelectio
                     key={`${region.providerUuid ?? ''}-${region.code}`}
                     position={[region.latitude, region.longitude]}
                     type={MarkerType.REGION_SELECTED}
+                    provider={
+                      multiPlacement
+                        ? toMapProvider(
+                            providers.find((p) => p.uuid === region.providerUuid)?.code
+                          )
+                        : undefined
+                    }
                     tooltip={<>{region.name}</>}
                   />
                 );
@@ -465,7 +447,13 @@ export const RegionSelection = ({ showErrorsAfterSubmit = true }: RegionSelectio
                   return (
                     <MapLegendItem
                       key={provider.uuid}
-                      icon={<ProviderLegendIcon code={provider.code} />}
+                      icon={
+                        <MapPin
+                          provider={toMapProvider(provider.code)}
+                          type={MarkerType.REGION_SELECTED}
+                        />
+                      }
+                      provider={toMapProvider(provider.code)}
                       label={t('providerRegionLegend', { provider: cloudLabel })}
                     />
                   );
