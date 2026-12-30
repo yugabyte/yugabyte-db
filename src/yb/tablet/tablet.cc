@@ -2700,8 +2700,7 @@ namespace {
 
 // Returns when to end the backfill batch that the request belongs to, or an invalid time.
 HybridTime GetBackfillDeadline(const PgsqlReadRequestMsg& pgsql_read_request) {
-  if (!pgsql_read_request.is_for_backfill() ||
-      PREDICT_FALSE(FLAGS_TEST_ignore_backfill_deadline)) {
+  if (!pgsql_read_request.is_for_backfill() || FLAGS_TEST_ignore_backfill_deadline) {
     return HybridTime();
   }
   PgsqlBackfillSpecPB spec;
@@ -4009,7 +4008,7 @@ string GenerateSerializedBackfillSpec(
   // rows processed could be larger than the limit set here; unless it happens
   // to be a multiple of FLAGS_ysql_prefetch_limit
   backfill_spec.set_limit(batch_size);
-  if (deadline && PREDICT_TRUE(!FLAGS_TEST_ignore_backfill_deadline)) {
+  if (deadline && !FLAGS_TEST_ignore_backfill_deadline) {
     backfill_spec.set_deadline_ht(deadline.ToUint64());
   }
   backfill_spec.set_next_row_key(next_row_to_backfill);

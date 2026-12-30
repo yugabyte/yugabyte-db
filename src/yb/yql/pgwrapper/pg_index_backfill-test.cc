@@ -4493,6 +4493,8 @@ TEST_P(PgIndexBackfillSlowScanTest, LateRequest) {
   ASSERT_NO_FATALS(CheckIndex(kNumRows));
 }
 
+YB_STRONGLY_TYPED_BOOL(ToOldNode);
+
 // During an upgrade, the leader of the tablet can move between a node that knows the deadline of a
 // batch and an old one that does not, in the middle of a backfill.  An old node also has the
 // pushdown of the predicate off.  The build has to finish anyway.
@@ -4507,7 +4509,7 @@ class PgIndexBackfillSlowScanUpgradeTest : public PgIndexBackfillSlowScanTest {
         Format("yb_fetch_row_limit=$0", kRowsPerPage));
   }
 
-  void TestLeaderMove(bool to_old_node) {
+  void TestLeaderMove(ToOldNode to_old_node) {
     constexpr size_t kOldNode = 0;
     constexpr size_t kNewNode = 1;
     constexpr int kNumRows = 800;
@@ -4540,7 +4542,7 @@ class PgIndexBackfillSlowScanUpgradeTest : public PgIndexBackfillSlowScanTest {
     ASSERT_OK(cluster_->SetFlagOnTServers("TEST_fetch_next_delay_ms", "100"));
 
     // Start the backfill.
-    LogWaiter from_waiter(cluster_->tablet_server(from), "Begin BackfillIndexesForYsql");
+    LogWaiter scan_waiter(cluster_->tablet_server(from), "Delaying read for");
     LogWaiter to_waiter(cluster_->tablet_server(to), "Begin BackfillIndexesForYsql");
     LogWaiter timeout_waiter(cluster_->GetLeaderMaster(), "Backfill Index Table RPC failed");
     thread_holder_.AddThreadFunctor([this, kNumRows] {
@@ -4550,11 +4552,10 @@ class PgIndexBackfillSlowScanUpgradeTest : public PgIndexBackfillSlowScanTest {
           "CREATE INDEX $0 ON $1 (val) WHERE id <= $2 OR id = $3",
           kIndexName, kTableName, kRowsPerPage, kNumRows));
     });
-    ASSERT_OK(from_waiter.WaitFor(60s * kTimeMultiplier));
+    ASSERT_OK(scan_waiter.WaitFor(60s * kTimeMultiplier));
 
     // Move the leader during the first page.  The page does not have enough rows to end the batch,
     // so the backfill that runs on the first node then reads the second page from the other node.
-    SleepFor(1s);
     ASSERT_OK(cluster_->MoveTabletLeader(tablet_id, to));
     if (to_old_node) {
       // The old node evaluates the predicate for the second page, but ignores the deadline.  It
@@ -4576,11 +4577,11 @@ class PgIndexBackfillSlowScanUpgradeTest : public PgIndexBackfillSlowScanTest {
 INSTANTIATE_TEST_CASE_P(, PgIndexBackfillSlowScanUpgradeTest, ::testing::Bool());
 
 TEST_P(PgIndexBackfillSlowScanUpgradeTest, LeaderMovesToOldNode) {
-  TestLeaderMove(true /* to_old_node */);
+  TestLeaderMove(ToOldNode::kTrue);
 }
 
 TEST_P(PgIndexBackfillSlowScanUpgradeTest, LeaderMovesToNewNode) {
-  TestLeaderMove(false /* to_old_node */);
+  TestLeaderMove(ToOldNode::kFalse);
 }
 
 class PgIndexBackfillSlowScanRateLimitTest : public PgIndexBackfillSlowScanTest {
