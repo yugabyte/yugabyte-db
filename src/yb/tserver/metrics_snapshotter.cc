@@ -399,9 +399,10 @@ Status MetricsSnapshotter::Thread::DoYsqlConnMgrMetricsSnapshot(const client::Ta
     return Status::OK();
   }
   for (int32_t itr = 0; itr < FLAGS_ysql_conn_mgr_max_pools; itr++) {
-    if (strcmp(shmp[itr].database_name, "") == 0) {
-      // All the valid entries in the shmem have been processed.
-      break;
+    // OID -1 marks a free slot. Used slots are not contiguous: the replication control pool's
+    // slot stays free until a replication client connects, and a dropped pool frees its slot.
+    if (shmp[itr].database_oid == -1 || shmp[itr].user_oid == -1) {
+      continue;
     }
     stats_list.push_back(shmp[itr]);
   }

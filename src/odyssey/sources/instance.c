@@ -31,6 +31,8 @@ void od_instance_init(od_instance_t *instance)
 	instance->config_file = NULL;
 	instance->shutdown_worker_id = INVALID_COROUTINE_ID;
 	instance->yb_stats = NULL;
+	instance->yb_stats_shmid = -1;
+	instance->yb_parent_pid = getppid();
 
 	sigset_t mask;
 	sigemptyset(&mask);
@@ -104,6 +106,7 @@ struct ConnectionStats *yb_get_stats_ptr(od_instance_t *instance,
 		return (struct ConnectionStats *)-1;
 	}
 
+	instance->yb_stats_shmid = shmid;
 	return (struct ConnectionStats *)shmat(shmid, NULL, 0);
 }
 

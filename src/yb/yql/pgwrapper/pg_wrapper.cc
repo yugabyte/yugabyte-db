@@ -1954,8 +1954,42 @@ key_t PgSupervisor::GetYsqlConnManagerStatsShmkey() {
     }
 
     ysql_conn_mgr_stats_shmem_key_ = shmem_key;
+    ysql_conn_mgr_stats_shmid_ = shmid;
+    // A new segment is zero-filled, and OID 0 does not mark a slot free.
+    WARN_NOT_OK(
+        MarkYsqlConnMgrStatsSlotsFree(shmid),
+        "Unable to initialize the Ysql Connection Manager stats shared memory segment");
     return ysql_conn_mgr_stats_shmem_key_;
   }
+}
+
+void PgSupervisor::RemoveYsqlConnManagerStatsShm() {
+  if (ysql_conn_mgr_stats_shmid_ == -1) {
+    return;
+  }
+
+  if (shmctl(ysql_conn_mgr_stats_shmid_, IPC_RMID, nullptr) == -1) {
+    LOG(WARNING) << "Unable to remove the Ysql Connection Manager stats shared memory segment "
+                 << "with id " << ysql_conn_mgr_stats_shmid_ << ": " << ErrnoToString(errno);
+  }
+  // The key is kept. If it were reset, GetYsqlConnManagerStatsShmkey() would create a new segment
+  // for a Postgres that is restarted before this supervisor is stopped.
+}
+
+Status MarkYsqlConnMgrStatsSlotsFree(int shmid) {
+  void* addr = shmat(shmid, nullptr, 0);
+  if (addr == reinterpret_cast<void*>(-1)) {
+    return STATUS_FROM_ERRNO(
+        Format("Unable to attach to the stats shared memory segment with id $0", shmid), errno);
+  }
+
+  auto* stats = static_cast<ConnectionStats*>(addr);
+  for (int32_t i = 0; i < FLAGS_ysql_conn_mgr_max_pools; ++i) {
+    stats[i].database_oid = -1;
+    stats[i].user_oid = -1;
+  }
+  shmdt(addr);
+  return Status::OK();
 }
 
 }  // namespace pgwrapper
