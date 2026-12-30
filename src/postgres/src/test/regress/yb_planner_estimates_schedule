@@ -36,3 +36,5 @@ test: yb.orig.scan_cost_consistency
 test: yb.orig.join_cost_skip_rows_setup
 
 test: yb.orig.join_cost_skip_rows
+
+test: yb.orig.parallel_cost_parity

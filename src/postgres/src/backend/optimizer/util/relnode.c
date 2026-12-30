@@ -695,6 +695,8 @@ build_grouped_rel(PlannerInfo *root, RelOptInfo *rel)
 	grouped_rel->cheapest_total_path = NULL;
 	grouped_rel->cheapest_parameterized_paths = NIL;
 
+	grouped_rel->yb_forced_gather_path = NULL;
+
 	/*
 	 * clear partition info
 	 */
