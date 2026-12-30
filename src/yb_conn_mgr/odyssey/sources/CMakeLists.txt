@@ -72,11 +72,11 @@ if (PROM_FOUND)
         list(APPEND od_src prom_metrics.c)
 endif()
 
-# YB: the host product's implementation of host_platform.h replaces the default
-if("${OD_PLATFORM_SOURCES}" STREQUAL "")
-        list(APPEND od_src host_platform.c)
+# YB: the host product's implementation of yb_host_platform.h replaces the default
+if("${YB_OD_PLATFORM_SOURCES}" STREQUAL "")
+        list(APPEND od_src yb_host_platform.c)
 else()
-        list(APPEND od_src ${OD_PLATFORM_SOURCES})
+        list(APPEND od_src ${YB_OD_PLATFORM_SOURCES})
 endif()
 
 include_directories("${PROJECT_SOURCE_DIR}/")

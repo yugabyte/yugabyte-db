@@ -1,5 +1,5 @@
-#ifndef ODYSSEY_HOST_PLATFORM_H
-#define ODYSSEY_HOST_PLATFORM_H
+#ifndef YB_HOST_PLATFORM_H
+#define YB_HOST_PLATFORM_H
 
 /*
  * Odyssey.
@@ -10,8 +10,9 @@
 /*
  * YB: Memory services that the pooler asks of the product it is built into.
  * The implementation is chosen at build time: the sources in the CMake variable
- * OD_PLATFORM_SOURCES, or host_platform.c when that is empty. It may be C++ and
- * is compiled outside this directory, so this file includes no pooler headers.
+ * YB_OD_PLATFORM_SOURCES, or yb_host_platform.c when that is empty. It may be
+ * C++ and is compiled outside this directory, so this file includes no pooler
+ * headers.
  */
 
 #include <stdbool.h>
@@ -25,19 +26,19 @@ extern "C" {
  * Returns a printable profile of the live heap, or NULL when unavailable.
  * The caller releases it with free().
  */
-char *od_host_heap_profile(void);
+char *yb_host_heap_profile(void);
 
 /* Sets the average number of allocated bytes between two heap samples. */
-void od_host_set_heap_sample_period(uint64_t period_bytes);
+void yb_host_set_heap_sample_period(uint64_t period_bytes);
 
 /*
  * Returns free heap memory to the OS if the allocator holds enough of it to be
  * worthwhile. Returns true if any was released.
  */
-bool od_host_release_free_memory(void);
+bool yb_host_release_free_memory(void);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* ODYSSEY_HOST_PLATFORM_H */
+#endif /* YB_HOST_PLATFORM_H */

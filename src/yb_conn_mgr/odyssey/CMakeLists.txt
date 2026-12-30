@@ -83,8 +83,8 @@ find_package(Threads REQUIRED)
 add_custom_target(build_libs)
 set(od_libraries "rt")
 
-# YB: what the host product's OD_PLATFORM_SOURCES need, see sources/host_platform.h
-list(APPEND od_libraries ${OD_PLATFORM_LIBRARIES})
+# YB: what the host product's YB_OD_PLATFORM_SOURCES need, see sources/yb_host_platform.h
+list(APPEND od_libraries ${YB_OD_PLATFORM_LIBRARIES})
 
 # debian build
 option(BUILD_DEBIAN "Enable Debian Build" OFF)

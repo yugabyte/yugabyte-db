@@ -14,7 +14,7 @@
 
 #include <ysql_conn_mgr_stats.h>
 
-#include "sources/host_platform.h"
+#include "sources/yb_host_platform.h"
 
 /*
  * Returns the index in the stats array where the stats for given db_oid and user_oid are
@@ -361,7 +361,7 @@ static void od_cron(void *arg)
 		value = getenv("YB_YSQL_CONN_MGR_TCMALLOC_SAMPLE_PERIOD");
 		if (value != NULL) {
 			uint64_t sample_period_bytes = atoi(value);
-			od_host_set_heap_sample_period(sample_period_bytes);
+			yb_host_set_heap_sample_period(sample_period_bytes);
 		}
 	}
 
@@ -391,7 +391,7 @@ static void od_cron(void *arg)
 		// manager process and doesn't care about the internal objects of process like routes, etc.
 		if (tcmalloc_stats_interval > 0 &&
 			++tcmalloc_stats_tick >= tcmalloc_stats_interval) {
-			char *tcmalloc_stats = od_host_heap_profile();
+			char *tcmalloc_stats = yb_host_heap_profile();
 			if (tcmalloc_stats != NULL)
 				od_logger_write_plain(&instance->logger, OD_LOG,
 					"TCMALLOC", NULL, NULL,
@@ -411,7 +411,7 @@ static void od_cron(void *arg)
 		int tcmalloc_gc_interval = instance->config.yb_tcmalloc_gc_interval;
 		if (tcmalloc_gc_interval > 0 &&
 			tcmalloc_gc_tick >= tcmalloc_gc_interval) {
-			if (od_host_release_free_memory()) {
+			if (yb_host_release_free_memory()) {
 				od_debug(&instance->logger, "tcmalloc", NULL, NULL,
 					"released pageheap free memory to OS");
 			}

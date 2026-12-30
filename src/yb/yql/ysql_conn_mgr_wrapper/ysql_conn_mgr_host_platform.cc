@@ -15,7 +15,7 @@
 // Compiled into the odyssey executable (see yb_setup_odyssey in YugabyteFunctions.cmake), not into
 // the ysql_conn_mgr_wrapper library: the services act on the heap of the process that calls them.
 
-#include "yb_conn_mgr/odyssey/sources/host_platform.h"
+#include "yb_conn_mgr/odyssey/sources/yb_host_platform.h"
 
 #ifdef YB_GOOGLE_TCMALLOC
 
@@ -65,27 +65,27 @@ std::string HeapSnapshotToString() {
 }  // namespace
 }  // namespace yb
 
-char* od_host_heap_profile() {
+char* yb_host_heap_profile() {
   return strdup(yb::HeapSnapshotToString().c_str());
 }
 
-void od_host_set_heap_sample_period(uint64_t period_bytes) {
+void yb_host_set_heap_sample_period(uint64_t period_bytes) {
   yb::SetTCMallocSamplingPeriod(period_bytes);
 }
 
-bool od_host_release_free_memory() {
+bool yb_host_release_free_memory() {
   return yb::MemTracker::GcTcmallocIfNeeded();
 }
 
 #else  // YB_GOOGLE_TCMALLOC
 
-char* od_host_heap_profile() {
+char* yb_host_heap_profile() {
   return nullptr;
 }
 
-void od_host_set_heap_sample_period(uint64_t period_bytes) {}
+void yb_host_set_heap_sample_period(uint64_t period_bytes) {}
 
-bool od_host_release_free_memory() {
+bool yb_host_release_free_memory() {
   return false;
 }
 

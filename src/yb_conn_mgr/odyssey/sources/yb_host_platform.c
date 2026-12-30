@@ -7,21 +7,21 @@
 
 /* YB: Used when the host product supplies no implementation. */
 
-#include "sources/host_platform.h"
+#include "sources/yb_host_platform.h"
 
 #include <stddef.h>
 
-char *od_host_heap_profile(void)
+char *yb_host_heap_profile(void)
 {
 	return NULL;
 }
 
-void od_host_set_heap_sample_period(uint64_t period_bytes)
+void yb_host_set_heap_sample_period(uint64_t period_bytes)
 {
 	(void)period_bytes;
 }
 
-bool od_host_release_free_memory(void)
+bool yb_host_release_free_memory(void)
 {
 	return false;
 }
