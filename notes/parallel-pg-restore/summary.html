@@ -211,13 +211,13 @@ $do$;</code></pre>
   <thead><tr><th>Failure</th><th>Cause</th><th>Fix</th></tr></thead>
   <tbody>
     <tr><td>Concurrent CREATE TABLE in a colocated database: serialization errors</td><td>In restore mode the server created a missing tablegroup without the lock the normal path takes; workers each created it.</td><td>Take the tablegroup creation lock in the restore path (server).</td></tr>
-    <tr><td>Two CREATE INDEX on one table: serialization error</td><td>Non-concurrent builds took compatible ShareLocks.</td><td>Non-concurrent build takes ShareRowExclusiveLock (server).</td></tr>
+    <tr><td>Two CREATE INDEX on one table: serialization error</td><td>Non-concurrent builds took compatible ShareLocks. If the table has no index yet, both change the same <code>pg_class</code> row.</td><td>Non-concurrent build takes ShareRowExclusiveLock (server). Open question: two builds on a table that already has an index now wait too, and before they did not. See <a href="design.md">design.md</a>, section 6.</td></tr>
     <tr><td>DO blocks cut apart</td><td>pg_restore sends some entries one statement at a time; its splitter did not know dollar quotes.</td><td>Dollar-quote aware splitter.</td></tr>
     <tr><td><code>permission denied for schema</code></td><td>A table's grant by a non-owner grantor ran before the schema's grant of USAGE; the archive records no edge between them (same gap upstream).</td><td>All schema grants run before all other grants, in their own pass.</td></tr>
   </tbody>
 </table>
 </div>
-<p>Verification: serial and <code>-j8</code> restores identical (schema, role settings, database ACL, every relation's oid, relfilenode and colocation id, skip messages) for default, role checks, roles off, <code>--rename-owner</code>, colocated database and a role missing on the target. See <a href="design.md">design.md</a> for the full list of tests.</p>
+<p>Verification: serial and <code>-j8</code> restores identical (schema, role settings, database ACL, every relation's oid, relfilenode and colocation id, skip messages) for default, role checks, roles off, <code>--rename-owner</code>, colocated database and a role missing on the target. See <a href="design.md">design.md</a> for the full list of tests, and for the open points.</p>
 
 <h2 id="bottleneck">Current bottleneck</h2>
 <p>Going from 8 to 16 workers gains nothing (83.4 s vs 86.4 s). Each database has one catalog version row, and almost every restore statement (CREATE TABLE, ALTER ... OWNER, CREATE INDEX) increments it. To keep those increments from conflicting, a DDL takes a global <code>ExclusiveLock</code> on <code>pg_yb_catalog_version</code> and holds it until its object locks are released, after commit, the DDL status report, DDL verification and the lock release protocol:</p>

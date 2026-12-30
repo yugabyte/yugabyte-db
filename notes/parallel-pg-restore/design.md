@@ -131,7 +131,7 @@ has this problem. It needs one of these protections:
 | Two children of one parent | Never at the same time: the parent is a lock dependency (`YbSetTableLockDeps`, archiver:5611) |
 | Two defaults of one table | Never at the same time, by the same lock dependency |
 | First colocated tables create the same tablegroup | Server lock (`yb_tablegroup.c`) |
-| Two index builds on one table | Server takes a lock that conflicts with itself |
+| Two index builds on one table that has no index yet: both change `relhasindex` | Server takes a lock that conflicts with itself, on every table. See 6, point 1 |
 | Index attach locks upwards, foreign key or trigger downwards | Not at the same time (`common.c`, `flagInhIndexes`) |
 | Grant made by a non-owner needs USAGE on several schemas | All schema grants first, in their own pass (`_tocEntryRestorePass`, archiver:3324) |
 | Tables `t` and `_t`: both create a type `_t` | None. The restore fails with an error. |
@@ -153,9 +153,13 @@ This list comes from review and tests. It is not a proof that no other collision
 - Serial and `-j8` restores of the same dump, with catalogs and full schema dumps compared: option variants (role
   checks, roles off, owner rename, missing role, colocated database), extensions, nested partitions, statistics,
   column defaults, and larger schemas with many kinds of DDL, normal and colocated. All are identical.
-- `TestYsqlDump` 19/19, with a parallel restore test.
-- A backup and restore system test on 3-node universes.
-- Not tested: more than 8 jobs and several nodes with injected latency after the last fixes.
+- `TestYsqlDump` 19/19 in a release build, with a parallel restore test.
+- Backup and restore system tests on 3-node universes: normal and colocated databases, partitioned tables, and
+  roles were restored in parallel, and the tests pass. An archive restored serially gives correct data. Clones, which
+  replay the plain dump, pass.
+- Not tested: a backup taken during DDL, several databases restored in parallel in one request, and more than 8 jobs or
+  injected latency after the last fixes.
+- Failing unit tests: see 6, point 2.
 
 ## 5. Limits
 
@@ -164,3 +168,20 @@ This list comes from review and tests. It is not a proof that no other collision
   functions and operators run alone.
 - Defaults gain little when they are a small share of the schema: each one waits for the catalog version lock
   (see the bottleneck in the summary).
+- Restores that ignore errors must stay serial. An error that only the parallel restore causes would be skipped, and an
+  object would be missing without notice.
+
+## 6. Open points (2026-12-30)
+
+1. **The CREATE INDEX lock also affects normal use.** A non-concurrent build now takes ShareRowExclusiveLock instead of
+   ShareLock, so two builds on one table always wait for each other. The serialization error that this fixes happens
+   only while the table has no index: then both builds change `relhasindex` in the table's `pg_class` row. On a
+   table that has an index, a primary key included, two builds ran at the same time before this change. The isolation test
+   `yb.orig.inplace_catalog_updates` shows both cases. To decide: accept this, or take the stronger lock only when
+   the table has no index.
+2. **Unit tests to fix.** Seven tests fail in CI on this branch.
+   - `TestPgRegressIsolationObjectLocking`: the expected output of `yb.orig.inplace_catalog_updates`, after point 1 is decided.
+   - `TestYbBackup` (`testBackupRoles`, `testBackupRoleParameter`, `testBackupDropColumn`, `testPgRegressStyle`): four
+     expected dumps still have the old psql commands.
+   - `TestYsqlDump#ysqlDumpYbMetadataParallelRestore` in debug builds: object locking is off there by default, and the test
+     must turn it on.
