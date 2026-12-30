@@ -646,7 +646,9 @@ Status YsqlManager::CreateListenNotifyObjects() {
     return Status::OK();
   }
 
-  // A restarted master or a new leader skips the PG round trip if the bootstrap is complete.
+  // A restarted master or a new leader skips the PG round trip if the bootstrap is complete. The
+  // statements are idempotent, but each run opens a PG backend on yb_system whose catalog load
+  // sends RPCs, and tests that assert exact RPC counts after a restart then fail.
   const auto yb_system_db_oid = VERIFY_RESULT(sys_catalog_.GetYsqlDatabaseOid(kYbSystemDbName));
   if (yb_system_db_oid != kPgInvalidOid) {
     const auto publications = VERIFY_RESULT(sys_catalog_.ReadPgPublicationInfo(yb_system_db_oid));
