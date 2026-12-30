@@ -319,6 +319,7 @@ libpqrcv_connect(const char *conninfo, bool replication, bool logical,
 			goto bad_connection;
 		}
 		conn->yb_publisher_is_yb = (strstr(server_version, "-YB-") != NULL);
+		yb_walrcv_publisher_is_yb = conn->yb_publisher_is_yb;
 	}
 
 	conn->logical = logical;
