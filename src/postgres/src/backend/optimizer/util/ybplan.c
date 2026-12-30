@@ -23,6 +23,7 @@
 
 #include "access/htup_details.h"
 #include "access/relation.h"
+#include "access/table.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
@@ -1180,6 +1181,44 @@ yb_get_federated_tserver_uuid_attno(Oid relid)
 }
 
 /*
+ * yb_expand_whole_row_attrs
+ *		Replaces the whole-row entry of attrs, a bitmap offset by minattr as in
+ *		pull_varattnos_min_attr(), with every non-dropped column of the
+ *		relation.
+ *
+ * DocDB has no whole-row result: the executor requests each non-dropped
+ * column instead (see ybcBuildRequiredAttrs()).  A column also referenced on
+ * its own is already in attrs, so it is counted once.
+ */
+Bitmapset *
+yb_expand_whole_row_attrs(Bitmapset *attrs, AttrNumber minattr, Oid relid)
+{
+	int			wholerow_index;
+	Relation	rel;
+	TupleDesc	tupdesc;
+
+	wholerow_index = YBAttnumToBmsIndexWithMinAttr(minattr, InvalidAttrNumber);
+	if (!bms_is_member(wholerow_index, attrs))
+		return attrs;
+
+	attrs = bms_del_member(attrs, wholerow_index);
+
+	rel = table_open(relid, NoLock);
+	tupdesc = RelationGetDescr(rel);
+	for (AttrNumber attnum = 1; attnum <= tupdesc->natts; attnum++)
+	{
+		if (TupleDescAttr(tupdesc, attnum - 1)->attisdropped)
+			continue;
+
+		attrs = bms_add_member(attrs,
+							   YBAttnumToBmsIndexWithMinAttr(minattr, attnum));
+	}
+	table_close(rel, NoLock);
+
+	return attrs;
+}
+
+/*
  * This function computes a list of columns that a write operation must fetch
  * from DocDB.  Currently, single shard UPDATE is the only consumer.
  *
@@ -1201,7 +1240,6 @@ YbComputeColumnsToFetchAfterWrite(Relation rel, Index rt_index,
 	Bitmapset  *fetch_attrs = NULL;
 	List	   *columns = NIL;
 	ListCell   *lc;
-	bool		whole_row;
 
 	if (returningList == NIL && withCheckOptionList == NIL)
 		return NIL;
@@ -1215,8 +1253,8 @@ YbComputeColumnsToFetchAfterWrite(Relation rel, Index rt_index,
 	 * They are fetched together with the RETURNING columns because:
 	 * (1) The scan was skipped, so their values are not known to complete the
 	 *     check.  In all other kinds, the check happens before the write.
-	 * (2) The check will never be violated, so there is no concern about
-	 *     erroring out after the write.
+	 * (2) The check should pass, because the views' filters are all on the
+	 *     primary key, which the write does not change.
 	 */
 	foreach(lc, withCheckOptionList)
 	{
@@ -1226,21 +1264,17 @@ YbComputeColumnsToFetchAfterWrite(Relation rel, Index rt_index,
 			pull_varattnos_min_attr(wco->qual, rt_index, &fetch_attrs,
 									attr_offset + 1);
 	}
-	whole_row = bms_is_member(InvalidAttrNumber - attr_offset, fetch_attrs);
+
+	/* RETURNING t, where t is the table's name, reads every column. */
+	fetch_attrs = yb_expand_whole_row_attrs(fetch_attrs, attr_offset + 1,
+											RelationGetRelid(rel));
 
 	for (AttrNumber attnum = 1; attnum <= tupdesc->natts; attnum++)
 	{
 		Form_pg_attribute att = TupleDescAttr(tupdesc, attnum - 1);
 		YbExprColrefDesc *column;
 
-		/*
-		 * Fetch the column if it is not dropped and
-		 * (1) the whole row is read, (RETURNING t where t is the
-		 *     table's name), or
-		 * (2) RETURNING or a view check reads this column.
-		 */
-		if (att->attisdropped ||
-			(!whole_row && !bms_is_member(attnum - attr_offset, fetch_attrs)))
+		if (!bms_is_member(attnum - attr_offset, fetch_attrs))
 			continue;
 
 		column = makeNode(YbExprColrefDesc);
