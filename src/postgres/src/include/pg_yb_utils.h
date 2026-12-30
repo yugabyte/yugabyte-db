@@ -1316,6 +1316,9 @@ YbcPgYBTupleIdDescriptor *YBCCreateYBTupleIdDescriptor(Oid db_oid, Oid table_rel
 													   int nattrs);
 void		YBCFillUniqueIndexNullAttribute(YbcPgYBTupleIdDescriptor *descr);
 
+/* qsort comparator for an array of ybctid Datums. */
+extern int	ybctid_comparator(const void *a, const void *b);
+
 /*
  * Lazily loads yb_table_properties field in Relation.
  *

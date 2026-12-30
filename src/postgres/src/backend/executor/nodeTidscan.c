@@ -64,7 +64,6 @@ static void TidListEval(TidScanState *tidstate);
 static int	itemptr_comparator(const void *a, const void *b);
 static TupleTableSlot *TidNext(TidScanState *node);
 static void YbctidListEval(TidScanState *tidstate);
-static int	ybctid_comparator(const void *a, const void *b);
 static TupleTableSlot *YbTidNext(TidScanState *node);
 
 
@@ -422,17 +421,6 @@ YbctidListEval(TidScanState *tidstate)
 	}
 	yb_scan_desc_bind_ybctids(tsdesc, numYbctids, ybctidList);
 	pfree(ybctidList);
-}
-
-/*
- * qsort comparator for bytea items
- */
-static int
-ybctid_comparator(const void *a, const void *b)
-{
-	return DatumGetInt32(DirectFunctionCall2(byteacmp,
-											 *(const Datum *) a,
-											 *(const Datum *) b));
 }
 
 /* ----------------------------------------------------------------

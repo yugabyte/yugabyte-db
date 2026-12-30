@@ -37,7 +37,6 @@
 #include "access/yb_table_scan_options.h"
 #include "common/hashfn.h"
 #include "executor/tuptable.h"
-#include "lib/qunique.h"
 #include "pg_yb_utils.h"
 #include "replication/yb_apply_prefetch.h"
 #include "utils/builtins.h"
@@ -348,14 +347,6 @@ yb_window_max_keys(void)
 	return yb_window_key_limit;
 }
 
-static int
-yb_ybctid_cmp(const void *a, const void *b)
-{
-	return DatumGetInt32(DirectFunctionCall2(byteacmp,
-											 *(const Datum *) a,
-											 *(const Datum *) b));
-}
-
 /* Every key is absent unless the scan returns it. */
 static void
 yb_prefetch_enter_keys(Oid relid, Datum *ybctids, int count)
@@ -470,8 +461,12 @@ yb_window_read(EState *estate)
 
 		/* Locked: the local transaction has applied a change to it. */
 		rels[i] = table_open(t->relid, NoLock);
-		qsort(t->ybctids, t->count, sizeof(Datum), yb_ybctid_cmp);
-		t->count = qunique(t->ybctids, t->count, sizeof(Datum), yb_ybctid_cmp);
+		qsort(t->ybctids, t->count, sizeof(Datum), ybctid_comparator);
+#ifdef USE_ASSERT_CHECKING
+		/* The window ends at a key it already holds (yb_window_scan_change). */
+		for (int j = 1; j < t->count; j++)
+			Assert(ybctid_comparator(&t->ybctids[j - 1], &t->ybctids[j]) < 0);
+#endif
 		yb_prefetch_enter_keys(t->relid, t->ybctids, t->count);
 
 		options.exec_params = &exec_params;

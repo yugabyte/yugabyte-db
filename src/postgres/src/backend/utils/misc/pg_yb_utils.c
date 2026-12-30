@@ -5578,6 +5578,19 @@ YBCFillUniqueIndexNullAttribute(YbcPgYBTupleIdDescriptor *descr)
 	last_attr->is_null = true;
 }
 
+/*
+ * qsort comparator for an array of ybctid Datums, for the lists bound to a
+ * scan (yb_scan_desc_bind_ybctids): sorted, they reach the tablets in order,
+ * and duplicates are next to each other.
+ */
+int
+ybctid_comparator(const void *a, const void *b)
+{
+	return DatumGetInt32(DirectFunctionCall2(byteacmp,
+											 *(const Datum *) a,
+											 *(const Datum *) b));
+}
+
 void
 YbTestGucBlockWhileStrEqual(char **actual, const char *expected,
 							const char *msg)
