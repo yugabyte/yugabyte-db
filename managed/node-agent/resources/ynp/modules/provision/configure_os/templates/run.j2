@@ -28,9 +28,8 @@ remove_sysctl_key() {
 
 # Warn when a sysctl.d file would replace a sysctl key's value at the next boot.
 # systemd-sysctl applies the *.conf files of the sysctl.d directories in
-# file-name order and reads /etc/sysctl.conf as 99-sysctl.conf, so a file named
-# after it wins. Neither `sysctl --system`, which applies /etc/sysctl.conf last,
-# nor the preflight, which reads the live value, shows this.
+# file-name order, so a file named after 99-yugabyte.conf wins. Neither
+# `sysctl --system` nor the preflight, which reads the live value, shows this.
 warn_sysctl_boot_override() {
   local key="$1" value="$2" pattern
   local -x LC_ALL=C
@@ -58,21 +57,27 @@ warn_sysctl_boot_override() {
       boot_value="${entry%"${entry##*[![:space:]]}"}"
     fi
   done < <(printf '%s\n' "${!files[@]}" | sort)
-  if [[ "$boot_name" > "99-sysctl.conf" && "$boot_value" != "$value" ]]; then
+  if [[ "$boot_name" > "99-yugabyte.conf" && "$boot_value" != "$value" ]]; then
     echo "WARNING: ${boot_file} sets ${key} = ${boot_value}, which will replace" \
       "${value} at the next boot. Remove that entry to keep the YugabyteDB value."
   fi
 }
 
-# Set a sysctl key now and save it in /etc/sysctl.conf so it survives a reboot
-# or `sysctl --system`. The value is always appended, so it is the last entry
-# for the key and wins when the file is loaded; earlier entries for the key
-# (with or without spaces around "=") are removed first so the file stays free
-# of duplicates and repeated runs leave it unchanged. A sysctl.d file that would
-# still replace the value at boot is reported.
+# Set a sysctl key now and save it in /etc/sysctl.d/99-yugabyte.conf so it
+# survives a reboot or `sysctl --system`. /etc/sysctl.conf is not read at boot on
+# newer distros (for example Ubuntu 26.04), so the key is removed from it. The
+# value is always appended, so it is the last entry for the key and wins when the
+# file is loaded; earlier entries for the key (with or without spaces around "=")
+# are removed first so the file stays free of duplicates and repeated runs leave
+# it unchanged. A sysctl.d file that would still replace the value at boot is
+# reported.
 persist_sysctl() {
-  local key="$1" value="$2" conf=/etc/sysctl.conf
+  local key="$1" value="$2" conf=/etc/sysctl.d/99-yugabyte.conf
+  mkdir -p /etc/sysctl.d
   touch "$conf"
+  if [[ -f /etc/sysctl.conf ]]; then
+    remove_sysctl_key "$key" /etc/sysctl.conf
+  fi
   remove_sysctl_key "$key" "$conf"
   # Start on a new line if the file does not end with one.
   if [[ -s "$conf" && -n "$(tail -c 1 "$conf")" ]]; then

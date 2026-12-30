@@ -685,6 +685,10 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
     ImageBundle awsBundle =
         ImageBundle.create(defaultProvider, "ib-1", getImageBundleDetails(1), true);
     ImageBundle ociBundle = addOciNodes();
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> u.getNodes().forEach(n -> n.cloudInfo.root_volume = "old-root-" + n.nodeName));
     UUID clusterUuid = defaultUniverse.getUniverseDetails().getPrimaryCluster().uuid;
 
     VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
@@ -761,6 +765,10 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
     for (String nodeName : Arrays.asList("host-n4", "host-n5")) {
       assertEquals("oci-target-image", replaced.get(nodeName).replacementDisk);
       assertFalse(replaced.get(nodeName).forceReplacement);
+      assertNull(replaced.get(nodeName).originalRootVolume);
+    }
+    for (String nodeName : Arrays.asList("host-n1", "host-n2", "host-n3")) {
+      assertEquals("old-root-" + nodeName, replaced.get(nodeName).originalRootVolume);
     }
   }
 
