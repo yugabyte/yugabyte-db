@@ -56,9 +56,8 @@ set_target_properties(machine_library_static PROPERTIES OUTPUT_NAME ${machine_li
 # file: extra ';' from yb/yql/pggate's ybc_pg_typedefs.h, which postgres.h pulls
 # in, and a GNU statement expression in this file itself. -Werror would make
 # both fatal, so downgrade them for this one file.
-# GCC needs nothing: it rejects these Clang option names, and yb_setup_odyssey()
-# already passes -Wno-pedantic for GCC (cmake_modules/YugabyteFunctions.cmake),
-# which turns the same diagnostics off.
+# GCC needs nothing: it rejects these Clang option names, and the -Wno-pedantic
+# that src/odyssey/CMakeLists.txt adds for it turns the same diagnostics off.
 if(IS_CLANG)
     set(_be_secure_openssl_flags
         "-Wno-error=extra-semi -Wno-error=gnu-statement-expression-from-macro-expansion")
@@ -77,7 +76,9 @@ set_source_files_properties(
 # be-secure-openssl.c reads generated headers from postgres_build/src/include
 # (pg_config*.h, catalog/pg_*_d.h, utils/errcodes.h, storage/lwlocknames.h) that
 # only exist once the postgres target has run.
-add_dependencies(machine_library_static postgres)
+if(NOT "${OD_EXTRA_DEPENDENCIES}" STREQUAL "") # YB
+    add_dependencies(machine_library_static ${OD_EXTRA_DEPENDENCIES})
+endif()
 
 if (BUILD_COMPRESSION)
     target_link_libraries(machine_library_static ${compression_libraries})
