@@ -32,12 +32,30 @@ minimized"). A bloated issue is better than an unfiled one.
   when it matters: the driver, ORM or tool and its version (for example
   JDBC, psycopg or `ysqlsh`). Omit everything that doesn't change the outcome.
 - **Repro.** SQL or steps that run as written against a fresh cluster, using
-  generic names (`t1`, `id`, `v`). Put the schema setup (DDL and seed data) in
-  its own code block, separate from the statements that trigger the issue.
-  Optionally show `\d` (or equivalent) output for the objects involved.
-- **Actual vs expected output.** Show both. For `EXPLAIN` output, leave out
-  values that change from run to run unless they are the point, for example
-  with `COSTS OFF, TIMING OFF, SUMMARY OFF`.
+  generic names (`t1`, `id`, `v`). Put all of the SQL in one code block:
+  schema setup, seed data and the statements that trigger the issue. Start
+  each part with one short `--` comment that someone outside the component
+  understands. Next to each statement that shows the bug, or on the line
+  below when the statement is long, put its actual result and the expected
+  one. No other comments: don't restate the SQL or explain internals; the
+  cause goes under "Where the fault is":
+
+  ```sql
+  -- Setup: a table with one indexed row
+  CREATE TABLE t1 (id INT PRIMARY KEY, v INT);
+  CREATE INDEX ON t1 (v);
+  INSERT INTO t1 VALUES (1, 10);
+
+  -- Bug: the updated row is missing from the result
+  UPDATE t1 SET v = 20 WHERE id = 1;
+  SELECT * FROM t1 WHERE v = 20;  -- 0 rows, expected (1, 20)
+  ```
+
+  Output too long for a comment goes in Expected / Actual. Optionally show
+  `\d` (or equivalent) output for the objects involved, in a separate block.
+- **Actual vs expected output.** Show both, each result once. For `EXPLAIN`
+  output, leave out values that change from run to run unless they are the
+  point, for example with `COSTS OFF, TIMING OFF, SUMMARY OFF`.
 - **How often.** A long-running sample goes in the Builds table with its
   range: "0/194 failed on fastdebug, master, 2026-09-02 to 2026-10-28".
 - **Related issues.** Link any you know of or found in the duplicate check,

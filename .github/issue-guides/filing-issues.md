@@ -101,11 +101,16 @@ another build.
      only if a run without it passed, and the bullet names that run; the
      others are listed as what the repro used, with no claim that they are
      needed. Setup that only hosts the repro goes at the top of Repro.
-   - **Workaround**, when one is known: one line. A configuration under
-     which the repro passed is reported as that observation, not as a
-     workaround, unless it was evaluated as one.
+     For a product bug, also cover "Production impact" below.
+   - **Workaround**, when one is known: one line, with its cost and, for a
+     flag, whether it needs a restart. A configuration under which the
+     repro passed is reported as that observation, not as a workaround,
+     unless it was evaluated as one.
    - **Impact:** one line that starts with the damage, using the list
-     below ("silent data corruption: deleted rows come back").
+     below ("silent data corruption: deleted rows come back"), then how far
+     it reaches: one query, tablet, node or the whole cluster.
+   - `#### How to confirm a hit` and `#### Recovery`, for a product bug:
+     see "Production impact" below.
    - **Where the fault is**, when known: the file, function and
      introducing commit, as far as each is known, and in plain words what
      the code does wrong, in at most three sentences, no step-by-step
@@ -115,8 +120,13 @@ another build.
      as a proposal.
 3. Detail (for the developer who fixes it):
    - `#### Repro`: steps or statements that run as written against a fresh
-     cluster with generic names.
-   - `#### Expected / Actual`: a table when both fit on a line each (the
+     cluster with generic names. All SQL goes in one code block, setup
+     included, so one copy runs the whole repro. Comments in it stay short:
+     one plain-words `--` line per part, and the result next to each
+     statement that shows the bug (`-- 11, expected 1`), or on the line
+     below when the statement is long.
+   - `#### Expected / Actual`: only for what the repro's result comments
+     don't already show. A table when both fit on a line each (the
      reference result next to YugabyteDB's: rows, counts or errors);
      otherwise two labeled code blocks. With no reference to compare
      against, such as for a crash or a hang, one line on what should have
@@ -141,6 +151,36 @@ Impact, from most to least severe:
 - an error
 - a performance regression or a bad plan
 - a test failure
+
+#### Production impact
+
+For every product bug, whatever its impact, the issue also answers what
+users and Support ask: can this hit me, did it hit me, and how do I
+recover. A bug that exists only on master counts too. Skip this for
+test-only and flaky-test problems.
+
+Under `#### Who hits this`, add:
+- **In production:** the operation or workload that leads to the bug (for
+  example a tserver restart during a tablet split), beyond the test's
+  steps, and what keeps it rare, such as a short window or a default-off
+  flag. If it was found only by a test, say so, and say from the source
+  why production can or can't reach it. For a customer case, write only
+  "seen on a production cluster".
+- **Affected versions:** the first release with the bug, and the releases
+  with the fix.
+
+`#### How to confirm a hit`:
+- the exact error or log line, and which log it is in (tserver, master or
+  postgres). If the message claims worse damage than there is, say so.
+- other evidence: metrics, thread dump frames, `yb-admin` or catalog output
+- what rules this bug out ("X without Y is a different problem")
+
+`#### Recovery`: the steps once it was hit, or what is lost for good, and
+whether the fix repairs existing damage or only prevents more.
+
+The filer writes what they have established; the rule on unknowns above
+applies here too. The developer who fixes the bug adds the rest to the
+issue before the fix merges.
 
 ### Other kinds
 
