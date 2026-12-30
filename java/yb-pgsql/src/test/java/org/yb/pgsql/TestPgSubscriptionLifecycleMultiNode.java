@@ -703,6 +703,7 @@ public class TestPgSubscriptionLifecycleMultiNode
    * may start.
    */
   @Test
+  @BypassConnMgr(reason = BasePgSQLTest.INCORRECT_CONN_STATE_BEHAVIOR)
   public void testNoWorkerWithoutInvalidationMessages() throws Exception {
     // Off for the workers only: CREATE SUBSCRIPTION refuses to run without
     // invalidation messages, and this session was opened before the change.
