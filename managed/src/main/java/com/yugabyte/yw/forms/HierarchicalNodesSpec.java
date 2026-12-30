@@ -318,6 +318,42 @@ public class HierarchicalNodesSpec {
       return TraversePath.topLevel();
     }
 
+    /** Whether any region or AZ entry has master settings. The root's own are not considered. */
+    public boolean hasMasterOverrides() {
+      return regionNodesSpecs != null
+          && regionNodesSpecs.stream()
+              .anyMatch(
+                  region ->
+                      hasMasterSettings(region)
+                          || (region.getAzNodesSpecs() != null
+                              && region.getAzNodesSpecs().stream()
+                                  .anyMatch(RootNodesSpec::hasMasterSettings)));
+    }
+
+    private static boolean hasMasterSettings(NodesSpec nodesSpec) {
+      return nodesSpec.getMasterSpecification() != null
+          && !nodesSpec.getMasterSpecification().isEmpty();
+    }
+
+    /** Drops the master specs at every level, and the region and AZ entries left empty. */
+    public void clearMasterSpecifications() {
+      setMasterSpecification(null);
+      clearMasterOverrides();
+    }
+
+    /** Drops the region and AZ master specs, and the entries left empty. */
+    public void clearMasterOverrides() {
+      if (regionNodesSpecs != null) {
+        for (RegionNodesSpec region : regionNodesSpecs) {
+          region.setMasterSpecification(null);
+          if (region.getAzNodesSpecs() != null) {
+            region.getAzNodesSpecs().forEach(az -> az.setMasterSpecification(null));
+          }
+        }
+      }
+      clearEmptyDescendants();
+    }
+
     public RootNodesSpec addRegion(RegionNodesSpec regionNodesSpec) {
       addNewDescendant(regionNodesSpec);
       return this;
