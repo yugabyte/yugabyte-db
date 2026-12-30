@@ -287,18 +287,21 @@ public class NodeInstance extends Model {
   public static List<NodeInstance> listByCustomer(UUID customerUUID, @Nullable String nodeIp) {
     String nodeQuery =
         "select DISTINCT n.*"
-            + " from node_instance n, availability_zone az, region r, provider p, customer c"
+            + " from node_instance n, availability_zone az, region r, provider p"
             + " where n.zone_uuid = az.uuid and az.region_uuid = r.uuid and"
-            + " r.provider_uuid = p.uuid and c.uuid = '"
-            + customerUUID
-            + "'";
-    if (StringUtils.isNotBlank(nodeIp)) {
-      nodeQuery += " and n.node_details_json::jsonb->>'ip' = '" + nodeIp + "'";
+            + " r.provider_uuid = p.uuid and p.customer_uuid = :customerUuid";
+    boolean filterByIp = StringUtils.isNotBlank(nodeIp);
+    if (filterByIp) {
+      nodeQuery += " and n.node_details_json::jsonb->>'ip' = :nodeIp";
     }
     RawSql rawSql =
         RawSqlBuilder.unparsed(nodeQuery).columnMapping("node_uuid", "nodeUuid").create();
     Query<NodeInstance> query = DB.find(NodeInstance.class);
     query.setRawSql(rawSql);
+    query.setParameter("customerUuid", customerUUID);
+    if (filterByIp) {
+      query.setParameter("nodeIp", nodeIp);
+    }
     List<NodeInstance> list = query.findList();
     return list;
   }
