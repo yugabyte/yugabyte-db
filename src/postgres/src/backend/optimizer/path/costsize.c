@@ -3941,9 +3941,14 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 		 * first matching outer row, skip_rows in, is the first productive one,
 		 * so the outer rows pulled before the first output tuple run to the
 		 * end of that batch, and the batches before it are the empty ones.
+		 *
+		 * A parallel worker gets no LIMIT row bound, so the BNL of a partial
+		 * path reads a full first batch in each worker.  The plan keeps
+		 * yb_first_batch_size for the leader, which has the bound.
 		 */
 		if (workspace->yb_first_batch_size > 0 &&
-			workspace->yb_first_batch_size < yb_bnl_batch_size)
+			workspace->yb_first_batch_size < yb_bnl_batch_size &&
+			outer_path->parallel_workers == 0)
 			first_size = (double) workspace->yb_first_batch_size;
 		else
 			first_size = (double) yb_bnl_batch_size;
