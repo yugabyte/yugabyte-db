@@ -5,7 +5,8 @@
 -- #33911: a release yb-tserver is statically linked, and took cbrt() from a
 -- library linked into it instead of from libm. The last bit differed from
 -- PostgreSQL's cbrt() for over 40% of the values below. Dynamically linked
--- builds use libm in both processes, so only a full LTO build tests this.
+-- builds use libm in both processes, so only a statically linked (LTO) build
+-- tests this.
 --
 -- The tests compare results instead of printing them, because the last digits
 -- depend on the platform's libm.
