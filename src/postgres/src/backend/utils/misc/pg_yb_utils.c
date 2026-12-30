@@ -11760,8 +11760,9 @@ YbSubscriptionsUnsupportedDetail(void)
 
 /*
  * See YB_BEGIN_SYS_TABLE_WRITE.  Without transactional DDL, DDL that writes a
- * subscription's catalog rows fails here, such as DROP SUBSCRIPTION or a DROP
- * TABLE of a subscribed table; the workers do not start then.
+ * subscription's pg_subscription_rel rows fails here, such as DROP SUBSCRIPTION
+ * of a subscription with tables or DROP TABLE of a subscribed table; the
+ * workers do not start then.
  */
 void
 YbRequireSubscriptionDdlTxnBlock(void)

@@ -15,7 +15,15 @@ package org.yb.pgsql;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import org.yb.minicluster.LogErrorListener;
+import org.yb.minicluster.MiniYBDaemon;
 
 /**
  * Common cluster configuration and query helpers for the logical replication
@@ -145,5 +153,35 @@ public abstract class BasePgSubscriptionLifecycleTest extends BasePgSQLTest {
              + "AND relid IS NOT NULL")) {
       return rs.next() ? rs.getInt(1) : 0;
     }
+  }
+
+  /**
+   * Returns a list that collects what regex matches in the lines any node logs
+   * from now on: its first group, or the whole match if it has none.  A cluster
+   * restart ends the watch.
+   */
+  protected static List<String> watchLogsFor(String regex) {
+    List<String> matches = Collections.synchronizedList(new ArrayList<>());
+    for (MiniYBDaemon tserver : miniCluster.getTabletServers().values()) {
+      watchLogFor(tserver, regex, matches);
+    }
+    return matches;
+  }
+
+  /** Same, for one node's log, adding to matches. */
+  protected static void watchLogFor(MiniYBDaemon tserver, String regex, List<String> matches) {
+    Pattern pattern = Pattern.compile(regex);
+    tserver.getLogPrinter().addErrorListener(new LogErrorListener() {
+      @Override
+      public void handleLine(String line) {
+        Matcher m = pattern.matcher(line);
+        if (m.find()) {
+          matches.add(m.group(m.groupCount() > 0 ? 1 : 0));
+        }
+      }
+
+      @Override
+      public void reportErrorsAtEnd() {}
+    });
   }
 }

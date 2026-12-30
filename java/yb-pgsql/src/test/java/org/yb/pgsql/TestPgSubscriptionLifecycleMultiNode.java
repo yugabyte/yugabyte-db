@@ -23,7 +23,9 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 
 import org.junit.After;
@@ -55,29 +57,27 @@ public class TestPgSubscriptionLifecycleMultiNode
       LoggerFactory.getLogger(TestPgSubscriptionLifecycleMultiNode.class);
 
   private static final int NUM_NODES = 3;
+  // Timeouts for TestUtils.waitFor, which scales them by build type.
+
   // Must comfortably exceed the test's
   // yb_subscription_takeover_probe_interval_ms (10s).
-  private static final long CROSS_NODE_TIMEOUT_MS =
-      BuildTypeUtil.adjustTimeout(60000);
+  private static final long CROSS_NODE_TIMEOUT_MS = 60000;
   // Time for another node's subscription DDL to reach the worker as
   // invalidation messages: well under the takeover probe interval.
-  private static final long INVAL_TIMEOUT_MS =
-      BuildTypeUtil.adjustTimeout(5000);
+  private static final long INVAL_TIMEOUT_MS = 5000;
   // Time allowed for a woken launcher to finish its scan, probe the
   // subscription's advisory lock, and decide not to start a worker.
-  private static final long LOCK_LOSER_SETTLE_MS = 10000;
+  private static final long LOCK_LOSER_SETTLE_MS =
+      BuildTypeUtil.adjustTimeout(10000);
   // Initial copy of three tables is slower than a state-change wait.
-  private static final long COPY_TIMEOUT_MS =
-      BuildTypeUtil.adjustTimeout(180000);
+  private static final long COPY_TIMEOUT_MS = 180000;
   // Dominated by how long the dead node's session takes to release the
   // advisory lock; the survivors' launchers re-probe it every
   // yb_subscription_takeover_probe_interval_ms (10s here).
-  private static final long FAILOVER_TIMEOUT_MS =
-      BuildTypeUtil.adjustTimeout(240000);
+  private static final long FAILOVER_TIMEOUT_MS = 240000;
   // Five subscriptions must launch, take their locks, and connect; launches
   // are paced by wal_retrieve_retry_interval and probe cycles.
-  private static final long SLOT_PRESSURE_TIMEOUT_MS =
-      BuildTypeUtil.adjustTimeout(240000);
+  private static final long SLOT_PRESSURE_TIMEOUT_MS = 240000;
 
   private Connection pubConn;
   private Connection subConn;
@@ -107,41 +107,11 @@ public class TestPgSubscriptionLifecycleMultiNode
   }
 
   @After
-  public void tearDownSubscription() throws Exception {
-    if (subConn != null && !subConn.isClosed()) {
-      // Drop every subscription in SUB_DB (some tests create several), so the
-      // base class can drop the database afterwards.
-      try (Statement stmt = subConn.createStatement()) {
-        java.util.List<String> subs = new java.util.ArrayList<>();
-        try (ResultSet rs = stmt.executeQuery(
-                 "SELECT subname FROM pg_subscription "
-                 + "WHERE subdbid = (SELECT oid FROM pg_database "
-                 + "WHERE datname = current_database())")) {
-          while (rs.next()) subs.add(rs.getString(1));
-        }
-        for (String s : subs) {
-          try {
-            stmt.execute("ALTER SUBSCRIPTION " + s + " DISABLE");
-            stmt.execute("ALTER SUBSCRIPTION " + s + " SET (slot_name = NONE)");
-            stmt.execute("DROP SUBSCRIPTION IF EXISTS " + s);
-          } catch (Exception e) {
-            LOG.warn("cleanup of subscription {} failed", s, e);
-          }
-        }
-      } catch (Exception e) {
-        LOG.warn("subscription cleanup failed", e);
-      }
-      subConn.close();
-    }
-    if (pubConn != null && !pubConn.isClosed()) {
-      try (Statement stmt = pubConn.createStatement()) {
-        stmt.execute("SELECT pg_drop_replication_slot(slot_name) "
-                     + "FROM pg_replication_slots WHERE plugin = 'pgoutput'");
-      } catch (Exception e) {
-        LOG.warn("slot cleanup failed", e);
-      }
-      pubConn.close();
-    }
+  public void closeConnections() {
+    // The next test gets a new cluster, so only the connections need closing.
+    // One to a killed node cannot be closed cleanly.
+    closeQuietly(pubConn);
+    closeQuietly(subConn);
   }
 
   // ---------------------------------------------------------------------------
@@ -261,9 +231,16 @@ public class TestPgSubscriptionLifecycleMultiNode
    * with the class defaults.
    */
   private void restartWithPgConf(String... settings) throws Exception {
+    restartWithFlags(Collections.<String, String>emptyMap(), settings);
+  }
+
+  /** Same, with extra tserver flags. */
+  private void restartWithFlags(Map<String, String> extraFlags, String... settings)
+      throws Exception {
     pubConn.close();
     subConn.close();
     Map<String, String> tserverFlags = getTServerFlags();
+    tserverFlags.putAll(extraFlags);
     for (String setting : settings) {
       appendToYsqlPgConf(tserverFlags, setting);
     }
@@ -476,10 +453,10 @@ public class TestPgSubscriptionLifecycleMultiNode
     // without a quorum, and the survivors' advisory lock probes hang.
     assertTrue("load balancer did not finish",
                miniCluster.getClient().waitForLoadBalance(
-                   CROSS_NODE_TIMEOUT_MS, NUM_NODES));
+                   BuildTypeUtil.adjustTimeout(CROSS_NODE_TIMEOUT_MS), NUM_NODES));
     assertTrue("load balancer did not go idle",
                miniCluster.getClient().waitForLoadBalancerIdle(
-                   CROSS_NODE_TIMEOUT_MS));
+                   BuildTypeUtil.adjustTimeout(CROSS_NODE_TIMEOUT_MS)));
 
     int ownerNode = findApplyWorkerNode();
     assertTrue("an apply worker must be running somewhere", ownerNode >= 0);
@@ -497,16 +474,6 @@ public class TestPgSubscriptionLifecycleMultiNode
     TestUtils.waitFor(() -> reachableNodesRunningApplyWorker() == 1,
                       FAILOVER_TIMEOUT_MS, POLL_INTERVAL_MS);
     LOG.info("Subscription failed over to a surviving node");
-
-    // Leave a healthy cluster behind: the remaining tests expect NUM_NODES.
-    // The connections to the killed node can no longer be closed cleanly.
-    closeQuietly(pubConn);
-    closeQuietly(subConn);
-    closeQuietly(connection);
-    connection = null;
-    restartClusterWithFlags(Collections.<String, String>emptyMap(),
-                            Collections.<String, String>emptyMap());
-    setUpPublisherAndSubscriber();
   }
 
   private static void closeQuietly(Connection conn) {
@@ -617,6 +584,53 @@ public class TestPgSubscriptionLifecycleMultiNode
     }
     TestUtils.waitFor(() -> nodesStreamingForSubscription() == 1,
                       CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    assertEquals("the node that ran ENABLE must start the worker",
+                 enableNode, findApplyWorkerNode());
+  }
+
+  /**
+   * A launcher's session takes all its advisory locks in one transaction.  Once
+   * that is aborted, no later probe in the session can succeed, so the launcher
+   * must restart to be able to take over a subscription.  As in
+   * testReenableAfterDisableStartsWorker, only the launcher of the node that
+   * runs ENABLE can start the worker in time.
+   */
+  @Test
+  public void testLauncherTakesOverAfterLockTxnAborts() throws Exception {
+    // The verbose log has the ID of the transaction that takes a lock.
+    restartWithFlags(Collections.singletonMap("vmodule", "pg_client_session=4"),
+                     "yb_subscription_takeover_probe_interval_ms=3600000");
+    createSingleTableSubscription(false /* copyData */);
+    TestUtils.waitFor(() -> nodesStreamingForSubscription() == 1,
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    int ownerNode = findApplyWorkerNode();
+    // Not node 0: the publisher's walsender takes an advisory lock there.
+    int enableNode = ownerNode == 1 ? 2 : 1;
+
+    List<String> txnIds = Collections.synchronizedList(new ArrayList<>());
+    watchLogFor(miniCluster.getTabletServers().get(tserverHostPortForNode(enableNode)),
+                "Acquired advisory locks with transaction ([0-9a-f-]{36})", txnIds);
+    wakeLauncherOnNode(enableNode);
+    TestUtils.waitFor(() -> !txnIds.isEmpty(), CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    try (Connection conn = nodeConn(enableNode, SUB_DB);
+         Statement stmt = conn.createStatement()) {
+      LOG.info("Cancelling transaction {} on node {}", txnIds, enableNode);
+      assertOneRow(stmt, "SELECT yb_cancel_transaction('" + txnIds.get(0) + "')", true);
+    }
+    // The tserver learns of it from the transaction's next heartbeat.
+    Thread.sleep(BuildTypeUtil.adjustTimeout(3000));
+
+    try (Connection conn = nodeConn(ownerNode, SUB_DB);
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " DISABLE");
+    }
+    TestUtils.waitFor(() -> nodesRunningApplyWorker() == 0,
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    wakeLauncherOnNode(enableNode);
+    TestUtils.waitFor(() -> nodesStreamingForSubscription() == 1,
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    assertEquals("the node that ran ENABLE must start the worker",
+                 enableNode, findApplyWorkerNode());
   }
 
   /** Whether pg_subscription reports SUB_NAME enabled, read via a node. */
@@ -640,6 +654,7 @@ public class TestPgSubscriptionLifecycleMultiNode
    * "must be disabled" check, which reads the cached row, covers that.
    */
   @Test
+  @BypassConnMgr(reason = BasePgSQLTest.INCORRECT_CONN_STATE_BEHAVIOR)
   public void testDisableOnErrorSeenByAllNodes() throws Exception {
     createPublishedTable("t");
     try (Statement pub = pubConn.createStatement()) {
@@ -661,8 +676,8 @@ public class TestPgSubscriptionLifecycleMultiNode
     }
 
     // Cache the enabled row in a session on a node other than the worker's.
-    // Wait out the DROP TABLE
-    // version bump first, so that its refresh comes before the row is cached.
+    // Wait out the DROP TABLE version bump first, so that its refresh comes
+    // before the row is cached.
     int cacheNode = (findApplyWorkerNode() + 1) % NUM_NODES;
     Thread.sleep(3000);
     try (Connection cached = nodeConn(cacheNode, SUB_DB);
@@ -737,7 +752,7 @@ public class TestPgSubscriptionLifecycleMultiNode
         first[node] = applyWorkerPid(conn, SUB_NAME);
       }
     }
-    Thread.sleep(3000);
+    Thread.sleep(LOCK_LOSER_SETTLE_MS);
     for (int node = 0; node < NUM_NODES; node++) {
       try (Connection conn = nodeConn(node, SUB_DB)) {
         int pid = applyWorkerPid(conn, SUB_NAME);
@@ -785,23 +800,13 @@ public class TestPgSubscriptionLifecycleMultiNode
       holderStmt.execute(
           "LOCK TABLE pg_replication_origin IN ROW EXCLUSIVE MODE");
 
-      ownerStmt.execute("SET statement_timeout = '10s'");
+      ownerStmt.execute("SET statement_timeout = "
+                        + BuildTypeUtil.adjustTimeout(10000));
       ownerStmt.execute("ALTER SUBSCRIPTION " + SUB_NAME
                         + " REFRESH PUBLICATION");
       holder.rollback();
     }
     assertEquals("t1 must be removed", null, relState("t1"));
-  }
-
-  /** Whether the worker with this pid on node waits for a lock. */
-  private boolean waitingForLock(int tserverIdx, int pid) throws Exception {
-    try (Connection conn = nodeConn(tserverIdx, SUB_DB);
-         Statement stmt = conn.createStatement();
-         ResultSet rs = stmt.executeQuery(
-             "SELECT 1 FROM pg_stat_activity WHERE pid = " + pid
-             + " AND wait_event_type = 'Lock'")) {
-      return rs.next();
-    }
   }
 
   /**
@@ -826,12 +831,7 @@ public class TestPgSubscriptionLifecycleMultiNode
                       CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
     int owner = findApplyWorkerNode();
     int other = otherNode(owner);
-    int pid;
-    try (Connection conn = nodeConn(owner, SUB_DB)) {
-      pid = applyWorkerPid(conn, SUB_NAME);
-    }
-    LOG.info("Apply worker {} on node {}, ALTER from node {}", pid, owner,
-             other);
+    LOG.info("Apply worker on node {}, ALTER from node {}", owner, other);
 
     // The apply of the next row fails in logicalrep_rel_open, as in
     // testDisableOnErrorSeenByAllNodes.
@@ -845,19 +845,18 @@ public class TestPgSubscriptionLifecycleMultiNode
       alterStmt.execute("ALTER SUBSCRIPTION " + SUB_NAME
                         + " SET (synchronous_commit = 'local')");
 
+      List<String> applyErrors = watchLogsFor(
+          "logical replication target relation \"public.t\" does not exist");
       try (Statement pub = pubConn.createStatement()) {
         pub.execute("INSERT INTO t VALUES (1, 'v1')");
       }
 
-      // The worker now waits in DisableSubscription for the subscription
-      // lock the open ALTER holds.  If this node does not report the wait,
-      // a fixed settle works too: the worker stays blocked until COMMIT.
-      try {
-        TestUtils.waitFor(() -> waitingForLock(owner, pid),
-                          BuildTypeUtil.adjustTimeout(15000), POLL_INTERVAL_MS);
-      } catch (Exception e) {
-        LOG.info("No lock wait reported for worker {}; continuing", pid);
-      }
+      // The worker logs the error, then waits in DisableSubscription for the
+      // subscription lock the open ALTER holds.
+      TestUtils.waitFor(() -> !applyErrors.isEmpty(), CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+      Thread.sleep(BuildTypeUtil.adjustTimeout(5000));
+      assertTrue("the worker must wait for the open ALTER",
+                 subscriptionEnabledOnNode(other));
 
       alterConn.commit();
     }
@@ -1151,6 +1150,7 @@ public class TestPgSubscriptionLifecycleMultiNode
    * any node, even one whose failed REFRESH saw the table still syncing.
    */
   @Test
+  @BypassConnMgr(reason = BasePgSQLTest.INCORRECT_CONN_STATE_BEHAVIOR)
   public void testCrossNodeRefreshRemovingTables() throws Exception {
     // Trips the relcache in-progress assertion of #39366 in assert builds.
     assumeTrue("fails in non-release builds until #39366 is fixed",

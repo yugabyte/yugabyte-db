@@ -18,6 +18,7 @@ import static org.yb.AssertionWrappers.assertTrue;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -55,8 +56,8 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   // Generous bound for worker, table-state and initial-copy waits.  An
   // unwoken launcher rescans pg_subscription within
   // yb_subscription_takeover_probe_interval_ms (10s, see the base class).
-  private static final long LIFECYCLE_TIMEOUT_MS =
-      BuildTypeUtil.adjustTimeout(240000);
+  // TestUtils.waitFor scales it by build type.
+  private static final long LIFECYCLE_TIMEOUT_MS = 240000;
 
   private Connection pubConn;
   private Connection subConn;
@@ -86,61 +87,10 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   }
 
   @After
-  public void tearDownSubscription() throws Exception {
-    if (subConn != null && !subConn.isClosed()) {
-      try (Statement stmt = subConn.createStatement()) {
-        stmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " DISABLE");
-        stmt.execute(
-            "ALTER SUBSCRIPTION " + SUB_NAME + " SET (slot_name = NONE)");
-        stmt.execute("DROP SUBSCRIPTION IF EXISTS " + SUB_NAME);
-      } catch (Exception e) {
-        LOG.warn("Failed to drop subscription during cleanup", e);
-      }
-    }
-    if (pubConn != null && !pubConn.isClosed()) {
-      try (Statement stmt = pubConn.createStatement()) {
-        stmt.execute(
-            "SELECT pg_drop_replication_slot(slot_name) "
-            + "FROM pg_replication_slots WHERE plugin = 'pgoutput'");
-      } catch (Exception e) {
-        LOG.warn("Failed to drop replication slots during cleanup", e);
-      }
-    }
-    Thread.sleep(2000);
-    if (pubConn != null && !pubConn.isClosed()) {
-      try (Statement stmt = pubConn.createStatement()) {
-        stmt.execute("DROP PUBLICATION IF EXISTS " + PUB_NAME);
-        // Collect table names first to avoid closing ResultSet mid-iteration.
-        java.util.List<String> tables = new java.util.ArrayList<>();
-        try (ResultSet rs = stmt.executeQuery(
-                 "SELECT tablename FROM pg_tables "
-                 + "WHERE schemaname = 'public'")) {
-          while (rs.next()) tables.add(rs.getString(1));
-        }
-        for (String t : tables) {
-          stmt.execute("DROP TABLE IF EXISTS " + t + " CASCADE");
-        }
-      } catch (Exception e) {
-        LOG.warn("Failed to drop publisher objects during cleanup", e);
-      }
-      pubConn.close();
-    }
-    if (subConn != null && !subConn.isClosed()) {
-      try (Statement stmt = subConn.createStatement()) {
-        java.util.List<String> tables = new java.util.ArrayList<>();
-        try (ResultSet rs = stmt.executeQuery(
-                 "SELECT tablename FROM pg_tables "
-                 + "WHERE schemaname = 'public'")) {
-          while (rs.next()) tables.add(rs.getString(1));
-        }
-        for (String t : tables) {
-          stmt.execute("DROP TABLE IF EXISTS " + t + " CASCADE");
-        }
-      } catch (Exception e) {
-        LOG.warn("Failed to drop subscriber tables during cleanup", e);
-      }
-      subConn.close();
-    }
+  public void closeConnections() throws Exception {
+    // The next test gets a new cluster, so only the connections need closing.
+    pubConn.close();
+    subConn.close();
   }
 
   // ---------------------------------------------------------------------------
@@ -248,7 +198,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
       assertTrue(sql + " should wait for the ALTER's lock", !waiting.isDone());
       holder.commit();
       try {
-        waiting.get(LIFECYCLE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        waiting.get(BuildTypeUtil.adjustTimeout(LIFECYCLE_TIMEOUT_MS), TimeUnit.MILLISECONDS);
         return null;
       } catch (ExecutionException e) {
         return e.getCause().getMessage();
@@ -286,14 +236,13 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   }
 
   /**
-   * Waits until pg_subscription_rel shows the expected state for the given
-   * table in the named subscription.
+   * Waits until pg_subscription_rel shows one of the given one-letter states
+   * for the table in the named subscription.
    */
   private void waitForTableState(String subName, String tableName,
-                                 char expectedState) throws Exception {
-    String stateStr = String.valueOf(expectedState);
-    LOG.info("Waiting for table '{}' to reach state '{}' in subscription '{}'",
-             tableName, stateStr, subName);
+                                 String states) throws Exception {
+    LOG.info("Waiting for table '{}' to reach a state in '{}' in subscription '{}'",
+             tableName, states, subName);
     TestUtils.waitFor(() -> {
       try (Statement stmt = subConn.createStatement();
            ResultSet rs = stmt.executeQuery(
@@ -301,11 +250,11 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
                + "JOIN pg_subscription s ON sr.srsubid = s.oid "
                + "WHERE s.subname = '" + subName + "' "
                + "AND sr.srrelid = '" + tableName + "'::regclass")) {
-        return rs.next() && rs.getString(1).equals(stateStr);
+        return rs.next() && states.contains(rs.getString(1));
       }
     }, LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
-    LOG.info("Table '{}' reached state '{}' in subscription '{}'",
-             tableName, stateStr, subName);
+    LOG.info("Table '{}' reached a state in '{}' in subscription '{}'",
+             tableName, states, subName);
   }
 
   /**
@@ -531,12 +480,12 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     createSubscription(false);
 
     waitForWorkerPid(SUB_NAME);
-    waitForTableState(SUB_NAME, "t", 'r');
+    waitForTableState(SUB_NAME, "t", "r");
   }
 
   /**
    * Verifies that a tablesync worker copies the initial data and moves the
-   * table to SYNCDONE with copy_data=true.
+   * table to SYNCDONE or further with copy_data=true.
    */
   @Test
   public void testTableSyncWithCopyData() throws Exception {
@@ -550,14 +499,8 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
 
     waitForWorkerPid(SUB_NAME);
 
-    /*
-     * The initial copy and the tablesync worker's state machine up to
-     * SYNCDONE are covered here.  The final SYNCDONE -> READY transition is
-     * performed by the apply worker based on the publisher's safe_time and
-     * is only reachable with the HT-based state machine (#41064), which
-     * extends this check to state 'r'.
-     */
-    waitForTableState(SUB_NAME, "t", 's');
+    // SYNCDONE, or READY once the apply worker has caught up with the copy.
+    waitForTableState(SUB_NAME, "t", "sr");
 
     try (Statement stmt = subConn.createStatement();
          ResultSet rs = stmt.executeQuery("SELECT count(*) FROM t")) {
@@ -604,7 +547,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
       sub.execute("DELETE FROM t WHERE id = 1");
     }
 
-    waitForTableState(SUB_NAME, "t", 's');
+    waitForTableState(SUB_NAME, "t", "sr");
     try (Statement stmt = subConn.createStatement();
          ResultSet rs = stmt.executeQuery("SELECT count(*) FROM t")) {
       assertTrue(rs.next());
@@ -626,7 +569,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     // First creation.
     createSubscription(false);
     waitForWorkerPid(SUB_NAME);
-    waitForTableState(SUB_NAME, "t", 'r');
+    waitForTableState(SUB_NAME, "t", "r");
 
     // Drop cleanly.
     dropSubscriptionCleanly();
@@ -635,7 +578,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     // Recreate under the same name.
     createSubscription(false);
     waitForWorkerPid(SUB_NAME);
-    waitForTableState(SUB_NAME, "t", 'r');
+    waitForTableState(SUB_NAME, "t", "r");
   }
 
   /**
@@ -672,7 +615,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     createSubscription(false);
 
     waitForWorkerPid(SUB_NAME);
-    waitForTableState(SUB_NAME, "t1", 'r');
+    waitForTableState(SUB_NAME, "t1", "r");
 
     // Add a second table to the publication.
     createPublishedTable("t2", stmt ->
@@ -687,7 +630,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
                   + " REFRESH PUBLICATION WITH (copy_data = false)");
     }
 
-    waitForTableState(SUB_NAME, "t2", 'r');
+    waitForTableState(SUB_NAME, "t2", "r");
     assertEquals("Both tables should be tracked", 2,
                  getSubscriptionRelCount(SUB_NAME));
   }
@@ -737,9 +680,10 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   /**
    * A backend that falls behind on the invalidation queue while subscription
    * messages overflow it must not be reset unless it is a logical replication
-   * worker: the reset would fail its open transaction.
+   * worker: a reset flushes all its caches and can fail its transaction.
    */
   @Test
+  @BypassConnMgr(reason = BasePgSQLTest.INCORRECT_CONN_STATE_BEHAVIOR)
   public void testSubscriptionInvalsDoNotResetOtherBackends() throws Exception {
     createUnconnectedSubscription();
     ExecutorService exec = Executors.newSingleThreadExecutor();
@@ -748,13 +692,11 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
          Statement h = holder.createStatement();
          Statement x = lagging.createStatement();
          Statement y = subConn.createStatement()) {
-      x.execute("CREATE TABLE inval_probe (k INT PRIMARY KEY)");
-      x.execute("INSERT INTO inval_probe VALUES (1)");
+      List<String> laggingReset = watchLogsFor("resetState of " + backendPid(x) + "$");
+      List<String> senderReset = watchLogsFor("resetState of " + backendPid(y) + "$");
       h.execute("SELECT pg_advisory_lock(4242)");
 
       // While it waits for the lock, the backend reads no invalidations.
-      lagging.setAutoCommit(false);
-      x.executeQuery("SELECT count(*) FROM inval_probe").close();
       Future<?> blocked = exec.submit(() -> {
         x.executeQuery("SELECT pg_advisory_xact_lock(4242)").close();
         return null;
@@ -776,45 +718,97 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
                 + "UPDATE pg_subscription SET subsynccommit = "
                 + "CASE WHEN i % 2 = 0 THEN 'on' ELSE 'off' END "
                 + "WHERE subname = '" + SUB_NAME + "'; END LOOP; END $$");
-      y.execute("RESET yb_non_ddl_txn_for_sys_tables_allowed");
 
+      // The sender reads none of its own messages while it queues them, so the
+      // overflow resets the sender itself.
+      TestUtils.waitFor(() -> !senderReset.isEmpty(), LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
       h.execute("SELECT pg_advisory_unlock(4242)");
-      blocked.get(LIFECYCLE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-      x.executeQuery("SELECT count(*) FROM inval_probe").close();
-      lagging.commit();
-      lagging.setAutoCommit(true);
-      x.execute("DROP TABLE inval_probe");
+      blocked.get(BuildTypeUtil.adjustTimeout(LIFECYCLE_TIMEOUT_MS), TimeUnit.MILLISECONDS);
+      assertTrue("the lagging backend must not be reset", laggingReset.isEmpty());
     } finally {
       exec.shutdownNow();
     }
   }
 
+  private static int backendPid(Statement stmt) throws Exception {
+    return getSingleRow(stmt, "SELECT pg_backend_pid()").getInt(0);
+  }
+
   /**
    * ALTER SUBSCRIPTION ... RENAME TO and OWNER TO change no user table
-   * metadata, so they must not abort concurrent transactions.
+   * metadata, so they must not be breaking catalog changes, which can abort
+   * concurrent transactions.
    */
   @Test
-  public void testSubscriptionRenameAndOwnerDoNotAbortTransactions()
-      throws Exception {
+  public void testSubscriptionRenameAndOwnerAreNotBreaking() throws Exception {
     createUnconnectedSubscription();
-    try (Connection other = getConnectionBuilder().withDatabase(SUB_DB).connect();
-         Statement o = other.createStatement();
-         Statement y = subConn.createStatement()) {
-      y.execute("CREATE ROLE sub_owner SUPERUSER");
-      y.execute("CREATE TABLE owner_probe (k INT PRIMARY KEY)");
-      y.execute("INSERT INTO owner_probe VALUES (1)");
+    try (Statement stmt = subConn.createStatement()) {
+      stmt.execute("CREATE ROLE sub_owner SUPERUSER");
+      String versions = "SELECT current_version, last_breaking_version "
+          + "FROM pg_yb_catalog_version WHERE db_oid = "
+          + "(SELECT oid FROM pg_database WHERE datname = '" + SUB_DB + "')";
+      Row before = getSingleRow(stmt, versions);
+      stmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " RENAME TO test_sub_renamed");
+      stmt.execute("ALTER SUBSCRIPTION test_sub_renamed OWNER TO sub_owner");
+      Row after = getSingleRow(stmt, versions);
+      assertTrue("both must bump the catalog version: " + before + " -> " + after,
+                 after.getLong(0) >= before.getLong(0) + 2);
+      assertEquals("neither may be a breaking change",
+                   before.getLong(1), after.getLong(1));
+    }
+  }
 
-      other.setAutoCommit(false);
-      o.executeQuery("SELECT count(*) FROM owner_probe").close();
-      y.execute("ALTER SUBSCRIPTION " + SUB_NAME + " RENAME TO test_sub_renamed");
-      y.execute("ALTER SUBSCRIPTION test_sub_renamed OWNER TO sub_owner");
-      o.executeQuery("SELECT count(*) FROM owner_probe").close();
-      other.commit();
-      other.setAutoCommit(true);
+  /**
+   * A subscription renamed while DROP or ALTER waited for its lock is no
+   * longer the one the statement names, so neither may touch it.
+   */
+  @Test
+  public void testDropAndAlterIgnoreRenamedSubscription() throws Exception {
+    createUnconnectedSubscription();
+    for (String sql : new String[] {
+             "DROP SUBSCRIPTION " + SUB_NAME,
+             "ALTER SUBSCRIPTION " + SUB_NAME + " SET (binary = true)"}) {
+      String error = runWhileAlterCommits("RENAME TO test_sub_renamed", sql);
+      assertTrue(sql + ": " + error,
+                 error != null && error.contains(
+                     "subscription \"" + SUB_NAME + "\" does not exist"));
+      try (Statement stmt = subConn.createStatement()) {
+        assertOneRow(stmt, "SELECT subname, subbinary FROM pg_subscription",
+                     "test_sub_renamed", false);
+        stmt.execute("ALTER SUBSCRIPTION test_sub_renamed RENAME TO " + SUB_NAME);
+      }
+    }
+  }
 
-      y.execute("ALTER SUBSCRIPTION test_sub_renamed OWNER TO " + TEST_PG_USER);
-      y.execute("ALTER SUBSCRIPTION test_sub_renamed RENAME TO " + SUB_NAME);
-      y.execute("DROP ROLE sub_owner");
+  /**
+   * On a slot with SEQUENCE LSNs, the default of
+   * pg_create_logical_replication_slot, the apply worker cannot tell which
+   * changes a table's initial copy already holds, so it must refuse the slot
+   * rather than lose changes.
+   */
+  @Test
+  public void testSequenceSlotIsRefused() throws Exception {
+    createPublishedTable("t", stmt ->
+        stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)"));
+    createPublication("t");
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      for (String type : new String[] {"SEQUENCE", "HYBRID_TIME"}) {
+        pub.execute("SELECT pg_create_logical_replication_slot('" + type.toLowerCase()
+                    + "_slot', 'pgoutput', yb_lsn_type => '" + type + "')");
+      }
+      List<String> refused = watchLogsFor(
+          "replication slot \"sequence_slot\" cannot be used by a subscription");
+      sub.execute(createSubscriptionSql(SUB_NAME, PUB_NAME,
+          "copy_data = false, create_slot = false, slot_name = 'sequence_slot'"));
+      TestUtils.waitFor(() -> !refused.isEmpty(), LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
+
+      sub.execute("ALTER SUBSCRIPTION " + SUB_NAME + " DISABLE");
+      waitForNoWorker(SUB_NAME);
+      sub.execute("ALTER SUBSCRIPTION " + SUB_NAME + " SET (slot_name = 'hybrid_time_slot')");
+      sub.execute("ALTER SUBSCRIPTION " + SUB_NAME + " ENABLE");
+      TestUtils.waitFor(() -> streamingWorkerAlive(subConn, SUB_NAME),
+                        LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
     }
   }
 }

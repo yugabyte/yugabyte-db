@@ -21,14 +21,13 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.Statement;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.List;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
 import org.yb.client.TestUtils;
-import org.yb.minicluster.LogErrorListener;
-import org.yb.minicluster.MiniYBDaemon;
+import org.yb.util.BuildTypeUtil;
 
 /**
  * Subscriptions require cluster-wide object locking: with disable_global_object_locks set, object
@@ -86,21 +85,8 @@ public class TestPgSubscriptionGlobalObjectLocks extends BasePgSubscriptionLifec
     markClusterNeedsRecreation();
     restartWithExtraFlags("--disable_global_object_locks=true\n");
 
-    AtomicBoolean warned = new AtomicBoolean();
-    for (MiniYBDaemon tserver : miniCluster.getTabletServers().values()) {
-      tserver.getLogPrinter().addErrorListener(new LogErrorListener() {
-        @Override
-        public void handleLine(String line) {
-          if (line.contains("logical replication apply worker for subscription \"" + SUB_NAME
-                            + "\" is not started")) {
-            warned.set(true);
-          }
-        }
-
-        @Override
-        public void reportErrorsAtEnd() {}
-      });
-    }
+    List<String> warnings = watchLogsFor(
+        "logical replication apply worker for subscription \"" + SUB_NAME + "\" is not started");
 
     try (Connection conn = getConnectionBuilder().withDatabase(SUB_DB).connect();
          Statement stmt = conn.createStatement()) {
@@ -111,20 +97,21 @@ public class TestPgSubscriptionGlobalObjectLocks extends BasePgSubscriptionLifec
       stmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " ENABLE");
       // The launcher starts a worker every wal_retrieve_retry_interval (5s), and each exits at
       // once with the WARNING.
-      TestUtils.waitFor(warned::get, 60_000, POLL_INTERVAL_MS);
+      TestUtils.waitFor(() -> !warnings.isEmpty(), 60_000, POLL_INTERVAL_MS);
       // An exiting worker can still show for a moment, so look for one that stays up, for longer
       // than the launcher takes to start the next one.
       int lastPid = -1;
       long now = System.currentTimeMillis();
       long lastPidSince = now;
-      for (long end = now + 15_000; now < end; now = System.currentTimeMillis()) {
+      long end = now + BuildTypeUtil.adjustTimeout(15_000);
+      for (; now < end; now = System.currentTimeMillis()) {
         int pid = applyWorkerPid(conn, SUB_NAME);
         if (pid != lastPid) {
           lastPid = pid;
           lastPidSince = now;
         }
         assertTrue("apply worker " + pid + " keeps running",
-                   pid == -1 || now - lastPidSince < 5_000);
+                   pid == -1 || now - lastPidSince < BuildTypeUtil.adjustTimeout(5_000));
         Thread.sleep(POLL_INTERVAL_MS);
       }
       assertEquals(0, tablesyncWorkerCount(conn, SUB_NAME));

@@ -1915,7 +1915,8 @@ pg_stat_get_subscription(PG_FUNCTION_ARGS)
 
 /*
  * Probe (acquire no-wait + release) whether another node's apply worker
- * holds the subscription's advisory lock; true also if the probe itself fails.
+ * holds the subscription's advisory lock; true also if the probe itself fails,
+ * unless a retry cannot succeed, in which case the launcher restarts.
  *
  * Another launcher's probe holding the lock at that moment also reads as
  * true.  That launcher then starts a worker, or retries every
@@ -1956,6 +1957,21 @@ YbSubscriptionOwnedElsewhere(Subscription *sub)
 	{
 		YBCFreeStatus(status);
 		return true;			/* a worker on another node holds it */
+	}
+
+	if (YBCStatusPgsqlError(status) == ERRCODE_YB_TXN_ABORTED)
+	{
+		/*
+		 * The transaction that takes this session's advisory locks was aborted
+		 * or expired.  A session never gets a new one, so every later probe
+		 * would fail too.
+		 */
+		ereport(LOG,
+				(errmsg("logical replication launcher could not probe the advisory lock of subscription \"%s\", restarting",
+						sub->name),
+				 errdetail("%s", YBCStatusMessageBegin(status))));
+		YBCFreeStatus(status);
+		proc_exit(1);
 	}
 
 	if (TimestampDifferenceExceeds(last_probe_warning,
@@ -2041,8 +2057,8 @@ YbPruneProbeTimes(void)
 /*
  * Whether this node owns subscription subid: its apply worker here holds
  * the subscription's advisory lock.  A slot alone is not enough: a worker
- * that has not reached the lock yet, or lost it and is standing down, has
- * one too.
+ * that has not reached the lock yet, or did not get it and is standing down,
+ * has one too.
  */
 bool
 yb_logicalrep_owns_subscription(Oid subid)
@@ -2073,7 +2089,12 @@ yb_logicalrep_stop_sync_workers(Oid subid)
 	{
 		LogicalRepWorker *w = (LogicalRepWorker *) lfirst(lc);
 
-		if (isTableSyncWorker(w) || isSequenceSyncWorker(w))
+		/*
+		 * Stopping the previous worker released the lock meanwhile, so another
+		 * subscription's worker may have this slot now.
+		 */
+		if (w->in_use && w->subid == subid &&
+			(isTableSyncWorker(w) || isSequenceSyncWorker(w)))
 			logicalrep_worker_stop_internal(w, SIGTERM);
 	}
 	LWLockRelease(LogicalRepWorkerLock);

@@ -2625,7 +2625,7 @@ YbCheckSharedInvalMessages()
 /*
  * Whether a backend applies msg even when another process sent it.
  * Catalog versions do cross-process invalidation in YB, but
- * pg_subscription_rel writes are DML that bump no version.  A same-node apply
+ * pg_subscription_rel writes bump no catalog version.  A same-node apply
  * worker learns of them (the tablesync -> apply worker handoff), and promptly
  * of a same-node ALTER or DISABLE, only through sinval.  SICleanupQueue must
  * agree with this.

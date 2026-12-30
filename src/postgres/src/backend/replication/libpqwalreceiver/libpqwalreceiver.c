@@ -123,6 +123,9 @@ static WalReceiverFunctionsType PQWalReceiverFunctions = {
 /* Prototypes for private functions */
 static char *stringlist_to_identifierstr(List *strings);
 
+/* YB declarations */
+static void yb_check_slot_lsn_type(WalReceiverConn *conn, const char *slotname);
+
 /*
  * Module initialization function
  */
@@ -639,6 +642,9 @@ libpqrcv_startstreaming(WalReceiverConn *conn,
 
 	Assert(options->logical == conn->logical);
 	Assert(options->slotname || !options->logical);
+
+	if (conn->yb_publisher_is_yb)
+		yb_check_slot_lsn_type(conn, options->slotname);
 
 	initStringInfo(&cmd);
 
@@ -1373,4 +1379,48 @@ stringlist_to_identifierstr(List *strings)
 	}
 
 	return res.data;
+}
+
+/*
+ * YB: Fail unless the YugabyteDB publisher's slot numbers its LSNs by hybrid
+ * time.  A table's initial copy ends at a hybrid time, and the apply worker
+ * compares it with the LSNs it receives.  A SEQUENCE slot, the default of
+ * pg_create_logical_replication_slot, counts them from 1 instead, so the
+ * worker would skip every later change to the table.
+ */
+static void
+yb_check_slot_lsn_type(WalReceiverConn *conn, const char *slotname)
+{
+	StringInfoData cmd;
+	PGresult   *res;
+
+	initStringInfo(&cmd);
+	appendStringInfoString(&cmd,
+						   "SELECT yb_lsn_type FROM pg_catalog.pg_replication_slots WHERE slot_name = ");
+	appendQuotedLiteral(&cmd, slotname);
+	res = libpqsrv_exec(conn->streamConn, cmd.data,
+						WAIT_EVENT_LIBPQWALRECEIVER_RECEIVE);
+	pfree(cmd.data);
+
+	if (PQresultStatus(res) != PGRES_TUPLES_OK)
+	{
+		PQclear(res);
+		ereport(ERROR,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg("could not read the LSN type of replication slot \"%s\": %s",
+						slotname, pchomp(PQerrorMessage(conn->streamConn)))));
+	}
+
+	/* START_REPLICATION reports a missing slot. */
+	if (PQntuples(res) == 1 &&
+		strcmp(PQgetvalue(res, 0, 0), "HYBRID_TIME") != 0)
+	{
+		PQclear(res);
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("replication slot \"%s\" cannot be used by a subscription because its LSN type is not HYBRID_TIME",
+						slotname),
+				 errhint("Let CREATE SUBSCRIPTION create the slot, or create it with yb_lsn_type => 'HYBRID_TIME'.")));
+	}
+	PQclear(res);
 }

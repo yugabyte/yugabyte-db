@@ -1658,7 +1658,8 @@ AlterSubscription(ParseState *pstate, AlterSubscriptionStmt *stmt,
 	 * (YbLockSubscriptionForUpdate) or another ALTER, is missing from the row
 	 * read before the lock, and under object locking the update below gets no
 	 * write-write conflict check to catch that: it would write the stale
-	 * columns back.  See also DropSubscription.
+	 * columns back.  If it was renamed meanwhile, the name in the statement no
+	 * longer refers to it.  See also DropSubscription.
 	 */
 	if (IsYugaByteEnabled())
 	{
@@ -1666,7 +1667,9 @@ AlterSubscription(ParseState *pstate, AlterSubscriptionStmt *stmt,
 
 		heap_freetuple(tup);
 		tup = SearchSysCacheCopy1(SUBSCRIPTIONOID, ObjectIdGetDatum(subid));
-		if (!HeapTupleIsValid(tup))
+		if (!HeapTupleIsValid(tup) ||
+			strcmp(NameStr(((Form_pg_subscription) GETSTRUCT(tup))->subname),
+				   stmt->subname) != 0)
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_OBJECT),
 					 errmsg("subscription \"%s\" does not exist",
@@ -2609,12 +2612,20 @@ DropSubscription(DropSubscriptionStmt *stmt, bool isTopLevel)
 	 * check below must refuse, is missing from the row read before the lock,
 	 * and under object locking the delete below gets no write-write conflict
 	 * check to catch that.  Taking the lock applied the ALTER's
-	 * invalidations, so this lookup reads the committed row.
+	 * invalidations, so this lookup reads the committed row.  If it was
+	 * renamed meanwhile, the name in the statement no longer refers to it.
 	 */
 	if (IsYugaByteEnabled())
 	{
 		ReleaseSysCache(tup);
 		tup = SearchSysCache1(SUBSCRIPTIONOID, ObjectIdGetDatum(subid));
+		if (HeapTupleIsValid(tup) &&
+			strcmp(NameStr(((Form_pg_subscription) GETSTRUCT(tup))->subname),
+				   stmt->subname) != 0)
+		{
+			ReleaseSysCache(tup);
+			tup = NULL;
+		}
 		if (!HeapTupleIsValid(tup))
 		{
 			table_close(rel, NoLock);
@@ -2678,14 +2689,17 @@ DropSubscription(DropSubscriptionStmt *stmt, bool isTopLevel)
 	 * logicalrep_worker_stop below does not reach.  The slot drop below would
 	 * wait for those workers to exit, while they exit only once they see this
 	 * DROP committed: a deadlock.  After a committed DISABLE they exit on
-	 * their own.
+	 * their own.  On a publisher without
+	 * ysql_yb_enable_replication_slot_exclusive_lock, the slot drop fails
+	 * instead of waiting while the slot counts as active, for up to
+	 * ysql_cdc_active_replication_slot_window_ms after its last use.
 	 */
 	if (IsYugaByteEnabled() && form->subenabled)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("cannot drop subscription \"%s\" while it is enabled",
 						subname),
-				 errhint("Disable the subscription with ALTER SUBSCRIPTION ... DISABLE first.")));
+				 errhint("Disable the subscription with ALTER SUBSCRIPTION ... DISABLE first.  If DROP then fails because the replication slot is active, retry it after a minute.")));
 
 	ObjectAddressSet(myself, SubscriptionRelationId, subid);
 	EventTriggerSQLDropAddObject(&myself, true, true);
