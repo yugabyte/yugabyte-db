@@ -2,6 +2,7 @@
 
 import { FC, useState } from 'react';
 import { useQuery } from 'react-query';
+import { useSelector } from 'react-redux';
 import { makeStyles } from '@material-ui/core';
 import { mui, YBButton, YBLineChart, YBSelect } from '@yugabyte-ui-library/core';
 import { getQueryMetrics } from '../../../../../actions/graph';
@@ -11,6 +12,8 @@ import {
   MonitoringItem,
   getMonitoringItemPath
 } from '../../../../../components/universes/Monitoring/monitoringUrlHelpers';
+import { OVERVIEW_METRICS_INTERVAL_MS } from '../../../../../components/metrics/OverviewMetrics/OverviewMetrics';
+import { getFeatureState } from '../../../../../utils/LayoutUtils';
 import { DrillLink, OverviewCard } from './OverviewCard';
 
 const { MenuItem } = mui;
@@ -96,6 +99,17 @@ export const KeyMetricsCard: FC<{
   const classes = useStyles();
   const [period, setPeriod] = useState(0);
   const formatDatetime = useFormatDatetime();
+  const pollingInterval = useSelector((state: any) =>
+    Number(
+      getFeatureState(
+        state.customer.currentCustomer.data.features,
+        'universes.details.overview.metricsInterval',
+        String(OVERVIEW_METRICS_INTERVAL_MS)
+      )
+    )
+  );
+  // Same opt-in as the old overview's metrics.
+  const autoRefresh = localStorage.getItem('__yb_refresh_metrics__');
 
   const { data, refetch, isFetching } = useQuery(
     ['overviewKeyMetrics', nodePrefix, period, isKubernetes, hasMasterNodes],
@@ -121,7 +135,10 @@ export const KeyMetricsCard: FC<{
         master_disk_usage: master.disk_usage
       };
     },
-    { enabled: !!nodePrefix, refetchInterval: 10_000 }
+    {
+      enabled: !!nodePrefix,
+      refetchInterval: !!autoRefresh && autoRefresh !== 'false' && pollingInterval
+    }
   );
 
   const traces = (m: string): Trace[] => (Array.isArray(data?.[m]?.data) ? data[m].data : []);

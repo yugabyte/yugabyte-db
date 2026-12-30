@@ -16,7 +16,7 @@ import {
   YBSelect
 } from '@yugabyte-ui-library/core';
 import { Universe } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
-import { cloudLabel } from './CloudIcon';
+import { getCloudLabel } from '../../../../features-v2/universe/edit-universe/edit-provider/providerEditUtils';
 import { useProviders } from './hooks';
 import {
   CloudPlacement,
@@ -126,7 +126,7 @@ export const PlacementMapCard: FC<{ universe: Universe }> = ({ universe }) => {
   };
   const clusterItems = (isReadReplica: boolean, clouds: CloudPlacement[], singleLabel: string) =>
     multiProvider
-      ? clouds.map((c) => item(isReadReplica, [c], `${cloudLabel(c.code)} Region`, c.code))
+      ? clouds.map((c) => item(isReadReplica, [c], `${getCloudLabel(c.code)} Region`, c.code))
       : [item(isReadReplica, clouds, singleLabel)];
 
   const primaryItems = clusterItems(

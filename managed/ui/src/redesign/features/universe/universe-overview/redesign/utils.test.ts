@@ -59,6 +59,28 @@ describe('overview utils', () => {
   });
 });
 
+describe('two providers on the same cloud', () => {
+  const placementOf = (uuid: string) => ({
+    code: 'aws',
+    uuid,
+    region_list: [{ uuid: 'r', code: 'r', az_list: [{ ...az(1), uuid: `${uuid}-az` }] }]
+  });
+  const twoAws = {
+    ...cluster,
+    placement_spec: { cloud_list: [placementOf('a'), placementOf('b')] }
+  } as ClusterSpec;
+  const u = universe(
+    [{ ...node('TSERVER', 'aws', 'm6g.large'), az_uuid: 'b-az', is_master: true }],
+    twoAws
+  );
+  (u.info!.node_details_set![0].cloud_info as any).region = 'r';
+
+  it('resolves a node to the provider that owns its AZ', () => {
+    expect(getNodeTypes(u, twoAws).map((n) => n.providerUUID)).toEqual(['b']);
+    expect(getMapRegionPins(u).map((p) => p.hasMaster)).toEqual([false, true]);
+  });
+});
+
 describe('dedicated universes', () => {
   const dedicated = { ...cluster, dedicated_nodes: true } as ClusterSpec;
   const u = universe(

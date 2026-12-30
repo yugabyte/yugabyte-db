@@ -5,7 +5,8 @@ import { useSelector } from 'react-redux';
 import { useTranslation } from 'react-i18next';
 import { makeStyles, Tooltip } from '@material-ui/core';
 import { Universe } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
-import { CloudIcon, cloudLabel } from './CloudIcon';
+import { CloudIcon } from './CloudIcon';
+import { getCloudLabel } from '../../../../features-v2/universe/edit-universe/edit-provider/providerEditUtils';
 import { DrillLink, OverviewCard } from './OverviewCard';
 import { Metadata, TagList } from './Metadata';
 import { useInstanceSpecs } from './hooks';
@@ -97,7 +98,7 @@ export const InfraSummaryCard: FC<{ universe: Universe; hasSettingsTab: boolean 
   const codes = Array.from(
     new Set(clusters.flatMap((c) => getClouds(c).map((cloud) => cloud.code)))
   );
-  const labels = codes.map(cloudLabel).sort();
+  const labels = codes.map(getCloudLabel).sort();
   const showCost = isCostShownInUi && canSeeCosts && !k8s && !!resources?.pricing_known;
 
   const groups = [

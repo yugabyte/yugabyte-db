@@ -72,12 +72,12 @@ export const TopSqlCard: FC<{ universeUUID: string; limit?: number }> = ({
           <div className={classes.db}>Database</div>
         </div>
         {top.map((q: any) => (
-          <div key={q.queryid} className={classes.row}>
+          <div key={`${q.queryid}/${q.datname}`} className={classes.row}>
             <div className={classes.query}>
               <Highlighter type="sql" text={q.query} element="pre" className={classes.snippet} />
             </div>
             <div className={classes.num}>{formatQueryTime(q.total_time)}</div>
-            <div className={classes.num}>{q.mean_time.toFixed(1)} ms</div>
+            <div className={classes.num}>{formatQueryTime(q.mean_time)}</div>
             <div className={classes.db}>{q.datname}</div>
           </div>
         ))}

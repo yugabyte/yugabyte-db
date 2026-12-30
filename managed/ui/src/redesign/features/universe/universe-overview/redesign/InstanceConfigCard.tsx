@@ -66,7 +66,7 @@ export const InstanceConfigCard: FC<{ universe: Universe; hasSettingsTab: boolea
   // Column set follows the primary cluster so a read replica table lines up underneath it.
   const dedicated = isDedicated(primary);
 
-  // One row per distinct (cloud, instance type) so mixed-provider universes list each hardware profile.
+  // One row per distinct (provider, instance type) so mixed-provider universes list each hardware profile.
   const rowsOf = (cluster: ClusterSpec): Row[] => {
     if (k8s) {
       const isPrimary = cluster === primary;
@@ -90,7 +90,7 @@ export const InstanceConfigCard: FC<{ universe: Universe; hasSettingsTab: boolea
         (b: any) => b.uuid === getImageBundleUUID(cluster, n.providerUUID)
       );
       const master = Array.from(
-        new Set(masters.filter((m) => m.code === n.code).map((m) => m.instanceType))
+        new Set(masters.filter((m) => m.providerUUID === n.providerUUID).map((m) => m.instanceType))
       ).join(', ');
       return {
         key: `${n.providerUUID}/${n.instanceType}`,

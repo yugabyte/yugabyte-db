@@ -1,6 +1,7 @@
 // Copyright YugabyteDB, Inc.
 
 import { FC } from 'react';
+import { useSelector } from 'react-redux';
 import { makeStyles } from '@material-ui/core';
 import moment from 'moment';
 import HealthyIcon from '../../../../assets/overview/health-healthy.svg';
@@ -66,7 +67,12 @@ export const HealthCheckCard: FC<Props> = ({
   updateInProgress
 }) => {
   const classes = useStyles();
-  const last = healthCheck?.data?.length ? healthCheck.data[healthCheck.data.length - 1] : null;
+  const report = healthCheck?.data?.length ? healthCheck.data[healthCheck.data.length - 1] : null;
+  // A report with no node entries checked nothing.
+  const last = report?.data?.length ? report : null;
+  // Fetched instead of the health check when the health feature is disabled.
+  const alerts = useSelector((state: any) => state.customer.alerts);
+  const alertCount = alerts?.alertsList?.length ?? 0;
   const errors = last?.data?.filter((c: any) => c.has_error).length ?? 0;
 
   // Same three-state DB check as the design: not completed / unhealthy / healthy.
@@ -80,6 +86,17 @@ export const HealthCheckCard: FC<Props> = ({
           tone: 'error'
         }
       : { Heart: HealthyIcon, Icon: CheckIcon, text: 'All checks passed', tone: 'healthy' };
+
+  const alert: { Heart: FC<any>; Icon: FC<any>; text: string; tone: Tone } = !alerts?.updated
+    ? { Heart: NotCompletedIcon, Icon: NoneIcon, text: 'Status unavailable', tone: 'neutral' }
+    : alertCount
+      ? {
+          Heart: UnhealthyIcon,
+          Icon: ErrorIcon,
+          text: `${alertCount} ${alertCount === 1 ? 'Alert' : 'Alerts'}`,
+          tone: 'error'
+        }
+      : { Heart: HealthyIcon, Icon: CheckIcon, text: 'No active alerts', tone: 'healthy' };
 
   // An empty state means it was not fetched: paused, task in progress or still loading.
   const lb: { Heart: FC<any>; Icon: FC<any>; text: string; tone: Tone } =
@@ -104,29 +121,37 @@ export const HealthCheckCard: FC<Props> = ({
   return (
     <OverviewCard title="Health Check" bodyless>
       <div className={classes.body}>
-        {!hideDbCheck && (
-          <>
-            <div className={classes.item}>
-              <db.Heart width={40} height={40} />
-              <div className={classes.title}>DB Node Health Check</div>
-              <div className={classes.result}>
-                <span className={`${classes.status} ${classes[db.tone]}`}>
-                  <db.Icon />
-                  {db.text}
-                </span>
-                {last && (
-                  <span className={classes.time}>
-                    {moment.utc(last.timestamp).local().fromNow()}
-                  </span>
-                )}
-              </div>
-              {hasHealthTab && (
-                <DrillLink to={`/universes/${universeUUID}/health`}>Last Report</DrillLink>
+        {hideDbCheck ? (
+          <div className={classes.item}>
+            <alert.Heart width={40} height={40} />
+            <div className={classes.title}>Alerts</div>
+            <div className={classes.result}>
+              <span className={`${classes.status} ${classes[alert.tone]}`}>
+                <alert.Icon />
+                {alert.text}
+              </span>
+            </div>
+            <DrillLink to="/alerts">View Alerts</DrillLink>
+          </div>
+        ) : (
+          <div className={classes.item}>
+            <db.Heart width={40} height={40} />
+            <div className={classes.title}>DB Node Health Check</div>
+            <div className={classes.result}>
+              <span className={`${classes.status} ${classes[db.tone]}`}>
+                <db.Icon />
+                {db.text}
+              </span>
+              {last && (
+                <span className={classes.time}>{moment.utc(last.timestamp).local().fromNow()}</span>
               )}
             </div>
-            <div className={classes.divider} />
-          </>
+            {hasHealthTab && (
+              <DrillLink to={`/universes/${universeUUID}/health`}>Last Report</DrillLink>
+            )}
+          </div>
         )}
+        <div className={classes.divider} />
         <div className={classes.item}>
           <lb.Heart width={40} height={40} />
           <div className={classes.title}>Cluster Load Balancer</div>

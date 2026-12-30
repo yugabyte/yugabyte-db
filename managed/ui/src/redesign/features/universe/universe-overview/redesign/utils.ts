@@ -71,6 +71,15 @@ export const hasOnPrem = (universe: Universe) =>
 const tserverType = (cluster: ClusterSpec) =>
   cluster.node_spec?.tserver?.instance_type ?? cluster.node_spec?.instance_type;
 
+// Two providers can share a cloud code, so match on the node's AZ first.
+const getNodeCloud = (cluster: ClusterSpec, node: { az_uuid?: string; cloud_info?: any }) => {
+  const clouds = cluster.placement_spec?.cloud_list ?? [];
+  return (
+    clouds.find((c) => c.region_list.some((r) => r.az_list.some((a) => a.uuid === node.az_uuid))) ??
+    clouds.find((c) => c.code === node.cloud_info?.cloud)
+  );
+};
+
 // One entry per node. Multi-provider universes can mix instance types, which only the nodes carry.
 // Dedicated universes run masters on their own nodes, so `role` picks which set to return.
 export const getNodeTypes = (
@@ -89,7 +98,8 @@ export const getNodeTypes = (
   );
   if (nodes.length) {
     return nodes.map((n) => {
-      const cloud = clouds.find((c) => c.code === n.cloud_info?.cloud) ?? clouds[0];
+      const uuid = getNodeCloud(cluster, n)?.uuid;
+      const cloud = clouds.find((c) => c.providerUUID === uuid) ?? clouds[0];
       return {
         code: cloud?.code,
         providerUUID: cloud?.providerUUID ?? cluster.provider_spec?.provider ?? '',
@@ -149,7 +159,8 @@ export const getMapRegionPins = (universe: Universe): MapRegionPin[] =>
           isReadReplica,
           isPreferred: zones.some((z) => z.preferredRank === 1),
           hasMaster: masters.some(
-            (n) => n.cloud_info?.cloud === cloud.code && n.cloud_info?.region === region.code
+            (n) =>
+              getNodeCloud(cluster, n)?.uuid === cloud.uuid && n.cloud_info?.region === region.code
           ),
           zones
         };
