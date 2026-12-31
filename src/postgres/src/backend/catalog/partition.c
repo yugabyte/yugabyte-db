@@ -370,20 +370,15 @@ yb_has_ancestor_partition_attrs(Relation partition_rel, Relation ancestor_rel,
 
 			exprs_item = lnext(partexprs, exprs_item);
 			pull_varattnos_min_attr(expr, 1, &expr_attrs, attr_offset + 1);
+			/* A whole-row reference depends on every column. */
+			expr_attrs = yb_expand_whole_row_attrs_rel(expr_attrs,
+													   attr_offset + 1,
+													   ancestor_rel);
 
 			while ((bms_idx = bms_next_member(expr_attrs, bms_idx)) >= 0)
 			{
 				AttrNumber	anc_attno = (AttrNumber) bms_idx + attr_offset;
-				AttrNumber	partattno;
-
-				/* A whole-row reference depends on every column. */
-				if (anc_attno == InvalidAttrNumber)
-				{
-					result = !bms_is_empty(partition_attnums);
-					break;
-				}
-
-				partattno = attrmap->attnums[anc_attno - 1];
+				AttrNumber	partattno = attrmap->attnums[anc_attno - 1];
 				Assert(AttributeNumberIsValid(partattno));
 
 				if (bms_is_member(partattno - attr_offset, partition_attnums))
