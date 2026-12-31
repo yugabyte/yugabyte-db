@@ -26,10 +26,10 @@ project(odyssey C)
 # PostgreSQL's TLS backend, which builds the client-facing SSL_CTX. Required. It
 # takes a be-secure-openssl.c that supports YB_CONN_MGR, which only YugabyteDB's
 # has.
-#   OD_PG_TLS_BACKEND_SOURCE        path of be-secure-openssl.c
-#   OD_PG_TLS_BACKEND_DEFINITIONS   compile definitions, for this file only
-#   OD_PG_TLS_BACKEND_COMPILE_FLAGS compiler flags (a string), likewise
-#   OD_PG_TLS_BACKEND_INCLUDE_DIRS  include directories, likewise
+#   YB_OD_PG_TLS_BACKEND_SOURCE        path of be-secure-openssl.c
+#   YB_OD_PG_TLS_BACKEND_DEFINITIONS   compile definitions, for this file only
+#   YB_OD_PG_TLS_BACKEND_COMPILE_FLAGS compiler flags (a string), likewise
+#   YB_OD_PG_TLS_BACKEND_INCLUDE_DIRS  include directories, likewise
 #
 # Linking and targets:
 #   OD_EXTRA_EXE_LINKER_FLAGS  linker flags (a string)
@@ -45,8 +45,8 @@ if(OD_BUILD_TESTS AND NOT YB_BUILD_ROOT)
     message(FATAL_ERROR "OD_BUILD_TESTS needs YB_BUILD_ROOT, the tests are built only as part of yugabyte-db")
 endif()
 
-if("${OD_PG_TLS_BACKEND_SOURCE}" STREQUAL "")
-    message(FATAL_ERROR "OD_PG_TLS_BACKEND_SOURCE is not set, the pooler needs the be-secure-openssl.c of yugabyte-db's PostgreSQL")
+if("${YB_OD_PG_TLS_BACKEND_SOURCE}" STREQUAL "")
+    message(FATAL_ERROR "YB_OD_PG_TLS_BACKEND_SOURCE is not set, the pooler needs the be-secure-openssl.c of yugabyte-db's PostgreSQL")
 endif()
 
 # YB: Compiler flags of the pooler, machinarium and kiwi, whoever builds them.
@@ -326,7 +326,7 @@ message(STATUS "POSTGRESQL_LIBRARY:     ${POSTGRESQL_LIBRARY}")
 message(STATUS "POSTGRESQL_LIBPGPORT:   ${POSTGRESQL_LIBPGPORT}")
 message(STATUS "PG_VERSION_NUM:         ${PG_VERSION_NUM}")
 message(STATUS "PQ_LIBRARY:             ${PQ_LIBRARY}")
-message(STATUS "PG_TLS_BACKEND_SOURCE:  ${OD_PG_TLS_BACKEND_SOURCE}")
+message(STATUS "PG_TLS_BACKEND_SOURCE:  ${YB_OD_PG_TLS_BACKEND_SOURCE}")
 message(STATUS "USE_BORINGSSL:          ${USE_BORINGSSL}")
 message(STATUS "BORINGSSL_ROOT_DIR:     ${BORINGSSL_ROOT_DIR}")
 message(STATUS "BORINGSSL_INCLUDE_DIR:  ${BORINGSSL_INCLUDE_DIR}")

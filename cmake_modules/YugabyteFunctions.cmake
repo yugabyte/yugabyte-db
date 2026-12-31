@@ -950,18 +950,18 @@ macro(yb_setup_odyssey)
 
   # be-secure-openssl.c also needs ${YB_SRC_ROOT}/src (for yb/yql/pggate's ybc_util.h). It is not
   # listed here because it is one of the global include directories.
-  set(OD_PG_TLS_BACKEND_SOURCE
+  set(YB_OD_PG_TLS_BACKEND_SOURCE
       "${YB_SRC_ROOT}/src/postgres/src/backend/libpq/be-secure-openssl.c")
-  set(OD_PG_TLS_BACKEND_DEFINITIONS "YB_CONN_MGR=1")
-  set(OD_PG_TLS_BACKEND_INCLUDE_DIRS "${YB_BUILD_ROOT}/postgres_build/src/include")
+  set(YB_OD_PG_TLS_BACKEND_DEFINITIONS "YB_CONN_MGR=1")
+  set(YB_OD_PG_TLS_BACKEND_INCLUDE_DIRS "${YB_BUILD_ROOT}/postgres_build/src/include")
   # Clang only. Under -Wextra/-pedantic two diagnostics fire while compiling this file: extra ';'
   # from yb/yql/pggate's ybc_pg_typedefs.h, which postgres.h pulls in, and a GNU statement
   # expression in this file itself. -Werror would make both fatal, so downgrade them for this one
   # file. GCC needs nothing: it rejects these Clang option names, and the -Wno-pedantic that
   # src/yb_conn_mgr/odyssey/CMakeLists.txt adds for it turns the same diagnostics off.
-  set(OD_PG_TLS_BACKEND_COMPILE_FLAGS "")
+  set(YB_OD_PG_TLS_BACKEND_COMPILE_FLAGS "")
   if(IS_CLANG)
-    set(OD_PG_TLS_BACKEND_COMPILE_FLAGS
+    set(YB_OD_PG_TLS_BACKEND_COMPILE_FLAGS
         "-Wno-error=extra-semi -Wno-error=gnu-statement-expression-from-macro-expansion")
   endif()
 

@@ -48,7 +48,7 @@ set(machine_src
     # odyssey_stress). The Postgres symbols this file needs come from
     # yb_pg_tls_link_support.h, which in turn reads mm_io_t/mm_tls_t internals,
     # so the two archives would be mutually undefined.
-    "${OD_PG_TLS_BACKEND_SOURCE}")
+    "${YB_OD_PG_TLS_BACKEND_SOURCE}")
 
 add_library(machine_library_static STATIC ${machine_src})
 set_target_properties(machine_library_static PROPERTIES OUTPUT_NAME ${machine_library})
@@ -56,11 +56,11 @@ set_target_properties(machine_library_static PROPERTIES OUTPUT_NAME ${machine_li
 # target: It's required to include postgres.h, libpq/libpq.h and generated
 # pg_config*.h.
 set_source_files_properties(
-    "${OD_PG_TLS_BACKEND_SOURCE}"
+    "${YB_OD_PG_TLS_BACKEND_SOURCE}"
     PROPERTIES
-        COMPILE_DEFINITIONS "${OD_PG_TLS_BACKEND_DEFINITIONS}"
-        COMPILE_FLAGS "${OD_PG_TLS_BACKEND_COMPILE_FLAGS}"
-        INCLUDE_DIRECTORIES "${OD_PG_TLS_BACKEND_INCLUDE_DIRS}")
+        COMPILE_DEFINITIONS "${YB_OD_PG_TLS_BACKEND_DEFINITIONS}"
+        COMPILE_FLAGS "${YB_OD_PG_TLS_BACKEND_COMPILE_FLAGS}"
+        INCLUDE_DIRECTORIES "${YB_OD_PG_TLS_BACKEND_INCLUDE_DIRS}")
 # be-secure-openssl.c reads generated headers from postgres_build/src/include
 # (pg_config*.h, catalog/pg_*_d.h, utils/errcodes.h, storage/lwlocknames.h) that
 # only exist once the postgres target has run.
