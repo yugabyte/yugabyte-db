@@ -1497,4 +1497,50 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
 
     assertTrue(readReplicaHelmUpgrades(taskInfo).isEmpty());
   }
+
+  /**
+   * Plans a master resource change of the multi-AZ universe with leaders preferred in the given
+   * AZs, and returns the nodes whose master is preceded by a leader stepdown.
+   */
+  private Set<String> stepdownNodesForMasterResourceChange(Set<String> preferredAzs)
+      throws InterruptedException {
+    setupUniverseMultiAZ(/* Create Masters */ true, 3);
+    factory.globalRuntimeConf().setValue("yb.checks.leaderless_tablets.enabled", "false");
+    PlacementInfo pi = defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo;
+    pi.azStream()
+        .forEach(
+            az ->
+                az.isAffinitized =
+                    preferredAzs.contains(AvailabilityZone.getOrBadRequest(az.uuid).getCode()));
+    UniverseDefinitionTaskParams taskParams = editParams(pi, false /* includeReadReplica */);
+    UniverseDefinitionTaskParams.UserIntent newIntent = taskParams.getPrimaryCluster().userIntent;
+    K8SNodeResourceSpec spec = new K8SNodeResourceSpec();
+    spec.cpuCoreCount = newIntent.masterK8SNodeResourceSpec.cpuCoreCount + 1;
+    spec.memoryGib = newIntent.masterK8SNodeResourceSpec.memoryGib;
+    newIntent.masterK8SNodeResourceSpec = spec;
+    return queueAndAbortEdit(taskParams).getSubTasks().stream()
+        .filter(t -> t.getTaskType() == TaskType.MasterLeaderStepdown)
+        .map(t -> t.getTaskParams().path("nodeName").asText())
+        .collect(Collectors.toSet());
+  }
+
+  @Test
+  public void testMasterResourceChangeStepsDownMasterLeaderBeforeEachMaster()
+      throws InterruptedException {
+    // A master resource change rolls the masters like an upgrade does, so each master pod is
+    // preceded by a stepdown of the leader if it is there.
+    assertEquals(
+        Set.of("yb-master-0_az-1", "yb-master-0_az-2", "yb-master-0_az-3"),
+        stepdownNodesForMasterResourceChange(Set.of("az-1", "az-2", "az-3")));
+  }
+
+  @Test
+  public void testMasterResourceChangeSkipsStepdownForOnlyMasterInPreferredZone()
+      throws InterruptedException {
+    // The DB moves leadership straight back to the only master in the only preferred zone, so
+    // that master's pod restarts without a stepdown; the others still get one.
+    assertEquals(
+        Set.of("yb-master-0_az-2", "yb-master-0_az-3"),
+        stepdownNodesForMasterResourceChange(Set.of("az-1")));
+  }
 }
