@@ -1021,13 +1021,19 @@ is( $node_subscriber->safe_psql('postgres', "SELECT * FROM test_mix_2"),
 # TEST: With a table included in the publication which is FOR TABLES IN
 # SCHEMA, it means replicate all columns.
 
+# YB: a YugabyteDB publisher rejects FOR TABLES IN SCHEMA ("CREATE/ALTER
+# PUBLICATION SCHEMA not supported yet"), so the case is skipped there.
+SKIP:
+{
+skip 'a YugabyteDB publisher does not support publications FOR TABLES IN SCHEMA', 1
+  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
+
 $node_subscriber->safe_psql(
 	'postgres', qq(
 	DROP SUBSCRIPTION sub1;
 	CREATE TABLE test_mix_3 (a int PRIMARY KEY, b int, c int);
 ));
 
-yb_unpublish_tables($node_publisher, 'test_mix_2');
 $node_publisher->safe_psql(
 	'postgres', qq(
 	DROP TABLE test_mix_2;
@@ -1057,6 +1063,7 @@ is( $node_subscriber->safe_psql('postgres', "SELECT * FROM test_mix_3"),
 	qq(1|2|3
 4|5|6),
 	'all columns should be replicated');
+}    # YB
 
 
 # TEST: Check handling of publish_via_partition_root - if a partition is
@@ -1120,6 +1127,29 @@ is( $node_subscriber->safe_psql(
 # through a schema (so no column list) containing the parent, and then
 # also directly (with all columns). The expected outcome is there is
 # no column list.
+
+# YB: as above, FOR TABLES IN SCHEMA is skipped on a YugabyteDB publisher.  The
+# old publications are still dropped and s1 still created on both nodes, which
+# the next case expects.
+SKIP:
+{
+	if ($node_publisher->can('is_yb') && $node_publisher->is_yb)
+	{
+		$node_publisher->safe_psql(
+			'postgres', qq(
+		DROP PUBLICATION pub1;
+		DROP PUBLICATION pub2;
+		DROP PUBLICATION pub3;
+		DROP PUBLICATION pub4;
+		DROP PUBLICATION pub5;
+		DROP PUBLICATION pub6;
+		DROP PUBLICATION pub7;
+		DROP PUBLICATION pub8;
+		CREATE SCHEMA s1;
+));
+		$node_subscriber->safe_psql('postgres', 'CREATE SCHEMA s1');
+		skip 'a YugabyteDB publisher does not support publications FOR TABLES IN SCHEMA', 2;
+	}
 
 $node_publisher->safe_psql(
 	'postgres', qq(
@@ -1190,6 +1220,7 @@ $node_publisher->wait_for_catchup('sub1');
 is( $node_subscriber->safe_psql('postgres', "SELECT * FROM s1.t ORDER BY a"),
 	qq(7|8|9),
 	'two publications, publishing the same relation');
+}    # YB
 
 
 # TEST: One publication, containing both the parent and child relations.

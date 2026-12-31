@@ -451,6 +451,12 @@ sub log_content
 	return PostgreSQL::Test::Utils::slurp_file($self->logfile, $offset);
 }
 
+sub log_contains
+{
+	my ($self, $pattern, $offset) = @_;
+	return $self->log_content($offset) =~ m/$pattern/;
+}
+
 sub wait_for_log
 {
 	my ($self, $regexp, $offset) = @_;
