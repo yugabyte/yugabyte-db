@@ -24,10 +24,12 @@ my $offset = 0;
 
 # YB: PostgreSQL refuses UPDATE and DELETE on a table with REPLICA IDENTITY
 # FULL when a publication's column list leaves out one of its columns, and these
-# tests run both on such tables.  So a publisher whose
-# yb_default_replica_identity is FULL creates this test's tables with DEFAULT,
-# PostgreSQL's own default.  The harness resets the database's settings before
-# the next test.
+# tests run both on such tables.  So on a publisher whose
+# yb_default_replica_identity is FULL, this test's tables get DEFAULT in
+# pg_class, which is what that check reads.  DocDB still records FULL for them,
+# since it takes a new table's identity from the tserver flag (#22409), so they
+# stream as FULL.  The harness resets the database's settings before the next
+# test.
 $node_publisher->safe_psql('postgres',
 	"ALTER DATABASE postgres SET yb_default_replica_identity = 'DEFAULT'")
   if $node_publisher->can('is_yb')

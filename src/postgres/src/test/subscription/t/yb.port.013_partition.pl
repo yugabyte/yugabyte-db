@@ -903,12 +903,21 @@ $node_subscriber1->restart;
 
 # YB: a YugabyteDB publisher does not support REPLICA IDENTITY USING INDEX
 # (#1124), so make the unique column the primary key, which DEFAULT then uses.
+# But a publisher whose default replica identity is CHANGE keeps tab5 at CHANGE:
+# sub2's slot already exists, and the master adds tab5 to it in the background
+# with the identity tab5 has at that moment, so an ALTER here may or may not
+# reach the slot.  SET yb_default_replica_identity cannot help, because DocDB
+# takes a new table's identity from the tserver flag (#22409).
+my $yb_tab5_change = 0;
 if ($node_publisher->can('is_yb') && $node_publisher->is_yb)
 {
-	$node_publisher->safe_psql(
-		'postgres', q{
-		CREATE TABLE tab5 (a int NOT NULL, b int, PRIMARY KEY (a));
-		ALTER TABLE tab5 REPLICA IDENTITY DEFAULT;});
+	$yb_tab5_change = $node_publisher->safe_psql('postgres',
+		'SHOW yb_default_replica_identity') eq 'CHANGE';
+	$node_publisher->safe_psql('postgres',
+		'CREATE TABLE tab5 (a int NOT NULL, b int, PRIMARY KEY (a))');
+	$node_publisher->safe_psql('postgres',
+		'ALTER TABLE tab5 REPLICA IDENTITY DEFAULT')
+	  unless $yb_tab5_change;
 }
 else
 {
@@ -976,7 +985,9 @@ $node_publisher->wait_for_catchup('sub2');
 
 $result = $node_subscriber2->safe_psql('postgres',
 	"SELECT a, b, c FROM tab5 ORDER BY 1");
-is($result, qq(3||1),
+# YB: under CHANGE the UPDATE sends only a and c, and b as unchanged, so
+# subscriber2 keeps b = 1: the publisher's DROP and ADD of b is not replicated.
+is($result, $yb_tab5_change ? qq(3|1|1) : qq(3||1),
 	'updates of tab5 replicated correctly after altering table on publisher');
 
 # Test that replication works correctly as long as the leaf partition
