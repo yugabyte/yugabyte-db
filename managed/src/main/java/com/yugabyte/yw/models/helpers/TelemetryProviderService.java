@@ -29,6 +29,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.YbaTelemetryConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.UniverseLogsExporterConfig;
 import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
@@ -273,6 +274,9 @@ public class TelemetryProviderService {
   }
 
   public boolean isProviderInUse(Customer customer, UUID providerUUID) {
+    if (YbaTelemetryConfig.get().usesExporter(providerUUID)) {
+      return true;
+    }
     Set<Universe> allUniverses = Universe.getAllWithoutResources(customer);
     // Iterate through all universe details and check if any of them have an audit log config.
     for (Universe universe : allUniverses) {

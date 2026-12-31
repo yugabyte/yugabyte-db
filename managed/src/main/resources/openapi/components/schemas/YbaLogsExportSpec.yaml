@@ -1,0 +1,26 @@
+title: YbaLogsExportSpec
+type: object
+description: |
+  YbaLogsExportSpec
+
+  Export of the logs of YBA and the services next to it. YBA's audit log is not included. Part of
+  YbaTelemetryConfig.
+required:
+  - sources
+  - exporters
+properties:
+  sources:
+    description: The logs to export.
+    type: array
+    items:
+      $ref: "./YbaLogSource.yaml"
+    minItems: 1
+  exporters:
+    description: |
+      The telemetry providers to export the logs to, of type DATA_DOG, SPLUNK, LOKI or OTLP.
+    type: array
+    items:
+      $ref: "./UniverseExporterConfig.yaml"
+    minItems: 1
+x-yba-api-visibility: preview
+x-yba-api-since: 2026.2.0.0

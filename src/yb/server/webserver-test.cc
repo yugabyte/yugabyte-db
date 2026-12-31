@@ -45,6 +45,7 @@
 #include "yb/util/env_util.h"
 #include "yb/util/format.h"
 #include "yb/util/json_document.h"
+#include "yb/util/metrics.h"
 #include "yb/util/net/sockaddr.h"
 #include "yb/util/status.h"
 #include "yb/util/status_log.h"
@@ -261,6 +262,14 @@ TEST_F(WebserverTest, TestPostTooBig) {
   Status s = curl_.PostToURL(Format("http://$0/pprof/symbol", ToString(addr_)),
                              req, &buf_);
   ASSERT_EQ("Remote error: HTTP 413", s.ToString(/* no file/line */ false));
+}
+
+TEST_F(WebserverTest, TestBadMetricFilterRegex) {
+  MetricRegistry registry;
+  RegisterMetricsJsonHandler(server_.get(), &registry);
+  Status s = curl_.FetchURL(
+      Format("http://$0/prometheus-metrics?priority_regex=(", ToString(addr_)), &buf_);
+  ASSERT_EQ("Remote error: HTTP 400", s.ToString(/* no file/line */ false));
 }
 
 // Test that static files are served and that directory listings are

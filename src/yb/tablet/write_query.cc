@@ -1092,7 +1092,7 @@ Status WriteQuery::PickReadTimeIfNecessary() {
   auto safe_time = VERIFY_RESULT(tablet->SafeTime(RequireLease::kTrue));
   if (!read_time_) {
     read_time_ = ReadHybridTime::FromHybridTimeRange(
-        {safe_time, tablet->clock()->NowRange().second});
+        {safe_time, tablet->clock()->NowRange().max});
     read_time_.local_limit = safe_time;
     metrics_->Increment(tablet::TabletCounters::kPickReadTimeOnDocDB);
     return Status::OK();
