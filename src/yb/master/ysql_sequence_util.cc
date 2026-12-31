@@ -64,7 +64,7 @@ Result<std::vector<YsqlSequenceInfo>> ScanSequencesDataTable(
 
   auto session =
       client.NewSession(MonoDelta::FromMilliseconds(FLAGS_master_yb_client_default_timeout_ms));
-  session->set_allow_local_calls_in_curr_thread(false);
+  session->set_local_call_thread_mode(rpc::LocalCallThreadMode::kThreadPool);
 
   std::shared_ptr<LWPgsqlPagingStatePB> paging_state;
   std::vector<YsqlSequenceInfo> results;
@@ -154,7 +154,7 @@ Result<int> EnsureSequenceUpdatesAreInWal(
 
   auto session =
       client.NewSession(MonoDelta::FromMilliseconds(FLAGS_master_yb_client_default_timeout_ms));
-  session->set_allow_local_calls_in_curr_thread(false);
+  session->set_local_call_thread_mode(rpc::LocalCallThreadMode::kThreadPool);
 
   std::vector<rpc::Sidecars> sidecars_storage{sequences.size()};
   std::vector<client::YBPgsqlWriteOpPtr> operations;

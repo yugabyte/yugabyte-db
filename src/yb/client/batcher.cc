@@ -742,11 +742,9 @@ void Batcher::ExecuteOperations(Initial initial) {
   }
   auto self = shared_from_this();
   for (const auto& group : ops_info_.groups) {
-    // Allow local calls for last group only.
-    const auto allow_local_calls =
-        allow_local_calls_in_curr_thread_ && (&group == &ops_info_.groups.back());
+    const LastGroup last_group(&group == &ops_info_.groups.back());
     auto rpc_result = CreateRpc(
-        self, group.begin->tablet.get(), group, allow_local_calls, need_consistent_read);
+        self, group.begin->tablet.get(), group, last_group, need_consistent_read);
     if (!rpc_result.ok()) {
       VLOG_WITH_PREFIX(1) << "Aborting batcher: failed to create RPC for tablet "
                           << group.begin->tablet->tablet_id() << ": " << rpc_result.status();
@@ -804,7 +802,7 @@ void Batcher::MoveRequestFrom(const BatcherPtr& other, const RequestIdAllocation
 
 Result<std::shared_ptr<AsyncRpc>> Batcher::CreateRpc(
     const BatcherPtr& self, RemoteTablet* tablet, const InFlightOpsGroup& group,
-    const bool allow_local_calls_in_curr_thread, const bool need_consistent_read) {
+    const LastGroup last_group, const bool need_consistent_read) {
   const auto& tablet_id = tablet->tablet_id();
   VLOG_WITH_PREFIX_AND_FUNC(3) << "tablet: " << tablet_id;
 
@@ -822,7 +820,9 @@ Result<std::shared_ptr<AsyncRpc>> Batcher::CreateRpc(
   AsyncRpcData data{
     .batcher = self,
     .tablet = tablet,
-    .allow_local_calls_in_curr_thread = allow_local_calls_in_curr_thread,
+    // Only the last group could run in the current thread, so it does not delay the others.
+    .local_call_thread_mode =
+        last_group ? local_call_thread_mode_ : rpc::LocalCallThreadMode::kThreadPool,
     .need_consistent_read = need_consistent_read,
     .skip_intents = SkipIntents(),
     // Set per relation and never on colocated ones, so the ops of a group agree.
