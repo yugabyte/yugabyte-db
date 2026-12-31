@@ -483,7 +483,7 @@ What to expect from it:
 
 - The stream still waits for the build.
 - As during any online build, a local write can fail with a schema version mismatch when the index
-  changes state, and has to be retried.
+  changes state, and has to be retried after a short wait.
 - These are built inside the apply transaction as before: an index that is not the first change of
   its publisher transaction, one on a partitioned table, and one in a transaction that is streamed
   in progress. If other changes follow the index in its transaction, it exists a little before them.

@@ -92,17 +92,23 @@ public class TestPgSubscriptionDdlOnlineIndex extends BasePgSubscriptionDdlRepli
                  scalar(subConn, "/*+ IndexScan(t) */ SELECT count(*) FROM t WHERE v > 0"));
   }
 
-  /** Any online build can fail a write when the index changes state; it then works again. */
+  /**
+   * Any online build can fail a write when the index changes state.  Writes then keep failing until
+   * the master has finished the change, so an immediate retry does not help.
+   */
   private void writeLocally(String sql) throws Exception {
-    for (int attempt = 1; ; attempt++) {
+    long deadline = System.currentTimeMillis() + 10000;
+    while (true) {
       try {
         exec(subConn, sql);
         return;
       } catch (SQLException e) {
-        if (attempt == 5 || !e.getMessage().contains("schema version mismatch")) {
+        if (System.currentTimeMillis() > deadline
+            || !e.getMessage().contains("schema version mismatch")) {
           throw e;
         }
       }
+      Thread.sleep(100);
     }
   }
 
