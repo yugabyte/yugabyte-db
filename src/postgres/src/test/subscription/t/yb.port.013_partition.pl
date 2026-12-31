@@ -800,9 +800,20 @@ is($result, qq(), 'truncate of tab3_1 replicated');
 
 # check that the map to convert tuples from leaf partition to the root
 # table is correctly rebuilt when a new column is added
+# YB: a YugabyteDB table cannot drop a column and add one of the same name in
+# one ALTER TABLE ("The column already exists"), so drop b on its own first.
+if ($node_publisher->can('is_yb') && $node_publisher->is_yb)
+{
+	$node_publisher->safe_psql('postgres', "ALTER TABLE tab2 DROP b");
+	$node_publisher->safe_psql('postgres',
+		"ALTER TABLE tab2 ADD COLUMN c text DEFAULT 'pub_tab2', ADD b text");
+}
+else
+{
 $node_publisher->safe_psql('postgres',
 	"ALTER TABLE tab2 DROP b, ADD COLUMN c text DEFAULT 'pub_tab2', ADD b text"
 );
+}    # YB
 $node_publisher->safe_psql('postgres',
 	"INSERT INTO tab2 (a, b) VALUES (1, 'xxx'), (3, 'yyy'), (5, 'zzz')");
 $node_publisher->safe_psql('postgres',
