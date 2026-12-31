@@ -6000,10 +6000,13 @@ yb_get_partitioned_parampathinfo(PlannerInfo *root, RelOptInfo *rel,
  * Limit whose offset and count the startup cost's rows cover reads none of
  * the later rows and is charged none of that part.  For an input whose
  * startup cost pays for none of its rows, the later rows are all of the
- * rows, so the share is that of adjust_limit_rows_costs() unless the input
- * reads its rows in batches (yb_path_storage_rows).  The share also stays as
- * adjust_limit_rows_costs() has it for an input whose startup cost pays for
- * all of its rows.
+ * rows, so the share is taken as in adjust_limit_rows_costs() unless the
+ * input reads its rows in batches (yb_path_storage_rows).  The share stays
+ * as adjust_limit_rows_costs() has it for an input whose startup cost pays
+ * for all of its rows.
+ *
+ * Unlike adjust_limit_rows_costs(), the rows that the Limit reads include
+ * the row that a Limit WITH TIES reads past its count.
  *
  * Neither share holds what the inner sides of the input's nested loops cost
  * more for the loops' first rows than for all of their rows, so that cost is
