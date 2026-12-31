@@ -756,10 +756,13 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
           T2_NO_PKEY_NAME, T2_NO_PKEY_SINDEX_K2_NAME, T2_NO_PKEY_NAME),
         T2_NO_PKEY_NAME, T2_NO_PKEY_SINDEX_K2_NAME, 61, 146, 0, 1, 10);
       // Try a non-colocated table with a secondary index.
+      // Select all rows: ybrowid is random, so with a subset the gaps between the fetched rows, and
+      // hence the number of seeks DocDB replaces with nexts, vary from run to run. Adjacent rows
+      // always take one seek each (#28635).
       testSeekAndNextEstimationIndexScanHelper(stmt,
         String.format("/*+IndexScan(%s %s)*/ SELECT * FROM %s "
-        + "WHERE k1 < 10 /* t5 query 1 */", T5_NAME, T5_K1_INDEX_NAME, T5_NAME),
-        T5_NAME, T5_K1_INDEX_NAME, 120, 384, 1, 1, 10);
+        + "WHERE k1 <= 20 /* t5 query 1 */", T5_NAME, T5_K1_INDEX_NAME, T5_NAME),
+        T5_NAME, T5_K1_INDEX_NAME, 401, 800, 1, 1, 10);
     }
   }
 
