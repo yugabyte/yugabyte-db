@@ -33,15 +33,6 @@ struct od_client_ctl {
  */
 #define YB_CLIENT_CERT_DER_MAX 4096
 
-/* YB: Postgres settings applied to the client's socket, see yb_tcp_settings.c */
-typedef enum {
-	YB_TCP_KEEPALIVES_IDLE,
-	YB_TCP_KEEPALIVES_INTERVAL,
-	YB_TCP_KEEPALIVES_COUNT,
-	YB_TCP_USER_TIMEOUT,
-	YB_TCP_SETTING_COUNT
-} yb_tcp_setting_t;
-
 struct od_client {
 	od_client_state_t state;
 	od_pool_client_type_t type;

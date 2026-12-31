@@ -26,11 +26,25 @@
 #ifndef YB_TCP_SETTINGS_H
 #define YB_TCP_SETTINGS_H
 
-extern void yb_client_init_tcp_settings(od_client_t *client,
+/* Included before client.h, which sizes an array with YB_TCP_SETTING_COUNT */
+struct od_client;
+struct od_instance;
+
+/* Postgres settings applied to the client's socket */
+typedef enum {
+	YB_TCP_KEEPALIVES_IDLE,
+	YB_TCP_KEEPALIVES_INTERVAL,
+	YB_TCP_KEEPALIVES_COUNT,
+	YB_TCP_USER_TIMEOUT,
+	/* Number of settings, must always be last */
+	YB_TCP_SETTING_COUNT
+} yb_tcp_setting_t;
+
+extern void yb_client_init_tcp_settings(struct od_client *client,
 					const od_config_t *config);
 
-extern void yb_client_apply_tcp_setting(od_instance_t *instance,
-					od_client_t *client, const char *name,
-					const char *value);
+extern void yb_client_apply_tcp_setting(struct od_instance *instance,
+					struct od_client *client,
+					const char *name, const char *value);
 
 #endif /* YB_TCP_SETTINGS_H */
