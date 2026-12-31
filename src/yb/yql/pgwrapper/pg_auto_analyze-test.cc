@@ -374,9 +374,10 @@ class PgAutoAnalyzeTest : public PgMiniTestBase {
       PGConn& conn, const std::string& table_name, int expected_reltuples, uint64 mutations) {
     const auto table_id = VERIFY_RESULT(GetTableId(table_name));
     RETURN_NOT_OK(WaitForTableMutationCount(table_id, mutations));
-    // One serial task persists mutations and then runs ANALYZE, so the next pass to log this has
-    // read the count above. If it ran ANALYZE, it reduces the count before the pass after it.
-    for (int pass = 0; pass != 2; ++pass) {
+    // One serial task persists mutations and then runs ANALYZE, so passes that log this from now on
+    // have read the count above. The line comes after ANALYZE but before the analyzed mutations are
+    // subtracted, so the third one means that two such passes have finished their subtraction.
+    for (int pass = 0; pass != 3; ++pass) {
       RETURN_NOT_OK(StringWaiterLogSink("UpdateTableMutationsAfterAnalyze: tables: ").WaitFor(
           70s * kTimeMultiplier));
     }
