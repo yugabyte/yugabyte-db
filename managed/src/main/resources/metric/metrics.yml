@@ -223,6 +223,26 @@ memory_usage:
         "node_memory_MemTotal_bytes": "Total"
       ticksuffix: "&nbsp;GB"
 
+memory_page_reclaim:
+  metric: ""
+  function: "avg_over_time|avg"
+  range: true
+  filters:
+    saved_name: "node_vmstat_pgscan_kswapd_irate|node_vmstat_pgsteal_kswapd_irate|\
+      node_vmstat_pgscan_direct_irate|node_vmstat_pgsteal_direct_irate"
+  group_by: "saved_name"
+  panel_group: "Node Metrics"
+  layout:
+    title: "Memory Pages Reclaimed / Sec / Node"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "node_vmstat_pgscan_kswapd_irate": "Scanned by kswapd"
+        "node_vmstat_pgsteal_kswapd_irate": "Reclaimed by kswapd"
+        "node_vmstat_pgscan_direct_irate": "Scanned in direct reclaim"
+        "node_vmstat_pgsteal_direct_irate": "Reclaimed in direct reclaim"
+
 container_cpu_usage:
   metric: "container_cpu_usage"
   function: "avg_over_time|avg"

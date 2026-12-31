@@ -87,6 +87,26 @@ groups:
         labels:
           saved_name: node_netstat_Tcp_RetransSegs_irate
 
+      - record: node_vmstat_pgscan_kswapd_irate
+        expr: 'irate(node_vmstat_pgscan_kswapd[{{ range }}])'
+        labels:
+          saved_name: node_vmstat_pgscan_kswapd_irate
+
+      - record: node_vmstat_pgsteal_kswapd_irate
+        expr: 'irate(node_vmstat_pgsteal_kswapd[{{ range }}])'
+        labels:
+          saved_name: node_vmstat_pgsteal_kswapd_irate
+
+      - record: node_vmstat_pgscan_direct_irate
+        expr: 'irate(node_vmstat_pgscan_direct[{{ range }}])'
+        labels:
+          saved_name: node_vmstat_pgscan_direct_irate
+
+      - record: node_vmstat_pgsteal_direct_irate
+        expr: 'irate(node_vmstat_pgsteal_direct[{{ range }}])'
+        labels:
+          saved_name: node_vmstat_pgsteal_direct_irate
+
       - record: node_disk_io_time_irate
         expr: 'irate(node_disk_io_time_seconds_total{device=~"[^l].*"}[{{ range }}])'
         labels:
