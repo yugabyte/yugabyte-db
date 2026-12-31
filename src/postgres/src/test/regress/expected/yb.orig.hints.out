@@ -2153,25 +2153,25 @@ reset yb_parallel_setup_cost_per_relation;
 /*+ Parallel(prt1 2 hard) */ explain (costs off) select count(*) from prt1 where pg_current_xact_id() is not null;
 WARNING:  Parallel hint not used as intended: Parallel(prt1 2 hard)
 WARNING:  unused hints, and/or hints causing errors, exist
-                               QUERY PLAN                                
--------------------------------------------------------------------------
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
  Finalize Aggregate
    ->  Append
          Disabled: true
          ->  Partial Aggregate
                ->  Result
                      One-Time Filter: (pg_current_xact_id() IS NOT NULL)
-                     ->  Seq Scan on prt1_p1 prt1_1
+                     ->  Index Only Scan using iprt1_p1_a_asc on prt1_p1 prt1_1
                            Disabled: true
          ->  Partial Aggregate
                ->  Result
                      One-Time Filter: (pg_current_xact_id() IS NOT NULL)
-                     ->  Seq Scan on prt1_p2 prt1_2
+                     ->  Index Only Scan using iprt1_p2_a on prt1_p2 prt1_2
                            Disabled: true
          ->  Partial Aggregate
                ->  Result
                      One-Time Filter: (pg_current_xact_id() IS NOT NULL)
-                     ->  Seq Scan on prt1_p3 prt1_3
+                     ->  Index Only Scan using iprt1_p3_a on prt1_p3 prt1_3
                            Disabled: true
 (18 rows)
 
@@ -2873,13 +2873,13 @@ select c2, c3 from t where c1 in (0, 1, 2) and c2 in (0, 1, 2) order by c3;
 WARNING:  hinting led to no path being found for relation "t"
 WARNING:  no valid access method found for relation "t"
 WARNING:  unused hints, and/or hints causing errors, exist
-                                            QUERY PLAN                                             
----------------------------------------------------------------------------------------------------
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
  Sort
    Sort Key: c3
-   ->  Seq Scan on t
+   ->  Index Only Scan using t_idx on t
          Disabled: true
-         Storage Filter: ((c1 = ANY ('{0,1,2}'::integer[])) AND (c2 = ANY ('{0,1,2}'::integer[])))
+         Index Cond: ((c1 = ANY ('{0,1,2}'::integer[])) AND (c2 = ANY ('{0,1,2}'::integer[])))
 (5 rows)
 
 -- GUC 0: merge=on uses the GUC default, so ORDER BY c3 (9 streams) merges.

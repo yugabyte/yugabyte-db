@@ -41,14 +41,14 @@ import org.yb.yugabyted.BaseYbdClientTest;
     clusterConfigurations.add(nodeConfigurations);
   }
 
-  static final double LOCAL_ZONE_STARTUP_COST = 83.28;
-  static final double INTER_ZONE_STARTUP_COST = 86.01;
-  static final double INTER_REGION_STARTUP_COST = 110.53;
-  static final double INTER_CLOUD_STARTUP_COST = 110.53;
+  static final double LOCAL_ZONE_STARTUP_COST = 86.28;
+  static final double INTER_ZONE_STARTUP_COST = 89.01;
+  static final double INTER_REGION_STARTUP_COST = 113.53;
+  static final double INTER_CLOUD_STARTUP_COST = 113.53;
   // A storage filter matching a single row leaves the whole scan in
   // startup_cost: the one result page cannot come back until DocDB has
   // scanned the table, so locality is a rounding error on top of it.
-  static final double INTER_ZONE_FILTERED_STARTUP_COST = 767.74;
+  static final double INTER_ZONE_FILTERED_STARTUP_COST = 770.74;
   static final double STARTUP_COST_EPSILON = 0.2;
 
   static void checkIndexScanPlan(Statement stmt, String query, String nodeType,

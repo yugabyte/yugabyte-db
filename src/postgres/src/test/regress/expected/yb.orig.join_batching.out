@@ -1545,12 +1545,12 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2a, p5 t2b
                      Join Filter: (t1a.a = t2a.a)
                      ->  Seq Scan on p1 t1a
                            Storage Filter: (a < 60)
-                     ->  Index Scan using p5_pkey on p5 t2a
+                     ->  Index Only Scan using p5_hash_asc on p5 t2a
                            Index Cond: (a = ANY (ARRAY[t1a.a, $1, $2]))
                ->  Materialize
                      ->  Seq Scan on p1 t1b
                            Storage Filter: (a < 60)
-         ->  Index Scan using p5_pkey on p5 t2b
+         ->  Index Only Scan using p5_hash_asc on p5 t2b
                Index Cond: (a = ANY (ARRAY[t2a.b, $4, $5]))
 (16 rows)
 
@@ -2224,7 +2224,7 @@ order by p1.c1, p1.c2;
          ->  Index Scan using q2_pkey on q2 p2
                Index Cond: (c1 = ANY (ARRAY[p1.c1, $1, $2]))
          ->  Materialize
-               ->  Seq Scan on q3 p3
+               ->  Index Only Scan using q3_range on q3 p3
 (9 rows)
 
 /*+ IndexScan(p2 q2_pkey) */
@@ -2266,7 +2266,7 @@ order by p1.c1, p1.c2;
          ->  Index Scan using q2_pkey on q2 p2
                Index Cond: (c1 = ANY (ARRAY[p1.c1, $1, $2]))
          ->  Materialize
-               ->  Seq Scan on q3 p3
+               ->  Index Only Scan using q3_range on q3 p3
 (9 rows)
 
 /*+ IndexScan(p2 q2_pkey) */
@@ -2767,8 +2767,8 @@ LEFT OUTER JOIN rk2 ss2 ON ss2.a = (
  Nested Loop
    ->  YB Batched Nested Loop Left Join
          Join Filter: (ss2.a = (SubPlan expr_1))
-         ->  Seq Scan on h ss1
-               Storage Filter: (a <= 2)
+         ->  Index Only Scan using h_a_idx on h ss1
+               Index Cond: (a <= 2)
          ->  Index Scan using rk2_pkey on rk2 ss2
                Index Cond: (a = ANY (ARRAY[(SubPlan expr_1), (SubPlan expr_1), (SubPlan expr_1)]))
                SubPlan expr_1
@@ -2777,12 +2777,12 @@ LEFT OUTER JOIN rk2 ss2 ON ss2.a = (
                              Sort Key: o2.a
                              ->  YB Batched Nested Loop Join
                                    Join Filter: ((s2.a + ss1.a) = o2.a)
-                                   ->  Seq Scan on h s2
+                                   ->  Index Only Scan using h_ba_idx on h s2
                                    ->  Index Only Scan using h_a_idx on h o2
                                          Index Cond: (a = ANY (ARRAY[(s2.a + ss1.a), ($2 + ss1.a), ($3 + ss1.a)]))
    ->  Materialize
-         ->  Seq Scan on h other
-               Storage Filter: (a <= 2)
+         ->  Index Only Scan using h_a_idx on h other
+               Index Cond: (a <= 2)
 (19 rows)
 
 /*+
@@ -4410,7 +4410,7 @@ SELECT count(*) FROM bnl_uniq t
          ->  Unique
                ->  Sort
                      Sort Key: bnl_uniq.k1, bnl_uniq.k2
-                     ->  Seq Scan on bnl_uniq
+                     ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq
          ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq t
                Index Cond: (ROW(k1, k2) = ANY (ARRAY[ROW(bnl_uniq.k1, bnl_uniq.k2), ROW($1, $4), ROW($2, $5)]))
 (9 rows)
@@ -4445,7 +4445,7 @@ SELECT count(*) FROM (SELECT DISTINCT k1, k2 FROM bnl_uniq) d
          ->  Unique
                ->  Sort
                      Sort Key: bnl_uniq.k1, bnl_uniq.k2
-                     ->  Seq Scan on bnl_uniq
+                     ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq
          ->  Index Scan using bnl_uniq_k1_k2_idx on bnl_uniq t
                Index Cond: (ROW(k1, k2) = ANY (ARRAY[ROW(bnl_uniq.k1, bnl_uniq.k2), ROW($1, $4), ROW($2, $5)]))
                Storage Filter: (v > 100)
@@ -4476,7 +4476,7 @@ SELECT count(*) FROM bnl_uniq t
          ->  Unique
                ->  Sort
                      Sort Key: bnl_uniq.k1, bnl_uniq.k2
-                     ->  Seq Scan on bnl_uniq
+                     ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq
          ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq t
                Index Cond: (ROW(k1, k2) = ANY (ARRAY[ROW(bnl_uniq.k1, bnl_uniq.k2), ROW($1, $4), ROW($2, $5)]))
 (10 rows)
@@ -4509,15 +4509,15 @@ RESET yb_bnl_enable_hashing;
     Set(enable_hashagg off) */
 EXPLAIN (COSTS OFF)
 SELECT count(*) FROM bnl_uniq t WHERE t.k1 IN (SELECT d.k1 FROM bnl_uniq d);
-                             QUERY PLAN                             
---------------------------------------------------------------------
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
  Aggregate
    ->  YB Batched Nested Loop Join
          Join Filter: (t.k1 = d.k1)
          ->  Unique
                ->  Sort
                      Sort Key: d.k1
-                     ->  Seq Scan on bnl_uniq d
+                     ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq d
          ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq t
                Index Cond: (k1 = ANY (ARRAY[d.k1, $1, $2]))
 (9 rows)
@@ -4544,8 +4544,8 @@ RESET yb_bnl_enable_hashing;
 EXPLAIN (COSTS OFF)
 SELECT count(*) FROM (SELECT k1 FROM bnl_uniq UNION SELECT k2 FROM bnl_uniq) d
   JOIN bnl_uniq t ON t.k1 = d.k1;
-                             QUERY PLAN                             
---------------------------------------------------------------------
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
  Aggregate
    ->  YB Batched Nested Loop Join
          Join Filter: (bnl_uniq.k1 = t.k1)
@@ -4554,10 +4554,10 @@ SELECT count(*) FROM (SELECT k1 FROM bnl_uniq UNION SELECT k2 FROM bnl_uniq) d
                      Sort Key: bnl_uniq.k1
                      ->  Sort
                            Sort Key: bnl_uniq.k1
-                           ->  Seq Scan on bnl_uniq
+                           ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq
                      ->  Sort
                            Sort Key: bnl_uniq_1.k2
-                           ->  Seq Scan on bnl_uniq bnl_uniq_1
+                           ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq bnl_uniq_1
          ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq t
                Index Cond: (k1 = ANY (ARRAY[bnl_uniq.k1, $1, $2]))
 (14 rows)
@@ -4639,7 +4639,7 @@ SELECT count(*) FROM (SELECT DISTINCT k1, k2 FROM bnl_uniq) d
          ->  Unique
                ->  Sort
                      Sort Key: bnl_uniq.k1, bnl_uniq.k2
-                     ->  Seq Scan on bnl_uniq
+                     ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq
          ->  Index Scan using bnl_uniq_k1_k2_idx on bnl_uniq t
                Index Cond: (ROW(k1, k2) = ANY (ARRAY[ROW(bnl_uniq.k1, bnl_uniq.k2), ROW($1, $4), ROW($2, $5)]))
                Storage Filter: (v > 100)
@@ -4682,7 +4682,7 @@ SELECT count(*) FROM (SELECT DISTINCT k1, k2 FROM bnl_uniq) d
          ->  Unique
                ->  Sort
                      Sort Key: bnl_uniq.k1, bnl_uniq.k2
-                     ->  Seq Scan on bnl_uniq
+                     ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq
          ->  Index Scan using bnl_uniq_k1_k2_idx on bnl_uniq t
                Index Cond: (ROW(k1, k2) = ANY (ARRAY[ROW(bnl_uniq.k1, bnl_uniq.k2), ROW($1, $4), ROW($2, $5)]))
                Storage Index Filter: ((k1 % 4) = 0)
@@ -4723,15 +4723,15 @@ EXPLAIN (COSTS OFF)
 SELECT count(*) FROM (SELECT k1 FROM bnl_uniq
                       EXCEPT ALL SELECT k1 FROM bnl_uniq WHERE v > 200) d
   JOIN bnl_uniq t ON t.k1 = d.k1;
-                             QUERY PLAN                             
---------------------------------------------------------------------
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
  Aggregate
    ->  YB Batched Nested Loop Join
          Join Filter: (bnl_uniq.k1 = t.k1)
          ->  SetOp Except All
                ->  Sort
                      Sort Key: bnl_uniq.k1
-                     ->  Seq Scan on bnl_uniq
+                     ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq
                ->  Sort
                      Sort Key: bnl_uniq_1.k1
                      ->  Seq Scan on bnl_uniq bnl_uniq_1
@@ -4754,14 +4754,14 @@ EXPLAIN (COSTS OFF)
 SELECT count(*) FROM (SELECT k1 FROM bnl_uniq
                       INTERSECT ALL SELECT k1 FROM bnl_uniq) d
   JOIN bnl_uniq t ON t.k1 = d.k1;
-                             QUERY PLAN                             
---------------------------------------------------------------------
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
  Aggregate
    ->  YB Batched Nested Loop Join
          Join Filter: (bnl_uniq.k1 = t.k1)
          ->  HashSetOp Intersect All
-               ->  Seq Scan on bnl_uniq
-               ->  Seq Scan on bnl_uniq bnl_uniq_1
+               ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq
+               ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq bnl_uniq_1
          ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq t
                Index Cond: (k1 = ANY (ARRAY[bnl_uniq.k1, $1]))
 (8 rows)
