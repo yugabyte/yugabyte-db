@@ -18,13 +18,14 @@
 --
 -- Hash join (HJ) and merge join (MJ) are left out of the ranking where they
 -- read both tables whole; yb.orig.bnl_cost_parity ranks them.  With the
--- outer in the order of k or in no order (...904 and ...906), a merge join
--- that reads ce.f by the index on k stops as early as BNL does and is ranked
--- as well.  ...906 also ranks the hash join: NL/m reads the inner for 10
--- keys there and must be costed below the hash join, which reads both tables
--- whole.  ...913 ranks the hash join for the opposite case: NL/m reads the
--- inner for every outer row that the LIMIT takes there, and must be costed
--- above the hash join, which takes fewer requests.
+-- outer in the order of k or in no order (...904, ...906, ...918 and
+-- ...919), a merge join that reads ce.f by the index on k stops as early as
+-- BNL does and is ranked as well.  ...906 also ranks the hash join: NL/m
+-- reads the inner for 10 keys there and must be costed below the hash join,
+-- which reads both tables whole.  ...913 ranks the hash join for the
+-- opposite case: NL/m reads the inner for every outer row that the LIMIT
+-- takes there, and must be costed above the hash join, which takes fewer
+-- requests.
 --
 -- ...908 is ...902 with DISTINCT, so that the Limit reads the join's rows
 -- from a Unique node.  NL/m reads the inner for every outer row that the
@@ -44,6 +45,24 @@
 -- its first batch, in fewer requests than NL and NL/m take for the outer
 -- rows of the LIMIT.  A merge join stops as early as BNL does and is ranked
 -- as well.
+--
+-- ...918 is ...904 with a LIMIT of 1100, more than the batch size of 1024,
+-- so BNL reads a second batch of outer rows for the last rows of the LIMIT.
+-- The merge join takes fewer requests than BNL and must be costed lower.
+-- ...919 is ...918 with OFFSET 1000 LIMIT 100 in place of its LIMIT.  Every
+-- method reads the same rows as in ...918, so the methods must be ranked as
+-- in ...918.
+--
+-- ...931 to ...935 are ...902 with the Limit reading the join's rows from a
+-- Group node (GROUP BY s.t), a WindowAgg node (row_number() in the order of
+-- t), an Incremental Sort node (ORDER BY s.t, r.b), a ProjectSet node
+-- (generate_series() in the select list) and a Subquery Scan node (the join
+-- in a subquery that has the ORDER BY), one kind of node in each query.
+-- NL/m reads the inner for every outer row that the LIMIT takes, as in
+-- ...902.
+--
+-- ...936 is ...913 with FOR UPDATE OF s, so the Limit reads the rows of the
+-- joins from a LockRows node.  The hash join is ranked as in ...913.
 --
 -- ...921 joins ce.s5 on its primary key with yb_fetch_row_limit = 16, so
 -- that a scan of all of its 1024 rows takes a request for every 16 rows.
@@ -73,17 +92,23 @@ insert into ce.f
     from generate_series(1, 20480) i;
 analyze ce.f;
 
--- ...901-...909 join ce.f to the inner alone.  ...911-...916 join ce.s as
--- well, so the LIMIT does not read the compared join itself.  The compared
--- join is the outer side of a nested loop (...911), of a batched nested loop
--- (...912 and ...916) and of a hash join (...913).  The hint of ...916 sets
--- the batch size for that query alone.
+-- ...901-...909, ...918, ...919 and ...931-...935 join ce.f to the inner
+-- alone.  ...911-...916 and ...936 join ce.s as well, so the LIMIT does not
+-- read the compared join itself.  The compared join is the outer side of a
+-- nested loop (...911), of a batched nested loop (...912 and ...916) and of
+-- a hash join (...913 and ...936).  The hint of ...916 sets the batch size
+-- for that query alone.
 --
 -- ...908 needs a Unique node that reads the join's rows in the order of t.
 -- With hash aggregation on, the planner removes the duplicates with a
 -- HashAggregate, which reads the whole join whatever the LIMIT, so the hint
--- turns hash aggregation off.  ...909 needs a GroupAggregate node in the
--- same way.
+-- turns hash aggregation off.  ...909 needs a GroupAggregate node and ...931
+-- a Group node in the same way.
+--
+-- ...933 needs an Incremental Sort node that reads the join's rows in the
+-- order of t.  With the join hints alone, the planner sorts all of the
+-- join's rows with a Sort node, whatever the LIMIT (#42122), so the hint
+-- makes every method read ce.f by the index on t.
 --
 -- ...917 has no twin, because its inner is ce.f.
 delete from queries;
@@ -132,7 +157,31 @@ base(qid, descr, tmpl, leading_hint, join_path) as (
         'Leading(((s r) t)) HashJoin(s r t)', 'o'),
     (916, 'h as BNL outer batch 40 limit 41',
         'select s.id from ce.f s join @R@ r on r.pk = s.h join ce.s t on t.id = s.k limit 41',
-        'Leading(((s r) t)) YbBatchedNL(s r t) Set(yb_bnl_batch_size 40)', 'o')
+        'Leading(((s r) t)) YbBatchedNL(s r t) Set(yb_bnl_batch_size 40)', 'o'),
+    (918, 'k unordered limit 1100',
+        'select s.id from ce.f s join @R@ r on r.pk = s.k limit 1100',
+        'Leading((s r))', ''),
+    (919, 'k unordered offset 1000 limit 100',
+        'select s.id from ce.f s join @R@ r on r.pk = s.k limit 100 offset 1000',
+        'Leading((s r))', ''),
+    (931, 'k group by t without aggregate limit 200',
+        'select s.t from ce.f s join @R@ r on r.pk = s.k group by s.t order by s.t limit 200',
+        'Leading((s r)) Set(enable_hashagg off)', ''),
+    (932, 'k window limit 200',
+        'select s.id, row_number() over (order by s.t) from ce.f s join @R@ r on r.pk = s.k order by s.t limit 200',
+        'Leading((s r))', ''),
+    (933, 'k incremental sort limit 200',
+        'select s.id from ce.f s join @R@ r on r.pk = s.k order by s.t, r.b limit 200',
+        'Leading((s r)) IndexScan(s f_t_idx)', ''),
+    (934, 'k set-returning limit 200',
+        'select s.id, generate_series(1, 2) from ce.f s join @R@ r on r.pk = s.k order by s.t limit 200',
+        'Leading((s r))', ''),
+    (935, 'k subquery limit 200',
+        'select q.id from (select s.id, s.t from ce.f s join @R@ r on r.pk = s.k order by s.t) q limit 200',
+        'Leading((s r))', ''),
+    (936, 'k as HJ outer for update limit 200',
+        'select s.id from ce.f s join @R@ r on r.pk = s.k join ce.s t on t.id = s.k limit 200 for update of s',
+        'Leading(((s r) t)) HashJoin(s r t)', 'o')
 )
 select b.qid + r.qoff, b.descr || ' [' || r.rel || ']',
        replace(b.tmpl, '@R@', r.rel), b.leading_hint, true, b.join_path
@@ -179,8 +228,8 @@ with m as (
            rank() over (partition by qid order by read_reqs, rows_scanned)  rt_rank
     from join_costs
     where label in ('BNL', 'NL', 'NL/m')
-       or (label = 'MJ' and qid % 1000 in (904, 906, 917))
-       or (label = 'HJ' and qid % 1000 in (906, 913, 916))
+       or (label = 'MJ' and qid % 1000 in (904, 906, 917, 918, 919))
+       or (label = 'HJ' and qid % 1000 in (906, 913, 916, 936))
 )
 select qid, descr,
        rank_labels(array_agg(label order by cost_rank, label),
@@ -225,6 +274,15 @@ order by qid;
 --
 -- ...917: chosen is MJ, which is costed lowest with the LIMIT, as its 2
 -- requests against BNL's 3 warrant.
+--
+-- ...918 and ...919: chosen is MJ, which is costed lowest with the LIMIT, as
+-- its 3 requests against BNL's 5 warrant.
+--
+-- ...933: chosen is HJ with a Sort node, which takes 33 requests against
+-- BNL's 4, although BNL is costed lower with the LIMIT (#42122).
+--
+-- ...936: chosen is HJ, which takes 21 requests against BNL's 9, although
+-- BNL is costed lower with the LIMIT, for the reason given at ...913.
 select qid, descr, chosen
 from join_choice join queries using (qid)
 order by qid;
