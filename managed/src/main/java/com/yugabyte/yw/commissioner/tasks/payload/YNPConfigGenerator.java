@@ -9,6 +9,7 @@ import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.CloudQueryHelper;
 import com.yugabyte.yw.common.FileHelperService;
 import com.yugabyte.yw.common.ImageBundleUtil;
+import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
@@ -484,6 +485,11 @@ public class YNPConfigGenerator {
     // (adding it to an on-prem provider) is held to the same requirement. Overridden by the
     // universe's own flag below when there is one.
     ynpNode.put("is_fips_enabled", confGetter.getStaticConf().getBoolean(CommonUtils.FIPS_ENABLED));
+
+    // TLS 1.2 cipher suites the node agent accepts, passed to its installer. Empty means the
+    // default; the flag is then left out and the install resets the list saved on the node.
+    ArrayNode tlsCiphers = ynpNode.putArray("node_agent_tls_cipher_suites");
+    NodeAgentClient.getAllowedTlsCiphers(confGetter).forEach(tlsCiphers::add);
     // Propagate the YNP version check flag so the YNP (Go) code respects it uniformly when
     // comparing versions across all provisioning and precheck paths.
     extraNode.put(

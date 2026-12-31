@@ -73,6 +73,8 @@
 #include "yb/rpc/sidecars.h"
 #include "yb/rpc/scheduler.h"
 
+#include "yb/tablet/transaction_coordinator.h"
+
 #include "yb/tserver/pg_client.messages.h"
 #include "yb/tserver/pg_create_table.h"
 #include "yb/tserver/pg_mutation_counter.h"
@@ -131,6 +133,11 @@ TAG_FLAG(ysql_enable_table_mutation_counter, experimental);
 DEFINE_RUNTIME_bool(ysql_ddl_transaction_wait_for_ddl_verification, true,
                     "If set, DDL transactions will wait for DDL verification to complete before "
                     "returning to the client. ");
+
+DEFINE_RUNTIME_bool(pg_client_run_local_reads_on_session_thread, true,
+    "Run a read of a local tablet that arrives through the shared memory exchange on the PG "
+    "session's thread, instead of the tablet service's thread pool. When a request reads several "
+    "tablets, at most one of them is read this way. Locking and serializable reads are not.");
 
 DEFINE_RUNTIME_bool(use_tablespace_based_transaction_placement, false,
                     "Use tablespace-local locality will be used instead of region-local locality.");
@@ -219,6 +226,7 @@ DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
 DECLARE_string(ysql_sequence_cache_method);
 
 DECLARE_uint64(rpc_max_message_size);
+DECLARE_uint64(transaction_heartbeat_usec);
 
 DECLARE_int32(tserver_yb_client_default_timeout_ms);
 DECLARE_int32(txn_print_trace_every_n);
@@ -1270,12 +1278,22 @@ Result<bool> TEST_HandleSharedQueryMocks(PgClientServiceMockImpl* mock_service,
   return false;
 }
 
+// Locking and serializable reads write intents, so they could wait for row locks in the calling
+// thread, like writes.
+bool HasOnlyPlainReads(
+    const LWPgPerformRequestPB& req, const client::YBTransactionPtr& transaction) {
+  return (!transaction || transaction->isolation() != IsolationLevel::SERIALIZABLE_ISOLATION) &&
+         std::ranges::all_of(req.ops(), [](const auto& op) {
+           return op.has_read() && !IsValidRowMarkType(GetRowMarkTypeFromPB(op.read()));
+         });
+}
+
 client::YBSessionPtr CreateSession(
     client::YBClient* client, CoarseTimePoint deadline, const scoped_refptr<ClockBase>& clock,
     const ThreadSafeArenaPtr& arena) {
   auto result = std::make_shared<client::YBSession>(client, deadline, clock, arena);
   result->SetForceConsistentRead(client::ForceConsistentRead::kTrue);
-  result->set_allow_local_calls_in_curr_thread(false);
+  result->set_local_call_thread_mode(rpc::LocalCallThreadMode::kThreadPool);
   return result;
 }
 
@@ -3193,8 +3211,11 @@ class PgClientSession::Impl {
     auto query = SharedExchangeQuery<T>::MakeShared(
         SharedSessionFromThis(), exchange, stats_exchange_response_size(),
         shared_exchange_queries_);
-    const auto status = DoHandleSharedExchangeQuery(
-        precondition_waiter, *query, input, size, id(), pid_, std::forward<Args>(args)...);
+    auto status = CheckSessionTxnNotAborted();
+    if (status.ok()) {
+      status = DoHandleSharedExchangeQuery(
+          precondition_waiter, *query, input, size, id(), pid_, std::forward<Args>(args)...);
+    }
     if (!status.ok()) {
       query->SendErrorResponse(status);
     }
@@ -3648,6 +3669,67 @@ class PgClientSession::Impl {
     big_shared_mem_expiration_task_.StartShutdown();
   }
 
+  // The session level txn holds the session's advisory locks and session object locks. Once it got
+  // aborted in the background (e.g. yb_cancel_transaction, or expired for missed heartbeats), the
+  // advisory locks are released and deadlock detection no longer accounts for the session object
+  // locks, so it isn't safe for the session to continue. Fail the session's requests, which
+  // terminates the pg backend. The session is then cleaned up as usual once the backend is gone.
+  //
+  // Heartbeat errors other than the txn being expired/aborted are retried without bound, so while
+  // the status tablet is unreachable the txn doesn't learn that it expired. Fail the requests once
+  // the txn could have expired instead.
+  Status CheckSessionTxnNotAborted() const {
+    const auto* txn = session_txn_.load(std::memory_order_acquire);
+    if (!txn) {
+      return Status::OK();
+    }
+    const auto last_heartbeat_send_time = txn->LastSuccessfulHeartbeatSendTime();
+    if (!last_heartbeat_send_time.ok()) {
+      if (!session_txn_termination_logged_.test_and_set(std::memory_order_relaxed)) {
+        LOG(WARNING) << "Session level transaction " << txn->id() << " of session " << id_
+                     << " was aborted, terminating the session";
+      }
+    } else {
+      // The txn can't expire before its first heartbeat creates it at the status tablet, and no
+      // lock is granted to it before that either.
+      if (*last_heartbeat_send_time == CoarseTimePoint::max()) {
+        return Status::OK();
+      }
+      const auto since_heartbeat = CoarseMonoClock::now() - *last_heartbeat_send_time;
+      if (since_heartbeat < SessionTxnHeartbeatTimeout()) {
+        return Status::OK();
+      }
+      if (!session_txn_termination_logged_.test_and_set(std::memory_order_relaxed)) {
+        LOG(WARNING) << "Session level transaction " << txn->id() << " of session " << id_
+                     << " had no successful heartbeat for " << MonoDelta(since_heartbeat)
+                     << ", terminating the session";
+      }
+    }
+    // Same error as for an unknown session, so that the pg backend terminates.
+    return STATUS(
+        InvalidArgument,
+        Format("Connection terminated as the session level transaction of session $0 was aborted",
+               id_),
+        Slice(), PgsqlError(YBPgErrorCode::YB_PG_CONNECTION_DOES_NOT_EXIST));
+  }
+
+  // The coordinator expires a txn that it has not heard from for the transaction timeout. A
+  // heartbeat reaches the coordinator after it is sent, so the session level txn can't expire
+  // before the send time of its latest successful heartbeat plus the timeout. Stop up to a
+  // heartbeat period short of that, for clock drift and for flag values differing between nodes,
+  // while staying above the heartbeat period so that healthy heartbeats keep the session alive.
+  static CoarseDuration SessionTxnHeartbeatTimeout() {
+    using std::chrono::microseconds;
+    const auto timeout = tablet::GetTransactionTimeout();
+    if (timeout >= std::chrono::duration_cast<microseconds>(CoarseDuration::max())) {
+      return CoarseDuration::max();
+    }
+    const microseconds heartbeat_period(FLAGS_transaction_heartbeat_usec);
+    const auto margin =
+        std::clamp((timeout - heartbeat_period) / 2, microseconds::zero(), heartbeat_period);
+    return std::chrono::duration_cast<CoarseDuration>(timeout - margin);
+  }
+
   bool ReadyToShutdown() {
     return big_shared_mem_expiration_task_.ReadyToShutdown() &&
            shared_exchange_queries_.ReadyToShutdown();
@@ -4042,6 +4124,11 @@ class PgClientSession::Impl {
         data->req.options(), deadline, arena, in_txn_limit, locality));
     auto* session = setup_session_result.session_data.session.get();
     auto& transaction = setup_session_result.session_data.transaction;
+    // Requests without a context run on the session's own exchange thread.
+    session->set_local_call_thread_mode(
+        FLAGS_pg_client_run_local_reads_on_session_thread && !context &&
+        HasOnlyPlainReads(data->req, transaction)
+            ? rpc::LocalCallThreadMode::kDeferred : rpc::LocalCallThreadMode::kThreadPool);
 
     if (transaction && options.xrepl_origin_id()) {
       transaction->SetOriginId(options.xrepl_origin_id());
@@ -4290,6 +4377,9 @@ class PgClientSession::Impl {
     auto& txn = session_data.transaction;
     if (!txn) {
       txn = transaction_provider_.Take<kSessionKind>(deadline);
+      DCHECK(!session_txn_holder_) << "Session level transaction is created once per session";
+      session_txn_holder_ = txn;
+      session_txn_.store(txn.get(), std::memory_order_release);
       txn->SetLogPrefixTag(kTxnLogPrefixTag, id_);
       txn->SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
       txn->InitPgSessionRequestVersion();
@@ -4613,13 +4703,6 @@ class PgClientSession::Impl {
       txn = nullptr;
     }
 
-    // TODO(advisory-locks): The session level transaction could get aborted in the background, for
-    // instance, it could happen if the heartbeats get delayed due to load etc. If we decide to
-    // honor the assumption that all session advisory locks taken in the past are active till the
-    // ysql session ends, then we need to explicitly check status of pg_session_transaction_, if
-    // exists, and fail all read/write ops if pg_session_transaction_ has failed.
-    //
-    // Refer https://github.com/yugabyte/yugabyte-db/issues/25566 for details.
     if (isolation == IsolationLevel::NON_TRANSACTIONAL) {
       return Status::OK();
     }
@@ -4774,6 +4857,7 @@ class PgClientSession::Impl {
     } else {
       session->SetDeadline(deadline);
       session->ResetArena(arena);
+      session->set_local_call_thread_mode(rpc::LocalCallThreadMode::kThreadPool);
     }
 #ifdef __linux__
     if (const auto database_oid = database_oid_.load(std::memory_order_relaxed);
@@ -5379,6 +5463,12 @@ class PgClientSession::Impl {
   client::YBClient& client_;
   const PgClientSessionContext& context_;
   const std::weak_ptr<PgClientSession> shared_this_;
+  // The session level txn, for CheckSessionTxnNotAborted(), which runs without the session lock
+  // and so can't read session_data.transaction. Published once the txn is created, and kept alive
+  // by session_txn_holder_ until the session is destroyed.
+  std::atomic<const client::YBTransaction*> session_txn_{nullptr};
+  client::YBTransactionPtr session_txn_holder_;
+  mutable std::atomic_flag session_txn_termination_logged_;
   const uint64_t id_;
   const pid_t pid_;
   const uint64_t lease_epoch_;
@@ -5504,6 +5594,10 @@ std::pair<uint64_t, std::byte*> PgClientSession::ObtainBigSharedMemorySegment(si
 
 void PgClientSession::StartShutdown(bool pg_service_shutting_down) {
   return impl_->StartShutdown(pg_service_shutting_down);
+}
+
+Status PgClientSession::CheckSessionTxnNotAborted() const {
+  return impl_->CheckSessionTxnNotAborted();
 }
 
 bool PgClientSession::ReadyToShutdown() const {

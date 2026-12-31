@@ -388,19 +388,13 @@ func verifyJWTWithKeys(
 	return nil, fmt.Errorf("Invalid token")
 }
 
-// TlsConfig returns the common TLS config to be used.
-func TlsConfig(certs []tls.Certificate, nextProtos []string) *tls.Config {
-	whitelists := []uint16{}
-	for _, suites := range tls.CipherSuites() {
-		// Method excludes insecure ones but the check is just added to be more cautious.
-		if !suites.Insecure {
-			whitelists = append(whitelists, suites.ID)
-		}
-	}
+// TlsConfig returns the common TLS config to be used. The cipher suites are read from
+// NodeAgentTLSCipherSuitesKey once, so a change applies when the node agent restarts.
+func TlsConfig(ctx context.Context, certs []tls.Certificate, nextProtos []string) *tls.Config {
 	tlsConfig := &tls.Config{
 		Certificates: certs,
 		MinVersion:   tls.VersionTLS12,
-		CipherSuites: whitelists,
+		CipherSuites: ServerTLSCipherSuites(ctx, CurrentConfig()),
 	}
 	if len(nextProtos) > 0 {
 		tlsConfig.NextProtos = nextProtos

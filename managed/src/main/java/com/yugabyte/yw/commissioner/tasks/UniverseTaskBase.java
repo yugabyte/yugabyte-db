@@ -310,6 +310,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           TaskType.RollbackEditKubernetesUniverse,
           TaskType.RollbackAddNodeToUniverse,
           TaskType.RollbackResizeNode,
+          TaskType.RollbackGFlagsUpgrade,
           TaskType.RestartUniverse,
           TaskType.RebootNodeInUniverse,
           TaskType.VMImageUpgrade,
@@ -355,6 +356,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           TaskType.DestroyUniverse,
           TaskType.DestroyKubernetesUniverse,
           TaskType.ReinstallNodeAgent,
+          TaskType.UpgradeNodeAgent,
           TaskType.CreateSupportBundle,
           TaskType.CreateSupportBundleV2,
           TaskType.CreateBackupSchedule,
@@ -1772,9 +1774,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
             if (originalCallback != null) {
               originalCallback.accept(univ);
             }
-            UniverseDefinitionTaskParams target = getTargetUniverseDetails();
             // The freeze has already taken the placement lock if this task modifies placement.
-            if (target != null && !isPlacementLockHeldByOtherTask(univ.getUniverseDetails())) {
+            // This check goes first: a getTargetUniverseDetails that loads the universe resets
+            // univ's details to the stored ones, which still have the lock of the failed task that
+            // this one reruns.
+            if (isPlacementLockHeldByOtherTask(univ.getUniverseDetails())) {
+              return;
+            }
+            UniverseDefinitionTaskParams target = getTargetUniverseDetails();
+            if (target != null) {
               captureStateTransitionDelta(univ, beforeDetails, target);
             }
           };
@@ -1973,6 +1981,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     }
     createMarkRollbackUnsafeTask().setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
     markRollbackUnsafeAdded = true;
+  }
+
+  /**
+   * Whether the subtasks queued from here on run past the rollback checkpoint: this build already
+   * queued it, or an earlier attempt of this task crossed it.
+   */
+  protected boolean isPastRollbackCheckpoint(Universe universe) {
+    StateTransitionDetails details = universe.getStateTransitionDetails();
+    return markRollbackUnsafeAdded || (details != null && !details.isRollbackSafe());
   }
 
   protected SubTaskGroup createRestoreUniverseDetailsFromDeltaTask(
@@ -3089,6 +3106,32 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
         task.initialize(params);
         subTaskGroup.addSubTask(task);
       }
+    }
+    if (subTaskGroup.getSubTaskCount() > 0) {
+      getRunnableTask().addSubTaskGroup(subTaskGroup);
+    }
+    return subTaskGroup;
+  }
+
+  /**
+   * Creates tasks that send the server settings YBA owns, such as the allowed TLS cipher suites, to
+   * the node agents on the given nodes.
+   */
+  public SubTaskGroup createUpdateNodeAgentServerConfigTasks(Collection<NodeDetails> nodes) {
+    SubTaskGroup subTaskGroup =
+        createSubTaskGroup(
+            UpdateNodeAgentServerConfig.class.getSimpleName(), SubTaskGroupType.InstallingSoftware);
+    for (NodeDetails node : nodes) {
+      if (node.cloudInfo == null) {
+        continue;
+      }
+      NodeTaskParams params = new NodeTaskParams();
+      params.nodeName = node.nodeName;
+      params.azUuid = node.azUuid;
+      params.setUniverseUUID(taskParams().getUniverseUUID());
+      UpdateNodeAgentServerConfig task = createTask(UpdateNodeAgentServerConfig.class);
+      task.initialize(params);
+      subTaskGroup.addSubTask(task);
     }
     if (subTaskGroup.getSubTaskCount() > 0) {
       getRunnableTask().addSubTaskGroup(subTaskGroup);
@@ -8854,6 +8897,26 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
    * nodes, such as a removed and released one, are not stopped and may have no instance. Only
    * existence is checked: a stopped VM must still pause.
    */
+  /**
+   * Elsewhere pause stops the DB and then fails. Local covers imported universes, where pause only
+   * stops processes.
+   */
+  public static void checkCloudSupportsPause(Universe universe) {
+    for (Cluster cluster : universe.getUniverseDetails().clusters) {
+      cluster.userIntent.getAllCloudTypes().stream()
+          .filter(cloud -> !cloud.isPublicCloud() && cloud != CloudType.local)
+          .findFirst()
+          .ifPresent(
+              cloud -> {
+                throw new PlatformServiceException(
+                    BAD_REQUEST,
+                    String.format(
+                        "Cannot pause universe %s: pause is not supported for %s providers.",
+                        universe.getName(), cloud));
+              });
+    }
+  }
+
   protected void checkNodeInstancesExistForPause(Universe universe) {
     if (universe.getUniverseDetails().isImportedUniverse()) {
       return;

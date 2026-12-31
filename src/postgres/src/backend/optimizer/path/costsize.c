@@ -114,6 +114,7 @@
 #include "access/sysattr.h"
 #include "access/table.h"
 #include "access/yb_scan_plan.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_statistic.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_type_d.h"
@@ -290,6 +291,8 @@ static double get_parallel_divisor(Path *path);
 
 /* YB declarations */
 static List *yb_get_bnl_extra_quals(JoinPath *joinpath);
+static void yb_cost_index(IndexPath *path, PlannerInfo *root,
+						  double loop_count, bool partial_path);
 static Cost yb_get_lsm_seek_cost(Cardinality num_tuples,
 								 int num_key_value_pairs_per_tuple,
 								 int num_sst_files);
@@ -787,6 +790,14 @@ cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	double		rand_heap_pages;
 	double		index_pages;
 	uint64		enable_mask;
+
+	if (IsYugaByteEnabled() &&
+		yb_enable_base_scans_cost_model &&
+		index->relam == LSM_AM_OID)
+	{
+		yb_cost_index(path, root, loop_count, partial_path);
+		return;
+	}
 
 	/* Should only be applied to base relations */
 	Assert(IsA(baserel, RelOptInfo) &&
@@ -7821,44 +7832,6 @@ yb_get_ybctid_width(Oid baserel_oid, IndexOptInfo *index, bool is_primary_index)
 }
 
 /*
- * yb_expand_whole_row_attrs
- *		Replaces the whole-row entry of attrs, a bitmap offset by minattr as in
- *		pull_varattnos_min_attr(), with every non-dropped column of the
- *		relation.
- *
- * DocDB has no whole-row result: the executor requests each non-dropped
- * column instead (see ybcBuildRequiredAttrs()).  A column also referenced on
- * its own is already in attrs, so it is counted once.
- */
-static Bitmapset *
-yb_expand_whole_row_attrs(Bitmapset *attrs, AttrNumber minattr, Oid relid)
-{
-	int			wholerow_index;
-	Relation	rel;
-	TupleDesc	tupdesc;
-
-	wholerow_index = YBAttnumToBmsIndexWithMinAttr(minattr, InvalidAttrNumber);
-	if (!bms_is_member(wholerow_index, attrs))
-		return attrs;
-
-	attrs = bms_del_member(attrs, wholerow_index);
-
-	rel = table_open(relid, NoLock);
-	tupdesc = RelationGetDescr(rel);
-	for (AttrNumber attnum = 1; attnum <= tupdesc->natts; attnum++)
-	{
-		if (TupleDescAttr(tupdesc, attnum - 1)->attisdropped)
-			continue;
-
-		attrs = bms_add_member(attrs,
-							   YBAttnumToBmsIndexWithMinAttr(minattr, attnum));
-	}
-	table_close(rel, NoLock);
-
-	return attrs;
-}
-
-/*
  * yb_get_docdb_result_width
  *		Determines width of the result that is transferred from DocDB to pggate.
  *
@@ -7981,6 +7954,12 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 	{
 		int			bms_index = -1;
 
+		/*
+		 * DocDB has no whole-row result: the executor requests each
+		 * non-dropped column instead (see ybcBuildRequiredAttrs()).  A column
+		 * also referenced on its own is already in attrs, so it is counted
+		 * once.
+		 */
 		attrs = yb_expand_whole_row_attrs(attrs,
 										  YBFirstLowInvalidAttributeNumber + 1,
 										  baserel_oid);
@@ -10401,7 +10380,7 @@ yb_estimate_distinct_index_scan(PlannerInfo *root,
  * filter evaluation, the first-response share and the path's row estimate.
  * Block reads count one block per group visited once the skips seek.
  */
-void
+static void
 yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 			  bool partial_path)
 {

@@ -728,7 +728,7 @@ public class UniverseTaskBaseTest extends FakeDBApplication {
     assertTrue(taskIds.contains("Delete_Universe"));
     assertTrue(taskIds.contains("Install_NodeAgent"));
     assertFalse(taskIds.contains("ProvisionUniverseNodes_Universe"));
-    assertFalse(taskIds.contains("Update_NodeAgent"));
+    assertTrue(taskIds.contains("Update_NodeAgent"));
     assertFalse(taskIds.contains("RegisterWithPACollector_Universe"));
     assertFalse(taskIds.contains("UnregisterFromPACollector_Universe"));
   }

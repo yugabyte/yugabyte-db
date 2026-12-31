@@ -285,6 +285,9 @@ extern int	YBAttnumToBmsIndexWithMinAttr(AttrNumber minattr, AttrNumber attnum);
 
 extern AttrNumber YBBmsIndexToAttnumWithMinAttr(AttrNumber minattr, int idx);
 
+extern Bitmapset *yb_expand_whole_row_attrs(Bitmapset *attrs,
+											AttrNumber minattr, Oid relid);
+
 /*
  * Get primary key columns as bitmap set of a table for real YB columns.
  * Subtracts YBGetFirstLowInvalidAttributeNumber from column attribute numbers.
@@ -1222,6 +1225,7 @@ typedef enum YbDdlMode
 
 void		YBIncrementDdlNestingLevel(YbDdlMode mode);
 void		YBDecrementDdlNestingLevel();
+extern void YbClearDdlStateBeforeRetry();
 
 extern void YBAddDdlTxnState(YbDdlMode mode);
 extern void YBAddDdlTxnStateExtended(YbDdlMode mode, bool block_ddl_concurrency_in_db);

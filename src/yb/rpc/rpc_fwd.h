@@ -171,6 +171,15 @@ YB_DEFINE_ENUM(InvokeCallbackMode,
     (kThreadPoolNormal)
     (kThreadPoolHigh));
 
+// Specifies where to run the handler of a local call.
+YB_DEFINE_ENUM(LocalCallThreadMode,
+    // On the service's thread pool.
+    (kThreadPool)
+    // In the current thread, if it belongs to the service's thread pool. Otherwise as kThreadPool.
+    (kCurrentThread)
+    // In DeferredLocalCall of the current thread, if it takes the call. Otherwise as kThreadPool.
+    (kDeferred));
+
 using SidecarHolder = std::pair<RefCntBuffer, Slice>;
 using CallResponsePtr = std::shared_ptr<CallResponse>;
 using RpcCallParamsPtr = std::shared_ptr<RpcCallParams>;

@@ -36,6 +36,9 @@ func SetupConfigureCommand(parentCmd *cobra.Command) {
 	configureCmd.PersistentFlags().Bool("fips_enabled", false,
 		"The YugabyteDB Anywhere this node agent belongs to is FIPS enabled. Node agent runs in "+
 			"FIPS mode only then.")
+	configureCmd.PersistentFlags().StringSlice("tls_cipher_suites", []string{},
+		"Comma-separated IANA names of the TLS 1.2 cipher suites the server accepts, e.g. "+
+			"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256. Default is all of Go's secure suites.")
 	configureCmd.PersistentFlags().
 		Bool("disable_egress", false, "Disable connection from node agent.")
 	configureCmd.PersistentFlags().
@@ -208,6 +211,7 @@ func configureDisabledEgress(ctx context.Context, cmd *cobra.Command) {
 		util.ConsoleLogger().Fatalf(ctx, "Unable to store skip_verify_cert value - %s", err.Error())
 	}
 	storeFipsEnabled(ctx, cmd)
+	storeTLSCipherSuites(ctx, cmd)
 }
 
 // Provides a fully interactive configuration and silent setup for the user to configure
@@ -248,6 +252,7 @@ func configureEnabledEgress(ctx context.Context, cmd *cobra.Command) {
 		util.ConsoleLogger().Fatalf(ctx, "Error storing skip_verify_cert value - %s", err.Error())
 	}
 	storeFipsEnabled(ctx, cmd)
+	storeTLSCipherSuites(ctx, cmd)
 	certificateName, err := cmd.Flags().GetString("certificate_name")
 	if err != nil {
 		util.ConsoleLogger().Fatalf(ctx, "Unable to read certificate name - %s", err.Error())
@@ -583,5 +588,29 @@ func storeFipsEnabled(ctx context.Context, cmd *cobra.Command) {
 		StoreCommandFlagBool(ctx, cmd, "fips_enabled", util.PlatformFipsEnabledKey)
 	if err != nil {
 		util.ConsoleLogger().Fatalf(ctx, "Unable to store fips_enabled value - %s", err.Error())
+	}
+}
+
+// storeTLSCipherSuites saves --tls_cipher_suites as a list when it is given. Without it, the saved
+// value is kept, so that a reconfigure does not undo what YBA set with UpdateServerConfig. An empty
+// value saves an empty list, which means Go's default suites.
+func storeTLSCipherSuites(ctx context.Context, cmd *cobra.Command) {
+	if !cmd.Flags().Changed("tls_cipher_suites") {
+		return
+	}
+	values, err := cmd.Flags().GetStringSlice("tls_cipher_suites")
+	if err != nil {
+		util.ConsoleLogger().
+			Fatalf(ctx, "Unable to read tls_cipher_suites value - %s", err.Error())
+	}
+	_, names, err := util.ParseTLSCipherSuites(values)
+	if err != nil {
+		util.ConsoleLogger().
+			Fatalf(ctx, "Invalid tls_cipher_suites value %q - %s", values, err.Error())
+	}
+	err = util.CurrentConfig().Update(util.NodeAgentTLSCipherSuitesKey, names)
+	if err != nil {
+		util.ConsoleLogger().
+			Fatalf(ctx, "Unable to store tls_cipher_suites value - %s", err.Error())
 	}
 }
