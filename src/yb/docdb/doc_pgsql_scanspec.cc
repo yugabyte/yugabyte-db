@@ -14,7 +14,9 @@
 #include "yb/docdb/doc_pgsql_scanspec.h"
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
+#include <ranges>
 
 #include "yb/common/pgsql_protocol.messages.h"
 #include "yb/common/ql_value.h"
@@ -234,36 +236,33 @@ void DocPgsqlScanSpec::InitOptions(const ConditionPB& condition) {
         } else { // QL_OP_IN
           DCHECK_EQ(condition.op(), QL_OP_IN);
           DCHECK(rhs.value().has_list_value());
-          const auto &options = rhs.value().list_value();
-          size_t opt_size = options.elems().size();
-          (*options_)[key_idx].reserve(opt_size);
+          const auto& in_list = rhs.value().list_value();
+          const auto& elems = in_list.elems();
+          auto& key_options = (*options_)[key_idx];
+          key_options.reserve(elems.size());
 
           // IN arguments should have been de-duplicated and ordered ascendingly by the executor.
-          const auto& elems = options.elems();
+          const auto add_option =
+              [&key_options, &arena = arena(), sorting_type] (const auto& item) {
+                key_options.push_back(dockv::EncodedKeyEntryValue(arena, item, sorting_type));
+              };
           const auto is_reverse_order = get_scan_direction(col_idx);
-          const auto has_null = qlexpr::EndsWithNull(options);
-          const auto values_end = has_null ? std::prev(elems.end()) : elems.end();
+          const auto has_null = qlexpr::EndsWithNull(in_list);
+          const std::ranges::subrange values(
+              elems.begin(), has_null ? std::prev(elems.end()) : elems.end());
           // NULL goes to the end of the options where the key order of the column places it.
           const auto null_first =
               has_null && qlexpr::IsNullGreatestValue(sorting_type) == is_reverse_order;
-          auto add_option = [this, key_idx, sorting_type](const auto& elem) {
-            (*options_)[key_idx].push_back(dockv::EncodedKeyEntryValue(
-                arena(), elem, sorting_type));
-          };
           if (null_first) {
-            add_option(*values_end);
+            add_option(*elems.rbegin());
           }
           if (is_reverse_order) {
-            for (auto it = values_end; it != elems.begin();) {
-              add_option(*--it);
-            }
+            std::ranges::for_each(values | std::views::reverse, add_option);
           } else {
-            for (auto it = elems.begin(); it != values_end; ++it) {
-              add_option(*it);
-            }
+            std::ranges::for_each(values, add_option);
           }
           if (has_null && !null_first) {
-            add_option(*values_end);
+            add_option(*elems.rbegin());
           }
         }
       } else if (lhs.has_tuple()) {
