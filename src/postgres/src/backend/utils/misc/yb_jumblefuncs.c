@@ -994,8 +994,11 @@ _jumbleJsonConstructorExpr(YbJumbleState *jstate, Node *node)
 	JUMBLE_NODE(func);
 	JUMBLE_NODE(coercion);
 	JUMBLE_NODE(returning);
-	/* orig_query is only for deparsing; func holds the executable form */
-	JUMBLE_NODE(format);
+	/*
+	 * orig_query and format are deparse-only copies of what func holds, and
+	 * eval_const_expressions replaces a JSCTOR_JSON_ARRAY_QUERY node with its
+	 * func before the plan ID is computed.
+	 */
 	JUMBLE_FIELD(absent_on_null);
 	JUMBLE_FIELD(unique);
 }
