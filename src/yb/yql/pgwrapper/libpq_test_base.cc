@@ -246,7 +246,9 @@ void LibPqTestBase::SerializableColoringHelper(int min_duration_seconds) {
 
         auto status = connection.Execute("COMMIT");
         if (!status.ok()) {
-          ASSERT_EQ(PgsqlError(status), YBPgErrorCode::YB_PG_T_R_SERIALIZATION_FAILURE) << status;
+          // A deadlock victim whose blocker finishes before it is told of its abort sees the error
+          // only here.
+          ASSERT_TRUE(HasTransactionError(status)) << status;
           return;
         }
 
