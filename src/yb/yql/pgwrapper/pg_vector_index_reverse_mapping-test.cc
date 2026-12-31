@@ -16,6 +16,8 @@
 
 #include "yb/dockv/value_type.h"
 
+#include "yb/master/catalog_manager.h"
+
 #include "yb/rocksdb/db.h"
 
 #include "yb/tablet/tablet.h"
@@ -525,8 +527,13 @@ TEST_P(PgVectorIndexReverseMappingTest, UpdateDuringBackfillThenPartialCompactio
   });
   ASSERT_TRUE(backfill_parked.WaitFor(30s * kTimeMultiplier));
 
-  // The new connection knows the schema version with the index.
-  conn = ASSERT_RESULT(Connect());
+  // Postgres does not retry a schema version mismatch in a transaction block, and outside of it
+  // retries only once. So wait until the master returns the schema version with the index, and get
+  // it with a query before the update.
+  const auto table_id = ASSERT_RESULT(yb::FindTableId(cluster_.get(), "test"));
+  ASSERT_OK(ASSERT_RESULT(catalog_manager_impl())->WaitForAlterTableToFinish(
+      table_id, CoarseMonoClock::now() + 30s * kTimeMultiplier));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT id FROM test WHERE id = 1")), 1);
   ASSERT_OK(UpdateInTransaction(conn, 1, AsString(Vector(10))));
   ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
   // An intents DB flush would wait for the vector index.
@@ -537,7 +544,6 @@ TEST_P(PgVectorIndexReverseMappingTest, UpdateDuringBackfillThenPartialCompactio
   ASSERT_OK(WaitForVectorIndexBackfills(1, "Backfill"));
   ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, 3)), "[2, 3, 1]");
 
-  const auto table_id = ASSERT_RESULT(yb::FindTableId(cluster_.get(), "test"));
   auto peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
   ASSERT_EQ(peers.size(), 1);
   auto tablet = ASSERT_RESULT(peers.front()->shared_tablet());
