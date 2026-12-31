@@ -33,6 +33,47 @@ find_library(CLOCKBOUND_STATIC_LIB libclockbound.a
   NO_CMAKE_SYSTEM_PATH
   NO_SYSTEM_ENVIRONMENT_PATH)
 
+# clockbound is built from Rust, and its archive also exports the Rust runtime, including weak
+# copies of libm functions (cbrt, sqrt, fma, fmod, ...).  In a static link (the LTO release
+# yb-server), an object's weak definition beats libm.so, so YSQL backend code linked into the tablet
+# server would call Rust's versions while the postgres process calls glibc's.  They differ: Rust's
+# cbrt is correctly rounded and glibc's is not, so a pushed-down cbrt() disagreed with PostgreSQL in
+# the last bit (#33911).  Merge the archive into one object that exports only the clockbound
+# functions we call, and link that instead.
+function(yb_export_only_clockbound_api)
+  if(APPLE OR NOT CLOCKBOUND_STATIC_LIB)
+    return()
+  endif()
+  set(find_args HINTS "$ENV{YB_LLVM_TOOLCHAIN_DIR}/bin" NO_CACHE REQUIRED)
+  find_program(ld NAMES ld.lld ld ${find_args})
+  find_program(objcopy NAMES llvm-objcopy objcopy ${find_args})
+  find_program(ar NAMES llvm-ar ar ${find_args})
+
+  set(out_dir "${CMAKE_BINARY_DIR}/clockbound")
+  set(out_lib "${out_dir}/libclockbound.a")
+  set(obj "${out_dir}/clockbound.o")
+  file(MAKE_DIRECTORY "${out_dir}")
+  file(REMOVE "${out_lib}.tmp")
+  execute_process(
+    COMMAND "${ld}" -r --whole-archive "${CLOCKBOUND_STATIC_LIB}" -o "${obj}"
+    COMMAND_ERROR_IS_FATAL ANY)
+  execute_process(
+    COMMAND "${objcopy}" --keep-global-symbol=clockbound_open --keep-global-symbol=clockbound_now
+            --keep-global-symbol=clockbound_close "${obj}"
+    COMMAND_ERROR_IS_FATAL ANY)
+  execute_process(
+    COMMAND "${ar}" rcsD "${out_lib}.tmp" "${obj}"
+    COMMAND_ERROR_IS_FATAL ANY)
+  # This runs at every configure; an unchanged library must not cause a relink.
+  file(COPY_FILE "${out_lib}.tmp" "${out_lib}" ONLY_IF_DIFFERENT)
+  file(REMOVE "${out_lib}.tmp" "${obj}")
+
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CLOCKBOUND_STATIC_LIB}")
+  set(CLOCKBOUND_STATIC_LIB "${out_lib}" PARENT_SCOPE)
+endfunction()
+
+yb_export_only_clockbound_api()
+
 include(FindPackageHandleStandardArgs)
 find_package_handle_standard_args(CLOCKBOUND REQUIRED_VARS
   CLOCKBOUND_STATIC_LIB CLOCKBOUND_INCLUDE_DIR)
