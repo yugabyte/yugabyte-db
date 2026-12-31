@@ -70,6 +70,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.filters.MetricFilter;
 import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
+import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
@@ -86,6 +87,7 @@ import java.util.*;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -600,9 +602,66 @@ public class HealthCheckerTest extends FakeDBApplication {
         .collect(Collectors.toSet());
   }
 
+  // With node_exporter scraping the textfile, only allowlisted checks have their metrics published.
+  @Test
+  public void testBallastMetricPublishedWhenTextfileCollectorIsUsed() {
+    Universe u = setupUniverse("univ1");
+    setupAlertingData(null, false, false);
+    mockHealthResponseWithNodeMetrics(1);
+
+    runHealthCheck(u);
+
+    assertFalse(publishedMetricNames(u).contains("yb_node_ysql_connect"));
+    List<Metric> ballast =
+        metricService.list(MetricFilter.builder().sourceUuid(u.getUniverseUUID()).build()).stream()
+            .filter(metric -> metric.getName().equals("ballast_allocated_bytes"))
+            .collect(Collectors.toList());
+    assertThat(ballast.size(), equalTo(u.getNodes().size()));
+    for (Metric metric : ballast) {
+      assertThat(metric.getValue(), equalTo(0D));
+      assertThat(metric.getLabelValue("mountpoint"), equalTo("/mnt/d0"));
+    }
+  }
+
+  @Test
+  public void testNodeScriptGetsDataMountPoints() throws Exception {
+    Universe u = setupUniverse("univ1");
+    Universe.saveDetails(
+        u.getUniverseUUID(),
+        universe -> {
+          DeviceInfo deviceInfo = new DeviceInfo();
+          deviceInfo.mountPoints = "/data1,/data2";
+          universe.getUniverseDetails().getPrimaryCluster().userIntent.deviceInfo = deviceInfo;
+        });
+    setupAlertingData(null, false, false);
+    List<String> scripts = new CopyOnWriteArrayList<>();
+    doAnswer(
+            i -> {
+              if (i.<String>getArgument(2).endsWith("node_health.py")) {
+                scripts.add(Files.readString(Paths.get(i.<String>getArgument(1))));
+              }
+              return null;
+            })
+        .when(mockNodeUniverseManager)
+        .uploadFileToNode(any(NodeUniverseContext.class), any(), any(), any());
+
+    runHealthCheck(Universe.getOrBadRequest(u.getUniverseUUID()));
+
+    assertFalse(scripts.isEmpty());
+    for (String script : scripts) {
+      assertTrue(script.contains("\"dataMountPoints\":[\"/data1\",\"/data2\"]"));
+    }
+  }
+
   // The "Node exporter" entry reporting node_exporter as not running, first, then a check carrying
   // one node metric.
   private void mockHealthResponseWithNodeMetrics() {
+    mockHealthResponseWithNodeMetrics(0);
+  }
+
+  // Also carries the "Ballast" entry. The "Node exporter" value is 1 if the textfile collector is
+  // in use.
+  private void mockHealthResponseWithNodeMetrics(int textfileCollector) {
     when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
         .thenAnswer(
             i -> {
@@ -621,7 +680,15 @@ public class HealthCheckerTest extends FakeDBApplication {
                           + "''metrics_only'': true, ''message'':''"
                           + NODE_EXPORTER_CHECK_NAME
                           + "'', ''metrics'': [{''name'': ''yb_node_custom_node_metrics'',"
-                          + " ''help'': ''h'', ''unit'': ''status'', ''values'': [{''value'': 0}]}]"
+                          + " ''help'': ''h'', ''unit'': ''status'', ''values'': [{''value'': "
+                          + textfileCollector
+                          + "}]}]"
+                          + " }, {"
+                          + node
+                          + "''metrics_only'': true, ''message'':''Ballast'', ''metrics'':"
+                          + " [{''name'': ''ballast_allocated_bytes'', ''help'': ''h'',"
+                          + " ''unit'': ''bytes'', ''values'': [{''value'': 0, ''labels'':"
+                          + " [{''name'': ''mountpoint'', ''value'': ''/mnt/d0''}]}]}]"
                           + " }, {"
                           + node
                           + "''message'':''"

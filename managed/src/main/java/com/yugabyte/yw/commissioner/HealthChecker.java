@@ -65,6 +65,7 @@ import com.yugabyte.yw.models.XClusterConfig.ConfigType;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.filters.MetricFilter;
 import com.yugabyte.yw.models.helpers.CommonUtils;
+import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.KnownAlertLabels;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
@@ -396,7 +397,8 @@ public class HealthChecker {
             || checkName.equals(UNEXPECTED_PROCESSES_CHECK)
             || checkName.equals(CLOCK_SYNC_CHECK)
             || checkName.equals(DDL_ATOMICITY_CHECK)
-            || checkName.equals(YNP_VERSION_CHECK)) {
+            || checkName.equals(YNP_VERSION_CHECK)
+            || checkName.equals(BALLAST_CHECK)) {
           if (checkName.equals(DDL_ATOMICITY_CHECK) && !checkResult) {
             ddlAtomicitySuccessfulCheckTimestamp.put(
                 u.getUniverseUUID(), report.getTimestampIso().toInstant());
@@ -993,6 +995,8 @@ public class HealthChecker {
         }
         if (provider.getCloudCode() == Common.CloudType.kubernetes) {
           nodeInfo.setK8s(true);
+        } else {
+          nodeInfo.setDataMountPoints(getDataMountPoints(userIntent, nodeDetails));
         }
         Map<String, String> tserverGflags =
             GFlagsUtil.getGFlagsForNode(
@@ -1739,6 +1743,7 @@ public class HealthChecker {
     private boolean ybdbInbuiltYbc = false;
     @JsonIgnore @EqualsAndHashCode.Exclude private NodeDetails nodeDetails;
     private boolean earlyoomEnabled = false;
+    private List<String> dataMountPoints = new ArrayList<>();
   }
 
   @Data
@@ -1753,6 +1758,14 @@ public class HealthChecker {
     private int nodeAgentCheckerIdleTimeoutSecs;
     private long nodeAgentCheckerMinResultEpochSecs;
     private boolean runImmediately;
+  }
+
+  private static List<String> getDataMountPoints(UserIntent userIntent, NodeDetails node) {
+    DeviceInfo deviceInfo = userIntent.evaluateDeviceInfoForNode(node);
+    if (deviceInfo == null || (deviceInfo.mountPoints == null && deviceInfo.numVolumes == null)) {
+      return Collections.emptyList();
+    }
+    return Util.getMountPoints(deviceInfo);
   }
 
   private Details removeMetricOnlyChecks(Details details) {

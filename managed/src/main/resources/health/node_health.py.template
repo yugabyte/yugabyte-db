@@ -31,6 +31,7 @@ exit 1
 ":"""
 
 import argparse
+import errno
 import glob
 import json
 import logging
@@ -88,6 +89,9 @@ K8S_CERTS_PATH = "/opt/certs/yugabyte/"
 K8S_CERT_FILE_PATH = os.path.join(K8S_CERTS_PATH, "ca.crt")
 
 K8S_CLIENT_CA_CERT_FILE_PATH = "/home/yugabyte/.yugabytedb/root.crt"
+# Has to match ballastFileName in the node agent's ConfigureBallast task.
+BALLAST_FILE_NAME = "EMERGENCY_BALLAST.delete-only-per-runbook"
+
 # Where charts before 2026.1.3.1 mount the client certs (moved by PLAT-23858).
 K8S_LEGACY_CLIENT_CA_CERT_FILE_PATH = "/root/.yugabytedb/root.crt"
 
@@ -197,6 +201,10 @@ HEALTH_CHECK_USED_FD_PCT = MetricDefinition(
 
 # Metrics, initially collected by collect_metrics.sh script.
 # Add new metrics here.
+BALLAST_ALLOCATED_BYTES = MetricDefinition(
+    "ballast_allocated_bytes",
+    "Disk space allocated to the emergency ballast file, 0 if the file is missing",
+    "bytes")
 YB_NODE_CUSTOM_NODE_METRICS = MetricDefinition(
     "yb_node_custom_node_metrics",
     "Custom node metrics collection status")
@@ -781,6 +789,27 @@ class NodeChecker():
             cmd =( 'df -hl -x squashfs -x overlay -x tmpfs -x devtmpfs 2>/dev/null'
                    ' | awk "NR==1 || /\/mnt/"')
         return self._check_output(cmd)
+
+    def check_ballast(self, mount_points):
+        logging.info("Checking ballast files on node {}".format(self.node))
+        e = self._new_metric_entry("Ballast")
+        metric = Metric.from_definition(BALLAST_ALLOCATED_BYTES)
+        msgs = []
+        for mount_point in mount_points:
+            path = os.path.join(mount_point, BALLAST_FILE_NAME)
+            try:
+                # Allocated blocks, not the size: a sparse file reserves nothing. lstat, so that a
+                # link to some other large file doesn't count as ballast.
+                allocated = os.lstat(path).st_blocks * 512
+            except OSError as ex:
+                if ex.errno != errno.ENOENT:
+                    # Publish nothing for this disk: 0 would claim the file is missing.
+                    msgs.append("Cannot stat {}: {}".format(path, ex.strerror))
+                    continue
+                allocated = 0
+            metric.add_value(allocated, [Label("mountpoint", mount_point)])
+            msgs.append("{}: {} bytes allocated".format(path, allocated))
+        return e.fill_and_return_entry(msgs, has_error=False, metrics=[metric])
 
     def check_disk_utilization(self):
         logging.info("Checking disk utilization on node {}".format(self.node))
@@ -3521,6 +3550,8 @@ class NodeInfo:
         self.check_thp = data["checkTHP"]
         self.ybdb_inbuilt_ybc = data["ybdbInbuiltYbc"]
         self.pss_collection_interval_secs = data.get("postgresPssCollectionIntervalSecs", 0)
+        # Empty on Kubernetes, which doesn't get a ballast file yet.
+        self.data_mount_points = data.get("dataMountPoints", [])
 
 
 # Health check output says what failed, never why. The log goes to <yb_home>/metrics/logs, a
@@ -3766,6 +3797,10 @@ def main():
             coordinator.add_check(checker, "check_unexpected_process", TSERVER)
         if n.master_index < 0:
             coordinator.add_check(checker, "check_unexpected_process", MASTER)
+        # Platform publishes this one, so leaving it out of metrics-only runs keeps it from being
+        # scraped a second time out of the textfile.
+        if n.data_mount_points:
+            coordinator.add_check(checker, "check_ballast", n.data_mount_points)
 
     if n.check_time_drift:
         coordinator.add_check(checker, "check_yb_node_clock_drift")
