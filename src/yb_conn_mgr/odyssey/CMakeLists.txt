@@ -23,13 +23,9 @@ project(odyssey C)
 #                              a pooler built with it refuses to start.
 #   YB_OD_PLATFORM_LIBRARIES   libraries these sources need
 #
-# PostgreSQL's TLS backend, for building the client-facing SSL_CTX the way
-# PostgreSQL does. It takes a be-secure-openssl.c that supports YB_CONN_MGR,
-# which only YugabyteDB's has. Default: machinarium builds the SSL_CTX. It has no
-# CRLs, protocol limits, cipher list, ECDH curve, DH parameters or passphrase
-# command, so the pooler then refuses to start if a listen section with TLS sets
-# one of these. It always prefers the server's cipher order, whatever
-# yb_tls_prefer_server_ciphers says.
+# PostgreSQL's TLS backend, which builds the client-facing SSL_CTX. Required. It
+# takes a be-secure-openssl.c that supports YB_CONN_MGR, which only YugabyteDB's
+# has.
 #   OD_PG_TLS_BACKEND_SOURCE        path of be-secure-openssl.c
 #   OD_PG_TLS_BACKEND_DEFINITIONS   compile definitions, for this file only
 #   OD_PG_TLS_BACKEND_COMPILE_FLAGS compiler flags (a string), likewise
@@ -47,6 +43,10 @@ project(odyssey C)
 
 if(OD_BUILD_TESTS AND NOT YB_BUILD_ROOT)
     message(FATAL_ERROR "OD_BUILD_TESTS needs YB_BUILD_ROOT, the tests are built only as part of yugabyte-db")
+endif()
+
+if("${OD_PG_TLS_BACKEND_SOURCE}" STREQUAL "")
+    message(FATAL_ERROR "OD_PG_TLS_BACKEND_SOURCE is not set, the pooler needs the be-secure-openssl.c of yugabyte-db's PostgreSQL")
 endif()
 
 # YB: Compiler flags of the pooler, machinarium and kiwi, whoever builds them.

@@ -13,8 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-
-#ifdef YB_HAVE_PG_TLS_BACKEND
 #include "yb_pg_tls_link_support.h"
 
 /* YB: Defined in be-secure-openssl.c when built under YB_CONN_MGR. */
@@ -77,19 +75,6 @@ static SSL_CTX *yb_pg_tls_create_server_context(mm_io_t *io)
 	 */
 	return ctx;
 }
-#else
-/* YB: Without Postgres's TLS backend, machinarium builds the server context. */
-static bool yb_full_tls_handshake(void)
-{
-	return false;
-}
-
-static SSL_CTX *yb_pg_tls_create_server_context(mm_io_t *io)
-{
-	(void)io;
-	return NULL;
-}
-#endif
 
 #if !USE_BORINGSSL && (OPENSSL_VERSION_NUMBER < 0x10100000L)
 
@@ -212,12 +197,7 @@ static inline void mm_tls_error(mm_io_t *io, int ssl_rc, char *fmt, ...)
 {
 	/* get error description */
 	unsigned int error;
-	/*
-	 * YB: There is no SSL object yet if building the SSL_CTX failed. Some
-	 * OpenSSL versions dereference it when the error queue is empty.
-	 */
-	error = io->tls_ssl ? SSL_get_error(io->tls_ssl, ssl_rc) :
-			      SSL_ERROR_SSL;
+	error = SSL_get_error(io->tls_ssl, ssl_rc);
 	switch (error) {
 	case SSL_ERROR_NONE:
 	case SSL_ERROR_ZERO_RETURN:
@@ -978,22 +958,8 @@ int mm_tls_read(mm_io_t *io, char *buf, int size)
 }
 
 /*
- * YB: Whether this build has Postgres's TLS backend. Without it, machinarium
- * builds every server context and does not read the protocol, cipher, ECDH, DH,
- * CRL and passphrase settings.
- */
-MACHINE_API int yb_machine_tls_has_pg_backend(void)
-{
-#ifdef YB_HAVE_PG_TLS_BACKEND
-	return 1;
-#else
-	return 0;
-#endif
-}
-
-/*
  * YB: build the server context once at startup, as the postmaster does, so
- * settings that cannot work stop conn mgr from starting rather than fail
+ * settings be_tls_init() rejects stop conn mgr from starting rather than fail
  * every client handshake. Worker threads still build their own lazily.
  */
 MACHINE_API int yb_machine_tls_validate_server_context(machine_tls_t *obj,
@@ -1001,8 +967,8 @@ MACHINE_API int yb_machine_tls_validate_server_context(machine_tls_t *obj,
 {
 	mm_io_t io;
 
-	/* Builds that can opt out of be_tls_init() skip the check when they do. */
-	if (yb_machine_tls_has_pg_backend() && !yb_full_tls_handshake())
+	/* The machinarium-managed path's errors need an SSL object; skip it. */
+	if (!yb_full_tls_handshake())
 		return 0;
 
 	memset(&io, 0, sizeof(io));

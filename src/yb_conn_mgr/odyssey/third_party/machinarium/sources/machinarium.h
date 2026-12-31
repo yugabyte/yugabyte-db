@@ -199,8 +199,6 @@ MACHINE_API int yb_machine_tls_set_passphrase_command(machine_tls_t *, char *);
 MACHINE_API int yb_machine_tls_validate_server_context(machine_tls_t *, char *,
 						     int);
 
-MACHINE_API int yb_machine_tls_has_pg_backend(void);
-
 /* io control */
 
 MACHINE_API machine_io_t *machine_io_create(void);

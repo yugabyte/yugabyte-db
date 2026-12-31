@@ -175,47 +175,6 @@ static void od_config_listen_free(od_config_listen_t *config)
 	free(config);
 }
 
-/*
- * YB: Without Postgres' TLS backend, machinarium builds the client-facing
- * context and does not read these options. Refuse them: a CRL or a protocol
- * limit must not go unenforced silently. An empty value means unset, as it does
- * with the backend.
- */
-static int yb_od_config_validate_listen_tls(od_tls_opts_t *opts,
-					    od_logger_t *logger)
-{
-	const struct {
-		const char *name;
-		const char *value;
-	} unsupported[] = {
-		{ "tls_protocols", opts->tls_protocols },
-		{ "yb_tls_max_protocol_version",
-		  opts->yb_tls_max_protocol_version },
-		{ "yb_tls_cipher_list", opts->yb_tls_cipher_list },
-		{ "yb_tls_ecdh_curve", opts->yb_tls_ecdh_curve },
-		{ "yb_tls_dh_params_file", opts->yb_tls_dh_params_file },
-		{ "yb_tls_crl_file", opts->yb_tls_crl_file },
-		{ "yb_tls_crl_dir", opts->yb_tls_crl_dir },
-		{ "yb_tls_passphrase_command", opts->yb_tls_passphrase_command },
-	};
-
-	if (yb_machine_tls_has_pg_backend() ||
-	    opts->tls_mode == OD_CONFIG_TLS_DISABLE)
-		return 0;
-
-	for (size_t i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]);
-	     i++) {
-		if (unsupported[i].value && unsupported[i].value[0] != '\0') {
-			od_error(
-				logger, "config", NULL, NULL,
-				"listen option \"%s\" is not supported: this build has no Postgres TLS backend",
-				unsupported[i].name);
-			return -1;
-		}
-	}
-	return 0;
-}
-
 int od_config_validate(od_config_t *config, od_logger_t *logger)
 {
 	/* workers */
@@ -317,11 +276,6 @@ int od_config_validate(od_config_t *config, od_logger_t *logger)
 					listen->tls_opts->tls);
 				return -1;
 			}
-
-			/* YB */
-			if (yb_od_config_validate_listen_tls(listen->tls_opts,
-							     logger) == -1)
-				return -1;
 		}
 	}
 
