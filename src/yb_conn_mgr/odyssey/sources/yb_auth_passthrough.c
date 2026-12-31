@@ -888,6 +888,14 @@ int yb_auth_frontend_passthrough(od_client_t *client, od_server_t *server)
 						name_len, value, value_len,
 				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
 				}
+
+				/*
+				 * A startup value, or with no flags a default of the
+				 * role, database or server.
+				 */
+				if (strcmp("idle_session_timeout", name) == 0)
+					yb_client_set_idle_session_timeout(
+						client, value);
 			}
 
 			machine_msg_free(msg);

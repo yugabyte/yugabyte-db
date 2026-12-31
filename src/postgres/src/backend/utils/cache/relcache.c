@@ -2175,6 +2175,13 @@ YbCompleteAttrProcessingImpl(const YbAttrProcessorState *state)
 	{
 		Assert(state->pg_trigger_cache != NULL);
 		RelationBuildTriggers(relation, state->pg_trigger_cache);
+
+		/*
+		 * relhastriggers could be out of date.  If no triggers were found,
+		 * clear the local copy, as RelationCacheInitializePhase3 does.
+		 */
+		if (relation->trigdesc == NULL)
+			relation->rd_rel->relhastriggers = false;
 	}
 	else
 		relation->trigdesc = NULL;

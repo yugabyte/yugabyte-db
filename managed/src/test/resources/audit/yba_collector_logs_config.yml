@@ -1,0 +1,86 @@
+receivers:
+  filelog/yugaware_yba_logs_PROVIDER_UUID:
+    include: [/opt/yugabyte/data/logs/*application.log]
+    start_at: end
+    storage: file_storage/queue
+    multiline: {line_start_pattern: '^YW \d{4}-'}
+    operators:
+    - {type: regex_parser, regex: '(?s)^YW (?P<log_time_full>\S+) \[(?P<log_level>[A-Z]+)\] (?P<correlation_id>\S*) from (?P<logger>\S+) in (?P<thread>.+?) - (?P<message>.*)$', on_error: send_quiet}
+    - {type: time_parser, parse_from: attributes.log_time_full, layout_type: gotime, layout: '2006-01-02T15:04:05.999999999Z07:00', if: attributes.log_time_full != nil}
+    - {type: severity_parser, parse_from: attributes.log_level, if: attributes.log_level != nil}
+    - {type: move, from: attributes.correlation_id, to: 'attributes["correlation-id"]', if: attributes.correlation_id != nil}
+    - {type: move, from: attributes.message, to: body, if: attributes.message != nil}
+    attributes: {datadog.log.source: yugaware}
+    resource: {service.name: yugaware, host.name: HOST}
+  filelog/yba-ctl_yba_logs_PROVIDER_UUID:
+    include: [/opt/yba-ctl/yba-ctl.log]
+    start_at: end
+    storage: file_storage/queue
+    multiline: {line_start_pattern: ^time=\S+ level=}
+    operators:
+    - {type: regex_parser, regex: '^time="?(?P<log_time_full>[^\s"]+)"? level=(?P<log_level>[a-z]+)', on_error: send_quiet}
+    - {type: time_parser, parse_from: attributes.log_time_full, layout_type: gotime, layout: '2006-01-02T15:04:05.999999999Z07:00', if: attributes.log_time_full != nil}
+    - {type: severity_parser, parse_from: attributes.log_level, if: attributes.log_level != nil}
+    - {type: filter, expr: 'attributes.log_level not in ["info", "warning", "error"]'}
+    attributes: {datadog.log.source: yba-ctl}
+    resource: {service.name: yba-ctl, host.name: HOST}
+  filelog/byoc-api-proxy_yba_logs_PROVIDER_UUID:
+    include: [/opt/yugabyte/data/logs/byoc-api-proxy.log]
+    start_at: end
+    storage: file_storage/queue
+    operators:
+    - {type: regex_parser, regex: '"@timestamp"\s*:\s*"(?P<log_time_full>[^"]+)".*?"level"\s*:\s*"(?P<log_level>[A-Za-z]+)"', on_error: send_quiet}
+    - {type: time_parser, parse_from: attributes.log_time_full, layout_type: gotime, layout: '2006-01-02T15:04:05.999999999Z07:00', if: attributes.log_time_full != nil}
+    - {type: severity_parser, parse_from: attributes.log_level, if: attributes.log_level != nil}
+    attributes: {datadog.log.source: byoc-api-proxy}
+    resource: {service.name: byoc-api-proxy, host.name: HOST}
+  filelog/perf-advisor_yba_logs_PROVIDER_UUID:
+    include: [/opt/yugabyte/data/logs/perf-advisor.log]
+    start_at: end
+    storage: file_storage/queue
+    multiline: {line_start_pattern: '^PA \d{4}-'}
+    operators:
+    - {type: regex_parser, regex: '(?s)^PA (?P<log_time_full>\S+) \[(?P<log_level>[A-Z]+)\] (?P<correlation_id>\S*) from (?P<logger>\S+) in (?P<thread>.+?) - (?P<message>.*)$', on_error: send_quiet}
+    - {type: time_parser, parse_from: attributes.log_time_full, layout_type: gotime, layout: '2006-01-02T15:04:05.999999999Z07:00', if: attributes.log_time_full != nil}
+    - {type: severity_parser, parse_from: attributes.log_level, if: attributes.log_level != nil}
+    - {type: move, from: attributes.correlation_id, to: 'attributes["correlation-id"]', if: attributes.correlation_id != nil}
+    - {type: move, from: attributes.message, to: body, if: attributes.message != nil}
+    attributes: {datadog.log.source: perf-advisor}
+    resource: {service.name: perf-advisor, host.name: HOST}
+processors:
+  attributes/yba_logs_PROVIDER_UUID:
+    actions:
+    - {key: ddtags, value: 'cloud:aws,region:us-west-2', action: upsert}
+exporters:
+  otlphttp/yba_logs_PROVIDER_UUID:
+    retry_on_failure: {enabled: true, initial_interval: 30s, max_interval: 10m, max_elapsed_time: 60m}
+    sending_queue:
+      enabled: true
+      storage: file_storage/queue
+      sizer: bytes
+      queue_size: 10000000
+      block_on_overflow: true
+      batch: {sizer: items, min_size: 100, max_size: 1000, flush_timeout: 10s}
+    tls: {insecure_skip_verify: true}
+    endpoint: https://logs.example.com
+    compression: gzip
+    timeout: 5s
+    logs_endpoint: https://logs.example.com/v1/logs
+    auth: {authenticator: basicauth/yba_logs_PROVIDER_UUID}
+extensions:
+  file_storage/queue: {directory: /opt/yugabyte/data/otel-collector/storage, create_directory: true}
+  basicauth/yba_logs_PROVIDER_UUID:
+    client_auth: {username: user, password: '${env:PASSWORD_ENV}'}
+service:
+  extensions: [file_storage/queue, basicauth/yba_logs_PROVIDER_UUID]
+  pipelines:
+    logs/yba_logs_PROVIDER_UUID:
+      receivers: [filelog/yugaware_yba_logs_PROVIDER_UUID, filelog/yba-ctl_yba_logs_PROVIDER_UUID, filelog/byoc-api-proxy_yba_logs_PROVIDER_UUID, filelog/perf-advisor_yba_logs_PROVIDER_UUID]
+      processors: [attributes/yba_logs_PROVIDER_UUID]
+      exporters: [otlphttp/yba_logs_PROVIDER_UUID]
+  telemetry:
+    metrics:
+      readers:
+      - pull:
+          exporter:
+            prometheus: {host: 127.0.0.1, port: 8890, without_scope_info: true, without_type_suffix: true, without_units: true}

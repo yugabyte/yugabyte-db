@@ -6557,6 +6557,71 @@ paths:
           sourceType: endpoint
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
+  /yba-telemetry-config:
+    get:
+      operationId: getYbaTelemetryConfig
+      summary: Get the YBA telemetry config
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Get what this YBA exports about
+        itself.'
+      tags:
+      - YBA Instance
+      responses:
+        '200':
+          $ref: '#/components/responses/YbaTelemetryConfigResp'
+        '400':
+          description: Invalid input
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      x-yba-api-audit:
+        noAudit: true
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: SUPER_ADMIN_ACTIONS
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    put:
+      operationId: setYbaTelemetryConfig
+      summary: Set the YBA telemetry config
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Replace what this YBA exports
+        about itself. In an HA pair, each instance exports its own logs.
+
+        '
+      tags:
+      - YBA Instance
+      requestBody:
+        $ref: '#/components/requestBodies/YbaTelemetryConfigReq'
+      responses:
+        '200':
+          $ref: '#/components/responses/YbaTelemetryConfigResp'
+        '400':
+          description: Invalid input
+        '404':
+          description: Not found
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      x-yba-api-audit:
+        auditTargetType: TelemetryProvider
+        auditTargetId: 'null'
+        auditActionType: ConfigureExportTelemetryConfig
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: SUPER_ADMIN_ACTIONS
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
 components:
   securitySchemes:
     apiKeyAuth:
@@ -17309,6 +17374,83 @@ components:
           readOnly: true
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
+    YbaLogSource:
+      title: YbaLogSource
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>YbaLogSource
+
+
+        A log to export: that of YBA, yba-ctl, the BYOC API proxy or Perf Advisor.
+        Part of
+
+        YbaLogsExportSpec.
+
+        '
+      type: string
+      enum:
+      - YBA
+      - YBA_CTL
+      - BYOC_API_PROXY
+      - PERF_ADVISOR
+      x-enum-varnames:
+      - YBA_LOG_SOURCE_YBA
+      - YBA_LOG_SOURCE_YBA_CTL
+      - YBA_LOG_SOURCE_BYOC_API_PROXY
+      - YBA_LOG_SOURCE_PERF_ADVISOR
+      x-yba-api-visibility: preview
+      x-yba-api-since: 2026.2.0.0
+    YbaLogsExportSpec:
+      title: YbaLogsExportSpec
+      type: object
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>YbaLogsExportSpec
+
+
+        Export of the logs of YBA and the services next to it. YBA''s audit log is
+        not included. Part of
+
+        YbaTelemetryConfig.
+
+        '
+      required:
+      - sources
+      - exporters
+      properties:
+        sources:
+          description: The logs to export.
+          type: array
+          items:
+            $ref: '#/components/schemas/YbaLogSource'
+          minItems: 1
+        exporters:
+          description: 'The telemetry providers to export the logs to, of type DATA_DOG,
+            SPLUNK, LOKI or OTLP.
+
+            '
+          type: array
+          items:
+            $ref: '#/components/schemas/UniverseExporterConfig'
+          minItems: 1
+      x-yba-api-visibility: preview
+      x-yba-api-since: 2026.2.0.0
+    YbaTelemetryConfig:
+      title: YbaTelemetryConfig
+      type: object
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>YbaTelemetryConfig
+
+
+        What YBA exports about itself. An omitted property turns its export off. Part
+        of
+
+        YbaTelemetryConfigReq and YbaTelemetryConfigResp.
+
+        '
+      properties:
+        logs_export_config:
+          $ref: '#/components/schemas/YbaLogsExportSpec'
+      x-yba-api-visibility: preview
+      x-yba-api-since: 2026.2.0.0
   responses:
     AeonIntegrationListResp:
       description: List of Aeon integrations
@@ -17652,6 +17794,12 @@ components:
             $ref: '#/components/schemas/UserCreation'
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
+    YbaTelemetryConfigResp:
+      description: YBA telemetry config
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/YbaTelemetryConfig'
   requestBodies:
     AeonIntegrationReq:
       required: true
@@ -18119,6 +18267,12 @@ components:
             $ref: '#/components/schemas/UserCreateSpec'
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
+    YbaTelemetryConfigReq:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/YbaTelemetryConfig'
   parameters:
     IdempotencyKey:
       name: Idempotency-Key
