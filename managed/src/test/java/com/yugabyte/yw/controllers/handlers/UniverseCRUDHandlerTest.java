@@ -14,6 +14,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.CONFLICT;
 
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
@@ -321,6 +322,25 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
         customer, Universe.getOrBadRequest(universe.getUniverseUUID()), taskParams);
 
     verify(mockCommissioner).submit(eq(TaskType.EditUniverse), any());
+  }
+
+  // The deprecated update endpoint calls update() without configure(), which rejects these fields.
+  @Test
+  @Parameters({"true", "false"})
+  public void updateClearsMasterFieldsUnlessDedicated(boolean dedicatedNodes) {
+    Universe universe = ModelFactory.createFromConfig(provider, "master-fields", "r1-az1-3-3");
+    UniverseDefinitionTaskParams taskParams = universe.getUniverseDetails();
+    UserIntent userIntent = taskParams.getPrimaryCluster().userIntent;
+    addInstanceTag(taskParams.getPrimaryCluster());
+    userIntent.dedicatedNodes = dedicatedNodes;
+    userIntent.masterInstanceType = userIntent.instanceType;
+    userIntent.masterDeviceInfo = ApiUtils.getDummyDeviceInfo(1, 100);
+
+    universeCRUDHandler.checkTaskParamsForUpdate(
+        Universe.getOrBadRequest(universe.getUniverseUUID()), customer, taskParams, false);
+
+    assertEquals(dedicatedNodes, userIntent.masterInstanceType != null);
+    assertEquals(dedicatedNodes, userIntent.masterDeviceInfo != null);
   }
 
   /** An edit is rejected as a no-op unless something changes; a tag is the simplest change. */
@@ -1461,6 +1481,29 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
             initSpec(intent, p);
           }
         });
+  }
+
+  // A v1 edit replaces the provider specs as a whole, so it can drop a provider that has nodes.
+  @Test
+  public void updateRejectsRemovingProviderSpecWithNodes() {
+    Provider p2 = ModelFactory.newProvider(customer, Common.CloudType.aws, "aws-2");
+    Universe universe = createMultiSpecUniverse(provider, p2);
+    UniverseDefinitionTaskParams taskParams = editParams(universe);
+    taskParams
+        .getPrimaryCluster()
+        .userIntent
+        .providerSpecifications
+        .removeIf(spec -> spec.getProviderUUID().equals(provider.getUuid()));
+
+    PlatformServiceException ex =
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                universeCRUDHandler.update(
+                    customer, Universe.getOrBadRequest(universe.getUniverseUUID()), taskParams));
+    assertEquals(CONFLICT, ex.getHttpStatus());
+    assertTrue(ex.getMessage(), ex.getMessage().contains("still has nodes in it"));
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
   }
 
   // A K8s cluster has a single provider. An edit that replaces it sends nodes in an AZ of the new

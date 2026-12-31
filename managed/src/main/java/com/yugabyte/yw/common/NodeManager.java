@@ -1799,6 +1799,10 @@ public class NodeManager extends DevopsBase {
           commandArgs.add("--capacity_reservation");
           commandArgs.add(rrvParams.capacityReservation);
         }
+        if (StringUtils.isNotBlank(rrvParams.originalRootVolume)) {
+          commandArgs.add("--original_root_volume");
+          commandArgs.add(rrvParams.originalRootVolume);
+        }
         commandArgs.addAll(getAccessKeySpecificCommand(rrvParams, provider, type));
         if (Common.CloudType.aws == provider.getCloudCode()) {
           if (StringUtils.isNotBlank(rrvParams.rootDeviceName)) {
@@ -2961,7 +2965,9 @@ public class NodeManager extends DevopsBase {
                   telemetryConfig,
                   logLinePrefix,
                   getOtelColMetricsPort(taskParams),
-                  NodeAgent.maybeGetByIp(nodeDetails.cloudInfo.private_ip).orElse(null))
+                  NodeAgent.maybeGetByIp(nodeDetails.cloudInfo.private_ip).orElse(null),
+                  // Only node agent delivers the Aeon ingest key the pipeline reads.
+                  false /* withAeonPipeline */)
               .toAbsolutePath()
               .toString());
       // No credentials here: node-agent gets them over RPC, and this command line is logged.

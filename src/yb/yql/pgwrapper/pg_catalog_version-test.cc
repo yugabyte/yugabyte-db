@@ -613,7 +613,7 @@ class PgCatalogVersionTest : public LibPqTestBase {
     ASSERT_OK(PrepareDBCatalogVersion(&conn_yugabyte));
     RestartClusterWithDBCatalogVersionMode();
     conn_yugabyte = ASSERT_RESULT(Connect());
-    // The bootstrap backend leaves yb_system's init file after every restart; exclude it.
+    // The bootstrap can still run after the restart and leave yb_system's init file; exclude it.
     const auto yb_system_prefix = Format("$0_", ASSERT_RESULT(conn_yugabyte.FetchRow<PGOid>(
         Format("SELECT oid FROM pg_database WHERE datname = '$0'", master::kYbSystemDbName))));
     // Under per-database catalog version mode, there is one shared rel
@@ -1236,6 +1236,99 @@ TEST_P(PgCatalogVersionEnableAuthTest, ChangeUserPassword) {
   expected_versions = ASSERT_RESULT(GetMasterCatalogVersionMap(&conn_yugabyte));
   for (const auto& entry : expected_versions) {
     ASSERT_OK(CheckMatch(entry.second, {3, 1}));
+  }
+}
+
+// Connection manager auth passthrough control backends are long-lived and authenticate against
+// the pg_authid rows in their catalog caches, which only a catalog version increment refreshes.
+// The parameter selects whether the DDL runs through connection manager or directly on postgres.
+class PgCatalogVersionConnMgrAuthPassthroughTest
+    : public PgCatalogVersionTest,
+      public ::testing::WithParamInterface<bool> {
+ protected:
+  static constexpr int kHeartbeatIntervalMs = 3000;
+
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgCatalogVersionTest::UpdateMiniClusterOptions(options);
+    options->enable_ysql_conn_mgr = true;
+    options->extra_tserver_flags.push_back("--ysql_enable_auth=true");
+    options->extra_tserver_flags.push_back("--ysql_conn_mgr_use_auth_backend=false");
+    // The tserver response cache already makes role DDLs increment the catalog version.
+    options->extra_tserver_flags.push_back(
+        "--ysql_enable_read_request_cache_for_connection_auth=false");
+    // See PgCatalogVersionConnManagerTest.
+    options->extra_tserver_flags.push_back("--ysql_conn_mgr_reserve_internal_conns=5");
+    // The 2025.2 defaults, under which ALTER ROLE ... PASSWORD does not increment the catalog
+    // version by itself; it then does only because connection manager auth may be stale. Negative
+    // catcache entries are off there too: they are only supported when every DDL increments the
+    // catalog version.
+    options->extra_tserver_flags.push_back(
+        "--ysql_yb_test_make_all_ddl_statements_incrementing=false");
+    options->extra_tserver_flags.push_back(
+        "--ysql_pg_conf_csv=" + MaxQueryLayerRetriesConf(2) +
+        ",yb_always_increment_catalog_version_on_ddl=false"
+        ",yb_enable_negative_catcache_entries=false");
+    // Object locking and transactional DDL are off there too. With object locking, releasing the
+    // DDL's locks hands the new catalog version to every tserver; without it, the other nodes hear
+    // of it only at their next heartbeat.
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
+    // Widens the window in which another node has not yet heard of the new catalog version, so
+    // that a login right after the DDL lands in it unless the DDL waited it out.
+    options->extra_tserver_flags.push_back(
+        Format("--heartbeat_interval_ms=$0", kHeartbeatIntervalMs));
+  }
+};
+
+INSTANTIATE_TEST_CASE_P(DdlThroughConnMgr, PgCatalogVersionConnMgrAuthPassthroughTest,
+                        ::testing::Bool());
+
+// A password change must reach the control backends of every node before the DDL returns, whether
+// or not it runs through connection manager.
+TEST_P(PgCatalogVersionConnMgrAuthPassthroughTest,
+       YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(ChangeUserPassword)) {
+  const bool ddl_through_conn_mgr = GetParam();
+  constexpr auto* kTestUser = "test_user";
+  constexpr auto* kOldPassword = "123";
+  constexpr auto* kNewPassword = "456";
+  // Logins are sequential, so they mostly reuse one control backend; repeat them so that any
+  // control backend still holding the old pg_authid row gets exercised.
+  constexpr int kNumLogins = 3;
+  auto* const ddl_ts = cluster_->tablet_server(0);
+  auto* const login_ts = cluster_->tablet_server(1);
+  auto connect = [](ExternalTabletServer* ts, uint16_t port, const std::string& user,
+                    const std::string& password) {
+    return PGConnBuilder({
+        .host = ts->bind_host(),
+        .port = port,
+        .dbname = kYugabyteDatabase,
+        .user = user,
+        .password = password,
+      }).Connect();
+  };
+  auto conn_yugabyte = ASSERT_RESULT(connect(
+      ddl_ts, ddl_through_conn_mgr ? ddl_ts->ysql_port() : ddl_ts->pgsql_rpc_port(),
+      "yugabyte", "yugabyte"));
+  const auto initial_version = ASSERT_RESULT(GetCatalogVersion(&conn_yugabyte));
+  ASSERT_OK(conn_yugabyte.ExecuteFormat(
+      "CREATE USER $0 PASSWORD '$1'", kTestUser, kOldPassword));
+  // CREATE USER still does not increment it; only ALTER ROLE ... PASSWORD loses its exemption.
+  ASSERT_EQ(ASSERT_RESULT(GetCatalogVersion(&conn_yugabyte)), initial_version);
+  // Caches the pg_authid row of the test user in the control backends of login_ts.
+  for (int i = 0; i < kNumLogins; ++i) {
+    ASSERT_OK(connect(login_ts, login_ts->ysql_port(), kTestUser, kOldPassword));
+  }
+
+  const auto version_before = ASSERT_RESULT(GetCatalogVersion(&conn_yugabyte));
+  ASSERT_OK(conn_yugabyte.ExecuteFormat(
+      "ALTER USER $0 PASSWORD '$1'", kTestUser, kNewPassword));
+  ASSERT_GT(ASSERT_RESULT(GetCatalogVersion(&conn_yugabyte)), version_before);
+
+  for (int i = 0; i < kNumLogins; ++i) {
+    auto status = ResultToStatus(
+        connect(login_ts, login_ts->ysql_port(), kTestUser, kOldPassword));
+    ASSERT_STR_CONTAINS(status.ToString(), "password authentication failed");
+    ASSERT_OK(connect(login_ts, login_ts->ysql_port(), kTestUser, kNewPassword));
   }
 }
 
@@ -3319,19 +3412,17 @@ TEST_F(PgCatalogVersionTest, TestGrantSetOnParameterHasGlobalImpact) {
 }
 
 TEST_F(PgCatalogVersionTest, InvalMessageDeltaTableLoad) {
-  // Same as TestConnectionManagerRelCacheInitRpcCount: keep the restarted master's bootstrap
-  // re-run out of the RPC count windows below.
+  // A restarted master skips the bootstrap only if it is complete. Otherwise the bootstrap's
+  // RPCs land in the count windows below.
   ASSERT_OK(WaitForListenNotifyBootstrap());
-  const std::vector<std::string> master_flags = { "--ysql_yb_enable_listen_notify=false" };
   for (int i = 0; i < 2; i++) {
     // Disable auto analyze in this test because it introduce flakiness of metrics.
     if (i == 0) {
-      RestartClusterWithInvalMessageEnabled({ "--ysql_enable_auto_analyze=false" }, master_flags);
+      RestartClusterWithInvalMessageEnabled({ "--ysql_enable_auto_analyze=false" });
     } else {
       RestartClusterWithInvalMessageEnabled(
           { "--ysql_yb_enable_invalidate_table_cache_entry=false",
-            "--ysql_enable_auto_analyze=false" },
-          master_flags);
+            "--ysql_enable_auto_analyze=false" });
     }
     auto conn = CHECK_RESULT(Connect());
     ASSERT_OK(conn.ExecuteFormat("create table test_table$0(id int)", i));
@@ -3497,11 +3588,9 @@ TEST_P(PgCatalogVersionConnManagerTest,
 TEST_P(PgCatalogVersionConnManagerTest,
        YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(TestConnectionManagerRelCacheInitRpcCount)) {
   const bool enable_ysql_conn_mgr = GetParam();
-  // Let the first bootstrap finish, then keep the restarted master from re-running it. A wait
-  // cannot tell when a re-run ends, and its master reads would land in the windows below.
+  // As in InvalMessageDeltaTableLoad, wait so the restarted master has no bootstrap left to run.
   ASSERT_OK(WaitForListenNotifyBootstrap());
-  RestartClusterWithInvalMessageEnabled(
-      { "--ysql_use_relcache_file=false" }, { "--ysql_yb_enable_listen_notify=false" });
+  RestartClusterWithInvalMessageEnabled({ "--ysql_use_relcache_file=false" });
   // Create the first logical connection to warm up the tserver cache
   // for later auth backends to use.
   auto conn = ASSERT_RESULT(Connect());
@@ -4110,6 +4199,66 @@ TEST_F(PgCatalogVersionTest, RefreshMaterializedViewConcurrently) {
   ASSERT_STR_CONTAINS(result, "Keyboard");
   ASSERT_STR_CONTAINS(result, "Laptop");
   ASSERT_STR_CONTAINS(result, "Mouse");
+}
+
+class PgCatalogVersionLegacyDdlTest : public PgCatalogVersionTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgCatalogVersionTest::UpdateMiniClusterOptions(options);
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
+  }
+};
+
+// An error between YBIncrementDdlNestingLevel and YBDecrementDdlNestingLevel outside a DDL
+// statement must not leave the backend in DDL state, or its next DDL fails.
+TEST_F(PgCatalogVersionLegacyDdlTest, DdlAfterErrorInCreateEmptyExtension) {
+  auto conn = ASSERT_RESULT(ConnectToDB(kYugabyteDatabase));
+  ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Fetch("SELECT binary_upgrade_create_empty_extension("
+                 "'pgrowlocks', 'no_such_schema', true, '1.2', NULL, NULL, ARRAY[]::text[])"),
+      "schema \"no_such_schema\" does not exist");
+  ASSERT_OK(conn.Execute("RESET yb_binary_restore"));
+
+  const auto version = ASSERT_RESULT(GetCatalogVersion(&conn));
+  ASSERT_OK(conn.Execute("CREATE VIEW v AS SELECT 1 AS a"));
+  ASSERT_EQ(ASSERT_RESULT(GetCatalogVersion(&conn)), version + 1);
+}
+
+// An error while the DDL transaction commits must not leave its mode to the next DDL.
+TEST_F(PgCatalogVersionLegacyDdlTest, DdlAfterCreateEmptyExtensionCommitError) {
+  auto conn = ASSERT_RESULT(ConnectToDB(kYugabyteDatabase));
+  const auto version = ASSERT_RESULT(GetCatalogVersion(&conn));
+  ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
+  ASSERT_OK(conn.Execute("SET yb_test_fail_next_ddl = 1"));
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Fetch("SELECT binary_upgrade_create_empty_extension("
+                 "'pgrowlocks', 'public', true, '1.2', NULL, NULL, ARRAY[]::text[])"),
+      "Failed DDL operation as requested");
+  // Not RESET: a non-DDL utility statement clears the DDL state.
+  ASSERT_OK(conn.Fetch("SELECT set_config('yb_binary_restore', 'false', false)"));
+  ASSERT_OK(conn.Execute("CREATE TEMP TABLE t (k INT)"));
+  ASSERT_EQ(ASSERT_RESULT(GetCatalogVersion(&conn)), version);
+}
+
+// A query layer retry does not abort the transaction, so it must clear the DDL state itself.
+TEST_F(PgCatalogVersionLegacyDdlTest, RetryCreateEmptyExtension) {
+  auto conn = ASSERT_RESULT(ConnectToDB(kYugabyteDatabase));
+  ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
+  // Fail the first attempt with a conflict at the start of the DDL commit (5) or at its RPC (7).
+  for (const auto mode : {5, 7}) {
+    SCOPED_TRACE(Format("yb_test_fail_next_ddl = $0", mode));
+    const auto version = ASSERT_RESULT(GetCatalogVersion(&conn));
+    ASSERT_OK(conn.ExecuteFormat("SET yb_test_fail_next_ddl = $0", mode));
+    ASSERT_OK(conn.FetchFormat(
+        "SELECT binary_upgrade_create_empty_extension("
+        "'ext$0', 'public', true, '1.2', NULL, NULL, ARRAY[]::text[])", mode));
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>(Format(
+        "SELECT count(*) FROM pg_extension WHERE extname = 'ext$0'", mode))), 1);
+    ASSERT_EQ(ASSERT_RESULT(GetCatalogVersion(&conn)), version + 1);
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SHOW yb_test_fail_next_ddl")), "0");
+  }
 }
 
 // GHI 31309: reproduce the race condition where a new connection sees the master catalog

@@ -14,6 +14,7 @@ import static com.yugabyte.yw.common.Util.CONNECTION_POOLING_PREVIEW_VERSION;
 import static com.yugabyte.yw.common.Util.CONNECTION_POOLING_STABLE_VERSION;
 import static com.yugabyte.yw.common.Util.isKubernetesBasedUniverse;
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.CONFLICT;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -704,15 +705,6 @@ public class UniverseCRUDHandler {
       if (userIntent.getBaseDeviceInfo(providerUUID) != null) {
         userIntent.getBaseDeviceInfo(providerUUID).validate();
       }
-      // Check the configured masterInstanceType and masterDeviceInfo fields,
-      // To avoid fallbacks to values from tserver.
-      if ((userIntent.masterDeviceInfo != null || userIntent.masterInstanceType != null)
-          && !userIntent.dedicatedNodes) {
-        throw new PlatformServiceException(
-            BAD_REQUEST,
-            "masterDeviceInfo and masterInstanceType can only be set when dedicated nodes for "
-                + "master and tserver are selected.");
-      }
       if (userIntent.dedicatedNodes
           && userIntent.getBaseDeviceInfo(providerUUID, ServerType.MASTER) != null) {
         userIntent.getBaseDeviceInfo(providerUUID, ServerType.MASTER).validate();
@@ -858,9 +850,14 @@ public class UniverseCRUDHandler {
               customer.getUuid(),
               Util.getSingleProviderUUID(taskParams.getPrimaryCluster()),
               defaultRegionUUID);
-      if (!intent.regionList.contains(defaultRegionUUID)) {
+      if (!CollectionUtils.isEmpty(intent.regionList)) {
+        if (!intent.regionList.contains(defaultRegionUUID)) {
+          throw new PlatformServiceException(
+              BAD_REQUEST, "Default region " + defaultRegion + " not in user region list.");
+        }
+      } else if (!taskParams.getPrimaryCluster().getAllRegionUUIDs().contains(defaultRegionUUID)) {
         throw new PlatformServiceException(
-            BAD_REQUEST, "Default region " + defaultRegion + " not in user region list.");
+            BAD_REQUEST, "Default region " + defaultRegion + " not in the cluster placement.");
       }
 
       if (op == OpType.CREATE || op == OpType.UPDATE) {
@@ -1152,6 +1149,10 @@ public class UniverseCRUDHandler {
     }
     boolean isK8s = false;
     Util.TaskParamsUpdater updater = new Util.TaskParamsUpdater(taskParams);
+    // A sent otel port wins. 0 or the default port means unset, so the provider config fills it.
+    int sentOtelPort = taskParams.communicationPorts.otelCollectorMetricsPort;
+    boolean otelPortSent =
+        sentOtelPort != 0 && sentOtelPort != NodeDetails.DEFAULT_OTEL_COLLECTOR_METRICS_PORT;
 
     for (Cluster c : taskParams.clusters) {
       if (!c.userIntent.isMulticloudSupport()) {
@@ -1229,9 +1230,10 @@ public class UniverseCRUDHandler {
           updater.setOtelCollectorEnabled(
               provider,
               confGetter.getConfForScope(provider, ProviderConfKeys.otelCollectorEnabled));
-          // update otel port
           int otelPort =
-              confGetter.getConfForScope(provider, ProviderConfKeys.otelCollectorMetricsPort);
+              otelPortSent
+                  ? sentOtelPort
+                  : confGetter.getConfForScope(provider, ProviderConfKeys.otelCollectorMetricsPort);
           updater.setOtelPort(provider, otelPort);
         }
       }
@@ -1272,6 +1274,8 @@ public class UniverseCRUDHandler {
             taskParams.getPrimaryCluster().userIntent.azOverrides);
       }
     }
+    // Checked after the provider config sets the other ports, such as the node exporter port.
+    UniverseTaskParams.CommunicationPorts.validatePorts(taskParams.communicationPorts);
 
     if (taskParams.getPrimaryCluster() != null) {
       UniverseDefinitionTaskParams.UserIntent userIntent =
@@ -3077,6 +3081,107 @@ public class UniverseCRUDHandler {
     // TODO compare other node fields here.
   }
 
+  /**
+   * Rejects an edit that drops the provider spec of a provider that still has nodes in the cluster,
+   * even if the same edit moves the placement off it: the edit task that removes those nodes still
+   * reads their provider spec. The provider has to be drained by an earlier edit.
+   *
+   * @param universe the stored universe, not one the edit was applied to
+   */
+  public static void checkNoNodesInRemovedProviders(Universe universe, List<Cluster> newClusters) {
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+    for (Cluster newCluster : newClusters) {
+      Cluster currentCluster = details.getClusterByUuid(newCluster.uuid);
+      if (currentCluster == null || !newCluster.userIntent.isMulticloudSupport()) {
+        continue;
+      }
+      Set<UUID> keptProviders = newCluster.userIntent.getAllProviderUUIDs();
+      details.getNodesInCluster(currentCluster.uuid).stream()
+          .map(n -> n.azUuid)
+          .filter(Objects::nonNull)
+          .distinct()
+          .map(currentCluster::getProviderUUIDByAZ)
+          .filter(providerUUID -> !keptProviders.contains(providerUUID))
+          .findFirst()
+          .ifPresent(
+              providerUUID -> {
+                throw new PlatformServiceException(
+                    CONFLICT,
+                    "Cannot remove the provider spec of provider "
+                        + providerUUID
+                        + ": cluster "
+                        + currentCluster.uuid
+                        + " still has nodes in it. Move the placement off the provider first");
+              });
+    }
+  }
+
+  /**
+   * Checks the provider specs an edit starts to use. A provider that gets its first nodes in the
+   * cluster needs the same settings as on create, root level included, since code outside node
+   * placement reads only the root. A newly added provider without nodes needs a well-formed spec.
+   *
+   * <p>The specs of providers that already run nodes were never checked on edit, so rejecting one
+   * now would block scaling out or replacing a node. For those, only new nodes that can't be
+   * provisioned are rejected, such as the first dedicated masters without a master spec.
+   */
+  private static void validateEditedProviderSpecs(
+      Cluster currentCluster,
+      Collection<NodeDetails> currentNodes,
+      Cluster newCluster,
+      Collection<NodeDetails> newClusterNodes) {
+    UserIntent userIntent = newCluster.userIntent;
+    if (!userIntent.isMulticloudSupport()) {
+      return;
+    }
+    Set<UUID> providersWithNodes =
+        currentNodes.stream()
+            .filter(n -> n.state != NodeState.ToBeAdded && n.azUuid != null)
+            .map(n -> n.azUuid)
+            .distinct()
+            .map(currentCluster::getProviderUUIDByAZ)
+            .collect(Collectors.toSet());
+    List<NodeDetails> newNodes =
+        newClusterNodes.stream()
+            .filter(n -> n.state == NodeState.ToBeAdded && n.azUuid != null)
+            .collect(Collectors.toList());
+    Map<UUID, List<NodeDetails>> firstNodesByProvider =
+        newNodes.stream()
+            .collect(Collectors.groupingBy(n -> newCluster.getProviderUUIDByAZ(n.azUuid)));
+    firstNodesByProvider.keySet().removeAll(providersWithNodes);
+
+    Set<UUID> currentProviders = currentCluster.userIntent.getAllProviderUUIDs();
+    for (UniverseDefinitionTaskParams.ProviderSpecification spec :
+        userIntent.providerSpecifications) {
+      if (spec == null) {
+        throw new PlatformServiceException(BAD_REQUEST, "Found null specification");
+      }
+      boolean getsFirstNodes = firstNodesByProvider.containsKey(spec.getProviderUUID());
+      if (getsFirstNodes || !currentProviders.contains(spec.getProviderUUID())) {
+        spec.validate(userIntent.dedicatedNodes, !getsFirstNodes /* isPartialUpdate */);
+      }
+    }
+    firstNodesByProvider.values().forEach(newCluster::validateProviderDeviceInfo);
+
+    // Kubernetes pods can be sized without an instance type.
+    if (Util.isKubernetesBased(newCluster)) {
+      return;
+    }
+    for (NodeDetails node : newNodes) {
+      Common.CloudType cloudType =
+          userIntent.getProviderType(newCluster.getProviderUUIDByAZ(node.azUuid));
+      if (userIntent.getInstanceTypeForNode(node) == null
+          || (cloudType.isRequiresDeviceInfo()
+              && userIntent.evaluateDeviceInfoForNode(node) == null)) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "Specify instance type and device info for %s nodes in zone %s",
+                node.dedicatedTo == ServerType.MASTER ? "master" : "tserver", node.azUuid));
+      }
+    }
+  }
+
   // This validates the input nodes in a cluster by comparing with the existing nodes in the
   // universe.
   private void checkNodesInClusterForUpdate(
@@ -3246,6 +3351,22 @@ public class UniverseCRUDHandler {
       LOG.error(errMsg);
       throw new PlatformServiceException(BAD_REQUEST, errMsg);
     }
+    checkNoNodesInRemovedProviders(universe, taskParams.clusters);
+    for (Cluster cluster : taskParams.clusters) {
+      validateEditedProviderSpecs(
+          universeDetails.getClusterByUuid(cluster.uuid),
+          universeDetails.getNodesInCluster(cluster.uuid),
+          cluster,
+          taskParams.getNodesInCluster(cluster.uuid));
+      if (!cluster.userIntent.dedicatedNodes) {
+        // The check above already rejected master specs of providers that are new to the cluster or
+        // get their first nodes. The ones it skips are cleared, since stored universes may still
+        // have them. So are the flat fields: configure() rejects them, but not all callers run it.
+        cluster.userIntent.masterInstanceType = null;
+        cluster.userIntent.masterDeviceInfo = null;
+        cluster.userIntent.clearProviderMasterSpecifications();
+      }
+    }
 
     if (!Objects.equals(taskParams.nodePrefix, universe.getUniverseDetails().nodePrefix)) {
       throw new PlatformServiceException(
@@ -3283,12 +3404,13 @@ public class UniverseCRUDHandler {
 
     validateOciInstanceTags(taskParams);
 
-    UniverseTaskParams.CommunicationPorts communicationPorts = taskParams.communicationPorts;
-    if (communicationPorts != null
-        && !Objects.equals(communicationPorts, universe.getUniverseDetails().communicationPorts)
-        && isK8s) {
-      throw new PlatformServiceException(
-          BAD_REQUEST, "Cannot change communication ports for k8s universe");
+    if (areCommunicationPortsChanged(taskParams, universe)) {
+      if (isK8s) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "Cannot change communication ports for k8s universe");
+      }
+      // Only on a change, so a universe that already stores clashing ports can still be edited.
+      UniverseTaskParams.CommunicationPorts.validatePorts(taskParams.communicationPorts);
     }
     boolean rfChangeEnabled = confGetter.getGlobalConf(GlobalConfKeys.enableRFChange);
 

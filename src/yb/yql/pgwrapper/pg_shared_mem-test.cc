@@ -26,6 +26,7 @@
 #include "yb/tserver/tserver_shared_mem.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/logging_test_util.h"
 #include "yb/util/metrics.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/test_thread_holder.h"
@@ -641,6 +642,53 @@ TEST_F_EX(PgSharedMemTest, SessionShutdownBlocksScheduler, PgSharedMemSchedulerB
   ASSERT_OK(WaitFor([client_service, num_sessions] {
     return client_service->TEST_SessionsCount() <= num_sessions - 2;
   }, MonoDelta::FromMilliseconds(kReadDelayMs / 4), "Bystander session cleaned up"));
+}
+
+class PgSharedMemLocalReadsTest : public PgSharedMemTest {
+ protected:
+  // Makes all tablet leaders local to the PG session.
+  size_t NumTabletServers() override {
+    return 1;
+  }
+
+  int GetReadWriteTimeout() const override {
+    return 60000 * kTimeMultiplier;
+  }
+};
+
+// A read that runs on the session thread should not block other requests of the same session. The
+// cursor keeps such a read in progress, because pggate prefetches the next page.
+TEST_F_EX(PgSharedMemTest, LocalReadDoesNotBlockSession, PgSharedMemLocalReadsTest) {
+  const auto kReadDelay = 5s * kTimeMultiplier;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (key INT, PRIMARY KEY (key ASC))"));
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT generate_series(1, 5)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE other (key INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("SET yb_fetch_row_limit = 1"));
+
+  // The INSERT makes the transaction distributed, TEST_transactional_read_delay_ms requires it.
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.Execute("INSERT INTO other VALUES (1)"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT key FROM other WHERE key = 1")), 1);
+  ASSERT_OK(conn.Execute("DECLARE c CURSOR FOR SELECT key FROM t ORDER BY key"));
+  StringWaiterLogSink delayed_reads("TEST: Delaying transactional read");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_transactional_read_delay_ms) =
+      narrow_cast<int32_t>(ToMilliseconds(kReadDelay));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("FETCH c")), 1);
+  const auto start = CoarseMonoClock::now();
+  // The first delayed read is the FETCH itself, the second one is the prefetch of the next page.
+  ASSERT_OK(WaitFor(
+      [&delayed_reads] { return delayed_reads.GetEventCount() >= 2; }, 30s * kTimeMultiplier,
+      "Prefetch started"));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_transactional_read_delay_ms) = 0;
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT key FROM other WHERE key = 1")), 1);
+  ASSERT_LT(CoarseMonoClock::now() - start, kReadDelay / 2);
+
+  // The prefetch was in progress all this time.
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("FETCH c")), 2);
+  ASSERT_GE(CoarseMonoClock::now() - start, kReadDelay * 3 / 4);
+  ASSERT_OK(conn.CommitTransaction());
 }
 
 } // namespace yb::pgwrapper

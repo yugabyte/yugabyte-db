@@ -390,7 +390,7 @@ class Block : public std::enable_shared_from_this<Block> {
     ops_.push_back(operation);
   }
 
-  void Launch(SessionPool* session_pool, bool allow_local_calls_in_curr_thread = true) {
+  void Launch(SessionPool* session_pool, rpc::LocalCallThreadMode local_call_thread_mode) {
     session_pool_ = session_pool;
     session_ = session_pool->Take();
     bool has_ok = false;
@@ -407,8 +407,9 @@ class Block : public std::enable_shared_from_this<Block> {
     if (has_ok) {
       if (applied_operations) {
         // Allow local calls in this thread only if no one is waiting behind us.
-        session_->set_allow_local_calls_in_curr_thread(
-            allow_local_calls_in_curr_thread && this->next_ == nullptr);
+        session_->set_local_call_thread_mode(
+            this->next_ == nullptr ? local_call_thread_mode
+                                   : rpc::LocalCallThreadMode::kThreadPool);
         session_->FlushAsync(std::move(callback));
       }
     } else {
@@ -496,15 +497,15 @@ class Block : public std::enable_shared_from_this<Block> {
   }
 
   void Processed() {
-    auto allow_local_calls_in_curr_thread = false;
+    auto local_call_thread_mode = rpc::LocalCallThreadMode::kThreadPool;
     if (session_) {
-      allow_local_calls_in_curr_thread = session_->allow_local_calls_in_curr_thread();
+      local_call_thread_mode = session_->local_call_thread_mode();
       AtomicFlagSleepMs(&FLAGS_TEST_redis_delay_session_release_ms);
       session_pool_->Release(session_);
       session_.reset();
     }
     if (next_) {
-      next_->Launch(session_pool_, allow_local_calls_in_curr_thread);
+      next_->Launch(session_pool_, local_call_thread_mode);
     }
     context_.reset();
   }
@@ -521,9 +522,9 @@ class Block : public std::enable_shared_from_this<Block> {
     }
     num_retries_++;
 
-    auto allow_local_calls_in_curr_thread = false;
+    auto local_call_thread_mode = rpc::LocalCallThreadMode::kThreadPool;
     if (session_) {
-      allow_local_calls_in_curr_thread = session_->allow_local_calls_in_curr_thread();
+      local_call_thread_mode = session_->local_call_thread_mode();
       session_pool_->Release(session_);
       session_.reset();
     }
@@ -539,7 +540,7 @@ class Block : public std::enable_shared_from_this<Block> {
     for (auto* op : ops_) {
       op->ResetTable(context_->table());
     }
-    Launch(session_pool_, allow_local_calls_in_curr_thread);
+    Launch(session_pool_, local_call_thread_mode);
     VLOG(3) << " Retrying with table : " << table->id() << " old table was " << old_table->id();
     return true;
   }
@@ -589,15 +590,15 @@ class TabletOperations {
     FATAL_INVALID_ENUM_VALUE(OperationType, type);
   }
 
-  void Done(SessionPool* session_pool, bool allow_local_calls_in_curr_thread) {
+  void Done(SessionPool* session_pool, rpc::LocalCallThreadMode local_call_thread_mode) {
     if (flush_head_) {
-      flush_head_->Launch(session_pool, allow_local_calls_in_curr_thread);
+      flush_head_->Launch(session_pool, local_call_thread_mode);
     } else {
       if (read_data_.block) {
-        read_data_.block->Launch(session_pool, allow_local_calls_in_curr_thread);
+        read_data_.block->Launch(session_pool, local_call_thread_mode);
       }
       if (write_data_.block) {
-        write_data_.block->Launch(session_pool, allow_local_calls_in_curr_thread);
+        write_data_.block->Launch(session_pool, local_call_thread_mode);
       }
     }
   }
@@ -1004,7 +1005,10 @@ class BatchContextImpl : public BatchContext {
 
     size_t idx = 0;
     for (auto& tablet : tablets_) {
-      tablet.second.Done(&impl_data_->session_pool_, ++idx == tablets_.size());
+      tablet.second.Done(
+          &impl_data_->session_pool_,
+          ++idx == tablets_.size() ? rpc::LocalCallThreadMode::kCurrentThread
+                                   : rpc::LocalCallThreadMode::kThreadPool);
     }
     tablets_.clear();
   }

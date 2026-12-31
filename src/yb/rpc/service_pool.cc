@@ -44,9 +44,11 @@
 #include <boost/asio/strand.hpp>
 
 #include "yb/gutil/atomicops.h"
+#include "yb/gutil/casts.h"
 #include "yb/gutil/ref_counted.h"
 
 #include "yb/rpc/inbound_call.h"
+#include "yb/rpc/local_call.h"
 #include "yb/rpc/scheduler.h"
 #include "yb/rpc/service_if.h"
 
@@ -186,6 +188,9 @@ class ServicePoolImpl final : public InboundCallHandler {
       return;
     }
 
+    const auto can_defer =
+        call->IsLocalCall() && down_cast<const LocalYBInboundCall&>(*call).can_defer();
+
     TRACE_TO(call->trace(), "Inserting onto call queue");
     SET_WAIT_STATUS_TO(call->wait_state(), OnCpu_Passive);
 
@@ -201,7 +206,9 @@ class ServicePoolImpl final : public InboundCallHandler {
       ScheduleCheckTimeout(call_deadline);
     }
 
-    thread_pool->Enqueue(task);
+    if (!can_defer || !DeferredLocalCall::TryDefer(task)) {
+      thread_pool->Enqueue(task);
+    }
   }
 
   const Counter* RpcsTimedOutInQueueMetricForTests() const {

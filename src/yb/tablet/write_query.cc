@@ -490,6 +490,8 @@ void WriteQuery::ExecuteDone(const Status& status) {
 
   docdb_locks_ = std::move(prepare_result_.lock_batch);
   scoped_read_operation_.Reset();
+  // The transaction participant, which the tablet owns, is used after the request is unregistered.
+  auto tablet = tablet_.lock();
   // Reset request_scope_ using RAII here to prevent it from blocking transaction cleanup.
   auto request_scope = std::move(request_scope_);
   switch (execute_mode_) {
@@ -1090,7 +1092,7 @@ Status WriteQuery::PickReadTimeIfNecessary() {
   auto safe_time = VERIFY_RESULT(tablet->SafeTime(RequireLease::kTrue));
   if (!read_time_) {
     read_time_ = ReadHybridTime::FromHybridTimeRange(
-        {safe_time, tablet->clock()->NowRange().second});
+        {safe_time, tablet->clock()->NowRange().max});
     read_time_.local_limit = safe_time;
     metrics_->Increment(tablet::TabletCounters::kPickReadTimeOnDocDB);
     return Status::OK();
