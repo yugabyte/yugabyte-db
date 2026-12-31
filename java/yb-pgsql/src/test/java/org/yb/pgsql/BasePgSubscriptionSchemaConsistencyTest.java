@@ -23,6 +23,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Pattern;
 import org.junit.Before;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -382,7 +383,9 @@ public abstract class BasePgSubscriptionSchemaConsistencyTest
     List<String> plan = withSettings(subConn, indexForced(), efSearch,
                                      p.hint + "EXPLAIN (COSTS OFF) " + p.sql, true);
     String planText = String.join("\n", plan);
-    if (!planText.contains(p.plan) || planText.contains("Seq Scan")) {
+    // A whole-name match: gin_j must not match gin_jp.
+    boolean usesIndex = Pattern.compile(Pattern.quote(p.plan) + "\\b").matcher(planText).find();
+    if (!usesIndex || planText.contains("Seq Scan")) {
       return "the forced plan of [" + p.sql + "] does not use " + p.plan + ":\n" + planText;
     }
     List<String> idxRows = withSettings(subConn, indexForced(), efSearch, p.hint + p.sql,
