@@ -270,9 +270,9 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
   }
 
   /**
-   * On YB, a node's origin progress can be left over from a dropped origin that
-   * had the same ID.  A new worker must not start from it: here it is ahead of
-   * the publisher, so the worker would never receive the new row.
+   * On YB, a node's origin progress in memory can be left over from a dropped
+   * origin that had the same ID.  A new worker must not start from it: here it
+   * is ahead of the publisher, so the worker would never receive the new row.
    */
   @Test
   public void testWorkerIgnoresOldOriginProgress() throws Exception {
@@ -287,6 +287,13 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
     TestUtils.waitFor(() -> !workerAlive(subConn, SUB_NAME), TIMEOUT_MS, POLL_INTERVAL_MS);
     exec(subConn, "SELECT pg_replication_origin_advance('pg_' || oid, '70000000/0') "
                   + "FROM pg_subscription WHERE subname = '" + SUB_NAME + "'");
+    // The advance also saved the progress.  A dropped origin has no saved progress.
+    try (Connection conn = getConnectionBuilder().withDatabase("yb_system").connect()) {
+      exec(conn, "DELETE FROM pg_yb_replication_origin_progress");
+    }
+    assertEquals("the progress in memory", "70000000/00000000",
+                 scalar(subConn, "SELECT pg_replication_origin_progress('pg_' || oid, false) "
+                                 + "FROM pg_subscription WHERE subname = '" + SUB_NAME + "'"));
     execOnPublisher("INSERT INTO t VALUES (2, 'b')");
     exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " ENABLE");
     waitForRowCount("t", 2);
