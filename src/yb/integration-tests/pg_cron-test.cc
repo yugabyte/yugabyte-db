@@ -1113,7 +1113,6 @@ class PgCronCatalogVersionTest : public MiniClusterTestWithClient<ExternalMiniCl
       });
     }
     opts.extra_master_flags.push_back("--enable_pg_cron=true");
-    opts.extra_master_flags.push_back("--ysql_yb_enable_listen_notify=false");
     opts.extra_tserver_flags.push_back("--enable_pg_cron=true");
     opts.extra_tserver_flags.push_back(Format("--ysql_cron_database_name=$0", kCronDbName));
     opts.extra_tserver_flags.push_back("--pg_cron_leadership_refresh_sec=1");
