@@ -66,7 +66,8 @@ public class TestPgSubscriptionDdlCasesTransactions extends BasePgSubscriptionDd
             "SET search_path = c").cleanup("DROP SCHEMA c2 CASCADE"),
         onT("quoted schema in search_path").run(
             "CREATE SCHEMA \"My Schema\"", "SET search_path = \"My Schema\", c",
-            "CREATE TABLE \"My Table\" (\"Id\" INT PRIMARY KEY, \"naïve ☃\" TEXT DEFAULT 'ü')",
+            "CREATE TABLE \"My Table\" (\"Id\" INT PRIMARY KEY, "
+                + "\"na\u00efve \u2603\" TEXT DEFAULT '\u00fc')",
             "INSERT INTO \"My Table\" VALUES (1)", "ALTER TABLE t ADD COLUMN \"Up\" INT",
             "SET search_path = c").cleanup("DROP SCHEMA \"My Schema\" CASCADE"),
         onT("comments and a long statement").run(
