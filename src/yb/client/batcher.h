@@ -31,13 +31,21 @@
 //
 #pragma once
 
-#include <unordered_map>
+#include <atomic>
+#include <optional>
+#include <map>
+#include <memory>
 #include <set>
+#include <string>
+#include <unordered_map>
 #include <vector>
+
+#include <boost/container/small_vector.hpp>
 
 #include "yb/ash/ash_fwd.h"
 
 #include "yb/client/async_rpc.h"
+#include "yb/client/client_utils.h"
 #include "yb/client/error_collector.h"
 #include "yb/client/request_id_allocator.h"
 #include "yb/client/transaction.h"
@@ -51,6 +59,7 @@
 
 #include "yb/util/async_util.h"
 #include "yb/util/status_fwd.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/threadpool.h"
 
 #include "yb/server/clock.h"
@@ -121,6 +130,8 @@ class TxnBatcherIf {
 
   virtual ~TxnBatcherIf() = default;
 };
+
+YB_STRONGLY_TYPED_BOOL(LastGroup);
 
 // Batcher state changes sequentially in the order listed below, with the exception that kAborted
 // could be reached from any state.
@@ -248,11 +259,14 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
 
   const InFlightOpsGroupsWithMetadata& in_flight_ops() const { return ops_info_; }
 
-  void set_allow_local_calls_in_curr_thread(bool flag) { allow_local_calls_in_curr_thread_ = flag; }
-
-  bool allow_local_calls_in_curr_thread() const { return allow_local_calls_in_curr_thread_; }
+  void set_local_call_thread_mode(rpc::LocalCallThreadMode value) {
+    local_call_thread_mode_ = value;
+  }
 
   const std::string& proxy_uuid() const;
+
+  void SetYsqlLeaseEpoch(uint64_t ysql_lease_epoch) { ysql_lease_epoch_ = ysql_lease_epoch; }
+  uint64_t ysql_lease_epoch() const { return ysql_lease_epoch_; }
 
   MicrosTime rpcs_start_time_micros() const { return rpcs_start_time_micros_; }
 
@@ -329,9 +343,12 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
 
   void FlushFinished();
   void AllLookupsDone();
+
+  // Replaces ops whose rows span several table partitions with their single-partition parts.
+  Status SplitOpsByPartitions();
   Result<std::shared_ptr<AsyncRpc>> CreateRpc(
       const BatcherPtr& self, RemoteTablet* tablet, const InFlightOpsGroup& group,
-      bool allow_local_calls_in_curr_thread, bool need_consistent_read);
+      LastGroup last_group, bool need_consistent_read);
 
   // Calls/Schedules flush_callback_ and resets it to free resources.
   void RunCallback();
@@ -403,8 +420,8 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
   std::atomic<size_t> outstanding_lookups_{0};
   std::atomic<size_t> outstanding_rpcs_{0};
 
-  // If true, we might allow the local calls to be run in the same IPC thread.
-  bool allow_local_calls_in_curr_thread_ = true;
+  // See YBSession::set_local_call_thread_mode.
+  rpc::LocalCallThreadMode local_call_thread_mode_ = rpc::LocalCallThreadMode::kCurrentThread;
 
   std::shared_ptr<yb::client::internal::AsyncRpcMetrics> async_rpc_metrics_;
 
@@ -430,6 +447,9 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
 
   const int64_t leader_term_;
 
+  // YSQL lease epoch of the PG client session this batcher sends for, 0 if none.
+  uint64_t ysql_lease_epoch_ = 0;
+
   ThreadSafeArenaPtr arena_;
 
   std::shared_ptr<void> buffers_holder_;
@@ -441,6 +461,9 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
   std::optional<TransactionMetadata> background_transaction_meta_ = std::nullopt;
 
   std::optional<TransactionMetadata> object_locking_txn_meta_;
+
+  bool is_interested_in_single_rpc_used_read_time_{false};
+  std::optional<TabletReadTime> used_read_time_;
 
   DISALLOW_COPY_AND_ASSIGN(Batcher);
 };

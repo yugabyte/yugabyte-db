@@ -15,7 +15,9 @@
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_peer.h"
+#include "yb/tablet/transaction_coordinator.h"
 #include "yb/tserver/ysql_advisory_lock_table.h"
+#include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
@@ -31,8 +33,21 @@ DECLARE_uint64(pg_client_heartbeat_interval_ms);
 DECLARE_string(ysql_pg_conf_csv);
 DECLARE_uint64(refresh_waiter_timeout_ms);
 DECLARE_int32(pg_client_extra_timeout_ms);
+DECLARE_bool(TEST_simulate_failing_pg_session_txn_heartbeats);
 
 namespace yb::pgwrapper {
+
+namespace {
+
+// The backend FATALs when its session level txn was aborted. The client sees either the FATAL or
+// just the connection getting closed.
+bool IsSessionTerminatedError(const Status& status) {
+  const auto message = status.ToString();
+  return message.find("session level transaction") != std::string::npos ||
+         message.find("server closed the connection unexpectedly") != std::string::npos;
+}
+
+} // namespace
 
 const std::string session_level_locks[] = {
   "select pg_advisory_lock(1)",
@@ -96,6 +111,10 @@ class PgAdvisoryLockTest : public PgAdvisoryLockTestBase {
         GetExpiredSessionCleanupMs();
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_pg_conf_csv) = MaxQueryLayerRetriesConf(5);
     PgAdvisoryLockTestBase::SetUp();
+    // pg_locks also lists object locks, and can report a DDL's global locks as not granted until
+    // the DDL transaction ends. Keep the LISTEN/NOTIFY bootstrap DDL out of these tests' exact
+    // pg_locks counts.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
   }
 
   virtual uint32_t GetNumAdvisoryLockTablets() {
@@ -104,8 +123,8 @@ class PgAdvisoryLockTest : public PgAdvisoryLockTestBase {
 
   // Session expiration / heartbeat interval to configure. Tests that exercise expired-session
   // cleanup use the short default; tests that do not should return a larger value so that a
-  // transient reactor stall under load cannot expire a live session (which would DFATAL from the
-  // next heartbeat in debug builds).
+  // transient reactor stall under load cannot expire a live session (whose next statement would
+  // then fail with an unknown session error).
   virtual int GetExpiredSessionCleanupMs() {
     return kExpiredSessionCleanupMs;
   }
@@ -186,6 +205,75 @@ TEST_F(PgAdvisoryLockTest, SessionAdvisoryLockAndUnlock) {
   ASSERT_FALSE(ASSERT_RESULT(conn.FetchRow<bool>("select pg_advisory_unlock(10)")));
 }
 
+// Aborting the session level txn in the background releases the session's advisory locks, so the
+// session must not be allowed to continue.
+TEST_F(PgAdvisoryLockTest, SessionTerminatedOnSessionTxnAbort) {
+  auto conn1 = ASSERT_RESULT(Connect());
+  auto conn2 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn1.Execute("CREATE TABLE foo (k INT PRIMARY KEY)"));
+  ASSERT_OK(conn1.Fetch("select pg_advisory_lock(10)"));
+
+  ASSERT_OK(conn2.Execute("SET yb_locks_min_txn_age='0ms'"));
+  std::string session_txn_id;
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    auto rows = VERIFY_RESULT(conn2.FetchRows<std::string>(
+        "SELECT ybdetails->>'transactionid' FROM pg_locks WHERE locktype = 'advisory'"));
+    if (rows.empty()) {
+      return false;
+    }
+    session_txn_id = rows.front();
+    return true;
+  }, 10s * kTimeMultiplier, "Wait for the session advisory lock to show up in pg_locks"));
+  ASSERT_TRUE(ASSERT_RESULT(conn2.FetchRow<bool>(
+      Format("SELECT yb_cancel_transaction('$0')", session_txn_id))));
+
+  // The session's requests start failing once the session txn's heartbeat learns about the abort.
+  // Use a statement that reaches the tserver.
+  Status status;
+  int k = 0;
+  ASSERT_OK(WaitFor([&] {
+    status = conn1.ExecuteFormat("INSERT INTO foo VALUES ($0)", ++k);
+    return !status.ok();
+  }, 10s * kTimeMultiplier, "Wait for the session to be terminated"));
+  ASSERT_TRUE(IsSessionTerminatedError(status)) << status;
+  ASSERT_NOK(conn1.Execute("SELECT 1"));
+
+  ASSERT_TRUE(ASSERT_RESULT(conn2.FetchRow<bool>("select pg_try_advisory_lock(10)")));
+}
+
+// Heartbeat errors other than the txn being expired are retried, e.g. while the status tablet is
+// unreachable, during which the coordinator expires the txn and releases its advisory locks. The
+// session must be terminated before that.
+TEST_F(PgAdvisoryLockTest, SessionTerminatedOnSessionTxnHeartbeatFailures) {
+  auto conn1 = ASSERT_RESULT(Connect());
+  auto conn2 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn1.Execute("CREATE TABLE foo (k INT PRIMARY KEY)"));
+  // The backend symbolizes a FATAL's backtrace before reporting the error. In TSAN that can use up
+  // the heartbeat period between the session's termination and the txn timeout.
+  ASSERT_OK(conn1.Execute("SET yb_log_min_backtraces = 'panic'"));
+  ASSERT_OK(conn1.Fetch("select pg_advisory_lock(10)"));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_failing_pg_session_txn_heartbeats) = true;
+  // The last successful heartbeat was sent before this.
+  const auto start = CoarseMonoClock::now();
+  const auto txn_timeout = tablet::GetTransactionTimeout();
+  Status status;
+  int k = 0;
+  ASSERT_OK(WaitFor([&] {
+    status = conn1.ExecuteFormat("INSERT INTO foo VALUES ($0)", ++k);
+    return !status.ok();
+  }, 2 * txn_timeout, "Wait for the session to be terminated", 50ms /* initial_delay */,
+  1 /* delay_multiplier */));
+  ASSERT_LT(CoarseMonoClock::now() - start, txn_timeout);
+  ASSERT_TRUE(IsSessionTerminatedError(status)) << status;
+
+  // Let conn2's session level txn heartbeat. conn1's locks are released by its session cleanup.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_failing_pg_session_txn_heartbeats) = false;
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    return conn2.FetchRow<bool>("select pg_try_advisory_lock(10)");
+  }, 10s * kTimeMultiplier, "Wait for conn1's advisory lock to be released"));
+}
+
 TEST_F(PgAdvisoryLockTest, CleanupSessionAdvisoryLock) {
   {
     auto conn = ASSERT_RESULT(Connect());
@@ -264,18 +352,41 @@ TEST_F(PgAdvisoryLockTest, SessionLockDeadlockWithRowLocks) {
   ASSERT_OK(conn1.Execute("INSERT INTO foo SELECT generate_series(0, 11), 0"));
 
   ASSERT_OK(conn1.Fetch("select pg_advisory_lock(10)"));
+  // The deadlock detector aborts the regular transaction with the latest start time in the cycle,
+  // so begin conn1's transaction before conn2's to make conn2 the victim.
+  ASSERT_OK(conn1.StartTransaction(IsolationLevel::READ_COMMITTED));
+  ASSERT_OK(conn1.Execute("UPDATE foo SET v=v+1 WHERE k=2"));
 
   auto conn2 = ASSERT_RESULT(Connect());
   ASSERT_OK(conn2.StartTransaction(IsolationLevel::READ_COMMITTED));
   ASSERT_OK(conn2.Execute("UPDATE foo SET v=v+1 WHERE k=1"));
+  const auto conn2_txn_id =
+      ASSERT_RESULT(conn2.FetchRow<std::string>("SELECT yb_get_current_transaction()::text"));
+
+  // The coordinator learns a transaction's start time from its heartbeats and treats it as oldest
+  // until then. pg_locks lists a transaction only once its coordinator knows the start time.
+  // Wait before conn2 blocks, so a timeout cannot leave conn2's request waiting forever.
+  auto conn3 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn3.Execute("SET yb_locks_min_txn_age='0ms'"));
+  Status last_error;
+  const auto wait_status = WaitFor([&]() -> Result<bool> {
+    auto count = conn3.FetchRow<int64_t>(Format(
+        "SELECT COUNT(*) FROM pg_locks WHERE ybdetails->>'transactionid' = '$0'", conn2_txn_id));
+    if (!count.ok()) {
+      // Keep polling past a transient pg_locks error, but report it if the wait times out.
+      last_error = count.status();
+      return false;
+    }
+    return *count > 0;
+  }, 10s * kTimeMultiplier, "conn2's transaction start time known to its coordinator");
+  ASSERT_TRUE(wait_status.ok()) << wait_status << ", last pg_locks error: " << last_error;
 
   auto status_future = std::async(std::launch::async, [&]() -> Status {
     RETURN_NOT_OK(conn2.Fetch("select pg_advisory_lock(10)"));
     return Status::OK();
   });
-  // Introduce a deadlock with session lock and row lock. Eventually conn1 will go through
-  // because of retries. conn2 cannot be retried since it is not the first statement.
-  ASSERT_OK(conn1.StartTransaction(IsolationLevel::READ_COMMITTED));
+  // Introduce a deadlock with session lock and row lock. conn1's UPDATE is not the first statement
+  // of its transaction, so it cannot be retried. Neither can conn2's advisory lock request.
   ASSERT_OK(conn1.Execute("UPDATE foo SET v=v+1 where k=1"));
   ASSERT_TRUE(status_future.wait_for(2s * kTimeMultiplier) == std::future_status::ready);
   ASSERT_NOK(status_future.get());

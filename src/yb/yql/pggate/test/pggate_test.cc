@@ -17,7 +17,6 @@
 
 #include <memory>
 #include <string>
-#include <unordered_set>
 
 #include "yb/util/flags.h"
 
@@ -100,6 +99,10 @@ bool HasProcessableAbortInterruptNoOp() {
 
 bool IsInParallelModeNoOp() {
   return false;
+}
+
+uint32_t GetInnermostSavepointSubTransactionIdNoOp() {
+  return 0;
 }
 
 } // namespace
@@ -186,9 +189,9 @@ Status PggateTest::Init(
 
   YbcPgCallbacks callbacks;
 
-  auto* session_stats =
+  session_stats_ =
       static_cast<YbcPgExecStatsState*>(PggateTestAlloc(sizeof(YbcPgExecStatsState)));
-  memset(session_stats, 0, sizeof(YbcPgExecStatsState));
+  memset(session_stats_, 0, sizeof(YbcPgExecStatsState));
   callbacks.GetCurrentYbMemctx = &GetCurrentTestYbMemctx;
   callbacks.GetDebugQueryString = &GetDebugQueryStringStub;
   callbacks.PgstatReportWaitStart = &PgstatReportWaitStartNoOp;
@@ -198,6 +201,7 @@ Status PggateTest::Init(
   callbacks.HasProcessableAbortInterrupt =
       &HasProcessableAbortInterruptNoOp;
   callbacks.IsInParallelMode = &IsInParallelModeNoOp;
+  callbacks.GetInnermostSavepointSubTransactionId = &GetInnermostSavepointSubTransactionIdNoOp;
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_pggate_tserver_shared_memory_uuid) =
       cluster_->tablet_server(0)->instance_id().permanent_uuid();
@@ -209,7 +213,7 @@ Status PggateTest::Init(
     .parallel_leader_session_id = nullptr,
     .shared_data = &shared_data_placeholder};
   CHECK_YBC_STATUS(YBCInitPgGate(
-      YBCTestGetTypeTable(), &callbacks, &init_info, &ash_config, session_stats,
+      YBCTestGetTypeTable(), &callbacks, &init_info, &ash_config, session_stats_,
       false /* is_binary_upgrade */));
   if (should_create_db) {
     CreateDB();

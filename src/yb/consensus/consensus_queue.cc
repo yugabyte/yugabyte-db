@@ -45,6 +45,7 @@
 #include "yb/common/tablespace_parser.h"
 #include "yb/consensus/consensus.messages.h"
 #include "yb/consensus/consensus_context.h"
+#include "yb/consensus/log.h"
 #include "yb/consensus/log_util.h"
 #include "yb/consensus/opid_util.h"
 #include "yb/consensus/quorum_util.h"
@@ -70,6 +71,7 @@
 #include "yb/util/shared_lock.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/status_log.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/tostring.h"
 #include "yb/util/url-coding.h"
 
@@ -80,6 +82,7 @@ DECLARE_uint64(rpc_max_message_size);
 
 DECLARE_uint64(consensus_max_batch_size_bytes);
 DECLARE_bool(enable_quiescent_tablets);
+DECLARE_bool(enable_wal_sync_on_consensus_update);
 DECLARE_int32(raft_heartbeat_interval_ms);
 DECLARE_double(leader_failure_max_missed_heartbeat_periods);
 
@@ -152,6 +155,11 @@ DEFINE_test_flag(bool, stop_committed_op_id_updation, false,
 DEFINE_RUNTIME_uint32(cdcsdk_wal_reads_deadline_buffer_secs, 5,
     "This flag determines the buffer time from the deadline at which we must stop reading the WAL "
     "messages and start processing the records we have read till now.");
+
+DEFINE_RUNTIME_uint32(cdcsdk_commit_index_poll_interval_ms, 1,
+    "How long CDC WAL reads sleep between checks of the committed op id while waiting for "
+    "replicated ops to commit. Checking without a sleep takes the consensus queue lock nonstop, "
+    "starving the commit path, which needs that lock to renew the leader lease.");
 
 DEFINE_test_flag(bool, cdc_hit_deadline_on_wal_read, false,
     "When set, we will return from ReadReplicatedMessagesForConsistentCDC() without reading any "
@@ -226,6 +234,7 @@ PeerMessageQueue::PeerMessageQueue(const scoped_refptr<MetricEntity>& metric_ent
       local_peer_uuid_(local_peer_pb_.has_permanent_uuid() ? local_peer_pb_.permanent_uuid()
                                                            : string()),
       tablet_id_(tablet_id),
+      log_(log),
       log_cache_(metric_entity, log, server_tracker, local_peer_pb.permanent_uuid(), tablet_id),
       operations_mem_tracker_(
           MemTracker::FindOrCreateTracker("OperationsFromDisk", parent_tracker)),
@@ -271,6 +280,9 @@ void PeerMessageQueue::SetLeaderMode(const OpId& committed_op_id,
       << queue_state_.active_config->ShortDebugString();
   queue_state_.majority_size_ = MajoritySize(CountVoters(*queue_state_.active_config));
   queue_state_.mode = Mode::LEADER;
+  // As a follower only the local peer is tracked, so all_applied_op_id holds the local applied op
+  // id. Reset it until every remote peer has reported its applied op id.
+  queue_state_.all_applied_op_id = OpId::Min();
 
   LOG_WITH_PREFIX_UNLOCKED(INFO) << "Queue going to LEADER mode. State: "
       << queue_state_.ToString();
@@ -326,6 +338,7 @@ PeerMessageQueue::TrackedPeer* PeerMessageQueue::SetupNewTrackedPeerUnlocked(
   // We don't know how far back this peer is, so set the all replicated watermark to
   // MinimumOpId. We'll advance it when we know how far along the peer is.
   queue_state_.all_replicated_op_id = OpId::Min();
+  queue_state_.all_applied_op_id = OpId::Min();
   return tracked_peer_raw_ptr;
 }
 
@@ -480,6 +493,31 @@ uint64_t GetNumMessagesToSendWithBackoff(int64_t last_num_messages_sent) {
   return std::max<int64_t>((last_num_messages_sent >> 1) - 1, 0);
 }
 
+namespace {
+
+// The last operation the peer has after accepting the request. The committed op id sent in the
+// request is capped by it.
+OpId LastOpIdAfterRequest(const LWConsensusRequestPB& request, const OpId& preceding_id) {
+  return request.ops().empty() ? preceding_id : OpId::FromPB(request.ops().rbegin()->id());
+}
+
+// CDC WAL reads return this close to the deadline, leaving time for the CDC producer and the
+// virtual WAL to process the records read.
+bool IsNearCDCWalReadDeadline(CoarseTimePoint deadline) {
+  return deadline - CoarseMonoClock::Now() <= FLAGS_cdcsdk_wal_reads_deadline_buffer_secs * 1s;
+}
+
+// Returns false once committed_index reaches target_index; otherwise sleeps before the next check.
+bool WaitForCDCCommit(int64_t committed_index, int64_t target_index) {
+  if (committed_index >= target_index) {
+    return false;
+  }
+  SleepFor(FLAGS_cdcsdk_commit_index_poll_interval_ms * 1ms);
+  return true;
+}
+
+} // namespace
+
 Status PeerMessageQueue::RequestForPeer(const string& uuid,
                                         LWConsensusRequestPB* request,
                                         LWReplicateMsgsHolder* msgs_holder,
@@ -501,6 +539,12 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
   // Should be before now_ht, i.e. not greater than propagated_hybrid_time.
   if (context_) {
     propagated_safe_time = VERIFY_RESULT(context_->PreparePeerRequest());
+  }
+
+  // Followers do the same on each request they get. Without it the last ops of an idle leader stay
+  // unsynced until the next append.
+  if (FLAGS_enable_wal_sync_on_consensus_update) {
+    log_->MaybeSyncInBackground();
   }
 
   int64 current_term;
@@ -579,10 +623,14 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
     } else {
       queue_state_.committed_op_id.ToPB(request->mutable_committed_op_id());
     }
+    // Nothing is sent to a peer that needs remote bootstrap.
+    if (!peer->needs_remote_bootstrap) {
+      peer->last_sent_committed_idx = request->committed_op_id().index();
+    }
 
     request->set_caller_term(queue_state_.current_term);
     if (FLAGS_enable_quiescent_tablets) {
-      queue_state_.all_replicated_op_id.ToPB(request->mutable_all_replicated_op_id());
+      CalcAllDurableOpIdOnLeaderUnlocked().ToPB(request->mutable_all_durable_op_id());
     }
     unreachable_time =
         MonoTime::Now().GetDeltaSince(peer->last_successful_communication_time);
@@ -671,6 +719,9 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
         return STATUS(NotFound, "Peer not tracked.");
       }
 
+      // The committed op id is capped below, see max_allowed_committed_op_id.
+      peer->last_sent_committed_idx = std::min(
+          peer->last_sent_committed_idx, LastOpIdAfterRequest(*request, preceding_id).index);
       peer->last_num_messages_sent = result->messages.size();
       if (batch_reaches_majority_replicated &&
           queue_state_.majority_replicated_op_id.is_valid_not_empty()) {
@@ -714,8 +765,7 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
   // We don't have to change committed_op_id when it is less than max_allowed_committed_op_id,
   // because it will have actual committed_op_id value and this operation is known to the
   // follower.
-  const auto max_allowed_committed_op_id = !request->ops().empty()
-      ? OpId::FromPB(request->ops().rbegin()->id()) : preceding_id;
+  const auto max_allowed_committed_op_id = LastOpIdAfterRequest(*request, preceding_id);
   if (max_allowed_committed_op_id.index < request->committed_op_id().index()) {
     max_allowed_committed_op_id.ToPB(request->mutable_committed_op_id());
   }
@@ -837,8 +887,15 @@ Result<ReadOpsResult> PeerMessageQueue::ReadFromLogCache(
 }
 
 std::pair<int64_t, int64_t> PeerMessageQueue::GetCommittedAndMajorityReplicatedIndex() {
-  LockGuard lock(queue_lock_);
-  return {queue_state_.committed_op_id.index, queue_state_.majority_replicated_op_id.index};
+  std::pair<int64_t, int64_t> result;
+  {
+    LockGuard lock(queue_lock_);
+    result = {queue_state_.committed_op_id.index, queue_state_.majority_replicated_op_id.index};
+  }
+  TEST_SYNC_POINT_CALLBACK(
+      "PeerMessageQueue::GetCommittedAndMajorityReplicatedIndex",
+      const_cast<TabletId*>(&tablet_id_));
+  return result;
 }
 
 Result<int64_t> PeerMessageQueue::GetStartOpIdIndex(int64_t start_index) {
@@ -948,39 +1005,41 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesForConsistentCDC(
     int64_t* repl_index) {
   auto res = ReadOpsResult();
   res.have_more_messages = HaveMoreMessages(false);
-  int64_t committed_op_id_index;
-  int64_t last_replicated_op_id_index;
-  bool pending_messages = false;
+  // An op is applied, moving the safe time past it, before committed_op_id covers it, and it is
+  // majority replicated before it is applied. The caller computed its safe time before this call,
+  // so once committed_op_id reaches this index, every op that safe time covers is readable. Read
+  // it once, so that new writes cannot extend the wait.
+  const auto majority_replicated_op_id_index = GetCommittedAndMajorityReplicatedIndex().second;
+  int64_t committed_op_id_index = -1;
   uint64_t last_read_hybrid_time = 0;
 
   do {
-    // Return if we reach close to the deadline, providing time for cdc producer and virtual WAL
-    // to process the records.
-    if (deadline - CoarseMonoClock::Now() <= FLAGS_cdcsdk_wal_reads_deadline_buffer_secs * 1s ||
+    if (IsNearCDCWalReadDeadline(deadline) ||
         PREDICT_FALSE(FLAGS_TEST_cdc_hit_deadline_on_wal_read)) {
       res.have_more_messages = HaveMoreMessages(true);
       return res;
     }
 
-    std::tie(committed_op_id_index, last_replicated_op_id_index) =
-        GetCommittedAndMajorityReplicatedIndex();
-
-    // Determine if there are pending operations in RAFT but not yet LogCache.
-    pending_messages = committed_op_id_index != last_replicated_op_id_index;
-
+    // Ops after majority_replicated_op_id_index commit after the caller's safe time, so this call
+    // cannot ship them. Reading them would chase new commits, which under heavy writes can last
+    // until the deadline.
+    committed_op_id_index = std::min(
+        GetCommittedAndMajorityReplicatedIndex().first, majority_replicated_op_id_index);
     if (repl_index) {
       *repl_index = committed_op_id_index;
     }
+  } while (WaitForCDCCommit(committed_op_id_index, majority_replicated_op_id_index));
 
-    if (last_op_id.index >= committed_op_id_index && !fetch_single_entry) {
-      if (pending_messages) {
-        // Wait for committed_op_id to match majority_replicated_op_id.
-        res.have_more_messages = HaveMoreMessages(pending_messages);
-        continue;
-      } else {
-        // Nothing to read.
-        return res;
-      }
+  if (last_op_id.index >= committed_op_id_index && !fetch_single_entry) {
+    // Nothing to read.
+    return res;
+  }
+
+  do {
+    if (IsNearCDCWalReadDeadline(deadline) ||
+        PREDICT_FALSE(FLAGS_TEST_cdc_hit_deadline_on_wal_read)) {
+      res.have_more_messages = HaveMoreMessages(true);
+      return res;
     }
 
     // TODO(#28779): Switch this to obeying the memory limit.
@@ -1004,9 +1063,7 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesForConsistentCDC(
       // prevent unncessary looping.
       last_op_id = result.preceding_op;
     }
-
-  } while ((last_op_id.index < committed_op_id_index || pending_messages) &&
-           last_read_hybrid_time <= stream_safe_time);
+  } while (last_op_id.index < committed_op_id_index && last_read_hybrid_time <= stream_safe_time);
 
   return res;
 }
@@ -1027,7 +1084,7 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesInSegmentForCDC(
     // We wait till committed_op_id_index becomes >= last index of the segment that contains the
     // from_op_id. If we reach deadline, then return have_more_messages as true to wait for wal
     // update.
-    if (deadline - CoarseMonoClock::Now() <= FLAGS_cdcsdk_wal_reads_deadline_buffer_secs * 1s) {
+    if (IsNearCDCWalReadDeadline(deadline)) {
       LOG(INFO) << "Deadline reached on tablet: " << tablet_id_
                 << " while waiting for committed_op_id_index: " << committed_op_id_index
                 << " to become >= segment's last index: " << segment_last_index
@@ -1089,7 +1146,7 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesInSegmentForCDC(
       segment_last_index =
           VERIFY_RESULT(log_cache_.GetMaxReplicateIndexFromSegmentFooter(current_segment_num));
     }
-  } while (segment_last_index > committed_op_id_index);
+  } while (WaitForCDCCommit(committed_op_id_index, segment_last_index));
 
   auto consistent_stream_safe_time =
       VERIFY_RESULT(log_cache_.GetMinStartTimeRunningTxnsFromSegmentFooter(current_segment_num));
@@ -1646,6 +1703,9 @@ bool PeerMessageQueue::ResponseFromPeer(const std::string& peer_uuid,
       // log, which is guaranteed by the Raft protocol to be a valid op.
 
       bool peer_has_prefix_of_log = IsOpInLog(OpId::FromPB(status.last_received()));
+      // The peer's durable op is in its log, so in ours too when the peer has a prefix of our log.
+      peer->last_durable = peer_has_prefix_of_log && status.has_last_durable()
+          ? OpId::FromPB(status.last_durable()) : OpId::Min();
       if (peer_has_prefix_of_log) {
         // If the latest thing in their log is in our log, we are in sync.
         peer->last_received = OpId::FromPB(status.last_received());
@@ -1717,10 +1777,13 @@ bool PeerMessageQueue::ResponseFromPeer(const std::string& peer_uuid,
           << "Response: " << response.ShortDebugString();
     }
 
-    // If our log has the next request for the peer or if the peer's committed index is lower than
-    // our own, set 'more_pending' to true.
+    // If our log has the next request for the peer, or the peer's committed index is lower than our
+    // own and the peer was not sent it yet, set 'more_pending' to true. A peer that was sent it,
+    // but stopped applying because of a write stall or ConsensusContext::PostponeApply, gets it
+    // again in heartbeats, instead of in a tight loop of requests.
     result = log_cache_.HasOpBeenWritten(peer->next_index) ||
-        (peer->last_known_committed_idx < queue_state_.committed_op_id.index);
+        (peer->last_known_committed_idx < queue_state_.committed_op_id.index &&
+         peer->last_sent_committed_idx < queue_state_.committed_op_id.index);
 
     mode_copy = queue_state_.mode;
     if (mode_copy == Mode::LEADER) {
@@ -1780,14 +1843,34 @@ OpId PeerMessageQueue::TEST_GetAllReplicatedIndex() const {
   return queue_state_.all_replicated_op_id;
 }
 
-OpId PeerMessageQueue::GetAllReplicatedOpId() const {
-  LockGuard lock(queue_lock_);
-  return queue_state_.mode == Mode::LEADER ? queue_state_.all_replicated_op_id : OpId::Min();
+OpId PeerMessageQueue::GetAllDurableOpId() const {
+  {
+    LockGuard lock(queue_lock_);
+    if (queue_state_.mode == Mode::LEADER) {
+      return CalcAllDurableOpIdOnLeaderUnlocked();
+    }
+  }
+  return all_durable_op_id_from_leader_.load(std::memory_order_acquire);
+}
+
+void PeerMessageQueue::SetAllDurableOpIdFromLeader(const OpId& op_id) {
+  all_durable_op_id_from_leader_.store(op_id, std::memory_order_release);
+}
+
+OpId PeerMessageQueue::CalcAllDurableOpIdOnLeaderUnlocked() const {
+  // All these ops are in our log, where ordering by op id matches ordering by index.
+  auto result = log_->GetLatestDurableOpId();
+  for (const auto& [uuid, peer] : peers_map_) {
+    if (peer != local_peer_) {
+      result = std::min(result, peer->last_durable);
+    }
+  }
+  return result;
 }
 
 OpId PeerMessageQueue::GetAllAppliedOpId() const {
   LockGuard lock(queue_lock_);
-  return queue_state_.all_applied_op_id;
+  return queue_state_.mode == Mode::LEADER ? queue_state_.all_applied_op_id : OpId::Min();
 }
 
 OpId PeerMessageQueue::TEST_GetCommittedIndex() const {

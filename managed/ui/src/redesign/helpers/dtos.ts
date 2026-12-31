@@ -32,8 +32,8 @@ export interface HostInfo {
 
 export interface SuggestedKubernetesConfig {
   config: {
-    KUBECONFIG_PULL_SECRET_NAME: string;
-    KUBECONFIG_PULL_SECRET_CONTENT: any;
+    KUBECONFIG_PULL_SECRET_NAME?: string;
+    KUBECONFIG_PULL_SECRET_CONTENT?: string;
     KUBECONFIG_IMAGE_REGISTRY: string;
     KUBECONFIG_PROVIDER: string;
   };
@@ -153,12 +153,16 @@ export interface UserIntent {
   tserverGFlags: FlagsObject | FlagsArray;
   instanceTags: FlagsObject | FlagsArray;
   imageBundleUUID: string;
+  // May hold a single entry for a single-provider universe; count distinct providers to detect
+  // a multi-provider universe.
+  providerSpecifications?: { providerUUID: string; imageBundleUUID?: string | null }[] | null;
   auditLogConfig?: AuditLogConfig;
   queryLogConfig?: QueryLogConfig;
   metricsExportConfig?: {
     scrapeIntervalSeconds: number;
     scrapeTimeoutSeconds: number;
     collectionLevel: string;
+    showHelp?: boolean;
     universeMetricsExporterConfig?: {
       exporterUuid: string;
       additionalTags: Record<string, string>;
@@ -247,6 +251,7 @@ export interface NodeDetails {
   nodeName: string | null;
   nodeUuid: string | null;
   placementUuid: string;
+  azUuid?: string;
   state: NodeState;
   cloudInfo?: CloudInfo;
 }

@@ -358,6 +358,17 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
           "Use spot instances instead of On-Demand during universe creation",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> removeStaleLaunchKeyOnVmImageUpgrade =
+      new ConfKeyInfo<>(
+          "yb.provider.vm_image_upgrade_remove_stale_launch_key",
+          ScopeType.PROVIDER,
+          "Remove stale launch key on VM image upgrade",
+          "After a VM image upgrade on AWS or Azure, remove the node's launch key from"
+              + " authorized_keys when it is no longer the universe's access key. The new root"
+              + " volume otherwise brings it back after an access key rotation.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+
   public static final ConfKeyInfo<String> remoteTmpDirectory =
       new ConfKeyInfo<>(
           "yb.filepaths.remoteTmpDirectory",
@@ -664,6 +675,18 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
           "Use universe certificates in new node agent installation instead of the default"
               + " certificates. Existing node agents will not be affected until they are"
               + " reinstalled during tasks like OS Image Upgrade, Reprovisioning node etc",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> storeInstanceTypeDiskLimits =
+      new ConfKeyInfo<>(
+          "yb.provider.store_instance_type_disk_limits",
+          ScopeType.PROVIDER,
+          "Store Disk Limits of Instance Types",
+          "Store the baseline disk IOPS and throughput of each instance type. They are looked up"
+              + " when instance types are refreshed, and again on universe creation for types that"
+              + " have none. On AWS and Azure this makes extra cloud API calls, which can slow down"
+              + " refresh. On AWS a refresh fails if the lookup fails, turn this off to skip it. On"
+              + " universe creation they run in the background. GCP makes no API calls.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
 }

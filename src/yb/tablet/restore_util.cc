@@ -16,7 +16,6 @@
 #include "yb/docdb/doc_read_context.h"
 
 #include "yb/dockv/packed_value.h"
-#include "yb/dockv/value_packing_v2.h"
 
 #include "yb/rpc/lightweight_message.h"
 
@@ -34,17 +33,13 @@ void AddKeyValue(Slice key, Slice value, docdb::DocWriteBatch* write_batch) {
   pair.value.assign(value.cdata(), value.size());
 }
 
-void AddEntry(
-    Slice key, dockv::PackedValueV1 value, DataType data_type, docdb::DocWriteBatch* write_batch) {
-  AddKeyValue(key, *value, write_batch);
-}
-
-void AddEntry(
-    Slice key, dockv::PackedValueV2 value, DataType data_type, docdb::DocWriteBatch* write_batch) {
-  auto ql_value = CHECK_RESULT(UnpackQLValue(value, data_type));
+template <class PackedValue>
+Status AddEntry(
+    Slice key, PackedValue value, DataType data_type, docdb::DocWriteBatch* write_batch) {
   ValueBuffer buffer;
-  dockv::AppendEncodedValue(ql_value, &buffer);
-  AddKeyValue(key, buffer.AsSlice(), write_batch);
+  AddKeyValue(
+      key, VERIFY_RESULT(dockv::PackedToColumnValue(value, data_type, buffer)), write_batch);
+  return Status::OK();
 }
 
 int64_t GetValue(const dockv::PrimitiveValue& value, int64_t* type) {
@@ -238,20 +233,12 @@ Status RestorePatch::ProcessExistingOnlyEntry(
               static_cast<dockv::ValueEntryType>(packed_value.consume_byte()));
           const dockv::SchemaPacking& packing = VERIFY_RESULT(
               table_info_->doc_read_context->schema_packing_storage.GetPacking(&packed_value));
-          switch (packed_row_version) {
-            case dockv::PackedRowVersion::kV1:
-              last_packed_row_restoring_state_.decoder.emplace(
-                  std::in_place_type_t<dockv::PackedRowDecoderV1>(), packing, packed_value.data());
-              break;
-            case dockv::PackedRowVersion::kV2:
-              last_packed_row_restoring_state_.decoder.emplace(
-                  std::in_place_type_t<dockv::PackedRowDecoderV2>(), packing, packed_value.data());
-              break;
-          }
+          last_packed_row_restoring_state_.decoder = dockv::MakePackedRowDecoder(
+              packed_row_version, packing, packed_value.data());
         }
         auto column_id = VERIFY_RESULT(ColumnId::FullyDecode(subkey));
         // Insert this column's packed row value.
-        return std::visit([this, column_id, existing_key](auto& decoder) {
+        return std::visit([this, column_id, existing_key](auto& decoder) -> Status {
           auto index = decoder.packing().GetIndex(column_id);
           if (index == dockv::SchemaPacking::kSkippedColumnIdx) {
             return Status::OK();
@@ -259,9 +246,9 @@ Status RestorePatch::ProcessExistingOnlyEntry(
           auto value = decoder.FetchValue(index);
           VLOG_WITH_FUNC(1) << "Inserting key: " << existing_key.ToDebugHexString()
                             << ", value: " << value->ToDebugHexString();
-          AddEntry(
+          RETURN_NOT_OK(AddEntry(
               existing_key, value, decoder.packing().column_packing_data(index).data_type,
-              doc_batch_);
+              doc_batch_));
           IncrementTicker(RestoreTicker::kInserts);
           return Status::OK();
         }, *last_packed_row_restoring_state_.decoder);

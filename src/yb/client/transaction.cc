@@ -23,6 +23,7 @@
 
 #include "yb/client/batcher.h"
 #include "yb/client/client.h"
+#include "yb/client/client_error.h"
 #include "yb/client/in_flight_op.h"
 #include "yb/client/meta_cache.h"
 #include "yb/client/transaction_cleanup.h"
@@ -82,6 +83,8 @@ DEFINE_UNKNOWN_uint64(transaction_heartbeat_usec, 500000 * yb::kTimeMultiplier,
 DEFINE_UNKNOWN_bool(transaction_disable_heartbeat_in_tests, false,
     "Disable heartbeat during test.");
 DECLARE_uint64(max_clock_skew_usec);
+DECLARE_bool(enable_write_pipelining_infra);
+DECLARE_bool(ysql_enable_write_pipelining);
 
 DEFINE_RUNTIME_bool(auto_promote_nonlocal_transactions_to_global, true,
                     "Automatically promote transactions touching data outside of region to "
@@ -121,6 +124,10 @@ DEFINE_test_flag(bool, simulate_failing_heartbeats_to_old_status_tablet, false,
                  "the early abort of the old status tablet after promotion, and fail sub-txn "
                  "rollback heartbeats to it with TimedOut without sending an rpc.");
 
+DEFINE_test_flag(bool, simulate_failing_pg_session_txn_heartbeats, false,
+                 "Fail the PENDING heartbeats of session level transactions with TimedOut after "
+                 "transaction_heartbeat_usec, without sending an rpc.");
+
 DEFINE_test_flag(int32, delay_rollback_heartbeat_response_ms, 0,
                  "Inject delay before delivering a sub-txn rollback heartbeat response, keeping "
                  "the rpc registered for that long.");
@@ -145,6 +152,7 @@ YB_STRONGLY_TYPED_BOOL(SetReady);
 YB_STRONGLY_TYPED_BOOL(TransactionPromoting);
 YB_DEFINE_ENUM(TransactionState, (kRunning)(kAborted)(kCommitted)(kReleased)(kSealed)(kPromoting));
 YB_DEFINE_ENUM(OldTransactionState, (kRunning)(kAborting)(kAborted)(kNone));
+YB_DEFINE_ENUM(AsyncWritesDecision, (kUndecided)(kNo)(kYes));
 
 struct LogPrefixTag {
   explicit LogPrefixTag(const std::string* name_ = nullptr, uint64_t value_ = 0)
@@ -207,6 +215,11 @@ Result<ChildTransactionData> ChildTransactionData::FromPB(const LWChildTransacti
 bool CanAbortTransaction(
     const Status& status, const TransactionMetadata& txn_metadata,
     const std::optional<SubTransactionMetadataPB>& subtransaction_pb) {
+  // An unknown pipelined write outcome aborts even inside a subtransaction, since rolling it back
+  // does not undo a write the old leader may still apply.
+  if (ClientError(status) == ClientErrorCode::kPipelinedWriteOutcomeUnknown) {
+    return true;
+  }
   // We don't abort the transaction in the following scenarios:
   // 1. When we face a kSkipLocking error, so as to make further progress.
   // 2. When we are inside a sub transaction, so as to only abort the subtxn, not the entire txn.
@@ -449,6 +462,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       }
       other->metadata_.pg_txn_start_us = metadata_.pg_txn_start_us;
       other->SetOriginationInfo(origination_info_);
+      other->SetYsqlLeaseEpoch(ysql_lease_epoch_);
       state_.store(TransactionState::kAborted, std::memory_order_release);
     }
     DoAbort(TransactionRpcDeadline(), transaction);
@@ -547,7 +561,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
 
     CommitCallback commit_callback;
     if (!status.ok() &&
-        tserver::TabletServerError(status) == tserver::TabletServerErrorPB::ASYNC_WRITE_LOST) {
+        (ClientError(status) == ClientErrorCode::kPipelinedWriteOutcomeUnknown ||
+         tserver::TabletServerError(status) == tserver::TabletServerErrorPB::ASYNC_WRITE_LOST)) {
       write_pipelining_abort_ = true;
     }
     {
@@ -1444,6 +1459,20 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     }
   }
 
+  bool UseAsyncWrites() const {
+    auto decision = use_async_writes_.load();
+    if (decision != AsyncWritesDecision::kUndecided) {
+      return decision == AsyncWritesDecision::kYes;
+    }
+    decision = FLAGS_enable_write_pipelining_infra && FLAGS_ysql_enable_write_pipelining
+        ? AsyncWritesDecision::kYes : AsyncWritesDecision::kNo;
+    auto expected = AsyncWritesDecision::kUndecided;
+    if (!use_async_writes_.compare_exchange_strong(expected, decision)) {
+      decision = expected;
+    }
+    return decision == AsyncWritesDecision::kYes;
+  }
+
   Result<OpIds> GetAsyncWriteOpIdsForReadCheck(const TabletId& tablet_id) const
       EXCLUDES(async_write_query_mutex_) {
     OpIds result;
@@ -1527,9 +1556,21 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     return origination_info_;
   }
 
+  void SetYsqlLeaseEpoch(uint64_t ysql_lease_epoch) EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    ysql_lease_epoch_ = ysql_lease_epoch;
+  }
+
   void RemoteAbortCallback(std::function<void(void)> callback) {
     std::lock_guard lock(mutex_);
     remote_abort_callback_ = std::move(callback);
+  }
+
+  Result<CoarseTimePoint> LastSuccessfulHeartbeatSendTime() const {
+    if (state_.load(std::memory_order_acquire) == TransactionState::kAborted) {
+      return STATUS(Aborted, "Transaction aborted");
+    }
+    return last_successful_heartbeat_send_time_.load(std::memory_order_acquire);
   }
 
   void PromotionCallback(std::function<void(TabletId)> callback) {
@@ -1720,6 +1761,11 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     }
     if (origination_info_.IsSet()) {
       origination_info_.ToPB(state.mutable_origination_info());
+    }
+    if (ysql_lease_epoch_ && !seal_only) {
+      auto& stamp = *state.mutable_ysql_lease_stamp();
+      stamp.set_host_uuid(manager_->client()->proxy_uuid());
+      stamp.set_lease_epoch(ysql_lease_epoch_);
     }
     for (const auto& tablet : tablets_) {
       // If tablet does not have metadata it should not participate in commit.
@@ -2268,14 +2314,27 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       return;
     }
 
+    const auto send_time = CoarseMonoClock::now();
     MonoDelta timeout;
     if (status != TransactionStatus::CREATED && status != TransactionStatus::PROMOTED) {
       if (FLAGS_transaction_disable_heartbeat_in_tests) {
         HeartbeatDone(Status::OK(), /* request= */ {}, /* response= */ {}, status, transaction,
-                      send_to_new_tablet);
+                      send_to_new_tablet, send_time);
         return;
       }
       timeout = std::chrono::microseconds(FLAGS_transaction_heartbeat_usec);
+      if (PREDICT_FALSE(FLAGS_TEST_simulate_failing_pg_session_txn_heartbeats) &&
+          pg_session_req_version_ && status == TransactionStatus::PENDING) {
+        manager_->client()->messenger()->scheduler().Schedule(
+            [this, status, transaction, send_to_new_tablet, send_time](const Status&) {
+              HeartbeatDone(
+                  STATUS(TimedOut, "Simulated session level transaction heartbeat failure"),
+                  /* request= */ {}, /* response= */ {}, status, transaction, send_to_new_tablet,
+                  send_time);
+            },
+            std::chrono::microseconds(FLAGS_transaction_heartbeat_usec));
+        return;
+      }
     } else {
       timeout = TransactionRpcTimeout();
     }
@@ -2305,7 +2364,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       rpc = PrepareHeartbeatRPC(
           CoarseMonoClock::now() + timeout, status_tablet, status, origination_info_,
           std::bind(
-              &Impl::HeartbeatDone, this, _1, _2, _3, status, transaction, send_to_new_tablet),
+              &Impl::HeartbeatDone, this, _1, _2, _3, status, transaction, send_to_new_tablet,
+              send_time),
           std::nullopt, tablets_, background_transaction);
     }
 
@@ -2361,7 +2421,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
                      const tserver::UpdateTransactionResponsePB& response,
                      TransactionStatus transaction_status,
                      const YBTransactionPtr& transaction,
-                     SendHeartbeatToNewTablet send_to_new_tablet) {
+                     SendHeartbeatToNewTablet send_to_new_tablet,
+                     CoarseTimePoint send_time) {
     ADOPT_WAIT_STATE(wait_state_);
     SCOPED_WAIT_STATUS(OnCpu_Active);
     UpdateClock(response, manager_);
@@ -2406,6 +2467,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     }
 
     if (status.ok()) {
+      last_successful_heartbeat_send_time_.store(send_time, std::memory_order_release);
       std::weak_ptr<YBTransaction> weak_transaction(transaction);
       switch (transaction_status) {
         case TransactionStatus::PROMOTED:
@@ -2666,7 +2728,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         manager_->client(),
         &request,
         [this, transaction = std::move(transaction), id, tablet_id, participant_tablet,
-         request_template](const Status& status, auto&&...) mutable {
+         request_template](const Status& status, const auto& req, const auto& resp) mutable {
+          UpdateClock(resp, manager_);
           UpdateTransactionPromotingDone(
               std::move(transaction), id, tablet_id, participant_tablet, status);
         });
@@ -2861,6 +2924,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
   internal::RemoteTabletPtr status_tablet_ GUARDED_BY(mutex_);
   internal::RemoteTabletPtr old_status_tablet_ GUARDED_BY(mutex_);
   std::atomic<TransactionState> state_{TransactionState::kRunning};
+  std::atomic<CoarseTimePoint> last_successful_heartbeat_send_time_{CoarseTimePoint::max()};
   std::atomic<bool> last_old_heartbeat_failed_{false};
 
   // Transaction is successfully initialized and ready to process intents.
@@ -2944,9 +3008,14 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
   int64_t completed_write_ops_ GUARDED_BY(mutex_) = 0;
   mutable std::atomic<bool> write_pipelining_abort_{false};
 
+  mutable std::atomic<AsyncWritesDecision> use_async_writes_{AsyncWritesDecision::kUndecided};
+
   uint32_t origin_id_ GUARDED_BY(mutex_) = 0;
 
   OriginationInfo origination_info_ GUARDED_BY(mutex_);
+  // YSQL lease epoch of the PG client session that owns this transaction, 0 if none.  Stamped on
+  // the commit (see YsqlLeaseStampPB).
+  uint64_t ysql_lease_epoch_ GUARDED_BY(mutex_) = 0;
 
   std::function<void(void)> remote_abort_callback_ GUARDED_BY(mutex_);
   std::function<void(TabletId)> promotion_callback_ GUARDED_BY(mutex_);
@@ -3164,6 +3233,10 @@ OriginationInfo YBTransaction::GetOriginationInfo() const {
   return impl_->GetOriginationInfo();
 }
 
+void YBTransaction::SetYsqlLeaseEpoch(uint64_t ysql_lease_epoch) {
+  impl_->SetYsqlLeaseEpoch(ysql_lease_epoch);
+}
+
 void YBTransaction::IncreaseMutationCounts(
     SubTransactionId subtxn_id, const TableId& table_id, uint64_t mutation_count) {
   return impl_->IncreaseMutationCounts(subtxn_id, table_id, mutation_count);
@@ -3202,6 +3275,10 @@ void YBTransaction::RecordAsyncWriteCompletion(
   return impl_->RecordAsyncWriteCompletion(tablet_id, op_id, status);
 }
 
+bool YBTransaction::UseAsyncWrites() const {
+  return impl_->UseAsyncWrites();
+}
+
 Result<OpIds> YBTransaction::GetAsyncWriteOpIdsForReadCheck(const TabletId& tablet_id) const {
   return impl_->GetAsyncWriteOpIdsForReadCheck(tablet_id);
 }
@@ -3214,6 +3291,10 @@ void YBTransaction::SetOriginId(uint32_t origin_id) { impl_->SetOriginId(origin_
 
 void YBTransaction::RemoteAbortCallback(std::function<void(void)> callback) {
   impl_->RemoteAbortCallback(std::move(callback));
+}
+
+Result<CoarseTimePoint> YBTransaction::LastSuccessfulHeartbeatSendTime() const {
+  return impl_->LastSuccessfulHeartbeatSendTime();
 }
 
 void YBTransaction::PromotionCallback(std::function<void(TabletId)> callback) {

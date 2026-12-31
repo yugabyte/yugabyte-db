@@ -348,6 +348,65 @@ TEST_F(PgGlobalViewsTest, TestLimitIsNotPushedDown) {
   ASSERT_EQ(res, (decltype(res){Format(kInsertQuery, "$1"), 3}));
 }
 
+TEST_F(PgGlobalViewsTest, TestPushedDownNowDuringExecution) {
+  // Must outlast the setup and the first EXECUTE below, so it scales with slow builds.
+  constexpr int kNowThresholdDelaySeconds = 5 * kTimeMultiplier;
+  constexpr auto kExecutePreparedQuery = "EXECUTE now_execution_query";
+  constexpr auto kPushedDownNowFilter =
+      "WHERE ((updated_at < $1::timestamp with time zone))";
+
+  ASSERT_OK(conn_->ExecuteFormat(R"(
+      DO $$$$ BEGIN
+          EXECUTE format(
+              'CREATE VIEW now_execution_test AS
+                  SELECT yb_get_local_tserver_uuid() AS server_uuid,
+                         to_timestamp(%s) AS updated_at',
+              EXTRACT(EPOCH FROM NOW() + interval '$0 seconds'));
+      END $$$$)",
+      kNowThresholdDelaySeconds));
+  ASSERT_OK(conn_->Execute(R"(
+      CREATE FOREIGN TABLE "gv$now_execution_test" (
+          server_uuid UUID,
+          updated_at TIMESTAMPTZ
+      )
+      SERVER gv_server
+      OPTIONS (schema_name 'public', table_name 'now_execution_test'))"));
+
+  // Remote global-view reads run as the non-superuser yb_global_views_user role
+  // (a member of pg_read_all_stats), so the view must grant it read access.
+  ASSERT_OK(conn_->Execute(
+      "GRANT SELECT ON now_execution_test TO pg_read_all_stats"));
+
+  ASSERT_OK(conn_->Execute("SET plan_cache_mode TO force_generic_plan"));
+  ASSERT_OK(conn_->Execute(R"(
+      PREPARE now_execution_query AS
+      SELECT COUNT(*) FROM "gv$now_execution_test"
+      WHERE updated_at < NOW())"));
+
+  TestThreadHolder log_waiter_threads;
+  // NOW() should be pushed down as an execution-time param, not as a stale
+  // constified value in the cached generic plan.
+  VerifyQueryPushdowns(&log_waiter_threads, kPushedDownNowFilter);
+
+  const auto count_before_threshold =
+      ASSERT_RESULT(conn_->FetchRow<int64_t>(kExecutePreparedQuery));
+  ASSERT_EQ(count_before_threshold, 0);
+
+  // Wait with a separate query, so the prepared statement still runs exactly twice.
+  ASSERT_OK(WaitFor([this]() -> Result<bool> {
+    return conn_->FetchRow<bool>("SELECT NOW() > updated_at FROM now_execution_test");
+  }, 60s * kTimeMultiplier, "NOW() to pass the view's updated_at"));
+
+  const auto count_after_threshold =
+      ASSERT_RESULT(conn_->FetchRow<int64_t>(kExecutePreparedQuery));
+  ASSERT_EQ(count_after_threshold, GetNumTabletServers());
+
+  const auto plan_counts = ASSERT_RESULT((conn_->FetchRow<int64_t, int64_t>(R"(
+      SELECT generic_plans, custom_plans FROM pg_prepared_statements
+      WHERE name = 'now_execution_query')")));
+  ASSERT_EQ(plan_counts, (decltype(plan_counts){2, 0}));
+}
+
 TEST_F(PgGlobalViewsTest, TestDistinctIsNotPushedDown) {
   TestThreadHolder log_waiter_threads;
   VerifyQueryPushdowns(&log_waiter_threads,
@@ -1208,8 +1267,9 @@ TEST_F(PgBuiltinGlobalViewsTest, TestGvPgStatReplication) {
   ASSERT_OK(conn_->Execute("CREATE TABLE gv_repl_tbl (k INT PRIMARY KEY)"));
   ASSERT_OK(conn_->Execute("INSERT INTO gv_repl_tbl VALUES (1)"));
 
+  // The last slot is never streamed, so it has no active_pid. The view must tolerate that.
   std::vector<std::string> slot_names;
-  for (int i = 0; i < num_tservers; ++i) {
+  for (int i = 0; i <= num_tservers; ++i) {
     slot_names.push_back(Format("gv_repl_slot_$0", i));
     ASSERT_OK(conn_->FetchFormat(
         "SELECT * FROM pg_create_logical_replication_slot('$0', 'test_decoding')",
@@ -1240,17 +1300,6 @@ TEST_F(PgBuiltinGlobalViewsTest, TestGvPgStatReplication) {
     ASSERT_OK(proc->Start());
     recv_procs.push_back(std::move(proc));
   }
-
-  // pg_stat_replication reads every slot's active_pid, which is persisted only
-  // once a walsender attaches. Wait for all slots to go active first (via
-  // pg_replication_slots, which does not read active_pid) so the subsequent
-  // global-view query sees a fully populated active_pid for every slot.
-  ASSERT_OK(LoggedWaitFor([this, num_tservers]() -> Result<bool> {
-    auto active_slots = VERIFY_RESULT(conn_->FetchRow<int64_t>(
-        "SELECT count(*) FROM pg_replication_slots WHERE active"));
-    return active_slots == static_cast<int64_t>(num_tservers);
-  }, 30s * kTimeMultiplier,
-     "Waiting for all replication slots to become active"));
 
   ASSERT_OK(LoggedWaitFor([this]() -> Result<bool> {
     return VerifyTserverUuidsInView("pg_stat_replication").ok();

@@ -8,6 +8,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.yugabyte.yw.commissioner.Common.CloudType;
+import com.yugabyte.yw.common.ImageBundleUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
@@ -144,6 +145,15 @@ public class VMImageUpgradeParams extends UpgradeTaskParams {
           Status.BAD_REQUEST, "machineImages/imageBundle param is required.");
     }
 
+    // VMImageUpgrade takes images from imageBundles whenever it has entries, imageBundleUUID
+    // included since it is added there below, so machineImages is validated only without them.
+    // Decided before the loop, which fills imageBundles.
+    boolean useMachineImages =
+        machineImages != null
+            && !machineImages.isEmpty()
+            && imageBundleUUID == null
+            && (imageBundles == null || imageBundles.isEmpty());
+
     nodeToRegion.clear();
     Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(universe);
     Set<UUID> clustersAffected = new HashSet<>();
@@ -162,8 +172,8 @@ public class VMImageUpgradeParams extends UpgradeTaskParams {
 
         Provider provider = providerGetter.apply(node);
         boolean bundleAdded = false;
-        // Old route.
-        if (machineImages != null) {
+        // Old route. The v2 API leaves machineImages as the default empty map.
+        if (useMachineImages) {
           if (userIntent.isMulticloudSupport()) {
             throw new PlatformServiceException(
                 Status.FORBIDDEN, "Use list of ImageBundleUpgradeInfo for multicloud case");
@@ -274,6 +284,7 @@ public class VMImageUpgradeParams extends UpgradeTaskParams {
     UUID providerUUID = cluster.getProviderUUIDForNode(node);
     ImageBundle bundle =
         ImageBundle.getOrBadRequest(providerUUID, bundleUpgradeInfo.getImageBundleUuid());
+    ImageBundleUtil.checkArchMatchesUniverse(universe, bundle);
     if (bundle.getProvider().getCloudCode().usesPerRegionImages()
         && !super.runtimeConfGetter.getStaticConf().getBoolean("yb.cloud.enabled")
         && !super.runtimeConfGetter.getGlobalConf(GlobalConfKeys.disableImageBundleValidation)) {
@@ -301,6 +312,11 @@ public class VMImageUpgradeParams extends UpgradeTaskParams {
   public static class ImageBundleUpgradeInfo {
     private UUID clusterUuid;
     private UUID imageBundleUuid;
-    @Nullable private UUID providerUuid; // For multiprovider case.
+
+    @ApiModelProperty(
+        value = "Provider of the cluster, for multi-provider clusters.",
+        required = false)
+    @Nullable
+    private UUID providerUuid;
   }
 }

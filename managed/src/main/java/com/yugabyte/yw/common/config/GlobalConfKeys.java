@@ -285,6 +285,16 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " appear in the UI list.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> supportBundleRedesignEnabled =
+      new ConfKeyInfo<>(
+          "yb.ui.feature_flags.support_bundle_redesign",
+          ScopeType.GLOBAL,
+          "Enable the Redesigned Support Bundle UI",
+          "Temporary flag for developing the redesigned support bundle UI. The UI shows it only"
+              + " when yb.support_bundle.ui_v2_enabled is also true. To be removed when the"
+              + " redesign ships behind yb.support_bundle.ui_v2_enabled alone.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL, ConfKeyTags.FEATURE_FLAG));
   public static final ConfKeyInfo<List> supportBundleExtraYbAdminCommands =
       new ConfKeyInfo<>(
           "yb.support_bundle.extra_yb_admin_commands",
@@ -599,6 +609,17 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + "getting truncated in application log then increase this limit",
           ConfDataType.BytesType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> keepSensitiveShellOutputInMemory =
+      new ConfKeyInfo<>(
+          "yb.logs.shell.keep_sensitive_output_in_memory",
+          ScopeType.GLOBAL,
+          "Keep Sensitive Shell Output In Memory",
+          "Read the output of the slow query YSQL commands, run while"
+              + " yb.query_stats.slow_queries.disable_command_logging is on, into memory instead"
+              + " of writing it to output files in the tmp folder. When off, it is written to"
+              + " those files, as the output of other commands is.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Duration> kmsRefreshInterval =
       new ConfKeyInfo<>(
           "yb.kms.refresh_interval",
@@ -1146,12 +1167,32 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "Path to the tmp directory to be used by YBA",
           ConfDataType.StringType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> nodeAgentRestrictJwtRoutes =
+      new ConfKeyInfo<>(
+          "yb.node_agent.restrict_jwt_routes",
+          ScopeType.GLOBAL,
+          "Restrict Node Agent Token Routes",
+          "Allow requests authenticated with a node agent token only on the endpoints the node"
+              + " agent calls, for its own customer, node agent and node IP. The checks that the"
+              + " token's user is in the agent's customer and that a node add or validate names"
+              + " the agent's own IP always apply",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Duration> nodeAgentTokenLifetime =
       new ConfKeyInfo<>(
           "yb.node_agent.client.token_lifetime",
           ScopeType.GLOBAL,
           "Node Agent Token Lifetime",
           "Lifetime of token used by node agent clients",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Duration> nodeAgentServerMaxTokenLifetime =
+      new ConfKeyInfo<>(
+          "yb.node_agent.server.max_token_lifetime",
+          ScopeType.GLOBAL,
+          "Node Agent Server Max Token Lifetime",
+          "Longest lifetime (exp - iat) YBA accepts on a token signed by a node agent. Node"
+              + " agents sign 10-minute tokens, so a value below that rejects every node agent",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Integer> nodeAgentServerPort =
@@ -1170,6 +1211,23 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "Installation path for node agent",
           ConfDataType.StringType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<List> nodeAgentServerAllowedTlsCiphers =
+      new ConfKeyInfo<>(
+          "yb.node_agent.server.tls_cipher_suites",
+          ScopeType.GLOBAL,
+          "Node Agent Server TLS Cipher Suites",
+          "IANA names of the TLS 1.2 cipher suites node agents accept. Empty allows all the suites"
+              + " Go considers secure, including AES-CBC. With FIPS enabled, only the four ECDHE"
+              + " AES-GCM suites can be used, and empty means those. TLS 1.3 suites are not"
+              + " configurable. Include a TLS_ECDHE_RSA_ suite; a node agent using a"
+              + " CustomCertHostPath certificate with an EC key also needs a TLS_ECDHE_ECDSA_"
+              + " suite. New node agents get it at install. For existing node agents in a"
+              + " universe, run the node agent upgrade task, which sends it and restarts them."
+              + " Node agents outside a universe get it only when reinstalled. Ex:"
+              + " [\"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256\","
+              + "\"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384\"]",
+          ConfDataType.StringListType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Integer> waitForProviderTasksTimeoutMs =
       new ConfKeyInfo<>(
           "yb.edit_provider.new.wait_for_tasks_timeout_ms",
@@ -1752,6 +1810,17 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " DEADLINE_EXCEEDED",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Integer> ybcClientCleanupDeadlineMs =
+      new ConfKeyInfo<>(
+          "ybc.client_settings.cleanup_deadline_ms",
+          ScopeType.GLOBAL,
+          "Wait( in milliseconds ) for YB-Controller to abort and delete a task",
+          "Wait( in milliseconds ) for YB-Controller to abort and delete a task after its backup"
+              + " or restore subtask failed or was aborted. It bounds the RPCs, their retries"
+              + " while YB-Controller is unavailable, and the waits between delete attempts"
+              + " together",
+          ConfDataType.IntegerType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Integer> ybcClientKeepAlivePingsMs =
       new ConfKeyInfo<>(
           "ybc.client_settings.keep_alive_ping_ms",
@@ -2158,6 +2227,15 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " is out of scope.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> allowGFlagsUpgradeRollback =
+      new ConfKeyInfo<>(
+          "yb.task.allow_gflags_upgrade_rollback",
+          ScopeType.GLOBAL,
+          "Allow Rollback of GFlags Upgrade Tasks",
+          "Allow rolling back a failed VM gflags upgrade task via the task rollback API. Refused"
+              + " when the upgrade changed an AutoFlag.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> allowResizeNodeRollback =
       new ConfKeyInfo<>(
           "yb.task.allow_resize_node_rollback",
@@ -2206,6 +2284,15 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " or storage config that already has it set keeps working regardless.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> enableMultiProviderUi =
+      new ConfKeyInfo<>(
+          "yb.ui.feature_flags.enable_multi_provider_ui",
+          ScopeType.GLOBAL,
+          "Enable Multi-Provider Universe Creation UI",
+          "Shows the multi-provider selection and per-provider placement and hardware steps in the"
+              + " create universe wizard. Display only; the universe API is unaffected.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Boolean> enableS3BackupProxy =
       new ConfKeyInfo<>(
           "yb.ui.feature_flags.enable_s3_backup_proxy",
@@ -2485,12 +2572,32 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " PA collection.",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> aeonIngestKeyLifetime =
+      new ConfKeyInfo<>(
+          "yb.pa.aeon.ingest_key_lifetime",
+          ScopeType.GLOBAL,
+          "Aeon ingest key lifetime",
+          "How long the integration keys YBA mints for an Aeon integration stay valid. YBA replaces"
+              + " a key once half of this has passed.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> skipPaMemoryValidation =
       new ConfKeyInfo<>(
           "yb.pa.skip_memory_validation",
           ScopeType.GLOBAL,
           "Skip PA Collector memory validation",
           "Skip memory availability validation when enabling Performance Advisor Collection",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> paAdvancedMetricsEnabled =
+      new ConfKeyInfo<>(
+          "yb.pa.advanced_metrics.enabled",
+          ScopeType.GLOBAL,
+          "Perf Advisor metrics for every universe",
+          "When enabled, the universe Monitoring tab shows Perf Advisor's metrics view instead of"
+              + " YBA's wherever the embedded PA Collector is enabled. Every non-paused universe"
+              + " not registered with Perf Advisor is registered with collection off, so no"
+              + " troubleshooting data is collected for it.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> paEmbeddedUiReverseProxyEnabled =
@@ -2536,8 +2643,8 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "yb.storage_config.validation_timeout",
           ScopeType.GLOBAL,
           "Storage config validation timeout",
-          "How long the v2 storage config API waits for the storage validators to reach the"
-              + " backup storage before it answers that validation timed out.",
+          "How long the storage check of a storage config created or validated through the v2 API"
+              + " may take to reach the backup storage before it fails as timed out.",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Duration> taskExecutorShutdownMaxWaitTime =

@@ -26,6 +26,7 @@ import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.password.PasswordPolicyService;
 import com.yugabyte.yw.common.utils.FileUtils;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -76,6 +77,16 @@ public class UtilTest extends FakeDBApplication {
       Util.getNodePrefix(1L, "demo");
     } catch (Exception e) {
       assertEquals("Invalid Customer Id: 1", e.getMessage());
+    }
+  }
+
+  @Test
+  public void randomPasswordsMeetTheDefaultPolicy() {
+    Customer customer = ModelFactory.testCustomer();
+    PasswordPolicyService policy = app.injector().instanceOf(PasswordPolicyService.class);
+    // Decoding random bytes as UTF-8 put a disallowed ` in about 6% of passwords.
+    for (int i = 0; i < 1000; i++) {
+      policy.checkPasswordPolicy(customer.getUuid(), Util.getRandomPassword());
     }
   }
 
@@ -1192,5 +1203,20 @@ public class UtilTest extends FakeDBApplication {
                 nodeWithIps("10.0.0.8", ""),
                 noCloudInfo));
     assertEquals(Map.of("192.168.0.1", "10.0.0.1", "192.168.0.2", "10.0.0.2"), ips);
+  }
+
+  @Test
+  public void testGetUUIDRepresentation() {
+    assertEquals(
+        UUID.fromString("87d2d647-3b36-45f7-ba56-d9e3f7dae239"),
+        Util.getUUIDRepresentation("87d2d6473b3645f7ba56d9e3f7dae239"));
+    assertEquals(
+        UUID.fromString("87d2d647-3b36-45f7-ba56-d9e3f7dae239"),
+        Util.getUUIDRepresentation("87D2D6473B3645F7BA56D9E3F7DAE239"));
+    assertNull(Util.getUUIDRepresentation("87d2d6473b3645f7ba56d9e3f7dae23"));
+    assertNull(Util.getUUIDRepresentation("87d2d647-3b36-45f7-ba56-d9e3f7dae239"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> Util.getUUIDRepresentation("87d2d6473b3645f7ba56d9e3f7daezzz"));
   }
 }

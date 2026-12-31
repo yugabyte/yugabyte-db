@@ -144,16 +144,7 @@ ThreadPool* Proxy::GetCallbackThreadPool(
   if (force_run_callback_on_reactor) {
     return nullptr;
   }
-  switch (invoke_callback_mode) {
-    case InvokeCallbackMode::kReactorThread:
-      return nullptr;
-      break;
-    case InvokeCallbackMode::kThreadPoolNormal:
-      return &context_->CallbackThreadPool(ServicePriority::kNormal);
-    case InvokeCallbackMode::kThreadPoolHigh:
-      return &context_->CallbackThreadPool(ServicePriority::kHigh);
-  }
-  FATAL_INVALID_ENUM_VALUE(InvokeCallbackMode, invoke_callback_mode);
+  return CallbackThreadPoolForMode(*context_, invoke_callback_mode);
 }
 
 bool Proxy::PrepareCall(AnyMessageConstPtr req, RpcController* controller) {
@@ -202,12 +193,13 @@ void Proxy::AsyncLocalCall(
   call->SetQueued();
   auto ignored [[maybe_unused]] = call->SetSent();  // NOLINT
   // If current thread is RPC worker thread, it is ok to call the handler in the current thread.
-  // Otherwise, enqueue the call to be handled by the service's handler thread.
+  // Otherwise, enqueue the call to be handled by the service's handler thread, or by
+  // DeferredLocalCall of the current thread.
   const shared_ptr<LocalYBInboundCall>& local_call =
       static_cast<LocalOutboundCall*>(call)->CreateLocalInboundCall(
           send_metadata ? context_->call_state_listener_factory() : nullptr,
           std::move(buffers_holder));
-  Queue queue(!controller->allow_local_calls_in_curr_thread());
+  Queue queue(controller->local_call_thread_mode() != LocalCallThreadMode::kCurrentThread);
   context_->HandleLocal(local_call, queue);
 }
 
@@ -422,6 +414,18 @@ ProxyBase::ProxyBase(const std::string& service_name, ProxyMetricsFactory metric
                      const MonoDelta& resolve_cache_timeout)
     : proxy_(cache->GetProxy(remote, protocol, resolve_cache_timeout)),
       metrics_(cache->GetMetrics(service_name, metrics_factory)) {
+}
+
+ThreadPool* CallbackThreadPoolForMode(ProxyContext& context, InvokeCallbackMode mode) {
+  switch (mode) {
+    case InvokeCallbackMode::kReactorThread:
+      return nullptr;
+    case InvokeCallbackMode::kThreadPoolNormal:
+      return &context.CallbackThreadPool(ServicePriority::kNormal);
+    case InvokeCallbackMode::kThreadPoolHigh:
+      return &context.CallbackThreadPool(ServicePriority::kHigh);
+  }
+  FATAL_INVALID_ENUM_VALUE(InvokeCallbackMode, mode);
 }
 
 }  // namespace rpc

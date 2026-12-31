@@ -910,42 +910,42 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
         String.format(query, T4_NAME, "k1 IN (4, 8, 12) OR k2 IN (4, 8, 12)"),
         T4_NAME, 44430, 44387, 20,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
-          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 10, 24000, 1),
+          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 26, 24000, 1),
           makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 86, 24000, 1)).build());
 
       testSeekAndNextEstimationBitmapScanHelper_IgnoreActualResults(stmt,
         String.format(query, T4_NAME, "k1 IN (4, 8, 12) OR k3 IN (4, 8, 12)"),
         T4_NAME, 44353, 44310, 20,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
-          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 10, 24000, 1),
+          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 26, 24000, 1),
           makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 1600, 24000, 1)).build());
 
       testSeekAndNextEstimationBitmapScanHelper_IgnoreActualResults(stmt,
         String.format(query, T4_NAME, "k1 IN (4, 8, 12) OR k4 IN (4, 8, 12)"),
         T4_NAME, 44185, 44142, 20,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
-          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 10, 24000, 1),
+          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 26, 24000, 1),
           makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 32000, 88250, 1)).build());
 
       testSeekAndNextEstimationBitmapScanHelper_IgnoreActualResults(stmt,
         String.format(query, T4_NAME, "k1 < 2 OR k2 < 4"),
         T4_NAME, 30906, 30876, 20,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
-          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 2, 8000, 1),
-          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 20, 24000, 1)).build());
+          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 8, 8000, 1),
+          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 43, 24000, 1)).build());
 
       testSeekAndNextEstimationBitmapScanHelper_IgnoreActualResults(stmt,
         String.format(query, T4_NAME, "k1 < 2 OR k3 < 4"),
         T4_NAME, 31078, 31048, 20,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
-          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 2, 8000, 1),
+          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 8, 8000, 1),
           makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 400, 24000, 1)).build());
 
       testSeekAndNextEstimationBitmapScanHelper_IgnoreActualResults(stmt,
         String.format(query, T4_NAME, "k1 < 2 OR k4 < 4"),
         T4_NAME, 30382, 30353, 20,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
-          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 2, 8000, 1),
+          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 8, 8000, 1),
           makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 8000, 40000, 1)).build());
 
       // Secondary index on both colocated and non-colocated table.
@@ -1332,13 +1332,20 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
         "t1_26462", NODE_INDEX_SCAN, 10.0, 10000.0,
         "t2_26462", NODE_INDEX_SCAN, 1024.0, 2048.0);
 
+      /*
+       * A two-column key is batched as one row comparison and estimated at one
+       * target per tuple of the batch: 1024 seeks and 2048 nexts in the index,
+       * and a seek and a next in the table for each of the 1024 rows the batch
+       * matches.  The scan walks the batch's consecutive index entries with
+       * nexts, so it takes about 1000 fewer seeks and nexts than estimated.
+       */
       testSeekAndNextEstimationJoinHelper_IgnoreActualResults(stmt,
         "/*+ YbBatchedNL(t1_26462 t2_26462) IndexScan(t1_26462 t1_26462_idx) "
         + "IndexScan(t2_26462 t2_26462_idx) */ SELECT * FROM t1_26462 JOIN t2_26462 "
         + "ON t1_26462.k1 = t2_26462.k1 AND t1_26462.k2 = t2_26462.k2;",
         NODE_YB_BATCHED_NESTED_LOOP,
         "t1_26462", NODE_INDEX_SCAN, 10010.0, 20000.0,
-        "t2_26462", NODE_INDEX_SCAN, 1024.0, 2048.0);
+        "t2_26462", NODE_INDEX_SCAN, 2048.0, 3072.0);
 
       testSeekAndNextEstimationJoinHelper_IgnoreActualResults(stmt,
         "/*+ YbBatchedNL(t1_26462 t2_26462) IndexScan(t1_26462 t1_26462_idx) "
@@ -1346,7 +1353,7 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
         + "ON ROW(t1_26462.k1, t1_26462.k2) = ROW(t2_26462.k1, t2_26462.k2);",
         NODE_YB_BATCHED_NESTED_LOOP,
         "t1_26462", NODE_INDEX_SCAN, 10010.0, 20000.0,
-        "t2_26462", NODE_INDEX_SCAN, 1024.0, 2048.0);
+        "t2_26462", NODE_INDEX_SCAN, 2048.0, 3072.0);
     }
   }
 

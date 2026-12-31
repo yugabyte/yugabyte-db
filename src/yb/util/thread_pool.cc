@@ -187,7 +187,8 @@ class Worker : public boost::intrusive::list_base_hook<> {
 
   bool Idle() const {
     std::lock_guard lock(mutex_);
-    return added_to_waiting_workers_;
+    // Not added_to_waiting_workers_: PopTask can take a queued task while that flag is set.
+    return state_ != WorkerState::kRunning && !task_;
   }
 
 #ifdef __linux__

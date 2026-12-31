@@ -65,7 +65,7 @@ using InFlightOps = boost::iterator_range<std::vector<InFlightOp>::iterator>;
 struct AsyncRpcData {
   BatcherPtr batcher;
   RemoteTablet* tablet = nullptr;
-  bool allow_local_calls_in_curr_thread = false;
+  rpc::LocalCallThreadMode local_call_thread_mode = rpc::LocalCallThreadMode::kThreadPool;
   bool need_consistent_read = false;
   bool skip_intents = false;
   // Read this RPC's ops at in_txn_limit instead of the transaction read time.
@@ -181,6 +181,8 @@ class AsyncRpcBase : public AsyncRpc {
 
   void SetRequestRaftConfigOpidIndex(int64_t opid_index) override;
 
+  bool AppliedBeforeReplication() const override { return req_.use_async_write(); }
+
   virtual std::string GetRpcName() = 0;
 
  protected:
@@ -226,6 +228,8 @@ class ReadRpc : public AsyncRpcBase<tserver::LWReadRequestPB, tserver::LWReadRes
   virtual ~ReadRpc();
 
   std::string GetRpcName() override { return "Read"; }
+
+  bool AppliedBeforeReplication() const override;
 
  private:
   Status SwapResponses(RefCntBuffer data_holder) override;

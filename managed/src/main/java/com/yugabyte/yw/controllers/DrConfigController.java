@@ -3,6 +3,7 @@ package com.yugabyte.yw.controllers;
 import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.XClusterScheduler;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.XClusterConfigTaskBase;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.SoftwareUpgradeHelper;
@@ -294,17 +295,15 @@ public class DrConfigController extends AuthenticatedController {
     BootstrapParams bootstrapParams =
         drConfigHelper.getBootstrapParamsFromRestartBootstrapParams(
             setTablesForm.bootstrapParams, setTablesForm.tables);
+    // Defer the table-set computation (and its universe RPCs and bookkeeping DB writes) to the
+    // EditXClusterConfig task (SetTablesDrConfig maps to that task), where it runs under the
+    // source/target universe locks. See XClusterConfigController.edit for details.
+    XClusterConfigEditFormData editFormData = new XClusterConfigEditFormData();
+    editFormData.tables = setTablesForm.tables;
+    editFormData.bootstrapParams = bootstrapParams;
+    editFormData.autoIncludeIndexTables = setTablesForm.autoIncludeIndexTables;
     XClusterConfigTaskParams taskParams =
-        XClusterConfigController.getSetTablesTaskParams(
-            ybService,
-            xClusterConfig,
-            sourceUniverse,
-            targetUniverse,
-            setTablesForm.tables,
-            bootstrapParams,
-            setTablesForm.autoIncludeIndexTables,
-            false /* dryRun */,
-            softwareUpgradeHelper);
+        new XClusterConfigTaskParams(xClusterConfig, editFormData);
 
     UUID taskUUID = commissioner.submit(TaskType.SetTablesDrConfig, taskParams);
     CustomerTask.create(
@@ -1253,6 +1252,8 @@ public class DrConfigController extends AuthenticatedController {
               "Either universe %s or %s are already paused",
               sourceUniverse.getName(), targetUniverse.getName()));
     }
+    UniverseTaskBase.checkCloudSupportsPause(sourceUniverse);
+    UniverseTaskBase.checkCloudSupportsPause(targetUniverse);
   }
 
   public void resumeUniversesPrechecks(

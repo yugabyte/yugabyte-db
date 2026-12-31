@@ -15,23 +15,24 @@ import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.yugabyte.yw.common.KubernetesOverridesRedactor;
+import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.Util;
-import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.gflags.GFlagsUtil;
+import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.inject.StaticInjectorHolder;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent.K8SNodeResourceSpec;
+import com.yugabyte.yw.forms.UniverseTaskParams.CommunicationPorts;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.forms.UpgradeWithGFlags;
-import com.yugabyte.yw.models.InstanceType;
+import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CommonUtils;
 import java.io.IOException;
@@ -41,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
+import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
 import play.libs.Json;
 import play.mvc.Http;
@@ -78,10 +80,61 @@ public class UniverseControllerRequestBinder {
 
   static <T extends UniverseDefinitionTaskParams> T bindFormDataToTaskParams(
       Http.Request request, Class<T> paramType, RuntimeConfGetter confGetter) {
-    T taskParams = bindFormDataToTaskParamsWithoutProviderConversion(request, paramType);
+    T taskParams = bindFormDataToTaskParamsWithoutProviderConversion(request, paramType, null);
     // V1 clients send the legacy flat schema; persist/operate on ProviderSpecification.
     Util.convertOldSchemaToProviderSpecifications(confGetter, taskParams);
     return taskParams;
+  }
+
+  /**
+   * Binds a configure request, which serves both create and edit. On an edit, a left-out port keeps
+   * the universe's port: binding fills it with the default, too early for a later merge.
+   */
+  static <T extends UniverseDefinitionTaskParams> T bindConfigureParams(
+      Http.Request request, Class<T> paramType, Customer customer, RuntimeConfGetter confGetter) {
+    Universe universe = findCustomerUniverse(request.body().asJson(), customer);
+    T taskParams = bindFormDataToTaskParamsWithoutProviderConversion(request, paramType, universe);
+    Util.convertOldSchemaToProviderSpecifications(confGetter, taskParams);
+    return taskParams;
+  }
+
+  /** The customer's universe named by the body's universeUUID, or null. */
+  @Nullable
+  private static Universe findCustomerUniverse(@Nullable JsonNode body, Customer customer) {
+    JsonNode universeUUID = body == null ? null : body.get("universeUUID");
+    if (universeUUID == null || !universeUUID.isTextual()) {
+      return null;
+    }
+    try {
+      return Universe.maybeGet(UUID.fromString(universeUUID.asText()))
+          .filter(u -> u.getCustomerId().equals(customer.getId()))
+          .orElse(null);
+    } catch (IllegalArgumentException e) {
+      // Binding rejects the bad UUID with a 400.
+      return null;
+    }
+  }
+
+  /**
+   * Returns current's ports as JSON with the requested ports on top. A key that the request leaves
+   * out or sends as null keeps current's port. Any other non-object gives 400.
+   */
+  static ObjectNode mergePorts(CommunicationPorts current, @Nullable JsonNode requested) {
+    ObjectNode merged = Json.mapper().valueToTree(current);
+    if (requested == null || requested.isNull()) {
+      return merged;
+    }
+    if (!requested.isObject()) {
+      throw new PlatformServiceException(BAD_REQUEST, "communicationPorts must be a JSON object.");
+    }
+    CommonUtils.deepMerge(merged, requested, true /* skipWritingNulls */);
+    return merged;
+  }
+
+  /** mergePorts for the body's communicationPorts, as a CommunicationPorts. */
+  static CommunicationPorts mergeBodyPorts(CommunicationPorts current, JsonNode body) {
+    return Json.fromJson(
+        mergePorts(current, body.get("communicationPorts")), CommunicationPorts.class);
   }
 
   /**
@@ -91,10 +144,9 @@ public class UniverseControllerRequestBinder {
    */
   private static <T extends UniverseDefinitionTaskParams>
       T bindFormDataToTaskParamsWithoutProviderConversion(
-          Http.Request request, Class<T> paramType) {
-    ObjectMapper mapper = Json.mapper();
+          Http.Request request, Class<T> paramType, @Nullable Universe universe) {
     // Notes about code deleted from here:
-    // 1 communicationPorts and expectedUniverseVersion - See UniverseTaskParams.BaseConverter
+    // 1 expectedUniverseVersion - See UniverseDefinitionTaskParams.BaseConverter
     //    We also changed the expectedUniverseVersion to non-primitive so that this logic can be
     //    pushed to post deserialization.
     // 2. encryptionAtRestConfig - See @JsonAlias annotations on the EncryptionAtRestConfig props
@@ -105,38 +157,27 @@ public class UniverseControllerRequestBinder {
     // Also eventually we will deprecate instanceType for k8s.
     RuntimeConfGetter runtimeConfGetter =
         StaticInjectorHolder.injector().instanceOf(RuntimeConfGetter.class);
-
     try {
       ObjectNode formData = (ObjectNode) request.body().asJson();
       List<UniverseDefinitionTaskParams.Cluster> clusters = mapClustersInParams(formData, true);
-      T taskParams = Json.mapper().treeToValue(formData, paramType);
+      ObjectNode bindData = formData;
+      if (universe != null) {
+        // Binding fills a left-out port with its default, so merge before binding. Merge on a
+        // copy, so the audit entry records the ports as sent.
+        bindData = formData.deepCopy();
+        bindData.set(
+            "communicationPorts",
+            mergePorts(
+                universe.getUniverseDetails().communicationPorts,
+                formData.get("communicationPorts")));
+      }
+      T taskParams = Json.mapper().treeToValue(bindData, paramType);
 
       taskParams.clusters = clusters;
       taskParams.creatingUser = CommonUtils.getUserFromContext();
       taskParams.platformUrl = request.host();
-      if (UniverseDefinitionTaskParams.class.isAssignableFrom(paramType)) {
-        // We can get rid of this if when we default to new style resource spec.
-        for (Cluster cluster : taskParams.clusters) {
-          UserIntent ui = cluster.userIntent;
-          if (Util.isKubernetesBasedUniverse(taskParams)) {
-            UUID providerUUID = Util.getSingleProviderUUID(ui);
-            if (ui.getBaseInstanceType(providerUUID) != null) {
-              if (runtimeConfGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources)) {
-                InstanceType instanceType =
-                    InstanceType.getOrBadRequest(
-                        providerUUID, ui.getBaseInstanceType(providerUUID));
-                // set K8s resource spec from instance type data.
-                ui.masterK8SNodeResourceSpec = new K8SNodeResourceSpec();
-                ui.tserverK8SNodeResourceSpec = new K8SNodeResourceSpec();
-                ui.masterK8SNodeResourceSpec.memoryGib = instanceType.getMemSizeGB();
-                ui.masterK8SNodeResourceSpec.cpuCoreCount = instanceType.getNumCores();
-                ui.tserverK8SNodeResourceSpec.memoryGib = instanceType.getMemSizeGB();
-                ui.tserverK8SNodeResourceSpec.cpuCoreCount = instanceType.getNumCores();
-              }
-            }
-          }
-        }
-      }
+
+      KubernetesUtil.initializeK8sNodeResourceSpecsFromInstanceType(taskParams, runtimeConfGetter);
 
       return taskParams;
     } catch (JsonProcessingException exception) {
@@ -151,7 +192,7 @@ public class UniverseControllerRequestBinder {
    */
   static <T extends UniverseDefinitionTaskParams> T bindFormDataToTaskParams(
       Http.Request request, Class<T> paramType, Universe universe, RuntimeConfGetter confGetter) {
-    T taskParams = bindFormDataToTaskParamsWithoutProviderConversion(request, paramType);
+    T taskParams = bindFormDataToTaskParamsWithoutProviderConversion(request, paramType, universe);
     if (!RedactingService.isGFlagsSensitiveDataApiRedactionEnabled()) {
       if (Util.isMulticloud(universe)) {
         Util.convertOldSchemaToProviderSpecifications(confGetter, taskParams);
@@ -167,10 +208,18 @@ public class UniverseControllerRequestBinder {
     return merged;
   }
 
-  /** Merges bound params into universe details then runs copyGFlagsFromUniverseDetails. */
+  /**
+   * Merges bound params into universe details then runs copyGFlagsFromUniverseDetails. The merge
+   * sets the universe's current version, so the request's expectedUniverseVersion is put back:
+   * otherwise a request built from a stale copy of the universe would pass the task's version check
+   * and overwrite the changes made since.
+   */
   public static <T extends UniverseDefinitionTaskParams> T mergeBoundTaskParamsWithUniverse(
       T taskParams, Universe universe, Class<T> paramType) {
     T merged = mergeWithUniverse(taskParams, universe, paramType);
+    if (taskParams.expectedUniverseVersion != null) {
+      merged.expectedUniverseVersion = taskParams.expectedUniverseVersion;
+    }
     copyGFlagsFromUniverseDetails(merged, universe);
     return merged;
   }
@@ -178,7 +227,8 @@ public class UniverseControllerRequestBinder {
   /**
    * Copies master, tserver, and specific gflags from the stored cluster back into the request
    * params, but only for map entries whose value is the redaction sentinel. specificGFlags is
-   * scanned only in per-process and per-AZ maps (gflagGroups is enum names, not secrets).
+   * scanned only in per-process and per-AZ maps (gflagGroups is enum names, not secrets). Also
+   * restores the REDACTED secrets in Kubernetes overrides from the stored ones.
    */
   private static void copyGFlagsFromUniverseDetails(
       UniverseDefinitionTaskParams taskParams, Universe universe) {
@@ -205,21 +255,11 @@ public class UniverseControllerRequestBinder {
       UniverseDefinitionTaskParams.Cluster universeCluster =
           universeClustersByUuid.get(paramCluster.uuid);
       if (universeCluster == null || universeCluster.userIntent == null) {
-        // New cluster - no stored counterpart to merge from. Reject any REDACTED gflags so the
-        // sentinel is never written into universe metadata (the real value is unrecoverable).
-        UserIntent newIntent = paramCluster.userIntent;
-        if (mapContainsRedactedPlaceholder(newIntent.masterGFlags)
-            || mapContainsRedactedPlaceholder(newIntent.tserverGFlags)
-            || specificGFlagsContainsRedactedPlaceholder(newIntent.specificGFlags)) {
-          throw new PlatformServiceException(
-              BAD_REQUEST,
-              "New cluster (type="
-                  + paramCluster.clusterType
-                  + ") cannot be created with "
-                  + RedactingService.SECRET_REPLACEMENT
-                  + " in gflags: there is no prior universe value to restore the real password"
-                  + " from. Submit the full gflags with the actual values.");
-        }
+        // A new cluster has nothing stored to restore REDACTED from, as on universe create.
+        GFlagsUtil.checkNoRedactedGFlagsOnCreate(
+            paramCluster.userIntent,
+            universeDetails.getPrimaryCluster().userIntent.ybSoftwareVersion,
+            StaticInjectorHolder.injector().instanceOf(GFlagsValidation.class));
         continue;
       }
       UserIntent src = universeCluster.userIntent;
@@ -235,6 +275,10 @@ public class UniverseControllerRequestBinder {
       if (specificGFlagsContainsRedactedPlaceholder(dst.specificGFlags)) {
         dst.specificGFlags = src.specificGFlags == null ? null : src.specificGFlags.clone();
       }
+      dst.universeOverrides =
+          KubernetesOverridesRedactor.restore(
+              src.universeOverrides, dst.universeOverrides, "Kubernetes universe overrides");
+      dst.azOverrides = KubernetesOverridesRedactor.restoreAz(src.azOverrides, dst.azOverrides);
     }
   }
 
@@ -374,9 +418,11 @@ public class UniverseControllerRequestBinder {
 
       // Param classes extending UpgradeWithGFlags (e.g. GFlagsUpgradeParams and ResizeNodeParams)
       // skips this; UpgradeUniverseHandler has separate logic because we need to consider payload
-      // gflags too. Other upgrades will use copyGFlagsFromUniverseDetails here.
+      // gflags too. Other upgrades keep the stored gflags: Kubernetes upgrades pass these clusters'
+      // gflags to Helm. copyGFlagsFromUniverseDetails still restores the Kubernetes overrides.
       if (!UpgradeWithGFlags.class.isAssignableFrom(paramType)) {
         copyGFlagsFromUniverseDetails(taskParams, universe);
+        GFlagsUtil.keepStoredGFlags(taskParams.clusters, universe);
       }
 
       // V1 clients send the legacy flat schema; persist/operate on ProviderSpecification.
@@ -444,8 +490,8 @@ public class UniverseControllerRequestBinder {
   // Parses params into targetClass and returns that object.
   public static <T> T deepCopy(UniverseDefinitionTaskParams params, Class<T> targetClass) {
     try {
-      ObjectMapper mapper = new ObjectMapper();
-      return mapper.readValue(mapper.writeValueAsString(params), targetClass);
+      return Util.OBJECT_MAPPER.readValue(
+          Util.OBJECT_MAPPER.writeValueAsString(params), targetClass);
     } catch (IOException e) {
       String errMsg = "Serialization/Deserialization of universe details failed.";
       log.error(
@@ -488,8 +534,8 @@ public class UniverseControllerRequestBinder {
         } else {
           newClustersJsonArray.add(clusterJson);
           UniverseDefinitionTaskParams.Cluster cluster =
-              (new ObjectMapper())
-                  .treeToValue(clusterJson, UniverseDefinitionTaskParams.Cluster.class);
+              Util.OBJECT_MAPPER.treeToValue(
+                  clusterJson, UniverseDefinitionTaskParams.Cluster.class);
           clusters.add(cluster);
           continue;
         }
@@ -502,7 +548,7 @@ public class UniverseControllerRequestBinder {
       clusterJson.set("userIntent", userIntent);
       newClustersJsonArray.add(clusterJson);
       UniverseDefinitionTaskParams.Cluster cluster =
-          (new ObjectMapper()).treeToValue(clusterJson, UniverseDefinitionTaskParams.Cluster.class);
+          Util.OBJECT_MAPPER.treeToValue(clusterJson, UniverseDefinitionTaskParams.Cluster.class);
       cluster.userIntent.masterGFlags = masterGFlagsMap;
       cluster.userIntent.tserverGFlags = tserverGFlagsMap;
       // old flow - using UserIntent.

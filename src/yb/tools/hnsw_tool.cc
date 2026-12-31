@@ -13,7 +13,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <ranges>
@@ -38,6 +40,7 @@
 
 #include "yb/rocksdb/cache.h"
 
+#include "yb/util/cast.h"
 #include "yb/util/env.h"
 #include "yb/util/env_util.h"
 #include "yb/util/flags.h"
@@ -58,6 +61,7 @@
 #include "yb/vector_index/ann_validation.h"
 #include "yb/vector_index/benchmark_data.h"
 #include "yb/vector_index/distance.h"
+#include "yb/vector_index/float_distance.h"
 #include "yb/vector_index/hnsw_options.h"
 #include "yb/vector_index/hnsw_util.h"
 #include "yb/vector_index/sharded_index.h"
@@ -160,6 +164,8 @@ struct BenchmarkArguments {
   std::string ef_values_comma_sep;
   size_t num_search_repeats = 0;
   size_t search_time_ms = 1000;
+  bool log_all_recall_levels = false;
+  bool accept_all_filter = false;
 
   // Used only with --ann_method pgvector, from the --pg_* options.
   PgVectorConfig pg_vector;
@@ -191,7 +197,9 @@ struct BenchmarkArguments {
         block_cache_size_mb,
         ef_values_comma_sep,
         num_search_repeats,
-        search_time_ms
+        search_time_ms,
+        log_all_recall_levels,
+        accept_all_filter
     );
   }
 
@@ -266,9 +274,22 @@ struct BenchmarkArguments {
       return STATUS(InvalidArgument, "pgvector is not supported with multiple index shards");
     }
     // A named index or bigint ids point at existing data, which must not be modified.
-    pg_vector.read_only =
-        !pg_vector.index.empty() || pg_vector.id_type == PgVectorIdType::kBigint;
-    pg_vector.random_vectors = build_vecs_path.empty();
+    if (!pg_vector.index.empty() || pg_vector.id_type == PgVectorIdType::kBigint) {
+      pg_vector.read_only = true;
+    }
+    if (pg_vector.read_only && ann_method != BenchmarkAnnMethod::kPgVector) {
+      return STATUS(
+          InvalidArgument, "--pg_read_only, --pg_index and --pg_id_type bigint need --ann_method "
+          "kPgVector");
+    }
+    if (pg_vector.read_only && build_vecs_path.empty() &&
+        (ground_truth_path.empty() || validate_ground_truth)) {
+      return STATUS(
+          InvalidArgument, "Read-only runs need --build_vecs_path to compute or validate the "
+          "ground truth");
+    }
+    // Read-only runs may omit only the base vectors file.
+    pg_vector.random_vectors = query_vecs_path.empty();
     pg_vector.num_connections = std::max(num_indexing_threads, num_query_threads);
     return Status::OK();
   }
@@ -317,9 +338,8 @@ std::unique_ptr<OptionsDescription> BenchmarkOptions() {
              ValidEnumValuesCommaSeparatedForHelp<DistanceKind>());
   const auto pg_id_type_help =
       Format("PgVector backend: type of the table's `id` column. Possible values: $0. Use Bigint "
-             "for tables loaded by other tools whose ids are the 0-based indexes of the vectors in "
-             "--build_vecs_path. Like --pg_index, Bigint never modifies the cluster and requires "
-             "--build_vecs_path.",
+             "for tables loaded by other tools whose ids are the 0-based indexes of the base "
+             "vectors. Bigint implies --pg_read_only.",
              ValidEnumValuesCommaSeparatedForHelp<PgVectorIdType>());
 
   result->desc.add_options()
@@ -419,10 +439,15 @@ std::unique_ptr<OptionsDescription> BenchmarkOptions() {
        "has the expected row count, `id` and `embedding` column types, and a ready ybhnsw index "
        "with the same distance and m, m0 and ef_construction. Otherwise it is dropped and "
        "recreated.")
+      ("pg_read_only", po::bool_switch(&args.pg_vector.read_only),
+       "PgVector backend: never modify the cluster. The tool fails instead of recreating "
+       "--pg_table when the table or its index does not fit this run, but accepts any row count, "
+       "and an index with other m, m0 and ef_construction when none has this run's. "
+       "--build_vecs_path may be omitted when --ground_truth_path provides the ground truth "
+       "without --validate_ground_truth.")
       (PG_VECTOR_ARG(index),
-       "PgVector backend: name of an existing ybhnsw index on --pg_table. When set, the "
-       "cluster is never modified and the tool fails if the index is missing or not ready. "
-       "Requires --build_vecs_path.")
+       "PgVector backend: name of an existing ybhnsw index on --pg_table. Implies "
+       "--pg_read_only, and the tool fails if the index is missing or not ready.")
       (PG_VECTOR_ARG(id_type),
        pg_id_type_help.c_str() /* Boost copies the string internally */)
       (PG_VECTOR_ARG(batch_size)->notifier(OptionLowerBound("pg_batch_size", 1)),
@@ -447,7 +472,12 @@ std::unique_ptr<OptionsDescription> BenchmarkOptions() {
        "Number of times every index is measured by the search benchmark, in rotating order. "
        "Reported values are medians across repeats. 0 disables the search benchmark.")
       (OPTIONAL_ARG_FIELD(search_time_ms),
-       "Duration of a single search benchmark measurement.");
+       "Duration of a single search benchmark measurement.")
+      (BOOL_SWITCH_ARG_FIELD(log_all_recall_levels),
+       "Log j-recall@k for every j up to k, not only k-recall@k.")
+      (BOOL_SWITCH_ARG_FIELD(accept_all_filter),
+       "Also benchmark every index with a filter that accepts every vector, interleaved with "
+       "searches without a filter.");
 
 #undef OPTIONAL_ARG_FIELD
 #undef BOOL_SWITCH_ARG_FIELD
@@ -522,15 +552,19 @@ class BenchmarkTool {
     if (args_.num_index_shards > 1) {
       LOG(INFO) << "Using " << args_.num_index_shards << " index shards";
     }
-    indexed_vector_source_ = VERIFY_RESULT(CreateVectorSource(
-        args_.build_vecs_path, "vectors to build index on", args_.num_vectors_to_insert));
+    // Read-only runs need the base vectors only for the ground truth, see Finalize.
+    if (!args_.pg_vector.read_only || !args_.build_vecs_path.empty()) {
+      indexed_vector_source_ = VERIFY_RESULT(CreateVectorSource(
+          args_.build_vecs_path, "vectors to build index on", args_.num_vectors_to_insert));
+    }
     query_vector_source_ = VERIFY_RESULT(CreateVectorSource(
         args_.query_vecs_path, "vectors to query", args_.num_validation_queries));
     RETURN_NOT_OK(LoadPrecomputedGroundTruth());
 
-    RETURN_NOT_OK(PrepareInputVectors());
+    RETURN_NOT_OK(PrepareVertexIds());
 
-    if (indexed_vector_source_->is_file() != query_vector_source_->is_file()) {
+    if (indexed_vector_source_ &&
+        indexed_vector_source_->is_file() != query_vector_source_->is_file()) {
       return STATUS(
           InvalidArgument,
           "We must either load vectors to index from a file and load validation quries from "
@@ -540,6 +574,16 @@ class BenchmarkTool {
 
     PrintConfiguration();
 
+    // The brute force search computes the ground truth that was not loaded, and checks the loaded
+    // records with --validate_ground_truth, or a sample of them when it extends a partial file.
+    // A saved .ibin file also needs the distances.
+    const bool save_distances = !args_.save_ground_truth_path.empty() &&
+        VERIFY_RESULT(GetVectorFileType(args_.save_ground_truth_path)).format ==
+            VectorFileFormat::kBinGroundTruth;
+    if (loaded_ground_truth_.size() < num_queries() || args_.validate_ground_truth ||
+        save_distances) {
+      RETURN_NOT_OK(LoadInputVectors());
+    }
     // Before the index build, so that a mismatching --ground_truth_path fails early, and a saved
     // ground truth survives a failed build.
     RETURN_NOT_OK(PrepareGroundTruth());
@@ -583,7 +627,7 @@ class BenchmarkTool {
     if (args_.num_search_repeats) {
       // With yb_hnsw_dir the index was saved above, so it is immutable and searched lock-free,
       // like the YbHnsw variants.
-      benchmark_indexes_.emplace_back("memory", vector_index_);
+      AddBenchmarkIndex("memory", vector_index_);
       RETURN_NOT_OK(BenchmarkSearches());
     }
 
@@ -710,7 +754,10 @@ class BenchmarkTool {
       auto& correct_top_k_vertex_ids = loaded_ground_truth_.back();
       correct_top_k_vertex_ids.reserve(args_.max_k);
       used_indexes.clear();
-      size_t total_num_vectors = indexed_vector_source_->num_points();
+      // Without the base vectors file, the ids cannot be checked: those missing from the cluster
+      // count as misses.
+      const auto total_num_vectors = indexed_vector_source_
+          ? indexed_vector_source_->num_points() : std::numeric_limits<size_t>::max();
       for (auto idx : ground_truth_vec) {
         static const char* kInvalidMsg =
             "0-based vector index in a ground truth file is out of range";
@@ -796,14 +843,25 @@ class BenchmarkTool {
   Status PrepareGroundTruth() {
     query_vectors_ = VERIFY_RESULT(query_vector_source_->LoadVectors(num_queries()));
 
-    auto distance_fn = GetDistanceFunction<InputVector, InputDistanceResult>(
-        args_.hnsw_options.distance_kind);
-
-    auto vertex_id_to_query_distance_fn =
-      [this, distance_fn](VectorId vertex_id, const InputVector& v) -> InputDistanceResult {
-        // Avoid vector_cast on the critical path of the brute force search here.
-        return distance_fn(input_vectors_[VertexIdToInputVectorIndex(vertex_id)], v);
-      };
+    VertexIdToVectorDistanceFunction<InputVector, InputDistanceResult>
+        vertex_id_to_query_distance_fn;
+    if constexpr (std::is_same_v<InputVector, FloatVector>) {
+      // Unlike the reference functions, the float distance functions use SIMD.
+      vertex_id_to_query_distance_fn =
+          [this, distance = FloatDistance(
+              hnsw_options().distance_kind, hnsw_options().dimensions)](
+              VectorId vertex_id, const InputVector& v) -> InputDistanceResult {
+            return distance(input_vectors_[VertexIdToInputVectorIndex(vertex_id)].data(), v.data());
+          };
+    } else {
+      vertex_id_to_query_distance_fn =
+          [this, distance_fn = GetDistanceFunction<InputVector, InputDistanceResult>(
+              args_.hnsw_options.distance_kind)](
+              VectorId vertex_id, const InputVector& v) -> InputDistanceResult {
+            // Avoid vector_cast on the critical path of the brute force search here.
+            return distance_fn(input_vectors_[VertexIdToInputVectorIndex(vertex_id)], v);
+          };
+    }
 
     // The ground truth evaluation is always done in the input coordinate type.
     ground_truth_.emplace(
@@ -849,7 +907,8 @@ class BenchmarkTool {
             ground_truth_->EvaluateRecall(*reader, args_.num_query_threads, k, ef));
         auto elapsed_time = MonoTime::Now() - start_time;
         LOG(INFO) << "Validation finished in " << elapsed_time;
-        for (size_t j = 0; j < result.size(); ++j) {
+        for (size_t j = args_.log_all_recall_levels ? 0 : result.size() - 1; j < result.size();
+             ++j) {
           LOG(INFO) << (j + 1) << "-recall @ k=" << k << " ef=" << ef << ": "
                     << FixedPoint(result[j], 10);
         }
@@ -868,6 +927,28 @@ class BenchmarkTool {
         *Env::Default(), MemTracker::FindOrCreateTracker("vector_index_block_cache"),
         metric_entity_, *rocksdb_cache_);
     return Status::OK();
+  }
+
+  struct BenchmarkIndex {
+    std::string name;
+    VectorIndexIfPtr<IndexedVector, IndexedDistanceResult> index;
+    bool accept_all_filter;
+  };
+
+  void AddBenchmarkIndex(
+      const std::string& name, VectorIndexIfPtr<IndexedVector, IndexedDistanceResult> index) {
+    benchmark_indexes_.push_back({name, index, false});
+    if (args_.accept_all_filter) {
+      benchmark_indexes_.push_back({name + " accept_all_filter", std::move(index), true});
+    }
+  }
+
+  static SearchOptions MakeSearchOptions(size_t k, size_t ef, const BenchmarkIndex& index) {
+    SearchOptions result { .max_num_results = k, .ef = ef };
+    if (index.accept_all_filter) {
+      result.filter = [](const VectorId&, Slice) { return true; };
+    }
+    return result;
   }
 
   // Saves the same graph as YbHnsw with each variant, so variants differ only in the layout.
@@ -900,7 +981,7 @@ class BenchmarkTool {
       LOG(INFO) << "Saved variant " << variant << " to " << path << " in "
                 << MonoTime::Now() - start_time;
       yb_hnsw_paths_.push_back(std::move(path));
-      benchmark_indexes_.emplace_back(variant, std::move(index));
+      AddBenchmarkIndex(variant, std::move(index));
     }
     return Status::OK();
   }
@@ -937,7 +1018,7 @@ class BenchmarkTool {
     std::map<std::pair<size_t, size_t>, std::string> recalls;
     for (size_t i = 0; i != num_indexes; ++i) {
       for (auto ef : args_.ef_values) {
-        recalls[{i, ef}] = VERIFY_RESULT(Recall(*benchmark_indexes_[i].second, ef));
+        recalls[{i, ef}] = VERIFY_RESULT(Recall(benchmark_indexes_[i], ef));
       }
     }
 
@@ -946,12 +1027,14 @@ class BenchmarkTool {
       for (auto ef : args_.ef_values) {
         for (auto num_threads : thread_counts) {
           for (size_t j = 0; j != num_indexes; ++j) {
-            auto i = (j + repeat) % num_indexes;
-            auto sample = VERIFY_RESULT(MeasureSearch(
-                *benchmark_indexes_[i].second, ef, num_threads));
+            // A measurement is affected by the previous one, e.g. through CPU boost, so odd
+            // repeats run in reverse to have each index precede and follow its neighbors equally.
+            auto i = (repeat % 2 ? num_indexes - 1 - j : j) + repeat / 2;
+            i %= num_indexes;
+            auto sample = VERIFY_RESULT(MeasureSearch(benchmark_indexes_[i], ef, num_threads));
             VLOG(1) << "Search sample: repeat: " << repeat << ", ef: " << ef << ", threads: "
                     << num_threads << ", mean us: " << sample.mean_us << ", index: "
-                    << benchmark_indexes_[i].first;
+                    << benchmark_indexes_[i].name;
             samples[{i, ef, num_threads}].push_back(sample);
           }
         }
@@ -988,7 +1071,7 @@ class BenchmarkTool {
                      FixedPoint(median(&SearchSample::p99_us), 1),
                      FixedPoint(min_mean, 1), FixedPoint(max_mean, 1)),
               FixedPoint(median(&SearchSample::blocks), 1), read_bytes / 1_MB,
-              benchmark_indexes_[i].first));
+              benchmark_indexes_[i].name));
         }
       }
     }
@@ -997,10 +1080,10 @@ class BenchmarkTool {
     return Status::OK();
   }
 
-  Result<std::string> Recall(
-      const VectorIndexReaderIf<IndexedVector, IndexedDistanceResult>& index, size_t ef) {
+  Result<std::string> Recall(const BenchmarkIndex& benchmark_index, size_t ef) {
+    const auto& index = *benchmark_index.index;
     const auto k = args_.max_k;
-    const SearchOptions options { .max_num_results = k, .ef = ef };
+    const auto options = MakeSearchOptions(k, ef, benchmark_index);
     size_t overlap = 0;
     // A computed record has fewer than k results when there are fewer base vectors.
     size_t num_expected = 0;
@@ -1023,9 +1106,9 @@ class BenchmarkTool {
 
   // Searches with num_threads threads for search_time_ms.
   Result<SearchSample> MeasureSearch(
-      const VectorIndexReaderIf<IndexedVector, IndexedDistanceResult>& index, size_t ef,
-      size_t num_threads) {
-    const SearchOptions options { .max_num_results = args_.max_k, .ef = ef };
+      const BenchmarkIndex& benchmark_index, size_t ef, size_t num_threads) {
+    const auto& index = *benchmark_index.index;
+    const auto options = MakeSearchOptions(args_.max_k, ef, benchmark_index);
     std::vector<std::vector<int64_t>> thread_search_ns(num_threads);
     std::atomic<size_t> next_query{0};
     auto blocks_before = block_cache_ ? block_cache_->metrics().query->value() : 0;
@@ -1111,31 +1194,57 @@ class BenchmarkTool {
     prev_elapsed_usec_ = elapsed_usec;
   }
 
-  Status PrepareInputVectors() {
-    size_t num_vectors_to_load = max_num_vectors_to_insert();
-
-    MonoTime load_start_time = MonoTime::Now();
-    LOG(INFO) << "Loading vectors from " << indexed_vector_source_->file_path() << "...";
-    input_vectors_ = VERIFY_RESULT(indexed_vector_source_->LoadVectors(num_vectors_to_load));
-    LOG(INFO) << "Loaded " << input_vectors_.size() << " vectors in "
-              << (MonoTime::Now() - load_start_time);
-
-    size_t num_points_used = 0;
+  Status PrepareVertexIds() {
+    if (!indexed_vector_source_) {
+      return Status::OK();
+    }
     const size_t max_to_insert = max_num_vectors_to_insert();
-
+    if (max_to_insert == 0) {
+      return STATUS(IllegalState, "Did not find any vectors to add to the index");
+    }
+    vertex_ids_to_insert_.reserve(max_to_insert);
     for (size_t i = 0; i < max_to_insert; ++i) {
       vertex_ids_to_insert_.push_back(InputVectorIndexToVectorId(i));
-      num_points_used++;
-    }
-
-    if (num_points_used == 0) {
-      return STATUS(IllegalState, "Did not find any vectors to add to the index");
     }
     return Status::OK();
   }
 
+  // Idempotent, since both the brute force search and BuildIndex may need the base vectors.
+  Status LoadInputVectors() {
+    if (!input_vectors_.empty()) {
+      return Status::OK();
+    }
+    SCHECK(indexed_vector_source_, IllegalState, "No base vectors to load");
+    MonoTime load_start_time = MonoTime::Now();
+    LOG(INFO) << "Loading vectors from " << indexed_vector_source_->file_path() << "...";
+    input_vectors_ = VERIFY_RESULT(
+        indexed_vector_source_->LoadVectors(vertex_ids_to_insert_.size()));
+    LOG(INFO) << "Loaded " << input_vectors_.size() << " vectors in "
+              << (MonoTime::Now() - load_start_time);
+    return Status::OK();
+  }
+
+  // Inner product ranks vectors that are not L2-normalized by raw dot product rather than cosine
+  // similarity, which is usually a configuration mistake.
+  void CheckNormalized(VectorId vertex_id, const InputVector& v) {
+    if constexpr (std::is_floating_point_v<typename InputVector::value_type>) {
+      if (args_.hnsw_options.distance_kind != DistanceKind::kInnerProduct) {
+        return;
+      }
+      constexpr double kTolerance = 1e-3;
+      const auto norm = std::sqrt(SquaredLength(v));
+      if (std::abs(norm - 1) > kTolerance &&
+          num_unnormalized_vectors_.fetch_add(1, std::memory_order_relaxed) == 0) {
+        LOG(WARNING) << "Inner product distance with base vectors that are not L2-normalized: "
+                     << "vector " << VertexIdToInputVectorIndex(vertex_id) << " has norm "
+                     << norm;
+      }
+    }
+  }
+
   Status InsertOneVector(VectorId vertex_id, MonoTime load_start_time) {
     const auto& v = GetVectorByVertexId(vertex_id);
+    CheckNormalized(vertex_id, v);
     Status s = vector_index_->Insert(vertex_id, vector_cast<IndexedVector>(v), Slice());
     if (s.ok()) {
       auto new_num_inserted = num_vectors_inserted_.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -1147,6 +1256,7 @@ class BenchmarkTool {
   Status InsertVectors() {
     const auto load_start_time = MonoTime::Now();
     num_vectors_inserted_ = 0;
+    num_unnormalized_vectors_ = 0;
     last_progress_report_count_ = 0;
 
     LOG(INFO) << "Inserting " << num_points_to_insert() << " vectors using " << args_.num_threads
@@ -1168,11 +1278,16 @@ class BenchmarkTool {
     LOG(INFO) << "Inserted " << num_inserted << " vectors with " << dimensions()
               << " dimensions in " << (load_elapsed_usec / 1000.0) << " ms using "
               << args_.num_threads << " threads";
+    if (auto num_unnormalized = num_unnormalized_vectors_.load()) {
+      LOG(WARNING) << num_unnormalized << " of " << num_inserted
+                   << " base vectors are not L2-normalized";
+    }
 
     return Status::OK();
   }
 
   Status BuildIndex() {
+    RETURN_NOT_OK(LoadInputVectors());
     return InsertVectors();
   }
 
@@ -1203,7 +1318,9 @@ class BenchmarkTool {
   }
 
   VectorId InputVectorIndexToVectorId(size_t input_vector_index) {
-    CHECK_LE(input_vector_index, indexed_vector_source_->num_points());
+    if (indexed_vector_source_) {
+      CHECK_LE(input_vector_index, indexed_vector_source_->num_points());
+    }
     return UIntToVectorId(input_vector_index + vertex_id_offset());
   }
 
@@ -1243,12 +1360,12 @@ class BenchmarkTool {
 
   // Search benchmark state.
   std::vector<IndexedVector> queries_;
-  std::vector<std::pair<std::string, VectorIndexIfPtr<IndexedVector, IndexedDistanceResult>>>
-      benchmark_indexes_;
+  std::vector<BenchmarkIndex> benchmark_indexes_;
   std::vector<std::string> yb_hnsw_paths_;
 
   // Atomics used in multithreaded index construction.
   std::atomic<size_t> num_vectors_inserted_{0};  // Total # vectors inserted.
+  std::atomic<size_t> num_unnormalized_vectors_{0};  // See CheckNormalized.
   std::atomic<int64_t> prev_elapsed_usec_{0};  // Previously reported elapsed time in microseconds.
   std::atomic<size_t> last_progress_report_count_{0};  // Last reported progress at this # vectors.
 
@@ -1333,6 +1450,8 @@ Status BenchmarkExecute(const BenchmarkArguments& args) {
     /* Cosine similarity */                               \
     ((Usearch, Cosine,       float,      float  ))        \
     ((Usearch, Cosine,       uint8_t,    float  ))        \
+    ((Hnswlib, Cosine,       float,      float  ))        \
+    ((Hnswlib, Cosine,       uint8_t,    float  ))        \
     ((PgVector, Cosine,      float,      float  ))        \
     /* Inner product */                                   \
     ((Usearch, InnerProduct, float,      float  ))        \

@@ -59,6 +59,7 @@
 #include "yb/master/master_heartbeat.pb.h"
 #include "yb/master/sys_catalog_constants.h"
 
+#include "yb/rpc/local_call.h"
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/rpc_context.h"
 #include "yb/rpc/rpc_controller.h"
@@ -112,6 +113,7 @@ using namespace std::placeholders;
 DEFINE_UNKNOWN_uint64(pg_client_session_expiration_ms, 60000,
                       "Pg client session expiration time in milliseconds.");
 
+DECLARE_bool(pg_client_run_local_reads_on_session_thread);
 DECLARE_bool(pg_client_use_shared_memory);
 
 DEFINE_RUNTIME_int32(get_locks_status_max_retry_attempts, 5,
@@ -239,6 +241,7 @@ class LockablePgClientSession {
  public:
   auto id() const { return session_.id(); }
   pid_t pid() const { return session_.pid(); }
+  Status CheckSessionTxnNotAborted() const { return session_.CheckSessionTxnNotAborted(); }
   PgOid TEST_database_oid() const { return session_.TEST_database_oid(); }
 
   template <class... Args>
@@ -263,6 +266,12 @@ class LockablePgClientSession {
         shared_mem_manager_.exchange(), shared_mem_manager_.session_id(),
         [this](size_t size) {
           Touch();
+          // Destroyed after the guard, so it runs the read without the session lock, and other
+          // requests of the session do not wait for the read.
+          std::optional<rpc::DeferredLocalCall> local_call;
+          if (FLAGS_pg_client_run_local_reads_on_session_thread) {
+            local_call.emplace();
+          }
           auto guard = Guard();
           session_.ProcessSharedRequest(
               size, &exchange_runnable_->exchange(),
@@ -812,6 +821,7 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
                                        ? &tablet_server_.ObjectLockSharedStateManager()->registry()
                                        : nullptr,
             .transaction_manager_provider = transaction_manager_provider_,
+            .tablet_server = tablet_server_,
 #ifdef __linux__
             .cgroup_manager = tablet_server_.cgroup_manager(),
 #endif
@@ -842,15 +852,7 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       return;
     }
     cdc_state_table_.reset();
-    auto schedulers = {
-        std::reference_wrapper(check_object_id_allocators_),
-        std::reference_wrapper(check_ysql_lease_)};
-    for (auto& task : schedulers) {
-      task.get().StartShutdown();
-    }
-    for (auto& task : schedulers) {
-      task.get().CompleteShutdown();
-    }
+    check_object_id_allocators_.Shutdown();
     if (exchange_thread_pool_) {
       exchange_thread_pool_->Shutdown();
     }
@@ -977,8 +979,13 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
   Result<PgPollVectorIndexReadyResponsePB> PollVectorIndexReady(
       const PgPollVectorIndexReadyRequestPB& req, CoarseTimePoint deadline) {
     // TODO(vector_index) Move method implementation to the place where actual polling could be
-    // implemented. So method could wait until deadline of index is ready.
-    LOG_WITH_FUNC(INFO) << "Table id: " << req.table_id();
+    // implemented.
+    VLOG_WITH_FUNC(1) << "Table id: " << req.table_id();
+    // Stops waiting for the index after kMaxPollTime, so the caller checks for postgres interrupts
+    // between calls instead of noticing a cancelled CREATE INDEX only at the RPC deadline. Only the
+    // wait between checks is capped, since a lookup that times out fails the CREATE INDEX.
+    constexpr auto kMaxPollTime = 1s;
+    const auto poll_deadline = std::min(deadline, CoarseMonoClock::Now() + kMaxPollTime);
     auto& client = this->client();
     bool ready = false;
     for (;;) {
@@ -1058,12 +1065,12 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
         break;
       }
       auto wait_time = 100ms;
-      if (CoarseMonoClock::Now() + wait_time * 2 > deadline) {
+      if (CoarseMonoClock::Now() + wait_time * 2 > poll_deadline) {
         break;
       }
       std::this_thread::sleep_for(wait_time);
     }
-    LOG_WITH_FUNC(INFO) << "Table id: " << req.table_id() << " done, ready = " << ready;
+    LOG_IF_WITH_FUNC(INFO, ready) << "Table id: " << req.table_id() << " ready";
     PgPollVectorIndexReadyResponsePB result;
     result.set_ready(ready);
     return result;
@@ -1922,9 +1929,6 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       RSTATUS_DCHECK(
           entry.last_pub_refresh_time.has_value(), IllegalState,
           "Slot entry for stream $0 does not have last pub refresh time", entry.key.stream_id);
-      RSTATUS_DCHECK(
-          entry.active_pid.has_value(), IllegalState,
-          "Slot entry for stream $0 does not have active pid", entry.key.stream_id);
 
       auto slot_entry = resp->add_slot_entries();
       slot_entry->set_stream_id(entry.key.stream_id.ToString());
@@ -1933,7 +1937,8 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       slot_entry->set_xmin(entry.xmin.value());
       slot_entry->set_record_id_commit_time_ht(entry.record_id_commit_time.value());
       slot_entry->set_last_pub_refresh_time(entry.last_pub_refresh_time.value());
-      slot_entry->set_active_pid(entry.active_pid.value());
+      // Unset until the slot is streamed for the first time.
+      slot_entry->set_active_pid(entry.active_pid.value_or(0));
     }
 
     return Status::OK();
@@ -2419,6 +2424,9 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       AddWaitStatesToResponse(
           ash::SharedMemoryPgPerformTracker(), req.export_wait_state_code_as_string(),
           resp->mutable_tserver_wait_states(), sample_size, tserver_samples_considered);
+      AddWaitStatesToResponse(
+          ash::SharedMemoryPgAcquireObjectLockTracker(), req.export_wait_state_code_as_string(),
+          resp->mutable_tserver_wait_states(), sample_size, tserver_samples_considered);
     }
     if (req.fetch_flush_and_compaction_states()) {
       AddWaitStatesToResponse(
@@ -2565,6 +2573,10 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     }
     table_cache_.InvalidateAll(CoarseMonoClock::Now());
     db_cache_.Clear();
+  }
+
+  void BumpDatabaseSequenceCacheEpoch(PgOid db_oid) {
+    sequence_cache_.BumpDatabaseEpoch(db_oid);
   }
 
   // Return the TabletServer hosting the specified status tablet.
@@ -2980,6 +2992,15 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     return std::nullopt;
   }
 
+  std::optional<uint64_t> TEST_SessionId(pid_t pid) {
+    for (const auto& session_info : session_registry_.Snapshot()) {
+      if (session_info->session().pid() == pid) {
+        return session_info->session().id();
+      }
+    }
+    return std::nullopt;
+  }
+
   std::unordered_map<PgOid, HybridTime> GetDatabasePins() {
     const uint64_t min_txn_age_micros =
         static_cast<uint64_t>(FLAGS_db_history_retention_pin_min_txn_age_sec) * 1000000;
@@ -3090,6 +3111,7 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
   Result<LockablePgClientSessionPtr> DoGetSession(uint64_t session_id) {
     auto session_info = VERIFY_RESULT(GetSessionInfo(session_id));
     auto* session = &session_info->session();
+    RETURN_NOT_OK(session->CheckSessionTxnNotAborted());
     return SharedField(std::move(session_info), session);
   }
 
@@ -3174,7 +3196,6 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
   std::unordered_map<uint32_t, OidPrefetchChunk> reserved_oids_map_ GUARDED_BY(mutex_);
 
   rpc::ScheduledTaskTracker check_object_id_allocators_;
-  rpc::ScheduledTaskTracker check_ysql_lease_;
 
   PgResponseCache response_cache_;
 
@@ -3234,6 +3255,10 @@ void PgClientServiceImpl::InvalidateTableCache(
   impl_->InvalidateTableCache(filter);
 }
 
+void PgClientServiceImpl::BumpDatabaseSequenceCacheEpoch(PgOid db_oid) {
+  impl_->BumpDatabaseSequenceCacheEpoch(db_oid);
+}
+
 Result<PgTxnSnapshot> PgClientServiceImpl::GetLocalPgTxnSnapshot(
     const PgTxnSnapshotLocalId& snapshot_id) {
   return impl_->GetLocalPgTxnSnapshot(snapshot_id);
@@ -3247,6 +3272,10 @@ size_t PgClientServiceImpl::TEST_SessionsCount() { return impl_->TEST_SessionsCo
 
 std::optional<PgOid> PgClientServiceImpl::TEST_SessionDatabaseOid(pid_t pid) {
   return impl_->TEST_SessionDatabaseOid(pid);
+}
+
+std::optional<uint64_t> PgClientServiceImpl::TEST_SessionId(pid_t pid) {
+  return impl_->TEST_SessionId(pid);
 }
 
 size_t PgClientServiceImpl::TEST_ExchangeThreadPoolWorkersCreated() {

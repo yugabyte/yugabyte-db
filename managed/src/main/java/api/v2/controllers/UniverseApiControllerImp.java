@@ -33,6 +33,7 @@ import api.v2.models.UniversePagedResp;
 import api.v2.models.UniverseQueryLogsExport;
 import api.v2.models.UniverseResizeNodes;
 import api.v2.models.UniverseResourceDetails;
+import api.v2.models.UniverseResourcesPerProvider;
 import api.v2.models.UniverseRestart;
 import api.v2.models.UniverseResumeCanaryUpgrade;
 import api.v2.models.UniverseRollbackUpgradeReq;
@@ -76,14 +77,38 @@ public class UniverseApiControllerImp extends UniverseApiControllerImpInterface 
   }
 
   @Override
+  public Result getUniverseHttp(Http.Request request, UUID cUUID, UUID uniUUID) throws Exception {
+    Universe universe = getUniverse(request, cUUID, uniUUID);
+    omitAdminPasswords(universe);
+    return redactedOk(universe);
+  }
+
+  @Override
   public Universe getUniverse(Request request, UUID cUUID, UUID uniUUID) throws Exception {
     return universeHandler.getUniverse(cUUID, uniUUID);
+  }
+
+  @Override
+  public Result pageListUniversesHttp(
+      Http.Request request, UUID cUUID, UniversePagedQuerySpec universePagedQuerySpec)
+      throws Exception {
+    UniversePagedResp page = pageListUniverses(request, cUUID, universePagedQuerySpec);
+    page.getEntities().forEach(UniverseApiControllerImp::omitAdminPasswords);
+    return redactedOk(page);
   }
 
   @Override
   public UniversePagedResp pageListUniverses(
       Request request, UUID cUUID, UniversePagedQuerySpec universePagedQuerySpec) throws Exception {
     return universeHandler.pageListUniverses(cUUID, universePagedQuerySpec);
+  }
+
+  private Result redactedOk(Object response) {
+    return ok(toRedactedJson(response));
+  }
+
+  private static void omitAdminPasswords(Universe universe) {
+    UniverseManagementHandler.omitAdminPasswords(universe);
   }
 
   @Override
@@ -282,6 +307,12 @@ public class UniverseApiControllerImp extends UniverseApiControllerImpInterface 
   public UniverseResourceDetails getUniverseResources(
       Request request, UUID cUUID, UniverseCreateSpec universeSpec) throws Exception {
     return universeHandler.getUniverseResources(request, cUUID, universeSpec);
+  }
+
+  @Override
+  public UniverseResourcesPerProvider getUniverseResourcesPerProvider(
+      Request request, UUID cUUID, UniverseCreateSpec universeSpec) throws Exception {
+    return universeHandler.getUniverseResourcesPerProvider(request, cUUID, universeSpec);
   }
 
   @Override

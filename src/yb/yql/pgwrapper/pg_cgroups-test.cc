@@ -27,6 +27,7 @@
 using std::string;
 
 DECLARE_bool(enable_qos);
+DECLARE_bool(pg_client_run_local_reads_on_session_thread);
 DECLARE_string(postmaster_cgroup);
 DECLARE_int32(TEST_slowdown_batcher_callback_ms);
 DECLARE_int32(TEST_slowdown_pgsql_aggregate_read_ms);
@@ -125,6 +126,9 @@ class PgQosCgroupsTest : public PgCgroupsTest {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_refresh_waiter_timeout_ms) = 250;
     ASSERT_OK(tserver::TServerCgroupManager::CgroupManagementInit(/*is_tserver=*/true));
     PgCgroupsTest::SetUp();
+    // TestQosCallbackPool slows the single client callback thread to seconds, which makes an
+    // in-flight bootstrap slow enough to overlap the test.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
   }
 
   Result<Cgroup&> db_cgroup(PGConn& conn) {
@@ -180,6 +184,8 @@ TEST_F_EX(PgCgroupsTest, TestQosParallelWorkers, PgQosCgroupsTest) {
 }
 
 TEST_F_EX(PgCgroupsTest, TestQosRead, PgQosCgroupsTest) {
+  // Otherwise the PG session's thread runs the read, not a tablet service thread.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_run_local_reads_on_session_thread) = false;
   auto conn = ASSERT_RESULT(Connect());
   auto& cgroup = ASSERT_RESULT_REF(db_cgroup(conn));
 

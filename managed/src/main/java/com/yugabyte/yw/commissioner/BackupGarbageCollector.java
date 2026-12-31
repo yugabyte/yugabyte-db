@@ -26,6 +26,7 @@ import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.customer.config.CustomerConfigService;
 import com.yugabyte.yw.common.metrics.MetricLabelsBuilder;
+import com.yugabyte.yw.common.operator.OperatorStatusUpdaterFactory;
 import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Backup.BackupCategory;
@@ -48,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -81,6 +83,8 @@ public class BackupGarbageCollector {
 
   private final ThreadPoolExecutor threadPool;
 
+  private final OperatorStatusUpdaterFactory operatorStatusUpdaterFactory;
+
   private static final String YB_BACKUP_GARBAGE_COLLECTOR_INTERVAL = "yb.backupGC.gc_run_interval";
   private static final String AZ = Util.AZ;
   private static final String GCS = Util.GCS;
@@ -107,7 +111,8 @@ public class BackupGarbageCollector {
       TaskInfoManager taskInfoManager,
       Commissioner commissioner,
       StorageUtilFactory storageUtilFactory,
-      PlatformExecutorFactory platformExecutorFactory) {
+      PlatformExecutorFactory platformExecutorFactory,
+      OperatorStatusUpdaterFactory operatorStatusUpdaterFactory) {
     this.platformScheduler = platformScheduler;
     this.customerConfigService = customerConfigService;
     this.confGetter = confGetter;
@@ -117,6 +122,7 @@ public class BackupGarbageCollector {
     this.taskInfoManager = taskInfoManager;
     this.commissioner = commissioner;
     this.storageUtilFactory = storageUtilFactory;
+    this.operatorStatusUpdaterFactory = operatorStatusUpdaterFactory;
     this.threadPool =
         platformExecutorFactory.createExecutor(
             "backupGC", new ThreadFactoryBuilder().setNameFormat("backupGC-%d").build());
@@ -156,6 +162,9 @@ public class BackupGarbageCollector {
 
       for (Customer customer : customersList) {
         int failedToDeleteBackupCount = 0;
+        // YBA's way to a storage config's bucket apart from a universe, worked out once per config
+        // for all the backups this run deletes.
+        Map<UUID, BackupHelper.ConfigIdentity> configIdentities = new ConcurrentHashMap<>();
         // Delete the backups associated with customer storage config which are in
         // QueuedForDeletion or QueuedForForcedDeletion state.
         List<CustomerConfig> configList =
@@ -170,7 +179,8 @@ public class BackupGarbageCollector {
             log.info("Deleting {} backups for customer config {}", backupList.size(), config);
             for (Backup backup : backupList) {
               try {
-                backupFutures.add(runDeleteBackup(customer, backup.getBackupUUID()));
+                backupFutures.add(
+                    runDeleteBackup(customer, backup.getBackupUUID(), configIdentities));
               } catch (RejectedExecutionException e) {
                 log.warn(
                     "threadpool for deleting backups is full, skipping until next garbage"
@@ -196,9 +206,16 @@ public class BackupGarbageCollector {
                 config.getConfigName());
           } finally {
             // A backup whose delete failed and was queued again, or was not reached this run, still
-            // needs the config: deleting it now would leave the backup's files behind.
+            // needs the config: deleting it now would leave the backup's files behind. So does one
+            // whose delete gave up (FailedToDelete): its files are still in the storage, and only
+            // with the config can a later delete, or a forced one, remove the backup.
             if (Backup.findIfBackupsDeletingWithCustomerConfig(
-                customer.getUuid(), config.getConfigUUID())) {
+                    customer.getUuid(), config.getConfigUUID())
+                || Backup.countWithStorageConfig(
+                        customer.getUuid(),
+                        config.getConfigUUID(),
+                        List.of(BackupState.FailedToDelete))
+                    > 0) {
               log.info(
                   "Customer Storage config {} is kept until its backups are deleted",
                   config.getConfigName());
@@ -215,7 +232,8 @@ public class BackupGarbageCollector {
           log.info("Deleting {} backups for customer {}", backupList.size(), customer.getUuid());
           for (Backup backup : backupList) {
             try {
-              backupFutures.add(runDeleteBackup(customer, backup.getBackupUUID()));
+              backupFutures.add(
+                  runDeleteBackup(customer, backup.getBackupUUID(), configIdentities));
             } catch (RejectedExecutionException e) {
               log.warn(
                   "threadpool for deleting backups is full, skipping the rest until next garbage"
@@ -365,21 +383,29 @@ public class BackupGarbageCollector {
    *
    * @param customer The customer for whom the backup is to be deleted.
    * @param backupUUID The unique identifier of the backup to be deleted.
+   * @param configIdentities YBA's identity for each storage config, shared by every deletion of
+   *     this run so it is worked out once per config.
    * @return A Future representing the result of the backup deletion operation.
    * @throws RejectedExecutionException If the task cannot be scheduled for execution.
    */
-  private Future<Boolean> runDeleteBackup(Customer customer, UUID backupUUID) {
-    return threadPool.submit(() -> deleteBackup(customer, backupUUID));
+  private Future<Boolean> runDeleteBackup(
+      Customer customer, UUID backupUUID, Map<UUID, BackupHelper.ConfigIdentity> configIdentities) {
+    return threadPool.submit(() -> deleteBackup(customer, backupUUID, configIdentities));
   }
 
   public boolean deleteBackup(Customer customer, UUID backupUUID) {
+    return deleteBackup(customer, backupUUID, new ConcurrentHashMap<>());
+  }
+
+  private boolean deleteBackup(
+      Customer customer, UUID backupUUID, Map<UUID, BackupHelper.ConfigIdentity> configIdentities) {
     Backup backup = Backup.maybeGet(customer.getUuid(), backupUUID).orElse(null);
     int backupDeleteRetryCount =
         confGetter.getConfForScope(customer, CustomerConfKeys.backupGcNumberOfRetries) - 1;
     // Backup is already deleted.
     if (backup == null || backup.getState() == BackupState.Deleted) {
       if (backup != null) {
-        backup.delete();
+        deleteBackupRecord(backup);
       }
       return true;
     }
@@ -392,16 +418,21 @@ public class BackupGarbageCollector {
       BackupCategory category = backup.getCategory();
       CustomerConfigStorageData configData =
           (CustomerConfigStorageData) customerConfig.getDataObject();
-      backupHelper.applyCrossCloudFederationFromBackup(configData, backup);
       if (configData.immutableStorage) {
         log.info(
             "Skipping cloud backup deletion for backup {} as this is immutable storage, will only"
                 + " remove YBA metadata",
             backupUUID);
-        backup.delete();
+        deleteBackupRecord(backup);
         log.info("Deleted YBA metadata for backup {}", backupUUID);
         deletedSuccessfully = true;
       } else if (isCredentialUsable(customerConfig, backup.getUniverseUUID(), category)) {
+        // Only here: YBA reaches the bucket, and immutable storage above never does.
+        backupHelper.applyCrossCloudFederationFromBackup(
+            configData,
+            backup,
+            configIdentities.computeIfAbsent(
+                storageConfigUUID, uuid -> new BackupHelper.ConfigIdentity()));
         Map<String, List<String>> backupLocationsMap = null;
         log.info("Backup {} deletion started", backupUUID);
         backup.transitionState(BackupState.DeleteInProgress);
@@ -429,7 +460,7 @@ public class BackupGarbageCollector {
               numRetries++;
             }
             if (deletedSuccessfully) {
-              backup.delete();
+              deleteBackupRecord(backup);
               log.info("Backup {} is successfully deleted", backupUUID);
             } else {
               requeueOrFailDeletion(backup, backupDeleteRetryCount);
@@ -446,14 +477,14 @@ public class BackupGarbageCollector {
               }
               if (success) {
                 deletedSuccessfully = true;
-                backup.delete();
+                deleteBackupRecord(backup);
                 log.info("Backup {} is successfully deleted", backupUUID);
               } else {
                 requeueOrFailDeletion(backup, backupDeleteRetryCount);
               }
             } else {
               deletedSuccessfully = true;
-              backup.delete();
+              deleteBackupRecord(backup);
               log.info(
                   "NFS Backup {} is deleted as universe is not present", backup.getBackupUUID());
             }
@@ -482,10 +513,15 @@ public class BackupGarbageCollector {
         return false;
       } else {
         log.info("Deleted backup {} forcefully", backupUUID);
-        backup.delete();
+        deleteBackupRecord(backup);
       }
     }
     return true;
+  }
+
+  private void deleteBackupRecord(Backup backup) {
+    backup.delete();
+    operatorStatusUpdaterFactory.create().markBackupDeleted(backup);
   }
 
   private Boolean isUniversePresent(Backup backup) {

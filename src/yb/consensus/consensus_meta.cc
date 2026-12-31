@@ -119,10 +119,12 @@ Status ConsensusMetadata::Load(FsManager* fs_manager,
   RETURN_NOT_OK(pb_util::ReadPBContainerFromPath(fs_manager->encrypted_env(),
       VERIFY_RESULT(fs_manager->GetConsensusMetadataPath(tablet_id)),
       &cmeta->pb_));
+  // pb_ was read directly from disk, bypassing the setters, so refresh everything the setters
+  // would have kept in step with it.
   cmeta->committed_consensus_state_cache_.set_config(cmeta->committed_config());
   cmeta->committed_consensus_state_cache_.set_leader_uuid(cmeta->leader_uuid());
   cmeta->committed_consensus_state_cache_.set_current_term(cmeta->current_term());
-  cmeta->UpdateActiveRole(); // Needs to happen here as we sidestep the accessor APIs.
+  cmeta->UpdateActiveRole();
   RETURN_NOT_OK(cmeta->UpdateOnDiskSize());
   cmeta_out->swap(cmeta);
   return Status::OK();

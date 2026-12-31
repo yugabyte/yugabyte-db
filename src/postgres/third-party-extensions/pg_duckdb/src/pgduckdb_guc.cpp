@@ -99,12 +99,16 @@ DefineCustomVariable(const char *name, const char *short_desc, T *var, T min, T 
 void
 DefineCustomDuckDBVariable(const char *name, const char *short_desc, bool *var, GucContext context = PGC_USERSET,
                            int flags = 0, GucBoolAssignHook assign_hook = NULL, GucShowHook show_hook = NULL) {
+	/* YB: ConnMgr replay must rerun the not-initialized check */
+	flags |= GUC_YB_CONN_MGR_REPLAY_CHECK_HOOK;
 	DefineCustomVariable(name, short_desc, var, context, flags, GucCheckDuckDBNotInitdHook, assign_hook, show_hook);
 }
 
 void
 DefineCustomDuckDBVariable(const char *name, const char *short_desc, char **var, GucContext context = PGC_USERSET,
                            int flags = 0, GucStringAssignHook assign_hook = NULL, GucShowHook show_hook = NULL) {
+	/* YB: ConnMgr replay must rerun the not-initialized check */
+	flags |= GUC_YB_CONN_MGR_REPLAY_CHECK_HOOK;
 	DefineCustomVariable(name, short_desc, var, context, flags, GucCheckDuckDBNotInitdHook, assign_hook, show_hook);
 }
 
@@ -112,6 +116,8 @@ template <typename T>
 void
 DefineCustomDuckDBVariable(const char *name, const char *short_desc, T *var, T min, T max,
                            GucContext context = PGC_USERSET, int flags = 0) {
+	/* YB: ConnMgr replay must rerun the not-initialized check */
+	flags |= GUC_YB_CONN_MGR_REPLAY_CHECK_HOOK;
 	DefineCustomVariable(name, short_desc, var, min, max, context, flags, GucCheckDuckDBNotInitdHook<T>,
 	                     (GucTypeAssignHook<T>)NULL, NULL);
 }
@@ -220,15 +226,29 @@ InitGUC() {
 	                           "Allow DuckDB to load extensions with invalid or missing signatures",
 	                           &duckdb_allow_unsigned_extensions, PGC_SUSET);
 
+	/*
+	 * YB: in lake_io mode, pin both off. Otherwise a query that needs a non-bundled extension (e.g.
+	 * read_parquet('az://...') -> azure) makes DuckDB download the official build, which is compiled
+	 * against libstdc++ while YB's DuckDB uses libc++; loading it hangs or crashes the backend. With
+	 * both off, such a query fails fast with DuckDB's "requires the extension ... to be loaded" error.
+	 * The bundled json/icu/httpfs are statically linked and don't depend on these settings.
+	 */
+	GucContext yb_extension_autoload_context = PGC_SUSET;
+	if (YbIsLakeIoMode()) {
+		duckdb_autoinstall_known_extensions = false;
+		duckdb_autoload_known_extensions = false;
+		yb_extension_autoload_context = PGC_INTERNAL;
+	}
+
 	DefineCustomDuckDBVariable(
 	    "duckdb.autoinstall_known_extensions",
 	    "Whether known extensions are allowed to be automatically installed when a DuckDB query depends on them",
-	    &duckdb_autoinstall_known_extensions, PGC_SUSET);
+	    &duckdb_autoinstall_known_extensions, yb_extension_autoload_context);
 
 	DefineCustomDuckDBVariable(
 	    "duckdb.autoload_known_extensions",
 	    "Whether known extensions are allowed to be automatically loaded when a DuckDB query depends on them",
-	    &duckdb_autoload_known_extensions, PGC_SUSET);
+	    &duckdb_autoload_known_extensions, yb_extension_autoload_context);
 
 	DefineCustomDuckDBVariable("duckdb.max_memory", "The maximum memory DuckDB can use in MB (e.g., 4096 for 4GB)",
 	                           &duckdb_maximum_memory, 0, INT_MAX, PGC_SUSET, GUC_UNIT_MB);
@@ -237,10 +257,15 @@ InitGUC() {
 	    "The maximum memory DuckDB can use in MB (e.g., 4096 for 4GB), alias for duckdb.max_memory",
 	    &duckdb_maximum_memory, 0, INT_MAX, PGC_SUSET, GUC_UNIT_MB);
 
+	/*
+	 * YB: in lake_io mode, pin to the default <DataDir>/pg_duckdb/temp. Spill folders under it are
+	 * removed with remove_all (see YbBackendTemporaryDirectory), which is safe only on a node-local
+	 * folder that nothing else uses.
+	 */
 	DefineCustomDuckDBVariable(
 	    "duckdb.temporary_directory",
 	    "Set the directory to which DuckDB write temp files, alias for duckdb.temporary_directory",
-	    &duckdb_temporary_directory, PGC_SUSET);
+	    &duckdb_temporary_directory, YbIsLakeIoMode() ? PGC_INTERNAL : PGC_SUSET);
 
 	DefineCustomDuckDBVariable(
 	    "duckdb.max_temp_directory_size",

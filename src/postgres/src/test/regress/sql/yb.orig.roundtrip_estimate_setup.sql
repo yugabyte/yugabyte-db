@@ -44,6 +44,7 @@ create type index_plan_rows as (
     "Index Name" text,
     "Workers Launched" float8,
     "Workers Planned" float8,
+    "Parallel Aware" boolean,
     "Index Cond" text,
     "Storage Index Filter" text,
     "Storage Filter" text,
@@ -122,6 +123,35 @@ alter statistics ce_rc_b_e_mod100 set statistics 10000;
 
 analyze ce.r;
 analyze ce.rC;
+
+-- Dependent columns: s = k % 5, so a value of k implies its s.  With the
+-- dependency statistics, "k = .. and s = .." is estimated as the condition on
+-- k alone; without them the two selectivities are multiplied.  v is as wide
+-- as ce.r's.  The colocated table's secondary index is named rc*, by which
+-- check_roundtrip_estimates takes an index as colocated.
+create table ce.rd (
+    pk int,
+    k int,
+    s int,
+    v char(666),
+    primary key (pk asc)
+) with (colocation = off);
+create index nonconcurrently rd_k_idx on ce.rd (k asc) include (s);
+
+insert into ce.rd
+    select i, i % 10, i % 5, lpad(sha512(('x'||i)::bytea)::bpchar, 666, '#')
+    from generate_series(1, 12345) i;
+
+create table ce.rdC (like ce.rd, primary key (pk asc))
+    with (colocation = on);
+create index nonconcurrently rcd_k_idx on ce.rdC (k asc) include (s);
+insert into ce.rdC select * from ce.rd;
+
+create statistics ce_rd_k_s (dependencies) on k, s from ce.rd;
+create statistics ce_rdc_k_s (dependencies) on k, s from ce.rdC;
+
+analyze ce.rd;
+analyze ce.rdC;
 
 
 -- Schema "sn": seeknext_estimate-style tables.
@@ -243,6 +273,20 @@ create table sn.rpC (like sn.rp including constraints including indexes includin
 insert into sn.rpC select * from sn.rp;
 analyze sn.rpC;
 
+-- Composite primary key of two columns that are not unique by themselves:
+-- every (g, h) is distinct, and g repeats every value twice.  For a DISTINCT
+-- on both columns, the Unique's estimated rows are a little below the scan's.
+create table sn.rgh (
+    g int,
+    h int,
+    v int,
+    primary key (g asc, h asc)
+) with (colocation = off);
+
+insert into sn.rgh select (i - 1) / 2 + 1, (i - 1) % 2, i from generate_series(1, 12345) i;
+
+analyze sn.rgh;
+
 
 drop table if exists queries cascade;
 create table queries (qid int, query text, primary key (qid asc));
@@ -262,6 +306,20 @@ insert into explain_query_options values (false);
 -- so planned_workers = 0, planned_loops = 1, and every "Field Layout"
 -- branch collapses to the strict serial check.  This lets the serial and
 -- forced-parallel suites share one view definition.
+--
+-- A scan that has an enclosing Gather and is not parallel aware (such as the
+-- inner side of a join, or a child of a Parallel Append that is not partial)
+-- is not divided among the executors: each of its loops is a whole scan, and
+-- its estimate is for one loop.  The view compares that estimate with the
+-- average of the loops that the scan ran.  The number of loops is not checked
+-- here; check_gather_bnl_estimates in yb.orig.roundtrip_estimate_parallel
+-- checks it for the inner side of a batched nested loop.
+--
+-- A partial child of a Parallel Append is run by the executors that reach it,
+-- which can be fewer than the Gather's.  Its planned loops are still the
+-- Gather's, so only its totals compare, and only when the child is planned
+-- for all of the Gather's workers, as it is under
+-- yb_test_force_parallel = force.
 --
 -- Outputs:
 --   "Total Estimates": passed iff est_total ~ act_total within tolerance.
@@ -417,7 +475,7 @@ from (
         query,
         row_number() over (partition by qid order by path) nid,
         case
-            when actual_workers > 0 then
+            when actual_workers > 0 and "Parallel Aware" then
                 'Parallel ' || "Node Type" || case when "Scan Direction" = 'Backward'
                     then ' Backward' else '' end
             else
@@ -465,10 +523,18 @@ from (
             -- Planned per-scan loop count: workers, plus the leader iff it
             -- participates.  current_setting() reads the live GUC at view-eval
             -- time so blocks that toggle the setting see the right value.
-            pc.planned_workers
-                + case when current_setting('parallel_leader_participation')
-                            = 'on'
-                       then 1 else 0 end planned_loops,
+            -- A scan that has an enclosing Gather and is not parallel aware
+            -- is planned for the loops that it ran; see header comment.
+            case
+                when pc.planned_workers > 0
+                        and not coalesce("Parallel Aware", false) then
+                    coalesce("Actual Loops", 1)
+                else
+                    pc.planned_workers
+                    + case when current_setting('parallel_leader_participation')
+                                = 'on'
+                           then 1 else 0 end
+            end planned_loops,
             coalesce("Actual Loops", 1) actual_loops,
             coalesce("Estimated Table Roundtrips", 0) est_table,
             coalesce("Estimated Index Roundtrips", 0) est_index,

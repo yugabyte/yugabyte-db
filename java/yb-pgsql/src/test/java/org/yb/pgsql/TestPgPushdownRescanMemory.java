@@ -91,7 +91,7 @@ public class TestPgPushdownRescanMemory extends BasePgSQLTest {
         hint + "SELECT count(*) FROM t_outer o JOIN t_inner i ON i.k = o.k AND i.v = o.v" +
         " WHERE o.k <= %d",
         hint + "SELECT count(*) FROM t_outer o JOIN t_inner i ON i.k = o.k WHERE o.k <= %d",
-        "Index Scan using t_inner_pkey on t_inner i", "Nested Loop", "Storage Filter: (o.v = v)");
+        "Index Scan using t_inner_pkey on t_inner i", "Nested Loop", "Storage Filter: (v = o.v)");
   }
 
   @Test

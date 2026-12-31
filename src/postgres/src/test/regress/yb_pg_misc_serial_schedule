@@ -6,13 +6,12 @@
 # yb_pg_misc_independent_serial_schedule, the tests in this schedule have dependencies.
 ####################################################################################################
 # Dependency for yb.port.create_index, yb.port.errors, random, yb.port.misc,
-# yb.port.misc_functions, yb.port.prepare, yb.port.with
+# yb.port.misc_functions, yb.port.prepare, polymorphism, yb.port.with
 test: yb.port.test_setup
 
 test: yb.port.create_function_c
 test: yb.port.create_misc
 test: yb.orig.ddl_txn_block_30109
-test: create_operator
 test: yb.port.create_table
 test: yb.port.create_type
 test: yb.port.create_index
@@ -23,5 +22,6 @@ test: random
 test: yb.port.misc
 test: yb.port.misc_functions
 test: yb.port.prepare
+test: polymorphism
 # with depends on create_misc
 test: yb.port.with

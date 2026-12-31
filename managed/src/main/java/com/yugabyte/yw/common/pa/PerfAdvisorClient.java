@@ -26,6 +26,7 @@ import com.yugabyte.troubleshoot.pa.client.v2.model.SupportBundleSizeEstimate;
 import com.yugabyte.troubleshoot.pa.client.v2.model.SupportBundleSpec;
 import com.yugabyte.troubleshoot.pa.client.v2.model.TimeWindow;
 import com.yugabyte.troubleshoot.pa.client.v2.model.Universe;
+import com.yugabyte.troubleshoot.pa.client.v2.model.UniverseFilter;
 import com.yugabyte.troubleshoot.pa.client.v2.model.UniverseMetricsExportSpec;
 import com.yugabyte.troubleshoot.pa.client.v2.model.UniversePagedResp;
 import com.yugabyte.troubleshoot.pa.client.v2.model.UniverseSpec;
@@ -38,6 +39,7 @@ import com.yugabyte.yw.models.PACollector;
 import com.yugabyte.yw.models.helpers.BundleDetails.PrometheusMetricsFormat;
 import java.io.File;
 import java.io.IOException;
+import java.net.Socket;
 import java.net.http.HttpClient;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
@@ -54,8 +56,9 @@ import java.util.UUID;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.TrustManager;
-import javax.net.ssl.X509TrustManager;
+import javax.net.ssl.X509ExtendedTrustManager;
 import lombok.Data;
 import lombok.experimental.Accessors;
 import lombok.extern.slf4j.Slf4j;
@@ -187,8 +190,7 @@ public class PerfAdvisorClient {
               () ->
                   api.listUniverses(
                       new PageRequest().offset(offset).limit(PAGE_SIZE),
-                      collector.getCustomerUUID(),
-                      null,
+                      new UniverseFilter().customerUuid(collector.getCustomerUUID()),
                       null));
       page.getEntities().forEach(universe -> result.add(toUniverseMetadata(universe)));
     } while (Boolean.TRUE.equals(page.getHasNext()) && !page.getEntities().isEmpty());
@@ -397,18 +399,36 @@ public class PerfAdvisorClient {
   }
 
   // As yb.pa.ws.ssl.loose.acceptAnyCertificate: a collector's certificate is not validated.
+  // Extended, so the TLS provider doesn't wrap it and check the host name: yba-installer
+  // reaches its PA at localhost with a certificate issued for the YBA host.
   private static SSLContext acceptAnyCertificate() {
     try {
       SSLContext context = SSLContext.getInstance("TLS");
       context.init(
           null,
           new TrustManager[] {
-            new X509TrustManager() {
+            new X509ExtendedTrustManager() {
               @Override
               public void checkClientTrusted(X509Certificate[] chain, String authType) {}
 
               @Override
               public void checkServerTrusted(X509Certificate[] chain, String authType) {}
+
+              @Override
+              public void checkClientTrusted(
+                  X509Certificate[] chain, String authType, Socket socket) {}
+
+              @Override
+              public void checkServerTrusted(
+                  X509Certificate[] chain, String authType, Socket socket) {}
+
+              @Override
+              public void checkClientTrusted(
+                  X509Certificate[] chain, String authType, SSLEngine engine) {}
+
+              @Override
+              public void checkServerTrusted(
+                  X509Certificate[] chain, String authType, SSLEngine engine) {}
 
               @Override
               public X509Certificate[] getAcceptedIssuers() {
@@ -534,7 +554,7 @@ public class PerfAdvisorClient {
         .setCustomerId(spec.getCustomerUuid())
         .setActiveTableMetricsEnabled(Boolean.TRUE.equals(spec.getActiveTableMetricsEnabled()));
     if (spec.getCollectionMode() != null) {
-      metadata.setCollectionMode(CollectionMode.valueOf(spec.getCollectionMode().getValue()));
+      metadata.setCollectionMode(toCollectionMode(metadata.getId(), spec.getCollectionMode()));
     }
     UniverseMetricsExportSpec export = spec.getMetricsExport();
     if (export != null) {
@@ -544,6 +564,18 @@ public class PerfAdvisorClient {
           .setExportConfigIds(export.getExportConfigIds());
     }
     return metadata;
+  }
+
+  // A mode added to Perf Advisor after this YBA is read as unset, so that one such universe
+  // doesn't fail the whole list.
+  private static CollectionMode toCollectionMode(
+      UUID universeUuid, UniverseSpec.CollectionModeEnum mode) {
+    try {
+      return CollectionMode.valueOf(mode.getValue());
+    } catch (IllegalArgumentException e) {
+      log.warn("Universe {} has collection mode {} unknown to YBA", universeUuid, mode);
+      return null;
+    }
   }
 
   private static ExportConfigSpec toSpec(ExportConfig config) {
@@ -561,7 +593,8 @@ public class PerfAdvisorClient {
             .collection(
                 new Endpoint()
                     .url(config.getCollectionEndpoint())
-                    .credentials(credentials(config.getCollectionAuth())));
+                    .credentials(credentials(config.getCollectionAuth())))
+            .verifyTls(config.isVerifyTls());
     if (config.getYbmAccountId() != null || config.getYbmProjectId() != null) {
       spec.ybm(
           new YbmProject()
@@ -582,6 +615,9 @@ public class PerfAdvisorClient {
       return result;
     }
     result.setName(spec.getName());
+    // A collector older than verify_tls returns none; it trusts any certificate, so read that as
+    // false rather than claim a check it does not make.
+    result.setVerifyTls(Boolean.TRUE.equals(spec.getVerifyTls()));
     if (spec.getMetrics() != null) {
       result
           .setMetricsEndpoint(spec.getMetrics().getUrl())
@@ -653,10 +689,17 @@ public class PerfAdvisorClient {
     if (auth == null || auth.getType() == ExportAuthType.none) {
       return new Credentials().type(Credentials.TypeEnum.NONE);
     }
+    if (auth.getType() == ExportAuthType.token) {
+      return new Credentials().type(Credentials.TypeEnum.TOKEN).token(auth.getPassword());
+    }
     return basic(auth.getUsername(), auth.getPassword());
   }
 
   private static ExportAuth exportAuth(Credentials credentials) {
+    if (credentials != null && credentials.getType() == Credentials.TypeEnum.TOKEN) {
+      // Perf Advisor never returns the token itself.
+      return new ExportAuth().setType(ExportAuthType.token);
+    }
     if (credentials == null || credentials.getType() != Credentials.TypeEnum.BASIC) {
       return new ExportAuth();
     }
@@ -735,7 +778,8 @@ public class PerfAdvisorClient {
     LOCAL,
     ONLINE,
     EXTERNAL,
-    NONE
+    NONE,
+    OFF
   }
 
   /** An external Perf Advisor that an ONLINE universe's collected data is sent to. */
@@ -749,6 +793,12 @@ public class PerfAdvisorClient {
     private ExportAuth metricsAuth;
     private String collectionEndpoint;
     private ExportAuth collectionAuth;
+
+    /**
+     * Whether the collector verifies both endpoints' TLS certificates, chain and host name. Perf
+     * Advisor's own default is true, which this matches.
+     */
+    private boolean verifyTls = true;
 
     /**
      * Whether the destination also receives Perf Advisor's own metrics, the ones carrying no
@@ -813,7 +863,13 @@ public class PerfAdvisorClient {
 
   public enum ExportAuthType {
     none,
-    basic
+    basic,
+    /**
+     * A bearer token, in the password. Perf Advisor stores it as {@code TOKEN} credentials and
+     * sends it as {@code Authorization: Bearer}, which needs a Perf Advisor that supports bearer
+     * export credentials.
+     */
+    token
   }
 
   @Data

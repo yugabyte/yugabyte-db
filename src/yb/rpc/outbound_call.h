@@ -309,6 +309,10 @@ class OutboundCall : public RpcCall {
   // Returns true if the state transition was successful.
   WARN_UNUSED_RESULT bool SetSent();
 
+  // True once the whole request has been handed to the socket, even if the call failed later.
+  // A call that times out mid-transfer stays false although the rest of its request is still sent.
+  bool WasSent() const { return was_sent_; }
+
   // Outbound call could be moved to final state only once,
   // so only one of SetFinished/SetTimedOut/SetFailed/SetResponse can be called.
 
@@ -509,7 +513,8 @@ class OutboundCall : public RpcCall {
   MUST_USE_RESULT bool UpdateCallbackTime(
       std::atomic<CoarseTimePoint>& time, CoarseTimePoint now, const char* callback_action);
 
-  // Invokes the user-provided callback. Uses callback_thread_pool_ if set. This is only invoked
+  // Invokes the user-provided callback. Uses callback_thread_pool_ if set, except for a call that
+  // finishes while DeferredLocalCall runs it, whose callback runs there. This is only invoked
   // after a successful transition of the call state to one of the final states, so it should be
   // called exactly once. Can be passed in the clock value as an optimization if the clock has
   // already been read by the caller.
@@ -576,6 +581,7 @@ class OutboundCall : public RpcCall {
   std::atomic<ActiveCallState> active_call_state_{ActiveCallState::kNotAdded};
 
   std::atomic<CoarseTimePoint> sent_time_{CoarseTimePoint::min()};
+  std::atomic<bool> was_sent_{false};
   std::atomic<CoarseTimePoint> trigger_callback_time_{CoarseTimePoint::min()};
   std::atomic<CoarseTimePoint> invoke_callback_time_{CoarseTimePoint::min()};
 

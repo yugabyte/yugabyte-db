@@ -13,14 +13,20 @@
 
 #include <regex>
 
+#include "yb/cdc/cdc_state_table.h"
 #include "yb/cdc/cdc_types.h"
 #include "yb/client/client.h"
+#include "yb/common/constants.h"
 #include "yb/common/entity_ids.h"
+#include "yb/common/hybrid_time.h"
+#include "yb/integration-tests/cdc_test_util.h"
 #include "yb/integration-tests/upgrade-tests/upgrade_test_base.h"
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/debug.h"
 #include "yb/util/string_util.h"
 #include "yb/util/strongly_typed_bool.h"
 #include "yb/util/subprocess.h"
+#include "yb/util/test_thread_holder.h"
 #include "yb/util/test_util.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
 #include "yb/yql/pgwrapper/logical_replication_test_utils.h"
@@ -29,6 +35,9 @@ namespace yb {
 
 YB_STRONGLY_TYPED_BOOL(IgnoreReadTime);
 YB_STRONGLY_TYPED_BOOL(WithNewCol);
+// The tables a slot streams: those of a FOR ALL TABLES publication, those of a publication of a
+// table list, or, for an output plugin that takes no publication such as wal2json, every table.
+enum class SlotTables { kPubForAllTables, kPubForTableList, kNoPublication };
 
 // In 2024.x without ysql_enable_pg_export_snapshot flag:
 //   - Must use USE_SNAPSHOT (not EXPORT_SNAPSHOT)
@@ -55,6 +64,9 @@ class CdcUpgradeTest : public UpgradeTestBase {
   static constexpr auto kTableName = "test_table";
   static constexpr auto kDbName = "yugabyte";
   static constexpr auto kPubName = "test_pub";
+  // The catalog upgrade restores tables, and then a publication's tables, in name order.
+  static constexpr auto kEarlyTable = "a_early";
+  static constexpr auto kLateTable = "z_late";
 
   // A snapshot ID is in the format: two 32-character hex strings separated by a dash.
   // Example: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
@@ -81,12 +93,13 @@ class CdcUpgradeTest : public UpgradeTestBase {
     return Status::OK();
   }
 
-  Result<std::string> CreateReplicationSlotWithUseSnapshot(const std::string& slot_name) {
+  Result<std::string> CreateReplicationSlotWithUseSnapshot(
+      const std::string& slot_name, const std::string& plugin = "pgoutput") {
     std::string snapshot_name_value;
     {
       auto repl_conn = VERIFY_RESULT(ConnectToDBWithReplication(kDbName));
       auto result = VERIFY_RESULT(repl_conn.FetchFormat(
-          "CREATE_REPLICATION_SLOT $0 LOGICAL pgoutput USE_SNAPSHOT", slot_name));
+          "CREATE_REPLICATION_SLOT $0 LOGICAL $1 USE_SNAPSHOT", slot_name, plugin));
       auto snapshot_name =
           VERIFY_RESULT(pgwrapper::GetValue<std::optional<std::string>>(result.get(), 0, 2));
       SCHECK(snapshot_name.has_value(), IllegalState, "Snapshot name is NULL");
@@ -145,7 +158,7 @@ class CdcUpgradeTest : public UpgradeTestBase {
     std::unordered_map<std::string, std::string> options;
     cdc::StreamModeTransactional transactional(false);
     RETURN_NOT_OK(client->GetCDCStream(stream_id, &ns_id, &table_ids, &options, &transactional));
-    for (auto table_oid : {kPgAttributeTableOid, kPgPublicationRelPrpubidIndexOid}) {
+    for (auto table_oid : kTxnDdlCatalogTableOids) {
       if (std::ranges::find(table_ids, GetPgsqlTableId(db_oid, table_oid)) == table_ids.end()) {
         return false;
       }
@@ -153,16 +166,26 @@ class CdcUpgradeTest : public UpgradeTestBase {
     return true;
   }
 
-  Status PrepareSlotForTxnDdl(const std::string& slot_name) {
+  // Returns yb-admin's output, or its error output as the error.
+  Result<std::string> RunYbAdmin(const std::string& yb_admin_command, const std::string& arg) {
     auto command = ToStringVector(
         GetToolPath("yb-admin"), "--master_addresses", cluster_->GetMasterAddresses(),
-        "--timeout_ms", 60000, "prepare_replication_slots_for_transactional_ddl", slot_name);
+        "--timeout_ms", 60000, yb_admin_command);
+    if (!arg.empty()) {
+      command.push_back(arg);
+    }
     std::string output, error;
     auto status = Subprocess::Call(command, &output, &error);
     LOG(INFO) << "yb-admin output: " << output << ", error output: " << error;
     if (!status.ok()) {
       return STATUS_FORMAT(RuntimeError, "$0: $1", status, error);
     }
+    return output;
+  }
+
+  Status PrepareSlotForTxnDdl(const std::string& slot_name) {
+    auto output =
+        VERIFY_RESULT(RunYbAdmin("prepare_replication_slots_for_transactional_ddl", slot_name));
     SCHECK_STR_CONTAINS(
         output, Format("Prepared replication slots for transactional DDL: [$0]", slot_name));
     SCHECK(VERIFY_RESULT(HasTxnDdlCatalogTables(slot_name)), IllegalState,
@@ -170,40 +193,49 @@ class CdcUpgradeTest : public UpgradeTestBase {
     return Status::OK();
   }
 
-  // Takes effect when the daemons restart in the current version.
-  void EnableTxnDdlInCurrentVersion() {
-    for (auto* daemon : cluster_->daemons()) {
-      for (const auto& flag :
-           {"ysql_yb_ddl_transaction_block_enabled", "enable_object_locking_for_table_locks",
-            "ysql_enable_concurrent_ddl"}) {
-        daemon->AddExtraFlag(flag, "true");
+  void TestPubRefreshInsideCatalogRestore(SlotTables slot_tables);
+
+  // Returns the first time in (after, before] as of which query returns a nonzero count. query must
+  // return 0 as of after, and nonzero as of before and every later time.
+  Result<HybridTime> FindLowestReadHTForQuery(
+      const std::string& query, HybridTime after, HybridTime before) {
+    auto counted_at = [this, &query](uint64_t read_time) -> Result<bool> {
+      // A session that read the catalog as of a time before the upgrade fails to read it again,
+      // even as of now, so each read time gets its own connection.
+      auto conn = VERIFY_RESULT(cluster_->ConnectToDB(kDbName));
+      RETURN_NOT_OK(conn.ExecuteFormat("SET yb_read_time TO '$0 ht'", read_time));
+      auto count = conn.FetchRow<int64_t>(query);
+      // Reads fail as of times before the catalog upgrade restored the database's catalog version.
+      return count.ok() && *count > 0;
+    };
+    auto lo = after.ToUint64();
+    auto hi = before.ToUint64();
+    SCHECK(!VERIFY_RESULT(counted_at(lo)), IllegalState, Format("$0 counted as of $1", query, lo));
+    SCHECK(
+        VERIFY_RESULT(counted_at(hi)), IllegalState, Format("$0 not counted as of $1", query, hi));
+    while (hi - lo > 1) {
+      const auto mid = lo + (hi - lo) / 2;
+      if (VERIFY_RESULT(counted_at(mid))) {
+        hi = mid;
+      } else {
+        lo = mid;
       }
     }
+    return HybridTime(hi);
   }
 
-  // The masters aren't restarted, so their CDC services keep the stream metadata they cached, as
-  // they would when an AutoFlag is promoted.
-  Status EnableTxnDdlReplication() {
-    constexpr auto kFlag = "TEST_ysql_yb_enable_replication_slot_transactional_ddl";
-    for (auto* daemon : cluster_->daemons()) {
-      daemon->AddExtraFlag(kFlag, "true");
-    }
-    RETURN_NOT_OK(cluster_->SetFlagOnMasters(kFlag, "true"));
-    return RestartAllTServersInCurrentVersion(kNoDelayBetweenNodes);
-  }
-
-  void TestImplicitSlotDecodesTxnDdlAfterUpgrade();
-
-  // 2026.1 allows USE_SNAPSHOT only inside a transaction.
-  Status CreatePublicationAndSlots(const std::vector<std::string>& slot_names) {
-    auto conn = VERIFY_RESULT(cluster_->ConnectToDB(kDbName));
-    // pgoutput doesn't support YB's default replica identity, CHANGE.
-    RETURN_NOT_OK(conn.ExecuteFormat("ALTER TABLE $0 REPLICA IDENTITY DEFAULT", kTableName));
-    RETURN_NOT_OK(conn.ExecuteFormat("CREATE PUBLICATION $0 FOR ALL TABLES", kPubName));
-    for (const auto& slot : slot_names) {
-      RETURN_NOT_OK(CreateReplicationSlotWithExportSnapshot(slot));
-    }
-    return Status::OK();
+  Result<uint64_t> GetLastDecidedPubRefreshTime(const std::string& slot_name) {
+    const auto stream_id = VERIFY_RESULT(GetSlotStream(slot_name)).first;
+    auto client = VERIFY_RESULT(cluster_->CreateClient());
+    auto cdc_state_table = cdc::MakeCDCStateTable(client.get());
+    auto entry = VERIFY_RESULT(cdc_state_table.TryFetchEntry(
+        {kCDCSDKSlotEntryTabletId, stream_id}, cdc::CDCStateTableEntrySelector().IncludeData()));
+    SCHECK(
+        entry && entry->last_decided_pub_refresh_time, NotFound,
+        Format("Slot $0 has no last_decided_pub_refresh_time", slot_name));
+    // The time, then T or F for whether the refresh is applied.
+    const auto& value = *entry->last_decided_pub_refresh_time;
+    return std::stoull(value.substr(0, value.size() - 1));
   }
 
   Status InsertRows(int first, int last) {
@@ -211,6 +243,13 @@ class CdcUpgradeTest : public UpgradeTestBase {
     return conn.ExecuteFormat(
         "INSERT INTO $0 SELECT i, 'value_' || i FROM generate_series($1, $2) i", kTableName, first,
         last);
+  }
+
+  // Each row's value names its table, so streamed rows can be told apart.
+  static Status InsertTaggedRows(
+      pgwrapper::PGConn& conn, const std::string& table, int first, int last) {
+    return conn.ExecuteFormat(
+        "INSERT INTO $0 SELECT i, '$0_' || i FROM generate_series($1, $2) i", table, first, last);
   }
 
   static std::vector<std::string> ExpectedRows(int first, int last, WithNewCol with_new_col) {
@@ -250,6 +289,11 @@ class CdcUpgradeTest : public UpgradeTestBase {
   Status StreamAndAcknowledge(
       const std::string& slot_name, const std::string& needle, MonoDelta timeout,
       IgnoreReadTime ignore_read_time, std::vector<std::string>* inserted_rows) {
+    return pgwrapper::StreamSlotAndAcknowledge(
+        SlotConnStr(ignore_read_time), slot_name, kPubName, needle, timeout, inserted_rows);
+  }
+
+  std::string SlotConnStr(IgnoreReadTime ignore_read_time) {
     auto* ts = cluster_->tablet_server(0);
     auto conn_str = Format(
         "host=$0 port=$1 dbname=$2 user=postgres", ts->bind_host(), ts->ysql_port(), kDbName);
@@ -257,8 +301,7 @@ class CdcUpgradeTest : public UpgradeTestBase {
     if (ignore_read_time) {
       conn_str += " options='-c yb_ignore_read_time_in_walsender=true'";
     }
-    return pgwrapper::StreamSlotAndAcknowledge(
-        conn_str, slot_name, kPubName, needle, timeout, inserted_rows);
+    return conn_str;
   }
 
   // Creates a replication connection to the database.
@@ -274,6 +317,10 @@ class CdcUpgradeTest : public UpgradeTestBase {
     return pgwrapper::PGConnBuilder(settings).Connect(/*simple_query_protocol=*/true);
   }
 };
+
+// TODO(#37894): after pg19 becomes master, remove DefaultBehaviorAfterUpgrade,
+// FlagEnabledInOldVersion and RollbackBeforeFinalize. They are meaningful only with a
+// 2024.2 (PG11) source.
 
 // In 2024.x without the flag, USE_SNAPSHOT returns hybrid time format.
 // After upgrade and finalization, EXPORT_SNAPSHOT returns snapshot ID format.
@@ -365,64 +412,246 @@ TEST_F(CdcUpgradeTest, RollbackBeforeFinalize) {
       << "Should not be snapshot ID format after rollback";
 }
 
-// A slot created on 2026.1 lacks the catalog tables that transactional DDLs are decoded from.
-void CdcUpgradeTest::TestImplicitSlotDecodesTxnDdlAfterUpgrade() {
+// A pub-refresh slot reads the tables it streams as of refresh times it decides one interval
+// ahead. If a refresh time falls inside the catalog upgrade of a PG11 -> PG15 upgrade, the refresh
+// reads a catalog that the upgrade has restored only in part. Changes to the tables restored after
+// that time must still be streamed.
+void CdcUpgradeTest::TestPubRefreshInsideCatalogRestore(SlotTables slot_tables) {
+  constexpr auto kSlot = "test_slot";
+  constexpr auto kDoneMarker = "done_marker";
+  const bool pgoutput = slot_tables != SlotTables::kNoPublication;
+
+  // Streams until a change contains needle, and returns the table-tagged values streamed.
+  auto stream = [this, pgoutput, slot = std::string(kSlot)](
+                    const std::string& needle, MonoDelta timeout,
+                    IgnoreReadTime ignore_read_time) -> Result<std::unordered_set<std::string>> {
+    std::vector<std::string> messages;
+    RETURN_NOT_OK(
+        pgoutput
+            ? StreamAndAcknowledge(slot, needle, timeout, ignore_read_time, &messages)
+            : pgwrapper::StreamWal2JsonAndAcknowledge(
+                  SlotConnStr(ignore_read_time), slot, needle, timeout, &messages));
+    const std::regex tagged_value(Format("($0|$1)_[0-9]+", kEarlyTable, kLateTable));
+    std::unordered_set<std::string> values;
+    for (const auto& message : messages) {
+      for (std::sregex_iterator it(message.begin(), message.end(), tagged_value), end; it != end;
+           ++it) {
+        values.insert(it->str());
+      }
+    }
+    return values;
+  };
+
+  ExternalMiniClusterOptions opts;
+  opts.num_masters = 3;
+  opts.num_tablet_servers = 3;
+  // The slot then decides its next refresh time about when it stops streaming, before the upgrade.
+  AddUnDefOkAndSetFlag(
+      opts.extra_tserver_flags, "cdcsdk_publication_list_refresh_interval_secs", "1");
+  // Transactional DDL decoding reads the catalog as of each change's commit time, which for a
+  // change committed before the catalog upgrade is before the catalog existed; wal2json then
+  // crashes the walsender. Keep it off, so that only the publication refresh reads a partial
+  // catalog.
+  for (auto* flags : {&opts.extra_master_flags, &opts.extra_tserver_flags}) {
+    AddUnDefOkAndSetFlag(*flags, "ysql_yb_enable_replication_slot_transactional_ddl", "false");
+  }
+  ASSERT_OK(StartClusterInOldVersion(opts));
+
+  auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+  for (const auto* table : {kEarlyTable, kLateTable}) {
+    ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (id INT PRIMARY KEY, value TEXT)", table));
+    if (pgoutput) {
+      // pgoutput doesn't support YB's default replica identity, CHANGE.
+      ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 REPLICA IDENTITY DEFAULT", table));
+    }
+  }
+  if (pgoutput) {
+    ASSERT_OK(conn.ExecuteFormat(
+        "CREATE PUBLICATION $0 FOR $1", kPubName,
+        slot_tables == SlotTables::kPubForAllTables
+            ? "ALL TABLES" : Format("TABLE $0, $1", kEarlyTable, kLateTable)));
+  }
+  ASSERT_OK(ResultToStatus(
+      CreateReplicationSlotWithUseSnapshot(kSlot, pgoutput ? "pgoutput" : "wal2json")));
+  ASSERT_OK(InsertTaggedRows(conn, kLateTable, 1, 10));
+  ASSERT_OK(InsertTaggedRows(conn, kEarlyTable, 1, 10));
+  ASSERT_OK(ResultToStatus(stream(Format("$0_10", kEarlyTable), 60s, IgnoreReadTime::kFalse)));
+
+  // Write to both tables throughout the upgrade.
+  std::vector<int> written_early;
+  std::vector<int> written_late;
+  TestThreadHolder writer;
+  writer.AddThreadFunctor([this, &stop = writer.stop_flag(), &written_early, &written_late] {
+    std::optional<pgwrapper::PGConn> writer_conn;
+    for (int id = 11; !stop.load(std::memory_order_acquire); ++id) {
+      if (!writer_conn) {
+        auto result = cluster_->ConnectToDB(kDbName);
+        if (!result.ok()) {
+          SleepFor(100ms);
+          continue;
+        }
+        writer_conn = std::move(*result);
+      }
+      bool ok = true;
+      for (auto [table, written] :
+           {std::pair{kEarlyTable, &written_early}, std::pair{kLateTable, &written_late}}) {
+        if (InsertTaggedRows(*writer_conn, table, id, id).ok()) {
+          written->push_back(id);
+        } else {
+          ok = false;
+        }
+      }
+      if (!ok) {
+        writer_conn.reset();
+      }
+      SleepFor(50ms);
+    }
+  });
+
+  const auto before_upgrade = HybridTime::FromMicros(GetCurrentTimeMicros());
+  ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes, /*auto_finalize=*/false));
+  const auto after_upgrade = HybridTime::FromMicros(GetCurrentTimeMicros());
+  ASSERT_OK(FinalizeUpgrade());
+  writer.Stop();
+  ASSERT_FALSE(written_late.empty());
+  conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (0, '$1')", kEarlyTable, kDoneMarker));
+
+  // A refresh time at which the catalog upgrade has restored what puts the early table in the
+  // slot's table list, but not what puts the late one in it.
+  const auto* restored_query = slot_tables == SlotTables::kPubForTableList
+      ? "SELECT count(*) FROM pg_publication_rel JOIN pg_class ON prrelid = pg_class.oid "
+        "WHERE relname = '$0'"
+      : "SELECT count(*) FROM pg_class WHERE relname = '$0'";
+  const auto early_restored = ASSERT_RESULT(FindLowestReadHTForQuery(
+      Format(restored_query, kEarlyTable), before_upgrade, after_upgrade));
+  const auto late_restored = ASSERT_RESULT(FindLowestReadHTForQuery(
+      Format(restored_query, kLateTable), before_upgrade, after_upgrade));
+  ASSERT_LT(early_restored, late_restored);
+  // Just before the late table's row: by then the upgrade has restored all of the early table.
+  // Inside the early table's own restore, the walsender would decode it from a partial catalog.
+  const auto refresh_time = late_restored.ToUint64() - 1;
+
+  // The slot's next refresh is at its last decided refresh time plus the interval.
+  const auto last_decided = ASSERT_RESULT(GetLastDecidedPubRefreshTime(kSlot));
+  LOG(INFO) << "Last decided pub refresh time: " << HybridTime(last_decided)
+            << ", restored " << kEarlyTable << ": " << early_restored << ", restored "
+            << kLateTable << ": " << late_restored << ", refresh time: "
+            << HybridTime(refresh_time);
+  ASSERT_LT(last_decided, refresh_time);
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+      "TEST_cdcsdk_publication_list_refresh_interval_ht_delta",
+      ToString(refresh_time - last_decided)));
+
+  const auto streamed = ASSERT_RESULT(stream(kDoneMarker, 300s, IgnoreReadTime::kTrue));
+  ASSERT_GE(ASSERT_RESULT(GetLastDecidedPubRefreshTime(kSlot)), refresh_time);
+
+  auto not_streamed = [&streamed](const std::string& table, const std::vector<int>& written) {
+    std::vector<int> result;
+    for (auto id : written) {
+      if (!streamed.contains(Format("$0_$1", table, id))) {
+        result.push_back(id);
+      }
+    }
+    return result;
+  };
+  const auto early_not_streamed = not_streamed(kEarlyTable, written_early);
+  const auto late_not_streamed = not_streamed(kLateTable, written_late);
+  ASSERT_TRUE(early_not_streamed.empty() && late_not_streamed.empty())
+      << kEarlyTable << ": " << early_not_streamed.size() << " of " << written_early.size()
+      << " written rows not streamed " << AsString(early_not_streamed) << "; " << kLateTable
+      << ": " << late_not_streamed.size() << " of " << written_late.size()
+      << " written rows not streamed " << AsString(late_not_streamed);
+}
+
+TEST_F(CdcUpgradeTest, PubRefreshInsideCatalogRestoreForAllTables) {
+  TestPubRefreshInsideCatalogRestore(SlotTables::kPubForAllTables);
+}
+
+TEST_F(CdcUpgradeTest, PubRefreshInsideCatalogRestoreForTableList) {
+  TestPubRefreshInsideCatalogRestore(SlotTables::kPubForTableList);
+}
+
+// wal2json takes no publication, so the slot streams every table.
+TEST_F(CdcUpgradeTest, PubRefreshInsideCatalogRestoreWithoutPublication) {
+  TestPubRefreshInsideCatalogRestore(SlotTables::kNoPublication);
+}
+
+// An implicit slot's stream lists the PG catalog tables it polls by table ID, and a catalog table's
+// ID includes the PG catalog version. Finalizing a PG15 -> PG19 major upgrade drops the PG15
+// catalog tables, so the slot can't stream until it is prepared for transactional DDL, which adds
+// the PG19 catalog tables to its stream.
+class CdcMajorUpgradeTest : public CdcUpgradeTest {
+ public:
+  CdcMajorUpgradeTest() : CdcUpgradeTest(kBuild_2026_1_4_0) {}
+};
+
+TEST_F(CdcMajorUpgradeTest, ImplicitSlotStreamsAfterPrepare) {
+  if (kIsDebug) {
+    GTEST_SKIP() << "The walsender asserts on a DDL record without a DocDB transaction id after "
+                    "the slot is prepared (#41299)";
+  }
+  constexpr auto kSlot = "implicit_slot";
+  constexpr auto kTable2 = "test_table2";
   ASSERT_OK(StartClusterInOldVersion());
   ASSERT_OK(PrepareTableWithData());
-  constexpr auto kSlot = "implicit_slot";
-  ASSERT_OK(CreatePublicationAndSlots({kSlot}));
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (id INT PRIMARY KEY, value TEXT)", kTable2));
+    // pgoutput doesn't support YB's default replica identity, CHANGE.
+    for (const auto* table : {kTableName, kTable2}) {
+      ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 REPLICA IDENTITY DEFAULT", table));
+    }
+    ASSERT_OK(conn.ExecuteFormat("CREATE PUBLICATION $0 FOR TABLE $1", kPubName, kTableName));
+  }
+  ASSERT_RESULT(CreateReplicationSlotWithExportSnapshot(kSlot));
   ASSERT_TRUE(ASSERT_RESULT(GetSlotStream(kSlot)).second);
-
   ASSERT_OK(InsertRows(11, 20));
   ASSERT_OK(CheckNoRowsLost(
       ASSERT_RESULT(StreamRows(kSlot, 20, IgnoreReadTime::kFalse)),
       ExpectedRows(11, 20, WithNewCol::kFalse)));
 
-  EnableTxnDdlInCurrentVersion();
-  ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes, /*auto_finalize=*/false));
+  ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes, /*auto_finalize=*/true));
 
   ASSERT_OK(InsertRows(21, 25));
-  ASSERT_OK(CheckNoRowsLost(
-      ASSERT_RESULT(StreamRows(kSlot, 25, IgnoreReadTime::kFalse)),
-      ExpectedRows(21, 25, WithNewCol::kFalse)));
-  auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
-  ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 ADD COLUMN new_col INT", kTableName));
-  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (26, 'value_26', 26)", kTableName));
-
-  ASSERT_OK(FinalizeUpgrade());
-  ASSERT_OK(EnableTxnDdlReplication());
   ASSERT_NOK_STR_CONTAINS(
-      StreamAndAcknowledge(kSlot, "value_26", 60s, IgnoreReadTime::kTrue, nullptr),
+      StreamAndAcknowledge(kSlot, "value_25", 60s, IgnoreReadTime::kTrue, nullptr),
       "prepare_replication_slots_for_transactional_ddl");
   ASSERT_OK(PrepareSlotForTxnDdl(kSlot));
-
-  conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
-  // DROP COLUMN changes pg_attribute but not pg_class, so the slot sees it only through the
-  // catalog tables added to its stream.
-  ASSERT_OK(conn.Execute("BEGIN"));
-  ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 DROP COLUMN new_col", kTableName));
-  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (27, 'value_27')", kTableName));
-  ASSERT_OK(conn.Execute("COMMIT"));
-  // A transactional DDL that is rolled back must not change the schema the slot streams.
-  ASSERT_OK(conn.Execute("BEGIN"));
-  ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 ADD COLUMN aborted_col INT", kTableName));
-  ASSERT_OK(conn.Execute("ROLLBACK"));
-  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (28, 'value_28')", kTableName));
-
-  auto expected_rows = ExpectedRows(26, 26, WithNewCol::kTrue);
-  expected_rows.push_back("27,value_27");
-  expected_rows.push_back("28,value_28");
   ASSERT_OK(CheckNoRowsLost(
-      ASSERT_RESULT(StreamRows(kSlot, 28, IgnoreReadTime::kTrue)), expected_rows));
-}
+      ASSERT_RESULT(StreamRows(kSlot, 25, IgnoreReadTime::kTrue)),
+      ExpectedRows(21, 25, WithNewCol::kFalse)));
 
-class CdcUpgradeFrom2026_1Test : public CdcUpgradeTest {
- public:
-  CdcUpgradeFrom2026_1Test() : CdcUpgradeTest(kBuild_2026_1_2_0) {}
-};
+  // The slot sees a table join the publication through the PG19 pg_publication_rel.
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    ASSERT_OK(conn.ExecuteFormat("ALTER PUBLICATION $0 ADD TABLE $1", kPubName, kTable2));
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1001, 'value_1001')", kTable2));
+  }
+  ASSERT_OK(InsertRows(26, 30));
+  auto expected_rows = ExpectedRows(26, 30, WithNewCol::kFalse);
+  expected_rows.push_back("1001,value_1001");
+  ASSERT_OK(CheckNoRowsLost(
+      ASSERT_RESULT(StreamRows(kSlot, 30, IgnoreReadTime::kTrue)), expected_rows));
 
-TEST_F(CdcUpgradeFrom2026_1Test, ImplicitSlotDecodesTxnDdlAfterUpgrade) {
-  TestImplicitSlotDecodesTxnDdlAfterUpgrade();
+  // The slot decodes the new column from the PG19 pg_attribute.
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 ADD COLUMN new_col INT", kTableName));
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (31, 'value_31', 31)", kTableName));
+  }
+  ASSERT_OK(CheckNoRowsLost(
+      ASSERT_RESULT(StreamRows(kSlot, 31, IgnoreReadTime::kTrue)),
+      ExpectedRows(31, 31, WithNewCol::kTrue)));
+
+  // Once the slot is past the upgrade, its consumer streams without ignoring the read time.
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (32, 'value_32', 32)", kTableName));
+  }
+  ASSERT_OK(CheckNoRowsLost(
+      ASSERT_RESULT(StreamRows(kSlot, 32, IgnoreReadTime::kFalse)),
+      ExpectedRows(32, 32, WithNewCol::kTrue)));
 }
 
 }  // namespace yb

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
@@ -107,6 +108,9 @@ const (
 	NodeAgentLogMaxDaysKey        = "node.log_max_days"
 	NodeAgentDisableMetricsTLSKey = "node.disable_metrics_tls"
 	NodeAgentTaskExpirySecsKey    = "node.task_expiry_secs"
+	// List of the IANA names of the TLS 1.2 cipher suites the server accepts. Empty means all of
+	// Go's secure suites. YBA sets it from yb.node_agent.server.tls_cipher_suites.
+	NodeAgentTLSCipherSuitesKey = "node.tls_cipher_suites"
 	// Node agent registry keys.
 	NodeAgentRegistryHomeKey = "node_agent_home"
 
@@ -347,6 +351,14 @@ func CertsDir() string {
 // PexEnvDir returns the pexEnv path
 func PexEnvDir() string {
 	return MustGetHomeDirectory() + pexEnvDir
+}
+
+const nodeAgentBinary = "/pkg/bin/node-agent"
+
+// NodeAgentBinaryPath returns the node-agent binary through the pkg symlink, which survives
+// upgrades, unlike os.Executable's versioned path. Use it in systemd units.
+func NodeAgentBinaryPath() string {
+	return MustGetHomeDirectory() + nodeAgentBinary
 }
 
 // ReleaseDir returns the release dir path.
@@ -629,4 +641,22 @@ func WriteFileIfChanged(path, content string, mode os.FileMode, username string)
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
+}
+
+// ParseHOCONStringList parses a list as YBA returns a runtime config value: HOCON such as
+// ["A","B"], [A, B] or [], with items separated by commas or new lines.
+func ParseHOCONStringList(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	raw = strings.TrimPrefix(raw, "[")
+	raw = strings.TrimSuffix(raw, "]")
+	items := []string{}
+	for _, item := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	}) {
+		item = strings.Trim(strings.TrimSpace(item), "\"")
+		if item != "" {
+			items = append(items, item)
+		}
+	}
+	return items
 }

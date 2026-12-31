@@ -177,6 +177,9 @@ func upgradeCmd() *cobra.Command {
 				preUpgradeServices = append(preUpgradeServices, s)
 			}
 			checks.SetServicesRunningCheck(preUpgradeServices)
+			// Install checks every port; an upgrade checks only those of services it adds, such as
+			// the OpenTelemetry collector that config migration 19 turns on.
+			checks.SetNewServicePorts(newServicePorts(state))
 
 			//Todo: this is a temporary hidden feature to migrate data
 			//from Pg to Ybdb and vice-a-versa.
@@ -352,6 +355,8 @@ func upgradeCmd() *cobra.Command {
 			if err := ybactlstate.StoreState(state); err != nil {
 				log.Fatal("failed to write state: " + err.Error())
 			}
+			// The upgrade can no longer roll back, so the previous version's packages are not needed.
+			common.PruneNodeAgentPackages(nodeAgentReleasesDir(), state.Version)
 			common.PostUpgrade()
 		},
 	}

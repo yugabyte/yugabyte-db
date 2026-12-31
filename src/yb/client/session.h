@@ -115,6 +115,9 @@ class YBSession : public std::enable_shared_from_this<YBSession> {
   // will be used for local limit of this tablet.
   void SetReadPoint(const ReadHybridTime& read_time, const TabletId& tablet_id = TabletId());
 
+  // Clears the read point, so the read time is picked when the request is served.
+  void ResetReadPoint();
+
   // Returns true if our current read point requires restart.
   bool IsRestartRequired();
 
@@ -213,9 +216,9 @@ class YBSession : public std::enable_shared_from_this<YBSession> {
   // Returns true if this session has not flushed operations.
   bool HasNotFlushedOperations() const;
 
-  // Allow local calls to run in the current thread.
-  void set_allow_local_calls_in_curr_thread(bool flag);
-  bool allow_local_calls_in_curr_thread() const;
+  // Applies only to the last call of a flush, the others use kThreadPool.
+  void set_local_call_thread_mode(rpc::LocalCallThreadMode value);
+  rpc::LocalCallThreadMode local_call_thread_mode() const;
 
   // Sets in transaction read limit for this session.
   void SetInTxnLimit(HybridTime value);
@@ -241,6 +244,12 @@ class YBSession : public std::enable_shared_from_this<YBSession> {
 
   void SetLeaderTerm(int64_t leader_term) { batcher_config_.leader_term = leader_term; }
 
+  // Stamps every read and write this session sends with the local TServer and the given YSQL
+  // lease epoch (see YsqlLeaseStampPB).  0 (the default) sends no stamp.
+  void SetYsqlLeaseEpoch(uint64_t ysql_lease_epoch) {
+    batcher_config_.ysql_lease_epoch = ysql_lease_epoch;
+  }
+
   void SetBatcherBackgroundTransactionMeta(const TransactionMetadata& background_transaction_meta);
 
   void SetObjectLockingTxnMeta(const TransactionMetadata& object_locking_txn_meta);
@@ -254,10 +263,11 @@ class YBSession : public std::enable_shared_from_this<YBSession> {
     client::YBClient* client;
     YBTransactionPtr transaction;
     std::shared_ptr<ConsistentReadPoint> non_transactional_read_point;
-    bool allow_local_calls_in_curr_thread = true;
+    rpc::LocalCallThreadMode local_call_thread_mode = rpc::LocalCallThreadMode::kCurrentThread;
     bool force_consistent_read = false;
     RejectionScoreSourcePtr rejection_score_source;
     int64_t leader_term = OpId::kUnknownTerm;
+    uint64_t ysql_lease_epoch = 0;
     ThreadSafeArenaPtr arena;
 
     ConsistentReadPoint* read_point() const;

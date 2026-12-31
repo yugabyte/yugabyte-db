@@ -35,7 +35,7 @@
 /src/yb/tserver/pg_client*      @yugabyte/yql
 /src/yb/docdb/pgsql_operation*  @yugabyte/yql
 /src/yb/docdb/cql_operation*    @yugabyte/yql
-/src/odyssey/                   @yugabyte/yql
+/src/yb_conn_mgr/               @yugabyte/yql
 
 /src/yb/cdc/                            @yugabyte/ycdcxcluster
 /src/postgres/src/backend/replication/  @yugabyte/ycdcxcluster

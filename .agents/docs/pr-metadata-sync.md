@@ -20,6 +20,7 @@ Edit the cached body file with the Edit tool, not `python3`/`sed`/`awk` shell-ou
    ```
 
 `git-push.sh` prints this template after every push.
+Do not use `gh pr edit --body-file`: on yugabyte/yugabyte-db it fails with `GraphQL: Projects (classic) is being deprecated`.
 
 ## Title
 

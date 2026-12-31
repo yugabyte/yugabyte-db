@@ -1384,6 +1384,9 @@ TEST_F(CDCServiceTestMultipleServersOneTablet, TestMetricsUponRegainingLeadershi
   }
 
   // Write more data, but don't call GetChanges so that we can test lag when switching leaders.
+  // cdc_state keeps last_replication_time in milliseconds, so the lag computed from it shows only
+  // for a write in a later millisecond.
+  SleepFor(1ms);
   ASSERT_NO_FATALS(
       WriteTestRow(1, kRowCount + 1, "key0", tablet_id, tservers[0]->server()->proxy()));
   // [TIMESTAMP 1] - GetLastReplicatedTime of this tablet.
@@ -1415,6 +1418,7 @@ TEST_F(CDCServiceTestMultipleServersOneTablet, TestMetricsUponRegainingLeadershi
   // - But the last_x_physicaltime metrics were set to [TIMESTAMP 1] (< [TIMESTAMP 2]).
 
   // Write data, so that we have lag again before swapping leaders.
+  SleepFor(1ms);
   ASSERT_NO_FATALS(
       WriteTestRow(2, kRowCount + 2, "key0", tablet_id, tservers[1]->server()->proxy()));
   // [TIMESTAMP 3] - new GetLastReplicatedTime of this tablet.
@@ -2312,6 +2316,9 @@ class CDCServiceTestMinSpace : public CDCServiceTest {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_segments_to_retain) = 1;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_seconds_to_retain) = 1;
+    // On fast hardware the segments are younger than log_min_seconds_to_retain when the test asks
+    // what can be GCed; skip time-based retention so only the CDC and min-space policies apply.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_wal_retention_time) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_wal_retention_time_secs) = 1;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_log_retention_by_op_idx) = true;
     // We want the logs to be GCed because of space, not because they exceeded the maximum time to

@@ -83,6 +83,7 @@ class MiniTabletServer;
 }
 
 YB_DEFINE_ENUM(ListPeersFilter, (kAll)(kLeaders)(kNonLeaders));
+YB_STRONGLY_TYPED_BOOL(ActiveTabletsOnly);
 YB_STRONGLY_TYPED_BOOL(ForceStepDown);
 YB_STRONGLY_TYPED_BOOL(RequireLeaderIsReady)
 YB_STRONGLY_TYPED_BOOL(WaitForApplied);
@@ -115,6 +116,12 @@ struct MiniClusterOptions {
   // By default, we create max(2, num_tablet_servers) tablets per transaction table. If this is
   // set to a non-zero value, this value is used instead.
   int transaction_table_num_tablets = 0;
+
+  // Tiered storage: the storage tier label of each drive, by drive index, applied to every TS
+  // (as --fs_data_dirs=path:tier would). Drives past the end of the list stay unlabeled. Needs
+  // num_drives > 1 and --enable_tiered_storage. The default initializer lets designated
+  // initializers of this struct keep omitting it.
+  std::vector<std::string> ts_drive_storage_tiers{};
 };
 
 // An in-process cluster with a MiniMaster and a configurable
@@ -445,6 +452,11 @@ std::vector<tablet::TabletPtr> PeersToTablets(const std::vector<tablet::TabletPe
 std::vector<tablet::TabletPeerPtr> ListTableActiveTabletLeadersPeers(
     MiniCluster* cluster, const TableId& table_id);
 
+// Waits up to the timeout for every active tablet of the table to have a ready leader.
+// Zero timeout means no wait.
+Result<std::vector<tablet::TabletPeerPtr>> ListTableActiveTabletLeadersPeers(
+    MiniCluster* cluster, const TableId& table_id, CoarseDuration timeout);
+
 std::vector<tablet::TabletPeerPtr> ListTableActiveTabletPeers(
     MiniCluster* cluster, const TableId& table_id);
 std::vector<tablet::TabletPeerPtr> ListTableInactiveSplitTabletPeers(
@@ -474,10 +486,13 @@ Status WaitForLeaderOfSingleTablet(
     MiniCluster* cluster, const TabletId& leader, MonoDelta duration,
     const std::string& description);
 
+// ActiveTabletsOnly::kTrue skips inactive tablets (e.g. split parents), which may have no leader,
+// and waits for the table to have at least one active tablet.
 Status WaitForTableLeaders(
     MiniCluster* cluster, const TableId& table_id, CoarseTimePoint deadline,
-    RequireLeaderIsReady require_leader_is_ready = RequireLeaderIsReady::kFalse);
+    RequireLeaderIsReady require_leader_is_ready, ActiveTabletsOnly active_tablets_only);
 
+// Also waits for leaders of inactive tablets.
 Status WaitForTableLeaders(
     MiniCluster* cluster, const TableId& table_id, CoarseDuration timeout,
     RequireLeaderIsReady require_leader_is_ready = RequireLeaderIsReady::kFalse);

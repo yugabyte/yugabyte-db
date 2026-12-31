@@ -56,7 +56,6 @@ bool operator==(const yb::vector_index::VectorId& lhs,
 
 namespace yb::ann_methods {
 
-using unum::usearch::byte_t;
 using unum::usearch::index_dense_config_t;
 using unum::usearch::index_dense_gt;
 using unum::usearch::metric_kind_t;
@@ -134,7 +133,7 @@ class UsearchIndex :
   UsearchIndex(
       const hnsw::BlockCachePtr& block_cache, const HNSWOptions& options,
       const MemTrackerPtr& mem_tracker, vector_index::StoreVectorPayload store_vector_payload)
-      : Base(store_vector_payload),
+      : Base(store_vector_payload, mem_tracker),
         block_cache_(block_cache),
         dimensions_(options.dimensions),
         distance_kind_(options.distance_kind),
@@ -221,9 +220,11 @@ class UsearchIndex :
   }
 
   Result<vector_index::VectorIndexIfPtr<Vector, DistanceResult>> DoSaveIndex(
-      const std::string& path) {
-    VLOG_WITH_FUNC(2) << path << ", size: " << index_.size();
-    return ImportYbHnsw<Vector, DistanceResult>(index_, path, block_cache_, this->payloads());
+      const std::string& path, std::span<const vector_index::VectorLSMDeletion> deletions) {
+    VLOG_WITH_FUNC(2)
+        << path << ", size: " << index_.size() << ", deletions: " << deletions.size();
+    return ImportYbHnsw<Vector, DistanceResult>(
+        index_, path, block_cache_, this->payloads(), deletions);
   }
 
   Status DoLoadIndex(const std::string& path, size_t) {
@@ -232,8 +233,7 @@ class UsearchIndex :
   }
 
   DistanceResult Distance(const Vector& lhs, const Vector& rhs) const override {
-    return metric_(
-        pointer_cast<const byte_t*>(lhs.data()), pointer_cast<const byte_t*>(rhs.data()));
+    return vector_index::MetricDistance(metric_, lhs.data(), rhs.data());
   }
 
   Result<std::vector<vector_index::VectorWithDistance<DistanceResult>>> DoSearch(
@@ -246,10 +246,14 @@ class UsearchIndex :
     SemaphoreLock lock(*search_semaphore_);
     // Usearch could copy the predicate, so pass a thin lambda over the stateful adapter.
     vector_index::VectorIdFilterAdapter filter(options.filter, this->payloads());
-    auto usearch_results = index_.filtered_search_with_ef(
-        query_vector.data(), options.max_num_results,
-        [&filter](const VectorId& vector_id, size_t slot) { return filter(vector_id, slot); },
-        options.ef, IndexImpl::any_thread());
+    auto usearch_results = options.filter
+        ? index_.filtered_search_with_ef(
+              query_vector.data(), options.max_num_results,
+              [&filter](const VectorId& vector_id, size_t slot) { return filter(vector_id, slot); },
+              options.ef, IndexImpl::any_thread())
+        : index_.filtered_search_with_ef(
+              query_vector.data(), options.max_num_results, unum::usearch::dummy_predicate_t{},
+              options.ef, IndexImpl::any_thread());
     RETURN_NOT_OK(filter.status());
     RSTATUS_DCHECK(
         usearch_results, RuntimeError, "Failed to search a vector: $0",
@@ -365,8 +369,7 @@ class UsearchIndexTraits :
   }
 
   DistanceResult Distance(const Vector& lhs, const Vector& rhs) const override {
-    return metric_(
-        pointer_cast<const byte_t*>(lhs.data()), pointer_cast<const byte_t*>(rhs.data()));
+    return vector_index::MetricDistance(metric_, lhs.data(), rhs.data());
   }
 
   size_t EstimateNumVectorsForBytes(size_t bytes_limit) const override {

@@ -191,8 +191,9 @@ public abstract class KubernetesUpgradeTaskTest extends CommissionerBaseTest {
       if (placementInfo.cloudList.get(0).regionList.get(0).azList.size() > 1) {
         masterLeaderName = "yb-master-0.yb-masters.demo-universe-az-2.svc.cluster.local";
       }
-      when(mockClient.getLeaderMasterHostAndPort())
-          .thenReturn(HostAndPort.fromString(masterLeaderName).withDefaultPort(11));
+      // The master roll steps the leader down before restarting its pod.
+      setK8sMasterLeaderMock(
+          mockClient, HostAndPort.fromString(masterLeaderName).withDefaultPort(11));
 
       IsServerReadyResponse okReadyResp = new IsServerReadyResponse(0, "", null, 0, 0);
       when(mockClient.isServerReady(any(), anyBoolean())).thenReturn(okReadyResp);
@@ -379,6 +380,19 @@ public abstract class KubernetesUpgradeTaskTest extends CommissionerBaseTest {
           taskDetails.get(0));
       position++;
     }
+  }
+
+  // Records the node_exporter sidecars as serving TLS, so a test can see whether a task rewrote it.
+  protected void recordNodeExporterHttps() {
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> u.updateConfig(ImmutableMap.of(Universe.NODE_EXPORTER_HTTPS, "true")),
+            false /* incrementVersion */);
+  }
+
+  protected boolean isNodeExporterHttpsRecorded() {
+    return Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).isNodeExporterHttps();
   }
 
   protected TaskInfo submitTask(

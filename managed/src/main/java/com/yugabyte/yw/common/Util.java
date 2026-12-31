@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.type.MapType;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
@@ -51,6 +52,8 @@ import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.extended.UserWithFeatures;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementRegion;
 import io.ebean.DB;
 import io.ebean.DataIntegrityException;
 import io.swagger.annotations.ApiModel;
@@ -69,12 +72,13 @@ import java.net.Socket;
 import java.net.URL;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
-import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermission;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.time.Duration;
@@ -82,15 +86,17 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Random;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
@@ -107,6 +113,7 @@ import java.util.stream.Stream;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 import javax.annotation.Nullable;
+import javax.validation.constraints.NotNull;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Value;
@@ -127,6 +134,7 @@ import org.postgresql.util.PSQLException;
 import org.postgresql.util.PSQLState;
 import org.postgresql.util.ServerErrorMessage;
 import org.slf4j.MDC;
+import org.yb.util.ServerInfo;
 import play.libs.Json;
 
 @Slf4j
@@ -170,6 +178,8 @@ public class Util {
   public static final String UNIVERSE_UUID = "universeUUID";
   public static final String SOURCE_UNIVERSE_UUID = "sourceUniverseUUID";
   public static final String TARGET_UNIVERSE_UUID = "targetUniverseUUID";
+  // The universe that owns a backup schedule, in the schedule row (V2 schedule delete authz).
+  public static final String OWNER_UUID = "ownerUUID";
   // Nested path into TaskInfo.taskParams used by the V2 task rollback authz to resolve the
   // universe from a failed task (mirrors the V1 rollback @Resource path).
   public static final String TASK_PARAMS_UNIVERSE_UUID = "taskParams.universeUUID";
@@ -228,7 +238,8 @@ public class Util {
   public static final String K8S_POD_FQDN_TEMPLATE =
       "{pod_name}.{service_name}.{namespace}.svc.{cluster_domain}";
 
-  public static final String YBA_VERSION_REGEX = "^(\\d+.\\d+.\\d+.\\d+)(-(b(\\d+)|(\\w+)))?$";
+  public static final Pattern YBA_VERSION_PATTERN =
+      Pattern.compile("^(\\d+.\\d+.\\d+.\\d+)(-(b(\\d+)|(\\w+)))?$");
 
   /* The following DBs are reserved for system activity */
   public static final List<String> RESERVED_DBS =
@@ -267,6 +278,12 @@ public class Util {
 
   public static final String RESTORE_BACKUP_CUSTOMER_TASK_FILE =
       "RestoreBackupCustomerTaskInfo.json";
+
+  /** Plain, strict mapper; read stored JSON with Json.mapper(). Shared: never configure it. */
+  public static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+
+  public static final MapType MAP_STRING_STRING_JSON_TYPE =
+      OBJECT_MAPPER.getTypeFactory().constructMapType(HashMap.class, String.class, String.class);
 
   public static volatile String YBA_VERSION;
 
@@ -333,11 +350,20 @@ public class Util {
   public static UUID getUUIDRepresentation(String id) {
     if (id.length() != 32 || id.contains("-")) {
       return null;
-    } else {
-      String uuidWithHyphens =
-          id.replaceAll("(\\w{8})(\\w{4})(\\w{4})(\\w{4})(\\w{12})", "$1-$2-$3-$4-$5");
-      return UUID.fromString(uuidWithHyphens);
     }
+    String uuidWithHyphens =
+        new StringBuilder(36)
+            .append(id, 0, 8)
+            .append('-')
+            .append(id, 8, 12)
+            .append('-')
+            .append(id, 12, 16)
+            .append('-')
+            .append(id, 16, 20)
+            .append('-')
+            .append(id, 20, 32)
+            .toString();
+    return UUID.fromString(uuidWithHyphens);
   }
 
   public static String getIdRepresentation(UUID uuid) {
@@ -631,9 +657,7 @@ public class Util {
       currentVersion = versionParts[0] + "-" + versionParts[1];
     }
 
-    Pattern versionPattern = Pattern.compile(YBA_VERSION_REGEX);
-    Matcher versionMatcher = versionPattern.matcher(currentVersion);
-
+    Matcher versionMatcher = YBA_VERSION_PATTERN.matcher(currentVersion);
     if (versionMatcher.find()) {
       String[] v1Numbers = versionMatcher.group(1).split("\\.");
       int minorVersion = Integer.parseInt(v1Numbers[1]);
@@ -710,9 +734,8 @@ public class Util {
       v2 = v2Parts[0] + "-" + v2Parts[1];
     }
 
-    Pattern versionPattern = Pattern.compile(YBA_VERSION_REGEX);
-    Matcher v1Matcher = versionPattern.matcher(v1);
-    Matcher v2Matcher = versionPattern.matcher(v2);
+    Matcher v1Matcher = YBA_VERSION_PATTERN.matcher(v1);
+    Matcher v2Matcher = YBA_VERSION_PATTERN.matcher(v2);
 
     if (v1Matcher.find() && v2Matcher.find()) {
       String[] v1Numbers = v1Matcher.group(1).split("\\.");
@@ -964,6 +987,16 @@ public class Util {
   }
 
   /**
+   * Whether a tserver registry entry is on one of the given IPs. It checks the private RPC host as
+   * well as the reported host (the broadcast address, if any), because a Kubernetes {@code
+   * serverBroadcastAddress} override broadcasts the host machine's IP, which YBA does not record.
+   */
+  public static boolean isTServerOnIps(ServerInfo server, Set<String> ips) {
+    return ips.contains(server.getHost())
+        || (server.getPrivateRpcHost() != null && ips.contains(server.getPrivateRpcHost()));
+  }
+
+  /**
    * Maps each node's {@code secondary_private_ip} to its {@code private_ip}. Dual-NIC servers
    * advertise their secondary IP, while YBA reaches them by their private IP. Nodes without a
    * secondary IP, or with the same IP for both, are skipped.
@@ -1074,6 +1107,16 @@ public class Util {
       throw new RuntimeException("Failed to create " + dirPath);
     }
     return dirPath;
+  }
+
+  // Older YBA versions restored files from the DB as 0400, which makes in-place rewrites fail with
+  // "Permission denied" (PLAT-23953).
+  public static void ensureOwnerWritable(Path file) throws IOException {
+    if (Files.exists(file) && !Files.isWritable(file)) {
+      Set<PosixFilePermission> permissions = new HashSet<>(Files.getPosixFilePermissions(file));
+      permissions.add(PosixFilePermission.OWNER_WRITE);
+      Files.setPosixFilePermissions(file, permissions);
+    }
   }
 
   public static String getNodeHomeDir(UUID universeUUID, NodeDetails node) {
@@ -1252,8 +1295,6 @@ public class Util {
     if (userIntent.instanceTags != null) {
       spec.setInstanceTags(new HashMap<>(userIntent.instanceTags));
     }
-    spec.setEnableLoadBalancer(userIntent.enableLB);
-    spec.setExposingServiceState(userIntent.enableExposingService);
     spec.setHelmOverrides(userIntent.universeOverrides);
     if (userIntent.azOverrides != null) {
       spec.setAzHelmOverrides(new HashMap<>(userIntent.azOverrides));
@@ -1298,7 +1339,10 @@ public class Util {
       }
       UniverseDefinitionTaskParams.PerProcessDetails masterPerProcess =
           perProcess.get(UniverseTaskBase.ServerType.MASTER);
-      if (masterPerProcess != null) {
+      // V1 ignores master overrides when non-dedicated, but ProviderSpecification.validate rejects
+      // them. The flat master fields are still converted: create rejects them as V1 does, but an
+      // edit drops them for a provider that already runs nodes, where legacy V1 returns a 400.
+      if (masterPerProcess != null && userIntent.dedicatedNodes) {
         if (masterSpec == null) {
           masterSpec = HierarchicalNodesSpec.NodeSpec.empty();
         }
@@ -1322,6 +1366,10 @@ public class Util {
             regionNodesSpec.getOrCreateDescendant(az.getCode());
         applyAzOverridesToNodesSpec(entry.getValue(), azNodesSpec);
       }
+    }
+    if (!userIntent.dedicatedNodes) {
+      // Ignored like the root per-process master override above.
+      rootNodesSpec.clearMasterOverrides();
     }
     rootNodesSpec.clean();
     rootNodesSpec.clearEmptyDescendants();
@@ -1376,8 +1424,6 @@ public class Util {
     userIntent.instanceTags =
         spec.getInstanceTags() == null ? new HashMap<>() : new HashMap<>(spec.getInstanceTags());
     userIntent.awsArnString = spec.getAwsInstanceProfile();
-    userIntent.enableLB = spec.isEnableLoadBalancer();
-    userIntent.enableExposingService = spec.getExposingServiceState();
     userIntent.universeOverrides = spec.getHelmOverrides();
 
     userIntent.azOverrides =
@@ -2024,7 +2070,9 @@ public class Util {
 
   public static Provider getProviderForNode(NodeDetails nodeDetails, Cluster cluster) {
     if (!cluster.userIntent.isMulticloudSupport()) {
-      return getSingleProvider(cluster);
+      return cluster
+          .getProviderOfNodeOutsidePlacement(nodeDetails)
+          .orElseGet(() -> getSingleProvider(cluster));
     }
     return Provider.getOrBadRequest(cluster.getProviderUUIDForNode(nodeDetails));
   }
@@ -2054,17 +2102,30 @@ public class Util {
    * @return the path to "yb-data/" folder on the node
    */
   public static String getDataDirectoryPath(Universe universe, NodeDetails node, Config config) {
-    String dataDirPath = config.getString("yb.support_bundle.default_mount_point_prefix") + "0";
+    Provider provider = Util.getProviderForNode(node, universe);
     Cluster cluster = universe.getCluster(node.placementUuid);
-    Provider provider = getProviderForNode(node, cluster);
+    return getDataDirectoryPath(provider, cluster.userIntent, node, config);
+  }
 
+  /**
+   * Gets the path to "yb-data/" folder on the node (Ex: "/mnt/d0", "/mnt/disk0")
+   *
+   * @param provider
+   * @param userIntent
+   * @param node
+   * @param config
+   * @return the path to "yb-data/" folder on the node
+   */
+  public static String getDataDirectoryPath(
+      Provider provider, UserIntent userIntent, NodeDetails node, Config config) {
+    String dataDirPath = config.getString("yb.support_bundle.default_mount_point_prefix") + "0";
     if (provider.getCloudCode() == CloudType.onprem) {
       // On prem universes:
       // Onprem universes have to specify the mount points for the volumes at the time of provider
       // creation itself.
       // This is stored at universe.cluster.userIntent.deviceInfo.mountPoints
       try {
-        String mountPoints = cluster.userIntent.evaluateDeviceInfoForNode(node).mountPoints;
+        String mountPoints = userIntent.evaluateDeviceInfoForNode(node).mountPoints;
         dataDirPath = mountPoints.split(",")[0];
       } catch (Exception e) {
         log.error(String.format("On prem invalid mount points. Defaulting to %s", dataDirPath), e);
@@ -2114,22 +2175,34 @@ public class Util {
     return ipValidator.isValidInet4Address(maybeIp) || ipValidator.isValidInet6Address(maybeIp);
   }
 
-  /** Get randomly generated password inline with YB's password policy */
+  private static final String RANDOM_PASSWORD_CHARS =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+  private static final SecureRandom RANDOM_PASSWORD_SOURCE = new SecureRandom();
+
+  /**
+   * A random password that meets the default password policy: 16 letters and digits plus a special
+   * character, a lower and an upper case letter and a digit, in random order. Decoding random bytes
+   * as UTF-8 instead produced the default disallowed character (`) in about 6% of passwords.
+   */
   public static String getRandomPassword() {
-    byte[] password = new byte[16];
-    new Random().nextBytes(password);
-    String generatedPassword = new String(password, Charset.forName("UTF-8"));
-    // To be consistent with password policy
-    Integer randomInt = new Random().nextInt(26);
-    String lowercaseLetter = String.valueOf((char) (randomInt + 'a'));
-    String uppercaseLetter = lowercaseLetter.toUpperCase();
-    generatedPassword +=
-        (SPECIAL_CHARACTERS_STRING_LIST.get(
-                new Random().nextInt(SPECIAL_CHARACTERS_STRING_LIST.size()))
-            + lowercaseLetter
-            + uppercaseLetter
-            + String.valueOf(randomInt));
-    return generatedPassword;
+    List<String> chars = new ArrayList<>();
+    for (int i = 0; i < 16; i++) {
+      chars.add(randomCharOf(RANDOM_PASSWORD_CHARS));
+    }
+    // One of each kind the password policy requires.
+    chars.add(
+        SPECIAL_CHARACTERS_STRING_LIST.get(
+            RANDOM_PASSWORD_SOURCE.nextInt(SPECIAL_CHARACTERS_STRING_LIST.size())));
+    chars.add(randomCharOf("abcdefghijklmnopqrstuvwxyz"));
+    chars.add(randomCharOf("ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+    chars.add(randomCharOf("0123456789"));
+    Collections.shuffle(chars, RANDOM_PASSWORD_SOURCE);
+    return String.join("", chars);
+  }
+
+  private static String randomCharOf(String alphabet) {
+    return String.valueOf(alphabet.charAt(RANDOM_PASSWORD_SOURCE.nextInt(alphabet.length())));
   }
 
   /**
@@ -2648,5 +2721,65 @@ public class Util {
     // Universe can't have both migrated and non-migrated so we can check any.
     return universe.getUniverseDetails().clusters.stream()
         .anyMatch(c -> c.userIntent.isMulticloudSupport());
+  }
+
+  // For backward compatibility we need to choose single provider deterministically.
+  public static UUID getDefaultProviderUUID(Universe universe) {
+    return getDefaultProviderUUID(universe.getUniverseDetails());
+  }
+
+  // For backward compatibility we need to choose single provider deterministically.
+  public static UUID getDefaultProviderUUID(UniverseDefinitionTaskParams taskParams) {
+    return getDefaultProviderUUID(taskParams.getPrimaryCluster());
+  }
+
+  // For backward compatibility we need to choose single provider deterministically.
+  // Prefers providers that have at least one AZ in the overall placement; a provider listed in
+  // the user intent but unused by the placement has no regions to pick from.
+  public static UUID getDefaultProviderUUID(Cluster cluster) {
+    List<UUID> providerUUIDs =
+        cluster.userIntent.getAllProviderUUIDs().stream().sorted().collect(Collectors.toList());
+    if (CollectionUtils.isEmpty(providerUUIDs)) {
+      throw new IllegalStateException("No providers for cluster " + cluster.uuid);
+    }
+    PlacementInfo placementInfo = cluster.getOverallPlacement();
+    if (placementInfo != null) {
+      Set<UUID> placedProviders =
+          placementInfo.azInfoStream().map(az -> az.cloud.uuid).collect(Collectors.toSet());
+      Optional<UUID> placed = providerUUIDs.stream().filter(placedProviders::contains).findFirst();
+      if (placed.isPresent()) {
+        return placed.get();
+      }
+    }
+    return providerUUIDs.get(0);
+  }
+
+  public static UUID getFirstRegionUUID(@NotNull Cluster cluster) {
+    if (!CollectionUtils.isEmpty(cluster.userIntent.regionList)) {
+      // Keeping old behavior for compatibility.
+      return cluster.userIntent.regionList.get(0);
+    }
+    // For V2 the regionList may be absent since it is not needed anymore.
+    // Placement order isn't stable and a multicloud cluster spans several providers, so pick the
+    // region of the default provider with the lowest code.
+    UUID providerUUID = getDefaultProviderUUID(cluster);
+    PlacementInfo placementInfo = cluster.getOverallPlacement();
+    if (placementInfo == null) {
+      throw new NoSuchElementException("No placement for cluster " + cluster.uuid);
+    }
+    return placementInfo.cloudList.stream()
+        .filter(cloud -> providerUUID.equals(cloud.uuid))
+        .flatMap(cloud -> cloud.regionList.stream())
+        .min(
+            Comparator.comparing(
+                (PlacementRegion r) -> r.code, Comparator.nullsLast(Comparator.naturalOrder())))
+        .map(r -> r.uuid)
+        .orElseThrow(
+            () ->
+                new NoSuchElementException(
+                    "No regions of provider "
+                        + providerUUID
+                        + " in placement for cluster "
+                        + cluster.uuid));
   }
 }

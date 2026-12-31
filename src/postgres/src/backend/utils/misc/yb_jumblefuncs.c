@@ -18,6 +18,9 @@
   */
 #include "postgres.h"
 
+#include <limits.h>
+
+#include "access/htup_details.h"
 #include "access/transam.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
@@ -25,6 +28,7 @@
 #include "nodes/extensible.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/plannodes.h"
+#include "optimizer/planner.h"
 #include "parser/parsetree.h"
 #include "parser/scansup.h"
 #include "utils/lsyscache.h"
@@ -912,8 +916,7 @@ _jumbleRowCompareExpr(YbJumbleState *jstate, Node *node)
 {
 	RowCompareExpr *expr = (RowCompareExpr *) node;
 
-	/* JUMBLE_FIELD(cmptype); */
-	JUMBLE_FIELD(rctype);
+	JUMBLE_FIELD(cmptype);
 	JUMBLE_NODE(largs);
 	JUMBLE_NODE(rargs);
 }
@@ -2106,8 +2109,7 @@ _jumbleInsertStmt(YbJumbleState *jstate, Node *node)
 	JUMBLE_NODE(cols);
 	JUMBLE_NODE(selectStmt);
 	JUMBLE_NODE(onConflictClause);
-	/* JUMBLE_NODE(returningClause); */
-	JUMBLE_NODE(returningList);
+	JUMBLE_NODE(returningClause);
 	JUMBLE_NODE(withClause);
 	JUMBLE_FIELD(override);
 }
@@ -2120,8 +2122,7 @@ _jumbleDeleteStmt(YbJumbleState *jstate, Node *node)
 	JUMBLE_NODE(relation);
 	JUMBLE_NODE(usingClause);
 	JUMBLE_NODE(whereClause);
-	/* JUMBLE_NODE(returningClause); */
-	JUMBLE_NODE(returningList);
+	JUMBLE_NODE(returningClause);
 	JUMBLE_NODE(withClause);
 }
 
@@ -2134,8 +2135,7 @@ _jumbleUpdateStmt(YbJumbleState *jstate, Node *node)
 	JUMBLE_NODE(targetList);
 	JUMBLE_NODE(whereClause);
 	JUMBLE_NODE(fromClause);
-	/* JUMBLE_NODE(returningClause); */
-	JUMBLE_NODE(returningList);
+	JUMBLE_NODE(returningClause);
 	JUMBLE_NODE(withClause);
 }
 
@@ -3264,9 +3264,9 @@ _jumbleAlterSystemStmt(YbJumbleState *jstate, Node *node)
 }
 
 static void
-_jumbleClusterStmt(YbJumbleState *jstate, Node *node)
+_jumbleRepackStmt(YbJumbleState *jstate, Node *node)
 {
-	ClusterStmt *expr = (ClusterStmt *) node;
+	RepackStmt *expr = (RepackStmt *) node;
 
 	JUMBLE_NODE(relation);
 	JUMBLE_STRING(indexname);
@@ -3612,7 +3612,6 @@ _jumbleModifyTable(YbJumbleState *jstate, Node *node)
 	JUMBLE_FIELD(canSetTag);
 	JUMBLE_FIELD(nominalRelation);
 	JUMBLE_FIELD(rootRelation);
-	JUMBLE_FIELD(partColsUpdated);
 	JUMBLE_NODE(resultRelations);
 	JUMBLE_NODE(updateColnosLists);
 	JUMBLE_NODE(withCheckOptionLists);
@@ -4500,11 +4499,9 @@ _jumbleHash(YbJumbleState *jstate, Node *node)
 	{
 		char	   *skewTableName = expr->ybSkewTableName;
 
+		/* Don't store it on the node: the executor must not modify the plan. */
 		if (skewTableName == NULL)
-		{
 			skewTableName = get_rel_name(expr->skewTable);
-			expr->ybSkewTableName = skewTableName;
-		}
 
 		if (skewTableName != NULL)
 			AppendJumble(jstate, (const unsigned char *) skewTableName,
@@ -5540,8 +5537,8 @@ YbJumbleNode(YbJumbleState *jstate, Node *node)
 		case T_AlterSystemStmt:
 			_jumbleAlterSystemStmt(jstate, expr);
 			break;
-		case T_ClusterStmt:
-			_jumbleClusterStmt(jstate, expr);
+		case T_RepackStmt:
+			_jumbleRepackStmt(jstate, expr);
 			break;
 		case T_VacuumStmt:
 			_jumbleVacuumStmt(jstate, expr);
@@ -5979,28 +5976,14 @@ YbJumbleRangeTableList(YbJumbleState *jstate, List *rtable)
 						AppendJumble(jstate, (const unsigned char *) &(rte->relid), sizeof(rte->relid));
 					else
 					{
-						char	   *relName = rte->ybScannedObjectName;
-
-						if (relName == NULL)
-						{
-							relName = get_rel_name(rte->relid);
-							rte->ybScannedObjectName = relName;
-						}
+						char	   *relName = ybGetRteRelName(rte);
 
 						if (relName != NULL)
 							AppendJumble(jstate, (const unsigned char *) relName, strlen(relName));
 
 						AppendJumble(jstate, (const unsigned char *) &rtIndex, sizeof(int));
 
-						char	   *schemaName = rte->ybSchemaName;
-
-						if (schemaName == NULL)
-						{
-							Oid			schemaOid = get_rel_namespace(rte->relid);
-
-							schemaName = get_namespace_name(schemaOid);
-							rte->ybSchemaName = schemaName;
-						}
+						char	   *schemaName = ybGetRteSchemaName(rte);
 
 						if (schemaName != NULL)
 							AppendJumble(jstate, (const unsigned char *) schemaName, strlen(schemaName));
@@ -6018,13 +6001,7 @@ YbJumbleRangeTableList(YbJumbleState *jstate, List *rtable)
 						AppendJumble(jstate, (const unsigned char *) &(rte->relid), sizeof(rte->relid));
 					else
 					{
-						char	   *relName = rte->ybScannedObjectName;
-
-						if (relName == NULL && OidIsValid(rte->relid))
-						{
-							relName = get_rel_name(rte->relid);
-							rte->ybScannedObjectName = relName;
-						}
+						char	   *relName = ybGetRteRelName(rte);
 
 						if (relName != NULL)
 							AppendJumble(jstate, (const unsigned char *) relName, strlen(relName));

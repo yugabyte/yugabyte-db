@@ -13,6 +13,8 @@
 
 #include "yb/hnsw/hnsw_block_cache.h"
 
+#include <bit>
+
 #include <boost/intrusive/list.hpp>
 
 #include "yb/hnsw/block_writer.h"
@@ -105,6 +107,19 @@ void Convert(size_t flags, std::string& value, Reader& reader) {
   value = reader.ReadBytes(reader.template Read<uint64_t>()).ToBuffer();
 }
 
+// Floats are stored as their bits, since writers convert the byte order of integers only.
+template <class Writer>
+requires(HasAppend<uint32_t, uint32_t, Writer>)
+void Convert(size_t flags, float value, Writer& writer) {
+  writer.template Append<uint32_t>(std::bit_cast<uint32_t>(value));
+}
+
+template <class Reader>
+requires(HasRead<uint32_t, Reader>)
+void Convert(size_t flags, float& value, Reader& reader) {
+  value = std::bit_cast<float>(reader.template Read<uint32_t>());
+}
+
 template <class Converter>
 void Convert(size_t flags, RefForConverter<Converter, LayerInfo> entry, Converter& serializer) {
   ConvertField<uint64_t>(entry.size, serializer);
@@ -148,17 +163,39 @@ void Convert(size_t flags, RefForConverter<Converter, Config> config, Converter&
 //   0x01, always set: the fields of every release.
 //   0x02: every block ends with a CRC32C trailer, see kBlockTrailerSize.
 //   0x04: the tenant directory, see Header::tenant_directory_block.
-// A chunk without trailers and tenants holds 0x01 alone, which older releases read as their
-// version 1. They also read 0x03 like version 1: they find data inside a block by offsets from
-// other blocks and never read past them, so they ignore the trailers, keeping rollback possible.
+//   0x08: vector deletions, see Header::deletion_block.
+//   0x10: RaBitQ quantized vectors, see Header::rabitq.
+//   0x20: coordinates in their own blocks, see Header::coordinates_block.
+// A chunk without trailers, tenants, deletions and coordinate blocks holds 0x01 alone, which older
+// releases read as their version 1. They also read 0x03 like version 1: they find data inside a
+// block by offsets from other blocks and never read past them, so they ignore the trailers. Once
+// yb_hnsw_separate_coordinates is promoted, new chunks have 0x20 and older releases reject them.
 constexpr uint8_t kFooterBase = 0x01;
 constexpr uint8_t kFooterBlockTrailers = 0x02;
 constexpr uint8_t kFooterTenantDirectory = 0x04;
-constexpr uint8_t kFooterKnownFlags = kFooterBase | kFooterBlockTrailers | kFooterTenantDirectory;
+constexpr uint8_t kFooterDeletions = 0x08;
+constexpr uint8_t kFooterRaBitQ = 0x10;
+constexpr uint8_t kFooterCoordinateBlocks = 0x20;
+constexpr uint8_t kFooterKnownFlags =
+    kFooterBase | kFooterBlockTrailers | kFooterTenantDirectory | kFooterDeletions |
+    kFooterRaBitQ | kFooterCoordinateBlocks;
 
 uint8_t FooterFlags(const Header& header, HasBlockTrailers has_block_trailers) {
   return kFooterBase | (has_block_trailers ? kFooterBlockTrailers : 0) |
-         (header.num_tenant_directory_blocks ? kFooterTenantDirectory : 0);
+         (header.num_tenant_directory_blocks ? kFooterTenantDirectory : 0) |
+         (header.num_deletions ? kFooterDeletions : 0) |
+         (header.rabitq ? kFooterRaBitQ : 0) |
+         (header.coordinates_amount_per_block ? kFooterCoordinateBlocks : 0);
+}
+
+template <class Converter>
+void Convert(
+    size_t flags, RefForConverter<Converter, RaBitQHeader> rabitq, Converter& serializer) {
+  ConvertField<uint64_t>(rabitq.distance_kind, serializer);
+  ConvertField<uint64_t>(rabitq.seed, serializer);
+  ConvertVector(flags, rabitq.centroid, serializer);
+  ConvertField<uint64_t>(rabitq.code_block, serializer);
+  ConvertField<uint64_t>(rabitq.code_amount_per_block, serializer);
 }
 
 template <class Converter>
@@ -177,6 +214,26 @@ void Convert(size_t flags, RefForConverter<Converter, Header> header, Converter&
     ConvertField<uint64_t>(header.tenant_directory_block, serializer);
     ConvertField<uint64_t>(header.num_tenant_directory_blocks, serializer);
     ConvertVector(flags, header.tenant_directory_boundaries, serializer);
+  }
+  if (flags & kFooterDeletions) {
+    ConvertField<uint64_t>(header.num_deletions, serializer);
+    ConvertField<uint64_t>(header.deletion_bits, serializer);
+    ConvertField<uint64_t>(header.deletion_block, serializer);
+    ConvertField<uint64_t>(header.deletion_filter_bits, serializer);
+    ConvertField<uint64_t>(header.deletion_filter_block, serializer);
+    ConvertField<uint64_t>(header.deletion_filter_size, serializer);
+  }
+  if (flags & kFooterCoordinateBlocks) {
+    ConvertField<uint64_t>(header.coordinates_block, serializer);
+    ConvertField<uint64_t>(header.coordinates_amount_per_block, serializer);
+  }
+  if (flags & kFooterRaBitQ) {
+    if constexpr (HasRead<uint64_t, Converter>) {
+      Convert(flags, header.rabitq.emplace(), serializer);
+    } else {
+      // SerializedSize also counts the fields of a header without them.
+      Convert(flags, header.rabitq ? *header.rabitq : RaBitQHeader(), serializer);
+    }
   }
 }
 
@@ -295,8 +352,12 @@ struct CachedBlock {
 
   void Init(BlockCache& cache_, DataBlock&& context_data, size_t block_end) {
     Init(cache_, context_data.size, block_end);
+    // An empty deletion block without a trailer is never taken, and the cache rejects an entry that
+    // takes no space.
+    if (!size) {
+      return;
+    }
 
-    DCHECK_GT(context_data.size, 0);
     bool has_data;
     {
       std::lock_guard lock(mutex);
@@ -310,6 +371,7 @@ struct CachedBlock {
 
   // The caller should call Release only if this succeeds.
   Result<const std::byte*> Take(RandomAccessFile& file, HasBlockTrailers has_trailer) {
+    DCHECK_GT(size, 0);
     cache->metrics().query->Increment();
 
     UniqueLock lock(mutex);
@@ -461,6 +523,7 @@ FileBlockCache::FileBlockCache(
   }
   has_block_trailers_ = HasBlockTrailers(
       builder->has_block_trailers() && !FLAGS_TEST_yb_hnsw_ignore_block_trailers);
+  block_trailer_size_ = builder->has_block_trailers() ? kBlockTrailerSize : 0;
   auto& blocks = builder->blocks();
   size_t total_size = 0;
   size_t index = 0;
@@ -524,6 +587,7 @@ Result<Header> FileBlockCache::Load() {
       reader.Left(), SerializedSize(Header(), flags), Corruption, "Footer size too small");
   has_block_trailers_ = HasBlockTrailers(
       (flags & kFooterBlockTrailers) && !FLAGS_TEST_yb_hnsw_ignore_block_trailers);
+  block_trailer_size_ = (flags & kFooterBlockTrailers) ? kBlockTrailerSize : 0;
   Deserialize(flags, header, reader);
   AllocateBlocks(reader.Left() / sizeof(uint64_t));
   size_t prev_end = 0;
@@ -541,6 +605,10 @@ Result<const std::byte*> FileBlockCache::Take(size_t index) {
 
 void FileBlockCache::Release(size_t index) {
   blocks_[index].Release();
+}
+
+size_t FileBlockCache::BlockContentsSize(size_t index) const {
+  return blocks_[index].size - block_trailer_size_;
 }
 
 BlockCache::BlockCache(

@@ -16,6 +16,7 @@
 #include "yb/client/async_rpc.h"
 #include "yb/client/client.h"
 #include "yb/client/client_error.h"
+#include "yb/client/client_utils.h"
 #include "yb/client/error.h"
 #include "yb/client/error_collector.h"
 #include "yb/client/yb_op.h"
@@ -84,11 +85,11 @@ void YBSession::RestartNonTxnReadPoint(const Restart restart) {
 }
 
 void YBSession::SetReadPoint(const ReadHybridTime& read_time, const TabletId& tablet_id) {
-  ConsistentReadPoint::HybridTimeMap local_limits;
-  if (!tablet_id.empty()) {
-    local_limits.emplace(tablet_id, read_time.local_limit);
-  }
-  read_point()->SetReadTime(read_time, std::move(local_limits));
+  SetReadPointTabletReadTime(*read_point(), read_time, tablet_id);
+}
+
+void YBSession::ResetReadPoint() {
+  SetReadPoint({});
 }
 
 bool YBSession::IsRestartRequired() {
@@ -164,6 +165,7 @@ internal::BatcherPtr CreateBatcher(
       config.client, session, config.transaction, config.read_point(), config.force_consistent_read,
       config.leader_term, config.arena);
   batcher->SetRejectionScoreSource(config.rejection_score_source);
+  batcher->SetYsqlLeaseEpoch(config.ysql_lease_epoch);
   return batcher;
 }
 
@@ -234,8 +236,7 @@ void FlushBatcherAsync(
     const internal::BatcherPtr& batcher, FlushCallback callback,
     YBSession::BatcherConfig batcher_config,
     const internal::IsWithinTransactionRetry is_within_transaction_retry) {
-  batcher->set_allow_local_calls_in_curr_thread(
-      batcher_config.allow_local_calls_in_curr_thread);
+  batcher->set_local_call_thread_mode(batcher_config.local_call_thread_mode);
   batcher->FlushAsync(
       std::bind(
           &BatcherFlushDone, batcher, _1, std::move(callback), batcher_config),
@@ -288,12 +289,12 @@ void YBSession::FlushFinished(internal::BatcherPtr batcher) {
   CHECK_EQ(flushed_batchers_.erase(batcher), 1);
 }
 
-bool YBSession::allow_local_calls_in_curr_thread() const {
-  return batcher_config_.allow_local_calls_in_curr_thread;
+rpc::LocalCallThreadMode YBSession::local_call_thread_mode() const {
+  return batcher_config_.local_call_thread_mode;
 }
 
-void YBSession::set_allow_local_calls_in_curr_thread(bool flag) {
-  batcher_config_.allow_local_calls_in_curr_thread = flag;
+void YBSession::set_local_call_thread_mode(rpc::LocalCallThreadMode value) {
+  batcher_config_.local_call_thread_mode = value;
 }
 
 void YBSession::SetInTxnLimit(HybridTime value) {

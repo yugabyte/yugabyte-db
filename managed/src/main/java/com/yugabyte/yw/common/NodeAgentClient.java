@@ -20,12 +20,14 @@ import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.config.impl.NodeAgentAllowedTlsCiphersValidator;
 import com.yugabyte.yw.common.logging.LogUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.NodeAgent.State;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeExporterSystemdLevel;
 import com.yugabyte.yw.models.helpers.YBAError;
 import com.yugabyte.yw.nodeagent.AbortTaskRequest;
@@ -75,6 +77,8 @@ import com.yugabyte.yw.nodeagent.SubmitTaskRequest;
 import com.yugabyte.yw.nodeagent.SubmitTaskResponse;
 import com.yugabyte.yw.nodeagent.UpdateRequest;
 import com.yugabyte.yw.nodeagent.UpdateResponse;
+import com.yugabyte.yw.nodeagent.UpdateServerConfigRequest;
+import com.yugabyte.yw.nodeagent.UpdateServerConfigResponse;
 import com.yugabyte.yw.nodeagent.UpgradeInfo;
 import com.yugabyte.yw.nodeagent.UploadFileRequest;
 import com.yugabyte.yw.nodeagent.UploadFileResponse;
@@ -143,6 +147,7 @@ import javax.net.ssl.SSLException;
 import lombok.Builder;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.collections4.queue.CircularFifoQueue;
 import org.apache.commons.lang3.StringUtils;
@@ -159,6 +164,10 @@ public class NodeAgentClient {
   public static final String NODE_AGENT_SERVICE_CONFIG_FILE = "node_agent/service_config.json";
   public static final int FILE_UPLOAD_CHUNK_SIZE_BYTES = 4096;
   public static final int MAX_TRANSIENT_FAILURES = 2;
+  public static final String YBA_TOKEN_ISSUER = "https://www.yugabyte.com";
+  public static final String YBA_TOKEN_SUBJECT = "Platform";
+  // Passed as env to the python process so that the JWT is not visible in the process cmdline.
+  public static final String NODE_AGENT_AUTH_TOKEN_ENV = "node_agent_auth_token";
   // Cap captured node-agent output included in task failures shown in the UI.
   private static final int MAX_ERROR_OUTPUT_CHARS = 4000;
   // Node-agent can stream a single chunk up to ~1MB; cap each stored line.
@@ -215,7 +224,7 @@ public class NodeAgentClient {
                     channel.shutdown();
                   }
                 })
-            .expireAfterAccess(10, TimeUnit.MINUTES);
+            .expireAfterAccess(Duration.ofMinutes(10));
     if (confGetter.getGlobalConf(GlobalConfKeys.nodeAgentIgnoreConnectionCacheSize)) {
       // Only LRU is effective.
       log.debug("Ignoring max cache size for node agent client connections");
@@ -714,8 +723,8 @@ public class NodeAgentClient {
   public static String getNodeAgentJWT(NodeAgent nodeAgent, Duration tokenLifetime) {
     PrivateKey privateKey = nodeAgent.getSignerPrivateKey();
     return Jwts.builder()
-        .setIssuer("https://www.yugabyte.com")
-        .setSubject("Platform")
+        .setIssuer(YBA_TOKEN_ISSUER)
+        .setSubject(YBA_TOKEN_SUBJECT)
         .setExpiration(Date.from(Instant.now().plusSeconds(tokenLifetime.getSeconds())))
         .signWith(privateKey, SignatureAlgorithm.RS512)
         .compact();
@@ -730,7 +739,7 @@ public class NodeAgentClient {
   }
 
   public void addNodeAgentClientParams(
-      NodeAgent nodeAgent, List<String> cmdParams, Map<String, String> redactedVals) {
+      NodeAgent nodeAgent, List<String> cmdParams, Map<String, String> envVars) {
     Duration tokenLifetime = confGetter.getGlobalConf(GlobalConfKeys.nodeAgentTokenLifetime);
     String token = getNodeAgentJWT(nodeAgent, tokenLifetime);
     cmdParams.add("--node_agent_ip");
@@ -741,9 +750,7 @@ public class NodeAgentClient {
     cmdParams.add(nodeAgent.getCaCertFilePath().toString());
     cmdParams.add("--node_agent_home");
     cmdParams.add(nodeAgent.getHome());
-    cmdParams.add("--node_agent_auth_token");
-    cmdParams.add(token);
-    redactedVals.put(token, "REDACTED");
+    envVars.put(NODE_AGENT_AUTH_TOKEN_ENV, token);
   }
 
   /**
@@ -1202,6 +1209,38 @@ public class NodeAgentClient {
     UpdateResponse response =
         stub.update(UpdateRequest.newBuilder().setState(State.UPGRADED.name()).build());
     return response.getHome();
+  }
+
+  /**
+   * Returns the TLS cipher suites node agents must accept, from {@code
+   * yb.node_agent.server.tls_cipher_suites}, trimmed and without blanks or duplicates. Empty means
+   * the default.
+   */
+  public static List<String> getAllowedTlsCiphers(RuntimeConfGetter confGetter) {
+    List<String> ciphers =
+        confGetter.getGlobalConf(GlobalConfKeys.nodeAgentServerAllowedTlsCiphers);
+    if (CollectionUtils.isEmpty(ciphers)) {
+      return List.of();
+    }
+    return NodeAgentAllowedTlsCiphersValidator.validate(
+        ciphers, confGetter.getStaticConf().getBoolean(CommonUtils.FIPS_ENABLED));
+  }
+
+  /**
+   * Sets the TLS cipher suites the node agent accepts. The node agent saves them and applies them
+   * when it restarts. Node agents older than this RPC fail with UNIMPLEMENTED.
+   *
+   * @return the cipher suites saved on the node agent.
+   */
+  public List<String> updateServerConfig(NodeAgent nodeAgent, List<String> tlsCipherSuites) {
+    ManagedChannel channel = getManagedChannel(nodeAgent, true);
+    UpdateServerConfigResponse response =
+        NodeAgentGrpc.newBlockingStub(channel)
+            .updateServerConfig(
+                UpdateServerConfigRequest.newBuilder()
+                    .addAllTlsCipherSuites(tlsCipherSuites)
+                    .build());
+    return response.getTlsCipherSuitesList();
   }
 
   public void abortTask(NodeAgent nodeAgent, String taskId) {

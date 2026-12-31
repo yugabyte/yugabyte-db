@@ -461,6 +461,16 @@ public class Universe extends Model {
     return rawList.stream().peek(Universe::fillUniverseDetails).collect(Collectors.toSet());
   }
 
+  /** Which of the given universe UUIDs exist. Fetches only the IDs, not the universe details. */
+  public static Set<UUID> getExistingUUIDs(Collection<UUID> uuids) {
+    if (uuids.isEmpty()) {
+      return Collections.emptySet();
+    }
+    ExpressionList<Universe> query = find.query().where();
+    CommonUtils.appendInClause(query, "universeUUID", uuids);
+    return new HashSet<>(query.findIds());
+  }
+
   public static Set<Universe> getUniversesForSwamperConfigUpdate() {
     List<Universe> rawList = find.query().where().eq("swamperConfigWritten", false).findList();
     return rawList.stream().peek(Universe::fillUniverseDetails).collect(Collectors.toSet());
@@ -485,7 +495,12 @@ public class Universe extends Model {
     return getOrHttpError(universeUUID, NOT_FOUND);
   }
 
-  public static Optional<Universe> maybeGet(UUID universeUUID) {
+  public static Optional<Universe> maybeGet(@Nullable UUID universeUUID) {
+    // A null UUID is a reference to a universe that no longer exists, e.g., the source or target
+    // of an xCluster config whose universe is destroyed. Ebean throws NPE on a null id.
+    if (universeUUID == null) {
+      return Optional.empty();
+    }
     // Find the universe.
     Universe universe = find.byId(universeUUID);
     if (universe == null) {
@@ -1265,6 +1280,47 @@ public class Universe extends Model {
    */
   public Cluster getCluster(UUID clusterUUID) {
     return getUniverseDetails().getClusterByUuid(clusterUUID);
+  }
+
+  /**
+   * Intent of {@code node}'s cluster that knows the node's provider. An edit that adds a provider
+   * creates nodes in it before the stored intent is updated; for such a node the edit's target
+   * intent from the state transition details is returned. Falls back to the stored intent.
+   *
+   * @throws IllegalStateException if neither the stored nor the target state has the cluster
+   */
+  public UserIntent getUserIntentForNode(NodeDetails node) {
+    Cluster stored = getCluster(node.placementUuid);
+    Optional<UUID> outsideProvider =
+        stored == null
+            ? Optional.ofNullable(node.azUuid)
+                .flatMap(AvailabilityZone::maybeGet)
+                .map(az -> az.getProvider().getUuid())
+            : stored.getProviderOfNodeOutsidePlacement(node).map(Provider::getUuid);
+    if (stored != null && outsideProvider.isEmpty()) {
+      return stored.userIntent;
+    }
+    UserIntent target = null;
+    if (stateTransitionDetails != null) {
+      try {
+        Cluster cluster =
+            stateTransitionDetails.getTargetUniverseDetails().getClusterByUuid(node.placementUuid);
+        target = cluster == null ? null : cluster.userIntent;
+      } catch (RuntimeException e) {
+        LOG.warn("Cannot read the target state of universe {}", getUniverseUUID(), e);
+      }
+    }
+    if (target != null
+        && (stored == null
+            || outsideProvider.isEmpty()
+            || target.getAllProviderUUIDs().contains(outsideProvider.get()))) {
+      return target;
+    }
+    if (stored == null) {
+      throw new IllegalStateException(
+          "No cluster " + node.placementUuid + " for node " + node.nodeName);
+    }
+    return stored.userIntent;
   }
 
   /**

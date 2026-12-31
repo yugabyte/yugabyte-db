@@ -85,12 +85,9 @@ ybcCostEstimate(RelOptInfo *baserel, Selectivity selectivity,
 				Cost *startup_cost, Cost *total_cost,
 				Oid index_tablespace_oid)
 {
-	if (is_seq_scan && !enable_seqscan)
-		*startup_cost = disable_cost;
-	else
-		*startup_cost = (yb_enable_optimizer_statistics ?
-						 yb_network_fetch_cost :
-						 0);
+	*startup_cost = (yb_enable_optimizer_statistics ?
+					 yb_network_fetch_cost :
+					 0);
 
 	/*
 	 * Yugabyte-specific per-tuple cost considerations:
@@ -420,7 +417,7 @@ ybcIndexCostEstimate(struct PlannerInfo *root, IndexPath *path,
 				 */
 				if (OidIsValid(clause_op) &&
 					(!yb_ignore_bool_cond_for_legacy_estimate ||
-					 !IsBooleanOpfamily(opfamily)))
+					 !IsBuiltinBooleanOpfamily(opfamily)))
 				{
 					ybcAddAttributeColumn(&scan_plan, attnum);
 					if (other_operand && IsA(other_operand, Const))
@@ -478,7 +475,7 @@ ybcIndexCostEstimate(struct PlannerInfo *root, IndexPath *path,
 					path->indexinfo->reltablespace);
 
 	/* Merge scan should not be possible in non-CBO mode. */
-	Assert(!path->yb_index_path_info.merge_scan_stream_cols);
+	Assert(!path->yb_index_path_info.merge_scan_info);
 
 	if (!yb_enable_optimizer_statistics)
 	{

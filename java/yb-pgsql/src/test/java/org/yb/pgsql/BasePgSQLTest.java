@@ -200,12 +200,6 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
         "variables at the beginning of transaction boundaries, causing erroneous results in " +
         "the test, leading to failure.";
 
-  protected static final String GUC_REPLAY_AFFECTS_QUERIES_EXEC_RESULT =
-      "Skipping this test with Connection Manager enabled. Connection Manager replays " +
-        "session variables at the transaction boundaries, which causes an extra statement to " +
-        "appear in stats or monitoring/observability methods. Since the client is unaware of " +
-        "this statement, the test fails.";
-
   protected static final String INCORRECT_CONN_STATE_BEHAVIOR =
       "Skipping this test with Connection Manager enabled. The connections may not be in the " +
         "expected state due to the way physical connections are attached and detached from " +
@@ -495,6 +489,26 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
                  "): " + sql);
       }
     }
+  }
+
+  /**
+   * Java twin of WaitForListenNotifyBootstrap (libpq_utils.h): waits until the master's
+   * LISTEN/NOTIFY bootstrap has created pg_yb_notifications and its publication in yb_system.
+   * A master that restarts or becomes leader later finds the publication and does not run the
+   * bootstrap again. A recreated cluster starts a new bootstrap.
+   */
+  protected void waitForListenNotifyBootstrap() throws Exception {
+    TestUtils.waitFor(() -> {
+      // A failed connect or query means yb_system is not up yet.
+      try (Connection c = getConnectionBuilder().withDatabase("yb_system").connect();
+          Statement s = c.createStatement()) {
+        return s.executeQuery(
+            "SELECT 1 FROM pg_publication"
+            + " WHERE pubname = 'pg_yb_notifications_publication'").next();
+      } catch (Exception e) {
+        return false;
+      }
+    }, 60000);
   }
 
   public void verifyClusterAcceptsPGConnections(long timeoutMs) throws Exception {
@@ -2329,13 +2343,28 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
   }
 
   static final Pattern roundtrips_pattern = Pattern.compile("Storage Read Requests: (\\d+)\\s*$");
+  static final Pattern storage_read_ops_pattern = Pattern.compile("Storage Read Ops: (\\d+)\\s*$");
+  static final Pattern storage_rows_scanned_pattern =
+      Pattern.compile("Storage Rows Scanned: (\\d+)\\s*$");
 
   protected Long getNumStorageRoundtrips(Statement stmt, String query) throws Exception {
+    return getExplainDistMetric(stmt, query, roundtrips_pattern);
+  }
+
+  protected Long getNumStorageReadOps(Statement stmt, String query) throws Exception {
+    return getExplainDistMetric(stmt, query, storage_read_ops_pattern);
+  }
+
+  protected Long getNumStorageRowsScanned(Statement stmt, String query) throws Exception {
+    return getExplainDistMetric(stmt, query, storage_rows_scanned_pattern);
+  }
+
+  private Long getExplainDistMetric(Statement stmt, String query, Pattern pattern)
+      throws Exception {
     try (ResultSet rs = stmt.executeQuery(
         "EXPLAIN (ANALYZE, DIST, COSTS OFF, TIMING OFF) " + query)) {
       while (rs.next()) {
-        String line = rs.getString(1);
-        Matcher m = roundtrips_pattern.matcher(line);
+        Matcher m = pattern.matcher(rs.getString(1));
         if (m.find()) {
           return Long.parseLong(m.group(1));
         }
@@ -2507,7 +2536,7 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
 
   // yb-tserver flag ysql_conn_mgr_stats_interval (stats_interval field
   // in the odyssey's config) controls the interval at which the
-  // stats gets updated (src/odyssey/sources/cron.c:332).
+  // stats gets updated (src/yb_conn_mgr/odyssey/sources/cron.c:332).
   public static final int CONNECTIONS_STATS_UPDATE_INTERVAL_SECS = 1;
 
   public static void waitForStatsToGetUpdated() throws InterruptedException {

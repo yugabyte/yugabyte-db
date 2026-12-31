@@ -38,10 +38,10 @@ class YsqlMajorUpgradeDdlBlockingTest : public YsqlMajorUpgradeTestBase {
 
  protected:
   Status SwitchToMixedMode() {
-    LOG(INFO) << "Restarting yb-tserver " << kMixedModeTserverPg15 << " in current version";
-    auto mixed_mode_pg15_tserver = cluster_->tablet_server(kMixedModeTserverPg15);
+    LOG(INFO) << "Restarting yb-tserver " << kMixedModeTserverNew << " in current version";
+    auto mixed_mode_new_tserver = cluster_->tablet_server(kMixedModeTserverNew);
     return RestartTServerInCurrentVersion(
-        *mixed_mode_pg15_tserver, /*wait_for_cluster_to_stabilize=*/true);
+        *mixed_mode_new_tserver, /*wait_for_cluster_to_stabilize=*/true);
   }
 
   Status RunDdlFunctions(std::optional<size_t> node_index, bool error_expected = false) {
@@ -161,7 +161,9 @@ class YsqlMajorUpgradeDdlBlockingTest : public YsqlMajorUpgradeTestBase {
   int matview_rows_ = 0;
 };
 
-TEST_F(YsqlMajorUpgradeDdlBlockingTest, TestDdlsDuringUpgrade) {
+INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(YsqlMajorUpgradeDdlBlockingTest);
+
+TEST_P(YsqlMajorUpgradeDdlBlockingTest, TestDdlsDuringUpgrade) {
   upgrade_state_ = UpgradeState::kBeforeUpgrade;
   ASSERT_OK(RunDdlFunctions(std::nullopt));
 
@@ -178,8 +180,8 @@ TEST_F(YsqlMajorUpgradeDdlBlockingTest, TestDdlsDuringUpgrade) {
 
   ASSERT_OK(SwitchToMixedMode());
 
-  ASSERT_OK(RunDdlFunctions(kMixedModeTserverPg15));
-  ASSERT_OK(RunDdlFunctions(kMixedModeTserverPg11));
+  ASSERT_OK(RunDdlFunctions(kMixedModeTserverNew));
+  ASSERT_OK(RunDdlFunctions(kMixedModeTserverOld));
 
   // Finalize upgrade without upgrading all tservers
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
@@ -189,7 +191,7 @@ TEST_F(YsqlMajorUpgradeDdlBlockingTest, TestDdlsDuringUpgrade) {
 }
 
 // Make sure we cannot run DDLs during a failed upgrade.
-TEST_F(YsqlMajorUpgradeDdlBlockingTest, TestFailedUpgrade) {
+TEST_P(YsqlMajorUpgradeDdlBlockingTest, TestFailedUpgrade) {
   upgrade_state_ = UpgradeState::kDuringUpgrade;
   ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
 
@@ -213,13 +215,13 @@ TEST_F(YsqlMajorUpgradeDdlBlockingTest, TestFailedUpgrade) {
   master_leader->Shutdown();
   ASSERT_OK(WaitForClusterToStabilize());
 
-  ASSERT_OK(RunDdlFunctions(kMixedModeTserverPg11));
+  ASSERT_OK(RunDdlFunctions(kMixedModeTserverOld));
 }
 
 // Make sure we can upgrade even when postgres, and system_platform databases do not exist.
 // Make sure prechecks fail if yugabyte database does not exist.
 // Make sure we cannot create or drop databases during the upgrade.
-TEST_F(YsqlMajorUpgradeDdlBlockingTest, CreateAndDropDBs) {
+TEST_P(YsqlMajorUpgradeDdlBlockingTest, CreateAndDropDBs) {
   {
     auto template1_conn = ASSERT_RESULT(cluster_->ConnectToDB("template1", std::nullopt));
     ASSERT_OK(template1_conn.ExecuteFormat("DROP DATABASE postgres"));
@@ -263,7 +265,7 @@ TEST_F(YsqlMajorUpgradeDdlBlockingTest, CreateAndDropDBs) {
 }
 
 // REFRESH MATERIALIZED VIEW (both normal and CONCURRENTLY) should be allowed during upgrade.
-TEST_F(YsqlMajorUpgradeDdlBlockingTest, RefreshMatviewDuringUpgrade) {
+TEST_P(YsqlMajorUpgradeDdlBlockingTest, RefreshMatviewDuringUpgrade) {
   ASSERT_OK(RunRefreshMatviewDdls(std::nullopt));
 
   // Start upgrade.
@@ -290,7 +292,7 @@ TEST_F(YsqlMajorUpgradeDdlBlockingTest, RefreshMatviewDuringUpgrade) {
 }
 
 // Make sure in-flight DDL transactions are killed by the upgrade.
-TEST_F(YsqlMajorUpgradeDdlBlockingTest, KillInFlightDDLs) {
+TEST_P(YsqlMajorUpgradeDdlBlockingTest, KillInFlightDDLs) {
   TestThreadHolder thread_holder;
 
   // Create table with a comment.
@@ -327,8 +329,7 @@ TEST_F(YsqlMajorUpgradeDdlBlockingTest, KillInFlightDDLs) {
   ASSERT_OK(PerformYsqlMajorCatalogUpgrade());
 
   // DDLs should be killed by the upgrade.
-  ASSERT_NOK_STR_CONTAINS(conn.Execute("COMMIT"),
-      "could not serialize access due to concurrent update");
+  ASSERT_NOK_STR_CONTAINS(conn.Execute("COMMIT"), "expired or aborted");
 
   // Validate rollback of the DDL.
   ASSERT_OK(check_comment("Hi"));
