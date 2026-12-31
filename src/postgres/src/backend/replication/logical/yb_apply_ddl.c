@@ -1413,10 +1413,12 @@ YbExecuteReplicatedDdl(YbReplicatedDdl *ddl, Oid subid)
 }
 
 /*
- * A replicated DDL is dropping a table that has not started its copy:
- * YbSyncTablesBeforeDdl() left none in flight.  The table no longer exists on
- * the publisher, so it would never synchronize.  Clean up what
- * RemoveSubscriptionRel() refuses to leave behind and let the drop proceed.
+ * A replicated DDL is dropping a table that has not started its copy, or a
+ * replayed publication change takes it out of the subscription:
+ * YbSyncTablesBeforeDdl() left no copy in flight.  The publisher has dropped the
+ * table or no longer publishes it, so it must not synchronize any more.  Clean up
+ * what RemoveSubscriptionRel() refuses to leave behind and let the caller remove
+ * the table.
  */
 bool
 YbReplicatedDdlDropsSync(Oid subid, Oid relid, char state)
