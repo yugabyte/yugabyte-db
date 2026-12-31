@@ -2225,7 +2225,7 @@ class PgClientSession::Impl {
     TableIds tables_to_drop(req.dropped_table_ids().begin(), req.dropped_table_ids().end());
     const auto master_time = VERIFY_RESULT(client_.AlterPublicationModifyTables(
         GetPgsqlNamespaceId(req.database_oid()), req.publication_name(), tables_to_add,
-        tables_to_drop, *metadata, context->GetClientDeadline()));
+        tables_to_drop, *metadata, clock()->Now(), context->GetClientDeadline()));
     if (master_time.is_valid()) {
       clock()->Update(master_time);
     }
@@ -3449,7 +3449,9 @@ class PgClientSession::Impl {
           // If we failed to report the status of this DDL transaction, we can just log and ignore
           // it, as the poller in the YB-Master will figure out the status of this transaction using
           // the transaction status tablet and PG catalog.
-          WARN_NOT_OK(client_.ReportYsqlDdlTxnStatus(*metadata, *commit),
+          // This tserver's clock was updated from the commit response, so it is past the commit
+          // time; propagate it to the master.
+          WARN_NOT_OK(client_.ReportYsqlDdlTxnStatus(*metadata, *commit, clock()->Now()),
                       Format("Sending ReportYsqlDdlTxnStatus call of $0 failed", *commit));
         }
 
