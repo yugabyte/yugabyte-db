@@ -134,16 +134,6 @@ public class ManageCloudFederation extends NodeTaskBase {
           target,
           CloudInfoInterface.isGcpTargetForOciNodes(provider));
     }
-    if ((sourceCloud == CloudType.oci || targets.size() > 1) && !nodeAgent.isOnYbaVersion()) {
-      // An older node-agent ignores the OCI source, reporting success on credentials that fail,
-      // and reads only a single target.
-      throw new IllegalStateException(
-          String.format(
-              "Node agent %s is at version %s, not %s. Upgrade it before federating a node on OCI"
-                  + " or one with more than one target.",
-              nodeAgent.getIp(), nodeAgent.getVersion(), Util.getYbaVersion()));
-    }
-
     log.info(
         "Configuring cloud federation on {} ({} node reaching {}) using node-agent",
         taskParams().nodeName,

@@ -16,11 +16,11 @@ import (
 func gcsHandler(audience string) *ConfigureCloudFederation {
 	return &ConfigureCloudFederation{
 		param: &pb.ConfigureCloudFederationInput{
-			SourceCloud: pb.ConfigureCloudFederationInput_AWS,
-			TargetCloud: pb.ConfigureCloudFederationInput_GCP,
-			Config: &pb.ConfigureCloudFederationInput_Gcs{
-				Gcs: &pb.GcsConfig{Audience: audience},
-			},
+			SourceCloud: pb.CloudProvider_AWS,
+			Targets: []*pb.FederationTarget{{
+				TargetCloud: pb.CloudProvider_GCP,
+				Config:      &pb.FederationTarget_Gcs{Gcs: &pb.GcsConfig{Audience: audience}},
+			}},
 		},
 	}
 }
@@ -61,15 +61,15 @@ func TestDesiredStateHash(t *testing.T) {
 func s3Handler(roleArn, audience, profile string) *ConfigureCloudFederation {
 	return &ConfigureCloudFederation{
 		param: &pb.ConfigureCloudFederationInput{
-			SourceCloud: pb.ConfigureCloudFederationInput_GCP,
-			TargetCloud: pb.ConfigureCloudFederationInput_AWS,
-			Config: &pb.ConfigureCloudFederationInput_S3{
-				S3: &pb.S3Config{
+			SourceCloud: pb.CloudProvider_GCP,
+			Targets: []*pb.FederationTarget{{
+				TargetCloud: pb.CloudProvider_AWS,
+				Config: &pb.FederationTarget_S3{S3: &pb.S3Config{
 					RoleArn:     roleArn,
 					Audience:    audience,
 					ProfileName: profile,
-				},
-			},
+				}},
+			}},
 		},
 	}
 }
@@ -95,6 +95,10 @@ func TestDesiredStateHashS3(t *testing.T) {
 	if again := mustHash(s3Handler(roleA, aud, prof), "/home/yugabyte"); base != again {
 		t.Errorf("hash not stable for identical inputs: %s vs %s", base, again)
 	}
+	// Stamped by 2026.2: a change would restart YBC on every node federated from GCP.
+	if base != "d4a997396029a0204517bdcd1037ab969977735eeab3d5f8d26206848ef4c96e" {
+		t.Errorf("GCP-source hash changed: %s", base)
+	}
 	if h := mustHash(s3Handler(roleB, aud, prof), "/home/yugabyte"); base == h {
 		t.Error("hash must change when roleArn changes")
 	}
@@ -116,7 +120,7 @@ func TestValidateS3Inputs(t *testing.T) {
 	aud := "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/a"
 	prof := "yb-cross-cloud-federation"
 
-	if err := validateS3Inputs(s3Handler(roleA, aud, prof).param.GetS3()); err != nil {
+	if err := validateS3Inputs(s3Handler(roleA, aud, prof).param.Targets[0].GetS3()); err != nil {
 		t.Errorf("valid inputs rejected: %v", err)
 	}
 	bad := []struct {
@@ -142,35 +146,27 @@ func TestValidateS3Inputs(t *testing.T) {
 }
 
 func TestDesiredStateHashTargets(t *testing.T) {
-	gcp := &pb.FederationTarget{
-		TargetCloud: pb.ConfigureCloudFederationInput_GCP,
-		Config:      &pb.FederationTarget_Gcs{Gcs: &pb.GcsConfig{Audience: testAudience}},
+	gcp := gcsHandler(testAudience).param.Targets[0]
+	aws := s3Handler(testRoleArn, testAudience, "p").param.Targets[0]
+	// No cloud pair gives one node two targets yet.
+	pair := federationDirection{pb.CloudProvider_GCP, pb.CloudProvider_GCP}
+	federationDirections[pair] = true
+	defer delete(federationDirections, pair)
+	handler := func(targets ...*pb.FederationTarget) *ConfigureCloudFederation {
+		return &ConfigureCloudFederation{param: &pb.ConfigureCloudFederationInput{
+			SourceCloud: pb.CloudProvider_GCP, Targets: targets}}
 	}
-	aws := &pb.FederationTarget{
-		TargetCloud: pb.ConfigureCloudFederationInput_AWS,
-		Config:      &pb.FederationTarget_S3{S3: s3Handler(testRoleArn, testAudience, "p").param.GetS3()},
-	}
-	hash := func(h *ConfigureCloudFederation) string {
-		got, err := h.desiredStateHash(testHome)
+	of := func(targets ...*pb.FederationTarget) string {
+		got, err := handler(targets...).desiredStateHash(testHome)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return got
 	}
-	of := func(targets ...*pb.FederationTarget) string {
-		return hash(&ConfigureCloudFederation{
-			param: &pb.ConfigureCloudFederationInput{Targets: targets}})
-	}
-	legacy := gcsHandler(testAudience)
-	legacy.param.SourceCloud = pb.ConfigureCloudFederationInput_CLOUD_PROVIDER_UNSPECIFIED
-	if of(gcp) != hash(legacy) {
-		t.Error("one target must hash like the single-target fields, or YBC is restarted")
-	}
 	if of(gcp, aws) != of(aws, gcp) || of(gcp, aws) == of(gcp) || of(gcp, aws) == of(aws) {
 		t.Error("the hash must depend on which targets are set, not on their order")
 	}
-	bad := &ConfigureCloudFederation{param: &pb.ConfigureCloudFederationInput{
-		Targets: []*pb.FederationTarget{gcp, {TargetCloud: pb.ConfigureCloudFederationInput_AWS}}}}
+	bad := handler(gcp, &pb.FederationTarget{TargetCloud: pb.CloudProvider_AWS})
 	if _, err := bad.desiredStateHash(testHome); err == nil {
 		t.Error("expected an error for a target without settings")
 	}
@@ -180,8 +176,8 @@ func TestTargetFilesPresent(t *testing.T) {
 	home := t.TempDir()
 	h := &ConfigureCloudFederation{param: &pb.ConfigureCloudFederationInput{
 		Targets: []*pb.FederationTarget{
-			{TargetCloud: pb.ConfigureCloudFederationInput_GCP},
-			{TargetCloud: pb.ConfigureCloudFederationInput_AWS},
+			{TargetCloud: pb.CloudProvider_GCP},
+			{TargetCloud: pb.CloudProvider_AWS},
 		}}}
 	write := func(path, content string) {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -273,11 +269,10 @@ func TestFederationEnvTemplate(t *testing.T) {
 // Every (source, target) pair: a node configured for any other would get credentials that cannot
 // work.
 func TestValidateFederationDirection(t *testing.T) {
-	const none, aws, gcp, oci = pb.ConfigureCloudFederationInput_CLOUD_PROVIDER_UNSPECIFIED,
-		pb.ConfigureCloudFederationInput_AWS, pb.ConfigureCloudFederationInput_GCP,
-		pb.ConfigureCloudFederationInput_OCI
-	for pair, ok := range map[[2]pb.ConfigureCloudFederationInput_CloudProvider]bool{
-		{aws, gcp}: true, {gcp, aws}: true, {oci, gcp}: true, {none, gcp}: true, {none, aws}: true,
+	const none, aws, gcp, oci = pb.CloudProvider_CLOUD_PROVIDER_UNSPECIFIED,
+		pb.CloudProvider_AWS, pb.CloudProvider_GCP, pb.CloudProvider_OCI
+	for pair, ok := range map[[2]pb.CloudProvider]bool{
+		{aws, gcp}: true, {gcp, aws}: true, {oci, gcp}: true, {none, gcp}: false, {none, aws}: false,
 		{aws, aws}: false, {gcp, gcp}: false, {aws, none}: false, {gcp, none}: false,
 		{oci, aws}: false, {aws, oci}: false, {gcp, oci}: false, {oci, oci}: false,
 	} {

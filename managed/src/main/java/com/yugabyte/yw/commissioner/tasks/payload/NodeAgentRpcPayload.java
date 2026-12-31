@@ -57,6 +57,7 @@ import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.YCQLAuditConfig;
 import com.yugabyte.yw.models.helpers.exporters.query.QueryLogConfig;
 import com.yugabyte.yw.models.helpers.telemetry.GCPCloudMonitoringConfig;
+import com.yugabyte.yw.nodeagent.CloudProvider;
 import com.yugabyte.yw.nodeagent.ConfigureCloudFederationInput;
 import com.yugabyte.yw.nodeagent.ConfigureNodeExporterInput;
 import com.yugabyte.yw.nodeagent.ConfigureServerInput;
@@ -757,16 +758,6 @@ public class NodeAgentRpcPayload {
       builder.setOciSource(ociSource(provider));
     }
     targets.forEach(t -> builder.addTargets(federationTarget(sourceCloud, t)));
-    // A node-agent that predates targets reads only the single-target fields.
-    if (builder.getTargetsCount() == 1) {
-      FederationTarget only = builder.getTargets(0);
-      builder.setTargetCloud(only.getTargetCloud());
-      if (only.hasGcs()) {
-        builder.setGcs(only.getGcs());
-      } else {
-        builder.setS3(only.getS3());
-      }
-    }
     return builder.build();
   }
 
@@ -820,14 +811,14 @@ public class NodeAgentRpcPayload {
     return OciSourceConfig.newBuilder().setIdentityDomainUrl(identityDomainUrl).build();
   }
 
-  private static ConfigureCloudFederationInput.CloudProvider toProto(CloudType cloud) {
+  private static CloudProvider toProto(CloudType cloud) {
     switch (cloud) {
       case aws:
-        return ConfigureCloudFederationInput.CloudProvider.AWS;
+        return CloudProvider.AWS;
       case gcp:
-        return ConfigureCloudFederationInput.CloudProvider.GCP;
+        return CloudProvider.GCP;
       case oci:
-        return ConfigureCloudFederationInput.CloudProvider.OCI;
+        return CloudProvider.OCI;
       default:
         throw new RuntimeException("Cross-cloud federation does not support cloud " + cloud);
     }

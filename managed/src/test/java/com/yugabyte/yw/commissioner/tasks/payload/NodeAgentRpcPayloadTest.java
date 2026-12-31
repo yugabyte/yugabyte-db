@@ -66,7 +66,6 @@ import com.yugabyte.yw.models.helpers.telemetry.ProviderType;
 import com.yugabyte.yw.nodeagent.ConfigureCloudFederationInput;
 import com.yugabyte.yw.nodeagent.InstallOtelCollectorInput;
 import java.nio.file.Paths;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -324,38 +323,29 @@ public class NodeAgentRpcPayloadTest extends FakeDBApplication {
   }
 
   @Test
-  public void federationInputRepeatsTheTargetInTheOldFieldsOnlyWhenThereIsOne() {
+  public void federationInputCarriesEveryTarget() {
     String audience = "//iam.googleapis.com/projects/1/providers/a";
-    CrossCloudFederationTarget gcs = CrossCloudFederationTarget.of(CloudType.gcp, audience, null);
-    CrossCloudFederationTarget s3 =
-        CrossCloudFederationTarget.of(CloudType.aws, audience, "arn:aws:iam::123456789012:role/r");
+    String roleArn = "arn:aws:iam::123456789012:role/r";
     // No cloud pair in the list gives one node two targets yet.
     try (MockedStatic<CrossCloudFederationDirections> directions =
         mockStatic(CrossCloudFederationDirections.class)) {
       directions
           .when(() -> CrossCloudFederationDirections.isSupported(eq(CloudType.gcp), any()))
           .thenReturn(true);
-      ConfigureCloudFederationInput one = federationInput(s3);
-      assertEquals(ConfigureCloudFederationInput.CloudProvider.AWS, one.getTargetCloud());
-      assertEquals(one.getTargets(0).getS3(), one.getS3());
-      ConfigureCloudFederationInput two = federationInput(gcs, s3);
-      assertEquals(2, two.getTargetsCount());
-      assertEquals(audience, two.getTargets(0).getGcs().getAudience());
-      assertEquals(
-          ConfigureCloudFederationInput.CloudProvider.CLOUD_PROVIDER_UNSPECIFIED,
-          two.getTargetCloud());
-      assertEquals(ConfigureCloudFederationInput.ConfigCase.CONFIG_NOT_SET, two.getConfigCase());
+      ConfigureCloudFederationInput input =
+          payload.setupConfigureCloudFederationBits(
+              universe,
+              node,
+              new ManageCloudFederation.Params(),
+              CloudType.gcp,
+              List.of(
+                  CrossCloudFederationTarget.of(CloudType.gcp, audience, null),
+                  CrossCloudFederationTarget.of(CloudType.aws, audience, roleArn)),
+              nodeAgent);
+      assertEquals(2, input.getTargetsCount());
+      assertEquals(audience, input.getTargets(0).getGcs().getAudience());
+      assertEquals(roleArn, input.getTargets(1).getS3().getRoleArn());
     }
-  }
-
-  private ConfigureCloudFederationInput federationInput(CrossCloudFederationTarget... targets) {
-    return payload.setupConfigureCloudFederationBits(
-        universe,
-        node,
-        new ManageCloudFederation.Params(),
-        CloudType.gcp,
-        Arrays.asList(targets),
-        nodeAgent);
   }
 
   @Test

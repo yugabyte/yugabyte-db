@@ -212,26 +212,24 @@ message InstallOtelCollectorOutput {
     int32 pid = 1;
 }
 
+// Clouds are named individually rather than as one direction enum: a direction is an
+// ordered pair, so enumerating them grows with the square of the number of clouds,
+// while this grows with the number of clouds.
+enum CloudProvider {
+    CLOUD_PROVIDER_UNSPECIFIED = 0;
+    AWS = 1;
+    GCP = 2;
+    OCI = 3;
+}
+
 // Input to set up cross-cloud federated IAM on a DB node, so YBC can reach backup
 // storage in a cloud the node does not run on, using the node's own identity.
 message ConfigureCloudFederationInput {
-    // Clouds are named individually rather than as one direction enum: a direction is an
-    // ordered pair, so enumerating them grows with the square of the number of clouds,
-    // while this grows with the number of clouds.
-    enum CloudProvider {
-        CLOUD_PROVIDER_UNSPECIFIED = 0;
-        AWS = 1;
-        GCP = 2;
-        OCI = 3;
-    }
+    reserved 5, 6, 8;
+    reserved "gcs", "s3", "targetCloud";
     // Cloud this node runs on. For an on-prem provider YBA detects it from the node's
-    // metadata service; it is not the provider type.
+    // metadata service; it is not the provider type. Unset when enabled is false.
     CloudProvider sourceCloud = 1;
-    // Cloud the backup storage lives in. Always differs from sourceCloud: same-cloud
-    // access is native and needs no federation. Both are unset when enabled is false.
-    // targetCloud and config repeat targets when it has one entry, for a node-agent that
-    // does not read targets; they are unset when it has several.
-    CloudProvider targetCloud = 8;
     string ybHomeDir = 2;
     // When false, federation artifacts on this node are torn down.
     bool enabled = 3;
@@ -239,20 +237,16 @@ message ConfigureCloudFederationInput {
     bool isAirgap = 4;
     // Writable temp dir provided by YBA (some nodes have a non-writable /tmp).
     string remoteTmp = 7;
-    // Settings for targetCloud.
-    oneof config {
-        GcsConfig gcs = 5;
-        S3Config s3 = 6;
-    }
     // Set only when sourceCloud is OCI.
     OciSourceConfig ociSource = 9;
-    // Every storage cloud the node federates to.
+    // The storage clouds the node federates to, at least one when enabled. Each differs from
+    // sourceCloud: same-cloud access is native and needs no federation.
     repeated FederationTarget targets = 10;
 }
 
 // One storage cloud a node federates to, with the settings for reaching it.
 message FederationTarget {
-    ConfigureCloudFederationInput.CloudProvider targetCloud = 1;
+    CloudProvider targetCloud = 1;
     oneof config {
         GcsConfig gcs = 2;
         S3Config s3 = 3;

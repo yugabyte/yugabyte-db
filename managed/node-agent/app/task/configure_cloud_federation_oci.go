@@ -71,7 +71,7 @@ func ociFipsEnabled() bool {
 }
 
 func (h *ConfigureCloudFederation) isOciSource() bool {
-	return h.param.GetSourceCloud() == pb.ConfigureCloudFederationInput_OCI
+	return h.param.GetSourceCloud() == pb.CloudProvider_OCI
 }
 
 // ociRefresherUnits reports which of the refresher's timer and service units are installed.
