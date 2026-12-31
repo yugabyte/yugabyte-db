@@ -84,7 +84,7 @@ Status PrometheusWriter::FlushScrapeTimeAggregatedValues() {
 }
 
 Status PrometheusWriter::Finish(const MetricsAggregator& metrics_aggregator) {
-  RETURN_NOT_OK(filter_status_);
+  RETURN_NOT_OK(filter_status());
   RETURN_NOT_OK(FlushPreAggregatedValues(metrics_aggregator));
   RETURN_NOT_OK(FlushScrapeTimeAggregatedValues());
   FlushHelpAndTypeIfRequested(
@@ -195,7 +195,7 @@ Status PrometheusWriter::WriteSingleEntry(
     const char* type,
     const char* description,
     std::shared_ptr<MetricPrototype> metric_prototype_holder) {
-  RETURN_NOT_OK(filter_status_);
+  RETURN_NOT_OK(filter_status());
   AggregationLevels aggregation_levels = VERIFY_RESULT(CheckFilterResult(
       prometheus_metric_filter_->GetAggregationLevels(name, default_aggregation_levels)));
 
