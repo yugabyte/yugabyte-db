@@ -10,7 +10,7 @@ For agents that want to deploy, configure and run YugabyteDB refer to instructio
 
 | Directory | What it contains |
 |---|---|
-| `src/` | Core database code: PostgreSQL fork (`src/postgres/`), YugabyteDB C++ storage engine (`src/yb/`), Odyssey connection pooler (`src/odyssey/`) |
+| `src/` | Core database code: PostgreSQL fork (`src/postgres/`), YugabyteDB C++ storage engine (`src/yb/`), Odyssey connection pooler (`src/yb_conn_mgr/odyssey/`) |
 | `java/` | Java client library, CDC connector, and DB tests |
 | `managed/` | YugabyteDB Anywhere (YBA) platform — orchestration UI, CLI, node agent, and backend (Scala/Java) |
 | `docs/` | Source files for the docs website (docs.yugabyte.com) |

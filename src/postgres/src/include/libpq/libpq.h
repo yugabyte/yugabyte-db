@@ -152,8 +152,8 @@ extern ssize_t secure_open_gssapi(Port *port);
 
 /*
  * YB: Conn Mgr maps the TLSv1/TLSv1.1/... name strings to these values in
- * src/odyssey/third_party/machinarium/sources/yb_pg_tls_link_support.c.  If a
- * security or protocol update changes this enum or the GUC name table in
+ * src/yb_conn_mgr/odyssey/third_party/machinarium/sources/yb_pg_tls_link_support.c.
+ * If a security or protocol update changes this enum or the GUC name table in
  * guc_tables.c (ssl_protocol_versions_info), update that mapping too.
  */
 enum ssl_protocol_versions

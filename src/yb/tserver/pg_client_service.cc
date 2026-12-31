@@ -59,6 +59,7 @@
 #include "yb/master/master_heartbeat.pb.h"
 #include "yb/master/sys_catalog_constants.h"
 
+#include "yb/rpc/local_call.h"
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/rpc_context.h"
 #include "yb/rpc/rpc_controller.h"
@@ -112,6 +113,7 @@ using namespace std::placeholders;
 DEFINE_UNKNOWN_uint64(pg_client_session_expiration_ms, 60000,
                       "Pg client session expiration time in milliseconds.");
 
+DECLARE_bool(pg_client_run_local_reads_on_session_thread);
 DECLARE_bool(pg_client_use_shared_memory);
 
 DEFINE_RUNTIME_int32(get_locks_status_max_retry_attempts, 5,
@@ -264,6 +266,12 @@ class LockablePgClientSession {
         shared_mem_manager_.exchange(), shared_mem_manager_.session_id(),
         [this](size_t size) {
           Touch();
+          // Destroyed after the guard, so it runs the read without the session lock, and other
+          // requests of the session do not wait for the read.
+          std::optional<rpc::DeferredLocalCall> local_call;
+          if (FLAGS_pg_client_run_local_reads_on_session_thread) {
+            local_call.emplace();
+          }
           auto guard = Guard();
           session_.ProcessSharedRequest(
               size, &exchange_runnable_->exchange(),

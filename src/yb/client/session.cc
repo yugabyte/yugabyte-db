@@ -236,8 +236,7 @@ void FlushBatcherAsync(
     const internal::BatcherPtr& batcher, FlushCallback callback,
     YBSession::BatcherConfig batcher_config,
     const internal::IsWithinTransactionRetry is_within_transaction_retry) {
-  batcher->set_allow_local_calls_in_curr_thread(
-      batcher_config.allow_local_calls_in_curr_thread);
+  batcher->set_local_call_thread_mode(batcher_config.local_call_thread_mode);
   batcher->FlushAsync(
       std::bind(
           &BatcherFlushDone, batcher, _1, std::move(callback), batcher_config),
@@ -290,12 +289,12 @@ void YBSession::FlushFinished(internal::BatcherPtr batcher) {
   CHECK_EQ(flushed_batchers_.erase(batcher), 1);
 }
 
-bool YBSession::allow_local_calls_in_curr_thread() const {
-  return batcher_config_.allow_local_calls_in_curr_thread;
+rpc::LocalCallThreadMode YBSession::local_call_thread_mode() const {
+  return batcher_config_.local_call_thread_mode;
 }
 
-void YBSession::set_allow_local_calls_in_curr_thread(bool flag) {
-  batcher_config_.allow_local_calls_in_curr_thread = flag;
+void YBSession::set_local_call_thread_mode(rpc::LocalCallThreadMode value) {
+  batcher_config_.local_call_thread_mode = value;
 }
 
 void YBSession::SetInTxnLimit(HybridTime value) {
