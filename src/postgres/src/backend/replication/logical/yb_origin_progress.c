@@ -132,10 +132,9 @@ yb_progress_key_slot(Relation rel, ReplOriginId roident)
 
 /*
  * Reads the progress persisted for roident, in the current transaction, into
- * *remote_lsn, which is InvalidXLogRecPtr when there is none.  Returns false,
- * leaving *remote_lsn unset, when this node does not persist origin progress
- * (subscriptions are disabled or the table does not exist): progress then
- * lives in memory only.
+ * *remote_lsn, which is InvalidXLogRecPtr when there is none, also because the
+ * table does not exist.  Returns false, leaving *remote_lsn unset, when
+ * subscriptions are disabled on this node: progress then lives in memory only.
  */
 bool
 YbReadOriginProgress(ReplOriginId roident, XLogRecPtr *remote_lsn)
@@ -146,11 +145,12 @@ YbReadOriginProgress(ReplOriginId roident, XLogRecPtr *remote_lsn)
 
 	if (!yb_enable_pg_subscription)
 		return false;
-	rel = yb_progress_relation(true /* missing_ok */ );
-	if (!rel)
-		return false;
 
 	*remote_lsn = InvalidXLogRecPtr;
+	rel = yb_progress_relation(true /* missing_ok */ );
+	if (!rel)
+		return true;
+
 	slot = yb_progress_key_slot(rel, roident);
 	ExecStoreVirtualTuple(slot);
 	if (YbFetchHeapTuple(rel, YBCComputeYBTupleIdFromSlot(rel, slot), &tuple))

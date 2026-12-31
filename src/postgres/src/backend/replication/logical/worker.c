@@ -6767,6 +6767,9 @@ yb_acquire_subscription_lock(void)
  * wal_sender_timeout to apply would lose its connection.  Confirm between
  * messages as well, also inside a transaction: send_feedback reports no commit
  * that has not happened here.
+ *
+ * Not inside a chunk of a streamed transaction: the worker only writes the
+ * chunk to a file, which is fast, and can confirm at its STREAM STOP.
  */
 static void
 yb_send_drain_feedback(XLogRecPtr last_received,

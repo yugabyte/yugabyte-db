@@ -1950,8 +1950,8 @@ yb_replorigin_persist(ReplOriginId node, XLogRecPtr remote_commit,
  * nothing, or the progress of a dropped origin whose ID was reused (a drop
  * clears it only on the node that runs the drop).  With nothing persisted,
  * *remote_lsn is invalid, and a logical replication worker starts from its
- * slot's confirmed position.  Returns false on a node that does not persist
- * progress, which keeps what its memory holds, as in PG.
+ * slot's confirmed position.  Returns false on a node with subscriptions
+ * disabled, which keeps what its memory holds, as in PG.
  */
 static bool
 yb_replorigin_session_load(ReplOriginId node, XLogRecPtr *remote_lsn)
