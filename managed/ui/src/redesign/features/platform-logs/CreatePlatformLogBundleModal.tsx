@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { AxiosError } from 'axios';
 import { useQuery } from 'react-query';
 import { useTranslation } from 'react-i18next';
-import { mui, YBModal } from '@yugabyte-ui-library/core';
+import { mui, yba } from '@yugabyte-ui-library/core';
 
 import { useYBToast } from '@app/redesign/features-v2/universe/create-universe/helpers/ToastUtils';
 import { TimeRangeField } from '@app/redesign/features/universe/universe-actions/support-bundle/components/TimeRangeField';
@@ -22,6 +22,7 @@ import { getEstimatedBundleBytes, toPlatformLogBundleSpec } from './platformLogB
 import { trackPlatformLogBundle } from './platformLogBundlesStore';
 
 const { Box, Divider, Typography } = mui;
+const { YBModal } = yba;
 
 const DEFAULT_TIME_RANGE: TimeRangeValue = {
   preset: TimeRangePreset.LAST_24_HOURS,
