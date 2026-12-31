@@ -236,7 +236,8 @@ is($result, qq(6), 'updates of tab1_2 replicated into tab1_2_2 correctly');
 # The AFTER trigger should have recorded the UPDATEs of tab1_2_2.
 TODO:
 {
-	local $TODO = 'YB: a replica AFTER ROW trigger on the subscriber records INSERT for a replicated UPDATE (#ISSUE_013_TRIGGER)';
+	local $TODO = 'YB: a YugabyteDB publisher streams a primary-key UPDATE as a DELETE and an INSERT, so the subscriber fires INSERT triggers (#ISSUE_013_TRIGGER)'
+	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
 $result = $node_subscriber1->safe_psql('postgres',
 	"SELECT * FROM sub1_trigger_activity ORDER BY tgtab, tgop, tgwhen, olda, newa;"
@@ -259,7 +260,8 @@ is($result, qq(sub2_tab1_2|6), 'tab1_2 updated');
 # The AFTER trigger should have recorded the updates of tab1_2.
 TODO:
 {
-	local $TODO = 'YB: a replica AFTER ROW trigger on the subscriber records INSERT for a replicated UPDATE (#ISSUE_013_TRIGGER)';
+	local $TODO = 'YB: a YugabyteDB publisher streams a primary-key UPDATE as a DELETE and an INSERT, so the subscriber fires INSERT triggers (#ISSUE_013_TRIGGER)'
+	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
 $result = $node_subscriber2->safe_psql('postgres',
 	"SELECT * FROM sub2_trigger_activity ORDER BY tgtab, tgop, tgwhen, olda, newa;"

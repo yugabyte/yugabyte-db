@@ -22,11 +22,12 @@ $node_subscriber->start;
 my $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
 my $offset = 0;
 
-# YB: under REPLICA IDENTITY FULL, PostgreSQL rejects an UPDATE or DELETE on a
-# table whose column list leaves a column out.  These tests expect each table's
-# default replica identity, so a publisher whose yb_default_replica_identity is
-# FULL creates this test's tables with DEFAULT.  The harness resets the
-# database's settings before the next test.
+# YB: PostgreSQL refuses UPDATE and DELETE on a table with REPLICA IDENTITY
+# FULL when a publication's column list leaves out one of its columns, and these
+# tests run both on such tables.  So a publisher whose
+# yb_default_replica_identity is FULL creates this test's tables with DEFAULT,
+# PostgreSQL's own default.  The harness resets the database's settings before
+# the next test.
 $node_publisher->safe_psql('postgres',
 	"ALTER DATABASE postgres SET yb_default_replica_identity = 'DEFAULT'")
   if $node_publisher->can('is_yb')
