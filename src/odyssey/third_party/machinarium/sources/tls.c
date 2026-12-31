@@ -246,7 +246,7 @@ MACHINE_API void machine_tls_cache_invalidate(void)
  * client_tls_ctx is left alone: a reload does not add to it, and it stays empty
  * because conn mgr reaches Postgres over a unix socket without TLS.
  */
-static void yb_mm_tls_purge_server_contexts(void)
+static void yb_mm_tls_purge_obsolete_server_ctx(void)
 {
 	uint64_t epoch =
 		atomic_load_explicit(&mm_tls_cache_epoch, memory_order_relaxed);
@@ -270,7 +270,7 @@ SSL_CTX *mm_tls_get_context(mm_io_t *io, int is_client)
 	if (is_client)
 		ctx_container = mm_self->client_tls_ctx;
 	else {
-		yb_mm_tls_purge_server_contexts();
+		yb_mm_tls_purge_obsolete_server_ctx();
 		ctx_container = mm_self->server_tls_ctx;
 	}
 	while (ctx_container != NULL) {
@@ -667,8 +667,9 @@ int yb_mm_tls_get_server_cert_hash(mm_io_t *io, unsigned char *buf, int *len)
 	}
 
 	/*
-	 * A reload since this session's handshake purged its context from the
-	 * cache. The session keeps its own reference to the certificate.
+	 * No cached hash for this session: a config reload after its handshake
+	 * dropped its SSL_CTX from this worker's cache. The session's SSL object
+	 * still holds the certificate it presented, so hash that one.
 	 */
 	if (yb_mm_tls_cert_hash(SSL_get_certificate(io->tls_ssl), buf, len) == -1)
 		return -1;

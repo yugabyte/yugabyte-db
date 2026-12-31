@@ -38,6 +38,16 @@ static machine_tls_t *create_tls(void)
 	return tls;
 }
 
+/*
+ * YB: Steps:
+ * 1. Build the SSL_CTX for a listener's TLS settings, check that the next
+ *    lookup returns the cached one, and open a session on it.
+ * 2. Reload: give the listener new TLS settings and invalidate the cache.
+ * 3. Check that a lookup with the new settings builds a new SSL_CTX and
+ *    caches it.
+ * 4. Check that the reload dropped the old SSL_CTX from the cache but did not
+ *    free it: it is freed only when its session is.
+ */
 static void test_reload(void *arg)
 {
 	(void)arg;
