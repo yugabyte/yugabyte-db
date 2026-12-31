@@ -1083,19 +1083,17 @@ group by qid, descr, chosen
 having not rank_consistent(array_agg(cost_rank order by label),
                            array_agg(rt_rank order by label))
 order by qid;
- qid  |              descr               |  cost_rank   | chosen |   rt_rank    |  startup_cost   |     total_cost      | read_reqs |     rows_scanned     | actual_rows 
-------+----------------------------------+--------------+--------+--------------+-----------------+---------------------+-----------+----------------------+-------------
-  220 | pk <= 1500 [ce.r]                | MJ HJ BNL NL | MJ     | MJ HJ=NL BNL | ### ### ### ### | ### ### #### ###### | 4 7 7 8   | 3548 6620 6620 6620  |        1500
-  221 | a <= 3950 [ce.r]                 | MJ HJ BNL NL | MJ     | MJ HJ=NL BNL | ### ### ### ### | ### ### #### #####  | 5 6 6 13  | 4746 5770 5770 5770  |         650
-  222 | b <= 1500 [ce.r]                 | MJ HJ BNL NL | MJ     | MJ HJ=NL BNL | ### ### ### ### | ### ### #### ###### | 4 7 7 8   | 3548 6620 6620 6620  |        1500
-  260 | pk >= 3000 limit 10 [ce.r]       | MJ NL BNL HJ | MJ     | MJ BNL NL HJ | ### ## ### #### | ### ### ### ####    | 5 5 14 15 | 3092 3173 3092 14466 |          10
-  261 | pk <= 2000 desc limit 10 [ce.r]  | MJ BNL HJ NL | MJ     | BNL MJ HJ NL | ### ### ### ##  | ### ### ### ####    | 5 6 7 15  | 3148 4116 7120 4116  |          10
- 1220 | pk <= 1500 [ce.rC]               | MJ HJ BNL NL | MJ     | MJ HJ=NL BNL | ### ### ### ### | ### ### #### ###### | 4 7 7 8   | 3548 6620 6620 6620  |        1500
- 1221 | a <= 3950 [ce.rC]                | MJ HJ BNL NL | MJ     | MJ HJ=NL BNL | ### ### ### ### | ### ### #### #####  | 5 6 6 13  | 4746 5770 5770 5770  |         650
- 1222 | b <= 1500 [ce.rC]                | MJ HJ BNL NL | MJ     | MJ HJ=NL BNL | ### ### ### ### | ### ### #### ###### | 4 7 7 8   | 3548 6620 6620 6620  |        1500
- 1260 | pk >= 3000 limit 10 [ce.rC]      | MJ NL BNL HJ | MJ     | MJ BNL NL HJ | ### ## ### #### | ### ### ### ####    | 5 5 14 15 | 3092 3173 3092 14466 |          10
- 1261 | pk <= 2000 desc limit 10 [ce.rC] | MJ BNL HJ NL | MJ     | BNL MJ HJ NL | ### ### ### ##  | ### ### ### ####    | 5 6 7 15  | 3148 4116 7120 4116  |          10
-(10 rows)
+ qid  |              descr               |  cost_rank   | chosen |   rt_rank    |  startup_cost   |     total_cost      | read_reqs |    rows_scanned     | actual_rows 
+------+----------------------------------+--------------+--------+--------------+-----------------+---------------------+-----------+---------------------+-------------
+  220 | pk <= 1500 [ce.r]                | MJ HJ BNL NL | MJ     | MJ HJ=NL BNL | ### ### ### ### | ### ### #### ###### | 4 7 7 8   | 3548 6620 6620 6620 |        1500
+  221 | a <= 3950 [ce.r]                 | MJ HJ BNL NL | MJ     | MJ HJ=NL BNL | ### ### ### ### | ### ### #### #####  | 5 6 6 13  | 4746 5770 5770 5770 |         650
+  222 | b <= 1500 [ce.r]                 | MJ HJ BNL NL | MJ     | MJ HJ=NL BNL | ### ### ### ### | ### ### #### ###### | 4 7 7 8   | 3548 6620 6620 6620 |        1500
+  261 | pk <= 2000 desc limit 10 [ce.r]  | MJ BNL HJ NL | MJ     | BNL MJ HJ NL | ### ### ### ##  | ### ### ### ####    | 5 6 7 15  | 3148 4116 7120 4116 |          10
+ 1220 | pk <= 1500 [ce.rC]               | MJ HJ BNL NL | MJ     | MJ HJ=NL BNL | ### ### ### ### | ### ### #### ###### | 4 7 7 8   | 3548 6620 6620 6620 |        1500
+ 1221 | a <= 3950 [ce.rC]                | MJ HJ BNL NL | MJ     | MJ HJ=NL BNL | ### ### ### ### | ### ### #### #####  | 5 6 6 13  | 4746 5770 5770 5770 |         650
+ 1222 | b <= 1500 [ce.rC]                | MJ HJ BNL NL | MJ     | MJ HJ=NL BNL | ### ### ### ### | ### ### #### ###### | 4 7 7 8   | 3548 6620 6620 6620 |        1500
+ 1261 | pk <= 2000 desc limit 10 [ce.rC] | MJ BNL HJ NL | MJ     | BNL MJ HJ NL | ### ### ### ##  | ### ### ### ####    | 5 6 7 15  | 3148 4116 7120 4116 |          10
+(8 rows)
 
 -- #30738 at batch size 512.
 with m as (
