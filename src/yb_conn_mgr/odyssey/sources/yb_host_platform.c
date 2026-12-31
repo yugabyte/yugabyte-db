@@ -11,7 +11,12 @@
 
 #include <stddef.h>
 
-/* No default can be right for every host, so each one has to choose. */
+/*
+ * No default can be right for every host, so each one has to choose. NULL makes
+ * the pooler refuse to start: a host supplies its own platform sources
+ * (YB_OD_PLATFORM_SOURCES) that return a password its server accepts. A
+ * password is the only credential this interface can supply today.
+ */
 char *yb_host_server_password(void)
 {
 	return NULL;
