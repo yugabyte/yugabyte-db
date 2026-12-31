@@ -13,7 +13,7 @@
      "(Makefile$)",
      "(^src/inline-thirdparty/)",
      "(^src/lint/cpplint[.]py$)",
-     "(^src/odyssey/)",
+     "(^src/yb_conn_mgr/odyssey/)",
      "(^src/yb/common/ql_type[.]cc$)",
      "(^src/yb/gutil/valgrind[.]h$)",
      "(^src/yb/integration-tests/upgrade-tests/builds.xml$)",

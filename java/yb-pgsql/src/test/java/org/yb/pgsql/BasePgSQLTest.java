@@ -2536,7 +2536,7 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
 
   // yb-tserver flag ysql_conn_mgr_stats_interval (stats_interval field
   // in the odyssey's config) controls the interval at which the
-  // stats gets updated (src/odyssey/sources/cron.c:332).
+  // stats gets updated (src/yb_conn_mgr/odyssey/sources/cron.c:332).
   public static final int CONNECTIONS_STATS_UPDATE_INTERVAL_SECS = 1;
 
   public static void waitForStatsToGetUpdated() throws InterruptedException {

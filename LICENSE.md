@@ -9,7 +9,7 @@ The following components are licensed under the [Apache License 2.0](licenses/AP
 - **YugabyteDB Core Database** - The distributed SQL database engine
   - `src/yb/` - Core C++ storage engine (DocDB, consensus, tablets, servers)
   - `src/postgres/` - Modified PostgreSQL fork for YSQL compatibility
-  - `src/odyssey/` - Connection pooling (note: has its own BSD-style license)
+  - `src/yb_conn_mgr/odyssey/` - Connection pooling (note: has its own BSD-style license)
   - `java/` - Java client libraries
   - `python/` - Python build and test utilities
   - `build-support/` - Build scripts and tooling
