@@ -5,11 +5,21 @@
  * expects Postgres symbols (GUC storage, AllocateFile, GetConfigOption, …).
  * Conn mgr cannot link the full backend, so those definitions live here.
  *
- * NOTE: this header contains external-linkage definitions, not just
- * declarations, so it must be included from exactly one translation unit
- * (machinarium's tls.c).  A second includer would fail to link with duplicate
- * symbols.
+ * The Postgres headers below declare what is defined here, so a definition that
+ * no longer matches Postgres fails to compile.  Without them it would still
+ * link, and be-secure-openssl.c's arguments would be silently misread.
  */
+
+#include "postgres.h"
+
+#include <sys/stat.h>
+
+#include "libpq/libpq.h"
+#include "storage/fd.h"
+#include "utils/guc.h"
+
+#include <machinarium.h>
+#include <machinarium_private.h>
 
 /*
  * be_tls_init() and the Postgres GUC globals below are process-wide, while each
@@ -40,20 +50,6 @@ int			ssl_min_protocol_version;
 int			ssl_max_protocol_version;
 
 /*
- * Same numeric values as enum ssl_protocol_versions in
- * src/postgres/src/include/libpq/libpq.h; string names match
- * ssl_protocol_versions_info in guc.c.  Kept local so machinarium does not
- * include postgres headers.  See the YB note on that enum: keep this in sync.
- */
-enum {
-	PG_TLS_ANY = 0,
-	PG_TLS1_VERSION,
-	PG_TLS1_1_VERSION,
-	PG_TLS1_2_VERSION,
-	PG_TLS1_3_VERSION
-};
-
-/*
  * The globals above GUCs are char * because they mirror be-secure.c, where GUC
  * values are writable heap strings. Nothing in be_tls_init() writes through
  * them today, but a future Postgres rebase that does would fault on a .rodata
@@ -61,14 +57,12 @@ enum {
  */
 static char ssl_empty_string[] = "";
 
-void yb_pg_tls_report_error(const char *fmt, ...)
-	__attribute__((format(printf, 1, 2)));
-
 static char *mm_tls_pg_str(char *s)
 {
 	return s ? s : ssl_empty_string;
 }
 
+/* Keep the names in sync with ssl_protocol_versions_info in guc_tables.c. */
 static int yb_mm_tls_protocol_to_pg_enum(const char *protocol)
 {
 	if (protocol == NULL || protocol[0] == '\0')
@@ -84,7 +78,7 @@ static int yb_mm_tls_protocol_to_pg_enum(const char *protocol)
 	return -1;
 }
 
-static void yb_mm_tls_bind_pg_ssl_globals(mm_tls_t *tls)
+void yb_mm_tls_bind_pg_ssl_globals(mm_tls_t *tls)
 {
 	ssl_library = ssl_empty_string;
 	ssl_cert_file = mm_tls_pg_str(tls->cert_file);

@@ -12,12 +12,6 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include "yb_pg_tls_link_support.h"
-
-/* YB: Defined in be-secure-openssl.c when built under YB_CONN_MGR. */
-extern int be_tls_init(bool isServerStart);
-extern SSL_CTX *yb_be_tls_take_context(void);
 
 static bool yb_full_tls_handshake(void)
 {
