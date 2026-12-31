@@ -504,8 +504,9 @@ class UpdateAll {
   virtual bool TabletServerHasLiveLease(const std::string& uuid) = 0;
   virtual std::optional<MonoTime> LiveLeaseDeadline(const std::string& uuid) = 0;
   virtual std::optional<uint64_t> GetLeaseEpoch(const std::string& uuid) = 0;
-  // Returns an error unless this master is still the leader in the request's epoch.
-  virtual Status CheckStillLeader() = 0;
+  // Returns an error if this master is no longer the Raft leader in the request's epoch. Unlike the
+  // leader lock, tolerates a lapse of the master's own leader lease.
+  virtual Status CheckNotDeposed() = 0;
   virtual std::string LogPrefix() const = 0;
   virtual const ash::WaitStateInfoPtr& wait_state() const = 0;
 };
@@ -549,7 +550,7 @@ class UpdateAllTServers : public std::enable_shared_from_this<UpdateAllTServers<
     return object_lock_info_manager_.GetLeaseEpoch(uuid);
   }
 
-  Status CheckStillLeader() override;
+  Status CheckNotDeposed() override;
 
   Trace *trace() const {
     return trace_.get();
@@ -2327,9 +2328,9 @@ void UpdateAllTServers<Req>::DoCallbackAndRespond(const Status& s) {
 }
 
 template <class Req>
-Status UpdateAllTServers<Req>::CheckStillLeader() {
-  SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
-  return CheckLeaderLockStatus(l, epoch_);
+Status UpdateAllTServers<Req>::CheckNotDeposed() {
+  return catalog_manager_.IsEpochValid(epoch_).ok()
+      ? Status::OK() : STATUS(IllegalState, kNotTheMasterLeader);
 }
 
 template <class Req>
@@ -2345,8 +2346,13 @@ void UpdateAllTServers<Req>::CheckForDone() {
       // A master that lost leadership has a stale view of the tservers' leases, and its fanout can
       // fail because of that alone. Report it as not the leader so the client retries on the new
       // leader.
+      Status leader_status;
+      {
+        SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
+        leader_status = CheckLeaderLockStatus(l, epoch_);
+      }
       DoCallbackAndRespond(
-          CheckStillLeader().ok() ? status : STATUS(IllegalState, kNotTheMasterLeader));
+          leader_status.ok() ? status : STATUS(IllegalState, kNotTheMasterLeader));
       return;
     }
   }
@@ -2591,7 +2597,7 @@ void UpdateTServer<Req, Resp>::HandleResponse(int attempt) {
                       << " for tserver: " << permanent_uuid_;
   if (std::exchange(waiting_for_lease_loss_, false)) {
     // Only the leader extends leases or marks them lost, so a deposed master would wait forever.
-    if (auto s = shared_all_tservers_->CheckStillLeader(); !s.ok()) {
+    if (auto s = shared_all_tservers_->CheckNotDeposed(); !s.ok()) {
       TransitionToFailedState(server::MonitoredTaskState::kRunning, s);
     }
     // No RPC was sent. If still running, DoRpcCallback schedules the next attempt.
