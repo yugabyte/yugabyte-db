@@ -1153,6 +1153,7 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 	bool		must_use_password;
 
 	bool		yb_fast_path;
+	List	   *yb_added_relids = NIL;
 
 	/*
 	 * Should not happen: CREATE/ALTER/DROP SUBSCRIPTION did not call
@@ -1258,8 +1259,7 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 						 seq_count, sizeof(Oid), oid_cmp))
 			{
 				if (yb_fast_path && relkind != RELKIND_SEQUENCE)
-					yb_logicalrep_check_copy_target(relid, sub->oid,
-													copy_data);
+					yb_added_relids = lappend_oid(yb_added_relids, relid);
 
 				AddSubscriptionRelState(sub->oid, relid,
 										copy_data ? SUBREL_STATE_INIT : SUBREL_STATE_READY,
@@ -1410,10 +1410,16 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 		}
 
 		/*
-		 * YB: warn before the slot drops, which an error can't roll back.
+		 * YB: check the added tables once the removed ones are gone, so that
+		 * a table leaving the publication, such as a partition replaced by
+		 * its parent, does not refuse the table that replaces it.  Check and
+		 * warn before the slot drops, which an error can't roll back.
 		 */
 		if (IsYugaByteEnabled())
 		{
+			foreach_oid(yb_relid, yb_added_relids)
+				yb_logicalrep_check_copy_target(yb_relid, sub->oid,
+												copy_data);
 			foreach_ptr(SubRemoveRels, yb_rel, sub_remove_rels)
 				yb_warn_of_partial_copy(yb_rel->relid, yb_rel->state,
 										sub->owner);

@@ -1170,6 +1170,44 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   }
 
   /**
+   * REFRESH checks the tables it adds once it has removed the ones that left
+   * the publication, so a partition replaced by its parent does not refuse
+   * the parent's copy.
+   */
+  @Test
+  public void testTableSyncRefreshReplacesPartitionWithParent() throws Exception {
+    enableTablesyncFastPath(subConn, SUB_DB);
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      for (String t : new String[] {"tp", "tp1"}) {
+        pub.execute("CREATE TABLE " + t + " (id INT PRIMARY KEY, val TEXT)");
+      }
+      pub.execute("INSERT INTO tp SELECT g, 'v' || g "
+                  + "FROM generate_series(51, 100) g");
+      sub.execute("CREATE TABLE tp (id INT PRIMARY KEY, val TEXT) "
+                  + "PARTITION BY RANGE (id)");
+      sub.execute("CREATE TABLE tp1 PARTITION OF tp FOR VALUES FROM (1) TO (51)");
+      sub.execute("CREATE TABLE tp2 PARTITION OF tp "
+                  + "FOR VALUES FROM (51) TO (101)");
+    }
+    createPublication("tp1");
+    createSubscription(false /* copyData */);
+    waitForTableState(SUB_NAME, "tp1", "r");
+
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      pub.execute("ALTER PUBLICATION " + PUB_NAME + " DROP TABLE tp1");
+      pub.execute("ALTER PUBLICATION " + PUB_NAME + " ADD TABLE tp");
+      sub.execute("ALTER SUBSCRIPTION " + SUB_NAME
+                  + " REFRESH PUBLICATION WITH (copy_data = true)");
+    }
+    waitForTableState(SUB_NAME, "tp", "r");
+    assertEquals("REFRESH must replace tp1 with tp", 1,
+                 getSubscriptionRelCount(SUB_NAME));
+    assertEquals("the copy must fill tp", 50, rowCount("tp"));
+  }
+
+  /**
    * The sync must not start its copy while a user's write into the table is
    * still open, or a retry would remove that row with the copy's.  A writer
    * into a partition locks only the partition, so the sync waits on each
