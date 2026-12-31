@@ -2532,6 +2532,24 @@ TEST_F(LoadBalancerRF1DrainMockedTest, SkippedTableDoesNotPauseNormalBalancing) 
   ASSERT_EQ(NumBlacklistedReplicas(), 0);
 }
 
+TEST_F(LoadBalancerRF1DrainMockedTest, LeaderOnlyTableDoesNotPauseNormalBalancing) {
+  PrepareDrain();
+  MoveTablets(0, 1, 1);
+  // ts1, which is not blacklisted, has not reported, so it counts as dead: the table only gets
+  // leader moves this run and its replicas on ts0 cannot drain.
+  SetCheckTsLiveness(true);
+  for (const auto& ts_desc : ts_descs_) {
+    ts_desc->set_has_tablet_report(ts_desc != ts_descs_[1]);
+  }
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(NumBlacklistedReplicas(), 0);
+
+  // Once ts1 is back, they count again.
+  ts_descs_[1]->set_has_tablet_report(true);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(NumBlacklistedReplicas(), 15);
+}
+
 TEST_F(LoadBalancerRF1DrainMockedTest, GlobalMovesWaitForPerTableMovesAfterPause) {
   PrepareDrain();
   MoveTablets(1, 11, 1);

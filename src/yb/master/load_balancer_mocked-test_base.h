@@ -157,9 +157,12 @@ class LoadBalancerMockedBase : public YBTest {
 
   size_t NumBlacklistedReplicas() const { return cb_.global_state_->num_blacklisted_replicas_; }
 
-  void UpdateNormalBalancingPause() NO_THREAD_SAFETY_ANALYSIS {
+  void UpdateNormalBalancingPause() NO_THREAD_SAFETY_ANALYSIS /* disabling for controlled test */ {
     cb_.UpdateNormalBalancingPause(*cb_.state_->options_);
   }
+
+  // Table states created after this treat tservers without recent heartbeats as dead.
+  void SetCheckTsLiveness(bool check_ts_liveness) { cb_.check_ts_liveness_ = check_ts_liveness; }
 
   void MarkTabletAddedForTest(const TabletId& tablet_id) {
     cb_.state_->tablets_added_.insert(tablet_id);

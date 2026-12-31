@@ -797,7 +797,8 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
   // If we previously could balance global load, but now the LB is busy, then it is busy balancing
   // global load or doing other operations (remove, etc.). In this case, we keep global balancing
   // enabled up until we perform a non-global balancing move (see GetLoadToMove() and
-  // GetLeaderToMove()).
+  // GetLeaderToMove()), or a pause of normal balancing for a drain ends (see
+  // UpdateNormalBalancingPause()).
   // Warnings do not keep global balancing disabled, unless
   // FLAGS_load_balancer_allow_global_balancing_with_warnings is false. Tables the run skipped
   // are missing from the global load counts, MinGlobalLoadVarianceToBalance() accounts for them
@@ -1068,13 +1069,20 @@ Status ClusterLoadBalancer::AnalyzeTablets(const TableInfoPtr& table) {
     }
   }
 
-  global_state_->num_blacklisted_replicas_ += state_->num_blacklisted_replicas_;
+  // A table limited to leader moves (a replica on a dead tserver) does not drain this run, so it
+  // must not pause normal balancing for the others.
+  if (!state_->allow_only_leader_balancing_) {
+    global_state_->num_blacklisted_replicas_ += state_->num_blacklisted_replicas_;
+  }
   return Status::OK();
 }
 
+bool ClusterLoadBalancer::IsNormalBalancingPaused(const Options& options) const {
+  return global_state_->num_blacklisted_replicas_ > 0 && !options.kAllowNormalBalancingDuringDrain;
+}
+
 void ClusterLoadBalancer::UpdateNormalBalancingPause(const Options& options) {
-  const bool paused =
-      global_state_->num_blacklisted_replicas_ > 0 && !options.kAllowNormalBalancingDuringDrain;
+  const bool paused = IsNormalBalancingPaused(options);
   if (paused) {
     YB_LOG_EVERY_N_SECS(INFO, 60) << Format(
         "Normal cluster balancing is paused while $0 tablet replicas remain on blacklisted tablet "
@@ -1084,7 +1092,9 @@ void ClusterLoadBalancer::UpdateNormalBalancingPause(const Options& options) {
   }
   // Tracked for the live placement only: the flag is shared by all placements, and read replica
   // runs would otherwise reset it on every run while another placement is paused. So after a read
-  // replica drain, its global moves may start before its per-table moves are done.
+  // replica drain, its global moves may start before its per-table moves are done. And since an
+  // idle read replica run can set the shared flag again, the wait is not guaranteed for the live
+  // placement either when read replicas exist.
   if (options.type != ReplicaType::kLive) {
     return;
   }
@@ -1229,6 +1239,10 @@ Result<bool> ClusterLoadBalancer::HandleAddIfWrongPlacement(
     if (state_->tablets_over_replicated_.count(tablet_id)) {
       continue;
     }
+    // A tablet this run already added a replica to (e.g. a missing one) needs nothing more now.
+    if (state_->tablets_added_.contains(tablet_id)) {
+      continue;
+    }
     switch (VERIFY_RESULT(state_->CanSelectWrongPlacementReplicaToMove(
                 tablet_id, out_from_ts, out_to_ts))) {
       case WrongPlacementMove::kSelected:
@@ -1329,8 +1343,7 @@ Result<bool> ClusterLoadBalancer::HandleAddReplicas(
 
   // Finally, handle normal cluster balancing, which waits for blacklisted tservers to drain so it
   // does not compete with the drain for inbound remote bootstrap slots.
-  if (global_state_->num_blacklisted_replicas_ > 0 &&
-      !state_->options_->kAllowNormalBalancingDuringDrain) {
+  if (IsNormalBalancingPaused(*state_->options_)) {
     return false;
   }
   auto move_made = VERIFY_RESULT(GetLoadToMove(out_tablet_id, out_from_ts, out_to_ts));

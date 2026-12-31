@@ -46,7 +46,8 @@ class ClusterBalancerActivityInfo {
   // balancer could not do, and one that repeats every run (e.g. no valid tserver for a replica)
   // must not keep global balancing disabled.
   // This only covers enabling. Once enabled, global balancing stays enabled until the balancer
-  // makes a non-global move (see ClusterLoadBalancer::can_perform_global_operations_).
+  // makes a non-global move or a pause of normal balancing for a drain ends (see
+  // ClusterLoadBalancer::can_perform_global_operations_).
   bool CanPerformGlobalMoves() const;
 
   // Aggregate the tasks by {type, state}, and store the count and an example message for each.
