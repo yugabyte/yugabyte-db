@@ -353,6 +353,31 @@ ok($node_subscriber->poll_query_until('postgres', "SELECT count(*) = 1 FROM tab_
 ok( sub_query("SELECT apply_error_count FROM pg_stat_subscription_stats WHERE subname = '$sub'") > 0,
 	'the failures above were reported as apply errors');
 
+# A publication of a schema sends the rows of a table created there from its
+# creation on.  A YugabyteDB publisher does not support them.
+if (!$pub_is_yb)
+{
+	$node_publisher->safe_psql('postgres',
+		"CREATE PUBLICATION tap_pub_ddl_schema FOR TABLES IN SCHEMA public, TABLE $queue");
+	$node_publisher->wait_for_catchup($sub);
+	$node_subscriber->safe_psql('postgres',
+		"ALTER SUBSCRIPTION $sub SET PUBLICATION tap_pub_ddl_schema WITH (copy_data = false)");
+	$ddl = 'CREATE TABLE tab_in_schema (a int PRIMARY KEY)';
+	$node_publisher->safe_psql('postgres', qq{
+		BEGIN;
+		$ddl;
+		@{[ queue_row($ddl, tables => ['tab_in_schema']) ]}
+		INSERT INTO tab_in_schema VALUES (1);
+		COMMIT;
+	});
+	ok( $node_subscriber->poll_query_until('postgres',
+			"SELECT to_regclass('tab_in_schema') IS NOT NULL"),
+		'a table created in a published schema is created');
+	$node_publisher->wait_for_catchup($sub);
+	is(sub_query('SELECT count(*) FROM tab_in_schema'),
+		'1', 'and receives the rows of its creating transaction');
+}
+
 $node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION $sub");
 set_sub_guc('yb_subscription_replicate_ddl', undef);
 

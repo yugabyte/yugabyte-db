@@ -951,13 +951,13 @@ yb_connect_publisher(void)
  * which following that statement does.
  *
  * The publisher answers as of now, when the table may have been detached, moved
- * or dropped again.  So ask about the tables it is a partition of here, and not
- * about the table itself.
+ * or dropped again.  So ask about the schema it is in and the tables it is a
+ * partition of here, and not about the table itself.
  */
 static bool
 yb_published_from_creation(Oid relid, bool subscribed)
 {
-	Oid			row[3] = {BOOLOID, BOOLOID, BOOLOID};
+	Oid			row[4] = {BOOLOID, BOOLOID, BOOLOID, BOOLOID};
 	char	   *nspname = get_namespace_name(get_rel_namespace(relid));
 	char	   *relname = get_rel_name(relid);
 	List	   *ancestors = NIL;
@@ -971,6 +971,7 @@ yb_published_from_creation(Oid relid, bool subscribed)
 	bool		isnull;
 	bool		by_parent;
 	bool		by_name;
+	bool		by_schema;
 
 	if (yb_publishes_all_tables)
 		return true;
@@ -981,11 +982,15 @@ yb_published_from_creation(Oid relid, bool subscribed)
 	foreach(lc, ancestors)
 	{
 		Oid			parent = lfirst_oid(lc);
+		char	   *parent_nsp;
 
+		parent_nsp = get_namespace_name(get_rel_namespace(parent));
+		parent_nsp = quote_literal_cstr(parent_nsp);
 		appendStringInfo(&parents,
-						 " OR EXISTS (SELECT FROM t WHERE nspname = %s AND relname = %s)",
-						 quote_literal_cstr(get_namespace_name(get_rel_namespace(parent))),
-						 quote_literal_cstr(get_rel_name(parent)));
+						 " OR EXISTS (SELECT FROM t WHERE nspname = %s AND relname = %s)"
+						 " OR EXISTS (SELECT FROM s WHERE nspname = %s)",
+						 parent_nsp, quote_literal_cstr(get_rel_name(parent)),
+						 parent_nsp);
 	}
 
 	initStringInfo(&pubs);
@@ -997,12 +1002,16 @@ yb_published_from_creation(Oid relid, bool subscribed)
 					 " t AS (SELECT n.nspname, c.relname FROM p"
 					 " JOIN pg_catalog.pg_publication_rel pr ON pr.prpubid = p.oid"
 					 " JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid"
-					 " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace)"
+					 " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace),"
+					 " s AS (SELECT n.nspname FROM p"
+					 " JOIN pg_catalog.pg_publication_namespace pn ON pn.pnpubid = p.oid"
+					 " JOIN pg_catalog.pg_namespace n ON n.oid = pn.pnnspid)"
 					 " SELECT coalesce((SELECT bool_or(puballtables) FROM p), false),"
 					 " false%s,"
-					 " EXISTS (SELECT FROM t WHERE nspname = %s AND relname = %s)",
+					 " EXISTS (SELECT FROM t WHERE nspname = %s AND relname = %s),"
+					 " EXISTS (SELECT FROM s WHERE nspname = %s)",
 					 pubs.data, parents.data, quote_literal_cstr(nspname),
-					 quote_literal_cstr(relname));
+					 quote_literal_cstr(relname), quote_literal_cstr(nspname));
 
 	wrconn = yb_connect_publisher();
 	res = walrcv_exec(wrconn, cmd.data, lengthof(row), row);
@@ -1017,17 +1026,18 @@ yb_published_from_creation(Oid relid, bool subscribed)
 	yb_publishes_all_tables = DatumGetBool(slot_getattr(slot, 1, &isnull));
 	by_parent = DatumGetBool(slot_getattr(slot, 2, &isnull));
 	by_name = DatumGetBool(slot_getattr(slot, 3, &isnull));
+	by_schema = DatumGetBool(slot_getattr(slot, 4, &isnull));
 	ExecDropSingleTupleTableSlot(slot);
 	walrcv_clear_result(res);
 	walrcv_disconnect(wrconn);
 
 	if (yb_publishes_all_tables)
 		return true;
-	if (!by_parent)
+	if (!by_parent && !by_schema)
 		return false;
 
 	/* It was published before it was attached. */
-	if (subscribed && by_name)
+	if (subscribed && (by_name || by_schema))
 		return true;
 
 	if (yb_walrcv_publisher_is_yb)
@@ -1035,7 +1045,7 @@ yb_published_from_creation(Oid relid, bool subscribed)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("the publisher does not send the rows of table \"%s.%s\"",
 						nspname, relname),
-				 errdetail("It joined a publication through its partitioned table."),
+				 errdetail("It joined a publication through its partitioned table or its schema."),
 				 errhint("Run the statement on the subscriber by hand, insert the entry's key into %s.%s, and add the table to the publication by name.",
 						 YB_XCLUSTER_DDL_REPLICATION_NAME,
 						 YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME)));

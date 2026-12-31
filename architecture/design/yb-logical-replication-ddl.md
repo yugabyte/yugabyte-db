@@ -278,6 +278,8 @@ between the dump and the slot.
   past it is to run the statement by hand, mark the entry applied, and add the partition to the
   publication by name. The worker asks about the parents, not about the partition, which may have
   been detached since.
+- **`CREATE TABLE` in a schema published with `TABLES IN SCHEMA`**: as under `FOR ALL TABLES`. Only a
+  PostgreSQL publisher can have such a publication, and it sends the table's rows from its creation.
 - **`DROP TABLE`**: dropping the relation already removes its `pg_subscription_rel` row
   (`heap_drop_with_catalog`), provided the table is `READY`. For a table that is not, see
   [DDL and tablesync](#ddl-and-tablesync).
