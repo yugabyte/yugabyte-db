@@ -841,9 +841,7 @@ void AppendConnMgrTcpSettings(vector<string>* lines) {
     {"tcp_user_timeout", FLAGS_ysql_conn_mgr_tcp_keepalive_usr_timeout},
   };
   for (const auto& [name, value] : settings) {
-    // Postgres doesn't start if a value exceeds its maximum, INT_MAX.
-    lines->push_back(Format(
-        "$0=$1", name, std::min<uint32_t>(value, std::numeric_limits<int32_t>::max())));
+    lines->push_back(Format("$0=$1", name, value));
   }
 }
 
