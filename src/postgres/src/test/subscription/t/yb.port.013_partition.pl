@@ -553,7 +553,7 @@ $node_publisher->wait_for_catchup('sub2');
 
 TODO:
 {
-	local $TODO = 'YB: a YugabyteDB publisher sends no rows through a via-root publication of tab2 (issue to file)'
+	local $TODO = 'YB: a via-root publication streams nothing from a partition it covers only through tab2 (#22503)'
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
 $result = $node_subscriber1->safe_psql('postgres',
@@ -642,7 +642,7 @@ $node_publisher->wait_for_catchup('sub2');
 
 TODO:
 {
-	local $TODO = 'YB: a YugabyteDB publisher sends no rows through a via-root publication of tab2 (issue to file)'
+	local $TODO = 'YB: a via-root publication streams nothing from a partition it covers only through tab2 (#22503)'
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
 $result = $node_subscriber1->safe_psql('postgres',
@@ -826,7 +826,7 @@ $node_publisher->wait_for_catchup('sub2');
 
 TODO:
 {
-	local $TODO = 'YB: a YugabyteDB publisher sends no rows through a via-root publication of tab2 (issue to file)'
+	local $TODO = 'YB: a via-root publication streams nothing from a partition it covers only through tab2 (#22503)'
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
 $result = $node_subscriber1->safe_psql('postgres',
@@ -847,12 +847,12 @@ xxx_c|6|aaa), 'inserts into tab2 replicated');
 $node_subscriber1->safe_psql('postgres', "DELETE FROM tab2");
 
 # YB: with REPLICA IDENTITY CHANGE, the publisher sends these UPDATEs of tab2
-# with a null key (issue to file).  sub_viaroot then fails to route the row
+# with a null key (#35639).  sub_viaroot then fails to route the row
 # ("no partition of relation "tab2" found for row") and retries forever, so
 # skip the conflict checks below.
 SKIP:
 {
-	skip 'a YugabyteDB publisher with REPLICA IDENTITY CHANGE sends a null key for these UPDATEs of tab2 (issue to file)', 3
+	skip 'a YugabyteDB publisher with REPLICA IDENTITY CHANGE sends a null key for these UPDATEs of tab2 (#35639)', 3
 	  if $node_publisher->can('is_yb')
 	  && $node_publisher->is_yb
 	  && $node_publisher->safe_psql('postgres',
@@ -873,7 +873,7 @@ $node_publisher->wait_for_catchup('sub2');
 $logfile = slurp_file($node_subscriber1->logfile(), $log_location);
 TODO:
 {
-	local $TODO = 'YB: a YugabyteDB publisher sends no rows through a via-root publication of tab2 (issue to file)'
+	local $TODO = 'YB: a via-root publication streams nothing from a partition it covers only through tab2 (#22503)'
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
 like(

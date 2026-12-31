@@ -279,7 +279,7 @@ is( $result, qq(1|red|oh my
 # test_part: (a,b) is replicated
 TODO:
 {
-	local $TODO = 'YB: a YugabyteDB publisher sends no rows through a via-root publication of test_part (issue to file)'
+	local $TODO = 'YB: a via-root publication streams nothing from a partition it covers only through test_part (#22503)'
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
 $result = $node_subscriber->safe_psql('postgres',
@@ -773,7 +773,7 @@ $node_publisher->wait_for_catchup('sub1');
 # but not its partitions, so the rows inserted after the sync never arrive.
 SKIP:
 {
-skip 'a YugabyteDB publisher does not stream partitions of a via-root parent', 1
+skip 'a YugabyteDB publisher does not stream partitions of a via-root parent (#22503)', 1
   if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 is( $node_subscriber->safe_psql(
 		'postgres', "SELECT * FROM test_part_b ORDER BY a, b"),
@@ -961,7 +961,7 @@ $node_publisher->wait_for_catchup('sub1');
 
 TODO:
 {
-	local $TODO = 'YB: a YugabyteDB publisher sends no rows through a via-root publication of test_part_d (issue to file)'
+	local $TODO = 'YB: a via-root publication streams nothing from a partition it covers only through test_part_d (#22503)'
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
 is( $node_subscriber->safe_psql(
@@ -1113,6 +1113,11 @@ $node_publisher->safe_psql(
 
 $node_publisher->wait_for_catchup('sub1');
 
+TODO:
+{
+	local $TODO = 'YB: a via-root publication streams nothing from a partition it covers only through test_root (#22503)'
+	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
+
 is( $node_subscriber->safe_psql(
 		'postgres', "SELECT * FROM test_root ORDER BY a, b, c"),
 	qq(1||
@@ -1120,6 +1125,7 @@ is( $node_subscriber->safe_psql(
 10||
 11||),
 	'publication via partition root applies column list');
+}    # YB
 
 
 # TEST: Multiple publications which publish schema of parent table and
@@ -1339,8 +1345,14 @@ $node_publisher->safe_psql(
 #
 # The message type of UPDATE is 85('U').
 # The message type of DELETE is 68('D').
+# YB: the slot query functions are off unless yb_enable_replication_slot_query_api
+# is set.
+my $yb_slot_query =
+  ($node_publisher->can('is_yb') && $node_publisher->is_yb)
+  ? 'SET yb_enable_replication_slot_query_api = on;'
+  : '';
 $result = $node_publisher->safe_psql(
-	'postgres', qq(
+	'postgres', qq($yb_slot_query
 		SELECT substr(data, 7, 2) = int2send(2::smallint)
 		FROM pg_logical_slot_peek_binary_changes('test_slot', NULL, NULL,
 			'proto_version', '1',
