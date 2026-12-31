@@ -482,19 +482,23 @@ DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_tcp_keepalive, 15,
     "TCP keepalive time in Ysql Connection Manager. Set to zero, to disable keepalive. When "
     "nonzero, the ysql_conn_mgr_tcp_keepalive* flags are the defaults of the tcp_keepalives_* and "
     "tcp_user_timeout YSQL parameters, which override them. While Connection Manager is enabled, "
-    "these defaults also apply to direct connections to Postgres.");
+    "these defaults also apply to direct connections to Postgres. Deprecated: set the "
+    "tcp_keepalives_idle YSQL parameter instead.");
 
 DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_tcp_keepalive_keep_interval, 20,
     "TCP keepalive interval in Ysql Connection Manager. This is applicable if "
-    "'ysql_conn_mgr_tcp_keepalive' is enabled.");
+    "'ysql_conn_mgr_tcp_keepalive' is enabled. Deprecated: set the tcp_keepalives_interval "
+    "YSQL parameter instead.");
 
 DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_tcp_keepalive_probes, 4,
     "TCP keepalive probes in Ysql Connection Manager. This is applicable if "
-    "'ysql_conn_mgr_tcp_keepalive' is enabled.");
+    "'ysql_conn_mgr_tcp_keepalive' is enabled. Deprecated: set the tcp_keepalives_count "
+    "YSQL parameter instead.");
 
 DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_tcp_keepalive_usr_timeout, 0,
     "TCP user timeout in Ysql Connection Manager. This is applicable if "
-    "'ysql_conn_mgr_tcp_keepalive' is enabled.");
+    "'ysql_conn_mgr_tcp_keepalive' is enabled. Deprecated: set the tcp_user_timeout "
+    "YSQL parameter instead.");
 
 DEFINE_NON_RUNTIME_string(ysql_cron_database_name, "yugabyte",
     "Database in which pg_cron metadata is kept.");
