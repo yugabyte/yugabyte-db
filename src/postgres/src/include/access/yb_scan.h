@@ -322,6 +322,7 @@ extern bool YbNeedsPgRecheck(YbScanDesc ybScan);
 extern bool YbIsScanningEmbeddedIdx(Relation table, Relation index);
 
 extern bool YbCanBindSearchArray(StrategyNumber strategy);
+extern bool YbIsValueOutOfRange(Oid col_typid, Oid val_typid, Datum val);
 
 /*
  * Used in Agg node init phase to determine whether YB recheck or PG recheck
