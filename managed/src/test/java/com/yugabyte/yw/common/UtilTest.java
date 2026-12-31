@@ -17,6 +17,7 @@ import static org.mockito.Mockito.mock;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableMap;
+import com.yugabyte.yw.common.password.PasswordPolicyService;
 import com.yugabyte.yw.common.utils.FileUtils;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -61,6 +62,16 @@ public class UtilTest extends FakeDBApplication {
       Util.getNodePrefix(1L, "demo");
     } catch (Exception e) {
       assertEquals("Invalid Customer Id: 1", e.getMessage());
+    }
+  }
+
+  @Test
+  public void randomPasswordsMeetTheDefaultPolicy() {
+    Customer customer = ModelFactory.testCustomer();
+    PasswordPolicyService policy = app.injector().instanceOf(PasswordPolicyService.class);
+    // Decoding random bytes as UTF-8 put a disallowed ` in about 6% of passwords.
+    for (int i = 0; i < 1000; i++) {
+      policy.checkPasswordPolicy(customer.getUuid(), Util.getRandomPassword());
     }
   }
 
