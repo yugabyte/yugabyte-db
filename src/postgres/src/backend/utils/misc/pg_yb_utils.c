@@ -1534,6 +1534,7 @@ typedef struct
 static YbDdlTransactionState ddl_transaction_state = {0};
 
 static void YBResetEnableSpecialDDLMode();
+static void YBClearDdlTransactionState();
 static void YBResetDdlState();
 
 void
@@ -1590,6 +1591,17 @@ YBCAbortTransaction()
 
 	if (ddl_transaction_state.use_regular_txn_block)
 		YBResetDdlState();
+	/*
+	 * An error after YBIncrementDdlNestingLevel outside YBTxnDdlProcessUtility,
+	 * including one in the DDL commit (at nesting level 0), leaves the state
+	 * set.  Its mem_context may already be freed, so do not use
+	 * YBResetDdlState.
+	 */
+	else if (ddl_transaction_state.mem_context)
+	{
+		YBClearDdlTransactionState();
+		YBResetEnableSpecialDDLMode();
+	}
 
 	/*
 	 * If a DDL operation during a DDL txn fails, the txn will be aborted before
@@ -2846,6 +2858,26 @@ YBResetDdlState()
 	HandleYBStatus(status);
 }
 
+/*
+ * A query layer retry does not abort the transaction, so it must drop the DDL
+ * state left by an error after YBIncrementDdlNestingLevel outside
+ * YBTxnDdlProcessUtility.  As in YBCAbortTransaction, mem_context may already
+ * be freed.  A failed commit RPC leaves only the pggate state.
+ */
+void
+YbClearDdlStateBeforeRetry()
+{
+	if (YBIsDdlTransactionBlockEnabled())
+		return;
+
+	if (ddl_transaction_state.mem_context)
+	{
+		YBClearDdlTransactionState();
+		YBResetEnableSpecialDDLMode();
+	}
+	HandleYBStatus(YBCPgClearSeparateDdlTxnMode());
+}
+
 bool
 YBIsDdlTransactionBlockEnabled()
 {
@@ -3894,10 +3926,10 @@ YBCommitTransactionContainingDDL()
 
 	ddl_txn_block_commit_in_progress = use_regular_txn_block;
 	YBClearDdlTransactionState();
+	yb_maybe_test_fail_ddl(true /* before_commit_rpc */ );
 
 	if (use_regular_txn_block)
 	{
-		yb_maybe_test_fail_ddl(true /* before_commit_rpc */ );
 		HandleYBStatus(YBCPgCommitPlainTransactionContainingDDL(MyDatabaseId, is_silent_altering));
 		ddl_txn_block_commit_in_progress = false;
 		/*
@@ -7624,7 +7656,14 @@ YbRegisterSysTableForPrefetching(int sys_table_id)
 			sys_only_filter_attr = Anum_pg_statistic_ext_data_stxoid;
 			break;
 		case TriggerRelationId: /* pg_trigger */
-			index_id = TriggerRelidNameIndexId;
+			/*
+			 * pg_trigger needs an index scan to answer relcache build queries
+			 * if ysql_use_optimized_relcache_update is false, see #34172.
+			 */
+			if (*YBCGetGFlags()->ysql_use_optimized_relcache_update)
+				index_id = TriggerRelidNameIndexId;
+			else
+				mandatory_index_id = TriggerRelidNameIndexId;
 			sys_only_filter_attr = Anum_pg_trigger_oid;
 			break;
 		case TypeRelationId:	/* pg_type */
@@ -10922,9 +10961,7 @@ YbNewTruncateColocatedIgnoreNotFound(Relation rel, YbcPgTransactionSetting trans
  * 0 = disabled, 1 = ERROR, 2 = FATAL, 3 = PANIC, 4 = crash, 5 = conflict,
  * 6 = deadlock, all raised at the start of YBCommitTransactionContainingDDL.
  * 7 = conflict and 8 = deadlock are raised just before the commit RPC
- * (before_commit_rpc), standing in for an error from that RPC.  That point is
- * reached only when a transaction with DDL transaction state commits through a
- * regular transaction block (transactional DDL); until then they stay set.
+ * (before_commit_rpc), standing in for an error from that RPC.
  * Resets to 0 after triggering.
  */
 static void
@@ -11154,14 +11191,16 @@ YBHasSkippedIntentsWrite()
 /*
  * Whether the relation is new in this transaction:
  * 1. rd_createSubid: The logical table was created in this txn.
- * 2. rd_newRelfilelocatorSubid: The physical storage was swapped/created
- * in this txn (typical for ALTER TABLE / REINDEX).
+ * 2. rd_firstRelfilelocatorSubid: The physical storage was swapped/created
+ * in this txn (typical for ALTER TABLE / REINDEX). Do not use
+ * rd_newRelfilelocatorSubid: rolling back a later swap in a savepoint resets it
+ * even though the storage from the earlier swap is still in use.
  */
 static bool
 YbIsRelationNewInTxn(Relation rel)
 {
 	return rel->rd_createSubid != InvalidSubTransactionId ||
-		rel->rd_newRelfilelocatorSubid != InvalidSubTransactionId;
+		rel->rd_firstRelfilelocatorSubid != InvalidSubTransactionId;
 }
 
 static bool

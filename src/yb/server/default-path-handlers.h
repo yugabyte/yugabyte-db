@@ -80,4 +80,7 @@ void ParseRequestOptions(
     const Webserver::WebRequest& req, MetricPrometheusOptions* prometheus_opts,
     MetricJsonOptions* json_opts = nullptr, JsonWriter::Mode* json_mode = nullptr);
 
+// If the writer's metric filter failed, replaces the response with 400 Bad Request and return true.
+bool RespondIfMetricFilterFailed(const PrometheusWriter& writer, Webserver::WebResponse* resp);
+
 } // namespace yb

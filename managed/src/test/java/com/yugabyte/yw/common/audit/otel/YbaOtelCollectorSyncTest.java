@@ -16,6 +16,8 @@ import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.AssertHelper;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.aeon.AeonIntegrationService;
 import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
@@ -23,16 +25,26 @@ import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
+import com.yugabyte.yw.common.export.YbaLogSource;
+import com.yugabyte.yw.common.export.YbaLogsExportConfig;
 import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.metrics.MetricUrlProvider;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.MetricKey;
+import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.YbaTelemetryConfig;
 import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
+import com.yugabyte.yw.models.helpers.TelemetryProviderService;
 import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
+import com.yugabyte.yw.models.helpers.exporters.UniverseExporterConfig;
+import com.yugabyte.yw.models.helpers.telemetry.AuthCredentials;
+import com.yugabyte.yw.models.helpers.telemetry.AuthCredentials.AuthType;
+import com.yugabyte.yw.models.helpers.telemetry.OTLPConfig;
+import com.yugabyte.yw.models.helpers.telemetry.ProviderType;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -40,6 +52,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
@@ -79,6 +92,10 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
     Config config =
         ConfigFactory.parseMap(ImmutableMap.of(YbaOtelCollectorSync.CONFIG_DIR_KEY, configDir))
             .withFallback(app.config());
+    return sync(config);
+  }
+
+  private YbaOtelCollectorSync sync(Config config) {
     return new YbaOtelCollectorSync(
         config,
         app.injector().instanceOf(RuntimeConfGetter.class),
@@ -86,7 +103,56 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
         app.injector().instanceOf(OtelCollectorConfigGenerator.class),
         app.injector().instanceOf(AeonIntegrationService.class),
         app.injector().instanceOf(AeonMetricsExport.class),
-        app.injector().instanceOf(MetricService.class));
+        app.injector().instanceOf(MetricService.class),
+        new TelemetryProviderService());
+  }
+
+  private YbaOtelCollectorSync logsSync() {
+    Config config =
+        ConfigFactory.parseMap(
+                ImmutableMap.of(
+                    YbaOtelCollectorSync.CONFIG_DIR_KEY,
+                    dir.toString(),
+                    YbaOtelCollectorSync.LOG_FILES_KEY,
+                    Map.of(
+                        "YBA", "/opt/yugabyte/data/logs/*application.log",
+                        "YBA_CTL", "/opt/yba-ctl/yba-ctl.log",
+                        "BYOC_API_PROXY", "/opt/yugabyte/data/logs/byoc-api-proxy.log",
+                        "PERF_ADVISOR", "/opt/yugabyte/data/logs/perf-advisor.log")))
+            .withFallback(app.config());
+    return sync(config);
+  }
+
+  private void exportLogs(String password, YbaLogSource... sources) {
+    AuthCredentials.BasicAuthCredentials auth = new AuthCredentials.BasicAuthCredentials();
+    auth.setUsername("user");
+    auth.setPassword(password);
+    OTLPConfig otlp = new OTLPConfig();
+    otlp.setType(ProviderType.OTLP);
+    otlp.setProtocol(OTLPConfig.Protocol.HTTP);
+    otlp.setEndpoint("https://logs.example.com");
+    otlp.setLogsEndpoint("https://logs.example.com/v1/logs");
+    otlp.setAuthType(AuthType.BasicAuth);
+    otlp.setBasicAuth(auth);
+    TelemetryProvider provider = new TelemetryProvider();
+    provider.setUuid(UUID.randomUUID());
+    provider.setCustomerUUID(customer.getUuid());
+    provider.setName("logs-" + provider.getUuid());
+    provider.setConfig(otlp);
+    provider.setTags(Map.of("ddtags", "cloud:aws,region:us-west-2"));
+    provider.save();
+    exportLogs(provider.getUuid(), sources);
+  }
+
+  private void exportLogs(UUID providerUuid, YbaLogSource... sources) {
+    UniverseExporterConfig exporter = new UniverseExporterConfig();
+    exporter.setExporterUuid(providerUuid);
+    YbaLogsExportConfig logs = new YbaLogsExportConfig();
+    logs.setSources(List.of(sources));
+    logs.setExporters(List.of(exporter));
+    YbaTelemetryConfig config = YbaTelemetryConfig.get();
+    config.setLogsExportConfig(logs);
+    config.save();
   }
 
   private AeonIntegration integration(String token) {
@@ -407,14 +473,104 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
   }
 
   @Test
+  public void logsAreExportedWithoutAnyAeonIntegration() throws Exception {
+    exportLogs("p'a$s", YbaLogSource.values());
+
+    logsSync().sync(false);
+
+    UUID provider =
+        YbaTelemetryConfig.get().getLogsExportConfig().getExporters().get(0).getExporterUuid();
+    String envName =
+        "YB_OTEL_" + provider.toString().replace('-', '_').toUpperCase() + "_OTLP_PASSWORD";
+    assertEquals(
+        TestUtils.readResource("audit/yba_collector_logs_config.yml"),
+        Files.readString(dir.resolve("config.yml"))
+            .replace(dir.toString(), "/opt/yugabyte/data/otel-collector")
+            .replace(envName, "PASSWORD_ENV")
+            .replace(provider.toString(), "PROVIDER_UUID")
+            .replace("host.name: " + Util.getYwHostnameOrIP(), "host.name: HOST"));
+    Path env = dir.resolve("secrets/collector.env");
+    assertEquals(envName + "='p'\\''a$s'\n", Files.readString(env));
+    assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(env)));
+    assertExpected(1);
+  }
+
+  @Test
+  public void onlyTheChosenLogsAreExported() throws Exception {
+    exportLogs("s3cret", YbaLogSource.YBA_CTL);
+
+    logsSync().sync(false);
+
+    Set<String> receivers = keys(config(), "receivers");
+    assertEquals(1, receivers.size());
+    assertTrue(receivers.iterator().next().startsWith("filelog/yba-ctl_yba_logs_"));
+  }
+
+  @Test
+  public void anHaStandbyExportsItsLogsButNoMetrics() throws Exception {
+    vmUniverse(integration);
+    exportLogs("s3cret", YbaLogSource.YBA);
+    logsSync().sync(false);
+    assertEquals(2, keys(config(), "service", "pipelines").size());
+
+    logsSync().sync(true);
+
+    Set<String> pipelines = keys(config(), "service", "pipelines");
+    assertEquals(1, pipelines.size());
+    assertTrue(pipelines.iterator().next().startsWith("logs/yba_logs_"));
+  }
+
+  @Test
+  public void turningLogExportOffStopsTheCollector() throws Exception {
+    exportLogs("s3cret", YbaLogSource.YBA);
+    logsSync().sync(false);
+
+    YbaTelemetryConfig config = YbaTelemetryConfig.get();
+    config.setLogsExportConfig(null);
+    config.save();
+    logsSync().sync(false);
+
+    assertFalse(Files.exists(dir.resolve("config.yml")));
+    assertFalse(Files.exists(dir.resolve("secrets/collector.env")));
+    assertExpected(0);
+  }
+
+  @Test
+  public void aDeletedProviderDoesNotStopTheOtherExports() throws Exception {
+    vmUniverse(integration);
+    exportLogs(UUID.randomUUID(), YbaLogSource.YBA);
+
+    logsSync().sync(false);
+
+    assertEquals(
+        Set.of("metrics/aeon_" + integration.getUuid()), keys(config(), "service", "pipelines"));
+  }
+
+  @Test
+  public void withoutLogFilesNoLogsAreExported() {
+    exportLogs("s3cret", YbaLogSource.values());
+
+    sync.sync(false);
+
+    assertFalse(Files.exists(dir.resolve("config.yml")));
+    assertExpected(0);
+  }
+
+  @Test
   public void withoutAConfigDirNothingIsWritten() {
     vmUniverse(integration);
+    exportLogs("s3cret", YbaLogSource.values());
 
     sync("").sync(false);
 
     assertFalse(Files.exists(dir));
     // A YBA run from source has no collector next to it: the alert must not fire.
     assertExpected(0);
+  }
+
+  private static Set<String> keys(Object node, String... path) {
+    Map<String, Object> map = at(node, path);
+    return map.keySet();
   }
 
   private void assertExpected(double value) {

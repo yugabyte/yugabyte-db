@@ -1211,6 +1211,23 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "Installation path for node agent",
           ConfDataType.StringType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<List> nodeAgentServerAllowedTlsCiphers =
+      new ConfKeyInfo<>(
+          "yb.node_agent.server.tls_cipher_suites",
+          ScopeType.GLOBAL,
+          "Node Agent Server TLS Cipher Suites",
+          "IANA names of the TLS 1.2 cipher suites node agents accept. Empty allows all the suites"
+              + " Go considers secure, including AES-CBC. With FIPS enabled, only the four ECDHE"
+              + " AES-GCM suites can be used, and empty means those. TLS 1.3 suites are not"
+              + " configurable. Include a TLS_ECDHE_RSA_ suite; a node agent using a"
+              + " CustomCertHostPath certificate with an EC key also needs a TLS_ECDHE_ECDSA_"
+              + " suite. New node agents get it at install. For existing node agents in a"
+              + " universe, run the node agent upgrade task, which sends it and restarts them."
+              + " Node agents outside a universe get it only when reinstalled. Ex:"
+              + " [\"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256\","
+              + "\"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384\"]",
+          ConfDataType.StringListType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Integer> waitForProviderTasksTimeoutMs =
       new ConfKeyInfo<>(
           "yb.edit_provider.new.wait_for_tasks_timeout_ms",
@@ -1793,6 +1810,17 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " DEADLINE_EXCEEDED",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Integer> ybcClientCleanupDeadlineMs =
+      new ConfKeyInfo<>(
+          "ybc.client_settings.cleanup_deadline_ms",
+          ScopeType.GLOBAL,
+          "Wait( in milliseconds ) for YB-Controller to abort and delete a task",
+          "Wait( in milliseconds ) for YB-Controller to abort and delete a task after its backup"
+              + " or restore subtask failed or was aborted. It bounds the RPCs, their retries"
+              + " while YB-Controller is unavailable, and the waits between delete attempts"
+              + " together",
+          ConfDataType.IntegerType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Integer> ybcClientKeepAlivePingsMs =
       new ConfKeyInfo<>(
           "ybc.client_settings.keep_alive_ping_ms",
@@ -2197,6 +2225,15 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "Allow rolling back a failed add-node-to-universe task via the task rollback API."
               + " Rollback is limited to the window before tserver start / raft join; Kubernetes"
               + " is out of scope.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> allowGFlagsUpgradeRollback =
+      new ConfKeyInfo<>(
+          "yb.task.allow_gflags_upgrade_rollback",
+          ScopeType.GLOBAL,
+          "Allow Rollback of GFlags Upgrade Tasks",
+          "Allow rolling back a failed VM gflags upgrade task via the task rollback API. Refused"
+              + " when the upgrade changed an AutoFlag.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> allowResizeNodeRollback =

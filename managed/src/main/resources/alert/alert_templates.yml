@@ -2637,7 +2637,7 @@ templates:
     name: YBA OTel Collector Down
     description: >-
       The OpenTelemetry collector that runs next to YugabyteDB Anywhere is expected to run, to send
-      YBA's own metrics to YugabyteDB Aeon, but YBA's Prometheus can't scrape it
+      YBA's own metrics to YugabyteDB Aeon or its logs, but YBA's Prometheus can't scrape it
     queryTemplate: ybp_yba_otel_collector_expected_up{customer_uuid = "__customerUuid__"} == 1
       and on() absent(up{job="yba-otel-collector"} == 1) == 1
     createForNewCustomer: true
