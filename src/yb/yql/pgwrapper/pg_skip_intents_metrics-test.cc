@@ -2803,7 +2803,7 @@ TEST_P(SkipIntentsIsolationTest, ForeignKeyToNewTable) {
     std::string before_child_insert;
   };
   for (const auto& test_case : {
-      // The cache has no entries for the rows of a unique index.
+      // An INSERT does not add the row of a unique index to the cache.
       TestCase{"UNIQUE", "", ""},
       // The cache is full.
       TestCase{"PRIMARY KEY", "SET yb_fk_references_cache_limit = 0", ""},

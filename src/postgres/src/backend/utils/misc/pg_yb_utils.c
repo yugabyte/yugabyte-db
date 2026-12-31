@@ -11270,19 +11270,23 @@ YbReadsAtInTxnLimit(Relation rel)
 	}
 
 	/*
-	 * Only this transaction can write to the relation, and it may already have put rows in the
-	 * regular db, so the read time has to account for them even if
-	 * YbGetSkipIntentsOptimizationInfo makes this particular operation use the intents db.
+	 * This transaction may already have put rows in the regular db, so the read time has to
+	 * account for them even if YbGetSkipIntentsOptimizationInfo makes this particular operation
+	 * use the intents db.
+	 *
+	 * Without transactional DDL other sessions can write to the relation too, and a REPEATABLE
+	 * READ transaction can then see rows they commit after its snapshot.
 	 */
 	return true;
 }
 
 /*
- * Whether no other session can see the storage of rel until this transaction commits, so its rows
- * need no locks. A lock left in the intents db would also block this transaction's own fastpath
- * writes, which do not carry its transaction id.
+ * Whether the fastpath can apply to rel and no other session can see its storage until this
+ * transaction commits, so its rows need no locks. A lock left in the intents db would also block
+ * this transaction's own fastpath writes, which do not carry its transaction id.
  *
- * Without transactional DDL other sessions see a relation as soon as it is created.
+ * False does not mean that other sessions can see rel: it is also false for a new colocated table,
+ * for example. Without transactional DDL other sessions see a relation as soon as it is created.
  */
 bool
 YbIsRelationPrivateToTxn(Relation rel)
