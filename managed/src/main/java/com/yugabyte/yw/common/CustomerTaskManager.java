@@ -974,6 +974,7 @@ public class CustomerTaskManager {
       case KubernetesOverridesUpgrade:
         taskParams = Json.fromJson(oldTaskParams, KubernetesOverridesUpgradeParams.class);
         break;
+      case RollbackGFlagsUpgrade:
       case GFlagsUpgrade:
         taskParams = Json.fromJson(oldTaskParams, GFlagsUpgradeParams.class);
         GFlagsUpgradeParams gFlagsUpgradeParams = (GFlagsUpgradeParams) taskParams;

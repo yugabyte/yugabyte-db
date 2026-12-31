@@ -916,7 +916,7 @@ class KeysProcessor : public std::enable_shared_from_this<KeysProcessor> {
     request->mutable_key_value()->set_hash_code(hash_code);
     request->mutable_keys_request()->dup_pattern(data_.arg(1));
     request->mutable_keys_request()->set_threshold(keys_threshold_);
-    sessions_[idx]->set_allow_local_calls_in_curr_thread(false);
+    sessions_[idx]->set_local_call_thread_mode(rpc::LocalCallThreadMode::kThreadPool);
     sessions_[idx]->Apply(operation);
     sessions_[idx]->FlushAsync(std::bind(
         &KeysProcessor::ProcessedOne, shared_from_this(), idx, operation, _1));

@@ -197,6 +197,8 @@ public class StateTransitionDetailsTest {
             "paCollectorUuid",
             "paEndpointUuid",
             "aeonIntegrationUuid",
+            "paMetricsScrapeIntervalSec",
+            "aeonIngestKeyId",
             "enableYbc",
             "ybcSoftwareVersion",
             "ybcInstalled",

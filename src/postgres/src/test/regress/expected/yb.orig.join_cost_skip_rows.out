@@ -78,6 +78,13 @@ insert into variants values
     (130, 'collation, inner bound, desc start', 3, 'posix',
      'select o.k from cln_o o join cln_i i on o.k = i.k
       where i.k < ''p'' collate "POSIX" order by o.k desc');
+-- Pin a Seq Scan of cln_i for the merge join of the groups that bound i.k.
+-- Without the hint the planner reads cln_i by an Index Only Scan of the index
+-- on k, which takes the bound as an index condition only in the "c" variant,
+-- so the inner side of the merge join differs by collation.
+delete from group_method_hints;
+insert into group_method_hints
+select gid, 'MJ', 'SeqScan(i)' from (values (100), (120), (130)) g(gid);
 ------------------------------------------------------------------------------
 -- 200: a restriction on a column correlated with the key.  o.g groups the
 -- key 52 rows at a time, so a bound on g bounds the key, but neither join

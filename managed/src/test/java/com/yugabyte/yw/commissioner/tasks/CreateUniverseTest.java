@@ -79,7 +79,6 @@ import org.mockito.junit.MockitoJUnitRunner;
 import org.yb.client.ChangeMasterClusterConfigResponse;
 import org.yb.client.GetMasterClusterConfigResponse;
 import org.yb.client.IsServerReadyResponse;
-import org.yb.client.ListTabletServersResponse;
 import org.yb.master.CatalogEntityInfo;
 import play.libs.Json;
 
@@ -177,6 +176,8 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
   @Before
   public void setUp() {
     super.setUp();
+    // Create runs no cluster state check, so this only makes the heartbeat wait match by address.
+    factory.globalRuntimeConf().setValue("yb.task.verify_cluster_state", "true");
 
     CatalogEntityInfo.SysClusterConfigEntryPB.Builder configBuilder =
         CatalogEntityInfo.SysClusterConfigEntryPB.newBuilder().setVersion(1);
@@ -185,14 +186,12 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
     ChangeMasterClusterConfigResponse mockMasterChangeConfigResponse =
         new ChangeMasterClusterConfigResponse(1111, "", null);
     // ChangeConfigResponse mockChangeConfigResponse = mock(ChangeConfigResponse.class);
-    ListTabletServersResponse mockListTabletServersResponse = mock(ListTabletServersResponse.class);
-    when(mockListTabletServersResponse.getTabletServersCount()).thenReturn(10);
 
     try {
       when(mockClient.waitForMaster(any(), anyLong())).thenReturn(true);
       when(mockClient.getMasterClusterConfig()).thenReturn(mockConfigResponse);
       when(mockClient.changeMasterClusterConfig(any())).thenReturn(mockMasterChangeConfigResponse);
-      when(mockClient.listTabletServers()).thenReturn(mockListTabletServersResponse);
+      mockTabletServersFromUniverses(mockClient);
       IsServerReadyResponse mockServerReadyResponse = mock(IsServerReadyResponse.class);
       when(mockServerReadyResponse.getNumNotRunningTablets()).thenReturn(0);
       when(mockClient.isServerReady(any(HostAndPort.class), anyBoolean()))

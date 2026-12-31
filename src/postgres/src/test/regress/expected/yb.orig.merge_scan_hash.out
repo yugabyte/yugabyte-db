@@ -664,7 +664,7 @@ EXPLAIN (VERBOSE, COSTS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT r1, n,
    Output: r1, n, h1, h2, h3, (yb_hash_code(h1, h2, h3))
    Sort Key: h3r2n.n, h3r2n.r1
    Presorted Key: h3r2n.n
-   ->  Index Scan using h3r2n_pkey on public.h3r2n
+   ->  Index Only Scan using h3r2n_inc_idx on public.h3r2n
          Output: r1, n, h1, h2, h3, yb_hash_code(h1, h2, h3)
          Index Cond: ((h3r2n.h1 = ANY ('{1,2}'::integer[])) AND (h3r2n.h2 = 3) AND (h3r2n.h3 = 4))
          Filter: (yb_hash_code(h3r2n.h1, h3r2n.h2, h3r2n.h3) = h3r2n.n)
