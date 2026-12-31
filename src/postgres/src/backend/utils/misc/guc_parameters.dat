@@ -5612,7 +5612,7 @@
 },
 
 { name => 'yb_test_preload_catalog_tables', type => 'bool', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
-  short_desc => 'When set, force a full catalog cache refresh with the full catalog preload before executing the next top level statement.',
+  short_desc => 'When set, force a full catalog cache refresh, which ignores yb_minimal_catalog_caches_preload_on_full_refresh, before executing the next top level statement.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'yb_test_preload_catalog_tables',
   boot_val => 'false',

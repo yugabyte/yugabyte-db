@@ -920,9 +920,8 @@ extern bool yb_test_fail_table_rewrite_after_creation;
 
 /*
  * If set to true, force a full catalog cache refresh before
- * executing the next top level statement.  The refresh always does the full
- * catalog preload, also when yb_minimal_catalog_caches_preload_on_full_refresh
- * makes a refresh after a DDL preload only system catalog rows.
+ * executing the next top level statement.  The refresh ignores
+ * yb_minimal_catalog_caches_preload_on_full_refresh.
  */
 extern bool yb_test_preload_catalog_tables;
 

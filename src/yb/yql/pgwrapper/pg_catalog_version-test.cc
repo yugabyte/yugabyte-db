@@ -3357,10 +3357,11 @@ TEST_F(PgCatalogVersionTest, MinimalPreloadOnFullRefresh) {
   auto ddl_conn = ASSERT_RESULT(Connect());
   // A tablegroup keeps the number of tablets low.
   ASSERT_OK(ddl_conn.Execute("CREATE TABLEGROUP tg"));
-  ASSERT_OK(ddl_conn.Execute(Format(
+  ASSERT_OK(ddl_conn.ExecuteFormat(
       "DO $$$$ BEGIN FOR i IN 1..$0 LOOP "
       "EXECUTE 'CREATE TABLE t_' || i || '(k INT PRIMARY KEY, v TEXT) TABLEGROUP tg'; "
-      "END LOOP; END $$$$", kNumTables)));
+      "END LOOP; END $$$$",
+      kNumTables));
 
   // The preload skips relations with rules on the assumption that only views have them.
   ASSERT_EQ(ASSERT_RESULT(ddl_conn.FetchRow<PGUint64>(
