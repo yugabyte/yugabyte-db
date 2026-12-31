@@ -724,6 +724,8 @@ CreateSubscription(ParseState *pstate, CreateSubscriptionStmt *stmt,
 	SubOpts		opts = {0};
 	AclResult	aclresult;
 
+	bool		yb_fast_path;
+
 	/*
 	 * Parse and check options.
 	 *
@@ -1017,6 +1019,13 @@ CreateSubscription(ParseState *pstate, CreateSubscriptionStmt *stmt,
 			 */
 			pubrels = fetch_relation_list(wrconn, publications);
 
+			/*
+			 * YB: the sync workers refuse by their setting, not this
+			 * session's, so check by theirs.
+			 */
+			yb_fast_path = IsYugaByteEnabled() &&
+				yb_sync_worker_fast_path(owner);
+
 			foreach_ptr(PublicationRelKind, pubrelinfo, pubrels)
 			{
 				Oid			relid;
@@ -1031,8 +1040,7 @@ CreateSubscription(ParseState *pstate, CreateSubscriptionStmt *stmt,
 										   rv->schemaname, rv->relname);
 				has_tables |= (relkind != RELKIND_SEQUENCE);
 
-				if (IsYugaByteEnabled() && yb_tablesync_fast_path &&
-					relkind != RELKIND_SEQUENCE)
+				if (yb_fast_path && relkind != RELKIND_SEQUENCE)
 					yb_logicalrep_check_copy_target(relid, subid,
 													opts.copy_data);
 
@@ -1144,6 +1152,8 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 	WalReceiverConn *wrconn;
 	bool		must_use_password;
 
+	bool		yb_fast_path;
+
 	/*
 	 * Should not happen: CREATE/ALTER/DROP SUBSCRIPTION did not call
 	 * SubscriptionConninfo() in a path where it's required.
@@ -1171,6 +1181,10 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 
 		/* Get the relation list from publisher. */
 		pubrels = fetch_relation_list(wrconn, sub->publications);
+
+		/* YB: see CreateSubscription(). */
+		yb_fast_path = IsYugaByteEnabled() &&
+			yb_sync_worker_fast_path(sub->owner);
 
 		/* Get local relation list. */
 		subrel_states = GetSubscriptionRelations(sub->oid, true, true, false);
@@ -1243,8 +1257,7 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 				!bsearch(&relid, subseq_local_oids,
 						 seq_count, sizeof(Oid), oid_cmp))
 			{
-				if (IsYugaByteEnabled() && yb_tablesync_fast_path &&
-					relkind != RELKIND_SEQUENCE)
+				if (yb_fast_path && relkind != RELKIND_SEQUENCE)
 					yb_logicalrep_check_copy_target(relid, sub->oid,
 													copy_data);
 

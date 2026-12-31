@@ -1018,6 +1018,8 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
    * A retried copy removes every row of the table, so the initial copy must
    * start from an empty table.  CREATE SUBSCRIPTION and REFRESH PUBLICATION
    * refuse a table that holds rows with copy_data, and accept it without.
+   * They refuse by the sync workers' yb_tablesync_fast_path, so they still
+   * refuse from a session that has it off.
    */
   @Test
   public void testTableSyncRefusesNonEmptyTable() throws Exception {
@@ -1033,6 +1035,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     createPublication("t1");
 
     try (Statement sub = subConn.createStatement()) {
+      sub.execute("SET yb_tablesync_fast_path = off");
       runInvalidQuery(sub, createSubscriptionSql(SUB_NAME, PUB_NAME, true),
                       "cannot copy initial data into table \"public.t1\" "
                       + "because it is not empty");
