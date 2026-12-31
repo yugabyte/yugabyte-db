@@ -2074,6 +2074,10 @@ Status CDCSDKVirtualWAL::ValidateTablesToBeAddedPresentInStream(
           ++it;
         }
 
+        if (!all_tables_present_in_stream) {
+          YB_LOG_WITH_PREFIX_EVERY_N_SECS(INFO, 5)
+              << "Waiting for tables to be added to the stream: " << AsString(*tables_to_be_added);
+        }
         return all_tables_present_in_stream;
       },
       timeout, "Timed out waiting for table to get added to the stream"));

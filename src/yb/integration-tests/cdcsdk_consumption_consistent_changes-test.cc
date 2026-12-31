@@ -29,6 +29,7 @@
 #include "yb/rocksdb/db.h"
 #include "yb/tserver/ts_tablet_manager.h"
 #include "yb/util/flags.h"
+#include "yb/util/logging_test_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
@@ -6841,6 +6842,9 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestRetainedDroppedTableIsWaitedF
   ASSERT_OK(conn.Execute("INSERT INTO test2 SELECT generate_series(1, 3)"));
   ASSERT_OK(conn.Execute("DROP TABLE test2"));
 
+  const std::string kWaiting = "Waiting for tables to be added to the stream";
+  const auto kLogTimeout = MonoDelta::FromSeconds(60 * kTimeMultiplier);
+  std::optional<StringWaiterLogSink> waiting(kWaiting);
   std::atomic<bool> updated{false};
   Status update_status;
   TestThreadHolder threads;
@@ -6850,10 +6854,11 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestRetainedDroppedTableIsWaitedF
         false /* include_oid_to_relfilenode */, 120 * kTimeMultiplier /* timeout */);
     updated = true;
   });
-  SleepFor(MonoDelta::FromSeconds(3 * kTimeMultiplier));
+  ASSERT_OK(waiting->WaitFor(kLogTimeout));
   ASSERT_OK(test_cluster_.mini_cluster_->mini_master()->Restart());
   ASSERT_OK(test_cluster_.mini_cluster_->WaitForAllTabletServers());
-  SleepFor(MonoDelta::FromSeconds(3 * kTimeMultiplier));
+  waiting.emplace(kWaiting);
+  ASSERT_OK(waiting->WaitFor(kLogTimeout));
   ASSERT_FALSE(updated) << "Did not wait for the dropped table: " << update_status;
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = false;
