@@ -799,8 +799,10 @@ std::map<std::string, std::string> TabletServer::ExtendedFlagValidation(
     const std::map<std::string, std::string>& flags_to_validate, CoarseTimePoint deadline) {
   std::map<std::string, std::string> conf_flags;
   for (const auto& [flag_name, value] : flags_to_validate) {
-    if (flag_name == kYsqlPgConfCsvFlag || flag_name == kYsqlHbaConfCsvFlag ||
-        flag_name == kYsqlIdentConfCsvFlag) {
+    std::unordered_set<FlagTag> tags;
+    GetFlagTags(flag_name, &tags);
+    if (tags.contains(FlagTag::kPg) || flag_name == kYsqlPgConfCsvFlag ||
+        flag_name == kYsqlHbaConfCsvFlag || flag_name == kYsqlIdentConfCsvFlag) {
       conf_flags[flag_name] = value;
     }
   }
@@ -864,8 +866,14 @@ std::map<std::string, std::string> TabletServer::ValidateConfCsvViaPg(
   if (!result.ok()) return fail_all(result.status());
   const auto& [hba_error, guc_error, ident_error] = *result;
 
-  if (guc_error.has_value() && conf_flags.count(kYsqlPgConfCsvFlag)) {
-    errors[kYsqlPgConfCsvFlag] = *guc_error;
+  if (guc_error.has_value()) {
+    // The message names the setting, so the flag that it is reported under matters less.
+    for (const auto& [flag_name, _] : conf_flags) {
+      if (flag_name != kYsqlHbaConfCsvFlag && flag_name != kYsqlIdentConfCsvFlag) {
+        errors[flag_name] = *guc_error;
+        break;
+      }
+    }
   }
   if (hba_error.has_value() && conf_flags.count(kYsqlHbaConfCsvFlag)) {
     errors[kYsqlHbaConfCsvFlag] = *hba_error;

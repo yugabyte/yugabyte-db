@@ -780,6 +780,19 @@ const std::map<std::string, std::string>* GetProposedFlagValues() {
   return tls_proposed_flag_values;
 }
 
+void ApplyProposedFlagValue(CommandLineFlagInfo* flag_info) {
+  const auto* proposed = GetProposedFlagValues();
+  if (!proposed) {
+    return;
+  }
+  auto it = proposed->find(flag_info->name);
+  if (it == proposed->end()) {
+    return;
+  }
+  flag_info->current_value = it->second;
+  flag_info->is_default = false;
+}
+
 string SetFlagInternal(
     const void* flag_ptr, const char* flag_name, const string& new_value,
     const gflags::FlagSettingMode set_mode) {
