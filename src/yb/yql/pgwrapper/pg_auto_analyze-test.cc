@@ -2209,11 +2209,15 @@ class PgAnalyzeReadBufferLimitTest : public LibPqTestBase {
   }
 
   static Result<bool> ListenNotifyTableExists(client::YBClient& client) {
-    const auto tables = VERIFY_RESULT(client.ListTables(
+    const auto tables = client.ListTables(
         /* filter= */ master::kPgYbNotificationsTableName,
         /* exclude_ysql= */ false,
-        /* ysql_db_filter= */ master::kYbSystemDbName));
-    return !tables.empty();
+        /* ysql_db_filter= */ master::kYbSystemDbName);
+    if (!tables.ok() && tables.status().IsNotFound()) {
+      return false;
+    }
+    RETURN_NOT_OK(tables);
+    return !tables->empty();
   }
 
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
