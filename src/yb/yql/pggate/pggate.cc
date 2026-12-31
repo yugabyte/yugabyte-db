@@ -2458,7 +2458,7 @@ Result<bool> PgApiImpl::ForeignKeyReferenceExists(
 
 Status PgApiImpl::AddForeignKeyReferenceIntent(
     const PgObjectId& table_id, const Slice& ybctid,
-    const PgFKReferenceCache::TableInfo& table_info, bool is_deferred) {
+    const PgFKReferenceCache::TableInfo& table_info, IsDeferred is_deferred) {
   return fk_reference_cache_.AddIntent(
       table_id.database_oid, LightweightTableYbctid{table_id.object_oid, ybctid}, table_info,
       is_deferred);

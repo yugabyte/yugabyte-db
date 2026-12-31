@@ -2263,7 +2263,7 @@ YbcStatus YBCAddForeignKeyReferenceIntent(
         return pgapi->AddForeignKeyReferenceIntent(
             PgObjectId{source->database_oid, table_id}, ybctid,
             {.locality_info = locality_info, .is_private_to_txn = source->is_private_to_txn},
-            is_deferred_trigger);
+            IsDeferred(is_deferred_trigger));
       });
 }
 

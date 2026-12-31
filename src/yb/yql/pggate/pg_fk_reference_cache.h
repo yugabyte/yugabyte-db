@@ -19,6 +19,7 @@
 #include "yb/common/pg_types.h"
 
 #include "yb/util/result.h"
+#include "yb/util/strongly_typed_bool.h"
 
 #include "yb/yql/pggate/pg_session_fwd.h"
 #include "yb/yql/pggate/pg_tools.h"
@@ -27,6 +28,8 @@ namespace yb::pggate {
 
 struct LightweightTableYbctid;
 struct BufferingSettings;
+
+YB_STRONGLY_TYPED_BOOL(IsDeferred);
 
 class PgFKReferenceCache {
  public:
@@ -46,7 +49,7 @@ class PgFKReferenceCache {
       PgOid database_id, const LightweightTableYbctid& key, const TableInfo& table_info);
   Status AddIntent(
       PgOid database_id, const LightweightTableYbctid& key, const TableInfo& table_info,
-      bool is_deferred);
+      IsDeferred is_deferred);
   void OnDeferredTriggersProcessingStarted();
 
  private:

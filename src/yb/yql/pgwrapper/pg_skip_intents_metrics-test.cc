@@ -2938,6 +2938,34 @@ TEST_P(SkipIntentsIsolationTest, LockRowsOfNewTableInSavepoint) {
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT v FROM t WHERE k = 5")), -5);
 }
 
+// With yb_lock_pk_single_rpc, the index scan locks the row instead of a LockRows node. A new table
+// needs no lock there either.
+// 1. Create a table in a transaction and fill it on the fastpath.
+// 2. Check that the plan locks the row in the index scan.
+// 3. Lock the row while the fastpath is active, then again in a savepoint.
+TEST_P(SkipIntentsIsolationTest, LockRowOfNewTableInIndexScan) {
+  const std::string query = "SELECT * FROM t WHERE k = 5 FOR UPDATE";
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
+  ASSERT_OK(conn.Execute("SET yb_lock_pk_single_rpc = on"));
+
+  // Step 1
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  const auto writes_before = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT g, g FROM generate_series(1, 10) g"));
+  ASSERT_GT(ASSERT_RESULT(GetSkipIntentsCount()), writes_before);
+
+  // Step 2
+  ASSERT_STR_CONTAINS(
+      ASSERT_RESULT(conn.FetchAllAsString("EXPLAIN " + query)), "Locked FOR UPDATE");
+
+  // Step 3
+  ASSERT_EQ(ASSERT_RESULT((conn.FetchRow<int32_t, int32_t>(query))), (std::tuple{5, 5}));
+  ASSERT_OK(conn.Execute("SAVEPOINT sp"));
+  ASSERT_EQ(ASSERT_RESULT((conn.FetchRow<int32_t, int32_t>(query))), (std::tuple{5, 5}));
+  ASSERT_OK(conn.Execute("COMMIT"));
+}
+
 // Without transactional DDL, other sessions see a table before the transaction that created it
 // commits, so its rows still have to be locked.
 // 1. Create a table in a transaction.

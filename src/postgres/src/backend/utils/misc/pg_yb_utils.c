@@ -11271,8 +11271,8 @@ YbReadsAtInTxnLimit(Relation rel)
 
 	/*
 	 * Only this transaction can write to the relation, and it may already have put rows in the
-	 * regular db, so the read time has to account for them regardless of what the checks below
-	 * decide about this particular operation.
+	 * regular db, so the read time has to account for them even if
+	 * YbGetSkipIntentsOptimizationInfo makes this particular operation use the intents db.
 	 */
 	return true;
 }
@@ -11292,10 +11292,9 @@ YbIsRelationPrivateToTxn(Relation rel)
 
 /*
  * Decides both halves of the skip intents optimization for one operation on rel. See
- * YbcPgSkipIntentsOptimizationInfo: the relation-static checks below decide
- * read_at_in_txn_limit and hold for the whole transaction, while the transaction-state checks
- * after them gate skip_intents alone and may disable the optimization for the rest of the
- * transaction.
+ * YbcPgSkipIntentsOptimizationInfo: YbReadsAtInTxnLimit decides read_at_in_txn_limit, while the
+ * transaction-state checks below gate skip_intents alone and may disable the optimization for the
+ * rest of the transaction.
  */
 static YbcPgSkipIntentsOptimizationInfo
 YbGetSkipIntentsOptimizationInfo(Relation rel, bool is_write)

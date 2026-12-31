@@ -101,7 +101,7 @@ class PgFKReferenceCache::Impl {
 
   Status AddIntent(
       PgOid database_id, const LightweightTableYbctid& key, const TableInfo& table_info,
-      bool is_deferred) {
+      IsDeferred is_deferred) {
     LOG_IF(DFATAL, IsDeferredTriggersProcessingStarted())
         << "AddIntent is not expected after deferred trigger processing start";
 
@@ -229,7 +229,7 @@ Result<bool> PgFKReferenceCache::IsReferenceExists(
 
 Status PgFKReferenceCache::AddIntent(
     PgOid database_id, const LightweightTableYbctid& key, const TableInfo& table_info,
-    bool is_deferred) {
+    IsDeferred is_deferred) {
   return impl_->AddIntent(database_id, key, table_info, is_deferred);
 }
 

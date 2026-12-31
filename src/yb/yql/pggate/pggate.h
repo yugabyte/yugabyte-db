@@ -784,7 +784,7 @@ class PgApiImpl {
       const PgFKReferenceCache::TableInfo& table_info);
   Status AddForeignKeyReferenceIntent(
       const PgObjectId& table_id, const Slice& ybctid,
-      const PgFKReferenceCache::TableInfo& table_info, bool is_deferred);
+      const PgFKReferenceCache::TableInfo& table_info, IsDeferred is_deferred);
   void NotifyDeferredTriggersProcessingStarted();
 
   Status AddExplicitRowLockIntent(
