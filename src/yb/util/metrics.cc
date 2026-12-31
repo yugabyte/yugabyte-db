@@ -239,6 +239,8 @@ Status MetricRegistry::WriteAsJson(JsonWriter* writer,
 
 Status MetricRegistry::WriteForPrometheus(PrometheusWriter* writer,
                                           const MetricPrometheusOptions& opts) const {
+  RETURN_NOT_OK(writer->filter_status());
+
   EntityMap entities;
   VLOG_TIMING(1, "Handle non-pre-aggregated metrics") {
     // Non-pre-aggregated metrics are processed as follows:
@@ -254,8 +256,9 @@ Status MetricRegistry::WriteForPrometheus(PrometheusWriter* writer,
         continue;
       }
 
-      WARN_NOT_OK(e.second->WriteForPrometheus(writer, opts),
-                  Format("Failed to write entity $0 as Prometheus", e.second->id()));
+      auto status = e.second->WriteForPrometheus(writer, opts);
+      RETURN_NOT_OK(writer->filter_status());
+      WARN_NOT_OK(status, Format("Failed to write entity $0 as Prometheus", e.second->id()));
     }
   }
 

@@ -180,8 +180,7 @@ AsyncRpc::AsyncRpc(
       start_(CoarseMonoClock::Now()),
       async_rpc_metrics_(data.batcher->async_rpc_metrics()),
       wait_state_(ash::WaitStateInfo::CurrentWaitState()) {
-  mutable_retrier()->mutable_controller()->set_allow_local_calls_in_curr_thread(
-      data.allow_local_calls_in_curr_thread);
+  mutable_retrier()->mutable_controller()->set_local_call_thread_mode(data.local_call_thread_mode);
 }
 
 AsyncRpc::~AsyncRpc() {

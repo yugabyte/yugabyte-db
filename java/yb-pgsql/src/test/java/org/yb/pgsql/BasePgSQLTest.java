@@ -494,8 +494,8 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
   /**
    * Java twin of WaitForListenNotifyBootstrap (libpq_utils.h): waits until the master's
    * LISTEN/NOTIFY bootstrap has created pg_yb_notifications and its publication in yb_system.
-   * NOTE: this covers only the first run. A restarted master re-runs the bootstrap as a no-op, and
-   * this returns at once because the publication exists. A recreated cluster starts a first run.
+   * A master that restarts or becomes leader later finds the publication and does not run the
+   * bootstrap again. A recreated cluster starts a new bootstrap.
    */
   protected void waitForListenNotifyBootstrap() throws Exception {
     TestUtils.waitFor(() -> {
@@ -2536,7 +2536,7 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
 
   // yb-tserver flag ysql_conn_mgr_stats_interval (stats_interval field
   // in the odyssey's config) controls the interval at which the
-  // stats gets updated (src/odyssey/sources/cron.c:332).
+  // stats gets updated (src/yb_conn_mgr/odyssey/sources/cron.c:332).
   public static final int CONNECTIONS_STATS_UPDATE_INTERVAL_SECS = 1;
 
   public static void waitForStatsToGetUpdated() throws InterruptedException {

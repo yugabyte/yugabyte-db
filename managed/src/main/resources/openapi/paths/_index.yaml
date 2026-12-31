@@ -6179,3 +6179,63 @@
       noAuthz: true
     x-yba-api-since: 2025.2.0.0
     x-yba-api-visibility: internal
+/yba-telemetry-config:
+  get:
+    operationId: getYbaTelemetryConfig
+    summary: Get the YBA telemetry config
+    description: Get what this YBA exports about itself.
+    tags:
+      - YBA Instance
+    responses:
+      '200':
+        $ref: "../components/responses/YbaTelemetryConfigResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: SUPER_ADMIN_ACTIONS
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+  put:
+    operationId: setYbaTelemetryConfig
+    summary: Set the YBA telemetry config
+    description: |
+      Replace what this YBA exports about itself. In an HA pair, each instance exports its own logs.
+    tags:
+      - YBA Instance
+    requestBody:
+      $ref: "../components/requestBodies/YbaTelemetryConfigReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/YbaTelemetryConfigResp.yaml"
+      '400':
+        description: Invalid input
+      '404':
+        description: Not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: TelemetryProvider
+      auditTargetId: 'null'
+      auditActionType: ConfigureExportTelemetryConfig
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: SUPER_ADMIN_ACTIONS
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview

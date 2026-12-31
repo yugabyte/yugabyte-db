@@ -557,7 +557,8 @@ void od_router_stat(od_router_t *router, uint64_t prev_time_us,
 {
 	od_router_lock(router);
 	od_instance_t *instance = argv[0];
-	clear_stats(instance->yb_stats,  instance->config.yb_max_pools);
+	if (instance->yb_stats != NULL)
+		clear_stats(instance->yb_stats, instance->config.yb_max_pools);
 	/* 
 	 * TOOD: Fix data race condition. Once all the stats are cleared, if read before updating
 	 * will return stale (NULL) values.
