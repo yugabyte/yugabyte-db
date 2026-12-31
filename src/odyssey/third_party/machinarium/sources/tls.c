@@ -228,8 +228,14 @@ static int yb_mm_tls_cert_hash(X509 *cert, unsigned char *buf, int *len)
 
 /*
  * YB: Taken from upstream Odyssey. Raised when a config reload replaces a
- * listener's machine_tls_t. Relaxed ordering is enough: a worker that sees the
- * new value late only purges its cache later.
+ * listener's machine_tls_t.
+ *
+ * Relaxed ordering is enough because no data is published through the epoch: a
+ * worker that sees a new value only frees its own cache. Correctness comes
+ * from the cache key instead. A reload never frees the old machine_tls_t, so a
+ * client with the new one cannot match an old entry, whichever epoch the
+ * worker has seen. Seeing the bump late or early only costs an extra context
+ * build, or leaves one old context cached until the next reload.
  */
 static atomic_uint_fast64_t mm_tls_cache_epoch = 0;
 
