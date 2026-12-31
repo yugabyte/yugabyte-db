@@ -68,6 +68,14 @@ message CDCStreamInfoPB {
   // This field controls if tables without primary key will be polled by the CDC
   // stream.
   optional bool allow_tables_without_primary_key = 15 [ default = false ];
+
+  reserved 18, 19, 22;
+
+  // See SysCDCStreamEntryPB.cdcsdk_ysql_publications_bound_stream.
+  optional bool cdcsdk_ysql_publications_bound_stream = 20 [default = false];
+
+  // See SysCDCStreamEntryPB.cdcsdk_ysql_bound_publication_name.
+  optional string cdcsdk_ysql_bound_publication_name = 21;
 }
 
 message ValidateReplicationInfoRequestPB {
