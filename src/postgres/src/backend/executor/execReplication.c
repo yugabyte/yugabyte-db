@@ -56,13 +56,13 @@ static bool repl_index_key_equal(Relation idxrel, TupleTableSlot *slot1,
 static HeapTuple YbBuildTriggerTupleFromSlot(TupleTableSlot *searchslot,
 											 bool *shouldFree,
 											 ItemPointer *tid);
-static List *YbExecSimpleRelationInsert(ResultRelInfo *resultRelInfo,
-										EState *estate,
-										TupleTableSlot *slot);
+static void YbSimpleTableTupleInsert(Relation rel, TupleTableSlot *slot,
+									 EState *estate);
 static List *YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo,
 										EState *estate,
 										TupleTableSlot *searchslot,
-										TupleTableSlot *slot);
+										TupleTableSlot *slot,
+										TU_UpdateIndexes *update_indexes);
 static void YbExecSimpleRelationDelete(ResultRelInfo *resultRelInfo,
 									   EState *estate,
 									   TupleTableSlot *searchslot);
@@ -873,8 +873,8 @@ FindConflictTuple(ResultRelInfo *resultRelInfo, EState *estate,
 	/*
 	 * TODO(#34102): For a YB relation, lock and report the row returned in
 	 * yb_conflict_slot instead of locking by conflictTid.  Unreachable today:
-	 * the YB apply path (YbExecSimpleRelationInsert/Update) passes no arbiter
-	 * indexes, so no conflict is checked for here.
+	 * DocDB raises a duplicate key error itself, so a YB index insert never
+	 * reports a possible conflict.
 	 */
 	Assert(!IsYBRelation(rel));
 
@@ -999,49 +999,46 @@ ExecSimpleRelationInsert(ResultRelInfo *resultRelInfo,
 		if (rel->rd_rel->relispartition)
 			ExecPartitionCheck(resultRelInfo, slot, estate, true);
 
+		/* OK, store the tuple and create index entries for it */
 		if (IsYBRelation(rel))	/* YB: DocDB write, not the heap AM */
-			recheckIndexes = YbExecSimpleRelationInsert(resultRelInfo, estate,
-														slot);
+			YbSimpleTableTupleInsert(rel, slot, estate);
 		else
-		{
-			/* OK, store the tuple and create index entries for it */
 			simple_table_tuple_insert(resultRelInfo->ri_RelationDesc, slot);
 
-			conflictindexes = resultRelInfo->ri_onConflictArbiterIndexes;
+		conflictindexes = resultRelInfo->ri_onConflictArbiterIndexes;
 
-			if (resultRelInfo->ri_NumIndices > 0)
-			{
-				uint32		flags;
+		if (resultRelInfo->ri_NumIndices > 0)
+		{
+			uint32		flags;
 
-				if (conflictindexes != NIL)
-					flags = EIIT_NO_DUPE_ERROR;
-				else
-					flags = 0;
-				recheckIndexes = ExecInsertIndexTuples(resultRelInfo,
-													   estate, flags,
-													   slot, conflictindexes,
-													   &conflict);
-			}
+			if (conflictindexes != NIL)
+				flags = EIIT_NO_DUPE_ERROR;
+			else
+				flags = 0;
+			recheckIndexes = ExecInsertIndexTuples(resultRelInfo,
+												   estate, flags,
+												   slot, conflictindexes,
+												   &conflict);
+		}
 
-			/*
-			 * Checks the conflict indexes to fetch the conflicting local row and
-			 * reports the conflict. We perform this check here, instead of
-			 * performing an additional index scan before the actual insertion and
-			 * reporting the conflict if any conflicting rows are found. This is
-			 * to avoid the overhead of executing the extra scan for each INSERT
-			 * operation, even when no conflict arises, which could introduce
-			 * significant overhead to replication, particularly in cases where
-			 * conflicts are rare.
-			 *
-			 * XXX OTOH, this could lead to clean-up effort for dead tuples added
-			 * in heap and index in case of conflicts. But as conflicts shouldn't
-			 * be a frequent thing so we preferred to save the performance
-			 * overhead of extra scan before each insertion.
-			 */
-			if (conflict)
-				CheckAndReportConflict(resultRelInfo, estate, CT_INSERT_EXISTS,
-									   recheckIndexes, NULL, slot);
-		}						/* YB */
+		/*
+		 * Checks the conflict indexes to fetch the conflicting local row and
+		 * reports the conflict. We perform this check here, instead of
+		 * performing an additional index scan before the actual insertion and
+		 * reporting the conflict if any conflicting rows are found. This is
+		 * to avoid the overhead of executing the extra scan for each INSERT
+		 * operation, even when no conflict arises, which could introduce
+		 * significant overhead to replication, particularly in cases where
+		 * conflicts are rare.
+		 *
+		 * XXX OTOH, this could lead to clean-up effort for dead tuples added
+		 * in heap and index in case of conflicts. But as conflicts shouldn't
+		 * be a frequent thing so we preferred to save the performance
+		 * overhead of extra scan before each insertion.
+		 */
+		if (conflict)
+			CheckAndReportConflict(resultRelInfo, estate, CT_INSERT_EXISTS,
+								   recheckIndexes, NULL, slot);
 
 		/* AFTER ROW INSERT Triggers */
 		ExecARInsertTriggers(estate, resultRelInfo, slot,
@@ -1126,37 +1123,36 @@ ExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo,
 
 		if (IsYBRelation(rel))	/* YB: DocDB write, not the heap AM */
 			recheckIndexes = YbExecSimpleRelationUpdate(resultRelInfo, estate,
-														searchslot, slot);
+														searchslot, slot,
+														&update_indexes);
 		else
-		{
 			simple_table_tuple_update(rel, tid, slot, estate->es_snapshot,
 									  &update_indexes);
 
-			conflictindexes = resultRelInfo->ri_onConflictArbiterIndexes;
+		conflictindexes = resultRelInfo->ri_onConflictArbiterIndexes;
 
-			if (resultRelInfo->ri_NumIndices > 0 && (update_indexes != TU_None))
-			{
-				uint32		flags = EIIT_IS_UPDATE;
+		if (resultRelInfo->ri_NumIndices > 0 && (update_indexes != TU_None))
+		{
+			uint32		flags = EIIT_IS_UPDATE;
 
-				if (conflictindexes != NIL)
-					flags |= EIIT_NO_DUPE_ERROR;
-				if (update_indexes == TU_Summarizing)
-					flags |= EIIT_ONLY_SUMMARIZING;
-				recheckIndexes = ExecInsertIndexTuples(resultRelInfo,
-													   estate, flags,
-													   slot, conflictindexes,
-													   &conflict);
-			}
+			if (conflictindexes != NIL)
+				flags |= EIIT_NO_DUPE_ERROR;
+			if (update_indexes == TU_Summarizing)
+				flags |= EIIT_ONLY_SUMMARIZING;
+			recheckIndexes = ExecInsertIndexTuples(resultRelInfo,
+												   estate, flags,
+												   slot, conflictindexes,
+												   &conflict);
+		}
 
-			/*
-			 * Refer to the comments above the call to CheckAndReportConflict() in
-			 * ExecSimpleRelationInsert to understand why this check is done at
-			 * this point.
-			 */
-			if (conflict)
-				CheckAndReportConflict(resultRelInfo, estate, CT_UPDATE_EXISTS,
-									   recheckIndexes, searchslot, slot);
-		}						/* YB */
+		/*
+		 * Refer to the comments above the call to CheckAndReportConflict() in
+		 * ExecSimpleRelationInsert to understand why this check is done at
+		 * this point.
+		 */
+		if (conflict)
+			CheckAndReportConflict(resultRelInfo, estate, CT_UPDATE_EXISTS,
+								   recheckIndexes, searchslot, slot);
 
 		/* AFTER ROW UPDATE Triggers */
 		ExecARUpdateTriggers(estate, resultRelInfo,
@@ -1511,18 +1507,17 @@ YbReplDeleteIndexTuples(ResultRelInfo *resultRelInfo, Datum oldYbctid,
 }
 
 /*
- * Apply a replicated INSERT.  The YbExecSimpleRelation* functions are separate
- * from the upstream ones to keep upstream merges easy.
+ * simple_table_tuple_insert() for a DocDB-backed relation.  It writes only the
+ * row; the caller inserts the index entries.
  *
- * They don't free the memory they allocate, because it belongs to the EState,
- * which worker.c creates and frees for each change.
+ * This and the YbExecSimpleRelation* functions are separate from the upstream
+ * ones to keep upstream merges easy.  They don't free the memory they
+ * allocate, because it belongs to the EState, which worker.c creates and frees
+ * for each change.
  */
-static List *
-YbExecSimpleRelationInsert(ResultRelInfo *resultRelInfo, EState *estate,
-						   TupleTableSlot *slot)
+static void
+YbSimpleTableTupleInsert(Relation rel, TupleTableSlot *slot, EState *estate)
 {
-	Relation	rel = resultRelInfo->ri_RelationDesc;
-	List	   *recheckIndexes = NIL;
 	MemoryContext oldContext;
 
 	oldContext = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
@@ -1540,12 +1535,7 @@ YbExecSimpleRelationInsert(ResultRelInfo *resultRelInfo, EState *estate,
 	 */
 	YBCExecuteInsert(rel, slot, ONCONFLICT_NONE);
 
-	if (YBCRelInfoHasSecondaryIndices(resultRelInfo))
-		recheckIndexes = ExecInsertIndexTuples(resultRelInfo, estate, 0, slot,
-											   NIL, NULL);
-
 	MemoryContextSwitchTo(oldContext);
-	return recheckIndexes;
 }
 
 /*
@@ -1647,11 +1637,12 @@ YbReplUpdateIndexTuples(ResultRelInfo *resultRelInfo, EState *estate,
 
 /*
  * Apply a replicated UPDATE to a DocDB-backed relation.  See
- * YbExecSimpleRelationInsert on why this is a separate function.
+ * YbSimpleTableTupleInsert on why this is a separate function.
  */
 static List *
 YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
-						   TupleTableSlot *searchslot, TupleTableSlot *slot)
+						   TupleTableSlot *searchslot, TupleTableSlot *slot,
+						   TU_UpdateIndexes *update_indexes)
 {
 	Relation	rel = resultRelInfo->ri_RelationDesc;
 	List	   *recheckIndexes = NIL;
@@ -1730,13 +1721,16 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
 		}
 	}
 
+	/* The indexes are done, so the caller must not insert into them. */
+	*update_indexes = TU_None;
+
 	MemoryContextSwitchTo(oldContext);
 	return recheckIndexes;
 }
 
 /*
  * Apply a replicated DELETE to a DocDB-backed relation.  See
- * YbExecSimpleRelationInsert on why this is a separate function.
+ * YbSimpleTableTupleInsert on why this is a separate function.
  */
 static void
 YbExecSimpleRelationDelete(ResultRelInfo *resultRelInfo, EState *estate,
