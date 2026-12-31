@@ -1,0 +1,136 @@
+// Copyright (c) YugabyteDB, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.  You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software distributed under the License
+// is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+// or implied.  See the License for the specific language governing permissions and limitations
+// under the License.
+//
+
+#include "yb/tserver/tserver_shared_mem.h"
+
+#include <chrono>
+
+#include "yb/util/backoff_waiter.h"
+#include "yb/util/flags.h"
+#include "yb/util/result.h"
+#include "yb/util/test_thread_holder.h"
+#include "yb/util/test_util.h"
+#include "yb/util/tsan_util.h"
+#include "yb/util/uuid.h"
+
+DECLARE_bool(TEST_pause_shared_exchange_before_post);
+
+using namespace std::literals;
+
+namespace yb::tserver {
+
+namespace {
+
+constexpr uint64_t kSessionId = 1;
+constexpr size_t kRequestSize = 100;
+constexpr size_t kResponseSize = 200;
+constexpr auto kTimeout = 10s * kTimeMultiplier;
+
+} // namespace
+
+class SharedExchangeTest : public YBTest {
+ protected:
+  void SetUp() override {
+    YBTest::SetUp();
+    auto instance_id = Uuid::Generate().ToString();
+    server_ = ASSERT_RESULT(PgSessionSharedMemoryManager::Make(
+        instance_id, kSessionId, Create::kTrue));
+    client_ = ASSERT_RESULT(PgSessionSharedMemoryManager::Make(
+        instance_id, kSessionId, Create::kFalse));
+  }
+
+  void TearDown() override {
+    SetPauseBeforePost(false);
+    threads_.JoinAll();
+    server().ResetBusy();
+    YBTest::TearDown();
+  }
+
+  void SetPauseBeforePost(bool value) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_shared_exchange_before_post) = value;
+  }
+
+  void AssertFetchResponseTimedOut() {
+    auto response = client().FetchResponse(CoarseMonoClock::now() + 100ms);
+    ASSERT_NOK(response);
+    ASSERT_TRUE(response.status().IsTimedOut()) << response.status();
+  }
+
+  SharedExchange& server() {
+    return server_.exchange();
+  }
+
+  SharedExchange& client() {
+    return client_.exchange();
+  }
+
+  PgSessionSharedMemoryManager server_;
+  PgSessionSharedMemoryManager client_;
+  TestThreadHolder threads_;
+};
+
+TEST_F(SharedExchangeTest, RequestTimedOut) {
+  ASSERT_NE(client().Obtain(kRequestSize), nullptr);
+  ASSERT_OK(client().SendRequest());
+  ASSERT_NO_FATALS(AssertFetchResponseTimedOut());
+  ASSERT_FALSE(client().ReadyToSend());
+
+  ASSERT_EQ(ASSERT_RESULT(server().Poll()), kRequestSize);
+  server().Respond(kResponseSize);
+  ASSERT_FALSE(client().ReadyToSend());
+  server().ResetBusy();
+  ASSERT_TRUE(client().ReadyToSend());
+
+  ASSERT_NE(client().Obtain(kRequestSize + 1), nullptr);
+  ASSERT_OK(client().SendRequest());
+  ASSERT_EQ(ASSERT_RESULT(server().Poll()), kRequestSize + 1);
+  ASSERT_NO_FATALS(AssertFetchResponseTimedOut());
+
+  server().Respond(kResponseSize + 1);
+  server().ResetBusy();
+  auto response = ASSERT_RESULT(client().FetchResponse(CoarseMonoClock::now() + kTimeout));
+  ASSERT_EQ(response.size(), kResponseSize + 1);
+}
+
+TEST_F(SharedExchangeTest, FetchResponseTimedOutBeforePost) {
+  ASSERT_NE(client().Obtain(kRequestSize), nullptr);
+  ASSERT_OK(client().SendRequest());
+  ASSERT_EQ(ASSERT_RESULT(server().Poll()), kRequestSize);
+
+  SetPauseBeforePost(true);
+  threads_.AddThread([this] {
+    server().Respond(kResponseSize);
+    server().ResetBusy();
+  });
+  ASSERT_OK(WaitFor(
+      [this] { return client().ResponseReady(); }, kTimeout,
+      "Responder to pause before posting the response semaphore"));
+
+  ASSERT_NO_FATALS(AssertFetchResponseTimedOut());
+
+  SetPauseBeforePost(false);
+  threads_.JoinAll();
+
+  ASSERT_TRUE(client().ReadyToSend());
+  ASSERT_NE(client().Obtain(kRequestSize + 1), nullptr);
+  ASSERT_OK(client().SendRequest());
+  ASSERT_EQ(ASSERT_RESULT(server().Poll()), kRequestSize + 1);
+  threads_.AddThread([this] {
+    server().Respond(kResponseSize + 1);
+    server().ResetBusy();
+  });
+  auto response = ASSERT_RESULT(client().FetchResponse(CoarseMonoClock::now() + kTimeout));
+  ASSERT_EQ(response.size(), kResponseSize + 1);
+}
+
+} // namespace yb::tserver
