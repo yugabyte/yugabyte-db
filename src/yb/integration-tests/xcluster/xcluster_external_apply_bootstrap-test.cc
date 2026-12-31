@@ -682,11 +682,11 @@ TEST_F(XClusterExternalApplyBootstrapTest, ExternalIntentsSurviveFrontierAdvance
 // Sequence (bidirectional replication; the target applies the source write late):
 //   1. The source writes row1 at source_ht.
 //   2. This tablet deletes row1 locally at T_d > source_ht. A flush puts the marker in file F1.
-//   3. The source write arrives. Its key carries source_ht, and it is applied after T_d. A flush
-//      puts it in file F2.
+//   3. The source write arrives. Its key carries source_ht, while the times of the source
+//      operation and of the apply here are after T_d. A flush puts it in file F2.
 //   4. Reads see marker@T_d over row1@source_ht, so row1 stays deleted.
-//   5. A compaction of F1 alone must keep the marker. Before #42091, F2's frontier held only the
-//      apply time (> T_d), so the marker was dropped and row1@source_ht was visible again.
+//   5. A compaction of F1 alone must keep the marker. Before #42091, F2's frontier held only
+//      those later times, so the marker was dropped and row1@source_ht was visible again.
 // ================================================================================================
 class XClusterExternalWriteDeleteMarkerTest : public XClusterExternalApplyBootstrapTest {
  protected:
@@ -746,7 +746,8 @@ void XClusterExternalWriteDeleteMarkerTest::TestOlderExternalWriteStaysDeleted(
   auto peer = ASSERT_RESULT(FindLeaderPeer());
   auto tablet = ASSERT_RESULT(peer->shared_tablet());
 
-  const auto source_ht = cluster_->mini_tablet_server(0)->server()->Clock()->Now();
+  auto* clock = cluster_->mini_tablet_server(0)->server()->Clock();
+  const auto source_ht = clock->Now();
 
   {
     auto session = client_->NewSession(60s);
@@ -757,7 +758,12 @@ void XClusterExternalWriteDeleteMarkerTest::TestOlderExternalWriteStaysDeleted(
   ASSERT_OK(tablet->Flush(
       tablet::FlushMode::kSync, tablet::FlushFlags::kRegular, rocksdb::FlushReason::kTestOnly));
 
-  const auto request = ASSERT_RESULT(ExternalRow1Write(tablet.get(), source_ht, transactional));
+  auto request = ASSERT_RESULT(ExternalRow1Write(tablet.get(), source_ht, transactional));
+  // The request has the time of the source operation, which can be later than its records: an APPLY
+  // is later than the commit time of its rows. Only the records are older than the delete here.
+  const auto operation_ht = clock->Now().ToUint64();
+  request.set_external_hybrid_time(operation_ht);
+  request.set_propagated_hybrid_time(operation_ht);
   ASSERT_OK(SendExternalWrite(request, /* tserver_idx= */ 0));
   ASSERT_OK(tablet->Flush(
       tablet::FlushMode::kSync, tablet::FlushFlags::kRegular, rocksdb::FlushReason::kTestOnly));

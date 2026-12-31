@@ -6783,9 +6783,10 @@ TEST_F(XClusterDDLReplicationColocatedVectorTest, UpdatesBeforeTargetCreateTable
 // vectors could be flushed. A compaction that leaves the repaired file out must keep those
 // tombstones, otherwise the search ranks the rows by their old vectors.
 TEST_F(XClusterDDLReplicationColocatedVectorTest, PartialCompactionAfterRepair) {
-  ASSERT_OK(SetUpColocatedVectorReplication());
-  // CompactFiles fails if a background compaction holds one of its input files.
+  // CompactFiles fails if a background compaction holds one of its input files. The flag is read
+  // when a tablet is opened.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = -1;
+  ASSERT_OK(SetUpColocatedVectorReplication());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_vector_reverse_mapping_repair) = true;
   HoldConsumerDdls();
   ASSERT_OK(producer_conn_->Execute(
