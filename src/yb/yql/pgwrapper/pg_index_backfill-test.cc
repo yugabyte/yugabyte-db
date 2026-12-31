@@ -4612,13 +4612,15 @@ TEST_P(PgIndexBackfillSlowScanRateLimitTest, FewMatchingRows) {
   ASSERT_NO_FATALS(CheckIndex(kNumRows));
 }
 
-// A statement timeout that is set for the database is meant for its users.  It must not cancel the
-// backfill statements, which can take longer.
-TEST_P(PgIndexBackfillSlowScanTest, IgnoreDatabaseStatementTimeout) {
+// Timeouts that are set for the database are meant for its users.  They must not end the backfill
+// statements, which can take longer.
+TEST_P(PgIndexBackfillSlowScanTest, IgnoreDatabaseTimeouts) {
   constexpr int kNumRows = 100;
   ASSERT_OK(CreateTableWithRows(kNumRows));
-  // This only applies to new connections, so to the one of the backfill, but not to conn_.
+  // These only apply to new connections, so to the one of the backfill, but not to conn_.
   ASSERT_OK(conn_->ExecuteFormat("ALTER DATABASE $0 SET statement_timeout = '5s'", kDatabaseName));
+  ASSERT_OK(conn_->ExecuteFormat(
+      "ALTER DATABASE $0 SET transaction_timeout = '5s'", kDatabaseName));
   // The scan of the tablet takes 10s.
   ASSERT_OK(cluster_->SetFlagOnTServers("TEST_fetch_next_delay_ms", "100"));
   ASSERT_OK(CreateIndexOnLastRow(conn_.get(), kNumRows));

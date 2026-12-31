@@ -87,13 +87,14 @@ DROP TABLE tab_expr_stats;
 
 -- YB note: YB's online CREATE INDEX backfill emits internal statements (BACKFILL INDEX, a
 -- pg_stat_activity catalog-version poll, SET default_transaction_isolation, SET statement_timeout,
--- SET yb_origination_time_override) that pgss records; the display filters them out to stay
--- deterministic and focused on the user DDL.
+-- SET transaction_timeout, SET yb_origination_time_override) that pgss records; the display filters
+-- them out to stay deterministic and focused on the user DDL.
 SELECT calls, rows, query FROM pg_stat_statements
   WHERE query NOT LIKE 'BACKFILL INDEX%'
     AND query NOT LIKE 'SELECT count(*) FROM pg_stat_activity%'
     AND query NOT LIKE 'SET default_transaction_isolation%'
     AND query NOT LIKE 'SET statement_timeout%'
+    AND query NOT LIKE 'SET transaction_timeout%'
     AND query NOT LIKE 'SET yb_origination_time_override%'
   ORDER BY query COLLATE "C";
 SELECT pg_stat_statements_reset() IS NOT NULL AS t;

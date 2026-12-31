@@ -4111,9 +4111,10 @@ Result<pgwrapper::PGConn> CreateBackfillPGConn(
                          .Connect();
   auto conn = VERIFY_RESULT(pgwrapper::SetDefaultTransactionIsolation(
       std::move(conn_result), IsolationLevel::SNAPSHOT_ISOLATION));
-  // A statement_timeout set for the cluster, the database or the role is not meant for a backfill.
-  // It would cancel the backfill statement and so fail the index build.
+  // Timeouts set for the cluster, the database or the role are not meant for a backfill.  They
+  // would end the backfill statement and so fail the index build.
   RETURN_NOT_OK(conn.Execute("SET statement_timeout = 0"));
+  RETURN_NOT_OK(conn.Execute("SET transaction_timeout = 0"));
   return conn;
 }
 
