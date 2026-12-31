@@ -22,18 +22,17 @@
 -- that reads ce.f by the index on k stops as early as BNL does and is ranked
 -- as well.  ...906 also ranks the hash join: NL/m reads the inner for 10
 -- keys there and must be costed below the hash join, which reads both tables
--- whole.  ...913-...915 rank the hash join for the opposite case: NL/m reads
--- the inner for every outer row that the LIMIT takes there, and must be
--- costed above the hash join, which takes fewer requests.
+-- whole.  ...913 ranks the hash join for the opposite case: NL/m reads the
+-- inner for every outer row that the LIMIT takes there, and must be costed
+-- above the hash join, which takes fewer requests.
 --
 -- ...908 is ...902 with DISTINCT, so that the Limit reads the join's rows
 -- from a Unique node.  NL/m reads the inner for every outer row that the
 -- LIMIT takes, as in ...902.
 --
--- ...909 is ...902 with GROUP BY s.t, and ...910 is ...904 in a UNION ALL
--- with a scan of ce.s5, so that the Limit reads the join's rows from a
--- GroupAggregate node and from an Append node.  NL/m reads the inner for
--- every outer row that the LIMIT takes, as in ...902.
+-- ...909 is ...902 with GROUP BY s.t, so that the Limit reads the join's
+-- rows from a GroupAggregate node.  NL/m reads the inner for every outer row
+-- that the LIMIT takes, as in ...902.
 --
 -- ...916 has a LIMIT of 41 and a batch size of 40, so the batched nested
 -- loop that reads the compared join's rows reads a second batch of them for
@@ -74,12 +73,11 @@ insert into ce.f
     from generate_series(1, 20480) i;
 analyze ce.f;
 
--- ...901-...910 join ce.f to the inner alone.  ...911-...916 join ce.s as
+-- ...901-...909 join ce.f to the inner alone.  ...911-...916 join ce.s as
 -- well, so the LIMIT does not read the compared join itself.  The compared
 -- join is the outer side of a nested loop (...911), of a batched nested loop
--- (...912 and ...916), of a hash join (...913) and of a merge join (...914),
--- and the inner side of a merge join (...915).  The hint of ...916 sets the
--- batch size for that query alone.
+-- (...912 and ...916) and of a hash join (...913).  The hint of ...916 sets
+-- the batch size for that query alone.
 --
 -- ...908 needs a Unique node that reads the join's rows in the order of t.
 -- With hash aggregation on, the planner removes the duplicates with a
@@ -123,9 +121,6 @@ base(qid, descr, tmpl, leading_hint, join_path) as (
     (909, 'k group by t limit 200',
         'select s.t, count(*) from ce.f s join @R@ r on r.pk = s.k group by s.t order by s.t limit 200',
         'Leading((s r)) Set(enable_hashagg off)', ''),
-    (910, 'k union all limit 200',
-        'select s.id from ce.f s join @R@ r on r.pk = s.k union all select id from ce.s5 limit 200',
-        'Leading((s r))', ''),
     (911, 'k as NL outer limit 200',
         'select s.id from ce.f s join @R@ r on r.pk = s.k join ce.s t on t.id = s.k order by s.t limit 200',
         'Leading(((s r) t)) NestLoop(s r t) NoMemoize(s r t)', 'o'),
@@ -135,12 +130,6 @@ base(qid, descr, tmpl, leading_hint, join_path) as (
     (913, 'k as HJ outer limit 200',
         'select s.id from ce.f s join @R@ r on r.pk = s.k join ce.s t on t.id = s.k limit 200',
         'Leading(((s r) t)) HashJoin(s r t)', 'o'),
-    (914, 'k as MJ outer limit 500',
-        'select s.id from ce.f s join @R@ r on r.pk = s.k join ce.s t on t.id = s.t order by s.t limit 500',
-        'Leading(((s r) t)) MergeJoin(s r t)', 'o'),
-    (915, 'k as MJ inner limit 500',
-        'select s.id from ce.s t join ce.f s on t.id = s.t join @R@ r on r.pk = s.k order by s.t limit 500',
-        'Leading((t (s r))) MergeJoin(t s r)', 'i'),
     (916, 'h as BNL outer batch 40 limit 41',
         'select s.id from ce.f s join @R@ r on r.pk = s.h join ce.s t on t.id = s.k limit 41',
         'Leading(((s r) t)) YbBatchedNL(s r t) Set(yb_bnl_batch_size 40)', 'o')
@@ -191,7 +180,7 @@ with m as (
     from join_costs
     where label in ('BNL', 'NL', 'NL/m')
        or (label = 'MJ' and qid % 1000 in (904, 906, 917))
-       or (label = 'HJ' and qid % 1000 in (906, 913, 914, 915, 916))
+       or (label = 'HJ' and qid % 1000 in (906, 913, 916))
 )
 select qid, descr,
        rank_labels(array_agg(label order by cost_rank, label),
@@ -223,11 +212,6 @@ order by qid;
 -- more rows, although BNL is costed lower with the LIMIT.  For the join
 -- without the LIMIT, MJ is costed below BNL on startup and in total, as its
 -- 21 requests against BNL's 40 warrant.
---
--- ...910: chosen is HJ, which takes 14 requests against BNL's 2, although
--- BNL is costed lower with the LIMIT.  For the join without the LIMIT, BNL
--- is costed lowest neither on startup, where NL is, nor in total, where HJ
--- is, as HJ's 33 requests against BNL's 40 warrant.
 --
 -- ...913: chosen is HJ, which takes 20 requests against BNL's 8, although
 -- BNL is costed lower with the LIMIT.  For the compared join without the

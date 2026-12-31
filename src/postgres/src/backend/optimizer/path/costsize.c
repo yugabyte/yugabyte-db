@@ -5025,11 +5025,6 @@ final_cost_mergejoin(PlannerInfo *root, MergePath *path,
 
 	path->jpath.path.startup_cost = startup_cost;
 	path->jpath.path.total_cost = startup_cost + run_cost;
-
-	path->yb_outer_rows = outer_rows;
-	path->yb_outer_skip_rows = outer_skip_rows;
-	path->yb_inner_rows = inner_rows;
-	path->yb_inner_skip_rows = inner_skip_rows;
 }
 
 /*
@@ -13280,17 +13275,6 @@ yb_inner_first_scan_cost(NestPath *nest, double calls, double rows)
  * The inner side of a hash join is read whole before the join's first row.
  * Its nested loops produce all of their rows, which the path's cost holds,
  * so the inner side adds nothing here.
- *
- * A merge join reads each side that it does not sort only as far as the
- * join's first 'rows' rows take, so the nested loops of such a side count
- * for the side's rows up to there.  A side that the join sorts is read whole
- * and adds nothing, as the inner side of a hash join does.
- *
- * An Append reads its children one after another, so only the child that
- * holds the last of the first 'rows' rows is read in part and has this cost.
- * A Merge Append reads all of its children at once, each in proportion to
- * its rows.  The workers of a Parallel Append read several children at
- * once, and its children are not followed.
  */
 Cost
 yb_first_rows_extra_cost(Path *path, double rows)
@@ -13345,79 +13329,6 @@ yb_first_rows_extra_cost(Path *path, double rows)
 													outer_path, calls);
 				else
 					cost += yb_inner_first_scan_cost(nest, calls, rows);
-				return cost;
-			}
-		case T_AppendPath:
-			{
-				AppendPath *append = (AppendPath *) path;
-				double		rows_left = fmin(rows, path->rows);
-				ListCell   *lc;
-
-				if (path->parallel_aware)
-					return 0.0;
-
-				foreach(lc, append->subpaths)
-				{
-					Path	   *child = (Path *) lfirst(lc);
-
-					if (rows_left < child->rows)
-						return yb_first_rows_extra_cost(child, rows_left);
-					rows_left -= child->rows;
-				}
-				return 0.0;
-			}
-		case T_MergeAppendPath:
-			{
-				MergeAppendPath *mappend = (MergeAppendPath *) path;
-				double		rows_frac;
-				Cost		cost = 0.0;
-				ListCell   *lc;
-
-				if (path->rows <= 0)
-					return 0.0;
-
-				rows_frac = fmin(rows, path->rows) / path->rows;
-				foreach(lc, mappend->subpaths)
-				{
-					Path	   *child = (Path *) lfirst(lc);
-
-					cost += yb_first_rows_extra_cost(child,
-													 child->rows * rows_frac);
-				}
-				return cost;
-			}
-		case T_MergePath:
-			{
-				MergePath  *merge = (MergePath *) path;
-				Path	   *outer_path = merge->jpath.outerjoinpath;
-				Path	   *inner_path = merge->jpath.innerjoinpath;
-				double		outer_skip_rows = merge->yb_outer_skip_rows;
-				double		inner_skip_rows = merge->yb_inner_skip_rows;
-				double		rows_frac;
-				double		side_rows;
-				Cost		cost = 0.0;
-
-				if (path->rows <= 0)
-					return 0.0;
-
-				/*
-				 * Of a side, the rows that the join reads before its first
-				 * row, and the join's rows' share of the rest that the join
-				 * reads.
-				 */
-				rows_frac = fmin(rows, path->rows) / path->rows;
-				if (merge->outersortkeys == NIL)
-				{
-					side_rows = outer_skip_rows +
-						(merge->yb_outer_rows - outer_skip_rows) * rows_frac;
-					cost += yb_first_rows_extra_cost(outer_path, side_rows);
-				}
-				if (merge->innersortkeys == NIL)
-				{
-					side_rows = inner_skip_rows +
-						(merge->yb_inner_rows - inner_skip_rows) * rows_frac;
-					cost += yb_first_rows_extra_cost(inner_path, side_rows);
-				}
 				return cost;
 			}
 		default:
