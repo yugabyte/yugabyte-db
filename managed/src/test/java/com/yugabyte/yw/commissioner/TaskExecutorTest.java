@@ -682,6 +682,54 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
   }
 
   @Test
+  public void testShutdownCompletesTaskThatSucceedsDuringDrain() throws InterruptedException {
+    ITask task = mockTaskCommon(false);
+    CountDownLatch latch1 = new CountDownLatch(1);
+    CountDownLatch latch2 = new CountDownLatch(1);
+    doAnswer(
+            inv -> {
+              latch1.countDown();
+              latch2.await();
+              return null;
+            })
+        .when(task)
+        .run();
+    ExecutorService executor = Executors.newFixedThreadPool(1);
+    RunnableTask taskRunner = taskExecutor.createRunnableTask(task, null);
+    UUID taskUUID = taskExecutor.submit(taskRunner, executor);
+    CustomerTask.create(
+        ModelFactory.testCustomer(),
+        UUID.randomUUID(),
+        taskUUID,
+        CustomerTask.TargetType.Universe,
+        CustomerTask.TaskType.Create,
+        "Foo");
+    latch1.await();
+    ShutdownHookHandler shutdownHookHandler = app.injector().instanceOf(ShutdownHookHandler.class);
+    try {
+      CompletableFuture.runAsync(
+          () ->
+              shutdownHookHandler.shutdownHooks(
+                  ShutdownHookHandler.ShutdownPhase.BEFORE_SERVICE_UNBIND));
+      Stopwatch watch = Stopwatch.createStarted();
+      while (!taskExecutor.isShutdown() && watch.elapsed().getSeconds() < 10) {
+        Thread.sleep(100);
+      }
+      assertTrue(taskExecutor.isShutdown());
+      // The task has no subtasks, so it finishes during the drain instead of being aborted.
+      latch2.countDown();
+      TaskInfo taskInfo = waitForTask(taskUUID);
+      assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+      executor.shutdown();
+      // The executor thread ends only after RunnableTask.run() has returned.
+      assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+      assertNotNull(CustomerTask.findByTaskUUID(taskUUID).getCompletionTime());
+    } finally {
+      Util.resetYbaShutdownStarted();
+    }
+  }
+
+  @Test
   public void testRunnableTaskCallstack() {
     // The creator callstack is only captured when DEBUG is enabled for the TaskExecutor logger
     // (see TaskExecutor.RunnableTask); logback-test.xml pins that logger to WARN to cut noise, so
