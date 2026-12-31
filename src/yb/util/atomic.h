@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <string_view>
 #include <thread>
 
 #include <boost/atomic.hpp>
@@ -254,10 +255,10 @@ AtomicUniquePtr<T> MakeAtomicUniquePtr(Args&&... args) {
 
 // Logs the message, if any, before the sleep.
 template <class T>
-void AtomicFlagSleepMs(T* flag, const char* message = nullptr) {
+void AtomicFlagSleepMs(T* flag, std::string_view message = {}) {
   auto value = *flag;
   if (PREDICT_FALSE(value != 0)) {
-    if (message) {
+    if (!message.empty()) {
       LOG(INFO) << message << ": " << value << "ms";
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(value));
