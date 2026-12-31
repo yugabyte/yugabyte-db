@@ -31,6 +31,31 @@ namespace rpc {
 
 class LocalYBInboundCall;
 
+// Runs the first local call with LocalCallThreadMode::kDeferred that the current thread makes on
+// this thread, not on the service's thread pool. The call starts only in the destructor, so the
+// thread could release its locks before that. Other calls go to the thread pool.
+class DeferredLocalCall {
+ public:
+  DeferredLocalCall();
+
+  // Runs the deferred call, if any. Calls made after it starts go to the thread pool, because the
+  // handler that makes such a call could wait for it.
+  ~DeferredLocalCall();
+
+  DeferredLocalCall(const DeferredLocalCall&) = delete;
+  void operator=(const DeferredLocalCall&) = delete;
+
+  // Returns false if the caller should enqueue the task to the thread pool.
+  static bool TryDefer(ThreadPoolTask* task);
+
+  // Whether the current thread is running the deferred call.
+  static bool IsRunning();
+
+ private:
+  ThreadPoolTask* task_ = nullptr;
+  bool running_ = false;
+};
+
 // A short-circuited outbound call.
 class LocalOutboundCall : public OutboundCall {
  public:
@@ -101,6 +126,9 @@ class LocalYBInboundCall : public YBInboundCall, public RpcCallParams {
   // Whether the caller should get TimedOut at the deadline, without waiting for the handler.
   bool can_time_out() const { return can_time_out_; }
 
+  // Whether the call was made with LocalCallThreadMode::kDeferred.
+  bool can_defer() const { return can_defer_; }
+
   // Fails the outbound call with TimedOut, unless this call has already responded.
   void TimeOut();
 
@@ -144,6 +172,7 @@ class LocalYBInboundCall : public YBInboundCall, public RpcCallParams {
   // Keeps request_ and response_ alive after the outbound call has timed out.
   std::shared_ptr<void> buffers_holder_;
   const bool can_time_out_;
+  bool can_defer_ = false;
 
   // Set by whichever comes first: the response or the timeout.
   std::atomic<bool> completed_{false};
