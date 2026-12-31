@@ -49,6 +49,9 @@ constexpr auto kCDCSDKSlotEntryTabletId = "dummy_id_for_replication_slot";
 // in src/postgres/src/backend/replication/slot.c.
 constexpr auto kYbGrpcStreamIndicator = "yb_grpc";
 
+// The output plugin of the internal stream of a database whose changes are written to a CDC table.
+constexpr auto kCdcTableInternalStreamPluginName = "yb_cdc_table";
+
 // Must match YB_OUTPUT_PLUGIN in src/postgres/src/backend/replication/slot.c.
 constexpr auto kYbOutputPluginName = "yboutput";
 

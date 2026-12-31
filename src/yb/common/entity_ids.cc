@@ -11,6 +11,8 @@
 // under the License.
 //
 
+#include <algorithm>
+
 #include "yb/common/colocated_util.h"
 #include "yb/common/entity_ids.h"
 #include "yb/common/pg_types.h"
@@ -163,6 +165,15 @@ NamespaceId GetPgsqlNamespaceId(const uint32_t database_oid) {
 
 TableId GetPgsqlTableId(const uint32_t database_oid, const uint32_t table_oid) {
   return GetPgsqlTableIdInternal(database_oid, table_oid, /*is_current_version=*/true);
+}
+
+void AppendCdcTableCatalogTableIds(uint32_t database_oid, std::vector<TableId>* table_ids) {
+  for (const auto table_oid : kCdcTableCatalogTableOids) {
+    auto table_id = GetPgsqlTableId(database_oid, table_oid);
+    if (std::ranges::find(*table_ids, table_id) == table_ids->end()) {
+      table_ids->push_back(std::move(table_id));
+    }
+  }
 }
 
 TablegroupId GetPgsqlTablegroupId(const uint32_t database_oid, const uint32_t tablegroup_oid) {

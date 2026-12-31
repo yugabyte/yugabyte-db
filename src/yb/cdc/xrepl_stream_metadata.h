@@ -182,6 +182,18 @@ class StreamMetadata {
   // Returns true if this is a logical replication stream.
   bool IsLogicalReplicationStream() const EXCLUDES(mutex_);
 
+  // The internal stream of a database whose changes are written to a CDC table. It has no replica
+  // identity map: its pollers say in each request which replica identity to read a change with.
+  bool IsCdcTableInternalStream() const EXCLUDES(mutex_);
+
+  // Whether the tablet rows of the stream expire by the latest time that any of them was read, see
+  // BoundSlotActiveTimes. The rows of the internal stream of a CDC table expire each by its own
+  // active time: its pollers read all of its tables, so a tablet that is not read is stuck, and
+  // must not keep its WAL and intents for as long as the others are read.
+  bool ExpiresByLatestReadOfSlot() const EXCLUDES(mutex_) {
+    return IsCdcsdkYsqlPublicationsBoundStream() && !IsCdcTableInternalStream();
+  }
+
   // True iff this stream was stamped with xcluster_use_target_applied_filter at creation; controls
   // whether the producer drops writes by WritePB.xcluster_target_applied (vs the legacy
   // has_external_hybrid_time predicate) for loop prevention.
