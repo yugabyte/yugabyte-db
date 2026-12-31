@@ -224,7 +224,12 @@ func InstallFile(
 		StdErr: util.NewBuffer(MaxBufferCapacity),
 	}
 	if err := cmdInfo.RunCmd(ctx); err != nil {
-		return fmt.Errorf("could not install %s: %w - %s", destination, err, cmdInfo.StdErr.String())
+		return fmt.Errorf(
+			"could not install %s: %w - %s",
+			destination,
+			err,
+			cmdInfo.StdErr.String(),
+		)
 	}
 	return nil
 }

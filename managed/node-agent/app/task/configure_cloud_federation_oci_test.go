@@ -175,10 +175,13 @@ func TestDropStaleOciRefresher(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			called := false
-			err := tc.handler.dropStaleOciRefresher(context.Background(), func(context.Context) error {
-				called = true
-				return nil
-			})
+			err := tc.handler.dropStaleOciRefresher(
+				context.Background(),
+				func(context.Context) error {
+					called = true
+					return nil
+				},
+			)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
