@@ -103,6 +103,11 @@ class MasterCDCServiceContextImpl : public cdc::CDCServiceContext {
     return FLAGS_enable_update_local_peer_min_index_master;
   }
 
+  Status CheckPgSessionTxnNotAborted(uint64_t session_id) const override {
+    // Returns OK: this check only runs for virtual WAL RPCs, which are never sent to master.
+    return Status::OK();
+  }
+
  private:
   MasterTabletServer& master_tablet_server_;
 };

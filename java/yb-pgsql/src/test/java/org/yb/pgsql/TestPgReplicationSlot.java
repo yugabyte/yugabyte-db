@@ -7373,6 +7373,93 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     }
   }
 
+  /**
+   * Loses the session-level transaction that holds a walsender's slot lock, and checks that the
+   * walsender stops and that another consumer can then stream the slot.
+   *
+   * @param heartbeatsRecover whether heartbeats resume, or keep failing as during a partition.
+   */
+  private void checkWalsenderStopsAfterSlotLockLost(String slotName, boolean heartbeatsRecover)
+      throws Exception {
+    Map<String, String> tserverFlags = getTServerFlagsWithExclusiveLock();
+    // The transaction coordinator expires a transaction after 4 missed heartbeats (2s).
+    tserverFlags.put("transaction_heartbeat_usec", Integer.toString(500000 * kMultiplier));
+    tserverFlags.put("transaction_max_missed_heartbeat_periods", "4");
+    tserverFlags.put("transaction_check_interval_usec", Integer.toString(200000 * kMultiplier));
+    // Idle expiry of the walsender's PG session also stops it. Keep that out of the wait below.
+    tserverFlags.put("pg_client_session_expiration_ms", "600000");
+    restartClusterWithFlags(getMasterFlags(), tserverFlags);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("DROP TABLE IF EXISTS t_lock_lost");
+      stmt.execute("CREATE TABLE t_lock_lost(k int primary key, v text)");
+    }
+
+    try (Connection replConn0 = getConnectionBuilder().withTServer(0).replicationConnect()) {
+      PGReplicationConnection replApi0 =
+          replConn0.unwrap(PGConnection.class).getReplicationAPI();
+      createSlot(replApi0, slotName, "test_decoding");
+
+      PGReplicationStream stream0 = replApi0.replicationStream()
+          .logical()
+          .withSlotName(slotName)
+          .withStartPosition(LogSequenceNumber.valueOf(0L))
+          .start();
+
+      final String failHeartbeatsFlag = "TEST_simulate_failing_pg_session_txn_heartbeats";
+      if (heartbeatsRecover) {
+        // With this flag heartbeats are not sent but count as successful, so the tserver only
+        // learns of the expiry from the first real heartbeat.
+        setTServerFlag("transaction_disable_heartbeat_in_tests", "true");
+        Thread.sleep(5000 * kMultiplier);
+        setTServerFlag("transaction_disable_heartbeat_in_tests", "false");
+      } else {
+        setTServerFlag(failHeartbeatsFlag, "true");
+      }
+
+      TestUtils.waitFor(() -> {
+        try {
+          stream0.readPending();
+          return false;
+        } catch (PSQLException e) {
+          LOG.info("First consumer's stream failed: {}", e.getMessage());
+          return true;
+        }
+      }, 60000 * kMultiplier);
+
+      if (!heartbeatsRecover) {
+        setTServerFlag(failHeartbeatsFlag, "false");
+      }
+    }
+
+    // The lock is free once the first walsender's session is cleaned up.
+    TestUtils.waitFor(() -> {
+      try (Connection replConn1 = getConnectionBuilder().withTServer(1).replicationConnect()) {
+        replConn1.unwrap(PGConnection.class).getReplicationAPI()
+            .replicationStream()
+            .logical()
+            .withSlotName(slotName)
+            .withStartPosition(LogSequenceNumber.valueOf(0L))
+            .start()
+            .close();
+        return true;
+      } catch (PSQLException e) {
+        LOG.info("Second consumer could not stream yet: {}", e.getMessage());
+        return false;
+      }
+    }, 60000 * kMultiplier);
+  }
+
+  @Test
+  public void testWalsenderStopsAfterSlotLockLost() throws Exception {
+    checkWalsenderStopsAfterSlotLockLost("lock_lost_slot", true /* heartbeatsRecover */);
+  }
+
+  @Test
+  public void testWalsenderStopsWhileSlotLockHeartbeatsFail() throws Exception {
+    checkWalsenderStopsAfterSlotLockLost("heartbeats_fail_slot", false /* heartbeatsRecover */);
+  }
+
   private void waitForAllTabletReplicasToBeVoters() throws Exception {
     YBClient client = miniCluster.getClient();
     Set<HostAndPort> masterAddresses = miniCluster.getMasters().keySet();

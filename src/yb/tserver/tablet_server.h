@@ -555,6 +555,8 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   // Per-database oldest read HybridTime pinned by live PG sessions on this tserver.
   master::DbOidToHybridTimeMap GetYsqlDbOldestPinnedReadTimes();
 
+  Status CheckPgSessionTxnNotAborted(uint64_t session_id) const;
+
   // Stores the cluster-wide per-database history retention pins aggregated by the master across
   // all live tservers and returned in the heartbeat response locally. If the response sets
   // cluster_ysql_db_pins_ready to false, the local map is left unchanged.
