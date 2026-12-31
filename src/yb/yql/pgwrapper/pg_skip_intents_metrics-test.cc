@@ -2796,6 +2796,7 @@ TEST_P(SkipIntentsIsolationTest, ForeignKeyToNewTable) {
   auto conn = ASSERT_RESULT(ConnectAtIsolation());
   // Fail instead of hanging if a statement waits for a lock of its own transaction.
   ASSERT_OK(conn.ExecuteFormat("SET statement_timeout = '$0s'", 15 * kTimeMultiplier));
+  ASSERT_OK(conn.Execute("CREATE TABLE old_table (k INT)"));
 
   struct TestCase {
     std::string parent_key;
@@ -2818,7 +2819,7 @@ TEST_P(SkipIntentsIsolationTest, ForeignKeyToNewTable) {
 
     // Step 1
     ASSERT_OK(conn.Execute("BEGIN"));
-    ASSERT_OK(conn.Fetch("SELECT count(*) FROM pg_class"));
+    ASSERT_OK(conn.Fetch("SELECT * FROM old_table"));
     ASSERT_OK(conn.ExecuteFormat(
         "CREATE TABLE parent (id INT $0, v INT)", test_case.parent_key));
     const auto writes_before = ASSERT_RESULT(GetSkipIntentsCount());
@@ -2911,10 +2912,11 @@ TEST_P(SkipIntentsIsolationTest, ForeignKeyToNewAndExistingTables) {
 TEST_P(SkipIntentsIsolationTest, LockRowsOfNewTableInSavepoint) {
   constexpr auto kNumRows = 10;
   auto conn = ASSERT_RESULT(ConnectAtIsolation());
+  ASSERT_OK(conn.Execute("CREATE TABLE old_table (k INT)"));
 
   // Step 1
   ASSERT_OK(conn.Execute("BEGIN"));
-  ASSERT_OK(conn.Fetch("SELECT count(*) FROM pg_class"));
+  ASSERT_OK(conn.Fetch("SELECT * FROM old_table"));
   ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
   const auto writes_before = ASSERT_RESULT(GetSkipIntentsCount());
   ASSERT_OK(conn.ExecuteFormat(
