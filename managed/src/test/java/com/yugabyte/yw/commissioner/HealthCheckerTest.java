@@ -30,6 +30,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.typesafe.config.Config;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.AssertHelper;
 import com.yugabyte.yw.common.ConfigHelper;
@@ -56,6 +57,7 @@ import com.yugabyte.yw.common.services.YBClientService;
 import com.yugabyte.yw.forms.AlertingData;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
@@ -614,7 +616,7 @@ public class HealthCheckerTest extends FakeDBApplication {
     assertFalse(publishedMetricNames(u).contains("yb_node_ysql_connect"));
     List<Metric> ballast =
         metricService.list(MetricFilter.builder().sourceUuid(u.getUniverseUUID()).build()).stream()
-            .filter(metric -> metric.getName().equals("ballast_allocated_bytes"))
+            .filter(metric -> metric.getName().equals("yb_node_ballast_allocated_bytes"))
             .collect(Collectors.toList());
     assertThat(ballast.size(), equalTo(u.getNodes().size()));
     for (Metric metric : ballast) {
@@ -653,6 +655,24 @@ public class HealthCheckerTest extends FakeDBApplication {
     }
   }
 
+  @Test
+  public void testDataMountPointParsing() {
+    assertEquals(
+        List.of("/data1", "/data2"), dataMountPoints(" /data1 , /data2,", 2, CloudType.onprem));
+    assertEquals(List.of("/mnt/d0", "/mnt/d1"), dataMountPoints(null, 2, CloudType.aws));
+    assertEquals(List.of("/mnt/d0", "/mnt/d1"), dataMountPoints(" ", 2, CloudType.aws));
+    assertEquals(List.of(), dataMountPoints("", 2, CloudType.onprem));
+    assertEquals(List.of(), dataMountPoints(null, null, CloudType.aws));
+  }
+
+  private List<String> dataMountPoints(String mountPoints, Integer numVolumes, CloudType cloud) {
+    UserIntent userIntent = new UserIntent();
+    userIntent.deviceInfo = new DeviceInfo();
+    userIntent.deviceInfo.mountPoints = mountPoints;
+    userIntent.deviceInfo.numVolumes = numVolumes;
+    return HealthChecker.getDataMountPoints(userIntent, new NodeDetails(), cloud);
+  }
+
   // The "Node exporter" entry reporting node_exporter as not running, first, then a check carrying
   // one node metric.
   private void mockHealthResponseWithNodeMetrics() {
@@ -686,7 +706,7 @@ public class HealthCheckerTest extends FakeDBApplication {
                           + " }, {"
                           + node
                           + "''metrics_only'': true, ''message'':''Ballast'', ''metrics'':"
-                          + " [{''name'': ''ballast_allocated_bytes'', ''help'': ''h'',"
+                          + " [{''name'': ''yb_node_ballast_allocated_bytes'', ''help'': ''h'',"
                           + " ''unit'': ''bytes'', ''values'': [{''value'': 0, ''labels'':"
                           + " [{''name'': ''mountpoint'', ''value'': ''/mnt/d0''}]}]}]"
                           + " }, {"

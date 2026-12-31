@@ -38,7 +38,7 @@ class BallastCheckTest(unittest.TestCase):
 
     def values(self, entry):
         metric, = entry["metrics"]
-        self.assertEqual("ballast_allocated_bytes", metric["name"])
+        self.assertEqual("yb_node_ballast_allocated_bytes", metric["name"])
         return {value["labels"][0]["value"]: value["value"] for value in metric.get("values", [])}
 
     def test_missing_file(self):
