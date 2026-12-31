@@ -613,7 +613,7 @@ class PgCatalogVersionTest : public LibPqTestBase {
     ASSERT_OK(PrepareDBCatalogVersion(&conn_yugabyte));
     RestartClusterWithDBCatalogVersionMode();
     conn_yugabyte = ASSERT_RESULT(Connect());
-    // The bootstrap backend leaves yb_system's init file after every restart; exclude it.
+    // The bootstrap can still run after the restart and leave yb_system's init file; exclude it.
     const auto yb_system_prefix = Format("$0_", ASSERT_RESULT(conn_yugabyte.FetchRow<PGOid>(
         Format("SELECT oid FROM pg_database WHERE datname = '$0'", master::kYbSystemDbName))));
     // Under per-database catalog version mode, there is one shared rel
@@ -3412,19 +3412,17 @@ TEST_F(PgCatalogVersionTest, TestGrantSetOnParameterHasGlobalImpact) {
 }
 
 TEST_F(PgCatalogVersionTest, InvalMessageDeltaTableLoad) {
-  // Same as TestConnectionManagerRelCacheInitRpcCount: keep the restarted master's bootstrap
-  // re-run out of the RPC count windows below.
+  // A restarted master skips the bootstrap only if it is complete. Otherwise the bootstrap's
+  // RPCs land in the count windows below.
   ASSERT_OK(WaitForListenNotifyBootstrap());
-  const std::vector<std::string> master_flags = { "--ysql_yb_enable_listen_notify=false" };
   for (int i = 0; i < 2; i++) {
     // Disable auto analyze in this test because it introduce flakiness of metrics.
     if (i == 0) {
-      RestartClusterWithInvalMessageEnabled({ "--ysql_enable_auto_analyze=false" }, master_flags);
+      RestartClusterWithInvalMessageEnabled({ "--ysql_enable_auto_analyze=false" });
     } else {
       RestartClusterWithInvalMessageEnabled(
           { "--ysql_yb_enable_invalidate_table_cache_entry=false",
-            "--ysql_enable_auto_analyze=false" },
-          master_flags);
+            "--ysql_enable_auto_analyze=false" });
     }
     auto conn = CHECK_RESULT(Connect());
     ASSERT_OK(conn.ExecuteFormat("create table test_table$0(id int)", i));
@@ -3590,11 +3588,9 @@ TEST_P(PgCatalogVersionConnManagerTest,
 TEST_P(PgCatalogVersionConnManagerTest,
        YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(TestConnectionManagerRelCacheInitRpcCount)) {
   const bool enable_ysql_conn_mgr = GetParam();
-  // Let the first bootstrap finish, then keep the restarted master from re-running it. A wait
-  // cannot tell when a re-run ends, and its master reads would land in the windows below.
+  // As in InvalMessageDeltaTableLoad, wait so the restarted master has no bootstrap left to run.
   ASSERT_OK(WaitForListenNotifyBootstrap());
-  RestartClusterWithInvalMessageEnabled(
-      { "--ysql_use_relcache_file=false" }, { "--ysql_yb_enable_listen_notify=false" });
+  RestartClusterWithInvalMessageEnabled({ "--ysql_use_relcache_file=false" });
   // Create the first logical connection to warm up the tserver cache
   // for later auth backends to use.
   auto conn = ASSERT_RESULT(Connect());
@@ -4203,6 +4199,66 @@ TEST_F(PgCatalogVersionTest, RefreshMaterializedViewConcurrently) {
   ASSERT_STR_CONTAINS(result, "Keyboard");
   ASSERT_STR_CONTAINS(result, "Laptop");
   ASSERT_STR_CONTAINS(result, "Mouse");
+}
+
+class PgCatalogVersionLegacyDdlTest : public PgCatalogVersionTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgCatalogVersionTest::UpdateMiniClusterOptions(options);
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
+  }
+};
+
+// An error between YBIncrementDdlNestingLevel and YBDecrementDdlNestingLevel outside a DDL
+// statement must not leave the backend in DDL state, or its next DDL fails.
+TEST_F(PgCatalogVersionLegacyDdlTest, DdlAfterErrorInCreateEmptyExtension) {
+  auto conn = ASSERT_RESULT(ConnectToDB(kYugabyteDatabase));
+  ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Fetch("SELECT binary_upgrade_create_empty_extension("
+                 "'pgrowlocks', 'no_such_schema', true, '1.2', NULL, NULL, ARRAY[]::text[])"),
+      "schema \"no_such_schema\" does not exist");
+  ASSERT_OK(conn.Execute("RESET yb_binary_restore"));
+
+  const auto version = ASSERT_RESULT(GetCatalogVersion(&conn));
+  ASSERT_OK(conn.Execute("CREATE VIEW v AS SELECT 1 AS a"));
+  ASSERT_EQ(ASSERT_RESULT(GetCatalogVersion(&conn)), version + 1);
+}
+
+// An error while the DDL transaction commits must not leave its mode to the next DDL.
+TEST_F(PgCatalogVersionLegacyDdlTest, DdlAfterCreateEmptyExtensionCommitError) {
+  auto conn = ASSERT_RESULT(ConnectToDB(kYugabyteDatabase));
+  const auto version = ASSERT_RESULT(GetCatalogVersion(&conn));
+  ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
+  ASSERT_OK(conn.Execute("SET yb_test_fail_next_ddl = 1"));
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Fetch("SELECT binary_upgrade_create_empty_extension("
+                 "'pgrowlocks', 'public', true, '1.2', NULL, NULL, ARRAY[]::text[])"),
+      "Failed DDL operation as requested");
+  // Not RESET: a non-DDL utility statement clears the DDL state.
+  ASSERT_OK(conn.Fetch("SELECT set_config('yb_binary_restore', 'false', false)"));
+  ASSERT_OK(conn.Execute("CREATE TEMP TABLE t (k INT)"));
+  ASSERT_EQ(ASSERT_RESULT(GetCatalogVersion(&conn)), version);
+}
+
+// A query layer retry does not abort the transaction, so it must clear the DDL state itself.
+TEST_F(PgCatalogVersionLegacyDdlTest, RetryCreateEmptyExtension) {
+  auto conn = ASSERT_RESULT(ConnectToDB(kYugabyteDatabase));
+  ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
+  // Fail the first attempt with a conflict at the start of the DDL commit (5) or at its RPC (7).
+  for (const auto mode : {5, 7}) {
+    SCOPED_TRACE(Format("yb_test_fail_next_ddl = $0", mode));
+    const auto version = ASSERT_RESULT(GetCatalogVersion(&conn));
+    ASSERT_OK(conn.ExecuteFormat("SET yb_test_fail_next_ddl = $0", mode));
+    ASSERT_OK(conn.FetchFormat(
+        "SELECT binary_upgrade_create_empty_extension("
+        "'ext$0', 'public', true, '1.2', NULL, NULL, ARRAY[]::text[])", mode));
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>(Format(
+        "SELECT count(*) FROM pg_extension WHERE extname = 'ext$0'", mode))), 1);
+    ASSERT_EQ(ASSERT_RESULT(GetCatalogVersion(&conn)), version + 1);
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SHOW yb_test_fail_next_ddl")), "0");
+  }
 }
 
 // GHI 31309: reproduce the race condition where a new connection sees the master catalog

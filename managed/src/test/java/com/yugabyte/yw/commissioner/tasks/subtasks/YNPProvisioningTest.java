@@ -13,6 +13,7 @@ import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.when;
 import static play.inject.Bindings.bind;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.typesafe.config.Config;
@@ -471,6 +472,32 @@ public class YNPProvisioningTest extends FakeDBApplication {
     assertEquals(
         true,
         ynpConfigGenerator.generateConfig(params).get("ynp").get("is_fips_enabled").asBoolean());
+  }
+
+  @Test
+  public void testConfigTakesNodeAgentTlsCipherSuitesFromYba() {
+    YNPConfigGenerator.ConfigParams params =
+        YNPConfigGenerator.ConfigParams.builder()
+            .nodeAgentHome(Paths.get("/tmp/node-agent"))
+            .provider(provider)
+            .build();
+    // Empty means the default.
+    when(confGetter.getGlobalConf(GlobalConfKeys.nodeAgentServerAllowedTlsCiphers))
+        .thenReturn(List.of());
+    JsonNode ciphers =
+        ynpConfigGenerator.generateConfig(params).get("ynp").get("node_agent_tls_cipher_suites");
+    assertTrue(ciphers.isArray());
+    assertEquals(0, ciphers.size());
+
+    when(confGetter.getGlobalConf(GlobalConfKeys.nodeAgentServerAllowedTlsCiphers))
+        .thenReturn(
+            List.of(
+                "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", " TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"));
+    ciphers =
+        ynpConfigGenerator.generateConfig(params).get("ynp").get("node_agent_tls_cipher_suites");
+    assertEquals(
+        List.of("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"),
+        Util.OBJECT_MAPPER.convertValue(ciphers, new TypeReference<List<String>>() {}));
   }
 
   @Test

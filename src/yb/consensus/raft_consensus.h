@@ -321,6 +321,10 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
     TEST_pause_update_consensus_.store(paused, std::memory_order_release);
   }
 
+  bool TEST_CanPeerBecomeLeader(const std::string& peer_uuid) const {
+    return queue_->CanPeerBecomeLeader(peer_uuid);
+  }
+
   Result<XClusterReadOpsResult> ReadReplicatedMessagesForXCluster(
       const OpId& from, const CoarseTimePoint deadline, bool fetch_single_entry) override;
 

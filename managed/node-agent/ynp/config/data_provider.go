@@ -9,6 +9,9 @@ import (
 	"node-agent/ynp/yba"
 )
 
+// nodeAgentTLSCipherSuitesRuntimeKey is the YBA runtime config with the node agent TLS cipher suites.
+const nodeAgentTLSCipherSuitesRuntimeKey = "yb.node_agent.server.tls_cipher_suites"
+
 // ResolverDataProvider is an interface to fetch necessary data for the resolvers to generate the config.
 type ResolverDataProvider interface {
 	// Load any necessary data into the resolver data provider before resolution.
@@ -20,6 +23,7 @@ type ResolverDataProvider interface {
 	GetInstanceType(ctx context.Context) (*model.NodeInstanceType, error)
 	GetTmpDirectory(ctx context.Context) (string, error)
 	GetNodeAgentPort(ctx context.Context) (string, error)
+	GetNodeAgentTLSCipherSuites(ctx context.Context) ([]string, error)
 	GetCertificateName(ctx context.Context) (string, error)
 	GetYBAInfo(ctx context.Context) (*model.YBAInfo, error)
 }
@@ -34,6 +38,7 @@ type DefaultResolverDataProvider struct {
 	tmpDirectory    string
 	nodeAgentPort   string
 	certificateName string
+	tlsCipherSuites []string
 	ybaInfo         *model.YBAInfo
 }
 
@@ -149,6 +154,18 @@ func (dp *DefaultResolverDataProvider) Load(ctx context.Context) error {
 			Errorf(ctx, "Could not fetch runtime config for node agent port - %s", err.Error())
 		return err
 	}
+	cipherSuites, err := fetchNodeAgentTLSCipherSuites(ctx,
+		ybaUrl.(string),
+		ybaApiKey.(string),
+		skipTlsVerify.(bool),
+		dp.sessionInfo.CustomerId,
+	)
+	if err != nil {
+		util.ConsoleLogger().
+			Errorf(ctx, "Could not fetch runtime config for TLS cipher suites - %s", err.Error())
+		return err
+	}
+	dp.tlsCipherSuites = cipherSuites
 	// Node agent may not exist yet for greenfield installs.
 	nodeAgent, err := yba.GetNodeAgentByIp(ctx,
 		ybaUrl.(string),
@@ -210,6 +227,41 @@ func (dp *DefaultResolverDataProvider) GetTmpDirectory(
 
 func (dp *DefaultResolverDataProvider) GetNodeAgentPort(ctx context.Context) (string, error) {
 	return dp.nodeAgentPort, nil
+}
+
+func (dp *DefaultResolverDataProvider) GetNodeAgentTLSCipherSuites(
+	ctx context.Context) ([]string, error) {
+	if dp.tlsCipherSuites == nil {
+		return []string{}, nil
+	}
+	return dp.tlsCipherSuites, nil
+}
+
+// fetchNodeAgentTLSCipherSuites returns yb.node_agent.server.tls_cipher_suites from YBA,
+// validated, as the list of the parsed cipher names.
+func fetchNodeAgentTLSCipherSuites(
+	ctx context.Context,
+	ybaUrl, apiKey string,
+	skipTlsVerify bool,
+	customerUuid string,
+) ([]string, error) {
+	raw, err := yba.GetRuntimeConfig(ctx, ybaUrl, apiKey, skipTlsVerify,
+		customerUuid, util.GlobalRuntimeConfigScopeUuid, nodeAgentTLSCipherSuitesRuntimeKey)
+	if err != nil {
+		util.ConsoleLogger().Warnf(ctx,
+			"Could not fetch runtime config %s - %s",
+			nodeAgentTLSCipherSuitesRuntimeKey, err.Error())
+		return nil, err
+	}
+	cipherNames := util.ParseHOCONStringList(raw)
+	_, parseNames, err := util.ParseTLSCipherSuites(cipherNames)
+	if err != nil {
+		util.ConsoleLogger().Warnf(ctx,
+			"Invalid runtime config %s %q - %s",
+			nodeAgentTLSCipherSuitesRuntimeKey, raw, err.Error())
+		return nil, err
+	}
+	return parseNames, nil
 }
 
 func (dp *DefaultResolverDataProvider) GetYBAInfo(

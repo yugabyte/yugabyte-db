@@ -162,6 +162,13 @@ LOOP
     WHERE n.nspname = split_part(v_row.parent_table, '.', 1)::name
     AND c.relname = split_part(v_row.parent_table, '.', 2)::name;
 
+    IF NOT yb_v_use_native_txn_ddl_and_locks
+            AND (SELECT is_colocated FROM yb_table_properties(v_parent_oid)) THEN
+        -- Maintaining a colocated set needs table level locks. See create_parent.
+        RAISE NOTICE 'Skip run maintenance job for table % as it is a colocated table, which requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', v_row.parent_table;
+        CONTINUE;
+    END IF; -- NOT yb_v_use_native_txn_ddl_and_locks AND the parent's is_colocated
+
     -- Used below to see if there's any data in the parent (<=PG10) or default (PG11+) child table.
     IF v_row.partition_type = 'native' AND current_setting('server_version_num')::int >= 110000 THEN
         -- Always returns the default partition first if it exists

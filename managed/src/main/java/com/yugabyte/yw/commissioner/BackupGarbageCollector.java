@@ -26,6 +26,7 @@ import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.customer.config.CustomerConfigService;
 import com.yugabyte.yw.common.metrics.MetricLabelsBuilder;
+import com.yugabyte.yw.common.operator.OperatorStatusUpdaterFactory;
 import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Backup.BackupCategory;
@@ -82,6 +83,8 @@ public class BackupGarbageCollector {
 
   private final ThreadPoolExecutor threadPool;
 
+  private final OperatorStatusUpdaterFactory operatorStatusUpdaterFactory;
+
   private static final String YB_BACKUP_GARBAGE_COLLECTOR_INTERVAL = "yb.backupGC.gc_run_interval";
   private static final String AZ = Util.AZ;
   private static final String GCS = Util.GCS;
@@ -108,7 +111,8 @@ public class BackupGarbageCollector {
       TaskInfoManager taskInfoManager,
       Commissioner commissioner,
       StorageUtilFactory storageUtilFactory,
-      PlatformExecutorFactory platformExecutorFactory) {
+      PlatformExecutorFactory platformExecutorFactory,
+      OperatorStatusUpdaterFactory operatorStatusUpdaterFactory) {
     this.platformScheduler = platformScheduler;
     this.customerConfigService = customerConfigService;
     this.confGetter = confGetter;
@@ -118,6 +122,7 @@ public class BackupGarbageCollector {
     this.taskInfoManager = taskInfoManager;
     this.commissioner = commissioner;
     this.storageUtilFactory = storageUtilFactory;
+    this.operatorStatusUpdaterFactory = operatorStatusUpdaterFactory;
     this.threadPool =
         platformExecutorFactory.createExecutor(
             "backupGC", new ThreadFactoryBuilder().setNameFormat("backupGC-%d").build());
@@ -400,7 +405,7 @@ public class BackupGarbageCollector {
     // Backup is already deleted.
     if (backup == null || backup.getState() == BackupState.Deleted) {
       if (backup != null) {
-        backup.delete();
+        deleteBackupRecord(backup);
       }
       return true;
     }
@@ -418,7 +423,7 @@ public class BackupGarbageCollector {
             "Skipping cloud backup deletion for backup {} as this is immutable storage, will only"
                 + " remove YBA metadata",
             backupUUID);
-        backup.delete();
+        deleteBackupRecord(backup);
         log.info("Deleted YBA metadata for backup {}", backupUUID);
         deletedSuccessfully = true;
       } else if (isCredentialUsable(customerConfig, backup.getUniverseUUID(), category)) {
@@ -455,7 +460,7 @@ public class BackupGarbageCollector {
               numRetries++;
             }
             if (deletedSuccessfully) {
-              backup.delete();
+              deleteBackupRecord(backup);
               log.info("Backup {} is successfully deleted", backupUUID);
             } else {
               requeueOrFailDeletion(backup, backupDeleteRetryCount);
@@ -472,14 +477,14 @@ public class BackupGarbageCollector {
               }
               if (success) {
                 deletedSuccessfully = true;
-                backup.delete();
+                deleteBackupRecord(backup);
                 log.info("Backup {} is successfully deleted", backupUUID);
               } else {
                 requeueOrFailDeletion(backup, backupDeleteRetryCount);
               }
             } else {
               deletedSuccessfully = true;
-              backup.delete();
+              deleteBackupRecord(backup);
               log.info(
                   "NFS Backup {} is deleted as universe is not present", backup.getBackupUUID());
             }
@@ -508,10 +513,15 @@ public class BackupGarbageCollector {
         return false;
       } else {
         log.info("Deleted backup {} forcefully", backupUUID);
-        backup.delete();
+        deleteBackupRecord(backup);
       }
     }
     return true;
+  }
+
+  private void deleteBackupRecord(Backup backup) {
+    backup.delete();
+    operatorStatusUpdaterFactory.create().markBackupDeleted(backup);
   }
 
   private Boolean isUniversePresent(Backup backup) {

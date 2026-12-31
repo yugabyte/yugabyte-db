@@ -103,6 +103,7 @@ struct od_config {
 	_Atomic int yb_max_prepared_statements;
 	_Atomic int yb_tcmalloc_gc_interval;
 	_Atomic int yb_backend_drain_timeout_ms;
+	_Atomic int yb_max_client_cert_size;
 	char *yb_data_directory;
 };
 
