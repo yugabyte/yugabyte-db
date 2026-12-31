@@ -35,6 +35,35 @@ $node_publisher->safe_psql('postgres',
   && $node_publisher->safe_psql('postgres',
 	'SHOW yb_default_replica_identity') eq 'FULL';
 
+# YB: a YugabyteDB table that is part of a publication cannot be dropped, so
+# take the named tables out of every publication that lists them first.
+sub yb_unpublish_tables
+{
+	my ($node, @tables) = @_;
+	return unless $node->can('is_yb') && $node->is_yb;
+	my $names = join(', ', map { "'$_'" } @tables);
+	$node->safe_psql(
+		'postgres', qq{
+	DO \$\$
+	DECLARE
+		r record;
+	BEGIN
+		FOR r IN
+			SELECT p.pubname, c.relname
+			FROM pg_publication_rel pr
+			  JOIN pg_publication p ON p.oid = pr.prpubid
+			  JOIN pg_class c ON c.oid = pr.prrelid
+			WHERE c.relname IN ($names)
+		LOOP
+			EXECUTE format('ALTER PUBLICATION %I DROP TABLE %I', r.pubname,
+						   r.relname);
+		END LOOP;
+	END
+	\$\$;
+});
+	return;
+}
+
 # setup tables on both nodes
 
 # tab1: simple 1:1 replication
@@ -946,30 +975,9 @@ is( $node_subscriber->safe_psql(
 # TEST: With a table included in the publications which is FOR ALL TABLES, it
 # means replicate all columns.
 
-# YB: a YugabyteDB table that is part of a publication cannot be dropped, so take
-# these tables out of their publications first.
-$node_publisher->safe_psql(
-	'postgres', q{
-	DO $$
-	DECLARE
-		r record;
-	BEGIN
-		FOR r IN
-			SELECT p.pubname, c.relname
-			FROM pg_publication_rel pr
-			  JOIN pg_publication p ON p.oid = pr.prpubid
-			  JOIN pg_class c ON c.oid = pr.prrelid
-			WHERE c.relname IN ('tab1', 'tab2', 'tab3', 'tab4', 'tab5', 'tab6',
-								'tab7', 'test_part', 'test_part_a', 'test_part_b',
-								'test_part_c', 'test_part_d')
-		LOOP
-			EXECUTE format('ALTER PUBLICATION %I DROP TABLE %I', r.pubname,
-						   r.relname);
-		END LOOP;
-	END
-	$$;
-})
-  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
+yb_unpublish_tables($node_publisher,
+	qw(tab1 tab2 tab3 tab4 tab5 tab6 tab7
+	  test_part test_part_a test_part_b test_part_c test_part_d));
 
 # drop unnecessary tables, so as not to interfere with the FOR ALL TABLES
 $node_publisher->safe_psql(
@@ -1019,6 +1027,7 @@ $node_subscriber->safe_psql(
 	CREATE TABLE test_mix_3 (a int PRIMARY KEY, b int, c int);
 ));
 
+yb_unpublish_tables($node_publisher, 'test_mix_2');
 $node_publisher->safe_psql(
 	'postgres', qq(
 	DROP TABLE test_mix_2;
