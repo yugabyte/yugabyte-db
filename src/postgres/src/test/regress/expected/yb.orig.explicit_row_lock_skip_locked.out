@@ -3799,17 +3799,11 @@ SELECT l.locktype, l.relation::regclass::text AS relation, l.mode, l.hash_cols, 
 ----------+-----------+----------------------------+-----------+------------
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
-(12 rows)
+(6 rows)
 
 ROLLBACK;
 BEGIN ISOLATION LEVEL REPEATABLE READ;
@@ -3849,7 +3843,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) WITH next AS (SELECT a FROM t_part ORDE
                ->  Index Scan using t_part_hi_pkey on t_part_hi t_part_5 (never executed)
                      Index Cond: (a = ANY (ARRAY[next.a, $4, $5, ..., $1026]))
  Storage Read Requests: 6
- Storage Read Ops: 17
+ Storage Read Ops: 11
  Storage Rows Scanned: 16
  Storage Write Requests: 3
  Storage Flush Requests: 1

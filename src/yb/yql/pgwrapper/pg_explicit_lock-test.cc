@@ -68,6 +68,12 @@ Result<std::optional<uint32_t>> GetLockRowsMaxReadAhead(const JsonValue& object)
   return GetMaxReadAhead(object, "LockRows");
 }
 
+Result<double> GetStorageReadOps(PGConn& conn, const std::string& query) {
+  auto doc = VERIFY_RESULT(conn.FetchRow<JsonDocument>(
+      Format("EXPLAIN (ANALYZE, DIST, FORMAT JSON) $0", query)));
+  return doc.Root()[0]["Storage Read Ops"].GetDouble();
+}
+
 using TableRows = std::pair<std::string_view, std::initializer_list<int32_t>>;
 using TableRowsList = std::initializer_list<TableRows>;
 
@@ -541,6 +547,44 @@ TEST_F_EX(PgExplicitLockTest, BatchedSkipLockedMultipleLockModes, PgSkipLockedOp
     ASSERT_EQ(free_rows, decltype(free_rows){rows}) << "Unexpected rows in " << table_name;
   }
   ASSERT_OK(conn.CommitTransaction());
+}
+
+// A row lock that is not batched identifies the row by its ybctid, so it must be sent only to the
+// tablet holding the row and not to every tablet of the table (GH-31969).
+TEST_F_EX(PgExplicitLockTest, UnbatchedRowLockReadOps, PgExplicitLockTest) {
+  constexpr auto kNumLockedRows = 5;
+  constexpr auto kFilter = "k <= 5"sv;
+  auto conn = ASSERT_RESULT(Connect());
+  auto aux_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(DisableExplicitRowLockReadAhead(conn));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t_hash (k INT, PRIMARY KEY (k HASH)) SPLIT INTO 10 TABLETS;"
+      "CREATE TABLE t_range (k INT, PRIMARY KEY (k ASC)) SPLIT AT VALUES ((2), (4), (6), (8));"
+      "INSERT INTO t_hash SELECT s FROM generate_series(1, 10) AS s;"
+      "INSERT INTO t_range SELECT s FROM generate_series(1, 10) AS s"));
+
+  for (const auto table_name : {"t_hash"sv, "t_range"sv}) {
+    SCOPED_TRACE(table_name);
+    const auto scan = Format("SELECT k FROM $0 WHERE $1", table_name, kFilter);
+    const auto scan_ops = ASSERT_RESULT(GetStorageReadOps(conn, scan));
+    ASSERT_OK(aux_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    ASSERT_OK(aux_conn.FetchMatrix(
+        Format("SELECT k FROM $0 WHERE k = 3 FOR UPDATE", table_name), 1, 1));
+
+    // A row skipped because of a conflict costs one request as well.
+    ASSERT_EQ(
+        ASSERT_RESULT(GetStorageReadOps(conn, scan + " FOR UPDATE SKIP LOCKED")),
+        scan_ops + kNumLockedRows);
+    const auto rows = ASSERT_RESULT(conn.FetchRows<int32_t>(Format(
+        "SELECT k FROM ($0 FOR UPDATE SKIP LOCKED) AS s ORDER BY k", scan)));
+    ASSERT_EQ(rows, (decltype(rows){1, 2, 4, 5}));
+    ASSERT_OK(aux_conn.RollbackTransaction());
+
+    ASSERT_OK(conn.Execute("SET yb_explicit_row_locking_batch_size = 1"));
+    ASSERT_EQ(
+        ASSERT_RESULT(GetStorageReadOps(conn, scan + " FOR UPDATE")), scan_ops + kNumLockedRows);
+    ASSERT_OK(conn.Execute("RESET yb_explicit_row_locking_batch_size"));
+  }
 }
 
 } // namespace yb::pgwrapper
