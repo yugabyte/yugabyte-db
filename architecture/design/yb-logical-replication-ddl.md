@@ -128,7 +128,10 @@ drops them from a slot's table list and from `FOR ALL TABLES`
 (`yb_is_internal_table_to_be_excluded_from_cdc`, 0f5b541e852/#38227), because connectors have no
 use for them. `ysql_yb_publish_ddl_queue` (off by default) lets `ddl_queue` through in both
 places; `replicated_ddls` stays excluded. It must be set on masters and tservers alike: a slot
-that asks for a table the master left out fails to stream.
+that asks for a table the master left out fails to stream. The flag needs a restart, so a rolling
+one has to go in this order: to turn it on, all masters and then the tservers; to turn it off, all
+tservers and then the masters. In the other order, slots of `FOR ALL TABLES` publications in
+databases with the extension do not stream until every process agrees.
 
 Nothing else changes on the publisher's replication path. The queue row is an ordinary insert in
 the DDL's DocDB transaction, so:
