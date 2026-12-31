@@ -4836,10 +4836,22 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
  * Must be called with prefetching stopped: otherwise the catalog reads issued
  * here are answered from prefetched rows that can predate the version
  * recorded.  See YBStopAuthPrefetcher().
+ *
+ * minimal_preload_allowed is true when invalidation messages are enabled.
+ * This refresh then runs only when they cannot bring the catalog cache up to
+ * date, for example after a DDL that stored no messages, which makes every
+ * backend that reaches its catalog version between statements refresh.  If
+ * yb_minimal_catalog_caches_preload_on_full_refresh is on and connections do
+ * not preload the catalog, preload only system catalog rows, because a full
+ * preload builds a relcache entry for every user relation and system view in
+ * each of those backends.  When the user configured connections to preload
+ * the catalog, keep the full preload, because the user chose that memory cost.
  */
 static void
-YBRefreshCache()
+YBRefreshCache(bool minimal_preload_allowed)
 {
+	bool		minimal_preload;
+
 	YbNumCatalogCacheRefreshes++;
 	Assert(OidIsValid(MyDatabaseId));
 	Assert(!YBCIsSysTablePrefetchingStarted());
@@ -4879,7 +4891,19 @@ YBRefreshCache()
 	YbRelationCacheInvalidate();
 	CallSystemCacheCallbacks();
 
-	YBPreloadRelCache();
+	minimal_preload = (minimal_preload_allowed &&
+					   yb_minimal_catalog_caches_preload_on_full_refresh &&
+					   !YbCatalogPreloadRequired());
+	YbSetForceMinimalCatalogCachesPreload(minimal_preload);
+	PG_TRY();
+	{
+		YBPreloadRelCache();
+	}
+	PG_FINALLY();
+	{
+		YbSetForceMinimalCatalogCachesPreload(false);
+	}
+	PG_END_TRY();
 
 	/* Also invalidate the pggate cache. */
 	HandleYBStatus(YBCPgInvalidateCache(YbGetCatalogCacheVersion()));
@@ -5015,7 +5039,14 @@ YBRefreshCacheWrapperImpl(uint64_t catalog_master_version, bool is_retry,
 						shared_catalog_version, catalog_master_version,
 						num_catalog_versions, is_retry, reason, MyDatabaseId)));
 		YbUpdateLastKnownCatalogCacheVersion(shared_catalog_version);
-		YBRefreshCache();
+
+		/*
+		 * With invalidation messages disabled, every DDL causes this refresh
+		 * in every backend.  Keep its full preload, which reads the catalog in
+		 * batched prefetches, instead of reading each relation at its first
+		 * use after every DDL.
+		 */
+		YBRefreshCache(enable_inval_messages /* minimal_preload_allowed */ );
 	}
 	return false;
 }
@@ -5490,7 +5521,7 @@ YBCheckSharedCatalogCacheVersion()
 		if (yb_test_preload_catalog_tables)
 		{
 			YBStopAuthPrefetcher();
-			YBRefreshCache();
+			YBRefreshCache(false /* minimal_preload_allowed */ );
 		}
 	}
 }

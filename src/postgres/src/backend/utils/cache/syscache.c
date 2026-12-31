@@ -303,7 +303,9 @@ YbSetSysCacheTuple(Relation rel, HeapTuple tup)
  * In minimal-preload mode the caller preloads only the pg_rewrite (RULERELNAME)
  * list -- the one whose on-demand rebuild during relcache init is expensive
  * (see YbPreloadCatalogCache). This function decides whether to additionally
- * preload the rest.
+ * preload the rest.  A minimal preload that a full catalog cache refresh
+ * forces (yb_minimal_catalog_caches_preload_on_full_refresh) leaves out views,
+ * so it does not prefetch pg_rewrite and preloads no list at all.
  *
  * - Outside minimal-preload mode: yes, always.
  * - In minimal-preload mode: only if the current backend's YbInternalConnKind

@@ -1561,6 +1561,15 @@ YBLoadRelations(YbUpdateRelationCacheState *state)
 			continue;
 
 		/*
+		 * A forced minimal preload leaves out relations with rules (views),
+		 * because parsing the rules of every system view is a large part of
+		 * the memory of a full preload.  Only these relations read pg_rewrite,
+		 * so YbPreloadRelCacheImpl does not prefetch it then.
+		 */
+		if (relp->relhasrules && YbIsForcedMinimalCatalogCachesPreload())
+			continue;
+
+		/*
 		 * Indexes on temp tables use PostgreSQL's access methods, whose
 		 * opclasses can have options.  Loading those looks up ATTNUM and the
 		 * options function's PROCOID, which yb_test_catalog_preload_cache_list
@@ -1721,8 +1730,33 @@ YBLoadRelations(YbUpdateRelationCacheState *state)
 
 	systable_endscan(scandesc);
 	table_close(pg_class_desc, AccessShareLock);
-	/* Check relation cache doesn't contain old entries */
-	Assert(hash_get_num_entries(RelationIdCache) == num_tuples);
+
+#ifdef USE_ASSERT_CHECKING
+	{
+		long		num_entries = hash_get_num_entries(RelationIdCache);
+
+		/*
+		 * A minimal preload scans only the pg_class rows with an OID below
+		 * FirstNormalObjectId.  The relcache can still hold relations with a
+		 * higher OID that YbRelationCacheInvalidate keeps: this session's temp
+		 * TOAST tables and their indexes, which IsSystemClass treats as system
+		 * relations.  The scan does not count them.
+		 */
+		if (YbUseMinimalCatalogCachesPreload())
+		{
+			HASH_SEQ_STATUS status;
+			RelIdCacheEnt *idhentry;
+
+			hash_seq_init(&status, RelationIdCache);
+			while ((idhentry = (RelIdCacheEnt *) hash_seq_search(&status)) != NULL)
+				if (RelationGetRelid(idhentry->reldesc) >= FirstNormalObjectId)
+					--num_entries;
+		}
+
+		/* Check relation cache doesn't contain old entries */
+		Assert(num_entries == num_tuples);
+	}
+#endif
 }
 
 /*
@@ -4219,14 +4253,17 @@ YbPreloadRelCacheImpl(YbRunWithPrefetcherContext *ctx)
 		YB_PFETCH_TABLE_PG_OPCLASS,
 		YB_PFETCH_TABLE_PG_PARTITIONED_TABLE,
 		YB_PFETCH_TABLE_PG_POLICY,
-		YB_PFETCH_TABLE_PG_REWRITE,
 		YB_PFETCH_TABLE_PG_TRIGGER,
 		YB_PFETCH_TABLE_PG_TYPE
 	};
 	YbTablePrefetcherState *prefetcher = &ctx->prefetcher;
 
+	const bool	preload_rules = !YbIsForcedMinimalCatalogCachesPreload();
+
 	YbTryRegisterCatalogVersionTableForPrefetching();
 	YbRegisterTables(prefetcher, core_tables, lengthof(core_tables));
+	if (preload_rules)
+		YbRegisterTable(prefetcher, YB_PFETCH_TABLE_PG_REWRITE);
 
 	if (YbCatalogPreloadCacheListIsSet())
 		YbRegisterCatalogPreloadCacheListTables(prefetcher);
@@ -4267,7 +4304,8 @@ YbPreloadRelCacheImpl(YbRunWithPrefetcherContext *ctx)
 	 */
 
 	YbFillCache(prefetcher, YB_PFETCH_TABLE_PG_INDEX);
-	YbFillCache(prefetcher, YB_PFETCH_TABLE_PG_REWRITE);
+	if (preload_rules)
+		YbFillCache(prefetcher, YB_PFETCH_TABLE_PG_REWRITE);
 	YbFillCache(prefetcher, YB_PFETCH_TABLE_PG_CLASS);
 	YbFillCache(prefetcher, YB_PFETCH_TABLE_PG_ATTRIBUTE);
 	YbFillCaches(prefetcher);

@@ -2018,6 +2018,9 @@ TEST_F(PgCatalogVersionTest, SecurityInvokerViewAfterRelCachePreload) {
   ASSERT_OK(conn.Execute(
       "CREATE VIEW v_inv WITH (security_invoker = true) AS SELECT * FROM secret_t"));
   ASSERT_OK(conn.Execute("GRANT SELECT ON v_inv TO reader"));
+  // Without this, the reader's full refresh below would preload only system relations.
+  ASSERT_OK(conn.Execute(
+      "ALTER ROLE reader SET yb_minimal_catalog_caches_preload_on_full_refresh = off"));
 
   const auto check_denied = [](PGConn& reader_conn) {
     ASSERT_NOK_STR_CONTAINS(
@@ -3346,6 +3349,81 @@ TEST_F(PgCatalogVersionTest, TestPreloadCatalogTables) {
     ASSERT_GT(preloadSize, defaultSize * 5);
   }
   VerifyCatCacheRefreshMetricsHelper(5 /* num_full_refreshes */, 0 /* num_delta_refreshes */);
+}
+
+TEST_F(PgCatalogVersionTest, MinimalPreloadOnFullRefresh) {
+  constexpr int kNumTables = 100;
+  RestartClusterWithInvalMessageEnabled();
+  auto ddl_conn = ASSERT_RESULT(Connect());
+  // A tablegroup keeps the number of tablets low.
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLEGROUP tg"));
+  ASSERT_OK(ddl_conn.Execute(Format(
+      "DO $$$$ BEGIN FOR i IN 1..$0 LOOP "
+      "EXECUTE 'CREATE TABLE t_' || i || '(k INT PRIMARY KEY, v TEXT) TABLEGROUP tg'; "
+      "END LOOP; END $$$$", kNumTables)));
+
+  // The preload skips relations with rules on the assumption that only views have them.
+  ASSERT_EQ(ASSERT_RESULT(ddl_conn.FetchRow<PGUint64>(
+      "SELECT count(*) FROM pg_class WHERE relhasrules AND relkind <> 'v' AND oid < 16384")), 0);
+
+  struct MemAfterRefresh {
+    uint64_t mem_kb;
+    uint64_t num_rule_contexts;
+  };
+  int num_ddls = 0;
+  // ddl_conn must have yb_max_num_invalidation_messages = 0, so that its DDL stores NULL instead of
+  // its invalidation messages and conn cannot reach the new catalog version incrementally.
+  auto refresh_and_measure = [&](PGConn& ddl_conn, PGConn& conn) -> Result<MemAfterRefresh> {
+    const auto full_refreshes = GetInt64MetricsHelper("CatCacheRefresh");
+    RETURN_NOT_OK(ddl_conn.ExecuteFormat("ALTER TABLE t_1 ADD COLUMN c_$0 INT", ++num_ddls));
+    MemAfterRefresh result;
+    // The DDL returns after the shared catalog version of this tserver moved, so conn refreshes at
+    // the start of its next statement, and that statement reports the memory after the refresh.
+    result.mem_kb = VERIFY_RESULT(conn.FetchRow<PGUint64>("SELECT yb_mem_usage_sql_kb()"));
+    SCHECK_EQ(GetInt64MetricsHelper("CatCacheRefresh"), full_refreshes + 1, IllegalState,
+              "Expected one full catalog cache refresh");
+    // One "relation rules" context holds the parsed rules of one view. pg_backend_memory_contexts
+    // is itself a view, so leave out its own context.
+    result.num_rule_contexts = VERIFY_RESULT(conn.FetchRow<PGUint64>(
+        "SELECT count(*) FROM pg_backend_memory_contexts "
+        "WHERE name = 'relation rules' AND ident <> 'pg_backend_memory_contexts'"));
+    LOG(INFO) << "yb_mem_usage_sql_kb: " << result.mem_kb
+              << ", relation rules contexts: " << result.num_rule_contexts;
+    return result;
+  };
+
+  ASSERT_OK(ddl_conn.Execute("SET yb_max_num_invalidation_messages = 0"));
+  auto conn = ASSERT_RESULT(Connect());
+  // This session's temp TOAST table and its index stay in its relcache across a refresh, although
+  // a minimal preload does not scan their pg_class rows.
+  ASSERT_OK(conn.Execute("CREATE TEMP TABLE tmp (v TEXT)"));
+  ASSERT_OK(conn.Execute("ALTER TABLE tmp ALTER COLUMN v SET STORAGE EXTERNAL"));
+  ASSERT_OK(conn.Execute("INSERT INTO tmp VALUES (repeat('x', 100000))"));
+
+  const auto minimal = ASSERT_RESULT(refresh_and_measure(ddl_conn, conn));
+  ASSERT_EQ(minimal.num_rule_contexts, 0);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT length(v) FROM tmp")), 100000);
+
+  // Views and user tables that the preload left out load when a query uses them.
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>(
+      "SELECT count(*) FROM information_schema.tables WHERE table_name LIKE 't\\_%'")),
+      kNumTables);
+  ASSERT_OK(conn.Execute("INSERT INTO t_2 VALUES (1, 'a')"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SELECT v FROM t_2 WHERE k = 1")), "a");
+
+  ASSERT_OK(conn.Execute("SET yb_minimal_catalog_caches_preload_on_full_refresh = off"));
+  const auto full = ASSERT_RESULT(refresh_and_measure(ddl_conn, conn));
+  ASSERT_GT(full.num_rule_contexts, 100);
+  ASSERT_LT(minimal.mem_kb * 4, full.mem_kb * 3);
+
+  // A gflag that makes connections preload the catalog keeps the full preload on refresh.
+  RestartClusterWithInvalMessageEnabled({"--ysql_catalog_preload_additional_tables=true"});
+  ddl_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(ddl_conn.Execute("SET yb_max_num_invalidation_messages = 0"));
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_RESULT(conn.FetchAllAsString("SELECT 1"));
+  const auto additional_tables = ASSERT_RESULT(refresh_and_measure(ddl_conn, conn));
+  ASSERT_GT(additional_tables.num_rule_contexts, 100);
 }
 
 // Make sure ALTER ROLE SET GUC has global impact.

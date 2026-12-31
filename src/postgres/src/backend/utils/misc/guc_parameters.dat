@@ -4917,6 +4917,14 @@
   max => 'INT_MAX',
 },
 
+{ name => 'yb_minimal_catalog_caches_preload_on_full_refresh', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'With invalidation messages enabled, a full catalog cache refresh preloads only system catalog rows.',
+  long_desc => 'A backend does a full catalog cache refresh when invalidation messages cannot bring its catalog cache up to date, for example after a DDL that stored no messages. Does not apply when ysql_catalog_preload_additional_tables, ysql_catalog_preload_additional_table_list or ysql_use_relcache_file=false makes connections preload the full catalog.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_minimal_catalog_caches_preload_on_full_refresh',
+  boot_val => 'true',
+},
+
 { name => 'yb_mixed_mode_expression_pushdown', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
   short_desc => 'Enables expression pushdown for queries in mixed mode of a YSQL Major version upgrade.',
   flags => 'GUC_NOT_IN_SAMPLE',
@@ -5604,7 +5612,7 @@
 },
 
 { name => 'yb_test_preload_catalog_tables', type => 'bool', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
-  short_desc => 'When set, force a full catalog cache refresh before executing the next top level statement.',
+  short_desc => 'When set, force a full catalog cache refresh with the full catalog preload before executing the next top level statement.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'yb_test_preload_catalog_tables',
   boot_val => 'false',

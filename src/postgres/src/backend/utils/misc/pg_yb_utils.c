@@ -2494,6 +2494,7 @@ bool		yb_enable_invalidation_messages = true;
 bool		yb_enable_invalidate_table_cache_entry = true;
 int			yb_invalidation_message_expiration_secs = 10;
 int			yb_max_num_invalidation_messages = 8192;
+bool		yb_minimal_catalog_caches_preload_on_full_refresh = true;
 int			yb_ddl_wait_for_master_prefetch_drain_ms = 30000;
 bool		yb_enable_parallel_scan_colocated = true;
 bool		yb_enable_parallel_scan_hash_sharded = false;
@@ -10334,11 +10335,31 @@ YbCatalogPreloadRequired()
 	return YbNeedAdditionalCatalogTables() || !*YBCGetGFlags()->ysql_use_relcache_file;
 }
 
+static bool yb_force_minimal_catalog_caches_preload = false;
+
+/*
+ * Make YbUseMinimalCatalogCachesPreload return true until reset.  The caller
+ * must reset it on every exit path, including an error.
+ */
+void
+YbSetForceMinimalCatalogCachesPreload(bool force)
+{
+	yb_force_minimal_catalog_caches_preload = force;
+}
+
+bool
+YbIsForcedMinimalCatalogCachesPreload(void)
+{
+	return yb_force_minimal_catalog_caches_preload;
+}
+
 bool
 YbUseMinimalCatalogCachesPreload()
 {
 	YbInternalConnKind kind;
 
+	if (yb_force_minimal_catalog_caches_preload)
+		return true;
 	if (*YBCGetGFlags()->ysql_minimal_catalog_caches_preload)
 		return true;
 	if (YbNeedAdditionalCatalogTables())
