@@ -32,6 +32,7 @@
 #include "yb/server/generic_service.h"
 
 #include <map>
+#include <set>
 #include <string>
 
 #include <boost/preprocessor/cat.hpp>
@@ -130,13 +131,22 @@ void GenericServiceImpl::ValidateFlagValue(
   }
 
   std::vector<std::pair<string, string>> flags_to_validate;
+  std::set<string> deleted_flags;
   for (const auto& flag : req->flags()) {
-    flags_to_validate.emplace_back(flag.name(), flag.value());
+    if (!flag.deleted()) {
+      flags_to_validate.emplace_back(flag.name(), flag.value());
+      continue;
+    }
+    google::CommandLineFlagInfo flag_info;
+    if (google::GetCommandLineFlagInfo(flag.name().c_str(), &flag_info)) {
+      flags_to_validate.emplace_back(flag.name(), flag_info.default_value);
+      deleted_flags.insert(flag.name());
+    }
   }
   if (flags_to_validate.empty() && req->has_flag_name()) {
     flags_to_validate.emplace_back(req->flag_name(), req->flag_value());
   }
-  if (flags_to_validate.empty()) {
+  if (flags_to_validate.empty() && req->flags_size() == 0) {
     rpc.RespondFailure(STATUS(InvalidArgument, "No flags specified for validation"));
     return;
   }
@@ -154,7 +164,7 @@ void GenericServiceImpl::ValidateFlagValue(
       proposed[flag_name] = flag_value;
     }
     // Proposed values is a thread local map that is used by flag validators.
-    flags_internal::ProposedFlagValues proposed_values(std::move(proposed));
+    flags_internal::ProposedFlagValues proposed_values(std::move(proposed), deleted_flags);
     for (const auto& [flag_name, flag_value] : flags_to_validate) {
       auto status = flags_internal::ValidateFlagValue(flag_name, flag_value);
       if (!status.ok()) {
@@ -171,7 +181,7 @@ void GenericServiceImpl::ValidateFlagValue(
   }
 
   // Only the flags that passed above, so that PostgreSQL does not report a refused value again.
-  flags_internal::ProposedFlagValues valid_values(extra_validation_flags);
+  flags_internal::ProposedFlagValues valid_values(extra_validation_flags, std::move(deleted_flags));
   auto extra_errors =
       server_->ExtendedFlagValidation(extra_validation_flags, rpc.GetClientDeadline());
   for (auto& [flag_name, error_msg] : extra_errors) {

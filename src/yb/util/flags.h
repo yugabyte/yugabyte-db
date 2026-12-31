@@ -33,6 +33,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -123,22 +124,28 @@ namespace flags_internal {
 // Nested instances restore the previous map on destruction.
 class ProposedFlagValues {
  public:
-  explicit ProposedFlagValues(std::map<std::string, std::string> values);
+  // deleted: the flags in 'values' that the update removes. Their value is the default.
+  explicit ProposedFlagValues(
+      std::map<std::string, std::string> values, std::set<std::string> deleted = {});
   ~ProposedFlagValues();
 
   ProposedFlagValues(const ProposedFlagValues&) = delete;
   ProposedFlagValues& operator=(const ProposedFlagValues&) = delete;
 
+  const std::map<std::string, std::string>& values() const { return values_; }
+  bool IsDeleted(const std::string& flag_name) const { return deleted_.contains(flag_name); }
+
  private:
   std::map<std::string, std::string> values_;
-  const std::map<std::string, std::string>* previous_;
+  std::set<std::string> deleted_;
+  const ProposedFlagValues* previous_;
 };
 
-const std::map<std::string, std::string>* GetProposedFlagValues();
-
-// Makes flag_info show the flag as it will be after the update being validated. No-op outside a
-// validation.
+// Makes flag_info show the flag as it will be after the update being validated: current_value is
+// the proposed value, and is_default is true only for a deleted flag. No-op outside a validation.
 void ApplyProposedFlagValue(gflags::CommandLineFlagInfo* flag_info);
+
+const std::map<std::string, std::string>* GetProposedFlagValues();
 
 // Value `flag_name` will have once the update being validated is applied: its proposed value if the
 // current ProposedFlagValues map has one that parses, otherwise live_value (FLAGS_flag_name).

@@ -165,6 +165,8 @@ message ValidateFlagValueRequestPB {
   message FlagValuePB {
     required string name = 1;
     required string value = 2;
+    // The update removes the flag, so it returns to its default. 'value' is ignored.
+    optional bool deleted = 3 [default = false];
   }
   repeated FlagValuePB flags = 3;
 }

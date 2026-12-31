@@ -763,13 +763,16 @@ namespace flags_internal {
 
 namespace {
 
-thread_local const std::map<std::string, std::string>* tls_proposed_flag_values = nullptr;
+thread_local const ProposedFlagValues* tls_proposed_flag_values = nullptr;
 
 }  // namespace
 
-ProposedFlagValues::ProposedFlagValues(std::map<std::string, std::string> values)
-    : values_(std::move(values)), previous_(tls_proposed_flag_values) {
-  tls_proposed_flag_values = &values_;
+ProposedFlagValues::ProposedFlagValues(
+    std::map<std::string, std::string> values, std::set<std::string> deleted)
+    : values_(std::move(values)),
+      deleted_(std::move(deleted)),
+      previous_(tls_proposed_flag_values) {
+  tls_proposed_flag_values = this;
 }
 
 ProposedFlagValues::~ProposedFlagValues() {
@@ -777,20 +780,20 @@ ProposedFlagValues::~ProposedFlagValues() {
 }
 
 const std::map<std::string, std::string>* GetProposedFlagValues() {
-  return tls_proposed_flag_values;
+  return tls_proposed_flag_values ? &tls_proposed_flag_values->values() : nullptr;
 }
 
 void ApplyProposedFlagValue(CommandLineFlagInfo* flag_info) {
-  const auto* proposed = GetProposedFlagValues();
-  if (!proposed) {
+  if (!tls_proposed_flag_values) {
     return;
   }
-  auto it = proposed->find(flag_info->name);
-  if (it == proposed->end()) {
+  const auto& values = tls_proposed_flag_values->values();
+  auto it = values.find(flag_info->name);
+  if (it == values.end()) {
     return;
   }
   flag_info->current_value = it->second;
-  flag_info->is_default = false;
+  flag_info->is_default = tls_proposed_flag_values->IsDeleted(flag_info->name);
 }
 
 string SetFlagInternal(
