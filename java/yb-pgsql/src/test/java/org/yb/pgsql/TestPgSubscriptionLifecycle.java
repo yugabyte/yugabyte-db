@@ -443,6 +443,8 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   /**
    * Restarts the cluster with extra ysql_pg_conf_csv settings and recreates
    * the databases.  The next test gets a new cluster with the class defaults.
+   * The new cluster's master creates the progress table again, so this waits
+   * for it as the @Before methods did for the old one.
    */
   private void restartWithPgConf(String... settings) throws Exception {
     pubConn.close();
@@ -454,6 +456,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     markClusterNeedsRecreation();
     restartClusterWithFlags(Collections.<String, String>emptyMap(),
                             tserverFlags);
+    waitForProgressTable();
     initPubSubDatabases();
   }
 
