@@ -352,6 +352,7 @@ class PgAutoAnalyzeTest : public PgMiniTestBase {
   }
 
   Status WaitForTableMutationCount(const TableId& table_id, uint64 expected_mutations) {
+    // Mutations are persisted only between service passes, and a pass can take tens of seconds.
     RETURN_NOT_OK(WaitFor([this, &table_id, expected_mutations]() -> Result<bool> {
       std::unordered_map<TableId, uint64> table_mutations_in_cql_table;
       GetTableMutationsFromCQLTable(&table_mutations_in_cql_table);
@@ -362,9 +363,25 @@ class PgAutoAnalyzeTest : public PgMiniTestBase {
       LOG(INFO) << table_id << " mutations: " << it->second
                 << ", expected: " << expected_mutations;
       return it->second == expected_mutations;
-    }, 10s * kTimeMultiplier, "Check expected mutations count"));
+    }, 70s * kTimeMultiplier, "Check expected mutations count"));
 
     return Status::OK();
+  }
+
+  // Checks that the service evaluates the table with the given mutation count and does not analyze
+  // it. The table must not be in its cooldown, which would hold ANALYZE back regardless.
+  Status EnsureAnalyzeNotTriggered(
+      PGConn& conn, const std::string& table_name, int expected_reltuples, uint64 mutations) {
+    const auto table_id = VERIFY_RESULT(GetTableId(table_name));
+    RETURN_NOT_OK(WaitForTableMutationCount(table_id, mutations));
+    // One serial task persists mutations and then runs ANALYZE, so the next pass to log this has
+    // read the count above. If it ran ANALYZE, it reduces the count before the pass after it.
+    for (int pass = 0; pass != 2; ++pass) {
+      RETURN_NOT_OK(StringWaiterLogSink("UpdateTableMutationsAfterAnalyze: tables: ").WaitFor(
+          70s * kTimeMultiplier));
+    }
+    RETURN_NOT_OK(WaitForTableMutationCount(table_id, mutations));
+    return WaitForTableReltuples(conn, table_name, expected_reltuples);
   }
 };
 
@@ -794,6 +811,8 @@ TEST_F(PgAutoAnalyzeTest, ManualAnalyzePartitionedTableResetsPartitionMutationCo
 TEST_F(PgAutoAnalyzeTest, TriggerAnalyzeMultiTablesMultiDBs) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_threshold) = 10;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_scale_factor) = 0.1;
+  // Without a cooldown, only the threshold decides whether ANALYZE is triggered.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_min_cooldown_per_table) = 0;
   // Create two tables in yugabyte database and one table in db2 database.
   const std::string db2 = "db2";
   const std::string table1_name = "test_tbl";
@@ -820,9 +839,9 @@ TEST_F(PgAutoAnalyzeTest, TriggerAnalyzeMultiTablesMultiDBs) {
                                table2_name));
   ASSERT_OK(conn2.ExecuteFormat("INSERT INTO $0 SELECT s, s FROM generate_series(1, 9) AS s",
                                table3_name));
-  ASSERT_OK(WaitForTableReltuples(conn, table1_name, -1, true /* ensure_analyze_not_triggered */));
-  ASSERT_OK(WaitForTableReltuples(conn, table2_name, -1, true /* ensure_analyze_not_triggered */));
-  ASSERT_OK(WaitForTableReltuples(conn2, table3_name, -1, true /* ensure_analyze_not_triggered */));
+  ASSERT_OK(EnsureAnalyzeNotTriggered(conn, table1_name, -1, 9 /* mutations */));
+  ASSERT_OK(EnsureAnalyzeNotTriggered(conn, table2_name, -1, 9 /* mutations */));
+  ASSERT_OK(EnsureAnalyzeNotTriggered(conn2, table3_name, -1, 9 /* mutations */));
 
   // INSERT more rows into three tables to make their mutation counts greater than
   // their analyze thresholds to trigger ANALYZE.
@@ -845,9 +864,9 @@ TEST_F(PgAutoAnalyzeTest, TriggerAnalyzeMultiTablesMultiDBs) {
                                table2_name));
   ASSERT_OK(conn2.ExecuteFormat("INSERT INTO $0 SELECT s, s FROM generate_series(101, 112) AS s",
                                table3_name));
-  ASSERT_OK(WaitForTableReltuples(conn, table1_name, 100, true /* ensure_analyze_not_triggered */));
+  ASSERT_OK(EnsureAnalyzeNotTriggered(conn, table1_name, 100, 12 /* mutations */));
   ASSERT_OK(WaitForTableReltuples(conn, table2_name, 32));
-  ASSERT_OK(WaitForTableReltuples(conn2, table3_name, 30, true /* ensure_analyze_not_triggered */));
+  ASSERT_OK(EnsureAnalyzeNotTriggered(conn2, table3_name, 30, 12 /* mutations */));
 
   // After ANALYZE, the analyze threshold of test_tbl, test_tbl2 and test_tbl3 are
   // 20, 13.2, and 13, respectively.
@@ -855,8 +874,8 @@ TEST_F(PgAutoAnalyzeTest, TriggerAnalyzeMultiTablesMultiDBs) {
   ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (201, 201)", table1_name));
   ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (201, 201)", table2_name));
   ASSERT_OK(conn2.ExecuteFormat("INSERT INTO $0 VALUES (201, 201)", table3_name));
-  ASSERT_OK(WaitForTableReltuples(conn, table1_name, 100, true /* ensure_analyze_not_triggered */));
-  ASSERT_OK(WaitForTableReltuples(conn, table2_name, 32, true /* ensure_analyze_not_triggered */));
+  ASSERT_OK(EnsureAnalyzeNotTriggered(conn, table1_name, 100, 13 /* mutations */));
+  ASSERT_OK(EnsureAnalyzeNotTriggered(conn, table2_name, 32, 1 /* mutations */));
   ASSERT_OK(WaitForTableReltuples(conn2, table3_name, 43));
 }
 
