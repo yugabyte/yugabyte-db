@@ -17,7 +17,6 @@ import static org.yb.AssertionWrappers.assertTrue;
 
 import java.math.BigInteger;
 import java.sql.Connection;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -170,10 +169,11 @@ public class TestPgSubscriptionHybridTime extends BasePgSubscriptionApplyTest {
    */
   @Test
   public void testSequenceSlotRefused() throws Exception {
-    List<String> refused = collectPgLogLines(
-        "slot \"seq_slot\" cannot be used by a subscription because its LSN type is not HYBRID_TIME");
-    List<String> hints = collectPgLogLines("create it with yb_lsn_type => 'HYBRID_TIME'");
-    List<String> missing = collectPgLogLines("slot \"no_such_slot\" does not exist");
+    List<String> refused = watchLogsFor(
+        "slot \"seq_slot\" cannot be used by a subscription because its LSN type is not "
+        + "HYBRID_TIME");
+    List<String> hints = watchLogsFor("create it with yb_lsn_type => 'HYBRID_TIME'");
+    List<String> missing = watchLogsFor("slot \"no_such_slot\" does not exist");
     createKeylessSubscriberTable();
     execOnPublisher("SELECT pg_create_logical_replication_slot('seq_slot', 'yboutput')");
     assertEquals("the default type", "SEQUENCE", slotType("seq_slot"));

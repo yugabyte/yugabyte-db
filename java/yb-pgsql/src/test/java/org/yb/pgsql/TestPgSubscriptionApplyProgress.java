@@ -105,7 +105,7 @@ public class TestPgSubscriptionApplyProgress extends BasePgSubscriptionApplyTest
     execOnPublisher("DELETE FROM t WHERE id = 2");
     waitForRows("SELECT id, val FROM t", Arrays.asList(row("1", "c")));
 
-    List<String> filtered = collectPgLogLines(FILTER_LOG);
+    List<String> filtered = watchLogsFor(FILTER_LOG);
     restartApplyWorker();
     execOnPublisher("INSERT INTO t VALUES (3, 'd')");
 

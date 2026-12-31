@@ -43,8 +43,8 @@ public class TestPgSubscriptionProgressTableMissing extends BasePgSubscriptionAp
 
   @Test
   public void testApplyRefusedWithoutProgressTable() throws Exception {
-    List<String> errors = collectPgLogLines("cannot persist replication origin progress");
-    List<String> hints = collectPgLogLines(
+    List<String> errors = watchLogsFor("cannot persist replication origin progress");
+    List<String> hints = watchLogsFor(
         "Set ysql_yb_enable_pg_subscription on the masters as well as the tservers.");
 
     exec(pubConn, "CREATE TABLE t (id INT PRIMARY KEY)");

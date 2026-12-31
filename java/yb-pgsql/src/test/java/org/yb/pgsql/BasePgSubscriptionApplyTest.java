@@ -121,7 +121,7 @@ public abstract class BasePgSubscriptionApplyTest extends BasePgSubscriptionLife
     subConn.close();
   }
 
-  /** Skips the second run of a test that doesn't use the replica identity parameter. */
+  /** Skips the other runs of a test that doesn't use the replica identity parameter. */
   protected void runForOneReplicaIdentity() {
     assumeTrue(replicaIdentity.equals("DEFAULT"));
   }
