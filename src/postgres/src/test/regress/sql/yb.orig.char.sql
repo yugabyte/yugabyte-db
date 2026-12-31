@@ -82,3 +82,15 @@ SELECT * FROM yb_charn_in_key WHERE f1 = 'ab';
 SELECT * FROM yb_charn_in_key WHERE f1 = 'abcd';
 
 DROP TABLE yb_charn_in_key;
+
+-- Padding to n characters, not bytes, for values with multibyte characters.
+CREATE TABLE yb_charn_multibyte(k INT PRIMARY KEY, c4 char(4), c char);
+
+INSERT INTO yb_charn_multibyte VALUES (1, 'ab', 'a');
+INSERT INTO yb_charn_multibyte VALUES (2, chr(1040) || 'b', chr(1041));
+INSERT INTO yb_charn_multibyte VALUES (3, repeat(chr(1040), 4), '');
+INSERT INTO yb_charn_multibyte VALUES (4, '', NULL);
+
+SELECT k, bpcharsend(c4), bpcharsend(c) FROM yb_charn_multibyte ORDER BY k;
+
+DROP TABLE yb_charn_multibyte;

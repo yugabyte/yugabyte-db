@@ -203,3 +203,19 @@ SELECT * FROM yb_charn_in_key WHERE f1 = 'abcd';
 (1 row)
 
 DROP TABLE yb_charn_in_key;
+-- Padding to n characters, not bytes, for values with multibyte characters.
+CREATE TABLE yb_charn_multibyte(k INT PRIMARY KEY, c4 char(4), c char);
+INSERT INTO yb_charn_multibyte VALUES (1, 'ab', 'a');
+INSERT INTO yb_charn_multibyte VALUES (2, chr(1040) || 'b', chr(1041));
+INSERT INTO yb_charn_multibyte VALUES (3, repeat(chr(1040), 4), '');
+INSERT INTO yb_charn_multibyte VALUES (4, '', NULL);
+SELECT k, bpcharsend(c4), bpcharsend(c) FROM yb_charn_multibyte ORDER BY k;
+ k |     bpcharsend     | bpcharsend 
+---+--------------------+------------
+ 1 | \x61622020         | \x61
+ 2 | \xd090622020       | \xd091
+ 3 | \xd090d090d090d090 | \x20
+ 4 | \x20202020         | 
+(4 rows)
+
+DROP TABLE yb_charn_multibyte;
