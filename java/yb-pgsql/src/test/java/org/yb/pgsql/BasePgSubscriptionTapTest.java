@@ -105,11 +105,9 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
   private static final Map<String, String> KNOWN_FAILURES = new TreeMap<>();
   static {
     KNOWN_FAILURES.put("003_constraints", "a column trigger on the subscriber");
-    KNOWN_FAILURES.put("013_partition", "a replica trigger records INSERT for an UPDATE");
     KNOWN_FAILURES.put("030_origin",
         "a YugabyteDB publisher ignores origin = none (yb_decode.c never calls FilterByOrigin), "
         + "so A <-> B sends each row back to where it came from");
-    KNOWN_FAILURES.put("031_column_list", "column lists on partitions");
     KNOWN_FAILURES.put("037_except", "the slot query API is off");
     KNOWN_FAILURES.put("100_bugs",
         "UNLOGGED tables are logged, so FOR ALL TABLES checks their replica identity, then "
