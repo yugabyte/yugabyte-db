@@ -36,7 +36,9 @@ DECLARE_bool(TEST_cdcsdk_enable_publication_scoped_replication_slots);
 DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(ysql_enable_concurrent_ddl);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
+DECLARE_bool(TEST_cdcsdk_fail_publication_ddl_catalog_check);
 DECLARE_int32(TEST_cdcsdk_publication_ddl_delay_before_awaiting_commit_ms);
+DECLARE_int32(cdcsdk_publication_ddl_catalog_check_retry_interval_ms);
 DECLARE_bool(report_ysql_ddl_txn_status_to_master);
 
 namespace yb {
@@ -524,11 +526,13 @@ TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableTimedOut) {
 }
 
 // With the tserver's commit report off, only the master's poll of the transaction can resolve the
-// DDL: it must find the commit, keep the added table and unlock the publication.
+// DDL: it must find the commit, keep the added table and unlock the publication. A failing catalog
+// check must not end the poll: it is retried until it succeeds.
 TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableCommitFoundByPoller) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 100;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_ddl_catalog_check_retry_interval_ms) = 500;
   ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, false));
 
   auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
@@ -541,10 +545,21 @@ TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableCommitFoundByPoller) {
       "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
       test_namespace_name, "pub1"));
 
-  // From here on only the poller can resolve a publication DDL, and only it logs this line.
+  // From here on only the poller can resolve a publication DDL, and only it logs this line. Its
+  // catalog check fails until the thread below lets it succeed.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_report_ysql_ddl_txn_status_to_master) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_fail_publication_ddl_catalog_check) = true;
+  StringWaiterLogSink check_failed("Catalog check of publication DDL");
   StringWaiterLogSink poller_found_commit("committed according to the catalog");
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&check_failed] {
+    ASSERT_OK(check_failed.WaitFor(MonoDelta::FromSeconds(30 * kTimeMultiplier)));
+    // Let a few more checks fail.
+    SleepFor(MonoDelta::FromSeconds(3));
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_fail_publication_ddl_catalog_check) = false;
+  });
   ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test2"));
+  thread_holder.JoinAll();
   ASSERT_OK(poller_found_commit.WaitFor(MonoDelta::FromSeconds(30 * kTimeMultiplier)));
 
   // The poller's resolution deleted the record, so pub1 takes the next DDL.
