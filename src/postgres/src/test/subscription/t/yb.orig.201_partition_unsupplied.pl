@@ -27,8 +27,8 @@
 # Neither case fails on the code these tests were written against: the columns
 # left out of a partial write survive on their own, and a needless delete plus
 # insert still lands the same row.  They are here to hold that ground - the first
-# against a future widening of the write-only fast path, the second against the
-# key comparison drifting back to raw datums.
+# against a write or a partition check that touches a column the change left
+# out, the second against the key comparison drifting back to raw datums.
 use strict;
 use warnings;
 use PostgreSQL::Test::Cluster;
@@ -55,10 +55,9 @@ if ($node_publisher->can('is_yb') && $node_publisher->is_yb)
 	plan skip_all => 'needs a PostgreSQL publisher; see the comment at the top';
 }
 
-# part_leaf carries nothing that would force the local row to be read on its own
-# account - no secondary index, no trigger, no check constraint, and the column
-# left out of the update is nullable - so the only reason to read it is that the
-# target is a partition.  part_textpk is keyed by text.
+# part_leaf has no secondary index, trigger or check constraint, and the column
+# left out of the update is nullable, so being a partition is the only thing
+# that sets its target apart.  part_textpk is keyed by text.
 my $ddl = q{
 	CREATE TABLE part_leaf (id int PRIMARY KEY, v int, big text)
 	  PARTITION BY RANGE (id);

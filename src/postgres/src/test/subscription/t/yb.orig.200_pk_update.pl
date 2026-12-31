@@ -39,9 +39,9 @@ if ($node_publisher->can('is_yb') && $node_publisher->is_yb)
 
 # tab_extra_col has a column the publication cannot carry; tab_toast_col has one
 # the publisher deliberately does not resend.  tab_inplace repeats both against
-# an UPDATE that leaves the key alone, which is the case that must keep taking
-# the write-only path.  tab_all_cols has neither, so the key change writes the
-# whole row from the message alone and reads nothing.
+# an UPDATE that leaves the key alone, which writes only the columns the
+# publisher sent.  tab_all_cols has neither, so the key change builds the whole
+# new row from the message alone.
 $node_publisher->safe_psql('postgres', qq{
 	CREATE TABLE tab_extra_col (a int PRIMARY KEY, b int);
 	CREATE TABLE tab_toast_col (a int PRIMARY KEY, b int, big text);
@@ -110,12 +110,11 @@ is($node_subscriber->safe_psql('postgres',
 	qq(2/1/$md5),
 	'a key-changing UPDATE keeps an unchanged TOASTed value');
 
-# With nothing unsupplied the row is rebuilt from the message alone, so this is
-# the key change that must come out right without reading the local row at all.
+# With nothing unsupplied the new row comes from the message alone.
 is($node_subscriber->safe_psql('postgres',
 		"SELECT a || '/' || b || '/' || coalesce(v, 'NULL') FROM tab_all_cols"),
 	qq(2/1/keep),
-	'a key-changing UPDATE with every column supplied needs no local read');
+	'a key-changing UPDATE with every column supplied');
 
 # ---------------------------------------------------------------------------
 # The same two columns, but the key stays put.
@@ -127,7 +126,7 @@ is($node_subscriber->safe_psql('postgres',
 		"SELECT a || '/' || b || '/' || coalesce(md5(big), 'NULL') || '/'
 		        || coalesce(c::text, 'NULL') FROM tab_inplace"),
 	qq(1/7/$md5/99),
-	'an in-place UPDATE keeps both, without reading the local row');
+	'an in-place UPDATE keeps both');
 
 $node_subscriber->stop('fast');
 $node_publisher->stop('fast');

@@ -392,36 +392,18 @@ like(
 	$logfile,
 	qr/conflict detected on relation "public.tab1_2_2": conflict=update_missing.*\n.*DETAIL:.* Could not find the row to be updated: remote row \(null, 4, quux\), replica identity \(a\)=\(4\)/,
 	'update target row is missing in tab1_2_2');
-TODO:
-{
-	local $TODO = 'YB: a DELETE is applied write-only, without reading the row, so a missing row raises no delete_missing (#34102)'
-	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
-
 like(
 	$logfile,
 	qr/conflict detected on relation "public.tab1_1": conflict=delete_missing.*\n.*DETAIL:.* Could not find the row to be deleted: replica identity \(a\)=\(1\)/,
 	'delete target row is missing in tab1_1');
-}
-TODO:
-{
-	local $TODO = 'YB: a DELETE is applied write-only, without reading the row, so a missing row raises no delete_missing (#34102)'
-	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
-
 like(
 	$logfile,
 	qr/conflict detected on relation "public.tab1_2_2": conflict=delete_missing.*\n.*DETAIL:.* Could not find the row to be deleted: replica identity \(a\)=\(4\)/,
 	'delete target row is missing in tab1_2_2');
-}
-TODO:
-{
-	local $TODO = 'YB: a DELETE is applied write-only, without reading the row, so a missing row raises no delete_missing (#34102)'
-	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
-
 like(
 	$logfile,
 	qr/conflict detected on relation "public.tab1_def": conflict=delete_missing.*\n.*DETAIL:.* Could not find the row to be deleted: replica identity \(a\)=\(10\)/,
 	'delete target row is missing in tab1_def');
-}
 
 # Tests for replication using root table identity and schema
 
