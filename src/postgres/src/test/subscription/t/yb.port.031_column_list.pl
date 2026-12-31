@@ -1327,9 +1327,16 @@ is( $node_subscriber->safe_psql(
 # TEST: Only columns in the column list should exist in the old tuple of UPDATE
 # and DELETE.
 
+# YB: pgoutput, which the slot below uses, rejects a table with REPLICA IDENTITY
+# CHANGE, a YugabyteDB publisher's default.  Upstream expects DEFAULT here.
+my $yb_oldtuple_ri =
+  ($node_publisher->can('is_yb') && $node_publisher->is_yb)
+  ? 'ALTER TABLE test_oldtuple_col REPLICA IDENTITY DEFAULT;'
+  : '';
 $node_publisher->safe_psql(
 	'postgres', qq(
 	CREATE TABLE test_oldtuple_col (a int PRIMARY KEY, b int, c int);
+	$yb_oldtuple_ri
 	CREATE PUBLICATION pub_check_oldtuple FOR TABLE test_oldtuple_col (a, b);
 	INSERT INTO test_oldtuple_col VALUES(1, 2, 3);
 	SELECT * FROM pg_create_logical_replication_slot('test_slot', 'pgoutput');
