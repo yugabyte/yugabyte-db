@@ -205,33 +205,14 @@ public class TestPgSubscriptionApplyBatchLookups extends BasePgSubscriptionApply
   }
 
   /**
-   * A binary key too long for the subscriber's column.  A receive function raises a hard error, so
-   * a window over the first transaction must not decode the second one's key: the error belongs to
-   * the second, and disable_on_error must not stop the subscription before the first is applied.
+   * A binary key too long for the subscriber's VARCHAR(10).  varcharrecv checks the length against
+   * a typmod it is given, so a window must not decode the key with the local one.
    */
   @Test
   public void testTooLongBinaryKeyFailsItsOwnTransaction() throws Exception {
     exec(pubConn, "CREATE TABLE vk (id VARCHAR(20) PRIMARY KEY, v INT)");
     exec(subConn, "CREATE TABLE vk (id VARCHAR(10) PRIMARY KEY, v INT)");
-    for (Connection conn : new Connection[] {pubConn, subConn}) {
-      exec(conn, "ALTER TABLE vk REPLICA IDENTITY DEFAULT");
-    }
-    execOnPublisher("INSERT INTO vk VALUES ('longer than ten', 1)");
-    createGate();
-    createPubSubWith("copy_data = false, binary = true, disable_on_error = true", "vk", "gate");
-    warmUp(2);
-
-    try (Connection gate = holdGate(1)) {
-      waitForGateHeld();
-      execOnPublisher("BEGIN; INSERT INTO vk VALUES ('a', 1); INSERT INTO vk VALUES ('b', 1); "
-                      + "COMMIT");
-      execOnPublisher("UPDATE vk SET v = 2 WHERE id = 'longer than ten'");
-    }
-
-    waitForSubscriberValue(
-        "SELECT subenabled FROM pg_subscription WHERE subname = '" + SUB_NAME + "'", "f");
-    waitForRows("SELECT id, v FROM vk", Arrays.asList(row("a", "1"), row("b", "1")));
-    assertEquals("apply errors", 1L, applyErrorCount());
+    assertLaterKeyFailsItsOwnTransaction("vk", "'longer than ten'");
   }
 
   /** The finish LSN of an apply error, from the worker's CONTEXT line. */
@@ -241,48 +222,60 @@ public class TestPgSubscriptionApplyBatchLookups extends BasePgSubscriptionApply
   /**
    * A binary text key that textrecv rejects: the subscription owner's client_encoding in the
    * subscriber database is SJIS, so textrecv converts the UTF-8 bytes the publisher sends from
-   * SJIS, and U+0101 (C4 81) ends in an incomplete SJIS character.  A window over the first
-   * transaction of a batch must not decode the second transaction's key: the error must name the
-   * second transaction, which SKIP then skips, after the first is applied.
+   * SJIS, and U+0101 (C4 81) ends in an incomplete SJIS character.
    */
   @Test
   public void testInvalidBinaryTextKeyFailsItsOwnTransaction() throws Exception {
     for (Connection conn : new Connection[] {pubConn, subConn}) {
       exec(conn, "CREATE TABLE tk (id TEXT PRIMARY KEY, v INT)");
-      exec(conn, "ALTER TABLE tk REPLICA IDENTITY DEFAULT");
     }
     // Read by the workers when they connect; this session's own setting comes from JDBC.
     exec(subConn, "ALTER ROLE CURRENT_USER IN DATABASE " + SUB_DB
                   + " SET client_encoding = 'SJIS'");
+    assertLaterKeyFailsItsOwnTransaction("tk", "'\u0101'");
+  }
+
+  /**
+   * With binary = true and disable_on_error, a key in the second transaction of a batch that fails
+   * to decode must fail that transaction, not the first: a window over the first must not decode
+   * it.  {@code table} has a text key, id, and an INT column, v.  The gate is inside the first
+   * transaction, after a change to the table, so the window opened at its next change is in the
+   * batch's first transaction, which no batch member has ended yet, and covers the second.  The
+   * first must be applied, and SKIP of the reported finish LSN must skip the second.
+   */
+  private void assertLaterKeyFailsItsOwnTransaction(String table, String badKey)
+      throws Exception {
+    for (Connection conn : new Connection[] {pubConn, subConn}) {
+      exec(conn, "ALTER TABLE " + table + " REPLICA IDENTITY DEFAULT");
+    }
     createGate();
-    createPubSubWith("copy_data = false, binary = true, disable_on_error = true", "tk", "gate");
+    createPubSubWith("copy_data = false, binary = true, disable_on_error = true", table, "gate");
     warmUp(2);
     List<String> contexts = watchLogsFor(FINISH_LSN);
 
-    // The gate is inside the first transaction, after a change to tk, so the window opened at
-    // its next change is in the batch's first transaction and covers the second one.
     try (Connection lockConn = getConnectionBuilder().withDatabase(SUB_DB).connect()) {
       exec(lockConn, "SELECT pg_advisory_lock(" + GATE_LOCK_KEY + ")");
-      execOnPublisher("BEGIN; INSERT INTO tk VALUES ('a', 1); INSERT INTO gate VALUES (1); "
-                      + "INSERT INTO tk VALUES ('b', 1); COMMIT");
+      execOnPublisher("BEGIN; INSERT INTO " + table + " VALUES ('a', 1); "
+                      + "INSERT INTO gate VALUES (1); INSERT INTO " + table + " VALUES ('b', 1); "
+                      + "COMMIT");
       waitForGateHeld();
-      execOnPublisher("INSERT INTO tk VALUES ('\u0101', 1)");
+      execOnPublisher("INSERT INTO " + table + " VALUES (" + badKey + ", 1)");
       // A window reads only what the worker has received.
       Thread.sleep(2000);
     }
 
+    String rows = "SELECT id, v FROM " + table;
     waitForSubscriberValue(
         "SELECT subenabled FROM pg_subscription WHERE subname = '" + SUB_NAME + "'", "f");
-    waitForRows("SELECT id, v FROM tk", Arrays.asList(row("a", "1"), row("b", "1")));
+    waitForRows(rows, Arrays.asList(row("a", "1"), row("b", "1")));
     assertEquals("apply errors", 1L, applyErrorCount());
 
     waitForLogLine(contexts, "the failed transaction's finish LSN");
     String lsn = contexts.get(contexts.size() - 1);
     exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " SKIP (lsn = '" + lsn + "')");
     exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME + " ENABLE");
-    execOnPublisher("INSERT INTO tk VALUES ('c', 1)");
-    waitForRows("SELECT id, v FROM tk",
-                Arrays.asList(row("a", "1"), row("b", "1"), row("c", "1")));
+    execOnPublisher("INSERT INTO " + table + " VALUES ('c', 1)");
+    waitForRows(rows, Arrays.asList(row("a", "1"), row("b", "1"), row("c", "1")));
   }
 
   /**
