@@ -146,6 +146,11 @@ class Subprocess {
   // forking the child process.
   void InheritNonstandardFd(int fd);
 
+  // Start the child with the given signal blocked. The signal mask survives exec, so a signal sent
+  // before the child is ready to handle it stays pending instead of taking its default action. The
+  // child must unblock the signal or read it, e.g. with signalfd. Must be called before Start().
+  void BlockSignalInChild(int signal) EXCLUDES(state_lock_);
+
   // Start the subprocess. Can only be called once.
   //
   // This returns a bad Status if the fork() fails. However,
@@ -246,6 +251,9 @@ class Subprocess {
   Status StartWithForkExec() REQUIRES(state_lock_);
   Status StartWithPosixSpawn() REQUIRES(state_lock_);
 
+  // The calling thread's signal mask plus signals_blocked_in_child_.
+  Result<sigset_t> GetChildSignalMask() REQUIRES(state_lock_);
+
   void SetFdShared(int stdfd, SubprocessStreamMode mode) EXCLUDES(state_lock_);
   int CheckAndOffer(int stdfd) const EXCLUDES(state_lock_);
   int ReleaseChildFd(int stdfd) EXCLUDES(state_lock_);
@@ -302,6 +310,9 @@ class Subprocess {
   // child process.
 
   std::unordered_set<int> ns_fds_inherited_;
+
+  // Signals to block in the child, in addition to those blocked in the thread calling Start().
+  std::vector<int> signals_blocked_in_child_ GUARDED_BY(state_lock_);
 
   DISALLOW_COPY_AND_ASSIGN(Subprocess);
 };

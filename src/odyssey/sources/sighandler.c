@@ -189,6 +189,14 @@ void od_system_signal_handler(void *arg)
 		case SIGHUP:
 			od_log(&instance->logger, "system", NULL, NULL,
 			       "SIGHUP received");
+			/*
+			 * YB: A reload would race with od_system(), which uses the
+			 * config, the rules and router->servers without a lock.
+			 * It resends the SIGHUP when it is done.
+			 */
+			atomic_store(&system->yb_sighup_received, true);
+			if (!atomic_load(&system->yb_started))
+				break;
 			od_system_config_reload(system);
 			break;
 		case OD_SIG_LOG_ROTATE:

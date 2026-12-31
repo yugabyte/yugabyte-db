@@ -31,6 +31,10 @@ od_system_server_t *od_system_server_init(void);
 struct od_system {
 	int64_t machine;
 	od_global_t *global;
+	/* YB: od_system() is done, so a config reload can't race with it */
+	atomic_bool yb_started;
+	/* YB: a SIGHUP has been received */
+	atomic_bool yb_sighup_received;
 };
 
 void od_system_init(od_system_t *);

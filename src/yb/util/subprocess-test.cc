@@ -150,6 +150,21 @@ TEST_F(SubprocessTest, TestKill) {
   ASSERT_EQ(SIGKILL, WTERMSIG(wait_status));
 }
 
+TEST_F(SubprocessTest, TestBlockSignalInChild) {
+  Subprocess p("cat", {"cat"});
+  p.BlockSignalInChild(SIGHUP);
+  ASSERT_OK(p.Start());
+
+  // cat never handles or unblocks SIGHUP, so it dies of it unless it was started with it blocked.
+  ASSERT_OK(p.Kill(SIGHUP));
+  ASSERT_EQ(close(p.ReleaseChildStdinFd()), 0);
+
+  int wait_status = 0;
+  ASSERT_OK(p.Wait(&wait_status));
+  ASSERT_TRUE(WIFEXITED(wait_status)) << "wait status: " << wait_status;
+  ASSERT_EQ(WEXITSTATUS(wait_status), 0);
+}
+
 TEST_F(SubprocessTest, TestEnvVars) {
   auto kEnvVarFromParentName = "YB_VAR_FROM_PARENT_PROCESS"s;
   auto kEnvVarFromParentValue = "value_from_parent_process"s;
