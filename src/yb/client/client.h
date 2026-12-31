@@ -735,7 +735,8 @@ class YBClient {
       std::optional<bool>* detect_publication_changes_implicitly = nullptr,
       std::optional<std::string>* replication_slot_plugin_name = nullptr,
       bool* is_notification_slot = nullptr,
-      std::optional<bool>* xcluster_use_target_applied_filter = nullptr);
+      std::optional<bool>* xcluster_use_target_applied_filter = nullptr,
+      bool* cdcsdk_ysql_publications_bound_stream = nullptr);
 
   Result<CDCSDKStreamInfo> GetCDCStream(
       const ReplicationSlotName& replication_slot_name,
