@@ -165,6 +165,7 @@ YbOtherRelVarsContext
 YbPFetchTable
 YbPFetchTableInfo
 YbPFetchTableState
+YbPamState
 YbParentScan
 YbParentScanData
 YbParitionedTableOptions

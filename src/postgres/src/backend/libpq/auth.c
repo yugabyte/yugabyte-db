@@ -131,6 +131,15 @@ static const char *pam_passwd = NULL;	/* Workaround for Solaris 2.6
 static Port *pam_port_cludge;	/* Workaround for passing "Port *port" into
 								 * pam_passwd_conv_proc */
 static bool pam_no_password;	/* For detecting no-password-given */
+
+/* YB declarations */
+static ErrorData *yb_pam_error;
+
+typedef struct YbPamState
+{
+	pam_handle_t *pamh;
+	int			status;
+} YbPamState;
 #endif							/* USE_PAM */
 
 
@@ -2293,6 +2302,10 @@ pam_passwd_conv_proc(int num_msg, PG_PAM_CONST struct pam_message **msg,
 
 	*resp = NULL;				/* in case of error exit */
 
+	/* YB: A PAM stack may retry or ignore a failed conversation */
+	if (yb_pam_error != NULL)
+		return PAM_CONV_ERR;
+
 	if (num_msg <= 0 || num_msg > PAM_MAX_NUM_MSG)
 		return PAM_CONV_ERR;
 
@@ -2315,13 +2328,31 @@ pam_passwd_conv_proc(int num_msg, PG_PAM_CONST struct pam_message **msg,
 			case PAM_PROMPT_ECHO_OFF:
 				if (strlen(passwd) == 0)
 				{
+					MemoryContext yb_oldcontext = CurrentMemoryContext;
+
 					/*
 					 * Password wasn't passed to PAM the first time around -
 					 * let's go ask the client to send a password, which we
 					 * then stuff into PAM.
 					 */
-					sendAuthRequest(pam_port_cludge, AUTH_REQ_PASSWORD, NULL, 0);
-					passwd = recv_password_packet(pam_port_cludge);
+					/*
+					 * YB: Return through PAM before rethrowing: Linux-PAM rejects
+					 * pam_end while a module is active. We still own the responses.
+					 */
+					PG_TRY();
+					{
+						sendAuthRequest(pam_port_cludge, AUTH_REQ_PASSWORD, NULL, 0);
+						passwd = recv_password_packet(pam_port_cludge);
+					}
+					PG_CATCH();
+					{
+						MemoryContextSwitchTo(yb_oldcontext);
+						yb_pam_error = CopyErrorData();
+						FlushErrorState();
+					}
+					PG_END_TRY();
+					if (yb_pam_error != NULL)
+						goto fail;
 					if (passwd == NULL)
 					{
 						/*
@@ -2374,7 +2405,8 @@ fail:
  * Check authentication against PAM.
  */
 static int
-CheckPAMAuth(Port *port, const char *user, const char *password)
+YbPAMAuthenticate(Port *port, const char *user, const char *password,
+				  volatile YbPamState *yb_state)
 {
 	int			retval;
 	pam_handle_t *pamh = NULL;
@@ -2413,6 +2445,9 @@ CheckPAMAuth(Port *port, const char *user, const char *password)
 		return STATUS_ERROR;
 	}
 
+	/* Only a successful pam_start transfers ownership to the caller. */
+	yb_state->pamh = pamh;
+
 	retval = pam_set_item(pamh, PAM_USER, user);
 
 	if (retval != PAM_SUCCESS)
@@ -2420,6 +2455,7 @@ CheckPAMAuth(Port *port, const char *user, const char *password)
 		ereport(LOG,
 				(errmsg("pam_set_item(PAM_USER) failed: %s",
 						pam_strerror(pamh, retval))));
+		yb_state->status = retval;
 		pam_passwd = NULL;		/* Unset pam_passwd */
 		return STATUS_ERROR;
 	}
@@ -2442,6 +2478,7 @@ CheckPAMAuth(Port *port, const char *user, const char *password)
 			ereport(WARNING,
 					(errmsg_internal("pg_getnameinfo_all() failed: %s",
 									 gai_strerror(retval))));
+			yb_state->status = PAM_SYSTEM_ERR;
 			return STATUS_ERROR;
 		}
 
@@ -2452,6 +2489,7 @@ CheckPAMAuth(Port *port, const char *user, const char *password)
 			ereport(LOG,
 					(errmsg("pam_set_item(PAM_RHOST) failed: %s",
 							pam_strerror(pamh, retval))));
+			yb_state->status = retval;
 			pam_passwd = NULL;
 			return STATUS_ERROR;
 		}
@@ -2464,11 +2502,15 @@ CheckPAMAuth(Port *port, const char *user, const char *password)
 		ereport(LOG,
 				(errmsg("pam_set_item(PAM_CONV) failed: %s",
 						pam_strerror(pamh, retval))));
+		yb_state->status = retval;
 		pam_passwd = NULL;		/* Unset pam_passwd */
 		return STATUS_ERROR;
 	}
 
 	retval = pam_authenticate(pamh, 0);
+
+	if (yb_pam_error != NULL)
+		ReThrowError(yb_pam_error);
 
 	if (retval != PAM_SUCCESS)
 	{
@@ -2477,11 +2519,15 @@ CheckPAMAuth(Port *port, const char *user, const char *password)
 			ereport(LOG,
 					(errmsg("pam_authenticate failed: %s",
 							pam_strerror(pamh, retval))));
+		yb_state->status = retval;
 		pam_passwd = NULL;		/* Unset pam_passwd */
 		return pam_no_password ? STATUS_EOF : STATUS_ERROR;
 	}
 
 	retval = pam_acct_mgmt(pamh, 0);
+
+	if (yb_pam_error != NULL)
+		ReThrowError(yb_pam_error);
 
 	if (retval != PAM_SUCCESS)
 	{
@@ -2490,20 +2536,54 @@ CheckPAMAuth(Port *port, const char *user, const char *password)
 			ereport(LOG,
 					(errmsg("pam_acct_mgmt failed: %s",
 							pam_strerror(pamh, retval))));
+		yb_state->status = retval;
 		pam_passwd = NULL;		/* Unset pam_passwd */
 		return pam_no_password ? STATUS_EOF : STATUS_ERROR;
 	}
 
-	retval = pam_end(pamh, retval);
+	yb_state->status = PAM_SUCCESS;
+	return STATUS_OK;
+}
+
+static int
+CheckPAMAuth(Port *port, const char *user, const char *password)
+{
+	int			retval = PAM_SUCCESS;
+
+	/* YB: PG_FINALLY needs the handle even if a password read is interrupted. */
+	volatile YbPamState yb_pam = {NULL, PAM_ABORT};
+	int			yb_status;
+
+	/* YB: A passthrough backend can serve another user after a failed login. */
+	PG_TRY();
+	{
+		yb_status = YbPAMAuthenticate(port, user, password, &yb_pam);
+	}
+	PG_FINALLY();
+	{
+		if (yb_pam.pamh != NULL)
+			retval = pam_end(yb_pam.pamh, yb_pam.status);
+		if (yb_pam_error != NULL)
+		{
+			FreeErrorData(yb_pam_error);
+			yb_pam_error = NULL;
+		}
+		pam_passwd = NULL;			/* Unset pam_passwd */
+		pam_no_password = false;
+		pam_port_cludge = NULL;
+		pam_passw_conv.appdata_ptr = NULL;
+	}
+	PG_END_TRY();
 
 	if (retval != PAM_SUCCESS)
 	{
 		ereport(LOG,
 				(errmsg("could not release PAM authenticator: %s",
-						pam_strerror(pamh, retval))));
+						pam_strerror(NULL, retval))));	/* YB: pamh is invalid */
 	}
 
-	pam_passwd = NULL;			/* Unset pam_passwd */
+	if (yb_status != STATUS_OK)
+		return yb_status;
 
 	if (retval == PAM_SUCCESS)
 		set_authn_id(port, user);
