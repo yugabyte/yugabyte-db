@@ -118,6 +118,28 @@ public class NodeInstanceControllerTest extends FakeDBApplication {
     return doRequest("GET", uri);
   }
 
+  private Result listByCustomer(String nodeIp) {
+    String uri = "/api/customers/" + customer.getUuid() + "/nodes";
+    if (nodeIp != null) {
+      uri += "?nodeIp=" + nodeIp;
+    }
+    return doRequest("GET", uri);
+  }
+
+  private void createOtherCustomerNode() {
+    Customer otherCustomer = ModelFactory.testCustomer("oc", "Other Customer");
+    Provider otherProvider = ModelFactory.awsProvider(otherCustomer);
+    Region otherRegion = Region.create(otherProvider, "region-1", "Region 1", "yb-image-1");
+    AvailabilityZone otherZone =
+        AvailabilityZone.createOrThrow(otherRegion, "az-1", "AZ 1", "subnet-1");
+    NodeInstanceFormData.NodeInstanceData nodeData = new NodeInstanceFormData.NodeInstanceData();
+    nodeData.ip = FAKE_IP_2;
+    nodeData.region = otherRegion.getCode();
+    nodeData.zone = otherZone.getCode();
+    nodeData.instanceType = FAKE_INSTANCE_TYPE;
+    NodeInstance.create(otherZone.getUuid(), nodeData);
+  }
+
   private Result listByProvider(UUID providerUUID) {
     String uri =
         "/api/customers/" + customer.getUuid() + "/providers/" + providerUUID + "/nodes/list";
@@ -327,6 +349,27 @@ public class NodeInstanceControllerTest extends FakeDBApplication {
     assertEquals(1, json.size());
     checkNodeValid(json.get(0));
     assertAuditEntry(0, customer.getUuid());
+  }
+
+  @Test
+  public void testListByCustomerReturnsOnlyCustomerNodes() {
+    createOtherCustomerNode();
+
+    Result r = listByCustomer(null /* nodeIp */);
+    checkOk(r);
+    JsonNode json = parseResult(r);
+    assertEquals(1, json.size());
+    checkNodeValid(json.get(0));
+  }
+
+  @Test
+  public void testListByCustomerFiltersByNodeIp() {
+    createOtherCustomerNode();
+
+    JsonNode json = parseResult(listByCustomer(FAKE_IP));
+    assertEquals(1, json.size());
+    checkNodeValid(json.get(0));
+    assertEquals(0, parseResult(listByCustomer(FAKE_IP_2)).size());
   }
 
   @Test
