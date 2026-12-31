@@ -662,7 +662,7 @@ EXPLAIN (VERBOSE, COSTS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT r1, n,
  Sort
    Output: r1, n, h1, h2, h3, (yb_hash_code(h1, h2, h3))
    Sort Key: h3r2n.n, h3r2n.r1
-   ->  Index Scan using h3r2n_pkey on public.h3r2n
+   ->  Index Only Scan using h3r2n_inc_idx on public.h3r2n
          Output: r1, n, h1, h2, h3, yb_hash_code(h1, h2, h3)
          Index Cond: ((h3r2n.h1 = ANY ('{1,2}'::integer[])) AND (h3r2n.h2 = 3) AND (h3r2n.h3 = 4))
          Filter: (yb_hash_code(h3r2n.h1, h3r2n.h2, h3r2n.h3) = h3r2n.n)
@@ -671,17 +671,7 @@ EXPLAIN (VERBOSE, COSTS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT r1, n,
 EXPLAIN (VERBOSE, COSTS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT r1, n, h1, h2, h3 FROM h3r2n WHERE h1 IN (1, 2) AND h2 = 3 AND h3 = 4 AND yb_hash_code(h1, h2, h3) = n ORDER BY yb_hash_code(h1, h2, h3), r1;
 (output identical to previous)
 EXPLAIN (VERBOSE, COSTS OFF) /*+IndexOnlyScan(h3r2n h3r2n_inc_idx) Set(enable_sort off) Set(enable_incremental_sort off) Set(yb_max_merge_scan_streams 64)*/ SELECT r1, n, h1, h2, h3 FROM h3r2n WHERE h1 IN (1, 2) AND h2 = 3 AND h3 = 4 AND yb_hash_code(h1, h2, h3) = n ORDER BY yb_hash_code(h1, h2, h3), r1;
-                                            QUERY PLAN                                             
----------------------------------------------------------------------------------------------------
- Sort
-   Output: r1, n, h1, h2, h3, (yb_hash_code(h1, h2, h3))
-   Sort Key: h3r2n.n, h3r2n.r1
-   ->  Index Only Scan using h3r2n_inc_idx on public.h3r2n
-         Output: r1, n, h1, h2, h3, yb_hash_code(h1, h2, h3)
-         Index Cond: ((h3r2n.h1 = ANY ('{1,2}'::integer[])) AND (h3r2n.h2 = 3) AND (h3r2n.h3 = 4))
-         Filter: (yb_hash_code(h3r2n.h1, h3r2n.h2, h3r2n.h3) = h3r2n.n)
-(7 rows)
-
+(output identical to previous)
 /*+Set(yb_max_merge_scan_streams 0)*/ SELECT r1, n, h1, h2, h3 FROM h3r2n WHERE h1 IN (1, 2) AND h2 = 3 AND h3 = 4 AND yb_hash_code(h1, h2, h3) = n ORDER BY yb_hash_code(h1, h2, h3), r1;
  r1 | n | h1 | h2 | h3 
 ----+---+----+----+----

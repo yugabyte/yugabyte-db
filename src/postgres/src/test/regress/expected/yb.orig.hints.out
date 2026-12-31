@@ -2069,20 +2069,20 @@ set yb_enable_parallel_append to on;
 set parallel_setup_cost to 0;
 set parallel_tuple_cost to 0;
 /*+ Parallel(prt1 2 hard) */ explain (costs off) select count(*) from prt1;
-                     QUERY PLAN                     
-----------------------------------------------------
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
  Finalize Aggregate
    ->  Gather
          Workers Planned: 2
          ->  Parallel Append
                ->  Noop Aggregate
-                     ->  Seq Scan on prt1_p1 prt1_1
+                     ->  Index Only Scan using iprt1_p1_a_asc on prt1_p1 prt1_1
                            Partial Aggregate: true
                ->  Noop Aggregate
-                     ->  Seq Scan on prt1_p2 prt1_2
+                     ->  Index Only Scan using iprt1_p2_a on prt1_p2 prt1_2
                            Partial Aggregate: true
                ->  Noop Aggregate
-                     ->  Seq Scan on prt1_p3 prt1_3
+                     ->  Index Only Scan using iprt1_p3_a on prt1_p3 prt1_3
                            Partial Aggregate: true
 (13 rows)
 
@@ -2093,18 +2093,18 @@ reset parallel_tuple_cost;
 /*+ Parallel(prt1 2 hard) */ explain (costs off) select count(*) from prt1;
 WARNING:  Parallel hint not used as intended: Parallel(prt1 2 hard)
 WARNING:  unused hints, and/or hints causing errors, exist
-                  QUERY PLAN                  
-----------------------------------------------
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
  Finalize Aggregate
    ->  Append
          ->  Noop Aggregate
-               ->  Seq Scan on prt1_p1 prt1_1
+               ->  Index Only Scan using iprt1_p1_a_asc on prt1_p1 prt1_1
                      Partial Aggregate: true
          ->  Noop Aggregate
-               ->  Seq Scan on prt1_p2 prt1_2
+               ->  Index Only Scan using iprt1_p2_a on prt1_p2 prt1_2
                      Partial Aggregate: true
          ->  Noop Aggregate
-               ->  Seq Scan on prt1_p3 prt1_3
+               ->  Index Only Scan using iprt1_p3_a on prt1_p3 prt1_3
                      Partial Aggregate: true
 (11 rows)
 
@@ -2700,12 +2700,12 @@ select c2, c3 from t where c1 in (0, 1, 2) and c2 in (0, 1, 2) order by c3;
 WARNING:  hinting led to no path being found for relation "t"
 WARNING:  no valid access method found for relation "t"
 WARNING:  unused hints, and/or hints causing errors, exist
-                                            QUERY PLAN                                             
----------------------------------------------------------------------------------------------------
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
  Sort
    Sort Key: c3
-   ->  Seq Scan on t
-         Storage Filter: ((c1 = ANY ('{0,1,2}'::integer[])) AND (c2 = ANY ('{0,1,2}'::integer[])))
+   ->  Index Only Scan using t_idx on t
+         Index Cond: ((c1 = ANY ('{0,1,2}'::integer[])) AND (c2 = ANY ('{0,1,2}'::integer[])))
 (4 rows)
 
 -- GUC 0: merge=on uses the GUC default, so ORDER BY c3 (9 streams) merges.
