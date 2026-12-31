@@ -152,6 +152,7 @@ static Oid	yb_logicalrep_overlapping_sync(Oid relid, Oid subid,
 static int	yb_overlap_errdetail(Oid relid, Oid other_relid);
 static void yb_advance_sync_origin(ReplOriginId originid, XLogRecPtr startpos);
 static void yb_copy_from_buffered(CopyFromState cstate);
+static List *yb_target_relids(Oid relid, LOCKMODE lockmode);
 
 /* YB: a table waits for this apply worker; see YbSyncWaitsForPosition(). */
 static bool yb_sync_waits_for_apply = false;
@@ -1488,11 +1489,7 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 	if (IsYugaByteEnabled() && yb_tablesync_fast_path &&
 		relstate == SUBREL_STATE_INIT)
 	{
-		LockRelationOid(MyLogicalRepWorker->relid, ShareLock);
-		if (get_rel_relkind(MyLogicalRepWorker->relid) ==
-			RELKIND_PARTITIONED_TABLE)
-			(void) find_all_inheritors(MyLogicalRepWorker->relid, ShareLock,
-									   NULL);
+		list_free(yb_target_relids(MyLogicalRepWorker->relid, ShareLock));
 		yb_logicalrep_check_copy_target(MyLogicalRepWorker->relid,
 										MyLogicalRepWorker->subid, true);
 	}
@@ -1934,10 +1931,7 @@ yb_logicalrep_table_has_rows(Oid relid)
 	ListCell   *lc;
 	bool		found = false;
 
-	if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
-		relids = find_all_inheritors(relid, AccessShareLock, NULL);
-	else
-		relids = list_make1_oid(relid);
+	relids = yb_target_relids(relid, AccessShareLock);
 
 	PushActiveSnapshot(GetTransactionSnapshot());
 	foreach(lc, relids)
@@ -2076,10 +2070,7 @@ YbRemovePartialCopy(void)
 
 	strlcpy(relname, get_rel_name(relid), sizeof(relname));
 
-	if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
-		relids = find_all_inheritors(relid, AccessExclusiveLock, NULL);
-	else
-		relids = list_make1_oid(relid);
+	relids = yb_target_relids(relid, AccessExclusiveLock);
 
 	/* Creating the new DocDB tables runs SQL, which wants a snapshot. */
 	PushActiveSnapshot(GetTransactionSnapshot());
@@ -2128,10 +2119,7 @@ yb_logicalrep_overlapping_sync(Oid relid, Oid subid, bool copying_only,
 	Relation	subrel;
 	Oid			other = InvalidOid;
 
-	if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
-		relids = find_all_inheritors(relid, AccessShareLock, NULL);
-	else
-		relids = list_make1_oid(relid);
+	relids = yb_target_relids(relid, AccessShareLock);
 	if (get_rel_relispartition(relid))
 		relids = list_concat(relids, get_partition_ancestors(relid));
 
@@ -2244,4 +2232,20 @@ YbSyncWaitsForPosition(void)
 	catching_up = MyLogicalRepWorker->relstate == SUBREL_STATE_CATCHUP;
 	SpinLockRelease(&MyLogicalRepWorker->relmutex);
 	return catching_up;
+}
+
+/*
+ * YB: The relations that make up a sync target: the table and, if it is
+ * partitioned, all its partitions, each locked in lockmode.  A writer into a
+ * partition locks only the partition, so a lock meant to keep writers out
+ * must reach every one.
+ */
+static List *
+yb_target_relids(Oid relid, LOCKMODE lockmode)
+{
+	if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
+		return find_all_inheritors(relid, lockmode, NULL);
+
+	LockRelationOid(relid, lockmode);
+	return list_make1_oid(relid);
 }
