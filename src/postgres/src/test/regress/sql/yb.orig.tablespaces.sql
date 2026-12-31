@@ -228,6 +228,17 @@ CREATE TEMPORARY TABLE tempparttest (a int) PARTITION BY LIST (a);
 ALTER TABLE tempparttest SET TABLESPACE regress_tblspace;
 DROP TABLE tempparttest;
 
+-- temp_tablespaces is a no-op with a warning
+SET temp_tablespaces = 'regress_tblspace';
+CREATE TEMP TABLE tmp_tbl (id int);
+DROP TABLE tmp_tbl;
+SET temp_tablespaces = 'nonexistent_ts';
+CREATE TEMP TABLE tmp_tbl (id int);
+DROP TABLE tmp_tbl;
+SET temp_tablespaces = '';
+SET temp_tablespaces = NULL;
+RESET temp_tablespaces;
+
 -- partitioned index
 CREATE TABLE testschema.part (a int) PARTITION BY LIST (a);
 CREATE TABLE testschema.part1 PARTITION OF testschema.part FOR VALUES IN (1);

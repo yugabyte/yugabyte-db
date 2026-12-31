@@ -55,6 +55,7 @@
 
 #include "access/heapam.h"
 #include "access/htup_details.h"
+#include "access/parallel.h"
 #include "access/reloptions.h"
 #include "access/tableam.h"
 #include "access/xact.h"
@@ -1374,6 +1375,30 @@ check_temp_tablespaces(char **newval, void **extra, GucSource source)
 		return false;
 	}
 
+	if (IsYugaByteEnabled())
+	{
+		if (source != PGC_S_DEFAULT && !InitializingParallelWorker)
+		{
+			ListCell   *l;
+
+			foreach(l, namelist)
+			{
+				char	   *curname = (char *) lfirst(l);
+
+				if (curname[0] != '\0')
+				{
+					ereport(WARNING,
+							(errmsg("temp_tablespaces is not supported yet and will be ignored")));
+					break;
+				}
+			}
+		}
+
+		pfree(rawname);
+		list_free(namelist);
+		return true;
+	}
+
 	/*
 	 * If we aren't inside a transaction, or connected to a database, we
 	 * cannot do the catalog accesses necessary to verify the name.  Must
@@ -1500,6 +1525,12 @@ PrepareTempTablespaces(void)
 	/* No work if already done in current transaction */
 	if (TempTablespacesAreSet())
 		return;
+
+	if (IsYugaByteEnabled())
+	{
+		SetTempTablespaces(NULL, 0);
+		return;
+	}
 
 	/*
 	 * Can't do catalog access unless within a transaction.  This is just a
