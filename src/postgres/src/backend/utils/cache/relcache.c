@@ -1561,12 +1561,13 @@ YBLoadRelations(YbUpdateRelationCacheState *state)
 			continue;
 
 		/*
-		 * A forced minimal preload leaves out relations with rules (views),
-		 * because parsing the rules of every system view is a large part of
-		 * the memory of a full preload.  Only these relations read pg_rewrite,
-		 * so YbPreloadRelCacheImpl does not prefetch it then.
+		 * The minimal preload of a full catalog cache refresh leaves out
+		 * relations with rules (views), because parsing the rules of every
+		 * system view is a large part of the memory of a full preload.  Only
+		 * these relations read pg_rewrite, so YbPreloadRelCacheImpl does not
+		 * prefetch it then.
 		 */
-		if (relp->relhasrules && YbIsForcedMinimalCatalogCachesPreload())
+		if (relp->relhasrules && YbIsMinimalPreloadOnFullRefresh())
 			continue;
 
 		/*
@@ -4258,7 +4259,7 @@ YbPreloadRelCacheImpl(YbRunWithPrefetcherContext *ctx)
 	};
 	YbTablePrefetcherState *prefetcher = &ctx->prefetcher;
 
-	const bool	preload_rules = !YbIsForcedMinimalCatalogCachesPreload();
+	const bool	preload_rules = !YbIsMinimalPreloadOnFullRefresh();
 
 	YbTryRegisterCatalogVersionTableForPrefetching();
 	YbRegisterTables(prefetcher, core_tables, lengthof(core_tables));
