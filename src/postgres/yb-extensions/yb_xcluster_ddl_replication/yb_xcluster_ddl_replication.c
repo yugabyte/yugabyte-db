@@ -673,16 +673,25 @@ HandleSourceReassignOwned(void)
 	if (!IsLogicalReplicationCapture())
 		return;
 	if (enable_manual_ddl_replication)
-	{
 		CheckManualReplicationAllowed();
-		return;
-	}
 
 	INIT_MEM_CONTEXT_AND_SPI_CONNECT("yb_xcluster_ddl_replication.HandleSourceReassignOwned context");
 
-	ClearUnsupportedDdl();
-	RecordUnsupportedDdl(OWNED_BY_REASON);
-	QueueUnsupportedDdl(CMDTAG_REASSIGN_OWNED, save_userid);
+	if (enable_manual_ddl_replication)
+	{
+		JsonbInState istate = {0};
+		JsonbInState *state = &istate;
+
+		BeginQueueEntry(state, CMDTAG_REASSIGN_OWNED, save_userid);
+		(void) AddBoolJsonEntry(state, "manual_replication", true);
+		InsertQueueEntry(state);
+	}
+	else
+	{
+		ClearUnsupportedDdl();
+		RecordUnsupportedDdl(OWNED_BY_REASON);
+		QueueUnsupportedDdl(CMDTAG_REASSIGN_OWNED, save_userid);
+	}
 
 	CLOSE_MEM_CONTEXT_AND_SPI;
 }

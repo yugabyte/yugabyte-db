@@ -87,8 +87,12 @@ public class TestPgSubscriptionDdlReplicationRoles extends BasePgSubscriptionDdl
     exec(pubConn, "SET ROLE ddl_role");
     exec(pubConn, "ALTER TABLE r ADD COLUMN by_hand INT");
     exec(pubConn, "RESET ROLE");
-    exec(pubConn, "RESET " + MANUAL);
     waitForLogLine(lines, "the DDL that did not run");
+    lines.clear();
+    // Fires no event trigger.
+    exec(pubConn, "REASSIGN OWNED BY ddl_role TO ddl_role");
+    waitForLogLine(lines, "the REASSIGN OWNED that did not run");
+    exec(pubConn, "RESET " + MANUAL);
     waitForCatchup();
     assertFalse("the DDL ran", subscriberHasColumn("r", "by_hand"));
   }
