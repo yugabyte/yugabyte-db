@@ -93,8 +93,8 @@ static const char *const yb_resume_by_hand_hint =
 
 /*
  * Statements replayed.  Checked against the parsed statement, not the row's
- * command_tag: the row is input from another system and runs with the rights of
- * the subscription owner.
+ * command_tag: the row is input from another system, and names the role it runs
+ * as.
  */
 static const CommandTag yb_replicated_ddl_tags[] = {
 	CMDTAG_ALTER_AGGREGATE,

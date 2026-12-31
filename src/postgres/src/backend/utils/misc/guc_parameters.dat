@@ -5374,7 +5374,7 @@
 
 { name => 'yb_subscription_replicate_ddl', type => 'bool', context => 'PGC_SUSET', group => 'REPLICATION_SUBSCRIBERS',
   short_desc => 'Replay DDL that the publisher queued in yb_xcluster_ddl_replication.ddl_queue.',
-  long_desc => 'The apply worker runs each queued statement inside the transaction that replicates it, with the rights of the subscription owner. Set it for the database or in the configuration file, so that the workers and the session that creates the subscription agree.',
+  long_desc => 'The apply worker runs each queued statement inside the transaction that replicates it, as the role that ran it on the publisher. That role must exist on the subscriber, and the subscription owner must be able to SET ROLE to it. Set it for the database or in the configuration file, so that the workers and the session that creates the subscription agree.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'yb_subscription_replicate_ddl',
   boot_val => 'false',
