@@ -17,6 +17,7 @@ import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.export.TelemetryConfig;
+import com.yugabyte.yw.common.export.YbaLogSource;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.common.yaml.SkipNullRepresenter;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -1583,7 +1584,10 @@ public class OtelCollectorConfigGenerator {
    * live in files the collector rereads, so only a change in the integrations changes this config.
    */
   public String generateYbaCollectorConfig(
-      YbaPrometheusSource source, int metricsPort, List<YbaAeonExport> exports) {
+      @Nullable YbaPrometheusSource source,
+      int metricsPort,
+      List<YbaAeonExport> exports,
+      @Nullable YbaLogsExport logsExport) {
     OtelCollectorConfigFormat cfg = new OtelCollectorConfigFormat();
     OtelCollectorConfigFormat.Service service = new OtelCollectorConfigFormat.Service();
     // YBA's Prometheus, on the same host or in the same pod, scrapes the collector's own metrics,
@@ -1651,11 +1655,167 @@ public class OtelCollectorConfigGenerator {
               cfg.getProcessors().get(PROCESSOR_PREFIX_MEMORY_LIMITER + name))
           .setLimit_mib(YBA_COLLECTOR_MEMORY_LIMIT_MIB);
     }
+    if (logsExport != null) {
+      addYbaLogsPipelines(cfg, logsExport);
+    }
 
     Object plainConfig = Json.mapper().convertValue(cfg, Object.class);
     StringWriter writer = new StringWriter();
     collectorConfigYaml().dump(plainConfig, writer);
     return writer.toString();
+  }
+
+  /** {@code files} has the path of each source, {@code storageDir} the read positions. */
+  public record YbaLogsExport(
+      Map<YbaLogSource, String> files,
+      Map<TelemetryProvider, Map<String, String>> additionalTagsByProvider,
+      String storageDir,
+      String hostName) {}
+
+  private void addYbaLogsPipelines(OtelCollectorConfigFormat cfg, YbaLogsExport export) {
+    OtelCollectorConfigFormat.StorageExtension storage =
+        new OtelCollectorConfigFormat.StorageExtension();
+    storage.setDirectory(export.storageDir());
+    storage.setCreate_directory(true);
+    cfg.getExtensions().put("file_storage/queue", storage);
+
+    export
+        .additionalTagsByProvider()
+        .forEach(
+            (provider, additionalTags) -> {
+              String name = "yba_logs_" + provider.getUuid();
+              // Not shared, so that a provider that is down does not hold up the others.
+              List<String> receivers = new ArrayList<>();
+              export
+                  .files()
+                  .forEach(
+                      (source, path) -> {
+                        String receiver =
+                            RECEIVER_PREFIX_FILELOG + source.getServiceName() + "_" + name;
+                        cfg.getReceivers()
+                            .put(receiver, createYbaLogReceiver(source, path, export.hostName()));
+                        receivers.add(receiver);
+                      });
+
+              // Its attributes would replace the service and source the receivers set.
+              String exporterName =
+                  appendExporterConfig(provider, cfg, new ArrayList<>(), null, name, null, null);
+              cfg.getExporters().get(exporterName).setSending_queue(ybaLogsQueue());
+
+              List<String> processors = new ArrayList<>();
+              List<OtelCollectorConfigFormat.AttributeAction> tags = new ArrayList<>();
+              addCommonAdditionalAttributes(tags, provider, additionalTags);
+              // The collector rejects a processor without actions.
+              if (!tags.isEmpty()) {
+                OtelCollectorConfigFormat.AttributesProcessor attributes =
+                    new OtelCollectorConfigFormat.AttributesProcessor();
+                attributes.setActions(tags);
+                cfg.getProcessors().put(PROCESSOR_PREFIX_ATTRIBUTES + name, attributes);
+                processors.add(PROCESSOR_PREFIX_ATTRIBUTES + name);
+              }
+
+              OtelCollectorConfigFormat.Pipeline pipeline =
+                  new OtelCollectorConfigFormat.Pipeline();
+              pipeline.setReceivers(receivers);
+              pipeline.setProcessors(processors);
+              pipeline.setExporters(ImmutableList.of(exporterName));
+              cfg.getService().getPipelines().put(PIPELINE_PREFIX_LOGS + name, pipeline);
+            });
+    cfg.getService().setExtensions(new ArrayList<>(cfg.getExtensions().keySet()));
+  }
+
+  /**
+   * Holds little and then stops the reading of the log files, so that a provider that is down does
+   * not use up the memory the Aeon metrics share. On disk, so that a reload does not wait for it.
+   */
+  private static OtelCollectorConfigFormat.QueueConfig ybaLogsQueue() {
+    // Not a batch processor: one that waits for the queue keeps the collector from reloading.
+    BatchedLogsExporterConfig defaults = new BatchedLogsExporterConfig();
+    OtelCollectorConfigFormat.QueueBatchConfig batch =
+        new OtelCollectorConfigFormat.QueueBatchConfig();
+    batch.setSizer("items");
+    batch.setMin_size(defaults.getSendBatchSize());
+    batch.setMax_size(defaults.getSendBatchMaxSize());
+    batch.setFlush_timeout(defaults.getSendBatchTimeoutSeconds() + "s");
+    OtelCollectorConfigFormat.QueueConfig queue = new OtelCollectorConfigFormat.QueueConfig();
+    queue.setEnabled(true);
+    queue.setStorage("file_storage/queue");
+    queue.setSizer("bytes");
+    queue.setQueue_size(10_000_000);
+    queue.setBlock_on_overflow(true);
+    queue.setBatch(batch);
+    return queue;
+  }
+
+  private OtelCollectorConfigFormat.FileLogReceiver createYbaLogReceiver(
+      YbaLogSource source, String path, String hostName) {
+    List<OtelCollectorConfigFormat.Operator> operators = new ArrayList<>();
+    OtelCollectorConfigFormat.RegexOperator parser = new OtelCollectorConfigFormat.RegexOperator();
+    parser.setType("regex_parser");
+    parser.setOn_error("send_quiet");
+    operators.add(parser);
+
+    OtelCollectorConfigFormat.TimeParserOperator timeParser =
+        new OtelCollectorConfigFormat.TimeParserOperator();
+    timeParser.setType("time_parser");
+    timeParser.setParse_from("attributes.log_time_full");
+    timeParser.setLayout_type("gotime");
+    timeParser.setLayout("2006-01-02T15:04:05.999999999Z07:00");
+    timeParser.setIf("attributes.log_time_full != nil");
+    operators.add(timeParser);
+    OtelCollectorConfigFormat.SeverityParserOperator severityParser = buildPlainSeverityParser();
+    severityParser.setIf("attributes.log_level != nil");
+    operators.add(severityParser);
+
+    MultilineConfig multiline = null;
+    switch (source) {
+      case YBA, PERF_ADVISOR -> {
+        String prefix = source == YbaLogSource.YBA ? "YW" : "PA";
+        // The pattern of the FILE appender in logback.xml, which Perf Advisor's follows.
+        parser.setRegex(
+            "(?s)^"
+                + prefix
+                + " (?P<log_time_full>\\S+) \\[(?P<log_level>[A-Z]+)\\] (?P<correlation_id>\\S*)"
+                + " from (?P<logger>\\S+) in (?P<thread>.+?) - (?P<message>.*)$");
+        multiline = new MultilineConfig();
+        multiline.setLine_start_pattern("^" + prefix + " \\d{4}-");
+        // The name in YBA's JSON logs, which a regex group can't have.
+        OtelCollectorConfigFormat.MoveOperator correlationId =
+            new OtelCollectorConfigFormat.MoveOperator();
+        correlationId.setType("move");
+        correlationId.setFrom("attributes.correlation_id");
+        correlationId.setTo("attributes[\"correlation-id\"]");
+        correlationId.setIf("attributes.correlation_id != nil");
+        operators.add(correlationId);
+        operators.add(buildMessageToBodyMove());
+      }
+      case YBA_CTL -> {
+        parser.setRegex("^time=\"?(?P<log_time_full>[^\\s\"]+)\"? level=(?P<log_level>[a-z]+)");
+        multiline = new MultilineConfig();
+        multiline.setLine_start_pattern("^time=\\S+ level=");
+        // yba-ctl's debug entries hold rendered config files, passwords included. An entry without
+        // a level can be part of one.
+        OtelCollectorConfigFormat.FilterOperator filter =
+            new OtelCollectorConfigFormat.FilterOperator();
+        filter.setType("filter");
+        filter.setExpr("attributes.log_level not in [\"info\", \"warning\", \"error\"]");
+        operators.add(filter);
+      }
+      case BYOC_API_PROXY -> parser.setRegex(
+          "\"@timestamp\"\\s*:\\s*\"(?P<log_time_full>[^\"]+)\".*?"
+              + "\"level\"\\s*:\\s*\"(?P<log_level>[A-Za-z]+)\"");
+    }
+
+    OtelCollectorConfigFormat.FileLogReceiver receiver =
+        createFileLogReceiver(source.getServiceName(), operators, null);
+    // Skips only what the files hold before their first read, up to 1 GB of application.log.
+    receiver.setStart_at("end");
+    receiver.setInclude(ImmutableList.of(path));
+    receiver.setMultiline(multiline);
+    receiver.setAttributes(ImmutableMap.of("datadog.log.source", source.getServiceName()));
+    receiver.setResource(
+        ImmutableMap.of("service.name", source.getServiceName(), "host.name", hostName));
+    return receiver;
   }
 
   /** Has the receiver's DB server targets leave out HELP and TYPE. */
@@ -3421,8 +3581,26 @@ public class OtelCollectorConfigGenerator {
       ExportType exportType,
       UUID universeUUID,
       String nodeName) {
+    return appendExporterConfig(
+        telemetryProvider,
+        collectorConfig,
+        attributeActions,
+        exportType,
+        exportTypeAndUUID(telemetryProvider.getUuid(), exportType),
+        universeUUID,
+        nodeName);
+  }
+
+  /** {@code exportType} is null for what YBA exports about itself. */
+  private String appendExporterConfig(
+      TelemetryProvider telemetryProvider,
+      OtelCollectorConfigFormat collectorConfig,
+      List<OtelCollectorConfigFormat.AttributeAction> attributeActions,
+      @Nullable ExportType exportType,
+      String exportTypeAndUUIDString,
+      UUID universeUUID,
+      String nodeName) {
     String exporterName;
-    String exportTypeAndUUIDString = exportTypeAndUUID(telemetryProvider.getUuid(), exportType);
     Map<String, OtelCollectorConfigFormat.Exporter> exporters = collectorConfig.getExporters();
     Map<String, OtelCollectorConfigFormat.Extension> extensions = collectorConfig.getExtensions();
     boolean setExtension = false;
@@ -3754,17 +3932,14 @@ public class OtelCollectorConfigGenerator {
 
     // Apply YBA set defaults.
     retryConfig.setEnabled(true);
-    switch (exportType) {
-      case AUDIT_LOGS:
-        retryConfig.setInitial_interval("1m");
-        retryConfig.setMax_interval("1800m");
-        retryConfig.setMax_elapsed_time("1800m");
-        break;
-      default:
-        retryConfig.setInitial_interval("30s");
-        retryConfig.setMax_interval("10m");
-        retryConfig.setMax_elapsed_time("60m");
-        break;
+    if (exportType == ExportType.AUDIT_LOGS) {
+      retryConfig.setInitial_interval("1m");
+      retryConfig.setMax_interval("1800m");
+      retryConfig.setMax_elapsed_time("1800m");
+    } else {
+      retryConfig.setInitial_interval("30s");
+      retryConfig.setMax_interval("10m");
+      retryConfig.setMax_elapsed_time("60m");
     }
 
     // Override with API-provided values if present.

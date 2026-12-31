@@ -44,6 +44,8 @@ v_unlogged              char;
 yb_v_child_tables       text[] := '{}';
 yb_v_child_table        record;
 yb_v_is_child_table_attached  boolean;
+yb_v_is_colocated_parent      boolean;
+yb_v_use_native_txn_ddl_and_locks boolean := pg_catalog.yb_pg_partman_check_native_txn_ddl_and_locks();
 
 BEGIN
 /*
@@ -95,6 +97,14 @@ LEFT OUTER JOIN pg_catalog.pg_tablespace t ON c.reltablespace = t.oid
 WHERE n.nspname = split_part(p_parent_table, '.', 1)::name
 
 AND c.relname = split_part(p_parent_table, '.', 2)::name;
+
+SELECT is_colocated INTO yb_v_is_colocated_parent
+FROM yb_table_properties(
+    (quote_ident(v_parent_schema) || '.' || quote_ident(v_parent_tablename))::regclass);
+IF yb_v_is_colocated_parent AND NOT yb_v_use_native_txn_ddl_and_locks THEN
+    -- Maintaining a colocated set needs table level locks. See create_parent.
+    RAISE EXCEPTION 'Partition table % is a colocated table hence maintaining it with pg_partman requires the gflag ysql_yb_pg_partman_use_native_txn_ddl_and_locks, transactional DDL, table level locks, and DDL savepoint support to be enabled', p_parent_table;
+END IF; -- yb_v_is_colocated_parent AND NOT yb_v_use_native_txn_ddl_and_locks
 
 SELECT general_type INTO v_control_type FROM @extschema@.check_control_type(v_parent_schema, v_parent_tablename, v_control);
 IF v_control_type <> 'id' THEN
@@ -213,6 +223,15 @@ FOREACH v_id IN ARRAY p_partition_ids LOOP
         END IF;
     END IF;
 
+    -- YB: LIKE doesn't copy colocation = false, and YB can't move a single colocated table to
+    -- another tablespace later, so set both when creating the table.
+    IF yb_is_database_colocated() AND NOT yb_v_is_colocated_parent THEN
+        v_sql := v_sql || ' WITH (colocation = false)';
+    END IF;
+    IF v_parent_tablespace IS NOT NULL THEN
+        v_sql := v_sql || format(' TABLESPACE %I', v_parent_tablespace);
+    END IF;
+
     IF v_exists IS NULL THEN
         RAISE DEBUG 'create_partition_id v_sql: %', v_sql;
         EXECUTE v_sql;
@@ -220,6 +239,8 @@ FOREACH v_id IN ARRAY p_partition_ids LOOP
 
     IF v_partition_type = 'native' THEN
 
+        IF v_exists IS NOT NULL AND NOT (SELECT is_colocated FROM yb_table_properties(
+                (quote_ident(v_parent_schema) || '.' || quote_ident(v_partition_name))::regclass)) THEN
         IF current_setting('server_version_num')::int >= 120000 THEN
             -- PG12 fixed tablespace marking on the parent of a native partition set
             -- Versions older than 12 handle tablespace setting via inherit_template_properties() call below
@@ -227,6 +248,7 @@ FOREACH v_id IN ARRAY p_partition_ids LOOP
                 EXECUTE format('ALTER TABLE %I.%I SET TABLESPACE %I', v_parent_schema, v_partition_name, v_parent_tablespace);
             END IF;
         END IF;
+        END IF; -- YB: v_exists IS NOT NULL AND NOT the child's is_colocated
 
         IF v_template_table IS NOT NULL THEN
             PERFORM @extschema@.inherit_template_properties(p_parent_table, v_parent_schema, v_partition_name);

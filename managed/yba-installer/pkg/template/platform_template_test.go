@@ -86,6 +86,31 @@ func renderPlatformConfig(t *testing.T, otelCollectorEnabled bool) string {
 	return conf
 }
 
+func TestPlatformConfigLogFiles(t *testing.T) {
+	viper.Set("byocApiProxy.enabled", true)
+	viper.Set("perfAdvisor.enabled", true)
+	conf := renderPlatformConfig(t, true)
+	for _, want := range []string{
+		`YBA = "/opt/yugabyte/data/logs/*application.log"`,
+		`YBA_CTL = "` + common.YbactlLogFile() + `"`,
+		`BYOC_API_PROXY = "/opt/yugabyte/data/logs/byoc-api-proxy.log"`,
+		`PERF_ADVISOR = "/opt/yugabyte/data/logs/perf-advisor.log"`,
+	} {
+		if !strings.Contains(conf, want) {
+			t.Errorf("platform config lacks %s:\n%s", want, conf)
+		}
+	}
+
+	viper.Set("byocApiProxy.enabled", false)
+	viper.Set("perfAdvisor.enabled", false)
+	conf = renderPlatformConfig(t, true)
+	for _, disabled := range []string{"BYOC_API_PROXY", "PERF_ADVISOR"} {
+		if strings.Contains(conf, disabled) {
+			t.Errorf("platform config names the log of the disabled %s:\n%s", disabled, conf)
+		}
+	}
+}
+
 // YBA writes the otel-collector configuration to the directory the otel-collector unit reads.
 func TestPlatformConfigOtelCollectorConfigDir(t *testing.T) {
 	conf := renderPlatformConfig(t, true)

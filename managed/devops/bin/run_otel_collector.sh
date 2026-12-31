@@ -14,6 +14,8 @@
 #   - it starts the collector once config.yml exists, and stops it while there is none, since a
 #     collector without pipelines refuses to start;
 #   - it sends the collector SIGHUP when config.yml changes, which makes it reload the file;
+#   - it gives the collector the variables in secrets/collector.env, and restarts it when they
+#     change;
 #   - it restarts the collector when it exits.
 # Target files and key files need nothing from here: the collector watches those itself.
 
@@ -45,6 +47,7 @@ done
 [[ -n "$BINARY" || ( -n "$PACKAGE_DIR" && -n "$WORK_DIR" ) ]] || usage
 
 CONFIG_FILE="$CONFIG_DIR/config.yml"
+ENV_FILE="$CONFIG_DIR/secrets/collector.env"
 
 log() {
   echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) run_otel_collector: $*" >&2
@@ -84,9 +87,14 @@ mkdir -p "$CONFIG_DIR"
 
 COLLECTOR_PID=""
 CONFIG_SUM=""
+ENV_SUM=""
 
 config_sum() {
   cksum < "$CONFIG_FILE" 2>/dev/null || true
+}
+
+env_sum() {
+  { cat "$ENV_FILE" 2>/dev/null || true; } | cksum
 }
 
 running() {
@@ -95,7 +103,15 @@ running() {
 
 start_collector() {
   CONFIG_SUM=$(config_sum)
-  "$BINARY" --config "$CONFIG_FILE" &
+  ENV_SUM=$(env_sum)
+  (
+    if [[ -f "$ENV_FILE" ]]; then
+      set -a
+      # shellcheck source=/dev/null
+      . "$ENV_FILE"
+    fi
+    exec "$BINARY" --config "$CONFIG_FILE"
+  ) &
   COLLECTOR_PID=$!
   log "started collector (pid $COLLECTOR_PID)"
 }
@@ -120,6 +136,10 @@ while true; do
       log "collector exited; restarting"
       COLLECTOR_PID=""
     fi
+    start_collector
+  elif [[ "$(env_sum)" != "$ENV_SUM" ]]; then
+    log "credentials changed; restarting collector"
+    stop_collector
     start_collector
   else
     sum=$(config_sum)
