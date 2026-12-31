@@ -9,6 +9,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -43,6 +44,7 @@ import com.yugabyte.yw.commissioner.TaskExecutor.TaskCache;
 import com.yugabyte.yw.commissioner.TaskExecutor.TaskExecutionListener;
 import com.yugabyte.yw.common.CustomWsClientFactory;
 import com.yugabyte.yw.common.CustomWsClientFactoryProvider;
+import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformGuiceApplicationBaseTest;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
@@ -53,6 +55,7 @@ import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.DummyRuntimeConfigFactoryImpl;
 import com.yugabyte.yw.common.config.RuntimeConfigFactory;
 import com.yugabyte.yw.common.ha.PlatformReplicationManager;
+import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.YBAError;
@@ -637,6 +640,13 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
 
     RunnableTask taskRunner1 = taskExecutor.createRunnableTask(task, null);
     UUID taskUUID = taskExecutor.submit(taskRunner1, executor);
+    CustomerTask.create(
+        ModelFactory.testCustomer(),
+        UUID.randomUUID(),
+        taskUUID,
+        CustomerTask.TargetType.Universe,
+        CustomerTask.TaskType.Create,
+        "Foo");
     // Wait for the task to be running.
     latch1.await();
     // Submit executor service shutdown to mimic shutdown hook.
@@ -655,6 +665,10 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
       TaskInfo taskInfo = TaskInfo.getOrBadRequest(taskUUID);
       // Aborted due to shutdown.
       assertEquals(TaskInfo.State.Aborted, taskInfo.getTaskState());
+      // The executor thread ends only after RunnableTask.run() has returned.
+      assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+      // Left incomplete for CustomerTaskManager.handleAllPendingTasks to resume on startup.
+      assertNull(CustomerTask.findByTaskUUID(taskUUID).getCompletionTime());
       RunnableTask taskRunner2 = taskExecutor.createRunnableTask(task, null);
       // This should get rejected as the executor is already shutdown.
       assertThrows(
