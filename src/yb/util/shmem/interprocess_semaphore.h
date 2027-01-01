@@ -20,6 +20,7 @@
 #include "yb/util/result.h"
 #include "yb/util/status.h"
 #include "yb/util/status_format.h"
+#include "yb/util/sync_point.h"
 
 namespace yb {
 
@@ -57,20 +58,25 @@ class InterprocessSemaphore {
     }
 
     auto tspec = boost::interprocess::ipcdetail::timepoint_to_timespec(abs_time);
-    int res = sem_timedwait(&impl_, &tspec);
+    int res;
+    for (;;) {
+      res = sem_timedwait(&impl_, &tspec);
+      if (res > 0) {
+        // buggy glibc, copy the returned error code to errno
+        errno = res;
+      }
+      if (res == 0 || errno != EINTR) {
+        break;
+      }
+      // sem_timedwait fails with EINTR if interrupted by a signal handler; retry.
+      DEBUG_ONLY_TEST_SYNC_POINT("InterprocessSemaphore::TimedWait:Interrupted");
+    }
     if (res == 0) {
       return Status::OK();
-    }
-    if (res > 0) {
-      // buggy glibc, copy the returned error code to errno
-      errno = res;
     }
     if (errno == ETIMEDOUT) {
       static const Status timed_out_status = STATUS(TimedOut, "Timed out waiting semaphore");
       return timed_out_status;
-    }
-    if (errno == EINTR) {
-      return Status::OK();
     }
     return ResToStatus(res, "TimedWait");
   }
