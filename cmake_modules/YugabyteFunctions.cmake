@@ -988,11 +988,13 @@ endmacro()
 
 # Adds a target that builds Odyssey the way a project other than YugabyteDB would:
 # src/yb_conn_mgr/odyssey as the top-level CMake project, against an installed Postgres (the one
-# of this build), without anything that yb_setup_odyssey() passes. It is not part of "all", and not
-# a test because test workers have neither the source tree nor a compiler.
+# of this build). Of what yb_setup_odyssey() passes, it gets only Postgres's TLS backend, so call it
+# after that macro. It is not part of "all", and not a test because test workers have neither the
+# source tree nor a compiler.
 #
 # This is a separate CMake run, so it inherits only what is passed here. Compiler flags are not
-# passed: those that src/yb_conn_mgr/odyssey sets itself are part of what is checked.
+# passed, except those for the TLS backend: the ones that src/yb_conn_mgr/odyssey sets itself are
+# part of what is checked.
 function(yb_add_odyssey_standalone_check)
   if(NOT "${YB_BUILD_TYPE}" MATCHES "^(debug|fastdebug|release)$")
     # The static Postgres libraries of the other build types are instrumented, and only link into
@@ -1002,12 +1004,26 @@ function(yb_add_odyssey_standalone_check)
 
   set(odyssey_dir "${YB_SRC_ROOT}/src/yb_conn_mgr/odyssey")
   set(build_dir "${YB_BUILD_ROOT}/odyssey_standalone")
+  # The last two are global include directories of this build, so yb_setup_odyssey() omits them:
+  # - src, for yb/yql/pggate's ybc_util.h.
+  # - the third-party one with gssapi/gssapi.h. This Postgres is configured with GSSAPI, so its
+  #   libpq/libpq-be.h includes that header. Nothing has to be linked for it.
+  set(tls_backend_include_dirs
+      ${YB_OD_PG_TLS_BACKEND_INCLUDE_DIRS}
+      "${YB_SRC_ROOT}/src"
+      "${YB_THIRDPARTY_MAYBE_INSTRUMENTED_DIR}/include")
+  # A plain semicolon would split the argument below when it becomes part of a list.
+  string(REPLACE ";" "$<SEMICOLON>" tls_backend_include_dirs "${tls_backend_include_dirs}")
   set(cmake_args
       "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
       # The OpenSSL that this Postgres was built with.
       "-DOPENSSL_INCLUDE_DIR=${OPENSSL_INCLUDE_DIR}"
       "-DOPENSSL_CRYPTO_LIBRARY=${OPENSSL_CRYPTO_LIBRARY}"
-      "-DOPENSSL_SSL_LIBRARY=${OPENSSL_SSL_LIBRARY}")
+      "-DOPENSSL_SSL_LIBRARY=${OPENSSL_SSL_LIBRARY}"
+      "-DYB_OD_PG_TLS_BACKEND_SOURCE=${YB_OD_PG_TLS_BACKEND_SOURCE}"
+      "-DYB_OD_PG_TLS_BACKEND_DEFINITIONS=${YB_OD_PG_TLS_BACKEND_DEFINITIONS}"
+      "-DYB_OD_PG_TLS_BACKEND_COMPILE_FLAGS=${YB_OD_PG_TLS_BACKEND_COMPILE_FLAGS}"
+      "-DYB_OD_PG_TLS_BACKEND_INCLUDE_DIRS=${tls_backend_include_dirs}")
   if(IS_CLANG)
     # In LTO builds the static Postgres libraries contain bitcode, which the system linker cannot
     # read.
