@@ -93,6 +93,7 @@
 #include "replication/yb_virtual_wal_table_reader.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
+#include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -129,6 +130,18 @@
 #define YB_TABLE_READER_MAX_WINDOW_MICROS 1000000
 #define YB_TABLE_READER_MAX_TARGET_ROWS 20000
 #define YB_TABLE_READER_MIN_TARGET_ROWS 1000
+
+/*
+ * The least work_mem of the reader's queries, in kilobytes. The default of 4 MB
+ * is less than a sort of the target number of small rows takes.
+ */
+#define YB_TABLE_READER_MIN_WORK_MEM_KB (32 * 1024)
+
+/*
+ * What a row takes in the sort besides the columns that the query returns: the
+ * other sort keys and the sort's own bookkeeping.
+ */
+#define YB_TABLE_READER_SORT_ROW_OVERHEAD 128
 
 /*
  * How long one call of YbTableReaderGetChanges reads on, in milliseconds,
@@ -708,6 +721,13 @@ YbCatalogRowAction(Oid catalog_oid, HeapTuple tuple, TupleDesc tupdesc,
 	}
 }
 
+/* The work_mem of the reader's queries, in kilobytes. */
+static int
+YbReaderWorkMem(void)
+{
+	return Max(work_mem, YB_TABLE_READER_MIN_WORK_MEM_KB);
+}
+
 /*
  * The historical read context pins the catalog that the decoder reads, at the
  * last change to the catalog of the publication. pg_yb_cdc_changes is read as
@@ -722,6 +742,13 @@ static int
 YbQueryAsOfNow(SPIPlanPtr *plan, const char *query, Datum *args, Oid *arg_types)
 {
 	volatile int ret = 0;
+	char		sort_mem[32];
+	int			save_nestlevel = NewGUCNestLevel();
+
+	/* If the query fails, the abort of its transaction restores work_mem. */
+	snprintf(sort_mem, sizeof(sort_mem), "%d", YbReaderWorkMem());
+	(void) set_config_option("work_mem", sort_mem, PGC_USERSET, PGC_S_SESSION,
+							 GUC_ACTION_SAVE, true, 0, false);
 
 	YBCPgSuspendHistoricalReadContext();
 	PG_TRY();
@@ -743,6 +770,7 @@ YbQueryAsOfNow(SPIPlanPtr *plan, const char *query, Datum *args, Oid *arg_types)
 		YBCPgResumeHistoricalReadContext();
 	}
 	PG_END_TRY();
+	AtEOXact_GUC(true, save_nestlevel);
 	return ret;
 }
 
@@ -860,16 +888,16 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 	/*
 	 * Keep the window near the size that returns the target number of rows:
 	 * as many as sort in half of work_mem, so that the sort of the query stays
-	 * in memory, between a thousand and twenty thousand. A window of 20000
-	 * rows of 600 bytes spilled to disk, which was 4% of the CPU of a
-	 * walsender, and more for the sorting itself. A full batch is always more
-	 * than twice the target, so it shrinks the window.
+	 * in memory, between a thousand and twenty thousand. A sort that spilled to
+	 * disk was 8% of the CPU of a walsender, and more for the sorting itself. A
+	 * full batch is always more than twice the target, so it shrinks the
+	 * window.
 	 */
 	target_rows = YB_TABLE_READER_MAX_TARGET_ROWS;
 	if (SPI_tuptable->vals[0]->t_len > 0)
 	{
-		int64		by_memory = ((int64) work_mem * 1024 / 2) /
-		(SPI_tuptable->vals[0]->t_len + MAXALIGN(SizeofMinimalTupleHeader));
+		int64		by_memory = ((int64) YbReaderWorkMem() * 1024 / 2) /
+			(SPI_tuptable->vals[0]->t_len + YB_TABLE_READER_SORT_ROW_OVERHEAD);
 
 		target_rows = Max(YB_TABLE_READER_MIN_TARGET_ROWS,
 						  Min(by_memory, YB_TABLE_READER_MAX_TARGET_ROWS));

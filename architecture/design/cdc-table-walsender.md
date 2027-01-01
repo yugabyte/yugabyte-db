@@ -500,7 +500,9 @@ stateDiagram-v2
 - **Below the safe time only.** Rows of different tablets arrive out of commit order, so the reader reads only
   commit times strictly below a CDC safe time it fetched before the query's snapshot.
 - **Window size.** 10 ms to 1 s of physical time. It grows while queries return few rows and shrinks while
-  they return many, targeting the rows that sort in half of `work_mem`, between 1,000 and 20,000.
+  they return many, targeting the rows that sort in half of `work_mem`, between 1,000 and 20,000. The
+  reader's queries run with at least 32 MB of `work_mem`: with the default 4 MB, a sort of 20,000 small rows
+  spills to disk.
 - **Skipping other tables' changes.** A walsender far behind can read many windows with nothing for its
   publication. `YbTableReaderGetChanges` returns after 1 s of that, so the walsender handles the client's replies
   and sends keepalives in between.
