@@ -118,6 +118,14 @@ from colocations c_colo,
      scans s,
      in_lists il;
 
+-- the dense list on f1, whose groups have one row, ordered backward.  DocDB
+-- makes two prevs for each listed value and one next from each value to the
+-- following one, so the rows fail when the estimate leaves the nexts out or
+-- counts one prev for each value.  28023 is the colocated twin.
+insert into queries values
+    (18023, $$select distinct f1 from r where f1 in (1, 2, 3, 4, 5, 6, 7, 8) order by f1 desc$$),
+    (28023, $$select distinct f1 from rC where f1 in (1, 2, 3, 4, 5, 6, 7, 8) order by f1 desc$$);
+
 -- distinct scans on the composite primary key's prefix read the base table
 -- itself (Distinct Index Scan rather than Distinct Index Only Scan).
 insert into queries values

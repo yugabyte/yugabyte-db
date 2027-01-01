@@ -111,6 +111,13 @@ select
 from colocations c_colo,
      scans s,
      in_lists il;
+-- the dense list on f1, whose groups have one row, ordered backward.  DocDB
+-- makes two prevs for each listed value and one next from each value to the
+-- following one, so the rows fail when the estimate leaves the nexts out or
+-- counts one prev for each value.  28023 is the colocated twin.
+insert into queries values
+    (18023, $$select distinct f1 from r where f1 in (1, 2, 3, 4, 5, 6, 7, 8) order by f1 desc$$),
+    (28023, $$select distinct f1 from rC where f1 in (1, 2, 3, 4, 5, 6, 7, 8) order by f1 desc$$);
 -- distinct scans on the composite primary key's prefix read the base table
 -- itself (Distinct Index Scan rather than Distinct Index Only Scan).
 insert into queries values
@@ -501,6 +508,7 @@ select * from queries;
  18012 | /*+Set(cpu_operator_cost 0)*/ select distinct skw3 from r where skw3 <= 1000 order by skw3 desc
  18021 | select distinct f10 from r where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10 desc
  18022 | select distinct f10 from r where f10 in (1, 2, 3, 4, 5, 6, 7, 8) order by f10 desc
+ 18023 | select distinct f1 from r where f1 in (1, 2, 3, 4, 5, 6, 7, 8) order by f1 desc
  18101 | select f1 from r where f1 <= 1000 order by f1 desc
  18102 | select f2 from r where f2 <= 1000 order by f2 desc
  18103 | select f3 from r where f3 <= 1000 order by f3 desc
@@ -715,6 +723,7 @@ select * from queries;
  28012 | /*+Set(cpu_operator_cost 0)*/ select distinct skw3 from rC where skw3 <= 1000 order by skw3 desc
  28021 | select distinct f10 from rC where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10 desc
  28022 | select distinct f10 from rC where f10 in (1, 2, 3, 4, 5, 6, 7, 8) order by f10 desc
+ 28023 | select distinct f1 from rC where f1 in (1, 2, 3, 4, 5, 6, 7, 8) order by f1 desc
  28101 | select f1 from rC where f1 <= 1000 order by f1 desc
  28102 | select f2 from rC where f2 <= 1000 order by f2 desc
  28103 | select f3 from rC where f3 <= 1000 order by f3 desc
@@ -809,7 +818,7 @@ select * from queries;
  29802 | select distinct u from rqC where k = 3 order by u desc
  29901 | select u from rqC where k = 3 order by u
  29902 | select u from rqC where k = 3 order by u desc
-(425 rows)
+(427 rows)
 
 update explain_query_options set with_analyze = false;
 -- should not return any row.  mismatches indicate non-index scan nodes.
@@ -824,7 +833,7 @@ select count(*) from queries q full join check_seeknext_estimates x on x.qid = q
 where x.qid is not null and q.qid is not null;
  count 
 -------
-   425
+   427
 (1 row)
 
 -- should not return any row.  mismatches indicate the planner scanned in a

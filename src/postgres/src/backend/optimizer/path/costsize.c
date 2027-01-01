@@ -10076,8 +10076,9 @@ yb_distinct_rows_before_match(PlannerInfo *root, RelOptInfo *baserel,
  * Outputs: the seeks and the direction steps (nexts forward, prevs backward)
  * of the index walk, the groups the skip loop visits ('num_groups'), the
  * groups that yield a row ('num_result_groups'), the rows the storage filters
- * see ('num_rows_examined') and the seek-forward share ('seek_forward_frac'),
- * which sizes the block reads.
+ * see ('num_rows_examined'), the seek-forward share ('seek_forward_frac'),
+ * which sizes the block reads, and, for a backward scan, the skips that start
+ * from the first row of a group ('num_first_row_skips').
  */
 static void
 yb_estimate_distinct_index_scan(PlannerInfo *root,
@@ -10093,7 +10094,8 @@ yb_estimate_distinct_index_scan(PlannerInfo *root,
 								Cardinality *num_groups,
 								Cardinality *num_result_groups,
 								Cardinality *num_rows_examined,
-								double *seek_forward_frac)
+								double *seek_forward_frac,
+								Cardinality *num_first_row_skips)
 {
 	Cardinality	tuples = clamp_row_est(index->tuples);
 	Node	   *first_col_expr = NULL;
@@ -10321,8 +10323,8 @@ yb_estimate_distinct_index_scan(PlannerInfo *root,
 	 * an entry step landed on were positioned by it.  When an IN list's
 	 * values pin a prefix column and the other prefix columns are pinned
 	 * too, the scan ends with the last group's row and does not skip after
-	 * it: forward that saves the skip's seek and nexts, backward only its
-	 * seek.
+	 * it: forward that saves the skip's seek and nexts, backward its seek or,
+	 * from the first row of a group, the next that replaces the seek.
 	 */
 	*num_groups = groups;
 	*num_result_groups = clamp_row_est(groups * key_yield * filter_yield);
@@ -10333,11 +10335,13 @@ yb_estimate_distinct_index_scan(PlannerInfo *root,
 		groups * (key_yield * (1.0 - seek_forward_share) + unmatched_seeks);
 	*num_dir_steps = entry_steps + positioned_groups * position_steps +
 		groups * (key_yield * skip_nexts + unmatched_steps);
+	*num_first_row_skips = *num_rows_examined * seek_forward_share;
 	if (prefix_enumerated && prefix_listed)
 	{
 		*num_seeks -= key_yield * (1.0 - seek_forward_share) + unmatched_seeks;
 		if (!backward)
 			*num_dir_steps -= key_yield * (skip_nexts - 1.0) + unmatched_steps;
+		*num_first_row_skips -= key_yield * seek_forward_share;
 	}
 	*seek_forward_frac = seek_forward_share;
 }
@@ -10483,6 +10487,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	Cardinality	distinct_result_groups = 0;
 	Cardinality	distinct_rows_examined = 0;
 	double		distinct_seek_forward_frac = 0.0;
+	Cardinality	distinct_first_row_skips = 0;
 
 	/* Should only be applied to base relations */
 	Assert(IsA(baserel, RelOptInfo) && IsA(index, IndexOptInfo));
@@ -10750,7 +10755,8 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 										&distinct_groups,
 										&distinct_result_groups,
 										&distinct_rows_examined,
-										&distinct_seek_forward_frac);
+										&distinct_seek_forward_frac,
+										&distinct_first_row_skips);
 	}
 	else if (yb_exist_conditions_on_all_hash_keys_)
 	{
@@ -10787,16 +10793,16 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 			 * A skip from the first row of a group goes through PreparePrev
 			 * as well.  With the fast backward scan optimization, a next onto
 			 * that row replaces the seek, and a prev moves back off the row.
-			 * The skip model leaves both out.
+			 * The skip model leaves both out.  The scan makes the prev also
+			 * after a last row that it does not skip from, so the prev is
+			 * counted for each such row and the next for each such skip.
 			 */
-			Cardinality	first_row_skips = distinct_rows_examined *
-				distinct_seek_forward_frac;
-
-			num_backward_seeks += first_row_skips;
+			num_backward_seeks += distinct_first_row_skips;
 			if (YbUseFastBackwardScan())
 			{
-				num_nexts += first_row_skips;
-				num_prevs += first_row_skips;
+				num_nexts += distinct_first_row_skips;
+				num_prevs += distinct_rows_examined *
+					distinct_seek_forward_frac;
 			}
 		}
 
