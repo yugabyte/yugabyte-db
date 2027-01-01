@@ -42,6 +42,7 @@ public class GetChangesRequest extends YRpc<GetChangesResponse> {
   // When set, overrides the tserver flag cdc_stream_records_threshold_size_bytes for this request.
   private final Long getchangesRespMaxSizeBytes;
   private final long maxIndexInSortWindow;
+  private boolean retriedCheckpointTooOld = false;
 
   public GetChangesRequest(YBTable table, String streamId, String tabletId,
    long term, long index, byte[] key, int write_id, long time, boolean needSchemaInfo) {
@@ -94,6 +95,23 @@ public class GetChangesRequest extends YRpc<GetChangesResponse> {
     this.maxIndexInSortWindow = maxIndexInSortWindow;
   }
 
+  boolean hasFromCdcSdkCheckpoint() {
+    return term != 0 || index != 0;
+  }
+
+  // Whether to retry a CHECKPOINT_TOO_OLD response. Only a request without from_cdc_sdk_checkpoint
+  // gets one retry: the tserver then starts at the stream's stored checkpoint, or at its oldest
+  // WAL op when that is 0.0, and log GC racing that read returns the same code although a retry
+  // succeeds. The client can't see the stored checkpoint, so a second CHECKPOINT_TOO_OLD is thrown
+  // whether that checkpoint was GC'd or the race repeated.
+  boolean takeCheckpointTooOldRetry() {
+    if (hasFromCdcSdkCheckpoint() || retriedCheckpointTooOld) {
+      return false;
+    }
+    retriedCheckpointTooOld = true;
+    return true;
+  }
+
   @Override
   ByteBuf serialize(Message header) {
     assert header.isInitialized();
@@ -106,7 +124,7 @@ public class GetChangesRequest extends YRpc<GetChangesResponse> {
     }
 
     builder.setNeedSchemaInfo(this.needSchemaInfo);
-    if (term != 0 || index != 0) {
+    if (hasFromCdcSdkCheckpoint()) {
       CdcService.CDCSDKCheckpointPB.Builder checkpointBuilder =
               CdcService.CDCSDKCheckpointPB.newBuilder();
       checkpointBuilder.setIndex(this.index).setTerm(this.term)
