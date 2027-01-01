@@ -19,6 +19,8 @@ import {
 import BookIcon from '@app/redesign/assets/blue-book.svg';
 import { getFlagFromRegion } from '../../../../create-universe/helpers/RegionToFlagUtils';
 import InfoIcon from '@app/redesign/assets/info-message.svg';
+import { ProviderGlyph } from '../../../../edit-universe/edit-provider/ProviderGlyph';
+import type { RRRegion } from '../../useRRProviderRegions';
 
 const { Box, MenuItem, Typography, styled, IconButton } = mui;
 
@@ -46,10 +48,17 @@ const menuProps = {
   transformOrigin: { vertical: 'top', horizontal: 'left' }
 } as const;
 
-const RegionSelectValue = ({ region }: { region: Region }) => {
+const RegionSelectValue = ({
+  region,
+  showProvider = false
+}: {
+  region: Region | RRRegion;
+  showProvider?: boolean;
+}) => {
   const flag = getFlagFromRegion(region.code);
   return (
     <Box component="span" sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
+      {showProvider ? <ProviderGlyph code={(region as RRRegion).providerCode} /> : null}
       {flag ? (
         <Box component="span" sx={{ fontSize: '16px', lineHeight: 1, flexShrink: 0 }} aria-hidden>
           {flag}
@@ -96,7 +105,11 @@ const StyledRegionHeader = styled('div')(({ theme }) => ({
 
 type Props = {
   regionIndex: number;
-  regionsList: Region[];
+  regionsList: Array<Region | RRRegion>;
+  /** Show provider logos and the provider hint; set when the read replica can span providers. */
+  isMultiProvider?: boolean;
+  /** Cloud codes of the providers the regions come from, for the hint under the region select. */
+  providerCodes?: string[];
   /** Baseline row at this index (for Undo); undefined for wizard-added rows past initial snapshot. */
   baselineRegion?: RRPlacementRegionForm;
   /** When false, per-AZ Undo is hidden (e.g. default placement, not loaded from existing read replica). */
@@ -111,6 +124,8 @@ type Props = {
 export const RRRegionCard: FC<Props> = ({
   regionIndex,
   regionsList,
+  isMultiProvider = false,
+  providerCodes = [],
   baselineRegion,
   allowAzUndo = false,
   showRemoveRegion,
@@ -169,7 +184,10 @@ export const RRRegionCard: FC<Props> = ({
       shouldValidate: true,
       shouldDirty: true
     });
-    const region = regionsList.find((r) => r.uuid === uuid);
+    const region = regionsList.find((r) => r.uuid === uuid) as RRRegion | undefined;
+    setValue(`regions.${regionIndex}.providerUuid`, region?.providerUuid ?? null, {
+      shouldDirty: true
+    });
     const firstAzUuid = region?.zones?.[0]?.uuid ?? null;
     setValue(
       `regions.${regionIndex}.zones`,
@@ -221,18 +239,27 @@ export const RRRegionCard: FC<Props> = ({
             minWidth: 0
           }}
         >
-          <Typography
-            color="textSecondary"
-            variant="body1"
+          <Box
             sx={{
-              fontSize: '13px',
-              fontWeight: 600,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'flex-end',
+              gap: 1,
               width: REGION_LABEL_COL_WIDTH,
               flexShrink: 0
             }}
           >
-            {t('regionLabel', { index: regionIndex + 1 })}
-          </Typography>
+            {isMultiProvider && selectedRegion ? (
+              <ProviderGlyph code={(selectedRegion as RRRegion).providerCode} size={20} />
+            ) : null}
+            <Typography
+              color="textSecondary"
+              variant="body1"
+              sx={{ fontSize: '13px', fontWeight: 600, whiteSpace: 'nowrap' }}
+            >
+              {t('regionLabel', { index: regionIndex + 1 })}
+            </Typography>
+          </Box>
           <Box sx={{ flex: 1, minWidth: 0 }}>
             <Controller
               control={control}
@@ -246,7 +273,11 @@ export const RRRegionCard: FC<Props> = ({
                     const val = v as string;
                     if (!val) return tc('select');
                     const r = regionsList.find((x) => x.uuid === val);
-                    return r ? <RegionSelectValue region={r} /> : tc('select');
+                    return r ? (
+                      <RegionSelectValue region={r} showProvider={isMultiProvider} />
+                    ) : (
+                      tc('select')
+                    );
                   }}
                   selectProps={{ displayEmpty: true } as any}
                   onChange={(e) => {
@@ -256,6 +287,20 @@ export const RRRegionCard: FC<Props> = ({
                   menuProps={menuProps as any}
                   dataTestId={`rr-region-select-${regionIndex}`}
                   sx={{ width: '312px' }}
+                  helperText={
+                    isMultiProvider ? (
+                      <Box
+                        component="span"
+                        sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}
+                        data-testid={`rr-region-provider-hint-${regionIndex}`}
+                      >
+                        {t('chooseRegionFromProviders')}
+                        {providerCodes.map((code) => (
+                          <ProviderGlyph key={code} code={code} size={14} />
+                        ))}
+                      </Box>
+                    ) : undefined
+                  }
                 >
                   {regionsList.map((r) => (
                     <MenuItem
@@ -265,7 +310,7 @@ export const RRRegionCard: FC<Props> = ({
                         regionUuidsSelectedElsewhere.has(r.uuid) && r.uuid !== (field.value ?? '')
                       }
                     >
-                      <RegionSelectValue region={r} />
+                      <RegionSelectValue region={r} showProvider={isMultiProvider} />
                     </MenuItem>
                   ))}
                 </YBSelect>

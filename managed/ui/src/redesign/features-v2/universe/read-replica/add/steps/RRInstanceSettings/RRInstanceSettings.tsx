@@ -31,7 +31,11 @@ import {
 import { ENABLE_EBS_CONFIG_FIELD } from '@app/redesign/features-v2/universe/create-universe/fields/FieldNames';
 import { RRInstanceSettingsValidationSchema } from './ValidationSchema';
 import { useRuntimeConfigValues } from '@app/redesign/features-v2/universe/create-universe/helpers/utils';
-import { getClusterByType } from '@app/redesign/features-v2/universe/edit-universe/EditUniverseUtils';
+import {
+  getClusterByType,
+  getClusterProviderUuids
+} from '@app/redesign/features-v2/universe/edit-universe/EditUniverseUtils';
+import { getClusterPlacementClouds } from '@app/redesign/utils/universeUtils';
 import { ClusterSpecClusterType } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { CloudType } from '@app/redesign/features/universe/universe-form/utils/dto';
 import { ProviderType } from '@app/redesign/features-v2/universe/create-universe/steps/general-settings/dtos';
@@ -70,8 +74,11 @@ export const RRInstanceSettings = forwardRef<StepsRef>((_, forwardRef) => {
   const totalNodes = regionsAndAZ ? sumReadReplicaNodeCounts(regionsAndAZ) : 0;
   const goToPlacementRegions = () => setActiveStep(AddReadReplicaSteps.REGIONS_AND_AZ);
 
-  const providerUuid = primaryCluster?.provider_spec.provider ?? '';
-  const providerCode = (primaryCluster?.placement_spec?.cloud_list[0].code ?? '') as CloudType;
+  // Per-provider hardware comes in a later phase; until then this step edits the first provider's.
+  const providerUuid = getClusterProviderUuids(primaryCluster)[0] ?? '';
+  const providerCode = (getClusterPlacementClouds(primaryCluster).find(
+    (cloud) => cloud.uuid === providerUuid
+  )?.code ?? '') as CloudType;
 
   const { data: providers, isLoading: isProvidersLoading } = useQuery(
     QUERY_KEY.getProvidersList,

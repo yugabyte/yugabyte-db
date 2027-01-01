@@ -42,6 +42,20 @@ export const getReadOnlyCluster = (clusters: ClusterSpec[]) => {
  *
  * Returns an empty array if no placement regions are found.
  */
+/** Placement clouds (one per provider), from placement_spec or the default partition. */
+export const getClusterPlacementClouds = (cluster: ClusterSpec | null | undefined) => {
+  if (!cluster) {
+    return [];
+  }
+  const fromPlacement = cluster.placement_spec?.cloud_list ?? [];
+  if (fromPlacement.some((cloud) => cloud.region_list?.length)) {
+    return fromPlacement;
+  }
+  const defaultPartition =
+    cluster.partitions_spec?.find((p) => p.default_partition) ?? cluster.partitions_spec?.[0];
+  return defaultPartition?.placement?.cloud_list ?? [];
+};
+
 export const getClusterPlacementRegions = (cluster: ClusterSpec | null) => {
   if (!cluster) {
     return [];

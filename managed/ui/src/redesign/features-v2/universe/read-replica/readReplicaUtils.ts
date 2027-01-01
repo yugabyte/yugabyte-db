@@ -3,6 +3,7 @@ import { ClusterSpec, UniverseRespResponse } from '@app/v2/api/yugabyteDBAnywher
 import type { DeviceInfo, K8NodeSpec } from '@app/redesign/features/universe/universe-form/utils/dto';
 import { StorageType } from '@app/redesign/helpers/dtos';
 import { EditUniverseTabs } from '../edit-universe/EditUniverseContext';
+import { getClusterProviderSpec } from '../edit-universe/EditUniverseUtils';
 import { getEditUniverseSettingsRoute } from '../edit-universe/editUniverseTabUtils';
 import type { RRInstanceSettingsProps } from './add/steps/RRInstanceSettings/RRInstanceSettings';
 
@@ -62,7 +63,7 @@ export function buildRRInstanceSettingsFromCluster(
   return {
     inheritPrimaryInstance,
     arch,
-    imageBundleUUID: cluster.provider_spec?.image_bundle_uuid ?? null,
+    imageBundleUUID: getClusterProviderSpec(cluster)?.image_bundle_uuid ?? null,
     instanceType: cluster.node_spec?.instance_type ?? null,
     useSpotInstance: cluster.use_spot_instance ?? false,
     deviceInfo: storageSpec

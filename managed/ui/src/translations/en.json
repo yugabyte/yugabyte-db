@@ -5630,6 +5630,7 @@
         "regionAZHelpText": "Enhance read scalability and availability with geographically distributed replicas. <a>Learn more</a>",
         "regionsSectionTitle": "Regions",
         "regionLabel": "Region {{index}}",
+        "chooseRegionFromProviders": "Choose a region from your providers.",
         "availabilityZone": "Availability Zone",
         "nodes": "Nodes",
         "pods": "Pods",

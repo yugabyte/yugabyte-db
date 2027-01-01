@@ -24,8 +24,11 @@ import {
 } from '../../AddReadReplicaContext';
 import {
   getClusterByType,
+  getClusterProviderUuids,
   getDedicatedClusterDisplayNodeTotal
 } from '../../../../edit-universe/EditUniverseUtils';
+import { getClusterPlacementClouds } from '@app/redesign/utils/universeUtils';
+import { useRRProviderRegions } from '../../useRRProviderRegions';
 import { sumReadReplicaNodeCounts } from '../../addReadReplicaClusterPayload';
 import {
   buildUniverseSpecCurrentStatePricing,
@@ -121,16 +124,13 @@ export const RRReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
     ? getClusterByType(universeData, ClusterSpecClusterType.PRIMARY)
     : undefined;
   const isK8s =
-    primaryCluster?.placement_spec?.cloud_list?.[0]?.code === CloudType.kubernetes;
-  const providerUUID = primaryCluster?.provider_spec?.provider ?? '';
+    getClusterPlacementClouds(primaryCluster)[0]?.code === CloudType.kubernetes;
+  const providerUUID = getClusterProviderUuids(primaryCluster)[0] ?? '';
 
-  const { data: regionsList = [], isLoading: isRegionsLoading } = useQuery(
-    [QUERY_KEY.getRegionsList, providerUUID],
-    () => api.getRegionsList(providerUUID),
-    // Keep the same cache as the Regions step so submit/pricing always resolve region metadata,
-    // even if the user reaches Review without revisiting placement.
-    { enabled: Boolean(providerUUID) }
-  );
+  // Same query as the Regions step, so submit and pricing resolve region metadata even when the
+  // user reaches Review without revisiting placement.
+  const { regions: regionsList, isLoading: isRegionsLoading } =
+    useRRProviderRegions(universeData);
 
   const pricingContext = useMemo(
     () => ({
@@ -242,9 +242,10 @@ export const RRReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
   const providerForInstanceTypes = useMemo<Partial<ProviderType>>(
     () => ({
       uuid: providerUUID,
-      code: (primaryCluster?.placement_spec?.cloud_list?.[0]?.code ?? '') as CloudType
+      code: (getClusterPlacementClouds(primaryCluster).find((c) => c.uuid === providerUUID)
+        ?.code ?? '') as CloudType
     }),
-    [providerUUID, primaryCluster?.placement_spec?.cloud_list]
+    [providerUUID, primaryCluster]
   );
 
   const { zones, isLoadingZones } = useGetZones(providerForInstanceTypes, mapPins);

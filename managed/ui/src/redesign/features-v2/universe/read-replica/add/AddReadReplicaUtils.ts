@@ -12,9 +12,9 @@ import {
   RRPlacementRegionForm,
   RRRegionsAndAZSettings
 } from './steps/RRRegionsAndAZ/dtos';
-import { getClusterByType } from '../../edit-universe/EditUniverseUtils';
+import { getClusterByType, getClusterProviderSpec } from '../../edit-universe/EditUniverseUtils';
 import {
-  getClusterPlacementRegions,
+  getClusterPlacementClouds,
   getReadOnlyCluster
 } from '@app/redesign/utils/universeUtils';
 import {
@@ -108,13 +108,16 @@ export function getRegionsAndAZFromReadReplicaCluster(
   cluster: ClusterSpec,
   primaryRf: number
 ): RRRegionsAndAZSettings | null {
-  const placementRegions = getClusterPlacementRegions(cluster);
+  const placementRegions = getClusterPlacementClouds(cluster).flatMap((cloud) =>
+    (cloud.region_list ?? []).map((region) => ({ region, providerUuid: cloud.uuid ?? null }))
+  );
   if (!placementRegions.length) {
     return null;
   }
   const rf = Math.max(1, primaryRf || 1);
-  const regions: RRPlacementRegionForm[] = placementRegions.map((pr) => ({
+  const regions: RRPlacementRegionForm[] = placementRegions.map(({ region: pr, providerUuid }) => ({
     regionUuid: pr.uuid ?? null,
+    providerUuid,
     isNew: false,
     zones: (pr.az_list ?? []).map((az) => ({
       zoneUuid: az.uuid ?? null,
@@ -150,7 +153,7 @@ export const getInitialValues = (data: UniverseRespResponse): Partial<AddRRConte
       : {
           inheritPrimaryInstance: true,
           arch,
-          imageBundleUUID: primaryClusterSpec?.provider_spec?.image_bundle_uuid ?? null,
+          imageBundleUUID: getClusterProviderSpec(primaryClusterSpec)?.image_bundle_uuid ?? null,
           instanceType: primaryClusterSpec?.node_spec?.instance_type ?? null,
           useSpotInstance: primaryClusterSpec?.use_spot_instance ?? false,
           deviceInfo: null,

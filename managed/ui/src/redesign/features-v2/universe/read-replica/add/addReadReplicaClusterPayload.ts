@@ -21,8 +21,12 @@ import {
 import { AddRRContextProps } from './AddReadReplicaContext';
 import { RRRegionsAndAZSettings } from './steps/RRRegionsAndAZ/dtos';
 import { RRInstanceSettingsProps } from './steps/RRInstanceSettings/RRInstanceSettings';
-import { getClusterByType } from '../../edit-universe/EditUniverseUtils';
-import { getReadOnlyCluster } from '@app/redesign/utils/universeUtils';
+import { getClusterByType, getClusterProviderUuids } from '../../edit-universe/EditUniverseUtils';
+import {
+  getClusterPlacementClouds,
+  getReadOnlyCluster
+} from '@app/redesign/utils/universeUtils';
+import type { RRRegion } from './useRRProviderRegions';
 import { getExistingGeoPartitions } from '../../geo-partition/add/AddGeoPartitionUtils';
 
 export function sumReadReplicaNodeCounts(regionsAndAZ: RRRegionsAndAZSettings): number {
@@ -35,6 +39,19 @@ export function sumReadReplicaNodeCounts(regionsAndAZ: RRRegionsAndAZSettings): 
       }, 0),
     0
   );
+}
+
+/** Node count per provider; rows without a provider yet are left out. */
+export function sumReadReplicaNodeCountsByProvider(
+  regionsAndAZ: RRRegionsAndAZSettings
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  regionsAndAZ.regions.forEach((r) => {
+    if (!r.providerUuid) return;
+    const n = sumReadReplicaNodeCounts({ regions: [r] });
+    counts.set(r.providerUuid, (counts.get(r.providerUuid) ?? 0) + n);
+  });
+  return counts;
 }
 
 /** Read replicas use T-Server flags only; reuse create-universe `mapGFlags` then drop master. */
@@ -62,51 +79,81 @@ export function sumPlacementAzReplicationFactors(regionList: PlacementRegion[]):
   );
 }
 
-function buildPlacementRegions(
+type ReadReplicaPlacementCloud = {
+  uuid: string;
+  code: string;
+  region_list: PlacementRegion[];
+};
+
+function buildPlacementRegion(
+  r: RRRegionsAndAZSettings['regions'][number],
+  meta: Region
+): PlacementRegion {
+  const az_list: PlacementAZ[] = r.zones.map((z) => {
+    if (!z.zoneUuid) {
+      throw new Error('READ_REPLICA_AZ_REQUIRED');
+    }
+    const azMeta = meta.zones.find((zz) => zz.uuid === z.zoneUuid);
+    if (!azMeta) {
+      throw new Error(`Unknown availability zone: ${z.zoneUuid}`);
+    }
+    const rawNodes = Number(z.nodeCount);
+    const num_nodes_in_az = Number.isFinite(rawNodes) && rawNodes >= 1 ? Math.floor(rawNodes) : 1;
+    const rawRf = Number(z.dataCopies);
+    const rf = Number.isFinite(rawRf) && rawRf >= 1 ? Math.floor(rawRf) : 1;
+    return {
+      uuid: z.zoneUuid,
+      name: azMeta.name,
+      subnet: azMeta.subnet,
+      replication_factor: Math.max(1, rf),
+      num_nodes_in_az
+    };
+  });
+  return {
+    uuid: meta.uuid,
+    code: String(meta.code),
+    name: meta.name,
+    az_list
+  };
+}
+
+/**
+ * Groups the placement rows into one cloud per provider, in the order providers first appear.
+ * A row's provider comes from the form, else from the region list, else the primary's first
+ * provider (single-provider universes never set it).
+ */
+function buildPlacementClouds(
   regionsAndAZ: RRRegionsAndAZSettings,
-  providerRegions: Region[]
-): PlacementRegion[] {
-  const byUuid = new Map(providerRegions.map((r) => [r.uuid, r]));
-  return regionsAndAZ.regions.map((r) => {
-      if (!r.regionUuid) {
-        throw new Error('READ_REPLICA_REGION_REQUIRED');
+  providerRegions: Region[],
+  primaryClouds: PlacementCloud[],
+  fallbackProviderUuid: string
+): ReadReplicaPlacementCloud[] {
+  const byUuid = new Map(providerRegions.map((r) => [r.uuid, r as Partial<RRRegion> & Region]));
+  const clouds = new Map<string, ReadReplicaPlacementCloud>();
+  regionsAndAZ.regions.forEach((r) => {
+    if (!r.regionUuid) {
+      throw new Error('READ_REPLICA_REGION_REQUIRED');
+    }
+    const meta = byUuid.get(r.regionUuid);
+    if (!meta) {
+      throw new Error(`Unknown region: ${r.regionUuid}`);
+    }
+    const providerUuid = r.providerUuid ?? meta.providerUuid ?? fallbackProviderUuid;
+    let cloud = clouds.get(providerUuid);
+    if (!cloud) {
+      const code =
+        meta.providerCode ??
+        primaryClouds.find((c) => c.uuid === providerUuid)?.code ??
+        (providerUuid === fallbackProviderUuid ? primaryClouds[0]?.code : undefined);
+      if (!code) {
+        throw new Error('READ_REPLICA_CLOUD_CODE_MISSING');
       }
-      const meta = byUuid.get(r.regionUuid);
-      if (!meta) {
-        throw new Error(`Unknown region: ${r.regionUuid}`);
-      }
-      const az_list: PlacementAZ[] = r.zones.map((z) => {
-        if (!z.zoneUuid) {
-          throw new Error('READ_REPLICA_AZ_REQUIRED');
-        }
-        const azMeta = meta.zones.find((zz) => zz.uuid === z.zoneUuid);
-        if (!azMeta) {
-          throw new Error(`Unknown availability zone: ${z.zoneUuid}`);
-        }
-        const rawNodes = Number(z.nodeCount);
-        const num_nodes_in_az =
-          Number.isFinite(rawNodes) && rawNodes >= 1 ? Math.floor(rawNodes) : 1;
-        const rawRf = Number(z.dataCopies);
-        const rf =
-          Number.isFinite(rawRf) && rawRf >= 1
-            ? Math.floor(rawRf)
-            : 1;
-        const replication_factor = Math.max(1, rf);
-        return {
-          uuid: z.zoneUuid,
-          name: azMeta.name,
-          subnet: azMeta.subnet,
-          replication_factor,
-          num_nodes_in_az
-        };
-      });
-      return {
-        uuid: r.regionUuid,
-        code: String(meta.code),
-        name: meta.name,
-        az_list
-      };
-    });
+      cloud = { uuid: providerUuid, code, region_list: [] };
+      clouds.set(providerUuid, cloud);
+    }
+    cloud.region_list.push(buildPlacementRegion(r, meta));
+  });
+  return [...clouds.values()];
 }
 
 /**
@@ -202,6 +249,10 @@ function buildReadReplicaNodeSpec(
     const withK8s = withK8sResourceSpecFallback(sanitized, instanceSettings);
     return { ...withK8s, dedicated_nodes: dedicatedFromPrimary };
   }
+  if (instanceSettings.inheritPrimaryInstance && primary?.provider_specs?.length) {
+    // A multi-provider primary keeps node settings per provider; add-cluster clones them.
+    return { dedicated_nodes: dedicatedFromPrimary };
+  }
   return {
     ...buildCustomReadReplicaNodeSpec(instanceSettings),
     dedicated_nodes: dedicatedFromPrimary
@@ -215,18 +266,6 @@ type ReadReplicaSizingAndPlacement = {
   placement_spec?: ClusterPlacementSpec;
   partitions_spec?: ClusterPartitionSpec[];
 };
-
-function getExistingAsyncPlacementCloud(
-  cluster: ClusterSpec | null | undefined
-): PlacementCloud | undefined {
-  const fromPlacement = cluster?.placement_spec?.cloud_list?.[0];
-  if (fromPlacement) {
-    return fromPlacement;
-  }
-  const defaultPart =
-    cluster?.partitions_spec?.find((p) => p.default_partition) ?? cluster?.partitions_spec?.[0];
-  return defaultPart?.placement?.cloud_list?.[0];
-}
 
 function getReadReplicaReplicationFactor(cluster: ClusterSpec | null | undefined): number {
   const defaultPart =
@@ -260,33 +299,24 @@ export function buildReadReplicaClusterSizingAndPlacement(
   const primary = getClusterByType(universeData, ClusterSpecClusterType.PRIMARY) as
     | ClusterSpec
     | undefined;
-  const providerUuid = primary?.provider_spec?.provider;
+  const providerUuid = getClusterProviderUuids(primary)[0];
   if (!providerUuid) {
     throw new Error('READ_REPLICA_PROVIDER_MISSING');
   }
-
-  const primaryCloud =
-    primary?.placement_spec?.cloud_list?.[0] ??
-    (primary?.partitions_spec?.find((p) => p.default_partition) ?? primary?.partitions_spec?.[0])
-      ?.placement?.cloud_list?.[0];
-  const cloudCode = primaryCloud?.code;
-  if (!cloudCode) {
+  const primaryClouds = getClusterPlacementClouds(primary);
+  if (!primaryClouds.length || !primaryClouds.some((c) => c.code)) {
     throw new Error('READ_REPLICA_CLOUD_CODE_MISSING');
   }
 
-  const regionList = buildPlacementRegions(regionsAndAZ, providerRegions);
+  const clouds = buildPlacementClouds(regionsAndAZ, providerRegions, primaryClouds, providerUuid);
+  const regionList = clouds.flatMap((c) => c.region_list);
   if (!regionList.length) {
     throw new Error('READ_REPLICA_PLACEMENT_MISSING');
   }
 
   const placementRegionUuids = regionList.map((r) => r.uuid).filter(Boolean) as string[];
   const existingAsync = getReadOnlyCluster(universeData.spec?.clusters ?? []);
-  const existingCloud = getExistingAsyncPlacementCloud(existingAsync);
-  const defaultRegion =
-    existingCloud?.default_region &&
-    placementRegionUuids.includes(existingCloud.default_region)
-      ? existingCloud.default_region
-      : regionList[0].uuid;
+  const existingClouds = getClusterPlacementClouds(existingAsync);
 
   const num_nodes = sumReadReplicaNodeCounts(regionsAndAZ);
   if (num_nodes < 1) {
@@ -302,24 +332,36 @@ export function buildReadReplicaClusterSizingAndPlacement(
     throw new Error('READ_REPLICA_REPLICATION_FACTOR_EXCEEDS_NODES');
   }
 
+  // A multi-provider primary keeps its image bundles per provider, and add-cluster copies them.
+  const isMultiProviderPrimary = (primary?.provider_specs?.length ?? 0) > 0;
   const provider_spec = {
     region_list: placementRegionUuids,
-    ...(instanceSettings.imageBundleUUID
+    ...(instanceSettings.imageBundleUUID && !isMultiProviderPrimary
       ? { image_bundle_uuid: instanceSettings.imageBundleUUID }
       : {})
   };
 
   const node_spec = buildReadReplicaNodeSpec(primary, instanceSettings);
 
-  const cloudEntry = {
-    uuid: providerUuid,
-    code: cloudCode,
-    default_region: defaultRegion,
-    ...(typeof existingCloud?.masters_in_default_region === 'boolean'
-      ? { masters_in_default_region: existingCloud.masters_in_default_region }
-      : {}),
-    region_list: regionList
-  } as PlacementCloud;
+  // Keep the stored default region when it is still placed; otherwise the first region is the
+  // default, set only on its own cloud.
+  const keptDefault = existingClouds.find(
+    (c) => c.default_region && placementRegionUuids.includes(c.default_region)
+  )?.default_region;
+  const defaultRegion = keptDefault ?? regionList[0].uuid;
+  const cloudList = clouds.map((cloud) => {
+    const existingCloud = existingClouds.find((c) => c.uuid === cloud.uuid);
+    const ownsDefault = cloud.region_list.some((r) => r.uuid === defaultRegion);
+    return {
+      uuid: cloud.uuid,
+      code: cloud.code,
+      ...(ownsDefault ? { default_region: defaultRegion } : {}),
+      ...(typeof existingCloud?.masters_in_default_region === 'boolean'
+        ? { masters_in_default_region: existingCloud.masters_in_default_region }
+        : {}),
+      region_list: cloud.region_list
+    } as PlacementCloud;
+  });
 
   // When an RR already exists, follow its own shape; the universe-wide check is always true
   // because every new-UI universe stores a default partition.
@@ -329,7 +371,7 @@ export function buildReadReplicaClusterSizingAndPlacement(
 
   if (isGeoPartitioned) {
     const placementReplicaTotal = Math.max(1, sumPlacementAzReplicationFactors(regionList));
-    const partitionPlacement: ClusterPlacementSpec = { cloud_list: [cloudEntry] };
+    const partitionPlacement: ClusterPlacementSpec = { cloud_list: cloudList };
     // The server matches partitions by uuid and rejects an edit that omits the stored default one.
     const existingDefault = existingAsync?.partitions_spec?.find((p) => p.default_partition);
     const partitions_spec: ClusterPartitionSpec[] = [
@@ -345,7 +387,7 @@ export function buildReadReplicaClusterSizingAndPlacement(
     return { num_nodes, node_spec, provider_spec, partitions_spec };
   }
 
-  const placement_spec: ClusterPlacementSpec = { cloud_list: [cloudEntry] };
+  const placement_spec: ClusterPlacementSpec = { cloud_list: cloudList };
   return { num_nodes, node_spec, provider_spec, placement_spec };
 }
 

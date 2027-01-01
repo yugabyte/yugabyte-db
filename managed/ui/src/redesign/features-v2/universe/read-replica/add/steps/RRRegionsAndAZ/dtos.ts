@@ -6,6 +6,8 @@ export type RRPlacementZoneForm = {
 
 export type RRPlacementRegionForm = {
   regionUuid: string | null;
+  /** Provider of the selected region; null until a region is picked. */
+  providerUuid?: string | null;
   zones: RRPlacementZoneForm[];
   /** True when the user added this region in the current wizard session (not loaded from the universe). */
   isNew?: boolean;
