@@ -123,6 +123,7 @@
 #include "pg_yb_utils.h"
 #include "replication/walsender_private.h"
 #include "replication/yb_virtual_wal_client.h"
+#include "replication/yb_virtual_wal_table_reader.h"
 #include "utils/catcache.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
 
@@ -2280,6 +2281,8 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 	volatile bool stream_started = false;
 	ReorderBufferTXN *volatile curtxn = NULL;
 
+	bool		yb_in_decoder_txn = false;
+
 	if (!IsYugaByteEnabled())
 	{
 		/* build data to be able to lookup the CommandIds of catalog tuples */
@@ -2301,6 +2304,20 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 	 */
 	using_subtxn = IsTransactionOrTransactionBlock();
 
+	/*
+	 * YB: The walsender started a transaction at the BEGIN record, for nothing
+	 * but the decoding of this one (YBLogicalDecodingProcessRecord). Replay in
+	 * it and abort it, rather than in a subtransaction of it, which was a
+	 * tenth of the time of a walsender streaming single-row transactions from
+	 * the CDC table. The caller's memory context goes away with it.
+	 */
+	if (using_subtxn && YbTableReaderIsActive())
+	{
+		yb_in_decoder_txn = true;
+		using_subtxn = false;
+		ccxt = rb->context;
+	}
+
 	PG_TRY();
 	{
 		ReorderBufferChange *change;
@@ -2309,7 +2326,7 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 
 		if (using_subtxn)
 			BeginInternalSubTransaction(streaming ? "stream" : "replay");
-		else
+		else if (!yb_in_decoder_txn)
 			StartTransactionCommand();
 
 		/*

@@ -161,6 +161,9 @@ YBLogicalDecodingProcessRecord(LogicalDecodingContext *ctx,
 				 *
 				 * In the pull model, the caller's transaction is still
 				 * active and must not be aborted.
+				 *
+				 * The replay of a transaction from the CDC table has
+				 * already aborted it (ReorderBufferProcessTXN).
 				 */
 				if (am_walsender)
 				{
