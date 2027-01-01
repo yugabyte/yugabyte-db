@@ -56,13 +56,15 @@ add_library(machine_library_static STATIC ${machine_src})
 set_target_properties(machine_library_static PROPERTIES OUTPUT_NAME ${machine_library})
 # Scope the Postgres include path to these files rather than to the whole
 # target: It's required to include postgres.h, libpq/libpq.h and generated
-# pg_config*.h.
+# pg_config*.h. yb_pg_tls_include holds the header that both files take
+# ereport() from.
+set(YB_PG_TLS_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/yb_pg_tls_include")
 set_source_files_properties(
     "${YB_OD_PG_TLS_BACKEND_SOURCE}"
     PROPERTIES
         COMPILE_DEFINITIONS "${YB_OD_PG_TLS_BACKEND_DEFINITIONS}"
         COMPILE_FLAGS "${YB_OD_PG_TLS_BACKEND_COMPILE_FLAGS}"
-        INCLUDE_DIRECTORIES "${YB_OD_PG_TLS_BACKEND_INCLUDE_DIRS}")
+        INCLUDE_DIRECTORIES "${YB_OD_PG_TLS_BACKEND_INCLUDE_DIRS};${YB_PG_TLS_INCLUDE_DIR}")
 # yb_pg_tls_backend_common.c also includes be-secure-common.c, which is next to
 # be-secure-openssl.c.
 get_filename_component(yb_pg_tls_backend_dir "${YB_OD_PG_TLS_BACKEND_SOURCE}" DIRECTORY)
@@ -71,7 +73,7 @@ set_source_files_properties(
     PROPERTIES
         COMPILE_DEFINITIONS "${YB_OD_PG_TLS_BACKEND_DEFINITIONS}"
         COMPILE_FLAGS "${YB_OD_PG_TLS_BACKEND_COMPILE_FLAGS}"
-        INCLUDE_DIRECTORIES "${YB_OD_PG_TLS_BACKEND_INCLUDE_DIRS};${yb_pg_tls_backend_dir}")
+        INCLUDE_DIRECTORIES "${YB_OD_PG_TLS_BACKEND_INCLUDE_DIRS};${YB_PG_TLS_INCLUDE_DIR};${yb_pg_tls_backend_dir}")
 # Both files read generated headers from postgres_build/src/include
 # (pg_config*.h, catalog/pg_*_d.h, utils/errcodes.h, storage/lwlocknames.h) that
 # only exist once the postgres target has run.

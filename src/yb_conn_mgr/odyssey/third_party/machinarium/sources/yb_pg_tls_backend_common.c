@@ -76,93 +76,19 @@ yb_close_pipe_stream(FILE *file)
 }
 
 /*
- * Error reporting, as in the YB_CONN_MGR block of be-secure-openssl.c: the
- * message goes to the current mm_io_t, and an empty one becomes "SSL error".
- * ereport() returns at every level, which is safe because the functions below
- * return soon after reporting.  In the backend an ERROR would end be_tls_init()
- * there, so such a message is kept against the ones that follow from it.
+ * run_ssl_passphrase_command() leaves the stream open after a read error, for
+ * the backend's error cleanup to close.
  */
-
-/* Must match YB_MAX_ERROR_MSG_LENGTH in machinarium io.h (cannot include that header). */
-#define YB_MAX_ERROR_MSG_LENGTH 1024
-
-extern void yb_pg_tls_report_error(const char *fmt,...) pg_attribute_printf(1, 2);
-extern void yb_pg_tls_report_final_error(const char *fmt,...) pg_attribute_printf(1, 2);
-
-static __thread char yb_last_msg[YB_MAX_ERROR_MSG_LENGTH];
-
-static int	yb_capture_msg(const char *fmt,...) pg_attribute_printf(1, 2);
-
-/* Appends to yb_last_msg.  Leaves errno alone until %m has been expanded. */
-static int
-yb_capture_msg(const char *fmt,...)
-{
-	va_list		ap;
-	int			save_errno = errno;
-	size_t		used = strlen(yb_last_msg);
-
-	if (used > 0)
-	{
-		strlcat(yb_last_msg, ": ", sizeof(yb_last_msg));
-		used = strlen(yb_last_msg);
-	}
-
-	errno = save_errno;
-	va_start(ap, fmt);
-	vsnprintf(yb_last_msg + used, sizeof(yb_last_msg) - used, fmt, ap);
-	va_end(ap);
-	return 0;
-}
-
-static int
-yb_ignore_errcode(int sqlerrcode)
-{
-	return 0;
-}
-
-/* Reports yb_last_msg. */
 static void
-yb_finish_report(int elevel)
+yb_close_open_pipe_stream(void)
 {
-	const char *msg = yb_last_msg[0] ? yb_last_msg : "SSL error";
-
-	if (elevel >= ERROR)
-	{
-		/*
-		 * run_ssl_passphrase_command() leaves the stream open after a read
-		 * error, for the backend's error cleanup to close.
-		 */
-		if (yb_pipe_stream != NULL)
-			yb_close_pipe_stream(yb_pipe_stream);
-		yb_pg_tls_report_final_error("%s", msg);
-	}
-	else if (elevel >= LOG)
-		yb_pg_tls_report_error("%s", msg);
+	if (yb_pipe_stream != NULL)
+		yb_close_pipe_stream(yb_pipe_stream);
 }
 
-#undef ereport
-#undef errcode
-#undef errcode_for_file_access
-#undef errmsg
-#undef errdetail
-#undef errdetail_internal
-#undef errcontext
-
-#define errcode(sqlerrcode)			yb_ignore_errcode(sqlerrcode)
-#define errcode_for_file_access()	yb_ignore_errcode(0)
-#define errmsg						yb_capture_msg
-#define errdetail					yb_capture_msg
-#define errdetail_internal			yb_capture_msg
-#define errcontext					yb_capture_msg
-
-#define ereport(elevel, ...) \
-	do { \
-		int			_yb_elevel = (elevel); \
-\
-		yb_last_msg[0] = '\0'; \
-		(void) (__VA_ARGS__); \
-		yb_finish_report(_yb_elevel); \
-	} while (0)
+/* Error reporting.  Replaces ereport() for everything below. */
+#define YB_PG_TLS_BEFORE_FINAL_REPORT()	yb_close_open_pipe_stream()
+#include "yb_pg_tls_ereport.h"
 
 /*
  * The pooler links the frontend libpgcommon, where
