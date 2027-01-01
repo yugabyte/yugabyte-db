@@ -187,6 +187,10 @@ class PgClientSession final {
 
   std::pair<uint64_t, std::byte*> ObtainBigSharedMemorySegment(size_t size);
 
+  // Fails with an error that terminates the pg backend once the session level transaction got
+  // aborted in the background.
+  Status CheckSessionTxnNotAborted() const;
+
   void StartShutdown(bool pg_service_shutting_down);
   bool ReadyToShutdown() const;
   void CompleteShutdown();
