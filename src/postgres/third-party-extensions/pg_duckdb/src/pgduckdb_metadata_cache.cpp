@@ -327,6 +327,34 @@ IsExtensionRegistered() {
 		elog(DEBUG1, "pgduckdb: extension is not registered in database '%s'", get_database_name(MyDatabaseId));
 	}
 
+	/*
+	 * YB: An ysql_dump --include-yb-metadata restore (and upstream pg_upgrade --
+	 * duckdb/pg_duckdb#1074) inserts the pg_extension row directly via
+	 * binary_upgrade_create_empty_extension and then recreates the extension's
+	 * objects one statement at a time. If any SELECT fires planner_hook before
+	 * the types and access method exist, we would cache row_oid =
+	 * unresolved_type_oid = table_am_oid = InvalidOid. Our NAMESPACENAME
+	 * callback only fires on duckdb-schema changes, so a later CREATE TYPE /
+	 * CREATE ACCESS METHOD would not invalidate -- the cache would stay stale,
+	 * breaking the subsequent CREATE VIEW over read_parquet with "cannot
+	 * subscript type duckdb.\"row\"" (DB-27104) and aliasing sequences as
+	 * DuckDB tables. Bail without caching; the first call once construction is
+	 * done will build the cache correctly.
+	 */
+	if (cache.installed && (cache.row_oid == InvalidOid || cache.unresolved_type_oid == InvalidOid ||
+	                        cache.table_am_oid == InvalidOid)) {
+		list_free(cache.duckdb_only_functions);
+		cache.duckdb_only_functions = NIL;
+		list_free(cache.yb_lake_io_only_functions);
+		cache.yb_lake_io_only_functions = NIL;
+		cache.extension_oid = InvalidOid;
+		cache.table_am_oid = InvalidOid;
+		cache.postgres_role_oid = InvalidOid;
+		cache.installed = false;
+		cache.initializing = false;
+		return false;
+	}
+
 	cache.valid = true;
 	cache.initializing = false;
 
