@@ -9,6 +9,15 @@ import static org.mockito.Mockito.mock;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementAZ;
+import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementCloud;
+import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementRegion;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
 import org.junit.Rule;
@@ -66,5 +75,43 @@ public class KubernetesTaskBaseTest {
             isReadOnlyCluster,
             0);
     assertEquals(podName, pod);
+  }
+
+  // Per AZ, one character each: preferred (1/0), leaderPreference rank, master count. Expected is
+  // the index of the AZ that holds the only master in the best zone, or -1 for none.
+  @Test
+  @Parameters({
+    "000, 000, 111, -1", // no preferred zones
+    "111, 000, 111, -1", // every zone preferred (the default)
+    "100, 000, 111, 0", // the only master in the only preferred zone
+    "110, 000, 111, -1", // two preferred zones tie
+    "100, 000, 211, -1", // a second master shares the preferred zone
+    "100, 000, 101, 0", // a zone without masters does not count
+    "100, 000, 011, -1", // the preferred zone has no master, the others tie
+    "000, 120, 111, 0", // ranked: rank 1 beats rank 2 and unranked
+    "000, 110, 111, -1", // ranked tie
+    "111, 210, 111, 1", // ranks override the preferred flag
+  })
+  public void testOnlyMasterInBestLeaderZone(
+      String preferred, String ranks, String masters, int expected) {
+    PlacementRegion region = new PlacementRegion();
+    Map<UUID, Integer> masterCounts = new HashMap<>();
+    List<UUID> azUUIDs = new ArrayList<>();
+    for (int i = 0; i < preferred.length(); i++) {
+      PlacementAZ az = new PlacementAZ();
+      az.uuid = UUID.randomUUID();
+      az.isAffinitized = preferred.charAt(i) == '1';
+      az.leaderPreference = ranks.charAt(i) - '0';
+      region.azList.add(az);
+      masterCounts.put(az.uuid, masters.charAt(i) - '0');
+      azUUIDs.add(az.uuid);
+    }
+    PlacementCloud cloud = new PlacementCloud();
+    cloud.regionList.add(region);
+    PlacementInfo placementInfo = new PlacementInfo();
+    placementInfo.cloudList.add(cloud);
+    assertEquals(
+        expected == -1 ? null : azUUIDs.get(expected),
+        KubernetesTaskBase.onlyMasterInBestLeaderZone(placementInfo, masterCounts));
   }
 }
