@@ -3,6 +3,7 @@ package com.yugabyte.yw.controllers;
 import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.XClusterScheduler;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.XClusterConfigTaskBase;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.SoftwareUpgradeHelper;
@@ -1251,6 +1252,8 @@ public class DrConfigController extends AuthenticatedController {
               "Either universe %s or %s are already paused",
               sourceUniverse.getName(), targetUniverse.getName()));
     }
+    UniverseTaskBase.checkCloudSupportsPause(sourceUniverse);
+    UniverseTaskBase.checkCloudSupportsPause(targetUniverse);
   }
 
   public void resumeUniversesPrechecks(
