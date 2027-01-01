@@ -1017,14 +1017,10 @@ fi
 
 # --- the filter cannot run ----------------------------------------------------------------------
 out="$(PATH="$AWK_STUB_DIR:$PATH" bash "$SB_UTILS" \
-  filter_pg_audit_log_file "$PG_SRC" "$TMP_ROOT/out/filtered_broken.log" 2>&1)"
+  filter_pg_audit_log_file "$PG_SRC" "$TMP_ROOT/out/filtered_broken.log" 2> /dev/null)"
 assert_no_audit "audit rows never ship when the filter fails" "$TMP_ROOT/out/filtered_broken.log"
-
-if ! grep -qi "warn" <<< "$out"; then
-  fail "a dropped log file must be reported, got: ${out:-<no output>}"
-else
-  pass "the dropped file is reported"
-fi
+# On stdout, the only stream YBA gets from node agent.
+check_contains "the dropped file is reported" "$out" "COPY_FAILURE=$PG_SRC: "
 
 # --- audit records only -------------------------------------------------------------------------
 # A record runs over several lines when its statement does. Postgres starts those lines with a tab.
@@ -1073,8 +1069,8 @@ check "audit only: nothing is left behind for logs without records or that faile
   "audit.json audit_text.log audit_text.log.gz "
 
 # --- filter_pgaudit_logs and only_pgaudit_logs together -----------------------------------------
-# One log of each kind UniverseLogs collects, in both servers' directories. The filter covers the
-# tserver's postgres logs only, as v1's does; audit records are extracted from both servers'.
+# One log of each kind UniverseLogs collects, in both servers' directories. Both flags apply to the
+# postgres logs of both servers.
 OPG_MOUNT="$TMP_ROOT/opg"
 OPG_HOME="$OPG_MOUNT/yb-data"
 OPG_PG_UPGRADE_LOG="pg_upgrade_data/pg_upgrade_output.d/20260115T120000.000/log/pg_upgrade.log"
@@ -1127,7 +1123,8 @@ OPG_MASTER_PG="master/logs/postgresql-2026-01-15_120000.log+audit"
 OPG_TSERVER_PG="tserver/logs/postgresql-2026-01-15_110000.json.gz+audit
 tserver/logs/postgresql-2026-01-15_120000.log+audit
 tserver/logs/postgresql-2026-01-15_130000.log"
-OPG_TSERVER_PG_FILTERED="tserver/logs/filtered_postgresql-2026-01-15_110000.json.gz
+OPG_PG_FILTERED="master/logs/filtered_postgresql-2026-01-15_120000.log
+tserver/logs/filtered_postgresql-2026-01-15_110000.json.gz
 tserver/logs/filtered_postgresql-2026-01-15_120000.log
 tserver/logs/filtered_postgresql-2026-01-15_130000.log"
 OPG_AUDIT_ONLY="master/logs/audit_postgresql-2026-01-15_120000.log+audit
@@ -1158,10 +1155,9 @@ check_pg_log_flags "filter=false only=false: every log, unfiltered" \
   "$OPG_OTHER_LOGS
 $OPG_MASTER_PG
 $OPG_TSERVER_PG" --filter_pgaudit_logs false --only_pgaudit_logs false
-check_pg_log_flags "filter=true only=false: every log, filtered" \
+check_pg_log_flags "filter=true only=false: every log, both servers' postgres logs filtered" \
   "$OPG_OTHER_LOGS
-$OPG_MASTER_PG
-$OPG_TSERVER_PG_FILTERED" --filter_pgaudit_logs true --only_pgaudit_logs false
+$OPG_PG_FILTERED" --filter_pgaudit_logs true --only_pgaudit_logs false
 check_pg_log_flags "no flags: every log, unfiltered" \
   "$OPG_OTHER_LOGS
 $OPG_MASTER_PG

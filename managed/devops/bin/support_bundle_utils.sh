@@ -821,8 +821,7 @@ filter_pg_audit_log_file() {
   # (UniverseLogsComponent deletes the original whether or not the filter worked), so v2 keeps the
   # same trade: you may lose a log, you never ship audit rows.
   rm -f "$target_file_path"
-  echo "WARN: could not filter pg audit log $source_file_path;" \
-       "omitting it from the bundle" >&2
+  echo "COPY_FAILURE=${source_file_path}: cannot remove audit records, so the log is left out"
   return 1
 }
 
@@ -902,7 +901,8 @@ add_file_to_staging() {
     return 0
   fi
 
-  if [[ "$filter_pgaudit" == "true" ]] && [[ "$relative_target_path" == tserver/logs/* ]] \
+  if [[ "$filter_pgaudit" == "true" ]] \
+    && [[ "$relative_target_path" == master/logs/* || "$relative_target_path" == tserver/logs/* ]] \
     && [[ "$file_name" == postgresql-* ]]
   then
     filtered_target_path="$(dirname "$staging_target")/filtered_$(basename "$staging_target")"
@@ -980,7 +980,7 @@ create_bundle_tar_or_fail() {
 # - initdb logs
 # - pg_upgrade logs
 # - YNP app.log as ynp/app.log
-# - optional pg audit filtering for postgresql-* logs in tserver/logs
+# - optional pg audit filtering for postgresql-* logs in master/logs and tserver/logs
 # With --only_pgaudit_logs true, only the audit records of the postgresql-* logs under master/logs
 # and tserver/logs.
 create_universe_logs_bundle() {
@@ -1425,8 +1425,7 @@ create_universe_logs_bundle() {
     collect_date_filtered_yugabyte_logs_in_dir "$master_logs_path" "master"
     collect_date_filtered_yugabyte_logs_in_dir "$tserver_logs_path" "tserver"
   fi
-  # Last, so that logs in a log_dir both servers share are staged under tserver/logs, where
-  # --filter_pgaudit_logs applies.
+  # Last, so that logs in a log_dir both servers share are staged under tserver/logs.
   collect_postgres_logs_in_dir "$tserver_logs_path" "tserver"
 
   add_initdb_log_if_present() {
