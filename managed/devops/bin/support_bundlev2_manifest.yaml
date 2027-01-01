@@ -110,8 +110,8 @@ spec:
         remoteTarPathTemplate: "${defaults.remoteTmpDir}/universe-logs-\
           ${bundleUuid}-${nodeName}.tar.gz"
         filterPgAuditLogs: true
-        # Collect only the postgresql-* logs. filterPgAuditLogs still applies to the tserver's; the
-        # master's are unfiltered, unless both servers share a log_dir.
+        # Collect only the audit records in the master's and tserver's postgresql-* logs. When true,
+        # filterPgAuditLogs counts as false unless the request sets it.
         onlyPgAuditLogs: false
 
     ApplicationLogs:

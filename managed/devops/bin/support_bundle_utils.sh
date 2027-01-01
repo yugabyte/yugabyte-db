@@ -826,6 +826,57 @@ filter_pg_audit_log_file() {
   return 1
 }
 
+# Keeps only the pgaudit records of a postgres log. A log without any gets no target file.
+# The patterns are the ones zip_purge_yb_logs.sh.j2 archives audit records by.
+extract_pg_audit_records() {
+  source_file_path=$1
+  target_file_path=$2
+
+  case "$source_file_path" in
+    *.csv | *.csv.gz)
+      echo "WARN: cannot extract audit records from csvlog file $source_file_path;" \
+           "omitting it from the bundle" >&2
+      return 1
+      ;;
+    *.json | *.json.gz)
+      audit_pattern=',"message":"AUDIT: '
+      ;;
+    *)
+      audit_pattern='(DEBUG|INFO|NOTICE|WARNING|LOG):  '
+      audit_pattern+='([0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z]: )?AUDIT:'
+      ;;
+  esac
+  read_command=(cat)
+  compress_command=(cat)
+  if [[ "$source_file_path" == *.gz ]]
+  then
+    read_command=(zcat)
+    compress_command=(gzip)
+  fi
+
+  mkdir -p "$(dirname "$target_file_path")"
+  records_path="$target_file_path.records"
+  # Only a record's first line says AUDIT:. Postgres starts the other lines of a text log record
+  # with a tab; a jsonlog record is always one line.
+  if (
+    set -o pipefail
+    "${read_command[@]}" "$source_file_path" 2>/dev/null \
+      | LC_ALL=C awk -v marker="$audit_pattern" '!/^\t/ { emit = ($0 ~ marker) } emit' \
+        > "$records_path"
+  ) && { [ ! -s "$records_path" ] \
+    || "${compress_command[@]}" < "$records_path" > "$target_file_path"; }
+  then
+    rm -f "$records_path"
+    return 0
+  fi
+
+  # As in filter_pg_audit_log_file, never fall back to the whole log.
+  rm -f "$records_path" "$target_file_path"
+  echo "WARN: could not extract audit records from $source_file_path;" \
+       "omitting it from the bundle" >&2
+  return 1
+}
+
 # cp, with the destination last. A failed copy is removed and reported as
 # COPY_FAILURE=<source>: <error>, which YBA logs, and the component carries on with the rest.
 copy_or_report() {
@@ -847,10 +898,18 @@ add_file_to_staging() {
   staging_root=$2
   relative_target_path=$3
   filter_pgaudit=$4
+  only_pgaudit=$5
 
   staging_target="$staging_root/$relative_target_path"
   mkdir -p "$(dirname "$staging_target")"
   file_name="$(basename "$source_file_path")"
+
+  if [[ "$only_pgaudit" == "true" ]]
+  then
+    extract_pg_audit_records "$source_file_path" \
+      "$(dirname "$staging_target")/audit_$(basename "$staging_target")" || true
+    return 0
+  fi
 
   if [[ "$filter_pgaudit" == "true" ]] && [[ "$relative_target_path" == tserver/logs/* ]] \
     && [[ "$file_name" == postgresql-* ]]
@@ -931,7 +990,8 @@ create_bundle_tar_or_fail() {
 # - pg_upgrade logs
 # - YNP app.log as ynp/app.log
 # - optional pg audit filtering for postgresql-* logs in tserver/logs
-# With --only_pgaudit_logs true, only the postgresql-* logs under master/logs and tserver/logs.
+# With --only_pgaudit_logs true, only the audit records of the postgresql-* logs under master/logs
+# and tserver/logs.
 create_universe_logs_bundle() {
   mount_path=""
   node_home_dir=""
@@ -1366,7 +1426,8 @@ create_universe_logs_bundle() {
     collect_date_filtered_yugabyte_logs_in_dir "$master_logs_path" "master"
     collect_date_filtered_yugabyte_logs_in_dir "$tserver_logs_path" "tserver"
   fi
-  # Last, so that logs in a log_dir both servers share are staged under tserver/logs and filtered.
+  # Last, so that logs in a log_dir both servers share are staged under tserver/logs, where
+  # --filter_pgaudit_logs applies.
   collect_postgres_logs_in_dir "$tserver_logs_path" "tserver"
 
   add_initdb_log_if_present() {
@@ -1429,7 +1490,8 @@ create_universe_logs_bundle() {
       fallback_name="$(basename "$source_file")"
       staging_rel="misc/$fallback_name"
     fi
-    add_file_to_staging "$source_file" "$staging_dir" "$staging_rel" "$filter_pgaudit_logs"
+    add_file_to_staging "$source_file" "$staging_dir" "$staging_rel" "$filter_pgaudit_logs" \
+      "$only_pgaudit_logs"
   done
 
   if [ -z "$(find "$staging_dir" -type f -print -quit)" ]

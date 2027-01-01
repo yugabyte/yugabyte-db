@@ -1026,9 +1026,58 @@ else
   pass "the dropped file is reported"
 fi
 
+# --- audit records only -------------------------------------------------------------------------
+# A record runs over several lines when its statement does. Postgres starts those lines with a tab.
+AUDIT_RECORDS="2026-09-19 10:00:00 UTC [123] LOG:  AUDIT: SESSION,1,1,READ,SELECT,,,\"SELECT 1,
+$(printf '\t2,\n\t\n\t3')\",<none>
+2026-09-19 10:00:02 UTC [123] NOTICE:  00000: AUDIT: OBJECT,2,1,READ,SELECT,TABLE,t,SELECT 1"
+OTHER_RECORDS="$PLAIN_LINE
+$(printf '\tcontinues')
+2026-09-19 10:00:03 UTC [123] ERROR:  syntax error at or near \"AUDIT:\""
+EXTRACT_SRC="$TMP_ROOT/postgresql-2026-09-20.log"
+printf '%s\n%s\n%s\n' "$PLAIN_LINE" "$AUDIT_RECORDS" "$OTHER_RECORDS" > "$EXTRACT_SRC"
+bash "$SB_UTILS" extract_pg_audit_records "$EXTRACT_SRC" "$TMP_ROOT/out/audit_text.log"
+check "audit only: keeps whole records and nothing else" \
+  "$(cat "$TMP_ROOT/out/audit_text.log")" "$AUDIT_RECORDS"
+
+gzip -c "$EXTRACT_SRC" > "$EXTRACT_SRC.gz"
+bash "$SB_UTILS" extract_pg_audit_records "$EXTRACT_SRC.gz" "$TMP_ROOT/out/audit_text.log.gz"
+check "audit only: a gzipped log stays gzipped" \
+  "$(gzip -dc "$TMP_ROOT/out/audit_text.log.gz")" "$AUDIT_RECORDS"
+
+JSON_AUDIT='{"timestamp":"2026-09-19 10:00:00 UTC","message":"AUDIT: SESSION,1,1,READ,SELECT,,,x"}'
+JSON_PLAIN='{"timestamp":"2026-09-19 10:00:00 UTC","message":"statement: select \"AUDIT: \""}'
+printf '%s\n%s\n' "$JSON_PLAIN" "$JSON_AUDIT" > "$TMP_ROOT/postgresql-2026-09-20.json"
+bash "$SB_UTILS" extract_pg_audit_records \
+  "$TMP_ROOT/postgresql-2026-09-20.json" "$TMP_ROOT/out/audit.json"
+check "audit only: jsonlog" "$(cat "$TMP_ROOT/out/audit.json")" "$JSON_AUDIT"
+
+printf '%s\n' "$PLAIN_LINE" > "$TMP_ROOT/postgresql-2026-09-21.log"
+bash "$SB_UTILS" extract_pg_audit_records \
+  "$TMP_ROOT/postgresql-2026-09-21.log" "$TMP_ROOT/out/audit_none.log"
+check "audit only: a log without audit records is no failure" "$?" "0"
+
+# Each of these drops the log with a warning; none falls back to shipping it whole.
+check_not_extracted() {
+  local name=$1 src=$2 target=$3 path=${4:-$PATH} out
+  out="$(PATH="$path" bash "$SB_UTILS" extract_pg_audit_records "$src" "$target" 2>&1)"
+  check "audit only: $name is reported" "$(grep -c '^WARN: ' <<< "$out")" "1"
+}
+head -c 60 "$EXTRACT_SRC.gz" > "$TMP_ROOT/postgresql-2026-09-22.log.gz"
+cp "$EXTRACT_SRC" "$TMP_ROOT/postgresql-2026-09-20.csv"
+check_not_extracted "a truncated gzip" \
+  "$TMP_ROOT/postgresql-2026-09-22.log.gz" "$TMP_ROOT/out/audit_truncated.log.gz"
+check_not_extracted "a csvlog file" \
+  "$TMP_ROOT/postgresql-2026-09-20.csv" "$TMP_ROOT/out/audit.csv"
+check_not_extracted "a failing awk" \
+  "$EXTRACT_SRC" "$TMP_ROOT/out/audit_broken.log" "$AWK_STUB_DIR:$PATH"
+check "audit only: nothing is left behind for logs without records or that failed" \
+  "$(cd "$TMP_ROOT/out" && ls -d audit* | LC_ALL=C sort | tr '\n' ' ')" \
+  "audit.json audit_text.log audit_text.log.gz "
+
 # --- filter_pgaudit_logs and only_pgaudit_logs together -----------------------------------------
 # One log of each kind UniverseLogs collects, in both servers' directories. The filter covers the
-# tserver's postgres logs only, as v1's does.
+# tserver's postgres logs only, as v1's does; audit records are extracted from both servers'.
 OPG_MOUNT="$TMP_ROOT/opg"
 OPG_HOME="$OPG_MOUNT/yb-data"
 OPG_PG_UPGRADE_LOG="pg_upgrade_data/pg_upgrade_output.d/20260115T120000.000/log/pg_upgrade.log"
@@ -1043,7 +1092,8 @@ for role in master tserver; do
     > "$OPG_HOME/$role/logs/postgresql-2026-01-15_120000.log"
   printf 'after the window\n' > "$OPG_HOME/$role/logs/postgresql-2026-03-01_120000.log"
 done
-printf '%s\n' "$AUDIT_LINE" | gzip > "$OPG_HOME/tserver/logs/postgresql-2026-01-15_110000.json.gz"
+printf '%s\n' "$JSON_AUDIT" | gzip > "$OPG_HOME/tserver/logs/postgresql-2026-01-15_110000.json.gz"
+printf '%s\n' "$PLAIN_LINE" > "$OPG_HOME/tserver/logs/postgresql-2026-01-15_130000.log"
 printf 'pg_upgrade\n' > "$OPG_MOUNT/$OPG_PG_UPGRADE_LOG"
 printf 'ynp\n' > "$OPG_YNP_LOG"
 
@@ -1078,9 +1128,14 @@ list_with_audit() {
 
 OPG_MASTER_PG="master/logs/postgresql-2026-01-15_120000.log+audit"
 OPG_TSERVER_PG="tserver/logs/postgresql-2026-01-15_110000.json.gz+audit
-tserver/logs/postgresql-2026-01-15_120000.log+audit"
+tserver/logs/postgresql-2026-01-15_120000.log+audit
+tserver/logs/postgresql-2026-01-15_130000.log"
 OPG_TSERVER_PG_FILTERED="tserver/logs/filtered_postgresql-2026-01-15_110000.json.gz
-tserver/logs/filtered_postgresql-2026-01-15_120000.log"
+tserver/logs/filtered_postgresql-2026-01-15_120000.log
+tserver/logs/filtered_postgresql-2026-01-15_130000.log"
+OPG_AUDIT_ONLY="master/logs/audit_postgresql-2026-01-15_120000.log+audit
+tserver/logs/audit_postgresql-2026-01-15_110000.json.gz+audit
+tserver/logs/audit_postgresql-2026-01-15_120000.log+audit"
 OPG_OTHER_LOGS="master/logs/initdb.log
 master/logs/yb-master.n1.yugabyte.log.INFO.20260115-120000.1
 master/logs/ysql-conn-mgr-2026-01-15_120000.log
@@ -1100,9 +1155,8 @@ check_pg_log_flags() {
   check "$name" "$(list_with_audit "$tar_path")" "$(LC_ALL=C sort <<< "$want")"
 }
 
-check_pg_log_flags "filter=false only=true: only postgres logs, unfiltered" \
-  "$OPG_MASTER_PG
-$OPG_TSERVER_PG" --filter_pgaudit_logs false --only_pgaudit_logs true
+check_pg_log_flags "filter=false only=true: only audit records, from both servers" \
+  "$OPG_AUDIT_ONLY" --filter_pgaudit_logs false --only_pgaudit_logs true
 check_pg_log_flags "filter=false only=false: every log, unfiltered" \
   "$OPG_OTHER_LOGS
 $OPG_MASTER_PG
@@ -1111,31 +1165,37 @@ check_pg_log_flags "filter=true only=false: every log, filtered" \
   "$OPG_OTHER_LOGS
 $OPG_MASTER_PG
 $OPG_TSERVER_PG_FILTERED" --filter_pgaudit_logs true --only_pgaudit_logs false
-check_pg_log_flags "filter=true only=true: only postgres logs, filtered" \
-  "$OPG_MASTER_PG
-$OPG_TSERVER_PG_FILTERED" --filter_pgaudit_logs true --only_pgaudit_logs true
 check_pg_log_flags "no flags: every log, unfiltered" \
   "$OPG_OTHER_LOGS
 $OPG_MASTER_PG
 $OPG_TSERVER_PG"
 
-# With one log_dir for both servers, the logs count as the tserver's, so the filter covers them.
 run_pg_log_flags create_universe_logs_bundle "$OPG_HOME" "$OPG_HOME/master/logs" \
-  "$TMP_ROOT/opg-shared.tar.gz" --filter_pgaudit_logs true --only_pgaudit_logs true > /dev/null
-check "only=true: a shared log_dir is collected once, filtered" \
+  "$TMP_ROOT/opg-shared.tar.gz" --only_pgaudit_logs true > /dev/null
+check "only=true: a shared log_dir is collected once" \
   "$(list_with_audit "$TMP_ROOT/opg-shared.tar.gz")" \
-  "tserver/logs/filtered_postgresql-2026-01-15_120000.log"
+  "tserver/logs/audit_postgresql-2026-01-15_120000.log+audit"
+check "only=true: the bundled log holds only the audit record" \
+  "$(cat "$TMP_ROOT/opg-shared.tar.gz.d/tserver/logs/audit_postgresql-2026-01-15_120000.log")" \
+  "$AUDIT_LINE"
 
 opg_size="$(cat "$OPG_HOME/master/logs/postgresql-2026-01-15_120000.log" \
   "$OPG_HOME"/tserver/logs/postgresql-2026-01-15_* | wc -c | tr -d ' ')"
 output="$(run_pg_log_flags estimate_universe_logs_size "$OPG_HOME" "$OPG_HOME/tserver/logs" \
   "$TMP_ROOT/opg-est.tar.gz" --only_pgaudit_logs true)"
-check "only=true: the estimate sizes the postgres logs only" \
+check "only=true: the estimate sizes the whole postgres logs" \
   "$(estimate_size "$output")" "$opg_size"
 
 output="$(run_pg_log_flags create_universe_logs_bundle "$LOGPARSE_HOME" \
   "$LOGPARSE_HOME/tserver/logs" "$TMP_ROOT/opg-empty.tar.gz" --only_pgaudit_logs true)"
 expect_bundle_status "only=true: no postgres logs is EMPTY, not a failure" EMPTY zero "$?" "$output"
+
+OPG_NO_AUDIT="$TMP_ROOT/opg-no-audit"
+mkdir -p "$OPG_NO_AUDIT/master/logs" "$OPG_NO_AUDIT/tserver/logs"
+printf '%s\n' "$PLAIN_LINE" > "$OPG_NO_AUDIT/tserver/logs/postgresql-2026-01-15_120000.log"
+output="$(run_pg_log_flags create_universe_logs_bundle "$OPG_NO_AUDIT" \
+  "$OPG_NO_AUDIT/tserver/logs" "$TMP_ROOT/opg-no-audit.tar.gz" --only_pgaudit_logs true)"
+expect_bundle_status "only=true: no audit records is EMPTY, not a failure" EMPTY zero "$?" "$output"
 
 # ===============================================================================================
 # System logs window

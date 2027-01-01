@@ -478,6 +478,13 @@ public class SupportBundleManagementHandler extends ApiControllerUtils {
   }
 
   private SupportBundleFormDataV2 toFormData(SupportBundleCreateSpec createSpec) {
+    if (Boolean.TRUE.equals(createSpec.getOnlyPgAuditLogs())
+        && Boolean.TRUE.equals(createSpec.getFilterPgAuditLogs())) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "only_pg_audit_logs and filter_pg_audit_logs can't both be true: one keeps only the audit"
+              + " records, the other removes them.");
+    }
     SupportBundleFormDataV2 bundleData =
         SupportBundleCreateSpecMapper.INSTANCE.toSupportBundleFormData(createSpec);
     bundleData.resolveDefaultDates(confGetter);

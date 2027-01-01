@@ -413,11 +413,8 @@ public class SupportBundleV2ManifestMerger {
    */
   private static void applyRequestScalars(SupportBundleCreateSpec createSpec, Spec spec) {
     Component universeLogs = spec.getComponentConfigs().get(UNIVERSE_LOGS_COMPONENT);
-    if (universeLogs != null && createSpec.getFilterPgAuditLogs() != null) {
-      universeLogs.getParams().put(FILTER_PG_AUDIT_LOGS_KEY, createSpec.getFilterPgAuditLogs());
-    }
-    if (universeLogs != null && createSpec.getOnlyPgAuditLogs() != null) {
-      universeLogs.getParams().put(ONLY_PG_AUDIT_LOGS_KEY, createSpec.getOnlyPgAuditLogs());
+    if (universeLogs != null) {
+      applyPgAuditLogFlags(createSpec, universeLogs.getParams(), spec);
     }
     Component coreFiles = spec.getComponentConfigs().get(CORE_FILES_COMPONENT);
     if (coreFiles == null) {
@@ -428,6 +425,34 @@ public class SupportBundleV2ManifestMerger {
     }
     if (createSpec.getMaxCoreFileSize() != null) {
       coreFiles.getParams().put(MAX_CORE_FILE_SIZE_KEY, createSpec.getMaxCoreFileSize());
+    }
+  }
+
+  /**
+   * One flag removes the audit records and the other keeps nothing else, so at most one is true in
+   * the params. The API rejects a request that sends both as true. Otherwise a flag the request
+   * sends as true turns off the manifest's other one, and {@code onlyPgAuditLogs} wins when both
+   * come from the manifest.
+   */
+  private static void applyPgAuditLogFlags(
+      SupportBundleCreateSpec createSpec, Map<String, Object> params, Spec spec) {
+    Boolean filter = createSpec.getFilterPgAuditLogs();
+    Boolean only = createSpec.getOnlyPgAuditLogs();
+    if (filter != null) {
+      params.put(FILTER_PG_AUDIT_LOGS_KEY, filter);
+    }
+    if (only != null) {
+      params.put(ONLY_PG_AUDIT_LOGS_KEY, only);
+    } else if (Boolean.TRUE.equals(filter)) {
+      params.put(ONLY_PG_AUDIT_LOGS_KEY, false);
+    }
+    if (filter == null
+        && SupportBundleV2ManifestTemplateResolver.resolveConfigBool(
+            params,
+            ONLY_PG_AUDIT_LOGS_KEY,
+            spec.getDefaults().isOnlyPgAuditLogs(),
+            SupportBundleV2ManifestTemplateResolver.defaultTemplateVariables(spec))) {
+      params.put(FILTER_PG_AUDIT_LOGS_KEY, false);
     }
   }
 

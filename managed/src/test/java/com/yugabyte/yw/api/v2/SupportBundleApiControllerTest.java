@@ -15,6 +15,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.CONFLICT;
@@ -71,6 +72,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Test;
+import org.junit.function.ThrowingRunnable;
 import org.mockito.ArgumentCaptor;
 import play.Application;
 import play.libs.Json;
@@ -626,8 +628,8 @@ public class SupportBundleApiControllerTest extends FakeDBApplication {
     assertOnlyPgAuditLogsReachesBothEndpoints(body);
   }
 
+  /** The manifest's filter is on, so the omitted field must not count as true. */
   private void assertOnlyPgAuditLogsReachesBothEndpoints(ObjectNode body) throws Exception {
-    body.put("filter_pg_audit_logs", false);
     body.put("only_pg_audit_logs", true);
 
     SupportBundleFormDataV2 estimated = estimatedBundleData(body);
@@ -639,6 +641,34 @@ public class SupportBundleApiControllerTest extends FakeDBApplication {
       assertEquals(List.of("true"), flagValues(params, "--only_pgaudit_logs"));
       assertEquals(List.of("false"), flagValues(params, "--filter_pgaudit_logs"));
     }
+  }
+
+  @Test
+  public void testOnlyAndFilterPgAuditLogsTogetherAreABadRequest() {
+    ObjectNode filled = Json.newObject();
+    filled.set("components", Json.newArray().add("UniverseLogs"));
+    ObjectNode withSpecs = Json.newObject();
+    withSpecs.set("components", Json.newArray().add("FilesComponent"));
+    withSpecs.set(
+        "files_component_specs",
+        Json.newArray().add(filesSpecJson("UniverseLogs", "create_universe_logs_bundle")));
+
+    for (ObjectNode body : List.of(filled, withSpecs)) {
+      body.put("filter_pg_audit_logs", true);
+      body.put("only_pg_audit_logs", true);
+      List<ThrowingRunnable> calls =
+          List.of(
+              () -> createSupportBundle(customer.getUuid(), universe.getUniverseUUID(), body),
+              () ->
+                  estimateSupportBundleSize(customer.getUuid(), universe.getUniverseUUID(), body));
+      for (ThrowingRunnable call : calls) {
+        assertBadRequest(
+            assertPlatformException(call),
+            "only_pg_audit_logs and filter_pg_audit_logs can't both be true: one keeps only the"
+                + " audit records, the other removes them.");
+      }
+    }
+    verify(mockCommissioner, never()).submit(any(), any());
   }
 
   /** The manifest's arguments replace the request's, but its own top-level fields still apply. */
