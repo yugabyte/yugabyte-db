@@ -1351,6 +1351,38 @@ templates:
         XCluster config tables are in bad state for universe '{{ $labels.source_name }}'
         Affected XCluster configs: {{ $labels.affected_xcluster_configs }}
 
+  XCLUSTER_TABLE_NOT_REPLICATING:
+    name: XCluster Tables Not Replicating
+    description: XCluster table(s) have stayed in a status other than Running (UnableToFetch, Updating, Bootstrapping or Validated) and are not replicating
+    # YBA reports these statuses only while the xCluster config itself is Running. A task that sets up
+    # or bootstraps tables moves the config to Updating, so its tables are not counted while it runs.
+    # The 5m lookback still counts them for a few minutes after that, and does not see shorter gaps.
+    # Statuses below 0 are covered by XCLUSTER_CONFIG_TABLE_BAD_STATE.
+    queryTemplate: count by (source_universe_uuid) (last_over_time(ybp_xcluster_table_status{source_universe_uuid
+      = "__universeUuid__"}[5m]) >= 0 < 4) {{ query_condition }} {{ query_threshold }}
+    defaultDurationSec: 3600
+    createForNewCustomer: true
+    defaultThresholdMap:
+      SEVERE:
+        threshold: 0.0
+    targetType: UNIVERSE
+    defaultThresholdCondition: GREATER_THAN
+    defaultThresholdUnit: COUNT
+    thresholdUnitName: table(s)
+    # The config list is in the summary, not in a label: labels are the alert identity, and a change
+    # in the list would restart the pending duration. Keep customMessage in sync with the summary; it
+    # replaces only the config query with a sample config.
+    testAlertSettings:
+      customMessage: >-
+        {{ $value | printf "%.0f" }} xCluster table(s) are not replicating for universe '{{ $labels.source_name }}'.
+        Affected XCluster configs: xcluster-config-1
+    annotations:
+      summary: >-
+        {{ $value | printf "%.0f" }} xCluster table(s) are not replicating for universe '{{ $labels.source_name }}'.
+        Affected XCluster configs: {{ range $index, $element := query "sort_desc(count by (xcluster_config_name)
+        (last_over_time(ybp_xcluster_table_status{source_universe_uuid='{{ $labels.universe_uuid }}'}[5m])
+        >= 0 < 4))" }}{{if $index}},{{end}}{{ $element.Labels.xcluster_config_name }}{{ end }}
+
   SAFETIME_LAG:
     name: XCluster Transactional Safe Time Lag
     description: Max xCluster transactional safe time lag for 10 minutes in ms on the target universe is above threshold; Safe time on the target universe has not progressed for a long time
