@@ -912,6 +912,15 @@ scanRTEForColumn(ParseState *pstate, RangeTblEntry *rte,
 									  ObjectIdGetDatum(rte->relid),
 									  Int16GetDatum(attnum)))
 			{
+				/*
+				 * YB: Temp tables, sequences, etc. have a pg_attribute row for
+				 * ybctid but no ybctid.  The planner does not size its
+				 * per-attribute arrays for it, so treat it as nonexistent.
+				 */
+				if (attnum == YBTupleIdAttributeNumber &&
+					attnum <= YBGetFirstLowInvalidAttributeNumberFromOid(rte->relid))
+					return InvalidAttrNumber;
+
 				if (IsYBRelationById(rte->relid))
 				{
 					YbCheckUnsupportedSystemColumns(attnum, colname, rte);
