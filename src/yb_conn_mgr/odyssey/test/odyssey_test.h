@@ -30,7 +30,7 @@
 #else // YB_SUPPORT_FOUND
 /*
  * YB: OdUnit runner, runs each test in a forked child. The implementation is
- * yb_od_unit_plain.c, or what the CMake variable OD_TEST_REPORTER_SOURCES names.
+ * yb_od_unit_plain.c, or what the CMake variable YB_OD_TEST_REPORTER_SOURCES names.
  */
 extern void yb_od_unit_init(int argc, char *argv[]);
 extern void yb_od_unit_suite(const char *suite);

@@ -1,16 +1,16 @@
 
-# YB: the defaults of the OD_TEST_* variables, see the top of ../CMakeLists.txt
-if("${OD_TEST_REPORTER_SOURCES}" STREQUAL "")
-    set(OD_TEST_REPORTER_SOURCES yb_od_unit_plain.c)
+# YB: the defaults of the YB_OD_TEST_* variables, see the top of ../CMakeLists.txt
+if("${YB_OD_TEST_REPORTER_SOURCES}" STREQUAL "")
+    set(YB_OD_TEST_REPORTER_SOURCES yb_od_unit_plain.c)
 endif()
-if("${OD_TEST_OUTPUT_DIR}" STREQUAL "")
-    set(OD_TEST_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+if("${YB_OD_TEST_OUTPUT_DIR}" STREQUAL "")
+    set(YB_OD_TEST_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 
 set(od_test_binary od_unit-test) # YB: was odyssey_test
 set(od_test_src
     odyssey_test.c
-    ${OD_TEST_REPORTER_SOURCES} # YB
+    ${YB_OD_TEST_REPORTER_SOURCES} # YB
     machinarium/test_init.c
     machinarium/test_create0.c
     machinarium/test_create1.c
@@ -98,7 +98,7 @@ file(COPY machinarium/server.key DESTINATION machinarium)
 # the binary reachable, whatever directory the binary is started from.
 file(COPY machinarium/ca.crt machinarium/client.crt machinarium/client.key
           machinarium/server.crt machinarium/server.key
-     DESTINATION "${OD_TEST_OUTPUT_DIR}/machinarium")
+     DESTINATION "${YB_OD_TEST_OUTPUT_DIR}/machinarium")
 
 include_directories("${PROJECT_SOURCE_DIR}/")
 include_directories("${PROJECT_SOURCE_DIR}/sources/")
@@ -110,13 +110,13 @@ add_executable(${od_test_binary} ${od_test_src})
 add_dependencies(${od_test_binary} build_libs ${od_binary})
 # YB: register with ctest, under the names that yugabyte-db's ADD_YB_TEST uses
 set_target_properties(${od_test_binary} PROPERTIES
-                      RUNTIME_OUTPUT_DIRECTORY "${OD_TEST_OUTPUT_DIR}")
-if(NOT "${OD_TEST_DEPENDENCIES}" STREQUAL "")
-    add_dependencies(${od_test_binary} ${OD_TEST_DEPENDENCIES})
+                      RUNTIME_OUTPUT_DIRECTORY "${YB_OD_TEST_OUTPUT_DIR}")
+if(NOT "${YB_OD_TEST_DEPENDENCIES}" STREQUAL "")
+    add_dependencies(${od_test_binary} ${YB_OD_TEST_DEPENDENCIES})
 endif()
 add_custom_target(odyssey_${od_test_binary} DEPENDS ${od_test_binary})
-add_test(odyssey_${od_test_binary} ${OD_TEST_COMMAND}
-         "${OD_TEST_OUTPUT_DIR}/${od_test_binary}")
+add_test(odyssey_${od_test_binary} ${YB_OD_TEST_COMMAND}
+         "${YB_OD_TEST_OUTPUT_DIR}/${od_test_binary}")
 
 if(THREADS_HAVE_PTHREAD_ARG)
     set_property(TARGET ${od_test_binary} PROPERTY COMPILE_OPTIONS "-pthread")
@@ -128,7 +128,7 @@ endif()
 target_compile_options(${od_test_binary} PRIVATE -UNDEBUG)
 
 target_link_libraries(${od_test_binary} ${od_libraries} ${CMAKE_THREAD_LIBS_INIT} m
-                      ${OD_TEST_REPORTER_LIBRARIES}) # YB
+                      ${YB_OD_TEST_REPORTER_LIBRARIES}) # YB
 
 if (BUILD_COMPRESSION)
     target_link_libraries(${od_test_binary} ${compression_libraries})

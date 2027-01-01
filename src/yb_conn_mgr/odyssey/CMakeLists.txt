@@ -49,19 +49,20 @@ project(odyssey C)
 #                              Prometheus support is built if the library is found.
 #
 # Unit tests, only used if OD_BUILD_TESTS is ON:
-#   OD_TEST_REPORTER_SOURCES   implementation of the yb_od_unit_*() functions of
-#                              test/odyssey_test.h. yb_od_unit_init() has to make
-#                              the machinarium/ directory next to the test binary
-#                              reachable from the working directory.
-#                              test/yb_od_unit.cc is one that reports through gtest;
-#                              it needs C++ enabled.
-#                              Default: test/yb_od_unit_plain.c.
-#   OD_TEST_REPORTER_LIBRARIES libraries these sources need
-#   OD_TEST_OUTPUT_DIR         directory of the test binary and its certificates.
-#                              Default: test/ in the build directory.
-#   OD_TEST_COMMAND            command (a list) that CTest runs, with the path of
-#                              the test binary appended. Default: the binary itself.
-#   OD_TEST_DEPENDENCIES       targets to build before the test binary
+#   YB_OD_TEST_REPORTER_SOURCES   implementation of the yb_od_unit_*() functions of
+#                                 test/odyssey_test.h. yb_od_unit_init() has to make
+#                                 the machinarium/ directory next to the test binary
+#                                 reachable from the working directory.
+#                                 test/yb_od_unit.cc is one that reports through
+#                                 gtest; it needs C++ enabled.
+#                                 Default: test/yb_od_unit_plain.c.
+#   YB_OD_TEST_REPORTER_LIBRARIES libraries these sources need
+#   YB_OD_TEST_OUTPUT_DIR         directory of the test binary and its certificates.
+#                                 Default: test/ in the build directory.
+#   YB_OD_TEST_COMMAND            command (a list) that CTest runs, with the path of
+#                                 the test binary appended. Default: the binary
+#                                 itself.
+#   YB_OD_TEST_DEPENDENCIES       targets to build before the test binary
 
 if("${YB_OD_PG_TLS_BACKEND_SOURCE}" STREQUAL "")
     message(FATAL_ERROR "YB_OD_PG_TLS_BACKEND_SOURCE is not set, the pooler needs the be-secure-openssl.c of yugabyte-db's PostgreSQL")

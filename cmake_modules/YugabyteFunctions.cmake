@@ -968,12 +968,12 @@ macro(yb_setup_odyssey)
 
   set(OD_BUILD_TESTS ${YB_BUILD_TESTS})
   # With gtest, run-test.sh can list, run and report each test on its own.
-  set(OD_TEST_REPORTER_SOURCES "${YB_SRC_ROOT}/src/yb_conn_mgr/odyssey/test/yb_od_unit.cc")
-  set(OD_TEST_REPORTER_LIBRARIES "gtest")
+  set(YB_OD_TEST_REPORTER_SOURCES "${YB_SRC_ROOT}/src/yb_conn_mgr/odyssey/test/yb_od_unit.cc")
+  set(YB_OD_TEST_REPORTER_LIBRARIES "gtest")
   # Test workers only receive the tests-* directories.
-  set(OD_TEST_OUTPUT_DIR "${YB_BUILD_ROOT}/tests-odyssey")
-  set(OD_TEST_COMMAND "${BUILD_SUPPORT_DIR}/run-test.sh")
-  set(OD_TEST_DEPENDENCIES "run-with-timeout")
+  set(YB_OD_TEST_OUTPUT_DIR "${YB_BUILD_ROOT}/tests-odyssey")
+  set(YB_OD_TEST_COMMAND "${BUILD_SUPPORT_DIR}/run-test.sh")
+  set(YB_OD_TEST_DEPENDENCIES "run-with-timeout")
 
   set(OD_EXTRA_EXE_LINKER_FLAGS "-L${YB_BUILD_ROOT}/lib")
 
