@@ -207,6 +207,64 @@ public class YBAComponentTest extends FakeDBApplication {
     return argv.get(flagIndex + 1);
   }
 
+  @Test
+  public void testApplicationLogsFlagsCarryYbasValuesOnce() throws Exception {
+    // One spec carries the three flags for YBA to overwrite; the other leaves them out.
+    List<List<String>> specParams =
+        List.of(
+            List.of(
+                "create_application_logs_bundle",
+                "--log_dir",
+                "",
+                "--start_date",
+                "",
+                "--end_date",
+                "",
+                "--remote_tar_path",
+                fakeTarPath),
+            List.of("create_application_logs_bundle", "--remote_tar_path", fakeTarPath));
+    Map<String, String> expected =
+        Map.of(
+            "--log_dir",
+            Paths.get(fakeBundleBasePath + "logs").toAbsolutePath().normalize().toString(),
+            "--start_date",
+            ScriptParamsFlags.formatUniverseLogsInstant(
+                ScriptParamsFlags.truncateToDay(testStartDate)),
+            "--end_date",
+            ScriptParamsFlags.formatUniverseLogsInstant(testEndDate));
+    for (List<String> params : specParams) {
+      List<String> argv = argvPassedToScript(params);
+      expected.forEach(
+          (flag, value) -> {
+            assertEquals(argv.toString(), 1, Collections.frequency(argv, flag));
+            assertEquals(argv.toString(), value, argv.get(argv.indexOf(flag) + 1));
+          });
+    }
+  }
+
+  /** Runs ApplicationLogs with these spec params and returns the argv handed to the script. */
+  private List<String> argvPassedToScript(List<String> params) throws Exception {
+    ShellProcessHandler handler = mock(ShellProcessHandler.class);
+    when(handler.run(any(List.class), any(ShellProcessContext.class)))
+        .thenReturn(ShellResponse.create(0, "BUNDLE_STATUS=EMPTY"));
+    YbaComponentSpec spec = baseSpec();
+    spec.setParams(params);
+
+    new YBAComponent(handler, mockScriptEstimateSupport, mockConfig, mockConfGetter)
+        .downloadComponentBetweenDates(
+            paramsWithSpec(spec),
+            customer,
+            universe,
+            Paths.get(fakeBundlePath),
+            testStartDate,
+            testEndDate,
+            null);
+
+    ArgumentCaptor<List> argvCaptor = ArgumentCaptor.forClass(List.class);
+    verify(handler).run(argvCaptor.capture(), any(ShellProcessContext.class));
+    return argvCaptor.getValue();
+  }
+
   private void mockTarAtPath() throws Exception {
     Path logFile =
         Paths.get(createTempFile(fakeBundleBasePath + "logs/", "application.log", "log-content"));
