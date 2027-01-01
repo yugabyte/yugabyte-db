@@ -97,7 +97,7 @@ int yb_locks_txn_locks_per_tablet = 200;
 
 int yb_walsender_poll_sleep_duration_nonempty_ms = 1;
 
-int yb_walsender_records_per_flush = 1;
+int yb_walsender_records_per_flush = 0;
 
 int yb_test_cdc_table_reader_batch_rows = 0;
 

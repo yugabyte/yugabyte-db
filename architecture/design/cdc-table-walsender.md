@@ -509,7 +509,8 @@ stateDiagram-v2
   to 20 times (`YbReadBatchWithRestarts`).
 - **Large transactions.** A commit group over the 100,000-row batch cap is read in one query, so the reader's
   memory grows with the largest transaction.
-- **Output batching.** With `yb_walsender_records_per_flush` > 1, `WalSndLoop` sends records already in hand
+- **Output batching.** A `send()` per message was 55% of the walsender's CPU, so a walsender that reads the CDC
+  table batches its output by default (`yb_walsender_records_per_flush` = 0). `WalSndLoop` sends records already in hand
   (`YBCHasCachedRecord`) before it flushes. `WalSndWriteData` holds output back for up to 64 KB or 5 ms, checked
   only when output is written, so output can wait for about 10 ms plus the decoding of one record **[inferred]**.
 - **Object locks.** A walsender whose table reader is active takes none (`YbSetObjectLockingForCurrTxn`,
@@ -1608,7 +1609,7 @@ writes nothing per row, and costs a new ChangeMetadata field and changes to shar
 | GUC `yb_test_cdc_table_reader_batch_rows` | 0 | PGC_SUSET, test | 7 | Rows per reader query; 0 is the default 100,000. |
 | `cdc_table_poller_local_get_changes` | true | tserver, runtime | 13 | In-process GetChanges in the poller's thread. Off: `GetChangesRpc`. |
 | `cdc_table_poller_skip_empty_apply` | true | tserver, runtime | 13 | Skip the output client for a response with nothing to write. |
-| GUC `yb_walsender_records_per_flush` | 1 | PGC_USERSET, 1–100000 | 14 | Records sent between flushes, for any walsender. |
+| GUC `yb_walsender_records_per_flush` | 0 | PGC_USERSET, 0–100000 | 14 | Records sent between flushes, for any walsender. 0: up to 1,000 if it reads the CDC table, else 1. |
 | `cdc_table_safe_time_persist_interval_secs` | 30 | master, runtime | 15 | How often the master leader persists the CDC safe times; a new leader starts up to this far behind. |
 
 Server counters: `cdc_table_poller_poll_failure_count` and `cdc_table_poller_apply_failure_count` (layer 1),

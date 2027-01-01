@@ -110,6 +110,7 @@
 #include "commands/yb_cmds.h"
 #include "pg_yb_utils.h"
 #include "replication/yb_virtual_wal_client.h"
+#include "replication/yb_virtual_wal_table_reader.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 
@@ -293,6 +294,13 @@ static int	yb_walsender_unflushed_bytes = 0;
 #define YB_WALSND_MAX_UNFLUSHED_BYTES (64 * 1024)
 #define YB_WALSND_MAX_HOLD_US 5000
 
+/*
+ * YB: Records between flushes of a walsender that reads the CDC table, unless
+ * yb_walsender_records_per_flush sets another number. The limits above are
+ * usually reached first.
+ */
+#define YB_WALSND_TABLE_READER_RECORDS_PER_FLUSH 1000
+
 /* YB: When the oldest unflushed output was written, and when a batch began. */
 static TimestampTz yb_walsender_hold_start = 0;
 static TimestampTz yb_walsender_batch_start = 0;
@@ -380,6 +388,7 @@ static void WalSndSegmentOpen(XLogReaderState *state, XLogSegNo nextSegNo,
 							  TimeLineID *tli_p);
 
 /* YB declarations */
+static int	YbWalSndRecordsPerFlush(void);
 static bool YbWalSndSendMoreBeforeFlush(int records_sent);
 
 /* Initialize walsender process before entering the main command loop */
@@ -2011,13 +2020,13 @@ WalSndWriteData(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid,
 	CHECK_FOR_INTERRUPTS();
 
 	/*
-	 * YB: With yb_walsender_records_per_flush above 1, WalSndLoop flushes after
+	 * YB: With more than one record per flush, WalSndLoop flushes after
 	 * a batch of records. Flushing after every message instead was a send()
 	 * per change, which took half of the time of a walsender streaming 50K
 	 * changes/s. Past a limit of buffered output, flush as usual, which also
 	 * waits for a client that does not keep up.
 	 */
-	if (IsYugaByteEnabled() && yb_walsender_records_per_flush > 1)
+	if (IsYugaByteEnabled() && YbWalSndRecordsPerFlush() > 1)
 	{
 		if (yb_walsender_unflushed_bytes == 0)
 			yb_walsender_hold_start = now;
@@ -5234,6 +5243,18 @@ YbIsWalsenderReplicationActive(void)
 }
 
 /*
+ * YB: How many records WalSndLoop sends between flushes. By default only a
+ * walsender that reads the CDC table batches its output.
+ */
+static int
+YbWalSndRecordsPerFlush(void)
+{
+	if (yb_walsender_records_per_flush > 0)
+		return yb_walsender_records_per_flush;
+	return YbTableReaderIsActive() ? YB_WALSND_TABLE_READER_RECORDS_PER_FLUSH : 1;
+}
+
+/*
  * YB: Whether WalSndLoop reads one more record before it flushes and checks
  * for replies, after records_sent in this iteration. Output is held back only
  * while the records come from a batch already in hand: reading a new batch
@@ -5242,7 +5263,7 @@ YbIsWalsenderReplicationActive(void)
 static bool
 YbWalSndSendMoreBeforeFlush(int records_sent)
 {
-	if (records_sent >= yb_walsender_records_per_flush || WalSndCaughtUp)
+	if (records_sent >= YbWalSndRecordsPerFlush() || WalSndCaughtUp)
 		return false;
 
 	/* Sending a record can process the client's CopyDone and answer it. */

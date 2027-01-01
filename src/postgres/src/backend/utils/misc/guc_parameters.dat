@@ -5840,10 +5840,10 @@
 
 { name => 'yb_walsender_records_per_flush', type => 'int', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'Number of records a walsender sends between flushes of its output and checks for replies from the client.',
-  long_desc => '1 flushes after every record. A larger value sends the records of a batch in fewer, larger writes.',
+  long_desc => '1 flushes after every record. A larger value sends the records of a batch in fewer, larger writes. 0 batches the output of a walsender that reads the CDC table, and flushes after every record otherwise.',
   variable => 'yb_walsender_records_per_flush',
-  boot_val => '1',
-  min => '1',
+  boot_val => '0',
+  min => '0',
   max => '100000',
 },
 

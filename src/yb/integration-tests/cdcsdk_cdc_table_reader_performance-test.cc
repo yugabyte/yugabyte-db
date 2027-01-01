@@ -141,12 +141,13 @@ TEST_F(CDCSDKCdcTableReaderPerformanceTest, WalsenderStreamsWithUseTableBasedCdc
   ASSERT_NO_FATALS(TestStreamsWithoutObjectLocks(conn, "-c yb_use_table_based_cdc=on"));
 }
 
-// With yb_walsender_records_per_flush above 1, the walsender sends the records of a batch before
-// it flushes, and the output is the same as with a flush after each record. Each insert is its own
-// commit group, so a batch holds many of them.
+// The walsender sends the records of a batch before it flushes, by default and with
+// yb_walsender_records_per_flush above 1. The output is the same as with a flush after each record.
+// Each insert is its own commit group, so a batch holds many of them.
 TEST_F(CDCSDKCdcTableReaderPerformanceTest, WalsenderBatchesOutput) {
   auto conn = ASSERT_RESULT(SetUpStreamedTable());
-  const std::vector<std::string> kArgs{"--option=include-xids=0", "--option=skip-empty-xacts=1"};
+  ASSERT_OK(CreateTextSlot(conn, "slot2"));
+  ASSERT_OK(CreateTextSlot(conn, "slot3"));
   constexpr int kRows = 500;
   std::string expected;
   for (int i = 1; i <= kRows; ++i) {
@@ -156,12 +157,19 @@ TEST_F(CDCSDKCdcTableReaderPerformanceTest, WalsenderBatchesOutput) {
   }
   ASSERT_OK(WaitForChanges(conn, kRows, ASSERT_RESULT(TableFilter("t1"))));
 
-  const auto out_file = GetTestPath("walsender.out");
-  auto recvlogical = ASSERT_RESULT(StartRecvlogicalWithArgs(
-      "slot1", out_file, kArgs, "" /* database */, "-c yb_walsender_records_per_flush=100"));
-  ASSERT_EQ(ASSERT_RESULT(WaitForOutput(out_file, expected)), expected);
-  ASSERT_NO_FATALS(ExpectNoMoreOutput(out_file, expected));
-  ASSERT_OK(StopRecvlogical(*recvlogical));
+  const std::pair<std::string, std::string> kSlotOptions[] = {
+      {"slot1", ""},
+      {"slot2", "-c yb_walsender_records_per_flush=1"},
+      {"slot3", "-c yb_walsender_records_per_flush=100"}};
+  for (const auto& [slot, pg_options] : kSlotOptions) {
+    SCOPED_TRACE(slot + " " + pg_options);
+    const auto out_file = GetTestPath(slot + ".out");
+    auto recvlogical = ASSERT_RESULT(StartRecvlogicalWithArgs(
+        slot, out_file, kRecvlogicalArgs, "" /* database */, pg_options));
+    ASSERT_EQ(ASSERT_RESULT(WaitForOutput(out_file, expected)), expected);
+    ASSERT_NO_FATALS(ExpectNoMoreOutput(out_file, expected));
+    ASSERT_OK(StopRecvlogical(*recvlogical));
+  }
 }
 
 }  // namespace yb::cdc
