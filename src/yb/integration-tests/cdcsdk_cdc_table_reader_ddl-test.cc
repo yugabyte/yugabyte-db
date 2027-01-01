@@ -283,9 +283,9 @@ TEST_F(CDCSDKCdcTableReaderDdlWalsenderTest, PgoutputStreamsRenamedAndDroppedCol
       kAll);
 }
 
-// An ANALYZE updates pg_class, but only statistics: the walsender does not refresh its catalog, after
-// which pgoutput would send the relation again. A DDL after it, or in one transaction with it, is
-// still followed.
+// An ANALYZE updates pg_class, but only statistics: the walsender does not refresh its catalog,
+// after which pgoutput would send the relation again. A DDL after it, or in one transaction with
+// it, is still followed.
 TEST_F(CDCSDKCdcTableReaderDdlWalsenderTest, PgoutputStreamsAcrossAnalyze) {
   ASSERT_OK(SetUpCluster());
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));

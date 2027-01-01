@@ -597,7 +597,8 @@ Status CdcTableImagesToColumns(
     int* column_count) {
   const auto* before =
       before_bytes ? VERIFY_RESULT(holder.Parse(before_bytes, before_length)) : nullptr;
-  const auto* after = after_bytes ? VERIFY_RESULT(holder.Parse(after_bytes, after_length)) : nullptr;
+  const auto* after =
+      after_bytes ? VERIFY_RESULT(holder.Parse(after_bytes, after_length)) : nullptr;
 
   struct Column {
     int32_t attnum;

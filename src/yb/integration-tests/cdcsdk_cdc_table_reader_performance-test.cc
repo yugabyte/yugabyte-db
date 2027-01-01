@@ -10,8 +10,8 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
-// Layer 14 of the CDC table: reader performance. The walsender's output batching, its skip of object
-// locks and what it keeps between commit groups and batches leave what it streams the same.
+// Layer 14 of the CDC table: reader performance. The walsender's output batching, its skip of
+// object locks and what it keeps between commit groups and batches leave what it streams the same.
 
 #include "yb/integration-tests/cdcsdk_cdc_table_system_test_base.h"
 
@@ -173,8 +173,8 @@ TEST_F(CDCSDKCdcTableReaderPerformanceTest, WalsenderBatchesOutput) {
 }
 
 // The commit groups of a batch are decoded in one transaction, and the images of a batch are parsed
-// into the protobufs of the one before. The output is the same when a group's columns and the length
-// of its values differ from the last one's, when a DDL or the size of the values ends the
+// into the protobufs of the one before. The output is the same when a group's columns and the
+// length of its values differ from the last one's, when a DDL or the size of the values ends the
 // transaction within a batch, and when the backlog takes many batches.
 TEST_F(CDCSDKCdcTableReaderPerformanceTest, WalsenderReusesTransactionAndImages) {
   auto conn = ASSERT_RESULT(SetUpStreamedTable());
