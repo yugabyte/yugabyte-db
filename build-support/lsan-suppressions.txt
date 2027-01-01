@@ -58,7 +58,3 @@ leak:call_string_check_hook
 # Odyssey's machine_free() does not call mm_loop_shutdown() (commented out in our base Odyssey), so
 # each machine leaks its epoll state. Odyssey only creates machines at startup and shutdown.
 leak:mm_epoll_create
-
-# Machinarium keeps the TLS contexts a worker thread has built, and their cache entries, until the
-# process exits: machine_free() does not release them.
-leak:mm_tls_get_context
