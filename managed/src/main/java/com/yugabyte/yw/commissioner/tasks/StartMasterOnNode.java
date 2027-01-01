@@ -103,6 +103,10 @@ public class StartMasterOnNode extends UniverseDefinitionTaskBase {
       throw new RuntimeException(msg);
     }
     addBasicPrecheckTasks();
+    // The started master gets the universe key from YBA.
+    if (checksUniverseKeyOnThisTry(universe)) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
   }
 
   @Override

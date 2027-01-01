@@ -5,9 +5,7 @@
 package task
 
 import (
-	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"time"
@@ -16,9 +14,6 @@ import (
 	ybav2client "github.com/yugabyte/platform-go-client/v2"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 )
-
-// errStopPaging from emit ends pageTasks without an error
-var errStopPaging = errors.New("stop paging")
 
 func allTaskStatuses() []string {
 	return []string{
@@ -95,16 +90,6 @@ func parseTaskTime(flag, value string) (*time.Time, error) {
 		"or YYYY-MM-DD", flag, value)
 }
 
-// maxTaskPageSize is the largest limit the v2 paged APIs accept
-const maxTaskPageSize = 500
-
-func validatePageSize(size int32) error {
-	if size < 1 || size > maxTaskPageSize {
-		return fmt.Errorf("--page-size must be from 1 to %d", maxTaskPageSize)
-	}
-	return nil
-}
-
 // toCustomerTaskData converts a v2 task to the v1 shape, so that the table
 // and JSON output do not depend on which API was used
 func toCustomerTaskData(t ybav2client.Task) ybaclient.CustomerTaskData {
@@ -137,74 +122,22 @@ func sortTasksNewestFirst(tasks []ybaclient.CustomerTaskData) {
 	})
 }
 
-// pageTasks fetches pages until the last page, or until emit returns an error.
-// It returns the number of tasks emitted. The server can drop rows from a page
-// after it reads them, so the offset moves by the limit, and an empty page does
-// not end the list.
-func pageTasks(
+// taskPages reads the pages of the paged task API, in the v1 task shape
+func taskPages(
 	spec ybav2client.TaskPagedQuerySpec,
 	fetch func(ybav2client.TaskPagedQuerySpec) (*ybav2client.TaskPagedResp, error),
-	emit func([]ybaclient.CustomerTaskData) error,
-) (int, error) {
-	count := 0
-	offset := spec.GetOffset()
-	for {
+) util.FetchPage[ybaclient.CustomerTaskData] {
+	return func(offset, limit int32) ([]ybaclient.CustomerTaskData, bool, error) {
 		spec.SetOffset(offset)
+		spec.SetLimit(limit)
 		r, err := fetch(spec)
 		if err != nil {
-			return count, err
+			return nil, false, err
 		}
 		page := make([]ybaclient.CustomerTaskData, 0, len(r.GetEntities()))
 		for _, t := range r.GetEntities() {
 			page = append(page, toCustomerTaskData(t))
 		}
-		if len(page) > 0 {
-			count += len(page)
-			if err := emit(page); err != nil {
-				return count, ignoreStopPaging(err)
-			}
-		}
-		if !r.GetHasNext() {
-			return count, nil
-		}
-		if offset > math.MaxInt32-spec.GetLimit() {
-			return count, fmt.Errorf("task list offset is over %d", math.MaxInt32)
-		}
-		offset += spec.GetLimit()
+		return page, r.GetHasNext(), nil
 	}
-}
-
-// collectTasks reads all pages, or the first limit tasks when limit is above 0
-func collectTasks(
-	spec ybav2client.TaskPagedQuerySpec,
-	fetch func(ybav2client.TaskPagedQuerySpec) (*ybav2client.TaskPagedResp, error),
-	limit int,
-) ([]ybaclient.CustomerTaskData, error) {
-	if limit > 0 && int32(limit) < spec.GetLimit() {
-		spec.SetLimit(int32(limit))
-	}
-	tasks := make([]ybaclient.CustomerTaskData, 0)
-	// A task created while the pages are read moves the rows down, so a row can repeat.
-	seen := map[string]bool{}
-	_, err := pageTasks(spec, fetch, func(page []ybaclient.CustomerTaskData) error {
-		for _, t := range page {
-			if !seen[t.GetId()] {
-				seen[t.GetId()] = true
-				tasks = append(tasks, t)
-			}
-		}
-		if limit > 0 && len(tasks) >= limit {
-			tasks = tasks[:limit]
-			return errStopPaging
-		}
-		return nil
-	})
-	return tasks, err
-}
-
-func ignoreStopPaging(err error) error {
-	if errors.Is(err, errStopPaging) {
-		return nil
-	}
-	return err
 }

@@ -16,11 +16,16 @@
 #include <limits>
 
 namespace yb {
-// Bounds for transaction priority. We distinguish two classes of transactions:
-//  1. High-priority, currently used for transactions/statements with explicit locking clauses
-//    (e.g. SELECT .. FOR UPDATE).
-//  2. Regular used for all other transactions.
-// We reserve the top uint32 range of txn priorities (uint64) for high priority transactions.
+// Bounds for transaction priority. The top uint32 range of txn priorities (uint64) is the high
+// priority range, and the rest is the regular range.
+//
+// YSQL uses only kHighPriTxnUpperBound (all transactions) and kRegularTxnLowerBound (auto-analyze),
+// see PgTxnManager::GetTxnPriorityRequirement. Single-shard YSQL writes resolve conflicts with
+// priority kHighPriTxnLowerBound - 1.
+//
+// Priorities matter only under the Fail-on-Conflict concurrency control policy. For YSQL, yb-master
+// always uses it. yb-tservers use Wait-on-Conflict by default, and Fail-on-Conflict only for
+// NOWAIT.
 
 constexpr uint64_t kHighPriTxnUpperBound = std::numeric_limits<uint64_t>::max();
 constexpr uint64_t kHighPriTxnLowerBound = kHighPriTxnUpperBound -
@@ -29,4 +34,4 @@ constexpr uint64_t kHighPriTxnLowerBound = kHighPriTxnUpperBound -
 constexpr uint64_t kRegularTxnLowerBound = 0;
 constexpr uint64_t kRegularTxnUpperBound = kHighPriTxnLowerBound - 1;
 
-} // namespace
+} // namespace yb

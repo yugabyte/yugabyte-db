@@ -13,12 +13,11 @@ import {
 } from '../../../../actions/xClusterReplication';
 import { YBErrorIndicator, YBLoading } from '../../../common/indicators';
 import {
-  checkIsAutomaticDdlReplicationSupported,
   formatUuidForXCluster,
   getCategorizedNeedBootstrapPerTableResponse,
+  getIsAutomaticDdlModeForNewDrConfig,
   getIsMatviewReplicationSupported
 } from '../../ReplicationUtils';
-import { getPrimaryCluster } from '../../../../utils/universeUtilsTyped';
 
 import { assertUnreachableCase, handleServerError } from '../../../../utils/errorHandlingUtils';
 import {
@@ -130,26 +129,11 @@ export const CreateConfigModal = ({ modalProps, sourceUniverseUuid }: CreateConf
     runtimeConfigEntries.find(
       (config: any) => config.key === RuntimeConfigKey.XCLUSTER_DB_SCOPED_CREATION_FEATURE_FLAG
     )?.value ?? false;
-  const isAutomaticDdlCreationEnabled =
-    runtimeConfigEntries.find(
-      (config: any) =>
-        config.key === RuntimeConfigKey.XCLUSTER_DB_SCOPED_AUTOMATIC_DDL_CREATION_FEATURE_FLAG
-    )?.value ?? false;
-  // Mirrors the backend's create-time decision in DrConfigHelper#createDrConfig: automatic DDL mode
-  // requires db scoped replication, the runtime flag, and a high enough YBDB version on both sides.
-  const isAutomaticDdlMode =
-    isDbScopedEnabled &&
-    isAutomaticDdlCreationEnabled &&
-    !!sourceUniverseQuery.data &&
-    !!targetUniverseQuery.data &&
-    checkIsAutomaticDdlReplicationSupported(
-      getPrimaryCluster(sourceUniverseQuery.data.universeDetails.clusters)?.userIntent
-        .ybSoftwareVersion ?? ''
-    ) &&
-    checkIsAutomaticDdlReplicationSupported(
-      getPrimaryCluster(targetUniverseQuery.data.universeDetails.clusters)?.userIntent
-        .ybSoftwareVersion ?? ''
-    );
+  const isAutomaticDdlMode = getIsAutomaticDdlModeForNewDrConfig(
+    runtimeConfigEntries,
+    sourceUniverseQuery.data,
+    targetUniverseQuery.data
+  );
   const isMatviewReplicationSupported = getIsMatviewReplicationSupported(
     isAutomaticDdlMode,
     sourceUniverseQuery.data,
@@ -506,6 +490,9 @@ export const CreateConfigModal = ({ modalProps, sourceUniverseUuid }: CreateConf
   const selectedTableUuids = formMethods.watch('tableUuids');
   const selectedNamespaceUuids = formMethods.watch('namespaceUuids');
   const targetUniverseUuid = formMethods.watch('targetUniverse.value.universeUUID');
+  // The DR replica picked in the first step, before the user moves on from that step. It decides
+  // whether the first step shows the automatic DDL mode prerequisites.
+  const selectedTargetUniverse: Universe | undefined = formMethods.watch('targetUniverse.value');
   const isFormDisabled = formMethods.formState.isSubmitting;
 
   return (
@@ -539,6 +526,11 @@ export const CreateConfigModal = ({ modalProps, sourceUniverseUuid }: CreateConf
           currentFormStep={currentFormStep}
           isFormDisabled={isFormDisabled}
           sourceUniverse={sourceUniverse}
+          isAutomaticDdlModeForSelectedTarget={getIsAutomaticDdlModeForNewDrConfig(
+            runtimeConfigEntries,
+            sourceUniverse,
+            selectedTargetUniverse
+          )}
           skipPitrSnapshotSchedules={skipPitrSnapshotSchedules}
           tableSelectProps={{
             configAction: XClusterConfigAction.CREATE,

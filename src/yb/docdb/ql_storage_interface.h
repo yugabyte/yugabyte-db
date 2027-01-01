@@ -19,6 +19,7 @@
 
 #include "yb/common/common.pb.h"
 #include "yb/common/common_fwd.h"
+#include "yb/common/doc_hybrid_time.h"
 #include "yb/common/entity_ids_types.h"
 #include "yb/common/read_hybrid_time.h"
 
@@ -121,13 +122,21 @@ class YQLStorageIf {
       std::reference_wrapper<const ScopedRWOperation> pending_op,
       SkipSeek skip_seek = SkipSeek::kFalse) const = 0;
 
-  // Returns up to num_blocks_for_sample number of sample blocks boundaries.
-  // Each boundary is an encoded doc key or its prefix.
-  // Lower bound is inclusive, upper bound is exclusive.
+  // Picks this tablet's share of ANALYZE's uniform sample of sample blocks: key ranges that the
+  // second stage reads rows from. `state` carries over from tablet to tablet. Each non-empty
+  // returned slot replaces that slot of the table's reservoir. Bounds are encoded doc keys or
+  // their prefixes: lower inclusive, upper exclusive.
   virtual Result<SampleBlocksReservoir> GetSampleBlocks(
       std::reference_wrapper<const DocReadContext> doc_read_context,
       DocDbBlocksSamplingMethod blocks_sampling_method,
       size_t num_blocks_for_sample, BlocksSamplingState* state) const = 0;
+
+  // Returns the time of the table tombstone of a colocated table, as the row reads take it, see
+  // docdb::GetTableTombstoneTime. Invalid when there is none.
+  virtual Result<DocHybridTime> GetTableTombstoneTime(
+      std::reference_wrapper<const DocReadContext> doc_read_context,
+      const TransactionOperationContext& txn_op_context,
+      const ReadOperationData& read_operation_data) const = 0;
 
   virtual std::string ToString() const = 0;
 };

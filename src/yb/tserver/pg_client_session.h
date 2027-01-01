@@ -56,7 +56,7 @@ class PgSessionGuard;
 
 #define PG_CLIENT_SESSION_METHODS \
     (AlterDatabase) \
-    (AlterPublicationAddTables) \
+    (AlterPublicationModifyTables) \
     (AlterTable) \
     (StartTableBackfill) \
     (CreateDatabase) \
@@ -187,6 +187,10 @@ class PgClientSession final {
   size_t SaveData(const RefCntBuffer& buffer, WriteBuffer&& sidecars);
 
   std::pair<uint64_t, std::byte*> ObtainBigSharedMemorySegment(size_t size);
+
+  // Fails with an error that terminates the pg backend once the session level transaction got
+  // aborted in the background.
+  Status CheckSessionTxnNotAborted() const;
 
   void StartShutdown(bool pg_service_shutting_down);
   bool ReadyToShutdown() const;

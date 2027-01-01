@@ -120,7 +120,9 @@ Result<YBTransactionPtr> QLEnv::NewTransaction(const YBTransactionPtr& transacti
 
 YBSessionPtr QLEnv::NewSession(CoarseTimePoint deadline) {
   auto session = std::make_shared<YBSession>(client_, deadline, clock_);
-  session->set_allow_local_calls_in_curr_thread(FLAGS_ycql_allow_local_calls_in_curr_thread);
+  session->set_local_call_thread_mode(
+      FLAGS_ycql_allow_local_calls_in_curr_thread
+          ? rpc::LocalCallThreadMode::kCurrentThread : rpc::LocalCallThreadMode::kThreadPool);
   return session;
 }
 

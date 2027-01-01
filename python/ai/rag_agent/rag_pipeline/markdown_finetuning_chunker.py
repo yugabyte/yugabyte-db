@@ -8,6 +8,7 @@ from rag_pipeline.md_parser import (
     stream_markdown,
 )
 from rag_pipeline.partition_chunk_pipeline import (
+    is_content_aware_chunking_enabled,
     max_file_size_bytes,
     read_whole_file,
 )
@@ -38,7 +39,9 @@ def chunk_markdown_whole_file(
     )
     text_length = len(full_text)
 
-    doc, chunks = stream_markdown(full_text, source_file=file_location)
+    split_headingless = is_content_aware_chunking_enabled()
+    doc, chunks = stream_markdown(full_text, source_file=file_location,
+                                  split_headingless=split_headingless)
     # stream_markdown holds the body it needs; dropping this reference frees
     # the other copy of the file while the chunks are still being produced.
     del full_text
@@ -48,7 +51,8 @@ def chunk_markdown_whole_file(
     # missing for exactly the documents that failed part way through.
     logging.info(
         f"Markdown fine-tuning chunker: file={file_location}, "
-        f"length={text_length} chars, title={doc.title!r}, starting"
+        f"length={text_length} chars, title={doc.title!r}, "
+        f"split_headingless={split_headingless}, starting"
     )
 
     chunk_count = 0

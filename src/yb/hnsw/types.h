@@ -13,6 +13,9 @@
 
 #pragma once
 
+#include <optional>
+#include <vector>
+
 #include "yb/hnsw/hnsw_fwd.h"
 
 #include "yb/util/logging.h"
@@ -67,6 +70,23 @@ struct LayerInfo {
 
 class YbHnswIndexAdapter;
 
+// Vectors quantized with RaBitQ, see RaBitQ. The codes are kept code_amount_per_block per block,
+// consecutive from code_block. The coordinates are kept for reranking and compactions in coordinate
+// blocks, see Header::coordinates_block.
+struct RaBitQHeader {
+  // vector_index::DistanceKind the codes were built for.
+  uint64_t distance_kind = 0;
+  uint64_t seed = 0;
+  // dimensions coordinates of the centroid, see RaBitQCentroid.
+  std::vector<float> centroid;
+  size_t code_block = 0;
+  size_t code_amount_per_block = 0;
+
+  std::string ToString() const {
+    return YB_STRUCT_TO_STRING(distance_kind, seed, code_block, code_amount_per_block);
+  }
+};
+
 struct Header {
   size_t dimensions = 0;
   size_t vector_data_size = 0;
@@ -103,13 +123,21 @@ struct Header {
   size_t deletion_filter_block = 0;
   size_t deletion_filter_size = 0;
 
+  // Unless coordinates_amount_per_block is 0, the vector data holds no coordinates: they are kept
+  // coordinates_amount_per_block vectors per block, consecutive from coordinates_block. Always so
+  // for quantized vectors.
+  size_t coordinates_block = 0;
+  size_t coordinates_amount_per_block = 0;
+
+  std::optional<RaBitQHeader> rabitq;
+
   std::string ToString() const {
     return YB_STRUCT_TO_STRING(
         dimensions, vector_data_size, entry, max_level, config, max_block_size,
         max_vectors_per_non_base_block, vector_data_block, vector_data_amount_per_block, layers,
         tenant_directory_block, num_tenant_directory_blocks, tenant_directory_boundaries,
         num_deletions, deletion_bits, deletion_block, deletion_filter_bits, deletion_filter_block,
-        deletion_filter_size);
+        deletion_filter_size, coordinates_block, coordinates_amount_per_block, rabitq);
   }
 };
 

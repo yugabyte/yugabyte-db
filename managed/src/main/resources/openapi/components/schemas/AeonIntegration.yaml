@@ -1,0 +1,12 @@
+title: AeonIntegration
+description: |
+  AeonIntegration
+
+  A connection to a YugabyteDB Anywhere integration in YugabyteDB Aeon. Part of AeonIntegrationResp
+  and AeonIntegrationListResp.
+type: object
+properties:
+  spec:
+    $ref: "./AeonIntegrationSpec.yaml"
+  info:
+    $ref: "./AeonIntegrationInfo.yaml"

@@ -143,6 +143,7 @@ Status StreamMetadata::GetStreamInfoFromMaster(
   bool paused_for_upgrade = false;
   bool unusable_with_transactional_ddl = false;
   std::optional<HybridTime> implicit_conversion_barrier_ht;
+  bool cdcsdk_ysql_publications_bound_stream = false;
 
   RETURN_NOT_OK(client->GetCDCStream(
       stream_id, &namespace_id, &object_ids, &options, &transactional, &consistent_snapshot_time,
@@ -151,7 +152,8 @@ Status StreamMetadata::GetStreamInfoFromMaster(
       &replication_slot_ordering_mode, &detect_publication_changes_implicitly,
       &replication_slot_plugin_name, &is_notification_slot,
       &xcluster_use_target_applied_filter, &paused_for_upgrade,
-      &unusable_with_transactional_ddl, &implicit_conversion_barrier_ht));
+      &unusable_with_transactional_ddl, &implicit_conversion_barrier_ht,
+      &cdcsdk_ysql_publications_bound_stream));
 
   AddDefaultOptionsIfMissing(&options);
 
@@ -223,6 +225,7 @@ Status StreamMetadata::GetStreamInfoFromMaster(
   paused_for_upgrade_ = paused_for_upgrade;
   unusable_with_transactional_ddl_ = unusable_with_transactional_ddl;
   implicit_conversion_barrier_ht_ = implicit_conversion_barrier_ht;
+  cdcsdk_ysql_publications_bound_stream_ = cdcsdk_ysql_publications_bound_stream;
   // xcluster_use_target_applied_filter is immutable per stream.
   const bool use_target_applied_filter = xcluster_use_target_applied_filter.value_or(false);
   if (is_refresh) {

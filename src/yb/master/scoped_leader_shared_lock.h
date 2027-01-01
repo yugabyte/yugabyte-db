@@ -38,6 +38,7 @@
 
 #include "yb/common/opid.h"
 
+#include "yb/master/catalog_manager.h"
 #include "yb/master/leader_epoch.h"
 #include "yb/master/master_fwd.h"
 
@@ -77,30 +78,46 @@ namespace master {
 //   rpc.RespondSuccess();
 // }
 //
-class ScopedLeaderSharedLock {
+class SCOPED_CAPABILITY ScopedLeaderSharedLock {
  public:
-  // Creates a new shared lock, acquiring the catalog manager's leader_mutex_
-  // for reading in the process. The lock is released when this object is
+  // Checks whether this master can act as the leader and tries to acquire the catalog manager's
+  // leader_mutex_ for reading.  The acquisition never waits.  Other readers do not conflict; if
+  // the mutex is held for writing, which a catalog load does for its whole duration, the attempt
+  // fails at once and the lock does not pass.
+  //
+  // The lock "passes" only if all of the following hold: the catalog manager is running, the
+  // master is not in shell mode, it is the ready Raft leader, leader_mutex_ was acquired, the
+  // catalog was loaded in the current leader term, and no sys catalog restore is in progress.
+  //
+  // The constructor always returns; the caller must test the result, e.g., with
+  // CheckIsInitializedAndIsLeaderOrRespond or IsInitializedAndIsLeader(), before relying on the
+  // lock.  A lock that did not pass may still hold leader_mutex_, because the last two checks run
+  // after it is acquired.  If acquired, the mutex is released by Unlock() or when this object is
   // destroyed.
+  //
+  // The ACQUIRE_SHARED annotation is unconditional because the analysis cannot express a
+  // constructor that may fail to acquire; it tracks only that this object is in scope.
   //
   // 'catalog' must outlive this object.
   ScopedLeaderSharedLock(
       CatalogManager* catalog,
       const char* file_name,
       int line_number,
-      const char* function_name) :
+      const char* function_name) ACQUIRE_SHARED(catalog->leader_mutex_) :
       ScopedLeaderSharedLock(catalog, OpId::kUnknownTerm, file_name, line_number, function_name) {}
 
+  // Same as the constructor above, and the lock passes only if the current leader term is
+  // expected_term.
   ScopedLeaderSharedLock(
       CatalogManager* catalog,
       int64_t expected_term,
       const char* file_name,
       int line_number,
-      const char* function_name);
+      const char* function_name) ACQUIRE_SHARED(catalog->leader_mutex_);
 
-  ~ScopedLeaderSharedLock();
+  ~ScopedLeaderSharedLock() RELEASE();
 
-  void Unlock();
+  void Unlock() RELEASE();
 
   // General status of the catalog manager. If not OK (e.g. the catalog
   // manager is still being initialized), all operations are illegal and

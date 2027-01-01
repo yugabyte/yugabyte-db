@@ -21,6 +21,8 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
@@ -45,7 +47,7 @@ public class WireConn implements AutoCloseable {
 
   private static final int DEFAULT_SOCKET_TIMEOUT_MS = 30000;
   private static final String USER = "yugabyte";
-  private static final String DATABASE = "yugabyte";
+  private static final String DEFAULT_DATABASE = "yugabyte";
 
   private final Socket socket;
   private final DataOutputStream out;
@@ -64,13 +66,19 @@ public class WireConn implements AutoCloseable {
   }
 
   public Pipeline createPipeline() {
+    return createPipeline(StandardCharsets.UTF_8);
+  }
+
+  // charset is the client_encoding the session is on: it encodes query() text and decodes the
+  // DataRow and ParameterStatus values the pipeline reads.
+  public Pipeline createPipeline(Charset charset) {
     if (tailUnread) {
       throw new IllegalStateException(
           "The previous pipeline left responses unread (allowUnreadTail() or"
           + " sendWithoutReading()); they are still queued on this connection and would be"
           + " misread as the new pipeline's");
     }
-    return new Pipeline(this);
+    return new Pipeline(this, charset);
   }
 
   public void sendRaw(byte[] bytes) throws IOException {
@@ -117,7 +125,7 @@ public class WireConn implements AutoCloseable {
   }
 
   public void sendStartup() throws IOException {
-    sendRaw(PgWireProtocol.buildStartupMessage(USER, DATABASE, Collections.emptyMap()));
+    sendRaw(PgWireProtocol.buildStartupMessage(USER, DEFAULT_DATABASE, Collections.emptyMap()));
   }
 
   public void sendSslRequest() throws IOException {
@@ -229,6 +237,8 @@ public class WireConn implements AutoCloseable {
     private ConnectionEndpoint endpoint = ConnectionEndpoint.YSQL_CONN_MGR;
     private int protocolVersion = PgWireProtocol.protocolVersion(3, 0);
     private boolean gssEncRequestFirst = false;
+    private boolean declinedSslRequestFirst = false;
+    private String database = DEFAULT_DATABASE;
     private boolean ssl;
 
     Builder(MiniYBCluster cluster) {
@@ -247,9 +257,21 @@ public class WireConn implements AutoCloseable {
       return this;
     }
 
+    // Sends an SSLRequest first and expects the server to decline it, as it does with TLS
+    // disabled. The connection stays in plaintext.
+    public Builder declinedSslRequestFirst() {
+      this.declinedSslRequestFirst = true;
+      return this;
+    }
+
     // Bypasses the connection manager when set to POSTGRES.
     public Builder endpoint(ConnectionEndpoint endpoint) {
       this.endpoint = endpoint;
+      return this;
+    }
+
+    public Builder database(String database) {
+      this.database = database;
       return this;
     }
 
@@ -283,11 +305,32 @@ public class WireConn implements AutoCloseable {
     }
 
     public ErrorResponse connectExpectingError() throws Exception {
+      return connectExpectingError(false /* afterAuth */);
+    }
+
+    // For errors raised after authentication: requires an AuthenticationOk before the error.
+    public ErrorResponse connectExpectingErrorAfterAuth() throws Exception {
+      return connectExpectingError(true /* afterAuth */);
+    }
+
+    private ErrorResponse connectExpectingError(boolean afterAuth) throws Exception {
       WireConn conn = openAndSendStartup();
       try {
         PgMessage msg = conn.readMessage();
+        if (afterAuth) {
+          if (msg.type != PgWireProtocol.BE_AUTHENTICATION
+              || ByteBuffer.wrap(msg.body).getInt() != 0) {
+            fail("Expected AuthenticationOk, got " + msg);
+          }
+          msg = conn.readMessage();
+        }
         if (msg.type != PgWireProtocol.BE_ERROR_RESPONSE) {
           fail("Expected startup to be rejected with an ErrorResponse, got " + msg);
+        }
+        // Odyssey returns the control backend to its pool before closing the client, so
+        // waiting for the close keeps the next connection from spawning another backend.
+        if (!conn.awaitClose(socketTimeoutMs)) {
+          fail("Server did not close the connection after rejecting startup");
         }
         return ErrorResponse.parse(msg.body);
       } finally {
@@ -337,12 +380,15 @@ public class WireConn implements AutoCloseable {
         if (gssEncRequestFirst) {
           sendRequestCode(conn.socket, PgWireProtocol.GSS_ENC_REQUEST_CODE, 'N');
         }
+        if (declinedSslRequestFirst) {
+          sendRequestCode(conn.socket, PgWireProtocol.SSL_REQUEST_CODE, 'N');
+        }
         if (ssl) {
           conn = conn.startTls();
         }
-        LOG.info("Sending startup as {}/{}", USER, DATABASE);
+        LOG.info("Sending startup as {}/{}", USER, database);
         conn.sendRaw(PgWireProtocol.buildStartupMessage(
-            protocolVersion, USER, DATABASE, startupParams));
+            protocolVersion, USER, database, startupParams));
         return conn;
       } catch (Exception e) {
         conn.closeAbruptly();

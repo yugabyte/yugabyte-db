@@ -9,6 +9,7 @@ test: yb.port.identity
 test: yb.port.alter_generic
 test: alter_operator
 test: dbsize
+test: functional_deps
 test: yb.port.indirect_toast
 test: yb.port.conversion
 test: yb.port.truncate

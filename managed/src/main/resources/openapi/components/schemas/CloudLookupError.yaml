@@ -1,0 +1,17 @@
+title: CloudLookupError
+description: |
+  CloudLookupError
+
+  Why one list of a cloud network could not be read. Part of CloudSubnetList, CloudSecurityGroupList and CloudFirewallTagList.
+type: object
+properties:
+  code:
+    description: 'permission_denied: the YBA host identity may not read this resource type. not_found: the cloud reports the resource type or its scope missing.'
+    $ref: "./CloudLookupErrorCode.yaml"
+    readOnly: true
+  message:
+    description: The error message of the cloud API
+    type: string
+    readOnly: true
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

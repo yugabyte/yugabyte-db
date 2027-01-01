@@ -279,7 +279,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) /*+ HashJoin(t_small t_large) */ SELECT
          Storage Table Read Ops: 6
          Storage Table Rows Scanned: 5000
    ->  Hash (actual rows=5000.00 loops=1)
-         Buckets: 8192 (originally 1024)  Original Batches: 1
+         Buckets: 8192 (originally 8192)  Original Batches: 1
          ->  Seq Scan on t_large (actual rows=5000.00 loops=1)
                Storage Table Read Requests: 2
                Storage Table Read Ops: 6
@@ -301,7 +301,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) /*+ HashJoin(t_small t_large) */ SELECT
          Storage Table Read Ops: 6
          Storage Table Rows Scanned: 5000
    ->  Hash (actual rows=5000.00 loops=1)
-         Buckets: 8192 (originally 1024)  Original Batches: 1
+         Buckets: 8192 (originally 8192)  Original Batches: 1
          ->  Seq Scan on t_small (actual rows=5000.00 loops=1)
                Storage Table Read Requests: 2
                Storage Table Read Ops: 6
@@ -326,7 +326,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) /*+ HashJoin(t_small t_large) */ SELECT
          Storage Table Read Ops: 3
          Storage Table Rows Scanned: 5000
    ->  Hash (actual rows=5000.00 loops=1)
-         Buckets: 8192 (originally 1024)  Original Batches: 1
+         Buckets: 8192 (originally 8192)  Original Batches: 1
          ->  Seq Scan on t_large (actual rows=5000.00 loops=1)
                Storage Table Read Requests: 4
                Storage Table Read Ops: 12
@@ -348,7 +348,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) /*+ HashJoin(t_small t_large) */ SELECT
          Storage Table Read Ops: 12
          Storage Table Rows Scanned: 5000
    ->  Hash (actual rows=5000.00 loops=1)
-         Buckets: 8192 (originally 1024)  Original Batches: 1
+         Buckets: 8192 (originally 8192)  Original Batches: 1
          ->  Seq Scan on t_small (actual rows=5000.00 loops=1)
                Storage Table Read Requests: 1
                Storage Table Read Ops: 3
@@ -371,7 +371,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) /*+ HashJoin(t_small t_large) */ SELECT
          Storage Table Read Ops: 6
          Storage Table Rows Scanned: 5000
    ->  Hash (actual rows=5000.00 loops=1)
-         Buckets: 8192 (originally 1024)  Original Batches: 1
+         Buckets: 8192 (originally 8192)  Original Batches: 1
          ->  Seq Scan on t_large (actual rows=5000.00 loops=1)
                Storage Table Read Requests: 34
                Storage Table Read Ops: 101
@@ -393,7 +393,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) /*+ HashJoin(t_small t_large) */ SELECT
          Storage Table Read Ops: 101
          Storage Table Rows Scanned: 5000
    ->  Hash (actual rows=5000.00 loops=1)
-         Buckets: 8192 (originally 1024)  Original Batches: 1
+         Buckets: 8192 (originally 8192)  Original Batches: 1
          ->  Seq Scan on t_small (actual rows=5000.00 loops=1)
                Storage Table Read Requests: 2
                Storage Table Read Ops: 6

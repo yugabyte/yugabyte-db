@@ -74,6 +74,9 @@ public class DeviceInfo {
     if (storageType != null) {
       sb.append(", storageType=").append(storageType);
     }
+    if (cloudVolumeEncryption != null) {
+      sb.append(", cloudVolumeEncryption=").append(cloudVolumeEncryption);
+    }
     return sb.toString();
   }
 
@@ -93,6 +96,8 @@ public class DeviceInfo {
     result.diskIops = diskIops;
     result.storageClass = storageClass;
     result.throughput = throughput;
+    result.cloudVolumeEncryption =
+        cloudVolumeEncryption == null ? null : cloudVolumeEncryption.clone();
     return result;
   }
 
@@ -118,6 +123,9 @@ public class DeviceInfo {
     if (other.throughput != null) {
       this.throughput = other.throughput;
     }
+    if (other.cloudVolumeEncryption != null) {
+      this.cloudVolumeEncryption = other.cloudVolumeEncryption.clone();
+    }
   }
 
   public void unsetFields(DeviceInfo other) {
@@ -142,6 +150,9 @@ public class DeviceInfo {
     if (other.throughput != null) {
       this.throughput = null;
     }
+    if (other.cloudVolumeEncryption != null) {
+      this.cloudVolumeEncryption = null;
+    }
   }
 
   public boolean allNull() {
@@ -151,7 +162,8 @@ public class DeviceInfo {
         && this.volumeSize == null
         && this.diskIops == null
         && StringUtils.isBlank(this.storageClass)
-        && this.throughput == null;
+        && this.throughput == null
+        && this.cloudVolumeEncryption == null;
   }
 
   @Override
@@ -166,12 +178,28 @@ public class DeviceInfo {
         && Objects.equals(mountPoints, that.mountPoints)
         && StringUtils.equals(
             StringUtils.trimToEmpty(storageClass), StringUtils.trimToEmpty(that.storageClass))
-        && storageType == that.storageType;
+        && storageType == that.storageType
+        && Objects.equals(enabledVolumeEncryption(), that.enabledVolumeEncryption());
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(volumeSize, numVolumes, diskIops, throughput, mountPoints, storageType);
+    return Objects.hash(
+        volumeSize,
+        numVolumes,
+        diskIops,
+        throughput,
+        mountPoints,
+        storageType,
+        enabledVolumeEncryption());
+  }
+
+  // Disabled encryption provisions the same volumes as no encryption settings at all, so the two
+  // must compare equal: otherwise an edit that sends an explicit "off" looks like a device change.
+  private CloudVolumeEncryption enabledVolumeEncryption() {
+    return cloudVolumeEncryption != null && cloudVolumeEncryption.enableVolumeEncryption
+        ? cloudVolumeEncryption
+        : null;
   }
 
   private void checkVolumeBaseInfo() {

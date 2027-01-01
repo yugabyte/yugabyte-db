@@ -26,7 +26,7 @@ Remote queries run as a dedicated non-superuser role (`yb_global_views_user`) th
 
 ## Enable cluster-wide database views
 
-Cluster-wide database views are behind the [`yb_enable_global_views`](../../../reference/configuration/yb-tserver/#yb-enable-global-views) configuration parameter, which defaults to `false`. The `gv$` views always exist in `pg_catalog`; querying one while the parameter is off fails:
+Cluster-wide database views are behind the [yb_enable_global_views](../../../reference/configuration/yb-tserver/#yb-enable-global-views) configuration parameter, which defaults to `false`. The `gv$` views always exist in `pg_catalog`; querying one while the parameter is off fails:
 
 ```output
 ERROR:  federatedYB queries are not supported
@@ -157,7 +157,7 @@ A cluster-wide database view whose source view comes from an extension disappear
 
 | Flag | Details |
 | :--- | :------ |
-| [`remote_pg_query_execution_rpc_timeout_ms`](../../../reference/configuration/yb-tserver/#remote-pg-query-execution-rpc-timeout-ms) | Per-node timeout, in milliseconds, for the RPC that carries a cluster-wide database view's remote query. Runtime-modifiable. A node that exceeds it is skipped with a WARNING and the query returns rows from the remaining nodes.<br>Default: `15000` |
+| [remote_pg_query_execution_rpc_timeout_ms](../../../reference/configuration/yb-tserver/#remote-pg-query-execution-rpc-timeout-ms) | Per-node timeout, in milliseconds, for the RPC that carries a cluster-wide database view's remote query. Runtime-modifiable. A node that exceeds it is skipped with a WARNING and the query returns rows from the remaining nodes.<br>Default: `15000` |
 
 ## Limitations
 

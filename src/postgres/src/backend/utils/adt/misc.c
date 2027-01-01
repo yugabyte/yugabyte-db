@@ -67,9 +67,9 @@ static bool pg_input_is_valid_common(FunctionCallInfo fcinfo,
 									 text *txt, text *typname,
 									 ErrorSaveContext *escontext);
 
-
 /* YB includes */
 #include "pg_yb_utils.h"
+
 
 /*
  * Common subroutine for num_nulls() and num_nonnulls().

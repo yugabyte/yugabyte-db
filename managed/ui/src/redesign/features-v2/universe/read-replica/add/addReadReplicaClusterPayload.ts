@@ -321,18 +321,25 @@ export function buildReadReplicaClusterSizingAndPlacement(
     region_list: regionList
   } as PlacementCloud;
 
-  const isGeoPartitioned = getExistingGeoPartitions(universeData).length > 0;
+  // When an RR already exists, follow its own shape; the universe-wide check is always true
+  // because every new-UI universe stores a default partition.
+  const isGeoPartitioned = existingAsync
+    ? !!existingAsync.partitions_spec?.length
+    : getExistingGeoPartitions(universeData).length > 0;
 
   if (isGeoPartitioned) {
     const placementReplicaTotal = Math.max(1, sumPlacementAzReplicationFactors(regionList));
     const partitionPlacement: ClusterPlacementSpec = { cloud_list: [cloudEntry] };
+    // The server matches partitions by uuid and rejects an edit that omits the stored default one.
+    const existingDefault = existingAsync?.partitions_spec?.find((p) => p.default_partition);
     const partitions_spec: ClusterPartitionSpec[] = [
       {
-        name: '',
+        ...(existingDefault?.uuid ? { uuid: existingDefault.uuid } : {}),
+        name: existingDefault?.name ?? '',
         default_partition: true,
         replication_factor: placementReplicaTotal,
         placement: partitionPlacement,
-        tablespace_name: ''
+        tablespace_name: existingDefault?.tablespace_name ?? ''
       }
     ];
     return { num_nodes, node_spec, provider_spec, partitions_spec };

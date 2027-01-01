@@ -8,18 +8,25 @@ import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.payload.NodeAgentRpcPayload;
 import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeCloudDetector;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.NodeAgent;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CloudInfoInterface;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationDirections;
 import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 
 /**
  * Configures (or tears down) cross-cloud federated IAM on a DB node via node-agent. Mirrors {@link
@@ -89,23 +96,48 @@ public class ManageCloudFederation extends NodeTaskBase {
       return;
     }
 
-    // For aws/gcp the provider already names the cloud every node runs on. For on-prem it does
+    // A cloud provider already names the cloud every node runs on. For on-prem it does
     // not, so the node's own metadata service is what decides.
     CloudType sourceCloud =
         providerCloud == CloudType.onprem
             ? detectAndPersistPhysicalCloud(universe, node)
             : providerCloud;
-    CrossCloudFederationTarget target = resolveTarget(sourceCloud);
+    Provider provider = Util.getProviderForNode(node, cluster);
+    CrossCloudFederationTarget target =
+        selectTarget(
+            taskParams().nodeName,
+            sourceCloud,
+            providerCloud != CloudType.onprem,
+            taskParams().targets);
     if (target == null) {
       // Nothing for this node to do: every cloud its provider configures is one it reaches
       // natively, or it is not a cloud VM at all. Skipping keeps a provider that carries a single
-      // target usable by a universe whose nodes span both clouds.
+      // target usable by a universe whose nodes span several clouds.
       log.info(
-          "Skipping cloud federation on {}: it runs on {} and its provider configures only {}",
+          "Skipping cloud federation on {}: it runs on {} and none of what its provider"
+              + " configures ({}) needs federation from there",
           taskParams().nodeName,
           sourceCloud,
-          configuredTargetClouds());
+          configuredTargetClouds(taskParams().targets));
       return;
+    }
+    failIfOciNodeHasNoIdentityDomain(
+        taskParams().nodeName,
+        provider.getName(),
+        sourceCloud,
+        target,
+        CloudInfoInterface.getOciIdentityDomainUrl(provider));
+    failIfAwsNodeHasGcpTargetForOciNodes(
+        taskParams().nodeName,
+        sourceCloud,
+        target,
+        CloudInfoInterface.isGcpTargetForOciNodes(provider));
+    if (sourceCloud == CloudType.oci && !nodeAgent.isOnYbaVersion()) {
+      // An older node-agent ignores the OCI source and reports success on credentials that fail.
+      throw new IllegalStateException(
+          String.format(
+              "Node agent %s is at version %s, not %s. Upgrade it before federating a node on OCI.",
+              nodeAgent.getIp(), nodeAgent.getVersion(), Util.getYbaVersion()));
     }
 
     log.info(
@@ -113,65 +145,154 @@ public class ManageCloudFederation extends NodeTaskBase {
         taskParams().nodeName,
         sourceCloud,
         target.targetCloud);
-    nodeAgentClient.runConfigureCloudFederation(
-        nodeAgent,
-        nodeAgentRpcPayload.setupConfigureCloudFederationBits(
-            universe, node, taskParams(), sourceCloud, target, nodeAgent),
-        NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
+    try {
+      nodeAgentClient.runConfigureCloudFederation(
+          nodeAgent,
+          nodeAgentRpcPayload.setupConfigureCloudFederationBits(
+              universe, node, taskParams(), sourceCloud, target, nodeAgent),
+          NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
+    } catch (RuntimeException e) {
+      // Never swallow an abort, even a wrapped one.
+      if (ExceptionUtils.indexOfType(e, CancellationException.class) >= 0
+          || ExceptionUtils.indexOfType(e, InterruptedException.class) >= 0) {
+        throw e;
+      }
+      throw new RuntimeException(
+          String.format(
+              "Cloud federation failed on node %s (a %s node reaching %s): %s",
+              taskParams().nodeName, sourceCloud, target.targetCloud, e.getMessage()),
+          e);
+    }
   }
 
   /**
-   * The one target this node needs, or null when it needs none.
+   * An OCI node gets its credentials, for any target cloud, from a token its identity domain
+   * issues, so it cannot be set up without that domain's URL. Failing here, not skipping, tells the
+   * user at setup instead of at the first backup.
+   */
+  static void failIfOciNodeHasNoIdentityDomain(
+      String nodeName,
+      String providerName,
+      @Nullable CloudType sourceCloud,
+      CrossCloudFederationTarget target,
+      @Nullable String identityDomainUrl) {
+    if (sourceCloud == CloudType.oci && StringUtils.isBlank(identityDomainUrl)) {
+      throw new IllegalStateException(
+          String.format(
+              "Cloud federation failed on node %s: it runs on OCI and provider %s has no OCI"
+                  + " identity domain URL, which an OCI node needs to get the credentials for its"
+                  + " %s target. Set the identity domain URL on the provider (if a universe using"
+                  + " the provider is already federated, disable federated IAM on it first and"
+                  + " enable it again afterwards), or put the OCI nodes under a provider of their"
+                  + " own, then retry.",
+              nodeName, providerName, target.targetCloud));
+    }
+  }
+
+  /**
+   * A gcp target for OCI nodes carries an OCI OIDC audience, which an AWS node cannot use; failing
+   * beats writing credentials that cannot work.
+   */
+  static void failIfAwsNodeHasGcpTargetForOciNodes(
+      String nodeName,
+      CloudType sourceCloud,
+      CrossCloudFederationTarget target,
+      boolean gcpTargetIsForOciNodes) {
+    if (sourceCloud == CloudType.aws
+        && target.targetCloud == CloudType.gcp
+        && gcpTargetIsForOciNodes) {
+      throw new IllegalStateException(
+          String.format(
+              "Node %s runs on AWS, but its provider's gcp target is for OCI nodes (the provider"
+                  + " has an OCI identity domain URL). Put AWS nodes under a separate provider.",
+              nodeName));
+    }
+  }
+
+  /**
+   * The one target a node on {@code sourceCloud} needs, or null when it needs none.
    *
-   * <p>Fails only when the node's cloud could not be determined - configuring a guess would write
-   * credentials that cannot work, and would hide a node that should have been federated. A node
-   * whose cloud IS known but has no foreign target simply has nothing to do: it reaches every cloud
-   * its provider configures natively, or it is not a cloud VM at all. That is a legitimate
-   * configuration, not an error, and skipping it is what lets one provider carry a single target
-   * while its universe spans both clouds.
+   * <p>Fails when the node's cloud could not be determined - configuring a guess would write
+   * credentials that cannot work, and would hide a node that should have been federated. Also fails
+   * when the provider names the node's cloud ({@code sourceFixedByProvider}) yet configures a
+   * target that cloud cannot federate to. A node whose cloud is known but has no reachable foreign
+   * target simply has nothing to do: it reaches every cloud its provider configures natively, or it
+   * is not a cloud VM at all. Skipping it is what lets one provider carry a single target while its
+   * universe spans several clouds.
    */
   @Nullable
-  private CrossCloudFederationTarget resolveTarget(@Nullable CloudType sourceCloud) {
+  static CrossCloudFederationTarget selectTarget(
+      String nodeName,
+      @Nullable CloudType sourceCloud,
+      boolean sourceFixedByProvider,
+      @Nullable List<CrossCloudFederationTarget> targets) {
     if (sourceCloud == null) {
       throw new IllegalStateException(
           String.format(
               "Cannot configure federated IAM on %s: the cloud it runs on could not be determined,"
                   + " so any direction chosen for it would be a guess. Check that the node can"
                   + " reach its instance metadata service.",
-              taskParams().nodeName));
+              nodeName));
     }
     // Real hardware cannot present a cloud identity, so there is no federation to set up.
-    if (sourceCloud != CloudType.aws && sourceCloud != CloudType.gcp) {
+    if (!CrossCloudFederationDirections.isSource(sourceCloud)) {
       return null;
     }
     // A node needs federation only for the clouds it is not running on; same-cloud access is
     // native and must not be replaced with federated credentials.
     List<CrossCloudFederationTarget> foreign =
-        taskParams().targets == null
+        targets == null
             ? Collections.emptyList()
-            : taskParams().targets.stream()
+            : targets.stream()
                 .filter(t -> t != null && t.isUsable() && t.targetCloud != sourceCloud)
                 .collect(Collectors.toList());
-    if (foreign.isEmpty()) {
+    List<CrossCloudFederationTarget> reachable =
+        foreign.stream()
+            .filter(t -> CrossCloudFederationDirections.isSupported(sourceCloud, t.targetCloud))
+            .collect(Collectors.toList());
+    if (reachable.size() < foreign.size()) {
+      List<String> unreachable =
+          foreign.stream()
+              .filter(t -> !reachable.contains(t))
+              .map(t -> String.valueOf(t.targetCloud))
+              .collect(Collectors.toList());
+      // Saving a cloud provider refuses this; fail here for one that skipped that check.
+      if (sourceFixedByProvider) {
+        throw new IllegalStateException(
+            String.format(
+                "Node %s runs on %s and cannot federate to %s, yet its provider configures a"
+                    + " federated target there. Remove that target from the provider.",
+                nodeName, sourceCloud, unreachable));
+      }
+      // An on-prem provider spans clouds, so a target only some of its nodes reach is valid.
+      log.warn(
+          "Node {} runs on {} and cannot federate to {}; a backup from this node to a bucket"
+              + " there will not work",
+          nodeName,
+          sourceCloud,
+          unreachable);
+    }
+    if (reachable.isEmpty()) {
       return null;
     }
-    if (foreign.size() > 1) {
-      // The node holds one set of federation artifacts, so it can serve one foreign cloud. Reached
-      // only once a third cloud is supported; fail loudly rather than silently pick one.
+    if (reachable.size() > 1) {
+      // The node-agent configures one target per node, so a node that can reach several cannot be
+      // set up for all of them; fail rather than silently pick one. No source cloud reaches more
+      // than one target yet.
       throw new IllegalStateException(
           String.format(
-              "Node %s runs on %s and its provider configures federated IAM for %s. Configuring a"
-                  + " node for more than one storage cloud is not supported yet.",
-              taskParams().nodeName, sourceCloud, configuredTargetClouds()));
+              "Node %s runs on %s and its provider has more than one federated target it can use"
+                  + " (%s). A node can be configured for only one.",
+              nodeName, sourceCloud, configuredTargetClouds(reachable)));
     }
-    return foreign.get(0);
+    return reachable.get(0);
   }
 
-  private String configuredTargetClouds() {
-    if (taskParams().targets == null || taskParams().targets.isEmpty()) {
+  private static String configuredTargetClouds(@Nullable List<CrossCloudFederationTarget> targets) {
+    if (targets == null || targets.isEmpty()) {
       return "no cloud";
     }
-    return taskParams().targets.stream()
+    return targets.stream()
         .map(t -> String.valueOf(t.targetCloud))
         .collect(Collectors.joining(", "));
   }
@@ -179,11 +300,11 @@ public class ManageCloudFederation extends NodeTaskBase {
   /**
    * Records which cloud this on-prem node physically runs on, and returns it. An on-prem provider
    * reports every node as "onprem", so the node's own metadata service is the only thing that says
-   * whether it is an AWS or a GCP VM - which is what a mixed on-prem universe needs to pick each
+   * whether it is an AWS, GCP or OCI VM - which is what a mixed on-prem universe needs to pick each
    * node's federation target.
    *
    * <p>The value is always written, so a node whose underlying machine was replaced cannot keep a
-   * stale one. A node that could not be probed is recorded as unknown, and {@link #resolveTarget}
+   * stale one. A node that could not be probed is recorded as unknown, and {@link #selectTarget}
    * then fails the subtask rather than configuring a guess.
    */
   @Nullable

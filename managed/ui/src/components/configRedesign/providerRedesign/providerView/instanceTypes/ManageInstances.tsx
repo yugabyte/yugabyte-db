@@ -29,6 +29,7 @@ import {
 
 import { InstanceType } from '../../../../../redesign/helpers/dtos';
 import { OnPremProvider } from '../../types';
+import { useIsYnpManagedProviderLocked } from '../../forms/utils';
 import { NodeAgentStatusModal } from './NodeAgentStatusModal';
 import { SortDirection } from '../../../../../redesign/utils/dtos';
 import { NodeAgentAPI, QUERY_KEY } from '../../../../../redesign/features/NodeAgent/api';
@@ -149,7 +150,10 @@ export const ManageInstances = ({ providerConfig }: ManageInstancesProps) => {
     api.fetchInstanceTypes(providerUuid)
   );
 
-  if (instanceTypeQuery.isLoading || instanceTypeQuery.isIdle) {
+  const { isLoading: isYnpManagedLockLoading, isYnpManagedLocked } =
+    useIsYnpManagedProviderLocked(providerConfig);
+
+  if (instanceTypeQuery.isLoading || instanceTypeQuery.isIdle || isYnpManagedLockLoading) {
     return <YBLoading />;
   }
   if (instanceTypeQuery.isError) {
@@ -230,26 +234,28 @@ export const ManageInstances = ({ providerConfig }: ManageInstancesProps) => {
           </YBButton>
         </div>
       )}
-      <div className={classes.actionBar}>
-        <YBButton
-          style={{ justifySelf: 'flex-end', width: '200px' }}
-          variant="primary"
-          type="button"
-          onClick={showAddInstanceTypeFormModal}
-        >
-          <i className="fa fa-plus" />
-          Add Instance Type
-        </YBButton>
-        <YBButton
-          style={{ justifySelf: 'flex-end', width: '200px' }}
-          variant="primary"
-          type="button"
-          onClick={showInstancesFormModal}
-        >
-          <i className="fa fa-plus" />
-          Add Instances
-        </YBButton>
-      </div>
+      {!isYnpManagedLocked && (
+        <div className={classes.actionBar}>
+          <YBButton
+            style={{ justifySelf: 'flex-end', width: '200px' }}
+            variant="primary"
+            type="button"
+            onClick={showAddInstanceTypeFormModal}
+          >
+            <i className="fa fa-plus" />
+            Add Instance Type
+          </YBButton>
+          <YBButton
+            style={{ justifySelf: 'flex-end', width: '200px' }}
+            variant="primary"
+            type="button"
+            onClick={showInstancesFormModal}
+          >
+            <i className="fa fa-plus" />
+            Add Instances
+          </YBButton>
+        </div>
+      )}
       <Typography variant="h4" classes={{ h4: classes.subHeading }}>
         Instance Types
       </Typography>
@@ -257,6 +263,7 @@ export const ManageInstances = ({ providerConfig }: ManageInstancesProps) => {
         instanceTypes={instanceTypes}
         showAddInstanceTypeFormModal={showAddInstanceTypeFormModal}
         showDeleteInstanceTypeModal={showDeleteInstanceTypeModal}
+        isAddHidden={isYnpManagedLocked}
       />
       <Typography variant="h4" classes={{ h4: classes.subHeading }}>
         Instances

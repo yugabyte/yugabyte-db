@@ -13,12 +13,16 @@
 
 #pragma once
 
+#include <optional>
 #include <unordered_map>
 
 #include "yb/common/common_fwd.h"
 #include "yb/common/entity_ids_types.h"
+#include "yb/common/transaction.h"
 
+#include "yb/docdb/apply_transaction_state.h"
 #include "yb/docdb/docdb.fwd.h"
+#include "yb/docdb/docdb.pb.h"
 
 #include "yb/docdb/docdb_compaction_context.h"
 #include "yb/rocksdb/metadata.h"
@@ -34,15 +38,32 @@ inline HybridTime NormalizeHistoryCutoff(HybridTime history_cutoff) {
   return history_cutoff;
 }
 
+// How far a vector index got applying a large transaction, see LargeApplyProgressPB. Each apply
+// batch records where the next one starts.
+struct LargeApplyProgress {
+  LargeApplyPartPB part = LARGE_APPLY_MIDDLE;
+  // Where the next batch starts. Meaningless for LARGE_APPLY_END.
+  ApplyStateWithCommitInfo state;
+
+  bool operator==(const LargeApplyProgress&) const = default;
+
+  std::string ToString() const;
+};
+
+using LargeApplyProgressMap =
+    std::unordered_map<TransactionId, LargeApplyProgress, TransactionIdHash>;
+
 const size_t kSizeDbOid = sizeof(uint32_t);
 const size_t kSizePerDbFilter = kSizeDbOid + HybridTime::SizeOfHybridTimeRepr;
 
-// DocDB implementation of RocksDB UserFrontier. Contains an op id and a hybrid time. The difference
-// between this and user boundary values is that here hybrid time is taken from committed Raft log
-// entries, whereas user boundary values extract hybrid time from keys in a memtable. This is
-// important for transactions, because boundary values would have the commit time of a transaction,
-// but e.g. "apply intent" Raft log entries will have a later hybrid time, which would be reflected
-// here.
+// DocDB implementation of RocksDB UserFrontier. Contains an op id and a hybrid time. The range from
+// the smallest to the largest frontier covers both the Raft hybrid times of the operations and the
+// hybrid times of the records they wrote. They differ when a transaction is applied (its records
+// have the commit time, the "apply intent" Raft log entry a later one), and for index backfill. The
+// backfill must propagate the clock that its read time comes from, otherwise records can be above
+// the largest frontier, and then compactions could repack rows incorrectly and a restore could keep
+// records newer than its time. xCluster writes do not follow this yet: their records can be outside
+// the range. User boundary values cover only the times in the keys.
 class ConsensusFrontier : public storage::UserFrontier {
  public:
   std::unique_ptr<UserFrontier> Clone() const override {
@@ -164,6 +185,23 @@ class ConsensusFrontier : public storage::UserFrontier {
     return split_min_chunk_serial_no_;
   }
 
+  // Maintained in the largest frontier only. An end record absorbs any record, and otherwise the
+  // larger key wins. Merging LARGE_APPLY_START and LARGE_APPLY_END erases the transaction: every
+  // record of it is merged. So the records must be merged in insert order, as a vector index does
+  // within a chunk and across chunks by order_no: START, END and then MIDDLE would bring the
+  // transaction back.
+  void UpdateLargeApply(const TransactionId& transaction_id, const LargeApplyProgress& progress);
+
+  // Meaningful in the flushed frontier only: the in-memory frontiers of a vector index merge the
+  // records of an unflushed chunk twice.
+  const LargeApplyProgressMap& large_applies() const {
+    return large_applies_;
+  }
+
+  void ClearLargeApplies() {
+    large_applies_.clear();
+  }
+
  private:
   OpId op_id_;
   HybridTime hybrid_time_;
@@ -212,6 +250,7 @@ class ConsensusFrontier : public storage::UserFrontier {
   // Smallest chunk serial_no that is not inherited parent data.
   // 0 means no pending post-split compaction.
   uint64_t split_min_chunk_serial_no_ = 0;
+  LargeApplyProgressMap large_applies_;
 };
 
 using ConsensusFrontiers = storage::UserFrontiersBase<ConsensusFrontier>;
@@ -224,6 +263,11 @@ inline void set_op_id(const OpId& op_id, ConsensusFrontiers* frontiers) {
 inline void set_hybrid_time(HybridTime hybrid_time, ConsensusFrontiers* frontiers) {
   frontiers->Smallest().set_hybrid_time(hybrid_time);
   frontiers->Largest().set_hybrid_time(hybrid_time);
+}
+
+inline void SetHybridTimeRange(const HybridTimeRange& range, ConsensusFrontiers& frontiers) {
+  frontiers.Smallest().set_hybrid_time(range.min);
+  frontiers.Largest().set_hybrid_time(range.max);
 }
 
 template <class PB>

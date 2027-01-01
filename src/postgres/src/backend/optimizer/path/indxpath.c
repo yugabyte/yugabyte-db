@@ -3055,6 +3055,17 @@ find_indexpath_quals(Path *bitmapqual, List **quals, List **preds)
 			*quals = lappend(*quals, iclause->rinfo->clause);
 		}
 		*preds = list_concat(*preds, ipath->indexinfo->indpred);
+
+		/*
+		 * YB: A bitmap index scan applies these clauses as storage filters,
+		 * and indexselectivity counts them.  They are used clauses like the
+		 * index clauses.  Otherwise choose_bitmap_and() could AND two paths
+		 * that apply the same clause and count its selectivity twice.
+		 */
+		*quals =
+			list_concat(*quals,
+						extract_actual_clauses(ipath->yb_bitmap_idx_filters,
+											   false));
 	}
 	else
 		elog(ERROR, "unrecognized node type: %d", nodeTag(bitmapqual));

@@ -47,6 +47,13 @@ Result<DocHybridTime> GetTableTombstoneTime(
     const TransactionOperationContext& txn_op_context,
     const ReadOperationData& read_operation_data);
 
+// As above, through the table tombstone cache of doc_read_context, while
+// enable_colocated_table_tombstone_cache is on.
+Result<DocHybridTime> GetTableTombstoneTime(
+    const DocReadContext& doc_read_context, Slice root_doc_key, const DocDB& doc_db,
+    const TransactionOperationContext& txn_op_context,
+    const ReadOperationData& read_operation_data);
+
 // Returns the whole SubDocument below some node identified by subdocument_key.
 // subdocument_key should not have a timestamp.
 // Before the function is called, if seek_fwd_suffices is true, the iterator is expected to be

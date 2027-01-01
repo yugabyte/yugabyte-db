@@ -12,8 +12,6 @@
 -- block says otherwise; no session setting enables or disables a join method.
 -- The shared tables come from yb.orig.join_batching_setup; a block whose keys
 -- have a type of their own creates its tables, and no table is dropped.
--- The negatives turn off Material and Memoize, whose placement over the
--- replacing nested loop differs between PostgreSQL versions.
 --
 
 SET yb_bnl_batch_size = 3;
@@ -24,9 +22,9 @@ SET yb_prefer_bnl = off; -- disable pre-BNL-hint compatibility mode
 -- same join when only the outer key is an expression (#14069).
 /*+ Leading((t2 t1)) YbBatchedNL(t1 t2) SeqScan(t2) IndexScan(t1 p1_pkey) */
 EXPLAIN (COSTS OFF) SELECT * FROM p1 t1 JOIN p2 t2 ON t1.a = t2.a + 1 WHERE t1.a <= 100 AND t2.a <= 100;
-/*+ Leading((t2 t1)) YbBatchedNL(t1 t2) SeqScan(t2) IndexScan(t1 p1_pkey) Set(enable_material off) Set(enable_memoize off) */
+/*+ Leading((t2 t1)) YbBatchedNL(t1 t2) SeqScan(t2) IndexScan(t1 p1_pkey) */
 EXPLAIN (COSTS OFF) SELECT * FROM p1 t1 JOIN p2 t2 ON t1.a - 1 = t2.a + 1 WHERE t1.a <= 100 AND t2.a <= 100;
-/*+ Leading((t2 t1)) YbBatchedNL(t1 t2) SeqScan(t2) IndexScan(t1 p1_pkey) Set(enable_material off) Set(enable_memoize off) */
+/*+ Leading((t2 t1)) YbBatchedNL(t1 t2) SeqScan(t2) IndexScan(t1 p1_pkey) */
 SELECT * FROM p1 t1 JOIN p2 t2 ON t1.a - 1 = t2.a + 1 WHERE t1.a <= 100 AND t2.a <= 100 ORDER BY t1.a, t2.a;
 
 -- A join clause that the inner index scan can only apply as a filter keeps the
@@ -35,14 +33,23 @@ SELECT * FROM p1 t1 JOIN p2 t2 ON t1.a - 1 = t2.a + 1 WHERE t1.a <= 100 AND t2.a
 -- primary key, where both clauses are index conditions.
 /*+ Leading((p2 p1)) YbBatchedNL(p1 p2) SeqScan(p2) IndexScan(p1 p1_pkey) */
 EXPLAIN (COSTS OFF) SELECT * FROM p1 JOIN p2 ON p1.a = p2.b AND p2.a = p1.b;
-/*+ Leading((p2 p1)) YbBatchedNL(p1 p2) SeqScan(p2) IndexScan(p1 p1_b_idx) Set(enable_material off) Set(enable_memoize off) */
+/*+ Leading((p2 p1)) YbBatchedNL(p1 p2) SeqScan(p2) IndexScan(p1 p1_b_idx) */
 EXPLAIN (COSTS OFF) SELECT * FROM p1 JOIN p2 ON p1.a = p2.b AND p2.a = p1.b;
-/*+ Leading(((p2 p3) p1)) YbBatchedNL(p2 p3) YbBatchedNL(p1 p2 p3) SeqScan(p2) IndexScan(p3 p3_pkey) IndexScan(p1 p1_b_idx) Set(enable_material off) Set(enable_memoize off) */
+/*+ Leading(((p2 p3) p1)) YbBatchedNL(p2 p3) YbBatchedNL(p1 p2 p3) SeqScan(p2) IndexScan(p3 p3_pkey) IndexScan(p1 p1_b_idx) */
 EXPLAIN (COSTS OFF) SELECT * FROM p1, p2, p3 where p1.a = p3.a AND p2.a = p3.a and p1.b = p2.b;
+
+-- t1.a = t2.a can take a batch, but t1.b = t2.a compares the same indexed
+-- column as bpchar, and the index scan on wide_vc2 can apply that clause only
+-- as a filter.  The join is not batched (#21954).
+create table wide_vc1(a varchar(1024), b char(10));
+create table wide_vc2(a varchar(1024));
+create index on wide_vc2 (a asc);
+/*+ Leading((t1 t2)) YbBatchedNL(t1 t2) SeqScan(t1) IndexOnlyScan(t2 wide_vc2_a_idx) */
+explain (costs off) select * from wide_vc1 t1, wide_vc2 t2 where t1.a = t2.a and t1.b = t2.a;
 
 -- An inequality on the next key column, p1.b < p2.b + 1, has no batched form,
 -- so with the primary key scan the join is not batched.
-/*+ Leading((p2 p1)) YbBatchedNL(p1 p2) SeqScan(p2) IndexScan(p1 p1_pkey) Set(enable_material off) Set(enable_memoize off) */
+/*+ Leading((p2 p1)) YbBatchedNL(p1 p2) SeqScan(p2) IndexScan(p1 p1_pkey) */
 EXPLAIN (COSTS OFF) SELECT * FROM p1 JOIN p2 ON p1.a = p2.b AND p1.b < p2.b + 1;
 
 -- A batched nested loop is never a right join.  Forced in the right join's
@@ -64,8 +71,8 @@ insert into floattable2 values (1.12312, 2941.212931231);
 insert into floattable1 select * from floattable2;
 /*+ Leading((f2 f1)) YbBatchedNL(f1 f2) IndexScan(f2 floattable2_pkey) IndexScan(f1 floattable1_pkey) */ explain (costs off) select * from floattable1 f1, floattable2 f2 where f1.a = f2.a;
 /*+ Leading((f2 f1)) YbBatchedNL(f1 f2) IndexScan(f2 floattable2_pkey) IndexScan(f1 floattable1_pkey) */ select * from floattable1 f1, floattable2 f2 where f1.a = f2.a order by 1, 2, 3, 4;
-/*+ Leading((f1 f2)) YbBatchedNL(f1 f2) IndexScan(f1 floattable1_pkey) IndexScan(f2 floattable2_pkey) Set(enable_material off) Set(enable_memoize off) */ explain (costs off) select * from floattable1 f1, floattable2 f2 where f1.a = f2.a;
-/*+ Leading((f1 f2)) YbBatchedNL(f1 f2) IndexScan(f1 floattable1_pkey) IndexScan(f2 floattable2_pkey) Set(enable_material off) Set(enable_memoize off) */ select * from floattable1 f1, floattable2 f2 where f1.a = f2.a order by 1, 2, 3, 4;
+/*+ Leading((f1 f2)) YbBatchedNL(f1 f2) IndexScan(f1 floattable1_pkey) IndexScan(f2 floattable2_pkey) */ explain (costs off) select * from floattable1 f1, floattable2 f2 where f1.a = f2.a;
+/*+ Leading((f1 f2)) YbBatchedNL(f1 f2) IndexScan(f1 floattable1_pkey) IndexScan(f2 floattable2_pkey) */ select * from floattable1 f1, floattable2 f2 where f1.a = f2.a order by 1, 2, 3, 4;
 
 -- The same with a two-column key whose second column is float4 on the inner
 -- side (#20715).
@@ -75,8 +82,8 @@ insert into int_float8 values (1, 0.0), (1, 0.5), (3, 0.625), (2, 0.625 + POW(2,
 insert into bigint_float4 values (1, 0.0), (1, 0.5), (x'8000000000000001'::bigint, 0.5), (2, 0.625);
 /*+ Leading((bigint_float4 int_float8)) YbBatchedNL(int_float8 bigint_float4) IndexScan(bigint_float4 bigint_float4_pkey) IndexScan(int_float8 int_float8_pkey) */ explain (costs off) select * from int_float8, bigint_float4 where int_float8.a = bigint_float4.a and int_float8.b = bigint_float4.b;
 /*+ Leading((bigint_float4 int_float8)) YbBatchedNL(int_float8 bigint_float4) IndexScan(bigint_float4 bigint_float4_pkey) IndexScan(int_float8 int_float8_pkey) */ select * from int_float8, bigint_float4 where int_float8.a = bigint_float4.a and int_float8.b = bigint_float4.b order by 1, 2, 3, 4;
-/*+ Leading((int_float8 bigint_float4)) YbBatchedNL(int_float8 bigint_float4) IndexScan(int_float8 int_float8_pkey) IndexScan(bigint_float4 bigint_float4_pkey) Set(enable_material off) Set(enable_memoize off) */ explain (costs off) select * from int_float8, bigint_float4 where int_float8.a = bigint_float4.a and int_float8.b = bigint_float4.b;
-/*+ Leading((int_float8 bigint_float4)) YbBatchedNL(int_float8 bigint_float4) IndexScan(int_float8 int_float8_pkey) IndexScan(bigint_float4 bigint_float4_pkey) Set(enable_material off) Set(enable_memoize off) */ select * from int_float8, bigint_float4 where int_float8.a = bigint_float4.a and int_float8.b = bigint_float4.b order by 1, 2, 3, 4;
+/*+ Leading((int_float8 bigint_float4)) YbBatchedNL(int_float8 bigint_float4) IndexScan(int_float8 int_float8_pkey) IndexScan(bigint_float4 bigint_float4_pkey) */ explain (costs off) select * from int_float8, bigint_float4 where int_float8.a = bigint_float4.a and int_float8.b = bigint_float4.b;
+/*+ Leading((int_float8 bigint_float4)) YbBatchedNL(int_float8 bigint_float4) IndexScan(int_float8 int_float8_pkey) IndexScan(bigint_float4 bigint_float4_pkey) */ select * from int_float8, bigint_float4 where int_float8.a = bigint_float4.a and int_float8.b = bigint_float4.b order by 1, 2, 3, 4;
 
 -- A date inner key cannot take a batch of timestamp outer values, although the
 -- unbatched nested loop probes it with one timestamp at a time; the control
@@ -87,23 +94,23 @@ insert into ts_key values (to_timestamp('27 Nov 2100 08:14:30', 'DD MON YYYY HH:
 insert into date_key values (to_date('27 Nov 2100 08:14:30', 'DD MON YYYY')), (to_date('27 Feb 2010 08:14:30', 'DD MON YYYY'));
 /*+ Leading((date_key ts_key)) YbBatchedNL(ts_key date_key) SeqScan(date_key) IndexScan(ts_key ts_key_pkey) */ explain (costs off) select * from ts_key, date_key where ts_key.a = date_key.a;
 /*+ Leading((date_key ts_key)) YbBatchedNL(ts_key date_key) SeqScan(date_key) IndexScan(ts_key ts_key_pkey) */ select * from ts_key, date_key where ts_key.a = date_key.a;
-/*+ Leading((ts_key date_key)) YbBatchedNL(ts_key date_key) SeqScan(ts_key) IndexScan(date_key date_key_pkey) Set(enable_material off) Set(enable_memoize off) */ explain (costs off) select * from ts_key, date_key where ts_key.a = date_key.a;
-/*+ Leading((ts_key date_key)) YbBatchedNL(ts_key date_key) SeqScan(ts_key) IndexScan(date_key date_key_pkey) Set(enable_material off) Set(enable_memoize off) */ select * from ts_key, date_key where ts_key.a = date_key.a;
+/*+ Leading((ts_key date_key)) YbBatchedNL(ts_key date_key) SeqScan(ts_key) IndexScan(date_key date_key_pkey) */ explain (costs off) select * from ts_key, date_key where ts_key.a = date_key.a;
+/*+ Leading((ts_key date_key)) YbBatchedNL(ts_key date_key) SeqScan(ts_key) IndexScan(date_key date_key_pkey) */ select * from ts_key, date_key where ts_key.a = date_key.a;
 
 -- A clause of a left join's ON condition that the nullable side can apply but
 -- that has no batched form keeps the join from being batched (#21366).  The
 -- control has the same clause in WHERE, where the batched join applies it to
 -- its output as a filter.
 /*+ Leading((t1 t2)) YbBatchedNL(t1 t2) SeqScan(t1) IndexScan(t2 rk1_pkey) */ explain (costs off) select * FROM h t1 left outer join rk1 t2 on t1.a = t2.a where (t1.a + 1 > t2.a or t1.a = 1) order by t1.a;
-/*+ Leading((t1 t2)) YbBatchedNL(t1 t2) SeqScan(t1) IndexScan(t2 rk1_pkey) Set(enable_material off) Set(enable_memoize off) */ explain (costs off) select * FROM h t1 left outer join rk1 t2 on t1.a = t2.a and (t1.a + 1 > t2.a or t1.a = 1) order by t1.a;
-/*+ Leading((t1 t2)) YbBatchedNL(t1 t2) SeqScan(t1) IndexScan(t2 rk1_pkey) Set(enable_material off) Set(enable_memoize off) */ select * FROM h t1 left outer join rk1 t2 on t1.a = t2.a and (t1.a + 1 > t2.a or t1.a = 1) order by t1.a;
+/*+ Leading((t1 t2)) YbBatchedNL(t1 t2) SeqScan(t1) IndexScan(t2 rk1_pkey) */ explain (costs off) select * FROM h t1 left outer join rk1 t2 on t1.a = t2.a and (t1.a + 1 > t2.a or t1.a = 1) order by t1.a;
+/*+ Leading((t1 t2)) YbBatchedNL(t1 t2) SeqScan(t1) IndexScan(t2 rk1_pkey) */ select * FROM h t1 left outer join rk1 t2 on t1.a = t2.a and (t1.a + 1 > t2.a or t1.a = 1) order by t1.a;
 
 -- q3.a = q2.a + q1.a is batched only by a join that has both q1 and q2 on its
 -- outer side (#17150).  Joined as (q1 (q2 q3)), neither join can batch it;
 -- the control joins q1 and q2 first, and the batched join probes q3 with
 -- their cross product.
-/*+ Leading((q1 (q2 q3))) YbBatchedNL(q2 q3) YbBatchedNL(q1 q2 q3) SeqScan(q1) SeqScan(q2) IndexScan(q3 rk1_pkey) Set(enable_material off) Set(enable_memoize off) */ explain (costs off) select * from h q1, h q2, rk1 q3 where q3.a = q2.a + q1.a;
-/*+ Leading(((q1 q2) q3)) NestLoop(q1 q2) YbBatchedNL(q1 q2 q3) SeqScan(q1) SeqScan(q2) IndexScan(q3 rk1_pkey) Set(enable_material off) */ explain (costs off) select * from h q1, h q2, rk1 q3 where q3.a = q2.a + q1.a;
+/*+ Leading((q1 (q2 q3))) YbBatchedNL(q2 q3) YbBatchedNL(q1 q2 q3) SeqScan(q1) SeqScan(q2) IndexScan(q3 rk1_pkey) */ explain (costs off) select * from h q1, h q2, rk1 q3 where q3.a = q2.a + q1.a;
+/*+ Leading(((q1 q2) q3)) NestLoop(q1 q2) YbBatchedNL(q1 q2 q3) SeqScan(q1) SeqScan(q2) IndexScan(q3 rk1_pkey) */ explain (costs off) select * from h q1, h q2, rk1 q3 where q3.a = q2.a + q1.a;
 
 -- (ss2 ss3) has a clause, ss3.a <> ss2.a, that the inner index scan can only
 -- apply as a filter, so that join is not batched, while the join above it
@@ -111,17 +118,26 @@ insert into date_key values (to_date('27 Nov 2100 08:14:30', 'DD MON YYYY')), (t
 -- hint and hash and merge joins are off, so the planner picks its nested
 -- loop; forcing YbBatchedNL on it leaves only disabled paths there and loses
 -- the batched join above.
-/*+ Leading((ss1 (ss2 ss3))) YbBatchedNL(ss1 ss2 ss3) SeqScan(ss1) SeqScan(ss2) IndexScan(ss3 rk2_pkey) Set(enable_hashjoin off) Set(enable_mergejoin off) Set(enable_material off) Set(enable_memoize off) */ explain (costs off) select * from h ss1, h ss2, rk2 ss3 where ss3.a = ss2.a and ss3.b = ss1.a and ss3.a <> ss2.a;
-/*+ Leading((ss1 (ss2 ss3))) YbBatchedNL(ss1 ss2 ss3) SeqScan(ss1) SeqScan(ss2) IndexScan(ss3 rk2_pkey) Set(enable_hashjoin off) Set(enable_mergejoin off) Set(enable_material off) Set(enable_memoize off) */ select * from h ss1, h ss2, rk2 ss3 where ss3.a = ss2.a and ss3.b = ss1.a and ss3.a <> ss2.a;
+/*+ Leading((ss1 (ss2 ss3))) YbBatchedNL(ss1 ss2 ss3) SeqScan(ss1) SeqScan(ss2) IndexScan(ss3 rk2_pkey) Set(enable_hashjoin off) Set(enable_mergejoin off) */ explain (costs off) select * from h ss1, h ss2, rk2 ss3 where ss3.a = ss2.a and ss3.b = ss1.a and ss3.a <> ss2.a;
+/*+ Leading((ss1 (ss2 ss3))) YbBatchedNL(ss1 ss2 ss3) SeqScan(ss1) SeqScan(ss2) IndexScan(ss3 rk2_pkey) Set(enable_hashjoin off) Set(enable_mergejoin off) */ select * from h ss1, h ss2, rk2 ss3 where ss3.a = ss2.a and ss3.b = ss1.a and ss3.a <> ss2.a;
+
+-- Under a nested loop with s2 outer, the batched join of s1 and s3 takes a
+-- batch of s1.a and the plain parameter s2.b in the same index condition:
+-- s2's rows are not batched into a join whose outer, s1, cannot pass a batch
+-- on, though YbBatchedNL asks for a batched top join (#15156).
+/*+ Leading((s2 (s1 s3))) YbBatchedNL(s1 s3) YbBatchedNL(s1 s2 s3) SeqScan(s1) SeqScan(s2) IndexScan(s3 p5_pkey) */
+explain (costs off) select s3.* from p1 s1, p2 s2, p5 s3 where s3.a = s1.a and s3.b = s2.b and s1.c = s2.c order by s3.a, s3.b;
+/*+ Leading((s2 (s1 s3))) YbBatchedNL(s1 s3) YbBatchedNL(s1 s2 s3) SeqScan(s1) SeqScan(s2) IndexScan(s3 p5_pkey) */
+select s3.* from p1 s1, p2 s2, p5 s3 where s3.a = s1.a and s3.b = s2.b and s1.c = s2.c order by s3.a, s3.b;
 
 -- p3.a = p1.a + p2.a can be batched only by a join with p1 and p2 on its outer
 -- side.  Forced as (p1 (p2 p3)), neither join is batched, whether the inner
 -- join is forced to batch or to be a nested loop; the unbatched nested loops
 -- follow as the baseline, and the control batches ((p1 p2) p3)
 -- (#19642, #19946).
-/*+ YbBatchedNL(p1 p2 p3) YbBatchedNL(p2 p3) Leading((p1 (p2 p3))) SeqScan(p1) IndexScan(p2 p2_pkey) IndexScan(p3 p3_pkey) Set(enable_material off) Set(enable_memoize off) */ explain (costs off) select * from p1, p2, p3 where p1.a + 1 = p2.a and p3.a = p1.a + p2.a;
-/*+ YbBatchedNL(p1 p2 p3) NestLoop(p2 p3) Leading((p1 (p2 p3))) SeqScan(p1) IndexScan(p2 p2_pkey) IndexScan(p3 p3_pkey) Set(enable_material off) Set(enable_memoize off) */ explain (costs off) select * from p1, p2, p3 where p1.a + 1 = p2.a and p3.a = p1.a + p2.a;
-/*+ NestLoop(p1 p2 p3) NestLoop(p2 p3) Leading((p1 (p2 p3))) SeqScan(p1) IndexScan(p2 p2_pkey) IndexScan(p3 p3_pkey) Set(enable_material off) Set(enable_memoize off) */ explain (costs off) select * from p1, p2, p3 where p1.a + 1 = p2.a and p3.a = p1.a + p2.a;
+/*+ YbBatchedNL(p1 p2 p3) YbBatchedNL(p2 p3) Leading((p1 (p2 p3))) SeqScan(p1) IndexScan(p2 p2_pkey) IndexScan(p3 p3_pkey) */ explain (costs off) select * from p1, p2, p3 where p1.a + 1 = p2.a and p3.a = p1.a + p2.a;
+/*+ YbBatchedNL(p1 p2 p3) NestLoop(p2 p3) Leading((p1 (p2 p3))) SeqScan(p1) IndexScan(p2 p2_pkey) IndexScan(p3 p3_pkey) */ explain (costs off) select * from p1, p2, p3 where p1.a + 1 = p2.a and p3.a = p1.a + p2.a;
+/*+ NestLoop(p1 p2 p3) NestLoop(p2 p3) Leading((p1 (p2 p3))) SeqScan(p1) IndexScan(p2 p2_pkey) IndexScan(p3 p3_pkey) */ explain (costs off) select * from p1, p2, p3 where p1.a + 1 = p2.a and p3.a = p1.a + p2.a;
 /*+ YbBatchedNL(p1 p2 p3) NestLoop(p1 p2) Leading(((p1 p2) p3)) SeqScan(p1) IndexScan(p2 p2_pkey) IndexScan(p3 p3_pkey) */ explain (costs off) select * from p1, p2, p3 where p1.a + 1 = p2.a and p3.a = p1.a + p2.a;
 
 -- A temporary inner relation is not batched; a temporary outer relation is
@@ -134,7 +150,7 @@ INSERT INTO tmp_bnl SELECT i, i % 25 FROM generate_series(1, 100) i;
 CREATE INDEX tmp_bnl_b_idx ON tmp_bnl(b ASC);
 ANALYZE reg_bnl;
 ANALYZE tmp_bnl;
-/*+ Leading((reg_bnl tmp_bnl)) YbBatchedNL(reg_bnl tmp_bnl) IndexScan(reg_bnl reg_bnl_pkey) IndexScan(tmp_bnl tmp_bnl_b_idx) Set(enable_material off) Set(enable_memoize off) */
+/*+ Leading((reg_bnl tmp_bnl)) YbBatchedNL(reg_bnl tmp_bnl) IndexScan(reg_bnl reg_bnl_pkey) IndexScan(tmp_bnl tmp_bnl_b_idx) */
 EXPLAIN (COSTS OFF) SELECT * FROM reg_bnl JOIN tmp_bnl ON reg_bnl.b = tmp_bnl.b WHERE reg_bnl.a <= 50;
 /*+ Leading((tmp_bnl reg_bnl)) YbBatchedNL(tmp_bnl reg_bnl) SeqScan(tmp_bnl) IndexScan(reg_bnl reg_bnl_b_idx) */
 EXPLAIN (COSTS OFF) SELECT * FROM tmp_bnl JOIN reg_bnl ON tmp_bnl.b = reg_bnl.b WHERE tmp_bnl.a <= 50;

@@ -21,6 +21,10 @@
 #include "miscadmin.h"
 #include "utils/guc_hooks.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+#include <pthread.h>
+
 
 /* GUC variable for maximum stack depth (measured in kilobytes) */
 int			max_stack_depth = 100;
@@ -33,6 +37,12 @@ static ssize_t max_stack_depth_bytes = 100 * (ssize_t) 1024;
  * should be called from main().
  */
 static char *stack_base_ptr = NULL;
+
+/* YB: stack a DocDB thread keeps free for calls below the last depth check. */
+#define YB_THREAD_STACK_SLOP (64 * 1024)
+
+/* YB declarations */
+static bool YbThreadStackIsTooDeep(const char *stack_address);
 
 
 /*
@@ -127,6 +137,10 @@ stack_is_too_deep(void)
 	stack_address = (char *) __builtin_frame_address(0);
 #endif
 
+	/* YB: stack_base_ptr is not set in DocDB threads. */
+	if (IsMultiThreadedMode())
+		return YbThreadStackIsTooDeep(stack_address);
+
 	/*
 	 * Compute distance from reference point to my stack frame.
 	 */
@@ -214,4 +228,35 @@ get_stack_depth_rlimit(void)
 	/* On Windows we set the backend stack size in src/backend/Makefile */
 	return WIN32_STACK_RLIMIT;
 #endif
+}
+
+/*
+ * YbThreadStackIsTooDeep: stack_is_too_deep() for DocDB threads
+ *
+ * DocDB evaluates pushed down expressions in threads whose stacks have their
+ * own bounds, unrelated to max_stack_depth.
+ */
+static bool
+YbThreadStackIsTooDeep(const char *stack_address)
+{
+	/* lowest address of this thread's stack, looked up once */
+	static YB_THREAD_LOCAL void *stack_limit = NULL;
+
+	if (stack_limit == NULL)
+	{
+#ifdef __APPLE__
+		stack_limit = (char *) pthread_get_stackaddr_np(pthread_self()) -
+			pthread_get_stacksize_np(pthread_self());
+#else
+		pthread_attr_t attr;
+		size_t		stack_size;
+
+		if (pthread_getattr_np(pthread_self(), &attr) != 0)
+			return false;
+		pthread_attr_getstack(&attr, &stack_limit, &stack_size);
+		pthread_attr_destroy(&attr);
+#endif
+	}
+
+	return stack_address - (char *) stack_limit < YB_THREAD_STACK_SLOP;
 }

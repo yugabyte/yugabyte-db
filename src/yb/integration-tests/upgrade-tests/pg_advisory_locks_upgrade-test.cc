@@ -23,7 +23,7 @@ namespace yb {
 class PgAdvisoryLocksUpgradeTest : public UpgradeTestBase,
                                   public ::testing::WithParamInterface<uint32_t> {
  public:
-  PgAdvisoryLocksUpgradeTest() : UpgradeTestBase(kBuild_2_31_0_1900) {}
+  PgAdvisoryLocksUpgradeTest() : UpgradeTestBase(kBuild_2_33_0_0) {}
 
   void SetUpOptions(ExternalMiniClusterOptions& opts) override {
     AddUnDefOkAndSetFlag(

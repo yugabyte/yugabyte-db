@@ -51,6 +51,8 @@ class CDCServiceContext {
   // When false, the leader propagates retention barriers to all peers.
   virtual bool ShouldLocalPeerUpdateOwnBarriers() const = 0;
 
+  virtual Status CheckPgSessionTxnNotAborted(uint64_t session_id) const = 0;
+
 #ifdef __linux__
   // Returns the system-high cgroup for moving latency-sensitive threads into.
   // Returns nullptr when QoS cgroup management is not enabled.

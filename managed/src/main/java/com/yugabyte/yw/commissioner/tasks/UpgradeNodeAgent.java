@@ -155,6 +155,10 @@ public class UpgradeNodeAgent extends UniverseDefinitionTaskBase {
       validateCerts(universe, eligibleNodes);
       Set<String> eligibleNodeNames =
           eligibleNodes.stream().map(NodeDetails::getNodeName).collect(Collectors.toSet());
+      // Save the YBA-owned server settings first. Node agent reads them at start, and the upgrade
+      // below restarts it.
+      createUpdateNodeAgentServerConfigTasks(eligibleNodes)
+          .setSubTaskGroupType(SubTaskGroupType.InstallingSoftware);
       Lists.partition(eligibleNodes, parallelism)
           .forEach(
               list ->

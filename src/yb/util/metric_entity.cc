@@ -245,7 +245,9 @@ AggregationLevels MetricEntity::ReconstructPrometheusAttributesUnlocked() {
     for (const auto& key : {"database_name", "database_oid"}) {
       auto it = attributes_.find(key);
       if (it != attributes_.end() && !it->second.empty()) {
-        prometheus_attributes_[key] = it->second;
+        // database_name is a user-chosen YSQL database name.
+        prometheus_attributes_[key] = std::string_view(key) == "database_name"
+            ? EscapePrometheusLabelValue(it->second) : it->second;
       }
     }
     default_aggregation_level = kServerLevel;
@@ -374,6 +376,7 @@ Status MetricEntity::WriteForPrometheus(PrometheusWriter* writer,
   }
 
   for (const auto& metric : *non_pre_aggregated_metrics) {
+    RETURN_NOT_OK(writer->filter_status());
     WARN_NOT_OK(metric->WriteForPrometheus(
         writer, prometheus_attributes, opts, default_aggregation_levels_),
         Format("Failed to write $0 as Prometheus", metric->prototype()->name()));

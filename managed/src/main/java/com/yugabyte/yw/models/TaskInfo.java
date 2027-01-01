@@ -655,6 +655,16 @@ public class TaskInfo extends Model {
         .findList();
   }
 
+  public static boolean hasIncompleteAccessKeyRotation(UUID providerUUID) {
+    return find.query()
+            .where()
+            .in("task_type", TaskType.RotateAccessKey, TaskType.CreateAndRotateAccessKey)
+            .in("task_state", INCOMPLETE_STATES)
+            .eq("task_params->>'providerUUID'", providerUUID.toString())
+            .findCount()
+        > 0;
+  }
+
   public static List<TaskInfo> findIncompleteDeleteBackupTasks(UUID customerUUID, UUID backupUUID) {
     return TaskInfo.find
         .query()

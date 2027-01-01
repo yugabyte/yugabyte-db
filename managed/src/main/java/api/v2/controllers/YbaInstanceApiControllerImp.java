@@ -3,7 +3,9 @@
 package api.v2.controllers;
 
 import api.v2.handlers.YbaInstanceHandler;
+import api.v2.handlers.YbaTelemetryConfigHandler;
 import api.v2.models.YBAInfo;
+import api.v2.models.YbaTelemetryConfig;
 import com.google.inject.Inject;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.common.audit.AuditService;
@@ -12,19 +14,33 @@ import play.mvc.Http;
 
 public class YbaInstanceApiControllerImp extends YbaInstanceApiControllerImpInterface {
   private final YbaInstanceHandler ybaInstanceHandler;
+  private final YbaTelemetryConfigHandler ybaTelemetryConfigHandler;
 
   @Inject
   public YbaInstanceApiControllerImp(
       AuditService auditService,
       Config config,
       GFlagsAuditHandler gFlagsAuditHandler,
-      YbaInstanceHandler ybaInstanceHandler) {
+      YbaInstanceHandler ybaInstanceHandler,
+      YbaTelemetryConfigHandler ybaTelemetryConfigHandler) {
     super(auditService, config, gFlagsAuditHandler);
     this.ybaInstanceHandler = ybaInstanceHandler;
+    this.ybaTelemetryConfigHandler = ybaTelemetryConfigHandler;
   }
 
   @Override
   public YBAInfo getYBAInstanceInfo(Http.Request request) {
     return ybaInstanceHandler.getYBAInstanceInfo();
+  }
+
+  @Override
+  public YbaTelemetryConfig getYbaTelemetryConfig(Http.Request request) {
+    return ybaTelemetryConfigHandler.get();
+  }
+
+  @Override
+  public YbaTelemetryConfig setYbaTelemetryConfig(
+      Http.Request request, YbaTelemetryConfig ybaTelemetryConfig) {
+    return ybaTelemetryConfigHandler.set(ybaTelemetryConfig);
   }
 }

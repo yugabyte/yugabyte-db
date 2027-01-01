@@ -26,6 +26,7 @@ public class TaskRollbackModule extends AbstractModule {
               EditKubernetesUniverseRollbackComputer.ROLLBACK_TASK_TYPE)
           .put(TaskType.AddNodeToUniverse, AddNodeToUniverseRollbackComputer.ROLLBACK_TASK_TYPE)
           .put(TaskType.ResizeNode, ResizeNodeRollbackComputer.ROLLBACK_TASK_TYPE)
+          .put(TaskType.GFlagsUpgrade, GFlagsUpgradeRollbackComputer.ROLLBACK_TASK_TYPE)
           .putAll(ReadOnlyClusterCreateRollbackComputer.ROLLBACK_TASK_TYPES)
           .build();
 
@@ -44,6 +45,7 @@ public class TaskRollbackModule extends AbstractModule {
         .to(EditKubernetesUniverseRollbackComputer.class);
     mapBinder.addBinding(TaskType.AddNodeToUniverse).to(AddNodeToUniverseRollbackComputer.class);
     mapBinder.addBinding(TaskType.ResizeNode).to(ResizeNodeRollbackComputer.class);
+    mapBinder.addBinding(TaskType.GFlagsUpgrade).to(GFlagsUpgradeRollbackComputer.class);
     for (TaskType createType : ReadOnlyClusterCreateRollbackComputer.ROLLBACK_TASK_TYPES.keySet()) {
       mapBinder.addBinding(createType).to(ReadOnlyClusterCreateRollbackComputer.class);
     }

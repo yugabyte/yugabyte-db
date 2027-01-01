@@ -470,8 +470,15 @@ public class ApiHelper {
 
   public HttpResponse deleteHttpRequest(
       String url, @Nullable Map<String, String> headers, @Nullable Map<String, String> params) {
-    return handleHttpRequest(
-        requestWithHeaders(url, headers, params, null /* timeout */), r -> r.delete());
+    return deleteHttpRequest(url, headers, params, null /* timeout */);
+  }
+
+  public HttpResponse deleteHttpRequest(
+      String url,
+      @Nullable Map<String, String> headers,
+      @Nullable Map<String, String> params,
+      @Nullable Duration timeout) {
+    return handleHttpRequest(requestWithHeaders(url, headers, params, timeout), r -> r.delete());
   }
 
   public JsonNode deleteRequest(String url) {

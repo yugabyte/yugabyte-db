@@ -22,7 +22,7 @@ properties:
     format: uuid
     readOnly: true
   universe_uuids:
-    description: Universes currently registered in online mode against this endpoint.
+    description: Universes currently registered in connected mode against this endpoint.
     type: array
     items:
       type: string

@@ -519,35 +519,6 @@ const dockv::SchemaPackingStorage& DocRowwiseIterator::schema_packing_storage() 
   return doc_read_context_.schema_packing_storage;
 }
 
-Result<DocHybridTime> DocRowwiseIterator::GetTableTombstoneTime(Slice root_doc_key) const {
-  if (!doc_read_context_.schema().has_colocation_id() ||
-      !FLAGS_enable_colocated_table_tombstone_cache) {
-    return docdb::GetTableTombstoneTime(
-        root_doc_key, doc_db_, txn_op_context_, read_operation_data_);
-  }
-
-  const auto read_ht = read_operation_data_.read_time.read;
-  const auto watermark_before = doc_read_context_.tombstone_cache_watermark();
-  const auto gen_before = doc_read_context_.tombstone_cache_generation();
-  if (auto cached_tombstone_time =
-          doc_read_context_.GetCachedTableTombstoneTime(read_ht)) {
-    return *cached_tombstone_time;
-  }
-
-  auto doc_ht = VERIFY_RESULT(docdb::GetTableTombstoneTime(
-      root_doc_key, doc_db_, txn_op_context_, read_operation_data_));
-  // Cache doc_ht only if this read is still eligible and watermark/generation did not change
-  // during the DocDB lookup. Stamp with gen_before so a mid-lookup truncate cannot make a
-  // pre-truncate "no tombstone" result look current.
-  const auto watermark_after = doc_read_context_.tombstone_cache_watermark();
-  const auto gen_after = doc_read_context_.tombstone_cache_generation();
-  if (doc_read_context_.IsTombstoneCacheEligible(read_ht) &&
-      watermark_before == watermark_after && gen_before == gen_after) {
-    doc_read_context_.set_table_tombstone_time(doc_ht, gen_before);
-  }
-  return doc_ht;
-}
-
 Status DocRowwiseIterator::InitIterator(
     const BloomFilterOptions& bloom_filter,
     AvoidUselessNextInsteadOfSeek avoid_useless_next_instead_of_seek,
@@ -864,8 +835,8 @@ Result<bool> DocRowwiseIterator::FetchNextImpl(TableRow table_row) {
           db_iter_.get(), deadline_info_, &projection_, table_type_,
           schema_packing_storage(), schema(), use_fast_backward_scan_);
       doc_reader_->SetCollectRowControlFields(collect_row_control_fields_);
-      RETURN_NOT_OK(doc_reader_->UpdateTableTombstoneTime(
-          VERIFY_RESULT(GetTableTombstoneTime(row_key))));
+      RETURN_NOT_OK(doc_reader_->UpdateTableTombstoneTime(VERIFY_RESULT(GetTableTombstoneTime(
+          doc_read_context_, row_key, doc_db_, txn_op_context_, read_operation_data_))));
       if (!ignore_ttl_) {
         doc_reader_->SetTableTtl(schema());
       }

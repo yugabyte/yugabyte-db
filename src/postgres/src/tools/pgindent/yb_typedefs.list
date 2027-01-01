@@ -161,6 +161,7 @@ YbOscReplayState
 YbOscTargetOrder
 YbOscTransform
 YbOscTriggerSpec
+YbOtherRelVarsContext
 YbPFetchTable
 YbPFetchTableInfo
 YbPFetchTableState
@@ -214,6 +215,7 @@ YbRemovedAclKind
 YbResetBatchFn_t
 YbRetryKind
 YbRowBounds
+YbRteSortKey
 YbRunWithPrefetcherContext
 YbSample
 YbSampleData

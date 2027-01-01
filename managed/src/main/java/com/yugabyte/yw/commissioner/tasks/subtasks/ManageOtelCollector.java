@@ -36,7 +36,8 @@ public class ManageOtelCollector extends NodeTaskBase {
 
   // Version of the YugabyteDB unified otel collector build consumed from ybm-package-store. This
   // feeds the artifact filename built in NodeAgentRpcPayload#getOtelCollectorPackagePath, so it
-  // must stay in step with the URLs in support/thirdparty-dependencies.txt.
+  // must stay in step with the URLs in support/thirdparty-dependencies.txt and with the otelcol
+  // version in node-agent/resources/ynp/manifest.yml.
   //
   // The -fips suffix selects the build made with GOFIPS140=v1.0.0, the FIPS 140-3 validated Go
   // Cryptographic Module (CMVP certificate #5247), which also defaults the binary to

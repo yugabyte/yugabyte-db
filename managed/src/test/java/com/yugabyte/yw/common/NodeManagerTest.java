@@ -81,6 +81,22 @@ public class NodeManagerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testReplaceRootVolumePassesTheRecordedRoot() {
+    ReplaceRootVolume.Params params = new ReplaceRootVolume.Params();
+    params.originalRootVolume = "old-root";
+    List<String> command = runReplaceRootVolume(params);
+    int rootIdx = command.indexOf("--original_root_volume");
+    assertTrue(command.toString(), rootIdx >= 0);
+    assertEquals("old-root", command.get(rootIdx + 1));
+  }
+
+  @Test
+  public void testReplaceRootVolumeWithNoRecordedRoot() {
+    List<String> command = runReplaceRootVolume(new ReplaceRootVolume.Params());
+    assertFalse(command.toString(), command.contains("--original_root_volume"));
+  }
+
+  @Test
   public void testClientCertThatYbaSignsAnswersForTheLoadBalancer() throws Exception {
     Config config = spy(app.config());
     doReturn(tmp.getRoot().getAbsolutePath()).when(config).getString("yb.storage.path");
@@ -151,13 +167,17 @@ public class NodeManagerTest extends FakeDBApplication {
   }
 
   private List<String> runOciReplaceRootVolume(boolean force) {
-    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
     ReplaceRootVolume.Params params = new ReplaceRootVolume.Params();
+    params.forceReplacement = force;
+    return runReplaceRootVolume(params);
+  }
+
+  private List<String> runReplaceRootVolume(ReplaceRootVolume.Params params) {
+    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
     params.setUniverseUUID(universe.getUniverseUUID());
     params.nodeName = node.nodeName;
     params.azUuid = node.azUuid;
     params.replacementDisk = "target-image";
-    params.forceReplacement = force;
     nodeManager.nodeCommand(NodeManager.NodeCommandType.Replace_Root_Volume, params);
 
     @SuppressWarnings("unchecked")

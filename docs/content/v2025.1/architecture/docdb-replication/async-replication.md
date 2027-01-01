@@ -318,7 +318,8 @@ Improper use can compromise replication consistency and lead to data divergence.
 - DDLs related to `PUBLICATION` and `SUBSCRIPTION` are not supported.
 - Replication of colocated tables is not yet supported.  See {{<issue 25926>}}.
 - Rewinding of sequences (for example, restarting a sequence so it will repeat values) is discouraged because it may not be fully rolled back during unplanned failovers.
-- The `TRUNCATE` command is only supported in v2025.1.1 and later.
+- The `TRUNCATE` command is supported starting in v2025.1.1.
+  If automatic mode replication was set up on v2025.1.0, `TRUNCATE` is not replicated after you upgrade. Drop and re-create replication to enable it.
 - While Automatic mode is active, you can only `CREATE`, `DROP`, or `ALTER` the following extensions: file_fdw, fuzzystrmatch, pgcrypto, postgres_fdw, sslinfo, uuid-ossp, hypopg, pg_stat_monitor, and pgaudit. All other extensions must be created _before_ setting up automatic mode.
 - If using pg_partman on v2025.1.0 or earlier, enable the cron job on the source cluster only. After switchover or failover, move the cron job to the new primary. Refer to pg_partman [Limitations](../../../additional-features/pg-extensions/extension-pgpartman/#xcluster).
 
@@ -330,7 +331,7 @@ Improper use can compromise replication consistency and lead to data divergence.
 
 - You cannot run [ALTER TABLE DDLs that involve table rewrites](../../../api/ysql/the-sql-language/statements/ddl_alter_table/#alter-table-operations-that-involve-a-table-rewrite) (including those that rewrite only the associated indexes, or both the table and associated indexes) while replication is running. You will need to drop replication, perform those DDL(s) on the source universe, then create replication again.
 
-- The `TRUNCATE` command is not supported.
+- The `TRUNCATE` command is not supported. Use DELETE to remove the rows.
 
 - Sequence data is not replicated by these modes. Serial columns use sequences internally. Avoid serial columns in primary keys, as both universes would generate the same sequence numbers, resulting in conflicting rows. It is recommended to use UUIDs instead.
 
@@ -356,7 +357,7 @@ Improper use can compromise replication consistency and lead to data divergence.
 
   While xCluster is active, user-defined composite, enum, and range types and arrays of those types should not be created, altered, or dropped. Create these types before xCluster is set up. If you need to modify these types, you must first drop xCluster replication, make the necessary changes, and then re-enable xCluster via [bootstrap](#replication-bootstrapping).
 
-- The `TRUNCATE` command is not supported.
+- The `TRUNCATE` command is not supported. Use DELETE to remove the rows.
 
 - pg_partman
 

@@ -16,7 +16,17 @@
 
 #include "yb/dockv/value_type.h"
 
+#include "yb/rocksdb/db.h"
+
+#include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_metadata.h"
+#include "yb/tablet/tablet_peer.h"
+
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/countdown_latch.h"
+#include "yb/util/scope_exit.h"
+#include "yb/util/sync_point.h"
+#include "yb/util/test_thread_holder.h"
 
 #include "yb/yql/pgwrapper/pg_test_utils.h"
 #include "yb/yql/pgwrapper/pg_vector_index_test_base.h"
@@ -24,6 +34,8 @@
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(enable_table_owned_vector_reverse_mapping);
+DECLARE_bool(flush_rocksdb_on_shutdown);
+DECLARE_bool(vector_index_store_payload);
 DECLARE_bool(ysql_enable_packed_row);
 DECLARE_bool(ysql_use_packed_row_v2);
 DECLARE_int32(timestamp_history_retention_interval_sec);
@@ -215,6 +227,88 @@ TEST_P(PgVectorIndexReverseMappingCompactionGcColocatedTest, DropTable) {
   ASSERT_STR_EQ_VERBOSE_TRIMMED("", ASSERT_RESULT(DumpSingleTabletReverseMapping("dummy")));
 }
 
+// Covers GH#40775. A delete list does not say which table its vectors are from, so a tablet writes
+// the reverse mapping tombstones only while one of its tables writes the reverse mapping.
+TEST_P(PgVectorIndexReverseMappingCompactionGcColocatedTest, DeletionTombstones) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(conn.Execute("CREATE TABLE dummy (id int PRIMARY KEY)"));
+  ASSERT_OK(InsertRows(conn, 1, 3));
+  ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 1"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_STR_EQ_VERBOSE_TRIMMED("", ASSERT_RESULT(DumpSingleTabletReverseMapping()));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = false;
+  // The vector column is added later, so the new table starts to write the reverse mapping then.
+  ASSERT_OK(conn.Execute("CREATE TABLE mapped (id int PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("ALTER TABLE mapped ADD COLUMN embedding vector(3)"));
+  ASSERT_OK(conn.Execute("INSERT INTO mapped VALUES (7, '[7, 7, 7]')"));
+  ASSERT_OK(conn.Execute("DELETE FROM mapped WHERE id = 7"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  const auto with_mapped = ASSERT_RESULT(DumpSingleTabletReverseMapping());
+  ASSERT_STR_EQ_VERBOSE_TRIMMED(
+      R"#(
+          ybctid_7_vector_1 -> ybctid_7
+          ybctid_7_vector_1 -> DEL
+      )#",
+      with_mapped);
+
+  const auto mapped_id = ASSERT_RESULT(yb::FindTableId(cluster_.get(), "mapped"));
+  ASSERT_OK(conn.Execute("DROP TABLE mapped"));
+  // The drop does not wait for the tablet to remove the table.
+  ASSERT_OK(WaitFor([this, &mapped_id]() -> Result<bool> {
+    const auto test_id = VERIFY_RESULT(yb::FindTableId(cluster_.get(), "test"));
+    for (const auto& peer : ListTableActiveTabletLeadersPeers(cluster_.get(), test_id)) {
+      auto tablet = VERIFY_RESULT(peer->shared_tablet());
+      return !tablet->metadata()->GetTableInfo(mapped_id).ok();
+    }
+    return false;
+  }, 10s * kTimeMultiplier, "Dropped table removed from the tablet"));
+  ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 2"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_STR_EQ_VERBOSE_TRIMMED(with_mapped, ASSERT_RESULT(DumpSingleTabletReverseMapping()));
+}
+
+// The replay after a crash uses the current schemas, so an update from before its table lost the
+// vector column still has to write the tombstone: a restore to a time before the drop reads it.
+TEST_P(PgVectorIndexReverseMappingCompactionGcColocatedTest, ReplayUpdateAfterDropColumn) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, 1, 3));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = false;
+  ASSERT_OK(conn.Execute("CREATE TABLE mapped (id int PRIMARY KEY, embedding vector(3))"));
+  ASSERT_OK(conn.Execute("INSERT INTO mapped VALUES (7, '[7, 7, 7]')"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_OK(conn.Execute("UPDATE mapped SET embedding = '[8, 8, 8]' WHERE id = 7"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  ASSERT_OK(conn.Execute("ALTER TABLE mapped DROP COLUMN embedding"));
+  const auto mapped_id = ASSERT_RESULT(yb::FindTableId(cluster_.get(), "mapped"));
+  ASSERT_OK(WaitFor([this, &mapped_id]() -> Result<bool> {
+    for (const auto& peer : ListTableActiveTabletLeadersPeers(cluster_.get(), mapped_id)) {
+      auto tablet = VERIFY_RESULT(peer->shared_tablet());
+      auto table_info = VERIFY_RESULT(tablet->metadata()->GetTableInfo(mapped_id));
+      return !table_info->schema().has_vectors();
+    }
+    return false;
+  }, 10s * kTimeMultiplier, "Vector column dropped"));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_flush_rocksdb_on_shutdown) = false;
+  ASSERT_OK(RestartCluster());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_flush_rocksdb_on_shutdown) = true;
+
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_STR_EQ_VERBOSE_TRIMMED(
+      R"#(
+          ybctid_7_vector_1 -> ybctid_7
+          ybctid_7_vector_2 -> ybctid_7
+          ybctid_7_vector_1 -> DEL
+      )#",
+      ASSERT_RESULT(DumpSingleTabletReverseMapping()));
+}
+
 using PgVectorIndexReverseMappingTestParam = std::tuple<bool, PackingMode>;
 
 template <>
@@ -397,6 +491,65 @@ TEST_P(PgVectorIndexReverseMappingTest, BackfillReverseMapping_MultipleIndexes) 
         )#",
         output);
   }
+}
+
+// The backfill writes the reverse mapping entries at its read time, after newer tombstones could be
+// flushed. A compaction that leaves the backfilled file out must keep those tombstones, otherwise
+// the search ranks an updated row by its old vector.
+TEST_P(PgVectorIndexReverseMappingTest, UpdateDuringBackfillThenPartialCompaction) {
+  if (TableOwnsVectorReverseMapping()) {
+    GTEST_SKIP() << "The backfill does not write a table-owned reverse mapping";
+  }
+  auto conn = ASSERT_RESULT(MakeTable());
+  ASSERT_OK(InsertRows(conn, 1, 3));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  CountDownLatch backfill_parked{1};
+  CountDownLatch release_backfill{1};
+  TestThreadHolder threads;
+  auto* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack("TabletVectorIndexes::Backfill:Start", [&](void*) {
+    backfill_parked.CountDown();
+    release_backfill.Wait();
+  });
+  sync_point->EnableProcessing();
+  // Declared after threads, so a failed assertion releases the backfill before joining them.
+  auto sync_point_cleanup = ScopeExit([sync_point, &release_backfill] {
+    release_backfill.CountDown();
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
+  threads.AddThreadFunctor([this] {
+    auto index_conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(CreateIndex(index_conn));
+  });
+  ASSERT_TRUE(backfill_parked.WaitFor(30s * kTimeMultiplier));
+
+  // The new connection knows the schema version with the index.
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(UpdateInTransaction(conn, 1, AsString(Vector(10))));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  // An intents DB flush would wait for the vector index.
+  ASSERT_OK(cluster_->FlushTablets(tablet::FlushMode::kSync, tablet::FlushFlags::kRegular));
+
+  release_backfill.CountDown();
+  threads.JoinAll();
+  ASSERT_OK(WaitForVectorIndexBackfills(1, "Backfill"));
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, 3)), "[2, 3, 1]");
+
+  const auto table_id = ASSERT_RESULT(yb::FindTableId(cluster_.get(), "test"));
+  auto peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
+  ASSERT_EQ(peers.size(), 1);
+  auto tablet = ASSERT_RESULT(peers.front()->shared_tablet());
+  auto* db = tablet->regular_db();
+  auto files = db->GetLiveFilesMetaData();
+  std::ranges::sort(files, {}, [](const auto& file) { return file.smallest.seqno; });
+  ASSERT_EQ(files.size(), 2);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
+  ASSERT_OK(db->CompactFiles(
+      rocksdb::CompactionOptions(), {files[0].Name()}, /* output_level= */ 0));
+
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, 3)), "[2, 3, 1]");
 }
 
 TEST_P(PgVectorIndexReverseMappingTest, UpdateReverseMapping_NoIndex) {

@@ -42,9 +42,13 @@
 #include "yb/common/schema.h"
 #include "yb/common/wire_protocol-test-util.h"
 
+#include "yb/docdb/doc_read_context.h"
+
 #include "yb/fs/fs_manager.h"
 
 #include "yb/gutil/ref_counted.h"
+
+#include "yb/qlexpr/index.h"
 
 #include "yb/tablet/local_tablet_writer.h"
 #include "yb/tablet/operations/history_cutoff_operation.h"
@@ -521,6 +525,62 @@ TEST_F(TestRaftGroupMetadata, IndexMapReturnsNotFoundForMissingTable) {
   auto missing_result = meta->index_map(kNonexistentTableId);
   ASSERT_NOK(missing_result);
   ASSERT_TRUE(missing_result.status().IsNotFound()) << missing_result.status();
+}
+
+// The index flag is not persisted, so every way of rebuilding a tablet's metadata from a superblock
+// must derive it from index_info as creation does (#41133).
+TEST_F(TestRaftGroupMetadata, IndexFlagSurvivesSuperBlockLoad) {
+  auto fs = MakeMultiDriveFsManager({{GetTestPath("index_flag_disk"), "ssd"}});
+  const auto data_root = fs->GetDataRootDirs()[0];
+  const RaftGroupId kTabletId = "0123456789abcdef0123456789abcde4";
+  fs->SetTabletPathByDataPath(kTabletId, data_root);
+
+  IndexInfoPB index_info_pb;
+  index_info_pb.set_table_id("index_table_id");
+  index_info_pb.set_indexed_table_id("indexed_table_id");
+  index_info_pb.set_is_unique(true);
+  auto partition = CreateDefaultPartition(schema_);
+  auto table_info = std::make_shared<TableInfo>(
+      "TEST: ", Primary::kTrue, "index_table_id", "test_ns", "" /* namespace_id */, "index_md",
+      YQL_TABLE_TYPE, schema_, qlexpr::IndexMap(),
+      qlexpr::IndexInfo(index_info_pb, HybridTime::kMin), 0 /* schema_version */,
+      partition.first, OpId{}, HybridTime{}, "" /* pg_table_id */, SkipTableTombstoneCheck::kFalse);
+  ASSERT_TRUE(table_info->doc_read_context->is_index);
+
+  auto meta = ASSERT_RESULT(RaftGroupMetadata::CreateNew(
+      RaftGroupMetadataData{
+          .fs_manager = fs.get(),
+          .table_info = table_info,
+          .raft_group_id = kTabletId,
+          .partition = partition.second,
+          .tablet_data_state = TABLET_DATA_READY,
+          .snapshot_schedules = {},
+          .hosted_services = {},
+      },
+      data_root, data_root));
+  ASSERT_TRUE(meta->primary_table_info()->doc_read_context->is_index);
+
+  // Restart.
+  auto reloaded = ASSERT_RESULT(RaftGroupMetadata::Load(fs.get(), kTabletId));
+  ASSERT_TRUE(reloaded->primary_table_info()->doc_read_context->is_index);
+
+  // Remote bootstrap.
+  RaftGroupReplicaSuperBlockPB superblock;
+  reloaded->ToSuperBlock(&superblock);
+  ASSERT_OK(reloaded->ReplaceSuperBlock(superblock));
+  ASSERT_TRUE(reloaded->primary_table_info()->doc_read_context->is_index);
+
+  // Tablet split.
+  auto child = ASSERT_RESULT(reloaded->CreateSplitChildMetadata(
+      kTabletId + "-a", *reloaded->partition(), /* lower_bound_key= */ "",
+      /* upper_bound_key= */ ""));
+  ASSERT_TRUE(child->primary_table_info()->doc_read_context->is_index);
+
+  // A base table is still not an index after a reload.
+  const RaftGroupId kBaseTabletId = "0123456789abcdef0123456789abcde5";
+  ASSERT_RESULT(CreateTabletOn(fs.get(), "ssd", kBaseTabletId));
+  auto base = ASSERT_RESULT(RaftGroupMetadata::Load(fs.get(), kBaseTabletId));
+  ASSERT_FALSE(base->primary_table_info()->doc_read_context->is_index);
 }
 
 // Tiered storage: verify that tier_paths survives a superblock round-trip, and that an

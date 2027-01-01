@@ -63,7 +63,9 @@ To create an export configuration, do the following:
 1. Enter a name for the configuration.
 1. Choose **Datadog**.
 1. Enter your Datadog [API key](https://docs.datadoghq.com/account_management/api-app-keys/).
-1. Choose the Datadog site to connect to, or choose Self-hosted and enter your URL.
+1. Choose the Datadog site to connect to.
+
+    In v2024.2.12.0 and later, the site must be a Datadog site, such as `datadoghq.com`, `us5.datadoghq.com`, `datadoghq.eu`, or `ddog-gov.com`. If you choose **Self-hosted** and enter any other URL, creating the configuration fails with an "Invalid Datadog site" error. Existing configurations are not affected.
 1. Click **Create Configuration**.
 
   {{% /tab %}}

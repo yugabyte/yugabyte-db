@@ -34,4 +34,10 @@ For information on upgrading universes, see [Upgrade the YugabyteDB software](..
     href="upgrade-yp-installer/"
     icon="fa-thin fa-up-from-bracket">}}
 
+  {{<index/item
+    title="Update OTel Collector and node_exporter"
+    body="After upgrading to v2026.1.3.3 or later, update the OTel Collector and node_exporter on universe nodes."
+    href="upgrade-yp-otel-node-exporter/"
+    icon="fa-thin fa-arrows-rotate">}}
+
 {{</index/block>}}

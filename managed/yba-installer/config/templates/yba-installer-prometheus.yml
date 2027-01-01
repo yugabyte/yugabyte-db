@@ -67,6 +67,15 @@ services:
           - files:
               - '{{ .DataDir }}/swamper_targets/otel.*.json'
 
+      {{- if eq (yamlPath "otelCollector.enabled") "true" }}
+      # The collector next to YBA. Its own metrics are on loopback only: an alert needs them to
+      # tell when it should run but doesn't.
+      - job_name: 'yba-otel-collector'
+        scrape_timeout:  {{ yamlPath "prometheus.scrapeTimeout" }}
+        static_configs:
+          - targets: ['127.0.0.1:{{ yamlPath "otelCollector.metricsPort" }}']
+      {{- end }}
+
       {{- if eq (yamlPath "nodeExporter.enabled") "true" }}
       - job_name: 'yba-node-exporter'
         scrape_interval: {{ yamlPath "prometheus.scrapeInterval" }}

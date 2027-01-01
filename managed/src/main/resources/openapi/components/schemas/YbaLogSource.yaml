@@ -1,0 +1,19 @@
+title: YbaLogSource
+description: |
+  YbaLogSource
+
+  A log to export: that of YBA, yba-ctl, the BYOC API proxy or Perf Advisor. Part of
+  YbaLogsExportSpec.
+type: string
+enum:
+  - YBA
+  - YBA_CTL
+  - BYOC_API_PROXY
+  - PERF_ADVISOR
+x-enum-varnames:
+  - YBA_LOG_SOURCE_YBA
+  - YBA_LOG_SOURCE_YBA_CTL
+  - YBA_LOG_SOURCE_BYOC_API_PROXY
+  - YBA_LOG_SOURCE_PERF_ADVISOR
+x-yba-api-visibility: preview
+x-yba-api-since: 2026.2.0.0

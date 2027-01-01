@@ -30,6 +30,7 @@
 #define YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION (1 << 2)
 #define YB_PARAM_STATUS_DEFAULT_VAL_RESET				(1 << 3)
 #define YB_PARAM_STATUS_SESSION_VAL_RESET				(1 << 4)
+#define YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY			(1 << 5)
 
 /* Constants used by Connection Manager and also required in Postgres */
 
@@ -74,6 +75,16 @@ typedef enum YbParseType
 	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "client_addr"
 #define YB_YCM_CLIENT_PORT \
 	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "client_port"
+
+/*
+ * YB: Address and port of the YSQL Connection Manager socket that accepted the
+ * logical client, sent the same way as the client's address and port, for
+ * inet_server_addr() and inet_server_port().
+ */
+#define YB_YCM_SERVER_ADDR \
+	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "server_addr"
+#define YB_YCM_SERVER_PORT \
+	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "server_port"
 
 /* YB: Startup parameter carrying the base64 encoded client certificate */
 #define YB_YCM_CLIENT_CERT \

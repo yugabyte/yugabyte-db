@@ -22,7 +22,7 @@ import {
   fetchCustomerTasksFailure
 } from '../../../../../actions/tasks';
 import { AuditLogPayload } from './utils/types';
-import { Universe } from '../../universe-form/utils/dto';
+import { CloudType, Universe } from '../../universe-form/utils/dto';
 import { TP_FRIENDLY_NAMES } from '../../../export-telemetry/constants';
 import { MODIFY_AUDITLOG_TASK_TYPE } from './utils/constants';
 import { api, telemetryProviderQueryKey } from '@app/redesign/helpers/api';
@@ -54,6 +54,7 @@ export const AuditLog: FC<AuditLogProps> = ({ universeData, universePaused }) =>
   const { universeDetails, universeUUID } = universeData;
   const primaryCluster = _.cloneDeep(getPrimaryCluster(universeDetails));
   const universeName = _.get(primaryCluster, 'userIntent.universeName', '');
+  const isKubernetes = primaryCluster?.userIntent?.providerType === CloudType.kubernetes;
 
   const universePendingTask = getUniversePendingTask(universeUUID, tasks?.customerTaskList);
   const isTaskInProgress =
@@ -335,6 +336,7 @@ export const AuditLog: FC<AuditLogProps> = ({ universeData, universePaused }) =>
           auditLogInfo={isAuditLogEnabled ? auditLogInfo : undefined}
           universeUUID={universeUUID}
           universeName={universeName}
+          isKubernetes={isKubernetes}
         />
       )}
       <DisableLogDialog

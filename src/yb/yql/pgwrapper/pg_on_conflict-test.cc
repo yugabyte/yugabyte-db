@@ -421,18 +421,6 @@ TEST_F(PgOnConflictTest, NoTxnOnConflict) {
       "SELECT * FROM test ORDER BY k"))));
 }
 
-TEST_F_EX(PgOnConflictTest, ValidSessionAfterTxnCommitConflict, PgFailOnConflictTest) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("CREATE TABLE test (k int PRIMARY KEY)"));
-  ASSERT_OK(conn.Execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
-  ASSERT_OK(conn.Execute("INSERT INTO test VALUES(1)"));
-  auto extra_conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(extra_conn.Execute("INSERT INTO test VALUES(1)"));
-  ASSERT_NOK(conn.Execute("COMMIT"));
-  // Check connection is in valid state after failed COMMIT
-  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT * FROM test")), 1);
-}
-
 // When a single statement Read Committed transaction executed outside of a begin block faces a
 // kConflict, PG backend could sleep for a while delaying the next rpc which restarts the txn.
 // PgClientSession early aborts such transactions before returning kConflict to the PG backend

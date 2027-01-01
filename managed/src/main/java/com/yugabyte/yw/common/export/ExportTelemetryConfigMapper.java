@@ -221,6 +221,7 @@ public class ExportTelemetryConfigMapper {
         spec.getCollectionLevel() != null
             ? MetricCollectionLevel.valueOf(spec.getCollectionLevel().toString())
             : MetricCollectionLevel.NORMAL);
+    config.setShowHelp(spec.getShowHelp() != null ? spec.getShowHelp() : true);
     List<api.v2.models.ScrapeConfigTargetType> rawTargets = spec.getScrapeConfigTargets();
     if (rawTargets != null && !rawTargets.isEmpty()) {
       config.setScrapeConfigTargets(
@@ -447,6 +448,7 @@ public class ExportTelemetryConfigMapper {
     MetricsTelemetrySpec spec = new MetricsTelemetrySpec();
     spec.setScrapeIntervalSeconds(config.getScrapeIntervalSeconds());
     spec.setScrapeTimeoutSeconds(config.getScrapeTimeoutSeconds());
+    spec.setShowHelp(config.isShowHelpEnabled());
     if (config.getCollectionLevel() != null) {
       spec.setCollectionLevel(
           MetricsTelemetrySpec.CollectionLevelEnum.fromValue(

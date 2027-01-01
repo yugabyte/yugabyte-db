@@ -31,6 +31,8 @@ class SchemaPackingProviderFromSuperblock : public docdb::SchemaPackingProvider 
   Result<docdb::CompactionSchemaInfo> ColocationPacking(
       ColocationId colocation_id, uint32_t schema_version, HybridTime history_cutoff) override;
 
+  bool MayHaveVectorReverseMapping() override { return true; }
+
  private:
   RaftGroupReplicaSuperBlockPB superblock_;
   std::string primary_table_id_;

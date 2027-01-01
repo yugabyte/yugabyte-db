@@ -40,6 +40,7 @@ typedef struct YbDefaultSysScanData
 {
 	YbSysScanBaseData base;
 	YbOpaque	ybscan;
+	ScanKey		index_keys;		/* referenced by ybscan; NULL if no index */
 } YbDefaultSysScanData;
 
 typedef struct YbDefaultSysScanData *YbDefaultSysScan;
@@ -287,6 +288,8 @@ ybc_systable_endscan(YbSysScanBaseData *default_scan)
 	YbDefaultSysScan scan = (void *) default_scan;
 
 	ybc_free_ybscan(scan->ybscan);
+	if (scan->index_keys)
+		pfree(scan->index_keys);
 	pfree(scan);
 }
 
@@ -304,6 +307,7 @@ ybc_systable_begin_default_scan(Relation relation,
 								ScanKey keys)
 {
 	Relation	index = NULL;
+	ScanKey		index_keys = NULL;
 
 	/*
 	 * Look up the index to scan with if we can. If the index is the primary key which is part
@@ -328,9 +332,20 @@ ybc_systable_begin_default_scan(Relation relation,
 			 *
 			 * - When selecting using INDEX, the key values are bound to the IndexTable, so index attnum
 			 *   must be used for bindings.
+			 *
+			 * - Convert a copy: since upstream 811af9786b919d7acb22ea00ecb63f47de7942cd,
+			 *   systable_beginscan() does not change the caller's keys, and any caller may rely on that.
+			 *   Unlike upstream, keep the copy until the scan ends: YbBeginScan() keeps pointers to it.
+			 *
+			 * TODO(#36174): remove this duplicate of the idxkey code in systable_beginscan(), needed only
+			 * because YB catalog scans bypass that code.
 			 */
+			index_keys = palloc_array(ScanKeyData, nkeys);
 			for (int i = 0; i < nkeys; ++i)
-				keys[i].sk_attno = YbGetIndexAttnum(index, keys[i].sk_attno);
+			{
+				index_keys[i] = keys[i];
+				index_keys[i].sk_attno = YbGetIndexAttnum(index, keys[i].sk_attno);
+			}
 		}
 	}
 
@@ -340,11 +355,12 @@ ybc_systable_begin_default_scan(Relation relation,
 	 * In case of an index scan here, it would do a full scan and use local
 	 * filtering.
 	 */
+	scan->index_keys = index_keys;
 	scan->ybscan = YbBeginScan(relation,
 							   index,
 							   false,	/* xs_want_itup */
 							   nkeys,
-							   keys,
+							   index ? index_keys : keys,
 							   NULL,	/* pg_scan_plan */
 							   NULL,	/* rel_pushdown */
 							   NULL,	/* idx_pushdown */

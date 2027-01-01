@@ -38,7 +38,19 @@ func Start() {
 	defer cancelFunc()
 	sigs = make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	// A second server (e.g. a leftover system-level unit) can hold a config loaded before an
+	// upgrade and write it back over the new certs (PLAT-24106). Exit and let the unit retry.
+	lock, err := util.LockServer()
+	if err != nil {
+		util.FileLogger().Fatalf(Context(),
+			"Another node agent server may be running - %s", err.Error())
+	}
+	defer lock.Close()
 	config := util.CurrentConfig()
+	// The config was loaded before the lock was taken.
+	if err := config.Reload(); err != nil {
+		util.FileLogger().Fatalf(Context(), "Error reloading config - %s", err.Error())
+	}
 	nodeAgentId := config.String(util.NodeAgentIdKey)
 	if nodeAgentId == "" {
 		util.FileLogger().Fatalf(Context(), "Node Agent ID must be set")

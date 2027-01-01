@@ -95,13 +95,27 @@ fi
 logs_disk_percent_max=$(( logs_disk_percent_max / 2 ))
 logs_purge_threshold_kb=$(( logs_purge_threshold_kb / 2 ))
 
-find_and_sort() {
-  dir=$1
-  regex=$2
-  exclude="${3:-"$^"}" # exclude nothing by default
-  find "${dir}" -type f -name "${regex}" -not -name "${exclude}" -print0 | \
+# Prints "<mtime> <path>" for the files matching any of the space-separated name globs, oldest
+# first.
+find_with_mtime() {
+  local dir=$1
+  local patterns=$2
+  local exclude="${3:-"$^"}" # exclude nothing by default
+  local name_args=()
+  local pattern
+  for pattern in ${patterns}; do
+    if [[ ${#name_args[@]} -gt 0 ]]; then
+      name_args+=(-o)
+    fi
+    name_args+=(-name "${pattern}")
+  done
+  find "${dir}" -type f \( "${name_args[@]}" \) -not -name "${exclude}" -print0 | \
     xargs -0 -r stat -c '%Y %n' | \
-    sort | cut -d' ' -f2-
+    sort
+}
+
+find_and_sort() {
+  find_with_mtime "$@" | cut -d' ' -f2-
 }
 
 delete_or_gzip_log_files() {
@@ -110,7 +124,8 @@ delete_or_gzip_log_files() {
   local permitted_usage_kb=$3
   local command=$4
   local logs_disk_usage_bytes
-  logs_disk_usage_bytes=$(find "${log_dir}" -type f -name "${find_regex}" -print0 | \
+  local pattern
+  logs_disk_usage_bytes=$(find_and_sort "${log_dir}" "${find_regex}" | tr '\n' '\0' | \
     xargs -0 -r stat -c '%s' | \
     awk '{sum+=$1;}END{print sum;}')
   if [[ -z "${logs_disk_usage_bytes}" ]]; then
@@ -125,7 +140,11 @@ delete_or_gzip_log_files() {
     # get all the gz files.
     local gz_files
     local file_size
-    gz_files=$(find_and_sort "${log_dir}" "${find_regex}.gz")
+    local gz_regex=""
+    for pattern in ${find_regex}; do
+      gz_regex="${gz_regex} ${pattern}.gz"
+    done
+    gz_files=$(find_and_sort "${log_dir}" "${gz_regex}")
     for file in ${gz_files}; do
       # If usage exceeds permitted, delete the old gz files.
       if [[ "${logs_disk_usage_kb}" -gt "${permitted_usage_kb}" ]]; then
@@ -146,8 +165,10 @@ delete_or_gzip_log_files() {
   # Delete or gzip all the non-gz files till we are under permitted usage
   local files
   local file_size
-  # gzip/delete all files except the most recent one.
-  files=$(find_and_sort "${log_dir}" "${find_regex}" "*.gz" | head -n -1)
+  # gzip/delete all files except the most recent one of each pattern, which may still be open.
+  files=$(for pattern in ${find_regex}; do
+      find_with_mtime "${log_dir}" "${pattern}" "*.gz" | head -n -1
+    done | sort -u | cut -d' ' -f2-)
   for file in ${files}; do
     # If usage exceeds permitted, delete the old files.
     if [[ "${logs_disk_usage_kb}" -gt "${permitted_usage_kb}" ]]; then
@@ -216,7 +237,8 @@ done
 log_levels="INFO ERROR WARNING FATAL"
 for daemon_type in ${daemon_types}; do
   YB_LOG_DIR="${YB_HOME_DIR}/${daemon_type}/logs/"
-  log_regexes="postgres*log"
+  # postgresql-*.json comes from log_destination=jsonlog.
+  log_regexes="postgres*log postgres*json"
 
   for level in ${log_levels}; do
     log_regexes="${log_regexes} yb-${daemon_type}*log.${level}*"
@@ -230,6 +252,7 @@ for daemon_type in ${daemon_types}; do
     non_gz_file_count=$(echo "${non_gz_files}" | wc -l)
     # gzip all files but the current one.
     if [[ "${non_gz_file_count}" -gt 1 ]]; then
+      # Only .log files get a plain budget: the otel collector doesn't tail .json files.
       permitted_postgres_plain_disk_usage_kb=0
       if [[ "${log_regex}" == "postgres*log" && "${PRESERVE_AUDIT_LOGS:-}" == "true" ]]; then
         permitted_postgres_plain_disk_usage_kb=$((postgres_max_log_size_kb / 2))
@@ -241,7 +264,8 @@ for daemon_type in ${daemon_types}; do
 
   if [[ "${gzip_only}" == "false" ]]; then
     server_log="yb-$daemon_type*log.*"
-    postgres_log="postgres*log*"
+    # .log and .json files share one budget.
+    postgres_log="postgres*log* postgres*json*"
     # Get total size of disk in kb and then compute permitted usage for the log files.
     # We get the size of the target link of $YB_LOG_DIR
     disk_size_kb=$(df -k "${YB_LOG_DIR}" | awk 'NR==2{print $2}')

@@ -114,6 +114,19 @@ public class RedactingServiceTest {
     assertEquals(SECRET_REPLACEMENT, enabled.get("ysqlPassword").asText());
   }
 
+  /** The create and edit requests of an Aeon integration carry its service key into the audit. */
+  @Test
+  public void testAeonServiceKeyIsRedactedForLogs() {
+    ObjectNode jsonNode = mapper.createObjectNode();
+    jsonNode.put("name", "aeon-prod");
+    jsonNode.put("service_key", "eyJhbGciOi.payload.signature");
+
+    JsonNode redacted =
+        RedactingService.filterSecretFields(jsonNode, RedactionTarget.LOGS, null, null, false);
+    assertEquals(SECRET_REPLACEMENT, redacted.get("service_key").asText());
+    assertEquals("aeon-prod", redacted.get("name").asText());
+  }
+
   @Test
   public void testLogsYcqlLdapBindPasswdRedactionIgnoresApiConfig() {
     ObjectNode jsonNode = mapper.createObjectNode();
@@ -590,6 +603,40 @@ public class RedactingServiceTest {
     assertTrue("webserver_port must survive", redacted.contains("--webserver_port=9000"));
     assertTrue(
         "ysql_hba_conf_csv must survive", redacted.contains("--ysql_hba_conf_csv=local all"));
+  }
+
+  @Test
+  public void testSensitiveFlagRejectionValueRedacted() {
+    // yb-tserver --version output: gflags prints the raw value of a flag it rejects.
+    String output =
+        "E1215 11:25:45.414842 11482 common_flags.cc:249] Invalid value '11' for flag"
+            + " 'rpc_throttle_threshold_bytes': Must be at least 16\n"
+            + "ERROR: failed validation of new value 's3cr'et' for flag 'ycql_ldap_bind_passwd'\n"
+            + "ERROR: illegal value 'p4ss' specified for string flag 'ycql-ldap-bind-passwd'\n"
+            + "ERROR: failed validation of new value '11' for flag"
+            + " 'rpc_throttle_threshold_bytes'\n";
+    String redacted = RedactingService.redactSensitiveInfoInString(output);
+    assertEquals(
+        "E1215 11:25:45.414842 11482 common_flags.cc:249] Invalid value '11' for flag"
+            + " 'rpc_throttle_threshold_bytes': Must be at least 16\n"
+            + "ERROR: failed validation of new value 'REDACTED' for flag 'ycql_ldap_bind_passwd'\n"
+            + "ERROR: illegal value 'REDACTED' specified for string flag 'ycql-ldap-bind-passwd'\n"
+            + "ERROR: failed validation of new value '11' for flag"
+            + " 'rpc_throttle_threshold_bytes'\n",
+        redacted);
+  }
+
+  @Test
+  public void testFlagRejectionRedactionCoversTextBeforeSensitiveRejection() {
+    // Summarized output joins lines, so a non-sensitive rejection can precede the sensitive one.
+    String summary =
+        "ERROR: failed validation of new value '11' for flag 'rpc_throttle_threshold_bytes'"
+            + " ERROR: failed validation of new value 'secret' for flag 'ycql_ldap_bind_passwd'";
+    String redacted = RedactingService.redactSensitiveInfoInString(summary);
+    assertFalse(redacted.contains("secret"));
+    assertEquals(
+        "ERROR: failed validation of new value 'REDACTED' for flag 'ycql_ldap_bind_passwd'",
+        redacted);
   }
 
   @Test

@@ -89,6 +89,10 @@ public class ExportTelemetryConfigParams extends UpgradeTaskParams {
     super.verifyParams(universe, isFirstTry);
 
     AuditLogConfig auditLogConfig = getAuditLogConfig();
+    AuditLogConfig.checkLogRetentionSupported(
+        auditLogConfig,
+        OtelCollectorUtil.getCurrentTelemetryConfig(universe).getAuditLogConfig(),
+        Util.isKubernetesBasedUniverse(universe));
     if (modifiedExportTypes.contains(ExportType.AUDIT_LOGS)
         && auditLogConfig != null
         && auditLogConfig.isExportActive()
@@ -162,6 +166,18 @@ public class ExportTelemetryConfigParams extends UpgradeTaskParams {
         }
         if (metricsSinks.contains(exporterUuid) && !providerType.isAllowedForMetrics) {
           throw exporterNotAllowed(provider, providerType, "metrics", universe);
+        }
+        // All exporters share one yugabyte scrape job, so show_help is per universe. Without
+        // TYPE lines counters arrive untyped and Dynatrace's cumulativetodelta skips them.
+        if (metricsSinks.contains(exporterUuid)
+            && providerType == ProviderType.DYNATRACE
+            && !getMetricsExportConfig().isShowHelpEnabled()) {
+          throw new PlatformServiceException(
+              play.mvc.Http.Status.BAD_REQUEST,
+              String.format(
+                  "show_help cannot be false while metrics export to Dynatrace exporter '%s' (%s)"
+                      + " is configured on universe '%s'.",
+                  provider.getName(), exporterUuid, universe.getUniverseUUID()));
         }
         if (logSinks.contains(exporterUuid) && !providerType.isAllowedForLogs) {
           throw exporterNotAllowed(provider, providerType, "logs", universe);
@@ -271,9 +287,11 @@ public class ExportTelemetryConfigParams extends UpgradeTaskParams {
                 universe.getUniverseUUID(), OtelCollectorUtil.K8S_SUPPORTED_SCRAPE_TARGETS));
       }
 
-      // The collector sidecar can only scrape pod-local endpoints on K8s; there is no
-      // node-exporter or node-agent in the DB pods, so reject those targets up front instead of
-      // silently exporting nothing for them.
+      // The collector sidecar can only scrape pod-local endpoints on K8s; there is no node-agent in
+      // the DB pods, so reject its target up front instead of silently exporting nothing for it.
+      // NODE_EXPORT is accepted: pods that run the node_exporter sidecar export its metrics, and
+      // pods without it export none. As the only target, its scrape job is kept with a down
+      // target.
       Set<ScrapeConfigTargetType> unsupportedTargets =
           OtelCollectorUtil.getUnsupportedK8sScrapeTargets(getMetricsExportConfig());
       if (!unsupportedTargets.isEmpty()) {

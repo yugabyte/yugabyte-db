@@ -34,6 +34,8 @@
 namespace yb {
 
 int TEST_scan_trivial_expectation = -1;
+// The expectation applies only to tables that have a column with this name.
+const char* TEST_scan_trivial_column = "test_scan_trivial_r0";
 
 namespace docdb {
 
@@ -102,8 +104,9 @@ Result<ScanChoicesPtr> ScanChoices::Create(
   }
 
   auto test_scan_trivial_expectation = ANNOTATE_UNPROTECTED_READ(TEST_scan_trivial_expectation);
+  // The expectation is process-wide: skip concurrent scans of other tables, e.g. catalog ones.
   if (test_scan_trivial_expectation >= 0 &&
-      schema.num_key_columns() == 3 && schema.num_columns() == 3) {
+      schema.find_column(TEST_scan_trivial_column) != Schema::kColumnNotFound) {
     CHECK_EQ(bounds.trivial, test_scan_trivial_expectation != 0);
   }
 

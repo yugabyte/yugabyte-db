@@ -185,7 +185,7 @@ const isEmbeddedPerfAdvisorUiEnabled = (runtimeConfigs) =>
   runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.ENABLE_PA_COLLECTOR) &&
   runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.ENABLE_NEW_PERF_ADVISOR_UI);
 
-// Basic and advanced both store data locally. Online forwards everything elsewhere, so it has no
+// Basic and advanced both store data locally. Connected forwards everything elsewhere, so it has no
 // local data behind Monitoring's Perf Advisor views.
 const isPerformanceTabEnabled = (runtimeConfigs, paStatus) =>
   isEmbeddedPerfAdvisorUiEnabled(runtimeConfigs) &&
@@ -495,8 +495,7 @@ class UniverseDetail extends Component {
       showDeleteUniverseModal,
       showForceDeleteUniverseModal,
       showEnablePerfAdvisorModal,
-      showEnableAdvancedObservabilityModal,
-      showDisableAdvancedObservabilityModal,
+      showEditPerfAdvisorModal,
       showToggleUniverseStateModal,
       showToggleBackupModal,
       showEnableYSQLModal,
@@ -634,7 +633,7 @@ class UniverseDetail extends Component {
 
     const isEmbeddedPAEnabled = isEmbeddedPerfAdvisorUiEnabled(runtimeConfigs);
 
-    // Online mode is gated by its own flag, separate from enable_new_perf_advisor_ui.
+    // Connected mode is gated by its own flag, separate from enable_new_perf_advisor_ui.
     const isPaOnlineModeEnabled =
       isPACollectorEnabled &&
       runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.ENABLE_PA_ONLINE_MODE);
@@ -649,9 +648,17 @@ class UniverseDetail extends Component {
       !!isPATabEnabled &&
       ybaToPaServiceDetails?.data?.length > 0;
 
-    // Cluster Load and Advanced Metrics read Prometheus, which only advanced mode writes.
+    // Cluster Load reads Prometheus, which only advanced mode writes.
     const showClusterLoad =
       showPerfAdvisor && universePaRegistrationStatus?.data?.mode === PaRegistrationMode.ADVANCED;
+    // With yb.pa.advanced_metrics.enabled on, Perf Advisor's metrics view replaces Classic for a
+    // universe registered with Perf Advisor. Any other universe keeps Classic.
+    const showAdvancedMetrics =
+      showClassicMetrics &&
+      isEmbeddedPAEnabled &&
+      runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.PA_ADVANCED_METRICS) &&
+      ybaToPaServiceDetails?.data?.length > 0 &&
+      !!universePaRegistrationStatus?.data?.mode;
     const isLoaded = (state) => {
       const promiseState = state && getPromiseState(state);
       return !!promiseState && !promiseState.isInit() && !promiseState.isLoading();
@@ -665,7 +672,11 @@ class UniverseDetail extends Component {
           (ybaToPaServiceDetails?.data?.length > 0 && !isLoaded(universePaRegistrationStatus))));
     const isOnMonitoringPath = isMonitoringPath(location?.pathname);
     const showMonitoringTab =
-      showClassicMetrics || showQueries || showPerfAdvisor || isOnMonitoringPath;
+      showClassicMetrics ||
+      showQueries ||
+      showPerfAdvisor ||
+      showAdvancedMetrics ||
+      isOnMonitoringPath;
 
     const isAuditLogEnabled =
       runtimeConfigs?.data?.configEntries?.find(
@@ -849,8 +860,8 @@ class UniverseDetail extends Component {
       isUniverseStatusPending || isLockedByFailedRollback || isK8ActionsDisabled;
     const isUniverseRegisteredToPa =
       universePaRegistrationStatus?.data?.success && isNonEmptyArray(ybaToPaServiceDetails?.data);
-    // Enable Performance Monitoring registers the universe and Disable unregisters it. The
-    // Advanced Observability toggles re-register it in another mode.
+    // Enable Performance Monitoring registers the universe and Disable unregisters it. Edit
+    // re-registers it in another mode, or with another destination.
     const isPerfMonitoringDisabled =
       isUniverseStatusPending ||
       isActionFrozen(
@@ -859,7 +870,7 @@ class UniverseDetail extends Component {
           ? UNIVERSE_TASKS.UNREGISTER_UNIVERSE_FROM_PERF_ADVISOR
           : UNIVERSE_TASKS.REGISTER_UNIVERSE_TO_PERF_ADVISOR
       );
-    const isAdvancedObservabilityDisabled =
+    const isEditPerfMonitoringDisabled =
       isUniverseStatusPending ||
       isActionFrozen(allowedTasks, UNIVERSE_TASKS.REGISTER_UNIVERSE_TO_PERF_ADVISOR);
     const isPauseUniverseDisabled =
@@ -973,6 +984,7 @@ class UniverseDetail extends Component {
               timezone={currentUser.data.timezone}
               showClassicMetrics={showClassicMetrics}
               showQueries={showQueries}
+              showAdvancedMetrics={showAdvancedMetrics}
               showClusterLoad={showClusterLoad}
               showDatabases={showPerfAdvisor}
               registrationMode={universePaRegistrationStatus?.data?.mode}
@@ -2039,10 +2051,9 @@ class UniverseDetail extends Component {
                           </YBMenuItem>
                         </RbacValidator>
                       )}
-                    {isEmbeddedPAEnabled &&
+                    {(isEmbeddedPAEnabled || isPaOnlineModeEnabled) &&
                       !universePaused &&
-                      universePaRegistrationStatus?.data?.success &&
-                      !universePaRegistrationStatus?.data?.advancedObservability && (
+                      isUniverseRegisteredToPa && (
                         <RbacValidator
                           isControl
                           accessRequiredOn={{
@@ -2051,32 +2062,11 @@ class UniverseDetail extends Component {
                           }}
                         >
                           <YBMenuItem
-                            disabled={isAdvancedObservabilityDisabled}
-                            onClick={showEnableAdvancedObservabilityModal}
+                            disabled={isEditPerfMonitoringDisabled}
+                            onClick={showEditPerfAdvisorModal}
                           >
-                            <YBLabelWithIcon icon="fa fa-line-chart fa-fw">
-                              Enable Advanced Observability
-                            </YBLabelWithIcon>
-                          </YBMenuItem>
-                        </RbacValidator>
-                      )}
-                    {isEmbeddedPAEnabled &&
-                      !universePaused &&
-                      universePaRegistrationStatus?.data?.success &&
-                      universePaRegistrationStatus?.data?.advancedObservability && (
-                        <RbacValidator
-                          isControl
-                          accessRequiredOn={{
-                            onResource: uuid,
-                            ...ApiPermissionMap.REGISTER_UNIVERSE_TO_PERF_ADVISOR
-                          }}
-                        >
-                          <YBMenuItem
-                            disabled={isAdvancedObservabilityDisabled}
-                            onClick={showDisableAdvancedObservabilityModal}
-                          >
-                            <YBLabelWithIcon icon="fa fa-line-chart fa-fw">
-                              Disable Advanced Observability
+                            <YBLabelWithIcon icon="fa fa-pencil fa-fw">
+                              Edit Performance Monitoring
                             </YBLabelWithIcon>
                           </YBMenuItem>
                         </RbacValidator>
@@ -2322,18 +2312,12 @@ class UniverseDetail extends Component {
         <EnablePerfAdvisorModal
           open={
             showModal &&
-            [
-              'enablePerfAdvisorModal',
-              'enableAdvancedObservabilityModal',
-              'disableAdvancedObservabilityModal'
-            ].includes(visibleModal)
+            ['enablePerfAdvisorModal', 'editPerfAdvisorModal'].includes(visibleModal)
           }
           paModalIntention={
-            visibleModal === 'enableAdvancedObservabilityModal'
-              ? PerfAdvisorModalIntention.ENABLE_ADVANCED_OBSERVABILITY_ONLY
-              : visibleModal === 'disableAdvancedObservabilityModal'
-                ? PerfAdvisorModalIntention.DISABLE_ADVANCED_OBSERVABILITY_ONLY
-                : PerfAdvisorModalIntention.ENABLE_OR_DISABLE_PA_COLLECTOR
+            visibleModal === 'editPerfAdvisorModal'
+              ? PerfAdvisorModalIntention.EDIT_PA_COLLECTOR
+              : PerfAdvisorModalIntention.ENABLE_OR_DISABLE_PA_COLLECTOR
           }
           onClose={() => {
             closeModal();

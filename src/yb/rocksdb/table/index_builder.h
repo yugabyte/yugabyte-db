@@ -106,6 +106,7 @@ class IndexBuilder {
 };
 
 YB_STRONGLY_TYPED_BOOL(ShortenKeys);
+YB_STRONGLY_TYPED_BOOL(WriteCumulativeIndexEntryCounts);
 
 // This index builder builds space-efficient index block.
 //
@@ -227,20 +228,22 @@ class MultiLevelIndexBuilder : public IndexBuilder {
  public:
   MultiLevelIndexBuilder(
       const Comparator* comparator, const BlockBasedTableOptions& table_opt,
-      const yb::MemTrackerPtr& mem_tracker);
+      const yb::MemTrackerPtr& mem_tracker,
+      WriteCumulativeIndexEntryCounts write_cumulative_index_entry_counts);
 
   void AddIndexEntry(
       std::string* last_key_in_current_block,
       const Slice* first_key_in_next_block,
       const BlockHandle& block_handle) override {
     AddIndexEntry(
-        last_key_in_current_block, first_key_in_next_block, block_handle, ShortenKeys::kTrue);
+        last_key_in_current_block, first_key_in_next_block, IndexValue(block_handle),
+        ShortenKeys::kTrue);
   }
 
   void AddIndexEntry(
       std::string* last_key_in_current_block,
       const Slice* first_key_in_next_block,
-      const BlockHandle& block_handle,
+      const IndexValue& index_value,
       ShortenKeys shorten_keys);
 
   Status Finish(IndexBlocks* index_blocks) override {
@@ -266,6 +269,10 @@ class MultiLevelIndexBuilder : public IndexBuilder {
 
   const BlockBasedTableOptions& table_opt_;
 
+  // The flag's value when the file's index builder was created, passed to every level, so a file
+  // has counts in all of its upper-level entries or in none.
+  const WriteCumulativeIndexEntryCounts write_cumulative_index_entry_counts_;
+
   // Builder for an index block at the current level.
   std::unique_ptr<ShortenedIndexBuilder> current_level_index_block_builder_;
 
@@ -284,6 +291,10 @@ class MultiLevelIndexBuilder : public IndexBuilder {
   // Size of index blocks at the current level.
   size_t current_level_size_ = 0;
 
+  // Bottom-level SST index entries in the file through the last entry added at this level. Unused
+  // when rocksdb_write_cumulative_index_entry_counts is off.
+  uint64_t cumulative_entry_count_ = 0;
+
   struct IndexBlockInfo {
     // Whether the index block is ready for processing, other fields are only correct when
     // is_ready is true.
@@ -295,6 +306,9 @@ class MultiLevelIndexBuilder : public IndexBuilder {
     // First key for the next index block at the same level (only correct if has_next_block is
     // true).
     std::string next_block_first_key;
+    // Bottom-level SST index entries in the file through the end of this index block. Same caveat
+    // as cumulative_entry_count_.
+    uint64_t cumulative_entry_count = 0;
 
     bool IsReadyAndLast() const { return is_ready && !has_next_block; }
   };

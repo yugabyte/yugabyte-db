@@ -231,14 +231,16 @@ class XClusterSourceManager {
 
   Result<std::unique_ptr<XClusterCreateStreamsContext>> CreateStreamsForDbScoped(
       const std::vector<TableId>& table_ids, const LeaderEpoch& epoch, bool automatic_ddl_mode,
-      bool allow_hidden_table, bool is_wal_anchor);
+      bool allow_hidden_table, bool create_wal_anchors);
   Result<xrepl::StreamId> CreateNonTxnStreamForNewTable(
       const TableId& table_id, const LeaderEpoch& epoch, StdStatusCallback callback);
 
+  // Creates one stream per table, in the order of table_ids. With create_wal_anchors these are
+  // followed by one WAL anchor stream per table, in the same order.
   Result<std::unique_ptr<XClusterCreateStreamsContext>> CreateStreamsInternal(
       const std::vector<TableId>& table_ids, SysCDCStreamEntryPB::State state,
       cdc::StreamModeTransactional transactional, const LeaderEpoch& epoch,
-      bool automatic_ddl_mode, bool allow_hidden_table, bool is_wal_anchor);
+      bool automatic_ddl_mode, bool allow_hidden_table, bool create_wal_anchors);
 
   // Checkpoint the xCluster stream to the given location. Invokes callback with true if bootstrap
   // is required, and false is bootstrap is not required.

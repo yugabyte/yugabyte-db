@@ -31,6 +31,7 @@ import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.subtasks.CheckClusterConsistency;
 import com.yugabyte.yw.common.*;
 import com.yugabyte.yw.common.ConfigHelper;
+import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.alerts.MaintenanceService;
 import com.yugabyte.yw.common.alerts.SmtpData;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
@@ -206,6 +207,7 @@ public class HealthChecker {
   private final ConfigHelper configHelper;
 
   private final NodeAgentClient nodeAgentClient;
+  private final AeonMetricsExport aeonMetricsExport;
 
   // Cached health check interval in milliseconds.
   private volatile long healthCheckIntervalMs = 0L;
@@ -227,7 +229,8 @@ public class HealthChecker {
       MaintenanceService maintenanceService,
       YBClientService ybClientService,
       ConfigHelper configHelper,
-      NodeAgentClient nodeAgentClient) {
+      NodeAgentClient nodeAgentClient,
+      AeonMetricsExport aeonMetricsExport) {
     this(
         environment,
         config,
@@ -247,7 +250,8 @@ public class HealthChecker {
         maintenanceService,
         ybClientService,
         configHelper,
-        nodeAgentClient);
+        nodeAgentClient,
+        aeonMetricsExport);
   }
 
   HealthChecker(
@@ -269,7 +273,8 @@ public class HealthChecker {
       MaintenanceService maintenanceService,
       YBClientService ybClientService,
       ConfigHelper configHelper,
-      NodeAgentClient nodeAgentClient) {
+      NodeAgentClient nodeAgentClient,
+      AeonMetricsExport aeonMetricsExport) {
     this.environment = environment;
     this.config = config;
     this.platformScheduler = platformScheduler;
@@ -291,6 +296,7 @@ public class HealthChecker {
             connectivityCheckExecutor, confGetter, ybClientService, metricService);
     this.configHelper = configHelper;
     this.nodeAgentClient = nodeAgentClient;
+    this.aeonMetricsExport = aeonMetricsExport;
   }
 
   public void initialize() {
@@ -1043,14 +1049,16 @@ public class HealthChecker {
                               confGetter, nodeDetails, params.universe))
                       : nodeInfo.getYbHomeDir());
         }
-        // Check if any export is currently enabled in the universe.
+        // Check if any export is currently enabled in the universe, or the Aeon pipeline, which
+        // only VM collectors run so far.
         if (params.universe.getUniverseDetails().otelCollectorEnabled) {
           AuditLogConfig auditLogConfig = cluster.userIntent.auditLogConfig;
           QueryLogConfig queryLogConfig = cluster.userIntent.queryLogConfig;
           MetricsExportConfig metricsExportConfig = cluster.userIntent.metricsExportConfig;
           if (OtelCollectorUtil.isAuditLogExportEnabledInUniverse(auditLogConfig)
               || OtelCollectorUtil.isQueryLogExportEnabledInUniverse(queryLogConfig)
-              || OtelCollectorUtil.isMetricsExportEnabledInUniverse(metricsExportConfig)) {
+              || OtelCollectorUtil.isMetricsExportEnabledInUniverse(metricsExportConfig)
+              || (!nodeInfo.isK8s() && aeonMetricsExport.isOn(params.universe))) {
             nodeInfo.setOtelCollectorEnabled(true);
             nodeInfo.setOtelCollectorInstalled(
                 nodeInfo.isK8s()

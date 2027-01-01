@@ -114,6 +114,10 @@ public class RemoveNodeFromUniverse extends UniverseDefinitionTaskBase {
     }
     // Pick new only on first try.
     replacementMasterName = findReplacementMasterIfApplicable(universe, currentNode, isFirstTry());
+    // YBA pushes the universe key to the replacement master it starts.
+    if (replacementMasterName != null && checksUniverseKeyOnThisTry(universe)) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
   }
 
   private void freezeUniverseInTxn(Universe universe) {

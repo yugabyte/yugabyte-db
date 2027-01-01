@@ -28,11 +28,15 @@ activate_virtualenv
 
 # PEX virtual env build for other deployments.
 cd "$yb_devops_home/pex"
-docker build -t "$DOCKER_PEX_IMAGE_NAME" .
-# Execute the build_pex.sh script inside the built docker image
-# to generate the repaired PEX.
-docker run -v "$yb_devops_home:/code" -u "$UID:$(id -g $UID)" \
-"$DOCKER_PEX_IMAGE_NAME" -c "-r" "/code/python3_requirements_frozen.txt"
+# CI restores pexEnv from a cache. Its key must cover every input, or a stale pexEnv ships: pex/,
+# opscli/, bin/common.sh, python3_requirements_frozen.txt, and ../node-agent/{build.sh,proto,ybops}.
+if [[ ! -d pexEnv ]]; then
+  docker build -t "$DOCKER_PEX_IMAGE_NAME" .
+  # Execute the build_pex.sh script inside the built docker image
+  # to generate the repaired PEX.
+  docker run -v "$yb_devops_home:/code" -u "$UID:$(id -g $UID)" \
+  "$DOCKER_PEX_IMAGE_NAME" -c "-r" "/code/python3_requirements_frozen.txt"
+fi
 
 # Support bundle helper binaries are built here rather than committed. Cross-compiled for
 # every DB node arch, since the node's arch need not match this build host's.

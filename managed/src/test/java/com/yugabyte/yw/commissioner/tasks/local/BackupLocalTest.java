@@ -8,9 +8,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.common.ModelFactory;
-import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil;
@@ -21,14 +19,10 @@ import com.yugabyte.yw.forms.RestoreBackupParams;
 import com.yugabyte.yw.forms.RestoreBackupParams.BackupStorageInfo;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.Backup;
-import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
-import com.yugabyte.yw.models.YugawareProperty;
 import com.yugabyte.yw.models.configs.CustomerConfig;
-import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.NodeDetails;
-import com.yugabyte.yw.models.helpers.provider.LocalCloudInfo;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -86,25 +80,10 @@ public class BackupLocalTest extends LocalProviderUniverseTestBase {
             YbcBackupUtil.YBDB_PREVIEW_DUMP_WITH_DDL_SUPPORT_VERSION,
             true)
         < 0) {
-      ybVersion = YbcBackupUtil.YBDB_PREVIEW_DUMP_WITH_DDL_SUPPORT_VERSION;
-      log.info("Setting DB_VERSION to {} for testBackupsWithDDL", ybVersion);
-      downloadAndSetUpYBSoftware(os, arch, DDL_SUPPORT_URL, ybVersion);
-      ObjectNode releases =
-          (ObjectNode) YugawareProperty.get(ReleaseManager.CONFIG_TYPE.name()).getValue();
-      releases.set(ybVersion, getMetadataJson(ybVersion, false).get(ybVersion));
-      YugawareProperty.addConfigProperty(ReleaseManager.CONFIG_TYPE.name(), releases, "release");
-      ybBinPath = deriveYBBinPath(ybVersion);
-      LocalCloudInfo localCloudInfo = new LocalCloudInfo();
-      localCloudInfo.setDataHomeDir(
-          ((LocalCloudInfo) CloudInfoInterface.get(provider)).getDataHomeDir());
-      localCloudInfo.setYugabyteBinDir(ybBinPath);
-      localCloudInfo.setYbcBinDir(ybcBinPath);
-      ProviderDetails.CloudInfo cloudInfo = new ProviderDetails.CloudInfo();
-      cloudInfo.setLocal(localCloudInfo);
-      ProviderDetails providerDetails = new ProviderDetails();
-      providerDetails.setCloudInfo(cloudInfo);
-      provider.setDetails(providerDetails);
-      provider.update();
+      log.info(
+          "Setting DB_VERSION to {} for testBackupsWithDDL",
+          YbcBackupUtil.YBDB_PREVIEW_DUMP_WITH_DDL_SUPPORT_VERSION);
+      useDBVersion(YbcBackupUtil.YBDB_PREVIEW_DUMP_WITH_DDL_SUPPORT_VERSION, DDL_SUPPORT_URL);
     }
   }
 

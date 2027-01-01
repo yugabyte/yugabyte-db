@@ -31,7 +31,6 @@ public class TestPgRegressPgStatStatements extends BasePgRegressTest {
   }
 
   @Test
-  @BypassConnMgr(reason = BasePgSQLTest.GUC_REPLAY_AFFECTS_QUERIES_EXEC_RESULT)
   public void schedule() throws Exception {
     runPgRegressTest(new File(TestUtils.getBuildRootDir(),
                               "postgres_build/contrib/pg_stat_statements"),

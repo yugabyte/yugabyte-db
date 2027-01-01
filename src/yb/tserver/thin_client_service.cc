@@ -229,7 +229,7 @@ class ThinSession : public ClientSessionBase,
     auto session = std::make_shared<client::YBSession>(
         &client_, query->context().GetClientDeadline(), clock_, query->arena());
     session->SetForceConsistentRead(client::ForceConsistentRead::kTrue);
-    session->set_allow_local_calls_in_curr_thread(false);
+    session->set_local_call_thread_mode(rpc::LocalCallThreadMode::kThreadPool);
     CancelableScopeExit abort_se{[&session] { session->Abort(); }};
 
     if (has_read && has_read_time) {

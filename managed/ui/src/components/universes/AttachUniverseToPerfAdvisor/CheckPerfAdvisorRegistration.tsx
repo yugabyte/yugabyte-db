@@ -21,6 +21,7 @@ interface CheckPerfAdvisorRegistrationProps {
   // From UniverseDetail's redux registration status, which is per universe and refetched when a
   // PA task completes. The react-query entry below can hold another universe's or a pre-task mode.
   registrationMode?: PaRegistrationMode;
+  isAdvancedMetrics?: boolean;
 }
 
 export const CheckPerfAdvisorRegistration = ({
@@ -29,7 +30,8 @@ export const CheckPerfAdvisorRegistration = ({
   timezone,
   apiUrl,
   paUuid,
-  registrationMode
+  registrationMode,
+  isAdvancedMetrics
 }: CheckPerfAdvisorRegistrationProps) => {
   const { t } = useTranslation();
   // The universe page has already loaded this universe's registration into redux; start from it
@@ -48,7 +50,10 @@ export const CheckPerfAdvisorRegistration = ({
       enabled: isNonEmptyString(paUuid) && isNonEmptyString(universeUuid)
     }
   );
-  const registrationStatus = !!getUniversePaRegistrationStatus.data?.success;
+  // With collection OFF there is no troubleshooting, but PA metrics still render.
+  const registrationStatus =
+    !!getUniversePaRegistrationStatus.data?.success ||
+    getUniversePaRegistrationStatus.data?.mode === PaRegistrationMode.OFF;
 
   if (
     getUniversePaRegistrationStatus.isLoading ||
@@ -73,6 +78,7 @@ export const CheckPerfAdvisorRegistration = ({
         apiUrl={apiUrl}
         registrationStatus={registrationStatus}
         registrationMode={registrationMode}
+        isAdvancedMetrics={isAdvancedMetrics}
       />
     )
   );

@@ -554,9 +554,6 @@ extern void YBCRestartWriteTransaction(void);
 typedef void (*YbTxnRestartCallback) (void *arg);
 extern void YbRegisterTxnRestartCallback(YbTxnRestartCallback callback, void *arg);
 
-extern void YbSetTxnUsesTempRel(void);
-extern void YBMarkTxnUsesTempRelAndSetTxnId();
-extern bool YbCurrentTxnUsesTempRel(void);
 extern void YbBeginInternalSubTransactionForReadCommittedStatement();
 
 /*

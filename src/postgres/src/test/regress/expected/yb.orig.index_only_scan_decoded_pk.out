@@ -1525,19 +1525,19 @@ SELECT id, v FROM t_colocated WHERE v >= 10 AND v < 15 ORDER BY v;
 
 -- Test: filter on decoded PK should not push down on colocated table.
 :explain SELECT id FROM t_colocated WHERE v = 5 AND id > 50;
-                    QUERY PLAN                    
---------------------------------------------------
- Index Scan using t_colocated_pkey on t_colocated
-   Index Cond: (id > 50)
-   Storage Filter: (v = 5)
+                     QUERY PLAN                     
+----------------------------------------------------
+ Index Only Scan using t_colocated_v on t_colocated
+   Index Cond: (v = 5)
+   Filter: (id > 50)
 (3 rows)
 
 -- Test: fallback to another scan type when non-index column is needed.
 :explain SELECT id, extra FROM t_colocated WHERE v = 5;
-        QUERY PLAN         
----------------------------
- Seq Scan on t_colocated
-   Storage Filter: (v = 5)
+                  QUERY PLAN                   
+-----------------------------------------------
+ Index Scan using t_colocated_v on t_colocated
+   Index Cond: (v = 5)
 (2 rows)
 
 DROP TABLE t_colocated CASCADE;

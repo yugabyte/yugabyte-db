@@ -2,7 +2,7 @@ title: PerfAdvisorEndpoint
 description: |
   PerfAdvisorEndpoint
 
-  An external Perf Advisor that a universe registered in online mode forwards its collected data to.
+  An external Perf Advisor that a universe registered in connected mode forwards its collected data to.
 type: object
 properties:
   info:

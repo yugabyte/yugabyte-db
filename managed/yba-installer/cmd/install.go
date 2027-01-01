@@ -54,6 +54,7 @@ var installCmd = &cobra.Command{
 		state.Services.PerfAdvisor = viper.GetBool("perfAdvisor.enabled")
 		state.Services.NodeExporter = viper.GetBool("nodeExporter.enabled")
 		state.Services.ByocApiProxy = viper.GetBool("byocApiProxy.enabled")
+		state.Services.OtelCollector = viper.GetBool("otelCollector.enabled")
 		state.Services.Platform = true
 		if err := state.TransitionStatus(ybactlstate.InstallingStatus); err != nil {
 			log.Fatal("failed to start install: " + err.Error())

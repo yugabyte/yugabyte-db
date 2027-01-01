@@ -1388,6 +1388,8 @@ WHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0;
 ALTER EXTENSION postgres_fdw ADD TEXT SEARCH CONFIGURATION public.custom_search;
 -- however, that doesn't flush the shippability cache, so do a quick reconnect
 \c -
+-- YB: with connection manager \c - can reuse a pooled backend with a stale cache; ALTER SERVER flushes it in every backend.
+ALTER SERVER loopback OPTIONS (SET extensions 'postgres_fdw'); -- YB
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1
 WHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0;

@@ -3,6 +3,7 @@
 package com.yugabyte.yw.models.helpers;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -14,6 +15,7 @@ import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.helpers.provider.GCPCloudInfo;
+import com.yugabyte.yw.models.helpers.provider.OCICloudInfo;
 import com.yugabyte.yw.models.helpers.provider.OnPremCloudInfo;
 import java.util.Arrays;
 import java.util.List;
@@ -178,5 +180,46 @@ public class CloudInfoInterfaceFederationTest extends FakeDBApplication {
     assertTrue(!target(CloudType.aws, S3_AUDIENCE, null).isUsable());
     assertTrue(!target(CloudType.gcp, null, null).isUsable());
     assertTrue(!target(null, GCS_AUDIENCE, null).isUsable());
+  }
+
+  /** OCI carries its targets as the list alone: federation on OCI never had flat fields. */
+  @Test
+  public void testOciProviderResolvesItsTargetListOnlyWhenEnabled() {
+    Provider provider = ModelFactory.ociProvider(customer);
+    OCICloudInfo info = CloudInfoInterface.get(provider);
+    info.enableFederatedIam = true;
+    assertTrue(CloudInfoInterface.getCrossCloudFederationTargets(provider).isEmpty());
+    info.crossCloudFederationTargets = List.of(target(CloudType.gcp, GCS_AUDIENCE, null));
+    assertEquals(Set.of(CloudType.gcp), targetClouds(provider));
+    assertEquals(
+        GCS_AUDIENCE,
+        CloudInfoInterface.getCrossCloudFederationTarget(provider, CloudType.gcp).audience);
+    info.enableFederatedIam = false;
+    assertTrue(CloudInfoInterface.getCrossCloudFederationTargets(provider).isEmpty());
+  }
+
+  @Test
+  public void testOciIdentityDomainUrlIsTrimmedAndOnlyOnOciAndOnPrem() {
+    String url = "https://idcs-abc123.identity.oraclecloud.com";
+    Provider provider = ModelFactory.ociProvider(customer);
+    OCICloudInfo info = CloudInfoInterface.get(provider);
+    info.ociIdentityDomainUrl = "  " + url + " ";
+    assertEquals(url, CloudInfoInterface.getOciIdentityDomainUrl(provider));
+    info.ociIdentityDomainUrl = "   ";
+    assertNull(CloudInfoInterface.getOciIdentityDomainUrl(provider));
+    info.ociIdentityDomainUrl = null;
+    assertNull(CloudInfoInterface.getOciIdentityDomainUrl(provider));
+    Provider aws = ModelFactory.awsProvider(customer);
+    assertNull(CloudInfoInterface.getOciIdentityDomainUrl(aws));
+    assertNull(CloudInfoInterface.getOciIdentityDomainUrl(ModelFactory.gcpProvider(customer)));
+    Provider onprem = ModelFactory.onpremProvider(customer);
+    assertNull(CloudInfoInterface.getOciIdentityDomainUrl(onprem));
+    assertFalse(CloudInfoInterface.isGcpTargetForOciNodes(onprem));
+    ((OnPremCloudInfo) CloudInfoInterface.get(onprem)).ociIdentityDomainUrl = " " + url + " ";
+    assertEquals(url, CloudInfoInterface.getOciIdentityDomainUrl(onprem));
+    // The URL is what declares an on-prem provider's gcp target to be for OCI nodes.
+    assertTrue(CloudInfoInterface.isGcpTargetForOciNodes(onprem));
+    assertTrue(CloudInfoInterface.isGcpTargetForOciNodes(provider));
+    assertFalse(CloudInfoInterface.isGcpTargetForOciNodes(aws));
   }
 }

@@ -60,6 +60,12 @@ public class UpdateKubernetesDiskSize extends EditKubernetesUniverse {
     return true;
   }
 
+  // The disk resize pushes no universe key, so it needs no KMS check.
+  @Override
+  protected boolean rollsMasterPods(Universe universe) {
+    return false;
+  }
+
   @Override
   public void run() {
     try {

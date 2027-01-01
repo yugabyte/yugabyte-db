@@ -56,7 +56,6 @@ static void yb_check_invalid_indexes();
 static void yb_check_installed_extensions();
 static void yb_check_anon_security_labels();
 static const char *yb_anon_upgrade_steps(void);
-static void yb_check_pgcrypto_schema();
 static void yb_check_yb_role_prefix();
 static void yb_check_removed_renamed_catalog_acls();
 static void yb_check_stale_acl_grantors();
@@ -796,7 +795,6 @@ check_and_dump_old_cluster(void)
 	yb_check_installed_extensions();
 	if (GET_MAJOR_VERSION(old_cluster.major_version) <= 1100)
 		yb_check_anon_security_labels();
-	yb_check_pgcrypto_schema();
 	yb_check_yb_role_prefix();
 	yb_check_removed_renamed_catalog_acls();
 	yb_check_stale_acl_grantors();
@@ -3187,6 +3185,7 @@ yb_check_installed_extensions()
 								"'anon',"
 								"'cube',"
 								"'earthdistance',"
+								"'citext',"
 								"'yb_ycql_utils') "
 								"AND extname != 'pg_stat_monitor' "
 								/*
@@ -3421,72 +3420,6 @@ yb_check_anon_security_labels()
 	}
 
 	termPQExpBuffer(&restore);
-}
-
-/*
- * yb_check_pgcrypto_schema()
- *
- * Check that pgcrypto is not installed in the pg_catalog schema.
- * TODO(#37781): remove once pg19 is master; PG15 sources cannot have it.
- */
-static void
-yb_check_pgcrypto_schema()
-{
-	int			dbnum;
-	bool		found = false;
-
-	prep_status("Checking for extensions in conflicting schemas");
-
-	for (dbnum = 0; dbnum < old_cluster.dbarr.ndbs; dbnum++)
-	{
-		PGresult   *res;
-		int			ntups;
-		int			rowno;
-		int			i_extname;
-		int			i_nspname;
-		bool		db_used = false;
-		DbInfo	   *active_db = &old_cluster.dbarr.dbs[dbnum];
-		PGconn	   *conn = connectToServer(&old_cluster, active_db->db_name);
-
-		/* Find pgcrypto extension installed in pg_catalog schema */
-		res = executeQueryOrDie(conn,
-								"SELECT e.extname, n.nspname "
-								"FROM pg_extension e "
-								"JOIN pg_namespace n ON e.extnamespace = n.oid "
-								"WHERE e.extname = 'pgcrypto' "
-								"AND n.nspname = 'pg_catalog'");
-		ntups = PQntuples(res);
-		i_extname = PQfnumber(res, "extname");
-		i_nspname = PQfnumber(res, "nspname");
-
-		for (rowno = 0; rowno < ntups; rowno++)
-		{
-			found = true;
-			if (!db_used)
-			{
-				pg_log(PG_REPORT, "In database: %s", active_db->db_name);
-				db_used = true;
-			}
-			pg_log(PG_REPORT, "  %s installed in %s schema",
-					PQgetvalue(res, rowno, i_extname),
-					PQgetvalue(res, rowno, i_nspname));
-		}
-
-		PQclear(res);
-		PQfinish(conn);
-	}
-
-	if (found)
-	{
-		yb_fatal("Your installation contains the 'pgcrypto' extension in the\n"
-				"conflicting 'pg_catalog' schema. To proceed with the upgrade, please\n"
-				"uninstall the extension using DROP EXTENSION, and reinstall it into\n"
-				"a different schema (e.g. public).");
-	}
-	else
-	{
-		check_ok();
-	}
 }
 
 /*

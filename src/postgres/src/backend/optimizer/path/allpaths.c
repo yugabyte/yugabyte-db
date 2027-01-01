@@ -6057,6 +6057,124 @@ ybTracePathList(PlannerInfo *root, List *pathList, char *msg)
 	pfree(buf.data);
 }
 
+/*
+ * Path counterpart of explain.c's plan_is_disabled(): a path is itself
+ * disabled when its disabled_nodes exceeds the sum over its children.
+ * Bitmap heap/table paths are leaves here because their costing does not
+ * add bitmapqual's count.
+ */
+static bool
+ybPathIsDisabled(Path *path)
+{
+	int			child_disabled_nodes = 0;
+	ListCell   *lc;
+
+	if (path->disabled_nodes == 0)
+		return false;
+
+	switch (nodeTag(path))
+	{
+		case T_NestPath:
+		case T_MergePath:
+		case T_HashPath:
+			child_disabled_nodes =
+				((JoinPath *) path)->outerjoinpath->disabled_nodes +
+				((JoinPath *) path)->innerjoinpath->disabled_nodes;
+			break;
+		case T_AppendPath:
+			foreach(lc, ((AppendPath *) path)->subpaths)
+				child_disabled_nodes += ((Path *) lfirst(lc))->disabled_nodes;
+			break;
+		case T_MergeAppendPath:
+			foreach(lc, ((MergeAppendPath *) path)->subpaths)
+				child_disabled_nodes += ((Path *) lfirst(lc))->disabled_nodes;
+			break;
+		case T_CustomPath:
+			foreach(lc, ((CustomPath *) path)->custom_paths)
+				child_disabled_nodes += ((Path *) lfirst(lc))->disabled_nodes;
+			break;
+		case T_SetOpPath:
+			child_disabled_nodes =
+				((SetOpPath *) path)->leftpath->disabled_nodes +
+				((SetOpPath *) path)->rightpath->disabled_nodes;
+			break;
+		case T_RecursiveUnionPath:
+			child_disabled_nodes =
+				((RecursiveUnionPath *) path)->leftpath->disabled_nodes +
+				((RecursiveUnionPath *) path)->rightpath->disabled_nodes;
+			break;
+		case T_SubqueryScanPath:
+			child_disabled_nodes =
+				((SubqueryScanPath *) path)->subpath->disabled_nodes;
+			break;
+		case T_MaterialPath:
+			child_disabled_nodes =
+				((MaterialPath *) path)->subpath->disabled_nodes;
+			break;
+		case T_MemoizePath:
+			child_disabled_nodes =
+				((MemoizePath *) path)->subpath->disabled_nodes;
+			break;
+		case T_GatherPath:
+			child_disabled_nodes =
+				((GatherPath *) path)->subpath->disabled_nodes;
+			break;
+		case T_GatherMergePath:
+			child_disabled_nodes =
+				((GatherMergePath *) path)->subpath->disabled_nodes;
+			break;
+		case T_ProjectionPath:
+			child_disabled_nodes =
+				((ProjectionPath *) path)->subpath->disabled_nodes;
+			break;
+		case T_ProjectSetPath:
+			child_disabled_nodes =
+				((ProjectSetPath *) path)->subpath->disabled_nodes;
+			break;
+		case T_SortPath:
+		case T_IncrementalSortPath:
+			child_disabled_nodes =
+				((SortPath *) path)->subpath->disabled_nodes;
+			break;
+		case T_GroupPath:
+			child_disabled_nodes =
+				((GroupPath *) path)->subpath->disabled_nodes;
+			break;
+		case T_UniquePath:
+			child_disabled_nodes =
+				((UniquePath *) path)->subpath->disabled_nodes;
+			break;
+		case T_AggPath:
+			child_disabled_nodes =
+				((AggPath *) path)->subpath->disabled_nodes;
+			break;
+		case T_GroupingSetsPath:
+			child_disabled_nodes =
+				((GroupingSetsPath *) path)->subpath->disabled_nodes;
+			break;
+		case T_WindowAggPath:
+			child_disabled_nodes =
+				((WindowAggPath *) path)->subpath->disabled_nodes;
+			break;
+		case T_LockRowsPath:
+			child_disabled_nodes =
+				((LockRowsPath *) path)->subpath->disabled_nodes;
+			break;
+		case T_ModifyTablePath:
+			child_disabled_nodes =
+				((ModifyTablePath *) path)->subpath->disabled_nodes;
+			break;
+		case T_LimitPath:
+			child_disabled_nodes =
+				((LimitPath *) path)->subpath->disabled_nodes;
+			break;
+		default:
+			break;
+	}
+
+	return path->disabled_nodes > child_disabled_nodes;
+}
+
 void
 ybTracePath(PlannerInfo *root, Path *path, char *msg)
 {
@@ -6139,7 +6257,8 @@ ybTracePath(PlannerInfo *root, Path *path, char *msg)
 			ptype = "CustomScan";
 			break;
 		case T_NestPath:
-			ptype = "NestLoop";
+			ptype = yb_is_nestloop_batched((NestPath *) path) ?
+				"YbBatchedNestLoop" : "NestLoop";
 			join = true;
 			break;
 		case T_MergePath:
@@ -6222,7 +6341,9 @@ ybTracePath(PlannerInfo *root, Path *path, char *msg)
 	}
 
 	appendStringInfoSpaces(&buf, 2);
-	appendStringInfo(&buf, "%s (NODE %u , hinted = %s)\n", ptype, path->ybUniqueId, path->ybIsHinted ? "true" : "false");
+	appendStringInfo(&buf, "%s (NODE %u , hinted = %s , prohibited join = %s)\n",
+					 ptype, path->ybUniqueId, path->ybIsHinted ? "true" : "false",
+					 path->ybHasProhibitedJoin ? "true" : "false");
 
 	if (index)
 	{
@@ -6240,6 +6361,10 @@ ybTracePath(PlannerInfo *root, Path *path, char *msg)
 			appendStringInfo(&buf, "YbMergeScanInfo: merge_scan_info=%s\n", pretty);
 		}
 	}
+
+	appendStringInfoSpaces(&buf, 4);
+	appendStringInfo(&buf, "disabled = %s , disabled nodes = %d\n",
+					 ybPathIsDisabled(path) ? "true" : "false", path->disabled_nodes);
 
 	appendStringInfoSpaces(&buf, 4);
 	appendStringInfo(&buf, "parallel aware = %s , parallel safe = %s, parallel workers = %d\n",

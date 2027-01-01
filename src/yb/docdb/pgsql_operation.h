@@ -40,6 +40,9 @@ YB_STRONGLY_TYPED_BOOL(IsUpsert);
 
 bool ShouldYsqlPackRow(bool has_cotable_id);
 
+// Returns the time a read should stop at: ysql_scan_deadline_margin_ms before its deadline.
+CoarseTimePoint StopScanTime(const ReadOperationData& data);
+
 class PgsqlWriteOperation :
     public DocOperationBase<DocOperationType::PGSQL_WRITE_OPERATION, PgsqlWriteRequestMsg>,
     public DocExprExecutor {

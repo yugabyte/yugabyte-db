@@ -1304,10 +1304,10 @@ public class AlertController extends AuthenticatedController {
       boolean testAlertPrefix) {
 
     TestAlertSettings settings = alertTemplateDescription.getTestAlertSettings();
-    if (settings.getCustomMessage() != null) {
-      return settings.getCustomMessage();
+    String messageTemplate = settings.getCustomMessage();
+    if (messageTemplate == null) {
+      messageTemplate = alertTemplateDescription.getAnnotations().get("summary");
     }
-    String messageTemplate = alertTemplateDescription.getAnnotations().get("summary");
     AlertTemplateSubstitutor<Alert> alertTemplateSubstitutor =
         new AlertTemplateSubstitutor<>(alert);
     String message = alertTemplateSubstitutor.replace(messageTemplate);

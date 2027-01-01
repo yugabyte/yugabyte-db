@@ -56,14 +56,14 @@ The file is `quiescent_marker` in the WAL directory, next to the bootstrap state
 
 ## Entering the mode
 
-A replica enters the mode after nothing was appended to its log for `quiescent_tablet_idle_sec` (default 86400, 24 hours). `TSTabletManager` keeps a priority queue of tablets ordered by when each could enter the mode: its last append time plus the idle period. A background task wakes for the earliest one, and at least once a minute, or once per idle period if that is shorter, to pick up new tablets and `quiescent_tablet_idle_sec` raised from 0. It starts only after the tserver has processed a master heartbeat response: until then xCluster reports no WAL retention, so a producer tablet could delete WAL that its consumer still needs. Queued check times are not recomputed when a flag changes, so lowering `quiescent_tablet_idle_sec` or enabling `enable_quiescent_tablets` reaches an existing tablet at its next queued check, up to one old idle period later. It calls `TabletPeer::MaybeEnterQuiescentMode` for each due tablet, which tries to enter and returns the tablet's next check time. A failed attempt is retried after another idle period.
+A replica enters the mode after nothing was appended to its log for `quiescent_tablet_idle_sec` (default 86400, 24 hours). `TSTabletManager` keeps a priority queue of tablets ordered by when each could enter the mode: its last append time plus the idle period. A background task wakes for the earliest one, and at least once a minute, or once per idle period if that is shorter, to pick up new tablets and `quiescent_tablet_idle_sec` raised from 0. It starts only after the tserver has processed a master heartbeat response: until then xCluster reports no WAL retention, so a producer tablet could delete WAL that its consumer still needs. Queued check times are not recomputed when a flag changes, so lowering `quiescent_tablet_idle_sec` or enabling `enable_quiescent_tablets` reaches an existing tablet at its next queued check, up to one old idle period later. It calls `TabletPeer::MaybeEnterQuiescentMode` for each due tablet, which tries to enter and returns the tablet's next check time. A failed attempt is retried after another idle period, except a failed precondition 4, which is retried after at most 5 seconds: the replica asks its own log to sync L, and peers report their fsyncs within a few heartbeats. An idle log is synced only on request, for example after bootstrap replayed it. Leaders, like followers, start a background fsync of an overdue WAL with each request they prepare (`enable_wal_sync_on_consensus_update`).
 
 **Preconditions**, all checked on the replica in `TabletPeer::EnterQuiescentMode`:
 
 1. The tablet is neither the sys catalog nor a transaction status tablet (see [Scope](#scope-and-open-questions)).
 2. Committed op id and last received op id are both L, and no operations are pending. An operation stays in the operation tracker until it is applied, so this also means L was applied.
 3. No Raft config change is pending.
-4. Every peer has L. The leader tracks this as `all_replicated_op_id` in `PeerMessageQueue` and, while the AutoFlag is on, sends it in `ConsensusRequestPB.all_replicated_op_id`. A peer behind L could otherwise only catch up through remote bootstrap. So a peer that stays down keeps the tablet out of the mode until it is removed from the config, after `follower_unavailable_considered_failed_sec`.
+4. Every peer, the leader included, fsynced L. A peer behind L could otherwise only catch up through remote bootstrap, and with 2 voters not even that: the leader cannot commit the NoOp of its term, so it can neither evict the peer nor add another (#40470). Having received L is not enough, since with `durable_wal_write=false` a peer acks L before fsync and loses it in a power loss. While the AutoFlag is on, each follower reports its last fsynced op in `ConsensusStatusPB.last_durable`. The leader counts it only when the peer's log is a prefix of its own, and sends the minimum over the peers and its own log in `ConsensusRequestPB.all_durable_op_id`. Since L is committed, that op covers L when it is not earlier than L in term or index. `all_replicated_op_id` is no longer sent. A peer that stays down keeps the tablet out of the mode until it is removed from the config, after `follower_unavailable_considered_failed_sec`.
 5. The transaction participant has loaded the transactions from the intents DB after start, and has none, including applied ones still waiting for intent cleanup.
 6. No CDC or xCluster streams on the tablet: the xCluster and CDC retention index (`Log::GetXReplMinReplicatedIndex`) is unset, and there is no table-level WAL retention (`wal_retention_secs`, which CDC stream setup sets).
 7. No log anchors: remote bootstrap sessions and split parents anchor the segments.
@@ -106,7 +106,7 @@ If the WAL directory has a marker, bootstrap treats the tablet as existing even 
 
 ## Running with no segments
 
-`Log::Init` loads the marker and sets the last appended and last synced op ids to L. Remote bootstrap waits on them in `WaitForSafeOpIdToApply`. The first background sync that `Log::WalState` starts marks L durable, which memtable flushes wait for.
+`Log::Init` loads the marker and sets the last appended, last synced and last durable op ids to L. Remote bootstrap waits on the first two in `WaitForSafeOpIdToApply`. Memtable flushes and precondition 4 on peers wait for L to be durable.
 
 **Lookup of L.** `LogCache::Init` keeps only the next index, and a cache miss used to fall back to `LogReader::LookupOpId`. After an election the first AppendEntries needs L as its preceding op. If that lookup failed, peers would be sent to remote bootstrap. `LogCache::LookupOpId` now calls `Log::LookupOpId`, which answers for L from the marker.
 
@@ -150,7 +150,6 @@ A CDC or xCluster stream created on a quiescent tablet reads ops after L. One th
 Open questions:
 
 - [x] Default for `quiescent_tablet_idle_sec`: 24 hours, a conservative start while the feature bakes in master. Each entry flushes memtables and so creates small SST files. A tablet written about once per idle period enters and leaves the mode every period.
-- [ ] With `durable_wal_write=false`, a peer can ack L before fsync. After an OS crash it may lose L and need remote bootstrap. Is that acceptable as the fallback?
 - [ ] Allow CDC and xCluster streams whose checkpoints are all at or past L. Reads from checkpoint L also need the lookup of L.
 - [ ] Add a flag that keeps segments for debugging with `log-dump`. The marker already allows segments up to L to remain.
 

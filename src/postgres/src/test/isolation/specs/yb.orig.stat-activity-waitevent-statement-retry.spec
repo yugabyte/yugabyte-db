@@ -15,9 +15,6 @@ teardown
 }
 
 session "s1"
-setup {
-  SET yb_transaction_priority_lower_bound = 0.6;
-}
 
 step "s1a" { BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ; }
 step "s1b" { SELECT * FROM foo WHERE k = 1 FOR UPDATE; }
@@ -56,9 +53,6 @@ step "s1c" {
 step "s1d"	{ COMMIT; }
 
 session "s2"
-setup {
-  SET yb_transaction_priority_upper_bound = 0.4;
-}
 
 step "s2a" { BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ; }
 step "s2b" { update foo set v=10 where k=1; }

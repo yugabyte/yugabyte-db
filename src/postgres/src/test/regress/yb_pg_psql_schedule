@@ -1,0 +1,6 @@
+# src/test/regress/yb_pg_psql_schedule
+#
+####################################################################################################
+# This testsuite contains testcases ported from postgres psql regression tests.
+####################################################################################################
+test: psql_crosstab

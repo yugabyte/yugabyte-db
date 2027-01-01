@@ -115,7 +115,31 @@ func GetOSInfo() (*OSInfo, error) {
 	return info, nil
 }
 
+// rhelFamilyIDs are the os-release ID values of distributions in the RHEL family that may not
+// advertise "rhel" in ID or ID_LIKE. For example, Oracle Linux reports ID=ol and ID_LIKE=fedora.
+var rhelFamilyIDs = map[string]struct{}{
+	"rhel":      {},
+	"centos":    {},
+	"almalinux": {},
+	"rocky":     {},
+	"ol":        {},
+	"fedora":    {},
+}
+
+// IsRhel9 returns true if the OS belongs to the RHEL family (RHEL, AlmaLinux, Rocky, Oracle Linux,
+// etc.) and the major version is 9.
 func IsRhel9(osInfo *OSInfo) bool {
-	return (strings.Contains(osInfo.Family, "rhel") || strings.Contains(osInfo.ID, "rhel")) &&
-		osInfo.Version == "9"
+	if osInfo == nil || osInfo.Version != "9" {
+		return false
+	}
+	if _, ok := rhelFamilyIDs[osInfo.ID]; ok {
+		return true
+	}
+	// ID_LIKE is a space separated list of IDs.
+	for _, like := range strings.Fields(osInfo.Family) {
+		if _, ok := rhelFamilyIDs[like]; ok {
+			return true
+		}
+	}
+	return false
 }

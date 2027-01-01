@@ -798,11 +798,12 @@ TEST_F(GeoTransactionsTest, YB_DISABLE_TEST_IN_TSAN(TestPreferredZone)) {
   auto table_uuids = std::vector<TabletId>(tablet_uuid_set.begin(), tablet_uuid_set.end());
 
   current_version = WaitForStatusTabletsVersionForCreate(current_version);
-  WaitForLoadBalanceCompletion();
-
+  // Don't wait for the load balancer: the new tablets' hinted elections already put their leaders
+  // in region 1, the tablespace's preferred region, so it may have no leader moves to make.
   auto status_tablet_ids = ASSERT_RESULT(GetStatusTablets(1, ExpectedLocality::kLocal));
-  ValidateAllTabletLeaderInZone(table_uuids, 1);
-  ValidateAllTabletLeaderInZone(status_tablet_ids, 1);
+  ASSERT_OK(WaitFor([&] {
+    return AllTabletLeaderInZone(table_uuids, 1) && AllTabletLeaderInZone(status_tablet_ids, 1);
+  }, kWaitLeaderDistributionTimeout, "Timeout waiting for leaders in region 1"));
 
   ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 SET TABLESPACE tablespace2", table_name));
 

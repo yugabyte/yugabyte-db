@@ -181,11 +181,11 @@ void SnapshotState::DeleteAborted(const Status& status) {
 }
 
 void SnapshotState::PrepareOperations(TabletSnapshotOperations* out) {
-  DoPrepareOperations([this, out](const TabletData& tablet, int64_t serial_no) -> bool {
+  DoPrepareOperations([this, out](const TabletData& tablet, int64_t serial_no) -> PrepareResult {
     if (Throttler().Throttle()) {
       VLOG_WITH_PREFIX(4)
           << "Skip operation " << initial_state() << " for " << tablet.id << " because of throttle";
-      return false;
+      return PrepareResult::kStop;
     }
     out->push_back(TabletSnapshotOperation {
       .tablet_id = tablet.id,
@@ -196,7 +196,7 @@ void SnapshotState::PrepareOperations(TabletSnapshotOperations* out) {
       .serial_no = serial_no,
     });
     VLOG_WITH_PREFIX(4) << "Add operation: " << out->back().ToString();
-    return true;
+    return PrepareResult::kScheduled;
   });
 }
 

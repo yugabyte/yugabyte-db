@@ -108,6 +108,14 @@ func (config *Config) String(key string) string {
 	return config.viperInstance.GetString(key)
 }
 
+// StringSlice returns the list value against a key in the config.
+// Returns an empty list if the key is absent in the config.
+func (config *Config) StringSlice(key string) []string {
+	config.rwLock.RLock()
+	defer config.rwLock.RUnlock()
+	return config.viperInstance.GetStringSlice(key)
+}
+
 // Returns the value against a key in the config.
 func (config *Config) Bool(key string) bool {
 	config.rwLock.RLock()
@@ -151,6 +159,21 @@ func (config *Config) CompareAndUpdate(key string, expected, val any) (bool, err
 		}
 	}
 	return false, err
+}
+
+// Reload re-reads the config file, dropping what this process loaded or set earlier. A fresh viper
+// is needed, as values from Set live in viper's override layer, which shadows the file.
+func (config *Config) Reload() error {
+	config.rwLock.Lock()
+	defer config.rwLock.Unlock()
+	instance := viper.New()
+	instance.SetConfigType("yml")
+	instance.SetConfigFile(config.viperInstance.ConfigFileUsed())
+	if err := instance.ReadInConfig(); err != nil {
+		return fmt.Errorf("Error reading the config file - %s", err.Error())
+	}
+	config.viperInstance = instance
+	return nil
 }
 
 // Removes the given from the config file.

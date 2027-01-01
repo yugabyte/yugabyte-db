@@ -226,11 +226,11 @@ order by
  (a <= 500)  |                    |                                     |       500 |         1 | Distinct Index Only Scan | i_r_a      |  25 |   1
  (a <= 500)  |                    |                                     |      5000 |         2 | Index Only Scan          | i_r_a      |  22 |   1
  (b <= 500)  | ((b % 100) <= 33)  | (non_pushable((b)::bigint) <= 500)  |        56 |         1 | Index Only Scan          | i_r_b      |   9 |   1
- (pk <= 500) | ((pk % 100) <= 33) | (non_pushable((pk)::bigint) <= 500) |        56 |         1 | Index Scan               | r_pkey     |   3 |   1
+ (pk <= 500) | ((pk % 100) <= 33) | (non_pushable((pk)::bigint) <= 500) |        56 |         2 | Index Scan               | r_pkey     |   3 |   1
  (b <= 500)  | ((b % 100) <= 33)  | (non_pushable((b)::bigint) <= 500)  |        56 |         3 | Index Scan               | i_r_b      |   6 |   1
  (pk <= 500) | ((pk % 100) <= 33) |                                     |       167 |         1 | Bitmap Index Scan        | r_pkey     |  11 |   1
  (b <= 500)  | ((b % 100) <= 33)  |                                     |       167 |         2 | Index Only Scan          | i_r_b      |   8 |   1
- (pk <= 500) | ((pk % 100) <= 33) |                                     |       167 |         2 | Index Scan               | r_pkey     |   2 |   1
+ (pk <= 500) | ((pk % 100) <= 33) |                                     |       167 |         3 | Index Scan               | r_pkey     |   2 |   1
  (pk <= 500) | ((pk % 100) <= 33) |                                     |       167 |         4 | Bitmap Index Scan        | r_pkey     |  14 |   1
  (pk <= 500) | ((pk % 100) <= 33) |                                     |       167 |         4 | Bitmap Index Scan        | r_pkey     |  15 |   1
  (b <= 500)  | ((b % 100) <= 33)  |                                     |       167 |         6 | Bitmap Index Scan        | i_r_b      |  17 |   1
@@ -242,11 +242,11 @@ order by
  (pk <= 500) | ((pk % 100) <= 33) |                                     |       167 |        12 | Bitmap Index Scan        | r_pkey     |  12 |   1
  (b <= 500)  | ((b % 100) <= 33)  |                                     |       167 |        13 | Index Scan               | i_r_b      |   5 |   1
  (b <= 500)  |                    |                                     |       500 |         1 | Index Only Scan          | i_r_b      |   7 |   1
- (pk <= 500) |                    |                                     |       500 |         2 | Index Scan               | r_pkey     |   1 |   1
- (b <= 500)  |                    |                                     |       500 |         3 | Bitmap Index Scan        | i_r_b      |  10 |   2
- (b <= 500)  |                    |                                     |       500 |         3 | Bitmap Index Scan        | i_r_b      |  16 |   1
- (b <= 500)  |                    |                                     |       500 |         3 | Bitmap Index Scan        | i_r_b      |  19 |   1
- (b <= 500)  |                    |                                     |       500 |         3 | Bitmap Index Scan        | i_r_b      |  31 |   1
+ (b <= 500)  |                    |                                     |       500 |         2 | Bitmap Index Scan        | i_r_b      |  10 |   2
+ (b <= 500)  |                    |                                     |       500 |         2 | Bitmap Index Scan        | i_r_b      |  16 |   1
+ (b <= 500)  |                    |                                     |       500 |         2 | Bitmap Index Scan        | i_r_b      |  19 |   1
+ (b <= 500)  |                    |                                     |       500 |         2 | Bitmap Index Scan        | i_r_b      |  31 |   1
+ (pk <= 500) |                    |                                     |       500 |         6 | Index Scan               | r_pkey     |   1 |   1
  (pk <= 500) |                    |                                     |       500 |         7 | Bitmap Index Scan        | r_pkey     |  10 |   1
  (pk <= 500) |                    |                                     |       500 |         7 | Bitmap Index Scan        | r_pkey     |  13 |   1
  (pk <= 500) |                    |                                     |       500 |         7 | Bitmap Index Scan        | r_pkey     |  30 |   1
@@ -311,6 +311,271 @@ drop table serial_scan_estimates;
 drop table parallel_scan_estimates;
 drop function non_pushable cascade;
 drop type index_plan_rows cascade;
+drop table queries;
+--
+-- Seq Scan node row count estimates
+--
+create table queries (qid serial, query text, primary key (qid ASC));
+insert into queries values
+    (DEFAULT, $$select pk from r where pk <= 500$$),
+    (DEFAULT, $$select pk from r where pk <= 500 and pk % 100 <= 33$$),
+    (DEFAULT, $$select pk from r where b <= 500$$),
+    (DEFAULT, $$select pk from r where b <= 500 and b % 100 <= 33$$);
+select * from queries order by qid;
+ qid |                        query                        
+-----+-----------------------------------------------------
+   1 | select pk from r where pk <= 500
+   2 | select pk from r where pk <= 500 and pk % 100 <= 33
+   3 | select pk from r where b <= 500
+   4 | select pk from r where b <= 500 and b % 100 <= 33
+(4 rows)
+
+-- Scan node estimates from each query's plan with each scan method hint,
+-- under the current settings.  workers = Gather's "Workers Planned", or 0 in
+-- a serial plan.
+create view scan_estimates as
+select
+    qid,
+    hint,
+    pln ->> 'Node Type' "Node Type",
+    (pln ->> 'Parallel Aware')::boolean "Parallel Aware",
+    (pln ->> 'Plan Rows')::bigint "Plan Rows",
+    coalesce(
+        (jsonb_path_query_first(
+            js.explain_line::jsonb,
+            'strict $.** ? (@."Node Type" == "Gather" || @."Node Type" == "Gather Merge")'
+        ) ->> 'Workers Planned')::int,
+        0) workers
+from
+  queries,
+  (values ('IndexScan(r)'), ('SeqScan(r)')) hints(hint),
+  lateral explain_query_json('/*+ ' || hint || ' */ ' || query) js,
+  lateral jsonb_path_query(
+    js.explain_line::jsonb,
+    'strict $.** ? (@."Node Type" like_regex "Scan$")'
+  ) pln;
+-- Keep the baseline serial: yb_enable_cbo = on dynamically raises
+-- yb_parallel_range_rows.
+set yb_parallel_range_rows = 0;
+create table serial_scan_estimates as
+select * from scan_estimates;
+-- Repeat with parallel plans forced.
+set yb_test_force_parallel = force;
+set max_parallel_workers_per_gather = 2;
+create table parallel_scan_estimates as
+select * from scan_estimates;
+reset max_parallel_workers_per_gather;
+reset yb_test_force_parallel;
+reset yb_parallel_range_rows;
+-- Scan shapes; also guards the comparisons below from passing vacuously.
+select 'serial' plan, "Node Type", "Parallel Aware", workers, count(*) scans
+from serial_scan_estimates
+group by "Node Type", "Parallel Aware", workers
+union all
+select 'parallel', "Node Type", "Parallel Aware", workers, count(*)
+from parallel_scan_estimates
+group by "Node Type", "Parallel Aware", workers
+order by 1 desc, 2;
+   plan   | Node Type  | Parallel Aware | workers | scans 
+----------+------------+----------------+---------+-------
+ serial   | Index Scan | f              |       0 |     4
+ serial   | Seq Scan   | f              |       0 |     4
+ parallel | Index Scan | t              |       2 |     4
+ parallel | Seq Scan   | t              |       2 |     4
+(4 rows)
+
+-- Row count estimate consistency between the Seq Scan and the Index Scan of
+-- each query, in the serial plans and in the parallel plans.  Expect no rows.
+select
+    'serial' plan,
+    qid,
+    i."Plan Rows" index_scan_rows,
+    s."Plan Rows" seq_scan_rows
+from
+    serial_scan_estimates i
+    join serial_scan_estimates s using (qid)
+where i."Node Type" = 'Index Scan' and s."Node Type" = 'Seq Scan'
+    and i."Plan Rows" <> s."Plan Rows"
+union all
+select 'parallel', qid, i."Plan Rows", s."Plan Rows"
+from
+    parallel_scan_estimates i
+    join parallel_scan_estimates s using (qid)
+where i."Node Type" = 'Index Scan' and s."Node Type" = 'Seq Scan'
+    and i."Plan Rows" <> s."Plan Rows"
+order by 1 desc, 2;
+ plan | qid | index_scan_rows | seq_scan_rows 
+------+-----+-----------------+---------------
+(0 rows)
+
+-- Parallel Seq Scan row estimates should be the serial estimates divided by
+-- the parallel divisor per get_parallel_divisor(), allowing 1 row of slack
+-- for rounding.  Expect no rows.
+select
+    qid,
+    s."Plan Rows" serial_rows,
+    p.workers,
+    p."Plan Rows" parallel_rows,
+    round(s."Plan Rows" / d.divisor) expected_rows
+from
+    serial_scan_estimates s
+    join parallel_scan_estimates p using (qid, "Node Type"),
+    lateral (
+        select (p.workers + greatest(0, 1 - 0.3 * p.workers))::numeric divisor
+    ) d
+where "Node Type" = 'Seq Scan'
+    and abs(p."Plan Rows" - round(s."Plan Rows" / d.divisor)) > 1
+order by qid;
+ qid | serial_rows | workers | parallel_rows | expected_rows 
+-----+-------------+---------+---------------+---------------
+(0 rows)
+
+drop view scan_estimates;
+drop table serial_scan_estimates;
+drop table parallel_scan_estimates;
+drop table queries;
+--
+-- Row count estimates of the Sort, Aggregate, Gather and Gather Merge nodes
+-- of a parallel plan.  Every plan is a chain: each node has one input, and
+-- the last one is an index scan.
+--
+create table queries (qid serial, query text, primary key (qid ASC));
+insert into queries values
+    -- Sort whose input is the scan
+    (DEFAULT, $$select pk, d from r where b <= 5000 order by d$$),
+    -- Aggregate with a Sort as its input, one group for each row
+    (DEFAULT, $$select d, count(*) from r where pk <= 5000 group by d order by d$$),
+    -- Sort with a hashed Aggregate as its input, two groups
+    (DEFAULT, $$select bl, count(*), max(c) from r where pk <= 5000 group by bl order by bl$$),
+    -- Aggregate with a Sort as its input, and a filter on the scan
+    (DEFAULT, $$select c, count(*) from r where b <= 5000 and b % 100 <= 33 group by c order by c$$),
+    -- Aggregate with a Sort as its input, several rows for each group
+    (DEFAULT, $$/*+ Set(enable_hashagg off) */ select a, count(*) from r where b <= 5000 group by a order by a$$),
+    -- Gather whose input is the scan
+    (DEFAULT, $$select pk, d from r where b <= 5000$$);
+select * from queries order by qid;
+ qid |                                             query                                              
+-----+------------------------------------------------------------------------------------------------
+   1 | select pk, d from r where b <= 5000 order by d
+   2 | select d, count(*) from r where pk <= 5000 group by d order by d
+   3 | select bl, count(*), max(c) from r where pk <= 5000 group by bl order by bl
+   4 | select c, count(*) from r where b <= 5000 and b % 100 <= 33 group by c order by c
+   5 | /*+ Set(enable_hashagg off) */ select a, count(*) from r where b <= 5000 group by a order by a
+   6 | select pk, d from r where b <= 5000
+(6 rows)
+
+create view plan_chain_estimates as
+with recursive chain as (
+    select
+        q.qid,
+        1 lvl,
+        js.explain_line::jsonb #> '{0,Plan}' node
+    from
+        queries q,
+        lateral explain_query_json(q.query) js
+    union all
+    select qid, lvl + 1, node #> '{Plans,0}'
+    from chain
+    where node ? 'Plans'
+)
+select
+    qid,
+    lvl,
+    case when node->>'Partial Mode' in ('Partial', 'Finalize')
+         then (node->>'Partial Mode') || ' ' else '' end ||
+    (node->>'Node Type') node_name,
+    (node->>'Plan Rows')::float8 plan_rows,
+    lead((node->>'Plan Rows')::float8) over w input_rows,
+    last_value((node->>'Plan Rows')::float8) over (
+        w rows between unbounded preceding and unbounded following) scan_rows
+from chain
+window w as (partition by qid order by lvl);
+-- Keep the baseline serial: yb_enable_cbo = on dynamically raises
+-- yb_parallel_range_rows.
+set yb_parallel_range_rows = 0;
+create table serial_chain_estimates as
+select * from plan_chain_estimates;
+-- Repeat with parallel plans forced.
+set yb_test_force_parallel = force;
+set max_parallel_workers_per_gather = 2;
+create table parallel_chain_estimates as
+select * from plan_chain_estimates;
+reset max_parallel_workers_per_gather;
+reset yb_test_force_parallel;
+reset yb_parallel_range_rows;
+-- Plan shapes; also guards the comparison below from passing vacuously.
+select
+    qid,
+    (select string_agg(node_name, ' / ' order by lvl)
+     from serial_chain_estimates s where s.qid = q.qid) serial_plan,
+    (select string_agg(node_name, ' / ' order by lvl)
+     from parallel_chain_estimates p where p.qid = q.qid) parallel_plan
+from queries q
+order by qid;
+ qid |          serial_plan          |                               parallel_plan                               
+-----+-------------------------------+---------------------------------------------------------------------------
+   1 | Sort / Index Scan             | Gather Merge / Sort / Index Scan
+   2 | Aggregate / Sort / Index Scan | Finalize Aggregate / Gather Merge / Partial Aggregate / Sort / Index Scan
+   3 | Sort / Aggregate / Index Scan | Finalize Aggregate / Gather Merge / Sort / Partial Aggregate / Index Scan
+   4 | Aggregate / Sort / Index Scan | Aggregate / Gather Merge / Sort / Index Scan
+   5 | Aggregate / Sort / Index Scan | Finalize Aggregate / Gather Merge / Partial Aggregate / Sort / Index Scan
+   6 | Index Scan                    | Gather / Index Scan
+(6 rows)
+
+-- The scan's rows of the parallel plan are the rows of one worker.  The
+-- relations below hold whatever the number that the planner divides the
+-- serial scan's rows by:
+--   1. A Sort has the rows of its input.
+--   2. A Gather or a Gather Merge has the rows of its input times the serial
+--      scan's rows divided by the parallel scan's rows.
+--   3. The first node of the parallel plan has the rows of the first node of
+--      the serial plan.
+--   4. An Aggregate has no more rows than its input.
+--   5. A Partial Aggregate has no more rows than the serial plan's Aggregate.
+-- Relations 2 and 3 allow for the rounding of the parallel scan's rows:
+-- half a row for one worker is 1.2 rows for two workers and the leader.
+-- Expect no rows.
+with nodes as (
+    select 'serial' plan, * from serial_chain_estimates
+    union all
+    select 'parallel' plan, * from parallel_chain_estimates
+),
+serial as (
+    select
+        qid,
+        max(plan_rows) filter (where lvl = 1) first_rows,
+        max(scan_rows) scan_rows,
+        max(plan_rows) filter (where node_name = 'Aggregate') agg_rows
+    from serial_chain_estimates
+    group by qid
+)
+select v.relation, n.plan, n.qid, n.lvl, n.node_name
+from
+    nodes n
+    join serial s using (qid),
+    lateral (
+        values
+            (1, n.node_name = 'Sort' and n.plan_rows <> n.input_rows),
+            (2, n.plan = 'parallel' and
+                n.node_name in ('Gather', 'Gather Merge') and
+                abs(n.plan_rows -
+                    n.input_rows * s.scan_rows / n.scan_rows) > 2),
+            (3, n.plan = 'parallel' and n.lvl = 1 and
+                abs(n.plan_rows - s.first_rows) > 1),
+            (4, n.node_name like '%Aggregate' and
+                n.plan_rows > n.input_rows),
+            (5, n.node_name = 'Partial Aggregate' and
+                n.plan_rows > s.agg_rows)
+    ) v(relation, violated)
+where v.violated
+order by v.relation, n.plan, n.qid, n.lvl;
+ relation | plan | qid | lvl | node_name 
+----------+------+-----+-----+-----------
+(0 rows)
+
+drop view plan_chain_estimates;
+drop table serial_chain_estimates;
+drop table parallel_chain_estimates;
 drop table queries;
 --
 -- parameterized filter condition in Bitmap Table Scan.

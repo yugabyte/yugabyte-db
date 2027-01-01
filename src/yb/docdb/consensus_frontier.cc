@@ -22,6 +22,7 @@
 
 #include "yb/util/format.h"
 #include "yb/util/result.h"
+#include "yb/util/status_format.h"
 #include "yb/util/tostring.h"
 
 namespace yb {
@@ -81,7 +82,8 @@ bool ConsensusFrontier::Equals(const UserFrontier& pre_rhs) const {
          hybrid_time_filter_ == rhs.hybrid_time_filter_ &&
          max_value_level_ttl_expiration_time_ == rhs.max_value_level_ttl_expiration_time_ &&
          primary_schema_version_ == rhs.primary_schema_version_ &&
-         cotable_schema_versions_ == rhs.cotable_schema_versions_;
+         cotable_schema_versions_ == rhs.cotable_schema_versions_ &&
+         large_applies_ == rhs.large_applies_;
 }
 
 void ConsensusFrontier::ToPB(google::protobuf::Any* any) const {
@@ -122,6 +124,12 @@ void ConsensusFrontier::ToPB(google::protobuf::Any* any) const {
   }
   if (split_min_chunk_serial_no_) {
     pb.set_split_min_chunk_serial_no(split_min_chunk_serial_no_);
+  }
+  for (const auto& [transaction_id, progress] : large_applies_) {
+    auto& out = *pb.add_large_applies();
+    out.set_transaction_id(transaction_id.data(), transaction_id.size());
+    out.set_part(progress.part);
+    progress.state.ToPB(out.mutable_state());
   }
   VLOG(3) << "ConsensusFrontierPB: " << pb.ShortDebugString();
   any->PackFrom(pb);
@@ -174,6 +182,15 @@ Status ConsensusFrontier::FromPB(const google::protobuf::Any& any) {
   has_vector_deletion_ = pb.has_vector_deletion();
   split_generation_ = pb.split_generation();
   split_min_chunk_serial_no_ = pb.split_min_chunk_serial_no();
+  large_applies_.clear();
+  for (const auto& progress_pb : pb.large_applies()) {
+    auto transaction_id = VERIFY_RESULT(FullyDecodeTransactionId(progress_pb.transaction_id()));
+    SCHECK(progress_pb.has_part(), Corruption, "Large apply part missing");
+    large_applies_.emplace(transaction_id, LargeApplyProgress {
+      .part = progress_pb.part(),
+      .state = VERIFY_RESULT(ApplyStateWithCommitInfo::FromPB(progress_pb.state())),
+    });
+  }
   VLOG(3) << "ConsensusFrontier: " << ToString();
   return Status::OK();
 }
@@ -231,6 +248,9 @@ std::string ConsensusFrontier::ToString() const {
   }
   if (split_min_chunk_serial_no_) {
     fields += Format("split_min_chunk_serial_no: $0 ", split_min_chunk_serial_no_);
+  }
+  if (!large_applies_.empty()) {
+    fields += Format("large_applies: $0 ", large_applies_);
   }
   return Format("{$0}", fields);
 }
@@ -370,6 +390,9 @@ void ConsensusFrontier::Update(
     UpdateField(
         &split_min_chunk_serial_no_, rhs.split_min_chunk_serial_no_,
         storage::UpdateUserValueType::kLargest);
+    for (const auto& [transaction_id, progress] : rhs.large_applies_) {
+      UpdateLargeApply(transaction_id, progress);
+    }
   }
 }
 
@@ -467,6 +490,35 @@ void ConsensusFrontier::SetSplitGeneration(uint64_t split_generation) {
 
 void ConsensusFrontier::SetSplitMinChunkSerialNo(uint64_t serial_no) {
   split_min_chunk_serial_no_ = serial_no;
+}
+
+std::string LargeApplyProgress::ToString() const {
+  return YB_STRUCT_TO_STRING((part, LargeApplyPartPB_Name(part)), state);
+}
+
+void ConsensusFrontier::UpdateLargeApply(
+    const TransactionId& transaction_id, const LargeApplyProgress& progress) {
+  auto [it, inserted] = large_applies_.try_emplace(transaction_id, progress);
+  if (inserted) {
+    return;
+  }
+  auto& entry = it->second;
+  if (entry.part == LARGE_APPLY_END || progress.part == LARGE_APPLY_END) {
+    if (entry.part == LARGE_APPLY_START || progress.part == LARGE_APPLY_START) {
+      large_applies_.erase(it);
+    } else if (entry.part != LARGE_APPLY_END) {
+      // The end record keeps its own state, so the result does not depend on how chunks merged in
+      // insert order are grouped.
+      entry = progress;
+    }
+    return;
+  }
+  if (progress.part == LARGE_APPLY_START) {
+    entry.part = LARGE_APPLY_START;
+  }
+  if (progress.state.state.key > entry.state.state.key) {
+    entry.state = progress.state;
+  }
 }
 
 void AddTableSchemaVersion(

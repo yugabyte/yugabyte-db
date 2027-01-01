@@ -128,8 +128,8 @@ class RpcController {
 
   void set_deadline(CoarseTimePoint deadline);
 
-  void set_allow_local_calls_in_curr_thread(bool al) { allow_local_calls_in_curr_thread_ = al; }
-  bool allow_local_calls_in_curr_thread() const { return allow_local_calls_in_curr_thread_; }
+  void set_local_call_thread_mode(LocalCallThreadMode value) { local_call_thread_mode_ = value; }
+  LocalCallThreadMode local_call_thread_mode() const { return local_call_thread_mode_; }
 
   // Sets where to invoke callback on receiving response to the async call.
   // For sync calls callback is always executed on reactor thread.
@@ -197,7 +197,7 @@ class RpcController {
 
   // Once the call is sent, it is tracked here.
   OutboundCallPtr call_;
-  bool allow_local_calls_in_curr_thread_ = false;
+  LocalCallThreadMode local_call_thread_mode_ = LocalCallThreadMode::kThreadPool;
   InvokeCallbackMode invoke_callback_mode_ = InvokeCallbackMode::kThreadPoolNormal;
 
   std::unique_ptr<Sidecars> outbound_sidecars_;

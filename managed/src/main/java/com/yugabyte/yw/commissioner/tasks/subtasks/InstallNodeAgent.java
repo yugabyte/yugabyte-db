@@ -5,6 +5,7 @@ package com.yugabyte.yw.commissioner.tasks.subtasks;
 import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
+import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeAgentManager;
 import com.yugabyte.yw.common.NodeAgentManager.CopyType;
 import com.yugabyte.yw.common.NodeAgentManager.InstallerFiles;
@@ -270,6 +271,12 @@ public class InstallNodeAgent extends NodeTaskBase {
     }
     if (config.getBoolean(CommonUtils.FIPS_ENABLED)) {
       sb.append(" --fips_enabled");
+    }
+    // Without the flag, the installer resets the list to the default. Validated names hold only
+    // [A-Z0-9_], so the value needs no quoting.
+    List<String> tlsCiphers = NodeAgentClient.getAllowedTlsCiphers(confGetter);
+    if (!tlsCiphers.isEmpty()) {
+      sb.append(" --tls_cipher_suites ").append(String.join(",", tlsCiphers));
     }
     command = getCommand("/bin/bash", "-c", sb.toString());
     log.debug("Running node agent installation command: {}", command);

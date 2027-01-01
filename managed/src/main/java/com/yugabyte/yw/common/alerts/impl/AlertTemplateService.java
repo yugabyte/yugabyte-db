@@ -196,6 +196,10 @@ public class AlertTemplateService {
       }
       for (Map.Entry<String, String> params : templateDescription.getParameters().entrySet()) {
         String placeholder = "{{ " + params.getKey() + " }}";
+        if (!result.contains(placeholder)) {
+          // Skips the universe load for labels and annotations that don't use the parameter.
+          continue;
+        }
         ConfKeyInfo<String> keyInfo =
             runtimeConfGetter.getConfKeyInfo(params.getValue(), String.class);
         String universeUuid = definition.getLabelValue(KnownAlertLabels.UNIVERSE_UUID);

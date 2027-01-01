@@ -36,7 +36,11 @@ import {
   universeQueryKey
 } from '../../redesign/helpers/api';
 import { getUniverseStatus } from '../universes/helpers/universeHelpers';
-import { SortOrder, UnavailableUniverseStates } from '../../redesign/helpers/constants';
+import {
+  RuntimeConfigKey,
+  SortOrder,
+  UnavailableUniverseStates
+} from '../../redesign/helpers/constants';
 import { assertUnreachableCase } from '../../utils/errorHandlingUtils';
 import {
   compareYBSoftwareVersions,
@@ -71,6 +75,7 @@ import {
   IAlertConfiguration as AlertConfiguration
 } from '../../redesign/features/alerts/TemplateComposer/ICustomVariables';
 import { DrConfigState } from './disasterRecovery/dtos';
+import { RunTimeConfigEntry } from '../../redesign/features/universe/universe-form/utils/dto';
 
 import './ReplicationUtils.scss';
 
@@ -525,7 +530,7 @@ export const getDrConfigUuids = (universe: Universe | undefined) => ({
 });
 
 /**
- * Returns an object of counts for table groups for which we have warning/error banners.
+ * Returns counts of tables in each problem status group, plus the number of distinct problem tables.
  */
 export const getTableCountsOfConcern = (tableDetails: XClusterTableDetails[]) =>
   tableDetails.reduce(
@@ -537,6 +542,8 @@ export const getTableCountsOfConcern = (tableDetails: XClusterTableDetails[]) =>
         restartRequired: number;
         autoFlagMismatched: number;
         dbSchemaMismatched: number;
+        // Errors outside the groups above, e.g. system error or source unreachable.
+        otherError: number;
         // Count of tables which have at least one issue that we are concerned about.
         uniqueTableCount: number;
       },
@@ -604,6 +611,24 @@ export const getTableCountsOfConcern = (tableDetails: XClusterTableDetails[]) =>
             isTableOfConcern = true;
           }
 
+          // Uninitialized is excluded because in automatic DDL mode every new source table is
+          // briefly uninitialized until the target applies the DDL.
+          if (
+            xClusterTableDetails.replicationStatusErrors.some(
+              (replicationStatusError) =>
+                !([
+                  XClusterReplicationStatusError.MISSING_OP,
+                  XClusterReplicationStatusError.AUTO_FLAG_CONFIG_MISMATCH,
+                  XClusterReplicationStatusError.MISSING_TABLE,
+                  XClusterReplicationStatusError.SCHEMA_MISMATCH,
+                  XClusterReplicationStatusError.ERROR_UNINITIALIZED
+                ] as XClusterReplicationStatusError[]).includes(replicationStatusError)
+            )
+          ) {
+            tableCountsOfConcern.otherError += 1;
+            isTableOfConcern = true;
+          }
+
           if (isTableOfConcern) {
             tableCountsOfConcern.uniqueTableCount += 1;
           }
@@ -620,9 +645,11 @@ export const getTableCountsOfConcern = (tableDetails: XClusterTableDetails[]) =>
       failedReplicationSetup: 0,
       autoFlagMismatched: 0,
       dbSchemaMismatched: 0,
+      otherError: 0,
       uniqueTableCount: 0
     }
   );
+export type TableCountsOfConcern = ReturnType<typeof getTableCountsOfConcern>;
 
 export const hasLinkedXClusterConfig = (universes: Universe[]) =>
   universes.some((universe) => {
@@ -918,6 +945,35 @@ export const getIsMatviewReplicationSupported = (
     checkIsMatviewReplicationSupported(sourceYbSoftwareVersion) &&
     !!targetYbSoftwareVersion &&
     checkIsMatviewReplicationSupported(targetYbSoftwareVersion)
+  );
+};
+
+/**
+ * Whether a new DR config between the given universes will be created in automatic DDL mode,
+ * mirroring the backend's decision in `DrConfigHelper#createDrConfigTask`: the runtime config of
+ * the DR primary enables both db scoped replication and automatic DDL mode, and both universes run
+ * a YBDB version that supports automatic DDL replication.
+ *
+ * Returns false while either universe is still unknown.
+ */
+export const getIsAutomaticDdlModeForNewDrConfig = (
+  sourceRuntimeConfigEntries: RunTimeConfigEntry[],
+  sourceUniverse: Universe | undefined,
+  targetUniverse: Universe | undefined
+): boolean => {
+  if (!sourceUniverse || !targetUniverse) {
+    return false;
+  }
+  // Runtime config values are strings.
+  const isEnabled = (runtimeConfigKey: string) =>
+    sourceRuntimeConfigEntries.find((config) => config.key === runtimeConfigKey)?.value === 'true';
+  const getYbSoftwareVersion = (universe: Universe) =>
+    getPrimaryCluster(universe.universeDetails.clusters)?.userIntent.ybSoftwareVersion ?? '';
+  return (
+    isEnabled(RuntimeConfigKey.XCLUSTER_DB_SCOPED_CREATION_FEATURE_FLAG) &&
+    isEnabled(RuntimeConfigKey.XCLUSTER_DB_SCOPED_AUTOMATIC_DDL_CREATION_FEATURE_FLAG) &&
+    checkIsAutomaticDdlReplicationSupported(getYbSoftwareVersion(sourceUniverse)) &&
+    checkIsAutomaticDdlReplicationSupported(getYbSoftwareVersion(targetUniverse))
   );
 };
 

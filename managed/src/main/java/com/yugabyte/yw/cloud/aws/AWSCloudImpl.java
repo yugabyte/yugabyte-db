@@ -58,6 +58,7 @@ import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.services.cloudtrail.CloudTrailClient;
 import software.amazon.awssdk.services.ec2.Ec2Client;
@@ -202,6 +203,19 @@ public class AWSCloudImpl implements CloudAPI {
     return Ec2Client.builder()
         .region(software.amazon.awssdk.regions.Region.of(regionCode))
         .credentialsProvider(credentialsProvider)
+        .build();
+  }
+
+  /**
+   * EC2 client with the identity of the YBA host (instance profile or environment), for lookups in
+   * a request: each call, retries included, times out after 30 seconds.
+   */
+  public Ec2Client getHostEC2Client(String regionCode) {
+    return Ec2Client.builder()
+        .region(software.amazon.awssdk.regions.Region.of(regionCode))
+        .credentialsProvider(DefaultCredentialsProvider.create())
+        .overrideConfiguration(
+            ClientOverrideConfiguration.builder().apiCallTimeout(Duration.ofSeconds(30)).build())
         .build();
   }
 
@@ -1856,6 +1870,12 @@ public class AWSCloudImpl implements CloudAPI {
     public boolean isEmpty() {
       return throughputMBps == null && iops == null;
     }
+  }
+
+  /** The key pair the node's instance was launched with, or null if it has none. */
+  public String getLaunchKeyPairName(Provider provider, NodeDetails node) {
+    Ec2Client ec2Client = getEC2Client(provider, node.cloudInfo.region);
+    return describeInstance(ec2Client, resolveInstanceId(ec2Client, node)).keyName();
   }
 
   private String resolveInstanceId(Ec2Client ec2Client, NodeDetails node) {

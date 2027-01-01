@@ -6,18 +6,28 @@ import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 import com.google.common.collect.ImmutableList;
+import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.params.RotateAccessKeyParams;
+import com.yugabyte.yw.commissioner.tasks.subtasks.UpdateMetadataSshKeys;
 import com.yugabyte.yw.common.AccessKeyRotationUtilTest;
+import com.yugabyte.yw.common.NodeManager.NodeCommandType;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.NodeInstance;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -28,12 +38,15 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.junit.MockitoJUnitRunner;
 
 @Slf4j
@@ -75,6 +88,20 @@ public class RotateAccessKeyTest extends UniverseModifyBaseTest {
           TaskType.VerifyNodeSSHAccess, // verify yugabyte ssh access
           TaskType.VerifyNodeSSHAccess, // verify centos ssh access
           TaskType.UpdateUniverseAccessKey); // primary cluster
+
+  private static final List<TaskType> ROTATE_ACCESS_KEY_SEQUENCE_GCP =
+      ImmutableList.of(
+          TaskType.AddAuthorizedKey, // yugabyte user
+          TaskType.AddAuthorizedKey, // sudo user
+          TaskType.UpdateMetadataSshKeys, // add the new key to ssh-keys
+          TaskType.VerifyNodeSSHAccess, // verify yugabyte ssh access
+          TaskType.VerifyNodeSSHAccess, // verify sudo ssh access
+          TaskType.RemoveAuthorizedKey, // yugabyte user
+          TaskType.RemoveAuthorizedKey, // sudo user
+          TaskType.UpdateMetadataSshKeys, // remove the old key from ssh-keys
+          TaskType.VerifyNodeSSHAccess, // verify yugabyte ssh access
+          TaskType.VerifyNodeSSHAccess, // verify sudo ssh access
+          TaskType.UpdateUniverseAccessKey);
 
   private AccessKey newAccessKey;
 
@@ -171,6 +198,70 @@ public class RotateAccessKeyTest extends UniverseModifyBaseTest {
         assertThrows(PlatformServiceException.class, () -> submitTask(taskParams));
     assertThat(thrown.getMessage(), containsString("has non-live nodes"));
     setNodeNonLive(false, defaultUniverse);
+  }
+
+  private AccessKey createAccessKeyWithPublicKey(String keyCode, Provider provider, String content)
+      throws IOException {
+    AccessKey accessKey = createAccessKeyForProvider(keyCode, provider);
+    Path path = Files.createTempFile("ssh-key", "pub");
+    path.toFile().deleteOnExit();
+    Files.writeString(path, content);
+    accessKey.getKeyInfo().publicKey = path.toString();
+    accessKey.save();
+    return accessKey;
+  }
+
+  @Test
+  public void testRotateAccessKeyGcpUpdatesMetadataSshKeys() throws IOException {
+    createAccessKeyWithPublicKey("default-key", gcpProvider, "ssh-rsa OLD\n");
+    AccessKey newGcpKey = createAccessKeyWithPublicKey("new-key", gcpProvider, "ssh-rsa NEW\n");
+    Universe gcpUniverse = createUniverseForProvider("gcp-universe", gcpProvider);
+    RotateAccessKeyParams taskParams =
+        new RotateAccessKeyParams(
+            defaultCustomer.getUuid(),
+            gcpProvider.getUuid(),
+            gcpUniverse.getUniverseUUID(),
+            newGcpKey);
+
+    TaskInfo taskInfo = submitTask(taskParams);
+
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTaskSequence(
+        ROTATE_ACCESS_KEY_SEQUENCE_GCP,
+        taskInfo.getSubTasks().stream().collect(Collectors.groupingBy(TaskInfo::getPosition)));
+    ArgumentCaptor<NodeTaskParams> captor = ArgumentCaptor.forClass(NodeTaskParams.class);
+    verify(mockNodeManager, times(6))
+        .nodeCommand(eq(NodeCommandType.Update_Metadata_Ssh_Keys), captor.capture());
+    Set<String> nodeNames =
+        gcpUniverse.getNodes().stream().map(n -> n.nodeName).collect(Collectors.toSet());
+    // The subtask groups run in order, so the first three calls add and the last three remove.
+    List<UpdateMetadataSshKeys.Params> calls =
+        captor.getAllValues().stream()
+            .map(p -> (UpdateMetadataSshKeys.Params) p)
+            .collect(Collectors.toList());
+    for (UpdateMetadataSshKeys.Params add : calls.subList(0, 3)) {
+      assertEquals("ssh-rsa NEW\n", add.addPublicKey);
+      assertEquals("ssh-rsa OLD\n", add.oldPublicKey);
+      assertTrue(StringUtils.isNotBlank(add.sshUser));
+      assertNull(add.removePublicKey);
+    }
+    for (UpdateMetadataSshKeys.Params remove : calls.subList(3, 6)) {
+      assertEquals("ssh-rsa OLD\n", remove.removePublicKey);
+      assertNull(remove.addPublicKey);
+    }
+    assertEquals(
+        nodeNames, calls.subList(0, 3).stream().map(p -> p.nodeName).collect(Collectors.toSet()));
+    assertEquals(
+        nodeNames, calls.subList(3, 6).stream().map(p -> p.nodeName).collect(Collectors.toSet()));
+  }
+
+  @Test
+  public void testRotateAccessKeyNonGcpDoesNotUpdateMetadataSshKeys() {
+    TaskInfo taskInfo = submitTask(createRotateAccessKeyParams(defaultUniverse, newAccessKey));
+
+    assertEquals(Success, taskInfo.getTaskState());
+    verify(mockNodeManager, never())
+        .nodeCommand(eq(NodeCommandType.Update_Metadata_Ssh_Keys), any());
   }
 
   public void setNodeNonLive(boolean setNonLive, Universe universe) {

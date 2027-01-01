@@ -1,6 +1,6 @@
 ---
 title: YugabyteDB Anywhere software requirements
-headerTitle: Prerequisites to deploy YBA on a VM
+headerTitle: Prerequisites to deploy YBA
 linkTitle: Server for YBA
 description: Prerequisites for installing YugabyteDB Anywhere.
 headContent: Prepare a VM for YugabyteDB Anywhere

@@ -227,6 +227,9 @@ class SchemaPackingStorage {
 
   bool HasVersion(SchemaVersion version) const;
 
+  // Whether any of the stored packings has a vector column.
+  bool HasVectorColumns() const;
+
   TableType table_type() const {
     return table_type_;
   }

@@ -127,11 +127,21 @@ public class RollbackResizeNode extends ResizeNode {
     cloudByNode = rollbackComputer.describeCloudNodes(universe, taskParams().clusters);
     rollbackComputer.checkCooldownGate(
         taskParams(), universe, taskParams().getFailedTaskCreateTime(), cloudByNode);
+    if (needsUniverseKeyCheck() && checksUniverseKeyOnThisTry(universe)) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
     if (isSkipPrechecks()
         || !confGetter.getConfForScope(universe, UniverseConfKeys.verifyClusterStateBeforeTask)) {
       return;
     }
     verifyClustersConsistency();
+  }
+
+  // A rollback recovers a started resize, like a master failover. With the key cached, its key
+  // pushes need no KMS call, so a KMS outage must not block it.
+  @Override
+  protected boolean finishesStartedTask() {
+    return true;
   }
 
   @Override
@@ -275,21 +285,7 @@ public class RollbackResizeNode extends ResizeNode {
    */
   @Override
   protected Map<UUID, Cluster> getGFlagsBaselineClusters(Universe universe) {
-    UniverseDefinitionTaskParams target =
-        requireStateTransitionDetails(universe).getTargetUniverseDetails();
-    Map<UUID, Cluster> baseline = new HashMap<>();
-    for (Cluster current : universe.getUniverseDetails().clusters) {
-      Cluster cluster = new Cluster(current.clusterType, current.userIntent.clone());
-      cluster.uuid = current.uuid;
-      Cluster targetCluster = target.getClusterByUuid(current.uuid);
-      if (targetCluster != null) {
-        cluster.userIntent.specificGFlags = targetCluster.userIntent.specificGFlags;
-        cluster.userIntent.masterGFlags = targetCluster.userIntent.masterGFlags;
-        cluster.userIntent.tserverGFlags = targetCluster.userIntent.tserverGFlags;
-      }
-      baseline.put(cluster.uuid, cluster);
-    }
-    return baseline;
+    return getFailedTaskTargetGFlagsClusters(universe);
   }
 
   private StateTransitionDetails requireStateTransitionDetails(Universe universe) {

@@ -54,7 +54,7 @@ Status LogicalClock::Init() {
 
 HybridTimeRange LogicalClock::NowRange() {
   auto result = HybridTime(++now_);
-  return std::make_pair(result, result);
+  return {result, result};
 }
 
 HybridTime LogicalClock::Peek() {

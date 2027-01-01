@@ -117,11 +117,17 @@ void CdcsdkManager::RunBgTasks(const LeaderEpoch& epoch) {
     }
   }
 
-  // Undo publication DDLs that will not commit. A record is ABORTED only once its RPC has stopped
-  // adding tables, so the undo cannot interleave with them.
+  // Roll back publication DDLs that will not commit. A record is ABORTED only once its RPC has
+  // stopped adding tables, so the rollback cannot interleave with them.
   Status s = catalog_manager_.CleanUpAbortedPublicationDdlStates(epoch);
   if (!s.ok()) {
-    YB_LOG_EVERY_N(WARNING, 10) << "Failed to undo aborted publication DDLs: " << s.ToString();
+    YB_LOG_EVERY_N(WARNING, 10) << "Failed to roll back aborted publication DDLs: " << s.ToString();
+  }
+
+  s = catalog_manager_.CleanUpPublicationDroppedTables(epoch);
+  if (!s.ok()) {
+    YB_LOG_EVERY_N(WARNING, 10) << "Failed to clean up tables dropped from publications: "
+                                << s.ToString();
   }
 }
 

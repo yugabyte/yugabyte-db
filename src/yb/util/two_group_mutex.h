@@ -79,25 +79,25 @@ class TwoGroupMutex {
     explicit Side(Mode mode_value) : mode(mode_value) {}
 
     std::condition_variable cond;
+    // Requests parked for this group's next phase, not yet admitted.
     size_t waiting = 0;
-    // Bumped each time this group's phase (re)starts, so a request that parked while its own group
-    // was already active waits for the next phase instead of barging into the current one. With
-    // several waiters queued for the same phase the bump can happen more than once: each waiter
-    // wakes, takes its turn, and on unlock may itself start the next phase for the remaining
-    // waiters, so the counter advances per active waiter rather than only when fresh requests park.
+    // Bumped each time this group's phase (re)starts, which admits every parked request at once. A
+    // request that parked while its own group was already active waits for the next phase instead
+    // of barging into the current one.
     size_t phase = 0;
     const Mode mode;
   };
 
   void Lock(Side& mine, const Side& other);
   void Unlock(Side& mine, Side& other);
-  // Sets the active mode to side.mode and advances its phase counter, returning the condition
-  // variable that should be notified (by the caller, after releasing mutex_) to wake its waiters.
+  // Sets the active mode to side.mode, advances its phase counter and admits its waiters, returning
+  // the condition variable that should be notified (by the caller, after releasing mutex_) to wake
+  // them.
   std::condition_variable& StartPhase(Side& side);
 
   std::mutex mutex_;
   Mode mode_ = Mode::kIdle;
-  size_t active_ = 0;  // holders in the current phase
+  size_t active_ = 0;  // holders in the current phase, including admitted waiters not yet woken
   Side read_{Mode::kRead};
   Side write_{Mode::kWrite};
 };

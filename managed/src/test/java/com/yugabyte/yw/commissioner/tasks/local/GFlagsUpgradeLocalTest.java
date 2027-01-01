@@ -12,7 +12,6 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.commissioner.tasks.CommissionerBaseTest;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleClusterServerCtl;
@@ -21,7 +20,6 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.CreateTableSpaces;
 import com.yugabyte.yw.common.LocalNodeManager;
 import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.PlacementInfoUtil;
-import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TableSpaceStructures;
 import com.yugabyte.yw.common.TestUtils;
@@ -42,7 +40,6 @@ import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.ScopedRuntimeConfig;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
-import com.yugabyte.yw.models.YugawareProperty;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
@@ -53,6 +50,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -226,7 +224,7 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
   // rather than relying on whichever build the local test harness happens to run.
   @Test
   public void testNewUniverseSetsMemoryDefaultsOptimizedForYsql() throws InterruptedException {
-    addRelease(ELIGIBLE_DB_VERSION, ELIGIBLE_DB_VERSION_URL);
+    addDBRelease(ELIGIBLE_DB_VERSION, ELIGIBLE_DB_VERSION_URL);
     localNodeManager.addVersionBinPath(
         ELIGIBLE_DB_VERSION, baseDir + "/yugabyte/yugabyte-" + ELIGIBLE_DB_VERSION + "/bin");
 
@@ -594,6 +592,106 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
     assertTrue(foundTasks);
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());
     compareGFlags(universe);
+  }
+
+  /**
+   * Fails the second master's start in a rolling upgrade, which leaves it stopped on the target
+   * flags. The rollback rewrites the nodes the upgrade reached, skips those still on the before
+   * flags, and puts every node back on the before flags.
+   */
+  @Test
+  public void testGFlagsUpgradeRollback() throws InterruptedException {
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue("yb.task.allow_gflags_upgrade_rollback", "true");
+    UniverseDefinitionTaskParams.UserIntent userIntent = getDefaultUserIntent();
+    Map<String, String> masterBefore =
+        new HashMap<>(
+            userIntent.specificGFlags.getGFlags(null, UniverseTaskBase.ServerType.MASTER));
+    Map<String, String> tserverBefore =
+        new HashMap<>(
+            userIntent.specificGFlags.getGFlags(null, UniverseTaskBase.ServerType.TSERVER));
+    // The local provider rewrites tmp_dir per node, so verify-on-node would see it as changed
+    // everywhere.
+    masterBefore.remove(GFlagsUtil.TMP_DIRECTORY);
+    tserverBefore.remove(GFlagsUtil.TMP_DIRECTORY);
+    masterBefore.put("max_log_size", "1805");
+    tserverBefore.put("log_max_seconds_to_retain", "86333");
+    userIntent.specificGFlags = SpecificGFlags.construct(masterBefore, tserverBefore);
+    Universe universe = createUniverse(userIntent);
+
+    Map<String, String> masterTarget = new HashMap<>(masterBefore);
+    masterTarget.put("max_log_size", "2205");
+    Map<String, String> tserverTarget = new HashMap<>(tserverBefore);
+    tserverTarget.put("max_log_size", "1806");
+    tserverTarget.remove("log_max_seconds_to_retain");
+
+    List<String> startedMasters = new ArrayList<>();
+    localNodeManager.setFailureInjection(
+        pair -> {
+          if (pair.getFirst() != NodeManager.NodeCommandType.Control) {
+            return false;
+          }
+          AnsibleClusterServerCtl.Params params = (AnsibleClusterServerCtl.Params) pair.getSecond();
+          if (!"start".equals(params.command) || !"master".equals(params.process)) {
+            return false;
+          }
+          startedMasters.add(params.nodeName);
+          return startedMasters.size() == 2;
+        });
+    TaskInfo failed =
+        doGflagsUpgrade(
+            universe,
+            UpgradeTaskParams.UpgradeOption.ROLLING_UPGRADE,
+            SpecificGFlags.construct(masterTarget, tserverTarget),
+            null,
+            TaskInfo.State.Failure,
+            "Failure injected",
+            null);
+    localNodeManager.setFailureInjection(null);
+    assertEquals(2, startedMasters.size());
+    assertTrue(commissioner.canTaskRollbackDetailed(failed));
+
+    CustomerTask rollbackTask =
+        customerTaskManager.rollbackCustomerTask(customer.getUuid(), failed.getUuid());
+    TaskInfo rollbackInfo = waitForTask(rollbackTask.getTaskUUID(), universe);
+    assertEquals(TaskInfo.State.Success, rollbackInfo.getTaskState());
+
+    Set<String> rewritten =
+        rollbackInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.AnsibleConfigureServers)
+            .filter(t -> "GFlags".equals(t.getTaskParams().path("type").asText()))
+            .map(
+                t ->
+                    t.getTaskParams().get("nodeName").asText()
+                        + "/"
+                        + t.getTaskParams().path("properties").path("processType").asText())
+            .collect(Collectors.toSet());
+    // The upgrade failed before any tserver, so none is rewritten, the failed node's included.
+    // The untouched master is not asserted on: it was started before its server.conf got its final
+    // undefok, so the in-memory check finds it differs and restarts it.
+    for (String master : startedMasters) {
+      assertTrue(rewritten.toString(), rewritten.contains(master + "/MASTER"));
+    }
+    for (NodeDetails node : Universe.getOrBadRequest(universe.getUniverseUUID()).getNodes()) {
+      assertFalse(rewritten.toString(), rewritten.contains(node.getNodeName() + "/TSERVER"));
+    }
+
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    for (NodeDetails node : universe.getNodes()) {
+      assertEquals(
+          "1805",
+          getDiskFlags(node, universe, UniverseTaskBase.ServerType.MASTER).get("max_log_size"));
+      assertEquals(
+          "1805", getVarz(node, universe, UniverseTaskBase.ServerType.MASTER).get("max_log_size"));
+      assertEquals(
+          "86333",
+          getVarz(node, universe, UniverseTaskBase.ServerType.TSERVER)
+              .get("log_max_seconds_to_retain"));
+    }
+    compareGFlags(universe);
+    assertNull(universe.getStateTransitionDetails());
+    verifyUniverseState(universe);
   }
 
   @Test
@@ -981,8 +1079,8 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
   }
 
   private void setupGFlagsValidationPrecheckReleases() {
-    addRelease(CLI_VALIDATION_DB_VERSION, CLI_VALIDATION_DB_VERSION_URL);
-    addRelease(BATCH_RPC_VALIDATION_DB_VERSION, BATCH_RPC_VALIDATION_DB_VERSION_URL);
+    addDBRelease(CLI_VALIDATION_DB_VERSION, CLI_VALIDATION_DB_VERSION_URL);
+    addDBRelease(BATCH_RPC_VALIDATION_DB_VERSION, BATCH_RPC_VALIDATION_DB_VERSION_URL);
     localNodeManager.addVersionBinPath(
         CLI_VALIDATION_DB_VERSION, deriveYBBinPath(CLI_VALIDATION_DB_VERSION));
     localNodeManager.addVersionBinPath(
@@ -1184,15 +1282,6 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
         Pattern.compile(expectedError, Pattern.CASE_INSENSITIVE | Pattern.DOTALL)
             .matcher(errors)
             .find());
-  }
-
-  private void addRelease(String dbVersion, String dbVersionUrl) {
-    String downloadURL = String.format(dbVersionUrl, os, arch);
-    downloadAndSetUpYBSoftware(os, arch, downloadURL, dbVersion);
-    ObjectNode releases =
-        (ObjectNode) YugawareProperty.get(ReleaseManager.CONFIG_TYPE.name()).getValue();
-    releases.set(dbVersion, getMetadataJson(dbVersion, false).get(dbVersion));
-    YugawareProperty.addConfigProperty(ReleaseManager.CONFIG_TYPE.name(), releases, "release");
   }
 
   private void updateProviderDetailsForCreateUniverse(String dbVersion) {

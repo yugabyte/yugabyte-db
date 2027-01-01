@@ -124,6 +124,13 @@ class YQLVirtualTable : public docdb::YQLStorageIf {
     return STATUS(NotSupported, "GetSampleBlocks is not implemented for virtual tables");
   }
 
+  Result<DocHybridTime> GetTableTombstoneTime(
+      std::reference_wrapper<const docdb::DocReadContext> doc_read_context,
+      const TransactionOperationContext& txn_op_context,
+      const docdb::ReadOperationData& read_operation_data) const override {
+    return DocHybridTime::kInvalid;
+  }
+
   std::string ToString() const override { return Format("YQLVirtualTable $0", table_name_); }
 
  protected:

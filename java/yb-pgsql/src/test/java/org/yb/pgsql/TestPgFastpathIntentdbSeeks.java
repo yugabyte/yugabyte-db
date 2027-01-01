@@ -41,7 +41,6 @@ public class TestPgFastpathIntentdbSeeks extends BasePgSQLTestWithRpcMetric {
     try (Connection extraConnection = getConnectionBuilder().connect();
          Statement stmt = connection.createStatement();
          Statement extraStmt = extraConnection.createStatement()) {
-      stmt.execute("SET yb_transaction_priority_lower_bound = 1");
       stmt.execute("CREATE TABLE t(k1 int, k2 int, r1 int, r2 int, v1 int, v2 int, v3 int, v4 int, "
         + "PRIMARY KEY((k1,k2)HASH, r1, r2))");
       stmt.execute("INSERT INTO t VALUES (1, 1, 1, 1, 1, 1, 1, 1)");

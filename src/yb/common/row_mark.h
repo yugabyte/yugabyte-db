@@ -38,11 +38,4 @@ RowMarkType GetStrongestRowMarkType(std::initializer_list<RowMarkType> row_mark_
 // Determine whether a row mark type is valid.
 bool IsValidRowMarkType(RowMarkType row_mark_type);
 
-/*
- * Returns whether an operation with this row mark should try to use a higher priority txn.
- * Currently txn layer will use a best-effort approach, by setting the txn priority to highest if
- * this is a new txn (first operation within a transaction).
- */
-bool RowMarkNeedsHigherPriority(RowMarkType row_mark_type);
-
 } // namespace yb

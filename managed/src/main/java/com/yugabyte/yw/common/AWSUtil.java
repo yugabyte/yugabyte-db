@@ -1048,10 +1048,14 @@ public class AWSUtil implements CloudUtil {
         S3Configuration.builder().chunkedEncodingEnabled(s3Data.useChunkedEncoding).build());
     try {
       //  Use region specific hostbase
-      AWSHostBase hostBase = getRegionHostBaseMap(s3Data).get(region);
+      AWSHostBase hostBase = getRegionHostBase(s3Data, region);
       String endpoint = hostBase.awsHostBase;
       boolean globalFlag = hostBase.globalBucketAccess;
-      String clientRegion = getClientRegion(hostBase.signingRegion);
+      String clientRegion =
+          getClientRegion(
+              isCrossCloudFederationConfig(s3Data)
+                  ? getFederationRegion(s3Data, hostBase)
+                  : hostBase.signingRegion);
       if (globalFlag && (StringUtils.isBlank(endpoint) || isHostBaseS3Standard(endpoint))) {
         // Use global bucket access only for standard S3.
         builder.crossRegionAccessEnabled(true);
@@ -1130,7 +1134,7 @@ public class AWSUtil implements CloudUtil {
    * S3 refusal is not, so a config whose role may not call s3:GetBucketLocation, which
    * YB-Controller backups of a non-federated config need, is still rejected when it is saved.
    * Skipped for a cross-cloud federation config, whose role need not allow it (its region is
-   * derived instead, as in createCredsMapYbc).
+   * derived instead, by getFederationRegion).
    */
   @VisibleForTesting
   void warmUpBucketRegion(S3Client client, CustomerConfigStorageS3Data s3Data, String region) {
@@ -1201,6 +1205,30 @@ public class AWSUtil implements CloudUtil {
     return regionHostBaseMap;
   }
 
+  /** The config's settings for a region; a restore can name one the config no longer has. */
+  private static AWSHostBase getRegionHostBase(CustomerConfigStorageS3Data s3Data, String region) {
+    AWSHostBase hostBase = getRegionHostBaseMap(s3Data).get(region);
+    if (hostBase == null) {
+      throw new PlatformServiceException(
+          PRECONDITION_FAILED, String.format("Storage config does not contain %s region", region));
+    }
+    return hostBase;
+  }
+
+  /**
+   * The region a federation config names for a region location, or null: the location's own
+   * settings first, then the config's. YBA holds no credentials for such a config, so it can't ask
+   * S3.
+   */
+  private static String getFederationRegion(
+      CustomerConfigStorageS3Data s3Data, AWSHostBase location) {
+    return StringUtils.firstNonBlank(
+        location.signingRegion,
+        extractRegionFromHostBase(location.awsHostBase),
+        s3Data.fallbackRegion,
+        extractRegionFromHostBase(s3Data.awsHostBase));
+  }
+
   public String getBucketRegion(
       String bucketName, CustomerConfigStorageS3Data s3Data, String region)
       throws SdkClientException {
@@ -1262,9 +1290,7 @@ public class AWSUtil implements CloudUtil {
 
   public String getOrCreateHostBase(
       CustomerConfigStorageS3Data s3Data, String bucketName, String bucketRegion, String region) {
-    Map<String, AWSHostBase> hostBaseMap = getRegionHostBaseMap(s3Data);
-    AWSHostBase globalHostBase = hostBaseMap.get(region);
-    String hostBase = globalHostBase.awsHostBase;
+    String hostBase = getRegionHostBase(s3Data, region).awsHostBase;
     if (StringUtils.isEmpty(hostBase) || hostBase.equals(AWS_DEFAULT_ENDPOINT)) {
       hostBase = createBucketRegionSpecificHostBase(bucketName, bucketRegion);
     }
@@ -1707,19 +1733,14 @@ public class AWSUtil implements CloudUtil {
     }
     String bucketRegion = null;
     if (isFederation) {
-      // getBucketRegion needs a signed client, which a federation config has no credentials for, so
-      // take the signing region and otherwise read it off the host base, which already carries the
-      // region for standard endpoints. YBC gets this verbatim and has no cross-region redirect
-      // handling, so the wrong region here surfaces as an opaque HTTP 301.
-      bucketRegion =
-          StringUtils.isNotBlank(s3Data.fallbackRegion)
-              ? s3Data.fallbackRegion
-              : extractRegionFromHostBase(s3Data.awsHostBase);
-      if (StringUtils.isBlank(bucketRegion)) {
+      // getBucketRegion needs credentials a federation config doesn't have. YBC gets this region
+      // verbatim and has no cross-region redirect handling: the wrong one is an opaque HTTP 301.
+      bucketRegion = getFederationRegion(s3Data, getRegionHostBase(s3Data, region));
+      if (bucketRegion == null) {
         log.warn(
-            "Host base '{}' names no region; defaulting to {}. Set SIGNING_REGION if the bucket"
-                + " is elsewhere.",
-            s3Data.awsHostBase,
+            "No S3 region set for config region '{}'; defaulting to {}. Set SIGNING_REGION if the"
+                + " bucket is elsewhere.",
+            region,
             AWS_DEFAULT_REGION);
         bucketRegion = AWS_DEFAULT_REGION;
       }

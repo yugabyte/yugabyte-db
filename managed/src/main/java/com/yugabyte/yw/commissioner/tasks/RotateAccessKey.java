@@ -6,6 +6,7 @@ import static com.yugabyte.yw.common.metrics.MetricService.buildMetricTemplate;
 
 import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
+import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.ITask;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UserTaskDetails;
@@ -15,6 +16,7 @@ import com.yugabyte.yw.commissioner.tasks.params.RotateAccessKeyParams;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AddAuthorizedKey;
 import com.yugabyte.yw.commissioner.tasks.subtasks.NodeTaskBase;
 import com.yugabyte.yw.commissioner.tasks.subtasks.RemoveAuthorizedKey;
+import com.yugabyte.yw.commissioner.tasks.subtasks.UpdateMetadataSshKeys;
 import com.yugabyte.yw.commissioner.tasks.subtasks.UpdateUniverseAccessKey;
 import com.yugabyte.yw.commissioner.tasks.subtasks.VerifyNodeSSHAccess;
 import com.yugabyte.yw.common.Util;
@@ -132,6 +134,12 @@ public class RotateAccessKey extends UniverseTaskBase {
                   sudoSSHUser)
               .setSubTaskGroupType(subtaskGroupType);
         }
+        boolean isGcp = provider.getCloudCode() == Common.CloudType.gcp;
+        if (isGcp) {
+          createUpdateMetadataSshKeysTasks(
+                  universe, cluster, clusterNodes, newAccessKey, clusterAccessKey, null)
+              .setSubTaskGroupType(subtaskGroupType);
+        }
         // verify connection to yugabyte user after adding the new key.
         createNodeAccessTasks(
                 clusterNodes,
@@ -175,6 +183,11 @@ public class RotateAccessKey extends UniverseTaskBase {
                     universeUUID,
                     RemoveAuthorizedKey.class,
                     sudoSSHUser)
+                .setSubTaskGroupType(subtaskGroupType);
+          }
+          if (isGcp) {
+            createUpdateMetadataSshKeysTasks(
+                    universe, cluster, clusterNodes, null, null, clusterAccessKey)
                 .setSubTaskGroupType(subtaskGroupType);
           }
         }
@@ -246,6 +259,48 @@ public class RotateAccessKey extends UniverseTaskBase {
       } else {
         throw new RuntimeException("Invalid task class " + taskClass.getSimpleName());
       }
+      task.initialize(params);
+      task.setUserTaskUUID(getUserTaskUUID());
+      subTaskGroup.addSubTask(task);
+    }
+    getRunnableTask().addSubTaskGroup(subTaskGroup);
+    return subTaskGroup;
+  }
+
+  // A GCP instance gets its boot disk keys from the ssh-keys metadata, which is only set at
+  // creation. Without this, a boot disk made after the rotation (VM image upgrade) would only
+  // accept the rotated-out key.
+  private SubTaskGroup createUpdateMetadataSshKeysTasks(
+      Universe universe,
+      Cluster cluster,
+      Collection<NodeDetails> nodes,
+      AccessKey addKey,
+      AccessKey oldKey,
+      AccessKey removeKey) {
+    SubTaskGroup subTaskGroup =
+        createSubTaskGroup(
+            UpdateMetadataSshKeys.class.getSimpleName(), SubTaskGroupType.RotateAccessKey);
+    Provider provider = Provider.getOrBadRequest(taskParams().providerUUID);
+    for (NodeDetails node : nodes) {
+      UpdateMetadataSshKeys.Params params = new UpdateMetadataSshKeys.Params();
+      params.setUniverseUUID(universe.getUniverseUUID());
+      params.nodeName = node.nodeName;
+      params.nodeUuid = node.nodeUuid;
+      params.azUuid = node.azUuid;
+      params.placementUuid = node.placementUuid;
+      if (addKey != null) {
+        params.addPublicKey = addKey.getPublicKeyContent();
+        params.oldPublicKey = oldKey == null ? null : oldKey.getPublicKeyContent();
+        params.sshUser =
+            StringUtils.isNotEmpty(node.sshUserOverride)
+                ? node.sshUserOverride
+                : imageBundleUtil.findEffectiveSshUser(
+                    provider, universe, cluster.userIntent, node);
+      }
+      if (removeKey != null) {
+        params.removePublicKey = removeKey.getPublicKeyContent();
+      }
+      UpdateMetadataSshKeys task = createTask(UpdateMetadataSshKeys.class);
       task.initialize(params);
       task.setUserTaskUUID(getUserTaskUUID());
       subTaskGroup.addSubTask(task);

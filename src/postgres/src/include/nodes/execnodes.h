@@ -2458,6 +2458,8 @@ typedef struct YbBatchedNestLoopState
 	Tuplestorestate *bnl_tupleStoreState;
 	List	   *bnl_batchMatchedInfo;
 	int			bnl_batchTupNo;
+	/* The batch's by-reference inner scan params; NULL for the hash strategy */
+	MemoryContext bnl_batchcxt;
 
 	/* State for hashing batch strategy */
 

@@ -38,6 +38,10 @@ using EntrySizeType = uint32_t;
 using CrcType = decltype(crc::Crc32c(nullptr, 0));
 const std::string kMetaFileSuffix = ".meta";
 
+Result<size_t> MetaFileNo(const std::string& file) {
+  return CheckedStoull(file.substr(0, file.size() - kMetaFileSuffix.size()));
+}
+
 struct MetadataUpdatesLoadResult {
   size_t next_free_file_no = 0;
   std::vector<VectorLSMUpdatePB> updates;
@@ -114,25 +118,11 @@ Result<MetadataUpdatesLoadResult> LoadMetadataUpdates(Env* env, const std::strin
     }
   }
   if (!files.empty()) {
-    auto used_file_no = VERIFY_RESULT(CheckedStoull(
-        files.back().substr(0, files.back().size() - kMetaFileSuffix.size())));
-    result.next_free_file_no = used_file_no + 1;
+    result.next_free_file_no = VERIFY_RESULT(MetaFileNo(files.back())) + 1;
   }
   if (first_file_to_keep) {
-    for (const auto& file : files) {
-      if (&file == first_file_to_keep) {
-        break;
-      }
-      auto full_path = JoinPathSegments(dir, file);
-      auto delete_status = env->DeleteFile(full_path);
-      if (!delete_status.ok()) {
-        LOG(WARNING) << "Failed to delete " << full_path << ": " << delete_status;
-        break;
-      }
-      LOG(INFO) << "Removed file " << full_path << " as outdated";
-    }
-    // Since we delete files lazily, it is not necessary to sync directory after deletion.
-    // So reappearance of deleted files would not harm upcoming bootstraps.
+    RETURN_NOT_OK(VectorLSMMetadataDeleteFilesBefore(
+        env, dir, VERIFY_RESULT(MetaFileNo(*first_file_to_keep))));
   }
 
   return result;
@@ -145,6 +135,7 @@ Result<VectorLSMMetadataLoadResult> VectorLSMMetadataLoad(Env* env, const std::s
 
   VectorLSMMetadataLoadResult result;
   result.next_free_file_no = raw.next_free_file_no;
+  result.num_updates = raw.updates.size();
 
   // All chunks loaded, apply add/remove updates to get the current version.
   // A chunk that holds no vector has no file and so gets no serial no, and an index accumulates
@@ -190,6 +181,28 @@ Result<std::unique_ptr<WritableFile>> VectorLSMMetadataOpenFile(
   return result;
 }
 
+Status VectorLSMMetadataDeleteFilesBefore(Env* env, const std::string& dir, size_t file_index) {
+  for (const auto& file : VERIFY_RESULT(env->GetChildren(dir))) {
+    if (!file.ends_with(kMetaFileSuffix)) {
+      continue;
+    }
+    auto file_no = MetaFileNo(file);
+    if (!file_no.ok() || *file_no >= file_index) {
+      continue;
+    }
+    auto full_path = JoinPathSegments(dir, file);
+    auto status = env->DeleteFile(full_path);
+    if (!status.ok()) {
+      LOG(WARNING) << "Failed to delete " << full_path << ": " << status;
+      continue;
+    }
+    LOG(INFO) << "Removed file " << full_path << " as outdated";
+  }
+  // Deletes lazily, without a directory sync: a file that reappears is outdated, the next load
+  // deletes it again.
+  return Status::OK();
+}
+
 // An update is serialized in the following format:
 //  - 4 bytes - size of serialized update body.
 //  - serialized update body.
@@ -221,7 +234,7 @@ Status VectorLSMMetadataAppendUpdate(
 }
 
 std::string VectorLSMMetadataLoadResult::ToString() const {
-  return YB_STRUCT_TO_STRING(next_free_file_no, chunks);
+  return YB_STRUCT_TO_STRING(next_free_file_no, chunks, num_updates);
 }
 
 Result<VectorLSMFiles> ListVectorLSMFiles(Env* env, const std::string& dir) {
@@ -303,7 +316,7 @@ Result<bool> ModifyManifestChunks(
 Result<bool> VectorLSMMetadataModifyChunkFrontiers(
     Env* env, const std::string& dir,
     const std::function<storage::UserFrontiersPtr()>& frontiers_factory,
-    const std::function<void(storage::UserFrontiers&)>& modify,
+    const FrontiersModifier& modify,
     const storage::UserFrontiers& added_chunk_frontiers) {
   return ModifyManifestChunks(
       env, dir, "chunk frontiers", [&](std::vector<VectorLSMChunkPB>& chunks) -> Status {

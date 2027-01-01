@@ -11,13 +11,18 @@
 // under the License.
 //
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "yb/vector_index/distance.h"
+#include "yb/vector_index/float_distance.h"
 
+#include "yb/util/flags.h"
 #include "yb/util/random_util.h"
 #include "yb/util/test_util.h"
 
@@ -71,6 +76,81 @@ TEST_F(DistanceTest, IsZeroVector) {
   ASSERT_FALSE(IsZeroVector(std::vector<float>{0, 0, kDenormMin}));
   ASSERT_TRUE(IsZeroVector(std::vector<uint8_t>(4)));
   ASSERT_FALSE(IsZeroVector(std::vector<uint8_t>{0, 0, 1}));
+}
+
+// Every float distance function this CPU runs must match the reference functions up to rounding,
+// including dimensions that leave a tail after the vectorized part.
+TEST_F(DistanceTest, FloatDistanceFunctions) {
+  std::normal_distribution<float> distribution;
+  auto& rng = ThreadLocalRandom();
+  std::vector<size_t> dimensions_list;
+  for (size_t dimensions = 1; dimensions <= 130; ++dimensions) {
+    dimensions_list.push_back(dimensions);
+  }
+  dimensions_list.insert(dimensions_list.end(), {1535, 1536, 2049});
+  for (auto kind : DistanceKindList()) {
+    auto reference = GetDistanceFunction<FloatVector, float>(kind);
+    auto implementations = TEST_FloatDistanceImplementations(kind);
+    ASSERT_TRUE(std::ranges::any_of(implementations, [kind](const auto& implementation) {
+      return implementation.second == GetFloatDistanceFunction(kind);
+    })) << AsString(kind);
+    for (const auto& [isa, function] : implementations) {
+      LOG(INFO) << "Checking " << isa << ", " << AsString(kind);
+      for (auto dimensions : dimensions_list) {
+        FloatVector lhs(dimensions);
+        FloatVector rhs(dimensions);
+        for (size_t i = 0; i != dimensions; ++i) {
+          lhs[i] = distribution(rng);
+          rhs[i] = distribution(rng);
+        }
+        auto expected = reference(lhs, rhs);
+        auto actual = function(lhs.data(), rhs.data(), &dimensions);
+        // The sums reach about dimensions in magnitude, and reordering them changes the last bits.
+        ASSERT_NEAR(actual, expected, 1e-5 * (dimensions + 1))
+            << isa << ", " << AsString(kind) << ", dimensions: " << dimensions;
+      }
+      FloatVector zero(8);
+      FloatVector one(8);
+      one[3] = 1;
+      size_t dimensions = 8;
+      ASSERT_EQ(function(zero.data(), zero.data(), &dimensions), reference(zero, zero))
+          << isa << ", " << AsString(kind);
+      ASSERT_EQ(function(zero.data(), one.data(), &dimensions), reference(zero, one))
+          << isa << ", " << AsString(kind);
+      // Its squared norm overflows float.
+      FloatVector huge(8);
+      huge[0] = 1e20;
+      ASSERT_EQ(function(huge.data(), one.data(), &dimensions), reference(huge, one))
+          << isa << ", " << AsString(kind);
+    }
+  }
+}
+
+TEST_F(DistanceTest, ForcedFloatDistanceImplementation) {
+  // The kind with a separate function in every implementation.
+  constexpr auto kKind = DistanceKind::kCosine;
+  const auto implementations = TEST_FloatDistanceImplementations(kKind);
+  const auto preferred = implementations.front().second;
+  auto find = [&implementations](std::string_view name) {
+    return std::ranges::find(
+        implementations, name, [](const auto& implementation) { return implementation.first; });
+  };
+  ASSERT_EQ(TEST_PickFloatDistanceFunction("", kKind), preferred);
+  ASSERT_NE(find("baseline"), implementations.end());
+  ASSERT_EQ(TEST_PickFloatDistanceFunction("BASELINE", kKind), find("baseline")->second);
+  // No CPU runs both, so at least one falls back to the preferred implementation.
+  for (const std::string name : {"AVX2", "SVE"}) {
+    auto it = find(name);
+    ASSERT_EQ(
+        TEST_PickFloatDistanceFunction(name, kKind),
+        it != implementations.end() ? it->second : preferred) << name;
+  }
+
+  const std::string kFlag = "vector_index_float_distance_implementation";
+  for (const std::string value : {"", "baseline", "avx-512 ICE lake", "sve"}) {
+    ASSERT_OK(flags_internal::ValidateFlagValue(kFlag, value));
+  }
+  ASSERT_NOK(flags_internal::ValidateFlagValue(kFlag, "AVX512"));
 }
 
 }  // namespace yb::vector_index

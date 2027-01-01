@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.controllers;
 
+import static com.yugabyte.yw.controllers.UniverseControllerRequestBinder.bindConfigureParams;
 import static com.yugabyte.yw.controllers.UniverseControllerRequestBinder.bindFormDataToTaskParams;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -153,7 +154,7 @@ public class UniverseUiOnlyController extends AuthenticatedController {
     Customer customer = Customer.getOrBadRequest(customerUUID);
 
     UniverseConfigureTaskParams taskParams =
-        bindFormDataToTaskParams(request, UniverseConfigureTaskParams.class, confGetter);
+        bindConfigureParams(request, UniverseConfigureTaskParams.class, customer, confGetter);
 
     universeCRUDHandler.configure(customer, taskParams);
     auditService()
@@ -247,7 +248,7 @@ public class UniverseUiOnlyController extends AuthenticatedController {
     Customer customer = Customer.getOrBadRequest(customerUUID);
 
     UniverseConfigureTaskParams taskParams =
-        bindFormDataToTaskParams(request, UniverseConfigureTaskParams.class, confGetter);
+        bindConfigureParams(request, UniverseConfigureTaskParams.class, customer, confGetter);
 
     Set<UniverseDefinitionTaskParams.UpdateOptions> options =
         UniverseCRUDHandler.getUpdateOptions(taskParams, taskParams.clusterOperation);

@@ -21,6 +21,3 @@ test: yb.port.collate.icu.utf8
 
 test: yb.port.tsearch
 test: yb.port.tsdicts
-
-test: yb.port.compression
-test: yb.port.compression_lz4

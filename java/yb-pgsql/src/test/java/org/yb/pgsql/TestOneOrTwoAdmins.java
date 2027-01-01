@@ -36,8 +36,8 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
     Map<String, String> flagMap = super.getTServerFlags();
     // Disable skip_prefix_locks because serialize is used in the test
     flagMap.put("skip_prefix_locks", "false");
-    // This test expects one of two conflicting transactions to be killed immediately in each
-    // iteration. Therefore, we run it in fail-on-conflict concurrency control.
+    // Both conflicting reads run on one thread, so one of the transactions must be killed at once
+    // rather than wait on the other. Therefore, we run it in fail-on-conflict concurrency control.
     // TODO(wait-queues): https://github.com/yugabyte/yugabyte-db/issues/17871
     setFailOnConflictFlags(flagMap);
     return flagMap;
@@ -94,6 +94,8 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
   @Test
   public void testOneOrTwoAdmins() throws Exception {
     try (Statement setupStatement = connection.createStatement()) {
+      // One tablet, so each read meets the other txn's insert on a tablet its own txn already
+      // wrote, where the isolation level comes from tablet metadata (#1572).
       setupStatement.execute(
           "create table staff(" +
           "  name text constraint staff_name primary key, " +
@@ -104,7 +106,7 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
           "              'Sales', " +
           "              'Marketing', " +
           "              'Developer'))" +
-          "  );");
+          "  ) SPLIT INTO 1 TABLETS;");
       setupStatement.execute(
           "insert into staff(name, job) values" +
           "  ('Mary',  'Manager')," +
@@ -140,11 +142,8 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
             .connect();
         Statement statementForReading = connectionForReading.createStatement()) {
 
-      int numSelectSuccess1 = 0;
-      int numSelectSuccess2 = 0;
-      final int NUM_ATTEMPTS = 100;
-      for (int i = 1; i <= NUM_ATTEMPTS; ++i) {
-        LOG.info("Starting iteration " + i);
+      for (boolean useCount : new boolean[] {false, true}) {
+        LOG.info("Starting iteration with useCount=" + useCount);
         ResultSet rs = statementForReading.executeQuery("SELECT name, job FROM staff");
         while (rs.next()) {
           LOG.info(
@@ -156,9 +155,10 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
         LOG.info("(txn 2) Adding Bert");
         statement2.execute("insert into staff(name, job) values('Bert', 'Admin');");
 
-        final boolean useCount = i % 2 == 0;
-        numSelectSuccess1 += checkAssertion("connection 1", statement1, useCount);
-        numSelectSuccess2 += checkAssertion("connection 2", statement2, useCount);
+        // Each read conflicts with the other txn's insert (#1572). All transactions have the same
+        // priority, so the first read fails its own txn, which lets the second one through.
+        assertEquals(0, checkAssertion("connection 1", statement1, useCount));
+        assertEquals(1, checkAssertion("connection 2", statement2, useCount));
 
         connection1.commit();
         connection2.commit();
@@ -166,13 +166,6 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
         LOG.info("Cleanup");
         statementForCleanup.execute("delete from staff where name in ('Alice', 'Bert')");
       }
-
-      double skew = (numSelectSuccess1 - numSelectSuccess2) * 1.0 / NUM_ATTEMPTS;
-      LOG.info("Stats: numSelectSuccess1=" + numSelectSuccess1 +
-               ", numSelectSuccess2=" + numSelectSuccess2 +
-               ", skew=" + skew);
-      final double SKEW_LIMIT = 0.3;
-      assertTrue("Skew must be less than " + SKEW_LIMIT + ": " + skew, skew < SKEW_LIMIT);
     }
   }
 

@@ -104,6 +104,18 @@ class VectorLSMMergeFilter {
 
   // payload is attached to the vector, empty when the vector has no payload.
   virtual storage::FilterDecision Filter(VectorId vector_id, Slice payload) = 0;
+
+  // A lower bound of the write times of the vectors kept so far, kMin when unknown. Could be above
+  // the write time of a kept vector which is dead already.
+  virtual HybridTime MinKeptVectorHybridTime() const {
+    return HybridTime::kMin;
+  }
+
+  // Reads below it could miss the vectors the filter drops, kMin when there are no such reads.
+  // Recorded in the output chunks, see VectorLSMOptions::compaction_frontier.
+  virtual HybridTime HistoryCutoff() const {
+    return HybridTime::kMin;
+  }
 };
 using VectorLSMMergeFilterPtr = std::unique_ptr<VectorLSMMergeFilter>;
 
@@ -144,6 +156,10 @@ struct VectorLSMOptions {
   // with the passed cutoff, as a regular DB compaction records its history cutoff. Reads below it
   // could miss the vectors the compaction removed.
   CompactionFrontierFactory compaction_frontier = {};
+  // Drops the frontier fields whose merge is not idempotent. A compaction that ends an output chunk
+  // in the middle of an input chunk passes that chunk's frontiers through it to the next output, so
+  // such fields reach one output only.
+  FrontiersModifier drop_non_idempotent_frontiers = {};
   // Without it, the vectors written above the hybrid time filter of their chunk stay, see
   // VectorLSMChunkPB::hybrid_time_filter.
   VectorWriteTimeExtractor write_time_extractor = {};
@@ -201,8 +217,8 @@ class VectorLSM {
   // Returns the (smallest, largest) frontiers over the in-memory state that has not been flushed
   // to disk yet (the mutable chunk and immutable chunks not yet in the manifest).
   storage::UserFrontierRange GetInMemoryFrontiers();
-  // include_without_entries is not used yet: a mutable chunk has new data only with entries or
-  // deletions.
+  // With include_without_entries, a mutable chunk with only frontiers, e.g. of empty inserts, has
+  // new data too.
   storage::FlushAbility GetFlushAbility(
       storage::IncludeMemTableWithoutEntries include_without_entries);
 
@@ -212,14 +228,15 @@ class VectorLSM {
   Status Insert(std::vector<InsertEntry> entries, const VectorLSMInsertContext& context);
 
   // Records `frontiers` as flushed without a chunk file, when nothing is unflushed: the mutable
-  // chunk has no entries and every chunk is in the manifest. Returns false when skipped.
+  // chunk has no entries, deletions or frontiers, and every chunk is in the manifest. Returns false
+  // when skipped.
   Result<bool> AdvanceFlushedFrontier(const storage::UserFrontiers& frontiers);
 
   // Applies `modify` to the frontiers of every chunk, and saves them as a single reset update in a
   // new manifest file. Unlike adding a chunk, this can move the flushed frontier backwards. Fails
   // when anything is unflushed. The caller keeps compactions off, so no compaction output can
   // bring back frontiers computed before the change.
-  Status ModifyChunkFrontiers(const std::function<void(storage::UserFrontiers&)>& modify);
+  Status ModifyChunkFrontiers(const FrontiersModifier& modify);
 
   // Returns an estimate, derived from the underlying vector index implementation, of the number
   // of vectors that fit into the specified byte budget.
@@ -233,6 +250,11 @@ class VectorLSM {
 
   // Returns a lookup of the deletions of all chunks, for one search.
   VectorLSMDeletionsLookup DeletionsLookup() const EXCLUDES(mutex_);
+
+  // Returns a lower bound of the write times of the vectors in all chunks, kMin when unknown,
+  // invalid without vectors. Could be above the write time of a dead vector, see
+  // VectorLSMMergeFilter::MinKeptVectorHybridTime.
+  HybridTime MinVectorHybridTime() const EXCLUDES(mutex_);
 
   Result<size_t> TotalEntries() const;
 
@@ -380,6 +402,31 @@ class VectorLSM {
       EXCLUDES(mutex_);
   Status AddChunkToManifest(WritableFile& manifest_file, ImmutableChunk& chunk);
 
+  // Adds chunk, then every chunk on disk after it, to the manifest, and releases the manifest once
+  // no chunk is left. Keeps the manifest acquired on failure.
+  Status AddOnDiskChunksToManifest(WritableFile& manifest_file, ImmutableChunkPtr chunk)
+      EXCLUDES(mutex_);
+
+  // Marks chunk, whose manifest update was just written, as in the manifest, and merges it into
+  // the chunk before it as MergeFrontiersOnlyChunks does. Returns true when the manifest holds
+  // vector_index_max_manifest_updates updates since its last reset.
+  [[nodiscard]] bool MarkChunkInManifest(const ImmutableChunkPtr& chunk) EXCLUDES(mutex_);
+
+  // The next chunk on disk to add to the manifest. Releases the manifest when there is none.
+  ImmutableChunkPtr NextChunkToManifest() EXCLUDES(mutex_);
+
+  // The first chunk of updates_queue_, when it is on disk and waits for its manifest update.
+  ImmutableChunkPtr OnDiskChunkToManifest() const REQUIRES(mutex_);
+
+  // Replaces chunk, just added to the manifest, and the chunk before it with one chunk, when both
+  // are frontiers only and ready for compaction. Their manifest records stay, and Open collapses
+  // them the same way.
+  void MergeFrontiersOnlyChunks(const ImmutableChunkPtr& chunk) REQUIRES(mutex_);
+
+  // Rewrites the manifest as a single reset update of the chunks in it, in a new file, and returns
+  // that file. Requires the manifest to be acquired.
+  Result<WritableFile*> RewriteManifest() EXCLUDES(mutex_);
+
   bool ManifestAcquired() EXCLUDES(mutex_);
   Status AcquireManifest() EXCLUDES(mutex_);
   void ReleaseManifest() EXCLUDES(mutex_);
@@ -399,6 +446,11 @@ class VectorLSM {
   // a larger batch gets a chunk of its own size.
   Status CreateNewMutableChunk(
       size_t num_entries, const VectorLSMInsertContext& context) REQUIRES(mutex_);
+
+  // Whether the mutable chunk has entries or deletions, or with include_without_entries only
+  // frontiers, e.g. of empty inserts.
+  bool MutableChunkHasNewData(storage::IncludeMemTableWithoutEntries include_without_entries) const
+      REQUIRES(mutex_);
 
   struct ChunkIndex {
     VectorIndexPtr index;
@@ -506,6 +558,8 @@ class VectorLSM {
   // May be changed if new manifest file is created (due to absence or compaction).
   size_t next_manifest_file_no_ = 0;
   std::unique_ptr<WritableFile> manifest_file_ GUARDED_BY(mutex_);
+  // The updates in the manifest since its last reset.
+  size_t num_manifest_updates_ GUARDED_BY(mutex_) = 0;
   // TODO(vector_index): maybe replace writing_manifest_ with a mutex-like object.
   bool writing_manifest_ GUARDED_BY(mutex_) = false;
   std::condition_variable_any writing_manifest_done_cv_;

@@ -111,7 +111,16 @@ public class AlertRuleTemplateSubstitutor implements PlaceholderSubstitutorIF {
         templateDescription.getAnnotations().entrySet().stream()
             .collect(
                 Collectors.toMap(
-                    Map.Entry::getKey, entry -> finalSubstitutor.replace(entry.getValue())));
+                    Map.Entry::getKey,
+                    entry ->
+                        finalSubstitutor.replace(
+                            AlertTemplateDescription.replaceThresholdAndCondition(
+                                templateDescription,
+                                configuration,
+                                definition,
+                                severity,
+                                entry.getValue(),
+                                confGetter))));
     placeholderSubstitutor =
         new PlaceholderSubstitutor(
             key -> {

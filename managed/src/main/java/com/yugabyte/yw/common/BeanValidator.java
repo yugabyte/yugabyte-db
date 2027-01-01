@@ -128,12 +128,17 @@ public class BeanValidator {
     }
 
     public void throwError() {
+      throw exception();
+    }
+
+    /** The error as an exception, for a caller that throws it later or hands it on. */
+    public PlatformServiceException exception() {
       JsonNode errJson = Json.toJson(validationErrors);
       PlatformServiceException e = new PlatformServiceException(errorCode, errJson, requestJson);
       if (cause != null) {
         e.initCause(cause);
       }
-      throw e;
+      return e;
     }
   }
 }

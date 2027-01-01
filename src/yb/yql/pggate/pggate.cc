@@ -2704,22 +2704,25 @@ Result<cdc::GetLagMetricsResponsePB> PgApiImpl::GetLagMetrics(
   return pg_client_.GetLagMetrics(stream_id, lag_metric);
 }
 
-Status PgApiImpl::AlterPublicationAddTables(
+Status PgApiImpl::AlterPublicationModifyTables(
     PgOid database_oid, const std::string& publication_name,
-    const std::vector<PgObjectId>& tables_to_add) {
+    const std::vector<PgObjectId>& tables_to_add, const std::vector<PgObjectId>& tables_to_drop) {
   SCHECK(pg_txn_manager_->IsDdlMode(), IllegalState,
          "Publication bound CDCSDK streams are being updated outside of DDL mode");
-  tserver::PgAlterPublicationAddTablesRequestPB req;
+  tserver::PgAlterPublicationModifyTablesRequestPB req;
   req.set_database_oid(database_oid);
   req.set_publication_name(publication_name);
   for (const auto& table_id : tables_to_add) {
     *req.add_added_table_ids() = table_id.GetYbTableId();
   }
+  for (const auto& table_id : tables_to_drop) {
+    *req.add_dropped_table_ids() = table_id.GetYbTableId();
+  }
   req.set_use_regular_transaction_block(pg_txn_manager_->IsDdlModeWithRegularTransactionBlock());
   RETURN_NOT_OK(SetupPerformOptionsForDdlIfNeeded(*pg_session_, req));
   // Before sending: if this call times out, the abort still has to reach the master.
   pg_txn_manager_->SetDdlHasSyscatalogChanges();
-  return pg_client_.AlterPublicationAddTables(
+  return pg_client_.AlterPublicationModifyTables(
       &req, CoarseMonoClock::now() + (FLAGS_ysql_ddl_rpc_timeout_sec * 1s));
 }
 

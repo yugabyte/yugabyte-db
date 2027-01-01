@@ -116,19 +116,19 @@ TEST_F(PgHeapSnapshotTest, YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(TCMallocReleaseA
   const auto free_without_release = ASSERT_RESULT(page_heap_free_after_sort());
 
   // The lookbacks keep the free pages of partially used hugepages.
-  ASSERT_OK(conn.Execute("RESET yb_tcmalloc_release_after_statement"));
+  ASSERT_OK(conn.Execute("SET yb_tcmalloc_release_after_statement = on"));
   const auto free_with_lookback = ASSERT_RESULT(page_heap_free_after_sort());
 
   ASSERT_OK(conn.Execute("RESET yb_tcmalloc_skip_subrelease_short_interval"));
   ASSERT_OK(conn.Execute("RESET yb_tcmalloc_skip_subrelease_long_interval"));
-  const auto free_with_defaults = ASSERT_RESULT(page_heap_free_after_sort());
+  const auto free_without_lookback = ASSERT_RESULT(page_heap_free_after_sort());
 
   LOG(INFO) << "Page heap free bytes after the sort: " << free_without_release
             << " without the release, " << free_with_lookback << " with the lookbacks, "
-            << free_with_defaults << " with the defaults";
+            << free_without_lookback << " without the lookbacks";
   ASSERT_GT(free_without_release, 2_MB);
   ASSERT_GT(free_with_lookback, 1_MB);
-  ASSERT_LT(free_with_defaults, 512_KB);
+  ASSERT_LT(free_without_lookback, 512_KB);
 }
 
 TEST_F(PgHeapSnapshotTest, TestYsqlHeapSnapshotPermissions) {

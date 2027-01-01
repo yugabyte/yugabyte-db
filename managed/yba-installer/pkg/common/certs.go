@@ -271,8 +271,16 @@ func writeBCFKSKeystore(certPath, keyPath, keystorePath, alias, password string)
 		return err
 	}
 	defer os.RemoveAll(bcNativeDir)
-	out = shell.RunWithEnvVars(keytoolPath, passEnv, "-importkeystore",
-		"-J-Dorg.bouncycastle.native.loader.install_dir="+bcNativeDir,
+	entropyFlags, err := bcEntropyJavaFlags(tmpDir, viper.GetBool("fips.enabled"))
+	if err != nil {
+		return err
+	}
+	args := []string{"-importkeystore",
+		"-J-Dorg.bouncycastle.native.loader.install_dir=" + bcNativeDir}
+	for _, f := range entropyFlags {
+		args = append(args, "-J"+f)
+	}
+	out = shell.RunWithEnvVars(keytoolPath, passEnv, append(args,
 		"-srckeystore", intermediate,
 		"-srcstoretype", "PKCS12",
 		"-srcstorepass:env", keystorePasswordEnvVar,
@@ -281,7 +289,7 @@ func writeBCFKSKeystore(certPath, keyPath, keystorePath, alias, password string)
 		"-deststorepass:env", keystorePasswordEnvVar,
 		"-providerclass", "org.bouncycastle.jcajce.provider.BouncyCastleFipsProvider",
 		"-providerpath", bcFipsJar,
-		"-noprompt")
+		"-noprompt")...)
 	if !out.Succeeded() {
 		os.Remove(stagedPath)
 		return fmt.Errorf("keytool import to BCFKS: %w: %s", out.Error, keystoreToolOutput(out))

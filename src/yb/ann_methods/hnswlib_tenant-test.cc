@@ -33,6 +33,7 @@
 #include "yb/vector_index/hnswlib_include.h"
 #include "yb/vector_index/vector_index_if.h"
 
+DECLARE_bool(yb_hnsw_separate_coordinates);
 DECLARE_uint64(yb_hnsw_max_block_size);
 
 using namespace yb::size_literals;
@@ -224,8 +225,8 @@ class HnswlibTenantTest : public hnsw::VectorIndexTestBase {
     const auto path = GetTestPath("chunk");
     auto saved = ASSERT_RESULT(index_->SaveToFile(path));
     ASSERT_NE(saved, nullptr);
-    // Base fields, block trailers and the tenant directory.
-    ASSERT_EQ(ASSERT_RESULT(YbHnswFooterFlags(path)), 0x07);
+    // Base fields, block trailers, the tenant directory and coordinate blocks.
+    ASSERT_EQ(ASSERT_RESULT(YbHnswFooterFlags(path)), 0x27);
     {
       std::unique_ptr<RandomAccessFile> file;
       ASSERT_OK(block_cache_->env().NewRandomAccessFile(path, &file));
@@ -346,8 +347,9 @@ TEST_F(HnswlibTenantTest, ConcurrentTenantEntryPromotions) {
 }
 
 // An index without tenants rejects tenant searches, and its chunks have no tenant directory flag,
-// so older releases can still read them.
+// so older releases can still read them while yb_hnsw_separate_coordinates is off.
 TEST_F(HnswlibTenantTest, NoTenants) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_hnsw_separate_coordinates) = false;
   auto traits = ASSERT_RESULT((CreateHnswlibIndexTraits<FloatVector, float>(
       block_cache_, Options(), /* mem_tracker= */ nullptr, /* tenant_extractor= */ nullptr)));
   auto index = traits->Create(FactoryMode::kCreate, StoreVectorPayload::kTrue);

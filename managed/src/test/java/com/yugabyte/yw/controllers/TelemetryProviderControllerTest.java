@@ -13,8 +13,10 @@ package com.yugabyte.yw.controllers;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.lenient;
@@ -25,13 +27,18 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
+import com.yugabyte.yw.models.Audit;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.TelemetryProviderServiceTest;
+import com.yugabyte.yw.models.helpers.telemetry.AuthCredentials;
+import com.yugabyte.yw.models.helpers.telemetry.OTLPConfig;
+import com.yugabyte.yw.models.helpers.telemetry.ProviderType;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import org.junit.Before;
@@ -113,6 +120,54 @@ public class TelemetryProviderControllerTest extends FakeDBApplication {
     assertThat(
         providers,
         containsInAnyOrder(CommonUtils.maskObject(provider1), CommonUtils.maskObject(provider2)));
+  }
+
+  private static final String OTLP_AUTH_HEADER = "Bearer otlp-header-credential";
+
+  private TelemetryProvider otlpProviderWithAuthHeader() {
+    OTLPConfig config = new OTLPConfig();
+    config.setType(ProviderType.OTLP);
+    config.setEndpoint("https://otlp.example.com:4317");
+    config.setAuthType(AuthCredentials.AuthType.NoAuth);
+    config.setHeaders(Map.of("Authorization", OTLP_AUTH_HEADER));
+    TelemetryProvider provider = new TelemetryProvider();
+    provider.setName("otlp");
+    provider.setCustomerUUID(customer.getUuid());
+    provider.setConfig(config);
+    return provider;
+  }
+
+  @Test
+  public void testGetAndListMaskOtlpHeaderValues() {
+    TelemetryProvider provider = otlpProviderWithAuthHeader();
+    provider.generateUUID().save();
+    String base = "/api/customers/" + customer.getUuid() + "/telemetry_provider";
+
+    JsonNode got =
+        Json.parse(
+            contentAsString(
+                doRequestWithAuthToken("GET", base + "/" + provider.getUuid(), authToken)));
+    JsonNode listed = Json.parse(contentAsString(doRequestWithAuthToken("GET", base, authToken)));
+
+    for (JsonNode p : List.of(got, listed.get(0))) {
+      String header = p.get("config").get("headers").get("Authorization").asText();
+      assertThat(header, equalTo(CommonUtils.getMaskedValue("Authorization", OTLP_AUTH_HEADER)));
+    }
+  }
+
+  @Test
+  public void testCreateKeepsOtlpHeaderValuesOutOfAudit() {
+    Result result =
+        doRequestWithAuthTokenAndBody(
+            "POST",
+            "/api/customers/" + customer.getUuid() + "/telemetry_provider",
+            authToken,
+            Json.toJson(otlpProviderWithAuthHeader()));
+    assertThat(result.status(), equalTo(OK));
+
+    List<Audit> audits = Audit.getAll(customer.getUuid());
+    assertThat(audits, hasSize(1));
+    assertThat(audits.get(0).getPayload().toString(), not(containsString(OTLP_AUTH_HEADER)));
   }
 
   @Test

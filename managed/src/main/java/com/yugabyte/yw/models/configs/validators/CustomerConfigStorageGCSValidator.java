@@ -90,6 +90,21 @@ public class CustomerConfigStorageGCSValidator extends CustomerConfigStorageVali
               + " USE_GCP_IAM.");
     }
 
+    // USE_GCP_IAM means YBA's own Google identity, whatever else the config holds: a key does not
+    // replace it (GCPUtil.getStorageService). A YBA off GCP usually lacks it, so the DB nodes would
+    // still back up but YBA could not delete the backups. The federation flag is what exempts a
+    // config here, even where BackupHelper could find an entry to delete with. A saved config is
+    // exempt from this check, as from the two above; the bucket check below still judges its edit.
+    if (newlyViolates(this::usesGcpIamWithoutHostCredentials, gcsData, storedGcs)) {
+      throwBeanConfigDataValidatorError(
+          CustomerConfigConsts.USE_GCP_IAM_FIELDNAME,
+          "USE_GCP_IAM gives YBA no credentials for this bucket because YBA has no usable Google"
+              + " application default credentials on this host, for example when YBA does not run"
+              + " on GCP."
+              + " Add GCS_CREDENTIALS_JSON and clear USE_GCP_IAM, or, on a YBA running on AWS,"
+              + " enable cross-cloud federated IAM (USE_CROSS_CLOUD_FEDERATION).");
+    }
+
     // Null storage means: check the location format only, don't probe the bucket.
     Storage storage = null;
     if (!GCPUtil.isUnresolvedFederationConfig(gcsData)) {
@@ -144,6 +159,12 @@ public class CustomerConfigStorageGCSValidator extends CustomerConfigStorageVali
         throwBeanConfigDataValidatorError(fieldName, exp.getMessage(), exp);
       }
     }
+  }
+
+  private boolean usesGcpIamWithoutHostCredentials(CustomerConfigStorageGCSData gcsData) {
+    return gcsData.useGcpIam
+        && !GCPUtil.isCrossCloudFederationConfig(gcsData)
+        && !gcpUtil.hostHasGcpCredentials();
   }
 
   private static boolean hasKeyWithGcpIam(CustomerConfigStorageGCSData gcsData) {

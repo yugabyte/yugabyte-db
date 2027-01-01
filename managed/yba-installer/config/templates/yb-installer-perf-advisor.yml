@@ -98,6 +98,12 @@ services:
                 type: none
                 {{ end }}
 
+  # Seeds SecureRandom from /dev/urandom outside FIPS mode; see common.NonBlockingEntropySecurity.
+  - name: perfAdvisorEntropySecurity
+    fileName: "{{ .EntropySecurityLocation }}"
+    contents: |
+      securerandom.strongAlgorithms=NativePRNGNonBlocking:SUN
+
   - name: perfAdvisorService
     fileName: "{{ .SystemdFileLocation }}"
     contents: |
@@ -118,12 +124,13 @@ services:
       Environment="LD_LIBRARY_PATH={{ .YsqlDumpLibPath }}"
       # install_dir: BouncyCastle dlopen()s the native libraries it unpacks, so they cannot go to
       # a noexec /tmp. Both modes - the keystore is BCFKS either way.
+      # cpu_variant=java keeps BouncyCastle off RDSEED; see common.BCNativeJavaOnlyFlag.
       {{- if eq (yamlPath "fips.enabled") "true" }}
       # approved_only has to reach the JVM as a flag: BouncyCastle latches the mode when
       # CryptoServicesRegistrar initialises, before any application code runs.
-      Environment="JAVA_OPTS=-Dorg.bouncycastle.fips.approved_only=true -Dorg.bouncycastle.native.loader.install_dir={{ .DataDir }}/bcnative"
+      Environment="JAVA_OPTS=-Dorg.bouncycastle.fips.approved_only=true -Dorg.bouncycastle.native.cpu_variant=java -Dorg.bouncycastle.native.loader.install_dir={{ .DataDir }}/bcnative"
       {{- else }}
-      Environment="JAVA_OPTS=-Dorg.bouncycastle.native.loader.install_dir={{ .DataDir }}/bcnative"
+      Environment="JAVA_OPTS=-Dorg.bouncycastle.native.cpu_variant=java -Djava.security.properties={{ .EntropySecurityLocation }} -Dorg.bouncycastle.native.loader.install_dir={{ .DataDir }}/bcnative"
       {{- end }}
 
       ExecStart=/bin/sh -c "{{ .PABin }}/perf-advisor \

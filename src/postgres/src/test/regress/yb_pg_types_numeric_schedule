@@ -10,6 +10,7 @@ test: yb.port.test_setup
 test: int2
 test: int4
 test: yb.port.int8
+test: oid
 test: yb.port.float4
 test: yb.port.float8
 test: yb.port.numeric

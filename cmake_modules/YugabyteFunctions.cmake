@@ -973,10 +973,11 @@ macro(yb_setup_odyssey)
     endif()
   endif()
 
-  set(MACHINARIUM_INCLUDE_DIRS "${YB_SRC_ROOT}/src/odyssey/third_party/machinarium/sources")
+  set(MACHINARIUM_INCLUDE_DIRS
+      "${YB_SRC_ROOT}/src/yb_conn_mgr/odyssey/third_party/machinarium/sources")
   set(MACHINARIUM_LIBRARIES "machine_library_static")
 
-  set(KIWI_INCLUDE_DIRS "${YB_SRC_ROOT}/src/odyssey/third_party/kiwi")
+  set(KIWI_INCLUDE_DIRS "${YB_SRC_ROOT}/src/yb_conn_mgr/odyssey/third_party/kiwi")
   set(KIWI_LIBRARIES "kw_library_static")
 
   set(POSTGRESQL_INCLUDE_DIR "${YB_BUILD_ROOT}/postgres_build/src/include")
@@ -995,9 +996,9 @@ macro(yb_setup_odyssey)
   # explicitly.
   string(APPEND OD_EXTRA_EXE_LINKER_FLAGS " ${YB_THIRDPARTY_MAYBE_INSTRUMENTED_RPATH_ARG}")
 
-  add_subdirectory(src/odyssey/third_party/machinarium)
-  add_subdirectory(src/odyssey/third_party/kiwi)
-  add_subdirectory(src/odyssey)
+  add_subdirectory(src/yb_conn_mgr/odyssey/third_party/machinarium)
+  add_subdirectory(src/yb_conn_mgr/odyssey/third_party/kiwi)
+  add_subdirectory(src/yb_conn_mgr/odyssey)
 endmacro()
 
 # This macro is invoked in each Odyssey CMake file.

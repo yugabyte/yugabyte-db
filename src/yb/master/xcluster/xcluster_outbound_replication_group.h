@@ -50,7 +50,7 @@ class XClusterOutboundReplicationGroup
     const std::function<bool(const NamespaceId& namespace_id)> is_automatic_mode_switchover_func;
     const std::function<Result<std::unique_ptr<XClusterCreateStreamsContext>>(
         const std::vector<TableId>&, const LeaderEpoch&, bool /* automatic_ddl_mode */,
-        bool /* allow_hidden_table */, bool /* is_wal_anchor */)>
+        bool /* allow_hidden_table */, bool /* create_wal_anchors */)>
         create_xcluster_streams_func;
     // The last argument optionally overrides the tablets of an OpId 0 checkpoint.
     const std::function<Status(

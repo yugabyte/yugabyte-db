@@ -51,7 +51,7 @@ class TserverXClusterContextIf;
 #define YB_PG_CLIENT_METHODS \
     (ActiveSessionHistory) \
     (AlterDatabase) \
-    (AlterPublicationAddTables) \
+    (AlterPublicationModifyTables) \
     (AlterTable) \
     (StartTableBackfill) \
     (CancelTransaction) \
@@ -172,6 +172,8 @@ class PgClientServiceImpl : public PgClientServiceIf {
 
   Result<PgTxnSnapshot> GetLocalPgTxnSnapshot(const PgTxnSnapshotLocalId& snapshot_id);
 
+  Status CheckSessionTxnNotAborted(uint64_t session_id);
+
   // Returns the current per-database read-time pins registered by local PG sessions,
   // map[db_oid] -> read_time.
   // The pin for a database is the oldest read time any live local transaction may still need,
@@ -184,6 +186,8 @@ class PgClientServiceImpl : public PgClientServiceIf {
   // The database recorded by the session of the backend with the given pid: kInvalidOid if the
   // session has recorded none yet, nullopt if no session belongs to that pid.
   std::optional<PgOid> TEST_SessionDatabaseOid(pid_t pid);
+
+  std::optional<uint64_t> TEST_SessionId(pid_t pid);
 
   // Cumulative number of worker threads ever created by the shared memory exchange thread pool.
   // Used to verify that the pool reuses threads across postgres connections.

@@ -21,6 +21,12 @@ For an RSS feed of all technical advisories, point your feed reader to the [RSS 
 {{%table%}}
 | Advisory&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Synopsis | Product | Affected Versions | Date |
 | :------------------------------- | :------- | :-----: | :---------------: | :--- |
+| {{<ta PLAT-24496>}}
+| YugabyteDB Anywhere operations may fail with RDSEED errors on x86_64 hosts
+| {{<product "yba">}}
+| {{<release "2025.1" "yba">}}, {{<release "2025.2" "yba">}}, {{<release "2026.1" "yba">}}
+| {{<nobreak "18 December 2026">}}
+|
 | {{<ta 35465>}}
 | YugabyteDB gRPC connector may skip rows when a task restarts during the initial snapshot
 | [CDC: YugabyteDB (Debezium) gRPC Connector](/stable/additional-features/change-data-capture/using-yugabytedb-grpc-replication/debezium-connector-yugabytedb/)

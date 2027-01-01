@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.commissioner.tasks;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
@@ -35,6 +36,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.MetricSourceState;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -1571,6 +1573,43 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
         useNewTserverDeviceInfo);
   }
 
+  /**
+   * The AZ whose single master is the only one in the zone the DB prefers most for master
+   * leadership, or null. The DB's sys catalog affinity pass hands leadership back to such a master
+   * within seconds, so a stepdown off it never sticks.
+   */
+  @VisibleForTesting
+  @Nullable
+  static UUID onlyMasterInBestLeaderZone(PlacementInfo placementInfo, Map<UUID, Integer> masters) {
+    boolean ranked = placementInfo.hasRankOrdering();
+    Map<UUID, Integer> scores =
+        masters.entrySet().stream()
+            .filter(e -> e.getValue() > 0)
+            .collect(
+                Collectors.toMap(
+                    Entry::getKey,
+                    e -> leaderZoneScore(placementInfo.findByAZUUID(e.getKey()), ranked)));
+    if (scores.isEmpty()) {
+      return null;
+    }
+    int best = Collections.min(scores.values());
+    List<UUID> bestAZs =
+        scores.keySet().stream().filter(az -> scores.get(az) == best).collect(Collectors.toList());
+    return bestAZs.size() == 1 && masters.get(bestAZs.get(0)) == 1 ? bestAZs.get(0) : null;
+  }
+
+  /**
+   * Lower is preferred, as in the DB's GetMoreEligibleSysCatalogLeaders. Scores zones the way YBA
+   * configures them: by leaderPreference rank when any zone has one, otherwise preferred
+   * (isAffinitized) ahead of the rest.
+   */
+  private static int leaderZoneScore(@Nullable PlacementAZ az, boolean ranked) {
+    if (ranked) {
+      return az != null && az.leaderPreference > 0 ? az.leaderPreference : Integer.MAX_VALUE;
+    }
+    return az != null && az.isAffinitized ? 0 : 1;
+  }
+
   public void upgradePodsTask(
       String universeName,
       KubernetesPlacement newPlacement,
@@ -1633,6 +1672,18 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       clearLeaderBlacklistIfAvailable(SubTaskGroupType.ConfigureUniverse);
     }
 
+    // With a single master there is nowhere to move leadership.
+    boolean stepDownMasterLeader =
+        serverType == ServerType.MASTER
+            && !isReadOnlyCluster
+            && newPlacement.masters.values().stream().mapToInt(Integer::intValue).sum() > 1
+            && confGetter.getConfForScope(
+                getUniverse(), UniverseConfKeys.ybUpgradeStepDownMasterLeader);
+    UUID noStepDownAz =
+        stepDownMasterLeader
+            ? onlyMasterInBestLeaderZone(newPlacement.placementInfo, newPlacement.masters)
+            : null;
+
     Map<String, Object> universeOverrides = HelmUtils.convertYamlToMap(universeOverridesStr);
     for (Entry<UUID, Integer> entry : serversToUpdate.entrySet()) {
       UUID azUUID = entry.getKey();
@@ -1641,6 +1692,11 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       if (CollectionUtils.isNotEmpty(skipAZs) && skipAZs.contains(azUUID)) {
         log.debug("Skipping upgrade pods task for AZ {}", azUUID);
         continue;
+      }
+
+      boolean stepDownInAz = stepDownMasterLeader && !azUUID.equals(noStepDownAz);
+      if (stepDownMasterLeader && !stepDownInAz) {
+        log.info("Skipping master leader stepdown in AZ {}: leadership would return", azUUID);
       }
 
       PlacementInfo tempPI = new PlacementInfo();
@@ -1711,6 +1767,14 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
           if (!isSkipPrechecks()) {
             createNodePrecheckTasks(
                 node, serverTypes, SubTaskGroupType.ConfigureUniverse, true, softwareVersion);
+          }
+        }
+        if (stepDownInAz) {
+          // Not a check, so it runs even when prechecks are skipped. Without it the pod restart
+          // takes the leader down and the other masters wait out failure detection to elect one.
+          for (NodeDetails node : nodeList) {
+            createMasterLeaderStepdownTask(node.nodeName)
+                .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
           }
         }
         if (!isReadOnlyCluster && !isSkipPrechecks()) {
@@ -2174,6 +2238,65 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     getRunnableTask().addSubTaskGroup(podsWait);
     getRunnableTask().addSubTaskGroup(pvcDeletes);
     getRunnableTask().addSubTaskGroup(tserverPvcDeletes);
+  }
+
+  /**
+   * The given tservers to add (named as {@link #getPodsToAdd} names them), each with the address
+   * and RPC port its pod will have, as POD_INFO records them. The server blacklist needs addresses,
+   * and these pods may not exist yet.
+   */
+  protected Set<NodeDetails> withPodAddresses(
+      Universe universe,
+      UUID clusterUuid,
+      PlacementInfo pi,
+      Map<UUID, Set<NodeDetails>> tserversToAddAzMap,
+      boolean isMultiAz,
+      boolean isReadOnlyCluster) {
+    // The namespace comes from the config the pods are created with, which can be set above the
+    // zone. The zone's own config is not enough.
+    Map<UUID, Map<String, String>> azToConfig = KubernetesUtil.getConfigPerAZ(pi);
+    Map<UUID, String> azToDomain = KubernetesUtil.getDomainPerAZ(pi);
+    int tserverRpcPort = universe.getUniverseDetails().communicationPorts.tserverRpcPort;
+    Set<NodeDetails> tservers = new HashSet<>();
+    tserversToAddAzMap.forEach(
+        (azUuid, pods) -> {
+          AvailabilityZone az = AvailabilityZone.getOrBadRequest(azUuid);
+          String namespace =
+              KubernetesUtil.getKubernetesNamespace(
+                  isMultiAz,
+                  taskParams().nodePrefix,
+                  az.getCode(),
+                  azToConfig.get(azUuid),
+                  taskParams().useNewHelmNamingStyle,
+                  isReadOnlyCluster);
+          String helmFullName =
+              KubernetesUtil.getHelmFullNameWithSuffix(
+                  isMultiAz,
+                  taskParams().nodePrefix,
+                  universe.getName(),
+                  az.getCode(),
+                  taskParams().useNewHelmNamingStyle,
+                  isReadOnlyCluster);
+          for (NodeDetails pod : pods) {
+            String hostname = KubernetesUtil.getPodHostname(pod.nodeName, helmFullName);
+            NodeDetails tserver = new NodeDetails();
+            tserver.nodeName = pod.nodeName;
+            tserver.azUuid = azUuid;
+            tserver.placementUuid = clusterUuid;
+            tserver.tserverRpcPort = tserverRpcPort;
+            tserver.cloudInfo = new CloudSpecificInfo();
+            tserver.cloudInfo.private_ip =
+                KubernetesUtil.getPodAddress(
+                    az,
+                    hostname,
+                    helmFullName,
+                    ServerType.TSERVER,
+                    namespace,
+                    azToDomain.get(azUuid));
+            tservers.add(tserver);
+          }
+        });
+    return tservers;
   }
 
   /*
