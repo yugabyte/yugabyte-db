@@ -1041,6 +1041,15 @@ bash "$SB_UTILS" extract_pg_audit_records "$EXTRACT_SRC.gz" "$TMP_ROOT/out/audit
 check "audit only: a gzipped log stays gzipped" \
   "$(gzip -dc "$TMP_ROOT/out/audit_text.log.gz")" "$AUDIT_RECORDS"
 
+for ext in "" .gz; do
+  bash "$SB_UTILS" filter_pg_audit_log_file \
+    "$EXTRACT_SRC$ext" "$TMP_ROOT/out/filtered_text.log$ext" > /dev/null 2>&1
+  check "filter: removes whole audit records from a .log$ext" \
+    "$(zcat -f "$TMP_ROOT/out/filtered_text.log$ext")" "$PLAIN_LINE
+$PLAIN_LINE
+$(printf '\tcontinues')"
+done
+
 JSON_AUDIT='{"timestamp":"2026-09-19 10:00:00 UTC","message":"AUDIT: SESSION,1,1,READ,SELECT,,,x"}'
 JSON_PLAIN='{"timestamp":"2026-09-19 10:00:00 UTC","message":"statement: select \"AUDIT: \""}'
 printf '%s\n%s\n' "$JSON_PLAIN" "$JSON_AUDIT" > "$TMP_ROOT/postgresql-2026-09-20.json"
@@ -1054,17 +1063,21 @@ bash "$SB_UTILS" extract_pg_audit_records \
 check "audit only: a log without audit records is no failure" "$?" "0"
 
 # Each of these drops the log and says so on stdout, the only stream YBA gets from node agent.
-check_not_extracted() {
-  local name=$1 src=$2 target=$3 path=${4:-$PATH} out
-  out="$(PATH="$path" bash "$SB_UTILS" extract_pg_audit_records "$src" "$target" 2> /dev/null)"
-  check "audit only: $name is reported" "$(grep -cF "COPY_FAILURE=$src: " <<< "$out")" "1"
+check_dropped() {
+  local name=$1 src=$2 path=${3:-$PATH} function target out
+  for function in extract_pg_audit_records filter_pg_audit_log_file; do
+    target="$TMP_ROOT/out/dropped"
+    out="$(PATH="$path" bash "$SB_UTILS" "$function" "$src" "$target" 2> /dev/null)"
+    check "$function: $name is reported" "$(grep -cF "COPY_FAILURE=$src: " <<< "$out")" "1"
+    check "$function: $name leaves no file" "$(ls "$target"* 2> /dev/null)" ""
+    rm -f "$target"*
+  done
 }
 head -c 60 "$EXTRACT_SRC.gz" > "$TMP_ROOT/postgresql-2026-09-22.log.gz"
-check_not_extracted "a truncated gzip" \
-  "$TMP_ROOT/postgresql-2026-09-22.log.gz" "$TMP_ROOT/out/audit_truncated.log.gz"
-check_not_extracted "a failing awk" \
-  "$EXTRACT_SRC" "$TMP_ROOT/out/audit_broken.log" "$AWK_STUB_DIR:$PATH"
-check "audit only: nothing is left behind for logs without records or that failed" \
+check_dropped "a truncated gzip" "$TMP_ROOT/postgresql-2026-09-22.log.gz"
+check_dropped "a failing awk" "$EXTRACT_SRC" "$AWK_STUB_DIR:$PATH"
+check_dropped "a failing awk on a gzipped log" "$EXTRACT_SRC.gz" "$AWK_STUB_DIR:$PATH"
+check "audit only: nothing is left behind for a log without records" \
   "$(cd "$TMP_ROOT/out" && ls -d audit* | LC_ALL=C sort | tr '\n' ' ')" \
   "audit.json audit_text.log audit_text.log.gz "
 

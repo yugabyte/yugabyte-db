@@ -797,21 +797,26 @@ PY
 }
 
 filter_pg_audit_log_file() {
-  source_file_path=$1
-  target_file_path=$2
-
-  mkdir -p "$(dirname "$target_file_path")"
+  local source_file_path=$1 target_file_path=$2 err
+  local read_command=(cat) compress_command=(cat)
   if [[ "$source_file_path" == *.gz ]]
   then
-    if zcat "$source_file_path" 2>/dev/null | awk '!/AUDIT:/' | gzip > "$target_file_path"
-    then
-      return 0
-    fi
-  else
-    if awk '!/AUDIT:/' "$source_file_path" > "$target_file_path"
-    then
-      return 0
-    fi
+    read_command=(zcat)
+    compress_command=(gzip)
+  fi
+
+  mkdir -p "$(dirname "$target_file_path")"
+  # Only a record's first line says AUDIT:. In a text log, its other lines start with a tab.
+  if err=$(
+    {
+      set -o pipefail
+      "${read_command[@]}" "$source_file_path" \
+        | LC_ALL=C awk '!/^\t/ { drop = 0 } /AUDIT:/ { drop = 1 } !drop' \
+        | "${compress_command[@]}" > "$target_file_path"
+    } 2>&1
+  )
+  then
+    return 0
   fi
 
   # No fallback to copying the source. The filter is the only thing keeping AUDIT rows out of a
@@ -821,7 +826,7 @@ filter_pg_audit_log_file() {
   # (UniverseLogsComponent deletes the original whether or not the filter worked), so v2 keeps the
   # same trade: you may lose a log, you never ship audit rows.
   rm -f "$target_file_path"
-  echo "COPY_FAILURE=${source_file_path}: cannot remove audit records, so the log is left out"
+  echo "COPY_FAILURE=${source_file_path}: cannot remove audit records: ${err//$'\n'/; }"
   return 1
 }
 
