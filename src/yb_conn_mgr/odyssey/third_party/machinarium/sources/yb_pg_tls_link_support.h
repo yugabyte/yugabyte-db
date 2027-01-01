@@ -65,6 +65,8 @@ static char ssl_empty_string[] = "";
 
 void yb_pg_tls_report_error(const char *fmt, ...)
 	__attribute__((format(printf, 1, 2)));
+void yb_pg_tls_report_final_error(const char *fmt, ...)
+	__attribute__((format(printf, 1, 2)));
 
 static char *mm_tls_pg_str(char *s)
 {
@@ -124,25 +126,50 @@ int FreeFile(FILE *file)
  */
 static __thread mm_io_t *yb_pg_tls_io;
 
+/*
+ * In Postgres an ERROR or FATAL ends be_tls_init().  Here ereport() returns and
+ * be_tls_init() may report again as a consequence, so the first such message is
+ * the one to keep.  Set once it has been reported for the current mm_io_t.
+ */
+static __thread bool yb_pg_tls_error_is_final;
+
 void yb_pg_tls_set_current_io(mm_io_t *io)
 {
 	yb_pg_tls_io = io;
+	yb_pg_tls_error_is_final = false;
+}
+
+__attribute__((format(printf, 1, 0)))
+static void yb_pg_tls_vreport_error(const char *fmt, va_list args)
+{
+	if (yb_pg_tls_io == NULL || yb_pg_tls_error_is_final)
+		return;
+
+	mm_vsnprintf(yb_pg_tls_io->tls_error_msg,
+		     sizeof(yb_pg_tls_io->tls_error_msg), (char *)fmt, args);
+	yb_pg_tls_io->tls_error = 1;
+	mm_errno_set(EINVAL);
+	errno = EINVAL;
 }
 
 void yb_pg_tls_report_error(const char *fmt, ...)
 {
 	va_list args;
 
-	if (yb_pg_tls_io == NULL)
-		return;
+	va_start(args, fmt);
+	yb_pg_tls_vreport_error(fmt, args);
+	va_end(args);
+}
+
+/* Like yb_pg_tls_report_error(), but later reports do not replace the message. */
+void yb_pg_tls_report_final_error(const char *fmt, ...)
+{
+	va_list args;
 
 	va_start(args, fmt);
-	mm_vsnprintf(yb_pg_tls_io->tls_error_msg,
-		     sizeof(yb_pg_tls_io->tls_error_msg), (char *)fmt, args);
+	yb_pg_tls_vreport_error(fmt, args);
 	va_end(args);
-	yb_pg_tls_io->tls_error = 1;
-	mm_errno_set(EINVAL);
-	errno = EINVAL;
+	yb_pg_tls_error_is_final = true;
 }
 
 /*

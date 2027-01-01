@@ -7,7 +7,10 @@
  * cooperative multitasking engine.
  */
 
-/* Must match YB_MAX_ERROR_MSG_LENGTH in be-secure-openssl.c (YB_CONN_MGR). */
+/*
+ * Must match YB_MAX_ERROR_MSG_LENGTH in be-secure-openssl.c (YB_CONN_MGR) and
+ * yb_pg_tls_backend_common.c.
+ */
 #define YB_MAX_ERROR_MSG_LENGTH 1024
 
 typedef struct mm_tls mm_tls_t;

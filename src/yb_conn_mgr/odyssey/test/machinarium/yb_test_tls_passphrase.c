@@ -9,6 +9,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 
@@ -38,11 +39,12 @@ static void yb_write_encrypted_key(void)
 }
 
 /*
- * The context cache is keyed by the machine_tls_t address, so the handle is
- * deliberately not freed: a later one could otherwise reuse its address and
- * hit the cache.
+ * A built context is cached by the address of its machine_tls_t, so that handle
+ * is returned for the caller to keep until all others have been created: one
+ * that reused its address would hit the cache. A failed build is not cached.
  */
-static int yb_build_context(char *command)
+static machine_tls_t *yb_build_context(char *command, int expected_rc,
+				       const char *expected_error)
 {
 	machine_tls_t *tls = machine_tls_create();
 	test(tls != NULL);
@@ -56,19 +58,33 @@ static int yb_build_context(char *command)
 	char err[512] = "";
 	int rc = yb_machine_tls_validate_server_context(tls, err, sizeof(err));
 	printf("command \"%s\": rc %d, error \"%s\"\n", command, rc, err);
-	test(rc == 0 || err[0] != '\0');
-	return rc;
+	test(rc == expected_rc);
+	test(strstr(err, expected_error) != NULL);
+	return tls;
+}
+
+static void yb_check_build_fails(char *command, const char *expected_error)
+{
+	machine_tls_free(yb_build_context(command, -1, expected_error));
 }
 
 static void yb_test_passphrase(void *arg)
 {
 	(void)arg;
-	test(yb_build_context("echo dummy%%passphrase") == 0);
-	test(yb_build_context("echo wrong") == -1);
-	test(yb_build_context("exit 3") == -1);
+	machine_tls_t *cached =
+		yb_build_context("echo dummy%%passphrase", 0, "");
+
+	yb_check_build_fails("echo wrong", "could not load private key file");
+	yb_check_build_fails("exit 3", "command \"exit 3\" failed");
 	/* unsupported placeholder, and a '%' with nothing after it */
-	test(yb_build_context("echo %x") == -1);
-	test(yb_build_context("echo dummy%") == -1);
+	yb_check_build_fails("echo %x",
+			     "\"ssl_passphrase_command\": \"echo %x\": "
+			     "String contains unexpected placeholder \"%x\"");
+	yb_check_build_fails("echo dummy%",
+			     "\"ssl_passphrase_command\": \"echo dummy%\": "
+			     "String ends unexpectedly");
+
+	machine_tls_free(cached);
 }
 
 void machinarium_test_yb_tls_passphrase(void)
