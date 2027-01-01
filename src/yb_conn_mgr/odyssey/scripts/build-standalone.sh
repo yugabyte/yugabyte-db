@@ -83,7 +83,7 @@ pg_config_path=$( cd "$( dirname "$pg_config_path" )" && pwd )/$( basename "$pg_
 
 cmake_args+=(
   -B "$build_dir"
-  "-DPG_CONFIG=$pg_config_path"
+  "-DYB_OD_PG_CONFIG=$pg_config_path"
   "-DCMAKE_BUILD_TYPE=$build_type"
 )
 cmake "${cmake_args[@]}"
