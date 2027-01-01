@@ -4,10 +4,14 @@ name: "odyssey-standalone"
 # distribution's compiler and OpenSSL. The odyssey_standalone_check target runs the same steps
 # against YugabyteDB's PostgreSQL and toolchain, see yb_add_odyssey_standalone_check() in
 # cmake_modules/YugabyteFunctions.cmake.
+#
+# The pooler also compiles two source files of PostgreSQL. Here these are the stock ones, with the
+# patch in src/yb_conn_mgr/core-api.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
+      - 'src/yb_conn_mgr/core-api/**'
       - 'src/yb_conn_mgr/odyssey/**'
       - 'src/yb_conn_mgr/protocol/**'
       - '.github/workflows/odyssey-standalone.yml'
@@ -36,21 +40,36 @@ jobs:
           persist-credentials: false
           # Also makes the build fail if it needs anything from the rest of the repository.
           sparse-checkout: |
+            /src/yb_conn_mgr/core-api/
             /src/yb_conn_mgr/odyssey/
             /src/yb_conn_mgr/protocol/
           # Cone mode would also check out the files in the root and in src/.
           sparse-checkout-cone-mode: false
       - name: Install PostgreSQL
         # The runner image has postgresql-client-common, which ships this script. Ubuntu's own
-        # repository only has PostgreSQL 16.
+        # repository only has PostgreSQL 16. libkrb5-dev is for gssapi.h, which the server headers
+        # include but their package does not depend on.
         run: |
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y --no-install-recommends \
-            libpq-dev libssl-dev "postgresql-server-dev-$PG_MAJOR"
+            libkrb5-dev libpq-dev libssl-dev "postgresql-server-dev-$PG_MAJOR"
+      - name: Download the PostgreSQL source
+        # The packages have no server source files. Take the release that the installed headers are
+        # from. The checksum comes from the same server, so it only catches a broken download.
+        working-directory: ${{ runner.temp }}
+        run: |
+          version=$("/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" --version | cut -d ' ' -f 2)
+          tarball=postgresql-$version.tar.bz2
+          url=https://ftp.postgresql.org/pub/source/v$version/$tarball
+          curl -fsSL --retry 3 -O "$url" -O "$url.sha256"
+          sha256sum --check "$tarball.sha256"
+          mkdir postgresql
+          tar -xjf "$tarball" -C postgresql --strip-components=1 \
+            "postgresql-$version/src/backend/libpq"
       - name: Build and run the unit tests
         run: |
           scripts/build-standalone.sh --pg-config "/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" \
-            --test
+            --pg-source "$RUNNER_TEMP/postgresql" --test
       - name: Check the startup of the default build
         run: |
           build/sources/odyssey --version
@@ -58,6 +77,7 @@ jobs:
       - name: Rebuild with the test host platform
         run: |
           scripts/build-standalone.sh --pg-config "/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" \
+            --pg-source "$RUNNER_TEMP/postgresql" \
             "-DYB_OD_PLATFORM_SOURCES=$PWD/test/yb_test_host_platform.c"
       - name: Check the startup of the build with the test host platform
         run: test/yb_check_standalone_startup.sh test-host-platform build/sources/odyssey
