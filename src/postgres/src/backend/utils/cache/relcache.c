@@ -9122,6 +9122,13 @@ YbComputeIndexExprOrPredicateAttrs(Bitmapset **indexattrs,
 
 	pull_varattnos_min_attr(indexNode, 1, indexattrs, attr_offset + 1);
 
+	/*
+	 * A whole-row reference reads every column, so an update of any column can
+	 * change the index entry (cf. HeapDetermineColumnsInfo).
+	 */
+	*indexattrs = yb_expand_whole_row_attrs(*indexattrs, attr_offset + 1,
+											indexDesc->rd_index->indrelid);
+
 	pfree((void *) datum_str);
 }
 

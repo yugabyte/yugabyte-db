@@ -440,3 +440,72 @@ UPDATE t_partial_unique_expr_update SET k = 1, active = true WHERE h = 5 AND r =
 SELECT yb_index_check('t_partial_unique_expr_update_uq'::regclass);
 SELECT * FROM t_partial_unique_expr_update ORDER BY h, r, k;
 DROP TABLE t_partial_unique_expr_update;
+
+--
+-- Indexes whose expression or predicate references the whole row (#36052).
+-- A whole-row reference reads every column, so an UPDATE of any column has to
+-- maintain them.
+--
+CREATE TABLE t_wholerow (k INT PRIMARY KEY, a INT, b INT);
+CREATE FUNCTION t_wholerow_sum(t_wholerow) RETURNS INT IMMUTABLE LANGUAGE plpgsql
+  AS $$ BEGIN RETURN $1.a + $1.b; END $$;
+CREATE UNIQUE INDEX NONCONCURRENTLY t_wholerow_sum_uq ON t_wholerow (t_wholerow_sum(t_wholerow));
+CREATE INDEX NONCONCURRENTLY t_wholerow_part ON t_wholerow (k) WHERE t_wholerow IS NOT NULL;
+INSERT INTO t_wholerow VALUES (1, 1, 1), (2, 2, 2), (3, 3, NULL), (4, 4, NULL);
+-- The indexes need maintenance, so the update can't take the single-row path.
+EXPLAIN (COSTS OFF) UPDATE t_wholerow SET b = 3 WHERE k = 1;
+-- The new sum duplicates row 2's.
+UPDATE t_wholerow SET b = 3 WHERE k = 1;
+-- Row 3 starts to satisfy the predicate.
+UPDATE t_wholerow SET b = 0 WHERE k = 3;
+-- Row 2 stops satisfying it, in a multi-row update.
+UPDATE t_wholerow SET a = NULL WHERE a = 2;
+-- Row 4 starts to satisfy it through INSERT ... ON CONFLICT DO UPDATE.
+INSERT INTO t_wholerow VALUES (4, 0, 0) ON CONFLICT (k) DO UPDATE SET b = 10;
+SELECT yb_index_check('t_wholerow_sum_uq'::regclass);
+SELECT yb_index_check('t_wholerow_part'::regclass);
+/*+ IndexScan(t_wholerow t_wholerow_part) */
+SELECT k FROM t_wholerow WHERE t_wholerow IS NOT NULL ORDER BY k;
+SELECT * FROM t_wholerow ORDER BY k;
+-- The predicate stays true, on an index with an INCLUDE column: each UPDATE
+-- deletes and re-inserts the index row.
+CREATE INDEX NONCONCURRENTLY t_wholerow_incl ON t_wholerow (k) INCLUDE (a)
+  WHERE t_wholerow IS NOT NULL;
+UPDATE t_wholerow SET b = 11 WHERE k = 4;
+UPDATE t_wholerow SET a = 5 WHERE k = 4;
+SELECT yb_index_check('t_wholerow_incl'::regclass);
+-- A BEFORE trigger changes a column that isn't in the SET list. The dropped
+-- column matters because the planner only considers dropped columns when
+-- there is such a trigger.
+ALTER TABLE t_wholerow ADD COLUMN c INT;
+ALTER TABLE t_wholerow DROP COLUMN c;
+CREATE FUNCTION t_wholerow_trig() RETURNS trigger LANGUAGE plpgsql
+  AS $$ BEGIN NEW.b := NEW.b + 1; RETURN NEW; END $$;
+CREATE TRIGGER t_wholerow_trig BEFORE UPDATE ON t_wholerow
+  FOR EACH ROW EXECUTE FUNCTION t_wholerow_trig();
+-- Row 1's sum becomes 3, the same as row 3's.
+UPDATE t_wholerow SET a = a WHERE k = 1;
+-- The index is on one partition and the UPDATE goes through the parent. The
+-- planner doesn't analyze this index, so only the executor's check protects
+-- it.
+CREATE TABLE t_wholerow_p (k INT PRIMARY KEY, a INT, b INT) PARTITION BY RANGE (k);
+CREATE TABLE t_wholerow_p1 PARTITION OF t_wholerow_p FOR VALUES FROM (0) TO (10);
+CREATE TABLE t_wholerow_p2 PARTITION OF t_wholerow_p FOR VALUES FROM (10) TO (20);
+CREATE FUNCTION t_wholerow_p2_sum(t_wholerow_p2) RETURNS INT IMMUTABLE LANGUAGE plpgsql
+  AS $$ BEGIN RETURN $1.a + $1.b; END $$;
+CREATE UNIQUE INDEX NONCONCURRENTLY t_wholerow_p2_uq
+  ON t_wholerow_p2 (t_wholerow_p2_sum(t_wholerow_p2));
+INSERT INTO t_wholerow_p VALUES (1, 1, 1), (11, 1, 1), (12, 2, 2);
+-- Both give row 11 the same sum as row 12.
+UPDATE t_wholerow_p SET b = 3 WHERE a = 1;
+INSERT INTO t_wholerow_p VALUES (11, 0, 0) ON CONFLICT (k) DO UPDATE SET b = 3;
+-- Control: an expression index that reads only a doesn't make an update of b
+-- maintain it.
+CREATE TABLE t_wholerow_ctl (k INT PRIMARY KEY, a INT, b INT);
+CREATE INDEX NONCONCURRENTLY t_wholerow_ctl_a ON t_wholerow_ctl ((a * 2));
+EXPLAIN (COSTS OFF) UPDATE t_wholerow_ctl SET b = 3 WHERE k = 1;
+DROP INDEX t_wholerow_sum_uq;
+DROP INDEX t_wholerow_p2_uq;
+DROP FUNCTION t_wholerow_sum, t_wholerow_p2_sum;
+DROP TABLE t_wholerow, t_wholerow_ctl, t_wholerow_p;
+DROP FUNCTION t_wholerow_trig;
