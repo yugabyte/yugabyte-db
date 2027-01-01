@@ -10,7 +10,7 @@ select
   uuid,
   'XCluster Tables Not Replicating',
   'XCluster table(s) have stayed in a status other than Running (UnableToFetch, Updating, '
-    || 'Bootstrapping or Validated) while no xCluster task is running',
+    || 'Bootstrapping or Validated) and are not replicating',
   current_timestamp,
   'UNIVERSE',
   '{"all":true}',

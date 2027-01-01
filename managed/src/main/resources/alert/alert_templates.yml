@@ -1353,10 +1353,11 @@ templates:
 
   XCLUSTER_TABLE_NOT_REPLICATING:
     name: XCluster Tables Not Replicating
-    description: XCluster table(s) have stayed in a status other than Running (UnableToFetch, Updating, Bootstrapping or Validated) while no xCluster task is running
+    description: XCluster table(s) have stayed in a status other than Running (UnableToFetch, Updating, Bootstrapping or Validated) and are not replicating
     # YBA reports these statuses only while the xCluster config itself is Running. A task that sets up
-    # or bootstraps tables moves the config to Updating, so its tables are not counted. Statuses below
-    # 0 are covered by XCLUSTER_CONFIG_TABLE_BAD_STATE.
+    # or bootstraps tables moves the config to Updating, so its tables are not counted while it runs.
+    # The 5m lookback still counts them for a few minutes after that, and does not see shorter gaps.
+    # Statuses below 0 are covered by XCLUSTER_CONFIG_TABLE_BAD_STATE.
     queryTemplate: count by (source_universe_uuid) (last_over_time(ybp_xcluster_table_status{source_universe_uuid
       = "__universeUuid__"}[5m]) >= 0 < 4) {{ query_condition }} {{ query_threshold }}
     defaultDurationSec: 3600
