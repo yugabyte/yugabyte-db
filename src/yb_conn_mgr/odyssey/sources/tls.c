@@ -20,7 +20,7 @@ machine_tls_t *od_tls_frontend(od_config_listen_t *config)
 	switch (config->tls_opts->tls_mode) {
 	/*
 	 * YB: Conn mgr is by default configured in allow mode on enabling encryption.
-	 * Postgres' be_tls_init() sets SSL_CTX verify mode, keeping below code as it is
+	 * yb_be_tls_take_context() sets SSL_CTX verify mode, keeping below code as it is
 	 * for future rebasing purposes.
 	 */
 	case OD_CONFIG_TLS_ALLOW:

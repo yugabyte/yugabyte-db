@@ -261,7 +261,8 @@ int od_config_validate(od_config_t *config, od_logger_t *logger)
 
 			/*
 			 * YB: the client-facing context is built by Postgres'
-			 * be_tls_init(), which asks for a client certificate but
+			 * be_tls_init(), and yb_be_tls_take_context() sets its
+			 * verify mode, which asks for a client certificate but
 			 * never requires one.
 			 * Refuse the modes that promise enforcement, and no plans
 			 * to support these modes in conn mgr as well.
