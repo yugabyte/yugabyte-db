@@ -238,6 +238,13 @@ static char *yb_reader_group_query = NULL;
 static SPIPlanPtr yb_reader_window_plan = NULL;
 static SPIPlanPtr yb_reader_group_plan = NULL;
 
+/*
+ * The values that the columns of the last batch point into, see
+ * YBCPgNewCdcTableValues. Outside of the batch's context, so that the next
+ * batch reuses their memory.
+ */
+static void *yb_reader_values = NULL;
+
 void
 YbTableReaderInit(const Oid *table_oids, int num_tables,
 				  XLogRecPtr resume_commit_time)
@@ -345,6 +352,9 @@ YbTableReaderDestroy(void)
 	if (yb_reader_group_plan)
 		SPI_freeplan(yb_reader_group_plan);
 	yb_reader_window_plan = yb_reader_group_plan = NULL;
+	if (yb_reader_values)
+		YBCPgFreeCdcTableValues(yb_reader_values);
+	yb_reader_values = NULL;
 	yb_reader_active = false;
 }
 
@@ -1217,17 +1227,17 @@ YbcPgChangeRecordBatch *
 YbTableReaderGetChanges(void)
 {
 	YbcPgChangeRecordBatch *batch = palloc0(sizeof(YbcPgChangeRecordBatch));
-	MemoryContextCallback *free_values = palloc(sizeof(MemoryContextCallback));
 
 	/*
 	 * The values of the records are not converted yet, so they must outlive
-	 * the batch's records. The caller resets the batch's context once the
-	 * records are consumed, which frees them.
+	 * the batch's records. The caller gets a batch only once the records of the
+	 * last one are consumed.
 	 */
-	batch->response = YBCPgNewCdcTableValues();
-	free_values->func = YBCPgFreeCdcTableValues;
-	free_values->arg = batch->response;
-	MemoryContextRegisterResetCallback(CurrentMemoryContext, free_values);
+	if (yb_reader_values)
+		YBCPgResetCdcTableValues(yb_reader_values);
+	else
+		yb_reader_values = YBCPgNewCdcTableValues();
+	batch->response = yb_reader_values;
 
 	/*
 	 * A query whose rows all belong to other tables yields no records. Keep
