@@ -1057,11 +1057,11 @@ bash "$SB_UTILS" extract_pg_audit_records \
   "$TMP_ROOT/postgresql-2026-09-21.log" "$TMP_ROOT/out/audit_none.log"
 check "audit only: a log without audit records is no failure" "$?" "0"
 
-# Each of these drops the log with a warning; none falls back to shipping it whole.
+# Each of these drops the log and says so on stdout, the only stream YBA gets from node agent.
 check_not_extracted() {
   local name=$1 src=$2 target=$3 path=${4:-$PATH} out
-  out="$(PATH="$path" bash "$SB_UTILS" extract_pg_audit_records "$src" "$target" 2>&1)"
-  check "audit only: $name is reported" "$(grep -c '^WARN: ' <<< "$out")" "1"
+  out="$(PATH="$path" bash "$SB_UTILS" extract_pg_audit_records "$src" "$target" 2> /dev/null)"
+  check "audit only: $name is reported" "$(grep -cF "COPY_FAILURE=$src: " <<< "$out")" "1"
 }
 head -c 60 "$EXTRACT_SRC.gz" > "$TMP_ROOT/postgresql-2026-09-22.log.gz"
 check_not_extracted "a truncated gzip" \
@@ -1106,7 +1106,7 @@ run_pg_log_flags() {
     --start_date "2026-01-01" \
     --end_date "2026-01-31" \
     --remote_tar_path "$tar_path" \
-    --regex "$LOG_REGEX" "$@" 2>&1
+    --regex "$LOG_REGEX" "$@" 2> /dev/null
 }
 
 # The files in a tar, each followed by "+audit" when it holds audit records.
@@ -1205,7 +1205,8 @@ output="$(run_pg_log_flags create_universe_logs_bundle "$OPG_CSV" "$OPG_CSV/tser
 check "only=true: a csvlog file doesn't displace the log it was written beside" \
   "$(list_with_audit "$TMP_ROOT/opg-csv.tar.gz" 2> /dev/null)" \
   "tserver/logs/audit_postgresql-2025-12-31_120000.log+audit"
-check "only=true: the csvlog file is reported" "$(grep -c '^WARN: .*csvlog' <<< "$output")" "1"
+check "only=true: the csvlog file is reported" \
+  "$(grep -c '^COPY_FAILURE=.*csvlog' <<< "$output")" "1"
 output="$(run_pg_log_flags estimate_universe_logs_size "$OPG_CSV" "$OPG_CSV/tserver/logs" \
   "$TMP_ROOT/opg-csv-est.tar.gz" --only_pgaudit_logs true)"
 check "only=true: the estimate leaves out the csvlog file" \

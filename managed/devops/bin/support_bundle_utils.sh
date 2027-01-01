@@ -826,23 +826,19 @@ filter_pg_audit_log_file() {
   return 1
 }
 
-# Keeps only the pgaudit records of a postgres log. A log without any gets no target file.
-# The patterns are the ones zip_purge_yb_logs.sh.j2 archives audit records by.
+# Keeps only the pgaudit records of a postgres log. A log without any gets no target file. One that
+# can't be read is reported like a failed copy and, as in filter_pg_audit_log_file, never shipped
+# whole instead. The patterns are the ones zip_purge_yb_logs.sh.j2 archives audit records by.
 extract_pg_audit_records() {
-  source_file_path=$1
-  target_file_path=$2
-
-  case "$source_file_path" in
-    *.json | *.json.gz)
-      audit_pattern=',"message":"AUDIT: '
-      ;;
-    *)
-      audit_pattern='(DEBUG|INFO|NOTICE|WARNING|LOG):  '
-      audit_pattern+='([0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z]: )?AUDIT:'
-      ;;
-  esac
-  read_command=(cat)
-  compress_command=(cat)
+  local source_file_path=$1 target_file_path=$2 err
+  local records_path="$target_file_path.records"
+  local read_command=(cat) compress_command=(cat)
+  local audit_pattern='(DEBUG|INFO|NOTICE|WARNING|LOG):  '
+  audit_pattern+='([0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z]: )?AUDIT:'
+  if [[ "$source_file_path" == *.json || "$source_file_path" == *.json.gz ]]
+  then
+    audit_pattern=',"message":"AUDIT: '
+  fi
   if [[ "$source_file_path" == *.gz ]]
   then
     read_command=(zcat)
@@ -850,25 +846,25 @@ extract_pg_audit_records() {
   fi
 
   mkdir -p "$(dirname "$target_file_path")"
-  records_path="$target_file_path.records"
-  # Only a record's first line says AUDIT:. Postgres starts the other lines of a text log record
-  # with a tab; a jsonlog record is always one line.
-  if (
-    set -o pipefail
-    "${read_command[@]}" "$source_file_path" 2>/dev/null \
-      | LC_ALL=C awk -v marker="$audit_pattern" '!/^\t/ { emit = ($0 ~ marker) } emit' \
-        > "$records_path"
-  ) && { [ ! -s "$records_path" ] \
-    || "${compress_command[@]}" < "$records_path" > "$target_file_path"; }
+  # Only a record's first line says AUDIT:. Postgres starts the message's other lines in a text log
+  # with a tab; a jsonlog record is always one line. The LOCATION: line that
+  # log_error_verbosity=verbose adds has its own prefix and is left out.
+  if err=$(
+    {
+      set -o pipefail
+      "${read_command[@]}" "$source_file_path" \
+        | LC_ALL=C awk -v marker="$audit_pattern" '!/^\t/ { emit = ($0 ~ marker) } emit' \
+          > "$records_path" \
+        && { [ ! -s "$records_path" ] \
+          || "${compress_command[@]}" < "$records_path" > "$target_file_path"; }
+    } 2>&1
+  )
   then
     rm -f "$records_path"
     return 0
   fi
-
-  # As in filter_pg_audit_log_file, never fall back to the whole log.
   rm -f "$records_path" "$target_file_path"
-  echo "WARN: could not extract audit records from $source_file_path;" \
-       "omitting it from the bundle" >&2
+  echo "COPY_FAILURE=${source_file_path}: cannot extract audit records: ${err//$'\n'/; }"
   return 1
 }
 
@@ -1219,8 +1215,7 @@ create_universe_logs_bundle() {
       if [[ "$only_pgaudit_logs" == "true" ]] \
         && [[ "$file_name" == *.csv || "$file_name" == *.csv.gz ]]
       then
-        echo "WARN: cannot extract audit records from csvlog file $source_file;" \
-             "omitting it from the bundle" >&2
+        echo "COPY_FAILURE=${source_file}: cannot extract audit records from a csvlog file"
         continue
       fi
       parse_output=$(parse_file_type_and_date_from_name "$file_name")
