@@ -221,6 +221,10 @@ static int	yb_reader_batch_rows = YB_TABLE_READER_BATCH_ROWS;
 static char *yb_reader_window_query = NULL;
 static char *yb_reader_group_query = NULL;
 
+/* Their plans, prepared at the first use. */
+static SPIPlanPtr yb_reader_window_plan = NULL;
+static SPIPlanPtr yb_reader_group_plan = NULL;
+
 void
 YbTableReaderInit(const Oid *table_oids, int num_tables,
 				  XLogRecPtr resume_commit_time)
@@ -323,6 +327,11 @@ YbTableReaderDestroy(void)
 	yb_reader_context = NULL;
 	yb_reader_needs_catalog_refresh = false;
 	yb_reader_window_query = yb_reader_group_query = NULL;
+	if (yb_reader_window_plan)
+		SPI_freeplan(yb_reader_window_plan);
+	if (yb_reader_group_plan)
+		SPI_freeplan(yb_reader_group_plan);
+	yb_reader_window_plan = yb_reader_group_plan = NULL;
 	yb_reader_active = false;
 }
 
@@ -703,17 +712,31 @@ YbCatalogRowAction(Oid catalog_oid, HeapTuple tuple, TupleDesc tupdesc,
  * The historical read context pins the catalog that the decoder reads, at the
  * last change to the catalog of the publication. pg_yb_cdc_changes is read as
  * of now.
+ *
+ * The plan is kept: parsing and planning a query with every bucket listed was a
+ * tenth of the time of a walsender. An invalidation, like the one at a
+ * change of the pinned catalog, makes the plan cache plan it again, here as of
+ * now too. The plan is generic, as one for each window would be planned anew.
  */
 static int
-YbQueryAsOfNow(const char *query, Datum *args, Oid *arg_types)
+YbQueryAsOfNow(SPIPlanPtr *plan, const char *query, Datum *args, Oid *arg_types)
 {
 	volatile int ret = 0;
 
 	YBCPgSuspendHistoricalReadContext();
 	PG_TRY();
 	{
-		ret = SPI_execute_with_args(query, 2, arg_types, args, NULL,
-									true /* read_only */ , 0);
+		if (!*plan)
+		{
+			SPIPlanPtr	new_plan = SPI_prepare_cursor(query, 2, arg_types,
+													  CURSOR_OPT_GENERIC_PLAN);
+
+			if (!new_plan || SPI_keepplan(new_plan) != 0)
+				elog(ERROR, "preparing a query of pg_yb_cdc_changes failed: %s",
+					 SPI_result_code_string(SPI_result));
+			*plan = new_plan;
+		}
+		ret = SPI_execute_plan(*plan, args, NULL, true /* read_only */ , 0);
 	}
 	PG_FINALLY();
 	{
@@ -800,7 +823,8 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 
 		args[0] = Int64GetDatum((int64) yb_reader_next_commit_time);
 		args[1] = Int64GetDatum((int64) window_end);
-		ret = YbQueryAsOfNow(yb_reader_window_query, args, arg_types);
+		ret = YbQueryAsOfNow(&yb_reader_window_plan, yb_reader_window_query,
+							 args, arg_types);
 		if (ret != SPI_OK_SELECT)
 			elog(ERROR, "querying pg_yb_cdc_changes failed: %d", ret);
 
@@ -878,7 +902,8 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 			SPI_freetuptable(SPI_tuptable);
 			args[0] = Int64GetDatum((int64) first_ct);
 			args[1] = Int64GetDatum((int64) first_ct + 1);
-			ret = YbQueryAsOfNow(yb_reader_group_query, args, arg_types);
+			ret = YbQueryAsOfNow(&yb_reader_group_plan, yb_reader_group_query,
+								 args, arg_types);
 			if (ret != SPI_OK_SELECT)
 				elog(ERROR, "querying pg_yb_cdc_changes failed: %d", ret);
 			MemoryContextSwitchTo(caller_context);
