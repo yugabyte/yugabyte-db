@@ -811,6 +811,14 @@ YBCReadRecord(List *publication_names)
 
 	elog(DEBUG4, "YBCReadRecord");
 
+	/*
+	 * The decoder's transaction over the commit groups of the last batch, whose
+	 * memory context can be current. A batch has whole groups only, so it is
+	 * not in the middle of one.
+	 */
+	if (use_table_reader && !YBCHasCachedRecord() && IsTransactionState())
+		AbortCurrentTransaction();
+
 	caller_context = MemoryContextSwitchTo(cached_records_context);
 
 	/* Fetch a batch of changes from CDC service if needed. */

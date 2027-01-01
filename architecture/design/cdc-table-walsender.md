@@ -515,6 +515,9 @@ stateDiagram-v2
   table batches its output by default (`yb_walsender_records_per_flush` = 0). `WalSndLoop` sends records already in hand
   (`YBCHasCachedRecord`) before it flushes. `WalSndWriteData` holds output back for up to 64 KB or 5 ms, checked
   only when output is written, so output can wait for about 10 ms plus the decoding of up to 16 records **[inferred]**.
+- **Decoding transaction.** The commit groups of a batch are decoded and replayed in one transaction, without a
+  subtransaction per group. `YBCReadRecord` aborts it before the next batch. It ends earlier after a group with a
+  DDL, or once it holds more than 1 MB.
 - **Object locks.** A walsender whose table reader is active takes none (`YbSetObjectLockingForCurrTxn`,
   `YBCSetCdcTableReaderForCurrTxn`). By hand, they cost a fifth of its time at 50K changes/s.
 - **Images.** The reader converts each entry by its type OID. It skips the `ybrowid` that DocDB adds to a

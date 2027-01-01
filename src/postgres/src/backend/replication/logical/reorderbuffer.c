@@ -2305,11 +2305,11 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 	using_subtxn = IsTransactionOrTransactionBlock();
 
 	/*
-	 * YB: The walsender started a transaction at the BEGIN record, for nothing
-	 * but the decoding of this one (YBLogicalDecodingProcessRecord). Replay in
-	 * it and abort it, rather than in a subtransaction of it, which was a
-	 * tenth of the time of a walsender streaming single-row transactions from
-	 * the CDC table. The caller's memory context goes away with it.
+	 * YB: The walsender runs a transaction for nothing but to decode the changes
+	 * of the CDC table (YBLogicalDecodingProcessRecord). Replay in it, rather
+	 * than in a subtransaction of it, which was a tenth of the time of a
+	 * walsender streaming single-row transactions. If replay fails, it is
+	 * aborted, and the caller's memory context goes away with it.
 	 */
 	if (using_subtxn && YbTableReaderIsActive())
 	{
@@ -2843,7 +2843,8 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 		 * reassigned to the parent and we do not want any database access
 		 * have persistent effects.
 		 */
-		AbortCurrentTransaction();
+		if (!yb_in_decoder_txn)
+			AbortCurrentTransaction();
 
 		/* make sure there's no cache pollution */
 		if (rbtxn_distr_inval_overflowed(txn))
