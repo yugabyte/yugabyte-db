@@ -206,11 +206,12 @@ public final class KubernetesOverridesRedactor {
    * Returns the submitted overrides with each REDACTED secret replaced by the stored value at the
    * same YAML path, following GFlagsUtil.mergeSensitiveGFlags: a 400 when nothing is stored there
    * or the stored value is itself REDACTED, and for ysql_hba_conf_csv when the stored value holds
-   * REDACTED or the rest of the value differs from the stored one. Also a 400 for REDACTED in
-   * overrides that are hidden whole or under a list item, which can't be matched to a stored value.
-   * Comments are not restored. stored is null for new overrides. Overrides sent back unchanged, as
-   * stored or as redacted, are returned as stored, even when the stored text already holds
-   * REDACTED.
+   * REDACTED or the rest of the value differs from the stored one. Unlike mergeSensitiveGFlags, a
+   * ysql_hba_conf_csv that is only REDACTED gets that 400 too: the whole-value fallback that sends
+   * one never redacts overrides. Also a 400 for REDACTED in overrides that are hidden whole or
+   * under a list item, which can't be matched to a stored value. Comments are not restored. stored
+   * is null for new overrides. Overrides sent back unchanged, as stored or as redacted, are
+   * returned as stored, even when the stored text already holds REDACTED.
    */
   public static String restore(String stored, String submitted, String where) {
     if (!RedactingService.isGFlagRedacted(submitted)) {
