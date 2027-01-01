@@ -179,7 +179,7 @@ YBLogicalDecodingProcessRecord(LogicalDecodingContext *ctx,
 				 * one transaction, which YBCReadRecord aborts before it reads
 				 * the next batch. It only reads, each time as of the change
 				 * that it decodes, and takes no object locks. One per group was
-				 * a tenth of the time of a walsender streaming single-row
+				 * a fifth of the CPU of a walsender streaming single-row
 				 * transactions. A group with a DDL still ends it, and so does
 				 * one that leaves it with much memory to free.
 				 */
