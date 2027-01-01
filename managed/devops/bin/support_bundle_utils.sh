@@ -1215,14 +1215,6 @@ create_universe_logs_bundle() {
       then
         continue
       fi
-      # Skipped before the date filter, which keeps only the newest log from before the window: a
-      # csvlog file must not take the place of the .log written beside it.
-      if [[ "$only_pgaudit_logs" == "true" ]] \
-        && [[ "$file_name" == *.csv || "$file_name" == *.csv.gz ]]
-      then
-        echo "COPY_FAILURE=${source_file}: cannot extract audit records from a csvlog file"
-        continue
-      fi
       parse_output=$(parse_file_type_and_date_from_name "$file_name")
       if [ $? -ne 0 ] || [ -z "$parse_output" ]
       then
@@ -1230,6 +1222,13 @@ create_universe_logs_bundle() {
       fi
 
       file_type="${parse_output%%|*}"
+      # The date filter keeps only the newest log of each type from before the window. A type of its
+      # own keeps a csvlog file from taking the place of the .log written beside it.
+      if [[ "$only_pgaudit_logs" == "true" ]] \
+        && [[ "$file_name" == *.csv || "$file_name" == *.csv.gz ]]
+      then
+        file_type="csvlog"
+      fi
       file_timestamp_sortable="${parse_output##*|}"
       staging_rel="${log_role}/logs/${file_name}"
       echo "${file_type}|${file_timestamp_sortable}|${source_file}|${staging_rel}" \
@@ -1246,12 +1245,19 @@ create_universe_logs_bundle() {
     apply_v1_overlap_date_filter_from_candidates "$tmp_candidates"
 
     selected_count=0
-    while IFS='|' read -r _ _ source_file _
+    while IFS='|' read -r file_type _ source_file _
     do
-      if [ -n "${selected_files_map[$source_file]:-}" ]
+      if [ -z "${selected_files_map[$source_file]:-}" ]
       then
-        selected_count=$((selected_count + 1))
+        continue
       fi
+      if [ "$file_type" = "csvlog" ]
+      then
+        unset 'selected_files_map[$source_file]'
+        echo "COPY_FAILURE=${source_file}: cannot extract audit records from a csvlog file"
+        continue
+      fi
+      selected_count=$((selected_count + 1))
     done < "$tmp_candidates"
 
     echo "Selected ${selected_count} postgresql log file(s) from ${source_dir}" \

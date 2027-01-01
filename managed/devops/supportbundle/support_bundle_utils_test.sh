@@ -1208,14 +1208,17 @@ expect_bundle_status "only=true: no audit records is EMPTY, not a failure" EMPTY
 OPG_CSV="$TMP_ROOT/opg-csv"
 mkdir -p "$OPG_CSV/master/logs" "$OPG_CSV/tserver/logs"
 printf '%s\n' "$AUDIT_LINE" > "$OPG_CSV/tserver/logs/postgresql-2025-12-31_120000.log"
-printf '2026,LOG,00000,"AUDIT: x"\n' > "$OPG_CSV/tserver/logs/postgresql-2025-12-31_120000.csv"
+for day in 2025-06-01 2025-12-31 2026-03-01; do
+  printf '2026,LOG,00000,"AUDIT: x"\n' > "$OPG_CSV/tserver/logs/postgresql-${day}_120000.csv"
+done
 output="$(run_pg_log_flags create_universe_logs_bundle "$OPG_CSV" "$OPG_CSV/tserver/logs" \
   "$TMP_ROOT/opg-csv.tar.gz" --only_pgaudit_logs true)"
 check "only=true: a csvlog file doesn't displace the log it was written beside" \
   "$(list_with_audit "$TMP_ROOT/opg-csv.tar.gz" 2> /dev/null)" \
   "tserver/logs/audit_postgresql-2025-12-31_120000.log+audit"
-check "only=true: the csvlog file is reported" \
-  "$(grep -c '^COPY_FAILURE=.*csvlog' <<< "$output")" "1"
+check "only=true: only the csvlog file the window covers is reported" \
+  "$(grep -o '^COPY_FAILURE=.*csvlog' <<< "$output" | grep -o 'postgresql-[^:]*')" \
+  "postgresql-2025-12-31_120000.csv"
 output="$(run_pg_log_flags estimate_universe_logs_size "$OPG_CSV" "$OPG_CSV/tserver/logs" \
   "$TMP_ROOT/opg-csv-est.tar.gz" --only_pgaudit_logs true)"
 check "only=true: the estimate leaves out the csvlog file" \
