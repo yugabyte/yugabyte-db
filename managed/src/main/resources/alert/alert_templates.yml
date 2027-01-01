@@ -1351,6 +1351,37 @@ templates:
         XCluster config tables are in bad state for universe '{{ $labels.source_name }}'
         Affected XCluster configs: {{ $labels.affected_xcluster_configs }}
 
+  XCLUSTER_TABLE_NOT_REPLICATING:
+    name: XCluster Tables Not Replicating
+    description: XCluster table(s) have stayed in a status other than Running (UnableToFetch, Updating, Bootstrapping or Validated) while no xCluster task is running
+    # YBA reports these statuses only while the xCluster config itself is Running. A task that sets up
+    # or bootstraps tables moves the config to Updating, so its tables are not counted. Statuses below
+    # 0 are covered by XCLUSTER_CONFIG_TABLE_BAD_STATE.
+    queryTemplate: count by (source_universe_uuid) (last_over_time(ybp_xcluster_table_status{source_universe_uuid
+      = "__universeUuid__"}[5m]) >= 0 < 4) {{ query_condition }} {{ query_threshold }}
+    defaultDurationSec: 3600
+    createForNewCustomer: true
+    defaultThresholdMap:
+      SEVERE:
+        threshold: 0.0
+    targetType: UNIVERSE
+    defaultThresholdCondition: GREATER_THAN
+    defaultThresholdUnit: COUNT
+    thresholdUnitName: table(s)
+    testAlertSettings:
+      additionalLabels:
+        - name: affected_xcluster_configs
+          value: xcluster-config-1
+    labels:
+      affected_xcluster_configs: >-
+        {{ range $index, $element := query "count by (source_universe_uuid, xcluster_config_name)
+        (last_over_time(ybp_xcluster_table_status{source_universe_uuid='{{ $labels.universe_uuid }}'}[5m])
+        >= 0 < 4)" }}{{if $index}},{{end}}{{ $element.Labels.xcluster_config_name }}{{ end }}
+    annotations:
+      summary: >-
+        {{ $value | printf "%.0f" }} xCluster table(s) are not replicating for universe '{{ $labels.source_name }}'.
+        Affected XCluster configs: {{ $labels.affected_xcluster_configs }}
+
   SAFETIME_LAG:
     name: XCluster Transactional Safe Time Lag
     description: Max xCluster transactional safe time lag for 10 minutes in ms on the target universe is above threshold; Safe time on the target universe has not progressed for a long time

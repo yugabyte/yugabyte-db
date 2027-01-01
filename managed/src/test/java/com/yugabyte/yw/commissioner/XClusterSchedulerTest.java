@@ -4,6 +4,7 @@ package com.yugabyte.yw.commissioner;
 
 import static com.yugabyte.yw.common.ModelFactory.createUniverse;
 import static com.yugabyte.yw.common.ModelFactory.testCustomer;
+import static org.junit.Assert.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.eq;
@@ -29,6 +30,7 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import java.lang.reflect.Method;
 import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
@@ -162,5 +164,20 @@ public class XClusterSchedulerTest extends FakeDBApplication {
     // No difference in master addresses, so alterUniverseReplicationSourceMasterAddresses must
     // NOT be called.
     verify(mockClient, never()).alterUniverseReplicationSourceMasterAddresses(any(), anySet());
+  }
+
+  /**
+   * The XCLUSTER_TABLE_NOT_REPLICATING alert relies on this: a task that bootstraps tables moves
+   * the config to Updating, and its tables must not be reported then.
+   */
+  @Test
+  public void testNoTableStatusMetricsWhileTheConfigIsUpdating() throws Exception {
+    xClusterConfig.updateStatus(XClusterConfigStatusType.Updating);
+
+    Method method =
+        XClusterScheduler.class.getDeclaredMethod("collectMetrics", XClusterConfig.class);
+    method.setAccessible(true);
+
+    assertEquals(List.of(), method.invoke(scheduler, xClusterConfig));
   }
 }

@@ -265,6 +265,10 @@ public class AlertControllerTest extends FakeDBApplication {
                   + "\nAffected nodes: node1 node2 node3"
                   + "\nTop lagging tables: db1.table1,db1.table2")
           .put(
+              XCLUSTER_TABLE_NOT_REPLICATING,
+              "1 xCluster table(s) are not replicating for universe 'Test Universe'."
+                  + " Affected XCluster configs: xcluster-config-1")
+          .put(
               NODE_METRICS_COLLECTION_FAILURE,
               "Node metrics collection failed for universe 'Test Universe' on 1 node(s). Alerts"
                   + " based on node metrics can't fire for these nodes."
