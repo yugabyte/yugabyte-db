@@ -463,7 +463,8 @@ error:
 
 static inline int mm_tls_verify_name(char *cert_name, const char *name)
 {
-	char *cert_domain, *domain, *next_dot;
+	char *cert_domain, *next_dot;
+	const char *domain;
 	if (strcasecmp(cert_name, name) == 0)
 		return 0;
 
