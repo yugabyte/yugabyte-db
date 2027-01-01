@@ -23,10 +23,15 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Date;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.apache.commons.io.IOUtils;
 import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
+import org.yaml.snakeyaml.Yaml;
 import play.Environment;
 import play.libs.Json;
 
@@ -35,6 +40,7 @@ public class XClusterTableNotReplicatingAlertTest extends FakeDBApplication {
   private Customer customer;
   private Universe universe;
   private ArrayNode tests;
+  private String rules;
 
   @Before
   public void setUp() {
@@ -50,6 +56,7 @@ public class XClusterTableNotReplicatingAlertTest extends FakeDBApplication {
     } catch (IOException e) {
       Assume.assumeTrue("promtool is not on PATH", false);
     }
+    rules = renderRules();
     String running = value(Status.Running) + "x150";
     for (Status status :
         new Status[] {
@@ -72,6 +79,27 @@ public class XClusterTableNotReplicatingAlertTest extends FakeDBApplication {
             value(Status.Validated) + "x30 " + value(Status.Running) + "x120");
     expectFiring(shortTime, "29m", false);
     expectFiring(shortTime, "140m", false);
+
+    // The table of the other config has short problems. They must not restart the hour of the table
+    // that is stuck, nor resolve its alert.
+    String problems =
+        IntStream.range(0, 5)
+            .mapToObj(i -> value(Status.Running) + "x19 " + value(Status.UnableToFetch) + "x9")
+            .collect(Collectors.joining(" "));
+    ObjectNode secondConfig =
+        newTest("second config with short problems", problems, value(Status.Validated) + "x150");
+    // Configs with more affected tables are listed first.
+    addTable(
+        (ArrayNode) secondConfig.get("input_series"),
+        "affected",
+        "table-3",
+        value(Status.Validated) + "x150");
+    expectFiring(secondConfig, "50m", false);
+    for (String time : new String[] {"70m", "85m", "100m", "115m"}) {
+      expectFiring(secondConfig, time, true);
+    }
+    expectSummary(secondConfig, "75m", 2, "affected");
+    expectSummary(secondConfig, "82m", 3, "affected,healthy");
 
     // While a task bootstraps tables, the xCluster config is Updating and YBA reports no status for
     // any of its tables.
@@ -118,17 +146,39 @@ public class XClusterTableNotReplicatingAlertTest extends FakeDBApplication {
     ArrayNode samples =
         ((ArrayNode) test.get("promql_expr_test"))
             .addObject()
-            .put("expr", "count by (affected_xcluster_configs) (ALERTS{alertstate=\"firing\"})")
+            .put("expr", "count(ALERTS{alertstate=\"firing\"})")
             .put("eval_time", time)
             .putArray("exp_samples");
     if (firing) {
-      samples.addObject().put("labels", "{affected_xcluster_configs=\"affected\"}").put("value", 1);
+      samples.addObject().put("labels", "{}").put("value", 1);
     }
+  }
+
+  @SuppressWarnings("unchecked")
+  private void expectSummary(ObjectNode test, String time, int tables, String configs) {
+    Map<String, Object> doc = new Yaml().load(rules);
+    Map<String, Object> group = ((List<Map<String, Object>>) doc.get("groups")).get(0);
+    Map<String, Object> rule = ((List<Map<String, Object>>) group.get("rules")).get(0);
+    ObjectNode expected = test.withArray("alert_rule_test").addObject();
+    expected.put("eval_time", time).put("alertname", (String) rule.get("alert"));
+    ObjectNode alert = expected.putArray("exp_alerts").addObject();
+    ObjectNode labels = (ObjectNode) Json.toJson(rule.get("labels"));
+    alert.set(
+        "exp_labels", labels.put("source_universe_uuid", universe.getUniverseUUID().toString()));
+    ObjectNode annotations = (ObjectNode) Json.toJson(rule.get("annotations"));
+    alert.set(
+        "exp_annotations",
+        annotations.put(
+            "summary",
+            String.format(
+                "%d xCluster table(s) are not replicating for universe '%s'."
+                    + " Affected XCluster configs: %s",
+                tables, universe.getName(), configs)));
   }
 
   private void runPromtool() throws Exception {
     File dir = Files.createTempDirectory("xcluster-table-alert").toFile();
-    Files.writeString(new File(dir, "rules.yml").toPath(), renderRules(), StandardCharsets.UTF_8);
+    Files.writeString(new File(dir, "rules.yml").toPath(), rules, StandardCharsets.UTF_8);
     ObjectNode doc = Json.newObject();
     doc.putArray("rule_files").add("rules.yml");
     doc.put("evaluation_interval", "1m");
