@@ -14,7 +14,10 @@ import { ClusterSpecClusterType } from '@app/v2/api/yugabyteDBAnywhereV2APIs.sch
 import { CloudType, InstanceType, Region } from '@app/redesign/features/universe/universe-form/utils/dto';
 import { api, QUERY_KEY } from '@app/redesign/features/universe/universe-form/utils/api';
 import type { UniverseResourceDetails, Universe, ClusterSpec } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
-import { getUniverseResources } from '@app/v2/api/universe/universe';
+import {
+  getUniverseResources,
+  getUniverseResourcesPerProvider
+} from '@app/v2/api/universe/universe';
 import { RRBreadCrumbs } from '../../ReadReplicaBreadCrumbs';
 import {
   StepsRef,
@@ -30,6 +33,10 @@ import {
 import { getClusterPlacementClouds } from '@app/redesign/utils/universeUtils';
 import { useRRProviderRegions } from '../../useRRProviderRegions';
 import { sumReadReplicaNodeCounts } from '../../addReadReplicaClusterPayload';
+import { getPlacedProviderUuids } from '../../rrInstanceByProvider';
+import { sumHourlyCostByProvider } from '../../rrProviderCosts';
+import { ProviderGlyph } from '../../../../edit-universe/edit-provider/ProviderGlyph';
+import { getCloudLabel } from '../../../../edit-universe/edit-provider/providerEditUtils';
 import {
   buildUniverseSpecCurrentStatePricing,
   buildUniverseSpecForReadReplicaPricing,
@@ -38,9 +45,10 @@ import {
 import {
   ReviewAndSummaryComponent,
   ReviewItem,
-  ReviewMapMarker
+  ReviewMapMarker,
+  ReviewProviderCost
 } from '../../../../create-universe/steps/review-summary/ReviewAndSummaryComponent';
-import { getPrimaryMapPins } from '../RRRegionsAndAZ/RRRegionsAndAZ';
+import { getPrimaryMapPins, LegendIcon } from '../RRRegionsAndAZ/RRRegionsAndAZ';
 import { ProviderType } from '@app/redesign/features-v2/universe/create-universe/steps/general-settings/dtos';
 import { useGetZones } from '@app/redesign/features-v2/universe/create-universe/fields/instance-type/InstanceTypeFieldHelper';
 import { useRuntimeConfigValues } from '@app/redesign/features-v2/universe/create-universe/helpers/utils';
@@ -110,13 +118,16 @@ export const RRReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
       universeData,
       regionsAndAZ,
       instanceSettings,
+      instanceByProvider,
       databaseSettings,
       activeStep
     },
     { moveToPreviousPage, setActiveStep }
   ] = (useContext(AddRRContext) as unknown) as AddRRContextMethods;
 
-  const inheritPrimaryHardware = Boolean(instanceSettings?.inheritPrimaryInstance);
+  const inheritPrimaryHardware = instanceByProvider
+    ? Object.values(instanceByProvider).every((i) => i.inheritPrimaryInstance)
+    : Boolean(instanceSettings?.inheritPrimaryInstance);
 
   const { t } = useTranslation('translation', { keyPrefix: 'readReplica.addRR' });
 
@@ -129,8 +140,34 @@ export const RRReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
 
   // Same query as the Regions step, so submit and pricing resolve region metadata even when the
   // user reaches Review without revisiting placement.
-  const { regions: regionsList, isLoading: isRegionsLoading } =
-    useRRProviderRegions(universeData);
+  const {
+    regions: regionsList,
+    providers,
+    isMultiProvider,
+    isLoading: isRegionsLoading
+  } = useRRProviderRegions(universeData);
+  // Per-provider logos and costs: shown when the universe has several providers (the flag is on,
+  // see useRRProviderRegions) or the read replica was configured per provider.
+  const showProviders = isMultiProvider || Boolean(instanceByProvider);
+  const rrProviderUuids = useMemo(
+    () => getPlacedProviderUuids(regionsAndAZ, regionsList as Region[]),
+    [regionsAndAZ, regionsList]
+  );
+  const primaryProviderCodes = useMemo(
+    () => providers.filter((p) => p.inUse).map((p) => p.code),
+    [providers]
+  );
+  const rrProviderCodes = useMemo(
+    () => rrProviderUuids.map((uuid) => providers.find((p) => p.uuid === uuid)?.code),
+    [rrProviderUuids, providers]
+  );
+  const breakdownProviderUuids = useMemo(
+    () =>
+      providers
+        .filter((p) => p.inUse || rrProviderUuids.includes(p.uuid))
+        .map((p) => p.uuid),
+    [providers, rrProviderUuids]
+  );
 
   const pricingContext = useMemo(
     () => ({
@@ -138,10 +175,19 @@ export const RRReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
       universeData,
       regionsAndAZ,
       instanceSettings,
+      instanceByProvider,
       databaseSettings,
       activeStep
     }),
-    [universeUuid, universeData, regionsAndAZ, instanceSettings, databaseSettings, activeStep]
+    [
+      universeUuid,
+      universeData,
+      regionsAndAZ,
+      instanceSettings,
+      instanceByProvider,
+      databaseSettings,
+      activeStep
+    ]
   );
 
   const primarySpec = useMemo(
@@ -194,6 +240,27 @@ export const RRReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
     () => getUniverseResources(pricingSpec!),
     {
       enabled: fullQueryEnabled,
+      refetchOnWindowFocus: false,
+      retry: false,
+      keepPreviousData: true
+    }
+  );
+
+  const { data: primaryCostByProvider } = useQuery(
+    ['readReplicaPricingPrimaryPerProvider', universeUuid, primarySpec],
+    () => getUniverseResourcesPerProvider(primarySpec!),
+    {
+      enabled: showProviders && Boolean(primarySpec) && activeStep === AddReadReplicaSteps.REVIEW,
+      refetchOnWindowFocus: false,
+      retry: false,
+      keepPreviousData: true
+    }
+  );
+  const { data: rrCostByProvider } = useQuery(
+    ['readReplicaPricingPerProvider', universeUuid, pricingSpec],
+    () => getUniverseResourcesPerProvider(pricingSpec!),
+    {
+      enabled: showProviders && fullQueryEnabled,
       refetchOnWindowFocus: false,
       retry: false,
       keepPreviousData: true
@@ -290,6 +357,7 @@ export const RRReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
             universeData,
             regionsAndAZ,
             instanceSettings,
+            instanceByProvider,
             databaseSettings,
             activeStep
           },
@@ -305,6 +373,7 @@ export const RRReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
       universeData,
       regionsAndAZ,
       instanceSettings,
+      instanceByProvider,
       databaseSettings,
       activeStep,
       regionsList,
@@ -349,7 +418,8 @@ export const RRReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
   const totalRRNodes = regionsAndAZ ? sumReadReplicaNodeCounts(regionsAndAZ) : 0;
 
   const rrSpecHardwareTotals = useMemo((): RrSpecHardwareTotals | null => {
-    if (inheritPrimaryHardware || totalRRNodes <= 0 || !instanceSettings) {
+    // Per-provider hardware has no single instance type to total; use the API's figures.
+    if (inheritPrimaryHardware || totalRRNodes <= 0 || !instanceSettings || instanceByProvider) {
       return null;
     }
     const di = instanceSettings.deviceInfo;
@@ -386,7 +456,7 @@ export const RRReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
       return { storageGb };
     }
     return null;
-  }, [inheritPrimaryHardware, totalRRNodes, instanceSettings, instanceTypes]);
+  }, [inheritPrimaryHardware, totalRRNodes, instanceSettings, instanceByProvider, instanceTypes]);
 
   const reviewItems: ReviewItem[] = useMemo(() => {
     const items: ReviewItem[] = [];
@@ -479,9 +549,17 @@ export const RRReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
       return dash;
     };
 
+    const glyphs = (codes: (string | undefined)[]) =>
+      showProviders
+        ? [...new Set(codes.filter((c): c is string => !!c))].map((code) => (
+            <ProviderGlyph key={code} code={code} />
+          ))
+        : null;
+
     items.push({
       name: t('reviewCostSummary.primaryCluster'),
       nameVariant: 'plain',
+      ...(showProviders ? { badge: <>{glyphs(primaryProviderCodes)}</> } : {}),
       icon: <ClusterIcon />,
       attributes: [
         {
@@ -520,11 +598,14 @@ export const RRReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
       nameVariant: 'link',
       onNameClick: () => setActiveStep(AddReadReplicaSteps.REGIONS_AND_AZ),
       badge: (
-        <span data-testid="rr-review-new-badge">
-          <YBTag size="small" variant="dark" color="success" customSx={{ color: '#13A768' }}>
-            {t('newRegionBadge')}
-          </YBTag>
-        </span>
+        <>
+          {glyphs(rrProviderCodes)}
+          <span data-testid="rr-review-new-badge">
+            <YBTag size="small" variant="dark" color="success" customSx={{ color: '#13A768' }}>
+              {t('newRegionBadge')}
+            </YBTag>
+          </span>
+        </>
       ),
       icon: <ReplicaIcon />,
       attributes: [
@@ -571,7 +652,40 @@ export const RRReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
     inheritPrimaryHardware,
     primaryHourly,
     rrSpecHardwareTotals,
-    setActiveStep
+    setActiveStep,
+    showProviders,
+    primaryProviderCodes,
+    rrProviderCodes
+  ]);
+
+  const providerBreakdown = useMemo((): ReviewProviderCost[] | undefined => {
+    if (!showProviders) return undefined;
+    return sumHourlyCostByProvider(
+      breakdownProviderUuids,
+      primaryCostByProvider,
+      rrCostByProvider
+    ).map(({ providerUuid, hourly }) => {
+      const provider = providers.find((p) => p.uuid === providerUuid);
+      return {
+        key: providerUuid,
+        label: (
+          <>
+            <ProviderGlyph code={provider?.code} />
+            {provider?.name ?? getCloudLabel(provider?.code)}
+          </>
+        ),
+        dailyCost: hourly !== undefined ? (hourly * 24).toFixed(2) : dash,
+        monthlyCost:
+          hourly !== undefined ? (hourly * 24 * MONTHLY_COST_MULTIPLIER).toFixed(2) : dash
+      };
+    });
+  }, [
+    showProviders,
+    breakdownProviderUuids,
+    primaryCostByProvider,
+    rrCostByProvider,
+    providers,
+    dash
   ]);
 
   const totalDailyCost = hasTotalCost ? (totalHourly! * 24).toFixed(2) : dash;
@@ -594,16 +708,24 @@ export const RRReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
         mapLegendItems={[
           <MapLegendItem
             key="primary-legend"
-            icon={<>{primaryMapIcon.normal}</>}
+            icon={
+              <LegendIcon
+                marker={primaryMapIcon.normal}
+                codes={showProviders ? primaryProviderCodes : []}
+              />
+            }
             label={t('legendPrimaryCluster')}
           />,
           <MapLegendItem
             key="rr-legend"
-            icon={<>{rrMapIcon.normal}</>}
+            icon={
+              <LegendIcon marker={rrMapIcon.normal} codes={showProviders ? rrProviderCodes : []} />
+            }
             label={t('legendReadReplica')}
           />
         ]}
         reviewItems={reviewItems}
+        providerBreakdown={providerBreakdown}
         totalDailyCost={totalDailyCost}
         totalMonthlyCost={totalMonthlyCost}
         summaryTranslationKeyPrefix="readReplica.addRR.reviewSummary"

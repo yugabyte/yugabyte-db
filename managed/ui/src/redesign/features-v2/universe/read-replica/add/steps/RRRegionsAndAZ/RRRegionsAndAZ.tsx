@@ -121,7 +121,13 @@ export function getPrimaryMapPins(
 }
 
 /** Map legend marker followed by the logos of the providers it covers. */
-const LegendIcon = ({ marker, codes }: { marker: ReactNode; codes: (string | undefined)[] }) => (
+export const LegendIcon = ({
+  marker,
+  codes
+}: {
+  marker: ReactNode;
+  codes: (string | undefined)[];
+}) => (
   <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
     {marker}
     {[...new Set(codes.filter((c): c is string => !!c))].map((code) => (

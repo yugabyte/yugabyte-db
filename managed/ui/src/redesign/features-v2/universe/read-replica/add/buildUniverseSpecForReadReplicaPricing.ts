@@ -141,12 +141,23 @@ export function getReadReplicaPricingFingerprint(
 function clusterSpecFromAddPayload(
   add: ClusterAddReqBody,
   proposedAsyncClusterUuid: string,
-  primaryProviderSpec: NonNullable<ClusterSpec['provider_spec']>
-): ClusterSpec {
-  const provider_spec = {
-    ..._.cloneDeep(primaryProviderSpec),
-    region_list: add.provider_spec.region_list
-  };
+  primaryProviderSpec: ClusterSpec['provider_spec'] | undefined
+): ClusterSpec | undefined {
+  // With provider_specs, send the cluster as create-universe sends a multi-provider one: the
+  // per-provider entries carry the provider, regions and hardware.
+  const providerFields = add.provider_specs?.length
+    ? { provider_specs: add.provider_specs }
+    : primaryProviderSpec?.provider
+      ? {
+          provider_spec: {
+            ..._.cloneDeep(primaryProviderSpec),
+            region_list: add.provider_spec.region_list
+          }
+        }
+      : undefined;
+  if (!providerFields) {
+    return undefined;
+  }
 
   const placementFromPartitions =
     add.partitions_spec?.find((p) => p.default_partition) ?? add.partitions_spec?.[0];
@@ -162,7 +173,7 @@ function clusterSpecFromAddPayload(
       // RR has no masters; dedicated would inflate fetch-universe-resources node counts.
       dedicated_nodes: false
     },
-    provider_spec,
+    ...providerFields,
     ...(placement_spec ? { placement_spec } : {}),
     ...(add.partitions_spec ? { partitions_spec: add.partitions_spec } : {}),
     gflags: add.gflags,
@@ -216,11 +227,11 @@ export function buildUniverseSpecForReadReplicaPricing(
 
   const primary = getClusterByType(universeData as Universe, ClusterSpecClusterType.PRIMARY);
   const primaryProviderSpec = primary?.provider_spec;
-  if (!primaryProviderSpec?.provider) {
-    return undefined;
-  }
 
   if (existingReadReplica?.uuid) {
+    if (!primaryProviderSpec?.provider) {
+      return undefined;
+    }
     let editSpec: ReturnType<typeof mapEditReadReplicaClusterSpec>;
     try {
       editSpec = mapEditReadReplicaClusterSpec(existingReadReplica.uuid, context, providerRegions);
@@ -274,6 +285,9 @@ export function buildUniverseSpecForReadReplicaPricing(
     pricingUuid,
     primaryProviderSpec
   );
+  if (!newAsyncCluster) {
+    return undefined;
+  }
 
   return buildPricingSpecFromClusters(universeData, [newAsyncCluster]);
 }

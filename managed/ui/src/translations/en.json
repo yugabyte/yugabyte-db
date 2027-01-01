@@ -5675,6 +5675,7 @@
           "daily": "Daily",
           "monthly": "Monthly",
           "universeTotal": "Universe total",
+          "breakdownByProviders": "Breakdown by Providers",
           "nodes": "Nodes",
           "pods": "Pods",
           "totalNodes": "Total nodes",
