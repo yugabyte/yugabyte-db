@@ -12837,24 +12837,46 @@ yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
  * Unlike cost_append(), which sums the subpaths, this charges a rescan the
  * subpaths that it is expected to run, when each value of the partition key
  * that a rescan brings selects at most one of them
- * (yb_exec_pruning_num_key_values).  Pruning does so when the join clauses of
- * the path's parameterization equate the whole partition key with values of
- * the outer row, so summing the subpaths charges a nested loop every
- * partition of its inner table for each outer row, or for each batch of outer
- * rows.  For a batched rescan, the top levels of partitioning that the
- * planner's own pruning has cut to one partition need no such clause.
+ * (yb_exec_pruning_num_key_values).  For an unbatched rescan, that is when
+ * the join clauses of the path's parameterization, with the rel's own
+ * clauses, equate the whole partition key.  For a batched rescan, that is
+ * when one batched clause equates the whole partition key.  Summing the
+ * subpaths then charges a nested loop every partition of its inner table for
+ * each outer row, or for each batch of outer rows.  For a batched rescan, the
+ * top levels of partitioning that the planner's own pruning has cut to one
+ * partition need no such clause.
  *
  * Which subpath a value selects depends on the value, so each subpath is
  * weighted by the tuples of its partition: the values are assumed to reach
  * the partitions in proportion to their sizes.  A partition that no rescan
  * reaches is therefore still charged its share.
  *
- * An unbatched rescan brings one value and runs one subpath, so the Append is
- * charged the weighted average of the subpaths.  A batched rescan brings the
- * values of one batch and runs the subpaths that at least one of them
- * selects, so each subpath is charged by the probability that the batch
- * reaches its partition.  For a batch of one value, that is the unbatched
- * charge.
+ * An unbatched rescan that brings one value runs at most one subpath, so the
+ * Append is charged the weighted average of the subpaths; an unbatched rescan
+ * that brings several values keeps the sum of cost_append().  A batched rescan
+ * brings the values of one batch and runs the subpaths that at least one of
+ * the values selects, so each subpath is charged by the probability that the
+ * batch reaches its partition.  For a batch of one value, that is the
+ * unbatched charge.
+ *
+ * The Append of a batched path keeps the sum of cost_append() when
+ * yb_exec_pruning_num_key_values() returns 0.  The sum is then too high where
+ * a rescan runs fewer subpaths than the sum counts, as in these cases:
+ *
+ * - Several outer rels have batched clauses, and nested joins batch those
+ *   rels separately.  The executor's pruning then uses the clause on the
+ *   partition key.  The clauses are taken here as those of one join and so
+ *   as one row comparison, which pruning does not use
+ *   (yb_get_append_prmquals).
+ *
+ * - The batched clause is on only the leading column of a range partition
+ *   key.  The executor's pruning uses the clause, but a value of the leading
+ *   column can select several subpaths.
+ *
+ * - The partition key is equated with a value of an unbatched outer rel, and
+ *   the batched clause is on another column.  A rescan runs only the subpaths
+ *   that the unbatched value selects, and that value is not one of the
+ *   batch's.
  *
  * Each subpath is costed as if every value of the batch matched in its
  * partition.  A subpath that runs keeps that cost, because its scan looks up
@@ -12891,10 +12913,11 @@ yb_cost_append_for_exec_pruning(PlannerInfo *root, AppendPath *apath)
 		return;
 
 	/*
-	 * The clauses that create_append_plan() passes for run-time pruning.  A
-	 * rescan of an unbatched path brings one value, so pruning has to look up
-	 * one.  For a batched path, only the lookups of the batch's values count:
-	 * the other lookups leave the same partitions for every batch.
+	 * The clauses that create_append_plan() takes for run-time pruning when
+	 * one join supplies the batched rels (yb_get_append_prmquals).  An
+	 * unbatched path is charged here only when pruning looks up one value.
+	 * For a batched path, only the lookups of the batch's values count
+	 * (yb_exec_pruning_num_key_values).
 	 */
 	prmquals = yb_get_append_prmquals(root, &apath->path, batchedrelids);
 	prunequal = list_concat(extract_actual_clauses(rel->baserestrictinfo,

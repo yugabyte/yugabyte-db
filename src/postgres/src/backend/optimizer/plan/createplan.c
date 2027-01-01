@@ -1138,9 +1138,15 @@ yb_get_actual_batched_clauses(PlannerInfo *root,
  * supplies in batches.  A clause on them is returned in its batched form, as
  * yb_get_actual_batched_clauses() makes it.
  *
- * The planner asks this while it costs the path too.  No batched nested loop
- * is being planned then, so the planner state that describes one is set here
- * for the call, to the one join that will supply 'batchedrelids'.
+ * The planner also asks this while it costs the path.  No plan of a batched
+ * nested loop is being created then, and the path does not say which joins
+ * will supply 'batchedrelids'.  The planner state that describes a batched
+ * nested loop is therefore set here for the call as for one join that
+ * supplies all of 'batchedrelids', and two or more batched clauses come back
+ * as one row comparison.  When nested joins supply those rels and each join
+ * batches its own outer rels, create_append_plan() gets each join's batched
+ * clauses apart from the other joins': yb_availBatchedRelids is kept when
+ * the joins whose plans are being created have set it.
  */
 List *
 yb_get_append_prmquals(PlannerInfo *root, Path *path, Relids batchedrelids)

@@ -4236,30 +4236,37 @@ yb_step_num_key_values(GeneratePruningStepsContext *context, int step_id,
  *	  most one of them.  0 when pruning may leave any number of them, or
  *	  when no lookup counts.
  *
- * The arguments are those of make_partition_pruneinfo(), except that
- * 'prunequal' has not been through replace_nestloop_params(): the planner
- * asks this while it costs the path, before a nested loop has assigned its
- * params.  The Vars of other rels in 'prunequal' are therefore replaced here
- * by Params that stand for them, and a batched clause counts as two values
- * (yb_other_rel_vars_to_params_mutator).
+ * The first four arguments are those of make_partition_pruneinfo(), except
+ * that 'prunequal' has not been through replace_nestloop_params(): the
+ * planner asks this while it costs the path, before a nested loop has
+ * assigned its params.  The Vars of other rels in 'prunequal' are therefore
+ * replaced here by Params that stand for them, and a batched clause counts
+ * as two values (yb_other_rel_vars_to_params_mutator).
  *
- * With 'batched', only the values of the batch count.  A step that looks up
- * a constant, or a value of an outer row that is not batched, leaves the
- * same partitions for every batch, so those partitions run for each batch
- * whatever its values.  A partitioned table that the planner's own pruning
- * has cut to one partition does not count either, when the tables above it
- * are cut so too: every subpath is then under that partition, which each
- * value of the batch reaches.  Below a table that pruning leaves several
- * partitions of, such a table counts, and without a lookup of the batch it
- * makes the Append keep the sum: the partition left has only a part of the
- * tuples of the partitions that the batch reaches there, so the tuples of
- * the subpaths would not weigh them (yb_cost_append_for_exec_pruning).
+ * With 'batched', only the values of the batch count: a step that looks up
+ * no value of the batch adds 0 to the result.  Such a step on constants leaves
+ * the partitions that the planner's own pruning has left, and those
+ * partitions run for each batch whatever its values.  Such a step on a value
+ * of an unbatched outer rel prunes for each row of that rel, not for the
+ * batch.  When no step beside it looks up the batch, the result is 0 and the
+ * Append keeps the sum of its subpaths, although a rescan runs only the
+ * subpaths that the outer row's value selects.
+ *
+ * With 'batched', a partitioned table that the planner's own pruning has cut
+ * to one partition is skipped when the tables above it are cut so too: every
+ * subpath is then under that partition, which each value of the batch
+ * reaches.  Below a table that pruning leaves several partitions of, a table
+ * cut to one partition is not skipped.  When the table cut to one partition
+ * has no lookup of the batch, the Append keeps the sum: the partition left
+ * has only a part of the tuples of the partitions that the batch reaches in
+ * the table with several partitions, so the tuples of the subpaths would not
+ * weigh the subpaths (yb_cost_append_for_exec_pruning).
  *
  * As in make_partition_pruneinfo(), the partitioned tables between a subpath
  * and 'parentrel' each prune their own partitions, by the steps that
  * make_partitionedrel_pruneinfo() generates for per-scan pruning.  The result
  * is the largest number among those tables, 'parentrel' included, and 0 when
- * it is 0 for one of them that counts.
+ * the number is 0 for one of them that is not skipped.
  */
 int
 yb_exec_pruning_num_key_values(PlannerInfo *root, RelOptInfo *parentrel,
