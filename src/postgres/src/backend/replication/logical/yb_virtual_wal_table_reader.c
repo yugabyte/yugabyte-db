@@ -92,6 +92,7 @@
 #include "replication/yb_virtual_wal_client.h"
 #include "replication/yb_virtual_wal_table_reader.h"
 #include "utils/builtins.h"
+#include "utils/datum.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
@@ -428,30 +429,46 @@ YbTableReaderReplicaIdentity(Oid table_oid)
 }
 
 /*
- * The replica identity of the table in the catalog that the historical read
- * context is set to. False if that catalog does not have the table. pg_class is
+ * A copy of the table's row of pg_class in the catalog that the historical read
+ * context is set to, NULL if that catalog does not have the table. pg_class is
  * scanned rather than looked up in the syscache, which would keep a negative
- * entry that the decoder's lookups of the table would then hit.
+ * entry that the decoder's lookups of the table would then hit, or a row from
+ * another time than the pin.
  */
-static bool
-YbScanReplicaIdentity(Oid table_oid, char *identity)
+static HeapTuple
+YbScanPgClass(Relation pg_class, Oid table_oid)
 {
-	Relation	pg_class;
 	ScanKeyData key;
 	SysScanDesc scan;
 	HeapTuple	tuple;
-	bool		found;
 
-	pg_class = table_open(RelationRelationId, AccessShareLock);
 	ScanKeyInit(&key, Anum_pg_class_oid, BTEqualStrategyNumber, F_OIDEQ,
 				ObjectIdGetDatum(table_oid));
 	scan = systable_beginscan(pg_class, ClassOidIndexId, true /* indexOK */ ,
 							  NULL, 1, &key);
 	tuple = systable_getnext(scan);
-	found = HeapTupleIsValid(tuple);
-	if (found)
-		*identity = ((Form_pg_class) GETSTRUCT(tuple))->relreplident;
+	if (HeapTupleIsValid(tuple))
+		tuple = heap_copytuple(tuple);
 	systable_endscan(scan);
+	return tuple;
+}
+
+/*
+ * The replica identity of the table in the catalog that the historical read
+ * context is set to. False if that catalog does not have the table.
+ */
+static bool
+YbScanReplicaIdentity(Oid table_oid, char *identity)
+{
+	Relation	pg_class = table_open(RelationRelationId, AccessShareLock);
+	HeapTuple	tuple = YbScanPgClass(pg_class, table_oid);
+	bool		found = HeapTupleIsValid(tuple);
+
+	if (found)
+	{
+		*identity = ((Form_pg_class) GETSTRUCT(tuple))->relreplident;
+		heap_freetuple(tuple);
+	}
 	table_close(pg_class, AccessShareLock);
 	return found;
 }
@@ -630,26 +647,36 @@ YbAddAbortedSubtxnSet(YbcPgChangeRecordBatch *batch, const YbcPgRowMessage *row,
 }
 
 /*
- * Reads an OID column of the image in the given column of the current SPI
- * tuple. False if the image or the column is not there.
+ * The columns of the image in the given column of the current SPI tuple, as the
+ * after values of cols. False if the image is not there.
  */
 static bool
-YbImageOid(HeapTuple tuple, TupleDesc tupdesc, int image_col, int attnum,
-		   void *values, Oid *oid)
+YbImageColumns(HeapTuple tuple, TupleDesc tupdesc, int image_col, void *values,
+			   YbcPgDatumMessage **cols, int *count)
 {
 	bool		isnull;
 	Datum		val = SPI_getbinval(tuple, tupdesc, image_col, &isnull);
 	bytea	   *image;
-	YbcPgDatumMessage *cols = NULL;
-	int			count = 0;
 
+	*cols = NULL;
+	*count = 0;
 	if (isnull)
 		return false;
 	image = DatumGetByteaPP(val);
 	HandleYBStatus(YBCPgCdcTableImagesToColumns(values, NULL, 0,
 												VARDATA_ANY(image),
 												VARSIZE_ANY_EXHDR(image),
-												&cols, &count));
+												cols, count));
+	return true;
+}
+
+/*
+ * Finds an OID column in the columns of an image. False if the column is not
+ * there.
+ */
+static bool
+YbFindOidColumn(const YbcPgDatumMessage *cols, int count, int attnum, Oid *oid)
+{
 	for (int i = 0; i < count; i++)
 	{
 		uint64_t	datum = 0;
@@ -668,6 +695,98 @@ YbImageOid(HeapTuple tuple, TupleDesc tupdesc, int image_col, int attnum,
 		return true;
 	}
 	return false;
+}
+
+static bool
+YbImageOid(HeapTuple tuple, TupleDesc tupdesc, int image_col, int attnum,
+		   void *values, Oid *oid)
+{
+	YbcPgDatumMessage *cols;
+	int			count;
+
+	return YbImageColumns(tuple, tupdesc, image_col, values, &cols, &count) &&
+		YbFindOidColumn(cols, count, attnum, oid);
+}
+
+/*
+ * Whether the current SPI tuple, a change to pg_class, only updates the
+ * statistics that ANALYZE keeps there. Nothing that the reader or the decoder
+ * takes from the catalog depends on them, so the pin can stay: a refresh empties
+ * the catalog caches, and filling them again takes hundreds of reads from the
+ * master. Auto analyze updates every table that is written to.
+ *
+ * The change has no before image, so it is compared with the row as of just
+ * before the commit, as is each change of a transaction that updates the row
+ * more than once. A column that the image lacks did not change. What cannot be
+ * compared counts as a change.
+ */
+static bool
+YbIsStatisticsUpdate(HeapTuple change, TupleDesc change_desc,
+					 uint64 commit_time, void *values)
+{
+	bool		isnull;
+	Datum		op = SPI_getbinval(change, change_desc, YB_COL_OP, &isnull);
+	YbcPgDatumMessage *cols;
+	int			count;
+	Oid			table_oid;
+	Relation	pg_class;
+	HeapTuple	tuple;
+	bool		same;
+
+	/* With packed rows, an UPDATE can come as an INSERT. */
+	if (isnull || (DatumGetChar(op) != 'U' && DatumGetChar(op) != 'I') ||
+		!YbImageColumns(change, change_desc, YB_COL_AFTER, values, &cols,
+						&count) ||
+		!YbFindOidColumn(cols, count, Anum_pg_class_oid, &table_oid))
+		return false;
+
+	YBCSetHistoricalReadContext(commit_time - 1, PG_UINT64_MAX, "", NULL, 0);
+	pg_class = table_open(RelationRelationId, AccessShareLock);
+	tuple = YbScanPgClass(pg_class, table_oid);
+	same = HeapTupleIsValid(tuple);
+	for (int i = 0; same && i < count; i++)
+	{
+		int			attnum = cols[i].column_attr_num;
+		Form_pg_attribute attr;
+		Datum		old_value;
+		bool		old_is_null;
+		uint64_t	new_value = 0;
+		bool		new_is_null = cols[i].after_op_is_null;
+
+		if (attnum == Anum_pg_class_relpages ||
+			attnum == Anum_pg_class_reltuples ||
+			attnum == Anum_pg_class_relallvisible ||
+			attnum == Anum_pg_class_relallfrozen)
+			continue;
+		if (attnum <= 0 || attnum > RelationGetNumberOfAttributes(pg_class))
+		{
+			same = false;
+			break;
+		}
+		attr = TupleDescAttr(RelationGetDescr(pg_class), attnum - 1);
+		old_value = heap_getattr(tuple, attnum, RelationGetDescr(pg_class),
+								 &old_is_null);
+		if (!new_is_null)
+		{
+			if (cols[i].type_entity == NULL)
+			{
+				same = false;
+				break;
+			}
+			HandleYBStatus(YBCQLValueToDatum(cols[i].type_entity,
+											 cols[i].after_op_ql_value,
+											 &new_value, &new_is_null));
+		}
+		same = old_is_null == new_is_null &&
+			(old_is_null || datum_image_eq(old_value, (Datum) new_value,
+										   attr->attbyval, attr->attlen));
+	}
+	if (HeapTupleIsValid(tuple))
+		heap_freetuple(tuple);
+	table_close(pg_class, AccessShareLock);
+	YBCSetHistoricalReadContext(yb_reader_catalog_refreshed_to, PG_UINT64_MAX,
+								"", NULL, 0);
+	return same;
 }
 
 /*
@@ -963,8 +1082,8 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 	/*
 	 * The lookups below are of the pinned catalog. The decoder leaves the
 	 * historical read context of the last record that it decoded, which can be
-	 * part way into the transaction at the pin. pg_class does not change
-	 * between the pin and the next change to it, at which the reader stops,
+	 * part way into the transaction at the pin. But for statistics, pg_class
+	 * does not change between the pin and the change at which the reader stops,
 	 * and the decoder resets the caches after a transaction with DDL, so the
 	 * caches filled since the pin hold the pinned catalog.
 	 */
@@ -1006,6 +1125,14 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 		val = SPI_getbinval(tuple, tupdesc, YB_COL_TABLE_OID, &isnull);
 		Assert(!isnull);
 		table_oid = DatumGetObjectId(val);
+
+		if (table_oid == RelationRelationId &&
+			commit_time > yb_reader_catalog_refreshed_to &&
+			YbIsStatisticsUpdate(tuple, tupdesc, commit_time, batch->response))
+		{
+			dropped_commit_time = commit_time;
+			continue;
+		}
 
 		/*
 		 * A change to the catalog of the publication, or of a table that the

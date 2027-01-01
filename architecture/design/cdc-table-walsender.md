@@ -643,6 +643,10 @@ sequenceDiagram
     Note over D: aborted_subtxns from the CDC table skip rolled-back savepoints
 ```
 
+- **Statistics.** A pg_class change that only updates what ANALYZE keeps there (relpages, reltuples and the
+  like) neither stops the batch nor becomes a record (`YbIsStatisticsUpdate`): auto analyze makes one per table,
+  and a refresh costs hundreds of reads from the master. The change has no before image, so the reader compares
+  it with the row as of just before its commit.
 - **Watched tables.** pg_type and pg_enum are polled into the table but don't stop the reader: each DML record
   is decoded as of its record time **[inferred]**.
 - **The pin.** pggate applies the historical read context to every read, so `YbQueryAsOfNow` suspends it

@@ -283,6 +283,49 @@ TEST_F(CDCSDKCdcTableReaderDdlWalsenderTest, PgoutputStreamsRenamedAndDroppedCol
       kAll);
 }
 
+// An ANALYZE updates pg_class, but only statistics: the walsender does not refresh its catalog, after
+// which pgoutput would send the relation again. A DDL after it, or in one transaction with it, is
+// still followed.
+TEST_F(CDCSDKCdcTableReaderDdlWalsenderTest, PgoutputStreamsAcrossAnalyze) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
+  ASSERT_OK(CreatePgoutputSlot(conn, "slot1"));
+
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a')"));
+  ASSERT_OK(conn.Execute("ANALYZE t1"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (2, 'b')"));
+  ASSERT_OK(WaitForChanges(conn, 2, ASSERT_RESULT(TableFilter("t1"))));
+  ASSERT_OK(WaitForChanges(conn, 1, "table_oid = 'pg_class'::regclass"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 ADD COLUMN c INT"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (3, 'c', 3)"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ANALYZE t1"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 RENAME COLUMN v TO w"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (4, 'd', 4)"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_OK(WaitForChanges(conn, 4, ASSERT_RESULT(TableFilter("t1"))));
+
+  ASSERT_NO_FATALS(VerifyStreamed(
+      true /* pgoutput */,
+      "BEGIN\n"
+      "t1 RELATION id:23 v:25\n"
+      "t1 INSERT id=1 v=a\n"
+      "COMMIT\n"
+      "BEGIN\n"
+      "t1 INSERT id=2 v=b\n"
+      "COMMIT\n"
+      "BEGIN\n"
+      "t1 RELATION id:23 v:25 c:23\n"
+      "t1 INSERT id=3 v=c c=3\n"
+      "COMMIT\n"
+      "BEGIN\n"
+      "t1 RELATION id:23 w:25 c:23\n"
+      "t1 INSERT id=4 w=d c=4\n"
+      "COMMIT\n"));
+}
+
 // A walsender that reconnects after such a DDL pins the catalog as of the slot's position, from
 // before the DDL, and moves it at the DDL.
 TEST_F(CDCSDKCdcTableReaderDdlWalsenderTest, WalsenderResumesBeforeColumnDdl) {
