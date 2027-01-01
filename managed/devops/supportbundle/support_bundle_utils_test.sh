@@ -1017,14 +1017,212 @@ fi
 
 # --- the filter cannot run ----------------------------------------------------------------------
 out="$(PATH="$AWK_STUB_DIR:$PATH" bash "$SB_UTILS" \
-  filter_pg_audit_log_file "$PG_SRC" "$TMP_ROOT/out/filtered_broken.log" 2>&1)"
+  filter_pg_audit_log_file "$PG_SRC" "$TMP_ROOT/out/filtered_broken.log" 2> /dev/null)"
 assert_no_audit "audit rows never ship when the filter fails" "$TMP_ROOT/out/filtered_broken.log"
+# On stdout, the only stream YBA gets from node agent.
+check_contains "the dropped file is reported" "$out" "COPY_FAILURE=$PG_SRC: "
 
-if ! grep -qi "warn" <<< "$out"; then
-  fail "a dropped log file must be reported, got: ${out:-<no output>}"
-else
-  pass "the dropped file is reported"
-fi
+# --- audit records only -------------------------------------------------------------------------
+# A record runs over several lines when its statement does. Postgres starts those lines with a tab.
+AUDIT_RECORDS="2026-09-19 10:00:00 UTC [123] LOG:  AUDIT: SESSION,1,1,READ,SELECT,,,\"SELECT 1,
+$(printf '\t2,\n\t\n\t3')\",<none>
+2026-09-19 10:00:02 UTC [123] NOTICE:  00000: AUDIT: OBJECT,2,1,READ,SELECT,TABLE,t,SELECT 1"
+OTHER_RECORDS="$PLAIN_LINE
+$(printf '\tcontinues')
+2026-09-19 10:00:03 UTC [123] ERROR:  syntax error at or near \"AUDIT:\""
+EXTRACT_SRC="$TMP_ROOT/postgresql-2026-09-20.log"
+printf '%s\n%s\n%s\n' "$PLAIN_LINE" "$AUDIT_RECORDS" "$OTHER_RECORDS" > "$EXTRACT_SRC"
+bash "$SB_UTILS" extract_pg_audit_records "$EXTRACT_SRC" "$TMP_ROOT/out/audit_text.log"
+check "audit only: keeps whole records and nothing else" \
+  "$(cat "$TMP_ROOT/out/audit_text.log")" "$AUDIT_RECORDS"
+
+gzip -c "$EXTRACT_SRC" > "$EXTRACT_SRC.gz"
+bash "$SB_UTILS" extract_pg_audit_records "$EXTRACT_SRC.gz" "$TMP_ROOT/out/audit_text.log.gz"
+check "audit only: a gzipped log stays gzipped" \
+  "$(gzip -dc "$TMP_ROOT/out/audit_text.log.gz")" "$AUDIT_RECORDS"
+
+for ext in "" .gz; do
+  bash "$SB_UTILS" filter_pg_audit_log_file \
+    "$EXTRACT_SRC$ext" "$TMP_ROOT/out/filtered_text.log$ext" > /dev/null 2>&1
+  check "filter: removes whole audit records from a .log$ext" \
+    "$(zcat -f "$TMP_ROOT/out/filtered_text.log$ext")" "$PLAIN_LINE
+$PLAIN_LINE
+$(printf '\tcontinues')"
+done
+
+JSON_AUDIT='{"timestamp":"2026-09-19 10:00:00 UTC","message":"AUDIT: SESSION,1,1,READ,SELECT,,,x"}'
+JSON_PLAIN='{"timestamp":"2026-09-19 10:00:00 UTC","message":"statement: select \"AUDIT: \""}'
+printf '%s\n%s\n' "$JSON_PLAIN" "$JSON_AUDIT" > "$TMP_ROOT/postgresql-2026-09-20.json"
+bash "$SB_UTILS" extract_pg_audit_records \
+  "$TMP_ROOT/postgresql-2026-09-20.json" "$TMP_ROOT/out/audit.json"
+check "audit only: jsonlog" "$(cat "$TMP_ROOT/out/audit.json")" "$JSON_AUDIT"
+
+printf '%s\n' "$PLAIN_LINE" > "$TMP_ROOT/postgresql-2026-09-21.log"
+bash "$SB_UTILS" extract_pg_audit_records \
+  "$TMP_ROOT/postgresql-2026-09-21.log" "$TMP_ROOT/out/audit_none.log"
+check "audit only: a log without audit records is no failure" "$?" "0"
+
+# Each of these drops the log and says so on stdout, the only stream YBA gets from node agent.
+check_dropped() {
+  local name=$1 src=$2 path=${3:-$PATH} function target out
+  for function in extract_pg_audit_records filter_pg_audit_log_file; do
+    target="$TMP_ROOT/out/dropped"
+    out="$(PATH="$path" bash "$SB_UTILS" "$function" "$src" "$target" 2> /dev/null)"
+    check "$function: $name is reported" "$(grep -cF "COPY_FAILURE=$src: " <<< "$out")" "1"
+    check "$function: $name leaves no file" "$(ls "$target"* 2> /dev/null)" ""
+    rm -f "$target"*
+  done
+}
+head -c 60 "$EXTRACT_SRC.gz" > "$TMP_ROOT/postgresql-2026-09-22.log.gz"
+check_dropped "a truncated gzip" "$TMP_ROOT/postgresql-2026-09-22.log.gz"
+check_dropped "a failing awk" "$EXTRACT_SRC" "$AWK_STUB_DIR:$PATH"
+check_dropped "a failing awk on a gzipped log" "$EXTRACT_SRC.gz" "$AWK_STUB_DIR:$PATH"
+check "audit only: nothing is left behind for a log without records" \
+  "$(cd "$TMP_ROOT/out" && ls -d audit* | LC_ALL=C sort | tr '\n' ' ')" \
+  "audit.json audit_text.log audit_text.log.gz "
+
+# --- filter_pgaudit_logs and only_pgaudit_logs together -----------------------------------------
+# One log of each kind UniverseLogs collects, in both servers' directories. Both flags apply to the
+# postgres logs of both servers.
+OPG_MOUNT="$TMP_ROOT/opg"
+OPG_HOME="$OPG_MOUNT/yb-data"
+OPG_PG_UPGRADE_LOG="pg_upgrade_data/pg_upgrade_output.d/20260115T120000.000/log/pg_upgrade.log"
+OPG_YNP_LOG="$TMP_ROOT/opg-ynp/app.log"
+mkdir -p "$OPG_HOME/master/logs" "$OPG_HOME/tserver/logs" "$(dirname "$OPG_YNP_LOG")" \
+  "$(dirname "$OPG_MOUNT/$OPG_PG_UPGRADE_LOG")"
+for role in master tserver; do
+  printf 'server log\n' > "$OPG_HOME/$role/logs/yb-$role.n1.yugabyte.log.INFO.20260115-120000.1"
+  printf 'conn mgr\n' > "$OPG_HOME/$role/logs/ysql-conn-mgr-2026-01-15_120000.log"
+  printf 'initdb\n' > "$OPG_HOME/$role/logs/initdb.log"
+  printf '%s\n%s\n' "$PLAIN_LINE" "$AUDIT_LINE" \
+    > "$OPG_HOME/$role/logs/postgresql-2026-01-15_120000.log"
+  printf 'after the window\n' > "$OPG_HOME/$role/logs/postgresql-2026-03-01_120000.log"
+done
+printf '%s\n' "$JSON_AUDIT" | gzip > "$OPG_HOME/tserver/logs/postgresql-2026-01-15_110000.json.gz"
+printf '%s\n' "$PLAIN_LINE" > "$OPG_HOME/tserver/logs/postgresql-2026-01-15_130000.log"
+printf 'pg_upgrade\n' > "$OPG_MOUNT/$OPG_PG_UPGRADE_LOG"
+printf 'ynp\n' > "$OPG_YNP_LOG"
+
+run_pg_log_flags() {
+  local entrypoint=$1 home=$2 tserver_logs=$3 tar_path=$4
+  shift 4
+  YB_LOG_PARSE_SKIP=1 bash "$SB_UTILS" "$entrypoint" \
+    --node_home_dir "$home" \
+    --master_logs_path "$home/master/logs" \
+    --tserver_logs_path "$tserver_logs" \
+    --mount_path "$OPG_MOUNT" \
+    --ynp_log_path "$OPG_YNP_LOG" \
+    --start_date "2026-01-01" \
+    --end_date "2026-01-31" \
+    --remote_tar_path "$tar_path" \
+    --regex "$LOG_REGEX" "$@" 2> /dev/null
+}
+
+# The files in a tar, each followed by "+audit" when it holds audit records.
+list_with_audit() {
+  local dir="$1.d" file
+  mkdir -p "$dir"
+  tar -xzf "$1" -C "$dir"
+  (cd "$dir" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) | while IFS= read -r file; do
+    if zcat -f "$dir/$file" | grep -q "AUDIT:"; then
+      echo "$file+audit"
+    else
+      echo "$file"
+    fi
+  done
+}
+
+OPG_MASTER_PG="master/logs/postgresql-2026-01-15_120000.log+audit"
+OPG_TSERVER_PG="tserver/logs/postgresql-2026-01-15_110000.json.gz+audit
+tserver/logs/postgresql-2026-01-15_120000.log+audit
+tserver/logs/postgresql-2026-01-15_130000.log"
+OPG_PG_FILTERED="master/logs/filtered_postgresql-2026-01-15_120000.log
+tserver/logs/filtered_postgresql-2026-01-15_110000.json.gz
+tserver/logs/filtered_postgresql-2026-01-15_120000.log
+tserver/logs/filtered_postgresql-2026-01-15_130000.log"
+OPG_AUDIT_ONLY="master/logs/audit_postgresql-2026-01-15_120000.log+audit
+tserver/logs/audit_postgresql-2026-01-15_110000.json.gz+audit
+tserver/logs/audit_postgresql-2026-01-15_120000.log+audit"
+OPG_OTHER_LOGS="master/logs/initdb.log
+master/logs/yb-master.n1.yugabyte.log.INFO.20260115-120000.1
+master/logs/ysql-conn-mgr-2026-01-15_120000.log
+$OPG_PG_UPGRADE_LOG
+tserver/logs/initdb.log
+tserver/logs/yb-tserver.n1.yugabyte.log.INFO.20260115-120000.1
+tserver/logs/ysql-conn-mgr-2026-01-15_120000.log
+ynp/app.log"
+
+check_pg_log_flags() {
+  local name=$1 want=$2 tar_path output
+  shift 2
+  tar_path="$TMP_ROOT/opg-$checks_run.tar.gz"
+  output="$(run_pg_log_flags create_universe_logs_bundle "$OPG_HOME" "$OPG_HOME/tserver/logs" \
+    "$tar_path" "$@")"
+  check_contains "$name: reports OK" "$output" "BUNDLE_STATUS=OK"
+  check "$name" "$(list_with_audit "$tar_path")" "$(LC_ALL=C sort <<< "$want")"
+}
+
+check_pg_log_flags "filter=false only=true: only audit records, from both servers" \
+  "$OPG_AUDIT_ONLY" --filter_pgaudit_logs false --only_pgaudit_logs true
+check_pg_log_flags "filter=false only=false: every log, unfiltered" \
+  "$OPG_OTHER_LOGS
+$OPG_MASTER_PG
+$OPG_TSERVER_PG" --filter_pgaudit_logs false --only_pgaudit_logs false
+check_pg_log_flags "filter=true only=false: every log, both servers' postgres logs filtered" \
+  "$OPG_OTHER_LOGS
+$OPG_PG_FILTERED" --filter_pgaudit_logs true --only_pgaudit_logs false
+check_pg_log_flags "no flags: every log, unfiltered" \
+  "$OPG_OTHER_LOGS
+$OPG_MASTER_PG
+$OPG_TSERVER_PG"
+
+run_pg_log_flags create_universe_logs_bundle "$OPG_HOME" "$OPG_HOME/master/logs" \
+  "$TMP_ROOT/opg-shared.tar.gz" --only_pgaudit_logs true > /dev/null
+check "only=true: a shared log_dir is collected once" \
+  "$(list_with_audit "$TMP_ROOT/opg-shared.tar.gz")" \
+  "tserver/logs/audit_postgresql-2026-01-15_120000.log+audit"
+check "only=true: the bundled log holds only the audit record" \
+  "$(cat "$TMP_ROOT/opg-shared.tar.gz.d/tserver/logs/audit_postgresql-2026-01-15_120000.log")" \
+  "$AUDIT_LINE"
+
+opg_size="$(cat "$OPG_HOME/master/logs/postgresql-2026-01-15_120000.log" \
+  "$OPG_HOME"/tserver/logs/postgresql-2026-01-15_* | wc -c | tr -d ' ')"
+output="$(run_pg_log_flags estimate_universe_logs_size "$OPG_HOME" "$OPG_HOME/tserver/logs" \
+  "$TMP_ROOT/opg-est.tar.gz" --only_pgaudit_logs true)"
+check "only=true: the estimate sizes the whole postgres logs" \
+  "$(estimate_size "$output")" "$opg_size"
+
+output="$(run_pg_log_flags create_universe_logs_bundle "$LOGPARSE_HOME" \
+  "$LOGPARSE_HOME/tserver/logs" "$TMP_ROOT/opg-empty.tar.gz" --only_pgaudit_logs true)"
+expect_bundle_status "only=true: no postgres logs is EMPTY, not a failure" EMPTY zero "$?" "$output"
+
+OPG_NO_AUDIT="$TMP_ROOT/opg-no-audit"
+mkdir -p "$OPG_NO_AUDIT/master/logs" "$OPG_NO_AUDIT/tserver/logs"
+printf '%s\n' "$PLAIN_LINE" > "$OPG_NO_AUDIT/tserver/logs/postgresql-2026-01-15_120000.log"
+output="$(run_pg_log_flags create_universe_logs_bundle "$OPG_NO_AUDIT" \
+  "$OPG_NO_AUDIT/tserver/logs" "$TMP_ROOT/opg-no-audit.tar.gz" --only_pgaudit_logs true)"
+expect_bundle_status "only=true: no audit records is EMPTY, not a failure" EMPTY zero "$?" "$output"
+
+# Only the newest log from before the window is collected, for the records at the window's start. A
+# csvlog file of the same rotation must not take its place.
+OPG_CSV="$TMP_ROOT/opg-csv"
+mkdir -p "$OPG_CSV/master/logs" "$OPG_CSV/tserver/logs"
+printf '%s\n' "$AUDIT_LINE" > "$OPG_CSV/tserver/logs/postgresql-2025-12-31_120000.log"
+for day in 2025-06-01 2025-12-31 2026-03-01; do
+  printf '2026,LOG,00000,"AUDIT: x"\n' > "$OPG_CSV/tserver/logs/postgresql-${day}_120000.csv"
+done
+output="$(run_pg_log_flags create_universe_logs_bundle "$OPG_CSV" "$OPG_CSV/tserver/logs" \
+  "$TMP_ROOT/opg-csv.tar.gz" --only_pgaudit_logs true)"
+check "only=true: a csvlog file doesn't displace the log it was written beside" \
+  "$(list_with_audit "$TMP_ROOT/opg-csv.tar.gz" 2> /dev/null)" \
+  "tserver/logs/audit_postgresql-2025-12-31_120000.log+audit"
+check "only=true: only the csvlog file the window covers is reported" \
+  "$(grep -o '^COPY_FAILURE=.*csvlog' <<< "$output" | grep -o 'postgresql-[^:]*')" \
+  "postgresql-2025-12-31_120000.csv"
+output="$(run_pg_log_flags estimate_universe_logs_size "$OPG_CSV" "$OPG_CSV/tserver/logs" \
+  "$TMP_ROOT/opg-csv-est.tar.gz" --only_pgaudit_logs true)"
+check "only=true: the estimate leaves out the csvlog file" \
+  "$(estimate_size "$output")" "$((${#AUDIT_LINE} + 1))"
 
 # ===============================================================================================
 # System logs window

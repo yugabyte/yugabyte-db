@@ -27,7 +27,10 @@ import org.apache.commons.lang3.StringUtils;
  *
  * <p>Port of the {@code build*ComponentSpec} / {@code build*Params} functions in {@code
  * yba-cli/cmd/universe/supportbundlev2/supportbundlev2.go}. The argv this produces has to match
- * what the CLI produces for the same manifest, because both feed the same node scripts.
+ * what the CLI produces for the same manifest, because both feed the same node scripts. The
+ * exception is {@code --only_pgaudit_logs}, which the CLI doesn't send yet: {@code
+ * SupportBundleManagementHandler} replaces the CLI's arguments with these and logs that they
+ * differ.
  *
  * <p>Several flags are emitted with an empty value on purpose ({@code --mount_path}, {@code
  * --node_home_dir}, the file-list dir flag, and the log path flags). Their values depend on the
@@ -340,7 +343,11 @@ public final class SupportBundleV2ManifestSpecBuilder {
                     cfgParams,
                     "filterPgAuditLogs",
                     spec.getDefaults().isFilterPgAuditLogs(),
-                    vars))));
+                    vars)),
+            "--only_pgaudit_logs",
+            String.valueOf(
+                SupportBundleV2ManifestTemplateResolver.resolveConfigBool(
+                    cfgParams, "onlyPgAuditLogs", spec.getDefaults().isOnlyPgAuditLogs(), vars))));
   }
 
   private static List<String> buildApplicationLogsParams(Spec spec, Component componentCfg) {

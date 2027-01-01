@@ -67,6 +67,7 @@ public class SupportBundleV2ManifestMerger {
   private static final String CORE_FILES_COMPONENT = "CoreFiles";
 
   private static final String FILTER_PG_AUDIT_LOGS_KEY = "filterPgAuditLogs";
+  private static final String ONLY_PG_AUDIT_LOGS_KEY = "onlyPgAuditLogs";
   private static final String MAX_NUM_RECENT_CORES_KEY = "maxNumRecentCores";
   private static final String MAX_CORE_FILE_SIZE_KEY = "maxCoreFileSize";
 
@@ -354,10 +355,11 @@ public class SupportBundleV2ManifestMerger {
   }
 
   /**
-   * Keeps the three scalars that exist both as a top level request field and as a component param
-   * in agreement. A value the caller sent is pushed down into the params so it reaches the argv;
+   * Keeps the four scalars that exist both as a top level request field and as a component param in
+   * agreement. A value the caller sent is pushed down into the params so it reaches the argv;
    * otherwise the manifest value is lifted up, so the recorded request matches what the scripts
-   * were told.
+   * were told. The form a task stores has no field for {@code onlyPgAuditLogs}, so the task records
+   * that one only in the UniverseLogs params.
    *
    * <p>Safe to mutate because {@link SupportBundleV2ManifestLoader#load} hands out a private copy.
    */
@@ -375,6 +377,16 @@ public class SupportBundleV2ManifestMerger {
               universeLogs.getParams(),
               FILTER_PG_AUDIT_LOGS_KEY,
               spec.getDefaults().isFilterPgAuditLogs(),
+              vars));
+    }
+    if (universeLogs != null
+        && createSpec.getOnlyPgAuditLogs() == null
+        && universeLogs.getParams().get(ONLY_PG_AUDIT_LOGS_KEY) != null) {
+      createSpec.setOnlyPgAuditLogs(
+          SupportBundleV2ManifestTemplateResolver.resolveConfigBool(
+              universeLogs.getParams(),
+              ONLY_PG_AUDIT_LOGS_KEY,
+              spec.getDefaults().isOnlyPgAuditLogs(),
               vars));
     }
 
@@ -401,8 +413,8 @@ public class SupportBundleV2ManifestMerger {
    */
   private static void applyRequestScalars(SupportBundleCreateSpec createSpec, Spec spec) {
     Component universeLogs = spec.getComponentConfigs().get(UNIVERSE_LOGS_COMPONENT);
-    if (universeLogs != null && createSpec.getFilterPgAuditLogs() != null) {
-      universeLogs.getParams().put(FILTER_PG_AUDIT_LOGS_KEY, createSpec.getFilterPgAuditLogs());
+    if (universeLogs != null) {
+      applyPgAuditLogFlags(createSpec, universeLogs.getParams(), spec);
     }
     Component coreFiles = spec.getComponentConfigs().get(CORE_FILES_COMPONENT);
     if (coreFiles == null) {
@@ -413,6 +425,34 @@ public class SupportBundleV2ManifestMerger {
     }
     if (createSpec.getMaxCoreFileSize() != null) {
       coreFiles.getParams().put(MAX_CORE_FILE_SIZE_KEY, createSpec.getMaxCoreFileSize());
+    }
+  }
+
+  /**
+   * One flag removes the audit records and the other keeps nothing else, so at most one is true in
+   * the params. The API rejects a request that sends both as true. Otherwise a flag the request
+   * sends as true turns off the manifest's other one, and {@code onlyPgAuditLogs} wins when both
+   * come from the manifest.
+   */
+  private static void applyPgAuditLogFlags(
+      SupportBundleCreateSpec createSpec, Map<String, Object> params, Spec spec) {
+    Boolean filter = createSpec.getFilterPgAuditLogs();
+    Boolean only = createSpec.getOnlyPgAuditLogs();
+    if (filter != null) {
+      params.put(FILTER_PG_AUDIT_LOGS_KEY, filter);
+    }
+    if (only != null) {
+      params.put(ONLY_PG_AUDIT_LOGS_KEY, only);
+    } else if (Boolean.TRUE.equals(filter)) {
+      params.put(ONLY_PG_AUDIT_LOGS_KEY, false);
+    }
+    if (filter == null
+        && SupportBundleV2ManifestTemplateResolver.resolveConfigBool(
+            params,
+            ONLY_PG_AUDIT_LOGS_KEY,
+            spec.getDefaults().isOnlyPgAuditLogs(),
+            SupportBundleV2ManifestTemplateResolver.defaultTemplateVariables(spec))) {
+      params.put(FILTER_PG_AUDIT_LOGS_KEY, false);
     }
   }
 

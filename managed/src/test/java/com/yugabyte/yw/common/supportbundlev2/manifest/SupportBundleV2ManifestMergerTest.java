@@ -351,7 +351,9 @@ public class SupportBundleV2ManifestMergerTest {
             "--remote_tar_path",
             "/tmp/universe-logs-${bundleUuid}-${nodeName}.tar.gz",
             "--filter_pgaudit_logs",
-            "true"),
+            "true",
+            "--only_pgaudit_logs",
+            "false"),
         universeLogs.getParams());
 
     assertEquals(1, merged.getYbaComponentSpecs().size());
@@ -576,12 +578,87 @@ public class SupportBundleV2ManifestMergerTest {
     assertEquals("26843545600", flagValue(merged, "CoreFiles", "--max_core_file_size"));
   }
 
+  /**
+   * What the script is told for each request and manifest, through the fill and for a request that
+   * has its own specs. Never both flags as true.
+   */
+  @Test
+  public void pgAuditLogFlagsNeverReachTheArgvTogether() throws Exception {
+    // The request's filter and only flags, then the script's.
+    Boolean[][] shippedManifest = {
+      {null, null, true, false},
+      {true, null, true, false},
+      {false, null, false, false},
+      {null, false, true, false},
+      {null, true, false, true},
+      {false, true, false, true},
+      {true, false, true, false},
+      {false, false, false, false},
+    };
+    Boolean[][] bothTrueInManifest = {
+      {null, null, false, true},
+      {true, null, true, false},
+      {false, null, false, true},
+      {null, false, true, false},
+    };
+    assertPgAuditLogFlags(merger, shippedManifest);
+
+    String shipped =
+        Files.readString(
+            Paths.get("devops").resolve(SupportBundleV2ManifestLoader.MANIFEST_RELATIVE_PATH));
+    String bothTrue = shipped.replace("onlyPgAuditLogs: false", "onlyPgAuditLogs: true");
+    assertNotEquals(shipped, bothTrue);
+    assertPgAuditLogFlags(mergerForFixture(bothTrue), bothTrueInManifest);
+  }
+
+  private void assertPgAuditLogFlags(SupportBundleV2ManifestMerger merger, Boolean[][] cases) {
+    for (Boolean[] flags : cases) {
+      String message = "request filter=" + flags[0] + " only=" + flags[1];
+      SupportBundleCreateSpec merged =
+          merger.mergeIfNeeded(
+              request(List.of("UniverseLogs"))
+                  .filterPgAuditLogs(flags[0])
+                  .onlyPgAuditLogs(flags[1]));
+      assertEquals(message, flags[2], merged.getFilterPgAuditLogs());
+      assertEquals(message, flags[3], merged.getOnlyPgAuditLogs());
+      List<String> built =
+          merger
+              .buildFilesComponentSpec(
+                  "UniverseLogs",
+                  Date.from(START_DATE.toInstant()),
+                  Date.from(END_DATE.toInstant()),
+                  new SupportBundleCreateSpec()
+                      .filterPgAuditLogs(flags[0])
+                      .onlyPgAuditLogs(flags[1]))
+              .getParams();
+      for (List<String> params :
+          List.of(merged.getFilesComponentSpecs().get(0).getParams(), built)) {
+        assertEquals(message, flags[2].toString(), flagValue(params, "--filter_pgaudit_logs"));
+        assertEquals(message, flags[3].toString(), flagValue(params, "--only_pgaudit_logs"));
+      }
+    }
+  }
+
+  @Test
+  public void manifestWithoutOnlyPgAuditLogsCollectsEveryLog() throws Exception {
+    String shipped =
+        Files.readString(
+            Paths.get("devops").resolve(SupportBundleV2ManifestLoader.MANIFEST_RELATIVE_PATH));
+    String withoutKey = shipped.replace("        onlyPgAuditLogs: false\n", "");
+    assertNotEquals(shipped, withoutKey);
+
+    SupportBundleCreateSpec merged =
+        mergerForFixture(withoutKey).mergeIfNeeded(request(List.of("UniverseLogs")));
+    assertEquals("false", flagValue(merged, "UniverseLogs", "--only_pgaudit_logs"));
+  }
+
   @Test
   public void manifestFillsTheScalarsTheRequestOmitted() {
     SupportBundleCreateSpec merged =
         merger.mergeIfNeeded(request(List.of("UniverseLogs", "CoreFiles")));
 
     assertEquals(Boolean.TRUE, merged.getFilterPgAuditLogs());
+    assertEquals(Boolean.FALSE, merged.getOnlyPgAuditLogs());
     assertEquals(Integer.valueOf(1), merged.getMaxNumRecentCores());
     assertEquals(Long.valueOf(25000000000L), merged.getMaxCoreFileSize());
     assertEquals("true", flagValue(merged, "UniverseLogs", "--filter_pgaudit_logs"));
@@ -640,6 +717,7 @@ public class SupportBundleV2ManifestMergerTest {
     merger.mergeIfNeeded(
         request(List.of("UniverseLogs", "CoreFiles"))
             .filterPgAuditLogs(false)
+            .onlyPgAuditLogs(true)
             .maxNumRecentCores(5)
             .maxCoreFileSize(26843545600L));
 
@@ -647,6 +725,7 @@ public class SupportBundleV2ManifestMergerTest {
         merger.mergeIfNeeded(request(List.of("UniverseLogs", "CoreFiles")));
 
     assertEquals("true", flagValue(second, "UniverseLogs", "--filter_pgaudit_logs"));
+    assertEquals("false", flagValue(second, "UniverseLogs", "--only_pgaudit_logs"));
     assertEquals("1", flagValue(second, "CoreFiles", "--max_num_recent_cores"));
     assertEquals("25000000000", flagValue(second, "CoreFiles", "--max_core_file_size"));
   }
