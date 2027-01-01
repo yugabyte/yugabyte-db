@@ -1652,8 +1652,9 @@ add_paths_to_append_rel(PlannerInfo *root, RelOptInfo *rel,
 
 			/*
 			 * YB: With yb_test_force_parallel = force, take the child's
-			 * partial path also when its non-partial path costs no more,
-			 * unless the partial path has more disabled nodes.
+			 * partial path without the cost comparison below, unless the
+			 * partial path has more disabled nodes than the non-partial
+			 * path.
 			 */
 			if (IsYugaByteEnabled() &&
 				yb_test_force_parallel == YB_FORCE_PARALLEL_FORCE &&
