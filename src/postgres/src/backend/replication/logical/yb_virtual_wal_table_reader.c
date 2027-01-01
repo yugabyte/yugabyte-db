@@ -156,9 +156,15 @@
  * The transaction id is read as the text form of DocDB's TransactionId, NULL
  * for a single shard write. It has no alias, so the ORDER BY still sorts by
  * the uuid column.
+ *
+ * write_id is here only for the sort, which compares it for the rows of one
+ * transaction. Ahead of the columns of variable length its offset in a row is
+ * fixed. As a column that only the ORDER BY names it would come after them, and
+ * every comparison would walk the row to it.
  */
 #define YB_TABLE_READER_SELECT \
-	"SELECT commit_time, record_time, table_oid, op::\"char\", before, after, " \
+	"SELECT commit_time, record_time, write_id, table_oid, op::\"char\", " \
+	"before, after, " \
 	"NULLIF(transaction_id, '00000000-0000-0000-0000-000000000000')::text, " \
 	"aborted_subtxns FROM public.pg_yb_cdc_changes "
 
@@ -172,12 +178,13 @@
  */
 #define YB_COL_COMMIT_TIME 1
 #define YB_COL_RECORD_TIME 2
-#define YB_COL_TABLE_OID 3
-#define YB_COL_OP 4
-#define YB_COL_BEFORE 5
-#define YB_COL_AFTER 6
-#define YB_COL_TRANSACTION_ID 7
-#define YB_COL_ABORTED_SUBTXNS 8
+#define YB_COL_WRITE_ID 3
+#define YB_COL_TABLE_OID 4
+#define YB_COL_OP 5
+#define YB_COL_BEFORE 6
+#define YB_COL_AFTER 7
+#define YB_COL_TRANSACTION_ID 8
+#define YB_COL_ABORTED_SUBTXNS 9
 
 static bool yb_reader_active = false;
 
