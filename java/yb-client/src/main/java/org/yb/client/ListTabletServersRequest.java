@@ -85,6 +85,9 @@ public class ListTabletServersRequest extends YRpc<ListTabletServersResponse> {
                                 hostPort.getHost(),
                                 hostPort.getPort(),
                                 false, ""); // Leader info is not present as its for all tservers.
+        if (common.getPrivateRpcAddressesCount() > 0) {
+          server.setPrivateRpcHost(common.getPrivateRpcAddresses(0).getHost());
+        }
         servers.add(server);
       }
     }
