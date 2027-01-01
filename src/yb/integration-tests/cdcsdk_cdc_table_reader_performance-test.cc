@@ -214,4 +214,35 @@ TEST_F(CDCSDKCdcTableReaderPerformanceTest, WalsenderReusesTransactionAndImages)
   }
 }
 
+// A walsender that is behind skips periods of more than a second without changes, which it does not
+// read in windows of the usual length, and streams every change around them in order.
+TEST_F(CDCSDKCdcTableReaderPerformanceTest, WalsenderSkipsQuietPeriods) {
+  auto conn = ASSERT_RESULT(SetUpStreamedTable());
+  std::string expected;
+  int id = 0;
+  for (const auto quiet : {0ms, 2500ms, 4000ms, 9000ms, 17000ms, 1200ms}) {
+    SleepFor(quiet);
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_OK(conn.ExecuteFormat("INSERT INTO t1 VALUES ($0, 'a')", ++id));
+      expected += Format(
+          "BEGIN\ntable public.t1: INSERT: id[integer]:$0 v[text]:'a'\nCOMMIT\n", id);
+    }
+  }
+  // The walsender starts behind a quiet period too, up to the safe time.
+  SleepFor(5s);
+  ASSERT_OK(WaitForChanges(conn, id, ASSERT_RESULT(TableFilter("t1"))));
+
+  const auto out_file = GetTestPath("walsender.out");
+  auto recvlogical = ASSERT_RESULT(StartRecvlogicalWithArgs(
+      "slot1", out_file, kRecvlogicalArgs, "" /* database */, "" /* pg_options */));
+  ASSERT_EQ(ASSERT_RESULT(WaitForOutput(out_file, expected)), expected);
+
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO t1 VALUES ($0, 'a')", ++id));
+  expected += Format(
+      "BEGIN\ntable public.t1: INSERT: id[integer]:$0 v[text]:'a'\nCOMMIT\n", id);
+  ASSERT_EQ(ASSERT_RESULT(WaitForOutput(out_file, expected)), expected);
+  ASSERT_NO_FATALS(ExpectNoMoreOutput(out_file, expected));
+  ASSERT_OK(StopRecvlogical(*recvlogical));
+}
+
 }  // namespace yb::cdc

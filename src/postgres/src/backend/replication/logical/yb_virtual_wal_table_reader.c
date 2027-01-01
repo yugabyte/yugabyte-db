@@ -234,10 +234,13 @@ static int	yb_reader_batch_rows = YB_TABLE_READER_BATCH_ROWS;
 /* Queries over a window of commit times, with $1 and $2 as its bounds. */
 static char *yb_reader_window_query = NULL;
 static char *yb_reader_group_query = NULL;
+/* Returns a row if the window has any. */
+static char *yb_reader_any_query = NULL;
 
 /* Their plans, prepared at the first use. */
 static SPIPlanPtr yb_reader_window_plan = NULL;
 static SPIPlanPtr yb_reader_group_plan = NULL;
+static SPIPlanPtr yb_reader_any_plan = NULL;
 
 /*
  * The values that the columns of the last batch point into, see
@@ -282,6 +285,10 @@ YbTableReaderInit(const Oid *table_oids, int num_tables,
 				 YB_TABLE_READER_ORDER_BY, buckets.data);
 	yb_reader_window_query =
 		psprintf("%s LIMIT %d", yb_reader_group_query, yb_reader_batch_rows);
+	yb_reader_any_query =
+		psprintf("SELECT 1 FROM public.pg_yb_cdc_changes WHERE bucket_id IN (%s) "
+				 "AND commit_time >= $1 AND commit_time < $2 LIMIT 1",
+				 buckets.data);
 	pfree(buckets.data);
 	yb_reader_active = true;
 }
@@ -348,11 +355,14 @@ YbTableReaderDestroy(void)
 	yb_reader_context = NULL;
 	yb_reader_needs_catalog_refresh = false;
 	yb_reader_window_query = yb_reader_group_query = NULL;
+	yb_reader_any_query = NULL;
 	if (yb_reader_window_plan)
 		SPI_freeplan(yb_reader_window_plan);
 	if (yb_reader_group_plan)
 		SPI_freeplan(yb_reader_group_plan);
-	yb_reader_window_plan = yb_reader_group_plan = NULL;
+	if (yb_reader_any_plan)
+		SPI_freeplan(yb_reader_any_plan);
+	yb_reader_window_plan = yb_reader_group_plan = yb_reader_any_plan = NULL;
 	if (yb_reader_values)
 		YBCPgFreeCdcTableValues(yb_reader_values);
 	yb_reader_values = NULL;
@@ -874,10 +884,17 @@ YbQueryAsOfNow(SPIPlanPtr *plan, const char *query, Datum *args, Oid *arg_types)
 	char		sort_mem[32];
 	int			save_nestlevel = NewGUCNestLevel();
 
-	/* If the query fails, the abort of its transaction restores work_mem. */
+	/* If the query fails, the abort of its transaction restores the settings. */
 	snprintf(sort_mem, sizeof(sort_mem), "%d", YbReaderWorkMem());
 	(void) set_config_option("work_mem", sort_mem, PGC_USERSET, PGC_S_SESSION,
 							 GUC_ACTION_SAVE, true, 0, false);
+
+	/*
+	 * A query with a LIMIT of one row looks cheap as a scan of the whole table,
+	 * which it is not when the window has no row.
+	 */
+	(void) set_config_option("enable_seqscan", "off", PGC_USERSET,
+							 PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
 
 	YBCPgSuspendHistoricalReadContext();
 	PG_TRY();
@@ -913,13 +930,58 @@ YbSkippedForLongEnough(void)
 }
 
 /*
+ * Moves the next commit_time over a period without rows, up to the safe time at
+ * most, and to within about YB_TABLE_READER_MAX_WINDOW_MICROS of the next row.
+ * A window for the rows themselves cannot grow past that, as it could then end
+ * in a burst of changes and sort all of it. Whether a window has a row at all
+ * costs the same for any length, so this doubles the window until it has one,
+ * then halves it towards that row. In windows of a second, a walsender that
+ * resumed after a night without changes read for a minute before the next one.
+ *
+ * Runs in the transaction of YbReadBatch, which has begun after the safe time
+ * was fetched, so a window without rows is complete.
+ */
+static void
+YbSkipQuietPeriod(uint64 safe_time)
+{
+	uint64		micros = YB_TABLE_READER_MAX_WINDOW_MICROS * 2;
+	bool		found = false;
+
+	while (yb_reader_next_commit_time < safe_time &&
+		   micros > YB_TABLE_READER_MAX_WINDOW_MICROS &&
+		   !YbSkippedForLongEnough())
+	{
+		uint64		end = Min(yb_reader_next_commit_time +
+							  (micros << YB_HYBRID_TIME_LOGICAL_BITS),
+							  safe_time);
+		Datum		args[2];
+		Oid			arg_types[2] = {INT8OID, INT8OID};
+		int			ret;
+
+		args[0] = Int64GetDatum((int64) yb_reader_next_commit_time);
+		args[1] = Int64GetDatum((int64) end);
+		ret = YbQueryAsOfNow(&yb_reader_any_plan, yb_reader_any_query, args,
+							 arg_types);
+		if (ret != SPI_OK_SELECT)
+			elog(ERROR, "querying pg_yb_cdc_changes failed: %d", ret);
+
+		if (SPI_processed > 0)
+			found = true;
+		else
+			yb_reader_next_commit_time = end;
+		micros = found ? micros / 2 : micros * 2;
+	}
+}
+
+/*
  * Reads one query's worth of commit groups into batch. Returns false if the
  * table has nothing complete at or after the next commit_time.
  *
  * A query reads the commit times in a window starting at the next commit_time
  * and ending at the safe time at the latest. A window with no rows is skipped,
- * with a larger window next time. If only such windows are read until
- * YbSkippedForLongEnough, returns true with no rows.
+ * with a larger window next time, and past the largest one by
+ * YbSkipQuietPeriod. If only such windows are read until YbSkippedForLongEnough,
+ * returns true with no rows.
  */
 static bool
 YbReadBatch(YbcPgChangeRecordBatch *batch)
@@ -996,7 +1058,12 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 
 		/* An empty window is complete, so skip it. */
 		yb_reader_next_commit_time = window_end;
-		caught_up = window_end == safe_time;
+		if (yb_reader_window_micros == YB_TABLE_READER_MAX_WINDOW_MICROS)
+		{
+			YbSkipQuietPeriod(safe_time);
+			MemoryContextSwitchTo(caller_context);
+		}
+		caught_up = yb_reader_next_commit_time == safe_time;
 		if (!caught_up)
 			yb_reader_window_micros = Min(yb_reader_window_micros * 2,
 										  YB_TABLE_READER_MAX_WINDOW_MICROS);

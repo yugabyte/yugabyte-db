@@ -482,7 +482,8 @@ stateDiagram-v2
     [*] --> SafeTime
     SafeTime --> Idle: safe time at or below the next commit time
     SafeTime --> Window: otherwise
-    Window --> Window: empty window, skip it and double it
+    Window --> Window: empty window, skip it and double it, up to 1 s
+    Window --> Window: empty window of 1 s, skip the quiet period
     Window --> Idle: empty window that reaches the safe time
     Window --> Window: restart-read error, read again, at most 20 times
     Window --> Groups: rows
@@ -503,6 +504,9 @@ stateDiagram-v2
   they return many, targeting the rows that sort in half of `work_mem`, between 1,000 and 20,000. The
   reader's queries run with at least 32 MB of `work_mem`: with the default 4 MB, a sort of 20,000 small rows
   spills to disk.
+- **Skipping a quiet period.** A window that returns rows is at most 1 s of commit time, so that it cannot end
+  in a burst and sort all of it. Past an empty one of 1 s, `YbSkipQuietPeriod` only asks whether a window has any
+  row, doubling it until it has and then halving it, so hours without changes take tens of queries.
 - **Skipping other tables' changes.** A walsender far behind can read many windows with nothing for its
   publication. `YbTableReaderGetChanges` returns after 1 s of that, so the walsender handles the client's replies
   and sends keepalives in between.
