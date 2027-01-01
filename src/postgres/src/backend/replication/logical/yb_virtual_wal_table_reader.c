@@ -895,14 +895,14 @@ YbReaderWorkMem(void)
 }
 
 /*
- * The historical read context pins the catalog that the decoder reads, at the
- * last change to the catalog of the publication. pg_yb_cdc_changes is read as
- * of now.
+ * The historical read context has the catalog read as of the pin
+ * (yb_reader_catalog_refreshed_to). pg_yb_cdc_changes is read as of now.
  *
- * The plan is kept: parsing and planning a query with every bucket listed was a
- * tenth of the time of a walsender. An invalidation, like the one at a
- * change of the pinned catalog, makes the plan cache plan it again, here as of
- * now too. The plan is generic, as one for each window would be planned anew.
+ * The plan is kept: parsing and planning a query with every bucket listed for
+ * each window was 4% of the CPU of a walsender streaming single-row
+ * transactions. An invalidation, like the one at a change of the pinned
+ * catalog, makes the plan cache plan it again, here as of now too. The plan is
+ * generic, as one for each window would be planned anew.
  */
 static int
 YbQueryAsOfNow(SPIPlanPtr *plan, const char *query, Datum *args, Oid *arg_types)
@@ -1111,10 +1111,9 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 	/*
 	 * Keep the window near the size that returns the target number of rows:
 	 * as many as sort in half of work_mem, so that the sort of the query stays
-	 * in memory, between a thousand and twenty thousand. A sort that spilled to
-	 * disk was 8% of the CPU of a walsender, and more for the sorting itself. A
-	 * full batch is always more than twice the target, so it shrinks the
-	 * window.
+	 * in memory, between a thousand and twenty thousand. A sort that spills to
+	 * disk costs the walsender CPU and makes it wait for the files. A full
+	 * batch is always more than twice the target, so it shrinks the window.
 	 */
 	target_rows = YB_TABLE_READER_MAX_TARGET_ROWS;
 	if (SPI_tuptable->vals[0]->t_len > 0)
