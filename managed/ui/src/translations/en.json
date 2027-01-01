@@ -5657,6 +5657,15 @@
         "totalTServerPods": "Total TServer Pods",
         "primaryRRInstanceSame": "Keep read replica instance settings same as primary cluster instance settings.",
         "primaryClusterInstSettings": "Primary Cluster Instance Settings",
+        "multiProvider": {
+          "modalTitle": "Configure Read Replica Instances",
+          "sameAsPrimary": "Keep read replica instance settings same as primary cluster T-Server instance settings.",
+          "sameAsPrimaryUnavailable": "Unavailable because read replica nodes across clouds must stay comparable.",
+          "configureEmpty": "Configure compute and storage for each provider.",
+          "newInstance": "New Instance",
+          "newProviderBannerTitle": "Configure new provider instance.",
+          "newProviderBannerBody": "Specify the instance configuration for the {{provider}} nodes."
+        },
         "kmsConfig": "Key Management Service Config",
         "reviewCostSummary": {
           "primaryCluster": "Primary Cluster",

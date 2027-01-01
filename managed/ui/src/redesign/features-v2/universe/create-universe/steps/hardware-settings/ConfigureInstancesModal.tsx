@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { mui, yba } from '@yugabyte-ui-library/core';
+import { mui, yba, YBCheckbox, YBTooltip } from '@yugabyte-ui-library/core';
 import { StepsRef } from '../../CreateUniverseContext';
 import { ProviderType } from '../general-settings/dtos';
 import { InstanceSettingProps } from './dtos';
@@ -34,7 +34,26 @@ type Props = {
   viewMode: Extract<InstanceSettingsViewMode, 'tserverOnly' | 'masterOnly'>;
   startProviderUuid?: string;
   onClose: () => void;
-  onCommit: (draft: Record<string, InstanceSettingProps>) => void;
+  /** `inherit` is passed when sameAsPrimary is set: which providers keep the primary's settings. */
+  onCommit: (
+    draft: Record<string, InstanceSettingProps>,
+    inherit?: Record<string, boolean>
+  ) => void;
+  /** Overrides the default T-Server/Master title. */
+  title?: string;
+  /** Show CPU architecture read-only. */
+  lockArch?: boolean;
+  /**
+   * Read replica: a per-provider "Keep same as primary" checkbox. While it is on, the provider's
+   * fields show the primary's settings read-only. Providers without primary settings get it
+   * disabled, with disabledTooltip.
+   */
+  sameAsPrimary?: {
+    label: string;
+    disabledTooltip: string;
+    initial: Record<string, boolean>;
+    primarySettings: Record<string, InstanceSettingProps | null | undefined>;
+  };
 };
 
 export function ConfigureInstancesModal({
@@ -45,7 +64,10 @@ export function ConfigureInstancesModal({
   viewMode,
   startProviderUuid,
   onClose,
-  onCommit
+  onCommit,
+  title,
+  lockArch = false,
+  sameAsPrimary
 }: Props) {
   const { t } = useTranslation('translation', {
     keyPrefix: 'createUniverseV2.instanceSettings.multiProvider'
@@ -56,6 +78,7 @@ export function ConfigureInstancesModal({
   // The form reads formDefaults only on mount, so it must not mount before the draft is seeded.
   const [seeded, setSeeded] = useState(false);
   const [stepIndex, setStepIndex] = useState(0);
+  const [inherit, setInherit] = useState<Record<string, boolean>>({});
 
   // Seed draft only when the modal opens so parent re-renders don't wipe in-progress edits.
   useEffect(() => {
@@ -71,6 +94,7 @@ export function ConfigureInstancesModal({
       };
     }
     setDraft(initialDraft);
+    setInherit({ ...(sameAsPrimary?.initial ?? {}) });
     const startIdx = providers.findIndex((provider) => provider.uuid === startProviderUuid);
     setStepIndex(startIdx >= 0 ? startIdx : 0);
     setSeeded(true);
@@ -85,7 +109,7 @@ export function ConfigureInstancesModal({
     const nextDraft = { ...draft, [current.uuid]: data };
     setDraft(nextDraft);
     if (isLast) {
-      onCommit(nextDraft);
+      onCommit(nextDraft, sameAsPrimary ? inherit : undefined);
       onClose();
       return;
     }
@@ -96,14 +120,25 @@ export function ConfigureInstancesModal({
     void formRef.current?.onNext();
   };
 
+  const toggleInherit = (checked: boolean) => {
+    if (!current) return;
+    setInherit((prev) => ({ ...prev, [current.uuid]: checked }));
+    const primarySettings = sameAsPrimary?.primarySettings[current.uuid];
+    if (checked && primarySettings) {
+      setDraft((prev) => ({ ...prev, [current.uuid]: primarySettings }));
+    }
+  };
+
   if (!current) return null;
+  const currentInherits = !!inherit[current.uuid];
+  const canInherit = !!sameAsPrimary?.primarySettings[current.uuid];
 
   return (
     <YBModal
       open={open}
       onClose={onClose}
       // shortcut: no Back button between provider steps (YBModal has no secondary-action slot), add one if users need to revisit a provider.
-      title={t(viewMode === 'masterOnly' ? 'masterModalTitle' : 'tserverModalTitle')}
+      title={title ?? t(viewMode === 'masterOnly' ? 'masterModalTitle' : 'tserverModalTitle')}
       titleSeparator
       overrideWidth={800}
       overrideHeight="auto"
@@ -135,9 +170,10 @@ export function ConfigureInstancesModal({
             const codeLabel = (provider.code ?? '').toUpperCase();
             const settings = draft[provider.uuid];
             const configured =
-              viewMode === 'masterOnly'
+              !!inherit[provider.uuid] ||
+              (viewMode === 'masterOnly'
                 ? isMasterInstanceConfigured(settings, true, provider.code)
-                : isTserverInstanceConfigured(settings, provider.code);
+                : isTserverInstanceConfigured(settings, provider.code));
             return (
               <Box
                 key={provider.uuid}
@@ -248,11 +284,28 @@ export function ConfigureInstancesModal({
           })}
         </Box>
 
+        {seeded && sameAsPrimary && (
+          <YBTooltip title={canInherit ? '' : sameAsPrimary.disabledTooltip}>
+            {/* span keeps the tooltip working on a disabled checkbox */}
+            <span style={{ width: 'fit-content' }}>
+              <YBCheckbox
+                label={sameAsPrimary.label}
+                checked={currentInherits}
+                disabled={!canInherit}
+                onChange={(_, checked) => toggleInherit(checked)}
+                size="large"
+                dataTestId={`configure-instances-same-as-primary-${current.uuid}`}
+              />
+            </span>
+          </YBTooltip>
+        )}
         {seeded && (
           <InstanceSettingsForm
-            key={`${current.uuid}-${viewMode}`}
+            key={`${current.uuid}-${viewMode}-${currentInherits}`}
             ref={formRef}
             embedded
+            lockArch={lockArch}
+            disableTserverFields={currentInherits}
             viewMode={viewMode}
             providerOverride={current}
             regionsOverride={regionsByProvider[current.uuid] ?? []}

@@ -36,6 +36,9 @@ import {
   getClusterProviderUuids
 } from '@app/redesign/features-v2/universe/edit-universe/EditUniverseUtils';
 import { getClusterPlacementClouds } from '@app/redesign/utils/universeUtils';
+import { useRRProviderRegions } from '../../useRRProviderRegions';
+import { getPlacedProviderUuids, usesPerProviderInstances } from '../../rrInstanceByProvider';
+import { RRMultiProviderInstanceSettings } from './RRMultiProviderInstanceSettings';
 import { ClusterSpecClusterType } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { CloudType } from '@app/redesign/features/universe/universe-form/utils/dto';
 import { ProviderType } from '@app/redesign/features-v2/universe/create-universe/steps/general-settings/dtos';
@@ -63,7 +66,53 @@ export type RRInstanceSettingsProps = Partial<InstanceSettingProps> & {
   inheritPrimaryInstance: boolean;
 };
 
+/**
+ * Picks the per-provider step when the read replica spans providers or uses one the primary has
+ * no nodes on; otherwise the single form below. Switching to the single form drops per-provider
+ * settings so the request doesn't send stale provider_specs.
+ */
 export const RRInstanceSettings = forwardRef<StepsRef>((_, forwardRef) => {
+  const [{ universeData, regionsAndAZ, instanceByProvider }, { saveInstanceByProvider }] =
+    useContext(AddRRContext) as unknown as AddRRContextMethods;
+  const { providers, regions, isLoading } = useRRProviderRegions(universeData);
+  const primaryCluster = universeData
+    ? getClusterByType(universeData, ClusterSpecClusterType.PRIMARY)
+    : undefined;
+  const placedProviderUuids = useMemo(
+    () => getPlacedProviderUuids(regionsAndAZ, regions),
+    [regionsAndAZ, regions]
+  );
+  const perProvider =
+    !isLoading && usesPerProviderInstances(primaryCluster, placedProviderUuids, providers);
+
+  useEffect(() => {
+    if (!isLoading && !perProvider && instanceByProvider) {
+      saveInstanceByProvider(undefined);
+    }
+  }, [isLoading, perProvider, instanceByProvider, saveInstanceByProvider]);
+
+  if (isLoading) {
+    return (
+      <Box display="flex" alignItems="center" justifyContent="center" width="100%" py={4}>
+        <CircularProgress />
+      </Box>
+    );
+  }
+  return perProvider ? (
+    <RRMultiProviderInstanceSettings
+      ref={forwardRef}
+      placedProviderUuids={placedProviderUuids}
+      providers={providers}
+      regions={regions}
+    />
+  ) : (
+    <RRSingleProviderInstanceSettings ref={forwardRef} />
+  );
+});
+
+RRInstanceSettings.displayName = 'RRInstanceSettings';
+
+const RRSingleProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef) => {
   const [
     { instanceSettings, universeData, regionsAndAZ },
     { moveToNextPage, moveToPreviousPage, saveInstanceSettings, setActiveStep }
@@ -276,4 +325,4 @@ export const RRInstanceSettings = forwardRef<StepsRef>((_, forwardRef) => {
   );
 });
 
-RRInstanceSettings.displayName = 'RRInstanceSettings';
+RRSingleProviderInstanceSettings.displayName = 'RRSingleProviderInstanceSettings';

@@ -6,6 +6,7 @@ import {
   ClusterGFlags,
   ClusterNodeSpec,
   ClusterPartitionSpec,
+  ClusterPerProviderSpec,
   ClusterPlacementSpec,
   ClusterSpec,
   ClusterSpecClusterType,
@@ -27,6 +28,7 @@ import {
   getReadOnlyCluster
 } from '@app/redesign/utils/universeUtils';
 import type { RRRegion } from './useRRProviderRegions';
+import { buildReadReplicaProviderSpecs } from './rrInstanceByProvider';
 import { getExistingGeoPartitions } from '../../geo-partition/add/AddGeoPartitionUtils';
 
 export function sumReadReplicaNodeCounts(regionsAndAZ: RRRegionsAndAZSettings): number {
@@ -263,6 +265,7 @@ type ReadReplicaSizingAndPlacement = {
   num_nodes: number;
   node_spec: ClusterNodeSpec;
   provider_spec: NonNullable<ClusterEditSpec['provider_spec']>;
+  provider_specs?: ClusterPerProviderSpec[];
   placement_spec?: ClusterPlacementSpec;
   partitions_spec?: ClusterPartitionSpec[];
 };
@@ -285,11 +288,11 @@ export function buildReadReplicaClusterSizingAndPlacement(
   context: AddRRContextProps,
   providerRegions: Region[]
 ): ReadReplicaSizingAndPlacement {
-  const { universeData, regionsAndAZ, instanceSettings } = context;
+  const { universeData, regionsAndAZ, instanceSettings, instanceByProvider } = context;
   if (!universeData?.spec) {
     throw new Error('READ_REPLICA_UNIVERSE_MISSING');
   }
-  if (!instanceSettings) {
+  if (!instanceSettings && !instanceByProvider) {
     throw new Error('READ_REPLICA_INSTANCE_SETTINGS_MISSING');
   }
   if (!regionsAndAZ?.regions?.length) {
@@ -334,14 +337,27 @@ export function buildReadReplicaClusterSizingAndPlacement(
 
   // A multi-provider primary keeps its image bundles per provider, and add-cluster copies them.
   const isMultiProviderPrimary = (primary?.provider_specs?.length ?? 0) > 0;
+  const dedicatedFromPrimary = Boolean(primary?.node_spec?.dedicated_nodes);
+  // With provider_specs the API takes only the regions from provider_spec and only
+  // dedicated_nodes from node_spec; everything else goes in each provider's entry.
+  const provider_specs = instanceByProvider
+    ? buildReadReplicaProviderSpecs(
+        primary,
+        instanceByProvider,
+        new Map(clouds.map((c) => [c.uuid, c.region_list.map((r) => r.uuid!).filter(Boolean)])),
+        new Map(clouds.map((c) => [c.uuid, c.code]))
+      )
+    : undefined;
   const provider_spec = {
     region_list: placementRegionUuids,
-    ...(instanceSettings.imageBundleUUID && !isMultiProviderPrimary
+    ...(!provider_specs && instanceSettings?.imageBundleUUID && !isMultiProviderPrimary
       ? { image_bundle_uuid: instanceSettings.imageBundleUUID }
       : {})
   };
 
-  const node_spec = buildReadReplicaNodeSpec(primary, instanceSettings);
+  const node_spec: ClusterNodeSpec = provider_specs
+    ? { dedicated_nodes: dedicatedFromPrimary }
+    : buildReadReplicaNodeSpec(primary, instanceSettings!);
 
   // Keep the stored default region when it is still placed; otherwise the first region is the
   // default, set only on its own cloud.
@@ -384,11 +400,23 @@ export function buildReadReplicaClusterSizingAndPlacement(
         tablespace_name: existingDefault?.tablespace_name ?? ''
       }
     ];
-    return { num_nodes, node_spec, provider_spec, partitions_spec };
+    return {
+      num_nodes,
+      node_spec,
+      provider_spec,
+      ...(provider_specs ? { provider_specs } : {}),
+      partitions_spec
+    };
   }
 
   const placement_spec: ClusterPlacementSpec = { cloud_list: cloudList };
-  return { num_nodes, node_spec, provider_spec, placement_spec };
+  return {
+    num_nodes,
+    node_spec,
+    provider_spec,
+    ...(provider_specs ? { provider_specs } : {}),
+    placement_spec
+  };
 }
 
 /**

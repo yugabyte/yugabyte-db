@@ -3,12 +3,18 @@ import { UniverseRespResponse } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schem
 import { RRDatabaseSettingsProps } from './steps/RRDatabaseSettings/dtos';
 import { RRInstanceSettingsProps } from './steps';
 import { RRRegionsAndAZSettings } from './steps/RRRegionsAndAZ/dtos';
+import type { RRInstanceByProvider } from './rrInstanceByProvider';
 
 export interface AddRRContextProps {
   activeStep: number;
   /** Route param `/universes/:uuid/add-read-replica` — used for API and navigation. */
   universeUuid: string;
   instanceSettings?: RRInstanceSettingsProps;
+  /**
+   * Per-provider hardware, used instead of `instanceSettings` when the read replica spans
+   * providers or uses one the primary has no nodes on (see usesPerProviderInstances).
+   */
+  instanceByProvider?: RRInstanceByProvider;
   databaseSettings?: RRDatabaseSettingsProps;
   universeData?: UniverseRespResponse;
   regionsAndAZ?: RRRegionsAndAZSettings;
@@ -59,6 +65,7 @@ export const addRRFormMethods = (context: AddRRContextProps) => ({
       instanceSettings: preserveHardware
         ? context.instanceSettings
         : (data.instanceSettings ?? context.instanceSettings),
+      instanceByProvider: context.instanceByProvider,
       databaseSettings: preserveDatabase
         ? context.databaseSettings
         : (data.databaseSettings ?? context.databaseSettings)
@@ -83,6 +90,10 @@ export const addRRFormMethods = (context: AddRRContextProps) => ({
   saveInstanceSettings: (data: RRInstanceSettingsProps) => ({
     ...context,
     instanceSettings: data
+  }),
+  saveInstanceByProvider: (data: RRInstanceByProvider | undefined) => ({
+    ...context,
+    instanceByProvider: data
   }),
   saveDatabaseSettings: (data: RRDatabaseSettingsProps) => ({
     ...context,

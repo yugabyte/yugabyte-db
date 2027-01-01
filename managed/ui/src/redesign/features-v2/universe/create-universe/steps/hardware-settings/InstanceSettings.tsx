@@ -138,6 +138,8 @@ export type InstanceSettingsProps = {
   onValidated?: (data: InstanceSettingProps) => void;
   /** Skip step chrome + context persistence (Configure Instances modal). */
   embedded?: boolean;
+  /** Show CPU architecture read-only, e.g. a read replica must match its primary. */
+  lockArch?: boolean;
 };
 
 export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
@@ -150,7 +152,8 @@ export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
       regionsOverride,
       formDefaults,
       onValidated,
-      embedded = false
+      embedded = false,
+      lockArch = false
     },
     forwardRef
   ) => {
@@ -390,10 +393,10 @@ export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
                   ? [ArchitectureType.X86_64, ArchitectureType.ARM64]
                   : (provider.imageBundles?.map((img) => img.details.arch) ?? [])
               }
-              disabled={false}
+              disabled={lockArch || disableTserverFields}
             />
             {provider.code !== CloudType.onprem && (
-              <LinuxVersionField disabled={false} provider={provider} />
+              <LinuxVersionField disabled={disableTserverFields} provider={provider} />
             )}
           </>
         )}
