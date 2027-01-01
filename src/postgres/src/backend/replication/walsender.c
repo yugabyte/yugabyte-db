@@ -288,11 +288,14 @@ static int	yb_walsender_unflushed_bytes = 0;
  * YB: How much output WalSndWriteData holds back at most before it flushes,
  * and for how long, and how long WalSndLoop reads records between checks for
  * replies from the client. The times are checked only when output is written
- * and between records, so output can wait for about twice as long, plus the
- * decoding of one record.
+ * and every few records, so output can wait for about twice as long, plus the
+ * decoding of those records.
  */
 #define YB_WALSND_MAX_UNFLUSHED_BYTES (64 * 1024)
 #define YB_WALSND_MAX_HOLD_US 5000
+
+/* YB: Records that WalSndLoop sends between checks of the time above. */
+#define YB_WALSND_RECORDS_PER_CLOCK_READ 16
 
 /*
  * YB: Records between flushes of a walsender that reads the CDC table, unless
@@ -2001,7 +2004,7 @@ WalSndWriteData(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid,
 	TimestampTz yb_start_time;
 
 	if (IsYugaByteEnabled())
-		yb_start_time = GetCurrentTimestamp();
+		yb_start_time = YbWalSndStartTiming();
 
 	/*
 	 * Fill the send timestamp last, so that it is taken as late as possible.
@@ -2035,7 +2038,7 @@ WalSndWriteData(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid,
 			now - yb_walsender_hold_start < YB_WALSND_MAX_HOLD_US)
 		{
 			YbWalSndTotalTimeInSendingMicros +=
-				YbCalculateTimeDifferenceInMicros(yb_start_time);
+				YbWalSndMicrosSince(yb_start_time);
 			return;
 		}
 		yb_walsender_unflushed_bytes = 0;
@@ -2052,7 +2055,7 @@ WalSndWriteData(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid,
 	{
 		if (IsYugaByteEnabled())
 			YbWalSndTotalTimeInSendingMicros +=
-				YbCalculateTimeDifferenceInMicros(yb_start_time);
+				YbWalSndMicrosSince(yb_start_time);
 
 		return;
 	}
@@ -2062,7 +2065,7 @@ WalSndWriteData(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid,
 
 	if (IsYugaByteEnabled())
 		YbWalSndTotalTimeInSendingMicros +=
-			YbCalculateTimeDifferenceInMicros(yb_start_time);
+			YbWalSndMicrosSince(yb_start_time);
 }
 
 /*
@@ -5243,6 +5246,24 @@ YbIsWalsenderReplicationActive(void)
 }
 
 /*
+ * YB: The times that the walsender spends in a batch of changes are only for a
+ * DEBUG1 message (PreProcessBeforeFetchingNextBatch). Reading the clock for
+ * them several times per record was 7% of its time, so without that message
+ * the start time is 0 and the time since it too.
+ */
+TimestampTz
+YbWalSndStartTiming(void)
+{
+	return log_min_messages[MyBackendType] <= DEBUG1 ? GetCurrentTimestamp() : 0;
+}
+
+uint64_t
+YbWalSndMicrosSince(TimestampTz start_time)
+{
+	return start_time == 0 ? 0 : YbCalculateTimeDifferenceInMicros(start_time);
+}
+
+/*
  * YB: How many records WalSndLoop sends between flushes. By default only a
  * walsender that reads the CDC table batches its output.
  */
@@ -5270,10 +5291,14 @@ YbWalSndSendMoreBeforeFlush(int records_sent)
 	if (streamingDoneSending)
 		return false;
 
-	/* The client's replies are not read while a batch is sent. */
+	/*
+	 * The client's replies are not read while a batch is sent. The clock is
+	 * read only every few records, as it would show in the profile otherwise.
+	 */
 	if (records_sent == 1)
 		yb_walsender_batch_start = GetCurrentTimestamp();
-	else if (GetCurrentTimestamp() - yb_walsender_batch_start >= YB_WALSND_MAX_HOLD_US)
+	else if (records_sent % YB_WALSND_RECORDS_PER_CLOCK_READ == 0 &&
+			 GetCurrentTimestamp() - yb_walsender_batch_start >= YB_WALSND_MAX_HOLD_US)
 		return false;
 
 	/* A flush that left output pending means the client is behind. */

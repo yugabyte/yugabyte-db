@@ -81,7 +81,7 @@ void
 YBLogicalDecodingProcessRecord(LogicalDecodingContext *ctx,
 							   XLogReaderState *record)
 {
-	TimestampTz start_time = GetCurrentTimestamp();
+	TimestampTz start_time = YbWalSndStartTiming();
 
 	YbcPgRowMessageAction action = record->yb_virtual_wal_record->action;
 
@@ -179,7 +179,7 @@ YBLogicalDecodingProcessRecord(LogicalDecodingContext *ctx,
 	}
 
 	YbWalSndTotalTimeInYBDecodeMicros +=
-		YbCalculateTimeDifferenceInMicros(start_time);
+		YbWalSndMicrosSince(start_time);
 }
 
 /*

@@ -620,7 +620,7 @@ ReorderBufferAllocTupleBuf(ReorderBuffer *rb, Size tuple_len)
 	HeapTuple	tuple;
 	Size		alloc_len;
 
-	TimestampTz yb_start_time = GetCurrentTimestamp();
+	TimestampTz yb_start_time = YbWalSndStartTiming();
 
 	alloc_len = tuple_len + SizeofHeapTupleHeader;
 
@@ -631,7 +631,7 @@ ReorderBufferAllocTupleBuf(ReorderBuffer *rb, Size tuple_len)
 	if (IsYugaByteEnabled())
 	{
 		YbWalSndTotalTimeInReorderBufferMicros +=
-			YbCalculateTimeDifferenceInMicros(yb_start_time);
+			YbWalSndMicrosSince(yb_start_time);
 	}
 
 	return tuple;
@@ -846,7 +846,7 @@ ReorderBufferQueueChange(ReorderBuffer *rb, TransactionId xid, XLogRecPtr lsn,
 {
 	ReorderBufferTXN *txn;
 
-	TimestampTz yb_start_time = GetCurrentTimestamp();
+	TimestampTz yb_start_time = YbWalSndStartTiming();
 
 	txn = ReorderBufferTXNByXid(rb, xid, true, NULL, lsn, true);
 
@@ -902,7 +902,7 @@ ReorderBufferQueueChange(ReorderBuffer *rb, TransactionId xid, XLogRecPtr lsn,
 
 	if (IsYugaByteEnabled())
 		YbWalSndTotalTimeInReorderBufferMicros +=
-			YbCalculateTimeDifferenceInMicros(yb_start_time);
+			YbWalSndMicrosSince(yb_start_time);
 }
 
 /*
@@ -3073,7 +3073,7 @@ ReorderBufferCommit(ReorderBuffer *rb, TransactionId xid,
 {
 	ReorderBufferTXN *txn;
 
-	TimestampTz yb_start_time = GetCurrentTimestamp();
+	TimestampTz yb_start_time = YbWalSndStartTiming();
 
 	txn = ReorderBufferTXNByXid(rb, xid, false, NULL, InvalidXLogRecPtr,
 								false);
@@ -3088,7 +3088,7 @@ ReorderBufferCommit(ReorderBuffer *rb, TransactionId xid,
 
 	if (IsYugaByteEnabled())
 		YbWalSndTotalTimeInReorderBufferMicros +=
-			YbCalculateTimeDifferenceInMicros(yb_start_time);
+			YbWalSndMicrosSince(yb_start_time);
 }
 
 /*
@@ -3399,7 +3399,7 @@ ReorderBufferForget(ReorderBuffer *rb, TransactionId xid, XLogRecPtr lsn)
 {
 	ReorderBufferTXN *txn;
 
-	TimestampTz yb_start_time = GetCurrentTimestamp();
+	TimestampTz yb_start_time = YbWalSndStartTiming();
 
 	txn = ReorderBufferTXNByXid(rb, xid, false, NULL, InvalidXLogRecPtr,
 								false);
@@ -3431,7 +3431,7 @@ ReorderBufferForget(ReorderBuffer *rb, TransactionId xid, XLogRecPtr lsn)
 
 	if (IsYugaByteEnabled())
 		YbWalSndTotalTimeInReorderBufferMicros +=
-			YbCalculateTimeDifferenceInMicros(yb_start_time);
+			YbWalSndMicrosSince(yb_start_time);
 }
 
 /*
@@ -3614,7 +3614,7 @@ ReorderBufferImmediateInvalidation(ReorderBuffer *rb, uint32 ninvalidations,
 void
 ReorderBufferProcessXid(ReorderBuffer *rb, TransactionId xid, XLogRecPtr lsn)
 {
-	TimestampTz yb_start_time = GetCurrentTimestamp();
+	TimestampTz yb_start_time = YbWalSndStartTiming();
 
 	/* many records won't have an xid assigned, centralize check here */
 	if (xid != InvalidTransactionId)
@@ -3622,7 +3622,7 @@ ReorderBufferProcessXid(ReorderBuffer *rb, TransactionId xid, XLogRecPtr lsn)
 
 	if (IsYugaByteEnabled())
 		YbWalSndTotalTimeInReorderBufferMicros +=
-			YbCalculateTimeDifferenceInMicros(yb_start_time);
+			YbWalSndMicrosSince(yb_start_time);
 }
 
 /*
