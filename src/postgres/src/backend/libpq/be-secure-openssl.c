@@ -261,19 +261,17 @@ static int	yb_be_tls_set_peer_cert_info(Port *port);
 /*
  * YB: This function was originally written to create SSL context for postgres TLS connection.
  * It is now called by conn mgr during the initial handshake.
- * Conn mgr links to only be-secure-openssl.c to re-use context creation implementation.
- * The functions which are out of this file check_ssl_key_file_permissions(),
- * run_ssl_passphrase_command() and ssl_protocol_version_to_openssl() are manually copied
- * into conn mgr.
+ * Conn mgr compiles this file to re-use context creation implementation.
+ * check_ssl_key_file_permissions() and run_ssl_passphrase_command() come from
+ * be-secure-common.c, which conn mgr compiles through yb_pg_tls_backend_common.c.
  */
 #ifdef YB_CONN_MGR
 /*
  * YB: Conn mgr build of be_tls_init().  This function was originally written to create SSL context for postgres TLS connection.
  * It is now called by conn mgr during the initial handshake.
- * Conn mgr links to only be-secure-openssl.c to re-use context creation implementation.
- * The functions which are out of this file check_ssl_key_file_permissions(),
- * run_ssl_passphrase_command() and ssl_protocol_version_to_openssl() are manually copied
- * into conn mgr.
+ * Conn mgr compiles this file to re-use context creation implementation.
+ * check_ssl_key_file_permissions() and run_ssl_passphrase_command() come from
+ * be-secure-common.c, which conn mgr compiles through yb_pg_tls_backend_common.c.
  */
 int
 be_tls_init(bool isServerStart)

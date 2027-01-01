@@ -948,16 +948,17 @@ macro(yb_setup_odyssey)
       "${YB_SRC_ROOT}/src/yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_host_platform.cc")
   set(YB_OD_PLATFORM_LIBRARIES "yb_util")
 
-  # be-secure-openssl.c also needs ${YB_SRC_ROOT}/src (for yb/yql/pggate's ybc_util.h). It is not
-  # listed here because it is one of the global include directories.
+  # Odyssey also compiles the be-secure-common.c next to this file, with the same settings. Both
+  # need ${YB_SRC_ROOT}/src (for yb/yql/pggate's ybc_util.h). It is not listed here because it is
+  # one of the global include directories.
   set(YB_OD_PG_TLS_BACKEND_SOURCE
       "${YB_SRC_ROOT}/src/postgres/src/backend/libpq/be-secure-openssl.c")
   set(YB_OD_PG_TLS_BACKEND_DEFINITIONS "YB_CONN_MGR=1")
   set(YB_OD_PG_TLS_BACKEND_INCLUDE_DIRS "${YB_BUILD_ROOT}/postgres_build/src/include")
-  # Clang only. Under -Wextra/-pedantic two diagnostics fire while compiling this file: extra ';'
-  # from yb/yql/pggate's ybc_pg_typedefs.h, which postgres.h pulls in, and a GNU statement
-  # expression in this file itself. -Werror would make both fatal, so downgrade them for this one
-  # file. GCC needs nothing: it rejects these Clang option names, and the -Wno-pedantic that
+  # Clang only. Under -Wextra/-pedantic two diagnostics fire while compiling these files: extra
+  # ';' from yb/yql/pggate's ybc_pg_typedefs.h, which postgres.h pulls in, and a GNU statement
+  # expression in be-secure-openssl.c. -Werror would make both fatal, so downgrade them for these
+  # files. GCC needs nothing: it rejects these Clang option names, and the -Wno-pedantic that
   # src/yb_conn_mgr/odyssey/CMakeLists.txt adds for it turns the same diagnostics off.
   set(YB_OD_PG_TLS_BACKEND_COMPILE_FLAGS "")
   if(IS_CLANG)
