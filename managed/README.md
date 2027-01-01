@@ -18,6 +18,27 @@ It will install all the required dev tools + will create local PG and Prometheus
 5. Also make sure your local Prometheus is running and attempts to scrape 
 'promtheus' and 'platform' <a href='http://localhost:9090/targets'>targets</a>. 
 
+### Running the OpenTelemetry collector next to YBA locally
+
+Installs and the yugaware chart run an OpenTelemetry collector next to YBA, which sends YBA's own
+series to YugabyteDB Aeon. YBA only writes its config, into `yb.yba_otel_collector.config_dir`.
+That key is empty by default, so a YBA run from source writes nothing, expects no collector and
+raises no YBA OTel Collector Down alert. To try the export on a laptop:
+
+1. Get a collector binary for your machine. YBA ships Linux builds only; an `otelcol-contrib`
+release for darwin from
+<a href='https://github.com/open-telemetry/opentelemetry-collector-releases/releases'>opentelemetry-collector-releases</a>
+of the version in `support/thirdparty-dependencies.txt` has every component YBA's config uses.
+2. Add `yb.yba_otel_collector.config_dir = "/opt/yugabyte/otel-collector"` (any writable dir) to
+your local config and restart YBA.
+3. Run the collector the way the services do, with your binary:
+`devops/bin/run_otel_collector.sh --config-dir /opt/yugabyte/otel-collector --binary <otelcol-contrib>`.
+It starts once YBA writes `config.yml`, which takes an Aeon integration with a key, a universe
+using it and PA Online Mode on for the customer.
+4. For the alert, let the local Prometheus scrape the collector's own metrics: add a
+`yba-otel-collector` job with target `host.docker.internal:8890` (or your
+`yb.yba_otel_collector.metrics_port`) next to the `platform` job.
+
 ### Running unit tests locally
 1. To run all tests, use `sbt test`
 2. To run particular test(s), use `test:testOnly *<some_test>Test`

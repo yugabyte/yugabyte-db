@@ -16,11 +16,14 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.Uninterruptibles;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.NodeManager;
@@ -35,6 +38,7 @@ import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.KmsHistory;
 import com.yugabyte.yw.models.KmsHistoryId;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
@@ -96,17 +100,16 @@ public class PauseUniverseTest extends CommissionerBaseTest {
   }
 
   private void setupUniverse(boolean updateInProgress) {
-    Region r = Region.create(defaultProvider, "region-1", "PlacementRegion 1", "default-image");
+    setupUniverse(updateInProgress, defaultProvider);
+  }
+
+  private void setupUniverse(boolean updateInProgress, Provider provider) {
+    Region r = Region.create(provider, "region-1", "PlacementRegion 1", "default-image");
     AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
     InstanceType i =
         InstanceType.upsert(
-            defaultProvider.getUuid(),
-            "c3.xlarge",
-            10,
-            5.5,
-            new InstanceType.InstanceTypeDetails());
-    UniverseDefinitionTaskParams.UserIntent userIntent =
-        getTestUserIntent(r, defaultProvider, i, 1);
+            provider.getUuid(), "c3.xlarge", 10, 5.5, new InstanceType.InstanceTypeDetails());
+    UniverseDefinitionTaskParams.UserIntent userIntent = getTestUserIntent(r, provider, i, 1);
     userIntent.replicationFactor = 1;
     userIntent.masterGFlags = new HashMap<>();
     userIntent.tserverGFlags = new HashMap<>();
@@ -199,6 +202,24 @@ public class PauseUniverseTest extends CommissionerBaseTest {
     PlatformServiceException thrown =
         assertThrows(PlatformServiceException.class, () -> submitTask(taskParams));
     assertThat(thrown.getMessage(), containsString("is already being updated"));
+  }
+
+  @Test
+  public void testPauseUniverseRejectedForOnprem() {
+    setupUniverse(false, onPremProvider);
+    PauseUniverse.Params taskParams = new PauseUniverse.Params();
+    taskParams.customerUUID = defaultCustomer.getUuid();
+    PlatformServiceException thrown =
+        assertThrows(PlatformServiceException.class, () -> submitTask(taskParams));
+    assertThat(thrown.getMessage(), containsString("not supported for onprem providers"));
+    verify(mockNodeManager, never()).nodeCommand(any(), any());
+  }
+
+  @Test
+  public void testCheckCloudSupportsPauseAllowsLocal() {
+    // Imported universes are stored with the local cloud; their pause only stops processes.
+    UniverseTaskBase.checkCloudSupportsPause(
+        createUniverse("imported", defaultCustomer.getId(), CloudType.local));
   }
 
   @Test

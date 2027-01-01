@@ -81,6 +81,11 @@ public interface UniverseDefinitionTaskParamsMapper {
   public UniverseDefinitionTaskParams.UserIntent userIntentToUserIntent(
       UniverseDefinitionTaskParams.UserIntent userIntent, @Context Request request);
 
+  // Computed from the placement, so there is nothing to copy.
+  @Mapping(target = "allRegionUUIDs", ignore = true)
+  public UniverseDefinitionTaskParams.Cluster clusterToCluster(
+      UniverseDefinitionTaskParams.Cluster cluster, @Context Request request);
+
   @InheritConfiguration(name = "defaultMapping")
   public UniverseConfigureTaskParams toUniverseConfigureTaskParams(
       UniverseDefinitionTaskParams source, @Context Request request);

@@ -1,0 +1,21 @@
+title: AzuProviderNetworkZone
+description: |
+  AzuProviderNetworkZone
+
+  An Azure zone of a provider region. Part of AzuProviderNetworkRegion.
+type: object
+required:
+  - code
+  - subnet
+properties:
+  code:
+    description: 'Zone code, as YBA names it, e.g. westus2-1'
+    type: string
+    example: westus2-1
+    minLength: 1
+  subnet:
+    description: 'Name of the subnet of the zone, in the region''s VNet'
+    type: string
+    minLength: 1
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

@@ -310,6 +310,8 @@ TEST_F(PgCancelTxnTest, Simple) {
   ASSERT_NOK(s.conn.CommitTransaction());
 
   ASSERT_EQ(0, ASSERT_RESULT(cancel_session.FetchRow<int32_t>("SELECT v FROM foo where k=5")));
+  // The session whose COMMIT failed is still usable.
+  ASSERT_EQ(0, ASSERT_RESULT(s.conn.FetchRow<int32_t>("SELECT v FROM foo where k=5")));
 
   // Cancelling the same transaction again should return false
   ASSERT_FALSE(ASSERT_RESULT(cancel_session.FetchRow<bool>(

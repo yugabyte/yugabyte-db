@@ -17,18 +17,19 @@
 
 #include "yb/util/enums.h"
 #include "yb/util/metric_entity.h"
+#include "yb/util/result.h"
 
 namespace yb {
 
 class PrometheusMetricFilter {
  public:
-  virtual AggregationLevels GetAggregationLevels(
+  virtual Result<AggregationLevels> GetAggregationLevels(
       const std::string& metric_name, AggregationLevels default_aggregation_levels) = 0;
 
   // Returns whether a table-level entry of metric_name with the given attributes passes the
   // active-table list, if one was supplied. Only filter versions that also export a server-level
   // copy of table-level metrics apply the list, so by default every entry passes.
-  virtual bool ShouldExportTableMetrics(
+  virtual Result<bool> ShouldExportTableMetrics(
       const std::string& metric_name, const MetricEntity::AttributeMap& attributes,
       const std::string& metric_entity_type) {
     return true;
@@ -58,7 +59,7 @@ YB_DEFINE_ENUM(ActiveTableListExemption,
 // Returns the exemption that applies to a table with the given metric attributes.
 ActiveTableListExemption GetActiveTableListExemption(const MetricEntity::AttributeMap& attributes);
 
-std::unique_ptr<PrometheusMetricFilter> CreatePrometheusMetricFilter(
+Result<std::unique_ptr<PrometheusMetricFilter>> CreatePrometheusMetricFilter(
     const MetricPrometheusOptions& opts);
 
 } // namespace yb

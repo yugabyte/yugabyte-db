@@ -405,6 +405,33 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   @DeltaRetainLatest
   private UUID aeonIntegrationUuid = null;
 
+  /**
+   * How often the universe's nodes are scraped for its Aeon integration, as last written to their
+   * collectors; null while no Aeon pipeline is on them. The integration's interval is what the
+   * nodes should get. This is what they have, so it is what Perf Advisor's rate windows must use.
+   */
+  @Getter
+  @Setter
+  @ApiModelProperty(
+      value = "YbaApi Internal. Perf Advisor metrics scrape interval, in seconds",
+      required = false)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.33.0.0")
+  @DeltaRetainLatest
+  private Integer paMetricsScrapeIntervalSec = null;
+
+  /**
+   * The id of the Aeon integration's ingest key last written to the universe's collectors, or null
+   * while no Aeon pipeline is on them. The key itself is only on the integration. After a rotation,
+   * a universe whose id differs from the integration's current key has its collectors rewritten,
+   * and the old key is revoked only once no universe has it.
+   */
+  @Getter
+  @Setter
+  @ApiModelProperty(value = "YbaApi Internal. Aeon ingest key on the nodes", required = false)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.33.0.0")
+  @DeltaRetainLatest
+  private UUID aeonIngestKeyId = null;
+
   @Data
   public static class UniverseSettings {
     @ApiModelProperty public boolean expertMode = false;
@@ -737,6 +764,52 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
       }
     }
 
+    /**
+     * Checks the device info that the provider specs give to the zones of these nodes. Only for
+     * clusters with provider specs.
+     */
+    public void validateProviderDeviceInfo(Collection<NodeDetails> nodes) {
+      Map<UUID, List<NodeDetails>> byAzUUID =
+          nodes.stream().collect(Collectors.groupingBy(NodeDetails::getAzUuid));
+      byAzUUID.forEach(
+          (azUUID, nds) -> {
+            UUID providerUUID =
+                searchProviderUUIDByAz(azUUID)
+                    .orElseThrow(
+                        () ->
+                            new PlatformServiceException(
+                                BAD_REQUEST,
+                                "Zone " + azUUID + " has nodes but is not in the placement"));
+            ProviderSpecification providerSpecification =
+                userIntent.getProviderSpecification(providerUUID);
+            if (providerSpecification == null) {
+              throw new PlatformServiceException(
+                  BAD_REQUEST, "No provider spec for provider " + providerUUID);
+            }
+
+            HierarchicalNodesSpec.NodeSpec tserverSpecification =
+                providerSpecification
+                    .calculateNodesSpecification(ServerType.TSERVER, azUUID)
+                    .getNodeSpec();
+            DeviceInfo masterDeviceInfo = null;
+            if (userIntent.dedicatedNodes) {
+              HierarchicalNodesSpec.NodeSpec masterSpecification =
+                  providerSpecification
+                      .calculateNodesSpecification(ServerType.MASTER, azUUID)
+                      .getNodeSpec();
+              if (masterSpecification.getDeviceInfo() != null
+                  && !masterSpecification.getDeviceInfo().allNull()) {
+                masterDeviceInfo = masterSpecification.getDeviceInfo();
+              }
+            }
+            validateDeviceInfo(
+                providerSpecification.providerType,
+                tserverSpecification.getDeviceInfo(),
+                masterDeviceInfo,
+                nds);
+          });
+    }
+
     public void validate(
         boolean validateGFlagsConsistency,
         boolean isAuthEnforced,
@@ -784,36 +857,7 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
           spec.validate(
               userIntent.dedicatedNodes, !placedProviders.contains(spec.getProviderUUID()));
         }
-        Map<UUID, List<NodeDetails>> byAzUUID =
-            clusterNodes.stream().collect(Collectors.groupingBy(n -> n.getAzUuid()));
-        byAzUUID.forEach(
-            (azUUID, nds) -> {
-              UUID providerUUID = searchProviderUUIDByAz(azUUID).orElseThrow();
-
-              ProviderSpecification providerSpecification =
-                  userIntent.getProviderSpecification(providerUUID);
-
-              HierarchicalNodesSpec.NodeSpec tserverSpecification =
-                  providerSpecification
-                      .calculateNodesSpecification(ServerType.TSERVER, azUUID)
-                      .getNodeSpec();
-              DeviceInfo masterDeviceInfo = null;
-              if (userIntent.dedicatedNodes) {
-                HierarchicalNodesSpec.NodeSpec masterSpecification =
-                    providerSpecification
-                        .calculateNodesSpecification(ServerType.MASTER, azUUID)
-                        .getNodeSpec();
-                if (masterSpecification.getDeviceInfo() != null
-                    && !masterSpecification.getDeviceInfo().allNull()) {
-                  masterDeviceInfo = masterSpecification.getDeviceInfo();
-                }
-              }
-              validateDeviceInfo(
-                  providerSpecification.providerType,
-                  tserverSpecification.getDeviceInfo(),
-                  masterDeviceInfo,
-                  nds);
-            });
+        validateProviderDeviceInfo(clusterNodes);
       } else if ((userIntent.masterDeviceInfo != null || userIntent.masterInstanceType != null)
           && !userIntent.dedicatedNodes) {
         throw new IllegalStateException(
@@ -961,6 +1005,18 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
           .filter(az -> az.placementAZ.uuid.equals(azUUID))
           .findFirst()
           .map(az -> az.cloud.uuid);
+    }
+
+    @JsonIgnore
+    public Set<UUID> getAllRegionUUIDs() {
+      PlacementInfo overallPlacement = getOverallPlacement();
+      if (overallPlacement != null) {
+        return overallPlacement
+            .azInfoStream()
+            .map(azInfo -> azInfo.region.uuid)
+            .collect(Collectors.toCollection(LinkedHashSet::new)); // keep the order.
+      }
+      return Collections.emptySet();
     }
 
     @JsonIgnore
@@ -1263,12 +1319,8 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   }
 
   @Data
+  @JsonIgnoreProperties({"enableLoadBalancer", "exposingServiceState"})
   public static class K8sProviderSpecification {
-    @ApiModelProperty protected boolean enableLoadBalancer;
-
-    @ApiModelProperty
-    protected ExposingServiceState exposingServiceState = ExposingServiceState.UNEXPOSED;
-
     @ApiModelProperty protected String helmOverrides;
     @ApiModelProperty protected Map<String, String> azHelmOverrides;
   }
@@ -1361,6 +1413,12 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
         }
       }
       nodesSpecs.validate();
+      if (!isDedicated && nodesSpecs.hasMasterOverrides()) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            "nodesSpecs.regionNodesSpecs cannot have a masterSpecification for non-dedicated"
+                + " masters mode");
+      }
     }
   }
 
@@ -1883,6 +1941,22 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     @JsonIgnore
     public boolean isMulticloudSupport() {
       return !CollectionUtils.isEmpty(providerSpecifications);
+    }
+
+    /**
+     * Drops the master settings of the provider specs. {@link ProviderSpecification#validate}
+     * rejects them on a non-dedicated cluster, and leftover ones would apply again if dedicated
+     * mode is turned back on.
+     */
+    public void clearProviderMasterSpecifications() {
+      if (!isMulticloudSupport()) {
+        return;
+      }
+      for (ProviderSpecification spec : providerSpecifications) {
+        if (spec.getNodesSpecs() != null) {
+          spec.getNodesSpecs().clearMasterSpecifications();
+        }
+      }
     }
 
     public ProviderSpecification getProviderSpecification(UUID providerUUID) {

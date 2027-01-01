@@ -1,0 +1,25 @@
+title: AwsProviderNetworkZone
+description: |
+  AwsProviderNetworkZone
+
+  An AWS availability zone of a provider region. Part of AwsProviderNetworkRegion.
+type: object
+required:
+  - code
+  - subnet_id
+properties:
+  code:
+    description: Availability zone code
+    type: string
+    example: us-west-2a
+    minLength: 1
+  subnet_id:
+    description: 'ID of the subnet of the zone, in the region''s VPC'
+    type: string
+    example: subnet-0a1b2c3d4e5f67890
+    minLength: 1
+  secondary_subnet_id:
+    description: 'ID of the subnet of the nodes'' secondary network interface, if any'
+    type: string
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

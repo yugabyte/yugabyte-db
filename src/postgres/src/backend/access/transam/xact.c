@@ -232,8 +232,6 @@ typedef struct TransactionStateData
 	bool		ybDataSentForCurrQuery; /* Whether any data has been sent to
 										 * frontend as part of current query's
 										 * execution */
-	bool		ybTxnUsesTempRel;	/* True if the transaction operates on a
-									 * temporary table */
 	List	   *YBPostponedDdlOps;	/* We postpone execution of non-revertable
 									 * DocDB operations (e.g. drop
 									 * table/index) until the rest of the txn
@@ -276,7 +274,6 @@ static TransactionStateData TopTransactionStateData = {
 	.topXidLogged = false,
 	.ybDataSent = false,
 	.ybDataSentForCurrQuery = false,
-	.ybTxnUsesTempRel = false,
 	.YBPostponedDdlOps = NULL,
 };
 
@@ -1464,9 +1461,6 @@ RecordTransactionCommit(void)
 	bool		RelcacheInitFileInval = false;
 	bool		wrote_xlog;
 
-	if (IsYugaByteEnabled() && !YbCurrentTxnUsesTempRel())
-		return InvalidTransactionId;
-
 	/*
 	 * Log pending invalidations for logical decoding of in-progress
 	 * transactions.  Normally for DDLs, we log this at each command end,
@@ -1481,7 +1475,18 @@ RecordTransactionCommit(void)
 	nrels = smgrGetPendingDeletes(true, &rels);
 	nchildren = xactGetCommittedChildren(&children);
 	ndroppedstats = pgstat_get_transactional_drops(true, &droppedstats);
-	if (XLogStandbyInfoActive())
+
+	/*
+	 * YB: The invalidation messages are written to the local WAL for hot
+	 * standbys and logical decoding. YB does not use either as replication goes
+	 * through DocDB.
+	 *
+	 * Collecting them would also be wrong in the following case:
+	 * With transactional DDL off, some DDLs, such as a multi-table ANALYZE,
+	 * commit the PG transaction once per table while the DDL is still running.
+	 * xactGetCommittedInvalidationMessages asserts that no DDL is running.
+	 */
+	if (XLogStandbyInfoActive() && !IsYugaByteEnabled())
 		nmsgs = xactGetCommittedInvalidationMessages(&invalMessages,
 													 &RelcacheInitFileInval);
 	wrote_xlog = (XactLastRecEnd != 0);
@@ -1502,8 +1507,19 @@ RecordTransactionCommit(void)
 		 *
 		 * Use a real test not just an Assert to check this, since it's a bit
 		 * fragile.
+		 *
+		 * YB: Dropping a table (YB or temp) drops its local stats entry, but
+		 * the transaction may not have a PG XID, so the premise above does not
+		 * hold. The stats are dropped regardless.
+		 *
+		 * YB: nrels counts the files of non-temp relations waiting to be
+		 * deleted. In YB only temp relations have local files, so nrels is
+		 * always 0. Assert that instead of raising an ERROR: this runs after
+		 * the DocDB transaction has committed, so an ERROR would report a
+		 * committed transaction as failed.
 		 */
-		if (nrels != 0 || ndroppedstats != 0)
+		Assert(!IsYugaByteEnabled() || nrels == 0);
+		if (!IsYugaByteEnabled() && (nrels != 0 || ndroppedstats != 0))
 			elog(ERROR, "cannot commit a transaction that deleted files but has no xid");
 
 		/* Can't have child XIDs either; AssignTransactionId enforces this */
@@ -2237,7 +2253,6 @@ static void
 YBStartTransaction(TransactionState s)
 {
 	elog(DEBUG2, "YBStartTransaction");
-	s->ybTxnUsesTempRel = false;
 	s->ybDataSent = false;
 	s->ybDataSentForCurrQuery = false;
 	s->YBPostponedDdlOps = NULL;
@@ -3813,41 +3828,6 @@ RestoreTransactionCharacteristics(const SavedTransactionCharacteristics *s)
 	XactIsoLevel = s->save_XactIsoLevel;
 	XactReadOnly = s->save_XactReadOnly;
 	XactDeferrable = s->save_XactDeferrable;
-}
-
-void
-YbSetTxnUsesTempRel()
-{
-	TransactionState s = CurrentTransactionState;
-
-	/*
-	 * TODO(kramanathan): This flag needs to be rolled back appropriately when
-	 * rolling back a sub-transaction. Currently, the flag(s) being set is
-	 * persisted until commit/abort, even if the transaction at commit does not
-	 * end up performing the operation whose flag is being set.
-	 */
-	while (s != NULL)
-	{
-		s->ybTxnUsesTempRel = true;
-		s = s->parent;
-	}
-}
-
-void
-YBMarkTxnUsesTempRelAndSetTxnId()
-{
-	YbSetTxnUsesTempRel();
-	/*
-	 * Invoke GetCurrentTransactionId() to assign a txn id
-	 * as we we want to use PG txn code paths for txns that use temp relations.
-	 */
-	GetCurrentTransactionId();
-}
-
-bool
-YbCurrentTxnUsesTempRel(void)
-{
-	return CurrentTransactionState->ybTxnUsesTempRel;
 }
 
 /*

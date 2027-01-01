@@ -259,18 +259,35 @@ from
     on t2a.b = t1b.b + t1a.b
 where t2b.b <= 3
 $q$);
-                                                 bnl_variants                                                  
----------------------------------------------------------------------------------------------------------------
+                                                    bnl_variants                                                     
+---------------------------------------------------------------------------------------------------------------------
  -- parallel
  Nested Loop
    Disabled: true
    Join Filter: (t2a.b = (t1b.b + t1a.b))
    ->  Seq Scan on t1 t1b
-   ->  Gather
-         Workers Planned: 2
+   ->  Materialize
+         ->  Gather
+               Workers Planned: 2
+               ->  YB Batched Nested Loop Join
+                     Join Filter: (t2a.a = t1a.a)
+                     ->  Parallel Index Scan using t1_pkey on t1 t1a
+                     ->  YB Batched Nested Loop Join
+                           Join Filter: (t2b.a = t2a.b)
+                           Sort Keys: t2b.a
+                           ->  Index Scan using t2_pkey on t2 t2b
+                                 Index Cond: (b <= 3)
+                           ->  Index Scan using t2_pkey on t2 t2a
+                                 Index Cond: ((b = ANY (ARRAY[t2b.a, $1, $2])) AND (a = ANY (ARRAY[t1a.a, $4, $5])))
+ -- serial
+ Nested Loop
+   Disabled: true
+   Join Filter: (t2a.b = (t1b.b + t1a.b))
+   ->  Seq Scan on t1 t1b
+   ->  Materialize
          ->  YB Batched Nested Loop Join
                Join Filter: (t2a.a = t1a.a)
-               ->  Parallel Index Scan using t1_pkey on t1 t1a
+               ->  Index Scan using t1_pkey on t1 t1a
                ->  YB Batched Nested Loop Join
                      Join Filter: (t2b.a = t2a.b)
                      Sort Keys: t2b.a
@@ -278,21 +295,6 @@ $q$);
                            Index Cond: (b <= 3)
                      ->  Index Scan using t2_pkey on t2 t2a
                            Index Cond: ((b = ANY (ARRAY[t2b.a, $1, $2])) AND (a = ANY (ARRAY[t1a.a, $4, $5])))
- -- serial
- Nested Loop
-   Disabled: true
-   Join Filter: (t2a.b = (t1b.b + t1a.b))
-   ->  YB Batched Nested Loop Join
-         Join Filter: (t2a.a = t1a.a)
-         ->  Index Scan using t1_pkey on t1 t1a
-         ->  YB Batched Nested Loop Join
-               Join Filter: (t2b.a = t2a.b)
-               Sort Keys: t2b.a
-               ->  Index Scan using t2_pkey on t2 t2b
-                     Index Cond: (b <= 3)
-               ->  Index Scan using t2_pkey on t2 t2a
-                     Index Cond: ((b = ANY (ARRAY[t2b.a, $1, $2])) AND (a = ANY (ARRAY[t1a.a, $4, $5])))
-   ->  Seq Scan on t1 t1b
  -- unbatched
  Nested Loop
    Join Filter: (t2a.b = (t1b.b + t1a.b))
@@ -311,5 +313,5 @@ $q$);
  rows: parallel=1152 serial=1152 unbatched=1152
  parallel vs unbatched: same rows
  serial vs unbatched: same rows
-(50 rows)
+(52 rows)
 

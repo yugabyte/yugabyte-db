@@ -7,13 +7,16 @@ import com.yugabyte.yw.common.PlatformScheduler;
 import com.yugabyte.yw.common.SwamperHelper;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.aeon.AeonIntegrationService;
+import com.yugabyte.yw.common.aeon.AeonPipelineRefresher;
 import com.yugabyte.yw.common.aeon.AeonUniverseRegistrar;
+import com.yugabyte.yw.common.audit.otel.YbaOtelCollectorSync;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.common.rbac.RoleBindingUtil;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.metrics.MetricUrlProvider;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
@@ -38,6 +41,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import javax.inject.Inject;
@@ -58,7 +62,9 @@ public class PACollectorSync {
   private final PerfAdvisorEndpointService endpointService;
   private final AeonIntegrationService aeonIntegrationService;
   private final AeonUniverseRegistrar aeonUniverseRegistrar;
+  private final AeonPipelineRefresher aeonPipelineRefresher;
   private final RuntimeConfGetter confGetter;
+  private final YbaOtelCollectorSync ybaOtelCollectorSync;
 
   /**
    * What was last pushed to which collector, as the destination's {@code updateTime}. The collector
@@ -112,6 +118,12 @@ public class PACollectorSync {
 
   private final MetricService metricService;
 
+  /**
+   * OFF registrations still to delete since PA metrics were turned off. Set at boot so a removal
+   * cut short by a restart is finished.
+   */
+  private final AtomicBoolean advancedMetricsRemovalPending = new AtomicBoolean(true);
+
   @Inject
   public PACollectorSync(
       SettableRuntimeConfigFactory configFactory,
@@ -124,7 +136,9 @@ public class PACollectorSync {
       PerfAdvisorEndpointService endpointService,
       AeonIntegrationService aeonIntegrationService,
       AeonUniverseRegistrar aeonUniverseRegistrar,
-      RuntimeConfGetter confGetter) {
+      AeonPipelineRefresher aeonPipelineRefresher,
+      RuntimeConfGetter confGetter,
+      YbaOtelCollectorSync ybaOtelCollectorSync) {
     this.configFactory = configFactory;
     this.perfAdvisorService = perfAdvisorService;
     this.perfAdvisorClient = perfAdvisorClient;
@@ -135,7 +149,9 @@ public class PACollectorSync {
     this.endpointService = endpointService;
     this.aeonIntegrationService = aeonIntegrationService;
     this.aeonUniverseRegistrar = aeonUniverseRegistrar;
+    this.aeonPipelineRefresher = aeonPipelineRefresher;
     this.confGetter = confGetter;
+    this.ybaOtelCollectorSync = ybaOtelCollectorSync;
   }
 
   public void start() {
@@ -246,6 +262,11 @@ public class PACollectorSync {
     // runs while isSwitchOverInProgress=true, sees the newly-promoted instance as a leader
     // and takes the leader path.
     boolean isFollower = HighAvailabilityConfig.get().map(c -> !c.isLocalLeader()).orElse(false);
+    boolean advancedMetrics = confGetter.getGlobalConf(GlobalConfKeys.paAdvancedMetricsEnabled);
+    // Cleared up front, so a flag change during this pass isn't lost; set again if a universe was
+    // busy.
+    boolean removalDue =
+        !advancedMetrics && !isFollower && advancedMetricsRemovalPending.getAndSet(false);
     for (Customer customer : customers) {
       try {
         // Ahead of the embedded lifecycle below, which has paths that skip to the next customer.
@@ -364,13 +385,144 @@ public class PACollectorSync {
             lastPushed.put(embeddedCollector.getUuid(), push);
           }
         }
+        if (advancedMetrics && !isFollower) {
+          registerForAdvancedMetrics(customer);
+        } else if (removalDue && !removeOffRegistrations(customer)) {
+          advancedMetricsRemovalPending.set(true);
+        }
         metricService.setOkStatusMetric(
             buildMetricTemplate(PlatformMetrics.PA_EMBEDDED_COLLECTOR_INIT_STATUS, customer));
       } catch (Exception e) {
+        if (removalDue) {
+          advancedMetricsRemovalPending.set(true);
+        }
         log.error("Failed to sync PA collectors for customer {}", customer.getUuid(), e);
         metricService.setFailureStatusMetric(
             buildMetricTemplate(PlatformMetrics.PA_EMBEDDED_COLLECTOR_INIT_STATUS, customer));
       }
+    }
+    // After the customers' integrations are up to date, so a key minted this tick reaches the
+    // collector next to YBA in the same tick. Where an old key is revoked in this tick too, the
+    // exporter's retries cover the seconds until the new one is written.
+    try {
+      ybaOtelCollectorSync.sync(isFollower);
+    } catch (Exception e) {
+      log.error("Failed to update the collector that exports YBA's own series", e);
+    }
+  }
+
+  /**
+   * Registers every universe Perf Advisor doesn't know about with the embedded collector in {@link
+   * PaRegistrationMode#OFF}, so PA metrics work without collection. Not a task: nothing about the
+   * universe changes. A universe a task holds is registered on the first tick after it.
+   */
+  private void registerForAdvancedMetrics(Customer customer) {
+    PACollector collector = embeddedCollector(customer);
+    if (collector == null) {
+      return;
+    }
+    for (Universe snapshot : Universe.getAllWithoutResources(customer)) {
+      if (!needsAdvancedMetrics(snapshot)) {
+        continue;
+      }
+      UUID universeUuid = snapshot.getUniverseUUID();
+      // Held across the re-check, the PUT and the save. A task freezes the universe under this
+      // lock, so it either shows up here as busy or registers after this PUT and wins.
+      Universe.UNIVERSE_KEY_LOCK.acquireLock(universeUuid);
+      try {
+        Universe universe = Universe.maybeGet(universeUuid).orElse(null);
+        if (universe == null || !needsAdvancedMetrics(universe)) {
+          continue;
+        }
+        perfAdvisorService.putUniverse(collector, universe, PaRegistrationMode.OFF, null);
+        // No version bump, so an edit the user has open isn't rejected as stale.
+        Universe.saveDetails(
+            universeUuid,
+            u -> u.getUniverseDetails().setPaCollectorUuid(collector.getUuid()),
+            false);
+        log.info("Registered universe {} with PA Collector for PA metrics", universeUuid);
+      } catch (Exception e) {
+        log.warn(
+            "Failed to register universe {} with PA Collector for PA metrics", universeUuid, e);
+      } finally {
+        Universe.UNIVERSE_KEY_LOCK.releaseLock(universeUuid);
+      }
+    }
+  }
+
+  /** PA can't fetch a paused universe's details; a busy one is picked up once its task ends. */
+  private static boolean needsAdvancedMetrics(Universe universe) {
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+    return details.getPaCollectorUuid() == null
+        && !details.universePaused
+        && !details.updateInProgress;
+  }
+
+  private PACollector embeddedCollector(Customer customer) {
+    List<PACollector> embedded =
+        perfAdvisorService.list(
+            PACollectorFilter.builder().customerUuid(customer.getUuid()).embedded(true).build());
+    return embedded.isEmpty() ? null : embedded.get(0);
+  }
+
+  /**
+   * Deletes every {@link PaRegistrationMode#OFF} registration from the embedded collectors, on the
+   * scheduler's thread, retrying each tick until no universe is left behind a task. Run when PA
+   * metrics are turned off, which is also what to do before rolling YBA back to a version that
+   * would read OFF universes as BASIC.
+   */
+  public void removeAdvancedMetricsNow() {
+    advancedMetricsRemovalPending.set(true);
+    syncNow();
+  }
+
+  /** Returns false if a universe was busy and has to wait for the next tick. */
+  private boolean removeOffRegistrations(Customer customer) {
+    PACollector collector = embeddedCollector(customer);
+    // Every OFF registration points its universe at the embedded collector.
+    if (collector == null
+        || Universe.getAllWithoutResources(customer).stream()
+            .noneMatch(
+                u -> collector.getUuid().equals(u.getUniverseDetails().getPaCollectorUuid()))) {
+      return true;
+    }
+    boolean done = true;
+    for (PerfAdvisorClient.UniverseMetadata metadata :
+        perfAdvisorService.listRegisteredUniverses(collector)) {
+      if (PaRegistrationMode.of(metadata) == PaRegistrationMode.OFF) {
+        done &= removeOffRegistration(collector, metadata.getId());
+      }
+    }
+    return done;
+  }
+
+  private boolean removeOffRegistration(PACollector collector, UUID universeUuid) {
+    // Same lock as registration: a user enabling collection meanwhile must not be undone.
+    Universe.UNIVERSE_KEY_LOCK.acquireLock(universeUuid);
+    try {
+      Universe universe = Universe.maybeGet(universeUuid).orElse(null);
+      if (universe != null) {
+        if (universe.getUniverseDetails().updateInProgress) {
+          return false;
+        }
+        PerfAdvisorClient.UniverseMetadata current =
+            perfAdvisorService.getUniverseMetadata(collector, universe);
+        if (current == null || PaRegistrationMode.of(current) != PaRegistrationMode.OFF) {
+          return true;
+        }
+      }
+      perfAdvisorService.deleteUniverse(collector, universeUuid);
+      if (universe != null) {
+        Universe.saveDetails(
+            universeUuid, u -> u.getUniverseDetails().setPaCollectorUuid(null), false);
+      }
+      log.info("Removed universe {} from PA Collector: PA metrics are off", universeUuid);
+      return true;
+    } catch (Exception e) {
+      log.warn("Failed to remove universe {} from PA Collector", universeUuid, e);
+      return false;
+    } finally {
+      Universe.UNIVERSE_KEY_LOCK.releaseLock(universeUuid);
     }
   }
 
@@ -389,9 +541,8 @@ public class PACollectorSync {
       // anywhere but its leader. The standby gets them through PA's own HA replication instead.
       return;
     }
-    if (!confGetter.getConfForScope(customer, CustomerConfKeys.enablePaOnlineMode)) {
-      return;
-    }
+    // enablePaOnlineMode is not checked: it gates setting up connected mode, and cannot be turned
+    // off while an Aeon integration or Perf Advisor Endpoint exists (EnablePaOnlineModeValidator).
 
     List<PACollector> collectors =
         perfAdvisorService.list(
@@ -492,7 +643,9 @@ public class PACollectorSync {
         }
       }
 
-      if (reconciledCollectors.contains(collector.getUuid())) {
+      // Only this customer's endpoints and integrations are ever removed, so with none there is
+      // nothing to look for, and a customer that never set up connected mode sends no requests.
+      if (byUuid.isEmpty() || reconciledCollectors.contains(collector.getUuid())) {
         continue;
       }
       try {
@@ -526,9 +679,13 @@ public class PACollectorSync {
           lastSynced.keySet().removeIf(key -> key.destinationUuid().equals(uuid));
           continue;
         }
+        // The universes' own collectors get the current key and interval through a task, which
+        // later ticks see finished.
+        aeonPipelineRefresher.refresh(integration);
         // No failed push this tick means every collector using the integration has its current
-        // key, so the older ones can go.
-        if (!destinationErrors.containsKey(uuid)) {
+        // key. Once the universes' own collectors have it too, the older ones can go.
+        if (!destinationErrors.containsKey(uuid)
+            && aeonPipelineRefresher.universesBehindOnKey(integration).isEmpty()) {
           aeonIntegrationService.revokeRetiredKeys(integration);
         }
       } catch (Exception e) {

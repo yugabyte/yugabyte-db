@@ -1,4 +1,4 @@
-import { Box, Typography } from '@material-ui/core';
+import { Box, FormHelperText } from '@material-ui/core';
 import { useEffect, useRef } from 'react';
 import { FormProvider, useForm, useWatch } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
@@ -189,10 +189,11 @@ export const AddEditAeonIntegrationModal = ({
                 fullWidth
                 rules={isEdit ? undefined : required}
               />
-              {/* YBPasswordField shows helper text only for an error. */}
-              <Typography variant="caption" color="textSecondary">
+              {/* YBPasswordField shows helper text only for an error, so the hint is rendered here,
+                  styled like the other fields' helper text. */}
+              <FormHelperText>
                 {isEdit ? t(`${I18N}.serviceKeyKeepHelp`) : t(`${I18N}.serviceKeyHelp`)}
-              </Typography>
+              </FormHelperText>
             </Box>
           </Box>
 

@@ -25,6 +25,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.XClusterConfig;
 import com.yugabyte.yw.models.helpers.CommonUtils;
 import java.util.List;
+import java.util.UUID;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 import play.mvc.Http.Request;
@@ -68,6 +69,26 @@ public class UniverseDefinitionTaskParamsMapperTest extends FakeDBApplication {
     assertNull(mapped.getTargetXClusterConfigs());
     verify(xClusterInfo, never()).getSourceXClusterConfigs();
     verify(xClusterInfo, never()).getTargetXClusterConfigs();
+  }
+
+  /** YBM reads both from the universe YBA pushes, which is the v2 universe. */
+  @Test
+  public void testV2UniverseInfoCarriesTheAeonIntegrationAndScrapeInterval() {
+    Customer customer = ModelFactory.testCustomer();
+    Universe universe = ModelFactory.createUniverse("online-universe", customer.getId());
+    UUID integrationUuid = UUID.randomUUID();
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+    details.setAeonIntegrationUuid(integrationUuid);
+    details.setPaMetricsScrapeIntervalSec(15);
+    universe.setUniverseDetails(details);
+    universe.save();
+
+    UniverseInfo info =
+        UniverseDefinitionTaskParamsMapper.INSTANCE.toV2UniverseInfo(
+            Universe.getOrBadRequest(universe.getUniverseUUID()).getUniverseDetails());
+
+    assertEquals(integrationUuid, info.getAeonIntegrationUuid());
+    assertEquals(Integer.valueOf(15), info.getPaMetricsScrapeIntervalSec());
   }
 
   @Test

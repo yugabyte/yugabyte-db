@@ -239,6 +239,10 @@ run_test() {
     local json_file="target/test-reports/${dir}/tmp_results.json"
     local xml_file="target/test-reports/${dir}/node_agent_test_results.xml"
     go test -json -short --tags testonly ./"$dir"/... > "$json_file"
+    if [ "$dir" = "util" ]; then
+        # The FIPS tests skip unless Go runs in FIPS mode.
+        GODEBUG=fips140=on go test -json -short --tags testonly ./util/... -run Fips >> "$json_file"
+    fi
     if [ -s "$json_file" ]; then
         go-junit-report -parser gojson -set-exit-code -iocopy -out "$xml_file" < "$json_file"
     fi

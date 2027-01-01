@@ -31,12 +31,78 @@ class GcpReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
     def _mount_root_volume(self, args, volume):
         self.cloud.mount_disk(args, {
             "boot": True,
+            "autoDelete": True,
             "source": volume
         })
 
     def _host_info_with_current_root_volume(self, args, host_info):
         args.private_ip = host_info["private_ip"]
+        # Detaching takes the device name, and attaching back takes the disk URL. When a swap is
+        # repeated, the root is the replacement, so the recorded one is kept.
+        root = host_info.get("root_volume")
+        recorded = getattr(args, "original_root_volume", None)
+        if not recorded or (root and not _is_same_disk(root, args.replacement_disk)):
+            args.original_root_volume = root
         return (vars(args), host_info.get("root_volume_device_name"))
+
+    def _original_root_volume(self, args, current_root_volume):
+        return args.original_root_volume
+
+    def _get_instance(self, args):
+        instance = self.cloud.get_admin().get_instances(
+            args.zone, args.search_pattern, node_uuid=getattr(args, "node_uuid", None))
+        if not instance:
+            raise YBOpsRuntimeError("Instance {} not found".format(args.search_pattern))
+        return instance
+
+    def _is_swap_done(self, args, host_info, current_root_volume):
+        # GCP doesn't document whether an instance lists a disk that is still being attached, so
+        # this looks again once the earlier run's attach has ended.
+        volume = args.replacement_disk
+        return (self._check(self._is_disk_mounted, host_info, volume, args)
+                and self._wait_while(self._is_disk_mounting, host_info, volume, args)
+                and self._check(self._is_disk_mounted, host_info, volume, args))
+
+    def _is_operation_running(self, args, operation_type):
+        return self.cloud.get_admin().waiter.get_in_progress_operation(
+            args.zone, args.search_pattern, operation_type) is not None
+
+    # get_disk finds a disk only by device name and only while it is attached, so these read the
+    # instance's boot disk instead. While a detach or attach runs, that can show either state, so
+    # only the operation on the instance tells that it is still running.
+    def _is_disk_mounted(self, host_info, volume_id, args):
+        # A disk being detached still shows on the instance, but is about to leave it.
+        return (_is_same_disk(self._get_instance(args).get("root_volume"), volume_id)
+                and not self._is_disk_unmounting(host_info, volume_id, args))
+
+    def _is_disk_mounting(self, host_info, volume_id, args):
+        return self._is_operation_running(args, "attachDisk")
+
+    def _is_disk_unmounted(self, host_info, volume_id, args):
+        return self._get_instance(args).get("root_volume_device_name") != volume_id
+
+    def _is_disk_unmounting(self, host_info, volume_id, args):
+        return self._is_operation_running(args, "detachDisk")
+
+    def _is_root_attached(self, host_info, current_root_volume, args):
+        return not self._is_disk_unmounted(host_info, current_root_volume, args)
+
+    def _detach_failed_replacement(self, args, host_info):
+        # GCP takes one boot disk, so the original root can't go back while the replacement is
+        # there, or still being attached.
+        self._wait_while(self._is_disk_mounting, host_info, args.replacement_disk, args)
+        instance = self._check(self._get_instance, args)
+        if instance and _is_same_disk(instance.get("root_volume"), args.replacement_disk):
+            logging.warning("Detaching {} from {}: the failed attach left it there".format(
+                args.replacement_disk, args.search_pattern))
+            self.cloud.unmount_disk(host_info, instance["root_volume_device_name"])
+
+
+def _is_same_disk(url, other_url):
+    """Disk URLs come both full and as a path from "projects/"."""
+    if not url or "projects/" not in url or "projects/" not in other_url:
+        return bool(url) and url == other_url
+    return url[url.index("projects/"):] == other_url[other_url.index("projects/"):]
 
 
 class GcpCreateInstancesMethod(CreateInstancesMethod):

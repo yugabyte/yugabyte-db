@@ -142,11 +142,8 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
             .connect();
         Statement statementForReading = connectionForReading.createStatement()) {
 
-      int numSelectSuccess1 = 0;
-      int numSelectSuccess2 = 0;
-      final int NUM_ATTEMPTS = 100;
-      for (int i = 1; i <= NUM_ATTEMPTS; ++i) {
-        LOG.info("Starting iteration " + i);
+      for (boolean useCount : new boolean[] {false, true}) {
+        LOG.info("Starting iteration with useCount=" + useCount);
         ResultSet rs = statementForReading.executeQuery("SELECT name, job FROM staff");
         while (rs.next()) {
           LOG.info(
@@ -158,14 +155,10 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
         LOG.info("(txn 2) Adding Bert");
         statement2.execute("insert into staff(name, job) values('Bert', 'Admin');");
 
-        final boolean useCount = i % 2 == 0;
-        // Each read conflicts with the other txn's insert, so at most one may succeed (#1572).
-        final int success1 = checkAssertion("connection 1", statement1, useCount);
-        final int success2 = checkAssertion("connection 2", statement2, useCount);
-        assertTrue("Both SERIALIZABLE reads succeeded in iteration " + i,
-                   success1 + success2 <= 1);
-        numSelectSuccess1 += success1;
-        numSelectSuccess2 += success2;
+        // Each read conflicts with the other txn's insert (#1572). All transactions have the same
+        // priority, so the first read fails its own txn, which lets the second one through.
+        assertEquals(0, checkAssertion("connection 1", statement1, useCount));
+        assertEquals(1, checkAssertion("connection 2", statement2, useCount));
 
         connection1.commit();
         connection2.commit();
@@ -173,13 +166,6 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
         LOG.info("Cleanup");
         statementForCleanup.execute("delete from staff where name in ('Alice', 'Bert')");
       }
-
-      LOG.info("Stats: numSelectSuccess1=" + numSelectSuccess1 +
-               ", numSelectSuccess2=" + numSelectSuccess2);
-      // Catches a connection that always loses. The win split (Fail-on-Conflict fairness) is not
-      // checked.
-      assertGreaterThan("Connection 1 never won", numSelectSuccess1, 0);
-      assertGreaterThan("Connection 2 never won", numSelectSuccess2, 0);
     }
   }
 

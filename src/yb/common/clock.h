@@ -18,16 +18,14 @@
 
 namespace yb {
 
-typedef std::pair<HybridTime, HybridTime> HybridTimeRange;
-
 class ClockBase : public RefCountedThreadSafe<ClockBase> {
  public:
   // Obtains a new transaction timestamp corresponding to the current instant.
-  HybridTime Now() { return NowRange().first; }
+  HybridTime Now() { return NowRange().min; }
 
   // Obtains the hybrid_time corresponding to the current time,
   // that is maximally possible in cluster.
-  HybridTime MaxGlobalNow() { return NowRange().second; }
+  HybridTime MaxGlobalNow() { return NowRange().max; }
 
   virtual HybridTimeRange NowRange() = 0;
 

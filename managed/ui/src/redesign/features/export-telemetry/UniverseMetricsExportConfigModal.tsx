@@ -117,6 +117,11 @@ export const UniverseMetricsExportConfigModal = ({
           universe_metrics_exporter_config: formValues.shouldExportMetrics
             ? [{ exporter_uuid: formValues.telemetryConfigUuid ?? '' }]
             : [],
+          // Not on the form; keep the value set through the API or Terraform.
+          show_help: universeQuery.data
+            ? getPrimaryCluster(universeQuery.data.universeDetails.clusters)?.userIntent
+                .metricsExportConfig?.showHelp
+            : undefined,
           ...(formValues.shouldExportMetrics && isKubernetesUniverse
             ? { scrape_config_targets: K8S_SUPPORTED_SCRAPE_CONFIG_TARGETS }
             : {})

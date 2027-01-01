@@ -42,7 +42,8 @@ public class RuntimeConfigChangeNotifier {
       CpuUsageIntervalListener cpuUsageIntervalListener,
       MetricsScrapeIntervalStandbyListener metricsScrapeIntervalStandbyListener,
       NodeExporterEnabledListener nodeExporterEnabledListener,
-      PaActiveTableMetricsListener paActiveTableMetricsListener) {
+      PaActiveTableMetricsListener paActiveTableMetricsListener,
+      PaAdvancedMetricsListener paAdvancedMetricsListener) {
     List<String> refreshableClients = AppConfigHelper.getRefreshableClients();
     for (String wsClientKey : refreshableClients) {
       addListener(new WSClientKeyListener(wsClientKey));
@@ -57,6 +58,7 @@ public class RuntimeConfigChangeNotifier {
     addListener(metricsScrapeIntervalStandbyListener);
     addListener(nodeExporterEnabledListener);
     addListener(paActiveTableMetricsListener);
+    addListener(paAdvancedMetricsListener);
   }
 
   public void notifyListeners(UUID scopeUUID, String path) {

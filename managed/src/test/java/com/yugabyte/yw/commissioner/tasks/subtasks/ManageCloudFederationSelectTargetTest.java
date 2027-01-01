@@ -80,4 +80,53 @@ public class ManageCloudFederationSelectTargetTest {
     assertFails(
         "more than one federated target it can use (gcp, gcp)", CloudType.aws, false, GCS, GCS);
   }
+
+  @Test
+  public void testOciNodeWithoutIdentityDomainFails() {
+    String domain = "https://idcs-abc123.identity.oraclecloud.com";
+    String message =
+        assertThrows(
+                IllegalStateException.class,
+                () ->
+                    ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
+                        "node-1", "my-provider", CloudType.oci, GCS, null))
+            .getMessage();
+    assertTrue(message, message.contains("Cloud federation failed on node node-1"));
+    assertTrue(message, message.contains("provider my-provider"));
+    assertTrue(message, message.contains("no OCI identity domain URL"));
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
+                "node-1", "my-provider", CloudType.oci, GCS, " "));
+    // The URL is needed by an OCI node whatever its target is.
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
+                "node-1", "my-provider", CloudType.oci, S3, null));
+    // Allowed: the URL is set, or the node is not on OCI.
+    ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
+        "node-1", "my-provider", CloudType.oci, GCS, domain);
+    ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
+        "node-1", "my-provider", CloudType.oci, S3, domain);
+    ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
+        "node-1", "my-provider", CloudType.aws, GCS, null);
+  }
+
+  @Test
+  public void testAwsNodeUnderGcpTargetForOciNodesFails() {
+    String message =
+        assertThrows(
+                IllegalStateException.class,
+                () ->
+                    ManageCloudFederation.failIfAwsNodeHasGcpTargetForOciNodes(
+                        "node-1", CloudType.aws, GCS, true))
+            .getMessage();
+    assertTrue(message, message.contains("gcp target is for OCI nodes"));
+    // Allowed: an ordinary gcp target, another source, or another target cloud.
+    ManageCloudFederation.failIfAwsNodeHasGcpTargetForOciNodes("node-1", CloudType.aws, GCS, false);
+    ManageCloudFederation.failIfAwsNodeHasGcpTargetForOciNodes("node-1", CloudType.oci, GCS, true);
+    ManageCloudFederation.failIfAwsNodeHasGcpTargetForOciNodes("node-1", CloudType.aws, S3, true);
+  }
 }

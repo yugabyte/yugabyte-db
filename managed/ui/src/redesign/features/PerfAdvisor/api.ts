@@ -23,7 +23,9 @@ export interface PaOnlineDestination {
 export enum PaRegistrationMode {
   BASIC = 'BASIC',
   ADVANCED = 'ADVANCED',
-  ONLINE = 'ONLINE'
+  ONLINE = 'ONLINE',
+  // Registered automatically for PA metrics; reported with success=false.
+  OFF = 'OFF'
 }
 
 export const AXIOS_INSTANCE = axios.create({ baseURL: ROOT_URL, withCredentials: true });

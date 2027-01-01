@@ -29,10 +29,12 @@ describe('metricsForTab', () => {
     expect(metrics).not.toContain('cpu_usage');
     expect(metrics).not.toContain('memory_usage');
     expect(metrics).not.toContain('system_load_over_time');
+    expect(metrics).not.toContain('memory_page_reclaim');
     expect(metrics).toContain('disk_iops');
     expect(metrics).toContain('node_clock_skew');
     expect(metrics[metrics.length - 1]).toBe('k8s_node_exporter_memory_usage');
-    expect(metrics).toHaveLength(MetricTypesWithOperations[MetricTypes.SERVER].metrics.length);
+    // Two VM-only panels are dropped and the sidecar memory panel is added.
+    expect(metrics).toHaveLength(MetricTypesWithOperations[MetricTypes.SERVER].metrics.length - 1);
   });
 
   it('keeps the sidecar memory panel off VMs and off other tabs', () => {

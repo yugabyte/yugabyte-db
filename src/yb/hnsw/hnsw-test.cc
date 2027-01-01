@@ -92,8 +92,12 @@ class YbHnswTest : public VectorIndexTestBase {
         vector_index::FloatDistance(distance_kind_, dimensions_));
   }
 
-  static std::string PayloadForVector(const vector_index::VectorId& vector_id) {
-    return "value_" + vector_id.ToString();
+  std::string PayloadForVector(const vector_index::VectorId& vector_id) const {
+    auto result = "value_" + vector_id.ToString();
+    if (*vector_id.data() < large_payload_ids_) {
+      result.resize(FLAGS_yb_hnsw_max_block_size + 1, 'x');
+    }
+    return result;
   }
 
   void InsertRandomVector(Vector& holder) {
@@ -178,6 +182,8 @@ class YbHnswTest : public VectorIndexTestBase {
   std::optional<vector_index::HnswlibFloatDistanceSpace> space_;
   std::optional<IndexImpl> index_;
   vector_index::VectorPayloadMap payloads_;
+  // Vectors whose ids start with a byte below this have payloads larger than a block.
+  size_t large_payload_ids_ = 0;
   std::optional<YbHnsw> yb_hnsw_;
   YbHnswSearchContext context_;
 };
@@ -216,6 +222,16 @@ TEST_F(YbHnswTest, Simple) {
 }
 
 TEST_F(YbHnswTest, Persistence) {
+  TestSimple(/* load= */ true);
+}
+
+TEST_F(YbHnswTest, PayloadLargerThanBlock) {
+  large_payload_ids_ = 0x100;
+  TestSimple(/* load= */ true);
+}
+
+TEST_F(YbHnswTest, SomePayloadsLargerThanBlock) {
+  large_payload_ids_ = 0x80;
   TestSimple(/* load= */ true);
 }
 

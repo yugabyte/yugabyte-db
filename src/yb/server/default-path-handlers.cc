@@ -493,8 +493,11 @@ static void WriteMetricsForPrometheus(const MetricRegistry* const metrics,
   metrics->get_all_prototypes(prototypes);
 
   PrometheusWriter writer(output, opts);
-  WARN_NOT_OK(metrics->WriteForPrometheus(&writer, opts),
-      "Couldn't write text metrics for Prometheus");
+  auto status = metrics->WriteForPrometheus(&writer, opts);
+  if (RespondIfMetricFilterFailed(writer, resp)) {
+    return;
+  }
+  WARN_NOT_OK(status, "Couldn't write text metrics for Prometheus");
 }
 
 static void HandleGetVersionInfo(
@@ -748,6 +751,17 @@ void ParseRequestOptions(
     *json_mode =
         ParseLeadingBoolValue(arg.c_str(), false) ? JsonWriter::COMPACT : JsonWriter::PRETTY;
   }
+}
+
+bool RespondIfMetricFilterFailed(const PrometheusWriter& writer, Webserver::WebResponse* resp) {
+  const auto& status = writer.filter_status();
+  if (status.ok()) {
+    return false;
+  }
+  resp->code = 400;
+  resp->output.str(status.ToString(/*include_file_and_line=*/ false) + '\n');
+  resp->output.seekp(0, std::ios_base::end);
+  return true;
 }
 
 // Registered to handle "/memz", and prints out memory allocation statistics.

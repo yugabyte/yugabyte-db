@@ -3,6 +3,7 @@
 package com.yugabyte.yw.models.helpers;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -198,7 +199,7 @@ public class CloudInfoInterfaceFederationTest extends FakeDBApplication {
   }
 
   @Test
-  public void testOciIdentityDomainUrlIsTrimmedAndOnlyOnOci() {
+  public void testOciIdentityDomainUrlIsTrimmedAndOnlyOnOciAndOnPrem() {
     String url = "https://idcs-abc123.identity.oraclecloud.com";
     Provider provider = ModelFactory.ociProvider(customer);
     OCICloudInfo info = CloudInfoInterface.get(provider);
@@ -208,8 +209,17 @@ public class CloudInfoInterfaceFederationTest extends FakeDBApplication {
     assertNull(CloudInfoInterface.getOciIdentityDomainUrl(provider));
     info.ociIdentityDomainUrl = null;
     assertNull(CloudInfoInterface.getOciIdentityDomainUrl(provider));
-    assertNull(CloudInfoInterface.getOciIdentityDomainUrl(ModelFactory.awsProvider(customer)));
+    Provider aws = ModelFactory.awsProvider(customer);
+    assertNull(CloudInfoInterface.getOciIdentityDomainUrl(aws));
     assertNull(CloudInfoInterface.getOciIdentityDomainUrl(ModelFactory.gcpProvider(customer)));
-    assertNull(CloudInfoInterface.getOciIdentityDomainUrl(ModelFactory.onpremProvider(customer)));
+    Provider onprem = ModelFactory.onpremProvider(customer);
+    assertNull(CloudInfoInterface.getOciIdentityDomainUrl(onprem));
+    assertFalse(CloudInfoInterface.isGcpTargetForOciNodes(onprem));
+    ((OnPremCloudInfo) CloudInfoInterface.get(onprem)).ociIdentityDomainUrl = " " + url + " ";
+    assertEquals(url, CloudInfoInterface.getOciIdentityDomainUrl(onprem));
+    // The URL is what declares an on-prem provider's gcp target to be for OCI nodes.
+    assertTrue(CloudInfoInterface.isGcpTargetForOciNodes(onprem));
+    assertTrue(CloudInfoInterface.isGcpTargetForOciNodes(provider));
+    assertFalse(CloudInfoInterface.isGcpTargetForOciNodes(aws));
   }
 }

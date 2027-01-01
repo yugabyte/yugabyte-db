@@ -4031,17 +4031,18 @@ SPLIT AT VALUES (
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT * FROM r5n WHERE r2 IN (0, 1, 2, 3) LIMIT 5;
-                                QUERY PLAN                                
---------------------------------------------------------------------------
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
  Limit (actual rows=5.00 loops=1)
    Output: n, r5, r3, r1, r2, r4
-   ->  Index Scan using r5n_pkey on public.r5n (actual rows=5.00 loops=1)
+   ->  Index Only Scan using r5n_r2_r3_r4_r5_r1_n_idx on public.r5n (actual rows=5.00 loops=1)
          Output: n, r5, r3, r1, r2, r4
          Index Cond: (r5n.r2 = ANY ('{0,1,2,3}'::bigint[]))
-         Storage Table Read Requests: 1
-         Storage Table Read Ops: 6
-         Storage Table Rows Scanned: 21
-(8 rows)
+         Heap Fetches: 0
+         Storage Index Read Requests: 1
+         Storage Index Read Ops: 6
+         Storage Index Rows Scanned: 25
+(9 rows)
 
 EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT * FROM r5n WHERE r2 IN (0, 1, 2, 3) LIMIT 5;
 (output identical to previous)
@@ -4054,18 +4055,19 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT * FROM r5n WHERE r2 IN (0, 1, 2, 3) ORDER BY r3, r4, n LIMIT 5;
-                                    QUERY PLAN                                     
------------------------------------------------------------------------------------
+                                               QUERY PLAN                                               
+--------------------------------------------------------------------------------------------------------
  Limit (actual rows=5.00 loops=1)
    Output: n, r5, r3, r1, r2, r4
    ->  Sort (actual rows=5.00 loops=1)
          Output: n, r5, r3, r1, r2, r4
          Sort Key: r5n.r3, r5n.r4, r5n.n
          Sort Method: top-N heapsort
-         ->  Index Scan using r5n_pkey on public.r5n (actual rows=2045.00 loops=1)
+         ->  Index Only Scan using r5n_r2_r3_r4_r5_r1_n_idx on public.r5n (actual rows=2045.00 loops=1)
                Output: n, r5, r3, r1, r2, r4
                Index Cond: (r5n.r2 = ANY ('{0,1,2,3}'::bigint[]))
-(9 rows)
+               Heap Fetches: 0
+(10 rows)
 
 EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT * FROM r5n WHERE r2 IN (0, 1, 2, 3) ORDER BY r3, r4, n LIMIT 5;
                                               QUERY PLAN                                              
@@ -4105,18 +4107,19 @@ EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+S
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT * FROM r5n WHERE r2 IN (0, 1, 2, 3) ORDER BY r3 DESC, r4 DESC, n LIMIT 5;
-                                    QUERY PLAN                                     
------------------------------------------------------------------------------------
+                                               QUERY PLAN                                               
+--------------------------------------------------------------------------------------------------------
  Limit (actual rows=5.00 loops=1)
    Output: n, r5, r3, r1, r2, r4
    ->  Sort (actual rows=5.00 loops=1)
          Output: n, r5, r3, r1, r2, r4
          Sort Key: r5n.r3 DESC, r5n.r4 DESC, r5n.n
          Sort Method: top-N heapsort
-         ->  Index Scan using r5n_pkey on public.r5n (actual rows=2045.00 loops=1)
+         ->  Index Only Scan using r5n_r2_r3_r4_r5_r1_n_idx on public.r5n (actual rows=2045.00 loops=1)
                Output: n, r5, r3, r1, r2, r4
                Index Cond: (r5n.r2 = ANY ('{0,1,2,3}'::bigint[]))
-(9 rows)
+               Heap Fetches: 0
+(10 rows)
 
 EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT * FROM r5n WHERE r2 IN (0, 1, 2, 3) ORDER BY r3 DESC, r4 DESC, n LIMIT 5;
                                                   QUERY PLAN                                                   
@@ -4156,18 +4159,19 @@ EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+S
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT n, 1, n FROM r5n WHERE r2 IN (0, 1, 2, 3) ORDER BY r3 DESC, r4 DESC, n LIMIT 5;
-                                    QUERY PLAN                                     
------------------------------------------------------------------------------------
+                                               QUERY PLAN                                               
+--------------------------------------------------------------------------------------------------------
  Limit (actual rows=5.00 loops=1)
    Output: n, 1, n, r3, r4
    ->  Sort (actual rows=5.00 loops=1)
          Output: n, 1, n, r3, r4
          Sort Key: r5n.r3 DESC, r5n.r4 DESC, r5n.n
          Sort Method: top-N heapsort
-         ->  Index Scan using r5n_pkey on public.r5n (actual rows=2045.00 loops=1)
+         ->  Index Only Scan using r5n_r2_r3_r4_r5_r1_n_idx on public.r5n (actual rows=2045.00 loops=1)
                Output: n, 1, n, r3, r4
                Index Cond: (r5n.r2 = ANY ('{0,1,2,3}'::bigint[]))
-(9 rows)
+               Heap Fetches: 0
+(10 rows)
 
 EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT n, 1, n FROM r5n WHERE r2 IN (0, 1, 2, 3) ORDER BY r3 DESC, r4 DESC, n LIMIT 5;
                                                   QUERY PLAN                                                   

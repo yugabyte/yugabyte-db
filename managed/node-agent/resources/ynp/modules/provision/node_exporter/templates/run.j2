@@ -65,10 +65,13 @@ chmod 750 "$install_dir"
 chmod 640 "$web_config"
 chmod -R 755 "$metrics_dir"
 
+# The vmstat fields are node_exporter's default plus page reclaim (pgsteal, pgscan), which shows
+# memory pressure on nodes without swap.
 exec_args=(
     "--web.listen-address=:$node_exporter_port"
     "--web.config.file=$web_config"
     "--collector.textfile.directory=$metrics_dir"
+    "--collector.vmstat.fields=^(oom_kill|pgpg|pswp|pg.*fault|pgsteal|pgscan).*"
 )
 
 # Create the temp file beside the unit, not in /tmp: mv keeps a file's SELinux label, and systemd is

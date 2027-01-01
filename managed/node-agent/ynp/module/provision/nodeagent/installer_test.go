@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -212,6 +213,30 @@ func TestInstallerOptionalFlags(t *testing.T) {
 			if gotSkip != tc.wantSkip {
 				t.Fatalf("node-agent args = %q, --skip_verify_cert present = %v, want %v",
 					args, gotSkip, tc.wantSkip)
+			}
+		})
+	}
+}
+
+func TestInstallerTlsCipherSuites(t *testing.T) {
+	ciphers := "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
+	tests := []struct {
+		name      string
+		extraArgs []string
+		want      string
+	}{
+		// Without the flag, install still passes it so a list saved earlier resets to the default.
+		{"not given", nil, "--tls_cipher_suites="},
+		{"given", []string{"--tls_cipher_suites", ciphers}, "--tls_cipher_suites=" + ciphers},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			args := runInstaller(t, t.TempDir(), false, tc.extraArgs...)
+			got := slices.DeleteFunc(slices.Clone(args), func(a string) bool {
+				return !strings.HasPrefix(a, "--tls_cipher_suites")
+			})
+			if !slices.Equal(got, []string{tc.want}) {
+				t.Fatalf("node-agent args = %q, want exactly one %q", args, tc.want)
 			}
 		})
 	}

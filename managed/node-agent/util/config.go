@@ -108,6 +108,14 @@ func (config *Config) String(key string) string {
 	return config.viperInstance.GetString(key)
 }
 
+// StringSlice returns the list value against a key in the config.
+// Returns an empty list if the key is absent in the config.
+func (config *Config) StringSlice(key string) []string {
+	config.rwLock.RLock()
+	defer config.rwLock.RUnlock()
+	return config.viperInstance.GetStringSlice(key)
+}
+
 // Returns the value against a key in the config.
 func (config *Config) Bool(key string) bool {
 	config.rwLock.RLock()

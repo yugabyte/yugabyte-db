@@ -34,7 +34,7 @@ rightNav:
 
 <!-- The steps from here to the end of "Connect to the cluster" are duplicated in quick-start-yugabytedb-managed/_index.md. Keep both in sync. -->
 
-The quickest way to get started with YugabyteDB Aeon is to create a free Serverless Postgres cluster. Serverless Postgres is free up to 2 vCPU and 16 GiB of memory, and no credit card is required.
+The quickest way to get started with YugabyteDB Aeon is to create a free **Serverless Postgres** cluster (one per organization) with 1 vCPU and 8 GiB of memory. No credit card required.
 
 1. [Sign up](https://cloud.yugabyte.com/signup?utm_medium=direct&utm_source=docs&utm_campaign=YBM_signup).
 1. [Log in](https://cloud.yugabyte.com/login).
@@ -45,7 +45,7 @@ The quickest way to get started with YugabyteDB Aeon is to create a free Serverl
     - Cluster name
     - Engine, region, and compute
     - Your IP address added as a trusted IP so that you will be able to connect to the cluster from your machine
-    - Database credentials.
+    - Database credentials
 
 1. Click **Download Credentials** to download the credentials file to your machine. You will use these to connect to your database.
 1. Click **Create Cluster**.
@@ -64,7 +64,7 @@ A new cluster has one read-write endpoint on the `main` branch. Clients can conn
 
 Connect to your cluster's endpoint using psql:
 
-1. Under the main branch **Compute Endpoints**, click **Connect**.
+1. On the **Branches** tab, under **Compute Endpoints** for the `main` branch, click **Connect**.
 
 1. If the dialog offers **Download CA Cert**, click it and save the certificate.
 

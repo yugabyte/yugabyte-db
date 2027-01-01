@@ -123,7 +123,7 @@ void emitConnectionMetrics(PrometheusWriter *pwriter) {
 
   uint64_t tot_connections = 0;
   uint64_t tot_active_connections = 0;
-  for (int i = 0; i < *num_backends; ++i, ++entry) {
+  for (auto i = 0; i < *num_backends; ++i, ++entry) {
     if (entry->proc_id > 0) {
       if (entry->backend_active != 0u) {
         tot_active_connections++;
@@ -592,7 +592,7 @@ static void PgPrometheusMetricsHandler(
   ParseRequestOptions(req, &opts);
   PrometheusWriter writer(output, opts);
 
-  for (int i = 0; i < ybpgm_num_entries; ++i) {
+  for (int i = 0; i < ybpgm_num_entries && writer.filter_status().ok(); ++i) {
     std::string metric_name = ybpgm_table[i].name;
     std::string table_name = ybpgm_table[i].table_name;
     if (!table_name.empty()) {
@@ -627,6 +627,9 @@ static void PgPrometheusMetricsHandler(
     }
     prometheus_attr.erase("table_name");
   }
+  if (RespondIfMetricFilterFailed(writer, resp)) {
+    return;
+  }
 
   if (ybc_iterate_db_catalog_cache_metrics_fn) {
     ybc_iterate_db_catalog_cache_metrics_fn(DbCatalogCacheMetricPrometheusVisitor, &writer);
@@ -637,6 +640,8 @@ static void PgPrometheusMetricsHandler(
 
   // Publish Ysql Connection Manager related metrics
   emitYsqlConnectionManagerMetrics(&writer);
+
+  RespondIfMetricFilterFailed(writer, resp);
 }
 
 extern "C" {

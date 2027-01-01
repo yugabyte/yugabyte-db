@@ -113,6 +113,10 @@ func (m *Manager) serviceOrder() []string {
 	if viper.GetBool("nodeExporter.enabled") {
 		order = append(order, "node-exporter")
 	}
+	// otel-collector runs the configuration yb-platform writes, so it comes after yb-platform.
+	if viper.GetBool("otelCollector.enabled") {
+		order = append(order, "otel-collector")
+	}
 	// byoc-api-proxy is only enabled in specific BYOC deployments
 	if viper.GetBool("byocApiProxy.enabled") {
 		order = append(order, "byoc-api-proxy")

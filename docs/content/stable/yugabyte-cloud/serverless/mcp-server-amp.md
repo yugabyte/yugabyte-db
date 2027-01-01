@@ -8,7 +8,7 @@ menu:
   stable_yugabyte-cloud:
     identifier: aeon-serverless-mcp
     parent: aeon-serverless
-    weight: 30
+    weight: 50
 type: docs
 tags:
   feature: tech-preview

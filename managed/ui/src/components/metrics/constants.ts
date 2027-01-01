@@ -58,6 +58,7 @@ export const MetricTypesWithOperations = {
     metrics: [
       'cpu_usage',
       'memory_usage',
+      'memory_page_reclaim',
       'disk_iops',
       'disk_usage_percent',
       'disk_used_size_total',
@@ -415,7 +416,11 @@ export const KUBERNETES_METRIC_KEYS: Readonly<Record<string, string>> = {
   disk_volume_usage_percent: 'k8s_volume_disk_volume_usage_percent'
 };
 
-export const METRICS_UNAVAILABLE_ON_KUBERNETES: readonly string[] = ['system_load_over_time'];
+// The sidecar doesn't run the vmstat collector, and a pod's /proc/vmstat counts the whole host.
+export const METRICS_UNAVAILABLE_ON_KUBERNETES: readonly string[] = [
+  'system_load_over_time',
+  'memory_page_reclaim'
+];
 
 export const NODE_EXPORTER_MEMORY_METRIC_KEY = 'k8s_node_exporter_memory_usage';
 

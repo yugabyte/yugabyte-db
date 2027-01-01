@@ -25,15 +25,21 @@ namespace yb::docdb {
 // knowing how many there are. Any other set is sized with Resize() before its bits are set, and
 // testing a storage past that size is a CHECK failure.
 //
-// TODO(vector_index): A vector index is addressed by its position in the tablet's vector index
-// list, which is not stable: TabletVectorIndexes inserts a new index ordered by column id,
-// possibly in front of existing ones, and RemoveTableFromList shifts the later indexes down.
-// A set is valid only against the list it was computed for. That holds today because the only sets
-// other than All() are computed during bootstrap and consumed right away against the same list.
-// Key the set by table id before a set can outlive a list change, e.g. when a large transaction
-// applies in deferred chunks (see the TODO in ApplyIntentsContext).
+// A vector index is addressed by its position in the tablet's vector index list, which is not
+// stable: TabletVectorIndexes inserts a new index ordered by column id, possibly in front of
+// existing ones, and RemoveTableFromList shifts the later indexes down. So a set other than All()
+// is valid only against the list it was computed for, and is consumed right away. A large
+// transaction applied in several batches carries docdb::ApplyResumeStates instead, which address
+// vector indexes by table id.
 class StorageSet {
  public:
+  // Bit 0 is the regular DB, bit 1 + i is vector index i.
+  static constexpr size_t kRegularDBBit = 0;
+
+  static constexpr size_t VectorIndexBit(size_t index) {
+    return 1 + index;
+  }
+
   StorageSet() = default;
 
   static StorageSet All() {
@@ -69,18 +75,20 @@ class StorageSet {
     bits_.set(VectorIndexBit(index));
   }
 
+  // The raw methods take kRegularDBBit or VectorIndexBit().
+  bool RawTest(size_t bit) const {
+    return bits_.test(bit);
+  }
+
+  void RawSet(size_t bit) {
+    bits_.set(bit);
+  }
+
   std::string ToString() const {
     return bits_.ToString();
   }
 
  private:
-  static constexpr size_t kRegularDBBit = 0;
-
-  static constexpr size_t VectorIndexBit(size_t index) {
-    return 1 + index;
-  }
-
-  // Bit 0 is the regular DB, bit 1 + i is vector index i.
   DynamicBitSet bits_;
 };
 

@@ -458,7 +458,7 @@ static const struct config_enum_entry password_encryption_options[] = {
 
 /*
  * YB: Conn Mgr mirrors these name to enum mappings in
- * src/odyssey/third_party/machinarium/sources/yb_pg_tls_link_support.h
+ * src/yb_conn_mgr/odyssey/third_party/machinarium/sources/yb_pg_tls_link_support.h
  * (yb_mm_tls_protocol_to_pg_enum).  Keep that copy in sync if this table
  * or enum ssl_protocol_versions in libpq.h changes.
  */
@@ -781,8 +781,8 @@ int			yb_log_min_backtraces = FATAL;
 bool		yb_enable_memory_tracking = true;
 bool		yb_conn_mgr_modifying_defaults = false;
 bool		yb_test_skip_binding_scan_keys;
-double		yb_transaction_priority_lower_bound = 0.0;
-double		yb_transaction_priority_upper_bound = 1.0;
+static double yb_transaction_priority_lower_bound = 0.0;
+static double yb_transaction_priority_upper_bound = 1.0;
 static double yb_transaction_priority = 0.0;
 static int	yb_tcmalloc_sample_period = 1024 * 1024;	/* 1MB */
 static int	yb_otel_log_throttle_interval_secs = 10;

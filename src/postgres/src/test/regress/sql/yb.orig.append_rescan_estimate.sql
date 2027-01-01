@@ -92,6 +92,18 @@ insert into ar.r_subv select * from ar.r_range;
 analyze ar.r_range, ar.r_hash, ar.r_list, ar.r_hash2, ar.r_range2, ar.r_sub,
         ar.r_subv;
 
+-- Only the second partition has an index on k, so the scan of the first
+-- partition applies the join clause as a filter (#41130).  Query 16 joins two
+-- rows of ar.s, because with all of them the planner makes the Append the outer
+-- side of the nested loop.
+create table ar.r_local (k int, c int, v int) partition by range (k);
+create table ar.r_local_1 partition of ar.r_local for values from (1) to (2001);
+create table ar.r_local_2 partition of ar.r_local for values from (2001) to (4001);
+create index on ar.r_local_1 (c asc);
+create index on ar.r_local_2 (k asc);
+insert into ar.r_local select k, k % 50, k from generate_series(1, 4000) k;
+analyze ar.r_local;
+
 -- Partitions of unequal sizes: 3000 rows with one value of g in the first and
 -- 1000 rows with ten values of g in the second.  Three of the four outer rows
 -- have the first partition's value, as three quarters of the inner rows do.
@@ -193,6 +205,8 @@ insert into ar.queries values
      'select * from ar.s s join ar.r_range2 r on r.a = s.a and r.k = s.id'),
     (15, 'range, another condition on the key', '',
      'select * from ar.s s join ar.r_range r on r.k = s.id where r.k > 0'),
+    (16, 'range, key indexed in one partition', '',
+     'select * from ar.s s join ar.r_local r on r.k = s.id where r.c = 0 and s.id % 2000 = 0'),
     (21, 'list, 500 rows for each key', '',
      'select * from ar.s s join ar.r_list r on r.g = s.g'),
     (22, 'list, partitions of unequal sizes', '',

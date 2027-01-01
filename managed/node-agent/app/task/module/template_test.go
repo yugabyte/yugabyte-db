@@ -518,7 +518,15 @@ func TestConvertBoolString(t *testing.T) {
 }
 
 // A link at the destination is replaced, not written through; a missing variable fails.
+// skipWithoutGNUMv skips tests of InstallFile, whose script needs GNU mv -T (not BSD mv on macOS).
+func skipWithoutGNUMv(t *testing.T) {
+	if exec.Command("mv", "-T", "--version").Run() != nil {
+		t.Skip("InstallFile requires GNU mv with -T")
+	}
+}
+
 func TestInstallFile(t *testing.T) {
+	skipWithoutGNUMv(t)
 	dir := t.TempDir()
 	tpl, dest, target := filepath.Join(dir, "t.j2"), filepath.Join(dir, "unit"), dir+"/target"
 	err := os.WriteFile(tpl, []byte("ExecStart={{ cmd }}\n"), 0644)
@@ -547,6 +555,7 @@ func TestInstallFile(t *testing.T) {
 
 // As root does for the DB user: the content comes on a pipe the user can read but not reopen.
 func TestInstallFileAsAnotherUser(t *testing.T) {
+	skipWithoutGNUMv(t)
 	if os.Geteuid() != 0 {
 		t.Skip("Needs root to run a command as another user")
 	}

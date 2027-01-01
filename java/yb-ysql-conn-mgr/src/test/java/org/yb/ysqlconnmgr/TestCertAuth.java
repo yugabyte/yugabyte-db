@@ -15,6 +15,7 @@ package org.yb.ysqlconnmgr;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.yb.AssertionWrappers.assertEquals;
+import static org.yb.AssertionWrappers.assertNotNull;
 import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.fail;
 import static org.yb.ysqlconnmgr.PgWireProtocol.*;
@@ -34,6 +35,7 @@ import java.sql.Statement;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import org.hamcrest.CoreMatchers;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -165,6 +167,111 @@ public class TestCertAuth extends BaseYsqlConnMgr {
     } catch (SQLException e) {
       assertThat(e.getMessage(),
           CoreMatchers.containsString("connection requires a valid client certificate"));
+    }
+  }
+
+  @Test
+  public void testMaxClientCertSizeRuntimeAuthBackend() throws Exception {
+    runMaxClientCertSizeRuntime(true);
+  }
+
+  @Test
+  public void testMaxClientCertSizeRuntimeAuthPassthrough() throws Exception {
+    runMaxClientCertSizeRuntime(false);
+  }
+
+  /*
+   * ysql_conn_mgr_max_client_cert_size is runtime settable: a certificate above it is not
+   * forwarded, so Postgres sees a client without one, and the connection manager log names the
+   * flag. Raising it again makes the same certificate work.
+   */
+  private void runMaxClientCertSizeRuntime(boolean enableAuthBackend) throws Exception {
+    restartWithHba("hostssl all all all cert", enableAuthBackend);
+    ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
+
+    assertCertLoginWorks();
+
+    // ysql.crt is 816 bytes in DER.
+    setMaxClientCertSize(tailer, 100);
+    try (Connection ignored = sslClientCertBuilder().withUser("yugabyte").connect()) {
+      fail("Expected the login to fail when the certificate is above the limit");
+    } catch (SQLException e) {
+      assertThat(e.getMessage(),
+          CoreMatchers.containsString("connection requires a valid client certificate"));
+    }
+    assertNotNull("Expected the connection manager to log why the certificate was dropped",
+        tailer.waitForLogRegex(
+            "client certificate is 816 bytes, above the 100 byte limit set by "
+                + "ysql_conn_mgr_max_client_cert_size",
+            10, TimeUnit.SECONDS));
+
+    setMaxClientCertSize(tailer, 816);
+    assertCertLoginWorks();
+
+    setMaxClientCertSize(tailer, 815);
+    try (Connection ignored = sslClientCertBuilder().withUser("yugabyte").connect()) {
+      fail("Expected the login to fail when the certificate is one byte above the limit");
+    } catch (SQLException e) {
+      assertThat(e.getMessage(),
+          CoreMatchers.containsString("connection requires a valid client certificate"));
+    }
+
+    setMaxClientCertSize(tailer, 4096);
+    assertCertLoginWorks();
+  }
+
+  private void assertCertLoginWorks() throws Exception {
+    try (Connection conn = sslClientCertBuilder().withUser("yugabyte").connect();
+         Statement stmt = conn.createStatement()) {
+      ResultSet rs = stmt.executeQuery("SELECT current_user");
+      assertTrue(rs.next());
+      assertEquals("yugabyte", rs.getString(1));
+    }
+  }
+
+  private void setMaxClientCertSize(ConnMgrLogTailer tailer, int size) throws Exception {
+    tailer.skipToEnd();
+    setServerFlagOnAll("ysql_conn_mgr_max_client_cert_size", Integer.toString(size));
+    assertNotNull("Expected a config reload after changing the flag",
+        tailer.waitForLogRegex(
+            "routes created/deleted and scheduled for removal", 10, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void testStartupPacketWithCertOverLimitAuthBackend() throws Exception {
+    runStartupPacketWithCertOverLimit(true);
+  }
+
+  @Test
+  public void testStartupPacketWithCertOverLimitAuthPassthrough() throws Exception {
+    runStartupPacketWithCertOverLimit(false);
+  }
+
+  /*
+   * The certificate is within its limit and so is the client's own startup packet, but the base64
+   * certificate and the connection manager's parameters take the packet to Postgres over its
+   * 10000 byte limit. The client is told so instead of the connection being closed.
+   */
+  private void runStartupPacketWithCertOverLimit(boolean enableAuthBackend) throws Exception {
+    restartWithHba("hostssl all all all cert", enableAuthBackend);
+
+    try (Connection ignored = sslClientCertBuilder()
+             .withUser("yugabyte")
+             .withApplicationName(String.join("", Collections.nCopies(8800, "x")))
+             .connect()) {
+      fail("Expected the login to be rejected for its startup packet size");
+    } catch (SQLException e) {
+      assertThat(e.getMessage(), CoreMatchers.containsString("startup packet too large"));
+    }
+
+    // The same client with a smaller startup packet still logs in.
+    try (Connection conn = sslClientCertBuilder()
+             .withUser("yugabyte")
+             .withApplicationName(String.join("", Collections.nCopies(6000, "x")))
+             .connect();
+         Statement stmt = conn.createStatement()) {
+      ResultSet rs = stmt.executeQuery("SELECT 1");
+      assertTrue(rs.next());
     }
   }
 

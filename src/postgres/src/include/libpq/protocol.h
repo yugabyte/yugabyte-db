@@ -120,7 +120,7 @@
 #define YbConnMgr_Parse						'p'
 #define YbConnMgr_AuthPassthroughRequest	'A'
 #define YbConnMgr_SetSessionParameter		's'
-#define YbConnMgr_ResetAll					'G'
+#define YbConnMgr_GucState					'G'
 #define YbConnMgr_ResetGucDefaults			'g'
 #define YbConnMgr_ThrowError				'x'
 

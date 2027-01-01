@@ -98,6 +98,7 @@ func renderTemplate(templatePath string, data any) ([]byte, error) {
 		// in the template text.
 		"yamlPath":          GetYamlPathData,
 		"yamlPathSlice":     GetYamlPathSliceData,
+		"ybactlLogFile":     common.YbactlLogFile,
 		"installRoot":       common.GetSoftwareRoot,
 		"installVersionDir": common.GetInstallerSoftwareDir,
 		"baseInstall":       common.GetBaseInstall,

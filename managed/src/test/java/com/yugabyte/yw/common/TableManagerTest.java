@@ -351,6 +351,36 @@ public class TableManagerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testBulkImportWithoutRegionListUsesLowestRegionCode() {
+    setupUniverse(ModelFactory.awsProvider(testCustomer));
+    List<UUID> regionUUIDs =
+        testUniverse.getUniverseDetails().getPrimaryCluster().userIntent.regionList;
+    // Placement lists regions in reverse code order, so its first region isn't the expected one.
+    PlacementInfo placementInfo = new PlacementInfo();
+    for (int i = regionUUIDs.size() - 1; i >= 0; i--) {
+      UUID azUUID = AvailabilityZone.getAZsForRegion(regionUUIDs.get(i)).get(0).getUuid();
+      PlacementInfoUtil.addPlacementZone(azUUID, placementInfo);
+    }
+    testUniverse =
+        Universe.saveDetails(
+            testUniverse.getUniverseUUID(),
+            universe -> {
+              UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+              Cluster primary = details.getPrimaryCluster();
+              primary.userIntent.regionList = null;
+              primary.placementInfo = placementInfo;
+              universe.setUniverseDetails(details);
+            });
+    BulkImportParams bulkImportParams = getBulkImportParams();
+    List<String> expectedCommand = getExpectedBulkImportCommmand(bulkImportParams);
+    Map<String, String> expectedEnvVars = CloudInfoInterface.fetchEnvVars(testProvider);
+    expectedEnvVars.put("AWS_DEFAULT_REGION", "region-0");
+
+    tableManager.bulkImport(bulkImportParams);
+    verify(shellProcessHandler, times(1)).run(expectedCommand, expectedEnvVars);
+  }
+
+  @Test
   public void testBulkImportWithSpecificInstanceCount() {
     setupUniverse(ModelFactory.awsProvider(testCustomer));
     BulkImportParams bulkImportParams = getBulkImportParams();

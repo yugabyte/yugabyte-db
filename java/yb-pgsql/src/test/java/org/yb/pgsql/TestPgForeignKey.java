@@ -257,57 +257,10 @@ public class TestPgForeignKey extends BasePgSQLTest {
     }
   }
 
-  private void testRowLock(int pgIsolationLevel) throws Exception {
-    try (Connection extraConnection = getConnectionBuilder().connect();
-         Statement stmt = connection.createStatement();
-         Statement extraStmt = extraConnection.createStatement()) {
-      connection.setTransactionIsolation(pgIsolationLevel);
-      extraConnection.setTransactionIsolation(pgIsolationLevel);
-      stmt.execute("SET yb_transaction_priority_upper_bound = 0.4");
-      extraStmt.execute("SET yb_transaction_priority_lower_bound = 0.5");
-      stmt.execute("CREATE TABLE parent(k INT PRIMARY KEY)");
-      stmt.execute(
-        "CREATE TABLE child(k INT PRIMARY KEY, v INT REFERENCES parent(k) ON DELETE SET NULL)");
-      stmt.execute("INSERT INTO parent VALUES (1)");
-      extraStmt.execute("BEGIN");
-      extraStmt.execute("SELECT * FROM parent WHERE k = 1 FOR UPDATE");
-
-      runInvalidQuery(stmt, "INSERT INTO child VALUES(1, 1)", false,
-        "could not serialize access due to concurrent update",
-        "current transaction is expired or aborted");
-      extraStmt.execute("ROLLBACK");
-      assertNoRows(stmt, "SELECT * FROM child");
-
-      stmt.execute("BEGIN");
-      stmt.execute("INSERT INTO child VALUES(1, 1)");
-      extraStmt.execute("DELETE FROM parent WHERE k = 1");
-      runInvalidQuery(stmt,
-        "COMMIT",
-        "expired or aborted by a conflict");
-      assertNoRows(stmt, "SELECT * FROM child");
-    }
-  }
-
-  @Test
-  public void testRowLockSerializableIsolation() throws Exception {
-    testRowLock(Connection.TRANSACTION_SERIALIZABLE);
-    restartWithSkipPrefixLocks();
-    testRowLock(Connection.TRANSACTION_SERIALIZABLE);
-  }
-
-  @Test
-  public void testRowLockSnapshotIsolation() throws Exception {
-    testRowLock(Connection.TRANSACTION_REPEATABLE_READ);
-    restartWithSkipPrefixLocks();
-    testRowLock(Connection.TRANSACTION_REPEATABLE_READ);
-  }
-
   private void testInsertConcurrency(int pgIsolationLevel) throws Exception {
     try (Statement stmt = connection.createStatement();
          Connection extraConnection = getConnectionBuilder().connect();
          Statement extraStmt = extraConnection.createStatement()) {
-      stmt.execute("SET yb_transaction_priority_lower_bound = 0.5");
-      extraStmt.execute("SET yb_transaction_priority_upper_bound = 0.4");
 
       stmt.execute("CREATE TABLE parent(k int PRIMARY KEY) SPLIT INTO 1 TABLETS");
       stmt.execute("CREATE TABLE child(pk int PRIMARY KEY," +

@@ -121,7 +121,8 @@ public class GFlagsUpgradeTest extends UpgradeTaskTest {
       when(mockYBClient.getClientWithConfig(any())).thenReturn(mockClient);
       when(mockClient.setFlag(any(), anyString(), anyString(), anyBoolean())).thenReturn(true);
       setCheckNodesAreSafeToTakeDown(mockClient);
-      when(mockGFlagsAuditHandler.constructGFlagAuditPayload(any()))
+      when(mockGFlagsAuditHandler.constructGFlagAuditPayload(
+              any(GFlagsUpgradeParams.class), anyMap()))
           .thenReturn(new ObjectMapper().createObjectNode());
       // CheckNodeDataDirDiskSpace precheck runs df; return sufficient KB so it passes.
       // CheckNodeCommandExecution runs echo "command-execution-test"; return that output.

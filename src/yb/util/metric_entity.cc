@@ -376,6 +376,7 @@ Status MetricEntity::WriteForPrometheus(PrometheusWriter* writer,
   }
 
   for (const auto& metric : *non_pre_aggregated_metrics) {
+    RETURN_NOT_OK(writer->filter_status());
     WARN_NOT_OK(metric->WriteForPrometheus(
         writer, prometheus_attributes, opts, default_aggregation_levels_),
         Format("Failed to write $0 as Prometheus", metric->prototype()->name()));

@@ -135,6 +135,26 @@ COMMIT;
 EXPLAIN (COSTS OFF, FORMAT JSON)
 SELECT * FROM yb_locks_t WHERE k=5 FOR UPDATE;
 
+-- Test single-RPC select+lock under the cost model: the planner chooses it, and the
+-- scan has the same cost with yb_lock_pk_single_rpc on and off (#41130).
+SET yb_enable_cbo TO ON;
+EXPLAIN (COSTS OFF) SELECT * FROM yb_locks_t WHERE k=5 FOR UPDATE;
+CREATE FUNCTION yb_locks_scan_cost(single_rpc text, query text) RETURNS text
+LANGUAGE plpgsql AS $$
+DECLARE
+  plan jsonb;
+BEGIN
+  PERFORM set_config('yb_lock_pk_single_rpc', single_rpc, true);
+  EXECUTE 'EXPLAIN (FORMAT JSON) ' || query INTO plan;
+  RETURN jsonb_path_query_first(plan, 'strict $.**{0 to last} ? (@."Node Type" == "Index Scan")')
+         ->>'Total Cost';
+END
+$$;
+SELECT yb_locks_scan_cost('on', query) = yb_locks_scan_cost('off', query) AS same_cost
+FROM (VALUES ('SELECT * FROM yb_locks_t WHERE k=5 FOR UPDATE')) q(query);
+RESET yb_enable_cbo;
+DROP FUNCTION yb_locks_scan_cost;
+
 -- Test that prepared statements made in isolation level RR with a LockRows node do not
 -- crash when executed in isolation level SERIALIZABLE.
 SET yb_lock_pk_single_rpc TO OFF;

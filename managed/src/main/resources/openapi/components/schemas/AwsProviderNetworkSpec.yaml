@@ -1,0 +1,20 @@
+title: AwsProviderNetworkSpec
+description: |
+  AwsProviderNetworkSpec
+
+  The VPCs, security groups and subnets of an AWS provider. Part of ProviderNetworkSpec.
+type: object
+required:
+  - cloud
+  - regions
+properties:
+  cloud:
+    $ref: "./ProviderNetworkCloud.yaml"
+  regions:
+    description: 'Regions of the provider, each with its VPC and a subnet for each zone'
+    type: array
+    items:
+      $ref: "./AwsProviderNetworkRegion.yaml"
+    minItems: 1
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

@@ -228,6 +228,12 @@ class TabletVectorIndexes :
 
   HybridTime MinRunningHybridTime() const override;
 
+  // The table tombstone of an in-place truncate is kept while a vector index of the table could
+  // hold vectors of the truncated rows, which only the tombstone tells dead, see
+  // DocVectorIndexContext::IndexedTableTombstoneTime.
+  bool ShouldKeepTableTombstone(
+      Slice table_key_prefix, HybridTime hybrid_time) const override;
+
   void SetHasVectorDeletion() {
     has_vector_deletion_.store(true);
   }
@@ -238,6 +244,11 @@ class TabletVectorIndexes :
 
   // Largest split_generation recorded by InitFrontiers() across open indexes, 0 if none.
   uint64_t MaxPersistedSplitGeneration() const EXCLUDES(vector_indexes_mutex_);
+
+  // Converts a set of storages, positional in the current list, to resume states that apply each
+  // of them from the beginning of a transaction.
+  docdb::ApplyResumeStatesPtr ResumeStatesFromStorages(
+      const docdb::StorageSet& storages, const SubtxnSet& aborted) const;
 
  private:
   void ScheduleBackfill(

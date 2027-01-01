@@ -72,6 +72,8 @@ class WaitQueue;
 class YQLRowwiseIteratorIf;
 class YQLStorageIf;
 
+struct ApplyResumeStates;
+struct ApplyStateWithCommitInfo;
 struct ApplyTransactionState;
 struct DocDB;
 struct DocReadContext;
@@ -85,6 +87,7 @@ template <typename T>
 struct LockBatchEntry;
 struct ObjectLockOwner;
 struct ObjectLockPrefix;
+struct PendingApplyState;
 struct PgsqlReadOperationData;
 struct ReadOperationData;
 
@@ -123,11 +126,13 @@ using DocVectorIndexPtr = std::shared_ptr<DocVectorIndex>;
 using DocVectorIndexes = std::vector<DocVectorIndexPtr>;
 using DocVectorIndexesPtr = std::shared_ptr<DocVectorIndexes>;
 using DocVectorIndexInsertBatchPtr = std::unique_ptr<DocVectorIndexInsertBatch>;
+using ApplyResumeStatesPtr = std::shared_ptr<const ApplyResumeStates>;
 
 YB_STRONGLY_TYPED_BOOL(AvoidUselessNextInsteadOfSeek);
 YB_STRONGLY_TYPED_BOOL(AllowVariableBloomFilter);
 YB_STRONGLY_TYPED_BOOL(FastBackwardScan);
 YB_STRONGLY_TYPED_BOOL(IncludeIntents);
+YB_STRONGLY_TYPED_BOOL(Index);
 YB_STRONGLY_TYPED_BOOL(SkipFlush);
 YB_STRONGLY_TYPED_BOOL(SkipSeek);
 YB_STRONGLY_TYPED_BOOL(UpdateFilterKey);

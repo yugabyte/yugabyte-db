@@ -74,6 +74,14 @@ public interface OperatorStatusUpdater {
     // no-op implementation
   }
 
+  /**
+   * Called once the backup's YBA record is deleted, so its CR is updated now rather than at the
+   * Backup informer's next resync.
+   */
+  default void markBackupDeleted(com.yugabyte.yw.models.Backup backup) {
+    // no-op implementation
+  }
+
   default void updateDrConfigStatus(
       com.yugabyte.yw.models.DrConfig drConfig, String status, UUID taskUUID) {
     // no-op implementation

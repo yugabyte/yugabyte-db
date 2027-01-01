@@ -1,0 +1,22 @@
+title: GcpProviderNetworkRegion
+description: |
+  GcpProviderNetworkRegion
+
+  A GCP region of a provider. All zones of a GCP region use the same subnet. Part of
+  GcpProviderNetworkSpec.
+type: object
+required:
+  - code
+  - subnet
+properties:
+  code:
+    description: GCP region code
+    type: string
+    example: us-central1
+    minLength: 1
+  subnet:
+    description: 'Name of the subnet of the region, in the network'
+    type: string
+    minLength: 1
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

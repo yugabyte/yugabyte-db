@@ -2175,6 +2175,13 @@ YbCompleteAttrProcessingImpl(const YbAttrProcessorState *state)
 	{
 		Assert(state->pg_trigger_cache != NULL);
 		RelationBuildTriggers(relation, state->pg_trigger_cache);
+
+		/*
+		 * relhastriggers could be out of date.  If no triggers were found,
+		 * clear the local copy, as RelationCacheInitializePhase3 does.
+		 */
+		if (relation->trigdesc == NULL)
+			relation->rd_rel->relhastriggers = false;
 	}
 	else
 		relation->trigdesc = NULL;
@@ -9381,6 +9388,13 @@ YbComputeIndexExprOrPredicateAttrs(Bitmapset **indexattrs,
 	Node	   *indexNode = stringToNode(datum_str);
 
 	pull_varattnos_min_attr(indexNode, 1, indexattrs, attr_offset + 1);
+
+	/*
+	 * A whole-row reference reads every column, so an update of any column can
+	 * change the index entry (cf. HeapDetermineColumnsInfo).
+	 */
+	*indexattrs = yb_expand_whole_row_attrs(*indexattrs, attr_offset + 1,
+											indexDesc->rd_index->indrelid);
 
 	pfree((void *) datum_str);
 }

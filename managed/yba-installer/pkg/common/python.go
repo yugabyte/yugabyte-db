@@ -21,9 +21,16 @@ var pythonBinaryNames = []string{
 	"python3.12",
 	"python3.13",
 	"python3.14",
+	"python3.15",
 	"python3"}
 
 var pythonVersionRegex = regexp.MustCompile(`Python (\d+)\.(\d+)`)
+
+// isSupportedPython reports whether a python version is allowed. Allowed versions are defined by
+// LINUX_PLATFORMS in common.sh.
+func isSupportedPython(major, minor int) bool {
+	return major == 3 && minor >= 10 && minor <= 15
+}
 
 // ValidatePython checks that a python version YBA supports is runnable by the given user. YBA runs
 // the devops scripts as the service user, so that user's python is the one that matters: a python
@@ -54,13 +61,12 @@ func ValidatePython(user string) error {
 		}
 		majorVersion, _ := strconv.Atoi(match[1])
 		minorVersion, _ := strconv.Atoi(match[2])
-		// Allowed versions are defined by LINUX_PLATFORMS in common.sh
-		if majorVersion == 3 && minorVersion >= 10 && minorVersion <= 14 {
+		if isSupportedPython(majorVersion, minorVersion) {
 			log.Info(who + " meets Python installation requirements with version " + outputTrimmed)
 			return nil
 		}
 		log.Warn("Found " + outputTrimmed + " for " + who + " but is not an allowed Python version.")
 	}
 	return fmt.Errorf("%s does not meet Python requirements. Please install Python 3.10, 3.11, "+
-		"3.12, 3.13, or 3.14 and ensure %s can run it", who, who)
+		"3.12, 3.13, 3.14, or 3.15 and ensure %s can run it", who, who)
 }

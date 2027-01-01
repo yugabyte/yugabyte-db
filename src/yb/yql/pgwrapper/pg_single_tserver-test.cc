@@ -123,6 +123,7 @@ using namespace std::literals;
 namespace yb {
 
 extern int TEST_scan_trivial_expectation;
+extern const char* TEST_scan_trivial_column;
 
 namespace pgwrapper {
 
@@ -2234,6 +2235,7 @@ TEST_F(PgSingleTServerTest, Bounds) {
   const int kNumBounds = 1 + pow(kElementsInBoundType, 2);
   const int kNumRows = pow(kNumValues, kNumColumns);
   const int kNumCombinations = pow(kNumBounds, kNumColumns);
+  const std::array<std::string, kNumColumns> kColumnNames = {TEST_scan_trivial_column, "r1", "r2"};
 
   auto conn = ASSERT_RESULT(Connect());
   std::vector<Row> rows;
@@ -2241,11 +2243,11 @@ TEST_F(PgSingleTServerTest, Bounds) {
     std::string cmd = "CREATE TABLE t (";
     std::string suffix;
     for (int i = 0; i != kNumColumns; ++i) {
-      cmd += Format("r$0 INT, ", i);
+      cmd += Format("$0 INT, ", kColumnNames[i]);
       if (i) {
         suffix += ", ";
       }
-      suffix += Format("r$0 ASC", i);
+      suffix += Format("$0 ASC", kColumnNames[i]);
     }
     cmd += "PRIMARY KEY (" + suffix + "))";
     ASSERT_OK(conn.Execute(cmd));
@@ -2278,7 +2280,7 @@ TEST_F(PgSingleTServerTest, Bounds) {
       v /= kNumBounds;
       if (!bounds) {
         conditions.push_back([c](const Row& row) { return row[c] == 2; });
-        conditions_str.push_back(Format("r$0 = 2", c));
+        conditions_str.push_back(Format("$0 = 2", kColumnNames[c]));
         continue;
       }
       --bounds;
@@ -2289,11 +2291,11 @@ TEST_F(PgSingleTServerTest, Bounds) {
           break;
         case BoundType::kExclusive:
           conditions.push_back([c](const Row& row) { return row[c] > 1; });
-          conditions_str.push_back(Format("r$0 > 1", c));
+          conditions_str.push_back(Format("$0 > 1", kColumnNames[c]));
           break;
         case BoundType::kInclusive:
           conditions.push_back([c](const Row& row) { return row[c] >= 1; });
-          conditions_str.push_back(Format("r$0 >= 1", c));
+          conditions_str.push_back(Format("$0 >= 1", kColumnNames[c]));
           break;
       }
       switch (upper_bound) {
@@ -2301,11 +2303,11 @@ TEST_F(PgSingleTServerTest, Bounds) {
           break;
         case BoundType::kExclusive:
           conditions.push_back([c](const Row& row) { return row[c] < 4; });
-          conditions_str.push_back(Format("r$0 < 4", c));
+          conditions_str.push_back(Format("$0 < 4", kColumnNames[c]));
           break;
         case BoundType::kInclusive:
           conditions.push_back([c](const Row& row) { return row[c] <= 4; });
-          conditions_str.push_back(Format("r$0 <= 4", c));
+          conditions_str.push_back(Format("$0 <= 4", kColumnNames[c]));
           break;
       }
     }

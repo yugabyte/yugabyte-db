@@ -20,6 +20,7 @@ import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.KmsConfig;
 import com.yugabyte.yw.models.KmsHistory;
 import com.yugabyte.yw.models.KmsHistoryId;
+import com.yugabyte.yw.models.Metric;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -66,6 +67,76 @@ public class UniverseMetricProviderTest extends FakeDBApplication {
         KubernetesUtil.getCoreCountForUniverseForServer(
             params.getReadOnlyClusters().get(0).userIntent, overrides, readReplicaTserver),
         0);
+  }
+
+  @Test
+  public void testMemoryRequestsAndLimitsFollowTheOverrides() throws Exception {
+    Customer customer = ModelFactory.testCustomer();
+    Pair<ObjectNode, List<AvailabilityZone>> details =
+        ModelFactory.addClusterAndNodeDetailsK8s(
+            "2024.2.0.0-b2",
+            false /* createRR */,
+            customer,
+            Json.toJson(new DeviceInfo()).deepCopy());
+    UniverseDefinitionTaskParams params =
+        Json.fromJson(details.getFirst(), UniverseDefinitionTaskParams.class);
+    UserIntent intent = params.getPrimaryCluster().userIntent;
+    intent.universeOverrides =
+        "resource:\n  tserver:\n    requests:\n      memory: 6Gi\n    limits:\n      memory: 8Gi\n";
+    intent.masterK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+    intent.masterK8SNodeResourceSpec.memoryGib = 2.0;
+    Universe universe = ModelFactory.createUniverse("memory", customer.getId());
+    universe = Universe.saveDetails(universe.getUniverseUUID(), u -> u.setUniverseDetails(params));
+    Map<UUID, Map<String, Object>> overrides =
+        UniverseMetricProvider.getFinalOverridesForAllZones(universe, intent);
+
+    UUID azUuid = params.nodeDetailsSet.iterator().next().azUuid;
+    NodeDetails tserver = new NodeDetails();
+    tserver.isTserver = true;
+    tserver.azUuid = azUuid;
+    NodeDetails master = new NodeDetails();
+    master.isMaster = true;
+    master.isTserver = false;
+    master.azUuid = azUuid;
+    double gib = 1024 * 1024 * 1024;
+    assertEquals(
+        6 * gib,
+        KubernetesUtil.getMemoryBytesForUniverseForServer(intent, overrides, tserver, false),
+        0);
+    assertEquals(
+        8 * gib,
+        KubernetesUtil.getMemoryBytesForUniverseForServer(intent, overrides, tserver, true),
+        0);
+    // Without an override, the pod spec's memory is both the request and the limit.
+    assertEquals(
+        2 * gib,
+        KubernetesUtil.getMemoryBytesForUniverseForServer(intent, overrides, master, false),
+        0);
+    assertEquals(
+        2 * gib,
+        KubernetesUtil.getMemoryBytesForUniverseForServer(intent, overrides, master, true),
+        0);
+  }
+
+  @Test
+  public void testMountPointsAreTheOnesYbaGraphsFilterOn() {
+    Customer customer = ModelFactory.testCustomer();
+    Universe universe = ModelFactory.createUniverse("mounts", customer.getId());
+    UniverseMetricProvider provider = app.injector().instanceOf(UniverseMetricProvider.class);
+
+    List<Metric> metrics = provider.mountPointMetrics(customer, universe);
+
+    // The data disks, and the provider's monitored mount roots, "/" by default.
+    assertEquals(2, metrics.size());
+    Metric data = metrics.get(0);
+    assertEquals("ybp_universe_mount_point", data.getName());
+    assertEquals("/mnt/d[0-9]+", data.getLabelValue("mountpoint"));
+    assertEquals("data", data.getLabelValue("mount_type"));
+    assertEquals(universe.getUniverseUUID().toString(), data.getLabelValue("universe_uuid"));
+    assertEquals(1.0, data.getValue(), 0);
+    Metric other = metrics.get(1);
+    assertEquals("/", other.getLabelValue("mountpoint"));
+    assertEquals("other", other.getLabelValue("mount_type"));
   }
 
   @Test

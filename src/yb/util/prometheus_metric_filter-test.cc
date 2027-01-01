@@ -347,7 +347,7 @@ TEST_F(PrometheusMetricFilterTest, TestActiveTableIdsScope) {
   MetricPrometheusOptions opts;
   opts.version = kFilterVersionTwo;
   opts.active_table_ids = std::make_shared<std::unordered_set<std::string>>();
-  auto filter = CreatePrometheusMetricFilter(opts);
+  auto filter = ASSERT_RESULT(CreatePrometheusMetricFilter(opts));
 
   // The filter caches its decision per table ID, so every table gets its own ID.
   auto Attributes = [](
@@ -361,7 +361,8 @@ TEST_F(PrometheusMetricFilterTest, TestActiveTableIdsScope) {
   auto ShouldExport = [&filter](
       const MetricEntity::AttributeMap& attributes,
       const std::string& metric_entity_type = kTabletMetricEntityName) {
-    return filter->ShouldExportTableMetrics(kTableMetricName, attributes, metric_entity_type);
+    return CHECK_RESULT(
+        filter->ShouldExportTableMetrics(kTableMetricName, attributes, metric_entity_type));
   };
 
   const auto ysql_table = Attributes("PGSQL_TABLE_TYPE", "yugabyte", "user_table");
@@ -434,7 +435,7 @@ TEST_F(PrometheusMetricFilterTest, TestActiveTableIdsScope) {
 
   // v1 never applies the list.
   opts.version = kFilterVersionOne;
-  filter = CreatePrometheusMetricFilter(opts);
+  filter = ASSERT_RESULT(CreatePrometheusMetricFilter(opts));
   ASSERT_TRUE(ShouldExport(ysql_table));
 }
 
@@ -477,12 +478,12 @@ TEST_F(PrometheusMetricFilterTest, TestTableAlwaysAllowlist) {
   // v1 does not filter, so the always-export list has nothing to exempt.
   opts.version = kFilterVersionOne;
   opts.active_table_ids = std::make_shared<std::unordered_set<std::string>>();
-  auto filter = CreatePrometheusMetricFilter(opts);
-  ASSERT_TRUE(filter->ShouldExportTableMetrics(
+  auto filter = ASSERT_RESULT(CreatePrometheusMetricFilter(opts));
+  ASSERT_TRUE(ASSERT_RESULT(filter->ShouldExportTableMetrics(
       kTabletMetricName2,
       {{"table_id", "table_id_2"}, {"table_type", "PGSQL_TABLE_TYPE"},
        {"namespace_name", "yugabyte"}, {"table_name", "user_table"}},
-      kTabletMetricEntityName));
+      kTabletMetricEntityName)));
 }
 
 TEST_F(PrometheusMetricFilterTest, TestActiveTableIdsWithMaxMetricEntries) {
@@ -549,6 +550,64 @@ TEST_F(PrometheusMetricFilterTest, TestLimitMaxMetricEntries) {
     ASSERT_EQ(0, TabletMetricEntryCount(table_metrics));
     ASSERT_EQ(0, server_metrics.size());
     ASSERT_EQ(3, writer.TEST_GetNumberOfEntriesCutOff());
+  }
+}
+
+TEST_F(PrometheusMetricFilterTest, TestUnusableRegex) {
+  constexpr std::string_view kDoesNotCompile = "(";
+  constexpr std::string_view kDoesNotMatch = "(.*.*)*!";
+
+  const auto options = [](std::string_view param, std::string_view regex) {
+    MetricPrometheusOptions opts;
+    if (param == "priority_regex") {
+      opts.priority_regex_string = regex;
+      return opts;
+    }
+    opts.version = kFilterVersionTwo;
+    if (param == "table_allowlist") {
+      opts.table_allowlist_string = regex;
+    } else if (param == "table_blocklist") {
+      opts.table_blocklist_string = regex;
+    } else if (param == "server_allowlist") {
+      opts.server_allowlist_string = regex;
+    } else if (param == "server_blocklist") {
+      opts.server_blocklist_string = regex;
+    } else {
+      opts.active_table_ids = std::make_shared<std::unordered_set<std::string>>();
+      opts.table_always_allowlist_string = regex;
+    }
+    return opts;
+  };
+
+  for (std::string_view param : {
+           "priority_regex", "table_allowlist", "table_blocklist", "server_allowlist",
+           "server_blocklist", "table_always_allowlist"}) {
+    {
+      const auto opts = options(param, kDoesNotCompile);
+      auto filter = CreatePrometheusMetricFilter(opts);
+      ASSERT_NOK(filter);
+      ASSERT_TRUE(filter.status().IsInvalidArgument()) << filter.status();
+      ASSERT_STR_CONTAINS(filter.status().ToString(), param);
+
+      std::stringstream output;
+      PrometheusWriter writer(&output, opts);
+      ASSERT_TRUE(writer.filter_status().IsInvalidArgument()) << writer.filter_status();
+      auto status = registry_.WriteForPrometheus(&writer, opts);
+      ASSERT_TRUE(status.IsInvalidArgument()) << status;
+      ASSERT_EQ("", output.str());
+    }
+    {
+      const auto opts = options(param, kDoesNotMatch);
+      ASSERT_OK(CreatePrometheusMetricFilter(opts));
+
+      std::stringstream output;
+      PrometheusWriter writer(&output, opts);
+      ASSERT_OK(writer.filter_status());
+      auto status = registry_.WriteForPrometheus(&writer, opts);
+      ASSERT_TRUE(status.IsInvalidArgument()) << status;
+      ASSERT_STR_CONTAINS(status.ToString(), param);
+      ASSERT_EQ(status.ToString(), writer.filter_status().ToString());
+    }
   }
 }
 

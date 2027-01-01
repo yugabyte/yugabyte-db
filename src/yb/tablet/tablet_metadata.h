@@ -140,6 +140,7 @@ struct TableInfo {
   // Public ctor with private argument to allow std::make_shared, but prevent public usage.
   TableInfo(const std::string& log_prefix,
             TableType table_type,
+            docdb::Index is_index,
             SkipTableTombstoneCheck skip_table_tombstone_check,
             PrivateTag);
   TableInfo(const std::string& tablet_log_prefix,

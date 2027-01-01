@@ -14,6 +14,8 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
+#include <optional>
 #include <span>
 
 #include <boost/logic/tribool.hpp>
@@ -291,9 +293,10 @@ class VectorIndexesUpdater {
  public:
   // The vectors are inserted with holds on their chunks added to chunk_holds, see
   // vector_index::VectorLSMInsertContext::chunk_holds.
+  // apply_to_storages is referenced, the caller may extend it between Feed calls.
   VectorIndexesUpdater(
       DocVectorIndexesPtr indexes, SchemaPackingProvider& schema_packing_provider,
-      ConsensusFrontiers& frontiers, const StorageSet& apply_to_storages,
+      ConsensusFrontiers& frontiers, std::reference_wrapper<const StorageSet> apply_to_storages,
       vector_index::VectorLSMChunkHolds& chunk_holds, bool xcluster_target = false);
 
   // write_time is the time the regular record is written at. The reverse mapping entry is written
@@ -347,7 +350,7 @@ class VectorIndexesUpdater {
   DocVectorIndexesPtr indexes_;
   SchemaPackingProvider& schema_packing_provider_;
   ConsensusFrontiers& frontiers_;
-  StorageSet apply_to_storages_;
+  const StorageSet& apply_to_storages_;
   vector_index::VectorLSMChunkHolds& chunk_holds_;
   const bool xcluster_target_;
   // Write time of the record being fed, see Feed.
@@ -380,7 +383,8 @@ class ApplyIntentsContext : public IntentsWriterContextBase,
       const KeyBounds* key_bounds, SchemaPackingProvider& schema_packing_provider,
       ConsensusFrontiers& frontiers, rocksdb::DB* intents_db,
       DocVectorIndexesPtr vector_indexes, const StorageSet& apply_to_storages,
-      TableType table_type, ApplyIntentsContextCompleteListener complete_listener);
+      const ApplyResumeStates* resume_states, TableType table_type,
+      ApplyIntentsContextCompleteListener complete_listener);
 
   ~ApplyIntentsContext() override;
 
@@ -406,6 +410,20 @@ class ApplyIntentsContext : public IntentsWriterContextBase,
     return apply_to_storages_.TestRegularDB();
   }
 
+  // Adds the storages that start at or before key to apply_to_storages_.
+  void StartStorages(Slice key) {
+    if (!storage_starts_.empty()) {
+      DoStartStorages(key);
+    }
+  }
+
+  void DoStartStorages(Slice key);
+
+  // Sets the storages of an apply resumed after a restart, each from its own state, instead of
+  // apply_to_storages_. Such an apply has an apply state.
+  void InitResumedStorages(
+      const ApplyResumeStates& resume_states, const DocVectorIndexes* vector_indexes);
+
   const TabletId& tablet_id_;
   const ApplyTransactionState* apply_state_;
   const SubtxnSet& aborted_;
@@ -414,7 +432,10 @@ class ApplyIntentsContext : public IntentsWriterContextBase,
   const HybridTime log_ht_;
   const OpId apply_op_id_;
   const KeyBounds* key_bounds_;
+  // The storages started so far, see storage_starts_.
   StorageSet apply_to_storages_;
+  // The storages of a resumed apply that start later, by start key and StorageSet bit.
+  std::vector<std::pair<std::string, size_t>> storage_starts_;
   std::optional<VectorIndexesUpdater> vector_indexes_updater_;
 
   ApplyIntentsContextCompleteListener complete_listener_;

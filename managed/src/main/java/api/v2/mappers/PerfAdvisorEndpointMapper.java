@@ -40,6 +40,7 @@ public interface PerfAdvisorEndpointMapper {
     spec.setMetricsAuth(toV2Auth(endpoint.getMetricsAuth()));
     spec.setCollectionEndpoint(endpoint.getCollectionEndpoint());
     spec.setCollectionAuth(toV2Auth(endpoint.getCollectionAuth()));
+    spec.setVerifyTls(endpoint.isVerifyTls());
     spec.setYbmAccountId(endpoint.getYbmAccountId());
     spec.setYbmProjectId(endpoint.getYbmProjectId());
 
@@ -78,6 +79,10 @@ public interface PerfAdvisorEndpointMapper {
     target.setMetricsAuth(fromV2Auth(spec.getMetricsAuth(), priorMetricsPassword));
     target.setCollectionEndpoint(spec.getCollectionEndpoint());
     target.setCollectionAuth(fromV2Auth(spec.getCollectionAuth(), priorCollectionPassword));
+    // Omitted keeps what the target holds: true for a new record, the stored value on an edit.
+    if (spec.getVerifyTls() != null) {
+      target.setVerifyTls(spec.getVerifyTls());
+    }
     target.setYbmAccountId(spec.getYbmAccountId());
     target.setYbmProjectId(spec.getYbmProjectId());
     return target;

@@ -179,6 +179,7 @@ public class PerfAdvisorEndpointService {
         .setMetricsAuth(toExportAuth(endpoint.getMetricsAuth()))
         .setCollectionEndpoint(endpoint.getCollectionEndpoint())
         .setCollectionAuth(toExportAuth(endpoint.getCollectionAuth()))
+        .setVerifyTls(endpoint.isVerifyTls())
         .setYbmAccountId(endpoint.getYbmAccountId())
         .setYbmProjectId(endpoint.getYbmProjectId())
         // The destination always receives Perf Advisor's own universe-less metrics along with the

@@ -41,14 +41,4 @@ bool IsValidRowMarkType(RowMarkType row_mark_type) {
   }
 }
 
-bool RowMarkNeedsHigherPriority(RowMarkType row_mark_type) {
-  /*
-   * Currently, using higher priority for all supported row marks except the key share lock.
-   * This is because key share locks are used for foreign keys and we don't want higher priority
-   * there.
-   */
-  return IsValidRowMarkType(row_mark_type) &&
-      row_mark_type != RowMarkType::ROW_MARK_KEYSHARE;
-}
-
 } // namespace yb

@@ -177,6 +177,9 @@ func upgradeCmd() *cobra.Command {
 				preUpgradeServices = append(preUpgradeServices, s)
 			}
 			checks.SetServicesRunningCheck(preUpgradeServices)
+			// Install checks every port; an upgrade checks only those of services it adds, such as
+			// the OpenTelemetry collector that config migration 19 turns on.
+			checks.SetNewServicePorts(newServicePorts(state))
 
 			//Todo: this is a temporary hidden feature to migrate data
 			//from Pg to Ybdb and vice-a-versa.

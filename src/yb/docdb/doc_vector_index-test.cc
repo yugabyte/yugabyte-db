@@ -47,8 +47,16 @@ class StubVectorIndexContext : public DocVectorIndexContext {
 
   void WaitWalDurable(const OpId&) const override {}
 
+  Status WaitAppliedWalDurable() const override {
+    return Status::OK();
+  }
+
   Result<HybridTime> DeletionsCutoff() const override {
     return HybridTime::kMin;
+  }
+
+  Result<DocHybridTime> IndexedTableTombstoneTime(const ReadHybridTime&) const override {
+    return DocHybridTime::kInvalid;
   }
 };
 

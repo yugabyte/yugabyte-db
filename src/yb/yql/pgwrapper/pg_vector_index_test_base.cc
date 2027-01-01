@@ -576,6 +576,17 @@ Result<bool> PgVectorIndexTestBase::HasVectorDeletion() {
   return VERIFY_RESULT(peers.front()->shared_tablet())->vector_indexes().has_vector_deletion();
 }
 
+Status PgVectorIndexTestBase::CompactVectorIndexes() {
+  for (const auto& peer : ListTabletPeersWithVectorIndexes(cluster_.get())) {
+    auto tablet = VERIFY_RESULT(peer->shared_tablet());
+    for (const auto& vector_index : *tablet->vector_indexes().List()) {
+      RETURN_NOT_OK(vector_index->Compact());
+      RETURN_NOT_OK(vector_index->WaitForCompaction());
+    }
+  }
+  return Status::OK();
+}
+
 Status PgVectorIndexTestBase::RestartAndWaitTransactionsLoaded() {
   RETURN_NOT_OK(RestartCluster());
   return WaitFor([this]() -> Result<bool> {
@@ -902,12 +913,14 @@ bool TestKVFormatter::Entry::LessByHtAndYbctid(const Entry& a, const Entry& b) {
 
 Result<std::string> PgVectorIndexSingleServerDumpTestBase::DumpSingleTabletReverseMapping(
     const std::string& table_name) {
+  const auto table_id = VERIFY_RESULT(yb::FindTableId(cluster_.get(), table_name));
+  // Wait before flushing: after a restart, WAL operations not known to be committed are applied
+  // only once there is a leader.
+  auto table_peers = VERIFY_RESULT(ListTableActiveTabletLeadersPeers(
+      cluster_.get(), table_id, 30s * kTimeMultiplier));
+  SCHECK(!table_peers.empty(), IllegalState, "Expected at least one active tablet leader");
   RETURN_NOT_OK(WaitNoBackgroundInserts(WaitForIntents::kFalse, 30s * kTimeMultiplier));
   RETURN_NOT_OK(cluster_->FlushTablets());
-
-  const auto table_id = VERIFY_RESULT(yb::FindTableId(cluster_.get(), table_name));
-  auto table_peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
-  SCHECK(!table_peers.empty(), IllegalState, "Expected at least one active tablet leader");
 
   TestKVFormatter formatter;
   for (const auto& peer : table_peers) {
@@ -924,7 +937,8 @@ Result<std::string> PgVectorIndexSingleServerDumpTestBase::DumpSingleTabletRever
 
 Status PgVectorIndexSingleServerDumpTestBase::CompactTabletForTable(const std::string& table_name) {
   const auto table_id = VERIFY_RESULT(yb::FindTableId(cluster_.get(), table_name));
-  auto table_peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
+  auto table_peers = VERIFY_RESULT(ListTableActiveTabletLeadersPeers(
+      cluster_.get(), table_id, 30s * kTimeMultiplier));
   SCHECK(!table_peers.empty(), IllegalState, "Expected at least one active tablet leader");
   RETURN_NOT_OK(WaitForAllIntentsApplied(cluster_.get(), 10s * kTimeMultiplier));
 

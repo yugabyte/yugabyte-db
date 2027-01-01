@@ -19,6 +19,7 @@
 
 #include "yb/common/common.pb.h"
 #include "yb/common/common_fwd.h"
+#include "yb/common/doc_hybrid_time.h"
 #include "yb/common/entity_ids_types.h"
 #include "yb/common/read_hybrid_time.h"
 
@@ -129,6 +130,13 @@ class YQLStorageIf {
       std::reference_wrapper<const DocReadContext> doc_read_context,
       DocDbBlocksSamplingMethod blocks_sampling_method,
       size_t num_blocks_for_sample, BlocksSamplingState* state) const = 0;
+
+  // Returns the time of the table tombstone of a colocated table, as the row reads take it, see
+  // docdb::GetTableTombstoneTime. Invalid when there is none.
+  virtual Result<DocHybridTime> GetTableTombstoneTime(
+      std::reference_wrapper<const DocReadContext> doc_read_context,
+      const TransactionOperationContext& txn_op_context,
+      const ReadOperationData& read_operation_data) const = 0;
 
   virtual std::string ToString() const = 0;
 };

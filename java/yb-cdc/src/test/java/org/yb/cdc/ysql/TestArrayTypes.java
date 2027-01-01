@@ -554,7 +554,7 @@ public class TestArrayTypes extends CDCBaseClass {
       assertArrayRecord(expectedRecordCidr, cidrvalSub);
 
       ExpectedRecordYSQL<?> expectedRecordTxid =
-        new ExpectedRecordYSQL<>(1, "{3:3:,3:3:}", Op.INSERT);
+        new ExpectedRecordYSQL<>(1, "{4:4:,4:4:}", Op.INSERT);
       assertArrayRecord(expectedRecordTxid, txidSub);
     } catch (Exception e) {
       LOG.error("Test to verify array type values failed", e);

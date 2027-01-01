@@ -1,0 +1,12 @@
+title: YbaTelemetryConfig
+type: object
+description: |
+  YbaTelemetryConfig
+
+  What YBA exports about itself. An omitted property turns its export off. Part of
+  YbaTelemetryConfigReq and YbaTelemetryConfigResp.
+properties:
+  logs_export_config:
+    $ref: "./YbaLogsExportSpec.yaml"
+x-yba-api-visibility: preview
+x-yba-api-since: 2026.2.0.0

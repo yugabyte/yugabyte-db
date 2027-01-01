@@ -62,14 +62,16 @@ class PgsqlVectorFilter {
   Result<ReadRestartData> GetReadRestartData() const;
 
  private:
-  // The request has a filter of its own, e.g. a WHERE clause pushed down to DocDB, so only the row
-  // of a candidate can tell whether it is a search result.
+  // The request has a filter of its own, e.g. a WHERE clause pushed down to DocDB, that KeyFilter
+  // cannot check, so only the row of a candidate can tell whether it is a search result.
   YB_STRONGLY_TYPED_BOOL(RequestFilter);
-  // Read the row of every candidate, i.e. vector_index_no_deletions_skip_filter_check is off.
+  // Read the row of every candidate that KeyFilter does not reject, i.e.
+  // vector_index_no_deletions_skip_filter_check is off.
   YB_STRONGLY_TYPED_BOOL(CheckEveryRow);
 
   class CandidateChecker;
   class HybridChecker;
+  class KeyFilter;
   class PayloadOnlyChecker;
   class ReverseMappingOnlyChecker;
   struct ResolvedCandidate;
@@ -78,7 +80,7 @@ class PgsqlVectorFilter {
 
   static std::unique_ptr<CandidateChecker> CreateCandidateChecker(
       const PgsqlReadOperationData& data, RequestFilter request_filter,
-      CheckEveryRow check_every_row);
+      CheckEveryRow check_every_row, DocHybridTime truncate_time);
 
   const docdb::DocVectorIndexMetrics& metrics_;
 
@@ -94,6 +96,9 @@ class PgsqlVectorFilter {
   dockv::ReaderProjection projection_;
   // Set by Init.
   std::unique_ptr<CandidateChecker> checker_;
+  // Set by Init when the filter of the request uses only key columns. Then the checker does not
+  // read rows for it.
+  std::unique_ptr<KeyFilter> key_filter_;
 
   // Init decided that the search needs the filter.
   bool active_ = false;

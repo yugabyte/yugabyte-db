@@ -11,13 +11,16 @@ import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import com.yugabyte.yw.models.helpers.provider.AWSCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.GCPCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.OCICloudInfo;
+import com.yugabyte.yw.models.helpers.provider.OnPremCloudInfo;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -210,6 +213,50 @@ public class CrossCloudFederationValidatorTest extends FakeDBApplication {
     assertOciRejects("no OCI identity domain URL is set", null, gcs);
     assertOciRejects("must be an https URL", DOMAIN_URL + "/oauth2/v1/token", gcs);
     assertOciRejects("no target is configured", DOMAIN_URL);
+  }
+
+  @Test
+  public void testOnPremIdentityDomainUrlIsOptionalButMustBeWellFormed() {
+    Provider onprem = ModelFactory.onpremProvider(customer);
+    OnPremCloudInfo info = CloudInfoInterface.get(onprem);
+    info.enableFederatedIam = true;
+    info.crossCloudFederationTargets = Arrays.asList(target(CloudType.gcp, AUDIENCE, null));
+    app.injector().instanceOf(OnPremValidator.class).validateCrossCloudFederationTargets(onprem);
+    info.ociIdentityDomainUrl = DOMAIN_URL;
+    app.injector().instanceOf(OnPremValidator.class).validateCrossCloudFederationTargets(onprem);
+    info.ociIdentityDomainUrl = DOMAIN_URL + "/oauth2/v1/token";
+    String message =
+        assertThrows(
+                PlatformServiceException.class,
+                () ->
+                    app.injector()
+                        .instanceOf(OnPremValidator.class)
+                        .validateCrossCloudFederationTargets(onprem))
+            .getMessage();
+    assertTrue(message, message.contains("must be an https URL"));
+  }
+
+  @Test
+  public void testOciUrlIsRefusedOnProviderBackingAwsNodes() {
+    Provider onprem = ModelFactory.onpremProvider(customer);
+    Universe universe =
+        ModelFactory.createUniverse(
+            "aws-nodes", UUID.randomUUID(), customer.getId(), CloudType.onprem, null, null, true);
+    Provider existing = Provider.getOrBadRequest(onprem.getUuid());
+    OnPremCloudInfo info = CloudInfoInterface.get(onprem);
+    info.enableFederatedIam = true;
+    info.crossCloudFederationTargets = Arrays.asList(target(CloudType.gcp, AUDIENCE, null));
+    info.ociIdentityDomainUrl = DOMAIN_URL;
+    OnPremValidator validator = app.injector().instanceOf(OnPremValidator.class);
+    validator.validate(onprem, existing);
+
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> u.getNodes().forEach(n -> n.cloudInfo.physicalCloud = CloudType.aws.name()));
+    String message =
+        assertThrows(PlatformServiceException.class, () -> validator.validate(onprem, existing))
+            .getMessage();
+    assertTrue(message, message.contains("nodes running on AWS"));
   }
 
   @Test

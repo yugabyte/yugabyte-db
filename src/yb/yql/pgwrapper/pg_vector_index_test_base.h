@@ -243,6 +243,9 @@ class PgVectorIndexTestBase : public PgMiniTestBase {
 
   Result<bool> HasVectorDeletion();
 
+  // Compacts every vector index on every tablet server into one chunk, and waits for it.
+  Status CompactVectorIndexes();
+
   // Restarts the cluster and waits until the tablets of test have loaded their transactions from
   // the intents DB.
   Status RestartAndWaitTransactionsLoaded();

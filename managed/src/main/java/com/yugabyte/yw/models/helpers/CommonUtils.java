@@ -88,7 +88,9 @@ public class CommonUtils {
           "PASSWORD");
   // Sensitive field exact names (case-insensitive). Used when a substring match would be too broad.
   // For example, "token" should be masked but "authTokenIssueDate" should not.
-  private static final List<String> sensitiveFieldExactNames = Arrays.asList("TOKEN");
+  // Slack and webhook channel URLs carry the posting credential in the URL itself.
+  private static final List<String> sensitiveFieldExactNames =
+      Arrays.asList("TOKEN", "TOKENVALUE", "WEBHOOKURL");
   // Exclude following strings from being sensitive fields
   private static final List<String> excludedFieldNames =
       Arrays.asList(

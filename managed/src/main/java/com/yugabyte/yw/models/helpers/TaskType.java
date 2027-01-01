@@ -505,6 +505,11 @@ public enum TaskType {
           new Pair<>(
               CustomerTask.TaskType.Validate, CustomerTask.TargetType.CustomerConfiguration))),
 
+  ValidateProvider(
+      com.yugabyte.yw.commissioner.tasks.ValidateProvider.class,
+      CustomerTask.TaskType.Validate,
+      CustomerTask.TargetType.Provider),
+
   ResizeNode(
       com.yugabyte.yw.commissioner.tasks.upgrade.ResizeNode.class,
       CustomerTask.TaskType.ResizeNode,
@@ -513,6 +518,11 @@ public enum TaskType {
   RollbackResizeNode(
       com.yugabyte.yw.commissioner.tasks.upgrade.RollbackResizeNode.class,
       CustomerTask.TaskType.RollbackResizeNode,
+      CustomerTask.TargetType.Universe),
+
+  RollbackGFlagsUpgrade(
+      com.yugabyte.yw.commissioner.tasks.upgrade.RollbackGFlagsUpgrade.class,
+      CustomerTask.TaskType.RollbackGFlagsUpgrade,
       CustomerTask.TargetType.Universe),
 
   CreateTableSpacesInUniverse(
@@ -791,6 +801,21 @@ public enum TaskType {
   UnregisterUniverseFromPACollector(
       com.yugabyte.yw.commissioner.tasks.UnregisterUniverseFromPACollector.class,
       CustomerTask.TaskType.UnregisterFromPACollector,
+      CustomerTask.TargetType.Universe),
+
+  KubernetesRegisterUniverseWithPACollector(
+      com.yugabyte.yw.commissioner.tasks.upgrade.KubernetesRegisterUniverseWithPACollector.class,
+      CustomerTask.TaskType.RegisterWithPACollector,
+      CustomerTask.TargetType.Universe),
+
+  KubernetesUnregisterUniverseFromPACollector(
+      com.yugabyte.yw.commissioner.tasks.upgrade.KubernetesUnregisterUniverseFromPACollector.class,
+      CustomerTask.TaskType.UnregisterFromPACollector,
+      CustomerTask.TargetType.Universe),
+
+  KubernetesUpdateAeonIngestKey(
+      com.yugabyte.yw.commissioner.tasks.upgrade.KubernetesUpdateAeonIngestKey.class,
+      CustomerTask.TaskType.RegisterWithPACollector,
       CustomerTask.TargetType.Universe),
 
   UpgradeNodeAgent(
@@ -1319,6 +1344,9 @@ public enum TaskType {
 
   WaitForNodeAgent(com.yugabyte.yw.commissioner.tasks.subtasks.WaitForNodeAgent.class),
 
+  UpdateNodeAgentServerConfig(
+      com.yugabyte.yw.commissioner.tasks.subtasks.UpdateNodeAgentServerConfig.class),
+
   CloudImageBundleSetup(
       com.yugabyte.yw.commissioner.tasks.subtasks.cloud.CloudImageBundleSetup.class),
 
@@ -1479,6 +1507,7 @@ public enum TaskType {
           .put(RebootUniverse, 33)
           .put(ResizeNode, 34)
           .put(RollbackResizeNode, 66)
+          .put(RollbackGFlagsUpgrade, 67)
           .put(RestartUniverse, 35)
           .put(SoftwareUpgrade, 36)
           .put(SoftwareUpgradeYB, 36)

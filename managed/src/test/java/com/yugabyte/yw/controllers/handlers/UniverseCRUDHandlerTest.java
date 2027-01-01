@@ -324,6 +324,25 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
     verify(mockCommissioner).submit(eq(TaskType.EditUniverse), any());
   }
 
+  // The deprecated update endpoint calls update() without configure(), which rejects these fields.
+  @Test
+  @Parameters({"true", "false"})
+  public void updateClearsMasterFieldsUnlessDedicated(boolean dedicatedNodes) {
+    Universe universe = ModelFactory.createFromConfig(provider, "master-fields", "r1-az1-3-3");
+    UniverseDefinitionTaskParams taskParams = universe.getUniverseDetails();
+    UserIntent userIntent = taskParams.getPrimaryCluster().userIntent;
+    addInstanceTag(taskParams.getPrimaryCluster());
+    userIntent.dedicatedNodes = dedicatedNodes;
+    userIntent.masterInstanceType = userIntent.instanceType;
+    userIntent.masterDeviceInfo = ApiUtils.getDummyDeviceInfo(1, 100);
+
+    universeCRUDHandler.checkTaskParamsForUpdate(
+        Universe.getOrBadRequest(universe.getUniverseUUID()), customer, taskParams, false);
+
+    assertEquals(dedicatedNodes, userIntent.masterInstanceType != null);
+    assertEquals(dedicatedNodes, userIntent.masterDeviceInfo != null);
+  }
+
   /** An edit is rejected as a no-op unless something changes; a tag is the simplest change. */
   private static void addInstanceTag(Cluster cluster) {
     cluster.userIntent.instanceTags = new HashMap<>(Map.of("zone-test", "1"));
