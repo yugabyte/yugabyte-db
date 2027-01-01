@@ -655,7 +655,9 @@ sequenceDiagram
   is decoded as of its record time **[inferred]**.
 - **The pin.** pggate applies the historical read context to every read, so `YbQueryAsOfNow` suspends it
   around the reader's own query (`YBCPgSuspendHistoricalReadContext`), and `YbReadBatch` resets the context
-  the decoder left before it starts.
+  the decoder left before it starts. Between refreshes the pin follows the reader's position, without emptying
+  the caches: the sys catalog keeps history only from the slot's restart time, so a pin left at the last DDL
+  would become too old to read.
 - **Which rows become records.** A catalog row without a transaction id is a single-shard write the refresh
   already read, so it becomes no DDL record. The group at a refresh also reads the tables of the list from
   before the refresh (`YbIsGroupTable`), because the decoder decides per change.

@@ -209,7 +209,9 @@ static int	yb_reader_prev_num_tables = 0;
  * As the CDC service does for the virtual WAL, a batch stops before a commit
  * group with a change to the catalog tables that a publication depends on, and
  * the caller refreshes the catalog and the table list before the next batch.
- * The catalog is refreshed for the changes up to yb_reader_catalog_refreshed_to.
+ * The pin, yb_reader_catalog_refreshed_to, is the commit time that the reader
+ * looks up the catalog as of. It moves at a refresh, and with the stream as long
+ * as no such change is read, see YbMovePinToPosition.
  */
 static bool yb_reader_needs_catalog_refresh = false;
 static uint64 yb_reader_catalog_change_time = 0;
@@ -800,6 +802,24 @@ YbIsStatisticsUpdate(HeapTuple change, TupleDesc change_desc,
 }
 
 /*
+ * Moves the pin to just before the next commit group to read. Every change up to
+ * there has been read without one that needs a refresh, so the lookups of the
+ * reader find the same there, and the caches stay.
+ *
+ * The sys catalog keeps history from the slot's restart time, for at least
+ * timestamp_syscatalog_history_retention_interval_sec. A pin that stayed at the
+ * last refresh would fall behind that on a walsender that streams for longer
+ * without a DDL, and the next lookup that misses the caches would fail with
+ * "Snapshot too old".
+ */
+static void
+YbMovePinToPosition(void)
+{
+	yb_reader_catalog_refreshed_to = Max(yb_reader_catalog_refreshed_to,
+										 yb_reader_next_commit_time - 1);
+}
+
+/*
  * What a catalog row of a commit group stands for in the change stream, by the
  * rules the virtual WAL follows with transactional DDL: a change to pg_class or
  * pg_attribute of a table of the group is a DDL record for that table, one to
@@ -1146,6 +1166,8 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 		Assert(nusable > 0);
 	}
 
+	YbMovePinToPosition();
+
 	/*
 	 * The lookups below are of the pinned catalog. The decoder leaves the
 	 * historical read context of the last record that it decoded, which can be
@@ -1365,6 +1387,7 @@ YbReadBatchWithRestarts(YbcPgChangeRecordBatch *batch)
 		const TransactionId next_xid = yb_reader_next_xid;
 		const bool	needs_catalog_refresh = yb_reader_needs_catalog_refresh;
 		const uint64 catalog_change_time = yb_reader_catalog_change_time;
+		const uint64 catalog_refreshed_to = yb_reader_catalog_refreshed_to;
 
 		PG_TRY();
 		{
@@ -1398,6 +1421,7 @@ YbReadBatchWithRestarts(YbcPgChangeRecordBatch *batch)
 			yb_reader_next_xid = next_xid;
 			yb_reader_needs_catalog_refresh = needs_catalog_refresh;
 			yb_reader_catalog_change_time = catalog_change_time;
+			yb_reader_catalog_refreshed_to = catalog_refreshed_to;
 			restart = true;
 		}
 		PG_END_TRY();
