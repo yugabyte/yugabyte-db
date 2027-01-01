@@ -630,6 +630,8 @@ class UpdateTServer : public RetrySpecificTSRpcTask {
   }
 
  private:
+  static constexpr int64_t kMinDelayToLeaseLossMs = 1000;
+
   TabletId tablet_id() const override { return TabletId(); }
 
   void HandleResponse(int attempt) override;
@@ -2547,6 +2549,11 @@ bool UpdateTServer<Req, Resp>::SkipRequestIfLeaseExpired() {
   } else {
     return false;
   }
+  // Do not count this attempt against the retry cap and backoff delay calculation, unless we're
+  // under kMinDelayToLeaseLossMs (to avoid very frequent retries).
+  if (max_delay_ms() == kMinDelayToLeaseLossMs) {
+    --attempt_;
+  }
   // SendRequest runs on a reactor thread for retries. Completing the task can run AfterRpcs, which
   // writes to the sys catalog, and failing it checks the leader status in CheckForDone. So finish
   // as if an RPC returned: RpcCallback moves the rest to the callback pool, where HandleResponse
@@ -2558,9 +2565,6 @@ bool UpdateTServer<Req, Resp>::SkipRequestIfLeaseExpired() {
 
 template <class Req, class Resp>
 int UpdateTServer<Req, Resp>::max_delay_ms() {
-  // Keeps a delay past the lease deadline from failing the task as timed out, and from a burst of
-  // retries while the cleanup poll catches up.
-  constexpr int64_t kMinDelayToLeaseLossMs = 1000;
   // Without a live lease, the next SendRequest drops the tserver, so retry soon. The lease can be
   // lost after HandleResponse checked it, or the attempt can fail before reaching SendRequest.
   int64_t delay_ms = kMinDelayToLeaseLossMs;
