@@ -821,6 +821,7 @@ build_index_pathkeys(PlannerInfo *root,
 	int			yb_distinct_prefixlen;
 	int			yb_merge_scan_cardinality = 1;
 	bool		yb_prefix_has_pathkeys = true;
+	Bitmapset  *yb_target_colrefs = NULL;
 	PathKey	   *yb_pathkey = NULL;
 
 	if (index->sortopfamily == NULL)
@@ -832,6 +833,12 @@ build_index_pathkeys(PlannerInfo *root,
 	 */
 	yb_distinct_prefixlen = *yb_distinct_nkeys;
 	*yb_distinct_nkeys = yb_distinct_prefixlen == 0 ? 0 : -1;
+	/*
+	 * YB: Only the pathkey count of a non-empty distinct prefix depends on
+	 * the columns that the target list references.
+	 */
+	if (yb_distinct_prefixlen > 0)
+		yb_target_colrefs = yb_get_target_colrefs(index);
 
 	Assert(!yb_merge_scan_stream_cols || *yb_merge_scan_stream_cols == NIL);
 
@@ -920,7 +927,7 @@ build_index_pathkeys(PlannerInfo *root,
 			 * pathkeys that a Unique node could compare.
 			 */
 			if (yb_is_index_expr_referenced((Node *) indexkey,
-											yb_get_target_colrefs(index)))
+											yb_target_colrefs))
 				yb_prefix_has_pathkeys = false;
 		}
 		/* YB: For hash columns, sort pathkeys are invalid. */
