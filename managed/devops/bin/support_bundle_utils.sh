@@ -833,11 +833,6 @@ extract_pg_audit_records() {
   target_file_path=$2
 
   case "$source_file_path" in
-    *.csv | *.csv.gz)
-      echo "WARN: cannot extract audit records from csvlog file $source_file_path;" \
-           "omitting it from the bundle" >&2
-      return 1
-      ;;
     *.json | *.json.gz)
       audit_pattern=',"message":"AUDIT: '
       ;;
@@ -1217,6 +1212,15 @@ create_universe_logs_bundle() {
       file_name="$(basename "$source_file")"
       if [[ "$file_name" != postgresql-* ]]
       then
+        continue
+      fi
+      # Skipped before the date filter, which keeps only the newest log from before the window: a
+      # csvlog file must not take the place of the .log written beside it.
+      if [[ "$only_pgaudit_logs" == "true" ]] \
+        && [[ "$file_name" == *.csv || "$file_name" == *.csv.gz ]]
+      then
+        echo "WARN: cannot extract audit records from csvlog file $source_file;" \
+             "omitting it from the bundle" >&2
         continue
       fi
       parse_output=$(parse_file_type_and_date_from_name "$file_name")

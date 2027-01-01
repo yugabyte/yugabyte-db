@@ -1064,11 +1064,8 @@ check_not_extracted() {
   check "audit only: $name is reported" "$(grep -c '^WARN: ' <<< "$out")" "1"
 }
 head -c 60 "$EXTRACT_SRC.gz" > "$TMP_ROOT/postgresql-2026-09-22.log.gz"
-cp "$EXTRACT_SRC" "$TMP_ROOT/postgresql-2026-09-20.csv"
 check_not_extracted "a truncated gzip" \
   "$TMP_ROOT/postgresql-2026-09-22.log.gz" "$TMP_ROOT/out/audit_truncated.log.gz"
-check_not_extracted "a csvlog file" \
-  "$TMP_ROOT/postgresql-2026-09-20.csv" "$TMP_ROOT/out/audit.csv"
 check_not_extracted "a failing awk" \
   "$EXTRACT_SRC" "$TMP_ROOT/out/audit_broken.log" "$AWK_STUB_DIR:$PATH"
 check "audit only: nothing is left behind for logs without records or that failed" \
@@ -1196,6 +1193,23 @@ printf '%s\n' "$PLAIN_LINE" > "$OPG_NO_AUDIT/tserver/logs/postgresql-2026-01-15_
 output="$(run_pg_log_flags create_universe_logs_bundle "$OPG_NO_AUDIT" \
   "$OPG_NO_AUDIT/tserver/logs" "$TMP_ROOT/opg-no-audit.tar.gz" --only_pgaudit_logs true)"
 expect_bundle_status "only=true: no audit records is EMPTY, not a failure" EMPTY zero "$?" "$output"
+
+# Only the newest log from before the window is collected, for the records at the window's start. A
+# csvlog file of the same rotation must not take its place.
+OPG_CSV="$TMP_ROOT/opg-csv"
+mkdir -p "$OPG_CSV/master/logs" "$OPG_CSV/tserver/logs"
+printf '%s\n' "$AUDIT_LINE" > "$OPG_CSV/tserver/logs/postgresql-2025-12-31_120000.log"
+printf '2026,LOG,00000,"AUDIT: x"\n' > "$OPG_CSV/tserver/logs/postgresql-2025-12-31_120000.csv"
+output="$(run_pg_log_flags create_universe_logs_bundle "$OPG_CSV" "$OPG_CSV/tserver/logs" \
+  "$TMP_ROOT/opg-csv.tar.gz" --only_pgaudit_logs true)"
+check "only=true: a csvlog file doesn't displace the log it was written beside" \
+  "$(list_with_audit "$TMP_ROOT/opg-csv.tar.gz" 2> /dev/null)" \
+  "tserver/logs/audit_postgresql-2025-12-31_120000.log+audit"
+check "only=true: the csvlog file is reported" "$(grep -c '^WARN: .*csvlog' <<< "$output")" "1"
+output="$(run_pg_log_flags estimate_universe_logs_size "$OPG_CSV" "$OPG_CSV/tserver/logs" \
+  "$TMP_ROOT/opg-csv-est.tar.gz" --only_pgaudit_logs true)"
+check "only=true: the estimate leaves out the csvlog file" \
+  "$(estimate_size "$output")" "$((${#AUDIT_LINE} + 1))"
 
 # ===============================================================================================
 # System logs window
