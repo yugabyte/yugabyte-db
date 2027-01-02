@@ -289,6 +289,8 @@ In the example above, there are three split points, so four tablets will be crea
 - tablet 3: `b=200, a=<lowest>` to `b=200, a=5`
 - tablet 4: `b=200, a=5` to `b=<highest>, a=<highest>`
 
+To give each bucket of a [bucket-based index](../../../../../develop/data-modeling/bucket-based-index-ysql/) its own tablet, split at the bucket values. For example, an index whose first key column is `(yb_hash_code(created_at) % 3) ASC` uses `SPLIT AT VALUES ((1), (2))`. For a complete example, see [Bucket-based index](#bucket-based-index).
+
 {{< note title="Note" >}}
 
 By default, YugabyteDB creates a range sharded index as a single tablet. The SPLIT AT clause can be used to override that setting on a per-index basis.
@@ -396,6 +398,39 @@ SELECT * FROM users WHERE email='user@example.com'; # will NOT use the index
 ```
 
 Expression indexes are often used to [index jsonb columns](../../../datatypes/type_json/create-indexes-check-constraints/).
+
+### Bucket-based index
+
+A range-sharded index on a column whose values increase with each insert, such as a creation timestamp, sends every insert to the tablet that holds the newest values. A [bucket-based index](../../../../../develop/data-modeling/bucket-based-index-ysql/) spreads those inserts across tablets and still serves queries in the column's order. Put a bucket expression, `yb_hash_code()` of the column modulo the number of buckets, in front of the ordered column, and split at the bucket values so that each bucket gets its own tablet:
+
+```plpgsql
+CREATE TABLE events (id bigint PRIMARY KEY, created_at timestamptz NOT NULL, payload text);
+
+CREATE INDEX events_created_at_idx ON events (
+    (yb_hash_code(created_at) % 3) ASC,
+    created_at DESC
+) INCLUDE (payload)
+SPLIT AT VALUES ((1), (2));
+```
+
+Queries don't refer to the bucket. For a query such as the following, the planner adds a condition on all three buckets, reads each bucket in `created_at` order, and merges the results with a [merge scan](../../../../../architecture/query-layer/merge-scan/), so no sort is needed:
+
+```plpgsql
+EXPLAIN (COSTS OFF) SELECT * FROM events ORDER BY created_at DESC LIMIT 10;
+```
+
+```output
+                                    QUERY PLAN
+-----------------------------------------------------------------------------------
+ Limit
+   ->  Index Scan using events_created_at_idx on events
+         Index Cond: ((yb_hash_code(created_at) % 3) = ANY ('{0,1,2}'::integer[]))
+         Merge Sort Key: created_at DESC
+         Merge Stream Key: (yb_hash_code(created_at) % 3)
+         Merge Streams: 3
+```
+
+The planner recognizes the bucket only in the form `(yb_hash_code(<columns>) % <buckets>)`, with a positive integer constant. Make it the first key column, so that SPLIT AT VALUES can give each bucket its own tablet. For the full rules, using a bucket column in a primary key, and choosing the number of buckets, see [Bucket-based indexes](../../../../../develop/data-modeling/bucket-based-index-ysql/).
 
 ## Troubleshooting
 

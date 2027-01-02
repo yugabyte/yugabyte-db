@@ -12,15 +12,16 @@ menu:
 type: docs
 ---
 
-A hot shard is a common problem in data retrieval where a specific node becomes a performance bottleneck due to disproportionately high traffic or workload compared to other nodes in the system. This imbalance can lead to various issues, such as degraded system performance, increased latency, and potential system failures.
+A hot shard is a tablet that receives a disproportionate share of the traffic, so the node that hosts it becomes a bottleneck while the rest of the cluster sits idle. The result is higher latency, lower throughput, and in severe cases, failures on that node.
 
-This typically happens because of mismatches between query pattern and data distribution. You should be careful when choosing a primary key in the schema design to not accidentally create hotspots in your database.
+Hot shards come from a mismatch between how data is distributed and how it's accessed. The two most common causes are:
 
-{{<warning>}}
-The hot shard issue can occur both for tables and indexes.
-{{</warning>}}
+- **Ever-increasing keys.** When the leading key column is a timestamp or a sequence, every new row has the highest value so far, and every insert goes to the tablet that holds the end of the range. Queries for the most recent rows go to that same tablet.
+- **Popular values.** When many queries look up the same value, such as one zip code, they all go to the tablet that holds that value.
 
-Let us understand the problem and the solution to this via some examples.
+Both apply to tables and indexes alike. Choose primary keys and index columns with your insert and query patterns in mind.
+
+The following examples show each problem and how to fix it.
 
 <!-- begin: nav tabs -->
 {{<nav/tabs list="local,anywhere" active="local" repeatedTabs="true"/>}}
@@ -71,7 +72,35 @@ INSERT INTO public.census ( id,name,age,zipcode,employed ) VALUES
 
 </details>
 
-## Ordering of columns
+## Ever-increasing keys
+
+The census table's primary key is `id ASC`. If new rows get increasing IDs, from a sequence for example, every insert goes to the tablet that holds the highest IDs. That tablet also serves every query for the most recent rows. An index on a column that records insert time has the same problem.
+
+Hash sharding the column spreads the inserts, but the rows are no longer stored in order, so a query for the newest rows has to read every row and sort them.
+
+A [bucket-based index](../bucket-based-index-ysql/) fixes both. It puts a bucket column, `yb_hash_code(column) % N`, in front of the ordered column, so inserts spread across N tablets. To find the newest rows, the planner reads each bucket in order and merges the results, so the reads are spread across the same N tablets and don't need a sort.
+
+For the census table, the following key spreads new IDs across three tablets:
+
+```sql{.nocopy}
+CREATE TABLE census(
+   id int,
+   name varchar(255),
+   age int,
+   zipcode int,
+   employed boolean,
+   bucket int GENERATED ALWAYS AS (yb_hash_code(id) % 3) STORED,
+   PRIMARY KEY(bucket ASC, id ASC)
+) SPLIT AT VALUES ((1), (2));
+```
+
+A query such as `SELECT * FROM census ORDER BY id DESC LIMIT 10` doesn't change, and still returns rows in `id` order.
+
+{{<tip title="Remember">}}
+For a column whose values increase with each insert, use a bucket-based index to spread both the inserts and the reads of recent rows.
+{{</tip>}}
+
+## Popular values
 
 Consider a scenario where you want to look up people with a specific name, say `Michael` in `94085`. For this, a good index would be the following:
 
@@ -94,20 +123,26 @@ This results in an output similar to the following:
 (1 row)
 ```
 
-Now consider a scenario where zip code 94085 is very popular and the target of many queries (say there was an election or a disaster in that area). As the index is distributed based on `zipcode`, everyone in zip code 94085 will end up located in the same tablet; as a result, all the queries will end up reading from that one tablet. In other words, this tablet has become hot. To avoid this, you can distribute the index on name instead of zip code, as follows:
+Now suppose that zip code 94085 becomes very popular and the target of many queries (say there was an election or a disaster in that area). The index is ordered by `zipcode`, so everyone in 94085 is stored in the same tablet, and all of those queries read from that one tablet. That tablet has become hot.
+
+There are three ways to spread those reads. Which one fits depends on which columns your queries supply.
+
+### Change the order of columns
+
+If queries always supply both the zip code and the name, distribute the index on name instead of zip code:
 
 ```sql
 drop index if exists idx_zip3;
 create index idx_zip3 on census(name ASC, zipcode ASC) include(id);
 ```
 
-This swaps the order of columns in the index. The result is the index being distributed/ordered on name first, and then ordered on zip code. Now when many queries have the same zip code, the queries are handled by different tablets. This is because the names being looked up will be different and will be located on different tablets.
+The index is now ordered on name first, and then on zip code. When many queries have the same zip code, they're handled by different tablets, because the names being looked up are different and are stored on different tablets.
 
 {{<tip title="Remember">}}
 Consider swapping the order of columns to avoid hot shards.
 {{</tip>}}
 
-## Distribution on more columns
+### Add columns to the hash key
 
 Suppose you choose to distribute your index based on hash sharding so that all citizens in the same zip code are located in the same tablet. Your index might look like the following:
 
@@ -123,8 +158,31 @@ To fix this, add `name` into the sharding part of the index as follows:
 create index idx_zip4 on census((zipcode,name) HASH) include(id);
 ```
 
-Now the index data for the same zip code would be distributed across multiple tablets, as the `name` columns is also part of the sharding scheme.
+Now the index data for the same zip code is distributed across multiple tablets, as the `name` column is also part of the sharding scheme. This index serves only queries that supply both the zip code and the name.
 
 {{<tip title="Remember">}}
 In the case of hash sharding, consider adding more columns to the sharding part to avoid hot shards.
+{{</tip>}}
+
+### Put a bucket in front of the popular column
+
+If queries supply only the zip code, or need the people in a zip code in name order, neither of the previous indexes helps. Instead, put a bucket column in front of the zip code:
+
+```sql
+create index idx_zip5 on census((yb_hash_code(id) % 3) ASC, zipcode ASC, name ASC) include(id)
+  split at values ((1), (2));
+```
+
+The people in each zip code are now spread across three tablets. When the planner uses this index, a query for one zip code reads its share from each tablet and merges the results, so a query such as the following still returns rows in name order without a sort:
+
+```sql
+select id, name from census where zipcode=94085 order by name limit 5;
+```
+
+A query that supplies both the zip code and the name also uses this index.
+
+The trade-off is that every query for a zip code now reads from all three tablets instead of one. Choose enough buckets to spread the load, and no more. For details, see [Bucket-based indexes](../bucket-based-index-ysql/).
+
+{{<tip title="Remember">}}
+To spread reads of a popular value and keep them in order, put a bucket column in front of it.
 {{</tip>}}

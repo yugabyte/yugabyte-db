@@ -708,7 +708,9 @@ Default: `20000`
 
 Sets the maximum batch size per transaction when using [COPY FROM](../../../api/ysql/the-sql-language/statements/cmd_copy/).
 
-#### Bucket-based index scan optimization
+#### Merge scan
+
+These parameters control [merge scan](/stable/architecture/query-layer/merge-scan/), which reads several ordered ranges of an index, such as the values of an IN list or the buckets of a [bucket-based index](/stable/develop/data-modeling/bucket-based-index-ysql/), and merges them in order. Merge scan also requires the cost-based optimizer to be set to `on` ([yb_enable_cbo](#yb-enable-cbo)).
 
 ##### yb_enable_derived_equalities
 
@@ -717,7 +719,7 @@ Sets the maximum batch size per transaction when using [COPY FROM](../../../api/
 Default: `false`
 {{% /tags/wrap %}}
 
-Enables derivation of additional equalities for columns that are generated or computed using an expression. Used for [bucket-based indexes](../../../develop/data-modeling/bucket-based-index-ysql/).
+For a stored generated column or an expression index column, computes the column's value from equality conditions on the columns it's computed from, and adds that value to the index condition. A point lookup on a bucket-based index then reads one bucket. Doesn't require the cost-based optimizer.
 
 ##### yb_enable_derived_saops
 
@@ -726,7 +728,7 @@ Enables derivation of additional equalities for columns that are generated or co
 Default: `false`
 {{% /tags/wrap %}}
 
-Enable derivation of IN clauses for columns generated or computed using a `yb_hash_code` expression. Such derivation is only done for index paths that consider bucket-based merge. Disabled if `yb_max_merge_scan_streams` is 0.
+For an index column defined as `yb_hash_code(...) % N`, either as an index expression or as a stored generated column, adds the condition `IN (0, 1, ..., N-1)`, so that merge scan reads every bucket without the query listing them. Has no effect when `yb_max_merge_scan_streams` is 0.
 
 ##### yb_max_merge_scan_streams
 
@@ -735,17 +737,17 @@ Enable derivation of IN clauses for columns generated or computed using a `yb_ha
 Default: `0`
 {{% /tags/wrap %}}
 
-Maximum number of buckets to process in parallel. A value greater than 0 enables bucket-based merge (used for [bucket-based indexes](../../../develop/data-modeling/bucket-based-index-ysql/)). Disabled if the cost-based optimizer is not enabled (`yb_enable_cbo=false`). Recommended value is 64.
+Maximum number of streams that [merge scan](/stable/architecture/query-layer/merge-scan/) reads and merges in one index scan. Each combination of values that the query allows for the stream key columns, the index columns in front of or between the ORDER BY columns, is one stream. The number of streams is the product of the IN-list sizes on those columns, counting a bucket column as one value per bucket. If a query needs more streams, the planner doesn't use merge scan for it. 0 disables merge scan; set it to 64 to use merge scan. Range is 0 to 1024.
+
+In v2025.2.1.0 and v2025.2.2.0, this parameter is named `yb_max_saop_merge_streams`.
 
 ##### yb_max_saop_merge_streams
 
 {{% tags/wrap %}}
 {{<tags/feature/deprecated>}}
-{{<tags/feature/ea idea="2275">}}
-Default: `0`
 {{% /tags/wrap %}}
 
-Deprecated in v2025.2.3.0. Use [yb_max_merge_scan_streams](#yb-max-merge-scan-streams) instead.
+Deprecated in v2025.2.3.0. Earlier name of [yb_max_merge_scan_streams](#yb-max-merge-scan-streams); setting either name sets the same parameter.
 
 ##### yb_refresh_matview_in_place
 

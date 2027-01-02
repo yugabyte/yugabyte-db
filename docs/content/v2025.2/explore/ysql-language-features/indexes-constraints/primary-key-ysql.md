@@ -52,7 +52,7 @@ PRIMARY KEY (columns)
 --          [CLUSTERING]
 ```
 
-The order of the keys matters a lot in range sharding. The data is distributed and ordered based on the first column, and for rows with the same first column, the rows are ordered on the second column, and so on.
+The order of the keys matters a lot in range sharding. The data is distributed and ordered based on the first column, and for rows with the same first column, the rows are ordered on the second column, and so on. If the first column increases with each insert, such as a timestamp, all inserts go to the same tablet; to spread them while keeping the order, use a [bucket-based primary key](/stable/develop/data-modeling/bucket-based-index-ysql/#create-a-bucket-based-index).
 
 ## Setup
 

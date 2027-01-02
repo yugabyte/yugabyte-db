@@ -19,7 +19,7 @@ The following sections describe how you can leverage common data models to desig
 
 ## Time series
 
-The time series data model meets the special needs of large event data scenarios for preserving event ordering and massive storage. The time series is effectively a sequence of events or messages ordered by time. The event data can be variable in size and YugabyteDB handles large amounts of data excellently. In YugabyteDB, the data is sorted and written sequentially to disk. When retrieving data by row key and then by range, you get a fast and efficient access pattern, due to minimal disk seeks. time series data is an excellent fit for this type of pattern.
+The time series data model meets the special needs of large event data scenarios for preserving event ordering and massive storage. The time series is effectively a sequence of events or messages ordered by time. The event data can be variable in size and YugabyteDB handles large amounts of data excellently. In YugabyteDB, the data is sorted and written sequentially to disk. When retrieving data by row key and then by range, you get a fast and efficient access pattern, due to minimal disk seeks. time series data is an excellent fit for this type of pattern. Because time always increases, the patterns also show how to spread inserts across tablets so that the newest data doesn't concentrate on one tablet.
 
 A good example would be the speed sensor in a car that tracks the speed of a car and sends the data to a remote system for tracking.
 

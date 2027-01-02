@@ -22,8 +22,6 @@ Use the EXPLAIN statement to show the execution plan for a statement. If the ANA
 The EXPLAIN statement is designed to work primarily for DML statements (for example, SELECT, INSERT, and so on). DDL statements are _not_ explainable and in cases where DDL and DML are combined, the EXPLAIN statement shows only an approximation. For example, EXPLAIN on `SELECT * FROM <TABLE-1> INTO <TABLE-2>` provides only an approximation as INTO is a DDL statement.
 {{</ warning >}}
 
-If you are using bucket-based scan optimizations, EXPLAIN output includes additional fields. Refer to [Bucket-based indexes](../../../../../develop/data-modeling/bucket-based-index-ysql/).
-
 ## Syntax
 
 {{%ebnf%}}
@@ -42,6 +40,8 @@ Execute the statement and show actual run times and other statistics (default: `
 ### VERBOSE
 
 Present more details about the plan, such as the output column list for each node in the plan tree, schema-qualify table and function names, ensure labeling variables in expressions with their range table alias, and consistently indicate the name of each trigger for which statistics are shown (default: `FALSE`).
+
+For an index scan that uses a [merge scan](../../../../../architecture/query-layer/merge-scan/#read-the-explain-output), VERBOSE also shows Merge Cond, the condition that defines the streams being merged.
 
 ### BUFFERS
 

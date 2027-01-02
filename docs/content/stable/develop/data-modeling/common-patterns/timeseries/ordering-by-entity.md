@@ -2,7 +2,7 @@
 title: Order by time per entity
 headerTitle: Order by time per entity
 linkTitle: Ordering by time per entity
-description: Keep entity data together using Entity-wise or Bucket-based ordering
+description: Keep each entity's data together in time order, and spread a busy entity across tablets with buckets
 headcontent: Keep entity data together in a time series data model
 tags:
   other: ysql
@@ -16,7 +16,7 @@ type: docs
 
 In a time series data model, to enforce that all data for an entity stays together while maintaining the timestamp-based ordering, you have to distribute the data by the entity and order it by time.
 
-The following sections describe how to order by entity with a few examples.
+The following sections describe how to order by entity, and how to spread the data of an entity that is too busy for one tablet.
 
 ## Setup
 
@@ -74,25 +74,25 @@ SELECT * FROM entity_order1 WHERE car = 'car-1' ;
 
 The data for `car-1` is automatically sorted without explicitly asking for ordering. In addition, all the data for a specific car (`car-1` in this case) will be located in the same tablet because you have defined the data to be distributed on the hash of `car` (`PRIMARY KEY(car HASH, ts ASC)`).
 
-Distributing the data by the entity (`car`) and ordering the data by timestamp for each entity solves the problem of keeping data together for an entity and at the same time maintains a global distribution across different entities across the different tablets. But this could lead to a hot shard problem if there are too many operations on the same car.
+Distributing the data by the entity (`car`) and ordering the data by timestamp for each entity solves the problem of keeping data together for an entity and at the same time maintains a global distribution across different entities across the different tablets. With many entities, this is usually the right design.
+
+However, every insert and query for one car goes to the one tablet that holds that car. If a single car receives more inserts or reads than one tablet can handle, that tablet becomes a [hot shard](../../../hot-shards-ysql/).
 
 ## Bucket-based distribution
 
-One way to overcome the problem of hot shards is to use bucket-based distribution.
+When a single entity is too busy for one tablet, spread its data with bucket-based distribution.
 
-Bucketing allows you to distribute your data on a specific entity and at the same time keep the data ordered in the entity. The idea is to split the entities' data into buckets and distribute the buckets. To understand this, modify the preceding table to add a `bucketid`, as follows:
+Bucketing splits each car's data across several tablets while keeping it ordered by time. Add a bucket column computed from `ts`, and make it the first column of the primary key, followed by `car` and `ts`. This is a [bucket-based index](../../../bucket-based-index-ysql/) on the primary key, presplit so that each of the three buckets has its own tablet:
 
 ```sql
 CREATE TABLE entity_order2 (
-    ts timestamp,/* time at which the event was generated */
-    car varchar, /* name of the car */
-    speed int,   /* speed of your car */
-    bucketid smallint DEFAULT floor(random()*8), /* bucket id*/
-    PRIMARY KEY((car, bucketid) HASH, ts ASC)
-) SPLIT INTO 3 TABLETS;
+    ts timestamp,  /* time at which the event was generated */
+    car varchar,   /* name of the car */
+    speed int,     /* speed of your car */
+    bucketid int GENERATED ALWAYS AS (yb_hash_code(ts) % 3) STORED,
+    PRIMARY KEY (bucketid ASC, car ASC, ts ASC)
+) SPLIT AT VALUES ((1), (2));
 ```
-
-This adds a `bucketid` to your data, consisting of a random number between `0` and `7`, and which you will use to distribute the data on the entity and `bucketid`.
 
 Add the same data to the new table as follows:
 
@@ -103,92 +103,78 @@ INSERT INTO entity_order2 (ts, car, speed)
             FROM generate_series(1,100) AS id);
 ```
 
-Because the default value of `bucketid` is set to `floor(random()*8)`, you do not have to explicitly insert the value.
-
-Retrieve the data from the table as follows:
+The database computes `bucketid` for each row, so you don't insert it. The data for `car-1` is now spread across all three buckets:
 
 ```sql
-SELECT * FROM entity_order2;
+SELECT bucketid, count(*) FROM entity_order2 WHERE car = 'car-1' GROUP BY bucketid ORDER BY bucketid;
+```
+
+```output
+ bucketid | count
+----------+-------
+        0 |    14
+        1 |    14
+        2 |    23
+```
+
+Within each bucket, a car's rows are ordered by `ts`, so a query without ORDER BY returns them bucket by bucket:
+
+```sql
+SELECT * FROM entity_order2 WHERE car = 'car-1' LIMIT 7;
 ```
 
 ```output
          ts          |  car  | speed | bucketid
 ---------------------+-------+-------+----------
- 2023-07-01 00:00:06 | car-1 |     4 |        7
- 2023-07-01 00:00:09 | car-1 |    55 |        7
-...
- 2023-07-01 00:00:53 | car-1 |     5 |        7
- 2023-07-01 00:01:05 | car-1 |     9 |        7
- 2023-07-01 00:00:14 | car-2 |    29 |        1
-...
- 2023-07-01 00:01:00 | car-1 |    24 |        2
- 2023-07-01 00:01:37 | car-1 |    13 |        2
- 2023-07-01 00:00:11 | car-2 |    30 |        6
- 2023-07-01 00:00:30 | car-2 |    30 |        6
-...
- 2023-07-01 00:01:35 | car-2 |    14 |        6
- 2023-07-01 00:00:31 | car-2 |    55 |        0
- 2023-07-01 00:00:44 | car-2 |    45 |        0
+ 2023-07-01 00:00:06 | car-1 |    53 |        0
+ 2023-07-01 00:00:07 | car-1 |     3 |        0
+ 2023-07-01 00:00:13 | car-1 |    28 |        0
+ 2023-07-01 00:00:14 | car-1 |    40 |        0
+ 2023-07-01 00:00:34 | car-1 |    49 |        0
+ 2023-07-01 00:00:45 | car-1 |     4 |        0
+ 2023-07-01 00:00:50 | car-1 |    29 |        0
 ```
 
-Now the data for each car is split into buckets, the data in each bucket is ordered by `ts`, and the buckets are distributed across different tablets.
-
-Because the query planner does not know about the different values of `bucketid`, it must perform a sequential scan for the preceding query. To efficiently retrieve all the data for a specific car, say `car-1`, modify the query to explicitly call out the buckets as follows:
+Add ORDER BY to get the car's rows in time order. You don't need to list the buckets in the query:
 
 ```sql
-SELECT * FROM entity_order2
-    WHERE car='car-1' AND bucketid IN (0,1,2,3,4,5,6,7);
+SELECT * FROM entity_order2 WHERE car = 'car-1' ORDER BY ts LIMIT 7;
 ```
 
 ```output
          ts          |  car  | speed | bucketid
 ---------------------+-------+-------+----------
- 2023-07-01 00:00:21 | car-1 |    45 |        7
- 2023-07-01 00:00:22 | car-1 |     9 |        7
- 2023-07-01 00:00:37 | car-1 |    32 |        7
- 2023-07-01 00:00:41 | car-1 |    51 |        7
- 2023-07-01 00:00:57 | car-1 |    50 |        7
- 2023-07-01 00:01:09 | car-1 |    59 |        7
- 2023-07-01 00:01:23 | car-1 |    54 |        7
+ 2023-07-01 00:00:03 | car-1 |    17 |        1
+ 2023-07-01 00:00:05 | car-1 |    14 |        2
+ 2023-07-01 00:00:06 | car-1 |    53 |        0
+ 2023-07-01 00:00:07 | car-1 |     3 |        0
+ 2023-07-01 00:00:08 | car-1 |    25 |        1
+ 2023-07-01 00:00:09 | car-1 |     3 |        1
+ 2023-07-01 00:00:13 | car-1 |    28 |        0
 ```
 
-This enables the query planner to use the primary index on `car, bucketid`, as now it knows the values for `car` and the `bucketid` to look for.
+The query plan shows that the database read the car's rows from each bucket in order and merged them, without a sort:
 
 ```sql
-EXPLAIN ANALYZE SELECT * FROM entity_order2 WHERE car='car-1' AND bucketid IN (0,1,2,3,4,5,6,7);
+EXPLAIN (ANALYZE, COSTS off) SELECT * FROM entity_order2 WHERE car = 'car-1' ORDER BY ts LIMIT 7;
 ```
 
 ```sql{.nocopy}
-                                                              QUERY PLAN
-------------------------------------------------------------------------------------------------------------------------------
- Index Scan using entity_order2_pkey on entity_order2  (cost=0.00..16.25 rows=100 width=46) (actual time=1.534..1.562 rows=49 loops=1)
-   Index Cond: (((car)::text = 'car-1'::text) AND (bucketid = ANY ('{0,1,2,3,4,5,6,7}'::integer[])))
- Planning Time: 0.129 ms
- Execution Time: 1.624 ms
- Peak Memory Usage: 8 kB
+ Limit (actual time=0.663..0.666 rows=7 loops=1)
+   ->  Index Scan using entity_order2_pkey on entity_order2 (actual time=0.662..0.664 rows=7 loops=1)
+         Index Cond: (((car)::text = 'car-1'::text) AND (bucketid = ANY ('{0,1,2}'::integer[])))
+         Merge Sort Key: ts
+         Merge Stream Key: bucketid, car
+         Merge Streams: 3
+ Planning Time: 0.051 ms
+ Execution Time: 0.711 ms
+ Peak Memory Usage: 72 kB
 ```
 
-You can see that the data is not truly sorted in the result set. This is because the data is ordered only in each bucket. Add the `order by` clause to your original query as follows:
-
-```sql
-SELECT * FROM entity_order2 WHERE car='car-1' AND bucketid IN (0,1,2,3,4,5,6,7) ORDER BY ts ASC;
-```
-
-```output
-         ts          |  car  | speed | bucketid
----------------------+-------+-------+----------
- 2023-07-01 00:00:01 | car-1 |    57 |        4
- 2023-07-01 00:00:03 | car-1 |     7 |        5
- 2023-07-01 00:00:04 | car-1 |    58 |        6
- 2023-07-01 00:00:07 | car-1 |    48 |        3
- 2023-07-01 00:00:08 | car-1 |    43 |        2
- 2023-07-01 00:00:12 | car-1 |    60 |        1
- 2023-07-01 00:00:13 | car-1 |    20 |        2
-```
-
-Now you can see that the data is correctly ordered on `ts`.
+The trade-off is that every query for one car now reads from all three tablets instead of one. Use bucket-based distribution when the load of a single entity is the bottleneck, not as the default for entity data.
 
 ## Learn more
 
-- [Avoiding hotspots on Range-based data](https://www.yugabyte.com/blog/distributed-databases-hotspots-range-based-indexes/)
-- [Pagination for Distributed and Ordered data](https://www.yugabyte.com/blog/optimize-pagination-distributed-data-maintain-ordering/)
+- [Bucket-based indexes](../../../bucket-based-index-ysql/)
+- [Avoiding hotspots](../../../hot-shards-ysql/)
+- [Merge scan](../../../../../architecture/query-layer/merge-scan/)

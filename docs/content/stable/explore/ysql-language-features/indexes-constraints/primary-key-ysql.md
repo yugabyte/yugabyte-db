@@ -55,7 +55,7 @@ PRIMARY KEY (columns)
 --          [CLUSTERING]
 ```
 
-The order of the keys matters a lot in range sharding. The data is distributed and ordered based on the first column, and for rows with the same first column, the rows are ordered on the second column, and so on.
+The order of the keys matters a lot in range sharding. The data is distributed and ordered based on the first column, and for rows with the same first column, the rows are ordered on the second column, and so on. If the first column increases with each insert, such as a timestamp, all inserts go to the same tablet; to spread them while keeping the order, use a [bucket column](#bucket-column-in-the-primary-key).
 
 ## Setup
 
@@ -132,6 +132,31 @@ CREATE TABLE census(
    PRIMARY KEY(id, name ASC)
 );
 ```
+
+## Bucket column in the primary key
+
+If the first column of a range-sharded key increases with each insert, such as an ID from a sequence or an insert timestamp, every insert goes to the tablet that holds the highest values. To spread those inserts and still keep rows in order, start the primary key with a bucket column:
+
+```sql
+CREATE TABLE census(
+   id int,
+   name varchar(255),
+   ...
+   bucket int GENERATED ALWAYS AS (yb_hash_code(id) % 3) STORED,
+   PRIMARY KEY(bucket ASC, id ASC)
+) SPLIT AT VALUES ((1), (2));
+```
+
+Queries don't refer to the bucket. The query planner recognizes the bucket column, reads each bucket in order and merges the results for ordered queries, and reads only one bucket for a lookup such as `id = 5`.
+
+Keep the following in mind when you use a bucket column in a primary key:
+
+- Define the bucket as a `GENERATED ALWAYS AS (yb_hash_code(<columns>) % <buckets>) STORED` column of type `int`, with a positive integer constant. The planner doesn't recognize other forms, or a bucket column filled by a DEFAULT expression or by the application.
+- Compute the bucket only from columns that are also in the primary key. Uniqueness applies to the whole key, including the bucket, so a bucket computed from another column could let two rows with the same key values land in different buckets, and both would be accepted.
+- Use `SPLIT AT VALUES` at the bucket values to give each bucket its own tablet. Without it, the table starts as a single tablet.
+- Choose the number of buckets with care. Ordered and range queries read every bucket, so more buckets spread inserts further but make those queries read more. Changing the number later requires a [table rewrite](../../../../api/ysql/the-sql-language/statements/ddl_alter_table/#alter-table-operations-that-involve-a-table-rewrite).
+
+For more information, see [Bucket-based indexes](../../../../develop/data-modeling/bucket-based-index-ysql/).
 
 ## Adding via a CONSTRAINT
 

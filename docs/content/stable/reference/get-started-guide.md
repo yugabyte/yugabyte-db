@@ -132,6 +132,9 @@ Find resources for getting started, migrating existing databases, using your dat
 
 ### Hotspots
 
+[Bucket-based indexes](/stable/develop/data-modeling/bucket-based-index-ysql/)
+: Distribute writes on timestamps and other increasing columns, and keep ordered reads fast.
+
 [How to Avoid Hotspots](https://www.yugabyte.com/blog/distributed-databases-hotspots-range-based-indexes/)
 : Avoid hotspots in distributed databases by using application-level sharding to distribute writes across multiple nodes.
 

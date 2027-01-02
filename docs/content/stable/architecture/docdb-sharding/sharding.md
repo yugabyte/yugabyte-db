@@ -119,4 +119,27 @@ At scale, range sharding leads to a number of issues in practice, some of which 
 
 Firstly, when starting with a single shard implies only a single node is taking all the user queries. This often results in a database warming problem, where all queries are handled by a single node even if there are multiple nodes in the cluster. The user would have to wait for enough splits to happen and these shards to get redistributed before all nodes in the cluster can be used, creating an issue in production workloads. This can be mitigated in some cases where the distribution of keys is known ahead of time by presplitting the table into multiple shards, however this is hard in practice.
 
-Secondly, globally ordering keys across all the shards often generates hot spots, with some shards getting significantly more activity than others and the node hosting these shards becoming overloaded relatively to other nodes. While hot spots can be mitigated to some extent with active load balancing, this does not always work in practice because by the time hot shards are redistributed across nodes, the workload could change and introduce new hot spots.
+Secondly, globally ordering keys across all the shards often generates hot spots, with some shards getting significantly more activity than others and the node hosting these shards becoming overloaded relatively to other nodes. While hot spots can be mitigated to some extent with active load balancing, this does not always work in practice because by the time hot shards are redistributed across nodes, the workload could change and introduce new hot spots. For keys that increase with each insert, such as timestamps, see [Bucket-based range sharding](#bucket-based-range-sharding).
+
+### Bucket-based range sharding
+
+A bucket-based key addresses both disadvantages for range-sharded data whose key increases with each insert. The key starts with a bucket column computed as `yb_hash_code(<columns>) % N`, followed by the ordered columns. Each bucket is its own contiguous range, and rows within a bucket are stored in key order.
+
+- **Hot spots.** New rows go to N buckets instead of to the one tablet that holds the newest keys, so inserts and reads of recent rows are spread across N tablets.
+- **Warming.** The bucket values, 0 to N-1, are known ahead of time, so the table or index can be presplit at those values with one tablet per bucket from the start.
+
+The following example shows a YSQL table with a bucket-based primary key:
+
+```postgres
+CREATE TABLE events (
+    id bigint NOT NULL,
+    created_at timestamptz NOT NULL,
+    payload text,
+    bucket int GENERATED ALWAYS AS (yb_hash_code(created_at) % 3) STORED,
+    PRIMARY KEY (bucket ASC, created_at DESC, id ASC)
+) SPLIT AT VALUES ((1), (2));
+```
+
+Queries don't refer to the bucket. For a query that reads rows in key order, the query planner reads each bucket in order and merges the results with a [merge scan](../../query-layer/merge-scan/). A lookup of one key value reads only the bucket that holds it.
+
+The trade-off is that an ordered query reads from every bucket instead of from one range. For more information, see [Bucket-based indexes](../../../develop/data-modeling/bucket-based-index-ysql/).

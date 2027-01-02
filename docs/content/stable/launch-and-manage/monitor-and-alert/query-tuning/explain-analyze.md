@@ -38,6 +38,7 @@ The output is effectively the plan tree followed by a summary of timing and coun
   - _Index Name_: If applicable, the name of the index being used.
   - _Sort Key_: The key used for sorting if a sort operation is involved.
   - _Sort Method_: The sorting algorithm used (for example, _quicksort_, _mergesort_, and so on.)
+  - _Merge Sort Key_, _Merge Stream Key_, and _Merge Streams_: Shown on an index scan that uses a [merge scan](../../../../architecture/query-layer/merge-scan/#read-the-explain-output), which reads several ordered parts of an index and merges them instead of sorting, as for IN lists and [bucket-based indexes](../../../../develop/data-modeling/bucket-based-index-ysql/). With the VERBOSE option, _Merge Cond_ is also shown.
 - **Timings**: At the end of the plan tree, YugabyteDB will add multiple time taken metrics when the [DIST](../../../../api/ysql/the-sql-language/statements/perf_explain/#dist) option is specified. These are aggregate times across all plan nodes. Some of them are,
   - _Planning Time_: The time taken in milliseconds for the [query planner](../../../../architecture/query-layer/#planner) to design the plan tree. Usually this value is higher the first time a query is executed. During subsequent runs, this time will be low as the plans are cached and re-used.
   - _Execution Time_: The total time taken in milliseconds for the query to execute. This includes all table/index read/write times.

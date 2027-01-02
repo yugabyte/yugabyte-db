@@ -81,6 +81,8 @@ For every row inserted, user IDs are automatically generated as 100, 200,300, an
 Use serial for basic use cases and opt for sequences when you need more control over the sequence behavior, need to share a sequence between multiple tables or columns, or require custom incrementing logic.
 {{</tip>}}
 
+The serial and sequence examples use the default primary key, `PRIMARY KEY(id)`, which is hash-sharded, so new IDs are spread across tablets. If you declare a generated ID as `ASC` instead, each new row has the highest ID so far, and every insert goes to the same tablet. For how to keep IDs in order and still spread inserts, see [Ever-increasing keys](../hot-shards-ysql/#ever-increasing-keys).
+
 ## Existing columns as primary keys
 
 To illustrate how to choose existing columns as primary keys, first create a sample census schema.
@@ -176,6 +178,8 @@ You will see an output similar to the following:
 ```
 
 11 rows were quickly retrieved as the data is stored sorted on the `id` column. So range scans are also fast.
+
+This design works well when IDs aren't assigned in increasing order, as in this census. If new rows get increasing IDs, for example from a sequence, every insert goes to the tablet that holds the highest IDs, and that tablet becomes a [hot shard](../hot-shards-ysql/#ever-increasing-keys). To spread those inserts and keep fast range scans on ID, start the primary key with a bucket column. For more information, see [Bucket-based indexes](../bucket-based-index-ysql/).
 
 ### Name as the primary key
 

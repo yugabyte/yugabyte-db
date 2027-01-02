@@ -52,6 +52,8 @@ For example, if the primary key specification is `PRIMARY KEY ((a, b) HASH, c DE
 
 If the primary key specification is `PRIMARY KEY(a, b)`, then column `a` is used to hash partition the table, and rows that share the same value for `a` are stored in ascending order of their value for `b`.
 
+If the leading range column increases with each insert, such as a creation timestamp or a sequence, every insert goes to the tablet that holds the newest values. To spread those inserts and still read rows in order, lead the primary key with a bucket column: a [stored generated column](#stored-generated-columns) computed as `yb_hash_code(<columns>) % <buckets>`, declared as `int`. Compute the bucket only from columns that are also in the primary key, so that uniqueness still applies to the key columns. For an example, see [Table with a bucket column in the primary key](#table-with-a-bucket-column-in-the-primary-key). For more information, see [Bucket-based indexes](../../../../../develop/data-modeling/bucket-based-index-ysql/).
+
 {{<note title="Tables always have a primary key">}}
 
 PostgreSQL's table storage is heap-oriented—so a table with no primary key is viable. However YugabyteDB's table storage is index-oriented (see [DocDB Persistence](../../../../../architecture/docdb)), so a table isn't viable without a primary key.
@@ -129,7 +131,7 @@ Note that the [INSERT](../dml_insert/) command can only accommodate one override
 
 ### Stored generated columns
 
-A stored generated column is computed when it is written (inserted or updated) and occupies storage as if it were a normal column. A generated column cannot be written to directly. In INSERT or UPDATE commands, a value cannot be specified for a generated column, but the keyword DEFAULT may be specified. This feature is particularly useful for scenarios requiring precomputed values for indexing, sorting, or filtering, as it reduces computation overhead during queries.
+A stored generated column is computed when it is written (inserted or updated) and occupies storage as if it were a normal column. A generated column cannot be written to directly. In INSERT or UPDATE commands, a value cannot be specified for a generated column, but the keyword DEFAULT may be specified. This feature is particularly useful for scenarios requiring precomputed values for indexing, sorting, or filtering, as it reduces computation overhead during queries. For example, a stored generated column can hold the bucket in a [primary key with a bucket column](#table-with-a-bucket-column-in-the-primary-key).
 
 Several restrictions apply to the definition of generated columns and tables involving generated columns:
 
@@ -197,6 +199,8 @@ In the example above, there are three split points and so four tablets will be c
 - tablet 2: `a=100, b=<lowest>` to `a=200, b=<lowest>`
 - tablet 3: `a=200, b=<lowest>` to `a=200, b=5`
 - tablet 4: `a=200, b=5` to `a=<highest>, b=<highest>`
+
+To give each bucket of a primary key with a [bucket column](../../../../../develop/data-modeling/bucket-based-index-ysql/) its own tablet, split at the bucket values. For example, a primary key whose first column is a bucket with values 0 to 2 uses `SPLIT AT VALUES ((1), (2))`. For a complete example, see [Table with a bucket column in the primary key](#table-with-a-bucket-column-in-the-primary-key).
 
 ### COLOCATION
 
@@ -266,6 +270,41 @@ yugabyte=# CREATE TABLE range(k1 int,
                               v2 text,
                               PRIMARY KEY (k1 ASC, k2 DESC));
 ```
+
+### Table with a bucket column in the primary key
+
+In the following table, rows are stored in `created_at` order, but inserts are spread across three tablets. The `bucket` column is computed from `created_at`, which is also in the primary key, and `SPLIT AT VALUES` gives each bucket its own tablet.
+
+```plpgsql
+yugabyte=# CREATE TABLE events (
+               id bigint NOT NULL,
+               created_at timestamptz NOT NULL,
+               payload text,
+               bucket int GENERATED ALWAYS AS (yb_hash_code(created_at) % 3) STORED,
+               PRIMARY KEY (bucket ASC, created_at DESC, id ASC)
+           ) SPLIT AT VALUES ((1), (2));
+```
+
+Queries don't refer to the bucket. To return the newest rows, the planner reads each bucket in `created_at` order and merges the results with a [merge scan](../../../../../architecture/query-layer/merge-scan/), with no sort:
+
+```plpgsql
+yugabyte=# EXPLAIN (COSTS OFF) SELECT * FROM events ORDER BY created_at DESC LIMIT 10;
+```
+
+```output
+                        QUERY PLAN
+-----------------------------------------------------------
+ Limit
+   ->  Index Scan using events_pkey on events
+         Index Cond: (bucket = ANY ('{0,1,2}'::integer[]))
+         Merge Sort Key: created_at DESC
+         Merge Stream Key: bucket
+         Merge Streams: 3
+```
+
+A lookup of one `created_at` value reads only the bucket that holds it, because the planner computes the bucket from the value.
+
+Choose the number of buckets with care: changing it later requires a [table rewrite](../ddl_alter_table/#alter-table-operations-that-involve-a-table-rewrite).
 
 ### Table with check constraint
 
