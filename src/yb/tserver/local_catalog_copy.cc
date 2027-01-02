@@ -15,24 +15,33 @@
 
 #include <algorithm>
 
+#include "yb/cdc/cdc_service.pb.h"
+
 #include "yb/common/constants.h"
+#include "yb/common/wire_protocol.h"
 
 
 #include "yb/master/master_admin.pb.h"
 #include "yb/master/master_admin.proxy.h"
 #include "yb/master/sys_catalog_constants.h"
 
+#include "yb/rpc/lightweight_message.h"
 #include "yb/rpc/rpc_controller.h"
 
 #include "yb/server/server_base.pb.h"
 #include "yb/server/server_base.proxy.h"
 
+#include "yb/tablet/operations/change_metadata_operation.h"
 #include "yb/tablet/tablet_peer.h"
+#include "yb/tablet/write_query.h"
 
 #include "yb/tserver/master_leader_poller.h"
 #include "yb/tserver/tablet_server.h"
+#include "yb/tserver/tserver.messages.h"
 #include "yb/tserver/ts_tablet_manager.h"
+#include "yb/tserver/xcluster_write_interface.h"
 
+#include "yb/util/async_util.h"
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
 #include "yb/util/metrics.h"
@@ -48,6 +57,15 @@ DEFINE_RUNTIME_uint32(local_catalog_bootstrap_retry_max_backoff_ms, 30000,
 DEFINE_RUNTIME_uint32(local_catalog_master_rpc_timeout_ms, 30000,
     "Timeout of the requests the tserver's copy of the system catalog sends to master while it "
     "bootstraps.");
+
+DEFINE_RUNTIME_uint32(local_catalog_apply_write_timeout_ms, 60000,
+    "Timeout for one write of pushed records into the tserver-local catalog copy.");
+
+DEFINE_test_flag(bool, local_catalog_inject_apply_error, false,
+    "Make every ApplyBatch call return an error, for testing.");
+
+DEFINE_test_flag(bool, local_catalog_pause_apply, false,
+    "Pause at the start of ApplyBatch until the flag is cleared, for testing concurrent pushes.");
 
 DEFINE_test_flag(bool, local_catalog_skip_copy, false,
     "Do not create the tserver's copy of the system catalog even when enable_local_tserver_catalog "
@@ -70,6 +88,16 @@ METRIC_DEFINE_counter(server, local_catalog_bootstraps,
 METRIC_DEFINE_counter(server, local_catalog_bootstrap_attempts,
     "Local catalog bootstrap attempts", yb::MetricUnit::kOperations,
     "Number of downloads of the master's system catalog tablet the tserver started.");
+METRIC_DEFINE_counter(server, local_catalog_apply_batches,
+    "Local catalog apply batches", yb::MetricUnit::kOperations,
+    "Number of WAL batches applied to the tserver's local catalog copy.");
+METRIC_DEFINE_counter(server, local_catalog_apply_errors,
+    "Local catalog apply errors", yb::MetricUnit::kOperations,
+    "Number of ApplyBatch failures on the tserver's local catalog copy.");
+METRIC_DEFINE_gauge_uint64(server, local_catalog_apply_safe_time_lag_ms,
+    "Local catalog apply safe time lag", yb::MetricUnit::kMilliseconds,
+    "Milliseconds between the wall clock and the safe time the tserver's local catalog copy "
+    "has certified, as of its last push.");
 
 using namespace std::literals;
 
@@ -90,11 +118,18 @@ struct LocalCatalogCopy::Metrics {
   explicit Metrics(const scoped_refptr<MetricEntity>& entity)
       : state(METRIC_local_catalog_copy_state.Instantiate(entity, 0)),
         bootstraps(METRIC_local_catalog_bootstraps.Instantiate(entity)),
-        bootstrap_attempts(METRIC_local_catalog_bootstrap_attempts.Instantiate(entity)) {}
+        bootstrap_attempts(METRIC_local_catalog_bootstrap_attempts.Instantiate(entity)),
+        apply_batches(METRIC_local_catalog_apply_batches.Instantiate(entity)),
+        apply_errors(METRIC_local_catalog_apply_errors.Instantiate(entity)),
+        apply_safe_time_lag_ms(
+            METRIC_local_catalog_apply_safe_time_lag_ms.Instantiate(entity, 0)) {}
 
   scoped_refptr<AtomicGauge<int64_t>> state;
   scoped_refptr<Counter> bootstraps;
   scoped_refptr<Counter> bootstrap_attempts;
+  scoped_refptr<Counter> apply_batches;
+  scoped_refptr<Counter> apply_errors;
+  scoped_refptr<AtomicGauge<uint64_t>> apply_safe_time_lag_ms;
 };
 
 LocalCatalogCopy::LocalCatalogCopy(TabletServer* server, TSTabletManager* tablet_manager)
@@ -162,22 +197,114 @@ void LocalCatalogCopy::CompleteShutdown() {
   }
 }
 
+// NO_THREAD_SAFETY_ANALYSIS: uses unique_lock with explicit unlock/relock, which the analysis
+// does not track correctly.
 Status LocalCatalogCopy::HandlePush(
-    const PushCatalogChangesRequestPB& req, PushCatalogChangesResponsePB* resp) {
-  std::lock_guard lock(mutex_);
+    const PushCatalogChangesRequestPB& req, PushCatalogChangesResponsePB* resp)
+    NO_THREAD_SAFETY_ANALYSIS {
+  std::unique_lock lock(mutex_);
   switch (state_) {
     case LocalCatalogCopyState::kAbsent: [[fallthrough]];
     case LocalCatalogCopyState::kBootstrapping:
       resp->set_code(PushCatalogChangesResponsePB::BOOTSTRAPPING);
       OpId(0, 0).ToPB(resp->mutable_applied_op_id());
       return Status::OK();
-    case LocalCatalogCopyState::kOpen:
-      resp->set_code(PushCatalogChangesResponsePB::NO_COPY);
-      return Status::OK();
     case LocalCatalogCopyState::kStopped:
       return STATUS(ServiceUnavailable, "The local catalog copy is shutting down");
+    case LocalCatalogCopyState::kOpen:
+      break;
   }
-  FATAL_INVALID_ENUM_VALUE(LocalCatalogCopyState, state_);
+
+  if (req.has_leader_term() && req.leader_term() > newest_seen_leader_term_) {
+    newest_seen_leader_term_ = req.leader_term();
+  }
+
+  if (req.reseed_required()) {
+    // A reseed from a term lower than the highest seen is from a stale leader; ignore it.
+    if (req.has_leader_term() && req.leader_term() < newest_seen_leader_term_) {
+      applied_op_id_.ToPB(resp->mutable_applied_op_id());
+      if (safe_time_.is_valid()) {
+        resp->set_safe_time(safe_time_.ToUint64());
+      }
+      resp->set_code(PushCatalogChangesResponsePB::OK);
+      return Status::OK();
+    }
+    // Set state directly without calling SetState, which would deadlock by re-acquiring mutex_.
+    state_ = LocalCatalogCopyState::kBootstrapping;
+    metrics_->state->set_value(static_cast<int64_t>(state_));
+    reseed_ = true;
+    lock.unlock();
+    stop_cv_.notify_all();
+    OpId(0, 0).ToPB(resp->mutable_applied_op_id());
+    resp->set_code(PushCatalogChangesResponsePB::OK);
+    return Status::OK();
+  }
+
+  const auto to_op_id = OpId::FromPB(req.to_op_id());
+  const auto from_op_id = OpId::FromPB(req.from_op_id());
+
+  // A batch whose to_op_id is strictly behind the copy's position carries no new data; return OK.
+  // When to_op_id == applied_op_id_ the master may be sending a safe-time-only empty batch;
+  // fall through to the apply path so safe_time_ advances.
+  if (to_op_id.index < applied_op_id_.index) {
+    applied_op_id_.ToPB(resp->mutable_applied_op_id());
+    if (safe_time_.is_valid()) {
+      resp->set_safe_time(safe_time_.ToUint64());
+    }
+    resp->set_code(PushCatalogChangesResponsePB::OK);
+    return Status::OK();
+  }
+
+  if (from_op_id != applied_op_id_) {
+    applied_op_id_.ToPB(resp->mutable_applied_op_id());
+    if (safe_time_.is_valid()) {
+      resp->set_safe_time(safe_time_.ToUint64());
+    }
+    resp->set_code(PushCatalogChangesResponsePB::GAP);
+    return Status::OK();
+  }
+
+  // Snapshot the peer and position. After re-locking we verify the position is unchanged: if a
+  // reseed completed mid-apply, ThreadMain would have reset applied_op_id_ to OpId(), which
+  // differs from the snapshot, and we return ServiceUnavailable instead of advancing past a
+  // batch that was written to the now-abandoned peer.
+  const auto snapshot_applied = applied_op_id_;
+  auto peer = peer_;
+  lock.unlock();
+
+  auto apply_status = ApplyBatch(req, peer);
+
+  lock.lock();
+  if (!apply_status.ok()) {
+    metrics_->apply_errors->Increment();
+    return apply_status;
+  }
+
+  if (state_ != LocalCatalogCopyState::kOpen || applied_op_id_ != snapshot_applied) {
+    return STATUS(ServiceUnavailable, "The local catalog copy is no longer open");
+  }
+
+  if (req.records_size() > 0) {
+    metrics_->apply_batches->Increment();
+  }
+  applied_op_id_ = to_op_id;
+  if (req.has_safe_time()) {
+    const auto batch_safe_time = HybridTime(req.safe_time());
+    if (!safe_time_.is_valid() || batch_safe_time > safe_time_) {
+      safe_time_ = batch_safe_time;
+    }
+    const auto now_us = server_->Clock()->Now().GetPhysicalValueMicros();
+    const auto safe_time_us = safe_time_.GetPhysicalValueMicros();
+    const uint64_t lag_ms = now_us > safe_time_us ? (now_us - safe_time_us) / 1000 : 0;
+    metrics_->apply_safe_time_lag_ms->set_value(lag_ms);
+  }
+
+  applied_op_id_.ToPB(resp->mutable_applied_op_id());
+  if (safe_time_.is_valid()) {
+    resp->set_safe_time(safe_time_.ToUint64());
+  }
+  resp->set_code(PushCatalogChangesResponsePB::OK);
+  return Status::OK();
 }
 
 LocalCatalogCopyState LocalCatalogCopy::state() const {
@@ -188,6 +315,11 @@ LocalCatalogCopyState LocalCatalogCopy::state() const {
 OpId LocalCatalogCopy::applied_op_id() const {
   std::lock_guard lock(mutex_);
   return applied_op_id_;
+}
+
+HybridTime LocalCatalogCopy::safe_time() const {
+  std::lock_guard lock(mutex_);
+  return safe_time_;
 }
 
 tablet::TabletPeerPtr LocalCatalogCopy::TEST_tablet_peer() const {
@@ -232,21 +364,54 @@ void LocalCatalogCopy::ThreadMain() {
   };
   while (!Stopping()) {
     auto status = BootstrapAndOpen();
-    if (status.ok()) {
-      LOG_WITH_PREFIX(INFO) << "Local catalog copy is open at " << applied_op_id();
-      break;
+    if (!status.ok()) {
+      if (Stopping()) {
+        break;
+      }
+      LOG_WITH_PREFIX(WARNING) << "Local catalog copy bootstrap failed: " << status;
+      backoff = std::min(backoff, max_backoff());
+      const auto delay = MonoDelta::FromMilliseconds(RandomUniformInt<int64_t>(
+          backoff.ToMilliseconds() / 2, std::max<int64_t>(backoff.ToMilliseconds(), 1)));
+      if (!WaitUnlessStopped(delay)) {
+        break;
+      }
+      backoff = std::min(backoff * 2, max_backoff());
+      continue;
+    }
+
+    LOG_WITH_PREFIX(INFO) << "Local catalog copy is open at " << applied_op_id();
+    backoff = kInitialBackoff;
+
+    // Wait in kOpen until stopped or reseeded.
+    {
+      std::unique_lock lock(mutex_);
+      stop_cv_.wait(lock, [this]() NO_THREAD_SAFETY_ANALYSIS { return Stopping() || reseed_; });
     }
     if (Stopping()) {
       break;
     }
-    LOG_WITH_PREFIX(WARNING) << "Local catalog copy bootstrap failed: " << status;
-    backoff = std::min(backoff, max_backoff());
-    const auto delay = MonoDelta::FromMilliseconds(RandomUniformInt<int64_t>(
-        backoff.ToMilliseconds() / 2, std::max<int64_t>(backoff.ToMilliseconds(), 1)));
-    if (!WaitUnlessStopped(delay)) {
-      break;
+
+    // Reseed: state_ is already kBootstrapping (set by HandlePush under lock).
+    LOG_WITH_PREFIX(INFO) << "Reseeding local catalog copy";
+    tablet::TabletPeerPtr old_peer;
+    {
+      std::lock_guard lock(mutex_);
+      reseed_ = false;
+      old_peer = std::move(peer_);
+      applied_op_id_ = OpId();
+      safe_time_ = HybridTime::kInvalid;
+      // newest_seen_leader_term_ is intentionally kept: a reseed never lowers the
+      // high-water mark, so a delayed reseed from the same stale leader cannot
+      // re-trigger a reseed after the new bootstrap completes.
     }
-    backoff = std::min(backoff * 2, max_backoff());
+    if (old_peer) {
+      if (old_peer->StartShutdown(
+              tablet::DisableFlushOnShutdown::kFalse, tablet::AbortOps::kTrue)) {
+        old_peer->CompleteShutdown();
+      }
+    }
+    // Loop back: DoBootstrapAndOpen calls OpenOrCreateLocalCatalogTablet which
+    // deletes and re-downloads the tablet.
   }
   LOG_WITH_PREFIX(INFO) << "Local catalog copy thread done";
 }
@@ -300,6 +465,7 @@ Status LocalCatalogCopy::DoBootstrapAndOpen(tablet::TabletPeerPtr* peer) {
   {
     std::lock_guard lock(mutex_);
     applied_op_id_ = applied_op_id;
+    safe_time_ = HybridTime::kInvalid;
   }
   LOG_WITH_PREFIX(INFO) << "Opened the local catalog copy at " << applied_op_id;
 
@@ -355,6 +521,98 @@ Result<std::string> LocalCatalogCopy::GetPeerUuid(const HostPort& host_port) {
   controller.set_timeout(MasterRpcTimeout());
   RETURN_NOT_OK(proxy.GetStatus(req, &resp, &controller));
   return resp.status().node_instance().permanent_uuid();
+}
+
+Status LocalCatalogCopy::ApplyBatch(
+    const PushCatalogChangesRequestPB& req, const tablet::TabletPeerPtr& peer) {
+  if (PREDICT_FALSE(FLAGS_TEST_local_catalog_inject_apply_error)) {
+    return STATUS(InternalError, "Injected apply error for testing");
+  }
+  PauseWhile(FLAGS_TEST_local_catalog_pause_apply, "in apply");
+  return ApplyRecords(req.records(), peer);
+}
+
+Status LocalCatalogCopy::ApplyRecords(
+    const google::protobuf::RepeatedPtrField<cdc::CDCRecordPB>& records,
+    const tablet::TabletPeerPtr& peer) {
+  std::unique_ptr<XClusterWriteInterface> write_strategy;
+  ResetWriteInterface(&write_strategy);
+
+  auto flush_pending = [&]() -> Status {
+    while (auto write_request = write_strategy->FetchNextRequest()) {
+      RETURN_NOT_OK(WriteBatchToLocalTablet(write_request, peer));
+    }
+    return Status::OK();
+  };
+
+  for (const auto& record : records) {
+    switch (record.operation()) {
+      case cdc::CDCRecordPB::WRITE:
+      case cdc::CDCRecordPB::DELETE:
+      case cdc::CDCRecordPB::APPLY: {
+        const ProcessRecordInfo info{
+            .tablet_id = kLocalCatalogTabletId,
+            .schema_versions_map = {},
+            .colocation_id = kColocationIdNotSet,
+        };
+        RETURN_NOT_OK(write_strategy->ProcessRecord(info, record));
+        break;
+      }
+      case cdc::CDCRecordPB::CHANGE_METADATA: {
+        // Flush buffered writes before applying the schema change.
+        RETURN_NOT_OK(flush_pending());
+        ResetWriteInterface(&write_strategy);
+        RETURN_NOT_OK(ApplyChangeMetadataRecord(record, peer));
+        break;
+      }
+      case cdc::CDCRecordPB::SPLIT_OP:
+        return STATUS(IllegalState, "SPLIT_OP in system catalog push");
+      default:
+        return STATUS_FORMAT(
+            IllegalState, "Unexpected CDC op type $0 in system catalog push",
+            record.operation());
+    }
+  }
+
+  RETURN_NOT_OK(flush_pending());
+  return Status::OK();
+}
+
+Status LocalCatalogCopy::WriteBatchToLocalTablet(
+    const std::shared_ptr<WriteRequestMsg>& write_request, const tablet::TabletPeerPtr& peer) {
+  auto tablet = VERIFY_RESULT(peer->shared_tablet());
+  auto response = rpc::MakeSharedMessage<WriteResponseMsg>();
+  auto query = std::make_unique<tablet::WriteQuery>(
+      peer->LeaderTerm(),
+      CoarseMonoClock::Now() +
+          std::chrono::milliseconds(FLAGS_local_catalog_apply_write_timeout_ms),
+      peer.get(), tablet, nullptr, response.get());
+  query->set_client_request(std::cref(*write_request));
+  Synchronizer sync;
+  query->set_callback(sync.AsStdStatusCallback());
+  peer->WriteAsync(std::move(query));
+  RETURN_NOT_OK(sync.Wait());
+  if (response->has_error()) {
+    return StatusFromPB(response->error().status());
+  }
+  return Status::OK();
+}
+
+Status LocalCatalogCopy::ApplyChangeMetadataRecord(
+    const cdc::CDCRecordPB& record, const tablet::TabletPeerPtr& peer) {
+  auto tablet = VERIFY_RESULT(peer->shared_tablet());
+  const auto leader_term = peer->LeaderTerm();
+  auto operation =
+      std::make_unique<tablet::ChangeMetadataOperation>(tablet, peer->log());
+  auto* request = operation->AllocateRequest(record.change_metadata_request());
+  // AllocateRequest overrides use_mvcc with FLAGS_change_metadata_use_mvcc; restore the
+  // master's decision so the copy mirrors the master's behavior exactly.
+  request->set_use_mvcc(record.change_metadata_request().use_mvcc());
+  request->dup_tablet_id(kLocalCatalogTabletId);
+  Synchronizer synchronizer;
+  operation->set_completion_callback(synchronizer.AsStdStatusCallback());
+  peer->Submit(std::move(operation), leader_term);
+  return synchronizer.Wait();
 }
 
 }  // namespace yb::tserver
