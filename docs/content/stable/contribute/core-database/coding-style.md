@@ -292,6 +292,23 @@ Similarly, for variable declarations and definitions:
 
 In new code, pass and store what is never null as a reference, also when the callee modifies it. A pointer parameter or member means that null is a valid value.
 
+When a function or constructor keeps a const reference to its argument after it returns, take the argument as `std::reference_wrapper<const T>` instead of `const T&`. A `const T&` parameter also accepts a temporary, including one created by an implicit conversion, and the stored reference dangles as soon as the full expression ends. `std::reference_wrapper` does not compile with a temporary, and callers pass an ordinary variable as before:
+
+```cpp
+class RowDecoder {
+ public:
+  explicit RowDecoder(std::reference_wrapper<const Schema> schema) : schema_(schema) {}
+
+ private:
+  const Schema& schema_;
+};
+
+RowDecoder decoder(schema);        // OK
+RowDecoder decoder(MakeSchema());  // Does not compile, MakeSchema() returns Schema by value
+```
+
+A non-const `T&` does not need this, because it does not accept temporaries.
+
 ### Pointer vs reference as returned value
 
 When a function never returns `nullptr`, prefer returning references instead of pointers.
@@ -299,12 +316,6 @@ When a function never returns `nullptr`, prefer returning references instead of 
 This has the following advantages:
 
 * It's pretty clear to the user of the function that it would never return `nullptr`, and they don't have to check for it.
-* The result can be passed as is to a function that takes a reference:
-
-    ```cpp
-    DoSomething(..., GetX());
-    ```
-
 * It's clear that the caller doesn't own the returned reference. We can also avoid cases where ownership is taken by mistake.
 
     Consider the following examples, where `GetP()` returns pointer and `GetR()` returns reference:
