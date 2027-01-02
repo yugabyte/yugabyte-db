@@ -847,6 +847,7 @@ qpmProcess(QueryDesc *queryDesc)
 		 queryDesc->plannedstmt->commandType == CMD_MERGE ||
 		 queryDesc->plannedstmt->commandType == CMD_INSERT) &&
 		queryDesc->plannedstmt->queryId != 0 &&
+		!queryDesc->plannedstmt->ybCannotHint &&
 		queryDesc->sourceText != NULL &&
 		strstr(queryDesc->sourceText, QPM_SKIP_TEXT) == NULL &&
 		(yb_qpm_configuration.track_catalog_queries ||
@@ -1219,6 +1220,16 @@ qpmInsert(uint32 databaseId, uint32 userId, uint64 queryId, uint64 planId,
 				inserted = qpmInsert(databaseId, userId, queryId, planId, hintText, planText,
 									 paramText, (QueryDesc *) NULL, (TimestampTz *) NULL,
 									 (TimestampTz *) NULL, totalTime, estTotalCost);
+			else
+			{
+				/*
+				 * QPM only creates entries for plans it can hint, so there is
+				 * never an entry for this plan to update.  Remember that on
+				 * the plan so later executions of it (a cached plan, or a
+				 * statement in a SQL function) skip QPM in qpmProcess.
+				 */
+				queryDesc->plannedstmt->ybCannotHint = true;
+			}
 
 			qpmCleanUpAfterInsert(freePlanText, planText, freeParamText, paramText,
 								  freeHintText, hintText);

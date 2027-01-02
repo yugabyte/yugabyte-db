@@ -862,6 +862,7 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	result->stmt_len = parse->stmt_len;
 	result->yb_num_referenced_relations = root->yb_num_referenced_relations;
 	result->ybPlanId = 0;
+	result->ybCannotHint = false;
 
 	result->jitFlags = PGJIT_NONE;
 	if (jit_enabled && jit_above_cost >= 0 &&
