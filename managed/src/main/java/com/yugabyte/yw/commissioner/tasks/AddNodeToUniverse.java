@@ -112,6 +112,10 @@ public class AddNodeToUniverse extends UniverseDefinitionTaskBase {
     }
     Cluster cluster = universe.getUniverseDetails().getClusterByUuid(currentNode.placementUuid);
     Provider provider = Util.getProviderForNode(currentNode, cluster);
+    // A re-added node is provisioned again, unless the universe is manually provisioned.
+    if (!Util.isOnPremManualProvisioning(universe)) {
+      provider.checkProvisioningSshUser();
+    }
     if (provider.getCloudCode() == CloudType.onprem) {
       if (currentNode.state == NodeState.Decommissioned) {
         // Node UUID does not make any sense if it is decommissioned.

@@ -43,6 +43,10 @@ public class ReprovisionNode extends UniverseDefinitionTaskBase {
       log.error(msg);
       throw new RuntimeException(msg);
     }
+    // A manually provisioned universe is not provisioned here.
+    if (!Util.isOnPremManualProvisioning(universe)) {
+      Util.getProviderForNode(currentNode, universe).checkProvisioningSshUser();
+    }
     taskParams().azUuid = currentNode.azUuid;
     taskParams().placementUuid = currentNode.placementUuid;
   }

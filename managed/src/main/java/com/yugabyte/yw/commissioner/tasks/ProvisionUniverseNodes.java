@@ -169,6 +169,7 @@ public class ProvisionUniverseNodes extends UpgradeTaskBase {
     if (eligibleNodes.isEmpty()) {
       return;
     }
+    eligibleNodes.forEach(n -> providerGetter.apply(n).checkProvisioningSshUser());
     // Runs as the yb user, which ShellProcessContext defaults to, so it queries that user's own
     // systemd manager directly - no privilege change, and no shell to print a profile banner into
     // the value being compared.
