@@ -880,8 +880,11 @@ public class OperatorUtilsTest extends FakeDBApplication {
     // Set additional schedule properties
     BackupRequestParams params =
         Json.fromJson(backupSchedule.getTaskParams(), BackupRequestParams.class);
-    params.schedulingFrequency = 3600L;
-    params.frequencyTimeUnit = TimeUnit.MINUTES;
+    // A daily schedule with hourly incremental backups, as the UI stores it.
+    params.schedulingFrequency = 86400000L;
+    params.frequencyTimeUnit = TimeUnit.DAYS;
+    params.incrementalBackupFrequency = 3600000L;
+    params.incrementalBackupFrequencyTimeUnit = TimeUnit.HOURS;
     params.useTablespaces = true;
     params.setUseRoles(true);
     params.setUsePrivileges(false);
@@ -914,9 +917,8 @@ public class OperatorUtilsTest extends FakeDBApplication {
     assertEquals(spec.getUniverse(), "operator-universe-cr");
     assertEquals("PGSQL_TABLE_TYPE", spec.getBackupType().toString());
     assertEquals("foo", spec.getKeyspace()); // From ModelFactory.createScheduleBackup
-    assertEquals(
-        3600L * 60 * 1000,
-        spec.getSchedulingFrequency().longValue()); // From ModelFactory.createScheduleBackup
+    assertEquals(86400000L, spec.getSchedulingFrequency().longValue());
+    assertEquals(3600000L, spec.getIncrementalBackupFrequency().longValue());
     assertEquals(true, spec.getUseTablespaces());
     assertEquals(true, spec.getUseRoles());
     assertEquals(false, spec.getUsePrivileges());

@@ -97,7 +97,6 @@ import com.yugabyte.yw.models.helpers.CustomerConfigConsts;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
-import com.yugabyte.yw.models.helpers.TimeUnit;
 import com.yugabyte.yw.models.helpers.exporters.UniverseExporterConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
@@ -3092,34 +3091,6 @@ public class OperatorUtils {
     }
   }
 
-  private long convertFrequencyToMillis(long frequency, TimeUnit timeUnit) {
-    switch (timeUnit) {
-      case DAYS:
-        return frequency * 24 * 60 * 60 * 1000;
-      case HOURS:
-        return frequency * 60 * 60 * 1000;
-      case MINUTES:
-        return frequency * 60 * 1000;
-      case SECONDS:
-        return frequency * 1000;
-      case MILLISECONDS:
-        return frequency;
-      case NANOSECONDS:
-        return frequency / 1000000;
-      case MICROSECONDS:
-        return frequency / 1000;
-        // TODO: how do we want to handle months and years?
-      case MONTHS:
-        log.warn("Months are not accurately supported for scheduling frequency, assuming 30 days");
-        return frequency * 30 * 24 * 60 * 60 * 1000; // Assume 30 days per month
-      case YEARS:
-        log.warn("Years are not accurately supported for scheduling frequency, assuming 365 days");
-        return frequency * 365 * 24 * 60 * 60 * 1000; // Assume 365 per year
-      default:
-        throw new RuntimeException("Unknown time unit: " + timeUnit);
-    }
-  }
-
   public void createBackupScheduleCr(
       Schedule ybBackupSchedule, String name, String storageConfigName, @Nullable String namespace)
       throws Exception {
@@ -3176,14 +3147,13 @@ public class OperatorUtils {
       if (params.cronExpression != null) {
         spec.setCronExpression(params.cronExpression);
       }
-      if (params.schedulingFrequency != 0 && params.frequencyTimeUnit != null) {
-        spec.setSchedulingFrequency(
-            convertFrequencyToMillis(params.schedulingFrequency, params.frequencyTimeUnit));
-      } else if (params.incrementalBackupFrequency != 0
-          && params.incrementalBackupFrequencyTimeUnit != null) {
-        spec.setIncrementalBackupFrequency(
-            convertFrequencyToMillis(
-                params.incrementalBackupFrequency, params.incrementalBackupFrequencyTimeUnit));
+      // Both frequencies are stored in milliseconds, as the CR expects. The time units only record
+      // how the user entered them.
+      if (params.schedulingFrequency != 0) {
+        spec.setSchedulingFrequency(params.schedulingFrequency);
+      }
+      if (params.incrementalBackupFrequency != 0) {
+        spec.setIncrementalBackupFrequency(params.incrementalBackupFrequency);
       }
       spec.setEnablePointInTimeRestore(params.enablePointInTimeRestore);
       spec.setUseTablespaces(params.useTablespaces);
