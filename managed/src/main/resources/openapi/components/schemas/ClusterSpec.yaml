@@ -3,7 +3,6 @@ description: Universe Cluster Spec. Part of UniverseSpec.
 type: object
 required:
   - cluster_type
-  - num_nodes
 properties:
   uuid:
     description: System generated cluster uuid used to lookup corresponding ClusterInfo. This is not a user input.
@@ -20,7 +19,7 @@ properties:
       - ASYNC
       - ADDON
   num_nodes:
-    description: The number of nodes (tservers) to provision in this cluster
+    description: 'The number of nodes (tservers) to provision in this cluster. Required unless partitions are used (partitions_spec is set, or this is a read replica of a primary with partitions). With partitions this is read-only: the value sent is ignored and the node count is the sum of num_nodes_in_az over all partition placements.'
     type: integer
     format: int32
     example: 3

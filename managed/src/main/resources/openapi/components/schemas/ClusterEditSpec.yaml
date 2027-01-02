@@ -10,7 +10,7 @@ properties:
     format: uuid
     example: 19ebde21-d537-47dc-8fab-3edc243c6f68
   num_nodes:
-    description: Set the number of nodes (tservers) to provision in this cluster
+    description: 'Set the number of nodes (tservers) to provision in this cluster. Read-only when the cluster has partitions: the value sent is ignored and the node count is the sum of num_nodes_in_az over all partition placements.'
     type: integer
     format: int32
     example: 3

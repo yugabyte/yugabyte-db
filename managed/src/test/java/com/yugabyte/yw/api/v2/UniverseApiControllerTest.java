@@ -839,6 +839,40 @@ public class UniverseApiControllerTest extends UniverseTestBase {
     assertThat(((UniverseConfigureTaskParams) paramsRef.get()).newUI, is(true));
   }
 
+  // With partitions num_nodes is read-only: it may be omitted, and a wrong value is ignored.
+  private void assertCreateGeoNumNodesFromPartitions(Integer numNodes)
+      throws ApiException, IOException {
+    UniverseCreateSpec universeCreateSpec = getUniverseCreateSpecV2Geo(false);
+    ClusterSpec primarySpec = universeCreateSpec.getSpec().getClusters().get(0);
+    int partitionNodes = primarySpec.getNumNodes();
+    primarySpec.setNumNodes(numNodes);
+    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+    setupUniverse(universeCreateSpec, paramsRef::set);
+    assertThat(paramsRef.get().getPrimaryCluster().userIntent.numNodes, is(partitionNodes));
+  }
+
+  @Test
+  public void testCreateUniverseV2GeoWithoutNumNodes() throws ApiException, IOException {
+    assertCreateGeoNumNodesFromPartitions(null);
+  }
+
+  @Test
+  public void testCreateUniverseV2GeoIgnoresNumNodes() throws ApiException, IOException {
+    assertCreateGeoNumNodesFromPartitions(100);
+  }
+
+  @Test
+  public void testCreateUniverseV2WithoutNumNodesAndPartitions() {
+    UniverseCreateSpec universeCreateSpec = getUniverseCreateSpecV2();
+    universeCreateSpec.getSpec().getClusters().get(0).setNumNodes(null);
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () -> new UniverseApi().createUniverse(customer.getUuid(), universeCreateSpec));
+    assertEquals(400, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("num_nodes is required"));
+  }
+
   @Test
   public void testCreateUniverseV2Geo() throws ApiException, IOException {
     AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
